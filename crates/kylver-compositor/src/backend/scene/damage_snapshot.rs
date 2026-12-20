@@ -32,6 +32,10 @@ use super::{
         expand_rect_by_render_mode_bleed, hash_object_id,
     },
     ghost_icons::fnv1a_mix_u64,
+    hdr_resolve::{
+        OutputHdrFrameState, hash_quad_color_uniforms, is_10bit_resolved_buffer,
+        resolve_ime_parent_window_id, window_is_native_hdr,
+    },
     panels::PanelDrawSpec,
     quads::{
         PixelSnapFlags, SurfaceQuadLayout, build_root_surface_quad, build_subsurface_quad,
@@ -75,6 +79,7 @@ pub(super) struct DamageSnapshotInput<'a> {
     pub(super) overview_active: bool,
     pub(super) isolating_window: bool,
     pub(super) is_workspace_sliding: bool,
+    pub(super) hdr_ctx: &'a OutputHdrFrameState,
 }
 
 impl DamageSnapshotInput<'_> {
@@ -100,6 +105,9 @@ fn hash_panel_state(panel: &PanelDrawSpec, panel_host: &MemfdPanelHost) -> u64 {
     let br = &panel.blur_region;
     let mut state_hash: u64 = 0xcbf2_9ce4_8422_2325;
     fnv1a_mix_u64(&mut state_hash, panel.layer as u64);
+    for v in [br.rect.x, br.rect.y, br.rect.width, br.rect.height] {
+        fnv1a_mix_u64(&mut state_hash, u64::from(v.to_bits()));
+    }
     fnv1a_mix_u64(&mut state_hash, u64::from(br.blur_px));
     fnv1a_mix_u64(&mut state_hash, u64::from(br.corner_radius_px.to_bits()));
     fnv1a_mix_u64(&mut state_hash, u64::from(br.shadow_radius_px.to_bits()));
@@ -146,10 +154,10 @@ fn push_panel_layer_elements(
         let blur_halo_bounds = if br.blur_px > 0 || has_shadow {
             let halo_pad = (br.blur_px as f32).max(shadow_pad) + 2.0;
             proj.project_rect(Rect::new(
-                panel.rect.x - halo_pad,
-                panel.rect.y - halo_pad,
-                panel.rect.width + halo_pad * 2.0,
-                panel.rect.height + halo_pad * 2.0,
+                br.rect.x - halo_pad,
+                br.rect.y - halo_pad,
+                br.rect.width + halo_pad * 2.0,
+                br.rect.height + halo_pad * 2.0,
             ))
         } else {
             None
@@ -283,6 +291,13 @@ fn build_window_chrome_element(
     );
     if let Some(ssd) = pending_ssd {
         fnv1a_mix_u64(&mut chrome_hash, ssd.content_revision);
+        let win_is_hdr = window_is_native_hdr(input.state, ssd.window_id, input.hdr_ctx.output_id);
+        hash_quad_color_uniforms(
+            &mut chrome_hash,
+            input
+                .hdr_ctx
+                .ssd_color_uniforms(input.state, ssd.window_id, win_is_hdr),
+        );
     }
     if let Some(plan) = deco_plan {
         mix_deco_plan_chrome(
@@ -329,6 +344,11 @@ fn push_rune_window_damage_element(
         &mut rune_hash,
         panel_surf.last_frame_seq().map_or(u64::MAX, u64::from),
     );
+    let color_uniforms =
+        input
+            .hdr_ctx
+            .surface_color_uniforms(input.state, Some(win_id), wl_surface, false);
+    hash_quad_color_uniforms(&mut rune_hash, color_uniforms);
     out.push(TrackedDamageElement {
         key: DamageElementKey::WindowSurface {
             window_id: win_id.0,
@@ -357,6 +377,12 @@ fn build_window_node_damage_element(
     } else {
         build_subsurface_quad(layout, resolved, sub_offset)
     }?;
+    let color_uniforms = input.hdr_ctx.surface_color_uniforms(
+        input.state,
+        Some(win_id),
+        surf,
+        is_10bit_resolved_buffer(resolved),
+    );
     let spec = SurfaceDamageSpec {
         key: DamageElementKey::WindowSurface {
             window_id: win_id.0,
@@ -368,6 +394,7 @@ fn build_window_node_damage_element(
         uv_rect: quad.uv_rect,
         opacity: quad.effective_opacity(),
         corner_radius_px: quad.corner_radius_px,
+        color_uniforms,
     };
     build_surface_damage_element(input.tracker, &spec, input.projection())
 }
@@ -500,11 +527,11 @@ fn push_managed_window_elements(
 
 fn push_surface_tree_damage(
     input: &DamageSnapshotInput<'_>,
-    root_and_origin: (&WlSurface, (i32, i32), f32),
+    root_and_origin: (&WlSurface, (i32, i32), f32, Option<WindowId>),
     key_fn: impl Fn(u64) -> DamageElementKey,
     out: &mut Vec<TrackedDamageElement>,
 ) -> bool {
-    let (root, origin, opacity) = root_and_origin;
+    let (root, origin, opacity, owner_window_id) = root_and_origin;
     let proj = input.projection();
     let mut pushed = false;
     for (surf, sub_offset) in collect_surface_tree_back_to_front(root, origin) {
@@ -517,6 +544,12 @@ fn push_surface_tree_damage(
             resolved.surface_size.0.max(1) as f32,
             resolved.surface_size.1.max(1) as f32,
         );
+        let color_uniforms = input.hdr_ctx.surface_color_uniforms(
+            input.state,
+            owner_window_id,
+            &surf,
+            is_10bit_resolved_buffer(resolved),
+        );
         let spec = SurfaceDamageSpec {
             key: key_fn(hash_object_id(&surf.id())),
             surface: &surf,
@@ -525,6 +558,7 @@ fn push_surface_tree_damage(
             uv_rect: resolved.src_uv,
             opacity,
             corner_radius_px: 0.0,
+            color_uniforms,
         };
         if let Some(elem) = build_surface_damage_element(input.tracker, &spec, proj) {
             out.push(elem);
@@ -559,7 +593,7 @@ fn push_popup_elements(input: &DamageSnapshotInput<'_>, out: &mut Vec<TrackedDam
             );
             let _ = push_surface_tree_damage(
                 input,
-                (popup.wl_surface(), origin, item.pose.opacity),
+                (popup.wl_surface(), origin, item.pose.opacity, Some(item.id)),
                 DamageElementKey::PopupSurface,
                 out,
             );
@@ -591,6 +625,7 @@ fn push_single_override_redirect_damage(
     if input.multi_output && rect_outside_output(or_rect, input.src_logical_size) {
         return;
     }
+    let parent_win = input.state.resolve_override_redirect_parent_window(or_win);
     let proj = input.projection();
     for (surf, sub_offset) in collect_surface_tree_back_to_front(&wl_surface, (0, 0)) {
         let Some(resolved) = input.synced.get(&surf) else {
@@ -598,6 +633,12 @@ fn push_single_override_redirect_damage(
         };
         let (eff_w, eff_h, _, _) =
             resolve_surface_logical_draw_size(resolved, input.px_per_logical, true);
+        let color_uniforms = input.hdr_ctx.surface_color_uniforms(
+            input.state,
+            parent_win,
+            &surf,
+            is_10bit_resolved_buffer(resolved),
+        );
         let spec = SurfaceDamageSpec {
             key: DamageElementKey::OverrideRedirectSurface(hash_object_id(&surf.id())),
             surface: &surf,
@@ -611,6 +652,7 @@ fn push_single_override_redirect_damage(
             uv_rect: resolved.src_uv,
             opacity: 1.0,
             corner_radius_px: 0.0,
+            color_uniforms,
         };
         if let Some(elem) = build_surface_damage_element(input.tracker, &spec, proj) {
             out.push(elem);
@@ -640,12 +682,14 @@ fn push_ime_popup_elements(input: &DamageSnapshotInput<'_>, out: &mut Vec<Tracke
         input.state.ime.visible_popups()
     };
     for popup in ime_popups {
+        let parent_win = resolve_ime_parent_window_id(input.state, &popup.surface);
         let _ = push_surface_tree_damage(
             input,
             (
                 popup.surface.wl_surface(),
                 (popup.origin.x, popup.origin.y),
                 1.0,
+                parent_win,
             ),
             DamageElementKey::ImePopupSurface,
             out,
@@ -722,7 +766,7 @@ fn push_dnd_icon_damage(
     );
     let _ = push_surface_tree_damage(
         input,
-        (&dnd_icon.surface, origin, 1.0),
+        (&dnd_icon.surface, origin, 1.0, None),
         DamageElementKey::DndIconSurface,
         out,
     );
@@ -747,7 +791,7 @@ fn push_client_cursor_damage(
     );
     push_surface_tree_damage(
         input,
-        (cursor_surface, origin, 1.0),
+        (cursor_surface, origin, 1.0, None),
         DamageElementKey::ClientCursorSurface,
         out,
     )

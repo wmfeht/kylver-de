@@ -618,7 +618,7 @@ An **App Sync** panel (linked from Appearance and/or top-level navigation) built
 
 ---
 
-## 9. Bundled First-Party Sync Targets (Initial Catalog)
+## 9. Bundled First-Party Sync Targets
 
 | Tier | Target ID | Detection | Strategy | Live Reload |
 | --- | --- | --- | --- | --- |
@@ -631,9 +631,17 @@ An **App Sync** panel (linked from Appearance and/or top-level navigation) built
 | **2 — Terminals & CLI** | `kylver.foot` | `foot` / `~/.config/foot` | `write` `kylver-theme.ini` + `managed_block` `include=...` | Next window / OSC optional |
 | **2 — Terminals & CLI** | `kylver.btop` | `btop` / `~/.config/btop` | `write` `themes/kylver.theme` + `managed_block` in `btop.conf` | `SIGUSR2` |
 | **2 — Terminals & CLI** | `kylver.tmux` | `tmux` / `~/.config/tmux` | `write` `kylver-theme.conf` + `managed_block` `source-file` | Optional allowlisted `tmux source-file` |
+| **2 — Terminals & CLI** | `kylver.opencode-cli` | `opencode` / `~/.config/opencode` | Write `opencode/themes/kylver.json` and optionally merge the theme name and mode into `opencode/cli.json` | OpenCode CLI config reload |
 | **3 — Editors** | `kylver.neovim` | `nvim` / `~/.config/nvim` | `write` `lua/kylver_theme.lua` (uses `[external.neovim]` hint or generated palette) | Optional user autocommand / file watch |
 | **3 — Editors** | `kylver.zed` | `zed` / `~/.config/zed` | `merge_json` (`theme`, `ui_font_family`, `buffer_font_family`) | Native live watch in Zed |
 | **3 — Editors** | `kylver.vscode` | `code` / `~/.config/Code` | `merge_json` (`workbench.colorTheme` / `colorCustomizations` + font) | Native live watch in VS Code |
+| **4 — Desktop apps** | `kylver.obsidian` | `obsidian` / `~/.config/obsidian` / `md.obsidian.Obsidian` | Write `manifest.json` and `theme.css` under `obsidian/themes/Kylver` | Link the theme into each vault and select it in Appearance |
+| **4 — Desktop apps** | `kylver.opencode-desktop` | `opencode-dev` / `opencode-desktop` / Rune OpenCode data directory | Write `opencode/kylver-desktop-theme.json` | Rune builds that watch the Kylver theme file |
+| **4 — Desktop apps** | `kylver.strata` | `strata` / `~/.config/strata` | Write `strata/themes/kylver.toml` and merge enabled appearance preferences into existing `strata/settings.toml` | Strata theme watcher |
+
+The generated files above are relative to `$XDG_CONFIG_HOME` (normally `~/.config`). For Obsidian, link the generated `obsidian/themes/Kylver` directory to `<vault>/.obsidian/themes/Kylver`. Kylver leaves vault contents and theme selection to the user.
+
+A plugin in `~/.config/kylver/sync/` takes precedence over a bundled plugin with the same ID. Move any local copy outside the sync directory to use the bundled version. Per-target settings in `sync.toml` still apply.
 
 ---
 

@@ -1,0 +1,96 @@
+id = "kylver.strata"
+name = "Strata File Manager"
+version = "0.1.0"
+kind = "sync"
+entry = "sync.luau"
+category = "desktop"
+description = "Generates a live-reloaded Kylver theme in ~/.config/strata/themes/kylver.toml and merges theme, font, roundness, and motion preferences into settings.toml."
+default_mode = "auto"
+
+templates = [
+    "templates/kylver.toml.tmpl",
+]
+
+[detect]
+binaries = ["strata"]
+paths = [
+    "$XDG_CONFIG_HOME/strata",
+]
+
+[permissions]
+writes = [
+    "$XDG_CONFIG_HOME/strata/themes/kylver.toml",
+    "$XDG_CONFIG_HOME/strata/settings.toml",
+]
+reads = []
+gsettings_schemas = []
+signals = []
+commands = []
+dbus = []
+
+[defaults]
+select_theme = true
+sync_font = true
+sync_roundness = true
+sync_motion = true
+sync_transparency = false
+surface_style = "layered"
+accent_source = "surface"
+
+[[settings_schema]]
+key = "select_theme"
+label = "Select Kylver Theme in Settings"
+description = "Set mode = \"theme\" and theme = \"kylver\" in ~/.config/strata/settings.toml so Strata live-tracks themes/kylver.toml."
+section = "Appearance"
+type = "bool"
+
+[[settings_schema]]
+key = "surface_style"
+label = "Surface Layering Style"
+description = "Control how Kylver's surface elevation tokens map to Strata's file columns (background) and chrome panes (surface)."
+section = "Appearance"
+type = "enum"
+options = [
+    { value = "layered", label = "Layered", description = "Columns on surface.base; sidebar, headers, and preview on surface.bar" },
+    { value = "raised", label = "Raised Chrome", description = "Columns on surface.base; sidebar, headers, and preview on surface.raised" },
+    { value = "unified", label = "Unified", description = "Columns and chrome panes share surface.base" },
+]
+
+[[settings_schema]]
+key = "accent_source"
+label = "Accent Color Source"
+description = "Choose whether Strata's accent derives from Kylver's surface accent or text accent token."
+section = "Colors"
+type = "enum"
+options = [
+    { value = "surface", label = "Surface Accent", description = "Use theme surface.accent (matches desktop focus rings and buttons)" },
+    { value = "text", label = "Text Accent", description = "Use theme text.accent (optimized for inline text contrast)" },
+]
+
+[[settings_schema]]
+key = "sync_font"
+label = "Sync Interface Font & Text Size"
+description = "Mirror Kylver's sans-serif font family and base text size into Strata's interface_font and text_size settings."
+section = "Typography"
+type = "bool"
+
+[[settings_schema]]
+key = "sync_roundness"
+label = "Sync Corner Roundness"
+description = "Mirror Kylver's parametric roundness (0-200%) into Strata's corner_roundness setting."
+section = "Appearance"
+type = "bool"
+
+[[settings_schema]]
+key = "sync_motion"
+label = "Sync Reduced Motion"
+description = "Mirror Kylver's animations_enabled preference into Strata's reduce_motion setting."
+section = "Behavior"
+type = "bool"
+
+[[settings_schema]]
+key = "sync_transparency"
+label = "Sync Surface Transparency & Blur"
+description = "Mirror Kylver's surface_opacity, raised_opacity, and frosted_glass tokens into Strata's transparency settings."
+section = "Appearance"
+type = "bool"

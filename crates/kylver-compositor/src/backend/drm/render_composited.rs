@@ -30,9 +30,16 @@ use super::{
         attach_release_sync_fd_to_clients, collect_composited_explicit_sync_points_for_output,
         prepare_composited_acquire_waits, signal_all_client_releases,
     },
+    hdr::{
+        commit::{
+            UnifiedModesetCommitParams, UnifiedModesetError, revert_slot_hdr_to_sdr_fail_closed,
+            submit_unified_modeset_commit,
+        },
+        expected_scanout_wgpu_format,
+    },
     planes::{
         CompositedPlanesSpec, PrimaryDamageClipTarget, build_primary_plane_damage_clips,
-        queue_composited_planes,
+        queue_composited_planes, queue_hdr_composited_planes,
     },
     render::CompositedRenderContext,
     runtime::{
@@ -46,8 +53,9 @@ use crate::{
     backend::{
         damage::OutputFrameDamagePlan,
         scene::{
-            OutputRenderTargetSpec, StageBDamageHook, StageBExplicitSyncBatch,
-            StageBExplicitSyncOutcome, StageBRenderOptions, StageBScanoutSubmission,
+            FrameRenderTarget, OutputRenderTargetSpec, OutputTargetEncoding, StageBDamageHook,
+            StageBExplicitSyncBatch, StageBExplicitSyncOutcome, StageBRenderOptions,
+            StageBScanoutSubmission,
         },
     },
     presentation::PendingPresentationFeedbacks,
@@ -97,6 +105,15 @@ pub(super) fn build_slot_render_target_spec(
     logical_rect: Rect,
     physical_size: (u32, u32),
 ) -> OutputRenderTargetSpec {
+    build_slot_render_target_spec_with_swap_rb(slot, logical_rect, physical_size, false)
+}
+
+fn build_slot_render_target_spec_with_swap_rb(
+    slot: &DrmOutputSlot,
+    logical_rect: Rect,
+    physical_size: (u32, u32),
+    hdr_swap_rb: bool,
+) -> OutputRenderTargetSpec {
     OutputRenderTargetSpec {
         output_id: slot.output_id,
         logical_rect,
@@ -104,7 +121,17 @@ pub(super) fn build_slot_render_target_spec(
         scale: slot.scale_f32(),
         transform: OutputTransform::from_quarter_turns(slot.transform),
         mirror_source: slot.mirror_of,
-        color_matrix: slot.shader_ctm.map(|ctm| ctm.to_f32_array()),
+        color_matrix: if slot.hdr_enabled {
+            None
+        } else {
+            slot.shader_ctm.map(|ctm| ctm.to_f32_array())
+        },
+        target_encoding: if slot.hdr_enabled {
+            OutputTargetEncoding::HdrPqScanout
+        } else {
+            OutputTargetEncoding::SdrSrgb
+        },
+        hdr_swap_rb: slot.hdr_enabled && hdr_swap_rb,
     }
 }
 
@@ -208,10 +235,13 @@ fn ensure_scanout_slot_imported(
     target: (&Slot<GbmBuffer>, u64, (u32, u32)),
 ) -> Result<(), CompositedFrameError> {
     let (gbm_slot, slot_key, output_u32) = target;
-    let needs_import = slot
-        .scanout_swapchain
-        .get_slot(slot_key)
-        .is_none_or(|s| s.width() != output_u32.0 || s.height() != output_u32.1);
+    let expected_format = expected_scanout_wgpu_format(slot.hdr_enabled);
+    let needs_import = slot.scanout_swapchain.get_slot(slot_key).is_none_or(|s| {
+        s.width() != output_u32.0
+            || s.height() != output_u32.1
+            || s.format() != expected_format
+            || (s.swaps_red_blue() && !slot.hdr_enabled)
+    });
     if !needs_import {
         return Ok(());
     }
@@ -224,6 +254,7 @@ fn ensure_scanout_slot_imported(
         rt.panel_host.context(),
         slot_key,
         &dmabuf,
+        slot.hdr_enabled,
     )
     .map(|_| ())
     .map_err(|err| match err {
@@ -301,18 +332,23 @@ fn render_scene_into_scanout_slot(
                 "ScanoutSwapchain slot missing after presence check".to_owned(),
             )
         })?;
-    let target_spec = build_slot_render_target_spec(slot, args.logical_rect, args.output_u32);
+    let target_spec = build_slot_render_target_spec_with_swap_rb(
+        slot,
+        args.logical_rect,
+        args.output_u32,
+        scanout_slot.swaps_red_blue(),
+    );
     let scanout_source_key = Some((args.slot_key, scanout_slot.generation()));
     let mut sync_outcome = StageBExplicitSyncOutcome::NotSignaled;
     let mut damage_plan: Option<OutputFrameDamagePlan> = None;
 
     std::mem::swap(&mut rt.scene.backdrop_blur, &mut slot.backdrop_blur);
-    let render_res = rt.scene.render_output_frame_into_view_with_scanout(
-        &mut rt.state,
-        &mut rt.panel_host,
+    let request = FrameRenderTarget::new(
         scanout_slot.view(),
         Some(scanout_slot.texture()),
         scanout_slot.format(),
+    )
+    .output(
         target_spec,
         StageBRenderOptions {
             include_cursor: args.include_cursor,
@@ -320,22 +356,26 @@ fn render_scene_into_scanout_slot(
             only_window: None,
             target_source_key: scanout_source_key,
         },
-        StageBScanoutSubmission {
-            acquire_slot: Some(scanout_slot),
-            release_slot: (!args.had_capture_work).then_some(scanout_slot),
-            explicit_sync: Some(StageBExplicitSyncBatch {
-                pool: &mut rt.explicit_sync,
-                waits: args.acquire_waits,
-                signal: args.release_signal,
-                outcome: &mut sync_outcome,
-            }),
-            damage: Some(StageBDamageHook {
-                tracker: &slot.damage_tracker,
-                slot_key: args.slot_key,
-                plan_out: &mut damage_plan,
-            }),
-        },
-    );
+    )
+    .with_scanout(StageBScanoutSubmission {
+        acquire_slot: Some(scanout_slot),
+        release_slot: (!args.had_capture_work).then_some(scanout_slot),
+        explicit_sync: Some(StageBExplicitSyncBatch {
+            pool: &mut rt.explicit_sync,
+            waits: args.acquire_waits,
+            signal: args.release_signal,
+            outcome: &mut sync_outcome,
+        }),
+        damage: Some(StageBDamageHook {
+            tracker: &slot.damage_tracker,
+            slot_key: args.slot_key,
+            plan_out: &mut damage_plan,
+        }),
+    })
+    .with_hdr_scene_target(&mut slot.hdr_scene_target);
+    let render_res = rt
+        .scene
+        .render_frame(&mut rt.state, &mut rt.panel_host, request);
     std::mem::swap(&mut rt.scene.backdrop_blur, &mut slot.backdrop_blur);
     rt.wgpu_maintenance.mark_dirty();
 
@@ -390,7 +430,7 @@ fn run_post_capture_dmabuf_release(
                 "ScanoutSwapchain slot missing before post-capture release".to_owned(),
             )
         })?;
-    run_slot_wgpu_capture_pass(rt, slot.output_id, scanout_slot, &args);
+    run_slot_wgpu_capture_pass(rt, slot, scanout_slot, &args);
     let post_capture_release = encode_scanout_release(rt.panel_host.context(), scanout_slot);
     let post_capture_signal =
         prepare_post_capture_release_signal(rt, client_syncs, args.need_release_sync)?;
@@ -404,27 +444,38 @@ fn run_post_capture_dmabuf_release(
 
 fn run_slot_wgpu_capture_pass(
     rt: &mut DrmRuntime,
-    output_id: kylver_core::OutputId,
+    slot: &DrmOutputSlot,
     scanout_slot: &ScanoutSlot,
     args: &PostCaptureArgs,
 ) {
-    let rendered_target = (scanout_slot.supports_copy_src() || scanout_slot.supports_sampling())
-        .then(|| {
-            (
-                scanout_slot.texture(),
-                scanout_slot.format(),
-                args.output_u32,
-            )
-        });
+    let used_scanout_target =
+        !slot.hdr_enabled && (scanout_slot.supports_copy_src() || scanout_slot.supports_sampling());
+    let rendered_target = if slot.hdr_enabled {
+        if slot.mirror_of.is_none() {
+            slot.hdr_scene_target
+                .as_ref()
+                .map(|t| (&t.texture, t.format, (t.width, t.height)))
+        } else {
+            None
+        }
+    } else if used_scanout_target {
+        Some((
+            scanout_slot.texture(),
+            scanout_slot.format(),
+            args.output_u32,
+        ))
+    } else {
+        None
+    };
     rt.state.process_wgpu_captures_for_output(
         &mut rt.scene,
         &mut rt.panel_host,
-        Some(output_id),
+        Some(slot.output_id),
         rendered_target,
         args.include_cursor,
         args.is_primary_capture_slot,
     );
-    if rendered_target.is_some() {
+    if used_scanout_target {
         // Ensure wgpu's layout tracker returns the slot to COLOR_ATTACHMENT_OPTIMAL if a
         // COPY_SRC or TEXTURE_BINDING capture pass transitioned its Vulkan layout.
         restore_color_attachment_layout(rt.panel_host.context(), scanout_slot.view());
@@ -533,11 +584,44 @@ fn resolve_dmabuf_in_fence(
     }
 }
 
+/// Maximum time to wait in userspace for the GPU render-complete sync_file before falling back
+/// to `wait_wgpu_idle` prior to a blocking `ALLOW_MODESET` atomic commit.
+const MODESET_IN_FENCE_WAIT_MS: u32 = 500;
+
 fn wait_wgpu_idle(rt: &DrmRuntime) {
     let _ = rt.panel_host.context().device().poll(wgpu::PollType::Wait {
         submission_index: None,
         timeout: None,
     });
+}
+
+fn wait_dmabuf_in_fence_before_modeset(
+    rt: &DrmRuntime,
+    connector_name: &str,
+    in_fence: Option<OwnedFd>,
+) {
+    let Some(fence_fd) = in_fence else {
+        return;
+    };
+    match crate::syncobj::poll_fd_ready(fence_fd.as_fd(), Some(MODESET_IN_FENCE_WAIT_MS)) {
+        Ok(true) => {}
+        Ok(false) => {
+            warn!(
+                connector = %connector_name,
+                timeout_ms = MODESET_IN_FENCE_WAIT_MS,
+                "timed out waiting for GPU render fence before modeset commit; waiting for wgpu idle"
+            );
+            wait_wgpu_idle(rt);
+        }
+        Err(err) => {
+            warn!(
+                connector = %connector_name,
+                error = %err,
+                "failed polling GPU render fence before modeset commit; waiting for wgpu idle"
+            );
+            wait_wgpu_idle(rt);
+        }
+    }
 }
 
 struct DmabufCommitArgs {
@@ -549,7 +633,7 @@ struct DmabufCommitArgs {
 }
 
 fn submit_and_finalize_dmabuf_slot(
-    rt: &DrmRuntime,
+    rt: &mut DrmRuntime,
     slot: &mut DrmOutputSlot,
     ctx: CompositedRenderContext,
     args: DmabufCommitArgs,
@@ -568,40 +652,119 @@ fn submit_and_finalize_dmabuf_slot(
         false,
         false,
     );
+
+    if slot.hdr_needs_modeset_commit {
+        wait_dmabuf_in_fence_before_modeset(rt, &slot.name, args.in_fence);
+        let outcome = match submit_unified_modeset_commit(
+            rt,
+            slot,
+            UnifiedModesetCommitParams {
+                fb: args.fb_handle,
+                output_size: args.output_u32,
+                primary_transform: primary_plan.kms_transform,
+            },
+        ) {
+            Ok(outcome) => outcome,
+            Err(UnifiedModesetError::Detached) => {
+                // Escape hatch left `slot.drm_surface = None`; `render_drm_output_frame` will run
+                // full detached-slot teardown without a redundant HDR->SDR revert.
+                return Err(CompositedFrameError::HdrRevertedToSdr);
+            }
+            Err(UnifiedModesetError::Busy) => {
+                slot.damage_tracker.invalidate_full();
+                return Err(CompositedFrameError::Busy);
+            }
+            Err(UnifiedModesetError::Failed(msg)) => {
+                slot.damage_tracker.invalidate_full();
+                if slot.hdr_enabled {
+                    revert_slot_hdr_to_sdr_fail_closed(rt, slot);
+                    return Err(CompositedFrameError::HdrRevertedToSdr);
+                }
+                return Err(CompositedFrameError::RetryLater(msg));
+            }
+        };
+
+        record_composited_dmabuf_submitted(
+            rt,
+            slot,
+            ctx.render_started_at,
+            SubmittedDmabufFrame {
+                gbm_slot: args.gbm_slot,
+                feedbacks,
+                damage_clips_blob: None,
+                damage_plan: args.damage_plan,
+                cursor_failed: outcome.cursor_failed,
+            },
+        );
+        if outcome.rearmed_recovery {
+            slot.needs_redraw = true;
+            slot.first_frame = true;
+        } else {
+            slot.hdr_needs_modeset_commit = false;
+            if slot.desired_vrr(&rt.state) {
+                slot.needs_redraw = true;
+            }
+        }
+        return Ok(());
+    }
+
     let damage_clips_blob = build_dmabuf_damage_clips_blob(
         &rt.drm_fd,
         slot,
         (ctx.desired_vrr, args.output_u32),
         args.damage_plan.as_ref(),
     );
-    let cursor_failed = queue_composited_planes(
-        &slot.drm_surface,
-        &mut slot.vrr,
-        &mut slot.hw_cursor,
-        CompositedPlanesSpec {
-            connector_name: &slot.name,
-            desired_vrr: ctx.desired_vrr,
-            output_size: args.output_u32,
-            primary_fb: args.fb_handle,
-            primary_transform: primary_plan.kms_transform,
-            primary_fence: args.in_fence.as_ref().map(AsFd::as_fd),
-            primary_damage_clips: damage_clips_blob.as_ref().map(PlaneDamageClips::blob),
-            previously_active_overlays: &slot.active_overlay_planes,
-            first_frame: slot.first_frame,
-        },
-    )
-    .map_err(|err| {
-        // Conservatively reset damage history on failed/EBUSY commits so the rendered swapchain
-        // slot cannot desynchronize buffer ages or scanout state on retry.
-        slot.damage_tracker.invalidate_full();
-        if is_drm_error_busy(&err) {
-            CompositedFrameError::Busy
-        } else {
-            CompositedFrameError::RetryLater(format!(
-                "DRM commit/page_flip failed for composited GBM frame: {err}"
-            ))
-        }
-    })?;
+    let Some(surface) = slot.drm_surface.as_ref() else {
+        return Err(CompositedFrameError::RetryLater(
+            "DrmSurface detached before steady-state GBM submit".to_owned(),
+        ));
+    };
+    let spec = CompositedPlanesSpec {
+        connector_name: &slot.name,
+        desired_vrr: ctx.desired_vrr,
+        output_size: args.output_u32,
+        primary_fb: args.fb_handle,
+        primary_transform: primary_plan.kms_transform,
+        primary_fence: args.in_fence.as_ref().map(AsFd::as_fd),
+        primary_damage_clips: damage_clips_blob.as_ref().map(PlaneDamageClips::blob),
+        previously_active_overlays: &slot.active_overlay_planes,
+        first_frame: slot.first_frame,
+    };
+    let queue_res = if slot.hdr_enabled {
+        queue_hdr_composited_planes(
+            &rt.drm,
+            slot.crtc,
+            surface,
+            &mut slot.vrr,
+            &mut slot.hw_cursor,
+            spec,
+        )
+        .map_err(|err| {
+            slot.damage_tracker.invalidate_full();
+            match err {
+                super::hdr::commit::HdrPlaneCommitError::Busy => CompositedFrameError::Busy,
+                super::hdr::commit::HdrPlaneCommitError::Failed(msg) => {
+                    CompositedFrameError::RetryLater(format!(
+                        "DRM HDR commit failed for composited GBM frame: {msg}"
+                    ))
+                }
+            }
+        })
+    } else {
+        queue_composited_planes(surface, &mut slot.vrr, &mut slot.hw_cursor, spec).map_err(|err| {
+            // Conservatively reset damage history on failed/EBUSY commits so the rendered
+            // swapchain slot cannot desynchronize buffer ages or scanout state on retry.
+            slot.damage_tracker.invalidate_full();
+            if is_drm_error_busy(&err) {
+                CompositedFrameError::Busy
+            } else {
+                CompositedFrameError::RetryLater(format!(
+                    "DRM commit/page_flip failed for composited GBM frame: {err}"
+                ))
+            }
+        })
+    };
+    let cursor_failed = queue_res?;
 
     record_composited_dmabuf_submitted(
         rt,
@@ -632,14 +795,14 @@ fn build_dmabuf_damage_clips_blob(
         slot.vrr.plan_commit(desired_vrr),
         VrrCommitPlan::Unchanged { .. }
     );
-    let steady_state = !slot.first_frame && !slot.drm_surface.commit_pending() && vrr_unchanged;
+    let steady_state = !slot.first_frame && !slot.has_pending_modeset_commit() && vrr_unchanged;
     let scanout_clips = steady_state
         .then(|| damage_plan.and_then(|plan| plan.scanout_damage_clips.as_deref()))
         .flatten();
     build_primary_plane_damage_clips(
         drm_fd,
         PrimaryDamageClipTarget {
-            is_legacy: slot.drm_surface.is_legacy(),
+            is_legacy: slot.surface_is_legacy(),
             supports_fb_damage_clips: slot.primary_fb_damage_clips_prop.is_some(),
             output_size: output_u32,
         },

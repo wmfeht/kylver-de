@@ -593,6 +593,24 @@ pub const BUILTIN_KEYBINDS: &[KeybindSpec] = &[
         allow_when_locked: false,
         repeatable: false,
     },
+    KeybindSpec {
+        id: "hdr_popover_toggle",
+        category: KeybindCategory::SystemOverlays,
+        label: "Toggle Live HDR Controls",
+        description: "Open or close the live per-window and display HDR controls popover.",
+        default_chord: "Mod+H",
+        allow_when_locked: false,
+        repeatable: false,
+    },
+    KeybindSpec {
+        id: "hdr_output_toggle",
+        category: KeybindCategory::SystemOverlays,
+        label: "Toggle Display HDR",
+        description: "Toggle binary HDR mode on the focused display output.",
+        default_chord: "Mod+Ctrl+Shift+H",
+        allow_when_locked: false,
+        repeatable: false,
+    },
 ];
 
 /// Looks up a built-in [`KeybindSpec`] by canonical action ID.

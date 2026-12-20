@@ -140,6 +140,9 @@ impl KylverState {
 
         let (removed, unmirrored) = self.outputs.remove_output(&self.display_handle, id)?;
         let _ = self.gamma_control.handle_output_removed(id);
+        self.color_management.mark_output_inert(id);
+        self.last_force_hdr_capable.remove(&id);
+        self.prune_pending_confirmation_for(id, &removed.info.name);
         self.clear_output_vblank(id);
         self.image_capture.handle_output_removed(&removed.info.name);
 
@@ -149,6 +152,7 @@ impl KylverState {
         self.dispatch(Action::OutputRemoved { id });
 
         let closed_panels = self.shell.close_panels_for_output(id);
+        self.close_hdr_popover_if_pinned_to(id);
         let new_focused = self.core.focused_output();
         self.reanchor_unpinned_panels_to(new_focused);
         self.last_broadcast_dpms.remove(&removed.info.name);
@@ -211,9 +215,13 @@ impl KylverState {
     ) {
         if !reconf.enabled {
             self.session_lock.handle_output_removed(id);
+            self.prune_pending_confirmation_for(id, &reconf.summary.name);
         }
         if !reconf.is_independent {
             let _ = self.gamma_control.handle_output_disabled(id);
+        }
+        if !reconf.is_independent || reconf.name_changed {
+            self.color_management.mark_output_inert(id);
         }
         self.invalidate_capture_for_reconfigure(reconf, old_name);
         let gamma_active = reconf.is_independent && self.gamma_control.has_active_lut(id);
@@ -260,6 +268,7 @@ impl KylverState {
         }
         if !reconf.is_independent {
             let _ = self.shell.close_panels_for_output(id);
+            self.close_hdr_popover_if_pinned_to(id);
             let new_focused = self.core.focused_output();
             self.reanchor_unpinned_panels_to(new_focused);
             self.sync_shell_keyboard_focus();
@@ -418,7 +427,7 @@ impl KylverState {
         self.dispatch(Action::OutputUpdated(core_spec));
     }
 
-    pub(super) fn reanchor_unpinned_panels_to(&mut self, target_id: OutputId) {
+    pub(crate) fn reanchor_unpinned_panels_to(&mut self, target_id: OutputId) {
         let Some((target_wl, width, height, scale_120, name)) = self
             .outputs
             .get(target_id)

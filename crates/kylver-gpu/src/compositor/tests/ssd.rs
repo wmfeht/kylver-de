@@ -37,6 +37,7 @@ fn windows<'a>(a: &'a [Instance], b: &'a [Instance]) -> [SceneItem<'a>; 2] {
             },
             instances: a,
             content_revision: None,
+            color_uniforms: None,
         }),
         SceneItem::SsdOverlay(SsdDrawItem {
             window_id: WindowId(2),
@@ -46,6 +47,7 @@ fn windows<'a>(a: &'a [Instance], b: &'a [Instance]) -> [SceneItem<'a>; 2] {
             },
             instances: b,
             content_revision: None,
+            color_uniforms: None,
         }),
     ]
 }
@@ -139,6 +141,7 @@ impl BannerScene {
                 },
                 instances: instances_a,
                 content_revision: None,
+                color_uniforms: None,
             }),
             SceneItem::SsdOverlay(SsdDrawItem {
                 window_id: WindowId(9),
@@ -148,6 +151,7 @@ impl BannerScene {
                 },
                 instances: instances_a_quartz,
                 content_revision: None,
+                color_uniforms: None,
             }),
         ];
 
@@ -335,6 +339,7 @@ fn revision(instances: &[Instance], revision: u64, (width, height): (f32, f32)) 
         },
         instances,
         content_revision: Some(revision),
+        color_uniforms: None,
     })
 }
 

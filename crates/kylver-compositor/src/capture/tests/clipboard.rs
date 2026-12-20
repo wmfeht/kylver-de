@@ -227,6 +227,7 @@ fn assert_clipboard_denials(state: &mut KylverState, shot_path: &Path, disk_png:
         .async_tx
         .send(AsyncCaptureCompletion::ScreenshotSaved {
             path: shot_path.to_string_lossy().into_owned(),
+            hdr_path: None,
             width: 48,
             height: 32,
             png_bytes: Some(disk_png),
@@ -248,6 +249,7 @@ fn assert_clipboard_denials(state: &mut KylverState, shot_path: &Path, disk_png:
         .async_tx
         .send(AsyncCaptureCompletion::ScreenshotSaved {
             path: shot_path.to_string_lossy().into_owned(),
+            hdr_path: None,
             width: 48,
             height: 32,
             png_bytes: Some(vec![0x89; MAX_PERSISTED_MIME_BYTES + 1]),

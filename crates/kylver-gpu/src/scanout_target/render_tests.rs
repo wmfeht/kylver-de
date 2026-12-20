@@ -95,6 +95,7 @@ pub(super) fn make_live_vulkan_test_scanout_slot(ctx: &VulkanHostContext) -> Sca
         raw_image,
         supports_sampling: false,
         supports_copy_src: true,
+        swaps_red_blue: false,
         generation: 1,
         contents_defined: AtomicBool::new(false),
     }

@@ -71,6 +71,8 @@ type KylverActions = {
 	toggle_bar: () -> ActionSpec,
 	open_power_menu: () -> ActionSpec,
 	open_shell_modal: (modal_id: string, args: { [string]: any }?) -> ActionSpec,
+	toggle_hdr_popover: () -> ActionSpec,
+	toggle_focused_output_hdr: () -> ActionSpec,
 }
 
 type KylverApi = {
@@ -327,6 +329,12 @@ function Keybinds.setup(kylver: KylverApi)
 	end)
 	bind_defaults("keybinds_cheatsheet", { "Mod+Slash" }, function(_ctx)
 		return { kylver.action.open_shell_modal("menu.keybindings") }
+	end)
+	bind_defaults("hdr_popover_toggle", { "Mod+H" }, function(_ctx)
+		return { kylver.action.toggle_hdr_popover() }
+	end)
+	bind_defaults("hdr_output_toggle", { "Mod+Ctrl+Shift+H" }, function(_ctx)
+		return { kylver.action.toggle_focused_output_hdr() }
 	end)
 
 	-- Session lock and logout/quit

@@ -74,6 +74,7 @@ fn stashed_terminal() -> WindowSummary {
         geometry: [12, 42, 1260, 1386],
         stashed: true,
         suspend_state: "wayland_suspended".to_owned(),
+        ..WindowSummary::default()
     }
 }
 

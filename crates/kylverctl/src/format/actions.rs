@@ -7,6 +7,7 @@ use kylver_protocol::ipc::{
 };
 use serde_json::Value;
 
+use super::hdr::default_hdr_confirmation;
 use super::sync::default_sync_confirmation;
 
 pub(super) fn format_action_confirmation(
@@ -82,6 +83,7 @@ fn default_action_confirmation(request: &ControlRequest) -> String {
         ControlRequest::Dpms { action, .. } => dpms_confirmation(action),
         ControlRequest::Input { command } => input_confirmation(command),
         ControlRequest::Sync { command } => default_sync_confirmation(command),
+        ControlRequest::Hdr { command } => default_hdr_confirmation(command),
         ControlRequest::Quit => "Compositor shutdown requested".to_owned(),
     }
 }
@@ -174,7 +176,19 @@ fn monitor_confirmation(command: &MonitorCommand) -> String {
     match command {
         MonitorCommand::List => "No monitors connected.".to_owned(),
         MonitorCommand::Get { .. } => "No monitor found.".to_owned(),
+        MonitorCommand::Set {
+            name,
+            hdr: Some(true),
+            confirm: false,
+            ..
+        } => {
+            format!(
+                "HDR enabled temporarily on {name} — confirm within 15s (kylverctl monitor confirm {name})"
+            )
+        }
         MonitorCommand::Set { name, .. } => format!("Updated monitor {name}"),
+        MonitorCommand::Confirm { name } => format!("Confirmed HDR on monitor {name}"),
+        MonitorCommand::Revert { name } => format!("Reverted monitor {name} to SDR"),
     }
 }
 

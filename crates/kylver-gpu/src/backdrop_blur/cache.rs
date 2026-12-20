@@ -5,8 +5,9 @@ use super::passes::Destination;
 use super::plan::RegionPlan;
 use super::{
     BackdropBlurPipeline, BackdropBlurRegion, BackdropCacheKey, BackdropContentFingerprint,
-    BlurPassStats, CachedBackdropQuad, GpuError, MAX_BLUR_RADIUS_PX, RenderInput,
+    BlurColorTarget, BlurPassStats, CachedBackdropQuad, GpuError, MAX_BLUR_RADIUS_PX, RenderInput,
 };
+use crate::compositor::QuadColorUniforms;
 
 static NEXT_CACHED_BACKDROP_GENERATION: AtomicU64 = AtomicU64::new(1);
 
@@ -41,6 +42,8 @@ pub(super) struct CachedRegionSignature {
     shadow_radius_bits: u32,
     shadow_offset_bits: [u32; 2],
     shadow_color_bits: [u32; 4],
+    hdr_white_nits_bits: u32,
+    hdr_eotf_key: (u32, u32),
     content_fingerprint: BackdropContentFingerprint,
 }
 
@@ -50,7 +53,21 @@ impl CachedRegionSignature {
         target_format: wgpu::TextureFormat,
         region: &BackdropBlurRegion,
         content_fingerprint: BackdropContentFingerprint,
+        color_target: BlurColorTarget,
     ) -> Self {
+        let (hdr_white_nits_bits, hdr_eotf_key) = match color_target {
+            BlurColorTarget::AutoFromFormat => (0, (0, 0)),
+            BlurColorTarget::HdrLinearBt2020 {
+                white_nits,
+                sdr_eotf,
+            } => {
+                let (mode, gamma) = QuadColorUniforms::sdr_eotf_params(sdr_eotf);
+                (
+                    canonical_f32_bits(white_nits),
+                    (mode.saturating_add(1), canonical_f32_bits(gamma)),
+                )
+            }
+        };
         Self {
             output_size,
             target_format,
@@ -80,6 +97,8 @@ impl CachedRegionSignature {
                 canonical_f32_bits(region.shadow_color[2]),
                 canonical_f32_bits(region.shadow_color[3]),
             ],
+            hdr_white_nits_bits,
+            hdr_eotf_key,
             content_fingerprint,
         }
     }
@@ -215,6 +234,7 @@ impl BackdropBlurPipeline {
             target_format,
             phys_region,
             content_fingerprint,
+            self.color_target,
         );
         if let Some(quad) = self.matching_quad(key, signature) {
             stats.backdrop_cache_hits = 1;

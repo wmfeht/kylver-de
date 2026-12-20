@@ -2,6 +2,7 @@ use serde::de::DeserializeOwned;
 
 use super::*;
 
+mod hdr;
 mod requests;
 mod snapshots;
 mod sync;

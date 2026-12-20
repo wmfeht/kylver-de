@@ -4,9 +4,10 @@ use std::collections::HashMap;
 
 use kylver_core::{Rect, WindowPose};
 use kylver_gpu::{
-    BackdropBlurRegion, BackdropCacheKey, BackdropContentFingerprint, CachedBackdropQuad,
-    ClientBufferId, DmabufImportCache, MAX_SHADOW_RADIUS_PX, MemfdPanelHost, OutputTransform,
-    SceneItem, SceneQuad, SceneTextureKey, ShmTextureCache, SsdDrawItem, backdrop_blur_halo_px,
+    BackdropBlurRegion, BackdropCacheKey, BackdropContentFingerprint, BlurColorTarget,
+    CachedBackdropQuad, ClientBufferId, DmabufImportCache, MAX_SHADOW_RADIUS_PX, MemfdPanelHost,
+    OutputTransform, QuadColorUniforms, SceneItem, SceneQuad, SceneTextureKey, ShmTextureCache,
+    SsdDrawItem, backdrop_blur_halo_px,
 };
 
 use super::types::SOFTWARE_CURSOR_BUFFER_ID;
@@ -28,6 +29,7 @@ pub(super) struct BackdropOutputGeometry {
     pub(super) scene_scale: f32,
     pub(super) scene_transform: OutputTransform,
     pub(super) target_format: wgpu::TextureFormat,
+    pub(super) color_target: BlurColorTarget,
     pub(super) clear_color: [f32; 4],
 }
 
@@ -326,6 +328,19 @@ fn mix_backdrop_header(
     h.mix_f32(geometry.scene_scale);
     h.mix_u64(transform_discriminant(geometry.scene_transform));
     h.mix_u64(u64::from(geometry.target_format.is_srgb()));
+    match geometry.color_target {
+        BlurColorTarget::AutoFromFormat => h.mix_u64(0),
+        BlurColorTarget::HdrLinearBt2020 {
+            white_nits,
+            sdr_eotf,
+        } => {
+            let (eotf_mode, eotf_gamma) = QuadColorUniforms::sdr_eotf_params(sdr_eotf);
+            h.mix_u64(1);
+            h.mix_f32(white_nits);
+            h.mix_u32(eotf_mode);
+            h.mix_f32(eotf_gamma);
+        }
+    }
     h.mix_f32_slice(&geometry.clear_color);
     h.mix_rect(phys_region.rect);
     h.mix_f32(phys_region.corner_radius_px);
@@ -458,6 +473,7 @@ fn mix_textured_quad_item(
     } else {
         h.mix_u64(0);
     }
+    super::hdr_resolve::mix_backdrop_color_uniforms(h, quad.color_uniforms);
     mix_texture_key(h, texture, caches);
 }
 
@@ -466,6 +482,7 @@ fn mix_ssd_overlay_item(h: &mut BackdropFingerprintHasher, ssd: &SsdDrawItem<'_>
     h.mix_u64(ssd.window_id.0);
     h.mix_pose(&ssd.pose);
     h.mix_u64(ssd.instances.len() as u64);
+    super::hdr_resolve::mix_backdrop_color_uniforms(h, ssd.color_uniforms);
     if let Some(rev) = ssd.content_revision {
         h.mix_u64(1);
         h.mix_u64(rev);
@@ -496,11 +513,21 @@ fn mix_scene_item(
             pose,
             corner_radius_px,
             color,
+            clip_rect,
+            color_uniforms,
         } => {
             h.mix_u64(1);
             h.mix_pose(pose);
             h.mix_f32(*corner_radius_px);
             h.mix_f32_slice(color);
+            if let Some(clip) = clip_rect {
+                h.mix_u64(1);
+                h.mix_rect(clip.rect);
+                h.mix_f32(clip.corner_radius_px);
+            } else {
+                h.mix_u64(0);
+            }
+            super::hdr_resolve::mix_backdrop_color_uniforms(h, *color_uniforms);
         }
         SceneItem::TexturedQuad { texture, quad } => {
             mix_textured_quad_item(h, *texture, quad, caches);

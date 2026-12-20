@@ -32,10 +32,13 @@ use super::{
         WindowEmitCtx, emit_managed_windows_layer, emit_override_redirect_layer,
         emit_xdg_popups_layer,
     },
-    targets::{submit_stage_b_commands, take_or_create_intermediate_target_fields},
+    targets::{
+        encode_hdr_resolve_pass_inner, return_stage2_hdr_target, select_stage2_hdr_target,
+        submit_stage_b_commands, take_or_create_intermediate_target_fields,
+    },
     types::{
-        BLUR_INTERMEDIATE_SOURCE_ID, OutputRenderTargetSpec, StageBFrameReport,
-        StageBRenderOptions, StageBSubmitHooks,
+        BLUR_HDR_SCENE_SOURCE_ID, BLUR_INTERMEDIATE_SOURCE_ID, OutputRenderTargetSpec,
+        StageBFrameReport, StageBRenderOptions, StageBSubmitHooks,
     },
 };
 
@@ -175,7 +178,8 @@ fn compute_partial_damage_plan(
         scene_output_id: vp.scene_output_id,
         target_workspace: prepared.target_workspace,
         theme_revision: prepared.theme_revision
-            ^ state.decoration_registry.revision().rotate_left(32),
+            ^ state.decoration_registry.revision().rotate_left(32)
+            ^ prepared.hdr_ctx.hdr_global_hash,
         wallpaper_generations: host.wallpapers.generations(vp.scene_output_id),
         has_fullscreen: prepared.has_fullscreen,
         active_color_matrix: vp.active_color_matrix,
@@ -185,6 +189,7 @@ fn compute_partial_damage_plan(
         overview_active: prepared.overview_active,
         isolating_window,
         is_workspace_sliding: state.reconciler.is_workspace_sliding(),
+        hdr_ctx: &prepared.hdr_ctx,
     });
     let plan = damage_hook
         .tracker
@@ -265,6 +270,7 @@ where
         panel_host,
         synced: &prepared.synced,
         viewport: vp,
+        hdr_ctx: &prepared.hdr_ctx,
         window_ssd_specs: &prepared.window_ssd_specs,
         ssd_instances: &prepared.ssd_instances,
         ssd_metrics: prepared.colors.ssd_metrics,
@@ -321,6 +327,7 @@ impl StageBSceneHost {
             pending_items,
             state,
             &prepared.viewport,
+            &prepared.hdr_ctx,
             (&prepared.synced, isolating_window),
         );
         emit_dnd_and_cursor_layers(
@@ -329,6 +336,7 @@ impl StageBSceneHost {
                 state,
                 synced: &prepared.synced,
                 viewport: &prepared.viewport,
+                hdr_ctx: &prepared.hdr_ctx,
                 software_cursor_metrics: prepared.software_cursor_metrics,
                 ssd_hover_cursor: self.ssd_hover.cursor_icon(),
                 overview_active: prepared.overview_active,
@@ -356,6 +364,7 @@ impl StageBSceneHost {
                 scene_scale: vp.scene_scale,
                 scene_transform: vp.scene_transform,
                 target_format,
+                color_target: prepared.hdr_ctx.blur_color_target(),
                 clear_color: prepared.colors.clear_color,
             },
             deco_external_gens,
@@ -419,6 +428,8 @@ impl StageBSceneHost {
                 pose: screen_pose(preview_rect, 1.0),
                 corner_radius_px: 0.0,
                 color: prepared.colors.drop_preview_color,
+                clip_rect: None,
+                color_uniforms: None,
             });
         }
         emit_bell_and_overview_huds(&mut pending_items, &ov_ctx);
@@ -436,14 +447,15 @@ impl StageBSceneHost {
         spec: OutputRenderTargetSpec,
         options: StageBRenderOptions,
     ) -> bool {
-        if !state.capture.is_frozen() && !self.frozen_outputs.is_empty() {
+        if !state.capture.is_frozen() && self.has_frozen_frames() {
             self.clear_frozen_frames();
         }
         let scene_output_id = spec.mirror_source.unwrap_or(spec.output_id);
         let live_full_frame = !options.exclude_capture_ui && options.only_window.is_none();
         live_full_frame
             && state.capture.is_frozen()
-            && self.frozen_outputs.contains_key(&scene_output_id)
+            && (self.frozen_outputs.contains_key(&scene_output_id)
+                || self.frozen_hdr_outputs.contains_key(&scene_output_id))
     }
 
     fn finish_stage2_and_submit(
@@ -508,8 +520,11 @@ impl StageBSceneHost {
         &mut self,
         ctx: &VulkanHostContext,
         vp: &OutputSceneViewport,
-        req_and_backdrops: (&FrameRenderRequest<'_>, &[PlannedPanelBackdrop]),
+        hdr_ctx: &super::hdr_resolve::OutputHdrFrameState,
+        req_and_backdrops: (&mut FrameRenderRequest<'_>, &[PlannedPanelBackdrop]),
     ) -> (
+        bool,
+        bool,
         bool,
         Option<super::targets::PooledRenderTarget>,
         Option<(u64, u64)>,
@@ -522,6 +537,35 @@ impl StageBSceneHost {
             .target
             .texture
             .is_some_and(|tex| tex.usage().contains(wgpu::TextureUsages::TEXTURE_BINDING));
+        if hdr_ctx.uses_hdr_scene {
+            let allow_direct_linear = !(any_dirty_blur && !target_supports_sampling);
+            let sel = select_stage2_hdr_target(
+                &mut self.intermediate_target,
+                req.hdr_scene_target.as_deref_mut(),
+                &mut self.next_target_generation,
+                ctx,
+                vp,
+                req.target.format,
+                allow_direct_linear,
+            );
+            let blur_key = sel.taken.as_ref().map_or_else(
+                || {
+                    req.options.target_source_key.filter(|&(source_id, _)| {
+                        source_id != BLUR_INTERMEDIATE_SOURCE_ID
+                            && source_id != BLUR_HDR_SCENE_SOURCE_ID
+                    })
+                },
+                |inter| Some((BLUR_HDR_SCENE_SOURCE_ID, inter.generation)),
+            );
+            return (
+                sel.use_intermediate,
+                sel.use_slot_hdr,
+                sel.just_allocated,
+                sel.taken,
+                blur_key,
+            );
+        }
+
         let use_intermediate = vp.mirror_letterbox.is_some()
             || vp.active_color_matrix.is_some()
             || (any_dirty_blur && !target_supports_sampling);
@@ -539,13 +583,20 @@ impl StageBSceneHost {
         });
         let blur_source_key = taken_intermediate.as_ref().map_or_else(
             || {
-                req.options
-                    .target_source_key
-                    .filter(|&(source_id, _)| source_id != BLUR_INTERMEDIATE_SOURCE_ID)
+                req.options.target_source_key.filter(|&(source_id, _)| {
+                    source_id != BLUR_INTERMEDIATE_SOURCE_ID
+                        && source_id != BLUR_HDR_SCENE_SOURCE_ID
+                })
             },
             |inter| Some((BLUR_INTERMEDIATE_SOURCE_ID, inter.generation)),
         );
-        (use_intermediate, taken_intermediate, blur_source_key)
+        (
+            use_intermediate,
+            false,
+            false,
+            taken_intermediate,
+            blur_source_key,
+        )
     }
 
     fn run_stage2_passes_and_resolve<'a>(
@@ -610,16 +661,32 @@ impl StageBSceneHost {
         let (state, panel_host_ref) = state_and_panels;
         let (encoder, req) = encoder_and_req;
         let ctx = panel_host_ref.context();
+        let scene_target_format = if prepared.hdr_ctx.uses_hdr_scene {
+            wgpu::TextureFormat::Rgba16Float
+        } else {
+            req.target.format
+        };
         let (pending_items, planned_backdrops) = self.collect_stage1_items(
             state,
             panel_host_ref,
-            (&prepared, req.target.format, req.options),
+            (&prepared, scene_target_format, req.options),
         );
 
         let any_dirty_backdrop = planned_backdrops.iter().any(|b| b.cached_hit.is_none());
         let vp = &prepared.viewport;
-        let (use_intermediate, taken_intermediate, blur_source_key) =
-            self.resolve_stage2_intermediate_setup(ctx, vp, (req, &planned_backdrops));
+        let (
+            use_intermediate,
+            use_slot_hdr_target,
+            hdr_target_just_allocated,
+            taken_intermediate,
+            blur_source_key,
+        ) = self.resolve_stage2_intermediate_setup(
+            ctx,
+            vp,
+            &prepared.hdr_ctx,
+            (req, &planned_backdrops),
+        );
+        let partial_damage_blocked = use_intermediate || hdr_target_just_allocated;
         let partial_render_damage = compute_partial_damage_plan(
             self,
             (state, panel_host_ref),
@@ -627,7 +694,7 @@ impl StageBSceneHost {
             (
                 &mut req.hooks,
                 req.options.only_window.is_some(),
-                use_intermediate,
+                partial_damage_blocked,
                 any_dirty_backdrop,
             ),
         );
@@ -636,8 +703,9 @@ impl StageBSceneHost {
             panel_host: panel_host_ref,
             viewport: vp,
             active_view: req.target.view,
-            target_format: req.target.format,
+            target_format: scene_target_format,
             clear_color: prepared.colors.clear_color,
+            hdr_chrome: prepared.hdr_ctx.frame_hdr_chrome(),
             blur_source_key,
             partial_render_damage: partial_render_damage.as_deref(),
         };
@@ -647,11 +715,69 @@ impl StageBSceneHost {
             clear_color: prepared.colors.clear_color,
         };
         let (drawn_dmabuf_set, drawn_dmabuf_ids, base_passes, total_blur_stats, extra_passes) =
-            self.run_stage2_passes_and_resolve(
-                pass_cfg,
-                (encoder, &resolve_target),
-                (pending_items, planned_backdrops, taken_intermediate),
-            );
+            if prepared.hdr_ctx.uses_hdr_scene {
+                let mut drawn_dmabuf_set = std::mem::take(&mut self.active_dmabuf_set_scratch);
+                drawn_dmabuf_set.clear();
+                let mut stage2 = new_stage2_encode_state(
+                    encoder,
+                    pending_items.len() + planned_backdrops.len(),
+                    drawn_dmabuf_set,
+                    pass_cfg.viewport.scene_phys_size,
+                );
+                let stage2_res = {
+                    let active_cfg = Stage2PassConfig {
+                        active_view: taken_intermediate
+                            .as_ref()
+                            .map_or(resolve_target.view, |t| &t.view),
+                        ..pass_cfg
+                    };
+                    self.encode_stage2_scene_and_backdrops(
+                        &active_cfg,
+                        &mut stage2,
+                        (pending_items, planned_backdrops),
+                    )
+                };
+                let extra = match taken_intermediate {
+                    None => stage2_res.map(|()| 0),
+                    Some(inter) => {
+                        let enc_res = stage2_res.and_then(|()| {
+                            encode_hdr_resolve_pass_inner(
+                                &mut self.hdr_output_pass,
+                                (ctx, stage2.encoder),
+                                (&prepared.hdr_ctx, vp, prepared.scene_hdr_peak_nits),
+                                (
+                                    &inter.view,
+                                    resolve_target.view,
+                                    resolve_target.format,
+                                    use_slot_hdr_target
+                                        .then_some(partial_render_damage.as_deref())
+                                        .flatten(),
+                                ),
+                            )
+                        });
+                        return_stage2_hdr_target(
+                            &mut self.intermediate_target,
+                            req.hdr_scene_target.as_deref_mut(),
+                            use_slot_hdr_target,
+                            inter,
+                        );
+                        enc_res
+                    }
+                };
+                (
+                    stage2.drawn_dmabuf_set,
+                    stage2.drawn_dmabuf_ids,
+                    stage2.scene_passes_encoded,
+                    stage2.total_blur_stats,
+                    extra,
+                )
+            } else {
+                self.run_stage2_passes_and_resolve(
+                    pass_cfg,
+                    (encoder, &resolve_target),
+                    (pending_items, planned_backdrops, taken_intermediate),
+                )
+            };
         let dirty_panels_encoded = prepared.dirty_panels_encoded;
         self.restore_prepared_scratch(prepared, drawn_dmabuf_set);
         let scene_passes_encoded = base_passes + extra_passes?;
@@ -710,8 +836,16 @@ impl StageBSceneHost {
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("kylver-stage-b-frame-encoder"),
                 });
-        let prepared =
-            self.prepare_frame_scene(state, panel_host, (&mut encoder, req.spec, req.options))?;
+        let prepared = self.prepare_frame_scene(
+            state,
+            panel_host,
+            (
+                &mut encoder,
+                req.spec,
+                req.options,
+                req.is_offscreen_capture,
+            ),
+        )?;
         let panel_host_ref: &MemfdPanelHost = &*panel_host;
         let (drawn_dmabuf_ids, scene_passes, blur_stats, use_intermediate, dirty_panels) = self
             .encode_stage2_and_resolve(

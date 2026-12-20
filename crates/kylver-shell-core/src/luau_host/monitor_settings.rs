@@ -46,6 +46,8 @@ fn monitor_command(snap: &ShellSnapshot, params: &Value) -> HostResult<MonitorCo
         None => None,
     };
 
+    let hdr = params.get("hdr").and_then(Value::as_bool);
+
     Ok(MonitorCommand::Set {
         name,
         width,
@@ -59,6 +61,9 @@ fn monitor_command(snap: &ShellSnapshot, params: &Value) -> HostResult<MonitorCo
         enabled,
         vrr,
         tearing,
+        hdr,
+        confirm: false,
+        suppress_confirm_popover: false,
     })
 }
 
@@ -80,6 +85,9 @@ fn update_fixture(
         enabled,
         vrr,
         tearing,
+        hdr,
+        confirm: _,
+        suppress_confirm_popover: _,
     } = command
     else {
         unreachable!("monitor_command only builds Set")
@@ -100,6 +108,7 @@ fn update_fixture(
     output.enabled = enabled.unwrap_or(output.enabled);
     output.vrr = vrr.unwrap_or(output.vrr);
     output.tearing = tearing.unwrap_or(output.tearing);
+    output.hdr_enabled = hdr.unwrap_or(output.hdr_enabled);
     if let Some(target) = mirror_of {
         output.mirror_of = (!target.is_empty()).then_some(target);
     }

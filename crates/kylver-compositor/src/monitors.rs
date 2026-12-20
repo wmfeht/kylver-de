@@ -2,9 +2,9 @@
 //! reconfiguration descriptors for `kylver-compositor`.
 
 use std::{
-    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 pub use kylver_gpu::TearingPolicy;
@@ -16,6 +16,8 @@ pub mod reflow;
 
 /// Default relative path under `$XDG_CONFIG_HOME` / `~/.config`.
 const MONITORS_CONFIG_REL: &str = "kylver/monitors.toml";
+
+static NEXT_MONITORS_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Persisted display configuration for a single Wayland/DRM output connector.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,6 +63,9 @@ pub struct SavedMonitorConfig {
     /// `"fullscreen_only"`, or `"on"`; defaults to `"off"`).
     #[serde(default)]
     pub vrr: VrrMode,
+    /// Whether binary per-output 10-bit PQ HDR mode is confirmed enabled (defaults to `false`).
+    #[serde(default)]
+    pub hdr: bool,
 }
 
 /// Live output reconfiguration request queued on [`crate::state::KylverState`] for the active
@@ -91,6 +96,8 @@ pub struct PendingOutputChange {
     pub vrr: VrrMode,
     /// Target asynchronous page-flip (tearing) policy for this output.
     pub tearing: TearingPolicy,
+    /// Target binary HDR mode for this output.
+    pub hdr: bool,
 }
 
 enum ConnectorError {
@@ -106,6 +113,14 @@ impl SavedMonitorConfig {
         }
         if name.len() != self.name.len() {
             self.name = name.to_owned();
+        }
+        if let Some(serial) = self.serial.as_deref() {
+            let trimmed = serial.trim();
+            if trimmed.is_empty() {
+                self.serial = None;
+            } else if trimmed.len() != serial.len() {
+                self.serial = Some(trimmed.to_owned());
+            }
         }
         let Some(mirror) = self.mirror_of.as_deref() else {
             return Ok(());
@@ -128,16 +143,75 @@ struct MonitorsFile {
     monitors: Vec<SavedMonitorConfig>,
 }
 
-/// Manages reading and writing `~/.config/kylver/monitors.toml`.
+/// Manages reading and writing `~/.config/kylver/monitors.toml` using serial-first in-memory
+/// `Vec` entries (100% backward-compatible with existing `[[monitors]]` files on disk).
 #[derive(Clone, Debug)]
 pub struct MonitorConfigStore {
     path: Option<PathBuf>,
-    entries: BTreeMap<String, SavedMonitorConfig>,
+    entries: Vec<SavedMonitorConfig>,
 }
 
 impl Default for MonitorConfigStore {
     fn default() -> Self {
         Self::load_default()
+    }
+}
+
+fn find_monitor_read_index(
+    entries: &[SavedMonitorConfig],
+    name: &str,
+    serial: Option<&str>,
+) -> Option<usize> {
+    let trimmed_name = name.trim();
+    let trimmed_serial = serial.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(req_serial) = trimmed_serial {
+        if let Some(idx) = entries
+            .iter()
+            .position(|cfg| cfg.serial.as_deref().map(str::trim) == Some(req_serial))
+        {
+            return Some(idx);
+        }
+        return entries.iter().position(|cfg| {
+            cfg.name.trim() == trimmed_name
+                && cfg.serial.as_deref().is_none_or(|s| s.trim().is_empty())
+        });
+    }
+    entries
+        .iter()
+        .position(|cfg| cfg.name.trim() == trimmed_name)
+}
+
+fn find_monitor_upsert_index(
+    entries: &[SavedMonitorConfig],
+    name: &str,
+    serial: Option<&str>,
+) -> Option<usize> {
+    let trimmed_name = name.trim();
+    let trimmed_serial = serial.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(req_serial) = trimmed_serial {
+        if let Some(idx) = entries
+            .iter()
+            .position(|cfg| cfg.serial.as_deref().map(str::trim) == Some(req_serial))
+        {
+            return Some(idx);
+        }
+        // Only upgrade an unnamed-serial entry with the same connector name; never clobber a
+        // conflicting non-empty serial.
+        return entries.iter().position(|cfg| {
+            cfg.name.trim() == trimmed_name
+                && cfg.serial.as_deref().is_none_or(|s| s.trim().is_empty())
+        });
+    }
+    entries.iter().position(|cfg| {
+        cfg.name.trim() == trimmed_name && cfg.serial.as_deref().is_none_or(|s| s.trim().is_empty())
+    })
+}
+
+fn upsert_entry(entries: &mut Vec<SavedMonitorConfig>, cfg: SavedMonitorConfig) {
+    if let Some(idx) = find_monitor_upsert_index(entries, &cfg.name, cfg.serial.as_deref()) {
+        entries[idx] = cfg;
+    } else {
+        entries.push(cfg);
     }
 }
 
@@ -164,7 +238,7 @@ impl MonitorConfigStore {
             Some(path) => Self::load_from_path(path),
             None => Self {
                 path: None,
-                entries: BTreeMap::new(),
+                entries: Vec::new(),
             },
         }
     }
@@ -180,8 +254,8 @@ impl MonitorConfigStore {
         }
     }
 
-    fn load_entries(path: &Path) -> BTreeMap<String, SavedMonitorConfig> {
-        let mut entries = BTreeMap::new();
+    fn load_entries(path: &Path) -> Vec<SavedMonitorConfig> {
+        let mut entries = Vec::new();
         let Ok(raw) = fs::read_to_string(path) else {
             return entries;
         };
@@ -205,7 +279,7 @@ impl MonitorConfigStore {
                     cfg.mirror_of = None;
                 }
             }
-            entries.insert(cfg.name.clone(), cfg);
+            upsert_entry(&mut entries, cfg);
         }
         entries
     }
@@ -215,7 +289,7 @@ impl MonitorConfigStore {
     pub const fn in_memory() -> Self {
         Self {
             path: None,
-            entries: BTreeMap::new(),
+            entries: Vec::new(),
         }
     }
 
@@ -225,28 +299,29 @@ impl MonitorConfigStore {
         self.path.as_deref()
     }
 
+    /// Returns all persisted monitor entries.
+    #[must_use]
+    pub fn entries(&self) -> &[SavedMonitorConfig] {
+        &self.entries
+    }
+
     /// Looks up the saved monitor configuration for connector `name`.
     #[must_use]
     pub fn get(&self, name: &str) -> Option<&SavedMonitorConfig> {
-        self.entries.get(name.trim())
+        let trimmed = name.trim();
+        self.entries.iter().find(|cfg| cfg.name.trim() == trimmed)
     }
 
-    /// Looks up a saved monitor configuration by connector `name`, falling back to matching a
-    /// non-empty EDID `serial` fingerprint when connector numbering changed (e.g. DisplayPort MST
-    /// dock re-enumeration).
+    /// Looks up a saved monitor configuration serial-first, falling back to connector `name` only
+    /// when `serial` is absent/empty or the matching name entry has no conflicting non-empty serial.
     #[must_use]
     pub fn get_for_output(&self, name: &str, serial: Option<&str>) -> Option<&SavedMonitorConfig> {
-        if let Some(exact) = self.entries.get(name) {
-            return Some(exact);
-        }
-        let trimmed_serial = serial.map(str::trim).filter(|s| !s.is_empty())?;
-        self.entries
-            .values()
-            .find(|cfg| cfg.serial.as_deref().map(str::trim) == Some(trimmed_serial))
+        find_monitor_read_index(&self.entries, name, serial).map(|idx| &self.entries[idx])
     }
 
-    /// Inserts or updates the saved configuration for `cfg.name` and atomically writes
-    /// `monitors.toml` when a backing path is configured.
+    /// Inserts or updates the saved configuration using serial-first in-place upsert (refreshing
+    /// `name` on serial match, never clobbering conflicting non-empty serials) and atomically
+    /// writes `monitors.toml` when a backing path is configured.
     ///
     /// # Errors
     /// Returns an error if `cfg.name` is empty or whitespace-only, if `cfg.mirror_of` targets
@@ -263,21 +338,30 @@ impl MonitorConfigStore {
         }
 
         if let Some(ref path) = self.path {
-            if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent)?;
+            let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+            if let Some(dir) = parent {
+                fs::create_dir_all(dir)?;
             }
+            let dir = parent.unwrap_or_else(|| Path::new("."));
             let mut next_entries = self.entries.clone();
-            next_entries.insert(cfg.name.clone(), cfg);
+            upsert_entry(&mut next_entries, cfg);
             let file = MonitorsFile {
-                monitors: next_entries.values().cloned().collect(),
+                monitors: next_entries.clone(),
             };
             let serialized = toml::to_string_pretty(&file)?;
-            let tmp_path = path.with_extension("toml.tmp");
-            fs::write(&tmp_path, serialized)?;
-            fs::rename(&tmp_path, path)?;
+            let seq = NEXT_MONITORS_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp_path = dir.join(format!(".monitors.toml.tmp.{}.{seq}", std::process::id()));
+            if let Err(err) = fs::write(&tmp_path, serialized) {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(err.into());
+            }
+            if let Err(err) = fs::rename(&tmp_path, path) {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(err.into());
+            }
             self.entries = next_entries;
         } else {
-            self.entries.insert(cfg.name.clone(), cfg);
+            upsert_entry(&mut self.entries, cfg);
         }
         Ok(())
     }
@@ -346,6 +430,7 @@ mod tests {
             serial: Some("CN0X92K4".to_owned()),
             tearing: TearingPolicy::Fullscreen,
             vrr: VrrMode::FullscreenOnly,
+            hdr: true,
         };
         store.upsert_and_save(cfg.clone()).expect("save monitors");
 
@@ -592,6 +677,104 @@ width = 800
                 .get("HDMI-A-1")
                 .and_then(|c| c.mirror_of.as_deref()),
             None
+        );
+    }
+
+    #[test]
+    fn legacy_monitors_toml_defaults_hdr_false_and_serial_first_upsert_never_clobbers() {
+        let tmp = TempDir::new().expect("tempdir");
+        let path = tmp.path().join("monitors.toml");
+        fs::write(
+            &path,
+            r#"
+[[monitors]]
+name = "DP-1"
+serial = "OLED-1"
+width = 3840
+height = 2160
+refresh_mhz = 120000
+"#,
+        )
+        .expect("write legacy monitors.toml");
+
+        let mut store = MonitorConfigStore::load_from_path(&path);
+        let oled = store.get("DP-1").expect("DP-1");
+        assert!(
+            !oled.hdr,
+            "legacy entry without hdr key must default to false"
+        );
+
+        // Re-enumerating the same serial under DP-3 refreshes `name` in place.
+        let mut moved = oled.clone();
+        moved.name = "DP-3".to_owned();
+        moved.hdr = true;
+        store
+            .upsert_and_save(moved)
+            .expect("refresh name on serial match");
+        assert_eq!(store.entries().len(), 1);
+        assert_eq!(store.entries()[0].name, "DP-3");
+        assert!(store.entries()[0].hdr);
+        assert!(store.get("DP-1").is_none());
+
+        // Conflicting non-empty serial on same connector name DP-3 must NOT clobber OLED-1.
+        store
+            .upsert_and_save(SavedMonitorConfig {
+                name: "DP-3".to_owned(),
+                serial: Some("IPS-2".to_owned()),
+                width: Some(2560),
+                height: Some(1440),
+                hdr: false,
+                ..SavedMonitorConfig::default()
+            })
+            .expect("insert conflicting serial");
+        assert_eq!(store.entries().len(), 2);
+        assert!(
+            store
+                .get_for_output("DP-3", Some("OLED-1"))
+                .expect("OLED-1")
+                .hdr
+        );
+        assert_eq!(
+            store
+                .get_for_output("DP-3", Some("IPS-2"))
+                .expect("IPS-2")
+                .width,
+            Some(2560)
+        );
+
+        // Unnamed monitor on reused port DP-3 must append cleanly without clobbering serial-bearing entries.
+        store
+            .upsert_and_save(SavedMonitorConfig {
+                name: "DP-3".to_owned(),
+                serial: None,
+                width: Some(1920),
+                height: Some(1080),
+                hdr: false,
+                ..SavedMonitorConfig::default()
+            })
+            .expect("insert unnamed DP-3");
+        assert_eq!(store.entries().len(), 3);
+        assert!(
+            store
+                .get_for_output("DP-3", Some("OLED-1"))
+                .expect("OLED-1 preserved")
+                .hdr
+        );
+        assert_eq!(
+            store
+                .get_for_output("DP-3", Some("IPS-2"))
+                .expect("IPS-2 preserved")
+                .width,
+            Some(2560)
+        );
+        assert_eq!(
+            store
+                .entries()
+                .iter()
+                .find(|c| c.serial.is_none())
+                .expect("unnamed entry appended")
+                .width,
+            Some(1920)
         );
     }
 }

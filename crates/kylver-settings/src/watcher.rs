@@ -29,6 +29,8 @@ pub enum ConfigChange {
     Input,
     /// `monitors.toml` or `night_light.toml` changed.
     Monitors,
+    /// `hdr.toml` changed.
+    Hdr,
     /// `$XDG_CONFIG_HOME/autostart/*.desktop` changed.
     Autostart,
     /// `sync.toml` changed (config/status refresh only; no plugin recompilation needed).
@@ -268,6 +270,7 @@ fn classify_root_file(name: &str) -> Option<ConfigChange> {
         "pins.toml" => Some(ConfigChange::Pins),
         "input.toml" => Some(ConfigChange::Input),
         "monitors.toml" | "night_light.toml" => Some(ConfigChange::Monitors),
+        "hdr.toml" => Some(ConfigChange::Hdr),
         "sync.toml" => Some(ConfigChange::SyncConfig),
         "sync" => Some(ConfigChange::Sync),
         _ => None,
@@ -326,6 +329,10 @@ mod tests {
         assert_eq!(
             ConfigWatcher::classify_path(root, &root.join("night_light.toml")),
             Some(ConfigChange::Monitors)
+        );
+        assert_eq!(
+            ConfigWatcher::classify_path(root, &root.join("hdr.toml")),
+            Some(ConfigChange::Hdr)
         );
         assert_eq!(
             ConfigWatcher::classify_path(root, &root.join("sync.toml")),

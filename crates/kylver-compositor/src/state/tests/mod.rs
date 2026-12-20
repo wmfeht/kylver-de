@@ -60,6 +60,7 @@ macro_rules! desktop_event {
 mod activation;
 mod commits_and_frames;
 mod gestures;
+mod hdr_input;
 mod keyboard;
 mod layout_and_config;
 mod modals_and_bell;

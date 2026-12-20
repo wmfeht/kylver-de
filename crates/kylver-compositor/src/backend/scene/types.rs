@@ -9,7 +9,8 @@ use std::{
 use kylver_core::{OutputId, Rect, Size, WindowId};
 use kylver_gpu::{
     AcquireSyncHandle, BlurPassStats, ClientBufferId, DecorationSurfaceId, ExplicitSyncPool,
-    OutputTransform, ReleaseSyncHandle, ScanoutSlot, SceneCompositorStats, SceneTextureKey,
+    OutputTargetEncoding, OutputTransform, ReleaseSyncHandle, ScanoutSlot, SceneCompositorStats,
+    SceneTextureKey,
 };
 use kylver_ssd::RenderMode;
 use smithay::{
@@ -18,7 +19,10 @@ use smithay::{
     utils::{Logical, Point},
 };
 
-use crate::backend::damage::{OutputDamageTracker, OutputFrameDamagePlan};
+use crate::{
+    backend::damage::{OutputDamageTracker, OutputFrameDamagePlan},
+    color_management::{SurfaceColorDescription, SurfaceColorRepresentation},
+};
 
 /// Duration of the Niri-style ease-out crossfade when a client commits a newly resized frame.
 pub const RESIZE_CROSSFADE_DURATION: Duration = Duration::from_millis(120);
@@ -45,6 +49,11 @@ pub(super) const FROZEN_CAPTURE_VIEW_ID: u64 = 2;
 /// with `source_id == BLUR_INTERMEDIATE_SOURCE_ID` (`u64::MAX`) are filtered out to prevent any
 /// bind-group namespace collision.
 pub(super) const BLUR_INTERMEDIATE_SOURCE_ID: u64 = u64::MAX;
+
+/// Reserved [`kylver_gpu::BackdropBlurPipeline`] source ID for persistent linear BT.2020
+/// `Rgba16Float` HDR scene targets (`slot.hdr_scene_target`, nested simulated HDR target, or
+/// internal `Rgba16Float` intermediate). Filtered out of caller-supplied `target_source_key`s.
+pub(super) const BLUR_HDR_SCENE_SOURCE_ID: u64 = u64::MAX - 1;
 
 /// Semi-transparent backdrop scrim rendered behind managed windows while overview mode is active.
 pub(super) const OVERVIEW_SCRIM_COLOR: [f32; 4] = [0.03, 0.04, 0.06, 0.38];
@@ -123,6 +132,12 @@ pub struct OutputRenderTargetSpec {
     /// Optional 3×3 row-major RGB color transformation matrix (Night Light shader fallback when
     /// hardware CRTC `CTM` is unavailable). `None` or identity executes zero extra passes.
     pub color_matrix: Option<[f32; 9]>,
+    /// Final output encoding strategy (`SdrSrgb` for SDR outputs, `HdrPqScanout` /
+    /// `HdrLinearBt2020` / `SdrDirectBypass` for HDR paths).
+    pub target_encoding: OutputTargetEncoding,
+    /// When `true` alongside [`OutputTargetEncoding::HdrPqScanout`], swaps red and blue channels
+    /// during final PQ encode (for `XR30` / `AR30` scanout slots).
+    pub hdr_swap_rb: bool,
 }
 
 impl OutputRenderTargetSpec {
@@ -138,6 +153,8 @@ impl OutputRenderTargetSpec {
             transform: OutputTransform::Normal,
             mirror_source: None,
             color_matrix: None,
+            target_encoding: OutputTargetEncoding::SdrSrgb,
+            hdr_swap_rb: false,
         }
     }
 
@@ -360,6 +377,10 @@ pub struct ResolvedSurfaceBuffer {
     pub buffer_transform: OutputTransform,
     /// Whether the surface is fully opaque (opaque pixel format or full-surface opaque region).
     pub is_opaque: bool,
+    /// Full-precision RGBA components for `wp_single_pixel_buffer_v1` buffers so HDR scenes
+    /// bypass 8-bit `SinglePixelTextureCache` quantization and damage hashing detects changes
+    /// within the same 8-bit bucket.
+    pub(super) single_pixel_u32: Option<[u32; 4]>,
     /// Retained Smithay `Buffer` (`Arc<InnerBuffer>`) handle for zero-copy DMA-BUF surfaces so
     /// resize crossfades keep the previous DMA-BUF alive (delaying `wl_buffer::release`) until the
     /// fade expires.
@@ -393,6 +414,9 @@ pub(super) struct StageBWindowSnapshot {
     pub(super) surface_size: (i32, i32),
     pub(super) src_uv: Rect,
     pub(super) geo_offset: Point<i32, Logical>,
+    pub(super) color_desc: Option<SurfaceColorDescription>,
+    pub(super) color_repr: SurfaceColorRepresentation,
+    pub(super) is_10bit_buffer: bool,
     pub(super) held_buffer: Option<RendererBuffer>,
 }
 
@@ -402,6 +426,9 @@ pub(super) struct StageBResizeCrossfade {
     pub(super) old_surface_size: (i32, i32),
     pub(super) old_src_uv: Rect,
     pub(super) old_geo_offset: Point<i32, Logical>,
+    pub(super) old_color_desc: Option<SurfaceColorDescription>,
+    pub(super) old_color_repr: SurfaceColorRepresentation,
+    pub(super) old_is_10bit_buffer: bool,
     pub(super) _held_buffer: Option<RendererBuffer>,
     pub(super) started_at: Instant,
     pub(super) duration: Duration,
@@ -413,6 +440,9 @@ pub(super) struct ActiveCrossfadeDraw {
     pub(super) surface_size: (i32, i32),
     pub(super) src_uv: Rect,
     pub(super) geo_offset: Point<i32, Logical>,
+    pub(super) color_desc: Option<SurfaceColorDescription>,
+    pub(super) color_repr: SurfaceColorRepresentation,
+    pub(super) is_10bit_buffer: bool,
     pub(super) alpha: f32,
 }
 

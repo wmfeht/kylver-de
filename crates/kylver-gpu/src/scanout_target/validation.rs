@@ -25,7 +25,8 @@ pub(super) fn validate_dimensions(width: u32, height: u32, max_dim: u32) -> Resu
 ///
 /// Requires `VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT`, exact `drmFormatModifierPlaneCount` match,
 /// and `VK_FORMAT_FEATURE_DISJOINT_BIT` when `is_disjoint` is `true`. Reports optional
-/// `SAMPLED_IMAGE` and `TRANSFER_SRC` capabilities in [`ScanoutModifierCaps`].
+/// `SAMPLED_IMAGE | SAMPLED_IMAGE_FILTER_LINEAR` and `TRANSFER_SRC` capabilities in
+/// [`ScanoutModifierCaps`].
 ///
 /// # Errors
 /// Returns [`GpuError::ScanoutTarget`] if the modifier is unsupported, lacks
@@ -65,16 +66,22 @@ pub fn validate_scanout_modifier_props(
         )));
     }
 
+    let required_sample_features =
+        vk::FormatFeatureFlags::SAMPLED_IMAGE | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR;
     Ok(ScanoutModifierCaps {
-        supports_sampled: features.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE),
+        supports_sampled: features.contains(required_sample_features),
         supports_transfer_src: features.contains(vk::FormatFeatureFlags::TRANSFER_SRC),
     })
 }
 
 /// Validates a [`ScanoutDmabufDesc`] purely on the CPU before touching Vulkan.
+///
+/// Red/blue-swapped 10-bit formats (`XR30`/`AR30`) are accepted only when `allow_swap_rb` is
+/// `true` (for HDR encode passes that perform the channel swap explicitly in shader code).
 pub(super) fn validate_scanout_desc(
     desc: &ScanoutDmabufDesc<'_>,
     max_texture_dimension_2d: u32,
+    allow_swap_rb: bool,
 ) -> Result<ClientFormatInfo, GpuError> {
     validate_dimensions(desc.width, desc.height, max_texture_dimension_2d)?;
 
@@ -86,7 +93,7 @@ pub(super) fn validate_scanout_desc(
         ))
     })?;
 
-    if format_info.swaps_red_blue() {
+    if format_info.swaps_red_blue() && !allow_swap_rb {
         return Err(GpuError::ScanoutTarget(format!(
             "scanout DRM FourCC {:#010x} ({:?}) requires red/blue channel swizzle unsupported for direct wgpu color attachment rendering",
             desc.fourcc,

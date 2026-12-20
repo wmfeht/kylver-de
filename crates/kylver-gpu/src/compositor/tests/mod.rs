@@ -66,6 +66,9 @@ fn create_rgba_texture(
 
 mod clipping;
 mod damage;
+mod hdr;
+mod hdr_coverage;
+mod hdr_paths;
 mod output;
 mod panels;
 mod ssd;
@@ -102,6 +105,8 @@ fn solid(rect: Rect, color: [f32; 4]) -> SceneItem<'static> {
         },
         corner_radius_px: 0.0,
         color,
+        clip_rect: None,
+        color_uniforms: None,
     }
 }
 

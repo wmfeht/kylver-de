@@ -137,4 +137,16 @@ pub enum Effect {
         /// Optional JSON-encoded structured argument object forwarded to the modal.
         args_json: Option<String>,
     },
+    /// Toggle the live HDR controls popover targeting `target_window` on `output`.
+    ToggleHdrPopover {
+        /// Focused non-stashed window ID when present (`None` opens directly on Display Output).
+        target_window: Option<WindowId>,
+        /// Target display output identifier.
+        output: OutputId,
+    },
+    /// Toggle binary HDR mode on `output` via the compositor's 15-second confirmation guard.
+    ToggleOutputHdr {
+        /// Target display output identifier.
+        output: OutputId,
+    },
 }

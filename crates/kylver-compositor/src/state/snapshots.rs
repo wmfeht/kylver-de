@@ -67,6 +67,26 @@ impl KylverState {
             .collect()
     }
 
+    /// Returns [`kylver_protocol::ipc::OutputSummary`] entries enriched with live calibrated
+    /// `effective_peak_nits` and active `hdr_revert_remaining_secs` countdowns.
+    #[must_use]
+    pub fn enriched_output_summaries(&self) -> Vec<kylver_protocol::ipc::OutputSummary> {
+        let mut outputs = self.ordered_output_summaries();
+        let now = std::time::Instant::now();
+        for out in &mut outputs {
+            if let Some(managed) = self.outputs.output_by_name(&out.name) {
+                let serial = (!out.serial.trim().is_empty()).then_some(out.serial.as_str());
+                let edid = crate::color_management::edid_calibration_from_summary(out);
+                let cal = self
+                    .hdr_store
+                    .effective_calibration(&out.name, serial, edid);
+                out.effective_peak_nits = cal.effective_peak_nits.round() as u32;
+                out.hdr_revert_remaining_secs = self.hdr_revert_remaining_secs(managed.id, now);
+            }
+        }
+        outputs
+    }
+
     /// Builds a structured [`CompositorSnapshot`] reflecting live workspaces, layouts, open
     /// windows, outputs, theme metadata, and mounted `kylver-shell` panels.
     #[must_use]
@@ -74,7 +94,7 @@ impl KylverState {
         let theme = self.theme_store.snapshot();
         let roundness_percent = (theme.tokens.roundness * 100.0).round().clamp(0.0, 200.0) as u16;
         let perf_snap = self.perf.snapshot();
-
+        let outputs = self.enriched_output_summaries();
         CompositorSnapshot {
             wayland_display: self.socket_name.clone(),
             xwayland_display: self.xwayland_display.clone(),
@@ -88,7 +108,7 @@ impl KylverState {
             workspace_count: self.core.workspace_count(),
             workspaces: self.build_workspace_snapshots(),
             windows: self.window_summaries(),
-            outputs: self.ordered_output_summaries(),
+            outputs,
             panels: self.shell.panel_summaries(),
             capture: self.capture.status_snapshot(),
             overview: self.build_overview_snapshot(),
@@ -188,6 +208,30 @@ impl KylverState {
                     (vis_w_f.round() as i32).max(0),
                     (vis_h_f.round() as i32).max(0),
                 ];
+                let output_id = self
+                    .core
+                    .output_for_window(id)
+                    .or_else(|| self.focused_output().map(|m| m.id));
+                let output_name = output_id
+                    .and_then(|oid| self.outputs.get(oid))
+                    .map(|m| m.info.name.clone())
+                    .unwrap_or_default();
+                let (content_is_hdr, content_transfer, content_primaries, content_max_nits) =
+                    self.window_content_color_telemetry(id);
+                let resolved_hdr =
+                    output_id.and_then(|oid| self.resolve_window_hdr_on_output(id, oid));
+                let (hdr_override_source, has_hdr_override) = match resolved_hdr {
+                    Some(res) => (
+                        res.resolved.source.as_str().to_owned(),
+                        res.resolved.source != kylver_tokens::hdr::HdrRuleSource::OutputDefault,
+                    ),
+                    None => (
+                        kylver_tokens::hdr::HdrRuleSource::OutputDefault
+                            .as_str()
+                            .to_owned(),
+                        false,
+                    ),
+                };
                 Some(WindowSummary {
                     id: id.0,
                     app_id,
@@ -201,6 +245,13 @@ impl KylverState {
                     geometry,
                     stashed: win_state.stashed,
                     suspend_state: win_state.stash_suspend_state.as_str().to_owned(),
+                    output_name,
+                    content_is_hdr,
+                    content_transfer,
+                    content_primaries,
+                    content_max_nits,
+                    hdr_override_source,
+                    has_hdr_override,
                 })
             })
             .collect()

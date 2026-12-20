@@ -17,6 +17,8 @@ fn sdf_corner_clipping_sharp_vs_rounded_with_smooth_aa_and_clamping() {
             pose,
             corner_radius_px,
             color: [1.0; 4],
+            clip_rect: None,
+            color_uniforms: None,
         }];
         compositor
             .render_offscreen_rgba(

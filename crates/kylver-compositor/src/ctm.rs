@@ -535,6 +535,25 @@ impl DrmCtmController {
         self.applied_words = None;
     }
 
+    /// Records that an atomic modeset commit cleared `"CTM"` to bypass identity (`0`), destroying
+    /// any owned kernel blob and priming the deduplication cache so steady-state HDR ticks issue
+    /// zero legacy `set_property` ioctls.
+    pub fn mark_cleared_atomically(&mut self, drm: &impl ControlDevice) {
+        if self.ctm_property.is_none() {
+            return;
+        }
+        if let Some(old_blob) = self.active_blob.take()
+            && let Err(err) = drm.destroy_property_blob(old_blob)
+        {
+            warn!(
+                blob = old_blob,
+                error = %err,
+                "failed to destroy DRM CTM property blob after atomic clear"
+            );
+        }
+        self.applied_words = Some(ColorTransformMatrix::IDENTITY.to_drm_ctm_words());
+    }
+
     #[cfg(test)]
     pub(crate) fn from_probed_property_for_test(
         prop: property::Handle,
@@ -1049,5 +1068,51 @@ mod tests {
         );
         assert_eq!(drm.state.borrow().set_calls.len(), sets_before + 1);
         assert_eq!(ctrl.active_blob_id(), Some(101));
+    }
+
+    #[test]
+    fn mark_cleared_atomically_destroys_blob_without_ioctl_and_dedups_identity() {
+        let drm = FakeDrmDevice::new();
+        let crtc = test_crtc();
+        let prop = test_prop();
+        let mut ctrl = DrmCtmController::from_probed_property_for_test(prop, true);
+
+        assert!(ctrl.apply_kelvin(&drm, crtc, 3400).expect("apply 3400K"));
+        assert_eq!(ctrl.active_blob_id(), Some(100));
+        assert_eq!(drm.state.borrow().set_calls.len(), 1);
+
+        // Unified HDR atomic modeset clears `CTM = 0` in the atomic commit itself:
+        // `mark_cleared_atomically` must destroy blob 100 without issuing a legacy `set_property`
+        // ioctl and prime identity deduplication.
+        ctrl.mark_cleared_atomically(&drm);
+        assert_inactive(&ctrl);
+        {
+            let st = drm.state.borrow();
+            assert_eq!(st.set_calls.len(), 1);
+            assert!(st.live_blobs.is_empty());
+            assert_eq!(st.destroyed_blobs, vec![100]);
+        }
+
+        // Steady-state HDR ticks calling `apply_matrix(IDENTITY)` or `apply_kelvin(6500)` must
+        // issue zero `set_property` ioctls.
+        assert!(
+            ctrl.apply_matrix(&drm, crtc, ColorTransformMatrix::IDENTITY)
+                .expect("dedup identity after atomic clear")
+        );
+        assert!(
+            ctrl.apply_kelvin(&drm, crtc, 6500)
+                .expect("dedup 6500K after atomic clear")
+        );
+        assert_eq!(drm.state.borrow().set_calls.len(), 1);
+
+        // Returning to SDR with a warm temperature must allocate a new blob and commit normally.
+        assert!(ctrl.apply_kelvin(&drm, crtc, 3400).expect("reapply 3400K"));
+        assert_eq!(drm.state.borrow().set_calls.len(), 2);
+        assert_eq!(ctrl.active_blob_id(), Some(101));
+
+        // Unsupported controllers remain a clean no-op with zero ioctls.
+        let mut unsupported = DrmCtmController::unsupported();
+        unsupported.mark_cleared_atomically(&drm);
+        assert_eq!(drm.state.borrow().set_calls.len(), 2);
     }
 }

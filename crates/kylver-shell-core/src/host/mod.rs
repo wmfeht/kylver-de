@@ -23,7 +23,7 @@ use crate::luau_host::ActiveModalState;
 use crate::overlay_host::{BarAnchorRegistry, LogicalRect, PopupCoordinator, TooltipManager};
 use crate::panel_runtime::PanelRuntimeError;
 use crate::surface::{
-    BarEdge, KeyboardMode, OutputInfo, PanelDriver, ShellAction, ShellDispatcher,
+    BarEdge, KeyboardMode, OutputInfo, PanelBlurRect, PanelDriver, ShellAction, ShellDispatcher,
 };
 use crate::wayland::WaylandClientError;
 
@@ -42,6 +42,7 @@ mod commands;
 mod event_loop;
 mod extensions;
 mod frames;
+mod hdr;
 mod input;
 mod launch;
 mod launcher;
@@ -144,6 +145,7 @@ struct MountedPanel {
     last_keyboard_mode: Option<KeyboardMode>,
     last_visible: Option<bool>,
     last_input_region: Option<Vec<(i32, i32, i32, i32)>>,
+    last_blur_rect: Option<PanelBlurRect>,
     last_frame_time: Instant,
     in_flight_seq: Option<u32>,
     wayland: Box<dyn PanelTransport>,
@@ -327,6 +329,7 @@ struct HostRuntime<T: HostTransport> {
     tooltip_source_panel_id: Option<String>,
     focused_keyboard_panel: Option<String>,
     focused_ime_panel: Option<String>,
+    hdr_ab_bypass_window: Option<u64>,
     should_quit: bool,
     session_quit_requested: bool,
     #[cfg(test)]

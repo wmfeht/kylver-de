@@ -1,23 +1,72 @@
-//! Nonblocking recording queue, pacing and readback-to-session matching.
+//! Nonblocking recording queue, pinned target output, pacing, verbatim 4-bpp `x2bgr10le` HDR10
+//! forwarding, mid-recording HDR-off finalization, and readback-to-session matching.
 
-use super::super::ActiveRecording;
+use super::super::{ActiveRecording, AsyncCaptureCompletion, CaptureActionOutcome};
 use super::{CaptureManager, WgpuCaptureCtx, clamp_region_to_crop};
-use crate::backend::scene::StageBRenderOptions;
-use kylver_gpu::CaptureReadbackResult;
+use crate::backend::scene::{
+    OutputRenderTargetSpec, SceneCaptureTarget, StageBRenderOptions, output_id_is_hdr,
+};
+use kylver_gpu::{CapturePixelFormat, CaptureReadbackResult};
 use std::{
     sync::{atomic::Ordering, mpsc},
     time::Instant,
 };
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 impl WgpuCaptureCtx<'_> {
-    pub(super) fn record_if_due(&mut self, manager: &mut CaptureManager, output_dims: (u32, u32)) {
+    /// Cleanly finalizes an active HDR10 recording if HDR was turned off on its pinned target
+    /// output mid-session, preventing SDR bytes from entering an `x2bgr10le` PQ10 pipe.
+    pub(super) fn finalize_hdr10_if_output_turned_sdr(
+        &mut self,
+        manager: &mut CaptureManager,
+    ) -> bool {
+        let Some((is_hdr10, target_oid)) = manager
+            .active_recording
+            .as_ref()
+            .map(|r| (r.is_hdr10, r.target_output_id))
+        else {
+            return false;
+        };
+        if !is_hdr10 || output_id_is_hdr(self.state, target_oid) {
+            return false;
+        }
+        info!(
+            output_id = target_oid.0,
+            "HDR disabled on recorded output; finalizing HDR10 recording cleanly"
+        );
+        if let Ok(CaptureActionOutcome::Ok {
+            event: Some(ev), ..
+        }) = manager.stop_recording()
+        {
+            self.state.shell.send_capture_event(&ev);
+        }
+        let _ = manager.async_tx.send(AsyncCaptureCompletion::Error {
+            message:
+                "HDR was turned off on the recorded output; HDR10 recording was finalized cleanly"
+                    .to_owned(),
+        });
+        true
+    }
+
+    pub(super) fn record_if_due(
+        &mut self,
+        manager: &mut CaptureManager,
+        fallback_dims: (u32, u32),
+    ) {
         let Some(rec) = manager.active_recording.as_mut() else {
             return;
         };
         if Instant::now() < rec.next_frame_at {
             return;
         }
+        let target_oid = rec.target_output_id;
+        let target_spec = self
+            .state
+            .outputs
+            .get(target_oid)
+            .map(super::super::output_render_target_spec)
+            .unwrap_or_else(|| OutputRenderTargetSpec::unscaled(target_oid, fallback_dims));
+        let output_dims = target_spec.physical_size;
         let crop = clamp_region_to_crop(rec.region, output_dims.0, output_dims.1);
         // Skip queueing a frame if output resized smaller than the active ffmpeg pipe dims.
         if crop.width != rec.width || crop.height != rec.height {
@@ -38,8 +87,20 @@ impl WgpuCaptureCtx<'_> {
             only_window: rec.only_window,
             target_source_key: None,
         };
-        let (scene, request) = self.focused_capture(output_dims, crop, opts);
-        match scene.start_capture_region_async_for_state(request) {
+        let is_hdr10 = rec.is_hdr10;
+        let rendered_output_id = self.rendered_output_id;
+        let (scene, mut request) = self.capture_request(SceneCaptureTarget {
+            spec: target_spec,
+            crop,
+            options: opts,
+        });
+        request.rendered_output_id = rendered_output_id.or(Some(target_oid));
+        let start_res = if is_hdr10 {
+            scene.start_capture_region_hdr10_async_for_state(request)
+        } else {
+            scene.start_capture_region_async_for_state(request)
+        };
+        match start_res {
             Ok(Some(_ticket)) => {
                 manager
                     .pending_async_recording_sessions
@@ -90,15 +151,24 @@ impl WgpuCaptureCtx<'_> {
 }
 
 impl ActiveRecording {
-    fn send_readback(&self, frame_session: Option<u64>, result: CaptureReadbackResult) {
+    pub(in crate::capture) fn send_readback(
+        &self,
+        frame_session: Option<u64>,
+        result: CaptureReadbackResult,
+    ) {
         let expected_bytes = (self.width as usize)
             .saturating_mul(self.height as usize)
             .saturating_mul(4);
         let session_matches = frame_session == Some(self.session_id);
+        let format_matches = if self.is_hdr10 {
+            result.pixel_format == CapturePixelFormat::Rgb10a2Raw
+        } else {
+            result.pixel_format != CapturePixelFormat::Rgb10a2Raw
+        };
         let dims_match = result.width == self.width
             && result.height == self.height
             && result.rgba.len() == expected_bytes;
-        if !session_matches || !dims_match {
+        if !session_matches || !format_matches || !dims_match {
             debug!(
                 ?frame_session,
                 active_session = self.session_id,
@@ -106,7 +176,9 @@ impl ActiveRecording {
                 frame_h = result.height,
                 expected_w = self.width,
                 expected_h = self.height,
-                "dropping stale or dimension-mismatched async wgpu recording frame"
+                is_hdr10 = self.is_hdr10,
+                ?result.pixel_format,
+                "dropping stale or dimension/format-mismatched async wgpu recording frame"
             );
             return;
         }
@@ -114,8 +186,40 @@ impl ActiveRecording {
         let Some(tx) = &self.frame_tx else {
             return;
         };
+        // Verbatim 4-bpp bytes: RGBA8 for SDR, raw little-endian x2bgr10le for HDR10.
         if let Err(mpsc::TrySendError::Disconnected(_)) = tx.try_send(result.rgba) {
             self.alive.store(false, Ordering::Relaxed);
         }
+    }
+}
+
+#[cfg(test)]
+impl CaptureManager {
+    pub(in crate::capture) fn finalize_hdr10_if_output_turned_sdr_for_test(
+        &mut self,
+        state: &mut crate::state::KylverState,
+    ) -> bool {
+        let Some((is_hdr10, target_oid)) = self
+            .active_recording
+            .as_ref()
+            .map(|r| (r.is_hdr10, r.target_output_id))
+        else {
+            return false;
+        };
+        if !is_hdr10 || output_id_is_hdr(state, target_oid) {
+            return false;
+        }
+        if let Ok(CaptureActionOutcome::Ok {
+            event: Some(ev), ..
+        }) = self.stop_recording()
+        {
+            state.shell.send_capture_event(&ev);
+        }
+        let _ = self.async_tx.send(AsyncCaptureCompletion::Error {
+            message:
+                "HDR was turned off on the recorded output; HDR10 recording was finalized cleanly"
+                    .to_owned(),
+        });
+        true
     }
 }

@@ -555,6 +555,7 @@ impl HeadlessSetup {
             data.display
                 .dispatch_clients(&mut data.state)
                 .context("Wayland client dispatch failed")?;
+            data.state.color_management.flush_pending_info_done();
             let _ = data.state.poll_clipboard_persistence();
             let _ = data.state.poll_session_lock();
             register_pending_security_contexts(&self.event_loop.handle(), &mut data.state);
@@ -567,6 +568,7 @@ impl HeadlessSetup {
             if let Some(ref mut srv) = data.ipc {
                 let _ = srv.poll(&mut data.state);
             }
+            data.state.poll_hdr_runtime_events();
             let _ = poll_shell_supervisor(
                 &mut self.shell_supervisor,
                 &mut data.state,
@@ -581,6 +583,7 @@ impl HeadlessSetup {
                 .flush_display_clients(&mut data.display)
                 .context("Wayland client flush failed")?;
         }
+        self.data.state.shutdown_hdr_state();
         Ok(())
     }
 
@@ -1130,6 +1133,9 @@ mod tests {
                 enabled: Some(false),
                 vrr: None,
                 tearing: None,
+                hdr: None,
+                confirm: false,
+                suppress_confirm_popover: false,
             },
         }
     }

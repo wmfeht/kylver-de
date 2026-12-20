@@ -10,7 +10,7 @@ use super::{
     reconcile_post_frame_recording,
 };
 use crate::instance::FocusRequest;
-use crate::state::{SettingsPage, SettingsState};
+use crate::state::SettingsState;
 use crate::watcher::ConfigChange;
 
 #[derive(Debug)]
@@ -364,11 +364,14 @@ impl LoopData {
     }
 
     pub(super) fn handle_focus_request(&mut self, req: FocusRequest) {
-        let target_page = req.page.as_deref().and_then(SettingsPage::parse);
+        let target = req.target();
         let _ = self.runtime.update_state(|state, tx| {
             state.refresh_from_host();
-            if let Some(page) = target_page {
-                state.navigate_to(page);
+            if let Some(target) = target.as_ref() {
+                state.apply_page_target(target);
+            }
+            if let Some(scroll_key) = state.pending_scroll_target.take() {
+                tx.scroll_into_view_in("settings-page-scroll", &scroll_key);
             }
             if state.pending_font_sync {
                 state.pending_font_sync = false;

@@ -436,6 +436,24 @@ fn try_dispatch_shell_action(ctx: &mut ReduceCtx<'_, '_>, action: Action) -> Res
         Action::ToggleScreenRecording => Effect::ToggleScreenRecording,
         Action::ToggleBar => Effect::ToggleBar,
         Action::OpenPowerMenu => Effect::OpenPowerMenu,
+        Action::ToggleHdrPopover => {
+            let target_window = ctx
+                .state
+                .focused
+                .filter(|id| ctx.state.windows.get(id).is_some_and(|w| !w.stashed));
+            let output = target_window
+                .and_then(|id| ctx.state.windows.get(&id))
+                .map_or(ctx.state.focused_output, |w| {
+                    ctx.state.workspace_output(w.workspace)
+                });
+            Effect::ToggleHdrPopover {
+                target_window,
+                output,
+            }
+        }
+        Action::ToggleFocusedOutputHdr => Effect::ToggleOutputHdr {
+            output: ctx.state.focused_output,
+        },
         other => return Err(other),
     };
     ctx.effects.push(effect);

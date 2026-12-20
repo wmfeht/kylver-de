@@ -257,6 +257,8 @@ fn overview_v2_chrome_multi_output_gating_and_cleanup_on_close() {
         transform: OutputTransform::Normal,
         mirror_source: None,
         color_matrix: None,
+        target_encoding: kylver_gpu::OutputTargetEncoding::SdrSrgb,
+        hdr_swap_rb: false,
     };
     let sec_rgba =
         render_overview_target_rgba((&mut host, &mut state, &mut panel_host), sec_spec, false);

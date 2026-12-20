@@ -270,6 +270,7 @@ fn partial_scissor_compositing_matches_full_frame_under_rotate90_and_fractional_
         output_transform: transform,
         color_matrix: None,
         clear_color: [0.08, 0.10, 0.14, 1.0],
+        hdr_chrome: None,
         items: &items_f1,
     };
     let frame2 = SceneFrame {

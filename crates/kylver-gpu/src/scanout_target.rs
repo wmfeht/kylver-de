@@ -84,6 +84,7 @@ pub struct ScanoutSlot {
     raw_image: vk::Image,
     supports_sampling: bool,
     supports_copy_src: bool,
+    swaps_red_blue: bool,
     generation: u64,
     /// Set once a release barrier has left a rendered frame in `raw_image` (in `GENERAL`), so the
     /// next acquire must preserve it for damage-clipped `LoadOp::Load` rendering instead of

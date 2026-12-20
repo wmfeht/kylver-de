@@ -538,6 +538,7 @@ fn apply_planned_outputs_rolls_back_multi_head_enable_disable_swap_in_dependency
             mirror_of: next_summary.mirror_of.clone(),
             vrr: next_summary.vrr,
             tearing: next_summary.tearing,
+            hdr: next_summary.hdr_enabled,
         },
         next_summary,
     };
@@ -906,5 +907,63 @@ fn zwlr_output_management_apply_preserves_tearing_policy() {
     assert_eq!(
         reloaded.get(&dp1_name).expect("persisted dp1").tearing,
         TearingPolicy::Fullscreen
+    );
+}
+
+#[test]
+fn zwlr_output_management_apply_preserves_confirmed_hdr_and_live_pending_hdr() {
+    use tempfile::TempDir;
+
+    use crate::monitors::MonitorConfigStore;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let monitors_path = tmp.path().join("monitors.toml");
+    let (mut display, mut comp) = compositor("kylver-om-hdr-test", Size::new(2560, 1440));
+    comp.monitor_store = MonitorConfigStore::load_from_path(&monitors_path);
+
+    let dp1_id = comp.primary_output().expect("primary").id;
+    let dp1_name = comp.primary_output().expect("primary").info.name.clone();
+    comp.outputs.get_mut(dp1_id).expect("dp1").info.hdr_capable = true;
+    // Enable HDR without confirming -> live hdr_enabled=true, monitors.toml hdr=false.
+    let _ = comp
+        .set_output_hdr_enabled(&dp1_name, true)
+        .expect("temp hdr");
+    let _ = comp.take_pending_output_change();
+    assert!(!comp.monitor_store.get(&dp1_name).expect("saved").hdr);
+
+    let mut client = OmHarness::connect(&mut display);
+    client.pump(&mut display, &mut comp);
+    let (mgr, log) = client.bind_manager();
+    client.pump(&mut display, &mut comp);
+
+    let (serial, head_id) = {
+        let guard = log.lock().expect("lock");
+        let head = guard
+            .heads
+            .values()
+            .find(|h| h.name == dp1_name && !h.finished)
+            .expect("dp1 head");
+        (
+            *guard.done_serials.last().expect("serial"),
+            head.id.clone().expect("head id"),
+        )
+    };
+
+    let (cfg, res) = client.create_config(&mgr, serial);
+    let ch = client.enable_head(&cfg, &head_id);
+    let backend = client.conn.backend();
+    send(&backend, ch, (4, "set_scale"), [Argument::Fixed(384)]);
+    send(&backend, cfg, (2, "apply"), []);
+    client.pump(&mut display, &mut comp);
+
+    assert!(res.lock().expect("lock").succeeded);
+    let pending = comp
+        .take_pending_output_change()
+        .expect("pending change after apply");
+    assert!(pending.hdr, "live pending.hdr must reflect unconfirmed HDR");
+    let reloaded = MonitorConfigStore::load_from_path(&monitors_path);
+    assert!(
+        !reloaded.get(&dp1_name).expect("saved").hdr,
+        "SavedMonitorConfig.hdr must stay confirmed value (false) mid-countdown"
     );
 }

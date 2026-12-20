@@ -25,7 +25,12 @@ impl WorkflowKeyQuery<'_> {
         !self.has_active_fullscreen
             || !self.modifiers.alt
             || is_xf86_hardware_key_name(key)
-            || matches!(actions, [Action::ToggleFullscreen])
+            || matches!(
+                actions,
+                [Action::ToggleFullscreen]
+                    | [Action::ToggleHdrPopover]
+                    | [Action::ToggleFocusedOutputHdr]
+            )
     }
 }
 

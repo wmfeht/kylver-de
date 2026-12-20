@@ -4,6 +4,7 @@
 mod create;
 mod events;
 mod frames;
+mod hdr;
 mod manager;
 mod outputs;
 mod panel;
@@ -13,7 +14,7 @@ mod peer;
 mod session;
 mod spawn;
 
-use std::{collections::BTreeMap, path::Path, process::Child};
+use std::{collections::BTreeMap, path::Path, process::Child, time::Instant};
 
 use kylver_core::OutputId;
 use kylver_gpu::PanelId;
@@ -37,7 +38,8 @@ use outputs::PanelOutput;
 
 pub(crate) use panels::physical_panel_size;
 pub use panels::{
-    PanelGeometry, ShellPanelRecord, panel_layer_name, panel_layer_rank, panel_role_name,
+    HDR_POPOVER_PANEL_KEY, PanelBlurRect, PanelGeometry, ShellPanelRecord, panel_layer_name,
+    panel_layer_rank, panel_role_name,
 };
 pub use peer::{
     ExternalShellTrustConfig, TrustDecision, TrustRejectionReason, classify_accepted_client,
@@ -259,7 +261,7 @@ impl ShellProtocolState {
         let output = PanelOutput::new(width, height, scale_120, output_name);
         for panel in self.panels_mut() {
             let matches = panel
-                .output_id
+                .effective_output_id()
                 .map_or(include_unpinned, |id| id == output_id);
             if matches {
                 output.configure(panel);
@@ -267,7 +269,8 @@ impl ShellProtocolState {
         }
     }
 
-    /// Re-anchors all unpinned (`output_id == None`) panels (such as launcher/modal overlays) onto
+    /// Re-anchors all unpinned (`output_id == None`, unless actively pinned via
+    /// `pinned_output_override` with an unexpired deadline or while visible) panels onto
     /// `target_output`, updating `wl_surface` enter/leave membership and emitting a fresh
     /// `configure` event with `target_output`'s logical dimensions and `scale_120`.
     pub fn reanchor_unpinned_panels(
@@ -279,10 +282,36 @@ impl ShellProtocolState {
         output_name: &str,
         all_outputs: &[&Output],
     ) {
+        self.reanchor_unpinned_panels_at(
+            target_output,
+            width,
+            height,
+            scale_120,
+            output_name,
+            all_outputs,
+            Instant::now(),
+        );
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors reanchor_unpinned_panels with an explicit Instant for deterministic tests"
+    )]
+    pub(crate) fn reanchor_unpinned_panels_at(
+        &mut self,
+        target_output: &Output,
+        width: u32,
+        height: u32,
+        scale_120: u32,
+        output_name: &str,
+        all_outputs: &[&Output],
+        now: Instant,
+    ) {
         self.reanchor_panels(
             target_output,
             PanelOutput::new(width, height, scale_120, output_name),
             all_outputs,
+            now,
         );
     }
 }

@@ -10,6 +10,80 @@ use super::{
 use ash::vk;
 use tracing::{debug, warn};
 
+const SWAP_RB_VIEW_FORMATS: [vk::Format; 2] = [
+    vk::Format::A2R10G10B10_UNORM_PACK32,
+    vk::Format::A2B10G10R10_UNORM_PACK32,
+];
+
+const SWAP_RB_ONLY_COLOR_CAPS: ScanoutModifierCaps = ScanoutModifierCaps {
+    supports_sampled: false,
+    supports_transfer_src: false,
+};
+
+fn fallback_tilings(modifier: u64) -> &'static [vk::ImageTiling] {
+    if modifier == DRM_FORMAT_MOD_LINEAR {
+        &[vk::ImageTiling::LINEAR]
+    } else {
+        &[vk::ImageTiling::OPTIMAL, vk::ImageTiling::LINEAR]
+    }
+}
+
+pub(super) fn swap_rb_tiling_supports_color_attachment(
+    a2r_props: &vk::FormatProperties,
+    a2b_props: &vk::FormatProperties,
+    tiling: vk::ImageTiling,
+) -> bool {
+    let features = |props: &vk::FormatProperties| match tiling {
+        vk::ImageTiling::LINEAR => props.linear_tiling_features,
+        _ => props.optimal_tiling_features,
+    };
+    features(a2r_props).contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT)
+        && features(a2b_props).contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT)
+}
+
+#[expect(
+    unsafe_code,
+    reason = "querying fallback tiling format features requires unsafe vkGetPhysicalDeviceFormatProperties"
+)]
+fn resolve_fallback_tilings(
+    interop: &VulkanInteropHandles,
+    modifier: u64,
+    swaps_red_blue: bool,
+) -> Result<Vec<vk::ImageTiling>, GpuError> {
+    let candidates = fallback_tilings(modifier);
+    if !swaps_red_blue {
+        return Ok(candidates.to_vec());
+    }
+    let instance = interop.instance();
+    let physical_device = interop.physical_device();
+    // SAFETY: `instance` and `physical_device` are valid Vulkan handles.
+    let a2r_props = unsafe {
+        instance.get_physical_device_format_properties(
+            physical_device,
+            vk::Format::A2R10G10B10_UNORM_PACK32,
+        )
+    };
+    // SAFETY: `instance` and `physical_device` are valid Vulkan handles.
+    let a2b_props = unsafe {
+        instance.get_physical_device_format_properties(
+            physical_device,
+            vk::Format::A2B10G10R10_UNORM_PACK32,
+        )
+    };
+    let supported: Vec<vk::ImageTiling> = candidates
+        .iter()
+        .copied()
+        .filter(|&tiling| swap_rb_tiling_supports_color_attachment(&a2r_props, &a2b_props, tiling))
+        .collect();
+    if supported.is_empty() {
+        return Err(GpuError::ScanoutTarget(
+            "fallback tiling does not support VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT on both A2R10G10B10_UNORM_PACK32 and A2B10G10R10_UNORM_PACK32"
+                .to_owned(),
+        ));
+    }
+    Ok(supported)
+}
+
 /// Determines whether multi-plane DMA-BUF descriptors reference distinct underlying kernel
 /// DMA-BUF objects (requiring `VK_IMAGE_CREATE_DISJOINT_BIT` and per-plane memory binds).
 fn planes_are_disjoint(planes: &[DmabufPlaneDesc<'_>]) -> Result<bool, GpuError> {
@@ -153,6 +227,7 @@ struct ImagePlan<'a> {
     use_drm_modifier: bool,
     is_disjoint: bool,
     modifier_caps: ScanoutModifierCaps,
+    fallback_tilings: Vec<vk::ImageTiling>,
 }
 
 impl<'a> ImagePlan<'a> {
@@ -164,24 +239,39 @@ impl<'a> ImagePlan<'a> {
         let interop = import_interop(ctx)?;
         let use_drm_modifier = ctx.capabilities().supports_drm_format_modifier
             && desc.modifier != DRM_FORMAT_MOD_INVALID;
-        let (is_disjoint, modifier_caps) = if use_drm_modifier {
+        let swaps_red_blue = format_info.swaps_red_blue();
+        let (is_disjoint, modifier_caps, fallback_tilings) = if use_drm_modifier {
             let disjoint = planes_are_disjoint(desc.planes)?;
-            let caps = query_and_validate_scanout_modifier(
+            let mut caps = query_and_validate_scanout_modifier(
                 interop,
                 format_info.vk_format,
                 desc,
                 disjoint,
             )?;
-            (disjoint, caps)
+            if swaps_red_blue {
+                let _ = query_and_validate_scanout_modifier(
+                    interop,
+                    vk::Format::A2B10G10R10_UNORM_PACK32,
+                    desc,
+                    disjoint,
+                )?;
+                // `XR30`/`AR30` scanout slots are strictly written by `HdrOutputEncodePass` and
+                // never sampled or copied, preventing `VUID-VkImageViewCreateInfo-usage-02274`.
+                caps = SWAP_RB_ONLY_COLOR_CAPS;
+            }
+            (disjoint, caps, Vec::new())
         } else {
             validate_implicit_layout(desc)?;
-            (
-                false,
+            let tilings = resolve_fallback_tilings(interop, desc.modifier, swaps_red_blue)?;
+            let caps = if swaps_red_blue {
+                SWAP_RB_ONLY_COLOR_CAPS
+            } else {
                 ScanoutModifierCaps {
                     supports_sampled: true,
                     supports_transfer_src: true,
-                },
-            )
+                }
+            };
+            (false, caps, tilings)
         };
         Ok(Self {
             interop,
@@ -190,6 +280,7 @@ impl<'a> ImagePlan<'a> {
             use_drm_modifier,
             is_disjoint,
             modifier_caps,
+            fallback_tilings,
         })
     }
 }
@@ -244,6 +335,7 @@ pub(super) fn import_scanout_slot(
         raw_image: vk_image,
         supports_sampling,
         supports_copy_src,
+        swaps_red_blue: format_info.swaps_red_blue(),
         generation: 0,
         contents_defined: AtomicBool::new(false),
     })
@@ -646,11 +738,13 @@ impl ImagePlan<'_> {
         usage: vk::ImageUsageFlags,
     ) -> vk::ImageCreateInfo<'_> {
         let desc = self.desc;
-        let base_flags = if self.is_disjoint {
-            vk::ImageCreateFlags::DISJOINT
-        } else {
-            vk::ImageCreateFlags::empty()
-        };
+        let mut base_flags = vk::ImageCreateFlags::empty();
+        if self.is_disjoint {
+            base_flags |= vk::ImageCreateFlags::DISJOINT;
+        }
+        if self.format_info.swaps_red_blue() {
+            base_flags |= vk::ImageCreateFlags::MUTABLE_FORMAT;
+        }
         let extent = vk::Extent3D {
             width: desc.width,
             height: desc.height,
@@ -700,14 +794,20 @@ impl ImagePlan<'_> {
             let mut drm_mod_info = vk::ImageDrmFormatModifierExplicitCreateInfoEXT::default()
                 .drm_format_modifier(desc.modifier)
                 .plane_layouts(active_layouts);
-            let create_info = self
+            let mut format_list;
+            let mut create_info = self
                 .image_info(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT, usage)
                 .push_next(&mut ext_mem_info)
                 .push_next(&mut drm_mod_info);
+            if self.format_info.swaps_red_blue() {
+                format_list =
+                    vk::ImageFormatListCreateInfo::default().view_formats(&SWAP_RB_VIEW_FORMATS);
+                create_info = create_info.push_next(&mut format_list);
+            }
 
-            // SAFETY: `VK_EXT_image_drm_format_modifier` and `VK_EXT_external_memory_dma_buf` are
-            // enabled on `interop.device()`, and all `pNext` structs live on the stack across the
-            // call.
+            // SAFETY: `VK_EXT_image_drm_format_modifier` (which guarantees Vulkan >= 1.2 or
+            // `VK_KHR_image_format_list`) and `VK_EXT_external_memory_dma_buf` are enabled on
+            // `interop.device()`, and all `pNext` structs live on the stack across the call.
             match unsafe { interop.device().create_image(&create_info, None) } {
                 Ok(image) => return Ok((image, sampled, copy_src)),
                 Err(vk::Result::ERROR_DEVICE_LOST) => return Err(GpuError::DeviceLost),
@@ -734,16 +834,12 @@ impl ImagePlan<'_> {
         &self,
         usage_attempts: &[UsageAttempt],
     ) -> Result<(vk::Image, bool, bool), GpuError> {
-        let desc = self.desc;
         let interop = self.interop;
-        let tilings: &[vk::ImageTiling] = if desc.modifier == DRM_FORMAT_MOD_LINEAR {
-            &[vk::ImageTiling::LINEAR]
-        } else {
-            &[vk::ImageTiling::OPTIMAL, vk::ImageTiling::LINEAR]
-        };
-
+        // Intentionally omit `VkImageFormatListCreateInfo` on the fallback path (matching
+        // `client_import/dmabuf.rs`) so Vulkan 1.1 drivers lacking `VK_KHR_image_format_list`
+        // never violate `VUID-VkImageCreateInfo-pNext-pNext`.
         let mut last_err = None;
-        for &tiling in tilings {
+        for &tiling in &self.fallback_tilings {
             for &(usage, sampled, copy_src) in usage_attempts {
                 let mut ext_mem_info = vk::ExternalMemoryImageCreateInfo::default()
                     .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);

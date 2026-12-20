@@ -249,11 +249,26 @@ impl KylverState {
         });
     }
 
+    /// Returns `true` when seat and shell state allow activating a `zwp_pointer_constraints_v1`
+    /// lock or confinement (never while locked, in overview, under an exclusive shell overlay, or
+    /// during pointer/compositor grabs).
+    #[must_use]
+    pub(super) fn can_activate_pointer_constraint(&self) -> bool {
+        !self.core.is_locked()
+            && !self.core.is_overview_active()
+            && self.shell.exclusive_keyboard_surface().is_none()
+            && !self.pointer.is_grabbed()
+            && self.core.active_grab().is_none()
+    }
+
     pub(super) fn try_activate_pointer_constraint(
         &self,
         target: &FocusTarget,
         origin: Point<f64, Logical>,
     ) {
+        if !self.can_activate_pointer_constraint() {
+            return;
+        }
         let Some(wl) = target.wl_surface() else {
             return;
         };
@@ -312,7 +327,7 @@ impl KylverState {
 
 impl PointerConstraintsHandler for KylverState {
     fn new_constraint(&mut self, surface: &WlSurface, pointer: &PointerHandle<Self>) {
-        if self.core.is_locked() {
+        if !self.can_activate_pointer_constraint() {
             return;
         }
         if !pointer_focus_matches_surface(pointer, surface) {

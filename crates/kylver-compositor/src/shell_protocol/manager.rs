@@ -12,7 +12,9 @@ use smithay::reexports::wayland_server::{Client, DataInit, Resource, backend::Cl
 use tracing::{info, warn};
 
 use super::{
+    HDR_POPOVER_PANEL_KEY,
     create::{NewPanel, create_panel},
+    hdr,
     payloads::{self, send_theme_changed},
     session,
 };
@@ -86,8 +88,13 @@ pub(super) fn destroyed(
     disconnect(state, resource);
     let pruned = state.shell.remove_panels_for_client(&client_id);
     if !pruned.is_empty() {
+        let removed_hdr_popover = pruned.iter().any(|p| p.panel_key == HDR_POPOVER_PANEL_KEY);
         for panel in &pruned {
             state.prune_touch_points_for_surface(&panel.surface.id());
+        }
+        if removed_hdr_popover {
+            state.clear_hdr_ab_compare_and_notify();
+            state.clear_active_hdr_popover_target();
         }
         info!(
             ?client_id,
@@ -185,6 +192,50 @@ fn handle_command(
         SyncActivitySnapshot { json_payload } => {
             payloads::sync_activity(state, client, &json_payload)
         }
+        SetWindowHdr {
+            window_id_lo,
+            window_id_hi,
+            patch_json,
+        } => hdr::set_window_hdr(state, (window_id_lo, window_id_hi), &patch_json),
+        SaveWindowHdr {
+            window_id_lo,
+            window_id_hi,
+            scope,
+            label,
+            output_scoped,
+        } => hdr::save_window_hdr(
+            state,
+            (window_id_lo, window_id_hi),
+            &scope,
+            &label,
+            output_scoped != 0,
+        ),
+        ResetWindowHdr {
+            window_id_lo,
+            window_id_hi,
+            delete_saved,
+        } => hdr::reset_window_hdr(state, (window_id_lo, window_id_hi), delete_saved != 0),
+        SetOutputHdr {
+            output_name,
+            patch_json,
+        } => hdr::set_output_hdr(state, &output_name, &patch_json),
+        SetOutputHdrFd {
+            output_name,
+            memfd,
+            byte_size,
+        } => hdr::set_output_hdr_fd(state, &output_name, memfd, byte_size),
+        SetOutputHdrEnabled {
+            output_name,
+            enabled,
+        } => hdr::set_output_hdr_enabled(state, &output_name, enabled != 0),
+        ConfirmOutputHdr { output_name, keep } => {
+            hdr::confirm_output_hdr(state, &output_name, keep != 0)
+        }
+        SetHdrAbCompare {
+            window_id_lo,
+            window_id_hi,
+            bypass,
+        } => hdr::set_hdr_ab_compare(state, (window_id_lo, window_id_hi), bypass != 0),
         _ => {}
     }
 }
