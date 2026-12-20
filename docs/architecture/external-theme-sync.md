@@ -1,6 +1,6 @@
 # Architecture: External Theme & Settings Sync (`kylver-sync`)
 
-- **Status:** Proposed
+- **Status:** Implemented
 - **Scope:** `kylver-tokens`, `kylver-luau`, `kylver-protocol`, `kylver-services`, `kylver-shell-core`, `kylver-settings`, `kylverctl`, `xtask`, `sync/`, `types/kylver-sync.d.luau`
 - **Related:** [Workspace Architecture](./workspace.md), [ADR-001: Shell Boundary & Protocol](./adr-001-shell-boundary-and-protocol.md), [Settings App](./settings-app.md)
 

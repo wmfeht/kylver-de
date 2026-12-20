@@ -1,8 +1,8 @@
-# Design Doc: Global Overview v2 (`Mod+O`), Window Stash (`Mod+S`), Fuzzy Filtering & Ghost App Launch
+# Architecture: Global Overview (`Mod+O`), Window Stash (`Mod+S`), Fuzzy Filtering & Ghost App Launch
 
-- **Status:** Proposed
+- **Status:** Implemented
 - **Scope:** `kylver-core`, `kylver-luau`, `kylver-ssd`, `kylver-gpu`, `kylver-protocol`, `kylver-services`, `kylver-shell`, `kylver-compositor`, `kylverctl`, `protocols/kylver-shell-v1.xml`, `workflows/keybinds/keybinds.luau`, `layouts/scroll/layout.luau`
-- **Related:** [Overview Filtering & Vertical Workspace Slide Animation](./overview-filtering-and-workspace-slide.md), [ADR-001: Shell Boundary & In-Compositor SSD](./adr-001-shell-boundary-and-protocol.md), [Workspace Architecture](./workspace.md), [Multi-Monitor Identity & Topology](./multi-monitor-identity-and-topology.md)
+- **Related:** [ADR-001: Shell Boundary & In-Compositor SSD](./adr-001-shell-boundary-and-protocol.md), [Workspace Architecture](./workspace.md), [Multi-Monitor Identity & Topology](../proposals/multi-monitor-identity-and-topology.md)
 
 ---
 
@@ -667,73 +667,10 @@ never_freeze = [
 
 ---
 
-## 9. Crate-by-Crate File Touchpoints
+## 9. Vertical Workspace Slide Animation (`SpringReconciler`)
 
-| Crate / Path | Key Changes |
-|---|---|
-| `crates/kylver-core/src/overview.rs` | Replace horizontal strip with `compute_global_overview_layout` (unfiltered multi-workspace uniform-square wrapping grid with dividers & active-workspace/row vertical-centering camera; filtered single vertically centered horizontal row with horizontal pan); add multi-tier fuzzy scorer (`score_fuzzy_candidate`), ghost app matching (`AppCatalogEntry`, `GOOD_WINDOW_MATCH_THRESHOLD`), and 2D spatial grid navigation (`OverviewDirection` + `preferred_col`). |
-| `crates/kylver-core/src/lib.rs` | Add `WindowState::{stashed, stash_origin_workspace, configured_suspended, stash_suspend_state}`, `StashSuspendState`, `CompositorState::{stash_order, app_catalog}`; exclude stashed windows from normal workspace queries; allow `Mod+O` to open and stay open even on `0` windows; lock `Mod+O` re-press to `CloseOverviewMode::Cancel`; add `Action::{StashFocused, StashWindow, UnstashWindow, ToggleStashSelectedInOverview, SyncAppCatalog, WindowSuspendStateChanged, OverviewMoveSelection, OverviewJumpSection, OverviewScrollY}` and `CloseOverviewMode::{Cancel, Confirm, PullToCurrent}`; add `Effect::{EvaluateWindowStashSuspend, ResumeStashedWindow, LaunchDesktopApp}` and `ConfigureWindow::suspended`; add `promote_window_to_primary_slot`. |
-| `crates/kylver-core/src/spring.rs` | Track all overview-visible windows across workspaces & Stash when overview is active; add `overview_scroll_y: SpringScalar` for smooth vertical scroll; expose scrolled overview poses and hit-test helper. |
-| `workflows/keybinds/keybinds.luau` & `types/kylver-workflow.d.luau` | Bind `kylver.chord("window_stash_toggle", "Mod+S")` -> `kylver.action.stash_focused()`; add `stash_focused` action constructor. |
-| `layouts/scroll/layout.luau` | Verify/ensure `window_added` on a `scroll` workspace inserts pulled/unstashed windows as a new column adjacent to the focused column and scrolls viewport to reveal them when immediately focused. |
-| `protocols/kylver-shell-v1.xml` & `crates/kylver-protocol` | Bump `kylver_shell_manager_v1` to `version="6"` adding `sync_app_catalog_fd`, `sync_activity_snapshot`, `launch_desktop_app`; extend IPC `WindowSnapshot`, `OverviewSnapshot`, `WindowAction`, `OverviewAction`. |
-| `crates/kylver-services/src/{pipewire,media,tray}.rs` | Resolve PipeWire stream `client.id` -> `PipeWire:Interface:Client` **`pipewire.sec.pid`** (never client-supplied `application.process.id`), and expose D-Bus owner PIDs on all MPRIS2 players (`Playing`, `Paused`, `Stopped`) and StatusNotifierItem (`tray`) owners for freeze exemption matching. |
-| `crates/kylver-shell` | Push `sync_app_catalog_fd` on connect & desktop-entry watch changes; push `sync_activity_snapshot` (PipeWire `pipewire.sec.pid`, MPRIS playing PIDs, and all D-Bus MPRIS/SNI tray/portal service PIDs) whenever streams, players, or tray items change; handle `launch_desktop_app` event with workspace activation token (launching into dedicated `systemd --user` `app-*.scope` units when available). |
-| `crates/kylver-ssd/src/` | Add `overview_section.rs` (divider header), `overview_card.rs` (uniform square slot frame + stash status badge), `overview_ghost.rs` (ghost app card); update `overview_filter.rs` and `label.rs` (including origin workspace/stash badge in filtered row mode). |
-| `crates/kylver-gpu/src/decoration_host.rs` | Host pooled/cached `OverviewSectionHeader`, `OverviewCardFrame`, and `OverviewGhostCard` decoration surfaces plus a small LRU texture cache for decoded `.desktop` PNG/SVG ghost icons. |
-| `crates/kylver-compositor/src/stash.rs` (new) | `StashSuspendManager`: race-free native Wayland `pidfd` (`SO_PEERPIDFD` / `pidfd_open`) -> `systemd --user` `GetUnitByPIDFD` isolated `app-*.scope` resolution (no raw `SIGSTOP`, never XWayland `_NET_WM_PID`), multi-window scope isolation guard, `never_freeze` (default terminals) & active child check, D-Bus MPRIS/SNI tray/portal owner exemption, clipboard/primary-selection owner protection & socket-backpressure thaw, shell-restart stale-activity fail-safe, explicit-sync (`linux-drm-syncobj-v1`) readiness check / snapshot copy before freeze, keep-active exemption evaluator (activity snapshot + idle inhibitors + active captures + `never_suspend`), 250 ms grace timer, `systemd --user` `FreezeUnit`/`ThawUnit` D-Bus calls, and `Drop` `ThawUnit` guard. |
-| `crates/kylver-compositor/src/{state,shell_protocol,ipc}.rs` & `backend/{render,scene}.rs` | Wire `xdg_toplevel::State::Suspended`, `StashSuspendManager`, `kylver_shell_v1` v6 handlers, updated overview keymap (`Up`/`Down`/`Left`/`Right`, `Mod+PageUp`/`PageDown`, `Enter`, `Shift+Enter`, `Mod+O` cancel, `Mod+S`, `Mod+W`, wheel scroll), off-workspace/stashed GPU texture retention, clipped overview scroll rendering, and ghost card icon compositing. |
-| `crates/kylverctl` | Add `kylverctl window stash/unstash`, update `kylverctl windows` & `kylverctl status` output. |
-| `tests/tear/src/core_overview.rs` | Update & expand property/state-machine tests for global multi-workspace grid, single centered filter row, stash invariants, empty-desktop open, ghost card threshold, 2D spatial nav, and slot-0 promotion. |
+Normal workspace switches animate via a **virtual vertical transition strip** inside `SpringReconciler` (`crates/kylver-core/src/spring/`), keeping `CompositorState` pure and time-independent:
 
----
-
-## 10. Phased Implementation Plan & Verification Strategy
-
-### Phase 1 — Core Window Stash & Primary Promotion (`kylver-core`, `workflows/keybinds/`, `layouts/scroll/`)
-- Implement `stashed`, `stash_order`, `StashFocused`/`StashWindow`/`UnstashWindow`, `promote_window_to_primary_slot`, and `CloseOverviewMode::{Cancel, Confirm, PullToCurrent}`.
-- Bind `Mod+S` in `workflows/keybinds/keybinds.luau`.
-- Verify `dwindle`/`master` slot-0 insertion, `floating` raise-to-top + keep-float, and `scroll` viewport focus/pull insertion.
-
-### Phase 2 — Global Multi-Workspace Grid, Single Centered Filter Row & 2D Navigation (`kylver-core`, `SpringReconciler`)
-- Implement `compute_global_overview_layout` with uniform square cells, aspect-fit vertical centering, row wrapping, ascending `1..N` + `STASH` sections, active-workspace vertical centering (`camera_y` + `overview_scroll_y` spring), and always-open support for `0`-window desktops.
-- Replace snippet filter with multi-tier fuzzy scorer transitioning into a single vertically centered horizontal row (top match leftmost & selected, horizontal pan on overflow) and 2D spatial arrow navigation (`preferred_col`) in unfiltered grid mode.
-- Update `SpringReconciler::visible_windows` to expose all overview-visible windows across workspaces & Stash simultaneously.
-
-### Phase 3 — In-Compositor Overview Chrome, Dividers & Rendering (`kylver-ssd`, `kylver-gpu`, `kylver-compositor`)
-- Build `OverviewSectionHeader` (reference divider style), window labels with stash status, and clipped vertical-scroll rendering in `render.rs` / `scene.rs`.
-- Retain last-committed GPU textures for off-workspace and stashed windows so previews are instant and never blank.
-- Wire full overview keymap (`Up`/`Down`/`Left`/`Right`, `Mod+PageUp`/`PageDown`, `Enter`, `Shift+Enter`, `Mod+O` cancel, `Mod+S`, `Mod+W`, wheel scroll, `Shift+Click`).
-
-### Phase 4 — Hybrid Stash Suspend Engine & Activity Sync (`kylver-services`, `kylver-shell`, `kylver-protocol`, `kylver-compositor`)
-- Wire `xdg_toplevel::State::Suspended` in `ConfigureWindow`.
-- Resolve PipeWire stream `client.id` -> `pipewire.sec.pid` and collect D-Bus owner PIDs for all MPRIS2 players (`Playing`/`Paused`/`Stopped`) and SNI tray icons in `kylver-services`; push `sync_activity_snapshot` over `kylver_shell_v1` v6.
-- Implement `StashSuspendManager` (race-free `pidfd` -> `GetUnitByPIDFD` isolated `app-*.scope` resolution, `FreezeUnit`/`ThawUnit` via `systemd --user` D-Bus with zero raw `SIGSTOP`, multi-window/D-Bus-service/clipboard/terminal/`never_freeze`/explicit-sync/shell-restart guards, 250 ms grace timer, live re-evaluation, close-triggered modal rescue, and guaranteed `Drop` `ThawUnit`).
-
-### Phase 5 — Ghost Launcher Cards & CLI/IPC Polish (`kylver-protocol`, `kylver-shell`, `kylver-ssd`, `kylver-gpu`, `kylver-compositor`, `kylverctl`)
-- Implement `sync_app_catalog_fd` and `launch_desktop_app` over `kylver_shell_v1` v6.
-- Implement ghost app fuzzy matching at the front of the single centered filter row in `kylver-core`, and `OverviewGhostCard` + icon texture cache in `kylver-ssd`/`kylver-gpu`.
-- Wire `kylverctl window stash/unstash`, config options, and documentation.
-
-### Verification Plan
-
-- **Pure Unit & Property Tests (`kylver-core`, `tests/tear`):**
-  - Stashed windows never appear in `workspace_window_order`, `active_workspaces`, or normal workspace navigation, and `Mod+1..9` / `focus_workspace_delta` can never reach Stash.
-  - Empty desktop open: `Mod+O` opens and stays open cleanly with `0` open windows (showing the empty active workspace strip and accepting filter input for ghost app launch); pressing `Mod+O` again cancels back to origin without rearranging `dwindle`/`master` slot `0`.
-  - Uniform square layout invariants: every card has identical `cell_rect.width == cell_rect.height`; `preview_rect` fits within `cell_rect` preserving aspect ratio (`|preview_w/preview_h - orig_w/orig_h| < 1e-3`) and is vertically centered (`|(preview_top - cell_top) - (cell_bottom - preview_bottom)| < 0.5`); **zero `Effect::ConfigureWindow` size changes** during overview open, filter, scroll, or cancel.
-  - Vertical centering & camera glide: opening `Mod+O` (unfiltered) vertically centers the current (`origin_workspace`) section (or its selected row when taller than the viewport); pressing `Up`/`Down` or `Mod+PageUp`/`Mod+PageDown` shifts `camera_y` vertically to center the newly focused section/row.
-  - Overview `Mod+W` close: pressing `Mod+W` on a normal or stashed window emits thaw/`SIGCONT` (if frozen) + `CloseWindow`, keeps overview open (advancing selection cleanly, or remaining open at `0` windows), and is a no-op on ghost app cards.
-  - Filtered centered row: typing a non-empty query hides workspace dividers, arranges matched cards in a single vertically centered horizontal row sorted descending by fuzzy score with index `0` auto-selected; clearing the query restores the `1..N + STASH` multi-workspace vertical grid.
-  - Ghost trigger: strong app match + 0 or weak (`< 300`) window matches prepends up to `4` ghost cards at the left of the centered filter row and selects ghost `0`, placing weak window matches to their right; strong window match (`>= 300`) suppresses ghost cards.
-  - Promotion: `Enter` (`Confirm`) on a normal window switches to its workspace and focuses it **without** reordering `dwindle`/`master` slots; `Shift+Enter` (`PullToCurrent`) and unstashing via `Enter` insert the target at slot `0` in `dwindle`/`master` (shifting previous slot `0` to slot `1`), preserve `floating == true` and raise to top, and scroll/insert properly in `scroll`.
-  - 2D spatial navigation: `Up`/`Down` preserves `preferred_col` across variable-width rows and workspace section boundaries.
-- **Suspend Safety Tests (`kylver-compositor`):**
-  - Isolated `app-*.scope` native Wayland window receives Wayland `Suspended` then `systemd` `FreezeUnit` after grace period; unstash or close issues `ThawUnit` immediately; `Drop` calls `ThawUnit` on all frozen units; non-scoped clients stay on `WaylandSuspended` (never raw `SIGSTOP`).
-  - XWayland `_NET_WM_PID` & `pidfd` guard: XWayland windows never receive OS-level freezing; `pidfd` prevents stale/recycled PID freezes.
-  - `never_freeze`, D-Bus service owner & multi-window guards: terminals in `never_freeze`, paused/stopped MPRIS players, SNI tray owners, portal clients, or two windows sharing a scope -> stashing sends `Suspended` only and **never** calls `FreezeUnit`.
-  - Clipboard/primary-selection owner, shell-restart & explicit-sync guards: active clipboard/primary-selection owner is exempted from `FreezeUnit` until ownership transfers (or thawed immediately on paste/socket backpressure); disconnected `kylver-shell` holds new freezes until fresh `sync_activity_snapshot`; freeze defers or copies a compositor-owned thumbnail until `linux-drm-syncobj-v1` acquire point is signaled.
-  - Keep-active exemptions: matching PipeWire `pipewire.sec.pid` (not client-supplied `application.process.id`), MPRIS `Playing`, active `zwp_idle_inhibitor_v1`, active `ext-image-copy-capture-v1` toplevel session, or `stash.never_suspend` allowlist -> `StashedExempt` (no `Suspended`, no `FreezeUnit`); dynamic activity transition toggles suspend state cleanly.
-- **Headless Wayland E2E Tests (`mise run test-compositor`):**
-  - Multi-workspace + Stash overview open -> type fuzzy query -> verify single centered row ordering -> `Enter` vs `Shift+Enter` -> verify workspace switch, slot-0 layout geometry, and focus.
-  - Sync mock app catalog over `kylver_shell_v1` -> open `Mod+O` on empty workspace -> type app query -> verify ghost card selection -> `Enter` emits `launch_desktop_app` targeting `origin_workspace`.
-  - `mise run check` passes cleanly (fmt, compile, clippy, doc, headless tests, deny, typos, luau-check).
+- Each active/outgoing workspace occupies a virtual vertical slot spaced by `stride = output_size.height + workspace_slide_gap` (`motion.workspace_slide_gap`, default `24.0` px, clamped `0.0..=256.0`).
+- A single critically damped `camera_y` spring (`workspace_slide_omega`, default `26.0` rad/s) tracks `active_slot_index * stride`, preserving velocity smoothly across rapid consecutive switches and mid-flight reversals without disturbing per-window springs.
+- Stationary layers (wallpaper, status bar, scrims, HUDs) remain fixed while sliding windows are clipped below the bar inset; reduced-motion snaps immediately, and hit-testing excludes outgoing slots.

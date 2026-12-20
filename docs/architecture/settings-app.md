@@ -1,9 +1,8 @@
 # Design Doc: Kylver Desktop Settings App (`kylver-settings`)
 
 - **Status:** Implemented (15-Page Grouped Control Center)
-- **Reference Implementation:** `../runeshell` (`crates/startmenu-app/src/settings/`, `crates/runeshell-core/src/settings_host.rs`)
-- **Target Scope:** `protocols/kylver-rune-surface-v1.xml`, `kylver-tokens`, `kylver-protocol`, `kylver-kit`, `kylver-luau`, `kylver-services`, `kylver-compositor`, `kylver-shell-core`, `kylver-shell-ui`, `kylverctl`, `crates/kylver-settings`, `data/kylver-settings.desktop`
-- **Related:** [Workspace Architecture](./workspace.md), [ADR-001: Shell Boundary & In-Compositor SSD](./adr-001-shell-boundary-and-protocol.md), [Multi-Monitor Identity & Topology](./multi-monitor-identity-and-topology.md), [Window Rules & Transparency](./window-rules-and-transparency.md)
+- **Scope:** `protocols/kylver-rune-surface-v1.xml`, `kylver-tokens`, `kylver-protocol`, `kylver-kit`, `kylver-luau`, `kylver-services`, `kylver-compositor`, `kylver-shell-core`, `kylver-shell-ui`, `kylverctl`, `crates/kylver-settings`, `data/kylver-settings.desktop`
+- **Related:** [Workspace Architecture](./workspace.md), [ADR-001: Shell Boundary & In-Compositor SSD](./adr-001-shell-boundary-and-protocol.md), [Multi-Monitor Identity & Topology](../proposals/multi-monitor-identity-and-topology.md), [Window Rules & Transparency](../proposals/window-rules-and-transparency.md)
 
 ---
 
@@ -622,79 +621,12 @@ All 15 UI pages interact exclusively through `Arc<dyn KylverSettingsHost>` (`Liv
 
 ---
 
-## 7. Crate & Module Structure
+## 7. Crate Boundaries & Verification
 
-Preserves all 5 workspace layering invariants (`unsafe_code = "deny"`, `kylver-shell` and `kylver-settings` both 100% GPU-free at `0 MiB` VRAM, `kylverctl` tiny):
+`crates/kylver-settings` sits in **Layer 4** and preserves all workspace layering invariants (`unsafe_code = "deny"`, `0 MiB` client VRAM via `FontSmoothing::Off`, zero duplicate D-Bus/PipeWire daemons, and unprivileged `kylver_rune_surface_v1` isolation). Supporting desktop metadata lives in `data/kylver-settings.desktop` (`StartupWMClass=org.kylver.Settings`, `Exec=kylver-settings`).
 
-```text
-protocols/
-└── kylver-rune-surface-v1.xml        # Unprivileged memfd Rune surface protocol for xdg_toplevel apps
+Verification runs 100% headless and isolated under `mise run check`:
 
-crates/kylver-settings/               # Layer 4 — Standalone GPU-Free Settings App & UI Library
-├── Cargo.toml                        # Deps: kylver-tokens, kylver-protocol (client), kylver-kit,
-│                                     #       kylver-services, kylver-shell-core (CpuPanelRuntime),
-│                                     #       rune, rune-kit, wayland-client, wayland-protocols,
-│                                     #       calloop, calloop-wayland-source, notify, clap, serde_json
-├── tests/
-│   └── headless_settings_ui.rs       # 100% offline 15-page CpuPanelRuntime & mutation test suite
-└── src/
-    ├── main.rs                       # Thin CLI + single-instance socket + Wayland calloop runner
-    ├── lib.rs                        # Public exports & run_settings()
-    ├── wayland_app.rs                # GPU-free xdg_toplevel + kylver_rune_surface_v1 + adaptive calloop polling
-    ├── host.rs                       # KylverSettingsHost trait, LiveSettingsHost, InMemorySettingsHost
-    ├── instance.rs                   # Single-instance Unix socket + live focus/navigate messaging
-    ├── watcher.rs                    # ConfigWatcher (theme, shell, keybinds, pins, input, monitors, night_light, autostart)
-    ├── state.rs                      # SettingsState, SettingsPage (15), NAV_GROUPS (4), DisplayRevertPending, mutations
-    ├── view.rs                       # Root window, grouped scrollable left rail, topbar, banners, keyed page body
-    ├── controls.rs                   # Native controls, monitor_arrangement_canvas, level_meter_bar, battery_pill, signal_badge
-    ├── font_picker.rs                # Searchable virtualized Rune font family popover
-    └── pages/
-        ├── mod.rs
-        ├── appearance.rs             # Theme library, swatches, wallpaper, decoration, fonts, shape, glass, effects
-        ├── bar.rs                    # Edge, background, floating margins, toggles, 5-zone builder
-        ├── launcher.rs               # StartMenu/Omacast, enhanced providers & safety, pins.toml, reload
-        ├── notifications.rs          # D-Bus badge, test toast, anchor, decks, timeouts, behavior, muted pills
-        ├── keybinds.rs               # Declarative chord capture, conflict checks, lockscreen policy, keybinds.luau
-        ├── extensions.rs             # Layouts/decorations editor handoff + shell extension list & scalar schema UI
-        ├── displays.rs               # Arrangement canvas, 15s revert banner, mode/scale/rotation, backlight/DDC, Night Light
-        ├── input.rs                  # XKB layouts, repeat, mouse profile, touchpad gestures/DWT, cursor theme/size
-        ├── audio.rs                  # PipeWire sinks/sources, 150% over-boost, 10 Hz live mic meter, per-app mixer, bell
-        ├── network.rs                # Ethernet/Wi-Fi telemetry, scan, WPA passphrase prompt, saved profiles, VPN toggles
-        ├── bluetooth.rs              # BlueZ adapter, discovery scan, paired devices w/ battery & 2-step remove, nearby pair
-        ├── power_lock.rs             # Power profiles, battery/charge limit, lid/button actions, 4-stage idle, lock appearance
-        ├── startup.rs                # XDG autostart apps, non-destructive system overrides, add/delete user apps
-        ├── system.rs                 # Quick jumps, preferred editor, IPC socket, XDG portal & session env diagnostics
-        └── about.rs                  # Identity card, extension & service health pills, config paths, reload & reset
-```
-
-Supporting file:
-
-- `data/kylver-settings.desktop` (`StartupWMClass=org.kylver.Settings`, `Exec=kylver-settings`, `Categories=Settings;DesktopSettings;`, expanded `Keywords=` covering appearance, bar, launcher, notifications, keybinds, extensions, display, monitor, night light, input, keyboard, mouse, touchpad, network, wifi, vpn, bluetooth, audio, sound, volume, power, battery, lock, startup, autostart).
-
----
-
-## 8. Verification & Completed Implementation Roadmap
-
-### Testing Strategy (100% Headless & Isolated)
-
-1. **`kylver_rune_surface_v1` Compositor & `memfd` Integration Tests (`kylver-compositor`, `kylver-protocol`):**
-   - Headless Wayland client binds `kylver_rune_surface_manager_v1`, creates an `xdg_toplevel`, attaches a `ShmRingWriter` `memfd`, commits a `CpuPanelRuntime` frame, and verifies compositor `WindowId` mapping, `frame_done` delivery, `WindowPose` sizing, and clean cleanup on disconnect.
-   - Verify unprivileged client still cannot view `kylver_shell_manager_v1`.
-2. **Pure Token, Config, Keybind, Autostart & Editor Unit Tests (`kylver-tokens`, `kylver-luau`, `kylver-services`):**
-   - `ThemeStore::persist_user_override` & `reset_user_overrides`, `InputConfigStore`, and `ShellConfig` backwards-compatible atomic round-trips.
-   - `keybinds.toml` override resolution in `WorkflowEngine` (`kylver.chord`), `[lockscreen]` policy, conflict detection, and non-interference with custom `keybinds.luau`.
-   - `editor::resolve_editor_command`, copy-on-edit, and XDG `autostart` shadow override tests in isolated `TempDir`.
-3. **Offline Headless Settings UI Tests (`crates/kylver-settings/tests/headless_settings_ui.rs`):**
-   - Driven by `InMemorySettingsHost` + `CpuPanelRuntime<SettingsState>` (zero D-Bus, zero Wayland display, zero GPU, zero Rune `unkeyed sibling shift` warnings):
-     - All **15 pages** rendered across dark (`kylver-dark`) and light (`kylver-light`) presets, `roundness = 0.0` vs `1.0`, and both `960 × 720` and compact `760 × 520` viewports with `FontSmoothing::Off`, `commit.instance_count > 10`, and `max_seen_atlas_row() > 0`.
-     - Cross-page search filtering across all 15 pages (`"touchpad"`, `"night light"`, `"wireguard"`, `"headset"`, `"microphone"`, `"charge limit"`, `"dpms"`, `"autostart"`, etc.), `"Match"` pills, and empty-state navigation hints.
-     - Interactive mutation + Rune re-render suites for every domain: Appearance, Bar, Launcher, Notifications, Keybinds, Extensions, Input, Displays & Color (including edge snap, 15s revert safety banner, `"Revert Now"`, `"Keep Changes"`, Night Light Kelvin, and backlight), Network (Wi-Fi radio, secured AP connect, forget, WireGuard VPN), Bluetooth (adapter, discoverable, scan, connect/trust, two-step remove, pair), Audio (sinks/sources, `125%` over-boost, mute, per-app stream mixer, live `MicPeakSnapshot` meter), Power & Lock (profiles, `80%` charge limit, 4-stage idle pipeline, lock appearance), Startup Apps (system override, re-enable, custom add, delete user app), System, and About.
-4. **Full Workspace Gate:** `mise run check` (`fmt`, `compile`, `clippy`, `doc`, `test`, `deny`, `typos`, `luau-check`).
-
-### Completed Rollout
-
-1. **Phase 1 — `kylver_rune_surface_v1` `memfd` Window Bridge (`kylver-protocol`, `kylver-compositor`):** Added `protocols/kylver-rune-surface-v1.xml`, server-side attachment onto `xdg_toplevel` `wl_surface` backed by `MemfdPanelHost`, step `5b` rendering with `WindowPose` + SDF corners + SSD, and headless compositor tests.
-2. **Phase 2 — Config, Theme, Keybinds & Editor Foundations (`kylver-tokens`, `kylver-luau`, `kylver-services`, `kylver-kit`):** Sparse `ThemeStore` patch/reset, additive `ShellConfig` sections, `keybinds.toml` + `kylver.chord()`, native `editor` copy-on-edit helper, and Lucide icon catalog.
-3. **Phase 3 — IPC & Shell Wiring (`kylver-protocol`, `kylver-compositor`, `kylver-shell`, `kylverctl`):** `ControlRequest::Settings`, `kylver-shell` `"settings"` `ServiceHub` IPC bridge, `shell.ui.open_settings` & Start Menu `Ctrl+,` wiring, and `[bar.layout]` zone ordering.
-4. **Phase 4 — Initial 8-Page Settings App (`crates/kylver-settings`):** GPU-free `wayland_app.rs` (`xdg_toplevel` + `kylver_rune_surface_v1` + `CpuPanelRuntime`), `KylverLook` live theme sync, `ConfigWatcher`, single-instance socket, `controls.rs`, `font_picker.rs`, and core 8 pages.
-5. **Phase 5 — Full 15-Page Control Center Expansion (`WP-09-6` through `WP-09-13`):** Grouped scrollable left rail (`4` sections, `15` pages), extended `KylverSettingsHost` & `"settings"` IPC bridge with zero duplicate daemons, adaptive dynamic `calloop` polling, `ConfigWatcher` coverage for `input.toml`/`monitors.toml`/`night_light.toml`/`autostart/*.desktop`, Displays & Color (with 15-second revert safety banner), Input, Audio (with `10 Hz` live mic peak meter), Network, Bluetooth, Power & Lock (with 4-stage idle pipeline), Startup Apps, refreshed Launcher/System pages, expanded `data/kylver-settings.desktop` keywords, and complete offline headless test suite.
+- **Protocol & `memfd` integration (`kylver-compositor`, `kylver-protocol`):** Verifies `kylver_rune_surface_v1` attachment onto `xdg_toplevel` surfaces, `ShmRingWriter` frame delivery, `WindowPose` sizing, and unprivileged isolation from `kylver_shell_manager_v1`.
+- **Config, keybind & autostart stores (`kylver-tokens`, `kylver-luau`, `kylver-services`):** Verifies atomic TOML round-trips, `keybinds.toml` override resolution, copy-on-edit editor launch resolution, and XDG autostart shadow overrides in isolated temp directories.
+- **Offline 15-page UI suite (`crates/kylver-settings/tests/headless_settings_ui.rs`):** Exercises all 15 pages, dark/light presets, roundness/viewport variants, cross-page search, and domain mutations through `InMemorySettingsHost` + `CpuPanelRuntime<SettingsState>`.
