@@ -61,7 +61,7 @@ fn is_surface_modal(wl_surface: &WlSurface) -> bool {
 impl KylverState {
     /// Maximum parent-chain traversal depth when resolving a surface's root across alternating
     /// `wl_subsurface` and `xdg_popup` ancestors.
-    const MAX_SURFACE_PARENT_DEPTH: usize = 64;
+    pub(super) const MAX_SURFACE_PARENT_DEPTH: usize = 64;
 
     pub(super) fn focused_window_target(&self) -> Option<FocusTarget> {
         self.core

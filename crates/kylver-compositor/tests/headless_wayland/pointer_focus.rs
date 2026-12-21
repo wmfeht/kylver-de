@@ -56,11 +56,13 @@ fn stalled_client_survives_pointer_motion_burst_without_disconnect() {
 }
 
 fn settled_center(harness: &TestHarness, session: &mut Session) -> (f64, f64) {
-    // Wait for the initial spawn scale spring (`0.94 -> 1.0`) to settle so continuous pointer
-    // focus refresh does not emit additional surface-motion updates during the exact-count burst.
+    // Wait for the initial spawn scale spring (`0.94 -> 1.0`) to snap to rest so continuous
+    // pointer focus refresh does not emit additional surface-motion updates during the burst.
     let poses = session.wait_for_poses(&harness.handle, |ps| {
-        ps.first()
-            .is_some_and(|p| (p.visual.scale - p.desired.scale).abs() < 1e-3)
+        ps.first().is_some_and(|p| {
+            (p.visual.scale - p.desired.scale).abs() <= f32::EPSILON
+                && (p.visual.rotation - p.desired.rotation).abs() <= f32::EPSILON
+        })
     });
     let pose = poses
         .first()
