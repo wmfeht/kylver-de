@@ -420,3 +420,19 @@ async fn stop_returns_dbus_error_when_no_player_or_offline() {
     let offline_err = svc.stop().await.expect_err("offline D-Bus error");
     assert!(matches!(offline_err, ServiceError::Dbus(_)));
 }
+
+#[tokio::test]
+async fn targeted_transport_methods_return_dbus_error_when_offline() {
+    let svc = MediaService::offline();
+    let bus = "org.mpris.MediaPlayer2.spotify";
+
+    assert!(matches!(
+        svc.previous_on(bus).await,
+        Err(ServiceError::Dbus(_))
+    ));
+    assert!(matches!(
+        svc.play_pause_on(bus).await,
+        Err(ServiceError::Dbus(_))
+    ));
+    assert!(matches!(svc.next_on(bus).await, Err(ServiceError::Dbus(_))));
+}

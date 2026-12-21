@@ -21,11 +21,12 @@ use kylver_services::{
 use kylver_shell_core::{
     CAPTURE_HUD_SURFACE_ID, ComponentPanelDriver, DEFAULT_OUTPUT_HEIGHT, DEFAULT_OUTPUT_WIDTH,
     DisplayCutouts, ExtensionEventGuard, ExtensionHotReloadGuard, LUAU_HUD_SURFACE_ID,
-    LUAU_MODAL_SURFACE_ID, LUAU_PANEL_SURFACE_ID, LockRuntimeConfig, NOTIFICATION_TOAST_SURFACE_ID,
-    NativeSessionLocker, RealHostBridge, ShellComponent, ShellDispatcher, ShellHost,
-    SurfaceContext, TOOLTIP_SURFACE_ID, discover_bundled_extensions_dir,
-    discover_user_extensions_dir, spawn_extension_hot_reload_with_bridge,
-    sync_shell_config_to_extensions, wire_service_events_to_extensions,
+    LUAU_MODAL_SURFACE_ID, LUAU_PANEL_SURFACE_ID, LockRuntimeConfig, LockerMediaRuntime,
+    NOTIFICATION_TOAST_SURFACE_ID, NativeSessionLocker, RealHostBridge, ShellComponent,
+    ShellDispatcher, ShellHost, SurfaceContext, TOOLTIP_SURFACE_ID,
+    discover_bundled_extensions_dir, discover_user_extensions_dir,
+    spawn_extension_hot_reload_with_bridge, sync_shell_config_to_extensions,
+    wire_service_events_to_extensions,
 };
 #[cfg(test)]
 use kylver_shell_core::{HDR_POPOVER_SURFACE_ID, PanelDriver};
@@ -500,7 +501,7 @@ fn read_sysfs_battery_snapshot_in(power_supply_dir: &Path) -> BatterySnapshot {
     BatterySnapshot::default()
 }
 
-fn build_native_locker(cli: &Cli) -> (NativeSessionLocker, String) {
+fn build_native_locker(cli: &Cli) -> (NativeSessionLocker, String, Option<LockerMediaRuntime>) {
     let shell_cfg = if cli.no_watchers {
         ShellConfig::default()
     } else {
@@ -544,8 +545,9 @@ fn build_native_locker(cli: &Cli) -> (NativeSessionLocker, String) {
     let locker = NativeSessionLocker::with_authenticator(authenticator, runtime_cfg)
         .with_view(lock_screen_view)
         .with_font_setup(lock_screen_font_setup());
+    let (locker, media_runtime) = locker.with_live_media(!cli.no_watchers);
 
-    (locker, resolved_pam)
+    (locker, resolved_pam, media_runtime)
 }
 
 fn main() -> Result<()> {
@@ -553,7 +555,7 @@ fn main() -> Result<()> {
 
     let cli = Cli::parse();
     if cli.locker {
-        let (locker, pam_service) = build_native_locker(&cli);
+        let (locker, pam_service, _media_runtime) = build_native_locker(&cli);
         info!(
             pam_service = %pam_service,
             no_watchers = cli.no_watchers,
@@ -674,7 +676,8 @@ mod tests {
 
         assert_pam_override_precedence();
 
-        let (locker, resolved) = build_native_locker(&locker_cli);
+        let (locker, resolved, media_runtime) = build_native_locker(&locker_cli);
+        assert!(media_runtime.is_none());
         assert!(!resolved.is_empty());
         assert_eq!(locker.is_locked_reply(), "false");
     }

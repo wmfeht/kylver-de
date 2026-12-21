@@ -12,8 +12,8 @@ use kylver_luau::LockscreenKeybindPolicy;
 use kylver_protocol::ipc::{OutputSummary, SyncPreviewReport, WindowRuleSummary};
 use kylver_protocol::shm_ring::PanelGlassSpec;
 use kylver_services::{
-    AutostartEntry, BarZone, BluetoothSnapshot, NotificationsConfig, PipeWireSnapshot, ShellConfig,
-    SyncPluginDescriptor,
+    AutostartEntry, BarZone, BluetoothSnapshot, DesktopApp, NotificationsConfig, PipeWireSnapshot,
+    ShellConfig, SyncPluginDescriptor,
 };
 use kylver_tokens::{ThemeSnapshot, ThemeTone};
 use rune::{TextEdit, Tx};
@@ -28,6 +28,7 @@ use crate::host::{
 };
 use crate::pages::bar::{ActiveBarWidgetDrag, BarWidgetDragState};
 use crate::pages::launcher::PinnedItemDragState;
+use crate::pages::startup::StartupAppPickerState;
 use crate::watcher::ConfigChange;
 
 mod appearance;
@@ -134,6 +135,7 @@ pub struct SettingsState {
     pub selected_hdr_rule_id: Option<String>,
     /// Whether the inline `"+ Add Window Profile"` creator form is expanded.
     pub hdr_add_profile_open: bool,
+    pub hdr_installed_apps: Vec<DesktopApp>,
     /// Whether a newly created custom HDR profile scopes to the selected output.
     pub hdr_draft_output_scoped: bool,
     pub window_rules: Vec<WindowRuleSummary>,
@@ -149,6 +151,8 @@ pub struct SettingsState {
     pub audio: PipeWireSnapshot,
     /// Cached UPower battery, power profiles, charge-limit, stay-awake, and idle monitor state.
     pub power_lock: PowerLockSnapshot,
+    /// Whether the Power & Lock active sleep-inhibitor list is expanded beyond its preview limit.
+    pub power_inhibitors_expanded: bool,
     /// Cached XDG autostart `.desktop` applications.
     pub autostart_entries: Vec<AutostartEntry>,
     /// Master toggle controlling whether external theme/settings sync is enabled.
@@ -236,6 +240,7 @@ pub struct SettingsState {
     pub startup_draft_comment: String,
     /// Draft `Terminal=` flag for the Startup Apps creation form.
     pub startup_draft_terminal: bool,
+    pub startup_app_picker: StartupAppPickerState,
 
     /// Searchable Interface (`sans`) font picker state.
     pub font_picker_sans: FontPickerState,
@@ -355,6 +360,7 @@ impl SettingsState {
             hdr_windows_query: TextEdit::new(""),
             selected_hdr_rule_id: None,
             hdr_add_profile_open: false,
+            hdr_installed_apps: Vec::new(),
             hdr_draft_output_scoped: false,
             window_rules: host.load_window_rules(),
             transparency_add_open: false,
@@ -364,6 +370,7 @@ impl SettingsState {
             bluetooth: host.load_bluetooth(),
             audio: host.load_audio(),
             power_lock: host.load_power_lock(),
+            power_inhibitors_expanded: false,
             autostart_entries: host.list_autostart(),
             sync_enabled: sync_status.enabled,
             sync_auto: sync_status.auto_sync_on_change,
@@ -409,6 +416,7 @@ impl SettingsState {
             startup_draft_exec: String::new(),
             startup_draft_comment: String::new(),
             startup_draft_terminal: false,
+            startup_app_picker: StartupAppPickerState::new(),
             font_picker_sans: FontPickerState::new(FontSlot::Sans),
             font_picker_mono: FontPickerState::new(FontSlot::Mono),
             rail_bar: settings_bar(),
@@ -431,7 +439,8 @@ impl SettingsState {
 
     fn finalize_init(&mut self, target: &PageTarget) {
         self.selected_display_connector = default_selected_display(&self.displays.outputs);
-        self.display_draft_outputs = self.displays.outputs.clone();
+        self.display_draft_outputs
+            .clone_from(&self.displays.outputs);
         self.config_health = self.host.config_health();
         let _ = self.sync_compositor_hdr_revert_state(&[]);
         self.apply_page_target(target);
@@ -510,6 +519,7 @@ impl SettingsState {
     ) {
         self.open_choice = None;
         self.close_font_pickers();
+        self.startup_app_picker.close();
         self.bar_widget_drag.active = Some(ActiveBarWidgetDrag {
             widget_id,
             widget_label,
@@ -547,6 +557,7 @@ impl SettingsState {
             self.pinned_item_drag.clear_geometry();
         }
         self.close_font_pickers();
+        self.startup_app_picker.close();
         self.page_bar.release();
         self.theme_bar.release();
         self.sync_preview_bar.release();
@@ -703,6 +714,7 @@ impl SettingsState {
         self.recording_keybind = None;
         let _ = self.cancel_active_drag();
         self.close_font_pickers();
+        self.startup_app_picker.close();
         self.should_close = true;
         tx.quit();
     }

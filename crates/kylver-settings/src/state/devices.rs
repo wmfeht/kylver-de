@@ -353,6 +353,11 @@ impl SettingsState {
         self.record_host_result(self.host.power_set_stay_awake(enabled), None);
         self.refresh_power_lock();
     }
+
+    /// Toggles whether the Power & Lock active sleep-inhibitor list shows all entries.
+    pub fn toggle_power_inhibitors_expanded(&mut self) {
+        self.power_inhibitors_expanded = !self.power_inhibitors_expanded;
+    }
 }
 
 fn replace_changed<T: PartialEq>(current: &mut T, next: T) -> bool {

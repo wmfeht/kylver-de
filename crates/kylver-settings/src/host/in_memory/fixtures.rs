@@ -70,6 +70,7 @@ pub(super) fn initial_state() -> InMemoryInner {
         audio: audio::audio(),
         power_lock: hardware::power_lock(),
         autostart: hardware::autostart(),
+        installed_apps: Vec::new(),
         sync_enabled: true,
         sync_auto: true,
         sync_global_tone: ThemeTone::Default,
