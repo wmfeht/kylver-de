@@ -567,3 +567,257 @@ fn kylver_shell_locker_recovers_to_wl_shm_when_rune_frame_done_never_arrives() {
     supervisor.shutdown(Duration::from_secs(2));
     assert!(supervisor.child_pid().is_none());
 }
+
+#[test]
+fn reconfigure_lock_surface_updates_fractional_scale_when_logical_size_unchanged() {
+    let mut server = Server::new("kylver-lock-scale-same-logical", (2880, 1800), true);
+    let primary_id = server.state.primary_output().expect("primary output").id;
+    let initial = OutputSummary {
+        name: "eDP-1".to_owned(),
+        width: 2880,
+        height: 1800,
+        refresh_mhz: 60_000,
+        scale_120: 180,
+        x: 0,
+        y: 0,
+        transform: 0,
+        enabled: true,
+        ..OutputSummary::default()
+    };
+    server
+        .state
+        .reconfigure_output(primary_id, initial)
+        .expect("set 2880x1800 @ 1.5x");
+
+    let (mut locker, lock) = server.request_lock();
+    locker.present_locked_frame(&mut server);
+    let surface = locker.create_surface();
+    let _frac = locker
+        .events
+        .fractional_scale_manager
+        .as_ref()
+        .expect("wp_fractional_scale_manager_v1")
+        .get_fractional_scale(&surface, &locker.qh, ());
+    let _lock_surface = locker.assign_lock(&lock, surface);
+    locker.pump(&mut server);
+    assert_eq!(
+        locker.events.last_configure.map(|(_, w, h)| (w, h)),
+        Some((1920, 1200))
+    );
+    assert_eq!(locker.events.last_preferred_scale, Some(180));
+
+    let same_logical_1x = OutputSummary {
+        name: "eDP-1".to_owned(),
+        width: 1920,
+        height: 1200,
+        refresh_mhz: 60_000,
+        scale_120: 120,
+        x: 0,
+        y: 0,
+        transform: 0,
+        enabled: true,
+        ..OutputSummary::default()
+    };
+    server
+        .state
+        .reconfigure_output(primary_id, same_logical_1x)
+        .expect("set 1920x1200 @ 1.0x");
+    locker.pump(&mut server);
+    assert_eq!(
+        locker.events.last_preferred_scale,
+        Some(120),
+        "lock surface must receive updated wp_fractional_scale_v1::preferred_scale even when logical size stays 1920x1200"
+    );
+
+    lock.unlock_and_destroy();
+    locker.pump(&mut server);
+}
+
+#[test]
+fn kylver_shell_locker_uses_fractional_scale_on_mixed_outputs_and_resyncs_on_gpu_reset() {
+    let shell_bin = resolve_or_build_shell_binary();
+    let tmp = TempDir::new().expect("tempdir");
+    let mut shell = ShellServer::new(
+        tmp.path(),
+        "kylver-locker-mixed-scale-e2e",
+        (2880, 1800),
+        false,
+    );
+    let primary_id = shell.server.state.primary_output().expect("primary").id;
+    shell
+        .server
+        .state
+        .reconfigure_output(
+            primary_id,
+            OutputSummary {
+                name: "eDP-1".to_owned(),
+                width: 2880,
+                height: 1800,
+                refresh_mhz: 60_000,
+                scale_120: 180,
+                x: 0,
+                y: 0,
+                transform: 0,
+                enabled: true,
+                ..OutputSummary::default()
+            },
+        )
+        .expect("configure eDP-1 1.5x");
+    let _hdmi_id = shell.server.state.add_output(OutputSummary {
+        name: "HDMI-A-1".to_owned(),
+        width: 1920,
+        height: 1080,
+        refresh_mhz: 60_000,
+        scale_120: 120,
+        x: 1920,
+        y: 0,
+        transform: 0,
+        enabled: true,
+        ..OutputSummary::default()
+    });
+
+    let mut supervisor =
+        LockerSupervisor::with_defaults(Some(shell_bin)).with_extra_args(["--no-watchers"]);
+    shell.server.state.dispatch(Action::LockSession);
+    let _ = shell.poll(&mut supervisor, Instant::now());
+    shell.wait_for_secure_lock(
+        &mut supervisor,
+        "mixed-scale dual-output locker must become secure",
+    );
+
+    let read_scales = |state: &kylver_compositor::state::KylverState| {
+        let mut list: Vec<_> = state
+            .rune_surfaces
+            .surfaces()
+            .map(|r| ((r.logical_width, r.logical_height), r.render_scale_120()))
+            .collect();
+        list.sort();
+        list
+    };
+    let expected_scales = vec![((1920, 1080), 120), ((1920, 1200), 180)];
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && read_scales(&shell.server.state) != expected_scales {
+        shell
+            .server
+            .display
+            .dispatch_clients(&mut shell.server.state)
+            .expect("dispatch");
+        shell.server.state.ack_headless_shell_frames();
+        shell.server.display.flush_clients().expect("flush");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        read_scales(&shell.server.state),
+        expected_scales,
+        "locker must render eDP-1 at exact 1.5x (180/120, not integer 240/120) and HDMI-A-1 at 1.0x (120/120)"
+    );
+
+    // Reconfigure eDP-1 to 1920x1200 @ 1.0x (same logical size!) and verify locker repaints at 120.
+    shell
+        .server
+        .state
+        .reconfigure_output(
+            primary_id,
+            OutputSummary {
+                name: "eDP-1".to_owned(),
+                width: 1920,
+                height: 1200,
+                refresh_mhz: 60_000,
+                scale_120: 120,
+                x: 0,
+                y: 0,
+                transform: 0,
+                enabled: true,
+                ..OutputSummary::default()
+            },
+        )
+        .expect("rescale eDP-1 to 1.0x");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        shell
+            .server
+            .display
+            .dispatch_clients(&mut shell.server.state)
+            .expect("dispatch");
+        shell.server.state.ack_headless_shell_frames();
+        shell.server.display.flush_clients().expect("flush");
+        let edp_scale = shell
+            .server
+            .state
+            .rune_surfaces
+            .surfaces()
+            .find(|r| (r.logical_width, r.logical_height) == (1920, 1200))
+            .map(|r| r.render_scale_120());
+        if edp_scale == Some(120) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let edp_scale = shell
+        .server
+        .state
+        .rune_surfaces
+        .surfaces()
+        .find(|r| (r.logical_width, r.logical_height) == (1920, 1200))
+        .map(|r| r.render_scale_120());
+    assert_eq!(
+        edp_scale,
+        Some(120),
+        "eDP-1 lock surface must rescale to 120/120"
+    );
+
+    // Capture frame seqs, trigger gpu_reset, and confirm both surfaces resend full glyph rows.
+    let seqs_before: Vec<_> = {
+        let mut v: Vec<_> = shell
+            .server
+            .state
+            .rune_surfaces
+            .surfaces()
+            .map(|r| (r.id, r.last_frame_seq.unwrap_or(0)))
+            .collect();
+        v.sort_by_key(|(id, _)| *id);
+        v
+    };
+    shell.server.state.track_renderer_buffers = true;
+    shell.server.state.rune_surfaces.send_gpu_reset();
+    shell
+        .server
+        .display
+        .flush_clients()
+        .expect("flush gpu_reset");
+    let mut resynced: std::collections::BTreeMap<kylver_gpu::PanelId, (u32, u32)> =
+        std::collections::BTreeMap::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && resynced.len() < seqs_before.len() {
+        shell
+            .server
+            .display
+            .dispatch_clients(&mut shell.server.state)
+            .expect("dispatch");
+        for rec in shell.server.state.rune_surfaces.surfaces() {
+            if let Some(meta) = rec.pending_commit {
+                let prev = seqs_before
+                    .iter()
+                    .find(|(id, _)| *id == rec.id)
+                    .map_or(0, |(_, s)| *s);
+                if meta.frame_seq > prev {
+                    resynced.insert(rec.id, (meta.atlas_dirty_y_start, meta.atlas_dirty_y_end));
+                }
+            }
+        }
+        shell.server.state.ack_headless_shell_frames();
+        shell.server.display.flush_clients().expect("flush");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(resynced.len(), seqs_before.len());
+    for (id, (y0, y1)) in resynced {
+        assert_eq!(y0, 0, "gpu_reset resync for {id} must start at atlas row 0");
+        assert!(
+            y1 > 0,
+            "gpu_reset resync for {id} must upload non-empty glyph rows"
+        );
+    }
+
+    supervisor.shutdown(Duration::from_secs(2));
+    assert!(supervisor.child_pid().is_none());
+}

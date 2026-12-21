@@ -148,12 +148,12 @@ impl ActiveLockSession {
             if entry.configured_size != (w, h) {
                 entry.configured_size = (w, h);
                 entry.lock_surface.send_configure_size(w, h);
-                updates.push((
-                    output_id,
-                    managed.logical_rect,
-                    entry.lock_surface.wl_surface().clone(),
-                ));
             }
+            updates.push((
+                output_id,
+                managed.logical_rect,
+                entry.lock_surface.wl_surface().clone(),
+            ));
             true
         });
         self.surfaces.len() != before

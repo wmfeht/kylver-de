@@ -63,6 +63,10 @@ use wayland_client::{Dispatch, WEnum, delegate_noop};
 use wayland_protocols::ext::session_lock::v1::client::{
     ext_session_lock_surface_v1, ext_session_lock_v1,
 };
+use wayland_protocols::wp::fractional_scale::v1::client::{
+    wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1,
+    wp_fractional_scale_v1::{self, WpFractionalScaleV1},
+};
 
 use crate::panel_runtime::{CpuPanelRuntime, PanelRuntimeError};
 
@@ -430,8 +434,17 @@ enum LockSurfaceBackend {
 struct LockSurfaceSlot {
     surface: WlSurface,
     lock_surface: ExtSessionLockSurfaceV1,
+    fractional_scale: Option<WpFractionalScaleV1>,
+    fractional_scale_120: Option<u32>,
     configured_size: Option<(u32, u32)>,
     backend: LockSurfaceBackend,
+}
+
+fn effective_scale_120(fractional_scale_120: Option<u32>, integer_scale: i32) -> u32 {
+    fractional_scale_120.filter(|&s| s > 0).map_or_else(
+        || (integer_scale.max(1) as u32).saturating_mul(120),
+        |s| s.clamp(60, 1200),
+    )
 }
 
 struct WaylandLockState {
@@ -452,6 +465,7 @@ struct WaylandLockState {
     compositor: Option<WlCompositor>,
     shm: Option<WlShm>,
     rune_manager: Option<KylverRuneSurfaceManagerV1>,
+    fractional_scale_manager: Option<WpFractionalScaleManagerV1>,
     seat: Option<WlSeat>,
     keyboard: Option<WlKeyboard>,
     pointer: Option<WlPointer>,
@@ -504,6 +518,7 @@ delegate_noop!(WaylandLockState: ignore WlShm);
 delegate_noop!(WaylandLockState: ignore WlShmPool);
 delegate_noop!(WaylandLockState: ignore WlSurface);
 delegate_noop!(WaylandLockState: ignore ExtSessionLockManagerV1);
+delegate_noop!(WaylandLockState: ignore WpFractionalScaleManagerV1);
 
 impl Dispatch<WlRegistry, ()> for WaylandLockState {
     fn event(
@@ -525,12 +540,13 @@ impl Dispatch<WlOutput, u32> for WaylandLockState {
         event: wl_output::Event,
         output_id: &u32,
         _: &Connection,
-        _: &QueueHandle<Self>,
+        qh: &QueueHandle<Self>,
     ) {
         let Some(slot) = state.outputs.get_mut(output_id) else {
             return;
         };
         let mut updated = false;
+        let mut scale_changed = false;
         match event {
             wl_output::Event::Name { name } => {
                 slot.name = name;
@@ -551,7 +567,11 @@ impl Dispatch<WlOutput, u32> for WaylandLockState {
                 }
             }
             wl_output::Event::Scale { factor } => {
-                slot.scale = factor.max(1);
+                let next_scale = factor.max(1);
+                if slot.scale != next_scale {
+                    slot.scale = next_scale;
+                    scale_changed = true;
+                }
             }
             _ => {}
         }
@@ -561,6 +581,13 @@ impl Dispatch<WlOutput, u32> for WaylandLockState {
             let w = slot.width;
             let h = slot.height;
             state.machine().on_output_added(id, name, w, h);
+        }
+        if scale_changed
+            && let Some(surface_slot) = state.surfaces.get(output_id)
+            && surface_slot.configured_size.is_some()
+            && surface_slot.fractional_scale_120.is_none()
+        {
+            state.render_and_commit_surface(*output_id, qh);
         }
     }
 }
@@ -727,6 +754,31 @@ impl Dispatch<KylverRuneSurfaceManagerV1, ()> for WaylandLockState {
             }
             state.cancel_frame_ack_timer_if_idle();
             state.repaint_all_surfaces(qh);
+        }
+    }
+}
+
+impl Dispatch<WpFractionalScaleV1, u32> for WaylandLockState {
+    fn event(
+        state: &mut Self,
+        _: &WpFractionalScaleV1,
+        event: wp_fractional_scale_v1::Event,
+        output_id: &u32,
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        let wp_fractional_scale_v1::Event::PreferredScale { scale } = event else {
+            return;
+        };
+        let integer_scale = state.outputs.get(output_id).map_or(1, |o| o.scale);
+        let Some(slot) = state.surfaces.get_mut(output_id) else {
+            return;
+        };
+        let prev = effective_scale_120(slot.fractional_scale_120, integer_scale);
+        slot.fractional_scale_120 = (scale > 0).then_some(scale.clamp(60, 1200));
+        let next = effective_scale_120(slot.fractional_scale_120, integer_scale);
+        if slot.configured_size.is_some() && next != prev {
+            state.render_and_commit_surface(*output_id, qh);
         }
     }
 }

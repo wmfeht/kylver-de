@@ -36,6 +36,7 @@ impl WaylandLockState {
             compositor: None,
             shm: None,
             rune_manager: None,
+            fractional_scale_manager: None,
             seat: None,
             keyboard: None,
             pointer: None,
@@ -358,6 +359,9 @@ impl WaylandLockState {
             }
         }
         if let Some(mgr) = self.rune_manager.take() {
+            mgr.destroy();
+        }
+        if let Some(mgr) = self.fractional_scale_manager.take() {
             mgr.destroy();
         }
         if let Some(mgr) = self.lock_manager.take() {

@@ -172,6 +172,7 @@ impl MirrorImageAtlas {
     /// Marks every live page for full re-upload on the next [`Self::prepare_for_upload`] (for
     /// example after `GPU_LOST` / `gpu_reset` or when checking out a recycled [`rune::render::Renderer`]).
     pub fn invalidate(&mut self) {
+        self.needs_rebuild = true;
         self.needs_invalidate = true;
     }
 
@@ -307,7 +308,7 @@ impl MirrorImageAtlas {
     }
 
     fn rebuild_atlas(&mut self) {
-        let _ = self.atlas.clear();
+        self.atlas = ImageAtlas::default();
         self.placed_pixels.clear();
         self.placed_dims.clear();
 
@@ -348,8 +349,11 @@ impl MirrorImageAtlas {
             page.dirty = None;
         }
         self.atlas.end_frame();
+        if self.needs_invalidate {
+            self.atlas.invalidate();
+            self.needs_invalidate = false;
+        }
         self.needs_rebuild = false;
-        self.needs_invalidate = false;
     }
 }
 
@@ -519,5 +523,63 @@ mod tests {
             Err(GpuError::ShmRing(ShmRingError::InvalidImagePayload { .. }))
         ));
         assert_eq!(mirror.cpu_bytes(), seed_bytes);
+    }
+
+    #[test]
+    fn mirror_invalidate_rebuilds_full_cpu_pages_after_gpu_release() {
+        let mut mirror = MirrorImageAtlas::new();
+        let expected_rgba: Vec<u8> = (0..(64 * 64 * 4))
+            .map(|i| match i % 4 {
+                0 => 0xE6,
+                1 => 0x23,
+                2 => 0xC3,
+                _ => 0xFF,
+            })
+            .collect();
+        assert!(
+            mirror
+                .apply_delta(ImageAtlasDelta {
+                    full_resync: true,
+                    page_count: 1,
+                    updates: vec![OwnedImagePageUpdate {
+                        page_idx: 0,
+                        active: true,
+                        width: 64,
+                        height: 64,
+                        dirty_y_start: 0,
+                        dirty_y_end: 64,
+                        rgba: expected_rgba.clone(),
+                    }],
+                })
+                .expect("seed page")
+        );
+
+        let old_atlas_id = {
+            let atlas = mirror.prepare_for_upload();
+            assert_eq!(atlas.pages.len(), 1);
+            let id = atlas.atlas_id();
+            atlas.release_cpu_pages();
+            assert!(
+                atlas.pages[0].data().is_empty(),
+                "Rune upload_images releases flat CPU page data"
+            );
+            id
+        };
+
+        mirror.invalidate();
+        let rebuilt = mirror.prepare_for_upload();
+        assert_eq!(rebuilt.pages.len(), 1);
+        assert_ne!(rebuilt.atlas_id(), old_atlas_id);
+        let bytes = rebuilt.pages[0].data();
+        assert!(
+            !bytes.is_empty(),
+            "invalidate must rebuild full CPU page data from MirrorImagePage::rgba"
+        );
+        let page_stride = rebuilt.pages[0].width as usize * 4;
+        for y in 0..64_usize {
+            let src = &expected_rgba[y * 64 * 4..(y + 1) * 64 * 4];
+            let dst = &bytes[y * page_stride..y * page_stride + 64 * 4];
+            assert_eq!(dst, src, "row {y} mismatch after invalidate rebuild");
+        }
     }
 }
