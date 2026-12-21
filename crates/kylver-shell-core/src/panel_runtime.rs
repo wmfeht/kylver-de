@@ -957,6 +957,11 @@ impl PanelDriver for ComponentPanelDriver {
     }
 
     fn on_pointer_leave(&mut self) {
+        self.runtime
+            .runtime_mut()
+            .state
+            .component
+            .protected_primary_button(None, false);
         self.runtime.pointer_leave();
     }
 

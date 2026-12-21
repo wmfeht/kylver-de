@@ -305,8 +305,9 @@ impl ShellComponent for LuauModalSurface {
     }
 
     fn on_hide(&mut self) {
-        self.active_modal.deny_audio_consent();
-        self.rendered_consent.set(None);
+        if let Some(id) = self.rendered_consent.take() {
+            self.active_modal.answer_audio_consent(id, false);
+        }
         self.pressed_consent = None;
         self.rendered_protected.set(false);
         self.has_rendered_modal.store(false, Ordering::Release);

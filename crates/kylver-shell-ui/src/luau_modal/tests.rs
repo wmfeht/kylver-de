@@ -1227,6 +1227,12 @@ fn agent_consent_allows_only_a_direct_pointer_click_on_the_current_button() {
     driver.on_pointer_button(x, y, rune::PointerButton::Primary, true);
     driver.on_pointer_button(1.0, 1.0, rune::PointerButton::Primary, false);
     assert!(active.is_open());
+    driver.on_pointer_button(x, y, rune::PointerButton::Primary, true);
+    driver.on_pointer_leave();
+    driver.on_pointer_move(x, y);
+    driver.on_pointer_button(x, y, rune::PointerButton::Primary, false);
+    assert!(active.is_open());
+    assert!(decision.try_recv().is_err());
     for pressed in [true, false] {
         driver.on_pointer_button(x, y, rune::PointerButton::Primary, pressed);
     }
@@ -1260,4 +1266,20 @@ fn agent_consent_denies_hidden_and_replaced_prompts() {
     assert!(replaced.blocking_recv().is_err());
     let (fourth, _) = kylver_services::ConsentPrompt::channel("fourth".into());
     assert!(!active.open_audio_consent(fourth));
+}
+
+#[test]
+fn agent_consent_hide_retires_only_the_rendered_prompt() {
+    let active = ActiveModalState::new();
+    let (first, _) = kylver_services::ConsentPrompt::channel("first".into());
+    assert!(active.open_audio_consent(first));
+    let mut driver = consent_driver(&active);
+    assert!(active.deny_audio_consent());
+
+    let (replacement, mut answer) = kylver_services::ConsentPrompt::channel("second".into());
+    let id = replacement.id();
+    assert!(active.open_audio_consent(replacement));
+    driver.set_visible(false);
+    assert!(active.answer_audio_consent(id, false));
+    assert_eq!(answer.try_recv(), Ok(false));
 }

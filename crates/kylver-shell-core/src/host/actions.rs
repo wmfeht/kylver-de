@@ -33,7 +33,7 @@ impl<T: HostTransport> HostRuntime<T> {
                 self.wayland.reload_theme();
             }
             ShowPanel(id) => self.request_action_panel_visibility(&id, true),
-            HidePanel(id) => self.set_panel_visibility(&id, false),
+            HidePanel(id) => self.hide_retired_panel(&id),
 
             TogglePanel(id) => self.toggle_panel(&id),
             ToggleLauncher(route) => self.handle_launcher_command("toggle", route.as_deref()),
