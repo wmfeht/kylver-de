@@ -132,6 +132,26 @@ fn keybinds_page_renders_hardware_overlays_and_persists_lockscreen_policy() {
     // Reset restores defaults.
     state.reset_all_keybinds();
     assert!(state.lockscreen_keybind_policy.is_default());
+    assert!(state.universal_copy_paste_policy.is_default());
+
+    state.set_universal_copy_paste_enabled(true);
+    assert!(state.universal_copy_paste_policy.enabled);
+    live_host
+        .set_universal_copy_paste_policy(kylver_luau::UniversalCopyPastePolicy {
+            enabled: true,
+            terminals: vec![kylver_tokens::hdr::MatchPattern::Exact(
+                "my-term".to_owned(),
+            )],
+            exclusions: vec![kylver_tokens::hdr::MatchPattern::Glob("vm-*".to_owned())],
+        })
+        .expect("persist universal_copy_paste policy");
+    let reloaded = KeybindOverrides::load_from_path(&kb_path).expect("reload keybinds.toml");
+    assert!(reloaded.universal_copy_paste.enabled);
+    assert_eq!(reloaded.universal_copy_paste.terminals.len(), 1);
+    assert_eq!(reloaded.universal_copy_paste.exclusions.len(), 1);
+
+    state.reset_all_keybinds();
+    assert!(state.universal_copy_paste_policy.is_default());
 
     assert_keybind_search(&mut state);
 }

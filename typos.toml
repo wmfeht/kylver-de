@@ -34,6 +34,8 @@ unparseable = "unparseable"
 # MPRIS signal and audio device brand.
 seeked = "seeked"
 shure = "shure"
+# Terminal emulator app_id.
+tilda = "tilda"
 # HDR Content Light Level (MaxCLL) and GPU texture Level of Detail (LOD).
 cll = "cll"
 Cll = "Cll"

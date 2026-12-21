@@ -190,11 +190,13 @@ fn assert_default_aliases(registry: &WorkflowRegistry, ctx: &WorkflowContext) {
         ("Mod+Next", Action::FocusWorkspaceDelta(1)),
         ("Mod+Page_Down", Action::FocusWorkspaceDelta(1)),
         ("Mod+I", Action::FocusWorkspaceDelta(1)),
-        ("Mod+V", Action::ToggleFocusedFloating),
+        ("Mod+T", Action::ToggleFocusedFloating),
         ("Mod+1", Action::SwitchWorkspace(1)),
     ] {
         assert_dispatch(registry, ctx, chord, Some(action));
     }
+    assert_dispatch(registry, ctx, "Mod+V", None);
+    assert_dispatch(registry, ctx, "Mod+C", None);
 }
 
 #[test]

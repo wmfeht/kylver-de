@@ -3,27 +3,40 @@
 //! Hardware keyboard event routing through IME grab arbitration, VT switching, overview
 //! keyboard interception, and Luau workflow keybinds on [`KylverState`].
 
+use std::sync::PoisonError;
 use std::time::Instant;
 
 use kylver_core::{Action, KeyChord, WindowId};
+use kylver_luau::{UniversalCopyPasteAction, UniversalCopyPasteDecision};
 use kylver_protocol::ipc::KeyboardLockState;
 use smithay::{
     backend::input::{KeyState, Keycode},
     input::keyboard::{
-        FilterResult, KeyboardTarget, Keysym, KeysymHandle, Layout, ModifiersState, xkb,
+        FilterResult, KeyboardTarget, Keysym, KeysymHandle, Layout, ModifiersState, SerializedMods,
+        xkb,
     },
     reexports::wayland_server::Resource,
     utils::{SERIAL_COUNTER, Serial},
     wayland::seat::WaylandFocus,
 };
 
-use crate::{focus::FocusTarget, ime::ImeKeyRouting};
+use crate::{
+    focus::{FocusTarget, SynthesizedKey},
+    ime::ImeKeyRouting,
+};
 
 use super::{
     KylverState, OverviewKeyOutcome,
     input_key_repeat::{WorkflowKeyQuery, keybind_candidate_syms},
+    surface_geometry::{managed_window_metadata, wayland_toplevel_metadata},
     vt_switch_target,
 };
+
+#[derive(Clone, Copy)]
+struct TranslatedCopyPaste {
+    synth_mods: ModifiersState,
+    restore_mods: ModifiersState,
+}
 
 #[derive(Default)]
 struct KeyFilterOutcome {
@@ -31,6 +44,7 @@ struct KeyFilterOutcome {
     cancel_dnd: bool,
     overview_close_window: Option<WindowId>,
     matched_chord: Option<KeyChord>,
+    translated_copy_paste: Option<TranslatedCopyPaste>,
     suppress_idle_wake: bool,
 }
 
@@ -94,6 +108,54 @@ fn is_capture_only_action_set(actions: &[Action]) -> bool {
                 Action::OpenCaptureOverlay { .. } | Action::ToggleScreenRecording
             )
         })
+}
+
+fn copy_paste_action_from_candidates(
+    keysym_handle: &KeysymHandle<'_>,
+) -> Option<UniversalCopyPasteAction> {
+    let (candidate_syms, sym_count) = keybind_candidate_syms(keysym_handle);
+    for &sym in &candidate_syms[..sym_count] {
+        let key_name = xkb::keysym_get_name(sym);
+        if let Some(action) = UniversalCopyPasteAction::from_key_name(&key_name) {
+            return Some(action);
+        }
+    }
+    None
+}
+
+#[expect(
+    unsafe_code,
+    reason = "Smithay exposes xkb::State only via unsafe fn state() to forbid cloning its ref-count past the Xkb lock"
+)]
+fn serialize_modifiers_with_xkb(
+    keysym_handle: &KeysymHandle<'_>,
+    mods: &ModifiersState,
+) -> SerializedMods {
+    let xkb = keysym_handle
+        .xkb()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    // SAFETY: `serialize_back` borrows `&xkb::State` strictly inside the `Xkb` mutex guard and
+    // never clones its reference count past this scope.
+    let state = unsafe { xkb.state() };
+    mods.serialize_back(state)
+}
+
+fn compute_copy_paste_modifiers(
+    keysym_handle: &KeysymHandle<'_>,
+    base: &ModifiersState,
+    shift: bool,
+    nested_alt_mod: bool,
+) -> ModifiersState {
+    let mut synth = *base;
+    synth.logo = false;
+    if nested_alt_mod {
+        synth.alt = false;
+    }
+    synth.ctrl = true;
+    synth.shift = shift;
+    synth.serialized = serialize_modifiers_with_xkb(keysym_handle, &synth);
+    synth
 }
 
 impl KylverState {
@@ -277,34 +339,86 @@ impl KylverState {
         }
     }
 
-    fn evaluate_unlocked_key_press(
+    fn focused_target_app_id(&self, target: &FocusTarget) -> String {
+        match target {
+            FocusTarget::X11(x11) => x11.class(),
+            FocusTarget::Wayland(surface) => {
+                let (app_id, _) = wayland_toplevel_metadata(surface);
+                if !app_id.is_empty() {
+                    return app_id;
+                }
+                self.core
+                    .focused_window()
+                    .and_then(|id| self.windows.get(&id))
+                    .map(|window| managed_window_metadata(window).0)
+                    .unwrap_or_default()
+            }
+            FocusTarget::ShellPanel(_) | FocusTarget::LockSurface(_) => String::new(),
+        }
+    }
+
+    fn is_plain_super_shortcut(&self, modifiers: &ModifiersState) -> bool {
+        self.shortcut_modifiers(modifiers)
+            .is_some_and(|key_mods| key_mods.mod_key && !key_mods.ctrl && !key_mods.shift)
+    }
+
+    fn evaluate_universal_copy_paste(
+        &self,
+        input: &KeyFilterInput<'_>,
+        keysym_handle: &KeysymHandle<'_>,
+        outcome: &mut KeyFilterOutcome,
+    ) -> Option<FilterResult<Vec<Action>>> {
+        let policy = &self.workflow_registry.overrides().universal_copy_paste;
+        if !policy.enabled || !self.is_plain_super_shortcut(input.modifiers) {
+            return None;
+        }
+        let action = copy_paste_action_from_candidates(keysym_handle)?;
+        let focus = self.keyboard.current_focus()?;
+        let app_id = self.focused_target_app_id(&focus);
+        match policy.classify(&app_id, action) {
+            UniversalCopyPasteDecision::Passthrough => None,
+            UniversalCopyPasteDecision::Swallow => Some(FilterResult::Intercept(Vec::new())),
+            UniversalCopyPasteDecision::Translate { shift } => {
+                let synth_mods = compute_copy_paste_modifiers(
+                    keysym_handle,
+                    input.modifiers,
+                    shift,
+                    self.nested_alt_mod,
+                );
+                outcome.translated_copy_paste = Some(TranslatedCopyPaste {
+                    synth_mods,
+                    restore_mods: *input.modifiers,
+                });
+                Some(FilterResult::Intercept(Vec::new()))
+            }
+        }
+    }
+
+    fn evaluate_unlocked_escape(
         &mut self,
+        keysym_handle: &KeysymHandle<'_>,
+        outcome: &mut KeyFilterOutcome,
+    ) -> Option<FilterResult<Vec<Action>>> {
+        let (raw_sym, mod_sym) = Self::first_raw_or_modified_sym(keysym_handle);
+        if !is_escape_key(mod_sym, raw_sym) {
+            return None;
+        }
+        if self.dnd_active {
+            outcome.cancel_dnd = true;
+            return Some(FilterResult::Intercept(Vec::new()));
+        }
+        if self.core.active_grab().is_some() {
+            return Some(FilterResult::Intercept(vec![Action::CancelGrab]));
+        }
+        None
+    }
+
+    fn evaluate_unlocked_bindings(
+        &self,
         input: &KeyFilterInput<'_>,
         keysym_handle: &KeysymHandle<'_>,
         outcome: &mut KeyFilterOutcome,
     ) -> FilterResult<Vec<Action>> {
-        let raw_sym = keysym_handle
-            .raw_syms()
-            .first()
-            .copied()
-            .unwrap_or_else(|| keysym_handle.modified_sym());
-        let mod_sym = keysym_handle.modified_sym();
-        if let Some(vt) = vt_switch_target(mod_sym.raw()) {
-            self.pending_vt_switch = Some(vt);
-            return FilterResult::Intercept(Vec::new());
-        }
-        if self.core.is_overview_active() && !self.shell.is_capture_overlay_visible() {
-            return self.evaluate_overview_key_press(input, keysym_handle, outcome);
-        }
-        if is_escape_key(mod_sym, raw_sym) {
-            if self.dnd_active {
-                outcome.cancel_dnd = true;
-                return FilterResult::Intercept(Vec::new());
-            }
-            if self.core.active_grab().is_some() {
-                return FilterResult::Intercept(vec![Action::CancelGrab]);
-            }
-        }
         let query = WorkflowKeyQuery {
             modifiers: input.modifiers,
             has_active_fullscreen: self.core.has_active_fullscreen(),
@@ -317,7 +431,28 @@ impl KylverState {
             outcome.matched_chord = Some(chord);
             return FilterResult::Intercept(actions);
         }
-        FilterResult::Forward
+        self.evaluate_universal_copy_paste(input, keysym_handle, outcome)
+            .unwrap_or(FilterResult::Forward)
+    }
+
+    fn evaluate_unlocked_key_press(
+        &mut self,
+        input: &KeyFilterInput<'_>,
+        keysym_handle: &KeysymHandle<'_>,
+        outcome: &mut KeyFilterOutcome,
+    ) -> FilterResult<Vec<Action>> {
+        let mod_sym = keysym_handle.modified_sym();
+        if let Some(vt) = vt_switch_target(mod_sym.raw()) {
+            self.pending_vt_switch = Some(vt);
+            return FilterResult::Intercept(Vec::new());
+        }
+        if self.core.is_overview_active() && !self.shell.is_capture_overlay_visible() {
+            return self.evaluate_overview_key_press(input, keysym_handle, outcome);
+        }
+        if let Some(escape) = self.evaluate_unlocked_escape(keysym_handle, outcome) {
+            return escape;
+        }
+        self.evaluate_unlocked_bindings(input, keysym_handle, outcome)
     }
 
     fn finalize_key_filter_suppression(
@@ -493,6 +628,23 @@ impl KylverState {
         }
         if let Some(win_id) = post.outcome.overview_close_window {
             let _ = self.close_window(win_id);
+            return;
+        }
+        if let Some(synth) = post.outcome.translated_copy_paste {
+            if let Some(focus) = self.keyboard.current_focus() {
+                let seat = self.seat.clone();
+                let key = SynthesizedKey {
+                    keycode: post.keycode,
+                    synth_mods: synth.synth_mods,
+                    restore_mods: synth.restore_mods,
+                    time: post.time,
+                };
+                if let Some((press_serial, client_id)) =
+                    focus.send_synthesized_copy_paste(&seat, self, key)
+                {
+                    self.record_input_serial(press_serial, client_id, post.now);
+                }
+            }
             return;
         }
         if let Some(actions) = intercepted_actions {

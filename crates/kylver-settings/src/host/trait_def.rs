@@ -2,7 +2,9 @@
 
 //! Host contract and shared input validation for live settings and headless fixtures.
 
-use kylver_luau::{LockscreenKeybindPolicy, format_key_chord, validate_chord};
+use kylver_luau::{
+    LockscreenKeybindPolicy, UniversalCopyPastePolicy, format_key_chord, validate_chord,
+};
 use kylver_protocol::ipc::{
     HdrPresetTarget, HdrSaveScope, MonitorCommand, OutputSummary, SyncPreviewReport,
     SyncRevertMode, SyncRunReport, SyncStatusSnapshot, SyncTargetMode, SyncTargetRunOutcome,
@@ -219,6 +221,8 @@ settings_host! {
         /// Returns the active lock-screen hardware keybind allowlist policy (`[lockscreen]`).
         fn lockscreen_keybind_policy(&self) -> LockscreenKeybindPolicy;
 
+        fn universal_copy_paste_policy(&self) -> UniversalCopyPastePolicy;
+
         /// Validates and persists a chord override for `id` in `keybinds.toml`.
         ///
         /// # Errors
@@ -242,6 +246,8 @@ settings_host! {
         /// # Errors
         /// Returns a human-readable error string if persistence fails.
         fn set_lockscreen_keybind_policy(&self, policy: LockscreenKeybindPolicy) -> Result<(), String>;
+
+        fn set_universal_copy_paste_policy(&self, policy: UniversalCopyPastePolicy) -> Result<(), String>;
 
         /// Clears all overrides in `keybinds.toml`.
         ///
