@@ -413,4 +413,17 @@ fn start_menu_blur_rect_tracks_launcher_card_when_visible_and_clears_when_hidden
 
     panel.set_visible(false);
     assert_eq!(panel.blur_rect(), None);
+
+    // Re-show before step_frame must not leak stale Rune elements from the previous show.
+    panel.set_visible(true);
+    assert_eq!(panel.blur_rect(), None);
+
+    let _ = panel
+        .step_frame(0.0, &dispatcher)
+        .expect("re-layout after re-show");
+    let reshown = panel
+        .blur_rect()
+        .expect("StartMenu must emit blur_rect after step_frame on re-show");
+    assert!(reshown.width > 0 && reshown.width < 1920);
+    assert!(reshown.height > 0 && reshown.height < 1080);
 }

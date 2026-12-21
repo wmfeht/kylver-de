@@ -600,12 +600,30 @@ fn clamp_panel_local_rect(panel: &ShellPanelRecord, local: (i32, i32, i32, i32))
         .then(|| Rect::new(x0 as f32, y0 as f32, (x1 - x0) as f32, (y1 - y0) as f32))
 }
 
+const FULL_OUTPUT_ROUNDING_TOLERANCE: u32 = 1;
+
 fn rect_covers_output(rect: Rect, logical_output_size: (u32, u32)) -> bool {
-    rect.width >= logical_output_size.0 as f32 && rect.height >= logical_output_size.1 as f32
+    let min_w = logical_output_size
+        .0
+        .saturating_sub(FULL_OUTPUT_ROUNDING_TOLERANCE)
+        .max(1) as f32;
+    let min_h = logical_output_size
+        .1
+        .saturating_sub(FULL_OUTPUT_ROUNDING_TOLERANCE)
+        .max(1) as f32;
+    rect.width >= min_w && rect.height >= min_h
 }
 
 fn is_full_output_geometry(panel: &ShellPanelRecord, logical_output_size: (u32, u32)) -> bool {
-    panel.geometry.width >= logical_output_size.0 && panel.geometry.height >= logical_output_size.1
+    let min_w = logical_output_size
+        .0
+        .saturating_sub(FULL_OUTPUT_ROUNDING_TOLERANCE)
+        .max(1);
+    let min_h = logical_output_size
+        .1
+        .saturating_sub(FULL_OUTPUT_ROUNDING_TOLERANCE)
+        .max(1);
+    panel.geometry.width >= min_w && panel.geometry.height >= min_h
 }
 
 fn union_rects(rects: &[Rect]) -> Option<Rect> {
@@ -672,6 +690,9 @@ fn resolve_panel_blur_rects(
             i32::try_from(ch).unwrap_or(i32::MAX),
         );
         return clamp_panel_local_rect(panel, local)
+            .filter(|&rect| {
+                panel.role == PanelRole::Bar || !rect_covers_output(rect, logical_output_size)
+            })
             .map(|rect| BlurRectSpec {
                 rect,
                 corner_radius_override: Some(cr as f32),
@@ -735,9 +756,11 @@ fn build_single_blur_region(
     let is_full_width_bar = panel.role == PanelRole::Bar && spans_axis;
     let is_fullscreen_panel = rect_covers_output(spec.rect, ctx.logical_output_size);
 
-    let corner_radius_px = if let Some(radius) = spec.corner_radius_override {
+    let corner_radius_px = if is_fullscreen_panel {
+        0.0
+    } else if let Some(radius) = spec.corner_radius_override {
         radius
-    } else if is_full_width_bar || is_fullscreen_panel {
+    } else if is_full_width_bar {
         0.0
     } else {
         default_panel_corner_radius(panel, ctx.tokens)

@@ -85,6 +85,7 @@ pub(crate) fn omacast_footer_fill(look: &KylverLook) -> Color {
 
 /// Renders the interactive Kylver Start Menu view for a [`StartMenuState`] Rune runtime.
 pub fn view(state: &StartMenuState, _cx: &mut Cx<StartMenuState>) -> El {
+    state.mark_frame_rendered();
     let look = &state.look;
     let body = menu_body(state, look, RenderMode::Interactive);
 
@@ -121,6 +122,7 @@ pub fn component_view(
     ctx: &SurfaceContext,
     _cx: &mut Cx<ComponentHost>,
 ) -> El {
+    state.mark_frame_rendered();
     let dynamic_look = crate::look_from_snapshot(&ctx.snapshot);
     let look = if ctx.snapshot.theme.revision > 0 || ctx.snapshot.decoration.revision > 0 {
         &dynamic_look

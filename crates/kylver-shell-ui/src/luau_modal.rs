@@ -433,6 +433,10 @@ impl ShellComponent for LuauModalSurface {
         if !ctx.visible || !self.has_rendered_active_modal() {
             return None;
         }
+        let modal = self.active_modal.get()?;
+        if modal.spec.placement == kylver_luau::ModalPlacement::Fullscreen {
+            return None;
+        }
         let look = crate::look_from_snapshot(&ctx.snapshot);
         let style = PanelStyle::from_look(&look);
         let radius = look.panel_corner_radius(style.corner_radius);

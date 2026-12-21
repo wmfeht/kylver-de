@@ -906,3 +906,81 @@ fn luau_modal_blur_rect_tracks_card_modal_and_is_none_for_frameless_modal() {
         "frameless modal must not emit a full-card blur_rect"
     );
 }
+
+#[test]
+fn luau_modal_blur_rect_is_none_for_fullscreen_card_modal() {
+    let tmp = TempDir::new().expect("tempdir");
+    let ext_dir = tmp.path().join("fullscreen-card");
+    std::fs::create_dir_all(&ext_dir).expect("mkdir");
+    std::fs::write(
+        ext_dir.join("manifest.toml"),
+        r#"
+id = "test.fullscreen_card"
+name = "Fullscreen Card"
+version = "0.1.0"
+kinds = ["modal"]
+
+[modal]
+placement = "fullscreen"
+chrome = "card"
+dismiss_on_escape = true
+dismiss_on_outside_click = true
+"#,
+    )
+    .expect("manifest");
+    std::fs::write(
+        ext_dir.join("init.luau"),
+        r#"
+local ext = {}
+function ext.render_modal(_state, _ctx)
+    return ui.col({ ui.text("Fullscreen card body") })
+end
+return ext
+"#,
+    )
+    .expect("script");
+
+    let mgr = load_modals(&tmp);
+    let spec = mgr
+        .modal_spec("test.fullscreen_card")
+        .expect("fullscreen card spec");
+    assert_eq!(spec.placement, kylver_luau::ModalPlacement::Fullscreen);
+    assert_eq!(spec.chrome, kylver_luau::ModalChrome::Card);
+
+    let active_modal = ActiveModalState::new();
+    active_modal.set(ActiveModal {
+        ext_id: "test.fullscreen_card".to_owned(),
+        args: json!({}),
+        monitor: None,
+        spec,
+    });
+    let dispatcher = ShellDispatcher::noop();
+    let hub = ServiceHub::offline();
+    let snap = Arc::new(hub.snapshot());
+    let ctx = SurfaceContext::new(
+        LUAU_MODAL_SURFACE_ID,
+        snap,
+        None,
+        (1440.0, 900.0),
+        1.0,
+        true,
+    );
+    let mut driver = ComponentPanelDriver::new(
+        Box::new(LuauModalSurface::new(
+            Arc::new(Mutex::new(mgr)),
+            active_modal,
+            dispatcher.clone(),
+        )),
+        ctx,
+        dispatcher.clone(),
+    )
+    .expect("fullscreen card driver");
+    let _ = driver
+        .step_frame(0.0, &dispatcher)
+        .expect("step fullscreen card modal");
+    assert_eq!(
+        driver.blur_rect(),
+        None,
+        "fullscreen card modal must not emit a full-output blur_rect"
+    );
+}

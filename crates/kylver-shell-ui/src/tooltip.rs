@@ -208,7 +208,7 @@ impl ShellComponent for TooltipSurface {
     fn blur_rect(
         &self,
         ctx: &SurfaceContext,
-        elements: &[rune::ElementInfo],
+        _elements: &[rune::ElementInfo],
     ) -> Option<PanelBlurRect> {
         if !ctx.visible {
             return None;
@@ -223,9 +223,8 @@ impl ShellComponent for TooltipSurface {
         } else {
             6.0
         });
-        crate::blur_rect_from_element(
-            elements,
-            |key| key == "floating-tooltip-root",
+        crate::panel_blur_rect_from_f32(
+            [0.0, 0.0, ctx.logical_size.0, ctx.logical_size.1],
             corner_radius,
         )
     }
@@ -752,5 +751,27 @@ mod tests {
         driver.set_visible(false);
         driver.on_context(&idle_ctx);
         assert_eq!(driver.blur_rect(), None);
+
+        // Re-show with a different logical size before step_frame must emit the new bounds
+        // rather than stale Rune element layout from the previous tooltip.
+        let resized = (active_rect.width + 64.0, active_rect.height + 6.0);
+        let resized_ctx = SurfaceContext::new(
+            TOOLTIP_SURFACE_ID,
+            Arc::clone(&snap),
+            None,
+            resized,
+            1.0,
+            true,
+        );
+        driver.set_viewport(resized, 1.0);
+        driver.set_visible(true);
+        driver.on_context(&resized_ctx);
+        let reshown_blur = driver
+            .blur_rect()
+            .expect("re-shown tooltip must emit bounds from ctx.logical_size before step_frame");
+        assert_eq!(reshown_blur.x, 0);
+        assert_eq!(reshown_blur.y, 0);
+        assert_eq!(reshown_blur.width, resized.0.round() as u32);
+        assert_eq!(reshown_blur.height, resized.1.round() as u32);
     }
 }

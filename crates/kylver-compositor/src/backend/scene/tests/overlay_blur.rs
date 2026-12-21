@@ -554,3 +554,175 @@ fn multi_toast_notification_panel_blurs_only_toast_cards_leaving_desktop_sharp()
     assert_eq!(scene_host.backdrop_blur.cached_backdrop_count(), 0);
     assert_eq!(rep_none.blur_stats.blur_passes_executed, 0);
 }
+
+#[test]
+fn full_output_custom_blur_rect_suppressed_on_non_bar_and_square_on_fullscreen_bar() {
+    let output_size = (1920, 1080);
+    let (mut display, mut state, conn, mut queue, mut client) =
+        setup_overlay_test_state(output_size);
+    let glass = PanelGlassSpec {
+        blur_px: 18,
+        opacity_u8: 235,
+    };
+
+    let (_modal_surf, modal_panel) = create_overlay_panel(
+        (&mut display, &mut state),
+        (&conn, &mut queue, &mut client),
+        OverlaySpec {
+            key: "luau-modal",
+            role: PanelRole::Modal,
+            layer: PanelLayer::Overlay,
+            geom: (0, 0, 1920, 1080),
+        },
+    );
+    modal_panel.set_blur_rect(0, 0, 1920, 1080, 14);
+    pump_wayland_client(
+        (&mut display, &mut state),
+        (&conn, &mut queue, &mut client),
+        3,
+    );
+    let modal_draw = build_spec_for_key(&state, "luau-modal", glass, output_size);
+    assert!(
+        modal_draw.blur_regions.is_empty(),
+        "full-output custom blur_rect on non-bar overlay must be suppressed"
+    );
+
+    let (_bar_surf, bar_panel) = create_overlay_panel(
+        (&mut display, &mut state),
+        (&conn, &mut queue, &mut client),
+        OverlaySpec {
+            key: "bar:fullscreen-test",
+            role: PanelRole::Bar,
+            layer: PanelLayer::Bar,
+            geom: (0, 0, 1920, 1080),
+        },
+    );
+    bar_panel.set_blur_rect(0, 0, 1920, 1080, 14);
+    pump_wayland_client(
+        (&mut display, &mut state),
+        (&conn, &mut queue, &mut client),
+        3,
+    );
+    let bar_draw = build_spec_for_key(&state, "bar:fullscreen-test", glass, output_size);
+    assert_eq!(bar_draw.blur_regions.len(), 1);
+    assert_eq!(
+        bar_draw.blur_regions[0].corner_radius_px, 0.0,
+        "fullscreen panel blur region must force corner_radius_px = 0.0 even with override"
+    );
+}
+
+#[test]
+fn fractional_scale_one_pixel_delta_still_suppresses_full_output_overlay_blur() {
+    let output_size = (1098, 617);
+    let (mut display, mut state, conn, mut queue, mut client) =
+        setup_overlay_test_state(output_size);
+    let glass = PanelGlassSpec {
+        blur_px: 16,
+        opacity_u8: 232,
+    };
+
+    let (surface, panel) = create_overlay_panel(
+        (&mut display, &mut state),
+        (&conn, &mut queue, &mut client),
+        OverlaySpec {
+            key: "luau-modal",
+            role: PanelRole::Modal,
+            layer: PanelLayer::Overlay,
+            geom: (0, 0, 1097, 616),
+        },
+    );
+    let unset = build_spec_for_key(&state, "luau-modal", glass, output_size);
+    assert!(
+        unset.blur_regions.is_empty(),
+        "1px fractional-scale rounding delta must still suppress unset full-output overlay blur"
+    );
+
+    commit_input_region(
+        (&mut display, &mut state),
+        (&conn, &mut queue, &mut client),
+        &surface,
+        Some(&[(0, 0, 1097, 616)]),
+    );
+    let explicit_input = build_spec_for_key(&state, "luau-modal", glass, output_size);
+    assert!(
+        explicit_input.blur_regions.is_empty(),
+        "1px fractional-scale rounding delta must still suppress full-output input_region blur"
+    );
+
+    panel.set_blur_rect(0, 0, 1097, 616, 12);
+    pump_wayland_client(
+        (&mut display, &mut state),
+        (&conn, &mut queue, &mut client),
+        3,
+    );
+    let custom = build_spec_for_key(&state, "luau-modal", glass, output_size);
+    assert!(
+        custom.blur_regions.is_empty(),
+        "1px fractional-scale rounding delta must still suppress full-output custom blur_rect"
+    );
+}
+
+#[test]
+fn sibling_panel_blur_regions_with_shadow_share_single_flush_and_stay_decoupled() {
+    let _gpu = scene_gpu_guard();
+    let dims = (320_u32, 240_u32);
+    let (mut display, mut state, conn, mut queue, mut client, _underlay, toast) =
+        setup_multi_toast_e2e(dims);
+    {
+        let mut tokens = state.theme_store.snapshot().tokens.clone();
+        tokens.effects.shadow_blur = 16.0;
+        let _ = state.theme_store.replace(tokens);
+    }
+
+    let ctx = VulkanHostContext::new().expect("init VulkanHostContext");
+    let mut panel_host = MemfdPanelHost::new_internal_texture(ctx);
+    let mut scene_host = StageBSceneHost::new(panel_host.context()).expect("init StageBSceneHost");
+    let (tex, view) = create_offscreen_target(
+        panel_host.context(),
+        dims.0,
+        dims.1,
+        wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_SRC,
+    );
+
+    // Sibling cards positioned closely enough that card 0's shadow halo overlaps card 1.
+    commit_input_region(
+        (&mut display, &mut state),
+        (&conn, &mut queue, &mut client),
+        &toast._surface,
+        Some(&[(120, 20, 160, 56), (120, 84, 160, 56)]),
+    );
+    let (rep_two, _) = render_no_cursor_frame(
+        (&mut scene_host, &mut state, &mut panel_host),
+        (&tex, &view, dims),
+        None,
+    );
+    assert_eq!(rep_two.blur_stats.backdrop_cache_misses, 2);
+    assert_eq!(
+        rep_two.scene_passes_encoded, 2,
+        "sibling blur regions on one panel must share a single pre-panel flush and one final pass"
+    );
+
+    // Moving sibling 0 while sibling 1 stays fixed must keep sibling 1 as a cache hit.
+    commit_input_region(
+        (&mut display, &mut state),
+        (&conn, &mut queue, &mut client),
+        &toast._surface,
+        Some(&[(116, 16, 160, 56), (120, 84, 160, 56)]),
+    );
+    let (rep_moved, _) = render_no_cursor_frame(
+        (&mut scene_host, &mut state, &mut panel_host),
+        (&tex, &view, dims),
+        None,
+    );
+    assert_eq!(
+        rep_moved.blur_stats.backdrop_cache_misses, 1,
+        "only the moved sibling should miss the backdrop cache"
+    );
+    assert_eq!(
+        rep_moved.blur_stats.backdrop_cache_hits, 1,
+        "unchanged sibling must remain a cache hit without coupling to sibling 0"
+    );
+    assert_eq!(rep_moved.scene_passes_encoded, 2);
+}

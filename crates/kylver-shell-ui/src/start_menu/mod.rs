@@ -251,8 +251,7 @@ impl ShellComponent for StartMenu {
             return None;
         }
         let look = crate::look_from_snapshot(&ctx.snapshot);
-        let radius = look.panel_corner_radius(view::radius_px(&look, view::PANEL_RADIUS_BASE));
-        crate::blur_rect_from_element(elements, |key| key == "startmenu-panel", radius)
+        self.state.blur_rect_for_look(&look, elements)
     }
 }
 

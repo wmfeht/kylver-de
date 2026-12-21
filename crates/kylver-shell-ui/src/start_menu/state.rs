@@ -3,6 +3,8 @@
 //! Reactive state, navigation, keyboard handling, command routing, and action dispatch for
 //! Kylver's native Rune Start Menu launcher.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use kylver_kit::fonts::ShellFonts;
 use kylver_kit::look::KylverLook;
 use kylver_kit::scrollbar::ScrollBar;
@@ -380,6 +382,7 @@ pub struct StartMenuState {
     last_pointer_pos: Option<(f32, f32)>,
     last_slices: Option<SliceRevisions>,
     shell_fonts: Option<ShellFonts>,
+    has_rendered_since_show: AtomicBool,
 }
 
 impl Default for StartMenuState {
@@ -435,6 +438,7 @@ impl StartMenuState {
             last_pointer_pos: None,
             last_slices: None,
             shell_fonts: None,
+            has_rendered_since_show: AtomicBool::new(false),
         };
         state.rebuild_all();
         state
@@ -461,6 +465,25 @@ impl StartMenuState {
         crate::panel_glass_spec_from_look(&self.look)
     }
 
+    pub(crate) fn mark_frame_rendered(&self) {
+        self.has_rendered_since_show.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn blur_rect_for_look(
+        &self,
+        look: &KylverLook,
+        elements: &[rune::ElementInfo],
+    ) -> Option<PanelBlurRect> {
+        if !self.has_rendered_since_show.load(Ordering::Acquire) {
+            return None;
+        }
+        let radius = look.panel_corner_radius(crate::start_menu::view::radius_px(
+            look,
+            crate::start_menu::view::PANEL_RADIUS_BASE,
+        ));
+        crate::blur_rect_from_element(elements, |key| key == "startmenu-panel", radius)
+    }
+
     #[must_use]
     pub fn blur_rect(
         &self,
@@ -470,18 +493,13 @@ impl StartMenuState {
         if !self.visible {
             return None;
         }
-        let radius = self
-            .look
-            .panel_corner_radius(crate::start_menu::view::radius_px(
-                &self.look,
-                crate::start_menu::view::PANEL_RADIUS_BASE,
-            ));
-        crate::blur_rect_from_element(elements, |key| key == "startmenu-panel", radius)
+        self.blur_rect_for_look(&self.look, elements)
     }
 
     /// Lifecycle hook invoked when the panel transitions from hidden to visible.
     pub fn on_show(&mut self) {
         self.visible = true;
+        self.has_rendered_since_show.store(false, Ordering::Release);
         self.query.focused = true;
         self.context_menu = None;
         self.status_hint = None;
@@ -492,6 +510,7 @@ impl StartMenuState {
     /// Lifecycle hook invoked when the panel transitions from visible to hidden.
     pub fn on_hide(&mut self) {
         self.visible = false;
+        self.has_rendered_since_show.store(false, Ordering::Release);
         self.query.focused = false;
         self.reset_hidden_state();
     }
