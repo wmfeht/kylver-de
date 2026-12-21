@@ -13,8 +13,9 @@ use kylver_protocol::shm_ring::PanelGlassSpec;
 use kylver_services::ServiceSlice;
 use kylver_shell_core::{
     BarAnchorRegistry, ComponentHost, KeyboardMode, LUAU_HUD_SURFACE_ID, LUAU_PANEL_SURFACE_ID,
-    LogicalRect, PanelRole, PopoutKind, PopupCardSpec, PopupCoordinator, ShellAction,
-    ShellComponent, ShellDispatcher, SurfaceContext, SurfaceLayer, SurfacePlacement, SurfaceSpec,
+    LogicalRect, PanelBlurRect, PanelRole, PopoutKind, PopupCardSpec, PopupCoordinator,
+    ShellAction, ShellComponent, ShellDispatcher, SurfaceContext, SurfaceLayer, SurfacePlacement,
+    SurfaceSpec,
 };
 use rune::{Cx, El, Key, KeyEvent, Tx, el};
 
@@ -442,6 +443,24 @@ impl ShellComponent for LuauPanelSurface {
             // Empty click-through input region whenever no interactive popup + backdrop is mounted.
             Some(Vec::new())
         }
+    }
+
+    fn has_custom_blur_rect(&self) -> bool {
+        true
+    }
+
+    fn blur_rect(
+        &self,
+        ctx: &SurfaceContext,
+        elements: &[rune::ElementInfo],
+    ) -> Option<PanelBlurRect> {
+        if !ctx.visible || !self.has_rendered_popup.load(Ordering::Acquire) {
+            return None;
+        }
+        let look = crate::look_from_snapshot(&ctx.snapshot);
+        let style = PanelStyle::from_look(&look);
+        let radius = look.panel_corner_radius(style.corner_radius);
+        crate::blur_rect_from_element(elements, |key| key.starts_with("luau-panel-card:"), radius)
     }
 }
 

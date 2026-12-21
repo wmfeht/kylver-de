@@ -320,3 +320,97 @@ fn unplug_dp2(runtime: &mut TestHost, records: &Records) {
         "bar-tooltip must rebind unpinned (None) after DP-2 removal"
     );
 }
+
+#[test]
+fn tooltip_output_rebind_resets_and_reemits_identical_blur_rect() {
+    let (mut runtime, records) = new_test_host(DisplayCutouts::empty());
+    let dp1 = OutputInfo::new(7, "DP-1", 1920.0, 1080.0, 1.0, 60_000);
+    let dp2 = OutputInfo::new(9, "DP-2", 2560.0, 1440.0, 1.5, 144_000);
+    runtime
+        .wayland
+        .push_event(WaylandEvent::OutputChanged(OutputChangeEvent::Added(dp1)));
+    runtime
+        .wayland
+        .push_event(WaylandEvent::OutputChanged(OutputChangeEvent::Added(dp2)));
+    runtime.process_wayland_events();
+
+    let rect = PanelBlurRect {
+        x: 12,
+        y: 8,
+        width: 120,
+        height: 28,
+        corner_radius_px: 8,
+    };
+    let blur = Arc::new(Mutex::new(Some(rect)));
+    let tooltip_driver = super::hdr::BlurRectMockPanel {
+        inner: build_mock_panel(SurfaceSpec::tooltip(), "Tooltip"),
+        blur,
+    };
+    runtime
+        .mount_panel(Box::new(tooltip_driver), None)
+        .expect("mount bar-tooltip");
+    record_clock_anchors(&runtime);
+
+    let bar1_key = runtime.panels["bar:DP-1"].wayland.surface_key();
+    let bar2_key = runtime.panels["bar:DP-2"].wayland.surface_key();
+
+    let t0 = Instant::now();
+    runtime.handle_pointer_move_at(bar1_key, (960.0, 15.0), t0);
+    runtime.handle_show_tooltip_at(
+        ShowTooltipParams {
+            owner: "kylver.clock".to_owned(),
+            text: "Sunday, Dec 13".to_owned(),
+            anchor_rect: None,
+            monitor_name: None,
+            monitor_global_id: None,
+            is_panel: false,
+        },
+        t0,
+    );
+    let t1 = t0 + TOOLTIP_INITIAL_DELAY;
+    runtime.tick_timers_at(t1);
+    assert_eq!(
+        runtime.panels[TOOLTIP_SURFACE_ID].output_global_name,
+        Some(7)
+    );
+    assert_eq!(
+        runtime.panels[TOOLTIP_SURFACE_ID].last_blur_rect,
+        Some(rect)
+    );
+    let blur_before_rebind = records.lock().expect("records").blur_rects.len();
+    assert!(blur_before_rebind >= 1);
+
+    let t2 = t1 + TOOLTIP_WARM_WINDOW + Duration::from_millis(50);
+    runtime.handle_pointer_move_at(bar2_key, (2240.0, 15.0), t2);
+    runtime.handle_show_tooltip_at(
+        ShowTooltipParams {
+            owner: "kylver.clock".to_owned(),
+            text: "Sunday, Dec 13".to_owned(),
+            anchor_rect: None,
+            monitor_name: None,
+            monitor_global_id: None,
+            is_panel: false,
+        },
+        t2,
+    );
+    runtime.tick_timers_at(t2 + TOOLTIP_INITIAL_DELAY);
+    assert_eq!(
+        runtime.panels[TOOLTIP_SURFACE_ID].output_global_name,
+        Some(9)
+    );
+    assert_eq!(
+        runtime.panels[TOOLTIP_SURFACE_ID].last_blur_rect,
+        Some(rect)
+    );
+    {
+        let rec = records.lock().expect("records");
+        assert_eq!(rec.blur_rects.len(), blur_before_rebind + 1);
+        assert_eq!(
+            rec.blur_rects.last(),
+            Some(&(TOOLTIP_SURFACE_ID.to_owned(), rect))
+        );
+    }
+
+    unplug_dp2(&mut runtime, &records);
+    assert_eq!(runtime.panels[TOOLTIP_SURFACE_ID].last_blur_rect, None);
+}

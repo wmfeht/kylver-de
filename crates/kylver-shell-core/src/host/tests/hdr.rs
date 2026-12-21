@@ -8,9 +8,9 @@ use crate::surface::{PanelBlurRect, SurfaceContext};
 
 use super::*;
 
-struct BlurRectMockPanel {
-    inner: Box<dyn PanelDriver>,
-    blur: Arc<Mutex<Option<PanelBlurRect>>>,
+pub(super) struct BlurRectMockPanel {
+    pub(super) inner: Box<dyn PanelDriver>,
+    pub(super) blur: Arc<Mutex<Option<PanelBlurRect>>>,
 }
 
 impl PanelDriver for BlurRectMockPanel {

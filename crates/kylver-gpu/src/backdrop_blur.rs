@@ -266,19 +266,23 @@ impl BackdropBlurRegion {
 /// inside [`BackdropBlurPipeline`] and [`crate::SceneTextureKey::CachedBackdrop`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct BackdropCacheKey {
-    /// Output identifier (`OutputId::0`, or `0` for single-output callers).
     pub output_id: u32,
-    /// Panel identifier (`PanelId::0` or caller-assigned unique panel key).
     pub panel_id: u64,
+    pub region_index: u32,
 }
 
 impl BackdropCacheKey {
-    /// Creates a [`BackdropCacheKey`] for `(output_id, panel_id)`.
     #[must_use]
     pub const fn new(output_id: u32, panel_id: u64) -> Self {
+        Self::with_region(output_id, panel_id, 0)
+    }
+
+    #[must_use]
+    pub const fn with_region(output_id: u32, panel_id: u64, region_index: u32) -> Self {
         Self {
             output_id,
             panel_id,
+            region_index,
         }
     }
 }

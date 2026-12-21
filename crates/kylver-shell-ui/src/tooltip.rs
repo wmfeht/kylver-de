@@ -12,9 +12,9 @@ use kylver_kit::look::KylverLook;
 use kylver_protocol::shm_ring::PanelGlassSpec;
 use kylver_services::ServiceSlice;
 use kylver_shell_core::{
-    ComponentHost, LogicalRect, ShellComponent, SurfaceContext, SurfaceSpec, TOOLTIP_BORDER_WIDTH,
-    TOOLTIP_PAD_X, TOOLTIP_PAD_Y, TOOLTIP_SURFACE_ID, TooltipManager, normalize_tooltip_text,
-    tooltip_text_style,
+    ComponentHost, LogicalRect, PanelBlurRect, ShellComponent, SurfaceContext, SurfaceSpec,
+    TOOLTIP_BORDER_WIDTH, TOOLTIP_PAD_X, TOOLTIP_PAD_Y, TOOLTIP_SURFACE_ID, TooltipManager,
+    normalize_tooltip_text, tooltip_text_style,
 };
 use rune::{Color, Cx, El, el, text};
 
@@ -199,6 +199,34 @@ impl ShellComponent for TooltipSurface {
                     .align(rune::Align::Center)
                     .wrap_anywhere(),
             )
+    }
+
+    fn has_custom_blur_rect(&self) -> bool {
+        true
+    }
+
+    fn blur_rect(
+        &self,
+        ctx: &SurfaceContext,
+        _elements: &[rune::ElementInfo],
+    ) -> Option<PanelBlurRect> {
+        if !ctx.visible {
+            return None;
+        }
+        let snap = self.tooltips.active_snapshot()?;
+        if normalize_tooltip_text(&snap.text).is_empty() {
+            return None;
+        }
+        let look = crate::look_from_snapshot(&ctx.snapshot);
+        let corner_radius = look.round(if snap.corner_radius.is_finite() {
+            snap.corner_radius.max(0.0)
+        } else {
+            6.0
+        });
+        crate::panel_blur_rect_from_f32(
+            [0.0, 0.0, ctx.logical_size.0, ctx.logical_size.1],
+            corner_radius,
+        )
     }
 }
 
@@ -669,5 +697,81 @@ mod tests {
             .font_families(&glass_ctx)
             .expect("TooltipSurface font_families");
         assert!(sans.contains("Ubuntu"));
+    }
+
+    #[test]
+    fn tooltip_surface_blur_rect_tracks_visible_pill_and_clears_when_idle() {
+        let mgr = Arc::new(TooltipManager::new());
+        let hub = ServiceHub::offline();
+        let snap = Arc::new(hub.snapshot());
+        let dispatcher = ShellDispatcher::noop();
+
+        let idle_ctx = SurfaceContext::new(
+            TOOLTIP_SURFACE_ID,
+            Arc::clone(&snap),
+            None,
+            (180.0, 30.0),
+            1.0,
+            false,
+        );
+        let mut driver = ComponentPanelDriver::new(
+            Box::new(TooltipSurface::new(Arc::clone(&mgr))),
+            idle_ctx.clone(),
+            dispatcher.clone(),
+        )
+        .expect("mount tooltip");
+        assert_eq!(driver.blur_rect(), None);
+
+        activate_launcher_tooltip(&mgr);
+        let active_rect = mgr.active_rect().expect("active tooltip rect");
+        let active_ctx = SurfaceContext::new(
+            TOOLTIP_SURFACE_ID,
+            Arc::clone(&snap),
+            None,
+            (active_rect.width, active_rect.height),
+            1.0,
+            true,
+        );
+        driver.set_viewport((active_rect.width, active_rect.height), 1.0);
+        driver.set_visible(true);
+        driver.on_context(&active_ctx);
+        let _ = driver
+            .step_frame(0.0, &dispatcher)
+            .expect("step active tooltip");
+
+        let blur = driver
+            .blur_rect()
+            .expect("visible tooltip must emit bounded blur_rect");
+        assert_eq!(blur.x, 0);
+        assert_eq!(blur.y, 0);
+        assert_eq!(blur.width, active_rect.width.round() as u32);
+        assert_eq!(blur.height, active_rect.height.round() as u32);
+        assert!(blur.corner_radius_px > 0);
+
+        driver.set_visible(false);
+        driver.on_context(&idle_ctx);
+        assert_eq!(driver.blur_rect(), None);
+
+        // Re-show with a different logical size before step_frame must emit the new bounds
+        // rather than stale Rune element layout from the previous tooltip.
+        let resized = (active_rect.width + 64.0, active_rect.height + 6.0);
+        let resized_ctx = SurfaceContext::new(
+            TOOLTIP_SURFACE_ID,
+            Arc::clone(&snap),
+            None,
+            resized,
+            1.0,
+            true,
+        );
+        driver.set_viewport(resized, 1.0);
+        driver.set_visible(true);
+        driver.on_context(&resized_ctx);
+        let reshown_blur = driver
+            .blur_rect()
+            .expect("re-shown tooltip must emit bounds from ctx.logical_size before step_frame");
+        assert_eq!(reshown_blur.x, 0);
+        assert_eq!(reshown_blur.y, 0);
+        assert_eq!(reshown_blur.width, resized.0.round() as u32);
+        assert_eq!(reshown_blur.height, resized.1.round() as u32);
     }
 }

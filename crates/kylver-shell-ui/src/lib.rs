@@ -72,6 +72,41 @@ pub(crate) fn panel_glass_spec_from_look(
     }
 }
 
+pub(crate) fn panel_blur_rect_from_f32(
+    rect: [f32; 4],
+    corner_radius: f32,
+) -> Option<kylver_shell_core::PanelBlurRect> {
+    let [x, y, w, h] = rect;
+    let valid =
+        x.is_finite() && y.is_finite() && w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0;
+    if !valid {
+        return None;
+    }
+    let corner_radius_px = if corner_radius.is_finite() {
+        corner_radius.round().max(0.0) as u32
+    } else {
+        0
+    };
+    Some(kylver_shell_core::PanelBlurRect {
+        x: x.round() as i32,
+        y: y.round() as i32,
+        width: w.round().max(1.0) as u32,
+        height: h.round().max(1.0) as u32,
+        corner_radius_px,
+    })
+}
+
+pub(crate) fn blur_rect_from_element(
+    elements: &[rune::ElementInfo],
+    matches_key: impl Fn(&str) -> bool,
+    corner_radius: f32,
+) -> Option<kylver_shell_core::PanelBlurRect> {
+    let el = elements
+        .iter()
+        .find(|el| !el.exiting && el.key.as_deref().is_some_and(&matches_key))?;
+    panel_blur_rect_from_f32(el.rect, corner_radius)
+}
+
 /// Resolves the `(sans, mono)` CSS font-family stacks for a shell panel runtime from `look`,
 /// preserving discovered Nerd Font PUA fallback and any explicit [`kylver_kit::fonts::ShellFonts`].
 #[must_use]
