@@ -250,11 +250,20 @@ fn resolved_wallpaper_message(
     snap: &ThemeSnapshot,
     data: &serde_json::Value,
     target_output: Option<&str>,
+    focused_output: Option<&str>,
     fallback: &str,
 ) -> (String, String) {
     let trimmed = target_output.map(str::trim).filter(|s| !s.is_empty());
     let is_all = trimmed.is_some_and(|s| s.eq_ignore_ascii_case("all"));
-    if let Some(name) = trimmed.filter(|_| !is_all)
+    let resolved_output = match trimmed {
+        Some(_) if is_all => None,
+        Some(name) => Some(name),
+        None if snap.wallpaper_config.mode == WallpaperMode::PerMonitor => {
+            focused_output.map(str::trim).filter(|s| !s.is_empty())
+        }
+        None => None,
+    };
+    if let Some(name) = resolved_output
         && let Some(out_path) = data
             .get("outputs")
             .and_then(serde_json::Value::as_array)
@@ -296,8 +305,12 @@ fn wallpaper_result(
     match result {
         Ok(snap) => {
             let mut data = state.wallpaper_status_json();
+            let focused_name = state
+                .outputs
+                .get(state.core.focused_output())
+                .map(|out| out.info.name.as_str());
             let (message, reported_path) =
-                resolved_wallpaper_message(&snap, &data, target_output, fallback);
+                resolved_wallpaper_message(&snap, &data, target_output, focused_name, fallback);
             if let Some(obj) = data.as_object_mut() {
                 obj.entry("wallpaper")
                     .or_insert_with(|| json!(reported_path));
@@ -333,22 +346,36 @@ mod tests {
             ]
         });
         assert_eq!(
-            resolved_wallpaper_message(&snap, &data, Some("DP-1"), "/wp/fb.png"),
+            resolved_wallpaper_message(&snap, &data, Some("DP-1"), Some("DP-2"), "/wp/fb.png"),
             (
                 "Wallpaper set on DP-1 to /wp/dp1.png".to_owned(),
                 "/wp/dp1.png".to_owned()
             )
         );
+        assert_eq!(
+            resolved_wallpaper_message(&snap, &data, None, Some("DP-1"), "/wp/fb.png"),
+            (
+                "Wallpaper set on DP-1 to /wp/dp1.png".to_owned(),
+                "/wp/dp1.png".to_owned()
+            )
+        );
+        assert_eq!(
+            resolved_wallpaper_message(&snap, &data, Some("all"), Some("DP-1"), "/wp/fb.png"),
+            (
+                "Wallpaper set to /wp/default.png".to_owned(),
+                "/wp/default.png".to_owned()
+            )
+        );
         snap.wallpaper_config.mode = WallpaperMode::Span;
         assert_eq!(
-            resolved_wallpaper_message(&snap, &data, None, "/wp/fb.png"),
+            resolved_wallpaper_message(&snap, &data, None, Some("DP-1"), "/wp/fb.png"),
             (
                 "Span wallpaper set to /wp/span.png".to_owned(),
                 "/wp/span.png".to_owned()
             )
         );
         assert_eq!(
-            resolved_wallpaper_message(&snap, &data, Some("all"), "/wp/fb.png"),
+            resolved_wallpaper_message(&snap, &data, Some("all"), Some("DP-1"), "/wp/fb.png"),
             (
                 "Wallpaper set to /wp/default.png".to_owned(),
                 "/wp/default.png".to_owned()

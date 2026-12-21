@@ -268,14 +268,6 @@ fn active_wallpaper_fit(state: &SettingsState, tokens: &SemanticTokens) -> Wallp
         WallpaperMode::Span => wp_cfg.span_image().map_or(tokens.wallpaper_fit, |(_, f)| f),
         WallpaperMode::PerMonitor => {
             if let Some(target) = state.wallpaper_target_output.as_deref() {
-                let sel = kylver_tokens::MonitorSelector::by_connector(target);
-                if let Some(entry) = wp_cfg
-                    .outputs
-                    .iter()
-                    .find(|e| e.monitor == sel || e.monitor.id.as_deref() == Some(target))
-                {
-                    return entry.fit;
-                }
                 if let Some(fit) = state
                     .displays
                     .outputs
@@ -284,6 +276,14 @@ fn active_wallpaper_fit(state: &SettingsState, tokens: &SemanticTokens) -> Wallp
                     .and_then(|o| o.wallpaper_fit)
                 {
                     return fit;
+                }
+                let sel = kylver_tokens::MonitorSelector::by_connector(target);
+                if let Some(entry) = wp_cfg
+                    .outputs
+                    .iter()
+                    .find(|e| e.monitor == sel || e.monitor.id.as_deref() == Some(target))
+                {
+                    return entry.fit;
                 }
             }
             wp_cfg
@@ -308,18 +308,18 @@ fn active_wallpaper_label(state: &SettingsState, tokens: &SemanticTokens) -> Str
             .as_deref()
             .and_then(|target| {
                 let sel = kylver_tokens::MonitorSelector::by_connector(target);
-                wp_cfg
+                state
+                    .displays
                     .outputs
                     .iter()
-                    .find(|e| e.monitor == sel || e.monitor.id.as_deref() == Some(target))
-                    .map(|e| e.path.as_str())
+                    .find(|o| o.name == target)
+                    .and_then(|o| o.wallpaper.as_deref())
                     .or_else(|| {
-                        state
-                            .displays
+                        wp_cfg
                             .outputs
                             .iter()
-                            .find(|o| o.name == target)
-                            .and_then(|o| o.wallpaper.as_deref())
+                            .find(|e| e.monitor == sel || e.monitor.id.as_deref() == Some(target))
+                            .map(|e| e.path.as_str())
                     })
             })
             .or(tokens.wallpaper.as_deref()),
@@ -678,4 +678,45 @@ fn tokens_swatch(look: &KylverLook, tokens: &SemanticTokens, selected: bool) -> 
         .border(width, border)
         .a11y_hidden()
         .children(pills)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use kylver_protocol::ipc::OutputSummary;
+    use kylver_tokens::{MonitorSelector, OutputWallpaperEntry};
+
+    use super::*;
+    use crate::host::{InMemorySettingsHost, KylverSettingsHost};
+    use crate::state::SettingsPage;
+
+    #[test]
+    fn per_monitor_wallpaper_prefers_compositor_resolved_output_over_shadowed_entry() {
+        let host: Arc<dyn KylverSettingsHost> = Arc::new(InMemorySettingsHost::new());
+        let mut state = SettingsState::new(host, SettingsPage::Appearance);
+        state.theme_snapshot.wallpaper_config.mode = WallpaperMode::PerMonitor;
+        state.theme_snapshot.wallpaper_config.outputs = vec![OutputWallpaperEntry {
+            monitor: MonitorSelector::by_connector("DP-1"),
+            path: "/wp/shadowed-connector.png".to_owned(),
+            fit: WallpaperFit::Stretch,
+        }];
+        state.wallpaper_target_output = Some("DP-1".to_owned());
+        state.displays.outputs = vec![OutputSummary {
+            name: "DP-1".to_owned(),
+            enabled: true,
+            wallpaper: Some("/wp/resolved-edid.png".to_owned()),
+            wallpaper_fit: Some(WallpaperFit::Contain),
+            ..OutputSummary::default()
+        }];
+
+        let tokens = &state.theme_snapshot.tokens;
+        assert_eq!(active_wallpaper_fit(&state, tokens), WallpaperFit::Contain);
+        assert_eq!(active_wallpaper_label(&state, tokens), "Resolved Edid");
+
+        state.displays.outputs[0].wallpaper = None;
+        state.displays.outputs[0].wallpaper_fit = None;
+        assert_eq!(active_wallpaper_fit(&state, tokens), WallpaperFit::Stretch);
+        assert_eq!(active_wallpaper_label(&state, tokens), "Shadowed Connector");
+    }
 }

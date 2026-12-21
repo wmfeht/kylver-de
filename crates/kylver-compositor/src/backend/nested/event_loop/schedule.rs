@@ -121,8 +121,14 @@ impl FramePace {
         }
     }
 
-    fn remaining(&self, now: Instant) -> Duration {
+    pub(super) fn remaining(&self, now: Instant) -> Duration {
         self.next.saturating_duration_since(now)
+    }
+
+    pub(super) fn frame_gated_wait(&self, now: Instant, deadline: Instant) -> Duration {
+        deadline
+            .saturating_duration_since(now)
+            .max(self.remaining(now))
     }
 
     // A full readback queue leaves the very same session and deadline due. Retry

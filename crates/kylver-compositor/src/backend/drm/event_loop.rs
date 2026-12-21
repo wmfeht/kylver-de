@@ -355,6 +355,17 @@ fn tighten_wait_for_frame_callbacks(
     wait_timeout
 }
 
+fn span_debounce_wait_timeout(
+    deadline: Option<Instant>,
+    now: Instant,
+    can_prepare_scene: bool,
+) -> Option<Duration> {
+    can_prepare_scene
+        .then_some(deadline)
+        .flatten()
+        .map(|at| at.saturating_duration_since(now))
+}
+
 fn plan_event_loop_wait(bundle: &mut DrmSessionBundle, animating: bool) -> Duration {
     let loop_now = Instant::now();
     let summary = collect_output_schedule_summary(&mut bundle.rt, animating, loop_now);
@@ -363,6 +374,9 @@ fn plan_event_loop_wait(bundle: &mut DrmSessionBundle, animating: bool) -> Durat
     let wait_timeout = tighten_wait_for_frame_callbacks(&bundle.rt, &summary, base_wait);
 
     let now = Instant::now();
+    let can_prepare_scene = bundle.rt.session_active
+        && summary.any_active_output
+        && any_slot_available_for_frame(&bundle.rt);
     compute_drm_wait_timeout(
         wait_timeout,
         &[
@@ -374,11 +388,11 @@ fn plan_event_loop_wait(bundle: &mut DrmSessionBundle, animating: bool) -> Durat
             bundle.rt.state.next_idle_deadline(now),
             bundle.rt.state.next_stash_freeze_deadline(now),
             bundle.rt.state.next_key_repeat_deadline(now),
-            bundle
-                .rt
-                .scene
-                .span_debounce_deadline()
-                .map(|deadline| deadline.saturating_duration_since(now)),
+            span_debounce_wait_timeout(
+                bundle.rt.scene.span_debounce_deadline(),
+                now,
+                can_prepare_scene,
+            ),
             bundle
                 .rt
                 .vt_switch_hdr_recovery_deadline
@@ -924,6 +938,27 @@ mod tests {
                 },
             ),
             ASYNC_CAPTURE_POLL_INTERVAL
+        );
+    }
+
+    #[test]
+    fn expired_span_debounce_avoids_busy_spin_when_scene_cannot_prepare() {
+        let now = Instant::now();
+        let expired = now.checked_sub(Duration::from_millis(50)).unwrap_or(now);
+        let base = Duration::from_millis(32);
+
+        let gated = span_debounce_wait_timeout(Some(expired), now, false);
+        assert_eq!(gated, None);
+        assert_eq!(compute_drm_wait_timeout(base, &[gated]), base);
+
+        let ready = span_debounce_wait_timeout(Some(expired), now, true);
+        assert_eq!(ready, Some(Duration::ZERO));
+        assert_eq!(compute_drm_wait_timeout(base, &[ready]), Duration::ZERO);
+
+        let pending = span_debounce_wait_timeout(Some(now + Duration::from_millis(12)), now, true);
+        assert_eq!(
+            compute_drm_wait_timeout(base, &[pending]),
+            Duration::from_millis(12)
         );
     }
 }

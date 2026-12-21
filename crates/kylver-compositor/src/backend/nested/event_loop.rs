@@ -383,7 +383,7 @@ impl NestedBackend {
                 self.graphics
                     .scene
                     .span_debounce_deadline()
-                    .map(|deadline| deadline.saturating_duration_since(now)),
+                    .map(|deadline| pace.frame_gated_wait(now, deadline)),
                 self.session.logind.next_deadline(now),
                 self.session.locker_supervisor.next_deadline(now),
             ],

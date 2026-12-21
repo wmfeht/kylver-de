@@ -143,34 +143,19 @@ fn set_output_or_default_fit(
 
 fn set_default_wallpaper_fit(host: &LiveSettingsHost, fit: WallpaperFit) -> HostResult {
     let snap = host.theme_snapshot();
-    let default_path = snap
-        .wallpaper_config
-        .default_image()
-        .map(|(p, _)| p.to_owned());
-    let has_state_entry = default_path.is_some();
-    if let Some(path) = default_path {
+    if snap.wallpaper_config.default_image().is_some() {
         host.theme_store
             .persist_user_wallpaper_entry(&snap.active_preset, |entry| {
                 entry.fit = fit;
             })
             .map_err(|err| format!("Failed to save wallpaper fit: {err}"))?;
-        let _ = host.send_ipc(&ControlRequest::Wallpaper {
-            command: WallpaperCommand::Set {
-                path,
-                fit: Some(fit.as_str().to_owned()),
-                output: Some("all".to_owned()),
-                mode: None,
-            },
-        });
+        host.reload_theme();
+        return Ok(());
     }
-    if !has_state_entry {
-        host.patch_theme(&ThemeOverride {
-            wallpaper_fit: Some(fit),
-            ..ThemeOverride::default()
-        })?;
-    }
-    let _ = host.theme_store.reload();
-    Ok(())
+    host.patch_theme(&ThemeOverride {
+        wallpaper_fit: Some(fit),
+        ..ThemeOverride::default()
+    })
 }
 
 fn lookup_output_wallpaper_from_ipc(

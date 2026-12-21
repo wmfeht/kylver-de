@@ -58,7 +58,6 @@ impl ThemeStore {
         clear_theme_toml: bool,
         mutate: impl FnOnce(&mut ThemeWallpaperSelection),
     ) -> Result<(), TokenError> {
-        self.persist_user_wallpaper_entry(theme_slug, mutate)?;
         if clear_theme_toml
             && let Some(user_path) = self.user_path.as_deref()
             && user_path.exists()
@@ -68,7 +67,7 @@ impl ThemeStore {
                 table.remove("wallpaper_fit");
             })?;
         }
-        Ok(())
+        self.persist_user_wallpaper_entry(theme_slug, mutate)
     }
 
     pub fn persist_user_wallpaper_mode(
