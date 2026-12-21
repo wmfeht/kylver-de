@@ -149,6 +149,11 @@ impl LiveSettingsHost {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_layouts_config_path(&mut self, path: PathBuf) {
+        self.layouts_config_path = Some(path);
+    }
+
     fn input_config_paths(&self) -> (Vec<PathBuf>, Option<PathBuf>) {
         if !self.isolated_paths {
             let env = XdgEnv::from_env();

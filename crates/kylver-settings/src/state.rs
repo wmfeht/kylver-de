@@ -24,7 +24,7 @@ use crate::host::{
     ConfigFileKind, ConfigHealth, DecorationPackSummary, DisplaysSnapshot,
     ExtensionSettingsDescriptor, HdrSettingsSnapshot, InputConfigSnapshot, KeybindEntry,
     KylverSettingsHost, LuauConfigEntry, NetworkSettingsSnapshot, PinnedItemSummary,
-    PowerLockSnapshot, SettingsDiagnostics, ThemeCatalogEntry,
+    PowerLockSnapshot, ResetSelection, SettingsDiagnostics, ThemeCatalogEntry,
 };
 use crate::pages::bar::{ActiveBarWidgetDrag, BarWidgetDragState};
 use crate::watcher::ConfigChange;
@@ -165,6 +165,7 @@ pub struct SettingsState {
     pub sync_preview: Option<SyncPreviewReport>,
     /// Whether the inline/modal dry-run diff preview panel is currently open.
     pub sync_preview_modal_open: bool,
+    pub expanded_sync_diffs: BTreeSet<(String, usize)>,
     /// Status toast / banner message shown after Sync Now, Revert, Reset, or Reducer edits.
     pub sync_feedback: Option<String>,
     pub sync_revert_conflict: Option<SyncRevertConflict>,
@@ -198,6 +199,7 @@ pub struct SettingsState {
     pub expanded_tracebacks: BTreeSet<String>,
     /// Two-step reset-all confirmation state (used by Page 8).
     pub confirm_reset_all: bool,
+    pub reset_selection: ResetSelection,
     pub confirm_reset_bar: bool,
 
     /// Connector name currently selected on the Displays & Color page.
@@ -369,6 +371,7 @@ impl SettingsState {
             collapsed_sync_search: None,
             sync_preview: None,
             sync_preview_modal_open: false,
+            expanded_sync_diffs: BTreeSet::new(),
             sync_feedback: None,
             sync_revert_conflict: None,
             window_active: true,
@@ -385,6 +388,7 @@ impl SettingsState {
             collapsed_extension_search: None,
             expanded_tracebacks: BTreeSet::new(),
             confirm_reset_all: false,
+            reset_selection: ResetSelection::default(),
             confirm_reset_bar: false,
             selected_display_connector,
             display_draft_outputs,
@@ -523,6 +527,7 @@ impl SettingsState {
         self.confirm_reset_all = false;
         self.confirm_reset_bar = false;
         self.sync_preview_modal_open = false;
+        self.expanded_sync_diffs.clear();
         self.sync_revert_conflict = None;
         self.cancel_wifi_passphrase();
         self.cancel_startup_add_form();

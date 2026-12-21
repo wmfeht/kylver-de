@@ -243,6 +243,134 @@ pub struct SettingsDiagnostics {
     pub hdr_config_path: PathBuf,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ResetGroup {
+    ThemeOverrides,
+    Shell,
+    Keybinds,
+    Layouts,
+}
+
+impl ResetGroup {
+    pub const ALL: [Self; 4] = [
+        Self::ThemeOverrides,
+        Self::Shell,
+        Self::Keybinds,
+        Self::Layouts,
+    ];
+
+    #[must_use]
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::ThemeOverrides => "theme",
+            Self::Shell => "shell",
+            Self::Keybinds => "keybinds",
+            Self::Layouts => "layouts",
+        }
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ThemeOverrides => "Theme overrides",
+            Self::Shell => "Shell & Bar (shell.toml)",
+            Self::Keybinds => "Keybinds (keybinds.toml)",
+            Self::Layouts => "Layouts (layouts.toml)",
+        }
+    }
+
+    #[must_use]
+    pub const fn summary_label(self) -> &'static str {
+        match self {
+            Self::ThemeOverrides => "theme overrides",
+            Self::Shell => "shell.toml",
+            Self::Keybinds => "keybinds.toml",
+            Self::Layouts => "layouts.toml",
+        }
+    }
+
+    #[must_use]
+    pub const fn file_name(self) -> &'static str {
+        match self {
+            Self::ThemeOverrides => "theme.toml",
+            Self::Shell => "shell.toml",
+            Self::Keybinds => "keybinds.toml",
+            Self::Layouts => "layouts.toml",
+        }
+    }
+
+    #[must_use]
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::ThemeOverrides => {
+                "Clear sparse visual overrides in theme.toml while keeping the active preset."
+            }
+            Self::Shell => "Restore bar, launcher, notifications, idle, lock, and editor defaults.",
+            Self::Keybinds => "Restore default keybind chords, resize step, and lockscreen policy.",
+            Self::Layouts => "Clear saved per-workspace and per-output layout assignments.",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResetSelection {
+    pub theme_overrides: bool,
+    pub shell: bool,
+    pub keybinds: bool,
+    pub layouts: bool,
+}
+
+impl Default for ResetSelection {
+    fn default() -> Self {
+        Self {
+            theme_overrides: true,
+            shell: true,
+            keybinds: true,
+            layouts: false,
+        }
+    }
+}
+
+impl ResetSelection {
+    #[must_use]
+    pub const fn is_selected(self, group: ResetGroup) -> bool {
+        match group {
+            ResetGroup::ThemeOverrides => self.theme_overrides,
+            ResetGroup::Shell => self.shell,
+            ResetGroup::Keybinds => self.keybinds,
+            ResetGroup::Layouts => self.layouts,
+        }
+    }
+
+    pub fn set(&mut self, group: ResetGroup, selected: bool) {
+        match group {
+            ResetGroup::ThemeOverrides => self.theme_overrides = selected,
+            ResetGroup::Shell => self.shell = selected,
+            ResetGroup::Keybinds => self.keybinds = selected,
+            ResetGroup::Layouts => self.layouts = selected,
+        }
+    }
+
+    pub fn toggle(&mut self, group: ResetGroup) {
+        let next = !self.is_selected(group);
+        self.set(group, next);
+    }
+
+    #[must_use]
+    pub const fn any_selected(self) -> bool {
+        self.theme_overrides || self.shell || self.keybinds || self.layouts
+    }
+
+    #[must_use]
+    pub fn summary_labels(self) -> Vec<&'static str> {
+        ResetGroup::ALL
+            .into_iter()
+            .filter(|&group| self.is_selected(group))
+            .map(ResetGroup::summary_label)
+            .collect()
+    }
+}
+
 const fn default_night_light_day_k() -> u32 {
     6500
 }
