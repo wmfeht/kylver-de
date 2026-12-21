@@ -87,7 +87,7 @@ fn network_mutations_work_through_in_memory_settings_host() {
             .find(|p| p.uuid == "wifi-kylver-0001")
             .is_some_and(|p| !p.autoconnect)
     );
-    state.network_forget("Studio-Guest");
+    state.network_forget("wifi-Studio-Guest");
     assert!(
         !state
             .network

@@ -48,6 +48,7 @@ pub(super) enum NmcliUuidKind {
     VpnFallback,
     WifiFallback,
     Wifi,
+    Profile,
 }
 
 impl NmcliUuidKind {
@@ -56,6 +57,7 @@ impl NmcliUuidKind {
             Self::VpnFallback => "VPN UUID for nmcli fallback",
             Self::WifiFallback => "Wi-Fi UUID for nmcli fallback",
             Self::Wifi => "Wi-Fi UUID",
+            Self::Profile => "connection UUID",
         }
     }
 }

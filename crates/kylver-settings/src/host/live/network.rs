@@ -58,8 +58,11 @@ pub(in crate::host) fn network_disconnect(
     host.shell_action("network-disconnect", args)
 }
 
-pub(in crate::host) fn network_forget(host: &LiveSettingsHost, ssid: &str) -> HostResult {
-    let trimmed = trait_def::ssid(ssid)?;
+pub(in crate::host) fn network_forget(host: &LiveSettingsHost, uuid: &str) -> HostResult {
+    let trimmed = uuid.trim();
+    if trimmed.is_empty() {
+        return Err("Network profile UUID must not be empty".to_owned());
+    }
     host.shell_action("network-forget", vec![trimmed.to_owned()])
 }
 

@@ -134,6 +134,16 @@ pub(super) fn build_nmcli_wifi_up_args(uuid: &str) -> Result<Vec<String>, Servic
     ])
 }
 
+pub(super) fn build_nmcli_delete_uuid_args(uuid: &str) -> Result<Vec<String>, ServiceError> {
+    let safe_uuid = validate_nmcli_uuid_for(NmcliUuidKind::Profile, uuid)?;
+    Ok(vec![
+        "connection".to_owned(),
+        "delete".to_owned(),
+        "uuid".to_owned(),
+        safe_uuid.to_owned(),
+    ])
+}
+
 pub(super) fn ensure_saved_uuid_is_wifi(
     uuid: &str,
     saved: &[SavedConnectionInfo],
