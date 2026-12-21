@@ -43,14 +43,39 @@ fn valid_nmcli_uuid(uuid: &str) -> bool {
         && uuid.bytes().all(allowed_uuid_byte)
 }
 
-pub(super) fn validate_nmcli_uuid(uuid: &str) -> Result<&str, ServiceError> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum NmcliUuidKind {
+    VpnFallback,
+    WifiFallback,
+    Wifi,
+}
+
+impl NmcliUuidKind {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::VpnFallback => "VPN UUID for nmcli fallback",
+            Self::WifiFallback => "Wi-Fi UUID for nmcli fallback",
+            Self::Wifi => "Wi-Fi UUID",
+        }
+    }
+}
+
+pub(super) fn validate_nmcli_uuid_for(
+    kind: NmcliUuidKind,
+    uuid: &str,
+) -> Result<&str, ServiceError> {
     let trimmed = uuid.trim();
     if !valid_nmcli_uuid(trimmed) {
         return Err(ServiceError::InvalidArgs(format!(
-            "invalid VPN UUID for nmcli fallback: {trimmed}"
+            "invalid {}: {trimmed}",
+            kind.label()
         )));
     }
     Ok(trimmed)
+}
+
+pub(super) fn validate_nmcli_uuid(uuid: &str) -> Result<&str, ServiceError> {
+    validate_nmcli_uuid_for(NmcliUuidKind::VpnFallback, uuid)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

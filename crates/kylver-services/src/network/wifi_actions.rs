@@ -6,7 +6,7 @@ use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
 use zbus::{Connection, Proxy};
 
 use super::refresh::fetch_saved_connections;
-use super::vpn_actions::{is_dbus_auth_error, validate_nmcli_uuid};
+use super::vpn_actions::{NmcliUuidKind, is_dbus_auth_error, validate_nmcli_uuid_for};
 use super::{
     NM_BUS_NAME, NM_INTERFACE, NM_OBJECT_PATH, NM_SETTINGS_CONNECTION_INTERFACE,
     NM_SETTINGS_INTERFACE, NM_SETTINGS_PATH, NetworkKind, NetworkService, SavedConnectionInfo,
@@ -125,13 +125,47 @@ pub(super) fn plan_wifi_connect(
 }
 
 pub(super) fn build_nmcli_wifi_up_args(uuid: &str) -> Result<Vec<String>, ServiceError> {
-    let safe_uuid = validate_nmcli_uuid(uuid)?;
+    let safe_uuid = validate_nmcli_uuid_for(NmcliUuidKind::WifiFallback, uuid)?;
     Ok(vec![
         "connection".to_owned(),
         "up".to_owned(),
         "uuid".to_owned(),
         safe_uuid.to_owned(),
     ])
+}
+
+pub(super) fn ensure_saved_uuid_is_wifi(
+    uuid: &str,
+    saved: &[SavedConnectionInfo],
+) -> Result<(), ServiceError> {
+    if let Some(entry) = saved.iter().find(|c| c.uuid.trim() == uuid)
+        && !is_wifi_connection_type(&entry.conn_type)
+    {
+        return Err(ServiceError::InvalidArgs(format!(
+            "saved profile `{uuid}` is not a Wi-Fi connection (`{}`)",
+            entry.conn_type
+        )));
+    }
+    Ok(())
+}
+
+pub(super) fn ensure_wifi_connection_settings(
+    uuid: &str,
+    settings: &HashMap<String, HashMap<String, OwnedValue>>,
+) -> Result<(), ServiceError> {
+    let conn_type = settings
+        .get("connection")
+        .and_then(|c| c.get("type"))
+        .and_then(|v| String::try_from(v.clone()).ok());
+    match conn_type {
+        Some(ref value) if is_wifi_connection_type(value) => Ok(()),
+        Some(value) => Err(ServiceError::InvalidArgs(format!(
+            "saved profile `{uuid}` is not a Wi-Fi connection (`{value}`)"
+        ))),
+        None => Err(ServiceError::InvalidArgs(format!(
+            "saved profile `{uuid}` is missing connection.type"
+        ))),
+    }
 }
 
 pub(super) fn update_wifi_psk_settings(
@@ -183,9 +217,13 @@ impl NetworkService {
             ));
         }
         let validated_uuid = match uuid.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(raw) => Some(validate_nmcli_uuid(raw)?),
+            Some(raw) => Some(validate_nmcli_uuid_for(NmcliUuidKind::Wifi, raw)?),
             None => None,
         };
+        let saved = self.saved_connections_snapshot();
+        if let Some(target_uuid) = validated_uuid {
+            ensure_saved_uuid_is_wifi(target_uuid, &saved)?;
+        }
         let wifi_path = self
             .snapshot()
             .devices
@@ -200,25 +238,28 @@ impl NetworkService {
             uuid: validated_uuid,
             password,
         };
-        let plan = self.resolve_connect_plan(&conn, &req).await;
+        let plan = self.resolve_connect_plan(&conn, &req, &saved).await;
 
         execute_connect_plan(&conn, &wifi_path, plan).await?;
         self.refresh_from_dbus(&conn).await;
         Ok(())
     }
 
+    fn saved_connections_snapshot(&self) -> Vec<SavedConnectionInfo> {
+        self.inner
+            .saved_connections
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     async fn resolve_connect_plan(
         &self,
         conn: &Connection,
         req: &WifiConnectRequest<'_>,
+        saved: &[SavedConnectionInfo],
     ) -> WifiConnectPlan {
-        let saved = self
-            .inner
-            .saved_connections
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        let plan = plan_wifi_connect(req.ssid, req.password, req.uuid, &saved);
+        let plan = plan_wifi_connect(req.ssid, req.password, req.uuid, saved);
         if req.uuid.is_some() || !matches!(plan, WifiConnectPlan::AddAndActivate { .. }) {
             return plan;
         }
@@ -300,7 +341,7 @@ async fn resolve_settings_path_by_uuid(
                 return Ok(cached);
             }
             Err(ServiceError::Dbus(format!(
-                "saved Wi-Fi profile `{}` not found: {err}",
+                "GetConnectionByUuid failed for saved Wi-Fi profile `{}`: {err}",
                 target.uuid
             )))
         }
@@ -377,6 +418,7 @@ async fn update_and_activate_wifi(
         .deserialize()
         .map_err(|e| ServiceError::Dbus(e.to_string()))?;
 
+    ensure_wifi_connection_settings(target.uuid, &settings)?;
     update_wifi_psk_settings(&mut settings, psk)?;
     conn_proxy
         .call_method("Update", &(settings,))
