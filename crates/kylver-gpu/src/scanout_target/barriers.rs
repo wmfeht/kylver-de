@@ -488,3 +488,47 @@ pub fn encode_scanout_release(
 ) -> Option<wgpu::CommandBuffer> {
     encode_composited_release_barriers(ctx, Some(slot), &[])
 }
+
+pub fn transition_texture_to_color_target(
+    encoder: &mut wgpu::CommandEncoder,
+    texture: &wgpu::Texture,
+) {
+    if !texture
+        .usage()
+        .contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
+    {
+        return;
+    }
+    encoder.transition_resources(
+        std::iter::empty(),
+        std::iter::once(wgpu::TextureTransition {
+            texture,
+            selector: None,
+            state: wgpu::TextureUses::COLOR_TARGET,
+        }),
+    );
+}
+
+#[must_use]
+pub fn encode_scanout_restore_color_target(
+    ctx: &VulkanHostContext,
+    slot: &ScanoutSlot,
+) -> Option<wgpu::CommandBuffer> {
+    if ctx.gpu_lost() {
+        return None;
+    }
+    let texture = slot.texture();
+    if !texture
+        .usage()
+        .contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
+    {
+        return None;
+    }
+    let mut encoder = ctx
+        .device()
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("kylver-scanout-restore-color-layout"),
+        });
+    transition_texture_to_color_target(&mut encoder, texture);
+    Some(encoder.finish())
+}

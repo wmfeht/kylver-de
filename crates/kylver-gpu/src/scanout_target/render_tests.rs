@@ -3,7 +3,7 @@
 //! Live Vulkan fixtures shared by scanout readback and barrier tests.
 use super::{
     DRM_FORMAT_ABGR8888, DRM_FORMAT_MOD_LINEAR, ScanoutSlot, VulkanHostContext,
-    encode_scanout_acquire, encode_scanout_release,
+    encode_scanout_acquire, encode_scanout_release, encode_scanout_restore_color_target,
 };
 use crate::compositor::readback_texture_rgba;
 use crate::format_table::fourcc_to_client_format;
@@ -55,11 +55,22 @@ fn color_pass(
     encoder.finish()
 }
 
+pub(super) fn make_live_vulkan_test_scanout_slot(ctx: &VulkanHostContext) -> ScanoutSlot {
+    make_live_vulkan_test_scanout_slot_with_sampling(ctx, false)
+}
+
 #[expect(
     unsafe_code,
     reason = "extracting a real non-owning vk::Image handle from a wgpu::Texture for live merged scanout+DMA-BUF barrier testing requires unsafe as_hal and raw_handle"
 )]
-pub(super) fn make_live_vulkan_test_scanout_slot(ctx: &VulkanHostContext) -> ScanoutSlot {
+pub(super) fn make_live_vulkan_test_scanout_slot_with_sampling(
+    ctx: &VulkanHostContext,
+    supports_sampling: bool,
+) -> ScanoutSlot {
+    let mut usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC;
+    if supports_sampling {
+        usage |= wgpu::TextureUsages::TEXTURE_BINDING;
+    }
     let texture = ctx.device().create_texture(&wgpu::TextureDescriptor {
         label: Some("kylver-test-merged-scanout-slot"),
         size: wgpu::Extent3d {
@@ -71,7 +82,7 @@ pub(super) fn make_live_vulkan_test_scanout_slot(ctx: &VulkanHostContext) -> Sca
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: wgpu::TextureFormat::Rgba8Unorm,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        usage,
         view_formats: &[],
     });
     // SAFETY: `texture` belongs to `ctx.device()` and lives inside the returned `ScanoutSlot`;
@@ -95,7 +106,7 @@ pub(super) fn make_live_vulkan_test_scanout_slot(ctx: &VulkanHostContext) -> Sca
         format_info: fourcc_to_client_format(DRM_FORMAT_ABGR8888).expect("ABGR8888 format"),
         modifier: DRM_FORMAT_MOD_LINEAR,
         raw_image,
-        supports_sampling: false,
+        supports_sampling,
         supports_copy_src: true,
         swaps_red_blue: false,
         generation: 1,
@@ -151,10 +162,19 @@ pub(super) fn render_loopback(
         assert_rgb(&pixels, [204, 51, 102]);
         assert_eq!(pixels[3], 255);
 
-        // Restore wgpu's tracked image layout from TRANSFER_SRC_OPTIMAL back to
-        // COLOR_ATTACHMENT_OPTIMAL before encoding the foreign-queue release barrier.
-        let restore = scanout_pass(ctx, slot, wgpu::LoadOp::Load);
-        let _restore_sub = ctx.queue().submit([restore]);
+        let restore = encode_scanout_restore_color_target(ctx, slot);
+        let release = encode_scanout_release(ctx, slot);
+        let cmds: Vec<wgpu::CommandBuffer> = [restore, release].into_iter().flatten().collect();
+        if !cmds.is_empty() {
+            let rel_sub = ctx.queue().submit(cmds);
+            ctx.device()
+                .poll(wgpu::PollType::Wait {
+                    submission_index: Some(rel_sub),
+                    timeout: None,
+                })
+                .expect("wait for scanout restore and release barrier");
+        }
+        return;
     }
 
     if let Some(rel_cmd) = encode_scanout_release(ctx, slot) {

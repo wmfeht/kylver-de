@@ -7,7 +7,7 @@ use kylver_gpu::{
     DRM_FORMAT_ARGB2101010, DRM_FORMAT_MOD_INVALID, DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_XBGR8888,
     DRM_FORMAT_XBGR2101010, DRM_FORMAT_XBGR16161616F, DRM_FORMAT_XRGB8888, DRM_FORMAT_XRGB2101010,
     DrmFormatModifier, DrmNodeId, ExportedDmabuf, OutputTransform, OverlayPlaneCaps,
-    ScanoutFormatModifier,
+    ScanoutFormatModifier, decode_amd_modifier, describe_drm_modifier,
 };
 use smithay::{
     backend::{
@@ -31,7 +31,7 @@ use smithay::{
     },
     wayland::compositor::{BufferAssignment, SurfaceAttributes, with_states},
 };
-use tracing::debug;
+use tracing::{debug, info, warn};
 
 use super::{PREFERRED_HDR_SCANOUT_FOURCCS, PREFERRED_SCANOUT_FOURCCS};
 
@@ -41,6 +41,31 @@ pub(super) struct ScanoutFormatSelection {
     pub(super) fourcc: Fourcc,
     pub(super) modifiers: Vec<Modifier>,
     pub(super) use_opaque: bool,
+}
+
+pub(super) fn log_selected_scanout_config(
+    connector: &str,
+    hdr_enabled: bool,
+    selection: &ScanoutFormatSelection,
+) {
+    let modifier_descs: Vec<String> = selection
+        .modifiers
+        .iter()
+        .map(|&m| describe_drm_modifier(u64::from(m)))
+        .collect();
+    let has_amd_dcc = selection
+        .modifiers
+        .iter()
+        .any(|&m| decode_amd_modifier(u64::from(m)).is_some_and(|i| i.dcc));
+    info!(
+        connector = %connector,
+        fourcc = ?selection.fourcc,
+        hdr_enabled,
+        use_opaque = selection.use_opaque,
+        has_amd_dcc,
+        modifiers = ?modifier_descs,
+        "negotiated DRM/GBM scanout swapchain format and modifiers"
+    );
 }
 
 pub(super) fn smithay_dmabuf_from_exported(
@@ -522,10 +547,24 @@ fn allows_implicit_linear_fallback(plane_mods: &[u64], vk_mods: &[u64]) -> bool 
 }
 
 fn sort_modifiers_preferred_first(mods: &mut [u64]) {
-    // Order explicit non-CCS tiled/compressed modifiers first, LINEAR second, INVALID last.
+    for &m in mods.iter() {
+        if decode_amd_modifier(m).is_some_and(|i| i.is_pipe_aligned_non_displayable()) {
+            warn!(
+                modifier_desc = %describe_drm_modifier(m),
+                "plane/Vulkan intersection contains pipe-aligned AMD DCC modifier without retile bit"
+            );
+        }
+    }
+    // Order explicit displayable non-CCS modifiers first, LINEAR second, non-displayable
+    // pipe-aligned AMD DCC third, and INVALID last.
     mods.sort_by_key(|&m| match m {
-        DRM_FORMAT_MOD_INVALID => 2_u8,
+        DRM_FORMAT_MOD_INVALID => 3_u8,
         DRM_FORMAT_MOD_LINEAR => 1_u8,
+        other
+            if decode_amd_modifier(other).is_some_and(|i| i.is_pipe_aligned_non_displayable()) =>
+        {
+            2_u8
+        }
         _ => 0_u8,
     });
 }

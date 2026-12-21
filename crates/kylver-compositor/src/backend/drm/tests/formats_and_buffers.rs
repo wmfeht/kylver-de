@@ -295,6 +295,30 @@ fn negotiate_scanout_format_prefers_non_ccs_fourcc_and_falls_back_when_only_ccs_
             use_opaque: false,
         }
     );
+
+    // Pipe-aligned AMD DCC without retile (GFX11) is ordered after displayable modifiers
+    // and LINEAR, while retiled GFX11 DCC stays preferred.
+    let amd_vendor = kylver_gpu::DRM_FORMAT_MOD_VENDOR_AMD << 56;
+    let amd_pipe_only = amd_vendor | 4_u64 | (31 << 8) | (1 << 13) | (1 << 15);
+    let amd_retiled = amd_vendor | 4_u64 | (31 << 8) | (1 << 13) | (1 << 14);
+    let plane_amd = vec![
+        ScanoutFormatModifier::new(DRM_FORMAT_XRGB8888, amd_pipe_only),
+        ScanoutFormatModifier::new(DRM_FORMAT_XRGB8888, DRM_FORMAT_MOD_LINEAR),
+        ScanoutFormatModifier::new(DRM_FORMAT_XRGB8888, amd_retiled),
+    ];
+    let vk_amd = vec![
+        vk_mod(DRM_FORMAT_XRGB8888, amd_pipe_only),
+        vk_mod(DRM_FORMAT_XRGB8888, DRM_FORMAT_MOD_LINEAR),
+        vk_mod(DRM_FORMAT_XRGB8888, amd_retiled),
+    ];
+    assert_eq!(
+        negotiate_scanout_format(&plane_amd, &vk_amd, true).modifiers,
+        vec![
+            Modifier::from(amd_retiled),
+            Modifier::Linear,
+            Modifier::from(amd_pipe_only),
+        ]
+    );
 }
 
 #[test]

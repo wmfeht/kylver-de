@@ -63,7 +63,9 @@ pub use compositor::{
 };
 pub use decoration_host::{DecorationDrawOutput, DecorationRenderHost, DecorationSurfaceId};
 pub use device::{
-    DrmFormatModifier, DrmNodeId, VulkanHostCapabilities, VulkanHostContext, VulkanInteropHandles,
+    AmdModifierInfo, DRM_FORMAT_MOD_VENDOR_AMD, DrmFormatModifier, DrmNodeId,
+    VulkanHostCapabilities, VulkanHostContext, VulkanInteropHandles, decode_amd_modifier,
+    describe_drm_modifier,
 };
 pub use direct_scanout::{
     DirectScanoutDecision, DirectScanoutFallbackReason, DirectScanoutStats,
@@ -101,8 +103,9 @@ pub use scanout_target::{
     ScanoutContents, ScanoutCpuFallback, ScanoutDmabufDesc, ScanoutModifierCaps, ScanoutSlot,
     ScanoutSwapchain, copy_packed_pixels_to_strided, encode_composited_acquire_barriers,
     encode_composited_release_barriers, encode_scanout_acquire, encode_scanout_release,
-    record_composited_acquire_barriers, record_composited_release_barriers, record_scanout_acquire,
-    record_scanout_release, scanout_acquire_barrier, scanout_release_barrier,
+    encode_scanout_restore_color_target, record_composited_acquire_barriers,
+    record_composited_release_barriers, record_scanout_acquire, record_scanout_release,
+    scanout_acquire_barrier, scanout_release_barrier, transition_texture_to_color_target,
     validate_scanout_modifier_props,
 };
 

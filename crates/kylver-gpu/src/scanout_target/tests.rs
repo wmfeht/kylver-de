@@ -14,9 +14,10 @@ use super::render_tests::{
 use super::{
     ScanoutContents, ScanoutCpuFallback, ScanoutDmabufDesc, ScanoutModifierCaps, ScanoutSwapchain,
     copy_packed_pixels_to_strided, encode_composited_acquire_barriers,
-    encode_composited_release_barriers, record_composited_acquire_barriers,
-    record_composited_release_barriers, scanout_acquire_barrier, scanout_release_barrier,
-    validate_scanout_desc, validate_scanout_modifier_props,
+    encode_composited_release_barriers, encode_scanout_acquire, encode_scanout_release,
+    record_composited_acquire_barriers, record_composited_release_barriers,
+    scanout_acquire_barrier, scanout_release_barrier, validate_scanout_desc,
+    validate_scanout_modifier_props,
 };
 use crate::client_import::{DmabufPlaneDesc, tests::make_live_vulkan_test_dmabuf_tex};
 use crate::device::VulkanHostContext;
@@ -795,4 +796,103 @@ fn scanout_slot_holds_defined_contents_only_after_a_release_is_encoded() {
         slot.has_defined_contents(),
         "a released slot must be acquired preserving its pixels next time"
     );
+
+    slot.set_contents_defined(false);
+    assert!(
+        !slot.has_defined_contents(),
+        "rolling back a failed first-frame submit must reset contents_defined"
+    );
+}
+
+fn wait_submission(ctx: &VulkanHostContext, sub: wgpu::SubmissionIndex, label: &str) {
+    ctx.device()
+        .poll(wgpu::PollType::Wait {
+            submission_index: Some(sub),
+            timeout: None,
+        })
+        .expect(label);
+}
+
+#[test]
+fn restore_color_target_bridges_sampling_and_copy_src_before_release_barrier() {
+    use super::barriers::{
+        encode_scanout_restore_color_target, transition_texture_to_color_target,
+    };
+    use crate::compositor::readback_texture_rgba;
+
+    let ctx = VulkanHostContext::new().expect("init VulkanHostContext");
+    if ctx.interop().is_none() {
+        return;
+    }
+    let slot = super::render_tests::make_live_vulkan_test_scanout_slot_with_sampling(&ctx, true);
+
+    let acq1 = encode_scanout_acquire(&ctx, &slot).expect("frame 1 acquire");
+    let mut enc1 = ctx
+        .device()
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("kylver-test-blur-leave-resource"),
+        });
+    {
+        let _pass = enc1.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("kylver-test-clear-red"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: slot.view(),
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::RED),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+    }
+    enc1.transition_resources(
+        std::iter::empty(),
+        std::iter::once(wgpu::TextureTransition {
+            texture: slot.texture(),
+            selector: None,
+            state: wgpu::TextureUses::RESOURCE,
+        }),
+    );
+    transition_texture_to_color_target(&mut enc1, slot.texture());
+    let rel1 = encode_scanout_release(&ctx, &slot).expect("frame 1 release");
+    let sub1 = ctx.queue().submit([acq1, enc1.finish(), rel1]);
+    wait_submission(&ctx, sub1, "wait frame 1");
+    assert!(slot.has_defined_contents());
+
+    let acq2 = encode_scanout_acquire(&ctx, &slot).expect("frame 2 acquire");
+    let _sub2 = ctx.queue().submit([acq2]);
+    let pixels = readback_texture_rgba(&ctx, slot.texture(), 8, 8).expect("capture readback");
+    assert_rgb(&pixels, [255, 0, 0]);
+    let restore2 =
+        encode_scanout_restore_color_target(&ctx, &slot).expect("restore color target cmd");
+    let rel2 = encode_scanout_release(&ctx, &slot).expect("frame 2 release");
+    let sub3 = ctx.queue().submit([restore2, rel2]);
+    wait_submission(&ctx, sub3, "wait frame 2");
+
+    let copy_only = ctx.device().create_texture(&wgpu::TextureDescriptor {
+        label: Some("kylver-test-copy-only"),
+        size: wgpu::Extent3d {
+            width: 4,
+            height: 4,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let mut noop_enc = ctx
+        .device()
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("kylver-test-noop-transition"),
+        });
+    transition_texture_to_color_target(&mut noop_enc, &copy_only);
+    let _ = noop_enc.finish();
 }

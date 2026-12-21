@@ -30,7 +30,7 @@ use super::{
     overlay_planes_attached_to_crtc, validator::compute_slot_hdr_metadata_config,
 };
 use crate::backend::drm::{
-    formats::negotiate_scanout_format_for_hdr,
+    formats::{log_selected_scanout_config, negotiate_scanout_format_for_hdr},
     runtime::{DrmOutputSlot, DrmRuntime, KmsErrorEscalationState},
     vrr::{DrmVrrController, PreparedVrrCommit},
 };
@@ -564,6 +564,7 @@ pub(in crate::backend::drm) fn rebuild_slot_swapchain_for_polarity(
     ) else {
         return false;
     };
+    log_selected_scanout_config(&slot.name, hdr_enabled, &config);
     let (w, h) = slot.current_mode.size();
     slot.physical_size = Size::new(i32::from(w), i32::from(h));
     let allocator = GbmAllocator::new(
