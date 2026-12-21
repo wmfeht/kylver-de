@@ -2543,9 +2543,26 @@ const fn check_peer_uid(peer_uid: u32, expected_uid: u32) -> Result<u32, IpcErro
     }
 }
 
-const fn request_read_timeout(request: &ControlRequest) -> Duration {
+#[must_use]
+pub fn is_long_running_bluetooth_dispatch(target: &str, action: &str) -> bool {
+    target == "settings"
+        && matches!(
+            action,
+            "bluetooth-pair"
+                | "bluetooth-connect"
+                | "bluetooth-remove"
+                | "bluetooth-cancel-pairing"
+        )
+}
+
+fn request_read_timeout(request: &ControlRequest) -> Duration {
     match request {
         ControlRequest::Sync { .. } => SYNC_IO_TIMEOUT,
+        ControlRequest::ShellDispatch { target, action, .. }
+            if is_long_running_bluetooth_dispatch(target, action) =>
+        {
+            SYNC_IO_TIMEOUT
+        }
         _ => IO_TIMEOUT,
     }
 }

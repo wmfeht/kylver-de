@@ -234,6 +234,8 @@ fn bluetooth_commands(host: &mut TestHost, hub: &ServiceHub) {
             ("bluetooth-connect", &["AA:BB:CC:DD:EE:FF"]),
             ("bluetooth-disconnect", &["AA:BB:CC:DD:EE:FF"]),
             ("bluetooth-pair", &["AA:BB:CC:DD:EE:FF"]),
+            ("bluetooth-cancel-pairing", &["invalid-mac"]),
+            ("bluetooth-cancel-pairing", &["AA:BB:CC:DD:EE:FF"]),
             ("bluetooth-trust", &["AA:BB:CC:DD:EE:FF", "notbool"]),
             ("bluetooth-trust", &["AA:BB:CC:DD:EE:FF", "true"]),
             ("bluetooth-remove", &["AA:BB:CC:DD:EE:FF"]),

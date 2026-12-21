@@ -19,6 +19,7 @@ enum BluetoothSettingsOp {
     Connect(String),
     Disconnect(String),
     Pair(String),
+    CancelPairing(String),
     Remove(String),
     SetTrusted { address: String, trusted: bool },
 }
@@ -36,6 +37,7 @@ fn parse_bluetooth_settings_op(
         "bluetooth-connect" => Ok(BluetoothSettingsOp::Connect(parse_mac(request)?)),
         "bluetooth-disconnect" => Ok(BluetoothSettingsOp::Disconnect(parse_mac(request)?)),
         "bluetooth-pair" => Ok(BluetoothSettingsOp::Pair(parse_mac(request)?)),
+        "bluetooth-cancel-pairing" => Ok(BluetoothSettingsOp::CancelPairing(parse_mac(request)?)),
         "bluetooth-remove" => Ok(BluetoothSettingsOp::Remove(parse_mac(request)?)),
         "bluetooth-trust" => {
             let address = parse_mac(request)?;
@@ -92,6 +94,13 @@ async fn execute_bluetooth_settings_op(hub: &ServiceHub, op: BluetoothSettingsOp
         }
         BluetoothSettingsOp::Pair(addr) => {
             bluetooth.pair(&addr).await.map_err(|err| err.to_string())?;
+            serde_json::json!({ "ok": true, "address": addr })
+        }
+        BluetoothSettingsOp::CancelPairing(addr) => {
+            bluetooth
+                .cancel_pairing(&addr)
+                .await
+                .map_err(|err| err.to_string())?;
             serde_json::json!({ "ok": true, "address": addr })
         }
         BluetoothSettingsOp::Remove(addr) => {

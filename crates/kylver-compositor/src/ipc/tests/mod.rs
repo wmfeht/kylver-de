@@ -22,8 +22,8 @@ use super::{
     layout::{MAX_JSON_LAYOUT_VALUE_DEPTH, json_to_layout_value},
     server::{IpcServer, accept_peer_if_authorized},
     shell::{
-        SHELL_REPLY_TIMEOUT, SYNC_SHELL_COMMAND_ACTION, SYNC_SHELL_COMMAND_TARGET,
-        SYNC_SHELL_REPLY_TIMEOUT, format_shell_reply,
+        BLUETOOTH_SHELL_REPLY_TIMEOUT, SHELL_REPLY_TIMEOUT, SYNC_SHELL_COMMAND_ACTION,
+        SYNC_SHELL_COMMAND_TARGET, SYNC_SHELL_REPLY_TIMEOUT, format_shell_reply,
     },
 };
 use crate::{
