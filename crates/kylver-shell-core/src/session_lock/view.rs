@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use chrono::Local;
-use kylver_services::BatterySnapshot;
+use kylver_services::{BatterySnapshot, MediaSnapshot, MprisPlayer, PlaybackStatus};
 use kylver_tokens::SemanticTokens;
 use rune::{Color, Cx, El, Pixels, TextStyle, col, el, text};
 use serde::{Deserialize, Serialize};
@@ -28,9 +28,71 @@ pub struct LockMediaInfo {
     pub artist: String,
     /// `true` if actively playing (controls play/pause indicator).
     pub playing: bool,
+    #[serde(default)]
+    pub can_go_previous: bool,
+    #[serde(default)]
+    pub can_go_next: bool,
+    #[serde(default)]
+    pub can_play: bool,
+    #[serde(default)]
+    pub can_pause: bool,
+    #[serde(default)]
+    pub can_control: bool,
 }
 
 impl LockMediaInfo {
+    #[must_use]
+    pub fn from_mpris_player(player: &MprisPlayer) -> Self {
+        Self {
+            title: player.title.clone(),
+            artist: player.artist.clone(),
+            playing: player.playback_status == PlaybackStatus::Playing,
+            can_go_previous: player.can_go_previous,
+            can_go_next: player.can_go_next,
+            can_play: player.can_play,
+            can_pause: player.can_pause,
+            can_control: player.can_control,
+        }
+    }
+
+    #[must_use]
+    pub fn from_snapshot(snapshot: &MediaSnapshot) -> Option<Self> {
+        snapshot
+            .active
+            .as_ref()
+            .filter(|player| player.has_metadata())
+            .map(Self::from_mpris_player)
+    }
+
+    #[must_use]
+    pub const fn can_previous(&self) -> bool {
+        self.can_control && self.can_go_previous
+    }
+
+    #[must_use]
+    pub const fn can_next(&self) -> bool {
+        self.can_control && self.can_go_next
+    }
+
+    #[must_use]
+    pub const fn can_toggle_playback(&self) -> bool {
+        self.can_control
+            && if self.playing {
+                self.can_pause
+            } else {
+                self.can_play
+            }
+    }
+
+    #[must_use]
+    pub const fn allows(&self, command: LockMediaCommand) -> bool {
+        match command {
+            LockMediaCommand::Previous => self.can_previous(),
+            LockMediaCommand::PlayPause => self.can_toggle_playback(),
+            LockMediaCommand::Next => self.can_next(),
+        }
+    }
+
     /// Formats a compact `"Title — Artist"` (or `"Title"`) status string.
     #[must_use]
     pub fn compact_label(&self) -> String {
@@ -46,6 +108,13 @@ impl LockMediaInfo {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LockMediaCommand {
+    Previous,
+    PlayPause,
+    Next,
+}
+
 /// UI interaction actions emitted by Rune lock screen elements (`on_press`) and drained by
 /// [`NativeSessionLocker`] immediately after each frame step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,6 +125,7 @@ pub enum LockUiAction {
     PowerTap(LockPowerAction),
     /// User clicked outside the power pills, cancelling any armed Reboot/Shutdown confirmation.
     DismissPowerConfirm,
+    MediaCommand(LockMediaCommand),
 }
 
 /// Complete per-output reactive view state rendered by a [`LockViewFn`] inside
@@ -241,6 +311,8 @@ pub type LockFontSetupFn =
 
 /// Power action execution callback (defaults to [`dispatch_logind_power_action`]).
 pub type LockPowerExecutor = Arc<dyn Fn(LockPowerAction) + Send + Sync>;
+
+pub type LockMediaExecutor = Arc<dyn Fn(LockMediaCommand) + Send + Sync>;
 
 /// Minimal fallback Rune view used when [`NativeSessionLocker`] runs without an injected
 /// `kylver-shell-ui::lock_screen::lock_screen_view`.

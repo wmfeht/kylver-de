@@ -74,6 +74,7 @@ mod config;
 mod feedback;
 mod images;
 mod input;
+mod media;
 mod raster;
 mod recovery;
 mod registry;
@@ -89,6 +90,7 @@ use shm::ShmFrameBuffer;
 pub use config::*;
 pub use feedback::*;
 pub use images::*;
+pub use media::*;
 pub use state::*;
 pub use view::*;
 
@@ -175,6 +177,7 @@ pub struct NativeSessionLocker {
     view_fn: LockViewFn,
     font_setup: Option<LockFontSetupFn>,
     power_executor: LockPowerExecutor,
+    media: Arc<LockerMediaHandle>,
     frame_ack_timeout: Duration,
 }
 
@@ -201,6 +204,8 @@ impl NativeSessionLocker {
         config: LockRuntimeConfig,
     ) -> Self {
         let pam_configured = authenticator.is_configured();
+        let media =
+            LockerMediaHandle::new(config.lock_config.show_media_widget, config.media.clone());
         Self {
             state: Arc::new(Mutex::new(LockStateMachine::new(pam_configured))),
             authenticator,
@@ -208,6 +213,7 @@ impl NativeSessionLocker {
             view_fn: default_lock_view,
             font_setup: None,
             power_executor: Arc::new(dispatch_logind_power_action),
+            media,
             frame_ack_timeout: DEFAULT_RUNE_FRAME_ACK_TIMEOUT,
         }
     }
@@ -302,6 +308,10 @@ impl NativeSessionLocker {
                 let _ = pam_wake_tx.send(LockerEvent::PamReady);
             })
             .map_err(SessionLockError::PamWorker)?;
+        let media_wake_tx = wake_tx;
+        self.media.set_waker(Some(Arc::new(move || {
+            let _ = media_wake_tx.send(LockerEvent::MediaUpdated);
+        })));
 
         let mut event_queue = conn.new_event_queue::<WaylandLockState>();
         let qh = event_queue.handle();
@@ -326,6 +336,7 @@ impl NativeSessionLocker {
             .map_err(|e| calloop::Error::OtherError(Box::new(e.error)))?;
 
         state.dispatch_until_exit(&mut event_loop, &qh)?;
+        self.media.set_waker(None);
         state.cleanup_globals();
         let _ = conn.flush();
 
@@ -407,6 +418,7 @@ impl LockSurfaceState {
 
 enum LockerEvent {
     PamReady,
+    MediaUpdated,
 }
 
 struct OutputSlot {
@@ -456,6 +468,7 @@ struct WaylandLockState {
     view_fn: LockViewFn,
     font_setup: Option<LockFontSetupFn>,
     power_executor: LockPowerExecutor,
+    media: Arc<LockerMediaHandle>,
     pam_worker: PamAuthWorker,
     next_pam_req_id: AtomicU64,
     active_pam_req_id: Option<u64>,

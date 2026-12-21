@@ -5,6 +5,29 @@
 use super::*;
 
 impl WaylandLockState {
+    fn initial_runtime_config(locker: &NativeSessionLocker) -> LockRuntimeConfig {
+        let mut config = locker.config.clone();
+        config.media = locker.current_media();
+        config
+    }
+
+    fn load_wallpaper_assets(
+        config: &LockRuntimeConfig,
+    ) -> (WallpaperBackdrop, LockWallpaperCache) {
+        let bg_rgba = images::surface_base_rgba(&config.tokens);
+        let backdrop =
+            WallpaperBackdrop::from_path(config.wallpaper_path.clone()).with_bg_rgba(bg_rgba);
+        let output_wallpapers = LockWallpaperCache::from_output_map(
+            config
+                .output_wallpapers
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+        )
+        .with_bg_rgba(bg_rgba);
+        (backdrop, output_wallpapers)
+    }
+
     pub(super) fn new(
         locker: &NativeSessionLocker,
         conn: &Connection,
@@ -16,35 +39,26 @@ impl WaylandLockState {
             .avatar_path
             .as_deref()
             .and_then(|p| load_bounded_avatar(p, 112));
-        let bg_rgba = images::surface_base_rgba(&locker.config.tokens);
-        let backdrop = WallpaperBackdrop::from_path(locker.config.wallpaper_path.clone())
-            .with_bg_rgba(bg_rgba);
-        let output_wallpapers = LockWallpaperCache::from_output_map(
-            locker
-                .config
-                .output_wallpapers
-                .iter()
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect(),
-        )
-        .with_bg_rgba(bg_rgba);
+        let (backdrop, output_wallpapers) = Self::load_wallpaper_assets(&locker.config);
+        let config = Self::initial_runtime_config(locker);
+        let initial_xkb_layout = config.initial_xkb_layout.clone();
 
         Self {
             conn: conn.clone(),
             display: conn.display(),
             loop_handle,
             shared: Arc::clone(&locker.state),
-            config: locker.config.clone(),
+            config,
             view_fn: locker.view_fn,
             font_setup: locker.font_setup.clone(),
             power_executor: Arc::clone(&locker.power_executor),
+            media: Arc::clone(&locker.media),
             pam_worker,
             next_pam_req_id: AtomicU64::new(1),
             active_pam_req_id: None,
             backdrop,
             output_wallpapers,
             avatar,
-
             compositor: None,
             shm: None,
             rune_manager: None,
@@ -59,23 +73,20 @@ impl WaylandLockState {
             unlock_sync_started: None,
             unlock_sync_cb: None,
             should_exit: false,
-
             outputs: BTreeMap::new(),
             surfaces: HashMap::new(),
             surface_id_to_output: HashMap::new(),
             pointer_output_id: None,
             pointer_pos: (0.0, 0.0),
-
             xkb_context: xkb::Context::new(xkb::CONTEXT_NO_FLAGS),
             xkb_keymap: None,
             xkb_state: None,
-            xkb_layout_name: locker.config.initial_xkb_layout.clone(),
+            xkb_layout_name: initial_xkb_layout,
             repeat_rate: DEFAULT_KEY_REPEAT_RATE,
             repeat_delay_ms: DEFAULT_KEY_REPEAT_DELAY_MS,
             repeat_key: None,
             repeat_timer_token: None,
             compositor_sends_repeat: false,
-
             shake: LockShakeAnimation::new(),
             power_confirm: PowerConfirmState::new(),
             anim_timer_token: None,
@@ -83,6 +94,10 @@ impl WaylandLockState {
             frame_ack_timer_token: None,
             last_frame_at: Instant::now(),
         }
+    }
+
+    pub(super) fn current_media(&self) -> Option<LockMediaInfo> {
+        self.media.current()
     }
 
     pub(super) fn machine(&self) -> std::sync::MutexGuard<'_, LockStateMachine> {
@@ -137,8 +152,11 @@ impl WaylandLockState {
         let qh_chan = qh.clone();
         self.loop_handle
             .insert_source(wake_rx, move |event, _, st| {
-                if let channel::Event::Msg(LockerEvent::PamReady) = event {
-                    st.drain_pam_responses(&qh_chan);
+                if let channel::Event::Msg(msg) = event {
+                    match msg {
+                        LockerEvent::PamReady => st.drain_pam_responses(&qh_chan),
+                        LockerEvent::MediaUpdated => st.repaint_all_surfaces(&qh_chan),
+                    }
                 }
             })
             .map_err(|e| calloop::Error::OtherError(Box::new(e.error)))?;
@@ -273,6 +291,28 @@ impl WaylandLockState {
         }
     }
 
+    fn dispatch_media_command(&self, command: LockMediaCommand) {
+        self.media.dispatch(command);
+    }
+
+    fn handle_power_tap(
+        &mut self,
+        power_action: LockPowerAction,
+        now: Instant,
+        qh: &QueueHandle<Self>,
+    ) -> bool {
+        match self.power_confirm.tap(power_action, now) {
+            PowerTapOutcome::Armed(_) => {
+                self.ensure_animation_timer(qh);
+                true
+            }
+            PowerTapOutcome::Execute(confirmed) => {
+                (self.power_executor)(confirmed);
+                true
+            }
+        }
+    }
+
     pub(super) fn handle_ui_actions(&mut self, actions: Vec<LockUiAction>, qh: &QueueHandle<Self>) {
         if actions.is_empty() {
             return;
@@ -281,26 +321,14 @@ impl WaylandLockState {
         let mut needs_repaint = false;
         for action in actions {
             match action {
-                LockUiAction::SubmitPassword => {
-                    self.submit_password(qh);
-                }
+                LockUiAction::SubmitPassword => self.submit_password(qh),
                 LockUiAction::PowerTap(power_action) => {
-                    match self.power_confirm.tap(power_action, now) {
-                        PowerTapOutcome::Armed(_) => {
-                            self.ensure_animation_timer(qh);
-                            needs_repaint = true;
-                        }
-                        PowerTapOutcome::Execute(confirmed) => {
-                            needs_repaint = true;
-                            (self.power_executor)(confirmed);
-                        }
-                    }
+                    needs_repaint |= self.handle_power_tap(power_action, now, qh);
                 }
                 LockUiAction::DismissPowerConfirm => {
-                    if self.power_confirm.cancel() {
-                        needs_repaint = true;
-                    }
+                    needs_repaint |= self.power_confirm.cancel();
                 }
+                LockUiAction::MediaCommand(command) => self.dispatch_media_command(command),
             }
         }
         if needs_repaint {
