@@ -150,6 +150,15 @@ impl OutputWallpaperBlurs {
         }
     }
 
+    fn requeue_evictions(&mut self, mut evicted_view_ids: Vec<u64>) {
+        if evicted_view_ids.is_empty() {
+            return;
+        }
+        evicted_view_ids.retain(|id| !self.pending_evictions.contains(id));
+        evicted_view_ids.append(&mut self.pending_evictions);
+        self.pending_evictions = evicted_view_ids;
+    }
+
     fn prune_empty_output(&mut self, output_id: OutputId) {
         if self
             .by_output
@@ -290,17 +299,20 @@ impl OutputWallpaperBlurs {
                 color_target: color_key,
             };
 
-            let Some(slot_idx) = self.ensure_layer_slot(
+            let slot_idx = match self.ensure_layer_slot(
                 req,
                 sig,
                 used_slots,
                 (source_tex.view(), blur_px),
                 (backdrop_blur, ctx, encoder),
-                &mut result.stats,
-                &mut result.evicted_view_ids,
-            )?
-            else {
-                continue;
+                &mut result,
+            ) {
+                Ok(Some(slot_idx)) => slot_idx,
+                Ok(None) => continue,
+                Err(err) => {
+                    self.requeue_evictions(result.evicted_view_ids);
+                    return Err(err);
+                }
             };
 
             used_slots[slot_idx] = true;
@@ -315,10 +327,6 @@ impl OutputWallpaperBlurs {
         Ok(result)
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal helper forwards borrowed GPU encoder and frame outputs"
-    )]
     fn ensure_layer_slot(
         &mut self,
         req: &WallpaperBlurRequest<'_>,
@@ -330,8 +338,7 @@ impl OutputWallpaperBlurs {
             &VulkanHostContext,
             &mut wgpu::CommandEncoder,
         ),
-        stats_out: &mut BlurPassStats,
-        evicted_view_ids: &mut Vec<u64>,
+        result: &mut WallpaperBlurFrameResult,
     ) -> Result<Option<usize>, GpuError> {
         if let Some(hit_idx) = self
             .by_output
@@ -359,10 +366,11 @@ impl OutputWallpaperBlurs {
             &mut cached_tex,
         ) {
             Ok(stats) => {
-                stats_out.accumulate(stats);
+                result.stats.accumulate(stats);
                 let Some(texture) = cached_tex else {
                     if had_existing {
-                        evicted_view_ids
+                        result
+                            .evicted_view_ids
                             .push(wallpaper_blur_view_id(req.render_output_id, target_slot));
                     }
                     self.prune_empty_output(req.render_output_id);
@@ -419,6 +427,9 @@ fn active_wallpaper_draws(
     let mut out = [None; MAX_BLUR_LAYERS];
     let mut count = 0;
     for &(id, alpha) in wallpaper_draws {
+        if !alpha.is_finite() {
+            continue;
+        }
         let clamped = alpha.clamp(0.0, 1.0);
         if clamped <= MIN_VISIBLE_BLUR_ALPHA {
             continue;
@@ -466,5 +477,24 @@ mod tests {
             [Some((a, 0.2)), Some((b, 0.5))]
         );
         assert_eq!(active_wallpaper_draws(&[(a, 0.0)]), [None, None]);
+        assert_eq!(
+            active_wallpaper_draws(&[(a, f32::NAN), (b, 0.5), (c, f32::NAN)]),
+            [Some((b, 0.5)), None]
+        );
+    }
+
+    #[test]
+    fn requeue_evictions_preserves_order_and_deduplicates() {
+        let mut blurs = OutputWallpaperBlurs::default();
+        blurs.pending_evictions.push(10);
+        let mut drained = Vec::new();
+        blurs.drain_pending_evictions(&mut drained);
+        drained.push(20);
+        blurs.pending_evictions.push(30);
+        blurs.pending_evictions.push(10);
+
+        blurs.requeue_evictions(drained);
+
+        assert_eq!(blurs.pending_evictions, vec![20, 30, 10]);
     }
 }
