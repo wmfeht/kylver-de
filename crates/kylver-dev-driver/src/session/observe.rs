@@ -56,6 +56,7 @@ impl Session {
     }
 
     fn inspect(&mut self, args: Value) -> Response {
+        let args = self.resolve_mark(args)?;
         let query = Inspect::deserialize(args).map_err(|_| Code::InvalidArgument)?;
         if query.target.is_some() && query.scope.is_some() {
             return Err(Code::InvalidArgument);
@@ -95,7 +96,7 @@ impl Session {
         )
     }
 
-    fn control(&mut self, el: &ElementInfo) -> Response {
+    pub(super) fn control(&mut self, el: &ElementInfo) -> Response {
         let key = el.key.clone().ok_or(Code::Unsupported)?;
         let pair = (key, el.path.clone());
         let index = if let Some(index) = self.controls.iter().position(|p| p == &pair) {
@@ -107,11 +108,18 @@ impl Session {
             self.controls.push(pair);
             self.controls.len() - 1
         };
+        let mut actions = Vec::new();
+        if !el.disabled && el.role == "button" && self.has("semantic_act") {
+            actions.push("click");
+        }
+        if !el.disabled && self.has("foreground_input") && self.desktop.check_hit(el).is_ok() {
+            actions.push("pointer");
+        }
         Ok(
             json!({"ref":format!("b{}-{}-{index}",self.id,self.revision),"revision":self.revision,
             "role":el.role,"name":el.accessible_name,"test_key":el.key,"bounds_logical":el.visible,
             "surface":self.desktop.surface(),"disabled":el.disabled,
-            "actions":if !el.disabled && el.role=="button" && self.has("semantic_act"){vec!["click"]}else{vec![]}}),
+            "actions":actions}),
         )
     }
 

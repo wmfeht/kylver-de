@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+mod images;
 mod mutation;
 mod observe;
 mod transport;
@@ -37,6 +38,7 @@ struct Session {
     outputs: HashMap<String, u32>,
     controls: Vec<(String, String)>,
     history: HashMap<String, History>,
+    images: images::Store,
 }
 
 fn fields<T: Serialize>(value: T) -> Response {
@@ -69,6 +71,7 @@ impl Session {
                     matches!(
                         s.as_str(),
                         "inspect"
+                            | "capture"
                             | "semantic_act"
                             | "foreground_input"
                             | "audio.inspect"
@@ -88,6 +91,7 @@ impl Session {
         )
         .map_err(|_| Code::Unavailable)?;
         let id = format!("offline-{}", std::process::id());
+        let delivery_modes = images::modes(&grants);
         let welcome = fields(Hello {
             version: VERSION,
             session: id.clone(),
@@ -97,7 +101,7 @@ impl Session {
             limits: Limits::default(),
             granted: grants.clone(),
             expires_in_s: 0,
-            delivery_modes: Vec::new(),
+            delivery_modes,
         })?;
         Ok((
             Self {
@@ -110,6 +114,7 @@ impl Session {
                 outputs: HashMap::new(),
                 controls: Vec::new(),
                 history: HashMap::new(),
+                images: images::Store::default(),
             },
             welcome,
         ))
@@ -123,22 +128,24 @@ impl Session {
         self.has(capability).then_some(()).ok_or(Code::Denied)
     }
 
-    fn route(&mut self, op: Op, mut args: Value) -> Response {
+    fn route(&mut self, op: Op, mut args: Value) -> Result<Value, images::Failure> {
         if let Some(value) = args.get_mut("require_strength") {
             let strength =
                 OutcomeStrength::deserialize(&*value).map_err(|_| Code::InvalidArgument)?;
             if !OutcomeStrength::RenderedOffline.supports(strength) {
-                return Err(Code::Unsupported);
+                return Err(Code::Unsupported.into());
             }
             args.as_object_mut()
                 .ok_or(Code::InvalidArgument)?
                 .remove("require_strength");
         }
         match op {
+            Op::UiScreenshot | Op::UiZoom | Op::ImageRead => return self.image(op, args),
             Op::UiAct | Op::InputPerform => self.mutate(op, args),
             Op::UiInspect | Op::UiFind | Op::DesktopSnapshot | Op::UiWait => self.observe(op, args),
             _ => Err(Code::Unsupported),
         }
+        .map_err(Into::into)
     }
 }
 
@@ -167,7 +174,10 @@ impl Connection {
                 })
             }
             (Self::Waiting { .. }, _) | (_, Op::Hello) => Err(Code::Denied),
-            (Self::Offline(session), op) => session.route(op, args),
+            (Self::Offline(session), op) => match session.route(op, args) {
+                Ok(fields) => Ok(fields),
+                Err(error) => return error.reply(id),
+            },
             (Self::Isolated(session), op) => session.route(op, args),
         };
         reply(id, result)

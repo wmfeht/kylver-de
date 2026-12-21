@@ -50,8 +50,7 @@ enum Action {
 
 impl Session {
     pub(super) fn mutate(&mut self, op: Op, args: Value) -> Response {
-        let command = Mutation::deserialize(&args).map_err(|_| Code::InvalidArgument)?;
-        let request_id = &command.request_id;
+        let request_id = args["request_id"].as_str().ok_or(Code::InvalidArgument)?;
         if request_id.is_empty() || request_id.len() > 128 {
             return Err(Code::InvalidArgument);
         }
@@ -64,9 +63,12 @@ impl Session {
         if self.history.len() >= 256 {
             return Err(Code::Unavailable);
         }
-        let result = self.deliver(op, &command);
+        let result = self
+            .resolve_mark(args.clone())
+            .and_then(|value| Mutation::deserialize(value).map_err(|_| Code::InvalidArgument))
+            .and_then(|command| self.deliver(op, &command));
         self.history.insert(
-            request_id.clone(),
+            request_id.to_owned(),
             History {
                 op,
                 args,

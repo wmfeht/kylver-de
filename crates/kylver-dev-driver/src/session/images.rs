@@ -1,0 +1,268 @@
+// SPDX-License-Identifier: MIT
+
+mod annotation;
+mod delivery;
+
+use std::io::Cursor;
+use std::time::{Duration, Instant};
+
+use image::{ImageFormat, RgbaImage, imageops};
+use kylver_protocol::automation::{
+    Delivery, Image, MAX_REPLY_BYTES, Reply,
+    geometry::{CoordinateMapper, Transform},
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use super::{Code, Op, Response, Session};
+use annotation::Annotation;
+pub(super) use delivery::modes;
+
+pub(super) enum Failure {
+    Code(Code),
+    Size { bytes: usize, limit: usize },
+}
+
+impl From<Code> for Failure {
+    fn from(value: Code) -> Self {
+        Self::Code(value)
+    }
+}
+
+impl Failure {
+    pub(super) fn reply(self, id: Value) -> Reply {
+        match self {
+            Self::Code(code) => super::reply(id, Err(code)),
+            Self::Size { bytes, limit } => {
+                let mut failure = super::reply(id, Err(Code::ImageTooLarge));
+                if let Some(error) = &mut failure.error {
+                    error.details.insert("bytes".into(), bytes.into());
+                    error.details.insert("limit".into(), limit.into());
+                }
+                failure
+            }
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Options {
+    #[serde(default)]
+    delivery: Delivery,
+    #[serde(alias = "scope")]
+    surface: Option<String>,
+    region_px: Option<[u32; 4]>,
+    max_width_px: Option<u32>,
+    capture: Option<String>,
+    annotate: Option<Annotation>,
+}
+
+#[derive(Default)]
+pub(super) struct Store {
+    serial: u64,
+    current: Option<Capture>,
+    delivery: delivery::DeliveryStore,
+}
+
+struct Capture {
+    id: String,
+    revision: u64,
+    frame_id: u64,
+    created: Instant,
+    native: RgbaImage,
+    offset: [u32; 2],
+    preview: [u32; 2],
+    targets: Vec<String>,
+}
+
+impl Capture {
+    fn preview_image(&mut self, width: Option<u32>) -> RgbaImage {
+        let w = self.native.width();
+        let h = self.native.height();
+        let preview = width.unwrap_or(w).min(w);
+        self.preview = [
+            preview,
+            ((f64::from(h) * f64::from(preview) / f64::from(w)).round() as u32).max(1),
+        ];
+        if w == preview {
+            return self.native.clone();
+        }
+        imageops::resize(
+            &self.native,
+            self.preview[0],
+            self.preview[1],
+            imageops::FilterType::Triangle,
+        )
+    }
+
+    fn crop(&self, region: [u32; 4]) -> Result<(RgbaImage, [u32; 2]), Code> {
+        let size = self.native.dimensions().into();
+        let mapper = CoordinateMapper::new([0., 0.], 120, Transform::Normal, size, self.preview)
+            .ok_or(Code::InvalidArgument)?;
+        let [x, y, w, h] = mapper.native_region(region).ok_or(Code::InvalidArgument)?;
+        Ok((
+            imageops::crop_imm(&self.native, x, y, w, h).to_image(),
+            [self.offset[0] + x, self.offset[1] + y],
+        ))
+    }
+}
+
+impl Session {
+    fn capture(&self, id: &str) -> Result<&Capture, Code> {
+        self.require("capture")?;
+        let capture = self
+            .images
+            .current
+            .as_ref()
+            .filter(|c| c.id == id && c.created.elapsed() < Duration::from_secs(30))
+            .ok_or(Code::StaleCapture)?;
+        if capture.revision != self.revision || self.desktop.image_geometry().2 != capture.frame_id
+        {
+            return Err(Code::StaleFrame);
+        }
+        Ok(capture)
+    }
+
+    pub(super) fn resolve_mark(&self, mut args: Value) -> Response {
+        if args.get("capture").is_none() && args.get("mark").is_none() {
+            return Ok(args);
+        }
+        if args.get("ref").is_some() {
+            return Err(Code::InvalidArgument);
+        }
+        let id = args["capture"].as_str().ok_or(Code::InvalidArgument)?;
+        let index = args["mark"]
+            .as_u64()
+            .and_then(|n| n.checked_sub(1))
+            .ok_or(Code::InvalidArgument)?;
+        let target = self
+            .capture(id)?
+            .targets
+            .get(index as usize)
+            .ok_or(Code::NotFound)?;
+        let map = args.as_object_mut().ok_or(Code::InvalidArgument)?;
+        map.remove("capture");
+        map.remove("mark");
+        map.insert("ref".into(), Value::String(target.clone()));
+        Ok(args)
+    }
+
+    fn source(&self, op: Op, opts: &Options) -> Result<(RgbaImage, [u32; 2]), Code> {
+        if op == Op::UiZoom {
+            if opts.surface.is_some() || opts.max_width_px.is_some() {
+                return Err(Code::InvalidArgument);
+            }
+            let parent = self.capture(opts.capture.as_deref().ok_or(Code::InvalidArgument)?)?;
+            return parent.crop(opts.region_px.ok_or(Code::InvalidArgument)?);
+        }
+        if opts.capture.is_some() || opts.max_width_px == Some(0) {
+            return Err(Code::InvalidArgument);
+        }
+        if opts
+            .surface
+            .as_ref()
+            .is_some_and(|s| s != &self.desktop.surface())
+        {
+            return Err(Code::NotFound);
+        }
+        let image = self.desktop.pixels().map_err(|_| Code::Unavailable)?;
+        let Some(region) = opts.region_px else {
+            return Ok((image, [0; 2]));
+        };
+        let size = image.dimensions().into();
+        let mapper = CoordinateMapper::new([0., 0.], 120, Transform::Normal, size, size)
+            .ok_or(Code::InvalidArgument)?;
+        let [x, y, w, h] = mapper.native_region(region).ok_or(Code::InvalidArgument)?;
+        Ok((imageops::crop_imm(&image, x, y, w, h).to_image(), [x, y]))
+    }
+
+    pub(super) fn image(&mut self, op: Op, args: Value) -> Result<Value, Failure> {
+        self.require("capture")?;
+        if op == Op::ImageRead {
+            return self.images.delivery.read(args).map_err(Into::into);
+        }
+        if let Some(mode) = args.get("delivery")
+            && Delivery::deserialize(mode).is_err()
+        {
+            return Err(Code::Unsupported.into());
+        }
+        let opts = Options::deserialize(args).map_err(|_| Code::InvalidArgument)?;
+        if opts.annotate.is_some() {
+            self.require("inspect")?
+        }
+        let (native, offset) = self.source(op, &opts)?;
+        let (origin, scale_120, frame_id) = self.desktop.image_geometry();
+        self.images.serial += 1;
+        let id = format!("c{}-{}", self.id, self.images.serial);
+        let mut capture = Capture {
+            id: id.clone(),
+            revision: self.revision,
+            frame_id,
+            created: Instant::now(),
+            native,
+            offset,
+            preview: [0; 2],
+            targets: Vec::new(),
+        };
+        let mut rendered = capture.preview_image(opts.max_width_px);
+        let scale = f64::from(scale_120) / 120.;
+        let marks = if let Some(annotation) = opts.annotate {
+            Some(self.annotate(&mut capture, &mut rendered, &annotation, scale)?)
+        } else {
+            None
+        };
+        let mut png = Cursor::new(Vec::new());
+        rendered
+            .write_to(&mut png, ImageFormat::Png)
+            .map_err(|_| Code::Internal)?;
+        if let Some(map) = &marks {
+            check_size(map)?;
+        }
+        let result =
+            self.images
+                .delivery
+                .deliver(opts.delivery, &id, png.into_inner(), |descriptor| {
+                    let image = Image {
+                        capture: id.clone(),
+                        parent: opts.capture,
+                        frame_id,
+                        source_semantic_revision: self.revision,
+                        origin_logical: std::array::from_fn(|i| {
+                            origin[i] + f64::from(offset[i]) / scale
+                        }),
+                        scale_120,
+                        scale,
+                        transform: Transform::Normal,
+                        preview_scale: Some(
+                            f64::from(rendered.width()) / f64::from(capture.native.width()),
+                        ),
+                        size_px: capture.preview,
+                        image: descriptor,
+                    };
+                    let mut result = super::fields(image)?;
+                    result["surface"] = json!(self.desktop.surface());
+                    if let Some(marks) = marks {
+                        result["control_map"] = marks;
+                    }
+                    Ok(result)
+                })?;
+        self.images.current = Some(capture);
+        Ok(result)
+    }
+}
+
+fn check_size(result: &Value) -> Result<(), Failure> {
+    // Reserve the largest escaped request ID, reply envelope and newline.
+    let bytes = serde_json::to_vec(result)
+        .map_err(|_| Code::Internal)?
+        .len()
+        + 800;
+    if bytes > MAX_REPLY_BYTES {
+        return Err(Failure::Size {
+            bytes,
+            limit: MAX_REPLY_BYTES,
+        });
+    }
+    Ok(())
+}

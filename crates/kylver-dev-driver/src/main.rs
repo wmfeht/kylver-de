@@ -20,7 +20,7 @@ struct Options {
     socket: Option<PathBuf>,
     #[arg(
         long,
-        conflicts_with_all = ["files", "list", "select", "stdio", "socket"],
+        conflicts_with_all = ["files", "list", "select", "stdio", "socket", "isolated"],
         help = "Check production launcher selection and Settings HDR drafts"
     )]
     check_views: bool,

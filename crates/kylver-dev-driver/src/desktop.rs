@@ -278,6 +278,20 @@ impl Desktop {
         Ok(())
     }
 
+    pub(crate) fn image_geometry(&self) -> ([f64; 2], u32, u64) {
+        let panel = self.panel().cpu_runtime();
+        let origin = if self.panels.popup.is_visible() {
+            [0., 0.]
+        } else {
+            self.panels.bar_origin.map(f64::from)
+        };
+        (
+            origin,
+            (panel.runtime().state.ctx.scale * 120.).round() as u32,
+            u64::from(panel.frame_seq()),
+        )
+    }
+
     pub fn pixels(&self) -> Result<RgbaImage> {
         let rt = self.panel().cpu_runtime().runtime();
         let ctx = &rt.state.ctx;
