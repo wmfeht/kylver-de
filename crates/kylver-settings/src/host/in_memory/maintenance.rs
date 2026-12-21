@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 
 use crate::host::{
-    HostResult, InMemorySettingsHost, KylverSettingsHost, LuauConfigEntry, ResetSelection,
-    SettingsDiagnostics, default_bar_layout,
+    HostResult, InMemorySettingsHost, KylverSettingsHost, LuauConfigEntry, ReloadAllReport,
+    ReloadSubsystem, ResetSelection, SettingsDiagnostics, default_bar_layout,
 };
 use kylver_services::{EditorTarget, ShellConfig};
 use std::path::{Path, PathBuf};
@@ -143,12 +143,18 @@ pub(in crate::host) fn diagnostics(host: &InMemorySettingsHost) -> SettingsDiagn
     }
 }
 
-pub(in crate::host) fn reload_all(host: &InMemorySettingsHost) -> HostResult {
-    {
+pub(in crate::host) fn reload_all_report(host: &InMemorySettingsHost) -> ReloadAllReport {
+    let override_report = {
         let mut g = host.lock();
         g.reload_all_calls = g.reload_all_calls.saturating_add(1);
-    }
-    host.hdr_reload()
+        g.reload_all_report_override.clone()
+    };
+    let _ = host.hdr_reload();
+    override_report.unwrap_or_else(|| ReloadAllReport::all_ok(&ReloadSubsystem::ALL))
+}
+
+pub(in crate::host) fn reload_all(host: &InMemorySettingsHost) -> HostResult {
+    reload_all_report(host).into_result()
 }
 
 pub(in crate::host) fn reset_defaults(

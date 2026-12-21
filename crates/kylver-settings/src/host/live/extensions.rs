@@ -37,7 +37,7 @@ pub(in crate::host) fn list_extensions(
                 enabled,
                 is_bar_widget: true,
                 health: if enabled {
-                    ExtensionHealth::Active
+                    ExtensionHealth::Configured
                 } else {
                     ExtensionHealth::Disabled
                 },

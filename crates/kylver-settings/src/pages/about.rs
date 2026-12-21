@@ -16,11 +16,11 @@ use crate::controls::{
     page_title_font, panel_border, readable_accent_ink, row_desc_font, row_title_font,
     section_heading,
 };
-use crate::host::{ExtensionHealth, ResetGroup};
+use crate::host::{ExtensionHealth, ReloadAllReport, ReloadStatus, ResetGroup};
 use crate::state::SettingsState;
 
 /// Searchable keywords for global settings search across the About & Diagnostics page.
-pub const SEARCH_KEYWORDS: &str = "about diagnostics version kylver smithay vulkan wgpu rune memfd luau extensions active disabled errors paths theme.toml themes shell.toml keybinds.toml layouts.toml pins.toml hdr.toml workflows layouts decorations shortcut kylverctl reload all reset defaults maintenance";
+pub const SEARCH_KEYWORDS: &str = "about diagnostics version kylver smithay vulkan wgpu rune memfd luau extensions active configured unavailable disabled errors paths theme.toml themes shell.toml input.toml keybinds.toml layouts.toml pins.toml hdr.toml workflows layouts decorations shortcut kylverctl reload all retry reset defaults maintenance";
 
 /// Returns `true` if `needle` (already lowercased) matches any entry on this page.
 #[must_use]
@@ -63,7 +63,7 @@ pub fn build(state: &SettingsState) -> Vec<El> {
         out.push(card);
     }
 
-    if let Some(card) = maintenance_section(look, &matches) {
+    if let Some(card) = maintenance_section(state, look, &matches) {
         out.push(section_heading(look, "MAINTENANCE", first));
         out.push(card);
     }
@@ -140,7 +140,9 @@ fn diagnostics_section(
 ) -> Option<El> {
     let mut rows = Vec::new();
 
-    if matches("extension diagnostics installed luau active disabled errors health") {
+    if matches(
+        "extension diagnostics installed luau active configured unavailable disabled errors health",
+    ) {
         rows.push(Some(extension_health_row(state)));
     }
     if matches(
@@ -151,49 +153,89 @@ fn diagnostics_section(
     group_card(look, rows)
 }
 
+#[derive(Default)]
+struct ExtensionHealthCounts {
+    active: usize,
+    configured: usize,
+    disabled: usize,
+    errors: usize,
+}
+
+impl ExtensionHealthCounts {
+    fn from_extensions(extensions: &[crate::host::ExtensionSettingsDescriptor]) -> Self {
+        let mut counts = Self::default();
+        for ext in extensions {
+            match &ext.health {
+                ExtensionHealth::Active => counts.active += 1,
+                ExtensionHealth::Configured => counts.configured += 1,
+                ExtensionHealth::Disabled => counts.disabled += 1,
+                ExtensionHealth::Error(_) => counts.errors += 1,
+            }
+        }
+        counts
+    }
+}
+
 fn extension_health_row(state: &SettingsState) -> El {
     let look = &state.look;
-    let mut active = 0usize;
-    let mut disabled = 0usize;
-    let mut errors = 0usize;
-    for ext in &state.extensions {
-        match &ext.health {
-            ExtensionHealth::Active => active += 1,
-            ExtensionHealth::Disabled => disabled += 1,
-            ExtensionHealth::Error(_) => errors += 1,
-        }
-    }
-
-    let error_tone = if errors > 0 {
-        BadgeTone::Danger
+    let counts = ExtensionHealthCounts::from_extensions(&state.extensions);
+    let description = if counts.configured > 0 {
+        "Shell IPC is unavailable; showing widgets from bar configuration instead of running extensions."
     } else {
-        BadgeTone::Muted
+        "Live health summary across all discovered bundled and user shell extensions."
     };
-
-    let pills = row()
-        .gap(8.0)
-        .items_center()
-        .child(badge_pill(
-            look,
-            format!("{active} active"),
-            BadgeTone::Accent,
-        ))
-        .child(badge_pill(
-            look,
-            format!("{disabled} disabled"),
-            BadgeTone::Muted,
-        ))
-        .child(badge_pill(look, format!("{errors} errors"), error_tone));
 
     option_row(
         look,
         RowSpec::new(
             "about-extension-health",
             "Installed Luau extensions",
-            "Live health summary across all discovered bundled and user shell extensions.",
+            description,
         ),
-        pills,
+        extension_health_pills(look, &counts),
     )
+}
+
+fn extension_health_pills(look: &KylverLook, counts: &ExtensionHealthCounts) -> El {
+    let error_tone = if counts.errors > 0 {
+        BadgeTone::Danger
+    } else {
+        BadgeTone::Muted
+    };
+    let mut pills = row().gap(8.0).flex_wrap().items_center();
+    if counts.configured > 0 {
+        pills = pills
+            .child(badge_pill(look, "Shell unavailable", BadgeTone::Warning))
+            .child(badge_pill(
+                look,
+                format!("{} configured", counts.configured),
+                BadgeTone::Muted,
+            ));
+        if counts.active > 0 {
+            pills = pills.child(badge_pill(
+                look,
+                format!("{} active", counts.active),
+                BadgeTone::Accent,
+            ));
+        }
+    } else {
+        pills = pills.child(badge_pill(
+            look,
+            format!("{} active", counts.active),
+            BadgeTone::Accent,
+        ));
+    }
+    pills
+        .child(badge_pill(
+            look,
+            format!("{} disabled", counts.disabled),
+            BadgeTone::Muted,
+        ))
+        .child(badge_pill(
+            look,
+            format!("{} errors", counts.errors),
+            error_tone,
+        ))
 }
 
 fn runtime_services_row(state: &SettingsState) -> El {
@@ -216,11 +258,20 @@ fn runtime_services_row(state: &SettingsState) -> El {
         ("Notifications: Standby", BadgeTone::Muted)
     };
 
-    let pills = row()
+    let shell_offline = state
+        .extensions
+        .iter()
+        .any(|ext| matches!(ext.health, ExtensionHealth::Configured));
+
+    let mut pills = row()
         .gap(8.0)
+        .flex_wrap()
         .items_center()
-        .child(badge_pill(look, comp_label, comp_tone))
-        .child(badge_pill(look, notif_label, notif_tone));
+        .child(badge_pill(look, comp_label, comp_tone));
+    if shell_offline {
+        pills = pills.child(badge_pill(look, "Shell: Unavailable", BadgeTone::Warning));
+    }
+    pills = pills.child(badge_pill(look, notif_label, notif_tone));
 
     option_row(
         look,
@@ -398,11 +449,22 @@ fn shortcuts_row(look: &KylverLook) -> El {
     )
 }
 
-fn maintenance_section(look: &KylverLook, matches: &impl Fn(&str) -> bool) -> Option<El> {
+fn maintenance_section(
+    state: &SettingsState,
+    look: &KylverLook,
+    matches: &impl Fn(&str) -> bool,
+) -> Option<El> {
     let mut rows = Vec::new();
 
-    if matches("maintenance reload all theme shell keybinds extensions decorations workflows") {
+    if matches(
+        "maintenance reload all retry theme shell input keybinds extensions decorations workflows unreachable failed",
+    ) {
         rows.push(Some(reload_row(look)));
+        if let Some(report) = &state.last_reload_report
+            && report.has_failures()
+        {
+            rows.push(Some(reload_status_row(look, report)));
+        }
     }
     if matches("maintenance reset defaults factory restore confirm cancel layouts backup") {
         rows.push(Some(reset_row(look)));
@@ -425,10 +487,64 @@ fn reload_row(look: &KylverLook) -> El {
         RowSpec::new(
             "about-reload-all",
             "Reload desktop configuration",
-            "Reload theme.toml, shell.toml, keybinds.toml, decorations, workflows, and Luau extensions.",
+            "Reload compositor, shell, workflows, input.toml, and theme.toml.",
         ),
         reload_btn,
     )
+}
+
+fn reload_status_row(look: &KylverLook, report: &ReloadAllReport) -> El {
+    let c = &look.kit.c;
+    let retry_btn = action_button(
+        look,
+        "about-reload-retry".to_owned(),
+        "Retry",
+        Some(IconName::Refresh),
+        false,
+        false,
+        |s, _| s.reload_all(),
+    );
+    let pills = row()
+        .key("about-reload-subsystem-pills")
+        .gap(6.0)
+        .flex_wrap()
+        .items_center()
+        .children(report.outcomes.iter().map(|outcome| {
+            let (status_label, tone) = match &outcome.status {
+                ReloadStatus::Ok => ("OK", BadgeTone::Success),
+                ReloadStatus::Unreachable(_) => ("Unreachable", BadgeTone::Warning),
+                ReloadStatus::Failed(_) => ("Failed", BadgeTone::Danger),
+            };
+            badge_pill(
+                look,
+                format!("{}: {status_label}", outcome.subsystem.display_name()),
+                tone,
+            )
+        }));
+
+    row()
+        .key("about-reload-report")
+        .w_full()
+        .min_w(0.0)
+        .px(18.0)
+        .py(12.0)
+        .gap(12.0)
+        .items_center()
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .gap(8.0)
+                .child(pills)
+                .child(
+                    text(report.summary_message())
+                        .font(row_desc_font(look))
+                        .color(c.text_muted)
+                        .wrap(),
+                ),
+        )
+        .child(retry_btn)
 }
 
 fn reset_row(look: &KylverLook) -> El {

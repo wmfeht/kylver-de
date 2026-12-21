@@ -402,6 +402,7 @@ fn extension_header(look: &KylverLook, ext: &ExtensionSettingsDescriptor, is_sel
 
     let (health_label, health_tone) = match &ext.health {
         ExtensionHealth::Active => ("Active", BadgeTone::Accent),
+        ExtensionHealth::Configured => ("Configured", BadgeTone::Warning),
         ExtensionHealth::Disabled => ("Disabled", BadgeTone::Muted),
         ExtensionHealth::Error(_) => ("Error", BadgeTone::Danger),
     };

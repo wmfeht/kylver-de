@@ -18,8 +18,8 @@ use std::sync::Mutex;
 use crate::host::{
     ConfigFileKind, ConfigFileStatus, ConfigHealth, DecorationPackSummary, DisplaysSnapshot,
     ExtensionSettingsDescriptor, HdrSettingsSnapshot, InputConfigSnapshot, NetworkSettingsSnapshot,
-    NotificationsRuntimeStatus, PinnedItemSummary, PowerLockSnapshot, ResetSelection,
-    ThemeCatalogEntry,
+    NotificationsRuntimeStatus, PinnedItemSummary, PowerLockSnapshot, ReloadAllReport,
+    ResetSelection, ThemeCatalogEntry,
 };
 
 pub(super) mod audio;
@@ -74,6 +74,7 @@ struct InMemoryInner {
     workflow_reloads: u32,
     decoration_reloads: u32,
     reload_all_calls: u32,
+    reload_all_report_override: Option<ReloadAllReport>,
     network_scans: u32,
     network_connect_calls: Vec<(String, Option<String>, bool)>,
     network_forget_calls: Vec<String>,
@@ -166,6 +167,10 @@ impl InMemorySettingsHost {
     #[must_use]
     pub fn reload_all_calls(&self) -> u32 {
         self.lock().reload_all_calls
+    }
+
+    pub fn set_reload_all_report(&self, report: Option<ReloadAllReport>) {
+        self.lock().reload_all_report_override = report;
     }
 
     /// Returns how many times `network_scan` was called in tests.

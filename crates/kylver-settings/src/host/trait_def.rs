@@ -30,7 +30,8 @@ use crate::host::{
     ConfigFileKind, ConfigHealth, DecorationPackSummary, DisplaysSnapshot,
     ExtensionSettingsDescriptor, HdrSettingsSnapshot, InputConfigSnapshot, KeybindEntry,
     LuauConfigEntry, NetworkSettingsSnapshot, NightLightSettings, NotificationsRuntimeStatus,
-    PinnedItemSummary, PowerLockSnapshot, ResetSelection, SettingsDiagnostics, ThemeCatalogEntry,
+    PinnedItemSummary, PowerLockSnapshot, ReloadAllReport, ResetSelection, SettingsDiagnostics,
+    ThemeCatalogEntry,
 };
 
 // Rust requires a single impl per trait and type. Declare the contract once, grouped by
@@ -309,10 +310,14 @@ settings_host! {
         /// Returns aggregate runtime & filesystem path diagnostics.
         fn diagnostics(&self) -> SettingsDiagnostics;
 
+        /// Reloads compositor, shell, workflows, input, and theme configuration and returns
+        /// per-subsystem outcomes.
+        fn reload_all_report(&self) -> ReloadAllReport;
+
         /// Reloads theme, shell config, extensions, decorations, and workflows across the desktop.
         ///
         /// # Errors
-        /// Returns a human-readable error string if reloading fails.
+        /// Returns a human-readable error string if reloading fails or any service is unreachable.
         fn reload_all(&self) -> Result<(), String>;
 
         /// Resets defaults for `scope` (`Some("appearance" | "bar" | "bar_layout" | "launcher" |
