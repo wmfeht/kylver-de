@@ -43,7 +43,7 @@ fn valid_nmcli_uuid(uuid: &str) -> bool {
         && uuid.bytes().all(allowed_uuid_byte)
 }
 
-fn validate_nmcli_uuid(uuid: &str) -> Result<&str, ServiceError> {
+pub(super) fn validate_nmcli_uuid(uuid: &str) -> Result<&str, ServiceError> {
     let trimmed = uuid.trim();
     if !valid_nmcli_uuid(trimmed) {
         return Err(ServiceError::InvalidArgs(format!(

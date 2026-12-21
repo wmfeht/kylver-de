@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex as AsyncMutex;
-use zbus::zvariant::{ObjectPath, Value};
+use zbus::zvariant::Value;
 use zbus::{Connection, Proxy};
 
 mod refresh;
@@ -17,9 +17,11 @@ mod stats;
 mod vpn;
 mod vpn_actions;
 mod watcher;
+mod wifi_actions;
 pub use stats::{compute_net_rates, read_iface_bytes};
 pub use vpn::reconcile_vpn_connections;
 pub use vpn_actions::resolve_vpn_connection;
+pub use wifi_actions::{is_wifi_connection_type, resolve_saved_wifi_connection};
 
 use crate::ServiceError;
 use crate::io_host::{ProcessRunSpec, process_run};
@@ -190,6 +192,8 @@ pub struct SavedConnectionInfo {
     pub name: String,
     /// NetworkManager connection type (`connection.type`, e.g. `"vpn"`, `"wireguard"`, `"802-11-wireless"`).
     pub conn_type: String,
+    /// Decoded Wi-Fi SSID (`802-11-wireless.ssid`), if present.
+    pub ssid: Option<String>,
 }
 
 /// Raw active connection metadata extracted from `NetworkManager.Connection.Active` properties.
@@ -359,6 +363,7 @@ type NetworkChangeCallback = Arc<dyn Fn(NetworkSnapshot) + Send + Sync>;
 
 struct NetworkServiceInner {
     snapshot: RwLock<NetworkSnapshot>,
+    saved_connections: RwLock<Vec<SavedConnectionInfo>>,
     connection: AsyncMutex<Option<Connection>>,
     on_change: RwLock<Option<NetworkChangeCallback>>,
     sys_net_root: PathBuf,
@@ -384,6 +389,7 @@ impl NetworkService {
         Self {
             inner: Arc::new(NetworkServiceInner {
                 snapshot: RwLock::new(NetworkSnapshot::default()),
+                saved_connections: RwLock::new(Vec::new()),
                 connection: AsyncMutex::new(None),
                 on_change: RwLock::new(None),
                 sys_net_root,
@@ -521,8 +527,8 @@ impl NetworkService {
         Ok(())
     }
 
-    /// Connects to a Wi-Fi network natively over NetworkManager D-Bus (`AddAndActivateConnection`)
-    /// so passphrases are never placed in process command-line arguments.
+    /// Connects to a Wi-Fi network over NetworkManager D-Bus, activating an existing saved
+    /// profile by UUID when one matches instead of creating a duplicate.
     ///
     /// # Errors
     /// Returns [`ServiceError`] if `ssid` is empty, no Wi-Fi device is available, or D-Bus fails.
@@ -531,55 +537,7 @@ impl NetworkService {
         ssid: &str,
         password: Option<&str>,
     ) -> Result<(), ServiceError> {
-        let trimmed = ssid.trim();
-        if trimmed.is_empty() {
-            return Err(ServiceError::InvalidArgs(
-                "Wi-Fi SSID must not be empty".to_owned(),
-            ));
-        }
-        let wifi_path = self
-            .snapshot()
-            .devices
-            .into_iter()
-            .find(|d| d.kind == NetworkKind::Wifi)
-            .map(|d| d.object_path)
-            .ok_or_else(|| ServiceError::Dbus("no Wi-Fi device available".to_owned()))?;
-
-        let conn = self.connection().await?;
-        let nm = Proxy::new(&conn, NM_BUS_NAME, NM_OBJECT_PATH, NM_INTERFACE)
-            .await
-            .map_err(|e| ServiceError::Dbus(e.to_string()))?;
-
-        let mut settings: HashMap<&str, HashMap<&str, Value<'_>>> = HashMap::new();
-        let mut conn_section: HashMap<&str, Value<'_>> = HashMap::new();
-        conn_section.insert("type", Value::from("802-11-wireless"));
-        conn_section.insert("id", Value::from(trimmed));
-        settings.insert("connection", conn_section);
-
-        let mut wifi_section: HashMap<&str, Value<'_>> = HashMap::new();
-        wifi_section.insert("ssid", Value::from(trimmed.as_bytes().to_vec()));
-        wifi_section.insert("mode", Value::from("infrastructure"));
-        settings.insert("802-11-wireless", wifi_section);
-
-        if let Some(psk) = password.filter(|s| !s.is_empty()) {
-            let mut sec_section: HashMap<&str, Value<'_>> = HashMap::new();
-            sec_section.insert("key-mgmt", Value::from("wpa-psk"));
-            sec_section.insert("psk", Value::from(psk));
-            settings.insert("802-11-wireless-security", sec_section);
-        }
-
-        let dev_obj = ObjectPath::try_from(wifi_path.as_str())
-            .map_err(|e| ServiceError::InvalidArgs(format!("invalid device path: {e}")))?;
-        let specific_obj = ObjectPath::try_from("/")
-            .map_err(|e| ServiceError::InvalidArgs(format!("invalid root path: {e}")))?;
-
-        nm.call_method(
-            "AddAndActivateConnection",
-            &(settings, dev_obj, specific_obj),
-        )
-        .await
-        .map_err(|e| ServiceError::Dbus(format!("AddAndActivateConnection failed: {e}")))?;
-        Ok(())
+        self.wifi_connect_profile(ssid, None, password).await
     }
 
     /// Forgets a saved Wi-Fi connection profile via standard `nmcli connection delete <ssid>`.
