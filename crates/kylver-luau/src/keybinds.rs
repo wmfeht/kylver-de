@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use tracing::warn;
 
 use crate::error::LuauError;
+use crate::universal_copy_paste::UniversalCopyPastePolicy;
 
 /// Default window resize step in logical pixels when not overridden in `keybinds.toml`.
 pub const DEFAULT_RESIZE_STEP_PX: i32 = 64;
@@ -241,7 +242,7 @@ pub const BUILTIN_KEYBINDS: &[KeybindSpec] = &[
         label: "Toggle Floating",
         description: "Toggle floating mode for the focused window.",
         default_chord: "Mod+T",
-        default_aliases: &["Mod+V"],
+        default_aliases: &[],
         allow_when_locked: false,
         repeatable: false,
     },
@@ -745,6 +746,8 @@ pub struct KeybindOverrides {
     /// Lock-screen hardware keybind allowlist policy (`[lockscreen]`).
     #[serde(default, skip_serializing_if = "LockscreenKeybindPolicy::is_default")]
     pub lockscreen: LockscreenKeybindPolicy,
+    #[serde(default, skip_serializing_if = "UniversalCopyPastePolicy::is_default")]
+    pub universal_copy_paste: UniversalCopyPastePolicy,
     /// Map of canonical action ID (e.g. `"launcher_toggle"`) to overridden chord string
     /// (e.g. `"Mod+D"`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -843,6 +846,7 @@ impl KeybindOverrides {
         self.resize_step_px = self
             .resize_step_px
             .map(|px| px.clamp(MIN_RESIZE_STEP_PX, MAX_RESIZE_STEP_PX));
+        self.universal_copy_paste = self.universal_copy_paste.normalized();
         let mut cleaned = BTreeMap::new();
         for (raw_id, raw_chord) in self.bindings {
             let id = raw_id.trim();
@@ -859,7 +863,10 @@ impl KeybindOverrides {
     /// present.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.resize_step_px.is_none() && self.lockscreen.is_default() && self.bindings.is_empty()
+        self.resize_step_px.is_none()
+            && self.lockscreen.is_default()
+            && self.universal_copy_paste.is_default()
+            && self.bindings.is_empty()
     }
 
     #[must_use]
@@ -1212,9 +1219,14 @@ mod tests {
     fn lockscreen_policy_defaults_and_toml_round_trip() {
         let default_overrides = KeybindOverrides::default();
         assert!(default_overrides.is_empty());
-        assert!(default_overrides.lockscreen.allow_audio_keys);
-        assert!(default_overrides.lockscreen.allow_media_keys);
-        assert!(default_overrides.lockscreen.allow_brightness_keys);
+        assert_eq!(
+            (
+                default_overrides.lockscreen.allow_audio_keys,
+                default_overrides.lockscreen.allow_media_keys,
+                default_overrides.lockscreen.allow_brightness_keys,
+            ),
+            (true, true, true)
+        );
 
         let parsed = KeybindOverrides::from_toml_str(
             r#"
@@ -1224,9 +1236,45 @@ allow_media_keys = false
         )
         .expect("parse partial [lockscreen] table");
         assert!(!parsed.is_empty());
-        assert!(parsed.lockscreen.allow_audio_keys);
-        assert!(!parsed.lockscreen.allow_media_keys);
-        assert!(parsed.lockscreen.allow_brightness_keys);
+        assert_eq!(
+            (
+                parsed.lockscreen.allow_audio_keys,
+                parsed.lockscreen.allow_media_keys,
+                parsed.lockscreen.allow_brightness_keys,
+            ),
+            (true, false, true)
+        );
+
+        let serialized = parsed.to_toml_string_pretty().expect("serialize");
+        let reparsed = KeybindOverrides::from_toml_str(&serialized).expect("reparse");
+        assert_eq!(reparsed, parsed);
+    }
+
+    #[test]
+    fn universal_copy_paste_defaults_and_toml_round_trip() {
+        let default_overrides = KeybindOverrides::default();
+        assert!(default_overrides.universal_copy_paste.is_default());
+        assert!(!default_overrides.universal_copy_paste.enabled);
+
+        let parsed = KeybindOverrides::from_toml_str(
+            r#"
+[universal_copy_paste]
+enabled = true
+terminals = [{ mode = "exact", value = "my-term" }]
+exclusions = [{ mode = "glob", value = "vm-*" }]
+"#,
+        )
+        .expect("parse [universal_copy_paste]");
+        let policy = &parsed.universal_copy_paste;
+        assert_eq!(
+            (
+                parsed.is_empty(),
+                policy.enabled,
+                policy.terminals.len(),
+                policy.exclusions.len()
+            ),
+            (false, true, 1, 1)
+        );
 
         let serialized = parsed.to_toml_string_pretty().expect("serialize");
         let reparsed = KeybindOverrides::from_toml_str(&serialized).expect("reparse");
@@ -1238,6 +1286,7 @@ allow_media_keys = false
         let mut overrides = KeybindOverrides {
             resize_step_px: Some(500),
             lockscreen: LockscreenKeybindPolicy::default(),
+            universal_copy_paste: UniversalCopyPastePolicy::default(),
             bindings: BTreeMap::from([
                 ("  launcher_toggle ".to_owned(), " Mod+D ".to_owned()),
                 ("window_close".to_owned(), "Mod+Q".to_owned()),
@@ -1289,6 +1338,7 @@ allow_media_keys = false
         let overrides = KeybindOverrides {
             resize_step_px: None,
             lockscreen: LockscreenKeybindPolicy::default(),
+            universal_copy_paste: UniversalCopyPastePolicy::default(),
             bindings: BTreeMap::from([("launcher_toggle".to_owned(), "mod+enter".to_owned())]),
         };
         let conflicts = detect_conflicts(BUILTIN_KEYBINDS, &overrides);

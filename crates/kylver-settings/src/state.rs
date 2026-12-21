@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use kylver_kit::{KylverLook, ScrollBar};
-use kylver_luau::LockscreenKeybindPolicy;
+use kylver_luau::{LockscreenKeybindPolicy, UniversalCopyPastePolicy};
 use kylver_protocol::ipc::{OutputSummary, SyncPreviewReport, WindowRuleSummary};
 use kylver_protocol::shm_ring::PanelGlassSpec;
 use kylver_services::{
@@ -114,6 +114,7 @@ pub struct SettingsState {
     pub resize_step_px: i32,
     /// Cached lock-screen hardware keybind allowlist policy (`[lockscreen]` in `keybinds.toml`).
     pub lockscreen_keybind_policy: LockscreenKeybindPolicy,
+    pub universal_copy_paste_policy: UniversalCopyPastePolicy,
     /// Cached shell extension descriptors.
     pub extensions: Vec<ExtensionSettingsDescriptor>,
     /// Cached programmatic `.luau` config entries.
@@ -346,9 +347,10 @@ impl SettingsState {
             shell_config,
             pinned_items: host.pinned_items(),
             decorations: host.list_decorations(),
-            keybinds: host.keybinds(),
-            resize_step_px: host.resize_step_px(),
-            lockscreen_keybind_policy: host.lockscreen_keybind_policy(),
+            keybinds: Vec::new(),
+            resize_step_px: kylver_luau::DEFAULT_RESIZE_STEP_PX,
+            lockscreen_keybind_policy: LockscreenKeybindPolicy::default(),
+            universal_copy_paste_policy: UniversalCopyPastePolicy::default(),
             extensions: host.list_extensions(),
             luau_configs: host.luau_configs(),
             diagnostics: host.diagnostics(),
@@ -437,7 +439,15 @@ impl SettingsState {
         state
     }
 
+    fn refresh_keybinds(&mut self) {
+        self.keybinds = self.host.keybinds();
+        self.resize_step_px = self.host.resize_step_px();
+        self.lockscreen_keybind_policy = self.host.lockscreen_keybind_policy();
+        self.universal_copy_paste_policy = self.host.universal_copy_paste_policy();
+    }
+
     fn finalize_init(&mut self, target: &PageTarget) {
+        self.refresh_keybinds();
         self.selected_display_connector = default_selected_display(&self.displays.outputs);
         self.display_draft_outputs
             .clone_from(&self.displays.outputs);
@@ -608,9 +618,7 @@ impl SettingsState {
         self.shell_config = self.host.shell_config();
         self.pinned_items = self.host.pinned_items();
         self.decorations = self.host.list_decorations();
-        self.keybinds = self.host.keybinds();
-        self.resize_step_px = self.host.resize_step_px();
-        self.lockscreen_keybind_policy = self.host.lockscreen_keybind_policy();
+        self.refresh_keybinds();
         self.extensions = self.host.list_extensions();
         self.luau_configs = self.host.luau_configs();
         self.diagnostics = self.host.diagnostics();

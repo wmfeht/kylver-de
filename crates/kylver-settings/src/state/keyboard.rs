@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 
 use kylver_luau::{
-    LockscreenKeybindPolicy, MAX_RESIZE_STEP_PX, MIN_RESIZE_STEP_PX, format_key_chord,
-    validate_chord,
+    LockscreenKeybindPolicy, MAX_RESIZE_STEP_PX, MIN_RESIZE_STEP_PX, UniversalCopyPastePolicy,
+    format_key_chord, validate_chord,
 };
 use rune::{Key, KeyEvent, Tx};
 
@@ -223,6 +223,20 @@ impl SettingsState {
             allow_media_keys: allowed,
             allow_brightness_keys: allowed,
         });
+    }
+
+    pub fn set_universal_copy_paste_policy(&mut self, policy: UniversalCopyPastePolicy) {
+        if !self.guard_config_write(ConfigFileKind::Keybinds) {
+            return;
+        }
+        self.record_host_result(self.host.set_universal_copy_paste_policy(policy), None);
+        self.refresh_from_host();
+    }
+
+    pub fn set_universal_copy_paste_enabled(&mut self, enabled: bool) {
+        let mut policy = self.universal_copy_paste_policy.clone();
+        policy.enabled = enabled;
+        self.set_universal_copy_paste_policy(policy);
     }
 
     /// Resets all keybinds and resize step back to built-in defaults.

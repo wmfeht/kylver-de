@@ -49,7 +49,7 @@ fn map_pair(
     // Float window B so it overlaps tiled window A at a higher z-index.
     harness
         .handle
-        .send_key_chord(KeyChord::parse("Mod+V").expect("parse Mod+V"))
+        .send_key_chord(KeyChord::parse("Mod+T").expect("parse Mod+T"))
         .expect("float window B");
     (win_a, win_b)
 }
@@ -517,7 +517,7 @@ fn lock_over_floating(
     // Float B so it overlaps tiled A, then focus A and lock the pointer on A.
     harness
         .handle
-        .send_key_chord(KeyChord::parse("Mod+V").expect("parse Mod+V"))
+        .send_key_chord(KeyChord::parse("Mod+T").expect("parse Mod+T"))
         .expect("float B");
     let poses = a.wait_for_poses(&harness.handle, |ps| {
         ps.len() == 2
