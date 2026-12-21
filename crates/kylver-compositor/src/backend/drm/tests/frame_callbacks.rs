@@ -178,19 +178,19 @@ fn drm_frame_callbacks_pace_captured_inactive_toplevel_on_owning_output() {
 #[derive(Default)]
 struct LockFrameCbClient {
     compositor: Option<wayland_client::protocol::wl_compositor::WlCompositor>,
-    output: Option<wayland_client::protocol::wl_output::WlOutput>,
+    outputs: Vec<wayland_client::protocol::wl_output::WlOutput>,
     lock_mgr: Option<
         smithay::reexports::wayland_protocols::ext::session_lock::v1::client::ext_session_lock_manager_v1::ExtSessionLockManagerV1,
     >,
     lock: Option<
         smithay::reexports::wayland_protocols::ext::session_lock::v1::client::ext_session_lock_v1::ExtSessionLockV1,
     >,
-    lock_surface: Option<
+    lock_surfaces: Vec<
         smithay::reexports::wayland_protocols::ext::session_lock::v1::client::ext_session_lock_surface_v1::ExtSessionLockSurfaceV1,
     >,
     locked: bool,
-    configured_serial: Option<u32>,
-    frame_done_count: usize,
+    configured_serials: [Option<u32>; 2],
+    frame_done_counts: [usize; 2],
 }
 
 impl wayland_client::Dispatch<wayland_client::protocol::wl_registry::WlRegistry, ()>
@@ -214,8 +214,8 @@ impl wayland_client::Dispatch<wayland_client::protocol::wl_registry::WlRegistry,
         };
         match interface.as_str() {
             "wl_compositor" => state.compositor = Some(reg.bind(name, version.min(6), qh, ())),
-            "wl_output" if state.output.is_none() => {
-                state.output = Some(reg.bind(name, version.min(4), qh, ()));
+            "wl_output" => {
+                state.outputs.push(reg.bind(name, version.min(4), qh, ()));
             }
             "ext_session_lock_manager_v1" => {
                 state.lock_mgr = Some(reg.bind(name, version.min(1), qh, ()));
@@ -251,31 +251,31 @@ impl
 impl
     wayland_client::Dispatch<
         smithay::reexports::wayland_protocols::ext::session_lock::v1::client::ext_session_lock_surface_v1::ExtSessionLockSurfaceV1,
-        (),
+        usize,
     > for LockFrameCbClient
 {
     fn event(
         state: &mut Self,
         _: &smithay::reexports::wayland_protocols::ext::session_lock::v1::client::ext_session_lock_surface_v1::ExtSessionLockSurfaceV1,
         event: smithay::reexports::wayland_protocols::ext::session_lock::v1::client::ext_session_lock_surface_v1::Event,
-        (): &(),
+        &idx: &usize,
         _: &wayland_client::Connection,
         _: &wayland_client::QueueHandle<Self>,
     ) {
         if let smithay::reexports::wayland_protocols::ext::session_lock::v1::client::ext_session_lock_surface_v1::Event::Configure { serial, .. } = event {
-            state.configured_serial = Some(serial);
+            state.configured_serials[idx] = Some(serial);
         }
     }
 }
 
-impl wayland_client::Dispatch<wayland_client::protocol::wl_callback::WlCallback, ()>
+impl wayland_client::Dispatch<wayland_client::protocol::wl_callback::WlCallback, usize>
     for LockFrameCbClient
 {
     fn event(
         state: &mut Self,
         _: &wayland_client::protocol::wl_callback::WlCallback,
         event: wayland_client::protocol::wl_callback::Event,
-        (): &(),
+        &idx: &usize,
         _: &wayland_client::Connection,
         _: &wayland_client::QueueHandle<Self>,
     ) {
@@ -283,7 +283,7 @@ impl wayland_client::Dispatch<wayland_client::protocol::wl_callback::WlCallback,
             event,
             wayland_client::protocol::wl_callback::Event::Done { .. }
         ) {
-            state.frame_done_count += 1;
+            state.frame_done_counts[idx] += 1;
         }
     }
 }
@@ -321,7 +321,7 @@ fn drm_frame_callbacks_pace_lock_surface_and_skip_desktop_windows_when_locked() 
 
     use crate::state::ClientState;
 
-    let (mut display, mut state, out1, _out2) = create_two_output_capture_state();
+    let (mut display, mut state, out1, out2) = create_two_output_capture_state();
     let mut app = ConnectedTestClient::connect(&mut display, &mut state);
     let (_file, _pool, buf) = app.create_shm_buffer(c"kylver-drm-lock-cb");
     let (app_surf, _x, _t) = app.create_mapped_toplevel(&buf, "desktop-app");
@@ -344,25 +344,30 @@ fn drm_frame_callbacks_pace_lock_surface_and_skip_desktop_windows_when_locked() 
         &mut lock_q,
         &mut lock_client,
     );
+    assert_eq!(lock_client.outputs.len(), 2);
 
     let lock = lock_client
         .lock_mgr
         .as_ref()
         .expect("lock manager")
         .lock(&lock_qh, ());
-    let lock_wl = lock_client
-        .compositor
-        .as_ref()
-        .expect("compositor")
-        .create_surface(&lock_qh, ());
-    let lock_surf = lock.get_lock_surface(
-        &lock_wl,
-        lock_client.output.as_ref().expect("wl_output"),
-        &lock_qh,
-        (),
-    );
+    let lock_wls = [
+        lock_client
+            .compositor
+            .as_ref()
+            .expect("compositor")
+            .create_surface(&lock_qh, ()),
+        lock_client
+            .compositor
+            .as_ref()
+            .expect("compositor")
+            .create_surface(&lock_qh, ()),
+    ];
+    for (idx, wl) in lock_wls.iter().enumerate() {
+        let surf = lock.get_lock_surface(wl, &lock_client.outputs[idx], &lock_qh, idx);
+        lock_client.lock_surfaces.push(surf);
+    }
     lock_client.lock = Some(lock);
-    lock_client.lock_surface = Some(lock_surf);
     pump_lock_cb_client(
         &mut display,
         &mut state,
@@ -371,16 +376,12 @@ fn drm_frame_callbacks_pace_lock_surface_and_skip_desktop_windows_when_locked() 
         &mut lock_client,
     );
 
-    let serial = lock_client
-        .configured_serial
-        .expect("lock surface configure serial");
-    lock_client
-        .lock_surface
-        .as_ref()
-        .expect("lock surface")
-        .ack_configure(serial);
-    lock_wl.frame(&lock_qh, ());
-    lock_wl.commit();
+    for (idx, wl) in lock_wls.iter().enumerate() {
+        let serial = lock_client.configured_serials[idx].expect("lock surface configure serial");
+        lock_client.lock_surfaces[idx].ack_configure(serial);
+        wl.frame(&lock_qh, idx);
+        wl.commit();
+    }
     pump_lock_cb_client(
         &mut display,
         &mut state,
@@ -403,6 +404,7 @@ fn drm_frame_callbacks_pace_lock_surface_and_skip_desktop_windows_when_locked() 
 
     request_frame_and_pump((&app_surf, 0), &mut app, &mut display, &mut state);
     assert!(has_visible_pending_frame_callbacks_for_output(&state, out1));
+    assert!(has_visible_pending_frame_callbacks_for_output(&state, out2));
     send_visible_frame_callbacks_for_output(&state, out1, None);
     app.pump(&mut display, &mut state);
     pump_lock_cb_client(
@@ -412,14 +414,34 @@ fn drm_frame_callbacks_pace_lock_surface_and_skip_desktop_windows_when_locked() 
         &mut lock_q,
         &mut lock_client,
     );
-    assert_eq!(lock_client.frame_done_count, 1);
     assert_eq!(app.state.frame_done_counts[0], 0);
     assert!(!has_visible_pending_frame_callbacks_for_output(
         &state, out1
     ));
+    assert!(has_visible_pending_frame_callbacks_for_output(&state, out2));
+    let (idx1, idx2) = match lock_client.frame_done_counts {
+        [1, 0] => (0, 1),
+        [0, 1] => (1, 0),
+        other => panic!("expected exactly out1 lock surface signaled, got {other:?}"),
+    };
 
-    lock_wl.frame(&lock_qh, ());
-    lock_wl.commit();
+    send_visible_frame_callbacks_for_output(&state, out2, None);
+    pump_lock_cb_client(
+        &mut display,
+        &mut state,
+        &lock_conn,
+        &mut lock_q,
+        &mut lock_client,
+    );
+    assert_eq!(lock_client.frame_done_counts, [1, 1]);
+    assert!(!has_visible_pending_frame_callbacks_for_output(
+        &state, out2
+    ));
+
+    lock_wls[idx1].frame(&lock_qh, idx1);
+    lock_wls[idx1].commit();
+    lock_wls[idx2].frame(&lock_qh, idx2);
+    lock_wls[idx2].commit();
     pump_lock_cb_client(
         &mut display,
         &mut state,
@@ -428,6 +450,23 @@ fn drm_frame_callbacks_pace_lock_surface_and_skip_desktop_windows_when_locked() 
         &mut lock_client,
     );
     assert!(has_visible_pending_frame_callbacks_for_output(&state, out1));
+    assert!(has_visible_pending_frame_callbacks_for_output(&state, out2));
+
+    send_visible_frame_callbacks_for_output(&state, out2, None);
+    pump_lock_cb_client(
+        &mut display,
+        &mut state,
+        &lock_conn,
+        &mut lock_q,
+        &mut lock_client,
+    );
+    assert_eq!(lock_client.frame_done_counts[idx2], 2);
+    assert_eq!(lock_client.frame_done_counts[idx1], 1);
+    assert!(has_visible_pending_frame_callbacks_for_output(&state, out1));
+    assert!(!has_visible_pending_frame_callbacks_for_output(
+        &state, out2
+    ));
+
     send_visible_frame_callbacks_for_output(&state, out1, None);
     pump_lock_cb_client(
         &mut display,
@@ -436,5 +475,8 @@ fn drm_frame_callbacks_pace_lock_surface_and_skip_desktop_windows_when_locked() 
         &mut lock_q,
         &mut lock_client,
     );
-    assert_eq!(lock_client.frame_done_count, 2);
+    assert_eq!(lock_client.frame_done_counts, [2, 2]);
+    assert!(!has_visible_pending_frame_callbacks_for_output(
+        &state, out1
+    ));
 }

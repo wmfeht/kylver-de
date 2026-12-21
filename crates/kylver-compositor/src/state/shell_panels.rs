@@ -250,7 +250,7 @@ impl KylverState {
         for panel in self.shell.panels_mut() {
             let alive = panel.resource.is_alive();
             let resource = &panel.resource;
-            shell_acked |= ack_headless_commits(
+            let drained = ack_headless_commits(
                 &mut panel.superseded_atlas_commits,
                 &mut panel.pending_commit,
                 &mut panel.last_frame_seq,
@@ -260,6 +260,7 @@ impl KylverState {
                     })
                 },
             );
+            shell_acked |= drained && alive;
         }
         if shell_acked {
             self.shell.mark_atlas_resync_needed();
@@ -269,7 +270,7 @@ impl KylverState {
         for record in self.rune_surfaces.surfaces_mut() {
             let alive = record.resource.is_alive();
             let resource = &record.resource;
-            rune_acked |= ack_headless_commits(
+            let drained = ack_headless_commits(
                 &mut record.superseded_atlas_commits,
                 &mut record.pending_commit,
                 &mut record.last_frame_seq,
@@ -279,6 +280,7 @@ impl KylverState {
                     })
                 },
             );
+            rune_acked |= drained && alive;
         }
         if rune_acked {
             self.rune_surfaces.mark_atlas_resync_needed();
