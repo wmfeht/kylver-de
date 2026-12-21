@@ -231,6 +231,7 @@ impl KylverState {
         {
             info!("detected keybinds.toml change; reloading workflows");
             self.workflow_registry.rescan_and_reload();
+            self.push_shell_state_snapshot();
         }
 
         if self

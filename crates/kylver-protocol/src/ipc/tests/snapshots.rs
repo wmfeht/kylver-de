@@ -59,6 +59,7 @@ fn active_snapshot() -> CompositorSnapshot {
             caps_lock: true,
             num_lock: false,
         },
+        keybinds: Vec::new(),
     }
 }
 

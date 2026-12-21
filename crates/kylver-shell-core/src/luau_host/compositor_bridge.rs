@@ -61,7 +61,7 @@ impl RealHostBridge {
             "kbd_brightness_get" => self.kbd_brightness_get(&snap),
             "kbd_brightness_set" => self.kbd_brightness_set(&snap, &params),
             "kbd_brightness_adjust" => self.kbd_brightness_adjust(&snap, &params),
-            "keybinds" => self.keybinds(),
+            "keybinds" => self.keybinds(&snap),
 
             other => Err(HostError::Unsupported(format!(
                 "service.compositor.{other}"
@@ -102,7 +102,11 @@ impl RealHostBridge {
         Ok(json!({"ok":true,"window_id":win_id}))
     }
 
-    fn keybinds(&self) -> HostResult<Value> {
+    fn keybinds(&self, snap: &kylver_services::ShellSnapshot) -> HostResult<Value> {
+        let live = &snap.compositor.raw().keybinds;
+        if !live.is_empty() {
+            return serialize_json(live);
+        }
         let overrides = if let Some(ref path) = self.keybinds_path {
             KeybindOverrides::load_from_path(path).unwrap_or_default()
         } else if self.offline_io_sandbox {

@@ -291,3 +291,56 @@ fn oversized_lists_keep_wheel_and_keyboard_access_within_the_node_budget() {
         assert!(visible(&h, 1));
     }
 }
+
+#[test]
+fn keybindings_modal_reports_bounded_blur_rect_and_dismisses_on_escape() {
+    let rows: Vec<_> = (1..=6)
+        .map(|n| {
+            json!({
+                "id": format!("action_{n}"),
+                "chord": format!("Mod+{n}"),
+                "label": format!("Action {n}"),
+                "description": "Test binding.",
+                "category": "Windows & Layout",
+                "overridden": false,
+            })
+        })
+        .collect();
+    let (mut h, mgr) = open_with_manager(1.0, "keybindings", json!({ "keybindings": rows }));
+    let elems = h.runtime.runtime().elements();
+    let mut blur = None;
+    h.runtime.update_state(|host, _| {
+        blur = host.component.blur_rect(&host.ctx, &elems);
+        false
+    });
+    let blur = blur.expect("keybindings modal must report a bounded blur rect");
+    assert!(blur.width > 0 && blur.height > 0);
+    assert!(
+        blur.width < 1440 && blur.height < 900,
+        "blur rect {blur:?} must not cover the full 1440x900 output"
+    );
+
+    navigate(&mut h, Key::Escape);
+    let state = mgr
+        .lock()
+        .expect("extension manager")
+        .on_ipc("kylver.menu-dialog", "state", Vec::new())
+        .expect("menu-dialog ipc state");
+    assert_eq!(state["opened"], json!(false));
+
+    h.runtime.update_state(|host, _| {
+        let _ = host
+            .component
+            .on_command("close", &[], &host.dispatcher)
+            .expect("close modal");
+        host.component.on_hide();
+        false
+    });
+    let closed_elems = h.runtime.runtime().elements();
+    let mut closed_blur = None;
+    h.runtime.update_state(|host, _| {
+        closed_blur = host.component.blur_rect(&host.ctx, &closed_elems);
+        false
+    });
+    assert!(closed_blur.is_none());
+}

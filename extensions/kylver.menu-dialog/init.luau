@@ -39,6 +39,7 @@ export type KeybindingRow = {
 	label: string,
 	description: string,
 	category: string,
+	layout: string,
 	overridden: boolean,
 	search_text: string,
 }
@@ -103,6 +104,7 @@ local CATEGORY_ORDER: { [string]: number } = {
 	["Workspaces & Session"] = 3,
 	["Hardware & Media"] = 4,
 	["System & Overlays"] = 5,
+	["Custom Workflows"] = 6,
 }
 
 local CATEGORY_ALIASES: { [string]: string } = {
@@ -689,6 +691,106 @@ local function category_rank(cat: string): number
 	return CATEGORY_ORDER[cat] or 99
 end
 
+local function key_search_aliases(keys_lower: string): string
+	local parts: { string } = {}
+	if string.find(keys_lower, "mod+", 1, true) ~= nil then
+		table.insert(parts, "super")
+	end
+	if string.find(keys_lower, "slash", 1, true) ~= nil then
+		table.insert(parts, "/")
+	end
+	if string.find(keys_lower, "return", 1, true) ~= nil then
+		table.insert(parts, "enter")
+	end
+	if string.find(keys_lower, "escape", 1, true) ~= nil then
+		table.insert(parts, "esc")
+	end
+	if string.find(keys_lower, "prior", 1, true) ~= nil or string.find(keys_lower, "page_up", 1, true) ~= nil then
+		table.insert(parts, "pageup pgup")
+	end
+	if string.find(keys_lower, "next", 1, true) ~= nil or string.find(keys_lower, "page_down", 1, true) ~= nil then
+		table.insert(parts, "pagedown pgdn")
+	end
+	if string.find(keys_lower, "comma", 1, true) ~= nil then
+		table.insert(parts, ",")
+	end
+	if string.find(keys_lower, "period", 1, true) ~= nil then
+		table.insert(parts, ".")
+	end
+	if string.find(keys_lower, "minus", 1, true) ~= nil then
+		table.insert(parts, "-")
+	end
+	if string.find(keys_lower, "equal", 1, true) ~= nil then
+		table.insert(parts, "=")
+	end
+	if string.find(keys_lower, "grave", 1, true) ~= nil then
+		table.insert(parts, "`")
+	end
+	if string.find(keys_lower, "bracketleft", 1, true) ~= nil then
+		table.insert(parts, "[")
+	end
+	if string.find(keys_lower, "bracketright", 1, true) ~= nil then
+		table.insert(parts, "]")
+	end
+	return table.concat(parts, " ")
+end
+
+local function build_kb_search_text(
+	keys: string,
+	id: string,
+	label: string,
+	desc: string,
+	category: string,
+	layout: string
+): string
+	local keys_lower = string.lower(keys)
+	local aliases = key_search_aliases(keys_lower)
+	return string.lower(keys .. " " .. aliases .. " " .. id .. " " .. label .. " " .. desc .. " " .. category .. " " .. layout)
+end
+
+local function exact_token_score(haystack_lower: string, query_lower: string): number?
+	if query_lower == "" then
+		return 0
+	end
+	local total = 0
+	for token in string.gmatch(query_lower, "%S+") do
+		local pos = string.find(haystack_lower, token, 1, true)
+		if pos == nil then
+			return nil
+		end
+		total += if pos == 1 then 0 else 1
+	end
+	return total
+end
+
+local function query_match_score(haystack_lower: string, query_lower: string): number?
+	if query_lower == "" then
+		return 0
+	end
+	local total = 0
+	local count = 0
+	for token in string.gmatch(query_lower, "%S+") do
+		local score = fuzzy_score(haystack_lower, token)
+		if score == nil then
+			return nil
+		end
+		total += score
+		count += 1
+	end
+	if count == 0 then
+		return 0
+	end
+	return total
+end
+
+local function format_layout_badge(layout: string): string
+	local dot = string.find(layout, ".", 1, true)
+	if dot ~= nil then
+		return string.sub(layout, dot + 1)
+	end
+	return layout
+end
+
 local function parse_keybinding_line(line: string, index: number): KeybindingRow?
 	local cleaned = trim(line)
 	if cleaned == "" then
@@ -710,8 +812,9 @@ local function parse_keybinding_line(line: string, index: number): KeybindingRow
 			label = label,
 			description = "",
 			category = category,
+			layout = "",
 			overridden = false,
-			search_text = string.lower(keys .. " " .. label .. " " .. category),
+			search_text = build_kb_search_text(keys, "", label, "", category, ""),
 		}
 	end
 
@@ -727,8 +830,9 @@ local function parse_keybinding_line(line: string, index: number): KeybindingRow
 			label = label,
 			description = "",
 			category = category,
+			layout = "",
 			overridden = false,
-			search_text = string.lower(keys .. " " .. label .. " " .. category),
+			search_text = build_kb_search_text(keys, "", label, "", category, ""),
 		}
 	end
 
@@ -739,6 +843,7 @@ local function parse_keybinding_line(line: string, index: number): KeybindingRow
 		label = cleaned,
 		description = "",
 		category = "System & Overlays",
+		layout = "",
 		overridden = false,
 		search_text = string.lower(cleaned),
 	}
@@ -768,6 +873,7 @@ local function parse_structured_keybindings(items: { string | JsonObject }?): { 
 			end
 			local raw_cat = if type(item.category) == "string" then item.category else ""
 			local category = normalize_kb_category(raw_cat, string.lower(label .. " " .. desc))
+			local layout = if type(item.layout) == "string" then trim(item.layout) else ""
 			local overridden = item.overridden == true
 			if keys ~= "" or label ~= "" then
 				table.insert(out, {
@@ -777,8 +883,9 @@ local function parse_structured_keybindings(items: { string | JsonObject }?): { 
 					label = label,
 					description = desc,
 					category = category,
+					layout = layout,
 					overridden = overridden,
-					search_text = string.lower(keys .. " " .. label .. " " .. desc .. " " .. category),
+					search_text = build_kb_search_text(keys, id, label, desc, category, layout),
 				})
 			end
 		elseif type(item) == "string" then
@@ -973,13 +1080,20 @@ local function rebuild_filtered(state: DialogState)
 			state.selected_index = 1
 		end
 	elseif state.mode == "keybindings" then
-		local ranked_kb: { RankedKeybinding } = {}
+		local exact_kb: { RankedKeybinding } = {}
+		local fuzzy_kb: { RankedKeybinding } = {}
 		for _, row in ipairs(state.keybindings) do
-			local score = fuzzy_score(row.search_text, q)
-			if score ~= nil then
-				table.insert(ranked_kb, { row = row, score = score })
+			local exact = exact_token_score(row.search_text, q)
+			if exact ~= nil then
+				table.insert(exact_kb, { row = row, score = exact })
+			elseif #exact_kb == 0 then
+				local fuzzy = query_match_score(row.search_text, q)
+				if fuzzy ~= nil then
+					table.insert(fuzzy_kb, { row = row, score = fuzzy })
+				end
 			end
 		end
+		local ranked_kb = if #exact_kb > 0 then exact_kb else fuzzy_kb
 		if q ~= "" then
 			table.sort(ranked_kb, function(a: RankedKeybinding, b: RankedKeybinding)
 				if a.score ~= b.score then
@@ -1170,7 +1284,7 @@ local function reveal_selection(state: DialogState)
 	end
 end
 
-local function move_selection(state: DialogState, delta: number)
+local function move_selection(state: DialogState, delta: number, clamp: boolean?)
 	local count = current_list_count(state)
 	if count == 0 then
 		state.selected_index = 0
@@ -1180,8 +1294,11 @@ local function move_selection(state: DialogState, delta: number)
 	if prev < 1 or prev > count then
 		prev = 1
 	end
-	local next_idx = ((prev - 1 + delta) % count) + 1
-	state.selected_index = next_idx
+	if clamp then
+		state.selected_index = math.clamp(prev + delta, 1, count)
+	else
+		state.selected_index = ((prev - 1 + delta) % count) + 1
+	end
 end
 
 local function infer_mode(tbl: { [string]: any }): string
@@ -1484,10 +1601,10 @@ local function handle_key(state: DialogState, ev: any): boolean
 		move_selection(state, 1)
 		return true
 	elseif key == "PageUp" then
-		move_selection(state, -page)
+		move_selection(state, -page, state.mode == "keybindings")
 		return true
 	elseif key == "PageDown" then
-		move_selection(state, page)
+		move_selection(state, page, state.mode == "keybindings")
 		return true
 	elseif key == "Home" then
 		local count = current_list_count(state)
@@ -1943,7 +2060,7 @@ local function render_keybindings_mode(state: DialogState, radius: number): View
 			color = if has_query then "accent" else "text.muted",
 			font_size = 13,
 		}),
-		ui.text(if has_query then state.query else "Search keybindings, actions, or categories...", {
+		ui.text(if has_query then state.query else "Search keys, actions, or descriptions...", {
 			key = "menu-kb-search-text",
 			flex = 1,
 			color = if has_query then "text.strong" else "text.muted",
@@ -2035,6 +2152,18 @@ local function render_keybindings_mode(state: DialogState, radius: number): View
 				}, text_col_children),
 			}
 
+			if kb.layout ~= "" then
+				table.insert(
+					row_children,
+					ui.text(format_layout_badge(kb.layout), {
+						key = "menu-kb-layout:" .. tostring(idx),
+						color = "text.muted",
+						font_size = 10,
+						font_weight = "semibold",
+					})
+				)
+			end
+
 			if kb.overridden then
 				table.insert(
 					row_children,
@@ -2092,7 +2221,7 @@ local function render_keybindings_mode(state: DialogState, radius: number): View
 			justify = "space-between",
 			gap = 8,
 		}, {
-			ui.text("Type to filter · ↑/↓ navigate · Esc close", {
+			ui.text("Type to filter · ↑/↓ PgUp/PgDn navigate · Esc close", {
 				key = "menu-kb-hint",
 				color = "text.muted",
 				font_size = 11,

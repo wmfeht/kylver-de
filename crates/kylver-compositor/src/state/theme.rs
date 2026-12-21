@@ -445,6 +445,7 @@ impl KylverState {
         if let Some(watcher) = &self.keybinds_watcher {
             watcher.drain();
         }
+        self.push_shell_state_snapshot();
         info!(
             workflows = ?self.workflow_registry.loaded_ids(),
             overrides = self.workflow_registry.overrides().bindings.len(),

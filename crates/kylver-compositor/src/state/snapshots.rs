@@ -4,8 +4,8 @@
 //! [`KylverState`].
 
 use kylver_protocol::ipc::{
-    CompositorSnapshot, CursorSnapshot, InputSnapshot, OverviewSnapshot, WindowSummary,
-    WorkspaceSnapshot,
+    CompositorSnapshot, CursorSnapshot, InputSnapshot, KeybindSummary, OverviewSnapshot,
+    WindowSummary, WorkspaceSnapshot,
 };
 
 use crate::shell_supervisor::{ShellOwnershipMode, SupervisorStatus};
@@ -89,6 +89,23 @@ impl KylverState {
         outputs
     }
 
+    fn active_keybind_summaries(&self) -> Vec<KeybindSummary> {
+        self.workflow_registry
+            .active_bindings(self.core.active_layout_id())
+            .into_iter()
+            .map(|kb| KeybindSummary {
+                id: kb.id,
+                chord: kb.chord,
+                default_chord: kb.default_chord,
+                label: kb.label,
+                description: kb.description,
+                category: kb.category,
+                overridden: kb.overridden,
+                layout: kb.layout,
+            })
+            .collect()
+    }
+
     /// Builds a structured [`CompositorSnapshot`] reflecting live workspaces, layouts, open
     /// windows, outputs, theme metadata, and mounted `kylver-shell` panels.
     #[must_use]
@@ -126,6 +143,7 @@ impl KylverState {
             input: self.build_input_snapshot(),
             keyboard_locks: self.keyboard_locks,
             wayland_inhibitors: self.wayland_inhibitors(),
+            keybinds: self.active_keybind_summaries(),
         }
     }
 
@@ -147,6 +165,7 @@ impl KylverState {
     pub fn public_compositor_snapshot(&self) -> CompositorSnapshot {
         let mut snapshot = self.compositor_snapshot();
         snapshot.wayland_inhibitors.clear();
+        snapshot.keybinds.clear();
         if self.core.is_locked() {
             snapshot.windows.clear();
             snapshot.focused_window_id = None;

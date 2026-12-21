@@ -21,7 +21,10 @@ use tracing::warn;
 
 use crate::{
     error::LuauError,
-    keybinds::{KeybindOverrides, MAX_RESIZE_STEP_PX, MIN_RESIZE_STEP_PX},
+    keybinds::{
+        KeybindCategory, KeybindOverrides, MAX_RESIZE_STEP_PX, MIN_RESIZE_STEP_PX,
+        builtin_keybind_by_id, format_key_chord,
+    },
     manifest::{Capability, DefaultValue, PluginKind, PluginManifest},
     sandbox::{DEFAULT_LAYOUT_BUDGET, create_sandboxed_vm, run_with_budget},
 };
@@ -33,7 +36,7 @@ mod json_codec;
 mod registry;
 
 use action_parser::parse_returned_actions;
-use api_bindings::{build_kylver_api, build_workflow_ctx};
+use api_bindings::{BindingMeta, PendingBinding, build_kylver_api, build_workflow_ctx};
 use fallback_binds::fallback_keybind;
 use registry::filter_actions;
 pub use registry::{
@@ -64,6 +67,18 @@ pub struct WorkflowContext {
     pub overview_active: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveKeybind {
+    pub id: String,
+    pub chord: String,
+    pub default_chord: String,
+    pub label: String,
+    pub description: String,
+    pub category: String,
+    pub overridden: bool,
+    pub layout: Option<String>,
+}
+
 /// A loaded, sandboxed `.luau` keybind/workflow plugin.
 pub struct LuauWorkflowPlugin {
     manifest: PluginManifest,
@@ -72,6 +87,7 @@ pub struct LuauWorkflowPlugin {
     lua: Lua,
     budget: Duration,
     bindings: BTreeMap<KeyChord, RegistryKey>,
+    binding_meta: BTreeMap<KeyChord, BindingMeta>,
 }
 
 impl LuauWorkflowPlugin {
@@ -135,7 +151,7 @@ impl LuauWorkflowPlugin {
 
         let effective_defaults = merge_workflow_defaults(&manifest.defaults, overrides);
         let lua = create_sandboxed_vm(&manifest.id)?;
-        let pending_bindings: Arc<Mutex<BTreeMap<KeyChord, RegistryKey>>> =
+        let pending_bindings: Arc<Mutex<BTreeMap<KeyChord, PendingBinding>>> =
             Arc::new(Mutex::new(BTreeMap::new()));
 
         let api = build_kylver_api(
@@ -163,10 +179,16 @@ impl LuauWorkflowPlugin {
             Ok(())
         })?;
 
-        let bindings = pending_bindings
+        let raw_bindings = pending_bindings
             .lock()
             .map(|mut guard| std::mem::take(&mut *guard))
             .unwrap_or_default();
+        let mut bindings = BTreeMap::new();
+        let mut binding_meta = BTreeMap::new();
+        for (chord, entry) in raw_bindings {
+            bindings.insert(chord.clone(), entry.key);
+            binding_meta.insert(chord, entry.meta);
+        }
 
         Ok(Self {
             manifest,
@@ -175,6 +197,7 @@ impl LuauWorkflowPlugin {
             lua,
             budget,
             bindings,
+            binding_meta,
         })
     }
 
@@ -194,6 +217,10 @@ impl LuauWorkflowPlugin {
     #[must_use]
     pub fn bound_chords(&self) -> Vec<&KeyChord> {
         self.bindings.keys().collect()
+    }
+
+    fn binding_entries(&self) -> impl Iterator<Item = (&KeyChord, &BindingMeta)> {
+        self.binding_meta.iter()
     }
 
     /// Invokes the handler registered for `chord`, if any, enforcing declared capabilities on
@@ -301,6 +328,78 @@ impl WorkflowRegistry {
     ) -> Option<Vec<Action>> {
         let actions = self.dispatch_key(chord, ctx)?;
         filter_actions(actions, &self.overrides.lockscreen, locked, is_repeat)
+    }
+
+    #[must_use]
+    pub fn active_bindings(&self, active_layout: &str) -> Vec<ActiveKeybind> {
+        let mut resolved: BTreeMap<KeyChord, ActiveKeybind> = BTreeMap::new();
+        for plugin in &self.plugins {
+            let plugin_id = plugin.manifest().id.as_str();
+            for (chord, meta) in plugin.binding_entries() {
+                if let Some(layout) = meta.layout.as_deref()
+                    && layout != active_layout
+                {
+                    continue;
+                }
+                let entry = resolve_active_keybind(plugin_id, chord, meta);
+                resolved.insert(chord.clone(), entry);
+            }
+        }
+        let mut out: Vec<ActiveKeybind> = resolved.into_values().collect();
+        out.sort_by(|a, b| {
+            category_sort_rank(&a.category)
+                .cmp(&category_sort_rank(&b.category))
+                .then_with(|| a.category.cmp(&b.category))
+                .then_with(|| a.id.cmp(&b.id))
+                .then_with(|| a.chord.cmp(&b.chord))
+        });
+        out
+    }
+}
+
+fn category_sort_rank(category: &str) -> usize {
+    KeybindCategory::ALL
+        .iter()
+        .position(|c| c.label() == category)
+        .unwrap_or_else(|| if category == "Custom Workflows" { 6 } else { 5 })
+}
+
+fn resolve_active_keybind(plugin_id: &str, chord: &KeyChord, meta: &BindingMeta) -> ActiveKeybind {
+    let formatted_chord = format_key_chord(chord);
+    let builtin = meta.id.as_deref().and_then(builtin_keybind_by_id);
+    let id = meta.id.clone().unwrap_or_default();
+    let default_chord = builtin.map_or_else(
+        || formatted_chord.clone(),
+        |spec| spec.default_chord.to_owned(),
+    );
+    let overridden = meta.overridden.unwrap_or_else(|| {
+        builtin.is_some_and(|spec| KeyChord::parse(spec.default_chord).ok().as_ref() != Some(chord))
+    });
+    let label = meta
+        .label
+        .clone()
+        .or_else(|| builtin.map(|spec| spec.label.to_owned()))
+        .unwrap_or_else(|| format!("Custom binding ({plugin_id})"));
+    let description = meta
+        .description
+        .clone()
+        .or_else(|| builtin.map(|spec| spec.description.to_owned()))
+        .unwrap_or_default();
+    let category = meta
+        .category
+        .clone()
+        .or_else(|| builtin.map(|spec| spec.category.label().to_owned()))
+        .unwrap_or_else(|| "Custom Workflows".to_owned());
+    let layout = meta.layout.clone();
+    ActiveKeybind {
+        id,
+        chord: formatted_chord,
+        default_chord,
+        label,
+        description,
+        category,
+        overridden,
+        layout,
     }
 }
 

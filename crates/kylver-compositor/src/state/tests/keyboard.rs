@@ -276,6 +276,36 @@ fn nested_fullscreen_toggle_round_trips_and_follows_rebindings() {
 }
 
 #[test]
+fn compositor_snapshot_exposes_live_keybinds_and_redacts_public_snapshot() {
+    let (_display, mut state) = keyboard_state("snapshot-keybinds", Size::new(1280, 720));
+
+    let snap = state.compositor_snapshot();
+    assert!(
+        snap.keybinds
+            .iter()
+            .any(|kb| kb.id == "keybinds_cheatsheet" && kb.chord == "Mod+Slash"),
+        "live snapshot must expose keybinds_cheatsheet"
+    );
+    assert!(
+        state.public_compositor_snapshot().keybinds.is_empty(),
+        "public control snapshot must omit keybind list"
+    );
+
+    let mut overrides = kylver_luau::KeybindOverrides::default();
+    overrides
+        .bindings
+        .insert("keybinds_cheatsheet".into(), "Mod+F1".into());
+    state.workflow_registry.set_overrides(overrides);
+    let updated = state.compositor_snapshot();
+    assert!(
+        updated
+            .keybinds
+            .iter()
+            .any(|kb| { kb.id == "keybinds_cheatsheet" && kb.chord == "Mod+F1" && kb.overridden })
+    );
+}
+
+#[test]
 fn shift_chords_and_fullscreen_alt_policy_preserved() {
     let (_display, mut state) =
         keyboard_state("kylver-shift-fullscreen-keybind-test", Size::new(1280, 720));

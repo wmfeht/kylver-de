@@ -554,6 +554,116 @@ fn menu_dialog_keybindings_mode_uses_native_compositor_api_with_zero_process_spa
     assert!(dialog.bridge.lock_state().process_calls.is_empty());
 }
 
+#[test]
+fn menu_dialog_keybindings_supports_multitoken_action_alias_filter_and_clamped_paging() {
+    let mut dialog = MenuDialog::load(MenuMockBridge::default());
+    let mut rows = vec![
+        json!({
+            "id": "keybinds_cheatsheet",
+            "chord": "Mod+Slash",
+            "label": "Keybindings Cheatsheet",
+            "description": "Open help dialog.",
+            "category": "System & Overlays",
+            "overridden": false
+        }),
+        json!({
+            "id": "window_close",
+            "chord": "Mod+W",
+            "label": "Close Focused Window",
+            "description": "Request the focused window to close.",
+            "category": "Windows & Layout",
+            "overridden": true
+        }),
+        json!({
+            "id": "scroll.center_column",
+            "chord": "Mod+C",
+            "label": "Center Column",
+            "description": "Center focused column in viewport.",
+            "category": "Windows & Layout",
+            "layout": "kylver.scroll",
+            "overridden": false
+        }),
+    ];
+    for i in 1..=20 {
+        rows.push(json!({
+            "id": format!("extra_{i:02}"),
+            "chord": format!("Mod+Ctrl+F{i}"),
+            "label": format!("Extra Action {i:02}"),
+            "description": "Filler binding for paging tests.",
+            "category": "Custom Workflows",
+            "overridden": false
+        }));
+    }
+
+    dialog.open(
+        json!({ "_command": "menu.keybindings", "keybindings": rows }),
+        "open keybindings with fixtures",
+    );
+
+    let initial_texts = dialog.rendered_texts("render initial keybindings");
+    assert!(initial_texts.iter().any(|t| t == "scroll"));
+    assert!(initial_texts.iter().any(|t| t == "Custom"));
+
+    dialog.press("End");
+    assert_eq!(dialog.state("after End")["selected_index"], json!(23));
+    dialog.press("PageDown");
+    assert_eq!(
+        dialog.state("PageDown clamps at end")["selected_index"],
+        json!(23)
+    );
+    dialog.press("Home");
+    assert_eq!(dialog.state("after Home")["selected_index"], json!(1));
+    dialog.press("PageUp");
+    assert_eq!(
+        dialog.state("PageUp clamps at start")["selected_index"],
+        json!(1)
+    );
+
+    for ch in "super /".chars() {
+        let s = ch.to_string();
+        dialog.type_char(&s, &s);
+    }
+    assert_eq!(dialog.state("super / match")["filtered_count"], json!(1));
+    assert_eq!(dialog.state("selection reset")["selected_index"], json!(1));
+    assert!(
+        dialog
+            .rendered_texts("render super /")
+            .iter()
+            .any(|t| t.contains("Keybindings Cheatsheet"))
+    );
+
+    assert!(
+        dialog
+            .mgr
+            .on_modal_key("kylver.menu-dialog", json!({ "key": "u", "ctrl": true }))
+    );
+    for ch in "close mod".chars() {
+        let s = ch.to_string();
+        dialog.type_char(&s, &s);
+    }
+    assert_eq!(dialog.state("close mod match")["filtered_count"], json!(1));
+    assert!(
+        dialog
+            .rendered_texts("render close mod")
+            .iter()
+            .any(|t| t.contains("Close Focused Window"))
+    );
+
+    assert!(
+        dialog
+            .mgr
+            .on_modal_key("kylver.menu-dialog", json!({ "key": "u", "ctrl": true }))
+    );
+    for ch in "window_close".chars() {
+        let s = ch.to_string();
+        dialog.type_char(&s, &s);
+    }
+    assert_eq!(dialog.state("action id match")["filtered_count"], json!(1));
+
+    dialog.press("Escape");
+    assert_eq!(dialog.state("closed by escape")["opened"], json!(false));
+}
+
 impl MenuMockState {
     #[track_caller]
     fn assert_session_action(&self, action: &str, context: &str) {

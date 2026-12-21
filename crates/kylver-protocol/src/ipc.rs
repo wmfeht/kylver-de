@@ -2057,6 +2057,24 @@ pub struct InputSnapshot {
     pub devices: Vec<InputDeviceSummary>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeybindSummary {
+    #[serde(default)]
+    pub id: String,
+    pub chord: String,
+    #[serde(default)]
+    pub default_chord: String,
+    pub label: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub overridden: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<String>,
+}
+
 /// Live compositor state snapshot shared over `kylver_shell_v1.state_snapshot` and
 /// `kylverctl status`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -2146,6 +2164,9 @@ pub struct CompositorSnapshot {
     /// Distinct labels of visible Wayland idle inhibitors, for the trusted shell only.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub wayland_inhibitors: Vec<String>,
+    /// Active compositor keybindings for the trusted shell only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keybinds: Vec<KeybindSummary>,
 }
 
 /// Compact Start Menu application catalog entry pushed from `kylver-shell` to `kylver` over
@@ -2254,6 +2275,7 @@ impl Default for CompositorSnapshot {
             input: InputSnapshot::default(),
             keyboard_locks: KeyboardLockState::default(),
             wayland_inhibitors: Vec::new(),
+            keybinds: Vec::new(),
         }
     }
 }
