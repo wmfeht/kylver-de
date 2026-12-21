@@ -78,7 +78,7 @@ pub(super) struct WindowEmitCtx<'a, 's> {
     pub(super) drop_preview_rect: Option<Rect>,
     pub(super) drop_preview_color: [f32; 4],
     pub(super) grabbed_id: Option<WindowId>,
-    pub(super) wallpaper_blur_view_id: Option<u64>,
+    pub(super) wallpaper_blur_layers: &'s [(u64, f32)],
     pub(super) clear_color: [f32; 4],
 }
 
@@ -488,30 +488,41 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
     ) {
         let clip_rect = (prep.content_radius_px > 0.0)
             .then(|| RoundedClipRect::new(prep.content_rect, prep.content_radius_px));
-        if let Some(view_id) = self.wallpaper_blur_view_id {
-            let [out_w, out_h] = self.viewport.src_logical_size;
-            let inv_w = 1.0 / out_w.max(1.0);
-            let inv_h = 1.0 / out_h.max(1.0);
-            let uv_x = (clipped.x * inv_w).clamp(0.0, 1.0);
-            let uv_y = (clipped.y * inv_h).clamp(0.0, 1.0);
-            let uv_w = (clipped.width * inv_w).clamp(0.0, (1.0 - uv_x).max(0.0));
-            let uv_h = (clipped.height * inv_h).clamp(0.0, (1.0 - uv_y).max(0.0));
-            let mut quad = SceneQuad::new(child_pose_sharing_pivot(&prep.pose, clipped));
+        let needs_clear_base = self
+            .wallpaper_blur_layers
+            .first()
+            .is_none_or(|&(_, alpha)| alpha < 0.999);
+        if needs_clear_base {
+            items.push(SceneItem::SolidRect {
+                pose: child_pose_sharing_pivot(&prep.pose, clipped),
+                corner_radius_px: 0.0,
+                color: self.clear_color,
+                clip_rect,
+                color_uniforms: None,
+            });
+        }
+        if self.wallpaper_blur_layers.is_empty() {
+            return;
+        }
+        let [out_w, out_h] = self.viewport.src_logical_size;
+        let inv_w = 1.0 / out_w.max(1.0);
+        let inv_h = 1.0 / out_h.max(1.0);
+        let uv_x = (clipped.x * inv_w).clamp(0.0, 1.0);
+        let uv_y = (clipped.y * inv_h).clamp(0.0, 1.0);
+        let uv_w = (clipped.width * inv_w).clamp(0.0, (1.0 - uv_x).max(0.0));
+        let uv_h = (clipped.height * inv_h).clamp(0.0, (1.0 - uv_y).max(0.0));
+        for &(view_id, alpha) in self.wallpaper_blur_layers {
+            let mut pose = child_pose_sharing_pivot(&prep.pose, clipped);
+            pose.opacity = (pose.opacity * alpha).clamp(0.0, 1.0);
+            let mut quad = SceneQuad::new(pose);
             quad.uv_rect = Rect::new(uv_x, uv_y, uv_w, uv_h);
             quad.clip_rect = clip_rect;
+            quad.flags.straight_alpha = true;
             items.push(SceneItem::TexturedQuad {
                 texture: SceneTextureKey::ExternalView(view_id),
                 quad,
             });
-            return;
         }
-        items.push(SceneItem::SolidRect {
-            pose: child_pose_sharing_pivot(&prep.pose, clipped),
-            corner_radius_px: 0.0,
-            color: self.clear_color,
-            clip_rect,
-            color_uniforms: None,
-        });
     }
 
     fn push_floating_window_backdrop(
@@ -525,7 +536,8 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
         let axis_aligned_unscaled =
             prep.pose.rotation == 0.0 && (prep.pose.scale - 1.0).abs() <= 1e-3;
         let has_area = prep.content_rect.width > 0.0 && prep.content_rect.height > 0.0;
-        if !axis_aligned_unscaled || !has_area || prep.pose.opacity <= 0.01 {
+        let effective_opacity = item.transparency.combined_opacity(prep.pose.opacity);
+        if !axis_aligned_unscaled || !has_area || effective_opacity <= 0.01 {
             return;
         }
         let geom = &backdrop_ctx.geometry;

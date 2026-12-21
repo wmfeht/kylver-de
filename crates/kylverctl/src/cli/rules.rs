@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: MIT
 
-use clap::{Args, Subcommand, ValueEnum};
+use clap::{ArgAction, Args, Subcommand, ValueEnum};
 use kylver_protocol::ipc::{ControlRequest, RuleCommand};
 use kylver_tokens::{
     hdr::MatchPattern,
     rules::{TransparencyMode, TransparencyRuleSection, WindowRuleMatch},
 };
+
+use crate::cli::input::parse_cli_bool;
 
 #[derive(Debug, Clone, PartialEq, Subcommand)]
 pub enum RulesSubcommand {
@@ -67,7 +69,7 @@ pub struct TransparencySetArgs {
     pub output: Option<String>,
     #[arg(long, value_name = "PRIORITY")]
     pub priority: Option<i32>,
-    #[arg(long, value_name = "ENABLED")]
+    #[arg(long, action = ArgAction::Set, value_parser = parse_cli_bool, value_name = "BOOL")]
     pub enabled: Option<bool>,
     #[arg(long, value_enum)]
     pub mode: Option<TransparencyModeArg>,
@@ -75,10 +77,10 @@ pub struct TransparencySetArgs {
     pub opacity: Option<f32>,
     #[arg(long, value_name = "MULT")]
     pub unfocused_multiplier: Option<f32>,
-    #[arg(long, value_name = "BOOL")]
+    #[arg(long, action = ArgAction::Set, value_parser = parse_cli_bool, value_name = "BOOL")]
     pub blur: Option<bool>,
-    #[arg(long, default_value_t = true, value_name = "BOOL")]
-    pub fullscreen_exempt: bool,
+    #[arg(long, action = ArgAction::Set, value_parser = parse_cli_bool, value_name = "BOOL")]
+    pub fullscreen_exempt: Option<bool>,
 }
 
 impl RulesSubcommand {
@@ -139,7 +141,7 @@ fn build_transparency_upsert(args: &TransparencySetArgs) -> RuleCommand {
             opacity: args.opacity,
             unfocused_multiplier: args.unfocused_multiplier,
             blur: args.blur,
-            fullscreen_exempt: args.fullscreen_exempt,
+            fullscreen_exempt: args.fullscreen_exempt.unwrap_or(true),
         },
     }
 }

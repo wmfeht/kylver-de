@@ -611,8 +611,9 @@ fn three_layer_native_transparency_detection_and_override() {
     assert!((native_eff.opacity_multiplier - 1.0).abs() < 1e-6);
     assert!(native_eff.blur_enabled);
 
-    // Explicit mode = "compositor" overrides Layer 1 and Layer 2.
+    // Explicit mode = "compositor" overrides Layer 1 and Layer 2 and clears native_source.
     let forced_eff = resolve_effective_transparency(Some(&compositor_rule), "foot", &rune_ctx);
+    assert_eq!(forced_eff.native_source, NativeTransparencySource::None);
     assert!((forced_eff.opacity_multiplier - 0.8).abs() < 1e-6);
     assert!(forced_eff.blur_enabled);
 }

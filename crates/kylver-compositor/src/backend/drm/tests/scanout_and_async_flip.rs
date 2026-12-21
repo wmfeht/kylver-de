@@ -358,3 +358,107 @@ fn drm_async_flip_backoff_classification_and_surface_capability_checks() {
     assert!(atomic_only.supports_for_surface(false));
     assert!(!atomic_only.supports_for_surface(true));
 }
+
+#[test]
+fn drm_scanout_honors_transparency_fullscreen_exempt_flag() {
+    use kylver_core::{Rect, Size};
+    use kylver_gpu::{
+        DirectScanoutFallbackReason, MemfdPanelHost, MultiPlaneScanoutDecision, VulkanHostContext,
+    };
+    use kylver_tokens::{
+        RuleMeta, RuleSourceLayer, TransparencyMode, TransparencyRuleSection, WindowRule,
+        WindowRuleConfig, WindowRuleMatch, WindowRuleStore, hdr::MatchPattern,
+    };
+    use smithay::reexports::wayland_server::Display;
+
+    use super::wayland_harness::ConnectedTestClient;
+    use crate::{backend::scene::StageBSceneHost, state::KylverState};
+
+    let Ok(ctx) = VulkanHostContext::new_headless_fallback() else {
+        return;
+    };
+    let panel_host = MemfdPanelHost::new(ctx);
+    let scene = StageBSceneHost::new(panel_host.context()).expect("StageBSceneHost");
+    let mut display = Display::<KylverState>::new().expect("display");
+    let size = Size::new(1280, 720);
+    let (mut state, output_id) = init_dmabuf_scanout_state(&display, size);
+    let logical_rect = Rect::new(0.0, 0.0, 1280.0, 720.0);
+    let mut caps = linear_xrgb_scanout_caps();
+    caps.output_size = size;
+    let eval = |state: &KylverState| {
+        evaluate_drm_multi_plane_scanout(MultiPlaneScanoutEvalInput {
+            state,
+            scene: &scene,
+            panel_host: &panel_host,
+            output_id,
+            logical_rect,
+            pointer_on_this_output: false,
+            caps: &caps,
+            overlay_planes: &[],
+        })
+    };
+    let rule_with_exempt = |fullscreen_exempt: bool| {
+        WindowRuleStore::in_memory(vec![WindowRule {
+            filename: "game-glass.toml".to_owned(),
+            path: std::path::PathBuf::from("/mem/game-glass.toml"),
+            layer: RuleSourceLayer::User,
+            config: WindowRuleConfig {
+                rule: RuleMeta {
+                    id: "game-glass".to_owned(),
+                    label: "Game".to_owned(),
+                    enabled: true,
+                    priority: 0,
+                },
+                matcher: WindowRuleMatch {
+                    app_id: Some(MatchPattern::Exact("glass-game".to_owned())),
+                    ..WindowRuleMatch::default()
+                },
+                placement: None,
+                transparency: Some(TransparencyRuleSection {
+                    mode: Some(TransparencyMode::Compositor),
+                    opacity: Some(0.6),
+                    unfocused_multiplier: None,
+                    blur: Some(false),
+                    fullscreen_exempt,
+                }),
+                hdr: None,
+            },
+        }])
+    };
+
+    let mut client = ConnectedTestClient::connect(&mut display, &mut state);
+    let comp = client.state.compositor.clone().expect("wl_compositor");
+    let game_surf = comp.create_surface(&client.qh, ());
+    let (_game_xdg, game_tl) = client.create_toplevel(&game_surf);
+    game_tl.set_app_id("glass-game".to_owned());
+    game_tl.set_fullscreen(None);
+    game_surf.commit();
+    client.pump(&mut display, &mut state);
+
+    let (_dmabuf_file, _dmabuf_params, dmabuf) =
+        client.create_dmabuf_buffer((1280, 720), DRM_FORMAT_XRGB8888);
+    game_surf.attach(Some(&dmabuf), 0, 0);
+    game_surf.damage_buffer(0, 0, 1280, 720);
+    game_surf.commit();
+    client.pump(&mut display, &mut state);
+    settle_reconciler_springs(&mut state);
+
+    let game_id = state.core.window_order()[0];
+    state.set_rules_store(rule_with_exempt(true));
+    assert!(
+        matches!(
+            eval(&state),
+            MultiPlaneScanoutDecision::DirectScanout { window_id, .. } if window_id == game_id
+        ),
+        "fullscreen_exempt = true must allow DRM direct scanout"
+    );
+
+    state.set_rules_store(rule_with_exempt(false));
+    assert_eq!(
+        eval(&state),
+        MultiPlaneScanoutDecision::Composite {
+            reason: DirectScanoutFallbackReason::NotOpaque,
+        },
+        "fullscreen_exempt = false must force compositing on DRM scanout"
+    );
+}

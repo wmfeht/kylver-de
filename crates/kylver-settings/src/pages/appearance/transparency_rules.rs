@@ -8,9 +8,9 @@ use kylver_tokens::{RuleSourceLayer, TransparencyMode, hdr::MatchPattern};
 use rune::{El, Tx, col, row, text};
 
 use crate::controls::{
-    BadgeTone, OwnedSegmentChoice, PickHandler, RowSpec, action_button, badge_pill,
-    danger_action_button, group_card, keyed_draft_text_field, option_row, row_desc_font,
-    row_title_font, segmented_toggles_owned, switch_control,
+    BadgeTone, OwnedSegmentChoice, PickHandler, Range, RowSpec, action_button, badge_pill,
+    danger_action_button, group_card, keyed_draft_text_field, keyed_slider_control, option_row,
+    row_desc_font, row_title_font, segmented_toggles_owned, switch_control,
 };
 use crate::state::SettingsState;
 
@@ -159,6 +159,7 @@ fn add_rule_form(state: &SettingsState, look: &KylverLook) -> El {
             }
         },
     );
+    let sliders = draft_percent_sliders(state, look);
 
     col()
         .key("appearance-trans-rule-form")
@@ -167,6 +168,7 @@ fn add_rule_form(state: &SettingsState, look: &KylverLook) -> El {
         .py(12.0)
         .gap(10.0)
         .child(row().w_full().gap(10.0).child(app_field).child(label_field))
+        .child(sliders)
         .child(
             row()
                 .w_full()
@@ -197,6 +199,104 @@ fn add_rule_form(state: &SettingsState, look: &KylverLook) -> El {
                 )
                 .child(save_btn),
         )
+}
+
+fn draft_percent_sliders(state: &SettingsState, look: &KylverLook) -> El {
+    let opacity_slider = keyed_slider_control(
+        state,
+        look,
+        "trans-draft-opacity".to_owned(),
+        "Opacity".to_owned(),
+        f64::from(state.transparency_draft.opacity_percent),
+        Range::new(5.0, 100.0, 1.0),
+        "%",
+        |s, val, _| {
+            s.transparency_draft.opacity_percent = val.round().clamp(5.0, 100.0) as u8;
+        },
+    );
+    let unfocused_slider = keyed_slider_control(
+        state,
+        look,
+        "trans-draft-unfocused".to_owned(),
+        "Unfocused".to_owned(),
+        f64::from(state.transparency_draft.unfocused_percent),
+        Range::new(5.0, 150.0, 1.0),
+        "%",
+        |s, val, _| {
+            s.transparency_draft.unfocused_percent = val.round().clamp(5.0, 150.0) as u8;
+        },
+    );
+    row()
+        .w_full()
+        .gap(16.0)
+        .items_center()
+        .child(labeled_slider(look, "Opacity", opacity_slider))
+        .child(labeled_slider(look, "Unfocused", unfocused_slider))
+}
+
+fn labeled_slider(look: &KylverLook, label: &str, control: El) -> El {
+    row()
+        .gap(8.0)
+        .items_center()
+        .child(text(label).font(row_desc_font(look)).color(look.text_muted))
+        .child(control)
+}
+
+fn rule_percent_sliders(
+    state: &SettingsState,
+    look: &KylverLook,
+    rule_id: &str,
+    title: &str,
+    opacity: Option<f32>,
+    unfocused_multiplier: Option<f32>,
+) -> El {
+    let theme_t = &state.theme_snapshot.tokens.transparency;
+    let opacity_pct = f64::from(
+        (opacity.unwrap_or(theme_t.surface_opacity) * 100.0)
+            .round()
+            .clamp(5.0, 100.0),
+    );
+    let unfocused_pct = f64::from(
+        (unfocused_multiplier.unwrap_or(theme_t.unfocused_multiplier) * 100.0)
+            .round()
+            .clamp(5.0, 150.0),
+    );
+    let op_id = rule_id.to_owned();
+    let opacity_slider = keyed_slider_control(
+        state,
+        look,
+        format!("trans-rule-opacity-{rule_id}"),
+        format!("Opacity for {title}"),
+        opacity_pct,
+        Range::new(5.0, 100.0, 1.0),
+        "%",
+        move |s, val, _| {
+            let next = (val.clamp(5.0, 100.0) / 100.0) as f32;
+            s.update_transparency_rule_section(&op_id, |sec| sec.opacity = Some(next));
+        },
+    );
+    let uf_id = rule_id.to_owned();
+    let unfocused_slider = keyed_slider_control(
+        state,
+        look,
+        format!("trans-rule-unfocused-{rule_id}"),
+        format!("Unfocused multiplier for {title}"),
+        unfocused_pct,
+        Range::new(5.0, 150.0, 1.0),
+        "%",
+        move |s, val, _| {
+            let next = (val.clamp(5.0, 150.0) / 100.0) as f32;
+            s.update_transparency_rule_section(&uf_id, |sec| {
+                sec.unfocused_multiplier = Some(next);
+            });
+        },
+    );
+    row()
+        .w_full()
+        .gap(16.0)
+        .items_center()
+        .child(labeled_slider(look, "Opacity", opacity_slider))
+        .child(labeled_slider(look, "Unfocused", unfocused_slider))
 }
 
 fn empty_row(look: &KylverLook) -> El {
@@ -280,48 +380,53 @@ fn rule_row(state: &SettingsState, look: &KylverLook, rule: &WindowRuleSummary) 
         },
     );
 
-    let opacity_text = trans
-        .opacity
-        .map_or_else(|| "theme".to_owned(), |v| format!("{:.0}%", v * 100.0));
-    let _ = state;
+    let sliders = rule_percent_sliders(
+        state,
+        look,
+        &rule_id,
+        &title,
+        trans.opacity,
+        trans.unfocused_multiplier,
+    );
 
-    row()
+    col()
         .key(format!("trans-rule-row-{rule_id}"))
         .w_full()
         .px(18.0)
         .py(12.0)
-        .gap(12.0)
-        .items_center()
-        .justify_between()
+        .gap(8.0)
         .child(
-            col()
-                .gap(3.0)
+            row()
+                .w_full()
+                .gap(12.0)
+                .items_center()
+                .justify_between()
                 .child(
-                    row()
-                        .gap(8.0)
-                        .items_center()
-                        .child(text(title).font(row_title_font(look)).color(look.text_base))
-                        .child(badge_pill(look, badge_label, badge_tone))
+                    col()
+                        .gap(3.0)
                         .child(
-                            text(opacity_text)
+                            row()
+                                .gap(8.0)
+                                .items_center()
+                                .child(text(title).font(row_title_font(look)).color(look.text_base))
+                                .child(badge_pill(look, badge_label, badge_tone)),
+                        )
+                        .child(
+                            text(subtitle)
                                 .font(row_desc_font(look))
                                 .color(look.text_muted),
                         ),
                 )
                 .child(
-                    text(subtitle)
-                        .font(row_desc_font(look))
-                        .color(look.text_muted),
+                    row()
+                        .gap(10.0)
+                        .items_center()
+                        .child(mode_strip)
+                        .child(blur_switch)
+                        .child(remove_btn),
                 ),
         )
-        .child(
-            row()
-                .gap(10.0)
-                .items_center()
-                .child(mode_strip)
-                .child(blur_switch)
-                .child(remove_btn),
-        )
+        .child(sliders)
 }
 
 #[cfg(test)]

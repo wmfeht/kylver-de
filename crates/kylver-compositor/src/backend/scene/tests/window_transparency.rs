@@ -495,3 +495,140 @@ fn tier2_floating_window_blurs_underlying_window_and_caches() {
     );
     assert!(rep2.blur_stats.backdrop_cache_hits >= 1);
 }
+
+#[test]
+fn floating_backdrop_cache_invalidates_when_tiled_wallpaper_blur_updates_and_evicts_unused() {
+    let _gpu = scene_gpu_guard();
+    let dims = (200_u32, 160_u32);
+    let mut display: Display<KylverState> = Display::new().expect("display");
+    let mut state = new_red_backdrop_state(&mut display, dims, 20.0);
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let wp_red = tmp.path().join("red.png");
+    let wp_green = tmp.path().join("green.png");
+    image::RgbaImage::from_pixel(dims.0, dims.1, image::Rgba([240, 0, 0, 255]))
+        .save(&wp_red)
+        .expect("save red");
+    image::RgbaImage::from_pixel(dims.0, dims.1, image::Rgba([0, 240, 0, 255]))
+        .save(&wp_green)
+        .expect("save green");
+
+    let mut tokens = state.theme_store.snapshot().tokens.clone();
+    tokens.wallpaper = Some(wp_red.to_string_lossy().into_owned());
+    state.theme_store = ThemeStore::new(tokens);
+
+    state.set_rules_store(WindowRuleStore::in_memory(vec![
+        make_trans_rule(
+            "tiled-glass",
+            "tiled-glass",
+            TransparencyRuleSection {
+                mode: Some(TransparencyMode::Native),
+                opacity: None,
+                unfocused_multiplier: None,
+                blur: Some(true),
+                fullscreen_exempt: true,
+            },
+        ),
+        make_trans_rule(
+            "float-glass",
+            "float-glass",
+            TransparencyRuleSection {
+                mode: Some(TransparencyMode::Native),
+                opacity: None,
+                unfocused_multiplier: None,
+                blur: Some(true),
+                fullscreen_exempt: true,
+            },
+        ),
+    ]));
+
+    let clear = argb_solid((dims.0 as i32, dims.1 as i32), [0, 0, 0, 0]);
+    let _tiled = TestShmWindow::spawn(
+        &mut display,
+        &mut state,
+        "tiled-glass",
+        (dims.0 as i32, dims.1 as i32),
+        &clear,
+    );
+    let flt_clear = argb_solid((100, 80), [0, 0, 0, 0]);
+    let flt = TestShmWindow::spawn(
+        &mut display,
+        &mut state,
+        "float-glass",
+        (100, 80),
+        &flt_clear,
+    );
+    state.dispatch(Action::SetFloatingRect {
+        id: flt.win_id,
+        rect: Rect::new(50.0, 40.0, 100.0, 80.0),
+    });
+    settle_springs(&mut state, 120);
+
+    let ctx = VulkanHostContext::new().expect("ctx");
+    let mut panel_host = MemfdPanelHost::new_internal_texture(ctx);
+    let mut scene_host = StageBSceneHost::new(panel_host.context()).expect("scene_host");
+
+    let wait_wallpaper = |scene_host: &mut StageBSceneHost, state: &KylverState| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let _ = scene_host.sync_wallpaper(state);
+        while scene_host.has_active_wallpaper_animation() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            let _ = scene_host.sync_wallpaper(state);
+        }
+    };
+
+    wait_wallpaper(&mut scene_host, &state);
+    let out_id = state.core.focused_output();
+    let (rep1, rgba1) = render_frame_readback(&mut scene_host, &mut state, &mut panel_host, dims);
+    assert!(rep1.blur_stats.blur_passes_executed >= 4);
+    let rev1 = scene_host.wallpaper_blurs.content_revisions(out_id);
+    assert_eq!(rev1.len(), 1);
+    let px1 = pixel_at(&rgba1, dims.0, 100, 80);
+    assert!(px1[0] > 180 && px1[1] < 40, "expected red blur: {px1:?}");
+
+    let (rep2, _) = render_frame_readback(&mut scene_host, &mut state, &mut panel_host, dims);
+    assert_eq!(rep2.blur_stats.blur_passes_executed, 0);
+    assert!(rep2.blur_stats.backdrop_cache_hits >= 1);
+
+    // Swap wallpaper to green -> Tier-1 bumps content_revision, Tier-2 MUST invalidate and re-blur.
+    let mut tokens = state.theme_store.snapshot().tokens.clone();
+    tokens.wallpaper = Some(wp_green.to_string_lossy().into_owned());
+    let _ = state.theme_store.replace(tokens);
+    wait_wallpaper(&mut scene_host, &state);
+
+    let (rep3, rgba3) = render_frame_readback(&mut scene_host, &mut state, &mut panel_host, dims);
+    assert!(
+        rep3.blur_stats.blur_passes_executed >= 4,
+        "floating backdrop over tiled blur must re-execute when wallpaper changes: {:?}",
+        rep3.blur_stats
+    );
+    let rev3 = scene_host.wallpaper_blurs.content_revisions(out_id);
+    assert_eq!(rev3.len(), 1);
+    assert!(
+        rev3[0].1 > rev1[0].1,
+        "wallpaper blur content_revision must advance: before={rev1:?} after={rev3:?}"
+    );
+    let px3 = pixel_at(&rgba3, dims.0, 100, 80);
+    assert!(
+        px3[1] > 180 && px3[0] < 40,
+        "floating window over tiled blur must reflect new green wallpaper: {px3:?}"
+    );
+
+    // Disable blur on tiled rule -> Tier-1 cached texture must be evicted.
+    state.set_rules_store(WindowRuleStore::in_memory(vec![make_trans_rule(
+        "float-glass",
+        "float-glass",
+        TransparencyRuleSection {
+            mode: Some(TransparencyMode::Native),
+            opacity: None,
+            unfocused_multiplier: None,
+            blur: Some(true),
+            fullscreen_exempt: true,
+        },
+    )]));
+    let _ = render_frame_readback(&mut scene_host, &mut state, &mut panel_host, dims);
+    assert!(
+        !scene_host.wallpaper_blurs.has_output(out_id),
+        "Tier-1 blurred wallpaper must be evicted when no tiled blurred windows remain"
+    );
+}

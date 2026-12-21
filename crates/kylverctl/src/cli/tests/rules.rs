@@ -80,6 +80,32 @@ fn parses_rules_cli_subcommands_into_ipc_requests() {
         },
     );
     assert_request(
+        &[
+            "rules",
+            "transparency",
+            "set",
+            "foot-glass",
+            "--fullscreen-exempt",
+            "false",
+        ],
+        ControlRequest::Rules {
+            command: RuleCommand::TransparencyUpsert {
+                id: "foot-glass".to_owned(),
+                label: None,
+                priority: None,
+                enabled: None,
+                matcher: None,
+                transparency: TransparencyRuleSection {
+                    mode: None,
+                    opacity: None,
+                    unfocused_multiplier: None,
+                    blur: None,
+                    fullscreen_exempt: false,
+                },
+            },
+        },
+    );
+    assert_request(
         &["rules", "suppress", "portal-gtk"],
         ControlRequest::Rules {
             command: RuleCommand::Suppress {

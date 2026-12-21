@@ -90,7 +90,7 @@ pub(crate) use self::frozen_render::FrozenScreenshot;
 pub(crate) use self::hdr_helpers::window_is_native_hdr;
 pub(crate) use self::hdr_resolve::{output_id_is_hdr, resolve_output_hdr_calibration};
 pub use self::scanout::ScanoutRequest;
-pub(crate) use self::scanout::non_scanout_occluder_blocker;
+pub(crate) use self::scanout::{non_scanout_occluder_blocker, resolve_scanout_window_opacity};
 pub(crate) use self::targets::has_visible_capture_ui;
 pub use self::types::{
     CURSOR_HEIGHT, CURSOR_WIDTH, MirrorLetterboxTransform, OutputRenderTargetSpec,
@@ -290,16 +290,13 @@ impl StageBSceneHost {
                 .compositor
                 .evict_texture(SceneTextureKey::ShmBuffer(buf));
         }
-        let evicted_blurs = self.wallpaper_blurs.retain_outputs(|oid| {
-            state
-                .outputs
-                .get(oid)
-                .is_some_and(|out| out.is_independent())
-        });
-        for oid in evicted_blurs {
-            let _ = self.compositor.evict_texture(SceneTextureKey::ExternalView(
-                wallpaper_blur::wallpaper_blur_view_id(oid),
-            ));
+        let evicted_blurs = self
+            .wallpaper_blurs
+            .retain_outputs(|oid| state.outputs.get(oid).is_some_and(|out| out.enabled));
+        for view_id in evicted_blurs {
+            let _ = self
+                .compositor
+                .evict_texture(SceneTextureKey::ExternalView(view_id));
         }
         result.needs_redraw || self.wallpapers.is_animating()
     }

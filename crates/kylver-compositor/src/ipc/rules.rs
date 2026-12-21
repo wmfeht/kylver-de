@@ -41,6 +41,7 @@ fn reload_rules_payload(state: &mut KylverState) -> serde_json::Value {
             })
         })
         .collect();
+    state.needs_redraw = true;
     json!({
         "rule_count": state.rules_store.rules().len(),
         "errors": errors,
@@ -124,6 +125,7 @@ pub(super) fn handle(state: &mut KylverState, command: RuleCommand) -> ControlRe
             match upsert_transparency_rule(&dirs, &user_dir, &spec) {
                 Ok(outcome) => {
                     let _ = state.rules_store.reload();
+                    state.needs_redraw = true;
                     ControlResponse::ok_data(
                         format!("Saved transparency rule '{}'", outcome.id),
                         serde_json::to_value(outcome).unwrap_or_else(|_| json!({})),
@@ -140,6 +142,7 @@ pub(super) fn handle(state: &mut KylverState, command: RuleCommand) -> ControlRe
             match clear_transparency_rule(&dirs, &user_dir, &id) {
                 Ok(outcome) => {
                     let _ = state.rules_store.reload();
+                    state.needs_redraw = true;
                     ControlResponse::ok_data(
                         format!("Cleared transparency rule '{}'", outcome.id),
                         serde_json::to_value(outcome).unwrap_or_else(|_| json!({})),
@@ -156,6 +159,7 @@ pub(super) fn handle(state: &mut KylverState, command: RuleCommand) -> ControlRe
             match suppress_rule(&dirs, &user_dir, &id) {
                 Ok(outcome) => {
                     let _ = state.rules_store.reload();
+                    state.needs_redraw = true;
                     ControlResponse::ok_data(
                         format!("Suppressed rule '{}'", outcome.id),
                         serde_json::to_value(outcome).unwrap_or_else(|_| json!({})),

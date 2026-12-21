@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     RuleSourceLayer, TransparencyRuleSection, WindowRuleConfig, WindowRuleMatch, classify_layer,
-    parse_rule_file,
+    discover_rules_in_dirs, parse_rule_file,
 };
 
 static NEXT_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -220,13 +220,43 @@ fn sanitize_transparency_section(section: &TransparencyRuleSection) -> Transpare
     }
 }
 
+fn resolve_rule_filename(store_dirs: &[PathBuf], user_dir: &Path, id: &str) -> String {
+    let user_norm = crate::paths::normalize_lexical(user_dir);
+    let owned_dirs;
+    let search_dirs: &[PathBuf] = if store_dirs
+        .iter()
+        .any(|d| crate::paths::normalize_lexical(d) == user_norm)
+    {
+        store_dirs
+    } else {
+        owned_dirs = store_dirs
+            .iter()
+            .cloned()
+            .chain(std::iter::once(user_dir.to_path_buf()))
+            .collect::<Vec<_>>();
+        &owned_dirs
+    };
+    let (rules, _) = discover_rules_in_dirs(search_dirs, Some(user_dir));
+    let mut matched = None;
+    for rule in rules {
+        if rule.id() != id {
+            continue;
+        }
+        if rule.layer == RuleSourceLayer::User {
+            return rule.filename;
+        }
+        matched = Some(rule.filename);
+    }
+    matched.unwrap_or_else(|| format!("{id}.toml"))
+}
+
 pub fn upsert_transparency_rule(
     store_dirs: &[PathBuf],
     user_dir: &Path,
     spec: &TransparencyRuleUpsert,
 ) -> Result<RuleMutationOutcome, RulePersistError> {
     let id = sanitize_rule_id(&spec.id)?;
-    let filename = format!("{id}.toml");
+    let filename = resolve_rule_filename(store_dirs, user_dir, &id);
     let target_path = user_dir.join(&filename);
     let (mut table, _, _) = load_base_table(store_dirs, user_dir, &filename)?;
 
@@ -241,8 +271,11 @@ pub fn upsert_transparency_rule(
             toml::Value::Integer(i64::from(priority)),
         );
     }
-    let enabled = spec.enabled.unwrap_or(true);
-    meta.insert("enabled".to_owned(), toml::Value::Boolean(enabled));
+    if let Some(enabled) = spec.enabled {
+        meta.insert("enabled".to_owned(), toml::Value::Boolean(enabled));
+    } else if !meta.contains_key("enabled") {
+        meta.insert("enabled".to_owned(), toml::Value::Boolean(true));
+    }
 
     if let Some(ref matcher) = spec.matcher {
         let val = section_to_toml_value(&target_path, matcher)?;
@@ -267,7 +300,7 @@ pub fn clear_transparency_rule(
     raw_id: &str,
 ) -> Result<RuleMutationOutcome, RulePersistError> {
     let id = sanitize_rule_id(raw_id)?;
-    let filename = format!("{id}.toml");
+    let filename = resolve_rule_filename(store_dirs, user_dir, &id);
     let target_path = user_dir.join(&filename);
     let (mut table, system_path, user_exists) = load_base_table(store_dirs, user_dir, &filename)?;
 
@@ -284,7 +317,9 @@ pub fn clear_transparency_rule(
         .and_then(|p| parse_rule_file(p, filename.clone(), RuleSourceLayer::System).ok())
         .is_some_and(|rule| rule.config.transparency.is_some());
 
-    if !user_exists && !system_has_transparency {
+    if (!user_exists && !system_has_transparency)
+        || (user_exists && !system_has_transparency && !table.contains_key("transparency"))
+    {
         return Ok(RuleMutationOutcome {
             id,
             path: target_path,
@@ -340,7 +375,7 @@ pub fn suppress_rule(
     raw_id: &str,
 ) -> Result<RuleMutationOutcome, RulePersistError> {
     let id = sanitize_rule_id(raw_id)?;
-    let filename = format!("{id}.toml");
+    let filename = resolve_rule_filename(store_dirs, user_dir, &id);
     let target_path = user_dir.join(&filename);
     let (mut table, system_path, user_exists) = load_base_table(store_dirs, user_dir, &filename)?;
 
@@ -363,4 +398,170 @@ pub fn suppress_rule(
         path: target_path,
         kind,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rules::TransparencyMode;
+
+    #[test]
+    fn upsert_preserves_disabled_flag_when_enabled_is_none() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let user_dir = tmp.path().join("user");
+        fs::create_dir_all(&user_dir).expect("mkdir");
+        let file = user_dir.join("disabled.toml");
+        fs::write(
+            &file,
+            r#"
+[rule]
+id = "disabled"
+enabled = false
+
+[match]
+app_id = { mode = "exact", value = "foot" }
+
+[transparency]
+mode = "compositor"
+opacity = 0.8
+"#,
+        )
+        .expect("write");
+
+        let spec = TransparencyRuleUpsert {
+            id: "disabled".to_owned(),
+            label: None,
+            priority: None,
+            enabled: None,
+            matcher: None,
+            transparency: TransparencyRuleSection {
+                mode: Some(TransparencyMode::Compositor),
+                opacity: Some(0.6),
+                unfocused_multiplier: None,
+                blur: Some(true),
+                fullscreen_exempt: true,
+            },
+        };
+        let outcome = upsert_transparency_rule(std::slice::from_ref(&user_dir), &user_dir, &spec)
+            .expect("upsert");
+        assert_eq!(outcome.path, file);
+        let parsed = parse_rule_file(&file, "disabled.toml".to_owned(), RuleSourceLayer::User)
+            .expect("parse");
+        assert!(!parsed.config.rule.enabled);
+        assert_eq!(
+            parsed.config.transparency.and_then(|t| t.opacity),
+            Some(0.6)
+        );
+    }
+
+    #[test]
+    fn resolves_filename_from_rule_id_for_upsert_clear_and_suppress() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let sys_dir = tmp.path().join("sys");
+        let user_dir = tmp.path().join("user");
+        fs::create_dir_all(&sys_dir).expect("mkdir sys");
+        fs::create_dir_all(&user_dir).expect("mkdir user");
+        fs::write(
+            sys_dir.join("00-foot.toml"),
+            r#"
+[rule]
+id = "foot-glass"
+label = "Foot"
+enabled = true
+
+[match]
+app_id = { mode = "exact", value = "foot" }
+
+[placement]
+floating = true
+
+[transparency]
+mode = "native"
+blur = true
+"#,
+        )
+        .expect("write sys");
+        let dirs = vec![sys_dir, user_dir.clone()];
+
+        let upsert = upsert_transparency_rule(
+            &dirs,
+            &user_dir,
+            &TransparencyRuleUpsert {
+                id: "foot-glass".to_owned(),
+                label: None,
+                priority: None,
+                enabled: None,
+                matcher: None,
+                transparency: TransparencyRuleSection {
+                    mode: Some(TransparencyMode::Compositor),
+                    opacity: Some(0.7),
+                    unfocused_multiplier: None,
+                    blur: Some(true),
+                    fullscreen_exempt: false,
+                },
+            },
+        )
+        .expect("upsert");
+        assert_eq!(upsert.path, user_dir.join("00-foot.toml"));
+        assert!(!user_dir.join("foot-glass.toml").exists());
+        let parsed = parse_rule_file(
+            &upsert.path,
+            "00-foot.toml".to_owned(),
+            RuleSourceLayer::User,
+        )
+        .expect("parse");
+        assert!(parsed.config.matcher.has_criterion());
+        assert!(parsed.config.placement.is_some());
+
+        let cleared = clear_transparency_rule(&dirs, &user_dir, "foot-glass").expect("clear");
+        assert_eq!(cleared.path, user_dir.join("00-foot.toml"));
+        assert_eq!(cleared.kind, RuleMutationKind::WroteUserFile);
+        assert!(!user_dir.join("foot-glass.toml").exists());
+        let after_clear = parse_rule_file(
+            &cleared.path,
+            "00-foot.toml".to_owned(),
+            RuleSourceLayer::User,
+        )
+        .expect("parse after clear");
+        assert!(after_clear.config.transparency.is_none());
+        assert!(after_clear.config.placement.is_some());
+
+        let suppressed = suppress_rule(&dirs, &user_dir, "foot-glass").expect("suppress");
+        assert_eq!(suppressed.path, user_dir.join("00-foot.toml"));
+        assert_eq!(suppressed.kind, RuleMutationKind::SuppressedSystemRule);
+        let after_suppress = parse_rule_file(
+            &suppressed.path,
+            "00-foot.toml".to_owned(),
+            RuleSourceLayer::User,
+        )
+        .expect("parse after suppress");
+        assert!(!after_suppress.config.rule.enabled);
+    }
+
+    #[test]
+    fn clear_returns_no_change_when_user_file_has_no_transparency_and_no_system_transparency() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let user_dir = tmp.path().join("user");
+        fs::create_dir_all(&user_dir).expect("mkdir");
+        let file = user_dir.join("placement-only.toml");
+        let original = r#"
+[rule]
+id = "placement-only"
+enabled = true
+
+[match]
+app_id = { mode = "exact", value = "mpv" }
+
+[placement]
+floating = true
+"#;
+        fs::write(&file, original).expect("write");
+
+        let outcome =
+            clear_transparency_rule(std::slice::from_ref(&user_dir), &user_dir, "placement-only")
+                .expect("clear");
+        assert_eq!(outcome.kind, RuleMutationKind::NoChange);
+        assert_eq!(outcome.path, file);
+        assert_eq!(fs::read_to_string(&file).expect("read"), original);
+    }
 }

@@ -161,7 +161,11 @@ pub fn resolve_effective_transparency(
         };
     }
 
-    let native_source = detect_native_source(section, app_id, ctx);
+    let native_source = if section.mode == Some(TransparencyMode::Compositor) {
+        NativeTransparencySource::None
+    } else {
+        detect_native_source(section, app_id, ctx)
+    };
     let skip_compositor_opacity = match section.mode {
         Some(TransparencyMode::Native) => true,
         Some(TransparencyMode::Compositor) => false,

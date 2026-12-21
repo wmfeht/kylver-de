@@ -33,7 +33,9 @@ pub(in crate::host) fn upsert_window_transparency_rule(
         if let Some(priority) = spec.priority {
             existing.config.rule.priority = priority;
         }
-        existing.config.rule.enabled = spec.enabled.unwrap_or(true);
+        if let Some(enabled) = spec.enabled {
+            existing.config.rule.enabled = enabled;
+        }
         if let Some(ref matcher) = spec.matcher {
             existing.config.matcher = matcher.clone();
         }

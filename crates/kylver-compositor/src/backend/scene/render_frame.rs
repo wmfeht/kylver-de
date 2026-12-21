@@ -278,7 +278,7 @@ fn build_window_emit_ctx<'a, 's>(
     state_and_panels: (&'s KylverState, &'s MemfdPanelHost),
     prepared: &'a PreparedFrameScene,
     ov_ctx: &OverviewEmitCtx<'_>,
-    wallpaper_blur_view_id: Option<u64>,
+    wallpaper_blur_layers: &'s [(u64, f32)],
 ) -> WindowEmitCtx<'a, 's>
 where
     'a: 's,
@@ -321,7 +321,7 @@ where
         ),
         drop_preview_color: prepared.colors.drop_preview_color,
         grabbed_id: state.core.grabbed_window(),
-        wallpaper_blur_view_id,
+        wallpaper_blur_layers,
         clear_color: prepared.colors.clear_color,
     }
 }
@@ -402,16 +402,17 @@ impl StageBSceneHost {
             &'a PreparedFrameScene,
             wgpu::TextureFormat,
             StageBRenderOptions,
-            Option<u64>,
+            &'a [(u64, f32)],
         ),
     ) -> (Vec<SceneItem<'a>>, Vec<PlannedPanelBackdrop>) {
-        let (prepared, target_format, options, wallpaper_blur_view_id) = prepared_and_fmt;
+        let (prepared, target_format, options, wallpaper_blur_layers) = prepared_and_fmt;
         let isolating_window = options.only_window.is_some();
         let deco_external_gens: Vec<(u64, u64)> = self
             .deco_view_ids
             .values()
             .copied()
             .chain(self.ghost_icon_cache.external_view_generations())
+            .chain(self.wallpaper_blurs.external_view_generations())
             .collect();
         let mut pending_items: Vec<SceneItem<'a>> =
             Vec::with_capacity(prepared.ordered_windows.len() * 8 + 24);
@@ -448,7 +449,7 @@ impl StageBSceneHost {
             (state, panel_host_ref),
             prepared,
             &ov_ctx,
-            wallpaper_blur_view_id,
+            wallpaper_blur_layers,
         );
         let drop_emitted = emit_managed_windows_layer(
             &mut pending_items,
@@ -701,24 +702,32 @@ impl StageBSceneHost {
         } else {
             req.target.format
         };
-        let (wallpaper_blur_view_id, wallpaper_blur_stats) = if req.options.only_window.is_none() {
+        let wallpaper_blur_res = if req.options.only_window.is_none() {
+            let blur_req = super::wallpaper_blur::WallpaperBlurRequest {
+                render_output_id: prepared.viewport.spec.output_id,
+                ordered_windows: &prepared.ordered_windows,
+                wallpaper_draws: &prepared.wallpaper_draws,
+                wallpaper_slots: self.wallpapers.slots(prepared.viewport.scene_output_id),
+                target_format: scene_target_format,
+                output_size: prepared.viewport.scene_phys_size,
+                color_target: prepared.hdr_ctx.blur_color_target(),
+            };
             self.wallpaper_blurs.ensure_for_output(
-                prepared.viewport.scene_output_id,
-                &prepared.ordered_windows,
-                &prepared.wallpaper_draws,
-                self.wallpapers
-                    .generations(prepared.viewport.scene_output_id),
+                &blur_req,
                 &self.shm_cache,
                 &mut self.backdrop_blur,
                 ctx,
                 encoder,
-                scene_target_format,
-                prepared.viewport.scene_phys_size,
-                prepared.hdr_ctx.blur_color_target(),
             )?
         } else {
-            (None, BlurPassStats::default())
+            super::wallpaper_blur::WallpaperBlurFrameResult::default()
         };
+        for view_id in &wallpaper_blur_res.evicted_view_ids {
+            let _ = self
+                .compositor
+                .evict_texture(kylver_gpu::SceneTextureKey::ExternalView(*view_id));
+        }
+        let wallpaper_blur_stats = wallpaper_blur_res.stats;
         let (pending_items, planned_backdrops) = self.collect_stage1_items(
             state,
             panel_host_ref,
@@ -726,7 +735,7 @@ impl StageBSceneHost {
                 &prepared,
                 scene_target_format,
                 req.options,
-                wallpaper_blur_view_id,
+                wallpaper_blur_res.layers(),
             ),
         );
 
