@@ -23,46 +23,137 @@ impl ThemeStore {
         })
     }
 
-    /// Persists a per-theme wallpaper selection into `wallpapers.toml` (and clears any stale
-    /// global `wallpaper` override in `theme.toml` if present). Passing `path = None` clears the
-    /// remembered wallpaper for `theme_slug`.
-    ///
-    /// Returns `Ok(())` as a no-op when [`Self::wallpaper_state_path`] is `None`.
-    ///
-    /// # Errors
-    /// Returns [`TokenError::InvalidToml`] or [`TokenError::Io`] on write failure.
+    #[must_use]
+    pub fn wallpaper_state(&self) -> WallpaperState {
+        self.wallpaper_state_path
+            .as_deref()
+            .map(WallpaperState::load_from_file)
+            .unwrap_or_default()
+    }
+
+    pub fn persist_user_wallpaper_entry(
+        &self,
+        theme_slug: &str,
+        mutate: impl FnOnce(&mut ThemeWallpaperSelection),
+    ) -> Result<(), TokenError> {
+        let Some(state_path) = self.wallpaper_state_path.as_deref() else {
+            return Ok(());
+        };
+        let slug = normalize_theme_slug(theme_slug);
+        if slug.is_empty() {
+            return Ok(());
+        }
+        let mut state = WallpaperState::load_from_file(state_path);
+        let entry = state.themes.entry(slug.clone()).or_default();
+        mutate(entry);
+        if entry.is_empty() {
+            state.themes.remove(&slug);
+        }
+        state.save_to_file(state_path)
+    }
+
+    pub fn persist_user_wallpaper_update(
+        &self,
+        theme_slug: &str,
+        clear_theme_toml: bool,
+        mutate: impl FnOnce(&mut ThemeWallpaperSelection),
+    ) -> Result<(), TokenError> {
+        if clear_theme_toml
+            && let Some(user_path) = self.user_path.as_deref()
+            && user_path.exists()
+        {
+            self.update_user_toml_table(|table| {
+                table.remove("wallpaper");
+                table.remove("wallpaper_fit");
+            })?;
+        }
+        self.persist_user_wallpaper_entry(theme_slug, mutate)
+    }
+
+    pub fn persist_user_wallpaper_mode(
+        &self,
+        theme_slug: &str,
+        mode: WallpaperMode,
+    ) -> Result<(), TokenError> {
+        self.persist_user_wallpaper_entry(theme_slug, |entry| {
+            entry.mode = mode;
+        })
+    }
+
+    pub fn persist_user_span_wallpaper(
+        &self,
+        theme_slug: &str,
+        path: Option<&str>,
+        fit: Option<WallpaperFit>,
+    ) -> Result<(), TokenError> {
+        self.persist_user_wallpaper_entry(theme_slug, |entry| {
+            match path.map(str::trim).filter(|p| !p.is_empty()) {
+                Some(p) => {
+                    let effective_fit = fit
+                        .or_else(|| entry.span.as_ref().map(|s| s.fit))
+                        .unwrap_or(entry.fit);
+                    entry.span = Some(crate::wallpaper::WallpaperImage {
+                        path: p.to_owned(),
+                        fit: effective_fit,
+                    });
+                }
+                None => {
+                    entry.span = None;
+                }
+            }
+        })
+    }
+
+    pub fn persist_user_output_wallpaper(
+        &self,
+        theme_slug: &str,
+        selector: MonitorSelector,
+        path: Option<&str>,
+        fit: Option<WallpaperFit>,
+    ) -> Result<(), TokenError> {
+        let selector = selector.normalized();
+        if selector.is_empty() {
+            return Ok(());
+        }
+        self.persist_user_wallpaper_entry(theme_slug, |entry| {
+            match path.map(str::trim).filter(|p| !p.is_empty()) {
+                Some(p) => {
+                    let effective_fit = fit
+                        .or_else(|| {
+                            entry
+                                .outputs
+                                .iter()
+                                .find(|e| e.monitor == selector)
+                                .map(|e| e.fit)
+                        })
+                        .unwrap_or(entry.fit);
+                    entry.set_output(selector, p.to_owned(), effective_fit);
+                }
+                None => {
+                    entry.remove_output(|existing| existing == &selector);
+                }
+            }
+        })
+    }
+
     pub fn persist_user_wallpaper(
         &self,
         theme_slug: &str,
         path: Option<&str>,
         fit: Option<WallpaperFit>,
     ) -> Result<(), TokenError> {
-        if let Some(state_path) = self.wallpaper_state_path.as_deref() {
-            let mut state = WallpaperState::load_from_file(state_path);
+        self.persist_user_wallpaper_update(theme_slug, true, |entry| {
             match path.map(str::trim).filter(|p| !p.is_empty()) {
                 Some(p) => {
-                    let effective_fit = fit.unwrap_or_else(|| {
-                        state
-                            .get(theme_slug)
-                            .map_or(WallpaperFit::Cover, |existing| existing.fit)
-                    });
-                    state.set(theme_slug, p.to_owned(), effective_fit);
+                    entry.path = p.to_owned();
+                    entry.fit = fit.unwrap_or(entry.fit);
                 }
                 None => {
-                    state.clear(theme_slug);
+                    entry.path.clear();
+                    entry.fit = WallpaperFit::default();
                 }
             }
-            state.save_to_file(state_path)?;
-        }
-        if let Some(user_path) = self.user_path.as_deref()
-            && user_path.exists()
-        {
-            let _ = self.update_user_toml_table(|table| {
-                table.remove("wallpaper");
-                table.remove("wallpaper_fit");
-            });
-        }
-        Ok(())
+        })
     }
 
     /// Persists `decoration = "<decoration_id>"` into the configured user `theme.toml`.

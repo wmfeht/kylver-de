@@ -268,6 +268,8 @@ fn set_wallpaper(
             command: WallpaperCommand::Set {
                 path: wp1.to_string_lossy().into_owned(),
                 fit: Some("contain".to_owned()),
+                output: None,
+                mode: None,
             },
         },
     )
@@ -299,7 +301,7 @@ fn cycle_and_clear_wallpaper(sock: &Path) {
     let next_wp = send_request(
         sock,
         &ControlRequest::Wallpaper {
-            command: WallpaperCommand::Next,
+            command: WallpaperCommand::Next { output: None },
         },
     )
     .expect("wallpaper next");
@@ -318,7 +320,7 @@ fn cycle_and_clear_wallpaper(sock: &Path) {
     let clear_wp = send_request(
         sock,
         &ControlRequest::Wallpaper {
-            command: WallpaperCommand::Clear,
+            command: WallpaperCommand::Clear { output: None },
         },
     )
     .expect("wallpaper clear");

@@ -3,6 +3,7 @@
 use std::path::Path;
 
 use image::{ImageBuffer, Rgba};
+use kylver_tokens::WallpaperFit;
 use tempfile::TempDir;
 
 use super::images::MAX_WALLPAPER_CACHE_ENTRIES;
@@ -596,4 +597,165 @@ fn effective_scale_120_prefers_fractional_scale_and_falls_back_to_output_scale()
     assert_eq!(effective_scale_120(Some(120), 1), 120);
     assert_eq!(effective_scale_120(Some(30), 1), 60);
     assert_eq!(effective_scale_120(Some(2400), 1), 1200);
+}
+
+#[test]
+fn lock_wallpaper_cache_shares_single_decode_and_crops_span_slices_within_caps() {
+    let tmp = TempDir::new().expect("tempdir");
+    let wide_path = tmp.path().join("span.png");
+    let img = ImageBuffer::from_fn(800, 400, |x, _| {
+        if x < 400 {
+            Rgba([220u8, 40, 40, 255])
+        } else {
+            Rgba([30u8, 80, 230, 255])
+        }
+    });
+    img.save(&wide_path).expect("save span.png");
+
+    let mut cfg = LockRuntimeConfig::default();
+    let status = serde_json::json!({
+        "mode": "span",
+        "outputs": [
+            {
+                "name": "DP-1",
+                "path": wide_path.to_string_lossy(),
+                "fit": "cover",
+                "crop": { "x": 0.0, "y": 0.0, "width": 0.5, "height": 1.0 },
+                "bbox": { "width": 3840.0, "height": 1080.0 }
+            },
+            {
+                "name": "DP-2",
+                "path": wide_path.to_string_lossy(),
+                "fit": "cover",
+                "crop": { "x": 0.5, "y": 0.0, "width": 0.5, "height": 1.0 },
+                "bbox": { "width": 3840.0, "height": 1080.0 }
+            }
+        ]
+    });
+    cfg.apply_wallpaper_status_json(&status);
+    assert_eq!(cfg.output_wallpapers.len(), 2);
+
+    let mut cache = LockWallpaperCache::from_output_map(
+        cfg.output_wallpapers
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
+    );
+    let left_blur = cache
+        .prepare_for_output("DP-1", 3840, 2160, true)
+        .expect("DP-1 blurred slice");
+    let right_blur = cache
+        .prepare_for_output("DP-2", 3840, 2160, true)
+        .expect("DP-2 blurred slice");
+    assert_eq!(cache.decoded_source_count(), 1);
+    assert_blur_bounds(&left_blur);
+    assert_blur_bounds(&right_blur);
+    assert!(left_blur.rgba[0] > 180 && left_blur.rgba[2] < 80);
+    assert!(right_blur.rgba[2] > 180 && right_blur.rgba[0] < 80);
+
+    let left_unblurred = cache
+        .prepare_for_output("DP-1", 3840, 2160, false)
+        .expect("DP-1 unblurred slice");
+    assert!(left_unblurred.width <= MAX_UNBLURRED_WALLPAPER_WIDTH);
+    assert!(left_unblurred.height <= MAX_UNBLURRED_WALLPAPER_HEIGHT);
+}
+
+#[test]
+fn lock_wallpaper_supports_contain_center_dst_rect_and_non_overlapping_span_returns_none() {
+    let tmp = TempDir::new().expect("tempdir");
+    let small_path = tmp.path().join("small.png");
+    let small = ImageBuffer::from_pixel(200, 100, Rgba([240u8, 20, 20, 255]));
+    small.save(&small_path).expect("save small.png");
+    let bg = [10, 20, 30, 255];
+
+    let mut backdrop = WallpaperBackdrop::from_path(Some(small_path.clone())).with_bg_rgba(bg);
+    let contain = backdrop
+        .get_or_prepare_with_spec(800, 800, false, WallpaperFit::Contain, None, None)
+        .expect("contain");
+    assert_eq!(&contain.rgba[0..4], &bg);
+    let center_idx = ((400 * 800 + 400) * 4) as usize;
+    assert_eq!(
+        &contain.rgba[center_idx..center_idx + 4],
+        &[240, 20, 20, 255]
+    );
+
+    let centered = backdrop
+        .get_or_prepare_with_spec(800, 600, false, WallpaperFit::Center, None, None)
+        .expect("center");
+    assert_eq!(&centered.rgba[0..4], &bg);
+    let edge_idx = ((240 * 800 + 400) * 4) as usize;
+    assert_eq!(&centered.rgba[edge_idx..edge_idx + 4], &bg);
+    let mid_idx = ((300 * 800 + 400) * 4) as usize;
+    assert_eq!(&centered.rgba[mid_idx..mid_idx + 4], &[240, 20, 20, 255]);
+
+    let mut cache = LockWallpaperCache::from_output_map(
+        [
+            (
+                "LEFT-GAP".to_owned(),
+                LockOutputWallpaper {
+                    path: small_path.clone(),
+                    fit: WallpaperFit::Center,
+                    span_crop: Some(kylver_tokens::NormalizedRect::new(0.0, 0.0, 0.25, 1.0)),
+                    span_bbox_size: Some((2000.0, 1000.0)),
+                },
+            ),
+            (
+                "PARTIAL".to_owned(),
+                LockOutputWallpaper {
+                    path: small_path,
+                    fit: WallpaperFit::Center,
+                    span_crop: Some(kylver_tokens::NormalizedRect::new(0.0, 0.0, 0.5, 1.0)),
+                    span_bbox_size: Some((2000.0, 1000.0)),
+                },
+            ),
+        ]
+        .into_iter()
+        .collect(),
+    )
+    .with_bg_rgba(bg);
+
+    assert!(
+        cache
+            .prepare_for_output("LEFT-GAP", 500, 1000, false)
+            .is_none()
+    );
+
+    let partial = cache
+        .prepare_for_output("PARTIAL", 1000, 1000, false)
+        .expect("partial span overlaps center");
+    assert_eq!(&partial.rgba[0..4], &bg);
+    let right_mid_idx = ((500 * 1000 + 950) * 4) as usize;
+    assert_eq!(
+        &partial.rgba[right_mid_idx..right_mid_idx + 4],
+        &[240, 20, 20, 255]
+    );
+}
+
+#[test]
+fn lock_wallpaper_cache_enforces_lru_cap() {
+    let tmp = TempDir::new().expect("tempdir");
+    let path = tmp.path().join("wall.png");
+    let img = ImageBuffer::from_pixel(64, 64, Rgba([100u8, 150, 200, 255]));
+    img.save(&path).expect("save wall.png");
+
+    let mut cache = LockWallpaperCache::from_output_map(
+        [(
+            "DP-1".to_owned(),
+            LockOutputWallpaper {
+                path,
+                fit: WallpaperFit::Cover,
+                span_crop: None,
+                span_bbox_size: None,
+            },
+        )]
+        .into_iter()
+        .collect(),
+    );
+
+    for i in 0..(MAX_WALLPAPER_CACHE_ENTRIES + 4) {
+        let w = 100 + (i as u32) * 16;
+        let h = 80 + (i as u32) * 12;
+        assert!(cache.prepare_for_output("DP-1", w, h, true).is_some());
+    }
+    assert_eq!(cache.cached_prepared_count(), MAX_WALLPAPER_CACHE_ENTRIES);
 }

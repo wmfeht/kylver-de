@@ -5,14 +5,16 @@ use std::rc::Rc;
 
 use kylver_kit::{IconName, KylverLook, bounded_scroll_with_bar, to_rune_color};
 use kylver_services::EditorTarget;
-use kylver_tokens::{SemanticTokens, SurfaceEffectsOverride, WallpaperFit, format_wallpaper_label};
+use kylver_tokens::{
+    SemanticTokens, SurfaceEffectsOverride, WallpaperFit, WallpaperMode, format_wallpaper_label,
+};
 use rune::{Align, Color, Cursor, El, ScrollSpec, Tx, col, el, row, text};
 
 use crate::controls::{
     BadgeTone, ChoiceOption, ChoiceSpec, PickHandler, RowSpec, action_button, badge_pill,
     body_font, card_surface, choice_menu, group_card, icon_button, option_row, panel_border,
     row_desc_font, row_title_font, search_field, section_heading_font, segmented_toggles,
-    settings_bar_look, switch_row,
+    segmented_toggles_owned, settings_bar_look, switch_row,
 };
 
 use crate::host::{ThemeCatalogEntry, format_theme_display_name};
@@ -46,8 +48,10 @@ pub(super) fn theme_card_section(
     if matches(VARIANT_KEYWORDS) {
         rows.push(Some(theme_variant(state, look)));
     }
-    if matches("desktop wallpaper background image fit cover contain stretch center picker clear") {
-        rows.push(Some(wallpaper(look, tokens)));
+    if matches(
+        "desktop wallpaper background image fit cover contain stretch center mode same per-monitor span output picker clear",
+    ) {
+        rows.push(Some(wallpaper(state, look, tokens)));
     }
     if matches("window decoration pack ssd chrome border titlebar luau") {
         rows.push(Some(decoration(state, look, menu_layer)));
@@ -187,15 +191,152 @@ fn wallpaper_fit(look: &KylverLook, fit: WallpaperFit) -> El {
     )
 }
 
-fn wallpaper(look: &KylverLook, tokens: &SemanticTokens) -> El {
-    let wp_label = tokens
-        .wallpaper
-        .as_deref()
+fn wallpaper_mode_toggle(look: &KylverLook, mode: WallpaperMode) -> El {
+    segmented_toggles(
+        look,
+        "appearance-wallpaper-mode",
+        vec![
+            (
+                "Same",
+                mode == WallpaperMode::Same,
+                Rc::new(|s: &mut SettingsState, _: &mut Tx| {
+                    s.set_wallpaper_mode(WallpaperMode::Same);
+                }) as PickHandler,
+            ),
+            (
+                "Per Monitor",
+                mode == WallpaperMode::PerMonitor,
+                Rc::new(|s: &mut SettingsState, _: &mut Tx| {
+                    s.set_wallpaper_mode(WallpaperMode::PerMonitor);
+                }),
+            ),
+            (
+                "Span",
+                mode == WallpaperMode::Span,
+                Rc::new(|s: &mut SettingsState, _: &mut Tx| {
+                    s.set_wallpaper_mode(WallpaperMode::Span);
+                }),
+            ),
+        ],
+    )
+}
+
+fn wallpaper_target_selector(state: &SettingsState, look: &KylverLook) -> Option<El> {
+    if state.theme_snapshot.wallpaper_config.mode != WallpaperMode::PerMonitor {
+        return None;
+    }
+    let outputs: Vec<String> = state
+        .displays
+        .outputs
+        .iter()
+        .filter(|o| o.enabled && o.mirror_of.is_none())
+        .map(|o| o.name.clone())
+        .collect();
+    if outputs.is_empty() {
+        return None;
+    }
+    let active_target = state.wallpaper_target_output.as_deref();
+    let mut buttons: Vec<(String, bool, PickHandler)> = Vec::with_capacity(1 + outputs.len());
+    buttons.push((
+        "All".to_owned(),
+        active_target.is_none(),
+        Rc::new(|s: &mut SettingsState, _: &mut Tx| {
+            s.set_wallpaper_target_output(None);
+        }) as PickHandler,
+    ));
+    for name in outputs {
+        let selected = active_target == Some(name.as_str());
+        let target = name.clone();
+        buttons.push((
+            name,
+            selected,
+            Rc::new(move |s: &mut SettingsState, _: &mut Tx| {
+                s.set_wallpaper_target_output(Some(target.clone()));
+            }),
+        ));
+    }
+    Some(segmented_toggles_owned(
+        look,
+        "appearance-wallpaper-target",
+        buttons,
+    ))
+}
+
+fn active_wallpaper_fit(state: &SettingsState, tokens: &SemanticTokens) -> WallpaperFit {
+    let wp_cfg = &state.theme_snapshot.wallpaper_config;
+    match wp_cfg.mode {
+        WallpaperMode::Span => wp_cfg.span_image().map_or(tokens.wallpaper_fit, |(_, f)| f),
+        WallpaperMode::PerMonitor => {
+            if let Some(target) = state.wallpaper_target_output.as_deref() {
+                if let Some(fit) = state
+                    .displays
+                    .outputs
+                    .iter()
+                    .find(|o| o.name == target)
+                    .and_then(|o| o.wallpaper_fit)
+                {
+                    return fit;
+                }
+                let sel = kylver_tokens::MonitorSelector::by_connector(target);
+                if let Some(entry) = wp_cfg
+                    .outputs
+                    .iter()
+                    .find(|e| e.monitor == sel || e.monitor.id.as_deref() == Some(target))
+                {
+                    return entry.fit;
+                }
+            }
+            wp_cfg
+                .default_image()
+                .map_or(tokens.wallpaper_fit, |(_, f)| f)
+        }
+        WallpaperMode::Same => wp_cfg
+            .default_image()
+            .map_or(tokens.wallpaper_fit, |(_, f)| f),
+    }
+}
+
+fn active_wallpaper_label(state: &SettingsState, tokens: &SemanticTokens) -> String {
+    let wp_cfg = &state.theme_snapshot.wallpaper_config;
+    let resolved_path = match wp_cfg.mode {
+        WallpaperMode::Span => wp_cfg
+            .span_image()
+            .map(|(p, _)| p)
+            .or(tokens.wallpaper.as_deref()),
+        WallpaperMode::PerMonitor => state
+            .wallpaper_target_output
+            .as_deref()
+            .and_then(|target| {
+                let sel = kylver_tokens::MonitorSelector::by_connector(target);
+                state
+                    .displays
+                    .outputs
+                    .iter()
+                    .find(|o| o.name == target)
+                    .and_then(|o| o.wallpaper.as_deref())
+                    .or_else(|| {
+                        wp_cfg
+                            .outputs
+                            .iter()
+                            .find(|e| e.monitor == sel || e.monitor.id.as_deref() == Some(target))
+                            .map(|e| e.path.as_str())
+                    })
+            })
+            .or(tokens.wallpaper.as_deref()),
+        WallpaperMode::Same => tokens.wallpaper.as_deref(),
+    };
+    resolved_path
         .map(|p| format_wallpaper_label(std::path::Path::new(p)))
-        .unwrap_or_else(|| "Solid theme backdrop".to_owned());
-    let has_wp = tokens.wallpaper.is_some();
-    let fit_strip = wallpaper_fit(look, tokens.wallpaper_fit);
-    let controls = col()
+        .unwrap_or_else(|| "Solid theme backdrop".to_owned())
+}
+
+fn wallpaper(state: &SettingsState, look: &KylverLook, tokens: &SemanticTokens) -> El {
+    let wp_cfg = &state.theme_snapshot.wallpaper_config;
+    let wp_label = active_wallpaper_label(state, tokens);
+    let has_wp = tokens.wallpaper.is_some() || wp_cfg.span.is_some() || !wp_cfg.outputs.is_empty();
+    let mode_strip = wallpaper_mode_toggle(look, wp_cfg.mode);
+    let fit_strip = wallpaper_fit(look, active_wallpaper_fit(state, tokens));
+    let mut controls = col()
         .gap(8.0)
         .items_end()
         .child(
@@ -222,14 +363,18 @@ fn wallpaper(look: &KylverLook, tokens: &SemanticTokens) -> El {
                     |s, _| s.clear_wallpaper(),
                 )),
         )
-        .child(fit_strip);
+        .child(mode_strip);
+    if let Some(target_strip) = wallpaper_target_selector(state, look) {
+        controls = controls.child(target_strip);
+    }
+    controls = controls.child(fit_strip);
 
     option_row(
         look,
         RowSpec::new(
             "desktop-wallpaper",
             "Desktop wallpaper",
-            "Per-theme backdrop image and scaling mode (remembered per theme in wallpapers.toml).",
+            "Per-theme backdrop image, multi-monitor mode, and scaling (remembered per theme in wallpapers.toml).",
         ),
         controls,
     )
@@ -533,4 +678,45 @@ fn tokens_swatch(look: &KylverLook, tokens: &SemanticTokens, selected: bool) -> 
         .border(width, border)
         .a11y_hidden()
         .children(pills)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use kylver_protocol::ipc::OutputSummary;
+    use kylver_tokens::{MonitorSelector, OutputWallpaperEntry};
+
+    use super::*;
+    use crate::host::{InMemorySettingsHost, KylverSettingsHost};
+    use crate::state::SettingsPage;
+
+    #[test]
+    fn per_monitor_wallpaper_prefers_compositor_resolved_output_over_shadowed_entry() {
+        let host: Arc<dyn KylverSettingsHost> = Arc::new(InMemorySettingsHost::new());
+        let mut state = SettingsState::new(host, SettingsPage::Appearance);
+        state.theme_snapshot.wallpaper_config.mode = WallpaperMode::PerMonitor;
+        state.theme_snapshot.wallpaper_config.outputs = vec![OutputWallpaperEntry {
+            monitor: MonitorSelector::by_connector("DP-1"),
+            path: "/wp/shadowed-connector.png".to_owned(),
+            fit: WallpaperFit::Stretch,
+        }];
+        state.wallpaper_target_output = Some("DP-1".to_owned());
+        state.displays.outputs = vec![OutputSummary {
+            name: "DP-1".to_owned(),
+            enabled: true,
+            wallpaper: Some("/wp/resolved-edid.png".to_owned()),
+            wallpaper_fit: Some(WallpaperFit::Contain),
+            ..OutputSummary::default()
+        }];
+
+        let tokens = &state.theme_snapshot.tokens;
+        assert_eq!(active_wallpaper_fit(&state, tokens), WallpaperFit::Contain);
+        assert_eq!(active_wallpaper_label(&state, tokens), "Resolved Edid");
+
+        state.displays.outputs[0].wallpaper = None;
+        state.displays.outputs[0].wallpaper_fit = None;
+        assert_eq!(active_wallpaper_fit(&state, tokens), WallpaperFit::Stretch);
+        assert_eq!(active_wallpaper_label(&state, tokens), "Shadowed Connector");
+    }
 }

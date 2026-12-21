@@ -10,9 +10,10 @@ use kylver_tokens::Rgba;
 use serde::{Deserialize, Serialize};
 
 pub use kylver_tokens::{
-    BUNDLED_PRESET_NAMES, DEFAULT_PRESET_NAME, SUPPORTED_WALLPAPER_EXTENSIONS, SYSTEM_THEME_PATH,
-    SYSTEM_THEMES_DIR, SYSTEM_WALLPAPERS_DIR, SemanticTokens, ThemeCatalogInfo, ThemeOverride,
-    ThemeSnapshot, ThemeStore, ThemeWallpaperSelection, WallpaperEntry, WallpaperFit,
+    BUNDLED_PRESET_NAMES, DEFAULT_PRESET_NAME, OutputWallpaperEntry,
+    SUPPORTED_WALLPAPER_EXTENSIONS, SYSTEM_THEME_PATH, SYSTEM_THEMES_DIR, SYSTEM_WALLPAPERS_DIR,
+    SemanticTokens, ThemeCatalogInfo, ThemeOverride, ThemeSnapshot, ThemeStore,
+    ThemeWallpaperSelection, WallpaperEntry, WallpaperFit, WallpaperImage, WallpaperMode,
     WallpaperState, available_theme_catalog_in_dirs, available_theme_names_in_dirs,
     bundled_preset_names, bundled_presets, default_themes_dirs, default_wallpaper_dirs,
     discover_wallpapers_in_dirs, is_supported_wallpaper_path, normalize_theme_slug,
@@ -78,6 +79,75 @@ pub fn validate_theme_slug(slug: &str) -> Result<&str, ServiceError> {
 
 fn contains_path_syntax(slug: &str) -> bool {
     slug.contains(['/', '\\', '\0']) || slug.contains("..")
+}
+
+fn validate_wallpaper_file(path: &str) -> Result<String, ServiceError> {
+    let raw = Path::new(path.trim());
+    if !raw.is_file() {
+        return Err(ServiceError::Config(format!(
+            "wallpaper file not found: {}",
+            raw.display()
+        )));
+    }
+    if !is_supported_wallpaper_path(raw) {
+        return Err(ServiceError::Config(format!(
+            "unsupported wallpaper format: {}",
+            raw.display()
+        )));
+    }
+    let canonical = std::fs::canonicalize(raw).unwrap_or_else(|_| raw.to_path_buf());
+    Ok(canonical.to_string_lossy().into_owned())
+}
+
+fn apply_service_wallpaper_write(
+    entry: &mut ThemeWallpaperSelection,
+    (is_all, target, effective_mode): (bool, Option<&str>, WallpaperMode),
+    canon_str: &str,
+    fit: Option<WallpaperFit>,
+    mode: Option<WallpaperMode>,
+) {
+    if let Some(m) = mode {
+        entry.mode = m;
+    }
+    match (is_all, target, effective_mode) {
+        (true, _, WallpaperMode::Span) => {
+            entry.path = canon_str.to_owned();
+            entry.fit = fit.unwrap_or(entry.fit);
+            let span_fit = fit
+                .or_else(|| entry.span.as_ref().map(|s| s.fit))
+                .unwrap_or(entry.fit);
+            entry.span = Some(WallpaperImage {
+                path: canon_str.to_owned(),
+                fit: span_fit,
+            });
+        }
+        (true, _, _) | (false, None, WallpaperMode::Same | WallpaperMode::PerMonitor) => {
+            entry.path = canon_str.to_owned();
+            entry.fit = fit.unwrap_or(entry.fit);
+        }
+        (false, None, WallpaperMode::Span) => {
+            let span_fit = fit
+                .or_else(|| entry.span.as_ref().map(|s| s.fit))
+                .unwrap_or(entry.fit);
+            entry.span = Some(WallpaperImage {
+                path: canon_str.to_owned(),
+                fit: span_fit,
+            });
+        }
+        (false, Some(name), _) => {
+            let selector = kylver_tokens::MonitorSelector::by_connector(name);
+            let out_fit = fit
+                .or_else(|| {
+                    entry
+                        .outputs
+                        .iter()
+                        .find(|e| e.monitor == selector)
+                        .map(|e| e.fit)
+                })
+                .unwrap_or(entry.fit);
+            entry.set_output(selector, canon_str.to_owned(), out_fit);
+        }
+    }
 }
 
 /// 15-color hex palette summary derived from [`SemanticTokens`] matching
@@ -487,10 +557,17 @@ impl ThemeService {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let store_rev = self.store.revision();
                 let revision = guard.next_revision(store_rev);
+                let wallpaper_config = self
+                    .store
+                    .wallpaper_state()
+                    .get(&resolved_slug)
+                    .cloned()
+                    .unwrap_or_default();
                 let preview = ThemeSnapshot {
                     tokens,
                     revision,
                     active_preset: resolved_slug,
+                    wallpaper_config,
                 };
                 guard.active_preview = Some(preview.clone());
                 Ok(preview)
@@ -626,39 +703,64 @@ impl ThemeService {
         path: &str,
         fit: Option<WallpaperFit>,
     ) -> Result<ThemeSnapshot, ServiceError> {
-        let raw = Path::new(path.trim());
-        if !raw.is_file() {
-            return Err(ServiceError::Config(format!(
-                "wallpaper file not found: {}",
-                raw.display()
-            )));
-        }
-        if !is_supported_wallpaper_path(raw) {
-            return Err(ServiceError::Config(format!(
-                "unsupported wallpaper format: {}",
-                raw.display()
-            )));
-        }
-        let canonical = std::fs::canonicalize(raw).unwrap_or_else(|_| raw.to_path_buf());
-        let canon_str = canonical.to_string_lossy().into_owned();
+        self.set_wallpaper_targeted(path, fit, None, None)
+    }
+
+    pub fn set_wallpaper_mode(&self, mode: WallpaperMode) -> Result<ThemeSnapshot, ServiceError> {
         let active_preset = self.store.snapshot().active_preset.clone();
         if self.store.wallpaper_state_path().is_some() {
-            match self
-                .store
-                .persist_user_wallpaper(&active_preset, Some(&canon_str), fit)
-            {
-                Ok(()) => {
-                    let next = (*self.store.reload()).clone();
-                    return Ok(self.finish_committed_update(next));
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        wallpaper = %canon_str,
-                        error = %err,
-                        "failed to persist wallpaper selection; applying in memory"
+            self.store
+                .persist_user_wallpaper_mode(&active_preset, mode)
+                .map_err(|err| {
+                    ServiceError::Config(format!("failed to persist wallpaper mode: {err}"))
+                })?;
+        }
+        let next = (*self.store.reload()).clone();
+        Ok(self.finish_committed_update(next))
+    }
+
+    pub fn set_wallpaper_targeted(
+        &self,
+        path: &str,
+        fit: Option<WallpaperFit>,
+        output: Option<&str>,
+        mode: Option<WallpaperMode>,
+    ) -> Result<ThemeSnapshot, ServiceError> {
+        let canon_str = validate_wallpaper_file(path)?;
+        let snap = self.store.snapshot();
+        let active_preset = snap.active_preset.clone();
+        let effective_mode = mode.unwrap_or(snap.wallpaper_config.mode);
+        let target = output.map(str::trim).filter(|s| !s.is_empty());
+        let is_all = target.is_some_and(|s| s.eq_ignore_ascii_case("all"));
+        if !is_all && target.is_some() && effective_mode == WallpaperMode::Span {
+            return Err(ServiceError::Config(
+                "cannot combine output target with span mode (use \"all\" or omit output)"
+                    .to_owned(),
+            ));
+        }
+
+        if self.store.wallpaper_state_path().is_some() {
+            let clear_theme_toml = is_all
+                || (target.is_none()
+                    && matches!(
+                        effective_mode,
+                        WallpaperMode::Same | WallpaperMode::PerMonitor
+                    ));
+            self.store
+                .persist_user_wallpaper_update(&active_preset, clear_theme_toml, |entry| {
+                    apply_service_wallpaper_write(
+                        entry,
+                        (is_all, target, effective_mode),
+                        &canon_str,
+                        fit,
+                        mode,
                     );
-                }
-            }
+                })
+                .map_err(|err| {
+                    ServiceError::Config(format!("failed to persist wallpaper selection: {err}"))
+                })?;
+            let next = (*self.store.reload()).clone();
+            return Ok(self.finish_committed_update(next));
         }
         let next = (*self.store.apply_override(&ThemeOverride {
             wallpaper: Some(canon_str),
@@ -666,6 +768,38 @@ impl ThemeService {
             ..ThemeOverride::default()
         }))
         .clone();
+        Ok(self.finish_committed_update(next))
+    }
+
+    pub fn clear_wallpaper_targeted(
+        &self,
+        output: Option<&str>,
+    ) -> Result<ThemeSnapshot, ServiceError> {
+        let snap = self.store.snapshot();
+        let active_preset = snap.active_preset.clone();
+        let current_mode = snap.wallpaper_config.mode;
+        let target = output.map(str::trim).filter(|s| !s.is_empty());
+        let is_all = target.is_some_and(|s| s.eq_ignore_ascii_case("all"));
+        if self.store.wallpaper_state_path().is_some() {
+            let res = match (is_all, target, current_mode) {
+                (true, _, _) | (false, None, WallpaperMode::Same | WallpaperMode::PerMonitor) => {
+                    self.store
+                        .persist_user_wallpaper(&active_preset, None, None)
+                }
+                (false, None, WallpaperMode::Span) => {
+                    self.store
+                        .persist_user_span_wallpaper(&active_preset, None, None)
+                }
+                (false, Some(name), _) => self.store.persist_user_output_wallpaper(
+                    &active_preset,
+                    kylver_tokens::MonitorSelector::by_connector(name),
+                    None,
+                    None,
+                ),
+            };
+            res.map_err(|err| ServiceError::Config(format!("failed to clear wallpaper: {err}")))?;
+        }
+        let next = (*self.store.reload()).clone();
         Ok(self.finish_committed_update(next))
     }
 

@@ -222,3 +222,33 @@ fn assert_glow(snap: &ThemeSnapshot) {
     assert_eq!(snap.tokens.effects.glow_enabled, Some(false));
     assert!(snap.tokens.effects.bar_glow);
 }
+
+#[test]
+fn persist_user_wallpaper_update_leaves_wallpapers_toml_untouched_when_theme_toml_is_malformed() {
+    let dir = TempDir::new().expect("tempdir");
+    let theme_path = dir.path().join("theme.toml");
+    let state_path = dir.path().join("wallpapers.toml");
+
+    let initial_wallpapers = "[themes.nord]\npath = \"/wp/original.png\"\nfit = \"cover\"\n";
+    fs::write(&state_path, initial_wallpapers).expect("write initial wallpapers.toml");
+    fs::write(&theme_path, "preset = [unclosed\n").expect("write malformed theme.toml");
+
+    let store = ThemeStore::load_from_paths_full(
+        None,
+        Some(theme_path),
+        Vec::new(),
+        Some(state_path.clone()),
+        Vec::new(),
+    );
+
+    let err = store
+        .persist_user_wallpaper_update("nord", true, |entry| {
+            entry.path = "/wp/should-not-persist.png".to_owned();
+            entry.fit = WallpaperFit::Stretch;
+        })
+        .expect_err("malformed theme.toml must fail");
+    assert!(matches!(err, TokenError::InvalidToml(_)));
+
+    let after = fs::read_to_string(&state_path).expect("read wallpapers.toml");
+    assert_eq!(after, initial_wallpapers);
+}

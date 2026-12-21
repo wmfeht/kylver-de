@@ -61,17 +61,17 @@ pub use panel_runtime::{
 };
 pub use session_lock::{
     DEFAULT_RUNE_FRAME_ACK_TIMEOUT, LockAuthOutcome, LockFontSetupFn, LockMediaInfo,
-    LockOutputRecord, LockPhase, LockPowerAction, LockPowerExecutor, LockRequestReply,
-    LockRuntimeConfig, LockShakeAnimation, LockStateMachine, LockStatusSnapshot, LockSurfaceState,
-    LockUiAction, LockViewFn, MAX_AVATAR_DECODE_ALLOC, MAX_AVATAR_DIM, MAX_AVATAR_FILE_BYTES,
-    MAX_BLURRED_WALLPAPER_HEIGHT, MAX_BLURRED_WALLPAPER_WIDTH, MAX_DISPLAYED_PASSWORD_DOTS,
-    MAX_PASSWORD_CHARS, MAX_TARGET_RENDER_DIM, MAX_UNBLURRED_WALLPAPER_HEIGHT,
-    MAX_UNBLURRED_WALLPAPER_WIDTH, MAX_WALLPAPER_DECODE_ALLOC, MAX_WALLPAPER_DIM,
-    MAX_WALLPAPER_FILE_BYTES, NativeSessionLocker, POWER_CONFIRM_WINDOW, PowerConfirmState,
-    PowerTapOutcome, RgbaImageBuffer, SHAKE_AMPLITUDE_PX, SHAKE_ANIMATION_DURATION,
-    SessionLockError, WallpaperBackdrop, current_hostname, default_lock_view,
-    dispatch_logind_power_action, is_valid_lock_configure_dimensions, is_video_extension,
-    load_bounded_avatar,
+    LockOutputRecord, LockOutputWallpaper, LockPhase, LockPowerAction, LockPowerExecutor,
+    LockRequestReply, LockRuntimeConfig, LockShakeAnimation, LockStateMachine, LockStatusSnapshot,
+    LockSurfaceState, LockUiAction, LockViewFn, LockWallpaperCache, MAX_AVATAR_DECODE_ALLOC,
+    MAX_AVATAR_DIM, MAX_AVATAR_FILE_BYTES, MAX_BLURRED_WALLPAPER_HEIGHT,
+    MAX_BLURRED_WALLPAPER_WIDTH, MAX_DISPLAYED_PASSWORD_DOTS, MAX_PASSWORD_CHARS,
+    MAX_TARGET_RENDER_DIM, MAX_UNBLURRED_WALLPAPER_HEIGHT, MAX_UNBLURRED_WALLPAPER_WIDTH,
+    MAX_WALLPAPER_DECODE_ALLOC, MAX_WALLPAPER_DIM, MAX_WALLPAPER_FILE_BYTES, NativeSessionLocker,
+    POWER_CONFIRM_WINDOW, PowerConfirmState, PowerTapOutcome, RgbaImageBuffer, SHAKE_AMPLITUDE_PX,
+    SHAKE_ANIMATION_DURATION, SessionLockError, WallpaperBackdrop, current_hostname,
+    default_lock_view, dispatch_logind_power_action, is_valid_lock_configure_dimensions,
+    is_video_extension, load_bounded_avatar,
 };
 pub use signals::{ReceivedSignal, ShutdownSignalWatcher, SignalTrigger};
 pub use surface::{

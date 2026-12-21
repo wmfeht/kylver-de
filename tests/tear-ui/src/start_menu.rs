@@ -262,6 +262,7 @@ fn blank_shell_snapshot() -> ShellSnapshot {
             tokens: kylver_tokens::SemanticTokens::dark_default(),
             revision: 1,
             active_preset: "kylver-dark".to_owned(),
+            wallpaper_config: Default::default(),
         },
         decoration: Default::default(),
         config: Default::default(),

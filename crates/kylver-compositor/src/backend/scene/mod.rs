@@ -307,6 +307,11 @@ impl StageBSceneHost {
         self.wallpapers.is_animating()
     }
 
+    #[must_use]
+    pub fn span_debounce_deadline(&self) -> Option<std::time::Instant> {
+        self.wallpapers.span_debounce_deadline()
+    }
+
     /// Clears all cached Luau decoration plans and external-view bindings (used on `GPU_LOST`).
     pub fn clear_decorations(&mut self) {
         self.window_decorations.clear();

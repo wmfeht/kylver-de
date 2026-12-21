@@ -27,10 +27,10 @@ local function positive(value: any, fallback: number): number
 	return if type(value) == "number" and value > 0 then value else fallback
 end
 
-local function compute_metrics(mon_w: number, mon_h: number, has_rail: boolean)
+local function compute_metrics(mon_w: number, mon_h: number, has_rail: boolean, extra_h: number)
 	-- Match the frameless modal envelope and leave a visible strip of each neighbour.
 	local max_w = math.floor(mon_w * 0.94)
-	local max_h = math.floor(mon_h * 0.85) - (if has_rail then RAIL_GAP + RAIL_HEIGHT else 0)
+	local max_h = math.floor(mon_h * 0.85) - (if has_rail then RAIL_GAP + RAIL_HEIGHT else 0) - extra_h
 	local preferred_w = math.clamp(mon_w * 0.40, 440, 660)
 	-- Collapse the shadow margins to 8px above and 16px below before scaling down.
 	local hero_w = math.max(1, math.floor(math.min(preferred_w, max_w * 0.8, (max_h - 24) * 16 / 9)))
@@ -45,7 +45,7 @@ local function compute_metrics(mon_w: number, mon_h: number, has_rail: boolean)
 	}
 end
 
-type Metrics = typeof(compute_metrics(1920, 1080, true))
+type Metrics = typeof(compute_metrics(1920, 1080, true, 0))
 
 local function card_transform(delta: number, metrics: Metrics): CardTransform
 	local hero_w = metrics.hero_w
@@ -187,6 +187,116 @@ local function render_dot_rail(state: WallpaperPickerState, selected: number, mo
 	}, dots)
 end
 
+local MODE_OPTIONS = {
+	{ id = "same", label = "Same" },
+	{ id = "per-monitor", label = "Per Monitor" },
+	{ id = "span", label = "Span" },
+}
+
+local function render_pill_button(
+	key: string,
+	label: string,
+	active: boolean,
+	action_id: string,
+	payload: any,
+	corner_radius: number
+): any
+	local pill_radius = if corner_radius <= 0 then 0 else 999
+	return ui.box({
+		key = key,
+		padding = { v = 5, h = 12 },
+		radius = pill_radius,
+		bg = if active then "surface.accent" else "surface.raised",
+		border = if active then nil else { width = 1, color = "border.subtle" },
+		on_press = ui.action(action_id, payload),
+	}, {
+		ui.text(label, {
+			font_size = 12,
+			font_weight = if active then "semibold" else "normal",
+			color = if active then "surface.base" else "text.base",
+			align = "center",
+		}),
+	})
+end
+
+local function render_mode_controls(state: WallpaperPickerState, modal_ctx: any): any?
+	local corner_radius: number = if type(modal_ctx.corner_radius) == "number"
+		then modal_ctx.corner_radius
+		else 10
+	local mode_pills: { any } = {}
+	for _, opt in ipairs(MODE_OPTIONS) do
+		table.insert(
+			mode_pills,
+			render_pill_button(
+				"wp-mode:" .. opt.id,
+				opt.label,
+				state.mode == opt.id,
+				"set_mode",
+				{ mode = opt.id },
+				corner_radius
+			)
+		)
+	end
+	local rows: { any } = {
+		ui.row({
+			key = "wp-mode-switch",
+			gap = 6,
+			align = "center",
+			justify = "center",
+			padding = { v = 4, h = 8 },
+			radius = resolve_radius(corner_radius, 12),
+			bg = "surface.base",
+			surface_effects = "panel",
+		}, mode_pills),
+	}
+
+	if state.mode == "per-monitor" and #state.outputs > 1 then
+		local out_pills: { any } = {
+			render_pill_button(
+				"wp-target:all",
+				"All",
+				state.target_output == "all",
+				"set_target_output",
+				{ output = "all" },
+				corner_radius
+			),
+		}
+		for _, name in ipairs(state.outputs) do
+			table.insert(
+				out_pills,
+				render_pill_button(
+					"wp-target:" .. name,
+					name,
+					state.target_output == name,
+					"set_target_output",
+					{ output = name },
+					corner_radius
+				)
+			)
+		end
+		table.insert(
+			rows,
+			ui.row({
+				key = "wp-output-selector",
+				gap = 6,
+				align = "center",
+				justify = "center",
+				padding = { v = 4, h = 8 },
+				radius = resolve_radius(corner_radius, 12),
+				bg = "surface.base",
+				surface_effects = "panel",
+			}, out_pills)
+		)
+	end
+
+	return ui.col({
+		key = "wp-mode-controls",
+		align = "center",
+		justify = "center",
+		gap = 6,
+	}, rows)
+end
+
 function Carousel.render(state: WallpaperPickerState, modal_ctx: any): any
 	local mon_w = positive(modal_ctx.monitor_width, 1920)
 	local total = #state.wallpapers
@@ -230,7 +340,9 @@ function Carousel.render(state: WallpaperPickerState, modal_ctx: any): any
 		})
 	end
 
-	local metrics = compute_metrics(mon_w, positive(modal_ctx.monitor_height, 1080), total > 1)
+	local has_output_strip = state.mode == "per-monitor" and #state.outputs > 1
+	local mode_extra_h = RAIL_GAP + 36 + (if has_output_strip then 42 else 0)
+	local metrics = compute_metrics(mon_w, positive(modal_ctx.monitor_height, 1080), total > 1, mode_extra_h)
 	local hero_w, hero_h = metrics.hero_w, metrics.hero_h
 	local stage_w, stage_h = metrics.stage_w, metrics.stage_h
 	state.last_hero_w = hero_w
@@ -275,6 +387,11 @@ function Carousel.render(state: WallpaperPickerState, modal_ctx: any): any
 	local dot_rail = render_dot_rail(state, selected, modal_ctx)
 	if dot_rail ~= nil then
 		table.insert(column_children, dot_rail)
+	end
+
+	local mode_controls = render_mode_controls(state, modal_ctx)
+	if mode_controls ~= nil then
+		table.insert(column_children, mode_controls)
 	end
 
 	return ui.col({

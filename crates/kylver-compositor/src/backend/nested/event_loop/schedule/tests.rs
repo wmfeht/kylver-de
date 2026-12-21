@@ -273,3 +273,32 @@ fn replacing_a_blocked_recording_does_not_inherit_backpressure() {
     assert_eq!(pace.timeout(now, replacement, &[]), Duration::ZERO);
     assert_eq!(pace.take_work(now, replacement), Work::Recording);
 }
+
+#[test]
+fn expired_span_debounce_does_not_spin_while_frame_paced() {
+    let start = Instant::now();
+    let mut pace = FramePace::new(start);
+    assert!(pace.take_frame(start));
+    let now = start + Duration::from_millis(6);
+    let expected_remaining = Duration::from_millis(10);
+    assert_eq!(pace.remaining(now), expected_remaining);
+
+    let expired_debounce = pace.frame_gated_wait(now, start);
+    assert_eq!(
+        pace.timeout(now, None, &[Some(expired_debounce)]),
+        expected_remaining
+    );
+
+    let future_debounce = pace.frame_gated_wait(now, now + Duration::from_millis(150));
+    assert_eq!(
+        pace.timeout(now, None, &[Some(future_debounce)]),
+        expected_remaining
+    );
+
+    let due_now = start + NESTED_FRAME_INTERVAL;
+    let ready_debounce = pace.frame_gated_wait(due_now, start);
+    assert_eq!(
+        pace.timeout(due_now, None, &[Some(ready_debounce)]),
+        Duration::ZERO
+    );
+}

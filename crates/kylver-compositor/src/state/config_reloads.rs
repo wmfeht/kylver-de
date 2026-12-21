@@ -172,7 +172,10 @@ impl KylverState {
         }
         let prev = self.theme_store.snapshot();
         let next = self.theme_store.reload();
-        if prev.tokens == next.tokens && prev.active_preset == next.active_preset {
+        if prev.tokens == next.tokens
+            && prev.active_preset == next.active_preset
+            && prev.wallpaper_config == next.wallpaper_config
+        {
             return;
         }
         info!(

@@ -102,6 +102,93 @@ fn wallpaper_picker_timer_failure_activates_immediate_direct_fallback() {
     );
 }
 
+#[test]
+fn wallpaper_picker_renders_mode_switch_and_targets_opened_monitor() {
+    let bridge = Arc::new(RealisticMockHostBridge::default());
+    let mut mgr = bundled_manager(bridge.clone());
+    assert!(mgr.discover_and_load().is_empty());
+
+    let modal_ctx = ModalCtx {
+        monitor_name: "DP-2".to_owned(),
+        corner_radius: 8.0,
+        ..default_test_modal_ctx()
+    };
+    let open = mgr
+        .on_modal_open("kylver.wallpaper-picker", json!({}), &modal_ctx)
+        .expect("open picker");
+    assert!(!open.cancel);
+
+    let tree = mgr
+        .render_modal("kylver.wallpaper-picker", &modal_ctx)
+        .expect("render picker");
+    let mut keys = Vec::new();
+    collect_node_keys(&tree, &mut keys);
+    assert!(keys.contains(&"wp-mode:same"), "keys={keys:?}");
+    assert!(keys.contains(&"wp-mode:per-monitor"), "keys={keys:?}");
+    assert!(keys.contains(&"wp-mode:span"), "keys={keys:?}");
+
+    mgr.on_action(
+        "kylver.wallpaper-picker",
+        "set_mode",
+        json!({ "mode": "per-monitor" }),
+    )
+    .expect("set_mode action");
+    assert!(mgr.on_modal_key("kylver.wallpaper-picker", json!({ "key": "Enter" })));
+
+    let state = bridge.lock_state();
+    assert!(
+        state
+            .service_calls
+            .iter()
+            .any(|(ext, dom, method, params)| {
+                ext == "kylver.wallpaper-picker"
+                    && *dom == ServiceDomain::Theme
+                    && method == "set_wallpaper_mode"
+                    && params.to_string().contains("per-monitor")
+            })
+    );
+    assert!(
+        state
+            .service_calls
+            .iter()
+            .any(|(ext, dom, method, params)| {
+                ext == "kylver.wallpaper-picker"
+                    && *dom == ServiceDomain::Theme
+                    && method == "set_background"
+                    && params.to_string().contains("DP-2")
+                    && params.to_string().contains("per-monitor")
+            })
+    );
+}
+
+fn collect_node_keys<'a>(node: &'a ViewNode, out: &mut Vec<&'a str>) {
+    let key = match node {
+        ViewNode::Box { props, .. }
+        | ViewNode::Row { props, .. }
+        | ViewNode::Col { props, .. }
+        | ViewNode::Stack { props, .. }
+        | ViewNode::Scroll { props, .. }
+        | ViewNode::Text { props, .. }
+        | ViewNode::Button { props, .. } => props.events.key.as_deref(),
+        _ => None,
+    };
+    if let Some(k) = key {
+        out.push(k);
+    }
+    match node {
+        ViewNode::Box { children, .. }
+        | ViewNode::Row { children, .. }
+        | ViewNode::Col { children, .. }
+        | ViewNode::Stack { children, .. }
+        | ViewNode::Scroll { children, .. } => {
+            for child in children {
+                collect_node_keys(child, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn collect_image_sources<'a>(node: &'a ViewNode, out: &mut Vec<&'a str>) {
     match node {
         ViewNode::Image { source, .. } => out.push(source.as_str()),

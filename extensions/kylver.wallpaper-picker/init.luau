@@ -185,12 +185,65 @@ local function step_selection(state: WallpaperPickerState, delta: number)
 	end
 end
 
+local function fetch_wallpaper_mode(): string
+	local ok, result = pcall(shell.theme.wallpaper_mode)
+	if ok and (result == "same" or result == "per-monitor" or result == "span") then
+		return result
+	end
+	return "same"
+end
+
+local function fetch_output_names(): { string }
+	local out: { string } = {}
+	local ok, result = pcall(shell.monitor.call, "outputs", nil)
+	if not ok or type(result) ~= "table" then
+		return out
+	end
+	for _, item in ipairs(result :: { any }) do
+		if type(item) == "table" then
+			local row: { [string]: any } = item
+			local enabled = row.enabled ~= false
+			local mirror_of = row.mirror_of
+			local is_independent = enabled and (mirror_of == nil or mirror_of == "")
+			local name = if type(row.name) == "string" then row.name else ""
+			if is_independent and name ~= "" then
+				table.insert(out, name)
+			end
+		end
+	end
+	return out
+end
+
+local function resolve_initial_target(outputs: { string }, opened_monitor: string?): string?
+	if type(opened_monitor) == "string" and opened_monitor ~= "" then
+		for _, name in ipairs(outputs) do
+			if name == opened_monitor then
+				return name
+			end
+		end
+		return opened_monitor
+	end
+	if #outputs > 0 then
+		return outputs[1]
+	end
+	return nil
+end
+
 local function apply_selected(state: WallpaperPickerState, keep_open: boolean)
 	local entry = current_entry(state)
 	if entry == nil then
 		return
 	end
-	pcall(shell.theme.set_background, entry.path)
+	if state.mode == "per-monitor" and type(state.target_output) == "string" and state.target_output ~= "" then
+		pcall(shell.theme.set_background, entry.path, {
+			output = state.target_output,
+			mode = state.mode,
+		})
+	elseif state.mode == "span" then
+		pcall(shell.theme.set_background, entry.path, { mode = "span" })
+	else
+		pcall(shell.theme.set_background, entry.path, nil)
+	end
 	if not keep_open then
 		pcall(shell.ui.close_modal, MODAL_ID, "apply")
 	end
@@ -204,6 +257,7 @@ function M.init(ctx: any): WallpaperPickerState
 
 	local opts: BackgroundsOpts = {}
 	local wallpapers = fetch_wallpapers(opts)
+	local outputs = fetch_output_names()
 	return {
 		wallpapers = wallpapers,
 		selected = find_active_index(wallpapers),
@@ -214,6 +268,9 @@ function M.init(ctx: any): WallpaperPickerState
 		allow_direct_fallback = {},
 		fallback_timer_id = nil,
 		opened = false,
+		mode = fetch_wallpaper_mode(),
+		outputs = outputs,
+		target_output = resolve_initial_target(outputs, nil),
 	}
 end
 
@@ -221,7 +278,7 @@ function M.on_config_changed(state: WallpaperPickerState, new_config: any)
 	state.diffuse_backdrop = resolve_diffuse_backdrop(new_config)
 end
 
-function M.on_open(state: WallpaperPickerState, args: any, _modal_ctx: any): any
+function M.on_open(state: WallpaperPickerState, args: any, modal_ctx: any): any
 	local opts: BackgroundsOpts = {}
 	if type(args) == "table" then
 		if type(args.theme) == "string" and args.theme ~= "" then
@@ -238,6 +295,12 @@ function M.on_open(state: WallpaperPickerState, args: any, _modal_ctx: any): any
 	state.wallpapers = fetch_wallpapers(opts)
 	state.selected = find_active_index(state.wallpapers)
 	state.drag_start_index = nil
+	state.mode = fetch_wallpaper_mode()
+	state.outputs = fetch_output_names()
+	local opened_mon = if type(modal_ctx) == "table" and type(modal_ctx.monitor_name) == "string"
+		then modal_ctx.monitor_name
+		else nil
+	state.target_output = resolve_initial_target(state.outputs, opened_mon)
 
 	prefetch_window(state)
 	return { cancel = false }
@@ -319,6 +382,19 @@ function M.on_action(state: WallpaperPickerState, action_id: string, payload: an
 		else
 			state.selected = idx
 			prefetch_window(state)
+		end
+	elseif action_id == "set_mode" then
+		if type(payload) ~= "table" or type(payload.mode) ~= "string" then
+			return
+		end
+		local next_mode = payload.mode
+		if next_mode == "same" or next_mode == "per-monitor" or next_mode == "span" then
+			state.mode = next_mode
+			pcall(shell.theme.set_wallpaper_mode, next_mode)
+		end
+	elseif action_id == "set_target_output" then
+		if type(payload) == "table" and type(payload.output) == "string" and payload.output ~= "" then
+			state.target_output = payload.output
 		end
 	elseif action_id == "select_dot" then
 		if type(payload) == "table" and type(payload.index) == "number" then
