@@ -520,6 +520,7 @@ fn new_test_host_with_hub(
         bar_anchors: Arc::new(BarAnchorRegistry::new()),
         popups: Arc::new(Mutex::new(PopupCoordinator::new())),
         active_modal: ActiveModalState::new(),
+        ext_configs: Arc::new(Mutex::new(std::collections::HashMap::new())),
         extensions: None,
         tooltips: Arc::new(TooltipManager::new()),
         idle_daemon,

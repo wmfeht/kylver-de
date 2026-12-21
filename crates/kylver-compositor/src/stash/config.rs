@@ -354,7 +354,7 @@ struct PartialBarLayoutEnvelope {
     layout: Option<PartialBarZones>,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 struct PartialBarZones {
     left: Option<Vec<String>>,
@@ -367,6 +367,24 @@ struct PartialBarZones {
 }
 
 impl PartialBarZones {
+    fn merge_from(&mut self, layer: Self) {
+        if layer.left.is_some() {
+            self.left = layer.left;
+        }
+        if layer.center_begin.is_some() {
+            self.center_begin = layer.center_begin;
+        }
+        if layer.center.is_some() {
+            self.center = layer.center;
+        }
+        if layer.center_end.is_some() {
+            self.center_end = layer.center_end;
+        }
+        if layer.right.is_some() {
+            self.right = layer.right;
+        }
+    }
+
     fn contains(&self, widget_id: &str) -> bool {
         [
             self.left.as_deref(),
@@ -398,23 +416,23 @@ impl PerfTelemetryConfig {
 
     pub fn from_toml_str(raw: &str) -> Result<Self, toml::de::Error> {
         let env: PerfTelemetryEnvelope = toml::from_str(raw)?;
-        let mut mounted = false;
+        let mut layout = PartialBarZones::default();
         let mut disabled = false;
-        Self::apply_envelope(env, &mut mounted, &mut disabled);
+        Self::apply_envelope(env, &mut layout, &mut disabled);
         Ok(Self {
-            enabled: mounted && !disabled,
+            enabled: layout.contains(Self::PERF_EXT_ID) && !disabled,
         })
     }
 
     #[must_use]
     pub fn load_layered(paths: &[PathBuf]) -> Self {
-        let mut mounted = false;
+        let mut layout = PartialBarZones::default();
         let mut disabled = false;
         apply_layers(paths, "perf telemetry", |env: PerfTelemetryEnvelope| {
-            Self::apply_envelope(env, &mut mounted, &mut disabled);
+            Self::apply_envelope(env, &mut layout, &mut disabled);
         });
         Self {
-            enabled: mounted && !disabled,
+            enabled: layout.contains(Self::PERF_EXT_ID) && !disabled,
         }
     }
 
@@ -423,9 +441,13 @@ impl PerfTelemetryConfig {
         Self::load_layered(&default_layers())
     }
 
-    fn apply_envelope(env: PerfTelemetryEnvelope, mounted: &mut bool, disabled: &mut bool) {
-        if let Some(layout) = env.bar.and_then(|b| b.layout) {
-            *mounted = layout.contains(Self::PERF_EXT_ID);
+    fn apply_envelope(
+        env: PerfTelemetryEnvelope,
+        layout: &mut PartialBarZones,
+        disabled: &mut bool,
+    ) {
+        if let Some(layer_layout) = env.bar.and_then(|b| b.layout) {
+            layout.merge_from(layer_layout);
         }
         if let Some(list) = env.extensions.and_then(|e| e.disabled) {
             *disabled = list.iter().any(|id| id.trim() == Self::PERF_EXT_ID);
@@ -549,6 +571,49 @@ disabled = ["kylver.perf"]
             )
             .expect("disabled perf")
             .enabled
+        );
+    }
+
+    #[test]
+    fn perf_telemetry_config_merges_partial_bar_layout_zones_across_layers() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let base = dir.path().join("base.toml");
+        let user_left = dir.path().join("user-left.toml");
+        let user_right = dir.path().join("user-right.toml");
+
+        fs::write(
+            &base,
+            r#"
+[bar.layout]
+left = ["kylver.workspaces"]
+right = ["kylver.tray", "kylver.perf"]
+"#,
+        )
+        .expect("write base");
+        fs::write(
+            &user_left,
+            r#"
+[bar.layout]
+left = ["kylver.launcher", "kylver.workspaces"]
+"#,
+        )
+        .expect("write user left");
+        fs::write(
+            &user_right,
+            r#"
+[bar.layout]
+right = ["kylver.tray"]
+"#,
+        )
+        .expect("write user right");
+
+        assert!(
+            PerfTelemetryConfig::load_layered(&[base.clone(), user_left.clone()]).enabled,
+            "overriding only [bar.layout].left must preserve base [bar.layout].right"
+        );
+        assert!(
+            !PerfTelemetryConfig::load_layered(&[base, user_left, user_right]).enabled,
+            "overriding [bar.layout].right without kylver.perf must disable telemetry"
         );
     }
 }

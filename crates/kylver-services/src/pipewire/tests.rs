@@ -253,37 +253,76 @@ fn accumulator_merges_updates_and_removes_deleted_objects() {
                 "type": "PipeWire:Interface:Node",
                 "info": {
                     "state": "running",
-                    "props": { "node.name": "sink-a", "media.class": "Audio/Sink" },
+                    "props": { "node.name": "sink-a", "media.class": "Audio/Sink", "node.description": "Speakers" },
                     "params": { "Props": [{ "mute": false, "channelVolumes": [1.0] }] }
                 }
+            },
+            {
+                "id": 99,
+                "type": "PipeWire:Interface:Link",
+                "info": { "state": "active" }
+            },
+            {
+                "id": 100,
+                "type": "PipeWire:Interface:Port",
+                "info": { "direction": "out" }
             }
         ]"#,
     )
     .expect("initial");
     assert!(acc.apply_batch(initial));
     assert_eq!(acc.parse_audio().sinks[0].volume_pct, 100);
+    assert_eq!(acc.parse_audio().default_sink_id, Some(42));
 
-    let update: Vec<serde_json::Value> = serde_json::from_str(
+    let irrelevant_update: Vec<serde_json::Value> = serde_json::from_str(
+        r#"[
+            { "id": 99, "type": "PipeWire:Interface:Link", "info": { "state": "paused" } },
+            { "id": 100, "type": "PipeWire:Interface:Port", "info": null },
+            { "id": 101, "type": "PipeWire:Interface:Module", "info": {} }
+        ]"#,
+    )
+    .expect("irrelevant");
+    assert!(!acc.apply_batch(irrelevant_update));
+
+    let partial_update: Vec<serde_json::Value> = serde_json::from_str(
         r#"[{
             "id": 42,
             "type": "PipeWire:Interface:Node",
             "info": {
-                "state": "running",
-                "props": { "node.name": "sink-a", "media.class": "Audio/Sink" },
                 "params": { "Props": [{ "mute": true, "channelVolumes": [0.125] }] }
             }
         }]"#,
     )
-    .expect("update");
-    assert!(acc.apply_batch(update));
+    .expect("partial update");
+    assert!(acc.apply_batch(partial_update));
     let parsed = acc.parse_audio();
+    assert_eq!(parsed.sinks.len(), 1);
+    assert_eq!(parsed.sinks[0].name, "sink-a");
+    assert_eq!(parsed.sinks[0].description, "Speakers");
+    assert_eq!(parsed.sinks[0].state, "running");
     assert_eq!(parsed.sinks[0].volume_pct, 50);
     assert!(parsed.sinks[0].muted);
+    assert_eq!(parsed.default_sink_id, Some(42));
 
-    let removed: Vec<serde_json::Value> =
-        serde_json::from_str(r#"[{ "id": 42, "info": null }]"#).expect("removed");
-    assert!(acc.apply_batch(removed));
+    let null_prop_removal: Vec<serde_json::Value> = serde_json::from_str(
+        r#"[{
+            "id": 42,
+            "info": { "props": { "node.description": null } }
+        }]"#,
+    )
+    .expect("null prop");
+    assert!(acc.apply_batch(null_prop_removal));
+    assert_eq!(acc.parse_audio().sinks[0].description, "sink-a");
+
+    let removed_with_type: Vec<serde_json::Value> =
+        serde_json::from_str(r#"[{ "id": 42, "type": "PipeWire:Interface:Node", "info": null }]"#)
+            .expect("removed with type");
+    assert!(acc.apply_batch(removed_with_type));
     assert!(acc.parse_audio().sinks.is_empty());
+
+    let duplicate_remove: Vec<serde_json::Value> =
+        serde_json::from_str(r#"[{ "id": 42, "info": null }]"#).expect("duplicate remove");
+    assert!(!acc.apply_batch(duplicate_remove));
 }
 
 #[cfg(unix)]
@@ -360,6 +399,7 @@ fn start_falls_back_to_polling_when_monitor_exits_without_output() {
         &script,
         r#"#!/bin/sh
 if [ "$1" = "--monitor" ]; then
+    echo "pw-dump: unrecognized option '--monitor'" >&2
     exit 1
 fi
 cat <<'EOF'
@@ -393,4 +433,69 @@ EOF
     running.store(false, Ordering::Release);
     svc.stop();
     rt.block_on(task).expect("join fallback task");
+}
+
+#[cfg(unix)]
+#[test]
+fn monitor_retries_after_transient_connect_failure() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let marker = dir.path().join("attempted");
+    let script = dir.path().join("mock-pw-dump-transient.sh");
+    let body = format!(
+        r#"#!/bin/sh
+if [ ! -f "{0}" ]; then
+    touch "{0}"
+    echo "can't connect: Host is down" >&2
+    exit 1
+fi
+cat <<'EOF'
+[{{"id":10,"type":"PipeWire:Interface:Metadata","props":{{"metadata.name":"default"}},"metadata":[{{"key":"default.audio.sink","value":{{"name":"sink-c"}}}}]}},{{"id":77,"type":"PipeWire:Interface:Node","info":{{"state":"running","props":{{"node.name":"sink-c","media.class":"Audio/Sink"}},"params":{{"Props":[{{"mute":false,"channelVolumes":[1.0]}}]}}}}}}]
+EOF
+sleep 30
+"#,
+        marker.display()
+    );
+    std::fs::write(&script, body).expect("write script");
+    let mut perms = std::fs::metadata(&script).expect("meta").permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script, perms).expect("chmod");
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("rt");
+    let svc = PipeWireService::offline_with_programs(script.to_string_lossy(), "wpctl");
+    svc.inner.live.store(true, Ordering::Release);
+    let running = Arc::new(AtomicBool::new(true));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let cb: ChangeCallback = Arc::new(move |snap| {
+        let _ = tx.send(snap);
+    });
+
+    let first_exit = rt.block_on(monitor::run_monitor_session(&svc, &running, &cb));
+    assert_eq!(
+        first_exit,
+        monitor::MonitorExit::Disconnected { saw_batch: false },
+        "transient connect failure must retry --monitor rather than permanently downgrade"
+    );
+
+    let svc_retry = svc.clone();
+    let running_retry = Arc::clone(&running);
+    let task = rt
+        .spawn(async move { monitor::run_monitor_session(&svc_retry, &running_retry, &cb).await });
+    let snap = rx
+        .recv_timeout(std::time::Duration::from_secs(3))
+        .expect("retried monitor snapshot");
+    assert_eq!(snap.default_sink().expect("sink").volume_pct, 100);
+    assert!(svc.is_monitor_active());
+
+    running.store(false, Ordering::Release);
+    svc.stop();
+    assert_eq!(
+        rt.block_on(task).expect("join retry"),
+        monitor::MonitorExit::Stopped
+    );
 }

@@ -5,11 +5,11 @@
 use std::sync::Arc;
 
 use kylver_services::{
-    IdleAction, IdleNotificationKind, ServiceHub, ServiceSlice, ShellConfig, ShellSnapshot,
-    SliceRevisions, is_bar_widget_mounted,
+    IdleAction, IdleNotificationKind, ServiceHub, ServiceSlice, ShellSnapshot, SliceRevisions,
 };
 
 use crate::idle_daemon::{IdleCommandSink, IdleTimerSink, suspend_via_logind};
+use crate::luau_host::clock_requires_second_ticks;
 use crate::overlay_host::TooltipCommand;
 use crate::surface::{
     CAPTURE_HUD_SURFACE_ID, DEFAULT_OUTPUT_HEIGHT, DEFAULT_OUTPUT_WIDTH, DpmsMode, OutputInfo,
@@ -102,8 +102,14 @@ impl<T: HostTransport> HostRuntime<T> {
     }
 
     pub(super) fn sync_clock_precision(&self) {
-        self.hub
-            .set_clock_seconds_needed(clock_requires_second_ticks(&self.latest_snapshot.config));
+        let guard = self
+            .ext_configs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let needed =
+            clock_requires_second_ticks(&self.latest_snapshot.config, guard.get("kylver.clock"));
+        drop(guard);
+        self.hub.set_clock_seconds_needed(needed);
     }
 
     pub(super) fn apply_service_snapshot(&mut self, snapshot: Arc<ShellSnapshot>) {
@@ -304,40 +310,22 @@ impl<T: HostTransport> HostRuntime<T> {
     }
 }
 
-pub(super) fn clock_requires_second_ticks(config: &ShellConfig) -> bool {
-    let clock_mounted = is_bar_widget_mounted("kylver.clock", true, config.bar.layout.as_ref())
-        && !config.extensions.is_disabled("kylver.clock");
-    if clock_mounted {
-        let settings = config.extensions.extension_settings_json("kylver.clock");
-        let show_seconds = settings
-            .get("show_seconds")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false);
-        let has_sec_fmt = settings
-            .get("format")
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|fmt| fmt.contains("%S"));
-        return show_seconds || has_sec_fmt;
-    }
-    config.bar.show_clock && config.bar.position.is_horizontal()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kylver_services::{BarLayoutConfig, BarPosition};
+    use kylver_services::{BarLayoutConfig, BarPosition, ShellConfig};
 
     #[test]
     fn clock_second_ticks_follow_mounted_clock_settings_and_fallback() {
         let mut cfg = ShellConfig::default();
-        assert!(!clock_requires_second_ticks(&cfg));
+        assert!(!clock_requires_second_ticks(&cfg, None));
 
         cfg.extensions.set_extension_setting(
             "kylver.clock",
             "show_seconds",
             serde_json::json!(true),
         );
-        assert!(clock_requires_second_ticks(&cfg));
+        assert!(clock_requires_second_ticks(&cfg, None));
 
         cfg.extensions.set_extension_setting(
             "kylver.clock",
@@ -349,23 +337,27 @@ mod tests {
             "format",
             serde_json::json!("%H:%M:%S"),
         );
-        assert!(clock_requires_second_ticks(&cfg));
+        assert!(clock_requires_second_ticks(&cfg, None));
 
         cfg.extensions
             .set_extension_setting("kylver.clock", "format", serde_json::json!("%H:%M"));
-        assert!(!clock_requires_second_ticks(&cfg));
+        assert!(!clock_requires_second_ticks(&cfg, None));
+
+        let mut runtime_override = serde_json::Map::new();
+        runtime_override.insert("show_seconds".to_owned(), serde_json::json!(true));
+        assert!(clock_requires_second_ticks(&cfg, Some(&runtime_override)));
 
         // When kylver.clock is not mounted, fallback horizontal clock needs seconds.
         cfg.bar.layout = Some(BarLayoutConfig::default());
         cfg.bar.show_clock = true;
         cfg.bar.position = BarPosition::Top;
-        assert!(clock_requires_second_ticks(&cfg));
+        assert!(clock_requires_second_ticks(&cfg, None));
 
         cfg.bar.position = BarPosition::Left;
-        assert!(!clock_requires_second_ticks(&cfg));
+        assert!(!clock_requires_second_ticks(&cfg, None));
 
         cfg.bar.position = BarPosition::Top;
         cfg.bar.show_clock = false;
-        assert!(!clock_requires_second_ticks(&cfg));
+        assert!(!clock_requires_second_ticks(&cfg, None));
     }
 }

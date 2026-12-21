@@ -6,19 +6,29 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use serde_json::Value;
+use serde_json::{Map, Value};
 use tokio::io::AsyncReadExt;
-use tokio::process::Command;
+use tokio::process::{Child, ChildStderr, Command};
+use tokio::task::JoinHandle;
 
 use super::dump::parse_pw_dump_audio_values;
 use super::{ChangeCallback, ParsedPwDump, PipeWireService, query_pw_dump_audio};
 
 const MONITOR_READ_BUF_BYTES: usize = 16 * 1024;
 const MAX_MONITOR_BUFFER_BYTES: usize = 16 * 1024 * 1024;
+const MAX_MONITOR_STDERR_BYTES: usize = 4 * 1024;
+const STDERR_WAIT_TIMEOUT: Duration = Duration::from_millis(250);
 const INITIAL_RETRY_DELAY: Duration = Duration::from_secs(3);
 const MAX_CONNECTED_POLL_DELAY: Duration = Duration::from_secs(15);
 const MAX_DISCONNECTED_RETRY_DELAY: Duration = Duration::from_secs(30);
+const TRACKED_INTERFACE_TYPES: &[&str] = &[
+    "PipeWire:Interface:Node",
+    "PipeWire:Interface:Client",
+    "PipeWire:Interface:Metadata",
+    "PipeWire:Interface:Device",
+];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum MonitorExit {
     Stopped,
     FallbackPoll,
@@ -132,12 +142,17 @@ impl PwDumpAccumulator {
             else {
                 continue;
             };
-            if entry.get("type").is_none() && entry.get("info").is_some_and(Value::is_null) {
+            if entry.get("info").is_some_and(Value::is_null) {
                 changed |= self.objects.remove(&id).is_some();
                 continue;
             }
-            if entry.get("type").is_none() {
-                continue;
+            match entry.get("type").and_then(Value::as_str) {
+                Some(kind) if !TRACKED_INTERFACE_TYPES.contains(&kind) => {
+                    changed |= self.objects.remove(&id).is_some();
+                    continue;
+                }
+                None if !self.objects.contains_key(&id) => continue,
+                _ => {}
             }
             let merged = merge_object(self.objects.get(&id), entry);
             self.objects.insert(id, merged);
@@ -151,27 +166,40 @@ impl PwDumpAccumulator {
     }
 }
 
-fn merge_object(existing: Option<&Value>, mut next: Value) -> Value {
+fn merge_object(existing: Option<&Value>, next: Value) -> Value {
     let Some(prev) = existing else {
         return next;
     };
-    let kind = next.get("type").and_then(Value::as_str);
-    if kind == Some("PipeWire:Interface:Node") {
-        let next_missing_params = next.get("info").and_then(|i| i.get("params")).is_none();
-        if next_missing_params
-            && let Some(prev_params) = prev.get("info").and_then(|i| i.get("params")).cloned()
-            && let Some(info_obj) = next.get_mut("info").and_then(Value::as_object_mut)
-        {
-            info_obj.insert("params".to_owned(), prev_params);
-        }
-    } else if kind == Some("PipeWire:Interface:Metadata")
-        && next.get("props").is_none()
-        && let Some(prev_props) = prev.get("props").cloned()
-        && let Some(obj) = next.as_object_mut()
+    let prev_type = prev.get("type").and_then(Value::as_str);
+    let next_type = next.get("type").and_then(Value::as_str);
+    if let (Some(pt), Some(nt)) = (prev_type, next_type)
+        && pt != nt
     {
-        obj.insert("props".to_owned(), prev_props);
+        return next;
     }
-    next
+    let (Some(prev_obj), Value::Object(patch)) = (prev.as_object(), next) else {
+        return Value::Null;
+    };
+    let mut merged = prev_obj.clone();
+    merge_json_object(&mut merged, patch);
+    Value::Object(merged)
+}
+
+fn merge_json_object(dst: &mut Map<String, Value>, patch: Map<String, Value>) {
+    for (key, value) in patch {
+        if value.is_null() {
+            dst.remove(&key);
+            continue;
+        }
+        match (dst.get_mut(&key), value) {
+            (Some(Value::Object(dst_obj)), Value::Object(patch_obj)) => {
+                merge_json_object(dst_obj, patch_obj);
+            }
+            (_, val) => {
+                dst.insert(key, val);
+            }
+        }
+    }
 }
 
 pub(super) async fn run_monitor_loop(
@@ -243,7 +271,7 @@ async fn wait_or_stop(service: &PipeWireService, delay: Duration) -> bool {
     }
 }
 
-async fn run_monitor_session(
+pub(super) async fn run_monitor_session(
     service: &PipeWireService,
     running: &Arc<AtomicBool>,
     on_change: &ChangeCallback,
@@ -252,7 +280,7 @@ async fn run_monitor_session(
         .args(["--monitor", "--no-colors"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
     {
@@ -267,58 +295,147 @@ async fn run_monitor_session(
         let _ = child.kill().await;
         return MonitorExit::FallbackPoll;
     };
+    let mut stderr_task = child
+        .stderr
+        .take()
+        .map(|stderr| tokio::spawn(read_bounded_stderr(stderr)));
 
     service.inner.monitor_active.store(true, Ordering::Release);
-    let mut parser = JsonArrayStreamParser::new();
-    let mut accumulator = PwDumpAccumulator::default();
+    let mut state = MonitorSessionState::default();
     let mut buf = vec![0_u8; MONITOR_READ_BUF_BYTES];
-    let mut saw_batch = false;
 
     let exit = loop {
         if !running.load(Ordering::Acquire) || !service.inner.live.load(Ordering::Acquire) {
             break MonitorExit::Stopped;
         }
-        tokio::select! {
-            () = service.inner.stop_wake.notified() => {
-                break MonitorExit::Stopped;
-            }
-            read_res = stdout.read(&mut buf) => {
-                match read_res {
-                    Ok(0) => {
-                        break if saw_batch {
-                            MonitorExit::Disconnected { saw_batch: true }
-                        } else {
-                            MonitorExit::FallbackPoll
-                        };
-                    }
-                    Ok(n) => match parser.push(&buf[..n]) {
-                        Ok(batches) => {
-                            for batch in batches {
-                                saw_batch = true;
-                                if accumulator.apply_batch(batch) {
-                                    let (next, changed) = service.apply_dump(accumulator.parse_audio());
-                                    if changed {
-                                        on_change(next);
-                                    }
-                                }
-                            }
-                        }
-                        Err(err) => {
-                            tracing::debug!(error = err, "resetting pw-dump --monitor session");
-                            break MonitorExit::Disconnected { saw_batch };
-                        }
-                    },
-                    Err(err) => {
-                        tracing::debug!(error = %err, "pw-dump --monitor read error");
-                        break MonitorExit::Disconnected { saw_batch };
-                    }
+        let read_res = tokio::select! {
+            () = service.inner.stop_wake.notified() => break MonitorExit::Stopped,
+            res = stdout.read(&mut buf) => res,
+        };
+        match read_res {
+            Ok(0) => break classify_eof_exit(state.saw_batch, &mut child, &mut stderr_task).await,
+            Ok(n) => {
+                if let Some(exit) = state.apply_chunk(&buf[..n], service, on_change) {
+                    break exit;
                 }
+            }
+            Err(err) => {
+                tracing::debug!(error = %err, "pw-dump --monitor read error");
+                break MonitorExit::Disconnected {
+                    saw_batch: state.saw_batch,
+                };
             }
         }
     };
 
     service.inner.monitor_active.store(false, Ordering::Release);
+    if let Some(task) = stderr_task.take() {
+        task.abort();
+    }
     let _ = child.kill().await;
     let _ = child.wait().await;
     exit
+}
+
+struct MonitorSessionState {
+    parser: JsonArrayStreamParser,
+    accumulator: PwDumpAccumulator,
+    saw_batch: bool,
+}
+
+impl Default for MonitorSessionState {
+    fn default() -> Self {
+        Self {
+            parser: JsonArrayStreamParser::new(),
+            accumulator: PwDumpAccumulator::default(),
+            saw_batch: false,
+        }
+    }
+}
+
+impl MonitorSessionState {
+    fn apply_chunk(
+        &mut self,
+        chunk: &[u8],
+        service: &PipeWireService,
+        on_change: &ChangeCallback,
+    ) -> Option<MonitorExit> {
+        let batches = match self.parser.push(chunk) {
+            Ok(batches) => batches,
+            Err(err) => {
+                tracing::debug!(error = err, "resetting pw-dump --monitor session");
+                return Some(MonitorExit::Disconnected {
+                    saw_batch: self.saw_batch,
+                });
+            }
+        };
+        for batch in batches {
+            self.saw_batch = true;
+            if self.accumulator.apply_batch(batch) {
+                let (next, changed) = service.apply_dump(self.accumulator.parse_audio());
+                if changed {
+                    on_change(next);
+                }
+            }
+        }
+        None
+    }
+}
+
+async fn read_bounded_stderr(mut stderr: ChildStderr) -> String {
+    let mut collected = Vec::new();
+    let mut chunk = [0_u8; 512];
+    loop {
+        match stderr.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let room = MAX_MONITOR_STDERR_BYTES.saturating_sub(collected.len());
+                if room > 0 {
+                    collected.extend_from_slice(&chunk[..n.min(room)]);
+                }
+            }
+        }
+    }
+    String::from_utf8_lossy(&collected).into_owned()
+}
+
+async fn classify_eof_exit(
+    saw_batch: bool,
+    child: &mut Child,
+    stderr_task: &mut Option<JoinHandle<String>>,
+) -> MonitorExit {
+    if saw_batch {
+        return MonitorExit::Disconnected { saw_batch: true };
+    }
+    let status = tokio::time::timeout(STDERR_WAIT_TIMEOUT, child.wait())
+        .await
+        .ok()
+        .and_then(Result::ok);
+    let stderr_text = match stderr_task.take() {
+        Some(task) => tokio::time::timeout(STDERR_WAIT_TIMEOUT, task)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default(),
+        None => String::new(),
+    };
+    if is_monitor_unsupported(&stderr_text) {
+        tracing::debug!(stderr = %stderr_text.trim(), ?status, "pw-dump --monitor unsupported; falling back to polling");
+        MonitorExit::FallbackPoll
+    } else {
+        tracing::debug!(stderr = %stderr_text.trim(), ?status, "pw-dump --monitor exited before initial batch; will retry");
+        MonitorExit::Disconnected { saw_batch: false }
+    }
+}
+
+pub(super) fn is_monitor_unsupported(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    [
+        "unrecognized option",
+        "unknown option",
+        "invalid option",
+        "no such option",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
 }

@@ -372,3 +372,42 @@ fn unrelated_slice_updates_share_arc_heavy_slices_and_snapshot_arc() {
     hub.set_clock_seconds_needed(false);
     assert!(!hub.clock_seconds_needed());
 }
+
+#[test]
+fn clock_watcher_wakes_immediately_when_seconds_needed_is_enabled() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let hub = ServiceHub::with_paths(ServicePaths::in_dir(dir.path()));
+    hub.set_clock_snapshot(ClockSnapshot {
+        time_short: "00:00".to_owned(),
+        time_seconds: "00:00:00".to_owned(),
+        date_short: "Thu Jan 1".to_owned(),
+        date_iso: "1970-01-01".to_owned(),
+        unix_seconds: 0,
+    });
+    assert!(!hub.clock_seconds_needed());
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    hub.subscribe_arc(move |snap| {
+        if snap.clock.unix_seconds > 0 {
+            let _ = tx.send(snap.clock.unix_seconds);
+        }
+    });
+
+    hub.start_background_watchers();
+    // Give the watcher task a moment to enter its minute-aligned sleep before waking it.
+    std::thread::sleep(Duration::from_millis(25));
+    let start = std::time::Instant::now();
+    hub.set_clock_seconds_needed(true);
+
+    let updated = rx
+        .recv_timeout(Duration::from_millis(1_500))
+        .expect("enabling clock seconds must wake minute-aligned clock watcher immediately");
+    assert!(updated > 0);
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "clock wakeup took {:?}",
+        start.elapsed()
+    );
+
+    hub.stop();
+}

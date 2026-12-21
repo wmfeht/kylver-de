@@ -256,12 +256,14 @@ impl StatusBarState {
     }
 
     fn has_clock_extension(&self, ctx: &SurfaceContext) -> bool {
-        if ctx.snapshot.config.extensions.is_disabled("kylver.clock") {
+        if self.zone_indicators.is_none()
+            || ctx.snapshot.config.extensions.is_disabled("kylver.clock")
+        {
             return false;
         }
         match ctx.snapshot.config.bar.layout.as_ref() {
             Some(layout) => layout.contains("kylver.clock").is_some(),
-            None => self.zone_indicators.is_some(),
+            None => true,
         }
     }
 

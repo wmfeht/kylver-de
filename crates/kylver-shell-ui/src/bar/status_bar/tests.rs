@@ -688,9 +688,37 @@ fn status_bar_skips_clock_only_redraw_when_clock_extension_owns_slot() {
     );
     assert!(state.sync_context(&comp_ctx));
 
-    // Built-in horizontal clock without zone_indicators still redraws on second ticks.
+    // Built-in horizontal clock without zone_indicators still redraws on second ticks,
+    // even when bar.layout mentions kylver.clock.
     let mut builtin_state = StatusBarState::new(init_ctx);
     assert!(builtin_state.sync_context(&clock_ctx));
+
+    let mut layout_snap = (*base).clone();
+    layout_snap.config.bar.layout = Some(kylver_services::BarLayoutConfig {
+        right: vec!["kylver.clock".to_owned()],
+        ..kylver_services::BarLayoutConfig::default()
+    });
+    let layout_init = SurfaceContext::new(
+        bar_panel_id(&output.connector_name),
+        Arc::new(layout_snap.clone()),
+        Some(output.clone()),
+        (1440.0, BAR_HEIGHT),
+        1.0,
+        true,
+    );
+    let mut layout_builtin_state = StatusBarState::new(layout_init);
+    layout_snap.clock.time_seconds = "14:50:11".to_owned();
+    layout_snap.slices.bump(ServiceSlice::Clock);
+    layout_snap.revision += 1;
+    let layout_next = SurfaceContext::new(
+        bar_panel_id(&output.connector_name),
+        Arc::new(layout_snap),
+        Some(output.clone()),
+        (1440.0, BAR_HEIGHT),
+        1.0,
+        true,
+    );
+    assert!(layout_builtin_state.sync_context(&layout_next));
 
     // Built-in bar with show_clock = false skips clock-only ticks.
     let mut hidden_snap = (*base).clone();
