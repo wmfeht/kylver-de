@@ -140,7 +140,7 @@ impl<C: Dispatch<WlRegistry, ()> + 'static> TestClient<C> {
 
 pub(in crate::state::tests) struct TestWindow {
     pub surface: WlSurface,
-    xdg: XdgSurface,
+    pub xdg: XdgSurface,
     top: XdgToplevel,
 }
 
@@ -170,7 +170,7 @@ impl TestWindow {
 // Clients mapping shared-memory buffers use the same registry versions.
 #[derive(Default)]
 pub(in crate::state::tests) struct ShmGlobals {
-    compositor: Option<WlCompositor>,
+    pub compositor: Option<WlCompositor>,
     shm: Option<WlShm>,
     wm_base: Option<XdgWmBase>,
     seat: Option<WlSeat>,

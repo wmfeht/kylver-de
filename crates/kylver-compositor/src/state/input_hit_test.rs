@@ -10,9 +10,12 @@ use smithay::{
         PopupKind, PopupManager, WindowSurfaceType, find_popup_root_surface,
         utils::under_from_surface_tree,
     },
-    reexports::wayland_server::Resource,
+    reexports::wayland_server::{Resource, protocol::wl_surface::WlSurface},
     utils::{Logical, Point, Rectangle},
-    wayland::shell::xdg::{PopupSurface, PositionerState},
+    wayland::{
+        compositor::{SubsurfaceCachedState, get_parent, with_states},
+        shell::xdg::{PopupSurface, PositionerState},
+    },
 };
 
 use crate::{focus::FocusTarget, shell_protocol::panel_layer_rank, xwayland::ManagedWindow};
@@ -22,10 +25,100 @@ use super::{KylverState, window_geometry_offset};
 struct HitWindowCandidate {
     effective_z: i32,
     win_id: WindowId,
-    vis_x: f32,
-    vis_y: f32,
+    pose_x: f32,
+    pose_y: f32,
     pose_rect: Rect,
-    scale: f32,
+    local_x: f64,
+    local_y: f64,
+    is_transformed: bool,
+}
+
+fn is_identity_pose_transform(scale: f32, rotation: f32) -> bool {
+    (scale - 1.0).abs() <= 1e-4 && rotation.abs() <= 1e-4
+}
+
+fn has_hittable_extent(pose: &WindowPose) -> bool {
+    pose.scale > f32::EPSILON && pose.rect.width > 0.0 && pose.rect.height > 0.0
+}
+
+fn inverse_pose_local_point_unbounded(
+    pose: &WindowPose,
+    offset_x: f32,
+    offset_y: f32,
+    pos: Point<f64, Logical>,
+) -> Option<(f64, f64)> {
+    let inputs = [
+        pos.x,
+        pos.y,
+        f64::from(pose.scale),
+        f64::from(pose.rotation),
+        f64::from(pose.rect.x),
+        f64::from(pose.rect.y),
+        f64::from(offset_x),
+        f64::from(offset_y),
+        f64::from(pose.rect.width),
+        f64::from(pose.rect.height),
+        f64::from(pose.anchor.x),
+        f64::from(pose.anchor.y),
+    ];
+    if !inputs.into_iter().all(f64::is_finite) {
+        return None;
+    }
+    if !has_hittable_extent(pose) {
+        return None;
+    }
+    let width = f64::from(pose.rect.width);
+    let height = f64::from(pose.rect.height);
+    let anchor_local_x = width * f64::from(pose.anchor.x);
+    let anchor_local_y = height * f64::from(pose.anchor.y);
+    let origin_x = f64::from(pose.rect.x) + f64::from(offset_x) + anchor_local_x;
+    let origin_y = f64::from(pose.rect.y) + f64::from(offset_y) + anchor_local_y;
+
+    let dx = pos.x - origin_x;
+    let dy = pos.y - origin_y;
+
+    let (sin_r, cos_r) = (-f64::from(pose.rotation)).sin_cos();
+    let unrotated_x = dx * cos_r - dy * sin_r;
+    let unrotated_y = dx * sin_r + dy * cos_r;
+
+    let scale = f64::from(pose.scale);
+    Some((
+        unrotated_x / scale + anchor_local_x,
+        unrotated_y / scale + anchor_local_y,
+    ))
+}
+
+fn inverse_pose_local_point(
+    pose: &WindowPose,
+    offset_x: f32,
+    offset_y: f32,
+    pos: Point<f64, Logical>,
+) -> Option<(f64, f64)> {
+    let (local_x, local_y) = inverse_pose_local_point_unbounded(pose, offset_x, offset_y, pos)?;
+    let in_x = (0.0..f64::from(pose.rect.width)).contains(&local_x);
+    let in_y = (0.0..f64::from(pose.rect.height)).contains(&local_y);
+    (in_x && in_y).then_some((local_x, local_y))
+}
+
+fn subsurface_root_and_offset(surface: &WlSurface) -> Option<(WlSurface, Point<i32, Logical>)> {
+    let mut cur = surface.clone();
+    let mut offset: Point<i32, Logical> = (0, 0).into();
+    for _ in 0..KylverState::MAX_SURFACE_PARENT_DEPTH {
+        let Some(parent) = get_parent(&cur) else {
+            return Some((cur, offset));
+        };
+        let loc = with_states(&cur, |states| {
+            states
+                .cached_state
+                .get::<SubsurfaceCachedState>()
+                .current()
+                .location
+        });
+        offset.x += loc.x;
+        offset.y += loc.y;
+        cur = parent;
+    }
+    None
 }
 
 fn point_in_logical_rect(pos: Point<f64, Logical>, rect: Rect) -> bool {
@@ -42,6 +135,64 @@ fn is_pose_opaque_and_shown(pose: &WindowPose, desired_opacity: f32) -> bool {
 }
 
 impl KylverState {
+    pub(crate) fn transformed_surface_local_for_target(
+        &self,
+        target: &FocusTarget,
+        pos: Point<f64, Logical>,
+    ) -> Option<Point<f64, Logical>> {
+        let wl = match target {
+            FocusTarget::Wayland(s) => s.clone(),
+            FocusTarget::X11(x) => x.wl_surface()?,
+            FocusTarget::ShellPanel(_) | FocusTarget::LockSurface(_) => return None,
+        };
+        let (root, sub_offset) = subsurface_root_and_offset(&wl)?;
+        let &win_id = self.surface_to_window.get(&root.id())?;
+        let win = self.core.window(win_id)?;
+        let (pose, offset_x, offset_y) =
+            self.active_window_visual_pose_ref(win, self.reconciler.is_workspace_sliding())?;
+        if is_identity_pose_transform(pose.scale, pose.rotation) {
+            return None;
+        }
+        let local = inverse_pose_local_point_unbounded(pose, offset_x, offset_y, pos)?;
+        let root_local = self.root_surface_local(win_id, pose.rect, local)?;
+        Some(
+            (
+                root_local.x - f64::from(sub_offset.x),
+                root_local.y - f64::from(sub_offset.y),
+            )
+                .into(),
+        )
+    }
+
+    fn root_surface_local(
+        &self,
+        win_id: WindowId,
+        pose_rect: Rect,
+        (local_x, local_y): (f64, f64),
+    ) -> Option<Point<f64, Logical>> {
+        let window = self.windows.get(&win_id)?;
+        let wl_surface = window.wl_surface()?;
+        let geo_offset = if window.as_wayland().is_some() {
+            window_geometry_offset(&wl_surface)
+        } else {
+            (0, 0).into()
+        };
+        let insets = crate::ssd_input::window_content_insets(
+            self,
+            win_id,
+            kylver_ssd::SsdNegotiationPolicy::default(),
+        );
+        let content_rect = insets.content_rect(pose_rect);
+        let (anchor_dx, anchor_dy) = self.resize_anchor_offset_for_window(win_id, content_rect);
+        Some(
+            (
+                local_x - f64::from(insets.left + anchor_dx) + f64::from(geo_offset.x),
+                local_y - f64::from(insets.top + anchor_dy) + f64::from(geo_offset.y),
+            )
+                .into(),
+        )
+    }
+
     pub(super) fn active_window_visual_pose_ref<'a>(
         &'a self,
         w: &'a kylver_core::WindowState,
@@ -114,21 +265,17 @@ impl KylverState {
         if !is_pose_opaque_and_shown(pose, w.desired_pose.opacity) {
             return None;
         }
-        let vis_w = (pose.rect.width * pose.scale).max(1.0);
-        let vis_h = (pose.rect.height * pose.scale).max(1.0);
-        let vis_x = (pose.rect.x + offset_x) + (pose.rect.width - vis_w) * pose.anchor.x;
-        let vis_y = (pose.rect.y + offset_y) + (pose.rect.height - vis_h) * pose.anchor.y;
-        if !point_in_logical_rect(pos, Rect::new(vis_x, vis_y, vis_w, vis_h)) {
-            return None;
-        }
+        let (local_x, local_y) = inverse_pose_local_point(pose, offset_x, offset_y, pos)?;
         self.windows.get(&win_id)?.wl_surface()?;
         Some(HitWindowCandidate {
             effective_z: self.effective_modal_z_index(win_id, pose.z_index),
             win_id,
-            vis_x,
-            vis_y,
+            pose_x: pose.rect.x + offset_x,
+            pose_y: pose.rect.y + offset_y,
             pose_rect: pose.rect,
-            scale: pose.scale,
+            local_x,
+            local_y,
+            is_transformed: !is_identity_pose_transform(pose.scale, pose.rotation),
         })
     }
 
@@ -139,33 +286,37 @@ impl KylverState {
     ) -> Option<(FocusTarget, Point<f64, Logical>, Option<WindowId>)> {
         let window = self.windows.get(&cand.win_id)?;
         let wl_surface = window.wl_surface()?;
-        let geo_offset = if window.as_wayland().is_some() {
-            window_geometry_offset(&wl_surface)
+        // Supply a virtual origin (`pos - surface_local`) for scaled/rotated windows so Smithay
+        // and non-FocusTarget callers (constraints, tablet tools) see inverse-transformed coords.
+        let (surface_origin, rel) = if cand.is_transformed {
+            let rel =
+                self.root_surface_local(cand.win_id, cand.pose_rect, (cand.local_x, cand.local_y))?;
+            let virtual_origin: Point<f64, Logical> = (pos.x - rel.x, pos.y - rel.y).into();
+            (virtual_origin, rel)
         } else {
-            (0, 0).into()
+            let geo_offset = if window.as_wayland().is_some() {
+                window_geometry_offset(&wl_surface)
+            } else {
+                (0, 0).into()
+            };
+            let insets = crate::ssd_input::window_content_insets(
+                self,
+                cand.win_id,
+                kylver_ssd::SsdNegotiationPolicy::default(),
+            );
+            let content_rect = insets.content_rect(cand.pose_rect);
+            let (anchor_dx, anchor_dy) =
+                self.resize_anchor_offset_for_window(cand.win_id, content_rect);
+            let content_origin_x = cand.pose_x + insets.left + anchor_dx;
+            let content_origin_y = cand.pose_y + insets.top + anchor_dy;
+            let origin: Point<f64, Logical> = (
+                f64::from(content_origin_x.round() as i32 - geo_offset.x),
+                f64::from(content_origin_y.round() as i32 - geo_offset.y),
+            )
+                .into();
+            let rel: Point<f64, Logical> = (pos.x - origin.x, pos.y - origin.y).into();
+            (origin, rel)
         };
-        let insets = crate::ssd_input::window_content_insets(
-            self,
-            cand.win_id,
-            kylver_ssd::SsdNegotiationPolicy::default(),
-        );
-        let content_rect = insets.content_rect(cand.pose_rect);
-        let (anchor_dx, anchor_dy) =
-            self.resize_anchor_offset_for_window(cand.win_id, content_rect);
-        let pose_scale = f64::from(cand.scale.clamp(0.05, 8.0));
-        let content_origin_x = cand.vis_x + (insets.left + anchor_dx) * cand.scale;
-        let content_origin_y = cand.vis_y + (insets.top + anchor_dy) * cand.scale;
-        let surface_origin: Point<f64, Logical> = (
-            f64::from(
-                content_origin_x.round() as i32
-                    - (f64::from(geo_offset.x) * pose_scale).round() as i32,
-            ),
-            f64::from(
-                content_origin_y.round() as i32
-                    - (f64::from(geo_offset.y) * pose_scale).round() as i32,
-            ),
-        )
-            .into();
         if let ManagedWindow::X11(x11) = window {
             return Some((
                 FocusTarget::X11(x11.clone()),
@@ -173,7 +324,6 @@ impl KylverState {
                 Some(cand.win_id),
             ));
         }
-        let rel: Point<f64, Logical> = (pos.x - surface_origin.x, pos.y - surface_origin.y).into();
         if let Some((surf, sub_loc)) =
             under_from_surface_tree(&wl_surface, rel, (0, 0), WindowSurfaceType::ALL)
         {
