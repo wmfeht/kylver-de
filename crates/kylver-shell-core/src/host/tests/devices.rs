@@ -522,3 +522,40 @@ fn bluetooth_settings_mutations_offload_to_deferred_reply_on_live_calloop_host()
     assert_eq!(replies[1].0, 42);
     assert!(!replies[1].1);
 }
+
+#[test]
+fn audio_edits_bind_to_existing_nodes_and_preserve_unrelated_state() {
+    let tmp = tempfile::tempdir().expect("private state");
+    let hub = ServiceHub::offline();
+    seed_audio(&hub);
+    let (mut host, _) = new_test_host_with_hub(
+        hub.clone(),
+        DisplayCutouts::empty(),
+        tmp.path().join("stay-awake"),
+    );
+    let before = hub.pipewire().snapshot();
+    expect_rejections(
+        &mut host,
+        &[
+            ("audio-set-default-sink", &["52"]),
+            ("audio-set-default-source", &["42"]),
+            ("audio-set-stream-muted", &["42", "true"]),
+            ("audio-set-muted", &["61", "true"]),
+            ("audio-set-stream-volume", &["999", "1"]),
+            ("audio-set-volume", &["999", "1"]),
+            ("audio-set-muted", &["43", "true", "require_default"]),
+            ("audio-set-muted", &["42", "true", "typo"]),
+            ("audio-set-muted", &["42"]),
+        ],
+    );
+    assert_eq!(hub.pipewire().snapshot(), before);
+    for status in ["applied", "unchanged"] {
+        let response = host
+            .handle_settings_command("audio-set-muted", &args(&["42", "true", "require_default"]))
+            .expect("desired mute");
+        assert_eq!(response["status"], status);
+    }
+    let mut expected = before;
+    expected.sinks[0].muted = true;
+    assert_eq!(hub.pipewire().snapshot(), expected);
+}
