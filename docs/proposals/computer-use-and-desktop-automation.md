@@ -131,7 +131,7 @@ The following names illustrate a **proposed** versioned interface. Negotiate sup
 | `window.manage` | Address an explicit window and destination for focus, workspace or layout operations. No implicit “currently focused” fallback. |
 | `input.perform` | Deliver a bounded sequence of pointer, wheel, drag, text or key events through the requested input path. Revalidate before each event and stop on interruption. |
 | `ui.wait` | Wait for a typed condition with a deadline. |
-| `ui.screenshot`, `image.read` | Request a permitted frame with an optional [numbered control map](#annotated-screenshots-and-control-maps) and read the image in chunks. |
+| `ui.screenshot`, `image.read` | Request a permitted frame with an optional [numbered control map](#annotated-screenshots-and-control-maps) and choose [file, inline or adapter delivery](#choose-how-the-screenshot-arrives). |
 | `harness.replay` | Reset and replay an isolated fixture. Unavailable in live sessions. |
 
 ### Drive the active desktop over stdio
@@ -197,23 +197,41 @@ In the offline Audio panel, 7 of 12 buttons and sliders had missing or icon-only
 
 Start with `interactive` and `accessibility`. Place legible numbers beside targets, with outlines and leader lines that leave text visible. Preserve numbers when filtering one map. Use the JSON map for names, values, roles, actions and bounds. Report missing and icon-only names explicitly, even if color is also used to flag them. A diagnostic outline without a unique actionable object cannot receive input.
 
+#### Choose how the screenshot arrives
+
+Set `delivery` on `ui.screenshot`. The `hello` reply advertises supported modes and byte limits when capture is granted. A local agent with an image viewer can open a PNG directly; a client that decodes images can request a small crop in one reply. Both receive the same control map. Keep base64 out of the model's text context.
+
+| `delivery` | Intended caller | `image` in the screenshot reply |
+| --- | --- | --- |
+| `file` | Local driver with an isolated directory shared with the broker | A private PNG `path`, `bytes` and `expires_in_s`. Open the path with the caller's image tool. No `image.read` calls. |
+| `inline` | Client that can decode a small crop immediately | `type: "image/png"`, `encoding: "base64"`, `bytes` and the entire `data` string on the same JSON line. |
+| `handle` | Client libraries, MCP adapters and test harnesses | A session-bound `handle` and `bytes`. The adapter retrieves the PNG and supplies it to the model as an image. |
+
+`bytes` counts the final PNG bytes before base64. Omitting `delivery` returns a handle so the caller never receives an unexpected file or a large text payload. Reject unavailable modes with `unsupported`. Never switch modes silently.
+
+**Local files.** Offer `file` only when the broker can confine the export to this caller and session. Create an exclusive, randomly named `0600` file in a broker-managed `0700` runtime directory inside that isolation boundary. File permissions alone cannot separate processes running as the same user. Accept no caller-supplied destination. Publish the path only after a complete write and grant check. Limit retained bytes and lifetime; unlink on expiry, revocation or disconnect, and clean up abandoned exports after a crash. Revocation cannot recall bytes already read or close the caller's open file descriptor. Defer `memfd` delivery to a transport that can pass file descriptors. A descriptor number in JSON is local to the sending process.
+
+**Small crops.** For example, `{"id":20,"op":"ui.screenshot","scope":"audio","region":[1034,33,406,140],"delivery":"inline"}` needs one exchange. Cap the PNG at **49,152 bytes** (48 KiB), which yields at most **65,536 base64 characters**. The whole UTF-8 reply including metadata, control map and newline must also fit the negotiated line limit. If either budget is exceeded, return `image_too_large` with the PNG size and limits. Send no partial image or file. The caller can request a smaller region or explicitly choose another mode.
+
+**Adapter reads.** With `"delivery":"handle"`, the adapter sends `{"id":21,"op":"image.read","handle":"p8","offset":0}` and follows `next_offset` in raw PNG bytes until `null`. Decode each bounded chunk separately. Keep this loop inside the adapter. Check the grant on each read, expire cached images and encode away from the compositor loop.
+
 #### From a mark to a verified action
 
 This example uses the top of the recorded Audio panel. The session has grants for inspection, capture and the listed semantic actions on this panel. The client has resolved the original output as `d7` with permission to read its mute state. The IDs and revisions below illustrate the proposed protocol.
 
-Request a crop in logical output coordinates:
+Request a crop in logical output coordinates and a private file for the local image viewer:
 
 ```jsonl
-{"id":10,"op":"ui.screenshot","scope":"audio","region":[1034,33,406,140],"annotate":{"mode":"accessibility","labels":"numbered"}}
+{"id":10,"op":"ui.screenshot","scope":"audio","delivery":"file","region":[1034,33,406,140],"annotate":{"mode":"accessibility","labels":"numbered"}}
 ```
 
 The reply maps the three marks to controls. The example lists the relevant actions for this grant. `bounds_px` is `[x,y,width,height]` relative to the returned image. An icon-only label has no usable name.
 
 ```jsonl
-{"id":10,"ok":true,"capture":"c8","frame":1842,"origin_logical":[1034,33],"scale":2,"transform":"normal","size_px":[812,280],"image":{"type":"image/png","handle":"p8"},"controls":[{"mark":1,"ref":"b7","revision":18,"role":"button","name":"Mute default output","bounds_px":[605,48,131,60],"actions":["click"]},{"mark":2,"ref":"b8","revision":4,"role":"button","name":null,"name_status":"icon-only","bounds_px":[76,212,56,56],"actions":["click"]},{"mark":3,"ref":"v9","revision":6,"role":"slider","name":"Output volume (%)","value":68,"bounds_px":[148,206,588,40],"actions":["scroll-into-view"]}]}
+{"id":10,"ok":true,"capture":"c8","frame":1842,"origin_logical":[1034,33],"scale":2,"transform":"normal","size_px":[812,280],"image":{"type":"image/png","delivery":"file","path":"/run/kylver-agent/session-x6/g7m2.png","bytes":23615,"expires_in_s":30},"controls":[{"mark":1,"ref":"b7","revision":18,"role":"button","name":"Mute default output","bounds_px":[605,48,131,60],"actions":["click"]},{"mark":2,"ref":"b8","revision":4,"role":"button","name":null,"name_status":"icon-only","bounds_px":[76,212,56,56],"actions":["click"]},{"mark":3,"ref":"v9","revision":6,"role":"slider","name":"Output volume (%)","value":68,"bounds_px":[148,206,588,40],"actions":["scroll-into-view"]}]}
 ```
 
-Fetch the PNG on the same pipe with `{"id":11,"op":"image.read","handle":"p8","offset":0}`. Return bounded base64 chunks with `next_offset` in raw bytes, ending with `null`. Keep one JSON reply per request. Bound image lifetime and map size, signal truncation, and offer smaller crops for dense scenes. Run encoding away from the compositor loop.
+Open `image.path` directly. The recorded annotated crop took 23,615 PNG bytes, or 31,488 characters as base64. The full annotated panel took 95,956 bytes and exceeds the proposed inline cap. File delivery keeps both images out of the JSON stream. Bound map size, flag any omitted controls and offer smaller crops for dense scenes. Check the final reply size before publishing a file.
 
 The client can inspect **mark 1**, invoke it once and wait for the original output to confirm the change. Send each line after checking the preceding reply. Stop if the action, device binding or revision has changed.
 
@@ -239,7 +257,7 @@ Use either `capture` plus `mark` or the returned `ref` as the target. For exampl
 
 - Bind each `(capture, mark)` to the session, surface instance, object and observed revision. A bare number is invalid. Resolve through the stored map, never through text or numbers drawn by an application. A second capture cannot retarget the first. A direct `ref` from the map carries the same identity and preconditions.
 - Recheck grants, object identity, action semantics and any device binding at delivery. Reject expired maps with `stale_capture`, replaced controls or changed bindings with `stale_target`, and outdated pointer geometry with `stale_frame`. For example, an expired map returns `{"id":13,"ok":false,"error":{"code":"stale_capture"}}` without delivering input. Reinspect before a new decision. Never replay an uncertain click.
-- Require both capture and inspection permission. Redact before drawing labels or returning metadata, check grants on each image read, and discard cached images and maps on revocation. Keep action permission independent. For third-party windows, omit unverified marks if the AT-SPI tree cannot be matched to the granted surface and frame. Report incomplete coverage explicitly.
+- Require both capture and inspection permission. Redact before drawing labels or returning metadata, check grants at export and on each broker-mediated read, and discard cached images, files and maps on revocation. Keep action permission independent. For third-party windows, omit unverified marks if the AT-SPI tree cannot be matched to the granted surface and frame. Report incomplete coverage explicitly.
 
 ## 5. Live consent and isolation
 
@@ -285,6 +303,7 @@ Build the offline driver and semantic controls first. Reuse their scenarios in a
 | Settings | Open a named display, stage HDR and reset it. Check target, pending state, focus and absence of a hardware write. A [new Settings frame](../../crates/kylver-compositor/tests/settings_app_e2e.rs) alone is insufficient. |
 | Compositor | Use two disposable windows and two outputs. Change workspace, focus a named window and inspect Overview selection. Repeat with a modal, fractional scale, hotplug and a replaced surface. Deliver to the intended object or reject before delivery. |
 | Annotated capture | At 2×, verify the Audio crop and all three marks against the tree. Activate mark 1 once, verify the original device and the Unmute label, and reject setting mark 3. Repeat under fractional scale and rotation. |
+| Image delivery | Verify identical PNG bytes across all three modes. Test 49,152 and 49,153 bytes, an oversized map and an unavailable private directory. Require one reply for inline and file delivery, no implicit fallback, and cleanup on expiry, disconnect and revocation. |
 | Stale or denied marks | Reuse mark 1 in a new capture, replace the panel, change the default device and revoke access between image reads. Confirm zero wrong deliveries and no further image bytes after revocation. |
 | Live stdio | Drive a test broker through pipes. Require a flushed reply before sending the next line. Check denied writes, malformed and truncated lines, stale references, duplicate request IDs and a dropped client during a drag. Verify no stray stdout, unauthorized changes or held input. |
 | Recovery | Delay a reply past the deadline, disconnect the driver and restart the shell. Verify no duplicate effects, stale references or accidental connection to the host desktop. |
