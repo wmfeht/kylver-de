@@ -71,7 +71,7 @@ impl DeviceRouteMeta {
 }
 
 impl DumpIndex {
-    fn collect(entries: &[Value]) -> Self {
+    fn collect<'a>(entries: impl Iterator<Item = &'a Value>) -> Self {
         let mut index = Self::default();
         for entry in entries {
             match entry.get("type").and_then(Value::as_str) {
@@ -148,9 +148,15 @@ impl DumpIndex {
 /// Returns [`ServiceError::Json`] if `raw` is not valid JSON.
 pub fn parse_pw_dump_audio(raw: &str) -> Result<ParsedPwDump, ServiceError> {
     let entries: Vec<Value> = serde_json::from_str(raw)?;
-    let index = DumpIndex::collect(&entries);
+    Ok(parse_pw_dump_audio_entries(&entries))
+}
+
+pub(super) fn parse_pw_dump_audio_values<'a>(
+    entries: impl Iterator<Item = &'a Value> + Clone,
+) -> ParsedPwDump {
+    let index = DumpIndex::collect(entries.clone());
     let mut dump = ParsedPwDump::default();
-    for entry in &entries {
+    for entry in entries {
         if entry.get("type").and_then(Value::as_str) == Some("PipeWire:Interface:Node")
             && let Some(id) = entry_id(entry)
         {
@@ -163,7 +169,11 @@ pub fn parse_pw_dump_audio(raw: &str) -> Result<ParsedPwDump, ServiceError> {
     dump.streams.sort_by_key(|s| s.id);
     dump.default_sink_id = dump.sinks.iter().find(|s| s.is_default).map(|s| s.id);
     dump.default_source_id = dump.sources.iter().find(|s| s.is_default).map(|s| s.id);
-    Ok(dump)
+    dump
+}
+
+fn parse_pw_dump_audio_entries(entries: &[Value]) -> ParsedPwDump {
+    parse_pw_dump_audio_values(entries.iter())
 }
 
 struct NodeProperties<'a>(Option<&'a Value>);

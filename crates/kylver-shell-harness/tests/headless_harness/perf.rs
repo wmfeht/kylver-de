@@ -148,3 +148,56 @@ fn single_metric_accessible_name_keeps_the_unit() {
         assert_eq!(names, [expected]);
     }
 }
+
+#[test]
+fn perf_on_event_skips_redraw_when_visible_metrics_are_unchanged() {
+    let ext_dir =
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../extensions/kylver.perf");
+    let mut mgr =
+        kylver_luau::ExtensionManager::new(std::sync::Arc::new(kylver_luau::NoopHostBridge));
+    mgr.load_extension_dir(&ext_dir, kylver_luau::ManifestSource::Bundled)
+        .expect("load kylver.perf");
+    let mon = kylver_luau::MonitorCtx::default();
+    let _ = mgr.render_bar("kylver.perf", &mon);
+
+    let first = mgr.deliver_event(
+        "compositor.changed",
+        json!({"compositor_fps": 60, "compositor_cpu_tenths": 15}),
+    );
+    assert_eq!(first, vec!["kylver.perf".to_owned()]);
+    let _ = mgr.render_bar("kylver.perf", &mon);
+    let renders_after_first = mgr.diagnostics("kylver.perf").expect("diag").bar_renders;
+
+    let unchanged = mgr.deliver_event(
+        "compositor.changed",
+        json!({"compositor_fps": 60, "compositor_cpu_tenths": 15}),
+    );
+    assert!(
+        unchanged.is_empty(),
+        "unchanged perf snapshot must return false from on_event"
+    );
+    let _ = mgr.render_bar("kylver.perf", &mon);
+    assert_eq!(
+        mgr.diagnostics("kylver.perf").expect("diag").bar_renders,
+        renders_after_first,
+        "unchanged perf event must preserve bar render cache"
+    );
+
+    mgr.on_config_changed("kylver.perf", json!({"show_fps": false, "show_cpu": true}))
+        .expect("update config");
+    let _ = mgr.render_bar("kylver.perf", &mon);
+    let fps_only = mgr.deliver_event(
+        "compositor.changed",
+        json!({"compositor_fps": 120, "compositor_cpu_tenths": 15}),
+    );
+    assert!(
+        fps_only.is_empty(),
+        "fps delta with show_fps = false must return false from on_event"
+    );
+
+    let cpu_changed = mgr.deliver_event(
+        "compositor.changed",
+        json!({"compositor_fps": 120, "compositor_cpu_tenths": 25}),
+    );
+    assert_eq!(cpu_changed, vec!["kylver.perf".to_owned()]);
+}

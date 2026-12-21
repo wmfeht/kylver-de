@@ -473,7 +473,7 @@ fn annotate_screenshot_missing_binary_reports_error_toast() {
     let deadline = Instant::now() + Duration::from_secs(3);
     let mut found = false;
     while Instant::now() < deadline {
-        let toasts = runtime.hub.snapshot().notifications.active_toasts;
+        let toasts = runtime.hub.snapshot().notifications.active_toasts.clone();
         if let Some(toast) = toasts.iter().find(|t| t.summary() == "Capture Error") {
             assert!(toast.record.body_plain.contains(missing_bin));
             assert!(
@@ -601,7 +601,7 @@ fn annotate_screenshot_missing_file_reports_error_toast() {
     let deadline = Instant::now() + Duration::from_secs(3);
     let mut found = false;
     while Instant::now() < deadline {
-        let toasts = runtime.hub.snapshot().notifications.active_toasts;
+        let toasts = runtime.hub.snapshot().notifications.active_toasts.clone();
         if let Some(toast) = toasts.iter().find(|t| t.summary() == "Capture Error") {
             assert!(toast.record.body_plain.contains("no longer exists"));
             assert!(

@@ -361,6 +361,7 @@ impl ExtensionRuntime {
             RealHostBridge::new(hub.clone(), dispatcher.clone(), mounts.host.popups())
                 .with_active_modal(mounts.host.active_modal())
                 .with_bar_anchors(mounts.host.bar_anchors())
+                .with_ext_configs(mounts.host.ext_configs())
                 .with_offline_io_sandbox(cli.no_watchers),
         );
 

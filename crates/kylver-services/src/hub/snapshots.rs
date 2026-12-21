@@ -29,7 +29,7 @@ pub struct ShellSnapshot {
     /// User shell configuration (`shell.toml`).
     pub config: ShellConfig,
     /// Launcher providers snapshot (apps, open windows, recent files, pins, menu tree).
-    pub launcher: LauncherSnapshot,
+    pub launcher: Arc<LauncherSnapshot>,
     /// SNI / DBusMenu system tray snapshot.
     pub tray: TraySnapshot,
     /// MPRIS2 media playback snapshot.
@@ -47,9 +47,9 @@ pub struct ShellSnapshot {
     /// BlueZ Bluetooth adapter and device snapshot.
     pub bluetooth: BluetoothSnapshot,
     /// Clipboard history entries (most recent first).
-    pub clipboard: Vec<ClipboardEntry>,
+    pub clipboard: Arc<Vec<ClipboardEntry>>,
     /// Desktop notification center, active toast deck, and DND snapshot.
-    pub notifications: NotificationSnapshot,
+    pub notifications: Arc<NotificationSnapshot>,
     /// Native compositor screen & video capture status and recent captures.
     pub capture: CaptureServiceSnapshot,
     /// Per-connector display brightness state (sysfs backlights and external DDC/CI displays).
@@ -95,7 +95,12 @@ impl ShellSnapshot {
             .map(OpenWindowEntry::from)
             .collect();
 
-        let windows_changed = replace_changed(&mut self.launcher.open_windows, next_windows);
+        let windows_changed = if self.launcher.open_windows == next_windows {
+            false
+        } else {
+            Arc::make_mut(&mut self.launcher).open_windows = next_windows;
+            true
+        };
         self.compositor = next;
         changed.push(ServiceSlice::Compositor);
         if windows_changed {
@@ -106,11 +111,17 @@ impl ShellSnapshot {
 }
 
 impl ServiceHubInner {
+    pub(super) fn snapshot_arc(&self) -> Arc<ShellSnapshot> {
+        Arc::clone(
+            &self
+                .state
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+
     pub(super) fn snapshot(&self) -> ShellSnapshot {
-        self.state
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+        (*self.snapshot_arc()).clone()
     }
 
     pub(super) fn mutate_slice(
@@ -136,15 +147,16 @@ impl ServiceHubInner {
                 .state
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let changed = update(&mut guard);
+            let next = Arc::make_mut(&mut *guard);
+            let changed = update(next);
             if changed.is_empty() {
                 return;
             }
             for &slice in &changed {
-                guard.slices.bump(slice);
+                next.slices.bump(slice);
             }
-            guard.revision = guard.revision.saturating_add(1);
-            (guard.clone(), changed)
+            next.revision = next.revision.saturating_add(1);
+            (Arc::clone(&*guard), changed)
         };
 
         let listeners: Vec<Subscriber> = self
@@ -189,9 +201,18 @@ impl ServiceHub {
         self.inner.snapshot()
     }
 
+    /// Returns a shared handle to the latest [`ShellSnapshot`] without cloning snapshot fields.
+    #[must_use]
+    pub fn snapshot_arc(&self) -> Arc<ShellSnapshot> {
+        self.inner.snapshot_arc()
+    }
+
     /// Registers a reactive listener invoked whenever any [`ServiceSlice`] updates.
     pub fn subscribe(&self, listener: impl Fn(&ShellSnapshot) + Send + Sync + 'static) {
-        self.add_subscriber(None, Arc::new(listener));
+        self.add_subscriber(
+            None,
+            Arc::new(move |snap: &Arc<ShellSnapshot>| listener(snap)),
+        );
     }
 
     /// Registers a selective reactive listener invoked only when one of the specified
@@ -200,6 +221,24 @@ impl ServiceHub {
         &self,
         interest: &'static [ServiceSlice],
         listener: impl Fn(&ShellSnapshot) + Send + Sync + 'static,
+    ) {
+        self.add_subscriber(
+            Some(interest),
+            Arc::new(move |snap: &Arc<ShellSnapshot>| listener(snap)),
+        );
+    }
+
+    /// Registers a reactive listener receiving a shared `Arc<ShellSnapshot>` on any slice update.
+    pub fn subscribe_arc(&self, listener: impl Fn(&Arc<ShellSnapshot>) + Send + Sync + 'static) {
+        self.add_subscriber(None, Arc::new(listener));
+    }
+
+    /// Registers a selective reactive listener receiving a shared `Arc<ShellSnapshot>` when any of
+    /// `interest` changes.
+    pub fn subscribe_slices_arc(
+        &self,
+        interest: &'static [ServiceSlice],
+        listener: impl Fn(&Arc<ShellSnapshot>) + Send + Sync + 'static,
     ) {
         self.add_subscriber(Some(interest), Arc::new(listener));
     }
@@ -286,6 +325,8 @@ impl ServiceHub {
     /// and notifies subscribers for any slices whose values changed.
     pub fn sync_service_snapshots(&self) {
         // Read each service before acquiring the shared state lock. Publish once.
+        let clipboard = self.inner.clipboard.list();
+        let notifications = self.inner.notifications.snapshot();
         macro_rules! sync_slices {
             ($($slice:ident => $field:ident: $read:expr),+ $(,)?) => {
                 $(let $field = $read;)+
@@ -296,10 +337,16 @@ impl ServiceHub {
                             changed.push(ServiceSlice::$slice);
                         }
                     )+
-                    if changed.contains(&ServiceSlice::Notifications)
-                        && snap.capture.prune_notification_paths(&snap.notifications)
-                    {
-                        changed.push(ServiceSlice::Capture);
+                    if *snap.clipboard != clipboard {
+                        snap.clipboard = Arc::new(clipboard);
+                        changed.push(ServiceSlice::Clipboard);
+                    }
+                    if *snap.notifications != notifications {
+                        snap.notifications = Arc::new(notifications);
+                        changed.push(ServiceSlice::Notifications);
+                        if snap.capture.prune_notification_paths(&snap.notifications) {
+                            changed.push(ServiceSlice::Capture);
+                        }
                     }
                     changed
                 });
@@ -314,8 +361,6 @@ impl ServiceHub {
             Idle => idle: self.inner.idle.snapshot(),
             Fcitx5 => fcitx5: self.inner.fcitx5.snapshot(),
             Bluetooth => bluetooth: self.inner.bluetooth.snapshot(),
-            Clipboard => clipboard: self.inner.clipboard.list(),
-            Notifications => notifications: self.inner.notifications.snapshot(),
             Monitors => brightness_by_connector: self.inner.monitors.snapshot(),
             Polkit => polkit: self.inner.polkit.snapshot(),
             PortalPicker => portal_picker: self.inner.portal_picker.snapshot(),

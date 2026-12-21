@@ -335,7 +335,7 @@ impl ServiceHub {
                 } else {
                     false
                 };
-                snap.notifications = next_notif;
+                snap.notifications = std::sync::Arc::new(next_notif);
                 if recorded_path {
                     vec![ServiceSlice::Capture, ServiceSlice::Notifications]
                 } else {

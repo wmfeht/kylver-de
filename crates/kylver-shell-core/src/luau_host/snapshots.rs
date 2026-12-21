@@ -46,10 +46,10 @@ pub fn snapshot_domain_to_json(snap: &ShellSnapshot, domain: ServiceDomain) -> H
         ServiceDomain::Fcitx5 => serialize_json(&snap.fcitx5),
         ServiceDomain::Bluetooth => serialize_json(&snap.bluetooth),
         ServiceDomain::Clipboard => Ok(json!({
-            "entries": snap.clipboard,
+            "entries": &*snap.clipboard,
             "count": snap.clipboard.len(),
         })),
-        ServiceDomain::Notifications => serialize_json(&snap.notifications),
+        ServiceDomain::Notifications => serialize_json(&*snap.notifications),
         ServiceDomain::Capture => serialize_json(&snap.capture),
         ServiceDomain::Polkit => serialize_json(&snap.polkit),
         ServiceDomain::Portal => serialize_json(&snap.portal_picker),

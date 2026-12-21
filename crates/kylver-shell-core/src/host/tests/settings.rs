@@ -144,6 +144,7 @@ fn settings_host(hub: &ServiceHub, ext_mgr: &Arc<Mutex<ExtensionManager>>) -> (T
         bar_anchors: Arc::new(BarAnchorRegistry::new()),
         popups: Arc::new(Mutex::new(PopupCoordinator::new())),
         active_modal: ActiveModalState::new(),
+        ext_configs: Arc::new(Mutex::new(std::collections::HashMap::new())),
         extensions: Some(Arc::clone(ext_mgr)),
         tooltips: Arc::new(TooltipManager::new()),
         idle_daemon,
@@ -152,6 +153,7 @@ fn settings_host(hub: &ServiceHub, ext_mgr: &Arc<Mutex<ExtensionManager>>) -> (T
         configured_geometry: BTreeMap::new(),
         panels: BTreeMap::new(),
         latest_snapshot: snap,
+        snapshot_channel_active: false,
         last_slices: slices,
         last_activity_snapshot: None,
         last_app_catalog: None,
@@ -329,5 +331,44 @@ fn focus_settings(host: &mut TestHost, tmp: &tempfile::TempDir) {
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(line.trim()).expect("json"),
         serde_json::json!({ "op": "focus", "page": "bar" })
+    );
+}
+
+#[test]
+fn config_reload_preserves_runtime_clock_show_seconds_override() {
+    use kylver_luau::HostBridge;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let hub = ServiceHub::with_paths(kylver_services::ServicePaths::in_dir(tmp.path()));
+    let (mut host, _) = new_test_host_with_hub(
+        hub.clone(),
+        DisplayCutouts::empty(),
+        tmp.path().join("stay-awake"),
+    );
+    let bridge = crate::RealHostBridge::new(
+        hub.clone(),
+        host.dispatcher.clone(),
+        Arc::clone(&host.popups),
+    )
+    .with_ext_configs(Arc::clone(&host.ext_configs))
+    .with_offline_io_sandbox(true);
+
+    host.sync_clock_precision();
+    assert!(!hub.clock_seconds_needed());
+
+    let _ = bridge
+        .config_update_self("kylver.clock", serde_json::json!({ "show_seconds": true }))
+        .expect("update kylver.clock runtime override");
+    assert!(hub.clock_seconds_needed());
+
+    let _ = hub
+        .update_config(|cfg| {
+            cfg.bar.floating = !cfg.bar.floating;
+        })
+        .expect("unrelated config update");
+    host.apply_service_snapshot(hub.snapshot_arc());
+    assert!(
+        hub.clock_seconds_needed(),
+        "unrelated shell.toml reload must not clobber runtime kylver.clock show_seconds override"
     );
 }

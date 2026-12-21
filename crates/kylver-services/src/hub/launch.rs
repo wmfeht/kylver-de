@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
-use super::{ServiceHub, ServiceHubInner, ServiceSlice, snapshots};
+use super::{ServiceHub, ServiceHubInner, ServiceSlice};
 use crate::{
     CommandHistoryStore, LauncherSnapshot, OpenWindowEntry, PinStore, ServiceError,
     ThemePaletteSummary, scan_path_executables_from,
@@ -47,7 +48,12 @@ impl ServiceHubInner {
             if disk_command_history.is_none() {
                 next.command_history = snap.launcher.command_history.clone();
             }
-            snapshots::replace_changed(&mut snap.launcher, next)
+            if *snap.launcher == next {
+                false
+            } else {
+                snap.launcher = Arc::new(next);
+                true
+            }
         });
     }
 }
@@ -62,8 +68,13 @@ impl ServiceHub {
     /// Replaces the in-memory [`LauncherSnapshot`] directly (ideal for deterministic offline
     /// previews and tests) and wakes [`ServiceSlice::Launcher`] subscribers.
     pub fn set_launcher_snapshot(&self, launcher: LauncherSnapshot) {
-        self.inner
-            .set_slice(ServiceSlice::Launcher, |snap| &mut snap.launcher, launcher);
+        self.inner.mutate_slice(ServiceSlice::Launcher, |snap| {
+            if *snap.launcher == launcher {
+                return false;
+            }
+            snap.launcher = Arc::new(launcher);
+            true
+        });
     }
 
     /// Pins `item_id`, persists `pins.toml` when a pins path is configured, and wakes
@@ -91,9 +102,11 @@ impl ServiceHub {
         let mut changed = false;
         let mut store_to_save = None;
         self.inner.mutate_slice(ServiceSlice::Launcher, |snap| {
-            if update(&mut snap.launcher.pins) {
+            let mut next_pins = snap.launcher.pins.clone();
+            if update(&mut next_pins) {
                 changed = true;
-                store_to_save = Some(snap.launcher.pins.clone());
+                store_to_save = Some(next_pins.clone());
+                Arc::make_mut(&mut snap.launcher).pins = next_pins;
                 true
             } else {
                 false
@@ -145,13 +158,11 @@ impl ServiceHub {
         let mut recorded = false;
         let mut store_to_save = None;
         self.inner.mutate_slice(ServiceSlice::Launcher, |snap| {
-            if snap
-                .launcher
-                .command_history
-                .record(command, terminal, now_unix)
-            {
+            let mut next_history = snap.launcher.command_history.clone();
+            if next_history.record(command, terminal, now_unix) {
                 recorded = true;
-                store_to_save = Some(snap.launcher.command_history.clone());
+                store_to_save = Some(next_history.clone());
+                Arc::make_mut(&mut snap.launcher).command_history = next_history;
                 true
             } else {
                 false
@@ -179,9 +190,15 @@ impl ServiceHub {
         let mut store_to_save = None;
         self.inner.mutate_slice(ServiceSlice::Launcher, |snap| {
             removed = snap.launcher.command_history.len();
-            snap.launcher.command_history.clear();
-            store_to_save = Some(snap.launcher.command_history.clone());
-            removed > 0
+            if removed > 0 {
+                let launcher = Arc::make_mut(&mut snap.launcher);
+                launcher.command_history.clear();
+                store_to_save = Some(launcher.command_history.clone());
+                true
+            } else {
+                store_to_save = Some(CommandHistoryStore::default());
+                false
+            }
         });
         if let (Some(store), Some(path)) =
             (store_to_save, self.inner.paths.command_history.as_deref())

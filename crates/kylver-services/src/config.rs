@@ -27,7 +27,7 @@ pub(crate) use atomic::{write_file_atomic, write_file_atomic_private};
 pub use bar::{
     BarBackgroundMode, BarConfig, BarDisplayMode, BarEdge, BarLayoutConfig, BarPosition, BarZone,
     DEFAULT_FLOATING_MARGIN_X, DEFAULT_FLOATING_MARGIN_Y, MAX_BAR_HEIGHT_SCALE,
-    MAX_FLOATING_MARGIN, MIN_BAR_HEIGHT_SCALE,
+    MAX_FLOATING_MARGIN, MIN_BAR_HEIGHT_SCALE, is_bar_widget_mounted,
 };
 pub use capture::{CaptureConfig, DEFAULT_ANNOTATE_COMMAND};
 pub use extensions::ExtensionsConfig;

@@ -45,7 +45,7 @@ const RUNTIME_WORKER_THREADS: usize = 2;
 const RUNTIME_MAX_BLOCKING_THREADS: usize = 8;
 const RUNTIME_BLOCKING_KEEP_ALIVE: Duration = Duration::from_secs(10);
 
-type Subscriber = Arc<dyn Fn(&ShellSnapshot) + Send + Sync>;
+type Subscriber = Arc<dyn Fn(&Arc<ShellSnapshot>) + Send + Sync>;
 
 struct SubscriberEntry {
     interest: Option<&'static [ServiceSlice]>,
@@ -109,9 +109,11 @@ impl Drop for OwnedRuntime {
 }
 
 struct ServiceHubInner {
-    state: RwLock<ShellSnapshot>,
+    state: RwLock<Arc<ShellSnapshot>>,
     keybinds: RwLock<Vec<KeybindSummary>>,
     subscribers: Mutex<Vec<SubscriberEntry>>,
+    clock_seconds_needed: AtomicBool,
+    clock_wake: tokio::sync::Notify,
     theme: ThemeService,
     decorations: Mutex<kylver_luau::DecorationPluginRegistry>,
     icon_cache: Arc<XdgIconCache>,
@@ -153,6 +155,7 @@ impl ServiceHubInner {
         self.bluetooth.stop();
         self.idle.stop();
         self.fcitx5.stop();
+        self.pipewire.stop();
         self.monitors.stop();
         self.polkit.cancel_all();
         self.portal_picker.stop();

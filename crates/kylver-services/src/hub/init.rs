@@ -63,9 +63,11 @@ impl ServiceHub {
         let (startup, seed) = Startup::load(&paths, monitors);
         let (initial, decorations) = startup.snapshot(&paths, seed);
         let inner = Arc::new(ServiceHubInner {
-            state: RwLock::new(initial),
+            state: RwLock::new(Arc::new(initial)),
             keybinds: RwLock::new(Vec::new()),
             subscribers: Mutex::new(Vec::new()),
+            clock_seconds_needed: AtomicBool::new(false),
+            clock_wake: tokio::sync::Notify::new(),
             theme: startup.theme,
             decorations: Mutex::new(decorations),
             icon_cache: startup.icon_cache,
@@ -216,7 +218,7 @@ impl Startup {
             theme: initial_theme,
             decoration: initial_decoration,
             config: seed.config,
-            launcher: seed.launcher,
+            launcher: Arc::new(seed.launcher),
             tray: self.tray.snapshot(),
             media: self.media.snapshot(),
             network: self.network.snapshot(),
@@ -225,8 +227,8 @@ impl Startup {
             idle: self.idle.snapshot(),
             fcitx5: self.fcitx5.snapshot(),
             bluetooth: self.bluetooth.snapshot(),
-            clipboard: self.clipboard.list(),
-            notifications: self.notifications.snapshot(),
+            clipboard: Arc::new(self.clipboard.list()),
+            notifications: Arc::new(self.notifications.snapshot()),
             capture: CaptureServiceSnapshot::default(),
             brightness_by_connector: self.monitors.snapshot(),
             monitor: MonitorSnapshot::default(),
@@ -420,7 +422,7 @@ impl ServicePaths {
 impl ServiceHubInner {
     fn connect_subscriptions(self: &Arc<Self>) {
         self.clipboard
-            .subscribe(self.on_change(ServiceSlice::Clipboard, |s| &mut s.clipboard));
+            .subscribe(self.on_arc_change(ServiceSlice::Clipboard, |s| &mut s.clipboard));
         self.notifications.subscribe(self.on_notifications_change());
         self.monitors
             .subscribe(self.on_change(ServiceSlice::Monitors, |s| &mut s.brightness_by_connector));
@@ -440,8 +442,12 @@ impl ServiceHubInner {
             if let Some(inner) = weak.upgrade() {
                 inner.mutate_slices(|snap| {
                     let pruned = snap.capture.prune_notification_paths(next);
-                    let notif_changed =
-                        super::snapshots::replace_changed(&mut snap.notifications, next.clone());
+                    let notif_changed = if *snap.notifications != *next {
+                        snap.notifications = Arc::new(next.clone());
+                        true
+                    } else {
+                        false
+                    };
                     let mut changed = Vec::new();
                     if notif_changed {
                         changed.push(ServiceSlice::Notifications);
@@ -468,6 +474,30 @@ impl ServiceHubInner {
         move |next| {
             if let Some(inner) = weak.upgrade() {
                 inner.set_slice(slice, field, next.to_owned());
+            }
+        }
+    }
+
+    fn on_arc_change<T: ?Sized + ToOwned + 'static>(
+        self: &Arc<Self>,
+        slice: ServiceSlice,
+        field: fn(&mut ShellSnapshot) -> &mut Arc<T::Owned>,
+    ) -> impl Fn(&T) + use<T>
+    where
+        T::Owned: PartialEq,
+    {
+        let weak = Arc::downgrade(self);
+        move |next| {
+            if let Some(inner) = weak.upgrade() {
+                inner.mutate_slice(slice, |snap| {
+                    let slot = field(snap);
+                    let owned = next.to_owned();
+                    if **slot == owned {
+                        return false;
+                    }
+                    *slot = Arc::new(owned);
+                    true
+                });
             }
         }
     }

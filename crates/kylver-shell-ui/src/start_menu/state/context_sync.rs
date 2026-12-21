@@ -52,7 +52,7 @@ impl StartMenuState {
         let look = crate::look_from_snapshot(snapshot);
         let mut state = Self::new(
             look,
-            snapshot.launcher.clone(),
+            (*snapshot.launcher).clone(),
             snapshot.config.launcher.clone(),
         );
         state.active_theme_name = active_theme_slug_from_snapshot(snapshot);
@@ -190,7 +190,7 @@ impl StartMenuState {
 }
 
 fn launcher_from_snapshot(snap: &ShellSnapshot) -> LauncherSnapshot {
-    let mut next_launcher = snap.launcher.clone();
+    let mut next_launcher = (*snap.launcher).clone();
     // Ensure open_windows always mirrors the live compositor snapshot even when a caller
     // constructed a synthetic snapshot manually.
     let visible_windows = snap.compositor.visible_windows();

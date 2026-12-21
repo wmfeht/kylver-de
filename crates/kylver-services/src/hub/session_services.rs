@@ -44,7 +44,7 @@ impl ServiceHub {
 
         // Per-connector sysfs & DDC/CI external monitor brightness (updates flow via
         //     subscribe()).
-        let initial_outputs = self.snapshot().compositor.outputs().to_vec();
+        let initial_outputs = self.snapshot_arc().compositor.outputs().to_vec();
         let monitor_task = self
             .inner
             .monitors
