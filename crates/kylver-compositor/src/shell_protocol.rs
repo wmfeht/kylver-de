@@ -70,6 +70,8 @@ pub struct ShellProtocolState {
     pending_frame_dones: Vec<(PanelId, u32, u32)>,
     completed_replies: Vec<ShellCommandReply>,
     last_snapshot_json: Option<String>,
+    last_keybinds_json: Option<String>,
+    last_keybinds_layout: Option<String>,
     last_app_catalog_json: Option<String>,
 }
 
@@ -92,6 +94,8 @@ impl ShellProtocolState {
             pending_frame_dones: Vec::new(),
             completed_replies: Vec::new(),
             last_snapshot_json: None,
+            last_keybinds_json: None,
+            last_keybinds_layout: None,
             last_app_catalog_json: None,
         }
     }
@@ -178,6 +182,8 @@ impl ShellProtocolState {
         self.managers.retain(|(_, mgr)| mgr.is_alive());
         self.managers.push((client_id, manager));
         self.last_snapshot_json = None;
+        self.last_keybinds_json = None;
+        self.last_keybinds_layout = None;
     }
 
     fn remove_manager(&mut self, manager: &KylverShellManagerV1) {
@@ -185,7 +191,14 @@ impl ShellProtocolState {
             .retain(|(_, existing)| existing != manager && existing.is_alive());
         if self.managers.is_empty() {
             self.last_snapshot_json = None;
+            self.last_keybinds_json = None;
+            self.last_keybinds_layout = None;
         }
+    }
+
+    #[must_use]
+    pub fn last_keybinds_layout(&self) -> Option<&str> {
+        self.last_keybinds_layout.as_deref()
     }
 
     fn remove_panels_for_client(&mut self, client_id: &ClientId) -> Vec<ShellPanelRecord> {

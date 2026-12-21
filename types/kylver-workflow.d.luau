@@ -75,10 +75,19 @@ export type KylverActions = {
 	toggle_focused_output_hdr: () -> ActionSpec,
 }
 
+export type BindingMeta = {
+	id: string?,
+	label: string?,
+	description: string?,
+	category: string?,
+	layout: string?,
+	overridden: boolean?,
+}
+
 export type KylverApi = {
 	chord: (action_id: string, default_chord: string) -> string,
-	bind: (chord: string, handler: (ctx: WorkflowContext) -> { ActionSpec }?) -> (),
-	bind_if_unbound: (chord: string, handler: (ctx: WorkflowContext) -> { ActionSpec }?) -> (),
+	bind: (chord: string, handler: (ctx: WorkflowContext) -> { ActionSpec }?, meta: BindingMeta?) -> (),
+	bind_if_unbound: (chord: string, handler: (ctx: WorkflowContext) -> { ActionSpec }?, meta: BindingMeta?) -> (),
 	action: KylverActions,
 	defaults: { [string]: boolean | number | string },
 }

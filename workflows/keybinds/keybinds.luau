@@ -77,10 +77,19 @@ type KylverActions = {
 	toggle_focused_output_hdr: () -> ActionSpec,
 }
 
+type BindingMeta = {
+	id: string?,
+	label: string?,
+	description: string?,
+	category: string?,
+	layout: string?,
+	overridden: boolean?,
+}
+
 type KylverApi = {
 	chord: (action_id: string, default_chord: string) -> string,
-	bind: (chord: string, handler: (ctx: WorkflowContext) -> { ActionSpec }?) -> (),
-	bind_if_unbound: (chord: string, handler: (ctx: WorkflowContext) -> { ActionSpec }?) -> (),
+	bind: (chord: string, handler: (ctx: WorkflowContext) -> { ActionSpec }?, meta: BindingMeta?) -> (),
+	bind_if_unbound: (chord: string, handler: (ctx: WorkflowContext) -> { ActionSpec }?, meta: BindingMeta?) -> (),
 	action: KylverActions,
 	defaults: { [string]: boolean | number | string },
 }
@@ -102,17 +111,19 @@ function Keybinds.setup(kylver: KylverApi)
 	local function bind_defaults(id: string, chords: { string }, handler: Handler)
 		local override = kylver.chord(id, "")
 		if override ~= "" then
-			kylver.bind(override, handler)
+			kylver.bind(override, handler, { id = id, overridden = if #chords > 1 then true else nil })
 			return
 		end
 		for _, chord in chords do
-			kylver.bind_if_unbound(chord, handler)
+			kylver.bind_if_unbound(chord, handler, { id = id, overridden = false })
 		end
 	end
 
 	local function bind_scroll_cmd(
 		chord: string,
 		command: string,
+		label: string,
+		description: string,
 		args: { [string]: LayoutValue }?
 	)
 		kylver.bind_if_unbound(chord, function(ctx)
@@ -120,7 +131,13 @@ function Keybinds.setup(kylver: KylverApi)
 				return { kylver.action.layout_command(command, args) }
 			end
 			return nil
-		end)
+		end, {
+			id = "scroll." .. command,
+			label = label,
+			description = description,
+			category = "Windows & Layout",
+			layout = SCROLL_LAYOUT_ID,
+		})
 	end
 
 	-- Window lifecycle & global overview
@@ -201,20 +218,20 @@ function Keybinds.setup(kylver: KylverApi)
 	resize("height_up", "Shift+Equal", "J", 0, step)
 
 	-- Column operations use keys that are free on the other layouts.
-	bind_scroll_cmd("Mod+Home", "focus_column_first")
-	bind_scroll_cmd("Mod+End", "focus_column_last")
-	bind_scroll_cmd("Mod+Ctrl+Home", "move_column_to_first")
-	bind_scroll_cmd("Mod+Ctrl+End", "move_column_to_last")
-	bind_scroll_cmd("Mod+BracketLeft", "consume_or_expel_left")
-	bind_scroll_cmd("Mod+BracketRight", "consume_or_expel_right")
-	bind_scroll_cmd("Mod+R", "switch_preset_column_width")
-	bind_scroll_cmd("Mod+Ctrl+R", "reset_window_height")
-	bind_scroll_cmd("Mod+Ctrl+Shift+R", "switch_preset_window_height")
-	bind_scroll_cmd("Mod+Ctrl+F", "expand_column_to_available_width")
-	bind_scroll_cmd("Mod+C", "center_column")
-	bind_scroll_cmd("Mod+Ctrl+C", "center_visible_columns")
-	bind_scroll_cmd("Mod+G", "toggle_column_tabbed_display")
-	bind_scroll_cmd("Mod+Ctrl+M", "maximize_column")
+	bind_scroll_cmd("Mod+Home", "focus_column_first", "Focus First Column", "Scroll focus to the first column.")
+	bind_scroll_cmd("Mod+End", "focus_column_last", "Focus Last Column", "Scroll focus to the last column.")
+	bind_scroll_cmd("Mod+Ctrl+Home", "move_column_to_first", "Move Column First", "Move the focused column to the start of the strip.")
+	bind_scroll_cmd("Mod+Ctrl+End", "move_column_to_last", "Move Column Last", "Move the focused column to the end of the strip.")
+	bind_scroll_cmd("Mod+BracketLeft", "consume_or_expel_left", "Consume / Expel Left", "Merge into or expel the window to the left column.")
+	bind_scroll_cmd("Mod+BracketRight", "consume_or_expel_right", "Consume / Expel Right", "Merge into or expel the window to the right column.")
+	bind_scroll_cmd("Mod+R", "switch_preset_column_width", "Cycle Column Width", "Cycle the focused column through preset widths.")
+	bind_scroll_cmd("Mod+Ctrl+R", "reset_window_height", "Reset Window Height", "Reset the focused window height to automatic sizing.")
+	bind_scroll_cmd("Mod+Ctrl+Shift+R", "switch_preset_window_height", "Cycle Window Height", "Cycle the focused window through preset heights.")
+	bind_scroll_cmd("Mod+Ctrl+F", "expand_column_to_available_width", "Expand Column Width", "Expand the focused column to fill remaining viewport width.")
+	bind_scroll_cmd("Mod+C", "center_column", "Center Column", "Center the focused column in the viewport.")
+	bind_scroll_cmd("Mod+Ctrl+C", "center_visible_columns", "Center Visible Columns", "Center all visible columns in the viewport.")
+	bind_scroll_cmd("Mod+G", "toggle_column_tabbed_display", "Toggle Tabbed Column", "Toggle tabbed display mode for the focused column.")
+	bind_scroll_cmd("Mod+Ctrl+M", "maximize_column", "Maximize Column", "Maximize the focused column to fill the workspace.")
 
 	-- Focus, master promotion, fullscreen, floating, and session exit
 	bind_defaults("window_focus_next", { "Mod+BackSpace" }, function(_ctx)
@@ -250,20 +267,36 @@ function Keybinds.setup(kylver: KylverApi)
 	bind_defaults("workspace_down", { "Mod+Tab", "Mod+Next", "Mod+Page_Down", "Mod+I" }, focus_ws_next)
 
 	-- Move entire column between workspaces on `kylver.scroll`
-	bind_scroll_cmd("Mod+Ctrl+Prior", "move_column_to_workspace", { target = "up" })
-	bind_scroll_cmd("Mod+Ctrl+Page_Up", "move_column_to_workspace", { target = "up" })
-	bind_scroll_cmd("Mod+Ctrl+Next", "move_column_to_workspace", { target = "down" })
-	bind_scroll_cmd("Mod+Ctrl+Page_Down", "move_column_to_workspace", { target = "down" })
+	bind_scroll_cmd("Mod+Ctrl+Prior", "move_column_to_workspace", "Move Column Up", "Move the focused column to the previous workspace.", { target = "up" })
+	bind_scroll_cmd("Mod+Ctrl+Page_Up", "move_column_to_workspace", "Move Column Up", "Move the focused column to the previous workspace.", { target = "up" })
+	bind_scroll_cmd("Mod+Ctrl+Next", "move_column_to_workspace", "Move Column Down", "Move the focused column to the next workspace.", { target = "down" })
+	bind_scroll_cmd("Mod+Ctrl+Page_Down", "move_column_to_workspace", "Move Column Down", "Move the focused column to the next workspace.", { target = "down" })
 
 	for ws = 1, 10 do
 		local digit = tostring(ws % 10)
 		kylver.bind_if_unbound("Mod+" .. digit, function(_ctx)
 			return { kylver.action.switch_workspace(ws) }
-		end)
+		end, {
+			id = "workspace_switch_" .. tostring(ws),
+			label = "Switch to Workspace " .. tostring(ws),
+			description = "Activate workspace " .. tostring(ws) .. ".",
+			category = "Workspaces & Session",
+		})
 		kylver.bind_if_unbound("Mod+Shift+" .. digit, function(_ctx)
 			return { kylver.action.move_to_workspace(ws) }
-		end)
-		bind_scroll_cmd("Mod+Ctrl+" .. digit, "move_column_to_workspace", { target = ws })
+		end, {
+			id = "workspace_move_" .. tostring(ws),
+			label = "Move Window to Workspace " .. tostring(ws),
+			description = "Move the focused window to workspace " .. tostring(ws) .. ".",
+			category = "Workspaces & Session",
+		})
+		bind_scroll_cmd(
+			"Mod+Ctrl+" .. digit,
+			"move_column_to_workspace",
+			"Move Column to Workspace " .. tostring(ws),
+			"Move the focused column to workspace " .. tostring(ws) .. ".",
+			{ target = ws }
+		)
 	end
 
 	-- Hardware audio, MPRIS2 media transport, and display/keyboard backlight keys
@@ -293,7 +326,12 @@ function Keybinds.setup(kylver: KylverApi)
 	end)
 	kylver.bind_if_unbound("XF86AudioStop", function(_ctx)
 		return { kylver.action.media_stop() }
-	end)
+	end, {
+		id = "media_stop",
+		label = "Media Stop",
+		description = "Stop playback on the active MPRIS2 media player.",
+		category = "Hardware & Media",
+	})
 	bind_defaults("brightness_up", { "XF86MonBrightnessUp" }, function(_ctx)
 		return { kylver.action.brightness_step(5) }
 	end)

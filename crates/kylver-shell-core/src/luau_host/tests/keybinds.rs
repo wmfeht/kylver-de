@@ -110,3 +110,57 @@ fn compositor_keybinds_merges_builtin_catalog_with_keybind_overrides() {
 
     hub.stop();
 }
+
+#[test]
+fn compositor_keybinds_prefers_live_snapshot_bindings() {
+    use kylver_protocol::ipc::KeybindSummary;
+
+    let hub = ServiceHub::offline();
+    hub.update_keybinds(vec![
+        KeybindSummary {
+            id: "keybinds_cheatsheet".to_owned(),
+            chord: "Mod+Slash".to_owned(),
+            default_chord: "Mod+Slash".to_owned(),
+            label: "Keybindings Cheatsheet".to_owned(),
+            description: "Open help dialog".to_owned(),
+            category: "System & Overlays".to_owned(),
+            overridden: false,
+            layout: None,
+        },
+        KeybindSummary {
+            id: "scroll.center_column".to_owned(),
+            chord: "Mod+C".to_owned(),
+            default_chord: "Mod+C".to_owned(),
+            label: "Center Column".to_owned(),
+            description: "Center the focused column.".to_owned(),
+            category: "Windows & Layout".to_owned(),
+            overridden: false,
+            layout: Some("kylver.scroll".to_owned()),
+        },
+    ]);
+
+    let popups = Arc::new(Mutex::new(PopupCoordinator::new()));
+    let bridge = Arc::new(
+        RealHostBridge::new(hub.clone(), ShellDispatcher::noop(), popups)
+            .with_offline_io_sandbox(true),
+    );
+    let ext_root = TempDir::new().expect("tempdir ext");
+    write_keybind_extension(&ext_root);
+
+    let mut mgr = ExtensionManager::with_dirs(
+        Arc::clone(&bridge) as Arc<dyn HostBridge>,
+        Some(ext_root.path().to_path_buf()),
+        None,
+    );
+    assert!(mgr.discover_and_load().is_empty());
+
+    let result = mgr
+        .on_ipc("test.kb", "keybinds", Vec::new())
+        .expect("shell.compositor.keybinds()");
+    let list = result.as_array().expect("keybinds must be array");
+    assert_eq!(list.len(), 2);
+    assert_eq!(list[0]["id"], json!("keybinds_cheatsheet"));
+    assert_eq!(list[1]["layout"], json!("kylver.scroll"));
+
+    hub.stop();
+}

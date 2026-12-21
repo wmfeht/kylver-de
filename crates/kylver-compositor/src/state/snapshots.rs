@@ -4,8 +4,8 @@
 //! [`KylverState`].
 
 use kylver_protocol::ipc::{
-    CompositorSnapshot, CursorSnapshot, InputSnapshot, OverviewSnapshot, WindowSummary,
-    WorkspaceSnapshot,
+    CompositorSnapshot, CursorSnapshot, InputSnapshot, KeybindSummary, OverviewSnapshot,
+    WindowSummary, WorkspaceSnapshot,
 };
 
 use crate::shell_supervisor::{ShellOwnershipMode, SupervisorStatus};
@@ -87,6 +87,23 @@ impl KylverState {
             }
         }
         outputs
+    }
+
+    pub(crate) fn active_keybind_summaries(&self) -> Vec<KeybindSummary> {
+        self.workflow_registry
+            .active_bindings(self.core.active_layout_id())
+            .into_iter()
+            .map(|kb| KeybindSummary {
+                id: kb.id,
+                chord: kb.chord,
+                default_chord: kb.default_chord,
+                label: kb.label,
+                description: kb.description,
+                category: kb.category,
+                overridden: kb.overridden,
+                layout: kb.layout,
+            })
+            .collect()
     }
 
     /// Builds a structured [`CompositorSnapshot`] reflecting live workspaces, layouts, open
@@ -269,6 +286,20 @@ impl KylverState {
         let snapshot = self.compositor_snapshot();
         if let Ok(json) = serde_json::to_string(&snapshot) {
             self.shell.broadcast_state_snapshot(json);
+        }
+        if self.shell.last_keybinds_layout() != Some(self.core.active_layout_id()) {
+            self.push_shell_keybinds_snapshot();
+        }
+    }
+
+    pub fn push_shell_keybinds_snapshot(&mut self) {
+        if !self.shell.is_connected() {
+            return;
+        }
+        let keybinds = self.active_keybind_summaries();
+        if let Ok(json) = serde_json::to_string(&keybinds) {
+            self.shell
+                .broadcast_keybinds_snapshot(self.core.active_layout_id(), json);
         }
     }
 }

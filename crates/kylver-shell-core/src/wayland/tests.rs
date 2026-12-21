@@ -185,7 +185,8 @@ fn registry_dispatch_negotiates_shell_manager_version_and_gates_quit_session() {
         (5, 5, true, true, true, true, false, false),
         (6, 6, true, true, true, true, true, false),
         (7, 7, true, true, true, true, true, true),
-        (8, 7, true, true, true, true, true, true),
+        (8, 8, true, true, true, true, true, true),
+        (9, 8, true, true, true, true, true, true),
     ] {
         let mut h = DispatchHarness::new();
         h.global(1, "kylver_shell_manager_v1", advertised_version);
@@ -759,5 +760,44 @@ fn v7_hdr_events_translate_sentinels_snapshots_and_truncated_errors() {
             error_message: None,
             ..
         })
+    ));
+}
+
+#[test]
+fn translate_event_decodes_keybinds_snapshot_inline_and_fd() {
+    use std::io::Write;
+
+    use kylver_protocol::ipc::KeybindSummary;
+    use kylver_protocol::wayland::client::kylver_shell_manager_v1::Event as ManagerEvent;
+
+    let items = vec![KeybindSummary {
+        id: "keybinds_cheatsheet".to_owned(),
+        chord: "Mod+Slash".to_owned(),
+        default_chord: "Mod+Slash".to_owned(),
+        label: "Keybindings Cheatsheet".to_owned(),
+        description: "Open help dialog.".to_owned(),
+        category: "System & Overlays".to_owned(),
+        overridden: false,
+        layout: None,
+    }];
+    let json = serde_json::to_string(&items).expect("serialize keybinds");
+
+    let inline = manager::translate_event(ManagerEvent::KeybindsSnapshot {
+        json_payload: json.clone(),
+    });
+    assert!(matches!(
+        inline,
+        Some(WaylandEvent::KeybindsSnapshot(list)) if list == items
+    ));
+
+    let mut file = tempfile::tempfile().expect("tmp memfd");
+    file.write_all(json.as_bytes()).expect("write json");
+    let fd_ev = manager::translate_event(ManagerEvent::KeybindsSnapshotFd {
+        memfd: OwnedFd::from(file),
+        byte_size: json.len() as u32,
+    });
+    assert!(matches!(
+        fd_ev,
+        Some(WaylandEvent::KeybindsSnapshot(list)) if list == items
     ));
 }
