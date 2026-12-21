@@ -44,7 +44,7 @@ For the full technical deep dive, see the [Architecture Documentation](docs/arch
 ## What to Expect
 
 - **Platform & hardware:** 64-bit Linux (`x86_64` or `aarch64`), Wayland-only (XWayland is supported for X11 apps), with a Vulkan-capable GPU (bare-metal DRM/KMS or nested inside an existing desktop). Zero GLES/EGL fallback.
-- **Project maturity:** Daily-driver capable for Linux enthusiasts comfortable building from source or via the Arch Linux `PKGBUILD`, with active iteration underway. You should expect occasional rough edges while upcoming work lands—most notably the finalized designs in `docs/proposals/` for [multi-monitor identity & topology](docs/proposals/multi-monitor-identity-and-topology.md) and [unified `rules/*.toml` window rules & transparency](docs/proposals/window-rules-and-transparency.md), as well as an upcoming cleanup of theme-to-decoration assignment.
+- **Project maturity:** Daily-driver capable for Linux enthusiasts comfortable building from source or via the Arch Linux `PKGBUILD`. The project is early and actively iterating, so expect occasional rough edges and evolving configuration or internal APIs as things settle.
 
 ## Getting Started
 
@@ -136,6 +136,8 @@ mise run harness
 # Build release binaries (kylver, kylver-portal, kylver-shell, kylver-settings, kylverctl)
 mise run build
 ```
+
+Start with [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request. Architecture references:
 
 - [Architecture Overview & Reading Guide](docs/architecture/README.md)
 - [Workspace & Crate Layering](docs/architecture/workspace.md)
