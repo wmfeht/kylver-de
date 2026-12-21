@@ -54,6 +54,7 @@ impl RealHostBridge {
             }
             "invoke_action" => self.invoke_action(ext_id, &params),
             "mark_read" => self.mark_read(ext_id, &params),
+            "mark_read_ids" => self.mark_read_ids(ext_id, &params),
             "mark_all_read" => {
                 self.notifications_mark_all_read(ext_id)?;
                 Ok(json!({ "ok": true }))
@@ -86,6 +87,11 @@ impl RealHostBridge {
     fn mark_read(&self, ext_id: &str, params: &Value) -> HostResult<Value> {
         let id = extract_notification_id(params, "notifications.mark_read")?;
         Ok(json!(self.notifications_mark_read(ext_id, id)?))
+    }
+
+    fn mark_read_ids(&self, ext_id: &str, params: &Value) -> HostResult<Value> {
+        let ids = extract_notification_ids(params, "notifications.mark_read_ids")?;
+        Ok(json!(self.notifications_mark_read_ids(ext_id, &ids)?))
     }
 
     fn remove_history(&self, ext_id: &str, params: &Value) -> HostResult<Value> {
@@ -142,7 +148,27 @@ pub fn dispatch_notification_invocation(
 fn extract_notification_id(params: &Value, api: &str) -> HostResult<u32> {
     extract_u64(params, &["id"])
         .and_then(|v| u32::try_from(v).ok())
+        .filter(|&v| v > 0)
         .ok_or_else(|| HostError::InvalidArgument(format!("{api} requires id")))
+}
+
+fn extract_notification_ids(params: &Value, api: &str) -> HostResult<Vec<u32>> {
+    let arr = params
+        .get("ids")
+        .and_then(Value::as_array)
+        .ok_or_else(|| HostError::InvalidArgument(format!("{api} requires ids")))?;
+    let mut ids = Vec::with_capacity(arr.len());
+    for value in arr {
+        let id = value
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|&v| v > 0)
+            .ok_or_else(|| {
+                HostError::InvalidArgument(format!("{api} requires positive integer ids"))
+            })?;
+        ids.push(id);
+    }
+    Ok(ids)
 }
 
 fn dispatch_focus_notification_sender(

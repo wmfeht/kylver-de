@@ -1078,6 +1078,12 @@ pub trait HostBridge: Send + Sync + 'static {
         Err(HostError::Unsupported("notifications_mark_read".to_owned()))
     }
 
+    fn notifications_mark_read_ids(&self, _ext_id: &str, _ids: &[u32]) -> HostResult<usize> {
+        Err(HostError::Unsupported(
+            "notifications_mark_read_ids".to_owned(),
+        ))
+    }
+
     /// Marks all notifications in history as read (resets `unread_count` to `0`).
     ///
     /// # Errors

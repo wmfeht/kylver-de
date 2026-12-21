@@ -54,6 +54,23 @@ impl MockHostState {
         true
     }
 
+    pub(crate) fn mark_read_ids(&mut self, ids: &[u32]) -> usize {
+        ids.iter().filter(|&&id| self.mark_read(id)).count()
+    }
+
+    pub(crate) fn dismiss_notification(&mut self, id: Option<u32>) -> bool {
+        let Some(target) = self.history.iter_mut().find(|item| {
+            item["is_active"].as_bool().unwrap_or(false)
+                && id.is_none_or(|want| item["id"].as_u64() == Some(u64::from(want)))
+        }) else {
+            return false;
+        };
+        if let Some(obj) = target.as_object_mut() {
+            obj.insert("is_active".to_owned(), Value::Bool(false));
+        }
+        true
+    }
+
     pub(crate) fn mark_all_read(&mut self) {
         self.unread_count = 0;
         for item in &mut self.history {

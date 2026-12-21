@@ -52,6 +52,27 @@ fn parse_lua_optional_notification_id(val: Option<Value>, api: &str) -> mlua::Re
     }
 }
 
+fn parse_lua_notification_ids(val: Value, api: &str) -> mlua::Result<Vec<u32>> {
+    let Value::Table(tbl) = val else {
+        return Err(mlua::Error::RuntimeError(format!(
+            "{api} expects array of positive integer notification ids, got {}",
+            val.type_name()
+        )));
+    };
+    let len = tbl.raw_len();
+    if len > MAX_NOTIFICATION_HISTORY_LIMIT {
+        return Err(mlua::Error::RuntimeError(format!(
+            "{api} accepts at most {MAX_NOTIFICATION_HISTORY_LIMIT} ids, got {len}"
+        )));
+    }
+    let mut ids = Vec::with_capacity(len);
+    for idx in 1..=len {
+        let item: Value = tbl.raw_get(idx)?;
+        ids.push(parse_lua_notification_id(item, api)?);
+    }
+    Ok(ids)
+}
+
 fn parse_lua_history_limit(val: Option<Value>, api: &str) -> mlua::Result<Option<usize>> {
     match val {
         None | Some(Value::Nil) => Ok(None),
@@ -315,6 +336,19 @@ fn register_history(lua: &Lua, ctx: &ApiContext, t: &Table) -> mlua::Result<()> 
                 c.require_cap(ExtensionCapability::Notifications, API)?;
                 let parsed_id = parse_lua_notification_id(id, API)?;
                 c.with_host_io(|| c.host.notifications_mark_read(&c.ext_id, parsed_id))
+                    .map_err(host_err)
+            })?,
+        )?;
+    }
+    {
+        let c = ctx.clone();
+        t.set(
+            "mark_read_ids",
+            lua.create_function(move |_, ids: Value| {
+                const API: &str = "shell.notifications.mark_read_ids";
+                c.require_cap(ExtensionCapability::Notifications, API)?;
+                let parsed_ids = parse_lua_notification_ids(ids, API)?;
+                c.with_host_io(|| c.host.notifications_mark_read_ids(&c.ext_id, &parsed_ids))
                     .map_err(host_err)
             })?,
         )?;

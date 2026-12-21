@@ -972,10 +972,14 @@ function Panel.render(state: NotificationsState, panel_ctx: PanelCtx, now_ms_ove
 	local now_ms = if type(now_ms_override) == "number" then now_ms_override else os.time() * 1000
 
 	local history_count = #state.history
-	-- Only the hero, separators and settings stay outside the scroll.
+	local show_unread_bar = history_count > 0 and state.unread_count > 0
+	-- Only the hero, optional unread bar, separators and settings stay outside the scroll.
 	local line_scale = 1.25 * font_scale
 	local hero_height = math.max(38, math.ceil((14 + 11) * line_scale) + 2)
-	local scroll_max_h = raw_max_h - hero_height - 2 - 30 - 4 * gap
+	local unread_bar_height = if show_unread_bar
+		then math.max(30, math.ceil(12 * line_scale) + 12) + gap
+		else 0
+	local scroll_max_h = raw_max_h - hero_height - unread_bar_height - 2 - 30 - 4 * gap
 	local hero_subtitle: string
 	if state.dnd then
 		hero_subtitle = "Do Not Disturb"
@@ -1058,8 +1062,39 @@ function Panel.render(state: NotificationsState, panel_ctx: PanelCtx, now_ms_ove
 
 	local root_children: { ViewNode } = {
 		hero_row,
-		ui.separator({ width = inner_width }),
 	}
+	if show_unread_bar then
+		table.insert(
+			root_children,
+			ui.row({
+				key = "notif_unread_bar",
+				width = inner_width,
+				align = "center",
+				gap = 6,
+			}, {
+				ui.col({ flex = 1, min_width = 0, clip = true }, {
+					ui.text(string.format("%d unread", state.unread_count), {
+						key = "notif_unread_summary",
+						font_size = 11,
+						font_weight = "semibold",
+						color = "accent.fg",
+						ellipsize = true,
+					}),
+				}),
+				ui.button({
+					key = "notif_mark_all_read_btn",
+					label = "Mark all read",
+					icon = "󰄬",
+					variant = "ghost",
+					padding = { h = 8, v = 3 },
+					tooltip = "Mark all notifications as read",
+					a11y_label = "Mark all read",
+					on_press = "mark_all_read",
+				}),
+			})
+		)
+	end
+	table.insert(root_children, ui.separator({ width = inner_width }))
 
 	local list_children = unmute_controls(Panel.muted_apps(state), inner_width)
 	if not state.owned_dbus then
@@ -1166,38 +1201,6 @@ function Panel.render(state: NotificationsState, panel_ctx: PanelCtx, now_ms_ove
 				on_change = "set_view_mode",
 			})
 		)
-
-		if state.unread_count > 0 then
-			table.insert(
-				list_children,
-				ui.row({
-					key = "notif_unread_bar",
-					width = row_width,
-					align = "center",
-					gap = 6,
-				}, {
-					ui.col({ flex = 1, min_width = 0, clip = true }, {
-						ui.text(string.format("%d unread", state.unread_count), {
-							key = "notif_unread_summary",
-							font_size = 11,
-							font_weight = "semibold",
-							color = "accent.fg",
-							ellipsize = true,
-						}),
-					}),
-					ui.button({
-						key = "notif_mark_all_read_btn",
-						label = "Mark all read",
-						icon = "󰄬",
-						variant = "ghost",
-						padding = { h = 8, v = 3 },
-						tooltip = "Mark all notifications as read",
-						a11y_label = "Mark all read",
-						on_press = "mark_all_read",
-					}),
-				})
-			)
-		end
 
 		if state.view_mode == "grouped" then
 			local groups = Panel.group_history(state.history)

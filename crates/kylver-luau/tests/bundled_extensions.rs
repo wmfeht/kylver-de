@@ -355,11 +355,25 @@ impl HostBridge for RealisticMockHostBridge {
         Ok(state.dnd)
     }
 
+    fn notifications_dismiss(&self, ext_id: &str, id: Option<u32>) -> HostResult<bool> {
+        Ok(self
+            .lock_state()
+            .notification_call(ext_id, format!("dismiss:{id:?}"))
+            .dismiss_notification(id))
+    }
+
     fn notifications_mark_read(&self, ext_id: &str, id: u32) -> HostResult<bool> {
         Ok(self
             .lock_state()
             .notification_call(ext_id, format!("mark_read:{id}"))
             .mark_read(id))
+    }
+
+    fn notifications_mark_read_ids(&self, ext_id: &str, ids: &[u32]) -> HostResult<usize> {
+        Ok(self
+            .lock_state()
+            .notification_call(ext_id, format!("mark_read_ids:{ids:?}"))
+            .mark_read_ids(ids))
     }
 
     fn notifications_mark_all_read(&self, ext_id: &str) -> HostResult<()> {

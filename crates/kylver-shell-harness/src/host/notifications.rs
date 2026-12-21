@@ -363,10 +363,15 @@ fn opening_from_bar_preserves_unread_for_filter_and_explicit_mark_all_read() {
             .element_rect("luau:kylver.notifications:notif_card:5")
             .is_some()
     );
+    let mark_all_rect = shell
+        .element_rect("luau:kylver.notifications:notif_mark_all_read_btn")
+        .expect("mark all read button rect");
+    let scroll_rect = shell
+        .element_rect("luau:kylver.notifications:notif_panel_scroll")
+        .expect("scroll rect");
     assert!(
-        shell
-            .element_rect("luau:kylver.notifications:notif_mark_all_read_btn")
-            .is_some()
+        mark_all_rect[1] + mark_all_rect[3] <= scroll_rect[1],
+        "Mark all read button ({mark_all_rect:?}) must stay pinned above scroll region ({scroll_rect:?})"
     );
 
     assert!(shell.click_key("luau:kylver.notifications:notif_mark_all_read_btn"));

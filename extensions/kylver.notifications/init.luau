@@ -317,9 +317,16 @@ local function handle_panel_closed(state: NotificationsState)
 	state.saw_host_panel_open = false
 	state.panel_open_by_monitor = {}
 
+	local unread_by_id: { [number]: boolean } = {}
+	for _, item in ipairs(state.history) do
+		if not item.read then
+			unread_by_id[item.id] = true
+		end
+	end
+
 	local ids_to_mark: { number } = {}
 	for id, viewed in pairs(state.viewed_ids) do
-		if viewed then
+		if viewed and unread_by_id[id] then
 			table.insert(ids_to_mark, id)
 		end
 	end
@@ -329,25 +336,17 @@ local function handle_panel_closed(state: NotificationsState)
 		return
 	end
 
-	local unread_by_id: { [number]: boolean } = {}
-	for _, item in ipairs(state.history) do
-		if not item.read then
-			unread_by_id[item.id] = true
-		end
-	end
-
-	local changed = false
-	for _, id in ipairs(ids_to_mark) do
-		if unread_by_id[id] then
-			local ok, marked = pcall(shell.notifications.mark_read, id)
-			if ok and marked == true then
+	table.sort(ids_to_mark)
+	local ok, marked = pcall(shell.notifications.mark_read_ids, ids_to_mark)
+	if ok and type(marked) == "number" and marked > 0 then
+		if marked == #ids_to_mark then
+			for _, id in ipairs(ids_to_mark) do
 				mark_item_read_local(state, id)
-				changed = true
 			end
+			update_fingerprint(state)
+		else
+			refresh_all(state)
 		end
-	end
-	if changed then
-		update_fingerprint(state)
 	end
 end
 

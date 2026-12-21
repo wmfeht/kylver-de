@@ -151,6 +151,19 @@ fn closing_panel_via_toggle_escape_and_click_outside_marks_viewed_read() {
     )
     .expect("close");
     assert_eq!(host.lock_state().unread_count, 0);
+    let recorded = calls(&host);
+    assert_eq!(
+        recorded
+            .iter()
+            .filter(|c| c.starts_with("mark_read_ids:"))
+            .count(),
+        1,
+        "closing panel must batch viewed IDs into one mark_read_ids call: {recorded:?}"
+    );
+    assert!(
+        !recorded.iter().any(|c| c.starts_with("mark_read:")),
+        "closing panel must not emit per-item mark_read calls: {recorded:?}"
+    );
 
     // Escape close
     let (mut mgr, host) = setup_notifications();
@@ -221,4 +234,29 @@ fn notification_arriving_unseen_at_close_stays_unread() {
     assert_eq!(st.history[0]["read"].as_bool(), Some(true));
     assert_eq!(st.history[1]["read"].as_bool(), Some(true));
     assert_eq!(st.history[2]["read"].as_bool(), Some(false));
+}
+
+#[test]
+fn mark_read_action_and_ipc_dismiss_mark_only_target_read() {
+    let (mut mgr, host) = setup_notifications();
+
+    mgr.dispatch_action("kylver.notifications", "mark_read", json!({ "id": 102 }))
+        .expect("mark_read action");
+    assert!(calls(&host).iter().any(|c| c == "mark_read:102"));
+    assert_eq!(host.lock_state().unread_count, 1);
+    assert_eq!(host.lock_state().history[0]["read"].as_bool(), Some(false));
+    assert_eq!(host.lock_state().history[1]["read"].as_bool(), Some(true));
+
+    let miss = mgr
+        .on_ipc("kylver.notifications", "dismiss", vec![json!(999)])
+        .expect("dismiss missing");
+    assert_eq!(miss["dismissed"], json!(false));
+    assert_eq!(host.lock_state().unread_count, 1);
+
+    let hit = mgr
+        .on_ipc("kylver.notifications", "dismiss", vec![json!(101)])
+        .expect("dismiss active");
+    assert_eq!(hit["dismissed"], json!(true));
+    assert!(calls(&host).iter().any(|c| c == "mark_read:101"));
+    assert_eq!(host.lock_state().unread_count, 0);
 }
