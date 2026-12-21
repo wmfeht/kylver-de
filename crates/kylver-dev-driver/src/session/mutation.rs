@@ -77,12 +77,15 @@ impl Session {
     }
 
     fn plan(&self, op: Op, cmd: &Mutation) -> Result<Action, Code> {
-        if !matches!(cmd.observe_after, After::None) {
-            self.require("inspect")?
+        let mute = op == Op::UiAct && cmd.action.as_deref() == Some("set_muted");
+        match cmd.observe_after {
+            After::None => {}
+            After::Ui if mute && self.has("audio.inspect") => {}
+            After::Ui | After::Desktop => self.require("inspect")?,
         }
-        if op == Op::UiAct && cmd.action.as_deref() == Some("set_muted") {
+        if mute {
             self.require("audio.set_muted")?;
-            self.audio(Some(&cmd.target))?;
+            let device = self.bound_output(&cmd.target)?;
             if cmd
                 .expected_revision
                 .is_some_and(|n| n != self.audio_revision)
@@ -92,11 +95,14 @@ impl Session {
             if cmd.events.is_some() {
                 return Err(Code::InvalidArgument);
             }
-            let device = self
-                .desktop
-                .default_output()
-                .map_err(|_| Code::StaleTarget)?;
-            if cmd.preconditions.as_ref().is_some_and(|c| c.still_default) && !device.is_default {
+            if cmd.preconditions.as_ref().is_some_and(|c| c.still_default)
+                && self
+                    .desktop
+                    .default_output()
+                    .map_err(|_| Code::StaleTarget)?
+                    .id
+                    != device.id
+            {
                 return Err(Code::StaleTarget);
             }
             return Ok(Action::Mute(
@@ -137,7 +143,7 @@ impl Session {
 
     fn deliver(&mut self, op: Op, command: &Mutation) -> Response {
         let action = self.plan(op, command)?;
-        let before = self.desktop.default_output().ok();
+        let before = self.desktop.outputs();
         let dry_run = self.dry_run || command.dry_run;
         let original = self.desktop.surface();
         let audio = matches!(action, Action::Mute(..));
@@ -146,7 +152,7 @@ impl Session {
         } else {
             self.execute(action)?
         };
-        if before != self.desktop.default_output().ok() {
+        if before != self.desktop.outputs() {
             self.audio_revision += 1;
         }
         let mut result = json!({"status":status,"request_id":command.request_id,"ref":command.target,

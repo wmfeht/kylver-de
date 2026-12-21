@@ -34,6 +34,7 @@ struct Session {
     grants: Vec<String>,
     revision: u64,
     audio_revision: u64,
+    outputs: HashMap<String, u32>,
     controls: Vec<(String, String)>,
     history: HashMap<String, History>,
 }
@@ -106,6 +107,7 @@ impl Session {
                 grants,
                 revision: 1,
                 audio_revision: 1,
+                outputs: HashMap::new(),
                 controls: Vec::new(),
                 history: HashMap::new(),
             },

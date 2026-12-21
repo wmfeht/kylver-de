@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+use kylver_services::AudioDevice;
 use rune::ElementInfo;
 use serde::Deserialize;
 use serde_json::Value;
@@ -133,15 +134,29 @@ impl Session {
         Ok(element)
     }
 
-    pub(super) fn audio(&self, target: Option<&str>) -> Response {
+    pub(super) fn bound_output(&self, target: &str) -> Result<AudioDevice, Code> {
+        let id = self.outputs.get(target).ok_or(Code::StaleTarget)?;
+        self.desktop.device(*id).map_err(|_| Code::StaleTarget)
+    }
+
+    fn bind_output(&mut self, id: u32) -> String {
+        if let Some((name, _)) = self.outputs.iter().find(|(_, bound)| **bound == id) {
+            return name.clone();
+        }
+        let name = format!("d{}-{}", self.id, self.outputs.len() + 1);
+        self.outputs.insert(name.clone(), id);
+        name
+    }
+
+    pub(super) fn audio(&mut self, target: Option<&str>) -> Response {
         if !self.has("audio.inspect") {
             self.require("inspect")?
         }
-        let device = self.desktop.default_output().map_err(|_| Code::NotFound)?;
-        let name = format!("d{}-1", self.id);
-        if target.is_some_and(|t| t != name) {
-            return Err(Code::StaleTarget);
-        }
+        let device = match target {
+            Some(name) => self.bound_output(name)?,
+            None => self.desktop.default_output().map_err(|_| Code::NotFound)?,
+        };
+        let name = self.bind_output(device.id);
         Ok(
             json!({"ref":name,"revision":self.audio_revision,"muted":device.muted,"volume_pct":device.volume_pct,
                 "actions":if self.has("audio.set_muted"){vec!["set_muted"]}else{vec![]}}),

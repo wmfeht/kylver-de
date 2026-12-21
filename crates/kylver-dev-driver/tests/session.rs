@@ -102,3 +102,62 @@ fn session_click_then_semantic_action_rejects_stale_and_cross_session_refs() {
     assert_eq!(other.send(click)["error"]["code"], "stale_target");
     assert_eq!(other.audio()["muted"], false);
 }
+
+#[test]
+fn session_audio_after_requires_only_the_observed_scope() {
+    let mut client = Client::open(&["audio.inspect", "audio.set_muted"], false);
+    let device = client.audio();
+    let mut action = json!({
+        "id":3,"op":"ui.act","ref":device["ref"],"action":"set_muted","value":true,
+        "request_id":"too-wide","observe_after":"desktop"
+    });
+    let denied = client.send(action.clone());
+    assert_eq!(denied["error"]["code"], "denied");
+    assert_eq!(client.audio(), device);
+    action["request_id"] = json!("scoped");
+    action["observe_after"] = json!("ui");
+    let applied = client.send(action);
+    assert_eq!(applied["status"], "applied");
+    assert_eq!(applied["observation"]["ref"], device["ref"]);
+    assert_eq!(applied["observation"]["muted"], true);
+}
+
+#[test]
+fn session_audio_refs_survive_default_switch_without_retargeting() {
+    let mut client = Client::open(&["inspect", "foreground_input", "audio.set_muted"], false);
+    let original = client.audio();
+    for (surface, key) in [
+        ("bar", "luau-bar:kylver.audio:audio_bar_btn"),
+        ("audio", "luau:kylver.audio:sink:41"),
+    ] {
+        let control =
+            client.send(json!({"id":3,"op":"ui.find","within":{"surface":surface},"key":key}));
+        assert_eq!(control["ok"], true, "{control}");
+        let click = client.send(json!({"id":4,"op":"input.perform","request_id":surface,"ref":control["ref"],"events":[{"click":true}]}));
+        assert_eq!(click["ok"], true, "{click}");
+    }
+    let current = client.audio();
+    assert_eq!(current["volume_pct"], 55);
+    assert_ne!(current["ref"], original["ref"]);
+    let mut action = json!({
+        "op":"ui.act","id":5,"ref":original["ref"],"action":"set_muted","value":true,
+        "request_id":"guarded","preconditions":{"still_default":true},"observe_after":"ui"
+    });
+    let refused = client.send(action.clone());
+    assert_eq!(refused["error"]["code"], "stale_target", "{refused}");
+    assert_eq!(client.audio(), current);
+    action["request_id"] = json!("bound");
+    action["preconditions"]["still_default"] = json!(false);
+    let result = client.send(action);
+    assert_eq!(result["status"], "applied");
+    assert_eq!(result["observation"]["ref"], original["ref"]);
+    assert_eq!(result["observation"]["muted"], true);
+    assert_eq!(result["observation"]["volume_pct"], 68);
+    assert_eq!(client.audio()["muted"], false);
+    let inspect = client.send(json!({"id":6,"op":"ui.inspect","ref":original["ref"]}));
+    assert_eq!(inspect["muted"], true);
+    assert_eq!(
+        inspect["revision"],
+        current["revision"].as_u64().expect("revision") + 1
+    );
+}

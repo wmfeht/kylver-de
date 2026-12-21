@@ -224,12 +224,12 @@ impl Desktop {
             .context("no default output")
     }
 
+    pub(crate) fn outputs(&self) -> Vec<AudioDevice> {
+        self.panels.hub().pipewire().snapshot().sinks
+    }
+
     pub fn device(&self, id: u32) -> Result<AudioDevice> {
-        self.panels
-            .hub()
-            .pipewire()
-            .snapshot()
-            .sinks
+        self.outputs()
             .into_iter()
             .find(|s| s.id == id)
             .context("stale device")
