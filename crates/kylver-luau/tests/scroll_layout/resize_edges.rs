@@ -197,6 +197,149 @@ fn vertical_stack_drag_clamps_to_min_and_max_hints() {
     drag_window_edge(&mut layout, 2, ResizeEdges::TOP, (0.0, -600.0));
     assert_eq!(layout.rect(2).height, 450.0);
     assert_eq!(layout.rect(3), r3);
+
+    let mut upper_capped = stacked_column_of_three();
+    let (u1, u2, u3) = (
+        upper_capped.rect(1),
+        upper_capped.rect(2),
+        upper_capped.rect(3),
+    );
+    upper_capped.apply(Action::SetWindowSizeHints {
+        id: WindowId(1),
+        hints: WindowSizeHints {
+            min_width: 0,
+            min_height: 0,
+            max_width: 0,
+            max_height: 450,
+        },
+    });
+    drag_window_edge(&mut upper_capped, 2, ResizeEdges::TOP, (0.0, 300.0));
+    assert_eq!(upper_capped.rect(1).height, 450.0);
+    assert_eq!(upper_capped.rect(2).height, u1.height + u2.height - 450.0);
+    assert_eq!(upper_capped.rect(3), u3);
+}
+
+#[test]
+fn zero_delta_and_single_axis_corner_drags_preserve_auto_heights() {
+    let mut layout = stacked_column_of_three();
+    drag_window_edge(&mut layout, 2, ResizeEdges::TOP, (0.0, 0.0));
+    layout.apply(Action::OutputResized(Size::new(1600, 900)));
+    let (a1, a2, a3) = (
+        layout.rect(1).height,
+        layout.rect(2).height,
+        layout.rect(3).height,
+    );
+    assert!((a1 - a2).abs() <= 1.0 && (a2 - a3).abs() <= 1.0);
+
+    let before_corner = layout.rect(2);
+    drag_window_edge(&mut layout, 2, ResizeEdges::TOP_LEFT, (-70.0, 0.0));
+    assert_eq!(layout.rect(2).width, before_corner.width + 70.0);
+    layout.apply(Action::OutputResized(Size::new(1920, 1080)));
+    let (b1, b2, b3) = (
+        layout.rect(1).height,
+        layout.rect(2).height,
+        layout.rect(3).height,
+    );
+    assert!((b1 - b2).abs() <= 1.0 && (b2 - b3).abs() <= 1.0);
+
+    let (r1, r2, r3) = (layout.rect(1), layout.rect(2), layout.rect(3));
+    let start = edge_anchor_point(r2, ResizeEdges::TOP);
+    layout.apply(Action::BeginResize {
+        window: WindowId(2),
+        pointer: start,
+        edges: Some(ResizeEdges::TOP),
+    });
+    layout.apply(Action::UpdateGrab {
+        pointer: (start.0, start.1 - 60.0),
+    });
+    assert_eq!(layout.rect(2).height, r2.height + 60.0);
+    layout.apply(Action::UpdateGrab { pointer: start });
+    layout.apply(Action::EndGrab);
+    assert_eq!(layout.rect(1).height, r1.height);
+    assert_eq!(layout.rect(2).height, r2.height);
+    assert_eq!(layout.rect(3).height, r3.height);
+}
+
+#[test]
+fn rebalancing_proportion_siblings_preserves_ratios_across_output_resize() {
+    let mut layout = stacked_column_of_three();
+    for id in [1, 2, 3] {
+        layout.focus(id);
+        layout.command("switch_preset_window_height");
+    }
+
+    let h2_px = format!("{}px", layout.rect(2).height.round() as i32);
+    layout.focus(2);
+    layout.set_height(&h2_px);
+
+    // Untouched sibling 1 keeps preset_height_idx = 1, so cycling advances to preset 2 (0.5).
+    layout.focus(1);
+    layout.command("switch_preset_window_height");
+    let avail_1080 = 1080.0 - 24.0 - 20.0;
+    assert!(((layout.rect(1).height / avail_1080) - 0.5).abs() <= 0.02);
+
+    let mut prop_layout = stacked_column_of_three();
+    for id in [1, 2, 3] {
+        prop_layout.focus(id);
+        prop_layout.command("switch_preset_window_height");
+    }
+    prop_layout.focus(1);
+    prop_layout.command("switch_preset_window_height");
+    let ratio1_1080 = prop_layout.rect(1).height / avail_1080;
+    let ratio2_1080 = prop_layout.rect(2).height / avail_1080;
+    let ratio3_1080 = prop_layout.rect(3).height / avail_1080;
+    assert!((ratio1_1080 - 0.5).abs() <= 0.02);
+    assert!(ratio1_1080 > ratio3_1080);
+
+    prop_layout.apply(Action::OutputResized(Size::new(2560, 1440)));
+    let avail_1440 = 1440.0 - 24.0 - 20.0;
+    assert!(((prop_layout.rect(1).height / avail_1440) - ratio1_1080).abs() <= 0.01);
+    assert!(((prop_layout.rect(2).height / avail_1440) - ratio2_1080).abs() <= 0.01);
+    assert!(((prop_layout.rect(3).height / avail_1440) - ratio3_1080).abs() <= 0.01);
+
+    prop_layout.focus(2);
+    prop_layout.set_height("25%");
+    let r1_before = prop_layout.rect(1).height / avail_1440;
+    let r2_before = prop_layout.rect(2).height / avail_1440;
+    let r3_before = prop_layout.rect(3).height / avail_1440;
+    assert!((r2_before - 0.25).abs() <= 0.02);
+
+    prop_layout.apply(Action::OutputResized(Size::new(1600, 900)));
+    let avail_900 = 900.0 - 24.0 - 20.0;
+    assert!(((prop_layout.rect(1).height / avail_900) - r1_before).abs() <= 0.01);
+    assert!(((prop_layout.rect(2).height / avail_900) - r2_before).abs() <= 0.01);
+    assert!(((prop_layout.rect(3).height / avail_900) - r3_before).abs() <= 0.01);
+}
+
+#[test]
+fn left_edge_drag_on_overflowing_strip_keeps_camera_anchored_on_release() {
+    let mut layout = Layout::scroll();
+    layout.add_windows([1, 2, 3]);
+    for id in [1, 2, 3] {
+        layout.focus(id);
+        layout.set_width("800px");
+    }
+    layout.focus(3);
+    layout.focus(2);
+
+    let (r2_before, r3_before) = (layout.rect(2), layout.rect(3));
+    let left_start = edge_anchor_point(r2_before, ResizeEdges::LEFT);
+    layout.apply(Action::BeginResize {
+        window: WindowId(2),
+        pointer: left_start,
+        edges: Some(ResizeEdges::LEFT),
+    });
+    layout.apply(Action::UpdateGrab {
+        pointer: (left_start.0 - 100.0, left_start.1),
+    });
+    let r2_mid = layout.rect(2);
+    assert_eq!(r2_mid.width, r2_before.width + 100.0);
+    assert_eq!(r2_mid.x, r2_before.x - 100.0);
+    assert_eq!(r2_mid.x + r2_mid.width, r2_before.x + r2_before.width);
+
+    layout.apply(Action::EndGrab);
+    assert_eq!(layout.rect(2), r2_mid);
+    assert_eq!(layout.rect(3), r3_before);
 }
 
 #[test]

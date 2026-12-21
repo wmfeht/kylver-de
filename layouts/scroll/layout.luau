@@ -206,6 +206,27 @@ type VerticalResizePair = {
 	upper_sign: number,
 }
 
+type VerticalPairStep = {
+	start_upper: number,
+	start_lower: number,
+	target_upper: number,
+}
+
+type VerticalPairBounds = {
+	min_upper: number,
+	min_lower: number,
+	max_upper_hint: number?,
+	max_lower_hint: number?,
+}
+
+type VerticalPairRange = {
+	hard_lo: number,
+	hard_hi: number,
+	lo_min: number,
+	hi_min: number,
+	pair_sum: number,
+}
+
 type ActiveDrag = {
 	kind: "move" | "resize",
 	window: number,
@@ -215,6 +236,8 @@ type ActiveDrag = {
 	start_win_heights: { [number]: number }?,
 	start_camera_x: number,
 	start_manual_camera: boolean,
+	horizontal_applied: boolean,
+	vertical_applied: boolean,
 	orig_col_width: ColumnWidth?,
 	orig_col_maximized: boolean?,
 	orig_col_saved_width: ColumnWidth?,
@@ -884,6 +907,20 @@ local function window_height_bounds_for_idx(
 	return min_h, max_h
 end
 
+local function proportion_to_height_px(
+	value: number,
+	vp: Viewport,
+	min_h: number,
+	max_h: number?
+): number
+	local p = clamp(value, 0.05, 1.0)
+	local raw = round((vp.h + vp.inner) * p - vp.inner)
+	if max_h ~= nil then
+		return clamp(raw, min_h, max_h)
+	end
+	return math.max(min_h, raw)
+end
+
 local function resolve_column_heights(
 	col: ScrollColumn,
 	vp: Viewport,
@@ -913,8 +950,7 @@ local function resolve_column_heights(
 		local min_i = mins[i] or 1
 		local h = col.windows[i].height
 		if h.kind == "proportion" then
-			local p = clamp(h.value, 0.05, 1.0)
-			local desired = math.max(min_i, round((vp.h + vp.inner) * p - vp.inner))
+			local desired = proportion_to_height_px(h.value, vp, min_i, nil)
 			explicit_h[i] = desired
 			table.insert(explicit_indices, i)
 			explicit_sum += desired
@@ -1821,34 +1857,77 @@ local function resolve_vertical_resize_pair(
 	}
 end
 
-local function clamp_vertical_pair_upper_height(
-	start_upper: number,
-	start_lower: number,
-	target_upper: number,
-	min_upper: number,
-	min_lower: number,
-	max_upper_hint: number?,
-	max_lower_hint: number?
-): (number, number)
-	local pair_sum = start_upper + start_lower
-	local hard_lo = math.min(min_upper, pair_sum)
-	local hard_hi = math.max(hard_lo, pair_sum - min_lower)
-	local lo = hard_lo
-	local hi = hard_hi
+local function clamp_vertical_pair_feasible(
+	step: VerticalPairStep,
+	range: VerticalPairRange,
+	bounds: VerticalPairBounds
+): number
+	local cur_c = clamp(step.start_upper, range.hard_lo, range.hard_hi)
+	local tgt_c = clamp(step.target_upper, range.hard_lo, range.hard_hi)
+	local eff_max_hi = range.hi_min
+	if bounds.max_upper_hint ~= nil then
+		local cap = if cur_c <= bounds.max_upper_hint then bounds.max_upper_hint else cur_c
+		eff_max_hi = clamp(cap, range.hard_lo, range.hard_hi)
+	end
+	local eff_max_lo = range.lo_min
+	if bounds.max_lower_hint ~= nil then
+		local cur_lower = range.pair_sum - cur_c
+		local floor = if cur_lower <= bounds.max_lower_hint then range.pair_sum - bounds.max_lower_hint else cur_c
+		eff_max_lo = clamp(floor, range.hard_lo, range.hard_hi)
+	end
+	local combined_lo = math.max(range.lo_min, eff_max_lo)
+	local combined_hi = math.min(range.hi_min, eff_max_hi)
+	if combined_lo <= combined_hi then
+		return clamp(tgt_c, combined_lo, combined_hi)
+	end
 
-	if max_upper_hint ~= nil then
-		local cap = if start_upper <= max_upper_hint then max_upper_hint else start_upper
-		hi = math.min(hi, math.max(lo, cap))
+	local base = clamp(tgt_c, range.lo_min, range.hi_min)
+	local cur_in_min = clamp(cur_c, range.lo_min, range.hi_min)
+	if base > cur_in_min and bounds.max_upper_hint ~= nil then
+		local cap = clamp(bounds.max_upper_hint, range.lo_min, range.hi_min)
+		return math.min(base, math.max(cur_in_min, cap))
 	end
-	if max_lower_hint ~= nil then
-		local floor = if start_lower <= max_lower_hint then pair_sum - max_lower_hint else start_upper
-		lo = math.max(lo, math.min(hi, floor))
+	if base < cur_in_min and bounds.max_lower_hint ~= nil then
+		local floor = clamp(range.pair_sum - bounds.max_lower_hint, range.lo_min, range.hi_min)
+		return math.max(base, math.min(cur_in_min, floor))
 	end
-	if lo > hi then
-		local fallback = clamp(start_upper, hard_lo, hard_hi)
-		return fallback, pair_sum - fallback
+	return base
+end
+
+local function clamp_vertical_pair_upper_height(
+	step: VerticalPairStep,
+	bounds: VerticalPairBounds
+): (number, number)
+	local pair_sum = step.start_upper + step.start_lower
+	local hard_lo = math.min(1, pair_sum)
+	local hard_hi = math.max(hard_lo, pair_sum - hard_lo)
+	if hard_lo >= hard_hi then
+		return hard_lo, pair_sum - hard_lo
 	end
-	local new_upper = clamp(target_upper, lo, hi)
+	local cur_c = clamp(step.start_upper, hard_lo, hard_hi)
+	local tgt_c = clamp(step.target_upper, hard_lo, hard_hi)
+	local lo_min = clamp(bounds.min_upper, hard_lo, hard_hi)
+	local hi_min = clamp(pair_sum - bounds.min_lower, hard_lo, hard_hi)
+
+	local new_upper: number
+	if lo_min > hi_min then
+		-- Impossible to satisfy both minimums; never push an already-undersized side lower.
+		if cur_c < hi_min then
+			new_upper = clamp(tgt_c, cur_c, hi_min)
+		elseif cur_c > lo_min then
+			new_upper = clamp(tgt_c, lo_min, cur_c)
+		else
+			new_upper = cur_c
+		end
+	else
+		new_upper = clamp_vertical_pair_feasible(step, {
+			hard_lo = hard_lo,
+			hard_hi = hard_hi,
+			lo_min = lo_min,
+			hi_min = hi_min,
+			pair_sum = pair_sum,
+		}, bounds)
+	end
 	return new_upper, pair_sum - new_upper
 end
 
@@ -1912,15 +1991,16 @@ local function apply_vertical_resize_drag(
 
 	local mins, _ = window_min_heights(col, vp, win_map)
 	local target_upper = round(start_upper + dy * pair.upper_sign)
-	local new_upper, new_lower = clamp_vertical_pair_upper_height(
-		start_upper,
-		start_lower,
-		target_upper,
-		mins[upper_idx] or 1,
-		mins[lower_idx] or 1,
-		window_max_height_hint(pair.upper_id, win_map),
-		window_max_height_hint(pair.lower_id, win_map)
-	)
+	local new_upper, new_lower = clamp_vertical_pair_upper_height({
+		start_upper = start_upper,
+		start_lower = start_lower,
+		target_upper = target_upper,
+	}, {
+		min_upper = mins[upper_idx] or 1,
+		min_lower = mins[lower_idx] or 1,
+		max_upper_hint = window_max_height_hint(pair.upper_id, win_map),
+		max_lower_hint = window_max_height_hint(pair.lower_id, win_map),
+	})
 
 	col.windows[upper_idx].height = { kind = "fixed", px = new_upper }
 	col.windows[upper_idx].preset_height_idx = nil
@@ -1975,19 +2055,33 @@ local function rebalance_explicit_siblings_for_height(
 	local scale = if cur_other_total > 0 then target_other_total / cur_other_total else 1.0
 	local used = 0
 	local rem_min = other_min_sum
+	local denom = math.max(1, vp.h + vp.inner)
 	for i = 1, n do
 		if i ~= win_idx then
 			local min_i = mins[i] or 1
 			rem_min -= min_i
+			local cur_i = cur_heights[i] or min_i
 			local next_i: number
 			if i == last_other then
 				next_i = math.max(min_i, target_other_total - used)
 			else
 				local max_i = math.max(min_i, target_other_total - used - rem_min)
-				next_i = clamp(round((cur_heights[i] or min_i) * scale), min_i, max_i)
+				next_i = clamp(round(cur_i * scale), min_i, max_i)
 			end
-			col.windows[i].height = { kind = "fixed", px = next_i }
-			col.windows[i].preset_height_idx = nil
+			local sibling = col.windows[i]
+			if sibling.height.kind == "proportion" then
+				local expected_px = proportion_to_height_px(sibling.height.value, vp, min_i, nil)
+				if math.abs(expected_px - next_i) > 1 then
+					sibling.height = {
+						kind = "proportion",
+						value = clamp((next_i + vp.inner) / denom, 0.05, 1.0),
+					}
+					sibling.preset_height_idx = nil
+				end
+			elseif sibling.height.kind == "fixed" and (next_i ~= cur_i or round(sibling.height.px) ~= next_i) then
+				sibling.height = { kind = "fixed", px = next_i }
+				sibling.preset_height_idx = nil
+			end
 			used += next_i
 		end
 	end
@@ -2031,7 +2125,7 @@ local function apply_window_height_spec(
 			local next_p = clamp(cur_p + dir * ((delta :: number) / 100.0), lo_p, hi_p)
 			win.height = { kind = "proportion", value = next_p }
 			win.preset_height_idx = nil
-			local desired_px = clamp(round((vp.h + vp.inner) * next_p - vp.inner), min_h, max_h)
+			local desired_px = proportion_to_height_px(next_p, vp, min_h, max_h)
 			rebalance_explicit_siblings_for_height(col, win_idx, heights, desired_px, vp, win_map)
 			return true
 		end
@@ -2061,7 +2155,7 @@ local function apply_window_height_spec(
 			rebalance_explicit_siblings_for_height(col, win_idx, heights, next_px, vp, win_map)
 		elseif parsed.kind == "proportion" then
 			win.height = parsed
-			local desired_px = clamp(round((vp.h + vp.inner) * parsed.value - vp.inner), min_h, max_h)
+			local desired_px = proportion_to_height_px(parsed.value, vp, min_h, max_h)
 			rebalance_explicit_siblings_for_height(col, win_idx, heights, desired_px, vp, win_map)
 		else
 			win.height = parsed
@@ -2694,6 +2788,8 @@ function ScrollLayout.on_event(
 				start_win_heights = nil,
 				start_camera_x = state.camera_x,
 				start_manual_camera = state.manual_camera,
+				horizontal_applied = false,
+				vertical_applied = false,
 				orig_col_width = nil,
 				orig_col_maximized = nil,
 				orig_col_saved_width = nil,
@@ -2729,6 +2825,8 @@ function ScrollLayout.on_event(
 				start_win_heights = start_win_heights,
 				start_camera_x = state.camera_x,
 				start_manual_camera = state.manual_camera,
+				horizontal_applied = false,
+				vertical_applied = false,
 				orig_col_width = copy_column_width(col.width),
 				orig_col_maximized = col.maximized,
 				orig_col_saved_width = if col.saved_width ~= nil
@@ -2807,7 +2905,8 @@ function ScrollLayout.on_event(
 			local dy = event.y - drag.start_y
 			local edges = drag.resize_edges
 
-			if edges == nil or edges.left ~= edges.right then
+			if (edges == nil or edges.left ~= edges.right) and (drag.horizontal_applied or dx ~= 0) then
+				drag.horizontal_applied = true
 				local is_left = edges ~= nil and edges.left and not edges.right
 				local sign_x = if is_left then -1.0 else 1.0
 				local min_w, max_w = column_width_bounds(col, vp, win_map)
@@ -2823,7 +2922,10 @@ function ScrollLayout.on_event(
 				end
 			end
 
-			apply_vertical_resize_drag(col, drag, dy, vp, win_map)
+			if drag.vertical_applied or dy ~= 0 then
+				drag.vertical_applied = true
+				apply_vertical_resize_drag(col, drag, dy, vp, win_map)
+			end
 
 			return state, { handled = true, snap_springs = true }
 		end
@@ -2871,7 +2973,7 @@ function ScrollLayout.on_event(
 						end
 					end
 				end
-			elseif col_idx ~= nil then
+			elseif col_idx ~= nil and drag.horizontal_applied then
 				state.manual_camera = false
 				local spans, total_w = compute_column_spans(state.columns, vp, win_map)
 				update_camera_for_focus(state, col_idx, state.prev_focused_col, vp, cfg, spans, total_w)
@@ -3203,7 +3305,7 @@ function ScrollLayout.on_command(
 			local min_h, max_h = window_height_bounds_for_idx(col, win_idx, vp, win_map)
 			local desired_px = if next_spec.kind == "fixed"
 				then clamp(next_spec.px, min_h, max_h)
-				else clamp(round((vp.h + vp.inner) * next_spec.value - vp.inner), min_h, max_h)
+				else proportion_to_height_px(next_spec.value, vp, min_h, max_h)
 			rebalance_explicit_siblings_for_height(col, win_idx, heights, desired_px, vp, win_map)
 		end
 		return state, { handled = true }
