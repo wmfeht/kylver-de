@@ -141,6 +141,7 @@ pub(super) fn create_panel(state: &mut KylverState, client: &Client, panel: NewP
         last_frame_seq: None,
     };
     state.shell.insert_panel(record);
+    state.bump_structure();
 
     info!(
         panel = %numeric_id,

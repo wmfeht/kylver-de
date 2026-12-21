@@ -216,6 +216,7 @@ state_parts! {
         last_plugin_poll: Instant,
         decorations_dirty: bool,
         state_revision: u64,
+        structural_revision: u64,
         last_output_refresh_mhz: i32,
         needs_redraw: bool,
         next_client_buffer_id: u64,
@@ -253,7 +254,7 @@ state_parts! {
         cursor_status: CursorImageStatus,
     }
     defaults {
-        metadata_revision, input_store_explicit, device_summaries, pending_device_reconfig,
+        max_outcome_strength, metadata_revision, input_store_explicit, device_summaries, pending_device_reconfig,
         cursor_generation, device_scroll_factors, device_mapped_outputs,
         shell_restart_count, xwayland_restart_count, pending_shell_restart, shell_restart_phase,
         last_night_light_snapshot_push, headless_mode, suppress_activation_env, default_top_inset,
@@ -711,6 +712,7 @@ fn init_runtime(
         last_plugin_poll: start_time,
         decorations_dirty: true,
         state_revision: 1,
+        structural_revision: 1,
         last_output_refresh_mhz: 60_000,
         needs_redraw: true,
         next_client_buffer_id: 1,

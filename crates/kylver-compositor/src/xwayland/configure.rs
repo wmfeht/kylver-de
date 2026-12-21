@@ -41,7 +41,6 @@ impl KylverState {
         if window.is_override_redirect() {
             let _ = window.configure(req_raw);
             self.update_popup_outputs(window, req_raw);
-            self.sync_pointer_focus_if_changed(self.elapsed_ms());
         } else if let Some(&win_id) = self.x11_to_window.get(&window.window_id()) {
             self.configure_managed_x11(window, win_id, req_raw);
         } else {
@@ -51,10 +50,12 @@ impl KylverState {
     }
 
     pub(super) fn update_popup_outputs(&mut self, window: &X11Surface, geometry: Geometry) {
+        self.bump_structure();
         if let Some(wl) = window.wl_surface() {
             let bounds = self.x11_rect_to_logical(geometry, None);
             self.update_surface_outputs(&wl, bounds);
         }
+        self.sync_pointer_focus_if_changed(self.elapsed_ms());
     }
 
     fn configure_managed_x11(&mut self, window: &X11Surface, win_id: WindowId, req_raw: Geometry) {

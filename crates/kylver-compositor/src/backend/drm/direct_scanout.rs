@@ -534,8 +534,12 @@ fn ingest_overlay_panel_commit(
         rec.pending_commit = None;
         rec.last_frame_seq = Some(commit.frame_seq);
         if matches!(ingest, Ok(true)) {
+            let blocked = rec.protection.blocked();
             rec.protection.encoded();
             rec.protection.finish(true);
+            if rec.visible && blocked && !rec.protection.blocked() {
+                rt.state.bump_structure();
+            }
         }
     }
     for superseded in synced_superseded {

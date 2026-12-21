@@ -31,6 +31,7 @@ impl XWaylandShellHandler for KylverState {
                 self.focus_associated_x11_surface(surface);
             }
         } else if surface.is_override_redirect() {
+            self.bump_structure();
             let bounds = self.x11_surface_logical_rect(&surface);
             self.update_surface_outputs(&wl_surface, bounds);
         }

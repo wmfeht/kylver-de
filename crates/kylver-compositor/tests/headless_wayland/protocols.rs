@@ -52,7 +52,7 @@ fn chromium_protocols_xdg_popup_unconstraining_reposition_and_fullscreen() {
     w1.ack_and_attach(&mut session.state);
     session.sync("commit w1");
 
-    exercise_popup(&mut session, &w1);
+    exercise_popup(&mut session, &w1, &harness.handle);
     // Fullscreen request must configure full output dimensions (1280x720) with Fullscreen state.
     w1.toplevel.set_fullscreen(None);
     session.wait(|s| {
@@ -91,7 +91,7 @@ fn check_chromium_globals(client_state: &TestClient) {
     }
 }
 
-fn exercise_popup(session: &mut Session, w1: &ManagedTestWindow) {
+fn exercise_popup(session: &mut Session, w1: &ManagedTestWindow, handle: &HeadlessHandle) {
     // Create an xdg_popup positioned near the far right/bottom edge so unconstraining must slide
     // or flip it inside the 1280x720 output.
     let compositor = session
@@ -133,6 +133,10 @@ fn exercise_popup(session: &mut Session, w1: &ManagedTestWindow) {
         "popup y={py} h={ph} overflowed output height"
     );
 
+    popup_xdg.ack_configure(session.state.pending_serials[&100]);
+    popup_wl.commit();
+    session.sync("commit initial popup placement");
+
     // Reposition request must send `repositioned(token)` + updated `configure`.
     let pos2 = wm_base.create_positioner(&session.qh, ());
     pos2.set_size(200, 140);
@@ -145,6 +149,17 @@ fn exercise_popup(session: &mut Session, w1: &ManagedTestWindow) {
             p.repositioned_tokens.contains(&42) && p.last_geometry == Some((40, 50, 200, 140))
         })
     });
+
+    let before = handle
+        .compositor_snapshot()
+        .expect("before reposition commit");
+    popup_xdg.ack_configure(session.state.pending_serials[&100]);
+    popup_wl.commit();
+    session.sync("commit repositioned popup");
+    let moved = handle
+        .compositor_snapshot()
+        .expect("after reposition commit");
+    assert!(moved.structural_revision > before.structural_revision);
 
     popup.destroy();
     popup_xdg.destroy();

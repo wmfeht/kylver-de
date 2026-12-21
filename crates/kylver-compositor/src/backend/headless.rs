@@ -342,6 +342,7 @@ fn headless_state(
     };
     let mut state = KylverState::from_backend(backend, config)?;
     state.headless_mode = true;
+    state.max_outcome_strength = Some(kylver_protocol::automation::OutcomeStrength::Committed);
 
     Ok(state)
 }

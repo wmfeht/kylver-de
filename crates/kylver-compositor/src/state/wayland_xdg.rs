@@ -271,6 +271,7 @@ impl XdgShellHandler for KylverState {
     }
 
     fn new_popup(&mut self, surface: PopupSurface, positioner: PositionerState) {
+        self.bump_structure();
         let popup_kind = PopupKind::Xdg(surface.clone());
         let parent_win = find_popup_root_surface(&popup_kind)
             .ok()
@@ -297,6 +298,7 @@ impl XdgShellHandler for KylverState {
     }
 
     fn popup_destroyed(&mut self, _surface: PopupSurface) {
+        self.bump_structure();
         self.popups.cleanup();
         self.sync_pointer_focus_if_changed(self.elapsed_ms());
         self.recompute_idle_inhibition(Instant::now());
@@ -401,6 +403,7 @@ impl XdgShellHandler for KylverState {
     }
 
     fn parent_changed(&mut self, surface: ToplevelSurface) {
+        self.bump_structure();
         let win_id = self
             .surface_to_window
             .get(&surface.wl_surface().id())
@@ -426,6 +429,7 @@ impl XdgDialogHandler for KylverState {
         let Some(&id) = self.surface_to_window.get(&toplevel.wl_surface().id()) else {
             return;
         };
+        self.bump_structure();
         if is_modal {
             let was_focused = self.core.focused_window() == Some(id);
             self.modal_windows.insert(id);

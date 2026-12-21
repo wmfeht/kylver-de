@@ -89,6 +89,7 @@ impl KylverState {
         let Some(removed) = self.shell.remove_panel(id) else {
             return;
         };
+        self.bump_structure();
         if removed.panel_key == crate::shell_protocol::HDR_POPOVER_PANEL_KEY {
             self.clear_hdr_ab_compare_and_notify();
             self.clear_active_hdr_popover_target();

@@ -559,6 +559,7 @@ impl KylverState {
     /// Dispatches an [`Action`] through [`kylver_core::reduce_with_layout`] using the active Luau
     /// layout plugin and executes emitted `Effect`s.
     pub fn dispatch(&mut self, mut action: Action) {
+        self.track_structural_action(&action);
         self.normalize_terminal_spawn(&mut action);
         let ctx = self.prepare_dispatch_context(&mut action);
         let effects = kylver_core::reduce_with_layout(

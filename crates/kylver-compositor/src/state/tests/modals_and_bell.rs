@@ -482,3 +482,37 @@ fn xdg_dialog_unfocused_modal_close_and_unmodal_does_not_steal_focus_from_unrela
     assert_eq!(state.core.focused_window(), Some(w_id));
     assert!(!state.has_active_modal_child(p_id));
 }
+
+#[test]
+fn scene_revision_preserves_transient_modal_changes() {
+    use kylver_protocol::ipc::SceneTarget;
+    let (mut display, mut state, mut client) = desktop("kylver-scene-modal", Size::new(1200, 800));
+    let shell = client.shell(6, 6);
+    let parent = shell.window();
+    let parent_id = client.map(&mut display, &mut state, &parent);
+    let child = dialog(&client, &shell, Some(&parent));
+    let child_id = client.map(&mut display, &mut state, &child.window);
+    let before = state.public_compositor_snapshot();
+    assert_eq!(before.blocking_modal, None);
+    child.role.set_modal();
+    child.role.unset_modal();
+    client.pump(&mut display, &mut state);
+    let after = state.public_compositor_snapshot();
+    assert_eq!(after.blocking_modal, None);
+    assert!(after.structural_revision >= before.structural_revision + 2);
+    child.role.set_modal();
+    client.pump(&mut display, &mut state);
+    let active = state.public_compositor_snapshot();
+    assert_eq!(
+        active.blocking_modal,
+        Some(SceneTarget::Window {
+            window_id: child_id.0
+        })
+    );
+    let modal = active
+        .windows
+        .iter()
+        .find(|w| w.id == child_id.0)
+        .expect("child");
+    assert_eq!(modal.modal_parent, Some(parent_id.0));
+}

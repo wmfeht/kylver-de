@@ -1774,6 +1774,14 @@ pub struct WindowSummary {
     /// Current logical on-screen bounds `[x, y, width, height]` in output coordinates.
     #[serde(default)]
     pub geometry: [i32; 4],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desired_bounds_logical: Option<[i32; 4]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visual_bounds_logical: Option<[i32; 4]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modal_parent: Option<u64>,
+    #[serde(default)]
+    pub settling: bool,
     /// Whether this window currently resides in the hidden Window Stash.
     #[serde(default)]
     pub stashed: bool,
@@ -2206,10 +2214,31 @@ pub struct KeybindSummary {
     pub layout: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SceneTarget {
+    Window { window_id: u64 },
+    Panel { panel_id: String },
+    Overview,
+    Protected,
+}
+
 /// Live compositor state snapshot shared over `kylver_shell_v1.state_snapshot` and
 /// `kylverctl status`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CompositorSnapshot {
+    #[serde(default)]
+    pub structural_revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keyboard_owner: Option<SceneTarget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pointer_target: Option<SceneTarget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocking_modal: Option<SceneTarget>,
+    #[serde(default)]
+    pub settling: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_outcome_strength: Option<crate::automation::OutcomeStrength>,
     /// Active Wayland display socket name (e.g. `"wayland-1"`).
     #[serde(default)]
     pub wayland_display: String,
@@ -2371,6 +2400,12 @@ impl ActivitySnapshot {
 impl Default for CompositorSnapshot {
     fn default() -> Self {
         Self {
+            structural_revision: 0,
+            keyboard_owner: None,
+            pointer_target: None,
+            blocking_modal: None,
+            settling: false,
+            max_outcome_strength: None,
             wayland_display: String::new(),
             xwayland_display: None,
             available_layouts: Vec::new(),
