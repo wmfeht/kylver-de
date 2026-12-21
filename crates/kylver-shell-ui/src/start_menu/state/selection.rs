@@ -66,10 +66,15 @@ impl StartMenuState {
 
     fn pointer_moved(&mut self, pos: PointerPress) -> bool {
         let next = (pos.x, pos.y);
-        if self.last_pointer_pos == Some(next) {
+        let dead_zone = if self.keyboard_selection { 1.0 } else { 0.0 };
+        if self
+            .last_pointer_pos
+            .is_some_and(|(x, y)| (pos.x - x).abs().max((pos.y - y).abs()) <= dead_zone)
+        {
             return false;
         }
         self.last_pointer_pos = Some(next);
+        self.keyboard_selection = false;
         true
     }
 
@@ -126,6 +131,7 @@ impl StartMenuState {
             (_, false) => wrap_step(current, len, delta),
         };
         *self.selection(pane) = next;
+        self.keyboard_selection = true;
         if let Some(tx) = tx {
             match pane {
                 Pane::Menu => self.scroll_menu_selection(tx),

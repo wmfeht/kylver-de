@@ -16,7 +16,13 @@ struct Options {
     stdio: bool,
     #[arg(long, conflicts_with_all=["list","files","select"])]
     socket: Option<PathBuf>,
-    #[arg(required_unless_present_any=["stdio","socket"])]
+    #[arg(
+        long,
+        conflicts_with_all = ["files", "list", "select", "stdio", "socket"],
+        help = "Check production launcher selection and Settings HDR drafts"
+    )]
+    check_views: bool,
+    #[arg(required_unless_present_any = ["check_views", "stdio", "socket"])]
     files: Vec<PathBuf>,
 }
 
@@ -28,6 +34,10 @@ fn main() -> Result<()> {
         }
         if let Some(path) = &options.socket {
             return kylver_dev_driver::session::socket(path);
+        }
+        if options.check_views {
+            println!("{}", kylver_dev_driver::views::check()?);
+            return Ok(());
         }
         for run in scenario::load(&options.files, options.select.as_deref())? {
             if options.list {

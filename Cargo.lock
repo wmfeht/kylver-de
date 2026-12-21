@@ -1790,6 +1790,7 @@ dependencies = [
  "kylver-luau",
  "kylver-protocol",
  "kylver-services",
+ "kylver-settings",
  "kylver-shell-core",
  "kylver-shell-harness",
  "kylver-shell-ui",

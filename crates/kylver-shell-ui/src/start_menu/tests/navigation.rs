@@ -262,3 +262,17 @@ fn ctrl_comma_and_settings_menu_item_emit_open_settings_and_hide_launcher() {
         vec![ShellAction::OpenSettings(None), ShellAction::HideLauncher]
     );
 }
+
+#[test]
+fn keyboard_search_ignores_jitter_until_pointer_motion_accumulates() {
+    let mut state = fixture_state();
+    state.set_query("r");
+    assert!(state.search_rows.len() > 1);
+    let origin = PointerPress { x: 40.0, y: 60.0 };
+    state.hover_search_row(0, origin);
+    state.step_selection(1, None);
+    assert!(!state.hover_search_row(0, PointerPress { x: 41., ..origin }));
+    assert_eq!(state.search_selected, 1);
+    assert!(state.hover_search_row(0, PointerPress { x: 42., ..origin }));
+    assert_eq!(state.search_selected, 0);
+}
