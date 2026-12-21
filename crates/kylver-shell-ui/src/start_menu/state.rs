@@ -35,6 +35,10 @@ mod selection;
 mod shortcuts;
 
 use home::augment_menu_tree;
+pub(crate) use shortcuts::{
+    PIN_SHORTCUT_MODIFIER, PinShortcutRange, default_launcher_shortcut, format_pin_shortcut,
+    pin_shortcut_range, resolve_launcher_shortcut,
+};
 pub use shortcuts::{digit_to_pin_index, physical_digit_to_pin_index};
 
 /// Canonical `kylver_shell_panel_v1` panel identifier for the Start Menu launcher.
@@ -353,6 +357,8 @@ pub struct StartMenuState {
     pub pinned_tiles: Vec<PinnedTile>,
     /// Selected tile index in [`Self::pinned_tiles`].
     pub pinned_selected: usize,
+    /// Effective global chord label for toggling the launcher (`launcher_toggle`).
+    pub launcher_shortcut: Option<String>,
 
     /// Rendered rows when in [`ViewMode::Browse`].
     pub browse_rows: Vec<DisplayRow>,
@@ -422,6 +428,7 @@ impl StartMenuState {
             tree_selected: 0,
             pinned_tiles: Vec::new(),
             pinned_selected: 0,
+            launcher_shortcut: default_launcher_shortcut(),
             browse_rows: Vec::new(),
             browse_selected: 0,
             search_rows: Vec::new(),
@@ -560,6 +567,10 @@ impl StartMenuState {
         self.visible = false;
         self.reset_hidden_state();
         self.queue_action(ShellAction::HideLauncher);
+    }
+
+    pub(crate) fn pinned_shortcut_range(&self) -> Option<PinShortcutRange> {
+        pin_shortcut_range(&self.pinned_tiles)
     }
 
     /// Recomputes the Home tree rows, pinned grid tiles, browse rows, and search rows.

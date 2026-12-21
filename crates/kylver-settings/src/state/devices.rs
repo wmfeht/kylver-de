@@ -3,7 +3,7 @@
 use kylver_services::EditorTarget;
 use kylver_tokens::InputConfig;
 
-use super::{SettingsPage, SettingsState};
+use super::{BluetoothAdapterPendingOp, BluetoothDevicePendingOp, SettingsPage, SettingsState};
 use crate::host::ConfigFileKind;
 
 impl SettingsState {
@@ -225,54 +225,65 @@ impl SettingsState {
 
     /// Powers the default Bluetooth adapter on or off and refreshes [`Self::bluetooth`].
     pub fn bluetooth_set_powered(&mut self, powered: bool) {
-        self.record_host_result(self.host.bluetooth_set_powered(powered), None);
-        self.refresh_bluetooth();
+        self.run_bluetooth_adapter_op(BluetoothAdapterPendingOp::Power, move |host| {
+            host.bluetooth_set_powered(powered)
+        });
     }
 
     /// Sets whether the default Bluetooth adapter is discoverable by nearby peers.
     pub fn bluetooth_set_discoverable(&mut self, discoverable: bool) {
-        self.record_host_result(self.host.bluetooth_set_discoverable(discoverable), None);
-        self.refresh_bluetooth();
+        self.run_bluetooth_adapter_op(BluetoothAdapterPendingOp::Discoverable, move |host| {
+            host.bluetooth_set_discoverable(discoverable)
+        });
     }
 
     /// Starts or stops active Bluetooth device discovery scanning.
     pub fn bluetooth_set_discovery(&mut self, discovering: bool) {
-        self.record_host_result(self.host.bluetooth_set_discovery(discovering), None);
-        self.refresh_bluetooth();
+        self.run_bluetooth_adapter_op(BluetoothAdapterPendingOp::Discovery, move |host| {
+            host.bluetooth_set_discovery(discovering)
+        });
     }
 
     /// Connects to paired Bluetooth device `address`.
     pub fn bluetooth_connect(&mut self, address: &str) {
-        self.record_host_result(self.host.bluetooth_connect(address), None);
-        self.refresh_bluetooth();
+        self.run_bluetooth_device_op(
+            address,
+            BluetoothDevicePendingOp::Connecting,
+            |host, addr| host.bluetooth_connect(addr),
+        );
     }
 
     /// Disconnects Bluetooth device `address`.
     pub fn bluetooth_disconnect(&mut self, address: &str) {
-        self.record_host_result(self.host.bluetooth_disconnect(address), None);
-        self.refresh_bluetooth();
+        self.run_bluetooth_device_op(
+            address,
+            BluetoothDevicePendingOp::Disconnecting,
+            |host, addr| host.bluetooth_disconnect(addr),
+        );
     }
 
     /// Initiates pairing with nearby Bluetooth device `address`.
     pub fn bluetooth_pair(&mut self, address: &str) {
-        self.record_host_result(self.host.bluetooth_pair(address), None);
-        self.refresh_bluetooth();
+        self.run_bluetooth_device_op(address, BluetoothDevicePendingOp::Pairing, |host, addr| {
+            host.bluetooth_pair(addr)
+        });
     }
 
     /// Marks Bluetooth device `address` as trusted or untrusted.
     pub fn bluetooth_set_trusted(&mut self, address: &str, trusted: bool) {
-        self.record_host_result(self.host.bluetooth_set_trusted(address, trusted), None);
-        self.refresh_bluetooth();
+        self.run_bluetooth_device_op(
+            address,
+            BluetoothDevicePendingOp::Trusting,
+            move |host, addr| host.bluetooth_set_trusted(addr, trusted),
+        );
     }
 
     /// Removes (forgets) Bluetooth device `address` and clears removal confirmation.
     pub fn bluetooth_remove(&mut self, address: &str) {
         self.bluetooth_remove_confirm_addr = None;
-        self.record_host_result(
-            self.host.bluetooth_remove(address),
-            Some(format!("Removed Bluetooth device `{address}`")),
-        );
-        self.refresh_bluetooth();
+        self.run_bluetooth_device_op(address, BluetoothDevicePendingOp::Removing, |host, addr| {
+            host.bluetooth_remove(addr)
+        });
     }
 
     // ── Audio Page Mutations ──────────────────────────────────────────────────

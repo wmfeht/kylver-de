@@ -97,6 +97,7 @@ struct InMemoryInner {
     fail_ddc_set: Option<String>,
     async_brightness_errors: Vec<(Option<String>, String)>,
     held_brightness_targets: BTreeSet<Option<String>>,
+    bluetooth_cancel_pairing_calls: Vec<String>,
     config_health: ConfigHealth,
     backup_reset_calls: Vec<ConfigFileKind>,
 }
@@ -365,6 +366,11 @@ impl InMemorySettingsHost {
     #[must_use]
     pub fn backup_reset_calls(&self) -> Vec<ConfigFileKind> {
         self.lock().backup_reset_calls.clone()
+    }
+
+    #[must_use]
+    pub fn bluetooth_cancel_pairing_calls(&self) -> Vec<String> {
+        self.lock().bluetooth_cancel_pairing_calls.clone()
     }
 }
 

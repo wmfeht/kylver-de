@@ -17,6 +17,16 @@ use crate::start_menu::state::{
 const FOOTER_HEIGHT: f32 = 54.0;
 const OMACAST_FOOTER_HEIGHT: f32 = 46.0;
 
+fn default_footer_legend(state: &StartMenuState) -> String {
+    match state.pinned_shortcut_range() {
+        Some(range) => {
+            let noun = if range.count == 1 { "Pin" } else { "Pins" };
+            format!("↑↓ Navigate · ↵ Open · {} {noun} · Esc Close", range.label)
+        }
+        None => "↑↓ Navigate · ↵ Open · Esc Close".to_owned(),
+    }
+}
+
 fn footer_left_block(state: &StartMenuState, look: &KylverLook) -> El {
     let kit = &look.kit;
 
@@ -51,7 +61,7 @@ fn footer_left_block(state: &StartMenuState, look: &KylverLook) -> El {
         {
             "↵ Copy & Close · Ctrl+C Copy · Esc Clear".to_owned()
         } else {
-            "↑↓ Navigate · ↵ Open · Ctrl+1–9 Pins · Esc Close".to_owned()
+            default_footer_legend(state)
         }
     });
 

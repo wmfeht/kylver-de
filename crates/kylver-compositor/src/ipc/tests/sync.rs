@@ -399,6 +399,7 @@ fn check_relay_timeouts(state: &mut KylverState) {
         ),
         DispatchOutcome::Relayed { timeout, .. } if timeout == SHELL_REPLY_TIMEOUT
     ));
+    check_bluetooth_relay_timeouts(state);
     for forbidden in [
         ControlRequest::ShellShow {
             id: SYNC_SHELL_COMMAND_TARGET.to_owned(),
@@ -422,4 +423,38 @@ fn check_relay_timeouts(state: &mut KylverState) {
         };
         assert_eq!(message, "reserved internal shell target");
     }
+}
+
+fn check_bluetooth_relay_timeouts(state: &mut KylverState) {
+    for action in [
+        "bluetooth-pair",
+        "bluetooth-connect",
+        "bluetooth-remove",
+        "bluetooth-cancel-pairing",
+    ] {
+        assert!(matches!(
+            handle_request(
+                state,
+                ControlRequest::ShellDispatch {
+                    target: "settings".to_owned(),
+                    action: action.to_owned(),
+                    args: vec!["AA:BB:CC:DD:EE:FF".to_owned()],
+                },
+            ),
+            DispatchOutcome::Relayed { timeout, .. } if timeout == BLUETOOTH_SHELL_REPLY_TIMEOUT
+        ));
+    }
+    assert!(matches!(
+        handle_request(
+            state,
+            ControlRequest::ShellDispatch {
+                target: "settings".to_owned(),
+                action: "bluetooth-status".to_owned(),
+                args: Vec::new(),
+            },
+        ),
+        DispatchOutcome::Relayed { timeout, .. } if timeout == SHELL_REPLY_TIMEOUT
+    ));
+    assert_eq!(BLUETOOTH_SHELL_REPLY_TIMEOUT, Duration::from_secs(12));
+    assert_eq!(BLUETOOTH_SHELL_REPLY_TIMEOUT, SYNC_SHELL_REPLY_TIMEOUT);
 }

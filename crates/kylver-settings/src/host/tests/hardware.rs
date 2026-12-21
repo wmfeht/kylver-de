@@ -143,6 +143,12 @@ fn check_bluetooth_round_trip(host: &InMemorySettingsHost) {
     assert!(host.load_bluetooth().adapters[0].discoverable);
     assert!(host.load_bluetooth().adapters[0].discovering);
     host.bluetooth_pair("11:22:33:44:55:03").expect("bt pair");
+    host.bluetooth_cancel_pairing("11:22:33:44:55:03")
+        .expect("bt cancel pairing");
+    assert_eq!(
+        host.bluetooth_cancel_pairing_calls(),
+        vec!["11:22:33:44:55:03".to_owned()]
+    );
     host.bluetooth_set_trusted("11:22:33:44:55:03", true)
         .expect("bt trust");
     host.bluetooth_connect("11:22:33:44:55:03")
