@@ -73,7 +73,22 @@ impl<T: HostTransport> HostRuntime<T> {
         self.set_panel_visibility(panel_id, visible);
     }
 
+    pub(super) fn hide_retired_panel(&mut self, panel_id: &str) {
+        // Modal owners retire their slot before queuing HidePanel. A new owner may already be visible.
+        if panel_id == LUAU_MODAL_SURFACE_ID && self.active_modal.is_open() {
+            return;
+        }
+        self.apply_panel_visibility(panel_id, false);
+    }
+
     pub(super) fn set_panel_visibility(&mut self, panel_id: &str, visible: bool) {
+        if !visible && panel_id == LUAU_MODAL_SURFACE_ID && self.panels.contains_key(panel_id) {
+            self.active_modal.clear();
+        }
+        self.apply_panel_visibility(panel_id, visible);
+    }
+
+    fn apply_panel_visibility(&mut self, panel_id: &str, visible: bool) {
         let Some(mut panel) = self.panels.remove(panel_id) else {
             return;
         };
@@ -124,8 +139,6 @@ impl<T: HostTransport> HostRuntime<T> {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .dismiss();
-        } else if panel_id == LUAU_MODAL_SURFACE_ID {
-            let _ = self.active_modal.clear();
         } else if panel_id == HDR_POPOVER_SURFACE_ID {
             self.clear_hdr_ab_bypass();
         }

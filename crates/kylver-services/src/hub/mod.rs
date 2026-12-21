@@ -15,6 +15,8 @@ use crate::{
     ThumbnailManager, TrayService, WatchGuard, XdgIconCache,
 };
 
+mod agent_consent;
+pub use agent_consent::ConsentPrompt;
 mod brightness;
 mod capture;
 mod configuration;

@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use kylver_luau::{HostResult, ModalCtx, ModalSpec, UiCommand};
-use kylver_services::{BarConfig, ShellSnapshot};
+use kylver_services::{BarConfig, ConsentPrompt, ShellSnapshot};
 use serde_json::{Value, json};
 
 use super::{
@@ -61,10 +61,70 @@ impl ActiveModal {
 /// Thread-safe handle storing the single currently active Luau modal (if any).
 #[derive(Clone, Debug, Default)]
 pub struct ActiveModalState {
-    inner: Arc<Mutex<Option<ActiveModal>>>,
+    inner: Arc<Mutex<Option<ModalSlot>>>,
+}
+
+#[derive(Debug)]
+struct ModalSlot {
+    modal: ActiveModal,
+    prompt: Option<ConsentPrompt>,
 }
 
 impl ActiveModalState {
+    pub fn open_audio_consent(&self, prompt: ConsentPrompt) -> bool {
+        let mut slot = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slot.is_some() {
+            return false;
+        }
+        *slot = Some(ModalSlot {
+            modal: ActiveModal {
+                ext_id: "kylver.agent-consent".into(),
+                args: Value::Null,
+                monitor: None,
+                spec: ModalSpec {
+                    width: Some(500.0),
+                    chrome: kylver_luau::ModalChrome::Card,
+                    dismiss_on_outside_click: false,
+                    ..Default::default()
+                },
+            },
+            prompt: Some(prompt),
+        });
+        true
+    }
+
+    pub fn audio_consent(&self) -> Option<(u64, String)> {
+        let slot = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let prompt = slot.as_ref()?.prompt.as_ref()?;
+        Some((prompt.id(), prompt.caller().to_owned()))
+    }
+
+    pub fn answer_audio_consent(&self, id: u64, allow: bool) -> bool {
+        let mut slot = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(prompt) = slot.as_mut().and_then(|s| s.prompt.as_mut())
+            && prompt.id() == id
+            && let Some(prompt) = slot.take().and_then(|s| s.prompt)
+        {
+            prompt.answer(allow);
+            return true;
+        }
+        false
+    }
+
+    pub fn deny_audio_consent(&self) -> bool {
+        self.audio_consent()
+            .is_some_and(|(id, _)| self.answer_audio_consent(id, false))
+    }
+
     /// Creates an empty [`ActiveModalState`].
     #[must_use]
     pub fn new() -> Self {
@@ -76,7 +136,7 @@ impl ActiveModalState {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
-            .is_some_and(ActiveModal::is_protected)
+            .is_some_and(|s| s.modal.is_protected())
     }
 
     /// Returns a clone of the currently active modal, if any.
@@ -85,7 +145,8 @@ impl ActiveModalState {
         self.inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+            .as_ref()
+            .map(|s| s.modal.clone())
     }
 
     /// Sets the currently active modal, returning the previously active one if replaced.
@@ -93,7 +154,11 @@ impl ActiveModalState {
         self.inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .replace(modal)
+            .replace(ModalSlot {
+                modal,
+                prompt: None,
+            })
+            .map(|s| s.modal)
     }
 
     /// Clears the active modal, returning it if one was open.
@@ -102,6 +167,7 @@ impl ActiveModalState {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
+            .map(|s| s.modal)
     }
 
     /// Clears the active modal only when owned by `ext_id`, returning `true` if cleared.
@@ -110,7 +176,7 @@ impl ActiveModalState {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.as_ref().is_some_and(|m| m.ext_id == ext_id) {
+        if guard.as_ref().is_some_and(|s| s.modal.ext_id == ext_id) {
             *guard = None;
             true
         } else {
@@ -134,7 +200,7 @@ impl ActiveModalState {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
-            .is_some_and(|m| m.ext_id == ext_id)
+            .is_some_and(|s| s.modal.ext_id == ext_id)
     }
 }
 

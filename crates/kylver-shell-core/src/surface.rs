@@ -441,6 +441,8 @@ impl ComponentHost {
 /// For components that benefit from owning a dedicated concrete Rune state type `S` (such as a
 /// text-input-heavy launcher or rich status bar), see [`crate::RunePanelComponent`].
 pub trait ShellComponent: 'static {
+    fn protected_primary_button(&mut self, _key: Option<&str>, _pressed: bool) {}
+
     fn is_protected(&self) -> bool {
         false
     }
