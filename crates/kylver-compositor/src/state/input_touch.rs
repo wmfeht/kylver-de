@@ -33,6 +33,10 @@ struct TouchDownDelivery {
 }
 
 impl KylverState {
+    pub(crate) fn touch_location_for_slot(&self, slot: TouchSlot) -> Option<Point<f64, Logical>> {
+        self.active_touch_locations.get(&slot).copied()
+    }
+
     /// Resolves an optional Wayland output connector mapping for a touchscreen or tablet device.
     pub(super) fn resolve_mapped_output<'a>(
         &'a self,

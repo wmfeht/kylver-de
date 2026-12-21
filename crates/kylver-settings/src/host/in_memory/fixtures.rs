@@ -80,6 +80,7 @@ pub(super) fn initial_state() -> InMemoryInner {
         workflow_reloads: 0,
         decoration_reloads: 0,
         reload_all_calls: 0,
+        reload_all_report_override: None,
         network_scans: 0,
         network_connect_calls: Vec::new(),
         network_forget_calls: Vec::new(),

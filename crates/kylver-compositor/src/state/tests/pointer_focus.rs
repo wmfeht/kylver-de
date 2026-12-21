@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+mod pose_transform;
 pub(super) mod wayland;
 
 use super::*;
