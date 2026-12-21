@@ -13,7 +13,7 @@ A developer asks an agent to **test the Mute button**. A desktop user asks it to
 - **UI test:** Open Audio, locate the button, deliver a pointer click through the production view, and verify both the resulting device state and the visible feedback. Calling the audio service directly would miss a broken button.
 - **Desktop task:** Resolve the intended device and request `muted = true`. If it is already muted, return success without changing it. Clicking a toggle twice can leave the speakers on.
 
-**Proposal:** Give development tools and authorized agents a common way to observe the desktop, address a specific target, perform an operation and verify its outcome. Make the execution environment and the interaction method explicit. Start with the offline driver; live control requires a separate permission boundary.
+**Proposal:** Give development tools and authorized agents a common way to observe the desktop, address a specific target, perform an operation and verify its outcome. Make the execution environment and the interaction method explicit. Start with the offline driver. For the active desktop, expose a permission-controlled JSON Lines session through [`kylverctl drive --stdio`](#drive-the-active-desktop-over-stdio).
 
 ### Evidence from the walkthrough
 
@@ -133,20 +133,40 @@ The following names illustrate a **proposed** versioned interface. Negotiate sup
 | `ui.wait`, `ui.screenshot` | Wait for a typed condition or request evidence for a permitted frame. Bound waits by a deadline. |
 | `harness.replay` | Reset and replay an isolated fixture. Unavailable in live sessions. |
 
-### Example: set the selected output's mute state
+### Drive the active desktop over stdio
 
-These illustrative request and response pairs share one session. The condition is structured data evaluated by the provider.
+Add **`kylverctl drive --stdio`** as a first-class client for the active desktop. A script or model can spawn it once, keep both pipes open and choose its next action from each reply. No MCP server, interactive terminal or temporary files are required. Keep [existing one-shot commands](../../crates/kylverctl/src/main.rs) and their `--json` formatting unchanged.
 
-```json
-[
-  {"op":"ui.inspect","scope":"audio.default_output"},
-  {"ref":"d7","revision":18,"muted":false,"volume_pct":68,"actions":["set_muted"]},
-  {"op":"ui.act","request_id":"m1","ref":"d7","expected_revision":18,"action":"set_muted","value":true},
-  {"request_id":"m1","status":"accepted"},
-  {"op":"ui.wait","request_id":"m1","until":{"ref":"d7","muted":true},"timeout_ms":1500},
-  {"request_id":"m1","status":"applied","ref":"d7","revision":19,"muted":true,"volume_pct":68}
-]
+The [current IPC client](../../crates/kylver-protocol/src/ipc.rs) already writes JSON lines over a Unix socket. A persistent stdio process can reuse the typed handlers without requiring the compositor to hold a raw control connection open. The trusted broker owns the live session, grants and request history. The CLI forwards only negotiated operations over a restricted channel. Never forward arbitrary `ControlRequest` values or shell command strings from stdin.
+
+Start with `hello`. The broker binds the connection to the caller and active graphical session, obtains trusted consent and returns the granted capabilities. Fail closed if the desktop is ambiguous, unavailable or changes. The session ID identifies the connection for diagnostics; knowing it grants no authority.
+
+**Example conversation.** Each stdin line below is sent after reading the corresponding previous reply. The client takes `d7` and revision `18` from inspection. `id` identifies one exchange; `request_id` connects an action to later checks.
+
+Stdin:
+
+```jsonl
+{"id":1,"op":"hello","version":1,"request":["audio.inspect","audio.set_muted"]}
+{"id":2,"op":"ui.inspect","scope":"audio.default_output"}
+{"id":3,"op":"ui.act","request_id":"m1","ref":"d7","expected_revision":18,"action":"set_muted","value":true}
+{"id":4,"op":"ui.wait","request_id":"m1","until":{"ref":"d7","muted":true},"timeout_ms":1500}
 ```
+
+Stdout:
+
+```jsonl
+{"id":1,"ok":true,"session":"s2","environment":"live","version":1,"granted":["audio.inspect","audio.set_muted"],"expires_in_s":120}
+{"id":2,"ok":true,"ref":"d7","revision":18,"muted":false,"volume_pct":68,"actions":["set_muted"]}
+{"id":3,"ok":true,"request_id":"m1","status":"accepted"}
+{"id":4,"ok":true,"request_id":"m1","status":"applied","ref":"d7","revision":19,"muted":true,"volume_pct":68}
+```
+
+`ok` reports whether the exchange succeeded. Only the final reply confirms the effect. A grant for inspection alone would omit `set_muted` from the available actions and reject line 3 with `{"id":3,"ok":false,"error":{"code":"denied"}}`. The same loop can inspect windows, focus an explicit reference and wait for the keyboard owner when granted those operations.
+
+- **Framing:** One UTF-8 JSON object per newline. Process requests in order, bound line sizes and deadlines, and flush one compact reply per request immediately. Send diagnostics only to stderr. Use bounded waits or a changes cursor so unsolicited events never interleave with replies.
+- **Errors:** Return structured errors for malformed lines (`id: null` if unreadable), invalid arguments or unsupported operations without invoking a handler. End the session on framing overflow, incompatible handshake or loss of authority. Report a nonzero exit for fatal errors.
+- **Lifetime:** Normal EOF closes the session. Discard a partial final line without executing it. A broken pipe, stalled reader, interruption or revocation must cancel pending input and release held devices even during a wait. The broker enforces cleanup if the CLI dies. Never reconnect or replay automatically.
+- **Scenario boundary:** Reuse the selectors, predicates and action semantics from the development driver. Live stdio accepts individual authorized operations only. Reject scenario headers, fixture setup, clock changes, fault injection and `harness.replay`.
 
 Resolve the default device once. If the task requires it to remain the default, include that binding as a precondition. A newly connected device must never receive the old operation. Route `set_muted` through the [existing audio handler](../../crates/kylver-shell-core/src/host/audio.rs). For a UI slider, preserve the widget's validation, preview and commit behavior.
 
@@ -190,7 +210,7 @@ Follow the [workspace dependency boundaries](../architecture/workspace.md). Keep
 | `kylver-compositor` | Window and output identity, focus, hit testing, frame mapping, protected surfaces, interruption and final delivery checks. |
 | Development driver and `kylver-shell-harness` | Fixture lifetime, virtual clock, production view adapters, intercepted effects and traces. Keep test-only dependencies out of deployed binaries. |
 | Trusted broker and `kylver-portal` | Grant lifetime, user consent, redaction and optional cross-app integration. Keep PipeWire in the portal. |
-| `kylverctl` and optional MCP adapter | Expose the negotiated operations. Keep the CLI lightweight and the model integration outside the compositor. |
+| `kylverctl` and optional MCP adapter | Expose `drive --stdio` directly to scripts and agents. An optional MCP adapter can use the same protocol. Keep both outside the compositor. |
 
 Build the offline driver and semantic controls first. Reuse their scenarios in an isolated compositor to establish input and presentation guarantees. Introduce live inspection of one granted surface only after the isolation tests pass. Then evaluate explicit window focus and muting one chosen device. Broader application control and the MCP adapter can evolve independently of the UI test runner.
 
@@ -202,6 +222,7 @@ Build the offline driver and semantic controls first. Reuse their scenarios in a
 | Launcher | With List pins, search for a window and select it. Remove a different result and introduce pointer jitter. Compare the highlighted ID, accessible selection and actual focus request. |
 | Settings | Open a named display, stage HDR and reset it. Check target, pending state, focus and absence of a hardware write. A [new Settings frame](../../crates/kylver-compositor/tests/settings_app_e2e.rs) alone is insufficient. |
 | Compositor | Use two disposable windows and two outputs. Change workspace, focus a named window and inspect Overview selection. Repeat with a modal, fractional scale, hotplug and a replaced surface. Deliver to the intended object or reject before delivery. |
+| Live stdio | Drive a test broker through pipes. Require a flushed reply before sending the next line. Check denied writes, malformed and truncated lines, stale references, duplicate request IDs and a dropped client during a drag. Verify no stray stdout, unauthorized changes or held input. |
 | Recovery | Delay a reply past the deadline, disconnect the driver and restart the shell. Verify no duplicate effects, stale references or accidental connection to the host desktop. |
 | Consent | Revoke during a drag, type on the physical keyboard, lock the session and open a protected prompt. Verify input release, stopped subscriptions and no protected content in snapshots, crops, errors or logs. |
 
