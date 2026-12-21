@@ -490,7 +490,12 @@ impl KylverState {
         let curr_layouts = self.core.all_workspace_layouts();
         let mut cfg = WorkspaceLayoutConfig::load_from_path(path).unwrap_or_default();
         let changed = diff_workspace_layouts(prev_layouts, curr_layouts);
-        if let Some(out_id) = target_output {
+        let effective_target = target_output.or_else(|| {
+            let focused = self.core.focused_output();
+            self.best_matching_output_entry(&cfg, focused)
+                .map(|_| focused)
+        });
+        if let Some(out_id) = effective_target {
             self.persist_output_layout_changes(&mut cfg, out_id, &changed);
         } else {
             apply_global_layout_changes(&mut cfg, &changed);
@@ -504,6 +509,29 @@ impl KylverState {
         } else if let Some(watcher) = &self.layouts_config_watcher {
             watcher.drain();
         }
+    }
+
+    fn best_matching_output_entry(
+        &self,
+        cfg: &WorkspaceLayoutConfig,
+        out_id: OutputId,
+    ) -> Option<usize> {
+        let managed = self.outputs.get(out_id).filter(|m| m.is_independent())?;
+        let ident = self
+            .core
+            .output_identity(out_id)
+            .cloned()
+            .unwrap_or_else(|| MonitorIdentity::connector_only(&managed.info.name));
+        let saved_id = self.saved_monitor_id(&managed.info.name, &ident);
+        cfg.outputs
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, entry)| {
+                monitor_selector_specificity(&entry.monitor, &ident, saved_id.as_deref())
+                    .map(|rank| (rank, idx))
+            })
+            .max()
+            .map(|(_, idx)| idx)
     }
 
     fn persist_output_layout_changes(
@@ -523,25 +551,14 @@ impl KylverState {
         if out_changes.is_empty() {
             return;
         }
-        let ident = self
-            .core
-            .output_identity(out_id)
-            .cloned()
-            .unwrap_or_else(|| MonitorIdentity::connector_only(&managed.info.name));
-        let saved_id = self.saved_monitor_id(&managed.info.name, &ident);
-        let best_idx = cfg
-            .outputs
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, entry)| {
-                monitor_selector_specificity(&entry.monitor, &ident, saved_id.as_deref())
-                    .map(|rank| (rank, idx))
-            })
-            .max()
-            .map(|(_, idx)| idx);
-        let target_map = if let Some(idx) = best_idx {
+        let target_map = if let Some(idx) = self.best_matching_output_entry(cfg, out_id) {
             &mut cfg.outputs[idx].workspaces
         } else {
+            let ident = self
+                .core
+                .output_identity(out_id)
+                .cloned()
+                .unwrap_or_else(|| MonitorIdentity::connector_only(&managed.info.name));
             let selector = self.selector_for_output(out_id, &managed.info.name, &ident);
             cfg.outputs.push(OutputWorkspaceLayoutConfig {
                 monitor: selector,

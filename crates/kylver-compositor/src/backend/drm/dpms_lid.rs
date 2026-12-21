@@ -886,7 +886,7 @@ fn handle_lid_opened(rt: &mut DrmRuntime, now: Instant) {
     rt.mark_all_enabled_outputs_dirty();
 }
 
-fn disable_internal_panels_for_clamshell(rt: &mut DrmRuntime) {
+pub(super) fn disable_internal_panels_for_clamshell(rt: &mut DrmRuntime) {
     let internal_outputs: Vec<(OutputId, String)> = rt
         .outputs
         .values()
@@ -920,7 +920,7 @@ fn disable_internal_panels_for_clamshell(rt: &mut DrmRuntime) {
     }
 }
 
-fn restore_clamshell_disabled_panels(rt: &mut DrmRuntime) {
+pub(super) fn restore_clamshell_disabled_panels(rt: &mut DrmRuntime) {
     let to_restore = std::mem::take(&mut rt.clamshell_disabled_outputs);
     if to_restore.is_empty() {
         return;
@@ -940,6 +940,7 @@ fn restore_clamshell_disabled_panels(rt: &mut DrmRuntime) {
         info.enabled = true;
         if let Err(err) = rt.state.reconfigure_output(id, info) {
             warn!(output = %name, error = %err, "failed to re-enable clamshell-disabled internal panel");
+            rt.clamshell_disabled_outputs.insert(name);
         }
     }
 }

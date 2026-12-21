@@ -5,7 +5,7 @@
 
 use std::time::Instant;
 
-use kylver_core::{Action, Rect, WindowId};
+use kylver_core::{Action, Rect, WindowId, WorkspaceKey};
 use smithay::{
     reexports::wayland_server::Resource,
     utils::Serial,
@@ -21,7 +21,7 @@ use super::{KylverState, MAX_MODAL_CHAIN_DEPTH};
 
 struct ModalFocusCheck {
     id: WindowId,
-    win_ws: u32,
+    win_key: WorkspaceKey,
     same_ws_parent: Option<WindowId>,
     focused: Option<WindowId>,
     was_focused_before_restore: bool,
@@ -107,7 +107,7 @@ impl KylverState {
     fn highest_z_direct_modal_child(
         &self,
         parent: WindowId,
-        parent_ws: u32,
+        parent_key: WorkspaceKey,
         visited: &[WindowId],
     ) -> Option<WindowId> {
         let mut next_child: Option<(i32, WindowId)> = None;
@@ -118,7 +118,7 @@ impl KylverState {
             let Some(win) = self.core.window(candidate) else {
                 continue;
             };
-            if win.workspace != parent_ws {
+            if win.workspace_key() != parent_key {
                 continue;
             }
             let z = self
@@ -140,7 +140,7 @@ impl KylverState {
         if self.modal_windows.is_empty() {
             return None;
         }
-        let parent_ws = self.core.window(window_id)?.workspace;
+        let parent_key = self.core.window(window_id)?.workspace_key();
         let mut visited = [WindowId(0); MAX_MODAL_CHAIN_DEPTH];
         visited[0] = window_id;
 
@@ -149,7 +149,7 @@ impl KylverState {
 
         for visited_len in 1..=MAX_MODAL_CHAIN_DEPTH {
             let Some(child_id) =
-                self.highest_z_direct_modal_child(current, parent_ws, &visited[..visited_len])
+                self.highest_z_direct_modal_child(current, parent_key, &visited[..visited_len])
             else {
                 break;
             };
@@ -174,7 +174,7 @@ impl KylverState {
     fn next_same_workspace_modal_ancestor(
         &self,
         cursor: WindowId,
-        win_ws: u32,
+        win_key: WorkspaceKey,
         chain: &[(WindowId, i32)],
     ) -> Option<(WindowId, i32)> {
         let parent_id = self.modal_parent_window(cursor)?;
@@ -182,7 +182,7 @@ impl KylverState {
             return None;
         }
         let parent_win = self.core.window(parent_id)?;
-        if parent_win.workspace != win_ws {
+        if parent_win.workspace_key() != win_key {
             return None;
         }
         let parent_z = self
@@ -200,7 +200,7 @@ impl KylverState {
         if !self.modal_windows.contains(&win_id) {
             return base_z;
         }
-        let Some(win_ws) = self.core.window(win_id).map(|w| w.workspace) else {
+        let Some(win_key) = self.core.window(win_id).map(|w| w.workspace_key()) else {
             return base_z;
         };
 
@@ -210,7 +210,7 @@ impl KylverState {
 
         while len < MAX_MODAL_CHAIN_DEPTH {
             let Some((parent_id, parent_z)) =
-                self.next_same_workspace_modal_ancestor(cursor, win_ws, &chain[..len])
+                self.next_same_workspace_modal_ancestor(cursor, win_key, &chain[..len])
             else {
                 break;
             };
@@ -324,7 +324,9 @@ impl KylverState {
         {
             return true;
         }
-        check.focused.is_none() && check.win_ws == self.core.active_workspace()
+        check.focused.is_none()
+            && check.win_key.output == self.core.focused_output()
+            && check.win_key.index == self.core.active_workspace_on(check.win_key.output)
     }
 
     /// Finish parent placement before deciding whether a startup maximize can take effect.
@@ -372,17 +374,17 @@ impl KylverState {
         toplevel: &ToplevelSurface,
         was_focused_before_restore: bool,
     ) {
-        let Some(win_ws) = self.core.window(id).map(|w| w.workspace) else {
+        let Some(win_key) = self.core.window(id).map(|w| w.workspace_key()) else {
             return;
         };
         let same_ws_parent = self
             .modal_parent_window(id)
-            .filter(|&pid| self.window_is_on_workspace(pid, win_ws));
+            .filter(|&pid| self.window_is_on_workspace_key(pid, win_key));
         let focused = self.core.focused_window();
         self.position_modal(id, toplevel, same_ws_parent);
         let focus_check = ModalFocusCheck {
             id,
-            win_ws,
+            win_key,
             same_ws_parent,
             focused,
             was_focused_before_restore,

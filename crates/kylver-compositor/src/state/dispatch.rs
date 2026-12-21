@@ -355,6 +355,10 @@ impl KylverState {
                 | Action::SetWorkspaceLayoutOnOutput { output, .. } => {
                     WorkspaceKey::new(output, self.core.active_workspace_on(output))
                 }
+                Action::ToggleFloating { id } | Action::SetFullscreen { id, .. } => self
+                    .core
+                    .window(id)
+                    .map_or_else(|| self.core.focused_workspace_key(), |w| w.workspace_key()),
                 _ => self.core.focused_workspace_key(),
             },
             added_window_id: match *action {

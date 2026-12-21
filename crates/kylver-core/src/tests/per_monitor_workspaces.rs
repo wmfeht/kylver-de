@@ -433,6 +433,65 @@ fn workspace_key_bounds_selector_round_trip_and_identity_guards() {
         ..MonitorSelector::default()
     };
     assert!(monitor_selector_specificity(&matching_id_sel, &valid_edid, Some("main")).is_some());
+
+    let serial_id_sel = MonitorSelector::by_id("AAA");
+    assert_eq!(
+        monitor_selector_specificity(&serial_id_sel, &invalid_edid, None),
+        None
+    );
+    assert_eq!(
+        monitor_selector_specificity(&serial_id_sel, &valid_edid, None),
+        Some(SELECTOR_RANK_EDID_ID)
+    );
+
+    let conflicting_edid_conn = MonitorSelector {
+        pnp_id: Some("DEL".to_owned()),
+        connector_name: Some("DP-2".to_owned()),
+        ..MonitorSelector::default()
+    };
+    assert_eq!(
+        monitor_selector_specificity(&conflicting_edid_conn, &valid_edid, None),
+        None
+    );
+    let matching_edid_conn = MonitorSelector {
+        pnp_id: Some("DEL".to_owned()),
+        connector_name: Some("DP-1".to_owned()),
+        ..MonitorSelector::default()
+    };
+    assert_eq!(
+        monitor_selector_specificity(&matching_edid_conn, &valid_edid, None),
+        Some(SELECTOR_RANK_EDID_ID)
+    );
+
+    let conflicting_edid_hash = MonitorSelector {
+        pnp_id: Some("DEL".to_owned()),
+        edid_hash: Some(0xDEAD),
+        ..MonitorSelector::default()
+    };
+    assert_eq!(
+        monitor_selector_specificity(&conflicting_edid_hash, &valid_edid, None),
+        None
+    );
+
+    let conflicting_hash_mst = MonitorSelector {
+        edid_hash: Some(0x11),
+        mst_path: Some("mst-other".to_owned()),
+        ..MonitorSelector::default()
+    };
+    assert_eq!(
+        monitor_selector_specificity(&conflicting_hash_mst, &valid_edid, None),
+        None
+    );
+
+    let conflicting_mst_conn = MonitorSelector {
+        mst_path: Some("mst-1".to_owned()),
+        connector_name: Some("DP-2".to_owned()),
+        ..MonitorSelector::default()
+    };
+    assert_eq!(
+        monitor_selector_specificity(&conflicting_mst_conn, &valid_edid, None),
+        None
+    );
 }
 
 #[test]

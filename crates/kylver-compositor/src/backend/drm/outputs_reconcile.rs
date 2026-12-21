@@ -35,7 +35,10 @@ use super::{
     cursor_hw::{DrmHardwareCursor, DrmHardwareCursorConfig},
     cursor_plan::DrmCursorPlaneAtomicProps,
     cursor_sync::sync_all_hw_cursors,
-    dpms_lid::{has_enabled_external_display, power_off_drm_slots, sync_core_dpms_mode},
+    dpms_lid::{
+        disable_internal_panels_for_clamshell, has_enabled_external_display, power_off_drm_slots,
+        restore_clamshell_disabled_panels, sync_core_dpms_mode,
+    },
     formats::{
         collect_primary_plane_formats, extract_overlay_planes, log_selected_scanout_config,
         negotiate_scanout_format, negotiate_scanout_format_for_hdr,
@@ -1798,6 +1801,9 @@ fn apply_reconciled_clamshell_policy(rt: &mut DrmRuntime, preserve_dpms_off: boo
         has_external,
     ) {
         let _ = power_off_drm_slots(rt, true, None, Instant::now());
+        disable_internal_panels_for_clamshell(rt);
+    } else if rt.dpms.is_lid_closed() && !has_external {
+        restore_clamshell_disabled_panels(rt);
     }
 }
 

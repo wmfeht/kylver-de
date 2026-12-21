@@ -501,10 +501,119 @@ monitor = "desk-left"
 }
 
 #[test]
-fn focus_window_and_ipc_layout_command_target_output_correctly() {
+fn global_layout_actions_update_matching_output_entry_in_place() {
     use kylver_protocol::ipc::OutputSummary;
+    use kylver_tokens::MonitorIdentity;
 
-    let (_display, mut state) = test_state("kylver-focus-win-multi", Size::new(1920, 1080));
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let theme_path = tmp.path().join("theme.toml");
+    let layouts_toml = tmp.path().join("layouts.toml");
+
+    std::fs::write(
+        &layouts_toml,
+        r#"[workspaces]
+1 = "kylver.master"
+2 = "kylver.master"
+
+[[outputs]]
+monitor = { pnp_id = "DEL", product_code = 4097, serial = "SN-DEL", manufacture_week = 12, manufacture_year = 2024 }
+[outputs.workspaces]
+1 = "kylver.floating"
+
+[[outputs]]
+monitor = { pnp_id = "GSM", product_code = 8194, serial = "SN-OTHER", manufacture_week = 10, manufacture_year = 2023 }
+[outputs.workspaces]
+1 = "kylver.dwindle"
+"#,
+    )
+    .expect("write layouts.toml");
+
+    let (_display, mut state) = layout_state("kylver-global-persist-entry", Some(theme_path), None);
+    let out1 = state.primary_output().expect("primary").id;
+    state.dispatch(Action::SetOutputMonitorIdentity {
+        output: out1,
+        identity: Box::new(MonitorIdentity {
+            pnp_id: "DEL".to_owned(),
+            product_code: Some(4097),
+            serial: "SN-DEL".to_owned(),
+            manufacture_week: Some(12),
+            manufacture_year: Some(2024),
+            edid_hash: Some(0x1111),
+            connector_name: "kylver-0".to_owned(),
+            edid_valid: true,
+            ..MonitorIdentity::default()
+        }),
+    });
+    let out2 = state.add_output_with_identity(
+        OutputSummary {
+            name: "DP-2".to_owned(),
+            width: 1920,
+            height: 1080,
+            refresh_mhz: 60_000,
+            scale_120: 120,
+            x: 1920,
+            y: 0,
+            enabled: true,
+            ..OutputSummary::default()
+        },
+        MonitorIdentity {
+            pnp_id: "GSM".to_owned(),
+            product_code: Some(8194),
+            serial: "SN-OTHER".to_owned(),
+            manufacture_week: Some(10),
+            manufacture_year: Some(2023),
+            edid_hash: Some(0x2222),
+            connector_name: "DP-2".to_owned(),
+            edid_valid: true,
+            ..MonitorIdentity::default()
+        },
+    );
+
+    state.reload_workspace_layouts();
+    assert_eq!(
+        state.core.workspace_layout_id_on(out1, 1),
+        "kylver.floating"
+    );
+    assert_eq!(state.core.workspace_layout_id_on(out2, 1), "kylver.dwindle");
+
+    state.dispatch(Action::FocusOutput { id: out1 });
+    let _ = state.set_layout("scroll").expect("set global scroll");
+    state.reload_workspace_layouts();
+    assert_eq!(state.core.workspace_layout_id_on(out1, 1), "kylver.scroll");
+    assert_eq!(state.core.workspace_layout_id_on(out2, 1), "kylver.dwindle");
+
+    state.dispatch(Action::CycleWorkspaceLayout);
+    let cycled = state.core.workspace_layout_id_on(out1, 1).to_owned();
+    assert_ne!(cycled, "kylver.scroll");
+    state.reload_workspace_layouts();
+    assert_eq!(state.core.workspace_layout_id_on(out1, 1), cycled);
+    assert_eq!(state.core.workspace_layout_id_on(out2, 1), "kylver.dwindle");
+
+    let saved = WorkspaceLayoutConfig::load_from_path(&layouts_toml).expect("load layouts.toml");
+    assert_eq!(
+        saved.workspaces.get(&1).map(String::as_str),
+        Some("kylver.master")
+    );
+    assert_eq!(
+        saved.outputs[0].workspaces.get(&1).map(String::as_str),
+        Some(cycled.as_str())
+    );
+    assert_eq!(
+        saved.outputs[1].workspaces.get(&1).map(String::as_str),
+        Some("kylver.dwindle")
+    );
+}
+
+#[test]
+fn focus_window_and_ipc_layout_command_target_output_correctly() {
+    use kylver_protocol::ipc::{ControlResponse, OutputSummary};
+
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let (_display, mut state) = layout_state(
+        "kylver-focus-win-multi",
+        Some(tmp.path().join("theme.toml")),
+        None,
+    );
     let out1 = state.primary_output().expect("primary").id;
     let out2 = state.add_output(OutputSummary {
         name: "DP-2".to_owned(),
@@ -526,19 +635,45 @@ fn focus_window_and_ipc_layout_command_target_output_correctly() {
     state.dispatch(Action::WindowAdded { id: w_out2 });
     state.dispatch(Action::SwitchWorkspaceOnOutput {
         output: out2,
+        workspace: 2,
+    });
+    let _ = state
+        .set_layout_on_output(out2, "scroll")
+        .expect("set out2 scroll");
+
+    state.dispatch(Action::FocusOutput { id: out1 });
+    state.dispatch(Action::SwitchWorkspaceOnOutput {
+        output: out1,
         workspace: 1,
     });
-    state.dispatch(Action::FocusOutput { id: out1 });
+    let _ = state
+        .set_layout_on_output(out1, "dwindle")
+        .expect("set out1 dwindle");
 
-    // LayoutCommandOnOutput must NOT steal focused_output.
-    state.dispatch(Action::LayoutCommandOnOutput {
-        output: out2,
-        command: "noop".to_owned(),
-        args: std::collections::BTreeMap::new(),
-    });
+    let resp = crate::ipc::layout::command(
+        &mut state,
+        "noop",
+        std::collections::BTreeMap::new(),
+        Some("DP-2"),
+    );
     assert_eq!(state.core.focused_output(), out1);
+    let ControlResponse::Ok {
+        data: Some(data), ..
+    } = resp
+    else {
+        panic!("expected Ok response with data, got {resp:?}");
+    };
+    assert_eq!(
+        data.get("active_layout")
+            .and_then(serde_json::Value::as_str),
+        Some("kylver.scroll")
+    );
+    assert_eq!(
+        data.get("active_workspace")
+            .and_then(serde_json::Value::as_u64),
+        Some(2)
+    );
 
-    // focus_window switches focused output AND workspace on that output.
     assert!(state.focus_window(w_out2));
     assert_eq!(state.core.focused_output(), out2);
     assert_eq!(state.core.active_workspace_on(out2), 3);

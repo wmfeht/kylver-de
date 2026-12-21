@@ -118,28 +118,27 @@ pub fn monitor_selector_specificity(
     if selector.id.is_some() {
         return None;
     }
-    if let Some(rank) = match_edid_fields(selector, identity) {
-        return Some(rank);
+    if !other_selector_fields_match(selector, identity) {
+        return None;
     }
-    if let Some(hash) = selector.edid_hash {
-        return (identity.edid_valid && identity.edid_hash == Some(hash))
-            .then_some(SELECTOR_RANK_EDID_HASH);
+    if has_edid_selector_fields(selector) {
+        return Some(SELECTOR_RANK_EDID_ID);
     }
-    if let Some(path) = selector
+    if selector.edid_hash.is_some() {
+        return Some(SELECTOR_RANK_EDID_HASH);
+    }
+    if selector
         .mst_path
         .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .is_some_and(|s| !s.trim().is_empty())
     {
-        return (identity.mst_path.as_deref().map(str::trim) == Some(path))
-            .then_some(SELECTOR_RANK_MST_PATH);
+        return Some(SELECTOR_RANK_MST_PATH);
     }
-    let req_name = selector
+    selector
         .connector_name
         .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())?;
-    (identity.connector_name.trim() == req_name).then_some(SELECTOR_RANK_CONNECTOR)
+        .is_some_and(|s| !s.trim().is_empty())
+        .then_some(SELECTOR_RANK_CONNECTOR)
 }
 
 fn match_selector_id(
@@ -156,7 +155,10 @@ fn match_selector_id(
         SELECTOR_RANK_ID
     } else if identity.connector_name.trim() == target {
         SELECTOR_RANK_CONNECTOR
-    } else if !identity.serial.trim().is_empty() && identity.serial.trim() == target {
+    } else if identity.edid_valid
+        && !identity.serial.trim().is_empty()
+        && identity.serial.trim() == target
+    {
         SELECTOR_RANK_EDID_ID
     } else {
         return None;

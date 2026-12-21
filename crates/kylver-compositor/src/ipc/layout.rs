@@ -113,7 +113,7 @@ pub(super) fn cycle(state: &mut KylverState, output_name: Option<&str>) -> Contr
     )
 }
 
-pub(super) fn command(
+pub(crate) fn command(
     state: &mut KylverState,
     command: &str,
     args: BTreeMap<String, serde_json::Value>,

@@ -384,3 +384,43 @@ fn keyboard_layout_actions_emit_effects_unlocked_and_while_locked() {
     // Meanwhile, unrelated desktop mutations stay blocked while locked.
     assert!(reduce(&mut state, Action::ToggleLauncher).is_empty());
 }
+
+#[test]
+fn set_output_workspace_layouts_is_allowed_while_locked() {
+    let mut state = CompositorState::new(Size::new(1920, 1080));
+    let out2 = OutputId(2);
+    let _ = reduce(
+        &mut state,
+        Action::OutputAdded(make_output(
+            2,
+            "DP-2",
+            Rect::new(1920.0, 0.0, 1920.0, 1080.0),
+            1,
+        )),
+    );
+    let _ = reduce(
+        &mut state,
+        Action::SetAvailableLayouts {
+            layouts: vec!["kylver.master".to_owned(), "kylver.scroll".to_owned()],
+            default_layout: "kylver.master".to_owned(),
+        },
+    );
+    let _ = reduce(&mut state, Action::LockSession);
+    let _ = reduce(&mut state, Action::SessionLockConfirmed);
+    assert!(state.is_locked());
+
+    let mut layouts = std::collections::BTreeMap::new();
+    layouts.insert(1, "kylver.scroll".to_owned());
+    let _ = reduce(
+        &mut state,
+        Action::SetOutputWorkspaceLayouts {
+            output: out2,
+            layouts,
+        },
+    );
+    assert_eq!(state.workspace_layout_id_on(out2, 1), "kylver.scroll");
+    assert_eq!(
+        state.workspace_layout_id_on(OutputId::DEFAULT, 1),
+        "kylver.master"
+    );
+}

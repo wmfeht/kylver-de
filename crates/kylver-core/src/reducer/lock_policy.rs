@@ -32,6 +32,7 @@ const fn is_allowed_while_locked(action: &Action) -> bool {
             | Action::SetOutputMonitorIdentity { .. }
             | Action::SetAvailableLayouts { .. }
             | Action::SetWorkspaceLayouts(_)
+            | Action::SetOutputWorkspaceLayouts { .. }
             | Action::SetWorkspaceCount(_)
             | Action::Relayout
             | Action::WindowAdded { .. }
