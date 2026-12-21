@@ -177,7 +177,7 @@ impl Session {
         let status = if dry_run {
             "rehearsed"
         } else {
-            self.execute(action)?
+            self.execute(action, |_| Ok(()))?
         };
         let mut result = json!({"status":status,"request_id":command.request_id,"ref":command.target,
             "revision":if audio {self.audio_revision} else {self.revision},
@@ -212,7 +212,11 @@ impl Session {
         }
     }
 
-    fn execute(&mut self, action: Action) -> Result<&'static str, Code> {
+    fn execute(
+        &mut self,
+        action: Action,
+        before_press: impl FnOnce(&Self) -> Result<(), Code>,
+    ) -> Result<&'static str, Code> {
         let before = self.desktop.outputs();
         let status = match action {
             Action::Mute(id, value) => self
@@ -221,7 +225,9 @@ impl Session {
                 .map_err(|_| Code::StaleTarget)?,
             Action::Control(element, pointer) => {
                 if pointer {
-                    self.desktop.click(&element)
+                    self.desktop.hover(&element).map_err(|_| Code::Blocked)?;
+                    before_press(self)?;
+                    self.desktop.press_and_release(&element)
                 } else {
                     self.desktop.activate(&element)
                 }

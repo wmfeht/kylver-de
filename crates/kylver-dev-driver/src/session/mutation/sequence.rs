@@ -76,6 +76,10 @@ impl Guard {
         } else {
             0
         };
+        self.check_ready(session, delay)
+    }
+
+    fn check_ready(&self, session: &Session, delay: u64) -> Result<(), Code> {
         if Instant::now() >= self.deadline
             || session.desktop.now_ms.saturating_add(delay) >= self.end_ms
         {
@@ -95,7 +99,7 @@ impl Guard {
         let action = session.plan(step.op, &step.command)?;
         let audio = matches!(action, Action::Mute(..));
         self.check(session, step.op)?;
-        let status = session.execute(action)?;
+        let status = session.execute(action, |state| self.check_ready(state, 0))?;
         // Service updates invalidate control references but leave the bound device usable.
         if audio {
             self.revision = session.revision;
@@ -188,5 +192,48 @@ impl Session {
             return Ok(outcome);
         }
         Ok(reply(Value::Null, Ok(result)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_sequence_expiring_during_hover_never_presses_or_replays() {
+        let hello = serde_json::from_value(json!({
+            "version":1,"request":["inspect","foreground_input","audio.set_muted"]
+        }))
+        .expect("hello");
+        let (mut session, _) = Session::open(hello).expect("session");
+        let button = session
+            .observe(
+                Op::UiFind,
+                json!({
+                    "within":{"surface":"bar"}, "key":"luau-bar:kylver.audio:audio_bar_btn"
+                }),
+            )
+            .expect("audio control");
+        let device = session.audio(None).expect("default output");
+        let args = json!({"request_id":"hover","steps":[
+            {"op":"ui.act","ref":device["ref"],"action":"set_muted","value":false},
+            {"op":"input.perform","ref":button["ref"],"events":[{"click":true}]}
+        ]});
+        let start = session.desktop.now_ms;
+        session.desktop.hover_lag_ms = default_timeout();
+        let interrupted = session.mutate(json!(1), Op::Sequence, args.clone());
+        assert_eq!(interrupted.fields["status"], "interrupted");
+        assert_eq!(interrupted.fields["reason"], "timeout");
+        assert_eq!(interrupted.fields["completed"], json!([0]));
+        assert_eq!(interrupted.fields["stopped_before"], 1);
+        assert_eq!(interrupted.fields["delivered"], false);
+        let end = session.desktop.now_ms;
+        assert_eq!(end, start + POINTER_SETTLE_MS + default_timeout());
+        session.desktop.hover_lag_ms = 0;
+        assert_eq!(session.mutate(json!(1), Op::Sequence, args), interrupted);
+        assert_eq!(session.desktop.now_ms, end);
+        assert!(session.desktop.recipient.is_none());
+        assert_eq!(session.desktop.surface(), "bar");
+        assert_eq!(session.revision, 1);
     }
 }
