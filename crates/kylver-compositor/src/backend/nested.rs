@@ -138,4 +138,7 @@ impl NestedInputAdapter {
 }
 
 #[cfg(test)]
+pub(crate) use session::NestedActivationEnv;
+
+#[cfg(test)]
 mod tests;

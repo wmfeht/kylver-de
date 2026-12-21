@@ -15,6 +15,9 @@ use tracing::{debug, info, warn};
 use crate::signals::{ReceivedSignal, ShutdownSignalWatcher};
 
 mod child;
+mod snapshot;
+
+pub use snapshot::SessionEnvSnapshot;
 
 /// Canonical desktop identifier exported in `XDG_CURRENT_DESKTOP` and `XDG_SESSION_DESKTOP`.
 pub const KYLVER_DESKTOP_NAME: &str = "kylver";
@@ -1009,7 +1012,11 @@ mod tests {
         CommandOutput, CommandRunner, KYLVER_COMPOSITOR_SERVICE, KYLVER_SESSION_TARGET,
         SESSION_COMMAND_TIMEOUT, SESSION_ENV_KEYS, SessionBootstrapConfig, SessionEntryAction,
         SessionEnv, SessionEnvSync, SessionSupervisorBootstrap, SystemCommandRunner,
+        snapshot::parse_show_environment,
     };
+    use crate::{CompositorConfig, backend::nested::NestedActivationEnv, state::KylverState};
+    use kylver_core::Size;
+    use smithay::reexports::wayland_server::Display;
 
     #[derive(Debug, Clone, PartialEq, Eq)]
     struct RecordedCall {
@@ -1567,5 +1574,178 @@ mod tests {
         let calls = bootstrap.runner.inner.calls();
         assert_eq!(calls.len(), 7);
         assert_teardown(&calls[5], &calls[6]);
+    }
+
+    #[test]
+    fn snapshot_and_restore_preserves_prior_host_env_and_handles_failures() {
+        let parsed = parse_show_environment(
+            "WAYLAND_DISPLAY=wayland-0\nEMPTY=\nTHEME=\"Bibata Modern\"\nQ='a\"b'\nBAD\n",
+        );
+        assert_eq!(
+            parsed.get("THEME").map(String::as_str),
+            Some("Bibata Modern")
+        );
+        assert_eq!(
+            (
+                parsed.get("EMPTY").map(String::as_str),
+                parsed.get("Q").map(String::as_str),
+                parsed.contains_key("BAD")
+            ),
+            (Some(""), Some("a\"b"), false)
+        );
+
+        let prior = "WAYLAND_DISPLAY=wayland-0\nDISPLAY=:0\nXDG_CURRENT_DESKTOP=Hyprland\nXDG_SESSION_TYPE=wayland\nXCURSOR_THEME=Bibata\nXCURSOR_SIZE=24\n";
+        let sync = SessionEnvSync::with_runner(MockRunner::with_responses([ok_out(prior)]));
+        let env = SessionEnv::for_compositor(
+            "wayland-1",
+            Some(Path::new("/tmp/k.sock")),
+            "default",
+            24,
+            [("GNOME_KEYRING_CONTROL".to_owned(), "/tmp/kr".to_owned())],
+        );
+        let (report, snap) = sync.publish_with_snapshot(&env);
+        assert_eq!(
+            (
+                report.systemd_updated,
+                report.dbus_updated,
+                snap.has_updates(),
+                sync.restore_snapshot(&snap)
+            ),
+            (true, true, true, true)
+        );
+
+        let calls = sync.runner().calls();
+        assert_eq!(calls.len(), 6);
+        assert_eq!(calls[0].args, vec!["--user", "show-environment"]);
+        assert_eq!(
+            calls[4].args,
+            vec![
+                "--user",
+                "unset-environment",
+                "GNOME_KEYRING_CONTROL",
+                "KYLVER_SOCKET",
+                "XDG_SESSION_DESKTOP"
+            ]
+        );
+        assert_eq!(
+            (
+                calls[5].program.as_str(),
+                calls[5].args[0].as_str(),
+                calls[5].envs.get("DISPLAY").map(String::as_str),
+                calls[5].envs.contains_key("KYLVER_SOCKET")
+            ),
+            (
+                "dbus-update-activation-environment",
+                "--systemd",
+                Some(":0"),
+                false
+            )
+        );
+    }
+
+    #[test]
+    fn snapshot_and_restore_handles_failures() {
+        let env = SessionEnv::for_compositor("wayland-1", None, "default", 24, []);
+        let no_bus =
+            SessionEnvSync::with_runner(MockRunner::with_responses([fail_out(1, "no bus")]));
+        let (nb_rep, nb_snap) = no_bus.publish_with_snapshot(&env);
+        assert_eq!(
+            (
+                nb_rep.systemd_updated,
+                nb_rep.dbus_updated,
+                no_bus.restore_snapshot(&nb_snap),
+                no_bus.runner().calls().len()
+            ),
+            (false, false, true, 1)
+        );
+
+        let dbus_only = SessionEnvSync::with_runner(MockRunner::with_responses([
+            ok_out("WAYLAND_DISPLAY=wayland-0\n"),
+            fail_out(1, "denied"),
+        ]));
+        let (do_rep, do_snap) = dbus_only.publish_with_snapshot(&env);
+        assert_eq!(
+            (
+                do_rep.systemd_updated,
+                do_rep.dbus_updated,
+                dbus_only.restore_snapshot(&do_snap),
+                dbus_only.runner().calls()[3]
+                    .args
+                    .contains(&"--systemd".to_owned())
+            ),
+            (false, true, true, false)
+        );
+
+        let partial = SessionEnvSync::with_runner(MockRunner::with_responses([
+            ok_out("WAYLAND_DISPLAY=wayland-0\n"),
+            ok_out(""),
+            ok_out(""),
+            fail_out(1, "err"),
+        ]));
+        let (_, p_snap) = partial.publish_with_snapshot(&env);
+        assert_eq!(
+            (
+                partial.restore_snapshot(&p_snap),
+                partial.runner().calls().len(),
+                partial.runner().calls()[5].program.as_str()
+            ),
+            (false, 6, "dbus-update-activation-environment")
+        );
+    }
+
+    #[test]
+    fn nested_activation_env_is_child_scoped_by_default_and_restores_on_opt_in() {
+        let display: Display<KylverState> = Display::new().expect("create Wayland display");
+        let size = Size::new(1280, 720);
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-nested-unit-test".to_owned(),
+            size,
+            true,
+            None,
+            None,
+            None,
+        )
+        .expect("init KylverState");
+        let env = SessionEnv::for_compositor(
+            "wayland-nested",
+            Some(Path::new("/tmp/k.sock")),
+            "default",
+            24,
+            [],
+        );
+
+        let mut run_case = |publish: bool, runner: MockRunner| {
+            let mut activation = NestedActivationEnv::new(SessionEnvSync::with_runner(runner));
+            let active = activation.sync_startup(&env, publish && !state.headless_mode);
+            state.suppress_activation_env = !active;
+            let allowed = state.should_publish_activation_env();
+            let restored = activation.restore_on_exit();
+            let second_restore = activation.restore_on_exit();
+            (
+                active,
+                allowed,
+                restored,
+                second_restore,
+                activation.runner().calls().len(),
+            )
+        };
+
+        let default_cfg = CompositorConfig::default();
+        assert_eq!(
+            run_case(default_cfg.publish_activation_env, MockRunner::default()),
+            (false, false, false, false, 0)
+        );
+        assert_eq!(env.get("WAYLAND_DISPLAY"), Some("wayland-nested"));
+
+        let prior = ok_out("WAYLAND_DISPLAY=wayland-0\nDISPLAY=:0\n");
+        assert_eq!(
+            run_case(true, MockRunner::with_responses([prior])),
+            (true, true, true, false, 6)
+        );
+        assert_eq!(
+            run_case(true, MockRunner::with_responses([fail_out(1, "no bus")])),
+            (false, false, false, false, 1)
+        );
     }
 }
