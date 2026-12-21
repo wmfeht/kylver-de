@@ -17,54 +17,7 @@ pub(super) fn handle(state: &mut KylverState, command: MonitorCommand) -> Contro
             snapshot("monitors", "monitors", &state.enriched_output_summaries())
         }
         MonitorCommand::Get { name } => monitor(state, name.as_deref()),
-        MonitorCommand::Set {
-            name,
-            width,
-            height,
-            refresh_mhz,
-            scale_120,
-            transform,
-            x,
-            y,
-            mirror_of,
-            enabled,
-            vrr,
-            tearing,
-            hdr,
-            confirm,
-            suppress_confirm_popover,
-        } => {
-            let prev_hdr = state
-                .outputs
-                .output_by_name(name.trim())
-                .or_else(|| {
-                    name.trim()
-                        .is_empty()
-                        .then(|| state.focused_output().or_else(|| state.primary_output()))
-                        .flatten()
-                })
-                .is_some_and(|m| m.info.hdr_enabled);
-            match state.apply_monitor_set_with_hdr(
-                &name,
-                width,
-                height,
-                refresh_mhz,
-                scale_120,
-                transform,
-                x,
-                y,
-                mirror_of,
-                enabled,
-                vrr,
-                tearing,
-                hdr,
-                confirm,
-                suppress_confirm_popover,
-            ) {
-                Ok(updated) => monitor_updated(updated, prev_hdr, hdr, confirm),
-                Err(err) => ControlResponse::err(err),
-            }
-        }
+        MonitorCommand::Set { .. } => handle_set(state, command),
         MonitorCommand::Confirm { name } => match state.confirm_output_hdr(&name) {
             Ok(updated) => serialize_ok(format!("HDR confirmed on {}", updated.name), &updated),
             Err(err) => ControlResponse::err(err),
@@ -73,6 +26,63 @@ pub(super) fn handle(state: &mut KylverState, command: MonitorCommand) -> Contro
             Ok(updated) => serialize_ok(format!("HDR reverted on {}", updated.name), &updated),
             Err(err) => ControlResponse::err(err),
         },
+        MonitorCommand::ApplyLayout { outputs } => match state.apply_monitor_layout(&outputs) {
+            Ok(updated) => serialize_ok(format!("Updated {} monitor(s)", updated.len()), &updated),
+            Err(err) => ControlResponse::err(err),
+        },
+    }
+}
+
+fn handle_set(state: &mut KylverState, command: MonitorCommand) -> ControlResponse {
+    let MonitorCommand::Set {
+        name,
+        width,
+        height,
+        refresh_mhz,
+        scale_120,
+        transform,
+        x,
+        y,
+        mirror_of,
+        enabled,
+        vrr,
+        tearing,
+        hdr,
+        confirm,
+        suppress_confirm_popover,
+    } = command
+    else {
+        return ControlResponse::err("expected MonitorCommand::Set");
+    };
+    let prev_hdr = state
+        .outputs
+        .output_by_name(name.trim())
+        .or_else(|| {
+            name.trim()
+                .is_empty()
+                .then(|| state.focused_output().or_else(|| state.primary_output()))
+                .flatten()
+        })
+        .is_some_and(|m| m.info.hdr_enabled);
+    match state.apply_monitor_set_with_hdr(
+        &name,
+        width,
+        height,
+        refresh_mhz,
+        scale_120,
+        transform,
+        x,
+        y,
+        mirror_of,
+        enabled,
+        vrr,
+        tearing,
+        hdr,
+        confirm,
+        suppress_confirm_popover,
+    ) {
+        Ok(updated) => monitor_updated(updated, prev_hdr, hdr, confirm),
+        Err(err) => ControlResponse::err(err),
     }
 }
 

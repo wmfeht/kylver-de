@@ -18,7 +18,7 @@ use tracing::{debug, warn};
 /// Applying or restoring heads in ascending rank guarantees that independent outputs are always
 /// active before mirrors attach to them and before other outputs are disabled, avoiding transient
 /// "cannot disable the last active monitor" or "cannot mirror disabled monitor" errors mid-batch.
-fn restoration_order_rank(summary: &OutputSummary) -> u8 {
+pub(crate) fn restoration_order_rank(summary: &OutputSummary) -> u8 {
     if summary.enabled && summary.mirror_of.is_none() {
         0
     } else if summary.enabled {

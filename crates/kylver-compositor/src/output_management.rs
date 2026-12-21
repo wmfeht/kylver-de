@@ -231,7 +231,7 @@ pub struct OutputManagementState {
     next_manager_id: u64,
     next_config_id: u64,
     next_head_generation: u64,
-    suppress_sync: bool,
+    pub(crate) suppress_sync: bool,
     last_snapshot: BTreeMap<OutputId, OutputHeadSnapshot>,
     managers: HashMap<OutputManagerId, BoundManager>,
     configs: HashMap<OutputConfigId, PendingConfiguration>,
@@ -396,6 +396,7 @@ mod validation;
 #[cfg(test)]
 use application::apply_planned_outputs;
 use application::handle_config_commit;
+pub(crate) use application::restoration_order_rank;
 // ============================================================================
 // Standard `zwlr_output_management_v1` (v4) Wayland Global & Dispatch
 // ============================================================================

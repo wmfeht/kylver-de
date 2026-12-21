@@ -65,6 +65,9 @@ impl SyncService {
             .clone();
 
         let Some(entry) = ledger.targets.get(target_id).cloned() else {
+            if ledger.pending_targets.remove(target_id) {
+                self.save_ledger(ledger)?;
+            }
             return Ok(SyncTargetRunOutcome {
                 target_id: target_id.to_owned(),
                 status: SyncTargetState::Skipped,
@@ -84,6 +87,7 @@ impl SyncService {
 
         let (files_written, files_unchanged) = apply_all_reverts(planned)?;
         ledger.targets.remove(target_id);
+        ledger.pending_targets.remove(target_id);
         self.remove_target_backup_dir(target_id);
         self.save_ledger(ledger)?;
 

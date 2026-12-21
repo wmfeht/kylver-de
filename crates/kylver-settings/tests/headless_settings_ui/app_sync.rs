@@ -554,3 +554,66 @@ fn app_sync_revert_conflict_prompt_supports_cancel_escape_keep_and_force() {
         Some(&("kylver.kitty".to_owned(), SyncRevertMode::Force))
     );
 }
+
+#[test]
+fn app_sync_feedback_marks_changes_pending_when_auto_sync_is_disabled() {
+    let (_host, mut state) = page_state(SettingsPage::AppSync);
+    state.set_sync_enabled(true);
+    state.set_sync_auto(false);
+
+    state.set_sync_target_mode("kylver.zed", SyncTargetMode::Enabled);
+    assert!(
+        state
+            .sync_feedback
+            .as_deref()
+            .is_some_and(|msg| msg.contains("pending Sync Now"))
+    );
+
+    state.set_sync_target_mode("kylver.kitty", SyncTargetMode::Disabled);
+    assert!(
+        state
+            .sync_feedback
+            .as_deref()
+            .is_some_and(|msg| !msg.contains("pending Sync Now"))
+    );
+
+    state.set_sync_global_tone(ThemeTone::Darker);
+    assert!(
+        state
+            .sync_feedback
+            .as_deref()
+            .is_some_and(|msg| msg.contains("pending Sync Now"))
+    );
+
+    state.set_sync_target_tone("kylver.zed", SyncToneOverride::Darker);
+    assert!(
+        state
+            .sync_feedback
+            .as_deref()
+            .is_some_and(|msg| msg.contains("pending Sync Now"))
+    );
+
+    state.set_sync_target_tone("kylver.kitty", SyncToneOverride::Darker);
+    assert!(
+        state
+            .sync_feedback
+            .as_deref()
+            .is_some_and(|msg| !msg.contains("pending Sync Now"))
+    );
+
+    state.update_sync_target_setting("kylver.zed", "sync_font", json!(false));
+    assert!(
+        state
+            .sync_feedback
+            .as_deref()
+            .is_some_and(|msg| msg.contains("pending Sync Now"))
+    );
+
+    state.reset_sync_target_settings("kylver.zed");
+    assert!(
+        state
+            .sync_feedback
+            .as_deref()
+            .is_some_and(|msg| msg.contains("pending Sync Now"))
+    );
+}
