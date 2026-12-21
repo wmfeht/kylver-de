@@ -245,7 +245,7 @@ impl KylverState {
         self.last_applied_cursor = effective_cursor.clone();
         self.cursor_generation = self.cursor_generation.saturating_add(1);
         self.sync_xwayland_cursor();
-        if !self.headless_mode && !cfg!(test) {
+        if self.should_publish_activation_env() && !cfg!(test) {
             crate::xwayland::sync_cursor_activation_environment(
                 &effective_cursor.0,
                 effective_cursor.1,

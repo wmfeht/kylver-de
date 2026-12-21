@@ -331,6 +331,7 @@ pub struct KylverState {
     last_night_light_snapshot_push: Option<Instant>,
     /// Whether this compositor instance is running in `--backend headless` (no Vulkan/GPU context).
     pub headless_mode: bool,
+    pub(crate) suppress_activation_env: bool,
     /// Monotonic revision bumped whenever compositor snapshot state changes (used by D-Bus sync).
     pub state_revision: u64,
     /// Default top strut inset used when no out-of-process `kylver-shell` panels are mounted.
@@ -727,6 +728,10 @@ impl<'a> StartupPaths<'a> {
 }
 
 impl KylverState {
+    pub(crate) const fn should_publish_activation_env(&self) -> bool {
+        !self.headless_mode && !self.suppress_activation_env
+    }
+
     /// Start from the backend's actual output and socket, applying the configured overrides.
     pub(crate) fn from_backend(
         backend: BackendStartup,

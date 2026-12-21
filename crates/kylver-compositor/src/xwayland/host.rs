@@ -237,7 +237,7 @@ impl KylverState {
         self.last_xwayland_xft_dpi = None;
         self.sync_xwayland_scale();
         self.push_shell_state_snapshot();
-        if !self.headless_mode {
+        if self.should_publish_activation_env() {
             SessionEnvSync::new().publish_xwayland_display(&display_str);
         }
         info!(target: super::LOG_TARGET,

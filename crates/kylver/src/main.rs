@@ -128,6 +128,11 @@ struct Cli {
     #[arg(long)]
     render_margin_us: Option<u32>,
 
+    /// Publish session environment variables to the host's systemd and D-Bus activation
+    /// environments in nested mode (restoring prior values on exit).
+    #[arg(long, default_value_t = false)]
+    publish_activation_env: bool,
+
     /// Optional command (and arguments) to spawn inside the compositor once ready.
     #[arg(last = true)]
     spawn: Vec<String>,
@@ -167,6 +172,7 @@ impl Cli {
             enable_keyring: self.session && !self.no_keyring,
             frame_scheduling: self.frame_scheduling.map(Into::into),
             render_margin_us: self.render_margin_us,
+            publish_activation_env: self.publish_activation_env,
         }
     }
 }
@@ -197,13 +203,50 @@ mod tests {
         let cli = Cli::try_parse_from(["kylver", "--backend", "headless"])
             .expect("parse default CLI flags");
         let cfg = cli.into_compositor_config();
-        assert_eq!(cfg.backend, BackendKind::Headless);
-        assert_eq!(cfg.shell_ownership, ShellOwnershipMode::CompositorOwned);
-        assert_eq!(cfg.shell_binary, None);
-        assert!(!cfg.session_mode);
-        assert!(cfg.allow_systemd_session);
-        assert!(!cfg.enable_autostart);
-        assert!(!cfg.enable_keyring);
+        assert_eq!(
+            (
+                cfg.backend,
+                cfg.shell_ownership,
+                cfg.shell_binary.as_deref(),
+                cfg.session_mode,
+                cfg.allow_systemd_session,
+                cfg.enable_autostart,
+                cfg.enable_keyring,
+            ),
+            (
+                BackendKind::Headless,
+                ShellOwnershipMode::CompositorOwned,
+                None,
+                false,
+                true,
+                false,
+                false,
+            )
+        );
+    }
+
+    #[test]
+    fn publish_activation_env_flag_opts_in_explicitly() {
+        let default_headless = Cli::try_parse_from(["kylver", "--backend", "headless"])
+            .expect("parse default headless CLI flags");
+        assert!(
+            !default_headless
+                .into_compositor_config()
+                .publish_activation_env
+        );
+
+        let default_nested = Cli::try_parse_from(["kylver", "--backend", "nested"])
+            .expect("parse default nested CLI flags");
+        assert!(
+            !default_nested
+                .into_compositor_config()
+                .publish_activation_env
+        );
+
+        let opted_in =
+            Cli::try_parse_from(["kylver", "--backend", "nested", "--publish-activation-env"])
+                .expect("parse --publish-activation-env flag");
+        assert!(opted_in.into_compositor_config().publish_activation_env);
     }
 
     #[test]
