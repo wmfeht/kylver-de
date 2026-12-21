@@ -1,0 +1,171 @@
+// SPDX-License-Identifier: MIT
+
+mod mutation;
+mod observe;
+mod transport;
+
+use std::collections::HashMap;
+
+use kylver_protocol::automation::{
+    Environment, ErrorCode as Code, Hello, HelloRequest, Isolation, Limits, Operation as Op,
+    OutcomeStrength, Reply, Request, VERSION,
+};
+use kylver_shell_harness::fixtures::FixtureProfile;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::desktop::Desktop;
+use crate::scenario::{Edge, Variant};
+
+pub use transport::{socket, stdio};
+
+type Response = Result<Value, Code>;
+
+struct History {
+    op: Op,
+    args: Value,
+    result: Response,
+}
+
+struct Session {
+    id: String,
+    desktop: Desktop,
+    dry_run: bool,
+    grants: Vec<String>,
+    revision: u64,
+    audio_revision: u64,
+    controls: Vec<(String, String)>,
+    history: HashMap<String, History>,
+}
+
+fn fields<T: Serialize>(value: T) -> Response {
+    serde_json::to_value(value).map_err(|_| Code::Internal)
+}
+
+fn reply(id: Value, result: Response) -> Reply {
+    match result {
+        Ok(Value::Object(map)) => Reply::success(id, map),
+        Ok(_) => Reply::failure(id, Code::Internal, "invalid response"),
+        Err(code) => Reply::failure(id, code, "offline request refused"),
+    }
+}
+
+impl Session {
+    fn open(hello: HelloRequest) -> Result<(Self, Value), Code> {
+        if hello.version != VERSION {
+            return Err(Code::UnsupportedVersion);
+        }
+        if hello.journal {
+            return Err(Code::Unsupported);
+        }
+        let grants = if hello.request.is_empty() {
+            vec!["inspect".into()]
+        } else {
+            hello
+                .request
+                .into_iter()
+                .filter(|s| {
+                    matches!(
+                        s.as_str(),
+                        "inspect"
+                            | "semantic_act"
+                            | "foreground_input"
+                            | "audio.inspect"
+                            | "audio.set_muted"
+                    )
+                })
+                .collect()
+        };
+        let desktop = Desktop::new(
+            FixtureProfile::Rich,
+            &Variant {
+                id: "wide".into(),
+                size: [1440, 900],
+                scale: 1.,
+                edge: Edge::Top,
+            },
+        )
+        .map_err(|_| Code::Unavailable)?;
+        let id = format!("offline-{}", std::process::id());
+        let welcome = fields(Hello {
+            version: VERSION,
+            session: id.clone(),
+            environment: Environment::Offline,
+            isolation: Isolation::Offline,
+            max_outcome_strength: OutcomeStrength::RenderedOffline,
+            limits: Limits::default(),
+            granted: grants.clone(),
+            expires_in_s: 0,
+            delivery_modes: Vec::new(),
+        })?;
+        Ok((
+            Self {
+                id,
+                desktop,
+                dry_run: hello.dry_run,
+                grants,
+                revision: 1,
+                audio_revision: 1,
+                controls: Vec::new(),
+                history: HashMap::new(),
+            },
+            welcome,
+        ))
+    }
+
+    fn has(&self, capability: &str) -> bool {
+        self.grants.iter().any(|s| s == capability)
+    }
+
+    fn require(&self, capability: &str) -> Result<(), Code> {
+        self.has(capability).then_some(()).ok_or(Code::Denied)
+    }
+
+    fn route(&mut self, op: Op, mut args: Value) -> Response {
+        if let Some(value) = args.get_mut("require_strength") {
+            let strength =
+                OutcomeStrength::deserialize(&*value).map_err(|_| Code::InvalidArgument)?;
+            if !OutcomeStrength::RenderedOffline.supports(strength) {
+                return Err(Code::Unsupported);
+            }
+            args.as_object_mut()
+                .ok_or(Code::InvalidArgument)?
+                .remove("require_strength");
+        }
+        match op {
+            Op::UiAct | Op::InputPerform => self.mutate(op, args),
+            Op::UiInspect | Op::UiFind | Op::DesktopSnapshot | Op::UiWait => self.observe(op, args),
+            _ => Err(Code::Unsupported),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Connection(Option<Session>);
+
+impl Connection {
+    fn dispatch(&mut self, value: Value) -> Reply {
+        let id = match &value["id"] {
+            id @ Value::Number(_) => id.clone(),
+            id @ Value::String(s) if s.len() <= 128 => id.clone(),
+            _ => return reply(Value::Null, Err(Code::InvalidArgument)),
+        };
+        let Ok(request) = Request::deserialize(value) else {
+            return reply(id, Err(Code::Unsupported));
+        };
+        let args = Value::Object(request.args);
+        let result = match (&mut self.0, request.op) {
+            (None, Op::Hello) => self.hello(args),
+            (None, _) | (Some(_), Op::Hello) => Err(Code::Denied),
+            (Some(session), op) => session.route(op, args),
+        };
+        reply(id, result)
+    }
+
+    fn hello(&mut self, args: Value) -> Response {
+        let request = HelloRequest::deserialize(args).map_err(|_| Code::InvalidArgument)?;
+        let (session, welcome) = Session::open(request)?;
+        self.0 = Some(session);
+        Ok(welcome)
+    }
+}

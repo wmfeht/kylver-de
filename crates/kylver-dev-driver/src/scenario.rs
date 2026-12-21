@@ -179,7 +179,7 @@ fn valid_id(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
-fn validate_selector(selector: &Selector) -> Result<()> {
+pub(crate) fn validate_selector(selector: &Selector) -> Result<()> {
     let keyed = selector.key.as_ref().is_some_and(|k| !k.is_empty())
         && selector.role.is_none()
         && selector.name.is_none();
