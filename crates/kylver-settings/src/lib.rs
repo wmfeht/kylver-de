@@ -12,6 +12,7 @@ pub mod host;
 pub mod instance;
 pub mod pages;
 pub mod schema_form;
+pub mod search;
 pub mod state;
 pub mod view;
 pub mod watcher;

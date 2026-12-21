@@ -14,39 +14,71 @@ use crate::controls::{
     section_heading, segmented_toggles_owned, switch_row,
 };
 
+use crate::search::{SearchMeta, SearchQuery};
 use crate::state::SettingsState;
 
 mod actions;
 mod battery;
 mod idle;
 
-/// Always-available searchable keywords for Power & Lock settings present on both desktops and
-/// laptops.
-const ALWAYS_SEARCH_KEYWORDS: &str = "power lock lock screen profile balanced performance saver lid close clamshell ac power button idle pipeline dim screensaver dpms display off suspend sleep stay awake inhibitor lockscreen clock media blur";
-
-/// Battery and health keywords active only when a battery is physically present.
-const BATTERY_SEARCH_KEYWORDS: &str =
-    "battery health capacity design wear wh watts charging discharging remaining";
-
-/// Charge-limit keywords active only when a battery is present and charge limiting is supported.
-const CHARGE_LIMIT_SEARCH_KEYWORDS: &str = "charge limit threshold longevity cap";
-
 /// Searchable keywords for global settings search across the Power & Lock page.
 pub const SEARCH_KEYWORDS: &str = "power lock lock screen profile balanced performance saver battery health charge limit threshold lid close clamshell ac power button idle pipeline dim screensaver dpms display off suspend sleep stay awake inhibitor lockscreen clock media blur";
 
-/// Returns `true` if `needle` (already lowercased) matches any visible setting, power profile,
-/// battery capability, or active idle inhibitor on the Power & Lock page.
+const POWER_PROFILE_META: SearchMeta = SearchMeta::new(
+    "power-profile",
+    "Power profile",
+    "Switch system performance and energy efficiency via power-profiles-daemon.",
+    "power profile balanced performance saver efficiency",
+);
+const SHOW_CLOCK_META: SearchMeta = SearchMeta::new(
+    "power-lock-show-clock",
+    "Show clock",
+    "Display the digital clock and date on the built-in lock screen.",
+    "power lock lock screen lockscreen appearance show clock time date",
+);
+const SHOW_MEDIA_META: SearchMeta = SearchMeta::new(
+    "power-lock-show-media",
+    "Show media controls",
+    "Display MPRIS now-playing metadata and playback controls while locked.",
+    "power lock lock screen lockscreen appearance show media controls mpris player",
+);
+const BLUR_WALLPAPER_META: SearchMeta = SearchMeta::new(
+    "power-lock-blur-wallpaper",
+    "Blur wallpaper",
+    "Apply a soft blur over the desktop wallpaper behind the lock screen.",
+    "power lock lockscreen appearance blur wallpaper background",
+);
+const LOCK_BEFORE_SUSPEND_META: SearchMeta = SearchMeta::new(
+    "power-lock-before-suspend",
+    "Lock before suspend",
+    "Automatically lock and censor the session before entering system suspend.",
+    "power lock lockscreen before suspend sleep prepare security",
+);
+
+const LOCK_METAS: &[SearchMeta] = &[
+    SHOW_CLOCK_META,
+    SHOW_MEDIA_META,
+    BLUR_WALLPAPER_META,
+    LOCK_BEFORE_SUSPEND_META,
+];
+
 #[must_use]
 pub fn matches_search(state: &SettingsState, needle: &str) -> bool {
-    if needle.is_empty() || ALWAYS_SEARCH_KEYWORDS.contains(needle) {
-        return true;
-    }
-    battery::matches_search(state, needle)
-        || profile_matches(state, needle)
-        || idle::inhibitor_matches(state, needle)
+    matches_query(state, &SearchQuery::parse(needle))
 }
 
-fn profile_matches(state: &SettingsState, needle: &str) -> bool {
+#[must_use]
+pub fn matches_query(state: &SettingsState, query: &SearchQuery) -> bool {
+    query.is_empty()
+        || POWER_PROFILE_META.matches(query)
+        || profile_matches(state, query)
+        || battery::matches_query(state, query)
+        || actions::matches_query(query)
+        || idle::matches_query(state, query)
+        || LOCK_METAS.iter().any(|meta| meta.matches(query))
+}
+
+fn profile_matches(state: &SettingsState, query: &SearchQuery) -> bool {
     state
         .power_lock
         .power
@@ -54,22 +86,18 @@ fn profile_matches(state: &SettingsState, needle: &str) -> bool {
         .profiles
         .iter()
         .any(|p| {
-            p.to_ascii_lowercase().contains(needle)
-                || format_power_profile_label(p)
-                    .to_ascii_lowercase()
-                    .contains(needle)
+            let label = format_power_profile_label(p);
+            query.matches_fields(&[p.as_str(), label.as_str()])
         })
 }
 
-/// Builds visible Power & Lock page sections filtered by `state.search_query`.
 #[must_use]
 pub fn build(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
     let look = &state.look;
-    let needle = state.search_query.text.trim().to_ascii_lowercase();
-    if !matches_search(state, &needle) {
+    let query = SearchQuery::parse(&state.search_query.text);
+    if !matches_query(state, &query) {
         return Vec::new();
     }
-    let matches = |keywords: &str| needle.is_empty() || keywords.contains(&needle);
 
     let mut out = Vec::new();
     let mut section = |title: &str, heading: &'static str, key: &'static str, card: Option<El>| {
@@ -82,31 +110,31 @@ pub fn build(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
         "POWER PROFILE",
         "power-profile-heading",
         "power-profile-card",
-        power_profile_section(state, look, &needle, &matches),
+        power_profile_section(state, look, &query),
     );
     section(
         "BATTERY & HEALTH",
         "power-battery-heading",
         "power-battery-card",
-        battery::section(state, look, &needle, &matches),
+        battery::section(state, look, &query),
     );
     section(
         "POWER BUTTON & LID ACTIONS",
         "power-actions-heading",
         "power-actions-card",
-        actions::section(state, look, &matches, menu_layer),
+        actions::section(state, look, &query, menu_layer),
     );
     section(
         "IDLE PIPELINE",
         "power-idle-heading",
         "power-idle-card",
-        idle::section(state, look, &needle, &matches),
+        idle::section(state, look, &query),
     );
     section(
         "LOCK SCREEN APPEARANCE",
         "power-lock-heading",
         "power-lock-card",
-        lock_appearance_section(state, look, &matches),
+        lock_appearance_section(state, look, &query),
     );
     out
 }
@@ -226,13 +254,12 @@ fn triggers_early(first: u64, next: u64) -> bool {
 fn power_profile_section(
     state: &SettingsState,
     look: &KylverLook,
-    needle: &str,
-    matches: &impl Fn(&str) -> bool,
+    query: &SearchQuery,
 ) -> Option<El> {
     let profiles = &state.power_lock.power.power_profiles;
-    let profile_dynamic_match = !needle.is_empty() && profile_matches(state, needle);
+    let profile_dynamic_match = !query.is_empty() && profile_matches(state, query);
 
-    if !matches("power profile balanced performance saver efficiency") && !profile_dynamic_match {
+    if !POWER_PROFILE_META.matches(query) && !profile_dynamic_match {
         return None;
     }
 
@@ -251,15 +278,7 @@ fn power_profile_section(
             })
             .collect();
         let control = segmented_toggles_owned(look, "power-profile-toggle", choices);
-        option_row(
-            look,
-            RowSpec::new(
-                "power-profile",
-                "Power profile",
-                "Switch system performance and energy efficiency via power-profiles-daemon.",
-            ),
-            control,
-        )
+        option_row(look, POWER_PROFILE_META.row_spec(), control)
     } else {
         option_row(
             look,
@@ -279,58 +298,42 @@ fn power_profile_section(
 fn lock_appearance_section(
     state: &SettingsState,
     look: &KylverLook,
-    matches: &impl Fn(&str) -> bool,
+    query: &SearchQuery,
 ) -> Option<El> {
     let lock = &state.shell_config.lock;
     let mut rows = Vec::new();
 
-    if matches("power lock lock screen lockscreen appearance show clock time date") {
+    if SHOW_CLOCK_META.matches(query) {
         rows.push(Some(switch_row(
             look,
-            RowSpec::new(
-                "power-lock-show-clock",
-                "Show clock",
-                "Display the digital clock and date on the built-in lock screen.",
-            ),
+            SHOW_CLOCK_META.row_spec(),
             lock.show_clock,
             |s, on, _| s.update_shell_config(|cfg| cfg.lock.show_clock = on),
         )));
     }
 
-    if matches("power lock lock screen lockscreen appearance show media controls mpris player") {
+    if SHOW_MEDIA_META.matches(query) {
         rows.push(Some(switch_row(
             look,
-            RowSpec::new(
-                "power-lock-show-media",
-                "Show media controls",
-                "Display MPRIS now-playing metadata and playback controls while locked.",
-            ),
+            SHOW_MEDIA_META.row_spec(),
             lock.show_media_widget,
             |s, on, _| s.update_shell_config(|cfg| cfg.lock.show_media_widget = on),
         )));
     }
 
-    if matches("power lock lockscreen appearance blur wallpaper background") {
+    if BLUR_WALLPAPER_META.matches(query) {
         rows.push(Some(switch_row(
             look,
-            RowSpec::new(
-                "power-lock-blur-wallpaper",
-                "Blur wallpaper",
-                "Apply a soft blur over the desktop wallpaper behind the lock screen.",
-            ),
+            BLUR_WALLPAPER_META.row_spec(),
             lock.blur_wallpaper,
             |s, on, _| s.update_shell_config(|cfg| cfg.lock.blur_wallpaper = on),
         )));
     }
 
-    if matches("power lock lockscreen before suspend sleep prepare security") {
+    if LOCK_BEFORE_SUSPEND_META.matches(query) {
         rows.push(Some(switch_row(
             look,
-            RowSpec::new(
-                "power-lock-before-suspend",
-                "Lock before suspend",
-                "Automatically lock and censor the session before entering system suspend.",
-            ),
+            LOCK_BEFORE_SUSPEND_META.row_spec(),
             lock.lock_on_sleep,
             |s, on, _| s.set_lock_on_sleep(on),
         )));
@@ -567,12 +570,16 @@ mod tests {
     }
 
     fn assert_desktop_search(state: &mut SettingsState) {
-        // 3. Desktop without battery: battery, health, and charge-limit queries all return false
-        //    and build empty, while always-available queries match and render.
+        // 3. Desktop without battery: battery-health and charge-limit queries return false
+        //    and build empty, while "battery" still matches the visible lid-close-on-battery row.
         state.power_lock.power.battery.is_present = false;
         state.power_lock.charge_limit_supported = true;
+        assert!(matches_search(state, "battery"));
+        state.search_query.replace_text("battery".to_owned());
+        let mut menu_layer = Vec::new();
+        assert!(!build(state, &mut menu_layer).is_empty());
         for query in [
-            "battery",
+            "battery health",
             "health",
             "charge",
             "limit",

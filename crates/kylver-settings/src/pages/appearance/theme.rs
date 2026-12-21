@@ -11,63 +11,107 @@ use kylver_tokens::{
 use rune::{Align, Color, Cursor, El, ScrollSpec, Tx, col, el, row, text};
 
 use crate::controls::{
-    BadgeTone, ChoiceOption, ChoiceSpec, PickHandler, RowSpec, action_button, badge_pill,
-    body_font, card_surface, choice_menu, group_card, icon_button, option_row, panel_border,
-    row_desc_font, row_title_font, search_field, section_heading_font, segmented_toggles,
-    segmented_toggles_owned, settings_bar_look, switch_row,
+    BadgeTone, ChoiceOption, ChoiceSpec, PickHandler, action_button, badge_pill, body_font,
+    card_surface, choice_menu, group_card, icon_button, option_row, panel_border, row_desc_font,
+    row_title_font, search_field, section_heading_font, segmented_toggles, segmented_toggles_owned,
+    settings_bar_look, switch_row,
 };
 
 use crate::host::{ThemeCatalogEntry, format_theme_display_name};
 use crate::pages::tone::tone_selector;
+use crate::search::{SearchMeta, SearchQuery};
 use crate::state::{SettingsState, ThemeFilter};
 
-pub(super) const VARIANT_KEYWORDS: &str =
-    "shell theme variant default darker lighter contrast tone settings";
+const CURRENT_THEME_META: SearchMeta = SearchMeta::new(
+    "current-theme",
+    "Current theme",
+    "Base palette for the shell, window decorations, and desktop portal.",
+    "current theme active palette swatch theme.toml edit",
+);
+const THEME_VARIANT_META: SearchMeta = SearchMeta::new(
+    "shell-theme-variant",
+    "Shell theme variant",
+    "Adjust the shell and Settings for this theme. Synced apps use their own tone.",
+    "shell theme variant default darker lighter contrast tone settings",
+);
+const WALLPAPER_META: SearchMeta = SearchMeta::new(
+    "desktop-wallpaper",
+    "Desktop wallpaper",
+    "Per-theme backdrop image, multi-monitor mode, and scaling (remembered per theme in wallpapers.toml).",
+    "desktop wallpaper background image fit cover contain stretch center mode same per-monitor span output picker clear",
+);
+const DECORATION_META: SearchMeta = SearchMeta::new(
+    "decoration-pack",
+    "Window decoration pack",
+    "In-compositor Luau SSD pack drawing window titlebars, frames, and active highlights.",
+    "window decoration pack ssd chrome border titlebar luau",
+);
+const SHELL_INHERIT_META: SearchMeta = SearchMeta::new(
+    "shell-inherit-decorations",
+    "Apply decorations to shell surfaces",
+    "Inherit borders, glow, and drop shadow from the active window decoration pack on Start Menu, plugin popups, modals, HUDs, notifications, and floating bars.",
+    "window decoration pack inherit shell surfaces panels popups modals hud start menu notifications floating bar borders glow shadow",
+);
+const BAR_DECORATION_META: SearchMeta = SearchMeta::new(
+    "appearance-bar-decoration-effects",
+    "Apply decoration shadow & glow to bar",
+    "Inherit drop shadow and glow effects from the active window decoration pack on docked and floating status bars.",
+    "window decoration pack bar drop shadow glow effects top status bar docked floating inherit",
+);
+const CATALOG_META: SearchMeta = SearchMeta::new(
+    "appearance-theme-library",
+    "Theme library",
+    "Browse preset and custom themes, palettes, dark and light colors.",
+    "theme library palette colors dark light preset custom",
+);
 
-pub(super) fn catalog_matches(state: &SettingsState, needle: &str) -> bool {
-    needle.is_empty()
-        || "theme library palette colors dark light preset custom".contains(needle)
-        || state.theme_catalog.iter().any(|entry| {
-            entry.slug.to_ascii_lowercase().contains(needle)
-                || entry.name.to_ascii_lowercase().contains(needle)
-        })
+const THEME_METAS: &[SearchMeta] = &[
+    CURRENT_THEME_META,
+    THEME_VARIANT_META,
+    WALLPAPER_META,
+    DECORATION_META,
+    SHELL_INHERIT_META,
+    BAR_DECORATION_META,
+];
+
+pub(super) fn matches_query(state: &SettingsState, query: &SearchQuery) -> bool {
+    THEME_METAS.iter().any(|meta| meta.matches(query)) || catalog_matches(state, query)
+}
+
+pub(super) fn catalog_matches(state: &SettingsState, query: &SearchQuery) -> bool {
+    CATALOG_META.matches(query)
+        || state
+            .theme_catalog
+            .iter()
+            .any(|entry| query.matches_fields(&[&entry.slug, &entry.name]))
 }
 
 pub(super) fn theme_card_section(
     state: &SettingsState,
     look: &KylverLook,
-    matches: &impl Fn(&str) -> bool,
+    query: &SearchQuery,
     menu_layer: &mut Vec<El>,
 ) -> Option<El> {
     let mut rows = Vec::new();
     let tokens = &state.theme_snapshot.tokens;
 
-    if matches("current theme active palette swatch theme.toml edit") {
+    if CURRENT_THEME_META.matches(query) {
         rows.push(Some(current_theme(state, look)));
     }
-    if matches(VARIANT_KEYWORDS) {
+    if THEME_VARIANT_META.matches(query) {
         rows.push(Some(theme_variant(state, look)));
     }
-    if matches(
-        "desktop wallpaper background image fit cover contain stretch center mode same per-monitor span output picker clear",
-    ) {
+    if WALLPAPER_META.matches(query) {
         rows.push(Some(wallpaper(state, look, tokens)));
     }
-    if matches("window decoration pack ssd chrome border titlebar luau") {
+    if DECORATION_META.matches(query) {
         rows.push(Some(decoration(state, look, menu_layer)));
     }
 
-    if matches(
-        "window decoration pack inherit shell surfaces panels popups modals hud start menu notifications floating bar borders glow shadow",
-    ) {
+    if SHELL_INHERIT_META.matches(query) {
         rows.push(Some(switch_row(
             look,
-            RowSpec::new(
-                "shell-inherit-decorations",
-                "Apply decorations to shell surfaces",
-                "Inherit borders, glow, and drop shadow from the active window decoration pack on Start Menu, plugin popups, modals, HUDs, notifications, and floating bars.",
-            )
-            .indented(),
+            SHELL_INHERIT_META.row_spec().indented(),
             tokens.effects.shell_inherit_decorations,
             |s, on, _| {
                 s.patch_effects(SurfaceEffectsOverride {
@@ -78,17 +122,10 @@ pub(super) fn theme_card_section(
         )));
     }
 
-    if matches(
-        "window decoration pack bar drop shadow glow effects top status bar docked floating inherit",
-    ) {
+    if BAR_DECORATION_META.matches(query) {
         rows.push(Some(switch_row(
             look,
-            RowSpec::new(
-                "appearance-bar-decoration-effects",
-                "Apply decoration shadow & glow to bar",
-                "Inherit drop shadow and glow effects from the active window decoration pack on docked and floating status bars.",
-            )
-            .indented(),
+            BAR_DECORATION_META.row_spec().indented(),
             tokens.effects.bar_decoration_effects,
             |s, on, _| {
                 s.patch_effects(SurfaceEffectsOverride {
@@ -106,11 +143,7 @@ fn theme_variant(state: &SettingsState, look: &KylverLook) -> El {
     let slug = &state.theme_snapshot.active_preset;
     option_row(
         look,
-        RowSpec::new(
-            "shell-theme-variant",
-            "Shell theme variant",
-            "Adjust the shell and Settings for this theme. Synced apps use their own tone.",
-        ),
+        THEME_VARIANT_META.row_spec(),
         tone_selector(
             look,
             "appearance-theme-variant",
@@ -143,15 +176,7 @@ fn current_theme(state: &SettingsState, look: &KylverLook) -> El {
                 s.open_in_editor(&EditorTarget::File(theme_path.clone()));
             },
         ));
-    option_row(
-        look,
-        RowSpec::new(
-            "current-theme",
-            "Current theme",
-            "Base palette for the shell, window decorations, and desktop portal.",
-        ),
-        preview,
-    )
+    option_row(look, CURRENT_THEME_META.row_spec(), preview)
 }
 
 fn wallpaper_fit(look: &KylverLook, fit: WallpaperFit) -> El {
@@ -369,15 +394,7 @@ fn wallpaper(state: &SettingsState, look: &KylverLook, tokens: &SemanticTokens) 
     }
     controls = controls.child(fit_strip);
 
-    option_row(
-        look,
-        RowSpec::new(
-            "desktop-wallpaper",
-            "Desktop wallpaper",
-            "Per-theme backdrop image, multi-monitor mode, and scaling (remembered per theme in wallpapers.toml).",
-        ),
-        controls,
-    )
+    option_row(look, WALLPAPER_META.row_spec(), controls)
 }
 
 fn decoration(state: &SettingsState, look: &KylverLook, menu_layer: &mut Vec<El>) -> El {
@@ -432,15 +449,7 @@ fn decoration(state: &SettingsState, look: &KylverLook, menu_layer: &mut Vec<El>
             },
         ));
 
-    option_row(
-        look,
-        RowSpec::new(
-            "decoration-pack",
-            "Window decoration pack",
-            "In-compositor Luau SSD pack drawing window titlebars, frames, and active highlights.",
-        ),
-        control,
-    )
+    option_row(look, DECORATION_META.row_spec(), control)
 }
 
 pub(super) fn theme_library_section(state: &SettingsState, look: &KylverLook) -> El {

@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: MIT
 
-use super::{access_point_matches, format_band_label, keyed_group_card};
+use super::{access_point_matches, device_matches, format_band_label, keyed_group_card};
 use crate::controls::{
     BadgeTone, RowSpec, action_button, badge_pill, compact_font, control_border, icon_button,
     option_row, row_desc_font, row_title_font, signal_badge, small_medium_font, switch_row,
 };
 use crate::host::SavedNetworkProfile;
+use crate::search::{SearchMeta, SearchQuery};
 use crate::state::SettingsState;
 use kylver_kit::{IconName, KylverLook};
 use kylver_services::NetworkKind;
@@ -13,40 +14,80 @@ use kylver_services::{NetworkSnapshot, WifiAccessPoint};
 use rune::{El, Key, KeyEvent, TextEdit, Tx, col, row, text, text_input};
 use std::collections::HashMap;
 
+const WIFI_META: SearchMeta = SearchMeta::new(
+    "network-wifi-radio",
+    "Wi-Fi",
+    "Turn the wireless radio on or off. Available networks scan.",
+    "wifi wi-fi wireless radio scan ssid passphrase password signal band frequency",
+);
+
+fn matches_wifi_device(state: &SettingsState, query: &SearchQuery) -> bool {
+    state
+        .network
+        .snapshot
+        .devices
+        .iter()
+        .any(|d| d.kind == NetworkKind::Wifi && device_matches(d, query))
+}
+
+pub(super) fn matches_query(state: &SettingsState, query: &SearchQuery) -> bool {
+    WIFI_META.matches(query)
+        || matches_wifi_device(state, query)
+        || state
+            .network
+            .snapshot
+            .access_points
+            .iter()
+            .any(|ap| access_point_matches(ap, query))
+}
+
 pub(super) fn wifi_section(
     state: &SettingsState,
     look: &KylverLook,
-    needle: &str,
-    matches: &impl Fn(&str) -> bool,
+    query: &SearchQuery,
 ) -> Option<El> {
-    let net = &state.network;
-    let snap = &net.snapshot;
-
+    let snap = &state.network.snapshot;
     let sorted_aps = sort_and_dedup_access_points(&snap.access_points, snap.active_ssid.as_deref());
-    let static_wifi_match = matches("wifi wi-fi wireless radio scan ssid passphrase signal band");
-    let matching_aps: Vec<&WifiAccessPoint> = sorted_aps
-        .iter()
-        .filter(|ap| static_wifi_match || access_point_matches(ap, needle))
-        .collect();
+    let static_wifi_match = WIFI_META.matches(query) || matches_wifi_device(state, query);
+    let matching_aps = filtered_access_points(&sorted_aps, static_wifi_match, query);
 
     if !static_wifi_match && matching_aps.is_empty() {
         return None;
     }
 
-    let mut rows: Vec<(String, El)> = Vec::new();
-
+    let mut rows = Vec::new();
     if static_wifi_match {
         rows.push(("radio".to_owned(), radio_row(look, snap)));
         rows.push(("scan".to_owned(), scan_row(look, snap, &sorted_aps)));
     }
-    if !snap.wireless_enabled || matching_aps.is_empty() {
-        rows.push(empty_wifi_row(look, snap.wireless_enabled));
-    } else {
-        for ap in matching_aps {
-            append_access_point(state, ap, &mut rows);
-        }
-    }
+    append_wifi_rows(state, &matching_aps, &mut rows);
     keyed_group_card(look, "network-card-wifi", rows)
+}
+
+fn filtered_access_points<'a>(
+    sorted_aps: &'a [WifiAccessPoint],
+    static_wifi_match: bool,
+    query: &SearchQuery,
+) -> Vec<&'a WifiAccessPoint> {
+    sorted_aps
+        .iter()
+        .filter(|ap| static_wifi_match || access_point_matches(ap, query))
+        .collect()
+}
+
+fn append_wifi_rows(
+    state: &SettingsState,
+    matching_aps: &[&WifiAccessPoint],
+    rows: &mut Vec<(String, El)>,
+) {
+    let wireless_enabled = state.network.snapshot.wireless_enabled;
+    if !wireless_enabled || matching_aps.is_empty() {
+        rows.push(empty_wifi_row(&state.look, wireless_enabled));
+        return;
+    }
+    for ap in matching_aps {
+        append_access_point(state, ap, rows);
+    }
 }
 
 fn radio_row(look: &KylverLook, snap: &NetworkSnapshot) -> El {

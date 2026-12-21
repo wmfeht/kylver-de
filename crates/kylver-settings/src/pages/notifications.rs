@@ -22,16 +22,136 @@ use crate::controls::{
     choice_menu, group_card, keyed_number_stepper, option_row, row_desc_font, section_heading,
     segmented_toggles, small_medium_font, switch_control, switch_row,
 };
+use crate::search::{SearchMeta, SearchQuery};
 use crate::state::SettingsState;
 
 /// Searchable keywords for global settings search across the Notifications page.
 pub const SEARCH_KEYWORDS: &str = "notifications toasts dbus org.freedesktop.notifications test anchor corner top-right top-center top-left bottom-right bottom-center bottom-left stack layout decks per-app flat max visible card width timeout normal low urgency hover pause fullscreen quiet critical dnd do not disturb sound chime audio history persist limit muted apps reset";
 
-/// Returns `true` if `needle` (already lowercased) matches any setting, muted app, or D-Bus
-/// owner on this page.
+const SERVICE_STATUS_META: SearchMeta = SearchMeta::new(
+    "notifications-service-status",
+    "Notification Service (org.freedesktop.Notifications)",
+    "Live D-Bus ownership, active/standby daemon status, and Do Not Disturb.",
+    "notifications toasts dbus org.freedesktop.notifications ownership service daemon active standby dnd do not disturb status",
+);
+const SEND_TEST_META: SearchMeta = SearchMeta::new(
+    "notifications-send-test",
+    "Test notification toast",
+    "Emit a sample Kylver notification toast to preview position, width, and theme.",
+    "send test notification preview toast card",
+);
+const ANCHOR_META: SearchMeta = SearchMeta::new(
+    "notifications-anchor",
+    "Toast anchor",
+    "Screen corner or edge where notification toasts appear.",
+    "anchor corner position top-right top-center top-left bottom-right bottom-center bottom-left",
+);
+const STACK_LAYOUT_META: SearchMeta = SearchMeta::new(
+    "notifications-stack-layout",
+    "Stack layout",
+    "Grouping mode for active notification toasts: collapsible per-app decks or flat chronological list.",
+    "stack layout grouping per-app collapsible decks flat chronological",
+);
+const MAX_VISIBLE_META: SearchMeta = SearchMeta::new(
+    "notifications-max-visible",
+    "Max visible toasts",
+    "Maximum toast cards displayed simultaneously.",
+    "max visible toasts stack limit count",
+);
+const CARD_WIDTH_META: SearchMeta = SearchMeta::new(
+    "notifications-card-width",
+    "Card width",
+    "Notification toast card width in logical pixels.",
+    "card width pixels size toast",
+);
+const NORMAL_TIMEOUT_META: SearchMeta = SearchMeta::new(
+    "notifications-normal-timeout",
+    "Normal urgency timeout",
+    "Default auto-dismiss duration for standard notifications (1\u{2013}30 s).",
+    "normal urgency default timeout expiry duration seconds",
+);
+const LOW_TIMEOUT_META: SearchMeta = SearchMeta::new(
+    "notifications-low-timeout",
+    "Low urgency timeout",
+    "Expiry duration in seconds for low-urgency notifications.",
+    "low urgency timeout expiry duration seconds",
+);
+const PAUSE_HOVER_META: SearchMeta = SearchMeta::new(
+    "notifications-pause-on-hover",
+    "Pause timers on hover",
+    "Freeze expiry countdowns while the pointer hovers over any toast card.",
+    "pause timers on hover countdown freeze",
+);
+const QUIET_FULLSCREEN_META: SearchMeta = SearchMeta::new(
+    "notifications-quiet-on-fullscreen",
+    "Silence during fullscreen",
+    "Suppress non-critical toast popups while the focused monitor has a fullscreen window.",
+    "silence during fullscreen quiet games video",
+);
+const CRITICAL_DND_META: SearchMeta = SearchMeta::new(
+    "notifications-critical-bypasses-dnd",
+    "Critical alerts bypass DND",
+    "Allow critical-urgency notifications to surface even while Do Not Disturb is active.",
+    "critical alerts bypass dnd do not disturb urgent",
+);
+const SOUND_ENABLED_META: SearchMeta = SearchMeta::new(
+    "notifications-sound-enabled",
+    "Notification chime sound",
+    "Play a subtle system alert chime when audible notifications arrive.",
+    "notification chime sound alert audio playback",
+);
+const PERSIST_HISTORY_META: SearchMeta = SearchMeta::new(
+    "notifications-persist-history",
+    "Persist notification history",
+    "Save non-transient Notification Center history to disk across shell restarts.",
+    "persist notification history save disk center",
+);
+const HISTORY_LIMIT_META: SearchMeta = SearchMeta::new(
+    "notifications-history-limit",
+    "History limit",
+    "Maximum retained records stored in Notification Center history (20\u{2013}500).",
+    "notification history limit count capacity",
+);
+const MUTED_APPS_META: SearchMeta = SearchMeta::new(
+    "notifications-muted-apps",
+    "Muted apps",
+    "Silence or block notifications per app and unmute muted apps.",
+    "muted apps silence block per-app unmute",
+);
+const RESET_META: SearchMeta = SearchMeta::new(
+    "notifications-reset-defaults",
+    "Reset Notifications defaults",
+    "Restore notification settings to factory defaults.",
+    "reset notifications defaults factory restore",
+);
+
+const STATIC_METAS: &[SearchMeta] = &[
+    SERVICE_STATUS_META,
+    SEND_TEST_META,
+    ANCHOR_META,
+    STACK_LAYOUT_META,
+    MAX_VISIBLE_META,
+    CARD_WIDTH_META,
+    NORMAL_TIMEOUT_META,
+    LOW_TIMEOUT_META,
+    PAUSE_HOVER_META,
+    QUIET_FULLSCREEN_META,
+    CRITICAL_DND_META,
+    SOUND_ENABLED_META,
+    PERSIST_HISTORY_META,
+    HISTORY_LIMIT_META,
+    MUTED_APPS_META,
+    RESET_META,
+];
+
 #[must_use]
 pub fn matches_search(state: &SettingsState, needle: &str) -> bool {
-    if needle.is_empty() || SEARCH_KEYWORDS.contains(needle) {
+    matches_query(state, &SearchQuery::parse(needle))
+}
+
+#[must_use]
+pub fn matches_query(state: &SettingsState, query: &SearchQuery) -> bool {
+    if query.is_empty() || STATIC_METAS.iter().any(|meta| meta.matches(query)) {
         return true;
     }
     state
@@ -39,13 +159,13 @@ pub fn matches_search(state: &SettingsState, needle: &str) -> bool {
         .notifications
         .muted_apps
         .iter()
-        .any(|app| app.to_ascii_lowercase().contains(needle))
+        .any(|app| query.matches_text(app))
         || state
             .diagnostics
             .notifications_status
             .owner_name
             .as_deref()
-            .is_some_and(|owner| owner.to_ascii_lowercase().contains(needle))
+            .is_some_and(|owner| query.matches_text(owner))
 }
 
 const fn anchor_label(anchor: NotificationAnchor) -> &'static str {
@@ -59,17 +179,15 @@ const fn anchor_label(anchor: NotificationAnchor) -> &'static str {
     }
 }
 
-/// Builds all visible Notifications page sections filtered by `state.search_query`.
 #[must_use]
 pub fn build(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
     let look = &state.look;
-    let needle = state.search_query.text.trim().to_ascii_lowercase();
-    let matches = |keywords: &str| needle.is_empty() || keywords.contains(&needle);
+    let query = SearchQuery::parse(&state.search_query.text);
 
     let mut out = Vec::new();
     let mut first = true;
 
-    if let Some(card) = service_section(state, look, &needle, &matches) {
+    if let Some(card) = service_section(state, look, &query) {
         out.push(section_heading(
             look,
             "NOTIFICATION SERVICE (org.freedesktop.Notifications)",
@@ -79,30 +197,30 @@ pub fn build(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
         out.push(card);
     }
 
-    if let Some(card) = layout_section(state, look, &matches, menu_layer) {
+    if let Some(card) = layout_section(state, look, &query, menu_layer) {
         out.push(section_heading(look, "POSITION & LAYOUT", first));
         first = false;
         out.push(card);
     }
 
-    if let Some(card) = timeouts_section(state, look, &matches) {
+    if let Some(card) = timeouts_section(state, look, &query) {
         out.push(section_heading(look, "AUTO-EXPIRY TIMEOUTS", first));
         first = false;
         out.push(card);
     }
 
-    if let Some(card) = behavior_section(state, look, &matches) {
+    if let Some(card) = behavior_section(state, look, &query) {
         out.push(section_heading(look, "BEHAVIOR & PERSISTENCE", first));
         first = false;
         out.push(card);
     }
 
-    if let Some(card) = muted_apps_section(state, look, &needle, &matches) {
+    if let Some(card) = muted_apps_section(state, look, &query) {
         out.push(section_heading(look, "MUTED APPS", first));
         out.push(card);
     }
 
-    if matches("reset notifications defaults factory restore") {
+    if RESET_META.matches(&query) {
         out.push(
             row()
                 .w_full()
@@ -123,35 +241,24 @@ pub fn build(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
     out
 }
 
-fn service_section(
-    state: &SettingsState,
-    look: &KylverLook,
-    needle: &str,
-    matches: &impl Fn(&str) -> bool,
-) -> Option<El> {
+fn service_section(state: &SettingsState, look: &KylverLook, query: &SearchQuery) -> Option<El> {
     let mut rows = Vec::new();
     let status = &state.diagnostics.notifications_status;
 
-    let owner_matches = !needle.is_empty()
+    let owner_matches = !query.is_empty()
         && status
             .owner_name
             .as_deref()
-            .is_some_and(|o| o.to_ascii_lowercase().contains(needle));
+            .is_some_and(|o| query.matches_text(o));
 
-    if matches("dbus ownership service daemon active standby dnd do not disturb status")
-        || owner_matches
-    {
+    if SERVICE_STATUS_META.matches(query) || owner_matches {
         rows.push(Some(service_status_row(state, look)));
     }
 
-    if matches("send test notification preview toast card") {
+    if SEND_TEST_META.matches(query) {
         rows.push(Some(option_row(
             look,
-            RowSpec::new(
-                "notifications-send-test",
-                "Test notification toast",
-                "Emit a sample Kylver notification toast to preview position, width, and theme.",
-            ),
+            SEND_TEST_META.row_spec(),
             action_button(
                 look,
                 "notifications-send-test-btn".to_owned(),
@@ -220,23 +327,21 @@ fn service_status_row(state: &SettingsState, look: &KylverLook) -> El {
 fn layout_section(
     state: &SettingsState,
     look: &KylverLook,
-    matches: &impl Fn(&str) -> bool,
+    query: &SearchQuery,
     menu_layer: &mut Vec<El>,
 ) -> Option<El> {
     let mut rows = Vec::new();
 
-    if matches(
-        "anchor corner position top-right top-center top-left bottom-right bottom-center bottom-left",
-    ) {
+    if ANCHOR_META.matches(query) {
         rows.push(Some(anchor_row(state, look, menu_layer)));
     }
-    if matches("stack layout grouping per-app collapsible decks flat chronological") {
+    if STACK_LAYOUT_META.matches(query) {
         rows.push(Some(stack_layout_row(state, look)));
     }
-    if matches("max visible toasts stack limit count") {
+    if MAX_VISIBLE_META.matches(query) {
         rows.push(Some(max_visible_row(state, look)));
     }
-    if matches("card width pixels size toast") {
+    if CARD_WIDTH_META.matches(query) {
         rows.push(Some(card_width_row(state, look)));
     }
     group_card(look, rows)
@@ -378,17 +483,13 @@ fn card_width_row(state: &SettingsState, look: &KylverLook) -> El {
     )
 }
 
-fn timeouts_section(
-    state: &SettingsState,
-    look: &KylverLook,
-    matches: &impl Fn(&str) -> bool,
-) -> Option<El> {
+fn timeouts_section(state: &SettingsState, look: &KylverLook, query: &SearchQuery) -> Option<El> {
     let cfg = &state.shell_config.notifications;
     let min_secs = f64::from(MIN_NOTIFICATION_TIMEOUT_MS / 1000);
     let max_secs = f64::from(MAX_NOTIFICATION_TIMEOUT_MS / 1000);
     let mut rows = Vec::new();
 
-    if matches("normal urgency default timeout expiry duration seconds") {
+    if NORMAL_TIMEOUT_META.matches(query) {
         let secs = f64::from(cfg.default_timeout_ms) / 1000.0;
         let ctrl = keyed_number_stepper(
             look,
@@ -416,7 +517,7 @@ fn timeouts_section(
         )));
     }
 
-    if matches("low urgency timeout expiry duration seconds") {
+    if LOW_TIMEOUT_META.matches(query) {
         let secs = f64::from(cfg.low_timeout_ms) / 1000.0;
         let ctrl = keyed_number_stepper(
             look,
@@ -447,89 +548,61 @@ fn timeouts_section(
     group_card(look, rows)
 }
 
-fn behavior_section(
-    state: &SettingsState,
-    look: &KylverLook,
-    matches: &impl Fn(&str) -> bool,
-) -> Option<El> {
+fn behavior_section(state: &SettingsState, look: &KylverLook, query: &SearchQuery) -> Option<El> {
     let cfg = &state.shell_config.notifications;
     let mut rows = Vec::new();
 
-    if matches("pause timers on hover countdown freeze") {
+    if PAUSE_HOVER_META.matches(query) {
         rows.push(Some(behavior_switch(
             look,
-            RowSpec::new(
-                "notifications-pause-on-hover",
-                "Pause timers on hover",
-                "Freeze expiry countdowns while the pointer hovers over any toast card.",
-            ),
+            PAUSE_HOVER_META.row_spec(),
             cfg.pause_on_hover,
             |next, on| next.pause_on_hover = on,
         )));
     }
 
-    if matches("silence during fullscreen quiet games video") {
+    if QUIET_FULLSCREEN_META.matches(query) {
         rows.push(Some(behavior_switch(
             look,
-            RowSpec::new(
-                "notifications-quiet-on-fullscreen",
-                "Silence during fullscreen",
-                "Suppress non-critical toast popups while the focused monitor has a fullscreen window.",
-            ),
+            QUIET_FULLSCREEN_META.row_spec(),
             cfg.quiet_on_fullscreen,
             |next, on| next.quiet_on_fullscreen = on,
         )));
     }
 
-    if matches("critical alerts bypass dnd do not disturb urgent") {
+    if CRITICAL_DND_META.matches(query) {
         rows.push(Some(behavior_switch(
             look,
-            RowSpec::new(
-                "notifications-critical-bypasses-dnd",
-                "Critical alerts bypass DND",
-                "Allow critical-urgency notifications to surface even while Do Not Disturb is active.",
-            ),
+            CRITICAL_DND_META.row_spec(),
             cfg.critical_bypasses_dnd,
             |next, on| next.critical_bypasses_dnd = on,
         )));
     }
 
-    if matches("notification chime sound alert audio playback") {
+    if SOUND_ENABLED_META.matches(query) {
         rows.push(Some(behavior_switch(
             look,
-            RowSpec::new(
-                "notifications-sound-enabled",
-                "Notification chime sound",
-                "Play a subtle system alert chime when audible notifications arrive.",
-            ),
+            SOUND_ENABLED_META.row_spec(),
             cfg.sound_enabled,
             |next, on| next.sound_enabled = on,
         )));
     }
-    rows.extend(history_rows(state, look, matches));
+    rows.extend(history_rows(state, look, query));
     group_card(look, rows)
 }
 
-fn history_rows(
-    state: &SettingsState,
-    look: &KylverLook,
-    matches: &impl Fn(&str) -> bool,
-) -> Vec<Option<El>> {
+fn history_rows(state: &SettingsState, look: &KylverLook, query: &SearchQuery) -> Vec<Option<El>> {
     let cfg = &state.shell_config.notifications;
     let mut rows = Vec::new();
-    if matches("persist notification history save disk center") {
+    if PERSIST_HISTORY_META.matches(query) {
         rows.push(Some(behavior_switch(
             look,
-            RowSpec::new(
-                "notifications-persist-history",
-                "Persist notification history",
-                "Save non-transient Notification Center history to disk across shell restarts.",
-            ),
+            PERSIST_HISTORY_META.row_spec(),
             cfg.persist_history,
             |next, on| next.persist_history = on,
         )));
     }
-    if matches("notification history limit count capacity") {
+    if HISTORY_LIMIT_META.matches(query) {
         rows.push(Some(history_limit_row(state, look)));
     }
     rows
@@ -585,14 +658,9 @@ fn history_limit_row(state: &SettingsState, look: &KylverLook) -> El {
     )
 }
 
-fn muted_apps_section(
-    state: &SettingsState,
-    look: &KylverLook,
-    needle: &str,
-    matches: &impl Fn(&str) -> bool,
-) -> Option<El> {
+fn muted_apps_section(state: &SettingsState, look: &KylverLook, query: &SearchQuery) -> Option<El> {
     let cfg = &state.shell_config.notifications;
-    let static_match = matches("muted apps silence block per-app unmute");
+    let static_match = MUTED_APPS_META.matches(query);
     let mut seen_lower = HashSet::new();
     let deduped_apps: Vec<String> = cfg
         .muted_apps
@@ -604,7 +672,7 @@ fn muted_apps_section(
         .collect();
     let matching_apps: Vec<&String> = deduped_apps
         .iter()
-        .filter(|app| static_match || app.to_ascii_lowercase().contains(needle))
+        .filter(|app| static_match || query.matches_text(app))
         .collect();
 
     if !static_match && matching_apps.is_empty() {

@@ -310,3 +310,139 @@ fn cross_page_search_matches_and_renders_all_seven_new_pages() {
         );
     }
 }
+
+fn issue_351_cases(active_layout_name: &str) -> Vec<(&str, SettingsPage, SettingsPage, &str)> {
+    vec![
+        (
+            "Test Sound",
+            SettingsPage::Audio,
+            SettingsPage::Appearance,
+            "audio-test-sound-btn",
+        ),
+        (
+            "Saved Networks",
+            SettingsPage::Network,
+            SettingsPage::Appearance,
+            "network-card-saved",
+        ),
+        (
+            "Add Startup App",
+            SettingsPage::Startup,
+            SettingsPage::Appearance,
+            "startup-toolbar",
+        ),
+        (
+            "Desktop wallpaper",
+            SettingsPage::Appearance,
+            SettingsPage::Audio,
+            "settings-row-title-desktop-wallpaper",
+        ),
+        (
+            "tiling",
+            SettingsPage::Extensions,
+            SettingsPage::Appearance,
+            "settings-row-title-extensions-window-layouts",
+        ),
+        (
+            "Window layout",
+            SettingsPage::Extensions,
+            SettingsPage::Appearance,
+            "settings-row-title-extensions-window-layouts",
+        ),
+        (
+            "layout window",
+            SettingsPage::Extensions,
+            SettingsPage::Audio,
+            "settings-row-title-extensions-window-layouts",
+        ),
+        (
+            active_layout_name,
+            SettingsPage::Extensions,
+            SettingsPage::Appearance,
+            "settings-row-title-extensions-window-layouts",
+        ),
+        (
+            "layouts",
+            SettingsPage::Extensions,
+            SettingsPage::Appearance,
+            "settings-row-title-extensions-window-layouts",
+        ),
+    ]
+}
+
+fn build_page_elements(probe: &SettingsState, page: SettingsPage) -> Vec<rune::El> {
+    let mut menu_layer = Vec::new();
+    match page {
+        SettingsPage::Appearance => pages::appearance::build(probe, &mut menu_layer),
+        SettingsPage::AppSync => pages::app_sync::build(probe, &mut menu_layer),
+        SettingsPage::Bar => pages::bar::build(probe, &mut menu_layer),
+        SettingsPage::Launcher => pages::launcher::build(probe, &mut menu_layer),
+        SettingsPage::Notifications => pages::notifications::build(probe, &mut menu_layer),
+        SettingsPage::Keybinds => pages::keybinds::build(probe),
+        SettingsPage::Extensions => pages::extensions::build(probe, &mut menu_layer),
+        SettingsPage::Displays => pages::displays::build(probe, &mut menu_layer),
+        SettingsPage::Input => pages::input::build(probe, &mut menu_layer),
+        SettingsPage::Audio => pages::audio::build(probe, &mut menu_layer),
+        SettingsPage::Network => pages::network::build(probe, &mut menu_layer),
+        SettingsPage::Bluetooth => pages::bluetooth::build(probe, &mut menu_layer),
+        SettingsPage::PowerLock => pages::power_lock::build(probe, &mut menu_layer),
+        SettingsPage::Startup => pages::startup::build(probe, &mut menu_layer),
+        SettingsPage::System => pages::system::build(probe),
+        SettingsPage::About => pages::about::build(probe),
+    }
+}
+
+fn assert_sidebar_matches_render_for_all_pages(query: &str) {
+    let (_probe_host, mut probe) = page_state(SettingsPage::Appearance);
+    for page in SettingsPage::ALL {
+        probe.navigate_to(page);
+        probe.search_query.replace_text(query);
+        let sidebar = probe.page_matches_search(page);
+        let rendered = build_page_elements(&probe, page);
+        assert_eq!(
+            sidebar,
+            !rendered.is_empty(),
+            "query `{query}` mismatch on {page:?}: sidebar={sidebar} rendered_empty={}",
+            rendered.is_empty()
+        );
+    }
+}
+
+#[test]
+fn issue_351_exact_labels_and_tiling_layout_match_in_page_and_sidebar() {
+    let (_host, mut rt) = open_page(SettingsPage::Appearance);
+
+    let active_layout_name = rt.inspect_state(|s| {
+        let id = s.diagnostics.active_layout.as_str();
+        id.strip_prefix("kylver.").unwrap_or(id).to_owned()
+    });
+    for (query, target_page, other_page, expected_key) in issue_351_cases(&active_layout_name) {
+        let _ = rt.update_state(|state, _| {
+            state.navigate_to(other_page);
+            state.search_query.replace_text(query);
+            true
+        });
+        let (matched_from_other, matching_pages) =
+            rt.inspect_state(|s| (s.page_matches_search(target_page), s.matching_pages()));
+        assert!(
+            matched_from_other && matching_pages.contains(&target_page),
+            "query `{query}` from {other_page:?} must highlight {target_page:?} in sidebar, got {matching_pages:?}"
+        );
+        let _ = step_expect_frame(&mut rt, &format!("sidebar `{query}` from {other_page:?}"));
+
+        let _ = rt.update_state(|state, _| {
+            state.navigate_to(target_page);
+            true
+        });
+        let _ = step_expect_frame(&mut rt, &format!("target `{query}` on {target_page:?}"));
+        assert!(
+            rt.runtime().find("settings-empty-search").is_none(),
+            "query `{query}` on {target_page:?} must not render empty search state"
+        );
+        assert!(
+            rt.runtime().find(expected_key).is_some(),
+            "query `{query}` on {target_page:?} must render `{expected_key}`"
+        );
+        assert_sidebar_matches_render_for_all_pages(query);
+    }
+}

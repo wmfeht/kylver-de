@@ -13,6 +13,7 @@ use crate::controls::{
     action_button, card_surface, mono_font, panel_border, readable_accent_ink, row_desc_font,
     row_title_font, section_heading,
 };
+use crate::search::{SearchMeta, SearchQuery};
 use crate::state::SettingsState;
 
 mod active;
@@ -26,82 +27,52 @@ use wifi::wifi_section;
 /// Searchable keywords for global settings search across the Network page.
 pub const SEARCH_KEYWORDS: &str = "network ethernet wired wifi wi-fi wireless ssid passphrase password signal saved profiles autoconnect auto-connect forget vpn wireguard openvpn dns ipv4 ip gateway mac scan throughput rx tx band frequency connectivity captive portal offline";
 
-/// Returns `true` if `needle` (already lowercased) matches any setting, interface, Wi-Fi SSID,
-/// saved profile, VPN connection, or link detail on this page.
+const UNAVAILABLE_META: SearchMeta = SearchMeta::new(
+    "network-unavailable-card",
+    "NetworkManager service is unavailable",
+    "Unable to reach org.freedesktop.NetworkManager on the system bus. Start NetworkManager and retry.",
+    "network ethernet wired wifi wi-fi wireless vpn offline retry",
+);
+
 #[must_use]
 pub fn matches_search(state: &SettingsState, needle: &str) -> bool {
-    if needle.is_empty() || SEARCH_KEYWORDS.contains(needle) {
+    matches_query(state, &SearchQuery::parse(needle))
+}
+
+#[must_use]
+pub fn matches_query(state: &SettingsState, query: &SearchQuery) -> bool {
+    if query.is_empty() {
         return true;
     }
-    let net = &state.network;
-    let snap = &net.snapshot;
-    snap.access_points
-        .iter()
-        .any(|ap| access_point_matches(ap, needle))
-        || snap.devices.iter().any(|dev| device_matches(dev, needle))
-        || matches_profiles(state, needle)
-        || matches_addresses(state, needle)
-}
-
-fn matches_profiles(state: &SettingsState, needle: &str) -> bool {
-    let net = &state.network;
-    let snap = &net.snapshot;
-    let contains = |s: &str| s.to_ascii_lowercase().contains(needle);
-    snap.vpns
-        .iter()
-        .any(|v| contains(&v.name) || contains(&v.vpn_type))
-        || net
-            .saved_profiles
-            .iter()
-            .any(|p| contains(&p.name) || contains(&p.kind))
-}
-
-fn access_point_matches(ap: &WifiAccessPoint, needle: &str) -> bool {
-    let contains = |s: &str| s.to_ascii_lowercase().contains(needle);
-    contains(&ap.ssid)
-        || contains(&ap.band)
-        || format_band_label(ap.frequency_mhz, &ap.band).is_some_and(contains)
-}
-
-fn device_matches(dev: &NetworkDeviceInfo, needle: &str) -> bool {
-    let contains = |s: &str| s.to_ascii_lowercase().contains(needle);
-    let opt_contains = |opt: &Option<String>| opt.as_deref().is_some_and(contains);
-    contains(&dev.iface) || opt_contains(&dev.ipv4_address) || opt_contains(&dev.gateway)
-}
-
-fn matches_addresses(state: &SettingsState, needle: &str) -> bool {
-    let net = &state.network;
-    let snap = &net.snapshot;
-    if net
-        .dns_servers
-        .iter()
-        .any(|dns| dns.to_ascii_lowercase().contains(needle))
-    {
-        return true;
+    if !state.network.snapshot.available {
+        return UNAVAILABLE_META.matches(query);
     }
-    [
-        &snap.active_iface,
-        &snap.active_ssid,
-        &snap.active_vpn,
-        &snap.ipv4_address,
-        &snap.gateway,
-        &net.mac_address,
-    ]
-    .into_iter()
-    .flatten()
-    .any(|s| s.to_ascii_lowercase().contains(needle))
+    active::matches_query(state, query)
+        || wifi::matches_query(state, query)
+        || profiles::saved_matches_query(state, query)
+        || profiles::vpn_matches_query(state, query)
 }
 
-/// Builds all visible Network & VPN page sections filtered by `state.search_query`.
+fn access_point_matches(ap: &WifiAccessPoint, query: &SearchQuery) -> bool {
+    let band_label = format_band_label(ap.frequency_mhz, &ap.band).unwrap_or("");
+    query.matches_fields(&[&ap.ssid, &ap.band, band_label])
+}
+
+fn device_matches(dev: &NetworkDeviceInfo, query: &SearchQuery) -> bool {
+    query.matches_fields(&[
+        &dev.iface,
+        dev.ipv4_address.as_deref().unwrap_or(""),
+        dev.gateway.as_deref().unwrap_or(""),
+    ])
+}
+
 #[must_use]
 pub fn build(state: &SettingsState, _menu_layer: &mut Vec<El>) -> Vec<El> {
     let look = &state.look;
-    let needle = state.search_query.text.trim().to_ascii_lowercase();
-    if !matches_search(state, &needle) {
+    let query = SearchQuery::parse(&state.search_query.text);
+    if !matches_query(state, &query) {
         return Vec::new();
     }
-
-    let matches = |keywords: &str| needle.is_empty() || keywords.contains(&needle);
 
     if !state.network.snapshot.available {
         return unavailable_view(look);
@@ -110,7 +81,7 @@ pub fn build(state: &SettingsState, _menu_layer: &mut Vec<El>) -> Vec<El> {
     let mut out = Vec::new();
     let mut first = true;
 
-    if let Some(card) = active_connection_section(state, look, &needle, &matches) {
+    if let Some(card) = active_connection_section(state, look, &query) {
         out.push(
             section_heading(look, "ACTIVE CONNECTION & LINK DETAILS", first)
                 .key("network-heading-active"),
@@ -119,19 +90,19 @@ pub fn build(state: &SettingsState, _menu_layer: &mut Vec<El>) -> Vec<El> {
         out.push(card);
     }
 
-    if let Some(card) = wifi_section(state, look, &needle, &matches) {
+    if let Some(card) = wifi_section(state, look, &query) {
         out.push(section_heading(look, "WI-FI", first).key("network-heading-wifi"));
         first = false;
         out.push(card);
     }
 
-    if let Some(card) = saved_networks_section(state, look, &needle, &matches) {
+    if let Some(card) = saved_networks_section(state, look, &query) {
         out.push(section_heading(look, "SAVED NETWORKS", first).key("network-heading-saved"));
         first = false;
         out.push(card);
     }
 
-    if let Some(card) = vpn_section(state, look, &needle, &matches) {
+    if let Some(card) = vpn_section(state, look, &query) {
         out.push(section_heading(look, "VPN CONNECTIONS", first).key("network-heading-vpn"));
         out.push(card);
     }

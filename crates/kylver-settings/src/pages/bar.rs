@@ -11,6 +11,7 @@ use crate::controls::{
     RowSpec, action_button, danger_action_button, group_card, option_row, row_desc_font,
     section_heading,
 };
+use crate::search::{SearchMeta, SearchQuery};
 use crate::state::SettingsState;
 
 mod options;
@@ -251,52 +252,70 @@ fn rect_is_valid(rect: [f32; 4]) -> bool {
 
 /// Returns `true` if `zone` should be displayed in the 5-zone builder for lowercased search
 /// query `needle`.
-#[must_use]
+const ZONE_META: SearchMeta = SearchMeta::new(
+    "bar-zone",
+    "Bar Layout (5 Zones)",
+    "Drag widgets by their grip handle to reorder within a zone or drop into any zone.",
+    "bar layout zone zones widget widgets add remove reorder move drag drop rearrange reset",
+);
+const RESET_BAR_META: SearchMeta = SearchMeta::new(
+    "bar-reset-all",
+    "Reset all bar settings",
+    "Restore bar position, floating, margin, background, and appearance defaults.",
+    "bar reset all defaults restore position floating margin background appearance confirm cancel",
+);
+
 pub(crate) fn zone_visible_for_search(zone: BarZone, entries: &[String], needle: &str) -> bool {
-    let generic_match = needle.is_empty()
-        || "bar layout zone zones widget widgets add remove reorder move drag drop rearrange reset"
-            .contains(needle);
-    generic_match
-        || zone.label().to_ascii_lowercase().contains(needle)
-        || entries
-            .iter()
-            .any(|id| id.to_ascii_lowercase().contains(needle))
+    zone_visible_for_query(zone, entries, &SearchQuery::parse(needle))
+}
+
+pub(crate) fn zone_visible_for_query(
+    zone: BarZone,
+    entries: &[String],
+    query: &SearchQuery,
+) -> bool {
+    ZONE_META.matches(query)
+        || query.matches_text(zone.label())
+        || entries.iter().any(|id| query.matches_text(id))
 }
 
 /// Searchable keywords for global settings search across the Bar page.
 pub const SEARCH_KEYWORDS: &str = "bar position edge top bottom left right background opaque glassy transparent height scale floating margin border decoration shadow glow inherit show status bar monitors monitor display displays single primary specific output target screen multi-monitor workspaces workspace count slots number clock window title fullscreen passthrough display cutouts notch layout zones left center begin end right widgets add remove reorder move drag drop rearrange reset defaults restore confirm cancel";
 
-/// Returns `true` if `needle` (already lowercased) matches any bar setting, connected/target
-/// monitor connector, or placed widget ID.
 #[must_use]
 pub fn matches_search(state: &SettingsState, needle: &str) -> bool {
-    if needle.is_empty() || SEARCH_KEYWORDS.contains(needle) {
+    matches_query(state, &SearchQuery::parse(needle))
+}
+
+#[must_use]
+pub fn matches_query(state: &SettingsState, query: &SearchQuery) -> bool {
+    if query.is_empty() {
         return true;
     }
-    if output_matches(state, needle) {
+    if options::matches_query(state, query) {
+        return true;
+    }
+    if RESET_BAR_META.matches(query) {
         return true;
     }
     let layout = state.effective_bar_layout();
-    BarZone::ALL.into_iter().any(|zone| {
-        layout
-            .zone(zone)
-            .iter()
-            .any(|id| id.to_ascii_lowercase().contains(needle))
-    })
+    BarZone::ALL
+        .into_iter()
+        .any(|zone| zone_visible_for_query(zone, layout.zone(zone), query))
 }
 
-fn output_matches(state: &SettingsState, needle: &str) -> bool {
+fn output_matches(state: &SettingsState, query: &SearchQuery) -> bool {
     state
         .displays
         .outputs
         .iter()
-        .any(|o| o.name.to_ascii_lowercase().contains(needle))
+        .any(|o| query.matches_text(&o.name))
         || state
             .shell_config
             .bar
             .display_output
             .as_deref()
-            .is_some_and(|name| name.to_ascii_lowercase().contains(needle))
+            .is_some_and(|name| query.matches_text(name))
 }
 
 /// Applies `[bar] bar_height_scale` (`0.50..=2.00×`) to `shell.toml`.
@@ -305,34 +324,32 @@ pub fn apply_bar_height_scale(state: &mut SettingsState, scale: f64, _tx: &mut T
     state.update_shell_config(|cfg| cfg.bar.bar_height_scale = clamped);
 }
 
-/// Builds all visible Bar page sections filtered by `state.search_query`.
 #[must_use]
 pub fn build(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
     let look = &state.look;
-    let needle = state.search_query.text.trim().to_ascii_lowercase();
-    let matches = |keywords: &str| needle.is_empty() || keywords.contains(&needle);
+    let query = SearchQuery::parse(&state.search_query.text);
 
     let mut out = Vec::new();
     let mut first = true;
 
-    if let Some(card) = options::placement_section(state, look, &matches) {
+    if let Some(card) = options::placement_section(state, look, &query) {
         out.push(section_heading(look, "PLACEMENT & CHROME", first));
         first = false;
         out.push(card);
     }
 
-    if let Some(card) = options::behavior_section(state, &matches, &needle, menu_layer) {
+    if let Some(card) = options::behavior_section(state, &query, menu_layer) {
         out.push(section_heading(look, "BEHAVIOR & DISPLAYS", first));
         first = false;
         out.push(card);
     }
 
-    let layout_cards = zones::zone_builder_sections(state, look, &needle, menu_layer);
+    let layout_cards = zones::zone_builder_sections(state, look, &query, menu_layer);
     if !layout_cards.is_empty() {
         push_layout_section(look, layout_cards, &mut first, &mut out);
     }
 
-    push_reset_section(state, &matches, first, &mut out);
+    push_reset_section(state, &query, first, &mut out);
 
     if let Some(active) = state.bar_widget_drag.active.as_ref()
         && active.dragging
@@ -364,15 +381,8 @@ fn push_layout_section(
     out.extend(layout_cards);
 }
 
-fn push_reset_section(
-    state: &SettingsState,
-    matches: &impl Fn(&str) -> bool,
-    first: bool,
-    out: &mut Vec<El>,
-) {
-    if !matches(
-        "bar reset all defaults restore position floating margin background appearance confirm cancel",
-    ) {
+fn push_reset_section(state: &SettingsState, query: &SearchQuery, first: bool, out: &mut Vec<El>) {
+    if !RESET_BAR_META.matches(query) {
         return;
     }
     let look = &state.look;

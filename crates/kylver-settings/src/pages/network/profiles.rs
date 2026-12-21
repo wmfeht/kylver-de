@@ -6,6 +6,7 @@ use crate::controls::{
     row_desc_font, row_title_font, small_medium_font, switch_control,
 };
 use crate::host::SavedNetworkProfile;
+use crate::search::{SearchMeta, SearchQuery};
 use crate::state::SettingsState;
 use kylver_kit::{IconName, KylverLook};
 use kylver_services::NetworkDeviceInfo;
@@ -15,15 +16,45 @@ use kylver_services::network::{
 };
 use rune::{El, col, row, text};
 
+const SAVED_META: SearchMeta = SearchMeta::new(
+    "network-saved-empty",
+    "Saved Networks",
+    "No saved network profiles. Joined Wi-Fi and Ethernet profiles stored by NetworkManager appear here.",
+    "saved networks profiles autoconnect auto-connect forget wifi ethernet",
+);
+const VPN_META: SearchMeta = SearchMeta::new(
+    "network-vpn-empty",
+    "VPN Connections",
+    "Import a WireGuard or OpenVPN profile in NetworkManager to connect from Settings.",
+    "vpn connections wireguard openvpn tunnel shield security",
+);
+
+pub(super) fn saved_matches_query(state: &SettingsState, query: &SearchQuery) -> bool {
+    SAVED_META.matches(query)
+        || state
+            .network
+            .saved_profiles
+            .iter()
+            .any(|p| profile_matches(&p.name, &p.kind, query, || format_profile_kind(&p.kind)))
+}
+
+pub(super) fn vpn_matches_query(state: &SettingsState, query: &SearchQuery) -> bool {
+    VPN_META.matches(query)
+        || state.network.snapshot.vpns.iter().any(|vpn| {
+            profile_matches(&vpn.name, &vpn.vpn_type, query, || {
+                format_vpn_protocol(&vpn.vpn_type)
+            })
+        })
+}
+
 fn profile_matches<S: AsRef<str>>(
     name: &str,
     kind: &str,
-    needle: &str,
+    query: &SearchQuery,
     label: impl FnOnce() -> S,
 ) -> bool {
-    name.to_ascii_lowercase().contains(needle)
-        || kind.to_ascii_lowercase().contains(needle)
-        || label().as_ref().to_ascii_lowercase().contains(needle)
+    let kind_label = label();
+    query.matches_fields(&[name, kind, kind_label.as_ref()])
 }
 
 fn profile_rows<T>(
@@ -52,18 +83,16 @@ fn profile_rows<T>(
 pub(super) fn saved_networks_section(
     state: &SettingsState,
     look: &KylverLook,
-    needle: &str,
-    matches: &impl Fn(&str) -> bool,
+    query: &SearchQuery,
 ) -> Option<El> {
     let profiles = &state.network.saved_profiles;
 
-    let static_match =
-        matches("saved networks profiles autoconnect auto-connect forget wifi ethernet");
+    let static_match = SAVED_META.matches(query);
     let rows = profile_rows(
         profiles,
         |p| {
             static_match
-                || profile_matches(&p.name, &p.kind, needle, || format_profile_kind(&p.kind))
+                || profile_matches(&p.name, &p.kind, query, || format_profile_kind(&p.kind))
         },
         || static_match.then(|| empty_saved_profiles(look)),
         |idx, profile| {
@@ -238,18 +267,17 @@ fn saved_controls(
 pub(super) fn vpn_section(
     state: &SettingsState,
     look: &KylverLook,
-    needle: &str,
-    matches: &impl Fn(&str) -> bool,
+    query: &SearchQuery,
 ) -> Option<El> {
     let snap = &state.network.snapshot;
     let vpns = &snap.vpns;
 
-    let static_match = matches("vpn connections wireguard openvpn tunnel shield security");
+    let static_match = VPN_META.matches(query);
     let rows = profile_rows(
         vpns,
         |vpn| {
             static_match
-                || profile_matches(&vpn.name, &vpn.vpn_type, needle, || {
+                || profile_matches(&vpn.name, &vpn.vpn_type, query, || {
                     format_vpn_protocol(&vpn.vpn_type)
                 })
         },

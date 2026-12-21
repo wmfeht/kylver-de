@@ -5,7 +5,8 @@ use crate::controls::{
     OwnedSegmentChoice, PickHandler, RowSpec, action_button, group_card, mono_font, option_row,
     row_desc_font, row_title_font, segmented_toggles_owned,
 };
-use crate::schema_form::{SchemaFormTarget, build_schema_rows, field_matches_needle};
+use crate::schema_form::{SchemaFormTarget, build_schema_rows, field_matches_query};
+use crate::search::SearchQuery;
 use crate::state::SettingsState;
 use kylver_kit::{IconName, KylverLook};
 use kylver_luau::SettingFieldSchema;
@@ -17,7 +18,7 @@ use std::rc::Rc;
 pub(super) fn card(
     state: &SettingsState,
     target: &SyncPluginDescriptor,
-    needle: &str,
+    query: &SearchQuery,
     menu_layer: &mut Vec<El>,
 ) -> Option<El> {
     let look = &state.look;
@@ -41,7 +42,7 @@ pub(super) fn card(
     rows.push(Some(mode_row(look, target)));
     rows.push(Some(tone_row(look, target)));
     rows.push(Some(target_actions(look, target, has_conflict)));
-    rows.extend(schema_rows(state, target, needle, menu_layer));
+    rows.extend(schema_rows(state, target, query, menu_layer));
     group_card(look, rows)
 }
 
@@ -380,7 +381,7 @@ fn target_actions(look: &KylverLook, target: &SyncPluginDescriptor, has_conflict
 fn schema_rows(
     state: &SettingsState,
     target: &SyncPluginDescriptor,
-    needle: &str,
+    query: &SearchQuery,
     menu_layer: &mut Vec<El>,
 ) -> Vec<Option<El>> {
     let look = &state.look;
@@ -404,15 +405,13 @@ fn schema_rows(
             ),
         ))]
     } else {
-        let target_matches_all = needle.is_empty()
-            || target.name.to_ascii_lowercase().contains(needle)
-            || target.id.to_ascii_lowercase().contains(needle)
-            || target.description.to_ascii_lowercase().contains(needle)
-            || category_matches(target.category, needle);
+        let target_matches_all = query.is_empty()
+            || query.matches_fields(&[&target.name, &target.id, &target.description])
+            || category_matches(target.category, query);
         let visible_fields: Vec<&SettingFieldSchema> = target
             .settings_schema
             .iter()
-            .filter(|field| target_matches_all || field_matches_needle(field, needle))
+            .filter(|field| target_matches_all || field_matches_query(field, query))
             .collect();
 
         let schema_target = SchemaFormTarget::SyncTarget(target.id.clone());

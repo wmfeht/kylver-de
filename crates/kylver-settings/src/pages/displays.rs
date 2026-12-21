@@ -21,6 +21,7 @@ use crate::controls::{
     snap_monitor_position, switch_row,
 };
 use crate::host::NightLightSettings;
+use crate::search::{SearchMeta, SearchQuery};
 use crate::state::{DisplayRevertPending, SettingsState};
 
 mod arrangement;
@@ -45,6 +46,73 @@ pub use selected::{
 /// Searchable keywords for global settings search across the Displays & Color page.
 pub const SEARCH_KEYWORDS: &str = "displays display monitors monitor arrangement position align snap left right top center resolution refresh rate hz high refresh 120hz 144hz 240hz vrr variable refresh rate adaptive sync freesync gsync scale scaling rotation transform orientation mirror duplicate tearing screen tearing async page flip vsync low latency gaming brightness backlight ddc internal external night light color temperature kelvin warm amber schedule sunset sunrise custom manual ctm hdr high dynamic range pq st2084 bt2020 10-bit sdr white nits gamma 2.2 2.4 eotf tone mapping bt2390 inverse tone map autohdr peak luminance calibration per-window screenshot streaming recording discord";
 
+const ARRANGEMENT_META: SearchMeta = SearchMeta::new(
+    "displays-arrangement",
+    "Arrangement",
+    "Multi-monitor arrangement canvas, quick align, snap, and position X/Y coordinates.",
+    "displays display monitors monitor arrangement canvas drag snap layout quick align left right top center vertically position x y horizontal vertical coordinates keyboard",
+);
+const SELECTED_DISPLAY_META: SearchMeta = SearchMeta::new(
+    "displays-selected",
+    "Selected Display",
+    "Enable, disable, resolution, refresh rate, VRR, scale, rotation, mirror, tearing, and HDR.",
+    "displays display monitor selected internal external connector description enable disable power active resolution refresh rate hz mode high refresh 120hz 144hz 240hz vrr variable refresh rate adaptive sync freesync gsync scale scaling hidpi dpi fractional percent rotation transform orientation portrait landscape degrees mirror duplicate clone output tearing screen tearing async page flip vsync low latency gaming fullscreen always hdr high dynamic range pq st2084 bt2020 10-bit 12-bit edid nits",
+);
+const BRIGHTNESS_META: SearchMeta = SearchMeta::new(
+    "displays-brightness",
+    "Brightness",
+    "Internal backlight and external DDC/CI display luminance.",
+    "displays display monitor brightness backlight ddc luminance internal external",
+);
+const NIGHT_LIGHT_META: SearchMeta = SearchMeta::new(
+    "displays-night-light",
+    "Night Light & Color Temperature",
+    "Color temperature in Kelvin, warm amber CTM filter, and sunset/sunrise or custom schedule.",
+    "night light color temperature warm amber ctm filter eye strain hdr linear schedule manual sunset sunrise solar custom auto start end hour time kelvin daylight",
+);
+const HDR_CALIBRATION_META: SearchMeta = SearchMeta::new(
+    "displays-hdr-calibration",
+    "HDR Output & Calibration",
+    "Peak luminance, MaxCLL/MaxFALL, black floor, dimmer, peak cap, and desktop white.",
+    "hdr calibration peak luminance maxcll maxfall min black floor edid dimmer brightness scale peak cap desktop white link metadata manual auto bpc 10-bit 12-bit unverified override",
+);
+const HDR_SDR_MAPPING_META: SearchMeta = SearchMeta::new(
+    "displays-hdr-sdr-mapping",
+    "Default SDR to HDR Mapping",
+    "SDR white nits, gamma, EOTF, contrast, saturation, gamut, inverse tone map, and AutoHDR preset.",
+    "hdr sdr white nits gamma 2.2 2.4 srgb eotf contrast black level saturation gamut rec709 p3 vivid inverse tone map rollout autohdr preset",
+);
+const HDR_CONTENT_META: SearchMeta = SearchMeta::new(
+    "displays-hdr-content",
+    "Default HDR Content Output",
+    "Tone mapping, passthrough, BT.2390, spline, hard clip, exposure, and saturation.",
+    "hdr content tone mapping passthrough bt2390 spline hard clip exposure ev midtone gamma black floor saturation",
+);
+const HDR_CAPTURE_META: SearchMeta = SearchMeta::new(
+    "displays-hdr-capture",
+    "HDR Capture & Streaming",
+    "Screenshot, streaming, recording, Discord, and screencast SDR/HDR tonemapping.",
+    "hdr capture screenshot streaming recording discord screencast both sdr only hdr only hdr10 auto tonemap white reverse",
+);
+const HDR_WINDOWS_META: SearchMeta = SearchMeta::new(
+    "displays-hdr-windows",
+    "Per-Window HDR Profiles",
+    "Per-window HDR profiles, rules, and overrides for apps and titles.",
+    "hdr per-window profiles rules overrides session app title editor mod+h",
+);
+
+const DISPLAY_METAS: &[SearchMeta] = &[
+    ARRANGEMENT_META,
+    SELECTED_DISPLAY_META,
+    BRIGHTNESS_META,
+    NIGHT_LIGHT_META,
+    HDR_CALIBRATION_META,
+    HDR_SDR_MAPPING_META,
+    HDR_CONTENT_META,
+    HDR_CAPTURE_META,
+    HDR_WINDOWS_META,
+];
+
 const SLIDER_PREVIEW_WIDTH: f32 = 176.0;
 
 /// Returns `true` if `output` is enabled and renders an independent desktop surface (not mirroring
@@ -60,105 +128,151 @@ pub fn is_independent_output(output: &OutputSummary) -> bool {
             .is_empty()
 }
 
-/// Returns `true` if `needle` (already lowercased) matches any setting or connected display on
-/// this page.
 #[must_use]
 pub fn matches_search(state: &SettingsState, needle: &str) -> bool {
-    if needle.is_empty() || SEARCH_KEYWORDS.contains(needle) {
-        return true;
-    }
-    matches_output(state, needle)
+    matches_query(state, &SearchQuery::parse(needle))
 }
 
-fn matches_output(state: &SettingsState, needle: &str) -> bool {
-    outputs_match_needle(&state.displays.outputs, needle)
-        || outputs_match_needle(&state.display_draft_outputs, needle)
+#[must_use]
+pub fn matches_query(state: &SettingsState, query: &SearchQuery) -> bool {
+    query.is_empty()
+        || DISPLAY_METAS.iter().any(|meta| meta.matches(query))
+        || matches_output(state, query)
 }
 
-fn outputs_match_needle(outputs: &[OutputSummary], needle: &str) -> bool {
-    outputs.iter().any(|out| {
-        out.name.to_ascii_lowercase().contains(needle)
-            || out.make.to_ascii_lowercase().contains(needle)
-            || out.model.to_ascii_lowercase().contains(needle)
-            || out.description.to_ascii_lowercase().contains(needle)
-    })
+fn matches_output(state: &SettingsState, query: &SearchQuery) -> bool {
+    outputs_match_query(&state.displays.outputs, query)
+        || outputs_match_query(&state.display_draft_outputs, query)
 }
 
-/// Builds all visible Displays & Color page sections filtered by `state.search_query`.
+fn outputs_match_query(outputs: &[OutputSummary], query: &SearchQuery) -> bool {
+    outputs
+        .iter()
+        .any(|out| query.matches_fields(&[&out.name, &out.make, &out.model, &out.description]))
+}
+
 #[must_use]
 pub fn build(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
-    let needle = state.search_query.text.trim().to_ascii_lowercase();
+    let query = SearchQuery::parse(&state.search_query.text);
     let mut out = Vec::new();
 
-    if !matches_search(state, &needle) {
+    if !matches_query(state, &query) {
         return out;
     }
 
-    append_sections(state, menu_layer, &needle, &mut out);
+    append_sections(state, menu_layer, &query, &mut out);
     out
+}
+
+struct SectionContext<'a> {
+    state: &'a SettingsState,
+    selected: Option<&'a OutputSummary>,
+    query: &'a SearchQuery,
+    output_hit: bool,
+}
+
+impl<'a> SectionContext<'a> {
+    fn matcher(&self, meta: SearchMeta, include_output: bool) -> impl Fn(&str) -> bool + 'a {
+        let forced = (include_output && self.output_hit) || meta.matches(self.query);
+        let query = self.query;
+        move |kw: &str| forced || query.matches_text(kw)
+    }
 }
 
 fn append_sections(
     state: &SettingsState,
     menu_layer: &mut Vec<El>,
-    needle: &str,
+    query: &SearchQuery,
     out: &mut Vec<El>,
 ) {
-    let look = &state.look;
-    let output_hit = !needle.is_empty() && matches_output(state, needle);
-    let matches = |keywords: &str| needle.is_empty() || keywords.contains(needle);
-    let matches_display = |keywords: &str| matches(keywords) || output_hit;
-
-    let selected = state
-        .selected_display_draft()
-        .or_else(|| state.display_draft_outputs.first());
-
+    let ctx = SectionContext {
+        state,
+        selected: state
+            .selected_display_draft()
+            .or_else(|| state.display_draft_outputs.first()),
+        query,
+        output_hit: !query.is_empty() && matches_output(state, query),
+    };
     let mut sections = DisplaySections {
         out,
-        look,
+        look: &state.look,
         first: true,
     };
+    append_core_sections(&ctx, menu_layer, &mut sections);
+    append_hdr_sections(&ctx, menu_layer, &mut sections);
+}
+
+fn append_core_sections(
+    ctx: &SectionContext<'_>,
+    menu_layer: &mut Vec<El>,
+    sections: &mut DisplaySections<'_>,
+) {
+    let look = &ctx.state.look;
+    let arr_match = ctx.matcher(ARRANGEMENT_META, true);
     sections.append(
         "ARRANGEMENT",
-        arrangement_section(state, look, selected, &matches_display),
+        arrangement_section(ctx.state, look, ctx.selected, &arr_match),
     );
-    if let Some(sel) = selected
-        && let Some(card) = selected_display_section(state, sel, &matches_display, menu_layer)
-    {
-        sections.append(&format!("SELECTED DISPLAY ({})", sel.name), Some(card));
-    } else if state.display_draft_has_changes() {
-        sections.draft_actions();
-    }
+    append_selected_section(ctx, menu_layer, sections);
+    let bri_match = ctx.matcher(BRIGHTNESS_META, true);
     sections.append(
         "BRIGHTNESS",
-        brightness_section(state, look, selected, &matches_display),
+        brightness_section(ctx.state, look, ctx.selected, &bri_match),
     );
+    let nl_match = ctx.matcher(NIGHT_LIGHT_META, false);
     sections.append(
         "NIGHT LIGHT & COLOR TEMPERATURE",
-        night_light_section(state, look, &matches),
+        night_light_section(ctx.state, look, &nl_match),
     );
-    if let Some(sel) = selected {
+}
+
+fn append_selected_section(
+    ctx: &SectionContext<'_>,
+    menu_layer: &mut Vec<El>,
+    sections: &mut DisplaySections<'_>,
+) {
+    let sel_match = ctx.matcher(SELECTED_DISPLAY_META, true);
+    if let Some(sel) = ctx.selected
+        && let Some(card) = selected_display_section(ctx.state, sel, &sel_match, menu_layer)
+    {
+        sections.append(&format!("SELECTED DISPLAY ({})", sel.name), Some(card));
+    } else if ctx.state.display_draft_has_changes() {
+        sections.draft_actions();
+    }
+}
+
+fn append_hdr_sections(
+    ctx: &SectionContext<'_>,
+    menu_layer: &mut Vec<El>,
+    sections: &mut DisplaySections<'_>,
+) {
+    if let Some(sel) = ctx.selected {
+        let cal_match = ctx.matcher(HDR_CALIBRATION_META, true);
         sections.append_keyed(
             "displays-hdr-section",
             "HDR OUTPUT & CALIBRATION",
-            hdr::calibration_section(state, sel, &matches_display, menu_layer),
+            hdr::calibration_section(ctx.state, sel, &cal_match, menu_layer),
         );
+        let sdr_match = ctx.matcher(HDR_SDR_MAPPING_META, true);
         sections.append(
             "DEFAULT SDR \u{2192} HDR MAPPING",
-            hdr::sdr_mapping_section(state, sel, &matches_display),
+            hdr::sdr_mapping_section(ctx.state, sel, &sdr_match),
         );
+        let content_match = ctx.matcher(HDR_CONTENT_META, true);
         sections.append(
             "DEFAULT HDR CONTENT OUTPUT",
-            hdr::hdr_content_section(state, sel, &matches_display),
+            hdr::hdr_content_section(ctx.state, sel, &content_match),
         );
     }
+    let cap_match = ctx.matcher(HDR_CAPTURE_META, false);
     sections.append(
         "HDR CAPTURE & STREAMING",
-        hdr::capture_section(state, &matches),
+        hdr::capture_section(ctx.state, &cap_match),
     );
+    let win_match = ctx.matcher(HDR_WINDOWS_META, false);
     sections.append(
         "PER-WINDOW HDR PROFILES",
-        hdr_windows::windows_section(state, &matches, menu_layer),
+        hdr_windows::windows_section(ctx.state, &win_match, menu_layer),
     );
 }
 

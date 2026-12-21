@@ -10,24 +10,73 @@ use crate::controls::{
     small_medium_font, switch_row,
 };
 
+use crate::search::{SearchMeta, SearchQuery};
 use crate::state::SettingsState;
 
 use super::{format_idle_stage_duration, idle_pipeline_ordering_warnings};
 
 const VISIBLE_INHIBITOR_LIMIT: usize = 4;
 
-fn matches_inhibitor(inh: &AppInhibitor, needle: &str) -> bool {
-    !needle.is_empty()
-        && (inh.app.to_ascii_lowercase().contains(needle)
-            || inh.reason.to_ascii_lowercase().contains(needle))
+const STAY_AWAKE_META: SearchMeta = SearchMeta::new(
+    "power-stay-awake",
+    "Stay awake",
+    "Inhibit automatic screen dimming, display power-off, locking, and suspend.",
+    "power idle stay awake inhibit inhibitor caffeine sleep",
+);
+const PIPELINE_META: SearchMeta = SearchMeta::new(
+    "power-idle-pipeline",
+    "Idle pipeline",
+    "Dim screen, screensaver, DPMS display off, lock, and suspend timeout progression.",
+    "power idle pipeline dim screensaver dpms display off lock suspend sleep timeout",
+);
+const DIM_META: SearchMeta = SearchMeta::new(
+    "power-idle-dim-secs",
+    "Dim screen",
+    "Dim display brightness after idle timeout seconds.",
+    "power idle pipeline dim screen screensaver timeout seconds",
+);
+const DPMS_META: SearchMeta = SearchMeta::new(
+    "power-idle-dpms-secs",
+    "Display power off (DPMS)",
+    "Turn displays off via DPMS after idle timeout seconds.",
+    "power idle pipeline dpms display power off blank timeout seconds",
+);
+const LOCK_META: SearchMeta = SearchMeta::new(
+    "power-idle-lock-secs",
+    "Lock screen",
+    "Lock the session automatically after idle timeout seconds.",
+    "power idle pipeline lock screen timeout seconds",
+);
+const SUSPEND_META: SearchMeta = SearchMeta::new(
+    "power-idle-suspend-secs",
+    "Auto-suspend",
+    "Suspend the system automatically after idle timeout seconds.",
+    "power idle pipeline auto suspend sleep timeout seconds",
+);
+
+const IDLE_METAS: &[SearchMeta] = &[
+    STAY_AWAKE_META,
+    PIPELINE_META,
+    DIM_META,
+    DPMS_META,
+    LOCK_META,
+    SUSPEND_META,
+];
+
+pub(super) fn matches_query(state: &SettingsState, query: &SearchQuery) -> bool {
+    IDLE_METAS.iter().any(|meta| meta.matches(query)) || inhibitor_matches(state, query)
 }
 
-pub(super) fn inhibitor_matches(state: &SettingsState, needle: &str) -> bool {
+fn matches_inhibitor(inh: &AppInhibitor, query: &SearchQuery) -> bool {
+    !query.is_empty() && query.matches_fields(&[&inh.app, &inh.reason])
+}
+
+pub(super) fn inhibitor_matches(state: &SettingsState, query: &SearchQuery) -> bool {
     state
         .power_lock
         .active_inhibitors
         .iter()
-        .any(|inh| matches_inhibitor(inh, needle))
+        .any(|inh| matches_inhibitor(inh, query))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -46,13 +95,13 @@ struct InhibitorWindow<'a> {
 
 fn inhibitor_window<'a>(
     inhibitors: &'a [AppInhibitor],
-    needle: &str,
+    query: &SearchQuery,
     expanded: bool,
 ) -> InhibitorWindow<'a> {
     let mut matched = Vec::new();
     let mut rest = Vec::new();
     for (idx, inhibitor) in inhibitors.iter().enumerate() {
-        let is_match = matches_inhibitor(inhibitor, needle);
+        let is_match = matches_inhibitor(inhibitor, query);
         let entry = InhibitorEntry {
             idx,
             inhibitor,
@@ -81,48 +130,39 @@ fn inhibitor_window<'a>(
     }
 }
 
-pub(super) fn section(
-    state: &SettingsState,
-    look: &KylverLook,
-    needle: &str,
-    matches: &impl Fn(&str) -> bool,
-) -> Option<El> {
+pub(super) fn section(state: &SettingsState, look: &KylverLook, query: &SearchQuery) -> Option<El> {
     let idle = &state.shell_config.idle;
     let mut rows = Vec::new();
 
-    let inhibitor_match = !needle.is_empty() && inhibitor_matches(state, needle);
-    if matches("power idle stay awake inhibit inhibitor caffeine sleep") || inhibitor_match {
-        stay_awake_rows(state, look, needle, &mut rows);
+    let inhibitor_match = !query.is_empty() && inhibitor_matches(state, query);
+    if STAY_AWAKE_META.matches(query) || inhibitor_match {
+        stay_awake_rows(state, look, query, &mut rows);
     }
 
-    if matches("power idle pipeline dim screensaver dpms display off lock suspend sleep timeout") {
+    if PIPELINE_META.matches(query) {
         rows.push(Some(idle_progression_row(look, idle)));
     }
 
-    timeout_rows(state, matches, &mut rows);
+    timeout_rows(state, query, &mut rows);
     group_card(look, rows)
 }
 
 fn stay_awake_rows(
     state: &SettingsState,
     look: &KylverLook,
-    needle: &str,
+    query: &SearchQuery,
     rows: &mut Vec<Option<El>>,
 ) {
     let pl = &state.power_lock;
     rows.push(Some(switch_row(
         look,
-        RowSpec::new(
-            "power-stay-awake",
-            "Stay awake",
-            "Inhibit automatic screen dimming, display power-off, locking, and suspend.",
-        ),
+        STAY_AWAKE_META.row_spec(),
         pl.stay_awake,
         |s, on, _| s.power_set_stay_awake(on),
     )));
 
     if !pl.active_inhibitors.is_empty() {
-        rows.push(Some(inhibitors(state, look, needle)));
+        rows.push(Some(inhibitors(state, look, query)));
     }
 }
 
@@ -163,10 +203,10 @@ fn inhibitor_badge(look: &KylverLook, entry: InhibitorEntry<'_>) -> El {
         )
 }
 
-fn inhibitors(state: &SettingsState, look: &KylverLook, needle: &str) -> El {
+fn inhibitors(state: &SettingsState, look: &KylverLook, query: &SearchQuery) -> El {
     let pl = &state.power_lock;
     let expanded = state.power_inhibitors_expanded;
-    let window = inhibitor_window(&pl.active_inhibitors, needle, expanded);
+    let window = inhibitor_window(&pl.active_inhibitors, query, expanded);
     let count_label = if window.total == 1 {
         "1 active inhibitor".to_owned()
     } else {
@@ -275,13 +315,9 @@ impl Timeout {
     }
 }
 
-fn timeout_rows(
-    state: &SettingsState,
-    matches: &impl Fn(&str) -> bool,
-    rows: &mut Vec<Option<El>>,
-) {
+fn timeout_rows(state: &SettingsState, query: &SearchQuery, rows: &mut Vec<Option<El>>) {
     let idle = &state.shell_config.idle;
-    if matches("power idle pipeline dim screen screensaver timeout seconds") {
+    if DIM_META.matches(query) {
         rows.push(Some(
             Timeout {
                 key: "power-idle-dim-secs",
@@ -294,7 +330,7 @@ fn timeout_rows(
             .row(state),
         ));
     }
-    if matches("power idle pipeline dpms display power off blank timeout seconds") {
+    if DPMS_META.matches(query) {
         rows.push(Some(
             Timeout {
                 key: "power-idle-dpms-secs",
@@ -307,7 +343,7 @@ fn timeout_rows(
             .row(state),
         ));
     }
-    if matches("power idle pipeline lock screen timeout seconds") {
+    if LOCK_META.matches(query) {
         rows.push(Some(
             Timeout {
                 key: "power-idle-lock-secs",
@@ -320,7 +356,7 @@ fn timeout_rows(
             .row(state),
         ));
     }
-    if matches("power idle pipeline auto suspend sleep timeout seconds") {
+    if SUSPEND_META.matches(query) {
         suspend_rows(state, rows);
     }
 }
@@ -542,7 +578,7 @@ mod tests {
     fn inhibitor_window_prioritizes_matches_and_expands_full_list() {
         let five = sample_inhibitors(5);
 
-        let collapsed = inhibitor_window(&five, "", false);
+        let collapsed = inhibitor_window(&five, &SearchQuery::parse(""), false);
         assert_eq!(collapsed.total, 5);
         assert_eq!(collapsed.omitted, 1);
         assert_eq!(collapsed.entries.len(), 4);
@@ -553,7 +589,7 @@ mod tests {
         assert!(collapsed.entries.iter().all(|e| !e.matched));
         assert_eq!(collapsed.entries[0].inhibitor.app, "Firefox");
 
-        let by_name = inhibitor_window(&five, "obs", false);
+        let by_name = inhibitor_window(&five, &SearchQuery::parse("obs"), false);
         assert_eq!(by_name.total, 5);
         assert_eq!(by_name.omitted, 1);
         assert_eq!(by_name.entries.len(), 4);
@@ -561,12 +597,12 @@ mod tests {
         assert_eq!(by_name.entries[0].inhibitor.app, "OBS Studio");
         assert!(by_name.entries[0].matched);
 
-        let by_reason = inhibitor_window(&five, "recording capture", false);
+        let by_reason = inhibitor_window(&five, &SearchQuery::parse("recording capture"), false);
         assert_eq!(by_reason.entries[0].idx, 4);
         assert_eq!(by_reason.entries[0].inhibitor.reason, "Recording capture");
         assert!(by_reason.entries[0].matched);
 
-        let expanded = inhibitor_window(&five, "", true);
+        let expanded = inhibitor_window(&five, &SearchQuery::parse(""), true);
         assert_eq!(expanded.total, 5);
         assert_eq!(expanded.omitted, 0);
         assert_eq!(expanded.entries.len(), 5);
@@ -574,13 +610,13 @@ mod tests {
         assert_eq!(toggle_label(&expanded, true).as_deref(), Some("Show fewer"));
 
         let six = sample_inhibitors(6);
-        let all_six_match = inhibitor_window(&six, "i", false);
+        let all_six_match = inhibitor_window(&six, &SearchQuery::parse("i"), false);
         assert_eq!(all_six_match.entries.len(), 6);
         assert_eq!(all_six_match.omitted, 0);
         assert_eq!(toggle_label(&all_six_match, false), None);
 
         let four = sample_inhibitors(4);
-        let small = inhibitor_window(&four, "", true);
+        let small = inhibitor_window(&four, &SearchQuery::parse(""), true);
         assert_eq!(small.entries.len(), 4);
         assert_eq!(small.omitted, 0);
         assert_eq!(toggle_label(&small, true), None);

@@ -10,62 +10,76 @@ use crate::controls::{
     small_medium_font, switch_row,
 };
 
+use crate::search::{SearchMeta, SearchQuery};
 use crate::state::SettingsState;
 
-use super::{
-    BATTERY_SEARCH_KEYWORDS, CHARGE_LIMIT_SEARCH_KEYWORDS, format_battery_state, format_duration_hm,
-};
+use super::{format_battery_state, format_duration_hm};
 
-pub(super) fn matches_search(state: &SettingsState, needle: &str) -> bool {
-    let pl = &state.power_lock;
-    if !pl.power.battery.is_present {
+const BATTERY_STATUS_META: SearchMeta = SearchMeta::new(
+    "power-battery-status",
+    "Battery status",
+    "Charging or discharging percentage, watts, and time remaining.",
+    "power battery status charging discharging percentage watts time remaining",
+);
+const BATTERY_HEALTH_META: SearchMeta = SearchMeta::new(
+    "power-battery-health",
+    "Battery health",
+    "Battery capacity, design capacity, wear, and energy in Wh.",
+    "power battery health capacity design wear wh",
+);
+const CHARGE_LIMIT_META: SearchMeta = SearchMeta::new(
+    "power-charge-limit",
+    "Charge limit",
+    "Limit maximum battery charge threshold for longevity.",
+    "power battery charge limit threshold longevity cap percent",
+);
+
+pub(super) fn matches_query(state: &SettingsState, query: &SearchQuery) -> bool {
+    if !state.power_lock.power.battery.is_present {
         return false;
     }
-    BATTERY_SEARCH_KEYWORDS.contains(needle)
-        || (pl.charge_limit_supported && limit_matches(state, needle))
+    if BATTERY_STATUS_META.matches(query) || BATTERY_HEALTH_META.matches(query) {
+        return true;
+    }
+    charge_limit_matches(state, query)
 }
 
-fn limit_matches(state: &SettingsState, needle: &str) -> bool {
-    CHARGE_LIMIT_SEARCH_KEYWORDS.contains(needle) || device_matches(state, needle)
+fn charge_limit_matches(state: &SettingsState, query: &SearchQuery) -> bool {
+    if !state.power_lock.charge_limit_supported {
+        return false;
+    }
+    CHARGE_LIMIT_META.matches(query) || device_matches(state, query)
 }
 
-fn device_matches(state: &SettingsState, needle: &str) -> bool {
+fn device_matches(state: &SettingsState, query: &SearchQuery) -> bool {
     state
         .power_lock
         .power
         .charge_limit
         .device
         .as_deref()
-        .is_some_and(|dev| dev.to_ascii_lowercase().contains(needle))
+        .is_some_and(|dev| query.matches_text(dev))
 }
 
-pub(super) fn section(
-    state: &SettingsState,
-    look: &KylverLook,
-    needle: &str,
-    matches: &impl Fn(&str) -> bool,
-) -> Option<El> {
-    let pl = &state.power_lock;
-    if !pl.power.battery.is_present {
+pub(super) fn section(state: &SettingsState, look: &KylverLook, query: &SearchQuery) -> Option<El> {
+    if !state.power_lock.power.battery.is_present {
         return None;
     }
     let mut rows = Vec::new();
-
-    if matches("power battery status charging discharging percentage watts time remaining") {
-        rows.push(Some(status(state)));
-    }
-    if matches("power battery health capacity design wear wh") {
-        rows.push(Some(health(state)));
-    }
-    let device_match = !needle.is_empty() && device_matches(state, needle);
-    if pl.charge_limit_supported && show_limit(matches, device_match) {
+    push_battery_basics(state, query, &mut rows);
+    if charge_limit_matches(state, query) {
         charge_limit_rows(state, look, &mut rows);
     }
     group_card(look, rows)
 }
 
-fn show_limit(matches: &impl Fn(&str) -> bool, device_match: bool) -> bool {
-    matches("power battery charge limit threshold longevity cap percent") || device_match
+fn push_battery_basics(state: &SettingsState, query: &SearchQuery, rows: &mut Vec<Option<El>>) {
+    if BATTERY_STATUS_META.matches(query) {
+        rows.push(Some(status(state)));
+    }
+    if BATTERY_HEALTH_META.matches(query) {
+        rows.push(Some(health(state)));
+    }
 }
 
 fn status(state: &SettingsState) -> El {

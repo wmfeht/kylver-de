@@ -19,7 +19,8 @@ use crate::controls::{
     option_row, panel_border, row_desc_font, row_title_font, section_heading, small_medium_font,
     switch_row,
 };
-use crate::schema_form::{SchemaFormTarget, schema_matches_search};
+use crate::schema_form::{SchemaFormTarget, schema_matches_query};
+use crate::search::{SearchMeta, SearchQuery};
 use crate::state::{SettingsState, is_safe_sync_target_id};
 
 mod detail;
@@ -27,6 +28,44 @@ mod preview;
 
 /// Searchable keywords for global settings search across the App Sync page.
 pub const SEARCH_KEYWORDS: &str = "app sync external theme tone darker lighter contrast default auto sync preview diff revert overwrite conflict reducer luau toolkits terminals editors cli browsers desktop gsettings gtk qt kitty ghostty alacritty foot neovim zed vscode btop tmux";
+
+const SYNC_ENABLED_META: SearchMeta = SearchMeta::new(
+    "app-sync-enabled",
+    "Sync theme & settings to external apps",
+    "Mirror active Kylver theme colors, typography, opacity, and cursor settings to detected external apps.",
+    "sync theme settings external apps master enable toggle app sync",
+);
+const SYNC_AUTO_META: SearchMeta = SearchMeta::new(
+    "app-sync-auto",
+    "Auto-sync on theme & setting changes",
+    "Automatically reconcile active targets whenever theme, input, wallpaper, or sync settings change.",
+    "auto sync theme setting changes automatic reconcile",
+);
+const GLOBAL_TONE_META: SearchMeta = SearchMeta::new(
+    "app-sync-global-tone-row",
+    "Global Theme Tone",
+    "Perceptual OKLab luminance and WCAG contrast transform applied to synced app palettes.",
+    "global theme tone default darker lighter contrast swatch palette oklab",
+);
+const SYNC_SUMMARY_META: SearchMeta = SearchMeta::new(
+    "app-sync-actions-summary",
+    "Synchronization",
+    "Summary of active, not detected, and conflicting sync targets.",
+    "sync all now preview all summary active not detected conflicts reload diff revert overwrite conflict reducer luau",
+);
+const TARGETS_LIST_META: SearchMeta = SearchMeta::new(
+    "app-sync-targets-list",
+    "Sync Targets",
+    "Toolkits, terminals, editors, CLI, browsers, and desktop integrations.",
+    "targets apps toolkits terminals editors cli browsers desktop bundled custom synced conflict error disabled",
+);
+
+const OVERVIEW_METAS: &[SearchMeta] = &[
+    SYNC_ENABLED_META,
+    SYNC_AUTO_META,
+    GLOBAL_TONE_META,
+    SYNC_SUMMARY_META,
+];
 
 /// Canonical display order for sync target categories.
 const CATEGORY_ORDER: [SyncCategory; 6] = [
@@ -72,29 +111,38 @@ pub fn summarize_sync_targets(targets: &[SyncPluginDescriptor]) -> (usize, usize
 /// discovered sync target or schema field.
 #[must_use]
 pub fn matches_search(state: &SettingsState, needle: &str) -> bool {
-    if needle.is_empty() || SEARCH_KEYWORDS.contains(needle) {
+    matches_query(state, &SearchQuery::parse(needle))
+}
+
+#[must_use]
+pub fn matches_query(state: &SettingsState, query: &SearchQuery) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+    if OVERVIEW_METAS.iter().any(|meta| meta.matches(query)) {
+        return true;
+    }
+    if TARGETS_LIST_META.matches(query) {
         return true;
     }
     state
         .sync_targets
         .iter()
-        .any(|target| target_matches(target, needle))
+        .any(|target| target_matches(target, query))
 }
 
-fn target_matches(target: &SyncPluginDescriptor, needle: &str) -> bool {
-    needle.is_empty()
-        || [&target.id, &target.name, &target.description]
-            .into_iter()
-            .any(|value| value.to_ascii_lowercase().contains(needle))
-        || category_matches(target.category, needle)
-        || schema_matches_search(&target.settings_schema, needle)
+fn target_matches(target: &SyncPluginDescriptor, query: &SearchQuery) -> bool {
+    query.matches_fields(&[
+        &target.id,
+        &target.name,
+        &target.description,
+        category_title(target.category),
+        target.category.as_str(),
+    ]) || schema_matches_query(&target.settings_schema, query)
 }
 
-fn category_matches(category: SyncCategory, needle: &str) -> bool {
-    category_title(category)
-        .to_ascii_lowercase()
-        .contains(needle)
-        || category.as_str().contains(needle)
+fn category_matches(category: SyncCategory, query: &SearchQuery) -> bool {
+    query.matches_fields(&[category_title(category), category.as_str()])
 }
 
 const fn category_title(category: SyncCategory) -> &'static str {
@@ -145,12 +193,10 @@ fn sync_editor_target(
     }
 }
 
-/// Builds all visible App Sync page sections filtered by `state.search_query`.
 #[must_use]
 pub fn build(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
     let look = &state.look;
-    let needle = state.search_query.text.trim().to_ascii_lowercase();
-    let matches = |keywords: &str| needle.is_empty() || keywords.contains(&needle);
+    let query = SearchQuery::parse(&state.search_query.text);
 
     let mut sections = Sections {
         look,
@@ -158,18 +204,21 @@ pub fn build(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
         first: true,
     };
 
-    sections.push_overview(state, &matches);
+    sections.push_overview(state, &query);
 
-    let list_keywords_match = matches(
-        "targets apps toolkits terminals editors cli browsers desktop bundled custom synced conflict error disabled",
-    );
-    let visible_targets = visible_targets(state, &needle, list_keywords_match);
+    let list_keywords_match = TARGETS_LIST_META.matches(&query);
+    let visible_targets = visible_targets(state, &query, list_keywords_match);
     if visible_targets.is_empty() && list_keywords_match {
         if let Some(empty) = empty_targets_card(look) {
             sections.push("SYNC TARGETS", empty);
         }
     } else {
-        let filter = if list_keywords_match { "" } else { &needle };
+        let empty_query = SearchQuery::default();
+        let filter = if list_keywords_match {
+            &empty_query
+        } else {
+            &query
+        };
         sections.push_categories(state, &visible_targets, |target| {
             detail::card(state, target, filter, menu_layer)
         });
@@ -185,11 +234,11 @@ struct Sections<'a> {
 }
 
 impl Sections<'_> {
-    fn push_overview(&mut self, state: &SettingsState, matches: &impl Fn(&str) -> bool) {
+    fn push_overview(&mut self, state: &SettingsState, query: &SearchQuery) {
         if let Some(feedback) = &state.sync_feedback {
             self.items.push(feedback_banner(self.look, feedback));
         }
-        if let Some(card) = top_controls_card(state, self.look, matches) {
+        if let Some(card) = top_controls_card(state, self.look, query) {
             self.push("EXTERNAL THEME SYNC", card);
         }
         if state.sync_preview_modal_open
@@ -245,7 +294,7 @@ impl Sections<'_> {
 
 fn visible_targets<'a>(
     state: &'a SettingsState,
-    needle: &str,
+    query: &SearchQuery,
     list_keywords_match: bool,
 ) -> Vec<&'a SyncPluginDescriptor> {
     if list_keywords_match {
@@ -254,7 +303,7 @@ fn visible_targets<'a>(
         state
             .sync_targets
             .iter()
-            .filter(|t| target_matches(t, needle))
+            .filter(|t| target_matches(t, query))
             .collect()
     }
 }
@@ -309,46 +358,35 @@ fn feedback_banner(look: &KylverLook, message: &str) -> El {
         ))
 }
 
-fn top_controls_card(
-    state: &SettingsState,
-    look: &KylverLook,
-    matches: &impl Fn(&str) -> bool,
-) -> Option<El> {
+fn top_controls_card(state: &SettingsState, look: &KylverLook, query: &SearchQuery) -> Option<El> {
     let mut rows = Vec::new();
 
-    if matches("sync theme settings external apps master enable toggle") {
+    if SYNC_ENABLED_META.matches(query) {
         rows.push(Some(switch_row(
             look,
-            RowSpec::new(
-                "app-sync-enabled",
-                "Sync theme & settings to external apps",
-                "Mirror active Kylver theme colors, typography, opacity, and cursor settings to detected external apps.",
-            ),
+            SYNC_ENABLED_META.row_spec(),
             state.sync_enabled,
             |s, on, _| s.set_sync_enabled(on),
         )));
     }
 
-    if matches("auto sync theme setting changes automatic reconcile") {
+    if SYNC_AUTO_META.matches(query) {
         rows.push(Some(switch_row(
             look,
-            RowSpec::new(
-                "app-sync-auto",
-                "Auto-sync on theme & setting changes",
-                "Automatically reconcile active targets whenever theme, input, wallpaper, or sync settings change.",
-            )
-            .indented()
-            .disabled(!state.sync_enabled),
+            SYNC_AUTO_META
+                .row_spec()
+                .indented()
+                .disabled(!state.sync_enabled),
             state.sync_auto,
             |s, on, _| s.set_sync_auto(on),
         )));
     }
 
-    if matches("global theme tone default darker lighter contrast swatch palette oklab") {
+    if GLOBAL_TONE_META.matches(query) {
         rows.push(Some(global_tone_row(state, look)));
     }
 
-    if matches("sync all now preview all summary active not detected conflicts reload") {
+    if SYNC_SUMMARY_META.matches(query) {
         rows.push(Some(sync_summary_row(state, look)));
     }
 
@@ -371,15 +409,7 @@ fn global_tone_row(state: &SettingsState, look: &KylverLook) -> El {
         .child(tone_strip)
         .child(swatch_strip);
 
-    option_row(
-        look,
-        RowSpec::new(
-            "app-sync-global-tone-row",
-            "Global Theme Tone",
-            "Perceptual OKLab luminance and WCAG contrast transform applied to synced app palettes.",
-        ),
-        controls,
-    )
+    option_row(look, GLOBAL_TONE_META.row_spec(), controls)
 }
 
 fn sync_summary_row(state: &SettingsState, look: &KylverLook) -> El {
