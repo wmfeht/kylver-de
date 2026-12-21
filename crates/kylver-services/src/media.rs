@@ -690,18 +690,21 @@ impl MediaService {
             .snapshot()
             .active
             .ok_or_else(|| ServiceError::Dbus("no active MPRIS player".to_owned()))?;
+        self.invoke_player_method_on(active.bus_name, method).await
+    }
+
+    async fn invoke_player_method_on(
+        &self,
+        bus_name: String,
+        method: &str,
+    ) -> Result<(), ServiceError> {
         let conn =
             self.inner.connection.lock().await.clone().ok_or_else(|| {
                 ServiceError::Dbus("MPRIS session D-Bus not connected".to_owned())
             })?;
-        let proxy = Proxy::new(
-            &conn,
-            active.bus_name,
-            MPRIS_OBJECT_PATH,
-            MPRIS_PLAYER_INTERFACE,
-        )
-        .await
-        .map_err(|e| ServiceError::Dbus(e.to_string()))?;
+        let proxy = Proxy::new(&conn, bus_name, MPRIS_OBJECT_PATH, MPRIS_PLAYER_INTERFACE)
+            .await
+            .map_err(|e| ServiceError::Dbus(e.to_string()))?;
         proxy
             .call_method(method, &())
             .await
@@ -715,6 +718,15 @@ impl MediaService {
     /// Returns [`ServiceError`] if no player is active or D-Bus rejects the call.
     pub async fn play_pause(&self) -> Result<(), ServiceError> {
         self.invoke_player_method("PlayPause").await
+    }
+
+    /// Toggles playback (`PlayPause`) on a specific player bus name.
+    ///
+    /// # Errors
+    /// Returns [`ServiceError`] if D-Bus is disconnected or rejects the call.
+    pub async fn play_pause_on(&self, bus_name: &str) -> Result<(), ServiceError> {
+        self.invoke_player_method_on(bus_name.to_owned(), "PlayPause")
+            .await
     }
 
     /// Starts playback (`Play`) on the active player.
@@ -749,12 +761,30 @@ impl MediaService {
         self.invoke_player_method("Next").await
     }
 
+    /// Skips to the next track (`Next`) on a specific player bus name.
+    ///
+    /// # Errors
+    /// Returns [`ServiceError`] if D-Bus is disconnected or rejects the call.
+    pub async fn next_on(&self, bus_name: &str) -> Result<(), ServiceError> {
+        self.invoke_player_method_on(bus_name.to_owned(), "Next")
+            .await
+    }
+
     /// Skips to the previous track (`Previous`) on the active player.
     ///
     /// # Errors
     /// Returns [`ServiceError`] if no player is active or D-Bus rejects the call.
     pub async fn previous(&self) -> Result<(), ServiceError> {
         self.invoke_player_method("Previous").await
+    }
+
+    /// Skips to the previous track (`Previous`) on a specific player bus name.
+    ///
+    /// # Errors
+    /// Returns [`ServiceError`] if D-Bus is disconnected or rejects the call.
+    pub async fn previous_on(&self, bus_name: &str) -> Result<(), ServiceError> {
+        self.invoke_player_method_on(bus_name.to_owned(), "Previous")
+            .await
     }
 
     /// Seeks the active player to an absolute playback position in microseconds.
