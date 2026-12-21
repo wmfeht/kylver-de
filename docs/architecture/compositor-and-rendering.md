@@ -81,12 +81,9 @@ Stashed windows leave `workspace_window_order` (unreachable via normal workspace
    - Keep-active exemptions (`StashedExempt` — neither suspended nor frozen): active PipeWire audio streams matched by kernel-verified `pipewire.sec.pid`, MPRIS `Playing` PIDs, active `zwp_idle_inhibitor_v1`, active `ext-image-copy-capture-v1` toplevel captures, and user `stash.never_suspend` patterns.
    - `Drop` on `StashSuspendManager` unconditionally calls `ThawUnit` on every frozen scope on compositor exit.
 
-## 7. Backends, Event Loop & Nested Benchmarks
+## 7. Backends & Event Loop
 
 `kylver-compositor` runs on three backends sharing `StageBSceneHost`:
 - **DRM/KMS (`backend/drm/`):** Bare-metal VT compositor with GBM, libinput, `libseat`, hardware cursor plane, Direct Scanout, VRR, and HDR.
 - **Nested (`backend/nested/`):** `winit` + `wgpu::Surface` development window (`mise run dev`). Wakes on host input, Wayland connections/requests (accepting up to 32 connections per main listener per turn), control IPC, XWayland, and signals; flushes protocol replies before acquiring a surface texture; uses a 16 ms frame clock (4 ms fallback for in-flight service requests).
 - **Headless (`backend/headless.rs`):** Isolated CI and Wayland integration test backend (`mise run test-compositor`).
-
-### Nested Compositor Benchmark
-`mise run bench-compositors -- --runs 4 --json target/compositor-samples.json` compares release Kylver against installed Hyprland on a verified 1280×720 60 Hz nested output (isolated private homes, Wayland sockets, disconnected D-Bus, Master layout, no shell/XWayland; requires Linux, Python 3, Sway, niri, Hyprland, and a render node such as `/dev/dri/renderD128`). It reports pooled medians and nearest-rank p95 for startup/idle CPU/PSS, 100 Wayland sync round trips, 120 full-damage 640×360 SHM commits to frame callback, and 30 toplevel open/close cycles. Use these measurements for nested loop comparisons, not bare-metal DRM latency.

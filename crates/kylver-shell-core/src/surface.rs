@@ -519,6 +519,18 @@ pub trait ShellComponent: 'static {
         None
     }
 
+    fn has_custom_blur_rect(&self) -> bool {
+        false
+    }
+
+    fn blur_rect(
+        &self,
+        _ctx: &SurfaceContext,
+        _elements: &[rune::ElementInfo],
+    ) -> Option<PanelBlurRect> {
+        None
+    }
+
     /// Computes live output-local surface geometry for `output_size` and `floating` mode.
     ///
     /// Defaults to `None` so standard components fall back to `self.spec().resolve_rect(...)`.

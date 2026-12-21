@@ -57,21 +57,30 @@ pub(super) fn emit_panel_layer_items(
     };
     let geom = &ctx.geometry;
     for panel in ctx.panel_specs.iter().filter(|p| p.layer == layer) {
-        if panel_needs_backdrop(&panel.blur_region) {
-            let cache_key = BackdropCacheKey::new(ctx.output_id_raw, panel.panel_id.0);
-            let phys_region = panel.blur_region.to_physical_transformed(
+        let insert_before_item = pending_items.len();
+        let panel_backdrop_start = planned_backdrops.len();
+        for (region_idx, blur_region) in panel.blur_regions.iter().enumerate() {
+            if !panel_needs_backdrop(blur_region) {
+                continue;
+            }
+            let cache_key = BackdropCacheKey::with_region(
+                ctx.output_id_raw,
+                panel.panel_id.0,
+                region_idx as u32,
+            );
+            let phys_region = blur_region.to_physical_transformed(
                 geom.src_logical_size,
                 geom.scene_phys_size,
                 geom.scene_scale,
                 geom.scene_transform,
             );
             let logical_halo_rect =
-                compute_panel_logical_halo_rect(&panel.blur_region, phys_region.blur_px, geom);
+                compute_panel_logical_halo_rect(blur_region, phys_region.blur_px, geom);
             let target = BackdropFingerprintTarget {
                 phys_region: &phys_region,
                 logical_halo_rect,
                 prior_items: pending_items,
-                prior_backdrops: planned_backdrops,
+                prior_backdrops: &planned_backdrops[..panel_backdrop_start],
             };
             let fingerprint = compute_panel_backdrop_fingerprint(geom, &target, &caches);
             let cached_hit = ctx.host.backdrop_blur.lookup_cached_backdrop(
@@ -82,19 +91,18 @@ pub(super) fn emit_panel_layer_items(
                 fingerprint,
             );
             planned_backdrops.push(PlannedPanelBackdrop {
-                insert_before_item: pending_items.len(),
+                insert_before_item,
                 cache_key,
                 phys_region,
-                logical_output_bounds: panel_backdrop_logical_bounds(&panel.blur_region),
+                logical_output_bounds: panel_backdrop_logical_bounds(blur_region),
                 fingerprint,
                 cached_hit,
             });
         }
         let mut quad = SceneQuad::new(screen_pose(panel.rect, 1.0));
-        quad.corner_radius_px = if panel.blur_region.rect == panel.rect {
-            panel.blur_region.corner_radius_px
-        } else {
-            0.0
+        quad.corner_radius_px = match panel.blur_regions.as_slice() {
+            [only] if only.rect == panel.rect => only.corner_radius_px,
+            _ => 0.0,
         };
         pending_items.push(SceneItem::TexturedQuad {
             texture: SceneTextureKey::ShellPanel(panel.panel_id),
@@ -220,49 +228,57 @@ impl StageBSceneHost {
         Ok(())
     }
 
-    fn process_single_planned_backdrop<'a>(
+    fn process_panel_backdrop_batch<'a>(
         &mut self,
         cfg: &Stage2PassConfig<'_>,
         state: &mut Stage2EncodeState<'a>,
-        backdrop: PlannedPanelBackdrop,
+        batch: Vec<PlannedPanelBackdrop>,
     ) -> Result<(), GpuError> {
-        if let Some(hit_quad) = backdrop.cached_hit {
-            state.total_blur_stats.backdrop_cache_hits =
-                state.total_blur_stats.backdrop_cache_hits.saturating_add(1);
-            state.pass_items.push(SceneItem::PhysicalTexturedQuad {
-                texture: SceneTextureKey::CachedBackdrop(hit_quad.key),
-                phys_rect: hit_quad.phys_rect,
-                color_uniforms: None,
-            });
-            return Ok(());
-        }
-
-        if backdrop.phys_region.blur_px > 0 {
+        let needs_flush = batch
+            .iter()
+            .any(|b| b.cached_hit.is_none() && b.phys_region.blur_px > 0);
+        if needs_flush {
             self.flush_stage2_pass_items(cfg, state, true)?;
         }
-        let (maybe_quad, stats) = self.backdrop_blur.update_cached_backdrop(
-            cfg.ctx,
-            state.encoder,
-            backdrop.cache_key,
-            cfg.active_view,
-            cfg.blur_source_key,
-            cfg.target_format,
-            cfg.viewport.scene_phys_size,
-            &backdrop.phys_region,
-            backdrop.fingerprint,
-        )?;
-        state.total_blur_stats.accumulate(stats);
-        if let Some(quad) = maybe_quad {
-            state.pass_items.push(SceneItem::PhysicalTexturedQuad {
-                texture: SceneTextureKey::CachedBackdrop(quad.key),
-                phys_rect: quad.phys_rect,
-                color_uniforms: None,
-            });
-        } else {
-            let _ = self
-                .compositor
-                .evict_texture(SceneTextureKey::CachedBackdrop(backdrop.cache_key));
+
+        let mut batch_items = Vec::with_capacity(batch.len());
+        for backdrop in batch {
+            if let Some(hit_quad) = backdrop.cached_hit {
+                state.total_blur_stats.backdrop_cache_hits =
+                    state.total_blur_stats.backdrop_cache_hits.saturating_add(1);
+                batch_items.push(SceneItem::PhysicalTexturedQuad {
+                    texture: SceneTextureKey::CachedBackdrop(hit_quad.key),
+                    phys_rect: hit_quad.phys_rect,
+                    color_uniforms: None,
+                });
+                continue;
+            }
+
+            let (maybe_quad, stats) = self.backdrop_blur.update_cached_backdrop(
+                cfg.ctx,
+                state.encoder,
+                backdrop.cache_key,
+                cfg.active_view,
+                cfg.blur_source_key,
+                cfg.target_format,
+                cfg.viewport.scene_phys_size,
+                &backdrop.phys_region,
+                backdrop.fingerprint,
+            )?;
+            state.total_blur_stats.accumulate(stats);
+            if let Some(quad) = maybe_quad {
+                batch_items.push(SceneItem::PhysicalTexturedQuad {
+                    texture: SceneTextureKey::CachedBackdrop(quad.key),
+                    phys_rect: quad.phys_rect,
+                    color_uniforms: None,
+                });
+            } else {
+                let _ = self
+                    .compositor
+                    .evict_texture(SceneTextureKey::CachedBackdrop(backdrop.cache_key));
+            }
         }
+        state.pass_items.extend(batch_items);
         Ok(())
     }
 
@@ -276,14 +292,25 @@ impl StageBSceneHost {
         let (pending_items, planned_backdrops) = pending_and_backdrops;
         let mut planned_iter = pending_items.into_iter();
         let mut cursor = 0_usize;
-        for backdrop in planned_backdrops {
-            while cursor < backdrop.insert_before_item {
+        let mut backdrops_iter = planned_backdrops.into_iter().peekable();
+        while let Some(first) = backdrops_iter.next() {
+            let batch_insert = first.insert_before_item;
+            while cursor < batch_insert {
                 if let Some(item) = planned_iter.next() {
                     state.pass_items.push(item);
                 }
                 cursor += 1;
             }
-            self.process_single_planned_backdrop(cfg, state, backdrop)?;
+            let mut batch = vec![first];
+            while let Some(next) = backdrops_iter.peek() {
+                if next.insert_before_item != batch_insert {
+                    break;
+                }
+                if let Some(item) = backdrops_iter.next() {
+                    batch.push(item);
+                }
+            }
+            self.process_panel_backdrop_batch(cfg, state, batch)?;
         }
         state.pass_items.extend(planned_iter);
         self.flush_stage2_pass_items(cfg, state, true)

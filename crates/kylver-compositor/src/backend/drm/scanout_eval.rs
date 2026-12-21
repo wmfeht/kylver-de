@@ -164,7 +164,7 @@ fn push_global_scanout_blockers(
     input: &MultiPlaneScanoutEvalInput<'_>,
     blockers: &mut Vec<OverlayBlocker>,
 ) {
-    if has_active_capture_blocker(input.state) {
+    if has_active_capture_blocker(input.state, input.output_id) {
         blockers.push(opaque_blocker(
             OverlayBlockerKind::CaptureInProgress,
             input.caps.output_rect(),
@@ -178,11 +178,13 @@ fn push_global_scanout_blockers(
     }
 }
 
-fn has_active_capture_blocker(state: &KylverState) -> bool {
-    state.capture.has_work_due()
+fn has_active_capture_blocker(state: &KylverState, output_id: OutputId) -> bool {
+    let is_primary = state.primary_output().is_some_and(|p| p.id == output_id);
+    state
+        .capture
+        .has_output_reusing_work_due(output_id, is_primary)
         || state.capture.is_recording()
-        || state.has_active_image_copy_captures()
-        || state.image_capture.has_in_flight_frames()
+        || state.has_active_output_image_copy_captures_for_output(output_id)
 }
 
 const fn opaque_blocker(kind: OverlayBlockerKind, rect: Rect) -> OverlayBlocker {

@@ -105,6 +105,7 @@ impl<'a> FrameRenderRequest<'a> {
     pub(super) fn into_special_target(self) -> SpecialFrameTarget<'a> {
         SpecialFrameTarget {
             view: self.target.view,
+            texture: self.target.texture,
             format: self.target.format,
             spec: self.spec,
             options: self.options,

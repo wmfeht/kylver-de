@@ -324,33 +324,6 @@ pub(super) fn import_dmabuf_into_scanout_swapchain<'a>(
     swapchain.import_slot_with_swap_rb(ctx, slot_key, &desc, allow_swap_rb)
 }
 
-pub(super) fn restore_color_attachment_layout(ctx: &VulkanHostContext, view: &wgpu::TextureView) {
-    let mut encoder = ctx
-        .device()
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("kylver-scanout-restore-color-layout"),
-        });
-    {
-        let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("kylver-scanout-restore-color-pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-    }
-    let _ = ctx.queue().submit([encoder.finish()]);
-}
-
 /// Shared DRM/GBM device handles used to import panel overlay DMA-BUFs into KMS framebuffers.
 pub(super) struct PanelOverlayFbDevices<'a> {
     pub(super) drm_fd: &'a DrmDeviceFd,

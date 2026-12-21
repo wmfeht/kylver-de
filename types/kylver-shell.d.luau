@@ -1811,6 +1811,7 @@ export type ShellBluetoothModule = {
 	remove: (address: string) -> boolean,
 	set_trusted: (address: string, trusted: boolean) -> boolean,
 	on_change: (cb: TopicCallback?) -> (),
+	on_error: (cb: TopicCallback?) -> (),
 }
 
 export type PolkitIdentity = {

@@ -77,7 +77,10 @@ pub(super) struct PreparedFrameScene {
     pub(super) active_fades: HashMap<WindowId, ActiveCrossfadeDraw>,
 }
 
-fn resolve_frame_software_cursor_icon(state: &KylverState, ssd_icon: SsdCursorIcon) -> CursorIcon {
+pub(super) fn resolve_frame_software_cursor_icon(
+    state: &KylverState,
+    ssd_icon: SsdCursorIcon,
+) -> CursorIcon {
     let force_default =
         state.shell.has_visible_overlay_or_launcher() || state.core.is_overview_active();
     if force_default {
@@ -260,8 +263,15 @@ impl StageBSceneHost {
         }
         let active_keys: HashSet<BackdropCacheKey> = panel_specs
             .iter()
-            .filter(|p| panel_needs_backdrop(&p.blur_region))
-            .map(|p| BackdropCacheKey::new(output_id_raw, p.panel_id.0))
+            .flat_map(|p| {
+                p.blur_regions
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, br)| panel_needs_backdrop(br))
+                    .map(move |(idx, _)| {
+                        BackdropCacheKey::with_region(output_id_raw, p.panel_id.0, idx as u32)
+                    })
+            })
             .collect();
         let evicted = self.backdrop_blur.retain_cached_panels(|key| {
             key.output_id != output_id_raw || active_keys.contains(&key)

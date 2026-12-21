@@ -22,6 +22,7 @@ struct PanelCommitClient {
     compositor: Option<wl_compositor::WlCompositor>,
     manager: Option<ClientManager>,
     frame_dones: Vec<(u32, u32)>,
+    gpu_resets: usize,
 }
 
 delegate_dispatch!(PanelCommitClient: [wl_registry::WlRegistry: ()] => TestDispatch);
@@ -53,7 +54,23 @@ impl HandleEvent<wl_registry::WlRegistry> for PanelCommitClient {
 }
 wayland_client::delegate_noop!(PanelCommitClient: ignore wl_compositor::WlCompositor);
 wayland_client::delegate_noop!(PanelCommitClient: ignore wl_surface::WlSurface);
-wayland_client::delegate_noop!(PanelCommitClient: ignore ClientManager);
+delegate_dispatch!(PanelCommitClient: [ClientManager: ()] => TestDispatch);
+
+impl HandleEvent<ClientManager> for PanelCommitClient {
+    fn handle(
+        &mut self,
+        event: kylver_protocol::wayland::client::kylver_shell_manager_v1::Event,
+        (): &(),
+        _: (&ClientManager, &QueueHandle<Self>),
+    ) {
+        if matches!(
+            event,
+            kylver_protocol::wayland::client::kylver_shell_manager_v1::Event::GpuReset
+        ) {
+            self.gpu_resets += 1;
+        }
+    }
+}
 delegate_dispatch!(PanelCommitClient: [ClientPanel: ()] => TestDispatch);
 
 impl HandleEvent<ClientPanel> for PanelCommitClient {
@@ -201,4 +218,219 @@ fn reattach(f: &mut Fixture<'_, PanelCommitClient>, panel: &ClientPanel, layout:
     let rec = f.state.shell.panels().next().expect("panel record");
     assert!(rec.superseded_atlas_commits.is_empty());
     assert_eq!(f.client.frame_dones, vec![(0, 12)]);
+}
+
+#[test]
+fn ack_headless_shell_frames_marks_atlas_resync_once_and_clears_on_explicit_gpu_reset() {
+    let mut display: Display<KylverState> = Display::new().expect("create Wayland display");
+    let mut state = KylverState::new(
+        display.handle(),
+        "kylver-dpms-resync-test".to_owned(),
+        Size::new(1280, 720),
+        true,
+        None,
+        None,
+        None,
+    )
+    .expect("init KylverState");
+
+    let (server_sock, client_sock) = UnixStream::pair().expect("socket pair");
+    let _server_client = display
+        .handle()
+        .insert_client(server_sock, Arc::new(ClientState::trusted_shell()))
+        .expect("insert trusted shell");
+
+    let conn = Connection::from_socket(client_sock).expect("connect shell");
+    let mut queue = conn.new_event_queue::<PanelCommitClient>();
+    let qh = queue.handle();
+    let mut client = PanelCommitClient::default();
+    let _registry = conn.display().get_registry(&qh, ());
+    pump_panels((&mut display, &mut state), (&conn, &mut queue, &mut client));
+
+    let compositor = client.compositor.clone().expect("wl_compositor");
+    let manager = client.manager.clone().expect("kylver_shell_manager_v1");
+    let surface = compositor.create_surface(&qh, ());
+    let panel = manager.create_panel(
+        &surface,
+        None,
+        ClientRole::Bar,
+        ClientLayer::Top,
+        "bar:dpms-resync-test".to_owned(),
+        &qh,
+        (),
+    );
+    let layout = RingLayout::new(64, 2048, 128).expect("ring layout");
+    let writer = ShmRingWriter::create("shell-dpms-resync-test", layout).expect("writer");
+    panel.attach_ring(writer.as_fd(), writer.byte_size_u32());
+    pump_panels((&mut display, &mut state), (&conn, &mut queue, &mut client));
+
+    state.ack_headless_shell_frames();
+    assert!(!state.flush_pending_atlas_resync());
+    pump_panels((&mut display, &mut state), (&conn, &mut queue, &mut client));
+    assert_eq!(client.gpu_resets, 0);
+
+    panel.commit_frame(0, 1, 0, 0, 32, 2048, 128, 0, 255, 0);
+    pump_panels((&mut display, &mut state), (&conn, &mut queue, &mut client));
+    state.ack_headless_shell_frames();
+    assert!(state.flush_pending_atlas_resync());
+    assert!(!state.flush_pending_atlas_resync());
+    pump_panels((&mut display, &mut state), (&conn, &mut queue, &mut client));
+    assert_eq!(client.gpu_resets, 1);
+
+    panel.commit_frame(1, 2, 0, 0, 16, 2048, 128, 0, 255, 0);
+    pump_panels((&mut display, &mut state), (&conn, &mut queue, &mut client));
+    state.ack_headless_shell_frames();
+    state.shell.send_gpu_reset();
+    assert!(!state.flush_pending_atlas_resync());
+    pump_panels((&mut display, &mut state), (&conn, &mut queue, &mut client));
+    assert_eq!(client.gpu_resets, 2);
+}
+
+fn create_dead_panel_resource()
+-> kylver_protocol::wayland::server::kylver_shell_panel_v1::KylverShellPanelV1 {
+    use smithay::reexports::wayland_server::Resource;
+
+    let mut dead_display: Display<KylverState> = Display::new().expect("create temp display");
+    let mut dead_state = KylverState::new(
+        dead_display.handle(),
+        "kylver-dead-resource-test".to_owned(),
+        Size::new(640, 480),
+        true,
+        None,
+        None,
+        None,
+    )
+    .expect("init temp KylverState");
+    let (srv_sock, cli_sock) = UnixStream::pair().expect("temp socket pair");
+    let _sc = dead_display
+        .handle()
+        .insert_client(srv_sock, Arc::new(ClientState::trusted_shell()))
+        .expect("insert temp shell");
+    let conn = Connection::from_socket(cli_sock).expect("connect temp shell");
+    let mut queue = conn.new_event_queue::<PanelCommitClient>();
+    let qh = queue.handle();
+    let mut client = PanelCommitClient::default();
+    let _reg = conn.display().get_registry(&qh, ());
+    pump_panels(
+        (&mut dead_display, &mut dead_state),
+        (&conn, &mut queue, &mut client),
+    );
+    let surface = client
+        .compositor
+        .as_ref()
+        .expect("wl_compositor")
+        .create_surface(&qh, ());
+    let _panel = client
+        .manager
+        .as_ref()
+        .expect("kylver_shell_manager_v1")
+        .create_panel(
+            &surface,
+            None,
+            ClientRole::Bar,
+            ClientLayer::Top,
+            "bar:temp-dead".to_owned(),
+            &qh,
+            (),
+        );
+    pump_panels(
+        (&mut dead_display, &mut dead_state),
+        (&conn, &mut queue, &mut client),
+    );
+    let res = dead_state
+        .shell
+        .panels()
+        .next()
+        .expect("temp panel record")
+        .resource
+        .clone();
+    drop(client);
+    drop(queue);
+    drop(conn);
+    drop(_sc);
+    drop(dead_state);
+    drop(dead_display);
+    assert!(!res.is_alive());
+    res
+}
+
+#[test]
+fn dead_shell_panel_with_pending_commit_does_not_mark_atlas_resync_needed() {
+    use smithay::reexports::wayland_server::Resource;
+
+    let mut display: Display<KylverState> = Display::new().expect("create Wayland display");
+    let mut state = KylverState::new(
+        display.handle(),
+        "kylver-dead-panel-resync-test".to_owned(),
+        Size::new(1280, 720),
+        true,
+        None,
+        None,
+        None,
+    )
+    .expect("init KylverState");
+
+    let (srv_alive, cli_alive) = UnixStream::pair().expect("alive socket pair");
+    let _alive_sc = display
+        .handle()
+        .insert_client(srv_alive, Arc::new(ClientState::trusted_shell()))
+        .expect("insert alive shell");
+    let alive_conn = Connection::from_socket(cli_alive).expect("connect alive shell");
+    let mut alive_q = alive_conn.new_event_queue::<PanelCommitClient>();
+    let alive_qh = alive_q.handle();
+    let mut alive_client = PanelCommitClient::default();
+    let _alive_reg = alive_conn.display().get_registry(&alive_qh, ());
+    pump_panels(
+        (&mut display, &mut state),
+        (&alive_conn, &mut alive_q, &mut alive_client),
+    );
+
+    let compositor = alive_client.compositor.clone().expect("wl_compositor");
+    let manager = alive_client
+        .manager
+        .clone()
+        .expect("kylver_shell_manager_v1");
+    let surface = compositor.create_surface(&alive_qh, ());
+    let panel = manager.create_panel(
+        &surface,
+        None,
+        ClientRole::Bar,
+        ClientLayer::Top,
+        "bar:dead-panel-test".to_owned(),
+        &alive_qh,
+        (),
+    );
+    let layout = RingLayout::new(64, 2048, 128).expect("ring layout");
+    let writer = ShmRingWriter::create("shell-dead-panel-test", layout).expect("writer");
+    panel.attach_ring(writer.as_fd(), writer.byte_size_u32());
+    panel.commit_frame(0, 1, 0, 0, 32, 2048, 128, 0, 255, 0);
+    pump_panels(
+        (&mut display, &mut state),
+        (&alive_conn, &mut alive_q, &mut alive_client),
+    );
+
+    let dead_resource = create_dead_panel_resource();
+    let record = state
+        .shell
+        .panels_mut()
+        .find(|p| p.panel_key == "bar:dead-panel-test")
+        .expect("panel record");
+    assert!(record.pending_commit.is_some());
+    record.resource = dead_resource;
+    assert!(!record.resource.is_alive());
+
+    state.ack_headless_shell_frames();
+    assert!(
+        state
+            .shell
+            .panels()
+            .find(|p| p.panel_key == "bar:dead-panel-test")
+            .is_some_and(|p| p.pending_commit.is_none())
+    );
+    assert!(!state.flush_pending_atlas_resync());
+    pump_panels(
+        (&mut display, &mut state),
+        (&alive_conn, &mut alive_q, &mut alive_client),
+    );
+    assert_eq!(alive_client.gpu_resets, 0);
 }

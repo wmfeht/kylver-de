@@ -238,6 +238,8 @@ entry = "layout.luau"
 mod columns;
 #[path = "scroll_layout/configuration.rs"]
 mod configuration;
+#[path = "scroll_layout/drag_insert.rs"]
+mod drag_insert;
 #[path = "scroll_layout/floating.rs"]
 mod floating;
 #[path = "scroll_layout/focus_cycle.rs"]
@@ -248,6 +250,8 @@ mod gaps;
 mod interaction;
 #[path = "scroll_layout/resize.rs"]
 mod resize;
+#[path = "scroll_layout/resize_edges.rs"]
+mod resize_edges;
 #[path = "scroll_layout/viewport.rs"]
 mod viewport;
 #[path = "scroll_layout/workspaces.rs"]

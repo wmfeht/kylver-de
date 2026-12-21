@@ -66,7 +66,7 @@ pub(crate) use region::{
     even_physical_crop, fit_fixed_size_crop, logical_rect_to_region, output_render_target_spec,
 };
 pub(crate) use screencopy::screencopy_dmabuf_flags_supported;
-pub(crate) use shm::write_rgba_to_shm_argb8888;
+pub(crate) use shm::{write_mapped_capture_to_shm, write_rgba_to_shm_argb8888};
 use wgpu_readback::WgpuCaptureCtx;
 
 /// Pre-resolved output and physical crop for starting an isolated single-window video recording.
@@ -430,6 +430,51 @@ impl KylverState {
         include_software_cursor: bool,
         process_primary_work: bool,
     ) {
+        self.process_wgpu_captures_inner(
+            scene,
+            panel_host,
+            rendered_output_id,
+            rendered_output,
+            include_software_cursor,
+            process_primary_work,
+            false,
+        );
+    }
+
+    pub fn process_wgpu_captures_nonblocking_for_output(
+        &mut self,
+        scene: &mut StageBSceneHost,
+        panel_host: &mut MemfdPanelHost,
+        rendered_output_id: Option<OutputId>,
+        rendered_output: Option<(&wgpu::Texture, wgpu::TextureFormat, (u32, u32))>,
+        include_software_cursor: bool,
+        process_primary_work: bool,
+    ) {
+        self.process_wgpu_captures_inner(
+            scene,
+            panel_host,
+            rendered_output_id,
+            rendered_output,
+            include_software_cursor,
+            process_primary_work,
+            true,
+        );
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared capture dispatch helper supporting both synchronous and non-blocking SHM fulfillment"
+    )]
+    fn process_wgpu_captures_inner(
+        &mut self,
+        scene: &mut StageBSceneHost,
+        panel_host: &mut MemfdPanelHost,
+        rendered_output_id: Option<OutputId>,
+        rendered_output: Option<(&wgpu::Texture, wgpu::TextureFormat, (u32, u32))>,
+        include_software_cursor: bool,
+        process_primary_work: bool,
+        nonblocking_image_copy: bool,
+    ) {
         // Only primary passes refresh the focused-output recording policy; secondary output slots
         // must never overwrite `recording_output_is_hdr` or `recording_target_output_id`.
         if process_primary_work {
@@ -483,14 +528,25 @@ impl KylverState {
             }
         }
 
-        self.process_image_copy_captures_for_output(
-            scene,
-            panel_host,
-            rendered_output_id,
-            rendered_output,
-            include_software_cursor,
-            process_primary_work,
-        );
+        if nonblocking_image_copy {
+            self.process_image_copy_captures_nonblocking_for_output(
+                scene,
+                panel_host,
+                rendered_output_id,
+                rendered_output,
+                include_software_cursor,
+                process_primary_work,
+            );
+        } else {
+            self.process_image_copy_captures_for_output(
+                scene,
+                panel_host,
+                rendered_output_id,
+                rendered_output,
+                include_software_cursor,
+                process_primary_work,
+            );
+        }
     }
 }
 

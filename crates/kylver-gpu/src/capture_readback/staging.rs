@@ -3,16 +3,17 @@
 //! Staging buffer allocation, cropped copies and mapped row conversion.
 use super::{
     BYTES_PER_PIXEL, CaptureCropRect, CapturePixelFormat, CaptureReadbackResult, CopyMetadata,
-    GpuError, MapOutcomeSlot, StagingSlot, VulkanHostContext,
+    GpuError, MapOutcomeSlot, MappedCaptureFrame, StagingSlot, VulkanHostContext,
 };
 use std::sync::{Arc, Mutex};
 
 impl StagingSlot {
-    pub(super) fn finish_mapping(
+    pub(super) fn finish_mapping_with<R>(
         &self,
         meta: CopyMetadata,
         outcome: &MapOutcomeSlot,
-    ) -> Result<CaptureReadbackResult, GpuError> {
+        on_ready: impl FnOnce(MappedCaptureFrame<'_>) -> R,
+    ) -> Result<R, GpuError> {
         let map_result = outcome
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -35,9 +36,40 @@ impl StagingSlot {
         let buffer = self.buffer.as_ref().ok_or_else(|| {
             GpuError::Poll("capture staging buffer missing during unpack".to_owned())
         })?;
-        let result = read_mapped_buffer(buffer, meta)?;
+        let mapped = buffer
+            .slice(0..meta.required_bytes)
+            .get_mapped_range()
+            .map_err(|err| {
+                GpuError::Poll(format!("failed to access mapped capture range: {err}"))
+            })?;
+        let result = on_ready(MappedCaptureFrame {
+            generation: meta.generation,
+            width: meta.width,
+            height: meta.height,
+            padded_bytes_per_row: meta.padded_bytes_per_row,
+            pixel_format: meta.pixel_format,
+            data: &mapped,
+        });
+        drop(mapped);
         buffer.unmap();
         Ok(result)
+    }
+}
+
+pub(super) fn unpack_mapped_frame(frame: MappedCaptureFrame<'_>) -> CaptureReadbackResult {
+    let meta = CopyMetadata {
+        generation: frame.generation,
+        width: frame.width,
+        height: frame.height,
+        padded_bytes_per_row: frame.padded_bytes_per_row,
+        required_bytes: frame.data.len() as u64,
+        pixel_format: frame.pixel_format,
+    };
+    CaptureReadbackResult {
+        width: frame.width,
+        height: frame.height,
+        rgba: unpack_rows(frame.data, meta),
+        pixel_format: frame.pixel_format,
     }
 }
 

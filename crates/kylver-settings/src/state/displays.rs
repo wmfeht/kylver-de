@@ -9,6 +9,7 @@ use kylver_services::DEFAULT_BRIGHTNESS_WRITE_HOLDOFF;
 use super::{
     DISPLAY_REVERT_TIMEOUT_SECS, DisplayRevertPending, SettingsState, default_selected_display,
 };
+use crate::controls::{LogicalMonitorRect, reflow_outputs_after_resize};
 use crate::host::{DisplaysSnapshot, NightLightSettings, build_monitor_set_command};
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -409,12 +410,33 @@ impl SettingsState {
         connector: &str,
         mutate: impl FnOnce(&mut OutputSummary),
     ) {
-        if let Some(output) = self
+        let Some(idx) = self
             .display_draft_outputs
-            .iter_mut()
-            .find(|o| o.name == connector)
+            .iter()
+            .position(|o| o.name == connector)
+        else {
+            return;
+        };
+        let was_independent = is_independent(&self.display_draft_outputs[idx]);
+        let old_rect = LogicalMonitorRect::from_output(&self.display_draft_outputs[idx]);
+
+        mutate(&mut self.display_draft_outputs[idx]);
+
+        let updated = &self.display_draft_outputs[idx];
+        if was_independent
+            && is_independent(updated)
+            && updated.x == old_rect.x
+            && updated.y == old_rect.y
         {
-            mutate(output);
+            let new_rect = LogicalMonitorRect::from_output(updated);
+            if new_rect.width != old_rect.width || new_rect.height != old_rect.height {
+                reflow_outputs_after_resize(
+                    &mut self.display_draft_outputs,
+                    connector,
+                    &old_rect,
+                    &new_rect,
+                );
+            }
         }
     }
 

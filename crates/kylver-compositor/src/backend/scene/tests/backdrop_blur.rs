@@ -12,7 +12,7 @@ use wayland_client::protocol::wl_shm::Format as ShmFormat;
 
 use super::*;
 
-fn render_no_cursor_frame(
+pub(super) fn render_no_cursor_frame(
     hosts: (&mut StageBSceneHost, &mut KylverState, &mut MemfdPanelHost),
     target: (&wgpu::Texture, &wgpu::TextureView, (u32, u32)),
     target_source_key: Option<(u64, u64)>,

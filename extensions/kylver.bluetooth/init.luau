@@ -70,44 +70,65 @@ local function normalize_device(raw: any): BluetoothDevice?
 	}
 end
 
-local function compute_fingerprint(state: BluetoothState): string
-	local parts: { string } = {
-		if state.available then "1" else "0",
-		"A:" .. tostring(#state.adapters),
-	}
-
-	for _, a in ipairs(state.adapters) do
+local function append_device_fingerprints(parts: { string }, prefix: string, devices: { BluetoothDevice })
+	table.insert(parts, prefix .. ":" .. tostring(#devices))
+	for _, d in ipairs(devices) do
+		local batt = if type(d.battery_pct) == "number" then tostring(math.floor(d.battery_pct + 0.5)) else ""
 		table.insert(
 			parts,
 			string.format(
 				"%s|%s|%s|%s|%s",
-				a.path,
-				a.alias,
-				if a.powered then "1" else "0",
-				if a.discovering then "1" else "0",
-				if a.discoverable then "1" else "0"
+				d.address,
+				Panel.device_display_name(d),
+				d.icon or "",
+				if d.trusted then "1" else "0",
+				batt
 			)
 		)
 	end
+end
 
-	table.insert(parts, "D:" .. tostring(#state.devices))
-	for _, d in ipairs(state.devices) do
+local function compute_fingerprint(state: BluetoothState): string
+	local adapter = Panel.default_adapter(state)
+	local connected, paired, available = Panel.categorize_devices(state)
+	local parts: { string } = {
+		if state.available then "1" else "0",
+		if state.panel_open then "P1" else "P0",
+		if state.show_badge then "B1" else "B0",
+	}
+
+	if adapter ~= nil then
 		table.insert(
 			parts,
 			string.format(
-				"%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s",
-				d.path,
-				d.address,
-				d.name,
-				d.alias,
-				d.icon or "",
-				if d.paired then "1" else "0",
-				if d.trusted then "1" else "0",
-				if d.connected then "1" else "0",
-				if d.blocked then "1" else "0",
-				if d.rssi ~= nil then tostring(d.rssi) else "",
-				if d.battery_pct ~= nil then tostring(d.battery_pct) else ""
+				"A:%s|%s|%s|%s",
+				adapter.path,
+				adapter.alias,
+				if adapter.powered then "1" else "0",
+				if adapter.discovering then "1" else "0"
 			)
+		)
+	else
+		table.insert(parts, "A:none")
+	end
+
+	append_device_fingerprints(parts, "C", connected)
+	append_device_fingerprints(parts, "P", paired)
+
+	if not state.panel_open then
+		return table.concat(parts, ";")
+	end
+
+	table.insert(parts, "M:" .. (state.status_message or ""))
+	table.insert(parts, "E:" .. (state.expanded_address or ""))
+	table.insert(parts, "F:" .. (state.confirm_forget_address or ""))
+
+	table.insert(parts, "V:" .. tostring(#available))
+	for _, d in ipairs(available) do
+		local rssi_text = if type(d.rssi) == "number" then tostring(math.floor(d.rssi + 0.5)) else ""
+		table.insert(
+			parts,
+			string.format("%s|%s|%s|%s", d.address, Panel.device_display_name(d), d.icon or "", rssi_text)
 		)
 	end
 
@@ -137,6 +158,8 @@ local function apply_snapshot(state: BluetoothState, snap: any): boolean
 	if not is_bluetooth_snapshot(snap) then
 		return false
 	end
+
+	local was_unavailable = not state.available or #state.adapters == 0
 
 	if snap.available ~= nil then
 		state.available = snap.available == true
@@ -172,9 +195,13 @@ local function apply_snapshot(state: BluetoothState, snap: any): boolean
 	end
 
 	local adapter = Panel.default_adapter(state)
-	if adapter == nil or not adapter.powered then
+	if not state.available or adapter == nil or not adapter.powered then
 		state.owns_discovery = false
 		state.discovery_confirmed = false
+		if not state.available or adapter == nil then
+			state.expanded_address = nil
+			state.confirm_forget_address = nil
+		end
 	elseif adapter.discovering then
 		state.discovery_confirmed = true
 	else
@@ -183,6 +210,13 @@ local function apply_snapshot(state: BluetoothState, snap: any): boolean
 			state.owns_discovery = false
 		end
 		state.discovery_confirmed = false
+	end
+
+	local async_error = if type(snap.error) == "string" and snap.error ~= "" then snap.error else nil
+	if async_error ~= nil then
+		state.status_message = async_error
+	elseif was_unavailable and state.available and adapter ~= nil then
+		state.status_message = nil
 	end
 
 	local next_fp = compute_fingerprint(state)
@@ -259,6 +293,7 @@ local function handle_panel_opened(state: BluetoothState)
 	if state.auto_scan_on_open and state.available and adapter ~= nil and adapter.powered and not adapter.discovering then
 		set_discovery(state, true, true)
 	end
+	state.fingerprint = compute_fingerprint(state)
 end
 
 local function handle_panel_closed(state: BluetoothState)
@@ -268,6 +303,7 @@ local function handle_panel_closed(state: BluetoothState)
 	state.confirm_forget_address = nil
 	state.status_message = nil
 	stop_owned_discovery(state)
+	state.fingerprint = compute_fingerprint(state)
 end
 
 local function toggle_panel_state(state: BluetoothState, monitor: string?): boolean
@@ -368,6 +404,7 @@ function M.init(ctx: InitCtx): BluetoothState
 	}
 
 	shell.bluetooth.on_change()
+	shell.bluetooth.on_error()
 	pcall(shell.ipc.register, EXT_ID, nil)
 	pcall(shell.ipc.register, IPC_ALIAS, nil)
 	refresh_status(state)
@@ -595,6 +632,30 @@ function M.on_action(state: BluetoothState, action_id: string, payload: JsonValu
 	end
 end
 
+local function apply_async_error(state: BluetoothState, payload: any): boolean
+	local msg = if type(payload) == "table" and type(payload.error) == "string" and payload.error ~= ""
+		then payload.error
+		elseif type(payload) == "string" and payload ~= "" then payload
+		else nil
+	if msg == nil then
+		return false
+	end
+	local prev_fp = state.fingerprint
+	local refreshed = refresh_status(state)
+	if type(payload) == "table" and payload.operation == "bluetooth.set_discovery" then
+		local adapter = Panel.default_adapter(state)
+		if adapter == nil or not adapter.discovering then
+			state.owns_discovery = false
+			state.discovery_confirmed = false
+		end
+	end
+	-- Assign after refresh_status so apply_snapshot's recovery clear cannot drop the new error.
+	state.status_message = msg
+	local next_fp = compute_fingerprint(state)
+	state.fingerprint = next_fp
+	return refreshed or next_fp ~= prev_fp
+end
+
 -- Returns `true` ONLY when Bluetooth state visually changed; returns `false` on no-ops
 -- so ExtensionManager suppresses redundant bar cache invalidation and redraws.
 function M.on_event(state: BluetoothState, topic: string, payload: JsonValue): boolean
@@ -606,6 +667,9 @@ function M.on_event(state: BluetoothState, topic: string, payload: JsonValue): b
 			return apply_snapshot(state, payload)
 		end
 		return refresh_status(state)
+	end
+	if topic == "bluetooth.error" then
+		return apply_async_error(state, payload)
 	end
 	return false
 end
@@ -762,6 +826,7 @@ function M.on_config_changed(state: BluetoothState, new_config: JsonObject)
 	state.config = cfg
 	state.auto_scan_on_open = read_bool_config(cfg, "auto_scan_on_open", "autoScanOnOpen", true)
 	state.show_badge = read_bool_config(cfg, "show_badge", "showBadge", true)
+	state.fingerprint = compute_fingerprint(state)
 end
 
 function M.destroy(state: BluetoothState)

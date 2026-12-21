@@ -11,7 +11,7 @@ use std::{
 use kylver_core::Rect;
 use kylver_gpu::{
     AcquireSyncHandle, GpuError, OutputTransform, ReleaseSyncHandle, ScanoutSlot,
-    encode_scanout_release,
+    encode_scanout_release, encode_scanout_restore_color_target,
 };
 use smithay::{
     backend::{
@@ -23,10 +23,7 @@ use smithay::{
 use tracing::warn;
 
 use super::{
-    buffers::{
-        ensure_slot_framebuffer, import_dmabuf_into_scanout_swapchain,
-        restore_color_attachment_layout,
-    },
+    buffers::{ensure_slot_framebuffer, import_dmabuf_into_scanout_swapchain},
     cursor_plan::{is_drm_error_busy, is_drm_error_inactive},
     explicit_sync::{
         attach_release_sync_fd_to_clients, collect_composited_explicit_sync_points_for_output,
@@ -69,24 +66,14 @@ pub(super) fn slot_capture_work_flags(rt: &DrmRuntime, slot: &DrmOutputSlot) -> 
         .state
         .primary_output()
         .is_some_and(|p| p.id == slot.output_id);
-    let has_slot_screencopy = rt
+    let has_slot_capture = rt
         .state
         .capture
-        .has_pending_screencopy_for_output(slot.output_id)
+        .has_output_reusing_work_due(slot.output_id, is_primary_capture_slot)
         || rt
             .state
-            .has_due_image_copy_captures_for_output(slot.output_id);
-    let primary_global_work = is_primary_capture_slot && has_global_capture_work(rt);
-    (
-        is_primary_capture_slot,
-        has_slot_screencopy || primary_global_work,
-    )
-}
-
-fn has_global_capture_work(rt: &DrmRuntime) -> bool {
-    rt.state.capture.has_work_due()
-        || rt.state.has_due_image_copy_captures()
-        || rt.scene.capture_readback.in_flight_count() > 0
+            .has_due_output_image_copy_captures_for_output(slot.output_id);
+    (is_primary_capture_slot, has_slot_capture)
 }
 
 pub(super) fn slot_include_software_cursor(
@@ -432,16 +419,23 @@ fn run_post_capture_dmabuf_release(
                 "ScanoutSwapchain slot missing before post-capture release".to_owned(),
             )
         })?;
-    run_slot_wgpu_capture_pass(rt, slot, scanout_slot, &args);
-    let post_capture_release = encode_scanout_release(rt.panel_host.context(), scanout_slot);
+    let restore_cmd = run_slot_wgpu_capture_pass(rt, slot, scanout_slot, &args);
     let post_capture_signal =
         prepare_post_capture_release_signal(rt, client_syncs, args.need_release_sync)?;
-    submit_post_capture_release(
+    let was_defined = scanout_slot.has_defined_contents();
+    let post_capture_release = encode_scanout_release(rt.panel_host.context(), scanout_slot);
+    let res = submit_post_capture_release(
         rt,
         slot,
         client_syncs,
-        (post_capture_release, post_capture_signal),
-    )
+        ([restore_cmd, post_capture_release], post_capture_signal),
+    );
+    if res.is_err()
+        && let Some(s) = slot.scanout_swapchain.get_slot(args.slot_key)
+    {
+        s.rollback_contents_defined(was_defined);
+    }
+    res
 }
 
 fn run_slot_wgpu_capture_pass(
@@ -449,7 +443,7 @@ fn run_slot_wgpu_capture_pass(
     slot: &DrmOutputSlot,
     scanout_slot: &ScanoutSlot,
     args: &PostCaptureArgs,
-) {
+) -> Option<wgpu::CommandBuffer> {
     let used_scanout_target =
         !slot.hdr_enabled && (scanout_slot.supports_copy_src() || scanout_slot.supports_sampling());
     let rendered_target = if slot.hdr_enabled {
@@ -469,7 +463,7 @@ fn run_slot_wgpu_capture_pass(
     } else {
         None
     };
-    rt.state.process_wgpu_captures_for_output(
+    rt.state.process_wgpu_captures_nonblocking_for_output(
         &mut rt.scene,
         &mut rt.panel_host,
         Some(slot.output_id),
@@ -477,11 +471,9 @@ fn run_slot_wgpu_capture_pass(
         args.include_cursor,
         args.is_primary_capture_slot,
     );
-    if used_scanout_target {
-        // Ensure wgpu's layout tracker returns the slot to COLOR_ATTACHMENT_OPTIMAL if a
-        // COPY_SRC or TEXTURE_BINDING capture pass transitioned its Vulkan layout.
-        restore_color_attachment_layout(rt.panel_host.context(), scanout_slot.view());
-    }
+    used_scanout_target
+        .then(|| encode_scanout_restore_color_target(rt.panel_host.context(), scanout_slot))
+        .flatten()
 }
 
 fn prepare_post_capture_release_signal(
@@ -512,12 +504,13 @@ fn submit_post_capture_release(
     rt: &mut DrmRuntime,
     slot: &mut DrmOutputSlot,
     client_syncs: &[SurfaceSyncPoints],
-    work: (Option<wgpu::CommandBuffer>, Option<ReleaseSyncHandle>),
+    work: ([Option<wgpu::CommandBuffer>; 2], Option<ReleaseSyncHandle>),
 ) -> Result<StageBExplicitSyncOutcome, CompositedFrameError> {
-    let (post_capture_release, post_capture_signal) = work;
+    let (cmds, post_capture_signal) = work;
     let Some(sig_handle) = post_capture_signal else {
-        if let Some(cmd) = post_capture_release {
-            let _ = rt.panel_host.context().queue().submit([cmd]);
+        let batch: Vec<wgpu::CommandBuffer> = cmds.into_iter().flatten().collect();
+        if !batch.is_empty() {
+            let _ = rt.panel_host.context().queue().submit(batch);
         }
         return Ok(StageBExplicitSyncOutcome::NotSignaled);
     };
@@ -525,7 +518,7 @@ fn submit_post_capture_release(
     let requested_signal = !sig_handle.is_noop();
     match rt.explicit_sync.submit_wgpu_with_sync(
         rt.panel_host.context(),
-        post_capture_release,
+        cmds.into_iter().flatten(),
         Vec::new(),
         Some(sig_handle),
     ) {

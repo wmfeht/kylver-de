@@ -307,11 +307,12 @@ fn glassy_bar_blur_region_uses_visible_input_region_instead_of_shadow_bleed() {
             input_rect: Some((0, 0, 1920, 30)),
         },
     );
+    assert_eq!(docked.blur_regions.len(), 1);
     assert_eq!(
         (
             docked.rect,
-            docked.blur_region.rect,
-            docked.blur_region.corner_radius_px
+            docked.blur_regions[0].rect,
+            docked.blur_regions[0].corner_radius_px
         ),
         (
             Rect::new(0.0, 0.0, 1920.0, 76.0),
@@ -319,7 +320,7 @@ fn glassy_bar_blur_region_uses_visible_input_region_instead_of_shadow_bleed() {
             0.0
         )
     );
-    assert!(docked.blur_region.blur_px > 0);
+    assert!(docked.blur_regions[0].blur_px > 0);
 
     // 2. Floating Glassy Top bar with side bleed (1920x84), input_region (10, 8, 1900, 30).
     let float_spec = commit_bar_input_region_and_build_spec(
@@ -331,14 +332,15 @@ fn glassy_bar_blur_region_uses_visible_input_region_instead_of_shadow_bleed() {
             input_rect: Some((10, 8, 1900, 30)),
         },
     );
+    assert_eq!(float_spec.blur_regions.len(), 1);
     assert_eq!(
-        (float_spec.rect, float_spec.blur_region.rect),
+        (float_spec.rect, float_spec.blur_regions[0].rect),
         (
             Rect::new(0.0, 0.0, 1920.0, 84.0),
             Rect::new(10.0, 8.0, 1900.0, 30.0)
         )
     );
-    assert!(float_spec.blur_region.corner_radius_px > 0.0);
+    assert!(float_spec.blur_regions[0].corner_radius_px > 0.0);
 
     // 3. Clearing input_region back to None falls back cleanly to full panel geometry.
     let fb_spec = commit_bar_input_region_and_build_spec(
@@ -350,10 +352,11 @@ fn glassy_bar_blur_region_uses_visible_input_region_instead_of_shadow_bleed() {
             input_rect: None,
         },
     );
+    assert_eq!(fb_spec.blur_regions.len(), 1);
     assert_eq!(
         (
-            fb_spec.blur_region.rect,
-            fb_spec.blur_region.corner_radius_px
+            fb_spec.blur_regions[0].rect,
+            fb_spec.blur_regions[0].corner_radius_px
         ),
         (Rect::new(0.0, 0.0, 1920.0, 30.0), 0.0)
     );

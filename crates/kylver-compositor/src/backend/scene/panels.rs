@@ -28,7 +28,7 @@ pub(super) struct PanelDrawSpec {
     pub(super) panel_id: PanelId,
     pub(super) layer: PanelLayer,
     pub(super) rect: Rect,
-    pub(super) blur_region: BackdropBlurRegion,
+    pub(super) blur_regions: Vec<BackdropBlurRegion>,
 }
 
 /// Output-scoped context for filtering visible shell panels.
@@ -530,40 +530,45 @@ pub(super) fn collect_visible_panel_draws_for_output(
     out
 }
 
-fn extract_input_region_bounds(panel: &ShellPanelRecord) -> Option<(i32, i32, i32, i32)> {
+const MAX_PANEL_BLUR_REGIONS: usize = 16;
+
+enum CommittedInputRegion {
+    Unset,
+    Explicit(Vec<(i32, i32, i32, i32)>),
+}
+
+fn extract_committed_input_region(panel: &ShellPanelRecord) -> CommittedInputRegion {
     with_states(&panel.surface, |states| {
         let mut guard = states.cached_state.get::<SurfaceAttributes>();
-        let region = guard.current().input_region.as_ref()?;
-        let (mut min_x, mut min_y, mut max_x, mut max_y) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
-        for (kind, r) in &region.rects {
-            let positive = r.size.w > 0 && r.size.h > 0;
-            if !matches!(kind, RectangleKind::Add) || !positive {
-                continue;
-            }
-            min_x = min_x.min(r.loc.x);
-            min_y = min_y.min(r.loc.y);
-            max_x = max_x.max(r.loc.x.saturating_add(r.size.w));
-            max_y = max_y.max(r.loc.y.saturating_add(r.size.h));
-        }
-        (min_x < max_x && min_y < max_y).then_some((min_x, min_y, max_x - min_x, max_y - min_y))
+        let Some(region) = guard.current().input_region.as_ref() else {
+            return CommittedInputRegion::Unset;
+        };
+        let rects = region
+            .rects
+            .iter()
+            .filter_map(|(kind, r)| {
+                let positive = r.size.w > 0 && r.size.h > 0;
+                (matches!(kind, RectangleKind::Add) && positive)
+                    .then_some((r.loc.x, r.loc.y, r.size.w, r.size.h))
+            })
+            .collect();
+        CommittedInputRegion::Explicit(rects)
     })
 }
 
-/// Resolves the visible bar chrome rectangle for a `PanelRole::Bar` surface's backdrop blur.
-///
-/// When a status bar expands `panel.geometry` to carry transparent shadow/glow bleed margins,
-/// `kylver-shell` commits a `wl_surface.set_input_region` bounding strictly the visible bar strip.
-/// Translating the union of positive `RectangleKind::Add` rects in that committed input region by
-/// `(panel.geometry.x, panel.geometry.y)` (clamped to `panel.geometry`) keeps compositor frosted
-/// glass strictly behind the bar pill instead of blurring the shadow bleed area, and preserves
-/// rounded corners on floating Glassy bars whose expanded bleed reaches full output width.
-fn clamp_panel_local_rect(
-    panel: &ShellPanelRecord,
-    local_x: i32,
-    local_y: i32,
-    local_w: i32,
-    local_h: i32,
-) -> Option<Rect> {
+struct BlurRectSpec {
+    rect: Rect,
+    corner_radius_override: Option<f32>,
+}
+
+struct BlurRegionContext<'a> {
+    effective_glass: PanelGlassSpec,
+    tokens: &'a SemanticTokens,
+    logical_output_size: (u32, u32),
+}
+
+fn clamp_panel_local_rect(panel: &ShellPanelRecord, local: (i32, i32, i32, i32)) -> Option<Rect> {
+    let (local_x, local_y, local_w, local_h) = local;
     let x0 = panel
         .geometry
         .x
@@ -595,15 +600,124 @@ fn clamp_panel_local_rect(
         .then(|| Rect::new(x0 as f32, y0 as f32, (x1 - x0) as f32, (y1 - y0) as f32))
 }
 
-pub(super) fn bar_chrome_blur_rect(panel: &ShellPanelRecord) -> Rect {
-    let full = panel_geometry_rect(panel);
-    if panel.role != PanelRole::Bar {
-        return full;
+const FULL_OUTPUT_ROUNDING_TOLERANCE: u32 = 1;
+
+fn rect_covers_output(rect: Rect, logical_output_size: (u32, u32)) -> bool {
+    let min_w = logical_output_size
+        .0
+        .saturating_sub(FULL_OUTPUT_ROUNDING_TOLERANCE)
+        .max(1) as f32;
+    let min_h = logical_output_size
+        .1
+        .saturating_sub(FULL_OUTPUT_ROUNDING_TOLERANCE)
+        .max(1) as f32;
+    rect.width >= min_w && rect.height >= min_h
+}
+
+fn is_full_output_geometry(panel: &ShellPanelRecord, logical_output_size: (u32, u32)) -> bool {
+    rect_covers_output(panel_geometry_rect(panel), logical_output_size)
+}
+
+fn union_rects(rects: &[Rect]) -> Option<Rect> {
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for r in rects {
+        min_x = min_x.min(r.x);
+        min_y = min_y.min(r.y);
+        max_x = max_x.max(r.x + r.width);
+        max_y = max_y.max(r.y + r.height);
     }
-    let Some((lx, ly, lw, lh)) = extract_input_region_bounds(panel) else {
-        return full;
-    };
-    clamp_panel_local_rect(panel, lx, ly, lw, lh).unwrap_or(full)
+    (min_x < max_x && min_y < max_y).then(|| Rect::new(min_x, min_y, max_x - min_x, max_y - min_y))
+}
+
+fn resolve_input_region_blur_rects(
+    panel: &ShellPanelRecord,
+    raw_rects: &[(i32, i32, i32, i32)],
+    logical_output_size: (u32, u32),
+) -> Vec<Rect> {
+    let clamped: Vec<Rect> = raw_rects
+        .iter()
+        .filter_map(|&local| clamp_panel_local_rect(panel, local))
+        .collect();
+    if clamped.is_empty() {
+        return Vec::new();
+    }
+    if panel.role == PanelRole::Bar {
+        return union_rects(&clamped).into_iter().collect();
+    }
+    // Non-bar full-output input rects are click-catchers, never chrome cards.
+    let filtered: Vec<Rect> = clamped
+        .into_iter()
+        .filter(|&r| !rect_covers_output(r, logical_output_size))
+        .collect();
+    if filtered.len() <= MAX_PANEL_BLUR_REGIONS {
+        return filtered;
+    }
+    union_rects(&filtered)
+        .filter(|&r| !rect_covers_output(r, logical_output_size))
+        .into_iter()
+        .collect()
+}
+
+fn resolve_panel_blur_rects(
+    panel: &ShellPanelRecord,
+    logical_output_size: (u32, u32),
+    custom_override: Option<(i32, i32, u32, u32, u32)>,
+) -> Vec<BlurRectSpec> {
+    let custom = custom_override.or_else(|| {
+        panel
+            .custom_blur_rect
+            .map(|c| (c.x, c.y, c.width, c.height, c.corner_radius_px))
+    });
+    if let Some((cx, cy, cw, ch, cr)) = custom {
+        if cw == 0 || ch == 0 {
+            return Vec::new();
+        }
+        let local = (
+            cx,
+            cy,
+            i32::try_from(cw).unwrap_or(i32::MAX),
+            i32::try_from(ch).unwrap_or(i32::MAX),
+        );
+        return clamp_panel_local_rect(panel, local)
+            .filter(|&rect| {
+                panel.role == PanelRole::Bar || !rect_covers_output(rect, logical_output_size)
+            })
+            .map(|rect| BlurRectSpec {
+                rect,
+                corner_radius_override: Some(cr as f32),
+            })
+            .into_iter()
+            .collect();
+    }
+
+    match extract_committed_input_region(panel) {
+        CommittedInputRegion::Explicit(raw_rects) => {
+            resolve_input_region_blur_rects(panel, &raw_rects, logical_output_size)
+                .into_iter()
+                .map(|rect| BlurRectSpec {
+                    rect,
+                    corner_radius_override: None,
+                })
+                .collect()
+        }
+        CommittedInputRegion::Unset => {
+            // Full-output non-bar overlays without an explicit blur or input region must never
+            // blur the desktop behind them.
+            if panel.role != PanelRole::Bar && is_full_output_geometry(panel, logical_output_size) {
+                return Vec::new();
+            }
+            if panel.geometry.width == 0 || panel.geometry.height == 0 {
+                return Vec::new();
+            }
+            vec![BlurRectSpec {
+                rect: panel_geometry_rect(panel),
+                corner_radius_override: None,
+            }]
+        }
+    }
 }
 
 fn panel_wants_shadow(
@@ -616,98 +730,41 @@ fn panel_wants_shadow(
     floating_layer && not_edge_spanning && !is_capture_ui_panel(panel)
 }
 
-fn resolve_panel_blur_rect(
-    panel: &ShellPanelRecord,
-    custom_override: Option<(i32, i32, u32, u32, u32)>,
-) -> (Rect, Option<f32>) {
-    let custom = custom_override.or_else(|| {
-        panel
-            .custom_blur_rect
-            .map(|c| (c.x, c.y, c.width, c.height, c.corner_radius_px))
-    });
-    if let Some((cx, cy, cw, ch, cr)) = custom
-        && cw > 0
-        && ch > 0
-        && let Some(clamped) = clamp_panel_local_rect(
-            panel,
-            cx,
-            cy,
-            i32::try_from(cw).unwrap_or(i32::MAX),
-            i32::try_from(ch).unwrap_or(i32::MAX),
-        )
-    {
-        return (clamped, Some(cr as f32));
-    }
-    (bar_chrome_blur_rect(panel), None)
-}
-
-pub(super) fn build_panel_draw_spec(
-    panel: &ShellPanelRecord,
-    effective_glass: PanelGlassSpec,
-    tokens: &SemanticTokens,
-    logical_output_size: (u32, u32),
-) -> PanelDrawSpec {
-    build_panel_draw_spec_inner(panel, effective_glass, tokens, logical_output_size, None)
-}
-
-#[cfg(test)]
-pub(super) fn build_panel_draw_spec_with_custom_blur_for_test(
-    panel: &ShellPanelRecord,
-    effective_glass: PanelGlassSpec,
-    tokens: &SemanticTokens,
-    logical_output_size: (u32, u32),
-    custom_blur: (i32, i32, u32, u32, u32),
-) -> PanelDrawSpec {
-    build_panel_draw_spec_inner(
-        panel,
-        effective_glass,
-        tokens,
-        logical_output_size,
-        Some(custom_blur),
-    )
-}
-
-fn build_panel_draw_spec_inner(
-    panel: &ShellPanelRecord,
-    effective_glass: PanelGlassSpec,
-    tokens: &SemanticTokens,
-    logical_output_size: (u32, u32),
-    custom_override: Option<(i32, i32, u32, u32, u32)>,
-) -> PanelDrawSpec {
-    let rect = panel_geometry_rect(panel);
-    let (blur_rect, custom_corner_radius) = resolve_panel_blur_rect(panel, custom_override);
-    let eval_w = if custom_corner_radius.is_some() {
-        blur_rect.width
-    } else {
-        panel.geometry.width as f32
-    };
-    let eval_h = if custom_corner_radius.is_some() {
-        blur_rect.height
-    } else {
-        panel.geometry.height as f32
-    };
-
-    let spans_axis = blur_rect.width >= logical_output_size.0 as f32
-        || blur_rect.height >= logical_output_size.1 as f32;
-    let is_full_width_bar = panel.role == PanelRole::Bar && spans_axis;
-    let is_fullscreen_panel =
-        eval_w >= logical_output_size.0 as f32 && eval_h >= logical_output_size.1 as f32;
-
-    let corner_radius_px = if let Some(radius) = custom_corner_radius {
-        radius
-    } else if is_full_width_bar || is_fullscreen_panel {
-        0.0
+fn default_panel_corner_radius(panel: &ShellPanelRecord, tokens: &SemanticTokens) -> f32 {
+    if panel.role == PanelRole::Notification {
+        tokens.scaled_radius(12.0)
     } else {
         tokens.scaled_radius(tokens.base_radius * 2.0)
+    }
+}
+
+fn build_single_blur_region(
+    panel: &ShellPanelRecord,
+    spec: BlurRectSpec,
+    ctx: &BlurRegionContext<'_>,
+) -> BackdropBlurRegion {
+    let spans_axis = spec.rect.width >= ctx.logical_output_size.0 as f32
+        || spec.rect.height >= ctx.logical_output_size.1 as f32;
+    let is_full_width_bar = panel.role == PanelRole::Bar && spans_axis;
+    let is_fullscreen_panel = rect_covers_output(spec.rect, ctx.logical_output_size);
+
+    let corner_radius_px = if is_fullscreen_panel {
+        0.0
+    } else if let Some(radius) = spec.corner_radius_override {
+        radius
+    } else if is_full_width_bar {
+        0.0
+    } else {
+        default_panel_corner_radius(panel, ctx.tokens)
     };
 
     let base_tint = match panel.layer {
-        PanelLayer::Bar => tokens.surface.bar,
-        PanelLayer::Top | PanelLayer::Overlay => tokens.surface.overlay,
-        PanelLayer::Background | PanelLayer::Bottom => tokens.surface.raised,
-        _ => tokens.surface.overlay,
+        PanelLayer::Bar => ctx.tokens.surface.bar,
+        PanelLayer::Top | PanelLayer::Overlay => ctx.tokens.surface.overlay,
+        PanelLayer::Background | PanelLayer::Bottom => ctx.tokens.surface.raised,
+        _ => ctx.tokens.surface.overlay,
     };
-    let glass_tint_alpha = (1.0 - tokens.transparency.surface_opacity).clamp(0.08, 0.35);
+    let glass_tint_alpha = (1.0 - ctx.tokens.transparency.surface_opacity).clamp(0.08, 0.35);
     let tint = Rgba {
         r: base_tint.r,
         g: base_tint.g,
@@ -723,26 +780,68 @@ fn build_panel_draw_spec_inner(
         b: 0.0,
         a: shadow_alpha,
     };
-    let mut effects = tokens.effects;
+    let mut effects = ctx.tokens.effects;
     if !wants_shadow {
         effects.shadow_blur = 0.0;
     }
 
-    let blur_region = BackdropBlurRegion::from_tokens(
-        blur_rect,
+    BackdropBlurRegion::from_tokens(
+        spec.rect,
         corner_radius_px,
-        effective_glass,
-        &tokens.transparency,
+        ctx.effective_glass,
+        &ctx.tokens.transparency,
         &effects,
         tint,
         shadow_color,
-    );
+    )
+}
+
+pub(super) fn build_panel_draw_spec(
+    panel: &ShellPanelRecord,
+    effective_glass: PanelGlassSpec,
+    tokens: &SemanticTokens,
+    logical_output_size: (u32, u32),
+) -> PanelDrawSpec {
+    let ctx = BlurRegionContext {
+        effective_glass,
+        tokens,
+        logical_output_size,
+    };
+    build_panel_draw_spec_inner(panel, &ctx, None)
+}
+
+#[cfg(test)]
+pub(super) fn build_panel_draw_spec_with_custom_blur_for_test(
+    panel: &ShellPanelRecord,
+    effective_glass: PanelGlassSpec,
+    tokens: &SemanticTokens,
+    logical_output_size: (u32, u32),
+    custom_blur: (i32, i32, u32, u32, u32),
+) -> PanelDrawSpec {
+    let ctx = BlurRegionContext {
+        effective_glass,
+        tokens,
+        logical_output_size,
+    };
+    build_panel_draw_spec_inner(panel, &ctx, Some(custom_blur))
+}
+
+fn build_panel_draw_spec_inner(
+    panel: &ShellPanelRecord,
+    ctx: &BlurRegionContext<'_>,
+    custom_override: Option<(i32, i32, u32, u32, u32)>,
+) -> PanelDrawSpec {
+    let rect = panel_geometry_rect(panel);
+    let blur_regions = resolve_panel_blur_rects(panel, ctx.logical_output_size, custom_override)
+        .into_iter()
+        .map(|spec| build_single_blur_region(panel, spec, ctx))
+        .collect();
 
     PanelDrawSpec {
         panel_id: panel.id,
         layer: panel.paint_layer(),
         rect,
-        blur_region,
+        blur_regions,
     }
 }
 

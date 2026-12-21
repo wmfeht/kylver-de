@@ -21,6 +21,7 @@ impl RuneSurfaceState {
             panel_to_surface: BTreeMap::new(),
             removed_panel_ids: Vec::new(),
             pending_frame_dones: Vec::new(),
+            atlas_resync_needed: false,
         }
     }
 
@@ -113,9 +114,22 @@ impl RuneSurfaceState {
         std::mem::take(&mut self.removed_panel_ids)
     }
 
+    pub fn mark_atlas_resync_needed(&mut self) {
+        self.atlas_resync_needed = true;
+    }
+
+    pub fn flush_pending_atlas_resync(&mut self) -> bool {
+        if !self.atlas_resync_needed {
+            return false;
+        }
+        self.send_gpu_reset();
+        true
+    }
+
     /// Broadcasts `gpu_reset()` to all live `kylver_rune_surface_manager_v1` globals after host
     /// GPU recovery.
     pub fn send_gpu_reset(&mut self) {
+        self.atlas_resync_needed = false;
         self.managers.retain(|(_, mgr)| mgr.is_alive());
         for (_, manager) in &self.managers {
             manager.gpu_reset();

@@ -201,3 +201,49 @@ fn open_settings_ui_and_launcher_calls_dispatch_open_settings_action() {
 
     check_settings_actions(&rx);
 }
+
+#[test]
+fn bluetooth_service_calls_validate_args_and_fail_fast_when_offline() {
+    let (bridge, _hub, _rx) = make_bridge();
+
+    let status = bridge
+        .service_call(
+            "kylver.bluetooth",
+            ServiceDomain::Bluetooth,
+            "status",
+            json!({}),
+        )
+        .expect("bluetooth status");
+    assert_eq!(status["available"], json!(false));
+
+    for (method, params) in [
+        ("set_powered", json!({ "powered": true })),
+        ("set_discovery", json!({ "discovering": true })),
+        ("connect", json!({ "address": "AA:BB:CC:DD:EE:01" })),
+        ("disconnect", json!({ "address": "AA:BB:CC:DD:EE:01" })),
+        ("pair", json!({ "address": "AA:BB:CC:DD:EE:01" })),
+        ("remove", json!({ "address": "AA:BB:CC:DD:EE:01" })),
+        (
+            "set_trusted",
+            json!({ "address": "AA:BB:CC:DD:EE:01", "trusted": true }),
+        ),
+    ] {
+        let err = bridge
+            .service_call("kylver.bluetooth", ServiceDomain::Bluetooth, method, params)
+            .expect_err("offline bluetooth mutation must fail fast");
+        assert!(
+            matches!(err, HostError::OperationFailed(_)),
+            "expected OperationFailed for {method}, got {err:?}"
+        );
+    }
+
+    let bad_arg = bridge
+        .service_call(
+            "kylver.bluetooth",
+            ServiceDomain::Bluetooth,
+            "connect",
+            json!({}),
+        )
+        .expect_err("missing address must fail with InvalidArgument");
+    assert!(matches!(bad_arg, HostError::InvalidArgument(_)));
+}

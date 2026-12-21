@@ -54,6 +54,7 @@ enum ShellEvent {
     Snapshot,
     Theme,
     HdrSnapshot,
+    KeybindsSnapshot,
 }
 
 pub(super) fn send_state_snapshot(manager: &KylverShellManagerV1, json: &str) {
@@ -70,6 +71,12 @@ pub(super) fn send_hdr_state_snapshot(manager: &KylverShellManagerV1, json: &str
     }
 }
 
+pub(super) fn send_keybinds_snapshot(manager: &KylverShellManagerV1, json: &str) {
+    if manager.version() >= 8 {
+        send_event(manager, ShellEvent::KeybindsSnapshot, json);
+    }
+}
+
 fn send_event(manager: &KylverShellManagerV1, event: ShellEvent, payload: &str) {
     let bytes = payload.as_bytes();
     if bytes.len() <= MAX_INLINE_SHELL_REPLY_BYTES {
@@ -77,6 +84,7 @@ fn send_event(manager: &KylverShellManagerV1, event: ShellEvent, payload: &str) 
             ShellEvent::Snapshot => manager.state_snapshot(payload.to_owned()),
             ShellEvent::Theme => manager.theme_changed(payload.to_owned()),
             ShellEvent::HdrSnapshot => manager.hdr_state_snapshot(payload.to_owned()),
+            ShellEvent::KeybindsSnapshot => manager.keybinds_snapshot(payload.to_owned()),
         }
         return;
     }
@@ -88,12 +96,14 @@ fn send_large_event(manager: &KylverShellManagerV1, event: ShellEvent, bytes: &[
         ShellEvent::Snapshot => (c"kylver-state-snapshot", "state_snapshot"),
         ShellEvent::Theme => (c"kylver-theme-changed", "theme_changed"),
         ShellEvent::HdrSnapshot => (c"kylver-hdr-state-snapshot", "hdr_state_snapshot"),
+        ShellEvent::KeybindsSnapshot => (c"kylver-keybinds-snapshot", "keybinds_snapshot"),
     };
     match write_shell_event_memfd(name, bytes) {
         Ok((file, byte_size)) => match event {
             ShellEvent::Snapshot => manager.state_snapshot_fd(file.as_fd(), byte_size),
             ShellEvent::Theme => manager.theme_changed_fd(file.as_fd(), byte_size),
             ShellEvent::HdrSnapshot => manager.hdr_state_snapshot_fd(file.as_fd(), byte_size),
+            ShellEvent::KeybindsSnapshot => manager.keybinds_snapshot_fd(file.as_fd(), byte_size),
         },
         Err(err) => {
             warn!(

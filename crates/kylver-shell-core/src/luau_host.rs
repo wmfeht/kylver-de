@@ -334,6 +334,13 @@ impl RealHostBridge {
             .as_ref()
             .and_then(Weak::upgrade)
     }
+
+    pub(super) fn weak_extensions(&self) -> Option<Weak<Mutex<ExtensionManager>>> {
+        self.extensions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
 }
 
 impl HostBridge for RealHostBridge {

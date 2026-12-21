@@ -1187,3 +1187,365 @@ fn image_copy_toggle_hdr_to_sdr_resyncs_session_constraints() {
             .any(|(fourcc, _)| *fourcc == DRM_FORMAT_XBGR2101010)
     );
 }
+
+#[test]
+fn paint_cursors_pointer_motion_preserves_hw_cursor_plane_and_isolates_outputs() {
+    let (mut display, mut state) = init_test_compositor(160, 120);
+    let primary_id = state.core.focused_output();
+    let second_id = add_removable_output(&mut state); // DP-2 at x=320, y=0, 160x100
+    let mut cap = connect(&mut display, &mut state);
+    let qh = cap.queue.handle();
+    let out_mgr = cap.state.output_source_mgr.clone().expect("output mgr");
+    let copy_mgr = cap.state.copy_mgr.clone().expect("copy mgr");
+    let shm = cap.state.shm.clone().expect("shm");
+    let wl_out2 = cap.state.outputs[1].clone();
+    let src2 = out_mgr.create_source(&wl_out2, &qh, ());
+    let slot2 = cap.state.alloc_session_slot();
+    let sess2 = copy_mgr.create_session(
+        &src2,
+        ext_image_copy_capture_manager_v1::Options::PaintCursors,
+        &qh,
+        slot2,
+    );
+    cap.pump(&mut display, &mut state);
+
+    // Per-output helpers isolate DP-2 capture from primary output.
+    assert!(!state.has_active_output_image_copy_captures_for_output(primary_id));
+    assert!(state.has_active_output_image_copy_captures_for_output(second_id));
+
+    // Deliver initial frame on DP-2 so session starts clean.
+    let (_f1, _p1, buf1) =
+        create_shm_buffer(&shm, &qh, (160, 100), (wl_shm::Format::Argb8888, [0; 4]));
+    let f1_slot = cap.state.alloc_frame_slot();
+    let f1 = sess2.create_frame(&qh, f1_slot);
+    f1.attach_buffer(&buf1);
+    f1.capture();
+    cap.pump(&mut display, &mut state);
+    state.process_headless_captures();
+    cap.pump(&mut display, &mut state);
+    assert!(cap.state.frames[f1_slot].ready);
+    f1.destroy();
+
+    // Park frame 2 on DP-2.
+    let f2_slot = cap.state.alloc_frame_slot();
+    let f2 = sess2.create_frame(&qh, f2_slot);
+    f2.attach_buffer(&buf1);
+    f2.capture();
+    cap.pump(&mut display, &mut state);
+    let _ = state.take_needs_redraw();
+
+    // Moving cursor on primary output (x=20, y=20) must NOT dirty DP-2 or set needs_redraw.
+    state.apply_pointer_motion((20.0, 20.0).into(), 10);
+    assert!(!state.has_due_image_copy_captures());
+    assert!(!state.has_due_output_image_copy_captures_for_output(second_id));
+    assert!(!state.take_needs_redraw());
+
+    // Repeated sync_image_copy_cursors with no move/shape change must NOT dirty DP-2.
+    state.sync_image_copy_cursors();
+    assert!(!state.has_due_image_copy_captures());
+    assert!(!state.take_needs_redraw());
+
+    // Moving cursor INTO DP-2 (x=340, y=20) MUST dirty DP-2. (Crossing outputs changes
+    // focused_output; staying on DP-2 below verifies pure motion preserves needs_redraw = false.)
+    state.apply_pointer_motion((340.0, 20.0).into(), 20);
+    assert!(state.has_due_output_image_copy_captures_for_output(second_id));
+    assert!(!state.has_due_output_image_copy_captures_for_output(primary_id));
+    let _ = state.take_needs_redraw();
+
+    // Fulfill frame 2, park frame 3, then move WITHIN DP-2 (340,20 -> 360,25): MUST dirty DP-2
+    // WITHOUT setting global needs_redraw (preserving DRM cursor-plane-only atomic moves!).
+    state.process_headless_captures();
+    cap.pump(&mut display, &mut state);
+    assert!(cap.state.frames[f2_slot].ready);
+    f2.destroy();
+    let f3_slot = cap.state.alloc_frame_slot();
+    let f3 = sess2.create_frame(&qh, f3_slot);
+    f3.attach_buffer(&buf1);
+    f3.capture();
+    cap.pump(&mut display, &mut state);
+    let _ = state.take_needs_redraw();
+    assert!(!state.has_due_image_copy_captures());
+
+    state.apply_pointer_motion((360.0, 25.0).into(), 25);
+    assert!(state.has_due_output_image_copy_captures_for_output(second_id));
+    assert!(!state.take_needs_redraw());
+
+    // Fulfill frame 3, park frame 4, then leave DP-2: leaving MUST dirty DP-2 once so no
+    // frozen cursor ghost remains!
+    state.process_headless_captures();
+    cap.pump(&mut display, &mut state);
+    assert!(cap.state.frames[f3_slot].ready);
+    f3.destroy();
+    let f4_slot = cap.state.alloc_frame_slot();
+    let f4 = sess2.create_frame(&qh, f4_slot);
+    f4.attach_buffer(&buf1);
+    f4.capture();
+    cap.pump(&mut display, &mut state);
+    let _ = state.take_needs_redraw();
+    assert!(!state.has_due_image_copy_captures());
+
+    state.apply_pointer_motion((20.0, 20.0).into(), 30);
+    assert!(state.has_due_output_image_copy_captures_for_output(second_id));
+    f4.destroy();
+}
+
+#[test]
+fn nonblocking_image_copy_delivers_async_shm_and_aborts_on_lock() {
+    let _gpu = crate::backend::scene::scene_gpu_guard();
+    let (mut display, mut state) = init_test_compositor(128, 96);
+    let ctx = VulkanHostContext::new().expect("VulkanHostContext");
+    let mut panel_host = MemfdPanelHost::new_internal_texture(ctx);
+    let mut scene_host = StageBSceneHost::new(panel_host.context()).expect("StageBSceneHost");
+
+    let mut cap = connect(&mut display, &mut state);
+    let qh = cap.queue.handle();
+    let out_mgr = cap.state.output_source_mgr.clone().expect("output mgr");
+    let copy_mgr = cap.state.copy_mgr.clone().expect("copy mgr");
+    let shm = cap.state.shm.clone().expect("shm");
+    let wl_out = cap.state.outputs[0].clone();
+    let src = out_mgr.create_source(&wl_out, &qh, ());
+    let slot = cap.state.alloc_session_slot();
+    let sess = copy_mgr.create_session(
+        &src,
+        ext_image_copy_capture_manager_v1::Options::empty(),
+        &qh,
+        slot,
+    );
+    cap.pump(&mut display, &mut state);
+
+    let (mut file1, _pool1, buf1) =
+        create_shm_buffer(&shm, &qh, (128, 96), (wl_shm::Format::Xrgb8888, [0; 4]));
+    let f1_slot = cap.state.alloc_frame_slot();
+    let f1 = sess.create_frame(&qh, f1_slot);
+    f1.attach_buffer(&buf1);
+    f1.capture();
+    cap.pump(&mut display, &mut state);
+
+    let out_id = state.core.focused_output();
+    state.process_image_copy_captures_nonblocking_for_output(
+        &mut scene_host,
+        &mut panel_host,
+        Some(out_id),
+        None,
+        false,
+        true,
+    );
+    assert!(state.image_capture.has_async_shm_in_flight());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while state.image_capture.has_async_shm_in_flight() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out draining async SHM image-copy frame"
+        );
+        state.poll_async_image_copy_captures(&mut scene_host, &panel_host);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    cap.pump(&mut display, &mut state);
+    assert!(cap.state.frames[f1_slot].ready);
+    assert!(cap.state.frames[f1_slot].failed.is_none());
+    let px = read_shm_pixel(&mut file1, 128, 16, 16);
+    assert_ne!(px, [0, 0, 0, 0]);
+    f1.destroy();
+
+    // Queue frame 2, then lock session while async SHM copy is in flight: must fail cleanly
+    // with FailureReason::Unknown and write ZERO pixels.
+    state.image_capture.mark_output_dirty("kylver-0");
+    let (mut file2, _pool2, buf2) =
+        create_shm_buffer(&shm, &qh, (128, 96), (wl_shm::Format::Xrgb8888, [0; 4]));
+    let f2_slot = cap.state.alloc_frame_slot();
+    let f2 = sess.create_frame(&qh, f2_slot);
+    f2.attach_buffer(&buf2);
+    f2.capture();
+    cap.pump(&mut display, &mut state);
+
+    state.process_image_copy_captures_nonblocking_for_output(
+        &mut scene_host,
+        &mut panel_host,
+        Some(out_id),
+        None,
+        false,
+        true,
+    );
+    assert!(state.image_capture.has_async_shm_in_flight());
+    state.dispatch(kylver_core::Action::LockSession);
+    let lock_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        state.poll_async_image_copy_captures(&mut scene_host, &panel_host);
+        if scene_host.shm_capture_readback.in_flight_count() == 0 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < lock_deadline,
+            "timed out discarding orphaned async SHM slot while locked"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(!state.image_capture.has_async_shm_in_flight());
+    assert_eq!(scene_host.shm_capture_readback.in_flight_count(), 0);
+    cap.pump(&mut display, &mut state);
+    assert_eq!(
+        cap.state.frames[f2_slot].failed,
+        Some(ext_image_copy_capture_frame_v1::FailureReason::Unknown)
+    );
+    assert!(!cap.state.frames[f2_slot].ready);
+    assert_eq!(read_shm_pixel(&mut file2, 128, 16, 16), [0, 0, 0, 0]);
+    f2.destroy();
+
+    state.dispatch(kylver_core::Action::SessionUnlocked);
+    state.image_capture.mark_output_dirty("kylver-0");
+    let (mut file3, _pool3, buf3) =
+        create_shm_buffer(&shm, &qh, (128, 96), (wl_shm::Format::Xrgb8888, [0; 4]));
+    let f3_slot = cap.state.alloc_frame_slot();
+    let f3 = sess.create_frame(&qh, f3_slot);
+    f3.attach_buffer(&buf3);
+    f3.capture();
+    cap.pump(&mut display, &mut state);
+
+    state.process_image_copy_captures_nonblocking_for_output(
+        &mut scene_host,
+        &mut panel_host,
+        Some(out_id),
+        None,
+        false,
+        true,
+    );
+    assert!(state.image_capture.has_async_shm_in_flight());
+    let recover_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while state.image_capture.has_async_shm_in_flight()
+        || scene_host.shm_capture_readback.in_flight_count() > 0
+    {
+        assert!(
+            std::time::Instant::now() < recover_deadline,
+            "timed out draining recovered async SHM frame after unlock"
+        );
+        state.poll_async_image_copy_captures(&mut scene_host, &panel_host);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    cap.pump(&mut display, &mut state);
+    assert!(cap.state.frames[f3_slot].ready);
+    assert!(cap.state.frames[f3_slot].failed.is_none());
+    assert_ne!(read_shm_pixel(&mut file3, 128, 16, 16), [0, 0, 0, 0]);
+    f3.destroy();
+}
+
+#[test]
+fn nonblocking_image_copy_discards_stale_generation_after_immediate_unlock() {
+    let _gpu = crate::backend::scene::scene_gpu_guard();
+    let (mut display, mut state) = init_test_compositor(128, 96);
+    let ctx = VulkanHostContext::new().expect("VulkanHostContext");
+    let mut panel_host = MemfdPanelHost::new_internal_texture(ctx);
+    let mut scene_host = StageBSceneHost::new(panel_host.context()).expect("StageBSceneHost");
+
+    let mut cap = connect(&mut display, &mut state);
+    let qh = cap.queue.handle();
+    let out_mgr = cap.state.output_source_mgr.clone().expect("output mgr");
+    let copy_mgr = cap.state.copy_mgr.clone().expect("copy mgr");
+    let shm = cap.state.shm.clone().expect("shm");
+    let wl_out = cap.state.outputs[0].clone();
+    let src = out_mgr.create_source(&wl_out, &qh, ());
+    let slot = cap.state.alloc_session_slot();
+    let sess = copy_mgr.create_session(
+        &src,
+        ext_image_copy_capture_manager_v1::Options::empty(),
+        &qh,
+        slot,
+    );
+    cap.pump(&mut display, &mut state);
+
+    let (mut file1, _pool1, buf1) =
+        create_shm_buffer(&shm, &qh, (128, 96), (wl_shm::Format::Xrgb8888, [0; 4]));
+    let f1_slot = cap.state.alloc_frame_slot();
+    let f1 = sess.create_frame(&qh, f1_slot);
+    f1.attach_buffer(&buf1);
+    f1.capture();
+    cap.pump(&mut display, &mut state);
+
+    let out_id = state.core.focused_output();
+    state.process_image_copy_captures_nonblocking_for_output(
+        &mut scene_host,
+        &mut panel_host,
+        Some(out_id),
+        None,
+        false,
+        true,
+    );
+    assert!(state.image_capture.has_async_shm_in_flight());
+    state.dispatch(kylver_core::Action::LockSession);
+    state.image_capture.abort_all_for_session_lock();
+    state.dispatch(kylver_core::Action::SessionUnlocked);
+    cap.pump(&mut display, &mut state);
+    assert_eq!(
+        cap.state.frames[f1_slot].failed,
+        Some(ext_image_copy_capture_frame_v1::FailureReason::Unknown)
+    );
+    f1.destroy();
+    cap.pump(&mut display, &mut state);
+    assert!(scene_host.shm_capture_readback.in_flight_count() > 0);
+
+    state.image_capture.mark_output_dirty("kylver-0");
+    let (mut file2, _pool2, buf2) =
+        create_shm_buffer(&shm, &qh, (128, 96), (wl_shm::Format::Xrgb8888, [0; 4]));
+    let f2_slot = cap.state.alloc_frame_slot();
+    let f2 = sess.create_frame(&qh, f2_slot);
+    f2.attach_buffer(&buf2);
+    f2.capture();
+    cap.pump(&mut display, &mut state);
+
+    state.process_image_copy_captures_nonblocking_for_output(
+        &mut scene_host,
+        &mut panel_host,
+        Some(out_id),
+        None,
+        false,
+        true,
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while state.image_capture.has_async_shm_in_flight()
+        || scene_host.shm_capture_readback.in_flight_count() > 0
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out draining stale + recovered async SHM slots"
+        );
+        state.poll_async_image_copy_captures(&mut scene_host, &panel_host);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    cap.pump(&mut display, &mut state);
+    assert_eq!(read_shm_pixel(&mut file1, 128, 16, 16), [0, 0, 0, 0]);
+    assert!(cap.state.frames[f2_slot].ready);
+    assert!(cap.state.frames[f2_slot].failed.is_none());
+    assert_ne!(read_shm_pixel(&mut file2, 128, 16, 16), [0, 0, 0, 0]);
+    f2.destroy();
+}
+
+#[test]
+fn output_capture_helpers_ignore_cursor_only_sessions() {
+    let (mut display, mut state) = init_test_compositor(128, 96);
+    let mut cap = connect(&mut display, &mut state);
+    let qh = cap.queue.handle();
+    let out_mgr = cap.state.output_source_mgr.clone().expect("output mgr");
+    let copy_mgr = cap.state.copy_mgr.clone().expect("copy mgr");
+    let ptr = cap.state.pointer.clone().expect("wl_pointer");
+    let shm = cap.state.shm.clone().expect("wl_shm");
+    let wl_out = cap.state.outputs[0].clone();
+    let src = out_mgr.create_source(&wl_out, &qh, ());
+    let cur_slot = cap.state.alloc_cursor_slot();
+    let cur_sess = copy_mgr.create_pointer_cursor_session(&src, &ptr, &qh, cur_slot);
+    let inner_slot = cap.state.alloc_session_slot();
+    let inner_sess = cur_sess.get_capture_session(&qh, inner_slot);
+    cap.pump(&mut display, &mut state);
+
+    let (w, h) = cap.state.sessions[inner_slot].sizes[0];
+    let (_file, _pool, buf) =
+        create_shm_buffer(&shm, &qh, (w, h), (wl_shm::Format::Argb8888, [0; 4]));
+    let f_slot = cap.state.alloc_frame_slot();
+    let frame = inner_sess.create_frame(&qh, f_slot);
+    frame.attach_buffer(&buf);
+    frame.capture();
+    cap.pump(&mut display, &mut state);
+
+    let out_id = state.core.focused_output();
+    assert!(!state.has_active_output_image_copy_captures_for_output(out_id));
+    assert!(!state.has_due_output_image_copy_captures_for_output(out_id));
+    frame.destroy();
+}

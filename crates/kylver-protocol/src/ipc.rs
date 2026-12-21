@@ -2057,6 +2057,24 @@ pub struct InputSnapshot {
     pub devices: Vec<InputDeviceSummary>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeybindSummary {
+    #[serde(default)]
+    pub id: String,
+    pub chord: String,
+    #[serde(default)]
+    pub default_chord: String,
+    pub label: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub overridden: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<String>,
+}
+
 /// Live compositor state snapshot shared over `kylver_shell_v1.state_snapshot` and
 /// `kylverctl status`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

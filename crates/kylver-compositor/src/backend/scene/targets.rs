@@ -56,7 +56,8 @@ impl PooledRenderTarget {
             format: desc.format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                 | wgpu::TextureUsages::TEXTURE_BINDING
-                | wgpu::TextureUsages::COPY_SRC,
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -103,6 +104,10 @@ impl StageBSceneHost {
             wgpu::TextureFormat::Rgba8Unorm => {
                 (&mut self.capture_target, "kylver-stage-b-capture-target")
             }
+            wgpu::TextureFormat::Bgra8Unorm => (
+                &mut self.capture_bgra_target,
+                "kylver-stage-b-capture-bgra-target",
+            ),
             wgpu::TextureFormat::Rgba16Float => (
                 &mut self.capture_hdr_target,
                 "kylver-stage-b-capture-hdr-target",
@@ -139,6 +144,7 @@ impl StageBSceneHost {
     pub(super) fn return_capture_target(&mut self, target: PooledRenderTarget) {
         match target.format {
             wgpu::TextureFormat::Rgba8Unorm => self.capture_target = Some(target),
+            wgpu::TextureFormat::Bgra8Unorm => self.capture_bgra_target = Some(target),
             wgpu::TextureFormat::Rgba16Float => self.capture_hdr_target = Some(target),
             wgpu::TextureFormat::Rgb10a2Unorm => self.capture_pq10_target = Some(target),
             _ => {}
@@ -373,6 +379,9 @@ pub(super) fn submit_stage_b_commands(
                 scanout.acquire_slot,
                 active_dmabuf_textures,
             );
+            let release_was_defined = scanout
+                .release_slot
+                .map(kylver_gpu::ScanoutSlot::has_defined_contents);
             let post_barrier_cmd = encode_composited_release_barriers(
                 ctx,
                 scanout.release_slot,
@@ -382,7 +391,14 @@ pub(super) fn submit_stage_b_commands(
             let submitted_count = submit_cmds.iter().filter(|cmd| cmd.is_some()).count();
 
             if let Some(sync) = scanout.explicit_sync.take() {
-                submit_with_explicit_sync(ctx, submit_cmds, sync)?;
+                if let Err(err) = submit_with_explicit_sync(ctx, submit_cmds, sync) {
+                    if let (Some(slot), Some(was_defined)) =
+                        (scanout.release_slot, release_was_defined)
+                    {
+                        slot.rollback_contents_defined(was_defined);
+                    }
+                    return Err(err);
+                }
             } else {
                 let _submission = ctx.queue().submit(submit_cmds.into_iter().flatten());
             }
@@ -401,15 +417,42 @@ pub(super) struct CaptureReuseQuery<'a> {
     pub(super) rendered_has_cursor: bool,
 }
 
-fn common_reuse_preconditions<'a>(
+fn common_reuse_preconditions_ignoring_cursor<'a>(
     query: &CaptureReuseQuery<'a>,
 ) -> Option<(&'a wgpu::Texture, wgpu::TextureFormat)> {
     let (tex, fmt, size) = query.rendered_output?;
     let compatible = size == query.output_size
         && query.options.only_window.is_none()
-        && query.options.include_cursor == query.rendered_has_cursor
         && !(query.options.exclude_capture_ui && super::has_visible_capture_ui(query.state));
     compatible.then_some((tex, fmt))
+}
+
+fn common_reuse_preconditions<'a>(
+    query: &CaptureReuseQuery<'a>,
+) -> Option<(&'a wgpu::Texture, wgpu::TextureFormat)> {
+    let (tex, fmt) = common_reuse_preconditions_ignoring_cursor(query)?;
+    (query.options.include_cursor == query.rendered_has_cursor).then_some((tex, fmt))
+}
+
+pub(super) fn can_reuse_rendered_output_with_cursor_overlay(query: &CaptureReuseQuery<'_>) -> bool {
+    let Some((tex, fmt)) = common_reuse_preconditions_ignoring_cursor(query) else {
+        return false;
+    };
+    if !query.options.include_cursor || query.rendered_has_cursor {
+        return false;
+    }
+    if !matches!(
+        fmt,
+        wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm
+    ) {
+        let format_ok = fmt == wgpu::TextureFormat::Rgba16Float
+            || CapturePixelFormat::from_wgpu_format(fmt).is_ok();
+        return format_ok
+            && tex
+                .usage()
+                .contains(wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC);
+    }
+    tex.usage().contains(wgpu::TextureUsages::COPY_SRC)
 }
 
 pub(super) fn can_reuse_rendered_output(query: &CaptureReuseQuery<'_>) -> bool {

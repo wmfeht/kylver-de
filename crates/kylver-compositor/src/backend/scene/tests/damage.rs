@@ -285,3 +285,35 @@ fn stage_b_damage_hook_partial_compositing_matches_full_frame_for_client_damage_
         "end-to-end Stage B age-2 partial compositing must match full-frame compositing bit-for-bit"
     );
 }
+
+#[test]
+fn select_partial_render_rects_suppresses_partial_damage_until_slot_contents_defined() {
+    let rects = [kylver_gpu::PhysicalRect {
+        x: 10,
+        y: 20,
+        width: 30,
+        height: 40,
+    }];
+    assert_eq!(
+        super::super::render_frame::select_partial_render_rects(Some(&rects), false, false, false),
+        None,
+        "undefined scanout slot must suppress partial LoadOp::Load rects"
+    );
+    assert_eq!(
+        super::super::render_frame::select_partial_render_rects(Some(&rects), false, false, true),
+        Some(rects.to_vec()),
+        "defined scanout slot must allow partial render rects when no full-frame fallback is active"
+    );
+    assert_eq!(
+        super::super::render_frame::select_partial_render_rects(Some(&rects), true, false, true),
+        None
+    );
+    assert_eq!(
+        super::super::render_frame::select_partial_render_rects(Some(&rects), false, true, true),
+        None
+    );
+    assert_eq!(
+        super::super::render_frame::select_partial_render_rects(None, false, false, true),
+        None
+    );
+}

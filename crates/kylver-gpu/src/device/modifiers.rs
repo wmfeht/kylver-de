@@ -2,12 +2,104 @@
 
 //! DRM format advertisement for the selected Vulkan device.
 use super::{DrmFormatModifier, VulkanHostCapabilities, VulkanInteropHandles};
-use crate::dmabuf_bridge::{DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_LINEAR};
+use crate::dmabuf_bridge::{
+    DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_INVALID, DRM_FORMAT_MOD_LINEAR,
+};
 use crate::format_table::{
     DRM_FORMAT_ABGR2101010, DRM_FORMAT_ABGR16161616F, DRM_FORMAT_ARGB2101010, DRM_FORMAT_XBGR8888,
     DRM_FORMAT_XBGR2101010, DRM_FORMAT_XBGR16161616F, DRM_FORMAT_XRGB8888, DRM_FORMAT_XRGB2101010,
 };
 use ash::vk;
+
+pub const DRM_FORMAT_MOD_VENDOR_AMD: u64 = 0x02;
+const AMD_FMT_MOD_TILE_VER_GFX9: u8 = 1;
+const AMD_FMT_MOD_TILE_VER_GFX12: u8 = 5;
+const AMD_FMT_MOD_TILE_VERSION_MASK: u64 = 0xFF;
+const AMD_FMT_MOD_TILE_SHIFT: u32 = 8;
+const AMD_FMT_MOD_TILE_MASK: u64 = 0x1F;
+const AMD_FMT_MOD_DCC_SHIFT: u32 = 13;
+const AMD_FMT_MOD_DCC_RETILE_SHIFT: u32 = 14;
+const AMD_FMT_MOD_DCC_PIPE_ALIGN_SHIFT: u32 = 15;
+const AMD_FMT_MOD_DCC_INDEPENDENT_64B_SHIFT: u32 = 16;
+const AMD_FMT_MOD_DCC_INDEPENDENT_128B_SHIFT: u32 = 17;
+const AMD_FMT_MOD_DCC_MAX_COMPRESSED_BLOCK_SHIFT: u32 = 18;
+const AMD_FMT_MOD_DCC_MAX_COMPRESSED_BLOCK_MASK: u64 = 0x3;
+const AMD_FMT_MOD_DCC_CONSTANT_ENCODE_SHIFT: u32 = 20;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AmdModifierInfo {
+    pub tile_version: u8,
+    pub tile: u8,
+    pub dcc: bool,
+    pub dcc_retile: bool,
+    pub dcc_pipe_align: bool,
+    pub dcc_independent_64b: bool,
+    pub dcc_independent_128b: bool,
+    pub dcc_max_compressed_block: u8,
+    pub dcc_constant_encode: bool,
+}
+
+impl AmdModifierInfo {
+    // GFX9–GFX11 pipe-aligned DCC without a retiled display surface cannot be scanned out by DCN.
+    #[must_use]
+    pub const fn is_pipe_aligned_non_displayable(self) -> bool {
+        self.tile_version >= AMD_FMT_MOD_TILE_VER_GFX9
+            && self.tile_version < AMD_FMT_MOD_TILE_VER_GFX12
+            && self.dcc
+            && self.dcc_pipe_align
+            && !self.dcc_retile
+    }
+}
+
+#[must_use]
+pub const fn decode_amd_modifier(modifier: u64) -> Option<AmdModifierInfo> {
+    if (modifier >> 56) != DRM_FORMAT_MOD_VENDOR_AMD {
+        return None;
+    }
+    Some(AmdModifierInfo {
+        tile_version: (modifier & AMD_FMT_MOD_TILE_VERSION_MASK) as u8,
+        tile: ((modifier >> AMD_FMT_MOD_TILE_SHIFT) & AMD_FMT_MOD_TILE_MASK) as u8,
+        dcc: ((modifier >> AMD_FMT_MOD_DCC_SHIFT) & 1) != 0,
+        dcc_retile: ((modifier >> AMD_FMT_MOD_DCC_RETILE_SHIFT) & 1) != 0,
+        dcc_pipe_align: ((modifier >> AMD_FMT_MOD_DCC_PIPE_ALIGN_SHIFT) & 1) != 0,
+        dcc_independent_64b: ((modifier >> AMD_FMT_MOD_DCC_INDEPENDENT_64B_SHIFT) & 1) != 0,
+        dcc_independent_128b: ((modifier >> AMD_FMT_MOD_DCC_INDEPENDENT_128B_SHIFT) & 1) != 0,
+        dcc_max_compressed_block: ((modifier >> AMD_FMT_MOD_DCC_MAX_COMPRESSED_BLOCK_SHIFT)
+            & AMD_FMT_MOD_DCC_MAX_COMPRESSED_BLOCK_MASK) as u8,
+        dcc_constant_encode: ((modifier >> AMD_FMT_MOD_DCC_CONSTANT_ENCODE_SHIFT) & 1) != 0,
+    })
+}
+
+#[must_use]
+pub fn describe_drm_modifier(modifier: u64) -> String {
+    match modifier {
+        DRM_FORMAT_MOD_LINEAR => return "LINEAR".to_owned(),
+        DRM_FORMAT_MOD_INVALID => return "INVALID".to_owned(),
+        _ => {}
+    }
+    if let Some(amd) = decode_amd_modifier(modifier) {
+        if amd.dcc {
+            return format!(
+                "AMD(raw={modifier:#x}, tile_ver={}, tile={}, dcc=1, retile={}, pipe_align={}, indep64b={}, indep128b={}, max_blk={}, const_enc={})",
+                amd.tile_version,
+                amd.tile,
+                u8::from(amd.dcc_retile),
+                u8::from(amd.dcc_pipe_align),
+                u8::from(amd.dcc_independent_64b),
+                u8::from(amd.dcc_independent_128b),
+                amd.dcc_max_compressed_block,
+                u8::from(amd.dcc_constant_encode),
+            );
+        }
+        return format!(
+            "AMD(raw={modifier:#x}, tile_ver={}, tile={}, dcc=0)",
+            amd.tile_version, amd.tile,
+        );
+    }
+    let vendor = modifier >> 56;
+    let value = modifier & 0x00ff_ffff_ffff_ffff;
+    format!("vendor={vendor:#04x} val={value:#x} (raw={modifier:#x})")
+}
 
 /// Core compositor Vulkan formats and their corresponding Linux DRM FourCC codes queried at
 /// device initialization for `zwp_linux_dmabuf_v1` advertisement and DRM scanout swapchains.
@@ -318,5 +410,83 @@ mod tests {
                 renderable: false,
             }]
         );
+    }
+
+    #[test]
+    fn decode_amd_modifier_extracts_dcc_and_tile_flags() {
+        let amd = |val: u64| (DRM_FORMAT_MOD_VENDOR_AMD << 56) | val;
+        // GFX11 displayable DCC with retile + independent 128B + constant encode + max_blk=1.
+        let gfx11_retiled = amd(4_u64
+            | (31 << 8)
+            | (1 << AMD_FMT_MOD_DCC_SHIFT)
+            | (1 << AMD_FMT_MOD_DCC_RETILE_SHIFT)
+            | (1 << AMD_FMT_MOD_DCC_INDEPENDENT_128B_SHIFT)
+            | (1 << AMD_FMT_MOD_DCC_MAX_COMPRESSED_BLOCK_SHIFT)
+            | (1 << AMD_FMT_MOD_DCC_CONSTANT_ENCODE_SHIFT));
+        let info = decode_amd_modifier(gfx11_retiled).expect("AMD modifier");
+        assert_eq!(
+            info,
+            AmdModifierInfo {
+                tile_version: 4,
+                tile: 31,
+                dcc: true,
+                dcc_retile: true,
+                dcc_pipe_align: false,
+                dcc_independent_64b: false,
+                dcc_independent_128b: true,
+                dcc_max_compressed_block: 1,
+                dcc_constant_encode: true,
+            }
+        );
+        assert!(!info.is_pipe_aligned_non_displayable());
+        let desc = describe_drm_modifier(gfx11_retiled);
+        assert!(desc.contains("dcc=1"));
+        assert!(desc.contains("retile=1"));
+        assert!(desc.contains("tile_ver=4"));
+
+        // Reserved tile_version == 0 (GFX8 and older) must not be classified as GFX9-GFX11 pipe-aligned DCC.
+        let tile_ver_zero =
+            amd((1 << AMD_FMT_MOD_DCC_SHIFT) | (1 << AMD_FMT_MOD_DCC_PIPE_ALIGN_SHIFT));
+        assert!(
+            !decode_amd_modifier(tile_ver_zero)
+                .expect("tile_ver 0 modifier")
+                .is_pipe_aligned_non_displayable()
+        );
+
+        // GFX9 (tile_version == 1) pipe-aligned DCC without retile is non-displayable.
+        let gfx9_pipe_only =
+            amd(1_u64 | (1 << AMD_FMT_MOD_DCC_SHIFT) | (1 << AMD_FMT_MOD_DCC_PIPE_ALIGN_SHIFT));
+        assert!(
+            decode_amd_modifier(gfx9_pipe_only)
+                .expect("GFX9 modifier")
+                .is_pipe_aligned_non_displayable()
+        );
+
+        // GFX11 pipe-aligned DCC without retile is non-displayable.
+        let gfx11_pipe_only = amd(4_u64
+            | (31 << 8)
+            | (1 << AMD_FMT_MOD_DCC_SHIFT)
+            | (1 << AMD_FMT_MOD_DCC_PIPE_ALIGN_SHIFT));
+        let pipe_info = decode_amd_modifier(gfx11_pipe_only).expect("AMD modifier");
+        assert!(pipe_info.is_pipe_aligned_non_displayable());
+
+        // GFX12 has no DCC_RETILE requirement even if pipe_align bit were set.
+        let gfx12_dcc = amd(5_u64
+            | (3 << 8)
+            | (1 << AMD_FMT_MOD_DCC_SHIFT)
+            | (1 << AMD_FMT_MOD_DCC_PIPE_ALIGN_SHIFT));
+        assert!(
+            !decode_amd_modifier(gfx12_dcc)
+                .expect("GFX12 modifier")
+                .is_pipe_aligned_non_displayable()
+        );
+
+        assert_eq!(decode_amd_modifier(DRM_FORMAT_MOD_LINEAR), None);
+        assert_eq!(decode_amd_modifier(DRM_FORMAT_MOD_INVALID), None);
+        assert_eq!(decode_amd_modifier(0x0100_0000_0000_0001), None);
+        assert_eq!(describe_drm_modifier(DRM_FORMAT_MOD_LINEAR), "LINEAR");
+        assert_eq!(describe_drm_modifier(DRM_FORMAT_MOD_INVALID), "INVALID");
+        assert!(describe_drm_modifier(amd(4)).contains("dcc=0"));
+        assert!(describe_drm_modifier(0x0300_0000_0000_0010).contains("vendor=0x03"));
     }
 }

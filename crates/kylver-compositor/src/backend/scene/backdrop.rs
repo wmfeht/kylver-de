@@ -366,6 +366,7 @@ fn mix_earlier_backdrop(
     h.mix_u64(0xBADC_0FFE_0000_0001);
     h.mix_u32(earlier.cache_key.output_id);
     h.mix_u64(earlier.cache_key.panel_id);
+    h.mix_u32(earlier.cache_key.region_index);
     h.mix_u64(earlier.fingerprint.0 as u64);
     h.mix_u64((earlier.fingerprint.0 >> 64) as u64);
     h.mix_rect(earlier.logical_output_bounds);
@@ -448,6 +449,7 @@ fn mix_texture_key(
             h.mix_u64(15);
             h.mix_u32(cache_key.output_id);
             h.mix_u64(cache_key.panel_id);
+            h.mix_u32(cache_key.region_index);
         }
     }
 }

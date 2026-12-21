@@ -291,3 +291,124 @@ return M
     );
     hub.stop();
 }
+
+#[test]
+fn bluetooth_async_error_waits_for_lock_survives_changed_and_ignores_skipped() {
+    use kylver_services::ServiceError;
+    use kylver_services::bluetooth::DeviceOpOutcome;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let bt_dir = tmp.path().join("kylver.bluetooth");
+    std::fs::create_dir_all(&bt_dir).expect("mkdir bt");
+    std::fs::write(
+        bt_dir.join("manifest.toml"),
+        r#"
+id = "kylver.bluetooth"
+name = "Bluetooth"
+version = "0.1.0"
+kinds = ["bar"]
+capabilities = ["bluetooth"]
+"#,
+    )
+    .expect("write manifest");
+    std::fs::write(
+        bt_dir.join("init.luau"),
+        r#"
+local M = {}
+function M.init()
+    shell.bluetooth.on_change()
+    shell.bluetooth.on_error()
+    return { err = "" }
+end
+function M.on_event(state, topic, payload)
+    if topic == "bluetooth.error" and type(payload) == "table" and type(payload.error) == "string" then
+        state.err = payload.error
+        return true
+    end
+    return false
+end
+function M.render_bar(state)
+    return ui.text(state.err)
+end
+return M
+"#,
+    )
+    .expect("write init.luau");
+
+    let (bridge, hub, _rx) = make_bridge();
+    let mut mgr =
+        ExtensionManager::with_dirs(Arc::new(bridge), Some(tmp.path().to_path_buf()), None);
+    assert!(mgr.discover_and_load().is_empty());
+    let ext_arc = Arc::new(Mutex::new(mgr));
+    let weak_ext = Some(Arc::downgrade(&ext_arc));
+    let dispatcher = ShellDispatcher::noop();
+
+    let handle = ext_arc
+        .lock()
+        .expect("outer lock")
+        .extension_handle("kylver.bluetooth")
+        .expect("handle");
+
+    // 1. Lock contention must not drop the async error.
+    let guard = ext_arc.lock().expect("hold lock");
+    let weak_for_thread = weak_ext.clone();
+    let disp_for_thread = dispatcher.clone();
+    let hub_for_thread = hub.clone();
+    let worker = thread::spawn(move || {
+        crate::luau_host::device_bridge::finish_async_bluetooth_outcome(
+            &hub_for_thread,
+            &weak_for_thread,
+            &disp_for_thread,
+            "bluetooth.pair",
+            DeviceOpOutcome::Failed(ServiceError::Dbus("pair auth rejected".to_owned())),
+        );
+        crate::luau_host::device_bridge::finish_async_bluetooth_outcome(
+            &hub_for_thread,
+            &weak_for_thread,
+            &disp_for_thread,
+            "bluetooth.connect",
+            DeviceOpOutcome::Skipped("skipped Device1.Connect after pairing failed".to_owned()),
+        );
+    });
+    thread::sleep(Duration::from_millis(25));
+    drop(guard);
+    worker.join().expect("worker join");
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut saw_err = false;
+    while Instant::now() < deadline {
+        if !handle.is_in_flight()
+            && !handle.has_pending_events()
+            && matches!(
+                handle.render_bar(&kylver_luau::MonitorCtx::default()),
+                Some(kylver_luau::ViewNode::Text { text, .. }) if text.contains("pair auth rejected")
+            )
+        {
+            saw_err = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        saw_err,
+        "root-cause pair error must survive lock contention and not be overwritten by skipped follow-up"
+    );
+
+    // 2. Concurrent plain bluetooth.changed in pending_events must not overwrite bluetooth.error.
+    handle.enqueue_pending_event("bluetooth.changed".to_owned(), json!({ "available": true }));
+    handle.enqueue_pending_event(
+        "bluetooth.error".to_owned(),
+        json!({ "error": "connect timed out", "operation": "bluetooth.connect" }),
+    );
+    handle.enqueue_pending_event(
+        "bluetooth.changed".to_owned(),
+        json!({ "available": false }),
+    );
+
+    let pending = handle.take_pending_events();
+    let topics: Vec<&str> = pending.iter().map(|(t, _)| t.as_str()).collect();
+    assert_eq!(topics, vec!["bluetooth.changed", "bluetooth.error"]);
+    assert_eq!(pending[1].1["error"], json!("connect timed out"));
+
+    hub.stop();
+}

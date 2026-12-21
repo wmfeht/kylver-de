@@ -69,9 +69,7 @@ struct RenderPassFlags {
 fn has_global_scene_work(rt: &DrmRuntime, animating: bool) -> bool {
     let animation_active =
         animating || rt.scene.has_active_crossfades() || rt.scene.has_active_wallpaper_animation();
-    animation_active
-        || rt.state.rune_surfaces.has_pending_commits()
-        || has_post_render_capture_work(rt)
+    animation_active || rt.state.rune_surfaces.has_pending_commits()
 }
 
 fn slot_has_panel_commit_work(slot: &DrmOutputSlot, shell_has_commits: bool) -> bool {
@@ -242,13 +240,61 @@ fn active_wait_timeout(summary: &OutputScheduleSummary, has_async_wait: bool) ->
     Duration::from_millis(250)
 }
 
+const ASYNC_CAPTURE_POLL_INTERVAL: Duration = Duration::from_millis(2);
+
+fn has_in_flight_async_shm(rt: &DrmRuntime) -> bool {
+    rt.scene.shm_capture_readback.in_flight_count() > 0
+        || rt.state.image_capture.has_async_shm_in_flight()
+}
+
+fn has_in_flight_async_captures(rt: &DrmRuntime) -> bool {
+    rt.scene.capture_readback.in_flight_count() > 0 || has_in_flight_async_shm(rt)
+}
+
+fn any_slot_available_for_frame(rt: &DrmRuntime) -> bool {
+    rt.outputs
+        .values()
+        .any(|slot| slot_available_for_frame(rt.vt_switch_hdr_recovery_deadline, slot))
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CaptureWaitFlags {
+    any_slot_available: bool,
+    in_flight_shm: bool,
+    in_flight_capture: bool,
+    post_render_due: bool,
+}
+
+fn apply_capture_wait_timeout(base_timeout: Duration, flags: CaptureWaitFlags) -> Duration {
+    let should_poll_async = if flags.any_slot_available {
+        flags.in_flight_capture || flags.in_flight_shm
+    } else {
+        flags.in_flight_shm
+    };
+    if should_poll_async {
+        base_timeout.min(ASYNC_CAPTURE_POLL_INTERVAL)
+    } else if flags.any_slot_available && flags.post_render_due {
+        Duration::ZERO
+    } else {
+        base_timeout
+    }
+}
+
 fn compute_base_wait_timeout(rt: &DrmRuntime, summary: &OutputScheduleSummary) -> Duration {
     let has_async_wait = has_async_background_wait(rt, summary.any_vblank_pending);
     let session_presenting = rt.session_active && summary.any_active_output;
     if !session_presenting {
         return inactive_wait_timeout(has_async_wait);
     }
-    let base_timeout = active_wait_timeout(summary, has_async_wait);
+    let base_timeout = apply_capture_wait_timeout(
+        active_wait_timeout(summary, has_async_wait),
+        CaptureWaitFlags {
+            any_slot_available: any_slot_available_for_frame(rt),
+            in_flight_shm: has_in_flight_async_shm(rt),
+            in_flight_capture: rt.scene.capture_readback.in_flight_count() > 0,
+            post_render_due: has_post_render_capture_work(rt),
+        },
+    );
     match rt.state.capture.next_recording_wait() {
         Some(rec_wait) => base_timeout.min(rec_wait),
         None => base_timeout,
@@ -624,25 +670,25 @@ fn render_ready_outputs(rt: &mut DrmRuntime, ready_output_ids: Vec<OutputId>) ->
 }
 
 fn has_post_render_capture_work(rt: &DrmRuntime) -> bool {
-    rt.state.capture.has_work_due()
-        || rt.state.has_due_image_copy_captures()
-        || rt.scene.capture_readback.in_flight_count() > 0
+    rt.state.capture.has_work_due() || rt.state.has_due_image_copy_captures()
 }
 
 fn run_post_render_captures_and_sync(rt: &mut DrmRuntime, rendered_any_output: bool) {
-    // Drain any remaining capture work bypassed by Direct Scanout, `RetryLater`, or multi-output
-    // VBlank skew (O(1) no-op when composited slots already fulfilled all due captures).
+    // Drain any remaining capture work bypassed by Direct Scanout, `RetryLater`, isolated window
+    // captures, cursor-only moves, or multi-output VBlank skew (O(1) no-op when idle).
     let mut ran_post_render_captures = false;
-    if has_post_render_capture_work(rt) {
+    if has_post_render_capture_work(rt) || has_in_flight_async_captures(rt) {
         let any_hw_cursor_active = rt
             .outputs
             .values()
             .any(|s| s.is_active() && s.hw_cursor.is_active());
-        rt.state.process_wgpu_captures(
+        rt.state.process_wgpu_captures_nonblocking_for_output(
             &mut rt.scene,
             &mut rt.panel_host,
             None,
+            None,
             !any_hw_cursor_active,
+            true,
         );
         rt.wgpu_maintenance.mark_dirty();
         ran_post_render_captures = true;
@@ -718,11 +764,10 @@ fn pace_idle_client_frame_callbacks(rt: &mut DrmRuntime) {
 }
 
 fn drive_active_outputs_frame_pass(rt: &mut DrmRuntime, animating: &mut bool) {
-    if rt
-        .outputs
-        .values()
-        .any(|slot| slot_available_for_frame(rt.vt_switch_hdr_recovery_deadline, slot))
-    {
+    if rt.state.flush_pending_atlas_resync() {
+        rt.mark_all_enabled_outputs_dirty();
+    }
+    if any_slot_available_for_frame(rt) {
         let flags = prepare_scene_for_render(rt, animating);
         let sched = (Instant::now(), rt.effective_frame_scheduling_config());
         let ready_output_ids: Vec<OutputId> = rt
@@ -733,15 +778,21 @@ fn drive_active_outputs_frame_pass(rt: &mut DrmRuntime, animating: &mut bool) {
             .collect();
         let rendered_any_output = render_ready_outputs(rt, ready_output_ids);
         run_post_render_captures_and_sync(rt, rendered_any_output);
-    } else if rt.state.has_inactive_sync_commit() {
-        // While all outputs are awaiting VBlank, offscreen capture has not run yet: signal only
-        // uncaptured inactive windows now and preserve `inactive_sync_commit` when a toplevel
-        // capture is active so captured off-workspace windows are signaled strictly after
-        // `process_wgpu_captures`.
-        if !rt.state.has_active_toplevel_captures() {
-            let _ = rt.state.take_inactive_sync_commit();
+    } else {
+        if has_in_flight_async_shm(rt) {
+            rt.state
+                .poll_async_image_copy_captures(&mut rt.scene, &rt.panel_host);
         }
-        signal_inactive_workspace_explicit_sync_points(&rt.state, false);
+        if rt.state.has_inactive_sync_commit() {
+            // While all outputs are awaiting VBlank, offscreen capture has not run yet: signal only
+            // uncaptured inactive windows now and preserve `inactive_sync_commit` when a toplevel
+            // capture is active so captured off-workspace windows are signaled strictly after
+            // `process_wgpu_captures`.
+            if !rt.state.has_active_toplevel_captures() {
+                let _ = rt.state.take_inactive_sync_commit();
+            }
+            signal_inactive_workspace_explicit_sync_points(&rt.state, false);
+        }
     }
 
     pace_idle_client_frame_callbacks(rt);
@@ -795,4 +846,79 @@ pub(super) fn run_drm_event_loop(bundle: &mut DrmSessionBundle) -> anyhow::Resul
     }
     bundle.rt.state.shutdown_hdr_state();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apply_capture_wait_timeout_avoids_busy_spin_when_all_outputs_await_vblank() {
+        let base = Duration::from_millis(32);
+
+        assert_eq!(
+            apply_capture_wait_timeout(
+                base,
+                CaptureWaitFlags {
+                    any_slot_available: false,
+                    in_flight_shm: false,
+                    in_flight_capture: false,
+                    post_render_due: true,
+                },
+            ),
+            base
+        );
+
+        assert_eq!(
+            apply_capture_wait_timeout(
+                base,
+                CaptureWaitFlags {
+                    any_slot_available: false,
+                    in_flight_shm: false,
+                    in_flight_capture: true,
+                    post_render_due: false,
+                },
+            ),
+            base
+        );
+
+        assert_eq!(
+            apply_capture_wait_timeout(
+                base,
+                CaptureWaitFlags {
+                    any_slot_available: false,
+                    in_flight_shm: true,
+                    in_flight_capture: false,
+                    post_render_due: true,
+                },
+            ),
+            ASYNC_CAPTURE_POLL_INTERVAL
+        );
+
+        assert_eq!(
+            apply_capture_wait_timeout(
+                base,
+                CaptureWaitFlags {
+                    any_slot_available: true,
+                    in_flight_shm: false,
+                    in_flight_capture: false,
+                    post_render_due: true,
+                },
+            ),
+            Duration::ZERO
+        );
+
+        assert_eq!(
+            apply_capture_wait_timeout(
+                base,
+                CaptureWaitFlags {
+                    any_slot_available: true,
+                    in_flight_shm: false,
+                    in_flight_capture: true,
+                    post_render_due: true,
+                },
+            ),
+            ASYNC_CAPTURE_POLL_INTERVAL
+        );
+    }
 }

@@ -12,9 +12,9 @@ use kylver_luau::{ExtensionManager, ModalCtx, ModalSpec};
 use kylver_protocol::shm_ring::PanelGlassSpec;
 use kylver_services::ServiceSlice;
 use kylver_shell_core::{
-    ActiveModalState, ComponentHost, KeyboardMode, LUAU_MODAL_SURFACE_ID, LogicalRect, PanelRole,
-    ShellAction, ShellComponent, ShellDispatcher, SurfaceContext, SurfaceLayer, SurfacePlacement,
-    SurfaceSpec,
+    ActiveModalState, ComponentHost, KeyboardMode, LUAU_MODAL_SURFACE_ID, LogicalRect,
+    PanelBlurRect, PanelRole, ShellAction, ShellComponent, ShellDispatcher, SurfaceContext,
+    SurfaceLayer, SurfacePlacement, SurfaceSpec,
 };
 use rune::{Color, Cx, El, Key, KeyEvent, Tx, el};
 
@@ -419,6 +419,28 @@ impl ShellComponent for LuauModalSurface {
         } else {
             Some(Vec::new())
         }
+    }
+
+    fn has_custom_blur_rect(&self) -> bool {
+        true
+    }
+
+    fn blur_rect(
+        &self,
+        ctx: &SurfaceContext,
+        elements: &[rune::ElementInfo],
+    ) -> Option<PanelBlurRect> {
+        if !ctx.visible || !self.has_rendered_active_modal() {
+            return None;
+        }
+        let modal = self.active_modal.get()?;
+        if modal.spec.placement == kylver_luau::ModalPlacement::Fullscreen {
+            return None;
+        }
+        let look = crate::look_from_snapshot(&ctx.snapshot);
+        let style = PanelStyle::from_look(&look);
+        let radius = look.panel_corner_radius(style.corner_radius);
+        crate::blur_rect_from_element(elements, |key| key.starts_with("luau-modal-card:"), radius)
     }
 }
 
