@@ -21,3 +21,17 @@ The [automation architecture](../proposals/computer-use-and-desktop-automation.m
 Use one branch and worktree per independent change. Start dependent work after its interface lands. Each implementation gets a fresh read-only review. Assign findings to a fresh fixer and repeat independent review until clean. Merge clean branches into `feat/computer-use-automation`, then remove their worktrees and merged task branches. Run `mise run test` for headless tests and `mise run check` on the combined tree. Record unverified hardware and service gates explicitly.
 
 Promote live capabilities in the order specified by the design. Start with no grants. Require protected consent and immediate revocation before scoped inspection, then prove desired-state mutations, then scoped capture. Keep foreground input and guarded sequences unavailable on live desktops until the confinement, nested and DRM interruption, target accuracy, disclosure and application binding tests all pass. Reject unsupported requests explicitly and never fall back to an ambient desktop. Optional MCP, adaptive ranking and external portal support remain separate opt-ins subject to the design's evaluation criteria.
+
+## Verification record
+
+The [operator guide](../architecture/computer-use.md) gives commands and examples for the implemented hosts. Keep evidence tied to the environment that produced it.
+
+| Boundary | Exercised | Remaining evidence |
+| --- | --- | --- |
+| Wire and CLI | Frame limits, malformed input, flush per reply, request conflicts, timeout and uncertain mutation results. The CLI connected to private broker and fixture sockets. Bubblewrap tests confirmed that the child could reach the reserved socket while host paths remained absent. | Independent verification of the sandbox. Recovery with an active live grant across a shell restart. |
+| Offline UI | Accessible control audit, Audio clicks at three layouts, suppressed service update, stable launcher selection, HDR draft and reset. Device rehearsal preserved 68% and fixture activation changed the mute state. Guarded sequences rejected invalid tails before the first click and stopped after an intervening panel change. | Additional interactive surfaces, broader input events and replay of arbitrary recorded sessions. |
+| Images | Matched PNG bytes for inline, file and handle delivery. Verified native zoom, bounded replies, lease cleanup on disconnect, stale marks and duplicate activation. | Live frame correlation, capture revocation in flight and recovery after a whole-process crash. |
+| Wayland | Private headless compositor and two clients. Explicit focus, four layouts, workspace switching, stashed focus refusal, close and duplicate delivery. Scene tests cover modal changes, popup geometry and buffer transitions. | Nested rendering, multiple outputs, hotplug and physical presentation checks. |
+| Live session | Broker startup, readiness, private journal and zero-grant refusal. Protected panels suppress capture and inspection during sensitive transitions. | Trusted consent, authenticated compositor authority, visible activity and emergency stop, revocation under real input, first-party dispatch and third-party binding. |
+
+Until the live evidence exists, the broker must keep the grant list empty. Do not enable live mutation, capture or synthetic input by changing a capability flag.

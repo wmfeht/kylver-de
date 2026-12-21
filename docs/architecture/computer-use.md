@@ -59,9 +59,21 @@ The driver retires the listening socket after one connection. Reopen it for each
 
 Use a new request ID for a changed action. Retrying identical input with the original ID returns the recorded outcome. After an uncertain result or post-action observation failure, reconcile state before deciding whether another action is necessary.
 
+For a short offline sequence, request `audio.inspect` and `audio.set_muted`, then bind the device as above. Use direct references in up to 16 steps. The driver checks the entire sequence before the first effect. Check `completed` for the exact zero-based prefix. A rehearsal completes no steps.
+
+```jsonl
+{"id":4,"op":"sequence","request_id":"toggle-pair","steps":[{"op":"ui.act","ref":"DEVICE_REF","action":"set_muted","value":true},{"op":"ui.act","ref":"DEVICE_REF","action":"set_muted","value":false}],"observe_after":"ui"}
+```
+
 For annotated images, request `capture` and `inspect`. Add `"annotate":{"mode":"interactive","strategy":"deterministic"}` to a screenshot request. Use `image.read` with a handle and byte offset until `next_offset` is null. Read file exports before disconnecting. Use `ui.zoom` with the current capture and a native pixel region for more detail. Marks expire on replacement or a change to the source frame. Delivering a mark action also requires the corresponding action grant.
 
 For the private compositor, use `--isolated --stdio` and request `inspect`, `window_manage` and `desktop_manage`. Read `desktop.snapshot` for the session's window and output references. Pass a window explicitly to focus, close, toggle floating, stash or unstash it. Select an output explicitly when setting a layout or switching workspaces.
+
+## Launch a confined client
+
+With the broker running and Bubblewrap installed, `kylverctl drive --sandbox -- /usr/bin/COMMAND` starts a client from the installed system runtime. The launcher mounts a single private socket at `$KYLVER_BROKER_SOCKET` in the child, clears inherited environment variables and provides a temporary working directory. It leaves the user's home, session bus, Wayland display and ordinary control socket outside the mount namespace. The broker retires the endpoint on connection and stops serving it when the launcher disconnects.
+
+The broker cannot independently verify that a client connecting to a reserved endpoint runs inside the launcher’s namespaces. It therefore reports `local-unconfined` and makes no additional grants.
 
 ## Live release boundary
 
