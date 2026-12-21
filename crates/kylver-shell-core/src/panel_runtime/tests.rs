@@ -529,3 +529,74 @@ fn pointer_move_under_inert_overlay_marks_dirty_between_interactive_buttons() {
         "moving from btn-a to btn-b beneath an inert overlay must mark runtime dirty"
     );
 }
+
+#[test]
+fn cpu_panel_runtime_starts_compact_and_compacts_grown_ring_on_hide() {
+    let mut rt = CpuPanelRuntime::new(
+        "compact-test",
+        TestState {
+            label: "Compact Ring".to_owned(),
+            clicks: 0,
+            queued_actions: Vec::new(),
+        },
+        test_view,
+        (320.0, 48.0),
+        1.0,
+    )
+    .expect("create compact runtime");
+    let compact_layout = *rt.ring_layout();
+    assert_eq!(compact_layout.max_instances(), COMPACT_MAX_INSTANCES);
+    assert_eq!(compact_layout.atlas_max_height(), COMPACT_ATLAS_HEIGHT);
+    assert_eq!(compact_layout.image_region_bytes(), 0);
+    assert!(rt.take_ring_reattach());
+
+    let meta1 = rt
+        .step_frame(0.0, PanelGlassSpec::default())
+        .expect("initial frame")
+        .expect("commits");
+    assert!(rt.max_seen_atlas_row() > 0);
+    assert!(meta1.instance_count > 0);
+
+    let grown_layout = RingLayout::with_image_region(2048, ATLAS_SIZE, ATLAS_SIZE, 1024 * 1024)
+        .expect("grown layout");
+    let mut grown = CpuPanelRuntime::with_ring_layout(
+        "grown-test",
+        TestState {
+            label: "Grown Ring".to_owned(),
+            clicks: 0,
+            queued_actions: Vec::new(),
+        },
+        test_view,
+        (320.0, 48.0),
+        1.0,
+        grown_layout,
+    )
+    .expect("create grown runtime");
+    assert!(grown.take_ring_reattach());
+    let grown_bytes = grown.ring_byte_size();
+    assert!(grown_bytes > rt.ring_byte_size());
+
+    let _ = grown
+        .step_frame(0.0, PanelGlassSpec::default())
+        .expect("grown frame")
+        .expect("grown commits");
+    let grown_max_row = grown.max_seen_atlas_row();
+    assert!(grown_max_row > 0);
+
+    assert!(grown.compact_hidden_buffers().expect("compact"));
+    assert!(grown.ring_byte_size() < grown_bytes);
+    assert_eq!(grown.ring_layout().max_instances(), COMPACT_MAX_INSTANCES);
+    assert_eq!(grown.ring_layout().atlas_max_height(), COMPACT_ATLAS_HEIGHT);
+    assert_eq!(grown.ring_layout().image_region_bytes(), 0);
+    assert!(grown.take_ring_reattach());
+    // Calling compact again when already compact is a no-op.
+    assert!(!grown.compact_hidden_buffers().expect("idempotent compact"));
+
+    let meta_after = grown
+        .step_frame(0.0, PanelGlassSpec::default())
+        .expect("re-open frame")
+        .expect("re-open commits");
+    assert_eq!(meta_after.atlas_dirty_y_start, 0);
+    assert_eq!(meta_after.atlas_dirty_y_end, grown_max_row);
+    assert!(meta_after.instance_count > 0);
+}

@@ -159,17 +159,51 @@ impl OutputWallpapers {
             return Vec::new();
         };
         let layers = wp.renderer.active_layers();
+        let prev_gen = wp.renderer.previous_generation();
         let active_gens = [
             layers.first().map(|l| l.generation),
-            layers.get(1).map(|l| l.generation),
+            layers.get(1).map(|l| l.generation).or(prev_gen),
         ];
-        layers
-            .iter()
-            .filter_map(|layer| {
-                ensure_layer_slot(&mut wp.slots, shm_cache, ctx, (layer, active_gens))
-                    .map(|buf| (buf, layer.alpha))
-            })
-            .collect()
+        let result: Vec<(ClientBufferId, f32)> = if layers.is_empty() {
+            wp.renderer
+                .settled_generation()
+                .and_then(|settled_gen| {
+                    wp.slots
+                        .iter()
+                        .find(|&&(_, cached)| cached == Some(settled_gen))
+                        .map(|&(buf, _)| vec![(buf, 1.0)])
+                })
+                .unwrap_or_default()
+        } else {
+            let mut draws = Vec::with_capacity(2);
+            if let Some(prev_gen) = prev_gen
+                && layers.iter().all(|l| l.generation != prev_gen)
+                && let Some(&(prev_buf, _)) = wp
+                    .slots
+                    .iter()
+                    .find(|&&(_, cached)| cached == Some(prev_gen))
+            {
+                draws.push((prev_buf, 1.0));
+            }
+            for layer in &layers {
+                if let Some(buf) =
+                    ensure_layer_slot(&mut wp.slots, shm_cache, ctx, (layer, active_gens))
+                {
+                    draws.push((buf, layer.alpha));
+                }
+            }
+            draws
+        };
+        if let Some(settled_gen) = wp.renderer.settled_generation()
+            && wp
+                .slots
+                .iter()
+                .any(|&(_, cached)| cached == Some(settled_gen))
+            && wp.renderer.release_cpu_buffers() > 0
+        {
+            trim_process_heap();
+        }
+        result
     }
 
     /// Forgets which generations the GPU slots hold (their textures are gone after `GPU_LOST`).
@@ -178,6 +212,8 @@ impl OutputWallpapers {
             for slot in &mut wp.slots {
                 slot.1 = None;
             }
+            wp.sync_key = None;
+            wp.renderer.invalidate_for_gpu_reset();
         }
     }
 }
@@ -192,6 +228,21 @@ fn physical_size(logical: kylver_core::Size, scale_120: u32) -> (u32, u32) {
     };
     (px(logical.width), px(logical.height))
 }
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[expect(
+    unsafe_code,
+    reason = "glibc malloc_trim(0) has no safe std wrapper and returns freed heap pages after releasing large wallpaper buffers"
+)]
+fn trim_process_heap() {
+    // SAFETY: `malloc_trim(0)` is thread-safe in glibc and takes no pointers.
+    unsafe {
+        let _ = libc::malloc_trim(0);
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn trim_process_heap() {}
 
 fn ensure_layer_slot(
     slots: &mut WallpaperSlots,

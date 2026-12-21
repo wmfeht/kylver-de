@@ -229,6 +229,9 @@ impl ExtensionManager {
         lua.set_named_registry_value(STATE_KEY, state)
             .map_err(|e| split_lua_error(&e, guard.was_timed_out()))?;
 
+        // Reclaim temporary tables and strings created during module load and init().
+        let _ = lua.gc_collect();
+
         Ok(())
     }
 }

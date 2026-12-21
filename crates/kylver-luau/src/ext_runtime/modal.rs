@@ -144,7 +144,12 @@ pub(super) fn modal_hook_on_instance<T: Default>(
     ext.bar_cache.clear();
 
     match call_res {
-        Ok(outcome) => Some(outcome),
+        Ok(outcome) => {
+            if name == "on_close" {
+                let _ = lua.gc_collect();
+            }
+            Some(outcome)
+        }
         Err((_, message, traceback)) => {
             record_extension_error(ext, &message, &traceback);
             None

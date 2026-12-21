@@ -86,6 +86,17 @@ impl<T: HostTransport> HostRuntime<T> {
 
         let should_dismiss_tooltip = !visible && self.prepare_hide(panel_id, &panel);
         panel.driver.set_visible(visible);
+        let compacted = !visible
+            && was_visible
+            && guard_panel_call(panel_id, "compact_when_hidden", || {
+                panel.driver.compact_when_hidden()
+            })
+            .unwrap_or(false);
+        if compacted && panel.driver.take_ring_reattach() {
+            panel
+                .wayland
+                .attach_ring(panel.driver.ring_fd(), panel.driver.ring_byte_size());
+        }
         let rect = self.visibility_rect(&panel, visible);
         let ctx = self.build_context(&panel, visible);
         let _ = guard_panel_call(panel_id, "on_context", || {
@@ -93,6 +104,9 @@ impl<T: HostTransport> HostRuntime<T> {
         });
         self.sync_panel_properties(&mut panel, rect);
         self.panels.insert(panel_id.to_owned(), panel);
+        if compacted {
+            crate::panel_runtime::trim_process_heap();
+        }
         if should_dismiss_tooltip {
             self.dismiss_tooltip_at(Instant::now(), false);
         }

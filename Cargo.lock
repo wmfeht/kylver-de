@@ -1728,6 +1728,7 @@ dependencies = [
  "kylver-protocol",
  "kylver-ssd",
  "kylver-tokens",
+ "libc",
  "notify",
  "png",
  "rune",
@@ -1924,6 +1925,7 @@ dependencies = [
  "kylver-protocol",
  "kylver-services",
  "kylver-tokens",
+ "libc",
  "rune",
  "rustix 1.1.6",
  "serde",
@@ -3406,21 +3408,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rune-highlights"
-version = "0.0.1"
-source = "git+https://github.com/anomalyco/rune?rev=77fbc5b60c2aaeffe11997446d6e6f74f6de1b6e#77fbc5b60c2aaeffe11997446d6e6f74f6de1b6e"
-dependencies = [
- "js-sys",
- "procwatch",
- "rune-core",
- "unicode-ident",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "wasmparser",
- "web-sys",
-]
-
-[[package]]
 name = "rune-image"
 version = "0.0.1"
 source = "git+https://github.com/anomalyco/rune?rev=77fbc5b60c2aaeffe11997446d6e6f74f6de1b6e#77fbc5b60c2aaeffe11997446d6e6f74f6de1b6e"
@@ -3455,7 +3442,6 @@ dependencies = [
  "procwatch",
  "rune",
  "rune-headless",
- "rune-highlights",
  "rune-motion",
 ]
 
@@ -4620,16 +4606,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3b1f9c3798725016c6ee5f2f57869ec0831e8bbc0ab0310a86e787e97f41389e"
 dependencies = [
  "unicode-ident",
-]
-
-[[package]]
-name = "wasmparser"
-version = "0.239.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8c9d90bb93e764f6beabf1d02028c70a2156a6583e63ac4218dd07ef733368b0"
-dependencies = [
- "bitflags 2.13.2",
- "indexmap",
 ]
 
 [[package]]

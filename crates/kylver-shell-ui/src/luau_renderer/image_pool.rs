@@ -13,6 +13,9 @@ use super::decode::decode_image_file;
 /// Default maximum decoded images cached in a [`ScaledImagePool`].
 pub const DEFAULT_IMAGE_POOL_CAPACITY: usize = 48;
 
+/// Default maximum total RGBA8 pixel bytes cached in a [`ScaledImagePool`] (`16 MiB`).
+pub const DEFAULT_IMAGE_POOL_MAX_BYTES: usize = 16 * 1024 * 1024;
+
 /// Upper bound on requested/output decode width/height in pixels.
 pub(super) const MAX_DECODE_DIMENSION: u32 = 1024;
 
@@ -89,8 +92,17 @@ struct PoolEntry {
 
 struct ImagePoolInner {
     capacity: usize,
+    max_bytes: usize,
+    total_bytes: usize,
     entries: HashMap<ImageCacheKey, PoolEntry>,
     order: VecDeque<ImageCacheKey>,
+}
+
+fn entry_bytes(entry: &PoolEntry) -> usize {
+    match &entry.status {
+        ScaledImageStatus::Ready(px) => px.rgba.len(),
+        ScaledImageStatus::Failed => 0,
+    }
 }
 
 /// Bounded LRU image cache decoding local raster (PNG, JPEG, WebP, BMP, GIF, ICO) and vector
@@ -115,16 +127,35 @@ impl Default for ScaledImagePool {
 }
 
 impl ScaledImagePool {
-    /// Creates a bounded [`ScaledImagePool`] holding at most `capacity` entries (`>= 1`).
+    /// Creates a bounded [`ScaledImagePool`] holding at most `capacity` entries (`>= 1`) and
+    /// [`DEFAULT_IMAGE_POOL_MAX_BYTES`] total decoded RGBA8 bytes.
     #[must_use]
     pub fn new(capacity: usize) -> Self {
+        Self::with_limits(capacity, DEFAULT_IMAGE_POOL_MAX_BYTES)
+    }
+
+    /// Creates a bounded [`ScaledImagePool`] enforcing both an entry-count cap (`capacity >= 1`)
+    /// and a total decoded RGBA8 byte budget (`max_bytes >= 1`).
+    #[must_use]
+    pub fn with_limits(capacity: usize, max_bytes: usize) -> Self {
         Self {
             inner: Mutex::new(ImagePoolInner {
                 capacity: capacity.max(1),
+                max_bytes: max_bytes.max(1),
+                total_bytes: 0,
                 entries: HashMap::new(),
                 order: VecDeque::new(),
             }),
         }
+    }
+
+    /// Returns the total decoded RGBA8 pixel bytes currently cached.
+    #[must_use]
+    pub fn total_bytes(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .total_bytes
     }
 
     /// Returns the number of currently cached entries.
@@ -150,7 +181,10 @@ impl ScaledImagePool {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         inner.entries.clear();
+        inner.entries.shrink_to_fit();
         inner.order.clear();
+        inner.order.shrink_to_fit();
+        inner.total_bytes = 0;
     }
 
     pub(super) fn insert_synthetic(
@@ -286,14 +320,23 @@ impl ImagePoolInner {
     }
 
     fn insert(&mut self, key: ImageCacheKey, entry: PoolEntry) {
+        let bytes = entry_bytes(&entry);
+        if bytes > self.max_bytes {
+            return;
+        }
         if let Some(pos) = self.order.iter().position(|k| k == &key) {
             let _ = self.order.remove(pos);
         }
-        self.entries.insert(key.clone(), entry);
+        if let Some(prev) = self.entries.insert(key.clone(), entry) {
+            self.total_bytes = self.total_bytes.saturating_sub(entry_bytes(&prev));
+        }
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
         self.order.push_back(key);
-        while self.entries.len() > self.capacity {
+        while self.entries.len() > self.capacity || self.total_bytes > self.max_bytes {
             if let Some(oldest) = self.order.pop_front() {
-                let _ = self.entries.remove(&oldest);
+                if let Some(removed) = self.entries.remove(&oldest) {
+                    self.total_bytes = self.total_bytes.saturating_sub(entry_bytes(&removed));
+                }
             } else {
                 break;
             }

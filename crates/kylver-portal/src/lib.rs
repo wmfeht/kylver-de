@@ -664,8 +664,30 @@ mod tests {
         let systemd_raw =
             std::fs::read_to_string(root.join("systemd/xdg-desktop-portal-kylver.service"))
                 .expect("read systemd user unit");
-        let systemd_ini =
-            parse_ini_strict(&systemd_raw).expect("parse xdg-desktop-portal-kylver.service");
+        let mut envs = Vec::new();
+        let mut non_env_lines = Vec::new();
+        let mut in_service = false;
+        for line in systemd_raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with('[') && trimmed.ends_with(']') {
+                in_service = trimmed == "[Service]";
+            }
+            if in_service && let Some(val) = trimmed.strip_prefix("Environment=") {
+                envs.push(val.to_owned());
+            } else {
+                non_env_lines.push(line);
+            }
+        }
+        assert!(
+            envs.iter().any(|v| v == "MALLOC_ARENA_MAX=2"),
+            "xdg-desktop-portal-kylver.service must set MALLOC_ARENA_MAX=2"
+        );
+        assert!(
+            envs.iter().any(|v| v == "MALLOC_MMAP_THRESHOLD_=131072"),
+            "xdg-desktop-portal-kylver.service must set MALLOC_MMAP_THRESHOLD_=131072"
+        );
+        let systemd_ini = parse_ini_strict(&non_env_lines.join("\n"))
+            .expect("parse xdg-desktop-portal-kylver.service");
         let unit = systemd_ini.get("Unit").expect("[Unit] section");
         assert_eq!(
             unit.get("PartOf").map(String::as_str),

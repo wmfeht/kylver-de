@@ -443,6 +443,16 @@ impl ExtensionManager {
     /// Faulty extensions are isolated into [`ExtensionStatus::Error`] and reported in the returned
     /// list of non-fatal load errors while valid extensions continue loading normally.
     pub fn discover_and_load(&mut self) -> Vec<LuauError> {
+        self.discover_and_load_with_disabled(&BTreeSet::new())
+    }
+
+    /// Discovers extensions in `bundled_dir` and `user_dir`, registering any ID present in
+    /// `disabled` as [`ExtensionStatus::Disabled`] without allocating a Luau VM or running
+    /// `init()`.
+    pub fn discover_and_load_with_disabled(
+        &mut self,
+        disabled: &BTreeSet<String>,
+    ) -> Vec<LuauError> {
         let mut candidates: BTreeMap<String, (PathBuf, ManifestSource)> = BTreeMap::new();
         let mut errors = Vec::new();
 
@@ -456,13 +466,61 @@ impl ExtensionManager {
             collect_candidates(root, source, &mut candidates, &mut errors);
         }
 
-        for (_id, (ext_dir, source)) in candidates {
+        for (id, (ext_dir, source)) in candidates {
+            if disabled.contains(&id) {
+                if let Err(err) = self.register_disabled_extension_dir(&ext_dir, source) {
+                    errors.push(err);
+                }
+                continue;
+            }
             if let Err(err) = self.load_extension_dir(&ext_dir, source) {
                 errors.push(err);
             }
         }
 
         errors
+    }
+
+    fn register_disabled_extension_dir(
+        &mut self,
+        dir: &Path,
+        source: ManifestSource,
+    ) -> Result<String, LuauError> {
+        let manifest_path = dir.join("manifest.toml");
+        let manifest = ExtensionManifest::from_file(&manifest_path)?;
+        self.validate_modal_command_uniqueness(&manifest)?;
+        let ext_id = manifest.id.clone();
+
+        let previous_reloads = self
+            .extensions
+            .get(&ext_id)
+            .map_or(0, |old| old.diagnostics.reloads);
+        if self.extensions.contains_key(&ext_id) {
+            self.destroy_extension(&ext_id);
+        }
+
+        let disabled_instance = ExtensionInstance {
+            manifest,
+            source,
+            dir: dir.to_path_buf(),
+            lua: None,
+            bindings: Arc::new(Mutex::new(ExtensionBindings::default())),
+            interrupt_budget: InterruptBudget::new(),
+            status: ExtensionStatus::Disabled,
+            diagnostics: ExtensionDiagnostics {
+                reloads: previous_reloads,
+                ..ExtensionDiagnostics::default()
+            },
+            bar_cache: HashMap::new(),
+            last_panel_open: HashMap::new(),
+            dirty: true,
+        };
+        let handle =
+            ExtensionHandle::new(disabled_instance, self.interrupt_budget, self.wall_budget);
+        self.extensions
+            .insert(ext_id.clone(), ManagedExtension::new(handle));
+        self.bump_state_revision();
+        Ok(ext_id)
     }
 
     /// Loads (or replaces) a single extension from `dir` containing `manifest.toml`.

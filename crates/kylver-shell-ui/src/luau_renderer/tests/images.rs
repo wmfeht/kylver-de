@@ -14,6 +14,42 @@ fn scaled_image_pool_enforces_lru_eviction() {
     assert_eq!(pool.len(), 2);
     pool.clear();
     assert!(pool.is_empty());
+    assert_eq!(pool.total_bytes(), 0);
+}
+
+#[test]
+fn scaled_image_pool_enforces_byte_budget_and_skips_oversized_entries() {
+    // Each 4x4 RGBA8 image is 64 bytes; cap at 128 bytes (2 images max).
+    let pool = ScaledImagePool::with_limits(16, 128);
+    let img = CachedPixels::new(4, 4, Arc::from(vec![255u8; 64]));
+    pool.insert_ready("a.png", 4, 4, img.clone());
+    pool.insert_ready("b.png", 4, 4, img.clone());
+    assert_eq!(pool.len(), 2);
+    assert_eq!(pool.total_bytes(), 128);
+
+    // Inserting a third 64-byte image evicts the oldest LRU entry ("a.png").
+    pool.insert_ready("c.png", 4, 4, img);
+    assert_eq!(pool.len(), 2);
+    assert_eq!(pool.total_bytes(), 128);
+    assert!(matches!(
+        pool.get_or_load("b.png", Some(4.0), Some(4.0)),
+        ScaledImageStatus::Ready(_)
+    ));
+    assert!(matches!(
+        pool.get_or_load("c.png", Some(4.0), Some(4.0)),
+        ScaledImageStatus::Ready(_)
+    ));
+    assert!(matches!(
+        pool.get_or_load("a.png", Some(4.0), Some(4.0)),
+        ScaledImageStatus::Failed
+    ));
+
+    // A single image larger than max_bytes (256 > 128) is not retained in the pool.
+    let oversized = CachedPixels::new(8, 8, Arc::from(vec![128u8; 256]));
+    pool.insert_ready("huge.png", 8, 8, oversized);
+    assert!(pool.total_bytes() <= 128);
+    pool.clear();
+    assert_eq!(pool.total_bytes(), 0);
 }
 
 #[test]

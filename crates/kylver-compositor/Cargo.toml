@@ -20,6 +20,7 @@ kylver-luau.workspace = true
 kylver-protocol = { workspace = true, features = ["server"] }
 kylver-ssd.workspace = true
 kylver-tokens.workspace = true
+libc.workspace = true
 notify.workspace = true
 png.workspace = true
 rune.workspace = true

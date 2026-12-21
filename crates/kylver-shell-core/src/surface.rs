@@ -258,6 +258,12 @@ pub trait PanelDriver: 'static {
     /// Updates the panel's logical viewport `(width, height)` and fractional/integer scale.
     fn set_viewport(&mut self, logical_size: (f32, f32), scale: f32);
 
+    /// Shrinks transient ring and instance buffers while hidden, returning `true` if memory was
+    /// released or the ring needs re-attachment.
+    fn compact_when_hidden(&mut self) -> bool {
+        false
+    }
+
     /// Updates panel visibility and invokes component show/hide hooks when visibility changes.
     fn set_visible(&mut self, visible: bool);
 

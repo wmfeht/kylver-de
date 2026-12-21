@@ -101,6 +101,19 @@ pub(crate) fn units(sb: &Sandbox) {
         "ExecStart={} --external-shell",
         sb.bin_dir.join("kylver").display()
     )));
+    for directive in [
+        "Environment=MALLOC_ARENA_MAX=2",
+        "Environment=MALLOC_MMAP_THRESHOLD_=131072",
+    ] {
+        assert_eq!(
+            compositor_unit
+                .lines()
+                .filter(|line| *line == directive)
+                .count(),
+            1,
+            "kylver.service: {directive}"
+        );
+    }
     let shell_unit = fs::read_to_string(unit_dir.join("kylver-shell.service"))
         .expect("read kylver-shell.service");
     assert!(shell_unit.contains(&format!(
@@ -126,7 +139,19 @@ pub(crate) fn units(sb: &Sandbox) {
         "ExecStart={}",
         sb.bin_dir.join("kylver-portal").display()
     )));
-    assert!(!portal_unit.contains("MALLOC_ARENA_MAX"));
+    for directive in [
+        "Environment=MALLOC_ARENA_MAX=2",
+        "Environment=MALLOC_MMAP_THRESHOLD_=131072",
+    ] {
+        assert_eq!(
+            portal_unit
+                .lines()
+                .filter(|line| *line == directive)
+                .count(),
+            1,
+            "xdg-desktop-portal-kylver.service: {directive}"
+        );
+    }
 }
 
 pub(crate) fn activation(sb: &Sandbox) {

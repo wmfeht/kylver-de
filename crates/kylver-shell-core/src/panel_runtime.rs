@@ -9,8 +9,7 @@
 use std::os::fd::BorrowedFd;
 
 use kylver_protocol::shm_ring::{
-    DEFAULT_MAX_INSTANCES, FrameCommitMeta, INSTANCE_BYTE_SIZE, PanelGlassSpec, RingLayout,
-    ShmRingError, ShmRingWriter,
+    FrameCommitMeta, INSTANCE_BYTE_SIZE, PanelGlassSpec, RingLayout, ShmRingError, ShmRingWriter,
 };
 use kylver_services::ServiceSlice;
 use rune::render::Instance;
@@ -31,6 +30,8 @@ mod images;
 mod ime;
 mod surface_state;
 
+pub(crate) use frame::trim_process_heap;
+pub use frame::{COMPACT_ATLAS_HEIGHT, COMPACT_MAX_INSTANCES};
 use images::SentImagePageState;
 use surface_state::{PanelSurface, Viewport};
 
@@ -74,8 +75,8 @@ pub struct CpuPanelRuntime<S: 'static> {
 }
 
 impl<S: 'static> CpuPanelRuntime<S> {
-    /// Creates a new CPU-only [`CpuPanelRuntime`] with [`FontSmoothing::Off`] and a default
-    /// `memfd` ring sized for Rune's `2048 × 2048` `R8` glyph atlas.
+    /// Creates a new CPU-only [`CpuPanelRuntime`] with [`FontSmoothing::Off`] and a compact
+    /// `memfd` ring that grows automatically as instances, glyphs, or image pages require.
     ///
     /// # Errors
     /// Returns [`PanelRuntimeError`] if creating the `memfd` ring fails.
@@ -86,7 +87,7 @@ impl<S: 'static> CpuPanelRuntime<S> {
         logical_size: (f32, f32),
         scale: f32,
     ) -> Result<Self, PanelRuntimeError> {
-        let layout = RingLayout::new(DEFAULT_MAX_INSTANCES, ATLAS_SIZE, ATLAS_SIZE)?;
+        let layout = frame::compact_ring_layout()?;
         Self::with_ring_layout(panel_id, state, view, logical_size, scale, layout)
     }
 
@@ -594,6 +595,13 @@ impl<S: 'static> PanelDriver for RunePanelComponent<S> {
         self.runtime.set_viewport(logical_size, scale);
     }
 
+    fn compact_when_hidden(&mut self) -> bool {
+        if self.surface.visible {
+            return false;
+        }
+        self.runtime.compact_hidden_buffers().unwrap_or(false)
+    }
+
     fn set_visible(&mut self, visible: bool) {
         if !self.surface.change_visibility(visible) {
             return;
@@ -873,6 +881,13 @@ impl PanelDriver for ComponentPanelDriver {
 
     fn set_viewport(&mut self, logical_size: (f32, f32), scale: f32) {
         self.runtime.set_viewport(logical_size, scale);
+    }
+
+    fn compact_when_hidden(&mut self) -> bool {
+        if self.surface.visible {
+            return false;
+        }
+        self.runtime.compact_hidden_buffers().unwrap_or(false)
     }
 
     fn set_visible(&mut self, visible: bool) {
