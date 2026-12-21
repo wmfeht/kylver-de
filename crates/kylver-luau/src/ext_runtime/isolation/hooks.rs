@@ -108,12 +108,8 @@ where
     let worker_on_complete = Arc::clone(&on_complete);
     let spawned = thread::Builder::new().name(thread_name).spawn(move || {
         let (value, clear_stale_if_late) = work(&worker_handle);
-        // Release in-flight before waking the caller or transitioning phase so follow-up calls
-        // never observe a finished worker as still busy.
-        drop(guard);
-        // Send before `RUNNING -> DONE` so a caller observing `Err(DONE)` is guaranteed to
-        // receive the result from `rx`.
-        let _ = tx.send(value);
+        // Complete phase and clear stale while still holding `guard` so a newer worker cannot
+        // start, time out, and have its active stale flag wiped by this worker's late cleanup.
         let timed_out_now = {
             let mut health = worker_handle.lock_health();
             let late = worker_state.complete_worker();
@@ -122,6 +118,12 @@ where
             }
             late
         };
+        // Release in-flight before waking the caller or kicking pending work so follow-up calls
+        // never observe a finished worker as still busy.
+        drop(guard);
+        // A caller that observes `DONE` in `timeout_caller` blocks on `rx.recv()` until this send
+        // completes, and a caller woken by `recv_timeout` also sees `guard` already dropped.
+        let _ = tx.send(value);
         finish_timed_worker(&worker_handle, timed_out_now, worker_on_complete);
     });
     if let Err(err) = spawned {
@@ -271,38 +273,6 @@ impl ExtensionHandle {
             res
         }));
         self.unwrap_runtime_result("on_action", result)
-    }
-
-    /// Dispatches a UI action asynchronously on an isolated worker without blocking the UI thread.
-    /// Returns `false` if this extension is already running a stalled/in-flight update.
-    pub fn dispatch_action_nonblocking(
-        &self,
-        action_id: String,
-        payload: serde_json::Value,
-        on_complete: impl FnOnce() + Send + 'static,
-    ) -> bool {
-        let Some(guard) = self.try_acquire_in_flight() else {
-            tracing::debug!(
-                extension = %self.id,
-                action = %action_id,
-                "dropping overlapping action while extension update is still in flight"
-            );
-            return false;
-        };
-        let worker_handle = self.clone();
-        let thread_name = format!("kylver-act-{}", self.id);
-        let spawned = thread::Builder::new().name(thread_name).spawn(move || {
-            let _in_flight = guard;
-            let ok = worker_handle.dispatch_action(&action_id, payload).is_ok();
-            drop(_in_flight);
-            if ok || worker_handle.is_stale() {
-                on_complete();
-            }
-            if !worker_handle.is_stale() && worker_handle.has_pending_work() {
-                worker_handle.kick_pending_events(|_| {});
-            }
-        });
-        spawned.is_ok()
     }
 
     /// Runs a UI action on an isolated worker, waiting up to `wait_budget` so healthy clicks and
@@ -814,15 +784,26 @@ impl ExtensionHandle {
     }
     fn spawn_pending_worker(
         &self,
-        guard: super::InFlightGuard,
+        mut guard: super::InFlightGuard,
         on_complete: impl Fn(bool) + Send + Sync + 'static,
     ) -> bool {
-        let pending_cfg = self.take_pending_config();
-        let batch = self.take_pending_events();
-        if pending_cfg.is_none() && batch.is_empty() {
+        let (pending_cfg, batch) = loop {
+            let pending_cfg = self.take_pending_config();
+            let batch = self.take_pending_events();
+            if pending_cfg.is_some() || !batch.is_empty() {
+                break (pending_cfg, batch);
+            }
             drop(guard);
+            // Re-check after releasing `in_flight` so work enqueued right before drop is never
+            // stranded until some unrelated future event arrives.
+            if self.has_pending_work()
+                && let Some(reacquired) = self.try_acquire_in_flight()
+            {
+                guard = reacquired;
+                continue;
+            }
             return false;
-        }
+        };
         let worker_handle = self.clone();
         let requeue_cfg = pending_cfg.clone();
         let requeue_events = batch.clone();
@@ -1108,5 +1089,71 @@ return M
             handle.render_bar(&crate::ext_runtime::MonitorCtx::default()),
             Some(ViewNode::Text { text, .. }) if text == "woken"
         ));
+    }
+
+    #[test]
+    fn late_timed_out_worker_holds_in_flight_until_stale_cleared() {
+        let handle = load_test_handle(
+            "test.late_stale",
+            "return { render_bar = function() return ui.text('ok') end }",
+        );
+
+        let release = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let release_worker = Arc::clone(&release);
+        let (work_done_tx, work_done_rx) = mpsc::channel();
+        let finished = Arc::new(AtomicBool::new(false));
+        let finished_cb = Arc::clone(&finished);
+        let guard = handle.try_acquire_in_flight().expect("guard");
+
+        let out = run_timed_worker(TimedWorkerRequest {
+            handle: handle.clone(),
+            guard,
+            thread_name: "test-late-worker-1".to_owned(),
+            wait_budget: Duration::from_millis(15),
+            timeout_label: "worker-1",
+            work: move |_: &ExtensionHandle| {
+                let (lock, cv) = &*release_worker;
+                let mut ready = lock.lock().expect("lock");
+                while !*ready {
+                    ready = cv.wait(ready).expect("wait");
+                }
+                let _ = work_done_tx.send(());
+                (1_u32, true)
+            },
+            on_complete: Arc::new(move || {
+                finished_cb.store(true, Ordering::SeqCst);
+            }),
+        });
+        assert!(matches!(out, TimedWorkerOutcome::TimedOut(_)));
+        assert!(handle.is_stale());
+
+        // Hold `health` across Worker 1's return. Before the fix, Worker 1 dropped `in_flight`
+        // before locking `health`, letting a newer worker acquire the slot, mark itself stale,
+        // and then have that stale flag wiped by Worker 1's late `clear_stale()`.
+        let health = handle.lock_health();
+        {
+            let (lock, cv) = &*release;
+            *lock.lock().expect("lock") = true;
+            cv.notify_all();
+        }
+        work_done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker 1 work exited");
+        std::thread::sleep(Duration::from_millis(30));
+
+        let in_flight_still_held = handle.is_in_flight();
+        drop(health);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !finished.load(Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(finished.load(Ordering::SeqCst));
+        assert!(
+            in_flight_still_held,
+            "late timed-out worker released in_flight before clearing stale under health lock"
+        );
+        assert!(!handle.is_stale());
+        assert_eq!(handle.stale_reason(), None);
     }
 }
