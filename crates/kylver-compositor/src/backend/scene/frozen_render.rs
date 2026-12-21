@@ -488,6 +488,7 @@ impl StageBSceneHost {
             backdrop_uniforms,
             software_cursor_metrics,
         );
+        target.record_draws(state, &pending_items);
         let (scene_passes_encoded, used_intermediate_blur_target) = self.encode_frozen_passes(
             panel_host_ref,
             &mut encoder,

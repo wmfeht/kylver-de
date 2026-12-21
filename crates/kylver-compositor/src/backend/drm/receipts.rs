@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+use kylver_core::OutputId;
 use kylver_gpu::PanelId;
 use kylver_protocol::wayland::server::{
     kylver_rune_surface_v1::KylverRuneSurfaceV1, kylver_shell_panel_v1::KylverShellPanelV1,
@@ -18,8 +19,16 @@ enum Recipient {
 }
 
 impl FrameReceipts {
-    pub(in crate::backend) fn collect(state: &mut KylverState, contents: &FrameContents) -> Self {
+    pub(in crate::backend) fn collect(
+        state: &mut KylverState,
+        contents: &FrameContents,
+        mirror_of: Option<OutputId>,
+        source_active: impl FnOnce(OutputId) -> bool,
+    ) -> Self {
         let mut receipts = Self::default();
+        if mirror_of.is_some_and(source_active) {
+            return receipts;
+        }
         if !state.shell.has_pending_frame_dones() && !state.rune_surfaces.has_pending_frame_dones()
         {
             return receipts;

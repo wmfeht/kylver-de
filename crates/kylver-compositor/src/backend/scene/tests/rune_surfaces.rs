@@ -343,7 +343,16 @@ fn stage_b_rune_surface_memfd_renders_into_scene_and_cleans_up() {
     );
 
     use crate::backend::drm::receipts::FrameReceipts;
-    let mut receipts = FrameReceipts::collect(&mut h.state, &contents);
+    let source = h.state.core.focused_output();
+    let submit_mirror = |state: &mut KylverState, source_dpms_off: bool| {
+        FrameReceipts::collect(state, &contents, Some(source), |id| {
+            assert_eq!(id, source);
+            !source_dpms_off
+        })
+    };
+    drop(submit_mirror(&mut h.state, false));
+    assert!(h.state.rune_surfaces.has_pending_frame_dones());
+    let mut receipts = submit_mirror(&mut h.state, true);
     assert!(!h.state.rune_surfaces.has_pending_frame_dones());
     h.state.rune_surfaces.flush_frame_dones();
     h.pump();

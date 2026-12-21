@@ -843,7 +843,7 @@ fn record_composited_dmabuf_submitted(
     }
     slot.active_overlay_planes.clear();
     slot.gbm_swapchain.submitted(&frame.gbm_slot);
-    let receipts = slot.take_receipts(&mut rt.state);
+    let receipts = slot.take_receipts(rt);
     slot.pending_frame = Some(PresentedFrame::new_with_damage_clips(
         PresentedBuffer::CompositedGbm {
             _slot: frame.gbm_slot,

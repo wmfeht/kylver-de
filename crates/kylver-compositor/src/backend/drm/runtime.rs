@@ -379,20 +379,19 @@ pub(super) struct DrmOutputSlot {
 }
 
 impl DrmOutputSlot {
-    pub(super) fn take_receipts(
-        &self,
-        state: &mut crate::state::KylverState,
-    ) -> super::receipts::FrameReceipts {
-        if self.mirror_of.is_some_and(|source| {
-            state
-                .outputs
-                .get(source)
-                .is_some_and(|output| output.enabled)
-        }) {
-            return super::receipts::FrameReceipts::default();
-        }
-        super::receipts::FrameReceipts::collect(state, &self.rendered)
+    pub(super) fn take_receipts(&self, rt: &mut DrmRuntime) -> super::receipts::FrameReceipts {
+        super::receipts::FrameReceipts::collect(
+            &mut rt.state,
+            &self.rendered,
+            self.mirror_of,
+            |source| {
+                rt.outputs
+                    .get(&source)
+                    .is_some_and(DrmOutputSlot::is_active)
+            },
+        )
     }
+
     /// Returns `true` when this output slot is both logically enabled and powered on (not sleeping
     /// in DPMS off).
     pub(super) const fn is_active(&self) -> bool {

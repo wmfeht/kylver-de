@@ -820,7 +820,7 @@ fn finalize_direct_scanout_slot(
         slot.rendered
             .record_panel(&rt.state, PanelId(overlay.panel_id));
     }
-    let receipts = slot.take_receipts(&mut rt.state);
+    let receipts = slot.take_receipts(rt);
     slot.pending_frame = Some(PresentedFrame::new(
         PresentedBuffer::DirectScanout {
             _fb: done.fb,
