@@ -36,7 +36,7 @@ use lists::Lists;
 use pinned::pinned_column;
 use tree::menu_column;
 
-const PANEL_RADIUS_BASE: f32 = 12.0;
+pub(super) const PANEL_RADIUS_BASE: f32 = 12.0;
 
 /// The component host dispatches shell actions but only previews launcher content.
 #[derive(Clone, Copy, PartialEq, Eq)]

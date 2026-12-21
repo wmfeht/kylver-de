@@ -15,7 +15,9 @@ use kylver_services::{
     LauncherConfig, LauncherLayout, ServiceSlice, SessionPowerAction, SliceRevisions,
     ThemePaletteSummary,
 };
-use kylver_shell_core::{DEFAULT_LAUNCHER_PANEL_ID, KeyboardMode, ShellAction, SurfaceSpec};
+use kylver_shell_core::{
+    DEFAULT_LAUNCHER_PANEL_ID, KeyboardMode, PanelBlurRect, ShellAction, SurfaceSpec,
+};
 use rune::{PointerPress, TextEdit, Tx};
 
 mod actions;
@@ -457,6 +459,24 @@ impl StartMenuState {
     #[must_use]
     pub fn glass_spec(&self, _fallback: &SurfaceSpec) -> PanelGlassSpec {
         crate::panel_glass_spec_from_look(&self.look)
+    }
+
+    #[must_use]
+    pub fn blur_rect(
+        &self,
+        _fallback: &SurfaceSpec,
+        elements: &[rune::ElementInfo],
+    ) -> Option<PanelBlurRect> {
+        if !self.visible {
+            return None;
+        }
+        let radius = self
+            .look
+            .panel_corner_radius(crate::start_menu::view::radius_px(
+                &self.look,
+                crate::start_menu::view::PANEL_RADIUS_BASE,
+            ));
+        crate::blur_rect_from_element(elements, |key| key == "startmenu-panel", radius)
     }
 
     /// Lifecycle hook invoked when the panel transitions from hidden to visible.

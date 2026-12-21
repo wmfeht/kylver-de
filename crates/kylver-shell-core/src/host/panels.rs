@@ -8,8 +8,8 @@ use std::time::Instant;
 use crate::luau_host::{LUAU_MODAL_SURFACE_ID, LUAU_PANEL_SURFACE_ID};
 use crate::overlay_host::LogicalRect;
 use crate::surface::{
-    DEFAULT_OUTPUT_HEIGHT, DEFAULT_OUTPUT_WIDTH, KeyboardMode, OutputInfo, PanelDriver, PanelRole,
-    SurfaceContext,
+    DEFAULT_OUTPUT_HEIGHT, DEFAULT_OUTPUT_WIDTH, KeyboardMode, OutputInfo, PanelBlurRect,
+    PanelDriver, PanelRole, SurfaceContext,
 };
 
 use super::transport::{HostTransport, PanelRequest};
@@ -107,6 +107,8 @@ impl<T: HostTransport> HostRuntime<T> {
             });
             panel.wayland.set_input_region(Some(&[]));
             panel.last_input_region = Some(Vec::new());
+            panel.wayland.set_blur_rect(PanelBlurRect::default());
+            panel.last_blur_rect = None;
             panel.wayland.set_visible(false);
             panel.last_visible = Some(false);
             panel.wayland.set_keyboard_interactivity(KeyboardMode::None);

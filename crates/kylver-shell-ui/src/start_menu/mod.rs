@@ -24,7 +24,7 @@ use kylver_kit::fonts::{
 use kylver_protocol::shm_ring::PanelGlassSpec;
 use kylver_services::{ServiceSlice, ShellSnapshot};
 use kylver_shell_core::{
-    ComponentHost, KeyboardMode, PanelDriver, PanelRuntimeError, RunePanelComponent,
+    ComponentHost, KeyboardMode, PanelBlurRect, PanelDriver, PanelRuntimeError, RunePanelComponent,
     ShellComponent, ShellDispatcher, SurfaceContext, SurfaceSpec,
 };
 use rune::{Cx, El, KeyEvent, Tx};
@@ -149,6 +149,7 @@ impl StartMenu {
             .with_on_show(StartMenuState::on_show)
             .with_on_hide(StartMenuState::on_hide)
             .with_glass_fn(StartMenuState::glass_spec)
+            .with_blur_rect_fn(StartMenuState::blur_rect)
             .with_keyboard_mode_fn(|state, _spec| state.keyboard_mode());
 
         let rt = component.cpu_runtime_mut().runtime_mut();
@@ -235,6 +236,23 @@ impl ShellComponent for StartMenu {
         dispatcher: &ShellDispatcher,
     ) -> Result<serde_json::Value, String> {
         self.state.handle_command(action, args, dispatcher)
+    }
+
+    fn has_custom_blur_rect(&self) -> bool {
+        true
+    }
+
+    fn blur_rect(
+        &self,
+        ctx: &SurfaceContext,
+        elements: &[rune::ElementInfo],
+    ) -> Option<PanelBlurRect> {
+        if !ctx.visible {
+            return None;
+        }
+        let look = crate::look_from_snapshot(&ctx.snapshot);
+        let radius = look.panel_corner_radius(view::radius_px(&look, view::PANEL_RADIUS_BASE));
+        crate::blur_rect_from_element(elements, |key| key == "startmenu-panel", radius)
     }
 }
 

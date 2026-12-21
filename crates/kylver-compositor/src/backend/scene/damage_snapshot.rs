@@ -104,21 +104,23 @@ fn union_rect(a: Rect, b: Rect) -> Rect {
 }
 
 fn hash_panel_state(panel: &PanelDrawSpec, panel_host: &MemfdPanelHost) -> u64 {
-    let br = &panel.blur_region;
     let mut state_hash: u64 = 0xcbf2_9ce4_8422_2325;
     fnv1a_mix_u64(&mut state_hash, panel.layer as u64);
-    for v in [br.rect.x, br.rect.y, br.rect.width, br.rect.height] {
-        fnv1a_mix_u64(&mut state_hash, u64::from(v.to_bits()));
-    }
-    fnv1a_mix_u64(&mut state_hash, u64::from(br.blur_px));
-    fnv1a_mix_u64(&mut state_hash, u64::from(br.corner_radius_px.to_bits()));
-    fnv1a_mix_u64(&mut state_hash, u64::from(br.shadow_radius_px.to_bits()));
-    fnv1a_mix_u64(&mut state_hash, u64::from(br.opacity_u8));
-    for c in br.tint_rgba {
-        fnv1a_mix_u64(&mut state_hash, u64::from(c.to_bits()));
-    }
-    for c in br.shadow_color {
-        fnv1a_mix_u64(&mut state_hash, u64::from(c.to_bits()));
+    fnv1a_mix_u64(&mut state_hash, panel.blur_regions.len() as u64);
+    for br in &panel.blur_regions {
+        for v in [br.rect.x, br.rect.y, br.rect.width, br.rect.height] {
+            fnv1a_mix_u64(&mut state_hash, u64::from(v.to_bits()));
+        }
+        fnv1a_mix_u64(&mut state_hash, u64::from(br.blur_px));
+        fnv1a_mix_u64(&mut state_hash, u64::from(br.corner_radius_px.to_bits()));
+        fnv1a_mix_u64(&mut state_hash, u64::from(br.shadow_radius_px.to_bits()));
+        fnv1a_mix_u64(&mut state_hash, u64::from(br.opacity_u8));
+        for c in br.tint_rgba {
+            fnv1a_mix_u64(&mut state_hash, u64::from(c.to_bits()));
+        }
+        for c in br.shadow_color {
+            fnv1a_mix_u64(&mut state_hash, u64::from(c.to_bits()));
+        }
     }
     if let Some(surf) = panel_host.panel(panel.panel_id) {
         fnv1a_mix_u64(&mut state_hash, surf.target_generation());
@@ -130,6 +132,42 @@ fn hash_panel_state(panel: &PanelDrawSpec, panel_host: &MemfdPanelHost) -> u64 {
     state_hash
 }
 
+fn panel_blur_and_shadow_bounds(panel: &PanelDrawSpec) -> (Rect, Option<Rect>) {
+    let mut visual_logical = panel.rect;
+    let mut halo_logical: Option<Rect> = None;
+    for br in &panel.blur_regions {
+        let has_shadow = br.shadow_radius_px > 0.0 && br.shadow_color[3] > 0.0;
+        let shadow_pad = if has_shadow {
+            br.shadow_radius_px + br.shadow_offset[0].abs().max(br.shadow_offset[1].abs()) + 2.0
+        } else {
+            0.0
+        };
+        if has_shadow {
+            let expanded = Rect::new(
+                br.rect.x - shadow_pad,
+                br.rect.y - shadow_pad,
+                br.rect.width + shadow_pad * 2.0,
+                br.rect.height + shadow_pad * 2.0,
+            );
+            visual_logical = union_rect(visual_logical, expanded);
+        }
+        if br.blur_px > 0 || has_shadow {
+            let halo_pad = (br.blur_px as f32).max(shadow_pad) + 2.0;
+            let halo = Rect::new(
+                br.rect.x - halo_pad,
+                br.rect.y - halo_pad,
+                br.rect.width + halo_pad * 2.0,
+                br.rect.height + halo_pad * 2.0,
+            );
+            halo_logical = Some(match halo_logical {
+                Some(prev) => union_rect(prev, halo),
+                None => halo,
+            });
+        }
+    }
+    (visual_logical, halo_logical)
+}
+
 fn push_panel_layer_elements(
     input: &DamageSnapshotInput<'_>,
     layer: PanelLayer,
@@ -137,33 +175,11 @@ fn push_panel_layer_elements(
 ) {
     let proj = input.projection();
     for panel in input.panel_specs.iter().filter(|p| p.layer == layer) {
-        let br = &panel.blur_region;
-        let has_shadow = br.shadow_radius_px > 0.0 && br.shadow_color[3] > 0.0;
-        let shadow_pad = if has_shadow {
-            br.shadow_radius_px + br.shadow_offset[0].abs().max(br.shadow_offset[1].abs()) + 2.0
-        } else {
-            0.0
-        };
-        let visual_logical = Rect::new(
-            panel.rect.x - shadow_pad,
-            panel.rect.y - shadow_pad,
-            panel.rect.width + shadow_pad * 2.0,
-            panel.rect.height + shadow_pad * 2.0,
-        );
+        let (visual_logical, halo_logical) = panel_blur_and_shadow_bounds(panel);
         let Some(visual_bounds) = proj.project_rect(visual_logical) else {
             continue;
         };
-        let blur_halo_bounds = if br.blur_px > 0 || has_shadow {
-            let halo_pad = (br.blur_px as f32).max(shadow_pad) + 2.0;
-            proj.project_rect(Rect::new(
-                br.rect.x - halo_pad,
-                br.rect.y - halo_pad,
-                br.rect.width + halo_pad * 2.0,
-                br.rect.height + halo_pad * 2.0,
-            ))
-        } else {
-            None
-        };
+        let blur_halo_bounds = halo_logical.and_then(|rect| proj.project_rect(rect));
         out.push(TrackedDamageElement {
             key: DamageElementKey::ShellPanel(panel.panel_id.0),
             visual_bounds,

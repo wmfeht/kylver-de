@@ -388,3 +388,29 @@ fn start_menu_rune_panel_handles_ime_preedit_commit_and_touch() {
         .step_frame(1.0 / 60.0, &dispatcher)
         .expect("touch end");
 }
+
+#[test]
+fn start_menu_blur_rect_tracks_launcher_card_when_visible_and_clears_when_hidden() {
+    let hub = ServiceHub::offline();
+    let snap = hub.snapshot();
+    let mut panel = StartMenu::from_snapshot(&snap)
+        .into_rune_panel()
+        .expect("rune panel");
+    let dispatcher = ShellDispatcher::noop();
+
+    panel.set_viewport((1920.0, 1080.0), 1.0);
+    assert_eq!(panel.blur_rect(), None);
+
+    panel.set_visible(true);
+    let _ = panel.step_frame(0.0, &dispatcher).expect("initial layout");
+    let blur = panel
+        .blur_rect()
+        .expect("visible StartMenu must report card blur_rect");
+    assert!(blur.x > 0 && blur.y > 0);
+    assert!(blur.width > 0 && blur.width < 1920);
+    assert!(blur.height > 0 && blur.height < 1080);
+    assert!(blur.corner_radius_px > 0);
+
+    panel.set_visible(false);
+    assert_eq!(panel.blur_rect(), None);
+}

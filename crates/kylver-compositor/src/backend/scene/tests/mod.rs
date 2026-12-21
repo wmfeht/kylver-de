@@ -12,6 +12,7 @@ mod geometry_transforms;
 mod glassy_bar;
 mod hdr;
 mod lock_and_ime;
+mod overlay_blur;
 mod overview;
 mod pixel_snapping;
 mod rune_surfaces;
@@ -146,7 +147,7 @@ impl HandleEvent<WlRegistry> for MockShellClient {
                     Some(registry.bind::<WlCompositor, _, _>(name, version.min(5), qh, ()));
             } else if interface == "kylver_shell_manager_v1" && self.manager.is_none() {
                 self.manager =
-                    Some(registry.bind::<KylverShellManagerV1, _, _>(name, version.min(1), qh, ()));
+                    Some(registry.bind::<KylverShellManagerV1, _, _>(name, version.min(7), qh, ()));
             }
         }
     }

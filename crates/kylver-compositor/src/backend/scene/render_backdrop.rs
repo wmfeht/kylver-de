@@ -57,16 +57,24 @@ pub(super) fn emit_panel_layer_items(
     };
     let geom = &ctx.geometry;
     for panel in ctx.panel_specs.iter().filter(|p| p.layer == layer) {
-        if panel_needs_backdrop(&panel.blur_region) {
-            let cache_key = BackdropCacheKey::new(ctx.output_id_raw, panel.panel_id.0);
-            let phys_region = panel.blur_region.to_physical_transformed(
+        let insert_before_item = pending_items.len();
+        for (region_idx, blur_region) in panel.blur_regions.iter().enumerate() {
+            if !panel_needs_backdrop(blur_region) {
+                continue;
+            }
+            let cache_key = BackdropCacheKey::with_region(
+                ctx.output_id_raw,
+                panel.panel_id.0,
+                region_idx as u32,
+            );
+            let phys_region = blur_region.to_physical_transformed(
                 geom.src_logical_size,
                 geom.scene_phys_size,
                 geom.scene_scale,
                 geom.scene_transform,
             );
             let logical_halo_rect =
-                compute_panel_logical_halo_rect(&panel.blur_region, phys_region.blur_px, geom);
+                compute_panel_logical_halo_rect(blur_region, phys_region.blur_px, geom);
             let target = BackdropFingerprintTarget {
                 phys_region: &phys_region,
                 logical_halo_rect,
@@ -82,19 +90,18 @@ pub(super) fn emit_panel_layer_items(
                 fingerprint,
             );
             planned_backdrops.push(PlannedPanelBackdrop {
-                insert_before_item: pending_items.len(),
+                insert_before_item,
                 cache_key,
                 phys_region,
-                logical_output_bounds: panel_backdrop_logical_bounds(&panel.blur_region),
+                logical_output_bounds: panel_backdrop_logical_bounds(blur_region),
                 fingerprint,
                 cached_hit,
             });
         }
         let mut quad = SceneQuad::new(screen_pose(panel.rect, 1.0));
-        quad.corner_radius_px = if panel.blur_region.rect == panel.rect {
-            panel.blur_region.corner_radius_px
-        } else {
-            0.0
+        quad.corner_radius_px = match panel.blur_regions.as_slice() {
+            [only] if only.rect == panel.rect => only.corner_radius_px,
+            _ => 0.0,
         };
         pending_items.push(SceneItem::TexturedQuad {
             texture: SceneTextureKey::ShellPanel(panel.panel_id),

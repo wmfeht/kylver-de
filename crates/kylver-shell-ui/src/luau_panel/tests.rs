@@ -554,3 +554,50 @@ fn bundled_kylver_tray_manage_and_backdrop_dismiss_restore_click_through() {
 
     hub.stop();
 }
+
+#[test]
+fn luau_panel_blur_rect_tracks_active_card_and_clears_when_empty() {
+    let tmp = TempDir::new().expect("tempdir");
+    let mgr = Arc::new(Mutex::new(audio_panel(&tmp, "Master 80%")));
+    let popups = Arc::new(Mutex::new(PopupCoordinator::new()));
+    let anchors = Arc::new(BarAnchorRegistry::new());
+    let dispatcher = ShellDispatcher::noop();
+    let hub = ServiceHub::offline();
+    let snap = Arc::new(hub.snapshot());
+
+    let surface = LuauPanelSurface::new(mgr, Arc::clone(&popups), anchors, dispatcher.clone());
+    let mut driver = ComponentPanelDriver::new(
+        Box::new(surface),
+        panel_context(&snap, false),
+        dispatcher.clone(),
+    )
+    .expect("panel driver");
+    assert_eq!(driver.blur_rect(), None);
+
+    {
+        let mut p = popups.lock().expect("popups");
+        let _ = p.request_anchored_card(
+            "test.audio",
+            LogicalRect::from_array([1000.0, 0.0, 40.0, 30.0]),
+            (340.0, 320.0),
+            (1440.0, 900.0),
+            None,
+            Instant::now(),
+        );
+    }
+    driver.set_visible(true);
+    driver.on_context(&panel_context(&snap, true));
+    let _ = driver.step_frame(0.0, &dispatcher).expect("step popup");
+
+    let blur = driver
+        .blur_rect()
+        .expect("visible luau-panel must report card blur_rect");
+    assert!(blur.width > 0 && blur.width < 1440);
+    assert!(blur.height > 0 && blur.height < 900);
+    assert!(blur.corner_radius_px > 0);
+
+    let _ = popups.lock().expect("popups").dismiss();
+    driver.set_visible(false);
+    driver.on_context(&panel_context(&snap, false));
+    assert_eq!(driver.blur_rect(), None);
+}

@@ -794,3 +794,115 @@ fn luau_modal_dynamically_inherits_transparency_glass_and_live_fonts() {
     assert!(sans.contains("Ubuntu"));
     assert!(mono.contains("JetBrains Mono"));
 }
+
+fn frameless_carousel(tmp: &TempDir) -> ExtensionManager {
+    let ext_dir = tmp.path().join("carousel");
+    std::fs::create_dir_all(&ext_dir).expect("mkdir");
+    std::fs::write(
+        ext_dir.join("manifest.toml"),
+        r#"
+id = "test.carousel"
+name = "Carousel"
+version = "0.1.0"
+kinds = ["modal"]
+
+[modal]
+placement = "center"
+width = 800
+height = 420
+chrome = "frameless"
+backdrop_dim = true
+"#,
+    )
+    .expect("manifest");
+    std::fs::write(
+        ext_dir.join("init.luau"),
+        r#"
+local ext = {}
+function ext.render_modal(_state, _ctx)
+    return ui.text("Poster")
+end
+return ext
+"#,
+    )
+    .expect("script");
+    load_modals(tmp)
+}
+
+#[test]
+fn luau_modal_blur_rect_tracks_card_modal_and_is_none_for_frameless_modal() {
+    let tmp = TempDir::new().expect("tempdir");
+    let card_mgr = theme_picker(&tmp, "Card modal body");
+    let card_spec = card_mgr.modal_spec("test.picker").expect("card spec");
+
+    let active_modal = ActiveModalState::new();
+    active_modal.set(ActiveModal {
+        ext_id: "test.picker".to_owned(),
+        args: json!({}),
+        monitor: None,
+        spec: card_spec,
+    });
+    let dispatcher = ShellDispatcher::noop();
+    let hub = ServiceHub::offline();
+    let snap = Arc::new(hub.snapshot());
+    let ctx = SurfaceContext::new(
+        LUAU_MODAL_SURFACE_ID,
+        Arc::clone(&snap),
+        None,
+        (1440.0, 900.0),
+        1.0,
+        true,
+    );
+    let mut card_driver = ComponentPanelDriver::new(
+        Box::new(LuauModalSurface::new(
+            Arc::new(Mutex::new(card_mgr)),
+            active_modal,
+            dispatcher.clone(),
+        )),
+        ctx.clone(),
+        dispatcher.clone(),
+    )
+    .expect("card modal driver");
+    let _ = card_driver
+        .step_frame(0.0, &dispatcher)
+        .expect("step card modal");
+
+    let blur = card_driver
+        .blur_rect()
+        .expect("card modal must report card blur_rect");
+    assert!(blur.x > 0 && blur.y > 0);
+    assert!(blur.width > 0 && blur.width < 1440);
+    assert!(blur.height > 0 && blur.height < 900);
+    assert!(blur.corner_radius_px > 0);
+
+    let frameless_tmp = TempDir::new().expect("frameless tempdir");
+    let frameless_mgr = frameless_carousel(&frameless_tmp);
+    let frameless_spec = frameless_mgr
+        .modal_spec("test.carousel")
+        .expect("frameless spec");
+    let frameless_state = ActiveModalState::new();
+    frameless_state.set(ActiveModal {
+        ext_id: "test.carousel".to_owned(),
+        args: json!({}),
+        monitor: None,
+        spec: frameless_spec,
+    });
+    let mut frameless_driver = ComponentPanelDriver::new(
+        Box::new(LuauModalSurface::new(
+            Arc::new(Mutex::new(frameless_mgr)),
+            frameless_state,
+            dispatcher.clone(),
+        )),
+        ctx,
+        dispatcher.clone(),
+    )
+    .expect("frameless modal driver");
+    let _ = frameless_driver
+        .step_frame(0.0, &dispatcher)
+        .expect("step frameless modal");
+    assert_eq!(
+        frameless_driver.blur_rect(),
+        None,
+        "frameless modal must not emit a full-card blur_rect"
+    );
+}

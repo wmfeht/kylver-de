@@ -7,7 +7,6 @@
 use std::time::Instant;
 
 use kylver_core::{Action, Rect, Size, WindowId, WindowSizeHints};
-use kylver_protocol::wayland::server::kylver_shell_manager_v1::PanelRole;
 use smithay::{
     backend::renderer::utils::{on_commit_buffer_handler, with_renderer_surface_state},
     desktop::PopupKind,
@@ -316,10 +315,10 @@ impl KylverState {
         }
     }
 
-    fn is_visible_bar_panel_surface(&self, surface: &WlSurface) -> bool {
+    fn is_visible_shell_panel_surface(&self, surface: &WlSurface) -> bool {
         self.shell
             .panels()
-            .any(|p| p.visible && p.role == PanelRole::Bar && p.surface == *surface)
+            .any(|p| p.visible && p.surface == *surface)
     }
 
     fn sync_subsurface_and_idle_on_commit(
@@ -360,7 +359,7 @@ impl KylverState {
         if needs_focus_sync {
             self.sync_pointer_focus_if_changed(self.elapsed_ms());
         }
-        if snap.commit_info.input_region_changed && self.is_visible_bar_panel_surface(surface) {
+        if snap.commit_info.input_region_changed && self.is_visible_shell_panel_surface(surface) {
             self.needs_redraw = true;
         }
         self.sync_subsurface_and_idle_on_commit(surface, snap.commit_info.kind);

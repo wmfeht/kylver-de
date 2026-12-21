@@ -1,0 +1,556 @@
+// SPDX-License-Identifier: MIT
+
+use kylver_tokens::{SemanticTokens, ThemeStore};
+
+use super::backdrop_blur::render_no_cursor_frame;
+use super::*;
+
+struct OverlaySpec<'a> {
+    key: &'a str,
+    role: PanelRole,
+    layer: PanelLayer,
+    geom: (i32, i32, u32, u32),
+}
+
+fn setup_overlay_test_state(
+    output_size: (u32, u32),
+) -> (
+    Display<KylverState>,
+    KylverState,
+    Connection,
+    EventQueue<MockShellClient>,
+    MockShellClient,
+) {
+    let mut display: Display<KylverState> = Display::new().expect("display");
+    let mut tokens = SemanticTokens::dark_default();
+    tokens.transparency.frosted_glass = true;
+    tokens.transparency.surface_opacity = 0.72;
+    let mut state = KylverState::new_with_theme_store(
+        display.handle(),
+        "kylver-overlay-blur-test".to_owned(),
+        Size::new(output_size.0 as i32, output_size.1 as i32),
+        true,
+        None,
+        None,
+        None,
+        ThemeStore::new(tokens),
+    )
+    .expect("init KylverState");
+    let (conn, queue, client) = connect_mock_shell(&mut display, &mut state);
+    (display, state, conn, queue, client)
+}
+
+fn create_overlay_panel(
+    server: (&mut Display<KylverState>, &mut KylverState),
+    shell: (
+        &Connection,
+        &mut EventQueue<MockShellClient>,
+        &mut MockShellClient,
+    ),
+    spec: OverlaySpec<'_>,
+) -> (WlSurface, KylverShellPanelV1) {
+    let (display, state) = server;
+    let (conn, queue, client) = shell;
+    let qh = queue.handle();
+    let comp = client.compositor.as_ref().expect("wl_compositor");
+    let mgr = client.manager.as_ref().expect("shell manager");
+    let surface = comp.create_surface(&qh, ());
+    let panel = mgr.create_panel(
+        &surface,
+        None,
+        spec.role,
+        spec.layer,
+        spec.key.to_owned(),
+        &qh,
+        (),
+    );
+    panel.set_geometry(spec.geom.0, spec.geom.1, spec.geom.2, spec.geom.3);
+    panel.set_visible(1);
+    surface.commit();
+    pump_wayland_client((display, state), (conn, queue, client), 3);
+    (surface, panel)
+}
+
+fn commit_input_region(
+    server: (&mut Display<KylverState>, &mut KylverState),
+    shell: (
+        &Connection,
+        &mut EventQueue<MockShellClient>,
+        &mut MockShellClient,
+    ),
+    surface: &WlSurface,
+    rects: Option<&[(i32, i32, i32, i32)]>,
+) {
+    let (display, state) = server;
+    let (conn, queue, client) = shell;
+    let qh = queue.handle();
+    let comp = client.compositor.clone().expect("wl_compositor");
+    if let Some(list) = rects {
+        let region = comp.create_region(&qh, ());
+        for &(x, y, w, h) in list {
+            region.add(x, y, w, h);
+        }
+        surface.set_input_region(Some(&region));
+        surface.commit();
+        region.destroy();
+    } else {
+        surface.set_input_region(None);
+        surface.commit();
+    }
+    pump_wayland_client((display, state), (conn, queue, client), 3);
+}
+
+fn build_spec_for_key(
+    state: &KylverState,
+    key: &str,
+    glass: PanelGlassSpec,
+    output_size: (u32, u32),
+) -> super::panels::PanelDrawSpec {
+    let rec = state
+        .shell
+        .panels()
+        .find(|p| p.panel_key == key)
+        .expect("mounted panel");
+    let tokens = state.theme_store.snapshot().tokens.clone();
+    build_panel_draw_spec(rec, glass, &tokens, output_size)
+}
+
+#[test]
+fn notifications_toast_single_and_multiple_cards_blur_only_card_rects_not_monitor() {
+    let output_size = (3840, 2160);
+    let (mut display, mut state, conn, mut queue, mut client) =
+        setup_overlay_test_state(output_size);
+    let (surface, _panel) = create_overlay_panel(
+        (&mut display, &mut state),
+        (&conn, &mut queue, &mut client),
+        OverlaySpec {
+            key: "notifications-toast",
+            role: PanelRole::Notification,
+            layer: PanelLayer::Overlay,
+            geom: (0, 0, 3840, 2160),
+        },
+    );
+    let glass = PanelGlassSpec {
+        blur_px: 14,
+        opacity_u8: 236,
+    };
+    let expected_radius = state.theme_store.snapshot().tokens.scaled_radius(12.0);
+
+    // 1. Unset input_region on full-output notification overlay must produce zero blur regions.
+    let unset = build_spec_for_key(&state, "notifications-toast", glass, output_size);
+    assert!(
+        unset.blur_regions.is_empty(),
+        "full-output toast panel without input_region must never blur the monitor"
+    );
+
+    // 2. Explicitly empty input_region (zero active toasts) produces zero blur regions.
+    commit_input_region(
+        (&mut display, &mut state),
+        (&conn, &mut queue, &mut client),
+        &surface,
+        Some(&[]),
+    );
+    let empty = build_spec_for_key(&state, "notifications-toast", glass, output_size);
+    assert!(empty.blur_regions.is_empty());
+
+    // 3. Single toast card blurs strictly behind that card with rounded corners + shadow, and
+    //    committing the updated input_region marks the compositor for redraw.
+    state.needs_redraw = false;
+    commit_input_region(
+        (&mut display, &mut state),
+        (&conn, &mut queue, &mut client),
+        &surface,
+        Some(&[(3440, 48, 380, 96)]),
+    );
+    assert!(
+        state.needs_redraw,
+        "updating input_region on visible notification panel must schedule redraw"
+    );
+    let single = build_spec_for_key(&state, "notifications-toast", glass, output_size);
+    assert_eq!(single.blur_regions.len(), 1);
+    assert_eq!(
+        single.blur_regions[0].rect,
+        Rect::new(3440.0, 48.0, 380.0, 96.0)
+    );
+    assert_eq!(single.blur_regions[0].corner_radius_px, expected_radius);
+    assert_eq!(single.blur_regions[0].blur_px, 14);
+    assert!(single.blur_regions[0].shadow_radius_px > 0.0);
+
+    // 4. Two stacked toast cards with a 10px gap produce two distinct rounded blur regions.
+    commit_input_region(
+        (&mut display, &mut state),
+        (&conn, &mut queue, &mut client),
+        &surface,
+        Some(&[(3440, 48, 380, 96), (3440, 154, 380, 110)]),
+    );
+    let multi = build_spec_for_key(&state, "notifications-toast", glass, output_size);
+    assert_eq!(multi.blur_regions.len(), 2);
+    assert_eq!(
+        multi.blur_regions[0].rect,
+        Rect::new(3440.0, 48.0, 380.0, 96.0)
+    );
+    assert_eq!(
+        multi.blur_regions[1].rect,
+        Rect::new(3440.0, 154.0, 380.0, 110.0)
+    );
+    assert_eq!(multi.blur_regions[0].corner_radius_px, expected_radius);
+    assert_eq!(multi.blur_regions[1].corner_radius_px, expected_radius);
+    assert!(multi.blur_regions[0].shadow_radius_px > 0.0);
+    assert!(multi.blur_regions[1].shadow_radius_px > 0.0);
+}
+
+#[test]
+fn full_output_overlays_without_chrome_region_never_blur_monitor() {
+    let output_size = (3840, 2160);
+    let (mut display, mut state, conn, mut queue, mut client) =
+        setup_overlay_test_state(output_size);
+    let glass = PanelGlassSpec {
+        blur_px: 18,
+        opacity_u8: 235,
+    };
+
+    let cases = [
+        ("luau-panel", PanelRole::Panel, PanelLayer::Top),
+        ("luau-modal", PanelRole::Modal, PanelLayer::Overlay),
+        ("launcher", PanelRole::Launcher, PanelLayer::Overlay),
+        ("luau-hud", PanelRole::Hud, PanelLayer::Overlay),
+        (
+            CAPTURE_OVERLAY_PANEL_KEY,
+            PanelRole::Modal,
+            PanelLayer::Overlay,
+        ),
+        (
+            crate::capture::CAPTURE_HUD_PANEL_KEY,
+            PanelRole::Hud,
+            PanelLayer::Overlay,
+        ),
+    ];
+
+    for (key, role, layer) in cases {
+        let (surface, _panel) = create_overlay_panel(
+            (&mut display, &mut state),
+            (&conn, &mut queue, &mut client),
+            OverlaySpec {
+                key,
+                role,
+                layer,
+                geom: (0, 0, 3840, 2160),
+            },
+        );
+        let unset = build_spec_for_key(&state, key, glass, output_size);
+        assert!(
+            unset.blur_regions.is_empty(),
+            "{key} without custom blur rect or bounded input region must emit zero blur regions"
+        );
+
+        // Even an explicit full-output input_region acts as a click-catcher, never a fullscreen blur.
+        commit_input_region(
+            (&mut display, &mut state),
+            (&conn, &mut queue, &mut client),
+            &surface,
+            Some(&[(0, 0, 3840, 2160)]),
+        );
+        let full_input = build_spec_for_key(&state, key, glass, output_size);
+        assert!(
+            full_input.blur_regions.is_empty(),
+            "{key} with full-output input_region must still emit zero blur regions"
+        );
+    }
+}
+
+#[test]
+fn full_output_overlays_with_custom_blur_rect_blur_only_card_with_radius_and_shadow() {
+    let output_size = (3840, 2160);
+    let (mut display, mut state, conn, mut queue, mut client) =
+        setup_overlay_test_state(output_size);
+    let glass = PanelGlassSpec {
+        blur_px: 16,
+        opacity_u8: 232,
+    };
+
+    let cases = [
+        (
+            "luau-panel",
+            PanelRole::Panel,
+            PanelLayer::Top,
+            (3440, 40, 360, 420, 12),
+        ),
+        (
+            "luau-modal",
+            PanelRole::Modal,
+            PanelLayer::Overlay,
+            (1620, 820, 600, 520, 12),
+        ),
+        (
+            "launcher",
+            PanelRole::Launcher,
+            PanelLayer::Overlay,
+            (1530, 700, 780, 760, 12),
+        ),
+    ];
+
+    for (key, role, layer, (cx, cy, cw, ch, cr)) in cases {
+        let (_surface, panel) = create_overlay_panel(
+            (&mut display, &mut state),
+            (&conn, &mut queue, &mut client),
+            OverlaySpec {
+                key,
+                role,
+                layer,
+                geom: (0, 0, 3840, 2160),
+            },
+        );
+        panel.set_blur_rect(cx, cy, cw, ch, cr);
+        pump_wayland_client(
+            (&mut display, &mut state),
+            (&conn, &mut queue, &mut client),
+            3,
+        );
+
+        let draw = build_spec_for_key(&state, key, glass, output_size);
+        assert_eq!(draw.blur_regions.len(), 1, "{key} card blur region");
+        assert_eq!(
+            draw.blur_regions[0].rect,
+            Rect::new(cx as f32, cy as f32, cw as f32, ch as f32)
+        );
+        assert_eq!(draw.blur_regions[0].corner_radius_px, cr as f32);
+        assert_eq!(draw.blur_regions[0].blur_px, 16);
+        assert!(draw.blur_regions[0].shadow_radius_px > 0.0);
+
+        // Clearing custom blur rect removes backdrop blur immediately without blurring monitor.
+        panel.set_blur_rect(0, 0, 0, 0, 0);
+        pump_wayland_client(
+            (&mut display, &mut state),
+            (&conn, &mut queue, &mut client),
+            3,
+        );
+        let cleared = build_spec_for_key(&state, key, glass, output_size);
+        assert!(
+            cleared.blur_regions.is_empty(),
+            "clearing {key} blur_rect must drop back to zero blur regions"
+        );
+    }
+}
+
+#[test]
+fn sub_output_tooltip_and_bar_preserve_bounded_blur_regions() {
+    let output_size = (3840, 2160);
+    let (mut display, mut state, conn, mut queue, mut client) =
+        setup_overlay_test_state(output_size);
+    let glass = PanelGlassSpec {
+        blur_px: 14,
+        opacity_u8: 230,
+    };
+
+    let (_tip_surf, tip_panel) = create_overlay_panel(
+        (&mut display, &mut state),
+        (&conn, &mut queue, &mut client),
+        OverlaySpec {
+            key: "bar-tooltip",
+            role: PanelRole::Hud,
+            layer: PanelLayer::Overlay,
+            geom: (120, 36, 160, 28),
+        },
+    );
+    let tip_default = build_spec_for_key(&state, "bar-tooltip", glass, output_size);
+    assert_eq!(tip_default.blur_regions.len(), 1);
+    assert_eq!(
+        tip_default.blur_regions[0].rect,
+        Rect::new(120.0, 36.0, 160.0, 28.0)
+    );
+    assert!(tip_default.blur_regions[0].corner_radius_px > 0.0);
+    assert!(tip_default.blur_regions[0].shadow_radius_px > 0.0);
+
+    tip_panel.set_blur_rect(0, 0, 160, 28, 6);
+    pump_wayland_client(
+        (&mut display, &mut state),
+        (&conn, &mut queue, &mut client),
+        3,
+    );
+    let tip_custom = build_spec_for_key(&state, "bar-tooltip", glass, output_size);
+    assert_eq!(tip_custom.blur_regions.len(), 1);
+    assert_eq!(tip_custom.blur_regions[0].corner_radius_px, 6.0);
+
+    let (bar_surf, _bar_panel) = create_overlay_panel(
+        (&mut display, &mut state),
+        (&conn, &mut queue, &mut client),
+        OverlaySpec {
+            key: "bar:HDMI-A-1",
+            role: PanelRole::Bar,
+            layer: PanelLayer::Bar,
+            geom: (0, 0, 3840, 76),
+        },
+    );
+    commit_input_region(
+        (&mut display, &mut state),
+        (&conn, &mut queue, &mut client),
+        &bar_surf,
+        Some(&[]),
+    );
+    let bar_empty = build_spec_for_key(&state, "bar:HDMI-A-1", glass, output_size);
+    assert!(
+        bar_empty.blur_regions.is_empty(),
+        "empty explicit bar input_region must emit zero blur regions"
+    );
+}
+
+fn setup_multi_toast_e2e(
+    dims: (u32, u32),
+) -> (
+    Display<KylverState>,
+    KylverState,
+    Connection,
+    EventQueue<MockShellClient>,
+    MockShellClient,
+    MountedMockPanel,
+    MountedMockPanel,
+) {
+    let mut display: Display<KylverState> = Display::new().expect("display");
+    let mut tokens = SemanticTokens::dark_default();
+    tokens.surface.base = Rgba::from_rgb8(240, 20, 20);
+    tokens.transparency.frosted_glass = true;
+    tokens.transparency.surface_opacity = 0.72;
+    tokens.effects.shadow_blur = 0.0;
+
+    let mut state = KylverState::new_with_theme_store(
+        display.handle(),
+        "kylver-multi-toast-blur-e2e".to_owned(),
+        Size::new(dims.0 as i32, dims.1 as i32),
+        true,
+        None,
+        None,
+        None,
+        ThemeStore::new(tokens),
+    )
+    .expect("init KylverState");
+
+    let (conn, queue, client) = connect_mock_shell(&mut display, &mut state);
+    let qh = queue.handle();
+    let underlay = mount_mock_shell_panel(
+        (&mut display, &mut state),
+        (&conn, &qh, &client),
+        MockPanelSpec {
+            panel_key: "sharp-green-underlay",
+            layer: PanelLayer::Bottom,
+            role: PanelRole::Panel,
+            geom: (160, 0, 160, 240),
+            bg: Color {
+                r: 0.0,
+                g: 0.92,
+                b: 0.0,
+                a: 1.0,
+            },
+            label: "",
+            glass: PanelGlassSpec::default(),
+        },
+    );
+    let toast = mount_mock_shell_panel(
+        (&mut display, &mut state),
+        (&conn, &qh, &client),
+        MockPanelSpec {
+            panel_key: "notifications-toast",
+            layer: PanelLayer::Overlay,
+            role: PanelRole::Notification,
+            geom: (0, 0, dims.0, dims.1),
+            bg: Color {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.0,
+            },
+            label: "",
+            glass: PanelGlassSpec {
+                blur_px: 12,
+                opacity_u8: 0,
+            },
+        },
+    );
+    (display, state, conn, queue, client, underlay, toast)
+}
+
+fn assert_sharp_red_green_seam(rgba: &[u8], width: u32, y: u32, label: &str) {
+    let left = pixel_at(rgba, width, 159, y);
+    let right = pixel_at(rgba, width, 160, y);
+    assert!(
+        left[0] > 200 && left[1] < 40,
+        "{label} left of seam must stay sharp red, got {left:?}"
+    );
+    assert!(
+        right[1] > 200 && right[0] < 40,
+        "{label} right of seam must stay sharp green, got {right:?}"
+    );
+}
+
+#[test]
+fn multi_toast_notification_panel_blurs_only_toast_cards_leaving_desktop_sharp() {
+    let _gpu = scene_gpu_guard();
+    let dims = (320_u32, 240_u32);
+    let (mut display, mut state, conn, mut queue, mut client, _underlay, toast) =
+        setup_multi_toast_e2e(dims);
+
+    let ctx = VulkanHostContext::new().expect("init VulkanHostContext");
+    let mut panel_host = MemfdPanelHost::new_internal_texture(ctx);
+    let mut scene_host = StageBSceneHost::new(panel_host.context()).expect("init StageBSceneHost");
+    let (tex, view) = create_offscreen_target(
+        panel_host.context(),
+        dims.0,
+        dims.1,
+        wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_SRC,
+    );
+
+    commit_input_region(
+        (&mut display, &mut state),
+        (&conn, &mut queue, &mut client),
+        &toast._surface,
+        Some(&[(120, 20, 160, 56), (120, 100, 160, 56)]),
+    );
+    let (rep_two, rgba_two) = render_no_cursor_frame(
+        (&mut scene_host, &mut state, &mut panel_host),
+        (&tex, &view, dims),
+        None,
+    );
+    assert_eq!(rep_two.blur_stats.backdrop_cache_misses, 2);
+    assert_eq!(scene_host.backdrop_blur.cached_backdrop_count(), 2);
+    assert!(
+        rep_two.blur_stats.blur_coverage_ratio() < 0.75,
+        "two toast cards must not trigger fullscreen blur, got coverage {}",
+        rep_two.blur_stats.blur_coverage_ratio()
+    );
+
+    let card1_seam = pixel_at(&rgba_two, dims.0, 160, 48);
+    assert!(card1_seam[0] > 50 && card1_seam[1] > 50);
+    let card2_seam = pixel_at(&rgba_two, dims.0, 160, 128);
+    assert!(card2_seam[0] > 50 && card2_seam[1] > 50);
+    assert_sharp_red_green_seam(&rgba_two, dims.0, 200, "desktop");
+    assert_sharp_red_green_seam(&rgba_two, dims.0, 88, "gap between toast cards");
+
+    commit_input_region(
+        (&mut display, &mut state),
+        (&conn, &mut queue, &mut client),
+        &toast._surface,
+        Some(&[(120, 20, 160, 56)]),
+    );
+    let (rep_one, _) = render_no_cursor_frame(
+        (&mut scene_host, &mut state, &mut panel_host),
+        (&tex, &view, dims),
+        None,
+    );
+    assert_eq!(scene_host.backdrop_blur.cached_backdrop_count(), 1);
+    assert_eq!(rep_one.blur_stats.backdrop_cache_hits, 1);
+
+    commit_input_region(
+        (&mut display, &mut state),
+        (&conn, &mut queue, &mut client),
+        &toast._surface,
+        Some(&[]),
+    );
+    let (rep_none, _) = render_no_cursor_frame(
+        (&mut scene_host, &mut state, &mut panel_host),
+        (&tex, &view, dims),
+        None,
+    );
+    assert_eq!(scene_host.backdrop_blur.cached_backdrop_count(), 0);
+    assert_eq!(rep_none.blur_stats.blur_passes_executed, 0);
+}
