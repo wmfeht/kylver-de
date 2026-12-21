@@ -9,7 +9,7 @@ use std::time::Instant;
 
 use kylver_kit::{KylverLook, ScrollBar};
 use kylver_luau::LockscreenKeybindPolicy;
-use kylver_protocol::ipc::{OutputSummary, SyncPreviewReport};
+use kylver_protocol::ipc::{OutputSummary, SyncPreviewReport, WindowRuleSummary};
 use kylver_protocol::shm_ring::PanelGlassSpec;
 use kylver_services::{
     AutostartEntry, BarZone, BluetoothSnapshot, LauncherLayout, NotificationsConfig, PinnedLayout,
@@ -39,8 +39,11 @@ mod hdr;
 mod keyboard;
 mod navigation;
 mod poll;
+mod rules;
 mod sync;
 mod system;
+
+pub use rules::TransparencyRuleDraft;
 
 pub use keyboard::key_event_to_chord;
 pub use navigation::{
@@ -128,6 +131,9 @@ pub struct SettingsState {
     pub hdr_add_profile_open: bool,
     /// Whether a newly created custom HDR profile scopes to the selected output.
     pub hdr_draft_output_scoped: bool,
+    pub window_rules: Vec<WindowRuleSummary>,
+    pub transparency_add_open: bool,
+    pub transparency_draft: TransparencyRuleDraft,
     /// Post-layout scroll anchor key drained in [`Self::poll`] / focus handling.
     pub pending_scroll_target: Option<String>,
     /// Cached NetworkManager devices, Wi-Fi networks, saved profiles, VPNs, and link metadata.
@@ -304,6 +310,7 @@ impl SettingsState {
         let input_config = host.load_input_config();
         let displays = host.load_displays();
         let hdr = host.load_hdr_settings();
+        let window_rules = host.load_window_rules();
         let network = host.load_network();
         let bluetooth = host.load_bluetooth();
         let audio = host.load_audio();
@@ -359,6 +366,9 @@ impl SettingsState {
             selected_hdr_rule_id: None,
             hdr_add_profile_open: false,
             hdr_draft_output_scoped: false,
+            window_rules,
+            transparency_add_open: false,
+            transparency_draft: TransparencyRuleDraft::default(),
             pending_scroll_target: None,
             network,
             bluetooth,

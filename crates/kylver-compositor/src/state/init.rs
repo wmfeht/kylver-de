@@ -234,6 +234,7 @@ state_parts! {
         hdr_watcher: Option<ThemeWatcher>,
         rules_store: WindowRuleStore,
         rules_watcher: Option<ThemeWatcher>,
+        sync_opacity_cache: super::transparency::ActiveSyncOpacityCache,
         gamma_control: GammaControlState,
         color_management: ColorManagementState,
         color_arbiter: ColorControlArbiter,
@@ -757,6 +758,10 @@ fn init_desktop_services() -> DesktopServices {
         };
         (store, watcher)
     };
+    #[cfg(test)]
+    let sync_opacity_cache = super::transparency::ActiveSyncOpacityCache::default();
+    #[cfg(not(test))]
+    let sync_opacity_cache = super::transparency::ActiveSyncOpacityCache::load_default();
     DesktopServices {
         shell: ShellProtocolState::new(),
         shell_ownership_mode: ShellOwnershipMode::Disabled,
@@ -771,6 +776,7 @@ fn init_desktop_services() -> DesktopServices {
         hdr_watcher,
         rules_store,
         rules_watcher,
+        sync_opacity_cache,
         gamma_control: GammaControlState::new(),
         color_management: ColorManagementState::new(),
         color_arbiter: ColorControlArbiter,

@@ -32,6 +32,7 @@ use crate::{
 
 mod input;
 mod overview;
+mod rules;
 mod session;
 mod sync;
 mod workflows;

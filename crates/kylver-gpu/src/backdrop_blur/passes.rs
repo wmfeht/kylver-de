@@ -8,19 +8,19 @@ use super::{
     GpuError, RenderInput, ScratchTargets, SharedResources, geometry,
 };
 
-struct FullscreenPass<'a> {
-    label: &'static str,
-    color_view: &'a wgpu::TextureView,
-    pipeline: &'a wgpu::RenderPipeline,
-    uniform_bind_group: &'a wgpu::BindGroup,
-    uniform_offset: u32,
-    texture_bind_group: Option<&'a wgpu::BindGroup>,
-    scissor: [u32; 4],
-    load: wgpu::LoadOp<wgpu::Color>,
+pub(super) struct FullscreenPass<'a> {
+    pub(super) label: &'static str,
+    pub(super) color_view: &'a wgpu::TextureView,
+    pub(super) pipeline: &'a wgpu::RenderPipeline,
+    pub(super) uniform_bind_group: &'a wgpu::BindGroup,
+    pub(super) uniform_offset: u32,
+    pub(super) texture_bind_group: Option<&'a wgpu::BindGroup>,
+    pub(super) scissor: [u32; 4],
+    pub(super) load: wgpu::LoadOp<wgpu::Color>,
 }
 
 impl FullscreenPass<'_> {
-    fn encode(self, encoder: &mut wgpu::CommandEncoder) {
+    pub(super) fn encode(self, encoder: &mut wgpu::CommandEncoder) {
         let Self {
             label,
             color_view,

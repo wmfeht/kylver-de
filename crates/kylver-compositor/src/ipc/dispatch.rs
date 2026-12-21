@@ -8,8 +8,8 @@ use kylver_core::Action;
 use kylver_protocol::ipc::{ControlRequest, ControlResponse, InputCommand};
 
 use super::{
-    appearance, input_commands, layout, monitors, overview, query_commands as query, session,
-    shell, window_commands as window,
+    appearance, input_commands, layout, monitors, overview, query_commands as query, rules,
+    session, shell, window_commands as window,
 };
 use crate::state::KylverState;
 
@@ -104,6 +104,7 @@ pub(super) fn handle_request(state: &mut KylverState, request: ControlRequest) -
         Input { command } => input_commands::handle(state, command),
         Sync { command } => return shell::sync(state, command),
         Hdr { command } => monitors::hdr(state, command),
+        Rules { command } => rules::handle(state, command),
         Quit => {
             state.dispatch(Action::Quit);
             ControlResponse::ok("Compositor shutdown requested")

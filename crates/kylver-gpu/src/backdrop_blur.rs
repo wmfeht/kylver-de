@@ -28,11 +28,13 @@ mod geometry;
 mod passes;
 mod plan;
 mod resources;
+mod wallpaper;
 
 use cache::{CachedPanelBackdrop, CachedRegionSignature};
 pub use geometry::compute_scissor_rect;
 use geometry::{OutputGeometry, sanitize_output_scale};
 use resources::{ScratchTargets, SharedResources};
+pub use wallpaper::CachedBlurredTexture;
 
 /// Color-space encoding contract used by [`BackdropBlurPipeline`] when linearizing glass tints,
 /// shadow colors, and clamping bright background taps.

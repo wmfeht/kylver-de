@@ -142,6 +142,7 @@ mod stash;
 mod surface_geometry;
 mod surface_outputs;
 mod theme;
+mod transparency;
 mod types;
 mod wayland_commit;
 mod wayland_compositor;
@@ -167,6 +168,7 @@ pub(crate) use surface_geometry::{
 use surface_geometry::{raw_wayland_size_hints, wayland_toplevel_metadata};
 #[cfg(test)]
 use surface_outputs::{ceil_scale_from_120, wl_output_transform_from_quarter_turns};
+pub use transparency::parse_active_opacity_sync_plugins;
 #[cfg(test)]
 use types::SETTINGS_SOCKET_NAME;
 pub use types::{
@@ -390,6 +392,7 @@ pub struct KylverState {
     pub rules_store: WindowRuleStore,
     /// Non-recursive filesystem watcher for live `rules/*.toml` hot-reload.
     pub(crate) rules_watcher: Option<ThemeWatcher>,
+    pub(crate) sync_opacity_cache: transparency::ActiveSyncOpacityCache,
     /// Newly created unmapped Wayland toplevels eligible for parent-workspace placement on
     /// `xdg_toplevel::set_parent`.
     pending_toplevel_placement: HashMap<WindowId, PendingToplevelPlacement>,

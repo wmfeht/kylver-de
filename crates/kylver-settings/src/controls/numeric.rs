@@ -386,6 +386,10 @@ impl SliderState {
         self.grab.is_some()
     }
 
+    pub(super) fn grab_start(&self) -> Option<f64> {
+        self.grab.map(|(start, _)| start)
+    }
+
     /// Sets the slider value directly, clamped to [`Self::range`].
     pub fn set_value(&mut self, value: f64) {
         self.value = self.range.clamp(value);

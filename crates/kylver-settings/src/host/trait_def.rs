@@ -5,7 +5,7 @@
 use kylver_luau::{LockscreenKeybindPolicy, format_key_chord, validate_chord};
 use kylver_protocol::ipc::{
     HdrPresetTarget, HdrSaveScope, MonitorCommand, OutputSummary, SyncPreviewReport, SyncRunReport,
-    SyncStatusSnapshot, SyncTargetMode, SyncTargetRunOutcome, SyncToneOverride,
+    SyncStatusSnapshot, SyncTargetMode, SyncTargetRunOutcome, SyncToneOverride, WindowRuleSummary,
 };
 use kylver_services::bluetooth::validate_bluetooth_address;
 use kylver_services::{
@@ -18,7 +18,8 @@ use kylver_tokens::hdr::{
     ResolvedWindowHdr, SdrToHdrPatch, WindowHdrRule,
 };
 use kylver_tokens::{
-    InputConfig, ThemeOverride, ThemeSnapshot, ThemeTone, WallpaperFit, WallpaperMode,
+    InputConfig, RuleMutationOutcome, ThemeOverride, ThemeSnapshot, ThemeTone,
+    TransparencyRuleUpsert, WallpaperFit, WallpaperMode,
 };
 use serde_json::Value;
 use std::path::Path;
@@ -792,6 +793,22 @@ settings_host! {
         /// # Errors
         /// Returns a human-readable error string if reloading fails.
         fn sync_reload_plugins(&self) -> Result<(), String>;
+    }
+
+    rules {
+        fn load_window_rules(&self) -> Vec<WindowRuleSummary>;
+        fn upsert_window_transparency_rule(
+            &self,
+            spec: &TransparencyRuleUpsert,
+        ) -> Result<RuleMutationOutcome, String>;
+        fn clear_window_transparency_rule(
+            &self,
+            id: &str,
+        ) -> Result<RuleMutationOutcome, String>;
+        fn suppress_window_rule(
+            &self,
+            id: &str,
+        ) -> Result<RuleMutationOutcome, String>;
     }
 }
 

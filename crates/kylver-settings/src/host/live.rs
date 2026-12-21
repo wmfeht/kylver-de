@@ -35,6 +35,7 @@ pub(super) mod maintenance;
 pub(super) mod network;
 pub(super) mod notifications;
 pub(super) mod power;
+pub(super) mod rules;
 pub(super) mod shell;
 pub(super) mod sync;
 pub(super) mod themes;

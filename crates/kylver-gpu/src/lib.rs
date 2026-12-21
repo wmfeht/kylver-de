@@ -23,8 +23,9 @@ pub mod scanout_target;
 pub use atlas_mirror::{ATLAS_PAGE_MAX_HEIGHT, ATLAS_PAGE_WIDTH, ATLAS_START_ROWS, MirrorAtlas};
 pub use backdrop_blur::{
     BackdropBlurPipeline, BackdropBlurRegion, BackdropCacheKey, BackdropContentFingerprint,
-    BlurColorTarget, BlurPassStats, CachedBackdropQuad, MAX_BLUR_RADIUS_PX, MAX_SHADOW_RADIUS_PX,
-    backdrop_blur_halo_px, compute_scissor_rect, logical_rect_to_physical_transformed,
+    BlurColorTarget, BlurPassStats, CachedBackdropQuad, CachedBlurredTexture, MAX_BLUR_RADIUS_PX,
+    MAX_SHADOW_RADIUS_PX, backdrop_blur_halo_px, compute_scissor_rect,
+    logical_rect_to_physical_transformed,
 };
 pub use capture_readback::{
     AsyncCaptureReadback, CAPTURE_BLIT_WGSL, CaptureBlitPlan, CaptureBlitReport,

@@ -512,3 +512,171 @@ fn output_and_output_serial_and_output_name_use_and_semantics() {
     assert!(resolve_placement(std::slice::from_ref(&all_three), hdmi1_sn1).is_none());
     assert!(resolve_placement(std::slice::from_ref(&all_three), dp1_sn1).is_some());
 }
+
+#[test]
+fn unruled_window_is_strictly_opaque_with_no_blur() {
+    let ctx = TransparencyContext {
+        is_focused: false,
+        is_fullscreen: false,
+        is_rune_surface: false,
+        active_sync_plugins: &[],
+        theme_surface_opacity: 0.75,
+        theme_unfocused_multiplier: 0.8,
+        theme_backdrop_blur_px: 24,
+    };
+    let eff = resolve_effective_transparency(None, "org.mozilla.firefox", &ctx);
+    assert_eq!(eff, EffectiveWindowTransparency::OPAQUE);
+    assert!(!eff.ruled);
+    assert!((eff.opacity_multiplier - 1.0).abs() < 1e-6);
+    assert!(!eff.blur_enabled);
+    assert_eq!(eff.blur_px, 0);
+    assert!(!eff.forces_compositing());
+}
+
+#[test]
+fn three_layer_native_transparency_detection_and_override() {
+    let active_sync = vec!["kylver.foot".to_owned(), "kylver.strata".to_owned()];
+    let auto_rule = TransparencyRuleSection {
+        mode: None,
+        opacity: Some(0.8),
+        unfocused_multiplier: Some(0.9),
+        blur: Some(true),
+        fullscreen_exempt: true,
+    };
+    let native_rule = TransparencyRuleSection {
+        mode: Some(kylver_tokens::rules::TransparencyMode::Native),
+        ..auto_rule.clone()
+    };
+    let compositor_rule = TransparencyRuleSection {
+        mode: Some(kylver_tokens::rules::TransparencyMode::Compositor),
+        ..auto_rule.clone()
+    };
+
+    let base_ctx = TransparencyContext {
+        is_focused: true,
+        is_fullscreen: false,
+        is_rune_surface: false,
+        active_sync_plugins: &active_sync,
+        theme_surface_opacity: 0.9,
+        theme_unfocused_multiplier: 0.95,
+        theme_backdrop_blur_px: 20,
+    };
+
+    // Layer 1: Rune surface skips opacity multiplication in auto mode while keeping opt-in blur.
+    let rune_ctx = TransparencyContext {
+        is_rune_surface: true,
+        ..base_ctx
+    };
+    let rune_eff = resolve_effective_transparency(Some(&auto_rule), "kylver-settings", &rune_ctx);
+    assert_eq!(
+        rune_eff.native_source,
+        NativeTransparencySource::RuneSurface
+    );
+    assert!((rune_eff.opacity_multiplier - 1.0).abs() < 1e-6);
+    assert!(rune_eff.blur_enabled);
+    assert_eq!(rune_eff.blur_px, 20);
+
+    // Layer 2: Active sync plugin (foot & strata) skips opacity multiplication in auto mode.
+    assert_eq!(sync_plugin_for_app_id("footclient"), Some("kylver.foot"));
+    assert_eq!(
+        sync_plugin_for_app_id("com.mitchellh.ghostty"),
+        Some("kylver.ghostty")
+    );
+    assert_eq!(sync_plugin_for_app_id("kitty"), Some("kylver.kitty"));
+    assert_eq!(
+        sync_plugin_for_app_id("Alacritty"),
+        Some("kylver.alacritty")
+    );
+    assert_eq!(sync_plugin_for_app_id("strata"), Some("kylver.strata"));
+    let foot_eff = resolve_effective_transparency(Some(&auto_rule), "foot", &base_ctx);
+    assert_eq!(
+        foot_eff.native_source,
+        NativeTransparencySource::SyncPlugin("kylver.foot")
+    );
+    assert!((foot_eff.opacity_multiplier - 1.0).abs() < 1e-6);
+    assert!(foot_eff.blur_enabled);
+
+    // Inactive sync plugin (kitty not in active_sync) applies compositor opacity.
+    let kitty_eff = resolve_effective_transparency(Some(&auto_rule), "kitty", &base_ctx);
+    assert_eq!(kitty_eff.native_source, NativeTransparencySource::None);
+    assert!((kitty_eff.opacity_multiplier - 0.8).abs() < 1e-6);
+
+    // Layer 3: Explicit mode = "native" skips opacity multiplication while allowing opt-in blur.
+    let native_eff =
+        resolve_effective_transparency(Some(&native_rule), "org.example.App", &base_ctx);
+    assert_eq!(
+        native_eff.native_source,
+        NativeTransparencySource::RuleNative
+    );
+    assert!((native_eff.opacity_multiplier - 1.0).abs() < 1e-6);
+    assert!(native_eff.blur_enabled);
+
+    // Explicit mode = "compositor" overrides Layer 1 and Layer 2 and clears native_source.
+    let forced_eff = resolve_effective_transparency(Some(&compositor_rule), "foot", &rune_ctx);
+    assert_eq!(forced_eff.native_source, NativeTransparencySource::None);
+    assert!((forced_eff.opacity_multiplier - 0.8).abs() < 1e-6);
+    assert!(forced_eff.blur_enabled);
+}
+
+#[test]
+fn unfocused_multiplier_theme_fallback_and_fullscreen_exemption() {
+    let rule = TransparencyRuleSection {
+        mode: Some(kylver_tokens::rules::TransparencyMode::Compositor),
+        opacity: None,
+        unfocused_multiplier: None,
+        blur: Some(true),
+        fullscreen_exempt: true,
+    };
+    let focused_ctx = TransparencyContext {
+        is_focused: true,
+        is_fullscreen: false,
+        is_rune_surface: false,
+        active_sync_plugins: &[],
+        theme_surface_opacity: 0.9,
+        theme_unfocused_multiplier: 0.8,
+        theme_backdrop_blur_px: 18,
+    };
+    let focused = resolve_effective_transparency(Some(&rule), "app", &focused_ctx);
+    assert!((focused.opacity_multiplier - 0.9).abs() < 1e-6);
+    assert!((focused.combined_opacity(0.5) - 0.45).abs() < 1e-6);
+
+    let unfocused = resolve_effective_transparency(
+        Some(&rule),
+        "app",
+        &TransparencyContext {
+            is_focused: false,
+            ..focused_ctx
+        },
+    );
+    assert!((unfocused.opacity_multiplier - 0.72).abs() < 1e-6);
+
+    let fs_exempt = resolve_effective_transparency(
+        Some(&rule),
+        "app",
+        &TransparencyContext {
+            is_fullscreen: true,
+            ..focused_ctx
+        },
+    );
+    assert!(fs_exempt.fullscreen_exempted);
+    assert!((fs_exempt.opacity_multiplier - 1.0).abs() < 1e-6);
+    assert!(!fs_exempt.blur_enabled);
+    assert!(!fs_exempt.forces_compositing());
+
+    let fs_opt_in = TransparencyRuleSection {
+        fullscreen_exempt: false,
+        ..rule
+    };
+    let fs_active = resolve_effective_transparency(
+        Some(&fs_opt_in),
+        "app",
+        &TransparencyContext {
+            is_fullscreen: true,
+            ..focused_ctx
+        },
+    );
+    assert!(!fs_active.fullscreen_exempted);
+    assert!((fs_active.opacity_multiplier - 0.9).abs() < 1e-6);
+    assert!(fs_active.blur_enabled);
+    assert!(fs_active.forces_compositing());
+}

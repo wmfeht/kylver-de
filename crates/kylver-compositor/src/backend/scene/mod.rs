@@ -41,6 +41,7 @@ mod surface_extract;
 mod surface_sync;
 mod targets;
 mod types;
+mod wallpaper_blur;
 mod window_layout;
 
 #[cfg(test)]
@@ -78,6 +79,7 @@ use self::types::{
     OverviewSectionRenderPlan, PendingSsdDraw, StageBResizeCrossfade, StageBWindowSnapshot,
     WindowDecorationPlan,
 };
+use self::wallpaper_blur::OutputWallpaperBlurs;
 use self::window_layout::OrderedVisibleWindow;
 
 pub(crate) use self::capture::{CaptureRequest, CaptureTarget as SceneCaptureTarget};
@@ -88,7 +90,7 @@ pub(crate) use self::frozen_render::FrozenScreenshot;
 pub(crate) use self::hdr_helpers::window_is_native_hdr;
 pub(crate) use self::hdr_resolve::{output_id_is_hdr, resolve_output_hdr_calibration};
 pub use self::scanout::ScanoutRequest;
-pub(crate) use self::scanout::non_scanout_occluder_blocker;
+pub(crate) use self::scanout::{non_scanout_occluder_blocker, resolve_scanout_window_opacity};
 pub(crate) use self::targets::has_visible_capture_ui;
 pub use self::types::{
     CURSOR_HEIGHT, CURSOR_WIDTH, MirrorLetterboxTransform, OutputRenderTargetSpec,
@@ -111,6 +113,7 @@ pub struct StageBSceneHost {
     pub decoration_host: DecorationRenderHost,
     /// Compositor-native async still-image wallpaper decoders and crossfades, one per output.
     wallpapers: OutputWallpapers,
+    wallpaper_blurs: OutputWallpaperBlurs,
     /// Zero-copy imported client DMA-BUF texture cache.
     pub dmabuf_cache: DmabufImportCache,
     /// Uploaded `wl_shm` CPU-backed client texture cache (plus software pointer cursor & wallpaper).
@@ -194,6 +197,7 @@ impl StageBSceneHost {
             backdrop_blur: BackdropBlurPipeline::new(),
             decoration_host: DecorationRenderHost::new_internal_texture(ctx)?,
             wallpapers: OutputWallpapers::default(),
+            wallpaper_blurs: OutputWallpaperBlurs::default(),
             dmabuf_cache: DmabufImportCache::new(),
             shm_cache: ShmTextureCache::new(),
             single_pixel_cache: SinglePixelTextureCache::new(),
@@ -285,6 +289,14 @@ impl StageBSceneHost {
             let _ = self
                 .compositor
                 .evict_texture(SceneTextureKey::ShmBuffer(buf));
+        }
+        let evicted_blurs = self
+            .wallpaper_blurs
+            .retain_outputs(|oid| state.outputs.get(oid).is_some_and(|out| out.enabled));
+        for view_id in evicted_blurs {
+            let _ = self
+                .compositor
+                .evict_texture(SceneTextureKey::ExternalView(view_id));
         }
         result.needs_redraw || self.wallpapers.is_animating()
     }
@@ -447,6 +459,7 @@ impl StageBSceneHost {
         self.cursor_generation = u64::MAX;
         self.uploaded_cursor = None;
         self.wallpapers.invalidate_gpu_slots();
+        self.wallpaper_blurs.clear();
         self.clear_decorations();
         // Drop all GPU backing textures owned by `decoration_host` BEFORE `panel_host` tears down
         // the old `VulkanHostContext` / `VkDevice`.

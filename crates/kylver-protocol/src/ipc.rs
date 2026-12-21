@@ -21,11 +21,13 @@ use thiserror::Error;
 
 mod hdr;
 mod listener;
+mod rules;
 
 pub use self::hdr::{
     HdrCommand, HdrPopoverAction, HdrPopoverStateSnapshot, HdrPresetTarget,
     HdrRevertPendingSnapshot, HdrSaveScope,
 };
+pub use self::rules::{RuleCommand, WindowRuleSummary};
 
 const DEFAULT_SOCKET_NAME: &str = "kylver.sock";
 const SOCKET_ENV: &str = "KYLVER_SOCKET";
@@ -1572,6 +1574,11 @@ pub enum ControlRequest {
     Hdr {
         /// HDR operation to execute.
         command: HdrCommand,
+    },
+    /// Inspect, reload, or mutate unified `rules/*.toml` window rules.
+    Rules {
+        /// Rule operation to execute.
+        command: RuleCommand,
     },
     /// Shut down the compositor session cleanly.
     Quit,

@@ -256,12 +256,13 @@ impl StageBSceneHost {
         &mut self,
         output_id_raw: u32,
         panel_specs: &[PanelDrawSpec],
+        ordered_windows: &[OrderedVisibleWindow],
         options: StageBRenderOptions,
     ) {
         if options.only_window.is_some() || options.exclude_capture_ui {
             return;
         }
-        let active_keys: HashSet<BackdropCacheKey> = panel_specs
+        let mut active_keys: HashSet<BackdropCacheKey> = panel_specs
             .iter()
             .flat_map(|p| {
                 p.blur_regions
@@ -273,6 +274,19 @@ impl StageBSceneHost {
                     })
             })
             .collect();
+        for win in ordered_windows {
+            if win.floating
+                && !win.in_overview
+                && win.transparency.blur_enabled
+                && win.transparency.blur_px > 0
+            {
+                active_keys.insert(BackdropCacheKey::with_region(
+                    output_id_raw,
+                    super::types::window_backdrop_panel_id(win.id),
+                    0,
+                ));
+            }
+        }
         let evicted = self.backdrop_blur.retain_cached_panels(|key| {
             key.output_id != output_id_raw || active_keys.contains(&key)
         });
@@ -433,7 +447,12 @@ impl StageBSceneHost {
                 options,
             ),
         );
-        self.prune_stale_output_backdrops(spec.output_id.0, &style.panel_specs, options);
+        self.prune_stale_output_backdrops(
+            spec.output_id.0,
+            &style.panel_specs,
+            &ordered_windows,
+            options,
+        );
         let active_fades = self.collect_active_fades(&ordered_windows, now);
         let scene_hdr_peak_nits = if hdr_ctx.uses_hdr_scene {
             compute_scene_hdr_peak_nits(state, &hdr_ctx, options.only_window)

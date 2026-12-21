@@ -37,7 +37,10 @@ use super::{
     transforms::{logical_to_physical_scanout_rect, map_smithay_transform},
 };
 use crate::{
-    backend::scene::{CURSOR_HEIGHT, CURSOR_WIDTH, StageBSceneHost, non_scanout_occluder_blocker},
+    backend::scene::{
+        CURSOR_HEIGHT, CURSOR_WIDTH, StageBSceneHost, non_scanout_occluder_blocker,
+        resolve_scanout_window_opacity,
+    },
     capture::{CAPTURE_HUD_PANEL_KEY, CAPTURE_OVERLAY_PANEL_KEY},
     color_management::{
         SurfaceColorDescription, SurfaceColorRange, SurfacePrimaries, SurfaceTransferFunction,
@@ -438,6 +441,8 @@ fn build_window_scanout_candidate(
 
     let (surface_transfer, surface_primaries, surface_range_limited, has_window_hdr_override) =
         classify_surface_scanout_color(input, win_id, &wl_surface);
+    let (opacity, is_opaque) =
+        resolve_scanout_window_opacity(input.state, win_id, pose.opacity, info.is_opaque);
 
     Some(ScanoutCandidateSurface {
         window_id: win_id,
@@ -445,8 +450,8 @@ fn build_window_scanout_candidate(
         rect: logical_to_physical_scanout_rect(local_rect, input.caps),
         scale: pose.scale,
         rotation: pose.rotation,
-        opacity: pose.opacity,
-        is_opaque: info.is_opaque,
+        opacity,
+        is_opaque,
         fourcc: info.fourcc,
         modifier: info.modifier,
         buffer_transform: info.buffer_transform,

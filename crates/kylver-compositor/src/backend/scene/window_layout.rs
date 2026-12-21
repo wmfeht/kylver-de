@@ -4,7 +4,7 @@
 
 use std::collections::HashSet;
 
-use kylver_core::{OutputId, Rect, Size, WindowId, WindowPose};
+use kylver_core::{OutputId, Rect, Size, WindowId, WindowPose, rules::EffectiveWindowTransparency};
 
 use crate::state::KylverState;
 
@@ -12,9 +12,11 @@ pub(super) struct OrderedVisibleWindow {
     pub(super) id: WindowId,
     pub(super) pose: WindowPose,
     pub(super) committed_size: Size,
+    pub(super) floating: bool,
     pub(super) fullscreen: bool,
     pub(super) outgoing: bool,
     pub(super) in_overview: bool,
+    pub(super) transparency: EffectiveWindowTransparency,
 }
 
 /// Parameters for collecting visible windows on a single output.
@@ -117,15 +119,34 @@ fn push_visible_window(
     win: &kylver_core::WindowState,
     pose: WindowPose,
     flags: (bool, bool),
+    transparency: EffectiveWindowTransparency,
 ) {
     out.push(OrderedVisibleWindow {
         id: win.id,
         pose,
         committed_size: win.committed_size,
+        floating: win.floating,
         fullscreen: win.fullscreen,
         outgoing: flags.0,
         in_overview: flags.1,
+        transparency,
     });
+}
+
+fn push_state_visible_window(
+    out: &mut Vec<OrderedVisibleWindow>,
+    state: &KylverState,
+    win: &kylver_core::WindowState,
+    pose: WindowPose,
+    flags: (bool, bool),
+) {
+    let transparency = if flags.1 {
+        EffectiveWindowTransparency::OPAQUE
+    } else {
+        let is_focused = state.core.focused_window() == Some(win.id);
+        state.resolve_window_transparency(win.id, is_focused, win.fullscreen)
+    };
+    push_visible_window(out, win, pose, flags, transparency);
 }
 
 fn collect_isolated_window(
@@ -148,6 +169,7 @@ fn collect_isolated_window(
         win,
         translate_pose_by_origin(pose, query.logical_origin),
         (false, false),
+        EffectiveWindowTransparency::OPAQUE,
     );
 }
 
@@ -206,8 +228,9 @@ fn collect_reconciler_windows(
             continue;
         }
         seen.insert(entry.id);
-        push_visible_window(
+        push_state_visible_window(
             out,
+            state,
             win,
             translate_pose_by_origin(entry.pose, query.logical_origin),
             (entry.outgoing, entry.in_overview),
@@ -255,8 +278,9 @@ fn collect_fallback_output_windows(
             continue;
         }
         seen.insert(win.id);
-        push_visible_window(
+        push_state_visible_window(
             out,
+            state,
             win,
             translate_pose_by_origin(pose, query.logical_origin),
             (false, overview_here),
@@ -284,8 +308,9 @@ fn collect_overview_all_items(
             continue;
         }
         seen.insert(id);
-        push_visible_window(
+        push_state_visible_window(
             out,
+            state,
             win,
             translate_pose_by_origin(pose, query.logical_origin),
             (false, true),

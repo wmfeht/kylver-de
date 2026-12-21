@@ -20,6 +20,7 @@ mod shm_validation;
 mod subsurface_clipping;
 mod surface_sync;
 mod window_recording;
+mod window_transparency;
 
 use std::{
     os::unix::net::UnixStream,

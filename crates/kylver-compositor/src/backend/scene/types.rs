@@ -57,6 +57,14 @@ pub(super) const BLUR_INTERMEDIATE_SOURCE_ID: u64 = u64::MAX;
 /// internal `Rgba16Float` intermediate). Filtered out of caller-supplied `target_source_key`s.
 pub(super) const BLUR_HDR_SCENE_SOURCE_ID: u64 = u64::MAX - 1;
 
+/// High-bit namespace separating Tier-2 floating window backdrop cache keys from shell panel IDs.
+pub(super) const WINDOW_BACKDROP_ID_BIT: u64 = 1_u64 << 63;
+
+#[must_use]
+pub(super) const fn window_backdrop_panel_id(win_id: WindowId) -> u64 {
+    WINDOW_BACKDROP_ID_BIT | win_id.0
+}
+
 /// Semi-transparent backdrop scrim rendered behind managed windows while overview mode is active.
 pub(super) const OVERVIEW_SCRIM_COLOR: [f32; 4] = [0.03, 0.04, 0.06, 0.38];
 

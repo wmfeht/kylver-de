@@ -86,6 +86,7 @@ pub(super) fn initial_state() -> InMemoryInner {
         sync_preview_calls: Vec::new(),
         monitor_commands: Vec::new(),
         hdr_commands: Vec::new(),
+        window_rules: Vec::new(),
         fail_monitor_set_for: BTreeMap::new(),
         fail_confirm_monitors: BTreeMap::new(),
         fail_revert_monitors: BTreeMap::new(),

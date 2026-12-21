@@ -4,7 +4,7 @@ use super::super::{DISABLED_OPACITY, compact_font, control_border, icon_button, 
 use super::{EPSILON, KNOB, Range, SLIDER_WIDTH, SliderAction, SliderFieldState};
 use crate::state::SettingsState;
 use kylver_kit::{IconName, KylverLook};
-use rune::{Cursor, Drag, El, Tx, el, row, text};
+use rune::{Cursor, Drag, El, Phase, Tx, el, row, text};
 use std::rc::Rc;
 
 fn readout(range: Range, current: f64, unit: &str) -> String {
@@ -119,6 +119,7 @@ impl<'a> KeyedNumber<'a> {
         self,
         current: f64,
         look: &KylverLook,
+        commit_on_release: bool,
         on_change: impl Fn(&mut SettingsState, f64, &mut Tx) + 'static,
     ) -> El {
         let Self {
@@ -146,7 +147,7 @@ impl<'a> KeyedNumber<'a> {
             range,
             clamped,
         }
-        .attach(slider, on_change);
+        .attach(slider, commit_on_release, on_change);
         let slider = slider_track(slider, look, frac);
         let readout = readout(range, current, unit);
 
@@ -191,9 +192,29 @@ impl KeyedSlider {
         Some(v)
     }
 
+    fn drag_commit(&self, s: &mut SettingsState, d: &Drag) -> Option<f64> {
+        let entry = self.entry(s);
+        if !entry.slider.dragging() {
+            entry.sync(self.clamped);
+        }
+        let start_val = entry.slider.grab_start();
+        let changed = entry.slider.apply(SliderAction::Drag(d, &[]));
+        let v = entry.slider.value();
+        if changed {
+            entry.set_from_slider(v);
+        }
+        if d.phase == Phase::Up && !d.cancelled() {
+            let start = start_val?;
+            ((v - start).abs() > EPSILON).then_some(v)
+        } else {
+            None
+        }
+    }
+
     fn attach(
         self,
         slider: El,
+        commit_on_release: bool,
         on_change: impl Fn(&mut SettingsState, f64, &mut Tx) + 'static,
     ) -> El {
         let layout = Rc::new(self);
@@ -209,7 +230,12 @@ impl KeyedSlider {
                 layout.entry(s).slider.set_width(rect[2]);
             })
             .on_drag(move |s: &mut SettingsState, d: &mut Drag, tx: &mut Tx| {
-                if let Some(v) = drag.update(s, SliderAction::Drag(d, &[])) {
+                let next = if commit_on_release {
+                    drag.drag_commit(s, d)
+                } else {
+                    drag.update(s, SliderAction::Drag(d, &[]))
+                };
+                if let Some(v) = next {
                     on_drag_cb(s, v, tx);
                 }
             })
@@ -258,4 +284,129 @@ fn slider_track(slider: El, look: &KylverLook, frac: f32) -> El {
                 .border(1.5, c.bg_base)
                 .a11y_hidden(),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::sync::Arc;
+
+    use rune::{Cx, Env, Key, KeyEvent, Runtime};
+
+    use super::*;
+    use crate::controls::keyed_slider_commit_control;
+    use crate::host::InMemorySettingsHost;
+    use crate::state::SettingsPage;
+
+    thread_local! {
+        static TEST_COMMITS: RefCell<Vec<f64>> = const { RefCell::new(Vec::new()) };
+    }
+
+    fn test_view(s: &SettingsState, _: &mut Cx<SettingsState>) -> El {
+        keyed_slider_commit_control(
+            s,
+            &s.look,
+            "test-commit".to_owned(),
+            "Test Commit".to_owned(),
+            50.0,
+            Range::new(0.0, 100.0, 1.0),
+            "%",
+            |_state, val, _| {
+                TEST_COMMITS.with(|c| c.borrow_mut().push(val));
+            },
+        )
+    }
+
+    fn make_runtime() -> Runtime<SettingsState> {
+        TEST_COMMITS.with(|c| c.borrow_mut().clear());
+        let host = Arc::new(InMemorySettingsHost::default());
+        let state = SettingsState::new(host, SettingsPage::Appearance);
+        let mut rt = Runtime::new(state, test_view, (320.0, 30.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt
+    }
+
+    fn recorded_commits() -> Vec<f64> {
+        TEST_COMMITS.with(|c| c.borrow().clone())
+    }
+
+    #[test]
+    fn commit_slider_defers_callback_until_drag_release_and_commits_steps() {
+        let mut rt = make_runtime();
+
+        // Knob starts near x = 88 (50% of 176px track).
+        rt.pointer_move(88.0, 15.0);
+        rt.pointer_down(88.0, 15.0);
+        rt.frame(0.0);
+        rt.pointer_move(110.0, 15.0);
+        rt.pointer_move(130.0, 15.0);
+        rt.pointer_move(150.0, 15.0);
+        rt.frame(0.0);
+        assert!(
+            recorded_commits().is_empty(),
+            "drag moves must not fire commit callback"
+        );
+        let live_val = rt
+            .state
+            .slider_fields
+            .get("test-commit")
+            .expect("slider field state")
+            .slider
+            .value();
+        assert!(live_val > 80.0, "expected live_val > 80.0, got {live_val}");
+
+        rt.pointer_up(150.0, 15.0);
+        rt.frame(0.0);
+        let commits = recorded_commits();
+        assert_eq!(commits.len(), 1);
+        assert!((commits[0] - live_val).abs() < EPSILON);
+
+        // Click on knob and release without moving -> no commit.
+        rt.pointer_move(88.0, 15.0);
+        rt.pointer_down(88.0, 15.0);
+        rt.pointer_up(88.0, 15.0);
+        rt.frame(0.0);
+        assert_eq!(recorded_commits().len(), 1);
+
+        // Track jump-click (down away from knob, then up) commits once on release.
+        rt.pointer_move(168.0, 15.0);
+        rt.pointer_down(168.0, 15.0);
+        rt.frame(0.0);
+        assert_eq!(recorded_commits().len(), 1);
+        rt.pointer_up(168.0, 15.0);
+        rt.frame(0.0);
+        let commits = recorded_commits();
+        assert_eq!(commits.len(), 2);
+        assert_eq!(commits[1], 100.0);
+
+        // Keyboard step commits immediately while focused on the slider.
+        rt.key(KeyEvent::from(Key::Right));
+        rt.frame(0.0);
+        let commits = recorded_commits();
+        assert_eq!(commits.len(), 3);
+        assert_eq!(commits[2], 51.0);
+    }
+
+    #[test]
+    fn commit_slider_cancelled_drag_does_not_commit() {
+        let mut rt = make_runtime();
+
+        rt.pointer_move(88.0, 15.0);
+        rt.pointer_down(88.0, 15.0);
+        rt.frame(0.0);
+        rt.pointer_move(140.0, 15.0);
+        rt.frame(0.0);
+        let dragged = rt
+            .state
+            .slider_fields
+            .get("test-commit")
+            .expect("slider field state")
+            .slider
+            .value();
+        assert!(dragged > 70.0, "expected dragged > 70.0, got {dragged}");
+        rt.key(KeyEvent::from(Key::Escape));
+        rt.pointer_up(140.0, 15.0);
+        rt.frame(0.0);
+        assert!(recorded_commits().is_empty());
+    }
 }

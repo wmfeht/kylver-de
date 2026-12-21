@@ -6,6 +6,7 @@ use super::*;
 
 mod hdr;
 mod requests;
+mod rules;
 mod snapshots;
 mod sync;
 mod transport;

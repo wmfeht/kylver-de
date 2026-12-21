@@ -75,6 +75,54 @@ pub(super) fn compute_gaussian_taps(radius: u32, sigma: f32) -> (f32, u32, [[f32
 }
 
 impl BlurUniforms {
+    pub(super) fn separable_pair(
+        (scratch_w, scratch_h): (u32, u32),
+        blur_px: u32,
+        color_target: BlurColorTarget,
+    ) -> [Self; 2] {
+        let half_radius = blur_px
+            .clamp(1, super::MAX_BLUR_RADIUS_PX)
+            .div_ceil(2)
+            .clamp(1, 32);
+        let sigma = (half_radius as f32) * 0.5;
+        let (center_weight, tap_count, taps) = compute_gaussian_taps(half_radius, sigma);
+        let max_blur_nits = match color_target {
+            BlurColorTarget::HdrLinearBt2020 { white_nits, .. }
+                if white_nits.is_finite() && white_nits > 0.0 =>
+            {
+                1.5 * white_nits
+            }
+            _ => 0.0,
+        };
+        let uv_bounds = scissor_to_uv_bounds([0, 0, scratch_w, scratch_h], scratch_w, scratch_h);
+        let horizontal = Self {
+            rect: [0.0, 0.0, scratch_w as f32, scratch_h as f32],
+            output_and_style: [scratch_w as f32, scratch_h as f32, 0.0, 1.0],
+            blur_params: [
+                1.0 / scratch_w.max(1) as f32,
+                0.0,
+                tap_count as f32,
+                center_weight,
+            ],
+            uv_bounds,
+            tint_rgba: [0.0; 4],
+            shadow_params: [max_blur_nits, 0.0, 0.0, 0.0],
+            shadow_color: [0.0; 4],
+            taps,
+        };
+        let vertical = Self {
+            blur_params: [
+                0.0,
+                1.0 / scratch_h.max(1) as f32,
+                tap_count as f32,
+                center_weight,
+            ],
+            shadow_params: [0.0; 4],
+            ..horizontal
+        };
+        [horizontal, vertical]
+    }
+
     fn base(
         input: &RenderInput<'_>,
         region: &BackdropBlurRegion,

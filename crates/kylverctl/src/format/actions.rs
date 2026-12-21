@@ -86,6 +86,7 @@ fn default_action_confirmation(request: &ControlRequest) -> String {
         ControlRequest::Input { command } => input_confirmation(command),
         ControlRequest::Sync { command } => default_sync_confirmation(command),
         ControlRequest::Hdr { command } => default_hdr_confirmation(command),
+        ControlRequest::Rules { command } => super::rules::default_rules_confirmation(command),
         ControlRequest::Quit => "Compositor shutdown requested".to_owned(),
     }
 }

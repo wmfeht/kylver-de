@@ -26,9 +26,10 @@ use crate::state::SettingsState;
 
 mod effects;
 mod theme;
+mod transparency_rules;
 
 /// Searchable keywords for global settings search across the Appearance page.
-pub const SEARCH_KEYWORDS: &str = "appearance theme preset custom library palette colors dark light wallpaper cover contain stretch center picker decoration pack ssd inherit shell surfaces panels popups start menu notifications floating bar decoration shadow glow text interface font monospace mono typeface family typography base size scale layout omacast startmenu pinned tiles list window spacing gaps inner gap outer gap gapless tiling margin padding shape corner roundness base radius panel border menu border scrollbar scrollbars expand width transparency translucent opacity frosted glass blur unfocused effects element glow bar glow spread drop shadow bar shadow offset backdrop dim darken scrim animations motion workspace slide gap reset theme overrides";
+pub const SEARCH_KEYWORDS: &str = "appearance theme preset custom library palette colors dark light wallpaper cover contain stretch center picker decoration pack ssd inherit shell surfaces panels popups start menu notifications floating bar decoration shadow glow text interface font monospace mono typeface family typography base size scale layout omacast startmenu pinned tiles list window spacing gaps inner gap outer gap gapless tiling margin padding shape corner roundness base radius panel border menu border scrollbar scrollbars expand width transparency translucent opacity frosted glass blur unfocused per-application rules native compositor fullscreen exempt effects element glow bar glow spread drop shadow bar shadow offset backdrop dim darken scrim animations motion workspace slide gap reset theme overrides";
 
 /// Returns `true` if `needle` (already lowercased) matches any setting or theme on this page.
 #[must_use]
@@ -210,6 +211,14 @@ pub fn build(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
         "EFFECTS & MOTION",
         effects::effects_motion_section(state, look, &matches),
     );
+    if let Some(rules_card) = transparency_rules::per_app_rules_section(state, look, &matches) {
+        out.push(section_heading(
+            look,
+            "PER-APP TRANSPARENCY RULES",
+            out.is_empty(),
+        ));
+        out.push(rules_card);
+    }
 
     if matches("reset theme overrides defaults preset") {
         out.push(

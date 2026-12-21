@@ -11,6 +11,13 @@ use crate::{
 
 #[cfg(test)]
 mod tests;
+mod transparency;
+
+pub use transparency::{
+    EffectiveWindowTransparency, MAX_TRANSPARENCY_BLUR_PX, NativeTransparencySource,
+    OPACITY_SYNC_PLUGIN_SPECS, TransparencyContext, opacity_sync_setting_for_plugin,
+    resolve_effective_transparency, sync_plugin_for_app_id,
+};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct WindowRuleInput<'a> {
