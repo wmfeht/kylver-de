@@ -7,10 +7,10 @@ An opinionated, unified Wayland desktop environment for Linux, built in Rust on 
 Kylver ships the compositor, desktop shell, Settings app, XDG Desktop Portal backend, lock screen, and CLI as one cohesive stack—so you get a fast, animated, HDR-capable Wayland desktop out of the box without stitching together separate bars, launchers, notification daemons, and shell scripts.
 
 <p align="center">
-  <a href="docs/screenshots/calendar.webp"><img src="docs/screenshots/calendar.webp" width="49%" alt="Floating status bar and calendar over a sunset mountain wallpaper"></a>
-  <a href="docs/screenshots/floating.webp"><img src="docs/screenshots/floating.webp" width="49%" alt="Floating layout with an image preview overlapping Strata’s wallpaper grid in 10xer mode"></a><br>
-  <a href="docs/screenshots/launcher.webp"><img src="docs/screenshots/launcher.webp" width="49%" alt="Kylver launcher with search, app categories, and pinned shortcuts"></a>
-  <a href="docs/screenshots/tiling.webp"><img src="docs/screenshots/tiling.webp" width="49%" alt="Master layout with Neovim on the left and an image viewer and terminal stacked on the right"></a>
+  <a href="docs/screenshots/tiling.webp"><img src="docs/screenshots/tiling.webp" width="49%" alt="Tokyo Night: Neovim and Fastfetch tiled side by side in Master Stack over a neon city street"></a>
+  <a href="docs/screenshots/calendar.webp"><img src="docs/screenshots/calendar.webp" width="49%" alt="Retro 82: floating bar and calendar over the Industrial Moon skyline"></a><br>
+  <a href="docs/screenshots/floating.webp"><img src="docs/screenshots/floating.webp" width="49%" alt="Nord: a floating image viewer showing a fjord over Strata’s wallpaper grid in 10xer mode"></a>
+  <a href="docs/screenshots/dwindle.webp"><img src="docs/screenshots/dwindle.webp" width="49%" alt="Gruvbox: Zed beside stacked Fastfetch and shell terminals in the Dwindle layout over red rock cliffs"></a>
 </p>
 
 ## What You Get
