@@ -398,3 +398,200 @@ fn adaptive_poll_interval_respects_page_focus_discovery_and_display_revert() {
         );
     }
 }
+
+fn pointer_fixture() -> (WaylandFixture, wl_surface::WlSurface, wl_pointer::WlPointer) {
+    let mut fixture = WaylandFixture::new(&[("wl_compositor", 1, 5), ("wl_seat", 2, 9)]);
+    let seat = fixture.state.seat.clone().expect("seat");
+    fixture.send(
+        &seat,
+        wl_seat::Event::Capabilities {
+            capabilities: WEnum::Value(wl_seat::Capability::Pointer),
+        },
+    );
+    let surface = fixture.surface();
+    let pointer = fixture.state.pointer.clone().expect("pointer");
+    fixture.send(
+        &pointer,
+        wl_pointer::Event::Enter {
+            serial: 1,
+            surface: surface.clone(),
+            surface_x: 520.0,
+            surface_y: 360.0,
+        },
+    );
+    let _ = fixture.state.drain_events();
+    (fixture, surface, pointer)
+}
+
+fn send_wheel_v120(
+    fixture: &mut WaylandFixture,
+    pointer: &wl_pointer::WlPointer,
+    value120: i32,
+    axis_value: f64,
+) -> rune::WheelEvent {
+    fixture.send(
+        pointer,
+        wl_pointer::Event::AxisSource {
+            axis_source: WEnum::Value(wl_pointer::AxisSource::Wheel),
+        },
+    );
+    fixture.send(
+        pointer,
+        wl_pointer::Event::AxisValue120 {
+            axis: WEnum::Value(wl_pointer::Axis::VerticalScroll),
+            value120,
+        },
+    );
+    fixture.send(
+        pointer,
+        wl_pointer::Event::Axis {
+            time: 10,
+            axis: WEnum::Value(wl_pointer::Axis::VerticalScroll),
+            value: axis_value,
+        },
+    );
+    fixture.send(pointer, wl_pointer::Event::Frame);
+    let events = fixture.state.drain_events();
+    assert_eq!(events.len(), 1);
+    match events[0] {
+        WindowEvent::PointerScroll(ev) => ev,
+        ref other => panic!("expected PointerScroll, got {other:?}"),
+    }
+}
+
+#[test]
+fn wayland_app_state_translates_wheel_v120_hires_touchpad_and_resets_on_leave() {
+    use kylver_shell_core::wayland::WHEEL_DETENT_POINTS;
+    use rune::GesturePhase;
+
+    let (mut fixture, surface, pointer) = pointer_fixture();
+
+    let down = send_wheel_v120(&mut fixture, &pointer, 120, 15.0);
+    assert_eq!(down.x, 520.0);
+    assert_eq!(down.y, 360.0);
+    assert_eq!(down.dy, -WHEEL_DETENT_POINTS);
+    assert_eq!(down.ticks, Some(-1.0));
+    assert!(down.notch);
+    assert!(!down.precise);
+
+    let hires = send_wheel_v120(&mut fixture, &pointer, 30, 3.75);
+    assert_eq!(hires.dy, -(WHEEL_DETENT_POINTS * 0.25));
+    assert_eq!(hires.ticks, Some(-0.25));
+    assert!(!hires.notch);
+    assert!(!hires.precise);
+
+    fixture.send(
+        &pointer,
+        wl_pointer::Event::AxisSource {
+            axis_source: WEnum::Value(wl_pointer::AxisSource::Finger),
+        },
+    );
+    fixture.send(
+        &pointer,
+        wl_pointer::Event::Axis {
+            time: 20,
+            axis: WEnum::Value(wl_pointer::Axis::VerticalScroll),
+            value: 9.0,
+        },
+    );
+    fixture.send(&pointer, wl_pointer::Event::Frame);
+    let finger_events = fixture.state.drain_events();
+    assert_eq!(finger_events.len(), 1);
+    match finger_events[0] {
+        WindowEvent::PointerScroll(ev) => {
+            assert_eq!(ev.dy, -9.0);
+            assert!(ev.precise);
+            assert!(!ev.notch);
+            assert_eq!(ev.ticks, None);
+            assert_eq!(ev.phase, GesturePhase::Began);
+        }
+        ref other => panic!("expected finger PointerScroll, got {other:?}"),
+    }
+
+    fixture.send(
+        &pointer,
+        wl_pointer::Event::AxisSource {
+            axis_source: WEnum::Value(wl_pointer::AxisSource::Finger),
+        },
+    );
+    fixture.send(
+        &pointer,
+        wl_pointer::Event::AxisStop {
+            time: 30,
+            axis: WEnum::Value(wl_pointer::Axis::VerticalScroll),
+        },
+    );
+    fixture.send(&pointer, wl_pointer::Event::Frame);
+    let stop_events = fixture.state.drain_events();
+    assert_eq!(stop_events.len(), 1);
+    assert!(matches!(
+        stop_events[0],
+        WindowEvent::PointerScroll(ev) if ev.phase == GesturePhase::Ended && ev.dy == 0.0
+    ));
+
+    // Pending axis before Leave must not survive into a later Frame.
+    fixture.send(
+        &pointer,
+        wl_pointer::Event::AxisValue120 {
+            axis: WEnum::Value(wl_pointer::Axis::VerticalScroll),
+            value120: 120,
+        },
+    );
+    fixture.send(&pointer, wl_pointer::Event::Leave { serial: 2, surface });
+    fixture.send(&pointer, wl_pointer::Event::Frame);
+    let after_leave = fixture.state.drain_events();
+    assert_eq!(after_leave.len(), 1);
+    assert!(matches!(after_leave[0], WindowEvent::PointerLeave));
+}
+
+#[test]
+fn settings_page_scrolls_full_detent_per_wheel_click_and_numeric_accumulates_hires_ticks() {
+    use kylver_shell_core::wayland::WHEEL_DETENT_POINTS;
+
+    let (mut fixture, _surface, pointer) = pointer_fixture();
+    let wheel_ev = send_wheel_v120(&mut fixture, &pointer, 120, 15.0);
+
+    let host: Arc<dyn KylverSettingsHost> = Arc::new(InMemorySettingsHost::new());
+    let state = SettingsState::new(host, SettingsPage::Appearance);
+    let mut rt = CpuPanelRuntime::new(APP_ID, state, view, (SETTINGS_WIDTH, SETTINGS_HEIGHT), 1.0)
+        .expect("create settings runtime");
+    let _ = rt
+        .step_frame(0.0, PanelGlassSpec::default())
+        .expect("initial layout");
+    assert!(rt.inspect_state(|s| s.page_bar.overflows()));
+    assert_eq!(rt.inspect_state(|s| s.page_bar.pos().offset[1]), 0.0);
+
+    rt.pointer_move(wheel_ev.x, wheel_ev.y);
+    rt.pointer_wheel(wheel_ev);
+    let _ = rt
+        .step_frame(1.0 / 60.0, PanelGlassSpec::default())
+        .expect("wheel step");
+    rt.runtime_mut().settle_all();
+    let _ = rt
+        .step_frame(1.0 / 60.0, PanelGlassSpec::default())
+        .expect("settled scroll");
+
+    let offset = rt.inspect_state(|s| s.page_bar.pos().offset[1]);
+    assert!(
+        (offset - WHEEL_DETENT_POINTS).abs() < 2.0,
+        "one wheel detent must scroll ~{WHEEL_DETENT_POINTS}px, got {offset}px"
+    );
+
+    // Numeric fields step once per full detent and accumulate 4 quarter-detents into 1 step.
+    let mut field =
+        crate::controls::NumberFieldState::new(0.0, crate::controls::Range::new(0.0, 100.0, 1.0));
+    assert_eq!(
+        field.wheel_ticks(WHEEL_DETENT_POINTS, Some(1.0), false),
+        Some(1.0)
+    );
+    for _ in 0..3 {
+        assert_eq!(
+            field.wheel_ticks(WHEEL_DETENT_POINTS * 0.25, Some(0.25), false),
+            None
+        );
+    }
+    assert_eq!(
+        field.wheel_ticks(WHEEL_DETENT_POINTS * 0.25, Some(0.25), false),
+        Some(2.0)
+    );
+}

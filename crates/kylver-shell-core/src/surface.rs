@@ -15,7 +15,7 @@ use std::sync::Arc;
 pub use dispatch::{ShellAction, ShellDispatcher};
 use kylver_protocol::shm_ring::{FrameCommitMeta, PanelGlassSpec};
 use kylver_services::{ServiceSlice, ShellSnapshot};
-use rune::{Cx, El, KeyEvent, KeyModifierState, Mods, PointerButton, TouchPhase, Tx};
+use rune::{Cx, El, KeyEvent, KeyModifierState, Mods, PointerButton, TouchPhase, Tx, WheelEvent};
 use serde::{Deserialize, Serialize};
 pub use spec::{
     CAPTURE_HUD_SURFACE_ID, CAPTURE_OVERLAY_SURFACE_ID, HDR_POPOVER_SURFACE_ID, SurfacePlacement,
@@ -275,6 +275,10 @@ pub trait PanelDriver: 'static {
 
     /// Forwards a panel-local scroll delta `(dx, dy)` (Rune sign convention) into the runtime.
     fn on_pointer_scroll(&mut self, x: f32, y: f32, dx: f32, dy: f32);
+
+    fn on_pointer_wheel(&mut self, event: WheelEvent) {
+        self.on_pointer_scroll(event.x, event.y, event.dx, event.dy);
+    }
 
     /// Notifies the runtime that the pointer left this panel surface.
     fn on_pointer_leave(&mut self);

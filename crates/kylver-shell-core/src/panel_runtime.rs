@@ -16,8 +16,8 @@ use kylver_services::ServiceSlice;
 use rune::render::Instance;
 use rune::text::ATLAS_SIZE;
 use rune::{
-    Cx, El, Env, FontSmoothing, KeyEvent, KeyModifierState, Mods, Pick, Picked, PointerButton,
-    Runtime, TouchPhase, Tx,
+    Cx, El, Env, FontSmoothing, GesturePhase, KeyEvent, KeyModifierState, Mods, Pick, Picked,
+    PointerButton, Runtime, TouchPhase, Tx, WheelEvent,
 };
 use thiserror::Error;
 
@@ -257,6 +257,14 @@ impl<S: 'static> CpuPanelRuntime<S> {
             return;
         }
         self.runtime.wheel_xy(x, y, dx, dy);
+        self.dirty = true;
+    }
+
+    pub fn pointer_wheel(&mut self, event: WheelEvent) {
+        if event.dx == 0.0 && event.dy == 0.0 && event.phase == GesturePhase::Moved {
+            return;
+        }
+        self.runtime.wheel_event(event);
         self.dirty = true;
     }
 
@@ -614,6 +622,10 @@ impl<S: 'static> PanelDriver for RunePanelComponent<S> {
         self.runtime.pointer_scroll(x, y, dx, dy);
     }
 
+    fn on_pointer_wheel(&mut self, event: WheelEvent) {
+        self.runtime.pointer_wheel(event);
+    }
+
     fn on_pointer_leave(&mut self) {
         self.runtime.pointer_leave();
     }
@@ -888,6 +900,10 @@ impl PanelDriver for ComponentPanelDriver {
 
     fn on_pointer_scroll(&mut self, x: f32, y: f32, dx: f32, dy: f32) {
         self.runtime.pointer_scroll(x, y, dx, dy);
+    }
+
+    fn on_pointer_wheel(&mut self, event: WheelEvent) {
+        self.runtime.pointer_wheel(event);
     }
 
     fn on_pointer_leave(&mut self) {

@@ -10,7 +10,8 @@ use thiserror::Error;
 use wayland_client::{Connection, EventQueue, Proxy, QueueHandle};
 
 use super::{
-    KeyRepeatInfo, TextInputV3State, TouchTracker, WaylandEvent, WaylandShellState, XkbState,
+    KeyRepeatInfo, PointerAxisState, TextInputV3State, TouchTracker, WaylandEvent,
+    WaylandShellState, XkbState,
 };
 use crate::surface::DpmsMode;
 
@@ -183,9 +184,7 @@ impl WaylandShellState {
             repeat_info: KeyRepeatInfo::default(),
             pointer_focus: None,
             pointer_pos: (0.0, 0.0),
-            pending_axis_dx: 0.0,
-            pending_axis_dy: 0.0,
-            has_pending_axis: false,
+            pointer_axis: PointerAxisState::new(),
             keyboard_focus: None,
             events: VecDeque::new(),
             surface_to_panel: HashMap::new(),

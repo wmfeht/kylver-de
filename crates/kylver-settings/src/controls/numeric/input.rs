@@ -273,7 +273,7 @@ impl Field<NumberFieldState> {
                 if !takes_wheel(&w) {
                     return false;
                 }
-                if let Some(v) = get_mut(s).wheel(w.dy, w.precise) {
+                if let Some(v) = get_mut(s).wheel_ticks(w.dy, w.ticks, w.precise) {
                     on_change(s, v, tx);
                 }
                 true

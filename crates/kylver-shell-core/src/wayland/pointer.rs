@@ -32,9 +32,7 @@ impl WaylandShellState {
         if self.pointer_focus.as_ref() == Some(&surface_id) {
             self.pointer_focus = None;
         }
-        self.has_pending_axis = false;
-        self.pending_axis_dx = 0.0;
-        self.pending_axis_dy = 0.0;
+        self.pointer_axis.reset();
         self.events
             .push_back(WaylandEvent::PointerLeave { surface_id });
     }
@@ -62,40 +60,15 @@ impl WaylandShellState {
         }
     }
 
-    pub(super) fn accumulate_axis(&mut self, axis: wl_pointer::Axis, value: f64) {
-        // Wayland positive VerticalScroll scrolls down (content moves up); Rune positive
-        // `dy` moves content down.
-        match axis {
-            wl_pointer::Axis::VerticalScroll => {
-                self.pending_axis_dy -= value as f32;
-                self.has_pending_axis = true;
-            }
-            wl_pointer::Axis::HorizontalScroll => {
-                self.pending_axis_dx -= value as f32;
-                self.has_pending_axis = true;
-            }
-            _ => {}
-        }
-    }
-
-    pub(super) fn flush_axis(&mut self) {
-        if !self.has_pending_axis {
+    pub(super) fn flush_axis(&mut self, framed: bool) {
+        let (x, y) = self.pointer_pos;
+        let mods = self.xkb.mods();
+        let Some(event) = self.pointer_axis.flush(x, y, mods, framed) else {
             return;
-        }
-        let dx = self.pending_axis_dx;
-        let dy = self.pending_axis_dy;
-        self.pending_axis_dx = 0.0;
-        self.pending_axis_dy = 0.0;
-        self.has_pending_axis = false;
+        };
         if let Some(surface_id) = self.pointer_focus.clone() {
-            let (x, y) = self.pointer_pos;
-            self.events.push_back(WaylandEvent::PointerScroll {
-                surface_id,
-                x,
-                y,
-                dx,
-                dy,
-            });
+            self.events
+                .push_back(WaylandEvent::PointerScroll { surface_id, event });
         }
     }
 }

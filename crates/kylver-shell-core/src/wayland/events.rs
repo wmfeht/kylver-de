@@ -4,7 +4,7 @@
 
 use kylver_protocol::ipc::{CaptureEventPayload, CompositorSnapshot, HdrPopoverStateSnapshot};
 use kylver_services::IdleNotificationKind;
-use rune::{KeyEvent, KeyModifierState, Mods, PointerButton, TouchPhase};
+use rune::{KeyEvent, KeyModifierState, Mods, PointerButton, TouchPhase, WheelEvent};
 use wayland_client::backend::ObjectId;
 
 use super::{KeyRepeatInfo, TextInputEvent};
@@ -159,14 +159,8 @@ pub enum WaylandEvent {
     PointerScroll {
         /// `wl_surface` object ID.
         surface_id: ObjectId,
-        /// Surface-local logical X coordinate.
-        x: f32,
-        /// Surface-local logical Y coordinate.
-        y: f32,
-        /// Horizontal scroll delta in Rune points.
-        dx: f32,
-        /// Vertical scroll delta in Rune points.
-        dy: f32,
+        /// Translated Rune [`WheelEvent`] carrying pointer coordinates, deltas, and wheel metadata.
+        event: WheelEvent,
     },
     /// Keyboard focus entered a panel surface.
     KeyboardEnter {

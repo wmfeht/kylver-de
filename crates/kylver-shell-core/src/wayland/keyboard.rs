@@ -42,6 +42,10 @@ pub(super) struct XkbState {
 }
 
 impl XkbState {
+    pub(super) const fn mods(&self) -> Mods {
+        self.mods
+    }
+
     pub(super) fn new() -> Self {
         Self {
             context: xkb::Context::new(xkb::CONTEXT_NO_FLAGS),

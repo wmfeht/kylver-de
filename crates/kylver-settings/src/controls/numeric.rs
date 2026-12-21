@@ -84,7 +84,16 @@ const fn takes_wheel(w: &WheelEvent) -> bool {
     w.dy != 0.0 && !(m.ctrl || m.alt || m.cmd || m.logo)
 }
 
-fn wheel_notches(pending: &mut f32, dy: f32, precise: bool) -> f32 {
+fn wheel_notches(pending: &mut f32, dy: f32, ticks: Option<f32>, precise: bool) -> f32 {
+    if let Some(t) = ticks {
+        if !t.is_finite() || t == 0.0 {
+            return 0.0;
+        }
+        *pending += t;
+        let whole = pending.trunc();
+        *pending -= whole;
+        return whole;
+    }
     if dy == 0.0 {
         return 0.0;
     }
@@ -271,7 +280,11 @@ impl NumberFieldState {
 
     /// Applies a mouse wheel delta to step the value.
     pub fn wheel(&mut self, dy: f32, precise: bool) -> Option<f64> {
-        let notches = wheel_notches(&mut self.wheel, dy, precise);
+        self.wheel_ticks(dy, None, precise)
+    }
+
+    pub fn wheel_ticks(&mut self, dy: f32, ticks: Option<f32>, precise: bool) -> Option<f64> {
+        let notches = wheel_notches(&mut self.wheel, dy, ticks, precise);
         if notches == 0.0 {
             return None;
         }

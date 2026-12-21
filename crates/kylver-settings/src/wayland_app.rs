@@ -16,7 +16,7 @@ use kylver_protocol::wayland::client::{
 };
 use kylver_shell_core::CpuPanelRuntime;
 use kylver_shell_core::wayland::{
-    KeyRepeatInfo, TextInputV3State, TouchTracker, translate_linux_button,
+    KeyRepeatInfo, PointerAxisState, TextInputV3State, TouchTracker, translate_linux_button,
 };
 use rune::{KeyEvent, PointerButton};
 use wayland_client::backend::ObjectId;
@@ -135,9 +135,7 @@ struct WaylandAppState {
 
     xkb: XkbState,
     pointer_pos: (f32, f32),
-    pending_axis_dx: f32,
-    pending_axis_dy: f32,
-    has_pending_axis: bool,
+    pointer_axis: PointerAxisState,
 
     pending_width: u32,
     pending_height: u32,
@@ -188,9 +186,7 @@ impl WaylandAppState {
             offer_mimes: HashMap::new(),
             xkb: XkbState::new(),
             pointer_pos: (0.0, 0.0),
-            pending_axis_dx: 0.0,
-            pending_axis_dy: 0.0,
-            has_pending_axis: false,
+            pointer_axis: PointerAxisState::new(),
             pending_width: SETTINGS_WIDTH as u32,
             pending_height: SETTINGS_HEIGHT as u32,
             pending_activated: true,
@@ -664,9 +660,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandAppState {
                 state.events.push_back(WindowEvent::PointerMove { x, y });
             }
             wl_pointer::Event::Leave { .. } => {
-                state.has_pending_axis = false;
-                state.pending_axis_dx = 0.0;
-                state.pending_axis_dy = 0.0;
+                state.pointer_axis.reset();
                 state.events.push_back(WindowEvent::PointerLeave);
             }
             wl_pointer::Event::Button {
@@ -688,12 +682,27 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandAppState {
                 value,
                 ..
             } => {
-                state.accumulate_axis(axis, value);
+                state.pointer_axis.on_axis(axis, value);
                 if pointer.version() < 5 {
-                    state.flush_axis();
+                    state.flush_axis(false);
                 }
             }
-            wl_pointer::Event::Frame => state.flush_axis(),
+            wl_pointer::Event::AxisSource {
+                axis_source: WEnum::Value(source),
+            } => state.pointer_axis.on_axis_source(source),
+            wl_pointer::Event::AxisDiscrete {
+                axis: WEnum::Value(axis),
+                discrete,
+            } => state.pointer_axis.on_axis_discrete(axis, discrete),
+            wl_pointer::Event::AxisValue120 {
+                axis: WEnum::Value(axis),
+                value120,
+            } => state.pointer_axis.on_axis_value120(axis, value120),
+            wl_pointer::Event::AxisStop {
+                axis: WEnum::Value(axis),
+                ..
+            } => state.pointer_axis.on_axis_stop(axis),
+            wl_pointer::Event::Frame => state.flush_axis(true),
             _ => {}
         }
     }

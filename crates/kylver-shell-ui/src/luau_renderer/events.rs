@@ -97,6 +97,21 @@ impl WheelAccumulator {
         (sx, sy)
     }
 
+    pub fn accumulate_event(&mut self, ev: &WheelEvent) -> (i32, i32) {
+        if ev.ticks.is_some() || ev.ticks_x.is_some() {
+            let (tx, ty) = if ev.unrouted_dy.is_some() {
+                (finite_or(ev.ticks.unwrap_or(0.0), 0.0), 0.0)
+            } else {
+                (
+                    finite_or(ev.ticks_x.unwrap_or(0.0), 0.0),
+                    finite_or(ev.ticks.unwrap_or(0.0), 0.0),
+                )
+            };
+            return self.accumulate(tx * self.step_px, ty * self.step_px);
+        }
+        self.accumulate(finite_or(ev.dx, 0.0), finite_or(ev.dy, 0.0))
+    }
+
     /// Resets any fractional remainder back to zero.
     pub const fn reset(&mut self) {
         self.accum_x = 0.0;
@@ -315,7 +330,7 @@ fn attach_wheel<S: LuauHostTarget>(
             let (sx, sy) = acc
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .accumulate(dx, dy);
+                .accumulate_event(&ev);
             if sx != 0 || sy != 0 {
                 let direction = wheel_direction(sx, sy);
 

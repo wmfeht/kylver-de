@@ -156,6 +156,10 @@ impl PanelDriver for HdrPopoverSurface {
         self.inner.on_pointer_scroll(x, y, dx, dy);
     }
 
+    fn on_pointer_wheel(&mut self, event: rune::WheelEvent) {
+        self.inner.on_pointer_wheel(event);
+    }
+
     fn on_pointer_leave(&mut self) {
         self.inner.on_pointer_leave();
     }

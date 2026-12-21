@@ -26,6 +26,7 @@ impl WaylandShellState {
             if pointer.version() >= 3 {
                 pointer.release();
             }
+            self.pointer_axis.reset();
             if let Some(surface_id) = self.pointer_focus.take() {
                 self.events
                     .push_back(WaylandEvent::PointerLeave { surface_id });

@@ -47,6 +47,9 @@ impl PanelDriver for BlurRectMockPanel {
     fn on_pointer_scroll(&mut self, x: f32, y: f32, dx: f32, dy: f32) {
         self.inner.on_pointer_scroll(x, y, dx, dy);
     }
+    fn on_pointer_wheel(&mut self, event: rune::WheelEvent) {
+        self.inner.on_pointer_wheel(event);
+    }
     fn on_pointer_leave(&mut self) {
         self.inner.on_pointer_leave();
     }
