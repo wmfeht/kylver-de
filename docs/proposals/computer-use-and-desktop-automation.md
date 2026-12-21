@@ -1,0 +1,236 @@
+# Architecture: Computer Use for UI Testing and Desktop Automation
+
+- **Status:** Proposed (Design Draft)
+- **Scope:** `kylver-shell-harness`, `kylver-shell-core`, `kylver-shell-ui`, `kylver-settings`, `kylver-kit`, `kylver-luau`, `kylver-services`, `kylver-protocol`, `kylver-compositor`, `kylver-portal`, `kylverctl`
+- **Related:** [Shell & Protocols](../architecture/shell-and-protocols.md), [Compositor & Rendering](../architecture/compositor-and-rendering.md), [Session Lifecycle & Portals](../architecture/session-and-portals.md), [Multi-Monitor Identity & Topology](./multi-monitor-identity-and-topology.md), [Service Restart & Session Recovery](./service-restart-and-session-recovery.md), [#436](https://github.com/wmfeht/kylver-de/issues/436)
+
+---
+
+## 1. Summary and motivation
+
+A developer asks an agent to **test the Mute button**. A desktop user asks it to **mute the speakers**. Both need to know which output is selected, whether it is muted and what changed. They need different ways to perform the action.
+
+- **UI test:** Open Audio, locate the button, deliver a pointer click through the production view, and verify both the resulting device state and the visible feedback. Calling the audio service directly would miss a broken button.
+- **Desktop task:** Resolve the intended device and request `muted = true`. If it is already muted, return success without changing it. Clicking a toggle twice can leave the speakers on.
+
+**Proposal:** Give development tools and authorized agents a common way to observe the desktop, address a specific target, perform an operation and verify its outcome. Make the execution environment and the interaction method explicit. Start with the offline driver. For the active desktop, expose a permission-controlled JSON Lines session through [`kylverctl drive --stdio`](#drive-the-active-desktop-over-stdio).
+
+### Evidence from the walkthrough
+
+The following observations come from offline fixtures at [980df28f](https://github.com/wmfeht/kylver-de/tree/980df28f). They describe the exported UI and recorded requests. Live desktop behavior and screen-reader announcements still need integration testing.
+
+| Observation | Design consequence |
+| --- | --- |
+| The same two keyed taps opened Audio and muted the output at 1440 × 900, 800 × 600 and 1024 × 768 with a left bar. Repeating the second tap unmuted it. | Keep stable selectors for tests. Give task-oriented clients explicit desired-state operations and safe retry rules. |
+| The muted Audio dump contained 230 layout elements and 173 accessibility nodes in 309,351 bytes of JSON. | Return a compact, scoped view first. Allow expansion, changes since a revision and a matching image crop. |
+| Across 26 scenes, 19 of 222 distinct clickable button keys had no accessible name (6) or only private-use glyphs (13), excluding backdrops and scrims. The nine Audio, Monitor and Media sliders exposed values but advertised only `scroll-into-view`. | Test names and supported actions independently. A readable value alone cannot tell a client how to change it. |
+| The [harness launcher layer](../../crates/kylver-shell-harness/src/layers.rs) uses the component view, whose [pin renderer](../../crates/kylver-shell-ui/src/start_menu/view/pinned.rs) selects a grid even for List. Testing the production launcher and Settings required separate drivers. | Record which view ran. Use the production interactive path for behavioral assertions. |
+| Removing a window above the selected result redirected Enter. One pixel of pointer movement also changed the keyboard target ([#420](https://github.com/wmfeht/kylver-de/issues/420), [#421](https://github.com/wmfeht/kylver-de/issues/421)). | Expose the intended recipient and compare it with the actual action. Row numbers and cursor positions are poor identities. |
+
+### Boundaries
+
+This proposal covers Kylver surfaces, compositor-owned objects and explicitly authorized integration with other applications. It does not give the model privileged shell access, make every internal IPC command public, or implement an agent planner inside the compositor. No live access is enabled by this document.
+
+## 2. Execution environments
+
+Choose the environment when opening a session. Return its kind and a fresh session ID in the initial handshake. Bind every request, reference, subscription and capture to that session. Changing environment requires opening a new session.
+
+| Environment | What runs | What it proves |
+| --- | --- | --- |
+| **Offline** | Production Rune views, fixture-backed services, in-memory Settings, virtual clock and intercepted outgoing effects. | Layout, input handling, navigation, emitted actions and simulated state transitions. |
+| **Isolated compositor** | A headless or nested Kylver instance with its own Wayland display, control socket, disposable clients and test configuration. | Real routing, focus, stacking, grabs, workspace changes, surface lifetimes and presentation where supported. |
+| **Live desktop** | A trusted broker mediates a narrow, expiring grant to the active session. | Only the outcomes the granted services, surfaces and compositor can confirm. |
+
+Offline and isolated runs use private runtime, configuration, data, cache and state directories. Remove inherited desktop endpoints and use test services. A nested host window may need a parent display connection; keep it in the embedding process. A missing test socket, child crash or unsupported operation ends the attempt. Never fall back to the user's desktop. The harness's existing `--live` service option is outside this isolation guarantee.
+
+### A persistent development driver
+
+Extend the [existing harness](../../crates/kylver-shell-harness/src/main.rs) with a local request loop that preserves state between calls. Keep its one-shot `--script`, `--tree`, `--snap` and trace workflows. A developer should be able to stop halfway through a scenario, inspect a control, take one more action and save a replay without recompiling a custom runner.
+
+Use the same panel factory, input path, focus handling and action drain as the running shell. Mount the Settings view with `InMemorySettingsHost` through a development-only adapter. Keep component-only rendering available for visual tests; report the renderer in every trace. Use Omacast with List pins for all launcher scenarios ([#376](https://github.com/wmfeht/kylver-de/issues/376)).
+
+For example, this existing Rune script opened Audio and pressed Mute in the rich fixture:
+
+```json
+[
+  {"t": 0.1, "type": "tap", "key": "luau-bar:kylver.audio:audio_bar_btn", "wait_s": 1},
+  {"t": 0.5, "type": "tap", "key": "luau:kylver.audio:audio_hero_mute_btn", "wait_s": 1}
+]
+```
+
+The proposed driver adds assertions around those events: the active popup belongs to Audio, the intended output is unmuted before the click, the same output becomes muted, its volume stays at 68%, and the button offers Unmute. Save the fixture, viewport, scale, theme, input sequence, virtual time, target resolutions, observed changes and intercepted effects. Replay from a clean fixture and report the first divergence. Keep a timing-preserving option for animation, hover and race regressions.
+
+### Scenario files and interactive driving
+
+Adopt [Strata's JSON Lines format](https://github.com/wmfeht/strata/blob/f1e0c73792835b311f3468b7ff7bf390735b0822/.agents/skills/qa-scenarios/reference.md) for authoring regression tests. Its [suite](https://github.com/wmfeht/strata/tree/f1e0c73792835b311f3468b7ff7bf390735b0822/tests/qa/scenarios) has 368 scenario files at that revision. Of those, 361 use a top-level `wait` step and 105 declare variants. The useful pattern is a short sequence an agent can try interactively, save, and rerun by name with different fixtures.
+
+Store one behavior per `.jsonl` file. The first line names the scenario, host, fixture and optional variants. Each subsequent line is one command. Here is the proposed `mute-preserves-volume.jsonl` equivalent of the timed script above. It illustrates a Kylver extension to the format; neither runner accepts it today.
+
+```jsonl
+{"version":1,"scenario":"mute-preserves-volume","host":"offline","fixture":"rich","variants":[{"id":"wide","size":[1440,900]},{"id":"compact","size":[800,600]},{"id":"left","size":[1024,768],"edge":"left"}]}
+{"remember":{"device":"default_output"},"as":"speakers"}
+{"wait":{"device":{"ref":"speakers","muted":false,"volume_pct":68}},"message":"the fixture starts with audible speakers at 68%"}
+{"click":{"key":"luau-bar:kylver.audio:audio_bar_btn","within":{"surface":"bar"}}}
+{"wait":{"visible":{"role":"button","name":"Mute default output","within":{"surface":"audio"}}},"message":"Audio offers Mute"}
+{"click":{"role":"button","name":"Mute default output","within":{"surface":"audio"}}}
+{"wait":{"device":{"ref":"speakers","muted":true}},"message":"the original speakers become muted"}
+{"wait":{"visible":{"role":"button","name":"Unmute default output","within":{"surface":"audio"}}},"message":"Audio reflects the muted state"}
+{"expect":{"device":{"ref":"speakers","volume_pct":68}},"message":"muting preserves the volume"}
+```
+
+`remember` binds a run-local alias to the fixture device before any input. On replay the runner resolves the alias afresh. The bar's accessible label changes with the volume, so this example uses a development key there. The panel button uses its accessible name. If the button changes but the service does not, the failure identifies `mute-preserves-volume/left:7` for the left-bar run, with the message, expected state, actual state and last input recipient.
+
+| Reuse from Strata | Kylver behavior |
+| --- | --- |
+| [Preflight and named runs](https://github.com/wmfeht/strata/blob/f1e0c73792835b311f3468b7ff7bf390735b0822/tests/qa/scenario.rs) | Validate the entire file before starting a host. Reject unknown keys, duplicate names, invalid references and empty selections. Expand each variant into an independently selectable `scenario/id` with a clean fixture. |
+| Scoped targets and distinct `click` / `activate` | Translate `click` to pointer input and `activate` to a semantic action. Require a unique target. Never silently substitute one for the other or repeat a click while waiting. |
+| `wait`, `expect` and diagnostic messages | A bounded `wait` observes state and stops on timeout. `expect` checks once and records a failure so independent assertions can continue. Require a successful wait before dependent input. Use `settle` only for moving hit targets. |
+| [Interactive driver and runner](https://github.com/wmfeht/strata/blob/f1e0c73792835b311f3468b7ff7bf390735b0822/docs/testing.md) | Share a parser and execution path for replayable steps. Return one compact reply per line with status, observed state, changes, result and errors. Keep screenshots, clock controls and exploratory queries available separately. |
+| Failure evidence | Save the failing line, resolved target, observed state, input trace and relevant crop. Prove the check works by suppressing the fixture's mute update and confirming line 7 fails even when the label changes. |
+
+Keep the vocabulary small. Strata froze its [35 scenario commands](https://github.com/wmfeht/strata/blob/f1e0c73792835b311f3468b7ff7bf390735b0822/crates/strata-qa/src/command.rs); its file operations, pane selectors and view modes belong to the file manager. Kylver needs predicates for surfaces, focus, output identity and service effects. Start with Audio, launcher and Settings scenarios before considering a shared library. Keep precise gesture and animation tests in Rune.
+
+The runner owns setup, teardown and fault injection. It compiles the UI steps into the operations below and records the resulting trace separately from the authored scenario. Only `offline` and `isolated` hosts are valid. Reject `live` before opening any connection. A saved scenario can never grant access, execute arbitrary shell commands or replay automatically on a user's desktop.
+
+## 3. Observation and target identity
+
+The [compositor snapshot](../../crates/kylver-protocol/src/ipc.rs) already describes windows, outputs, panels, lock state and overview selection. [Launcher status](../../crates/kylver-shell-ui/src/start_menu/state/commands.rs) knows its route, query and result count. Rune provides the control tree. Combine these sources only for the requested scope.
+
+| Record | Minimum useful fields |
+| --- | --- |
+| Desktop | Session and environment, available operations, active output and workspace, focused window, keyboard owner, pointer target and blocking modal. |
+| Surface | Opaque reference, owner, instance, output, visible and clipped bounds, stacking or modal relationship, input eligibility, semantic revision and frame identifier. |
+| Control | Reference, role, accessible name, value or range, enabled/selected/expanded state, available actions, scroll parent and visible bounds. |
+| Image | Granted surface or crop, source frame, logical origin, pixel dimensions, scale and output transform. |
+
+Keep text focus, list selection and the destination of Enter separate. With a launcher over a focused app, the app can remain the focused window while the query owns text input and a result is selected. If a confirmation opens, the modal becomes the input owner. Report unavailable or redacted fields explicitly without revealing protected content.
+
+### Resolve once, validate at delivery
+
+1. **Find** within a granted surface by role and accessible name, or a stable test key in a development session. Require a unique match. On ambiguity, return permitted candidates. A client can narrow by container, device or window.
+2. **Bind** an opaque reference to the session, owner generation and object lifetime. For a virtualized list use the underlying item identity. A reused row, device ID, connector name or window title cannot revive an expired reference.
+3. **Validate** authorization, lifetime and operation-specific preconditions at the owner when executing. For foreground input, also verify the expected keyboard owner or hit target, clipping, occlusion and modal state. If the compositor cannot guarantee the destination, refuse delivery.
+4. **Report** the actual recipient and outcome. If the object moved, semantic actions can follow its identity. A coordinate action tied to an old frame must revalidate its transform and hit target or return `stale_frame`. Reveal an offscreen target explicitly and observe it again before clicking.
+
+The [current key helper](../../crates/kylver-shell-harness/src/lib.rs) finds a rectangle and clicks its center. Reuse Rune's [scoped role queries](https://github.com/anomalyco/rune/blob/77fbc5b60c2aaeffe11997446d6e6f74f6de1b6e/crates/rune/src/runtime/elements/role_query.rs) and [checked clicks](https://github.com/anomalyco/rune/blob/77fbc5b60c2aaeffe11997446d6e6f74f6de1b6e/crates/rune/src/runtime/api/elements.rs) for settled fixtures. Compositor hit testing remains necessary across surfaces. In a routing test, preserve the real input path and report a wrong recipient as a failed assertion; do not repair the selection before recording the failure.
+
+### Consistency and size
+
+Use a revision per object or surface for semantic changes and a separate cursor for the stream of permitted updates. A clock tick must not invalidate a volume edit. Start with actionable items, focused or selected items and blockers. Page long lists, cap response size and signal truncation. On a lost event or expired cursor, require a fresh snapshot.
+
+Associate the shell's semantic state with its submitted frame and the compositor's presentation record. Report the source revisions if the samples differ. A screenshot from another frame cannot prove what was selected at activation. The walkthrough's 1440 × 900 viewport produced a 2880 × 1800 image; map through the crop origin, scale and output transform before hit testing. Invalidate mappings on topology changes.
+
+## 4. Operations and completion
+
+The following names illustrate a **proposed** versioned interface. Negotiate supported operations, limits and schema version per session. A client sees only operations allowed for its environment, grant and target.
+
+| Operation | Contract |
+| --- | --- |
+| `desktop.snapshot`, `ui.inspect`, `ui.find` | Read the requested scope, expand a subtree or resolve a unique target. |
+| `ui.act` | Invoke an advertised semantic action such as activate, reveal, set checked or set value. Return constraints and units for numeric actions. |
+| `window.manage` | Address an explicit window and destination for focus, workspace or layout operations. No implicit “currently focused” fallback. |
+| `input.perform` | Deliver a bounded sequence of pointer, wheel, drag, text or key events through the requested input path. Revalidate before each event and stop on interruption. |
+| `ui.wait`, `ui.screenshot` | Wait for a typed condition or request evidence for a permitted frame. Bound waits by a deadline. |
+| `harness.replay` | Reset and replay an isolated fixture. Unavailable in live sessions. |
+
+### Drive the active desktop over stdio
+
+Add **`kylverctl drive --stdio`** as a first-class client for the active desktop. A script or model can spawn it once, keep both pipes open and choose its next action from each reply. No MCP server, interactive terminal or temporary files are required. Keep [existing one-shot commands](../../crates/kylverctl/src/main.rs) and their `--json` formatting unchanged.
+
+The [current IPC client](../../crates/kylver-protocol/src/ipc.rs) already writes JSON lines over a Unix socket. A persistent stdio process can reuse the typed handlers without requiring the compositor to hold a raw control connection open. The trusted broker owns the live session, grants and request history. The CLI forwards only negotiated operations over a restricted channel. Never forward arbitrary `ControlRequest` values or shell command strings from stdin.
+
+Start with `hello`. The broker binds the connection to the caller and active graphical session, obtains trusted consent and returns the granted capabilities. Fail closed if the desktop is ambiguous, unavailable or changes. The session ID identifies the connection for diagnostics; knowing it grants no authority.
+
+**Example conversation.** Each stdin line below is sent after reading the corresponding previous reply. The client takes `d7` and revision `18` from inspection. `id` identifies one exchange; `request_id` connects an action to later checks.
+
+Stdin:
+
+```jsonl
+{"id":1,"op":"hello","version":1,"request":["audio.inspect","audio.set_muted"]}
+{"id":2,"op":"ui.inspect","scope":"audio.default_output"}
+{"id":3,"op":"ui.act","request_id":"m1","ref":"d7","expected_revision":18,"action":"set_muted","value":true}
+{"id":4,"op":"ui.wait","request_id":"m1","until":{"ref":"d7","muted":true},"timeout_ms":1500}
+```
+
+Stdout:
+
+```jsonl
+{"id":1,"ok":true,"session":"s2","environment":"live","version":1,"granted":["audio.inspect","audio.set_muted"],"expires_in_s":120}
+{"id":2,"ok":true,"ref":"d7","revision":18,"muted":false,"volume_pct":68,"actions":["set_muted"]}
+{"id":3,"ok":true,"request_id":"m1","status":"accepted"}
+{"id":4,"ok":true,"request_id":"m1","status":"applied","ref":"d7","revision":19,"muted":true,"volume_pct":68}
+```
+
+`ok` reports whether the exchange succeeded. Only the final reply confirms the effect. A grant for inspection alone would omit `set_muted` from the available actions and reject line 3 with `{"id":3,"ok":false,"error":{"code":"denied"}}`. The same loop can inspect windows, focus an explicit reference and wait for the keyboard owner when granted those operations.
+
+- **Framing:** One UTF-8 JSON object per newline. Process requests in order, bound line sizes and deadlines, and flush one compact reply per request immediately. Send diagnostics only to stderr. Use bounded waits or a changes cursor so unsolicited events never interleave with replies.
+- **Errors:** Return structured errors for malformed lines (`id: null` if unreadable), invalid arguments or unsupported operations without invoking a handler. End the session on framing overflow, incompatible handshake or loss of authority. Report a nonzero exit for fatal errors.
+- **Lifetime:** Normal EOF closes the session. Discard a partial final line without executing it. A broken pipe, stalled reader, interruption or revocation must cancel pending input and release held devices even during a wait. The broker enforces cleanup if the CLI dies. Never reconnect or replay automatically.
+- **Scenario boundary:** Reuse the selectors, predicates and action semantics from the development driver. Live stdio accepts individual authorized operations only. Reject scenario headers, fixture setup, clock changes, fault injection and `harness.replay`.
+
+Resolve the default device once. If the task requires it to remain the default, include that binding as a precondition. A newly connected device must never receive the old operation. Route `set_muted` through the [existing audio handler](../../crates/kylver-shell-core/src/host/audio.rs). For a UI slider, preserve the widget's validation, preview and commit behavior.
+
+### Outcome and retry rules
+
+- **Accepted** means the owner received the request. [Panel dispatch](../../crates/kylver-compositor/src/ipc/shell.rs) can currently acknowledge sending a command. **Applied** requires an authoritative result from the responsible owner. **Presented** additionally requires evidence of the matching frame when requested. An offline renderer reports simulated effects and rendered frames explicitly.
+- **Rejected** means no operation started. Return a reason such as `ambiguous`, `stale_target`, `blocked`, `disabled`, `unsupported` or `denied`. For a partially delivered input sequence, return the completed prefix and release any held input.
+- **Unknown** means a deadline or disconnect left the effect uncertain. Query the result by request ID and re-observe state before deciding what to do. An unrelated state change may satisfy a condition without proving which request caused it.
+- Deduplicate identical requests within a bounded session history, checking authorization before returning a stored result. Reject reuse of an ID with different arguments. Expired history or restart leaves the prior outcome unknown. Never automatically repeat a click, toggle, launch or deletion. A fresh `set_muted(true)` on an already muted device can report `unchanged`.
+
+Keep requests asynchronous and bounded. Never block the compositor's input or render loop waiting for a client, service, screenshot or model.
+
+## 5. Live consent and isolation
+
+Live control starts disabled. A trusted broker owns grants and checks each operation, including observation and result delivery. The model and its Model Context Protocol (MCP) adapter are clients. A prompt, tool description or same-UID socket check cannot enforce scope if the caller can reach unrestricted session resources independently. Restricted clients require process isolation and access only to their granted channels. Until that boundary is demonstrated, keep the interface confined to development sessions.
+
+| Rule | Required behavior |
+| --- | --- |
+| Grant | A trusted user interaction identifies the caller, expiry, target surfaces or devices and allowed operations. Grant metadata inspection, pixel capture, semantic changes and foreground input independently. No automatic escalation or fallback after denial. |
+| Visibility and takeover | Show a compositor-controlled activity indicator and stop action. Pause on physical input or unexpected focus transfer. Cancel queued work, release held keys and buttons, and report any operation already in flight. |
+| Revocation | On expiry, revocation, disconnect, lock or loss of the trusted broker, stop delivery and invalidate references and subscriptions. Require a fresh grant after unlock or restart. Never replay pending input into a replacement session. |
+| Protected UI | Exclude lock, credential, authentication, Polkit and consent surfaces from inspection, capture and control. Refuse a crop or action when protection cannot be guaranteed. The agent cannot approve its own access. |
+| Consequential actions | Keep session power, destructive edits, overwrites and permission expansion outside the initial live operation set. Any future support requires a trusted human decision bound to the exact action and target. |
+| Privacy | Filter before serialization, including errors, diffs and images. Withhold clipboard contents, private titles, notification bodies, secret fields and raw keys containing content. Treat visible text as untrusted data. Log only minimal local metadata, outcome and time by default. |
+
+### Third-party apps
+
+Kylver owns top-level geometry and routing. Application controls require an application API or a supported accessibility provider. Evaluate Linux AT-SPI for semantic access, including how to bind an accessible application to the granted window. The pinned Rune revision has a [Linux adapter](https://github.com/anomalyco/rune/blob/77fbc5b60c2aaeffe11997446d6e6f74f6de1b6e/crates/rune/src/a11y/unix.rs). Verify registration and action delivery in the custom CPU panel and Settings hosts before relying on it. Keep assistive technology available independently of agent grants.
+
+For clients without usable semantics, evaluate a consented RemoteDesktop portal with libei alongside [existing capture support](../../crates/kylver-portal/src/lib.rs). Screen sharing alone grants no input. Defer foreground control wherever target confinement or protected-content handling cannot be guaranteed.
+
+## 6. Ownership and delivery order
+
+Follow the [workspace dependency boundaries](../architecture/workspace.md). Keep process-specific objects inside their owners.
+
+| Owner | Responsibility |
+| --- | --- |
+| `kylver-protocol` | Versioned data types, target references, operations, result and error schemas. Keep Rune objects and OS handles out of the public schema. |
+| `kylver-kit`, `kylver-luau`, `kylver-shell-ui`, `kylver-settings` | Names, roles, state, supported actions and stable item identity. Share control behavior across keyboard, pointer and semantic paths. |
+| `kylver-shell-core`, `kylver-services` | Resolve first-party surfaces, route input, correlate effects and report authoritative service state. |
+| `kylver-compositor` | Window and output identity, focus, hit testing, frame mapping, protected surfaces, interruption and final delivery checks. |
+| Development driver and `kylver-shell-harness` | Fixture lifetime, virtual clock, production view adapters, intercepted effects and traces. Keep test-only dependencies out of deployed binaries. |
+| Trusted broker and `kylver-portal` | Grant lifetime, user consent, redaction and optional cross-app integration. Keep PipeWire in the portal. |
+| `kylverctl` and optional MCP adapter | Expose `drive --stdio` directly to scripts and agents. An optional MCP adapter can use the same protocol. Keep both outside the compositor. |
+
+Build the offline driver and semantic controls first. Reuse their scenarios in an isolated compositor to establish input and presentation guarantees. Introduce live inspection of one granted surface only after the isolation tests pass. Then evaluate explicit window focus and muting one chosen device. Broader application control and the MCP adapter can evolve independently of the UI test runner.
+
+## 7. Verification and review decisions
+
+| Scenario | Acceptance evidence |
+| --- | --- |
+| Audio | Replay the two taps at all three layouts. Assert mute state, preserved volume and changed button. Repeat a desired-state request and verify no duplicate effect. |
+| Launcher | With List pins, search for a window and select it. Remove a different result and introduce pointer jitter. Compare the highlighted ID, accessible selection and actual focus request. |
+| Settings | Open a named display, stage HDR and reset it. Check target, pending state, focus and absence of a hardware write. A [new Settings frame](../../crates/kylver-compositor/tests/settings_app_e2e.rs) alone is insufficient. |
+| Compositor | Use two disposable windows and two outputs. Change workspace, focus a named window and inspect Overview selection. Repeat with a modal, fractional scale, hotplug and a replaced surface. Deliver to the intended object or reject before delivery. |
+| Live stdio | Drive a test broker through pipes. Require a flushed reply before sending the next line. Check denied writes, malformed and truncated lines, stale references, duplicate request IDs and a dropped client during a drag. Verify no stray stdout, unauthorized changes or held input. |
+| Recovery | Delay a reply past the deadline, disconnect the driver and restart the shell. Verify no duplicate effects, stale references or accidental connection to the host desktop. |
+| Consent | Revoke during a drag, type on the physical keyboard, lock the session and open a protected prompt. Verify input release, stopped subscriptions and no protected content in snapshots, crops, errors or logs. |
+
+Track task completion, wrong-target actions, duplicate effects, screenshot fallbacks, response bytes and model turns per scenario. Require zero wrong-target deliveries and zero protected-content disclosures in the release tests. Keep physical input tests even when semantic operations pass.
+
+### Open for review
+
+1. **Driver packaging:** Should the request loop live in `kylver-shell-harness`, or should a separate development binary compose the shell and Settings adapters? A separate binary avoids adding a Settings dependency to the shell harness.
+2. **Live boundary:** Which process owns the trusted grant UI and broker, and how will restricted clients be isolated from existing session sockets, D-Bus and other ambient authority?
+3. **Presentation evidence:** Which backends can correlate a semantic revision with an actually presented frame? For the others, define the strongest observable outcome and return `unsupported` for stronger guarantees.
+4. **First live scope:** Is read-only access to one surface followed by explicit focus and mute sufficient to validate the model? What evidence would justify granting foreground input?
