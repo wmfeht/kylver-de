@@ -1,12 +1,13 @@
 # Workspace Architecture & Crate Layering
 
-`kylver-de` is an 18-crate virtual Cargo workspace producing five desktop binaries (`kylver`, `kylver-shell`, `kylver-portal`, `kylver-settings`, `kylverctl`), one dev harness (`kylver-shell-harness`), and a pure-Rust `xtask` installer/packager:
+The 20-crate Cargo workspace builds the desktop, two development tools (`kylver-shell-harness` and `kylver-dev-driver`), and the `xtask` installer.
 
 - **`kylver`** — Smithay Wayland compositor, single-pass Vulkan/`wgpu` GPU host, Rune SSD, Luau layouts, Elm reducer/spring engine, `ShellSupervisor`, and `--session` login entrypoint.
 - **`kylver-shell`** — Out-of-process, GPU-free desktop shell daemon (bar, centered launcher, quick settings, dock, notifications/OSD, lock screen, Polkit & ScreenCast modals, Luau extensions) streaming Rune instances and incremental `R8` glyph atlas rows over `kylver_shell_v1` + `memfd`.
 - **`kylver-portal`** — Standalone out-of-process XDG Desktop Portal backend (`org.freedesktop.impl.portal.desktop.kylver`) quarantining `pipewire`/`libspa` outside the compositor and shell.
 - **`kylver-settings`** — Standalone GPU-free 15-page Desktop Settings application rendered over `kylver_rune_surface_v1`.
 - **`kylverctl`** — Lightweight native Rust control CLI for IPC control and `kylverctl doctor` diagnostics.
+- **`kylver-broker`** — Per-user [automation](./computer-use.md) service for broker sessions, readiness, and redacted journals.
 - **`xtask`** — Pure-Rust installer, uninstaller, FHS staging packager, and Arch Linux package builder.
 
 ## Crate Layering
@@ -16,7 +17,7 @@
 | Crate | Holds | Workspace Deps |
 | --- | --- | --- |
 | `kylver-tokens` | Semantic token schema (`surface.*`, `border.*`, `text.*`, `space.*`, `typography.*`, `motion.*`, `transparency.*`, `effects.*`), ANSI 16 derivation, `0–200%` parametric roundness + concentric inner-radius math, HDR & input config schemas, and atomic layered TOML reload. | none |
-| `kylver-protocol` | `kylver_shell_v1` (v7), `kylver_rune_surface_v1` (v2), and server-only `frog_color_management_v1` bindings; double-buffered `#[repr(C)]` `memfd` ring layout; `kylverctl` JSON-line IPC schemas; zero-dep `sd_notify`. | `kylver-tokens` |
+| `kylver-protocol` | `kylver_shell_v1` (manager v10, panel v8), `kylver_rune_surface_v1` (v2), and server-only `frog_color_management_v1` bindings; double-buffered `#[repr(C)]` `memfd` ring layout; `kylverctl` JSON-line IPC schemas and the automation protocol; zero-dep `sd_notify`. | `kylver-tokens` |
 | `kylver-core` | Pure Elm reducer `(State, Action) -> (DesiredState, Vec<Effect>)`, three-geometry window model, inverse hit-testing, critically damped spring reconciler & workspace slide strip, Global Overview & Window Stash, HDR rule matcher/colorimetry, session lock state, and Rust fallback layouts. | `kylver-tokens` |
 
 ### Layer 1 — Shared Scripting & Self-Contained UI Kit (`unsafe_code = "deny"`)
@@ -51,6 +52,8 @@
 | `crates/kylver-portal` | `kylver-portal` | `kylver-protocol` (`client`), `kylver-tokens` |
 | `crates/kylver-settings` | `kylver-settings` | `kylver-kit`, `kylver-luau`, `kylver-protocol` (`client`), `kylver-services`, `kylver-shell-core`, `kylver-tokens` |
 | `crates/kylver-shell-harness` | `kylver-shell-harness` | `kylver-kit`, `kylver-luau`, `kylver-protocol` (`client`), `kylver-services`, `kylver-shell-core`, `kylver-shell-ui`, `kylver-tokens` (dev-only headless harness) |
+| `crates/kylver-broker` | `kylver-broker` | `kylver-protocol` (`default-features = false`) |
+| `crates/kylver-dev-driver` | `kylver-dev-driver` | `kylver-core`, `kylver-luau`, `kylver-protocol`, `kylver-services`, `kylver-settings`, `kylver-shell-core`, `kylver-shell-harness`, `kylver-shell-ui` (dev only) |
 | `crates/kylverctl` | `kylverctl` | `kylver-protocol` (`default-features = false`), `kylver-tokens` |
 | `crates/xtask` | `xtask` | none |
 

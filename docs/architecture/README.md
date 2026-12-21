@@ -32,11 +32,12 @@ flowchart LR
 
 Read in order from workspace boundaries down through the runtime stack:
 
-1. **[Workspace & Crate Layering](./workspace.md)** — 18-crate virtual workspace, dependency DAG, `deny.toml` isolation rules, `unsafe_code` quarantine map, and repository layout.
+1. **[Workspace & Crate Layering](./workspace.md)** — 20-crate virtual workspace, dependency DAG, `deny.toml` isolation rules, `unsafe_code` quarantine map, and repository layout.
 2. **[Compositor, Elm Core & GPU Pipeline](./compositor-and-rendering.md)** — Pure Elm reducer, three-geometry window model, spring reconciler & workspace slide strip, single-pass Vulkan/`wgpu`/Rune pipeline, in-compositor SSD, HDR & color management, Global Overview & Window Stash, and backends.
-3. **[Out-of-Process Shell, Settings App & Protocols](./shell-and-protocols.md)** — Zero-GPU `memfd` streaming bridge, `kylver_shell_v1` (v7) & `kylver_rune_surface_v1` (v2) trust model, `kylver-services` bus, `kylver-shell-ui`, headless harness, and the 15-page `kylver-settings` Control Center.
+3. **[Out-of-Process Shell, Settings App & Protocols](./shell-and-protocols.md)** — Zero-GPU `memfd` streaming bridge, `kylver_shell_v1` (manager v10) & `kylver_rune_surface_v1` (v2) trust model, `kylver-services` bus, `kylver-shell-ui`, headless harness, and the 15-page `kylver-settings` Control Center.
 4. **[Semantic Tokens, External Sync & Luau Platform](./theming-and-plugins.md)** — `kylver-tokens`, concentric roundness, sandboxed `mlua` Luau runtime, all five `--!strict` plugin families, and `kylver-sync` (16 bundled targets + SHA-256 ledger).
 5. **[Session Lifecycle, Security, Portals & Packaging](./session-and-portals.md)** — Shell ownership modes, `kylver --session` bootstrap, `ext-session-lock-v1` + `LockerSupervisor`, native PAM & PolicyKit1, PipeWire-quarantined `kylver-portal`, `kylverctl`, `xtask`, and Arch/QEMU packaging.
+6. **[Computer use](./computer-use.md)** — Broker and driver boundaries, JSONL sessions, headless checks, and release gates.
 
 ## Decisions & Historical Reference
 

@@ -1,0 +1,68 @@
+# Computer use
+
+The CLI and both development hosts share the versioned JSONL protocol in `kylver-protocol::automation`. The host chooses the environment. Inspect the `hello` reply before using any references.
+
+| Host | Current behavior | Evidence |
+| --- | --- | --- |
+| `kylver-broker` | The packaged user service starts with zero grants. It supports a handshake, readiness probes and an opt-in metadata journal. Requests for desktop content and actions are denied. | `kylverctl doctor --automation --json` reports broker and accessibility service readiness. An empty window list gives no evidence about application coverage. |
+| `kylver-dev-driver` | Production Rune bar and Audio panel with fixture services. Session actions stay in the worker. | CPU pixels and control data up to `rendered_offline`. |
+| `kylver-dev-driver --isolated` | Private headless compositor, two disposable Wayland clients, one output and no shell. | Snapshots up to `committed`. Management requests return `accepted`. Check the resulting state separately. No screenshot support. |
+
+The driver runs from the checkout and is excluded from desktop installation. Both modes clear the ambient desktop environment. Use an explicit socket for the driver and stop on connection failure. The ordinary compositor control socket speaks a separate protocol.
+
+## Run the regression checks
+
+Run from the repository root. Build the compositor and driver together so the headless test uses matching binaries.
+
+```sh
+mise exec -- cargo build --workspace --all-features
+mise run test-scenarios
+target/debug/kylver-dev-driver --check-views
+mise run test -- -- isolated_compositor_round_trip
+```
+
+The [Audio scenario](../../tests/scenarios/audio/mute-preserves-volume.jsonl) clicks through the real bar and panel in three configurations. It checks that the originally bound speakers stay at 68% and the button changes to Unmute. The runner validates the scenario before executing it. On failure, inspect `failure.json` and `surface.png` under `target/scenario-failures/`. The view checks exercise launcher selection through result removal and pointer movement, then stage and reset HDR for a fixture display with an in-memory Settings host.
+
+## Open a private session
+
+For a quick offline probe, send one request per line.
+
+```sh
+target/debug/kylver-dev-driver --stdio <<'JSONL'
+{"id":1,"op":"hello","version":1,"request":["inspect","capture"]}
+{"id":2,"op":"ui.inspect","scope":"bar"}
+{"id":3,"op":"ui.screenshot","surface":"bar","region_px":[1,1,180,16],"delivery":"inline"}
+JSONL
+```
+
+For an interactive session through the shipped CLI, use a private directory and a single client. Send the same JSONL requests on stdin and close with EOF.
+
+```sh
+dir=$(mktemp -d)
+target/debug/kylver-dev-driver --socket "$dir/broker.sock" &
+driver=$!
+while [ ! -S "$dir/broker.sock" ] && kill -0 "$driver" 2>/dev/null
+do
+    sleep 0.05
+done
+target/debug/kylverctl drive --socket "$dir/broker.sock" --stdio
+wait "$driver"
+rmdir "$dir"
+```
+
+The driver retires the listening socket after one connection. Reopen it for each session. Request `audio.inspect` and `audio.set_muted` in the initial handshake to rehearse a mute. Inspect `audio.default_output`, then use the returned device reference and revision in the following request. Replace the example values with the actual response.
+
+```jsonl
+{"id":2,"op":"ui.inspect","scope":"audio.default_output"}
+{"id":3,"op":"ui.act","request_id":"mute-1","ref":"DEVICE_REF","expected_revision":1,"action":"set_muted","value":true,"preconditions":{"still_default":true},"dry_run":true,"observe_after":"ui"}
+```
+
+Use a new request ID for a changed action. Retrying identical input with the original ID returns the recorded outcome. After an uncertain result or post-action observation failure, reconcile state before deciding whether another action is necessary.
+
+For annotated images, request `capture` and `inspect`. Add `"annotate":{"mode":"interactive","strategy":"deterministic"}` to a screenshot request. Use `image.read` with a handle and byte offset until `next_offset` is null. Read file exports before disconnecting. Use `ui.zoom` with the current capture and a native pixel region for more detail. Marks expire on replacement or a change to the source frame. Delivering a mark action also requires the corresponding action grant.
+
+For the private compositor, use `--isolated --stdio` and request `inspect`, `window_manage` and `desktop_manage`. Read `desktop.snapshot` for the session's window and output references. Pass a window explicitly to focus, close, toggle floating, stash or unstash it. Select an output explicitly when setting a layout or switching workspaces.
+
+## Live release boundary
+
+The [plan](../plans/computer-use-automation.md) tracks the implementation against the [proposal](../proposals/computer-use-and-desktop-automation.md). Protected panel handling and successful fixture runs alone cannot authorize live access. Live inspection requires trusted consent, a verified broker channel, a visible grant indicator and immediate revocation. Live foreground input also requires physical interruption and release tests on nested and DRM backends, confinement evidence and verified application binding.
