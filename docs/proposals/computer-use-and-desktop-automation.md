@@ -197,6 +197,44 @@ In the offline Audio panel, 7 of 12 buttons and sliders had missing or icon-only
 
 Start with `interactive` and `accessibility`. Place legible numbers beside targets, with outlines and leader lines that leave text visible. Preserve numbers when filtering one map. Use the JSON map for names, values, roles, actions and bounds. Report missing and icon-only names explicitly, even if color is also used to flag them. A diagnostic outline without a unique actionable object cannot receive input.
 
+#### Select controls for the task
+
+The [browser walkthrough](#browser-walkthrough) found 28 Chromium page nodes advertising actions for six distinct controls. A useful map should emphasize **Save trail** when logging a walk and **Bookmark this tab** when saving the page. The accessible tree can be identical for both requests.
+
+Keep `annotate.mode` for what to draw and use `annotate.strategy` for which candidates to show. The strategy affects the agent's view only. Leave application accessibility trees, screen readers and the full permitted `ui.inspect` result unchanged.
+
+| Strategy | Selection |
+| --- | --- |
+| `raw` | Show all permitted candidates in scope, including duplicate and diagnostic nodes. Paginate results when necessary. Useful for auditing the provider. |
+| `deterministic` (default) | Apply visibility, clipping, role and action checks. Group redundant labels with their controls and order results predictably. Works offline. |
+| `adaptive` (opt-in) | Ask a multimodal Decisions API to rank permitted candidates using the image, control metadata and optional task intent. Start with `interactive` mode. |
+
+For example, a local client with an existing window grant can request up to eight marks:
+
+```jsonl
+{"id":30,"op":"ui.screenshot","scope":{"window":"w4"},"delivery":"file","annotate":{"mode":"interactive","strategy":"adaptive","intent":"Save the current trail","max_marks":8}}
+```
+
+**Decisions API.** Run a provider-independent service outside the compositor. The broker supplies a redacted crop, frame and scope revisions, the mark budget, optional intent and a compact list of eligible candidates. Include temporary IDs, roles, accessible names, state, bounds, supported actions and parent relationships. Keep ambiguous and unnamed candidates available for ranking. The model can use visual context to rank one representative of a group, deprioritize apparently obscured items and suggest labels for ambiguous icons. The compositor still decides whether input can reach a target.
+
+An illustrative ranking response for a save button and an unnamed favorite toggle:
+
+```json
+{
+  "frame": 1842,
+  "controls": [
+    {"id": "c7", "priority": "primary", "confidence": 0.98},
+    {"id": "c4", "priority": "secondary", "confidence": 0.73, "suggested_label": "Favorite"}
+  ]
+}
+```
+
+The broker validates the response against the exact input set and current grant. Reject unknown or duplicate IDs, excess marks, invalid fields and model-supplied actions or geometry. Keep `suggested_label` separate from the accessible name and identify it as model-generated. Confidence is advisory. Only Kylver assigns marks and binds references; subsequent JSONL commands use the [same validation and delivery rules](#binding-and-failure-rules). Visual inference cannot make a target actionable.
+
+- **Preserve context.** Report keyboard focus, selection and modal blockers independently of the mark budget. Return the requested and effective strategies, omitted count and any fallback reason. Let the caller expand a region or request `raw` without inference.
+- **Protect the session.** Prefer local inference. Sending pixels, metadata or intent to a remote provider requires separate, explicit consent. Treat page text, pixels and model output as untrusted. Give the ranker no desktop tools. Never switch providers silently.
+- **Bound latency.** Use a deadline. On timeout, unavailable inference or invalid output, use deterministic selection for the same authorized observation. Discard stale results and require fresh observation if the scene changed. Stop on revocation. Cache only within a grant, keyed by scope, relevant visual and semantic state, intent, budget, provider, model and prompt version. Revalidate identities on reuse.
+
 #### Choose how the screenshot arrives
 
 Set `delivery` on `ui.screenshot`. The `hello` reply advertises supported modes and byte limits when capture is granted. A local agent with an image viewer can open a PNG directly; a client that decodes images can request a small crop in one reply. Both receive the same control map. Keep base64 out of the model's text context.
@@ -278,6 +316,30 @@ Kylver owns top-level geometry and routing. Application controls require an appl
 
 For clients without usable semantics, evaluate a consented RemoteDesktop portal with libei alongside [existing capture support](../../crates/kylver-portal/src/lib.rs). Screen sharing alone grants no input. Defer foreground control wherever target confinement or protected-content handling cannot be guaranteed.
 
+#### Browser walkthrough
+
+An isolated experiment used fresh Chromium 159 and Firefox 162 profiles, a private AT-SPI bus and one native Wayland window per headless Sway session at 1×. A local page contained six controls: Help, Mark favorite, Trail name, Region, Reset and Save trail. The initial filter required `visible` and `showing` states, positive window-relative dimensions and at least one advertised action.
+
+| Browser | Tree nodes | Candidates including browser UI | Page candidates | Distinct page controls |
+| --- | ---: | ---: | ---: | ---: |
+| Chromium 159 with full accessibility | 252 | 58 | 28 | 6 |
+| Firefox 162 | 86 | 34 | 8 | 6 |
+
+Chromium advertised `doDefault` on static text and containers. Firefox exposed clickable labels alongside their fields. In this setup Chromium initially exposed a window frame without page controls; `--force-renderer-accessibility=complete` enabled the measured tree. Report missing coverage to the caller. Never relaunch a user's browser to change its accessibility configuration automatically.
+
+The experiment marked four browser controls and all six page controls in each browser. Invoking the **Save trail** button's AT-SPI `press` action changed its accessible name to **Saved** and the visible status to **Trail saved**. No extension, DOM query or pointer input was needed.
+
+Raw screen coordinates missed the window position. For these two clients, the following mapping worked:
+
+```text
+desktop point = compositor window origin + AT-SPI window-relative point
+                − Wayland window geometry offset
+```
+
+The offsets were `(16, 10)` in Chromium and `(26, 23)` in Firefox. After a move of 113 pixels right and 59 down, the window-relative bounds stayed constant. Across the initial, moved and post-action frames, the maximum difference between reported page control edges after correction and the screenshot's colored control edges was one pixel in Chromium and zero in Firefox. Toolbar marks were checked visually.
+
+These are fixture measurements. Kylver can use its [window geometry helpers](../../crates/kylver-compositor/src/state/surface_geometry.rs) to test the mapping with multiple same-app windows, fractional scale, mixed outputs and embedded frames. The ten marks were selected for the experiment. The accuracy of automatic ranking and live Kylver integration remain unverified.
+
 ## 6. Ownership and delivery order
 
 Follow the [workspace dependency boundaries](../architecture/workspace.md). Keep process-specific objects inside their owners.
@@ -290,6 +352,7 @@ Follow the [workspace dependency boundaries](../architecture/workspace.md). Keep
 | `kylver-compositor` | Window and output identity, focus, hit testing, frame mapping, protected surfaces, interruption and final delivery checks. |
 | Development driver and `kylver-shell-harness` | Fixture lifetime, virtual clock, production view adapters, intercepted effects and traces. Keep test-only dependencies out of deployed binaries. |
 | Trusted broker and `kylver-portal` | Grant lifetime, user consent, redaction and optional cross-app integration. Keep PipeWire in the portal. |
+| Optional Decisions API | Rank permitted control candidates for [adaptive annotations](#select-controls-for-the-task). The broker validates decisions and owns all target bindings. |
 | `kylverctl` and optional MCP adapter | Expose `drive --stdio` directly to scripts and agents. An optional MCP adapter can use the same protocol. Keep both outside the compositor. |
 
 Build the offline driver and semantic controls first. Reuse their scenarios in an isolated compositor to establish input and presentation guarantees. Introduce live inspection of one granted surface only after the isolation tests pass. Then evaluate explicit window focus and muting one chosen device. Broader application control and the MCP adapter can evolve independently of the UI test runner.
@@ -310,6 +373,14 @@ Build the offline driver and semantic controls first. Reuse their scenarios in a
 | Consent | Revoke during a drag, type on the physical keyboard, lock the session and open a protected prompt. Verify input release, stopped subscriptions and no protected content in snapshots, crops, errors or logs. |
 
 Track task completion, wrong-target actions, duplicate effects, screenshot fallbacks, response bytes and model turns per scenario. Require zero wrong-target deliveries and zero protected-content disclosures in the release tests. Keep physical input tests even when semantic operations pass.
+
+### Evaluate adaptive selection
+
+Replay the same permitted observations from Audio, launcher, Settings and both browsers with all three strategies. Label required targets and acceptable alternatives per task before scoring. Include duplicate rows, icon-only controls, blockers, misleading page instructions and two intents on the same browser frame: save the trail and bookmark the page.
+
+Compare required-target recall at the same mark budget, redundant marks, incorrect suggested labels, task completion, model turns, elapsed time, bytes and inference cost. Record full candidate counts before applying the budget. Test timeouts, forged IDs, stale results and revoked grants. Require zero unauthorized disclosures and wrong-target deliveries for every strategy.
+
+For isolated fixtures, retain the redacted input, model and prompt versions and ranking output. Replay the recorded decision without network access for regression tests. Evaluate fresh model runs separately to measure variability. Keep deterministic selection as the default until adaptive selection demonstrates a measurable benefit.
 
 ### Open for review
 
