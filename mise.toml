@@ -368,3 +368,16 @@ interactive = true
 raw_args = true
 output = "interleave"
 run = "./packaging/arch/qemu/launch-arch-vm.py --verify-login"
+
+[tasks.test-scenarios]
+description = "Run offline computer-use scenarios in a private driver environment"
+raw_args = true
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+if (( $# == 0 )); then
+  shopt -s globstar nullglob
+  set -- tests/scenarios/**/*.jsonl
+fi
+cargo run --quiet -p kylver-dev-driver -- "$@"
+'''

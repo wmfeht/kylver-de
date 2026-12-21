@@ -8,11 +8,7 @@ use kylver_dev_driver::{isolation, scenario};
 
 #[derive(Parser)]
 struct Options {
-    #[arg(
-        long,
-        required = true,
-        help = "Preflight all files and list selected variants"
-    )]
+    #[arg(long, help = "Preflight all files and list selected variants")]
     list: bool,
     #[arg(long)]
     select: Option<String>,
@@ -24,7 +20,12 @@ fn main() -> Result<()> {
     let options = Options::parse();
     isolation::run(|| {
         for run in scenario::load(&options.files, options.select.as_deref())? {
-            println!("{}", run.name());
+            if options.list {
+                println!("{}", run.name());
+            } else {
+                kylver_dev_driver::replay::execute(&run)?;
+                println!("{} passed", run.name());
+            }
         }
         Ok(())
     })
