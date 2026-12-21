@@ -779,7 +779,6 @@ fn settings_draft_rescale_reflows_preview_and_applies_flush_positions() {
         .expect("HDMI-A-1 reverted");
     assert_eq!((reverted_hdmi.x, reverted_hdmi.y), (2560, 0));
 
-    // Fine-scale slider sweep round-trips cleanly to original coordinate.
     for s120 in (126..=180).step_by(6) {
         state.update_display_draft("eDP-1", |o| o.scale_120 = s120);
         let edp = LogicalMonitorRect::from_output(&state.display_draft_outputs[0]);
@@ -810,12 +809,10 @@ fn settings_draft_preserves_deliberate_position_moves_and_ignores_inactive_edits
     });
     let mut state = display_state_for(Arc::clone(&host));
 
-    // Deliberately move HDMI-A-1 out to create an intentional gap before rescaling eDP-1.
     state.update_display_draft("HDMI-A-1", |o| o.x = 3000);
     state.update_display_draft("eDP-1", |o| o.scale_120 = 180);
     assert_eq!(state.display_draft_outputs[1].x, 3000);
 
-    // Explicit move + rescale in the same mutation skips reflow.
     state.reset_display_draft();
     state.update_display_draft("eDP-1", |o| {
         o.scale_120 = 180;
@@ -823,7 +820,6 @@ fn settings_draft_preserves_deliberate_position_moves_and_ignores_inactive_edits
     });
     assert_eq!(state.display_draft_outputs[1].x, 2560);
 
-    // Rescaling eDP-1 then dragging HDMI-A-1 back to its original live x=2560 applies x=2560.
     state.reset_display_draft();
     state.update_display_draft("eDP-1", |o| o.scale_120 = 180);
     assert_eq!(state.display_draft_outputs[1].x, 1707);
@@ -837,7 +833,6 @@ fn settings_draft_preserves_deliberate_position_moves_and_ignores_inactive_edits
         .expect("HDMI-A-1");
     assert_eq!(hdmi.x, 2560);
 
-    // Editing disabled or mirrored outputs never triggers reflow.
     state.reset_display_draft();
     state.update_display_draft("DP-2", |o| o.scale_120 = 180);
     state.update_display_draft("DP-3", |o| o.scale_120 = 180);

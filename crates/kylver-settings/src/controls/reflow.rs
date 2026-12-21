@@ -4,6 +4,8 @@ use std::collections::VecDeque;
 
 use kylver_protocol::ipc::OutputSummary;
 
+use crate::pages::displays::is_independent_output;
+
 use super::snapping::{LogicalMonitorRect, rects_overlap_i64};
 
 #[derive(Clone, Copy)]
@@ -59,15 +61,6 @@ impl Axis {
     }
 }
 
-fn is_independent(output: &OutputSummary) -> bool {
-    output.enabled
-        && output
-            .mirror_of
-            .as_deref()
-            .map(str::trim)
-            .is_none_or(str::is_empty)
-}
-
 fn rects_overlap(a: &LogicalMonitorRect, b: &LogicalMonitorRect) -> bool {
     rects_overlap_i64(
         [
@@ -100,6 +93,21 @@ fn would_collide(
     })
 }
 
+fn is_connected_neighbor(
+    cur: &LogicalMonitorRect,
+    next: &LogicalMonitorRect,
+    old_target: &LogicalMonitorRect,
+    axis: Axis,
+) -> bool {
+    if axis.is_flush_after(cur, next) {
+        return true;
+    }
+    let cross = axis.cross();
+    (cross.is_flush_after(cur, next) || cross.is_flush_after(next, cur))
+        && axis.start(next) == axis.start(cur)
+        && axis.start(next) >= axis.end(old_target)
+}
+
 fn collect_flush_chain(
     placed: &[LogicalMonitorRect],
     old_target: &LogicalMonitorRect,
@@ -126,7 +134,7 @@ fn collect_flush_chain(
     while let Some(cur_idx) = queue.pop_front() {
         let cur = &placed[cur_idx];
         for (j, next) in placed.iter().enumerate() {
-            if !visited[j] && axis.is_flush_after(cur, next) {
+            if !visited[j] && is_connected_neighbor(cur, next, old_target, axis) {
                 visited[j] = true;
                 queue.push_back(j);
             }
@@ -179,18 +187,24 @@ pub(crate) fn reflow_outputs_after_resize(
     let indices: Vec<usize> = outputs
         .iter()
         .enumerate()
-        .filter_map(|(idx, out)| (out.name != target_name && is_independent(out)).then_some(idx))
+        .filter_map(|(idx, out)| {
+            (out.name != target_name && is_independent_output(out)).then_some(idx)
+        })
         .collect();
     let mut placed: Vec<LogicalMonitorRect> = indices
         .iter()
         .map(|&idx| LogicalMonitorRect::from_output(&outputs[idx]))
         .collect();
 
-    if dw != 0 {
-        apply_axis_shift(&mut placed, old_rect, new_rect, Axis::Horizontal, dw);
-    }
-    if dh != 0 {
-        apply_axis_shift(&mut placed, old_rect, new_rect, Axis::Vertical, dh);
+    let axes = if dw < 0 && dh > 0 {
+        [(Axis::Vertical, dh), (Axis::Horizontal, dw)]
+    } else {
+        [(Axis::Horizontal, dw), (Axis::Vertical, dh)]
+    };
+    for (axis, delta) in axes {
+        if delta != 0 {
+            apply_axis_shift(&mut placed, old_rect, new_rect, axis, delta);
+        }
     }
 
     for (idx, next) in indices.into_iter().zip(placed) {
@@ -345,5 +359,77 @@ mod tests {
         ];
         resize(&mut v_gap, "eDP-1", |o| o.scale_120 = 120);
         assert_eq!(pos(&v_gap, "DP-1"), (0, 1733));
+    }
+
+    #[test]
+    fn rotation_with_taller_right_monitor_keeps_neighbors_flush() {
+        let mut outputs = vec![
+            out("eDP-1", 0, 0, 1920, 1080, 120),
+            out("DP-1", 1920, 0, 2560, 1440, 120),
+            out("HDMI-A-1", 0, 1080, 1920, 1080, 120),
+        ];
+
+        resize(&mut outputs, "eDP-1", |o| o.transform = 1);
+        assert_eq!(pos(&outputs, "DP-1"), (1080, 0));
+        assert_eq!(pos(&outputs, "HDMI-A-1"), (0, 1920));
+
+        resize(&mut outputs, "eDP-1", |o| o.transform = 0);
+        assert_eq!(pos(&outputs, "DP-1"), (1920, 0));
+        assert_eq!(pos(&outputs, "HDMI-A-1"), (0, 1080));
+    }
+
+    #[test]
+    fn l_shape_stays_flush_and_aligned_on_horizontal_shrink_and_grow() {
+        let mut outputs = vec![
+            out("A", 0, 0, 1920, 1080, 120),
+            out("B", 1920, 0, 1920, 1080, 120),
+            out("C", 1920, 1080, 1920, 1080, 120),
+            out("GAP", 5000, 0, 1920, 1080, 120),
+            out("GAP_BELOW", 1920, 2500, 1920, 1080, 120),
+        ];
+
+        resize(&mut outputs, "A", |o| o.width = 1280);
+        assert_eq!(pos(&outputs, "B"), (1280, 0));
+        assert_eq!(pos(&outputs, "C"), (1280, 1080));
+        assert_eq!(pos(&outputs, "GAP"), (5000, 0));
+        assert_eq!(pos(&outputs, "GAP_BELOW"), (1920, 2500));
+
+        resize(&mut outputs, "A", |o| o.width = 1920);
+        assert_eq!(pos(&outputs, "B"), (1920, 0));
+        assert_eq!(pos(&outputs, "C"), (1920, 1080));
+        assert_eq!(pos(&outputs, "GAP"), (5000, 0));
+        assert_eq!(pos(&outputs, "GAP_BELOW"), (1920, 2500));
+    }
+
+    #[test]
+    fn rigid_grid_avoids_overlap_when_top_left_shrinks_horizontally() {
+        let mut outputs = vec![
+            out("A", 0, 0, 1920, 1080, 120),
+            out("B", 1920, 0, 1920, 1080, 120),
+            out("C", 0, 1080, 1920, 1080, 120),
+            out("D", 1920, 1080, 1920, 1080, 120),
+            out("GAP", 5000, 1080, 1920, 1080, 120),
+        ];
+
+        resize(&mut outputs, "A", |o| o.width = 1280);
+        assert_eq!(pos(&outputs, "B"), (1280, 0));
+        assert_eq!(pos(&outputs, "C"), (0, 1080));
+        assert_eq!(pos(&outputs, "D"), (1920, 1080));
+        assert_eq!(pos(&outputs, "GAP"), (5000, 1080));
+
+        let rects: Vec<LogicalMonitorRect> = outputs
+            .iter()
+            .map(LogicalMonitorRect::from_output)
+            .collect();
+        for i in 0..rects.len() {
+            for j in (i + 1)..rects.len() {
+                assert!(
+                    !rects_overlap(&rects[i], &rects[j]),
+                    "outputs {} and {} overlap",
+                    outputs[i].name,
+                    outputs[j].name
+                );
+            }
+        }
     }
 }
