@@ -44,6 +44,7 @@ const LOCK_CLEAR_COLOR: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
 /// Target view, format, render options, and submission hooks for a locked or frozen output frame.
 pub(super) struct SpecialFrameTarget<'a> {
     pub(super) view: &'a wgpu::TextureView,
+    pub(super) texture: Option<&'a wgpu::Texture>,
     pub(super) format: wgpu::TextureFormat,
     pub(super) spec: OutputRenderTargetSpec,
     pub(super) options: StageBRenderOptions,
@@ -182,7 +183,9 @@ impl StageBSceneHost {
             match sync_single_memfd_target(record, panel_host, encoder, &mut deferred_dones) {
                 Ok(n) => {
                     dirty_encoded = n;
-                    if panel_host.panel(record.id).is_some() {
+                    if panel_host.panel(record.id).is_some_and(|panel| {
+                        panel.texture_view().is_some() && panel.last_frame_seq().is_some()
+                    }) {
                         resolved_panel_id = Some(record.id);
                     }
                 }
@@ -568,6 +571,12 @@ impl StageBSceneHost {
                     lock_rune_panel_id,
                 ),
             )?;
+        if let super::types::StageBSubmitHooks::Scanout(ref scanout) = target.hooks
+            && (scanout.acquire_slot.is_some() || scanout.release_slot.is_some())
+            && let Some(target_tex) = target.texture
+        {
+            kylver_gpu::transition_texture_to_color_target(&mut encoder, target_tex);
+        }
         self.finish_and_submit_locked_frame(
             (panel_host_ref.context(), encoder),
             &synced,

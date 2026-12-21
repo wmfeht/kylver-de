@@ -281,6 +281,20 @@ fn reapply_input_and_lock_on_activate(rt: &mut DrmRuntime) {
     reapply_drm_keyboard_leds_on_resume(rt);
 }
 
+pub(super) fn invalidate_slot_scanout_and_caches(
+    scene: &mut crate::backend::scene::StageBSceneHost,
+    slot: &mut DrmOutputSlot,
+) {
+    slot.scanout_swapchain.clear();
+    slot.gbm_swapchain.reset_buffers();
+    slot.cpu_dumb_ring.clear();
+    slot.backdrop_blur.invalidate();
+    let _ = scene
+        .compositor
+        .evict_cached_backdrops_for_output(slot.output_id.0);
+    slot.damage_tracker.invalidate_full();
+}
+
 fn reset_slot_for_resume(
     drm: &smithay::backend::drm::DrmDevice,
     scene: &mut crate::backend::scene::StageBSceneHost,
@@ -330,14 +344,7 @@ fn reset_slot_for_resume(
     slot.primary_plane_has_damage_clips = false;
     slot.active_overlay_planes.clear();
     pending_overlay_dones.append(&mut slot.pending_overlay_frame_dones);
-    slot.scanout_swapchain.clear();
-    slot.gbm_swapchain.reset_buffers();
-    slot.cpu_dumb_ring.clear();
-    slot.backdrop_blur.invalidate();
-    let _ = scene
-        .compositor
-        .evict_cached_backdrops_for_output(slot.output_id.0);
-    slot.damage_tracker.invalidate_full();
+    invalidate_slot_scanout_and_caches(scene, slot);
     slot.last_night_light_sync = None;
     slot.vblank_pending = false;
     slot.scheduler.reset_vblank_phase();
@@ -468,6 +475,9 @@ fn restore_session_outputs_on_activate(rt: &mut DrmRuntime, preserve_dpms_off: b
 /// HDR validator, cursor, and gamma/Night Light state after resume connector reconciliation.
 pub(super) fn restore_outputs_on_resume(rt: &mut DrmRuntime, preserve_dpms_off: bool) {
     restore_session_outputs_on_activate(rt, preserve_dpms_off);
+    if !preserve_dpms_off && rt.outputs.values().any(DrmOutputSlot::is_active) {
+        let _ = rt.state.flush_pending_atlas_resync();
+    }
     super::hdr::validator::refresh_drm_validator_snapshot(rt);
     sync_all_hw_cursors(rt);
     sync_drm_gamma_and_night_light(rt);

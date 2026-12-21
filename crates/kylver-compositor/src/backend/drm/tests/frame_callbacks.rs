@@ -174,3 +174,267 @@ fn drm_frame_callbacks_pace_captured_inactive_toplevel_on_owning_output() {
         (false, 1, true, 2, false, true)
     );
 }
+
+#[derive(Default)]
+struct LockFrameCbClient {
+    compositor: Option<wayland_client::protocol::wl_compositor::WlCompositor>,
+    output: Option<wayland_client::protocol::wl_output::WlOutput>,
+    lock_mgr: Option<
+        smithay::reexports::wayland_protocols::ext::session_lock::v1::client::ext_session_lock_manager_v1::ExtSessionLockManagerV1,
+    >,
+    lock: Option<
+        smithay::reexports::wayland_protocols::ext::session_lock::v1::client::ext_session_lock_v1::ExtSessionLockV1,
+    >,
+    lock_surface: Option<
+        smithay::reexports::wayland_protocols::ext::session_lock::v1::client::ext_session_lock_surface_v1::ExtSessionLockSurfaceV1,
+    >,
+    locked: bool,
+    configured_serial: Option<u32>,
+    frame_done_count: usize,
+}
+
+impl wayland_client::Dispatch<wayland_client::protocol::wl_registry::WlRegistry, ()>
+    for LockFrameCbClient
+{
+    fn event(
+        state: &mut Self,
+        reg: &wayland_client::protocol::wl_registry::WlRegistry,
+        event: wayland_client::protocol::wl_registry::Event,
+        (): &(),
+        _: &wayland_client::Connection,
+        qh: &wayland_client::QueueHandle<Self>,
+    ) {
+        let wayland_client::protocol::wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = event
+        else {
+            return;
+        };
+        match interface.as_str() {
+            "wl_compositor" => state.compositor = Some(reg.bind(name, version.min(6), qh, ())),
+            "wl_output" if state.output.is_none() => {
+                state.output = Some(reg.bind(name, version.min(4), qh, ()));
+            }
+            "ext_session_lock_manager_v1" => {
+                state.lock_mgr = Some(reg.bind(name, version.min(1), qh, ()));
+            }
+            _ => {}
+        }
+    }
+}
+
+impl
+    wayland_client::Dispatch<
+        smithay::reexports::wayland_protocols::ext::session_lock::v1::client::ext_session_lock_v1::ExtSessionLockV1,
+        (),
+    > for LockFrameCbClient
+{
+    fn event(
+        state: &mut Self,
+        _: &smithay::reexports::wayland_protocols::ext::session_lock::v1::client::ext_session_lock_v1::ExtSessionLockV1,
+        event: smithay::reexports::wayland_protocols::ext::session_lock::v1::client::ext_session_lock_v1::Event,
+        (): &(),
+        _: &wayland_client::Connection,
+        _: &wayland_client::QueueHandle<Self>,
+    ) {
+        if matches!(
+            event,
+            smithay::reexports::wayland_protocols::ext::session_lock::v1::client::ext_session_lock_v1::Event::Locked
+        ) {
+            state.locked = true;
+        }
+    }
+}
+
+impl
+    wayland_client::Dispatch<
+        smithay::reexports::wayland_protocols::ext::session_lock::v1::client::ext_session_lock_surface_v1::ExtSessionLockSurfaceV1,
+        (),
+    > for LockFrameCbClient
+{
+    fn event(
+        state: &mut Self,
+        _: &smithay::reexports::wayland_protocols::ext::session_lock::v1::client::ext_session_lock_surface_v1::ExtSessionLockSurfaceV1,
+        event: smithay::reexports::wayland_protocols::ext::session_lock::v1::client::ext_session_lock_surface_v1::Event,
+        (): &(),
+        _: &wayland_client::Connection,
+        _: &wayland_client::QueueHandle<Self>,
+    ) {
+        if let smithay::reexports::wayland_protocols::ext::session_lock::v1::client::ext_session_lock_surface_v1::Event::Configure { serial, .. } = event {
+            state.configured_serial = Some(serial);
+        }
+    }
+}
+
+impl wayland_client::Dispatch<wayland_client::protocol::wl_callback::WlCallback, ()>
+    for LockFrameCbClient
+{
+    fn event(
+        state: &mut Self,
+        _: &wayland_client::protocol::wl_callback::WlCallback,
+        event: wayland_client::protocol::wl_callback::Event,
+        (): &(),
+        _: &wayland_client::Connection,
+        _: &wayland_client::QueueHandle<Self>,
+    ) {
+        if matches!(
+            event,
+            wayland_client::protocol::wl_callback::Event::Done { .. }
+        ) {
+            state.frame_done_count += 1;
+        }
+    }
+}
+
+wayland_client::delegate_noop!(LockFrameCbClient: ignore wayland_client::protocol::wl_compositor::WlCompositor);
+wayland_client::delegate_noop!(LockFrameCbClient: ignore wayland_client::protocol::wl_output::WlOutput);
+wayland_client::delegate_noop!(LockFrameCbClient: ignore wayland_client::protocol::wl_surface::WlSurface);
+wayland_client::delegate_noop!(LockFrameCbClient: ignore smithay::reexports::wayland_protocols::ext::session_lock::v1::client::ext_session_lock_manager_v1::ExtSessionLockManagerV1);
+
+fn pump_lock_cb_client(
+    display: &mut smithay::reexports::wayland_server::Display<crate::state::KylverState>,
+    state: &mut crate::state::KylverState,
+    conn: &wayland_client::Connection,
+    queue: &mut wayland_client::EventQueue<LockFrameCbClient>,
+    client: &mut LockFrameCbClient,
+) {
+    for _ in 0..6 {
+        let _ = conn.flush();
+        display.dispatch_clients(state).expect("dispatch server");
+        display.flush_clients().expect("flush server");
+        let _ = queue.dispatch_pending(client);
+        if let Some(guard) = conn.prepare_read() {
+            let _ = guard.read();
+        }
+        let _ = queue.dispatch_pending(client);
+    }
+}
+
+#[test]
+fn drm_frame_callbacks_pace_lock_surface_and_skip_desktop_windows_when_locked() {
+    use std::os::unix::net::UnixStream;
+    use std::sync::Arc;
+
+    use kylver_core::Action;
+
+    use crate::state::ClientState;
+
+    let (mut display, mut state, out1, _out2) = create_two_output_capture_state();
+    let mut app = ConnectedTestClient::connect(&mut display, &mut state);
+    let (_file, _pool, buf) = app.create_shm_buffer(c"kylver-drm-lock-cb");
+    let (app_surf, _x, _t) = app.create_mapped_toplevel(&buf, "desktop-app");
+    app.pump(&mut display, &mut state);
+
+    let (srv_sock, cli_sock) = UnixStream::pair().expect("lock socket pair");
+    let _lock_sc = display
+        .handle()
+        .insert_client(srv_sock, Arc::new(ClientState::default()))
+        .expect("insert lock client");
+    let lock_conn = wayland_client::Connection::from_socket(cli_sock).expect("lock conn");
+    let mut lock_q = lock_conn.new_event_queue::<LockFrameCbClient>();
+    let lock_qh = lock_q.handle();
+    let mut lock_client = LockFrameCbClient::default();
+    let _reg = lock_conn.display().get_registry(&lock_qh, ());
+    pump_lock_cb_client(
+        &mut display,
+        &mut state,
+        &lock_conn,
+        &mut lock_q,
+        &mut lock_client,
+    );
+
+    let lock = lock_client
+        .lock_mgr
+        .as_ref()
+        .expect("lock manager")
+        .lock(&lock_qh, ());
+    let lock_wl = lock_client
+        .compositor
+        .as_ref()
+        .expect("compositor")
+        .create_surface(&lock_qh, ());
+    let lock_surf = lock.get_lock_surface(
+        &lock_wl,
+        lock_client.output.as_ref().expect("wl_output"),
+        &lock_qh,
+        (),
+    );
+    lock_client.lock = Some(lock);
+    lock_client.lock_surface = Some(lock_surf);
+    pump_lock_cb_client(
+        &mut display,
+        &mut state,
+        &lock_conn,
+        &mut lock_q,
+        &mut lock_client,
+    );
+
+    let serial = lock_client
+        .configured_serial
+        .expect("lock surface configure serial");
+    lock_client
+        .lock_surface
+        .as_ref()
+        .expect("lock surface")
+        .ack_configure(serial);
+    lock_wl.frame(&lock_qh, ());
+    lock_wl.commit();
+    pump_lock_cb_client(
+        &mut display,
+        &mut state,
+        &lock_conn,
+        &mut lock_q,
+        &mut lock_client,
+    );
+
+    state.dispatch(Action::LockSession);
+    let _ = state.mark_all_outputs_locked_frame_presented();
+    pump_lock_cb_client(
+        &mut display,
+        &mut state,
+        &lock_conn,
+        &mut lock_q,
+        &mut lock_client,
+    );
+    assert!(lock_client.locked);
+    assert!(state.core.is_locked());
+
+    request_frame_and_pump((&app_surf, 0), &mut app, &mut display, &mut state);
+    assert!(has_visible_pending_frame_callbacks_for_output(&state, out1));
+    send_visible_frame_callbacks_for_output(&state, out1, None);
+    app.pump(&mut display, &mut state);
+    pump_lock_cb_client(
+        &mut display,
+        &mut state,
+        &lock_conn,
+        &mut lock_q,
+        &mut lock_client,
+    );
+    assert_eq!(lock_client.frame_done_count, 1);
+    assert_eq!(app.state.frame_done_counts[0], 0);
+    assert!(!has_visible_pending_frame_callbacks_for_output(
+        &state, out1
+    ));
+
+    lock_wl.frame(&lock_qh, ());
+    lock_wl.commit();
+    pump_lock_cb_client(
+        &mut display,
+        &mut state,
+        &lock_conn,
+        &mut lock_q,
+        &mut lock_client,
+    );
+    assert!(has_visible_pending_frame_callbacks_for_output(&state, out1));
+    send_visible_frame_callbacks_for_output(&state, out1, None);
+    pump_lock_cb_client(
+        &mut display,
+        &mut state,
+        &lock_conn,
+        &mut lock_q,
+        &mut lock_client,
+    );
+    assert_eq!(lock_client.frame_done_count, 2);
+}

@@ -315,6 +315,25 @@ fn visit_ime_popup_surfaces(
     false
 }
 
+fn visit_locked_surfaces_for_output(
+    state: &KylverState,
+    output_id: OutputId,
+    visitor: &mut impl FnMut(&WlSurface) -> bool,
+) -> bool {
+    if let Some(entry) = state.session_lock.surface_for_output(output_id)
+        && visitor(entry.lock_surface.wl_surface())
+    {
+        return true;
+    }
+    if pointer_belongs_to_output(state, output_id)
+        && let Some(cursor_surface) = state.lock_owned_cursor_surface()
+        && visitor(cursor_surface)
+    {
+        return true;
+    }
+    false
+}
+
 /// Visits every visible or actively captured Wayland surface associated with `output_id`,
 /// short-circuiting as soon as `visitor` returns `true`.
 fn visit_visible_surfaces_for_output(
@@ -322,6 +341,9 @@ fn visit_visible_surfaces_for_output(
     output_id: OutputId,
     mut visitor: impl FnMut(&WlSurface) -> bool,
 ) -> bool {
+    if state.core.is_locked() {
+        return visit_locked_surfaces_for_output(state, output_id, &mut visitor);
+    }
     visit_output_window_surfaces(state, output_id, &mut visitor)
         || visit_output_auxiliary_surfaces(state, output_id, &mut visitor)
 }

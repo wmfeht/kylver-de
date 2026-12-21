@@ -57,13 +57,17 @@ fn ack_headless_commits<T>(
     pending: &mut Option<T>,
     last_frame_seq: &mut Option<u32>,
     mut emit_done: impl FnMut(&T) -> u32,
-) {
+) -> bool {
+    let mut acked_any = false;
     for old in superseded.drain(..) {
         let _ = emit_done(&old);
+        acked_any = true;
     }
     if let Some(meta) = pending.take() {
         *last_frame_seq = Some(emit_done(&meta));
+        acked_any = true;
     }
+    acked_any
 }
 
 fn ack_frame_if_alive(
@@ -242,10 +246,11 @@ impl KylverState {
     /// `kylver_shell_panel_v1` and `kylver_rune_surface_v1` when no GPU `MemfdPanelHost` is
     /// available (headless or fallback mode).
     pub fn ack_headless_shell_frames(&mut self) {
+        let mut shell_acked = false;
         for panel in self.shell.panels_mut() {
             let alive = panel.resource.is_alive();
             let resource = &panel.resource;
-            ack_headless_commits(
+            shell_acked |= ack_headless_commits(
                 &mut panel.superseded_atlas_commits,
                 &mut panel.pending_commit,
                 &mut panel.last_frame_seq,
@@ -256,11 +261,15 @@ impl KylverState {
                 },
             );
         }
+        if shell_acked {
+            self.shell.mark_atlas_resync_needed();
+        }
         let _ = self.rune_surfaces.prune_dead_surfaces();
+        let mut rune_acked = false;
         for record in self.rune_surfaces.surfaces_mut() {
             let alive = record.resource.is_alive();
             let resource = &record.resource;
-            ack_headless_commits(
+            rune_acked |= ack_headless_commits(
                 &mut record.superseded_atlas_commits,
                 &mut record.pending_commit,
                 &mut record.last_frame_seq,
@@ -271,7 +280,20 @@ impl KylverState {
                 },
             );
         }
+        if rune_acked {
+            self.rune_surfaces.mark_atlas_resync_needed();
+        }
         let _ = self.poll_session_lock();
+    }
+
+    pub fn flush_pending_atlas_resync(&mut self) -> bool {
+        let shell_resync = self.shell.flush_pending_atlas_resync();
+        let rune_resync = self.rune_surfaces.flush_pending_atlas_resync();
+        let any = shell_resync || rune_resync;
+        if any {
+            self.needs_redraw = true;
+        }
+        any
     }
 
     /// Resolves the [`ManagedOutput`] hosting `panel` (its permanent or transient pinned output

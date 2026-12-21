@@ -102,8 +102,21 @@ impl ShellProtocolState {
         }
     }
 
+    pub fn mark_atlas_resync_needed(&mut self) {
+        self.atlas_resync_needed = true;
+    }
+
+    pub fn flush_pending_atlas_resync(&mut self) -> bool {
+        if !self.atlas_resync_needed {
+            return false;
+        }
+        self.send_gpu_reset();
+        true
+    }
+
     /// Sends `gpu_reset()` to all live shell managers after host GPU recovery.
     pub fn send_gpu_reset(&mut self) {
+        self.atlas_resync_needed = false;
         self.managers.retain(|(_, mgr)| mgr.is_alive());
         for (_, manager) in &self.managers {
             manager.gpu_reset();

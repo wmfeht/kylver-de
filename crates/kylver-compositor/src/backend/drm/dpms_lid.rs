@@ -601,7 +601,7 @@ pub(super) fn wake_drm_slots(
             continue;
         }
         let active_lut = rt.state.gamma_control.active_lut(output_id).cloned();
-        wake_single_slot(&rt.drm, slot, active_lut.as_ref());
+        wake_single_slot(&rt.drm, &mut rt.scene, slot, active_lut.as_ref());
         rt.dpms
             .mark_output_state(&slot.name, OutputPowerState::On, now);
         woken_ids.push(output_id);
@@ -644,6 +644,7 @@ fn slot_matches_wake_filter(
 
 fn wake_single_slot(
     drm: &smithay::backend::drm::DrmDevice,
+    scene: &mut crate::backend::scene::StageBSceneHost,
     slot: &mut DrmOutputSlot,
     active_lut: Option<&crate::gamma_control::GammaLut>,
 ) {
@@ -685,7 +686,7 @@ fn wake_single_slot(
     slot.last_direct_scanout_format = None;
     slot.rejected_async_flip_formats.clear();
     slot.primary_plane_has_damage_clips = false;
-    slot.damage_tracker.invalidate_full();
+    super::session_events::invalidate_slot_scanout_and_caches(scene, slot);
     slot.hw_cursor.reinitialize();
     slot.ctm.reset(drm, slot.crtc);
     slot.content_type.reset(drm, slot.connector);
@@ -714,6 +715,9 @@ fn finalize_woken_slots(
         rt.dpms.record_wake(now, rt.state.core.is_locked());
     } else {
         rt.dpms.clear_wake_key_swallow();
+    }
+    if rt.state.flush_pending_atlas_resync() {
+        rt.mark_all_enabled_outputs_dirty();
     }
     sync_all_hw_cursors(rt);
     sync_drm_gamma_and_night_light(rt);

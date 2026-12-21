@@ -96,6 +96,9 @@ impl NestedBackend {
     }
 
     fn prepare_scene(&mut self) -> bool {
+        if self.power.is_on() && self.state.flush_pending_atlas_resync() {
+            self.needs_redraw = true;
+        }
         let animating = self.state.tick_animations();
         if self.state.take_needs_redraw() {
             self.needs_redraw = true;

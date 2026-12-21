@@ -429,3 +429,360 @@ fn stage_b_rune_surface_renders_at_its_declared_scale_and_draws_at_logical_size(
         );
     }
 }
+
+#[derive(Default)]
+struct LockRuneClient {
+    compositor: Option<WlCompositor>,
+    output: Option<wayland_client::protocol::wl_output::WlOutput>,
+    lock_mgr: Option<
+        smithay::reexports::wayland_protocols::ext::session_lock::v1::client::ext_session_lock_manager_v1::ExtSessionLockManagerV1,
+    >,
+    rune_mgr: Option<KylverRuneSurfaceManagerV1>,
+    configured: Option<(u32, u32, u32)>,
+    locked: bool,
+    frame_dones: Vec<(u32, u32)>,
+    gpu_resets: usize,
+}
+
+delegate_dispatch!(LockRuneClient: [WlRegistry: ()] => TestDispatch);
+delegate_dispatch!(
+    LockRuneClient: [
+        smithay::reexports::wayland_protocols::ext::session_lock::v1::client::ext_session_lock_v1::ExtSessionLockV1: ()
+    ] => TestDispatch
+);
+delegate_dispatch!(
+    LockRuneClient: [
+        smithay::reexports::wayland_protocols::ext::session_lock::v1::client::ext_session_lock_surface_v1::ExtSessionLockSurfaceV1: ()
+    ] => TestDispatch
+);
+delegate_dispatch!(LockRuneClient: [KylverRuneSurfaceManagerV1: ()] => TestDispatch);
+delegate_dispatch!(LockRuneClient: [KylverRuneSurfaceV1: ()] => TestDispatch);
+delegate_noop!(LockRuneClient: ignore WlCompositor);
+delegate_noop!(LockRuneClient: ignore wayland_client::protocol::wl_output::WlOutput);
+delegate_noop!(LockRuneClient: ignore WlSurface);
+delegate_noop!(
+    LockRuneClient: ignore smithay::reexports::wayland_protocols::ext::session_lock::v1::client::ext_session_lock_manager_v1::ExtSessionLockManagerV1
+);
+
+impl HandleEvent<WlRegistry> for LockRuneClient {
+    fn handle(
+        &mut self,
+        event: wl_registry::Event,
+        (): &(),
+        (registry, qh): (&WlRegistry, &QueueHandle<Self>),
+    ) {
+        let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = event
+        else {
+            return;
+        };
+        match interface.as_str() {
+            "wl_compositor" => {
+                self.compositor = Some(registry.bind(name, version.min(6), qh, ()));
+            }
+            "wl_output" if self.output.is_none() => {
+                self.output = Some(registry.bind(name, version.min(4), qh, ()));
+            }
+            "ext_session_lock_manager_v1" => {
+                self.lock_mgr = Some(registry.bind(name, version.min(1), qh, ()));
+            }
+            "kylver_rune_surface_manager_v1" => {
+                self.rune_mgr = Some(registry.bind(name, version.min(2), qh, ()));
+            }
+            _ => {}
+        }
+    }
+}
+
+impl
+    HandleEvent<
+        smithay::reexports::wayland_protocols::ext::session_lock::v1::client::ext_session_lock_v1::ExtSessionLockV1,
+    > for LockRuneClient
+{
+    fn handle(
+        &mut self,
+        event: smithay::reexports::wayland_protocols::ext::session_lock::v1::client::ext_session_lock_v1::Event,
+        (): &(),
+        _: (
+            &smithay::reexports::wayland_protocols::ext::session_lock::v1::client::ext_session_lock_v1::ExtSessionLockV1,
+            &QueueHandle<Self>,
+        ),
+    ) {
+        if matches!(
+            event,
+            smithay::reexports::wayland_protocols::ext::session_lock::v1::client::ext_session_lock_v1::Event::Locked
+        ) {
+            self.locked = true;
+        }
+    }
+}
+
+impl
+    HandleEvent<
+        smithay::reexports::wayland_protocols::ext::session_lock::v1::client::ext_session_lock_surface_v1::ExtSessionLockSurfaceV1,
+    > for LockRuneClient
+{
+    fn handle(
+        &mut self,
+        event: smithay::reexports::wayland_protocols::ext::session_lock::v1::client::ext_session_lock_surface_v1::Event,
+        (): &(),
+        _: (
+            &smithay::reexports::wayland_protocols::ext::session_lock::v1::client::ext_session_lock_surface_v1::ExtSessionLockSurfaceV1,
+            &QueueHandle<Self>,
+        ),
+    ) {
+        if let smithay::reexports::wayland_protocols::ext::session_lock::v1::client::ext_session_lock_surface_v1::Event::Configure {
+            serial,
+            width,
+            height,
+        } = event
+        {
+            self.configured = Some((serial, width, height));
+        }
+    }
+}
+
+impl HandleEvent<KylverRuneSurfaceManagerV1> for LockRuneClient {
+    fn handle(
+        &mut self,
+        event: kylver_rune_surface_manager_v1::Event,
+        (): &(),
+        _: (&KylverRuneSurfaceManagerV1, &QueueHandle<Self>),
+    ) {
+        if matches!(event, kylver_rune_surface_manager_v1::Event::GpuReset) {
+            self.gpu_resets += 1;
+        }
+    }
+}
+
+impl HandleEvent<KylverRuneSurfaceV1> for LockRuneClient {
+    fn handle(
+        &mut self,
+        event: kylver_rune_surface_v1::Event,
+        (): &(),
+        _: (&KylverRuneSurfaceV1, &QueueHandle<Self>),
+    ) {
+        if let kylver_rune_surface_v1::Event::FrameDone {
+            slot_idx,
+            frame_seq,
+        } = event
+        {
+            self.frame_dones.push((slot_idx, frame_seq));
+        }
+    }
+}
+
+fn write_lock_rune_image_frame(
+    writer: &ShmRingWriter,
+    rune_surface: &KylverRuneSurfaceV1,
+    surface: &WlSurface,
+    frame: (usize, u32, bool, [u8; 4]),
+) {
+    use kylver_protocol::shm_ring::ImagePageUpdate;
+    use rune::render::KIND_IMAGE;
+
+    let (slot, seq, full_resync, rgba) = frame;
+    let mut pixels = vec![0_u8; 16 * 16 * 4];
+    for px in pixels.as_chunks_mut::<4>().0 {
+        px.copy_from_slice(&rgba);
+    }
+    let updates = [ImagePageUpdate {
+        page_idx: 0,
+        active: true,
+        width: 16,
+        height: 16,
+        dirty_y_start: 0,
+        dirty_y_end: 16,
+        rgba: &pixels,
+    }];
+    writer
+        .write_slot_image_delta(slot, full_resync, 1, &updates)
+        .expect("write image delta");
+    let inst = Instance {
+        rect: [0.0, 0.0, 160.0, 90.0],
+        radii: [0.0; 4],
+        fill: [1.0, 1.0, 1.0, 1.0],
+        border: [0.0; 4],
+        params: [0.0, KIND_IMAGE, 0.0, 1.0],
+        uv: [0.0, 0.0, 16.0, 16.0],
+        clip: NO_CLIP,
+        fade: [0; 4],
+    };
+    assert_eq!(
+        writer
+            .write_slot_instances(slot, bytemuck::bytes_of(&inst))
+            .expect("write instances"),
+        1
+    );
+    rune_surface.commit_frame(slot as u32, seq, 1, 0, 0, 2048, 128, 160, 90, 0, 255, 0);
+    surface.commit();
+}
+
+#[test]
+fn lock_rune_surface_dpms_off_commit_resyncs_background_and_skips_unrendered_panel() {
+    let _gpu = scene_gpu_guard();
+    let ctx = VulkanHostContext::new()
+        .or_else(|_| VulkanHostContext::new_headless_fallback())
+        .expect("init VulkanHostContext");
+    let mut panel_host = MemfdPanelHost::new_internal_texture(ctx);
+    let mut scene = StageBSceneHost::new(panel_host.context()).expect("init StageBSceneHost");
+
+    let mut display: Display<KylverState> = Display::new().expect("create display");
+    let layouts_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../layouts");
+    let mut state = KylverState::new_with_theme_store(
+        display.handle(),
+        "kylver-lock-dpms-resync-test".to_owned(),
+        Size::new(160, 90),
+        true,
+        Some(&layouts_dir),
+        None,
+        Some("kylver.master"),
+        ThemeStore::load_from_paths(None, None),
+    )
+    .expect("init KylverState");
+
+    let (srv_sock, cli_sock) = UnixStream::pair().expect("socket pair");
+    let _sc = display
+        .handle()
+        .insert_client(srv_sock, Arc::new(ClientState::default()))
+        .expect("insert client");
+    let conn = Connection::from_socket(cli_sock).expect("connect");
+    let mut queue = conn.new_event_queue::<LockRuneClient>();
+    let qh = queue.handle();
+    let mut client = LockRuneClient::default();
+    let _reg = conn.display().get_registry(&qh, ());
+    pump_wayland_client(
+        (&mut display, &mut state),
+        (&conn, &mut queue, &mut client),
+        6,
+    );
+
+    let lock = client.lock_mgr.as_ref().expect("lock mgr").lock(&qh, ());
+    let surface = client
+        .compositor
+        .as_ref()
+        .expect("compositor")
+        .create_surface(&qh, ());
+    let lock_surface = lock.get_lock_surface(
+        &surface,
+        client.output.as_ref().expect("wl_output"),
+        &qh,
+        (),
+    );
+    let rune_surface =
+        client
+            .rune_mgr
+            .as_ref()
+            .expect("rune mgr")
+            .attach_surface(&surface, &qh, ());
+    pump_wayland_client(
+        (&mut display, &mut state),
+        (&conn, &mut queue, &mut client),
+        6,
+    );
+
+    let (serial, w, h) = client.configured.expect("lock configure");
+    assert_eq!((w, h), (160, 90));
+    lock_surface.ack_configure(serial);
+
+    let layout = RingLayout::with_image_region(16, 2048, 128, 256 * 1024).expect("v2 layout");
+    let writer = ShmRingWriter::create("lock-dpms-resync", layout).expect("ring writer");
+    rune_surface.attach_ring(writer.as_fd(), writer.byte_size_u32());
+
+    write_lock_rune_image_frame(
+        &writer,
+        &rune_surface,
+        &surface,
+        (0, 1, true, [230, 30, 200, 255]),
+    );
+    pump_wayland_client(
+        (&mut display, &mut state),
+        (&conn, &mut queue, &mut client),
+        6,
+    );
+    state.ack_headless_shell_frames();
+    let _ = state.mark_all_outputs_locked_frame_presented();
+    pump_wayland_client(
+        (&mut display, &mut state),
+        (&conn, &mut queue, &mut client),
+        6,
+    );
+    assert!(client.locked);
+    assert_eq!(client.frame_dones, vec![(0, 1)]);
+
+    let panel_id = state
+        .rune_surfaces
+        .surfaces()
+        .next()
+        .expect("lock rune record")
+        .id;
+    assert!(state.flush_pending_atlas_resync());
+
+    let lock_opts = StageBRenderOptions {
+        include_cursor: false,
+        ..StageBRenderOptions::display()
+    };
+    let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC;
+    let (target_tex, target_view) = create_offscreen_target(panel_host.context(), 160, 90, usage);
+    scene
+        .render_frame_into_view(
+            &mut state,
+            &mut panel_host,
+            &target_view,
+            Some(&target_tex),
+            wgpu::TextureFormat::Rgba8Unorm,
+            (160, 90),
+            lock_opts,
+        )
+        .expect("render locked frame before resync");
+    let before =
+        readback_texture_rgba(panel_host.context(), &target_tex, 160, 90).expect("readback");
+    assert_eq!(pixel_at(&before, 160, 80, 45), [0, 0, 0, 255]);
+    assert_eq!(
+        panel_host
+            .panel(panel_id)
+            .expect("registered")
+            .last_frame_seq(),
+        None
+    );
+
+    pump_wayland_client(
+        (&mut display, &mut state),
+        (&conn, &mut queue, &mut client),
+        6,
+    );
+    assert_eq!(client.gpu_resets, 1);
+
+    write_lock_rune_image_frame(
+        &writer,
+        &rune_surface,
+        &surface,
+        (1, 2, true, [230, 30, 200, 255]),
+    );
+    pump_wayland_client(
+        (&mut display, &mut state),
+        (&conn, &mut queue, &mut client),
+        6,
+    );
+    scene
+        .render_frame_into_view(
+            &mut state,
+            &mut panel_host,
+            &target_view,
+            Some(&target_tex),
+            wgpu::TextureFormat::Rgba8Unorm,
+            (160, 90),
+            lock_opts,
+        )
+        .expect("render locked frame after resync");
+    let after =
+        readback_texture_rgba(panel_host.context(), &target_tex, 160, 90).expect("readback");
+    let center = pixel_at(&after, 160, 80, 45);
+    assert!(
+        center[0] >= 200 && center[1] <= 60 && center[2] >= 170 && center[3] == 255,
+        "lock screen wallpaper must render vivid magenta after DPMS wake resync, got {center:?}"
+    );
+}
