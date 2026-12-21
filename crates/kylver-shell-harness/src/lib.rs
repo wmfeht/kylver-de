@@ -911,6 +911,7 @@ pub fn render_runtime<S: 'static>(
 
 #[cfg(test)]
 mod tests {
+    mod accessibility;
     mod bar_layout;
     mod portal_picker;
     mod tray;

@@ -2,6 +2,7 @@
 
 use super::*;
 
+mod accessibility;
 mod action_layout;
 
 fn mute_button(width: f32, height: f32) -> ViewNode {
@@ -608,10 +609,8 @@ fn slider_places_mixed_ticks_in_the_numeric_range_and_keeps_labels_in_bounds() {
     }
 }
 
-fn check_slider_drag() {
-    // 2. Slider dragging left -> right increases values and emits `on_commit` on release.
-    let slider_sink = Arc::new(RecordingSink::default());
-    let slider_state = TestRuntimeState {
+fn volume_slider() -> TestRuntimeState {
+    TestRuntimeState {
         tree: Some(ViewNode::Slider {
             props: NodeProps {
                 style: NodeStyle {
@@ -635,9 +634,13 @@ fn check_slider_drag() {
             on_change: Some(ActionRef::new("change")),
             on_commit: Some(ActionRef::new("commit")),
         }),
-        sink: Arc::clone(&slider_sink),
-        actions: Vec::new(),
-    };
+        ..Default::default()
+    }
+}
+
+fn check_slider_drag() {
+    let slider_state = volume_slider();
+    let slider_sink = Arc::clone(&slider_state.sink);
     let mut slider_rt = layout_slider(slider_state, 60.0);
 
     let items: Vec<Value> =

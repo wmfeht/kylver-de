@@ -36,7 +36,7 @@ pub(super) fn slider<S: LuauHostTarget>(render: NodeRenderCtx<'_>, node: &ViewNo
     let label = label.as_deref().filter(|s| !s.trim().is_empty());
     let name = slider_name(label, &props.events);
     let unit = unit.as_deref();
-    let disabled = *disabled;
+    let disabled = *disabled || (on_change.is_none() && on_commit.is_none());
 
     let look = ctx.look;
     let key = render.key();
@@ -88,7 +88,13 @@ pub(super) fn slider<S: LuauHostTarget>(render: NodeRenderCtx<'_>, node: &ViewNo
 
 fn slider_name<'a>(label: Option<&'a str>, events: &'a ActionBinding) -> Cow<'a, str> {
     let tooltip = events.tooltip.as_deref().filter(|s| !s.trim().is_empty());
-    if let Some(name) = label.or(tooltip) {
+    if let Some(name) = events
+        .a11y_label
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .or(label)
+        .or(tooltip)
+    {
         return Cow::Borrowed(name);
     }
     let key = events.key.as_deref().unwrap_or_default();

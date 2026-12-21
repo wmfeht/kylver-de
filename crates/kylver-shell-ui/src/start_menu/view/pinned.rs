@@ -25,12 +25,15 @@ pub(super) fn pinned_column(state: &StartMenuState, look: &KylverLook, mode: Ren
     let col_header = pinned_header(state, look);
     let body_area = if state.pinned_tiles.is_empty() {
         empty_pins(look)
-    } else if mode == RenderMode::Component {
-        content_viewport(PINNED_VIEWPORT_KEY, pinned_grid(state, look, mode))
-    } else if state.config.pinned_layout == PinnedLayout::List {
-        pinned_viewport(state, look, "listbox", pinned_list(state, look))
     } else {
-        pinned_viewport(state, look, "grid", pinned_grid(state, look, mode))
+        let (role, content) = match state.config.pinned_layout {
+            PinnedLayout::List => ("listbox", pinned_list(state, look, mode)),
+            PinnedLayout::Tiles => ("grid", pinned_grid(state, look, mode)),
+        };
+        match mode {
+            RenderMode::Component => content_viewport(PINNED_VIEWPORT_KEY, content).role(role),
+            RenderMode::Interactive => pinned_viewport(state, look, role, content),
+        }
     };
     col()
         .key("startmenu-pinned-col")
@@ -104,7 +107,7 @@ fn empty_pins(look: &KylverLook) -> El {
         )
 }
 
-fn pinned_list(state: &StartMenuState, look: &KylverLook) -> El {
+fn pinned_list(state: &StartMenuState, look: &KylverLook, mode: RenderMode) -> El {
     let mut list_col = col()
         .key("startmenu-pinned-list")
         .w_full()
@@ -114,7 +117,7 @@ fn pinned_list(state: &StartMenuState, look: &KylverLook) -> El {
 
     for (idx, tile) in state.pinned_tiles.iter().enumerate() {
         let selected = state.home_focus == HomeFocus::Pinned && idx == state.pinned_selected;
-        list_col = list_col.child(pinned_list_row(tile, idx, selected, look));
+        list_col = list_col.child(pinned_list_row(tile, idx, selected, look, mode));
     }
     list_col
 }
@@ -188,7 +191,13 @@ fn tile_content(tile: &PinnedTile, is_container: bool) -> (AppIconSpec, String) 
     (icon_spec, tooltip)
 }
 
-fn pinned_list_row(tile: &PinnedTile, idx: usize, selected: bool, look: &KylverLook) -> El {
+fn pinned_list_row(
+    tile: &PinnedTile,
+    idx: usize,
+    selected: bool,
+    look: &KylverLook,
+    mode: RenderMode,
+) -> El {
     let kit = &look.kit;
     let is_container = matches!(tile.kind, MenuKind::Menu | MenuKind::Link);
 
@@ -213,6 +222,9 @@ fn pinned_list_row(tile: &PinnedTile, idx: usize, selected: bool, look: &KylverL
     row_el = with_shortcut(row_el, tile, selected, look);
     row_el = apply_row_selection(row_el, selected, look);
 
+    if mode == RenderMode::Component {
+        return row_el;
+    }
     let row_el = row_el.cursor(Cursor::Pointer).press_fill(kit.c.pressed);
     bind_pin(row_el, tile, idx, is_container)
 }

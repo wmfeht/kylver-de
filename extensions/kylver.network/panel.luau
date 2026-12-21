@@ -374,6 +374,7 @@ local function build_ap_row(
 
 	return ui.row({
 		key = "ap:" .. ap.ssid,
+		a11y_label = "Select Wi-Fi network " .. ap.ssid,
 		width = row_w,
 		clip = true,
 		align = "center",
@@ -648,6 +649,7 @@ function Panel.render(state: NetworkState, panel_ctx: PanelCtx): ViewNode
 	local root_children: { ViewNode } = {
 		ui.row({
 			key = "network_hero",
+			a11y_label = "Cycle network details",
 			width = inner_width,
 			align = "center",
 			gap = 8,
