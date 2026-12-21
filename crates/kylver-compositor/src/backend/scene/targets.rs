@@ -373,6 +373,9 @@ pub(super) fn submit_stage_b_commands(
                 scanout.acquire_slot,
                 active_dmabuf_textures,
             );
+            let release_was_defined = scanout
+                .release_slot
+                .map(kylver_gpu::ScanoutSlot::has_defined_contents);
             let post_barrier_cmd = encode_composited_release_barriers(
                 ctx,
                 scanout.release_slot,
@@ -382,7 +385,14 @@ pub(super) fn submit_stage_b_commands(
             let submitted_count = submit_cmds.iter().filter(|cmd| cmd.is_some()).count();
 
             if let Some(sync) = scanout.explicit_sync.take() {
-                submit_with_explicit_sync(ctx, submit_cmds, sync)?;
+                if let Err(err) = submit_with_explicit_sync(ctx, submit_cmds, sync) {
+                    if let (Some(slot), Some(was_defined)) =
+                        (scanout.release_slot, release_was_defined)
+                    {
+                        slot.rollback_contents_defined(was_defined);
+                    }
+                    return Err(err);
+                }
             } else {
                 let _submission = ctx.queue().submit(submit_cmds.into_iter().flatten());
             }

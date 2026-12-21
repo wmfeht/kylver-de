@@ -118,6 +118,12 @@ impl ScanoutSlot {
         self.contents_defined.store(true, Ordering::Release);
     }
 
+    pub fn rollback_contents_defined(&self, was_defined: bool) {
+        if !was_defined {
+            self.contents_defined.store(false, Ordering::Release);
+        }
+    }
+
     /// Returns `true` when this slot's backing format (`XR30`/`AR30`) swaps red and blue channels
     /// relative to `wgpu::TextureFormat::Rgb10a2Unorm` and requires `swap_rb = true` during HDR
     /// output encoding.

@@ -37,9 +37,9 @@ use super::{
     cursor_sync::sync_all_hw_cursors,
     dpms_lid::{has_enabled_external_display, power_off_drm_slots, sync_core_dpms_mode},
     formats::{
-        collect_primary_plane_formats, extract_overlay_planes, negotiate_scanout_format,
-        negotiate_scanout_format_for_hdr, query_plane_supported_transforms,
-        query_primary_plane_in_fence_support,
+        collect_primary_plane_formats, extract_overlay_planes, log_selected_scanout_config,
+        negotiate_scanout_format, negotiate_scanout_format_for_hdr,
+        query_plane_supported_transforms, query_primary_plane_in_fence_support,
     },
     frame_callbacks::flush_overlay_frame_dones,
     gamma::{DrmGammaController, sync_drm_gamma_and_night_light},
@@ -344,6 +344,7 @@ fn probe_slot_controllers(
         )
     });
     let hdr_enabled = want_hdr && is_hdr_scanout_fourcc(scanout_config.fourcc);
+    log_selected_scanout_config(&spec.disc.name, hdr_enabled, &scanout_config);
     if !hdr_enabled
         && devices.drm.is_atomic()
         && hdr.has_non_default_kernel_state(devices.drm, spec.disc.connector)

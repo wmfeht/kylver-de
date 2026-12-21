@@ -9,8 +9,9 @@ use super::{
     MAX_DMABUF_PLANES, ScanoutDmabufDesc, ScanoutModifierCaps, ScanoutSlot, VulkanHostContext,
     VulkanInteropHandles, validate_scanout_modifier_props,
 };
+use crate::device::{decode_amd_modifier, describe_drm_modifier};
 use ash::vk;
-use tracing::{debug, warn};
+use tracing::{info, warn};
 
 const SWAP_RB_VIEW_FORMATS: [vk::Format; 2] = [
     vk::Format::A2R10G10B10_UNORM_PACK32,
@@ -312,12 +313,24 @@ pub(super) fn import_scanout_slot(
     let texture = importer.wrap_texture(&mut image_guard, &mut memory_guard, &descriptors)?;
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
 
-    debug!(target: "kylver_gpu::scanout_target",
+    let amd_info = decode_amd_modifier(desc.modifier);
+    if amd_info.is_some_and(|i| i.is_pipe_aligned_non_displayable()) {
+        warn!(target: "kylver_gpu::scanout_target",
+            slot_key,
+            modifier_desc = %describe_drm_modifier(desc.modifier),
+            "scanout slot uses pipe-aligned AMD DCC modifier without retile bit"
+        );
+    }
+    info!(target: "kylver_gpu::scanout_target",
         slot_key,
         width = desc.width,
         height = desc.height,
         fourcc = ?format_info.fourcc_bytes(),
         modifier = format_args!("{:#x}", desc.modifier),
+        modifier_desc = %describe_drm_modifier(desc.modifier),
+        amd_dcc = amd_info.is_some_and(|i| i.dcc),
+        amd_dcc_retile = amd_info.is_some_and(|i| i.dcc_retile),
+        amd_dcc_pipe_align = amd_info.is_some_and(|i| i.dcc_pipe_align),
         planes = desc.planes.len(),
         disjoint = plan.is_disjoint,
         use_drm_modifier = plan.use_drm_modifier,

@@ -17,6 +17,10 @@ mod extensions;
 mod init;
 mod modifiers;
 
+pub use modifiers::{
+    AmdModifierInfo, DRM_FORMAT_MOD_VENDOR_AMD, decode_amd_modifier, describe_drm_modifier,
+};
+
 use std::ffi::CStr;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};

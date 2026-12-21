@@ -196,11 +196,29 @@ fn compute_partial_damage_plan(
     let plan = damage_hook
         .tracker
         .plan_frame(damage_hook.slot_key, snapshot);
-    let render_rects = (!use_intermediate && !any_dirty_backdrop)
-        .then(|| plan.render_damage_rects.clone())
-        .flatten();
+    // Never run a partial LoadOp::Load pass after an UNDEFINED->COLOR_ATTACHMENT_OPTIMAL acquire.
+    let slot_contents_defined = scanout
+        .acquire_slot
+        .is_none_or(kylver_gpu::ScanoutSlot::has_defined_contents);
+    let render_rects = select_partial_render_rects(
+        plan.render_damage_rects.as_deref(),
+        use_intermediate,
+        any_dirty_backdrop,
+        slot_contents_defined,
+    );
     *damage_hook.plan_out = Some(plan);
     render_rects
+}
+
+pub(super) fn select_partial_render_rects(
+    render_damage_rects: Option<&[PhysicalRect]>,
+    use_intermediate: bool,
+    any_dirty_backdrop: bool,
+    slot_contents_defined: bool,
+) -> Option<Vec<PhysicalRect>> {
+    (!use_intermediate && !any_dirty_backdrop && slot_contents_defined)
+        .then(|| render_damage_rects.map(<[PhysicalRect]>::to_vec))
+        .flatten()
 }
 
 fn build_overview_emit_ctx<'a>(
@@ -855,6 +873,15 @@ impl StageBSceneHost {
                 (&mut encoder, &mut req),
                 prepared,
             )?;
+
+        if let StageBSubmitHooks::Scanout(ref scanout) = req.hooks
+            && (scanout.acquire_slot.is_some() || scanout.release_slot.is_some())
+            && let Some(target_tex) = req.target.texture
+        {
+            // Keep wgpu's tracker and VkImageLayout at COLOR_ATTACHMENT_OPTIMAL before any raw
+            // foreign-queue release barrier (no-op when already in COLOR_TARGET).
+            kylver_gpu::transition_texture_to_color_target(&mut encoder, target_tex);
+        }
 
         self.finish_stage2_and_submit(
             (panel_host_ref.context(), encoder),

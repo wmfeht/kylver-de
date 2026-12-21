@@ -23,9 +23,10 @@ use std::sync::atomic::AtomicBool;
 
 pub use barriers::{
     ScanoutContents, encode_composited_acquire_barriers, encode_composited_release_barriers,
-    encode_scanout_acquire, encode_scanout_release, record_composited_acquire_barriers,
-    record_composited_release_barriers, record_scanout_acquire, record_scanout_release,
-    scanout_acquire_barrier, scanout_release_barrier,
+    encode_scanout_acquire, encode_scanout_release, encode_scanout_restore_color_target,
+    record_composited_acquire_barriers, record_composited_release_barriers, record_scanout_acquire,
+    record_scanout_release, scanout_acquire_barrier, scanout_release_barrier,
+    transition_texture_to_color_target,
 };
 pub use swapchain::ScanoutSwapchain;
 pub use validation::validate_scanout_modifier_props;
