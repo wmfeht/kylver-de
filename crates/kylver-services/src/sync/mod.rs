@@ -40,7 +40,7 @@ use kylver_tokens::{
     DEFAULT_PRESET_NAME, InputConfig, SemanticTokens, ThemeSnapshot, ThemeTone, XdgEnv,
 };
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
 pub use config::{
@@ -157,6 +157,7 @@ impl SyncRuntimeInputs {
 #[derive(Debug, Default)]
 struct SyncInnerState {
     config: SyncConfig,
+    config_error: Option<(PathBuf, String)>,
     ledger: SyncLedger,
     plugins: BTreeMap<String, SyncPlugin>,
     load_errors: Vec<(PathBuf, String)>,
@@ -231,20 +232,7 @@ impl SyncService {
         detector: Arc<dyn DetectEnv>,
         reloader: Arc<dyn ReloadRunner>,
     ) -> Self {
-        let config = config_path
-            .as_deref()
-            .map(|path| match SyncConfig::load_from_path(path) {
-                Ok(cfg) => cfg,
-                Err(err) => {
-                    tracing::warn!(
-                        path = %path.display(),
-                        error = %err,
-                        "failed to load sync.toml; using defaults"
-                    );
-                    SyncConfig::default()
-                }
-            })
-            .unwrap_or_default();
+        let (config, config_error) = load_initial_config(config_path.as_deref());
 
         let ledger = ledger_path
             .as_deref()
@@ -276,6 +264,7 @@ impl SyncService {
                 config_lock: Mutex::new(()),
                 state: RwLock::new(SyncInnerState {
                     config,
+                    config_error,
                     ledger,
                     plugins,
                     load_errors,
@@ -321,6 +310,24 @@ impl SyncService {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .config
             .clone()
+    }
+
+    #[must_use]
+    pub fn config_error(&self) -> Option<(PathBuf, String)> {
+        self.inner
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .config_error
+            .clone()
+    }
+
+    fn record_config_error(&self, path: &Path, err: &ServiceError) {
+        self.inner
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .config_error = Some((path.to_path_buf(), err.to_string()));
     }
 
     /// Returns the configured `sync.toml` path and watched sync plugin directories.
@@ -424,14 +431,22 @@ impl SyncService {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(path) = self.inner.config_path.as_deref() {
-                let loaded = SyncConfig::load_from_path(path)?;
-                let mut state = self
-                    .inner
-                    .state
-                    .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                state.config = loaded.clone();
-                loaded
+                match SyncConfig::load_from_path(path) {
+                    Ok(loaded) => {
+                        let mut state = self
+                            .inner
+                            .state
+                            .write()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        state.config = loaded.clone();
+                        state.config_error = None;
+                        loaded
+                    }
+                    Err(err) => {
+                        self.record_config_error(path, &err);
+                        return Err(err);
+                    }
+                }
             } else {
                 self.config()
             }
@@ -473,6 +488,26 @@ impl SyncService {
             state.plugins.values().cloned().collect()
         };
         Ok((config, ledger, plugins))
+    }
+}
+
+fn load_initial_config(config_path: Option<&Path>) -> (SyncConfig, Option<(PathBuf, String)>) {
+    let Some(path) = config_path else {
+        return (SyncConfig::default(), None);
+    };
+    match SyncConfig::load_from_path(path) {
+        Ok(cfg) => (cfg, None),
+        Err(err) => {
+            tracing::warn!(
+                path = %path.display(),
+                error = %err,
+                "failed to load sync.toml; pausing automatic sync writes"
+            );
+            (
+                SyncConfig::paused(),
+                Some((path.to_path_buf(), err.to_string())),
+            )
+        }
     }
 }
 

@@ -130,6 +130,7 @@ mod input_touch;
 mod modal_relocation;
 mod modals;
 mod monitor_config;
+mod monitor_layout;
 mod output_color;
 mod outputs;
 mod overview;

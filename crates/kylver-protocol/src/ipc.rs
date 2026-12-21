@@ -762,6 +762,41 @@ pub enum MonitorCommand {
         /// Target connector name (e.g. `"DP-1"`).
         name: String,
     },
+    /// Atomically validate and apply multiple output configurations together.
+    ApplyLayout { outputs: Vec<MonitorLayoutEntry> },
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MonitorLayoutEntry {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_mhz: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale_120: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transform: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub y: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mirror_of: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vrr: Option<VrrMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tearing: Option<TearingPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hdr: Option<bool>,
+    #[serde(default)]
+    pub confirm: bool,
+    #[serde(default)]
+    pub suppress_confirm_popover: bool,
 }
 
 /// Night Light inspection and live configuration subcommands.
