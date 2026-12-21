@@ -11,6 +11,16 @@ use serde_json::{Value, json};
 const DRIVER: &str = env!("CARGO_BIN_EXE_kylver-dev-driver");
 
 #[test]
+fn isolated_rejects_offline_view_checks() {
+    let output = Command::new(DRIVER)
+        .args(["--isolated", "--check-views"])
+        .output()
+        .expect("driver");
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+}
+
+#[test]
 fn isolated_compositor_round_trip() {
     if !Path::new(DRIVER).with_file_name("kylver").is_file() {
         let status = Command::new(env!("CARGO"))
@@ -57,6 +67,12 @@ fn isolated_compositor_round_trip() {
         json!({"id":5,"op":"window.manage","action":"focus","window":target,"request_id":"focus","observe_after":"desktop"}),
     );
     assert_eq!(focus["observation"]["focused_window"], *target, "{focus}");
+    assert_eq!(
+        focus["observation"]["keyboard_owner"]["ref"], *target,
+        "{focus}"
+    );
+    assert_wait_refusals(&mut send);
+    let revision = snapshot["structural_revision"].as_u64().expect("revision");
     for layout in ["dwindle", "scroll", "floating", "master"] {
         let change = json!({"id":6,"op":"desktop.manage","request_id":layout,"action":"set_layout","output":output,"layout":layout,"observe_after":"desktop"});
         let result = send(change.clone());
@@ -66,6 +82,14 @@ fn isolated_compositor_round_trip() {
             "{result}"
         );
         assert_eq!(send(change), result);
+        let settled = send(json!({
+            "id":17,"op":"ui.wait","until":{"settled":true},
+            "timeout_ms":5000,"require_strength":"committed"
+        }));
+        assert_layout(&settled, layout);
+        if layout == "master" {
+            assert!(settled["structural_revision"].as_u64().expect("revision") > revision);
+        }
     }
     assert_matching_refusals(&mut send, output, target);
     assert_strength_preflight(&mut send, output);
@@ -83,6 +107,32 @@ fn isolated_compositor_round_trip() {
     }
     drop(input);
     assert!(child.wait().expect("driver exit").success());
+    assert_wait_requires_inspect();
+}
+
+fn assert_wait_requires_inspect() {
+    let mut child = Command::new(DRIVER)
+        .args(["--isolated", "--stdio"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("driver");
+    let mut input = child.stdin.take().expect("stdin");
+    let hello = json!({"id":1,"op":"hello","version":1,"request":["window_manage"]});
+    let wait = json!({"id":2,"op":"ui.wait","until":{"settled":true}});
+    writeln!(input, "{hello}\n{wait}").expect("write");
+    drop(input);
+    let output = child.wait_with_output().expect("driver exit");
+    assert!(output.status.success());
+    let response: Value = serde_json::from_str(
+        std::str::from_utf8(&output.stdout)
+            .expect("UTF-8")
+            .lines()
+            .nth(1)
+            .expect("wait reply"),
+    )
+    .expect("JSONL");
+    assert_eq!(response["error"]["code"], "denied", "{response}");
 }
 
 fn assert_matching_refusals(send: &mut impl FnMut(Value) -> Value, output: &Value, target: &Value) {
@@ -149,5 +199,66 @@ fn close_fixture(send: &mut impl FnMut(Value) -> Value, target: &Value, remainin
             "fixture remained open: {current}"
         );
         std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn assert_wait_refusals(send: &mut impl FnMut(Value) -> Value) {
+    let mut wait =
+        json!({"id":18,"op":"ui.wait","until":{"settled":true},"require_strength":"presented"});
+    assert_eq!(send(wait.clone())["error"]["code"], "unsupported");
+    wait["require_strength"] = json!("committed");
+    for timeout in [0, 15001] {
+        wait["timeout_ms"] = json!(timeout);
+        assert_eq!(send(wait.clone())["error"]["code"], "invalid_argument");
+    }
+    wait["timeout_ms"] = json!(1000);
+    for predicate in [
+        json!({"settled": false}),
+        json!({"settled":true,"other":1}),
+        json!({}),
+    ] {
+        wait["until"] = predicate;
+        assert_eq!(send(wait.clone())["error"]["code"], "invalid_argument");
+    }
+}
+
+fn assert_layout(scene: &Value, layout: &str) {
+    assert_eq!(scene["ok"], true, "{scene}");
+    assert_eq!(scene["settling"], false);
+    assert_eq!(scene["max_outcome_strength"], "committed");
+    assert_eq!(
+        scene["outputs"][0]["active_layout"],
+        format!("kylver.{layout}")
+    );
+    let windows = scene["windows"].as_array().expect("windows");
+    assert_eq!(windows.len(), 2);
+    for window in windows {
+        assert_eq!(window["settling"], false);
+        assert_eq!(
+            window["desired_bounds_logical"],
+            window["visual_bounds_logical"]
+        );
+        assert_eq!(window["visual_bounds_logical"], window["bounds_logical"]);
+        assert_eq!(window["modal_parent"], Value::Null);
+        assert!(window.get("id").is_none());
+    }
+    for field in ["keyboard_owner", "pointer_target"] {
+        if !scene[field].is_null() {
+            assert!(windows.iter().any(|w| w["ref"] == scene[field]["ref"]));
+            assert!(scene[field].get("window_id").is_none());
+        }
+    }
+    assert!(scene["blocking_modal"].is_null());
+    if layout != "floating" {
+        let bounds = |w: &Value| {
+            serde_json::from_value::<[i32; 4]>(w["bounds_logical"].clone()).expect("bounds")
+        };
+        let [x, y, w, h] = bounds(&windows[0]);
+        let [a, b, c, d] = bounds(&windows[1]);
+        assert!(w > 0 && h > 0 && c > 0 && d > 0);
+        assert!(
+            x + w <= a || a + c <= x || y + h <= b || b + d <= y,
+            "{scene}"
+        );
     }
 }

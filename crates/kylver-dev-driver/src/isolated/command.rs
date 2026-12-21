@@ -93,12 +93,12 @@ impl Isolated {
             return Err(Code::InvalidArgument);
         }
         let target = cmd.window.as_deref().ok_or(Code::InvalidArgument)?;
+        let id = self.refs.resolve_window(&self.id, target)?;
         let window = s
             .windows
             .iter()
-            .find(|w| self.window(w.id) == target)
+            .find(|w| w.id == id)
             .ok_or(Code::StaleTarget)?;
-        let id = window.id;
         Ok(match cmd.action.as_str() {
             "focus" if window.stashed => return Err(Code::Blocked),
             "focus" => ControlRequest::WindowFocus { id },
