@@ -100,6 +100,7 @@ impl Isolated {
             .ok_or(Code::StaleTarget)?;
         let id = window.id;
         Ok(match cmd.action.as_str() {
+            "focus" if window.stashed => return Err(Code::Blocked),
             "focus" => ControlRequest::WindowFocus { id },
             "toggle_float" => ControlRequest::WindowToggleFloat { id: Some(id) },
             "close" => ControlRequest::WindowClose { id: Some(id) },

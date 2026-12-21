@@ -69,6 +69,7 @@ fn isolated_compositor_round_trip() {
     }
     assert_matching_refusals(&mut send, output, target);
     assert_strength_preflight(&mut send, output);
+    assert_stashed_focus_refused(&mut send, target);
     close_fixture(&mut send, target, &snapshot["windows"][1]["ref"]);
     for dry in [true, false] {
         let change = send(
@@ -109,6 +110,24 @@ fn assert_strength_preflight(send: &mut impl FnMut(Value) -> Value, output: &Val
     assert_eq!(send(switch)["error"]["code"], "request_conflict");
     let current = send(json!({"id":11,"op":"desktop.snapshot","require_strength":"committed"}));
     assert_eq!(current["outputs"][0]["active_workspace"], 1, "{current}");
+}
+
+fn assert_stashed_focus_refused(send: &mut impl FnMut(Value) -> Value, target: &Value) {
+    let stash = send(json!({
+        "id":14, "op":"window.manage", "request_id":"stash", "action":"stash", "window":target
+    }));
+    assert_eq!(stash["status"], "accepted", "{stash}");
+    for dry in [true, false] {
+        let focus = send(json!({
+            "id":15, "op":"window.manage", "request_id":format!("focus-stashed-{dry}"),
+            "action":"focus", "window":target, "dry_run":dry
+        }));
+        assert_eq!(focus["error"]["code"], "blocked", "{focus}");
+    }
+    let restore = send(json!({
+        "id":16, "op":"window.manage", "request_id":"restore", "action":"unstash", "window":target
+    }));
+    assert_eq!(restore["status"], "accepted", "{restore}");
 }
 
 fn close_fixture(send: &mut impl FnMut(Value) -> Value, target: &Value, remaining: &Value) {

@@ -5,6 +5,7 @@ mod command;
 
 use std::collections::HashMap;
 use std::env;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -22,6 +23,7 @@ type Response = std::result::Result<Value, Code>;
 
 pub(crate) struct Isolated {
     child: Child,
+    _runtime: tempfile::TempDir,
     clients: Vec<client::Worker>,
     socket: PathBuf,
     id: String,
@@ -40,13 +42,18 @@ impl Drop for Isolated {
 
 impl Isolated {
     fn spawn(request: HelloRequest) -> Result<Self> {
-        let runtime =
-            PathBuf::from(env::var_os("XDG_RUNTIME_DIR").context("missing worker runtime")?);
+        let worker = env::var_os("XDG_RUNTIME_DIR").context("missing worker runtime")?;
+        let runtime = tempfile::Builder::new()
+            .prefix("compositor-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in(worker)?;
         let executable = env::current_exe()?.with_file_name("kylver");
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let socket = runtime.join("control.sock");
-        let ready = runtime.join("ready");
+        let socket = runtime.path().join("control.sock");
+        let ready = runtime.path().join("ready");
+        let display = runtime.path().join("kylver-fixture");
         let child = Command::new(executable)
+            .env("XDG_RUNTIME_DIR", runtime.path())
             .args([
                 "--backend",
                 "headless",
@@ -80,6 +87,7 @@ impl Isolated {
         let mut session = Self {
             id: format!("isolated-{}", child.id()),
             child,
+            _runtime: runtime,
             clients: Vec::new(),
             socket,
             grants,
@@ -96,7 +104,6 @@ impl Isolated {
         }
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         std::thread::Builder::new().spawn(move || {
-            let display = runtime.join("kylver-fixture");
             let _ = tx.send(
                 (1..=2)
                     .map(|index| client::spawn(&display, index))
