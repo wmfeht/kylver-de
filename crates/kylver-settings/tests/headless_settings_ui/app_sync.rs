@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: MIT
 
 use super::*;
-use kylver_protocol::ipc::{SyncTargetMode, SyncTargetState, SyncToneOverride};
+use kylver_protocol::ipc::{
+    SyncFileDiff, SyncPreviewReport, SyncTargetMode, SyncTargetPreview, SyncTargetState,
+    SyncToneOverride,
+};
 use kylver_settings::{ConfigChange, SchemaFormTarget, state::is_safe_sync_target_id};
 use kylver_tokens::ThemeTone;
 use std::path::PathBuf;
@@ -616,4 +619,120 @@ fn app_sync_feedback_marks_changes_pending_when_auto_sync_is_disabled() {
             .as_deref()
             .is_some_and(|msg| msg.contains("pending Sync Now"))
     );
+}
+
+fn single_file_preview_report(target_id: &str, unified_diff: String) -> SyncPreviewReport {
+    SyncPreviewReport {
+        global_tone: ThemeTone::Default,
+        targets: vec![SyncTargetPreview {
+            target_id: target_id.to_owned(),
+            detected: true,
+            active: true,
+            effective_tone: ThemeTone::Default,
+            files: vec![SyncFileDiff {
+                path: "/virtual/kitty.conf".to_owned(),
+                op_kind: "write".to_owned(),
+                changed: true,
+                conflict: false,
+                unified_diff,
+            }],
+            gsettings: Vec::new(),
+            reloads: Vec::new(),
+            error: None,
+        }],
+    }
+}
+
+fn long_unified_diff() -> String {
+    use std::fmt::Write as _;
+
+    let mut diff = String::from("--- a/theme.conf\n+++ b/theme.conf\n@@ -1,140 +1,140 @@\n");
+    for i in 1..=137 {
+        writeln!(diff, " line {i}").ok();
+    }
+    diff.push_str("-old_final_setting = 0\n+new_final_setting = 1\n");
+    diff
+}
+
+fn open_preview_report(rt: &mut Panel, report: SyncPreviewReport) {
+    let _ = rt.update_state(|state, _| {
+        state.sync_preview = Some(report);
+        state.sync_preview_modal_open = true;
+        true
+    });
+}
+
+#[test]
+fn app_sync_preview_expands_and_collapses_long_diffs() {
+    let (_host, mut rt) = open_page(SettingsPage::AppSync);
+    let short_diff = "--- a/k\n+++ b/k\n@@ -1 +1 @@\n-a\n+b\n".to_owned();
+    open_preview_report(
+        &mut rt,
+        single_file_preview_report("kylver.kitty", short_diff),
+    );
+    step_expect_frame(&mut rt, "short sync diff preview");
+    assert!(
+        rt.runtime()
+            .find("app-sync-diff-footer-kylver.kitty-0")
+            .is_none()
+    );
+
+    open_preview_report(
+        &mut rt,
+        single_file_preview_report("kylver.kitty", long_unified_diff()),
+    );
+    let _ = step_expect_frame(&mut rt, "collapsed long sync diff preview");
+    let collapsed_max = rt.inspect_state(|s| s.sync_preview_bar.pos().max[1]);
+    assert!(
+        rt.runtime()
+            .find("app-sync-diff-footer-kylver.kitty-0")
+            .is_some()
+    );
+    assert!(
+        rt.runtime()
+            .find("app-sync-diff-toggle-kylver.kitty-0")
+            .is_some()
+    );
+    assert!(!rt.inspect_state(|s| s.is_sync_diff_expanded("kylver.kitty", 0)));
+    assert!(collapsed_max > 0.0);
+
+    let _ = rt.update_state(|state, _| {
+        state.toggle_sync_diff_expanded("kylver.kitty", 0);
+        true
+    });
+    let _ = step_expect_frame(&mut rt, "expanded long sync diff preview");
+    let expanded_max = rt.inspect_state(|s| s.sync_preview_bar.pos().max[1]);
+    assert!(rt.inspect_state(|s| s.is_sync_diff_expanded("kylver.kitty", 0)));
+    assert!(
+        expanded_max > collapsed_max,
+        "expanding must increase scrollable diff height ({expanded_max} <= {collapsed_max})"
+    );
+    assert!(
+        rt.runtime()
+            .find("app-sync-diff-toggle-kylver.kitty-0")
+            .is_some()
+    );
+
+    let _ = rt.update_state(|state, _| {
+        state.toggle_sync_diff_expanded("kylver.kitty", 0);
+        true
+    });
+    assert!(!rt.inspect_state(|s| s.is_sync_diff_expanded("kylver.kitty", 0)));
+    let _ = step_expect_frame(&mut rt, "re-collapsed long sync diff preview");
+    let recollapsed_max = rt.inspect_state(|s| s.sync_preview_bar.pos().max[1]);
+    assert!((recollapsed_max - collapsed_max).abs() < 0.5);
+
+    let _ = rt.update_state(|state, _| {
+        state.toggle_sync_diff_expanded("kylver.kitty", 0);
+        state.close_sync_preview();
+        true
+    });
+    assert!(!rt.inspect_state(|s| s.is_sync_diff_expanded("kylver.kitty", 0)));
+
+    let _ = rt.update_state(|state, _| {
+        state.toggle_sync_diff_expanded("kylver.kitty", 0);
+        state.preview_sync_target(Some("kylver.kitty".to_owned()));
+        true
+    });
+    assert!(!rt.inspect_state(|s| s.is_sync_diff_expanded("kylver.kitty", 0)));
 }
