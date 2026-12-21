@@ -88,6 +88,7 @@ struct BluetoothMockState {
     config: Value,
     panel_visible: bool,
     fail_set_discovery: bool,
+    async_pending: bool,
     calls: Vec<(ServiceDomain, String, Value)>,
     ui_commands: Vec<UiCommand>,
     ipc_targets: Vec<String>,
@@ -108,6 +109,7 @@ impl Default for BluetoothMockState {
             config: json!({}),
             panel_visible: false,
             fail_set_discovery: false,
+            async_pending: false,
             calls: Vec::new(),
             ui_commands: Vec::new(),
             ipc_targets: Vec::new(),
@@ -232,6 +234,9 @@ impl HostBridge for BluetoothMockBridge {
 
 impl BluetoothMockState {
     fn set_powered(&mut self, powered: bool) -> Value {
+        if self.async_pending {
+            return json!({ "ok": true, "powered": powered, "pending": true });
+        }
         if let Some(adapter) = self.adapters.first_mut() {
             adapter.powered = powered;
             if !powered {
@@ -248,6 +253,9 @@ impl BluetoothMockState {
             ));
         }
         let discovering = params.as_bool().unwrap_or(false);
+        if self.async_pending {
+            return Ok(json!({ "ok": true, "discovering": discovering, "pending": true }));
+        }
         if let Some(adapter) = self.adapters.first_mut() {
             adapter.discovering = discovering;
         }
@@ -523,6 +531,352 @@ fn fingerprint_dedupes_redundant_events_and_zero_idle_timers_exist() {
     assert!(
         !fired.iter().any(|id| id == EXT_ID),
         "kylver.bluetooth must have zero idle polling timers"
+    );
+}
+
+#[test]
+fn closed_bar_ignores_scanning_rssi_and_unpaired_device_floods() {
+    let bridge = Arc::new(BluetoothMockBridge::default());
+    let mut mgr = load_bluetooth_manager(Arc::clone(&bridge));
+
+    // Panel is closed; adding nearby unpaired devices and updating their RSSI must not redraw bar.
+    {
+        let mut s = bridge.lock_state();
+        let mut nearby = sample_device("11:22:33:44:55:99", "Nearby Speaker");
+        nearby.rssi = Some(-65);
+        s.devices.push(nearby);
+    }
+    let first = mgr.deliver_event("bluetooth.changed", bridge.snapshot());
+    assert!(
+        !first.iter().any(|id| id == EXT_ID),
+        "nearby unpaired device while panel is closed must not trigger bar redraw: {first:?}"
+    );
+
+    for rssi in -64..=-50 {
+        bridge.lock_state().devices[0].rssi = Some(rssi);
+        let res = mgr.deliver_event("bluetooth.changed", bridge.snapshot());
+        assert!(
+            !res.iter().any(|id| id == EXT_ID),
+            "RSSI change {rssi} while panel is closed must not trigger bar redraw: {res:?}"
+        );
+    }
+}
+
+#[test]
+fn open_panel_ignores_invisible_ble_beacons_and_handles_async_error_and_daemon_recovery() {
+    let bridge = Arc::new(BluetoothMockBridge::default());
+    let mut mgr = load_bluetooth_manager(Arc::clone(&bridge));
+
+    assert_ok(
+        mgr.dispatch_action(EXT_ID, "toggle_panel", json!({ "monitor": "DP-1" })),
+        "open panel",
+    );
+
+    // MAC-only and UUID-only BLE beacons are filtered out of panel rendering, so bursts return false.
+    {
+        let mut s = bridge.lock_state();
+        let mut beacon = sample_device("DE:AD:BE:EF:10:01", "DE:AD:BE:EF:10:01");
+        beacon.rssi = Some(-55);
+        s.devices.push(beacon);
+    }
+    let beacon_added = mgr.deliver_event("bluetooth.changed", bridge.snapshot());
+    assert!(
+        !beacon_added.iter().any(|id| id == EXT_ID),
+        "invisible MAC beacon must not trigger panel rebuild: {beacon_added:?}"
+    );
+
+    // Async error arrives on dedicated bluetooth.error topic and survives a plain bluetooth.changed.
+    bridge.lock_state().adapters[0].powered = false;
+    let err_notified = mgr.deliver_event(
+        "bluetooth.error",
+        json!({
+            "error": "Bluetooth adapter is blocked by rfkill",
+            "operation": "bluetooth.set_powered",
+        }),
+    );
+    assert!(err_notified.iter().any(|id| id == EXT_ID));
+    let _ = mgr.deliver_event("bluetooth.changed", bridge.snapshot());
+    let panel_ctx = PanelCtx {
+        monitor_name: "DP-1".to_owned(),
+        width: 350.0,
+        max_height: 520.0,
+        ..PanelCtx::default()
+    };
+    let err_panel = assert_some(mgr.render_panel(EXT_ID, &panel_ctx), "error panel");
+    let mut texts = Vec::new();
+    collect_texts(&err_panel, &mut texts);
+    assert!(
+        texts
+            .iter()
+            .any(|t| t.contains("Bluetooth adapter is blocked by rfkill")),
+        "expected rfkill error banner to survive plain bluetooth.changed, got {texts:?}"
+    );
+
+    // Daemon loss clears adapters/devices and shows unavailable; restart recovers cleanly.
+    {
+        let mut s = bridge.lock_state();
+        s.available = false;
+        s.adapters.clear();
+        s.devices.clear();
+    }
+    let lost = mgr.deliver_event("bluetooth.changed", bridge.snapshot());
+    assert!(lost.iter().any(|id| id == EXT_ID));
+
+    {
+        let mut s = bridge.lock_state();
+        s.available = true;
+        s.adapters.push(MockAdapter {
+            path: "/org/bluez/hci0".to_owned(),
+            alias: "recovered-bt".to_owned(),
+            powered: true,
+            discovering: false,
+            discoverable: false,
+        });
+    }
+    let recovered = mgr.deliver_event("bluetooth.changed", bridge.snapshot());
+    assert!(recovered.iter().any(|id| id == EXT_ID));
+    let recovered_panel = assert_some(mgr.render_panel(EXT_ID, &panel_ctx), "recovered panel");
+    let mut rec_texts = Vec::new();
+    collect_texts(&recovered_panel, &mut rec_texts);
+    assert!(rec_texts.contains(&"recovered-bt"));
+    assert!(
+        !rec_texts.iter().any(|t| t.contains("blocked by rfkill")),
+        "stale error banner must clear on daemon recovery: {rec_texts:?}"
+    );
+}
+
+#[test]
+fn standalone_bluetooth_error_reverts_optimistic_state_and_clears_owned_discovery() {
+    check_standalone_error_reverts_optimistic_power();
+    check_standalone_error_reverts_optimistic_discovery_and_clears_owner();
+    check_standalone_error_survives_recovery_clear();
+}
+
+fn bar_tooltip(mgr: &mut ExtensionManager) -> Option<String> {
+    let monitor_ctx = MonitorCtx {
+        monitor_name: "DP-1".to_owned(),
+        ..MonitorCtx::default()
+    };
+    match mgr.render_bar(EXT_ID, &monitor_ctx) {
+        Some(ViewNode::BarIconButton { props, .. }) => props.events.tooltip.clone(),
+        _ => None,
+    }
+}
+
+fn panel_texts(mgr: &mut ExtensionManager, panel_ctx: &PanelCtx) -> Vec<String> {
+    let panel = assert_some(mgr.render_panel(EXT_ID, panel_ctx), "bluetooth panel");
+    let mut texts = Vec::new();
+    collect_texts(&panel, &mut texts);
+    texts.into_iter().map(str::to_owned).collect()
+}
+
+fn check_standalone_error_reverts_optimistic_power() {
+    let bridge = Arc::new(BluetoothMockBridge::default());
+    {
+        let mut s = bridge.lock_state();
+        s.adapters[0].powered = false;
+        s.async_pending = true;
+    }
+    let mut mgr = load_bluetooth_manager(Arc::clone(&bridge));
+    let panel_ctx = PanelCtx {
+        monitor_name: "DP-1".to_owned(),
+        width: 350.0,
+        max_height: 520.0,
+        ..PanelCtx::default()
+    };
+
+    // Panel closed: standalone bluetooth.error must revert optimistic bar power state and return dirty.
+    let power_closed = assert_ok(
+        mgr.on_ipc("bluetooth", "power", vec![json!("on")]),
+        "optimistic ipc power on while closed",
+    );
+    assert_eq!(power_closed["ok"], json!(true));
+    assert_eq!(
+        bar_tooltip(&mut mgr).as_deref(),
+        Some("Bluetooth · No devices connected")
+    );
+    let closed_err = mgr.deliver_event(
+        "bluetooth.error",
+        json!({
+            "error": "rfkill soft block",
+            "operation": "bluetooth.set_powered",
+        }),
+    );
+    assert!(
+        closed_err.iter().any(|id| id == EXT_ID),
+        "standalone bluetooth.error reverting closed bar state must trigger redraw: {closed_err:?}"
+    );
+    assert_eq!(bar_tooltip(&mut mgr).as_deref(), Some("Bluetooth · Off"));
+
+    // Panel open: optimistic set_powered(true) reverted without bluetooth.changed; banner survives later changed.
+    assert_ok(
+        mgr.dispatch_action(EXT_ID, "toggle_panel", json!({ "monitor": "DP-1" })),
+        "open panel for power revert",
+    );
+    assert_ok(
+        mgr.dispatch_action(EXT_ID, "toggle_power", json!({ "checked": true })),
+        "optimistic power on",
+    );
+    let optimistic_texts = panel_texts(&mut mgr, &panel_ctx);
+    assert!(
+        optimistic_texts.iter().any(|t| t == "Ready"),
+        "expected optimistic Ready state, got {optimistic_texts:?}"
+    );
+    let err_notified = mgr.deliver_event(
+        "bluetooth.error",
+        json!({
+            "error": "Bluetooth adapter is blocked by rfkill",
+            "operation": "bluetooth.set_powered",
+        }),
+    );
+    assert!(err_notified.iter().any(|id| id == EXT_ID));
+
+    let reverted_texts = panel_texts(&mut mgr, &panel_ctx);
+    assert!(
+        reverted_texts.iter().any(|t| t == "Off"),
+        "expected panel to revert to Off, got {reverted_texts:?}"
+    );
+    assert!(
+        reverted_texts
+            .iter()
+            .any(|t| t.contains("Bluetooth adapter is blocked by rfkill")),
+        "expected error banner after standalone bluetooth.error, got {reverted_texts:?}"
+    );
+    assert_eq!(bar_tooltip(&mut mgr).as_deref(), Some("Bluetooth · Off"));
+
+    let _ = mgr.deliver_event("bluetooth.changed", bridge.snapshot());
+    let after_changed_texts = panel_texts(&mut mgr, &panel_ctx);
+    assert!(
+        after_changed_texts
+            .iter()
+            .any(|t| t.contains("Bluetooth adapter is blocked by rfkill")),
+        "plain bluetooth.changed must not clear error banner, got {after_changed_texts:?}"
+    );
+}
+
+fn check_standalone_error_reverts_optimistic_discovery_and_clears_owner() {
+    let bridge = Arc::new(BluetoothMockBridge::default());
+    bridge.lock_state().async_pending = true;
+    let mut mgr = load_bluetooth_manager(Arc::clone(&bridge));
+    let panel_ctx = PanelCtx {
+        monitor_name: "DP-1".to_owned(),
+        width: 350.0,
+        max_height: 520.0,
+        ..PanelCtx::default()
+    };
+
+    assert_ok(
+        mgr.dispatch_action(EXT_ID, "toggle_panel", json!({ "monitor": "DP-1" })),
+        "open panel with auto scan pending",
+    );
+    let optimistic_texts = panel_texts(&mut mgr, &panel_ctx);
+    assert!(
+        optimistic_texts.iter().any(|t| t.contains("Scanning")),
+        "expected optimistic Scanning state, got {optimistic_texts:?}"
+    );
+    assert_eq!(
+        bar_tooltip(&mut mgr).as_deref(),
+        Some("Bluetooth · Scanning…")
+    );
+
+    let err_notified = mgr.deliver_event(
+        "bluetooth.error",
+        json!({
+            "error": "Discovery failed: adapter busy",
+            "operation": "bluetooth.set_discovery",
+        }),
+    );
+    assert!(err_notified.iter().any(|id| id == EXT_ID));
+
+    let reverted_texts = panel_texts(&mut mgr, &panel_ctx);
+    assert!(
+        !reverted_texts.iter().any(|t| t.contains("Scanning")),
+        "expected panel to revert out of Scanning state, got {reverted_texts:?}"
+    );
+    assert!(
+        reverted_texts.iter().any(|t| t == "Discovery idle"),
+        "expected Discovery idle after failed scan, got {reverted_texts:?}"
+    );
+    assert!(
+        reverted_texts
+            .iter()
+            .any(|t| t.contains("Discovery failed: adapter busy")),
+        "expected discovery error banner, got {reverted_texts:?}"
+    );
+    assert_eq!(
+        bar_tooltip(&mut mgr).as_deref(),
+        Some("Bluetooth · No devices connected")
+    );
+
+    let _ = mgr.deliver_event("bluetooth.changed", bridge.snapshot());
+    let after_changed_texts = panel_texts(&mut mgr, &panel_ctx);
+    assert!(
+        after_changed_texts
+            .iter()
+            .any(|t| t.contains("Discovery failed: adapter busy")),
+        "plain bluetooth.changed must not clear discovery error banner, got {after_changed_texts:?}"
+    );
+
+    // Closing the panel must NOT send set_discovery(false) because owns_discovery was cleared.
+    bridge.clear_calls();
+    assert_ok(
+        mgr.dispatch_action(EXT_ID, "toggle_panel", json!({ "monitor": "DP-1" })),
+        "close panel after failed discovery",
+    );
+    let close_calls = bridge.bt_calls();
+    assert!(
+        !close_calls.iter().any(|(m, _)| m == "set_discovery"),
+        "owns_discovery must be cleared on failed set_discovery; calls={close_calls:?}"
+    );
+}
+
+fn check_standalone_error_survives_recovery_clear() {
+    let bridge = Arc::new(BluetoothMockBridge::default());
+    {
+        let mut s = bridge.lock_state();
+        s.available = false;
+        s.adapters.clear();
+    }
+    let mut mgr = load_bluetooth_manager(Arc::clone(&bridge));
+    let panel_ctx = PanelCtx {
+        monitor_name: "DP-1".to_owned(),
+        width: 350.0,
+        max_height: 520.0,
+        ..PanelCtx::default()
+    };
+    assert_ok(
+        mgr.dispatch_action(EXT_ID, "toggle_panel", json!({ "monitor": "DP-1" })),
+        "open panel while unavailable",
+    );
+
+    {
+        let mut s = bridge.lock_state();
+        s.available = true;
+        s.adapters.push(MockAdapter {
+            path: "/org/bluez/hci0".to_owned(),
+            alias: "recovered-bt".to_owned(),
+            powered: false,
+            discovering: false,
+            discoverable: false,
+        });
+    }
+    let err_notified = mgr.deliver_event(
+        "bluetooth.error",
+        json!({
+            "error": "initial probe failed",
+            "operation": "bluetooth.set_powered",
+        }),
+    );
+    assert!(err_notified.iter().any(|id| id == EXT_ID));
+
+    let texts = panel_texts(&mut mgr, &panel_ctx);
+    assert!(
+        texts.iter().any(|t| t == "recovered-bt"),
+        "expected refreshed adapter alias, got {texts:?}"
+    );
+    assert!(
+        texts.iter().any(|t| t.contains("initial probe failed")),
+        "recovery clear in apply_snapshot must not drop new bluetooth.error: {texts:?}"
     );
 }
 

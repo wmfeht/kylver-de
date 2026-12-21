@@ -473,8 +473,18 @@ pub(super) fn build_bluetooth_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result
         "remove",
         "set_trusted",
     ];
-    ctx.service(ServiceDomain::Bluetooth)
-        .build_table(lua, METHODS, "bluetooth.changed")
+    let t = ctx
+        .service(ServiceDomain::Bluetooth)
+        .build_table(lua, METHODS, "bluetooth.changed")?;
+    let c = ctx.clone();
+    t.set(
+        "on_error",
+        lua.create_function(move |lua, cb: Option<Function>| {
+            c.require_cap(ExtensionCapability::Bluetooth, "shell.bluetooth.on_error")?;
+            c.subscribe(lua, "bluetooth.error".to_owned(), cb)
+        })?,
+    )?;
+    Ok(t)
 }
 
 pub(super) fn build_polkit_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
