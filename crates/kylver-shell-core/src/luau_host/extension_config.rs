@@ -2,7 +2,7 @@
 
 //! Synchronize enabled extensions before delivering their settings.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
 use kylver_luau::{ExtensionManager, ExtensionStatus};
@@ -45,6 +45,14 @@ enum Source {
 }
 
 fn sync_enabled(mgr: &mut ExtensionManager, config: &ExtensionsConfig, source: Source) -> bool {
+    let disabled: BTreeSet<String> = config
+        .disabled
+        .iter()
+        .map(|id| id.trim())
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+        .collect();
+    mgr.set_disabled_ids(&disabled);
     let mut changed = false;
     for ext in &mgr.list_extensions() {
         let enable = !config.is_disabled(&ext.id);
