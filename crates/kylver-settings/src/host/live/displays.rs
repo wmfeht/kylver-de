@@ -52,6 +52,21 @@ fn is_unsupported_apply_layout(message: &str) -> bool {
     message.contains("unknown variant") && message.contains("apply-layout")
 }
 
+fn validate_fallback_baseline(outputs: &[OutputSummary], baseline: &[OutputSummary]) -> HostResult {
+    let missing: Vec<&str> = outputs
+        .iter()
+        .map(|o| o.name.trim())
+        .filter(|name| !name.is_empty() && !baseline.iter().any(|b| b.name.trim() == *name))
+        .collect();
+    if !missing.is_empty() {
+        return Err(format!(
+            "Unable to snapshot current display layout before fallback apply: missing baseline snapshot for {}",
+            missing.join(", ")
+        ));
+    }
+    Ok(())
+}
+
 pub(in crate::host) fn save_display_layout(
     host: &LiveSettingsHost,
     outputs: &[OutputSummary],
@@ -62,7 +77,8 @@ pub(in crate::host) fn save_display_layout(
     })? {
         ControlResponse::Ok { .. } => Ok(()),
         ControlResponse::Err { message } if is_unsupported_apply_layout(&message) => {
-            let baseline = load_outputs(host);
+            let baseline = load_outputs_checked(host)?;
+            validate_fallback_baseline(outputs, &baseline)?;
             apply_display_layout_with_rollback(outputs, &baseline, |cmd| {
                 host.apply_monitor_command(cmd)
             })
@@ -239,19 +255,34 @@ pub(in crate::host) fn set_night_light(
     Ok(out)
 }
 
-fn load_outputs(host: &LiveSettingsHost) -> Vec<OutputSummary> {
-    if let Ok(ControlResponse::Ok {
-        data: Some(val), ..
-    }) = host.send_ipc(&ControlRequest::Monitor {
+fn load_outputs_checked(host: &LiveSettingsHost) -> HostResult<Vec<OutputSummary>> {
+    let list_err = match host.send_ipc(&ControlRequest::Monitor {
         command: MonitorCommand::List,
-    }) && let Ok(list) = serde_json::from_value::<Vec<OutputSummary>>(val)
-    {
-        list
-    } else {
-        host.query_compositor_status()
-            .map(|status| status.outputs)
-            .unwrap_or_default()
-    }
+    }) {
+        Ok(ControlResponse::Ok {
+            data: Some(val), ..
+        }) => match serde_json::from_value::<Vec<OutputSummary>>(val) {
+            Ok(list) => return Ok(list),
+            Err(err) => format!("Invalid monitor list payload: {err}"),
+        },
+        Ok(ControlResponse::Ok { data: None, .. }) => {
+            "Compositor returned no monitor list payload".to_owned()
+        }
+        Ok(ControlResponse::Err { message }) => message,
+        Err(err) => err,
+    };
+
+    host.query_compositor_status()
+        .map(|status| status.outputs)
+        .ok_or_else(|| {
+            format!(
+                "Unable to snapshot current display layout before fallback apply: {list_err}; status fallback unavailable"
+            )
+        })
+}
+
+fn load_outputs(host: &LiveSettingsHost) -> Vec<OutputSummary> {
+    load_outputs_checked(host).unwrap_or_default()
 }
 
 fn load_night_light(host: &LiveSettingsHost) -> NightLightSettings {

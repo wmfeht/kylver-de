@@ -94,14 +94,74 @@ fn validate_projected_topology(projected: &[OutputSummary]) -> Result<(), String
     Ok(())
 }
 
+fn visit_layout_target(
+    idx: usize,
+    targets: &[Option<usize>],
+    state: &mut [u8],
+    ordered: &mut Vec<usize>,
+) {
+    if state[idx] != 0 {
+        return;
+    }
+    state[idx] = 1;
+    if let Some(target_idx) = targets[idx] {
+        visit_layout_target(target_idx, targets, state, ordered);
+    }
+    state[idx] = 2;
+    ordered.push(idx);
+}
+
+fn mirror_target_indices<T>(
+    items: &[T],
+    summary: &impl Fn(&T) -> &OutputSummary,
+) -> Vec<Option<usize>> {
+    let name_to_idx: BTreeMap<String, usize> = items
+        .iter()
+        .enumerate()
+        .map(|(idx, item)| (summary(item).name.to_ascii_lowercase(), idx))
+        .collect();
+    items
+        .iter()
+        .map(|item| {
+            let out = summary(item);
+            if !out.enabled {
+                return None;
+            }
+            let target = normalized_mirror(out)?;
+            name_to_idx.get(&target.to_ascii_lowercase()).copied()
+        })
+        .collect()
+}
+
+fn topological_layout_order<T>(items: &[T], summary: impl Fn(&T) -> &OutputSummary) -> Vec<usize> {
+    let mut ranked: Vec<usize> = (0..items.len()).collect();
+    ranked.sort_by_key(|&idx| restoration_order_rank(summary(&items[idx])));
+    let targets = mirror_target_indices(items, &summary);
+    let mut state = vec![0u8; items.len()];
+    let mut ordered = Vec::with_capacity(items.len());
+    for idx in ranked {
+        visit_layout_target(idx, &targets, &mut state, &mut ordered);
+    }
+    ordered
+}
+
+fn sort_planned_by_target(planned: Vec<PlannedLayoutItem>) -> Vec<PlannedLayoutItem> {
+    let order = topological_layout_order(&planned, |item| &item.next);
+    let mut slots: Vec<Option<PlannedLayoutItem>> = planned.into_iter().map(Some).collect();
+    order
+        .into_iter()
+        .filter_map(|idx| slots[idx].take())
+        .collect()
+}
+
 fn rollback_applied_items(
     applied: &[PlannedLayoutItem],
     apply: &mut impl FnMut(OutputId, OutputSummary) -> Result<OutputSummary, String>,
 ) -> Vec<(String, String)> {
-    let mut rollback: Vec<&PlannedLayoutItem> = applied.iter().collect();
-    rollback.sort_by_key(|prev_item| restoration_order_rank(&prev_item.prev));
+    let order = topological_layout_order(applied, |item| &item.prev);
     let mut failed = Vec::new();
-    for prev_item in rollback {
+    for idx in order {
+        let prev_item = &applied[idx];
         if let Err(rb_err) = apply(prev_item.target_id, prev_item.prev.clone()) {
             warn!(
                 output = %prev_item.prev.name,
@@ -296,7 +356,7 @@ impl KylverState {
         &mut self,
         entries: &[MonitorLayoutEntry],
     ) -> Result<Vec<OutputSummary>, String> {
-        let mut planned = self.prepare_layout_plan(entries)?;
+        let planned = self.prepare_layout_plan(entries)?;
         let changes: Vec<_> = planned
             .iter()
             .map(|item| pending_change_from_summary(&item.next))
@@ -310,8 +370,7 @@ impl KylverState {
             return Err(err);
         }
 
-        // Apply independent outputs before mirrors and disabled outputs so role swaps stay valid.
-        planned.sort_by_key(|item| restoration_order_rank(&item.next));
+        let planned = sort_planned_by_target(planned);
         let committed = self.execute_layout_plan(&planned)?;
 
         let now = Instant::now();
@@ -595,5 +654,115 @@ mod tests {
         assert_eq!(restored.previous, original.previous);
         assert_eq!(restored.deadline, original.deadline);
         assert!(state.drain_hdr_revert_events().is_empty());
+    }
+
+    fn mirror_entry(name: &str, mirror_of: &str) -> MonitorLayoutEntry {
+        MonitorLayoutEntry {
+            name: name.to_owned(),
+            mirror_of: Some(mirror_of.to_owned()),
+            enabled: Some(true),
+            suppress_confirm_popover: true,
+            ..MonitorLayoutEntry::default()
+        }
+    }
+
+    #[test]
+    fn apply_monitor_layout_retargets_mirror_chain_regardless_of_input_order() {
+        for reverse_order in [false, true] {
+            let (_tmp, _display, mut state, edp, dp) = make_state_with_pair();
+            let hdmi = state.add_output(OutputSummary {
+                name: "HDMI-1".to_owned(),
+                width: 1920,
+                height: 1080,
+                refresh_mhz: 60_000,
+                scale_120: 120,
+                x: 3840,
+                y: 0,
+                enabled: true,
+                ..OutputSummary::default()
+            });
+            state
+                .apply_monitor_layout(&[mirror_entry("eDP-1", "DP-1")])
+                .expect("seed eDP-1 mirroring DP-1");
+
+            let batch = if reverse_order {
+                [
+                    mirror_entry("eDP-1", "HDMI-1"),
+                    mirror_entry("DP-1", "eDP-1"),
+                ]
+            } else {
+                [
+                    mirror_entry("DP-1", "eDP-1"),
+                    mirror_entry("eDP-1", "HDMI-1"),
+                ]
+            };
+            state
+                .apply_monitor_layout(&batch)
+                .expect("acyclic mirror chain retarget must succeed in any order");
+
+            assert_eq!(state.outputs.get(hdmi).expect("hdmi").info.mirror_of, None);
+            assert_eq!(
+                state
+                    .outputs
+                    .get(edp)
+                    .expect("edp")
+                    .info
+                    .mirror_of
+                    .as_deref(),
+                Some("HDMI-1")
+            );
+            assert_eq!(
+                state.outputs.get(dp).expect("dp").info.mirror_of.as_deref(),
+                Some("eDP-1")
+            );
+        }
+    }
+
+    #[test]
+    fn rollback_applied_items_restores_mirror_targets_before_dependents() {
+        let make_mirror_item = |id: u32, name: &str, prev_mirror: Option<&str>| PlannedLayoutItem {
+            target_id: OutputId(id),
+            prev: OutputSummary {
+                name: name.to_owned(),
+                enabled: true,
+                mirror_of: prev_mirror.map(str::to_owned),
+                ..OutputSummary::default()
+            },
+            next: OutputSummary {
+                name: name.to_owned(),
+                enabled: true,
+                ..OutputSummary::default()
+            },
+            policy: MonitorPolicyUpdate {
+                mirror_of: None,
+                enabled: Some(true),
+                vrr: None,
+                tearing: None,
+                hdr: None,
+            },
+            confirm: false,
+            suppress_confirm_popover: true,
+        };
+        let applied = vec![
+            make_mirror_item(1, "eDP-1", Some("DP-1")),
+            make_mirror_item(2, "DP-1", Some("HDMI-1")),
+            make_mirror_item(3, "HDMI-1", None),
+        ];
+
+        let mut restored = Vec::new();
+        let failed = rollback_applied_items(&applied, &mut |id, summary| {
+            restored.push((id.0, summary.mirror_of.clone()));
+            Ok(summary)
+        });
+
+        assert!(failed.is_empty());
+        assert_eq!(
+            restored,
+            vec![
+                (3, None),
+                (2, Some("HDMI-1".to_owned())),
+                (1, Some("DP-1".to_owned())),
+            ]
+        );
     }
 }

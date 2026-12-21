@@ -244,17 +244,31 @@ pub(crate) fn apply_display_layout_with_rollback(
     Ok(())
 }
 
+fn resolve_rollback_targets<'a>(
+    baseline: &'a [OutputSummary],
+    applied_names: &[String],
+) -> (Vec<&'a OutputSummary>, Vec<(String, String)>) {
+    let mut targets: Vec<&OutputSummary> = Vec::with_capacity(applied_names.len());
+    let mut missing = Vec::new();
+    for applied in applied_names {
+        let Some(base) = baseline.iter().find(|out| out.name.trim() == applied) else {
+            missing.push((applied.clone(), "missing baseline snapshot".to_owned()));
+            continue;
+        };
+        if !targets.iter().any(|t| t.name.trim() == applied) {
+            targets.push(base);
+        }
+    }
+    targets.sort_by_key(|out| layout_sort_rank(out));
+    (targets, missing)
+}
+
 fn rollback_display_layout(
     baseline: &[OutputSummary],
     applied_names: &[String],
     apply_cmd: &mut impl FnMut(MonitorCommand) -> Result<OutputSummary, String>,
 ) -> Vec<(String, String)> {
-    let mut targets: Vec<&OutputSummary> = baseline
-        .iter()
-        .filter(|out| applied_names.iter().any(|name| name == out.name.trim()))
-        .collect();
-    targets.sort_by_key(|out| layout_sort_rank(out));
-    let mut failed = Vec::new();
+    let (targets, mut failed) = resolve_rollback_targets(baseline, applied_names);
     for base in targets {
         // Preserve pending compositor HDR guard if the output was already unconfirmed pre-apply.
         let confirm = base.hdr_revert_remaining_secs.is_none();

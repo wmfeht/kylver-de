@@ -18,6 +18,7 @@ use crate::host::{
 
 mod config_guard;
 mod display;
+mod display_rollback;
 mod hardware;
 
 #[test]
