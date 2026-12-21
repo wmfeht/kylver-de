@@ -18,11 +18,13 @@ mod hdr;
 mod input;
 mod monitor;
 mod night_light;
+mod rules;
 
 pub use hdr::*;
 pub use input::*;
 pub use monitor::MonitorSubcommand;
 pub use night_light::*;
+pub use rules::RulesSubcommand;
 
 /// Minimum valid parametric roundness percentage (`0%`, square corners).
 pub const MIN_ROUNDNESS_PERCENT: u16 = 0;
@@ -172,6 +174,13 @@ pub enum Command {
         command: HdrSubcommand,
     },
 
+    /// Inspect, reload, or mutate unified `rules/*.toml` window rules.
+    Rules {
+        /// Rules operation to run.
+        #[command(subcommand)]
+        command: RulesSubcommand,
+    },
+
     /// Inspect and dispatch commands to out-of-process `kylver-shell` panels.
     Shell {
         /// Shell action to run.
@@ -267,6 +276,7 @@ impl Command {
             Self::Monitor { command } => command.to_request(),
             Self::NightLight { command } => command.to_request(),
             Self::Hdr { command } => command.to_request(),
+            Self::Rules { command } => command.to_request(),
             Self::Shell { command } => command.to_request(),
             Self::Settings { page } => ControlRequest::Settings { page: page.clone() },
             Self::Workflow { command } => command.to_request(),

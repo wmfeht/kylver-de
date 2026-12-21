@@ -7,6 +7,7 @@ use super::*;
 mod capture;
 mod display;
 mod input;
+mod rules;
 mod selection;
 mod session;
 mod shell;

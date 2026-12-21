@@ -214,3 +214,182 @@ floating = true
     assert_eq!(rules.len(), 1);
     assert_eq!(rules[0].layer, RuleSourceLayer::User);
 }
+
+#[test]
+fn sanitize_rule_id_rejects_traversal_and_hidden_names() {
+    assert_eq!(sanitize_rule_id("foot-glass").expect("valid"), "foot-glass");
+    assert_eq!(
+        sanitize_rule_id("foot_glass.toml").expect("strip ext"),
+        "foot_glass"
+    );
+    for bad in ["", " ", ".hidden", "../evil", "a/b", "a\\b", "bad name"] {
+        assert!(
+            sanitize_rule_id(bad).is_err(),
+            "expected '{bad}' to be rejected"
+        );
+    }
+}
+
+#[test]
+fn upsert_and_clear_transparency_preserve_siblings_and_delete_when_empty() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let sys_dir = tmp.path().join("sys");
+    let user_dir = tmp.path().join("user");
+    fs::create_dir_all(&sys_dir).expect("mkdir sys");
+    fs::create_dir_all(&user_dir).expect("mkdir user");
+    let dirs = vec![sys_dir.clone(), user_dir.clone()];
+
+    fs::write(
+        user_dir.join("mixed.toml"),
+        r#"
+[rule]
+id = "mixed"
+label = "Mixed Rule"
+
+[match]
+app_id = { mode = "exact", value = "org.example.Mixed" }
+
+[placement]
+floating = true
+centered = true
+
+[hdr]
+[hdr.sdr]
+paper_white_nits = 240.0
+"#,
+    )
+    .expect("write mixed");
+
+    let upsert = TransparencyRuleUpsert {
+        id: "mixed".to_owned(),
+        label: None,
+        priority: None,
+        enabled: Some(true),
+        matcher: None,
+        transparency: TransparencyRuleSection {
+            mode: Some(TransparencyMode::Compositor),
+            opacity: Some(0.85),
+            unfocused_multiplier: Some(0.9),
+            blur: Some(true),
+            fullscreen_exempt: true,
+        },
+    };
+    let out = upsert_transparency_rule(&dirs, &user_dir, &upsert).expect("upsert mixed");
+    assert_eq!(out.kind, RuleMutationKind::WroteUserFile);
+
+    let (loaded, errs) = discover_rules_in_dirs(&dirs, Some(&user_dir));
+    assert!(errs.is_empty());
+    let mixed = loaded.iter().find(|r| r.id() == "mixed").expect("mixed");
+    assert!(mixed.config.placement.is_some());
+    assert!(mixed.config.hdr.is_some());
+    assert_eq!(
+        mixed.config.transparency.as_ref().and_then(|t| t.opacity),
+        Some(0.85)
+    );
+
+    let cleared = clear_transparency_rule(&dirs, &user_dir, "mixed").expect("clear mixed");
+    assert_eq!(cleared.kind, RuleMutationKind::WroteUserFile);
+    assert!(user_dir.join("mixed.toml").is_file());
+    let (after_clear, errs) = discover_rules_in_dirs(&dirs, Some(&user_dir));
+    assert!(errs.is_empty());
+    let mixed = after_clear
+        .iter()
+        .find(|r| r.id() == "mixed")
+        .expect("mixed retained");
+    assert!(mixed.config.transparency.is_none());
+    assert!(mixed.config.placement.is_some());
+    assert!(mixed.config.hdr.is_some());
+
+    let user_only = TransparencyRuleUpsert {
+        id: "foot-glass".to_owned(),
+        label: Some("Foot".to_owned()),
+        priority: Some(5),
+        enabled: Some(true),
+        matcher: Some(WindowRuleMatch {
+            app_id: Some(MatchPattern::Exact("foot".to_owned())),
+            ..WindowRuleMatch::default()
+        }),
+        transparency: TransparencyRuleSection {
+            mode: Some(TransparencyMode::Native),
+            opacity: None,
+            unfocused_multiplier: None,
+            blur: Some(true),
+            fullscreen_exempt: true,
+        },
+    };
+    upsert_transparency_rule(&dirs, &user_dir, &user_only).expect("upsert user-only");
+    assert!(user_dir.join("foot-glass.toml").is_file());
+    let removed = clear_transparency_rule(&dirs, &user_dir, "foot-glass").expect("clear user-only");
+    assert_eq!(removed.kind, RuleMutationKind::RemovedUserFile);
+    assert!(!user_dir.join("foot-glass.toml").exists());
+}
+
+#[test]
+fn clearing_or_suppressing_bundled_rules_writes_enabled_false_override() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let sys_dir = tmp.path().join("sys");
+    let user_dir = tmp.path().join("user");
+    fs::create_dir_all(&sys_dir).expect("mkdir sys");
+    fs::create_dir_all(&user_dir).expect("mkdir user");
+    let dirs = vec![sys_dir.clone(), user_dir.clone()];
+
+    fs::write(
+        sys_dir.join("sys-glass.toml"),
+        r#"
+[match]
+app_id = { mode = "exact", value = "kitty" }
+
+[transparency]
+opacity = 0.9
+blur = true
+"#,
+    )
+    .expect("write sys-glass");
+    fs::write(
+        sys_dir.join("sys-mixed.toml"),
+        r#"
+[match]
+app_id = { mode = "exact", value = "com.example.Mixed" }
+
+[placement]
+floating = true
+
+[transparency]
+opacity = 0.85
+"#,
+    )
+    .expect("write sys-mixed");
+
+    let suppressed =
+        clear_transparency_rule(&dirs, &user_dir, "sys-glass").expect("clear sys-glass");
+    assert_eq!(suppressed.kind, RuleMutationKind::SuppressedSystemRule);
+    let (rules, errs) = discover_rules_in_dirs(&dirs, Some(&user_dir));
+    assert!(errs.is_empty());
+    let sys_glass = rules.iter().find(|r| r.id() == "sys-glass").expect("rule");
+    assert!(!sys_glass.enabled());
+    assert_eq!(sys_glass.layer, RuleSourceLayer::User);
+
+    let cleared_mixed =
+        clear_transparency_rule(&dirs, &user_dir, "sys-mixed").expect("clear sys-mixed");
+    assert_eq!(cleared_mixed.kind, RuleMutationKind::WroteUserFile);
+    let (rules, errs) = discover_rules_in_dirs(&dirs, Some(&user_dir));
+    assert!(errs.is_empty());
+    let sys_mixed = rules.iter().find(|r| r.id() == "sys-mixed").expect("rule");
+    assert!(sys_mixed.enabled());
+    assert!(sys_mixed.config.placement.is_some());
+    assert!(sys_mixed.config.transparency.is_none());
+
+    let explicit_suppress = suppress_rule(&dirs, &user_dir, "sys-mixed").expect("suppress");
+    assert_eq!(
+        explicit_suppress.kind,
+        RuleMutationKind::SuppressedSystemRule
+    );
+    let (rules, _) = discover_rules_in_dirs(&dirs, Some(&user_dir));
+    assert!(
+        !rules
+            .iter()
+            .find(|r| r.id() == "sys-mixed")
+            .expect("r")
+            .enabled()
+    );
+}

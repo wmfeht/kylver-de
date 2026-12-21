@@ -274,6 +274,13 @@ fn build_scanout_candidate(
     let requires_explicit_sync = crate::syncobj::surface_sync_points(&wl_surface)
         .acquire_point
         .is_some();
+    let is_focused = ctx.state.core.focused_window() == Some(win_id);
+    let is_fullscreen = ctx.state.core.window(win_id).is_some_and(|w| w.fullscreen);
+    let transparency = ctx
+        .state
+        .resolve_window_transparency(win_id, is_focused, is_fullscreen);
+    let effective_opacity = transparency.combined_opacity(pose.opacity);
+    let is_opaque = info.is_opaque && !transparency.forces_compositing();
 
     Some(ScanoutCandidateSurface {
         window_id: win_id,
@@ -281,8 +288,8 @@ fn build_scanout_candidate(
         rect: phys_rect,
         scale: pose.scale,
         rotation: pose.rotation,
-        opacity: pose.opacity,
-        is_opaque: info.is_opaque,
+        opacity: effective_opacity,
+        is_opaque,
         fourcc: info.fourcc,
         modifier: info.modifier,
         buffer_transform: info.buffer_transform,

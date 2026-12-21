@@ -59,9 +59,11 @@ pub use presets::{
     tokyo_night,
 };
 pub use rules::{
-    HdrRuleSection, PlacementRuleSection, RuleLoadError, RuleMeta, RuleSourceLayer,
-    TransparencyMode, TransparencyRuleSection, WindowRule, WindowRuleConfig, WindowRuleMatch,
-    WindowRuleStore, discover_rules_in_dirs,
+    HdrRuleSection, PlacementRuleSection, RuleLoadError, RuleMeta, RuleMutationKind,
+    RuleMutationOutcome, RulePersistError, RuleSourceLayer, TransparencyMode,
+    TransparencyRuleSection, TransparencyRuleUpsert, WindowRule, WindowRuleConfig, WindowRuleMatch,
+    WindowRuleStore, clear_transparency_rule, discover_rules_in_dirs, has_any_domain_section,
+    rule_file_path, sanitize_rule_id, suppress_rule, upsert_transparency_rule,
 };
 pub use tokens::{
     BorderTokens, DEFAULT_DECORATION_ID, DEFAULT_WINDOW_INNER_GAP, DEFAULT_WINDOW_OUTER_GAP,

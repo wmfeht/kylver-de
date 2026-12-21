@@ -1,0 +1,453 @@
+// SPDX-License-Identifier: MIT
+
+use std::rc::Rc;
+
+use kylver_kit::{IconName, KylverLook};
+use kylver_protocol::ipc::WindowRuleSummary;
+use kylver_tokens::{RuleSourceLayer, TransparencyMode, hdr::MatchPattern};
+use rune::{El, Tx, col, row, text};
+
+use crate::controls::{
+    BadgeTone, OwnedSegmentChoice, PickHandler, RowSpec, action_button, badge_pill,
+    danger_action_button, group_card, keyed_draft_text_field, option_row, row_desc_font,
+    row_title_font, segmented_toggles_owned, switch_control,
+};
+use crate::state::SettingsState;
+
+fn match_summary(rule: &WindowRuleSummary) -> String {
+    let mut parts = Vec::new();
+    match &rule.config.matcher.app_id {
+        Some(MatchPattern::Exact(v)) => parts.push(format!("app_id = {v}")),
+        Some(MatchPattern::Glob(v)) => parts.push(format!("app_id ~ {v}")),
+        None => {}
+    }
+    match &rule.config.matcher.title {
+        Some(MatchPattern::Exact(v)) => parts.push(format!("title = {v}")),
+        Some(MatchPattern::Glob(v)) => parts.push(format!("title ~ {v}")),
+        None => {}
+    }
+    if parts.is_empty() {
+        rule.filename.clone()
+    } else {
+        parts.join(" · ")
+    }
+}
+
+pub(super) fn per_app_rules_section(
+    state: &SettingsState,
+    look: &KylverLook,
+    matches: &impl Fn(&str) -> bool,
+) -> Option<El> {
+    if !matches(
+        "transparency per-application window rules app_id opacity blur native compositor fullscreen exempt rules/*.toml",
+    ) {
+        return None;
+    }
+
+    let mut rows: Vec<Option<El>> = vec![Some(toolbar_row(state, look))];
+    if state.transparency_add_open {
+        rows.push(Some(add_rule_form(state, look)));
+    }
+
+    let rules = state.transparency_rules();
+    if rules.is_empty() {
+        rows.push(Some(empty_row(look)));
+    } else {
+        for rule in rules {
+            rows.push(Some(rule_row(state, look, rule)));
+        }
+    }
+    group_card(look, rows)
+}
+
+fn toolbar_row(state: &SettingsState, look: &KylverLook) -> El {
+    let btn = action_button(
+        look,
+        "appearance-trans-rule-add-toggle".to_owned(),
+        if state.transparency_add_open {
+            "Cancel"
+        } else {
+            "+ Add App Rule"
+        },
+        Some(IconName::Plus),
+        !state.transparency_add_open,
+        false,
+        |s, _| {
+            s.transparency_add_open = !s.transparency_add_open;
+        },
+    );
+    option_row(
+        look,
+        RowSpec::new(
+            "transparency-app-rules-header",
+            "Per-application transparency rules",
+            "Unruled windows stay 100% opaque with zero blur. Rules live in ~/.config/kylver/rules/*.toml and preserve sibling [placement] and [hdr] sections.",
+        ),
+        btn,
+    )
+}
+
+fn add_rule_form(state: &SettingsState, look: &KylverLook) -> El {
+    let app_field = keyed_draft_text_field(
+        state,
+        look,
+        "trans-draft-app-id".to_owned(),
+        "Application app_id".to_owned(),
+        "app_id (e.g. foot, kitty, org.mozilla.firefox)".to_owned(),
+        260.0,
+    );
+    let label_field = keyed_draft_text_field(
+        state,
+        look,
+        "trans-draft-label".to_owned(),
+        "Rule label".to_owned(),
+        "Optional display label".to_owned(),
+        200.0,
+    );
+    let mode_choices: Vec<OwnedSegmentChoice> = [
+        ("Auto", None),
+        ("Compositor", Some(TransparencyMode::Compositor)),
+        ("Native", Some(TransparencyMode::Native)),
+    ]
+    .into_iter()
+    .map(|(lbl, mode)| {
+        let active = state.transparency_draft.mode == mode;
+        (
+            lbl.to_owned(),
+            active,
+            Rc::new(move |s: &mut SettingsState, _: &mut Tx| {
+                s.transparency_draft.mode = mode;
+            }) as PickHandler,
+        )
+    })
+    .collect();
+    let mode_strip = segmented_toggles_owned(look, "trans-draft-mode", mode_choices);
+    let blur_toggle = switch_control(
+        look,
+        "trans-draft-blur".to_owned(),
+        "Blur behind window",
+        state.transparency_draft.blur,
+        false,
+        |s, on, _| s.transparency_draft.blur = on,
+    );
+    let fs_toggle = switch_control(
+        look,
+        "trans-draft-fullscreen-exempt".to_owned(),
+        "Fullscreen exempt",
+        state.transparency_draft.fullscreen_exempt,
+        false,
+        |s, on, _| s.transparency_draft.fullscreen_exempt = on,
+    );
+    let save_btn = action_button(
+        look,
+        "appearance-trans-rule-save".to_owned(),
+        "Save Rule",
+        Some(IconName::Check),
+        true,
+        false,
+        |s, _| {
+            if let Some(edit) = s.draft_edits.get("trans-draft-app-id") {
+                s.transparency_draft.app_id = edit.text.clone();
+            }
+            if let Some(edit) = s.draft_edits.get("trans-draft-label") {
+                s.transparency_draft.label = edit.text.clone();
+            }
+            s.add_transparency_rule_from_draft();
+            if s.save_error.is_none() {
+                s.draft_edits.remove("trans-draft-app-id");
+                s.draft_edits.remove("trans-draft-label");
+            }
+        },
+    );
+
+    col()
+        .key("appearance-trans-rule-form")
+        .w_full()
+        .px(18.0)
+        .py(12.0)
+        .gap(10.0)
+        .child(row().w_full().gap(10.0).child(app_field).child(label_field))
+        .child(
+            row()
+                .w_full()
+                .gap(12.0)
+                .items_center()
+                .child(mode_strip)
+                .child(
+                    row()
+                        .gap(6.0)
+                        .items_center()
+                        .child(
+                            text("Blur")
+                                .font(row_desc_font(look))
+                                .color(look.text_muted),
+                        )
+                        .child(blur_toggle),
+                )
+                .child(
+                    row()
+                        .gap(6.0)
+                        .items_center()
+                        .child(
+                            text("Fullscreen exempt")
+                                .font(row_desc_font(look))
+                                .color(look.text_muted),
+                        )
+                        .child(fs_toggle),
+                )
+                .child(save_btn),
+        )
+}
+
+fn empty_row(look: &KylverLook) -> El {
+    row().w_full().px(18.0).py(14.0).child(
+        text(
+            "No per-application [transparency] rules configured. All client windows render opaque.",
+        )
+        .font(row_desc_font(look))
+        .color(look.text_muted),
+    )
+}
+
+fn rule_row(state: &SettingsState, look: &KylverLook, rule: &WindowRuleSummary) -> El {
+    let Some(ref trans) = rule.config.transparency else {
+        return col();
+    };
+    let rule_id = rule.id.clone();
+    let title = if rule.config.rule.label.trim().is_empty() {
+        rule.id.clone()
+    } else {
+        rule.config.rule.label.clone()
+    };
+    let subtitle = match_summary(rule);
+    let badge_label = if rule.layer == RuleSourceLayer::System {
+        "Bundled"
+    } else if !rule.config.rule.enabled {
+        "Disabled"
+    } else {
+        "User"
+    };
+    let badge_tone = if !rule.config.rule.enabled {
+        BadgeTone::Warning
+    } else if rule.layer == RuleSourceLayer::System {
+        BadgeTone::Accent
+    } else {
+        BadgeTone::Success
+    };
+
+    let mode_choices: Vec<OwnedSegmentChoice> = [
+        ("Auto", None),
+        ("Comp", Some(TransparencyMode::Compositor)),
+        ("Native", Some(TransparencyMode::Native)),
+    ]
+    .into_iter()
+    .map(|(lbl, mode)| {
+        let active = trans.mode == mode;
+        let id = rule_id.clone();
+        (
+            lbl.to_owned(),
+            active,
+            Rc::new(move |s: &mut SettingsState, _: &mut Tx| {
+                s.update_transparency_rule_section(&id, |sec| sec.mode = mode);
+            }) as PickHandler,
+        )
+    })
+    .collect();
+    let mode_strip =
+        segmented_toggles_owned(look, &format!("trans-rule-mode-{rule_id}"), mode_choices);
+
+    let blur_id = rule_id.clone();
+    let blur_switch = switch_control(
+        look,
+        format!("trans-rule-blur-{rule_id}"),
+        &format!("Blur behind {title}"),
+        trans.blur == Some(true),
+        false,
+        move |s, on, _| {
+            s.update_transparency_rule_section(&blur_id, |sec| sec.blur = Some(on));
+        },
+    );
+
+    let clear_id = rule_id.clone();
+    let remove_btn = danger_action_button(
+        look,
+        format!("trans-rule-remove-{rule_id}"),
+        "Remove",
+        Some(IconName::Trash),
+        false,
+        move |s, _| {
+            s.clear_transparency_rule(&clear_id);
+        },
+    );
+
+    let opacity_text = trans
+        .opacity
+        .map_or_else(|| "theme".to_owned(), |v| format!("{:.0}%", v * 100.0));
+    let _ = state;
+
+    row()
+        .key(format!("trans-rule-row-{rule_id}"))
+        .w_full()
+        .px(18.0)
+        .py(12.0)
+        .gap(12.0)
+        .items_center()
+        .justify_between()
+        .child(
+            col()
+                .gap(3.0)
+                .child(
+                    row()
+                        .gap(8.0)
+                        .items_center()
+                        .child(text(title).font(row_title_font(look)).color(look.text_base))
+                        .child(badge_pill(look, badge_label, badge_tone))
+                        .child(
+                            text(opacity_text)
+                                .font(row_desc_font(look))
+                                .color(look.text_muted),
+                        ),
+                )
+                .child(
+                    text(subtitle)
+                        .font(row_desc_font(look))
+                        .color(look.text_muted),
+                ),
+        )
+        .child(
+            row()
+                .gap(10.0)
+                .items_center()
+                .child(mode_strip)
+                .child(blur_switch)
+                .child(remove_btn),
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use kylver_tokens::{
+        HdrRuleSection, PlacementRuleSection, RuleMeta, TransparencyRuleSection, WindowRuleConfig,
+        WindowRuleMatch,
+    };
+
+    use crate::host::InMemorySettingsHost;
+    use crate::pages::appearance::matches_search;
+    use crate::state::SettingsPage;
+
+    use super::*;
+
+    #[test]
+    fn transparency_rules_add_edit_clear_and_suppress_lifecycle() {
+        let host = Arc::new(InMemorySettingsHost::default());
+        host.set_window_rules(vec![
+            WindowRuleSummary {
+                id: "mixed".to_owned(),
+                filename: "mixed.toml".to_owned(),
+                layer: RuleSourceLayer::User,
+                config: WindowRuleConfig {
+                    rule: RuleMeta {
+                        id: "mixed".to_owned(),
+                        label: "Mixed".to_owned(),
+                        enabled: true,
+                        priority: 0,
+                    },
+                    matcher: WindowRuleMatch {
+                        app_id: Some(MatchPattern::Exact("org.example.Mixed".to_owned())),
+                        ..WindowRuleMatch::default()
+                    },
+                    placement: Some(PlacementRuleSection {
+                        floating: Some(true),
+                        ..PlacementRuleSection::default()
+                    }),
+                    transparency: Some(TransparencyRuleSection {
+                        mode: Some(TransparencyMode::Compositor),
+                        opacity: Some(0.85),
+                        unfocused_multiplier: Some(0.9),
+                        blur: Some(true),
+                        fullscreen_exempt: true,
+                    }),
+                    hdr: Some(HdrRuleSection::default()),
+                },
+            },
+            WindowRuleSummary {
+                id: "sys-glass".to_owned(),
+                filename: "sys-glass.toml".to_owned(),
+                layer: RuleSourceLayer::System,
+                config: WindowRuleConfig {
+                    rule: RuleMeta {
+                        id: "sys-glass".to_owned(),
+                        label: "Sys Glass".to_owned(),
+                        enabled: true,
+                        priority: 0,
+                    },
+                    matcher: WindowRuleMatch {
+                        app_id: Some(MatchPattern::Exact("kitty".to_owned())),
+                        ..WindowRuleMatch::default()
+                    },
+                    placement: None,
+                    transparency: Some(TransparencyRuleSection {
+                        mode: Some(TransparencyMode::Native),
+                        blur: Some(true),
+                        ..TransparencyRuleSection::default()
+                    }),
+                    hdr: None,
+                },
+            },
+        ]);
+
+        let mut state = SettingsState::new(host, SettingsPage::Appearance);
+        assert!(matches_search(&state, "per-application"));
+        assert!(matches_search(&state, "fullscreen exempt"));
+        assert_eq!(state.transparency_rules().len(), 2);
+
+        state.transparency_draft.app_id = "foot".to_owned();
+        state.transparency_draft.label = "Foot Terminal".to_owned();
+        state.transparency_draft.mode = Some(TransparencyMode::Native);
+        state.transparency_draft.blur = true;
+        state.add_transparency_rule_from_draft();
+        assert!(state.save_error.is_none());
+        assert_eq!(state.transparency_rules().len(), 3);
+
+        // Toggle blur off on mixed while preserving sibling placement & hdr.
+        state.update_transparency_rule_section("mixed", |sec| sec.blur = Some(false));
+        let mixed = state
+            .window_rules
+            .iter()
+            .find(|r| r.id == "mixed")
+            .expect("mixed");
+        assert!(mixed.config.placement.is_some());
+        assert!(mixed.config.hdr.is_some());
+        assert_eq!(
+            mixed.config.transparency.as_ref().and_then(|t| t.blur),
+            Some(false)
+        );
+
+        // Clearing mixed removes only [transparency], keeping [placement] & [hdr].
+        state.clear_transparency_rule("mixed");
+        let mixed = state
+            .window_rules
+            .iter()
+            .find(|r| r.id == "mixed")
+            .expect("mixed kept");
+        assert!(mixed.config.transparency.is_none());
+        assert!(mixed.config.placement.is_some());
+        assert!(mixed.config.hdr.is_some());
+
+        // Clearing user-only rule deletes it outright.
+        state.clear_transparency_rule("foot");
+        assert!(state.window_rules.iter().all(|r| r.id != "foot"));
+
+        // Clearing bundled transparency-only rule suppresses it with enabled = false.
+        state.clear_transparency_rule("sys-glass");
+        let sys_glass = state
+            .window_rules
+            .iter()
+            .find(|r| r.id == "sys-glass")
+            .expect("sys-glass suppressed");
+        assert!(!sys_glass.config.rule.enabled);
+        assert_eq!(sys_glass.layer, RuleSourceLayer::User);
+    }
+}

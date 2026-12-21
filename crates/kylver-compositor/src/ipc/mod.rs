@@ -17,6 +17,7 @@ mod layout;
 mod monitors;
 mod overview;
 mod query_commands;
+mod rules;
 mod server;
 mod session;
 mod shell;

@@ -307,6 +307,14 @@ fn build_window_chrome_element(
         &mut chrome_hash,
         u64::from(input.state.has_active_modal_child(item.id)),
     );
+    fnv1a_mix_u64(
+        &mut chrome_hash,
+        u64::from(item.transparency.opacity_multiplier.to_bits()),
+    );
+    fnv1a_mix_u64(&mut chrome_hash, u64::from(item.transparency.blur_enabled));
+    fnv1a_mix_u64(&mut chrome_hash, u64::from(item.transparency.blur_px));
+    fnv1a_mix_u64(&mut chrome_hash, u64::from(item.floating));
+    fnv1a_mix_u64(&mut chrome_hash, u64::from(item.fullscreen));
     if let Some(ssd) = pending_ssd {
         fnv1a_mix_u64(&mut chrome_hash, ssd.content_revision);
         let win_is_hdr = window_is_native_hdr(input.state, ssd.window_id, input.hdr_ctx.output_id);
@@ -329,11 +337,25 @@ fn build_window_chrome_element(
     let proj = input.projection();
     let chrome_bounds = proj.project_rect(chrome_logical)?;
     let content_bounds = proj.project_rect(content_rect);
+    let blur_halo_bounds = (item.floating
+        && !item.in_overview
+        && item.transparency.blur_enabled
+        && item.transparency.blur_px > 0)
+        .then(|| {
+            let pad = item.transparency.blur_px as f32 + 2.0;
+            Rect::new(
+                content_rect.x - pad,
+                content_rect.y - pad,
+                content_rect.width + pad * 2.0,
+                content_rect.height + pad * 2.0,
+            )
+        })
+        .and_then(|r| proj.project_rect(r));
     Some(TrackedDamageElement {
         key: DamageElementKey::WindowChrome(item.id.0),
         visual_bounds: chrome_bounds,
         content_bounds,
-        blur_halo_bounds: None,
+        blur_halo_bounds,
         state_hash: chrome_hash,
         surface_commit: None,
         committed_damage: None,
@@ -342,10 +364,10 @@ fn build_window_chrome_element(
 
 fn push_rune_window_damage_element(
     input: &DamageSnapshotInput<'_>,
-    win_and_surf: (WindowId, &WlSurface, Rect),
+    win_and_surf: (WindowId, &WlSurface, Rect, f32),
     out: &mut Vec<TrackedDamageElement>,
 ) -> bool {
-    let (win_id, wl_surface, content_rect) = win_and_surf;
+    let (win_id, wl_surface, content_rect, opacity) = win_and_surf;
     let Some(rune_surf) = input.state.rune_surfaces.surface(&wl_surface.id()) else {
         return false;
     };
@@ -362,6 +384,7 @@ fn push_rune_window_damage_element(
         &mut rune_hash,
         panel_surf.last_frame_seq().map_or(u64::MAX, u64::from),
     );
+    fnv1a_mix_u64(&mut rune_hash, u64::from(opacity.to_bits()));
     let color_uniforms =
         input
             .hdr_ctx
@@ -430,7 +453,16 @@ fn push_window_surface_elements(
         return;
     };
     if matches!(window, ManagedWindow::Wayland(_))
-        && push_rune_window_damage_element(input, (win_id, &wl_surface, layout.content_rect), out)
+        && push_rune_window_damage_element(
+            input,
+            (
+                win_id,
+                &wl_surface,
+                layout.content_rect,
+                layout.pose.opacity,
+            ),
+            out,
+        )
     {
         return;
     }
@@ -519,8 +551,10 @@ fn push_single_managed_window_damage(
         item.committed_size,
         input.state.content_resize_anchor(item.id),
     );
+    let mut surface_pose = effective_pose;
+    surface_pose.opacity = item.transparency.combined_opacity(surface_pose.opacity);
     let layout = SurfaceQuadLayout {
-        pose: &effective_pose,
+        pose: &surface_pose,
         content_rect,
         clipped_content_rect: content_rect,
         content_radius_px,

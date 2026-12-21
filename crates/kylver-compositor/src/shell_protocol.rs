@@ -119,6 +119,14 @@ impl ShellProtocolState {
         self.managers.iter().any(|(_, mgr)| mgr.is_alive())
     }
 
+    #[must_use]
+    pub fn is_shell_client(&self, client: &smithay::reexports::wayland_server::Client) -> bool {
+        let id = client.id();
+        self.managers
+            .iter()
+            .any(|(cid, mgr)| *cid == id && mgr.is_alive())
+    }
+
     /// Returns `true` when a connected `kylver-shell` client has mounted at least one panel.
     #[must_use]
     pub fn has_mounted_panels(&self) -> bool {

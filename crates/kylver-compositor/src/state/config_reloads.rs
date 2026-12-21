@@ -264,6 +264,7 @@ impl KylverState {
         self.poll_input_watcher();
         self.poll_hdr_watcher();
         self.poll_rules_watcher();
+        let _ = self.refresh_sync_opacity_plugins_if_changed();
 
         if self
             .shell_config_watcher

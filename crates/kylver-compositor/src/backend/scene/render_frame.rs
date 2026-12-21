@@ -278,6 +278,7 @@ fn build_window_emit_ctx<'a, 's>(
     state_and_panels: (&'s KylverState, &'s MemfdPanelHost),
     prepared: &'a PreparedFrameScene,
     ov_ctx: &OverviewEmitCtx<'_>,
+    wallpaper_blur_view_id: Option<u64>,
 ) -> WindowEmitCtx<'a, 's>
 where
     'a: 's,
@@ -320,6 +321,8 @@ where
         ),
         drop_preview_color: prepared.colors.drop_preview_color,
         grabbed_id: state.core.grabbed_window(),
+        wallpaper_blur_view_id,
+        clear_color: prepared.colors.clear_color,
     }
 }
 
@@ -399,9 +402,10 @@ impl StageBSceneHost {
             &'a PreparedFrameScene,
             wgpu::TextureFormat,
             StageBRenderOptions,
+            Option<u64>,
         ),
     ) -> (Vec<SceneItem<'a>>, Vec<PlannedPanelBackdrop>) {
-        let (prepared, target_format, options) = prepared_and_fmt;
+        let (prepared, target_format, options, wallpaper_blur_view_id) = prepared_and_fmt;
         let isolating_window = options.only_window.is_some();
         let deco_external_gens: Vec<(u64, u64)> = self
             .deco_view_ids
@@ -439,9 +443,20 @@ impl StageBSceneHost {
 
         let ov_ctx = build_overview_emit_ctx(self, state, prepared, isolating_window);
         emit_overview_backdrop_and_stage(&mut pending_items, &ov_ctx);
-        let win_ctx = build_window_emit_ctx(self, (state, panel_host_ref), prepared, &ov_ctx);
-        let drop_emitted =
-            emit_managed_windows_layer(&mut pending_items, &win_ctx, &prepared.ordered_windows);
+        let win_ctx = build_window_emit_ctx(
+            self,
+            (state, panel_host_ref),
+            prepared,
+            &ov_ctx,
+            wallpaper_blur_view_id,
+        );
+        let drop_emitted = emit_managed_windows_layer(
+            &mut pending_items,
+            &win_ctx,
+            &prepared.ordered_windows,
+            &panel_ctx,
+            &mut planned_backdrops,
+        );
         emit_overview_card_labels(&mut pending_items, &ov_ctx, &prepared.ordered_windows);
         if !drop_emitted && let Some(preview_rect) = win_ctx.drop_preview_rect {
             pending_items.push(SceneItem::SolidRect {
@@ -686,10 +701,33 @@ impl StageBSceneHost {
         } else {
             req.target.format
         };
+        let (wallpaper_blur_view_id, wallpaper_blur_stats) = if req.options.only_window.is_none() {
+            self.wallpaper_blurs.ensure_for_output(
+                prepared.viewport.scene_output_id,
+                &prepared.ordered_windows,
+                &prepared.wallpaper_draws,
+                self.wallpapers
+                    .generations(prepared.viewport.scene_output_id),
+                &self.shm_cache,
+                &mut self.backdrop_blur,
+                ctx,
+                encoder,
+                scene_target_format,
+                prepared.viewport.scene_phys_size,
+                prepared.hdr_ctx.blur_color_target(),
+            )?
+        } else {
+            (None, BlurPassStats::default())
+        };
         let (pending_items, planned_backdrops) = self.collect_stage1_items(
             state,
             panel_host_ref,
-            (&prepared, scene_target_format, req.options),
+            (
+                &prepared,
+                scene_target_format,
+                req.options,
+                wallpaper_blur_view_id,
+            ),
         );
 
         let any_dirty_backdrop = planned_backdrops.iter().any(|b| b.cached_hit.is_none());
@@ -799,12 +837,14 @@ impl StageBSceneHost {
                 )
             };
         let dirty_panels_encoded = prepared.dirty_panels_encoded;
+        let mut combined_blur_stats = wallpaper_blur_stats;
+        combined_blur_stats.accumulate(total_blur_stats);
         self.restore_prepared_scratch(prepared, drawn_dmabuf_set);
         let scene_passes_encoded = base_passes + extra_passes?;
         Ok((
             drawn_dmabuf_ids,
             scene_passes_encoded,
-            total_blur_stats,
+            combined_blur_stats,
             use_intermediate,
             dirty_panels_encoded,
         ))

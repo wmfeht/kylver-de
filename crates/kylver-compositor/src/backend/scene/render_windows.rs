@@ -7,8 +7,8 @@ use std::collections::HashMap;
 
 use kylver_core::{Rect, Size, WindowId, WindowPose};
 use kylver_gpu::{
-    DecorationSurfaceId, MemfdPanelHost, RoundedClipRect, SceneItem, SceneQuad, SceneTextureKey,
-    SsdDrawItem,
+    BackdropBlurRegion, BackdropCacheKey, DecorationSurfaceId, MemfdPanelHost, RoundedClipRect,
+    SceneItem, SceneQuad, SceneTextureKey, SsdDrawItem,
 };
 use kylver_ssd::{SsdInsets, SsdMetrics, SsdWindowSpec};
 use rune::render::Instance;
@@ -24,6 +24,11 @@ use crate::{
 };
 
 use super::{
+    backdrop::{
+        BackdropFingerprintCaches, BackdropFingerprintTarget, PlannedPanelBackdrop,
+        compute_panel_backdrop_fingerprint, compute_panel_logical_halo_rect,
+        panel_backdrop_logical_bounds,
+    },
     crossfade::compute_logical_pad_strips,
     decorations_quads::{
         DecorationPassDrawSpec, DecorationSubquadSpec, push_decoration_pass_items,
@@ -42,9 +47,10 @@ use super::{
         resolve_surface_logical_draw_size, screen_pose, should_snap_window_to_pixel_grid,
         snap_coord_to_physical_grid, snap_window_pose_and_content_rect, unscale_clip_for_pose,
     },
+    render_backdrop::PanelLayerPlanCtx,
     types::{
         ActiveCrossfadeDraw, MODAL_PARENT_SCRIM_COLOR, PendingSsdDraw, SyncedSurfaceBuffers,
-        WindowDecorationPlan,
+        WindowDecorationPlan, window_backdrop_panel_id,
     },
     window_layout::OrderedVisibleWindow,
 };
@@ -72,6 +78,8 @@ pub(super) struct WindowEmitCtx<'a, 's> {
     pub(super) drop_preview_rect: Option<Rect>,
     pub(super) drop_preview_color: [f32; 4],
     pub(super) grabbed_id: Option<WindowId>,
+    pub(super) wallpaper_blur_view_id: Option<u64>,
+    pub(super) clear_color: [f32; 4],
 }
 
 struct WindowGeometryPrep<'a> {
@@ -258,6 +266,7 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
         &self,
         items: &mut Vec<SceneItem<'_>>,
         win_and_size: (WindowId, Size),
+        surface_pose: &WindowPose,
         prep_and_clip: (&WindowGeometryPrep<'_>, Rect),
     ) {
         let (win_id, committed_size) = win_and_size;
@@ -278,7 +287,7 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
             self.state.content_resize_anchor(win_id),
         );
         let layout = SurfaceQuadLayout {
-            pose: &prep.pose,
+            pose: surface_pose,
             content_rect: prep.content_rect,
             clipped_content_rect,
             content_radius_px: prep.content_radius_px,
@@ -299,6 +308,7 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
         &self,
         items: &mut Vec<SceneItem<'_>>,
         win_id: WindowId,
+        surface_pose: &WindowPose,
         prep_and_clip: (&WindowGeometryPrep<'_>, Rect),
     ) {
         let (prep, clipped_content_rect) = prep_and_clip;
@@ -316,7 +326,7 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
         if let Some((final_rect, final_uv)) =
             clip_rect_with_uv(draw_rect, uv_rect, clipped_content_rect)
         {
-            let mut quad = SceneQuad::new(child_pose_sharing_pivot(&prep.pose, final_rect));
+            let mut quad = SceneQuad::new(child_pose_sharing_pivot(surface_pose, final_rect));
             if prep.content_radius_px > 0.0 {
                 quad.clip_rect = Some(RoundedClipRect::new(
                     prep.content_rect,
@@ -324,7 +334,7 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
                 ));
             }
             quad.uv_rect = final_uv;
-            quad.opacity_override = Some(fade.alpha * prep.pose.opacity);
+            quad.opacity_override = Some(fade.alpha * surface_pose.opacity);
             let win_cfg = self.hdr_ctx.window_configs(self.state, win_id);
             quad.color_uniforms = self.hdr_ctx.resolve_color_uniforms_from_meta(
                 Some(win_cfg),
@@ -470,11 +480,122 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
         }
     }
 
+    fn push_tiled_wallpaper_blur_quad(
+        &self,
+        items: &mut Vec<SceneItem<'_>>,
+        prep: &WindowGeometryPrep<'_>,
+        clipped: Rect,
+    ) {
+        let clip_rect = (prep.content_radius_px > 0.0)
+            .then(|| RoundedClipRect::new(prep.content_rect, prep.content_radius_px));
+        if let Some(view_id) = self.wallpaper_blur_view_id {
+            let [out_w, out_h] = self.viewport.src_logical_size;
+            let inv_w = 1.0 / out_w.max(1.0);
+            let inv_h = 1.0 / out_h.max(1.0);
+            let uv_x = (clipped.x * inv_w).clamp(0.0, 1.0);
+            let uv_y = (clipped.y * inv_h).clamp(0.0, 1.0);
+            let uv_w = (clipped.width * inv_w).clamp(0.0, (1.0 - uv_x).max(0.0));
+            let uv_h = (clipped.height * inv_h).clamp(0.0, (1.0 - uv_y).max(0.0));
+            let mut quad = SceneQuad::new(child_pose_sharing_pivot(&prep.pose, clipped));
+            quad.uv_rect = Rect::new(uv_x, uv_y, uv_w, uv_h);
+            quad.clip_rect = clip_rect;
+            items.push(SceneItem::TexturedQuad {
+                texture: SceneTextureKey::ExternalView(view_id),
+                quad,
+            });
+            return;
+        }
+        items.push(SceneItem::SolidRect {
+            pose: child_pose_sharing_pivot(&prep.pose, clipped),
+            corner_radius_px: 0.0,
+            color: self.clear_color,
+            clip_rect,
+            color_uniforms: None,
+        });
+    }
+
+    fn push_floating_window_backdrop(
+        &self,
+        backdrop_ctx: &PanelLayerPlanCtx<'_>,
+        item: &OrderedVisibleWindow,
+        prep: &WindowGeometryPrep<'_>,
+        prior_items: &[SceneItem<'_>],
+        planned_backdrops: &mut Vec<PlannedPanelBackdrop>,
+    ) {
+        let axis_aligned_unscaled =
+            prep.pose.rotation == 0.0 && (prep.pose.scale - 1.0).abs() <= 1e-3;
+        let has_area = prep.content_rect.width > 0.0 && prep.content_rect.height > 0.0;
+        if !axis_aligned_unscaled || !has_area || prep.pose.opacity <= 0.01 {
+            return;
+        }
+        let geom = &backdrop_ctx.geometry;
+        let blur_region = BackdropBlurRegion {
+            rect: prep.content_rect,
+            corner_radius_px: prep.content_radius_px,
+            blur_px: item.transparency.blur_px,
+            opacity_u8: 0,
+            tint_rgba: [0.0; 4],
+            shadow_radius_px: 0.0,
+            shadow_offset: [0.0, 0.0],
+            shadow_color: [0.0; 4],
+        };
+        let cache_key = BackdropCacheKey::with_region(
+            backdrop_ctx.output_id_raw,
+            window_backdrop_panel_id(item.id),
+            0,
+        );
+        let phys_region = blur_region.to_physical_transformed(
+            geom.src_logical_size,
+            geom.scene_phys_size,
+            geom.scene_scale,
+            geom.scene_transform,
+        );
+        let logical_halo_rect =
+            compute_panel_logical_halo_rect(&blur_region, phys_region.blur_px, geom);
+        let caches = BackdropFingerprintCaches {
+            dmabuf_cache: &backdrop_ctx.host.dmabuf_cache,
+            shm_cache: &backdrop_ctx.host.shm_cache,
+            buffer_commit_revs: &backdrop_ctx.host.buffer_commit_revs,
+            wallpaper_slots: backdrop_ctx
+                .host
+                .wallpapers
+                .slots(kylver_core::OutputId(backdrop_ctx.output_id_raw)),
+            cursor_generation: backdrop_ctx.host.cursor_generation,
+            panel_host: backdrop_ctx.panel_host,
+            deco_external_gens: backdrop_ctx.deco_external_gens,
+            deco_content_revs: &backdrop_ctx.host.deco_content_revs,
+        };
+        let target = BackdropFingerprintTarget {
+            phys_region: &phys_region,
+            logical_halo_rect,
+            prior_items,
+            prior_backdrops: planned_backdrops,
+        };
+        let fingerprint = compute_panel_backdrop_fingerprint(geom, &target, &caches);
+        let cached_hit = backdrop_ctx.host.backdrop_blur.lookup_cached_backdrop(
+            cache_key,
+            geom.target_format,
+            geom.scene_phys_size,
+            &phys_region,
+            fingerprint,
+        );
+        planned_backdrops.push(PlannedPanelBackdrop {
+            insert_before_item: prior_items.len(),
+            cache_key,
+            phys_region,
+            logical_output_bounds: panel_backdrop_logical_bounds(&blur_region),
+            fingerprint,
+            cached_hit,
+        });
+    }
+
     fn emit_single_managed_window(
         &self,
         items: &mut Vec<SceneItem<'a>>,
         item: &OrderedVisibleWindow,
         drop_preview_emitted: &mut bool,
+        backdrop_ctx: &PanelLayerPlanCtx<'_>,
+        planned_backdrops: &mut Vec<PlannedPanelBackdrop>,
     ) {
         let Some(prep) = self.prepare_window_geometry(item) else {
             return;
@@ -492,12 +613,32 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
             (&prep, content_viewport_clip),
         );
         if let Some(clipped) = clip_rect_optional(prep.content_rect, content_viewport_clip) {
+            let wants_blur = !item.in_overview
+                && !self.isolating_window
+                && item.transparency.blur_enabled
+                && item.transparency.blur_px > 0;
+            if wants_blur {
+                if item.floating {
+                    self.push_floating_window_backdrop(
+                        backdrop_ctx,
+                        item,
+                        &prep,
+                        items,
+                        planned_backdrops,
+                    );
+                } else {
+                    self.push_tiled_wallpaper_blur_quad(items, &prep, clipped);
+                }
+            }
+            let mut surface_pose = prep.pose.clone();
+            surface_pose.opacity = item.transparency.combined_opacity(surface_pose.opacity);
             self.push_window_client_surfaces(
                 items,
                 (item.id, item.committed_size),
+                &surface_pose,
                 (&prep, clipped),
             );
-            self.push_window_resize_crossfade(items, item.id, (&prep, clipped));
+            self.push_window_resize_crossfade(items, item.id, &surface_pose, (&prep, clipped));
         }
         self.push_window_chrome_and_modal_scrim(items, item, (&prep, content_viewport_clip));
     }
@@ -506,10 +647,18 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
         &self,
         items: &mut Vec<SceneItem<'a>>,
         ordered_windows: &[OrderedVisibleWindow],
+        backdrop_ctx: &PanelLayerPlanCtx<'_>,
+        planned_backdrops: &mut Vec<PlannedPanelBackdrop>,
     ) -> bool {
         let mut drop_preview_emitted = false;
         for item in ordered_windows {
-            self.emit_single_managed_window(items, item, &mut drop_preview_emitted);
+            self.emit_single_managed_window(
+                items,
+                item,
+                &mut drop_preview_emitted,
+                backdrop_ctx,
+                planned_backdrops,
+            );
         }
         drop_preview_emitted
     }
@@ -648,8 +797,10 @@ pub(super) fn emit_managed_windows_layer<'a>(
     items: &mut Vec<SceneItem<'a>>,
     ctx: &WindowEmitCtx<'a, '_>,
     ordered_windows: &[OrderedVisibleWindow],
+    backdrop_ctx: &PanelLayerPlanCtx<'_>,
+    planned_backdrops: &mut Vec<PlannedPanelBackdrop>,
 ) -> bool {
-    ctx.emit_managed_windows(items, ordered_windows)
+    ctx.emit_managed_windows(items, ordered_windows, backdrop_ctx, planned_backdrops)
 }
 
 /// Emits Layer 5 `xdg_popup` trees anchored to each window's SSD content origin.

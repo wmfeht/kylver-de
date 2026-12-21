@@ -8,6 +8,7 @@ mod hdr;
 mod input;
 mod layout_decoration;
 mod monitor;
+mod rules;
 mod session;
 mod status;
 mod sync;
@@ -108,6 +109,7 @@ fn format_human(request: &ControlRequest, message: Option<&str>, data: Option<&V
         } => input::format_input_layout_change(request, message, data),
         ControlRequest::Sync { command } => sync::format_sync_response(command, message, data),
         ControlRequest::Hdr { command } => hdr::format_hdr_response(command, message, data),
+        ControlRequest::Rules { command } => rules::format_rules_response(command, message, data),
         _ => format_action_confirmation(request, message, data),
     }
 }

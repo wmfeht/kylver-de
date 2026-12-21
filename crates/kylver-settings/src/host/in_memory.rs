@@ -3,7 +3,9 @@
 //! Deterministic settings state and observation of recorded host calls.
 
 use kylver_luau::KeybindOverrides;
-use kylver_protocol::ipc::{HdrCommand, MonitorCommand, OutputSummary, WindowSummary};
+use kylver_protocol::ipc::{
+    HdrCommand, MonitorCommand, OutputSummary, WindowRuleSummary, WindowSummary,
+};
 use kylver_services::{
     AutostartEntry, BluetoothSnapshot, EditorTarget, PipeWireSnapshot, ShellConfig,
     SyncPluginDescriptor,
@@ -33,6 +35,7 @@ pub(super) mod maintenance;
 pub(super) mod network;
 pub(super) mod notifications;
 pub(super) mod power;
+pub(super) mod rules;
 pub(super) mod shell;
 pub(super) mod sync;
 pub(super) mod themes;
@@ -82,6 +85,7 @@ struct InMemoryInner {
     sync_preview_calls: Vec<Option<String>>,
     monitor_commands: Vec<MonitorCommand>,
     hdr_commands: Vec<HdrCommand>,
+    window_rules: Vec<WindowRuleSummary>,
     fail_monitor_set_for: BTreeMap<String, String>,
     fail_confirm_monitors: BTreeMap<String, String>,
     fail_revert_monitors: BTreeMap<String, String>,
@@ -301,6 +305,11 @@ impl InMemorySettingsHost {
     /// `take_brightness_errors()` call (`None` for backlight, `Some(connector)` for DDC/CI).
     pub fn push_async_brightness_error(&self, target: Option<String>, message: String) {
         self.lock().async_brightness_errors.push((target, message));
+    }
+
+    /// Replaces the in-memory `rules/*.toml` fixture list for headless tests.
+    pub fn set_window_rules(&self, rules: Vec<WindowRuleSummary>) {
+        self.lock().window_rules = rules;
     }
 
     /// Overrides whether the host reports an active optimistic brightness hold for `target`

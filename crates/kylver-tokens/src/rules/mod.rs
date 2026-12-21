@@ -13,8 +13,15 @@ use crate::{
     paths::{default_rules_dirs, user_rules_dir},
 };
 
+mod persist;
 #[cfg(test)]
 mod tests;
+
+pub use persist::{
+    RuleMutationKind, RuleMutationOutcome, RulePersistError, TransparencyRuleUpsert,
+    clear_transparency_rule, has_any_domain_section, rule_file_path, sanitize_rule_id,
+    suppress_rule, upsert_transparency_rule,
+};
 
 const fn default_true() -> bool {
     true
@@ -165,7 +172,8 @@ pub struct WindowRuleConfig {
     pub hdr: Option<HdrRuleSection>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum RuleSourceLayer {
     System,
     User,
