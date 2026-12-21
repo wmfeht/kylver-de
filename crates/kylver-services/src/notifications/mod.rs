@@ -265,6 +265,25 @@ impl NotificationService {
         )
     }
 
+    pub fn mark_read(&self, id: u32) -> bool {
+        self.update_store(
+            |store| store.mark_read(id),
+            Some(&self.inner.persist_wakeup),
+        )
+    }
+
+    pub fn mark_read_ids(&self, ids: &[u32]) -> usize {
+        let mut marked = 0;
+        self.update_store(
+            |store| {
+                marked = store.mark_read_ids(ids);
+                marked > 0
+            },
+            Some(&self.inner.persist_wakeup),
+        );
+        marked
+    }
+
     /// Marks all history items read and resets `unread_count` to `0`.
     pub fn mark_all_read(&self) {
         self.update_store(
