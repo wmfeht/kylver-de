@@ -43,6 +43,11 @@ pub struct BluetoothState {
 
 impl BluetoothState {
     #[must_use]
+    pub const fn is_available(&self) -> bool {
+        self.available
+    }
+
+    #[must_use]
     pub fn from_managed_objects(objects: &ManagedObjectMap, available: bool) -> Self {
         let mut state = Self {
             available,

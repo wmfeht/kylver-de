@@ -162,6 +162,26 @@ fn error_classification_covers_rfkill_not_ready_and_daemon_gone() {
     let blocked = classify_bluez_error_msg("Adapter1.Powered", "org.bluez.Error.Blocked");
     assert!(blocked.to_string().contains("rfkill"));
 
+    let adapter_full_blocked =
+        classify_bluez_error_msg("org.bluez.Adapter1.Powered", "org.bluez.Error.Blocked");
+    assert!(adapter_full_blocked.to_string().contains("rfkill"));
+
+    let device_blocked = classify_bluez_error_msg("Device1.Connect", "org.bluez.Error.Blocked");
+    assert!(
+        !device_blocked.to_string().contains("rfkill"),
+        "device-level Blocked must not be reported as adapter rfkill: {device_blocked}"
+    );
+
+    let generic_blocked = classify_bluez_error_msg("Device1.Pair", "pairing blocked by policy");
+    assert!(
+        !generic_blocked.to_string().contains("rfkill"),
+        "generic blocked text must not be reported as adapter rfkill: {generic_blocked}"
+    );
+
+    let device_rfkill =
+        classify_bluez_error_msg("Device1.Connect", "Operation not possible due to RF-kill");
+    assert!(device_rfkill.to_string().contains("rfkill"));
+
     let not_ready = classify_bluez_error_msg("StartDiscovery", "org.bluez.Error.NotReady");
     assert!(not_ready.to_string().contains("not ready"));
 
@@ -354,6 +374,7 @@ async fn monitor_recovers_from_absent_daemon_disconnect_and_restart() {
                     }
                 }
             },
+            || async { false },
             &is_active,
             &on_change,
         )
@@ -425,6 +446,7 @@ async fn monitor_coalesces_scanning_rssi_bursts_and_flushes_urgent_changes_immed
             &bt_loop,
             stream,
             || async { Some(sample_managed_objects("kylver-bt", "WH-1000XM5")) },
+            || async { false },
             &is_active,
             &on_change,
         )
@@ -514,9 +536,16 @@ async fn powered_off_and_missing_adapter_prechecks_fail_fast() {
 #[tokio::test]
 async fn device_queue_runs_in_order_and_skips_followups_when_pair_fails() {
     let bt = BluetoothService::offline();
+    let generation = acquire_mutex_generation(&bt.inner.in_flight);
     let (tx, rx) = mpsc::channel(8);
+    let queue_id = bt
+        .inner
+        .device_queues
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert_for_test("AA:BB:CC:DD:EE:01".to_owned(), tx.clone());
     let executed = Arc::new(Mutex::new(Vec::<DeviceCommand>::new()));
-    let results = Arc::new(Mutex::new(Vec::<Result<(), String>>::new()));
+    let results = Arc::new(Mutex::new(Vec::<DeviceOpOutcome>::new()));
 
     for cmd in [
         DeviceCommand::Pair,
@@ -524,11 +553,11 @@ async fn device_queue_runs_in_order_and_skips_followups_when_pair_fails() {
         DeviceCommand::Connect,
     ] {
         let res_log = Arc::clone(&results);
-        tx.send(queued_op(cmd, move |r| {
+        tx.send(queued_op(cmd, move |outcome| {
             res_log
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(r.map_err(|e| e.to_string()));
+                .push(outcome);
         }))
         .await
         .expect("enqueue");
@@ -536,15 +565,22 @@ async fn device_queue_runs_in_order_and_skips_followups_when_pair_fails() {
     drop(tx);
 
     let exec_log = Arc::clone(&executed);
-    drain_device_queue_with(bt, "AA:BB:CC:DD:EE:01".to_owned(), rx, move |_addr, cmd| {
-        let log = Arc::clone(&exec_log);
-        async move {
-            log.lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(cmd);
-            Err(ServiceError::Dbus("pair timed out".to_owned()))
-        }
-    })
+    drain_device_queue_with(
+        bt.clone(),
+        "AA:BB:CC:DD:EE:01".to_owned(),
+        queue_id,
+        generation,
+        rx,
+        move |_addr, cmd| {
+            let log = Arc::clone(&exec_log);
+            async move {
+                log.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(cmd);
+                Err(ServiceError::Dbus("pair timed out".to_owned()))
+            }
+        },
+    )
     .await;
 
     let ran = executed
@@ -555,27 +591,266 @@ async fn device_queue_runs_in_order_and_skips_followups_when_pair_fails() {
 
     let outcomes = results
         .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    assert_eq!(outcomes.len(), 3);
+    assert!(matches!(
+        &outcomes[0],
+        DeviceOpOutcome::Failed(err) if err.to_string().contains("pair timed out")
+    ));
+    assert!(matches!(
+        &outcomes[1],
+        DeviceOpOutcome::Skipped(reason) if reason.contains("skipped")
+    ));
+    assert!(matches!(
+        &outcomes[2],
+        DeviceOpOutcome::Skipped(reason) if reason.contains("skipped")
+    ));
+    assert_eq!(
+        bt.inner
+            .device_queues
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry_id("AA:BB:CC:DD:EE:01"),
+        None
+    );
+}
+
+#[tokio::test]
+async fn device_queue_stops_on_generation_reset_and_preserves_new_queue_entry() {
+    let bt = BluetoothService::offline();
+    let address = "AA:BB:CC:DD:EE:01".to_owned();
+    let old_gen = acquire_mutex_generation(&bt.inner.in_flight);
+    let (old_tx, old_rx) = mpsc::channel(8);
+    let old_id = bt
+        .inner
+        .device_queues
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert_for_test(address.clone(), old_tx.clone());
+
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let executed = Arc::new(Mutex::new(Vec::<DeviceCommand>::new()));
+    let outcomes = Arc::new(Mutex::new(Vec::<DeviceOpOutcome>::new()));
+
+    for cmd in [DeviceCommand::Pair, DeviceCommand::Connect] {
+        let out_log = Arc::clone(&outcomes);
+        old_tx
+            .send(queued_op(cmd, move |outcome| {
+                out_log
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(outcome);
+            }))
+            .await
+            .expect("enqueue old");
+    }
+    drop(old_tx);
+
+    let bt_drain = bt.clone();
+    let addr_drain = address.clone();
+    let exec_log = Arc::clone(&executed);
+    let start_sig = Arc::clone(&started);
+    let rel_sig = Arc::clone(&release);
+    let drain_task = tokio::spawn(async move {
+        drain_device_queue_with(
+            bt_drain,
+            addr_drain,
+            old_id,
+            old_gen,
+            old_rx,
+            move |_addr, cmd| {
+                let log = Arc::clone(&exec_log);
+                let s = Arc::clone(&start_sig);
+                let r = Arc::clone(&rel_sig);
+                async move {
+                    log.lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(cmd);
+                    s.notify_one();
+                    r.notified().await;
+                    Ok(())
+                }
+            },
+        )
+        .await;
+    });
+
+    started.notified().await;
+    bt.reset_in_flight();
+
+    let (new_tx, _new_rx) = mpsc::channel(8);
+    let new_id = bt
+        .inner
+        .device_queues
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert_for_test(address.clone(), new_tx);
+    assert_ne!(old_id, new_id);
+
+    release.notify_one();
+    drain_task.await.expect("old drain join");
+
+    let ran = executed
+        .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
-    assert_eq!(outcomes.len(), 3);
-    assert!(
-        outcomes[0]
-            .as_ref()
-            .expect_err("pair error")
-            .contains("pair timed out")
+    assert_eq!(
+        ran,
+        vec![DeviceCommand::Pair],
+        "buffered ops must not execute after reset_in_flight"
     );
-    assert!(
-        outcomes[1]
-            .as_ref()
-            .expect_err("trust skipped")
-            .contains("skipped")
+
+    let out = outcomes
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    assert_eq!(out.len(), 2);
+    assert!(matches!(&out[0], DeviceOpOutcome::Completed));
+    assert!(matches!(&out[1], DeviceOpOutcome::Skipped(_)));
+
+    assert_eq!(
+        bt.inner
+            .device_queues
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry_id(&address),
+        Some(new_id),
+        "stale drain must not remove a newer queue entry for the same address"
     );
-    assert!(
-        outcomes[2]
-            .as_ref()
-            .expect_err("connect skipped")
-            .contains("skipped")
-    );
+}
+
+#[tokio::test]
+async fn monitor_retries_initial_failure_when_owned_and_defers_incremental_while_pending() {
+    let bt = BluetoothService::with_timeouts(BluetoothTimeouts {
+        signal_debounce: Duration::from_millis(10),
+        signal_max_delay: Duration::from_millis(20),
+        resync_retry_delay: Duration::from_millis(40),
+        ..BluetoothTimeouts::default()
+    });
+    let running = Arc::new(AtomicBool::new(true));
+    let published: Arc<Mutex<Vec<BluetoothSnapshot>>> = Arc::new(Mutex::new(Vec::new()));
+    let pub_cb = Arc::clone(&published);
+    let on_change: Arc<dyn Fn(BluetoothSnapshot) + Send + Sync> = Arc::new(move |snap| {
+        pub_cb
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(snap);
+    });
+
+    let fetch_call = Arc::new(AtomicUsize::new(0));
+    let (tx, mut rx) = mpsc::unbounded_channel::<MonitorEvent>();
+    let stream = futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx));
+
+    let bt_loop = bt.clone();
+    let run_loop = Arc::clone(&running);
+    let fetch_counter = Arc::clone(&fetch_call);
+    let handle = tokio::spawn(async move {
+        let is_active = || run_loop.load(Ordering::Acquire);
+        drive_monitor_loop(
+            &bt_loop,
+            stream,
+            || {
+                let n = fetch_counter.fetch_add(1, Ordering::AcqRel);
+                async move {
+                    if n == 0 {
+                        None
+                    } else {
+                        Some(sample_managed_objects("hci0-init", "Init Device"))
+                    }
+                }
+            },
+            || async { true },
+            &is_active,
+            &on_change,
+        )
+        .await;
+    });
+
+    // Inject an incremental InterfacesAdded while retry is pending.
+    let mut adapter_props = HashMap::new();
+    adapter_props.insert("Alias".to_owned(), owned("partial-hci0"));
+    adapter_props.insert("Powered".to_owned(), owned(true));
+    let mut ifaces = HashMap::new();
+    ifaces.insert(BLUEZ_ADAPTER_INTERFACE.to_owned(), adapter_props);
+    tx.send(MonitorEvent::InterfacesAdded {
+        path: "/org/bluez/hci0".to_owned(),
+        interfaces: ifaces,
+    })
+    .expect("send incremental");
+
+    wait_for(|| bt.snapshot().available).await;
+    assert_eq!(bt.snapshot().adapters[0].alias, "hci0-init");
+
+    {
+        let snaps = published
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for snap in snaps.iter() {
+            assert!(
+                snap.available || (snap.adapters.is_empty() && snap.devices.is_empty()),
+                "must never publish available=false with populated adapters/devices: {snap:?}"
+            );
+        }
+    }
+
+    bt.stop();
+    running.store(false, Ordering::Release);
+    handle.await.expect("monitor join");
+}
+
+#[tokio::test]
+async fn monitor_stop_cancels_in_flight_fetch_promptly() {
+    let bt = BluetoothService::with_timeouts(BluetoothTimeouts {
+        query_timeout: Duration::from_secs(5),
+        ..BluetoothTimeouts::default()
+    });
+    let running = Arc::new(AtomicBool::new(true));
+    let fetch_started = Arc::new(Notify::new());
+    let fetch_count = Arc::new(AtomicUsize::new(0));
+    let on_change: Arc<dyn Fn(BluetoothSnapshot) + Send + Sync> = Arc::new(|_| {});
+
+    let (tx, mut rx) = mpsc::unbounded_channel::<MonitorEvent>();
+    let stream = futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx));
+    let bt_loop = bt.clone();
+    let run_loop = Arc::clone(&running);
+    let started_sig = Arc::clone(&fetch_started);
+    let counter = Arc::clone(&fetch_count);
+
+    let handle = tokio::spawn(async move {
+        let is_active = || run_loop.load(Ordering::Acquire);
+        drive_monitor_loop(
+            &bt_loop,
+            stream,
+            || {
+                let n = counter.fetch_add(1, Ordering::AcqRel);
+                let s = Arc::clone(&started_sig);
+                async move {
+                    if n == 0 {
+                        None
+                    } else {
+                        s.notify_one();
+                        std::future::pending().await
+                    }
+                }
+            },
+            || async { false },
+            &is_active,
+            &on_change,
+        )
+        .await;
+    });
+
+    tx.send(MonitorEvent::OwnerChanged { online: true })
+        .expect("send online");
+    fetch_started.notified().await;
+
+    let stop_start = Instant::now();
+    bt.stop();
+    tokio::time::timeout(Duration::from_millis(300), handle)
+        .await
+        .expect("monitor loop must stop promptly during stalled fetch")
+        .expect("monitor join");
+    assert!(stop_start.elapsed() < Duration::from_millis(300));
 }
 
 async fn wait_for(mut predicate: impl FnMut() -> bool) {

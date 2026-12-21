@@ -404,6 +404,7 @@ function M.init(ctx: InitCtx): BluetoothState
 	}
 
 	shell.bluetooth.on_change()
+	shell.bluetooth.on_error()
 	pcall(shell.ipc.register, EXT_ID, nil)
 	pcall(shell.ipc.register, IPC_ALIAS, nil)
 	refresh_status(state)
@@ -631,6 +632,21 @@ function M.on_action(state: BluetoothState, action_id: string, payload: JsonValu
 	end
 end
 
+local function apply_async_error(state: BluetoothState, payload: any): boolean
+	local msg = if type(payload) == "table" and type(payload.error) == "string" and payload.error ~= ""
+		then payload.error
+		elseif type(payload) == "string" and payload ~= "" then payload
+		else nil
+	if msg == nil then
+		return false
+	end
+	state.status_message = msg
+	local next_fp = compute_fingerprint(state)
+	local changed = next_fp ~= state.fingerprint
+	state.fingerprint = next_fp
+	return changed
+end
+
 -- Returns `true` ONLY when Bluetooth state visually changed; returns `false` on no-ops
 -- so ExtensionManager suppresses redundant bar cache invalidation and redraws.
 function M.on_event(state: BluetoothState, topic: string, payload: JsonValue): boolean
@@ -642,6 +658,9 @@ function M.on_event(state: BluetoothState, topic: string, payload: JsonValue): b
 			return apply_snapshot(state, payload)
 		end
 		return refresh_status(state)
+	end
+	if topic == "bluetooth.error" then
+		return apply_async_error(state, payload)
 	end
 	return false
 end

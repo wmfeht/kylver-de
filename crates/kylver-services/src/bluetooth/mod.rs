@@ -18,7 +18,7 @@ mod state;
 #[cfg(test)]
 mod tests;
 
-pub use ops::DeviceCommand;
+pub use ops::{DeviceCommand, DeviceOpOutcome};
 pub use state::{BluetoothState, StateUpdateKind, parse_managed_objects};
 
 pub const BLUEZ_BUS_NAME: &str = "org.bluez";
@@ -188,7 +188,7 @@ impl BluetoothService {
                 stop_notify: Notify::new(),
                 timeouts,
                 in_flight: Mutex::new(ops::InFlightOps::default()),
-                device_queues: Mutex::new(HashMap::new()),
+                device_queues: Mutex::new(ops::DeviceQueueMap::default()),
             }),
         }
     }

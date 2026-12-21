@@ -4,7 +4,7 @@ use std::sync::{Mutex, Weak};
 
 use kylver_luau::{ExtensionManager, HostError, HostResult, ServiceDomain};
 use kylver_services::ServiceHub;
-use kylver_services::bluetooth::DeviceCommand;
+use kylver_services::bluetooth::{DeviceCommand, DeviceOpOutcome};
 use serde_json::{Value, json};
 
 use crate::surface::{ShellAction, ShellDispatcher};
@@ -16,6 +16,7 @@ use super::{
 };
 
 const BLUETOOTH_EXT_ID: &str = "kylver.bluetooth";
+const BLUETOOTH_ERROR_TOPIC: &str = "bluetooth.error";
 
 impl RealHostBridge {
     pub(super) fn handle_fcitx5_call(&self, method: &str, params: Value) -> HostResult<Value> {
@@ -196,8 +197,8 @@ impl RealHostBridge {
         let op_name = format!("bluetooth.{method}");
         self.hub
             .bluetooth()
-            .enqueue_device_command(&rt, address, command, move |result| {
-                finish_async_bluetooth_op(&hub, &weak_ext, &dispatcher, &op_name, result);
+            .enqueue_device_command(&rt, address, command, move |outcome| {
+                finish_async_bluetooth_outcome(&hub, &weak_ext, &dispatcher, &op_name, outcome);
             })
             .map_err(service_err_to_host)?;
         Ok(json!({ "ok": true, "pending": true }))
@@ -211,45 +212,68 @@ fn finish_async_bluetooth_op(
     op_name: &str,
     result: Result<(), kylver_services::ServiceError>,
 ) {
+    let outcome = match result {
+        Ok(()) => DeviceOpOutcome::Completed,
+        Err(err) => DeviceOpOutcome::Failed(err),
+    };
+    finish_async_bluetooth_outcome(hub, weak_ext, dispatcher, op_name, outcome);
+}
+
+pub(super) fn finish_async_bluetooth_outcome(
+    hub: &ServiceHub,
+    weak_ext: &Option<Weak<Mutex<ExtensionManager>>>,
+    dispatcher: &ShellDispatcher,
+    op_name: &str,
+    outcome: DeviceOpOutcome,
+) {
     hub.sync_service_snapshots();
-    if let Err(err) = result {
-        let message = err.to_string();
-        tracing::warn!(
-            target: LOG_TARGET,
-            operation = op_name,
-            error = %message,
-            "async Bluetooth D-Bus operation failed"
-        );
-        notify_bluetooth_async_error(hub, weak_ext, dispatcher, message);
+    match outcome {
+        DeviceOpOutcome::Completed => {}
+        DeviceOpOutcome::Skipped(reason) => {
+            tracing::debug!(
+                target: LOG_TARGET,
+                operation = op_name,
+                reason = %reason,
+                "skipped queued Bluetooth operation"
+            );
+        }
+        DeviceOpOutcome::Failed(err) => {
+            let message = err.to_string();
+            tracing::warn!(
+                target: LOG_TARGET,
+                operation = op_name,
+                error = %message,
+                "async Bluetooth D-Bus operation failed"
+            );
+            notify_bluetooth_async_error(weak_ext, dispatcher, op_name, message);
+        }
     }
 }
 
 fn notify_bluetooth_async_error(
-    hub: &ServiceHub,
     weak_ext: &Option<Weak<Mutex<ExtensionManager>>>,
     dispatcher: &ShellDispatcher,
+    op_name: &str,
     error: String,
 ) {
     let Some(ext_arc) = weak_ext.as_ref().and_then(Weak::upgrade) else {
         return;
     };
     let handle = {
-        let Ok(mgr) = ext_arc.try_lock() else {
-            return;
-        };
+        let mgr = ext_arc
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         mgr.extension_handle(BLUETOOTH_EXT_ID)
     };
     let Some(handle) = handle else {
         return;
     };
-    let Ok(mut payload) = serialize_json(&hub.bluetooth().snapshot()) else {
-        return;
-    };
-    if let Some(map) = payload.as_object_mut() {
-        map.insert("error".to_owned(), Value::String(error));
-    }
+    let payload = json!({
+        "error": error,
+        "operation": op_name,
+    });
     let disp = dispatcher.clone();
-    let _ = handle.spawn_event_if_idle("bluetooth.changed".to_owned(), payload, move |changed| {
+    let _ = handle.spawn_event_if_idle(BLUETOOTH_ERROR_TOPIC.to_owned(), payload, move |changed| {
         if changed {
             disp.dispatch(ShellAction::RequestRedraw);
         }

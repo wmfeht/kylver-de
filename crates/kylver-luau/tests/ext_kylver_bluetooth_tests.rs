@@ -577,15 +577,17 @@ fn open_panel_ignores_invisible_ble_beacons_and_handles_async_error_and_daemon_r
         "invisible MAC beacon must not trigger panel rebuild: {beacon_added:?}"
     );
 
-    // Async failure snapshot reverts optimistic state and surfaces the error message.
+    // Async error arrives on dedicated bluetooth.error topic and survives a plain bluetooth.changed.
     bridge.lock_state().adapters[0].powered = false;
-    let mut err_snap = bridge.snapshot();
-    err_snap.as_object_mut().expect("snapshot object").insert(
-        "error".to_owned(),
-        json!("Bluetooth adapter is blocked by rfkill"),
+    let err_notified = mgr.deliver_event(
+        "bluetooth.error",
+        json!({
+            "error": "Bluetooth adapter is blocked by rfkill",
+            "operation": "bluetooth.set_powered",
+        }),
     );
-    let err_notified = mgr.deliver_event("bluetooth.changed", err_snap);
     assert!(err_notified.iter().any(|id| id == EXT_ID));
+    let _ = mgr.deliver_event("bluetooth.changed", bridge.snapshot());
     let panel_ctx = PanelCtx {
         monitor_name: "DP-1".to_owned(),
         width: 350.0,
@@ -599,7 +601,7 @@ fn open_panel_ignores_invisible_ble_beacons_and_handles_async_error_and_daemon_r
         texts
             .iter()
             .any(|t| t.contains("Bluetooth adapter is blocked by rfkill")),
-        "expected rfkill error banner, got {texts:?}"
+        "expected rfkill error banner to survive plain bluetooth.changed, got {texts:?}"
     );
 
     // Daemon loss clears adapters/devices and shows unavailable; restart recovers cleanly.

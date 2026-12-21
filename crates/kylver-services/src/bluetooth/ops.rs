@@ -137,12 +137,93 @@ impl Drop for OpGuard {
     }
 }
 
-pub(super) struct QueuedDeviceOp {
-    command: DeviceCommand,
-    on_done: Box<dyn FnOnce(Result<(), ServiceError>) + Send>,
+#[derive(Debug)]
+pub enum DeviceOpOutcome {
+    Completed,
+    Skipped(String),
+    Failed(ServiceError),
 }
 
-pub(super) type DeviceQueueMap = HashMap<String, mpsc::Sender<QueuedDeviceOp>>;
+impl DeviceOpOutcome {
+    fn from_result(res: Result<(), ServiceError>) -> Self {
+        match res {
+            Ok(()) => Self::Completed,
+            Err(err) => Self::Failed(err),
+        }
+    }
+}
+
+pub(super) struct QueuedDeviceOp {
+    command: DeviceCommand,
+    on_done: Box<dyn FnOnce(DeviceOpOutcome) + Send>,
+}
+
+struct DeviceQueueEntry {
+    id: u64,
+    tx: mpsc::Sender<QueuedDeviceOp>,
+}
+
+#[derive(Default)]
+pub(super) struct DeviceQueueMap {
+    next_id: u64,
+    entries: HashMap<String, DeviceQueueEntry>,
+}
+
+impl DeviceQueueMap {
+    pub(super) fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    fn allocate_and_insert(&mut self, address: String, tx: mpsc::Sender<QueuedDeviceOp>) -> u64 {
+        self.next_id = self.next_id.wrapping_add(1);
+        let id = self.next_id;
+        self.entries.insert(address, DeviceQueueEntry { id, tx });
+        id
+    }
+
+    fn remove_if_id(&mut self, address: &str, id: u64) {
+        if self.entries.get(address).is_some_and(|e| e.id == id) {
+            self.entries.remove(address);
+        }
+    }
+
+    fn enqueue(
+        &mut self,
+        address: &str,
+        item: QueuedDeviceOp,
+    ) -> Result<Option<(u64, mpsc::Receiver<QueuedDeviceOp>)>, ServiceError> {
+        let item = match self.entries.get(address) {
+            Some(entry) => match entry.tx.try_send(item) {
+                Ok(()) => return Ok(None),
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    return Err(ServiceError::Dbus(format!(
+                        "too many pending Bluetooth operations for {address}"
+                    )));
+                }
+                Err(mpsc::error::TrySendError::Closed(returned)) => returned,
+            },
+            None => item,
+        };
+        let (tx, rx) = mpsc::channel(DEVICE_QUEUE_CAPACITY);
+        let _ = tx.try_send(item);
+        let id = self.allocate_and_insert(address.to_owned(), tx);
+        Ok(Some((id, rx)))
+    }
+
+    #[cfg(test)]
+    pub(super) fn insert_for_test(
+        &mut self,
+        address: String,
+        tx: mpsc::Sender<QueuedDeviceOp>,
+    ) -> u64 {
+        self.allocate_and_insert(address, tx)
+    }
+
+    #[cfg(test)]
+    pub(super) fn entry_id(&self, address: &str) -> Option<u64> {
+        self.entries.get(address).map(|e| e.id)
+    }
+}
 
 pub(super) async fn run_timed_op<T, F>(
     timeout: Duration,
@@ -161,9 +242,18 @@ where
     }
 }
 
+fn is_adapter_op(op: &str) -> bool {
+    op.starts_with("org.bluez.Adapter1")
+        || op.starts_with("Adapter1.")
+        || matches!(op, "StartDiscovery" | "StopDiscovery")
+}
+
 pub(super) fn classify_bluez_error_msg(op: &str, raw: &str) -> ServiceError {
     let lower = raw.to_ascii_lowercase();
-    if lower.contains("rfkill") || lower.contains("rf-kill") || lower.contains("blocked") {
+    let is_rfkill = lower.contains("rfkill")
+        || lower.contains("rf-kill")
+        || (is_adapter_op(op) && lower.contains("org.bluez.error.blocked"));
+    if is_rfkill {
         return ServiceError::Dbus(format!("Bluetooth adapter is blocked by rfkill ({op})"));
     }
     if lower.contains("notready")
@@ -250,16 +340,26 @@ async fn set_dbus_property(
 
 impl BluetoothService {
     pub(super) fn reset_in_flight(&self) {
-        self.inner
+        // Lock `in_flight` before `device_queues` everywhere to preserve lock ordering.
+        let mut ops = self
+            .inner
             .in_flight
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .reset();
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        ops.reset();
         self.inner
             .device_queues
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
+    }
+
+    fn current_generation(&self) -> u64 {
+        self.inner
+            .in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .generation
     }
 
     #[must_use]
@@ -458,15 +558,15 @@ impl BluetoothService {
         rt: &Handle,
         address: &str,
         command: DeviceCommand,
-        on_done: impl FnOnce(Result<(), ServiceError>) + Send + 'static,
+        on_done: impl FnOnce(DeviceOpOutcome) + Send + 'static,
     ) -> Result<(), ServiceError> {
         let normalized = self.precheck_device(address)?;
         if command == DeviceCommand::Disconnect {
             // Disconnect bypasses the per-device serial queue so it can cancel a stalled Connect.
             let svc = self.clone();
             rt.spawn(async move {
-                let res = svc.disconnect(&normalized).await;
-                on_done(res);
+                let outcome = DeviceOpOutcome::from_result(svc.disconnect(&normalized).await);
+                on_done(outcome);
             });
             return Ok(());
         }
@@ -482,42 +582,31 @@ impl BluetoothService {
         &self,
         rt: &Handle,
         normalized: String,
-        mut item: QueuedDeviceOp,
+        item: QueuedDeviceOp,
     ) -> Result<(), ServiceError> {
-        let existing_tx = self
-            .inner
-            .device_queues
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&normalized)
-            .cloned();
+        let spawned = {
+            let generation = self
+                .inner
+                .in_flight
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .generation;
+            let mut queues = self
+                .inner
+                .device_queues
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            queues
+                .enqueue(&normalized, item)?
+                .map(|(queue_id, rx)| (queue_id, generation, rx))
+        };
 
-        if let Some(tx) = existing_tx {
-            match tx.try_send(item) {
-                Ok(()) => return Ok(()),
-                Err(mpsc::error::TrySendError::Full(_)) => {
-                    return Err(ServiceError::Dbus(format!(
-                        "too many pending Bluetooth operations for {normalized}"
-                    )));
-                }
-                Err(mpsc::error::TrySendError::Closed(returned)) => {
-                    item = returned;
-                }
-            }
+        if let Some((queue_id, generation, rx)) = spawned {
+            let svc = self.clone();
+            rt.spawn(async move {
+                drain_device_queue(svc, normalized, queue_id, generation, rx).await;
+            });
         }
-
-        let (tx, rx) = mpsc::channel(DEVICE_QUEUE_CAPACITY);
-        let _ = tx.try_send(item);
-        self.inner
-            .device_queues
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(normalized.clone(), tx);
-
-        let svc = self.clone();
-        rt.spawn(async move {
-            drain_device_queue(svc, normalized, rx).await;
-        });
         Ok(())
     }
 
@@ -647,19 +736,50 @@ impl BluetoothService {
 async fn drain_device_queue(
     service: BluetoothService,
     address: String,
+    queue_id: u64,
+    generation: u64,
     rx: mpsc::Receiver<QueuedDeviceOp>,
 ) {
     let svc = service.clone();
-    drain_device_queue_with(service, address, rx, move |addr, cmd| {
-        let svc = svc.clone();
-        async move { svc.execute_device_command(&addr, cmd).await }
-    })
+    drain_device_queue_with(
+        service,
+        address,
+        queue_id,
+        generation,
+        rx,
+        move |addr, cmd| {
+            let svc = svc.clone();
+            async move { svc.execute_device_command(&addr, cmd).await }
+        },
+    )
     .await;
+}
+
+fn cancel_remaining_ops(
+    address: &str,
+    first: Option<QueuedDeviceOp>,
+    rx: &mut mpsc::Receiver<QueuedDeviceOp>,
+) {
+    let skip = |op: QueuedDeviceOp| {
+        let reason = format!(
+            "cancelled {} after Bluetooth session reset for {address}",
+            op.command.label()
+        );
+        (op.on_done)(DeviceOpOutcome::Skipped(reason));
+    };
+    if let Some(op) = first {
+        skip(op);
+    }
+    while let Ok(op) = rx.try_recv() {
+        skip(op);
+    }
 }
 
 pub(super) async fn drain_device_queue_with<F, Fut>(
     service: BluetoothService,
     address: String,
+    queue_id: u64,
+    generation: u64,
     mut rx: mpsc::Receiver<QueuedDeviceOp>,
     mut exec: F,
 ) where
@@ -668,20 +788,28 @@ pub(super) async fn drain_device_queue_with<F, Fut>(
 {
     let mut pair_failed = false;
     while let Some(op) = rx.recv().await {
-        let res = match op.command {
+        if service.current_generation() != generation {
+            cancel_remaining_ops(&address, Some(op), &mut rx);
+            break;
+        }
+        let outcome = match op.command {
             DeviceCommand::SetTrusted(true) | DeviceCommand::Connect if pair_failed => {
-                Err(ServiceError::Dbus(format!(
+                DeviceOpOutcome::Skipped(format!(
                     "skipped {} after pairing failed for {address}",
                     op.command.label()
-                )))
+                ))
             }
             cmd => {
-                let outcome = exec(address.clone(), cmd).await;
-                pair_failed = cmd == DeviceCommand::Pair && outcome.is_err();
-                outcome
+                let res = exec(address.clone(), cmd).await;
+                pair_failed = cmd == DeviceCommand::Pair && res.is_err();
+                DeviceOpOutcome::from_result(res)
             }
         };
-        (op.on_done)(res);
+        (op.on_done)(outcome);
+        if service.current_generation() != generation {
+            cancel_remaining_ops(&address, None, &mut rx);
+            break;
+        }
         if rx.is_empty() {
             pair_failed = false;
             let mut queues = service
@@ -690,17 +818,23 @@ pub(super) async fn drain_device_queue_with<F, Fut>(
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if rx.is_empty() {
-                queues.remove(&address);
-                break;
+                queues.remove_if_id(&address, queue_id);
+                return;
             }
         }
     }
+    service
+        .inner
+        .device_queues
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove_if_id(&address, queue_id);
 }
 
 #[cfg(test)]
 pub(super) fn queued_op(
     command: DeviceCommand,
-    on_done: impl FnOnce(Result<(), ServiceError>) + Send + 'static,
+    on_done: impl FnOnce(DeviceOpOutcome) + Send + 'static,
 ) -> QueuedDeviceOp {
     QueuedDeviceOp {
         command,

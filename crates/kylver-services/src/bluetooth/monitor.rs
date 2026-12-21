@@ -144,6 +144,11 @@ impl<'a> MonitorDriver<'a> {
     }
 
     fn handle_incremental(&mut self, ev: MonitorEvent) {
+        if self.retry_at.is_some() || !self.state.is_available() {
+            // Defer incremental updates while offline or waiting for a full resync snapshot so we
+            // never publish `available: false` alongside partially populated adapters/devices.
+            return;
+        }
         let kind = apply_incremental_event(&mut self.state, ev);
         let timeouts = self.service.inner.timeouts;
         match kind {
@@ -232,6 +237,7 @@ async fn watch_bluez(
             let mgr = obj_mgr.clone();
             async move { fetch_managed_objects(&mgr, query_timeout).await }
         },
+        || is_bluez_owned(conn, query_timeout),
         is_active,
         on_change,
     )
@@ -282,10 +288,20 @@ async fn next_opt_stream<S: Stream + Unpin>(stream: &mut Option<S>) -> Option<S:
 }
 
 async fn subscribe_dbus_streams(conn: &Connection, timeout: Duration) -> Option<DbusStreams> {
-    let owner_stream = tokio::time::timeout(timeout, subscribe_owner_changes(conn))
-        .await
-        .ok()
-        .flatten();
+    let owner_stream = match tokio::time::timeout(timeout, subscribe_owner_changes(conn)).await {
+        Ok(Ok(stream)) => Some(stream),
+        Ok(Err(err)) => {
+            tracing::warn!(error = %err, "failed to subscribe to BlueZ NameOwnerChanged signals");
+            None
+        }
+        Err(_) => {
+            tracing::warn!(
+                timeout_ms = timeout.as_millis(),
+                "timed out subscribing to BlueZ NameOwnerChanged signals"
+            );
+            None
+        }
+    };
     let obj_mgr = tokio::time::timeout(timeout, build_object_manager(conn))
         .await
         .ok()
@@ -311,15 +327,30 @@ async fn subscribe_dbus_streams(conn: &Connection, timeout: Duration) -> Option<
     })
 }
 
-async fn subscribe_owner_changes(conn: &Connection) -> Option<NameOwnerChangedStream> {
+async fn subscribe_owner_changes(conn: &Connection) -> Result<NameOwnerChangedStream, zbus::Error> {
     let dbus = DBusProxy::builder(conn)
         .cache_properties(CacheProperties::No)
         .build()
-        .await
-        .ok()?;
+        .await?;
     dbus.receive_name_owner_changed_with_args(&[(0, BLUEZ_BUS_NAME)])
         .await
-        .ok()
+}
+
+async fn is_bluez_owned(conn: &Connection, timeout: Duration) -> bool {
+    let Ok(name) = zbus::names::BusName::try_from(BLUEZ_BUS_NAME) else {
+        return false;
+    };
+    tokio::time::timeout(timeout, async {
+        let dbus = DBusProxy::builder(conn)
+            .cache_properties(CacheProperties::No)
+            .build()
+            .await?;
+        dbus.name_has_owner(name).await
+    })
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .unwrap_or(false)
 }
 
 async fn build_object_manager(conn: &Connection) -> Option<ObjectManagerProxy<'static>> {
@@ -408,23 +439,58 @@ fn parse_property_signal(msg: &zbus::Message) -> Option<MonitorEvent> {
     })
 }
 
-pub(super) async fn drive_monitor_loop<S, F, Fut>(
+async fn fetch_or_stop<T, Fut>(
+    service: &BluetoothService,
+    is_active: &impl Fn() -> bool,
+    fut: Fut,
+) -> Option<T>
+where
+    Fut: Future<Output = T>,
+{
+    let stop_fut = service.inner.stop_notify.notified();
+    tokio::pin!(stop_fut);
+    stop_fut.as_mut().enable();
+    if !is_active() {
+        return None;
+    }
+    tokio::select! {
+        biased;
+        () = &mut stop_fut => None,
+        res = fut => is_active().then_some(res),
+    }
+}
+
+pub(super) async fn drive_monitor_loop<S, F, Fut, O, OFut>(
     service: &BluetoothService,
     mut events: S,
     mut fetch_objects: F,
+    mut is_daemon_owned: O,
     is_active: &impl Fn() -> bool,
     on_change: &Arc<dyn Fn(BluetoothSnapshot) + Send + Sync>,
 ) where
     S: Stream<Item = MonitorEvent> + Unpin,
     F: FnMut() -> Fut,
     Fut: Future<Output = Option<ManagedObjectMap>>,
+    O: FnMut() -> OFut,
+    OFut: Future<Output = bool>,
 {
-    let initial = fetch_objects().await;
-    if !is_active() {
+    let Some(initial) = fetch_or_stop(service, is_active, fetch_objects()).await else {
         return;
-    }
+    };
+    let initial_failed = initial.is_none();
     let mut driver = MonitorDriver::new(service, on_change, initial);
-    driver.publish_now();
+    if initial_failed {
+        let Some(owned) = fetch_or_stop(service, is_active, is_daemon_owned()).await else {
+            return;
+        };
+        if owned {
+            driver.apply_resync(None, true);
+        } else {
+            driver.publish_now();
+        }
+    } else {
+        driver.publish_now();
+    }
 
     while is_active() {
         let stop_fut = service.inner.stop_notify.notified();
@@ -437,17 +503,20 @@ pub(super) async fn drive_monitor_loop<S, F, Fut>(
         let flush_deadline = driver.coalesce.next_deadline();
         let retry_deadline = driver.retry_at;
         tokio::select! {
+            biased;
             () = &mut stop_fut => break,
             () = sleep_until_opt(flush_deadline), if flush_deadline.is_some() => {
                 driver.publish_now();
             }
             () = sleep_until_opt(retry_deadline), if retry_deadline.is_some() => {
                 driver.retry_at = None;
-                let fetched = fetch_objects().await;
+                let Some(fetched) = fetch_or_stop(service, is_active, fetch_objects()).await else {
+                    break;
+                };
                 driver.apply_resync(fetched, false);
             }
             ev = events.next() => {
-                if !handle_monitor_event(&mut driver, ev, &mut fetch_objects).await {
+                if !handle_monitor_event(&mut driver, ev, &mut fetch_objects, is_active).await {
                     break;
                 }
             }
@@ -459,6 +528,7 @@ async fn handle_monitor_event<F, Fut>(
     driver: &mut MonitorDriver<'_>,
     ev: Option<MonitorEvent>,
     fetch_objects: &mut F,
+    is_active: &impl Fn() -> bool,
 ) -> bool
 where
     F: FnMut() -> Fut,
@@ -473,7 +543,10 @@ where
         MonitorEvent::OwnerChanged { online: true } => {
             driver.coalesce.clear();
             driver.service.reset_in_flight();
-            let fetched = fetch_objects().await;
+            let Some(fetched) = fetch_or_stop(driver.service, is_active, fetch_objects()).await
+            else {
+                return false;
+            };
             driver.apply_resync(fetched, true);
         }
         incremental => driver.handle_incremental(incremental),
