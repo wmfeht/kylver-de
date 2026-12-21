@@ -2,7 +2,6 @@
 
 //! Startup Apps page — manage XDG autostart `.desktop` applications launched at session login.
 
-use std::borrow::Cow;
 use std::sync::OnceLock;
 
 use kylver_kit::{IconName, KylverLook, resolve_app_icon};
@@ -11,12 +10,15 @@ use kylver_services::{AutostartEntry, AutostartSource, DesktopApp, NewAutostartS
 use rune::{El, TextEdit, col, el, row, text};
 
 use crate::controls::{
-    BadgeTone, ChoiceOption, ChoiceSpec, RowSpec, action_button, badge_pill, body_font,
-    card_surface, choice_menu, group_card, icon_button, keyed_draft_text_field_submit,
-    middle_truncate, mono_font, option_row, panel_border, readable_accent_ink, row_desc_font,
-    row_title_font, section_heading, small_medium_font, switch_control, switch_row,
+    BadgeTone, RowSpec, action_button, badge_pill, body_font, card_surface, group_card,
+    icon_button, keyed_draft_text_field_submit, middle_truncate, mono_font, option_row,
+    panel_border, readable_accent_ink, row_desc_font, row_title_font, section_heading,
+    small_medium_font, switch_control, switch_row,
 };
 use crate::state::SettingsState;
+
+mod picker;
+pub use picker::{StartupAppPickerState, app_matches_query};
 
 /// Searchable keywords for global settings search across the Startup Apps page.
 pub const SEARCH_KEYWORDS: &str = "startup autostart login xdg applications apps desktop session launch add terminal user system overridden";
@@ -24,7 +26,6 @@ pub const SEARCH_KEYWORDS: &str = "startup autostart login xdg applications apps
 const DRAFT_KEY_NAME: &str = "startup-name";
 const DRAFT_KEY_EXEC: &str = "startup-exec";
 const DRAFT_KEY_COMMENT: &str = "startup-comment";
-const MAX_INSTALLED_APP_PICKER_ITEMS: usize = 60;
 
 static INSTALLED_APPS_CACHE: OnceLock<Vec<DesktopApp>> = OnceLock::new();
 
@@ -63,8 +64,7 @@ pub fn build(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
 
     let mut first_section = true;
     if state.startup_add_open
-        && let Some(add_card) =
-            add_startup_app_card(state, look, cached_installed_apps(), menu_layer)
+        && let Some(add_card) = add_startup_app_card(state, look, menu_layer)
     {
         out.push(
             section_heading(look, "ADD STARTUP APPLICATION", first_section)
@@ -225,17 +225,19 @@ fn header_toolbar_row(state: &SettingsState, look: &KylverLook) -> El {
 fn add_startup_app_card(
     state: &SettingsState,
     look: &KylverLook,
-    installed_apps: &[DesktopApp],
     menu_layer: &mut Vec<El>,
 ) -> Option<El> {
     let mut rows: Vec<Option<El>> = Vec::new();
 
-    if !installed_apps.is_empty() {
-        rows.push(Some(installed_app_picker(
-            state,
+    if !state.startup_app_picker.apps.is_empty() {
+        rows.push(Some(option_row(
             look,
-            installed_apps,
-            menu_layer,
+            RowSpec::new(
+                "startup-pick-installed-app",
+                "Installed application",
+                "Prefill name, command, and description from an installed .desktop application.",
+            ),
+            picker::build(state, look, menu_layer),
         )));
     }
     rows.extend(startup_fields(state, look).map(Some));
@@ -253,46 +255,6 @@ fn add_startup_app_card(
     )));
     rows.push(Some(startup_form_actions(state, look)));
     group_card(look, rows)
-}
-
-fn installed_app_picker(
-    state: &SettingsState,
-    look: &KylverLook,
-    installed_apps: &[DesktopApp],
-    menu_layer: &mut Vec<El>,
-) -> El {
-    let options: Vec<ChoiceOption> = installed_apps
-        .iter()
-        .take(MAX_INSTALLED_APP_PICKER_ITEMS)
-        .map(|app| {
-            let app_clone = app.clone();
-            let label = app.name.clone();
-            ChoiceOption::new(label, false, move |s, _| {
-                apply_installed_app_to_draft(s, &app_clone);
-            })
-        })
-        .collect();
-    let picker = choice_menu(
-        state,
-        look,
-        ChoiceSpec {
-            id: Cow::Borrowed("startup-pick-installed-app"),
-            title: Cow::Borrowed("Pick installed application"),
-            current: "Pick Installed App\u{2026}".to_owned(),
-            disabled: false,
-            options,
-        },
-        menu_layer,
-    );
-    option_row(
-        look,
-        RowSpec::new(
-            "startup-pick-installed-app",
-            "Installed application",
-            "Prefill name, command, and description from an installed .desktop application.",
-        ),
-        picker,
-    )
 }
 
 fn startup_fields(state: &SettingsState, look: &KylverLook) -> [El; 3] {

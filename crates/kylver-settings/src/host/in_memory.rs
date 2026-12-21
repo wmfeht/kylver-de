@@ -7,7 +7,7 @@ use kylver_protocol::ipc::{
     HdrCommand, MonitorCommand, OutputSummary, WindowRuleSummary, WindowSummary,
 };
 use kylver_services::{
-    AutostartEntry, BluetoothSnapshot, EditorTarget, PipeWireSnapshot, ShellConfig,
+    AutostartEntry, BluetoothSnapshot, DesktopApp, EditorTarget, PipeWireSnapshot, ShellConfig,
     SyncPluginDescriptor,
 };
 use kylver_tokens::hdr::{HdrContentPatch, SdrToHdrPatch};
@@ -64,6 +64,7 @@ struct InMemoryInner {
     audio: PipeWireSnapshot,
     power_lock: PowerLockSnapshot,
     autostart: Vec<AutostartEntry>,
+    installed_apps: Vec<DesktopApp>,
     sync_enabled: bool,
     sync_auto: bool,
     sync_global_tone: ThemeTone,
@@ -358,6 +359,10 @@ impl InMemorySettingsHost {
     /// Replaces the in-memory `rules/*.toml` fixture list for headless tests.
     pub fn set_window_rules(&self, rules: Vec<WindowRuleSummary>) {
         self.lock().window_rules = rules;
+    }
+
+    pub fn set_installed_apps(&self, apps: Vec<DesktopApp>) {
+        self.lock().installed_apps = apps;
     }
 
     /// Overrides whether the host reports an active optimistic brightness hold for `target`

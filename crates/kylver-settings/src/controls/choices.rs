@@ -113,6 +113,7 @@ impl Menu<'_> {
                 .press_on_return()
                 .on_press(move |s: &mut SettingsState| {
                     s.close_font_pickers();
+                    s.startup_app_picker.close();
                     s.open_choice = if s.open_choice.as_deref() == Some(id_toggle.as_str()) {
                         None
                     } else {

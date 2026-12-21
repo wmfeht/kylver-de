@@ -27,6 +27,7 @@ use crate::host::{
     PowerLockSnapshot, ReloadAllReport, ResetSelection, SettingsDiagnostics, ThemeCatalogEntry,
 };
 use crate::pages::bar::{ActiveBarWidgetDrag, BarWidgetDragState};
+use crate::pages::startup::StartupAppPickerState;
 use crate::watcher::ConfigChange;
 
 mod appearance;
@@ -232,6 +233,7 @@ pub struct SettingsState {
     pub startup_draft_comment: String,
     /// Draft `Terminal=` flag for the Startup Apps creation form.
     pub startup_draft_terminal: bool,
+    pub startup_app_picker: StartupAppPickerState,
 
     /// Searchable Interface (`sans`) font picker state.
     pub font_picker_sans: FontPickerState,
@@ -314,11 +316,10 @@ impl SettingsState {
         let selected_display_connector = default_selected_display(&displays.outputs);
         let display_draft_outputs = displays.outputs.clone();
 
-        let look = build_look(&theme_snapshot, &shell_config, true);
         let t = &theme_snapshot.tokens;
 
         let mut state = Self {
-            look,
+            look: build_look(&theme_snapshot, &shell_config, true),
             window_inner_gap: fields::window_gap(f64::from(t.space.inner_gap)),
             window_outer_gap: fields::window_gap(f64::from(t.space.outer_gap)),
             roundness_field: fields::roundness(t),
@@ -408,6 +409,7 @@ impl SettingsState {
             startup_draft_exec: String::new(),
             startup_draft_comment: String::new(),
             startup_draft_terminal: false,
+            startup_app_picker: StartupAppPickerState::new(),
             font_picker_sans: FontPickerState::new(FontSlot::Sans),
             font_picker_mono: FontPickerState::new(FontSlot::Mono),
             rail_bar: settings_bar(),
@@ -507,6 +509,7 @@ impl SettingsState {
     ) {
         self.open_choice = None;
         self.close_font_pickers();
+        self.startup_app_picker.close();
         self.bar_widget_drag.active = Some(ActiveBarWidgetDrag {
             widget_id,
             widget_label,
@@ -543,6 +546,7 @@ impl SettingsState {
             self.bar_widget_drag.clear_geometry();
         }
         self.close_font_pickers();
+        self.startup_app_picker.close();
         self.page_bar.release();
         self.theme_bar.release();
         self.sync_preview_bar.release();
@@ -699,6 +703,7 @@ impl SettingsState {
         self.recording_keybind = None;
         self.bar_widget_drag.cancel();
         self.close_font_pickers();
+        self.startup_app_picker.close();
         self.should_close = true;
         tx.quit();
     }
