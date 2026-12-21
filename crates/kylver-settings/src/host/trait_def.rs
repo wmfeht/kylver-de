@@ -315,8 +315,8 @@ settings_host! {
         /// Returns a human-readable error string if reloading fails.
         fn reload_all(&self) -> Result<(), String>;
 
-        /// Resets defaults for `scope` (`Some("appearance" | "bar" | "launcher" | "notifications" |
-        /// "keybinds")` or `None` for all settings).
+        /// Resets defaults for `scope` (`Some("appearance" | "bar" | "bar_layout" | "launcher" |
+        /// "notifications" | "keybinds")` or `None` for all settings).
         ///
         /// # Errors
         /// Returns a human-readable error string if resetting fails.

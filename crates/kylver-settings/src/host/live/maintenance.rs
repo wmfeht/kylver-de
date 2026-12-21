@@ -212,6 +212,11 @@ pub(in crate::host) fn reset_defaults(host: &LiveSettingsHost, scope: Option<&st
             cfg.bar = kylver_services::BarConfig::default();
             host.save_shell_config(&cfg)
         }
+        Some("bar_layout") => {
+            let mut cfg = host.shell_config();
+            cfg.bar.layout = None;
+            host.save_shell_config(&cfg)
+        }
         Some("launcher") => {
             let mut cfg = host.shell_config();
             cfg.launcher = kylver_services::LauncherConfig::default();

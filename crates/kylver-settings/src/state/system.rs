@@ -150,12 +150,13 @@ impl SettingsState {
         }
     }
 
-    /// Resets defaults for `scope` (`Some("appearance" | "bar" | "launcher" | "notifications" |
-    /// "keybinds")` or `None` for all).
+    /// Resets defaults for `scope` (`Some("appearance" | "bar" | "bar_layout" | "launcher" |
+    /// "notifications" | "keybinds")` or `None` for all).
     pub fn reset_defaults(&mut self, scope: Option<&str>) {
         self.bar_widget_drag.cancel();
+        self.confirm_reset_bar = false;
         let guarded = match scope {
-            Some("bar" | "launcher" | "notifications") => {
+            Some("bar" | "bar_layout" | "launcher" | "notifications") => {
                 self.guard_config_write(ConfigFileKind::Shell)
             }
             Some("keybinds") => self.guard_config_write(ConfigFileKind::Keybinds),
@@ -168,11 +169,11 @@ impl SettingsState {
         if !guarded {
             return;
         }
-        let label = scope.unwrap_or("all");
-        self.record_host_result(
-            self.host.reset_defaults(scope),
-            Some(format!("Reset {label} settings to defaults")),
-        );
+        let banner = match scope {
+            Some("bar_layout") => "Reset bar widget layout to defaults".to_owned(),
+            other => format!("Reset {} settings to defaults", other.unwrap_or("all")),
+        };
+        self.record_host_result(self.host.reset_defaults(scope), Some(banner));
         self.clear_cached_editors();
         self.refresh_from_host();
     }
