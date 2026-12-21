@@ -261,7 +261,7 @@ impl KylverState {
             .modal_windows
             .iter()
             .copied()
-            .chain(self.core.dialog_parent_ids())
+            .chain(self.core.dialog_child_ids())
         {
             let Some(cand) = self.modal_hit_candidate(modal_id, &pt) else {
                 continue;

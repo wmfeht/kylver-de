@@ -181,7 +181,7 @@ impl KylverState {
         Some((parent_id, parent_z))
     }
 
-    pub(super) fn is_elevated_dialog(&self, win_id: WindowId) -> bool {
+    pub(crate) fn is_elevated_dialog(&self, win_id: WindowId) -> bool {
         self.modal_windows.contains(&win_id)
             || self.has_cross_client_parent(win_id)
             || (self.has_xdg_dialog_role(win_id) && self.modal_parent_window(win_id).is_some())

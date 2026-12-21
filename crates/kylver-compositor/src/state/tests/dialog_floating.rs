@@ -11,6 +11,7 @@ use wayland_protocols::xdg::{
         zxdg_imported_v2::{self, ZxdgImportedV2},
         zxdg_importer_v2::ZxdgImporterV2,
     },
+    shell::client::{xdg_popup::XdgPopup, xdg_positioner::XdgPositioner},
 };
 
 use super::*;
@@ -27,6 +28,8 @@ struct ImportedData {
 
 delegate_noop!(DesktopProtoClient: ignore ZxdgExporterV2);
 delegate_noop!(DesktopProtoClient: ignore ZxdgImporterV2);
+delegate_noop!(DesktopProtoClient: ignore XdgPositioner);
+delegate_noop!(DesktopProtoClient: ignore XdgPopup);
 
 impl wayland_client::Dispatch<ZxdgExportedV2, Arc<ExportedHandleData>> for DesktopProtoClient {
     fn event(
@@ -999,4 +1002,72 @@ centered = true
         state.core.window(win_id).expect("live window").floating,
         "live-reloaded rule must float matching new window"
     );
+}
+
+fn attach_popup(
+    shell: &DesktopShell,
+    parent: &ClientWindow,
+) -> (ClientSurface, xdg_surface::XdgSurface, XdgPopup) {
+    let positioner = shell.wm_base.create_positioner(&shell.qh, ());
+    positioner.set_size(120, 80);
+    positioner.set_anchor_rect(0, 0, 16, 16);
+    let surface = shell.compositor.create_surface(&shell.qh, ());
+    let xdg = shell.wm_base.get_xdg_surface(&surface, &shell.qh, ());
+    let popup = xdg.get_popup(Some(&parent.xdg), &positioner, &shell.qh, ());
+    surface.commit();
+    positioner.destroy();
+    (surface, xdg, popup)
+}
+
+#[test]
+fn dialog_popup_parent_entry_uses_effective_modal_z_index() {
+    let (mut display, mut state, mut client) =
+        desktop("kylver-dialog-popup-z-test", Size::new(1280, 720));
+    let shell = client.shell(6, 6);
+    let wm_dialog: XdgWmDialogV1 = client.bind(1);
+
+    let parent = shell.window();
+    let parent_id = client.map(&mut display, &mut state, &parent);
+    state.dispatch(Action::SetFullscreen {
+        id: parent_id,
+        fullscreen: true,
+    });
+
+    let dialog = shell.window();
+    dialog.top.set_parent(Some(&parent.top));
+    let _dialog_role: XdgDialogV1 = wm_dialog.get_xdg_dialog(&dialog.top, &shell.qh, ());
+    let dialog_id = client.map(&mut display, &mut state, &dialog);
+
+    let _parent_popup = attach_popup(&shell, &parent);
+    let _dialog_popup = attach_popup(&shell, &dialog);
+    client.pump(&mut display, &mut state);
+
+    for _ in 0..180 {
+        if !state.reconciler.reconcile(&state.core, 1.0 / 60.0) {
+            break;
+        }
+    }
+
+    assert!(!state.modal_windows.contains(&dialog_id));
+    let parent_raw_z = state.visual_pose(parent_id).expect("parent pose").z_index;
+    let dialog_raw_z = state.visual_pose(dialog_id).expect("dialog pose").z_index;
+    assert!(
+        parent_raw_z >= dialog_raw_z,
+        "precondition: fullscreen parent raw z ({parent_raw_z}) >= dialog raw z ({dialog_raw_z})"
+    );
+
+    let popup_parents = state.collect_visible_popup_parents();
+    let dialog_pos = popup_parents
+        .iter()
+        .position(|&(_, id, _, _)| id == dialog_id)
+        .expect("dialog popup parent entry");
+    let parent_pos = popup_parents
+        .iter()
+        .position(|&(_, id, _, _)| id == parent_id)
+        .expect("fullscreen parent popup parent entry");
+    assert!(
+        dialog_pos < parent_pos,
+        "dialog popup parent ({dialog_id:?}) must sort ahead of fullscreen parent ({parent_id:?}): {popup_parents:?}"
+    );
+    assert!(popup_parents[dialog_pos].0 > popup_parents[parent_pos].0);
 }

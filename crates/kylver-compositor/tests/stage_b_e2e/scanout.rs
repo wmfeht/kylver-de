@@ -34,7 +34,7 @@ pub(super) struct FullscreenGame {
     _buffer: WlBuffer,
     _params: ZwpLinuxBufferParamsV1,
     _file: File,
-    _window: Window,
+    pub window: Window,
 }
 
 pub(super) fn fullscreen_game(server: &mut Server, app: &mut Client<App>) -> FullscreenGame {
@@ -71,7 +71,7 @@ pub(super) fn fullscreen_game(server: &mut Server, app: &mut Client<App>) -> Ful
         _buffer: buffer,
         _params: params,
         _file: file,
-        _window: window,
+        window,
     }
 }
 

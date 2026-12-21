@@ -383,7 +383,7 @@ impl CompositorState {
         !self.dialog_parents.is_empty()
     }
 
-    pub fn dialog_parent_ids(&self) -> impl Iterator<Item = WindowId> + '_ {
+    pub fn dialog_child_ids(&self) -> impl Iterator<Item = WindowId> + '_ {
         self.dialog_parents.keys().copied()
     }
 

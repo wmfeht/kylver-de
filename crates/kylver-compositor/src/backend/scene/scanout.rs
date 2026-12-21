@@ -298,6 +298,30 @@ fn build_scanout_candidate(
     })
 }
 
+fn push_non_scanout_occluder_blocker(
+    ctx: &ScanoutEvalContext<'_>,
+    win_id: WindowId,
+    pose: &WindowPose,
+    has_candidate_below: bool,
+    blockers: &mut Vec<OverlayBlocker>,
+) {
+    let visible =
+        !pose.hidden && pose.opacity > 0.01 && pose.rect.width > 0.0 && pose.rect.height > 0.0;
+    if !visible || !(has_candidate_below || ctx.state.is_elevated_dialog(win_id)) {
+        return;
+    }
+    let local_rect = Rect::new(
+        pose.rect.x - ctx.logical_rect.x,
+        pose.rect.y - ctx.logical_rect.y,
+        pose.rect.width,
+        pose.rect.height,
+    );
+    blockers.push(opaque_blocker(
+        OverlayBlockerKind::ShellPanel,
+        logical_to_physical_scanout_rect(local_rect, ctx.caps),
+    ));
+}
+
 fn collect_ordered_scanout_windows(
     ctx: &ScanoutEvalContext<'_>,
     ordered: &mut Vec<(WindowId, WindowPose)>,
@@ -364,6 +388,14 @@ impl StageBSceneHost {
             }
             if let Some(candidate) = build_scanout_candidate(self, ctx, win_id, pose) {
                 self.scanout_candidates_scratch.push(candidate);
+            } else {
+                push_non_scanout_occluder_blocker(
+                    ctx,
+                    win_id,
+                    pose,
+                    !self.scanout_candidates_scratch.is_empty(),
+                    &mut self.scanout_blockers_scratch,
+                );
             }
         }
         self.scanout_ordered_scratch = ordered;
