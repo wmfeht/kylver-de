@@ -547,11 +547,11 @@ settings_host! {
         /// Returns a human-readable error string if IPC or NetworkManager fails.
         fn network_disconnect(&self, iface: Option<&str>) -> Result<(), String>;
 
-        /// Forgets a saved Wi-Fi connection profile matching `ssid`.
+        /// Forgets a saved network connection profile matching `uuid`.
         ///
         /// # Errors
         /// Returns a human-readable error string if IPC or NetworkManager fails.
-        fn network_forget(&self, ssid: &str) -> Result<(), String>;
+        fn network_forget(&self, uuid: &str) -> Result<(), String>;
 
         /// Updates `connection.autoconnect` for the saved NetworkManager profile `uuid`.
         ///

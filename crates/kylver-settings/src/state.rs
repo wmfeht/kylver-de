@@ -216,6 +216,7 @@ pub struct SettingsState {
     pub wifi_passphrase_draft: String,
     /// Paired Bluetooth device MAC address awaiting two-step removal confirmation.
     pub bluetooth_remove_confirm_addr: Option<String>,
+    pub network_forget_confirm_uuid: Option<String>,
     /// Whether the inline `"+ Add Startup App"` creation form is expanded.
     pub startup_add_open: bool,
     /// Draft application display name for the Startup Apps creation form.
@@ -391,6 +392,7 @@ impl SettingsState {
             wifi_passphrase_target_ssid: None,
             wifi_passphrase_draft: String::new(),
             bluetooth_remove_confirm_addr: None,
+            network_forget_confirm_uuid: None,
             startup_add_open: false,
             startup_draft_name: String::new(),
             startup_draft_exec: String::new(),
@@ -521,6 +523,7 @@ impl SettingsState {
         self.cancel_wifi_passphrase();
         self.cancel_startup_add_form();
         self.bluetooth_remove_confirm_addr = None;
+        self.network_forget_confirm_uuid = None;
         self.display_canvas_state.dragging_name = None;
         self.display_canvas_state.drag_preview_logical = None;
         self.bar_widget_drag.cancel();

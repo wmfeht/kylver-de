@@ -559,6 +559,11 @@ impl NetworkService {
         ];
         run_command_with_stdin("nmcli", &args, None).await
     }
+
+    pub async fn connection_forget_uuid(&self, uuid: &str) -> Result<String, ServiceError> {
+        let args = wifi_actions::build_nmcli_delete_uuid_args(uuid)?;
+        run_command_with_stdin("nmcli", &args, None).await
+    }
 }
 
 #[cfg(test)]

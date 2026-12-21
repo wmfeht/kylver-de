@@ -170,11 +170,31 @@ impl SettingsState {
         self.refresh_network();
     }
 
-    /// Forgets the saved Wi-Fi connection profile matching `ssid`.
-    pub fn network_forget(&mut self, ssid: &str) {
+    pub fn arm_network_forget(&mut self, uuid: &str) {
+        let trimmed = uuid.trim();
+        self.network_forget_confirm_uuid = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+    }
+
+    pub fn cancel_network_forget(&mut self) {
+        self.network_forget_confirm_uuid = None;
+    }
+
+    /// Forgets the saved network connection profile matching `uuid` and clears confirmation.
+    pub fn network_forget(&mut self, uuid: &str) {
+        let trimmed = uuid.trim();
+        let label = self
+            .network
+            .saved_profiles
+            .iter()
+            .find(|p| p.uuid == trimmed)
+            .map_or_else(
+                || trimmed.to_owned(),
+                |p| format!("{} ({})", p.name, p.uuid),
+            );
+        self.network_forget_confirm_uuid = None;
         self.record_host_result(
-            self.host.network_forget(ssid),
-            Some(format!("Forgot saved network `{ssid}`")),
+            self.host.network_forget(trimmed),
+            Some(format!("Forgot saved network `{label}`")),
         );
         self.refresh_network();
     }
