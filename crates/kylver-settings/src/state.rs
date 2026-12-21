@@ -12,8 +12,8 @@ use kylver_luau::LockscreenKeybindPolicy;
 use kylver_protocol::ipc::{OutputSummary, SyncPreviewReport, WindowRuleSummary};
 use kylver_protocol::shm_ring::PanelGlassSpec;
 use kylver_services::{
-    AutostartEntry, BarZone, BluetoothSnapshot, LauncherLayout, NotificationsConfig, PinnedLayout,
-    PipeWireSnapshot, ShellConfig, SyncPluginDescriptor,
+    AutostartEntry, BarZone, BluetoothSnapshot, DesktopApp, LauncherLayout, NotificationsConfig,
+    PinnedLayout, PipeWireSnapshot, ShellConfig, SyncPluginDescriptor,
 };
 use kylver_tokens::{ThemeSnapshot, ThemeTone};
 use rune::{TextEdit, Tx};
@@ -27,6 +27,7 @@ use crate::host::{
     PowerLockSnapshot, ReloadAllReport, ResetSelection, SettingsDiagnostics, ThemeCatalogEntry,
 };
 use crate::pages::bar::{ActiveBarWidgetDrag, BarWidgetDragState};
+use crate::pages::startup::StartupAppPickerState;
 use crate::watcher::ConfigChange;
 
 mod appearance;
@@ -132,6 +133,7 @@ pub struct SettingsState {
     pub selected_hdr_rule_id: Option<String>,
     /// Whether the inline `"+ Add Window Profile"` creator form is expanded.
     pub hdr_add_profile_open: bool,
+    pub hdr_installed_apps: Vec<DesktopApp>,
     /// Whether a newly created custom HDR profile scopes to the selected output.
     pub hdr_draft_output_scoped: bool,
     pub window_rules: Vec<WindowRuleSummary>,
@@ -232,6 +234,7 @@ pub struct SettingsState {
     pub startup_draft_comment: String,
     /// Draft `Terminal=` flag for the Startup Apps creation form.
     pub startup_draft_terminal: bool,
+    pub startup_app_picker: StartupAppPickerState,
 
     /// Searchable Interface (`sans`) font picker state.
     pub font_picker_sans: FontPickerState,
@@ -311,14 +314,10 @@ impl SettingsState {
         let shell_config = host.shell_config();
         let displays = host.load_displays();
         let sync_status = host.sync_status();
-        let selected_display_connector = default_selected_display(&displays.outputs);
-        let display_draft_outputs = displays.outputs.clone();
-
-        let look = build_look(&theme_snapshot, &shell_config, true);
         let t = &theme_snapshot.tokens;
 
         let mut state = Self {
-            look,
+            look: build_look(&theme_snapshot, &shell_config, true),
             window_inner_gap: fields::window_gap(f64::from(t.space.inner_gap)),
             window_outer_gap: fields::window_gap(f64::from(t.space.outer_gap)),
             roundness_field: fields::roundness(t),
@@ -355,6 +354,7 @@ impl SettingsState {
             hdr_windows_query: TextEdit::new(""),
             selected_hdr_rule_id: None,
             hdr_add_profile_open: false,
+            hdr_installed_apps: Vec::new(),
             hdr_draft_output_scoped: false,
             window_rules: host.load_window_rules(),
             transparency_add_open: false,
@@ -392,8 +392,8 @@ impl SettingsState {
             confirm_reset_all: false,
             reset_selection: ResetSelection::default(),
             confirm_reset_bar: false,
-            selected_display_connector,
-            display_draft_outputs,
+            selected_display_connector: None,
+            display_draft_outputs: Vec::new(),
             display_revert_pending: None,
             display_canvas_state: MonitorCanvasState::default(),
             bar_widget_drag: BarWidgetDragState::default(),
@@ -408,6 +408,7 @@ impl SettingsState {
             startup_draft_exec: String::new(),
             startup_draft_comment: String::new(),
             startup_draft_terminal: false,
+            startup_app_picker: StartupAppPickerState::new(),
             font_picker_sans: FontPickerState::new(FontSlot::Sans),
             font_picker_mono: FontPickerState::new(FontSlot::Mono),
             rail_bar: settings_bar(),
@@ -429,6 +430,9 @@ impl SettingsState {
     }
 
     fn finalize_init(&mut self, target: &PageTarget) {
+        self.selected_display_connector = default_selected_display(&self.displays.outputs);
+        self.display_draft_outputs
+            .clone_from(&self.displays.outputs);
         self.config_health = self.host.config_health();
         let _ = self.sync_compositor_hdr_revert_state(&[]);
         self.apply_page_target(target);
@@ -507,6 +511,7 @@ impl SettingsState {
     ) {
         self.open_choice = None;
         self.close_font_pickers();
+        self.startup_app_picker.close();
         self.bar_widget_drag.active = Some(ActiveBarWidgetDrag {
             widget_id,
             widget_label,
@@ -543,6 +548,7 @@ impl SettingsState {
             self.bar_widget_drag.clear_geometry();
         }
         self.close_font_pickers();
+        self.startup_app_picker.close();
         self.page_bar.release();
         self.theme_bar.release();
         self.sync_preview_bar.release();
@@ -699,6 +705,7 @@ impl SettingsState {
         self.recording_keybind = None;
         self.bar_widget_drag.cancel();
         self.close_font_pickers();
+        self.startup_app_picker.close();
         self.should_close = true;
         tx.quit();
     }

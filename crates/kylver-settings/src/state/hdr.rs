@@ -269,6 +269,13 @@ impl SettingsState {
         self.upsert_hdr_rule(rule);
     }
 
+    pub fn toggle_hdr_add_profile(&mut self) {
+        self.hdr_add_profile_open = !self.hdr_add_profile_open;
+        if self.hdr_add_profile_open {
+            self.hdr_installed_apps = self.host.list_installed_apps();
+        }
+    }
+
     /// Creates a new persisted HDR profile from the inline custom-matcher draft fields.
     pub fn add_custom_hdr_profile(&mut self) {
         let raw_app = self

@@ -19,7 +19,6 @@ use crate::controls::{
     danger_action_button, group_card, keyed_draft_text_field, option_row, row_desc_font,
     row_title_font, search_field, switch_control, switch_row,
 };
-use crate::pages::startup::cached_installed_apps;
 use crate::state::SettingsState;
 
 const MAX_INSTALLED_APP_PICKER_ITEMS: usize = 60;
@@ -49,7 +48,7 @@ pub(super) fn windows_section(
         rows.push(Some(add_profile_panel(
             state,
             look,
-            cached_installed_apps(),
+            &state.hdr_installed_apps,
             menu_layer,
         )));
     }
@@ -98,7 +97,7 @@ fn toolbar_row(state: &SettingsState, look: &KylverLook) -> El {
         true,
         false,
         |s, _| {
-            s.hdr_add_profile_open = !s.hdr_add_profile_open;
+            s.toggle_hdr_add_profile();
         },
     );
     let edit_btn = action_button(

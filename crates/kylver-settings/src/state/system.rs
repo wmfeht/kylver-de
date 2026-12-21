@@ -241,17 +241,24 @@ impl SettingsState {
         self.autostart_entries = self.host.list_autostart();
     }
 
+    pub fn refresh_startup_installed_apps(&mut self) {
+        self.startup_app_picker
+            .set_apps(self.host.list_installed_apps());
+    }
+
     // ── Startup Apps & Launcher Command History Mutations ─────────────────────
 
     /// Expands the inline `"+ Add Startup App"` creation form with clean draft fields.
     pub fn open_startup_add_form(&mut self) {
         self.startup_add_open = true;
         self.clear_startup_draft();
+        self.refresh_startup_installed_apps();
     }
 
     /// Closes the inline `"+ Add Startup App"` creation form and clears draft inputs.
     pub fn cancel_startup_add_form(&mut self) {
         self.startup_add_open = false;
+        self.startup_app_picker.reset();
         self.clear_startup_draft();
     }
 

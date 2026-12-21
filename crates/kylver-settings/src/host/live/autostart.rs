@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: MIT
 
 use crate::host::{HostResult, LiveSettingsHost};
+use kylver_services::launcher::apps::{load_desktop_apps, load_desktop_apps_from};
 use kylver_services::{
-    AutostartEntry, NewAutostartSpec, create_autostart_entry, create_autostart_entry_in,
-    list_autostart_entries, list_autostart_entries_in, remove_autostart_entry,
-    remove_autostart_entry_in, set_autostart_enabled_in,
+    AutostartEntry, DesktopApp, NewAutostartSpec, create_autostart_entry,
+    create_autostart_entry_in, list_autostart_entries, list_autostart_entries_in,
+    remove_autostart_entry, remove_autostart_entry_in, set_autostart_enabled_in,
 };
 
 pub(in crate::host) fn list_autostart(host: &LiveSettingsHost) -> Vec<AutostartEntry> {
@@ -13,6 +14,14 @@ pub(in crate::host) fn list_autostart(host: &LiveSettingsHost) -> Vec<AutostartE
         list_autostart_entries_in(&user_dir, &system_dirs)
     } else {
         list_autostart_entries()
+    }
+}
+
+pub(in crate::host) fn list_installed_apps(host: &LiveSettingsHost) -> Vec<DesktopApp> {
+    if host.isolated_paths {
+        load_desktop_apps_from(&host.service_paths.app_dirs, None)
+    } else {
+        load_desktop_apps(None)
     }
 }
 

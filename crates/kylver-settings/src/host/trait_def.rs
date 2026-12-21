@@ -10,9 +10,9 @@ use kylver_protocol::ipc::{
 };
 use kylver_services::bluetooth::validate_bluetooth_address;
 use kylver_services::{
-    AutostartEntry, BacklightStatus, BluetoothSnapshot, EditorTarget, MAX_CHARGE_LIMIT_PERCENT,
-    MIN_CHARGE_LIMIT_PERCENT, NewAutostartSpec, PipeWireSnapshot, ShellConfig,
-    SyncPluginDescriptor,
+    AutostartEntry, BacklightStatus, BluetoothSnapshot, DesktopApp, EditorTarget,
+    MAX_CHARGE_LIMIT_PERCENT, MIN_CHARGE_LIMIT_PERCENT, NewAutostartSpec, PipeWireSnapshot,
+    ShellConfig, SyncPluginDescriptor,
 };
 use kylver_tokens::hdr::{
     CaptureHdrConfig, CaptureHdrPatch, HdrContentPatch, OutputHdrConfig, OutputHdrPatch,
@@ -727,6 +727,9 @@ settings_host! {
     autostart {
         /// Lists all XDG autostart `.desktop` entries applicable to Kylver.
         fn list_autostart(&self) -> Vec<AutostartEntry>;
+
+        /// Lists installed `.desktop` applications available for prefilling startup entries.
+        fn list_installed_apps(&self) -> Vec<DesktopApp>;
 
         /// Enables or disables XDG autostart entry `id`.
         ///
