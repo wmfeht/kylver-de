@@ -360,7 +360,9 @@ fn bind_ipc(
         None
     };
 
-    control_socket_target.map(IpcServer::bind).transpose()
+    control_socket_target
+        .map(|path| IpcServer::bind_with_broker(path, config.broker_binary.as_deref()))
+        .transpose()
 }
 
 fn register_shutdown(
@@ -447,14 +449,15 @@ fn register_wakeups(
         .map_err(|err| anyhow::anyhow!("failed to register Wayland poll fd: {err}"))?;
 
     if let Some(srv) = ipc {
-        let poll_fd = srv.poll_fd()?;
-        event_loop
-            .handle()
-            .insert_source(
-                Generic::new(poll_fd, Interest::READ, Mode::Level),
-                |_, _, _data: &mut LoopData| Ok(PostAction::Continue),
-            )
-            .map_err(|err| anyhow::anyhow!("failed to register IPC poll fd: {err}"))?;
+        for poll_fd in srv.poll_fds()? {
+            event_loop
+                .handle()
+                .insert_source(
+                    Generic::new(poll_fd, Interest::READ, Mode::Level),
+                    |_, _, _data: &mut LoopData| Ok(PostAction::Continue),
+                )
+                .map_err(|err| anyhow::anyhow!("failed to register IPC poll fd: {err}"))?;
+        }
     }
     Ok(())
 }

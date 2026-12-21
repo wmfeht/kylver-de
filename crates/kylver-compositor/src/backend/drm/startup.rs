@@ -677,7 +677,10 @@ fn init_ipc_dmabuf_and_xwayland(
 ) -> StartupServices {
     let control_socket_path =
         resolve_control_socket_path(config.control_socket.as_deref(), &display_ctx.socket_name);
-    let ipc_server = match IpcServer::bind(control_socket_path) {
+    let ipc_server = match IpcServer::bind_with_broker(
+        control_socket_path,
+        config.broker_binary.as_deref(),
+    ) {
         Ok(srv) => Some(srv),
         Err(err) => {
             warn!(error = %err, "failed to bind DRM control IPC socket; continuing without kylverctl IPC");

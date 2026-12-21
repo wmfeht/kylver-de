@@ -19,6 +19,7 @@ pub use kylver_tokens::{WallpaperFit, WallpaperMode, WorkspaceSwitchingMode};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub mod broker;
 mod hdr;
 mod listener;
 mod rules;

@@ -18,6 +18,7 @@ use kylver_protocol::ipc::{ControlRequest, ControlResponse, bind_listener};
 use tracing::{debug, info, warn};
 
 use super::{
+    broker::BrokerProbe,
     dispatch::{DispatchOutcome, handle_request},
     shell::format_shell_reply,
 };
@@ -86,6 +87,7 @@ pub(super) fn accept_peer_if_authorized(
 /// Non-blocking Unix domain socket server implementing the `kylverctl` JSON-line control plane.
 pub struct IpcServer {
     listener: UnixListener,
+    broker: Option<BrokerProbe>,
     socket_path: PathBuf,
     readers: Vec<PendingReader>,
     pending_replies: HashMap<u32, PendingShellReply>,
@@ -100,6 +102,13 @@ impl IpcServer {
     /// # Errors
     /// Returns an error if binding the Unix socket or switching it to non-blocking mode fails.
     pub fn bind(socket_path: PathBuf) -> anyhow::Result<Self> {
+        Self::bind_with_broker(socket_path, None)
+    }
+
+    pub(crate) fn bind_with_broker(
+        socket_path: PathBuf,
+        binary: Option<&Path>,
+    ) -> anyhow::Result<Self> {
         let listener = bind_listener(&socket_path)
             .with_context(|| format!("failed to bind control socket {}", socket_path.display()))?;
         listener
@@ -108,6 +117,7 @@ impl IpcServer {
         info!(path = %socket_path.display(), "kylver control IPC socket listening");
         Ok(Self {
             listener,
+            broker: BrokerProbe::bind(&socket_path, binary),
             socket_path,
             readers: Vec::new(),
             pending_replies: HashMap::new(),
@@ -131,6 +141,14 @@ impl IpcServer {
             .as_fd()
             .try_clone_to_owned()
             .context("failed to clone IPC listener poll fd")
+    }
+
+    pub(crate) fn poll_fds(&self) -> anyhow::Result<Vec<OwnedFd>> {
+        let mut fds = vec![self.poll_fd()?];
+        if let Some(broker) = &self.broker {
+            fds.push(broker.poll_fd()?);
+        }
+        Ok(fds)
     }
 
     /// Returns `true` when one or more relayed `shell_command` clients are awaiting `shell_reply`.
@@ -174,6 +192,9 @@ impl IpcServer {
     pub(crate) fn poll_with_accept_limit(&mut self, state: &mut KylverState, limit: usize) -> bool {
         let now = Instant::now();
         let _ = state.poll_session_lock();
+        if let Some(broker) = &self.broker {
+            broker.poll(state);
+        }
 
         let mut handled_any = self.complete_replies(state, now);
         handled_any |= self.expire_replies(state, now);

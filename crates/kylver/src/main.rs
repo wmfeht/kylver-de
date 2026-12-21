@@ -107,6 +107,12 @@ struct Cli {
     #[arg(long)]
     shell_bin: Option<PathBuf>,
 
+    #[arg(
+        long,
+        help = "Trusted executable for the dedicated broker readiness socket"
+    )]
+    broker_bin: Option<PathBuf>,
+
     /// Force standalone in-process session mode even when `systemd --user` is active.
     #[arg(long, default_value_t = false)]
     no_systemd: bool,
@@ -166,6 +172,7 @@ impl Cli {
             settings_socket_path: None,
             shell_ownership,
             shell_binary: self.shell_bin,
+            broker_binary: self.broker_bin,
             session_mode: self.session,
             allow_systemd_session: !self.no_systemd,
             enable_autostart: self.session && !self.no_autostart,

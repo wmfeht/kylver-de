@@ -30,7 +30,9 @@ impl Scheduler {
             "security contexts",
         )?;
         if let Some(ipc) = &backend.session.ipc_server {
-            scheduler.watch(ipc.poll_fd()?, "IPC")?;
+            for fd in ipc.poll_fds()? {
+                scheduler.watch(fd, "IPC")?;
+            }
         }
         if let Some(xwayland) = &backend.session.xwayland {
             scheduler.watch(xwayland.poll_fd()?, "XWayland")?;

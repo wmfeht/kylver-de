@@ -31,6 +31,7 @@ use crate::{
     state::{ClientState, KylverState},
 };
 
+mod broker;
 mod catalog;
 mod dpms;
 mod frames;

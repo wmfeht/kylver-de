@@ -757,9 +757,11 @@ fn register_poll_sources(
     }
 
     if let Some(srv) = sources.ipc_server {
-        insert_read_fd_source(handle, srv.poll_fd()?, "IPC poll fd", |rt| {
-            rt.loop_readiness.mark_ipc_ready();
-        })?;
+        for fd in srv.poll_fds()? {
+            insert_read_fd_source(handle, fd, "IPC poll fd", |rt| {
+                rt.loop_readiness.mark_ipc_ready();
+            })?;
+        }
     }
 
     let signal_poll_fd = sources.signal_watcher.poll_fd()?;

@@ -121,6 +121,16 @@ impl ShellProtocolState {
         self.managers.iter().any(|(_, mgr)| mgr.is_alive())
     }
 
+    pub(crate) fn supports_protection(&self) -> bool {
+        let mut live = self
+            .managers
+            .iter()
+            .filter(|(_, manager)| manager.is_alive());
+        live.next()
+            .is_some_and(|(_, manager)| manager.version() >= 10)
+            && live.next().is_none()
+    }
+
     #[must_use]
     pub const fn manager_connect_seq(&self) -> u64 {
         self.manager_connect_seq
