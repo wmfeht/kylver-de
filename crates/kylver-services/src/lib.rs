@@ -74,7 +74,7 @@ pub use config::{
     MAX_SCROLLBAR_HOVER_WIDTH, MAX_WORKSPACE_COUNT, MIN_BAR_HEIGHT_SCALE, MIN_IDLE_DIM_PERCENT,
     MIN_POWER_CHARGE_LIMIT_PCT, MIN_SCROLLBAR_HOVER_WIDTH, MIN_WORKSPACE_COUNT, PinnedLayout,
     PowerButtonAction, PowerPolicyConfig, PowerTriggerAction, SYSTEM_SHELL_CONFIG_PATH,
-    ScrollbarsConfig, ShellConfig, SystemBellMode, clamp_workspace_count,
+    ScrollbarsConfig, ShellConfig, SystemBellMode, WorkspaceSwitchingMode, clamp_workspace_count,
     default_shell_config_path, is_bar_widget_mounted, kylver_cache_dir, kylver_config_dir,
     kylver_state_dir, merge_toml_tables, shell_config_layers_for_env,
 };

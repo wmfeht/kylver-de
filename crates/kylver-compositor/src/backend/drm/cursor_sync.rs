@@ -368,7 +368,7 @@ fn window_popup_contains_pointer(
     let Some(win) = state.core.window(win_id) else {
         return false;
     };
-    if !state.core.is_workspace_visible(win.workspace) {
+    if !state.core.is_workspace_key_visible(win.workspace_key()) {
         return false;
     }
     let Some(ManagedWindow::Wayland(toplevel)) = state.windows.get(&win_id) else {

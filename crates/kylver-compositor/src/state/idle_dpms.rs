@@ -26,7 +26,7 @@ impl KylverState {
 
     fn is_window_visible_for_idle(&self, win_id: WindowId) -> bool {
         self.core.window(win_id).is_some_and(|w| {
-            self.core.is_workspace_visible(w.workspace)
+            self.core.is_workspace_key_visible(w.workspace_key())
                 && !w.desired_pose.hidden
                 && w.desired_pose.opacity > 0.01
         })

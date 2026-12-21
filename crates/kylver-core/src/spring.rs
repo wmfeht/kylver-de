@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::{ActiveGrab, CompositorState, Rect, WindowId, WindowPose};
+use crate::{ActiveGrab, CompositorState, OutputId, Rect, WindowId, WindowPose};
 
 mod frame;
 mod slide;
@@ -188,6 +188,7 @@ pub struct SpringReconciler {
     config: SpringConfig,
     windows: BTreeMap<WindowId, AnimatedWindow>,
     animating: bool,
+    last_focused_output: Option<OutputId>,
     last_active_workspace: Option<u32>,
     last_overview_active: bool,
     last_output_height: i32,
@@ -206,6 +207,7 @@ impl SpringReconciler {
             config,
             windows: BTreeMap::new(),
             animating: false,
+            last_focused_output: None,
             last_active_workspace: None,
             last_overview_active: false,
             last_output_height: 0,
@@ -387,13 +389,14 @@ impl SpringReconciler {
         slide: &WorkspaceSlide,
         out: &mut Vec<ReconciledWindow>,
     ) {
+        let active_output = state.focused_output();
         let active_ws = state.active_workspace();
         let cull_limit = slide.stride + SLOT_OFFSCREEN_CULL_MARGIN;
         for (&id, anim) in &self.windows {
             let Some(win) = state.window(id) else {
                 continue;
             };
-            if win.stashed {
+            if win.stashed || win.output != active_output {
                 continue;
             }
             let Some(slot) = slide.slots.iter().find(|s| s.workspace == anim.workspace) else {
@@ -421,14 +424,14 @@ impl SpringReconciler {
         active_ws: u32,
         out: &mut Vec<ReconciledWindow>,
     ) {
+        let active_output = state.focused_output();
         for (&id, anim) in &self.windows {
             if anim.workspace != active_ws {
                 continue;
             }
-            if state
-                .window(id)
-                .is_some_and(|w| !w.stashed && w.workspace == active_ws)
-            {
+            if state.window(id).is_some_and(|w| {
+                !w.stashed && w.output == active_output && w.workspace == active_ws
+            }) {
                 out.push(ReconciledWindow {
                     id,
                     workspace: active_ws,

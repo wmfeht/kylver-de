@@ -679,7 +679,7 @@ pub struct KylverState {
     active_swipe: Option<ActiveSwipeGesture>,
     /// Cached `(1-based tab index, total tabs)` per `(workspace, window_id)` snapshotted before
     /// overview mode strips per-column `tab_strip` metadata.
-    tab_badge_cache: HashMap<(u32, WindowId), (usize, usize)>,
+    tab_badge_cache: HashMap<(kylver_core::WorkspaceKey, WindowId), (usize, usize)>,
     /// Optional override for the `kylver-settings` single-instance Unix socket path (primarily
     /// for isolated tests; defaults to `$XDG_RUNTIME_DIR/kylver-settings.sock` when `None`).
     pub(crate) settings_socket_override: Option<PathBuf>,

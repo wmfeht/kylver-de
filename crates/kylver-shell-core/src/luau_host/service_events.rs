@@ -451,7 +451,11 @@ mod tests {
         assert!(compositor_perf_only_delta(&base, &perf));
 
         let mut mixed = perf.clone();
-        mixed.active_workspace = 2;
+        mixed.outputs.push(kylver_protocol::ipc::OutputSummary {
+            name: "DP-1".to_owned(),
+            active_workspace: 2,
+            ..kylver_protocol::ipc::OutputSummary::default()
+        });
         assert!(!compositor_perf_only_delta(&base, &mixed));
     }
 

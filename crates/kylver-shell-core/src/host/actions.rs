@@ -12,8 +12,19 @@ impl<T: HostTransport> HostRuntime<T> {
         use ShellAction::*;
         match action {
             SwitchWorkspace(id) => self.wayland.switch_workspace(id),
+            SwitchWorkspaceOnOutput {
+                output_name,
+                workspace_id,
+            } => self
+                .wayland
+                .switch_workspace_on_output(&output_name, workspace_id),
             CycleLayout => self.wayland.cycle_layout(),
+            CycleLayoutOnOutput(output_name) => self.wayland.cycle_layout_on_output(&output_name),
             SetLayout(layout_id) => self.wayland.set_layout(&layout_id),
+            SetLayoutOnOutput {
+                output_name,
+                layout_id,
+            } => self.wayland.set_layout_on_output(&output_name, &layout_id),
             FocusWindow(id) => self.wayland.focus_window(id),
             CloseWindow(id) => self.wayland.close_window(id),
             ToggleFloat(id) => self.wayland.toggle_float(id),

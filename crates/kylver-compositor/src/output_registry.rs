@@ -592,8 +592,9 @@ impl OutputRegistry {
         entries.into_iter().map(|(_, _, name)| name).collect()
     }
 
-    /// Builds [`OutputSummary`] entries for all registered outputs with live `focused` and
-    /// `active_workspace` state from `core`, sorted deterministically by `(x, y, name)`.
+    /// Builds [`OutputSummary`] entries for all registered outputs with live `focused`,
+    /// `active_workspace`, `active_layout`, and `workspaces` state from `core`, sorted
+    /// deterministically by `(x, y, name)`.
     #[must_use]
     pub fn ordered_summaries(&self, focused_id: OutputId, core: &CoreState) -> Vec<OutputSummary> {
         let mut summaries: Vec<OutputSummary> = self
@@ -603,10 +604,27 @@ impl OutputRegistry {
                 let mut summary = out.info.clone();
                 summary.enabled = out.enabled;
                 summary.focused = out.id == focused_id && out.is_independent();
-                summary.active_workspace = core
-                    .output(out.id)
-                    .filter(|o| o.is_independent())
-                    .map_or(0, |o| o.active_workspace);
+                let core_out = core.output(out.id).filter(|o| o.is_independent());
+                if let Some(co) = core_out {
+                    summary.active_workspace = co.active_workspace.max(1);
+                    summary.active_layout = core.active_layout_id_on(out.id).to_owned();
+                    summary.workspaces = core
+                        .configured_workspace_summaries_for_output(out.id)
+                        .into_iter()
+                        .map(|ws| kylver_protocol::ipc::WorkspaceSnapshot {
+                            id: ws.id,
+                            name: ws.id.to_string(),
+                            layout_id: core.workspace_layout_id_on(out.id, ws.id).to_owned(),
+                            window_count: ws.window_count,
+                            active: ws.active,
+                            urgent: core.workspace_has_urgent_on(out.id, ws.id),
+                        })
+                        .collect();
+                } else {
+                    summary.active_workspace = 0;
+                    summary.active_layout.clear();
+                    summary.workspaces.clear();
+                }
                 summary
             })
             .collect();
@@ -1278,14 +1296,12 @@ mod tests {
         assert_eq!(reg_b.info.mirror_of, None);
     }
 
-    fn assert_promoted_workspace(state: &KylverState, id_b: OutputId, id_c: OutputId) {
+    fn assert_promoted_workspace(state: &KylverState, id_b: OutputId, _id_c: OutputId) {
         let core_b = state.core.output(id_b).expect("core B");
-        let core_c = state.core.output(id_c).expect("core C");
         assert!(core_b.is_independent());
         assert_eq!(core_b.mirror_of, None);
         let workspace = core_b.active_workspace;
         assert!(workspace > 0);
-        assert_ne!(workspace, core_c.active_workspace);
 
         let snap_b = state
             .ordered_output_summaries()

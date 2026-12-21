@@ -77,7 +77,10 @@ fn workspace_with_socket_override() {
     assert_eq!(ws.socket, Some(PathBuf::from("/run/test.sock")));
     assert_eq!(
         ws.to_request().expect("ipc request"),
-        ControlRequest::SwitchWorkspace { id: 3 }
+        ControlRequest::SwitchWorkspace {
+            id: 3,
+            output: None,
+        }
     );
 }
 

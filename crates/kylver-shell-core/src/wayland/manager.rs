@@ -88,6 +88,16 @@ impl WaylandShellState {
         }
     }
 
+    pub fn switch_workspace_on_output(&self, output_name: &str, workspace_id: u32) {
+        if let Some(manager) = &self.manager {
+            if wayland_client::Proxy::version(manager) >= 9 && !output_name.trim().is_empty() {
+                manager.switch_workspace_on_output(output_name.to_owned(), workspace_id);
+            } else {
+                manager.switch_workspace(workspace_id);
+            }
+        }
+    }
+
     /// Requests the compositor to cycle the active workspace's layout plugin.
     pub fn cycle_layout(&self) {
         if let Some(manager) = &self.manager {
@@ -95,10 +105,30 @@ impl WaylandShellState {
         }
     }
 
+    pub fn cycle_layout_on_output(&self, output_name: &str) {
+        if let Some(manager) = &self.manager {
+            if wayland_client::Proxy::version(manager) >= 9 && !output_name.trim().is_empty() {
+                manager.cycle_layout_on_output(output_name.to_owned());
+            } else {
+                manager.cycle_layout();
+            }
+        }
+    }
+
     /// Requests the compositor to activate `layout_id` on the current workspace.
     pub fn set_layout(&self, layout_id: &str) {
         if let Some(manager) = &self.manager {
             manager.set_layout(layout_id.to_owned());
+        }
+    }
+
+    pub fn set_layout_on_output(&self, output_name: &str, layout_id: &str) {
+        if let Some(manager) = &self.manager {
+            if wayland_client::Proxy::version(manager) >= 9 && !output_name.trim().is_empty() {
+                manager.set_layout_on_output(output_name.to_owned(), layout_id.to_owned());
+            } else {
+                manager.set_layout(layout_id.to_owned());
+            }
         }
     }
 

@@ -101,8 +101,20 @@ pub(super) trait HostTransport {
         request: PanelRequest,
     ) -> Result<Box<dyn PanelTransport>, WaylandClientError>;
     fn switch_workspace(&self, workspace_id: u32);
+    fn switch_workspace_on_output(&self, output_name: &str, workspace_id: u32) {
+        let _ = output_name;
+        self.switch_workspace(workspace_id);
+    }
     fn cycle_layout(&self);
+    fn cycle_layout_on_output(&self, output_name: &str) {
+        let _ = output_name;
+        self.cycle_layout();
+    }
     fn set_layout(&self, layout_id: &str);
+    fn set_layout_on_output(&self, output_name: &str, layout_id: &str) {
+        let _ = output_name;
+        self.set_layout(layout_id);
+    }
     fn focus_window(&self, window_id: u64);
     fn close_window(&self, window_id: u64);
     fn toggle_float(&self, window_id: u64);
@@ -183,12 +195,24 @@ impl HostTransport for WaylandShellState {
         WaylandShellState::switch_workspace(self, workspace_id);
     }
 
+    fn switch_workspace_on_output(&self, output_name: &str, workspace_id: u32) {
+        WaylandShellState::switch_workspace_on_output(self, output_name, workspace_id);
+    }
+
     fn cycle_layout(&self) {
         WaylandShellState::cycle_layout(self);
     }
 
+    fn cycle_layout_on_output(&self, output_name: &str) {
+        WaylandShellState::cycle_layout_on_output(self, output_name);
+    }
+
     fn set_layout(&self, layout_id: &str) {
         WaylandShellState::set_layout(self, layout_id);
+    }
+
+    fn set_layout_on_output(&self, output_name: &str, layout_id: &str) {
+        WaylandShellState::set_layout_on_output(self, output_name, layout_id);
     }
 
     fn focus_window(&self, window_id: u64) {

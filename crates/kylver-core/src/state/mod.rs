@@ -12,12 +12,13 @@ use std::collections::BTreeMap;
 use crate::geometry::{
     DEFAULT_WORKSPACE_COUNT, DecorationStyle, Rect, Size, WindowId, WindowPose, WindowSizeHints,
 };
-use crate::output::{OutputCoreState, OutputId};
+use crate::output::{OutputCoreState, OutputId, ReturnHomeBookmark, WorkspaceKey};
 use crate::overview::{
     AppCatalogEntry, DEFAULT_OVERVIEW_CELL_SIZE, MAX_GHOST_CARDS_HARD_CAP, MAX_OVERVIEW_CELL_SIZE,
     MIN_OVERVIEW_CELL_SIZE, OverviewState,
 };
 use crate::session_lock::SessionLockPhase;
+use kylver_tokens::{MonitorIdentity, MonitorKey, WorkspaceSwitchingMode};
 
 pub use grab::{ActiveGrab, CloseOverviewMode, ResizeEdges, StackDividerGrab, StashSuspendState};
 pub(crate) use queries::TiledSlotQuery;
@@ -73,7 +74,9 @@ pub(crate) const MAX_MODAL_ANCESTOR_HOPS: usize = 16;
 pub struct WindowState {
     /// Unique identifier.
     pub id: WindowId,
-    /// 1-based workspace ID owning this window.
+    /// Owning display output ID.
+    pub output: OutputId,
+    /// 1-based workspace ID owning this window on `self.output`.
     pub workspace: u32,
     /// Last logical size requested via `xdg_toplevel::configure`.
     pub configured_size: Size,
@@ -109,6 +112,8 @@ pub struct WindowState {
     pub stashed: bool,
     /// Workspace the window occupied immediately before entering the Window Stash.
     pub stash_origin_workspace: Option<u32>,
+    /// Output the window occupied immediately before entering the Window Stash.
+    pub stash_origin_output: Option<OutputId>,
     /// Effective suspension state mirrored from host compositor feedback.
     pub stash_suspend_state: StashSuspendState,
     /// Whether the window currently demands attention (e.g. rejected activation or system bell).
@@ -120,6 +125,13 @@ pub struct WindowState {
     /// Outer-frame size constraints derived from client `min_size` / `max_size` plus active SSD
     /// chrome insets (`0` = unconstrained).
     pub size_hints: WindowSizeHints,
+}
+
+impl WindowState {
+    #[must_use]
+    pub const fn workspace_key(&self) -> WorkspaceKey {
+        WorkspaceKey::new(self.output, self.workspace)
+    }
 }
 
 /// The tiled slot survives fullscreen and maximization. Its chrome can differ from both
@@ -134,30 +146,35 @@ pub(crate) struct WindowDecorations {
 #[derive(Debug, Clone)]
 pub struct CompositorState {
     pub(crate) outputs: BTreeMap<OutputId, OutputCoreState>,
+    pub(crate) output_identities: BTreeMap<OutputId, MonitorIdentity>,
+    pub(crate) output_monitor_keys: BTreeMap<OutputId, MonitorKey>,
     pub(crate) focused_output: OutputId,
-    pub(crate) workspace_output: BTreeMap<u32, OutputId>,
+    pub(crate) zero_output_limbo: bool,
+    pub(crate) return_home_bookmarks: BTreeMap<WindowId, ReturnHomeBookmark>,
+    pub(crate) limbo_window_monitors: BTreeMap<WindowId, MonitorKey>,
     pub(crate) output_size: Size,
     pub(crate) top_inset: i32,
     pub(crate) outer_gap: i32,
     pub(crate) inner_gap: i32,
-    pub(crate) workspace_master_ratios: BTreeMap<u32, f32>,
+    pub(crate) workspace_master_ratios: BTreeMap<WorkspaceKey, f32>,
     pub(crate) workspace_count: u32,
+    pub(crate) workspace_switching: WorkspaceSwitchingMode,
     pub(crate) active_workspace: u32,
     pub(crate) prev_workspace: u32,
     pub(crate) default_layout_id: String,
     pub(crate) available_layouts: Vec<String>,
-    pub(crate) workspace_layouts: BTreeMap<u32, String>,
+    pub(crate) workspace_layouts: BTreeMap<WorkspaceKey, String>,
     pub(crate) next_id: u64,
     pub(crate) order: Vec<WindowId>,
     pub(crate) stash_order: Vec<WindowId>,
     pub(crate) windows: BTreeMap<WindowId, WindowState>,
     pub(crate) window_decorations: BTreeMap<WindowId, WindowDecorations>,
     pub(crate) focused: Option<WindowId>,
-    pub(crate) last_tiled_focus: BTreeMap<u32, WindowId>,
-    pub(crate) last_floating_focus: BTreeMap<u32, WindowId>,
-    pub(crate) last_fullscreen_focus: BTreeMap<u32, WindowId>,
-    pub(crate) last_maximized_focus: BTreeMap<u32, WindowId>,
-    pub(crate) workspace_focus_history: BTreeMap<u32, Vec<WindowId>>,
+    pub(crate) last_tiled_focus: BTreeMap<WorkspaceKey, WindowId>,
+    pub(crate) last_floating_focus: BTreeMap<WorkspaceKey, WindowId>,
+    pub(crate) last_fullscreen_focus: BTreeMap<WorkspaceKey, WindowId>,
+    pub(crate) last_maximized_focus: BTreeMap<WorkspaceKey, WindowId>,
+    pub(crate) workspace_focus_history: BTreeMap<WorkspaceKey, Vec<WindowId>>,
     pub(crate) modal_parents: BTreeMap<WindowId, WindowId>,
     pub(crate) dialog_parents: BTreeMap<WindowId, WindowId>,
     pub(crate) active_grab: Option<ActiveGrab>,
@@ -179,20 +196,31 @@ impl CompositorState {
     #[must_use]
     pub fn new(output_size: Size) -> Self {
         let primary = OutputCoreState::default_primary(output_size);
+        let default_name = primary.name.clone();
         let mut outputs = BTreeMap::new();
         outputs.insert(OutputId::DEFAULT, primary);
-        let mut workspace_output = BTreeMap::new();
-        workspace_output.insert(1, OutputId::DEFAULT);
+        let mut output_identities = BTreeMap::new();
+        output_identities.insert(
+            OutputId::DEFAULT,
+            MonitorIdentity::connector_only(&default_name),
+        );
+        let mut output_monitor_keys = BTreeMap::new();
+        output_monitor_keys.insert(OutputId::DEFAULT, MonitorKey::ConnectorName(default_name));
         Self {
             outputs,
+            output_identities,
+            output_monitor_keys,
             focused_output: OutputId::DEFAULT,
-            workspace_output,
+            zero_output_limbo: false,
+            return_home_bookmarks: BTreeMap::new(),
+            limbo_window_monitors: BTreeMap::new(),
             output_size,
             top_inset: 0,
             outer_gap: DEFAULT_OUTER_GAP,
             inner_gap: DEFAULT_INNER_GAP,
             workspace_master_ratios: BTreeMap::new(),
             workspace_count: DEFAULT_WORKSPACE_COUNT,
+            workspace_switching: WorkspaceSwitchingMode::default(),
             active_workspace: 1,
             prev_workspace: 1,
             default_layout_id: DEFAULT_LAYOUT_ID.to_owned(),
@@ -456,16 +484,22 @@ impl CompositorState {
         self.windows.get(&id)
     }
 
-    /// Returns the last focused fullscreen window recorded for `workspace`, if any.
+    /// Returns the last focused fullscreen window recorded for `workspace` on the focused output,
+    /// if any.
     #[must_use]
     pub fn last_fullscreen_focus(&self, workspace: u32) -> Option<WindowId> {
-        self.last_fullscreen_focus.get(&workspace).copied()
+        self.last_fullscreen_focus
+            .get(&WorkspaceKey::new(self.focused_output, workspace))
+            .copied()
     }
 
-    /// Returns the last focused maximized tiled window recorded for `workspace`, if any.
+    /// Returns the last focused maximized tiled window recorded for `workspace` on the focused
+    /// output, if any.
     #[must_use]
     pub fn last_maximized_focus(&self, workspace: u32) -> Option<WindowId> {
-        self.last_maximized_focus.get(&workspace).copied()
+        self.last_maximized_focus
+            .get(&WorkspaceKey::new(self.focused_output, workspace))
+            .copied()
     }
 
     /// Reconcile the restore mode of a fullscreen window after initial placement changes.
@@ -474,8 +508,8 @@ impl CompositorState {
         let Some(win) = self.windows.get(&id).filter(|w| w.fullscreen && !w.stashed) else {
             return;
         };
-        let ws = win.workspace;
-        let usable = self.usable_rect_for_workspace(ws);
+        let key = win.workspace_key();
+        let usable = self.usable_rect_for_key(key);
         let Some(win) = self
             .windows
             .get_mut(&id)
@@ -493,8 +527,8 @@ impl CompositorState {
             win.pre_maximize_floating_rect = previous.or(valid_slot.then_some(slot));
         } else {
             win.floating_rect = win.pre_maximize_floating_rect.take();
-            if self.last_maximized_focus.get(&ws) == Some(&id) {
-                self.last_maximized_focus.remove(&ws);
+            if self.last_maximized_focus.get(&key) == Some(&id) {
+                self.last_maximized_focus.remove(&key);
             }
         }
     }

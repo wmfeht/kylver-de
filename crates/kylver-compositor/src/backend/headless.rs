@@ -985,13 +985,13 @@ mod tests {
             .expect("add DP-2");
         assert_eq!(out2_id, OutputId(2));
 
-        // Snapshot reports both outputs in deterministic (x, y, name) order with distinct workspaces.
+        // Snapshot reports both outputs in deterministic (x, y, name) order with independent workspaces.
         let snap = handle.compositor_snapshot().expect("snapshot");
         assert_eq!(snap.outputs.len(), 2);
         assert_eq!(snap.outputs[0].name, "kylver-0");
         assert_eq!(snap.outputs[0].active_workspace, 1);
         assert_eq!(snap.outputs[1].name, "DP-2");
-        assert_eq!(snap.outputs[1].active_workspace, 2);
+        assert_eq!(snap.outputs[1].active_workspace, 1);
         out2_id
     }
 
@@ -1003,17 +1003,15 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(2);
         while Instant::now() < deadline {
             let s = handle.compositor_snapshot().expect("snap focus");
-            if s.active_workspace == 2 {
+            if s.outputs.iter().any(|o| o.focused && o.name == "DP-2") {
                 break;
             }
             thread::sleep(Duration::from_millis(10));
         }
-        assert_eq!(
-            handle
-                .compositor_snapshot()
-                .expect("snap ws2")
-                .active_workspace,
-            2
+        let s = handle.compositor_snapshot().expect("snap ws2");
+        assert!(
+            s.outputs.iter().any(|o| o.focused && o.name == "DP-2"),
+            "expected DP-2 focused"
         );
     }
 
@@ -1299,7 +1297,7 @@ mod tests {
             .find(|w| w.id != w1_id.0)
             .expect("w2 summary");
         let w2_id = WindowId(w2.id);
-        assert_eq!(w2.workspace_id, 2);
+        assert_eq!(w2.workspace_id, 1);
 
         verify_cross_output_clicks(&handle, &mut queue, &mut client, [w1_id, w2_id]);
         // Connect a trusted shell client and mount a panel pinned to DP-2 + an unpinned panel.

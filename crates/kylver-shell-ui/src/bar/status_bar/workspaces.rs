@@ -57,19 +57,27 @@ pub fn build_workspace_slots(
     let active_id = output_name
         .and_then(|name| compositor.output_active_workspace_id(name))
         .unwrap_or_else(|| focused_workspace_id(compositor));
+    let output_layout = output_name
+        .map(|name| compositor.output_active_layout(name))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| compositor.active_layout());
+    let output_workspaces = output_name
+        .map(|name| compositor.output_workspaces(name))
+        .filter(|ws| !ws.is_empty())
+        .unwrap_or_else(|| compositor.workspaces());
 
     let mut slots: BTreeMap<_, _> = (1..=floor)
         .map(|id| (id, WorkspacePillItem::empty(id, active_id)))
         .collect();
-    merge_workspaces(&mut slots, compositor, floor, active_id);
-    merge_visible_windows(&mut slots, compositor, active_id);
+    merge_workspaces(&mut slots, output_workspaces, floor, active_id);
+    merge_visible_windows(&mut slots, compositor, output_name, active_id);
     if active_id > 0 {
         let active_entry = slots
             .entry(active_id)
             .or_insert_with(|| WorkspacePillItem::empty(active_id, active_id));
         active_entry.active = true;
         if active_entry.layout_id.is_empty() {
-            active_entry.layout_id = compositor.active_layout().to_owned();
+            active_entry.layout_id = output_layout.to_owned();
         }
     }
 
@@ -86,16 +94,14 @@ fn focused_workspace_id(compositor: &KylverCompositorSnapshot) -> u32 {
 
 fn merge_workspaces(
     slots: &mut BTreeMap<u32, WorkspacePillItem>,
-    compositor: &KylverCompositorSnapshot,
+    workspaces: &[kylver_protocol::ipc::WorkspaceSnapshot],
     floor: u32,
     active_id: u32,
 ) {
-    for ws in compositor.workspaces() {
+    for ws in workspaces {
         if ws.id == 0 {
             continue;
         }
-        // `ws.active` means "visible on some output": it keeps the pill, but only the bar's own
-        // output's workspace is styled active.
         let is_active = ws.id == active_id;
         let needs_slot = is_active || ws.active || ws.window_count > 0 || ws.urgent;
         if ws.id > floor && !needs_slot {
@@ -117,14 +123,21 @@ fn merge_workspaces(
 fn merge_visible_windows(
     slots: &mut BTreeMap<u32, WorkspacePillItem>,
     compositor: &KylverCompositorSnapshot,
+    output_name: Option<&str>,
     active_id: u32,
 ) {
-    // Account for any non-stashed windows reported on workspaces that did not appear in `workspaces`.
     let mut window_counts: BTreeMap<u32, usize> = BTreeMap::new();
     for win in compositor.visible_windows() {
-        if win.workspace_id > 0 {
-            *window_counts.entry(win.workspace_id).or_insert(0) += 1;
+        if win.workspace_id == 0 {
+            continue;
         }
+        if let Some(target_output) = output_name
+            && !win.output_name.is_empty()
+            && win.output_name != target_output
+        {
+            continue;
+        }
+        *window_counts.entry(win.workspace_id).or_insert(0) += 1;
     }
     for (ws_id, count) in window_counts {
         let entry = slots
@@ -235,6 +248,7 @@ impl BarRenderCtx<'_> {
         };
 
         let (label, tooltip_text) = item.labels();
+        let output_name = self.ctx.output_name().map(str::to_owned);
         let mut pill = el()
             .key(key_str.clone())
             .role("tab")
@@ -247,11 +261,16 @@ impl BarRenderCtx<'_> {
             .press_scale(0.9)
             .cursor(Cursor::Pointer)
             .on_press(move |sink: &mut S| {
-                if active {
-                    sink.emit_action(ShellAction::CycleLayout);
-                } else {
-                    sink.emit_action(ShellAction::SwitchWorkspace(ws_id));
-                }
+                let action = match (active, output_name.clone()) {
+                    (true, Some(name)) => ShellAction::CycleLayoutOnOutput(name),
+                    (true, None) => ShellAction::CycleLayout,
+                    (false, Some(name)) => ShellAction::SwitchWorkspaceOnOutput {
+                        output_name: name,
+                        workspace_id: ws_id,
+                    },
+                    (false, None) => ShellAction::SwitchWorkspace(ws_id),
+                };
+                sink.emit_action(action);
             })
             .child(content);
 

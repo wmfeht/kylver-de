@@ -347,11 +347,12 @@ fn relocating_child_restores_exact_focus_and_allows_silent_off_workspace_floatin
         &mut state,
         Action::RelocateWindowToWorkspace {
             windows: vec![child],
+            output: None,
             workspace: 1,
             restore_focus: Some(w2a),
-            restore_fullscreen: Vec::new(),
+            restore_fullscreen: Vec::new().into_boxed_slice(),
             restore_last_fullscreen_focus: None,
-            restore_maximized: Vec::new(),
+            restore_maximized: Vec::new().into_boxed_slice(),
             restore_last_maximized_focus: None,
         },
     );
@@ -408,11 +409,12 @@ fn relocating_transient_restores_fullscreen_until_owner_moves() {
         &mut state,
         Action::RelocateWindowToWorkspace {
             windows: vec![fs_child],
+            output: None,
             workspace: 1,
             restore_focus: Some(w2a),
-            restore_fullscreen: vec![w2a],
+            restore_fullscreen: vec![w2a].into_boxed_slice(),
             restore_last_fullscreen_focus: Some(w2a),
-            restore_maximized: Vec::new(),
+            restore_maximized: Vec::new().into_boxed_slice(),
             restore_last_maximized_focus: None,
         },
     );
@@ -448,11 +450,12 @@ fn relocating_child_while_locked_cannot_grant_focus() {
         &mut state,
         Action::RelocateWindowToWorkspace {
             windows: vec![locked_child],
+            output: None,
             workspace: 1,
             restore_focus: Some(w2b),
-            restore_fullscreen: Vec::new(),
+            restore_fullscreen: Vec::new().into_boxed_slice(),
             restore_last_fullscreen_focus: None,
-            restore_maximized: Vec::new(),
+            restore_maximized: Vec::new().into_boxed_slice(),
             restore_last_maximized_focus: None,
         },
     );

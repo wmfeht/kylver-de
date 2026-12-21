@@ -25,11 +25,14 @@ const fn is_allowed_while_locked(action: &Action) -> bool {
             | Action::SetTopInset(_)
             | Action::SetWindowGaps { .. }
             | Action::OutputAdded(_)
+            | Action::OutputAddedWithIdentity { .. }
             | Action::OutputUpdated(_)
             | Action::OutputRemoved { .. }
             | Action::SetOutputInsets { .. }
+            | Action::SetOutputMonitorIdentity { .. }
             | Action::SetAvailableLayouts { .. }
             | Action::SetWorkspaceLayouts(_)
+            | Action::SetOutputWorkspaceLayouts { .. }
             | Action::SetWorkspaceCount(_)
             | Action::Relayout
             | Action::WindowAdded { .. }
@@ -99,15 +102,14 @@ fn cancel_active_grab_for_lock(ctx: &mut ReduceCtx<'_, '_>) {
                 ..
             } => (DragKind::Resize, window, current_pointer),
         };
-        let ws = ctx
-            .state
-            .windows
-            .get(&window)
-            .map_or(ctx.state.active_workspace, |w| w.workspace);
-        let (ox, oy) = ctx.state.output_layout_origin(ws);
-        let _ = layout_apply::dispatch_layout_event(
+        let key = ctx.state.windows.get(&window).map_or_else(
+            || ctx.state.focused_workspace_key(),
+            crate::state::WindowState::workspace_key,
+        );
+        let (ox, oy) = ctx.state.output_layout_origin_for_output(key.output);
+        let _ = layout_apply::dispatch_layout_event_for_key(
             ctx,
-            ws,
+            key,
             &LayoutEvent::DragEnd {
                 kind,
                 window,
@@ -145,7 +147,7 @@ pub(crate) fn handle_session_unlocked(ctx: &mut ReduceCtx<'_, '_>) {
         return;
     }
     ctx.state.session_lock = SessionLockPhase::Unlocked;
-    let active_ws = ctx.state.active_workspace;
+    let active_key = ctx.state.focused_workspace_key();
     let restored = ctx
         .state
         .pre_lock_focus
@@ -154,10 +156,10 @@ pub(crate) fn handle_session_unlocked(ctx: &mut ReduceCtx<'_, '_>) {
             ctx.state
                 .windows
                 .get(id)
-                .is_some_and(|w| !w.stashed && w.workspace == active_ws)
+                .is_some_and(|w| !w.stashed && w.workspace_key() == active_key)
         })
-        .or_else(|| focus::preferred_fullscreen_on_workspace(ctx.state, active_ws))
-        .or_else(|| focus::mru_focus_on_workspace(ctx.state, active_ws))
+        .or_else(|| focus::preferred_fullscreen_on_key(ctx.state, active_key))
+        .or_else(|| focus::mru_focus_on_key(ctx.state, active_key))
         .or_else(|| ctx.state.active_workspace_window_order().last().copied());
     ctx.state.focused = restored;
     if ctx.state.focused == ctx.prev_focus {

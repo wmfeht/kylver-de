@@ -186,7 +186,8 @@ fn registry_dispatch_negotiates_shell_manager_version_and_gates_quit_session() {
         (6, 6, true, true, true, true, true, false),
         (7, 7, true, true, true, true, true, true),
         (8, 8, true, true, true, true, true, true),
-        (9, 8, true, true, true, true, true, true),
+        (9, 9, true, true, true, true, true, true),
+        (10, 9, true, true, true, true, true, true),
     ] {
         let mut h = DispatchHarness::new();
         h.global(1, "kylver_shell_manager_v1", advertised_version);

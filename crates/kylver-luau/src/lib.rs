@@ -59,7 +59,9 @@ pub use layout::{
     DEFAULT_DWINDLE_LAYOUT_ID, DEFAULT_FLOATING_LAYOUT_ID, DEFAULT_MASTER_LAYOUT_ID,
     DEFAULT_SCROLL_LAYOUT_ID, LayoutPluginRegistry, LuauLayoutPlugin,
 };
-pub use layout_config::{WorkspaceLayoutConfig, default_layouts_config_path};
+pub use layout_config::{
+    OutputWorkspaceLayoutConfig, WorkspaceLayoutConfig, default_layouts_config_path,
+};
 pub use manifest::{Capability, DefaultValue, FocusPolicy, PluginKind, PluginManifest};
 pub use sandbox::{DEFAULT_DECORATION_BUDGET, DEFAULT_LAYOUT_BUDGET};
 pub use sync::{

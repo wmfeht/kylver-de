@@ -4,17 +4,18 @@
 
 use crate::geometry::{Rect, WindowId, WindowSizeHints};
 use crate::layout_contract::LayoutEvent;
+use crate::output::WorkspaceKey;
 use crate::state::{CompositorState, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, WindowState};
 
 use super::ctx::ReduceCtx;
 use super::{floating, focus, grab, layout_apply};
 
 pub(crate) fn handle_toggle_floating(ctx: &mut ReduceCtx<'_, '_>, id: WindowId) {
-    let Some((ws, is_floating)) = toggle_window_floating(ctx.state, id) else {
+    let Some((key, is_floating)) = toggle_window_floating(ctx.state, id) else {
         return;
     };
-    dispatch_floating_changed(ctx, ws, id, is_floating);
-    if !ctx.state.is_workspace_visible(ws) {
+    dispatch_floating_changed(ctx, key, id, is_floating);
+    if !ctx.state.is_workspace_key_visible(key) {
         return;
     }
     if !is_floating && ctx.state.focused == Some(id) {
@@ -27,10 +28,10 @@ pub(crate) fn handle_toggle_focused_floating(ctx: &mut ReduceCtx<'_, '_>) {
     let Some(id) = ctx.state.focused else {
         return;
     };
-    let Some((ws, is_floating)) = toggle_window_floating(ctx.state, id) else {
+    let Some((key, is_floating)) = toggle_window_floating(ctx.state, id) else {
         return;
     };
-    dispatch_floating_changed(ctx, ws, id, is_floating);
+    dispatch_floating_changed(ctx, key, id, is_floating);
     if !is_floating {
         ctx.check_obstructing_visibility = true;
     }
@@ -39,13 +40,13 @@ pub(crate) fn handle_toggle_focused_floating(ctx: &mut ReduceCtx<'_, '_>) {
 
 pub(crate) fn dispatch_floating_changed(
     ctx: &mut ReduceCtx<'_, '_>,
-    ws: u32,
+    key: WorkspaceKey,
     id: WindowId,
     is_floating: bool,
 ) {
-    let _ = layout_apply::dispatch_layout_event(
+    let _ = layout_apply::dispatch_layout_event_for_key(
         ctx,
-        ws,
+        key,
         &LayoutEvent::WindowFloatingChanged {
             id,
             floating: is_floating,
@@ -57,19 +58,20 @@ pub(crate) fn handle_toggle_fullscreen(ctx: &mut ReduceCtx<'_, '_>) {
     let Some(id) = ctx.state.focused else {
         return;
     };
-    let Some((ws, now_fullscreen)) =
+    let Some((key, now_fullscreen)) =
         ctx.state
             .windows
             .get_mut(&id)
             .filter(|w| !w.stashed)
             .map(|w| {
                 w.fullscreen = !w.fullscreen;
-                (w.workspace, w.fullscreen)
+                (w.workspace_key(), w.fullscreen)
             })
     else {
         return;
     };
-    record_fullscreen_state(ctx.state, ws, id, now_fullscreen);
+    ctx.state.return_home_bookmarks.remove(&id);
+    record_fullscreen_state(ctx.state, key, id, now_fullscreen);
     if !now_fullscreen {
         ctx.check_obstructing_visibility = true;
     }
@@ -77,32 +79,38 @@ pub(crate) fn handle_toggle_fullscreen(ctx: &mut ReduceCtx<'_, '_>) {
 }
 
 pub(crate) fn handle_set_fullscreen(ctx: &mut ReduceCtx<'_, '_>, id: WindowId, fullscreen: bool) {
-    let Some(ws) = ctx
+    let Some(key) = ctx
         .state
         .windows
         .get_mut(&id)
         .filter(|w| !w.stashed && w.fullscreen != fullscreen)
         .map(|w| {
             w.fullscreen = fullscreen;
-            w.workspace
+            w.workspace_key()
         })
     else {
         return;
     };
-    record_fullscreen_state(ctx.state, ws, id, fullscreen);
-    if !ctx.state.is_workspace_visible(ws) || ctx.state.overview.active {
+    ctx.state.return_home_bookmarks.remove(&id);
+    record_fullscreen_state(ctx.state, key, id, fullscreen);
+    if !ctx.state.is_workspace_key_visible(key) || ctx.state.overview.active {
         return;
     }
     update_focus_after_fullscreen(ctx, id, fullscreen);
     ctx.layout_dirty = true;
 }
 
-fn record_fullscreen_state(state: &mut CompositorState, ws: u32, id: WindowId, fullscreen: bool) {
+fn record_fullscreen_state(
+    state: &mut CompositorState,
+    key: WorkspaceKey,
+    id: WindowId,
+    fullscreen: bool,
+) {
     if fullscreen {
-        state.last_fullscreen_focus.insert(ws, id);
+        state.last_fullscreen_focus.insert(key, id);
         grab::clear_grab_references_for_window(state, id);
-    } else if state.last_fullscreen_focus.get(&ws) == Some(&id) {
-        state.last_fullscreen_focus.remove(&ws);
+    } else if state.last_fullscreen_focus.get(&key) == Some(&id) {
+        state.last_fullscreen_focus.remove(&key);
     }
 }
 
@@ -134,27 +142,28 @@ pub(crate) fn handle_toggle_maximize(ctx: &mut ReduceCtx<'_, '_>) {
 }
 
 pub(crate) fn unmaximize_window_state(state: &mut CompositorState, id: WindowId) -> bool {
-    let Some((ws, is_floating)) = state
+    let Some((key, is_floating)) = state
         .windows
         .get(&id)
         .filter(|w| w.maximized)
-        .map(|w| (w.workspace, w.floating))
+        .map(|w| (w.workspace_key(), w.floating))
     else {
         return false;
     };
-    let treat_as_floating = is_floating || state.is_workspace_floating_layout(ws);
-    let usable = state.usable_rect_for_workspace(ws);
+    let treat_as_floating = is_floating || state.is_workspace_key_floating_layout(key);
+    let usable = state.usable_rect_for_key(key);
     if let Some(win) = state.windows.get_mut(&id) {
         win.maximized = false;
         restore_pre_maximize_rect(win, treat_as_floating, usable);
     }
-    clear_last_maximized_if(state, ws, id);
+    state.return_home_bookmarks.remove(&id);
+    clear_last_maximized_if(state, key, id);
     true
 }
 
-fn clear_last_maximized_if(state: &mut CompositorState, ws: u32, id: WindowId) {
-    if state.last_maximized_focus.get(&ws) == Some(&id) {
-        state.last_maximized_focus.remove(&ws);
+fn clear_last_maximized_if(state: &mut CompositorState, key: WorkspaceKey, id: WindowId) {
+    if state.last_maximized_focus.get(&key) == Some(&id) {
+        state.last_maximized_focus.remove(&key);
     }
 }
 
@@ -176,13 +185,13 @@ fn set_window_maximized(ctx: &mut ReduceCtx<'_, '_>, id: WindowId, maximized: bo
         .windows
         .get(&id)
         .filter(|w| !w.stashed)
-        .map(|w| (w.workspace, w.maximized, w.fullscreen, w.floating))
+        .map(|w| (w.workspace_key(), w.maximized, w.fullscreen, w.floating))
     else {
         return;
     };
-    let (ws, was_maximized, was_fullscreen, is_floating) = snapshot;
+    let (key, was_maximized, was_fullscreen, is_floating) = snapshot;
     if maximized {
-        maximize_window_internal(ctx, id, ws, (was_maximized, was_fullscreen, is_floating));
+        maximize_window_internal(ctx, id, key, (was_maximized, was_fullscreen, is_floating));
     } else if was_maximized {
         unmaximize_window_internal(ctx, id);
     }
@@ -191,23 +200,24 @@ fn set_window_maximized(ctx: &mut ReduceCtx<'_, '_>, id: WindowId, maximized: bo
 fn maximize_window_internal(
     ctx: &mut ReduceCtx<'_, '_>,
     id: WindowId,
-    ws: u32,
+    key: WorkspaceKey,
     flags: (bool, bool, bool),
 ) {
     let (was_maximized, was_fullscreen, is_floating) = flags;
-    let treat_as_floating = is_floating || ctx.state.is_workspace_floating_layout(ws);
-    let usable = ctx.state.usable_rect_for_workspace(ws);
+    let treat_as_floating = is_floating || ctx.state.is_workspace_key_floating_layout(key);
+    let usable = ctx.state.usable_rect_for_key(key);
     let changed = !was_maximized || was_fullscreen;
 
     if let Some(win) = ctx.state.windows.get_mut(&id) {
         apply_maximize_fields(win, was_maximized, treat_as_floating, usable);
     }
-    record_fullscreen_state(ctx.state, ws, id, false);
+    ctx.state.return_home_bookmarks.remove(&id);
+    record_fullscreen_state(ctx.state, key, id, false);
     if !treat_as_floating {
-        ctx.state.last_maximized_focus.insert(ws, id);
+        ctx.state.last_maximized_focus.insert(key, id);
     }
     ctx.layout_dirty |= changed;
-    maybe_focus_maximized_window(ctx, id, ws, changed);
+    maybe_focus_maximized_window(ctx, id, key, changed);
     maybe_clear_obstructing_for_focused(ctx, id);
 }
 
@@ -230,8 +240,13 @@ fn apply_maximize_fields(
     }
 }
 
-fn maybe_focus_maximized_window(ctx: &mut ReduceCtx<'_, '_>, id: WindowId, ws: u32, changed: bool) {
-    if !changed || ws != ctx.state.active_workspace {
+fn maybe_focus_maximized_window(
+    ctx: &mut ReduceCtx<'_, '_>,
+    id: WindowId,
+    key: WorkspaceKey,
+    changed: bool,
+) {
+    if !changed || key != ctx.state.focused_workspace_key() {
         return;
     }
     if ctx.state.overview.active || ctx.state.is_locked() {
@@ -268,14 +283,15 @@ fn maybe_clear_obstructing_for_focused(ctx: &mut ReduceCtx<'_, '_>, id: WindowId
 pub(crate) fn toggle_window_floating(
     state: &mut CompositorState,
     id: WindowId,
-) -> Option<(u32, bool)> {
-    let ws = state
+) -> Option<(WorkspaceKey, bool)> {
+    let key = state
         .windows
         .get(&id)
         .filter(|w| !w.stashed)
-        .map(|w| w.workspace)?;
+        .map(WindowState::workspace_key)?;
+    state.return_home_bookmarks.remove(&id);
     grab::clear_grab_references_for_window(state, id);
-    let usable = state.usable_rect_for_workspace(ws);
+    let usable = state.usable_rect_for_key(key);
     let win = state.windows.get_mut(&id)?;
     win.floating = !win.floating;
     if win.floating {
@@ -284,8 +300,8 @@ pub(crate) fn toggle_window_floating(
         restore_tiled_from_floating(win, usable);
     }
     let is_floating = win.floating;
-    clear_last_maximized_if(state, ws, id);
-    Some((ws, is_floating))
+    clear_last_maximized_if(state, key, id);
+    Some((key, is_floating))
 }
 
 fn init_floating_geometry(win: &mut WindowState, usable: Rect) {

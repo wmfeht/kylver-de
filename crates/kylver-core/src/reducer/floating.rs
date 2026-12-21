@@ -4,7 +4,7 @@
 //! actions.
 
 use crate::geometry::{Rect, WindowId};
-use crate::output::OutputId;
+use crate::output::{OutputId, WorkspaceKey};
 use crate::state::{CompositorState, MIN_FLOATING_VISIBLE_X, MIN_FLOATING_VISIBLE_Y, WindowState};
 
 use super::ctx::ReduceCtx;
@@ -104,30 +104,10 @@ pub(crate) fn reconcile_window_floating_rects(win: &mut WindowState, opts: Float
     }
 }
 
-pub(crate) fn reconcile_workspace_floating_rects(
-    state: &mut CompositorState,
-    workspace: u32,
-    translation: Option<(Rect, Rect)>,
-    usable: Rect,
-) {
-    let opts = FloatingReconcileOpts {
-        is_floating_ws: state.is_workspace_floating_layout(workspace),
-        translation,
-        usable,
-        skip_pose: state.overview.active,
-    };
-    for win in state.windows.values_mut() {
-        if !win.stashed && win.workspace == workspace {
-            reconcile_window_floating_rects(win, opts);
-        }
-    }
-}
-
 pub(crate) fn reconcile_output_floating_rects(
     state: &mut CompositorState,
     output_id: OutputId,
     prev_logical: Option<Rect>,
-    exclude_workspace: Option<u32>,
 ) {
     let Some((new_logical, new_usable)) = state
         .outputs
@@ -139,19 +119,15 @@ pub(crate) fn reconcile_output_floating_rects(
     };
     let translation = prev_logical.map(|from| (from, new_logical));
     let skip_pose = state.overview.active;
-    let ids: Vec<(WindowId, u32)> = state
+    let ids: Vec<(WindowId, WorkspaceKey)> = state
         .windows
         .values()
-        .filter(|w| {
-            !w.stashed
-                && exclude_workspace != Some(w.workspace)
-                && state.workspace_output(w.workspace) == output_id
-        })
-        .map(|w| (w.id, w.workspace))
+        .filter(|w| !w.stashed && w.output == output_id)
+        .map(|w| (w.id, w.workspace_key()))
         .collect();
-    for (id, ws) in ids {
+    for (id, key) in ids {
         let opts = FloatingReconcileOpts {
-            is_floating_ws: state.is_workspace_floating_layout(ws),
+            is_floating_ws: state.is_workspace_key_floating_layout(key),
             translation,
             usable: new_usable,
             skip_pose,
@@ -164,22 +140,22 @@ pub(crate) fn reconcile_output_floating_rects(
 
 pub(crate) fn reconcile_focused_output_floating_rects(state: &mut CompositorState) {
     if !state.outputs.is_empty() {
-        reconcile_output_floating_rects(state, state.focused_output, None, None);
+        reconcile_output_floating_rects(state, state.focused_output, None);
         return;
     }
-    let usable = state.usable_rect_for_workspace(state.active_workspace);
+    let usable = state.usable_rect_for_output(state.focused_output);
     let overview_ws = state.overview.active.then_some(state.overview.workspace);
-    let ids: Vec<(WindowId, u32)> = state
+    let ids: Vec<(WindowId, WorkspaceKey)> = state
         .windows
         .values()
-        .map(|w| (w.id, w.workspace))
+        .map(|w| (w.id, w.workspace_key()))
         .collect();
-    for (id, ws) in ids {
+    for (id, key) in ids {
         let opts = FloatingReconcileOpts {
-            is_floating_ws: state.is_workspace_floating_layout(ws),
+            is_floating_ws: state.is_workspace_key_floating_layout(key),
             translation: None,
             usable,
-            skip_pose: overview_ws == Some(ws),
+            skip_pose: overview_ws == Some(key.index),
         };
         if let Some(win) = state.windows.get_mut(&id) {
             reconcile_window_floating_rects(win, opts);
@@ -188,17 +164,18 @@ pub(crate) fn reconcile_focused_output_floating_rects(state: &mut CompositorStat
 }
 
 pub(crate) fn handle_set_floating_rect(ctx: &mut ReduceCtx<'_, '_>, id: WindowId, rect: Rect) {
-    let Some((ws, is_stashed, was_floating)) = ctx
+    let Some((key, is_stashed, was_floating)) = ctx
         .state
         .windows
         .get(&id)
-        .map(|w| (w.workspace, w.stashed, w.floating))
+        .map(|w| (w.workspace_key(), w.stashed, w.floating))
     else {
         return;
     };
-    let usable = ctx.state.usable_rect_for_workspace(ws);
+    ctx.state.return_home_bookmarks.remove(&id);
+    let usable = ctx.state.usable_rect_for_key(key);
     let clamped = ensure_floating_rect_visible(rect, usable);
-    let is_visible_ws = !is_stashed && ctx.state.is_workspace_visible(ws);
+    let is_visible_ws = !is_stashed && ctx.state.is_workspace_key_visible(key);
     let update_pose = !ctx.state.overview.active && !is_stashed;
     if let Some(win) = ctx.state.windows.get_mut(&id) {
         win.floating = true;
@@ -210,11 +187,11 @@ pub(crate) fn handle_set_floating_rect(ctx: &mut ReduceCtx<'_, '_>, id: WindowId
             ctx.layout_dirty |= is_visible_ws;
         }
     }
-    if ctx.state.last_maximized_focus.get(&ws) == Some(&id) {
-        ctx.state.last_maximized_focus.remove(&ws);
+    if ctx.state.last_maximized_focus.get(&key) == Some(&id) {
+        ctx.state.last_maximized_focus.remove(&key);
     }
     if !was_floating && !is_stashed {
-        super::window_modes::dispatch_floating_changed(ctx, ws, id, true);
+        super::window_modes::dispatch_floating_changed(ctx, key, id, true);
     }
 }
 
@@ -222,22 +199,23 @@ fn can_update_floating_rect(state: &CompositorState, win: &WindowState) -> bool 
     if win.fullscreen || win.maximized {
         return false;
     }
-    win.floating || state.is_workspace_floating_layout(win.workspace)
+    win.floating || state.is_workspace_key_floating_layout(win.workspace_key())
 }
 
 pub(crate) fn handle_update_floating_rect(ctx: &mut ReduceCtx<'_, '_>, id: WindowId, rect: Rect) {
-    let Some((ws, is_stashed)) = ctx
+    let Some((key, is_stashed)) = ctx
         .state
         .windows
         .get(&id)
         .filter(|w| can_update_floating_rect(ctx.state, w))
-        .map(|w| (w.workspace, w.stashed))
+        .map(|w| (w.workspace_key(), w.stashed))
     else {
         return;
     };
-    let usable = ctx.state.usable_rect_for_workspace(ws);
+    let usable = ctx.state.usable_rect_for_key(key);
+    ctx.state.return_home_bookmarks.remove(&id);
     let clamped = ensure_floating_rect_visible(rect, usable);
-    let is_visible_ws = !is_stashed && ctx.state.is_workspace_visible(ws);
+    let is_visible_ws = !is_stashed && ctx.state.is_workspace_key_visible(key);
     let update_pose = !ctx.state.overview.active && !is_stashed;
     if let Some(win) = ctx.state.windows.get_mut(&id) {
         win.floating_rect = Some(clamped);

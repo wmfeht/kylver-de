@@ -10,7 +10,7 @@ use crate::effect::Effect;
 use crate::geometry::{DecorationStyle, Rect, WindowId, WindowPose};
 use crate::layout_contract::{GesturePhase, LayoutEffects, LayoutEvent, LayoutValue};
 use crate::layout_engine::{LayoutEngine, LayoutOutput, LayoutWindow, MasterFallbackLayout};
-use crate::output::OutputInsets;
+use crate::output::{OutputId, OutputInsets, WorkspaceKey};
 use crate::overview::{GlobalOverviewLayoutInput, compute_global_overview_layout};
 use crate::state::{
     ActiveGrab, CompositorState, FLOATING_BASE_Z, FULLSCREEN_INACTIVE_Z, FULLSCREEN_Z,
@@ -22,19 +22,35 @@ use super::{focus, grab, overview, window_modes, workspace, workspace_move};
 
 pub(crate) fn handle_layout_command(
     ctx: &mut ReduceCtx<'_, '_>,
+    target_output: Option<OutputId>,
     command: &str,
     args: &BTreeMap<String, LayoutValue>,
 ) {
-    let ws = ctx.state.active_workspace;
+    let key = match target_output {
+        Some(output) => {
+            let Some(out) = ctx
+                .state
+                .outputs
+                .get(&output)
+                .filter(|o| o.is_independent())
+            else {
+                return;
+            };
+            WorkspaceKey::new(output, out.active_workspace)
+        }
+        None => ctx.state.focused_workspace_key(),
+    };
     let maybe_fx = if let Some(engine) = ctx.layout.as_deref_mut() {
-        let input = ctx.state.layout_input_for_workspace(ws);
-        engine.on_command(ws, command, args, &input).ok()
+        let input = ctx.state.layout_input_for_key(key);
+        engine
+            .on_command(key.engine_id(), command, args, &input)
+            .ok()
     } else {
         None
     };
     if let Some(fx) = maybe_fx {
         let should_relayout = fx.handled;
-        apply_layout_effects(ctx, ws, fx, false);
+        apply_layout_effects(ctx, key, fx, false);
         ctx.layout_dirty |= should_relayout;
     }
 }
@@ -44,8 +60,8 @@ pub(crate) fn handle_layout_gesture(
     event: LayoutEvent,
     phase: GesturePhase,
 ) {
-    let ws = ctx.state.active_workspace;
-    let _ = dispatch_layout_event(ctx, ws, &event);
+    let key = ctx.state.focused_workspace_key();
+    let _ = dispatch_layout_event_for_key(ctx, key, &event);
     if matches!(phase, GesturePhase::End | GesturePhase::Cancel) {
         ctx.state.snap_tiled_springs = false;
     }
@@ -57,8 +73,8 @@ pub(crate) fn handle_layout_scroll_axis(
     dy: f32,
     modifiers: KeyModifiers,
 ) {
-    let ws = ctx.state.active_workspace;
-    let _ = dispatch_layout_event(ctx, ws, &LayoutEvent::ScrollAxis { dx, dy, modifiers });
+    let key = ctx.state.focused_workspace_key();
+    let _ = dispatch_layout_event_for_key(ctx, key, &LayoutEvent::ScrollAxis { dx, dy, modifiers });
 }
 
 pub(crate) fn dispatch_layout_event(
@@ -66,9 +82,21 @@ pub(crate) fn dispatch_layout_event(
     workspace_id: u32,
     event: &LayoutEvent,
 ) -> bool {
+    dispatch_layout_event_for_key(
+        ctx,
+        WorkspaceKey::new(ctx.state.focused_output, workspace_id),
+        event,
+    )
+}
+
+pub(crate) fn dispatch_layout_event_for_key(
+    ctx: &mut ReduceCtx<'_, '_>,
+    key: WorkspaceKey,
+    event: &LayoutEvent,
+) -> bool {
     let maybe_fx = if let Some(engine) = ctx.layout.as_deref_mut() {
-        let input = ctx.state.layout_input_for_workspace(workspace_id);
-        engine.on_event(workspace_id, event, &input).ok()
+        let input = ctx.state.layout_input_for_key(key);
+        engine.on_event(key.engine_id(), event, &input).ok()
     } else {
         None
     };
@@ -82,13 +110,13 @@ pub(crate) fn dispatch_layout_event(
             | LayoutEvent::DragEnd { .. }
     );
     let handled = fx.handled;
-    apply_layout_effects(ctx, workspace_id, fx, is_drag_event);
+    apply_layout_effects(ctx, key, fx, is_drag_event);
     handled
 }
 
 fn apply_layout_effects(
     ctx: &mut ReduceCtx<'_, '_>,
-    workspace_id: u32,
+    key: WorkspaceKey,
     fx: LayoutEffects,
     is_drag_event: bool,
 ) {
@@ -96,7 +124,7 @@ fn apply_layout_effects(
         ctx.layout_dirty |= fx.handled;
         return;
     }
-    apply_layout_drag_flags(ctx, workspace_id, &fx, is_drag_event);
+    apply_layout_drag_flags(ctx, key, &fx, is_drag_event);
     for close_id in fx.close {
         if ctx.state.windows.contains_key(&close_id) {
             ctx.effects.push(Effect::CloseWindow { id: close_id });
@@ -109,21 +137,22 @@ fn apply_layout_effects(
         apply_effect_set_fullscreen(ctx, fs_id, fullscreen);
     }
     if let Some(mv) = fx.move_to_workspace {
-        let target_ws = mv.target.resolve(workspace_id);
-        let source_layout_id = ctx.state.workspace_layout_id(workspace_id).to_owned();
+        let target_ws = mv.target.resolve(key.index);
+        let target_key = WorkspaceKey::new(key.output, target_ws);
+        let source_layout_id = ctx.state.workspace_layout_id_for_key(key).to_owned();
         let meta = mv.metadata.as_ref().map(|m| (source_layout_id.as_str(), m));
-        workspace_move::move_windows_to_workspace_internal(ctx, &mv.windows, target_ws, meta);
+        workspace_move::move_windows_to_key_internal(ctx, &mv.windows, target_key, meta);
     }
     if let Some(target) = fx.switch_workspace {
-        let target_ws = target.resolve(ctx.state.active_workspace);
-        workspace::switch_workspace_internal(ctx, target_ws);
+        let target_ws = target.resolve(key.index);
+        workspace::switch_workspace_on_output_internal(ctx, key.output, target_ws);
     }
     apply_effect_focus(ctx.state, fx.focus);
 }
 
 fn apply_layout_drag_flags(
     ctx: &mut ReduceCtx<'_, '_>,
-    workspace_id: u32,
+    key: WorkspaceKey,
     fx: &LayoutEffects,
     is_drag_event: bool,
 ) {
@@ -132,7 +161,7 @@ fn apply_layout_drag_flags(
     }
     let update_preview = fx.drop_preview.is_some() || (is_drag_event && fx.handled);
     if update_preview {
-        let (ox, oy) = ctx.state.output_layout_origin(workspace_id);
+        let (ox, oy) = ctx.state.output_layout_origin_for_output(key.output);
         ctx.state.drop_preview = fx.drop_preview.map(|mut r| {
             r.x += ox;
             r.y += oy;
@@ -143,13 +172,13 @@ fn apply_layout_drag_flags(
 }
 
 fn apply_effect_toggle_floating(ctx: &mut ReduceCtx<'_, '_>, float_id: WindowId) {
-    let Some((ws, is_floating)) = window_modes::toggle_window_floating(ctx.state, float_id) else {
+    let Some((key, is_floating)) = window_modes::toggle_window_floating(ctx.state, float_id) else {
         return;
     };
     if let Some(engine) = ctx.layout.as_deref_mut() {
-        let input = ctx.state.layout_input_for_workspace(ws);
+        let input = ctx.state.layout_input_for_key(key);
         let _ = engine.on_event(
-            ws,
+            key.engine_id(),
             &LayoutEvent::WindowFloatingChanged {
                 id: float_id,
                 floating: is_floating,
@@ -157,7 +186,7 @@ fn apply_effect_toggle_floating(ctx: &mut ReduceCtx<'_, '_>, float_id: WindowId)
             &input,
         );
     }
-    if !ctx.state.is_workspace_visible(ws) {
+    if !ctx.state.is_workspace_key_visible(key) {
         return;
     }
     let should_clear_obstructing =
@@ -169,25 +198,26 @@ fn apply_effect_toggle_floating(ctx: &mut ReduceCtx<'_, '_>, float_id: WindowId)
 }
 
 fn apply_effect_set_fullscreen(ctx: &mut ReduceCtx<'_, '_>, fs_id: WindowId, fullscreen: bool) {
-    let Some(ws) = ctx
+    let Some(key) = ctx
         .state
         .windows
         .get_mut(&fs_id)
         .filter(|w| !w.stashed && w.fullscreen != fullscreen)
         .map(|w| {
             w.fullscreen = fullscreen;
-            w.workspace
+            w.workspace_key()
         })
     else {
         return;
     };
+    ctx.state.return_home_bookmarks.remove(&fs_id);
     if fullscreen {
-        ctx.state.last_fullscreen_focus.insert(ws, fs_id);
+        ctx.state.last_fullscreen_focus.insert(key, fs_id);
         grab::clear_grab_references_for_window(ctx.state, fs_id);
-    } else if ctx.state.last_fullscreen_focus.get(&ws) == Some(&fs_id) {
-        ctx.state.last_fullscreen_focus.remove(&ws);
+    } else if ctx.state.last_fullscreen_focus.get(&key) == Some(&fs_id) {
+        ctx.state.last_fullscreen_focus.remove(&key);
     }
-    if ws != ctx.state.active_workspace || ctx.state.overview.active {
+    if key != ctx.state.focused_workspace_key() || ctx.state.overview.active {
         return;
     }
     if fullscreen {
@@ -202,41 +232,46 @@ fn apply_effect_focus(state: &mut CompositorState, focus_id: Option<WindowId>) {
     let Some(focus_id) = focus_id else {
         return;
     };
+    let focused_key = state.focused_workspace_key();
     let valid = state
         .windows
         .get(&focus_id)
-        .is_some_and(|w| !w.stashed && w.workspace == state.active_workspace);
+        .is_some_and(|w| !w.stashed && w.workspace_key() == focused_key);
     if valid {
         state.focused = Some(focus_id);
     }
 }
 
-pub(crate) fn cycle_active_workspace_layout(state: &mut CompositorState) {
+pub(crate) fn cycle_output_workspace_layout(state: &mut CompositorState, output: OutputId) {
     if state.available_layouts.len() <= 1 {
         return;
     }
-    let current = state.active_layout_id().to_owned();
+    let active_ws = state
+        .outputs
+        .get(&output)
+        .map_or(state.active_workspace, |o| o.active_workspace)
+        .max(1);
+    let key = WorkspaceKey::new(output, active_ws);
+    let current = state.workspace_layout_id_for_key(key).to_owned();
     let next_idx = state
         .available_layouts
         .iter()
         .position(|id| id == &current)
         .map_or(0, |idx| (idx + 1) % state.available_layouts.len());
     let next_id = state.available_layouts[next_idx].clone();
-    state
-        .workspace_layouts
-        .insert(state.active_workspace, next_id);
+    state.workspace_layouts.insert(key, next_id);
 }
 
 #[derive(Debug, Clone, Copy)]
 struct WorkspaceLayoutTarget {
-    workspace: u32,
+    key: WorkspaceKey,
     out_rect: Rect,
     insets: OutputInsets,
 }
 
 #[derive(Debug, Clone, Copy)]
 struct PreviewSwap {
-    workspace: u32,
+    key: WorkspaceKey,
     a: WindowId,
     b: WindowId,
 }
@@ -422,7 +457,7 @@ fn apply_overview_dismissed_poses(
 fn collect_visible_layout_targets(state: &CompositorState) -> Vec<WorkspaceLayoutTarget> {
     if state.outputs.is_empty() {
         return vec![WorkspaceLayoutTarget {
-            workspace: state.active_workspace,
+            key: state.focused_workspace_key(),
             out_rect: Rect::new(
                 0.0,
                 0.0,
@@ -437,14 +472,14 @@ fn collect_visible_layout_targets(state: &CompositorState) -> Vec<WorkspaceLayou
         .values()
         .filter(|out| out.is_independent())
         .map(|out| WorkspaceLayoutTarget {
-            workspace: out.active_workspace,
+            key: WorkspaceKey::new(out.id, out.active_workspace),
             out_rect: out.logical_rect,
             insets: out.insets.clamped(),
         })
         .collect()
 }
 
-fn active_tiled_move_workspace(state: &CompositorState) -> Option<u32> {
+fn active_tiled_move_workspace(state: &CompositorState) -> Option<WorkspaceKey> {
     let Some(ActiveGrab::Move {
         window,
         was_floating: false,
@@ -457,7 +492,7 @@ fn active_tiled_move_workspace(state: &CompositorState) -> Option<u32> {
         .windows
         .get(window)
         .filter(|w| !w.stashed && !w.floating)
-        .map(|w| w.workspace)
+        .map(WindowState::workspace_key)
 }
 
 fn active_preview_swap(state: &CompositorState) -> Option<PreviewSwap> {
@@ -481,7 +516,7 @@ fn active_preview_swap(state: &CompositorState) -> Option<PreviewSwap> {
     let w = state.windows.get(window)?;
     let t = state.windows.get(target)?;
     is_valid_preview_swap_pair(w, t).then_some(PreviewSwap {
-        workspace: w.workspace,
+        key: w.workspace_key(),
         a: *window,
         b: *target,
     })
@@ -490,25 +525,28 @@ fn active_preview_swap(state: &CompositorState) -> Option<PreviewSwap> {
 fn is_valid_preview_swap_pair(w: &WindowState, t: &WindowState) -> bool {
     let w_tiled = !w.stashed && !w.floating;
     let t_tiled = !t.stashed && !t.floating;
-    w_tiled && t_tiled && w.workspace == t.workspace
+    w_tiled && t_tiled && w.workspace_key() == t.workspace_key()
 }
 
 fn apply_workspace_layout(
     state: &mut CompositorState,
     layout: &mut Option<&mut dyn LayoutEngine>,
     target: WorkspaceLayoutTarget,
-    move_ctx: (Option<u32>, Option<PreviewSwap>),
+    move_ctx: (Option<WorkspaceKey>, Option<PreviewSwap>),
 ) {
-    let ws = target.workspace;
-    if state.overview.active && ws == state.overview.workspace {
+    let key = target.key;
+    if state.overview.active
+        && key.output == state.focused_output
+        && key.index == state.overview.workspace
+    {
         return;
     }
-    let (active_tiled_move_ws, preview_swap) = move_ctx;
-    let mut input = state.layout_input_for_workspace(ws);
+    let (active_tiled_move_key, preview_swap) = move_ctx;
+    let mut input = state.layout_input_for_key(key);
     let is_preview_ws = preview_swap
-        .filter(|p| p.workspace == ws)
+        .filter(|p| p.key == key)
         .is_some_and(|p| swap_layout_input_windows(&mut input.windows, p.a, p.b));
-    let preserve_tiled_rect = is_preview_ws || active_tiled_move_ws == Some(ws);
+    let preserve_tiled_rect = is_preview_ws || active_tiled_move_key == Some(key);
     let computed_poses = compute_poses_with_fallback(layout, &input);
 
     let usable_rect = compute_usable_rect(target);
@@ -516,15 +554,15 @@ fn apply_workspace_layout(
         target.out_rect.x + target.insets.left as f32,
         target.out_rect.y,
     );
-    let is_floating_ws = state.is_workspace_floating_layout(ws);
+    let is_floating_ws = state.is_workspace_key_floating_layout(key);
     let handled_floating = apply_computed_poses(
         state,
         computed_poses,
-        (ws, offset, usable_rect),
+        (key, offset, usable_rect),
         (is_floating_ws, preserve_tiled_rect),
     );
-    apply_fallback_floating_poses(state, ws, (usable_rect, is_floating_ws), &handled_floating);
-    apply_fullscreen_poses(state, ws, target.out_rect);
+    apply_fallback_floating_poses(state, key, (usable_rect, is_floating_ws), &handled_floating);
+    apply_fullscreen_poses(state, key, target.out_rect);
 }
 
 fn compute_poses_with_fallback(
@@ -553,12 +591,12 @@ fn compute_usable_rect(target: WorkspaceLayoutTarget) -> Rect {
 fn apply_computed_poses(
     state: &mut CompositorState,
     computed_poses: LayoutOutput,
-    geom: (u32, (f32, f32), Rect),
+    geom: (WorkspaceKey, (f32, f32), Rect),
     flags: (bool, bool),
 ) -> BTreeSet<WindowId> {
-    let (ws, (offset_x, offset_y), usable_rect) = geom;
+    let (key, (offset_x, offset_y), usable_rect) = geom;
     let (is_floating_ws, preserve_tiled_rect) = flags;
-    let top_maximized_tiled = focus::top_maximized_tiled_on_workspace(state, ws);
+    let top_maximized_tiled = focus::top_maximized_tiled_on_key(state, key);
     let mut max_tiled_z = MAXIMIZED_TILED_Z;
     let mut handled_floating = BTreeSet::new();
 
@@ -568,7 +606,7 @@ fn apply_computed_poses(
         let Some(win) = state.windows.get_mut(&id) else {
             continue;
         };
-        if win.stashed || win.workspace != ws {
+        if win.stashed || win.workspace_key() != key {
             continue;
         }
         if win.floating {
@@ -653,7 +691,7 @@ fn apply_tiled_window_pose(
 
 fn apply_fallback_floating_poses(
     state: &mut CompositorState,
-    ws: u32,
+    key: WorkspaceKey,
     geom: (Rect, bool),
     handled_floating: &BTreeSet<WindowId>,
 ) {
@@ -668,7 +706,7 @@ fn apply_fallback_floating_poses(
         let Some(win) = state.windows.get_mut(&id) else {
             continue;
         };
-        if !is_fallback_floating_candidate(win, ws) {
+        if !is_fallback_floating_candidate(win, key) {
             continue;
         }
         let rect = if win.maximized {
@@ -693,28 +731,28 @@ fn apply_fallback_floating_poses(
     }
 }
 
-fn is_fallback_floating_candidate(win: &WindowState, ws: u32) -> bool {
-    !win.stashed && win.workspace == ws && win.floating && !win.fullscreen
+fn is_fallback_floating_candidate(win: &WindowState, key: WorkspaceKey) -> bool {
+    !win.stashed && win.workspace_key() == key && win.floating && !win.fullscreen
 }
 
-fn is_fullscreen_on_workspace(win: &WindowState, ws: u32) -> bool {
-    !win.stashed && win.workspace == ws && win.fullscreen
+fn is_fullscreen_on_workspace(win: &WindowState, key: WorkspaceKey) -> bool {
+    !win.stashed && win.workspace_key() == key && win.fullscreen
 }
 
-fn apply_fullscreen_poses(state: &mut CompositorState, ws: u32, out_rect: Rect) {
+fn apply_fullscreen_poses(state: &mut CompositorState, key: WorkspaceKey, out_rect: Rect) {
     let fs_rect = Rect::new(
         out_rect.x,
         out_rect.y,
         out_rect.width.max(1.0),
         out_rect.height.max(1.0),
     );
-    let top_fullscreen = focus::top_fullscreen_on_workspace(state, ws);
+    let top_fullscreen = focus::top_fullscreen_on_key(state, key);
     let order = state.order.clone();
     for id in order {
         let Some(win) = state.windows.get_mut(&id) else {
             continue;
         };
-        if !is_fullscreen_on_workspace(win, ws) {
+        if !is_fullscreen_on_workspace(win, key) {
             continue;
         }
         let z_index = if top_fullscreen == Some(id) {

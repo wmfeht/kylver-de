@@ -228,12 +228,30 @@ fn switching_output_ownership_translates_inactive_workspace_floats() {
             workspace: 2,
         },
     );
-    // Switch output 1 onto workspace 5 -> floating rect must translate from x=1150 to x=150!
+    // Switch output 1 onto its own workspace 5 -> output 2's float_w stays isolated at x=1150.
     let _ = reduce(
         &mut state,
         Action::SwitchWorkspaceOnOutput {
             output: OutputId(1),
             workspace: 5,
+        },
+    );
+    assert_eq!(state.output_for_window(float_w), Some(OutputId(2)));
+    assert_eq!(
+        state
+            .window(float_w)
+            .expect("float_w")
+            .floating_rect
+            .expect("floating_rect")
+            .x,
+        1150.0
+    );
+    // Moving float_w to output 1 translates its floating rect from x=1150 to x=150!
+    let _ = reduce(
+        &mut state,
+        Action::MoveWindowToOutput {
+            window: float_w,
+            output: OutputId(1),
         },
     );
     let moved_rect = state

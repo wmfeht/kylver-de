@@ -922,7 +922,12 @@ mod tests {
         let hub = kylver_services::ServiceHub::offline();
         hub.update_compositor_snapshot(kylver_protocol::ipc::CompositorSnapshot {
             wayland_display: "wayland-capture-stash-test".to_owned(),
-            active_workspace: 1,
+            outputs: vec![kylver_protocol::ipc::OutputSummary {
+                name: "DP-1".to_owned(),
+                focused: true,
+                active_workspace: 1,
+                ..kylver_protocol::ipc::OutputSummary::default()
+            }],
             windows: vec![
                 WindowSummary {
                     id: 10,
@@ -968,7 +973,12 @@ mod tests {
         let hub = kylver_services::ServiceHub::offline();
         hub.update_compositor_snapshot(kylver_protocol::ipc::CompositorSnapshot {
             wayland_display: "wayland-capture-overview-test".to_owned(),
-            active_workspace: 1,
+            outputs: vec![kylver_protocol::ipc::OutputSummary {
+                name: "DP-1".to_owned(),
+                focused: true,
+                active_workspace: 1,
+                ..kylver_protocol::ipc::OutputSummary::default()
+            }],
             overview: Some(kylver_protocol::ipc::OverviewSnapshot::default()),
             ..kylver_protocol::ipc::CompositorSnapshot::default()
         });

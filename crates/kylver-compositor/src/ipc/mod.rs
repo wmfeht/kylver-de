@@ -10,6 +10,9 @@
 mod appearance;
 mod dispatch;
 mod input_commands;
+#[cfg(test)]
+pub(crate) mod layout;
+#[cfg(not(test))]
 mod layout;
 mod monitors;
 mod overview;

@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use kylver_core::{
-    Action, Rect, Size, WindowId, WindowSizeHints,
+    Action, OutputId, Rect, Size, WindowId, WindowSizeHints, WorkspaceKey,
     rules::{
         DialogSignals, InitialPlacement, WindowRuleInput, centered_floating_rect,
         resolve_initial_placement, resolve_placement,
@@ -183,8 +183,7 @@ impl KylverState {
         }
     }
 
-    fn workspace_output_identity(&self, workspace: u32) -> (&str, &str) {
-        let oid = self.core.workspace_output(workspace);
+    fn output_identity(&self, oid: OutputId) -> (&str, &str) {
         let Some(output) = self.outputs.get(oid) else {
             return ("", "");
         };
@@ -195,10 +194,7 @@ impl KylverState {
         let Some(oid) = self.core.output_for_window(id) else {
             return ("", "");
         };
-        let Some(output) = self.outputs.get(oid) else {
-            return ("", "");
-        };
-        (output.info.name.as_str(), output.info.serial.as_str())
+        self.output_identity(oid)
     }
 
     #[must_use]
@@ -226,14 +222,14 @@ impl KylverState {
     pub(super) fn resolve_surface_placement(
         &self,
         surface: &ToplevelSurface,
-        workspace: u32,
+        output: OutputId,
         is_modal: bool,
     ) -> InitialPlacement {
         let wl_surface = surface.wl_surface();
         let (app_id, title) = wayland_toplevel_metadata(wl_surface);
         let raw_hints = raw_wayland_size_hints(wl_surface);
         let signals = self.surface_dialog_signals(surface, is_modal, raw_hints);
-        let output_id = self.workspace_output_identity(workspace);
+        let output_id = self.output_identity(output);
         self.resolve_placement_for_inputs(&app_id, &title, output_id, signals)
     }
 
@@ -255,7 +251,7 @@ impl KylverState {
     pub(super) fn resolve_initial_floating_rect(
         &self,
         managed: &ManagedWindow,
-        workspace: u32,
+        key: WorkspaceKey,
         same_ws_parent: Option<WindowId>,
         placement: InitialPlacement,
         raw_hints: WindowSizeHints,
@@ -269,7 +265,7 @@ impl KylverState {
         else {
             return None;
         };
-        let usable = self.core.usable_rect_for_workspace(workspace);
+        let usable = self.core.usable_rect_for_output(key.output);
         let should_center = centered || (center_on_parent && same_ws_parent.is_some());
         let anchor_rect = if should_center {
             self.modal_anchor_rect(same_ws_parent, usable)
@@ -318,7 +314,7 @@ impl KylverState {
         let was_tiled = !win.floating;
         let committed_size = win.committed_size;
         let existing_floating_rect = win.floating.then_some(win.floating_rect).flatten();
-        let win_ws = win.workspace;
+        let win_key = win.workspace_key();
         let InitialPlacement::Float {
             centered,
             center_on_parent,
@@ -335,7 +331,7 @@ impl KylverState {
         let same_ws_parent = center_on_parent
             .then(|| self.modal_parent_window(id))
             .flatten()
-            .filter(|&pid| self.window_is_on_workspace(pid, win_ws));
+            .filter(|&pid| self.window_is_on_workspace_key(pid, win_key));
         let usable = self.usable_rect_for_window(id);
         let should_center = centered || (center_on_parent && same_ws_parent.is_some());
         let anchor_rect = if should_center {

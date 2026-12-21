@@ -86,12 +86,24 @@ fn unix_socket_round_trip_and_stale_socket_cleanup() {
         let uid = verify_peer_uid(&stream).expect("same-UID peer must pass SO_PEERCRED");
         assert_eq!(uid, rustix::process::geteuid().as_raw());
         let req = read_request(&stream).expect("read request");
-        assert_eq!(req, ControlRequest::SwitchWorkspace { id: 4 });
+        assert_eq!(
+            req,
+            ControlRequest::SwitchWorkspace {
+                id: 4,
+                output: None,
+            }
+        );
         write_response(&mut stream, &ControlResponse::ok("switched")).expect("write response");
     });
 
-    let resp =
-        send_request(&sock_path, &ControlRequest::SwitchWorkspace { id: 4 }).expect("send request");
+    let resp = send_request(
+        &sock_path,
+        &ControlRequest::SwitchWorkspace {
+            id: 4,
+            output: None,
+        },
+    )
+    .expect("send request");
     assert_eq!(resp, ControlResponse::ok("switched"));
     assert!(resp.is_ok());
 

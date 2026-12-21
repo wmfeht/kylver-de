@@ -348,9 +348,12 @@ fn drag_window_to_dp2(harness: &TestHarness) {
         .compositor_snapshot()
         .expect("snap after drag");
     let poses_after = harness.handle.window_poses().expect("poses after drag");
-    assert_eq!(
-        snap_after.active_workspace, 2,
-        "dragging window onto DP-2 must migrate it to workspace 2 (poses_before={pose:?}, poses_after={poses_after:?}, snap_after={snap_after:?})"
+    assert!(
+        snap_after
+            .outputs
+            .iter()
+            .any(|o| o.focused && o.name == "DP-2"),
+        "dragging window onto DP-2 must migrate it onto DP-2 (poses_before={pose:?}, poses_after={poses_after:?}, snap_after={snap_after:?})"
     );
 }
 

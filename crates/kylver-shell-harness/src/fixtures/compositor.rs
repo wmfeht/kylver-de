@@ -110,25 +110,25 @@ fn laptop_display(width: f32) -> OutputSummary {
     }
 }
 
-fn minimal(primary_output: OutputSummary, layouts: Vec<String>) -> CompositorSnapshot {
+fn minimal(mut primary_output: OutputSummary, layouts: Vec<String>) -> CompositorSnapshot {
+    primary_output.active_workspace = 1;
+    primary_output.active_layout = "kylver.dwindle".to_owned();
+    primary_output.workspaces = vec![WorkspaceSnapshot {
+        id: 1,
+        name: "1".to_owned(),
+        layout_id: "kylver.dwindle".to_owned(),
+        window_count: 0,
+        active: true,
+        urgent: false,
+    }];
     CompositorSnapshot {
         wayland_display: "kylver-harness-0".to_owned(),
         xwayland_display: None,
-        active_workspace: 1,
-        active_layout: "kylver.dwindle".to_owned(),
         available_layouts: layouts,
         focused_window_id: None,
         shell_connected: true,
         theme_name: "default".to_owned(),
         roundness_percent: 100,
-        workspaces: vec![WorkspaceSnapshot {
-            id: 1,
-            name: "1".to_owned(),
-            layout_id: "kylver.dwindle".to_owned(),
-            window_count: 0,
-            active: true,
-            urgent: false,
-        }],
         windows: Vec::new(),
         outputs: vec![primary_output],
         panels: Vec::new(),
@@ -141,22 +141,22 @@ fn minimal(primary_output: OutputSummary, layouts: Vec<String>) -> CompositorSna
 }
 
 fn stress(
-    primary_output: OutputSummary,
+    mut primary_output: OutputSummary,
     secondary_output: OutputSummary,
     layouts: Vec<String>,
     viewport_size: (f32, f32),
 ) -> CompositorSnapshot {
+    primary_output.active_workspace = 1;
+    primary_output.active_layout = "kylver.dwindle".to_owned();
+    primary_output.workspaces = stress_workspaces();
     CompositorSnapshot {
         wayland_display: "kylver-harness-0".to_owned(),
         xwayland_display: None,
-        active_workspace: 1,
-        active_layout: "kylver.dwindle".to_owned(),
         available_layouts: layouts,
         focused_window_id: Some(101),
         shell_connected: true,
         theme_name: "default".to_owned(),
         roundness_percent: 100,
-        workspaces: stress_workspaces(),
         windows: stress_windows(),
         outputs: vec![primary_output, secondary_output],
         panels: Vec::new(),
@@ -283,21 +283,21 @@ fn recording(viewport_size: (f32, f32), scale: f32) -> CompositorSnapshot {
 }
 
 fn rich(
-    primary_output: OutputSummary,
+    mut primary_output: OutputSummary,
     secondary_output: OutputSummary,
     layouts: Vec<String>,
 ) -> CompositorSnapshot {
+    primary_output.active_workspace = 1;
+    primary_output.active_layout = "kylver.dwindle".to_owned();
+    primary_output.workspaces = rich_workspaces();
     CompositorSnapshot {
         wayland_display: "kylver-harness-0".to_owned(),
         xwayland_display: None,
-        active_workspace: 1,
-        active_layout: "kylver.dwindle".to_owned(),
         available_layouts: layouts,
         focused_window_id: Some(101),
         shell_connected: true,
         theme_name: "default".to_owned(),
         roundness_percent: 100,
-        workspaces: rich_workspaces(),
         windows: rich_windows(),
         outputs: vec![primary_output, secondary_output],
         panels: Vec::new(),

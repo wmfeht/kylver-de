@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use kylver_core::{
     Action, DecorationStyle, InitialWindowPlacement, Rect, StashSuspendState, WindowId,
-    WindowSizeHints, rules::InitialPlacement,
+    WindowSizeHints, WorkspaceKey, rules::InitialPlacement,
 };
 use smithay::{
     desktop::{PopupManager, find_popup_root_surface},
@@ -262,7 +262,10 @@ impl KylverState {
     }
 
     pub(super) fn uses_floating_placement(&self, window: &kylver_core::WindowState) -> bool {
-        window.floating || self.core.is_workspace_floating_layout(window.workspace)
+        window.floating
+            || self
+                .core
+                .is_workspace_key_floating_layout(window.workspace_key())
     }
 
     /// Only client requests are constrained by tiling. User actions and modal restoration
@@ -282,15 +285,16 @@ impl KylverState {
             .parent()
             .and_then(|parent| self.surface_to_window.get(&parent.id()))
             .and_then(|&id| self.core.window(id));
-        let workspace = parent_win.map_or_else(|| self.core.active_workspace(), |p| p.workspace);
+        let key =
+            parent_win.map_or_else(|| self.core.focused_workspace_key(), |p| p.workspace_key());
         let is_modal = is_surface_modal(wl_surface);
-        self.core.is_workspace_floating_layout(workspace)
+        self.core.is_workspace_key_floating_layout(key)
             || is_modal
             || surface_has_cross_client_parent(surface)
             || self.xdg_dialog_surfaces.contains(&wl_surface.id())
             || raw_wayland_size_hints(wl_surface).is_fixed_size()
             || matches!(
-                self.resolve_surface_placement(surface, workspace, is_modal),
+                self.resolve_surface_placement(surface, key.output, is_modal),
                 InitialPlacement::Float { .. }
             )
     }
@@ -323,28 +327,35 @@ impl KylverState {
         id: WindowId,
         app_id: &str,
         fallback_ws: u32,
-    ) -> (u32, Option<WindowId>) {
+    ) -> (WorkspaceKey, Option<WindowId>) {
         let raw_parent = surface
             .parent()
             .and_then(|parent| self.surface_to_window.get(&parent.id()).copied())
             .filter(|&pid| pid != id && self.core.window(pid).is_some());
         if let Some(parent_id) = raw_parent
-            && let Some(parent_ws) = self.core.window(parent_id).map(|w| w.workspace)
+            && let Some(parent_key) = self.core.window(parent_id).map(|w| w.workspace_key())
         {
-            return (parent_ws, Some(parent_id));
+            return (parent_key, Some(parent_id));
         }
         if let Some(affinity) = self.take_matching_ghost_launch_affinity(app_id, Instant::now()) {
+            let output = self
+                .core
+                .output(affinity.target_output)
+                .map_or_else(|| self.core.focused_output(), |o| o.id);
             info!(
                 ?id,
                 app_id,
                 desktop_id = %affinity.desktop_id,
                 target_workspace = affinity.target_workspace,
-                target_output = ?affinity.target_output,
+                target_output = ?output,
                 "routing newly mapped ghost-launched window to launch affinity workspace"
             );
-            return (affinity.target_workspace, None);
+            return (WorkspaceKey::new(output, affinity.target_workspace), None);
         }
-        (fallback_ws, None)
+        (
+            WorkspaceKey::new(self.core.focused_output(), fallback_ws),
+            None,
+        )
     }
 
     fn initial_wayland_size_hints(
@@ -352,13 +363,13 @@ impl KylverState {
         managed: &ManagedWindow,
         raw_hints: WindowSizeHints,
         floating_initial: bool,
-        workspace: u32,
+        key: WorkspaceKey,
         is_focused: bool,
     ) -> WindowSizeHints {
         if raw_hints == WindowSizeHints::UNCONSTRAINED {
             return WindowSizeHints::UNCONSTRAINED;
         }
-        let style = if floating_initial || self.core.is_workspace_floating_layout(workspace) {
+        let style = if floating_initial || self.core.is_workspace_key_floating_layout(key) {
             DecorationStyle::FloatingTitlebar
         } else {
             DecorationStyle::TilingBorder
@@ -393,28 +404,31 @@ impl KylverState {
         let raw_hints = raw_wayland_size_hints(&wl_surface);
         let signals = self.surface_dialog_signals(&surface, is_modal, raw_hints);
         let pre = self.capture_pre_add_workspace_snapshot();
-        let (target_ws, raw_parent) =
+        let initial_key = WorkspaceKey::new(self.core.focused_output(), pre.initial_workspace);
+        let (target_key, raw_parent) =
             self.resolve_initial_wayland_target(&surface, id, &app_id, pre.initial_workspace);
-        let same_ws_parent = raw_parent.filter(|&pid| self.window_is_on_workspace(pid, target_ws));
+        let same_ws_parent =
+            raw_parent.filter(|&pid| self.window_is_on_workspace_key(pid, target_key));
         let should_focus = if is_modal {
             self.modal_can_take_focus(&ModalFocusCheck {
                 id,
-                win_ws: target_ws,
+                win_key: target_key,
                 same_ws_parent,
                 focused: self.core.focused_window(),
                 was_focused_before_restore: false,
             })
         } else {
-            target_ws == self.core.active_workspace() && !self.core.is_locked()
+            target_key == self.core.focused_workspace_key() && !self.core.is_locked()
         };
         let preserve_obstructing = is_modal
             || signals.cross_client_parent
             || (signals.has_dialog_role && raw_parent.is_some());
-        let placement_decision = self.resolve_surface_placement(&surface, target_ws, is_modal);
+        let placement_decision =
+            self.resolve_surface_placement(&surface, target_key.output, is_modal);
         let managed = ManagedWindow::Wayland(surface);
         let floating_rect = self.resolve_initial_floating_rect(
             &managed,
-            target_ws,
+            target_key,
             same_ws_parent,
             placement_decision,
             raw_hints,
@@ -424,7 +438,7 @@ impl KylverState {
             &managed,
             raw_hints,
             floating_rect.is_some(),
-            target_ws,
+            target_key,
             should_focus,
         );
 
@@ -434,11 +448,13 @@ impl KylverState {
         info!(
             ?id,
             floating = floating_rect.is_some(),
-            workspace = target_ws,
+            output = ?target_key.output,
+            workspace = target_key.index,
             "new xdg_toplevel"
         );
         let placement_action = InitialWindowPlacement {
-            workspace: target_ws,
+            output: target_key.output,
+            workspace: target_key.index,
             floating_rect,
             app_id: app_id.clone(),
             title: title.clone(),
@@ -452,11 +468,11 @@ impl KylverState {
             placement: placement_action,
         });
 
-        let pending = if target_ws == pre.initial_workspace {
+        let pending = if target_key == initial_key {
             self.build_pending_placement(pre)
         } else {
             PendingToplevelPlacement {
-                initial_workspace: target_ws,
+                initial_workspace: target_key.index,
                 client_maximize: false,
                 prev_focus: None,
                 exited_fullscreen: Vec::new(),

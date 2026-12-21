@@ -8,16 +8,19 @@ use std::collections::BTreeMap;
 use crate::effect::Effect;
 use crate::geometry::{DecorationStyle, Rect, WindowId};
 use crate::layout_contract::{DragKind, LayoutEvent};
-use crate::output::{OutputCoreState, OutputId};
+use crate::output::{OutputCoreState, OutputId, WorkspaceKey};
 use crate::state::{
     ActiveGrab, CompositorState, DETACH_DRAG_THRESHOLD_PX, DRAG_ACTIVE_Z, ResizeEdges,
-    TiledSlotQuery,
+    TiledSlotQuery, WindowState,
 };
 
 use super::ctx::ReduceCtx;
 use super::{floating, grab_resize, layout_apply, monitor, window, workspace_move};
 
-fn is_grabbable_window(state: &CompositorState, id: WindowId) -> Option<(u32, Rect, bool)> {
+fn is_grabbable_window(
+    state: &CompositorState,
+    id: WindowId,
+) -> Option<(WorkspaceKey, Rect, bool)> {
     if state.overview.active {
         return None;
     }
@@ -25,17 +28,15 @@ fn is_grabbable_window(state: &CompositorState, id: WindowId) -> Option<(u32, Re
     if win.stashed || win.fullscreen {
         return None;
     }
-    if !state.is_workspace_visible(win.workspace) {
+    let key = win.workspace_key();
+    if !state.is_workspace_key_visible(key) {
         return None;
     }
-    Some((win.workspace, win.desired_pose.rect, win.floating))
+    Some((key, win.desired_pose.rect, win.floating))
 }
 
-fn focus_grab_origin_output(ctx: &mut ReduceCtx<'_, '_>, ws: u32) -> OutputId {
-    let origin_output = ctx
-        .state
-        .output_displaying_workspace(ws)
-        .unwrap_or_else(|| ctx.state.workspace_output(ws));
+fn focus_grab_origin_output(ctx: &mut ReduceCtx<'_, '_>, key: WorkspaceKey) -> OutputId {
+    let origin_output = key.output;
     let can_switch = origin_output != ctx.state.focused_output
         && ctx
             .state
@@ -54,16 +55,16 @@ fn focus_grab_origin_output(ctx: &mut ReduceCtx<'_, '_>, ws: u32) -> OutputId {
 
 fn dispatch_plugin_drag_begin(
     ctx: &mut ReduceCtx<'_, '_>,
-    ws: u32,
+    key: WorkspaceKey,
     kind: DragKind,
     target: (WindowId, (f32, f32), Option<ResizeEdges>),
 ) -> bool {
     let (window_id, pointer, edges) = target;
-    let (ox, oy) = ctx.state.output_layout_origin(ws);
+    let (ox, oy) = ctx.state.output_layout_origin_for_output(key.output);
     let local_pointer = (pointer.0 - ox, pointer.1 - oy);
-    layout_apply::dispatch_layout_event(
+    layout_apply::dispatch_layout_event_for_key(
         ctx,
-        ws,
+        key,
         &LayoutEvent::DragBegin {
             kind,
             window: window_id,
@@ -73,13 +74,16 @@ fn dispatch_plugin_drag_begin(
     )
 }
 
-fn snapshot_workspace_tiled_rects(state: &CompositorState, ws: u32) -> BTreeMap<WindowId, Rect> {
+fn snapshot_workspace_tiled_rects(
+    state: &CompositorState,
+    key: WorkspaceKey,
+) -> BTreeMap<WindowId, Rect> {
     state
         .order
         .iter()
         .filter_map(|&id| {
             let w = state.windows.get(&id)?;
-            (!w.stashed && w.workspace == ws && !w.floating).then_some((id, w.tiled_rect))
+            (!w.stashed && w.workspace_key() == key && !w.floating).then_some((id, w.tiled_rect))
         })
         .collect()
 }
@@ -89,24 +93,24 @@ pub(crate) fn handle_begin_move(
     window_id: WindowId,
     pointer: (f32, f32),
 ) {
-    let Some((ws, start_rect, win_floating)) = is_grabbable_window(ctx.state, window_id) else {
+    let Some((key, start_rect, win_floating)) = is_grabbable_window(ctx.state, window_id) else {
         return;
     };
-    let origin_output = focus_grab_origin_output(ctx, ws);
+    let origin_output = focus_grab_origin_output(ctx, key);
     let hovered_output = ctx
         .state
         .output_at(pointer.0, pointer.1)
         .or(Some(origin_output));
-    let was_floating = win_floating || ctx.state.is_workspace_floating_layout(ws);
+    let was_floating = win_floating || ctx.state.is_workspace_key_floating_layout(key);
     ctx.state.focused = Some(window_id);
 
     let handled = if was_floating {
         false
     } else {
-        dispatch_plugin_drag_begin(ctx, ws, DragKind::Move, (window_id, pointer, None))
+        dispatch_plugin_drag_begin(ctx, key, DragKind::Move, (window_id, pointer, None))
     };
     let snapshot_tiled_rects = if !was_floating && !handled {
-        snapshot_workspace_tiled_rects(ctx.state, ws)
+        snapshot_workspace_tiled_rects(ctx.state, key)
     } else {
         BTreeMap::new()
     };
@@ -136,11 +140,11 @@ pub(crate) fn handle_begin_resize(
     pointer: (f32, f32),
     edges: Option<ResizeEdges>,
 ) {
-    let Some((ws, start_rect, win_floating)) = is_grabbable_window(ctx.state, window_id) else {
+    let Some((key, start_rect, win_floating)) = is_grabbable_window(ctx.state, window_id) else {
         return;
     };
-    let floating_layout = ctx.state.is_workspace_floating_layout(ws);
-    let _ = focus_grab_origin_output(ctx, ws);
+    let floating_layout = ctx.state.is_workspace_key_floating_layout(key);
+    let _ = focus_grab_origin_output(ctx, key);
     let resolved_edges = edges
         .filter(|e| !e.is_empty())
         .unwrap_or_else(|| ResizeEdges::from_pointer(start_rect, pointer));
@@ -150,7 +154,7 @@ pub(crate) fn handle_begin_resize(
     } else {
         dispatch_plugin_drag_begin(
             ctx,
-            ws,
+            key,
             DragKind::Resize,
             (window_id, pointer, Some(resolved_edges)),
         )
@@ -162,24 +166,25 @@ pub(crate) fn handle_begin_resize(
         grab_resize::start_plugin_resize_grab(
             ctx,
             window_id,
-            (ws, start_rect),
+            (key, start_rect),
             (pointer, resolved_edges),
         );
         return;
     }
-    let floating_mode = win_floating || floating_layout || ctx.state.tiled_window_count_on(ws) <= 1;
+    let floating_mode =
+        win_floating || floating_layout || ctx.state.tiled_window_count_on_key(key) <= 1;
     if floating_mode {
         grab_resize::start_floating_resize_grab(
             ctx,
             window_id,
-            (ws, start_rect, floating_layout),
+            (key, start_rect, floating_layout),
             (pointer, resolved_edges),
         );
     } else {
         grab_resize::start_tiled_resize_grab(
             ctx.state,
             window_id,
-            (ws, start_rect),
+            (key, start_rect),
             (pointer, resolved_edges),
         );
     }
@@ -224,15 +229,14 @@ fn update_plugin_grab(ctx: &mut ReduceCtx<'_, '_>, pointer: (f32, f32)) {
     let Some((kind, window_id, cross_info)) = drag_info else {
         return;
     };
-    let ws = ctx
-        .state
-        .windows
-        .get(&window_id)
-        .map_or(ctx.state.active_workspace, |w| w.workspace);
-    let (ox, oy) = ctx.state.output_layout_origin(ws);
-    let _ = layout_apply::dispatch_layout_event(
+    let key = ctx.state.windows.get(&window_id).map_or_else(
+        || ctx.state.focused_workspace_key(),
+        WindowState::workspace_key,
+    );
+    let (ox, oy) = ctx.state.output_layout_origin_for_output(key.output);
+    let _ = layout_apply::dispatch_layout_event_for_key(
         ctx,
-        ws,
+        key,
         &LayoutEvent::DragUpdate {
             kind,
             window: window_id,
@@ -268,18 +272,14 @@ fn update_builtin_move_grab(ctx: &mut ReduceCtx<'_, '_>, pointer: (f32, f32)) {
 
     let hovered_output = ctx.state.output_at(pointer.0, pointer.1);
     let target_out = hovered_output.unwrap_or(origin_output);
-    let origin_ws = ctx
-        .state
-        .windows
-        .get(&window_id)
-        .map_or(ctx.state.active_workspace, |w| w.workspace);
     let target_ws = ctx
         .state
         .outputs
         .get(&target_out)
         .filter(|o| o.is_independent())
         .map_or(ctx.state.active_workspace, |o| o.active_workspace);
-    let same_output = target_out == origin_output && target_ws == origin_ws;
+    let target_key = WorkspaceKey::new(target_out, target_ws);
+    let same_output = target_out == origin_output;
     let prev_same_output = prev_hovered_output.unwrap_or(origin_output) == origin_output;
 
     let hovered_target = resolve_move_hover_target(
@@ -289,7 +289,7 @@ fn update_builtin_move_grab(ctx: &mut ReduceCtx<'_, '_>, pointer: (f32, f32)) {
         (
             &snapshot_tiled_rects,
             TiledSlotQuery {
-                workspace: target_ws,
+                key: target_key,
                 pointer,
                 exclude: window_id,
             },
@@ -386,15 +386,14 @@ fn dispatch_plugin_drag_end(
     cancelled: bool,
 ) {
     let (kind, window_id, pointer) = info;
-    let ws = ctx
-        .state
-        .windows
-        .get(&window_id)
-        .map_or(ctx.state.active_workspace, |w| w.workspace);
-    let (ox, oy) = ctx.state.output_layout_origin(ws);
-    let _ = layout_apply::dispatch_layout_event(
+    let key = ctx.state.windows.get(&window_id).map_or_else(
+        || ctx.state.focused_workspace_key(),
+        WindowState::workspace_key,
+    );
+    let (ox, oy) = ctx.state.output_layout_origin_for_output(key.output);
+    let _ = layout_apply::dispatch_layout_event_for_key(
         ctx,
-        ws,
+        key,
         &LayoutEvent::DragEnd {
             kind,
             window: window_id,
@@ -417,7 +416,8 @@ fn end_plugin_grab(ctx: &mut ReduceCtx<'_, '_>, grab: ActiveGrab) {
             .get(&target_out)
             .map(|o| o.active_workspace)
     {
-        workspace_move::move_windows_to_workspace_internal(ctx, &[window_id], target_ws, None);
+        let target_key = WorkspaceKey::new(target_out, target_ws);
+        workspace_move::move_windows_to_key_internal(ctx, &[window_id], target_key, None);
         monitor::focus_output_internal(ctx, target_out);
         ctx.state.focused = Some(window_id);
     }
@@ -504,10 +504,10 @@ fn end_builtin_move_grab(ctx: &mut ReduceCtx<'_, '_>, grab: ActiveGrab) {
 fn set_clamped_floating_rect(
     state: &mut CompositorState,
     window_id: WindowId,
-    ws: u32,
+    key: WorkspaceKey,
     moved_rect: Rect,
 ) {
-    let usable = state.usable_rect_for_workspace(ws);
+    let usable = state.usable_rect_for_key(key);
     let clamped = floating::ensure_floating_rect_visible(moved_rect, usable);
     state
         .windows
@@ -523,9 +523,10 @@ fn finish_cross_output_move(
 ) {
     let (was_floating, moved_rect, hovered_target) = details;
     let target_ws = ctx.state.outputs[&target_out].active_workspace;
-    workspace_move::move_windows_to_workspace_internal(ctx, &[window_id], target_ws, None);
+    let target_key = WorkspaceKey::new(target_out, target_ws);
+    workspace_move::move_windows_to_key_internal(ctx, &[window_id], target_key, None);
     if was_floating {
-        set_clamped_floating_rect(ctx.state, window_id, target_ws, moved_rect);
+        set_clamped_floating_rect(ctx.state, window_id, target_key, moved_rect);
     } else if let Some(target_win) = hovered_target {
         window::swap_window_order(&mut ctx.state.order, window_id, target_win);
     }
@@ -540,20 +541,21 @@ fn finish_same_output_move(
     drag_distance: f32,
 ) {
     let (was_floating, moved_rect, hovered_target) = details;
-    let ws = state
+    let key = state
         .windows
         .get(&window_id)
-        .map_or(state.active_workspace, |w| w.workspace);
+        .map_or_else(|| state.focused_workspace_key(), WindowState::workspace_key);
     if was_floating {
-        set_clamped_floating_rect(state, window_id, ws, moved_rect);
+        set_clamped_floating_rect(state, window_id, key, moved_rect);
         return;
     }
     if let Some(target) = hovered_target {
         window::swap_window_order(&mut state.order, window_id, target);
         return;
     }
-    if state.tiled_window_count_on(ws) <= 1 && drag_distance >= DETACH_DRAG_THRESHOLD_PX {
-        set_clamped_floating_rect(state, window_id, ws, moved_rect);
+    if state.tiled_window_count_on_key(key) <= 1 && drag_distance >= DETACH_DRAG_THRESHOLD_PX {
+        state.return_home_bookmarks.remove(&window_id);
+        set_clamped_floating_rect(state, window_id, key, moved_rect);
         state
             .windows
             .entry(window_id)
@@ -626,7 +628,7 @@ pub(crate) fn apply_active_move_pose(state: &mut CompositorState) {
     let is_floating_ws = state
         .windows
         .get(&window_id)
-        .is_some_and(|w| state.is_workspace_floating_layout(w.workspace));
+        .is_some_and(|w| state.is_workspace_key_floating_layout(w.workspace_key()));
 
     let Some(win) = state.windows.get_mut(&window_id) else {
         return;

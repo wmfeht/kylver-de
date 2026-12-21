@@ -71,11 +71,16 @@ fn check_snapshot(socket: &Path, data: Option<serde_json::Value>) -> Vec<DoctorC
 }
 
 fn compositor_status(socket: &Path, snapshot: &CompositorSnapshot) -> DoctorCheck {
-    let active_layout = if snapshot.active_layout.trim().is_empty() {
-        "unknown"
-    } else {
-        snapshot.active_layout.as_str()
-    };
+    let focused_output = snapshot
+        .outputs
+        .iter()
+        .find(|o| o.focused)
+        .or_else(|| snapshot.outputs.first());
+    let active_ws = focused_output.map_or(0, |o| o.active_workspace);
+    let active_layout = focused_output
+        .map(|o| o.active_layout.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("unknown");
 
     let mut status_details = vec![
         format!(
@@ -86,7 +91,7 @@ fn compositor_status(socket: &Path, snapshot: &CompositorSnapshot) -> DoctorChec
                 snapshot.wayland_display.as_str()
             }
         ),
-        format!("active_workspace={}", snapshot.active_workspace),
+        format!("active_workspace={active_ws}"),
         format!("active_layout={active_layout}"),
         format!("outputs={}", snapshot.outputs.len()),
         format!("windows={}", snapshot.windows.len()),
@@ -112,7 +117,7 @@ fn compositor_status(socket: &Path, snapshot: &CompositorSnapshot) -> DoctorChec
             "Compositor reachable at {} (layout: {active_layout}, {} output(s), {} workspace(s))",
             socket.display(),
             snapshot.outputs.len(),
-            snapshot.workspaces.len()
+            focused_output.map_or(0, |o| o.workspaces.len())
         ),
         detail: Some(status_details.join(", ")),
         remediation: None,

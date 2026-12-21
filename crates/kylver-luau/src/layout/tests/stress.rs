@@ -264,15 +264,19 @@ fn master_focus_after_layout_stress_on_two_independent_outputs() {
     second.logical_rect.x = 1920.0;
     second.active_workspace = 2;
     desk.dispatch(Action::OutputAdded(second));
+    desk.dispatch(Action::FocusOutput { id: OutputId(2) });
     for id in 1000..1004 {
         desk.dispatch(Action::WindowAddedOnWorkspace {
             id: WindowId(id),
             workspace: 2,
         });
     }
+    desk.dispatch(Action::FocusOutput { id: OutputId(1) });
     assert_eq!(desk.state.active_workspaces().len(), 2);
     assert_eq!(desk.state.window_order().len(), WINDOWS as usize + 4);
-    let secondary = desk.state.layout_input_for_workspace(2);
+    let secondary = desk
+        .state
+        .layout_input_for_key(kylver_core::WorkspaceKey::new(OutputId(2), 2));
     assert_eq!(secondary.windows.len(), 4);
     assert_eq!(secondary.layout_id, DEFAULT_MASTER_LAYOUT_ID);
     let retained = checked_context(&mut desk.plugin, &secondary);
@@ -282,7 +286,11 @@ fn master_focus_after_layout_stress_on_two_independent_outputs() {
     assert_eq!(stressed, (2, 0));
     assert_eq!(fresh, stressed);
     assert_eq!(desk.plugin.cached_contexts.len(), 2);
-    assert_eq!(desk.state.layout_input_for_workspace(2), secondary);
+    assert_eq!(
+        desk.state
+            .layout_input_for_key(kylver_core::WorkspaceKey::new(OutputId(2), 2)),
+        secondary
+    );
     assert_eq!(retained, checked_context(&mut desk.plugin, &secondary));
 }
 

@@ -9,16 +9,21 @@ fn workspace_and_layout_requests_round_trip() {
     for req in [
         ControlRequest::Ping,
         ControlRequest::Status,
-        ControlRequest::SwitchWorkspace { id: 3 },
+        ControlRequest::SwitchWorkspace {
+            id: 3,
+            output: None,
+        },
         ControlRequest::LayoutList,
-        ControlRequest::LayoutGet,
+        ControlRequest::LayoutGet { output: None },
         ControlRequest::LayoutSet {
             id: "dwindle".to_owned(),
+            output: None,
         },
-        ControlRequest::LayoutCycle,
+        ControlRequest::LayoutCycle { output: None },
         ControlRequest::LayoutCommand {
             command: "maximize_column".to_owned(),
             args: BTreeMap::new(),
+            output: None,
         },
         ControlRequest::LayoutCommand {
             command: "set_column_width".to_owned(),
@@ -27,6 +32,7 @@ fn workspace_and_layout_requests_round_trip() {
                 ("animate".to_owned(), json!(true)),
                 ("count".to_owned(), json!(2)),
             ]),
+            output: Some("DP-1".to_owned()),
         },
     ] {
         assert_round_trip(&req);
@@ -374,6 +380,7 @@ fn layout_command_defaults_to_empty_args() {
         ControlRequest::LayoutCommand {
             command: "center_column".to_owned(),
             args: BTreeMap::new(),
+            output: None,
         }
     );
 }

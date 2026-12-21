@@ -35,16 +35,22 @@ fn clicking_workspace_pills_and_brand_button_dispatches_expected_actions() {
     // Two initial steps lay out elements and deliver `on_layout` rects into StatusBarState.
     settle_layout(&mut bar, &dispatcher);
 
-    // 1. Clicking inactive workspace pill 3 queues ShellAction::SwitchWorkspace(3).
+    // 1. Clicking inactive workspace pill 3 queues ShellAction::SwitchWorkspaceOnOutput.
     click_rect_center(&mut bar, "bar-ws-3", &dispatcher);
     assert_eq!(
         next_non_tooltip_action(&rx),
-        ShellAction::SwitchWorkspace(3)
+        ShellAction::SwitchWorkspaceOnOutput {
+            output_name: "DP-1".to_owned(),
+            workspace_id: 3,
+        }
     );
 
-    // 2. Clicking already-active workspace pill 1 queues ShellAction::CycleLayout.
+    // 2. Clicking already-active workspace pill 1 queues ShellAction::CycleLayoutOnOutput.
     click_rect_center(&mut bar, "bar-ws-1", &dispatcher);
-    assert_eq!(next_non_tooltip_action(&rx), ShellAction::CycleLayout);
+    assert_eq!(
+        next_non_tooltip_action(&rx),
+        ShellAction::CycleLayoutOnOutput("DP-1".to_owned())
+    );
 
     // 3. Clicking Kylver brand/launcher badge queues ShellAction::ToggleLauncher(None).
     click_rect_center(&mut bar, "bar-launcher-btn", &dispatcher);
@@ -70,50 +76,55 @@ fn clicking_workspace_pills_and_brand_button_dispatches_expected_actions() {
 #[test]
 fn workspace_slots_omit_empty_inactive_higher_workspaces_but_keep_occupied_active_or_urgent() {
     let proto = CompositorSnapshot {
-        active_workspace: 9,
-        active_layout: "master".to_owned(),
-        workspaces: vec![
-            WorkspaceSnapshot {
-                id: 1,
-                name: "1".to_owned(),
-                layout_id: "master".to_owned(),
-                window_count: 0,
-                active: false,
-                urgent: false,
-            },
-            WorkspaceSnapshot {
-                id: 6,
-                name: "6".to_owned(),
-                layout_id: "master".to_owned(),
-                window_count: 0,
-                active: false,
-                urgent: false,
-            },
-            WorkspaceSnapshot {
-                id: 7,
-                name: "7".to_owned(),
-                layout_id: "dwindle".to_owned(),
-                window_count: 2,
-                active: false,
-                urgent: false,
-            },
-            WorkspaceSnapshot {
-                id: 8,
-                name: "8".to_owned(),
-                layout_id: "scroll".to_owned(),
-                window_count: 0,
-                active: false,
-                urgent: true,
-            },
-            WorkspaceSnapshot {
-                id: 9,
-                name: "9".to_owned(),
-                layout_id: "floating".to_owned(),
-                window_count: 0,
-                active: true,
-                urgent: false,
-            },
-        ],
+        outputs: vec![OutputSummary {
+            name: "DP-1".to_owned(),
+            focused: true,
+            active_workspace: 9,
+            active_layout: "master".to_owned(),
+            workspaces: vec![
+                WorkspaceSnapshot {
+                    id: 1,
+                    name: "1".to_owned(),
+                    layout_id: "master".to_owned(),
+                    window_count: 0,
+                    active: false,
+                    urgent: false,
+                },
+                WorkspaceSnapshot {
+                    id: 6,
+                    name: "6".to_owned(),
+                    layout_id: "master".to_owned(),
+                    window_count: 0,
+                    active: false,
+                    urgent: false,
+                },
+                WorkspaceSnapshot {
+                    id: 7,
+                    name: "7".to_owned(),
+                    layout_id: "dwindle".to_owned(),
+                    window_count: 2,
+                    active: false,
+                    urgent: false,
+                },
+                WorkspaceSnapshot {
+                    id: 8,
+                    name: "8".to_owned(),
+                    layout_id: "scroll".to_owned(),
+                    window_count: 0,
+                    active: false,
+                    urgent: true,
+                },
+                WorkspaceSnapshot {
+                    id: 9,
+                    name: "9".to_owned(),
+                    layout_id: "floating".to_owned(),
+                    window_count: 0,
+                    active: true,
+                    urgent: false,
+                },
+            ],
+            ..OutputSummary::default()
+        }],
         ..CompositorSnapshot::default()
     };
     let compositor = KylverCompositorSnapshot::from_protocol(proto);
@@ -129,16 +140,21 @@ fn workspace_slots_omit_empty_inactive_higher_workspaces_but_keep_occupied_activ
 fn stashed_window_does_not_create_phantom_workspace_pill_or_inflate_window_count() {
     let snap = KylverCompositorSnapshot::from_protocol(CompositorSnapshot {
         wayland_display: "wayland-bar-stash-test".to_owned(),
-        active_workspace: 1,
-        active_layout: "kylver.master".to_owned(),
         focused_window_id: Some(10),
-        workspaces: vec![WorkspaceSnapshot {
-            id: 1,
-            name: "1".to_owned(),
-            layout_id: "kylver.master".to_owned(),
-            window_count: 1,
-            active: true,
-            urgent: false,
+        outputs: vec![OutputSummary {
+            name: "DP-1".to_owned(),
+            focused: true,
+            active_workspace: 1,
+            active_layout: "kylver.master".to_owned(),
+            workspaces: vec![WorkspaceSnapshot {
+                id: 1,
+                name: "1".to_owned(),
+                layout_id: "kylver.master".to_owned(),
+                window_count: 1,
+                active: true,
+                urgent: false,
+            }],
+            ..OutputSummary::default()
         }],
         windows: vec![
             WindowSummary {
@@ -258,7 +274,7 @@ fn reduced_context(output: OutputInfo) -> SurfaceContext {
     let mut snap3 = (*demo_snapshot(1, false, BarBackgroundMode::Opaque)).clone();
     snap3.config.workspace_count = 3;
     let mut raw_comp = snap3.compositor.raw().clone();
-    raw_comp.workspaces.push(WorkspaceSnapshot {
+    raw_comp.outputs[0].workspaces.push(WorkspaceSnapshot {
         id: 7,
         name: "7".to_owned(),
         layout_id: "master".to_owned(),
@@ -288,29 +304,35 @@ fn visible_workspace(id: u32, active: bool, window_count: usize) -> WorkspaceSna
     }
 }
 
-fn output_showing(name: &str, active_workspace: u32, focused: bool) -> OutputSummary {
+fn output_showing(
+    name: &str,
+    active_workspace: u32,
+    focused: bool,
+    workspaces: Vec<WorkspaceSnapshot>,
+) -> OutputSummary {
     OutputSummary {
         name: name.to_owned(),
         active_workspace,
+        active_layout: "master".to_owned(),
+        workspaces,
         focused,
         ..OutputSummary::default()
     }
 }
 
-/// eDP-1 shows (focused) workspace 2 and HDMI-A-1 shows workspace 1, so the compositor reports
-/// both as `active`, plus workspace 7 visible nowhere but occupied.
 fn two_output_compositor() -> KylverCompositorSnapshot {
     KylverCompositorSnapshot::from_protocol(CompositorSnapshot {
-        active_workspace: 2,
-        active_layout: "master".to_owned(),
-        workspaces: vec![
-            visible_workspace(1, true, 0),
-            visible_workspace(2, true, 2),
-            visible_workspace(7, false, 1),
-        ],
         outputs: vec![
-            output_showing("eDP-1", 2, true),
-            output_showing("HDMI-A-1", 1, false),
+            output_showing(
+                "eDP-1",
+                2,
+                true,
+                vec![
+                    visible_workspace(2, true, 2),
+                    visible_workspace(7, false, 1),
+                ],
+            ),
+            output_showing("HDMI-A-1", 1, false, vec![visible_workspace(1, true, 0)]),
         ],
         ..CompositorSnapshot::default()
     })
@@ -321,16 +343,15 @@ fn active_ids(slots: &[WorkspacePillItem]) -> Vec<u32> {
 }
 
 #[test]
-fn workspace_slots_mark_only_the_bars_own_output_workspace_active() {
+fn workspace_slots_render_each_outputs_own_slice() {
     let compositor = two_output_compositor();
     let edp = build_workspace_slots(&compositor, Some("eDP-1"), DEFAULT_MIN_WORKSPACES);
     let hdmi = build_workspace_slots(&compositor, Some("HDMI-A-1"), DEFAULT_MIN_WORKSPACES);
     assert_eq!(active_ids(&edp), vec![2]);
     assert_eq!(active_ids(&hdmi), vec![1]);
-    // Both bars list the same pills; only the highlight differs.
     let ids = |slots: &[WorkspacePillItem]| slots.iter().map(|s| s.id).collect::<Vec<_>>();
     assert_eq!(ids(&edp), vec![1, 2, 3, 4, 5, 7]);
-    assert_eq!(ids(&edp), ids(&hdmi));
+    assert_eq!(ids(&hdmi), vec![1, 2, 3, 4, 5]);
 }
 
 #[test]
@@ -343,20 +364,22 @@ fn workspace_slots_fall_back_to_focused_workspace_without_a_known_output() {
 }
 
 #[test]
-fn workspace_slots_keep_a_pill_for_a_high_workspace_visible_on_another_output() {
+fn workspace_slots_isolate_high_workspace_to_owning_output() {
     let compositor = KylverCompositorSnapshot::from_protocol(CompositorSnapshot {
-        active_workspace: 1,
-        workspaces: vec![visible_workspace(1, true, 0), visible_workspace(9, true, 0)],
         outputs: vec![
-            output_showing("eDP-1", 1, true),
-            output_showing("HDMI-A-1", 9, false),
+            output_showing("eDP-1", 1, true, vec![visible_workspace(1, true, 0)]),
+            output_showing("HDMI-A-1", 9, false, vec![visible_workspace(9, true, 0)]),
         ],
         ..CompositorSnapshot::default()
     });
     let edp = build_workspace_slots(&compositor, Some("eDP-1"), DEFAULT_MIN_WORKSPACES);
-    let ws9 = edp
-        .iter()
-        .find(|s| s.id == 9)
-        .expect("WS 9 pill on eDP-1 bar");
-    assert!(!ws9.active, "WS 9 is shown on HDMI-A-1, not eDP-1");
+    let hdmi = build_workspace_slots(&compositor, Some("HDMI-A-1"), DEFAULT_MIN_WORKSPACES);
+    assert!(
+        edp.iter().all(|s| s.id != 9),
+        "WS 9 belongs to HDMI-A-1, not eDP-1"
+    );
+    assert!(
+        hdmi.iter().any(|s| s.id == 9 && s.active),
+        "HDMI-A-1 must display its active overflow WS 9"
+    );
 }

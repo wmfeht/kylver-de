@@ -91,15 +91,27 @@ pub fn output_scope_matches(
     display_name: &str,
     display_serial: &str,
 ) -> Option<bool> {
-    if let Some(req_serial) = rule_serial.map(str::trim).filter(|s| !s.is_empty()) {
-        let actual = display_serial.trim();
-        return (!actual.is_empty() && actual == req_serial).then_some(true);
+    let serial = rule_serial.map(str::trim).filter(|s| !s.is_empty());
+    let name = rule_name.map(str::trim).filter(|s| !s.is_empty());
+    if serial.is_none() && name.is_none() {
+        return Some(false);
     }
-    if let Some(req_name) = rule_name.map(str::trim).filter(|s| !s.is_empty()) {
-        let actual = display_name.trim();
-        return (actual == req_name).then_some(true);
-    }
-    Some(false)
+    let identity = kylver_tokens::MonitorIdentity {
+        serial: display_serial.trim().to_owned(),
+        connector_name: display_name.trim().to_owned(),
+        edid_valid: !display_serial.trim().is_empty(),
+        ..kylver_tokens::MonitorIdentity::default()
+    };
+    let selector = kylver_tokens::MonitorSelector {
+        serial: serial.map(str::to_owned),
+        connector_name: if serial.is_none() {
+            name.map(str::to_owned)
+        } else {
+            None
+        },
+        ..kylver_tokens::MonitorSelector::default()
+    };
+    crate::monitor_identity::monitor_selector_matches(&selector, &identity, None).then_some(true)
 }
 
 fn match_output_scope(

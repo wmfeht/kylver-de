@@ -209,6 +209,7 @@ fn persist_update(state: &mut KylverState, item: &PlannedHeadUpdate) {
     }
     let saved = SavedMonitorConfig {
         name: item.next_summary.name.clone(),
+        id: None,
         width: Some(item.next_summary.width),
         height: Some(item.next_summary.height),
         refresh_mhz: Some(item.next_summary.refresh_mhz),

@@ -34,11 +34,11 @@ fn default_action_confirmation(request: &ControlRequest) -> String {
     match request {
         ControlRequest::Ping => "pong".to_owned(),
         ControlRequest::Status => "status ok".to_owned(),
-        ControlRequest::SwitchWorkspace { id } => format!("Switched to workspace {id}"),
+        ControlRequest::SwitchWorkspace { id, .. } => format!("Switched to workspace {id}"),
         ControlRequest::LayoutList => "No layouts registered.".to_owned(),
-        ControlRequest::LayoutGet => "unknown".to_owned(),
-        ControlRequest::LayoutSet { id } => format!("Layout set to {id}"),
-        ControlRequest::LayoutCycle => "Cycled active layout".to_owned(),
+        ControlRequest::LayoutGet { .. } => "unknown".to_owned(),
+        ControlRequest::LayoutSet { id, .. } => format!("Layout set to {id}"),
+        ControlRequest::LayoutCycle { .. } => "Cycled active layout".to_owned(),
         ControlRequest::LayoutCommand { command, .. } => {
             format!("Dispatched layout command {command}")
         }

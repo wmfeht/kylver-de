@@ -45,6 +45,12 @@ impl SettingsState {
         });
     }
 
+    pub fn set_workspace_switching(&mut self, mode: kylver_services::WorkspaceSwitchingMode) {
+        self.update_shell_config(|cfg| {
+            cfg.workspace_switching = mode;
+        });
+    }
+
     /// Shows or hides the status bar via compositor IPC.
     pub fn set_bar_visible(&mut self, visible: bool) {
         self.record_host_result(self.host.set_bar_visible(visible), None);

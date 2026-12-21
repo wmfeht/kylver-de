@@ -882,7 +882,67 @@ fn handle_lid_opened(rt: &mut DrmRuntime, now: Instant) {
         rt.state.notify_user_activity(now);
     }
     sync_core_dpms_mode(rt, DpmsMode::On);
+    restore_clamshell_disabled_panels(rt);
     rt.mark_all_enabled_outputs_dirty();
+}
+
+pub(super) fn disable_internal_panels_for_clamshell(rt: &mut DrmRuntime) {
+    let internal_outputs: Vec<(OutputId, String)> = rt
+        .outputs
+        .values()
+        .filter(|slot| is_internal_connector(&slot.name))
+        .map(|slot| (slot.output_id, slot.name.clone()))
+        .collect();
+    for (id, name) in internal_outputs {
+        let Some(mut info) = rt.state.outputs.get(id).map(|m| m.info.clone()) else {
+            continue;
+        };
+        if !info.enabled {
+            continue;
+        }
+        let has_other_independent = rt
+            .state
+            .outputs
+            .iter()
+            .any(|m| m.id != id && m.is_independent());
+        if !has_other_independent {
+            continue;
+        }
+        info.enabled = false;
+        match rt.state.reconfigure_output(id, info) {
+            Ok(_) => {
+                rt.clamshell_disabled_outputs.insert(name);
+            }
+            Err(err) => {
+                warn!(output = %name, error = %err, "failed to disable internal panel for clamshell");
+            }
+        }
+    }
+}
+
+pub(super) fn restore_clamshell_disabled_panels(rt: &mut DrmRuntime) {
+    let to_restore = std::mem::take(&mut rt.clamshell_disabled_outputs);
+    if to_restore.is_empty() {
+        return;
+    }
+    for name in to_restore {
+        let Some((id, mut info)) = rt
+            .state
+            .outputs
+            .output_by_name(&name)
+            .map(|m| (m.id, m.info.clone()))
+        else {
+            continue;
+        };
+        if info.enabled {
+            continue;
+        }
+        info.enabled = true;
+        if let Err(err) = rt.state.reconfigure_output(id, info) {
+            warn!(output = %name, error = %err, "failed to re-enable clamshell-disabled internal panel");
+            rt.clamshell_disabled_outputs.insert(name);
+        }
+    }
 }
 
 fn handle_lid_synced_closed(rt: &mut DrmRuntime, now: Instant) {
@@ -894,6 +954,7 @@ fn handle_lid_synced_closed(rt: &mut DrmRuntime, now: Instant) {
             "authoritative logind LidClosed=true synced; applying clamshell internal panel power-off"
         );
         if power_off_drm_slots(rt, true, None, now) {
+            disable_internal_panels_for_clamshell(rt);
             rt.mark_all_enabled_outputs_dirty();
         }
     } else {
@@ -917,11 +978,15 @@ fn handle_lid_closed(rt: &mut DrmRuntime, now: Instant) {
 
     match outcome {
         LidCloseOutcome::DisableInternalPanel => {
-            let _ = power_off_drm_slots(rt, true, None, now);
+            if power_off_drm_slots(rt, true, None, now) {
+                disable_internal_panels_for_clamshell(rt);
+            }
         }
         LidCloseOutcome::LockOnly => {
             lock_session_if_unlocked(rt);
-            let _ = power_off_drm_slots(rt, true, None, now);
+            if power_off_drm_slots(rt, true, None, now) && has_external {
+                disable_internal_panels_for_clamshell(rt);
+            }
             if !rt.outputs.values().any(DrmOutputSlot::is_active) {
                 sync_core_dpms_mode(rt, DpmsMode::Off);
             }

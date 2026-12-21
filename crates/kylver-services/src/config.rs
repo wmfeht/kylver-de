@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 pub use kylver_core::{
     DEFAULT_WORKSPACE_COUNT, LidCloseAction, MAX_WORKSPACE_COUNT, MIN_WORKSPACE_COUNT,
-    PowerButtonAction, clamp_workspace_count,
+    PowerButtonAction, WorkspaceSwitchingMode, clamp_workspace_count,
 };
 use kylver_tokens::{ThemeSnapshot, ThemeTone, XdgEnv, kylver_data_file_candidates};
 use serde::{Deserialize, Serialize};
@@ -274,6 +274,9 @@ pub struct ShellConfig {
     /// `kylver.workspaces` bar widget.
     #[serde(default = "default_workspace_count")]
     pub workspace_count: u32,
+    /// Per-monitor workspace switching mode (`"independent"` or `"linked"`).
+    #[serde(default)]
+    pub workspace_switching: WorkspaceSwitchingMode,
     /// Shell and Settings palette variants keyed by canonical theme slug.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub theme_variants: BTreeMap<String, ThemeTone>,
@@ -305,6 +308,7 @@ impl Default for ShellConfig {
     fn default() -> Self {
         Self {
             workspace_count: DEFAULT_WORKSPACE_COUNT,
+            workspace_switching: WorkspaceSwitchingMode::default(),
             theme_variants: BTreeMap::new(),
             general: GeneralConfig::default(),
             bar: BarConfig::default(),
@@ -509,6 +513,7 @@ impl ShellConfig {
     pub fn normalized(self) -> Self {
         Self {
             workspace_count: clamp_workspace_count(self.workspace_count),
+            workspace_switching: self.workspace_switching,
             theme_variants: self.theme_variants,
             general: self.general.normalized(),
             bar: self.bar.normalized(),

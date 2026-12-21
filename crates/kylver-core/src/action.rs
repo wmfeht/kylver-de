@@ -12,6 +12,7 @@ use crate::output::{OutputCoreState, OutputId, OutputInsets};
 use crate::overview::{AppCatalogEntry, OverviewDirection, OverviewItemId};
 use crate::session_lock::DpmsMode;
 use crate::{CloseOverviewMode, ResizeEdges, StashSuspendState};
+use kylver_tokens::{MonitorIdentity, WorkspaceSwitchingMode};
 
 /// Logical modifier set for compositor keybind chords.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
@@ -204,6 +205,7 @@ pub enum NotificationAction {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct InitialWindowPlacement {
+    pub output: OutputId,
     pub workspace: u32,
     pub floating_rect: Option<Rect>,
     pub app_id: String,
@@ -404,6 +406,11 @@ pub enum Action {
         /// Optional key-value argument map.
         args: BTreeMap<String, LayoutValue>,
     },
+    LayoutCommandOnOutput {
+        output: OutputId,
+        command: String,
+        args: BTreeMap<String, LayoutValue>,
+    },
     /// Move keyboard focus in a cardinal spatial direction (forwarded to the active layout plugin,
     /// falling back to spatial neighbor lookup by window geometry within the focused layer when
     /// unhandled).
@@ -474,6 +481,8 @@ pub enum Action {
     RelocateWindowToWorkspace {
         /// Window IDs to relocate.
         windows: Vec<WindowId>,
+        /// Target output override; defaults to `focused_output` when `None`.
+        output: Option<OutputId>,
         /// Target 1-based workspace ID.
         workspace: u32,
         /// Previously focused window to restore on the active workspace when relocation removes
@@ -481,12 +490,12 @@ pub enum Action {
         restore_focus: Option<WindowId>,
         /// Fullscreen windows on the active workspace that were exited when the unmapped child was
         /// temporarily added to the active workspace before `set_parent` arrived.
-        restore_fullscreen: Vec<WindowId>,
+        restore_fullscreen: Box<[WindowId]>,
         /// Previously recorded `last_fullscreen_focus` entry on the active workspace, if any.
         restore_last_fullscreen_focus: Option<WindowId>,
         /// Maximized windows on the active workspace that were exited when the unmapped child was
         /// temporarily added to the active workspace before `set_parent` arrived.
-        restore_maximized: Vec<WindowId>,
+        restore_maximized: Box<[WindowId]>,
         /// Previously recorded `last_maximized_focus` entry on the active workspace, if any.
         restore_last_maximized_focus: Option<WindowId>,
     },
@@ -557,6 +566,10 @@ pub enum Action {
     OverviewSetFilter(String),
     /// Register a newly connected or virtual display output.
     OutputAdded(OutputCoreState),
+    OutputAddedWithIdentity {
+        spec: OutputCoreState,
+        identity: Box<MonitorIdentity>,
+    },
     /// Update geometry, scaling, transform, insets, mirroring, or enabled state for an output.
     OutputUpdated(OutputCoreState),
     /// Remove a disconnected display output and migrate its workspaces/windows to the remaining
@@ -592,6 +605,22 @@ pub enum Action {
         output: OutputId,
         /// Target 1-based workspace identifier.
         workspace: u32,
+    },
+    SetWorkspaceSwitching(WorkspaceSwitchingMode),
+    CycleWorkspaceLayoutOnOutput {
+        output: OutputId,
+    },
+    SetWorkspaceLayoutOnOutput {
+        output: OutputId,
+        layout_id: String,
+    },
+    SetOutputWorkspaceLayouts {
+        output: OutputId,
+        layouts: BTreeMap<u32, String>,
+    },
+    SetOutputMonitorIdentity {
+        output: OutputId,
+        identity: Box<MonitorIdentity>,
     },
     /// Request a compositor-supervised session lock (`Unlocked -> Locking`).
     LockSession,

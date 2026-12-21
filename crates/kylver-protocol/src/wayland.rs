@@ -134,7 +134,7 @@ mod tests {
 
     #[cfg(any(feature = "client", feature = "server"))]
     fn assert_manager_interface(iface: &wayland_backend::protocol::Interface) {
-        assert_eq!(iface.version, 8);
+        assert_eq!(iface.version, 9);
         for (opcode, name, since) in [
             (12, "quit_session", 2),
             (13, "set_night_light", 3),
@@ -152,6 +152,9 @@ mod tests {
             (25, "set_output_hdr_enabled", 7),
             (26, "confirm_output_hdr", 7),
             (27, "set_hdr_ab_compare", 7),
+            (28, "switch_workspace_on_output", 9),
+            (29, "cycle_layout_on_output", 9),
+            (30, "set_layout_on_output", 9),
         ] {
             assert_eq!(iface.requests[opcode].name, name);
             assert_eq!(iface.requests[opcode].since, since);
@@ -546,6 +549,19 @@ mod tests {
             }
             ManagerRequest::ConfirmOutputHdr { output_name, keep } => {
                 let _ = (output_name, keep);
+            }
+            ManagerRequest::SwitchWorkspaceOnOutput {
+                output_name,
+                workspace_id,
+            } => {
+                let _ = (output_name, workspace_id);
+            }
+            ManagerRequest::CycleLayoutOnOutput { output_name: _ } => {}
+            ManagerRequest::SetLayoutOnOutput {
+                output_name,
+                layout_id,
+            } => {
+                let _ = (output_name, layout_id);
             }
             ManagerRequest::SetHdrAbCompare {
                 window_id_lo,

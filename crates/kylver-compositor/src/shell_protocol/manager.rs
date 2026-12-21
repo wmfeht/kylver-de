@@ -141,8 +141,49 @@ fn handle_command(
         SwitchWorkspace { workspace_id } => {
             state.dispatch(Action::SwitchWorkspace(workspace_id.max(1)))
         }
+        SwitchWorkspaceOnOutput {
+            output_name,
+            workspace_id,
+        } => {
+            if let Some(out) = state
+                .outputs
+                .output_by_name(&output_name)
+                .filter(|o| o.is_independent())
+            {
+                let id = out.id;
+                state.dispatch(Action::SwitchWorkspaceOnOutput {
+                    output: id,
+                    workspace: workspace_id.max(1),
+                });
+            }
+        }
         CycleLayout => state.dispatch(Action::CycleWorkspaceLayout),
+        CycleLayoutOnOutput { output_name } => {
+            if let Some(out) = state
+                .outputs
+                .output_by_name(&output_name)
+                .filter(|o| o.is_independent())
+            {
+                let id = out.id;
+                state.dispatch(Action::CycleWorkspaceLayoutOnOutput { output: id });
+            }
+        }
         SetLayout { layout_id } => set_layout(state, &layout_id),
+        SetLayoutOnOutput {
+            output_name,
+            layout_id,
+        } => {
+            if let Some(out) = state
+                .outputs
+                .output_by_name(&output_name)
+                .filter(|o| o.is_independent())
+            {
+                let id = out.id;
+                if let Err(err) = state.set_layout_on_output(id, &layout_id) {
+                    warn!(output = %output_name, layout_id = %layout_id, error = %err, "shell requested unknown layout");
+                }
+            }
+        }
         FocusWindow {
             window_id_lo,
             window_id_hi,

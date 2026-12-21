@@ -891,7 +891,7 @@ fn try_fast_client_area_window(
     }
 
     let win = state.core.window(candidate_id)?;
-    if !state.core.is_workspace_visible(win.workspace) {
+    if !state.core.is_workspace_key_visible(win.workspace_key()) {
         return None;
     }
 
@@ -926,7 +926,10 @@ fn overlapped_at(
         let Some(other_win) = state.core.window(other_id) else {
             continue;
         };
-        if !state.core.is_workspace_visible(other_win.workspace) {
+        if !state
+            .core
+            .is_workspace_key_visible(other_win.workspace_key())
+        {
             continue;
         }
         let (other_pose, other_offset_y) = visual_pose_ref(state, other_win);
@@ -960,7 +963,7 @@ fn topmost_window_at_point(
         let Some(win) = state.core.window(win_id) else {
             continue;
         };
-        if !state.core.is_workspace_visible(win.workspace) {
+        if !state.core.is_workspace_key_visible(win.workspace_key()) {
             continue;
         }
         let (pose, offset_y) = visual_pose_ref(state, win);

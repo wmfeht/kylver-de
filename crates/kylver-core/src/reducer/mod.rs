@@ -97,7 +97,10 @@ fn try_dispatch_output_action(ctx: &mut ReduceCtx<'_, '_>, action: Action) -> Re
             inner_gap,
             outer_gap,
         } => monitor::handle_set_window_gaps(ctx, inner_gap, outer_gap),
-        Action::OutputAdded(spec) => monitor::handle_output_added(ctx, spec),
+        Action::OutputAdded(spec) => monitor::handle_output_added(ctx, spec, None),
+        Action::OutputAddedWithIdentity { spec, identity } => {
+            monitor::handle_output_added(ctx, spec, Some(*identity));
+        }
         Action::OutputUpdated(spec) => monitor::handle_output_updated(ctx, spec),
         Action::OutputRemoved { id } => monitor::handle_output_removed(ctx, id),
         Action::FocusOutput { id } => monitor::focus_output_internal(ctx, id),
@@ -107,6 +110,9 @@ fn try_dispatch_output_action(ctx: &mut ReduceCtx<'_, '_>, action: Action) -> Re
         }
         Action::SetOutputInsets { output, insets } => {
             monitor::handle_set_output_insets(ctx, output, insets);
+        }
+        Action::SetOutputMonitorIdentity { output, identity } => {
+            monitor::handle_set_output_monitor_identity(ctx, output, *identity);
         }
         other => return Err(other),
     }
@@ -124,6 +130,9 @@ fn try_dispatch_workspace_nav(ctx: &mut ReduceCtx<'_, '_>, action: Action) -> Re
         Action::SetWorkspaceCount(count) => {
             let _ = ctx.state.set_workspace_count(count);
         }
+        Action::SetWorkspaceSwitching(mode) => {
+            workspace::handle_set_workspace_switching(ctx, mode);
+        }
         other => return Err(other),
     }
     Ok(())
@@ -139,11 +148,20 @@ fn try_dispatch_workspace_layout_and_move(
             default_layout,
         } => workspace::handle_set_available_layouts(ctx, layouts, default_layout),
         Action::CycleWorkspaceLayout => workspace::handle_cycle_workspace_layout(ctx),
+        Action::CycleWorkspaceLayoutOnOutput { output } => {
+            workspace::handle_cycle_workspace_layout_on_output(ctx, output);
+        }
         Action::SetWorkspaceLayout(layout_id) => {
             workspace::handle_set_workspace_layout(ctx, layout_id);
         }
+        Action::SetWorkspaceLayoutOnOutput { output, layout_id } => {
+            workspace::handle_set_workspace_layout_on_output(ctx, output, layout_id);
+        }
         Action::SetWorkspaceLayouts(layouts) => {
             workspace::handle_set_workspace_layouts(ctx, layouts);
+        }
+        Action::SetOutputWorkspaceLayouts { output, layouts } => {
+            workspace::handle_set_output_workspace_layouts(ctx, output, layouts);
         }
         Action::MoveFocusedToWorkspace(ws) => {
             workspace_move::handle_move_focused_to_workspace(ctx, ws);
@@ -158,6 +176,7 @@ fn try_dispatch_workspace_layout_and_move(
         }
         Action::RelocateWindowToWorkspace {
             windows,
+            output,
             workspace,
             restore_focus,
             restore_fullscreen,
@@ -169,11 +188,12 @@ fn try_dispatch_workspace_layout_and_move(
                 ctx,
                 RelocateRequest {
                     windows,
+                    output,
                     workspace,
                     restore_focus,
-                    restore_fullscreen,
+                    restore_fullscreen: restore_fullscreen.into_vec(),
                     restore_last_fullscreen_focus,
-                    restore_maximized,
+                    restore_maximized: restore_maximized.into_vec(),
                     restore_last_maximized_focus,
                 },
             );
@@ -290,7 +310,14 @@ fn try_dispatch_grab_and_resize(ctx: &mut ReduceCtx<'_, '_>, action: Action) -> 
 fn try_dispatch_layout_action(ctx: &mut ReduceCtx<'_, '_>, action: Action) -> Result<(), Action> {
     match action {
         Action::LayoutCommand { command, args } => {
-            layout_apply::handle_layout_command(ctx, &command, &args);
+            layout_apply::handle_layout_command(ctx, None, &command, &args);
+        }
+        Action::LayoutCommandOnOutput {
+            output,
+            command,
+            args,
+        } => {
+            layout_apply::handle_layout_command(ctx, Some(output), &command, &args);
         }
         Action::LayoutGesture {
             phase,
@@ -448,9 +475,7 @@ fn try_dispatch_shell_action(ctx: &mut ReduceCtx<'_, '_>, action: Action) -> Res
                 .filter(|id| ctx.state.windows.get(id).is_some_and(|w| !w.stashed));
             let output = target_window
                 .and_then(|id| ctx.state.windows.get(&id))
-                .map_or(ctx.state.focused_output, |w| {
-                    ctx.state.workspace_output(w.workspace)
-                });
+                .map_or(ctx.state.focused_output, |w| w.output);
             Effect::ToggleHdrPopover {
                 target_window,
                 output,
@@ -564,38 +589,35 @@ fn record_focused_window_tracking(state: &mut CompositorState, focus_changed: bo
     let Some(fid) = state.focused else {
         return;
     };
-    let visible = state
-        .windows
-        .get(&fid)
-        .is_some_and(|w| state.is_workspace_visible(w.workspace));
-    let Some(ws) = update_focused_window_maps(state, fid, focus_changed || visible) else {
+    let visible = state.is_window_visible(fid);
+    let Some(key) = update_focused_window_maps(state, fid, focus_changed || visible) else {
         return;
     };
-    focus::record_focus_history(state, ws, fid);
+    focus::record_focus_history(state, key, fid);
 }
 
 fn update_focused_window_maps(
     state: &mut CompositorState,
     fid: crate::geometry::WindowId,
     clear_urgent: bool,
-) -> Option<u32> {
+) -> Option<crate::output::WorkspaceKey> {
     let win = state.windows.get_mut(&fid)?;
-    let ws = win.workspace;
+    let key = win.workspace_key();
     if clear_urgent {
         win.urgent = false;
     }
     if win.fullscreen {
-        state.last_fullscreen_focus.insert(ws, fid);
+        state.last_fullscreen_focus.insert(key, fid);
     }
     if is_maximized_tiled(win) {
-        state.last_maximized_focus.insert(ws, fid);
+        state.last_maximized_focus.insert(key, fid);
     }
     if win.floating {
-        state.last_floating_focus.insert(ws, fid);
+        state.last_floating_focus.insert(key, fid);
     } else {
-        state.last_tiled_focus.insert(ws, fid);
+        state.last_tiled_focus.insert(key, fid);
     }
-    Some(ws)
+    Some(key)
 }
 
 fn is_maximized_tiled(win: &crate::state::WindowState) -> bool {
@@ -609,27 +631,27 @@ fn emit_configure_effects_if_needed(ctx: &mut ReduceCtx<'_, '_>) {
     if matches!(ctx.state.active_grab, Some(ActiveGrab::Move { .. })) {
         return;
     }
-    let visible_workspaces: Vec<u32> = if ctx.state.outputs.is_empty() {
-        vec![ctx.state.active_workspace]
+    let visible_keys: Vec<crate::output::WorkspaceKey> = if ctx.state.outputs.is_empty() {
+        vec![ctx.state.focused_workspace_key()]
     } else {
-        ctx.state.active_workspaces()
+        ctx.state.active_workspace_keys()
     };
-    let floating_ws: Vec<u32> = visible_workspaces
+    let floating_keys: Vec<crate::output::WorkspaceKey> = visible_keys
         .iter()
         .copied()
-        .filter(|&ws| ctx.state.is_workspace_floating_layout(ws))
+        .filter(|&k| ctx.state.is_workspace_key_floating_layout(k))
         .collect();
     let order = ctx.state.order.clone();
     for id in order {
-        emit_configure_for_window(ctx, id, &visible_workspaces, &floating_ws);
+        emit_configure_for_window(ctx, id, &visible_keys, &floating_keys);
     }
 }
 
 fn emit_configure_for_window(
     ctx: &mut ReduceCtx<'_, '_>,
     id: crate::geometry::WindowId,
-    visible_workspaces: &[u32],
-    floating_ws: &[u32],
+    visible_keys: &[crate::output::WorkspaceKey],
+    floating_keys: &[crate::output::WorkspaceKey],
 ) {
     let should_activate = ctx.state.focused == Some(id);
     let Some(win) = ctx.state.windows.get_mut(&id) else {
@@ -638,11 +660,12 @@ fn emit_configure_for_window(
     if win.stashed {
         return;
     }
-    if !visible_workspaces.contains(&win.workspace) {
+    let key = win.workspace_key();
+    if !visible_keys.contains(&key) {
         deactivate_offscreen_window(win, &mut ctx.effects);
         return;
     }
-    let is_floating_layout = floating_ws.contains(&win.workspace);
+    let is_floating_layout = floating_keys.contains(&key);
     let next = DesiredConfigure {
         activated: should_activate,
         suspended: false,
@@ -700,7 +723,7 @@ impl CompositorState {
     /// and suspension. The next layout pass must compare against this reply, not an older one.
     pub fn prepare_placement_configure(&mut self, id: WindowId) -> Option<&WindowState> {
         let win = self.window(id)?;
-        let floating_layout = self.is_workspace_floating_layout(win.workspace);
+        let floating_layout = self.is_workspace_key_floating_layout(win.workspace_key());
         let size = self.placement_frame_size(win, floating_layout);
         let mut next = DesiredConfigure::placement(win, floating_layout, size);
         next.decoration = self.placement_decoration(win, &next);
@@ -735,11 +758,11 @@ impl CompositorState {
     fn placement_frame_size(&self, win: &WindowState, floating_layout: bool) -> Size {
         if win.fullscreen {
             return self
-                .output(self.workspace_output(win.workspace))
+                .output(win.output)
                 .map_or(self.output_size(), crate::OutputCoreState::logical_size);
         }
         if win.maximized {
-            return frame_size(self.usable_rect_for_workspace(win.workspace));
+            return frame_size(self.usable_rect_for_key(win.workspace_key()));
         }
         // The visual pose can be a thumbnail, a drag preview or a previous maximized frame.
         let saved = if win.floating || floating_layout {

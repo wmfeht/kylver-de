@@ -99,21 +99,11 @@ fn compositor_snapshot() -> CompositorSnapshot {
     CompositorSnapshot {
         wayland_display: "wayland-9".to_owned(),
         xwayland_display: None,
-        active_workspace: 3,
-        active_layout: "dwindle".to_owned(),
         available_layouts: vec!["master".to_owned(), "dwindle".to_owned()],
         focused_window_id: Some(77),
         shell_connected: true,
         theme_name: "tokyo-night".to_owned(),
         roundness_percent: 125,
-        workspaces: vec![WorkspaceSnapshot {
-            id: 3,
-            name: "dev".to_owned(),
-            layout_id: "dwindle".to_owned(),
-            window_count: 1,
-            active: true,
-            urgent: false,
-        }],
         windows: vec![WindowSummary {
             id: 77,
             app_id: "alacritty".to_owned(),
@@ -133,6 +123,16 @@ fn compositor_snapshot() -> CompositorSnapshot {
             height: 1080,
             refresh_mhz: 60_000,
             scale_120: 120,
+            active_workspace: 3,
+            active_layout: "dwindle".to_owned(),
+            workspaces: vec![WorkspaceSnapshot {
+                id: 3,
+                name: "dev".to_owned(),
+                layout_id: "dwindle".to_owned(),
+                window_count: 1,
+                active: true,
+                urgent: false,
+            }],
             focused: true,
             ..OutputSummary::default()
         }],
@@ -308,12 +308,14 @@ fn mock_socket_error_response_exits_nonzero_with_stderr() {
         (
             ControlRequest::LayoutSet {
                 id: "bogus".to_owned(),
+                output: None,
             },
             err_reply.clone(),
         ),
         (
             ControlRequest::LayoutSet {
                 id: "bogus".to_owned(),
+                output: None,
             },
             err_reply.clone(),
         ),
@@ -411,6 +413,7 @@ fn mock_socket_overview_and_layout_cmd_round_trip() {
         ControlRequest::LayoutCommand {
             command: "set_column_width".to_owned(),
             args: BTreeMap::from([("spec".to_owned(), json!("+10%"))]),
+            output: None,
         },
         ControlResponse::ok_data(
             "Dispatched layout command set_column_width",

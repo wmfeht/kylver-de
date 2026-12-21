@@ -4,18 +4,25 @@ use super::*;
 
 #[test]
 fn layout_get_and_set() {
-    assert_request(&["layout", "get"], ControlRequest::LayoutGet);
+    assert_request(
+        &["layout", "get"],
+        ControlRequest::LayoutGet { output: None },
+    );
     assert_request(
         &["layout", "set", "dwindle"],
         ControlRequest::LayoutSet {
             id: "dwindle".to_owned(),
+            output: None,
         },
     );
 }
 
 #[test]
 fn layout_cycle_and_list() {
-    assert_request(&["layout", "cycle"], ControlRequest::LayoutCycle);
+    assert_request(
+        &["layout", "cycle"],
+        ControlRequest::LayoutCycle { output: None },
+    );
     assert_request(&["layout", "list"], ControlRequest::LayoutList);
 }
 
@@ -26,6 +33,7 @@ fn layout_command_without_arguments() {
         ControlRequest::LayoutCommand {
             command: "maximize_column".to_owned(),
             args: BTreeMap::new(),
+            output: None,
         },
     );
 }
@@ -60,6 +68,7 @@ fn layout_command_preserves_relative_specs_and_types() {
                 ("offset".to_owned(), serde_json::json!("+100")),
                 ("target".to_owned(), serde_json::json!("up")),
             ]),
+            output: None,
         },
     );
 }

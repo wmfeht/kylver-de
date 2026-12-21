@@ -149,7 +149,16 @@ fn check_secondary_output(state: &mut KylverState, [win_ws1, win_ws2, win_ws3]: 
         ..OutputSummary::default()
     });
     state.dispatch(Action::FocusOutput { id: out2 });
+    state.dispatch(Action::SwitchWorkspace(3));
+    state.dispatch(Action::MoveWindowToOutput {
+        window: win_ws3,
+        output: out2,
+    });
     state.dispatch(Action::SwitchWorkspace(2));
+    state.dispatch(Action::MoveWindowToOutput {
+        window: win_ws2,
+        output: out2,
+    });
     assert!(
         !state.should_hide_x11_window(win_ws1),
         "primary output workspace 1 window must remain unhidden"

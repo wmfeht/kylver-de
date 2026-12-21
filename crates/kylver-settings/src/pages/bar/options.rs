@@ -314,6 +314,9 @@ pub(super) fn behavior_section(
     if matches("workspaces workspace count slots number bar strip overview") {
         rows.push(Some(workspace_count(state)));
     }
+    if matches("workspaces workspace switching linked independent monitor per-monitor sync") {
+        rows.push(Some(workspace_switching(state)));
+    }
     behavior_toggles(state, matches, &mut rows);
     group_card(look, rows)
 }
@@ -415,6 +418,30 @@ fn workspace_count(state: &SettingsState) -> El {
             .overridden(count != DEFAULT_WORKSPACE_COUNT),
             ctrl,
         )
+}
+
+fn workspace_switching(state: &SettingsState) -> El {
+    let look = &state.look;
+    let linked =
+        state.shell_config.workspace_switching == kylver_services::WorkspaceSwitchingMode::Linked;
+    switch_row(
+        look,
+        RowSpec::new(
+            "bar-workspace-switching",
+            "Link workspaces across monitors",
+            "When enabled, switching workspaces moves all independent monitors to the same index together.",
+        )
+        .overridden(linked),
+        linked,
+        |s, on, _| {
+            let mode = if on {
+                kylver_services::WorkspaceSwitchingMode::Linked
+            } else {
+                kylver_services::WorkspaceSwitchingMode::Independent
+            };
+            s.set_workspace_switching(mode);
+        },
+    )
 }
 
 fn target_monitor(state: &SettingsState, menu_layer: &mut Vec<El>) -> El {

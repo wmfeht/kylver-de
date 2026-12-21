@@ -315,22 +315,28 @@ fn check_workspace_and_layout(control_sock: &Path, bar_id: &str) {
 
     let status = fetch_status(control_sock);
     assert!(status.shell_connected, "Status must report shell_connected");
-    assert_eq!(status.active_workspace, 1);
+    assert_eq!(status.outputs[0].active_workspace, 1);
     assert!(status.panels.iter().any(|p| p.panel_id == bar_id));
     assert!(status.panels.iter().any(|p| p.panel_id == "launcher"));
 
     // SwitchWorkspace(3)
-    let _ = ipc_ok(control_sock, &ControlRequest::SwitchWorkspace { id: 3 });
+    let _ = ipc_ok(
+        control_sock,
+        &ControlRequest::SwitchWorkspace {
+            id: 3,
+            output: None,
+        },
+    );
     let status_ws3 = fetch_status(control_sock);
-    assert_eq!(status_ws3.active_workspace, 3);
+    assert_eq!(status_ws3.outputs[0].active_workspace, 3);
 
     // LayoutCycle
-    let layout_before = status_ws3.active_layout.clone();
-    let _ = ipc_ok(control_sock, &ControlRequest::LayoutCycle);
+    let layout_before = status_ws3.outputs[0].active_layout.clone();
+    let _ = ipc_ok(control_sock, &ControlRequest::LayoutCycle { output: None });
     let status_cycled = fetch_status(control_sock);
     if status_cycled.available_layouts.len() > 1 {
         assert_ne!(
-            status_cycled.active_layout, layout_before,
+            status_cycled.outputs[0].active_layout, layout_before,
             "LayoutCycle must advance active layout"
         );
     }

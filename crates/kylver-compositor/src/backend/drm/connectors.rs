@@ -45,6 +45,7 @@ pub(super) struct DiscoveredConnector {
     pub(super) description: String,
     pub(super) vrr_capable: bool,
     pub(super) edid_hdr_caps: EdidHdrCapabilities,
+    pub(super) monitor_identity: kylver_tokens::MonitorIdentity,
 }
 
 impl DiscoveredConnector {
@@ -219,20 +220,32 @@ pub(super) fn read_connector_edid(
     drm: &impl ControlDevice,
     connector: connector::Handle,
 ) -> Option<ParsedEdid> {
-    let blob_id = find_connector_edid_blob_id(drm, connector)?;
+    let blob_id = find_connector_blob_id(drm, connector, b"EDID")?;
     decode_connector_edid_blob(drm, connector, blob_id)
 }
 
-fn find_connector_edid_blob_id(
+pub(super) fn read_connector_mst_path(
     drm: &impl ControlDevice,
     connector: connector::Handle,
+) -> Option<String> {
+    let blob_id = find_connector_blob_id(drm, connector, b"PATH")?;
+    let bytes = drm.get_property_blob(blob_id).ok()?;
+    let trimmed = bytes.strip_suffix(&[0]).unwrap_or(&bytes);
+    let path = std::str::from_utf8(trimmed).ok()?.trim();
+    (!path.is_empty()).then(|| path.to_owned())
+}
+
+fn find_connector_blob_id(
+    drm: &impl ControlDevice,
+    connector: connector::Handle,
+    prop_name: &[u8],
 ) -> Option<u64> {
     let props = drm.get_properties(connector).ok()?;
     for (&prop_handle, &raw_value) in props.iter() {
         let Ok(info) = drm.get_property(prop_handle) else {
             continue;
         };
-        if info.name().to_bytes() != b"EDID" {
+        if info.name().to_bytes() != prop_name {
             continue;
         }
         if !matches!(info.value_type(), property::ValueType::Blob) {
@@ -458,12 +471,14 @@ fn assemble_discovered_connector(
 ) -> DiscoveredConnector {
     let conn_handle = conn.handle();
     let edid = read_connector_edid(drm, conn_handle);
+    let mst_path = read_connector_mst_path(drm, conn_handle);
     let (physical_width_mm, physical_height_mm) =
         resolve_connector_physical_mm(conn, edid.as_ref());
     let edid_hdr_caps = edid
         .as_ref()
         .map(|parsed| parsed.hdr_caps.clone())
         .unwrap_or_default();
+    let monitor_identity = build_monitor_identity(&spec.name, edid.as_ref(), mst_path);
     let (make, model, serial, description) = resolve_connector_edid_strings(edid, &spec.name);
     let vrr_capable = connector_is_vrr_capable(drm, conn_handle);
 
@@ -481,6 +496,32 @@ fn assemble_discovered_connector(
         description,
         vrr_capable,
         edid_hdr_caps,
+        monitor_identity,
+    }
+}
+
+fn build_monitor_identity(
+    connector_name: &str,
+    edid: Option<&ParsedEdid>,
+    mst_path: Option<String>,
+) -> kylver_tokens::MonitorIdentity {
+    match edid {
+        Some(parsed) => kylver_tokens::MonitorIdentity {
+            pnp_id: parsed.make.clone(),
+            product_code: parsed.product_code,
+            serial: parsed.serial.clone(),
+            manufacture_week: parsed.manufacture_week,
+            manufacture_year: parsed.manufacture_year,
+            edid_hash: parsed.edid_hash,
+            mst_path,
+            connector_name: connector_name.to_owned(),
+            edid_valid: true,
+        },
+        None => kylver_tokens::MonitorIdentity {
+            mst_path,
+            connector_name: connector_name.to_owned(),
+            ..kylver_tokens::MonitorIdentity::default()
+        },
     }
 }
 

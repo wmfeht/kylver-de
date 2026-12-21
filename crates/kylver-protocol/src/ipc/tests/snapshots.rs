@@ -6,22 +6,13 @@ fn active_snapshot() -> CompositorSnapshot {
     CompositorSnapshot {
         wayland_display: "wayland-1".to_owned(),
         xwayland_display: Some(":0".to_owned()),
-        active_workspace: 2,
-        active_layout: "master".to_owned(),
         available_layouts: vec!["master".to_owned(), "dwindle".to_owned()],
         focused_window_id: Some(1001),
         shell_connected: true,
         theme_name: "kylver-dark".to_owned(),
         roundness_percent: 120,
         workspace_count: 5,
-        workspaces: vec![WorkspaceSnapshot {
-            id: 2,
-            name: "2".to_owned(),
-            layout_id: "master".to_owned(),
-            window_count: 1,
-            active: true,
-            urgent: false,
-        }],
+        workspace_switching: WorkspaceSwitchingMode::Independent,
         windows: vec![stashed_terminal()],
         outputs: vec![focused_output()],
         panels: vec![PanelSummary {
@@ -219,8 +210,11 @@ fn legacy_snapshot() -> CompositorSnapshot {
 fn legacy_snapshot_preserves_display_and_defaults_workspace_count() {
     let legacy = legacy_snapshot();
     assert_eq!(legacy.wayland_display, "wayland-1");
-    assert_eq!(legacy.active_workspace, 1);
     assert_eq!(legacy.workspace_count, 5);
+    assert_eq!(
+        legacy.workspace_switching,
+        WorkspaceSwitchingMode::Independent
+    );
 }
 
 #[test]

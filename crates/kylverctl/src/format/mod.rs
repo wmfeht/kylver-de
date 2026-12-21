@@ -54,7 +54,7 @@ fn format_human(request: &ControlRequest, message: Option<&str>, data: Option<&V
         ControlRequest::Status => status::format_status(message, data),
         ControlRequest::WindowList => status::format_window_list(message, data),
         ControlRequest::LayoutList => layout_decoration::format_layout_list(message, data),
-        ControlRequest::LayoutGet => layout_decoration::format_layout_get(message, data),
+        ControlRequest::LayoutGet { .. } => layout_decoration::format_layout_get(message, data),
         ControlRequest::ShellList => status::format_shell_list(message, data),
         ControlRequest::Theme {
             command: ThemeCommand::Get,

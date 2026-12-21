@@ -31,21 +31,11 @@ fn single_window() -> CompositorSnapshot {
     CompositorSnapshot {
         wayland_display: "wayland-1".to_owned(),
         xwayland_display: None,
-        active_workspace: 2,
-        active_layout: "master".to_owned(),
         available_layouts: vec!["master".to_owned(), "dwindle".to_owned()],
         focused_window_id: Some(55),
         shell_connected: true,
         theme_name: "kylver-dark".to_owned(),
         roundness_percent: 100,
-        workspaces: vec![WorkspaceSnapshot {
-            id: 2,
-            name: "2".to_owned(),
-            layout_id: "master".to_owned(),
-            window_count: 1,
-            active: true,
-            urgent: false,
-        }],
         windows: vec![WindowSummary {
             id: 55,
             app_id: "foot".to_owned(),
@@ -59,7 +49,21 @@ fn single_window() -> CompositorSnapshot {
             geometry: [0, 0, 800, 600],
             ..WindowSummary::default()
         }],
-        outputs: Vec::new(),
+        outputs: vec![kylver_protocol::ipc::OutputSummary {
+            name: "DP-1".to_owned(),
+            focused: true,
+            active_workspace: 2,
+            active_layout: "master".to_owned(),
+            workspaces: vec![WorkspaceSnapshot {
+                id: 2,
+                name: "2".to_owned(),
+                layout_id: "master".to_owned(),
+                window_count: 1,
+                active: true,
+                urgent: false,
+            }],
+            ..kylver_protocol::ipc::OutputSummary::default()
+        }],
         panels: Vec::new(),
         capture: CaptureStatusSnapshot::default(),
         overview: None,
@@ -101,7 +105,7 @@ fn service_hub_selective_slice_wakeups_and_compositor_updates() {
     check_window_wakeups(1, 1);
 
     // Layout-only change with identical open windows wakes Compositor, NOT Launcher.
-    proto.active_layout = "dwindle".to_owned();
+    proto.outputs[0].active_layout = "dwindle".to_owned();
     hub.update_compositor_snapshot(proto);
     check_window_wakeups(2, 1);
     assert_eq!(comp_and_launcher_hits.load(Ordering::Acquire), 2);
@@ -146,9 +150,14 @@ fn stashed_windows_are_excluded_from_launcher_and_fullscreen_quiet_mode() {
     let hub = ServiceHub::offline();
     hub.update_compositor_snapshot(CompositorSnapshot {
         wayland_display: "wayland-stash-filter-test".to_owned(),
-        active_workspace: 1,
-        active_layout: "master".to_owned(),
         focused_window_id: Some(55),
+        outputs: vec![kylver_protocol::ipc::OutputSummary {
+            name: "DP-1".to_owned(),
+            focused: true,
+            active_workspace: 1,
+            active_layout: "master".to_owned(),
+            ..kylver_protocol::ipc::OutputSummary::default()
+        }],
         windows: vec![
             WindowSummary {
                 id: 55,
@@ -343,7 +352,11 @@ fn unrelated_slice_updates_share_arc_heavy_slices_and_snapshot_arc() {
     ));
 
     hub.update_compositor_snapshot(CompositorSnapshot {
-        active_workspace: 2,
+        outputs: vec![kylver_protocol::ipc::OutputSummary {
+            name: "DP-1".to_owned(),
+            active_workspace: 2,
+            ..kylver_protocol::ipc::OutputSummary::default()
+        }],
         ..CompositorSnapshot::default()
     });
     let after_comp = hub.snapshot_arc();

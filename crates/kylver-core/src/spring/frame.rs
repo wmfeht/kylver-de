@@ -4,13 +4,15 @@ use super::{
     AnimatedWindow, CompositorState, Motion, SpringReconciler, StepStatus, WindowId, WindowPose,
     should_snap_window,
 };
-use crate::WindowState;
+use crate::{OutputId, WindowState};
 
 /// Inputs shared by the camera and windows during a single reconciliation.
 struct Frame<'a> {
     state: &'a CompositorState,
     motion: Motion,
+    focused_output: OutputId,
     active_ws: u32,
+    output_changed: bool,
     ws_changed: bool,
     was_overview: bool,
     animations_enabled: bool,
@@ -42,24 +44,37 @@ impl SpringReconciler {
             cfg: self.config,
             dt: dt_secs.clamp(0.0, 0.05),
         };
+        let focused_output = state.focused_output();
         let active_ws = state.active_workspace();
         let now_overview = state.is_overview_active();
         // A slide ending this frame still invalidates the previous geometry.
         let slide_was_active = self.workspace_slide.is_some();
         let stride = self.prepare_output(state, animations_enabled);
-        let ws_changed = self
-            .last_active_workspace
-            .is_some_and(|old_ws| old_ws != active_ws);
+        let output_changed = self
+            .last_focused_output
+            .is_some_and(|old_out| old_out != focused_output);
+        if output_changed {
+            self.workspace_slide = None;
+        }
+        let ws_changed = !output_changed
+            && self
+                .last_active_workspace
+                .is_some_and(|old_ws| old_ws != active_ws);
         let frame = Frame {
             state,
             motion,
+            focused_output,
             active_ws,
+            output_changed,
             ws_changed,
             was_overview: self.last_overview_active,
             animations_enabled,
         };
         let mut progress = Progress {
-            changed: ws_changed || now_overview != self.last_overview_active || slide_was_active,
+            changed: output_changed
+                || ws_changed
+                || now_overview != self.last_overview_active
+                || slide_was_active,
             ..Progress::default()
         };
         if now_overview {
@@ -67,13 +82,20 @@ impl SpringReconciler {
         } else {
             self.desktop_frame(&frame, stride, &mut progress);
         }
-        self.finish_frame(active_ws, now_overview, progress)
+        self.finish_frame(focused_output, active_ws, now_overview, progress)
     }
 
-    fn finish_frame(&mut self, active_ws: u32, now_overview: bool, progress: Progress) -> bool {
+    fn finish_frame(
+        &mut self,
+        focused_output: OutputId,
+        active_ws: u32,
+        now_overview: bool,
+        progress: Progress,
+    ) -> bool {
         if progress.changed {
             self.geometry_revision = self.geometry_revision.wrapping_add(1);
         }
+        self.last_focused_output = Some(focused_output);
         self.last_active_workspace = Some(active_ws);
         self.last_overview_active = now_overview;
         self.animating = progress.active;
@@ -154,11 +176,11 @@ impl SpringReconciler {
         // Keep only `origin_workspace` non-stashed windows so they zoom smoothly from
         // their live desktop pose; shift them into content space at `(target_sx, target_sy)`
         // (folding in any mid-slide `prev_slide_y`) so frame-0 screen position is exact.
+        let focused_output = state.focused_output();
         self.windows.retain(|&id, anim| {
-            state
-                .window(id)
-                .is_some_and(|w| !w.stashed && w.workspace == origin_ws)
-                && anim.workspace == origin_ws
+            state.window(id).is_some_and(|w| {
+                !w.stashed && w.output == focused_output && w.workspace == origin_ws
+            }) && anim.workspace == origin_ws
         });
         let shift_y = target_sy + prev_slide_y;
         if target_sx != 0.0 || shift_y != 0.0 {
@@ -230,7 +252,7 @@ impl SpringReconciler {
         if frame.was_overview {
             self.exit_overview();
         }
-        if frame.animations_enabled {
+        if frame.animations_enabled && !frame.output_changed {
             progress.active = self.advance_slide(frame.active_ws, stride, frame.motion);
         }
         progress.changed |= progress.active || self.workspace_slide.is_some();
@@ -264,6 +286,7 @@ impl SpringReconciler {
 
     fn prune_desktop(&mut self, frame: &Frame<'_>) -> bool {
         let state = frame.state;
+        let focused_output = frame.focused_output;
         let active_ws = frame.active_ws;
         // Prune closed windows, stashed windows, and windows belonging to slots no longer on the
         // strip.
@@ -272,6 +295,7 @@ impl SpringReconciler {
             self.windows.retain(|&id, anim| {
                 state.window(id).is_some_and(|w| {
                     !w.stashed
+                        && w.output == focused_output
                         && (w.workspace == active_ws
                             || (w.workspace == anim.workspace
                                 && slide.slots.iter().any(|s| s.workspace == w.workspace)))
@@ -279,9 +303,9 @@ impl SpringReconciler {
             });
         } else {
             self.windows.retain(|&id, _| {
-                state
-                    .window(id)
-                    .is_some_and(|w| !w.stashed && w.workspace == active_ws)
+                state.window(id).is_some_and(|w| {
+                    !w.stashed && w.output == focused_output && w.workspace == active_ws
+                })
             });
         }
         self.windows.len() != prev_window_count
@@ -326,7 +350,7 @@ impl Frame<'_> {
     }
 
     fn snap_incoming(&self) -> bool {
-        self.ws_changed || !self.animations_enabled
+        self.output_changed || self.ws_changed || !self.animations_enabled
     }
 
     fn spawn_overview(&self, win: &WindowState) -> AnimatedWindow {

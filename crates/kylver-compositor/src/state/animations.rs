@@ -141,7 +141,7 @@ impl KylverState {
             xwayland: matches!(self.windows.get(&entry.id), Some(ManagedWindow::X11(_))),
             is_light: pass.snap.tokens.is_light,
             decoration_style: entry.pose.decorations,
-            layout_id: self.core.workspace_layout_id(entry.workspace),
+            layout_id: self.core.workspace_layout_id_for_key(win.workspace_key()),
             workspace: entry.workspace,
             window_count: pass.window_count,
             app_id: &win.app_id,
@@ -224,7 +224,7 @@ impl KylverState {
 
     fn modal_hit_candidate(&self, modal_id: WindowId, pt: &HitPoint) -> Option<ModalHit> {
         let win = self.core.window(modal_id)?;
-        if !self.core.is_workspace_visible(win.workspace) {
+        if !self.core.is_workspace_key_visible(win.workspace_key()) {
             return None;
         }
         let pose = self.visual_pose(modal_id)?;

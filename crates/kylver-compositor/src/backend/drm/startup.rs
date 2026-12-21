@@ -512,11 +512,19 @@ fn init_allocated_startup_output(
     let output_id = if !ctx.first_configured {
         ctx.state.configure_primary_output(summary);
         ctx.first_configured = true;
-        ctx.state
+        let id = ctx
+            .state
             .primary_output()
-            .map_or(OutputId::DEFAULT, |primary| primary.id)
+            .map_or(OutputId::DEFAULT, |primary| primary.id);
+        ctx.state
+            .dispatch(kylver_core::Action::SetOutputMonitorIdentity {
+                output: id,
+                identity: Box::new(plan.disc.monitor_identity.clone()),
+            });
+        id
     } else {
-        ctx.state.add_output(summary)
+        ctx.state
+            .add_output_with_identity(summary, plan.disc.monitor_identity.clone())
     };
 
     let build_spec = OutputSlotBuildSpec {
@@ -597,7 +605,9 @@ fn init_overflow_startup_output(
             vulkan_modifiers: ctx.hw.panel_host.context().drm_format_modifiers(),
         },
     );
-    let output_id = ctx.state.add_output(summary);
+    let output_id = ctx
+        .state
+        .add_output_with_identity(summary, plan.disc.monitor_identity.clone());
     ctx.state.set_output_gamma_size(output_id, 0);
     ctx.state.set_output_hdr_active(output_id, false);
     ctx.out
@@ -639,6 +649,8 @@ fn init_startup_outputs(
     for (&output_id, slot) in &mut ctx.out.outputs {
         slot.mirror_of = ctx.state.outputs.get(output_id).and_then(|m| m.mirror_of);
     }
+
+    ctx.state.reload_workspace_layouts();
 
     let primary_rect = ctx
         .state
@@ -955,6 +967,7 @@ fn build_and_prime_drm_runtime(
         last_inactive_frame_cb: Instant::now(),
         vt_switch_hdr_recovery_deadline: None,
         last_empty_output_reprobe: None,
+        clamshell_disabled_outputs: HashSet::new(),
         validator_snapshot: None,
     };
     let validator_snapshot =

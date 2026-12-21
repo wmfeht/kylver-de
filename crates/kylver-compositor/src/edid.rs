@@ -186,6 +186,14 @@ impl EdidHdrCapabilities {
 pub struct ParsedEdid {
     /// Three-character PNP/ISA manufacturer ID decoded from bytes `8..10` (e.g. `"DEL"`, `"SAM"`).
     pub make: String,
+    /// EDID product code (`bytes[10..12]` little-endian).
+    pub product_code: Option<u16>,
+    /// EDID manufacture week (`bytes[16]`, excluding `0`/`0xFF` sentinel values).
+    pub manufacture_week: Option<u8>,
+    /// EDID manufacture year (`1990 + bytes[17]`, excluding model-year sentinel when `week == 0xFF`).
+    pub manufacture_year: Option<u16>,
+    /// Deterministic 64-bit FNV-1a hash of the raw EDID bytes.
+    pub edid_hash: Option<u64>,
     /// Monitor product name from descriptor `0xFC` (or fallback ASCII descriptor `0xFE`).
     pub model: String,
     /// Monitor serial string from descriptor `0xFF` (or non-zero numeric serial bytes `12..16`).
@@ -251,15 +259,34 @@ pub fn parse_edid(bytes: &[u8]) -> Result<ParsedEdid, EdidError> {
         (true, true) => String::new(),
     };
     let hdr_caps = parse_hdr_capabilities(bytes, block);
+    let product_code = Some(u16::from_le_bytes([block[10], block[11]])).filter(|&p| p != 0);
+    let raw_week = block[16];
+    let manufacture_week = (raw_week != 0 && raw_week != 0xFF).then_some(raw_week);
+    let manufacture_year = (raw_week != 0xFF && block[17] > 0)
+        .then_some(1990_u16.saturating_add(u16::from(block[17])));
+    let edid_hash = Some(fnv1a_64(bytes));
 
     Ok(ParsedEdid {
         make,
+        product_code,
+        manufacture_week,
+        manufacture_year,
+        edid_hash,
         model,
         serial,
         description,
         physical_mm: dtd_mm.unwrap_or(fallback_mm),
         hdr_caps,
     })
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3_u64);
+    }
+    hash
 }
 
 fn block_checksum_sum(block: &[u8]) -> u8 {

@@ -150,7 +150,7 @@ impl KylverState {
                 && self
                     .core
                     .window(id)
-                    .is_some_and(|w| self.core.is_workspace_visible(w.workspace));
+                    .is_some_and(|w| self.core.is_workspace_key_visible(w.workspace_key()));
             if !is_focused_visible {
                 self.dispatch(Action::SetUrgent { id, urgent: true });
             }

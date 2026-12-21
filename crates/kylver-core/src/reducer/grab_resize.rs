@@ -3,7 +3,10 @@
 //! Built-in floating and tiled interactive resize grab transitions.
 
 use crate::geometry::{DecorationStyle, Rect, WindowId, WindowSizeHints};
-use crate::state::{ActiveGrab, CompositorState, MasterRatioClamp, ResizeEdges, StackDividerGrab};
+use crate::output::WorkspaceKey;
+use crate::state::{
+    ActiveGrab, CompositorState, MasterRatioClamp, ResizeEdges, StackDividerGrab, WindowState,
+};
 
 use super::ctx::ReduceCtx;
 use super::resize::{self, StackDividerClamp};
@@ -11,17 +14,17 @@ use super::resize::{self, StackDividerClamp};
 pub(super) fn start_plugin_resize_grab(
     ctx: &mut ReduceCtx<'_, '_>,
     window_id: WindowId,
-    ws_rect: (u32, Rect),
+    ws_rect: (WorkspaceKey, Rect),
     input: ((f32, f32), ResizeEdges),
 ) {
-    let (ws, start_rect) = ws_rect;
+    let (key, start_rect) = ws_rect;
     let (pointer, edges) = input;
     ctx.state.active_grab = Some(ActiveGrab::Resize {
         window: window_id,
         start_pointer: pointer,
         current_pointer: pointer,
         start_rect,
-        start_master_ratio: ctx.state.workspace_master_ratio(ws),
+        start_master_ratio: ctx.state.workspace_master_ratio_for_key(key),
         horizontal_ratio_sign: 0,
         stack_divider: None,
         edges,
@@ -39,10 +42,10 @@ fn has_resizable_axis(edges: ResizeEdges, hints: WindowSizeHints) -> bool {
 pub(super) fn start_floating_resize_grab(
     ctx: &mut ReduceCtx<'_, '_>,
     window_id: WindowId,
-    geom: (u32, Rect, bool),
+    geom: (WorkspaceKey, Rect, bool),
     input: ((f32, f32), ResizeEdges),
 ) {
-    let (ws, start_rect, floating_layout) = geom;
+    let (key, start_rect, floating_layout) = geom;
     let (pointer, edges) = input;
     let hints = ctx
         .state
@@ -61,12 +64,13 @@ pub(super) fn start_floating_resize_grab(
         }
         win_mut.floating_rect = Some(start_rect);
     }
+    ctx.state.return_home_bookmarks.remove(&window_id);
     ctx.state.active_grab = Some(ActiveGrab::Resize {
         window: window_id,
         start_pointer: pointer,
         current_pointer: pointer,
         start_rect,
-        start_master_ratio: ctx.state.workspace_master_ratio(ws),
+        start_master_ratio: ctx.state.workspace_master_ratio_for_key(key),
         horizontal_ratio_sign: 0,
         stack_divider: None,
         edges,
@@ -77,22 +81,22 @@ pub(super) fn start_floating_resize_grab(
 pub(super) fn start_tiled_resize_grab(
     state: &mut CompositorState,
     window_id: WindowId,
-    ws_rect: (u32, Rect),
+    ws_rect: (WorkspaceKey, Rect),
     input: ((f32, f32), ResizeEdges),
 ) {
-    let (ws, start_rect) = ws_rect;
+    let (key, start_rect) = ws_rect;
     let (pointer, edges) = input;
     let is_master = state
         .order
         .iter()
         .filter_map(|id| state.windows.get(id))
-        .find(|w| !w.stashed && w.workspace == ws && !w.floating)
+        .find(|w| !w.stashed && w.workspace_key() == key && !w.floating)
         .is_some_and(|w| w.id == window_id);
     let horizontal_ratio_sign = resize::tiled_horizontal_ratio_sign(is_master, edges);
     let stack_divider = resolve_initial_stack_divider(state, window_id, start_rect, edges);
-    let cur_ratio = state.workspace_master_ratio(ws);
+    let cur_ratio = state.workspace_master_ratio_for_key(key);
     let start_master_ratio = state.clamp_master_ratio_for_size_hints(MasterRatioClamp {
-        workspace: ws,
+        key,
         current: cur_ratio,
         target: cur_ratio,
     });
@@ -148,19 +152,18 @@ pub(super) fn update_builtin_resize_grab(ctx: &mut ReduceCtx<'_, '_>, pointer: (
         *current_pointer = pointer;
     }
     let delta = (pointer.0 - start_pointer.0, pointer.1 - start_pointer.1);
-    let ws = ctx
-        .state
-        .windows
-        .get(&window_id)
-        .map_or(ctx.state.active_workspace, |w| w.workspace);
+    let key = ctx.state.windows.get(&window_id).map_or_else(
+        || ctx.state.focused_workspace_key(),
+        WindowState::workspace_key,
+    );
     if floating_mode {
-        apply_floating_resize_drag(ctx, window_id, (ws, start_rect), (delta, edges));
+        apply_floating_resize_drag(ctx, window_id, (key, start_rect), (delta, edges));
         return;
     }
     apply_tiled_resize_drag(
         ctx.state,
         window_id,
-        (ws, start_master_ratio, horizontal_ratio_sign),
+        (key, start_master_ratio, horizontal_ratio_sign),
         (stack_divider, edges, delta),
     );
     ctx.layout_dirty = true;
@@ -169,10 +172,10 @@ pub(super) fn update_builtin_resize_grab(ctx: &mut ReduceCtx<'_, '_>, pointer: (
 fn apply_floating_resize_drag(
     ctx: &mut ReduceCtx<'_, '_>,
     window_id: WindowId,
-    ws_rect: (u32, Rect),
+    ws_rect: (WorkspaceKey, Rect),
     drag: ((f32, f32), ResizeEdges),
 ) {
-    let (ws, start_rect) = ws_rect;
+    let (key, start_rect) = ws_rect;
     let ((dx, dy), edges) = drag;
     let hints = ctx
         .state
@@ -194,7 +197,8 @@ fn apply_floating_resize_drag(
         |h| hints.clamp_floating_height(h),
     );
     let new_rect = Rect::new(new_x, new_y, new_w, new_h);
-    let keep_tiled_membership = ctx.state.is_workspace_floating_layout(ws);
+    ctx.state.return_home_bookmarks.remove(&window_id);
+    let keep_tiled_membership = ctx.state.is_workspace_key_floating_layout(key);
     if let Some(win) = ctx.state.windows.get_mut(&window_id) {
         if !keep_tiled_membership {
             win.floating = true;
@@ -229,23 +233,23 @@ fn compute_floating_axis_resize(
 fn apply_tiled_resize_drag(
     state: &mut CompositorState,
     window_id: WindowId,
-    horiz: (u32, f32, i8),
+    horiz: (WorkspaceKey, f32, i8),
     vert: (Option<StackDividerGrab>, ResizeEdges, (f32, f32)),
 ) {
-    let (ws, start_master_ratio, horizontal_ratio_sign) = horiz;
+    let (key, start_master_ratio, horizontal_ratio_sign) = horiz;
     let (stack_divider, edges, (dx, dy)) = vert;
-    let (out_size, out_top_inset) = state.workspace_output_metrics(ws);
+    let (out_size, out_top_inset) = state.output_metrics(key.output);
 
     if horizontal_ratio_sign != 0 {
         let usable_w = (out_size.width - state.outer_gap * 2).max(1);
         let avail_w = (usable_w - state.inner_gap).max(2) as f32;
         let signed_dx = dx * f32::from(horizontal_ratio_sign);
         let next = state.clamp_master_ratio_for_size_hints(MasterRatioClamp {
-            workspace: ws,
+            key,
             current: start_master_ratio,
             target: start_master_ratio + signed_dx / avail_w,
         });
-        state.set_workspace_master_ratio(ws, next);
+        state.set_workspace_master_ratio_for_key(key, next);
     }
 
     if let Some(div) = stack_divider {
@@ -313,11 +317,11 @@ pub(super) fn revert_builtin_resize_grab(state: &mut CompositorState, grab: Acti
             .and_modify(|win| win.floating_rect = Some(start_rect));
         return;
     }
-    let ws = state
+    let key = state
         .windows
         .get(&window_id)
-        .map_or(state.active_workspace, |w| w.workspace);
-    state.set_workspace_master_ratio(ws, start_master_ratio);
+        .map_or_else(|| state.focused_workspace_key(), WindowState::workspace_key);
+    state.set_workspace_master_ratio_for_key(key, start_master_ratio);
     if let Some(div) = stack_divider {
         set_stack_pair_weights(
             state,

@@ -11,6 +11,7 @@ use std::os::unix::net::{SocketAddr, UnixDatagram, UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+pub use kylver_tokens::WorkspaceSwitchingMode;
 use kylver_tokens::{
     AccelProfile, ClickMethod, DEFAULT_CURSOR_SIZE, DEFAULT_REPEAT_DELAY_MS, DEFAULT_REPEAT_RATE,
     ScrollMethod, TapButtonMap, ThemeTone,
@@ -1373,22 +1374,36 @@ pub enum ControlRequest {
     Ping,
     /// Query a structured [`CompositorSnapshot`].
     Status,
-    /// Switch focus to a 1-based workspace identifier.
+    /// Switch focus to a 1-based workspace identifier (on `output` when provided).
     SwitchWorkspace {
         /// 1-based workspace ID.
         id: u32,
+        /// Optional target output connector name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output: Option<String>,
     },
     /// List all registered layout plugin IDs.
     LayoutList,
-    /// Query the active workspace's layout plugin ID.
-    LayoutGet,
-    /// Set a named layout plugin on the active workspace.
+    /// Query the active workspace's layout plugin ID (on `output` when provided).
+    LayoutGet {
+        /// Optional target output connector name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output: Option<String>,
+    },
+    /// Set a named layout plugin on the active workspace (on `output` when provided).
     LayoutSet {
         /// Layout plugin ID (e.g. `"master"`, `"dwindle"`, `"scroll"`, `"floating"`).
         id: String,
+        /// Optional target output connector name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output: Option<String>,
     },
-    /// Cycle the active workspace to the next registered layout.
-    LayoutCycle,
+    /// Cycle the active workspace to the next registered layout (on `output` when provided).
+    LayoutCycle {
+        /// Optional target output connector name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output: Option<String>,
+    },
     /// Dispatch a named layout command with optional JSON arguments to the active layout plugin.
     LayoutCommand {
         /// Command name understood by the active layout plugin (e.g. `"set_column_width"`).
@@ -1396,6 +1411,9 @@ pub enum ControlRequest {
         /// Optional key-value JSON arguments forwarded to the layout plugin.
         #[serde(default)]
         args: BTreeMap<String, serde_json::Value>,
+        /// Optional target output connector name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output: Option<String>,
     },
     /// Open, close, or toggle the global horizontal window overview.
     Overview {
@@ -1614,20 +1632,28 @@ pub struct WorkspaceSnapshot {
     /// 1-based workspace identifier.
     pub id: u32,
     /// Human-readable workspace name.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub name: String,
     /// Active layout plugin ID on this workspace.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub layout_id: String,
     /// Number of windows currently placed on this workspace.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub window_count: usize,
     /// Whether this workspace is currently active.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub active: bool,
     /// Whether any window on this workspace is marked urgent.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub urgent: bool,
+}
+
+const fn is_zero_usize(value: &usize) -> bool {
+    *value == 0
+}
+
+const fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// Summary of an open top-level window in [`CompositorSnapshot`].
@@ -1763,6 +1789,12 @@ pub struct OutputSummary {
     /// 1-based workspace ID currently displayed on this output (`0` when disabled/mirrored).
     #[serde(default)]
     pub active_workspace: u32,
+    /// Active layout plugin ID on this output's active workspace.
+    #[serde(default)]
+    pub active_layout: String,
+    /// Workspaces owned by this independent output.
+    #[serde(default)]
+    pub workspaces: Vec<WorkspaceSnapshot>,
     /// Whether an external `zwlr_gamma_control_v1` client currently owns this output's gamma LUT.
     #[serde(default)]
     pub gamma_controlled: bool,
@@ -1835,6 +1867,8 @@ impl Default for OutputSummary {
             available_modes: Vec::new(),
             enabled: true,
             active_workspace: 0,
+            active_layout: String::new(),
+            workspaces: Vec::new(),
             gamma_controlled: false,
             vrr: VrrMode::Off,
             vrr_capable: false,
@@ -2089,12 +2123,6 @@ pub struct CompositorSnapshot {
     /// Active XWayland `DISPLAY` string (e.g. `":0"`), if XWayland is ready.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub xwayland_display: Option<String>,
-    /// Currently active 1-based workspace ID.
-    #[serde(default)]
-    pub active_workspace: u32,
-    /// Active layout plugin ID on the active workspace.
-    #[serde(default)]
-    pub active_layout: String,
     /// Available layout plugin IDs registered in the compositor.
     #[serde(default)]
     pub available_layouts: Vec<String>,
@@ -2113,9 +2141,9 @@ pub struct CompositorSnapshot {
     /// Configured minimum number of workspace slots (`1..=10`, default `5`).
     #[serde(default = "default_workspace_count")]
     pub workspace_count: u32,
-    /// Known workspaces.
+    /// Per-monitor workspace switching mode (`"independent"` or `"linked"`).
     #[serde(default)]
-    pub workspaces: Vec<WorkspaceSnapshot>,
+    pub workspace_switching: WorkspaceSwitchingMode,
     /// Open top-level windows.
     #[serde(default)]
     pub windows: Vec<WindowSummary>,
@@ -2250,15 +2278,13 @@ impl Default for CompositorSnapshot {
         Self {
             wayland_display: String::new(),
             xwayland_display: None,
-            active_workspace: 0,
-            active_layout: String::new(),
             available_layouts: Vec::new(),
             focused_window_id: None,
             shell_connected: false,
             theme_name: String::new(),
             roundness_percent: 0,
             workspace_count: default_workspace_count(),
-            workspaces: Vec::new(),
+            workspace_switching: WorkspaceSwitchingMode::default(),
             windows: Vec::new(),
             outputs: Vec::new(),
             panels: Vec::new(),

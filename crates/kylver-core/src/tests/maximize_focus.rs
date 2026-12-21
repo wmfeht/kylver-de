@@ -159,11 +159,12 @@ fn closing_maximized_window_prefers_maximized_peer_and_relocation_restores_it() 
         &mut state,
         Action::RelocateWindowToWorkspace {
             windows: vec![child],
+            output: None,
             workspace: 2,
             restore_focus: Some(w1),
-            restore_fullscreen: Vec::new(),
+            restore_fullscreen: Vec::new().into_boxed_slice(),
             restore_last_fullscreen_focus: None,
-            restore_maximized: vec![w1],
+            restore_maximized: vec![w1].into_boxed_slice(),
             restore_last_maximized_focus: Some(w1),
         },
     );

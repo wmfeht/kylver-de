@@ -90,8 +90,13 @@ fn check_night_light_actions() {
 fn formats_lock_dpms_and_status_session_state() {
     let status_snap = CompositorSnapshot {
         wayland_display: "wayland-2".to_owned(),
-        active_workspace: 1,
-        active_layout: "master".to_owned(),
+        outputs: vec![kylver_protocol::ipc::OutputSummary {
+            name: "DP-1".to_owned(),
+            focused: true,
+            active_workspace: 1,
+            active_layout: "master".to_owned(),
+            ..kylver_protocol::ipc::OutputSummary::default()
+        }],
         theme_name: "kylver-dark".to_owned(),
         roundness_percent: 100,
         locked: true,

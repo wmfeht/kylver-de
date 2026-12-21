@@ -87,6 +87,9 @@ pub enum Command {
         /// 1-based workspace identifier.
         #[arg(value_name = "ID", value_parser = clap::value_parser!(u32).range(1..))]
         id: u32,
+        /// Optional output connector name to target.
+        #[arg(long, value_name = "NAME", value_parser = parse_non_empty)]
+        output: Option<String>,
     },
 
     /// Inspect or change the active workspace layout plugin.
@@ -248,7 +251,10 @@ impl Command {
         Some(match self {
             Self::Ping => ControlRequest::Ping,
             Self::Status => ControlRequest::Status,
-            Self::Workspace { id } => ControlRequest::SwitchWorkspace { id: *id },
+            Self::Workspace { id, output } => ControlRequest::SwitchWorkspace {
+                id: *id,
+                output: output.clone(),
+            },
             Self::Layout { command } => command.to_request(),
             Self::Overview { command } => command.to_request(),
             Self::Window { command } => command.to_request(),
@@ -342,17 +348,28 @@ fn parse_layout_number(raw: &str) -> Option<serde_json::Number> {
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
 pub enum LayoutSubcommand {
     /// Print the active workspace's layout plugin ID.
-    Get,
+    Get {
+        /// Optional output connector name to target.
+        #[arg(long, value_name = "NAME", value_parser = parse_non_empty)]
+        output: Option<String>,
+    },
 
     /// Set the active workspace to a named layout plugin.
     Set {
         /// Layout plugin ID (for example: `master`, `dwindle`, `scroll`, `floating`).
         #[arg(value_name = "ID", value_parser = parse_non_empty)]
         id: String,
+        /// Optional output connector name to target.
+        #[arg(long, value_name = "NAME", value_parser = parse_non_empty)]
+        output: Option<String>,
     },
 
     /// Cycle the active workspace to the next registered layout plugin.
-    Cycle,
+    Cycle {
+        /// Optional output connector name to target.
+        #[arg(long, value_name = "NAME", value_parser = parse_non_empty)]
+        output: Option<String>,
+    },
 
     /// List all registered layout plugins.
     List,
@@ -362,6 +379,10 @@ pub enum LayoutSubcommand {
         /// Layout command name (for example: `set_column_width`, `maximize_column`).
         #[arg(value_name = "COMMAND", value_parser = parse_non_empty)]
         command: String,
+
+        /// Optional output connector name to target.
+        #[arg(long, value_name = "NAME", value_parser = parse_non_empty)]
+        output: Option<String>,
 
         /// Optional `key=value` arguments parsed as `bool`, `int`, `float`, or `string`.
         #[arg(value_name = "KEY=VALUE", value_parser = parse_layout_arg)]
@@ -374,16 +395,28 @@ impl LayoutSubcommand {
     #[must_use]
     pub fn to_request(&self) -> ControlRequest {
         match self {
-            Self::Get => ControlRequest::LayoutGet,
-            Self::Set { id } => ControlRequest::LayoutSet { id: id.clone() },
-            Self::Cycle => ControlRequest::LayoutCycle,
+            Self::Get { output } => ControlRequest::LayoutGet {
+                output: output.clone(),
+            },
+            Self::Set { id, output } => ControlRequest::LayoutSet {
+                id: id.clone(),
+                output: output.clone(),
+            },
+            Self::Cycle { output } => ControlRequest::LayoutCycle {
+                output: output.clone(),
+            },
             Self::List => ControlRequest::LayoutList,
-            Self::Cmd { command, args } => ControlRequest::LayoutCommand {
+            Self::Cmd {
+                command,
+                output,
+                args,
+            } => ControlRequest::LayoutCommand {
                 command: command.clone(),
                 args: args
                     .iter()
                     .map(|arg| (arg.key.clone(), arg.value.clone()))
                     .collect::<BTreeMap<_, _>>(),
+                output: output.clone(),
             },
         }
     }

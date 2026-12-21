@@ -9,12 +9,28 @@ use super::{DpmsMode, KeyboardMode, LogicalRect};
 /// Typed actions emitted by shell components to drive the compositor, services, or [`crate::ShellHost`].
 #[derive(Clone, Debug, PartialEq)]
 pub enum ShellAction {
-    /// Activate a 1-based compositor workspace.
+    /// Activate a 1-based compositor workspace on the focused output (or all outputs in linked mode).
     SwitchWorkspace(u32),
+    /// Activate a 1-based compositor workspace on `output_name` (or all outputs in linked mode).
+    SwitchWorkspaceOnOutput {
+        /// Target output connector name.
+        output_name: String,
+        /// 1-based workspace identifier.
+        workspace_id: u32,
+    },
     /// Cycle the active workspace to the next registered layout plugin.
     CycleLayout,
+    /// Cycle the active workspace layout on `output_name`.
+    CycleLayoutOnOutput(String),
     /// Select a named layout plugin on the active workspace.
     SetLayout(String),
+    /// Select a named layout plugin on `output_name`'s active workspace.
+    SetLayoutOnOutput {
+        /// Target output connector name.
+        output_name: String,
+        /// Registered layout plugin ID.
+        layout_id: String,
+    },
     /// Focus a compositor top-level window by 64-bit identifier.
     FocusWindow(u64),
     /// Request closure of a compositor top-level window by 64-bit identifier.

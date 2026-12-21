@@ -16,7 +16,7 @@
     (`wl_output`), clipboard (`wl_data_device`), and IME (`text-input-v3`).
   </description>
 
-  <interface name="kylver_shell_manager_v1" version="8">
+  <interface name="kylver_shell_manager_v1" version="9">
     <description summary="privileged manager global for Kylver shell panels and control">
       Bound exclusively by the trusted `kylver-shell` process to register shell
       panels, issue compositor workspace/layout/window actions, receive live
@@ -327,6 +327,30 @@
       <arg name="window_id_lo" type="uint" summary="low 32 bits of the 64-bit window id"/>
       <arg name="window_id_hi" type="uint" summary="high 32 bits of the 64-bit window id"/>
       <arg name="bypass" type="uint" summary="non-zero to bypass overrides, zero to restore"/>
+    </request>
+
+    <request name="switch_workspace_on_output" since="9">
+      <description summary="activate a workspace index on a specific output">
+        Requests the compositor to switch the specified output (or all independent
+        outputs in linked switching mode) to `workspace_id`.
+      </description>
+      <arg name="output_name" type="string" summary="Wayland output connector name"/>
+      <arg name="workspace_id" type="uint" summary="1-based target workspace identifier"/>
+    </request>
+
+    <request name="cycle_layout_on_output" since="9">
+      <description summary="cycle the active workspace layout on a specific output">
+        Advances the active workspace on `output_name` to the next registered layout plugin.
+      </description>
+      <arg name="output_name" type="string" summary="Wayland output connector name"/>
+    </request>
+
+    <request name="set_layout_on_output" since="9">
+      <description summary="select a specific layout on a specific output's active workspace">
+        Activates a named layout plugin on `output_name`'s active workspace.
+      </description>
+      <arg name="output_name" type="string" summary="Wayland output connector name"/>
+      <arg name="layout_id" type="string" summary="registered layout plugin identifier"/>
     </request>
 
     <event name="state_snapshot">

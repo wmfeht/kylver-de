@@ -82,6 +82,7 @@ fn pending_change_from_summary(updated: &OutputSummary) -> PendingOutputChange {
 fn saved_from_summary(summary: &OutputSummary, hdr: bool) -> SavedMonitorConfig {
     SavedMonitorConfig {
         name: summary.name.clone(),
+        id: None,
         width: Some(summary.width),
         height: Some(summary.height),
         refresh_mhz: Some(summary.refresh_mhz),
