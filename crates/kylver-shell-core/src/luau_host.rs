@@ -69,6 +69,7 @@ pub use hot_reload::{
     ExtensionHotReloadGuard, spawn_extension_hot_reload, spawn_extension_hot_reload_with_bridge,
 };
 use modal_cache::ModalRegistryCache;
+pub use notifications_bridge::dispatch_notification_invocation;
 pub use overlays::{ActiveModal, ActiveModalState};
 use paths::resolve_host_xdg_paths;
 pub(crate) use service_events::fan_out_event as fan_out_bar_event;

@@ -421,8 +421,7 @@ impl ServiceHubInner {
     fn connect_subscriptions(self: &Arc<Self>) {
         self.clipboard
             .subscribe(self.on_change(ServiceSlice::Clipboard, |s| &mut s.clipboard));
-        self.notifications
-            .subscribe(self.on_change(ServiceSlice::Notifications, |s| &mut s.notifications));
+        self.notifications.subscribe(self.on_notifications_change());
         self.monitors
             .subscribe(self.on_change(ServiceSlice::Monitors, |s| &mut s.brightness_by_connector));
         self.polkit
@@ -431,6 +430,29 @@ impl ServiceHubInner {
             .subscribe(self.on_change(ServiceSlice::PortalPicker, |s| &mut s.portal_picker));
         self.fcitx5
             .subscribe(self.on_change(ServiceSlice::Fcitx5, |s| &mut s.fcitx5));
+    }
+
+    fn on_notifications_change(
+        self: &Arc<Self>,
+    ) -> impl Fn(&crate::NotificationSnapshot) + 'static {
+        let weak = Arc::downgrade(self);
+        move |next| {
+            if let Some(inner) = weak.upgrade() {
+                inner.mutate_slices(|snap| {
+                    let pruned = snap.capture.prune_notification_paths(next);
+                    let notif_changed =
+                        super::snapshots::replace_changed(&mut snap.notifications, next.clone());
+                    let mut changed = Vec::new();
+                    if notif_changed {
+                        changed.push(ServiceSlice::Notifications);
+                    }
+                    if pruned {
+                        changed.push(ServiceSlice::Capture);
+                    }
+                    changed
+                });
+            }
+        }
     }
 
     // Avoid services retaining their own hub. Clone only for a live subscriber.

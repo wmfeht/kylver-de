@@ -9,10 +9,11 @@ use serde::{Deserialize, Serialize};
 
 use super::{ServiceHub, ServiceSlice};
 use crate::launcher::actions::parse_exec_argv;
-use crate::{IncomingNotification, NotificationUrgency};
+use crate::notifications::MAX_NOTIFICATION_HISTORY_LIMIT;
+use crate::{IncomingNotification, NotificationSnapshot, NotificationUrgency};
 
 pub const SCREENSHOT_ANNOTATE_ACTION_KEY: &str = "annotate";
-const MAX_NOTIFICATION_PATHS: usize = 64;
+const MAX_NOTIFICATION_PATHS: usize = MAX_NOTIFICATION_HISTORY_LIMIT;
 
 /// Single completed screenshot or video recording tracked in [`CaptureServiceSnapshot`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -154,14 +155,19 @@ fn capture_toast(event: &CaptureEventPayload) -> Option<CaptureToastSpec> {
             } else {
                 ""
             };
+            let actions = if path.trim().is_empty() {
+                Vec::new()
+            } else {
+                vec![
+                    SCREENSHOT_ANNOTATE_ACTION_KEY.to_owned(),
+                    "Annotate".to_owned(),
+                ]
+            };
             Some(CaptureToastSpec {
                 summary: "Screenshot Saved".to_owned(),
                 body: format!("{files_label} ({width}×{height}){clip_note}"),
                 urgency: NotificationUrgency::Normal,
-                actions: vec![
-                    SCREENSHOT_ANNOTATE_ACTION_KEY.to_owned(),
-                    "Annotate".to_owned(),
-                ],
+                actions,
             })
         }
         CaptureEventPayload::RecordingStopped {
@@ -211,6 +217,21 @@ impl CaptureServiceSnapshot {
         self.notification_paths
             .get(&notification_id)
             .map(String::as_str)
+    }
+
+    pub(super) fn prune_notification_paths(
+        &mut self,
+        notifications: &NotificationSnapshot,
+    ) -> bool {
+        if self.notification_paths.is_empty() {
+            return false;
+        }
+        let before = self.notification_paths.len();
+        self.notification_paths.retain(|id, _| {
+            notifications.active_toasts.iter().any(|t| t.id() == *id)
+                || notifications.history.iter().any(|h| h.id == *id)
+        });
+        self.notification_paths.len() != before
     }
 
     fn record(&mut self, event: CaptureEventPayload, now_ms: u64) {
@@ -282,7 +303,9 @@ impl ServiceHub {
             .unwrap_or(0);
 
         let screenshot_path = match &event {
-            CaptureEventPayload::ScreenshotSaved { path, .. } => Some(path.clone()),
+            CaptureEventPayload::ScreenshotSaved { path, .. } if !path.trim().is_empty() => {
+                Some(path.clone())
+            }
             _ => None,
         };
         let toast = capture_toast(&event);
@@ -304,13 +327,20 @@ impl ServiceHub {
             let outcome = self.inner.notifications.ingest(incoming);
             let next_notif = self.inner.notifications.snapshot();
             self.inner.mutate_slices(|snap| {
-                if !outcome.ignored
+                let recorded_path = if !outcome.ignored
                     && let Some(path) = screenshot_path
                 {
                     snap.capture.record_notification_path(outcome.id, path);
-                }
+                    true
+                } else {
+                    false
+                };
                 snap.notifications = next_notif;
-                vec![ServiceSlice::Notifications]
+                if recorded_path {
+                    vec![ServiceSlice::Capture, ServiceSlice::Notifications]
+                } else {
+                    vec![ServiceSlice::Notifications]
+                }
             });
         }
     }
@@ -506,8 +536,10 @@ mod tests {
 
     #[test]
     fn notification_path_map_is_bounded() {
+        assert_eq!(MAX_NOTIFICATION_PATHS, MAX_NOTIFICATION_HISTORY_LIMIT);
         let mut snap = CaptureServiceSnapshot::default();
-        for id in 1..=(MAX_NOTIFICATION_PATHS as u32 + 10) {
+        let total = MAX_NOTIFICATION_PATHS as u32 + 10;
+        for id in 1..=total {
             snap.record_notification_path(id, format!("/tmp/shot-{id}.png"));
         }
         assert_eq!(snap.notification_paths.len(), MAX_NOTIFICATION_PATHS);
@@ -518,8 +550,155 @@ mod tests {
             Some("/tmp/shot-11.png")
         );
         assert_eq!(
-            snap.screenshot_path_for_notification(MAX_NOTIFICATION_PATHS as u32 + 10),
-            Some("/tmp/shot-74.png")
+            snap.screenshot_path_for_notification(total),
+            Some(format!("/tmp/shot-{total}.png").as_str())
+        );
+    }
+
+    #[test]
+    fn empty_screenshot_path_omits_annotate_action_and_does_not_record_path() {
+        let hub = ServiceHub::offline();
+        let before_capture_rev = hub.snapshot().slices.capture;
+        for (width, path) in [(640, ""), (800, "   ")] {
+            let event = CaptureEventPayload::ScreenshotSaved {
+                path: path.to_owned(),
+                hdr_path: None,
+                width,
+                height: 480,
+                copied_to_clipboard: false,
+                annotate: false,
+            };
+            let spec = capture_toast(&event).expect("screenshot toast");
+            assert!(
+                spec.actions.is_empty(),
+                "empty path {path:?} must omit annotate action"
+            );
+            hub.record_capture_event(event);
+        }
+
+        let snap = hub.snapshot();
+        assert!(snap.capture.notification_paths.is_empty());
+        assert_eq!(snap.notifications.active_toasts.len(), 2);
+        for toast in &snap.notifications.active_toasts {
+            assert!(toast.record.actions.is_empty());
+        }
+        // Only the capture.record() slice mutation should bump Capture when no path is recorded.
+        assert_eq!(snap.slices.capture, before_capture_rev + 2);
+    }
+
+    #[test]
+    fn record_capture_event_bumps_capture_slice_when_recording_notification_path() {
+        use std::sync::{Arc, Mutex};
+
+        let hub = ServiceHub::offline();
+        let seen_paths = Arc::new(Mutex::new(Vec::<usize>::new()));
+        let seen_cb = Arc::clone(&seen_paths);
+        hub.subscribe_slices(&[ServiceSlice::Capture], move |snap| {
+            seen_cb
+                .lock()
+                .expect("seen_paths lock")
+                .push(snap.capture.notification_paths.len());
+        });
+
+        let before_capture_rev = hub.snapshot().slices.capture;
+        hub.record_capture_event(CaptureEventPayload::ScreenshotSaved {
+            path: "/tmp/rev-check.png".to_owned(),
+            hdr_path: None,
+            width: 1920,
+            height: 1080,
+            copied_to_clipboard: true,
+            annotate: false,
+        });
+
+        let snap = hub.snapshot();
+        assert_eq!(snap.slices.capture, before_capture_rev + 2);
+        let toast_id = snap.notifications.active_toasts[0].id();
+        assert_eq!(
+            hub.screenshot_path_for_notification(toast_id),
+            Some("/tmp/rev-check.png".to_owned())
+        );
+        assert_eq!(*seen_paths.lock().expect("seen_paths lock"), vec![0, 1]);
+    }
+
+    #[test]
+    fn remove_history_clear_history_and_eviction_prune_notification_paths() {
+        let hub = ServiceHub::offline();
+        for path in ["/tmp/one.png", "/tmp/two.png"] {
+            hub.record_capture_event(CaptureEventPayload::ScreenshotSaved {
+                path: path.to_owned(),
+                hdr_path: None,
+                width: 800,
+                height: 600,
+                copied_to_clipboard: false,
+                annotate: false,
+            });
+        }
+        let snap = hub.snapshot();
+        let two_id = snap.notifications.active_toasts[0].id();
+        let one_id = snap.notifications.active_toasts[1].id();
+
+        // Dismissing toasts leaves entries in history, so paths remain available for Notification Center.
+        assert!(hub.notifications().dismiss(one_id));
+        assert!(hub.notifications().dismiss(two_id));
+        assert_eq!(
+            hub.screenshot_path_for_notification(one_id),
+            Some("/tmp/one.png".to_owned())
+        );
+        assert_eq!(
+            hub.screenshot_path_for_notification(two_id),
+            Some("/tmp/two.png".to_owned())
+        );
+
+        let before_remove_rev = hub.snapshot().slices.capture;
+        assert!(hub.notifications().remove_history(one_id));
+        assert_eq!(hub.screenshot_path_for_notification(one_id), None);
+        assert_eq!(
+            hub.screenshot_path_for_notification(two_id),
+            Some("/tmp/two.png".to_owned())
+        );
+        assert!(hub.snapshot().slices.capture > before_remove_rev);
+
+        let before_clear_rev = hub.snapshot().slices.capture;
+        hub.notifications().clear_history();
+        assert_eq!(hub.screenshot_path_for_notification(two_id), None);
+        assert!(hub.snapshot().capture.notification_paths.is_empty());
+        assert!(hub.snapshot().slices.capture > before_clear_rev);
+
+        let cfg = crate::NotificationsConfig {
+            history_limit: crate::notifications::MIN_NOTIFICATION_HISTORY_LIMIT,
+            ..crate::NotificationsConfig::default()
+        };
+        hub.notifications().update_config(cfg);
+        hub.record_capture_event(CaptureEventPayload::ScreenshotSaved {
+            path: "/tmp/evict-me.png".to_owned(),
+            hdr_path: None,
+            width: 800,
+            height: 600,
+            copied_to_clipboard: false,
+            annotate: false,
+        });
+        let evicted_id = hub.snapshot().notifications.active_toasts[0].id();
+        assert!(hub.notifications().dismiss(evicted_id));
+        for i in 0..crate::notifications::MIN_NOTIFICATION_HISTORY_LIMIT {
+            hub.record_capture_event(CaptureEventPayload::ScreenshotSaved {
+                path: format!("/tmp/keep-{i}.png"),
+                hdr_path: None,
+                width: 800,
+                height: 600,
+                copied_to_clipboard: false,
+                annotate: false,
+            });
+            let id = hub.snapshot().notifications.active_toasts[0].id();
+            assert!(hub.notifications().dismiss(id));
+        }
+        let kept_id = hub.snapshot().notifications.history[0].id;
+        assert_eq!(hub.screenshot_path_for_notification(evicted_id), None);
+        assert_eq!(
+            hub.screenshot_path_for_notification(kept_id),
+            Some(format!(
+                "/tmp/keep-{}.png",
+                crate::notifications::MIN_NOTIFICATION_HISTORY_LIMIT - 1
+            ))
         );
     }
 }

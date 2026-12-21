@@ -136,7 +136,13 @@ impl<T: HostTransport> HostRuntime<T> {
         let hub = self.hub.clone();
         let displays = self.displays();
         drop(self.hub.spawn_blocking(move || {
-            if let Err(err) = spawn_annotator(&program, &args, &displays) {
+            let input = Path::new(&path);
+            let result = if std::fs::metadata(input).is_ok_and(|m| m.is_file()) {
+                spawn_annotator(&program, &args, &displays)
+            } else {
+                Err(format!("Screenshot file no longer exists: {path}"))
+            };
+            if let Err(err) = result {
                 tracing::warn!(target: super::LOG_TARGET, program = %program, path = %path, error = %err, "failed to launch screenshot annotator");
                 hub.record_capture_event(CaptureEventPayload::Error { message: err });
             }

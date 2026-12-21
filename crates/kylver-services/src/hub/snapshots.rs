@@ -296,6 +296,11 @@ impl ServiceHub {
                             changed.push(ServiceSlice::$slice);
                         }
                     )+
+                    if changed.contains(&ServiceSlice::Notifications)
+                        && snap.capture.prune_notification_paths(&snap.notifications)
+                    {
+                        changed.push(ServiceSlice::Capture);
+                    }
                     changed
                 });
             };

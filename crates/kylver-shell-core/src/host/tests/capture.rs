@@ -426,6 +426,8 @@ fn annotate_screenshot_spawns_configured_template_safely_without_shell_expansion
     let input = dir
         .path()
         .join(format!("shot $(touch {}).png", marker.display()));
+    std::fs::create_dir_all(input.parent().expect("parent")).expect("create parent dirs");
+    std::fs::write(&input, b"png").expect("write dummy screenshot");
     let expected_output = dir
         .path()
         .join(format!("shot $(touch {})-annotated.png", marker.display()));
@@ -454,13 +456,19 @@ fn annotate_screenshot_spawns_configured_template_safely_without_shell_expansion
 
 #[test]
 fn annotate_screenshot_missing_binary_reports_error_toast() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let input = dir.path().join("shot.png");
+    std::fs::write(&input, b"png").expect("write dummy screenshot");
+
     let (mut runtime, _) = new_test_host(DisplayCutouts::empty());
     let missing_bin = "kylver-nonexistent-annotator-280";
     let mut snap = runtime.hub.snapshot();
     snap.config.capture.annotate_command = format!("{missing_bin} {{input}} {{output}}");
     runtime.latest_snapshot = Arc::new(snap);
 
-    runtime.handle_action(ShellAction::AnnotateScreenshot("/tmp/shot.png".to_owned()));
+    runtime.handle_action(ShellAction::AnnotateScreenshot(
+        input.to_string_lossy().into_owned(),
+    ));
 
     let deadline = Instant::now() + Duration::from_secs(3);
     let mut found = false;
@@ -514,6 +522,7 @@ fn screenshot_saved_with_annotate_flag_records_toast_and_launches_annotator() {
     runtime.latest_snapshot = Arc::new(snap);
 
     let input = dir.path().join("direct.png");
+    std::fs::write(&input, b"png").expect("write dummy screenshot");
     let expected_output = dir.path().join("direct-annotated.png");
     runtime.wayland.push_event(WaylandEvent::CaptureEvent(
         kylver_protocol::ipc::CaptureEventPayload::ScreenshotSaved {
@@ -578,5 +587,77 @@ fn luau_notification_annotate_action_dispatches_annotate_screenshot() {
     assert_eq!(
         rx.try_recv().expect("dispatched action"),
         ShellAction::AnnotateScreenshot("/tmp/center-shot.png".to_owned())
+    );
+}
+
+#[test]
+fn annotate_screenshot_missing_file_reports_error_toast() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let missing = dir.path().join("deleted.png");
+    let (runtime, _) = new_test_host(DisplayCutouts::empty());
+
+    runtime.annotate_screenshot(missing.to_string_lossy().into_owned());
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut found = false;
+    while Instant::now() < deadline {
+        let toasts = runtime.hub.snapshot().notifications.active_toasts;
+        if let Some(toast) = toasts.iter().find(|t| t.summary() == "Capture Error") {
+            assert!(toast.record.body_plain.contains("no longer exists"));
+            assert!(
+                toast
+                    .record
+                    .body_plain
+                    .contains(missing.to_str().expect("utf8 path"))
+            );
+            found = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        found,
+        "missing screenshot file must post a Capture Error toast"
+    );
+}
+
+#[test]
+fn luau_notification_annotate_action_without_path_reports_error_toast() {
+    use kylver_luau::HostBridge;
+
+    let hub = ServiceHub::offline();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let dispatcher = ShellDispatcher::from_mpsc(tx);
+    let bridge = crate::luau_host::RealHostBridge::new(
+        hub.clone(),
+        dispatcher,
+        Arc::new(std::sync::Mutex::new(
+            crate::overlay_host::PopupCoordinator::new(),
+        )),
+    );
+
+    let outcome = hub
+        .notifications()
+        .ingest(kylver_services::IncomingNotification {
+            app_name: "Kylver Capture".to_owned(),
+            summary: "Screenshot Saved".to_owned(),
+            body: "missing.png".to_owned(),
+            actions: vec![
+                kylver_services::SCREENSHOT_ANNOTATE_ACTION_KEY.to_owned(),
+                "Annotate".to_owned(),
+            ],
+            ..kylver_services::IncomingNotification::default()
+        });
+    let ok = bridge
+        .notifications_invoke_action("kylver.notifications", outcome.id, "annotate")
+        .expect("invoke annotate action");
+    assert!(ok);
+    assert!(rx.try_recv().is_err(), "no AnnotateScreenshot should fire");
+    assert!(
+        hub.snapshot()
+            .notifications
+            .active_toasts
+            .iter()
+            .any(|t| t.summary() == "Capture Error")
     );
 }

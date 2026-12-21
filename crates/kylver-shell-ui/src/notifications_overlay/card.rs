@@ -7,12 +7,11 @@ use kylver_kit::look::KylverLook;
 use kylver_kit::panel_ui::{
     PanelStyle, resolve_panel_radius, resolve_pill_radius, scale_text_style,
 };
+use kylver_services::ServiceHub;
 use kylver_services::notifications::{
     ActiveToast, InvokeTarget, MarkupSpan, NotificationAction, NotificationUrgency,
-    match_notification_window_id,
 };
-use kylver_services::{SCREENSHOT_ANNOTATE_ACTION_KEY, ServiceHub};
-use kylver_shell_core::{ComponentHost, ShellAction};
+use kylver_shell_core::{ComponentHost, ShellAction, dispatch_notification_invocation};
 use rune::{
     Color, Cursor, El, Pixels, Span, SurfaceFit, TextStyle, Tx, col, el, row, spacer, text,
 };
@@ -424,26 +423,7 @@ impl ToastRenderer<'_> {
 
 fn finish_invocation(host: &mut ComponentHost, hub: &ServiceHub, target: Option<InvokeTarget>) {
     if let Some(target) = target {
-        if target.dbus_action_key.as_deref() == Some(SCREENSHOT_ANNOTATE_ACTION_KEY) {
-            if let Some(path) = hub.screenshot_path_for_notification(target.id) {
-                host.dispatch(ShellAction::AnnotateScreenshot(path));
-            } else {
-                tracing::warn!(
-                    notification_id = target.id,
-                    "annotate action clicked without a tracked screenshot path"
-                );
-            }
-            host.dispatch(ShellAction::RequestRedraw);
-            return;
-        }
-        let snap = hub.snapshot();
-        if let Some(win_id) = match_notification_window_id(
-            snap.compositor.open_windows(),
-            target.desktop_entry.as_deref(),
-            &target.app_name,
-        ) {
-            host.dispatch(ShellAction::FocusWindow(win_id));
-        }
+        dispatch_notification_invocation(hub, &target, |action| host.dispatch(action));
     }
     host.dispatch(ShellAction::RequestRedraw);
 }
@@ -487,6 +467,7 @@ mod tests {
     use std::sync::{Arc, mpsc};
 
     use kylver_protocol::ipc::CaptureEventPayload;
+    use kylver_services::SCREENSHOT_ANNOTATE_ACTION_KEY;
     use kylver_shell_core::{ShellDispatcher, SurfaceContext};
 
     use super::*;
@@ -540,6 +521,54 @@ mod tests {
                 ShellAction::AnnotateScreenshot("/tmp/toast-shot.png".to_owned()),
                 ShellAction::RequestRedraw,
             ]
+        );
+    }
+
+    #[test]
+    fn annotate_action_without_tracked_path_posts_capture_error_toast() {
+        let hub = ServiceHub::offline();
+        let outcome = hub
+            .notifications()
+            .ingest(kylver_services::IncomingNotification {
+                app_name: "Kylver Capture".to_owned(),
+                summary: "Screenshot Saved".to_owned(),
+                body: "lost.png".to_owned(),
+                actions: vec![
+                    SCREENSHOT_ANNOTATE_ACTION_KEY.to_owned(),
+                    "Annotate".to_owned(),
+                ],
+                ..kylver_services::IncomingNotification::default()
+            });
+        let target =
+            hub.notifications()
+                .invoke_action(outcome.id, SCREENSHOT_ANNOTATE_ACTION_KEY, None);
+        assert!(target.is_some());
+
+        let (tx, rx) = mpsc::channel();
+        let dispatcher = ShellDispatcher::from_mpsc(tx);
+        let ctx = SurfaceContext::new(
+            "notifications-toast",
+            Arc::new(hub.snapshot()),
+            None,
+            (1440.0, 900.0),
+            1.0,
+            true,
+        );
+        let mut host = ComponentHost::new(
+            Box::new(NotificationToastSurface::new(hub.clone())),
+            ctx,
+            dispatcher,
+        );
+        finish_invocation(&mut host, &hub, target);
+
+        let emitted: Vec<ShellAction> = rx.try_iter().collect();
+        assert_eq!(emitted, vec![ShellAction::RequestRedraw]);
+        assert!(
+            hub.snapshot()
+                .notifications
+                .active_toasts
+                .iter()
+                .any(|t| t.summary() == "Capture Error")
         );
     }
 }

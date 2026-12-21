@@ -3,7 +3,9 @@
 //! Notification actions, filtering and sender focus.
 
 use kylver_luau::{HostBridge, HostError, HostResult, ServiceDomain};
-use kylver_services::notifications::InvokeTarget;
+use kylver_protocol::ipc::CaptureEventPayload;
+use kylver_services::notifications::{InvokeTarget, match_notification_window_id};
+use kylver_services::{SCREENSHOT_ANNOTATE_ACTION_KEY, ServiceHub};
 use serde_json::{Value, json};
 
 use super::arguments::{
@@ -101,32 +103,51 @@ impl RealHostBridge {
     }
 
     pub(super) fn handle_notification_invocation(&self, target: &InvokeTarget) {
-        if target.dbus_action_key.as_deref()
-            == Some(kylver_services::SCREENSHOT_ANNOTATE_ACTION_KEY)
-        {
-            if let Some(path) = self.hub.screenshot_path_for_notification(target.id) {
-                self.dispatcher
-                    .dispatch(ShellAction::AnnotateScreenshot(path));
-            } else {
-                tracing::warn!(
-                    notification_id = target.id,
-                    "annotate action clicked without a tracked screenshot path"
-                );
-            }
-            return;
-        }
-        self.focus_notification_sender(target);
+        dispatch_notification_invocation(&self.hub, target, |action| {
+            self.dispatcher.dispatch(action);
+        });
     }
 
     pub(super) fn focus_notification_sender(&self, target: &InvokeTarget) {
-        let snap = self.hub.snapshot();
-        if let Some(window_id) = kylver_services::notifications::match_notification_window_id(
-            snap.compositor.open_windows(),
-            target.desktop_entry.as_deref(),
-            &target.app_name,
-        ) {
-            self.dispatcher
-                .dispatch(ShellAction::FocusWindow(window_id));
+        dispatch_focus_notification_sender(&self.hub, target, |action| {
+            self.dispatcher.dispatch(action);
+        });
+    }
+}
+
+pub fn dispatch_notification_invocation(
+    hub: &ServiceHub,
+    target: &InvokeTarget,
+    mut dispatch: impl FnMut(ShellAction),
+) {
+    if target.dbus_action_key.as_deref() == Some(SCREENSHOT_ANNOTATE_ACTION_KEY) {
+        if let Some(path) = hub.screenshot_path_for_notification(target.id) {
+            dispatch(ShellAction::AnnotateScreenshot(path));
+        } else {
+            tracing::warn!(
+                notification_id = target.id,
+                "annotate action clicked without a tracked screenshot path"
+            );
+            hub.record_capture_event(CaptureEventPayload::Error {
+                message: "Screenshot is no longer available to annotate".to_owned(),
+            });
         }
+        return;
+    }
+    dispatch_focus_notification_sender(hub, target, dispatch);
+}
+
+fn dispatch_focus_notification_sender(
+    hub: &ServiceHub,
+    target: &InvokeTarget,
+    mut dispatch: impl FnMut(ShellAction),
+) {
+    let snap = hub.snapshot();
+    if let Some(window_id) = match_notification_window_id(
+        snap.compositor.open_windows(),
+        target.desktop_entry.as_deref(),
+        &target.app_name,
+    ) {
+        dispatch(ShellAction::FocusWindow(window_id));
     }
 }
