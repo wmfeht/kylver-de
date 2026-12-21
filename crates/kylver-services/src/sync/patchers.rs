@@ -49,9 +49,9 @@ pub fn merge_owned_keys(
 }
 
 fn merge_owned_key(by_path: &mut BTreeMap<Vec<String>, OwnedKeyRecord>, mut rec: OwnedKeyRecord) {
-    if let Some(anc_path) = find_strict_ancestor(by_path, &rec.path) {
-        if let Some(anc) = by_path.get_mut(&anc_path) {
-            fold_into_ancestor(anc, &rec);
+    if let Some(ancestor_path) = find_strict_ancestor(by_path, &rec.path) {
+        if let Some(ancestor) = by_path.get_mut(&ancestor_path) {
+            fold_into_ancestor(ancestor, &rec);
         }
         return;
     }
@@ -89,11 +89,11 @@ fn take_strict_descendants(
         .collect()
 }
 
-fn fold_into_ancestor(anc: &mut OwnedKeyRecord, rec: &OwnedKeyRecord) {
-    let Some(serde_json::Value::Object(map)) = anc.written.as_mut() else {
+fn fold_into_ancestor(ancestor: &mut OwnedKeyRecord, rec: &OwnedKeyRecord) {
+    let Some(serde_json::Value::Object(map)) = ancestor.written.as_mut() else {
         return;
     };
-    let rel = &rec.path[anc.path.len()..];
+    let rel = &rec.path[ancestor.path.len()..];
     if !rec.appended_items.is_empty() {
         if let Some(serde_json::Value::Array(arr)) = json::get_json_path_mut(map, rel) {
             append_unique_items(arr, rec.appended_items.clone());
