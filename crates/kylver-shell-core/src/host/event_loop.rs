@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
-use calloop::channel::{self, Channel, Event as ChannelEvent, Sender};
+use calloop::channel::{self, Channel, Event as ChannelEvent};
 use calloop::generic::Generic;
 use calloop::{EventLoop, Interest, LoopHandle, Mode, PostAction};
 use calloop_wayland_source::WaylandSource;
@@ -25,7 +25,9 @@ use crate::wayland::{WaylandShellClient, WaylandShellState};
 use super::activity::initial_activity_service_readiness;
 use super::launch::reap_host_children;
 use super::transport::HostTransport;
-use super::{DeferredShellReply, HostRuntime, MountedPanel, ShellHost, ShellHostError};
+use super::{
+    ClipboardCopyResult, DeferredShellReply, HostRuntime, MountedPanel, ShellHost, ShellHostError,
+};
 
 impl ShellHost {
     /// Connects to the compositor via `WAYLAND_SOCKET` or `WAYLAND_DISPLAY` and runs the shell
@@ -74,7 +76,7 @@ impl ShellHost {
         // Retain the builder’s service and action channel handles through shutdown.
         let _keep_alive = (self.hub.clone(), self.action_tx.clone());
         let mut panels = std::mem::take(&mut self.global_panels);
-        let (mut runtime, sync_reply_rx) = self.build_runtime(wayland_state, dispatcher, true);
+        let (mut runtime, reply_channels) = self.build_runtime(wayland_state, dispatcher, true);
         runtime.mount_initial_panels(&mut panels);
         // Arm initial ext-idle-notify-v1 timeout stages and process any events captured during the
         // initial roundtrip (e.g. initial state_snapshot or theme_changed) before entering the
@@ -112,7 +114,8 @@ impl ShellHost {
             )
             .map_err(|err| err.error)?;
 
-        register_replies(&loop_handle, sync_reply_rx, connection.clone())?;
+        register_replies(&loop_handle, reply_channels.sync_rx, connection.clone())?;
+        register_clipboard_replies(&loop_handle, reply_channels.clipboard_rx)?;
         register_signal_source(&loop_handle, signal_watcher)?;
 
         run_event_loop(&mut event_loop, &mut runtime, || connection.flush())
@@ -133,11 +136,11 @@ impl ShellHost {
     }
 
     fn build_runtime(
-        mut self,
+        self,
         wayland_state: WaylandShellState,
         dispatcher: ShellDispatcher,
         snapshot_channel_active: bool,
-    ) -> (HostRuntime<WaylandShellState>, Channel<DeferredShellReply>) {
+    ) -> (HostRuntime<WaylandShellState>, RuntimeReplyChannels) {
         let initial_snapshot = self.hub.snapshot_arc();
         let initial_slices = initial_snapshot.slices;
         let initial_outputs = wayland_state.outputs();
@@ -147,27 +150,37 @@ impl ShellHost {
         self.hub.idle().subscribe_user_activity(move || {
             activity_dispatcher.dispatch(ShellAction::SimulateUserActivity);
         });
-
         self.tooltips
             .set_style_from_tokens(&initial_snapshot.theme.tokens);
 
-        let (sync_reply_tx, sync_reply_rx): (
-            Sender<DeferredShellReply>,
-            Channel<DeferredShellReply>,
-        ) = channel::channel();
-
-        let (activity_pipewire_ready, activity_media_ready, activity_tray_ready) =
-            initial_activity_service_readiness(
-                self.hub.is_session_services_running(),
-                &initial_snapshot,
-                initial_slices,
-            );
-
-        let runtime = HostRuntime {
-            hub: self.hub,
+        let (senders, channels) = RuntimeReplyChannels::new();
+        let readiness = initial_activity_service_readiness(
+            self.hub.is_session_services_running(),
+            &initial_snapshot,
+            initial_slices,
+        );
+        let args = RuntimeBuildArgs {
             wayland: wayland_state,
             dispatcher,
-            sync_reply_tx: Some(sync_reply_tx),
+            senders,
+            idle_daemon,
+            outputs: initial_outputs,
+            latest_snapshot: initial_snapshot,
+            snapshot_channel_active,
+            readiness,
+        };
+        (self.assemble_runtime(args), channels)
+    }
+
+    fn assemble_runtime(mut self, args: RuntimeBuildArgs) -> HostRuntime<WaylandShellState> {
+        let last_slices = args.latest_snapshot.slices;
+        HostRuntime {
+            hub: self.hub,
+            wayland: args.wayland,
+            dispatcher: args.dispatcher,
+            sync_reply_tx: Some(args.senders.sync_tx),
+            clipboard_reply_tx: Some(args.senders.clipboard_tx),
+            clipboard_copy_seq: 0,
             bar_factory: self.bar_factory.take(),
             cutouts: self.cutouts,
             bar_anchors: self.bar_anchors,
@@ -176,19 +189,19 @@ impl ShellHost {
             ext_configs: self.ext_configs,
             extensions: self.extensions.take(),
             tooltips: self.tooltips,
-            idle_daemon,
+            idle_daemon: args.idle_daemon,
             launcher_panel_id: self.launcher_panel_id,
-            outputs: initial_outputs,
+            outputs: args.outputs,
             configured_geometry: BTreeMap::new(),
             panels: BTreeMap::new(),
-            latest_snapshot: initial_snapshot,
-            snapshot_channel_active,
-            last_slices: initial_slices,
+            latest_snapshot: args.latest_snapshot,
+            snapshot_channel_active: args.snapshot_channel_active,
+            last_slices,
             last_activity_snapshot: None,
             last_app_catalog: None,
-            activity_pipewire_ready,
-            activity_media_ready,
-            activity_tray_ready,
+            activity_pipewire_ready: args.readiness.0,
+            activity_media_ready: args.readiness.1,
+            activity_tray_ready: args.readiness.2,
             bar_hidden: false,
             held_repeat: None,
             hovered_panel_id: None,
@@ -205,9 +218,47 @@ impl ShellHost {
             settings_bin_override: None,
             #[cfg(test)]
             launched_desktop_apps: None,
-        };
+            #[cfg(test)]
+            clipboard_override: None,
+        }
+    }
+}
 
-        (runtime, sync_reply_rx)
+struct RuntimeBuildArgs {
+    wayland: WaylandShellState,
+    dispatcher: ShellDispatcher,
+    senders: RuntimeReplySenders,
+    idle_daemon: IdleDaemon,
+    outputs: BTreeMap<u32, crate::surface::OutputInfo>,
+    latest_snapshot: Arc<ShellSnapshot>,
+    snapshot_channel_active: bool,
+    readiness: (bool, bool, bool),
+}
+
+struct RuntimeReplySenders {
+    sync_tx: calloop::channel::Sender<DeferredShellReply>,
+    clipboard_tx: calloop::channel::Sender<ClipboardCopyResult>,
+}
+
+struct RuntimeReplyChannels {
+    sync_rx: Channel<DeferredShellReply>,
+    clipboard_rx: Channel<ClipboardCopyResult>,
+}
+
+impl RuntimeReplyChannels {
+    fn new() -> (RuntimeReplySenders, Self) {
+        let (sync_tx, sync_rx) = channel::channel();
+        let (clipboard_tx, clipboard_rx) = channel::channel();
+        (
+            RuntimeReplySenders {
+                sync_tx,
+                clipboard_tx,
+            },
+            Self {
+                sync_rx,
+                clipboard_rx,
+            },
+        )
     }
 }
 
@@ -311,6 +362,23 @@ fn register_replies(
                             "Wayland flush after deferred sync shell_reply failed"
                         );
                     }
+                }
+            },
+        )
+        .map_err(|err| err.error)?;
+    Ok(())
+}
+
+fn register_clipboard_replies(
+    loop_handle: &LoopHandle<'_, HostRuntime<WaylandShellState>>,
+    clipboard_reply_rx: Channel<ClipboardCopyResult>,
+) -> Result<(), ShellHostError> {
+    loop_handle
+        .insert_source(
+            clipboard_reply_rx,
+            |event, _, rt: &mut HostRuntime<WaylandShellState>| {
+                if let ChannelEvent::Msg(result) = event {
+                    rt.handle_clipboard_copy_result(result);
                 }
             },
         )

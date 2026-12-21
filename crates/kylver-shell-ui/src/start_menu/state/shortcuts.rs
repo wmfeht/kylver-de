@@ -8,7 +8,7 @@ use kylver_services::launcher::{LauncherActionKind, MenuKind};
 use kylver_shell_core::ShellAction;
 use rune::{Key, PhysicalKeyCode, Tx};
 
-use super::{PinnedTile, StartMenuState};
+use super::{ClipboardCopyState, PinnedTile, QUERY_FIELD_KEY, StartMenuState};
 
 pub const PIN_SHORTCUT_MODIFIER: &str = "Ctrl";
 pub const LAUNCHER_TOGGLE_KEYBIND_ID: &str = "launcher_toggle";
@@ -118,11 +118,62 @@ impl StartMenuState {
                     format!("Copied {}", entry.row.label),
                 ),
             };
-            self.status_hint = Some(feedback.clone());
-            self.queue_action(ShellAction::CopyToClipboard {
-                text: value,
-                feedback,
-            });
+            self.begin_clipboard_copy(value, feedback);
+        }
+        true
+    }
+
+    fn begin_clipboard_copy(&mut self, text: String, feedback: String) {
+        self.status_hint = Some(format!("Copying {text}…"));
+        self.copy_state = ClipboardCopyState::Pending {
+            text: text.clone(),
+            feedback: feedback.clone(),
+        };
+        self.queue_action(ShellAction::CopyToClipboard { text, feedback });
+    }
+
+    pub fn retry_clipboard_copy(&mut self, tx: Option<&mut Tx>) -> bool {
+        let ClipboardCopyState::Failed { text, feedback, .. } = &self.copy_state else {
+            return false;
+        };
+        let text = text.clone();
+        let feedback = feedback.clone();
+        self.begin_clipboard_copy(text, feedback);
+        if let Some(tx) = tx {
+            tx.focus(QUERY_FIELD_KEY, true);
+        }
+        true
+    }
+
+    pub fn apply_clipboard_copy_result(
+        &mut self,
+        text: &str,
+        feedback: &str,
+        outcome: Result<(), &str>,
+    ) -> bool {
+        let matches_pending = matches!(
+            &self.copy_state,
+            ClipboardCopyState::Pending { text: pending, .. } if pending == text
+        );
+        if !matches_pending {
+            return false;
+        }
+        match outcome {
+            Ok(()) => self.set_status_hint(feedback.to_owned()),
+            Err(error) => {
+                let detail = error.trim();
+                let hint = if detail.is_empty() {
+                    "Copy failed".to_owned()
+                } else {
+                    format!("Copy failed: {detail}")
+                };
+                self.status_hint = Some(hint);
+                self.copy_state = ClipboardCopyState::Failed {
+                    text: text.to_owned(),
+                    feedback: feedback.to_owned(),
+                    error: detail.to_owned(),
+                };
+            }
         }
         true
     }

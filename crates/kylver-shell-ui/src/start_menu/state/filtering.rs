@@ -62,7 +62,7 @@ impl StartMenuState {
         }
         self.query.clear();
         self.search_selected = 0;
-        self.status_hint = None;
+        self.clear_status_hint();
         self.context_menu = None;
         self.rebuild_all();
         if let Some(tx) = tx {
@@ -111,7 +111,7 @@ impl StartMenuState {
 
     /// Called whenever [`Self::query`] changes to update ranked search results and reset selection.
     pub fn on_query_changed(&mut self) {
-        self.status_hint = None;
+        self.clear_status_hint();
         self.context_menu = None;
         self.search_selected = 0;
         self.rebuild_search_rows();
