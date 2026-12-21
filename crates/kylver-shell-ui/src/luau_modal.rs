@@ -217,6 +217,7 @@ impl LuauModalSurface {
             let exts = Arc::clone(&self.extensions);
             let pool = Arc::clone(&self.image_pool);
             let last_ext = Arc::clone(&self.last_active_ext);
+            backdrop = backdrop.label("Dismiss dialog");
             backdrop = backdrop.on_press(move |host: &mut ComponentHost| {
                 if let Some(closed) = modal_state.clear() {
                     if let Ok(Some(h)) =

@@ -165,6 +165,7 @@ fn stage(state: &StartMenuState, backdrop: El, panel: El) -> El {
 fn scrim(state: &StartMenuState, look: &KylverLook) -> El {
     let backdrop_color = launcher_scrim_color(look, state.config.backdrop_dim);
     el().key("startmenu-scrim")
+        .label("Dismiss launcher")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .fill(backdrop_color)
 }
