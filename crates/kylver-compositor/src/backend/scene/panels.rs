@@ -615,15 +615,7 @@ fn rect_covers_output(rect: Rect, logical_output_size: (u32, u32)) -> bool {
 }
 
 fn is_full_output_geometry(panel: &ShellPanelRecord, logical_output_size: (u32, u32)) -> bool {
-    let min_w = logical_output_size
-        .0
-        .saturating_sub(FULL_OUTPUT_ROUNDING_TOLERANCE)
-        .max(1);
-    let min_h = logical_output_size
-        .1
-        .saturating_sub(FULL_OUTPUT_ROUNDING_TOLERANCE)
-        .max(1);
-    panel.geometry.width >= min_w && panel.geometry.height >= min_h
+    rect_covers_output(panel_geometry_rect(panel), logical_output_size)
 }
 
 fn union_rects(rects: &[Rect]) -> Option<Rect> {

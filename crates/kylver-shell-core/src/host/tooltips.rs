@@ -64,6 +64,7 @@ impl<T: HostTransport> HostRuntime<T> {
                 panel.last_exclusive_zone = None;
                 panel.last_keyboard_mode = None;
                 panel.last_visible = None;
+                panel.last_blur_rect = None;
                 panel.in_flight_seq = None;
             }
             Err(err) => {
