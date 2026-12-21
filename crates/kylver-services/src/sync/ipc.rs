@@ -11,7 +11,8 @@ use super::{SyncRuntimeInputs, SyncService, detect_target, resolve_mode_and_acti
 enum AutoSyncDecision {
     Run,
     Defer,
-    Skip,
+    SkipPaused,
+    SkipInactive,
 }
 
 impl SyncService {
@@ -90,7 +91,8 @@ impl SyncService {
                 self.set_pending_state(target, true)?;
                 Ok(SyncRunReport::default())
             }
-            AutoSyncDecision::Skip => {
+            AutoSyncDecision::SkipPaused => Ok(SyncRunReport::default()),
+            AutoSyncDecision::SkipInactive => {
                 if target.is_some() {
                     self.set_pending_state(target, false)?;
                 }
@@ -161,11 +163,8 @@ impl SyncService {
                 state.plugins.get(id).cloned(),
             )
         };
-        if !enabled {
-            return AutoSyncDecision::Skip;
-        }
         let Some(plugin) = plugin else {
-            return AutoSyncDecision::Skip;
+            return AutoSyncDecision::SkipInactive;
         };
         let detected = detect_target(
             &plugin.manifest().detect,
@@ -205,8 +204,10 @@ impl SyncService {
 }
 
 const fn decision_for(enabled: bool, auto_sync_on_change: bool, active: bool) -> AutoSyncDecision {
-    if !enabled || !active {
-        AutoSyncDecision::Skip
+    if !active {
+        AutoSyncDecision::SkipInactive
+    } else if !enabled {
+        AutoSyncDecision::SkipPaused
     } else if auto_sync_on_change {
         AutoSyncDecision::Run
     } else {

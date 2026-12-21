@@ -77,7 +77,7 @@ impl SyncService {
             ledger.last_context_hash = Some(context_hash);
             ledger_dirty = true;
         }
-        ledger_dirty |= clear_pending(&mut ledger, target_filter, config.enabled);
+        ledger_dirty |= clear_pending(&mut ledger, target_filter, config.enabled, &outcomes);
 
         if ledger_dirty {
             self.save_ledger(ledger)?;
@@ -87,21 +87,38 @@ impl SyncService {
     }
 }
 
+fn is_blocked_outcome(outcome: &SyncTargetRunOutcome) -> bool {
+    matches!(
+        outcome.status,
+        SyncTargetState::Conflict | SyncTargetState::Error
+    )
+}
+
+fn is_target_blocked(outcomes: &[SyncTargetRunOutcome], target_id: &str) -> bool {
+    outcomes
+        .iter()
+        .any(|o| o.target_id == target_id && is_blocked_outcome(o))
+}
+
 fn clear_pending(
     ledger: &mut super::SyncLedger,
     target_filter: Option<&str>,
     enabled: bool,
+    outcomes: &[SyncTargetRunOutcome],
 ) -> bool {
     if let Some(filter) = target_filter {
-        return ledger.pending_targets.remove(filter);
+        return !is_target_blocked(outcomes, filter) && ledger.pending_targets.remove(filter);
     }
     if !enabled {
         return false;
     }
-    let cleared_global = std::mem::take(&mut ledger.pending_global);
-    let cleared_targets = !ledger.pending_targets.is_empty();
-    ledger.pending_targets.clear();
-    cleared_global || cleared_targets
+    let any_blocked = outcomes.iter().any(is_blocked_outcome);
+    let cleared_global = !any_blocked && std::mem::take(&mut ledger.pending_global);
+    let prev_len = ledger.pending_targets.len();
+    ledger
+        .pending_targets
+        .retain(|id| is_target_blocked(outcomes, id));
+    cleared_global || ledger.pending_targets.len() != prev_len
 }
 
 fn reduction_error(
