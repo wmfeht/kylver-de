@@ -53,6 +53,16 @@ pub(super) struct SpecialFrameTarget<'a> {
     pub(super) is_offscreen_capture: bool,
 }
 
+impl SpecialFrameTarget<'_> {
+    pub(super) fn record_draws(&mut self, state: &KylverState, items: &[SceneItem<'_>]) {
+        if let StageBSubmitHooks::Scanout(scanout) = &mut self.hooks
+            && let Some(contents) = scanout.contents.as_deref_mut()
+        {
+            contents.record_draws(state, items);
+        }
+    }
+}
+
 fn active_lock_cursor_surface(
     state: &KylverState,
     active_lock_client: Option<&ClientId>,
@@ -582,6 +592,7 @@ impl StageBSceneHost {
                 synced: &synced,
             },
         );
+        target.record_draws(state, &pending_items);
         let (scene_passes_encoded, used_intermediate) = self.encode_locked_passes(
             panel_host_ref,
             encoder,

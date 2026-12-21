@@ -236,6 +236,7 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
 
     fn push_wayland_surface_tree(
         &self,
+        mut contents: Option<&mut crate::presentation::FrameContents>,
         items: &mut Vec<SceneItem<'_>>,
         win_id: WindowId,
         wl_surface: &WlSurface,
@@ -252,6 +253,13 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
                 build_subsurface_quad(layout, resolved, sub_offset)
             };
             if let Some(mut quad) = quad {
+                if surf.id() == root_id
+                    && let Some(contents) = contents.take()
+                {
+                    contents
+                        .windows
+                        .push((win_id, crate::state::surface_content_commit_seq(&surf)));
+                }
                 let is_10bit = is_10bit_resolved_buffer(resolved);
                 quad.color_uniforms =
                     self.hdr_ctx
@@ -264,6 +272,7 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
 
     fn push_window_client_surfaces(
         &self,
+        contents: Option<&mut crate::presentation::FrameContents>,
         items: &mut Vec<SceneItem<'_>>,
         win_and_size: (WindowId, Size),
         surface_pose: &WindowPose,
@@ -296,12 +305,21 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
             px_per_logical: self.px_per_logical,
             snap_pixel_grid: prep.snap_pixel_grid,
         };
+        let before = items.len();
         if matches!(window, ManagedWindow::Wayland(_))
             && self.try_push_rune_window_surface(items, win_id, &wl_surface, &layout)
         {
+            if items.len() > before
+                && let Some(contents) = contents
+            {
+                contents.windows.push((
+                    win_id,
+                    crate::state::surface_content_commit_seq(&wl_surface),
+                ));
+            }
             return;
         }
-        self.push_wayland_surface_tree(items, win_id, &wl_surface, &layout);
+        self.push_wayland_surface_tree(contents, items, win_id, &wl_surface, &layout);
     }
 
     fn push_window_resize_crossfade(
@@ -603,6 +621,7 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
 
     fn emit_single_managed_window(
         &self,
+        contents: Option<&mut crate::presentation::FrameContents>,
         items: &mut Vec<SceneItem<'a>>,
         item: &OrderedVisibleWindow,
         drop_preview_emitted: &mut bool,
@@ -645,6 +664,7 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
             let mut surface_pose = prep.pose.clone();
             surface_pose.opacity = item.transparency.combined_opacity(surface_pose.opacity);
             self.push_window_client_surfaces(
+                contents,
                 items,
                 (item.id, item.committed_size),
                 &surface_pose,
@@ -657,6 +677,7 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
 
     pub(super) fn emit_managed_windows(
         &self,
+        mut contents: Option<&mut crate::presentation::FrameContents>,
         items: &mut Vec<SceneItem<'a>>,
         ordered_windows: &[OrderedVisibleWindow],
         backdrop_ctx: &PanelLayerPlanCtx<'_>,
@@ -665,6 +686,7 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
         let mut drop_preview_emitted = false;
         for item in ordered_windows {
             self.emit_single_managed_window(
+                contents.as_deref_mut(),
                 items,
                 item,
                 &mut drop_preview_emitted,
@@ -806,13 +828,20 @@ fn or_rect_outside_output(rect: Rect, logical_size: [f32; 2]) -> bool {
 /// Emits all Layer 3 managed windows back-to-front, returning whether the scroll-drag drop preview
 /// was already emitted behind the grabbed window.
 pub(super) fn emit_managed_windows_layer<'a>(
+    contents: Option<&mut crate::presentation::FrameContents>,
     items: &mut Vec<SceneItem<'a>>,
     ctx: &WindowEmitCtx<'a, '_>,
     ordered_windows: &[OrderedVisibleWindow],
     backdrop_ctx: &PanelLayerPlanCtx<'_>,
     planned_backdrops: &mut Vec<PlannedPanelBackdrop>,
 ) -> bool {
-    ctx.emit_managed_windows(items, ordered_windows, backdrop_ctx, planned_backdrops)
+    ctx.emit_managed_windows(
+        contents,
+        items,
+        ordered_windows,
+        backdrop_ctx,
+        planned_backdrops,
+    )
 }
 
 /// Emits Layer 5 `xdg_popup` trees anchored to each window's SSD content origin.

@@ -480,3 +480,36 @@ fn drm_frame_callbacks_pace_lock_surface_and_skip_desktop_windows_when_locked() 
         &state, out1
     ));
 }
+
+#[test]
+fn drm_frame_receipts_keep_output_content_and_vblank_together() {
+    use crate::presentation::{FrameContents, LastVBlankSample};
+    use kylver_core::WindowId;
+    use kylver_gpu::PanelId;
+    use std::time::Duration;
+
+    let (_display, mut state, slow, fast) = create_two_output_capture_state();
+    let sample = |sequence| LastVBlankSample {
+        sequence,
+        timestamp: Duration::from_millis(sequence),
+    };
+    let content = |id, seq| FrameContents {
+        panels: vec![(PanelId(id), seq)],
+        windows: vec![(WindowId(id), u64::from(seq))],
+    };
+    state.record_output_frame(fast, sample(10), content(1, 2));
+    state.record_output_frame(slow, sample(2), content(2, 9));
+    let previous = state.record_output_frame(fast, sample(11), content(1, 3));
+    assert_eq!(previous, content(1, 2));
+    assert_eq!(
+        state.last_output_frame(fast),
+        Some(&(sample(11), content(1, 3)))
+    );
+    assert_eq!(
+        state.last_output_frame(slow),
+        Some(&(sample(2), content(2, 9)))
+    );
+    state.clear_output_vblank(slow);
+    assert!(state.last_output_frame(slow).is_none());
+    assert_eq!(state.last_output_vblank(fast), Some(sample(11)));
+}

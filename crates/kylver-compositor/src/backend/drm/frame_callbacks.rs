@@ -393,10 +393,3 @@ pub(super) fn flush_overlay_frame_dones(state: &KylverState, dones: Vec<(PanelId
         }
     }
 }
-
-/// Flushes deferred `kylver_shell_panel_v1.frame_done` and rune-surface acknowledgements after
-/// `output_id` completes its VBlank swap.
-pub(super) fn flush_panel_frame_dones_for_output(state: &mut KylverState, _output_id: OutputId) {
-    state.shell.flush_frame_dones();
-    state.rune_surfaces.flush_frame_dones();
-}

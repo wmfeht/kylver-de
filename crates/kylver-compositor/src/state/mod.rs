@@ -532,7 +532,7 @@ pub struct KylverState {
     pub content_type_state: ContentTypeState,
     /// Most recent hardware/nested VBlank `(timestamp, sequence)` recorded per output (consumed by
     /// screen-capture protocols such as `ext_image_copy_capture_frame_v1::presentation_time`).
-    last_output_vblanks: HashMap<OutputId, LastVBlankSample>,
+    last_output_vblanks: HashMap<OutputId, (LastVBlankSample, crate::presentation::FrameContents)>,
     /// Runtime `ext-idle-notify-v1` (v2) notification timers and reference-counted inhibiting
     /// surfaces.
     pub idle_tracker: IdleTracker,

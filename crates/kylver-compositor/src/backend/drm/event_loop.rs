@@ -633,6 +633,12 @@ fn prepare_scene_for_render(rt: &mut DrmRuntime, animating: &mut bool) -> Render
     let rune_pending = rt.state.rune_surfaces.has_pending_commits();
     let shell_pending = rt.state.shell.has_pending_commits();
     let has_crossfades = rt.scene.has_active_crossfades();
+    // One render ingests all panel commits, including those for CRTCs still waiting for a flip.
+    if rune_pending || shell_pending {
+        for slot in rt.outputs.values_mut().filter(|slot| slot.is_active()) {
+            slot.needs_redraw |= rune_pending || slot_has_panel_commit_work(slot, shell_pending);
+        }
+    }
     let scene_changed = assets_changed || rune_pending || has_crossfades;
     RenderPassFlags {
         shell_pending,
@@ -761,11 +767,9 @@ fn pace_idle_client_frame_callbacks(rt: &mut DrmRuntime) {
     // Pace empty-damage visible (and actively captured off-workspace) Wayland client
     // `wl_surface.frame` callbacks per output at each output's native refresh rate so
     // mixed-refresh monitors and off-workspace toplevel screencasts never stall.
-    let any_vblank_still_pending = rt
-        .outputs
-        .values()
-        .any(|s| s.is_active() && s.vblank_pending);
-    if !any_vblank_still_pending {
+    // Submitted ring slots belong to PresentedFrame. Only hidden or unused commits remain here.
+    let unsubmitted_work = rt.outputs.values().any(|s| s.is_active() && s.needs_redraw);
+    if !unsubmitted_work {
         rt.state.shell.flush_frame_dones();
         rt.state.rune_surfaces.flush_frame_dones();
     }

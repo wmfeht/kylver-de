@@ -29,10 +29,7 @@ use super::{
         poll_drm_logind, promote_locked_frame_on_vblank, should_lock_on_vt_return,
         sync_drm_locked_frame_submitted,
     },
-    frame_callbacks::{
-        flush_overlay_frame_dones, flush_panel_frame_dones_for_output,
-        send_visible_frame_callbacks_for_output,
-    },
+    frame_callbacks::{flush_overlay_frame_dones, send_visible_frame_callbacks_for_output},
     gamma::sync_drm_gamma_and_night_light,
     input::{
         drain_pending_libinput_events, handle_drm_input, reapply_drm_keyboard_leds_on_resume,
@@ -537,6 +534,7 @@ struct VBlankPromotionResult {
     mirror_source: Option<OutputId>,
     session_lock_presented: bool,
     pending_feedbacks: Option<PendingPresentationFeedbacks>,
+    contents: Option<crate::presentation::FrameContents>,
     overlay_dones: Vec<(kylver_gpu::PanelId, u32, u32)>,
     vblank_ts: std::time::Duration,
     vblank_seq: u64,
@@ -553,7 +551,10 @@ fn promote_vblank_slot_frame(
     // Promote ONLY this output's queued framebuffer to active scanout, releasing its previous
     // on-screen buffer back to its `Swapchain` (or releasing its direct-scanout client
     // `wl_buffer`) strictly after VBlank swap.
+    let mut contents = None;
     let pending_feedbacks = if let Some(mut promoted) = slot.pending_frame.take() {
+        promoted.receipts.release();
+        contents = Some(std::mem::take(&mut promoted.contents));
         let feedbacks = std::mem::take(&mut promoted.feedbacks);
         slot.current_frame = Some(promoted);
         Some(feedbacks)
@@ -603,6 +604,7 @@ fn promote_vblank_slot_frame(
         mirror_source: slot.mirror_of,
         session_lock_presented,
         pending_feedbacks,
+        contents,
         overlay_dones: std::mem::take(&mut slot.pending_overlay_frame_dones),
         vblank_ts,
         vblank_seq,
@@ -658,15 +660,23 @@ fn handle_drm_vblank(rt: &mut DrmRuntime, crtc: crtc::Handle, meta: Option<DrmEv
         .and_then(|output_id| rt.outputs.get_mut(&output_id))
         .map(|slot| promote_vblank_slot_frame(slot, meta, clk_id, sched_cfg));
 
-    if let Some(result) = promotion {
+    if let Some(mut result) = promotion {
         let output_id = result.output_id;
         let mirror_source = result.mirror_source;
         if result.session_lock_presented {
             session_lock_presented_output = Some(output_id);
         }
-        rt.state.record_presented_frame();
-        rt.state
-            .record_output_vblank(output_id, result.vblank_ts, result.vblank_seq);
+        if let Some(contents) = result.contents.take() {
+            rt.state.record_presented_frame();
+            let sample = LastVBlankSample {
+                timestamp: result.vblank_ts,
+                sequence: result.vblank_seq,
+            };
+            let previous = rt.state.record_output_frame(output_id, sample, contents);
+            if let Some(slot) = rt.outputs.get_mut(&output_id) {
+                slot.rendered = previous;
+            }
+        }
         let overlay_dones = result.overlay_dones;
         deliver_vblank_presentation_feedback(
             &rt.state,
@@ -677,7 +687,6 @@ fn handle_drm_vblank(rt: &mut DrmRuntime, crtc: crtc::Handle, meta: Option<DrmEv
         );
         send_visible_frame_callbacks_for_output(&rt.state, output_id, mirror_source);
         flush_overlay_frame_dones(&rt.state, overlay_dones);
-        flush_panel_frame_dones_for_output(&mut rt.state, output_id);
         rt.wgpu_maintenance.mark_dirty();
     }
 

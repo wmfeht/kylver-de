@@ -126,6 +126,7 @@ fn test_panel_view(model: &TestPanelModel, _: &mut Cx<TestPanelModel>) -> El {
 struct MockShellClient {
     compositor: Option<WlCompositor>,
     manager: Option<KylverShellManagerV1>,
+    frame_dones: Vec<(KylverShellPanelV1, u32, u32)>,
 }
 
 delegate_dispatch!(MockShellClient: [WlRegistry: ()] => TestDispatch);
@@ -158,7 +159,25 @@ delegate_noop!(MockShellClient: ignore WlCompositor);
 delegate_noop!(MockShellClient: ignore WlRegion);
 delegate_noop!(MockShellClient: ignore WlSurface);
 delegate_noop!(MockShellClient: ignore KylverShellManagerV1);
-delegate_noop!(MockShellClient: ignore KylverShellPanelV1);
+delegate_dispatch!(MockShellClient: [KylverShellPanelV1: ()] => TestDispatch);
+
+impl HandleEvent<KylverShellPanelV1> for MockShellClient {
+    fn handle(
+        &mut self,
+        event: kylver_protocol::wayland::client::kylver_shell_panel_v1::Event,
+        (): &(),
+        (panel, _): (&KylverShellPanelV1, &QueueHandle<Self>),
+    ) {
+        use kylver_protocol::wayland::client::kylver_shell_panel_v1::Event;
+        if let Event::FrameDone {
+            slot_idx,
+            frame_seq,
+        } = event
+        {
+            self.frame_dones.push((panel.clone(), slot_idx, frame_seq));
+        }
+    }
+}
 
 /// Reusable Wayland client binding `wl_compositor`, `wl_subcompositor`, `wl_shm`, and
 /// `xdg_wm_base` for headless SHM + XDG toplevel scene tests.

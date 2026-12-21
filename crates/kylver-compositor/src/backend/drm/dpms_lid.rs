@@ -552,9 +552,9 @@ fn finalize_powered_off_slots(
     }
     flush_overlay_frame_dones(&rt.state, pending_overlay_dones);
     rt.overlay_fb_cache.clear();
-    rt.state.shell.flush_frame_dones();
-    rt.state.rune_surfaces.flush_frame_dones();
     if !rt.outputs.values().any(DrmOutputSlot::is_active) {
+        rt.state.shell.flush_frame_dones();
+        rt.state.rune_surfaces.flush_frame_dones();
         signal_all_surface_explicit_sync_points(&rt.state);
         rt.state.ack_headless_shell_frames();
     }
