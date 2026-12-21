@@ -30,8 +30,12 @@ mod modals_and_pickers;
 mod monitor_and_perf;
 #[path = "bundled_extensions/network_bluetooth_power.rs"]
 mod network_bluetooth_power;
+#[path = "bundled_extensions/notifications.rs"]
+mod notifications;
 #[path = "bundled_extensions/tray.rs"]
 mod tray;
+#[path = "bundled_extensions/wallpaper_picker_library.rs"]
+mod wallpaper_picker_library;
 #[path = "bundled_extensions/workspaces_and_media.rs"]
 mod workspaces_and_media;
 
@@ -351,6 +355,27 @@ impl HostBridge for RealisticMockHostBridge {
         state.notification_call(ext_id, "toggle_dnd");
         state.dnd = !state.dnd;
         Ok(state.dnd)
+    }
+
+    fn notifications_dismiss(&self, ext_id: &str, id: Option<u32>) -> HostResult<bool> {
+        Ok(self
+            .lock_state()
+            .notification_call(ext_id, format!("dismiss:{id:?}"))
+            .dismiss_notification(id))
+    }
+
+    fn notifications_mark_read(&self, ext_id: &str, id: u32) -> HostResult<bool> {
+        Ok(self
+            .lock_state()
+            .notification_call(ext_id, format!("mark_read:{id}"))
+            .mark_read(id))
+    }
+
+    fn notifications_mark_read_ids(&self, ext_id: &str, ids: &[u32]) -> HostResult<usize> {
+        Ok(self
+            .lock_state()
+            .notification_call(ext_id, format!("mark_read_ids:{ids:?}"))
+            .mark_read_ids(ids))
     }
 
     fn notifications_mark_all_read(&self, ext_id: &str) -> HostResult<()> {

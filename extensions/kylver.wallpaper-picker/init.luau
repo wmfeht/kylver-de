@@ -193,6 +193,57 @@ local function fetch_wallpaper_mode(): string
 	return "same"
 end
 
+local function normalize_string_list(raw: any): { string }
+	local out: { string } = {}
+	if type(raw) ~= "table" then
+		return out
+	end
+	for _, item in ipairs(raw :: { any }) do
+		if type(item) == "string" and item ~= "" then
+			table.insert(out, item)
+		end
+	end
+	return out
+end
+
+local function fetch_wallpaper_dirs(): {
+	dirs: { string },
+	user_dirs: { string },
+	primary_dir: string?,
+	can_choose_image: boolean,
+	can_open_folder: boolean,
+}
+	local ok, result = pcall(shell.theme.wallpaper_dirs)
+	if not ok or type(result) ~= "table" then
+		return {
+			dirs = {},
+			user_dirs = {},
+			primary_dir = nil,
+			can_choose_image = false,
+			can_open_folder = false,
+		}
+	end
+	local primary = if type(result.primary_dir) == "string" and result.primary_dir ~= ""
+		then result.primary_dir
+		else nil
+	return {
+		dirs = normalize_string_list(result.dirs),
+		user_dirs = normalize_string_list(result.user_dirs),
+		primary_dir = primary,
+		can_choose_image = result.can_choose_image == true,
+		can_open_folder = result.can_open_folder == true,
+	}
+end
+
+local function apply_wallpaper_dirs(state: WallpaperPickerState)
+	local info = fetch_wallpaper_dirs()
+	state.wallpaper_dirs = info.dirs
+	state.user_wallpaper_dirs = info.user_dirs
+	state.primary_wallpaper_dir = info.primary_dir
+	state.can_choose_image = info.can_choose_image
+	state.can_open_folder = info.can_open_folder
+end
+
 local function fetch_output_names(): { string }
 	local out: { string } = {}
 	local ok, result = pcall(shell.monitor.call, "outputs", nil)
@@ -253,11 +304,13 @@ function M.init(ctx: any): WallpaperPickerState
 	shell.on("background.changed")
 	shell.on("theme.changed")
 	shell.on("theme.thumbnail_ready")
+	shell.on("theme.wallpaper_imported")
 	shell.on(THUMB_FALLBACK_TOPIC)
 
 	local opts: BackgroundsOpts = {}
 	local wallpapers = fetch_wallpapers(opts)
 	local outputs = fetch_output_names()
+	local dir_info = fetch_wallpaper_dirs()
 	return {
 		wallpapers = wallpapers,
 		selected = find_active_index(wallpapers),
@@ -271,6 +324,11 @@ function M.init(ctx: any): WallpaperPickerState
 		mode = fetch_wallpaper_mode(),
 		outputs = outputs,
 		target_output = resolve_initial_target(outputs, nil),
+		wallpaper_dirs = dir_info.dirs,
+		user_wallpaper_dirs = dir_info.user_dirs,
+		primary_wallpaper_dir = dir_info.primary_dir,
+		can_choose_image = dir_info.can_choose_image,
+		can_open_folder = dir_info.can_open_folder,
 	}
 end
 
@@ -297,6 +355,7 @@ function M.on_open(state: WallpaperPickerState, args: any, modal_ctx: any): any
 	state.drag_start_index = nil
 	state.mode = fetch_wallpaper_mode()
 	state.outputs = fetch_output_names()
+	apply_wallpaper_dirs(state)
 	local opened_mon = if type(modal_ctx) == "table" and type(modal_ctx.monitor_name) == "string"
 		then modal_ctx.monitor_name
 		else nil
@@ -368,6 +427,12 @@ function M.on_action(state: WallpaperPickerState, action_id: string, payload: an
 		return
 	elseif action_id == "close_picker" then
 		pcall(shell.ui.close_modal, MODAL_ID, "escape")
+		return
+	elseif action_id == "choose_image" then
+		pcall(shell.theme.choose_wallpaper_image)
+		return
+	elseif action_id == "open_folder" then
+		pcall(shell.theme.open_wallpaper_folder)
 		return
 	elseif action_id == "select_card" then
 		if type(payload) ~= "table" or type(payload.index) ~= "number" then
@@ -475,6 +540,14 @@ function M.on_event(state: WallpaperPickerState, topic: string, payload: any)
 		else
 			state.selected = find_active_index(state.wallpapers)
 		end
+		prefetch_window(state)
+	elseif topic == "theme.wallpaper_imported" then
+		state.wallpapers = fetch_wallpapers(state.query_opts)
+		local imported_path = if type(payload) == "table" and type(payload.path) == "string"
+			then payload.path
+			else nil
+		local imported_idx = find_index_by_path(state.wallpapers, imported_path)
+		state.selected = if imported_idx ~= nil then imported_idx else find_active_index(state.wallpapers)
 		prefetch_window(state)
 	elseif topic == "theme.thumbnail_ready" then
 		if

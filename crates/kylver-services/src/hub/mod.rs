@@ -115,6 +115,7 @@ struct ServiceHubInner {
     clock_seconds_needed: AtomicBool,
     clock_wake: tokio::sync::Notify,
     theme: ThemeService,
+    wallpaper_catalog: Mutex<Vec<PathBuf>>,
     decorations: Mutex<kylver_luau::DecorationPluginRegistry>,
     icon_cache: Arc<XdgIconCache>,
     tray: TrayService,

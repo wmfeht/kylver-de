@@ -38,7 +38,7 @@ pub(super) struct MockHostState {
     charge_limit_percent: u32,
     top_up_active: bool,
     pub(super) dnd: bool,
-    unread_count: u32,
+    pub(super) unread_count: u32,
     pub(super) history: Vec<Value>,
     // Bluetooth state
     pub(super) bt_powered: bool,
@@ -58,6 +58,8 @@ pub(super) struct MockHostState {
     pub(super) themes: Vec<Value>,
     pub(super) active_theme: String,
     pub(super) preview_theme: Option<String>,
+    pub(super) wallpapers: Option<Vec<Value>>,
+    pub(super) wallpaper_dirs_info: Option<Value>,
     // Compositor Night Light, brightness, XKB, Caps Lock
     pub(super) night_light_enabled: bool,
     night_light_kelvin: u32,
@@ -71,7 +73,7 @@ pub(super) struct MockHostState {
     pub(super) configs: BTreeMap<String, Value>,
     pub(super) service_calls: Vec<(String, ServiceDomain, String, Value)>,
     pub(super) ui_commands: Vec<(String, UiCommand)>,
-    notification_calls: Vec<(String, String)>,
+    pub(super) notification_calls: Vec<(String, String)>,
 }
 
 #[derive(Default)]

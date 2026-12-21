@@ -258,16 +258,96 @@ local function apply_event_payload(state: NotificationsState, payload: any): boo
 	return update_fingerprint(state)
 end
 
-local function handle_panel_opened(state: NotificationsState)
-	state.panel_open = true
-	local ok_mark = pcall(shell.notifications.mark_all_read)
-	if ok_mark then
+local function record_viewed_ids(state: NotificationsState)
+	if not state.panel_open then
+		return
+	end
+	for _, item in ipairs(state.history) do
+		if not item.read then
+			state.viewed_ids[item.id] = true
+		end
+	end
+end
+
+local function mark_item_read_local(state: NotificationsState, id: number): boolean
+	state.viewed_ids[id] = nil
+	for _, item in ipairs(state.history) do
+		if item.id == id and not item.read then
+			item.read = true
+			state.unread_count = math.max(0, state.unread_count - 1)
+			return true
+		end
+	end
+	return false
+end
+
+local function mark_item_read(state: NotificationsState, id: number): boolean
+	local ok, marked = pcall(shell.notifications.mark_read, id)
+	if ok and marked == true then
+		mark_item_read_local(state, id)
+		update_fingerprint(state)
+		return true
+	end
+	return false
+end
+
+local function mark_all_items_read(state: NotificationsState): boolean
+	local ok = pcall(shell.notifications.mark_all_read)
+	if ok then
 		state.unread_count = 0
+		state.viewed_ids = {}
 		for _, item in ipairs(state.history) do
 			item.read = true
 		end
+		update_fingerprint(state)
 	end
-	refresh_all(state)
+	return ok
+end
+
+local function handle_panel_opened(state: NotificationsState, should_refresh: boolean)
+	state.panel_open = true
+	if should_refresh then
+		refresh_all(state)
+	end
+	record_viewed_ids(state)
+end
+
+local function handle_panel_closed(state: NotificationsState)
+	state.panel_open = false
+	state.saw_host_panel_open = false
+	state.panel_open_by_monitor = {}
+
+	local unread_by_id: { [number]: boolean } = {}
+	for _, item in ipairs(state.history) do
+		if not item.read then
+			unread_by_id[item.id] = true
+		end
+	end
+
+	local ids_to_mark: { number } = {}
+	for id, viewed in pairs(state.viewed_ids) do
+		if viewed and unread_by_id[id] then
+			table.insert(ids_to_mark, id)
+		end
+	end
+	state.viewed_ids = {}
+
+	if #ids_to_mark == 0 then
+		return
+	end
+
+	table.sort(ids_to_mark)
+	local ok, marked = pcall(shell.notifications.mark_read_ids, ids_to_mark)
+	if ok and type(marked) == "number" and marked > 0 then
+		if marked == #ids_to_mark then
+			for _, id in ipairs(ids_to_mark) do
+				mark_item_read_local(state, id)
+			end
+			update_fingerprint(state)
+		else
+			refresh_all(state)
+		end
+	end
 end
 
 local function remove_local_history_id(state: NotificationsState, id: number)
@@ -284,6 +364,7 @@ local function remove_local_history_id(state: NotificationsState, id: number)
 	state.history = next_hist
 	state.unread_count = unread
 	state.active_ids[id] = nil
+	state.viewed_ids[id] = nil
 end
 
 local function set_dnd_state(state: NotificationsState, desired: boolean?)
@@ -320,7 +401,9 @@ function M.init(ctx: InitCtx): NotificationsState
 		muted_apps = {},
 		history = {},
 		collapsed_groups = {},
+		viewed_ids = {},
 		panel_open = false,
+		saw_host_panel_open = false,
 		panel_open_by_monitor = {},
 		fingerprint = "",
 		destroyed = false,
@@ -339,6 +422,8 @@ function M.render_bar(state: NotificationsState, monitor_ctx: MonitorCtx): ViewN
 	local mon = if type(monitor_ctx.monitor_name) == "string" and monitor_ctx.monitor_name ~= ""
 		then monitor_ctx.monitor_name
 		else "primary"
+	local was_open = state.panel_open
+	local was_host_open = state.panel_open_by_monitor[mon] == true
 	state.panel_open_by_monitor[mon] = monitor_ctx.panel_open == true
 	local any_open = false
 	for _, open in pairs(state.panel_open_by_monitor) do
@@ -347,7 +432,14 @@ function M.render_bar(state: NotificationsState, monitor_ctx: MonitorCtx): ViewN
 			break
 		end
 	end
-	state.panel_open = any_open
+	if any_open then
+		state.saw_host_panel_open = true
+		if not was_open then
+			handle_panel_opened(state, false)
+		end
+	elseif state.saw_host_panel_open or (was_host_open and was_open) then
+		handle_panel_closed(state)
+	end
 	return Panel.render_bar(state, monitor_ctx)
 end
 
@@ -355,6 +447,7 @@ function M.render_panel(state: NotificationsState, panel_ctx: PanelCtx): ViewNod
 	if state.destroyed then
 		return nil
 	end
+	record_viewed_ids(state)
 	return Panel.render(state, panel_ctx, nil)
 end
 
@@ -369,9 +462,9 @@ function M.on_action(state: NotificationsState, action_id: string, payload: Json
 		local next_open = not state.panel_open
 		pcall(shell.ui.toggle_panel, EXT_ID, monitor)
 		if next_open then
-			handle_panel_opened(state)
+			handle_panel_opened(state, true)
 		else
-			state.panel_open = false
+			handle_panel_closed(state)
 		end
 	elseif action_id == "toggle_dnd" then
 		local desired: boolean? = nil
@@ -417,16 +510,29 @@ function M.on_action(state: NotificationsState, action_id: string, payload: Json
 	elseif action_id == "invoke_notification" then
 		local id = if type(payload) == "table" then tonumber(p.id) else tonumber(payload)
 		if id ~= nil then
-			pcall(shell.notifications.invoke, math.floor(id))
+			local nid = math.floor(id)
+			pcall(shell.notifications.invoke, nid)
+			mark_item_read(state, nid)
 			refresh_all(state)
 		end
 	elseif action_id == "invoke_action" then
 		local id = tonumber(p.id)
 		local key = p.key
 		if id ~= nil and type(key) == "string" and key ~= "" then
-			pcall(shell.notifications.invoke_action, math.floor(id), key)
+			local nid = math.floor(id)
+			pcall(shell.notifications.invoke_action, nid, key)
+			mark_item_read(state, nid)
 			refresh_all(state)
 		end
+	elseif action_id == "mark_read" then
+		local id = if type(payload) == "table" then tonumber(p.id) else tonumber(payload)
+		if id ~= nil then
+			mark_item_read(state, math.floor(id))
+			refresh_all(state)
+		end
+	elseif action_id == "mark_all_read" then
+		mark_all_items_read(state)
+		refresh_all(state)
 	elseif action_id == "remove_history" then
 		local id = if type(payload) == "table" then tonumber(p.id) else tonumber(payload)
 		if id ~= nil then
@@ -442,6 +548,7 @@ function M.on_action(state: NotificationsState, action_id: string, payload: Json
 		if ok then
 			state.history = {}
 			state.unread_count = 0
+			state.viewed_ids = {}
 		end
 		refresh_all(state)
 	elseif action_id == "toggle_app_muted" then
@@ -465,7 +572,7 @@ function M.on_action(state: NotificationsState, action_id: string, payload: Json
 	elseif action_id == "panel_key" or action_id == "key" then
 		local key = if type(payload) == "table" then tostring(p.key or "") else tostring(payload or "")
 		if key == "Escape" then
-			state.panel_open = false
+			handle_panel_closed(state)
 			pcall(shell.ui.close_panel, EXT_ID)
 		elseif key == "d" or key == "D" then
 			set_dnd_state(state, nil)
@@ -504,9 +611,9 @@ function M.on_ipc(state: NotificationsState, action: string, args: { JsonValue }
 	elseif action == "toggle" then
 		local next_open = not state.panel_open
 		if next_open then
-			handle_panel_opened(state)
+			handle_panel_opened(state, true)
 		else
-			state.panel_open = false
+			handle_panel_closed(state)
 		end
 		pcall(shell.ui.toggle_panel, EXT_ID, nil)
 		return { ok = true, open = state.panel_open }
@@ -518,6 +625,7 @@ function M.on_ipc(state: NotificationsState, action: string, args: { JsonValue }
 		if ok then
 			state.history = {}
 			state.unread_count = 0
+			state.viewed_ids = {}
 		end
 		refresh_all(state)
 		return { ok = ok, history_count = #state.history }
@@ -525,6 +633,9 @@ function M.on_ipc(state: NotificationsState, action: string, args: { JsonValue }
 		local raw_id = tonumber(args[1])
 		local id: number? = if raw_id ~= nil then math.floor(raw_id) else nil
 		local ok, res = pcall(shell.notifications.dismiss, id)
+		if ok and res == true and id ~= nil then
+			mark_item_read(state, id)
+		end
 		refresh_all(state)
 		return { ok = ok, dismissed = res == true }
 	end

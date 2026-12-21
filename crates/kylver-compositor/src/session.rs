@@ -10,7 +10,7 @@
 use std::{collections::BTreeMap, io::ErrorKind, path::Path, process::Stdio, time::Duration};
 
 use smithay::reexports::rustix::event::{PollFd, PollFlags, Timespec, poll as rustix_poll};
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::signals::{ReceivedSignal, ShutdownSignalWatcher};
 
@@ -684,8 +684,8 @@ impl<R: CommandRunner> SessionSupervisorBootstrap<R> {
     ///
     /// # Errors
     /// Returns an error if `kylver-session.target` is selected for systemd supervision but
-    /// `systemctl --user start` fails to enqueue the target (teardown is still performed before
-    /// returning the error).
+    /// `systemctl --user start` fails to enqueue the target, or if `kylver.service` enters the
+    /// `failed` state (teardown is still performed before returning the error).
     pub fn run_with_env_and_signals(
         &self,
         inherited_env: &BTreeMap<String, String>,
@@ -739,8 +739,15 @@ impl<R: CommandRunner> SessionSupervisorBootstrap<R> {
             target = KYLVER_SESSION_TARGET,
             "started systemd user session; monitoring {KYLVER_COMPOSITOR_SERVICE}"
         );
-        self.wait_for_service_exit(signals);
+        let exit_outcome = self.wait_for_service_exit(signals);
         self.teardown_systemd_session();
+        if exit_outcome == ServiceExitOutcome::Failed {
+            let message = format!(
+                "{KYLVER_COMPOSITOR_SERVICE} entered failed state; inspect logs with `journalctl --user -u {KYLVER_COMPOSITOR_SERVICE}` or run standalone with `kylver --session --no-systemd`"
+            );
+            error!("{message}");
+            anyhow::bail!("{message}");
+        }
         Ok(SessionEntryAction::ManagedSessionCompleted)
     }
 
@@ -799,14 +806,14 @@ impl<R: CommandRunner> SessionSupervisorBootstrap<R> {
         );
     }
 
-    fn wait_for_service_exit(&self, signals: Option<&ShutdownSignalWatcher>) {
+    fn wait_for_service_exit(&self, signals: Option<&ShutdownSignalWatcher>) -> ServiceExitOutcome {
         let mut seen_started = false;
         let mut startup_polls: u32 = 0;
 
         loop {
             if let Some(sig) = signals.and_then(ShutdownSignalWatcher::drain_signal) {
                 info!(signal = %sig, "received shutdown signal during managed session; stopping target");
-                return;
+                return ServiceExitOutcome::Completed;
             }
 
             match self.query_compositor_active_state() {
@@ -815,30 +822,30 @@ impl<R: CommandRunner> SessionSupervisorBootstrap<R> {
                 }
                 ServiceLifecycleState::Failed => {
                     warn!("{KYLVER_COMPOSITOR_SERVICE} entered failed state; tearing down session");
-                    return;
+                    return ServiceExitOutcome::Failed;
                 }
                 ServiceLifecycleState::Deactivating => {
                     info!("{KYLVER_COMPOSITOR_SERVICE} is stopping; tearing down session");
-                    return;
+                    return ServiceExitOutcome::Completed;
                 }
                 ServiceLifecycleState::Inactive => {
                     startup_polls = startup_polls.saturating_add(1);
                     if seen_started || startup_polls >= STARTUP_TRANSITION_GRACE_POLLS {
                         info!("{KYLVER_COMPOSITOR_SERVICE} exited; tearing down session");
-                        return;
+                        return ServiceExitOutcome::Completed;
                     }
                 }
                 ServiceLifecycleState::Unknown => {
                     warn!(
                         "lost contact with systemd --user while monitoring {KYLVER_COMPOSITOR_SERVICE}"
                     );
-                    return;
+                    return ServiceExitOutcome::Completed;
                 }
             }
 
             if let Some(sig) = wait_for_signal_or_interval(signals, self.config.poll_interval) {
                 info!(signal = %sig, "received shutdown signal during managed session; stopping target");
-                return;
+                return ServiceExitOutcome::Completed;
             }
         }
     }
@@ -924,6 +931,12 @@ enum ServiceLifecycleState {
     Unknown,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ServiceExitOutcome {
+    Completed,
+    Failed,
+}
+
 fn wait_for_signal_or_interval(
     signals: Option<&ShutdownSignalWatcher>,
     interval: Duration,
@@ -982,7 +995,7 @@ pub fn capture_bootstrap_env_from_process() -> BTreeMap<String, String> {
 ///
 /// # Errors
 /// Returns an error if `kylver-session.target` is selected for systemd supervision but cannot be
-/// started.
+/// started, or if `kylver.service` enters the `failed` state.
 pub fn run_session_entry(
     allow_systemd: bool,
     signals: Option<&ShutdownSignalWatcher>,
@@ -1437,6 +1450,52 @@ mod tests {
         assert_eq!(calls.len(), 6);
         assert_eq!(&calls[4].args[..2], &["--user", "stop"]);
         assert_eq!(&calls[5].args[..2], &["--user", "unset-environment"]);
+    }
+
+    #[test]
+    fn bootstrap_errors_with_recovery_guidance_when_compositor_service_fails() {
+        for states in [vec!["failed\n"], vec!["activating\n", "failed\n"]] {
+            let mut responses = vec![
+                ok_out("[Unit]\nDescription=Kylver\n"), // cat kylver.service
+                ok_out(""),                             // set-environment
+                ok_out(""),                             // reset-failed
+                ok_out(""),                             // start --no-block kylver-session.target
+            ];
+            let state_count = states.len();
+            for state in states {
+                responses.push(ok_out(state));
+            }
+            responses.push(ok_out("")); // teardown stop targets
+            responses.push(ok_out("")); // teardown unset-environment
+
+            let bootstrap = SessionSupervisorBootstrap::with_runner(
+                SessionBootstrapConfig {
+                    allow_systemd: true,
+                    poll_interval: Duration::ZERO,
+                    command_timeout: SESSION_COMMAND_TIMEOUT,
+                },
+                MockRunner::with_responses(responses),
+            );
+
+            let err = bootstrap
+                .run_with_env_and_signals(&BTreeMap::new(), None)
+                .expect_err("failed kylver.service must return Err, not ManagedSessionCompleted");
+            let message = err.to_string();
+            assert!(message.contains(KYLVER_COMPOSITOR_SERVICE), "{message}");
+            assert!(
+                message.contains("journalctl --user -u kylver.service"),
+                "{message}"
+            );
+            assert!(
+                message.contains("kylver --session --no-systemd"),
+                "{message}"
+            );
+
+            let calls = bootstrap.runner.calls();
+            let teardown_start = 4 + state_count;
+            assert_eq!(calls.len(), teardown_start + 2);
+            assert_teardown(&calls[teardown_start], &calls[teardown_start + 1]);
+        }
     }
 
     #[test]

@@ -4,7 +4,8 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
-use std::sync::{Mutex, Weak};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 
 use kylver_luau::{ExtensionManager, HostError, HostResult, ServiceDomain};
 use kylver_protocol::ipc::{ControlRequest, ControlResponse, WallpaperCommand, send_request};
@@ -51,6 +52,9 @@ impl RealHostBridge {
                 Some(path) => json!(path),
                 None => Value::Null,
             }),
+            "wallpaper_dirs" => Ok(self.wallpaper_dirs_info()),
+            "choose_wallpaper_image" => self.choose_wallpaper_image(),
+            "open_wallpaper_folder" => self.open_wallpaper_folder(),
             "wallpaper_mode" => Ok(json!(self.hub.wallpaper_mode().as_str())),
             "set_wallpaper_mode" => self.set_wallpaper_mode(&params),
             "set_background" => self.set_background(&params),
@@ -214,6 +218,87 @@ impl RealHostBridge {
         }))
     }
 
+    fn wallpaper_dirs_info(&self) -> Value {
+        let dirs: Vec<String> = self
+            .hub
+            .wallpaper_dirs()
+            .into_iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        let user_dirs: Vec<String> = self
+            .hub
+            .user_wallpaper_dirs()
+            .into_iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        let primary_dir = user_dirs.first().cloned();
+        let can_open_folder = primary_dir.is_some();
+        let can_choose_image = can_open_folder
+            && !self.offline_io_sandbox
+            && kylver_services::has_session_bus_env()
+            && self
+                .try_block_on_timeout(
+                    std::time::Duration::from_millis(500),
+                    "theme.wallpaper_dirs",
+                    kylver_services::file_chooser_available(),
+                )
+                .unwrap_or(false);
+        json!({
+            "dirs": dirs,
+            "user_dirs": user_dirs,
+            "primary_dir": primary_dir,
+            "can_choose_image": can_choose_image,
+            "can_open_folder": can_open_folder,
+        })
+    }
+
+    fn open_wallpaper_folder(&self) -> HostResult<Value> {
+        let dir = self.hub.primary_wallpaper_dir().ok_or_else(|| {
+            HostError::OperationFailed("no user wallpaper directory configured".to_owned())
+        })?;
+        std::fs::create_dir_all(&dir).map_err(|err| {
+            HostError::OperationFailed(format!(
+                "failed to create wallpaper directory {}: {err}",
+                dir.display()
+            ))
+        })?;
+        let dir_str = dir.to_string_lossy().into_owned();
+        self.dispatcher
+            .dispatch(ShellAction::OpenFile(dir_str.clone()));
+        Ok(json!({ "ok": true, "path": dir_str }))
+    }
+
+    fn choose_wallpaper_image(&self) -> HostResult<Value> {
+        if self.hub.primary_wallpaper_dir().is_none() {
+            return Ok(json!({ "ok": false, "reason": "no_wallpaper_dir" }));
+        }
+        if self.offline_io_sandbox || !kylver_services::has_session_bus_env() {
+            return Ok(json!({ "ok": false, "reason": "portal_unavailable" }));
+        }
+        if self
+            .choosing_wallpaper
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Ok(json!({ "ok": false, "reason": "already_open" }));
+        }
+
+        let seq = self.file_chooser_counter.fetch_add(1, Ordering::Relaxed);
+        let job = WallpaperChooserJob {
+            hub: self.hub.clone(),
+            weak_ext: self
+                .extensions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone(),
+            dispatcher: self.dispatcher.clone(),
+            flag: Arc::clone(&self.choosing_wallpaper),
+            token: format!("kylver_wp_{}_{seq}", std::process::id()),
+        };
+        self.hub.spawn_task(run_wallpaper_file_chooser(job));
+        Ok(json!({ "ok": true, "started": true }))
+    }
+
     fn prefetch_thumbnails(&self, params: &Value) -> HostResult<Value> {
         let (paths, max_px) = extract_prefetch_args(params);
         let queued = paths.len();
@@ -231,7 +316,7 @@ impl RealHostBridge {
                             "source_path": ready.source_path.to_string_lossy(),
                             "thumbnail_path": ready.thumbnail_path.to_string_lossy(),
                         });
-                        notify_thumbnail(&ext_arc, &dispatcher, payload);
+                        notify_theme_event(&ext_arc, &dispatcher, "theme.thumbnail_ready", payload);
                     }
                 });
         }
@@ -259,9 +344,63 @@ impl RealHostBridge {
     }
 }
 
-fn notify_thumbnail(
+struct ResetFlagGuard(Arc<AtomicBool>);
+
+impl Drop for ResetFlagGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+struct WallpaperChooserJob {
+    hub: kylver_services::ServiceHub,
+    weak_ext: Option<Weak<Mutex<ExtensionManager>>>,
+    dispatcher: ShellDispatcher,
+    flag: Arc<AtomicBool>,
+    token: String,
+}
+
+async fn run_wallpaper_file_chooser(job: WallpaperChooserJob) {
+    let _reset = ResetFlagGuard(job.flag);
+    let picked = match kylver_services::choose_wallpaper_image_via_portal(&job.token).await {
+        Ok(Some(path)) => path,
+        Ok(None) => return,
+        Err(err) => {
+            tracing::warn!(target: LOG_TARGET, error = %err, "wallpaper file chooser failed");
+            return;
+        }
+    };
+    let import_hub = job.hub.clone();
+    let dest = match job
+        .hub
+        .spawn_blocking(move || import_hub.import_wallpaper(&picked))
+        .await
+    {
+        Ok(Ok(path)) => path,
+        Ok(Err(err)) => {
+            tracing::warn!(target: LOG_TARGET, error = %err, "failed to import chosen wallpaper");
+            return;
+        }
+        Err(err) => {
+            tracing::warn!(target: LOG_TARGET, error = %err, "wallpaper import task failed");
+            return;
+        }
+    };
+    if let Some(ext_arc) = job.weak_ext.as_ref().and_then(Weak::upgrade) {
+        let payload = json!({ "path": dest.to_string_lossy() });
+        notify_theme_event(
+            &ext_arc,
+            &job.dispatcher,
+            "theme.wallpaper_imported",
+            payload,
+        );
+    }
+}
+
+fn notify_theme_event(
     ext_arc: &Mutex<ExtensionManager>,
     dispatcher: &ShellDispatcher,
+    topic: &str,
     payload: Value,
 ) {
     let handles = match catch_unwind(AssertUnwindSafe(|| {
@@ -274,12 +413,13 @@ fn notify_thumbnail(
         Err(err_payload) => {
             tracing::error!(target: LOG_TARGET,
                 panic = %panic_payload_message(err_payload.as_ref()),
-                "isolated panic reading extension handles for theme.thumbnail_ready"
+                topic,
+                "isolated panic reading extension handles for theme event"
             );
             return;
         }
     };
-    super::service_events::fan_out_event(&handles, "theme.thumbnail_ready", &payload, dispatcher);
+    super::service_events::fan_out_event(&handles, topic, &payload, dispatcher);
 }
 
 fn extract_background_query(params: &Value) -> (Option<&str>, bool) {
