@@ -61,18 +61,27 @@ pub(in crate::host) fn pinned_items(host: &LiveSettingsHost) -> Vec<PinnedItemSu
                 out.push(PinnedItemSummary {
                     id: id.clone(),
                     label: display,
+                    folder_id: None,
+                    folder_name: None,
                 });
             }
-            PinEntry::Folder { name, items, .. } => {
+            PinEntry::Folder {
+                id: folder_id,
+                name,
+                items,
+                ..
+            } => {
                 for child in items {
                     let display = child
                         .label
                         .clone()
                         .filter(|s| !s.trim().is_empty())
-                        .unwrap_or_else(|| format!("{} / {}", name, format_pin_label(&child.id)));
+                        .unwrap_or_else(|| format_pin_label(&child.id));
                     out.push(PinnedItemSummary {
                         id: child.id.clone(),
                         label: display,
+                        folder_id: Some(folder_id.clone()),
+                        folder_name: Some(name.clone()),
                     });
                 }
             }
@@ -82,11 +91,30 @@ pub(in crate::host) fn pinned_items(host: &LiveSettingsHost) -> Vec<PinnedItemSu
 }
 
 pub(in crate::host) fn unpin_item(host: &LiveSettingsHost, id: &str) -> HostResult {
+    update_pins(host, |store| store.unpin(id))
+}
+
+pub(in crate::host) fn move_pin(host: &LiveSettingsHost, id: &str, delta: isize) -> HostResult {
+    update_pins(host, |store| store.move_within_container(id, delta))
+}
+
+pub(in crate::host) fn reorder_pin(
+    host: &LiveSettingsHost,
+    id: &str,
+    target_id: &str,
+    after: bool,
+) -> HostResult {
+    update_pins(host, |store| {
+        store.place_relative_to_item(id, target_id, after)
+    })
+}
+
+fn update_pins(host: &LiveSettingsHost, mutate: impl FnOnce(&mut PinStore) -> bool) -> HostResult {
     let Some(path) = host.service_paths.pins.as_deref() else {
         return Err("Could not determine pins.toml path".to_owned());
     };
     let mut store = PinStore::load_or_default(path);
-    if store.unpin(id) {
+    if mutate(&mut store) {
         store
             .save(path)
             .map_err(|err| format!("Failed to save pins.toml: {err}"))?;

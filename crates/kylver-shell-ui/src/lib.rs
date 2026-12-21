@@ -163,10 +163,9 @@ pub use notifications_overlay::{
     NOTIFICATION_TOAST_SLICES, NotificationToastSurface, notification_toasts_should_be_visible,
 };
 pub use start_menu::{
-    ContextMenuOrigin, ContextMenuState, HomeFocus, OMACAST_HEIGHT, OMACAST_PIN_GRID_COLS,
-    OMACAST_WIDTH, PIN_GRID_COLS, PinnedTile, QUERY_FIELD_KEY, RECENT_FOLDER_ID, START_MENU_HEIGHT,
-    START_MENU_ID, START_MENU_SLICES, START_MENU_WIDTH, SearchRow, SearchSection, StartMenu,
-    StartMenuState, TreeRow, TreeRowKind, ViewMode,
+    ContextMenuOrigin, ContextMenuState, HomeFocus, OMACAST_HEIGHT, OMACAST_WIDTH, PinnedTile,
+    QUERY_FIELD_KEY, RECENT_FOLDER_ID, START_MENU_ID, START_MENU_SLICES, SearchRow, SearchSection,
+    StartMenu, StartMenuState, TreeRow, TreeRowKind, ViewMode,
 };
 pub use tooltip::{
     MIN_TOOLTIP_CONTRAST_RATIO, TOOLTIP_SLICES, TooltipPalette, TooltipSurface,

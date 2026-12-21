@@ -239,9 +239,9 @@ pub fn dispatch_pointer_button(
     pressed: bool,
 ) {
     let secondary_press = button == PointerButton::Secondary && pressed;
-    if secondary_press && runtime.inspect_state(|s| s.bar_widget_drag.is_active()) {
+    if secondary_press && runtime.inspect_state(|s| s.has_active_drag()) {
         runtime.runtime_mut().cancel_pointer();
-        let _ = runtime.update_state(|state, _| state.cancel_bar_widget_drag());
+        let _ = runtime.update_state(|state, _| state.cancel_active_drag());
         return;
     }
     runtime.pointer_button(x, y, button, pressed);

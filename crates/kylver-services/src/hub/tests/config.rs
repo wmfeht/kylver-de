@@ -121,7 +121,6 @@ fn service_hub_hot_reloads_shell_toml_and_persists_pins_in_tempdir() {
             ..BarConfig::default()
         },
         launcher: LauncherConfig {
-            layout: LauncherLayout::Omacast,
             max_recent: 12,
             show_open_windows: true,
             ..LauncherConfig::default()

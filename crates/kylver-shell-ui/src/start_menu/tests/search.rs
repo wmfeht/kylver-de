@@ -19,7 +19,7 @@ fn assert_calculator_result(first: &SearchRow) {
 
 #[test]
 fn calculator_provider_ranks_top_copies_on_ctrl_c_keeping_open_and_enter_dismisses() {
-    let mut menu = MenuPanel::with_layout(LauncherLayout::StartMenu);
+    let mut menu = MenuPanel::default_visible();
     menu.panel.on_keyboard_enter();
 
     menu.type_text("2^10 + 24");
@@ -377,7 +377,7 @@ fn calculator_ctrl_c_ignores_non_calculator_selection_and_respects_query_text_se
 
 #[test]
 fn empty_history_and_missing_completions_leave_command_input_intact() {
-    let mut menu = MenuPanel::with_layout(LauncherLayout::StartMenu);
+    let mut menu = MenuPanel::default_visible();
     menu.panel.on_keyboard_enter();
 
     menu.type_text("> ");
@@ -421,17 +421,14 @@ fn tab_completes_the_latest_history_entry() {
 
 #[test]
 fn command_runner_and_calculator_edge_cases_and_browse_submenu_preservation() {
-    let mut browse_menu = MenuPanel::with_layout(LauncherLayout::StartMenu);
-    browse_menu.command("show", "appearance.themes");
+    let mut browse_menu = MenuPanel::default_visible();
+    browse_menu.command("show", "utilities");
     let _ = browse_menu.actions();
     browse_menu.frame(0.0);
     browse_menu.panel.on_keyboard_enter();
     let expected_mode = browse_menu.state().mode.clone();
     let expected_nav = browse_menu.state().nav_stack.clone();
-    assert_eq!(
-        expected_nav,
-        vec!["root".to_owned(), "appearance".to_owned()]
-    );
+    assert_eq!(expected_nav, vec!["root".to_owned()]);
     for query in ["2+2", "> foot"] {
         browse_menu.type_text(query);
         assert!(browse_menu.state().is_searching());

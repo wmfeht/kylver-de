@@ -12,8 +12,8 @@ use kylver_luau::LockscreenKeybindPolicy;
 use kylver_protocol::ipc::{OutputSummary, SyncPreviewReport, WindowRuleSummary};
 use kylver_protocol::shm_ring::PanelGlassSpec;
 use kylver_services::{
-    AutostartEntry, BarZone, BluetoothSnapshot, LauncherLayout, NotificationsConfig, PinnedLayout,
-    PipeWireSnapshot, ShellConfig, SyncPluginDescriptor,
+    AutostartEntry, BarZone, BluetoothSnapshot, NotificationsConfig, PipeWireSnapshot, ShellConfig,
+    SyncPluginDescriptor,
 };
 use kylver_tokens::{ThemeSnapshot, ThemeTone};
 use rune::{TextEdit, Tx};
@@ -27,6 +27,7 @@ use crate::host::{
     PowerLockSnapshot, ReloadAllReport, ResetSelection, SettingsDiagnostics, ThemeCatalogEntry,
 };
 use crate::pages::bar::{ActiveBarWidgetDrag, BarWidgetDragState};
+use crate::pages::launcher::PinnedItemDragState;
 use crate::watcher::ConfigChange;
 
 mod appearance;
@@ -38,6 +39,7 @@ mod extensions;
 mod fields;
 mod hdr;
 mod keyboard;
+mod launcher;
 mod navigation;
 mod poll;
 mod rules;
@@ -212,6 +214,8 @@ pub struct SettingsState {
     pub display_canvas_state: MonitorCanvasState,
     /// Transient layout geometry and active drag session for the Bar 5-zone widget builder.
     pub bar_widget_drag: BarWidgetDragState,
+    /// Transient layout geometry and active drag session for Launcher pinned-item reordering.
+    pub pinned_item_drag: PinnedItemDragState,
     /// Selected XKB layout code staged in the Input page's layout-picker menu.
     pub selected_xkb_layout_add: Option<String>,
     /// Secured Wi-Fi SSID whose inline passphrase prompt is currently expanded.
@@ -311,14 +315,10 @@ impl SettingsState {
         let shell_config = host.shell_config();
         let displays = host.load_displays();
         let sync_status = host.sync_status();
-        let selected_display_connector = default_selected_display(&displays.outputs);
-        let display_draft_outputs = displays.outputs.clone();
-
-        let look = build_look(&theme_snapshot, &shell_config, true);
         let t = &theme_snapshot.tokens;
 
         let mut state = Self {
-            look,
+            look: build_look(&theme_snapshot, &shell_config, true),
             window_inner_gap: fields::window_gap(f64::from(t.space.inner_gap)),
             window_outer_gap: fields::window_gap(f64::from(t.space.outer_gap)),
             roundness_field: fields::roundness(t),
@@ -392,11 +392,12 @@ impl SettingsState {
             confirm_reset_all: false,
             reset_selection: ResetSelection::default(),
             confirm_reset_bar: false,
-            selected_display_connector,
-            display_draft_outputs,
+            selected_display_connector: None,
+            display_draft_outputs: Vec::new(),
             display_revert_pending: None,
             display_canvas_state: MonitorCanvasState::default(),
             bar_widget_drag: BarWidgetDragState::default(),
+            pinned_item_drag: PinnedItemDragState::default(),
             selected_xkb_layout_add: None,
             wifi_passphrase_target_ssid: None,
             wifi_passphrase_draft: String::new(),
@@ -429,6 +430,8 @@ impl SettingsState {
     }
 
     fn finalize_init(&mut self, target: &PageTarget) {
+        self.selected_display_connector = default_selected_display(&self.displays.outputs);
+        self.display_draft_outputs = self.displays.outputs.clone();
         self.config_health = self.host.config_health();
         let _ = self.sync_compositor_hdr_revert_state(&[]);
         self.apply_page_target(target);
@@ -538,9 +541,10 @@ impl SettingsState {
         self.network_forget_confirm_uuid = None;
         self.display_canvas_state.dragging_name = None;
         self.display_canvas_state.drag_preview_logical = None;
-        self.bar_widget_drag.cancel();
+        let _ = self.cancel_active_drag();
         if page_changed {
             self.bar_widget_drag.clear_geometry();
+            self.pinned_item_drag.clear_geometry();
         }
         self.close_font_pickers();
         self.page_bar.release();
@@ -563,7 +567,7 @@ impl SettingsState {
         }
         self.window_active = active;
         if !active {
-            self.bar_widget_drag.cancel();
+            let _ = self.cancel_active_drag();
             self.display_canvas_state.dragging_name = None;
             self.display_canvas_state.drag_preview_logical = None;
         }
@@ -697,7 +701,7 @@ impl SettingsState {
     pub fn close(&mut self, tx: &mut Tx) {
         self.open_choice = None;
         self.recording_keybind = None;
-        self.bar_widget_drag.cancel();
+        let _ = self.cancel_active_drag();
         self.close_font_pickers();
         self.should_close = true;
         tx.quit();
@@ -778,16 +782,6 @@ impl SettingsState {
         let mut next = self.shell_config.clone();
         mutate(&mut next);
         self.commit_shell_config(next);
-    }
-
-    /// Updates `[launcher] layout`.
-    pub fn set_launcher_layout(&mut self, layout: LauncherLayout) {
-        self.update_shell_config(|cfg| cfg.launcher.layout = layout);
-    }
-
-    /// Updates `[launcher] pinned_layout`.
-    pub fn set_pinned_layout(&mut self, layout: PinnedLayout) {
-        self.update_shell_config(|cfg| cfg.launcher.pinned_layout = layout);
     }
 
     /// Removes a pinned item from `pins.toml`.

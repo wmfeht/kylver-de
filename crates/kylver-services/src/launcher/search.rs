@@ -388,7 +388,6 @@ fn score_text_candidate(
 fn resolve_active_menu<'a>(tree: &MenuTree, active_menu: &'a str) -> &'a str {
     match active_menu {
         "windows" | "recent" => active_menu,
-        "themes" if tree.get("appearance.themes").is_some() => "appearance.themes",
         "power" if tree.get("session").is_some() => "session",
         other if tree.get(other).is_some() => other,
         _ => "root",
@@ -812,28 +811,11 @@ mod tests {
     }
 
     #[test]
-    fn builtin_themes_and_power_routes_list_and_filter_children() {
+    fn builtin_power_route_lists_and_filters_children() {
         let snapshot = LauncherSnapshot::offline();
-
-        let themes = snapshot.search("themes", "", true);
-        assert!(!themes.is_empty());
-        assert!(
-            themes
-                .iter()
-                .all(|r| r.item_id.starts_with("appearance.themes."))
-        );
-
-        let filtered_theme = snapshot.search("themes", "nord", true);
-        assert_eq!(
-            filtered_theme.first().map(|r| r.item_id.as_str()),
-            Some("appearance.themes.nord")
-        );
-
+        assert!(snapshot.menu_tree.get("appearance.themes").is_none());
         let power = snapshot.search("power", "", true);
-        assert!(power.iter().any(|r| r.item_id == "session.lock"));
-        assert!(power.iter().any(|r| r.item_id == "session.reboot"));
         assert!(power.iter().all(|r| r.item_id.starts_with("session.")));
-
         let filtered_power = snapshot.search("power", "reboot", true);
         assert_eq!(
             filtered_power.first().map(|r| r.item_id.as_str()),

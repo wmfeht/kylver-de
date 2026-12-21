@@ -1,0 +1,166 @@
+// SPDX-License-Identifier: MIT
+
+use rune::Tx;
+
+use crate::pages::launcher::{
+    ActivePinnedItemDrag, PIN_DRAG_ACTIVATE_THRESHOLD_PX, pin_move_down_key, pin_move_up_key,
+    pinned_move_bounds,
+};
+use crate::state::{SettingsPage, SettingsState};
+
+impl SettingsState {
+    #[must_use]
+    pub fn has_active_drag(&self) -> bool {
+        self.bar_widget_drag.is_active() || self.pinned_item_drag.is_active()
+    }
+
+    pub fn cancel_active_drag(&mut self) -> bool {
+        self.bar_widget_drag.cancel() | self.pinned_item_drag.cancel()
+    }
+
+    #[must_use]
+    pub fn is_drag_auto_scrolling(&self) -> bool {
+        (self.page == SettingsPage::Bar && self.bar_widget_drag.is_dragging())
+            || (self.page == SettingsPage::Launcher && self.pinned_item_drag.is_dragging())
+    }
+
+    pub fn move_pinned_item(&mut self, id: &str, delta: isize, tx: Option<&mut Tx>) {
+        if delta == 0 {
+            return;
+        }
+        self.record_host_result(self.host.move_pin(id, delta), None);
+        self.refresh_from_host();
+        self.announce_pinned_position(id);
+        if let Some(tx) = tx {
+            self.focus_moved_pin_control(id, delta, tx);
+        }
+    }
+
+    pub fn reorder_pinned_item(&mut self, id: &str, target_id: &str, after: bool) {
+        self.record_host_result(self.host.reorder_pin(id, target_id, after), None);
+        self.refresh_from_host();
+        self.announce_pinned_position(id);
+    }
+
+    fn announce_pinned_position(&mut self, id: &str) {
+        let Some(idx) = self.pinned_items.iter().position(|item| item.id == id) else {
+            return;
+        };
+        let label = &self.pinned_items[idx].label;
+        let total = self.pinned_items.len();
+        let slot = idx + 1;
+        let message = if idx < 9 {
+            format!("Moved {label} to slot {slot} of {total} (Ctrl+{slot})")
+        } else {
+            format!("Moved {label} to slot {slot} of {total}")
+        };
+        self.status_banner = Some(message);
+    }
+
+    fn focus_moved_pin_control(&self, id: &str, delta: isize, tx: &mut Tx) {
+        let Some(idx) = self.pinned_items.iter().position(|item| item.id == id) else {
+            return;
+        };
+        let (can_up, can_down) = pinned_move_bounds(&self.pinned_items, idx);
+        let focus_key = if delta < 0 {
+            if can_up {
+                pin_move_up_key(id)
+            } else {
+                pin_move_down_key(id)
+            }
+        } else if can_down {
+            pin_move_down_key(id)
+        } else {
+            pin_move_up_key(id)
+        };
+        tx.focus(focus_key, true);
+    }
+
+    pub fn begin_pinned_item_drag(&mut self, drag: ActivePinnedItemDrag) {
+        self.pinned_item_drag.active = Some(drag);
+    }
+
+    pub fn update_pinned_item_drag(&mut self, pointer_window: [f32; 2]) -> bool {
+        let Some(active) = self.pinned_item_drag.active.as_ref() else {
+            return false;
+        };
+        let should_drag = drag_activated(active, pointer_window);
+        let next_target = if should_drag {
+            self.pinned_item_drag
+                .resolve_drop_target(active, &self.pinned_items, pointer_window[1])
+        } else {
+            None
+        };
+        let Some(active_mut) = self.pinned_item_drag.active.as_mut() else {
+            return false;
+        };
+        let changed = active_mut.dragging != should_drag
+            || active_mut.drop_target != next_target
+            || (should_drag && ghost_moved(active_mut.pointer_window, pointer_window));
+        if changed {
+            active_mut.dragging = should_drag;
+            active_mut.pointer_window = pointer_window;
+            active_mut.drop_target = next_target;
+        }
+        changed
+    }
+
+    pub fn finish_pinned_item_drag(&mut self, pointer_window: [f32; 2], cancelled: bool) -> bool {
+        let Some(active) = self.pinned_item_drag.active.take() else {
+            return false;
+        };
+        if cancelled || !active.dragging {
+            return active.dragging;
+        }
+        let target = self
+            .pinned_item_drag
+            .resolve_drop_target(&active, &self.pinned_items, pointer_window[1])
+            .or(active.drop_target);
+        if let Some(target) = target
+            && target.target_id != active.item_id
+        {
+            self.reorder_pinned_item(&active.item_id, &target.target_id, target.after);
+        }
+        true
+    }
+
+    pub fn cancel_pinned_item_drag(&mut self) -> bool {
+        self.pinned_item_drag.cancel()
+    }
+
+    pub fn record_pinned_item_row_rect(&mut self, id: &str, rect: [f32; 4]) -> bool {
+        let changed = self.pinned_item_drag.record_row_rect(id, rect);
+        if changed {
+            return self.refresh_active_pin_drag_target() || true;
+        }
+        false
+    }
+
+    fn refresh_active_pin_drag_target(&mut self) -> bool {
+        let Some(active) = self.pinned_item_drag.active.as_ref().filter(|a| a.dragging) else {
+            return false;
+        };
+        let next = self.pinned_item_drag.resolve_drop_target(
+            active,
+            &self.pinned_items,
+            active.pointer_window[1],
+        );
+        if let Some(active_mut) = self.pinned_item_drag.active.as_mut()
+            && active_mut.drop_target != next
+        {
+            active_mut.drop_target = next;
+            return true;
+        }
+        false
+    }
+}
+
+fn drag_activated(active: &ActivePinnedItemDrag, pointer_window: [f32; 2]) -> bool {
+    let dx = pointer_window[0] - active.start_window[0];
+    let dy = pointer_window[1] - active.start_window[1];
+    active.dragging || dx.hypot(dy) >= PIN_DRAG_ACTIVATE_THRESHOLD_PX
+}
+
+fn ghost_moved(prev: [f32; 2], next: [f32; 2]) -> bool {
+    (prev[0] - next[0]).abs() > 0.5 || (prev[1] - next[1]).abs() > 0.5
+}

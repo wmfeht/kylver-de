@@ -54,7 +54,7 @@ impl SettingsState {
     }
 
     fn dismiss_topmost(&mut self, tx: &mut Tx) {
-        if self.bar_widget_drag.cancel() || self.dismiss_font_popover(tx) {
+        if self.cancel_active_drag() || self.dismiss_font_popover(tx) {
             return;
         }
         if self.display_revert_pending.is_some() {

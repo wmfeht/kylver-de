@@ -95,37 +95,10 @@ fn normalize_ids(list: &mut Vec<String>, seen: &mut HashSet<String>) {
     *list = cleaned;
 }
 
-/// Launcher presentation layout (`launcher.layout`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum LauncherLayout {
-    /// Two-column Start Menu layout (menu/apps + pinned grid).
-    #[serde(alias = "start_menu", alias = "startmenu")]
-    StartMenu,
-    /// Wide single-column command-palette layout.
-    #[default]
-    Omacast,
-}
-
-/// Presentation style for pinned items inside the launcher (`launcher.pinned_layout`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum PinnedLayout {
-    /// Compact grid of pinned tiles.
-    Tiles,
-    /// Single-column vertical list rows.
-    #[default]
-    List,
-}
-
 /// `[launcher]` section of `~/.config/kylver/shell.toml`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LauncherConfig {
-    /// Visual layout mode for the launcher surface.
-    pub layout: LauncherLayout,
-    /// Presentation style for pinned items (`tiles` or `list`).
-    pub pinned_layout: PinnedLayout,
     /// Maximum number of recent files included in the launcher.
     pub max_recent: usize,
     /// Whether open compositor windows are surfaced in launcher search and views.
@@ -148,8 +121,6 @@ pub struct LauncherConfig {
 impl Default for LauncherConfig {
     fn default() -> Self {
         Self {
-            layout: LauncherLayout::Omacast,
-            pinned_layout: PinnedLayout::List,
             max_recent: DEFAULT_MAX_RECENT,
             show_open_windows: true,
             top_inset_auto: true,

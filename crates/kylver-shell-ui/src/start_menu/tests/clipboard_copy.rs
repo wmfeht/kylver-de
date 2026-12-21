@@ -71,7 +71,7 @@ fn assert_copy_confirmed(menu: &MenuPanel, feedback: &str) {
 
 #[test]
 fn calculator_copy_failure_preserves_selection_and_offers_retry() {
-    let mut menu = MenuPanel::with_layout(LauncherLayout::StartMenu);
+    let mut menu = MenuPanel::default_visible();
     menu.panel.on_keyboard_enter();
     menu.type_text("6 * 7");
     ctrl_c(&mut menu);
@@ -108,7 +108,7 @@ fn calculator_copy_failure_preserves_selection_and_offers_retry() {
 
 #[test]
 fn stale_clipboard_result_is_ignored_after_query_change() {
-    let mut menu = MenuPanel::with_layout(LauncherLayout::StartMenu);
+    let mut menu = MenuPanel::default_visible();
     menu.panel.on_keyboard_enter();
     menu.type_text("2 + 2");
     ctrl_c(&mut menu);

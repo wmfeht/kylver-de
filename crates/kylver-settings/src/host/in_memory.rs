@@ -173,6 +173,10 @@ impl InMemorySettingsHost {
         self.lock().reload_all_report_override = report;
     }
 
+    pub fn set_pinned_items(&self, items: Vec<PinnedItemSummary>) {
+        self.lock().pinned_items = items;
+    }
+
     /// Returns how many times `network_scan` was called in tests.
     #[must_use]
     pub fn network_scans(&self) -> u32 {

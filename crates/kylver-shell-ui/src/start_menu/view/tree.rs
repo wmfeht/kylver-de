@@ -3,7 +3,6 @@
 use kylver_kit::icons::{self, IconName};
 use kylver_kit::look::KylverLook;
 use kylver_kit::scrollbar::bounded_scroll_with_bar;
-use kylver_services::LauncherLayout;
 use kylver_services::launcher::{AppBadge, LauncherActionKind, RecentFile};
 use rune::{Cursor, El, PointerEvent, PointerPress, TextStyle, Tx, col, row, spacer, text};
 
@@ -17,7 +16,6 @@ use crate::start_menu::state::{
     tree_row_key,
 };
 
-const MENU_COL_WIDTH: f32 = 347.0;
 const OMACAST_MENU_COL_WIDTH: f32 = 391.0;
 
 pub(super) fn menu_column(state: &StartMenuState, look: &KylverLook, mode: RenderMode) -> El {
@@ -31,14 +29,10 @@ pub(super) fn menu_column(state: &StartMenuState, look: &KylverLook, mode: Rende
         RenderMode::Interactive => menu_viewport(state, look, list_col),
         RenderMode::Component => content_viewport(MENU_VIEWPORT_KEY, list_col),
     };
-    let col_width = match state.config.layout {
-        LauncherLayout::StartMenu => MENU_COL_WIDTH,
-        LauncherLayout::Omacast => OMACAST_MENU_COL_WIDTH,
-    };
 
     col()
         .key("startmenu-menu-col")
-        .w(col_width)
+        .w(OMACAST_MENU_COL_WIDTH)
         .h_full()
         .child(col_header)
         .child(scrolled)

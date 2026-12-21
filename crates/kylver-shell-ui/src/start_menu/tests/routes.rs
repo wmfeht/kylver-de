@@ -22,30 +22,28 @@ fn route_navigation_toggles_switches_closes_and_applies_themes_and_power() {
         vec![ShellAction::ShowPanel(START_MENU_ID.to_owned())]
     );
 
-    // Different route while visible -> toggle("themes") switches without closing.
+    // Different route while visible -> toggle("themes") redirects to kylver.theme-picker modal.
     let switched_themes = menu.command("toggle", "themes");
-    assert_eq!(switched_themes["visible"], true);
-    assert_eq!(switched_themes["action"], "switched");
-    assert!(matches!(
-        &menu.state().mode,
-        ViewMode::Browse { route, breadcrumbs }
-            if route == "appearance.themes"
-                && breadcrumbs == &["Appearance".to_owned(), "Themes".to_owned()]
-    ));
+    assert_eq!(switched_themes["visible"], false);
+    assert_eq!(switched_themes["action"], "modal_redirect");
+    assert_eq!(switched_themes["modal_id"], "kylver.theme-picker");
+    assert_eq!(
+        menu.actions(),
+        vec![
+            ShellAction::HidePanel(START_MENU_ID.to_owned()),
+            ShellAction::open_modal_with_args("kylver.theme-picker", serde_json::json!({})),
+        ]
+    );
 
-    // Selecting a theme preset dispatches ApplyThemePreset cleanly (stays open for preview).
-    menu.panel.on_keyboard_enter();
-    menu.press(Key::Enter);
-    let theme_actions = menu.actions();
-    assert_eq!(theme_actions.len(), 1);
-    assert!(matches!(theme_actions[0], ShellAction::ApplyThemePreset(_)));
-    assert!(menu.state().visible);
-
-    // Different route -> toggle("windows") switches to Open Windows.
+    // Re-open and switch to Open Windows.
     let switched_win = menu.command("toggle", "windows");
     assert_eq!(switched_win["visible"], true);
-    assert_eq!(switched_win["action"], "switched");
+    assert_eq!(switched_win["action"], "opened");
     assert_eq!(menu.state().browse_rows.len(), 2);
+    assert_eq!(
+        menu.actions(),
+        vec![ShellAction::ShowPanel(START_MENU_ID.to_owned())]
+    );
 
     // Same route -> toggle("windows") closes cleanly.
     let closed = menu.command("toggle", "windows");
@@ -90,8 +88,6 @@ fn toggle_route_identity_is_symmetric_across_builtin_aliases_and_submenu_ids() {
     let mut menu = MenuPanel::new(state);
 
     for (open_arg, close_arg, route_key) in [
-        ("themes", "appearance.themes", "builtin:themes"),
-        ("appearance.themes", "themes", "builtin:themes"),
         ("power", "session", "builtin:power"),
         ("session", "power", "builtin:power"),
     ] {
@@ -123,7 +119,7 @@ fn assert_redirect(reply: &serde_json::Value, modal_id: &str) {
 
 #[test]
 fn modal_redirect_commands_open_modal_without_flashing_start_menu() {
-    let mut menu = MenuPanel::with_layout(LauncherLayout::StartMenu);
+    let mut menu = MenuPanel::default_visible();
     menu.panel.set_visible(false);
     let _ = menu.actions();
 
