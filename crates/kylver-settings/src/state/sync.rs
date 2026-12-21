@@ -258,6 +258,7 @@ impl SettingsState {
                 self.record_sync_ok(None);
                 self.sync_preview = Some(report);
                 self.sync_preview_modal_open = true;
+                self.expanded_sync_diffs.clear();
                 self.sync_preview_bar.release();
             }
             Err(err) => self.record_sync_err(err),
@@ -267,7 +268,21 @@ impl SettingsState {
     /// Closes the dry-run diff preview panel.
     pub fn close_sync_preview(&mut self) {
         self.sync_preview_modal_open = false;
+        self.expanded_sync_diffs.clear();
         self.sync_preview_bar.release();
+    }
+
+    pub fn is_sync_diff_expanded(&self, target_id: &str, file_idx: usize) -> bool {
+        self.expanded_sync_diffs
+            .iter()
+            .any(|(id, idx)| id == target_id && *idx == file_idx)
+    }
+
+    pub fn toggle_sync_diff_expanded(&mut self, target_id: &str, file_idx: usize) {
+        let key = (target_id.to_owned(), file_idx);
+        if !self.expanded_sync_diffs.remove(&key) {
+            self.expanded_sync_diffs.insert(key);
+        }
     }
 
     pub fn revert_sync_target(&mut self, id: &str) {
