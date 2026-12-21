@@ -316,6 +316,29 @@ struct ExtensionInstance {
     dirty: bool,
 }
 
+impl ExtensionInstance {
+    fn disabled(
+        manifest: ExtensionManifest,
+        source: ManifestSource,
+        dir: PathBuf,
+        diagnostics: ExtensionDiagnostics,
+    ) -> Self {
+        Self {
+            manifest,
+            source,
+            dir,
+            lua: None,
+            bindings: Arc::new(Mutex::new(ExtensionBindings::default())),
+            interrupt_budget: InterruptBudget::new(),
+            status: ExtensionStatus::Disabled,
+            diagnostics,
+            bar_cache: HashMap::new(),
+            last_panel_open: HashMap::new(),
+            dirty: true,
+        }
+    }
+}
+
 struct ManagedExtension {
     handle: ExtensionHandle,
     status: ExtensionStatus,
@@ -348,6 +371,7 @@ pub struct ExtensionManager {
     interrupt_budget: Duration,
     wall_budget: Duration,
     extensions: BTreeMap<String, ManagedExtension>,
+    disabled: BTreeSet<String>,
     local_timers: Arc<Mutex<LocalTimerQueue>>,
     state_revision: u64,
 }
@@ -376,6 +400,7 @@ impl ExtensionManager {
             interrupt_budget: DEFAULT_INTERRUPT_BUDGET,
             wall_budget: DEFAULT_WALL_BUDGET,
             extensions: BTreeMap::new(),
+            disabled: BTreeSet::new(),
             local_timers: Arc::new(Mutex::new(LocalTimerQueue::default())),
             state_revision: 1,
         }
@@ -446,22 +471,38 @@ impl ExtensionManager {
         self.user_dir.as_deref()
     }
 
+    /// Replaces the configured disabled extension ID set reused by subsequent
+    /// [`Self::discover_and_load`] calls.
+    pub fn set_disabled_ids(&mut self, disabled: &BTreeSet<String>) {
+        self.disabled = disabled
+            .iter()
+            .map(|id| id.trim())
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+            .collect();
+    }
+
     /// Discovers extensions in `bundled_dir` and `user_dir`, loading user overrides by
-    /// `manifest.id`.
+    /// `manifest.id` while honoring the configured disabled extension IDs.
     ///
     /// Faulty extensions are isolated into [`ExtensionStatus::Error`] and reported in the returned
     /// list of non-fatal load errors while valid extensions continue loading normally.
     pub fn discover_and_load(&mut self) -> Vec<LuauError> {
-        self.discover_and_load_with_disabled(&BTreeSet::new())
+        self.discover_candidates_and_load()
     }
 
-    /// Discovers extensions in `bundled_dir` and `user_dir`, registering any ID present in
-    /// `disabled` as [`ExtensionStatus::Disabled`] without allocating a Luau VM or running
-    /// `init()`.
+    /// Discovers extensions in `bundled_dir` and `user_dir`, recording `disabled` as the
+    /// configured disabled set and registering any ID present in it as
+    /// [`ExtensionStatus::Disabled`] without allocating a Luau VM or running `init()`.
     pub fn discover_and_load_with_disabled(
         &mut self,
         disabled: &BTreeSet<String>,
     ) -> Vec<LuauError> {
+        self.set_disabled_ids(disabled);
+        self.discover_candidates_and_load()
+    }
+
+    fn discover_candidates_and_load(&mut self) -> Vec<LuauError> {
         let mut candidates: BTreeMap<String, (PathBuf, ManifestSource)> = BTreeMap::new();
         let mut errors = Vec::new();
 
@@ -476,7 +517,7 @@ impl ExtensionManager {
         }
 
         for (id, (ext_dir, source)) in candidates {
-            if disabled.contains(&id) {
+            if self.disabled.contains(&id) {
                 if let Err(err) = self.register_disabled_extension_dir(&ext_dir, source) {
                     errors.push(err);
                 }
@@ -488,6 +529,15 @@ impl ExtensionManager {
         }
 
         errors
+    }
+
+    fn update_disabled_flag(&mut self, ext_id: &str, enabled: bool) {
+        let normalized_id = ext_id.trim();
+        if enabled {
+            self.disabled.remove(normalized_id);
+        } else if !normalized_id.is_empty() {
+            self.disabled.insert(normalized_id.to_owned());
+        }
     }
 
     fn register_disabled_extension_dir(
@@ -508,24 +558,16 @@ impl ExtensionManager {
             self.destroy_extension(&ext_id);
         }
 
-        let disabled_instance = ExtensionInstance {
+        let instance = ExtensionInstance::disabled(
             manifest,
             source,
-            dir: dir.to_path_buf(),
-            lua: None,
-            bindings: Arc::new(Mutex::new(ExtensionBindings::default())),
-            interrupt_budget: InterruptBudget::new(),
-            status: ExtensionStatus::Disabled,
-            diagnostics: ExtensionDiagnostics {
+            dir.to_path_buf(),
+            ExtensionDiagnostics {
                 reloads: previous_reloads,
                 ..ExtensionDiagnostics::default()
             },
-            bar_cache: HashMap::new(),
-            last_panel_open: HashMap::new(),
-            dirty: true,
-        };
-        let handle =
-            ExtensionHandle::new(disabled_instance, self.interrupt_budget, self.wall_budget);
+        );
+        let handle = ExtensionHandle::new(instance, self.interrupt_budget, self.wall_budget);
         self.extensions
             .insert(ext_id.clone(), ManagedExtension::new(handle));
         self.bump_state_revision();
@@ -607,24 +649,16 @@ impl ExtensionManager {
             .map_or(0, |old| old.diagnostics.reloads);
 
         if was_disabled {
-            let disabled_instance = ExtensionInstance {
+            let instance = ExtensionInstance::disabled(
                 manifest,
-                source: target_source,
-                dir: target_dir,
-                lua: None,
-                bindings: Arc::new(Mutex::new(ExtensionBindings::default())),
-                interrupt_budget: InterruptBudget::new(),
-                status: ExtensionStatus::Disabled,
-                diagnostics: ExtensionDiagnostics {
+                target_source,
+                target_dir,
+                ExtensionDiagnostics {
                     reloads: prev_reloads + 1,
                     ..ExtensionDiagnostics::default()
                 },
-                bar_cache: HashMap::new(),
-                last_panel_open: HashMap::new(),
-                dirty: true,
-            };
-            let handle =
-                ExtensionHandle::new(disabled_instance, self.interrupt_budget, self.wall_budget);
+            );
+            let handle = ExtensionHandle::new(instance, self.interrupt_budget, self.wall_budget);
             self.extensions
                 .insert(ext_id.to_owned(), ManagedExtension::new(handle));
             self.bump_state_revision();
@@ -709,6 +743,7 @@ impl ExtensionManager {
                 .ok_or_else(|| LuauError::ExtensionNotFound(ext_id.to_owned()))?;
             matches!(ext.status, ExtensionStatus::Disabled)
         };
+        self.update_disabled_flag(ext_id, enabled);
 
         if enabled {
             if current_disabled {
@@ -742,26 +777,17 @@ impl ExtensionManager {
             } else {
                 self.cancel_all_timers_for(ext_id);
             }
-            if let Some(ext) = self.extensions.get_mut(ext_id) {
-                let disabled_instance = ExtensionInstance {
-                    manifest: ext.handle.manifest().clone(),
-                    source: ext.handle.source(),
-                    dir: ext.handle.dir().to_path_buf(),
-                    lua: None,
-                    bindings: Arc::new(Mutex::new(ExtensionBindings::default())),
-                    interrupt_budget: InterruptBudget::new(),
-                    status: ExtensionStatus::Disabled,
-                    diagnostics: ext.handle.diagnostics(),
-                    bar_cache: HashMap::new(),
-                    last_panel_open: HashMap::new(),
-                    dirty: true,
-                };
-                let handle = ExtensionHandle::new(
-                    disabled_instance,
-                    self.interrupt_budget,
-                    self.wall_budget,
+            if let Some(ext) = self.extensions.get(ext_id) {
+                let instance = ExtensionInstance::disabled(
+                    ext.handle.manifest().clone(),
+                    ext.handle.source(),
+                    ext.handle.dir().to_path_buf(),
+                    ext.handle.diagnostics(),
                 );
-                *ext = ManagedExtension::new(handle);
+                let handle =
+                    ExtensionHandle::new(instance, self.interrupt_budget, self.wall_budget);
+                self.extensions
+                    .insert(ext_id.to_owned(), ManagedExtension::new(handle));
             }
             self.bump_state_revision();
         }

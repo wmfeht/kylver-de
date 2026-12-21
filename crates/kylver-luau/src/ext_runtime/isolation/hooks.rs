@@ -288,7 +288,8 @@ impl ExtensionHandle {
         wait_budget: Duration,
         on_complete: impl Fn() + Send + Sync + 'static,
     ) -> bool {
-        let Some(guard) = self.try_acquire_in_flight() else {
+        let deadline = Instant::now() + wait_budget;
+        let Some(guard) = self.try_acquire_in_flight_until(deadline) else {
             tracing::debug!(
                 extension = %self.id,
                 action = %action_id,
@@ -296,11 +297,21 @@ impl ExtensionHandle {
             );
             return false;
         };
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            drop(guard);
+            tracing::debug!(
+                extension = %self.id,
+                action = %action_id,
+                "dropping overlapping action after exhausting wait budget"
+            );
+            return false;
+        }
         let req = TimedWorkerRequest {
             handle: self.clone(),
             guard,
             thread_name: format!("kylver-act-{}", self.id),
-            wait_budget,
+            wait_budget: remaining,
             timeout_label: "action",
             work: move |handle: &ExtensionHandle| {
                 let ok = handle.dispatch_action(&action_id, payload).is_ok();
@@ -1161,5 +1172,56 @@ return M
         );
         assert!(!handle.is_stale());
         assert_eq!(handle.stale_reason(), None);
+    }
+
+    #[test]
+    fn dispatch_action_with_timeout_waits_for_brief_in_flight_update() {
+        let handle = load_test_handle(
+            "test.action_wait",
+            r#"
+local M = {}
+function M.init()
+    return { count = 0 }
+end
+function M.on_action(state, action_id)
+    if action_id == "inc" then
+        state.count += 1
+    end
+end
+function M.render_bar(state)
+    return ui.text(tostring(state.count))
+end
+return M
+"#,
+        );
+
+        let guard = handle.try_acquire_in_flight().expect("guard");
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(10));
+            drop(guard);
+        });
+        assert!(handle.dispatch_action_with_timeout(
+            "inc".to_owned(),
+            json!({}),
+            Duration::from_millis(200),
+            || {},
+        ));
+        releaser.join().expect("join releaser");
+        assert!(matches!(
+            handle.render_bar(&crate::ext_runtime::MonitorCtx::default()),
+            Some(ViewNode::Text { text, .. }) if text == "1"
+        ));
+
+        let stale_guard = handle.try_acquire_in_flight().expect("stale guard");
+        handle.mark_stale("stalled");
+        let start = Instant::now();
+        assert!(!handle.dispatch_action_with_timeout(
+            "inc".to_owned(),
+            json!({}),
+            Duration::from_millis(200),
+            || {},
+        ));
+        assert!(start.elapsed() < Duration::from_millis(100));
+        drop(stale_guard);
     }
 }
