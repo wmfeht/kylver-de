@@ -6,7 +6,7 @@ use std::{
     collections::{BTreeSet, HashSet},
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{Arc, Mutex},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use mlua::{Function, Lua, MultiValue, Table, Value};
@@ -35,6 +35,20 @@ use arguments::{from_lua_json, multi_args_to_json, to_lua_json};
 
 pub(crate) const TOPIC_HANDLERS_KEY: &str = "__kylver_ext_topic_handlers";
 pub(crate) const IPC_HANDLERS_KEY: &str = "__kylver_ext_ipc_handlers";
+
+/// Maximum permitted `timeout_ms` for widget `shell.process.run` calls (15 s).
+pub const MAX_WIDGET_PROCESS_TIMEOUT_MS: u64 = 15_000;
+/// Grace window added to `process.run` outer waits for process-group termination (750 ms).
+pub const PROCESS_REAP_GRACE_MS: u64 = 750;
+/// Minimum permitted `timeout_ms` for widget `shell.http.get` calls (100 ms).
+pub const MIN_WIDGET_HTTP_TIMEOUT_MS: u64 = 100;
+/// Maximum permitted `timeout_ms` for widget `shell.http.get` calls (15 s).
+pub const MAX_WIDGET_HTTP_TIMEOUT_MS: u64 = 15_000;
+/// Grace window added to `http.get` outer waits (500 ms).
+pub const HTTP_TIMEOUT_GRACE_MS: u64 = 500;
+/// Explicit upper bound for interactive PolicyKit/PAM submission waits (60 s).
+pub const POLKIT_SUBMIT_TIMEOUT: Duration = Duration::from_secs(60);
+const POLKIT_SUBMIT_WALL_GRACE: Duration = Duration::from_secs(1);
 
 /// Per-extension subscription and IPC registration metadata populated from Luau calls.
 #[derive(Debug, Default)]
@@ -78,8 +92,25 @@ struct ApiContext {
 
 impl ApiContext {
     fn with_host_io<T>(&self, f: impl FnOnce() -> HostResult<T>) -> HostResult<T> {
+        self.with_host_io_bounded(None, f)
+    }
+
+    fn with_host_io_bounded<T>(
+        &self,
+        explicit_timeout: Option<Duration>,
+        f: impl FnOnce() -> HostResult<T>,
+    ) -> HostResult<T> {
+        let elapsed_before = match self.interrupt_budget.begin_host_call(explicit_timeout) {
+            Ok(elapsed) => elapsed,
+            Err(wall) => {
+                return Err(HostError::OperationFailed(format!(
+                    "Luau execution exceeded wall-clock budget ({}ms)",
+                    wall.as_millis()
+                )));
+            }
+        };
         let _pause = self.interrupt_budget.pause();
-        match catch_unwind(AssertUnwindSafe(f)) {
+        let outcome = match catch_unwind(AssertUnwindSafe(f)) {
             Ok(result) => result,
             Err(payload) => {
                 let detail = panic_payload_to_string(payload.as_ref());
@@ -92,7 +123,17 @@ impl ApiContext {
                     "host call panicked: {detail}"
                 )))
             }
+        };
+        if let Some(wall) = self
+            .interrupt_budget
+            .finish_host_call(elapsed_before, explicit_timeout)
+        {
+            return Err(HostError::OperationFailed(format!(
+                "Luau execution exceeded wall-clock budget ({}ms)",
+                wall.as_millis()
+            )));
         }
+        outcome
     }
 
     fn require_cap(&self, cap: ExtensionCapability, api: &str) -> mlua::Result<()> {
@@ -419,7 +460,8 @@ fn build_ipc_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
             "register",
             lua.create_function(move |lua, (target, handler): (String, Option<Function>)| {
                 c.require_cap(ExtensionCapability::Ipc, "shell.ipc.register")?;
-                c.host.ipc_register(&c.ext_id, &target).map_err(host_err)?;
+                c.with_host_io(|| c.host.ipc_register(&c.ext_id, &target))
+                    .map_err(host_err)?;
                 if let Ok(mut guard) = c.bindings.lock() {
                     guard.ipc_targets.insert(target.clone());
                 }
@@ -469,8 +511,7 @@ fn build_tz_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table> {
                     None => serde_json::Value::Null,
                 };
                 let res = c
-                    .host
-                    .tz_query(&c.ext_id, &action, json_params)
+                    .with_host_io(|| c.host.tz_query(&c.ext_id, &action, json_params))
                     .map_err(host_err)?;
                 to_lua_json(lua, &res)
             })?,
@@ -520,8 +561,13 @@ impl Service<'_> {
         let Self { ctx, domain } = self;
         let api = format!("shell.{}.{}", domain.as_str(), method);
         ctx.require_cap(domain.required_capability(), &api)?;
+        let bounded_timeout = matches!(
+            (domain, method),
+            (ServiceDomain::Polkit, "submit" | "respond")
+        )
+        .then(|| POLKIT_SUBMIT_TIMEOUT.saturating_add(POLKIT_SUBMIT_WALL_GRACE));
         let res = ctx
-            .with_host_io(|| match domain {
+            .with_host_io_bounded(bounded_timeout, || match domain {
                 ServiceDomain::Compositor => ctx.host.compositor_call(&ctx.ext_id, method, params),
                 ServiceDomain::Theme => ctx.host.theme_call(&ctx.ext_id, method, params),
                 ServiceDomain::Clock => ctx.host.clock_call(&ctx.ext_id, method, params),

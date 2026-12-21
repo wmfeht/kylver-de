@@ -7,14 +7,23 @@ use kylver_services::ShellSnapshot;
 use serde_json::Value;
 
 use super::arguments::{parse_json_strict_i32, parse_json_strict_u32};
-use super::{RealHostBridge, serialize_json};
+use super::{FAST_BRIDGE_OP_TIMEOUT, RealHostBridge, serialize_json};
 
 impl RealHostBridge {
     pub(super) fn kbd_brightness_get(&self, snap: &ShellSnapshot) -> HostResult<Value> {
         if snap.monitor.kbd_backlight.available || self.offline_backlight() {
             return serialize_json(&snap.monitor.kbd_backlight);
         }
-        let status = kylver_services::read_kbd_backlight_status();
+        let status = self
+            .try_block_on_timeout(
+                FAST_BRIDGE_OP_TIMEOUT,
+                "kbd_backlight.get",
+                self.hub
+                    .spawn_blocking(kylver_services::read_kbd_backlight_status),
+            )?
+            .map_err(|err| {
+                HostError::OperationFailed(format!("kbd backlight read failed: {err}"))
+            })?;
         serialize_json(&status)
     }
 

@@ -376,25 +376,37 @@ impl RealHostBridge {
                 .map(|p| p.ext_id)
                 .filter(|prev| prev != &resolved_id);
 
-            if let Ok(mut mgr) = mgr_arc.try_lock() {
-                if let Some(prev) = prev_id {
-                    mgr.on_modal_close(&prev, "replaced");
+            if let Ok(mgr) = mgr_arc.try_lock() {
+                let prev_handle = prev_id.as_deref().and_then(|id| mgr.extension_handle(id));
+                let target_handle = mgr.extension_handle(&resolved_id);
+                drop(mgr);
+                if let Some(prev) = prev_handle {
+                    prev.try_on_modal_close("replaced");
                 }
-                let _ = mgr.on_modal_open(&resolved_id, args, &modal_ctx);
+                if let Some(target) = target_handle {
+                    let _ = target.on_modal_open(args, &modal_ctx);
+                }
             } else {
                 // Re-entrant call from inside a Luau extension turn: defer lifecycle hooks until
                 // the outer `ExtensionManager` lock releases to avoid self-deadlock.
                 let deferred_id = resolved_id.clone();
                 let dispatcher = self.dispatcher.clone();
                 drop(self.hub.spawn_blocking(move || {
-                    let mut mgr = mgr_arc
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if let Some(prev) = prev_id {
-                        mgr.on_modal_close(&prev, "replaced");
+                    let (prev_handle, target_handle) = {
+                        let mgr = mgr_arc
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        (
+                            prev_id.as_deref().and_then(|id| mgr.extension_handle(id)),
+                            mgr.extension_handle(&deferred_id),
+                        )
+                    };
+                    if let Some(prev) = prev_handle {
+                        prev.try_on_modal_close("replaced");
                     }
-                    let _ = mgr.on_modal_open(&deferred_id, args, &modal_ctx);
-                    drop(mgr);
+                    if let Some(target) = target_handle {
+                        let _ = target.on_modal_open(args, &modal_ctx);
+                    }
                     dispatcher.dispatch(ShellAction::RequestRedraw);
                 }));
             }
@@ -446,17 +458,25 @@ impl RealHostBridge {
     fn notify_modal_closed(&self, closed_id: &str, reason: Option<&str>) {
         if let Some(mgr_arc) = self.upgrade_extensions() {
             let close_reason = reason.unwrap_or("closed").to_owned();
-            if let Ok(mut mgr) = mgr_arc.try_lock() {
-                mgr.on_modal_close(closed_id, &close_reason);
+            if let Ok(mgr) = mgr_arc.try_lock() {
+                let handle = mgr.extension_handle(closed_id);
+                drop(mgr);
+                if let Some(target) = handle {
+                    target.try_on_modal_close(&close_reason);
+                }
             } else {
                 let deferred_id = closed_id.to_owned();
                 let dispatcher = self.dispatcher.clone();
                 drop(self.hub.spawn_blocking(move || {
-                    let mut mgr = mgr_arc
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    mgr.on_modal_close(&deferred_id, &close_reason);
-                    drop(mgr);
+                    let handle = {
+                        let mgr = mgr_arc
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        mgr.extension_handle(&deferred_id)
+                    };
+                    if let Some(target) = handle {
+                        target.try_on_modal_close(&close_reason);
+                    }
                     dispatcher.dispatch(ShellAction::RequestRedraw);
                 }));
             }

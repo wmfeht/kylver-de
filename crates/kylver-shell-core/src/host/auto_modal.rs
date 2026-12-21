@@ -136,13 +136,17 @@ impl AutoModal {
         }
     }
 
-    fn open_with_manager(
+    fn open_with_handles(
         &self,
         modal_id: &str,
         args: serde_json::Value,
-        mgr: &mut ExtensionManager,
+        prev_handle: Option<kylver_luau::ExtensionHandle>,
+        target_handle: Option<kylver_luau::ExtensionHandle>,
     ) {
-        let spec = mgr.modal_spec(modal_id).unwrap_or_default();
+        let spec = target_handle
+            .as_ref()
+            .and_then(kylver_luau::ExtensionHandle::modal_spec)
+            .unwrap_or_default();
         let previous = self.active_modal.set(ActiveModal {
             ext_id: modal_id.to_owned(),
             args: args.clone(),
@@ -151,28 +155,13 @@ impl AutoModal {
         });
         let modal_ctx = build_auto_modal_ctx(&self.hub, args.clone());
 
-        if let Some(prev) = previous.filter(|prev| prev.ext_id != modal_id)
-            && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                mgr.on_modal_close(&prev.ext_id, "replaced");
-            }))
-            .is_err()
+        if previous.is_some_and(|prev| prev.ext_id != modal_id)
+            && let Some(handle) = prev_handle
         {
-            tracing::error!(
-                target: super::LOG_TARGET,
-                extension = %prev.ext_id,
-                "isolated panic inside Luau extension on_modal_close(replaced)"
-            );
+            handle.try_on_modal_close("replaced");
         }
-        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _ = mgr.on_modal_open(modal_id, args, &modal_ctx);
-        }))
-        .is_err()
-        {
-            tracing::error!(
-                target: super::LOG_TARGET,
-                extension = %modal_id,
-                "isolated panic inside Luau extension on_modal_open"
-            );
+        if let Some(handle) = target_handle {
+            let _ = handle.on_modal_open(args, &modal_ctx);
         }
     }
 
@@ -196,12 +185,28 @@ impl AutoModal {
             self.show();
             return;
         };
-        let mut mgr = match ext_arc.try_lock() {
-            Ok(mgr) => mgr,
-            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+        let prev_ext_id = self
+            .active_modal
+            .get()
+            .map(|m| m.ext_id)
+            .filter(|id| id != modal_id);
+        let (prev_handle, target_handle) = match ext_arc.try_lock() {
+            Ok(mgr) => (
+                prev_ext_id
+                    .as_deref()
+                    .and_then(|id| mgr.extension_handle(id)),
+                mgr.extension_handle(modal_id),
+            ),
+            Err(std::sync::TryLockError::Poisoned(p)) => {
+                let mgr = p.into_inner();
+                (
+                    prev_ext_id
+                        .as_deref()
+                        .and_then(|id| mgr.extension_handle(id)),
+                    mgr.extension_handle(modal_id),
+                )
+            }
             Err(std::sync::TryLockError::WouldBlock) => {
-                // Re-entrant trigger while a Luau turn already holds `ExtensionManager`'s mutex:
-                // offload to the blocking pool so the outer turn releases the lock first.
                 let modal = self.clone();
                 let ext_bg = Arc::clone(ext_arc);
                 drop(self.hub.spawn_blocking(move || {
@@ -210,21 +215,27 @@ impl AutoModal {
                     if stale() {
                         return;
                     }
-                    let mut mgr = ext_bg
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let (prev_h, target_h) = {
+                        let mgr = ext_bg
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        (
+                            prev_ext_id
+                                .as_deref()
+                                .and_then(|id| mgr.extension_handle(id)),
+                            mgr.extension_handle(modal_id),
+                        )
+                    };
                     if stale() {
                         return;
                     }
-                    modal.open_with_manager(modal_id, args, &mut mgr);
-                    drop(mgr);
+                    modal.open_with_handles(modal_id, args, prev_h, target_h);
                     modal.show();
                 }));
                 return;
             }
         };
-        self.open_with_manager(modal_id, args, &mut mgr);
-        drop(mgr);
+        self.open_with_handles(modal_id, args, prev_handle, target_handle);
         self.show();
     }
 
@@ -247,37 +258,39 @@ impl AutoModal {
             self.close_without_manager(modal_id);
             return;
         };
-        let mut mgr = match ext_arc.try_lock() {
-            Ok(mgr) => mgr,
-            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+        let handle = match ext_arc.try_lock() {
+            Ok(mgr) => mgr.extension_handle(modal_id),
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner().extension_handle(modal_id),
             Err(std::sync::TryLockError::WouldBlock) => {
-                // Re-entrant cancellation from inside a Luau turn: defer `on_modal_close` to the
-                // blocking pool so the current thread never self-deadlocks on `ExtensionManager`.
                 let modal = self.clone();
                 let ext_bg = Arc::clone(ext_arc);
                 drop(self.hub.spawn_blocking(move || {
                     if !is_still_cleared(&modal.hub) {
                         return;
                     }
-                    let mut mgr = ext_bg
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let target = {
+                        let mgr = ext_bg
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        mgr.extension_handle(modal_id)
+                    };
                     if !is_still_cleared(&modal.hub) {
                         return;
                     }
-                    let closed =
-                        close_auto_modal_with_mgr(modal_id, reason, &modal.active_modal, &mut mgr);
-                    drop(mgr);
-                    if closed {
+                    if modal.active_modal.clear_if_ext(modal_id) {
+                        if let Some(h) = target {
+                            h.try_on_modal_close(reason);
+                        }
                         modal.hide();
                     }
                 }));
                 return;
             }
         };
-        let closed = close_auto_modal_with_mgr(modal_id, reason, &self.active_modal, &mut mgr);
-        drop(mgr);
-        if closed {
+        if self.active_modal.clear_if_ext(modal_id) {
+            if let Some(h) = handle {
+                h.try_on_modal_close(reason);
+            }
             self.hide();
         }
     }
@@ -293,28 +306,4 @@ impl AutoModal {
             .dispatch(ShellAction::HidePanel(LUAU_MODAL_SURFACE_ID.to_owned()));
         self.dispatcher.dispatch(ShellAction::RequestRedraw);
     }
-}
-
-fn close_auto_modal_with_mgr(
-    modal_id: &str,
-    reason: &str,
-    active_modal: &ActiveModalState,
-    mgr: &mut ExtensionManager,
-) -> bool {
-    if !active_modal.clear_if_ext(modal_id) {
-        return false;
-    }
-    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        mgr.on_modal_close(modal_id, reason);
-    }))
-    .is_err()
-    {
-        tracing::error!(
-            target: super::LOG_TARGET,
-            extension = %modal_id,
-            reason = reason,
-            "isolated panic inside Luau extension on_modal_close"
-        );
-    }
-    true
 }

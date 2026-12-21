@@ -8,12 +8,12 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::thread::JoinHandle;
 
-use kylver_luau::{ExtensionManager, ServiceDomain};
+use kylver_luau::{ExtensionHandle, ExtensionManager, ServiceDomain};
 use kylver_protocol::ipc::KeyboardLayoutSnapshot;
 use kylver_services::{ServiceHub, ServiceSlice, ShellConfig, ShellSnapshot, SliceRevisions};
 use serde_json::json;
 
-use super::extension_config::sync_extensions_config_diff;
+use super::extension_config::sync_enabled_and_collect_changes;
 use super::runtime::panic_payload_message;
 use super::{EXTENSION_EVENT_SLICES, LOG_TARGET, serialize_json, snapshot_domain_to_json};
 use crate::surface::{ShellAction, ShellDispatcher};
@@ -63,84 +63,113 @@ impl EventState {
         }
     }
 
-    fn forward(&mut self, ext_arc: &Mutex<ExtensionManager>, snap: &ShellSnapshot) -> bool {
+    fn forward(
+        &mut self,
+        ext_arc: &Mutex<ExtensionManager>,
+        snap: &ShellSnapshot,
+        dispatcher: &ShellDispatcher,
+    ) {
         let changed = snap.slices.changed_slices(&self.slices);
         self.slices = snap.slices;
         if changed.is_empty() {
-            return false;
+            return;
         }
-        match catch_unwind(AssertUnwindSafe(|| {
-            let mut delivered = false;
-            let mut mgr = ext_arc
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            let mut config_updates = Vec::new();
+            let handles: Vec<ExtensionHandle> = {
+                let mut mgr = ext_arc
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if changed.contains(&ServiceSlice::Config) {
+                    let (toggled, updates) = self.sync_config_locked(&mut mgr, &snap.config);
+                    if toggled {
+                        dispatcher.dispatch(ShellAction::RequestRedraw);
+                    }
+                    config_updates = updates;
+                }
+                if changed.contains(&ServiceSlice::Theme) {
+                    mgr.invalidate_all_bar_caches();
+                    dispatcher.dispatch(ShellAction::RequestRedraw);
+                }
+                mgr.extension_handles()
+            };
+            // Deliver config updates and slice events strictly outside the global manager lock.
+            dispatch_config_updates(config_updates, dispatcher);
+            let mut events = Vec::new();
             for slice in changed {
-                delivered |= self.deliver_slice(&mut mgr, snap, slice);
+                self.collect_slice_events(snap, slice, &mut events);
             }
-            delivered
-        })) {
-            Ok(delivered) => delivered,
-            Err(err_payload) => {
-                tracing::error!(target: LOG_TARGET,
-                    panic = %panic_payload_message(err_payload.as_ref()),
-                    "isolated panic in Luau extension service event worker"
-                );
-                false
-            }
+            fan_out_events(&handles, &events, dispatcher);
+        }));
+        if let Err(err_payload) = outcome {
+            tracing::error!(target: LOG_TARGET,
+                panic = %panic_payload_message(err_payload.as_ref()),
+                "isolated panic in Luau extension service event worker"
+            );
         }
     }
 
-    fn deliver_slice(
+    fn sync_config_locked(
         &mut self,
         mgr: &mut ExtensionManager,
-        snap: &ShellSnapshot,
-        slice: ServiceSlice,
-    ) -> bool {
-        // Configuration must be applied before config.changed. Never short-circuit delivery.
-        let mut delivered = slice == ServiceSlice::Config && self.sync_config(mgr, &snap.config);
-        delivered |= deliver_snapshot(mgr, snap, slice);
-        match slice {
-            ServiceSlice::Compositor => {
-                delivered |= self.deliver_keyboard(mgr, &snap.compositor.raw().input.keyboard)
-            }
-            ServiceSlice::Theme => {
-                self.refresh_theme(mgr, snap);
-                delivered = true;
-            }
-            _ => {}
-        }
-        delivered
-    }
-
-    fn sync_config(&mut self, mgr: &mut ExtensionManager, next: &ShellConfig) -> bool {
+        next: &ShellConfig,
+    ) -> (bool, Vec<(ExtensionHandle, serde_json::Value)>) {
         if next.extensions == self.config.extensions
             && next.workspace_count == self.config.workspace_count
         {
-            return false;
+            return (false, Vec::new());
         }
-        let changed = sync_extensions_config_diff(mgr, &self.config, next);
+        let res = sync_enabled_and_collect_changes(mgr, &self.config, next);
         self.config = next.clone();
-        changed
+        res
     }
 
-    fn deliver_keyboard(
+    fn collect_slice_events(
         &mut self,
-        mgr: &mut ExtensionManager,
+        snap: &ShellSnapshot,
+        slice: ServiceSlice,
+        out: &mut Vec<(&'static str, serde_json::Value)>,
+    ) {
+        let domain = slice_to_domain(slice);
+        let topic = service_event_topic(slice);
+        let payload_res = if slice == ServiceSlice::Monitor {
+            serialize_json(&snap.monitor)
+        } else {
+            snapshot_domain_to_json(snap, domain)
+        };
+        if let Ok(payload) = payload_res {
+            out.push((topic, payload));
+        }
+        match slice {
+            ServiceSlice::Compositor => {
+                self.collect_keyboard(&snap.compositor.raw().input.keyboard, out);
+            }
+            ServiceSlice::Theme => {
+                self.collect_wallpaper(snap, out);
+            }
+            _ => {}
+        }
+    }
+
+    fn collect_keyboard(
+        &mut self,
         next: &KeyboardLayoutSnapshot,
-    ) -> bool {
+        out: &mut Vec<(&'static str, serde_json::Value)>,
+    ) {
         if !keyboard_layout_changed(&self.keyboard, next) {
-            return false;
+            return;
         }
         self.keyboard = next.clone();
-        serialize_json(next).is_ok_and(|payload| {
-            !mgr.deliver_event("compositor.keyboard_layout_changed", payload)
-                .is_empty()
-        })
+        if let Ok(payload) = serialize_json(next) {
+            out.push(("compositor.keyboard_layout_changed", payload));
+        }
     }
 
-    fn refresh_theme(&mut self, mgr: &mut ExtensionManager, snap: &ShellSnapshot) {
-        mgr.invalidate_all_bar_caches();
-
+    fn collect_wallpaper(
+        &mut self,
+        snap: &ShellSnapshot,
+        out: &mut Vec<(&'static str, serde_json::Value)>,
+    ) {
         if snap.theme.tokens.wallpaper != self.wallpaper {
             self.wallpaper.clone_from(&snap.theme.tokens.wallpaper);
             let bg_payload = json!({
@@ -148,21 +177,68 @@ impl EventState {
                 "fit": snap.theme.tokens.wallpaper_fit.as_str(),
                 "theme": snap.theme.active_preset,
             });
-            let _ = mgr.deliver_event("background.changed", bg_payload);
+            out.push(("background.changed", bg_payload));
         }
     }
 }
 
-fn deliver_snapshot(mgr: &mut ExtensionManager, snap: &ShellSnapshot, slice: ServiceSlice) -> bool {
-    let domain = slice_to_domain(slice);
-    let topic = service_event_topic(slice);
-    let payload_res = if slice == ServiceSlice::Monitor {
-        serialize_json(&snap.monitor)
-    } else {
-        snapshot_domain_to_json(snap, domain)
-    };
+fn fan_out_events(
+    handles: &[ExtensionHandle],
+    events: &[(&'static str, serde_json::Value)],
+    dispatcher: &ShellDispatcher,
+) {
+    if events.is_empty() {
+        return;
+    }
+    for handle in handles {
+        let batch: Vec<(String, serde_json::Value)> = events
+            .iter()
+            .filter(|(topic, _)| handle.subscribes_to(topic))
+            .map(|(topic, payload)| ((*topic).to_owned(), payload.clone()))
+            .collect();
+        if batch.is_empty() {
+            continue;
+        }
+        let disp = dispatcher.clone();
+        let _ = handle.spawn_events_if_idle(batch, move |changed| {
+            if changed {
+                disp.dispatch(ShellAction::RequestRedraw);
+            }
+        });
+    }
+}
 
-    payload_res.is_ok_and(|payload| !mgr.deliver_event(topic, payload).is_empty())
+fn dispatch_config_updates(
+    updates: Vec<(ExtensionHandle, serde_json::Value)>,
+    dispatcher: &ShellDispatcher,
+) {
+    for (handle, value) in updates {
+        let disp = dispatcher.clone();
+        let _ = handle.spawn_config_if_idle(value, move |changed| {
+            if changed {
+                disp.dispatch(ShellAction::RequestRedraw);
+            }
+        });
+    }
+}
+
+pub(crate) fn fan_out_event(
+    handles: &[ExtensionHandle],
+    topic: &str,
+    payload: &serde_json::Value,
+    dispatcher: &ShellDispatcher,
+) {
+    for handle in handles {
+        if !handle.subscribes_to(topic) {
+            continue;
+        }
+        let disp = dispatcher.clone();
+        let _ = handle.spawn_event_if_idle(topic.to_owned(), payload.clone(), move |changed| {
+            if changed {
+                disp.dispatch(ShellAction::RequestRedraw);
+            }
+        });
+    }
 }
 
 fn keyboard_layout_changed(prev: &KeyboardLayoutSnapshot, next: &KeyboardLayoutSnapshot) -> bool {
@@ -173,8 +249,8 @@ fn keyboard_layout_changed(prev: &KeyboardLayoutSnapshot, next: &KeyboardLayoutS
 }
 
 /// Subscribes to [`ServiceHub`] reactive slices and forwards change events in deterministic
-/// order to `extensions` via [`ExtensionManager::deliver_event`], requesting a shell redraw
-/// whenever any extension handles an event.
+/// order to `extensions` via isolated per-widget workers, requesting a shell redraw whenever any
+/// extension handles an event.
 ///
 /// Also reconciles `shell.toml` `[extensions]` enable/disable flags and per-extension setting
 /// overrides whenever [`ServiceSlice::Config`] changes.
@@ -205,9 +281,7 @@ pub fn wire_service_events_to_extensions(
                     break;
                 };
 
-                if state.forward(&ext_arc, &snap) {
-                    dispatcher.dispatch(ShellAction::RequestRedraw);
-                }
+                state.forward(&ext_arc, &snap, &dispatcher);
             }
         })
         .ok();

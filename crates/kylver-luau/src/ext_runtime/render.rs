@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: MIT
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
+
 use super::*;
 
-enum Surface {
+#[derive(Clone, Copy)]
+pub(super) enum Surface {
     Panel,
     Hud,
     Modal,
@@ -36,51 +39,84 @@ impl ExtensionManager {
         ctx: &C,
     ) -> Option<ViewNode> {
         let budget = self.interrupt_budget;
+        let wall_budget = self.wall_budget;
         let ext = self.extensions.get_mut(ext_id)?;
+        let out = catch_unwind(AssertUnwindSafe(|| {
+            let mut inst = ext.handle.lock_instance();
+            let node =
+                render_surface_on_instance(&mut inst, ext_id, surface, ctx, budget, wall_budget);
+            ext.handle.lock_health().sync_from(&inst);
+            node
+        }));
+        let node = out.unwrap_or_else(|payload| {
+            let msg = panic_message(payload.as_ref());
+            tracing::error!(extension = %ext_id, panic = %msg, "isolated panic inside render callback");
+            Some(ViewNode::error_badge(ext_id, &msg))
+        });
+        ext.sync_from_handle();
+        node
+    }
 
-        if matches!(surface, Surface::Modal) && !ext.manifest.has_kind(ExtensionKind::Modal) {
-            return None;
+    /// Renders an extension's bar [`ViewNode`] for `monitor_ctx`, using its cached node when clean.
+    pub fn render_bar(&mut self, ext_id: &str, monitor_ctx: &MonitorCtx) -> Option<ViewNode> {
+        let ext = self.extensions.get_mut(ext_id)?;
+        let node = ext.handle.render_bar(monitor_ctx);
+        ext.sync_from_handle();
+        node
+    }
+}
+
+pub(super) fn render_surface_on_instance<C: Serialize>(
+    ext: &mut ExtensionInstance,
+    ext_id: &str,
+    surface: Surface,
+    ctx: &C,
+    budget: Duration,
+    wall_budget: Duration,
+) -> Option<ViewNode> {
+    if matches!(surface, Surface::Modal) && !ext.manifest.has_kind(ExtensionKind::Modal) {
+        return None;
+    }
+    match &ext.status {
+        ExtensionStatus::Disabled => return None,
+        ExtensionStatus::Error { message, .. } => {
+            return Some(ViewNode::error_badge(ext_id, message));
         }
-        match &ext.status {
-            ExtensionStatus::Disabled => return None,
-            ExtensionStatus::Error { message, .. } => {
-                return Some(ViewNode::error_badge(ext_id, message));
+        ExtensionStatus::Active => {}
+    }
+
+    let hooks: &[&str] = match surface {
+        Surface::Panel => &["render_panel"],
+        Surface::Hud => &["render_hud", "render_overlay"],
+        Surface::Modal => &["render_modal"],
+    };
+    let started = Instant::now();
+    let result = invoke_render(ext, hooks, ctx, budget, wall_budget);
+    let elapsed_us = started.elapsed().as_micros() as u64;
+
+    match result {
+        Ok(node) => {
+            match surface {
+                Surface::Panel => ext.diagnostics.panel_renders += 1,
+                Surface::Hud => ext.diagnostics.hud_renders += 1,
+                Surface::Modal => ext.diagnostics.modal_renders += 1,
             }
-            ExtensionStatus::Active => {}
+            ext.diagnostics.last_render_us = elapsed_us;
+            node
         }
-
-        let hooks: &[&str] = match surface {
-            Surface::Panel => &["render_panel"],
-            Surface::Hud => &["render_hud", "render_overlay"],
-            Surface::Modal => &["render_modal"],
-        };
-        let started = Instant::now();
-        let result = invoke_render(ext, hooks, ctx, budget);
-        let elapsed_us = started.elapsed().as_micros() as u64;
-
-        match result {
-            Ok(node) => {
-                match surface {
-                    Surface::Panel => ext.diagnostics.panel_renders += 1,
-                    Surface::Hud => ext.diagnostics.hud_renders += 1,
-                    Surface::Modal => ext.diagnostics.modal_renders += 1,
-                }
-                ext.diagnostics.last_render_us = elapsed_us;
-                node
-            }
-            Err((message, traceback)) => {
-                record_extension_error(ext, &message, &traceback);
-                Some(ViewNode::error_badge(ext_id, &message))
-            }
+        Err((message, traceback)) => {
+            record_extension_error(ext, &message, &traceback);
+            Some(ViewNode::error_badge(ext_id, &message))
         }
     }
 }
 
-fn invoke_render<C: Serialize>(
+pub(super) fn invoke_render<C: Serialize>(
     ext: &ExtensionInstance,
     hooks: &[&str],
     ctx: &C,
     budget: Duration,
+    wall_budget: Duration,
 ) -> Result<Option<ViewNode>, (String, String)> {
     let Some(lua) = ext.lua.as_ref() else {
         return Ok(None);
@@ -109,7 +145,7 @@ fn invoke_render<C: Serialize>(
 
     let lua_ctx = to_lua_value(lua, ctx).map_err(|e| drop_timeout(split_lua_error(&e, false)))?;
 
-    let guard = InterruptGuard::new(lua, &ext.interrupt_budget, budget);
+    let guard = InterruptGuard::new(lua, &ext.interrupt_budget, budget, wall_budget);
     let ret: Value = render_fn
         .call::<Value>((state, lua_ctx))
         .map_err(|e| drop_timeout(split_lua_error(&e, guard.was_timed_out())))?;
@@ -121,60 +157,8 @@ fn invoke_render<C: Serialize>(
     Ok(lowered)
 }
 
-impl ExtensionManager {
-    /// Renders an extension's bar [`ViewNode`] for `monitor_ctx`, using its cached node when clean.
-    pub fn render_bar(&mut self, ext_id: &str, monitor_ctx: &MonitorCtx) -> Option<ViewNode> {
-        let budget = self.interrupt_budget;
-        let ext = self.extensions.get_mut(ext_id)?;
-
-        match &ext.status {
-            ExtensionStatus::Disabled => return None,
-            ExtensionStatus::Error { message, .. } => {
-                return Some(ViewNode::error_badge(ext_id, message));
-            }
-            ExtensionStatus::Active => {}
-        }
-
-        let panel_open_changed = ext.last_panel_open.get(&monitor_ctx.monitor_name).copied()
-            != Some(monitor_ctx.panel_open);
-        if panel_open_changed {
-            ext.bar_cache.remove(&monitor_ctx.monitor_name);
-        }
-
-        if let Some(cached) = ext.cached_bar(monitor_ctx, panel_open_changed) {
-            return cached.node.clone();
-        }
-
-        let started = Instant::now();
-        let result = invoke_render(ext, &["render_bar"], monitor_ctx, budget);
-        let elapsed_us = started.elapsed().as_micros() as u64;
-
-        match result {
-            Ok(node) => {
-                ext.diagnostics.bar_renders += 1;
-                ext.diagnostics.last_render_us = elapsed_us;
-                ext.last_panel_open
-                    .insert(monitor_ctx.monitor_name.clone(), monitor_ctx.panel_open);
-                ext.bar_cache.insert(
-                    monitor_ctx.monitor_name.clone(),
-                    CachedBarRender {
-                        ctx: monitor_ctx.clone(),
-                        node: node.clone(),
-                    },
-                );
-                ext.dirty = false;
-                node
-            }
-            Err((message, traceback)) => {
-                record_extension_error(ext, &message, &traceback);
-                Some(ViewNode::error_badge(ext_id, &message))
-            }
-        }
-    }
-}
-
 impl ExtensionInstance {
-    fn cached_bar(
+    pub(super) fn cached_bar(
         &mut self,
         ctx: &MonitorCtx,
         panel_open_changed: bool,

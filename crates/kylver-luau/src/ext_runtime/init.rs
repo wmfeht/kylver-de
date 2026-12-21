@@ -61,12 +61,29 @@ impl ExtensionManager {
         let _globals = self.install_sandbox(lua, ext)?;
         let script = read_entry(dir, manifest)?;
         let chunk_name = format!("@{}/{}", manifest.id, manifest.entry);
-        let guard = InterruptGuard::new(lua, interrupt_budget, self.interrupt_budget);
-        let module_val: Value = lua
-            .load(&script)
-            .set_name(&chunk_name)
-            .eval()
-            .map_err(|e| split_lua_error(&e, guard.was_timed_out()))?;
+        let guard = InterruptGuard::new(
+            lua,
+            interrupt_budget,
+            self.interrupt_budget,
+            self.wall_budget,
+        );
+        let eval_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            lua.load(&script).set_name(&chunk_name).eval::<Value>()
+        }));
+        let module_val: Value = match eval_res {
+            Ok(Ok(val)) => val,
+            Ok(Err(e)) => return Err(split_lua_error(&e, guard.was_timed_out())),
+            Err(payload) => {
+                return Err((
+                    false,
+                    format!(
+                        "extension panicked during load: {}",
+                        panic_message(payload.as_ref())
+                    ),
+                    String::new(),
+                ));
+            }
+        };
         guard.check_timeout()?;
 
         let module = match module_val {
@@ -140,9 +157,12 @@ impl ExtensionManager {
         // Merge manifest defaults with host config overrides.
         let host_cfg = {
             let _pause = interrupt_budget.pause();
-            self.host
-                .config_get(&manifest.id)
-                .unwrap_or_else(|_| serde_json::Value::Object(serde_json::Map::new()))
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.host.config_get(&manifest.id)
+            }))
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_else(|| serde_json::Value::Object(serde_json::Map::new()))
         };
         let merged_cfg = merge_config(&manifest.defaults, host_cfg);
 
@@ -173,9 +193,23 @@ impl ExtensionManager {
             .get::<Option<Function>>("init")
             .map_err(|e| split_lua_error(&e, guard.was_timed_out()))?
         {
-            let res = init_fn
-                .call::<Value>(init_ctx)
-                .map_err(|e| split_lua_error(&e, guard.was_timed_out()))?;
+            let call_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                init_fn.call::<Value>(init_ctx)
+            }));
+            let res = match call_res {
+                Ok(Ok(val)) => val,
+                Ok(Err(e)) => return Err(split_lua_error(&e, guard.was_timed_out())),
+                Err(payload) => {
+                    return Err((
+                        false,
+                        format!(
+                            "extension panicked during init(): {}",
+                            panic_message(payload.as_ref())
+                        ),
+                        String::new(),
+                    ));
+                }
+            };
             guard.check_timeout()?;
             if matches!(res, Value::Nil) {
                 Value::Table(

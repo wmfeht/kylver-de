@@ -162,22 +162,11 @@ impl LuauModalSurface {
 
     fn dismiss_active(&self, reason: &str, dispatcher: &ShellDispatcher) {
         if let Some(closed) = self.active_modal.clear() {
-            let mut mgr = self
-                .extensions
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                mgr.on_modal_close(&closed.ext_id, reason);
-            }))
-            .is_err()
+            if let Ok(Some(h)) =
+                crate::luau_renderer::try_extension_handle(&self.extensions, &closed.ext_id)
             {
-                tracing::error!(
-                    extension = %closed.ext_id,
-                    reason = reason,
-                    "isolated panic inside Luau extension on_modal_close"
-                );
+                h.try_on_modal_close(reason);
             }
-            drop(mgr);
             self.sync_image_pool_for_modal(None);
             dispatcher.dispatch(ShellAction::HidePanel(LUAU_MODAL_SURFACE_ID.to_owned()));
             dispatcher.dispatch(ShellAction::RequestRedraw);
@@ -187,22 +176,23 @@ impl LuauModalSurface {
     }
 
     fn modal_node(&self, ext_id: &str, modal_ctx: &ModalCtx) -> Option<kylver_luau::ViewNode> {
-        let mut mgr = self
-            .extensions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            mgr.render_modal(ext_id, modal_ctx)
-        })) {
-            Ok(node) => node,
-            Err(_) => {
-                tracing::error!(
-                    extension = %ext_id,
-                    "isolated panic inside Luau extension render_modal"
-                );
-                None
+        let handle = match crate::luau_renderer::try_extension_handle(&self.extensions, ext_id) {
+            Ok(handle) => handle?,
+            Err(()) => {
+                return Some(kylver_luau::ViewNode::stale_badge(
+                    ext_id,
+                    "extension manager busy",
+                ));
             }
-        }
+        };
+        let disp = self.dispatcher.clone();
+        handle.render_modal_with_timeout(
+            modal_ctx,
+            kylver_luau::DEFAULT_BAR_RENDER_WAIT,
+            move || {
+                disp.dispatch(ShellAction::RequestRedraw);
+            },
+        )
     }
 
     fn backdrop(&self, spec: &ModalSpec, look: &kylver_kit::look::KylverLook) -> El {
@@ -229,20 +219,11 @@ impl LuauModalSurface {
             let last_ext = Arc::clone(&self.last_active_ext);
             backdrop = backdrop.on_press(move |host: &mut ComponentHost| {
                 if let Some(closed) = modal_state.clear() {
-                    let mut mgr = exts
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        mgr.on_modal_close(&closed.ext_id, "outside_click");
-                    }))
-                    .is_err()
+                    if let Ok(Some(h)) =
+                        crate::luau_renderer::try_extension_handle(&exts, &closed.ext_id)
                     {
-                        tracing::error!(
-                            extension = %closed.ext_id,
-                            "isolated panic inside Luau extension on_modal_close(outside_click)"
-                        );
+                        h.try_on_modal_close("outside_click");
                     }
-                    drop(mgr);
                     pool.clear();
                     *last_ext
                         .lock()
@@ -335,24 +316,13 @@ impl ShellComponent for LuauModalSurface {
         };
         self.sync_image_pool_for_modal(Some(&modal.ext_id));
 
-        let (handled, reveal) = {
-            let mut mgr = self
-                .extensions
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                mgr.on_modal_key_with_reveal(&modal.ext_id, key_event_to_json(key))
-            })) {
-                Ok(h) => h,
-                Err(_) => {
-                    tracing::error!(
-                        extension = %modal.ext_id,
-                        "isolated panic inside Luau extension on_modal_key"
-                    );
-                    (false, None)
-                }
-            }
-        };
+        let (handled, reveal) =
+            crate::luau_renderer::try_extension_handle(&self.extensions, &modal.ext_id)
+                .ok()
+                .flatten()
+                .map_or((false, None), |h| {
+                    h.try_on_modal_key_with_reveal(key_event_to_json(key))
+                });
         let after_key_modal = self.active_modal.get();
         self.sync_image_pool_for_modal(after_key_modal.as_ref().map(|m| m.ext_id.as_str()));
         if handled {

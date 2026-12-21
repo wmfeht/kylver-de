@@ -9,19 +9,13 @@ impl ExtensionManager {
     /// A module-level `on_event(state, topic, payload)` hook may explicitly return `false` when
     /// the event produced no visual/state change, suppressing redundant bar cache invalidation.
     pub fn deliver_event(&mut self, topic: &str, payload: serde_json::Value) -> Vec<String> {
-        let budget = self.interrupt_budget;
         let mut notified = Vec::new();
 
         for (ext_id, ext) in &mut self.extensions {
-            if !matches!(ext.status, ExtensionStatus::Active) {
-                continue;
-            }
-            if check_topic_capability(topic, |cap| ext.manifest.has_capability(cap)).is_err() {
-                continue;
-            }
-            if deliver_event_to_instance(ext, topic, &payload, budget) {
+            if ext.handle.deliver_event(topic, &payload) {
                 notified.push(ext_id.clone());
             }
+            ext.sync_from_handle();
         }
 
         if !notified.is_empty() {
@@ -54,7 +48,6 @@ impl ExtensionManager {
             return Vec::new();
         }
 
-        let budget = self.interrupt_budget;
         let mut notified = Vec::new();
         let mut seen = BTreeSet::new();
 
@@ -62,16 +55,13 @@ impl ExtensionManager {
             let Some(ext) = self.extensions.get_mut(&ext_id) else {
                 continue;
             };
-            if !matches!(ext.status, ExtensionStatus::Active) {
-                continue;
-            }
             let payload = serde_json::json!({
                 "timer_id": timer_id,
                 "topic": topic,
             });
-            if deliver_event_to_instance(ext, &topic, &payload, budget)
-                && seen.insert(ext_id.clone())
-            {
+            let changed = ext.handle.deliver_event(&topic, &payload);
+            ext.sync_from_handle();
+            if changed && seen.insert(ext_id.clone()) {
                 notified.push(ext_id);
             }
         }
@@ -84,12 +74,14 @@ impl ExtensionManager {
     }
 }
 
-fn deliver_event_to_instance(
+/// Delivers `topic`/`payload` to `ext`, returning `(cache_changed, timed_out)`.
+pub(super) fn deliver_event_to_instance(
     ext: &mut ExtensionInstance,
     topic: &str,
     payload: &serde_json::Value,
     budget: Duration,
-) -> bool {
+    wall_budget: Duration,
+) -> (bool, bool) {
     let subscribed_patterns: Vec<String> = ext
         .bindings
         .lock()
@@ -103,14 +95,14 @@ fn deliver_event_to_instance(
         .unwrap_or_default();
 
     if subscribed_patterns.is_empty() {
-        return false;
+        return (false, false);
     }
 
     let Some(lua) = ext.lua.as_ref() else {
-        return false;
+        return (false, false);
     };
 
-    let call_res = (|| -> Result<bool, (bool, String, String)> {
+    let call_res = (|| -> CallResult<bool> {
         let state: Value = lua
             .named_registry_value(STATE_KEY)
             .map_err(|e| split_lua_error(&e, false))?;
@@ -122,7 +114,7 @@ fn deliver_event_to_instance(
             .map_err(|e| split_lua_error(&e, false))?;
         let lua_payload = to_lua_value(lua, payload).map_err(|e| split_lua_error(&e, false))?;
 
-        let guard = InterruptGuard::new(lua, &ext.interrupt_budget, budget);
+        let guard = InterruptGuard::new(lua, &ext.interrupt_budget, budget, wall_budget);
         let event = TopicEvent {
             topic,
             payload: &lua_payload,
@@ -148,14 +140,14 @@ fn deliver_event_to_instance(
         Ok(true) => {
             ext.dirty = true;
             ext.bar_cache.clear();
-            true
+            (true, false)
         }
-        Ok(false) => false,
-        Err((_, message, traceback)) => {
+        Ok(false) => (false, false),
+        Err((timed_out, message, traceback)) => {
             ext.dirty = true;
             ext.bar_cache.clear();
             record_extension_error(ext, &message, &traceback);
-            true
+            (true, timed_out)
         }
     }
 }
@@ -198,7 +190,7 @@ impl TopicEvent<'_> {
     }
 }
 
-fn topic_matches(pattern: &str, topic: &str) -> bool {
+pub(super) fn topic_matches(pattern: &str, topic: &str) -> bool {
     if pattern == "*" || pattern == topic {
         return true;
     }

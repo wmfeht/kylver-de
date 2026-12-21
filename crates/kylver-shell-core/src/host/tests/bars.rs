@@ -56,16 +56,23 @@ fn remounting_the_same_connector_discards_hover_and_pending_tray_collapse() {
         .display_mode = BarDisplayMode::Primary;
     host.reconcile_bar_outputs();
     assert!(!host.panels.contains_key("bar:DP-2"));
+    let wait_for_closed = |msg: &str| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            if render() == closed {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(render() == closed, "{msg}");
+    };
     Arc::make_mut(&mut host.latest_snapshot)
         .config
         .bar
         .display_mode = BarDisplayMode::All;
     host.reconcile_bar_outputs();
     assert!(host.panels.contains_key("bar:DP-2"));
-    assert!(
-        render() == closed,
-        "cached hover survived display mode change"
-    );
+    wait_for_closed("cached hover survived display mode change");
 
     hover(true);
     assert_ne!(render(), closed);
@@ -76,7 +83,7 @@ fn remounting_the_same_connector_discards_hover_and_pending_tray_collapse() {
         connector_name: "DP-2".into(),
     });
     host.handle_output_change(OutputChangeEvent::Added(dp2));
-    assert!(render() == closed, "held space survived hotplug");
+    wait_for_closed("held space survived hotplug");
 }
 
 #[test]

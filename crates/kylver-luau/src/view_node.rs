@@ -1356,6 +1356,81 @@ impl ViewNode {
         }
     }
 
+    /// Builds a compact stale/timeout badge rendered when a widget stalls before producing any
+    /// cached bar view.
+    #[must_use]
+    pub fn stale_badge(extension_id: &str, reason: &str) -> Self {
+        Self::BarIconButton {
+            props: NodeProps {
+                style: NodeStyle {
+                    color: Some("warning".to_owned()),
+                    opacity: Some(0.65),
+                    ..NodeStyle::default()
+                },
+                events: ActionBinding {
+                    key: Some(format!("stale:{extension_id}")),
+                    tooltip: Some(format!(
+                        "Extension '{extension_id}' unresponsive (stale): {reason}"
+                    )),
+                    ..ActionBinding::default()
+                },
+            },
+            glyph: Some("\u{f017}".to_owned()),
+            svg: None,
+            font_family: None,
+            slot: BarSlotKind::Status,
+            active: false,
+            opacity: Some(0.65),
+            color: Some("warning".to_owned()),
+            label: None,
+        }
+    }
+
+    /// Returns this node dimmed with a stale-status tooltip while preserving the last good value.
+    #[must_use]
+    pub fn with_stale_hint(mut self, extension_id: &str, reason: &str) -> Self {
+        let props = self.props_mut();
+        let opacity = props.style.opacity.unwrap_or(1.0);
+        props.style.opacity = Some(opacity.min(0.6));
+        let suffix = format!("stale: {reason}");
+        props.events.tooltip = Some(match props.events.tooltip.take() {
+            Some(existing) if !existing.is_empty() => format!("{existing} ({suffix})"),
+            _ => format!("Extension '{extension_id}' ({suffix})"),
+        });
+        self
+    }
+
+    fn props_mut(&mut self) -> &mut NodeProps {
+        match self {
+            Self::Row { props, .. }
+            | Self::Col { props, .. }
+            | Self::Stack { props, .. }
+            | Self::Spacer { props, .. }
+            | Self::Scroll { props, .. }
+            | Self::Grid { props, .. }
+            | Self::Box { props, .. }
+            | Self::BarIconButton { props, .. }
+            | Self::Text { props, .. }
+            | Self::Icon { props, .. }
+            | Self::Marquee { props, .. }
+            | Self::Image { props, .. }
+            | Self::Dot { props, .. }
+            | Self::Button { props, .. }
+            | Self::Toggle { props, .. }
+            | Self::Slider { props, .. }
+            | Self::Dropdown { props, .. }
+            | Self::Segmented { props, .. }
+            | Self::TextField { props, .. }
+            | Self::NumberField { props, .. }
+            | Self::Progress { props, .. }
+            | Self::PanelHero { props, .. }
+            | Self::SectionHeader { props, .. }
+            | Self::Separator { props, .. }
+            | Self::MenuRow { props, .. }
+            | Self::Canvas { props, .. } => props,
+        }
+    }
+
     /// Lowers an optional Luau return value (`nil` -> `Ok(None)`, table -> `Ok(Some(ViewNode))`).
     ///
     /// # Errors

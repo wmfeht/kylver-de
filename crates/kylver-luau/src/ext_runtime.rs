@@ -19,8 +19,8 @@ use serde::{Deserialize, Serialize};
 use crate::{
     error::LuauError,
     ext_api::{
-        ExtensionBindings, IPC_HANDLERS_KEY, LocalTimerQueue, TOPIC_HANDLERS_KEY,
-        check_topic_capability, merge_config, register_shell_module_with_runtime, to_lua_value,
+        ExtensionBindings, IPC_HANDLERS_KEY, LocalTimerQueue, TOPIC_HANDLERS_KEY, merge_config,
+        register_shell_module_with_runtime, to_lua_value,
     },
     ext_manifest::{ExtensionKind, ExtensionManifest, ManifestSource, ModalSpec},
     host_bridge::HostBridge,
@@ -34,6 +34,7 @@ mod callbacks;
 mod events;
 mod init;
 mod interrupt;
+mod isolation;
 mod modal;
 mod render;
 mod require;
@@ -41,11 +42,19 @@ mod require;
 mod tests;
 
 pub(crate) use interrupt::*;
+pub use isolation::{
+    BarRenderOutcome, DEFAULT_BAR_RENDER_WAIT, DEFAULT_WIDGET_STALE_TIMEOUT, ExtensionHandle,
+    InFlightGuard,
+};
 
 type CallResult<T> = Result<T, (bool, String, String)>;
 
 /// Default per-callback Luau instruction interrupt budget (50 ms).
 pub const DEFAULT_INTERRUPT_BUDGET: Duration = Duration::from_millis(50);
+
+/// Default total per-turn wall-clock budget (6 s) capping repeated or stalled host calls even
+/// though CPU accounting pauses during each `HostBridge` invocation.
+pub const DEFAULT_WALL_BUDGET: Duration = Duration::from_secs(6);
 
 /// Per-monitor bar rendering context passed to `render_bar(state, monitor_ctx)`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -251,6 +260,15 @@ pub struct ExtensionDiagnostics {
     pub reloads: u64,
     /// Cumulative count of isolated runtime or load errors.
     pub errors: u64,
+    /// `true` when the widget is currently displaying stale data after a timeout or stalled job.
+    #[serde(default)]
+    pub stale: bool,
+    /// Cumulative count of worker/render/callback timeouts recorded for this extension.
+    #[serde(default)]
+    pub timeouts: u64,
+    /// Most recent timeout or isolated runtime error message, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
 }
 
 /// Read-only snapshot of an extension for Settings UI and CLI/IPC introspection.
@@ -289,6 +307,29 @@ struct ExtensionInstance {
     dirty: bool,
 }
 
+struct ManagedExtension {
+    handle: ExtensionHandle,
+    status: ExtensionStatus,
+    diagnostics: ExtensionDiagnostics,
+}
+
+impl ManagedExtension {
+    fn new(handle: ExtensionHandle) -> Self {
+        let status = handle.status();
+        let diagnostics = handle.diagnostics();
+        Self {
+            handle,
+            status,
+            diagnostics,
+        }
+    }
+
+    fn sync_from_handle(&mut self) {
+        self.status = self.handle.status();
+        self.diagnostics = self.handle.diagnostics();
+    }
+}
+
 /// Manages discovery, sandboxed execution, caching, error isolation, timers, and hot-reloading
 /// of `.luau` shell extensions.
 pub struct ExtensionManager {
@@ -296,7 +337,8 @@ pub struct ExtensionManager {
     bundled_dir: Option<PathBuf>,
     user_dir: Option<PathBuf>,
     interrupt_budget: Duration,
-    extensions: BTreeMap<String, ExtensionInstance>,
+    wall_budget: Duration,
+    extensions: BTreeMap<String, ManagedExtension>,
     local_timers: Arc<Mutex<LocalTimerQueue>>,
     state_revision: u64,
 }
@@ -323,6 +365,7 @@ impl ExtensionManager {
             bundled_dir,
             user_dir,
             interrupt_budget: DEFAULT_INTERRUPT_BUDGET,
+            wall_budget: DEFAULT_WALL_BUDGET,
             extensions: BTreeMap::new(),
             local_timers: Arc::new(Mutex::new(LocalTimerQueue::default())),
             state_revision: 1,
@@ -342,8 +385,24 @@ impl ExtensionManager {
     pub fn panel_owner_ids(&self) -> BTreeSet<String> {
         self.extensions
             .values()
-            .filter(|ext| ext.manifest.kinds.contains(&ExtensionKind::Panel))
-            .map(|ext| ext.manifest.id.clone())
+            .filter(|ext| ext.handle.has_kind(ExtensionKind::Panel))
+            .map(|ext| ext.handle.id().to_owned())
+            .collect()
+    }
+
+    /// Returns a cloneable per-extension [`ExtensionHandle`] so callers can run callbacks and
+    /// renders outside the global [`ExtensionManager`] mutex.
+    #[must_use]
+    pub fn extension_handle(&self, ext_id: &str) -> Option<ExtensionHandle> {
+        self.extensions.get(ext_id).map(|ext| ext.handle.clone())
+    }
+
+    /// Returns cloneable [`ExtensionHandle`]s for every loaded extension.
+    #[must_use]
+    pub fn extension_handles(&self) -> Vec<ExtensionHandle> {
+        self.extensions
+            .values()
+            .map(|ext| ext.handle.clone())
             .collect()
     }
 
@@ -355,6 +414,14 @@ impl ExtensionManager {
     #[must_use]
     pub fn with_interrupt_budget(mut self, budget: Duration) -> Self {
         self.interrupt_budget = budget;
+        self
+    }
+
+    /// Configures the per-turn total wall-clock budget (default: 6 s) across both Luau and
+    /// paused `HostBridge` calls.
+    #[must_use]
+    pub fn with_wall_budget(mut self, budget: Duration) -> Self {
+        self.wall_budget = budget;
         self
     }
 
@@ -426,7 +493,9 @@ impl ExtensionManager {
             self.instantiate_extension(manifest, source, dir.to_path_buf());
         instance.diagnostics.reloads = previous_reloads;
 
-        self.extensions.insert(ext_id.clone(), instance);
+        let handle = ExtensionHandle::new(instance, self.interrupt_budget, self.wall_budget);
+        self.extensions
+            .insert(ext_id.clone(), ManagedExtension::new(handle));
         self.bump_state_revision();
 
         if let Some(err) = load_err {
@@ -471,18 +540,26 @@ impl ExtensionManager {
             .map_or(0, |old| old.diagnostics.reloads);
 
         if was_disabled {
-            if let Some(existing) = self.extensions.get_mut(ext_id) {
-                existing.manifest = manifest;
-                existing.source = target_source;
-                existing.dir = target_dir;
-                existing.lua = None;
-                existing.bindings = Arc::new(Mutex::new(ExtensionBindings::default()));
-                existing.status = ExtensionStatus::Disabled;
-                existing.diagnostics.reloads = prev_reloads + 1;
-                existing.bar_cache.clear();
-                existing.last_panel_open.clear();
-                existing.dirty = true;
-            }
+            let disabled_instance = ExtensionInstance {
+                manifest,
+                source: target_source,
+                dir: target_dir,
+                lua: None,
+                bindings: Arc::new(Mutex::new(ExtensionBindings::default())),
+                interrupt_budget: InterruptBudget::new(),
+                status: ExtensionStatus::Disabled,
+                diagnostics: ExtensionDiagnostics {
+                    reloads: prev_reloads + 1,
+                    ..ExtensionDiagnostics::default()
+                },
+                bar_cache: HashMap::new(),
+                last_panel_open: HashMap::new(),
+                dirty: true,
+            };
+            let handle =
+                ExtensionHandle::new(disabled_instance, self.interrupt_budget, self.wall_budget);
+            self.extensions
+                .insert(ext_id.to_owned(), ManagedExtension::new(handle));
             self.bump_state_revision();
             return Ok(());
         }
@@ -491,7 +568,9 @@ impl ExtensionManager {
             self.instantiate_extension(manifest, target_source, target_dir);
         instance.diagnostics.reloads = prev_reloads + 1;
 
-        self.extensions.insert(ext_id.to_owned(), instance);
+        let handle = ExtensionHandle::new(instance, self.interrupt_budget, self.wall_budget);
+        self.extensions
+            .insert(ext_id.to_owned(), ManagedExtension::new(handle));
         self.bump_state_revision();
 
         if let Some(err) = reload_err {
@@ -504,17 +583,32 @@ impl ExtensionManager {
 
     fn record_reload_failure(&mut self, ext_id: &str, was_disabled: bool, err: &LuauError) {
         if let Some(existing) = self.extensions.get_mut(ext_id) {
-            existing.lua = None;
-            if !was_disabled {
-                existing.status = ExtensionStatus::Error {
-                    message: err.to_string(),
-                    traceback: String::new(),
-                };
+            if let Ok(mut inst) = existing.handle.instance_arc().try_lock() {
+                inst.lua = None;
+                if !was_disabled {
+                    inst.status = ExtensionStatus::Error {
+                        message: err.to_string(),
+                        traceback: String::new(),
+                    };
+                }
+                inst.diagnostics.errors += 1;
+                inst.diagnostics.last_error = Some(err.to_string());
+                inst.dirty = true;
+                inst.bar_cache.clear();
+                inst.last_panel_open.clear();
+                existing.handle.lock_health().sync_from(&inst);
+            } else {
+                let mut health = existing.handle.lock_health();
+                if !was_disabled {
+                    health.status = ExtensionStatus::Error {
+                        message: err.to_string(),
+                        traceback: String::new(),
+                    };
+                }
+                health.diagnostics.errors = health.diagnostics.errors.saturating_add(1);
+                health.diagnostics.last_error = Some(err.to_string());
             }
-            existing.diagnostics.errors += 1;
-            existing.dirty = true;
-            existing.bar_cache.clear();
-            existing.last_panel_open.clear();
+            existing.sync_from_handle();
         }
         self.bump_state_revision();
     }
@@ -557,15 +651,18 @@ impl ExtensionManager {
                         .get(ext_id)
                         .ok_or_else(|| LuauError::ExtensionNotFound(ext_id.to_owned()))?;
                     (
-                        ext.manifest.clone(),
-                        ext.source,
-                        ext.dir.clone(),
-                        ext.diagnostics.reloads,
+                        ext.handle.manifest().clone(),
+                        ext.handle.source(),
+                        ext.handle.dir().to_path_buf(),
+                        ext.handle.diagnostics().reloads,
                     )
                 };
                 let (mut instance, init_err) = self.instantiate_extension(manifest, source, dir);
                 instance.diagnostics.reloads = prev_reloads;
-                self.extensions.insert(ext_id.to_owned(), instance);
+                let handle =
+                    ExtensionHandle::new(instance, self.interrupt_budget, self.wall_budget);
+                self.extensions
+                    .insert(ext_id.to_owned(), ManagedExtension::new(handle));
                 self.bump_state_revision();
                 if let Some(err) = init_err {
                     self.cancel_all_timers_for(ext_id);
@@ -579,10 +676,25 @@ impl ExtensionManager {
                 self.cancel_all_timers_for(ext_id);
             }
             if let Some(ext) = self.extensions.get_mut(ext_id) {
-                ext.status = ExtensionStatus::Disabled;
-                ext.lua = None;
-                ext.bar_cache.clear();
-                ext.last_panel_open.clear();
+                let disabled_instance = ExtensionInstance {
+                    manifest: ext.handle.manifest().clone(),
+                    source: ext.handle.source(),
+                    dir: ext.handle.dir().to_path_buf(),
+                    lua: None,
+                    bindings: Arc::new(Mutex::new(ExtensionBindings::default())),
+                    interrupt_budget: InterruptBudget::new(),
+                    status: ExtensionStatus::Disabled,
+                    diagnostics: ext.handle.diagnostics(),
+                    bar_cache: HashMap::new(),
+                    last_panel_open: HashMap::new(),
+                    dirty: true,
+                };
+                let handle = ExtensionHandle::new(
+                    disabled_instance,
+                    self.interrupt_budget,
+                    self.wall_budget,
+                );
+                *ext = ManagedExtension::new(handle);
             }
             self.bump_state_revision();
         }
@@ -595,52 +707,53 @@ impl ExtensionManager {
         self.invalidate_bar_cache(ext_id);
     }
 
-    /// Invalidates the cached bar [`ViewNode`]s for a single extension.
+    /// Invalidates the cached bar [`ViewNode`]s for a single extension without blocking if its VM
+    /// is currently executing a slow call.
     pub fn invalidate_bar_cache(&mut self, ext_id: &str) {
         if let Some(ext) = self.extensions.get_mut(ext_id) {
-            ext.dirty = true;
-            ext.bar_cache.clear();
-            ext.last_panel_open.clear();
+            ext.handle.mark_dirty_nonblocking();
+            ext.sync_from_handle();
             self.bump_state_revision();
         }
     }
 
-    /// Invalidates cached bar [`ViewNode`]s across all loaded extensions.
+    /// Invalidates cached bar [`ViewNode`]s across all loaded extensions without blocking on any
+    /// stalled widget VM.
     pub fn invalidate_all_bar_caches(&mut self) {
         for ext in self.extensions.values_mut() {
-            ext.dirty = true;
-            ext.bar_cache.clear();
-            ext.last_panel_open.clear();
+            ext.handle.mark_dirty_nonblocking();
+            ext.sync_from_handle();
         }
         self.bump_state_revision();
     }
 
-    /// Returns a summary of all loaded extensions for Settings and IPC introspection.
+    /// Returns a live summary of all loaded extensions for Settings and IPC introspection without
+    /// blocking on any stalled extension VM.
     #[must_use]
     pub fn list_extensions(&self) -> Vec<ExtensionSummary> {
         self.extensions
             .values()
-            .map(|ext| ExtensionSummary {
-                id: ext.manifest.id.clone(),
-                manifest: ext.manifest.clone(),
-                source: ext.source,
-                dir: ext.dir.clone(),
-                status: ext.status.clone(),
-                diagnostics: ext.diagnostics.clone(),
-            })
+            .map(|ext| ext.handle.summary())
             .collect()
     }
 
-    /// Returns the status of a loaded extension.
+    /// Returns the status of a loaded extension (cached from the last manager-driven operation;
+    /// use [`Self::extension_status_live`] or [`ExtensionHandle::status`] for out-of-band updates).
     #[must_use]
     pub fn extension_status(&self, ext_id: &str) -> Option<&ExtensionStatus> {
         self.extensions.get(ext_id).map(|e| &e.status)
     }
 
+    /// Returns the live status of a loaded extension without blocking on its VM mutex.
+    #[must_use]
+    pub fn extension_status_live(&self, ext_id: &str) -> Option<ExtensionStatus> {
+        self.extensions.get(ext_id).map(|e| e.handle.status())
+    }
+
     /// Returns the parsed manifest of a loaded extension.
     #[must_use]
     pub fn extension_manifest(&self, ext_id: &str) -> Option<&ExtensionManifest> {
-        self.extensions.get(ext_id).map(|e| &e.manifest)
+        self.extensions.get(ext_id).map(|e| e.handle.manifest())
     }
 
     /// Returns diagnostics for a loaded extension.
@@ -655,10 +768,16 @@ impl ExtensionManager {
         self.diagnostics(ext_id)
     }
 
+    /// Returns live diagnostics for a loaded extension without blocking on its VM mutex.
+    #[must_use]
+    pub fn diagnostics_live(&self, ext_id: &str) -> Option<ExtensionDiagnostics> {
+        self.extensions.get(ext_id).map(|e| e.handle.diagnostics())
+    }
+
     /// Returns the source (`Bundled` or `User`) of a loaded extension.
     #[must_use]
     pub fn extension_source(&self, ext_id: &str) -> Option<ManifestSource> {
-        self.extensions.get(ext_id).map(|e| e.source)
+        self.extensions.get(ext_id).map(|e| e.handle.source())
     }
 
     /// Finds the extension ID owning a filesystem path (for hot-reload mapping).
@@ -666,7 +785,8 @@ impl ExtensionManager {
     pub fn extension_id_for_path(&self, path: &Path) -> Option<String> {
         let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         for (id, ext) in &self.extensions {
-            let ext_root = std::fs::canonicalize(&ext.dir).unwrap_or_else(|_| ext.dir.clone());
+            let ext_dir = ext.handle.dir();
+            let ext_root = std::fs::canonicalize(ext_dir).unwrap_or_else(|_| ext_dir.to_path_buf());
             if canonical.starts_with(&ext_root) {
                 return Some(id.clone());
             }
@@ -685,20 +805,36 @@ impl ExtensionManager {
 
     fn destroy_extension(&mut self, ext_id: &str) {
         let budget = self.interrupt_budget;
-        if let Some(ext) = self.extensions.get_mut(ext_id)
-            && let Some(lua) = ext.lua.as_ref()
-        {
-            let res: mlua::Result<()> = (|| {
-                let module: Table = lua.named_registry_value(MODULE_KEY)?;
-                let state: Value = lua.named_registry_value(STATE_KEY)?;
-                if let Some(destroy_fn) = module.get::<Option<Function>>("destroy")? {
-                    let _guard = InterruptGuard::new(lua, &ext.interrupt_budget, budget);
-                    destroy_fn.call::<()>(state)?;
+        let wall_budget = self.wall_budget;
+        if let Some(ext) = self.extensions.get(ext_id) {
+            // Never block teardown/reload on an extension VM currently stalled in a worker.
+            if let Ok(mut inst) = ext.handle.instance_arc().try_lock()
+                && let Some(lua) = inst.lua.as_ref()
+            {
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let module: Table = lua.named_registry_value(MODULE_KEY)?;
+                    let state: Value = lua.named_registry_value(STATE_KEY)?;
+                    if let Some(destroy_fn) = module.get::<Option<Function>>("destroy")? {
+                        let _guard =
+                            InterruptGuard::new(lua, &inst.interrupt_budget, budget, wall_budget);
+                        destroy_fn.call::<()>(state)?;
+                    }
+                    Ok::<(), mlua::Error>(())
+                }));
+                match res {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => {
+                        tracing::warn!(extension = %ext_id, "error during destroy(): {err}");
+                    }
+                    Err(payload) => {
+                        tracing::error!(
+                            extension = %ext_id,
+                            panic = %panic_message(payload.as_ref()),
+                            "isolated panic during extension destroy()"
+                        );
+                    }
                 }
-                Ok(())
-            })();
-            if let Err(err) = res {
-                tracing::warn!(extension = %ext_id, "error during destroy(): {err}");
+                inst.lua = None;
             }
         }
         self.cancel_all_timers_for(ext_id);
@@ -720,9 +856,22 @@ impl ExtensionManager {
             return Ok((dir, ManifestSource::Bundled));
         }
         if let Some(existing) = self.extensions.get(ext_id) {
-            return Ok((existing.dir.clone(), existing.source));
+            return Ok((
+                existing.handle.dir().to_path_buf(),
+                existing.handle.source(),
+            ));
         }
         Err(LuauError::ExtensionNotFound(ext_id.to_owned()))
+    }
+}
+
+pub(super) fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_owned()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic payload".to_owned()
     }
 }
 
@@ -738,6 +887,7 @@ fn record_extension_error(ext: &mut ExtensionInstance, message: &str, traceback:
         traceback: traceback.to_owned(),
     };
     ext.diagnostics.errors += 1;
+    ext.diagnostics.last_error = Some(message.to_owned());
     ext.bar_cache.clear();
     ext.last_panel_open.clear();
     ext.dirty = true;

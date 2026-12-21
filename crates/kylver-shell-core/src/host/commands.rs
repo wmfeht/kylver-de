@@ -107,11 +107,18 @@ impl<T: HostTransport> HostRuntime<T> {
             .extensions
             .as_ref()
             .ok_or("idle extension unavailable")?;
+        let handle = {
+            let mgr = extensions
+                .try_lock()
+                .map_err(|_| "extension manager busy".to_owned())?;
+            mgr.extension_handles()
+                .into_iter()
+                .find(|h| h.owns_ipc_target("idle"))
+                .ok_or_else(|| "idle extension unavailable".to_owned())?
+        };
         let args = args.into_iter().map(serde_json::Value::String).collect();
-        let reply = extensions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .on_ipc("idle", action, args)
+        let reply = handle
+            .try_on_ipc("idle", action, args)
             .map_err(|err| err.to_string())?;
         if reply["ok"] == false {
             return Err(reply["error"]

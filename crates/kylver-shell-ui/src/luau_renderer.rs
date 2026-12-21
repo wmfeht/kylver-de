@@ -330,39 +330,32 @@ impl ExtensionActionSink {
     }
 }
 
+pub(crate) fn try_extension_handle(
+    extensions: &Mutex<ExtensionManager>,
+    ext_id: &str,
+) -> Result<Option<kylver_luau::ExtensionHandle>, ()> {
+    match extensions.try_lock() {
+        Ok(mgr) => Ok(mgr.extension_handle(ext_id)),
+        Err(std::sync::TryLockError::Poisoned(p)) => Ok(p.into_inner().extension_handle(ext_id)),
+        Err(std::sync::TryLockError::WouldBlock) => Err(()),
+    }
+}
+
 impl LuauActionSink for ExtensionActionSink {
     fn dispatch_action(&self, ext_id: &str, action_id: &str, payload: Value) {
-        let dispatched = {
-            let mut mgr = self
-                .extensions
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                mgr.dispatch_action(ext_id, action_id, payload)
-            })) {
-                Ok(Ok(())) => true,
-                Ok(Err(err)) => {
-                    tracing::warn!(
-                        extension = ext_id,
-                        action = action_id,
-                        error = %err,
-                        "Luau extension action handler failed"
-                    );
-                    false
-                }
-                Err(panic_payload) => {
-                    let msg = panic_payload_message(panic_payload.as_ref());
-                    tracing::error!(
-                        extension = ext_id,
-                        action = action_id,
-                        panic = %msg,
-                        "isolated panic inside Luau extension action handler"
-                    );
-                    false
-                }
-            }
+        let Ok(Some(handle)) = try_extension_handle(&self.extensions, ext_id) else {
+            return;
         };
-        if dispatched {
+        let disp_late = self.dispatcher.clone();
+        let completed_ok = handle.dispatch_action_with_timeout(
+            action_id.to_owned(),
+            payload,
+            kylver_luau::DEFAULT_BAR_RENDER_WAIT,
+            move || {
+                disp_late.dispatch(ShellAction::RequestRedraw);
+            },
+        );
+        if completed_ok {
             self.dispatcher.dispatch(ShellAction::RequestRedraw);
         }
     }

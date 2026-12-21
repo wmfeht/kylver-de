@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 //! Command resolution and lifecycle callbacks for opening a modal.
-use kylver_luau::{ExtensionManager, ModalCtx, ModalSpec};
+use kylver_luau::{ModalCtx, ModalSpec};
 use kylver_shell_core::{ActiveModal, LUAU_MODAL_SURFACE_ID, ShellAction, ShellDispatcher};
 
 use super::LuauModalSurface;
@@ -135,39 +135,23 @@ impl LuauModalSurface {
             args: parsed_args.clone(),
             open_generation: self.open_generation,
         };
-        {
-            let mut mgr = self
+        let (prev_handle, target_handle) = {
+            let mgr = self
                 .extensions
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(prev) = previous
-                && prev.ext_id != resolved_id
-            {
-                close_replaced_modal(&mut mgr, &prev.ext_id);
-            }
-            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let _ = mgr.on_modal_open(resolved_id, parsed_args, &modal_ctx);
-            }))
-            .is_err()
-            {
-                tracing::error!(
-                    extension = %resolved_id,
-                    "isolated panic inside Luau extension on_modal_open"
-                );
-            }
+            let prev_h = previous
+                .as_ref()
+                .filter(|prev| prev.ext_id != resolved_id)
+                .and_then(|prev| mgr.extension_handle(&prev.ext_id));
+            let target_h = mgr.extension_handle(resolved_id);
+            (prev_h, target_h)
+        };
+        if let Some(prev) = prev_handle {
+            prev.try_on_modal_close("replaced");
         }
-    }
-}
-
-fn close_replaced_modal(mgr: &mut ExtensionManager, ext_id: &str) {
-    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        mgr.on_modal_close(ext_id, "replaced");
-    }))
-    .is_err()
-    {
-        tracing::error!(
-            extension = %ext_id,
-            "isolated panic inside Luau extension on_modal_close(replaced)"
-        );
+        if let Some(target) = target_handle {
+            let _ = target.on_modal_open(parsed_args, &modal_ctx);
+        }
     }
 }

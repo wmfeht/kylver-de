@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use kylver_luau::{HostError, HostResult};
 
-use super::{LOG_TARGET, RealHostBridge};
+use super::{DEFAULT_BRIDGE_OP_TIMEOUT, LOG_TARGET, RealHostBridge};
 
 impl RealHostBridge {
     pub(super) fn try_block_on<F>(&self, fut: F) -> HostResult<F::Output>
@@ -17,25 +17,7 @@ impl RealHostBridge {
         F: Future + Send,
         F::Output: Send,
     {
-        let handle = self.hub.runtime_handle();
-        let outcome = if tokio::runtime::Handle::try_current().is_ok() {
-            thread::scope(|scope| {
-                scope
-                    .spawn(move || catch_unwind(AssertUnwindSafe(|| handle.block_on(fut))))
-                    .join()
-                    .unwrap_or_else(Err)
-            })
-        } else {
-            catch_unwind(AssertUnwindSafe(|| handle.block_on(fut)))
-        };
-        outcome.map_err(|payload| {
-            let detail = panic_payload_message(payload.as_ref());
-            tracing::error!(target: LOG_TARGET,
-                panic = %detail,
-                "isolated panic inside async host bridge operation"
-            );
-            HostError::OperationFailed(format!("host operation panicked: {detail}"))
-        })
+        self.try_block_on_timeout(DEFAULT_BRIDGE_OP_TIMEOUT, "host_op", fut)
     }
 
     pub(super) fn try_block_on_timeout<F>(

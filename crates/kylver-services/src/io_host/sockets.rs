@@ -16,8 +16,20 @@ use crate::ServiceError;
 
 const MAX_SOCKET_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 const SOCKET_READ_CHUNK_BYTES: usize = 16 * 1024;
+/// Default receive timeout applied when `timeout_ms` is omitted (5 seconds).
+pub const DEFAULT_SOCKET_RECV_TIMEOUT_MS: u64 = 5_000;
+/// Maximum permitted receive timeout (30 seconds).
+pub const MAX_SOCKET_RECV_TIMEOUT_MS: u64 = 30_000;
 /// Maximum number of simultaneously open sockets per [`TcpSocketManager`] or [`UnixSocketManager`].
 pub const MAX_OPEN_SOCKETS: usize = 64;
+
+pub(super) fn clamped_socket_timeout(timeout_ms: Option<u64>) -> Duration {
+    Duration::from_millis(
+        timeout_ms
+            .unwrap_or(DEFAULT_SOCKET_RECV_TIMEOUT_MS)
+            .clamp(1, MAX_SOCKET_RECV_TIMEOUT_MS),
+    )
+}
 
 struct StreamReadBuffer {
     bytes: Mutex<VecDeque<u8>>,
@@ -81,12 +93,9 @@ impl StreamReadBuffer {
             }
         };
 
-        match timeout_ms {
-            Some(ms) => tokio::time::timeout(Duration::from_millis(ms), wait_fut)
-                .await
-                .unwrap_or_default(),
-            None => wait_fut.await,
-        }
+        tokio::time::timeout(clamped_socket_timeout(timeout_ms), wait_fut)
+            .await
+            .unwrap_or_default()
     }
 }
 

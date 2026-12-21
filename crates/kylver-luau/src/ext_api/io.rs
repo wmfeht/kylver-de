@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: MIT
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use mlua::{Function, Lua, Table, Value};
 
 use super::arguments::lua_value_to_bytes;
-use super::{ApiContext, host_err, to_lua_value};
+use super::{
+    ApiContext, HTTP_TIMEOUT_GRACE_MS, MAX_WIDGET_HTTP_TIMEOUT_MS, MIN_WIDGET_HTTP_TIMEOUT_MS,
+    host_err, to_lua_value,
+};
 use crate::ext_manifest::ExtensionCapability;
 use crate::host_bridge::HttpRequest;
 
@@ -18,7 +22,8 @@ pub(super) fn build_fs_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table>
             "exists",
             lua.create_function(move |_, path: String| {
                 c.require_cap(ExtensionCapability::Fs, "shell.fs.exists")?;
-                c.host.fs_exists(&c.ext_id, &path).map_err(host_err)
+                c.with_host_io(|| c.host.fs_exists(&c.ext_id, &path))
+                    .map_err(host_err)
             })?,
         )?;
     }
@@ -31,8 +36,7 @@ pub(super) fn build_fs_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table>
                     c.require_cap(ExtensionCapability::Fs, "shell.fs.watch")?;
                     let resolved_topic = topic.unwrap_or_else(|| format!("fs.changed:{path}"));
                     let watch_id = c
-                        .host
-                        .fs_watch(&c.ext_id, &path, &resolved_topic)
+                        .with_host_io(|| c.host.fs_watch(&c.ext_id, &path, &resolved_topic))
                         .map_err(host_err)?;
                     c.subscribe(lua, resolved_topic, cb)?;
                     Ok(watch_id)
@@ -46,7 +50,7 @@ pub(super) fn build_fs_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table>
             "xdg_paths",
             lua.create_function(move |lua, ()| {
                 c.require_cap(ExtensionCapability::Fs, "shell.fs.xdg_paths")?;
-                let paths = c.host.xdg_paths().map_err(host_err)?;
+                let paths = c.with_host_io(|| c.host.xdg_paths()).map_err(host_err)?;
                 to_lua_value(lua, &paths)
             })?,
         )?;
@@ -123,8 +127,12 @@ pub(super) fn build_http_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Tabl
                     .map(|o| o.get::<Option<u64>>("timeout_ms"))
                     .transpose()?
                     .flatten();
+                let bounded_timeout = timeout_ms.map(|ms| {
+                    let clamped = ms.clamp(MIN_WIDGET_HTTP_TIMEOUT_MS, MAX_WIDGET_HTTP_TIMEOUT_MS);
+                    Duration::from_millis(clamped.saturating_add(HTTP_TIMEOUT_GRACE_MS))
+                });
                 let resp = c
-                    .with_host_io(|| {
+                    .with_host_io_bounded(bounded_timeout, || {
                         c.host.http_get(
                             &c.ext_id,
                             HttpRequest {

@@ -182,11 +182,11 @@ fn check_disabled_reload(
         Some(&ExtensionStatus::Disabled)
     );
     assert!(
-        mgr.extensions
+        !mgr.extensions
             .get("kylver.perf")
             .expect("ext")
-            .lua
-            .is_none(),
+            .handle
+            .has_lua(),
         "disabled reload must not instantiate a Luau VM"
     );
     assert_eq!(host.init_calls(), 1, "disabled reload must not run M.init");
@@ -261,11 +261,11 @@ fn check_disabled_metadata(mgr: &mut ExtensionManager, host: &InitCountingHostBr
         Some(&ExtensionStatus::Disabled)
     );
     assert!(
-        mgr.extensions
+        !mgr.extensions
             .get("kylver.disabled")
             .expect("ext")
-            .lua
-            .is_none()
+            .handle
+            .has_lua()
     );
     assert_eq!(host.init_calls(), 1);
     check_updated_disabled(mgr);
@@ -334,11 +334,11 @@ fn load_and_disable_perf(mgr: &mut ExtensionManager, host: &InitCountingHostBrid
         Some(&ExtensionStatus::Disabled)
     );
     assert!(
-        mgr.extensions
+        !mgr.extensions
             .get("kylver.perf")
             .expect("ext")
-            .lua
-            .is_none()
+            .handle
+            .has_lua()
     );
 }
 
@@ -371,7 +371,7 @@ fn check_override_metadata(mgr: &ExtensionManager, user_ext_dir: &Path, rev_befo
         Some(ManifestSource::User)
     );
     assert_eq!(
-        mgr.extensions.get("kylver.perf").expect("ext").dir,
+        mgr.extensions.get("kylver.perf").expect("ext").handle.dir(),
         user_ext_dir
     );
     let manifest = mgr
@@ -410,11 +410,11 @@ fn check_broken_reload(mgr: &mut ExtensionManager) {
         "invalid manifest reload while disabled must keep Disabled status"
     );
     assert!(
-        mgr.extensions
+        !mgr.extensions
             .get("kylver.broken")
             .expect("ext")
-            .lua
-            .is_none()
+            .handle
+            .has_lua()
     );
     let rendered = mgr.render_bar("kylver.broken", &MonitorCtx::default());
     assert!(

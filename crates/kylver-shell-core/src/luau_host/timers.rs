@@ -64,14 +64,16 @@ impl RealHostBridge {
 
             fired_total += due
                 .into_iter()
-                .filter(|(id, topic)| deliver_timer_topic(&weak_mgr, topic, id, &self.dispatcher))
+                .filter(|(ext_id, id, topic)| {
+                    deliver_timer_topic_sync(&weak_mgr, ext_id, topic, id, &self.dispatcher)
+                })
                 .count();
         }
         fired_total
     }
 
-    fn due_timers(&self, now_ms: u64) -> Vec<(String, String)> {
-        let mut due: Vec<(String, String)> = Vec::new();
+    fn due_timers(&self, now_ms: u64) -> Vec<(String, String, String)> {
+        let mut due: Vec<(String, String, String)> = Vec::new();
         {
             let mut vtimers = self
                 .virtual_timers
@@ -83,7 +85,7 @@ impl RealHostBridge {
                     continue;
                 }
 
-                due.push((timer_id.clone(), entry.topic.clone()));
+                due.push((entry.ext_id.clone(), timer_id.clone(), entry.topic.clone()));
                 if let Some(interval) = entry.interval_ms {
                     let step = interval.max(1);
                     entry.next_due_ms = now_ms.saturating_add(step);
@@ -96,7 +98,7 @@ impl RealHostBridge {
             }
         }
 
-        due.sort_by(|a, b| a.0.cmp(&b.0));
+        due.sort_by(|a, b| a.1.cmp(&b.1));
 
         due
     }
@@ -162,8 +164,17 @@ impl RealHostBridge {
         let timer_id_clone = timer_id.clone();
         let timers_arc = Arc::clone(&self.timers);
 
+        let ext_id_owned = ext_id.to_owned();
         let join = self.hub.spawn_task(async move {
-            let fire = || deliver_timer_topic(&weak_mgr, &topic, &timer_id_clone, &dispatcher);
+            let fire = || {
+                deliver_timer_topic_async(
+                    &weak_mgr,
+                    &ext_id_owned,
+                    &topic,
+                    &timer_id_clone,
+                    &dispatcher,
+                )
+            };
             run_timer(clamped, fire).await;
 
             let _ = timers_arc
@@ -269,8 +280,9 @@ async fn run_timer(clamped: TimerSpec, fire: impl Fn() -> bool) {
     }
 }
 
-fn deliver_timer_topic(
+fn deliver_timer_topic_sync(
     weak_mgr: &Weak<Mutex<ExtensionManager>>,
+    ext_id: &str,
     topic: &str,
     timer_id: &str,
     dispatcher: &ShellDispatcher,
@@ -278,26 +290,72 @@ fn deliver_timer_topic(
     let Some(mgr_arc) = weak_mgr.upgrade() else {
         return false;
     };
-    let touched = match catch_unwind(AssertUnwindSafe(|| {
-        let mut mgr = mgr_arc
+    let handle = {
+        let mgr = mgr_arc
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        mgr.deliver_event(topic, json!({ "timer_id": timer_id, "topic": topic }))
+        mgr.extension_handle(ext_id)
+    };
+    let Some(handle) = handle else {
+        return false;
+    };
+    let changed = match catch_unwind(AssertUnwindSafe(|| {
+        handle.deliver_event(topic, &json!({ "timer_id": timer_id, "topic": topic }))
     })) {
-        Ok(ids) => ids,
+        Ok(val) => val,
         Err(err_payload) => {
             tracing::error!(target: LOG_TARGET,
+                extension = ext_id,
                 topic,
                 timer_id,
                 panic = %panic_payload_message(err_payload.as_ref()),
-                "isolated panic delivering Luau extension timer event"
+                "isolated panic delivering virtual Luau extension timer event"
             );
-            Vec::new()
+            false
         }
     };
-    if !touched.is_empty() {
+    if changed {
         dispatcher.dispatch(ShellAction::RequestRedraw);
     }
+    true
+}
+
+fn deliver_timer_topic_async(
+    weak_mgr: &Weak<Mutex<ExtensionManager>>,
+    ext_id: &str,
+    topic: &str,
+    timer_id: &str,
+    dispatcher: &ShellDispatcher,
+) -> bool {
+    let Some(mgr_arc) = weak_mgr.upgrade() else {
+        return false;
+    };
+    let handle = match mgr_arc.try_lock() {
+        Ok(mgr) => mgr.extension_handle(ext_id),
+        Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner().extension_handle(ext_id),
+        Err(std::sync::TryLockError::WouldBlock) => return true,
+    };
+    let Some(handle) = handle else {
+        return false;
+    };
+    // Skip overlapping timer ticks while this widget's previous update is still in flight.
+    if handle.is_in_flight() {
+        tracing::debug!(
+            target: LOG_TARGET,
+            extension = ext_id,
+            topic,
+            timer_id,
+            "skipping overlapping timer tick while widget update is still in flight"
+        );
+        return true;
+    }
+    let disp = dispatcher.clone();
+    let payload = json!({ "timer_id": timer_id, "topic": topic });
+    let _ = handle.spawn_event_if_idle(topic.to_owned(), payload, move |changed| {
+        if changed {
+            disp.dispatch(ShellAction::RequestRedraw);
+        }
+    });
     true
 }
 

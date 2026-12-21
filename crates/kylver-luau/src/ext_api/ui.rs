@@ -25,14 +25,15 @@ pub(super) fn build_ui_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table>
                     _ => serde_json::Value::Null,
                 };
                 let res = c
-                    .host
-                    .ui_command(
-                        &c.ext_id,
-                        UiCommand::Custom {
-                            name: "open_settings".to_owned(),
-                            payload,
-                        },
-                    )
+                    .with_host_io(|| {
+                        c.host.ui_command(
+                            &c.ext_id,
+                            UiCommand::Custom {
+                                name: "open_settings".to_owned(),
+                                payload,
+                            },
+                        )
+                    })
                     .map_err(host_err)?;
                 to_lua_json(lua, &res)
             })?,
@@ -49,14 +50,15 @@ pub(super) fn build_ui_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Table>
                     None => serde_json::Value::Null,
                 };
                 let res = c
-                    .host
-                    .ui_command(
-                        &c.ext_id,
-                        UiCommand::Custom {
-                            name,
-                            payload: json_payload,
-                        },
-                    )
+                    .with_host_io(|| {
+                        c.host.ui_command(
+                            &c.ext_id,
+                            UiCommand::Custom {
+                                name,
+                                payload: json_payload,
+                            },
+                        )
+                    })
                     .map_err(host_err)?;
                 to_lua_json(lua, &res)
             })?,
@@ -78,8 +80,7 @@ fn register_panels(lua: &Lua, ctx: &ApiContext, t: &Table) -> mlua::Result<()> {
                 move |lua, (id, monitor): (Option<String>, Option<String>)| {
                     c.require_cap(ExtensionCapability::Ui, &api)?;
                     let res = c
-                        .host
-                        .ui_command(&c.ext_id, builder(id, monitor))
+                        .with_host_io(|| c.host.ui_command(&c.ext_id, builder(id, monitor)))
                         .map_err(host_err)?;
                     to_lua_json(lua, &res)
                 },
@@ -109,8 +110,10 @@ fn register_panels(lua: &Lua, ctx: &ApiContext, t: &Table) -> mlua::Result<()> {
             lua.create_function(move |lua, panel_id: Option<String>| {
                 c.require_cap(ExtensionCapability::Ui, "shell.ui.close_panel")?;
                 let res = c
-                    .host
-                    .ui_command(&c.ext_id, UiCommand::ClosePanel { panel_id })
+                    .with_host_io(|| {
+                        c.host
+                            .ui_command(&c.ext_id, UiCommand::ClosePanel { panel_id })
+                    })
                     .map_err(host_err)?;
                 to_lua_json(lua, &res)
             })?,
@@ -123,8 +126,10 @@ fn register_panels(lua: &Lua, ctx: &ApiContext, t: &Table) -> mlua::Result<()> {
             lua.create_function(move |lua, popup_id: Option<String>| {
                 c.require_cap(ExtensionCapability::Ui, "shell.ui.close_popup")?;
                 let res = c
-                    .host
-                    .ui_command(&c.ext_id, UiCommand::ClosePopup { popup_id })
+                    .with_host_io(|| {
+                        c.host
+                            .ui_command(&c.ext_id, UiCommand::ClosePopup { popup_id })
+                    })
                     .map_err(host_err)?;
                 to_lua_json(lua, &res)
             })?,
@@ -150,15 +155,16 @@ fn register_modals(lua: &Lua, ctx: &ApiContext, t: &Table) -> mlua::Result<()> {
                     c.require_cap(ExtensionCapability::Ui, "shell.ui.open_modal")?;
                     let json_args = modal_args(lua, args)?;
                     let res = c
-                        .host
-                        .ui_command(
-                            &c.ext_id,
-                            UiCommand::OpenModal {
-                                modal_id,
-                                args: json_args,
-                                monitor,
-                            },
-                        )
+                        .with_host_io(|| {
+                            c.host.ui_command(
+                                &c.ext_id,
+                                UiCommand::OpenModal {
+                                    modal_id,
+                                    args: json_args,
+                                    monitor,
+                                },
+                            )
+                        })
                         .map_err(host_err)?;
                     to_lua_json(lua, &res)
                 },
@@ -174,15 +180,16 @@ fn register_modals(lua: &Lua, ctx: &ApiContext, t: &Table) -> mlua::Result<()> {
                     c.require_cap(ExtensionCapability::Ui, "shell.ui.toggle_modal")?;
                     let json_args = modal_args(lua, args)?;
                     let res = c
-                        .host
-                        .ui_command(
-                            &c.ext_id,
-                            UiCommand::ToggleModal {
-                                modal_id,
-                                args: json_args,
-                                monitor,
-                            },
-                        )
+                        .with_host_io(|| {
+                            c.host.ui_command(
+                                &c.ext_id,
+                                UiCommand::ToggleModal {
+                                    modal_id,
+                                    args: json_args,
+                                    monitor,
+                                },
+                            )
+                        })
                         .map_err(host_err)?;
                     to_lua_json(lua, &res)
                 },
@@ -197,8 +204,10 @@ fn register_modals(lua: &Lua, ctx: &ApiContext, t: &Table) -> mlua::Result<()> {
                 move |lua, (modal_id, reason): (Option<String>, Option<String>)| {
                     c.require_cap(ExtensionCapability::Ui, "shell.ui.close_modal")?;
                     let res = c
-                        .host
-                        .ui_command(&c.ext_id, UiCommand::CloseModal { modal_id, reason })
+                        .with_host_io(|| {
+                            c.host
+                                .ui_command(&c.ext_id, UiCommand::CloseModal { modal_id, reason })
+                        })
                         .map_err(host_err)?;
                     to_lua_json(lua, &res)
                 },
@@ -216,8 +225,10 @@ fn register_overlay(lua: &Lua, ctx: &ApiContext, t: &Table) -> mlua::Result<()> 
             lua.create_function(move |lua, (visible, monitor): (bool, Option<String>)| {
                 c.require_cap(ExtensionCapability::Ui, "shell.ui.set_overlay")?;
                 let res = c
-                    .host
-                    .ui_command(&c.ext_id, UiCommand::SetOverlay { visible, monitor })
+                    .with_host_io(|| {
+                        c.host
+                            .ui_command(&c.ext_id, UiCommand::SetOverlay { visible, monitor })
+                    })
                     .map_err(host_err)?;
                 to_lua_json(lua, &res)
             })?,
@@ -240,8 +251,10 @@ fn register_overlay(lua: &Lua, ctx: &ApiContext, t: &Table) -> mlua::Result<()> 
                     }
                 };
                 let res = c
-                    .host
-                    .ui_command(&c.ext_id, UiCommand::SetInputMode { mode })
+                    .with_host_io(|| {
+                        c.host
+                            .ui_command(&c.ext_id, UiCommand::SetInputMode { mode })
+                    })
                     .map_err(host_err)?;
                 to_lua_json(lua, &res)
             })?,
@@ -258,8 +271,10 @@ fn register_tooltips(lua: &Lua, ctx: &ApiContext, t: &Table) -> mlua::Result<()>
             lua.create_function(move |lua, text: String| {
                 c.require_cap(ExtensionCapability::Ui, "shell.ui.show_tooltip")?;
                 let res = c
-                    .host
-                    .ui_command(&c.ext_id, UiCommand::ShowTooltip { text })
+                    .with_host_io(|| {
+                        c.host
+                            .ui_command(&c.ext_id, UiCommand::ShowTooltip { text })
+                    })
                     .map_err(host_err)?;
                 to_lua_json(lua, &res)
             })?,
@@ -272,8 +287,7 @@ fn register_tooltips(lua: &Lua, ctx: &ApiContext, t: &Table) -> mlua::Result<()>
             lua.create_function(move |lua, ()| {
                 c.require_cap(ExtensionCapability::Ui, "shell.ui.hide_tooltip")?;
                 let res = c
-                    .host
-                    .ui_command(&c.ext_id, UiCommand::HideTooltip)
+                    .with_host_io(|| c.host.ui_command(&c.ext_id, UiCommand::HideTooltip))
                     .map_err(host_err)?;
                 to_lua_json(lua, &res)
             })?,
