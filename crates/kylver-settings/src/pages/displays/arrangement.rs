@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use super::*;
+use crate::search::SearchMeta;
 
 /// Quick alignment action relative to the primary/reference display on the arrangement canvas.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -192,29 +193,76 @@ impl Alignment {
     }
 }
 
-pub(super) fn arrangement_section(
+const CANVAS_META: SearchMeta = SearchMeta::new(
+    "displays-arrangement-canvas-row",
+    "Arrangement",
+    "Drag monitors to arrange or use keyboard controls below.",
+    "displays display monitors monitor arrangement canvas drag snap layout",
+);
+const EMPTY_CANVAS_DESC: &str =
+    "No connected displays were reported by the compositor. Refresh Displays";
+const QUICK_ALIGN_META: SearchMeta = SearchMeta::new(
+    "displays-quick-align-row",
+    "Quick alignment",
+    "Snap the selected display beside or aligned with the primary monitor without overlap.",
+    "displays arrangement quick align snap left snap right align top center vertically",
+);
+const POSITION_X_META: SearchMeta = SearchMeta::new(
+    "displays-position-x",
+    "Horizontal position (X)",
+    "Logical X offset of the selected monitor in the multi-monitor desktop.",
+    "displays arrangement position x horizontal coordinates keyboard",
+);
+const POSITION_Y_META: SearchMeta = SearchMeta::new(
+    "displays-position-y",
+    "Vertical position (Y)",
+    "Logical Y offset of the selected monitor in the multi-monitor desktop.",
+    "displays arrangement position y vertical coordinates keyboard",
+);
+
+fn canvas_matches(state: &SettingsState, query: &SearchQuery) -> bool {
+    if state.display_draft_outputs.is_empty() {
+        CANVAS_META.matches_with(query, &[EMPTY_CANVAS_DESC])
+    } else {
+        CANVAS_META.matches(query)
+    }
+}
+
+pub(super) fn matches_query(
     state: &SettingsState,
-    look: &KylverLook,
     selected: Option<&OutputSummary>,
-    matches: &impl Fn(&str) -> bool,
-) -> Option<El> {
+    query: &SearchQuery,
+) -> bool {
+    if canvas_matches(state, query) {
+        return true;
+    }
+    if selected.is_none() {
+        return false;
+    }
+    if state.display_draft_outputs.len() >= 2 && QUICK_ALIGN_META.matches(query) {
+        return true;
+    }
+    POSITION_X_META.matches(query) || POSITION_Y_META.matches(query)
+}
+
+pub(super) fn arrangement_section(ctx: &SectionContext<'_>) -> Option<El> {
+    let look = &ctx.state.look;
     let mut rows = Vec::new();
-    let outputs = &state.display_draft_outputs;
-
-    if matches("displays display monitors monitor arrangement canvas drag snap layout") {
-        rows.push(Some(canvas_row(state, selected)));
+    let show_canvas = ctx.output_hit || canvas_matches(ctx.state, ctx.query);
+    ctx.push_if(&mut rows, show_canvas, || {
+        canvas_row(ctx.state, ctx.selected)
+    });
+    if let Some(sel) = ctx.selected {
+        let show_align =
+            ctx.state.display_draft_outputs.len() >= 2 && ctx.matches(QUICK_ALIGN_META);
+        ctx.push_if(&mut rows, show_align, || quick_align_toolbar(look, sel));
+        ctx.push_if(&mut rows, ctx.matches(POSITION_X_META), || {
+            position_row(look, sel, POSITION_X_META, true)
+        });
+        ctx.push_if(&mut rows, ctx.matches(POSITION_Y_META), || {
+            position_row(look, sel, POSITION_Y_META, false)
+        });
     }
-    if let Some(sel) = selected {
-        if outputs.len() >= 2
-            && matches("displays arrangement quick align snap left right top center vertically")
-        {
-            rows.push(Some(quick_align_toolbar(look, sel)));
-        }
-        if matches("displays arrangement position x y horizontal vertical coordinates keyboard") {
-            rows.extend(position_rows(look, sel));
-        }
-    }
-
     group_card(look, rows)
 }
 
@@ -319,114 +367,91 @@ fn canvas_row(state: &SettingsState, selected: Option<&OutputSummary>) -> El {
         )
 }
 
-fn quick_align_toolbar(look: &KylverLook, sel: &OutputSummary) -> El {
-    let conn = sel.name.clone();
-    let make_align_btn = |key: &str, label: &str, align: QuickAlign| {
-        let target_conn = conn.clone();
-        action_button(
-            look,
-            format!("displays-align-{key}"),
-            label,
-            None,
-            false,
-            false,
-            move |s, _| {
-                if let Some((nx, ny)) =
-                    compute_quick_align(&s.display_draft_outputs, &target_conn, align)
-                {
-                    s.update_display_draft(&target_conn, |out| {
-                        out.x = nx;
-                        out.y = ny;
-                    });
-                }
-            },
-        )
-    };
-
-    col()
-                .key("displays-quick-align-row")
-                .w_full()
-                .px(18.0)
-                .py(14.0)
-                .gap(10.0)
-                .child(
-                    col()
-                        .gap(2.0)
-                        .child(
-                            text("Quick alignment")
-                                .font(row_title_font(look))
-                                .color(look.kit.c.text_base),
-                        )
-                        .child(
-                            text("Snap the selected display beside or aligned with the primary monitor without overlap.")
-                                .font(row_desc_font(look))
-                                .color(look.kit.c.text_muted)
-                                .wrap(),
-                        ),
-                )
-                .child(
-                    row()
-                        .gap(8.0)
-                        .items_center()
-                        .child(make_align_btn("snap-left", "Snap Left", QuickAlign::SnapLeft))
-                        .child(make_align_btn("snap-right", "Snap Right", QuickAlign::SnapRight))
-                        .child(make_align_btn("align-top", "Align Top", QuickAlign::AlignTop))
-                        .child(make_align_btn(
-                            "center-vertically",
-                            "Center Vertically",
-                            QuickAlign::CenterVertically,
-                        )),
-                )
+fn align_button(look: &KylverLook, conn: &str, spec: (&str, &str, QuickAlign)) -> El {
+    let (key, label, align) = spec;
+    let target_conn = conn.to_owned();
+    action_button(
+        look,
+        format!("displays-align-{key}"),
+        label,
+        None,
+        false,
+        false,
+        move |s, _| {
+            if let Some((nx, ny)) =
+                compute_quick_align(&s.display_draft_outputs, &target_conn, align)
+            {
+                s.update_display_draft(&target_conn, |out| {
+                    out.x = nx;
+                    out.y = ny;
+                });
+            }
+        },
+    )
 }
 
-fn position_rows(look: &KylverLook, sel: &OutputSummary) -> Vec<Option<El>> {
-    let mut rows = Vec::new();
-    let conn_x = sel.name.clone();
-    let x_stepper = keyed_number_stepper(
-        look,
-        format!("displays-pos-x-{}", sel.name),
-        format!("{} X position", sel.name),
-        f64::from(sel.x),
-        Range::new(-16_384.0, 16_384.0, 10.0).page(100.0),
-        "px",
-        false,
-        move |s, val, _| {
-            let nx = val.round() as i32;
-            s.update_display_draft(&conn_x, |out| out.x = nx);
-        },
-    );
-    rows.push(Some(option_row(
-        look,
-        RowSpec::new(
-            "displays-position-x",
-            "Horizontal position (X)",
-            "Logical X offset of the selected monitor in the multi-monitor desktop.",
+fn quick_align_toolbar(look: &KylverLook, sel: &OutputSummary) -> El {
+    let buttons = [
+        ("snap-left", "Snap Left", QuickAlign::SnapLeft),
+        ("snap-right", "Snap Right", QuickAlign::SnapRight),
+        ("align-top", "Align Top", QuickAlign::AlignTop),
+        (
+            "center-vertically",
+            "Center Vertically",
+            QuickAlign::CenterVertically,
         ),
-        x_stepper,
-    )));
+    ];
+    let header = col()
+        .gap(2.0)
+        .child(
+            text(QUICK_ALIGN_META.label)
+                .font(row_title_font(look))
+                .color(look.kit.c.text_base),
+        )
+        .child(
+            text(QUICK_ALIGN_META.description)
+                .font(row_desc_font(look))
+                .color(look.kit.c.text_muted)
+                .wrap(),
+        );
+    let strip = row().gap(8.0).items_center().children(
+        buttons
+            .into_iter()
+            .map(|b| align_button(look, &sel.name, b)),
+    );
 
-    let conn_y = sel.name.clone();
-    let y_stepper = keyed_number_stepper(
+    col()
+        .key("displays-quick-align-row")
+        .w_full()
+        .px(18.0)
+        .py(14.0)
+        .gap(10.0)
+        .child(header)
+        .child(strip)
+}
+
+fn position_row(look: &KylverLook, sel: &OutputSummary, meta: SearchMeta, is_x: bool) -> El {
+    let conn = sel.name.clone();
+    let (axis, value) = if is_x { ("x", sel.x) } else { ("y", sel.y) };
+    let label = format!("{} {} position", sel.name, axis.to_ascii_uppercase());
+    let stepper = keyed_number_stepper(
         look,
-        format!("displays-pos-y-{}", sel.name),
-        format!("{} Y position", sel.name),
-        f64::from(sel.y),
+        format!("displays-pos-{axis}-{}", sel.name),
+        label,
+        f64::from(value),
         Range::new(-16_384.0, 16_384.0, 10.0).page(100.0),
         "px",
         false,
         move |s, val, _| {
-            let ny = val.round() as i32;
-            s.update_display_draft(&conn_y, |out| out.y = ny);
+            let next = val.round() as i32;
+            s.update_display_draft(&conn, |out| {
+                if is_x {
+                    out.x = next;
+                } else {
+                    out.y = next;
+                }
+            });
         },
     );
-    rows.push(Some(option_row(
-        look,
-        RowSpec::new(
-            "displays-position-y",
-            "Vertical position (Y)",
-            "Logical Y offset of the selected monitor in the multi-monitor desktop.",
-        ),
-        y_stepper,
-    )));
-    rows
+    option_row(look, meta.row_spec(), stepper)
 }

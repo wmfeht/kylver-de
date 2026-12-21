@@ -11,23 +11,69 @@ use kylver_tokens::hdr::{
 use rune::{El, Tx, row};
 
 use crate::controls::{
-    BadgeTone, OwnedSegmentChoice, PickHandler, Range, RowSpec, badge_pill, group_card,
+    BadgeTone, OwnedSegmentChoice, PickHandler, Range, badge_pill, group_card,
     keyed_slider_control, option_row, segmented_toggles_owned, switch_control, switch_row,
 };
+use crate::search::{SearchMeta, SearchQuery};
 use crate::state::SettingsState;
 
-pub(super) fn capture_section(
-    state: &SettingsState,
-    matches: &impl Fn(&str) -> bool,
-) -> Option<El> {
-    if !matches(
-        "hdr capture screenshot streaming recording discord screencast both sdr only hdr only hdr10 auto tonemap white reverse",
-    ) {
-        return None;
+const SCREENSHOTS_META: SearchMeta = SearchMeta::new(
+    "hdr-capture-screenshots",
+    "HDR screenshots",
+    "Save dual 16-bit HDR PNG + 8-bit SDR PNG, SDR only, or HDR only.",
+    "hdr capture screenshot both sdr only hdr only",
+);
+const RECORDING_META: SearchMeta = SearchMeta::new(
+    "hdr-capture-recording",
+    "Recording color mode",
+    "Color encoding used by native compositor screen recordings.",
+    "hdr capture recording streaming hdr10 sdr auto",
+);
+const STREAM_WHITE_META: SearchMeta = SearchMeta::new(
+    "hdr-capture-white",
+    "SDR stream white",
+    "Reference white used when tone-mapping HDR captures to SDR (Auto or 80–600 nits).",
+    "hdr capture streaming white auto tonemap custom stream sdr white",
+);
+const REVERSE_SDR_META: SearchMeta = SearchMeta::new(
+    "hdr-capture-reverse-sdr",
+    "Reverse SDR \u{2192} HDR on window capture",
+    "Bypass SDR-to-HDR expansion when capturing an isolated SDR window. XDG Portal ScreenCast / Discord streams always receive scene-peak-aware BT.2390 SDR frames in v1, while direct Wayland ext-image-copy-capture-v1 / zwlr_screencopy_manager_v1 clients can request 10-bit/FP16 HDR DMA-BUFs.",
+    "hdr capture streaming discord screencast reverse sdr",
+);
+
+const CAPTURE_METAS: &[SearchMeta] = &[
+    SCREENSHOTS_META,
+    RECORDING_META,
+    STREAM_WHITE_META,
+    REVERSE_SDR_META,
+];
+
+pub(super) fn capture_matches_query(query: &SearchQuery) -> bool {
+    CAPTURE_METAS.iter().any(|meta| meta.matches(query))
+}
+
+pub(super) fn capture_section(state: &SettingsState, query: &SearchQuery) -> Option<El> {
+    let look = &state.look;
+    let mut rows = Vec::new();
+    if SCREENSHOTS_META.matches(query) {
+        rows.push(Some(screenshots_row(state)));
     }
+    if RECORDING_META.matches(query) {
+        rows.push(Some(recording_row(state)));
+    }
+    if STREAM_WHITE_META.matches(query) {
+        rows.push(Some(stream_white_row(state)));
+    }
+    if REVERSE_SDR_META.matches(query) {
+        rows.push(Some(reverse_sdr_row(state)));
+    }
+    group_card(look, rows)
+}
+
+fn screenshots_row(state: &SettingsState) -> El {
     let look = &state.look;
     let cap = &state.hdr.capture;
-
     let screenshot_choices: Vec<OwnedSegmentChoice> = [
         ("Both", ScreenshotColorMode::Both),
         ("SDR Only", ScreenshotColorMode::SdrOnly),
@@ -47,7 +93,16 @@ pub(super) fn capture_section(
         )
     })
     .collect();
+    option_row(
+        look,
+        SCREENSHOTS_META.row_spec(),
+        segmented_toggles_owned(look, SCREENSHOTS_META.id, screenshot_choices),
+    )
+}
 
+fn recording_row(state: &SettingsState) -> El {
+    let look = &state.look;
+    let cap = &state.hdr.capture;
     let recording_choices: Vec<OwnedSegmentChoice> = [
         ("SDR", RecordingColorMode::Sdr),
         ("HDR10", RecordingColorMode::Hdr10),
@@ -67,7 +122,16 @@ pub(super) fn capture_section(
         )
     })
     .collect();
+    option_row(
+        look,
+        RECORDING_META.row_spec(),
+        segmented_toggles_owned(look, RECORDING_META.id, recording_choices),
+    )
+}
 
+fn stream_white_row(state: &SettingsState) -> El {
+    let look = &state.look;
+    let cap = &state.hdr.capture;
     let white_manual = matches!(cap.sdr_tonemap_white_nits, ClearableF32::Value(_));
     let white_val = cap
         .sdr_tonemap_white_nits
@@ -123,52 +187,20 @@ pub(super) fn capture_section(
             .child(badge_pill(look, "Auto", BadgeTone::Muted))
             .child(white_toggle)
     };
+    option_row(look, STREAM_WHITE_META.row_spec(), white_control)
+}
 
-    group_card(
+fn reverse_sdr_row(state: &SettingsState) -> El {
+    let look = &state.look;
+    switch_row(
         look,
-        vec![
-            Some(option_row(
-                look,
-                RowSpec::new(
-                    "hdr-capture-screenshots",
-                    "HDR screenshots",
-                    "Save dual 16-bit HDR PNG + 8-bit SDR PNG, SDR only, or HDR only.",
-                ),
-                segmented_toggles_owned(look, "hdr-capture-screenshots", screenshot_choices),
-            )),
-            Some(option_row(
-                look,
-                RowSpec::new(
-                    "hdr-capture-recording",
-                    "Recording color mode",
-                    "Color encoding used by native compositor screen recordings.",
-                ),
-                segmented_toggles_owned(look, "hdr-capture-recording", recording_choices),
-            )),
-            Some(option_row(
-                look,
-                RowSpec::new(
-                    "hdr-capture-white",
-                    "SDR stream white",
-                    "Reference white used when tone-mapping HDR captures to SDR (Auto or 80–600 nits).",
-                ),
-                white_control,
-            )),
-            Some(switch_row(
-                look,
-                RowSpec::new(
-                    "hdr-capture-reverse-sdr",
-                    "Reverse SDR \u{2192} HDR on window capture",
-                    "Bypass SDR-to-HDR expansion when capturing an isolated SDR window. XDG Portal ScreenCast / Discord streams always receive scene-peak-aware BT.2390 SDR frames in v1, while direct Wayland ext-image-copy-capture-v1 / zwlr_screencopy_manager_v1 clients can request 10-bit/FP16 HDR DMA-BUFs.",
-                ),
-                cap.bypass_sdr_to_hdr_on_window_capture,
-                |s, on, _| {
-                    s.update_hdr_capture(CaptureHdrPatch {
-                        bypass_sdr_to_hdr_on_window_capture: Some(on),
-                        ..CaptureHdrPatch::default()
-                    });
-                },
-            )),
-        ],
+        REVERSE_SDR_META.row_spec(),
+        state.hdr.capture.bypass_sdr_to_hdr_on_window_capture,
+        |s, on, _| {
+            s.update_hdr_capture(CaptureHdrPatch {
+                bypass_sdr_to_hdr_on_window_capture: Some(on),
+                ..CaptureHdrPatch::default()
+            });
+        },
     )
 }

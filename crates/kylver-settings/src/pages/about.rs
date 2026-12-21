@@ -33,16 +33,19 @@ const IDENTITY_META: SearchMeta = SearchMeta::new(
         " smithay vulkan wgpu rune memfd bridge luau vm"
     ),
 );
+const EXT_DIAG_DEFAULT_DESC: &str =
+    "Live health summary across all discovered bundled and user shell extensions.";
+const EXT_DIAG_UNAVAILABLE_DESC: &str = "Shell IPC is unavailable; showing widgets from bar configuration instead of running extensions.";
 const EXT_DIAG_META: SearchMeta = SearchMeta::new(
-    "about-ext-diag",
-    "Extension diagnostics",
-    "Installed Luau extensions active, configured, unavailable, disabled, and errors.",
-    "extension diagnostics installed luau active configured unavailable disabled errors health",
+    "about-extension-health",
+    "Installed Luau extensions",
+    EXT_DIAG_DEFAULT_DESC,
+    "extension diagnostics active configured unavailable disabled errors health",
 );
 const RUNTIME_DIAG_META: SearchMeta = SearchMeta::new(
-    "about-runtime-diag",
-    "Runtime diagnostics",
-    "Compositor IPC and notification daemon D-Bus status.",
+    "about-runtime-services",
+    "Desktop services",
+    "Connection state for the kylver compositor IPC and org.freedesktop.Notifications daemon.",
     "runtime diagnostics compositor ipc notification daemon dbus status active offline standby dnd",
 );
 const CONFIG_PATHS_META: SearchMeta = SearchMeta::new(
@@ -65,10 +68,24 @@ const RELOAD_ALL_META: SearchMeta = SearchMeta::new(
 );
 const RESET_DEFAULTS_META: SearchMeta = SearchMeta::new(
     "about-reset-defaults",
-    "Reset defaults",
-    "Restore factory configuration defaults with confirmation and backup.",
-    "maintenance reset defaults factory restore confirm cancel layouts backup",
+    "Reset settings to defaults",
+    "Choose which setting groups to restore (theme overrides, shell.toml, keybinds.toml, or layouts.toml). Existing files are backed up first.",
+    "maintenance reset defaults factory restore confirm cancel backup",
 );
+
+fn ext_diag_meta(counts: &ExtensionHealthCounts) -> SearchMeta {
+    let description = if counts.configured > 0 {
+        EXT_DIAG_UNAVAILABLE_DESC
+    } else {
+        EXT_DIAG_DEFAULT_DESC
+    };
+    SearchMeta::new(
+        EXT_DIAG_META.id,
+        EXT_DIAG_META.label,
+        description,
+        EXT_DIAG_META.aliases,
+    )
+}
 
 #[must_use]
 pub fn matches_search(state: &SettingsState, needle: &str) -> bool {
@@ -80,9 +97,10 @@ pub fn matches_query(state: &SettingsState, query: &SearchQuery) -> bool {
     if query.is_empty() {
         return true;
     }
+    let ext_meta = ext_diag_meta(&ExtensionHealthCounts::from_extensions(&state.extensions));
     if [
         IDENTITY_META,
-        EXT_DIAG_META,
+        ext_meta,
         RUNTIME_DIAG_META,
         SHORTCUTS_META,
         RELOAD_ALL_META,
@@ -197,9 +215,11 @@ fn diagnostics_section(
     query: &SearchQuery,
 ) -> Option<El> {
     let mut rows = Vec::new();
+    let counts = ExtensionHealthCounts::from_extensions(&state.extensions);
+    let ext_meta = ext_diag_meta(&counts);
 
-    if EXT_DIAG_META.matches(query) {
-        rows.push(Some(extension_health_row(state)));
+    if ext_meta.matches(query) {
+        rows.push(Some(extension_health_row(look, &counts, ext_meta)));
     }
     if RUNTIME_DIAG_META.matches(query) {
         rows.push(Some(runtime_services_row(state)));
@@ -230,24 +250,8 @@ impl ExtensionHealthCounts {
     }
 }
 
-fn extension_health_row(state: &SettingsState) -> El {
-    let look = &state.look;
-    let counts = ExtensionHealthCounts::from_extensions(&state.extensions);
-    let description = if counts.configured > 0 {
-        "Shell IPC is unavailable; showing widgets from bar configuration instead of running extensions."
-    } else {
-        "Live health summary across all discovered bundled and user shell extensions."
-    };
-
-    option_row(
-        look,
-        RowSpec::new(
-            "about-extension-health",
-            "Installed Luau extensions",
-            description,
-        ),
-        extension_health_pills(look, &counts),
-    )
+fn extension_health_row(look: &KylverLook, counts: &ExtensionHealthCounts, meta: SearchMeta) -> El {
+    option_row(look, meta.row_spec(), extension_health_pills(look, counts))
 }
 
 fn extension_health_pills(look: &KylverLook, counts: &ExtensionHealthCounts) -> El {
@@ -327,15 +331,7 @@ fn runtime_services_row(state: &SettingsState) -> El {
     }
     pills = pills.child(badge_pill(look, notif_label, notif_tone));
 
-    option_row(
-        look,
-        RowSpec::new(
-            "about-runtime-services",
-            "Desktop services",
-            "Connection state for the kylver compositor IPC and org.freedesktop.Notifications daemon.",
-        ),
-        pills,
-    )
+    option_row(look, RUNTIME_DIAG_META.row_spec(), pills)
 }
 
 type ConfigPath<'a> = (&'static str, &'static str, &'static str, &'a Path, bool);
@@ -588,15 +584,7 @@ fn reset_row(look: &KylverLook) -> El {
         false,
         |s, _| s.arm_reset_all(),
     );
-    option_row(
-        look,
-        RowSpec::new(
-            "about-reset-defaults",
-            "Reset settings to defaults",
-            "Choose which setting groups to restore (theme overrides, shell.toml, keybinds.toml, or layouts.toml). Existing files are backed up first.",
-        ),
-        trigger,
-    )
+    option_row(look, RESET_DEFAULTS_META.row_spec(), trigger)
 }
 
 pub(crate) fn reset_confirmation_modal(state: &SettingsState, look: &KylverLook) -> El {

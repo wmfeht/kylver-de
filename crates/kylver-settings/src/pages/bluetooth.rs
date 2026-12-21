@@ -43,7 +43,7 @@ const DISCOVERY_META: SearchMeta = SearchMeta::new(
     "bluetooth-adapter-discovery",
     "Device discovery",
     "Scan to discover nearby Bluetooth devices. Start Scan. Stop Scan.",
-    "bluetooth bt adapter scan discovery search nearby devices find",
+    "bluetooth bt adapter scan discovery scanning search nearby devices find",
 );
 const PAIRED_META: SearchMeta = SearchMeta::new(
     "bluetooth-paired-empty",
@@ -358,12 +358,9 @@ fn build_adapter_row(
 fn adapter_power_row(state: &SettingsState, adapter: &BluetoothAdapter, look: &KylverLook) -> El {
     switch_row(
         look,
-        RowSpec::new(
-            "bluetooth-adapter-powered",
-            "Bluetooth",
-            "Enable or disable the local Bluetooth radio adapter.",
-        )
-        .disabled(state.bluetooth_adapter_pending(BluetoothAdapterPendingOp::Power)),
+        ADAPTER_POWER_META
+            .row_spec()
+            .disabled(state.bluetooth_adapter_pending(BluetoothAdapterPendingOp::Power)),
         adapter.powered,
         |s, _, _| {
             let Some(live) = s.bluetooth.default_adapter() else {
@@ -382,13 +379,10 @@ fn discoverable_row(state: &SettingsState, adapter: &BluetoothAdapter, look: &Ky
     let pending = state.bluetooth_adapter_pending(BluetoothAdapterPendingOp::Discoverable);
     switch_row(
         look,
-        RowSpec::new(
-            "bluetooth-adapter-discoverable",
-            "Discoverable",
-            "Allow nearby Bluetooth devices to find this computer.",
-        )
-        .indented()
-        .disabled(!adapter.powered || pending),
+        DISCOVERABLE_META
+            .row_spec()
+            .indented()
+            .disabled(!adapter.powered || pending),
         adapter.powered && adapter.discoverable,
         |s, _, _| {
             let Some(live) = s.bluetooth.default_adapter() else {
@@ -436,7 +430,7 @@ fn discovery_row(state: &SettingsState, adapter: &BluetoothAdapter, look: &Kylve
     );
     option_row(
         look,
-        RowSpec::new("bluetooth-adapter-discovery", "Device discovery", scan_desc)
+        RowSpec::new(DISCOVERY_META.id, DISCOVERY_META.label, scan_desc)
             .indented()
             .disabled(!adapter.powered || pending),
         scan_btn,

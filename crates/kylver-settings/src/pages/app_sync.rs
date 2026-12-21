@@ -452,7 +452,10 @@ fn sync_summary_row(state: &SettingsState, look: &KylverLook) -> El {
 
     option_row(
         look,
-        RowSpec::new("app-sync-actions-summary", "Synchronization", &summary),
+        RowSpec {
+            description: &summary,
+            ..SYNC_SUMMARY_META.row_spec()
+        },
         controls,
     )
 }

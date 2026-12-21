@@ -312,7 +312,7 @@ fn cross_page_search_matches_and_renders_all_seven_new_pages() {
 }
 
 fn exact_label_cases() -> Vec<(&'static str, SettingsPage, SettingsPage, &'static str)> {
-    vec![
+    let mut cases = vec![
         (
             "Test Sound",
             SettingsPage::Audio,
@@ -354,6 +354,56 @@ fn exact_label_cases() -> Vec<(&'static str, SettingsPage, SettingsPage, &'stati
             SettingsPage::Input,
             SettingsPage::Appearance,
             "settings-row-title-input-touchpad-accel-speed",
+        ),
+    ];
+    cases.extend(about_and_displays_exact_label_cases());
+    cases
+}
+
+fn about_and_displays_exact_label_cases()
+-> Vec<(&'static str, SettingsPage, SettingsPage, &'static str)> {
+    vec![
+        (
+            "Reset settings to defaults",
+            SettingsPage::About,
+            SettingsPage::Appearance,
+            "settings-row-title-about-reset-defaults",
+        ),
+        (
+            "Desktop services",
+            SettingsPage::About,
+            SettingsPage::Appearance,
+            "settings-row-title-about-runtime-services",
+        ),
+        (
+            "Exposure trim",
+            SettingsPage::Displays,
+            SettingsPage::Appearance,
+            "settings-row-title-hdr-exposure-eDP-1",
+        ),
+        (
+            "Gamut expansion",
+            SettingsPage::Displays,
+            SettingsPage::Appearance,
+            "settings-row-title-hdr-gamut-eDP-1",
+        ),
+        (
+            "Logical X offset",
+            SettingsPage::Displays,
+            SettingsPage::Appearance,
+            "settings-row-title-displays-position-x",
+        ),
+        (
+            "Custom stream SDR white",
+            SettingsPage::Displays,
+            SettingsPage::Appearance,
+            "settings-row-title-hdr-capture-white",
+        ),
+        (
+            "Add Window Profile",
+            SettingsPage::Displays,
+            SettingsPage::Appearance,
+            "hdr-windows-add-btn",
         ),
     ]
 }
@@ -470,4 +520,107 @@ fn issue_351_exact_labels_and_tiling_layout_match_in_page_and_sidebar() {
         );
         assert_sidebar_matches_render_for_all_pages(query);
     }
+}
+
+#[test]
+fn issue_351_power_and_startup_dynamic_search_gates() {
+    let (_host, mut rt) = open_page(SettingsPage::PowerLock);
+    let _ = rt.update_state(|state, _| {
+        state.power_lock.power.battery.is_present = false;
+        state
+            .search_query
+            .replace_text("Auto-suspend only on battery");
+        true
+    });
+    assert!(
+        rt.inspect_state(|s| !s.page_matches_search(SettingsPage::PowerLock)),
+        "battery-only suspend row must not match when no battery is present"
+    );
+    let _ = rt.update_state(|state, _| {
+        state.power_lock.power.battery.is_present = true;
+        true
+    });
+    assert!(
+        rt.inspect_state(|s| s.page_matches_search(SettingsPage::PowerLock)),
+        "battery-only suspend row must match when a battery is present"
+    );
+    let _ = step_expect_frame(&mut rt, "power battery-only suspend search");
+    assert!(
+        rt.runtime()
+            .find("settings-row-title-power-idle-suspend-battery-only")
+            .is_some()
+    );
+
+    let _ = rt.update_state(|state, _| {
+        state.navigate_to(SettingsPage::Startup);
+        state.search_query.replace_text("Close Form");
+        true
+    });
+    assert!(
+        rt.inspect_state(|s| !s.page_matches_search(SettingsPage::Startup)),
+        "Close Form must not match when the startup add form is closed"
+    );
+    let _ = rt.update_state(|state, _| {
+        state.open_startup_add_form();
+        true
+    });
+    assert!(
+        rt.inspect_state(|s| s.page_matches_search(SettingsPage::Startup)),
+        "Close Form must match when the startup add form is open"
+    );
+    let _ = rt.update_state(|state, _| {
+        state.search_query.replace_text("Prefill name, command");
+        true
+    });
+    let _ = step_expect_frame(&mut rt, "startup add form field search");
+    assert!(rt.runtime().find("startup-add-card").is_some());
+    assert!(rt.runtime().find("startup-entries-card").is_none());
+}
+
+#[test]
+fn issue_351_about_and_displays_dynamic_search_gates() {
+    let (_host, mut rt) = open_page(SettingsPage::About);
+    let _ = rt.update_state(|state, _| {
+        state.search_query.replace_text("Live health summary");
+        true
+    });
+    assert!(
+        rt.inspect_state(|s| s.page_matches_search(SettingsPage::About)),
+        "default extension health description must match when shell is active"
+    );
+    let _ = step_expect_frame(&mut rt, "about extension health default description");
+    assert!(
+        rt.runtime()
+            .find("settings-row-title-about-extension-health")
+            .is_some()
+    );
+
+    let _ = rt.update_state(|state, _| {
+        state.navigate_to(SettingsPage::Appearance);
+        state.select_display("eDP-1");
+        state.search_query.replace_text("Sustained luminance");
+        true
+    });
+    assert!(
+        rt.inspect_state(|s| !s.page_matches_search(SettingsPage::Displays)),
+        "Sustained luminance must not match when selected display lacks HDR capability"
+    );
+    let _ = rt.update_state(|state, _| {
+        state.select_display("DP-1");
+        true
+    });
+    assert!(
+        rt.inspect_state(|s| s.page_matches_search(SettingsPage::Displays)),
+        "Sustained luminance must match when selected display is HDR-capable"
+    );
+    let _ = rt.update_state(|state, _| {
+        state.navigate_to(SettingsPage::Displays);
+        true
+    });
+    let _ = step_expect_frame(&mut rt, "displays sustained luminance search on DP-1");
+    assert!(
+        rt.runtime()
+            .find("settings-row-title-hdr-maxfall-DP-1")
+            .is_some()
+    );
 }

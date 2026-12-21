@@ -53,6 +53,12 @@ const SUSPEND_META: SearchMeta = SearchMeta::new(
     "Suspend the system automatically after idle timeout seconds.",
     "power idle pipeline auto suspend sleep timeout seconds",
 );
+const SUSPEND_BATTERY_ONLY_META: SearchMeta = SearchMeta::new(
+    "power-idle-suspend-battery-only",
+    "Auto-suspend only on battery",
+    "Skip automatic idle suspend while connected to AC power.",
+    "power idle auto suspend battery ac power",
+);
 
 const IDLE_METAS: &[SearchMeta] = &[
     STAY_AWAKE_META,
@@ -63,8 +69,14 @@ const IDLE_METAS: &[SearchMeta] = &[
     SUSPEND_META,
 ];
 
+fn suspend_battery_matches(state: &SettingsState, query: &SearchQuery) -> bool {
+    state.power_lock.power.battery.is_present && SUSPEND_BATTERY_ONLY_META.matches(query)
+}
+
 pub(super) fn matches_query(state: &SettingsState, query: &SearchQuery) -> bool {
-    IDLE_METAS.iter().any(|meta| meta.matches(query)) || inhibitor_matches(state, query)
+    IDLE_METAS.iter().any(|meta| meta.matches(query))
+        || suspend_battery_matches(state, query)
+        || inhibitor_matches(state, query)
 }
 
 fn matches_inhibitor(inh: &AppInhibitor, query: &SearchQuery) -> bool {
@@ -356,36 +368,41 @@ fn timeout_rows(state: &SettingsState, query: &SearchQuery, rows: &mut Vec<Optio
             .row(state),
         ));
     }
-    if SUSPEND_META.matches(query) {
-        suspend_rows(state, rows);
+    let show_suspend = SUSPEND_META.matches(query);
+    let show_suspend_battery = suspend_battery_matches(state, query);
+    if show_suspend || show_suspend_battery {
+        suspend_rows(state, show_suspend, show_suspend_battery, rows);
     }
 }
 
-fn suspend_rows(state: &SettingsState, rows: &mut Vec<Option<El>>) {
+fn suspend_rows(
+    state: &SettingsState,
+    show_suspend: bool,
+    show_suspend_battery: bool,
+    rows: &mut Vec<Option<El>>,
+) {
     let look = &state.look;
-    let pl = &state.power_lock;
     let idle = &state.shell_config.idle;
-    rows.push(Some(
-        Timeout {
-            key: "power-idle-suspend-secs",
-            title: "Auto-suspend",
-            action: "Suspend the system automatically",
-            secs: idle.suspend_secs,
-            range: Range::new(0.0, 14_400.0, 60.0),
-            apply: SettingsState::set_suspend_timeout_secs,
-        }
-        .row(state),
-    ));
-    if pl.power.battery.is_present {
+    if show_suspend {
+        rows.push(Some(
+            Timeout {
+                key: "power-idle-suspend-secs",
+                title: "Auto-suspend",
+                action: "Suspend the system automatically",
+                secs: idle.suspend_secs,
+                range: Range::new(0.0, 14_400.0, 60.0),
+                apply: SettingsState::set_suspend_timeout_secs,
+            }
+            .row(state),
+        ));
+    }
+    if show_suspend_battery {
         rows.push(Some(switch_row(
             look,
-            RowSpec::new(
-                "power-idle-suspend-battery-only",
-                "Auto-suspend only on battery",
-                "Skip automatic idle suspend while connected to AC power.",
-            )
-            .indented()
-            .disabled(idle.suspend_secs == 0),
+            SUSPEND_BATTERY_ONLY_META
+                .row_spec()
+                .indented()
+                .disabled(idle.suspend_secs == 0),
             idle.suspend_on_battery_only,
             |s, on, _| s.set_suspend_on_battery_only(on),
         )));

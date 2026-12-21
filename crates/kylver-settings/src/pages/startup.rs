@@ -25,7 +25,7 @@ const TOOLBAR_META: SearchMeta = SearchMeta::new(
     "startup-toolbar",
     "Session Login Autostart",
     "Manage XDG autostart .desktop applications launched when you sign in.",
-    "+ Add Startup App Close Form startup autostart login xdg applications apps desktop session launch terminal user system overridden",
+    "startup autostart login xdg applications apps desktop session launch terminal user system overridden",
 );
 const ADD_FORM_METAS: [SearchMeta; 5] = [
     SearchMeta::new(
@@ -69,9 +69,21 @@ pub fn matches_search(state: &SettingsState, needle: &str) -> bool {
     matches_query(state, &SearchQuery::parse(needle))
 }
 
+fn toolbar_toggle_label(state: &SettingsState) -> &'static str {
+    if state.startup_add_open {
+        "Close Form"
+    } else {
+        "+ Add Startup App"
+    }
+}
+
+fn toolbar_matches(state: &SettingsState, query: &SearchQuery) -> bool {
+    TOOLBAR_META.matches_with(query, &[toolbar_toggle_label(state)])
+}
+
 #[must_use]
 pub fn matches_query(state: &SettingsState, query: &SearchQuery) -> bool {
-    if query.is_empty() || TOOLBAR_META.matches(query) {
+    if query.is_empty() || toolbar_matches(state, query) {
         return true;
     }
     if state.startup_add_open && ADD_FORM_METAS.iter().any(|meta| meta.matches(query)) {
@@ -217,11 +229,7 @@ fn header_toolbar_row(state: &SettingsState, look: &KylverLook) -> El {
     let add_btn = action_button(
         look,
         "startup-add-toggle".to_owned(),
-        if state.startup_add_open {
-            "Close Form"
-        } else {
-            "+ Add Startup App"
-        },
+        toolbar_toggle_label(state),
         Some(if state.startup_add_open {
             IconName::Close
         } else {
@@ -400,8 +408,9 @@ fn autostart_entries_card(
     query: &SearchQuery,
 ) -> Option<El> {
     let c = &look.kit.c;
-    let generic_match = TOOLBAR_META.matches(query)
-        || (state.startup_add_open && ADD_FORM_METAS.iter().any(|meta| meta.matches(query)));
+    let generic_match = toolbar_matches(state, query);
+    let add_form_match =
+        state.startup_add_open && ADD_FORM_METAS.iter().any(|meta| meta.matches(query));
     let matching: Vec<&AutostartEntry> = state
         .autostart_entries
         .iter()
@@ -409,6 +418,9 @@ fn autostart_entries_card(
         .collect();
 
     if matching.is_empty() {
+        if add_form_match {
+            return None;
+        }
         let empty_msg = if state.autostart_entries.is_empty() {
             "No startup applications configured yet. Click \"+ Add Startup App\" to launch an app when you sign in."
         } else {

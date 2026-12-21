@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use super::*;
+use crate::search::SearchMeta;
 
 const NIGHT_LIGHT_MIN_KELVIN: u32 = 2500;
 const NIGHT_LIGHT_MAX_KELVIN: u32 = 6500;
@@ -92,53 +93,170 @@ pub fn kelvin_to_rune_color(kelvin: u32) -> Color {
     }
 }
 
-pub(super) fn brightness_section(
+const BACKLIGHT_META: SearchMeta = SearchMeta::new(
+    "displays-backlight",
+    "brightness (Built-in)",
+    "Internal panel sysfs backlight brightness (1–100%).",
+    "displays display monitor brightness backlight internal luminance",
+);
+const DDC_META: SearchMeta = SearchMeta::new(
+    "displays-ddc-brightness",
+    "brightness (DDC/CI)",
+    "External monitor hardware luminance controlled via DDC/CI (0–100%).",
+    "displays display monitor brightness ddc luminance external",
+);
+const DDC_UNAVAILABLE_META: SearchMeta = SearchMeta::new(
+    "displays-ddc-unavailable",
+    "Display brightness",
+    "External monitor brightness requires hardware DDC/CI support over DisplayPort or HDMI.",
+    "displays display monitor brightness ddc luminance external unavailable",
+);
+const NIGHT_LIGHT_META: SearchMeta = SearchMeta::new(
+    "displays-night-light-enabled",
+    "Night Light",
+    "Shift display colors warmer in the evening using hardware CRTC color-temperature matrices.",
+    "night light color temperature warm amber ctm filter eye strain hdr linear gpu color pipeline status",
+);
+const SCHEDULE_META: SearchMeta = SearchMeta::new(
+    "displays-night-light-schedule",
+    "Schedule",
+    "Apply warmth manually, automatically from sunset to sunrise, or on custom hours.",
+    "night light schedule manual sunset sunrise solar custom auto",
+);
+const START_HOUR_META: SearchMeta = SearchMeta::new(
+    "displays-night-light-start",
+    "Start hour",
+    "Local 24-hour time when Night Light begins warming the display.",
+    "night light schedule custom start hour time",
+);
+const END_HOUR_META: SearchMeta = SearchMeta::new(
+    "displays-night-light-end",
+    "End hour",
+    "Local 24-hour time when Night Light returns to daylight white.",
+    "night light schedule custom end hour time",
+);
+const TEMPERATURE_META: SearchMeta = SearchMeta::new(
+    "displays-night-light-kelvin",
+    "Color temperature",
+    "Target warmth from 2500 K (warm amber) to 6500 K (daylight white; 4000 K balanced).",
+    "night light color temperature kelvin warm amber daylight",
+);
+
+fn selected_brightness_matches(
     state: &SettingsState,
-    look: &KylverLook,
+    sel: &OutputSummary,
+    query: &SearchQuery,
+) -> bool {
+    if sel.internal {
+        return BACKLIGHT_META.matches(query);
+    }
+    let meta = if state.displays.ddc_brightness.contains_key(&sel.name) {
+        DDC_META
+    } else {
+        DDC_UNAVAILABLE_META
+    };
+    meta.matches(query)
+}
+
+pub(super) fn brightness_matches_query(
+    state: &SettingsState,
     selected: Option<&OutputSummary>,
-    matches: &impl Fn(&str) -> bool,
-) -> Option<El> {
-    if !matches("displays display monitor brightness backlight ddc luminance internal external") {
+    query: &SearchQuery,
+) -> bool {
+    let Some(sel) = selected else {
+        return state.displays.backlight.available && BACKLIGHT_META.matches(query);
+    };
+    if selected_brightness_matches(state, sel, query) {
+        return true;
+    }
+    if sel.hdr_enabled && query.matches_text(hdr_brightness_hint_message(sel)) {
+        return true;
+    }
+    state
+        .display_draft_outputs
+        .iter()
+        .filter(|other| other.name != sel.name)
+        .any(|other| other_brightness_matches(state, other, query))
+}
+
+fn other_brightness_matches(
+    state: &SettingsState,
+    other: &OutputSummary,
+    query: &SearchQuery,
+) -> bool {
+    if other.internal {
+        state.displays.backlight.available && BACKLIGHT_META.matches(query)
+    } else {
+        state.displays.ddc_brightness.contains_key(&other.name) && DDC_META.matches(query)
+    }
+}
+
+pub(super) fn night_light_matches_query(state: &SettingsState, query: &SearchQuery) -> bool {
+    let nl = &state.displays.night_light;
+    let schedule =
+        NightLightSchedule::from_mode_str(&nl.mode).unwrap_or(NightLightSchedule::Manual);
+    let custom = nl.enabled && schedule == NightLightSchedule::Custom;
+    NIGHT_LIGHT_META.matches(query)
+        || SCHEDULE_META.matches(query)
+        || TEMPERATURE_META.matches(query)
+        || (custom && (START_HOUR_META.matches(query) || END_HOUR_META.matches(query)))
+}
+
+pub(super) fn brightness_section(ctx: &SectionContext<'_>) -> Option<El> {
+    let state = ctx.state;
+    let look = &state.look;
+    let selected = ctx.selected;
+    if !ctx.output_hit && !brightness_matches_query(state, selected, ctx.query) {
         return None;
     }
 
     let mut rows = Vec::new();
-    let backlight = &state.displays.backlight;
 
     if let Some(sel) = selected {
-        rows.push(Some(selected_brightness(state, sel)));
-        if sel.hdr_enabled {
-            rows.push(Some(hdr_brightness_hint_row(look, sel)));
-        }
-        // Compact overview for other connected outputs that support brightness control.
-        for other in &state.display_draft_outputs {
-            if other.name == sel.name {
-                continue;
-            }
-            if let Some(row) = other_brightness(state, other) {
-                rows.push(Some(row));
-            }
-        }
-    } else if backlight.available {
+        append_selected_brightness(state, look, sel, &mut rows);
+    } else if state.displays.backlight.available {
         rows.push(Some(internal_backlight_row(state, "Built-in", false)));
     }
 
     group_card(look, rows)
 }
 
+fn append_selected_brightness(
+    state: &SettingsState,
+    look: &KylverLook,
+    sel: &OutputSummary,
+    rows: &mut Vec<Option<El>>,
+) {
+    rows.push(Some(selected_brightness(state, sel)));
+    if sel.hdr_enabled {
+        rows.push(Some(hdr_brightness_hint_row(look, sel)));
+    }
+    for other in &state.display_draft_outputs {
+        if other.name != sel.name
+            && let Some(row) = other_brightness(state, other)
+        {
+            rows.push(Some(row));
+        }
+    }
+}
+
+fn hdr_brightness_hint_message(sel: &OutputSummary) -> &'static str {
+    let is_laptop_panel = sel.internal || sel.name.starts_with("eDP-");
+    if is_laptop_panel {
+        "HDR active: /sys/class/backlight remains usable, though lowering backlight reduces physical peak HDR headroom. Use SDR White or Output dimmer below to adjust relative brightness."
+    } else {
+        "HDR active: external monitor firmware often locks DDC/CI brightness in HDR mode. Use the software Output dimmer (25–100%) in HDR Output & Calibration below."
+    }
+}
+
 fn hdr_brightness_hint_row(look: &KylverLook, sel: &OutputSummary) -> El {
     let is_laptop_panel = sel.internal || sel.name.starts_with("eDP-");
-    let (key, message) = if is_laptop_panel {
-        (
-            format!("displays-hdr-backlight-hint-{}", sel.name),
-            "HDR active: /sys/class/backlight remains usable, though lowering backlight reduces physical peak HDR headroom. Use SDR White or Output dimmer below to adjust relative brightness.",
-        )
+    let key = if is_laptop_panel {
+        format!("displays-hdr-backlight-hint-{}", sel.name)
     } else {
-        (
-            format!("displays-hdr-ddc-hint-{}", sel.name),
-            "HDR active: external monitor firmware often locks DDC/CI brightness in HDR mode. Use the software Output dimmer (25–100%) in HDR Output & Calibration below.",
-        )
+        format!("displays-hdr-ddc-hint-{}", sel.name)
     };
+    let message = hdr_brightness_hint_message(sel);
     row()
         .key(key)
         .w_full()
@@ -167,11 +285,10 @@ fn selected_brightness(state: &SettingsState, sel: &OutputSummary) -> El {
     let unavail_key = format!("displays-ddc-unavailable-{}", sel.name);
     option_row(
         look,
-        RowSpec::new(
-            &unavail_key,
-            "Display brightness",
-            "External monitor brightness requires hardware DDC/CI support over DisplayPort or HDMI.",
-        ),
+        RowSpec {
+            key: &unavail_key,
+            ..DDC_UNAVAILABLE_META.row_spec()
+        },
         badge_pill(look, "DDC/CI unavailable on this display", BadgeTone::Muted),
     )
 }
@@ -241,11 +358,11 @@ fn external_ddc_row(state: &SettingsState, connector: &str, percent: u32, indent
             s.set_display_ddc_brightness(&target_conn, (val.round() as u32).min(100));
         },
     );
-    let mut spec = RowSpec::new(
-        &row_key,
-        &title,
-        "External monitor hardware luminance controlled via DDC/CI (0–100%).",
-    );
+    let mut spec = RowSpec {
+        key: &row_key,
+        title: &title,
+        ..DDC_META.row_spec()
+    };
     if indented {
         spec = spec.indented();
     }
@@ -255,35 +372,50 @@ fn external_ddc_row(state: &SettingsState, connector: &str, percent: u32, indent
 pub(super) fn night_light_section(
     state: &SettingsState,
     look: &KylverLook,
-    matches: &impl Fn(&str) -> bool,
+    query: &SearchQuery,
 ) -> Option<El> {
     let mut rows = Vec::new();
     let nl = &state.displays.night_light;
     let schedule =
         NightLightSchedule::from_mode_str(&nl.mode).unwrap_or(NightLightSchedule::Manual);
+    let custom = nl.enabled && schedule == NightLightSchedule::Custom;
+    let has_hdr_night_light = nl.enabled && nl.active && has_active_hdr_output(state);
 
-    let has_hdr_night_light = nl.enabled
-        && nl.active
-        && state
-            .displays
-            .outputs
-            .iter()
-            .any(|o| o.enabled && o.hdr_active);
-
-    if matches("night light color temperature warm amber ctm filter eye strain hdr linear") {
+    if NIGHT_LIGHT_META.matches(query) {
         append_status(look, nl, has_hdr_night_light, &mut rows);
     }
-    if matches("night light schedule manual sunset sunrise solar custom auto") {
+    if SCHEDULE_META.matches(query) {
         rows.push(Some(schedule_row(look, nl, schedule)));
     }
-    let custom = nl.enabled && schedule == NightLightSchedule::Custom;
-    if custom && matches("night light schedule custom start end hour time") {
-        rows.extend(custom_hours(look, nl));
+    if custom {
+        push_custom_hours(look, nl, query, &mut rows);
     }
-    if matches("night light color temperature kelvin warm amber daylight") {
+    if TEMPERATURE_META.matches(query) {
         rows.push(Some(temperature_row(state)));
     }
     group_card(look, rows)
+}
+
+fn has_active_hdr_output(state: &SettingsState) -> bool {
+    state
+        .displays
+        .outputs
+        .iter()
+        .any(|o| o.enabled && o.hdr_active)
+}
+
+fn push_custom_hours(
+    look: &KylverLook,
+    nl: &NightLightSettings,
+    query: &SearchQuery,
+    rows: &mut Vec<Option<El>>,
+) {
+    if START_HOUR_META.matches(query) {
+        rows.push(Some(start_hour_row(look, nl)));
+    }
+    if END_HOUR_META.matches(query) {
+        rows.push(Some(end_hour_row(look, nl)));
+    }
 }
 
 fn append_status(
@@ -311,18 +443,14 @@ fn append_status(
     }
 
     rows.push(Some(switch_row(
-            look,
-            RowSpec::new(
-                "displays-night-light-enabled",
-                "Night Light",
-                "Shift display colors warmer in the evening using hardware CRTC color-temperature matrices.",
-            ),
-            nl.enabled,
-            |s, on, _| {
-                let next = toggle_night_light(&s.displays.night_light, on);
-                s.set_night_light(next);
-            },
-        )));
+        look,
+        NIGHT_LIGHT_META.row_spec(),
+        nl.enabled,
+        |s, on, _| {
+            let next = toggle_night_light(&s.displays.night_light, on);
+            s.set_night_light(next);
+        },
+    )));
 
     if nl.enabled && has_pipeline_status(nl, has_hdr_night_light) {
         let mut status_row = row()
@@ -398,19 +526,12 @@ fn schedule_row(look: &KylverLook, nl: &NightLightSettings, schedule: NightLight
 
     option_row(
         look,
-        RowSpec::new(
-            "displays-night-light-schedule",
-            "Schedule",
-            "Apply warmth manually, automatically from sunset to sunrise, or on custom hours.",
-        )
-        .indented()
-        .disabled(disabled),
+        SCHEDULE_META.row_spec().indented().disabled(disabled),
         control,
     )
 }
 
-fn custom_hours(look: &KylverLook, nl: &NightLightSettings) -> Vec<Option<El>> {
-    let mut rows = Vec::new();
+fn start_hour_row(look: &KylverLook, nl: &NightLightSettings) -> El {
     let start_hour = (nl.start_minute / 60).min(23);
     let start_stepper = keyed_number_stepper(
         look,
@@ -427,17 +548,10 @@ fn custom_hours(look: &KylverLook, nl: &NightLightSettings) -> Vec<Option<El>> {
             s.set_night_light(next);
         },
     );
-    rows.push(Some(option_row(
-        look,
-        RowSpec::new(
-            "displays-night-light-start",
-            "Start hour",
-            "Local 24-hour time when Night Light begins warming the display.",
-        )
-        .indented(),
-        start_stepper,
-    )));
+    option_row(look, START_HOUR_META.row_spec().indented(), start_stepper)
+}
 
+fn end_hour_row(look: &KylverLook, nl: &NightLightSettings) -> El {
     let end_hour = (nl.end_minute / 60).min(23);
     let end_stepper = keyed_number_stepper(
         look,
@@ -454,17 +568,7 @@ fn custom_hours(look: &KylverLook, nl: &NightLightSettings) -> Vec<Option<El>> {
             s.set_night_light(next);
         },
     );
-    rows.push(Some(option_row(
-        look,
-        RowSpec::new(
-            "displays-night-light-end",
-            "End hour",
-            "Local 24-hour time when Night Light returns to daylight white.",
-        )
-        .indented(),
-        end_stepper,
-    )));
-    rows
+    option_row(look, END_HOUR_META.row_spec().indented(), end_stepper)
 }
 
 fn temperature_row(state: &SettingsState) -> El {
@@ -517,13 +621,7 @@ fn temperature_row(state: &SettingsState) -> El {
 
     option_row(
         look,
-        RowSpec::new(
-            "displays-night-light-kelvin",
-            "Color temperature",
-            "Target warmth from 2500 K (warm amber) to 6500 K (daylight white; 4000 K balanced).",
-        )
-        .indented()
-        .disabled(disabled),
+        TEMPERATURE_META.row_spec().indented().disabled(disabled),
         control,
     )
 }
