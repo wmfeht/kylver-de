@@ -105,6 +105,7 @@ pub(super) fn initial_state() -> InMemoryInner {
         fail_confirm_monitors: BTreeMap::new(),
         fail_revert_monitors: BTreeMap::new(),
         fail_ddc_set: None,
+        fail_pin_write: None,
         async_brightness_errors: Vec::new(),
         held_brightness_targets: BTreeSet::new(),
         bluetooth_cancel_pairing_calls: Vec::new(),

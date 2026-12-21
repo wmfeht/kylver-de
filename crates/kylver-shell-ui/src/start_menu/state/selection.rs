@@ -116,14 +116,10 @@ impl StartMenuState {
             return;
         }
         let current = *self.selection(pane);
-        let next = match (pane, is_page) {
-            (Pane::Pinned, true) => {
-                let two_rows = isize::try_from(self.pinned_cols() * 2).unwrap_or(6);
-                clamp_step(current, len, delta.signum() * two_rows)
-            }
-            (Pane::Pinned, false) => step_grid_vertical(current, len, self.pinned_cols(), delta),
-            (_, true) => clamp_step(current, len, delta),
-            (_, false) => wrap_step(current, len, delta),
+        let next = if is_page {
+            clamp_step(current, len, delta)
+        } else {
+            wrap_step(current, len, delta)
         };
         *self.selection(pane) = next;
         if let Some(tx) = tx {
@@ -169,26 +165,5 @@ fn clamp_step(current: usize, len: usize, delta: isize) -> usize {
         current.saturating_sub(delta.unsigned_abs())
     } else {
         current.saturating_add(delta.unsigned_abs()).min(len - 1)
-    }
-}
-
-fn step_grid_vertical(current: usize, len: usize, cols: usize, delta: isize) -> usize {
-    if len == 0 || cols == 0 {
-        return 0;
-    }
-    let full_rows = len / cols;
-    let remainder = len % cols;
-    // Center the last row like pinned_grid. Break half-column ties to the left
-    // in both directions so moving back returns to the same tile.
-    let inset = (cols - remainder) / 2;
-    let row = current / cols;
-    let column = current % cols + if row == full_rows { inset } else { 0 };
-    let in_last_row = (inset..inset + remainder).contains(&column);
-    let rows = full_rows + usize::from(in_last_row);
-    let next = wrap_step(row, rows, delta);
-    if next == full_rows {
-        next * cols + (column - inset)
-    } else {
-        next * cols + column
     }
 }

@@ -35,6 +35,41 @@ pub(super) fn rects_overlap(a: Rect, b: Rect) -> bool {
     x_overlaps && y_overlaps
 }
 
+pub(super) const MAX_PREFERRED_SCALE_120: u32 = 480;
+
+pub(super) fn effective_window_preferred_scale_120(output_scale_120: u32, pose_scale: f32) -> u32 {
+    let base = output_scale_120.max(60);
+    if !pose_scale.is_finite() || pose_scale <= 1.0 + 1e-3 {
+        return base;
+    }
+    let scaled = (f64::from(base) * f64::from(pose_scale)).round();
+    if !scaled.is_finite() {
+        return base;
+    }
+    let clamped = scaled.clamp(f64::from(base), f64::from(MAX_PREFERRED_SCALE_120));
+    (clamped as u32).max(base)
+}
+
+#[derive(Clone, Copy)]
+struct ScaleSyncTarget {
+    pose_scale: Option<f32>,
+    output_changed: bool,
+}
+
+fn resolve_scale_120_for_sync(
+    output_scale_120: u32,
+    last_scale_120: u32,
+    target: ScaleSyncTarget,
+) -> u32 {
+    match target.pose_scale {
+        Some(scale) => effective_window_preferred_scale_120(output_scale_120, scale),
+        None if !target.output_changed && last_scale_120 > 0 => {
+            last_scale_120.max(output_scale_120)
+        }
+        None => output_scale_120,
+    }
+}
+
 pub(super) fn ceil_scale_from_120(scale_120: u32) -> i32 {
     i32::try_from(scale_120.max(60).div_ceil(120).max(1)).unwrap_or(1)
 }
@@ -173,17 +208,59 @@ impl KylverState {
         (120, 0)
     }
 
+    pub(super) fn is_scale_boost_blocked(&self) -> bool {
+        self.core.is_overview_active()
+            || self.core.active_grab().is_some()
+            || self.core.snap_tiled_springs()
+            || self.reconciler.is_workspace_sliding()
+            || self.reconciler.is_animating()
+    }
+
+    fn settled_window_pose_scale(&self, id: WindowId) -> Option<f32> {
+        let window = self.windows.get(&id)?;
+        if window.as_wayland().is_none() {
+            return Some(1.0);
+        }
+        if self.is_scale_boost_blocked() || self.reconciler.is_window_geometry_animating(id) {
+            return None;
+        }
+        self.reconciler.visual_pose(id).map(|pose| pose.scale)
+    }
+
+    pub(super) fn sync_settled_window_preferred_scales(&self) {
+        if self.is_scale_boost_blocked() {
+            return;
+        }
+        for &id in self.windows.keys() {
+            if self.reconciler.visual_pose(id).is_some() {
+                self.sync_window_output_membership(id);
+            }
+        }
+    }
+
     /// Synchronizes `wp_fractional_scale_v1::preferred_scale` and (for `wl_surface` v6+)
     /// `wl_surface::preferred_buffer_scale` / `wl_surface::preferred_buffer_transform` for
     /// `surface` using its tracked [`SurfaceOutputState`] entered outputs (falling back to the
     /// focused/primary output if not yet entered).
     pub fn sync_surface_preferred_scale(&self, surface: &WlSurface) {
+        let pose_scale = self
+            .window_id_for_surface(surface)
+            .map_or(Some(1.0), |id| self.settled_window_pose_scale(id));
+        let target = ScaleSyncTarget {
+            pose_scale,
+            output_changed: false,
+        };
         with_states(surface, |states| {
-            self.sync_surface_preferred_scale_with_states(surface, states);
+            self.sync_surface_preferred_scale_with_states(surface, states, target);
         });
     }
 
-    fn sync_surface_preferred_scale_with_states(&self, surface: &WlSurface, states: &SurfaceData) {
+    fn sync_surface_preferred_scale_with_states(
+        &self,
+        surface: &WlSurface,
+        states: &SurfaceData,
+        target: ScaleSyncTarget,
+    ) {
         states
             .data_map
             .insert_if_missing_threadsafe(|| Mutex::new(SurfaceOutputState::default()));
@@ -191,11 +268,22 @@ impl KylverState {
             let mut guard = lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let (scale_120, transform) = self.resolve_preferred_scale_and_transform(&guard.entered);
+            let (output_scale_120, transform) =
+                self.resolve_preferred_scale_and_transform(&guard.entered);
+            let scale_120 =
+                resolve_scale_120_for_sync(output_scale_120, guard.last_scale_120, target);
             emit_surface_v6_preferences(surface, &mut guard, scale_120, transform);
             scale_120
         } else {
-            self.resolve_preferred_scale_and_transform(&[]).0
+            let output_scale_120 = self.resolve_preferred_scale_and_transform(&[]).0;
+            resolve_scale_120_for_sync(
+                output_scale_120,
+                0,
+                ScaleSyncTarget {
+                    output_changed: true,
+                    ..target
+                },
+            )
         };
 
         with_fractional_scale(states, |fs| {
@@ -275,14 +363,31 @@ impl KylverState {
     }
 
     pub(super) fn sync_surface_outputs_exact(&self, surface: &WlSurface, desired: &[OutputId]) {
+        self.sync_surface_outputs_exact_with_scale(surface, desired, Some(1.0));
+    }
+
+    fn sync_surface_outputs_exact_with_scale(
+        &self,
+        surface: &WlSurface,
+        desired: &[OutputId],
+        pose_scale: Option<f32>,
+    ) {
         with_surface_tree_downward(
             surface,
             (),
             |_, _, &()| TraversalAction::DoChildren(()),
             |surf, states, &()| {
                 let (to_leave, to_enter) = diff_entered_outputs(states, desired);
+                let output_changed = !to_leave.is_empty() || !to_enter.is_empty();
                 self.emit_output_membership_diff(surf, &to_leave, &to_enter);
-                self.sync_surface_preferred_scale_with_states(surf, states);
+                self.sync_surface_preferred_scale_with_states(
+                    surf,
+                    states,
+                    ScaleSyncTarget {
+                        pose_scale,
+                        output_changed,
+                    },
+                );
             },
             |_, _, &()| true,
         );
@@ -322,14 +427,15 @@ impl KylverState {
             .or_else(|| self.primary_output().map(|out| out.id));
         let desired: Vec<OutputId> = target_id.into_iter().collect();
 
-        self.sync_surface_outputs_exact(&wl, &desired);
+        let pose_scale = self.settled_window_pose_scale(id);
+        self.sync_surface_outputs_exact_with_scale(&wl, &desired, pose_scale);
 
         if window.as_wayland().is_some() {
             let popups: Vec<WlSurface> = PopupManager::popups_for_surface(&wl)
                 .map(|(popup, _)| popup.wl_surface().clone())
                 .collect();
             for popup_wl in popups {
-                self.sync_surface_outputs_exact(&popup_wl, &desired);
+                self.sync_surface_outputs_exact_with_scale(&popup_wl, &desired, pose_scale);
             }
         }
     }

@@ -3,6 +3,7 @@
 use super::*;
 
 mod focus_stress;
+mod fractional_scale;
 mod session;
 mod snapshots;
 

@@ -122,8 +122,6 @@ fn shell() -> Vec<Choice<SettingsAction>> {
             widget_id: "kylver.audio".to_owned(),
             target: 4,
         }),
-        Choice::exact(SettingsAction::SetLauncherLayout(true)),
-        Choice::exact(SettingsAction::SetPinnedLayout(true)),
         Choice::exact(SettingsAction::UnpinLauncherItem("apps.firefox".to_owned())),
         Choice::exact(SettingsAction::SetDnd(true)),
         Choice::exact(SettingsAction::SetNotificationsConfig {

@@ -5,11 +5,9 @@
 //! Renders a GPU-free, Kylver-themed overlay panel (`PanelRole::Launcher`,
 //! `SurfaceLayer::Overlay`, `KeyboardMode::Exclusive` while visible) supporting:
 //! - Two-column [`ViewMode::Home`] layout (Kylver menu tree with collapsible Recent folder +
-//!   3×3 [`kylver_services::LauncherLayout::StartMenu`] or 4×4
-//!   [`kylver_services::LauncherLayout::Omacast`] Pinned quick-launch grid with `Ctrl+1..9`
-//!   shortcuts).
+//!   Pinned quick-launch list with `Ctrl+1..9` shortcuts).
 //! - Full-width [`ViewMode::Browse`] submenu browser with clickable breadcrumbs (`Apps`,
-//!   `Open Windows`, `Recent`, `Appearance › Themes`, `Session`).
+//!   `Open Windows`, `Recent`, `Appearance`, `Utilities`, `Session`).
 //! - Automatic full-width sectioned ranked search across Pinned items, Open Windows, Applications,
 //!   Recent Files, and System actions whenever the search query is non-empty.
 //! - Right-click context menu (`Pin to Start` / `Unpin from Start`) and typed
@@ -32,9 +30,8 @@ use rune::{Cx, El, KeyEvent, Tx};
 pub use state::{
     COPY_RETRY_BUTTON_KEY, ClipboardCopyState, ContextMenuOrigin, ContextMenuState,
     FOOTER_POWER_ACTIONS, FooterPowerAction, HomeFocus, LIST_VIEWPORT_KEY, MENU_VIEWPORT_KEY,
-    OMACAST_HEIGHT, OMACAST_PIN_GRID_COLS, OMACAST_WIDTH, PAGE_STEP, PIN_GRID_COLS,
-    PINNED_VIEWPORT_KEY, PinnedTile, QUERY_FIELD_KEY, RECENT_FOLDER_ID, RELOAD_THEME_ITEM_ID,
-    SETTINGS_BUTTON_KEY, START_MENU_HEIGHT, START_MENU_ID, START_MENU_SLICES, START_MENU_WIDTH,
+    OMACAST_HEIGHT, OMACAST_WIDTH, PAGE_STEP, PINNED_VIEWPORT_KEY, PinnedTile, QUERY_FIELD_KEY,
+    RECENT_FOLDER_ID, RELOAD_THEME_ITEM_ID, SETTINGS_BUTTON_KEY, START_MENU_ID, START_MENU_SLICES,
     SearchRow, SearchSection, StartMenuState, TreeRow, TreeRowKind, ViewMode, digit_to_pin_index,
     monogram_for, panel_size, physical_digit_to_pin_index, pinned_tile_key, row_element_key,
     session_power_action_for, tree_row_key,

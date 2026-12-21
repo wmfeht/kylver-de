@@ -99,6 +99,7 @@ struct InMemoryInner {
     fail_confirm_monitors: BTreeMap<String, String>,
     fail_revert_monitors: BTreeMap<String, String>,
     fail_ddc_set: Option<String>,
+    fail_pin_write: Option<String>,
     async_brightness_errors: Vec<(Option<String>, String)>,
     held_brightness_targets: BTreeSet<Option<String>>,
     bluetooth_cancel_pairing_calls: Vec<String>,
@@ -172,6 +173,14 @@ impl InMemorySettingsHost {
 
     pub fn set_reload_all_report(&self, report: Option<ReloadAllReport>) {
         self.lock().reload_all_report_override = report;
+    }
+
+    pub fn set_pinned_items(&self, items: Vec<PinnedItemSummary>) {
+        self.lock().pinned_items = items;
+    }
+
+    pub fn set_pin_write_error(&self, message: Option<String>) {
+        self.lock().fail_pin_write = message;
     }
 
     /// Returns how many times `network_scan` was called in tests.

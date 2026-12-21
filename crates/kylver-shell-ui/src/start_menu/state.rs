@@ -14,8 +14,7 @@ use kylver_services::launcher::{
     PowerActionKind, ProviderRegistry, RecentFile, ResolvedRoute,
 };
 use kylver_services::{
-    LauncherConfig, LauncherLayout, ServiceSlice, SessionPowerAction, SliceRevisions,
-    ThemePaletteSummary,
+    LauncherConfig, ServiceSlice, SessionPowerAction, SliceRevisions, ThemePaletteSummary,
 };
 use kylver_shell_core::{
     DEFAULT_LAUNCHER_PANEL_ID, KeyboardMode, PanelBlurRect, ShellAction, SurfaceSpec,
@@ -54,20 +53,16 @@ pub const START_MENU_SLICES: &[ServiceSlice] = &[
     ServiceSlice::Config,
 ];
 
-/// Logical width of the classic two-column [`LauncherLayout::StartMenu`] panel.
-pub const START_MENU_WIDTH: f32 = 780.0;
-/// Logical height of the classic two-column [`LauncherLayout::StartMenu`] panel.
-pub const START_MENU_HEIGHT: f32 = 760.0;
-/// Logical width of the wider [`LauncherLayout::Omacast`] panel.
+/// Logical width of the centered Omacast launcher panel.
 pub const OMACAST_WIDTH: f32 = 960.0;
-/// Logical height of the wider [`LauncherLayout::Omacast`] panel.
+/// Logical height of the centered Omacast launcher panel.
 pub const OMACAST_HEIGHT: f32 = 600.0;
 
 /// Stable Rune element key for the search query input field.
 pub const QUERY_FIELD_KEY: &str = "startmenu-query";
 /// Stable Rune element key for the Home left-column scrollable menu viewport.
 pub const MENU_VIEWPORT_KEY: &str = "startmenu-menu-list";
-/// Stable Rune element key for the Home right-column scrollable pinned grid viewport.
+/// Stable Rune element key for the Home right-column scrollable pinned list viewport.
 pub const PINNED_VIEWPORT_KEY: &str = "startmenu-pinned-grid";
 /// Stable Rune element key for the Browse / Search full-width scrollable list viewport.
 pub const LIST_VIEWPORT_KEY: &str = "startmenu-list";
@@ -79,20 +74,13 @@ pub const RECENT_FOLDER_ID: &str = "__recent__";
 /// Synthetic menu item identifier for the `Reload Theme` action under `appearance`.
 pub const RELOAD_THEME_ITEM_ID: &str = "appearance.reload-theme";
 
-/// Columns in the Home pinned quick-launch grid for [`LauncherLayout::StartMenu`] (3×3).
-pub const PIN_GRID_COLS: usize = 3;
-/// Columns in the Home pinned quick-launch grid for [`LauncherLayout::Omacast`] (4×4).
-pub const OMACAST_PIN_GRID_COLS: usize = 4;
 /// Number of rows stepped by `PageUp` / `PageDown`.
 pub const PAGE_STEP: isize = 6;
 
-/// Logical `(width, height)` of the elevated launcher card for `layout`.
+/// Logical `(width, height)` of the elevated launcher card.
 #[must_use]
-pub const fn panel_size(layout: LauncherLayout) -> (f32, f32) {
-    match layout {
-        LauncherLayout::StartMenu => (START_MENU_WIDTH, START_MENU_HEIGHT),
-        LauncherLayout::Omacast => (OMACAST_WIDTH, OMACAST_HEIGHT),
-    }
+pub const fn panel_size() -> (f32, f32) {
+    (OMACAST_WIDTH, OMACAST_HEIGHT)
 }
 
 /// Active Start Menu body mode when the search query is empty.

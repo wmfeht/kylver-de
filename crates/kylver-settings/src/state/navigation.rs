@@ -55,7 +55,7 @@ pub enum SettingsPage {
     AppSync,
     /// Bar edge, background, scale, floating margins, behavior toggles, and 5-zone builder.
     Bar,
-    /// StartMenu vs Omacast, pinned layout, open windows, recents, top inset, and `pins.toml`.
+    /// Open windows, recents, top inset, providers, and `pins.toml` management.
     Launcher,
     /// Live D-Bus notification daemon status, DND, test toast, anchor, decks, timeouts, muted apps.
     Notifications,
@@ -333,7 +333,7 @@ const PERSONALIZATION_ENTRIES: [NavEntry; 5] = [
     NavEntry {
         page: SettingsPage::Launcher,
         label: "Launcher",
-        subtitle: "StartMenu, Omacast, pins",
+        subtitle: "Windows, recents, pins",
         icon: IconName::Launcher,
     },
     NavEntry {

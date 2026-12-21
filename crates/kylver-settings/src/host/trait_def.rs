@@ -161,6 +161,20 @@ settings_host! {
         /// Returns a human-readable error string if updating `pins.toml` fails.
         fn unpin_item(&self, id: &str) -> Result<(), String>;
 
+        /// Moves `id` by `delta` slots within its container (top-level or enclosing folder)
+        /// in `pins.toml`, preserving custom labels and folder membership.
+        ///
+        /// # Errors
+        /// Returns a human-readable error string if updating `pins.toml` fails.
+        fn move_pin(&self, id: &str, delta: isize) -> Result<(), String>;
+
+        /// Reorders `id` before or after `target_id` in `pins.toml`, preserving custom labels
+        /// and folder membership.
+        ///
+        /// # Errors
+        /// Returns a human-readable error string if updating `pins.toml` fails.
+        fn reorder_pin(&self, id: &str, target_id: &str, after: bool) -> Result<(), String>;
+
         /// Requests `kylver-shell` to refresh launcher `.desktop` apps, pins, and recent files.
         ///
         /// # Errors

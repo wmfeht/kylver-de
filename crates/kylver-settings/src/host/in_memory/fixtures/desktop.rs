@@ -199,10 +199,14 @@ pub(super) fn pinned_items() -> Vec<PinnedItemSummary> {
         PinnedItemSummary {
             id: "apps.foot".to_owned(),
             label: "Foot Terminal".to_owned(),
+            folder_id: None,
+            folder_name: None,
         },
         PinnedItemSummary {
             id: "apps.firefox".to_owned(),
             label: "Firefox".to_owned(),
+            folder_id: None,
+            folder_name: None,
         },
     ]
 }

@@ -2,7 +2,6 @@
 
 use kylver_kit::icons::IconName;
 use kylver_kit::look::KylverLook;
-use kylver_services::LauncherLayout;
 use kylver_services::launcher::{MenuKind, PowerActionKind};
 use kylver_shell_core::{ComponentHost, ShellAction};
 use rune::{Color, Cursor, El, Tx, col, el, row, spacer, text};
@@ -14,8 +13,8 @@ use crate::start_menu::state::{
     SETTINGS_BUTTON_KEY, StartMenuState, session_power_action_for,
 };
 
-const FOOTER_HEIGHT: f32 = 54.0;
 const OMACAST_FOOTER_HEIGHT: f32 = 46.0;
+const OMACAST_FOOTER_ACTION_SIZE: f32 = 28.0;
 
 fn default_footer_legend(state: &StartMenuState) -> String {
     match state.pinned_shortcut_range() {
@@ -194,13 +193,6 @@ pub(crate) const fn footer_power_icon(kind: PowerActionKind) -> IconName {
     }
 }
 
-const fn footer_action_size(layout: LauncherLayout) -> f32 {
-    match layout {
-        LauncherLayout::Omacast => 28.0,
-        LauncherLayout::StartMenu => 30.0,
-    }
-}
-
 struct FooterButton {
     key: String,
     label: &'static str,
@@ -227,7 +219,7 @@ impl FooterButton {
         }
     }
 
-    fn render(self, action_size: f32, look: &KylverLook) -> El {
+    fn render(self, look: &KylverLook) -> El {
         let Self {
             key,
             label,
@@ -241,8 +233,8 @@ impl FooterButton {
             .role("button")
             .label(label.clone())
             .help(label)
-            .w(action_size)
-            .h(action_size)
+            .w(OMACAST_FOOTER_ACTION_SIZE)
+            .h(OMACAST_FOOTER_ACTION_SIZE)
             .center()
             .radius(radius_px(look, 4.0))
             .fill(Color::TRANSPARENT)
@@ -269,45 +261,34 @@ fn footer_bar_shell(
     actions_row: El,
     interactive: bool,
 ) -> El {
-    let is_omacast = state.config.layout == LauncherLayout::Omacast;
-    let base_footer_h = if is_omacast {
-        OMACAST_FOOTER_HEIGHT
-    } else {
-        FOOTER_HEIGHT
-    };
-    let footer_h = (base_footer_h * look.font_scale().max(1.0)).round();
+    let footer_h = (OMACAST_FOOTER_HEIGHT * look.font_scale().max(1.0)).round();
+    let r = radius_px(look, PANEL_RADIUS_BASE);
 
-    let mut bar = row()
+    row()
         .key("startmenu-footer")
         .w_full()
         .min_h(footer_h)
         .px(16.0)
         .gap(12.0)
         .items_center()
+        .fill(omacast_footer_fill(look))
+        .corners([0.0, 0.0, r, r])
         .child(footer_left_block(state, look, interactive))
         .child(spacer())
-        .child(actions_row);
-
-    if is_omacast {
-        let r = radius_px(look, PANEL_RADIUS_BASE);
-        bar = bar
-            .fill(omacast_footer_fill(look))
-            .corners([0.0, 0.0, r, r]);
-    }
-
-    bar
+        .child(actions_row)
 }
 
 pub(super) fn footer_bar(state: &StartMenuState, look: &KylverLook) -> El {
-    let action_size = footer_action_size(state.config.layout);
-
-    let settings_btn = FooterButton::settings().render(action_size, look).on_press(
-        |s: &mut StartMenuState, tx: &mut Tx| {
-            s.trigger_open_settings(Some(tx));
-        },
-    );
+    let settings_btn =
+        FooterButton::settings()
+            .render(look)
+            .on_press(|s: &mut StartMenuState, tx: &mut Tx| {
+                s.trigger_open_settings(Some(tx));
+            });
 
     let mut actions_row = row()
+        .key("startmenu-footer-actions")
+        .h(OMACAST_FOOTER_ACTION_SIZE)
         .gap(4.0)
         .items_center()
         .child(settings_btn)
@@ -315,12 +296,12 @@ pub(super) fn footer_bar(state: &StartMenuState, look: &KylverLook) -> El {
 
     for (idx, action) in FOOTER_POWER_ACTIONS.iter().enumerate() {
         let kind = action.kind;
-        let btn = FooterButton::power(idx, action)
-            .render(action_size, look)
-            .on_press(move |s: &mut StartMenuState, tx: &mut Tx| {
+        let btn = FooterButton::power(idx, action).render(look).on_press(
+            move |s: &mut StartMenuState, tx: &mut Tx| {
                 let skip_confirm = tx.mods().shift;
                 s.trigger_power_action_with_confirm(kind, skip_confirm, Some(tx));
-            });
+            },
+        );
         actions_row = actions_row.child(btn);
     }
 
@@ -328,17 +309,17 @@ pub(super) fn footer_bar(state: &StartMenuState, look: &KylverLook) -> El {
 }
 
 pub(super) fn component_footer_bar(state: &StartMenuState, look: &KylverLook) -> El {
-    let action_size = footer_action_size(state.config.layout);
-
     let settings_btn =
         FooterButton::settings()
-            .render(action_size, look)
+            .render(look)
             .on_press(|host: &mut ComponentHost| {
                 host.dispatch(ShellAction::OpenSettings(None));
                 host.dispatch(ShellAction::HideLauncher);
             });
 
     let mut actions_row = row()
+        .key("startmenu-footer-actions")
+        .h(OMACAST_FOOTER_ACTION_SIZE)
         .gap(4.0)
         .items_center()
         .child(settings_btn)
@@ -348,15 +329,15 @@ pub(super) fn component_footer_bar(state: &StartMenuState, look: &KylverLook) ->
         let session_action = session_power_action_for(action.kind);
         let default_skip =
             matches!(action.kind, PowerActionKind::Lock) || !state.config.confirm_power_actions;
-        let btn = FooterButton::power(idx, action)
-            .render(action_size, look)
-            .on_press(move |host: &mut ComponentHost, tx: &mut Tx| {
+        let btn = FooterButton::power(idx, action).render(look).on_press(
+            move |host: &mut ComponentHost, tx: &mut Tx| {
                 host.dispatch(ShellAction::HideLauncher);
                 host.dispatch(ShellAction::RequestSessionAction {
                     action: session_action,
                     skip_confirm: default_skip || tx.mods().shift,
                 });
-            });
+            },
+        );
         actions_row = actions_row.child(btn);
     }
 

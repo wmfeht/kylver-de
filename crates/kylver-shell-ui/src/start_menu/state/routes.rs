@@ -47,6 +47,10 @@ impl StartMenuState {
 
         let mut preselect_browse_item = None;
         match resolved {
+            ResolvedRoute::BuiltInRoute(BuiltInMenuRoute::Themes) => {
+                self.emit_modal_redirect("kylver.theme-picker", serde_json::json!({}), tx);
+                return;
+            }
             ResolvedRoute::BuiltInRoute(route) => self.open_builtin(route),
             ResolvedRoute::Submenu(path) => self.open_submenu_path(&path),
             ResolvedRoute::Action {
@@ -60,14 +64,7 @@ impl StartMenuState {
                 }
             }
             ResolvedRoute::ModalRedirect { modal_id, args } => {
-                self.select_root();
-                self.active_route_key = Some(canonical_key_for_route("root"));
-                self.queue_action(ShellAction::open_modal_with_args(modal_id, args));
-                if self.visible {
-                    self.dismiss(tx);
-                } else {
-                    self.rebuild_all();
-                }
+                self.emit_modal_redirect(&modal_id, args, tx);
                 return;
             }
         }
@@ -86,6 +83,22 @@ impl StartMenuState {
 
         if let Some(tx) = tx {
             tx.focus(QUERY_FIELD_KEY, true);
+        }
+    }
+
+    fn emit_modal_redirect(
+        &mut self,
+        modal_id: &str,
+        args: serde_json::Value,
+        tx: Option<&mut Tx>,
+    ) {
+        self.select_root();
+        self.active_route_key = Some(canonical_key_for_route("root"));
+        self.queue_action(ShellAction::open_modal_with_args(modal_id, args));
+        if self.visible {
+            self.dismiss(tx);
+        } else {
+            self.rebuild_all();
         }
     }
 
@@ -117,12 +130,8 @@ impl StartMenuState {
                 self.enter_browse_route(route.as_str(), vec!["root".to_owned()]);
             }
             BuiltInMenuRoute::Themes => {
-                let target = if self.launcher.menu_tree.get("appearance.themes").is_some() {
-                    "appearance.themes"
-                } else {
-                    "themes"
-                };
-                self.enter_browse_route(target, vec!["root".to_owned(), "appearance".to_owned()]);
+                // Handled via emit_modal_redirect in apply_resolved_route.
+                self.select_root();
             }
             BuiltInMenuRoute::Power => {
                 let target = if self.launcher.menu_tree.get("session").is_some() {

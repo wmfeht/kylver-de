@@ -42,9 +42,9 @@ pub fn view(state: &SettingsState, _cx: &mut Cx<SettingsState>) -> El {
         .child(rail)
         .child(main_col);
 
-    if state.bar_widget_drag.is_active() {
+    if state.has_active_drag() {
         root = root.on_secondary_press(|s: &mut SettingsState, _, _| {
-            let _ = s.cancel_bar_widget_drag();
+            let _ = s.cancel_active_drag();
         });
     }
 
@@ -287,7 +287,7 @@ fn page_content(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
         SettingsPage::Appearance => pages::appearance::build(state, menu_layer),
         SettingsPage::AppSync => pages::app_sync::build(state, menu_layer),
         SettingsPage::Bar => pages::bar::build(state, menu_layer),
-        SettingsPage::Launcher => pages::launcher::build(state),
+        SettingsPage::Launcher => pages::launcher::build(state, menu_layer),
         SettingsPage::Notifications => pages::notifications::build(state, menu_layer),
         SettingsPage::Keybinds => pages::keybinds::build(state),
         SettingsPage::Extensions => pages::extensions::build(state, menu_layer),
@@ -311,6 +311,7 @@ fn prepend_banners(state: &SettingsState, look: &KylverLook, content: &mut Vec<E
             0,
             row()
                 .key("settings-status-banner")
+                .role("status")
                 .w_full()
                 .mb(12.0)
                 .px(14.0)
@@ -498,7 +499,7 @@ fn build_main_column(state: &SettingsState, look: &KylverLook, menu_layer: &mut 
         .on_scroll_offset(state.page_bar.watch())
         .child(body_inner);
 
-    if state.page == SettingsPage::Bar && state.bar_widget_drag.is_dragging() {
+    if state.is_drag_auto_scrolling() {
         viewport =
             viewport.scroll_drag_auto_scroll(DragAutoScroll::default().on_pointer_drag(true));
     }

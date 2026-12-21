@@ -63,6 +63,17 @@ impl KylverState {
         self.tick_animations_at(Instant::now())
     }
 
+    fn flush_preferred_scale_sync(&mut self, pose_anim: bool, geom_changed: bool) {
+        self.preferred_scale_sync_pending |= geom_changed;
+        if pose_anim || self.is_scale_boost_blocked() {
+            self.preferred_scale_sync_pending = true;
+            return;
+        }
+        if std::mem::take(&mut self.preferred_scale_sync_pending) {
+            self.sync_settled_window_preferred_scales();
+        }
+    }
+
     pub(crate) fn tick_animations_at(&mut self, now: Instant) -> bool {
         let dt = now.saturating_duration_since(self.last_tick).as_secs_f32();
         self.last_tick = now;
@@ -92,9 +103,11 @@ impl KylverState {
         if slide_state_changed {
             self.sync_x11_hidden_states();
         }
-        if self.reconciler.geometry_revision() != prev_geom_rev {
+        let geom_changed = self.reconciler.geometry_revision() != prev_geom_rev;
+        if geom_changed {
             self.sync_pointer_focus_if_changed(self.elapsed_ms());
         }
+        self.flush_preferred_scale_sync(pose_anim, geom_changed);
         let bell_anim = self.visual_bell_alpha(now) > 0.0;
         pose_anim || ssd_anim || bell_anim
     }

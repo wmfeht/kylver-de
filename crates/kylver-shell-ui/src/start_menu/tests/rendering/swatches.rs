@@ -91,15 +91,48 @@ fn check_all_palettes(menu: &MenuPanel, snap: &ShellSnapshot) {
     }
 }
 
+fn tree_with_themes(apps: &[DesktopApp], presets: &[&str]) -> kylver_services::launcher::MenuTree {
+    use kylver_services::launcher::{LauncherActionKind, MenuItem, MenuKind};
+    let mut tree = build_kylver_menu_tree(apps, presets);
+    let base_order = tree.order.len();
+    tree.insert(MenuItem {
+        id: "appearance.themes".to_owned(),
+        parent: "appearance".to_owned(),
+        kind: MenuKind::Menu,
+        label: "Themes".to_owned(),
+        action_kind: LauncherActionKind::Submenu {
+            target: "appearance.themes".to_owned(),
+        },
+        order: base_order,
+        ..MenuItem::default()
+    });
+    for (idx, preset) in presets.iter().enumerate() {
+        tree.insert(MenuItem {
+            id: format!("appearance.themes.{preset}"),
+            parent: "appearance.themes".to_owned(),
+            kind: MenuKind::Action,
+            label: (*preset).to_owned(),
+            action_kind: LauncherActionKind::SwitchTheme {
+                preset: (*preset).to_owned(),
+            },
+            order: base_order + 1 + idx,
+            ..MenuItem::default()
+        });
+    }
+    tree
+}
+
 #[test]
 fn start_menu_themes_display_inline_color_swatches_for_dark_light_and_custom_themes() {
     let dir = tempfile::tempdir().expect("tempdir");
     let hub = install_sunset(&dir);
-    let snap = hub.snapshot();
+    let mut snap = hub.snapshot();
     assert_eq!(snap.theme.active_preset, "my-sunset");
-    for slug in ["my-sunset", "tokyo-night", "kylver-light"] {
+    for slug in THEMES {
         assert!(snap.launcher.theme_palettes.contains_key(slug));
     }
+    let apps = snap.launcher.apps.clone();
+    Arc::make_mut(&mut snap.launcher).menu_tree = tree_with_themes(&apps, &THEMES);
     let mut menu = swatch_menu(StartMenuState::from_snapshot(&snap));
     // Use the slug even though the active preset has a different display name.
     assert!(menu.state().is_active_theme("my-sunset"));
@@ -113,7 +146,15 @@ fn start_menu_themes_display_inline_color_swatches_for_dark_light_and_custom_the
         true,
     );
     menu.panel.on_context(&ctx);
-    menu.command("show", "appearance.themes");
+    menu.command("show", "appearance");
+    menu.update(|s| {
+        s.active_menu = "appearance.themes".to_owned();
+        s.mode = ViewMode::Browse {
+            route: "appearance.themes".to_owned(),
+            breadcrumbs: vec!["Appearance".to_owned(), "Themes".to_owned()],
+        };
+        s.rebuild_all();
+    });
     render_swatches(&mut menu);
     check_all_palettes(&menu, &snap);
 
@@ -132,7 +173,7 @@ fn start_menu_themes_display_inline_color_swatches_for_dark_light_and_custom_the
 
 fn check_home_submenu(snap: &ShellSnapshot) {
     let mut custom_launcher = fixture_launcher();
-    custom_launcher.menu_tree = build_kylver_menu_tree(&custom_launcher.apps, &THEMES);
+    custom_launcher.menu_tree = tree_with_themes(&custom_launcher.apps, &THEMES);
     let mut palettes = BTreeMap::new();
     for slug in THEMES {
         if let Some(pal) = snap.launcher.theme_palettes.get(slug) {
@@ -159,7 +200,7 @@ fn check_home_submenu(snap: &ShellSnapshot) {
 #[test]
 fn malformed_and_non_ascii_swatches_fall_back_to_theme_colors() {
     let mut bad_launcher = fixture_launcher();
-    bad_launcher.menu_tree = build_kylver_menu_tree(&bad_launcher.apps, &["broken-theme"]);
+    bad_launcher.menu_tree = tree_with_themes(&bad_launcher.apps, &["broken-theme"]);
     bad_launcher.theme_palettes.insert(
         "broken-theme".to_owned(),
         ThemePaletteSummary {
@@ -186,7 +227,12 @@ fn malformed_and_non_ascii_swatches_fall_back_to_theme_colors() {
         bad_launcher,
         LauncherConfig::default(),
     );
-    bad_state.open_route("appearance.themes", None);
+    bad_state.active_menu = "appearance.themes".to_owned();
+    bad_state.mode = ViewMode::Browse {
+        route: "appearance.themes".to_owned(),
+        breadcrumbs: vec!["Appearance".to_owned(), "Themes".to_owned()],
+    };
+    bad_state.rebuild_all();
     let mut menu = swatch_menu(bad_state);
     render_swatches(&mut menu);
     let rt = menu.panel.cpu_runtime();
