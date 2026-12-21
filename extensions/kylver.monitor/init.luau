@@ -293,7 +293,7 @@ local function record_brightness_hold(
 	prev_percent: number?
 )
 	local existing = state.brightness_holds[output_name]
-	local active = if existing ~= nil and os.clock() < existing.until_sec then existing else nil
+	local active = if existing ~= nil and (existing.dragging or os.clock() < existing.until_sec) then existing else nil
 	local stale_percent = if active ~= nil then active.stale_percent else prev_percent
 	local emitted_values: { [number]: boolean } = if active ~= nil then active.emitted_values else {}
 	emitted_values[percent] = true

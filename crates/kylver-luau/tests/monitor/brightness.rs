@@ -625,3 +625,65 @@ fn new_drag_after_expired_hold_does_not_inherit_stale_or_emitted_values() {
         "expired hold stale_percent must not leak into a new drag"
     );
 }
+
+#[test]
+fn pausing_mid_drag_past_hold_preserves_stale_and_emitted_values() {
+    let bridge = Arc::new(MonitorMockBridge::new(
+        MonitorMockState::mixed_three_outputs(),
+    ));
+    let mut mgr = load_monitor_extension(Arc::clone(&bridge));
+
+    dispatch_or_panic(&mut mgr, "select_monitor", json!({ "index": 2 }));
+    dispatch_or_panic(
+        &mut mgr,
+        "brightness_change",
+        json!({ "value": 42, "phase": "move" }),
+    );
+    dispatch_or_panic(
+        &mut mgr,
+        "brightness_change",
+        json!({ "value": 35, "phase": "move" }),
+    );
+
+    std::thread::sleep(std::time::Duration::from_millis(1600));
+
+    dispatch_or_panic(
+        &mut mgr,
+        "brightness_commit",
+        json!({ "value": 28, "phase": "up" }),
+    );
+
+    let _ = mgr.deliver_event(
+        "compositor.brightness",
+        json!({
+            "brightness_by_connector": {
+                "DP-1": { "available": true, "percent": 55, "backend": { "kind": "ddc-ci", "bus": 7 } }
+            }
+        }),
+    );
+    let panel_stale = render_panel_or_panic(&mut mgr, "DP-1");
+    assert_eq!(
+        find_slider(&panel_stale, "brightness_slider:DP-1")
+            .expect("DP-1 slider")
+            .value,
+        28.0,
+        "stale_percent must be preserved across a mid-drag pause past BRIGHTNESS_HOLD_SECS"
+    );
+
+    let _ = mgr.deliver_event(
+        "compositor.brightness",
+        json!({
+            "brightness_by_connector": {
+                "DP-1": { "available": true, "percent": 42, "backend": { "kind": "ddc-ci", "bus": 7 } }
+            }
+        }),
+    );
+    let panel_mid = render_panel_or_panic(&mut mgr, "DP-1");
+    assert_eq!(
+        find_slider(&panel_mid, "brightness_slider:DP-1")
+            .expect("DP-1 slider")
+            .value,
+        28.0,
+        "emitted_values must be preserved across a mid-drag pause past BRIGHTNESS_HOLD_SECS"
+    );
+}
