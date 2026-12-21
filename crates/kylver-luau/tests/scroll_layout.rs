@@ -248,6 +248,8 @@ mod gaps;
 mod interaction;
 #[path = "scroll_layout/resize.rs"]
 mod resize;
+#[path = "scroll_layout/resize_edges.rs"]
+mod resize_edges;
 #[path = "scroll_layout/viewport.rs"]
 mod viewport;
 #[path = "scroll_layout/workspaces.rs"]
