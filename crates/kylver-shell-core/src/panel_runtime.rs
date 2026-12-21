@@ -859,6 +859,10 @@ impl ComponentPanelDriver {
 }
 
 impl PanelDriver for ComponentPanelDriver {
+    fn is_protected(&self) -> bool {
+        self.runtime.runtime().state.component.is_protected()
+    }
+
     fn spec(&self) -> &SurfaceSpec {
         &self.surface.spec
     }

@@ -30,7 +30,7 @@ impl KylverState {
     /// Executes due `ext-image-copy-capture-v1` frames deterministically in `--backend headless`
     /// without a Vulkan/GPU context.
     pub fn process_headless_image_copy_captures(&mut self) {
-        if self.core.is_locked() {
+        if self.capture_blocked() {
             self.image_capture.abort_all_for_session_lock();
             return;
         }
@@ -341,7 +341,7 @@ impl KylverState {
         scene: &mut StageBSceneHost,
         panel_host: &MemfdPanelHost,
     ) {
-        if self.core.is_locked() {
+        if self.capture_blocked() {
             self.image_capture.abort_all_for_session_lock();
             Self::discard_in_flight_shm_slots(scene, panel_host);
             return;
@@ -364,7 +364,7 @@ impl KylverState {
         pending: PendingAsyncShmFrame,
         write_res: Result<(), FailureReason>,
     ) {
-        if self.core.is_locked() {
+        if self.capture_blocked() {
             if pending.resource.is_alive() {
                 pending.resource.failed(FailureReason::Unknown);
             }

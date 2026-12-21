@@ -53,6 +53,13 @@ fn step_panel(
     });
     match step_result {
         Some(Ok(Some(meta))) => {
+            if !panel.sync_protection(true) {
+                panel.wayland.set_visible(false);
+                panel.last_visible = Some(false);
+                panel.driver.on_frame_done(meta.slot_idx, meta.frame_seq);
+                tracing::warn!("protected modal requires shell manager v10");
+                return None;
+            }
             if panel.driver.take_ring_reattach() {
                 panel
                     .wayland

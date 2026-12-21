@@ -16,12 +16,8 @@ impl KylverState {
     /// `wl_output` liveness), `ext-image-copy-capture-v1` frames, and recording ticks in
     /// `--backend headless`.
     pub fn process_headless_captures(&mut self) {
-        if self.core.is_locked() {
-            if let Some(ev) = self.capture.abort_all_for_session_lock() {
-                self.shell.send_capture_event(&ev);
-            }
-            self.image_capture.abort_all_for_session_lock();
-            self.sync_x11_hidden_states();
+        if self.capture_blocked() {
+            self.abort_protected_captures();
             return;
         }
         let prev_rec = self.capture.active_recording_window();

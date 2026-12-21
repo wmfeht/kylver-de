@@ -96,6 +96,11 @@ pub(super) fn relay(
     action: &str,
     args: &[String],
 ) -> DispatchOutcome {
+    if state.shell.panels().any(|panel| {
+        panel.visible && panel.panel_key == target.trim() && panel.protection.blocked()
+    }) {
+        return DispatchOutcome::Immediate(ControlResponse::err("protected shell panel"));
+    }
     if target.trim() == SYNC_SHELL_COMMAND_TARGET {
         return DispatchOutcome::Immediate(ControlResponse::err("reserved internal shell target"));
     }

@@ -42,6 +42,23 @@ pub(super) fn guard_panel_call<R>(panel_id: &str, op: &str, f: impl FnOnce() -> 
     }
 }
 
+impl MountedPanel {
+    pub(super) fn sync_protection(&mut self, committing: bool) -> bool {
+        let required = guard_panel_call(&self.panel_id, "is_protected", || {
+            self.driver.is_protected()
+        })
+        .unwrap_or(true);
+        if required == self.protected || (!required && !committing) {
+            return true;
+        }
+        if !self.wayland.set_protected(required) {
+            return false;
+        }
+        self.protected = required;
+        true
+    }
+}
+
 pub(super) fn sync_panel_input_region(panel: &mut MountedPanel) {
     let Some(raw) = guard_panel_call(&panel.panel_id, "input_region", || {
         panel.driver.input_region()
@@ -181,6 +198,7 @@ impl<T: HostTransport> HostRuntime<T> {
             last_exclusive_zone: None,
             last_keyboard_mode: None,
             last_visible: None,
+            protected: false,
             last_input_region: None,
             last_blur_rect: None,
             last_frame_time: Instant::now(),

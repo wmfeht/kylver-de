@@ -75,6 +75,7 @@ impl<T: HostTransport> HostRuntime<T> {
         let summaries: Vec<PanelSummary> = self
             .panels
             .values()
+            .filter(|panel| !panel.driver.is_protected())
             .map(|panel| {
                 let spec = panel.driver.spec();
                 PanelSummary {

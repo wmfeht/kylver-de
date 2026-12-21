@@ -62,6 +62,63 @@ impl PanelGeometry {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Protection {
+    Public,
+    Protected,
+    AwaitingCommit,
+    Replacing,
+    Encoded,
+}
+
+impl Protection {
+    pub(super) fn initial(legacy_modal: bool) -> Self {
+        if legacy_modal {
+            Self::Protected
+        } else {
+            Self::Public
+        }
+    }
+
+    pub(crate) fn blocked(&self) -> bool {
+        *self != Self::Public
+    }
+
+    pub(super) fn request(&mut self, protected: bool) {
+        if protected {
+            *self = Self::Protected;
+        } else if self.blocked() {
+            *self = Self::AwaitingCommit;
+        }
+    }
+
+    pub(super) fn commit(&mut self, headless: bool) {
+        if *self == Self::AwaitingCommit {
+            *self = if headless {
+                Self::Public
+            } else {
+                Self::Replacing
+            };
+        }
+    }
+
+    pub(crate) fn encoded(&mut self) {
+        if *self == Self::Replacing {
+            *self = Self::Encoded;
+        }
+    }
+
+    pub(crate) fn finish(&mut self, submitted: bool) {
+        if *self == Self::Encoded {
+            *self = if submitted {
+                Self::Public
+            } else {
+                Self::Replacing
+            };
+        }
+    }
+}
+
 /// Server-side state tracked for a single `kylver_shell_panel_v1` surface.
 pub struct ShellPanelRecord {
     /// Compositor-assigned numeric panel identifier (also used as `MemfdPanelHost` key).
@@ -105,6 +162,7 @@ pub struct ShellPanelRecord {
     pub keyboard_interactivity: KeyboardInteractivity,
     /// Whether the panel is currently visible and eligible for compositing & input.
     pub visible: bool,
+    pub(crate) protection: Protection,
     /// Validated ring layout of the currently attached `memfd` ring, if any.
     pub ring_layout: Option<RingLayout>,
     /// Duplicated `memfd` handle + byte length retained so `MemfdPanelHost` can cleanly fall back

@@ -187,7 +187,8 @@ fn registry_dispatch_negotiates_shell_manager_version_and_gates_quit_session() {
         (7, 7, true, true, true, true, true, true),
         (8, 8, true, true, true, true, true, true),
         (9, 9, true, true, true, true, true, true),
-        (10, 9, true, true, true, true, true, true),
+        (10, 10, true, true, true, true, true, true),
+        (11, 10, true, true, true, true, true, true),
     ] {
         let mut h = DispatchHarness::new();
         h.global(1, "kylver_shell_manager_v1", advertised_version);
@@ -801,4 +802,19 @@ fn translate_event_decodes_keybinds_snapshot_inline_and_fd() {
         fd_ev,
         Some(WaylandEvent::KeybindsSnapshot(list)) if list == items
     ));
+}
+
+#[test]
+fn protected_panel_requests_require_manager_v10() {
+    for advertised in [7, 8, 9, 10, 11] {
+        let mut h = DispatchHarness::new();
+        h.global(1, "wl_compositor", 5);
+        h.global(2, "kylver_shell_manager_v1", advertised);
+        let panel = h
+            .state
+            .create_panel("luau-modal", None, PanelRole::Modal, SurfaceLayer::Overlay)
+            .expect("modal");
+        assert_eq!(panel.set_protected(true), advertised >= 10);
+        assert_eq!(panel.set_protected(false), advertised >= 10);
+    }
 }

@@ -30,6 +30,18 @@ fn parse_capture_wire_action(action: &str, args_json: &str) -> Result<CaptureAct
 }
 
 impl KylverState {
+    pub(crate) fn capture_blocked(&self) -> bool {
+        self.core.is_locked() || self.shell.protected_visible()
+    }
+
+    pub(crate) fn abort_protected_captures(&mut self) {
+        if let Some(stop_event) = self.capture.abort_all_for_session_lock() {
+            self.shell.send_capture_event(&stop_event);
+        }
+        self.image_capture.abort_all_for_session_lock();
+        self.sync_x11_hidden_states();
+    }
+
     fn open_capture_overlay(&mut self, mode: CaptureOverlayMode) -> Result<String, String> {
         if !self.shell.is_connected() {
             return Err("kylver-shell is not connected".to_owned());
@@ -139,6 +151,9 @@ impl KylverState {
         if self.core.is_locked() {
             return Err("session is locked".to_owned());
         }
+        if self.shell.protected_visible() {
+            return Err("protected surface is visible".to_owned());
+        }
         let window_recording = match self.resolve_window_recording_for_action(&action) {
             Ok(resolved) => resolved,
             Err(err) => {
@@ -183,7 +198,7 @@ impl KylverState {
     }
 
     fn can_freeze_visible_capture_overlay(&self) -> bool {
-        !self.core.is_locked()
+        !self.capture_blocked()
             && !self.headless_mode
             && !self.capture.is_frozen()
             && !self.capture.has_pending_freeze()

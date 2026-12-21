@@ -517,7 +517,8 @@ fn ingest_overlay_panel_commit(
         .unwrap_or_default();
     let synced_superseded = queue_superseded_overlay_commits(rt, panel_id, superseded_commits);
 
-    if let Err(err) = rt.panel_host.ingest_commit(panel_id, &commit) {
+    let ingest = rt.panel_host.ingest_commit(panel_id, &commit);
+    if let Err(err) = ingest {
         debug!(
             ?panel_id,
             error = %err,
@@ -532,6 +533,10 @@ fn ingest_overlay_panel_commit(
     if let Some(rec) = rt.state.shell.panel_mut(panel_id) {
         rec.pending_commit = None;
         rec.last_frame_seq = Some(commit.frame_seq);
+        if matches!(ingest, Ok(true)) {
+            rec.protection.encoded();
+            rec.protection.finish(true);
+        }
     }
     for superseded in synced_superseded {
         queued_overlay_dones.push((panel_id, superseded.slot_idx, superseded.frame_seq));

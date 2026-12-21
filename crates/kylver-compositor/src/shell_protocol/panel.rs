@@ -47,6 +47,7 @@ pub(super) fn request(
         ),
         SetExclusiveZone { edge, size } => set_zone(state, panel_id, edge, size),
         SetKeyboardInteractivity { mode } => keyboard(state, panel_id, mode),
+        SetProtected { protected } => set_protected(state, panel_id, protected != 0),
         SetVisible { visible } => set_visible(state, panel_id, visible != 0),
         CommitFrame {
             slot_idx,
@@ -219,6 +220,18 @@ fn keyboard(state: &mut KylverState, id: PanelId, mode: WEnum<KeyboardInteractiv
     state.sync_shell_keyboard_focus();
 }
 
+fn set_protected(state: &mut KylverState, id: PanelId, protected: bool) {
+    let Some(panel) = state.shell.panel_mut(id) else {
+        return;
+    };
+    let was_protected = panel.protection.blocked();
+    panel.protection.request(protected);
+    if protected && !was_protected && panel.visible {
+        state.abort_protected_captures();
+        state.needs_redraw = true;
+    }
+}
+
 fn set_visible(state: &mut KylverState, id: PanelId, visible: bool) {
     let Some(panel) = state.shell.panel_mut(id) else {
         return;
@@ -244,6 +257,9 @@ fn set_visible(state: &mut KylverState, id: PanelId, visible: bool) {
     }
 
     let target = DamageTarget::for_panel(panel);
+    if visible && panel.protection.blocked() {
+        state.abort_protected_captures();
+    }
     if !visible {
         if is_hdr_popover {
             state.clear_hdr_ab_compare_and_notify();

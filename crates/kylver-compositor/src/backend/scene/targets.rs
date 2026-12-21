@@ -421,7 +421,8 @@ fn common_reuse_preconditions_ignoring_cursor<'a>(
     query: &CaptureReuseQuery<'a>,
 ) -> Option<(&'a wgpu::Texture, wgpu::TextureFormat)> {
     let (tex, fmt, size) = query.rendered_output?;
-    let compatible = size == query.output_size
+    let compatible = !query.state.capture_blocked()
+        && size == query.output_size
         && query.options.only_window.is_none()
         && !(query.options.exclude_capture_ui && super::has_visible_capture_ui(query.state));
     compatible.then_some((tex, fmt))

@@ -134,7 +134,7 @@ mod tests {
 
     #[cfg(any(feature = "client", feature = "server"))]
     fn assert_manager_interface(iface: &wayland_backend::protocol::Interface) {
-        assert_eq!(iface.version, 9);
+        assert_eq!(iface.version, 10);
         for (opcode, name, since) in [
             (12, "quit_session", 2),
             (13, "set_night_light", 3),
@@ -177,9 +177,11 @@ mod tests {
 
     #[cfg(any(feature = "client", feature = "server"))]
     fn assert_panel_interface(iface: &wayland_backend::protocol::Interface) {
-        assert_eq!(iface.version, 7);
+        assert_eq!(iface.version, 8);
         assert_eq!(iface.requests[7].name, "set_blur_rect");
         assert_eq!(iface.requests[7].since, 7);
+        assert_eq!(iface.requests[8].name, "set_protected");
+        assert_eq!(iface.requests[8].since, 8);
     }
 
     #[cfg(feature = "client")]
@@ -623,7 +625,7 @@ mod tests {
                     wants_next_frame,
                 );
             }
-            PanelRequest::Destroy => {}
+            PanelRequest::SetProtected { .. } | PanelRequest::Destroy => {}
             PanelRequest::SetBlurRect {
                 x,
                 y,

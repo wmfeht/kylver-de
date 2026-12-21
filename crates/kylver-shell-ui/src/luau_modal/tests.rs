@@ -1114,3 +1114,30 @@ fn luau_modal_escape_retries_briefly_contended_extension_manager() {
         "expected Lua on_key to invoke compositor_call once"
     );
 }
+
+#[test]
+fn protected_modal_covers_security_prompts_and_leaves_picker_public() {
+    let tmp = TempDir::new().expect("tempdir");
+    let mgr = theme_picker(&tmp, "Select a preset");
+    let spec = mgr.modal_spec("test.picker").expect("modal spec");
+    let active = ActiveModalState::new();
+    let surface = LuauModalSurface::new(
+        Arc::new(Mutex::new(mgr)),
+        active.clone(),
+        ShellDispatcher::noop(),
+    );
+    for id in [
+        "kylver.polkit",
+        "kylver.portal-picker",
+        "kylver.agent-consent",
+        "test.picker",
+    ] {
+        active.set(ActiveModal {
+            ext_id: id.to_owned(),
+            args: json!({}),
+            monitor: None,
+            spec: spec.clone(),
+        });
+        assert_eq!(surface.is_protected(), id != "test.picker");
+    }
+}

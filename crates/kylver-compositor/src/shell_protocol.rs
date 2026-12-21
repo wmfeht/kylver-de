@@ -176,11 +176,18 @@ impl ShellProtocolState {
         self.panels.get_mut(&id)
     }
 
-    /// Returns summaries of all registered panels in deterministic ID order.
+    pub(crate) fn protected_visible(&self) -> bool {
+        self.panels
+            .values()
+            .any(|panel| panel.visible && panel.protection.blocked())
+    }
+
+    /// Returns summaries of public panels in deterministic ID order.
     #[must_use]
     pub fn panel_summaries(&self) -> Vec<PanelSummary> {
         self.panels
             .values()
+            .filter(|panel| !panel.protection.blocked())
             .map(ShellPanelRecord::to_summary)
             .collect()
     }
@@ -436,7 +443,7 @@ impl Dispatch<KylverShellManagerV1, ()> for KylverState {
     ) {
         match request {
             kylver_shell_manager_v1::Request::Destroy => manager::disconnect(state, resource),
-            command => manager::request(state, client, command, data_init),
+            command => manager::request(state, client, resource, command, data_init),
         }
     }
 

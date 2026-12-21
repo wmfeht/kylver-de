@@ -932,7 +932,7 @@ impl StageBSceneHost {
             kylver_gpu::transition_texture_to_color_target(&mut encoder, target_tex);
         }
 
-        self.finish_stage2_and_submit(
+        let report = self.finish_stage2_and_submit(
             (panel_host_ref.context(), encoder),
             &drawn_dmabuf_ids,
             (
@@ -942,7 +942,13 @@ impl StageBSceneHost {
                 blur_stats,
                 use_intermediate,
             ),
-        )
+        )?;
+        if dirty_panels > 0 {
+            for panel in state.shell.panels_mut() {
+                panel.protection.finish(true);
+            }
+        }
+        Ok(report)
     }
 }
 

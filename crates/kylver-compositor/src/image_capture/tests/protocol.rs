@@ -208,3 +208,85 @@ pub(super) fn check_rejected_frames((display, state): TestServer<'_>) {
         ),
     );
 }
+
+#[test]
+fn protected_panel_aborts_parked_frames_and_blocks_copies_until_safe_commit() {
+    let (mut display, mut state) = init_test_compositor(128, 96);
+    state.track_renderer_buffers = false;
+    let mut shell = ConnectedTestClient::connect(
+        &mut display,
+        &mut state,
+        Arc::new(ClientState::trusted_shell()),
+    );
+    let qh = shell.queue.handle();
+    let surface = shell
+        .state
+        .compositor
+        .as_ref()
+        .expect("compositor")
+        .create_surface(&qh, ());
+    let panel = shell
+        .state
+        .shell_mgr
+        .as_ref()
+        .expect("manager")
+        .create_panel(
+            &surface,
+            None,
+            PanelRole::Modal,
+            PanelLayer::Overlay,
+            "luau-modal".to_owned(),
+            &qh,
+            (),
+        );
+    let layout = RingLayout::new(64, 2048, 128).expect("layout");
+    let writer = ShmRingWriter::create("protected-panel", layout).expect("writer");
+    panel.attach_ring(writer.as_fd(), writer.byte_size_u32());
+    panel.set_visible(1);
+    shell.pump(&mut display, &mut state);
+    assert!(!state.capture_blocked());
+    assert_eq!(state.public_compositor_snapshot().panels.len(), 1);
+
+    let mut cap = connect(&mut display, &mut state);
+    let qh = cap.queue.handle();
+    let session = output_session(&mut cap, &qh, "output", "copy manager");
+    let shm = cap.state.shm.clone().expect("shm");
+    cap.pump(&mut display, &mut state);
+    state.capture.request_frozen_overlay();
+    for parked in [true, false] {
+        let (mut file, _pool, buf) =
+            create_shm_buffer(&shm, &qh, (128, 96), (wl_shm::Format::Argb8888, [0; 4]));
+        let slot = cap.state.alloc_frame_slot();
+        let frame = session.create_frame(&qh, slot);
+        frame.attach_buffer(&buf);
+        frame.capture();
+        cap.pump(&mut display, &mut state);
+        if parked {
+            assert!(cap.state.frames[slot].failed.is_none());
+            panel.set_protected(1);
+            panel.commit_frame(0, 1, 0, 0, 0, 2048, 128, 0, 255, 0);
+            shell.pump(&mut display, &mut state);
+            assert!(!state.capture.has_pending_freeze());
+        }
+        assert!(state.capture_blocked());
+        assert!(state.public_compositor_snapshot().panels.is_empty());
+        state.process_headless_captures();
+        cap.pump(&mut display, &mut state);
+        assert_prelock_failure(&cap, slot, &mut file);
+        frame.destroy();
+        cap.pump(&mut display, &mut state);
+    }
+
+    panel.set_visible(0);
+    shell.pump(&mut display, &mut state);
+    assert!(!state.capture_blocked());
+    panel.set_visible(1);
+    panel.set_protected(0);
+    panel.commit_frame(0, 2, 99, 0, 0, 2048, 128, 0, 255, 0);
+    shell.pump(&mut display, &mut state);
+    assert!(state.capture_blocked());
+    panel.commit_frame(0, 3, 0, 0, 0, 2048, 128, 0, 255, 0);
+    shell.pump(&mut display, &mut state);
+    assert!(!state.capture_blocked());
+    assert_eq!(state.public_compositor_snapshot().panels.len(), 1);
+}

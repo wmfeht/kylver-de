@@ -70,6 +70,7 @@ pub struct LuauModalSurface {
     open_generation: u64,
     last_context: Mutex<CachedModalContext>,
     has_rendered_modal: AtomicBool,
+    rendered_protected: std::cell::Cell<bool>,
 }
 
 impl std::fmt::Debug for LuauModalSurface {
@@ -98,6 +99,7 @@ impl LuauModalSurface {
             open_generation: 0,
             last_context: Mutex::new(CachedModalContext::default()),
             has_rendered_modal: AtomicBool::new(false),
+            rendered_protected: std::cell::Cell::new(false),
         }
     }
 
@@ -243,6 +245,10 @@ impl LuauModalSurface {
 }
 
 impl ShellComponent for LuauModalSurface {
+    fn is_protected(&self) -> bool {
+        self.rendered_protected.get() || self.active_modal.is_protected()
+    }
+
     fn spec(&self) -> SurfaceSpec {
         SurfaceSpec {
             panel_id: LUAU_MODAL_SURFACE_ID.to_owned(),
@@ -277,6 +283,7 @@ impl ShellComponent for LuauModalSurface {
     }
 
     fn on_hide(&mut self) {
+        self.rendered_protected.set(false);
         self.has_rendered_modal.store(false, Ordering::Release);
         self.sync_image_pool_for_modal(None);
     }
@@ -343,7 +350,14 @@ impl ShellComponent for LuauModalSurface {
 
     fn view(&self, ctx: &SurfaceContext, _cx: &mut Cx<ComponentHost>) -> El {
         self.record_context(ctx);
-        let Some(modal) = self.active_modal.get() else {
+        let active = self.active_modal.get();
+        // The service may cancel or replace this modal between rendering and commit.
+        self.rendered_protected.set(
+            active
+                .as_ref()
+                .is_some_and(kylver_shell_core::ActiveModal::is_protected),
+        );
+        let Some(modal) = active else {
             self.has_rendered_modal.store(false, Ordering::Release);
             self.sync_image_pool_for_modal(None);
             if ctx.visible {
