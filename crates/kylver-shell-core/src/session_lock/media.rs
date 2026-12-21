@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use kylver_services::{MediaService, MediaSnapshot};
@@ -17,7 +17,7 @@ pub(super) type MediaWaker = Arc<dyn Fn() + Send + Sync>;
 pub(super) struct LockerMediaHandle {
     enabled: bool,
     state: Mutex<Option<LockMediaInfo>>,
-    executor: Mutex<LockMediaExecutor>,
+    executor: Mutex<Option<LockMediaExecutor>>,
     waker: Mutex<Option<MediaWaker>>,
 }
 
@@ -27,7 +27,7 @@ impl LockerMediaHandle {
         Arc::new(Self {
             enabled,
             state: Mutex::new(state),
-            executor: Mutex::new(Arc::new(|_| {})),
+            executor: Mutex::new(None),
             waker: Mutex::new(None),
         })
     }
@@ -72,19 +72,32 @@ impl LockerMediaHandle {
         *self
             .executor
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = executor;
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(executor);
+    }
+
+    fn clear_executor(&self) {
+        let retired = self
+            .executor
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        drop(retired);
     }
 
     pub(super) fn dispatch(&self, command: LockMediaCommand) {
-        if let Some(media) = self.current()
-            && media.allows(command)
-        {
-            let executor = self
-                .executor
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone();
-            executor(command);
+        let Some(media) = self.current() else {
+            return;
+        };
+        if !media.allows(command) {
+            return;
+        }
+        let executor = self
+            .executor
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(exec) = executor {
+            exec(command);
         }
     }
 
@@ -97,6 +110,7 @@ impl LockerMediaHandle {
 }
 
 pub struct LockerMediaRuntime {
+    media: Weak<LockerMediaHandle>,
     running: Arc<AtomicBool>,
     task: Option<JoinHandle<()>>,
     runtime: Option<Runtime>,
@@ -105,6 +119,9 @@ pub struct LockerMediaRuntime {
 impl Drop for LockerMediaRuntime {
     fn drop(&mut self) {
         self.running.store(false, Ordering::Release);
+        if let Some(media) = self.media.upgrade() {
+            media.clear_executor();
+        }
         if let Some(task) = self.task.take() {
             task.abort();
         }
@@ -124,13 +141,17 @@ pub fn command_allowed_for_snapshot(snapshot: &MediaSnapshot, command: LockMedia
 
 async fn execute_media_command(media: &MediaService, command: LockMediaCommand) {
     let snap = media.snapshot();
-    if !command_allowed_for_snapshot(&snap, command) {
+    let Some(active) = snap.active.as_ref() else {
+        return;
+    };
+    if !LockMediaInfo::from_mpris_player(active).allows(command) {
         return;
     }
+    let bus_name = active.bus_name.as_str();
     let res = match command {
-        LockMediaCommand::Previous => media.previous().await,
-        LockMediaCommand::PlayPause => media.play_pause().await,
-        LockMediaCommand::Next => media.next().await,
+        LockMediaCommand::Previous => media.previous_on(bus_name).await,
+        LockMediaCommand::PlayPause => media.play_pause_on(bus_name).await,
+        LockMediaCommand::Next => media.next_on(bus_name).await,
     };
     if let Err(err) = res {
         tracing::debug!(?command, error = %err, "locker MPRIS command failed");
@@ -174,10 +195,7 @@ impl NativeSessionLocker {
         self.start_live_media_service(service)
     }
 
-    pub(crate) fn start_live_media_service(
-        self,
-        service: MediaService,
-    ) -> (Self, Option<LockerMediaRuntime>) {
+    fn start_live_media_service(self, service: MediaService) -> (Self, Option<LockerMediaRuntime>) {
         if !self.config.lock_config.show_media_widget {
             return (self, None);
         }
@@ -195,12 +213,15 @@ impl NativeSessionLocker {
         };
         let running = Arc::new(AtomicBool::new(true));
         let handle = runtime.handle().clone();
-        let locker_for_updates = self.clone();
+        let media_for_updates = Arc::downgrade(&self.media);
         let task = service.start(&handle, Arc::clone(&running), move |snap| {
-            locker_for_updates.set_media(LockMediaInfo::from_snapshot(&snap));
+            if let Some(media) = media_for_updates.upgrade() {
+                media.set(LockMediaInfo::from_snapshot(&snap));
+            }
         });
         let executor = spawn_media_executor(handle, service);
         let guard = LockerMediaRuntime {
+            media: Arc::downgrade(&self.media),
             running,
             task: Some(task),
             runtime: Some(runtime),
@@ -382,5 +403,80 @@ mod tests {
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
             vec![LockMediaCommand::PlayPause, LockMediaCommand::Next]
         );
+    }
+
+    #[test]
+    fn live_media_service_updates_via_weak_and_releases_on_drop() {
+        let cfg = LockRuntimeConfig {
+            lock_config: LockConfig {
+                show_media_widget: true,
+                ..LockConfig::default()
+            },
+            ..LockRuntimeConfig::default()
+        };
+        let service = MediaService::offline();
+        let (locker, media_rt) = NativeSessionLocker::with_authenticator(
+            Arc::new(MockPamAuthenticator::accepting("pw")),
+            cfg.clone(),
+        )
+        .start_live_media_service(service.clone());
+        let media_rt = media_rt.expect("live media runtime started");
+        let media_weak = Arc::downgrade(&locker.media);
+
+        let first = sample_mpris_player(true);
+        let second = MprisPlayer {
+            bus_name: "org.mpris.MediaPlayer2.mpv".to_owned(),
+            key: "mpv".to_owned(),
+            identity: "mpv".to_owned(),
+            title: "Starlight".to_owned(),
+            artist: "Muse".to_owned(),
+            ..sample_mpris_player(false)
+        };
+        service.set_players(vec![first.clone(), second.clone()], true);
+        let _ = service.source_next();
+        assert_eq!(
+            locker.current_media(),
+            Some(LockMediaInfo::from_mpris_player(&second))
+        );
+        let _ = service.source_previous();
+        assert_eq!(
+            locker.current_media(),
+            Some(LockMediaInfo::from_mpris_player(&first))
+        );
+
+        drop(service);
+        drop(locker);
+        assert_eq!(media_weak.strong_count(), 0);
+        drop(media_rt);
+
+        let service2 = MediaService::offline();
+        let (locker2, media_rt2) = NativeSessionLocker::with_authenticator(
+            Arc::new(MockPamAuthenticator::accepting("pw")),
+            cfg,
+        )
+        .start_live_media_service(service2.clone());
+        let media_rt2 = media_rt2.expect("second live media runtime started");
+        let media_weak2 = Arc::downgrade(&locker2.media);
+        assert!(
+            locker2
+                .media
+                .executor
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_some()
+        );
+
+        drop(media_rt2);
+        assert!(
+            locker2
+                .media
+                .executor
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_none()
+        );
+        drop(service2);
+        drop(locker2);
+        assert_eq!(media_weak2.strong_count(), 0);
     }
 }
