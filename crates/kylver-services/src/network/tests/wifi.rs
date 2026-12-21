@@ -7,9 +7,9 @@ use zbus::zvariant::{OwnedValue, Value};
 use super::super::refresh::parse_saved_connection_settings;
 use super::super::vpn_actions::validate_nmcli_uuid;
 use super::super::wifi_actions::{
-    WifiConnectPlan, build_nmcli_wifi_up_args, ensure_saved_uuid_is_wifi,
-    ensure_wifi_connection_settings, plan_wifi_connect, resolve_saved_wifi_connection,
-    update_wifi_psk_settings,
+    WifiConnectPlan, build_nmcli_delete_uuid_args, build_nmcli_wifi_up_args,
+    ensure_saved_uuid_is_wifi, ensure_wifi_connection_settings, plan_wifi_connect,
+    resolve_saved_wifi_connection, update_wifi_psk_settings,
 };
 use super::{
     NetworkDeviceInfo, NetworkKind, NetworkService, NetworkSnapshot, SavedConnectionInfo,
@@ -350,4 +350,36 @@ async fn offline_wifi_connect_profile_validates_inputs_before_dbus() {
             .await,
         Err(ServiceError::Dbus(_))
     ));
+}
+
+#[test]
+fn build_nmcli_delete_uuid_args_uses_uuid_and_rejects_invalid_values() {
+    assert_eq!(
+        build_nmcli_delete_uuid_args("  wifi-dup-0002  ").expect("valid uuid"),
+        vec!["connection", "delete", "uuid", "wifi-dup-0002"]
+    );
+    for invalid in ["", "   ", "-flag", "bad uuid", "a;rm -rf /", "a/b"] {
+        assert!(
+            matches!(
+                build_nmcli_delete_uuid_args(invalid),
+                Err(ServiceError::InvalidArgs(_))
+            ),
+            "expected invalid uuid error for `{invalid}`"
+        );
+    }
+}
+
+#[tokio::test]
+async fn connection_forget_uuid_rejects_invalid_uuid_before_spawning_nmcli() {
+    let svc = NetworkService::offline();
+    for invalid in ["", "   ", "--delete", "has space"] {
+        let err = svc
+            .connection_forget_uuid(invalid)
+            .await
+            .expect_err("invalid uuid must fail");
+        assert!(
+            matches!(err, ServiceError::InvalidArgs(_)),
+            "unexpected error for `{invalid}`: {err}"
+        );
+    }
 }

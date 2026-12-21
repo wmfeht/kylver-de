@@ -105,17 +105,17 @@ impl<T: HostTransport> HostRuntime<T> {
     }
 
     fn forget_network(&self, request: SettingsRequest<'_>) -> CommandResult {
-        let ssid = request.required("ssid")?;
-        if ssid.starts_with('-') || ssid.chars().any(char::is_control) {
-            return Err("network-forget invalid ssid".to_owned());
-        }
+        let uuid = validate_nm_uuid_arg(request)?;
 
         self.require_network_manager()?;
         let out = self
-            .block_on_settings_future("network-forget", self.hub.network().wifi_forget(ssid))?
+            .block_on_settings_future(
+                "network-forget",
+                self.hub.network().connection_forget_uuid(uuid),
+            )?
             .map_err(|err| err.to_string())?;
         self.hub.sync_service_snapshots();
-        Ok(serde_json::json!({ "ok": true, "ssid": ssid, "output": out }))
+        Ok(serde_json::json!({ "ok": true, "uuid": uuid, "output": out }))
     }
 
     fn require_network_manager(&self) -> Result<(), String> {

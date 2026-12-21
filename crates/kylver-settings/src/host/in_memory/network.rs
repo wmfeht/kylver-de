@@ -109,14 +109,31 @@ pub(in crate::host) fn network_disconnect(
     Ok(())
 }
 
-pub(in crate::host) fn network_forget(host: &InMemorySettingsHost, ssid: &str) -> HostResult {
-    let trimmed = trait_def::ssid(ssid)?;
+pub(in crate::host) fn network_forget(host: &InMemorySettingsHost, uuid: &str) -> HostResult {
+    let trimmed = uuid.trim();
+    if trimmed.is_empty() {
+        return Err("Network profile UUID must not be empty".to_owned());
+    }
     let mut g = host.lock();
-    g.network.saved_profiles.retain(|p| p.name != trimmed);
-    if g.network.snapshot.active_ssid.as_deref() == Some(trimmed) {
+    g.network_forget_calls.push(trimmed.to_owned());
+    let Some(idx) = g
+        .network
+        .saved_profiles
+        .iter()
+        .position(|p| p.uuid == trimmed)
+    else {
+        return Err(format!("Unknown saved network profile `{trimmed}`"));
+    };
+    let removed = g.network.saved_profiles.remove(idx);
+    let still_has_name = g
+        .network
+        .saved_profiles
+        .iter()
+        .any(|p| p.name == removed.name);
+    if !still_has_name && g.network.snapshot.active_ssid.as_deref() == Some(removed.name.as_str()) {
         g.network.snapshot.active_ssid = None;
         for ap in &mut g.network.snapshot.access_points {
-            if ap.ssid == trimmed {
+            if ap.ssid == removed.name {
                 ap.active = false;
             }
         }

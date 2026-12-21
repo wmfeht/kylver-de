@@ -174,7 +174,8 @@ fn network_commands(host: &mut TestHost) {
             ("network-disconnect", &["wlan0"]),
             ("network-forget", &[]),
             ("network-forget", &["-bad"]),
-            ("network-forget", &["MyWifi"]),
+            ("network-forget", &["bad uuid"]),
+            ("network-forget", &["uuid-1"]),
             ("network-set-autoconnect", &["-bad", "true"]),
             ("network-set-autoconnect", &["uuid-1", "maybe"]),
             ("network-set-autoconnect", &["uuid-1", "true"]),
@@ -199,6 +200,13 @@ fn network_commands(host: &mut TestHost) {
     assert!(
         offline_saved_err.contains("no Wi-Fi device available"),
         "unexpected error: {offline_saved_err}"
+    );
+    let bad_forget_uuid_err = host
+        .handle_settings_command("network-forget", &args(&["bad uuid"]))
+        .expect_err("invalid forget uuid must reject");
+    assert!(
+        bad_forget_uuid_err.contains("invalid connection UUID"),
+        "unexpected error: {bad_forget_uuid_err}"
     );
 }
 

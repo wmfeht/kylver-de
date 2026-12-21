@@ -96,6 +96,10 @@ impl SettingsState {
             self.cancel_wifi_passphrase();
             return;
         }
+        if self.network_forget_confirm_uuid.is_some() {
+            self.cancel_network_forget();
+            return;
+        }
         if self.bluetooth_remove_confirm_addr.is_some() {
             self.cancel_bluetooth_remove();
             return;
