@@ -16,6 +16,7 @@ use crate::host::{
     default_bar_layout, discover_cursor_themes_in, parse_shell_extensions_payload,
 };
 
+mod config_guard;
 mod display;
 mod hardware;
 

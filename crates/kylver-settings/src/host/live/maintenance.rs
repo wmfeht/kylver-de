@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+use crate::host::config_health::ConfigFileKind;
 use crate::host::{
     HostResult, KylverSettingsHost, LiveSettingsHost, LuauConfigEntry, SettingsDiagnostics,
     copy_theme_file_on_edit, format_theme_display_name,
@@ -225,6 +226,8 @@ pub(in crate::host) fn reset_defaults(host: &LiveSettingsHost, scope: Option<&st
         None => {
             // Intentionally preserves hardware display calibration (`[[outputs]]` in `hdr.toml`
             // and `monitors.toml`); per-section reset buttons handle HDR calibration explicitly.
+            host.guard_config_write(ConfigFileKind::Shell)?;
+            host.guard_config_write(ConfigFileKind::Keybinds)?;
             host.reset_theme_overrides()?;
             host.save_shell_config(&ShellConfig::default())?;
             host.reset_all_keybinds()?;

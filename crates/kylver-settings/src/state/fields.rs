@@ -33,6 +33,10 @@ pub(super) fn percentage(value: f64) -> SliderFieldState {
     SliderFieldState::new(value, Range::new(0.0, 100.0, 1.0).page(10.0), "%")
 }
 
+pub(super) fn opacity_pct(opacity: f32) -> SliderFieldState {
+    percentage(f64::from(((1.0 - opacity) * 100.0).round()))
+}
+
 pub(super) fn backdrop_blur(t: &SemanticTokens) -> SliderFieldState {
     let value = f64::from(t.transparency.backdrop_blur);
     SliderFieldState::new(value, Range::new(0.0, 64.0, 1.0).page(8.0), "px")

@@ -4,11 +4,13 @@ use kylver_services::EditorTarget;
 use kylver_tokens::InputConfig;
 
 use super::{SettingsPage, SettingsState};
+use crate::host::ConfigFileKind;
 
 impl SettingsState {
     /// Refreshes [`Self::input_config`] from [`Self::host`].
     pub fn refresh_input(&mut self) {
         self.input_config = self.host.load_input_config();
+        self.config_health = self.host.config_health();
     }
 
     /// Refreshes [`Self::network`] from [`Self::host`].
@@ -73,6 +75,9 @@ impl SettingsState {
     /// Persists an updated [`InputConfig`] to `input.toml`, notifies the compositor, and refreshes
     /// [`Self::input_config`].
     pub fn save_input_config(&mut self, config: InputConfig) {
+        if !self.guard_config_write(ConfigFileKind::Input) {
+            return;
+        }
         let normalized = config.normalized();
         self.record_host_result(self.host.save_input_config(&normalized), None);
         self.refresh_input();
@@ -88,6 +93,9 @@ impl SettingsState {
 
     /// Resets `input.toml` back to [`InputConfig::default`] and refreshes [`Self::input_config`].
     pub fn reset_input_defaults(&mut self) {
+        if !self.guard_config_write(ConfigFileKind::Input) {
+            return;
+        }
         self.record_host_result(
             self.host.save_input_config(&InputConfig::default()),
             Some("Reset input settings to defaults".to_owned()),

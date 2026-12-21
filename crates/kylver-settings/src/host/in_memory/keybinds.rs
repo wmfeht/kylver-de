@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 
 use crate::host::{
-    HostResult, InMemorySettingsHost, KeybindEntry, resolve_keybind_entries, trait_def,
+    ConfigFileKind, HostResult, InMemorySettingsHost, KeybindEntry, resolve_keybind_entries,
+    trait_def,
 };
 use kylver_luau::{DEFAULT_RESIZE_STEP_PX, KeybindOverrides, LockscreenKeybindPolicy};
 use std::collections::BTreeMap;
@@ -30,18 +31,21 @@ pub(in crate::host) fn set_keybind(
 ) -> HostResult {
     let canonical = trait_def::canonical_chord(chord)?;
     let mut g = host.lock();
+    g.guard_config_write(ConfigFileKind::Keybinds)?;
     g.keybinds.bindings.insert(id.to_owned(), canonical);
     Ok(())
 }
 
 pub(in crate::host) fn reset_keybind(host: &InMemorySettingsHost, id: &str) -> HostResult {
     let mut g = host.lock();
+    g.guard_config_write(ConfigFileKind::Keybinds)?;
     g.keybinds.bindings.remove(id);
     Ok(())
 }
 
 pub(in crate::host) fn set_resize_step_px(host: &InMemorySettingsHost, px: i32) -> HostResult {
     let mut g = host.lock();
+    g.guard_config_write(ConfigFileKind::Keybinds)?;
     g.keybinds.resize_step_px = Some(px);
     Ok(())
 }
@@ -51,12 +55,14 @@ pub(in crate::host) fn set_lockscreen_keybind_policy(
     policy: LockscreenKeybindPolicy,
 ) -> HostResult {
     let mut g = host.lock();
+    g.guard_config_write(ConfigFileKind::Keybinds)?;
     g.keybinds.lockscreen = policy;
     Ok(())
 }
 
 pub(in crate::host) fn reset_all_keybinds(host: &InMemorySettingsHost) -> HostResult {
     let mut g = host.lock();
+    g.guard_config_write(ConfigFileKind::Keybinds)?;
     g.keybinds = KeybindOverrides {
         resize_step_px: Some(DEFAULT_RESIZE_STEP_PX),
         bindings: BTreeMap::new(),

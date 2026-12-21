@@ -7,13 +7,18 @@ use kylver_tokens::{
 use rune::Tx;
 
 use super::SettingsState;
+use crate::host::ConfigFileKind;
 
 impl SettingsState {
     /// Remembers the shell and Settings variant for the active preset.
     pub fn set_theme_variant(&mut self, tone: ThemeTone) {
+        if !self.guard_config_write(ConfigFileKind::Shell) {
+            return;
+        }
         let slug = &self.theme_snapshot.active_preset;
         self.record_host_result(self.host.save_theme_variant(slug, tone), None);
         self.shell_config = self.host.shell_config();
+        self.config_health = self.host.config_health();
         self.rebuild_look();
     }
 

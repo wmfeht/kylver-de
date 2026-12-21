@@ -16,7 +16,10 @@ use kylver_services::{
     kylver_config_dir, sync_backups_dir_with_env, sync_config_path_with_env,
     sync_ledger_path_with_env,
 };
-use kylver_tokens::{InputConfigStore, ThemeStore, XdgEnv, default_sync_dirs, kylver_data_dirs};
+use kylver_tokens::{
+    InputConfigStore, ThemeStore, XdgEnv, default_sync_dirs, kylver_data_dirs,
+    kylver_data_file_candidates, user_input_path_with_env,
+};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -25,6 +28,7 @@ pub(super) mod audio;
 pub(super) mod autostart;
 pub(super) mod bluetooth;
 mod brightness_worker;
+pub(super) mod config_guard;
 pub(super) mod decorations;
 pub(super) mod displays;
 pub(super) mod extensions;
@@ -58,6 +62,7 @@ pub struct LiveSettingsHost {
     cached_backlight_device: Mutex<Option<String>>,
     cached_backlight_available: Mutex<Option<bool>>,
     cached_observed_brightness: Mutex<std::collections::BTreeMap<String, u32>>,
+    config_cache: Mutex<config_guard::ConfigCache>,
     brightness_dispatcher: brightness_worker::BrightnessDispatcher,
 }
 
@@ -99,6 +104,7 @@ impl LiveSettingsHost {
             cached_backlight_device: Mutex::new(None),
             cached_backlight_available: Mutex::new(None),
             cached_observed_brightness: Mutex::new(std::collections::BTreeMap::new()),
+            config_cache: Mutex::new(config_guard::ConfigCache::default()),
             brightness_dispatcher,
         }
     }
@@ -138,13 +144,18 @@ impl LiveSettingsHost {
             cached_backlight_device: Mutex::new(None),
             cached_backlight_available: Mutex::new(None),
             cached_observed_brightness: Mutex::new(std::collections::BTreeMap::new()),
+            config_cache: Mutex::new(config_guard::ConfigCache::default()),
             brightness_dispatcher,
         }
     }
 
-    fn input_config_store(&self) -> InputConfigStore {
+    fn input_config_paths(&self) -> (Vec<PathBuf>, Option<PathBuf>) {
         if !self.isolated_paths {
-            return InputConfigStore::load_default();
+            let env = XdgEnv::from_env();
+            return (
+                kylver_data_file_candidates(&env, "input.toml"),
+                user_input_path_with_env(&env),
+            );
         }
         let system_paths: Vec<PathBuf> = self
             .service_paths
@@ -158,6 +169,11 @@ impl LiveSettingsHost {
             .as_deref()
             .and_then(Path::parent)
             .map(|dir| dir.join("input.toml"));
+        (system_paths, user_path)
+    }
+
+    fn input_config_store(&self) -> InputConfigStore {
+        let (system_paths, user_path) = self.input_config_paths();
         InputConfigStore::load_from_layers(system_paths, user_path)
     }
 
@@ -202,10 +218,7 @@ impl LiveSettingsHost {
     }
 
     fn load_keybind_overrides(&self) -> KeybindOverrides {
-        self.keybinds_path
-            .as_deref()
-            .and_then(|p| KeybindOverrides::load_from_path(p).ok())
-            .unwrap_or_default()
+        self.load_keybind_overrides_tracked()
     }
 
     fn save_keybind_overrides(&self, overrides: &KeybindOverrides) -> Result<(), String> {
@@ -214,7 +227,9 @@ impl LiveSettingsHost {
         };
         overrides
             .save_atomic(path)
-            .map_err(|err| format!("Failed to save keybinds.toml: {err}"))
+            .map_err(|err| format!("Failed to save keybinds.toml: {err}"))?;
+        self.record_saved(config_guard::SavedConfig::Keybinds(overrides));
+        Ok(())
     }
 
     fn query_compositor_status(&self) -> Option<CompositorSnapshot> {

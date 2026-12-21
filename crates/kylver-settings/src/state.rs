@@ -21,10 +21,10 @@ use rune::{TextEdit, Tx};
 use crate::controls::{MonitorCanvasState, NumberFieldState, SliderFieldState, settings_bar};
 use crate::font_picker::{FontPickerState, FontSlot};
 use crate::host::{
-    DecorationPackSummary, DisplaysSnapshot, ExtensionSettingsDescriptor, HdrSettingsSnapshot,
-    InputConfigSnapshot, KeybindEntry, KylverSettingsHost, LuauConfigEntry,
-    NetworkSettingsSnapshot, PinnedItemSummary, PowerLockSnapshot, SettingsDiagnostics,
-    ThemeCatalogEntry,
+    ConfigFileKind, ConfigHealth, DecorationPackSummary, DisplaysSnapshot,
+    ExtensionSettingsDescriptor, HdrSettingsSnapshot, InputConfigSnapshot, KeybindEntry,
+    KylverSettingsHost, LuauConfigEntry, NetworkSettingsSnapshot, PinnedItemSummary,
+    PowerLockSnapshot, SettingsDiagnostics, ThemeCatalogEntry,
 };
 use crate::pages::bar::{ActiveBarWidgetDrag, BarWidgetDragState};
 use crate::watcher::ConfigChange;
@@ -115,6 +115,7 @@ pub struct SettingsState {
     pub luau_configs: Vec<LuauConfigEntry>,
     /// Cached runtime and filesystem diagnostics.
     pub diagnostics: SettingsDiagnostics,
+    pub config_health: ConfigHealth,
     /// Cached `input.toml` config, discovered cursor themes, and live compositor input devices.
     pub input_config: InputConfigSnapshot,
     /// Cached display outputs, Night Light settings, backlight, and DDC/CI brightness.
@@ -325,9 +326,6 @@ impl SettingsState {
         let look = build_look(&theme_snapshot, &shell_config, true);
         let t = &theme_snapshot.tokens;
 
-        let bg_trans_pct = f64::from(((1.0 - t.transparency.surface_opacity) * 100.0).round());
-        let raised_trans_pct = f64::from(((1.0 - t.transparency.raised_opacity) * 100.0).round());
-
         let mut state = Self {
             host,
             look,
@@ -336,8 +334,8 @@ impl SettingsState {
             roundness_field: fields::roundness(t),
             base_radius_field: fields::base_radius(t),
             scrollbar_hover_width: fields::hover_width(&shell_config),
-            bg_transparency: fields::percentage(bg_trans_pct),
-            raised_transparency: fields::percentage(raised_trans_pct),
+            bg_transparency: fields::opacity_pct(t.transparency.surface_opacity),
+            raised_transparency: fields::opacity_pct(t.transparency.raised_opacity),
             backdrop_blur: fields::backdrop_blur(t),
             unfocused_multiplier: fields::unfocused_multiplier(t),
             glow_blur: fields::effect_blur(f64::from(t.effects.glow_blur)),
@@ -359,6 +357,7 @@ impl SettingsState {
             extensions,
             luau_configs,
             diagnostics,
+            config_health: ConfigHealth::default(),
             input_config,
             displays,
             brightness_holds: BTreeMap::new(),
@@ -428,6 +427,7 @@ impl SettingsState {
             should_close: false,
             pending_font_sync: false,
         };
+        state.config_health = state.host.config_health();
         let _ = state.sync_compositor_hdr_revert_state(&[]);
         state.apply_page_target(&target);
         state
@@ -604,6 +604,7 @@ impl SettingsState {
         self.refresh_power_lock();
         self.refresh_autostart();
         self.refresh_sync();
+        self.config_health = self.host.config_health();
 
         self.reconcile_extension_selection();
         self.rebuild_look();
@@ -714,8 +715,55 @@ impl SettingsState {
         }
     }
 
+    pub(crate) fn guard_config_write(&mut self, kind: ConfigFileKind) -> bool {
+        if let Some(msg) = self.config_health.write_guard_error(kind) {
+            self.save_error = Some(msg);
+            self.status_banner = None;
+            return false;
+        }
+        true
+    }
+
+    pub fn open_config_file(&mut self, kind: ConfigFileKind) {
+        let path = self
+            .config_health
+            .error_for(kind)
+            .map(|(p, _)| p.to_path_buf())
+            .unwrap_or_else(|| self.diagnostics.config_dir.join(kind.file_name()));
+        self.open_in_editor(&kylver_services::EditorTarget::File(path));
+    }
+
+    pub fn retry_config_file(&mut self, kind: ConfigFileKind) {
+        self.refresh_from_host();
+        if !self.config_health.status(kind).is_error() {
+            self.save_error = None;
+            self.status_banner = Some(format!("Reloaded {}", kind.file_name()));
+        } else {
+            self.save_error = None;
+            self.status_banner = None;
+        }
+    }
+
+    pub fn backup_and_reset_config(&mut self, kind: ConfigFileKind) {
+        match self.host.backup_and_reset_config(kind) {
+            Ok(msg) => {
+                self.save_error = None;
+                self.status_banner = Some(msg);
+                self.clear_cached_editors();
+                self.refresh_from_host();
+            }
+            Err(err) => {
+                self.save_error = Some(err);
+                self.status_banner = None;
+            }
+        }
+    }
+
     /// Persists an updated [`ShellConfig`] and rebuilds [`Self::look`] + controls.
     pub fn commit_shell_config(&mut self, next: ShellConfig) {
+        if !self.guard_config_write(ConfigFileKind::Shell) {
+            return;
+        }
         let normalized = next.normalized();
         self.record_host_result(self.host.save_shell_config(&normalized), None);
         self.refresh_from_host();

@@ -5,12 +5,15 @@
 //! unit tests ([`InMemorySettingsHost`]).
 
 mod audio;
+mod config_health;
 mod display;
 mod extensions;
 mod input;
 mod snapshots;
 mod theme_ops;
 mod trait_def;
+
+pub use config_health::{ConfigFileKind, ConfigFileStatus, ConfigHealth};
 
 pub(crate) use display::{
     build_monitor_set_command, build_night_light_commands, order_display_layout_commands,

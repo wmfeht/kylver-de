@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+use crate::host::config_health::ConfigFileKind;
 use crate::host::{
     HostResult, KeybindEntry, KylverSettingsHost, LiveSettingsHost, resolve_keybind_entries,
     trait_def,
@@ -52,6 +53,7 @@ pub(in crate::host) fn set_lockscreen_keybind_policy(
 }
 
 pub(in crate::host) fn reset_all_keybinds(host: &LiveSettingsHost) -> HostResult {
+    host.guard_config_write(ConfigFileKind::Keybinds)?;
     host.save_keybind_overrides(&KeybindOverrides::default())?;
     let _ = host.reload_workflows();
     Ok(())
@@ -68,7 +70,7 @@ fn update_keybinds(
     host: &LiveSettingsHost,
     change: impl FnOnce(&mut KeybindOverrides),
 ) -> HostResult {
-    let mut overrides = host.load_keybind_overrides();
+    let mut overrides = host.load_keybind_overrides_for_write()?;
     change(&mut overrides);
     host.save_keybind_overrides(&overrides)?;
     let _ = host.reload_workflows();

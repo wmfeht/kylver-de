@@ -289,3 +289,23 @@ fn bug13_and_nit29_ipc_does_not_run_inactive_targets_and_uses_commands_includes_
     .expect("set mode while globally disabled");
     assert!(!kitty_theme.exists());
 }
+
+#[test]
+fn mutate_config_refuses_malformed_sync_toml_and_preserves_values_after_repair() {
+    let fx = TestFixture::new();
+    fx.write_plugin(&KITTY);
+    let reloader = Arc::new(MockReloadRunner::new());
+    fs::create_dir_all(fx.config_path.parent().expect("cfg parent")).expect("mkdir");
+    let broken = "tone = \"contrast\"\ndebounce_ms = 250\n[broken\n";
+    fs::write(&fx.config_path, broken).expect("write broken sync.toml");
+
+    let svc = fx.build_service(MockDetectEnv::default(), reloader);
+    assert!(svc.set_enabled(false).is_err());
+    assert_eq!(fs::read_to_string(&fx.config_path).expect("read"), broken);
+
+    fs::write(&fx.config_path, "tone = \"contrast\"\ndebounce_ms = 250\n").expect("repair");
+    let updated = svc.set_enabled(false).expect("save after repair");
+    assert!(!updated.enabled);
+    assert_eq!(updated.tone, ThemeTone::Contrast);
+    assert_eq!(updated.debounce_ms, 250);
+}

@@ -676,6 +676,7 @@ export type ModalCtx = {
 	corner_radius: number,
 	reduce_motion: boolean,
 	is_light: boolean,
+	emoji_font: boolean?,
 	open_generation: number,
 	args: JsonValue,
 }
