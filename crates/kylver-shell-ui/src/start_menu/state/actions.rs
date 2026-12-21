@@ -60,7 +60,7 @@ impl StartMenuState {
 
     /// Emits [`ShellAction::ReloadTheme`] and updates the footer feedback hint.
     pub fn trigger_reload_theme(&mut self) {
-        self.status_hint = Some("Reloaded theme".to_owned());
+        self.set_status_hint("Reloaded theme");
         self.queue_action(ShellAction::ReloadTheme);
     }
 
@@ -109,7 +109,7 @@ impl StartMenuState {
                     },
                     tx,
                 );
-                self.status_hint = Some(feedback);
+                self.set_status_hint(feedback);
             }
             LauncherActionKind::RunCommand { command, terminal } => {
                 self.dispatch_and_dismiss(
@@ -145,7 +145,7 @@ impl StartMenuState {
     fn switch_theme(&mut self, preset: String) {
         // Wait for the hub's resolved look so the menu never flashes the untoned preset.
         self.active_theme_name = preset.clone();
-        self.status_hint = Some(format!("Applied theme {preset}"));
+        self.set_status_hint(format!("Applied theme {preset}"));
         self.rebuild_tree_rows();
         self.queue_action(ShellAction::ApplyThemePreset(preset));
     }

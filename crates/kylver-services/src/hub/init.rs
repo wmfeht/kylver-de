@@ -66,7 +66,6 @@ impl ServiceHub {
         let (initial, decorations) = startup.snapshot(&paths, seed);
         let inner = Arc::new(ServiceHubInner {
             state: RwLock::new(Arc::new(initial)),
-            keybinds: RwLock::new(Vec::new()),
             subscribers: Mutex::new(Vec::new()),
             clock_seconds_needed: AtomicBool::new(false),
             clock_wake: tokio::sync::Notify::new(),
@@ -217,6 +216,7 @@ impl Startup {
 
         let initial = ShellSnapshot {
             compositor: seed.compositor,
+            keybinds: Arc::new(Vec::new()),
             clock: ClockSnapshot::now(),
             theme: initial_theme,
             decoration: initial_decoration,

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+mod clipboard_copy;
 mod context_menu;
 mod navigation;
 mod panel;

@@ -58,7 +58,31 @@ fn connect_guest_wifi(rt: &mut Panel, host: &InMemorySettingsHost) {
 
 fn forget_guest_wifi(rt: &mut Panel, host: &InMemorySettingsHost) {
     let _ = rt.update_state(|state, _| {
-        state.network_forget("Studio-Guest");
+        state.arm_network_forget("wifi-Studio-Guest");
+        true
+    });
+    assert_eq!(
+        rt.inspect_state(|s| s.network_forget_confirm_uuid.clone()),
+        Some("wifi-Studio-Guest".to_owned())
+    );
+    step_expect_frame(rt, "network forget confirm armed");
+
+    let _ = rt.update_state(|state, _| {
+        state.cancel_network_forget();
+        true
+    });
+    assert!(rt.inspect_state(|s| s.network_forget_confirm_uuid.is_none()));
+    assert!(
+        host.load_network()
+            .saved_profiles
+            .iter()
+            .any(|p| p.uuid == "wifi-Studio-Guest")
+    );
+    step_expect_frame(rt, "network forget cancelled");
+
+    let _ = rt.update_state(|state, _| {
+        state.arm_network_forget("wifi-Studio-Guest");
+        state.network_forget("wifi-Studio-Guest");
         true
     });
     let net_forgotten = host.load_network();
@@ -66,10 +90,124 @@ fn forget_guest_wifi(rt: &mut Panel, host: &InMemorySettingsHost) {
         !net_forgotten
             .saved_profiles
             .iter()
-            .any(|p| p.name == "Studio-Guest")
+            .any(|p| p.uuid == "wifi-Studio-Guest")
     );
     assert!(net_forgotten.snapshot.active_ssid.is_none());
     step_expect_frame(rt, "network after forget");
+}
+
+fn duplicate_office_profiles() -> Vec<kylver_settings::host::SavedNetworkProfile> {
+    use kylver_settings::host::SavedNetworkProfile;
+    vec![
+        SavedNetworkProfile {
+            uuid: "wifi-office-1".to_owned(),
+            name: "Office".to_owned(),
+            kind: "802-11-wireless".to_owned(),
+            autoconnect: true,
+        },
+        SavedNetworkProfile {
+            uuid: "wifi-office-2".to_owned(),
+            name: "Office".to_owned(),
+            kind: "802-11-wireless".to_owned(),
+            autoconnect: false,
+        },
+    ]
+}
+
+fn remaining_profile_uuids(host: &InMemorySettingsHost) -> Vec<String> {
+    host.load_network()
+        .saved_profiles
+        .into_iter()
+        .map(|p| p.uuid)
+        .collect()
+}
+
+#[test]
+fn network_duplicate_profile_names_cancel_and_confirm_forget_by_uuid() {
+    let (host, mut rt) = open_page_at_size(SettingsPage::Network, (SETTINGS_WIDTH, 1600.0));
+    host.set_saved_network_profiles(duplicate_office_profiles());
+    let _ = rt.update_state(|state, _| {
+        state.refresh_network();
+        true
+    });
+    step_expect_frame(&mut rt, "duplicate saved profiles initial");
+
+    click_control(
+        &mut rt,
+        "network-saved-forget-1-wifi-office-2",
+        "arm forget on second duplicate profile",
+    );
+    assert!(host.recorded_network_forgets().is_empty());
+    assert_eq!(
+        rt.inspect_state(|s| s.network_forget_confirm_uuid.clone()),
+        Some("wifi-office-2".to_owned())
+    );
+    assert!(
+        rt.runtime()
+            .find("network-saved-uuid-0-wifi-office-1")
+            .is_some(),
+        "missing UUID label on first duplicate profile"
+    );
+    assert!(
+        rt.runtime()
+            .find("network-saved-uuid-1-wifi-office-2")
+            .is_some(),
+        "missing UUID label on second duplicate profile"
+    );
+    assert!(
+        rt.runtime()
+            .find("network-saved-forget-bar-1-wifi-office-2")
+            .is_some(),
+        "missing forget confirmation bar on second duplicate profile"
+    );
+    assert!(
+        rt.runtime()
+            .find("network-saved-forget-bar-0-wifi-office-1")
+            .is_none(),
+        "unexpected forget confirmation bar on first duplicate profile"
+    );
+
+    click_control(
+        &mut rt,
+        "network-saved-forget-cancel-1-wifi-office-2",
+        "cancel forget on second duplicate profile",
+    );
+    assert!(host.recorded_network_forgets().is_empty());
+    assert_eq!(
+        remaining_profile_uuids(&host),
+        vec!["wifi-office-1", "wifi-office-2"]
+    );
+
+    click_control(
+        &mut rt,
+        "network-saved-forget-1-wifi-office-2",
+        "re-arm forget on second duplicate profile",
+    );
+    click_control(
+        &mut rt,
+        "network-saved-forget-confirm-1-wifi-office-2",
+        "confirm forget on second duplicate profile",
+    );
+    assert_eq!(host.recorded_network_forgets(), vec!["wifi-office-2"]);
+    assert_eq!(remaining_profile_uuids(&host), vec!["wifi-office-1"]);
+}
+
+#[test]
+fn network_forget_confirmation_dismisses_on_escape() {
+    let (host, mut rt) = open_page(SettingsPage::Network);
+    host.set_saved_network_profiles(duplicate_office_profiles());
+    let _ = rt.update_state(|state, tx| {
+        state.refresh_network();
+        state.arm_network_forget("wifi-office-2");
+        assert!(state.handle_key(&KeyEvent::from(Key::Escape), tx));
+        true
+    });
+    assert!(rt.inspect_state(|s| s.network_forget_confirm_uuid.is_none() && !s.should_close));
+    assert!(host.recorded_network_forgets().is_empty());
+    assert_eq!(
+        remaining_profile_uuids(&host),
+        vec!["wifi-office-1", "wifi-office-2"]
+    );
 }
 
 fn toggle_work_vpn(rt: &mut Panel, host: &InMemorySettingsHost) {

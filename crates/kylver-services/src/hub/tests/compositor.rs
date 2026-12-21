@@ -387,6 +387,32 @@ fn unrelated_slice_updates_share_arc_heavy_slices_and_snapshot_arc() {
 }
 
 #[test]
+fn update_keybinds_publishes_snapshot_and_bumps_compositor_slice() {
+    use kylver_protocol::ipc::KeybindSummary;
+
+    let hub = ServiceHub::offline();
+    let comp_hits = count_wakeups(&hub, &[ServiceSlice::Compositor]);
+    let bindings = vec![KeybindSummary {
+        id: "launcher_toggle".to_owned(),
+        chord: "Mod+D".to_owned(),
+        default_chord: "Mod+Space".to_owned(),
+        label: "Toggle Launcher".to_owned(),
+        description: "Open or close the application launcher.".to_owned(),
+        category: "Shell & Apps".to_owned(),
+        overridden: true,
+        layout: None,
+    }];
+
+    hub.update_keybinds(bindings.clone());
+    assert_eq!(comp_hits.load(Ordering::Acquire), 1);
+    assert_eq!(&*hub.snapshot().keybinds, &bindings);
+    assert_eq!(hub.keybinds(), bindings);
+
+    hub.update_keybinds(bindings);
+    assert_eq!(comp_hits.load(Ordering::Acquire), 1);
+}
+
+#[test]
 fn clock_watcher_wakes_immediately_when_seconds_needed_is_enabled() {
     let dir = tempfile::tempdir().expect("tempdir");
     let hub = ServiceHub::with_paths(ServicePaths::in_dir(dir.path()));

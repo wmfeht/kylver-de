@@ -35,6 +35,10 @@ mod selection;
 mod shortcuts;
 
 use home::augment_menu_tree;
+pub(crate) use shortcuts::{
+    PIN_SHORTCUT_MODIFIER, PinShortcutRange, default_launcher_shortcut, format_pin_shortcut,
+    pin_shortcut_range, resolve_launcher_shortcut,
+};
 pub use shortcuts::{digit_to_pin_index, physical_digit_to_pin_index};
 
 /// Canonical `kylver_shell_panel_v1` panel identifier for the Start Menu launcher.
@@ -309,6 +313,23 @@ pub const fn session_power_action_for(action: PowerActionKind) -> SessionPowerAc
     }
 }
 
+pub const COPY_RETRY_BUTTON_KEY: &str = "startmenu-copy-retry";
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ClipboardCopyState {
+    #[default]
+    Idle,
+    Pending {
+        text: String,
+        feedback: String,
+    },
+    Failed {
+        text: String,
+        feedback: String,
+        error: String,
+    },
+}
+
 /// Complete reactive state owned by Kylver's Rune Start Menu runtime.
 pub struct StartMenuState {
     /// Resolved Kylver visual tokens and `rune_kit::Kit`.
@@ -353,6 +374,8 @@ pub struct StartMenuState {
     pub pinned_tiles: Vec<PinnedTile>,
     /// Selected tile index in [`Self::pinned_tiles`].
     pub pinned_selected: usize,
+    /// Effective global chord label for toggling the launcher (`launcher_toggle`).
+    pub launcher_shortcut: Option<String>,
 
     /// Rendered rows when in [`ViewMode::Browse`].
     pub browse_rows: Vec<DisplayRow>,
@@ -368,6 +391,7 @@ pub struct StartMenuState {
     pub context_menu: Option<ContextMenuState>,
     /// Transient footer feedback message (e.g. `"Pinned Foot"`, `"Applied theme tokyo-night"`).
     pub status_hint: Option<String>,
+    pub copy_state: ClipboardCopyState,
     /// Canonical route key of the active route (used by `toggle` to decide close vs switch).
     pub active_route_key: Option<String>,
 
@@ -422,12 +446,14 @@ impl StartMenuState {
             tree_selected: 0,
             pinned_tiles: Vec::new(),
             pinned_selected: 0,
+            launcher_shortcut: default_launcher_shortcut(),
             browse_rows: Vec::new(),
             browse_selected: 0,
             search_rows: Vec::new(),
             search_selected: 0,
             context_menu: None,
             status_hint: None,
+            copy_state: ClipboardCopyState::Idle,
             active_route_key: Some(
                 ResolvedRoute::BuiltInRoute(BuiltInMenuRoute::Root).canonical_route_key(),
             ),
@@ -502,7 +528,7 @@ impl StartMenuState {
         self.has_rendered_since_show.store(false, Ordering::Release);
         self.query.focused = true;
         self.context_menu = None;
-        self.status_hint = None;
+        self.clear_status_hint();
         self.last_pointer_pos = None;
         self.rebuild_all();
     }
@@ -519,9 +545,19 @@ impl StartMenuState {
         self.context_menu = None;
         self.last_pointer_pos = None;
         self.query.clear();
-        self.status_hint = None;
+        self.clear_status_hint();
         self.release_scrollbars();
         self.rebuild_all();
+    }
+
+    pub(crate) fn clear_status_hint(&mut self) {
+        self.status_hint = None;
+        self.copy_state = ClipboardCopyState::Idle;
+    }
+
+    pub(crate) fn set_status_hint(&mut self, hint: impl Into<String>) {
+        self.status_hint = Some(hint.into());
+        self.copy_state = ClipboardCopyState::Idle;
     }
 
     /// Releases scrollbar hover/drag state when hiding or switching modes.
@@ -560,6 +596,10 @@ impl StartMenuState {
         self.visible = false;
         self.reset_hidden_state();
         self.queue_action(ShellAction::HideLauncher);
+    }
+
+    pub(crate) fn pinned_shortcut_range(&self) -> Option<PinShortcutRange> {
+        pin_shortcut_range(&self.pinned_tiles)
     }
 
     /// Recomputes the Home tree rows, pinned grid tiles, browse rows, and search rows.

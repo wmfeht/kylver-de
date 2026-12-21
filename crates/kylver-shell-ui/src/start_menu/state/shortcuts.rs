@@ -2,11 +2,67 @@
 
 //! Ctrl shortcuts for pinned slots and menu commands, including physical-key fallbacks.
 
+use kylver_luau::builtin_keybind_by_id;
+use kylver_protocol::ipc::KeybindSummary;
 use kylver_services::launcher::{LauncherActionKind, MenuKind};
 use kylver_shell_core::ShellAction;
 use rune::{Key, PhysicalKeyCode, Tx};
 
-use super::StartMenuState;
+use super::{ClipboardCopyState, PinnedTile, QUERY_FIELD_KEY, StartMenuState};
+
+pub const PIN_SHORTCUT_MODIFIER: &str = "Ctrl";
+pub const LAUNCHER_TOGGLE_KEYBIND_ID: &str = "launcher_toggle";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PinShortcutRange {
+    pub(crate) label: String,
+    pub(crate) count: usize,
+}
+
+#[must_use]
+pub(crate) fn format_pin_shortcut(digit: &str) -> String {
+    format!("{PIN_SHORTCUT_MODIFIER}+{digit}")
+}
+
+#[must_use]
+pub(crate) fn pin_shortcut_range(tiles: &[PinnedTile]) -> Option<PinShortcutRange> {
+    let mut first = None;
+    let mut last = None;
+    let mut count = 0usize;
+    for digit in tiles.iter().filter_map(|tile| tile.shortcut) {
+        if first.is_none() {
+            first = Some(digit);
+        }
+        last = Some(digit);
+        count += 1;
+    }
+    let first = first?;
+    let last = last?;
+    let label = if first == last {
+        format_pin_shortcut(first)
+    } else {
+        format!("{PIN_SHORTCUT_MODIFIER}+{first}–{last}")
+    };
+    Some(PinShortcutRange { label, count })
+}
+
+#[must_use]
+pub(crate) fn default_launcher_shortcut() -> Option<String> {
+    builtin_keybind_by_id(LAUNCHER_TOGGLE_KEYBIND_ID).map(|spec| spec.default_chord.to_owned())
+}
+
+#[must_use]
+pub(crate) fn resolve_launcher_shortcut(keybinds: &[KeybindSummary]) -> Option<String> {
+    if keybinds.is_empty() {
+        return default_launcher_shortcut();
+    }
+    keybinds
+        .iter()
+        .find(|kb| kb.id == LAUNCHER_TOGGLE_KEYBIND_ID)
+        .map(|kb| kb.chord.trim())
+        .filter(|chord| !chord.is_empty())
+        .map(str::to_owned)
+}
 
 impl StartMenuState {
     pub(super) fn handle_pin_shortcut(&mut self, key: &Key, tx: &mut Tx) -> bool {
@@ -62,11 +118,62 @@ impl StartMenuState {
                     format!("Copied {}", entry.row.label),
                 ),
             };
-            self.status_hint = Some(feedback.clone());
-            self.queue_action(ShellAction::CopyToClipboard {
-                text: value,
-                feedback,
-            });
+            self.begin_clipboard_copy(value, feedback);
+        }
+        true
+    }
+
+    fn begin_clipboard_copy(&mut self, text: String, feedback: String) {
+        self.status_hint = Some(format!("Copying {text}…"));
+        self.copy_state = ClipboardCopyState::Pending {
+            text: text.clone(),
+            feedback: feedback.clone(),
+        };
+        self.queue_action(ShellAction::CopyToClipboard { text, feedback });
+    }
+
+    pub fn retry_clipboard_copy(&mut self, tx: Option<&mut Tx>) -> bool {
+        let ClipboardCopyState::Failed { text, feedback, .. } = &self.copy_state else {
+            return false;
+        };
+        let text = text.clone();
+        let feedback = feedback.clone();
+        self.begin_clipboard_copy(text, feedback);
+        if let Some(tx) = tx {
+            tx.focus(QUERY_FIELD_KEY, true);
+        }
+        true
+    }
+
+    pub fn apply_clipboard_copy_result(
+        &mut self,
+        text: &str,
+        feedback: &str,
+        outcome: Result<(), &str>,
+    ) -> bool {
+        let matches_pending = matches!(
+            &self.copy_state,
+            ClipboardCopyState::Pending { text: pending, .. } if pending == text
+        );
+        if !matches_pending {
+            return false;
+        }
+        match outcome {
+            Ok(()) => self.set_status_hint(feedback.to_owned()),
+            Err(error) => {
+                let detail = error.trim();
+                let hint = if detail.is_empty() {
+                    "Copy failed".to_owned()
+                } else {
+                    format!("Copy failed: {detail}")
+                };
+                self.status_hint = Some(hint);
+                self.copy_state = ClipboardCopyState::Failed {
+                    text: text.to_owned(),
+                    feedback: feedback.to_owned(),
+                    error: detail.to_owned(),
+                };
+            }
         }
         true
     }

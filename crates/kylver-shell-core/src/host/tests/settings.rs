@@ -139,6 +139,8 @@ fn settings_host(hub: &ServiceHub, ext_mgr: &Arc<Mutex<ExtensionManager>>) -> (T
         wayland: transport,
         dispatcher: ShellDispatcher::noop(),
         sync_reply_tx: None,
+        clipboard_reply_tx: None,
+        clipboard_copy_seq: 0,
         bar_factory: None,
         cutouts: DisplayCutouts::empty(),
         bar_anchors: Arc::new(BarAnchorRegistry::new()),
@@ -173,6 +175,7 @@ fn settings_host(hub: &ServiceHub, ext_mgr: &Arc<Mutex<ExtensionManager>>) -> (T
         settings_socket_override: None,
         settings_bin_override: None,
         launched_desktop_apps: None,
+        clipboard_override: None,
     };
 
     (host, records)
