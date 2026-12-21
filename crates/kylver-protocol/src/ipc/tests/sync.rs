@@ -157,6 +157,15 @@ fn sync_settings_and_reset_commands_round_trip() {
         },
         SyncCommand::Revert {
             target: "kylver.kitty".to_owned(),
+            mode: SyncRevertMode::Safe,
+        },
+        SyncCommand::Revert {
+            target: "kylver.kitty".to_owned(),
+            mode: SyncRevertMode::Force,
+        },
+        SyncCommand::Revert {
+            target: "kylver.kitty".to_owned(),
+            mode: SyncRevertMode::Keep,
         },
         SyncCommand::Reload,
     ] {

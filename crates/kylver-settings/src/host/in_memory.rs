@@ -83,6 +83,7 @@ struct InMemoryInner {
     editor_opens: Vec<EditorTarget>,
     sync_run_calls: Vec<(Option<String>, bool)>,
     sync_revert_calls: Vec<String>,
+    sync_revert_modes: Vec<(String, kylver_protocol::ipc::SyncRevertMode)>,
     sync_preview_calls: Vec<Option<String>>,
     monitor_commands: Vec<MonitorCommand>,
     hdr_commands: Vec<HdrCommand>,
@@ -207,6 +208,11 @@ impl InMemorySettingsHost {
     #[must_use]
     pub fn sync_revert_calls(&self) -> Vec<String> {
         self.lock().sync_revert_calls.clone()
+    }
+
+    #[must_use]
+    pub fn sync_revert_modes(&self) -> Vec<(String, kylver_protocol::ipc::SyncRevertMode)> {
+        self.lock().sync_revert_modes.clone()
     }
 
     /// Returns recorded target filters passed to `sync_preview` in tests.

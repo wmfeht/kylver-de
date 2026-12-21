@@ -30,6 +30,17 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     hex
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwnedKeyRecord {
+    pub path: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub written: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub appended_items: Vec<serde_json::Value>,
+}
+
 /// Tracks Kylver's ownership, last written content hash, and first-touch backup for a single
 /// target file.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,6 +61,8 @@ pub struct OwnedFileRecord {
     /// Path to the pre-first-touch backup copy under `sync-backups/<target_id>/`, if created.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backup_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub owned_keys: Vec<OwnedKeyRecord>,
 }
 
 /// Persisted reconciliation status and owned-file records for a single sync target.

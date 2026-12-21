@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 
+use super::KeyRevertOutcome;
+use crate::sync::OwnedKeyRecord;
 use std::collections::{BTreeMap, BTreeSet};
 
 use kylver_luau::SyncScalar;
@@ -173,5 +175,241 @@ fn flush_missing_ini_keys(
     }
     for key in entries.keys() {
         written_keys.insert(key.clone());
+    }
+}
+
+struct ParsedIniEntry {
+    value: String,
+    duplicate: bool,
+}
+
+fn parse_ini_values(raw: &str) -> BTreeMap<(String, String), ParsedIniEntry> {
+    let mut values: BTreeMap<(String, String), ParsedIniEntry> = BTreeMap::new();
+    let mut current_section: Option<&str> = None;
+    for raw_line in raw.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        let trimmed = line.trim();
+        if let Some(sec) = parse_ini_section_header(trimmed) {
+            current_section = Some(sec);
+            continue;
+        }
+        if trimmed.is_empty() || trimmed.starts_with(['#', ';']) {
+            continue;
+        }
+        let Some(sec) = current_section else {
+            continue;
+        };
+        if let Some((lhs, _sep)) = split_ini_key_prefix(line)
+            && let Some(eq_idx) = line.find('=')
+        {
+            let key = lhs.trim().to_owned();
+            let val = line[eq_idx + 1..].trim().to_owned();
+            values
+                .entry((sec.to_owned(), key))
+                .and_modify(|entry| entry.duplicate = true)
+                .or_insert(ParsedIniEntry {
+                    value: val,
+                    duplicate: false,
+                });
+        }
+    }
+    values
+}
+
+#[must_use]
+pub fn collect_ini_owned_keys(existing: Option<&str>, sections: &Sections) -> Vec<OwnedKeyRecord> {
+    let existing_vals = existing.map(parse_ini_values).unwrap_or_default();
+    let mut out = Vec::new();
+    for (sec_name, entries) in sections {
+        for (key, scalar) in entries {
+            let original = existing_vals
+                .get(&(sec_name.clone(), key.clone()))
+                .map(|entry| serde_json::Value::String(entry.value.clone()));
+            out.push(OwnedKeyRecord {
+                path: vec![sec_name.clone(), key.clone()],
+                original,
+                written: Some(serde_json::Value::String(scalar.to_plain_string())),
+                appended_items: Vec::new(),
+            });
+        }
+    }
+    out
+}
+
+enum IniRevertAction<'a> {
+    Restore(&'a str),
+    Delete,
+}
+
+#[must_use]
+pub fn revert_ini_keys(current: &str, keys: &[OwnedKeyRecord]) -> KeyRevertOutcome {
+    let Ok(actions) = plan_ini_reverts(current, keys) else {
+        return KeyRevertOutcome::Conflict;
+    };
+    if actions.is_empty() {
+        return KeyRevertOutcome::Unchanged;
+    }
+    let mut reverter = IniReverter::default();
+    let lines = reverter.apply(current, &actions);
+    if lines.iter().all(|l| l.trim().is_empty()) {
+        return KeyRevertOutcome::Empty;
+    }
+    let mut out = lines.join("\n");
+    out.push('\n');
+    KeyRevertOutcome::Patched(out)
+}
+
+fn plan_ini_reverts<'a>(
+    current: &str,
+    keys: &'a [OwnedKeyRecord],
+) -> Result<BTreeMap<(&'a str, &'a str), IniRevertAction<'a>>, ()> {
+    let current_vals = parse_ini_values(current);
+    let mut actions = BTreeMap::new();
+    for rec in keys {
+        if let Some((target, action)) = plan_single_ini_revert(&current_vals, rec)? {
+            actions.insert(target, action);
+        }
+    }
+    Ok(actions)
+}
+
+type IniRevertEntry<'a> = ((&'a str, &'a str), IniRevertAction<'a>);
+
+fn plan_single_ini_revert<'a>(
+    current_vals: &BTreeMap<(String, String), ParsedIniEntry>,
+    rec: &'a OwnedKeyRecord,
+) -> Result<Option<IniRevertEntry<'a>>, ()> {
+    let [sec, key] = rec.path.as_slice() else {
+        return Err(());
+    };
+    let orig = optional_json_str(&rec.original)?;
+    let written = optional_json_str(&rec.written)?;
+    let cur = match current_vals.get(&(sec.clone(), key.clone())) {
+        Some(entry) if entry.duplicate => return Err(()),
+        Some(entry) => Some(entry.value.as_str()),
+        None => None,
+    };
+    if cur == orig {
+        return Ok(None);
+    }
+    if cur != written {
+        return Err(());
+    }
+    let action = orig.map_or(IniRevertAction::Delete, IniRevertAction::Restore);
+    Ok(Some(((sec.as_str(), key.as_str()), action)))
+}
+
+fn optional_json_str(val: &Option<serde_json::Value>) -> Result<Option<&str>, ()> {
+    match val {
+        None => Ok(None),
+        Some(serde_json::Value::String(s)) => Ok(Some(s.as_str())),
+        Some(_) => Err(()),
+    }
+}
+
+#[derive(Default)]
+struct IniReverter<'a> {
+    lines: Vec<String>,
+    section_name: Option<&'a str>,
+    section_header_idx: Option<usize>,
+    section_deleted_key: bool,
+    section_has_content: bool,
+}
+
+impl<'a> IniReverter<'a> {
+    fn apply(
+        &mut self,
+        current: &'a str,
+        actions: &BTreeMap<(&str, &str), IniRevertAction<'_>>,
+    ) -> Vec<String> {
+        for raw_line in current.lines() {
+            self.process_line(raw_line.trim_end_matches('\r'), actions);
+        }
+        self.finish_section();
+        while self.lines.last().is_some_and(|l| l.is_empty()) {
+            self.lines.pop();
+        }
+        std::mem::take(&mut self.lines)
+    }
+
+    fn process_line(
+        &mut self,
+        line: &'a str,
+        actions: &BTreeMap<(&str, &str), IniRevertAction<'_>>,
+    ) {
+        let trimmed = line.trim();
+        if let Some(next_sec) = parse_ini_section_header(trimmed) {
+            self.finish_section();
+            self.section_header_idx = Some(self.lines.len());
+            self.section_name = Some(next_sec);
+            self.section_deleted_key = false;
+            self.section_has_content = false;
+            self.lines.push(line.to_owned());
+            return;
+        }
+        if self.apply_key_line(line, actions) {
+            return;
+        }
+        self.section_has_content |= !trimmed.is_empty();
+        self.lines.push(line.to_owned());
+    }
+
+    fn apply_key_line(
+        &mut self,
+        line: &str,
+        actions: &BTreeMap<(&str, &str), IniRevertAction<'_>>,
+    ) -> bool {
+        let Some(sec) = self.section_name else {
+            return false;
+        };
+        let Some(result) = handle_ini_revert_line(line, sec, actions, &mut self.lines) else {
+            return false;
+        };
+        match result {
+            IniLineResult::Restored => self.section_has_content = true,
+            IniLineResult::Deleted => self.section_deleted_key = true,
+        }
+        true
+    }
+
+    fn finish_section(&mut self) {
+        let should_prune = self.section_deleted_key && !self.section_has_content;
+        prune_empty_ini_section(&mut self.lines, self.section_header_idx, should_prune);
+    }
+}
+
+enum IniLineResult {
+    Restored,
+    Deleted,
+}
+
+fn handle_ini_revert_line(
+    line: &str,
+    section: &str,
+    actions: &BTreeMap<(&str, &str), IniRevertAction<'_>>,
+    lines: &mut Vec<String>,
+) -> Option<IniLineResult> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with(['#', ';']) {
+        return None;
+    }
+    let (lhs, sep) = split_ini_key_prefix(line)?;
+    let action = actions.get(&(section, lhs.trim()))?;
+    match action {
+        IniRevertAction::Restore(val) => {
+            lines.push(format!("{lhs}{sep}{val}"));
+            Some(IniLineResult::Restored)
+        }
+        IniRevertAction::Delete => Some(IniLineResult::Deleted),
+    }
+}
+
+fn prune_empty_ini_section(lines: &mut Vec<String>, header_idx: Option<usize>, should_prune: bool) {
+    let (true, Some(idx)) = (should_prune, header_idx) else {
+        return;
+    };
+    lines.truncate(idx);
+    if lines.last().is_some_and(|l| l.is_empty()) {
+        lines.pop();
     }
 }

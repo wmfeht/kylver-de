@@ -3,8 +3,9 @@
 use crate::host::{ConfigFileKind, HostResult, InMemorySettingsHost};
 use kylver_luau::{ManifestSource, SyncCategory};
 use kylver_protocol::ipc::{
-    SyncFileDiff, SyncPreviewReport, SyncRunReport, SyncStatusSnapshot, SyncTargetMode,
-    SyncTargetPreview, SyncTargetRunOutcome, SyncTargetState, SyncTargetSummary, SyncToneOverride,
+    SyncFileDiff, SyncPreviewReport, SyncRevertMode, SyncRunReport, SyncStatusSnapshot,
+    SyncTargetMode, SyncTargetPreview, SyncTargetRunOutcome, SyncTargetState, SyncTargetSummary,
+    SyncToneOverride,
 };
 use kylver_services::SyncPluginDescriptor;
 use kylver_tokens::{SemanticTokens, ThemeTone};
@@ -194,11 +195,25 @@ pub(in crate::host) fn sync_preview(
 pub(in crate::host) fn sync_revert(
     host: &InMemorySettingsHost,
     id: &str,
+    mode: SyncRevertMode,
 ) -> HostResult<SyncTargetRunOutcome> {
     let mut g = host.lock();
     g.sync_revert_calls.push(id.to_owned());
+    g.sync_revert_modes.push((id.to_owned(), mode));
     let target = g.sync_target(id)?;
-    let reverted_files = target.owned_file_count;
+    if mode == SyncRevertMode::Safe && !target.conflict_paths.is_empty() {
+        return Ok(SyncTargetRunOutcome {
+            target_id: id.to_owned(),
+            status: SyncTargetState::Conflict,
+            conflicts: target.conflict_paths.clone(),
+            ..SyncTargetRunOutcome::default()
+        });
+    }
+    let reverted_files = if mode == SyncRevertMode::Keep {
+        0
+    } else {
+        target.owned_file_count
+    };
     target.owned_file_count = 0;
     target.conflict_paths.clear();
     target.last_error = None;

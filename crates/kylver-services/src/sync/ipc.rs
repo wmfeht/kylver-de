@@ -56,8 +56,8 @@ impl SyncService {
                 let report = self.run_if_active(target, inputs)?;
                 Ok(serde_json::to_value(report)?)
             }
-            SyncCommand::Revert { target } => {
-                let outcome = self.revert(target)?;
+            SyncCommand::Revert { target, mode } => {
+                let outcome = self.revert_with_mode(target, *mode)?;
                 Ok(serde_json::to_value(outcome)?)
             }
             SyncCommand::Reload => {

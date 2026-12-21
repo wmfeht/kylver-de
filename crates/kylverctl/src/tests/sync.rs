@@ -133,6 +133,7 @@ pub(super) fn requests() -> Vec<Exchange> {
         (
             sync(SyncCommand::Revert {
                 target: "kylver.kitty".to_owned(),
+                mode: kylver_protocol::ipc::SyncRevertMode::Safe,
             }),
             revert,
         ),

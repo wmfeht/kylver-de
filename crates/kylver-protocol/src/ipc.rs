@@ -1071,6 +1071,36 @@ impl fmt::Display for SyncToneOverride {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SyncRevertMode {
+    #[default]
+    Safe,
+    Force,
+    Keep,
+}
+
+impl SyncRevertMode {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Safe => "safe",
+            Self::Force => "force",
+            Self::Keep => "keep",
+        }
+    }
+
+    const fn is_default(&self) -> bool {
+        matches!(self, Self::Safe)
+    }
+}
+
+impl fmt::Display for SyncRevertMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// External theme and settings sync subcommands dispatched via IPC (`kylverctl sync`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "kebab-case")]
@@ -1136,6 +1166,8 @@ pub enum SyncCommand {
     Revert {
         /// Target plugin ID to revert.
         target: String,
+        #[serde(default, skip_serializing_if = "SyncRevertMode::is_default")]
+        mode: SyncRevertMode,
     },
     /// Re-discover sync manifests, reducers, and templates from disk.
     Reload,

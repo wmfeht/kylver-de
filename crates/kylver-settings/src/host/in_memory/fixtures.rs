@@ -19,21 +19,37 @@ mod sync;
 
 use super::InMemoryInner;
 
-pub(super) fn initial_state() -> InMemoryInner {
-    let catalog = desktop::catalog();
+fn default_shell_config() -> ShellConfig {
     let mut shell_config = ShellConfig::default();
     shell_config.bar.layout = Some(default_bar_layout());
     shell_config.notifications.muted_apps = vec!["Discord".to_owned(), "Slack".to_owned()];
+    shell_config
+}
 
+fn default_theme_snapshot() -> ThemeSnapshot {
+    ThemeSnapshot {
+        tokens: SemanticTokens::default(),
+        revision: 1,
+        active_preset: kylver_services::DEFAULT_PRESET_NAME.to_owned(),
+        wallpaper_config: ThemeWallpaperSelection::default(),
+    }
+}
+
+fn default_notifications_status() -> NotificationsRuntimeStatus {
+    NotificationsRuntimeStatus {
+        dbus_owned: true,
+        owner_name: None,
+        dnd: false,
+        active_count: 0,
+        history_count: 3,
+    }
+}
+
+pub(super) fn initial_state() -> InMemoryInner {
     InMemoryInner {
-        theme_snapshot: ThemeSnapshot {
-            tokens: SemanticTokens::default(),
-            revision: 1,
-            active_preset: kylver_services::DEFAULT_PRESET_NAME.to_owned(),
-            wallpaper_config: ThemeWallpaperSelection::default(),
-        },
-        catalog,
-        shell_config,
+        theme_snapshot: default_theme_snapshot(),
+        catalog: desktop::catalog(),
+        shell_config: default_shell_config(),
         pinned_items: desktop::pinned_items(),
         keybinds: KeybindOverrides::default(),
         extensions: desktop::extensions(),
@@ -41,13 +57,7 @@ pub(super) fn initial_state() -> InMemoryInner {
         active_layout: "kylver.master".to_owned(),
         bar_hidden: false,
         stay_awake: false,
-        notifications_status: NotificationsRuntimeStatus {
-            dbus_owned: true,
-            owner_name: None,
-            dnd: false,
-            active_count: 0,
-            history_count: 3,
-        },
+        notifications_status: default_notifications_status(),
         input_config: hardware::input_config(),
         displays: hardware::displays(),
         hdr: HdrSettingsSnapshot {
@@ -80,6 +90,7 @@ pub(super) fn initial_state() -> InMemoryInner {
         editor_opens: Vec::new(),
         sync_run_calls: Vec::new(),
         sync_revert_calls: Vec::new(),
+        sync_revert_modes: Vec::new(),
         sync_preview_calls: Vec::new(),
         monitor_commands: Vec::new(),
         hdr_commands: Vec::new(),

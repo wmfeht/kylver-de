@@ -486,3 +486,71 @@ fn sync_drawer_keeps_actions_and_fields_under_their_target() {
     click_control(&mut rt, kitty, "close filtered sync target");
     assert!(rt.runtime().find(font).is_none());
 }
+
+#[test]
+fn app_sync_revert_conflict_prompt_supports_cancel_escape_keep_and_force() {
+    use kylver_protocol::ipc::SyncRevertMode;
+
+    let (host, mut rt) = open_page(SettingsPage::AppSync);
+    let _ = rt.update_state(|state, _| {
+        state.select_sync_target("kylver.ghostty");
+        state.revert_sync_target("kylver.ghostty");
+        true
+    });
+    assert!(rt.inspect_state(|s| {
+        s.sync_revert_conflict
+            .as_ref()
+            .is_some_and(|c| c.target_id == "kylver.ghostty")
+    }));
+    step_expect_frame(&mut rt, "app-sync revert conflict prompt");
+    assert!(
+        rt.runtime()
+            .find("app-sync-revert-conflict-kylver.ghostty")
+            .is_some()
+    );
+    assert!(
+        rt.runtime()
+            .find("app-sync-revert-force-kylver.ghostty")
+            .is_some()
+    );
+    assert!(
+        rt.runtime()
+            .find("app-sync-revert-keep-kylver.ghostty")
+            .is_some()
+    );
+    assert!(
+        rt.runtime()
+            .find("app-sync-revert-cancel-kylver.ghostty")
+            .is_some()
+    );
+
+    let _ = rt.update_state(|state, tx| {
+        assert!(state.handle_key(&KeyEvent::from(Key::Escape), tx));
+        true
+    });
+    assert!(rt.inspect_state(|s| s.sync_revert_conflict.is_none() && !s.should_close));
+
+    let _ = rt.update_state(|state, _| {
+        state.revert_sync_target("kylver.ghostty");
+        state.keep_and_untrack_sync_target("kylver.ghostty");
+        true
+    });
+    assert!(rt.inspect_state(|s| s.sync_revert_conflict.is_none()));
+    assert_eq!(
+        host.sync_revert_modes(),
+        vec![
+            ("kylver.ghostty".to_owned(), SyncRevertMode::Safe),
+            ("kylver.ghostty".to_owned(), SyncRevertMode::Safe),
+            ("kylver.ghostty".to_owned(), SyncRevertMode::Keep),
+        ]
+    );
+
+    let _ = rt.update_state(|state, _| {
+        state.force_revert_sync_target("kylver.kitty");
+        true
+    });
+    assert_eq!(
+        host.sync_revert_modes().last(),
+        Some(&("kylver.kitty".to_owned(), SyncRevertMode::Force))
+    );
+}

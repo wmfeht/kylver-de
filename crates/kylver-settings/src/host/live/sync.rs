@@ -3,7 +3,7 @@
 use crate::host::config_health::ConfigFileKind;
 use crate::host::{HostResult, KylverSettingsHost, LiveSettingsHost};
 use kylver_protocol::ipc::{
-    ControlRequest, ControlResponse, SyncCommand, SyncPreviewReport, SyncRunReport,
+    ControlRequest, ControlResponse, SyncCommand, SyncPreviewReport, SyncRevertMode, SyncRunReport,
     SyncStatusSnapshot, SyncTargetMode, SyncTargetRunOutcome, SyncTargetState, SyncToneOverride,
 };
 use kylver_services::{SyncPluginDescriptor, SyncRuntimeInputs};
@@ -129,10 +129,12 @@ pub(in crate::host) fn sync_preview(
 pub(in crate::host) fn sync_revert(
     host: &LiveSettingsHost,
     id: &str,
+    mode: SyncRevertMode,
 ) -> HostResult<SyncTargetRunOutcome> {
     sync_response(
         host.try_sync_ipc(SyncCommand::Revert {
             target: id.to_owned(),
+            mode,
         }),
         "revert",
         || SyncTargetRunOutcome {
@@ -143,7 +145,7 @@ pub(in crate::host) fn sync_revert(
         || {
             let _ = host.sync_service.reload_config();
             host.sync_service
-                .revert(id)
+                .revert_with_mode(id, mode)
                 .map_err(|err| format!("Revert failed for `{id}`: {err}"))
         },
     )

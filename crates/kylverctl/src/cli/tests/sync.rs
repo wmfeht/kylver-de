@@ -125,6 +125,21 @@ fn reset_and_revert() {
         &["sync", "revert", "kylver.kitty"],
         SyncCommand::Revert {
             target: "kylver.kitty".to_owned(),
+            mode: kylver_protocol::ipc::SyncRevertMode::Safe,
+        },
+    );
+    assert_sync(
+        &["sync", "revert", "--force", "kylver.kitty"],
+        SyncCommand::Revert {
+            target: "kylver.kitty".to_owned(),
+            mode: kylver_protocol::ipc::SyncRevertMode::Force,
+        },
+    );
+    assert_sync(
+        &["sync", "revert", "--keep", "kylver.kitty"],
+        SyncCommand::Revert {
+            target: "kylver.kitty".to_owned(),
+            mode: kylver_protocol::ipc::SyncRevertMode::Keep,
         },
     );
 }

@@ -65,6 +65,10 @@ impl SettingsState {
             self.close_sync_preview();
             return;
         }
+        if self.sync_revert_conflict.is_some() {
+            self.cancel_revert_conflict();
+            return;
+        }
         if self.confirm_reset_all {
             self.confirm_reset_all = false;
             return;

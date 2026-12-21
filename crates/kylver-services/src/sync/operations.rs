@@ -8,7 +8,8 @@ use std::fs;
 use std::path::PathBuf;
 
 use super::{
-    OwnedFileRecord, apply_ini_merge, apply_json_merge, apply_managed_block, apply_toml_merge,
+    OwnedFileRecord, OwnedKeyRecord, apply_ini_merge, apply_json_merge, apply_managed_block,
+    apply_toml_merge, collect_ini_owned_keys, collect_json_owned_keys, collect_toml_owned_keys,
     expand_sync_path, resolve_safe_symlink_destination, sha256_hex, verify_safe_write_target,
 };
 
@@ -42,6 +43,7 @@ pub(super) struct Edit<'a> {
     pub next: String,
     pub kind: &'static str,
     pub block: Option<(&'a str, &'a str)>,
+    pub owned_keys: Option<Vec<OwnedKeyRecord>>,
 }
 
 pub(super) struct Link {
@@ -85,40 +87,42 @@ impl OperationPaths<'_> {
             } => self.edit(path, *create_if_missing, |old| {
                 let text =
                     apply_managed_block(old.unwrap_or(""), marker, comment, content, *placement)?;
-                Ok(("managed_block", text, Some((marker, comment))))
+                Ok(("managed_block", text, Some((marker, comment)), None))
             }),
-            SyncOp::MergeJson {
-                path,
-                patch,
-                create_if_missing,
-            } => self.edit(path, *create_if_missing, |old| {
-                Ok(("merge_json", apply_json_merge(old, patch)?, None))
-            }),
-            SyncOp::MergeToml {
-                path,
-                patch,
-                create_if_missing,
-                append_arrays,
-            } => self.edit(path, *create_if_missing, |old| {
-                Ok((
-                    "merge_toml",
-                    apply_toml_merge(old, patch, append_arrays)?,
-                    None,
-                ))
-            }),
-            SyncOp::MergeIni {
-                path,
-                sections,
-                create_if_missing,
-            } => self.edit(path, *create_if_missing, |old| {
-                Ok(("merge_ini", apply_ini_merge(old, sections), None))
-            }),
+            op
+            @ (SyncOp::MergeJson { .. } | SyncOp::MergeToml { .. } | SyncOp::MergeIni { .. }) => {
+                self.prepare_merge(op)
+            }
             SyncOp::Symlink { path, target } => self.symlink(path, target),
             SyncOp::Remove { path } => self.removal(path),
             SyncOp::GSettings { schema, key, value } => {
                 Ok(Prepared::GSettings { schema, key, value })
             }
         }
+    }
+
+    fn prepare_merge<'a>(&self, op: &'a SyncOp) -> Result<Prepared<'a>, ServiceError> {
+        let (path, create_if_missing) = match op {
+            SyncOp::MergeJson {
+                path,
+                create_if_missing,
+                ..
+            }
+            | SyncOp::MergeToml {
+                path,
+                create_if_missing,
+                ..
+            }
+            | SyncOp::MergeIni {
+                path,
+                create_if_missing,
+                ..
+            } => (path, *create_if_missing),
+            _ => return Ok(Prepared::Skip),
+        };
+        self.edit(path, create_if_missing, |old| {
+            apply_structured_merge(op, old)
+        })
     }
 
     fn regular(&self, logical: &str) -> Result<PathBuf, ServiceError> {
@@ -138,13 +142,14 @@ impl OperationPaths<'_> {
         if existing.is_none() && !create {
             return Ok(Prepared::Skip);
         }
-        let (kind, next, block) = patch(existing.as_deref())?;
+        let (kind, next, block, owned_keys) = patch(existing.as_deref())?;
         Ok(Prepared::Edit(Edit {
             path,
             existing,
             next,
             kind,
             block,
+            owned_keys,
         }))
     }
 
@@ -189,7 +194,54 @@ impl OperationPaths<'_> {
     }
 }
 
-type PatchedText<'a> = (&'static str, String, Option<(&'a str, &'a str)>);
+fn apply_structured_merge<'a>(
+    op: &'a SyncOp,
+    old: Option<&str>,
+) -> Result<PatchedText<'a>, ServiceError> {
+    match op {
+        SyncOp::MergeJson { patch, .. } => {
+            let owned_keys = collect_json_owned_keys(old, patch)?;
+            Ok((
+                "merge_json",
+                apply_json_merge(old, patch)?,
+                None,
+                Some(owned_keys),
+            ))
+        }
+        SyncOp::MergeToml {
+            patch,
+            append_arrays,
+            ..
+        } => {
+            let owned_keys = collect_toml_owned_keys(old, patch, append_arrays)?;
+            Ok((
+                "merge_toml",
+                apply_toml_merge(old, patch, append_arrays)?,
+                None,
+                owned_keys,
+            ))
+        }
+        SyncOp::MergeIni { sections, .. } => {
+            let owned_keys = collect_ini_owned_keys(old, sections);
+            Ok((
+                "merge_ini",
+                apply_ini_merge(old, sections),
+                None,
+                Some(owned_keys),
+            ))
+        }
+        _ => Err(ServiceError::InvalidArgs(
+            "expected structured merge operation".to_owned(),
+        )),
+    }
+}
+
+type PatchedText<'a> = (
+    &'static str,
+    String,
+    Option<(&'a str, &'a str)>,
+    Option<Vec<OwnedKeyRecord>>,
+);
 
 pub(super) fn is_write_conflict(
     real_str: &str,
