@@ -54,7 +54,7 @@ impl SettingsState {
     }
 
     fn dismiss_topmost(&mut self, tx: &mut Tx) {
-        if self.bar_widget_drag.cancel() || self.dismiss_font_popover(tx) {
+        if self.bar_widget_drag.cancel() || self.dismiss_popover(tx) {
             return;
         }
         if self.display_revert_pending.is_some() {
@@ -111,15 +111,17 @@ impl SettingsState {
         self.close(tx);
     }
 
-    fn dismiss_font_popover(&mut self, tx: &mut Tx) -> bool {
+    fn dismiss_popover(&mut self, tx: &mut Tx) -> bool {
         self.font_picker_sans.close_open_popover(true, tx)
             || self.font_picker_mono.close_open_popover(true, tx)
+            || self.startup_app_picker.close_open_popover(true, tx)
     }
 
     /// Begins or toggles interactive key chord capture for action `id`.
     pub fn start_recording_keybind(&mut self, id: &str) {
         self.open_choice = None;
         self.close_font_pickers();
+        self.startup_app_picker.close();
         self.save_error = None;
         self.recording_generation = self.recording_generation.wrapping_add(1);
         self.pending_recording_cancel = None;

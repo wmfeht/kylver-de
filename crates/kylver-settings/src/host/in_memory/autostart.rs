@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: MIT
 
 use crate::host::{HostResult, InMemorySettingsHost};
-use kylver_services::{AutostartEntry, AutostartSource, NewAutostartSpec};
+use kylver_services::{AutostartEntry, AutostartSource, DesktopApp, NewAutostartSpec};
 use std::path::PathBuf;
 
 pub(in crate::host) fn list_autostart(host: &InMemorySettingsHost) -> Vec<AutostartEntry> {
     host.lock().autostart.clone()
+}
+
+pub(in crate::host) fn list_installed_apps(host: &InMemorySettingsHost) -> Vec<DesktopApp> {
+    host.lock().installed_apps.clone()
 }
 
 pub(in crate::host) fn set_autostart_enabled(
