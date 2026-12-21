@@ -94,7 +94,7 @@ impl StartMenuState {
         self.menu_folder = "root".to_owned();
         self.menu_stack.clear();
         self.query.clear();
-        self.status_hint = None;
+        self.clear_status_hint();
         self.context_menu = None;
         self.last_pointer_pos = None;
         self.release_scrollbars();

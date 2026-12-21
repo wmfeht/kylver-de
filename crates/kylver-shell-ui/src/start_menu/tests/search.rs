@@ -27,7 +27,7 @@ fn calculator_provider_ranks_top_copies_on_ctrl_c_keeping_open_and_enter_dismiss
     assert!(!menu.state().search_rows.is_empty());
     assert_calculator_result(&menu.state().search_rows[0]);
 
-    // Ctrl+C copies calculator result, sets footer status_hint, and keeps Start Menu open.
+    // Ctrl+C initiates clipboard copy without prematurely confirming "Copied", keeping Start Menu open.
     let ctrl = Mods {
         ctrl: true,
         ..Mods::default()
@@ -44,6 +44,21 @@ fn calculator_provider_ranks_top_copies_on_ctrl_c_keeping_open_and_enter_dismiss
         menu.state().visible,
         "Ctrl+C must keep Start Menu open so user can chain calculations"
     );
+    assert_eq!(menu.state().status_hint.as_deref(), Some("Copying 1048…"));
+    assert_eq!(
+        menu.state().copy_state,
+        ClipboardCopyState::Pending {
+            text: "1048".to_owned(),
+            feedback: "Copied 1048".to_owned(),
+        }
+    );
+
+    // Only after clipboard completion does the footer confirm "Copied 1048".
+    let reply = menu.command(
+        "clipboard-result",
+        r#"{"text":"1048","feedback":"Copied 1048","ok":true,"error":null}"#,
+    );
+    assert_eq!(reply["applied"], true);
     assert_eq!(menu.state().status_hint.as_deref(), Some("Copied 1048"));
 
     // Enter copies calculator result and dismisses cleanly.
@@ -336,7 +351,7 @@ fn calculator_ctrl_c_ignores_non_calculator_selection_and_respects_query_text_se
     );
     assert!(menu.state().status_hint.is_none());
 
-    // 3. Collapse the query selection -> Ctrl+C copies the highlighted calculator row.
+    // 3. Collapse the query selection -> Ctrl+C queues copy and shows pending hint until confirmed.
     menu.update(|s| {
         let end = s.query.text.len();
         s.query.anchor = end;
@@ -351,6 +366,12 @@ fn calculator_ctrl_c_ignores_non_calculator_selection_and_respects_query_text_se
         }]
     );
     assert!(menu.state().visible);
+    assert_eq!(menu.state().status_hint.as_deref(), Some("Copying 4…"));
+    let reply = menu.command(
+        "clipboard-result",
+        r#"{"text":"4","feedback":"Copied 4","ok":true,"error":null}"#,
+    );
+    assert_eq!(reply["applied"], true);
     assert_eq!(menu.state().status_hint.as_deref(), Some("Copied 4"));
 }
 

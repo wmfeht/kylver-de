@@ -512,6 +512,8 @@ fn new_test_host_with_hub(
         wayland: transport,
         dispatcher: ShellDispatcher::noop(),
         sync_reply_tx: None,
+        clipboard_reply_tx: None,
+        clipboard_copy_seq: 0,
         bar_factory: Some(Box::new(|out, _disp| {
             let spec = SurfaceSpec::bar(format!("bar:{}", out.connector_name), BarEdge::Top, 30.0);
             Ok(build_mock_panel(spec, &out.connector_name))
@@ -549,6 +551,7 @@ fn new_test_host_with_hub(
         settings_socket_override: None,
         settings_bin_override: None,
         launched_desktop_apps: None,
+        clipboard_override: None,
     };
     (runtime, records)
 }
