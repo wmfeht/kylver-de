@@ -17,6 +17,7 @@ pub mod night_light;
 pub mod output;
 pub mod overview;
 mod reducer;
+pub mod rules;
 pub mod session_lock;
 pub mod spring;
 mod state;

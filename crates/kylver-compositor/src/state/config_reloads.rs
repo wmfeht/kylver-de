@@ -247,6 +247,7 @@ impl KylverState {
         self.poll_theme_watcher();
         self.poll_input_watcher();
         self.poll_hdr_watcher();
+        self.poll_rules_watcher();
 
         if self
             .shell_config_watcher

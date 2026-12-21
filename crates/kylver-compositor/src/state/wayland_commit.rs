@@ -657,6 +657,9 @@ impl KylverState {
         let committed_size = self.resolve_window_committed_size(surface, snap);
         let first_buffer = self.pending_toplevel_placement.contains_key(&win_id)
             && self.has_mapping_buffer(surface, snap);
+        if self.pending_toplevel_placement.contains_key(&win_id) {
+            let _ = self.apply_auto_float_placement(win_id, false);
+        }
         self.apply_committed_window_size(win_id, committed_size, first_buffer);
 
         let has_pending_resize =

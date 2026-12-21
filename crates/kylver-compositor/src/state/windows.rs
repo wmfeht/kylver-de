@@ -240,14 +240,22 @@ impl KylverState {
         toplevel_handle: &ToplevelSurface,
         is_modal: bool,
     ) {
+        let has_dialog = self.has_xdg_dialog_role(id);
+        let has_cross_parent = self.has_cross_client_parent(id);
+        let is_fixed = self.window_has_fixed_size_hints(id);
         if !is_modal {
             if !self.modal_windows.is_empty() {
                 self.sync_core_modal_parents();
             }
-            if toplevel_handle.parent().is_some()
-                && !self.maybe_rescue_overview_close_modal_for_child(id)
-            {
-                let _ = self.relocate_unmapped_child_to_parent_workspace(id);
+            if toplevel_handle.parent().is_some() {
+                if !self.maybe_rescue_overview_close_modal_for_child(id)
+                    && !self.relocate_unmapped_child_to_parent_workspace(id)
+                    && (has_cross_parent || has_dialog || is_fixed)
+                {
+                    let _ = self.apply_auto_float_placement(id, true);
+                }
+            } else if has_dialog || is_fixed {
+                let _ = self.apply_auto_float_placement(id, true);
             }
             return;
         }
@@ -279,12 +287,22 @@ impl KylverState {
     }
 
     fn remap_will_float(&self, surface: &ToplevelSurface) -> bool {
-        let workspace = surface
+        let wl_surface = surface.wl_surface();
+        let parent_win = surface
             .parent()
             .and_then(|parent| self.surface_to_window.get(&parent.id()))
-            .and_then(|&id| self.core.window(id))
-            .map_or_else(|| self.core.active_workspace(), |parent| parent.workspace);
-        self.core.is_workspace_floating_layout(workspace) || is_surface_modal(surface.wl_surface())
+            .and_then(|&id| self.core.window(id));
+        let workspace = parent_win.map_or_else(|| self.core.active_workspace(), |p| p.workspace);
+        let cross_client_parent = surface.parent().is_some_and(|parent| {
+            matches!(
+                (wl_surface.client(), parent.client()),
+                (Some(c), Some(p)) if c.id() != p.id()
+            )
+        });
+        self.core.is_workspace_floating_layout(workspace)
+            || is_surface_modal(wl_surface)
+            || cross_client_parent
+            || self.xdg_dialog_surfaces.contains(&wl_surface.id())
     }
 
     pub(super) fn configure_remapping_toplevel(

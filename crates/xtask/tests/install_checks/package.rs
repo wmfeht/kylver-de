@@ -34,6 +34,12 @@ pub(crate) fn assets(pkgdir: &Path) {
         pkgdir.join("usr/share/kylver/emojis/emojis.json").is_file(),
         "missing staged emoji dataset /usr/share/kylver/emojis/emojis.json"
     );
+    assert!(
+        pkgdir
+            .join("usr/share/kylver/rules/portal-gtk.toml")
+            .is_file(),
+        "missing staged bundled rule /usr/share/kylver/rules/portal-gtk.toml"
+    );
     let staged_input_toml = pkgdir.join("usr/share/kylver/input.toml");
     assert!(
         staged_input_toml.is_file(),

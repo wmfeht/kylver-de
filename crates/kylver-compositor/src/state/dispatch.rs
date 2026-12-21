@@ -612,6 +612,9 @@ impl KylverState {
             .is_some_and(|w| w.app_id != app_id || w.title != title);
         if changed {
             self.dispatch(Action::WindowMetadataChanged { id, app_id, title });
+            if self.pending_toplevel_placement.contains_key(&id) {
+                let _ = self.apply_auto_float_placement(id, false);
+            }
             true
         } else {
             false
@@ -691,6 +694,9 @@ impl KylverState {
         let changed = self.core.window(id).is_some_and(|w| w.size_hints != hints);
         if changed {
             self.dispatch(Action::SetWindowSizeHints { id, hints });
+            if self.pending_toplevel_placement.contains_key(&id) {
+                let _ = self.apply_auto_float_placement(id, false);
+            }
             true
         } else {
             false

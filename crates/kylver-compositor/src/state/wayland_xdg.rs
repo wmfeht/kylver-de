@@ -32,6 +32,7 @@ use smithay::{
             PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
             decoration::XdgDecorationHandler, dialog::XdgDialogHandler,
         },
+        xdg_foreign::{XdgForeignHandler, XdgForeignState},
         xdg_system_bell::XdgSystemBellHandler,
     },
 };
@@ -254,6 +255,7 @@ impl XdgShellHandler for KylverState {
 
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
         let wl_id = surface.wl_surface().id();
+        self.xdg_dialog_surfaces.remove(&wl_id);
         self.unmapped_wayland_toplevels.remove(&wl_id);
         let _ = self.unmanage_wayland_toplevel(&wl_id, "xdg_toplevel destroyed");
         if !self.rune_surfaces.prune_dead_surfaces().is_empty() {
@@ -430,6 +432,12 @@ impl XdgDialogHandler for KylverState {
                 self.restore_focus_after_modal(parent_id, was_focused);
             }
         }
+    }
+}
+
+impl XdgForeignHandler for KylverState {
+    fn xdg_foreign_state(&mut self) -> &mut XdgForeignState {
+        &mut self.xdg_foreign_state
     }
 }
 

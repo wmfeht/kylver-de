@@ -237,7 +237,7 @@ impl KylverState {
         }
     }
 
-    fn modal_anchor_rect(&self, same_ws_parent: Option<WindowId>, usable: Rect) -> Rect {
+    pub(super) fn modal_anchor_rect(&self, same_ws_parent: Option<WindowId>, usable: Rect) -> Rect {
         same_ws_parent
             .and_then(|pid| {
                 self.core
@@ -254,7 +254,7 @@ impl KylverState {
             .unwrap_or(usable)
     }
 
-    fn modal_desired_size(
+    pub(super) fn modal_desired_size(
         &self,
         id: WindowId,
         toplevel: &ToplevelSurface,
@@ -323,6 +323,10 @@ impl KylverState {
             && let Some(ManagedWindow::Wayland(toplevel)) = self.windows.get(&id).cloned()
         {
             self.apply_modal_presentation(id, &toplevel, was_focused);
+        } else if self.has_cross_client_parent(id) {
+            let _ = self.apply_auto_float_placement(id, true);
+        } else if self.pending_toplevel_placement.contains_key(&id) {
+            let _ = self.apply_auto_float_placement(id, false);
         }
         self.reconcile_initial_maximize(id);
     }

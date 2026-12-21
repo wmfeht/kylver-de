@@ -61,6 +61,7 @@ macro_rules! desktop_event {
 
 mod activation;
 mod commits_and_frames;
+mod dialog_floating;
 mod gestures;
 mod hdr_input;
 mod keyboard;
