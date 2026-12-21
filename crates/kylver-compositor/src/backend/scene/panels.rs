@@ -268,6 +268,21 @@ fn ack_commit_batch<T: MemfdSurfaceTarget>(
     }
 }
 
+fn attach_pending_ring<T: MemfdSurfaceTarget>(target: &mut T, panel_host: &mut MemfdPanelHost) {
+    let Some(ring) = target.take_pending_ring() else {
+        return;
+    };
+    let id = target.panel_id();
+    if let Err(err) = panel_host.attach_ring(id, ring) {
+        warn!(
+            panel = %id,
+            kind = target.kind_label(),
+            error = %err,
+            "failed to attach memfd ring on Stage B MemfdPanelHost"
+        );
+    }
+}
+
 pub(super) fn sync_single_memfd_target<T: MemfdSurfaceTarget>(
     target: &mut T,
     panel_host: &mut MemfdPanelHost,
@@ -279,16 +294,7 @@ pub(super) fn sync_single_memfd_target<T: MemfdSurfaceTarget>(
     }
 
     let id = target.panel_id();
-    if let Some(ring) = target.take_pending_ring()
-        && let Err(err) = panel_host.attach_ring(id, ring)
-    {
-        warn!(
-            panel = %id,
-            kind = target.kind_label(),
-            error = %err,
-            "failed to attach memfd ring on Stage B MemfdPanelHost"
-        );
-    }
+    attach_pending_ring(target, panel_host);
 
     let Some(commit) = target.take_pending_commit() else {
         return Ok(0);
@@ -328,7 +334,7 @@ pub(super) fn should_skip_rune_surface(
     record.pending_commit.is_none() && zero_size && unregistered
 }
 
-fn sync_shell_panel_records(
+pub(super) fn sync_shell_panel_records(
     state: &mut KylverState,
     panel_host: &mut MemfdPanelHost,
     encoder: &mut wgpu::CommandEncoder,
@@ -337,6 +343,9 @@ fn sync_shell_panel_records(
     let mut dirty = 0_usize;
     for panel in state.shell.panels_mut() {
         if !panel.visible && panel.pending_commit.is_none() {
+            if panel.pending_ring.is_some() && panel_host.panel(panel.id).is_some() {
+                attach_pending_ring(panel, panel_host);
+            }
             continue;
         }
         dirty += sync_single_memfd_target(panel, panel_host, encoder, deferred)?;

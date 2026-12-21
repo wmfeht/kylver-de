@@ -53,6 +53,41 @@ fn scaled_image_pool_enforces_byte_budget_and_skips_oversized_entries() {
 }
 
 #[test]
+fn scaled_image_pool_overwrite_updates_bytes_and_oversized_overwrite_evicts_stale() {
+    let pool = ScaledImagePool::with_limits(4, 128);
+    let img_64 = CachedPixels::new(4, 4, Arc::from(vec![1u8; 64]));
+    let img_16 = CachedPixels::new(2, 2, Arc::from(vec![2u8; 16]));
+    let img_256 = CachedPixels::new(8, 8, Arc::from(vec![3u8; 256]));
+
+    pool.insert_ready("a.png", 4, 4, img_64.clone());
+    pool.insert_ready("b.png", 4, 4, img_64);
+    assert_eq!(pool.len(), 2);
+    assert_eq!(pool.total_bytes(), 128);
+
+    // Overwriting an existing key with a smaller image keeps total_bytes exact.
+    pool.insert_ready("a.png", 4, 4, img_16);
+    assert_eq!(pool.len(), 2);
+    assert_eq!(pool.total_bytes(), 80);
+    assert!(matches!(
+        pool.get_or_load("a.png", Some(4.0), Some(4.0)),
+        ScaledImageStatus::Ready(px) if px.rgba.len() == 16
+    ));
+
+    // Overwriting an existing key with an oversized image must evict the stale entry.
+    pool.insert_ready("a.png", 4, 4, img_256);
+    assert_eq!(pool.len(), 1);
+    assert_eq!(pool.total_bytes(), 64);
+    assert!(matches!(
+        pool.get_or_load("a.png", Some(4.0), Some(4.0)),
+        ScaledImageStatus::Failed
+    ));
+    assert!(matches!(
+        pool.get_or_load("b.png", Some(4.0), Some(4.0)),
+        ScaledImageStatus::Ready(_)
+    ));
+}
+
+#[test]
 fn scaled_image_pool_clamps_dimensions_and_enforces_decode_limits() {
     let tmp = tempfile::TempDir::new().expect("tempdir");
 

@@ -319,18 +319,23 @@ impl ImagePoolInner {
         Some(status)
     }
 
+    fn remove_key(&mut self, key: &ImageCacheKey) {
+        if let Some(pos) = self.order.iter().position(|k| k == key) {
+            let _ = self.order.remove(pos);
+        }
+        if let Some(removed) = self.entries.remove(key) {
+            self.total_bytes = self.total_bytes.saturating_sub(entry_bytes(&removed));
+        }
+    }
+
     fn insert(&mut self, key: ImageCacheKey, entry: PoolEntry) {
         let bytes = entry_bytes(&entry);
+        self.remove_key(&key);
         if bytes > self.max_bytes {
             return;
         }
-        if let Some(pos) = self.order.iter().position(|k| k == &key) {
-            let _ = self.order.remove(pos);
-        }
-        if let Some(prev) = self.entries.insert(key.clone(), entry) {
-            self.total_bytes = self.total_bytes.saturating_sub(entry_bytes(&prev));
-        }
         self.total_bytes = self.total_bytes.saturating_add(bytes);
+        self.entries.insert(key.clone(), entry);
         self.order.push_back(key);
         while self.entries.len() > self.capacity || self.total_bytes > self.max_bytes {
             if let Some(oldest) = self.order.pop_front() {

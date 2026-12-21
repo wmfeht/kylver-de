@@ -88,6 +88,12 @@ fn build_shell_modal_payload(modal_id: &str, args_json: Option<String>) -> Strin
     }
 }
 
+pub(super) fn scrub_user_app_env(cmd: &mut std::process::Command) {
+    cmd.env_remove("WAYLAND_SOCKET")
+        .env_remove("MALLOC_ARENA_MAX")
+        .env_remove("MALLOC_MMAP_THRESHOLD_");
+}
+
 impl KylverState {
     pub(super) fn spawn_process_effect(&mut self, program: &str, args: &[String]) {
         #[cfg(test)]
@@ -109,10 +115,10 @@ impl KylverState {
             .env("XDG_ACTIVATION_TOKEN", &activation_token)
             .env("XCURSOR_SIZE", cursor_size_px.to_string())
             .env("XCURSOR_THEME", xcursor_theme)
-            .env_remove("WAYLAND_SOCKET")
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
+        scrub_user_app_env(&mut cmd);
         if std::env::var("RUST_LOG")
             .ok()
             .is_some_and(|v| v.starts_with("kylver="))

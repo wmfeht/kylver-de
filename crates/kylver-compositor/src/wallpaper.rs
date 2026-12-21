@@ -176,9 +176,6 @@ impl WallpaperRenderer {
         let Some(prev) = self.current.take() else {
             return false;
         };
-        if prev.rgba.is_empty() {
-            return true;
-        }
         self.previous = Some(prev);
         self.crossfade_start = Some(Instant::now());
         true
@@ -240,10 +237,35 @@ impl WallpaperRenderer {
             + self.previous.as_ref().map_or(0, |l| l.rgba.len())
     }
 
+    /// Returns the generation of the current wallpaper layer, if any.
+    #[must_use]
+    pub fn current_generation(&self) -> Option<u64> {
+        self.current.as_ref().map(|layer| layer.generation)
+    }
+
     /// Returns the generation of the previous layer during an active crossfade, if any.
     #[must_use]
     pub fn previous_generation(&self) -> Option<u64> {
         self.previous.as_ref().map(|layer| layer.generation)
+    }
+
+    /// Returns the eased crossfade progress in `[0.0, 1.0]` (`1.0` when settled).
+    #[must_use]
+    pub fn crossfade_progress(&self) -> f32 {
+        self.crossfade_start.map_or(1.0_f32, |start| {
+            let frac = (start.elapsed().as_secs_f32() / WALLPAPER_CROSSFADE_DURATION.as_secs_f32())
+                .clamp(0.0, 1.0);
+            ease_out_cubic(frac)
+        })
+    }
+
+    /// Returns the compositing opacity of the previous layer during an active crossfade.
+    #[must_use]
+    pub fn previous_alpha(&self) -> f32 {
+        if self.previous.is_none() {
+            return 0.0;
+        }
+        previous_alpha_for(self.current.is_some(), self.crossfade_progress())
     }
 
     /// Returns the generation of the settled current wallpaper layer when no crossfade or decode
@@ -272,6 +294,16 @@ impl WallpaperRenderer {
         std::mem::take(&mut cur.rgba).len()
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_crossfade_elapsed_for_test(&mut self, elapsed: Duration) {
+        self.crossfade_start = Some(Instant::now() - elapsed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_in_flight_decode_for_test(&self) -> bool {
+        self.in_flight_generation.is_some()
+    }
+
     /// Clears cached request state when GPU textures are lost so any layer whose CPU RGBA8 buffer
     /// was already released is re-decoded from disk on the next [`Self::sync`].
     pub fn invalidate_for_gpu_reset(&mut self) {
@@ -298,20 +330,12 @@ impl WallpaperRenderer {
     #[must_use]
     pub fn active_layers(&self) -> Vec<WallpaperLayerDraw<'_>> {
         let mut out = Vec::with_capacity(2);
-        let t = self.crossfade_start.map_or(1.0_f32, |start| {
-            let frac = (start.elapsed().as_secs_f32() / WALLPAPER_CROSSFADE_DURATION.as_secs_f32())
-                .clamp(0.0, 1.0);
-            ease_out_cubic(frac)
-        });
+        let t = self.crossfade_progress();
 
         if let Some(prev) = &self.previous
             && !prev.rgba.is_empty()
         {
-            let prev_alpha = if self.current.is_some() {
-                1.0
-            } else {
-                (1.0 - t).clamp(0.0, 1.0)
-            };
+            let prev_alpha = previous_alpha_for(self.current.is_some(), t);
             if prev_alpha > 0.005 {
                 out.push(WallpaperLayerDraw {
                     generation: prev.generation,
@@ -534,6 +558,14 @@ impl WallpaperOutput {
                 .copy_from_slice(&src_raw[s_start..s_start + row_bytes]);
         }
         dst
+    }
+}
+
+fn previous_alpha_for(has_current: bool, t: f32) -> f32 {
+    if has_current {
+        1.0
+    } else {
+        (1.0 - t).clamp(0.0, 1.0)
     }
 }
 

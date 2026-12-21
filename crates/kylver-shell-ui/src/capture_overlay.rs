@@ -696,6 +696,10 @@ impl PanelDriver for CaptureOverlay {
         });
     }
 
+    fn compact_when_hidden(&mut self) -> bool {
+        self.inner.compact_when_hidden()
+    }
+
     fn set_visible(&mut self, visible: bool) {
         if !visible {
             self.canvas_drag_active = false;
@@ -1019,5 +1023,41 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn capture_overlay_forwards_compact_when_hidden() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let disp = ShellDispatcher::from_mpsc(tx);
+        let mut overlay = CaptureOverlay::new(disp).expect("create CaptureOverlay");
+        overlay.set_visible(true);
+        overlay.set_viewport((1920.0, 1080.0), 3.0);
+        let _ = overlay.inner.cpu_runtime_mut().update_state(|st, _tx| {
+            st.open_with_mode(CaptureOverlayMode::Video);
+            st.set_target_kind(CaptureTargetKind::Window);
+            st.active_windows = vec![WindowSummary {
+                id: 1,
+                app_id: "test-app".to_owned(),
+                title: "W".repeat(280),
+                workspace_id: 1,
+                focused: true,
+                geometry: [100, 100, 800, 600],
+                ..WindowSummary::default()
+            }];
+            st.hovered_window_id = Some(1);
+            true
+        });
+        let disp2 = overlay.dispatcher.clone();
+        let _ = overlay
+            .step_frame(0.0, &disp2)
+            .expect("step capture overlay");
+        let _ = overlay.take_ring_reattach();
+        assert!(!overlay.compact_when_hidden());
+
+        let before = overlay.ring_byte_size();
+        overlay.set_visible(false);
+        assert!(overlay.compact_when_hidden());
+        assert!(overlay.take_ring_reattach());
+        assert!(overlay.ring_byte_size() < before);
     }
 }

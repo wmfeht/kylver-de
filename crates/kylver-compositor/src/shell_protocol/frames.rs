@@ -92,7 +92,7 @@ pub(super) fn attach(
     panel.ring_fd = retained_fd.map(|fd| (fd, byte_size_usize));
     panel.pending_ring = Some(reader);
 
-    ack_superseded(panel, resource);
+    ack_superseded_and_pending(panel, resource);
     state.needs_redraw = true;
     debug!(
         panel = %panel_id,
@@ -104,11 +104,16 @@ pub(super) fn attach(
     );
 }
 
-fn ack_superseded(panel: &mut ShellPanelRecord, resource: &KylverShellPanelV1) {
+fn ack_superseded_and_pending(panel: &mut ShellPanelRecord, resource: &KylverShellPanelV1) {
     for old in panel.superseded_atlas_commits.drain(..) {
         if resource.is_alive() {
             resource.frame_done(old.slot_idx, old.frame_seq);
         }
+    }
+    if let Some(prev) = panel.pending_commit.take()
+        && resource.is_alive()
+    {
+        resource.frame_done(prev.slot_idx, prev.frame_seq);
     }
 }
 
@@ -155,12 +160,7 @@ fn ack_headless(
     resource: &KylverShellPanelV1,
     meta: FrameCommitMeta,
 ) {
-    ack_superseded(panel, resource);
-    if let Some(prev) = panel.pending_commit.take()
-        && resource.is_alive()
-    {
-        resource.frame_done(prev.slot_idx, prev.frame_seq);
-    }
+    ack_superseded_and_pending(panel, resource);
     panel.last_frame_seq = Some(meta.frame_seq);
     resource.frame_done(meta.slot_idx, meta.frame_seq);
 }

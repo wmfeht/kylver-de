@@ -547,6 +547,8 @@ fn spawn_detached_autostart_entry(entry: &AutostartEntry, env: &SessionEnv) -> s
     cmd.args(&entry.args)
         .envs(env.as_map())
         .env_remove("WAYLAND_SOCKET")
+        .env_remove("MALLOC_ARENA_MAX")
+        .env_remove("MALLOC_MMAP_THRESHOLD_")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
