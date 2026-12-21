@@ -595,6 +595,16 @@ settings_host! {
         /// Returns a human-readable error string if validation, IPC, or BlueZ fails.
         fn bluetooth_pair(&self, address: &str) -> Result<(), String>;
 
+        /// Cancels an active Bluetooth pairing attempt for MAC `address` via BlueZ `CancelPairing`.
+        ///
+        /// # Errors
+        /// Returns a human-readable error string if validation, IPC, or BlueZ fails.
+        fn bluetooth_cancel_pairing(&self, address: &str) -> Result<(), String>;
+
+        /// Returns `true` when Bluetooth mutations should run on a background thread instead of
+        /// inline on the Settings UI thread.
+        fn bluetooth_mutations_async(&self) -> bool;
+
         /// Marks a Bluetooth device by MAC `address` as trusted or untrusted.
         ///
         /// # Errors

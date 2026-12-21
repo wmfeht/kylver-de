@@ -4,7 +4,7 @@
 
 use std::time::Duration;
 
-use kylver_protocol::ipc::{ControlResponse, SyncCommand};
+use kylver_protocol::ipc::{ControlResponse, SyncCommand, is_long_running_bluetooth_dispatch};
 
 use super::dispatch::DispatchOutcome;
 use crate::{
@@ -18,6 +18,8 @@ pub(super) const SHELL_REPLY_TIMEOUT: Duration = Duration::from_millis(1500);
 /// Extended server-side reply timeout for relayed `ControlRequest::Sync` passes, which may
 /// evaluate multiple `.luau` reducers, write config files, and run `gsettings`/reload hooks.
 pub(super) const SYNC_SHELL_REPLY_TIMEOUT: Duration = Duration::from_secs(12);
+
+pub(super) const BLUETOOTH_SHELL_REPLY_TIMEOUT: Duration = Duration::from_secs(12);
 
 /// Reserved internal `kylver_shell_v1.shell_command` target used to relay `ControlRequest::Sync`
 /// commands to `kylver-shell`'s `SyncService`.
@@ -103,10 +105,12 @@ pub(super) fn relay(
     state
         .shell
         .send_shell_command(seq, target, action, &args_json);
-    DispatchOutcome::Relayed {
-        seq,
-        timeout: SHELL_REPLY_TIMEOUT,
-    }
+    let timeout = if is_long_running_bluetooth_dispatch(target, action) {
+        BLUETOOTH_SHELL_REPLY_TIMEOUT
+    } else {
+        SHELL_REPLY_TIMEOUT
+    };
+    DispatchOutcome::Relayed { seq, timeout }
 }
 
 pub(super) fn sync(state: &mut KylverState, command: SyncCommand) -> DispatchOutcome {

@@ -15,7 +15,7 @@ use crate::controls::{
     readable_accent_ink, row_desc_font, row_title_font, section_heading, small_medium_font,
     switch_row,
 };
-use crate::state::SettingsState;
+use crate::state::{BluetoothAdapterPendingOp, BluetoothDevicePendingOp, SettingsState};
 
 /// Searchable keywords for global settings search across the Bluetooth page.
 pub const SEARCH_KEYWORDS: &str = "bluetooth bt bluez adapter powered discoverable scan discovery paired nearby devices connect disconnect pair trust trusted remove headset headphones audio speaker keyboard mouse battery rssi signal";
@@ -142,7 +142,7 @@ pub fn build(state: &SettingsState, _menu_layer: &mut Vec<El>) -> Vec<El> {
     };
 
     let mut out = Vec::new();
-    if let Some(card) = adapter_section(adapter, look, &needle, &matches) {
+    if let Some(card) = adapter_section(state, adapter, &needle, &matches) {
         out.push(section_heading(look, "ADAPTER", true).key("bt-heading-adapter"));
         out.push(card.key("bt-card-adapter"));
     }
@@ -259,11 +259,12 @@ fn unavailable_view(service_available: bool, look: &KylverLook) -> Vec<El> {
 }
 
 fn adapter_section(
+    state: &SettingsState,
     adapter: &BluetoothAdapter,
-    look: &KylverLook,
     needle: &str,
     matches: &impl Fn(&str) -> bool,
 ) -> Option<El> {
+    let look = &state.look;
     let mut rows = Vec::new();
     let adapter_matches = !needle.is_empty()
         && (adapter.alias.to_ascii_lowercase().contains(needle)
@@ -275,26 +276,27 @@ fn adapter_section(
     }
 
     if visible("bluetooth bt adapter power powered radio enable disable on off") {
-        rows.push(Some(adapter_power_row(adapter, look)));
+        rows.push(Some(adapter_power_row(state, adapter, look)));
     }
     if visible("bluetooth bt adapter discoverable visible broadcast nearby") {
-        rows.push(Some(discoverable_row(adapter, look)));
+        rows.push(Some(discoverable_row(state, adapter, look)));
     }
     if visible("bluetooth bt adapter scan discovery search nearby devices find") {
-        rows.push(Some(discovery_row(adapter, look)));
+        rows.push(Some(discovery_row(state, adapter, look)));
     }
 
     group_card(look, rows)
 }
 
-fn adapter_power_row(adapter: &BluetoothAdapter, look: &KylverLook) -> El {
+fn adapter_power_row(state: &SettingsState, adapter: &BluetoothAdapter, look: &KylverLook) -> El {
     switch_row(
         look,
         RowSpec::new(
             "bluetooth-adapter-powered",
             "Bluetooth",
             "Enable or disable the local Bluetooth radio adapter.",
-        ),
+        )
+        .disabled(state.bluetooth_adapter_pending(BluetoothAdapterPendingOp::Power)),
         adapter.powered,
         |s, _, _| {
             let Some(live) = s.bluetooth.default_adapter() else {
@@ -309,7 +311,8 @@ fn adapter_power_row(adapter: &BluetoothAdapter, look: &KylverLook) -> El {
     )
 }
 
-fn discoverable_row(adapter: &BluetoothAdapter, look: &KylverLook) -> El {
+fn discoverable_row(state: &SettingsState, adapter: &BluetoothAdapter, look: &KylverLook) -> El {
+    let pending = state.bluetooth_adapter_pending(BluetoothAdapterPendingOp::Discoverable);
     switch_row(
         look,
         RowSpec::new(
@@ -318,7 +321,7 @@ fn discoverable_row(adapter: &BluetoothAdapter, look: &KylverLook) -> El {
             "Allow nearby Bluetooth devices to find this computer.",
         )
         .indented()
-        .disabled(!adapter.powered),
+        .disabled(!adapter.powered || pending),
         adapter.powered && adapter.discoverable,
         |s, _, _| {
             let Some(live) = s.bluetooth.default_adapter() else {
@@ -332,43 +335,43 @@ fn discoverable_row(adapter: &BluetoothAdapter, look: &KylverLook) -> El {
     )
 }
 
-fn discovery_row(adapter: &BluetoothAdapter, look: &KylverLook) -> El {
+fn discovery_row(state: &SettingsState, adapter: &BluetoothAdapter, look: &KylverLook) -> El {
     let discovering = adapter.powered && adapter.discovering;
-    let scan_desc = if discovering {
-        "Scanning for nearby devices\u{2026}"
+    let pending = state.bluetooth_adapter_pending(BluetoothAdapterPendingOp::Discovery);
+    let (scan_desc, btn_label, btn_icon) = if discovering {
+        (
+            "Scanning for nearby devices\u{2026}",
+            "Stop Scan",
+            IconName::Square,
+        )
     } else {
-        "Scan to discover nearby Bluetooth devices"
+        (
+            "Scan to discover nearby Bluetooth devices",
+            "Start Scan",
+            IconName::Search,
+        )
     };
     let scan_btn = action_button(
         look,
         "bluetooth-discovery-toggle".to_owned(),
-        if discovering {
-            "Stop Scan"
-        } else {
-            "Start Scan"
-        },
-        Some(if discovering {
-            IconName::Square
-        } else {
-            IconName::Search
-        }),
+        btn_label,
+        Some(btn_icon),
         discovering,
-        !adapter.powered,
+        !adapter.powered || pending,
         |s, _| {
             let Some(live) = s.bluetooth.default_adapter() else {
                 return;
             };
-            if !live.powered {
-                return;
+            if live.powered {
+                s.bluetooth_set_discovery(!live.discovering);
             }
-            s.bluetooth_set_discovery(!live.discovering);
         },
     );
     option_row(
         look,
         RowSpec::new("bluetooth-adapter-discovery", "Device discovery", scan_desc)
             .indented()
-            .disabled(!adapter.powered),
+            .disabled(!adapter.powered || pending),
         scan_btn,
     )
 }
@@ -574,7 +577,10 @@ fn paired_device_row(state: &SettingsState, dev: &BluetoothDevice, look: &Kylver
             .as_deref()
             .is_some_and(|addr| addr.eq_ignore_ascii_case(&dev.address));
 
-    let controls = if confirming_remove {
+    let pending = state.bluetooth_pending_op(&dev.address);
+    let controls = if let Some(op) = pending {
+        pending_device_controls(look, ("paired", &key_suffix), &dev.address, op)
+    } else if confirming_remove {
         remove_confirmation(dev, look, &key_suffix)
     } else {
         paired_actions(dev, look, &key_suffix)
@@ -662,6 +668,38 @@ fn paired_copy(dev: &BluetoothDevice, look: &KylverLook, key_suffix: &str) -> El
                 .color(c.text_muted)
                 .truncate(),
         )
+}
+
+fn pending_device_controls(
+    look: &KylverLook,
+    (section, key_suffix): (&str, &str),
+    address: &str,
+    op: BluetoothDevicePendingOp,
+) -> El {
+    let mut controls = row()
+        .key(format!("bt-{section}-pending-bar-{key_suffix}"))
+        .gap(8.0)
+        .items_center()
+        .child(
+            badge_pill(look, op.label(), BadgeTone::Accent)
+                .key(format!("bt-{section}-pending-{key_suffix}")),
+        );
+    if matches!(
+        op,
+        BluetoothDevicePendingOp::Pairing | BluetoothDevicePendingOp::CancellingPairing
+    ) {
+        let addr_cancel = address.to_owned();
+        controls = controls.child(action_button(
+            look,
+            format!("bt-pair-cancel-{key_suffix}"),
+            "Cancel",
+            None,
+            false,
+            op == BluetoothDevicePendingOp::CancellingPairing,
+            move |s, _| s.bluetooth_cancel_pairing(&addr_cancel),
+        ));
+    }
+    controls
 }
 
 fn remove_confirmation(dev: &BluetoothDevice, look: &KylverLook, key_suffix: &str) -> El {
@@ -838,12 +876,12 @@ fn nearby_section(
 
     let rows: Vec<Option<El>> = visible
         .into_iter()
-        .map(|dev| Some(nearby_device_row(dev, look)))
+        .map(|dev| Some(nearby_device_row(state, dev, look)))
         .collect();
     group_card(look, rows)
 }
 
-fn nearby_device_row(dev: &BluetoothDevice, look: &KylverLook) -> El {
+fn nearby_device_row(state: &SettingsState, dev: &BluetoothDevice, look: &KylverLook) -> El {
     let c = &look.kit.c;
     let key_suffix = device_key_suffix(dev);
     let icon_name = device_icon(dev.icon.as_deref());
@@ -878,25 +916,7 @@ fn nearby_device_row(dev: &BluetoothDevice, look: &KylverLook) -> El {
                 .truncate(),
         );
 
-    let addr_pair = dev.address.clone();
-    let mut controls = row()
-        .key(format!("bt-nearby-actions-{key_suffix}"))
-        .gap(8.0)
-        .items_center();
-
-    if let Some(rssi) = dev.rssi {
-        controls =
-            controls.child(rssi_badge(look, rssi).key(format!("bt-nearby-rssi-{key_suffix}")));
-    }
-    controls = controls.child(action_button(
-        look,
-        format!("bt-pair-{key_suffix}"),
-        "Pair",
-        Some(IconName::Bluetooth),
-        true,
-        false,
-        move |s, _| s.bluetooth_pair(&addr_pair),
-    ));
+    let controls = nearby_device_actions(state, dev, look, &key_suffix);
 
     row()
         .key(format!("bt-nearby-row-{key_suffix}"))
@@ -909,6 +929,41 @@ fn nearby_device_row(dev: &BluetoothDevice, look: &KylverLook) -> El {
         .child(icon_tile)
         .child(copy)
         .child(controls)
+}
+
+fn nearby_device_actions(
+    state: &SettingsState,
+    dev: &BluetoothDevice,
+    look: &KylverLook,
+    key_suffix: &str,
+) -> El {
+    let mut controls = row()
+        .key(format!("bt-nearby-actions-{key_suffix}"))
+        .gap(8.0)
+        .items_center();
+
+    if let Some(rssi) = dev.rssi {
+        controls =
+            controls.child(rssi_badge(look, rssi).key(format!("bt-nearby-rssi-{key_suffix}")));
+    }
+    if let Some(op) = state.bluetooth_pending_op(&dev.address) {
+        return controls.child(pending_device_controls(
+            look,
+            ("nearby", key_suffix),
+            &dev.address,
+            op,
+        ));
+    }
+    let addr_pair = dev.address.clone();
+    controls.child(action_button(
+        look,
+        format!("bt-pair-{key_suffix}"),
+        "Pair",
+        Some(IconName::Bluetooth),
+        true,
+        false,
+        move |s, _| s.bluetooth_pair(&addr_pair),
+    ))
 }
 
 fn rssi_badge(look: &KylverLook, rssi_dbm: i16) -> El {
@@ -1312,6 +1367,7 @@ mod tests {
 
         // 1. Rich powered state (connected headphones w/ battery, paired mouse, nearby keyboard).
         step_and_assert(&mut rt, "rich powered state");
+        step_pending_pairing_state(&mut rt, &step_and_assert);
 
         // 2. Active discovery scanning + remove-confirm armed state.
         let _ = rt.update_state(|s, _| {
@@ -1360,5 +1416,23 @@ mod tests {
             true
         });
         step_and_assert(&mut rt, "bluez-unavailable state");
+    }
+
+    fn step_pending_pairing_state(
+        rt: &mut CpuPanelRuntime<SettingsState>,
+        step_and_assert: &impl Fn(&mut CpuPanelRuntime<SettingsState>, &str),
+    ) {
+        let _ = rt.update_state(|s, _| {
+            s.set_force_bluetooth_async(true);
+            s.bluetooth_ops
+                .mark_pending_for_test("11:22:33:44:55:03", BluetoothDevicePendingOp::Pairing);
+            true
+        });
+        step_and_assert(rt, "pending pairing state");
+        let _ = rt.update_state(|s, _| {
+            s.bluetooth_ops.clear_pending_for_test("11:22:33:44:55:03");
+            s.set_force_bluetooth_async(false);
+            true
+        });
     }
 }

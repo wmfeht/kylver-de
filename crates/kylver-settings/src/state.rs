@@ -31,6 +31,7 @@ use crate::watcher::ConfigChange;
 
 mod appearance;
 mod bar;
+mod bluetooth;
 mod devices;
 mod displays;
 mod extensions;
@@ -43,6 +44,7 @@ mod rules;
 mod sync;
 mod system;
 
+pub use bluetooth::{BluetoothAdapterPendingOp, BluetoothDevicePendingOp};
 pub use rules::TransparencyRuleDraft;
 
 pub use keyboard::key_event_to_chord;
@@ -215,6 +217,7 @@ pub struct SettingsState {
     pub wifi_passphrase_draft: String,
     /// Paired Bluetooth device MAC address awaiting two-step removal confirmation.
     pub bluetooth_remove_confirm_addr: Option<String>,
+    pub(crate) bluetooth_ops: bluetooth::BluetoothOpsState,
     /// Whether the inline `"+ Add Startup App"` creation form is expanded.
     pub startup_add_open: bool,
     /// Draft application display name for the Startup Apps creation form.
@@ -389,6 +392,7 @@ impl SettingsState {
             wifi_passphrase_target_ssid: None,
             wifi_passphrase_draft: String::new(),
             bluetooth_remove_confirm_addr: None,
+            bluetooth_ops: Default::default(),
             startup_add_open: false,
             startup_draft_name: String::new(),
             startup_draft_exec: String::new(),
@@ -409,10 +413,14 @@ impl SettingsState {
             pending_font_sync: false,
             host,
         };
-        state.config_health = state.host.config_health();
-        let _ = state.sync_compositor_hdr_revert_state(&[]);
-        state.apply_page_target(&target);
+        state.finalize_init(&target);
         state
+    }
+
+    fn finalize_init(&mut self, target: &PageTarget) {
+        self.config_health = self.host.config_health();
+        let _ = self.sync_compositor_hdr_revert_state(&[]);
+        self.apply_page_target(target);
     }
 
     /// Applies a cold- or hot-launch [`PageTarget`], clearing global search whenever `section` is
