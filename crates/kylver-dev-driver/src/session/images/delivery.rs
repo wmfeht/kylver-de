@@ -78,32 +78,43 @@ impl DeliveryStore {
         mode: Delivery,
         id: &str,
         png: Vec<u8>,
-    ) -> Result<ImageDescriptor, Failure> {
+        response: impl FnOnce(ImageDescriptor) -> Response,
+    ) -> Result<Value, Failure> {
         let bytes = png.len();
-        let source = match mode {
-            Delivery::Inline => inline(&png)?,
-            Delivery::File => self.export(&png).map_err(|_| Code::Unavailable)?,
+        let checked = |source| -> Result<Value, Failure> {
+            let result = response(ImageDescriptor {
+                mime: "image/png".to_owned(),
+                bytes,
+                source,
+            })?;
+            super::check_size(&result)?;
+            Ok(result)
+        };
+        match mode {
+            Delivery::Inline => checked(inline(&png)?),
+            Delivery::File => {
+                let (source, export) = self.export(&png).map_err(|_| Code::Unavailable)?;
+                let result = checked(source)?;
+                self.exports.push(export);
+                Ok(result)
+            }
             Delivery::Handle => {
-                let handle = format!("p{id}");
+                let id = format!("p{id}");
+                let result = checked(ImageSource::Handle { handle: id.clone() })?;
                 if self.handles.len() >= KEEP {
                     self.handles.pop_front();
                 }
                 self.handles.push_back(Handle {
-                    id: handle.clone(),
+                    id,
                     png,
                     created: Instant::now(),
                 });
-                ImageSource::Handle { handle }
+                Ok(result)
             }
-        };
-        Ok(ImageDescriptor {
-            mime: "image/png".to_owned(),
-            bytes,
-            source,
-        })
+        }
     }
 
-    fn export(&mut self, png: &[u8]) -> std::io::Result<ImageSource> {
+    fn export(&mut self, png: &[u8]) -> std::io::Result<(ImageSource, Export)> {
         self.exports
             .retain(|e| e.worker.as_ref().is_some_and(|w| !w.is_finished()));
         if self.exports.len() >= KEEP {
@@ -126,14 +137,15 @@ impl DeliveryStore {
             let _ = receiver.recv_timeout(LEASE);
             drop(file);
         })?;
-        self.exports.push(Export {
+        let export = Export {
             cancel,
             worker: Some(worker),
-        });
-        Ok(ImageSource::File {
+        };
+        let source = ImageSource::File {
             path,
             expires_in_s: LEASE.as_secs(),
-        })
+        };
+        Ok((source, export))
     }
 
     pub(super) fn read(&mut self, args: Value) -> Response {
@@ -172,6 +184,36 @@ fn inline(png: &[u8]) -> Result<ImageSource, Failure> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_oversized_reply_preserves_handles_and_removes_staged_file() {
+        let mut store = DeliveryStore::default();
+        for n in 0..KEEP {
+            assert!(
+                store
+                    .deliver(Delivery::Handle, &n.to_string(), vec![1], |image| {
+                        Ok(json!({"image": image}))
+                    })
+                    .is_ok()
+            );
+        }
+        let map = json!({"marks": [{"name": "x".repeat(kylver_protocol::automation::MAX_REPLY_BYTES - 850)}]});
+        assert!(super::super::check_size(&map).is_ok());
+        let mut path = None;
+        for mode in [Delivery::File, Delivery::Handle] {
+            let result = store.deliver(mode, "overflow", vec![2], |image| {
+                if let ImageSource::File { path: file, .. } = &image.source {
+                    path = Some(PathBuf::from(file));
+                }
+                Ok(json!({"image": image, "control_map": map}))
+            });
+            assert!(matches!(result, Err(Failure::Size { .. })));
+        }
+        assert!(!path.expect("staged file").exists());
+        assert!(store.exports.is_empty());
+        assert_eq!(store.handles.len(), KEEP);
+        assert!(store.read(json!({"handle":"p0","offset":0})).is_ok());
+    }
 
     #[test]
     fn image_inline_boundary_is_exact() {

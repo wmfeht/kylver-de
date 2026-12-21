@@ -321,7 +321,17 @@ fn session_image_marks_are_scoped_and_never_replayed() {
     );
     inspect["capture"] = image["capture"].clone();
     assert_eq!(client.send(inspect.clone())["ref"], mute["ref"]);
-    let action = json!({"id":6,"op":"ui.act","capture":image["capture"],"mark":mute["mark"],"request_id":"m1","action":"click"});
+    let mut action = json!({"id":6,"op":"ui.act","capture":first["capture"],"mark":mute["mark"],"request_id":"stale","action":"click"});
+    let stale = client.send(action.clone());
+    assert_eq!(stale["error"]["code"], "stale_capture");
+    assert_eq!(client.send(action.clone()), stale);
+    action["capture"] = image["capture"].clone();
+    assert_eq!(
+        client.send(action.clone())["error"]["code"],
+        "request_conflict"
+    );
+    assert_eq!(client.audio()["muted"], false);
+    action["request_id"] = json!("m1");
     let result = client.send(action.clone());
     assert_eq!(result["ok"], true, "{result}");
     assert_eq!(client.send(action), result);

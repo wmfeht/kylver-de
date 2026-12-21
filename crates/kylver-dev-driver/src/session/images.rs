@@ -219,29 +219,34 @@ impl Session {
         if let Some(map) = &marks {
             check_size(map)?;
         }
-        let descriptor = self
-            .images
-            .delivery
-            .deliver(opts.delivery, &id, png.into_inner())?;
-        let image = Image {
-            capture: id.clone(),
-            parent: opts.capture,
-            frame_id,
-            source_semantic_revision: self.revision,
-            origin_logical: std::array::from_fn(|i| origin[i] + f64::from(offset[i]) / scale),
-            scale_120,
-            scale,
-            transform: Transform::Normal,
-            preview_scale: Some(f64::from(rendered.width()) / f64::from(capture.native.width())),
-            size_px: capture.preview,
-            image: descriptor,
-        };
-        let mut result = super::fields(image)?;
-        result["surface"] = json!(self.desktop.surface());
-        if let Some(marks) = marks {
-            result["control_map"] = marks;
-        }
-        check_size(&result)?;
+        let result =
+            self.images
+                .delivery
+                .deliver(opts.delivery, &id, png.into_inner(), |descriptor| {
+                    let image = Image {
+                        capture: id.clone(),
+                        parent: opts.capture,
+                        frame_id,
+                        source_semantic_revision: self.revision,
+                        origin_logical: std::array::from_fn(|i| {
+                            origin[i] + f64::from(offset[i]) / scale
+                        }),
+                        scale_120,
+                        scale,
+                        transform: Transform::Normal,
+                        preview_scale: Some(
+                            f64::from(rendered.width()) / f64::from(capture.native.width()),
+                        ),
+                        size_px: capture.preview,
+                        image: descriptor,
+                    };
+                    let mut result = super::fields(image)?;
+                    result["surface"] = json!(self.desktop.surface());
+                    if let Some(marks) = marks {
+                        result["control_map"] = marks;
+                    }
+                    Ok(result)
+                })?;
         self.images.current = Some(capture);
         Ok(result)
     }

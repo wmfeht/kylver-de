@@ -63,9 +63,10 @@ impl Session {
         if self.history.len() >= 256 {
             return Err(Code::Unavailable);
         }
-        let command = Mutation::deserialize(self.resolve_mark(args.clone())?)
-            .map_err(|_| Code::InvalidArgument)?;
-        let result = self.deliver(op, &command);
+        let result = self
+            .resolve_mark(args.clone())
+            .and_then(|value| Mutation::deserialize(value).map_err(|_| Code::InvalidArgument))
+            .and_then(|command| self.deliver(op, &command));
         self.history.insert(
             request_id.to_owned(),
             History {
