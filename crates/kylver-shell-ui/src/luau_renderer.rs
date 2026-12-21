@@ -343,8 +343,8 @@ pub(crate) fn try_extension_handle(
     }
 }
 
-// Wait briefly on contention from background event snapshots so discrete modal keypresses are not
-// silently dropped (especially when a modal sets `dismiss_on_escape = false`).
+// Wait briefly on contention from background event snapshots so discrete user input and action
+// clicks are not silently dropped (especially when a modal sets `dismiss_on_escape = false`).
 pub(crate) fn try_extension_handle_for_input(
     extensions: &Mutex<ExtensionManager>,
     ext_id: &str,
@@ -367,7 +367,7 @@ pub(crate) fn try_extension_handle_for_input(
 
 impl LuauActionSink for ExtensionActionSink {
     fn dispatch_action(&self, ext_id: &str, action_id: &str, payload: Value) {
-        let Ok(Some(handle)) = try_extension_handle(&self.extensions, ext_id) else {
+        let Ok(Some(handle)) = try_extension_handle_for_input(&self.extensions, ext_id) else {
             return;
         };
         let disp_late = self.dispatcher.clone();
