@@ -4,7 +4,7 @@
 
 use kylver_luau::KeybindOverrides;
 use kylver_services::ShellConfig;
-use kylver_tokens::{SemanticTokens, ThemeSnapshot, ThemeTone};
+use kylver_tokens::{SemanticTokens, ThemeSnapshot, ThemeTone, ThemeWallpaperSelection};
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::host::{HdrSettingsSnapshot, NotificationsRuntimeStatus, default_bar_layout};
@@ -33,6 +33,7 @@ pub(super) fn initial_state() -> InMemoryInner {
             tokens: initial_tokens,
             revision: 1,
             active_preset: kylver_services::DEFAULT_PRESET_NAME.to_owned(),
+            wallpaper_config: ThemeWallpaperSelection::default(),
         },
         catalog,
         shell_config,

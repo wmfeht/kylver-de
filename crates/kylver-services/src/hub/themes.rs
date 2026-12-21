@@ -220,6 +220,40 @@ impl ServiceHub {
         Ok(self.publish_theme(next))
     }
 
+    pub fn wallpaper_mode(&self) -> kylver_tokens::WallpaperMode {
+        self.inner.theme.snapshot().wallpaper_config.mode
+    }
+
+    pub fn set_wallpaper_mode(
+        &self,
+        mode: kylver_tokens::WallpaperMode,
+    ) -> Result<ThemeSnapshot, ServiceError> {
+        let next = self.inner.theme.set_wallpaper_mode(mode)?;
+        Ok(self.publish_theme(next))
+    }
+
+    pub fn set_wallpaper_targeted(
+        &self,
+        path: &str,
+        fit: Option<WallpaperFit>,
+        output: Option<&str>,
+        mode: Option<kylver_tokens::WallpaperMode>,
+    ) -> Result<ThemeSnapshot, ServiceError> {
+        let next = self
+            .inner
+            .theme
+            .set_wallpaper_targeted(path, fit, output, mode)?;
+        Ok(self.publish_theme(next))
+    }
+
+    pub fn clear_wallpaper_targeted(
+        &self,
+        output: Option<&str>,
+    ) -> Result<ThemeSnapshot, ServiceError> {
+        let next = self.inner.theme.clear_wallpaper_targeted(output)?;
+        Ok(self.publish_theme(next))
+    }
+
     /// Cycles forward (`delta > 0`) or backward (`delta < 0`) through discovered wallpapers for
     /// the active theme and wakes [`ServiceSlice::Theme`] subscribers.
     ///

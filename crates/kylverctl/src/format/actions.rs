@@ -166,10 +166,17 @@ fn wallpaper_confirmation(command: &WallpaperCommand) -> String {
     match command {
         WallpaperCommand::Get => "none".to_owned(),
         WallpaperCommand::List { .. } => "No wallpapers found.".to_owned(),
-        WallpaperCommand::Set { path, .. } => format!("Wallpaper set to {path}"),
-        WallpaperCommand::Next => "Switched to next wallpaper".to_owned(),
-        WallpaperCommand::Prev => "Switched to previous wallpaper".to_owned(),
-        WallpaperCommand::Clear => "Wallpaper cleared".to_owned(),
+        WallpaperCommand::Set { path, output, .. } => match output.as_deref() {
+            Some(out) => format!("Wallpaper for {out} set to {path}"),
+            None => format!("Wallpaper set to {path}"),
+        },
+        WallpaperCommand::Mode { mode } => format!("Wallpaper mode set to {mode}"),
+        WallpaperCommand::Next { .. } => "Switched to next wallpaper".to_owned(),
+        WallpaperCommand::Prev { .. } => "Switched to previous wallpaper".to_owned(),
+        WallpaperCommand::Clear { output } => match output.as_deref() {
+            Some(out) => format!("Wallpaper cleared for {out}"),
+            None => "Wallpaper cleared".to_owned(),
+        },
         WallpaperCommand::Picker => "Toggled wallpaper picker".to_owned(),
     }
 }

@@ -146,9 +146,9 @@ pub enum Command {
 
     /// Inspect, switch, cycle, or open the interactive picker for desktop wallpapers.
     Wallpaper {
-        /// Wallpaper action to run.
+        /// Wallpaper action to run (defaults to `get`).
         #[command(subcommand)]
-        command: WallpaperSubcommand,
+        command: Option<WallpaperSubcommand>,
     },
 
     /// Inspect and reconfigure connected display monitors.
@@ -263,7 +263,10 @@ impl Command {
             Self::Bar { command } => command.to_request(),
             Self::Theme { command } => command.to_request(),
             Self::Decoration { command } => command.to_request(),
-            Self::Wallpaper { command } => command.to_request(),
+            Self::Wallpaper { command } => command.as_ref().map_or_else(
+                || WallpaperSubcommand::Get.to_request(),
+                WallpaperSubcommand::to_request,
+            ),
             Self::Monitor { command } => command.to_request(),
             Self::NightLight { command } => command.to_request(),
             Self::Hdr { command } => command.to_request(),
@@ -790,57 +793,100 @@ impl WallpaperFitArg {
     }
 }
 
-/// Subcommands under `kylverctl wallpaper`.
+/// Wallpaper mode CLI argument for `kylverctl wallpaper mode` and `set --mode`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum WallpaperModeArg {
+    Same,
+    PerMonitor,
+    Span,
+}
+
+impl WallpaperModeArg {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Same => "same",
+            Self::PerMonitor => "per-monitor",
+            Self::Span => "span",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
 pub enum WallpaperSubcommand {
-    /// Print the active wallpaper path and fit mode.
     Get,
 
-    /// List discovered Kylver wallpapers (`~/.config/kylver/wallpapers`, `~/Pictures/Wallpapers`).
     List {
-        /// Include wallpapers from other theme subdirectories as well.
         #[arg(long)]
         all: bool,
     },
 
-    /// Set the active theme's desktop wallpaper to an image file.
     Set {
-        /// Path to a PNG, JPEG, WebP, BMP, or GIF image.
         #[arg(value_name = "PATH", value_parser = parse_non_empty)]
         path: String,
 
-        /// Scaling/alignment fit mode (`cover`, `contain`, `stretch`, `center`).
         #[arg(long, value_enum)]
         fit: Option<WallpaperFitArg>,
+
+        #[arg(long, value_name = "OUTPUT", value_parser = parse_non_empty)]
+        output: Option<String>,
+
+        #[arg(long, value_enum)]
+        mode: Option<WallpaperModeArg>,
     },
 
-    /// Cycle to the next discovered wallpaper.
-    Next,
+    Mode {
+        #[arg(value_enum)]
+        mode: WallpaperModeArg,
+    },
 
-    /// Cycle to the previous discovered wallpaper.
-    Prev,
+    Next {
+        #[arg(long, value_name = "OUTPUT", value_parser = parse_non_empty)]
+        output: Option<String>,
+    },
 
-    /// Clear the active theme's wallpaper back to the solid theme backdrop.
-    Clear,
+    Prev {
+        #[arg(long, value_name = "OUTPUT", value_parser = parse_non_empty)]
+        output: Option<String>,
+    },
 
-    /// Open or toggle the interactive `kylver-shell` wallpaper picker modal.
+    Clear {
+        #[arg(long, value_name = "OUTPUT", value_parser = parse_non_empty)]
+        output: Option<String>,
+    },
+
     Picker,
 }
 
 impl WallpaperSubcommand {
-    /// Converts this wallpaper subcommand into a [`ControlRequest`].
     #[must_use]
     pub fn to_request(&self) -> ControlRequest {
         let command = match self {
             Self::Get => WallpaperCommand::Get,
             Self::List { all } => WallpaperCommand::List { all: *all },
-            Self::Set { path, fit } => WallpaperCommand::Set {
+            Self::Set {
+                path,
+                fit,
+                output,
+                mode,
+            } => WallpaperCommand::Set {
                 path: path.clone(),
                 fit: fit.map(|f| f.as_str().to_owned()),
+                output: output.clone(),
+                mode: mode.map(|m| m.as_str().to_owned()),
             },
-            Self::Next => WallpaperCommand::Next,
-            Self::Prev => WallpaperCommand::Prev,
-            Self::Clear => WallpaperCommand::Clear,
+            Self::Mode { mode } => WallpaperCommand::Mode {
+                mode: mode.as_str().to_owned(),
+            },
+            Self::Next { output } => WallpaperCommand::Next {
+                output: output.clone(),
+            },
+            Self::Prev { output } => WallpaperCommand::Prev {
+                output: output.clone(),
+            },
+            Self::Clear { output } => WallpaperCommand::Clear {
+                output: output.clone(),
+            },
             Self::Picker => WallpaperCommand::Picker,
         };
         ControlRequest::Wallpaper { command }

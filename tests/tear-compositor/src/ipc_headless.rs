@@ -300,10 +300,12 @@ impl IpcHost {
             DecorationGet => decoration(DecorationCommand::Get),
             DecorationList => decoration(DecorationCommand::List),
             WallpaperGet => wallpaper(WallpaperCommand::Get),
-            WallpaperClear => wallpaper(WallpaperCommand::Clear),
+            WallpaperClear => wallpaper(WallpaperCommand::Clear { output: None }),
             WallpaperInvalidFit => wallpaper(WallpaperCommand::Set {
                 path: "/tmp/nonexistent.png".to_owned(),
                 fit: Some("bogus-fit".to_owned()),
+                output: None,
+                mode: None,
             }),
             MonitorList => monitor(MonitorCommand::List),
             MonitorGetConnected => monitor(MonitorCommand::Get {

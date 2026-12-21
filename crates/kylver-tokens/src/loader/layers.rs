@@ -136,13 +136,28 @@ pub fn load_merged_from_layers_with_state(
     }
     let user_overrode_wallpaper = user_path
         .is_some_and(|path| apply_layer(path, themes_dirs, &mut tokens, &mut active_preset));
-    if !user_overrode_wallpaper && let Some(path) = wallpaper_state_path {
-        apply_saved_wallpaper(&mut tokens, &active_preset, path);
+    let mut wallpaper_config = ThemeWallpaperSelection::default();
+    if let Some(path) = wallpaper_state_path {
+        let state = WallpaperState::load_from_file(path);
+        if let Some(entry) = state.get(&active_preset) {
+            wallpaper_config = entry.clone();
+            if user_overrode_wallpaper {
+                wallpaper_config.path.clear();
+                wallpaper_config.fit = tokens.wallpaper_fit;
+            } else if let Some((wp_path, fit)) = entry.default_image() {
+                tokens.wallpaper = Some(wp_path.to_owned());
+                tokens.wallpaper_fit = fit;
+            }
+        }
+    }
+    if user_overrode_wallpaper {
+        wallpaper_config.fit = tokens.wallpaper_fit;
     }
     ThemeSnapshot {
         tokens: tokens.normalized(),
         revision: 1,
         active_preset,
+        wallpaper_config,
     }
 }
 
@@ -161,16 +176,6 @@ fn apply_layer(
         *active_preset = preset;
     }
     overrides_wallpaper
-}
-
-fn apply_saved_wallpaper(tokens: &mut SemanticTokens, active_preset: &str, state_path: &Path) {
-    let state = WallpaperState::load_from_file(state_path);
-    if let Some(entry) = state.get(active_preset)
-        && !entry.path.trim().is_empty()
-    {
-        tokens.wallpaper = Some(entry.path.clone());
-        tokens.wallpaper_fit = entry.fit;
-    }
 }
 
 fn prioritize_user_dir(dirs: &mut Vec<PathBuf>, user_dir: PathBuf) {

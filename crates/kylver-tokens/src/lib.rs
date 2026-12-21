@@ -71,10 +71,12 @@ pub use tokens::{
 };
 pub use tone::{Oklab, ThemeTone, oklab_to_srgb, srgb_to_oklab};
 pub use wallpaper::{
-    SUPPORTED_WALLPAPER_EXTENSIONS, SYSTEM_WALLPAPERS_DIR, ThemeWallpaperSelection, WallpaperEntry,
-    WallpaperFit, WallpaperState, default_wallpaper_dirs, discover_wallpapers_in_dirs,
-    format_wallpaper_label, is_supported_wallpaper_path, pictures_wallpapers_dir,
-    user_wallpaper_state_path, user_wallpapers_dir,
+    OutputWallpaperEntry, SUPPORTED_WALLPAPER_EXTENSIONS, SYSTEM_WALLPAPERS_DIR, SpanSlice,
+    ThemeWallpaperSelection, WallpaperEntry, WallpaperFit, WallpaperImage, WallpaperMode,
+    WallpaperState, compute_span_slice_from_crop, default_wallpaper_dirs,
+    discover_wallpapers_in_dirs, format_wallpaper_label, is_supported_wallpaper_path,
+    normalized_to_pixel_rect, pictures_wallpapers_dir, user_wallpaper_state_path,
+    user_wallpapers_dir,
 };
 
 #[cfg(test)]

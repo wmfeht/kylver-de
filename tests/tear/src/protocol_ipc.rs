@@ -169,6 +169,8 @@ fn build_request(kind: RequestKind) -> ControlRequest {
             command: WallpaperCommand::Set {
                 path: "/tmp/wall paper.png".to_owned(),
                 fit: Some("contain".to_owned()),
+                output: None,
+                mode: None,
             },
         },
         RequestKind::MonitorSet => ControlRequest::Monitor {

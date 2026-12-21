@@ -370,3 +370,197 @@ fn round_trip_gaps_on_disk() {
     assert_eq!(reloaded.snapshot().tokens.space.inner_gap_px(), 0);
     assert_eq!(reloaded.snapshot().tokens.space.outer_gap_px(), 22);
 }
+
+#[test]
+fn appearance_wallpaper_mode_and_target_selector_switch_modes() {
+    let (_host, mut rt) = open_page(SettingsPage::Appearance);
+    let _ = rt.update_state(|s, _| {
+        s.search_query.replace_text("wallpaper");
+        true
+    });
+    step_expect_frame(&mut rt, "wallpaper controls");
+    assert_eq!(
+        rt.inspect_state(|s| s.theme_snapshot.wallpaper_config.mode),
+        kylver_tokens::WallpaperMode::Same
+    );
+
+    click_control(&mut rt, "appearance-wallpaper-mode-1", "Per Monitor mode");
+    assert_eq!(
+        rt.inspect_state(|s| s.theme_snapshot.wallpaper_config.mode),
+        kylver_tokens::WallpaperMode::PerMonitor
+    );
+    click_control(&mut rt, "appearance-wallpaper-target-1", "Select output");
+    assert!(rt.inspect_state(|s| s.wallpaper_target_output.is_some()));
+
+    click_control(&mut rt, "appearance-wallpaper-mode-2", "Span mode");
+    assert_eq!(
+        rt.inspect_state(|s| s.theme_snapshot.wallpaper_config.mode),
+        kylver_tokens::WallpaperMode::Span
+    );
+}
+
+#[test]
+fn live_settings_host_wallpaper_fit_and_clear_target_span_and_per_monitor_entries() {
+    use kylver_services::ServicePaths;
+    use kylver_settings::host::{KylverSettingsHost, LiveSettingsHost};
+    use kylver_tokens::{MonitorSelector, ThemeStore, WallpaperMode, WallpaperState};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let theme_path = tmp.path().join("theme.toml");
+    let state_path = tmp.path().join("wallpapers.toml");
+    std::fs::write(&theme_path, "preset = \"nord\"\n").expect("write theme.toml");
+
+    let store = ThemeStore::load_from_paths_full(
+        None,
+        Some(theme_path.clone()),
+        Vec::new(),
+        Some(state_path.clone()),
+        Vec::new(),
+    );
+    store
+        .persist_user_wallpaper_mode("nord", WallpaperMode::PerMonitor)
+        .expect("mode");
+    store
+        .persist_user_wallpaper("nord", Some("/wp/default.png"), Some(WallpaperFit::Cover))
+        .expect("default");
+    store
+        .persist_user_span_wallpaper("nord", Some("/wp/span.png"), Some(WallpaperFit::Cover))
+        .expect("span");
+    store
+        .persist_user_output_wallpaper(
+            "nord",
+            MonitorSelector::by_connector("DP-1"),
+            Some("/wp/dp1.png"),
+            Some(WallpaperFit::Cover),
+        )
+        .expect("dp1");
+
+    let paths = ServicePaths {
+        user_theme: Some(theme_path),
+        state_dir: Some(tmp.path().to_path_buf()),
+        ..ServicePaths::offline()
+    };
+    let host = LiveSettingsHost::with_service_paths(
+        paths,
+        None,
+        tmp.path().join("nonexistent.sock"),
+        None,
+    );
+
+    host.set_wallpaper_fit(WallpaperMode::Span, None, WallpaperFit::Stretch)
+        .expect("span fit");
+    let after_span = WallpaperState::load_from_file(&state_path);
+    let entry = after_span.get("nord").expect("entry");
+    assert_eq!(entry.path, "/wp/default.png");
+    assert_eq!(entry.fit, WallpaperFit::Cover);
+    assert_eq!(
+        entry.span_image(),
+        Some(("/wp/span.png", WallpaperFit::Stretch))
+    );
+
+    host.set_wallpaper_fit(
+        WallpaperMode::PerMonitor,
+        Some("DP-1"),
+        WallpaperFit::Contain,
+    )
+    .expect("dp1 fit");
+    let after_dp1 = WallpaperState::load_from_file(&state_path);
+    let entry = after_dp1.get("nord").expect("entry");
+    assert_eq!(entry.path, "/wp/default.png");
+    assert_eq!(entry.outputs[0].path, "/wp/dp1.png");
+    assert_eq!(entry.outputs[0].fit, WallpaperFit::Contain);
+
+    host.set_wallpaper_fit(
+        WallpaperMode::PerMonitor,
+        Some("DP-2"),
+        WallpaperFit::Center,
+    )
+    .expect("dp2 fallback fit");
+    let after_dp2 = WallpaperState::load_from_file(&state_path);
+    let entry = after_dp2.get("nord").expect("entry");
+    assert_eq!(entry.outputs.len(), 1);
+    assert_eq!(entry.fit, WallpaperFit::Center);
+
+    host.clear_wallpaper().expect("clear default");
+    let after_clear = WallpaperState::load_from_file(&state_path);
+    let entry = after_clear.get("nord").expect("entry preserved");
+    assert_eq!(entry.mode, WallpaperMode::PerMonitor);
+    assert!(entry.path.is_empty());
+    assert_eq!(entry.outputs.len(), 1);
+    assert_eq!(
+        entry.span_image(),
+        Some(("/wp/span.png", WallpaperFit::Stretch))
+    );
+}
+
+#[test]
+fn live_settings_host_span_fit_inheriting_default_reloads_theme_without_materializing_span() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+
+    use kylver_protocol::ipc::{ControlRequest, ControlResponse, ThemeCommand};
+    use kylver_services::ServicePaths;
+    use kylver_settings::host::{KylverSettingsHost, LiveSettingsHost};
+    use kylver_tokens::{ThemeStore, WallpaperMode, WallpaperState};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let theme_path = tmp.path().join("theme.toml");
+    let state_path = tmp.path().join("wallpapers.toml");
+    let sock_path = tmp.path().join("control.sock");
+    std::fs::write(&theme_path, "preset = \"nord\"\n").expect("write theme.toml");
+
+    let store = ThemeStore::load_from_paths_full(
+        None,
+        Some(theme_path.clone()),
+        Vec::new(),
+        Some(state_path.clone()),
+        Vec::new(),
+    );
+    store
+        .persist_user_wallpaper_mode("nord", WallpaperMode::Span)
+        .expect("mode");
+    store
+        .persist_user_wallpaper("nord", Some("/wp/default.png"), Some(WallpaperFit::Cover))
+        .expect("default");
+
+    let listener = UnixListener::bind(&sock_path).expect("bind mock ipc socket");
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept client");
+        let mut line = String::new();
+        BufReader::new(stream.try_clone().expect("clone"))
+            .read_line(&mut line)
+            .expect("read request");
+        let req: ControlRequest = serde_json::from_str(line.trim()).expect("parse request");
+        let resp = serde_json::to_string(&ControlResponse::ok("reloaded")).expect("serialize");
+        stream.write_all(resp.as_bytes()).expect("write resp");
+        stream.write_all(b"\n").expect("write newline");
+        req
+    });
+
+    let paths = ServicePaths {
+        user_theme: Some(theme_path),
+        state_dir: Some(tmp.path().to_path_buf()),
+        ..ServicePaths::offline()
+    };
+    let host = LiveSettingsHost::with_service_paths(paths, None, sock_path, None);
+
+    host.set_wallpaper_fit(WallpaperMode::Span, None, WallpaperFit::Contain)
+        .expect("span fit inheriting default");
+
+    let received = server.join().expect("ipc server thread");
+    assert!(
+        matches!(
+            received,
+            ControlRequest::Theme {
+                command: ThemeCommand::Reload
+            }
+        ),
+        "expected ThemeCommand::Reload, got {received:?}"
+    );
+
+    let after = WallpaperState::load_from_file(&state_path);
+    let entry = after.get("nord").expect("entry");
+    assert_eq!(entry.path, "/wp/default.png");
+    assert_eq!(entry.fit, WallpaperFit::Contain);
+    assert!(entry.span.is_none());
+}

@@ -13,6 +13,7 @@ fn active_snapshot() -> CompositorSnapshot {
         roundness_percent: 120,
         workspace_count: 5,
         workspace_switching: WorkspaceSwitchingMode::Independent,
+        wallpaper_mode: WallpaperMode::Same,
         windows: vec![stashed_terminal()],
         outputs: vec![focused_output()],
         panels: vec![PanelSummary {

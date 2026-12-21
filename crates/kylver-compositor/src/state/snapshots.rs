@@ -69,6 +69,11 @@ impl KylverState {
                     .effective_calibration(&out.name, serial, edid);
                 out.effective_peak_nits = cal.effective_peak_nits.round() as u32;
                 out.hdr_revert_remaining_secs = self.hdr_revert_remaining_secs(managed.id, now);
+                if out.enabled {
+                    let resolved = self.resolved_output_wallpaper(managed.id);
+                    out.wallpaper = resolved.path;
+                    out.wallpaper_fit = Some(resolved.fit);
+                }
             }
         }
         outputs
@@ -109,6 +114,7 @@ impl KylverState {
             roundness_percent,
             workspace_count: self.core.workspace_count(),
             workspace_switching: self.core.workspace_switching(),
+            wallpaper_mode: theme.wallpaper_config.mode,
             windows: self.window_summaries(),
             outputs,
             panels: self.shell.panel_summaries(),

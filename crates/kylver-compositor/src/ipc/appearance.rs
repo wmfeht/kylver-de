@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use kylver_protocol::ipc::{ControlResponse, DecorationCommand, ThemeCommand, WallpaperCommand};
-use kylver_tokens::{ThemeSnapshot, WallpaperFit};
+use kylver_tokens::{ThemeSnapshot, WallpaperFit, WallpaperMode};
 use serde_json::json;
 
 use super::{dispatch::DispatchOutcome, shell::relay};
@@ -121,33 +121,57 @@ pub(super) fn decoration(state: &mut KylverState, command: DecorationCommand) ->
 
 pub(super) fn wallpaper(state: &mut KylverState, command: WallpaperCommand) -> DispatchOutcome {
     match command {
-        WallpaperCommand::Get => {
-            let snap = state.theme_store.snapshot();
-            DispatchOutcome::Immediate(ControlResponse::ok_data(
-                "wallpaper",
-                json!({
-                    "wallpaper": snap.tokens.wallpaper,
-                    "fit": snap.tokens.wallpaper_fit.as_str(),
-                    "theme": snap.active_preset,
-                    "revision": snap.revision,
-                }),
-            ))
-        }
-
+        WallpaperCommand::Get => DispatchOutcome::Immediate(ControlResponse::ok_data(
+            "wallpaper",
+            state.wallpaper_status_json(),
+        )),
         WallpaperCommand::List { all } => list_wallpapers(state, all),
-        WallpaperCommand::Set { path, fit } => set_wallpaper(state, &path, fit.as_deref()),
-        WallpaperCommand::Next => wallpaper_result(state.cycle_wallpaper(1), "none"),
-        WallpaperCommand::Prev => wallpaper_result(state.cycle_wallpaper(-1), "none"),
-        WallpaperCommand::Clear => {
-            let snap = state.clear_wallpaper();
-            DispatchOutcome::Immediate(ControlResponse::ok_data(
-                "Wallpaper cleared",
-                json!({
-                    "wallpaper": snap.tokens.wallpaper,
-                    "theme": snap.active_preset,
-                    "revision": snap.revision,
-                }),
-            ))
+        WallpaperCommand::Set {
+            path,
+            fit,
+            output,
+            mode,
+        } => set_wallpaper(
+            state,
+            &path,
+            fit.as_deref(),
+            output.as_deref(),
+            mode.as_deref(),
+        ),
+        WallpaperCommand::Mode { mode } => match WallpaperMode::parse_str(&mode) {
+            Some(parsed) => {
+                let snap = state.set_wallpaper_mode(parsed);
+                DispatchOutcome::Immediate(ControlResponse::ok_data(
+                    format!(
+                        "Wallpaper mode set to {}",
+                        snap.wallpaper_config.mode.as_str()
+                    ),
+                    state.wallpaper_status_json(),
+                ))
+            }
+            None => DispatchOutcome::Immediate(ControlResponse::err(format!(
+                "unknown wallpaper mode `{mode}` (expected same, per-monitor, or span)"
+            ))),
+        },
+        WallpaperCommand::Next { output } => {
+            let res = state.cycle_wallpaper_targeted(1, output.as_deref());
+            wallpaper_result(state, res, output.as_deref(), "none")
+        }
+        WallpaperCommand::Prev { output } => {
+            let res = state.cycle_wallpaper_targeted(-1, output.as_deref());
+            wallpaper_result(state, res, output.as_deref(), "none")
+        }
+        WallpaperCommand::Clear { output } => {
+            match state.clear_wallpaper_targeted(output.as_deref()) {
+                Ok(_) => DispatchOutcome::Immediate(ControlResponse::ok_data(
+                    match output.as_deref() {
+                        Some(out) => format!("Wallpaper cleared for {out}"),
+                        None => "Wallpaper cleared".to_owned(),
+                    },
+                    state.wallpaper_status_json(),
+                )),
+                Err(err) => DispatchOutcome::Immediate(ControlResponse::err(err)),
+            }
         }
         WallpaperCommand::Picker => relay(
             state,
@@ -182,12 +206,19 @@ fn list_wallpapers(state: &KylverState, all: bool) -> DispatchOutcome {
         json!({
             "wallpapers": entries,
             "active": snap.tokens.wallpaper,
+            "mode": snap.wallpaper_config.mode.as_str(),
             "theme": snap.active_preset,
         }),
     ))
 }
 
-fn set_wallpaper(state: &mut KylverState, path: &str, fit: Option<&str>) -> DispatchOutcome {
+fn set_wallpaper(
+    state: &mut KylverState,
+    path: &str,
+    fit: Option<&str>,
+    output: Option<&str>,
+    mode: Option<&str>,
+) -> DispatchOutcome {
     let parsed_fit = match fit {
         Some(raw) => match WallpaperFit::parse_str(raw) {
             Some(f) => Some(f),
@@ -199,24 +230,156 @@ fn set_wallpaper(state: &mut KylverState, path: &str, fit: Option<&str>) -> Disp
         },
         None => None,
     };
+    let parsed_mode = match mode {
+        Some(raw) => match WallpaperMode::parse_str(raw) {
+            Some(m) => Some(m),
+            None => {
+                return DispatchOutcome::Immediate(ControlResponse::err(format!(
+                    "unknown wallpaper mode `{raw}` (expected same, per-monitor, or span)"
+                )));
+            }
+        },
+        None => None,
+    };
 
-    wallpaper_result(state.set_wallpaper(path, parsed_fit), path)
+    let res = state.set_wallpaper_targeted(path, parsed_fit, output, parsed_mode);
+    wallpaper_result(state, res, output, path)
 }
 
-fn wallpaper_result(result: Result<Arc<ThemeSnapshot>, String>, fallback: &str) -> DispatchOutcome {
+fn resolved_wallpaper_message(
+    snap: &ThemeSnapshot,
+    data: &serde_json::Value,
+    target_output: Option<&str>,
+    focused_output: Option<&str>,
+    fallback: &str,
+) -> (String, String) {
+    let trimmed = target_output.map(str::trim).filter(|s| !s.is_empty());
+    let is_all = trimmed.is_some_and(|s| s.eq_ignore_ascii_case("all"));
+    let resolved_output = match trimmed {
+        Some(_) if is_all => None,
+        Some(name) => Some(name),
+        None if snap.wallpaper_config.mode == WallpaperMode::PerMonitor => {
+            focused_output.map(str::trim).filter(|s| !s.is_empty())
+        }
+        None => None,
+    };
+    if let Some(name) = resolved_output
+        && let Some(out_path) = data
+            .get("outputs")
+            .and_then(serde_json::Value::as_array)
+            .and_then(|arr| {
+                arr.iter().find(|entry| {
+                    entry
+                        .get("name")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|n| n.eq_ignore_ascii_case(name))
+                })
+            })
+            .and_then(|entry| entry.get("path"))
+            .and_then(serde_json::Value::as_str)
+    {
+        return (
+            format!("Wallpaper set on {name} to {out_path}"),
+            out_path.to_owned(),
+        );
+    }
+    if !is_all && snap.wallpaper_config.mode == WallpaperMode::Span {
+        let path = data
+            .get("span")
+            .and_then(|s| s.get("path"))
+            .and_then(serde_json::Value::as_str)
+            .or(snap.tokens.wallpaper.as_deref())
+            .unwrap_or(fallback);
+        return (format!("Span wallpaper set to {path}"), path.to_owned());
+    }
+    let path = snap.tokens.wallpaper.as_deref().unwrap_or(fallback);
+    (format!("Wallpaper set to {path}"), path.to_owned())
+}
+
+fn wallpaper_result(
+    state: &KylverState,
+    result: Result<Arc<ThemeSnapshot>, String>,
+    target_output: Option<&str>,
+    fallback: &str,
+) -> DispatchOutcome {
     match result {
-        Ok(snap) => DispatchOutcome::Immediate(ControlResponse::ok_data(
-            format!(
-                "Wallpaper set to {}",
-                snap.tokens.wallpaper.as_deref().unwrap_or(fallback)
-            ),
-            json!({
-                "wallpaper": snap.tokens.wallpaper,
-                "fit": snap.tokens.wallpaper_fit.as_str(),
-                "theme": snap.active_preset,
-                "revision": snap.revision,
-            }),
-        )),
+        Ok(snap) => {
+            let mut data = state.wallpaper_status_json();
+            let focused_name = state
+                .outputs
+                .get(state.core.focused_output())
+                .map(|out| out.info.name.as_str());
+            let (message, reported_path) =
+                resolved_wallpaper_message(&snap, &data, target_output, focused_name, fallback);
+            if let Some(obj) = data.as_object_mut() {
+                obj.entry("wallpaper")
+                    .or_insert_with(|| json!(reported_path));
+            }
+            DispatchOutcome::Immediate(ControlResponse::ok_data(message, data))
+        }
         Err(err) => DispatchOutcome::Immediate(ControlResponse::err(err)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolved_wallpaper_message_reports_target_output_and_span_paths() {
+        let mut tokens = kylver_tokens::SemanticTokens::dark_default();
+        tokens.wallpaper = Some("/wp/default.png".to_owned());
+        let mut snap = ThemeSnapshot {
+            tokens,
+            revision: 1,
+            active_preset: "kylver-dark".to_owned(),
+            wallpaper_config: kylver_tokens::ThemeWallpaperSelection {
+                mode: WallpaperMode::PerMonitor,
+                ..kylver_tokens::ThemeWallpaperSelection::default()
+            },
+        };
+        let data = json!({
+            "span": { "path": "/wp/span.png", "fit": "cover" },
+            "outputs": [
+                { "name": "DP-1", "path": "/wp/dp1.png" },
+                { "name": "DP-2", "path": "/wp/default.png" },
+            ]
+        });
+        assert_eq!(
+            resolved_wallpaper_message(&snap, &data, Some("DP-1"), Some("DP-2"), "/wp/fb.png"),
+            (
+                "Wallpaper set on DP-1 to /wp/dp1.png".to_owned(),
+                "/wp/dp1.png".to_owned()
+            )
+        );
+        assert_eq!(
+            resolved_wallpaper_message(&snap, &data, None, Some("DP-1"), "/wp/fb.png"),
+            (
+                "Wallpaper set on DP-1 to /wp/dp1.png".to_owned(),
+                "/wp/dp1.png".to_owned()
+            )
+        );
+        assert_eq!(
+            resolved_wallpaper_message(&snap, &data, Some("all"), Some("DP-1"), "/wp/fb.png"),
+            (
+                "Wallpaper set to /wp/default.png".to_owned(),
+                "/wp/default.png".to_owned()
+            )
+        );
+        snap.wallpaper_config.mode = WallpaperMode::Span;
+        assert_eq!(
+            resolved_wallpaper_message(&snap, &data, None, Some("DP-1"), "/wp/fb.png"),
+            (
+                "Span wallpaper set to /wp/span.png".to_owned(),
+                "/wp/span.png".to_owned()
+            )
+        );
+        assert_eq!(
+            resolved_wallpaper_message(&snap, &data, Some("all"), Some("DP-1"), "/wp/fb.png"),
+            (
+                "Wallpaper set to /wp/default.png".to_owned(),
+                "/wp/default.png".to_owned()
+            )
+        );
     }
 }

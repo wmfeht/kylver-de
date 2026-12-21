@@ -200,16 +200,17 @@ pub use sync::{
     sync_config_path_with_env, sync_ledger_path_with_env, unified_diff, verify_safe_write_target,
 };
 pub use theme::{
-    BUNDLED_PRESET_NAMES, DEFAULT_PRESET_NAME, SUPPORTED_WALLPAPER_EXTENSIONS, SYSTEM_THEME_PATH,
-    SYSTEM_THEMES_DIR, SYSTEM_WALLPAPERS_DIR, SemanticTokens, ThemeCatalogEntry, ThemeCatalogInfo,
-    ThemeCurrentInfo, ThemeOverride, ThemePaletteSummary, ThemeService, ThemeSnapshot, ThemeStore,
-    ThemeWallpaperSelection, WallpaperCatalogEntry, WallpaperEntry, WallpaperFit, WallpaperState,
-    available_theme_catalog_in_dirs, available_theme_names_in_dirs, bundled_preset_names,
-    bundled_presets, default_themes_dirs, default_wallpaper_dirs, discover_wallpapers_in_dirs,
-    format_theme_display_name, is_supported_wallpaper_path, normalize_theme_slug,
-    pictures_wallpapers_dir, preset_by_name, resolve_theme_default, resolve_theme_in_dirs,
-    user_theme_path, user_themes_dir, user_wallpaper_state_path, user_wallpapers_dir,
-    validate_theme_slug,
+    BUNDLED_PRESET_NAMES, DEFAULT_PRESET_NAME, OutputWallpaperEntry,
+    SUPPORTED_WALLPAPER_EXTENSIONS, SYSTEM_THEME_PATH, SYSTEM_THEMES_DIR, SYSTEM_WALLPAPERS_DIR,
+    SemanticTokens, ThemeCatalogEntry, ThemeCatalogInfo, ThemeCurrentInfo, ThemeOverride,
+    ThemePaletteSummary, ThemeService, ThemeSnapshot, ThemeStore, ThemeWallpaperSelection,
+    WallpaperCatalogEntry, WallpaperEntry, WallpaperFit, WallpaperImage, WallpaperMode,
+    WallpaperState, available_theme_catalog_in_dirs, available_theme_names_in_dirs,
+    bundled_preset_names, bundled_presets, default_themes_dirs, default_wallpaper_dirs,
+    discover_wallpapers_in_dirs, format_theme_display_name, is_supported_wallpaper_path,
+    normalize_theme_slug, pictures_wallpapers_dir, preset_by_name, resolve_theme_default,
+    resolve_theme_in_dirs, user_theme_path, user_themes_dir, user_wallpaper_state_path,
+    user_wallpapers_dir, validate_theme_slug,
 };
 pub use thumbnails::{GenerationOutcome, ThumbnailManager, ThumbnailReady};
 pub use tray::{TrayItem, TrayMenuItem, TrayPixmapMeta, TrayService, TraySnapshot, TrayStatus};

@@ -169,6 +169,7 @@ pub struct SettingsState {
     pub theme_query: TextEdit,
     /// Theme Library light/dark filter.
     pub theme_filter: ThemeFilter,
+    pub wallpaper_target_output: Option<String>,
     /// Identifier of any currently open `choice_menu` popover.
     pub open_choice: Option<String>,
     /// Action ID currently recording a new keybind chord (used by Page 5).
@@ -378,6 +379,7 @@ impl SettingsState {
             search_query: TextEdit::new(""),
             theme_query: TextEdit::new(""),
             theme_filter: ThemeFilter::All,
+            wallpaper_target_output: None,
             open_choice: None,
             recording_keybind: None,
             recording_generation: 0,

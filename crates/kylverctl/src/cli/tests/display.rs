@@ -65,6 +65,12 @@ fn rejects_invalid_roundness_values() {
 #[test]
 fn wallpaper_queries() {
     assert_request(
+        &["wallpaper"],
+        ControlRequest::Wallpaper {
+            command: WallpaperCommand::Get,
+        },
+    );
+    assert_request(
         &["wallpaper", "get"],
         ControlRequest::Wallpaper {
             command: WallpaperCommand::Get,
@@ -86,13 +92,60 @@ fn wallpaper_set_next_and_picker() {
             command: WallpaperCommand::Set {
                 path: "/tmp/wall.png".to_owned(),
                 fit: Some("contain".to_owned()),
+                output: None,
+                mode: None,
+            },
+        },
+    );
+    assert_request(
+        &[
+            "wallpaper",
+            "set",
+            "/tmp/wall.png",
+            "--output",
+            "DP-1",
+            "--mode",
+            "per-monitor",
+            "--fit",
+            "cover",
+        ],
+        ControlRequest::Wallpaper {
+            command: WallpaperCommand::Set {
+                path: "/tmp/wall.png".to_owned(),
+                fit: Some("cover".to_owned()),
+                output: Some("DP-1".to_owned()),
+                mode: Some("per-monitor".to_owned()),
+            },
+        },
+    );
+    assert_request(
+        &["wallpaper", "mode", "span"],
+        ControlRequest::Wallpaper {
+            command: WallpaperCommand::Mode {
+                mode: "span".to_owned(),
+            },
+        },
+    );
+    assert_request(
+        &["wallpaper", "clear", "--output", "DP-1"],
+        ControlRequest::Wallpaper {
+            command: WallpaperCommand::Clear {
+                output: Some("DP-1".to_owned()),
             },
         },
     );
     assert_request(
         &["wallpaper", "next"],
         ControlRequest::Wallpaper {
-            command: WallpaperCommand::Next,
+            command: WallpaperCommand::Next { output: None },
+        },
+    );
+    assert_request(
+        &["wallpaper", "prev", "--output", "DP-2"],
+        ControlRequest::Wallpaper {
+            command: WallpaperCommand::Prev {
+                output: Some("DP-2".to_owned()),
+            },
         },
     );
     assert_request(
