@@ -209,3 +209,155 @@ fn session_socket_retires_after_accept_and_preserves_replacement() {
     assert!(child.wait().expect("driver exit").success());
     assert_eq!(fs::read(&path).expect("replacement file"), b"replacement");
 }
+
+fn decoded(image: &Value) -> Vec<u8> {
+    use base64::prelude::*;
+    BASE64_STANDARD
+        .decode(image["data"].as_str().expect("base64 payload"))
+        .expect("base64")
+}
+
+#[test]
+fn session_image_modes_deliver_identical_bytes_and_expire_on_disconnect() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut client = Client::open(&["capture"], false);
+    let mut req = json!({"id":2,"op":"ui.screenshot","scope":"bar","region_px":[1,1,180,16],"delivery":"inline"});
+    let inline = client.send(req.clone());
+    assert_eq!(inline["ok"], true, "{inline}");
+    let bytes = decoded(&inline["image"]);
+    assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+    req["delivery"] = json!("file");
+    let file = client.send(req.clone());
+    let path = std::path::Path::new(file["image"]["path"].as_str().expect("file"));
+    assert_eq!(
+        path.metadata().expect("metadata").permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(std::fs::read(path).expect("export"), bytes);
+    req["delivery"] = json!("handle");
+    let image = client.send(req);
+    let handle = &image["image"]["handle"];
+    let mut chunked = Vec::new();
+    loop {
+        let chunk = client.send(
+            json!({"id":3,"op":"image.read","handle":handle,"offset":chunked.len(),"max_bytes":73}),
+        );
+        chunked.extend(decoded(&chunk));
+        if chunk["next_offset"].is_null() {
+            break;
+        }
+        assert_eq!(chunk["next_offset"], chunked.len());
+    }
+    assert_eq!(chunked, bytes);
+    for (offset, count) in [(bytes.len() + 1, 10), (0, 0), (0, 49153)] {
+        let invalid = client.send(
+            json!({"id":3,"op":"image.read","handle":handle,"offset":offset,"max_bytes":count}),
+        );
+        assert_eq!(invalid["error"]["code"], "invalid_argument");
+    }
+    let mut other = Client::open(&["capture"], false);
+    assert_eq!(
+        other.send(json!({"id":3,"op":"image.read","handle":handle,"offset":0}))["error"]["code"],
+        "stale_capture"
+    );
+    drop(client);
+    assert!(!path.exists());
+}
+
+#[test]
+fn session_image_grants_and_native_zoom() {
+    let mut no_pixels = Client::open(&["inspect"], false);
+    assert_eq!(
+        no_pixels.send(json!({"id":3,"op":"ui.screenshot"}))["error"]["code"],
+        "denied"
+    );
+    let mut client = Client::open(&["capture"], false);
+    let annotated =
+        client.send(json!({"id":3,"op":"ui.screenshot","annotate":{"mode":"accessibility"}}));
+    assert_eq!(annotated["error"]["code"], "denied");
+    let native = client
+        .send(json!({"id":3,"op":"ui.screenshot","region_px":[10,2,160,20],"delivery":"inline"}));
+    let preview = client
+        .send(json!({"id":4,"op":"ui.screenshot","region_px":[10,2,160,20],"max_width_px":80}));
+    assert_eq!(preview["size_px"], json!([80, 10]));
+    let mut zoom = json!({"id":5,"op":"ui.zoom","capture":preview["capture"],"region_px":[0,0,81,10],"delivery":"inline"});
+    assert_eq!(
+        client.send(zoom.clone())["error"]["code"],
+        "invalid_argument"
+    );
+    zoom["region_px"] = json!([0, 0, 80, 10]);
+    let child = client.send(zoom.clone());
+    assert_eq!(child["parent"], preview["capture"]);
+    assert_eq!(child["origin_logical"], native["origin_logical"]);
+    assert_eq!(decoded(&child["image"]), decoded(&native["image"]));
+    assert_eq!(client.send(zoom)["error"]["code"], "stale_capture");
+}
+
+#[test]
+fn session_image_marks_are_scoped_and_never_replayed() {
+    let mut client = Client::open(
+        &["inspect", "semantic_act", "capture", "foreground_input"],
+        false,
+    );
+    let bar=client.send(json!({"id":2,"op":"ui.find","within":{"surface":"bar"},"key":"luau-bar:kylver.audio:audio_bar_btn"}));
+    let click=client.send(json!({"id":3,"op":"input.perform","request_id":"click","ref":bar["ref"],"events":[{"click":true}]}));
+    assert_eq!(click["ok"], true, "{click}");
+    let req = json!({"id":4,"op":"ui.screenshot","surface":"audio","annotate":{"mode":"interactive","strategy":"deterministic"}});
+    let first = client.send(req.clone());
+    let image = client.send(req);
+    assert_eq!(image["ok"], true, "{image}");
+    let map: &Value = &image["control_map"];
+    let marks = map["marks"].as_array().expect("control map");
+    assert!(marks.len() >= 3, "{map}");
+    let mute = marks
+        .iter()
+        .find(|mark| mark["name"] == "Mute default output")
+        .expect("mute");
+    let mut inspect =
+        json!({"id":5,"op":"ui.inspect","capture":first["capture"],"mark":mute["mark"]});
+    assert_eq!(
+        client.send(inspect.clone())["error"]["code"],
+        "stale_capture"
+    );
+    inspect["capture"] = image["capture"].clone();
+    assert_eq!(client.send(inspect.clone())["ref"], mute["ref"]);
+    let action = json!({"id":6,"op":"ui.act","capture":image["capture"],"mark":mute["mark"],"request_id":"m1","action":"click"});
+    let result = client.send(action.clone());
+    assert_eq!(result["ok"], true, "{result}");
+    assert_eq!(client.send(action), result);
+    assert_eq!(client.audio()["muted"], true);
+    assert_eq!(client.send(inspect)["error"]["code"], "stale_frame");
+    let audit=client.send(json!({"id":7,"op":"ui.screenshot","annotate":{"mode":"accessibility","strategy":"raw","max_marks":3}}));
+    assert_eq!(
+        audit["control_map"]["marks"]
+            .as_array()
+            .expect("audit")
+            .len(),
+        3
+    );
+}
+
+#[test]
+fn session_image_tiny_preview_and_pointer_only_mark() {
+    let mut client = Client::open(&["inspect", "capture", "foreground_input"], true);
+    let mut shot = json!({"id":2,"op":"ui.screenshot","max_width_px":1,"annotate":{"mode":"interactive","strategy":"raw","max_marks":1,"action":"pointer"}});
+    let first = client.send(shot.clone());
+    assert_eq!(first["size_px"], json!([1, 1]), "{first}");
+    let map = &first["control_map"];
+    let _: kylver_protocol::automation::ControlMap =
+        serde_json::from_value(map.clone()).expect("typed control map");
+    assert_eq!(map["marks"][0]["bounds_px"], json!([0, 0, 1, 1]), "{map}");
+    let pointer = json!({"id":3,"op":"input.perform","request_id":"p","capture":first["capture"],"mark":1,"events":[{"click":true}]});
+    let rehearsal = client.send(pointer);
+    assert_eq!(rehearsal["status"], "rehearsed", "{rehearsal}");
+    if let Some(offset) = map["next_offset"].as_u64() {
+        shot["annotate"]["offset"] = json!(offset);
+        let next = client.send(shot);
+        assert_ne!(
+            next["control_map"]["marks"][0]["ref"],
+            map["marks"][0]["ref"]
+        );
+    }
+    let unsupported = client.send(json!({"id":4,"op":"ui.screenshot","delivery":"url"}));
+    assert_eq!(unsupported["error"]["code"], "unsupported");
+}

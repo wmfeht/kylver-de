@@ -1,0 +1,191 @@
+// SPDX-License-Identifier: MIT
+
+use std::collections::VecDeque;
+use std::io::Write;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Sender};
+use std::time::{Duration, Instant};
+
+use base64::prelude::*;
+use kylver_protocol::automation::{Delivery, ImageDescriptor, ImageSource, MAX_INLINE_PNG_BYTES};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use super::{Code, Failure, Response};
+
+const LEASE: Duration = Duration::from_secs(30);
+const KEEP: usize = 4;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Read {
+    handle: String,
+    offset: usize,
+    max_bytes: Option<usize>,
+}
+
+struct Handle {
+    id: String,
+    png: Vec<u8>,
+    created: Instant,
+}
+
+struct Export {
+    cancel: Sender<()>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for Export {
+    fn drop(&mut self) {
+        let _ = self.cancel.send(());
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct DeliveryStore {
+    handles: VecDeque<Handle>,
+    exports: Vec<Export>,
+}
+
+fn private_runtime() -> Option<PathBuf> {
+    let dir = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")?);
+    let metadata = dir.symlink_metadata().ok()?;
+    (dir.is_absolute()
+        && metadata.is_dir()
+        && metadata.uid() == rustix::process::getuid().as_raw()
+        && metadata.mode() & 0o777 == 0o700)
+        .then_some(dir)
+}
+
+pub(crate) fn modes(grants: &[String]) -> Vec<Delivery> {
+    if !grants.iter().any(|g| g == "capture") {
+        return Vec::new();
+    }
+    let mut modes = vec![Delivery::Handle, Delivery::Inline];
+    if private_runtime().is_some() {
+        modes.push(Delivery::File);
+    }
+    modes
+}
+
+impl DeliveryStore {
+    pub(super) fn deliver(
+        &mut self,
+        mode: Delivery,
+        id: &str,
+        png: Vec<u8>,
+    ) -> Result<ImageDescriptor, Failure> {
+        let bytes = png.len();
+        let source = match mode {
+            Delivery::Inline => inline(&png)?,
+            Delivery::File => self.export(&png).map_err(|_| Code::Unavailable)?,
+            Delivery::Handle => {
+                let handle = format!("p{id}");
+                if self.handles.len() >= KEEP {
+                    self.handles.pop_front();
+                }
+                self.handles.push_back(Handle {
+                    id: handle.clone(),
+                    png,
+                    created: Instant::now(),
+                });
+                ImageSource::Handle { handle }
+            }
+        };
+        Ok(ImageDescriptor {
+            mime: "image/png".to_owned(),
+            bytes,
+            source,
+        })
+    }
+
+    fn export(&mut self, png: &[u8]) -> std::io::Result<ImageSource> {
+        self.exports
+            .retain(|e| e.worker.as_ref().is_some_and(|w| !w.is_finished()));
+        if self.exports.len() >= KEEP {
+            return Err(std::io::ErrorKind::WouldBlock.into());
+        }
+        let dir = private_runtime().ok_or(std::io::ErrorKind::PermissionDenied)?;
+        let mut file = tempfile::Builder::new()
+            .suffix(".png")
+            .permissions(std::fs::Permissions::from_mode(0o600))
+            .tempfile_in(dir)?;
+        file.write_all(png)?;
+        file.flush()?;
+        let path = file
+            .path()
+            .to_str()
+            .ok_or(std::io::ErrorKind::InvalidData)?
+            .to_owned();
+        let (cancel, receiver) = mpsc::channel();
+        let worker = std::thread::Builder::new().spawn(move || {
+            let _ = receiver.recv_timeout(LEASE);
+            drop(file);
+        })?;
+        self.exports.push(Export {
+            cancel,
+            worker: Some(worker),
+        });
+        Ok(ImageSource::File {
+            path,
+            expires_in_s: LEASE.as_secs(),
+        })
+    }
+
+    pub(super) fn read(&mut self, args: Value) -> Response {
+        let request = Read::deserialize(args).map_err(|_| Code::InvalidArgument)?;
+        self.handles.retain(|h| h.created.elapsed() < LEASE);
+        let handle = self
+            .handles
+            .iter()
+            .find(|h| h.id == request.handle)
+            .ok_or(Code::StaleCapture)?;
+        let size = request.max_bytes.unwrap_or(MAX_INLINE_PNG_BYTES);
+        if size == 0 || size > MAX_INLINE_PNG_BYTES || request.offset > handle.png.len() {
+            return Err(Code::InvalidArgument);
+        }
+        let end = (request.offset + size).min(handle.png.len());
+        Ok(
+            json!({"encoding":"base64","data":BASE64_STANDARD.encode(&handle.png[request.offset..end]),
+            "offset":request.offset,"bytes":end-request.offset,"next_offset":(end<handle.png.len()).then_some(end)}),
+        )
+    }
+}
+
+fn inline(png: &[u8]) -> Result<ImageSource, Failure> {
+    if png.len() > MAX_INLINE_PNG_BYTES {
+        return Err(Failure::Size {
+            bytes: png.len(),
+            limit: MAX_INLINE_PNG_BYTES,
+        });
+    }
+    Ok(ImageSource::Inline {
+        encoding: "base64".into(),
+        data: BASE64_STANDARD.encode(png),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn image_inline_boundary_is_exact() {
+        let png = vec![0; 49153];
+        let Ok(ImageSource::Inline { data, .. }) = inline(&png[..49152]) else {
+            panic!("within limit")
+        };
+        assert_eq!(data.len(), 65536);
+        assert!(matches!(
+            inline(&png),
+            Err(Failure::Size {
+                bytes: 49153,
+                limit: 49152
+            })
+        ));
+    }
+}
