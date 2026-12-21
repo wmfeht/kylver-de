@@ -22,6 +22,7 @@ pub mod rules;
 pub mod session_lock;
 pub mod spring;
 mod state;
+pub mod terminal;
 pub mod wallpaper;
 
 pub use action::{
@@ -92,6 +93,12 @@ pub use state::{
     DEFAULT_MASTER_RATIO, DEFAULT_OUTER_GAP, DWINDLE_LAYOUT_ID, FLOATING_LAYOUT_ID,
     MAX_MASTER_RATIO, MAX_WINDOW_GAP, MIN_MASTER_RATIO, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH,
     ResizeEdges, SCROLL_LAYOUT_ID, StackDividerGrab, StashSuspendState, WindowState,
+};
+pub use terminal::{
+    FALLBACK_TERMINALS, KYLVER_DEV_TERMINAL_ENV, ResolvedTerminal, TERMINAL_ENV,
+    configured_terminal, default_terminal_exec_flags, detect_terminal, detect_terminal_spec,
+    missing_terminal_message, parse_exec_argv, resolve_terminal_spec_with_env,
+    resolve_terminal_with_env,
 };
 pub use wallpaper::{
     OutputWallpaperInput, ResolvedWallpaper, SpanSlice, WallpaperSource, compute_span_bbox,

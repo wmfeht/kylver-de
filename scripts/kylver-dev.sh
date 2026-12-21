@@ -7,7 +7,7 @@ set -euo pipefail
 # compositor window (with out-of-process GPU-free kylver-shell) and spawns a terminal inside it.
 # Usage: ./scripts/kylver-dev.sh [extra kylver args...]
 # Override build profile via KYLVER_PROFILE=debug|release (default: debug).
-# Override terminal via KYLVER_DEV_TERMINAL (e.g. KYLVER_DEV_TERMINAL=ghostty).
+# Override terminal via KYLVER_DEV_TERMINAL or TERMINAL (e.g. KYLVER_DEV_TERMINAL=ghostty).
 # Override control socket via KYLVER_DEV_SOCKET.
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -54,18 +54,129 @@ export KYLVER_SHELL_BIN="${shell_bin}"
 export KYLVER_SETTINGS_BIN="${settings_bin}"
 export KYLVER_EXTENSIONS_DIR="${KYLVER_EXTENSIONS_DIR:-${repo_root}/extensions}"
 
+has_executable() {
+  local name="$1" dir
+  [[ -n "${PATH:-}" ]] || return 1
+  IFS=: read -r -a _path_dirs <<< "${PATH}"
+  for dir in "${_path_dirs[@]}"; do
+    [[ -n "$dir" ]] || continue
+    if [[ -f "${dir}/${name}" && -x "${dir}/${name}" ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Mirrors kylver_core::parse_exec_argv and configured_terminal's launch_args stripping.
+parse_terminal_cmd() {
+  local input="$1"
+  local -i len=${#input} i=0 has_current=0
+  local current="" ch="" next=""
+  term_cmd=()
+
+  while (( i < len )); do
+    ch="${input:i:1}"
+    i+=1
+    case "$ch" in
+      "'")
+        has_current=1
+        while (( i < len )); do
+          next="${input:i:1}"
+          i+=1
+          [[ "$next" == "'" ]] && break
+          current+="$next"
+        done
+        ;;
+      '"')
+        has_current=1
+        while (( i < len )); do
+          next="${input:i:1}"
+          i+=1
+          if [[ "$next" == '"' ]]; then
+            break
+          elif [[ "$next" == '\' ]]; then
+            if (( i < len )); then
+              local esc="${input:i:1}"
+              case "$esc" in
+                '"'|'\'|'$'|'`')
+                  current+="$esc"
+                  i+=1
+                  ;;
+                *)
+                  current+='\'
+                  ;;
+              esac
+            else
+              current+='\'
+            fi
+          else
+            current+="$next"
+          fi
+        done
+        ;;
+      '\')
+        if (( i < len )); then
+          has_current=1
+          current+="${input:i:1}"
+          i+=1
+        fi
+        ;;
+      [[:space:]])
+        if (( has_current )); then
+          term_cmd+=("$current")
+          current=""
+          has_current=0
+        fi
+        ;;
+      *)
+        has_current=1
+        current+="$ch"
+        ;;
+    esac
+  done
+
+  if (( has_current )); then
+    term_cmd+=("$current")
+  fi
+
+  if (( ${#term_cmd[@]} == 0 )) || [[ -z "${term_cmd[0]//[[:space:]]/}" ]]; then
+    term_cmd=()
+    return 1
+  fi
+
+  if (( ${#term_cmd[@]} > 1 )); then
+    local last="${term_cmd[${#term_cmd[@]}-1]}"
+    if [[ "$last" == "-e" || "$last" == "--" ]]; then
+      unset 'term_cmd[${#term_cmd[@]}-1]'
+    fi
+  fi
+  return 0
+}
+
+dev_terminal="${KYLVER_DEV_TERMINAL:-}"
+env_terminal="${TERMINAL:-}"
 declare -a term_cmd=()
-if [[ -n "${KYLVER_DEV_TERMINAL:-}" ]]; then
-  # shellcheck disable=SC2206
-  term_cmd=(${KYLVER_DEV_TERMINAL})
-elif command -v foot >/dev/null 2>&1; then
+used_env_override=false
+if parse_terminal_cmd "$dev_terminal"; then
+  used_env_override=true
+elif parse_terminal_cmd "$env_terminal"; then
+  used_env_override=true
+elif has_executable foot; then
   term_cmd=(foot)
-elif command -v ghostty >/dev/null 2>&1; then
+elif has_executable ghostty; then
   term_cmd=(ghostty --gtk-single-instance=false)
-elif command -v kitty >/dev/null 2>&1; then
+elif has_executable kitty; then
   term_cmd=(kitty --single-instance=no)
-elif command -v alacritty >/dev/null 2>&1; then
+elif has_executable alacritty; then
   term_cmd=(alacritty)
+elif has_executable wezterm; then
+  term_cmd=(wezterm)
+elif has_executable xdg-terminal-exec; then
+  term_cmd=(xdg-terminal-exec)
+fi
+
+if [[ ${#term_cmd[@]} -gt 0 && "$used_env_override" == false ]]; then
+  export KYLVER_DEV_TERMINAL="${term_cmd[*]}"
 fi
 
 declare -a extra_args=()
@@ -77,6 +188,8 @@ echo "==> Starting nested kylver dev compositor (${width}x${height})"
 echo "    Shell binary: ${shell_bin} (out-of-process GPU-free kylver_shell_v1)"
 if [[ ${#term_cmd[@]} -gt 0 ]]; then
   echo "    Auto-spawning: ${term_cmd[*]}"
+else
+  echo "    Warning: no supported terminal found (foot, ghostty, kitty, alacritty, wezterm, xdg-terminal-exec); set KYLVER_DEV_TERMINAL or TERMINAL" >&2
 fi
 if [[ "$has_control_socket_arg" == false ]]; then
   echo "    Control CLI: ${ctl_bin} --socket ${control_sock} status"
