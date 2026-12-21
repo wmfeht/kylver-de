@@ -196,24 +196,9 @@ impl LiveSettingsHost {
     }
 
     fn run_local_sync_if_active(&self, target: Option<&str>) -> HostResult {
-        let cfg = self.sync_service.config();
-        if !cfg.enabled || !cfg.auto_sync_on_change {
-            return Ok(());
-        }
-        if let Some(id) = target {
-            let active = self
-                .sync_service
-                .status_snapshot()
-                .targets
-                .iter()
-                .any(|t| t.id == id && t.active);
-            if !active {
-                return Ok(());
-            }
-        }
         let inputs = self.sync_runtime_inputs();
         self.sync_service
-            .run(target, false, &inputs)
+            .run_if_auto_sync(target, &inputs)
             .map(|_| ())
             .map_err(|err| format!("Sync failed: {err}"))
     }

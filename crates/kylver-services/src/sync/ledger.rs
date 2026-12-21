@@ -3,7 +3,7 @@
 //! Atomic sync state ledger (`$XDG_STATE_HOME/kylver/sync-state.json`), SHA-256 content hashing,
 //! and pre-first-touch backup management (`$XDG_STATE_HOME/kylver/sync-backups/<target_id>/`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -97,6 +97,10 @@ pub struct SyncLedger {
     /// Content hash of the most recently reconciled sync inputs, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_context_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pending_global: bool,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub pending_targets: BTreeSet<String>,
     /// Per-target ledger state keyed by reverse-DNS plugin ID.
     #[serde(default)]
     pub targets: BTreeMap<String, TargetLedgerEntry>,
@@ -111,6 +115,8 @@ impl Default for SyncLedger {
         Self {
             schema_version: SYNC_LEDGER_SCHEMA_VERSION,
             last_context_hash: None,
+            pending_global: false,
+            pending_targets: BTreeSet::new(),
             targets: BTreeMap::new(),
         }
     }

@@ -309,3 +309,162 @@ fn mutate_config_refuses_malformed_sync_toml_and_preserves_values_after_repair()
     assert_eq!(updated.tone, ThemeTone::Contrast);
     assert_eq!(updated.debounce_ms, 250);
 }
+
+fn setup_kitty_sentinel(fx: &TestFixture) -> (PathBuf, Arc<MockReloadRunner>, SyncService) {
+    fx.write_plugin(&KITTY);
+    let kitty_dir = fx.xdg.config_home().expect("cfg").join("kitty");
+    fs::create_dir_all(&kitty_dir).expect("mkdir kitty");
+    let theme_file = kitty_dir.join("kylver-theme.conf");
+    fs::write(&theme_file, "# sentinel\n").expect("write sentinel");
+    let reloader = Arc::new(MockReloadRunner::new());
+    let svc = fx.build_service(MockDetectEnv::default(), Arc::clone(&reloader));
+    (theme_file, reloader, svc)
+}
+
+fn assert_empty_sync_report(svc: &SyncService, cmd: &SyncCommand, inputs: &SyncRuntimeInputs) {
+    let val = svc
+        .handle_ipc_command(cmd, inputs)
+        .expect("deferred command");
+    assert!(
+        serde_json::from_value::<SyncRunReport>(val)
+            .expect("decode report")
+            .targets
+            .is_empty()
+    );
+}
+
+fn deferred_kitty_commands() -> [SyncCommand; 4] {
+    [
+        SyncCommand::SetTone {
+            target: Some("kylver.kitty".to_owned()),
+            tone: SyncToneOverride::Darker,
+        },
+        SyncCommand::SetSetting {
+            target: "kylver.kitty".to_owned(),
+            key: "palette_style".to_owned(),
+            value: serde_json::json!("muted"),
+        },
+        SyncCommand::ResetSettings {
+            target: "kylver.kitty".to_owned(),
+        },
+        SyncCommand::SetTone {
+            target: None,
+            tone: SyncToneOverride::Lighter,
+        },
+    ]
+}
+
+#[test]
+fn ipc_commands_defer_writes_and_track_pending_until_run_when_auto_sync_disabled() {
+    let fx = TestFixture::new();
+    let (theme_file, reloader, svc) = setup_kitty_sentinel(&fx);
+    let inputs = SyncRuntimeInputs::default();
+
+    svc.set_enabled(true).expect("enable master sync");
+    svc.set_auto_sync(false).expect("disable auto sync");
+    assert!(!svc.has_pending_changes());
+    assert!(!svc.should_auto_sync(None));
+    assert!(!svc.should_auto_sync(Some("kylver.kitty")));
+
+    svc.handle_ipc_command(
+        &SyncCommand::SetMode {
+            target: "kylver.kitty".to_owned(),
+            mode: SyncTargetMode::Enabled,
+        },
+        &inputs,
+    )
+    .expect("set mode");
+    assert_eq!(
+        fs::read_to_string(&theme_file).expect("read"),
+        "# sentinel\n"
+    );
+    assert!(svc.pending_targets().contains("kylver.kitty"));
+
+    for cmd in deferred_kitty_commands() {
+        assert_empty_sync_report(&svc, &cmd, &inputs);
+        assert_eq!(
+            fs::read_to_string(&theme_file).expect("read"),
+            "# sentinel\n"
+        );
+    }
+    assert!(reloader.recorded_signals().is_empty());
+
+    let run_target = SyncCommand::Run {
+        target: Some("kylver.kitty".to_owned()),
+        force: true,
+    };
+    let val = svc
+        .handle_ipc_command(&run_target, &inputs)
+        .expect("run target");
+    let report: SyncRunReport = serde_json::from_value(val).expect("decode report");
+    assert_eq!(report.targets.len(), 1);
+    assert_contains(
+        &fs::read_to_string(&theme_file).expect("read updated"),
+        &["# tone=darker", "palette_style semantic"],
+    );
+    assert!(!svc.pending_targets().contains("kylver.kitty"));
+    assert!(svc.has_pending_changes(), "global pending tone remains");
+
+    let run_all = SyncCommand::Run {
+        target: None,
+        force: false,
+    };
+    svc.handle_ipc_command(&run_all, &inputs).expect("run all");
+    assert!(!svc.has_pending_changes());
+    assert!(svc.pending_targets().is_empty());
+}
+
+#[test]
+fn disabling_target_clears_pending_and_auto_sync_on_enables_immediate_set_mode() {
+    let fx = TestFixture::new();
+    fx.write_plugin(&KITTY);
+
+    let kitty_dir = fx.xdg.config_home().expect("cfg").join("kitty");
+    fs::create_dir_all(&kitty_dir).expect("mkdir kitty");
+    let theme_file = kitty_dir.join("kylver-theme.conf");
+    let sentinel = "# sentinel\n";
+    fs::write(&theme_file, sentinel).expect("write sentinel");
+
+    let reloader = Arc::new(MockReloadRunner::new());
+    let svc = fx.build_service(MockDetectEnv::default(), reloader);
+    let inputs = SyncRuntimeInputs::default();
+
+    svc.set_auto_sync(false).expect("disable auto sync");
+    svc.handle_ipc_command(
+        &SyncCommand::SetMode {
+            target: "kylver.kitty".to_owned(),
+            mode: SyncTargetMode::Enabled,
+        },
+        &inputs,
+    )
+    .expect("enable while auto-sync off");
+    assert!(svc.pending_targets().contains("kylver.kitty"));
+    assert_eq!(fs::read_to_string(&theme_file).expect("read"), sentinel);
+
+    svc.handle_ipc_command(
+        &SyncCommand::SetMode {
+            target: "kylver.kitty".to_owned(),
+            mode: SyncTargetMode::Disabled,
+        },
+        &inputs,
+    )
+    .expect("disable pending target");
+    assert!(!svc.has_pending_changes());
+    assert_eq!(fs::read_to_string(&theme_file).expect("read"), sentinel);
+
+    svc.set_auto_sync(true).expect("enable auto sync");
+    assert!(svc.should_auto_sync(None));
+    assert!(!svc.should_auto_sync(Some("kylver.kitty")));
+    svc.handle_ipc_command(
+        &SyncCommand::SetMode {
+            target: "kylver.kitty".to_owned(),
+            mode: SyncTargetMode::Enabled,
+        },
+        &inputs,
+    )
+    .expect("enable while auto-sync on");
+    assert!(svc.should_auto_sync(Some("kylver.kitty")));
+    let synced = fs::read_to_string(&theme_file).expect("read synced");
+    assert!(synced.contains("# tone=default"));
+    assert!(!svc.has_pending_changes());
+}

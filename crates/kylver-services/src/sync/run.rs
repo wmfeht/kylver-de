@@ -77,6 +77,7 @@ impl SyncService {
             ledger.last_context_hash = Some(context_hash);
             ledger_dirty = true;
         }
+        ledger_dirty |= clear_pending(&mut ledger, target_filter, config.enabled);
 
         if ledger_dirty {
             self.save_ledger(ledger)?;
@@ -84,6 +85,23 @@ impl SyncService {
 
         Ok(SyncRunReport { targets: outcomes })
     }
+}
+
+fn clear_pending(
+    ledger: &mut super::SyncLedger,
+    target_filter: Option<&str>,
+    enabled: bool,
+) -> bool {
+    if let Some(filter) = target_filter {
+        return ledger.pending_targets.remove(filter);
+    }
+    if !enabled {
+        return false;
+    }
+    let cleared_global = std::mem::take(&mut ledger.pending_global);
+    let cleared_targets = !ledger.pending_targets.is_empty();
+    ledger.pending_targets.clear();
+    cleared_global || cleared_targets
 }
 
 fn reduction_error(
