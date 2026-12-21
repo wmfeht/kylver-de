@@ -199,10 +199,16 @@ fn other_selector_fields_match(selector: &MonitorSelector, identity: &MonitorIde
     true
 }
 
-const fn has_edid_selector_fields(selector: &MonitorSelector) -> bool {
-    selector.pnp_id.is_some()
+fn has_edid_selector_fields(selector: &MonitorSelector) -> bool {
+    selector
+        .pnp_id
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
         || selector.product_code.is_some()
-        || selector.serial.is_some()
+        || selector
+            .serial
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
         || selector.manufacture_week.is_some()
         || selector.manufacture_year.is_some()
 }

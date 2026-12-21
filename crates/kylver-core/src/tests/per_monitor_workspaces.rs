@@ -417,6 +417,17 @@ fn workspace_key_bounds_selector_round_trip_and_identity_guards() {
         None
     );
 
+    let whitespace_edid_conn_sel = MonitorSelector {
+        pnp_id: Some("   ".to_owned()),
+        serial: Some("\t".to_owned()),
+        connector_name: Some("DP-1".to_owned()),
+        ..MonitorSelector::default()
+    };
+    assert_eq!(
+        monitor_selector_specificity(&whitespace_edid_conn_sel, &invalid_edid, None),
+        Some(SELECTOR_RANK_CONNECTOR)
+    );
+
     let valid_edid = edid_identity("DP-1", "DEL", 1, "AAA", 0x11, Some("mst-1"));
     let conflicting_id_sel = MonitorSelector {
         id: Some("main".to_owned()),

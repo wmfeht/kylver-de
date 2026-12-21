@@ -1802,7 +1802,7 @@ fn apply_reconciled_clamshell_policy(rt: &mut DrmRuntime, preserve_dpms_off: boo
     ) {
         let _ = power_off_drm_slots(rt, true, None, Instant::now());
         disable_internal_panels_for_clamshell(rt);
-    } else if rt.dpms.is_lid_closed() && !has_external {
+    } else if !rt.dpms.is_lid_closed() || !has_external {
         restore_clamshell_disabled_panels(rt);
     }
 }
