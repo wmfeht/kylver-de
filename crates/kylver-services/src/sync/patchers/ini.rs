@@ -178,8 +178,13 @@ fn flush_missing_ini_keys(
     }
 }
 
-fn parse_ini_values(raw: &str) -> BTreeMap<(String, String), String> {
-    let mut values = BTreeMap::new();
+struct ParsedIniEntry {
+    value: String,
+    duplicate: bool,
+}
+
+fn parse_ini_values(raw: &str) -> BTreeMap<(String, String), ParsedIniEntry> {
+    let mut values: BTreeMap<(String, String), ParsedIniEntry> = BTreeMap::new();
     let mut current_section: Option<&str> = None;
     for raw_line in raw.lines() {
         let line = raw_line.trim_end_matches('\r');
@@ -199,7 +204,13 @@ fn parse_ini_values(raw: &str) -> BTreeMap<(String, String), String> {
         {
             let key = lhs.trim().to_owned();
             let val = line[eq_idx + 1..].trim().to_owned();
-            values.entry((sec.to_owned(), key)).or_insert(val);
+            values
+                .entry((sec.to_owned(), key))
+                .and_modify(|entry| entry.duplicate = true)
+                .or_insert(ParsedIniEntry {
+                    value: val,
+                    duplicate: false,
+                });
         }
     }
     values
@@ -213,8 +224,7 @@ pub fn collect_ini_owned_keys(existing: Option<&str>, sections: &Sections) -> Ve
         for (key, scalar) in entries {
             let original = existing_vals
                 .get(&(sec_name.clone(), key.clone()))
-                .cloned()
-                .map(serde_json::Value::String);
+                .map(|entry| serde_json::Value::String(entry.value.clone()));
             out.push(OwnedKeyRecord {
                 path: vec![sec_name.clone(), key.clone()],
                 original,
@@ -266,7 +276,7 @@ fn plan_ini_reverts<'a>(
 type IniRevertEntry<'a> = ((&'a str, &'a str), IniRevertAction<'a>);
 
 fn plan_single_ini_revert<'a>(
-    current_vals: &BTreeMap<(String, String), String>,
+    current_vals: &BTreeMap<(String, String), ParsedIniEntry>,
     rec: &'a OwnedKeyRecord,
 ) -> Result<Option<IniRevertEntry<'a>>, ()> {
     let [sec, key] = rec.path.as_slice() else {
@@ -274,9 +284,11 @@ fn plan_single_ini_revert<'a>(
     };
     let orig = optional_json_str(&rec.original)?;
     let written = optional_json_str(&rec.written)?;
-    let cur = current_vals
-        .get(&(sec.clone(), key.clone()))
-        .map(String::as_str);
+    let cur = match current_vals.get(&(sec.clone(), key.clone())) {
+        Some(entry) if entry.duplicate => return Err(()),
+        Some(entry) => Some(entry.value.as_str()),
+        None => None,
+    };
     if cur == orig {
         return Ok(None);
     }

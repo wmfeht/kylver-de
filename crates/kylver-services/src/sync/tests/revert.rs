@@ -575,3 +575,69 @@ fn drifted_symlink_conflicts_on_safe_revert_and_deletes_on_force() {
     assert_eq!(forced.status, SyncTargetState::Ok);
     assert!(fs::symlink_metadata(&link_path).is_err());
 }
+
+#[test]
+fn revert_conflicts_on_duplicate_owned_ini_keys_and_sections_but_keeps_unrelated_duplicates() {
+    let fx = TestFixture::new();
+    fx.write_plugin(&ALACRITTY_AND_GTK);
+    let cfg = fx.xdg.config_home().expect("cfg");
+    let toml_path = cfg.join("alacritty/alacritty.toml");
+    let ini_path = cfg.join("gtk-3.0/settings.ini");
+    fs::create_dir_all(toml_path.parent().expect("parent")).expect("mkdir alacritty");
+    fs::create_dir_all(ini_path.parent().expect("parent")).expect("mkdir gtk");
+
+    fs::write(&toml_path, "[general]\nimport = []\n").expect("write toml");
+    fs::write(
+        &ini_path,
+        "[Settings]\ngtk-application-prefer-dark-theme = false\n",
+    )
+    .expect("write ini");
+
+    let svc = fx.build_service(MockDetectEnv::default(), Arc::new(MockReloadRunner::new()));
+    svc.run(None, false, &SyncRuntimeInputs::default())
+        .expect("sync");
+    let synced_ini = fs::read_to_string(&ini_path).expect("read synced ini");
+    let ini_key = ini_path.to_string_lossy().into_owned();
+
+    let same_section_dup = format!("{synced_ini}gtk-cursor-theme-size = 32\n");
+    fs::write(&ini_path, &same_section_dup).expect("write same-section dup");
+    let conflict = svc
+        .revert_with_mode("kylver.toml-ini", SyncRevertMode::Safe)
+        .expect("safe revert same-section dup");
+    assert_eq!(conflict.status, SyncTargetState::Conflict);
+    assert_eq!(conflict.conflicts, vec![ini_key.clone()]);
+    assert_eq!(
+        fs::read_to_string(&ini_path).expect("still intact"),
+        same_section_dup
+    );
+
+    let dup_section =
+        format!("{synced_ini}\n[Settings]\ngtk-application-prefer-dark-theme = true\n");
+    fs::write(&ini_path, &dup_section).expect("write dup section");
+    let section_conflict = svc
+        .revert_with_mode("kylver.toml-ini", SyncRevertMode::Safe)
+        .expect("safe revert dup section");
+    assert_eq!(section_conflict.status, SyncTargetState::Conflict);
+    assert_eq!(section_conflict.conflicts, vec![ini_key]);
+    assert_eq!(
+        fs::read_to_string(&ini_path).expect("still intact"),
+        dup_section
+    );
+
+    let unrelated_dup = format!("{synced_ini}gtk-font-name = Inter 11\ngtk-font-name = Inter 12\n");
+    fs::write(&ini_path, unrelated_dup).expect("write unrelated dup");
+    let reverted = svc
+        .revert_with_mode("kylver.toml-ini", SyncRevertMode::Safe)
+        .expect("safe revert unrelated dup");
+    assert_eq!(reverted.status, SyncTargetState::Ok);
+    let after_ini = fs::read_to_string(&ini_path).expect("read after revert");
+    assert_contains(
+        &after_ini,
+        &[
+            "gtk-application-prefer-dark-theme = false",
+            "gtk-font-name = Inter 11",
+            "gtk-font-name = Inter 12",
+        ],
+    );
+    assert!(!after_ini.contains("gtk-cursor-theme-size"));
+}
