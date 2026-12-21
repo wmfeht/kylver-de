@@ -4,7 +4,7 @@
 //! surfaces, popups/subsurfaces, unmap/remap lifecycle, committed size reconciliation, and
 //! floating Wayland frame auto-sizing on [`KylverState`].
 
-use std::time::Instant;
+use std::{cell::Cell, time::Instant};
 
 use kylver_core::{Action, Rect, Size, WindowId, WindowSizeHints};
 use smithay::{
@@ -15,10 +15,10 @@ use smithay::{
         Resource,
         protocol::{wl_buffer, wl_output, wl_surface::WlSurface},
     },
-    utils::{Logical, Point, Serial},
+    utils::{Logical, Point, Rectangle, Serial},
     wayland::{
         compositor::{BufferAssignment, SurfaceAttributes, SurfaceData, get_parent, with_states},
-        shell::xdg::XdgToplevelSurfaceData,
+        shell::xdg::{SurfaceCachedState, XdgPopupSurfaceData, XdgToplevelSurfaceData},
         single_pixel_buffer::get_single_pixel_buffer,
     },
 };
@@ -35,6 +35,35 @@ use super::{
     PendingCommitInfo, SurfaceContentCommitSeq, raw_managed_window_size_hints,
     resolve_committed_surface_size,
 };
+
+#[derive(Clone, Copy, Default, PartialEq)]
+struct PopupGeometry {
+    placement: Rectangle<i32, Logical>,
+    window: Option<Rectangle<i32, Logical>>,
+}
+
+fn popup_geometry_changed(surface: &WlSurface) -> bool {
+    with_states(surface, |states| {
+        let Some(data) = states.data_map.get::<XdgPopupSurfaceData>() else {
+            return false;
+        };
+        let placement = data
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .current
+            .geometry;
+        let window = states
+            .cached_state
+            .get::<SurfaceCachedState>()
+            .current()
+            .geometry;
+        let geometry = PopupGeometry { placement, window };
+        let previous = states
+            .data_map
+            .get_or_insert(Cell::<PopupGeometry>::default);
+        previous.replace(geometry) != geometry
+    })
+}
 
 struct SurfaceCommitSnapshot {
     fallback_size: Option<Size>,
@@ -351,6 +380,9 @@ impl KylverState {
         self.popups.commit(surface);
         let _ = crate::ime::on_ime_popup_commit(self, surface, snap.fallback_size);
         let is_popup = self.popups.find_popup(surface).is_some();
+        if is_popup && popup_geometry_changed(surface) {
+            self.bump_structure();
+        }
         self.sync_popup_initial_configure(surface);
 
         let needs_focus_sync = is_popup
