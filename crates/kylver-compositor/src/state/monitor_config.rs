@@ -43,25 +43,25 @@ pub struct PendingDisplayConfirmation {
     pub suppress_popover: bool,
 }
 
-struct MonitorModeUpdate {
-    width: Option<u32>,
-    height: Option<u32>,
-    refresh_mhz: Option<u32>,
-    scale_120: Option<u32>,
-    transform: Option<u8>,
-    x: Option<i32>,
-    y: Option<i32>,
+pub(super) struct MonitorModeUpdate {
+    pub(super) width: Option<u32>,
+    pub(super) height: Option<u32>,
+    pub(super) refresh_mhz: Option<u32>,
+    pub(super) scale_120: Option<u32>,
+    pub(super) transform: Option<u8>,
+    pub(super) x: Option<i32>,
+    pub(super) y: Option<i32>,
 }
 
-struct MonitorPolicyUpdate {
-    mirror_of: Option<String>,
-    enabled: Option<bool>,
-    vrr: Option<VrrMode>,
-    tearing: Option<TearingPolicy>,
-    hdr: Option<bool>,
+pub(super) struct MonitorPolicyUpdate {
+    pub(super) mirror_of: Option<String>,
+    pub(super) enabled: Option<bool>,
+    pub(super) vrr: Option<VrrMode>,
+    pub(super) tearing: Option<TearingPolicy>,
+    pub(super) hdr: Option<bool>,
 }
 
-fn pending_change_from_summary(updated: &OutputSummary) -> PendingOutputChange {
+pub(super) fn pending_change_from_summary(updated: &OutputSummary) -> PendingOutputChange {
     PendingOutputChange {
         name: updated.name.clone(),
         width: updated.width,
@@ -197,7 +197,7 @@ impl KylverState {
         Ok(())
     }
 
-    fn apply_monitor_mode_fields(
+    pub(super) fn apply_monitor_mode_fields(
         next: &mut OutputSummary,
         update: &MonitorModeUpdate,
     ) -> Result<(), String> {
@@ -241,7 +241,7 @@ impl KylverState {
         Ok(())
     }
 
-    fn resolve_monitor_set_target(&self, name: &str) -> Result<OutputId, String> {
+    pub(super) fn resolve_monitor_set_target(&self, name: &str) -> Result<OutputId, String> {
         let trimmed = name.trim();
         if trimmed.is_empty() {
             return self
@@ -261,7 +261,7 @@ impl KylverState {
             })
     }
 
-    fn apply_monitor_policy_fields(
+    pub(super) fn apply_monitor_policy_fields(
         &self,
         next: &mut OutputSummary,
         policy: &MonitorPolicyUpdate,
@@ -316,14 +316,22 @@ impl KylverState {
         self.output_management.validate_changes(&[change])
     }
 
-    fn persist_confirmed_monitor(&mut self, updated: &OutputSummary, confirmed_hdr: bool) {
+    pub(super) fn persist_confirmed_monitor(
+        &mut self,
+        updated: &OutputSummary,
+        confirmed_hdr: bool,
+    ) {
         let saved = saved_from_summary(updated, confirmed_hdr);
         if let Err(err) = self.monitor_store.upsert_and_save(saved) {
             warn!(error = %err, "failed to persist monitors.toml");
         }
     }
 
-    fn queue_pending_output_change(&mut self, target_id: OutputId, updated: &OutputSummary) {
+    pub(super) fn queue_pending_output_change(
+        &mut self,
+        target_id: OutputId,
+        updated: &OutputSummary,
+    ) {
         if let Some(managed) = self.outputs.get_mut(target_id) {
             managed.pending_change = Some(pending_change_from_summary(updated));
         }
@@ -517,7 +525,7 @@ impl KylverState {
         clippy::too_many_arguments,
         reason = "reconciles confirmation guard transitions directly from apply_monitor_set_with_hdr"
     )]
-    fn reconcile_display_confirmation(
+    pub(super) fn reconcile_display_confirmation(
         &mut self,
         target_id: OutputId,
         prev: &OutputSummary,
@@ -1062,7 +1070,7 @@ impl KylverState {
     }
 }
 
-fn logical_rect(info: &OutputSummary) -> LogicalOutputRect {
+pub(super) fn logical_rect(info: &OutputSummary) -> LogicalOutputRect {
     LogicalOutputRect {
         x: info.x,
         y: info.y,

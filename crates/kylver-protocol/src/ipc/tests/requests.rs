@@ -128,6 +128,25 @@ fn monitor_requests_round_trip() {
         MonitorCommand::Revert {
             name: "DP-1".to_owned(),
         },
+        MonitorCommand::ApplyLayout {
+            outputs: vec![crate::ipc::MonitorLayoutEntry {
+                name: "eDP-1".to_owned(),
+                width: Some(1920),
+                height: Some(1080),
+                refresh_mhz: Some(60_000),
+                scale_120: Some(120),
+                transform: Some(1),
+                x: Some(0),
+                y: Some(0),
+                mirror_of: Some(String::new()),
+                enabled: Some(true),
+                vrr: Some(VrrMode::Off),
+                tearing: Some(TearingPolicy::Off),
+                hdr: Some(false),
+                confirm: false,
+                suppress_confirm_popover: true,
+            }],
+        },
     ] {
         assert_round_trip(&ControlRequest::Monitor { command });
     }

@@ -3,7 +3,7 @@
 use super::brightness_worker::{BrightnessDispatcher, BrightnessTarget};
 use crate::host::{
     DisplaysSnapshot, HostResult, KylverSettingsHost, LiveSettingsHost, NightLightSettings,
-    build_night_light_commands, order_display_layout_commands,
+    apply_display_layout_with_rollback, build_night_light_commands, order_display_layout_entries,
 };
 use kylver_protocol::ipc::{
     ControlRequest, ControlResponse, MonitorCommand, NightLightCommand, NightLightSnapshot,
@@ -48,15 +48,27 @@ pub(in crate::host) fn apply_monitor_command(
     }
 }
 
+fn is_unsupported_apply_layout(message: &str) -> bool {
+    message.contains("unknown variant") && message.contains("apply-layout")
+}
+
 pub(in crate::host) fn save_display_layout(
     host: &LiveSettingsHost,
     outputs: &[OutputSummary],
 ) -> HostResult {
-    let commands = order_display_layout_commands(outputs)?;
-    for cmd in commands {
-        let _ = host.apply_monitor_command(cmd)?;
+    let entries = order_display_layout_entries(outputs)?;
+    match host.send_ipc(&ControlRequest::Monitor {
+        command: MonitorCommand::ApplyLayout { outputs: entries },
+    })? {
+        ControlResponse::Ok { .. } => Ok(()),
+        ControlResponse::Err { message } if is_unsupported_apply_layout(&message) => {
+            let baseline = load_outputs(host);
+            apply_display_layout_with_rollback(outputs, &baseline, |cmd| {
+                host.apply_monitor_command(cmd)
+            })
+        }
+        ControlResponse::Err { message } => Err(message),
     }
-    Ok(())
 }
 
 pub(in crate::host) fn confirm_monitor(

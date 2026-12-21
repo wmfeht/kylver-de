@@ -2,7 +2,7 @@
 
 //! Translate display and night-light settings into ordered compositor commands.
 
-use kylver_protocol::ipc::{MonitorCommand, NightLightCommand, OutputSummary};
+use kylver_protocol::ipc::{MonitorCommand, MonitorLayoutEntry, NightLightCommand, OutputSummary};
 
 use crate::host::NightLightSettings;
 
@@ -107,24 +107,28 @@ fn is_independent_output(output: &OutputSummary) -> bool {
             .is_empty()
 }
 
-/// Builds a [`MonitorCommand::Set`] mirroring all editable fields of `output`.
-///
-/// Passes `hdr: None` whenever `!output.enabled` so disabling an HDR display or saving edits to
-/// sibling monitors while a disabled display retains confirmed `hdr_enabled == true` never trips
-/// the compositor's disabled-output HDR guard.
-#[must_use]
-pub(crate) fn build_monitor_set_command(
+fn layout_sort_rank(output: &OutputSummary) -> u8 {
+    if is_independent_output(output) {
+        0
+    } else if output.enabled {
+        1
+    } else {
+        2
+    }
+}
+
+pub(crate) fn build_monitor_layout_entry(
     output: &OutputSummary,
     confirm: bool,
     suppress_confirm_popover: bool,
-) -> MonitorCommand {
+) -> MonitorLayoutEntry {
     let mirror = output
         .mirror_of
         .as_deref()
         .map(str::trim)
         .unwrap_or_default()
         .to_owned();
-    MonitorCommand::Set {
+    MonitorLayoutEntry {
         name: output.name.trim().to_owned(),
         width: (output.width > 0).then_some(output.width),
         height: (output.height > 0).then_some(output.height),
@@ -143,6 +147,63 @@ pub(crate) fn build_monitor_set_command(
     }
 }
 
+/// Builds a [`MonitorCommand::Set`] mirroring all editable fields of `output`.
+///
+/// Passes `hdr: None` whenever `!output.enabled` so disabling an HDR display or saving edits to
+/// sibling monitors while a disabled display retains confirmed `hdr_enabled == true` never trips
+/// the compositor's disabled-output HDR guard.
+#[must_use]
+pub(crate) fn build_monitor_set_command(
+    output: &OutputSummary,
+    confirm: bool,
+    suppress_confirm_popover: bool,
+) -> MonitorCommand {
+    let entry = build_monitor_layout_entry(output, confirm, suppress_confirm_popover);
+    MonitorCommand::Set {
+        name: entry.name,
+        width: entry.width,
+        height: entry.height,
+        refresh_mhz: entry.refresh_mhz,
+        scale_120: entry.scale_120,
+        transform: entry.transform,
+        x: entry.x,
+        y: entry.y,
+        mirror_of: entry.mirror_of,
+        enabled: entry.enabled,
+        vrr: entry.vrr,
+        tearing: entry.tearing,
+        hdr: entry.hdr,
+        confirm: entry.confirm,
+        suppress_confirm_popover: entry.suppress_confirm_popover,
+    }
+}
+
+fn validate_and_order_outputs(outputs: &[OutputSummary]) -> Result<Vec<&OutputSummary>, String> {
+    if outputs.is_empty() {
+        return Err("Display layout must contain at least one monitor".to_owned());
+    }
+    if outputs.iter().any(|o| o.name.trim().is_empty()) {
+        return Err("Display connector name must not be empty".to_owned());
+    }
+    if !outputs.iter().any(is_independent_output) {
+        return Err("At least one enabled, non-mirrored display must remain active".to_owned());
+    }
+
+    let mut ordered: Vec<&OutputSummary> = outputs.iter().collect();
+    ordered.sort_by_key(|o| layout_sort_rank(o));
+    Ok(ordered)
+}
+
+pub(crate) fn order_display_layout_entries(
+    outputs: &[OutputSummary],
+) -> Result<Vec<MonitorLayoutEntry>, String> {
+    let ordered = validate_and_order_outputs(outputs)?;
+    Ok(ordered
+        .into_iter()
+        .map(|output| build_monitor_layout_entry(output, false, true))
+        .collect())
+}
+
 /// Validates a full display layout and orders [`MonitorCommand::Set`] operations so that no
 /// intermediate compositor call ever disables or mirrors the last independent active monitor:
 /// 1. Enabled independent outputs (`enabled && mirror_of` empty/None)
@@ -155,27 +216,62 @@ pub(crate) fn build_monitor_set_command(
 pub(crate) fn order_display_layout_commands(
     outputs: &[OutputSummary],
 ) -> Result<Vec<MonitorCommand>, String> {
-    if outputs.is_empty() {
-        return Err("Display layout must contain at least one monitor".to_owned());
-    }
-    if outputs.iter().any(|o| o.name.trim().is_empty()) {
-        return Err("Display connector name must not be empty".to_owned());
-    }
-    if !outputs.iter().any(is_independent_output) {
-        return Err("At least one enabled, non-mirrored display must remain active".to_owned());
-    }
-
-    let mut ordered: Vec<&OutputSummary> = Vec::with_capacity(outputs.len());
-    ordered.extend(outputs.iter().filter(|o| is_independent_output(o)));
-    ordered.extend(
-        outputs
-            .iter()
-            .filter(|o| o.enabled && !is_independent_output(o)),
-    );
-    ordered.extend(outputs.iter().filter(|o| !o.enabled));
-
+    let ordered = validate_and_order_outputs(outputs)?;
     Ok(ordered
         .into_iter()
         .map(|output| build_monitor_set_command(output, false, true))
         .collect())
+}
+
+pub(crate) fn apply_display_layout_with_rollback(
+    outputs: &[OutputSummary],
+    baseline: &[OutputSummary],
+    mut apply_cmd: impl FnMut(MonitorCommand) -> Result<OutputSummary, String>,
+) -> Result<(), String> {
+    let commands = order_display_layout_commands(outputs)?;
+    let mut applied_names: Vec<String> = Vec::with_capacity(commands.len());
+    for cmd in commands {
+        let name = match &cmd {
+            MonitorCommand::Set { name, .. } => name.clone(),
+            _ => String::new(),
+        };
+        if let Err(err) = apply_cmd(cmd) {
+            let failed = rollback_display_layout(baseline, &applied_names, &mut apply_cmd);
+            return Err(format_rollback_error(err, &failed));
+        }
+        applied_names.push(name);
+    }
+    Ok(())
+}
+
+fn rollback_display_layout(
+    baseline: &[OutputSummary],
+    applied_names: &[String],
+    apply_cmd: &mut impl FnMut(MonitorCommand) -> Result<OutputSummary, String>,
+) -> Vec<(String, String)> {
+    let mut targets: Vec<&OutputSummary> = baseline
+        .iter()
+        .filter(|out| applied_names.iter().any(|name| name == out.name.trim()))
+        .collect();
+    targets.sort_by_key(|out| layout_sort_rank(out));
+    let mut failed = Vec::new();
+    for base in targets {
+        // Preserve pending compositor HDR guard if the output was already unconfirmed pre-apply.
+        let confirm = base.hdr_revert_remaining_secs.is_none();
+        if let Err(rb_err) = apply_cmd(build_monitor_set_command(base, confirm, true)) {
+            failed.push((base.name.clone(), rb_err));
+        }
+    }
+    failed
+}
+
+fn format_rollback_error(err: String, failed: &[(String, String)]) -> String {
+    if failed.is_empty() {
+        return err;
+    }
+    let details: Vec<String> = failed
+        .iter()
+        .map(|(name, rb_err)| format!("{name}: {rb_err}"))
+        .collect();
+    format!("{err}; rollback failed for {}", details.join(", "))
 }

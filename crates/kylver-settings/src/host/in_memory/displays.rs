@@ -2,9 +2,9 @@
 
 use crate::host::{
     DisplaysSnapshot, HostResult, InMemorySettingsHost, KylverSettingsHost, NightLightSettings,
-    order_display_layout_commands,
+    apply_display_layout_with_rollback,
 };
-use kylver_protocol::ipc::{MonitorCommand, OutputSummary, VrrMode};
+use kylver_protocol::ipc::{MonitorCommand, MonitorLayoutEntry, OutputSummary, VrrMode};
 use kylver_services::BacklightStatus;
 
 const DEFAULT_HDR_REVERT_SECS: u8 = 15;
@@ -22,66 +22,13 @@ pub(in crate::host) fn apply_monitor_command(
     match command {
         MonitorCommand::List => first_output(&state.displays.outputs),
         MonitorCommand::Get { name } => get_output(&state.displays.outputs, name.as_deref()),
-        MonitorCommand::Set {
-            name,
-            width,
-            height,
-            refresh_mhz,
-            scale_120,
-            transform,
-            x,
-            y,
-            mirror_of,
-            enabled,
-            vrr,
-            tearing,
-            hdr,
-            confirm,
-            suppress_confirm_popover: _,
-        } => {
-            let trimmed = name.trim();
-            if let Some(err) = state.fail_monitor_set_for.get(trimmed).cloned() {
-                return Err(err);
-            }
-            let out = editable_output(&mut state.displays.outputs, trimmed, enabled)?;
-            let next_enabled = enabled.unwrap_or(out.enabled);
-            if hdr == Some(true) && (!next_enabled || !out.hdr_capable) {
-                return Err(format!(
-                    "Cannot enable HDR on `{trimmed}` (enabled={next_enabled}, hdr_capable={})",
-                    out.hdr_capable
-                ));
-            }
-            out.width = width.unwrap_or(out.width);
-            out.height = height.unwrap_or(out.height);
-            out.refresh_mhz = refresh_mhz.unwrap_or(out.refresh_mhz);
-            if let Some(scale) = scale_120 {
-                out.scale_120 = scale.clamp(60, 480);
-            }
-            if let Some(transform) = transform {
-                out.transform = transform % 4;
-            }
-            out.x = x.unwrap_or(out.x);
-            out.y = y.unwrap_or(out.y);
-            if let Some(mirror) = mirror_of {
-                let m = mirror.trim();
-                out.mirror_of = (!m.is_empty()).then(|| m.to_owned());
-            }
-
-            let was_enabled = out.enabled;
-            out.enabled = next_enabled;
-            if was_enabled && !next_enabled {
-                if out.hdr_revert_remaining_secs.is_some() {
-                    out.hdr_enabled = false;
-                    out.hdr_revert_remaining_secs = None;
-                }
-                out.hdr_active = false;
-            }
-            apply_hdr_flag(out, hdr, confirm);
-            out.vrr = vrr.unwrap_or(out.vrr);
-            update_vrr(out);
-            out.tearing = tearing.unwrap_or(out.tearing);
-            Ok(out.clone())
+        MonitorCommand::Set { .. } => {
+            let Some(entry) = entry_from_set(command) else {
+                unreachable!("matched MonitorCommand::Set");
+            };
+            apply_layout_entry(&mut state, entry)
         }
+        MonitorCommand::ApplyLayout { outputs } => apply_layout_batch(&mut state, outputs),
         MonitorCommand::Confirm { name } => {
             let trimmed = name.trim();
             if let Some(err) = state.fail_confirm_monitors.get(trimmed).cloned() {
@@ -111,11 +58,8 @@ pub(in crate::host) fn save_display_layout(
     host: &InMemorySettingsHost,
     outputs: &[OutputSummary],
 ) -> HostResult {
-    let commands = order_display_layout_commands(outputs)?;
-    for cmd in commands {
-        let _ = host.apply_monitor_command(cmd)?;
-    }
-    Ok(())
+    let baseline = host.load_displays().outputs;
+    apply_display_layout_with_rollback(outputs, &baseline, |cmd| host.apply_monitor_command(cmd))
 }
 
 pub(in crate::host) fn confirm_monitor(
@@ -198,6 +142,134 @@ pub(in crate::host) fn set_night_light(
     let mut g = host.lock();
     g.displays.night_light = next.clone();
     Ok(next)
+}
+
+fn entry_from_set(command: MonitorCommand) -> Option<MonitorLayoutEntry> {
+    let MonitorCommand::Set {
+        name,
+        width,
+        height,
+        refresh_mhz,
+        scale_120,
+        transform,
+        x,
+        y,
+        mirror_of,
+        enabled,
+        vrr,
+        tearing,
+        hdr,
+        confirm,
+        suppress_confirm_popover: _,
+    } = command
+    else {
+        return None;
+    };
+    Some(MonitorLayoutEntry {
+        name,
+        width,
+        height,
+        refresh_mhz,
+        scale_120,
+        transform,
+        x,
+        y,
+        mirror_of,
+        enabled,
+        vrr,
+        tearing,
+        hdr,
+        confirm,
+        suppress_confirm_popover: false,
+    })
+}
+
+fn validate_hdr_toggle(
+    trimmed: &str,
+    hdr: Option<bool>,
+    next_enabled: bool,
+    hdr_capable: bool,
+) -> HostResult {
+    if hdr != Some(true) {
+        return Ok(());
+    }
+    if next_enabled && hdr_capable {
+        return Ok(());
+    }
+    Err(format!(
+        "Cannot enable HDR on `{trimmed}` (enabled={next_enabled}, hdr_capable={hdr_capable})"
+    ))
+}
+
+fn apply_mode_and_mirror(out: &mut OutputSummary, entry: &MonitorLayoutEntry) {
+    out.width = entry.width.unwrap_or(out.width);
+    out.height = entry.height.unwrap_or(out.height);
+    out.refresh_mhz = entry.refresh_mhz.unwrap_or(out.refresh_mhz);
+    if let Some(scale) = entry.scale_120 {
+        out.scale_120 = scale.clamp(60, 480);
+    }
+    if let Some(transform) = entry.transform {
+        out.transform = transform % 4;
+    }
+    out.x = entry.x.unwrap_or(out.x);
+    out.y = entry.y.unwrap_or(out.y);
+    if let Some(mirror) = entry.mirror_of.as_deref() {
+        let m = mirror.trim();
+        out.mirror_of = (!m.is_empty()).then(|| m.to_owned());
+    }
+}
+
+fn apply_enabled_transition(out: &mut OutputSummary, next_enabled: bool) {
+    let was_enabled = out.enabled;
+    out.enabled = next_enabled;
+    if was_enabled && !next_enabled {
+        if out.hdr_revert_remaining_secs.is_some() {
+            out.hdr_enabled = false;
+            out.hdr_revert_remaining_secs = None;
+        }
+        out.hdr_active = false;
+    }
+}
+
+fn apply_layout_entry(
+    state: &mut super::InMemoryInner,
+    entry: MonitorLayoutEntry,
+) -> HostResult<OutputSummary> {
+    let trimmed = entry.name.trim();
+    if let Some(err) = state.fail_monitor_set_for.get(trimmed).cloned() {
+        return Err(err);
+    }
+    let out = editable_output(&mut state.displays.outputs, trimmed, entry.enabled)?;
+    let next_enabled = entry.enabled.unwrap_or(out.enabled);
+    validate_hdr_toggle(trimmed, entry.hdr, next_enabled, out.hdr_capable)?;
+    apply_mode_and_mirror(out, &entry);
+    apply_enabled_transition(out, next_enabled);
+    apply_hdr_flag(out, entry.hdr, entry.confirm);
+    out.vrr = entry.vrr.unwrap_or(out.vrr);
+    update_vrr(out);
+    out.tearing = entry.tearing.unwrap_or(out.tearing);
+    Ok(out.clone())
+}
+
+fn apply_layout_batch(
+    state: &mut super::InMemoryInner,
+    entries: Vec<MonitorLayoutEntry>,
+) -> HostResult<OutputSummary> {
+    if entries.is_empty() {
+        return Err("Display layout must contain at least one monitor".to_owned());
+    }
+    let snapshot = state.displays.outputs.clone();
+    let mut last = None;
+    for entry in entries {
+        match apply_layout_entry(state, entry) {
+            Ok(updated) => last = Some(updated),
+            Err(err) => {
+                state.displays.outputs = snapshot;
+                return Err(err);
+            }
+        }
+    }
+    last.ok_or_else(|| "Display layout must contain at least one monitor".to_owned())
 }
 
 fn apply_hdr_flag(out: &mut OutputSummary, hdr: Option<bool>, confirm: bool) {
