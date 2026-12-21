@@ -457,7 +457,7 @@ fn maintenance_section(
     let mut rows = Vec::new();
 
     if matches(
-        "maintenance reload all retry theme shell input keybinds extensions decorations workflows unreachable failed",
+        "maintenance reload all retry theme shell input.toml keybinds extensions decorations workflows unreachable failed",
     ) {
         rows.push(Some(reload_row(look)));
         if let Some(report) = &state.last_reload_report
