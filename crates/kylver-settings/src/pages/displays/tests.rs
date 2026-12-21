@@ -732,6 +732,110 @@ fn apply_fullscreen_tearing(rt: &mut CpuPanelRuntime<SettingsState>, host: &InMe
 }
 
 #[test]
+fn optimistic_brightness_holds_prevent_stale_poll_snap_back_and_reconcile_on_error() {
+    let host = Arc::new(InMemorySettingsHost::new());
+    let mut state = SettingsState::new(host.clone(), SettingsPage::Displays);
+
+    state.set_display_backlight(35);
+    state.set_display_ddc_brightness("DP-1", 42);
+    assert_eq!(state.displays.backlight.percent, 35);
+    assert_eq!(state.displays.ddc_brightness.get("DP-1"), Some(&42));
+
+    // Stale pre-write readbacks (72 for backlight, 80 for DP-1) must NOT snap sliders back.
+    host.mutate_displays(|d| {
+        d.backlight.percent = 72;
+        d.ddc_brightness.insert("DP-1".to_owned(), 80);
+    });
+    let _ = state.poll_displays();
+    assert_eq!(state.displays.backlight.percent, 35);
+    assert_eq!(state.displays.ddc_brightness.get("DP-1"), Some(&42));
+
+    // Matching readback clears hold cleanly.
+    host.mutate_displays(|d| {
+        d.backlight.percent = 35;
+        d.ddc_brightness.insert("DP-1".to_owned(), 42);
+    });
+    let _ = state.poll_displays();
+    assert!(state.brightness_holds.is_empty());
+
+    // Host failure clears optimistic value and surfaces error.
+    host.set_ddc_brightness_error(Some("write failed".to_owned()));
+    state.set_display_ddc_brightness("DP-1", 15);
+    assert_eq!(state.displays.ddc_brightness.get("DP-1"), Some(&42));
+    assert_eq!(state.save_error.as_deref(), Some("write failed"));
+}
+
+#[test]
+fn poll_displays_drains_async_brightness_errors_without_clearing_superseded_holds() {
+    let host = Arc::new(InMemorySettingsHost::new());
+    let mut state = SettingsState::new(host.clone(), SettingsPage::Displays);
+
+    // Failed async write clears the hold and reconciles to host readback.
+    state.set_display_ddc_brightness("DP-1", 25);
+    host.mutate_displays(|d| {
+        d.ddc_brightness.insert("DP-1".to_owned(), 80);
+    });
+    host.push_async_brightness_error(Some("DP-1".to_owned()), "i2c bus busy".to_owned());
+    assert!(state.poll_displays());
+    assert_eq!(state.save_error.as_deref(), Some("i2c bus busy"));
+    assert_eq!(state.displays.ddc_brightness.get("DP-1"), Some(&80));
+    assert!(state.brightness_holds.is_empty());
+
+    // Newer write clears pending stale error for the same target and keeps its hold intact.
+    state.save_error = None;
+    state.set_display_ddc_brightness("DP-1", 30);
+    host.push_async_brightness_error(Some("DP-1".to_owned()), "stale failure".to_owned());
+    state.set_display_ddc_brightness("DP-1", 60);
+    host.mutate_displays(|d| {
+        d.ddc_brightness.insert("DP-1".to_owned(), 80);
+    });
+    let _ = state.poll_displays();
+    assert_eq!(state.save_error, None);
+    assert_eq!(state.displays.ddc_brightness.get("DP-1"), Some(&60));
+
+    // When the host still reports an active hold (superseded in-flight write), an async error
+    // surfaces in save_error WITHOUT clearing the newer hold.
+    host.set_brightness_held(Some("DP-1".to_owned()), true);
+    host.push_async_brightness_error(Some("DP-1".to_owned()), "old write failed".to_owned());
+    assert!(state.poll_displays());
+    assert_eq!(state.save_error.as_deref(), Some("old write failed"));
+    assert_eq!(state.displays.ddc_brightness.get("DP-1"), Some(&60));
+    assert!(!state.brightness_holds.is_empty());
+}
+
+#[test]
+fn poll_displays_accepts_post_write_external_hardware_brightness_keys_immediately() {
+    let host = Arc::new(InMemorySettingsHost::new());
+    let mut state = SettingsState::new(host.clone(), SettingsPage::Displays);
+
+    // Drag backlight (72 -> 25 -> 30) and DDC DP-1 (80 -> 40 -> 35).
+    state.set_display_backlight(25);
+    state.set_display_backlight(30);
+    state.set_display_ddc_brightness("DP-1", 40);
+    state.set_display_ddc_brightness("DP-1", 35);
+
+    // Stale pre-write echoes (72 / 80) stay suppressed.
+    host.mutate_displays(|d| {
+        d.backlight.percent = 72;
+        d.ddc_brightness.insert("DP-1".to_owned(), 80);
+    });
+    let _ = state.poll_displays();
+    assert_eq!(state.displays.backlight.percent, 30);
+    assert_eq!(state.displays.ddc_brightness.get("DP-1"), Some(&35));
+
+    // External hardware key updates (50 / 55, distinct from pre-write 72 / 80) with no active
+    // host hold must clear SettingsState holds and pass through immediately.
+    host.mutate_displays(|d| {
+        d.backlight.percent = 50;
+        d.ddc_brightness.insert("DP-1".to_owned(), 55);
+    });
+    assert!(state.poll_displays());
+    assert_eq!(state.displays.backlight.percent, 50);
+    assert_eq!(state.displays.ddc_brightness.get("DP-1"), Some(&55));
+    assert!(state.brightness_holds.is_empty());
+}
+
+#[test]
 fn settings_draft_rescale_reflows_preview_and_applies_flush_positions() {
     let host = Arc::new(InMemorySettingsHost::new());
     host.mutate_displays(|d| {

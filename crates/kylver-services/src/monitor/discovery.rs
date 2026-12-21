@@ -143,6 +143,7 @@ impl DiscoveryUpdate {
                 },
                 last_refreshed: Some(now),
                 last_write_at: None,
+                last_enqueued_gen: 0,
             },
             BrightnessBackend::DdcCi { bus } => {
                 self.to_refresh_ddc.push(conn.clone());
@@ -155,12 +156,14 @@ impl DiscoveryUpdate {
                     },
                     last_refreshed: None,
                     last_write_at: None,
+                    last_enqueued_gen: 0,
                 }
             }
             BrightnessBackend::Unavailable => ConnectorEntry {
                 info: DisplayBrightnessInfo::unavailable(conn.clone()),
                 last_refreshed: Some(now),
                 last_write_at: None,
+                last_enqueued_gen: 0,
             },
         };
         guard.entries.insert(conn, entry);

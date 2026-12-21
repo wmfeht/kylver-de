@@ -118,13 +118,14 @@ pub use launcher::{
 };
 pub use media::{MediaService, MediaSnapshot, MprisPlayer, PlaybackStatus};
 pub use monitor::{
-    BacklightStatus, BrightnessBackend, DEFAULT_BRIGHTNESS_CACHE_TTL,
+    BacklightStatus, BrightnessBackend, BrightnessWriteQueue, DEFAULT_BRIGHTNESS_CACHE_TTL,
     DEFAULT_BRIGHTNESS_WRITE_DEBOUNCE, DEFAULT_BRIGHTNESS_WRITE_HOLDOFF, DEFAULT_DDCUTIL_TIMEOUT,
-    DEFAULT_MONITOR_WRITE_DEBOUNCE, DdcBrightnessProvider, DdcDetectedDisplay, DdcError, DdcFuture,
-    DdcTransport, DdcWriteDebouncer, DdcutilTransport, DisplayBrightnessInfo, I2cDeviceAccess,
-    InMemoryDdcTransport, KbdBacklightStatus, MonitorBrightnessEntry, MonitorBrightnessService,
-    MonitorSnapshot, OutputBrightnessHint, OutputDescriptor, UPOWER_KBD_BACKLIGHT_BUS_NAME,
-    UPOWER_KBD_BACKLIGHT_INTERFACE, UPOWER_KBD_BACKLIGHT_OBJECT_PATH, adjust_backlight_percent,
+    DEFAULT_MONITOR_WRITE_DEBOUNCE, DEFAULT_SYSFS_WRITE_DEBOUNCE, DdcBrightnessProvider,
+    DdcDetectedDisplay, DdcError, DdcFuture, DdcTransport, DdcWriteDebouncer, DdcutilTransport,
+    DisplayBrightnessInfo, I2cDeviceAccess, InMemoryDdcTransport, KbdBacklightStatus,
+    MonitorBrightnessEntry, MonitorBrightnessService, MonitorSnapshot, OutputBrightnessHint,
+    OutputDescriptor, UPOWER_KBD_BACKLIGHT_BUS_NAME, UPOWER_KBD_BACKLIGHT_INTERFACE,
+    UPOWER_KBD_BACKLIGHT_OBJECT_PATH, WriteSchedule, adjust_backlight_percent,
     adjust_backlight_percent_in, adjust_kbd_backlight_percent, adjust_kbd_backlight_percent_in,
     discover_connector_i2c_buses, discover_connector_i2c_buses_in, is_internal_connector,
     match_detected_display_bus, parse_ddcutil_detect_terse, parse_ddcutil_getvcp_terse,
