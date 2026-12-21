@@ -354,7 +354,7 @@ struct PartialBarLayoutEnvelope {
     layout: Option<PartialBarZones>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 struct PartialBarZones {
     left: Option<Vec<String>>,
