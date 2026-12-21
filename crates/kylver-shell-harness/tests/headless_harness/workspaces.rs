@@ -2,6 +2,8 @@
 
 //! Exercise the actual Luau hit targets on crowded bars, including the clock's neighbours.
 
+use kylver_services::BarLayoutConfig;
+
 use super::{BarEdge, BarMode, FixtureProfile, HeadlessHarness, offline_config};
 
 fn stress_bar(edge: BarEdge, size: (f32, f32)) -> HeadlessHarness {
@@ -9,7 +11,26 @@ fn stress_bar(edge: BarEdge, size: (f32, f32)) -> HeadlessHarness {
     cfg.bar_mode = BarMode::LuauStatusBar;
     cfg.edge = Some(edge);
     cfg.viewport_size = size;
-    HeadlessHarness::new(cfg).expect("stress bar")
+    let mut harness = HeadlessHarness::new(cfg).expect("stress bar");
+    let mut config = harness.hub().snapshot().config;
+    config.bar.layout = Some(BarLayoutConfig {
+        left: vec!["kylver.workspaces".to_owned()],
+        center_begin: vec!["kylver.media".to_owned()],
+        center: vec!["kylver.clock".to_owned()],
+        center_end: vec!["kylver.indicators".to_owned()],
+        right: vec![
+            "kylver.tray".to_owned(),
+            "kylver.keyboard-layout".to_owned(),
+            "kylver.bluetooth".to_owned(),
+            "kylver.audio".to_owned(),
+            "kylver.network".to_owned(),
+            "kylver.notifications".to_owned(),
+            "kylver.power".to_owned(),
+        ],
+    });
+    harness.hub().set_config(config);
+    harness.settle();
+    harness
 }
 
 fn assert_disjoint(harness: &HeadlessHarness, edge: BarEdge) {

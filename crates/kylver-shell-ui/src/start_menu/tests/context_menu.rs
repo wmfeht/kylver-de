@@ -326,7 +326,7 @@ fn check_layout_and_visibility(state: &mut StartMenuState, snap: &mut ShellSnaps
     // Switching pinned layout or hiding via `apply_context` closes the context menu.
     state.return_home(None);
     open_pinned_foot(state);
-    snap.config.launcher.pinned_layout = PinnedLayout::List;
+    snap.config.launcher.pinned_layout = PinnedLayout::Tiles;
     snap.slices.bump(ServiceSlice::Config);
     assert!(state.apply_context(&context(snap.clone(), true)));
     assert!(

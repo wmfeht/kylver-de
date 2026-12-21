@@ -293,7 +293,7 @@ fn bar_gear_opens_and_focuses_the_widget_drawer() {
         true
     });
     step_expect_frame(&mut rt, "filtered bar");
-    click_control(&mut rt, "bar-zone-center_begin-0-settings", "Bar gear jump");
+    click_control(&mut rt, "bar-zone-right-1-settings", "Bar gear jump");
     settle_drawer(&mut rt);
     assert!(
         rt.runtime()

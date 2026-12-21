@@ -459,28 +459,29 @@ mod tests {
         assert!(!compositor_perf_only_delta(&base, &mixed));
     }
 
-    #[test]
-    fn perf_only_delta_wakes_only_mounted_perf_extension() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let make_ext = |dir_name: &str, id: &str| {
-            let ext_dir = tmp.path().join(dir_name);
-            std::fs::create_dir_all(&ext_dir).expect("mkdir");
-            std::fs::write(
-                ext_dir.join("manifest.toml"),
-                format!(
-                    r#"
+    fn write_compositor_counter_ext(
+        root: &std::path::Path,
+        dir_name: &str,
+        id: &str,
+    ) -> std::path::PathBuf {
+        let ext_dir = root.join(dir_name);
+        std::fs::create_dir_all(&ext_dir).expect("mkdir");
+        std::fs::write(
+            ext_dir.join("manifest.toml"),
+            format!(
+                r#"
 id = "{id}"
 name = "{id}"
 version = "0.1.0"
 kinds = ["bar"]
 capabilities = ["compositor"]
 "#
-                ),
-            )
-            .expect("manifest");
-            std::fs::write(
-                ext_dir.join("init.luau"),
-                r#"
+            ),
+        )
+        .expect("manifest");
+        std::fs::write(
+            ext_dir.join("init.luau"),
+            r#"
 local M = {}
 function M.init()
     local s = { events = 0 }
@@ -499,13 +500,16 @@ function M.render_bar(s)
 end
 return M
 "#,
-            )
-            .expect("init");
-            ext_dir
-        };
+        )
+        .expect("init");
+        ext_dir
+    }
 
-        let perf_dir = make_ext("perf", "kylver.perf");
-        let other_dir = make_ext("other", "kylver.workspaces");
+    #[test]
+    fn perf_only_delta_wakes_only_mounted_perf_extension() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let perf_dir = write_compositor_counter_ext(tmp.path(), "perf", "kylver.perf");
+        let other_dir = write_compositor_counter_ext(tmp.path(), "other", "kylver.workspaces");
         let mut mgr = ExtensionManager::new(Arc::new(kylver_luau::NoopHostBridge));
         mgr.load_extension_dir(&perf_dir, ManifestSource::Bundled)
             .expect("load perf");
@@ -518,7 +522,13 @@ return M
         let disp = ShellDispatcher::from_mpsc(tx);
         let mut state = EventState::new(&hub.snapshot_arc());
 
-        // Perf-only delta when kylver.perf is NOT mounted wakes neither extension.
+        let mut cfg = hub.snapshot().config;
+        let mut without_perf = BarLayoutConfig::default_bundled();
+        without_perf.remove_from_zone(kylver_services::BarZone::Right, "kylver.perf");
+        cfg.bar.layout = Some(without_perf);
+        hub.set_config(cfg);
+        state.forward(&mgr, &hub.snapshot_arc(), &disp);
+
         hub.update_compositor_snapshot(CompositorSnapshot {
             compositor_fps: 60,
             compositor_cpu_tenths: 10,
@@ -528,11 +538,8 @@ return M
         std::thread::sleep(std::time::Duration::from_millis(50));
         assert!(rx.try_recv().is_err());
 
-        // Mounting kylver.perf lets perf-only deltas wake ONLY kylver.perf.
         let mut cfg = hub.snapshot().config;
-        let mut layout = BarLayoutConfig::default_bundled();
-        layout.add_to_zone(kylver_services::BarZone::Right, "kylver.perf");
-        cfg.bar.layout = Some(layout);
+        cfg.bar.layout = None;
         hub.set_config(cfg);
         state.forward(&mgr, &hub.snapshot_arc(), &disp);
 

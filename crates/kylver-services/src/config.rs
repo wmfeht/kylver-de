@@ -100,10 +100,10 @@ fn normalize_ids(list: &mut Vec<String>, seen: &mut HashSet<String>) {
 #[serde(rename_all = "kebab-case")]
 pub enum LauncherLayout {
     /// Two-column Start Menu layout (menu/apps + pinned grid).
-    #[default]
     #[serde(alias = "start_menu", alias = "startmenu")]
     StartMenu,
     /// Wide single-column command-palette layout.
+    #[default]
     Omacast,
 }
 
@@ -112,9 +112,9 @@ pub enum LauncherLayout {
 #[serde(rename_all = "kebab-case")]
 pub enum PinnedLayout {
     /// Compact grid of pinned tiles.
-    #[default]
     Tiles,
     /// Single-column vertical list rows.
+    #[default]
     List,
 }
 
@@ -148,8 +148,8 @@ pub struct LauncherConfig {
 impl Default for LauncherConfig {
     fn default() -> Self {
         Self {
-            layout: LauncherLayout::StartMenu,
-            pinned_layout: PinnedLayout::Tiles,
+            layout: LauncherLayout::Omacast,
+            pinned_layout: PinnedLayout::List,
             max_recent: DEFAULT_MAX_RECENT,
             show_open_windows: true,
             top_inset_auto: true,

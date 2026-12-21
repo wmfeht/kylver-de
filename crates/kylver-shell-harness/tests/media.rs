@@ -2,6 +2,7 @@
 
 //! Media controls in the five-zone bar and anchored popup.
 
+use kylver_services::BarLayoutConfig;
 use kylver_shell_core::BarEdge;
 use kylver_shell_harness::fixtures::FixtureProfile;
 use kylver_shell_harness::{BarMode, HarnessConfig, HarnessMode, HeadlessHarness};
@@ -21,6 +22,29 @@ fn media(profile: FixtureProfile, edge: BarEdge, size: (f32, f32)) -> HeadlessHa
         ..HarnessConfig::default()
     })
     .expect("offline media bar")
+}
+
+fn center_begin_media(profile: FixtureProfile, edge: BarEdge, size: (f32, f32)) -> HeadlessHarness {
+    let mut harness = media(profile, edge, size);
+    let mut config = harness.hub().snapshot().config;
+    config.bar.layout = Some(BarLayoutConfig {
+        left: vec!["kylver.workspaces".to_owned()],
+        center_begin: vec!["kylver.media".to_owned()],
+        center: vec!["kylver.clock".to_owned()],
+        center_end: vec!["kylver.indicators".to_owned()],
+        right: vec![
+            "kylver.tray".to_owned(),
+            "kylver.keyboard-layout".to_owned(),
+            "kylver.bluetooth".to_owned(),
+            "kylver.audio".to_owned(),
+            "kylver.network".to_owned(),
+            "kylver.notifications".to_owned(),
+            "kylver.power".to_owned(),
+        ],
+    });
+    harness.hub().set_config(config);
+    harness.settle();
+    harness
 }
 
 fn element<'a>(elements: &'a [ElementInfo], key: &str) -> &'a ElementInfo {
@@ -89,7 +113,7 @@ fn fitting_title_stays_fully_visible_during_playback() {
 
 #[test]
 fn squeezed_short_title_scrolls_without_reallocating_the_bar_on_pause() {
-    let mut h = media(FixtureProfile::Stress, BarEdge::Top, (860.0, 720.0));
+    let mut h = center_begin_media(FixtureProfile::Stress, BarEdge::Top, (860.0, 720.0));
     let track = |status: &str| {
         serde_json::json!({"active": {
             "key": "spotify", "title": "WWWWWWWWWWWW", "playback_status": status
@@ -114,7 +138,7 @@ fn squeezed_short_title_scrolls_without_reallocating_the_bar_on_pause() {
 
 #[test]
 fn collapsed_media_leaves_the_clock_clickable() {
-    let mut h = media(FixtureProfile::Stress, BarEdge::Top, (680.0, 720.0));
+    let mut h = center_begin_media(FixtureProfile::Stress, BarEdge::Top, (680.0, 720.0));
     let elements = h.elements();
     assert_eq!(element(&elements, BUTTON).rect[2], 0.0);
     assert!(h.click_extension("kylver.clock"));
@@ -123,7 +147,7 @@ fn collapsed_media_leaves_the_clock_clickable() {
 
 #[test]
 fn stress_title_reaches_the_end_inside_its_allocation() {
-    let mut h = media(FixtureProfile::Stress, BarEdge::Top, (1024.0, 768.0));
+    let mut h = center_begin_media(FixtureProfile::Stress, BarEdge::Top, (1024.0, 768.0));
     let elements = h.elements();
     let anchor = element(&elements, "luau-bar-anchor:kylver.media");
     let button = element(&elements, BUTTON);

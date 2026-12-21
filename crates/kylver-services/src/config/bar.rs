@@ -181,16 +181,22 @@ pub struct BarLayoutConfig {
 }
 
 impl BarLayoutConfig {
-    /// Returns the canonical 11-widget, 5-zone default bundled bar layout used when
+    /// Returns the canonical 15-widget, 5-zone default bundled bar layout used when
     /// [`BarConfig::layout`] is `None`.
     #[must_use]
     pub fn default_bundled() -> Self {
         Self {
             left: vec!["kylver.workspaces".to_owned()],
-            center_begin: vec!["kylver.media".to_owned()],
+            center_begin: Vec::new(),
             center: vec!["kylver.clock".to_owned()],
-            center_end: vec!["kylver.indicators".to_owned()],
+            center_end: vec![
+                "kylver.capture".to_owned(),
+                "kylver.indicators".to_owned(),
+                "kylver.stay-awake".to_owned(),
+            ],
             right: vec![
+                "kylver.perf".to_owned(),
+                "kylver.media".to_owned(),
                 "kylver.tray".to_owned(),
                 "kylver.keyboard-layout".to_owned(),
                 "kylver.bluetooth".to_owned(),
@@ -198,6 +204,7 @@ impl BarLayoutConfig {
                 "kylver.network".to_owned(),
                 "kylver.notifications".to_owned(),
                 "kylver.power".to_owned(),
+                "kylver.monitor".to_owned(),
             ],
         }
     }

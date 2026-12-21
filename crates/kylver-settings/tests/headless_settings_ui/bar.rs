@@ -13,11 +13,19 @@ fn stay_awake_is_available_to_place_move_and_remove() {
             .iter()
             .any(|ext| ext.id == id && ext.is_bar_widget && ext.enabled)
     );
+    assert_eq!(
+        state.effective_bar_layout().contains(id),
+        Some(BarZone::CenterEnd)
+    );
+    assert!(state.remove_widget_from_zone(BarZone::CenterEnd, id));
     assert!(state.effective_bar_layout().contains(id).is_none());
     assert!(state.add_widget_to_zone(BarZone::Right, id));
     assert!(state.move_widget_to_zone_at(id, BarZone::CenterEnd, 0));
     let placed = host.shell_config().bar.layout.expect("layout");
-    assert_eq!(placed.center_end, [id, "kylver.indicators"]);
+    assert_eq!(
+        placed.center_end,
+        [id, "kylver.capture", "kylver.indicators"]
+    );
     assert!(state.remove_widget_from_zone(BarZone::CenterEnd, id));
     assert!(state.effective_bar_layout().contains(id).is_none());
 }
@@ -40,11 +48,11 @@ fn bar_five_zone_add_move_reorder_remove_and_duplicate_prevention() {
 }
 
 fn add_perf_widget(state: &mut SettingsState) {
-    // Add unplaced widget (`kylver.perf`) to CenterBegin (after default `kylver.media`).
+    assert!(state.remove_widget_from_zone(BarZone::Right, "kylver.perf"));
     assert!(state.add_widget_to_zone(BarZone::CenterBegin, "kylver.perf"));
     assert_eq!(
         state.effective_bar_layout().zone(BarZone::CenterBegin),
-        &["kylver.media".to_owned(), "kylver.perf".to_owned()]
+        &["kylver.perf".to_owned()]
     );
 }
 
@@ -62,9 +70,11 @@ fn reject_invalid_widgets(state: &mut SettingsState) {
 fn move_perf_to_left(state: &mut SettingsState) {
     // Move `kylver.perf` from CenterBegin to Left (after `kylver.workspaces`).
     assert!(state.move_widget_to_zone("kylver.perf", BarZone::Left));
-    assert_eq!(
-        state.effective_bar_layout().zone(BarZone::CenterBegin),
-        &["kylver.media".to_owned()]
+    assert!(
+        state
+            .effective_bar_layout()
+            .zone(BarZone::CenterBegin)
+            .is_empty()
     );
     assert_eq!(
         state.effective_bar_layout().zone(BarZone::Left),

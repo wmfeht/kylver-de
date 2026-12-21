@@ -3,8 +3,26 @@
 use super::*;
 use kylver_services::{BarLayoutConfig, BarZone};
 
+fn compact_five_zone_layout() -> BarLayoutConfig {
+    BarLayoutConfig {
+        left: vec!["kylver.workspaces".to_owned()],
+        center_begin: vec!["kylver.media".to_owned()],
+        center: vec!["kylver.clock".to_owned()],
+        center_end: vec!["kylver.indicators".to_owned()],
+        right: vec![
+            "kylver.tray".to_owned(),
+            "kylver.keyboard-layout".to_owned(),
+            "kylver.bluetooth".to_owned(),
+            "kylver.audio".to_owned(),
+            "kylver.network".to_owned(),
+            "kylver.notifications".to_owned(),
+            "kylver.power".to_owned(),
+        ],
+    }
+}
+
 fn stress_bar(edge: BarEdge) -> HeadlessHarness {
-    HeadlessHarness::new(HarnessConfig {
+    let mut harness = HeadlessHarness::new(HarnessConfig {
         mode: HarnessMode::Offline(FixtureProfile::Stress),
         bar_mode: BarMode::LuauStatusBar,
         viewport_size: (960.0, 540.0),
@@ -13,7 +31,12 @@ fn stress_bar(edge: BarEdge) -> HeadlessHarness {
         extensions_dir: Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../extensions")),
         ..HarnessConfig::default()
     })
-    .expect("stress bar")
+    .expect("stress bar");
+    let mut config = harness.live_state.hub.snapshot().config;
+    config.bar.layout = Some(compact_five_zone_layout());
+    harness.live_state.hub.set_config(config);
+    harness.settle();
+    harness
 }
 
 fn control_sizes(harness: &HeadlessHarness, edge: BarEdge) -> [f32; 3] {
@@ -48,11 +71,11 @@ fn check_workspace_strip(edge: BarEdge, layout: BarLayoutConfig) -> HeadlessHarn
 }
 
 fn workspace_layout() -> BarLayoutConfig {
-    let defaults = BarLayoutConfig::default_bundled();
+    let compact = compact_five_zone_layout();
     BarLayoutConfig {
-        center: defaults.center,
-        center_end: defaults.left,
-        right: defaults.right,
+        center: compact.center,
+        center_end: compact.left,
+        right: compact.right,
         ..Default::default()
     }
 }
