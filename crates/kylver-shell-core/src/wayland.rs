@@ -173,6 +173,7 @@ pub struct WaylandPanelHandle {
     panel: KylverShellPanelV1,
     compositor: wl_compositor::WlCompositor,
     qh: QueueHandle<WaylandShellState>,
+    supports_protection: bool,
     destroyed: bool,
 }
 
@@ -326,6 +327,7 @@ impl WaylandShellState {
             panel,
             compositor: compositor.clone(),
             qh: self.qh.clone(),
+            supports_protection: manager.version() >= 10,
             destroyed: false,
         })
     }

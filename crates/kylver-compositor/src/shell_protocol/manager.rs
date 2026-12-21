@@ -47,6 +47,7 @@ pub(super) fn bound(state: &mut KylverState, client: &Client, manager: KylverShe
 pub(super) fn request(
     state: &mut KylverState,
     client: &Client,
+    manager: &KylverShellManagerV1,
     request: kylver_shell_manager_v1::Request,
     data_init: &mut DataInit<'_, KylverState>,
 ) {
@@ -69,6 +70,9 @@ pub(super) fn request(
                 state,
                 client,
                 NewPanel {
+                    legacy_modal: manager.version() < 10
+                        && role == PanelRole::Modal
+                        && panel_id != crate::capture::CAPTURE_OVERLAY_PANEL_KEY,
                     numeric_id,
                     panel_resource,
                     surface,

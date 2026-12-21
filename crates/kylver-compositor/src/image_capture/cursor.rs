@@ -133,7 +133,7 @@ impl KylverState {
         {
             return;
         }
-        if self.core.is_locked() {
+        if self.capture_blocked() {
             self.image_capture.abort_all_for_session_lock();
             return;
         }

@@ -38,7 +38,7 @@ impl WgpuCaptureCtx<'_> {
         if self.process_primary_work {
             self.drain_async_wgpu_recording_frames(manager);
         }
-        if self.state.core.is_locked() {
+        if self.state.capture_blocked() {
             self.abort_for_lock(manager);
             return false;
         }

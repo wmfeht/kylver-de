@@ -237,6 +237,10 @@ pub struct PanelBlurRect {
 /// Implemented automatically by [`crate::RunePanelComponent`] (for stateful concrete Rune
 /// state types `S`) and [`crate::ComponentPanelDriver`] (for [`ShellComponent`] trait objects).
 pub trait PanelDriver: 'static {
+    fn is_protected(&self) -> bool {
+        false
+    }
+
     /// Returns this panel's declarative [`SurfaceSpec`].
     fn spec(&self) -> &SurfaceSpec;
 
@@ -437,6 +441,10 @@ impl ComponentHost {
 /// For components that benefit from owning a dedicated concrete Rune state type `S` (such as a
 /// text-input-heavy launcher or rich status bar), see [`crate::RunePanelComponent`].
 pub trait ShellComponent: 'static {
+    fn is_protected(&self) -> bool {
+        false
+    }
+
     /// Declares this component's panel role, layer, placement, and glass defaults.
     fn spec(&self) -> SurfaceSpec;
 

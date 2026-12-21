@@ -56,6 +56,8 @@ struct MockRecords {
     geometries: Vec<(String, (i32, i32, u32, u32))>,
     exclusive_zones: Vec<(String, Option<(BarEdge, u32)>)>,
     keyboard_modes: Vec<(String, KeyboardMode)>,
+    protections: Vec<(String, bool)>,
+    legacy_manager: bool,
     visibilities: Vec<(String, bool)>,
     input_regions: Vec<RecordedInputRegion>,
     shell_replies: Vec<(u32, bool, String)>,
@@ -122,6 +124,15 @@ impl PanelTransport for MockPanelHandle {
             .expect("records lock")
             .keyboard_modes
             .push((self.panel_id.clone(), mode));
+    }
+
+    fn set_protected(&self, protected: bool) -> bool {
+        let mut records = self.records.lock().expect("records lock");
+        if records.legacy_manager {
+            return false;
+        }
+        records.protections.push((self.panel_id.clone(), protected));
+        true
     }
 
     fn set_visible(&self, visible: bool) {

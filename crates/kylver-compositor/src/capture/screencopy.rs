@@ -43,8 +43,8 @@ impl FrameRequest {
             overlay_cursor,
             requested_region,
         } = self;
-        if state.core.is_locked() {
-            debug!("rejecting zwlr_screencopy_v1 request while session is locked");
+        if state.capture_blocked() {
+            debug!("rejecting zwlr_screencopy_v1 request while desktop content is protected");
             frame_res.failed();
             return;
         }
@@ -248,7 +248,7 @@ impl KylverState {
         copy: (WlBuffer, bool),
     ) {
         let (buffer, with_damage) = copy;
-        if self.core.is_locked() {
+        if self.capture_blocked() {
             self.capture.screencopy_frames.remove(id);
             resource.failed();
             return;

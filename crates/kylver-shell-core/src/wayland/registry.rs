@@ -167,7 +167,7 @@ impl WaylandShellState {
                     self.outputs.insert(name, OutputRecord::new(output, name));
                 }
                 "kylver_shell_manager_v1" if self.manager.is_none() => {
-                    let bound_version = version.min(9);
+                    let bound_version = version.min(10);
                     let manager =
                         registry.bind::<KylverShellManagerV1, _, _>(name, bound_version, qh, ());
                     self.manager_version = manager.version();

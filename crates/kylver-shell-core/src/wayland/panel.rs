@@ -11,6 +11,14 @@ use wayland_client::backend::ObjectId;
 use super::{WaylandPanelHandle, WaylandShellState};
 
 impl WaylandPanelHandle {
+    pub(crate) fn set_protected(&self, protected: bool) -> bool {
+        if self.destroyed || !self.supports_protection || self.version() < 8 {
+            return false;
+        }
+        self.panel.set_protected(u32::from(protected));
+        true
+    }
+
     /// Attaches or replaces the double-buffered `memfd` ring for this panel.
     pub fn attach_ring(&self, memfd: BorrowedFd<'_>, byte_size: u32) {
         self.panel.attach_ring(memfd, byte_size);

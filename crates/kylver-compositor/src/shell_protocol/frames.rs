@@ -139,6 +139,9 @@ pub(super) fn commit(
             );
             return;
         }
+        if panel.ring_layout.is_some() {
+            panel.protection.commit(headless_ack);
+        }
         panel.last_glass = meta.glass;
         panel.wants_next_frame = meta.wants_next_frame;
 

@@ -38,6 +38,7 @@ pub(super) trait PanelTransport {
     fn set_exclusive_zone(&self, zone: Option<(BarEdge, u32)>);
     fn set_keyboard_interactivity(&self, mode: KeyboardMode);
     fn set_visible(&self, visible: bool);
+    fn set_protected(&self, protected: bool) -> bool;
     fn set_input_region(&self, rects: Option<&[(i32, i32, i32, i32)]>);
     fn set_blur_rect(&self, rect: PanelBlurRect);
     fn commit_frame(&self, meta: &FrameCommitMeta);
@@ -62,6 +63,10 @@ impl PanelTransport for WaylandPanelHandle {
 
     fn set_keyboard_interactivity(&self, mode: KeyboardMode) {
         WaylandPanelHandle::set_keyboard_interactivity(self, mode);
+    }
+
+    fn set_protected(&self, protected: bool) -> bool {
+        WaylandPanelHandle::set_protected(self, protected)
     }
 
     fn set_visible(&self, visible: bool) {

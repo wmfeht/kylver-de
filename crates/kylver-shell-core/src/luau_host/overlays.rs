@@ -47,6 +47,17 @@ pub struct ActiveModal {
     pub spec: ModalSpec,
 }
 
+impl ActiveModal {
+    pub fn is_protected(&self) -> bool {
+        matches!(
+            self.ext_id.as_str(),
+            crate::host::POLKIT_MODAL_EXTENSION_ID
+                | crate::host::PORTAL_PICKER_MODAL_EXTENSION_ID
+                | "kylver.agent-consent"
+        )
+    }
+}
+
 /// Thread-safe handle storing the single currently active Luau modal (if any).
 #[derive(Clone, Debug, Default)]
 pub struct ActiveModalState {
@@ -58,6 +69,14 @@ impl ActiveModalState {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn is_protected(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(ActiveModal::is_protected)
     }
 
     /// Returns a clone of the currently active modal, if any.

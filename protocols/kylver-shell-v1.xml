@@ -16,7 +16,7 @@
     (`wl_output`), clipboard (`wl_data_device`), and IME (`text-input-v3`).
   </description>
 
-  <interface name="kylver_shell_manager_v1" version="9">
+  <interface name="kylver_shell_manager_v1" version="10">
     <description summary="privileged manager global for Kylver shell panels and control">
       Bound exclusively by the trusted `kylver-shell` process to register shell
       panels, issue compositor workspace/layout/window actions, receive live
@@ -522,7 +522,7 @@
     </event>
   </interface>
 
-  <interface name="kylver_shell_panel_v1" version="7">
+  <interface name="kylver_shell_panel_v1" version="8">
     <description summary="out-of-process Rune shell panel surface">
       Represents a single shell surface backed by a double-buffered `memfd` ring
       carrying Rune draw instances and incremental R8 glyph atlas rows.
@@ -607,6 +607,16 @@
       <arg name="width" type="uint" summary="logical width in pixels (0 clears custom rect)"/>
       <arg name="height" type="uint" summary="logical height in pixels (0 clears custom rect)"/>
       <arg name="corner_radius_px" type="uint" summary="card corner radius in logical pixels"/>
+    </request>
+
+    <request name="set_protected" since="8">
+      <description summary="exclude sensitive panels from capture and external inspection">
+        Requires manager version 10. Set a nonzero value before showing a sensitive
+        panel or committing a sensitive frame. Protection persists across hide and
+        show. Zero declares the next committed frame safe and takes effect only
+        once it replaces the previous frame.
+      </description>
+      <arg name="protected" type="uint" summary="nonzero for sensitive content"/>
     </request>
 
     <event name="configure">

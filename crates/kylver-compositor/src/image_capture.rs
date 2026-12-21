@@ -16,7 +16,7 @@
 //! deterministic headless fallback. Single-window captures render through
 //! [`StageBRenderOptions::only_window`] with `exclude_capture_ui: true` so sibling windows,
 //! notifications, and shell panels never bleed into captured pixels. While the session is locked
-//! (`KylverState::core.is_locked()`), all pending and newly submitted capture frames immediately
+//! (`KylverState::capture_blocked()`), all pending and newly submitted capture frames immediately
 //! fail with [`FailureReason::Unknown`] and cursor sessions emit `leave` so zero pre-lock or
 //! lock-screen pixels or pointer positions ever leak.
 //!
@@ -392,7 +392,7 @@ impl KylverState {
         include_software_cursor: bool,
         process_primary_work: bool,
     ) {
-        if self.core.is_locked() {
+        if self.capture_blocked() {
             self.drain_async_shm_frames(scene, panel_host);
             return;
         }
@@ -434,7 +434,7 @@ impl KylverState {
         include_software_cursor: bool,
         process_primary_work: bool,
     ) {
-        if self.core.is_locked() {
+        if self.capture_blocked() {
             self.drain_async_shm_frames(scene, panel_host);
             return;
         }

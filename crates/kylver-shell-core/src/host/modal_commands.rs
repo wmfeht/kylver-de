@@ -18,7 +18,10 @@ impl<T: HostTransport> HostRuntime<T> {
         match action {
             "unlockDrive" | "unlock_drive" | "unlock-drive" => self.unlock_drive(args),
             "status" | "state" | "snapshot" => {
-                serde_json::to_value(self.hub.polkit().snapshot()).map_err(|err| err.to_string())
+                let snapshot = self.hub.polkit().snapshot();
+                Ok(
+                    serde_json::json!({"registered": snapshot.registered, "queue_len": snapshot.queue.len()}),
+                )
             }
             "cancel" => {
                 let cookie = args
@@ -32,7 +35,6 @@ impl<T: HostTransport> HostRuntime<T> {
                     .is_some_and(|c| self.hub.polkit().cancel(c));
                 Ok(serde_json::json!({
                     "cancelled": cancelled,
-                    "cookie": cookie,
                 }))
             }
             "open" | "show" => self.show_polkit(),
@@ -139,8 +141,7 @@ impl<T: HostTransport> HostRuntime<T> {
     ) -> Result<serde_json::Value, String> {
         match action {
             "status" | "state" | "snapshot" => {
-                serde_json::to_value(self.hub.portal_picker().snapshot())
-                    .map_err(|err| err.to_string())
+                Ok(serde_json::json!({"queue_len": self.hub.portal_picker().snapshot().queue_len}))
             }
             "cancel" => {
                 let request_id = args
@@ -160,7 +161,6 @@ impl<T: HostTransport> HostRuntime<T> {
                     .is_some_and(|id| self.hub.portal_picker().cancel(id));
                 Ok(serde_json::json!({
                     "cancelled": cancelled,
-                    "request_id": request_id,
                 }))
             }
 
