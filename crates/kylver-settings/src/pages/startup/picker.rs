@@ -127,9 +127,13 @@ fn open_popover(state: &mut SettingsState, tx: &mut Tx) {
     state.refresh_startup_installed_apps();
 
     let picker = &mut state.startup_app_picker;
+    if picker.apps.is_empty() {
+        picker.close();
+        return;
+    }
     picker.query.replace_text("");
     picker.open = true;
-    picker.active = (!picker.apps.is_empty()).then_some(0);
+    picker.active = Some(0);
     tx.focus_when_shown(SEARCH_KEY, true);
 }
 
@@ -501,6 +505,7 @@ fn build_option_row(data: &AppListData, idx: usize) -> El {
     } else {
         Color::TRANSPARENT
     };
+    let title = app.name.clone();
     let subtitle = if app.exec.trim().is_empty() {
         app.desktop_id.clone()
     } else {
@@ -520,7 +525,7 @@ fn build_option_row(data: &AppListData, idx: usize) -> El {
         .cursor(Cursor::Pointer)
         .preserve_focus_on_press(true)
         .role("option")
-        .label(app.name.clone())
+        .label(title.clone())
         .focus_selected(is_active)
         .on_press(move |s: &mut SettingsState, tx: &mut Tx| {
             select_app(s, &app, tx.focus_visible() || tx.by_keys(), tx);
@@ -532,7 +537,7 @@ fn build_option_row(data: &AppListData, idx: usize) -> El {
                 .min_w(0.0)
                 .gap(1.0)
                 .child(
-                    text(data.items[idx].name.clone())
+                    text(title)
                         .font(body_font(look))
                         .color(c.text_base)
                         .truncate()
@@ -776,6 +781,40 @@ mod tests {
             };
             s.handle_key(&esc, tx)
         });
+        assert!(!rt.inspect_state(|s| s.startup_app_picker.is_open()));
+        assert!(rt.inspect_state(|s| s.startup_add_open));
+
+        let _ = rt.update_state(|s, tx| {
+            let esc = KeyEvent {
+                key: Key::Escape,
+                mods: Mods::default(),
+            };
+            s.handle_key(&esc, tx)
+        });
+        assert!(!rt.inspect_state(|s| s.startup_add_open));
+    }
+
+    #[test]
+    fn open_popover_stays_closed_when_refreshed_catalog_becomes_empty() {
+        let host = Arc::new(InMemorySettingsHost::new());
+        host.set_installed_apps(make_catalog(2));
+        let state = SettingsState::new(host.clone(), SettingsPage::Startup);
+        let mut rt =
+            CpuPanelRuntime::new(APP_ID, state, view, (SETTINGS_WIDTH, SETTINGS_HEIGHT), 1.0)
+                .expect("create runtime");
+
+        let _ = rt.update_state(|s, _| {
+            s.open_startup_add_form();
+            true
+        });
+        assert_eq!(rt.inspect_state(|s| s.startup_app_picker.apps.len()), 2);
+
+        host.set_installed_apps(Vec::new());
+        let _ = rt.update_state(|s, tx| {
+            open_popover(s, tx);
+            true
+        });
+        assert!(rt.inspect_state(|s| s.startup_app_picker.apps.is_empty()));
         assert!(!rt.inspect_state(|s| s.startup_app_picker.is_open()));
         assert!(rt.inspect_state(|s| s.startup_add_open));
 

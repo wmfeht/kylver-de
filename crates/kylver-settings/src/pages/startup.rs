@@ -2,10 +2,7 @@
 
 //! Startup Apps page — manage XDG autostart `.desktop` applications launched at session login.
 
-use std::sync::OnceLock;
-
 use kylver_kit::{IconName, KylverLook, resolve_app_icon};
-use kylver_services::launcher::apps::load_desktop_apps;
 use kylver_services::{AutostartEntry, AutostartSource, DesktopApp, NewAutostartSpec};
 use rune::{El, TextEdit, col, el, row, text};
 
@@ -26,14 +23,6 @@ pub const SEARCH_KEYWORDS: &str = "startup autostart login xdg applications apps
 const DRAFT_KEY_NAME: &str = "startup-name";
 const DRAFT_KEY_EXEC: &str = "startup-exec";
 const DRAFT_KEY_COMMENT: &str = "startup-comment";
-
-static INSTALLED_APPS_CACHE: OnceLock<Vec<DesktopApp>> = OnceLock::new();
-
-pub(super) fn cached_installed_apps() -> &'static [DesktopApp] {
-    INSTALLED_APPS_CACHE
-        .get_or_init(|| load_desktop_apps(None))
-        .as_slice()
-}
 
 /// Returns `true` if `needle` (already lowercased) matches any setting or autostart entry on this
 /// page.
