@@ -107,3 +107,176 @@ fn xwayland_host_starts_x11wm_when_xwayland_is_installed() {
         "expected X11 DISPLAY like `:1`, got `{disp}`"
     );
 }
+
+#[derive(Default)]
+struct MockRestartShell {
+    connected: bool,
+}
+
+wayland_client::delegate_dispatch!(
+    MockRestartShell: [wayland_client::protocol::wl_registry::WlRegistry: ()] =>
+        crate::shell_protocol::test_client::TestDispatch
+);
+
+impl
+    crate::shell_protocol::test_client::HandleEvent<
+        wayland_client::protocol::wl_registry::WlRegistry,
+    > for MockRestartShell
+{
+    fn handle(
+        &mut self,
+        event: wayland_client::protocol::wl_registry::Event,
+        (): &(),
+        (registry, qh): (
+            &wayland_client::protocol::wl_registry::WlRegistry,
+            &wayland_client::QueueHandle<Self>,
+        ),
+    ) {
+        use kylver_protocol::wayland::client::kylver_shell_manager_v1::KylverShellManagerV1;
+        if let wayland_client::protocol::wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = event
+            && interface == "kylver_shell_manager_v1"
+        {
+            let _ = registry.bind::<KylverShellManagerV1, _, _>(name, version.min(4), qh, ());
+            self.connected = true;
+        }
+    }
+}
+
+wayland_client::delegate_dispatch!(
+    MockRestartShell: [kylver_protocol::wayland::client::kylver_shell_manager_v1::KylverShellManagerV1: ()] =>
+        crate::shell_protocol::test_client::TestDispatch
+);
+
+impl
+    crate::shell_protocol::test_client::HandleEvent<
+        kylver_protocol::wayland::client::kylver_shell_manager_v1::KylverShellManagerV1,
+    > for MockRestartShell
+{
+    fn handle(
+        &mut self,
+        _: kylver_protocol::wayland::client::kylver_shell_manager_v1::Event,
+        (): &(),
+        _: (
+            &kylver_protocol::wayland::client::kylver_shell_manager_v1::KylverShellManagerV1,
+            &wayland_client::QueueHandle<Self>,
+        ),
+    ) {
+    }
+}
+
+fn connect_mock_restart_shell(
+    display: &mut Display<KylverState>,
+    state: &mut KylverState,
+) -> wayland_client::Connection {
+    use std::os::unix::net::UnixStream;
+    use std::sync::Arc;
+    use wayland_client::Connection;
+
+    let (srv_sock, cli_sock) = UnixStream::pair().expect("unix socket pair");
+    display
+        .handle()
+        .insert_client(
+            srv_sock,
+            Arc::new(crate::state::ClientState::trusted_shell()),
+        )
+        .expect("insert trusted shell client");
+    let conn = Connection::from_socket(cli_sock).expect("wayland connection");
+    let mut queue = conn.new_event_queue::<MockRestartShell>();
+    let _reg = conn.display().get_registry(&queue.handle(), ());
+    let mut shell = MockRestartShell::default();
+    let prev_seq = state.shell.manager_connect_seq();
+    for _ in 0..10 {
+        let _ = conn.flush();
+        let _ = display.dispatch_clients(state);
+        let _ = display.flush_clients();
+        let _ = queue.dispatch_pending(&mut shell);
+        if let Some(guard) = conn.prepare_read() {
+            let _ = guard.read();
+        }
+        let _ = queue.dispatch_pending(&mut shell);
+        if state.shell.manager_connect_seq() > prev_seq && shell.connected {
+            break;
+        }
+    }
+    assert!(
+        state.shell.manager_connect_seq() > prev_seq,
+        "mock shell must bind kylver_shell_manager_v1"
+    );
+    conn
+}
+
+#[test]
+fn record_restart_exit_failure_handles_outcomes_and_phase_guards() {
+    use std::time::Duration;
+
+    use crate::{
+        record_restart_exit_failure, shell_supervisor::SupervisorPollOutcome,
+        state::ShellRestartPhase,
+    };
+
+    let (mut display, mut state) = test_state("kylver-restart-exit-failure-test");
+    let scheduled = SupervisorPollOutcome::ScheduledRestart {
+        attempt: 1,
+        backoff: Duration::from_millis(250),
+    };
+    let circuit_open = SupervisorPollOutcome::CircuitOpened {
+        crashes_in_window: 5,
+    };
+    let respawned = SupervisorPollOutcome::Respawned {
+        pid: 42,
+        restart_count: 1,
+    };
+
+    record_restart_exit_failure(&mut state, scheduled);
+    record_restart_exit_failure(&mut state, circuit_open);
+    assert_eq!(state.shell_restart_phase, ShellRestartPhase::Idle);
+
+    state.record_shell_restart_failed("existing".to_owned());
+    record_restart_exit_failure(&mut state, scheduled);
+    record_restart_exit_failure(&mut state, circuit_open);
+    assert_eq!(
+        state.shell_restart_phase,
+        ShellRestartPhase::Failed("existing".to_owned())
+    );
+
+    let seq_before = state.shell.manager_connect_seq();
+    state.record_shell_restart_spawned(seq_before);
+    record_restart_exit_failure(&mut state, SupervisorPollOutcome::Unchanged);
+    record_restart_exit_failure(&mut state, respawned);
+    assert_eq!(
+        state.shell_restart_phase,
+        ShellRestartPhase::WaitingForConnect {
+            connect_seq_before: seq_before,
+        }
+    );
+
+    record_restart_exit_failure(&mut state, scheduled);
+    assert_eq!(
+        state.shell_restart_phase,
+        ShellRestartPhase::Failed("replacement kylver-shell exited before connecting".to_owned())
+    );
+
+    state.record_shell_restart_spawned(seq_before);
+    record_restart_exit_failure(&mut state, circuit_open);
+    assert_eq!(
+        state.shell_restart_phase,
+        ShellRestartPhase::Failed(
+            "replacement kylver-shell exited before connecting (circuit breaker open)".to_owned()
+        )
+    );
+
+    let _conn = connect_mock_restart_shell(&mut display, &mut state);
+    state.record_shell_restart_spawned(seq_before);
+    record_restart_exit_failure(&mut state, scheduled);
+    record_restart_exit_failure(&mut state, circuit_open);
+    assert_eq!(
+        state.shell_restart_phase,
+        ShellRestartPhase::WaitingForConnect {
+            connect_seq_before: seq_before,
+        }
+    );
+}

@@ -176,10 +176,42 @@ impl KylverState {
         self.shell_restart_count = restart_count;
     }
 
+    pub fn request_shell_restart(&mut self) {
+        self.pending_shell_restart = true;
+        self.shell_restart_phase = super::ShellRestartPhase::Idle;
+    }
+
     /// Consumes and returns any queued `ControlRequest::ShellRestart` request.
     #[must_use]
     pub fn take_pending_shell_restart(&mut self) -> bool {
         std::mem::take(&mut self.pending_shell_restart)
+    }
+
+    pub fn record_shell_restart_spawned(&mut self, connect_seq_before: u64) {
+        self.shell_restart_phase =
+            super::ShellRestartPhase::WaitingForConnect { connect_seq_before };
+    }
+
+    pub fn record_shell_restart_failed(&mut self, message: String) {
+        self.shell_restart_phase = super::ShellRestartPhase::Failed(message);
+    }
+
+    pub fn reset_shell_restart_phase(&mut self) {
+        self.shell_restart_phase = super::ShellRestartPhase::Idle;
+    }
+
+    #[must_use]
+    pub fn poll_shell_restart_outcome(&self) -> Option<Result<(), &str>> {
+        if self.pending_shell_restart {
+            return None;
+        }
+        match &self.shell_restart_phase {
+            super::ShellRestartPhase::Idle => None,
+            super::ShellRestartPhase::WaitingForConnect { connect_seq_before } => {
+                (self.shell.manager_connect_seq() > *connect_seq_before).then_some(Ok(()))
+            }
+            super::ShellRestartPhase::Failed(message) => Some(Err(message.as_str())),
+        }
     }
 
     /// Records a presented compositor frame for live FPS telemetry.

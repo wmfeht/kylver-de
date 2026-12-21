@@ -949,7 +949,11 @@ pub enum ShellSubcommand {
     Reload,
 
     /// Reset any open shell supervisor circuit breaker and respawn `kylver-shell`.
-    Restart,
+    Restart {
+        /// Return immediately once the restart request is queued instead of waiting for readiness.
+        #[arg(long)]
+        no_wait: bool,
+    },
 }
 
 impl ShellSubcommand {
@@ -971,7 +975,7 @@ impl ShellSubcommand {
                 args: args.clone(),
             },
             Self::Reload => ControlRequest::ShellReload,
-            Self::Restart => ControlRequest::ShellRestart,
+            Self::Restart { no_wait } => ControlRequest::ShellRestart { wait: !no_wait },
         }
     }
 }

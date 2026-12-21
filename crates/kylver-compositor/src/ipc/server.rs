@@ -46,6 +46,11 @@ struct PendingShellReply {
     deadline: Instant,
 }
 
+struct PendingShellRestart {
+    stream: UnixStream,
+    deadline: Instant,
+}
+
 struct PendingWriter {
     stream: UnixStream,
     bytes: Vec<u8>,
@@ -84,6 +89,7 @@ pub struct IpcServer {
     socket_path: PathBuf,
     readers: Vec<PendingReader>,
     pending_replies: HashMap<u32, PendingShellReply>,
+    pending_restarts: Vec<PendingShellRestart>,
     writers: Vec<PendingWriter>,
 }
 
@@ -105,6 +111,7 @@ impl IpcServer {
             socket_path,
             readers: Vec::new(),
             pending_replies: HashMap::new(),
+            pending_restarts: Vec::new(),
             writers: Vec::new(),
         })
     }
@@ -132,15 +139,26 @@ impl IpcServer {
         !self.pending_replies.is_empty()
     }
 
+    #[must_use]
+    pub fn has_pending_restarts(&self) -> bool {
+        !self.pending_restarts.is_empty()
+    }
+
     /// Returns `true` when any non-blocking IPC client is currently in-flight (reading a request,
-    /// waiting for a relayed `shell_reply`, or draining a response).
+    /// waiting for a relayed `shell_reply` or shell restart, or draining a response).
     #[must_use]
     pub fn has_active_io(&self) -> bool {
-        !self.readers.is_empty() || !self.pending_replies.is_empty() || !self.writers.is_empty()
+        !self.readers.is_empty()
+            || !self.pending_replies.is_empty()
+            || !self.pending_restarts.is_empty()
+            || !self.writers.is_empty()
     }
 
     fn inflight_count(&self) -> usize {
-        self.readers.len() + self.pending_replies.len() + self.writers.len()
+        self.readers.len()
+            + self.pending_replies.len()
+            + self.pending_restarts.len()
+            + self.writers.len()
     }
 
     /// Completes any received/timed-out relayed `shell_reply` entries, accepts new non-blocking
@@ -159,6 +177,7 @@ impl IpcServer {
 
         let mut handled_any = self.complete_replies(state, now);
         handled_any |= self.expire_replies(state, now);
+        handled_any |= self.complete_restarts_at(state, now);
         handled_any |= self.accept_connections(now, limit);
         handled_any |= self.advance_readers(state, now);
         self.flush_writers(now);
@@ -212,6 +231,38 @@ impl IpcServer {
             }
         }
 
+        handled_any
+    }
+
+    pub(super) fn complete_restarts_at(&mut self, state: &mut KylverState, now: Instant) -> bool {
+        if self.pending_restarts.is_empty() {
+            return false;
+        }
+        let locked = state.core.is_locked();
+        let outcome = state
+            .poll_shell_restart_outcome()
+            .map(|res| res.map_err(str::to_owned));
+
+        let pending = std::mem::take(&mut self.pending_restarts);
+        let mut handled_any = false;
+        for item in pending {
+            let Some(response) = restart_reply(locked, outcome.as_ref(), now >= item.deadline)
+            else {
+                self.pending_restarts.push(item);
+                continue;
+            };
+            self.enqueue_response(item.stream, &response, now);
+            handled_any = true;
+        }
+
+        if restart_phase_finished(
+            outcome.is_some(),
+            locked,
+            self.pending_restarts.is_empty(),
+            state.pending_shell_restart,
+        ) {
+            state.reset_shell_restart_phase();
+        }
         handled_any
     }
 
@@ -309,6 +360,12 @@ impl IpcServer {
                     },
                 );
             }
+            DispatchOutcome::ShellRestart { timeout } => {
+                self.pending_restarts.push(PendingShellRestart {
+                    stream,
+                    deadline: now + timeout,
+                });
+            }
         }
     }
 
@@ -356,9 +413,49 @@ impl Drop for IpcServer {
         for (_, item) in pending {
             self.enqueue_response(item.stream, &shutting_down, now);
         }
+        let restarts = std::mem::take(&mut self.pending_restarts);
+        for item in restarts {
+            self.enqueue_response(item.stream, &shutting_down, now);
+        }
         self.flush_writers(now);
         let _ = fs::remove_file(&self.socket_path);
     }
+}
+
+const fn restart_phase_finished(
+    has_outcome: bool,
+    locked: bool,
+    no_waiters: bool,
+    restart_pending: bool,
+) -> bool {
+    if has_outcome && !locked {
+        return true;
+    }
+    no_waiters && !restart_pending
+}
+
+fn restart_reply(
+    locked: bool,
+    outcome: Option<&Result<(), String>>,
+    timed_out: bool,
+) -> Option<ControlResponse> {
+    if locked {
+        return Some(ControlResponse::err("session is locked"));
+    }
+    if let Some(res) = outcome {
+        return Some(match res {
+            Ok(()) => ControlResponse::ok_data(
+                "kylver-shell restarted",
+                serde_json::json!({ "status": "ready" }),
+            ),
+            Err(msg) => ControlResponse::err(msg.clone()),
+        });
+    }
+    timed_out.then(|| {
+        ControlResponse::err(
+            "kylver-shell restart requested, but timed out waiting for replacement to connect",
+        )
+    })
 }
 
 fn dispatch_line(state: &mut KylverState, line: &[u8]) -> DispatchOutcome {

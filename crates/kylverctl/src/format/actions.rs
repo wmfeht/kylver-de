@@ -76,7 +76,8 @@ fn default_action_confirmation(request: &ControlRequest) -> String {
             format!("Dispatched {target}.{action}")
         }
         ControlRequest::ShellReload => "Shell reloaded".to_owned(),
-        ControlRequest::ShellRestart => "Shell restarted".to_owned(),
+        ControlRequest::ShellRestart { wait: true } => "Shell restarted".to_owned(),
+        ControlRequest::ShellRestart { wait: false } => "Shell restart requested".to_owned(),
         ControlRequest::Settings { page: Some(page) } => format!("Opened settings ({page})"),
         ControlRequest::Settings { page: None } => "Opened settings".to_owned(),
         ControlRequest::WorkflowReload => "Workflows reloaded".to_owned(),
