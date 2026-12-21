@@ -137,6 +137,7 @@ mod overview;
 mod overview_keys;
 mod overview_rescue;
 mod placement;
+mod scene;
 mod shell_panels;
 mod snapshots;
 mod stash;
@@ -336,6 +337,8 @@ pub struct KylverState {
     pub(crate) suppress_activation_env: bool,
     /// Monotonic revision bumped whenever compositor snapshot state changes (used by D-Bus sync).
     pub state_revision: u64,
+    pub(crate) structural_revision: u64,
+    pub(crate) max_outcome_strength: Option<kylver_protocol::automation::OutcomeStrength>,
     /// Default top strut inset used when no out-of-process `kylver-shell` panels are mounted.
     pub default_top_inset: i32,
     /// Most recent primary output refresh rate in millihertz (for `OutputSummary`).

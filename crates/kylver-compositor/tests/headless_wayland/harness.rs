@@ -54,6 +54,19 @@ impl TestHarness {
         active_layout: Option<&str>,
         bindings: Option<&str>,
     ) -> Self {
+        Self::start_inner(size, active_layout, bindings, false)
+    }
+
+    pub(super) fn start_with_control(size: Size) -> Self {
+        Self::start_inner(size, Some("kylver.master"), None, true)
+    }
+
+    fn start_inner(
+        size: Size,
+        active_layout: Option<&str>,
+        bindings: Option<&str>,
+        control: bool,
+    ) -> Self {
         let slot = HarnessSlot::acquire();
         let tmp = TempDir::new().expect("create temp dir for headless Wayland socket");
         let keybinds_path = bindings.map(|toml| {
@@ -68,6 +81,7 @@ impl TestHarness {
             backend: BackendKind::Headless,
             socket_name: Some(sock.to_string_lossy().into_owned()),
             initial_size: size,
+            control_socket: control.then(|| tmp.path().join("control.sock")),
             layouts_dir: Some(layouts_dir),
             workflows_dir: Some(workflows_dir),
             keybinds_path,

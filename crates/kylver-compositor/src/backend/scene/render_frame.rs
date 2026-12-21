@@ -944,8 +944,12 @@ impl StageBSceneHost {
             ),
         )?;
         if dirty_panels > 0 {
+            let blocked = state.shell.protected_visible();
             for panel in state.shell.panels_mut() {
                 panel.protection.finish(true);
+            }
+            if blocked && !state.shell.protected_visible() {
+                state.bump_structure();
             }
         }
         Ok(report)

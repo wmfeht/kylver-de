@@ -1,0 +1,166 @@
+// SPDX-License-Identifier: MIT
+
+use super::*;
+use kylver_protocol::automation::OutcomeStrength;
+use kylver_protocol::ipc::{
+    CompositorSnapshot, ControlRequest, ControlResponse, OverviewAction, SceneTarget, send_request,
+};
+
+fn request(handle: &HeadlessHandle, command: ControlRequest) {
+    let path = handle.control_socket_path().expect("private IPC");
+    let reply = send_request(path, &command).expect("IPC reply");
+    assert!(matches!(reply, ControlResponse::Ok { .. }), "{reply:?}");
+}
+
+fn settled(
+    handle: &HeadlessHandle,
+    clients: &mut [Session; 2],
+    windows: &[ManagedTestWindow; 2],
+) -> CompositorSnapshot {
+    let limit = Instant::now() + Duration::from_secs(4);
+    loop {
+        for (client, window) in clients.iter_mut().zip(windows) {
+            client.sync("configure");
+            window.ack_and_attach(&mut client.state);
+        }
+        let state = handle.compositor_snapshot().expect("snapshot");
+        if !state.settling && state.windows.len() == 2 {
+            return state;
+        }
+        assert!(
+            Instant::now() < limit,
+            "layout did not settle: {:?}",
+            state.windows
+        );
+        std::thread::sleep(Duration::from_millis(8));
+    }
+}
+
+#[test]
+fn scene_tracks_explicit_layout_window_targets_and_settled_geometry() {
+    let harness = TestHarness::start_with_control(Size::new(1200, 800));
+    let handle = &harness.handle;
+    let initial = handle.compositor_snapshot().expect("empty");
+    assert_eq!(
+        initial.max_outcome_strength,
+        Some(OutcomeStrength::Committed)
+    );
+    let output = initial.outputs[0].name.clone();
+    let mut clients = [harness.connect(), harness.connect()];
+    let windows = [clients[0].map(1), clients[1].map(2)];
+    let mapped = settled(handle, &mut clients, &windows);
+    assert!(mapped.structural_revision >= initial.structural_revision + 2);
+    let mut revision = mapped.structural_revision;
+    for layout in [
+        "kylver.dwindle",
+        "kylver.scroll",
+        "kylver.floating",
+        "kylver.master",
+    ] {
+        request(
+            handle,
+            ControlRequest::LayoutSet {
+                id: layout.into(),
+                output: Some(output.clone()),
+            },
+        );
+        let state = settled(handle, &mut clients, &windows);
+        assert_eq!(state.outputs[0].active_layout, layout);
+        assert!(state.structural_revision > revision);
+        revision = state.structural_revision;
+        if layout == "kylver.master" || layout == "kylver.dwindle" {
+            let [x, y, w, h] = state.windows[0].geometry;
+            let [u, v, a, b] = state.windows[1].geometry;
+            assert!(x + w <= u || u + a <= x || y + h <= v || v + b <= y);
+        }
+        for window in &state.windows {
+            let [_, y, w, h] = window.geometry;
+            assert!(y >= 0 && w > 0 && h > 0);
+            assert!(!window.settling);
+            assert_eq!(window.desired_bounds_logical, Some(window.geometry));
+            assert_eq!(window.visual_bounds_logical, Some(window.geometry));
+        }
+    }
+    let state = settled(handle, &mut clients, &windows);
+    let first = state.windows[0].id;
+    let second = &state.windows[1];
+    let [x, y, w, h] = second.geometry;
+    handle
+        .send_pointer_motion(f64::from(x + w / 2), f64::from(y + h / 2))
+        .expect("pointer");
+    request(handle, ControlRequest::WindowFocus { id: first });
+    let state = settled(handle, &mut clients, &windows);
+    assert_eq!(state.focused_window_id, Some(first));
+    assert_eq!(
+        state.keyboard_owner,
+        Some(SceneTarget::Window { window_id: first })
+    );
+    assert_eq!(
+        state.pointer_target,
+        Some(SceneTarget::Window {
+            window_id: second.id
+        })
+    );
+    let transient = clients[0].map(3);
+    transient.destroy();
+    clients[0].sync("map and remove");
+    let closed = handle
+        .compositor_snapshot()
+        .expect("after transient window");
+    assert_eq!(closed.windows.len(), 2);
+    assert!(closed.structural_revision >= state.structural_revision + 2);
+    for window in windows {
+        window.destroy();
+    }
+    harness.handle.stop().expect("shutdown");
+}
+
+#[test]
+fn scene_tracks_explicit_stash_workspace_overview_and_float() {
+    let harness = TestHarness::start_with_control(Size::new(1200, 800));
+    let handle = &harness.handle;
+    let mut clients = [harness.connect(), harness.connect()];
+    let windows = [clients[0].map(1), clients[1].map(2)];
+    let mapped = settled(handle, &mut clients, &windows);
+    let target = mapped.windows[0].id;
+    let id = Some(target);
+    let mut apply = |command| {
+        request(handle, command);
+        settled(handle, &mut clients, &windows)
+    };
+    let window = |snapshot: CompositorSnapshot| {
+        snapshot
+            .windows
+            .into_iter()
+            .find(|win| win.id == target)
+            .expect("target")
+    };
+    let toggled = apply(ControlRequest::WindowToggleFloat { id });
+    assert_ne!(window(toggled).floating, mapped.windows[0].floating);
+    assert!(window(apply(ControlRequest::StashWindow { id })).stashed);
+    let switched = apply(ControlRequest::SwitchWorkspace {
+        id: 2,
+        output: Some(mapped.outputs[0].name.clone()),
+    });
+    assert_eq!(switched.outputs[0].active_workspace, 2);
+    let restored = window(apply(ControlRequest::UnstashWindow { id }));
+    assert!(!restored.stashed);
+    assert_eq!(restored.workspace_id, 2);
+    assert_eq!(
+        restored.visual_bounds_logical,
+        restored.desired_bounds_logical
+    );
+    let overview = apply(ControlRequest::Overview {
+        action: OverviewAction::Open,
+    });
+    assert_eq!(overview.keyboard_owner, Some(SceneTarget::Overview));
+    let closed = apply(ControlRequest::Overview {
+        action: OverviewAction::Close { confirm: false },
+    });
+    assert!(closed.overview.is_none());
+    assert!(closed.structural_revision > overview.structural_revision);
+    for window in windows {
+        window.destroy();
+    }
+    harness.handle.stop().expect("shutdown");
+}

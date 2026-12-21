@@ -370,6 +370,7 @@ fn init_wayland_and_state(
         config.settings_socket_path.clone(),
     )?;
     state.set_presentation_clock_id(hw.dev.presentation_clk_id);
+    state.max_outcome_strength = Some(kylver_protocol::automation::OutcomeStrength::Presented);
     Ok((
         StartupDisplayContext {
             display,

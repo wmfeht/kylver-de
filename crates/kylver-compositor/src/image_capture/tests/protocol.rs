@@ -269,7 +269,14 @@ fn protected_panel_aborts_parked_frames_and_blocks_copies_until_safe_commit() {
             assert!(!state.capture.has_pending_freeze());
         }
         assert!(state.capture_blocked());
-        assert!(state.public_compositor_snapshot().panels.is_empty());
+        let snapshot = state.public_compositor_snapshot();
+        assert!(snapshot.panels.is_empty());
+        assert_eq!(
+            snapshot.blocking_modal,
+            Some(kylver_protocol::ipc::SceneTarget::Protected)
+        );
+        assert_eq!(snapshot.keyboard_owner, None);
+        assert_eq!(snapshot.pointer_target, None);
         state.process_headless_captures();
         cap.pump(&mut display, &mut state);
         assert_prelock_failure(&cap, slot, &mut file);
@@ -285,8 +292,11 @@ fn protected_panel_aborts_parked_frames_and_blocks_copies_until_safe_commit() {
     panel.commit_frame(0, 2, 99, 0, 0, 2048, 128, 0, 255, 0);
     shell.pump(&mut display, &mut state);
     assert!(state.capture_blocked());
+    let protected_revision = state.public_compositor_snapshot().structural_revision;
     panel.commit_frame(0, 3, 0, 0, 0, 2048, 128, 0, 255, 0);
     shell.pump(&mut display, &mut state);
     assert!(!state.capture_blocked());
-    assert_eq!(state.public_compositor_snapshot().panels.len(), 1);
+    let snapshot = state.public_compositor_snapshot();
+    assert!(snapshot.structural_revision > protected_revision);
+    assert_eq!(snapshot.panels.len(), 1);
 }

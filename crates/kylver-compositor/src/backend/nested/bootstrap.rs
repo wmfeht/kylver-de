@@ -143,6 +143,7 @@ fn create_state(
     };
     let mut state = KylverState::from_backend(backend, config)?;
     state.nested_alt_mod = true;
+    state.max_outcome_strength = Some(kylver_protocol::automation::OutcomeStrength::Composited);
     state.suppress_activation_env = !config.publish_activation_env;
     let _ = apply_nested_scale_120(&mut state, host.initial_scale_120);
     Ok(state)

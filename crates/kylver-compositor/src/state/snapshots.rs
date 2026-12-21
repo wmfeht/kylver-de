@@ -10,7 +10,7 @@ use kylver_protocol::ipc::{
 
 use crate::shell_supervisor::{ShellOwnershipMode, SupervisorStatus};
 
-use super::{KylverState, managed_window_metadata};
+use super::{KylverState, managed_window_metadata, scene::logical_bounds};
 
 impl KylverState {
     fn build_overview_snapshot(&self) -> Option<OverviewSnapshot> {
@@ -104,7 +104,16 @@ impl KylverState {
         let roundness_percent = (theme.tokens.roundness * 100.0).round().clamp(0.0, 200.0) as u16;
         let perf_snap = self.perf.snapshot();
         let outputs = self.enriched_output_summaries();
+        let windows = self.window_summaries();
+        let blocked = self.capture_blocked();
         CompositorSnapshot {
+            structural_revision: self.structural_revision,
+            keyboard_owner: self.keyboard_owner(),
+            pointer_target: self.pointer_target(),
+            blocking_modal: self.blocking_modal(),
+            settling: !blocked
+                && (self.reconciler.is_animating() || windows.iter().any(|w| w.settling)),
+            max_outcome_strength: self.max_outcome_strength,
             wayland_display: self.socket_name.clone(),
             xwayland_display: self.xwayland_display.clone(),
             available_layouts: self.core.available_layouts().to_vec(),
@@ -115,7 +124,7 @@ impl KylverState {
             workspace_count: self.core.workspace_count(),
             workspace_switching: self.core.workspace_switching(),
             wallpaper_mode: theme.wallpaper_config.mode,
-            windows: self.window_summaries(),
+            windows,
             outputs,
             panels: self.shell.panel_summaries(),
             capture: self.capture.status_snapshot(),
@@ -238,16 +247,13 @@ impl KylverState {
                 let pose = self
                     .visual_pose(id)
                     .unwrap_or_else(|| win_state.desired_pose.clone());
-                let vis_w_f = (pose.rect.width * pose.scale).max(0.0);
-                let vis_h_f = (pose.rect.height * pose.scale).max(0.0);
-                let vis_x_f = pose.rect.x + (pose.rect.width - vis_w_f) * pose.anchor.x;
-                let vis_y_f = pose.rect.y + (pose.rect.height - vis_h_f) * pose.anchor.y;
-                let geometry = [
-                    vis_x_f.round() as i32,
-                    vis_y_f.round() as i32,
-                    (vis_w_f.round() as i32).max(0),
-                    (vis_h_f.round() as i32).max(0),
-                ];
+                let geometry = logical_bounds(&pose);
+                let desired = logical_bounds(&win_state.desired_pose);
+                let settling = self.reconciler.is_window_geometry_animating(id)
+                    || (!self.core.is_overview_active()
+                        && !win_state.stashed
+                        && self.is_window_visible(id)
+                        && (self.reconciler.visual_pose_ref(id).is_none() || geometry != desired));
                 let output_id = self
                     .core
                     .output_for_window(id)
@@ -283,6 +289,15 @@ impl KylverState {
                     maximized: win_state.maximized,
                     urgent: win_state.urgent,
                     geometry,
+                    desired_bounds_logical: Some(desired),
+                    visual_bounds_logical: Some(geometry),
+                    settling,
+                    modal_parent: self
+                        .modal_windows
+                        .contains(&id)
+                        .then(|| self.modal_parent_window(id))
+                        .flatten()
+                        .map(|id| id.0),
                     stashed: win_state.stashed,
                     suspend_state: win_state.stash_suspend_state.as_str().to_owned(),
                     output_name,

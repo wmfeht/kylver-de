@@ -89,6 +89,13 @@ fn locked_status_and_layouts(state: &mut KylverState) {
     let locked_snap: CompositorSnapshot =
         serde_json::from_value(locked_status_data).expect("decode locked snapshot");
     assert!(locked_snap.locked);
+    assert_eq!(
+        locked_snap.blocking_modal,
+        Some(kylver_protocol::ipc::SceneTarget::Protected)
+    );
+    assert_eq!(locked_snap.keyboard_owner, None);
+    assert_eq!(locked_snap.pointer_target, None);
+    assert!(!locked_snap.settling);
     assert!(
         locked_snap.windows.is_empty(),
         "locked Status must redact windows list"

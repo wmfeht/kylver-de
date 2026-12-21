@@ -139,6 +139,7 @@ pub(super) fn commit(
             );
             return;
         }
+        let blocked = panel.protection.blocked();
         if panel.ring_layout.is_some() {
             panel.protection.commit(headless_ack);
         }
@@ -153,6 +154,9 @@ pub(super) fn commit(
         } else {
             queue_commit(panel, resource, meta);
             state.needs_redraw = true;
+        }
+        if panel.visible && blocked && !panel.protection.blocked() {
+            state.bump_structure();
         }
     }
     mark_dirty(state, target);
