@@ -718,6 +718,9 @@ fn pace_idle_client_frame_callbacks(rt: &mut DrmRuntime) {
 }
 
 fn drive_active_outputs_frame_pass(rt: &mut DrmRuntime, animating: &mut bool) {
+    if rt.state.flush_pending_atlas_resync() {
+        rt.mark_all_enabled_outputs_dirty();
+    }
     if rt
         .outputs
         .values()

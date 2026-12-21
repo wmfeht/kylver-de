@@ -160,7 +160,7 @@ impl KylverState {
         self.is_window_visible(win_id) || self.is_window_actively_captured(win_id)
     }
 
-    fn lock_owned_cursor_surface(&self) -> Option<&WlSurface> {
+    pub(crate) fn lock_owned_cursor_surface(&self) -> Option<&WlSurface> {
         let CursorImageStatus::Surface(ref cursor_surface) = self.cursor_status else {
             return None;
         };

@@ -73,6 +73,7 @@ pub struct ShellProtocolState {
     last_keybinds_json: Option<String>,
     last_keybinds_layout: Option<String>,
     last_app_catalog_json: Option<String>,
+    atlas_resync_needed: bool,
 }
 
 impl Default for ShellProtocolState {
@@ -97,6 +98,7 @@ impl ShellProtocolState {
             last_keybinds_json: None,
             last_keybinds_layout: None,
             last_app_catalog_json: None,
+            atlas_resync_needed: false,
         }
     }
 
