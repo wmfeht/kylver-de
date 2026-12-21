@@ -35,6 +35,8 @@ pub const POLKIT_AGENT_PATH: &str = "/org/freedesktop/PolicyKit1/AuthenticationA
 pub const POLKIT_AGENT_INTERFACE: &str = "org.freedesktop.PolicyKit1.AuthenticationAgent";
 /// Default fallback path for `polkit-agent-helper-1` when none of the candidate paths exist.
 pub const DEFAULT_POLKIT_HELPER_PATH: &str = "/usr/lib/polkit-1/polkit-agent-helper-1";
+/// Default systemd socket-activated helper endpoint introduced in polkit 127.
+pub const DEFAULT_POLKIT_HELPER_SOCKET: &str = "/run/polkit/agent-helper.socket";
 /// Default `udisksctl` program name used for LUKS drive unlock prompts.
 pub const DEFAULT_UDISKSCTL_PROGRAM: &str = "udisksctl";
 /// Environment variable overriding `polkit-agent-helper-1` discovery with an explicit absolute path.
@@ -54,6 +56,7 @@ const LOGIND_BUS_NAME: &str = "org.freedesktop.login1";
 const LOGIND_MANAGER_PATH: &str = "/org/freedesktop/login1";
 const LOGIND_MANAGER_INTERFACE: &str = "org.freedesktop.login1.Manager";
 const LOGIND_SESSION_INTERFACE: &str = "org.freedesktop.login1.Session";
+const LOGIND_USER_INTERFACE: &str = "org.freedesktop.login1.User";
 
 /// D-Bus error returned from `BeginAuthentication` or `CancelAuthentication`.
 #[derive(Debug, zbus::DBusError)]
@@ -151,19 +154,24 @@ pub struct PolkitSnapshot {
     pub queue: Vec<PolkitPrompt>,
 }
 
-/// Configurable helper binary paths (overridable for deterministic offline unit tests).
+/// Configurable helper binary and socket paths (overridable for deterministic offline unit tests).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PolkitHelperConfig {
     /// Path to `polkit-agent-helper-1` (or a mock script in tests).
     pub polkit_helper_program: PathBuf,
+    /// Optional systemd socket-activated helper endpoint (`/run/polkit/agent-helper.socket`).
+    pub polkit_helper_socket: Option<PathBuf>,
     /// Program name or path for `udisksctl` (or a mock script in tests).
     pub udisksctl_program: PathBuf,
 }
 
 impl Default for PolkitHelperConfig {
     fn default() -> Self {
+        let (polkit_helper_program, polkit_helper_socket) =
+            validation::resolve_polkit_helper_defaults();
         Self {
-            polkit_helper_program: resolve_polkit_helper_path(),
+            polkit_helper_program,
+            polkit_helper_socket,
             udisksctl_program: PathBuf::from(DEFAULT_UDISKSCTL_PROGRAM),
         }
     }
@@ -685,5 +693,7 @@ impl PolkitAgent {
     }
 }
 
+#[cfg(test)]
+mod socket_tests;
 #[cfg(test)]
 mod tests;
