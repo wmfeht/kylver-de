@@ -18,7 +18,8 @@ use std::sync::Mutex;
 use crate::host::{
     ConfigFileKind, ConfigFileStatus, ConfigHealth, DecorationPackSummary, DisplaysSnapshot,
     ExtensionSettingsDescriptor, HdrSettingsSnapshot, InputConfigSnapshot, NetworkSettingsSnapshot,
-    NotificationsRuntimeStatus, PinnedItemSummary, PowerLockSnapshot, ThemeCatalogEntry,
+    NotificationsRuntimeStatus, PinnedItemSummary, PowerLockSnapshot, ResetSelection,
+    ThemeCatalogEntry,
 };
 
 pub(super) mod audio;
@@ -83,6 +84,7 @@ struct InMemoryInner {
     hdr_reload_calls: u32,
     extension_reloads: Vec<String>,
     reset_defaults_calls: Vec<Option<String>>,
+    reset_selected_calls: Vec<ResetSelection>,
     editor_opens: Vec<EditorTarget>,
     sync_run_calls: Vec<(Option<String>, bool)>,
     sync_revert_calls: Vec<String>,
@@ -217,6 +219,11 @@ impl InMemorySettingsHost {
     #[must_use]
     pub fn reset_defaults_calls(&self) -> Vec<Option<String>> {
         self.lock().reset_defaults_calls.clone()
+    }
+
+    #[must_use]
+    pub fn reset_selected_calls(&self) -> Vec<ResetSelection> {
+        self.lock().reset_selected_calls.clone()
     }
 
     /// Returns recorded [`EditorTarget`]s opened via `open_in_editor`.
