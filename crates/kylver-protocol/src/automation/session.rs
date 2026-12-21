@@ -141,6 +141,8 @@ pub enum Status {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DoctorAutomationReport {
+    #[serde(default)]
+    pub compositor_ready: bool,
     pub version: u32,
     pub isolation: Isolation,
     pub granted: Vec<String>,

@@ -35,6 +35,7 @@ impl Broker {
             .expect("runtime");
         let child = Command::new(BIN)
             .env("XDG_RUNTIME_DIR", directory.path())
+            .env("KYLVER_SOCKET", directory.path().join("control.sock"))
             .env("XDG_STATE_HOME", directory.path())
             .env(
                 "DBUS_SESSION_BUS_ADDRESS",
@@ -148,6 +149,7 @@ fn journal_only_records_allowed_metadata_and_rehearsal_cannot_be_weakened() {
     let readiness = client.request(json!({"id":2,"op":"doctor.automation"}));
     assert_eq!(readiness["windows"], json!([]));
     assert_eq!(readiness["atspi_bus"], false);
+    assert_eq!(readiness["compositor_ready"], false);
     assert_eq!(readiness["foreground_input"], false);
     assert_eq!(readiness["physical_abort"], false);
     let action = json!({"id":3,"op":"ui.act","request_id":"CANARY","ref":"CANARY","dry_run":false,"value":"CANARY"});

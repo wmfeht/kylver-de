@@ -1,6 +1,13 @@
 // SPDX-License-Identifier: MIT
 
+use std::path::Path;
 use std::time::Duration;
+
+use kylver_protocol::ipc::{
+    broker::{READY, TrustedExecutable, readiness_path},
+    default_socket_path,
+};
+use tokio::{io::AsyncReadExt, net::UnixStream, time::timeout};
 
 use kylver_protocol::automation::{
     DoctorAutomationReport, Isolation, MAX_INLINE_PNG_BYTES, VERSION,
@@ -10,8 +17,9 @@ use zbus::{
 };
 
 pub fn report(expires_in_s: u64) -> DoctorAutomationReport {
-    let (atspi_bus, atspi_registry) = probe().unwrap_or_default();
+    let (compositor_ready, (atspi_bus, atspi_registry)) = probe().unwrap_or_default();
     DoctorAutomationReport {
+        compositor_ready,
         version: VERSION,
         isolation: Isolation::LocalUnconfined,
         granted: Vec::new(),
@@ -27,16 +35,39 @@ pub fn report(expires_in_s: u64) -> DoctorAutomationReport {
     }
 }
 
-fn probe() -> Option<(bool, bool)> {
+fn probe() -> Option<(bool, (bool, bool))> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .ok()?;
     runtime.block_on(async {
-        tokio::time::timeout(Duration::from_millis(500), accessibility())
-            .await
-            .ok()?
+        let path = readiness_path(&default_socket_path());
+        let (compositor, atspi) = tokio::join!(
+            compositor_ready(&path, TrustedExecutable::sibling("kylver", None)),
+            timeout(Duration::from_millis(500), accessibility())
+        );
+        Some((compositor, atspi.ok().flatten().unwrap_or_default()))
     })
+}
+
+async fn compositor_ready(path: &Path, executable: Option<TrustedExecutable>) -> bool {
+    let Some(executable) = executable else {
+        return false;
+    };
+    let ready = timeout(Duration::from_millis(500), async {
+        let peer = UnixStream::connect(path).await.ok()?;
+        if !executable.authenticates(&peer) {
+            return None;
+        }
+        let mut response = Vec::new();
+        peer.take((READY.len() + 1) as u64)
+            .read_to_end(&mut response)
+            .await
+            .ok()?;
+        Some(response == READY)
+    })
+    .await;
+    matches!(ready, Ok(Some(true)))
 }
 
 async fn connect(address: Address) -> Option<Connection> {
@@ -66,4 +97,33 @@ async fn registry_running(bus: &Connection) -> zbus::Result<bool> {
         .name_has_owner("org.a11y.atspi.Registry".try_into()?)
         .await
         .map_err(Into::into)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::{io::AsyncWriteExt, net::UnixListener};
+
+    async fn sample(expected: &Path, marker: &[u8]) -> bool {
+        let dir = tempfile::tempdir().expect("private directory");
+        let socket = dir.path().join("readiness");
+        let listener = UnixListener::bind(&socket).expect("bind");
+        let trusted = TrustedExecutable::sibling("kylver", Some(expected)).expect("fixture binary");
+        let send = async {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let _ = stream.write_all(marker).await;
+        };
+        let (ready, ()) = tokio::join!(compositor_ready(&socket, Some(trusted)), send);
+        ready
+    }
+
+    #[tokio::test]
+    async fn broker_readiness_authenticates_compositor_and_exact_marker() {
+        let exe = std::env::current_exe().expect("test binary");
+        assert!(sample(&exe, READY).await);
+        assert!(!sample(Path::new("/usr/bin/false"), READY).await);
+        assert!(!sample(&exe, &[]).await);
+        assert!(!sample(&exe, &[READY, b"other"].concat()).await);
+        assert!(!sample(&exe, &READY[1..]).await);
+    }
 }

@@ -8,6 +8,7 @@
 //! can never block the compositor event loop.
 
 mod appearance;
+mod broker;
 mod dispatch;
 mod input_commands;
 #[cfg(test)]
