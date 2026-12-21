@@ -484,19 +484,31 @@ fn execute_single_op(
     entry: &mut TargetLedgerEntry,
     op: kylver_luau::SyncOp,
 ) {
+    assert_eq!(
+        execute_single_op_status(svc, target_id, entry, op),
+        SyncTargetState::Ok
+    );
+}
+
+fn execute_single_op_status(
+    svc: &SyncService,
+    target_id: &str,
+    entry: &mut TargetLedgerEntry,
+    op: kylver_luau::SyncOp,
+) -> SyncTargetState {
     let plan = kylver_luau::SyncPlan {
         ops: vec![op],
         reload: Vec::new(),
     };
-    let outcome = crate::sync::execute::Execution {
+    crate::sync::execute::Execution {
         service: svc,
         target_id,
         force: false,
         trusted_exec: false,
         entry,
     }
-    .execute(&plan);
-    assert_eq!(outcome.status, SyncTargetState::Ok);
+    .execute(&plan)
+    .status
 }
 
 fn json_obj(value: serde_json::Value) -> serde_json::Map<String, serde_json::Value> {
@@ -643,7 +655,7 @@ fn revert_json_noop_null_reformat_preserves_owned_keys() {
         "{\"workbench.colorTheme\":\"Kylver\",\"editor.wordWrap\":\"on\"}\n",
     )
     .expect("reformat");
-    execute_single_op(
+    let status = execute_single_op_status(
         &svc,
         "kylver.json-null-reformat",
         &mut entry,
@@ -652,6 +664,11 @@ fn revert_json_noop_null_reformat_preserves_owned_keys() {
             patch: json_obj(serde_json::json!({ "absent.key": null })),
             create_if_missing: false,
         },
+    );
+    assert_eq!(status, SyncTargetState::Skipped);
+    assert_eq!(
+        fs::read_to_string(&settings_path).expect("read unchanged"),
+        "{\"workbench.colorTheme\":\"Kylver\",\"editor.wordWrap\":\"on\"}\n"
     );
 
     let record = entry

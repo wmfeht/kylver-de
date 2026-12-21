@@ -38,9 +38,17 @@ fn manual_edits_survive_managed_block_jsonc_toml_and_ini_merges() {
         ],
     );
 
-    // 2. JSONC comments & trailing commas parsed cleanly and unrelated keys survived
+    // 2. JSONC comments, trailing commas, and unrelated keys survived intact
+    let zed_raw = fs::read_to_string(&zed_json).expect("read zed");
+    assert_contains(
+        &zed_raw,
+        &[
+            "// User JSONC comment with https://example.com URL inside string below",
+            "/* Block comment */",
+        ],
+    );
     let zed_out: serde_json::Value =
-        serde_json::from_str(&fs::read_to_string(&zed_json).expect("read zed"))
+        serde_json::from_str(&strip_jsonc_comments_and_trailing_commas(&zed_raw).expect("strip"))
             .expect("valid json");
     assert_eq!(zed_out["vim_mode"], true);
     assert_eq!(zed_out["user_url"], "https://example.com//keep");
@@ -339,4 +347,181 @@ fn edge16_20_22_proc_euid_check_ini_inline_section_comments_and_unterminated_jso
     let err = strip_jsonc_comments_and_trailing_commas("{\n  /* unterminated\n  \"a\": 1\n}")
         .expect_err("unterminated block comment must error");
     assert!(matches!(err, ServiceError::Config(_)));
+}
+
+#[test]
+fn jsonc_merge_preserves_comments_indentation_key_order_and_trailing_commas() {
+    let original = "\
+{
+    // Header explanation for unrelated option
+    \"editor.tabSize\": 4,
+    /* Block comment explaining current theme */
+    \"workbench.colorTheme\": \"Old Theme\",
+    \"workbench.colorCustomizations\": {
+        // Keep this customization note
+        \"editor.lineHighlightBackground\": \"#112233\",
+    },
+    \"files.autoSave\": \"afterDelay\", // inline note
+}
+";
+    let patch: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_value(serde_json::json!({
+            "workbench.colorTheme": "Kylver Dark",
+            "workbench.colorCustomizations": {
+                "editor.background": "#101010"
+            },
+            "editor.fontSize": 13,
+            "absent.nested": {
+                "remove_only": null
+            }
+        }))
+        .expect("patch map");
+
+    let merged_once = apply_json_merge(Some(original), &patch).expect("merge jsonc");
+    assert_contains(
+        &merged_once,
+        &[
+            "// Header explanation for unrelated option",
+            "    \"editor.tabSize\": 4,",
+            "/* Block comment explaining current theme */",
+            "    \"workbench.colorTheme\": \"Kylver Dark\",",
+            "// Keep this customization note",
+            "        \"editor.lineHighlightBackground\": \"#112233\",",
+            "        \"editor.background\": \"#101010\",",
+            "    \"files.autoSave\": \"afterDelay\", // inline note",
+            "    \"editor.fontSize\": 13,",
+        ],
+    );
+    assert!(!merged_once.contains("absent.nested"));
+    assert!(!merged_once.contains("Old Theme"));
+
+    let tab_pos = merged_once.find("\"editor.tabSize\"").expect("tabSize");
+    let theme_pos = merged_once
+        .find("\"workbench.colorTheme\"")
+        .expect("colorTheme");
+    let autosave_pos = merged_once.find("\"files.autoSave\"").expect("autoSave");
+    let fontsize_pos = merged_once.find("\"editor.fontSize\"").expect("fontSize");
+    assert!(tab_pos < theme_pos && theme_pos < autosave_pos && autosave_pos < fontsize_pos);
+
+    let merged_twice = apply_json_merge(Some(&merged_once), &patch).expect("idempotent merge");
+    assert_eq!(merged_once, merged_twice);
+
+    let owned = collect_json_owned_keys(Some(original), &patch).expect("collect owned");
+    let KeyRevertOutcome::Patched(reverted) = revert_json_keys(&merged_once, &owned) else {
+        panic!("expected Patched revert outcome");
+    };
+    assert_contains(
+        &reverted,
+        &[
+            "// Header explanation for unrelated option",
+            "/* Block comment explaining current theme */",
+            "// Keep this customization note",
+            "// inline note",
+            "\"workbench.colorTheme\": \"Old Theme\"",
+            "\"editor.lineHighlightBackground\": \"#112233\"",
+        ],
+    );
+    assert!(!reverted.contains("\"editor.fontSize\""));
+    assert!(!reverted.contains("\"editor.background\""));
+}
+
+#[test]
+fn jsonc_merge_preserves_bom_and_handles_line_comment_before_append_and_null_removal() {
+    let original =
+        "\u{feff}{\n  \"keep\": true, // keep this\n  \"drop\": 1\n  // trailing note\n}\n";
+    let patch: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_value(serde_json::json!({
+            "drop": null,
+            "added": "value"
+        }))
+        .expect("patch map");
+
+    let merged = apply_json_merge(Some(original), &patch).expect("merge with bom");
+    assert!(merged.starts_with('\u{feff}'));
+    assert_contains(
+        &merged,
+        &[
+            "\"keep\": true, // keep this",
+            "// trailing note",
+            "\"added\": \"value\"",
+        ],
+    );
+    assert!(!merged.contains("\"drop\""));
+    let parsed: serde_json::Value = serde_json::from_str(
+        &strip_jsonc_comments_and_trailing_commas(&merged).expect("valid jsonc after merge"),
+    )
+    .expect("valid json");
+    assert_eq!(
+        parsed,
+        serde_json::json!({ "keep": true, "added": "value" })
+    );
+
+    let last_comment_input = "{\n  \"a\": 1 // last prop comment\n}\n";
+    let append_patch: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_value(serde_json::json!({ "b": 2 })).expect("patch");
+    let appended = apply_json_merge(Some(last_comment_input), &append_patch).expect("append");
+    assert_contains(&appended, &["// last prop comment", "\"b\": 2"]);
+    let appended_parsed: serde_json::Value = serde_json::from_str(
+        &strip_jsonc_comments_and_trailing_commas(&appended).expect("valid jsonc after append"),
+    )
+    .expect("valid json");
+    assert_eq!(appended_parsed, serde_json::json!({ "a": 1, "b": 2 }));
+}
+
+#[test]
+fn jsonc_merge_and_sync_fail_loudly_on_invalid_jsonc_without_modifying_file() {
+    let patch: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_value(serde_json::json!({ "workbench.colorTheme": "Kylver" }))
+            .expect("patch");
+    let invalid_cases = [
+        "{\n  /* unterminated block comment\n  \"a\": 1\n}\n",
+        "{\n  \"a\": 1\n  \"b\": 2\n}\n",
+        "{\n  'a': 1\n}\n",
+        "{\n  a: 1\n}\n",
+        "{\n  \"a\": 1\n",
+        "{\"a\": 1} trailing\n",
+        "[1, 2, 3]\n",
+        "// comment only\n",
+    ];
+    for case in invalid_cases {
+        let err = apply_json_merge(Some(case), &patch).expect_err("invalid jsonc must fail");
+        assert!(
+            matches!(err, ServiceError::Config(_)),
+            "expected Config error for {case:?}, got {err:?}"
+        );
+    }
+
+    let fx = TestFixture::new();
+    fx.write_plugin(&EDITORS);
+    let zed_json = fx.xdg.config_home().expect("cfg").join("zed/settings.json");
+    fs::create_dir_all(zed_json.parent().expect("parent")).expect("mkdir zed");
+    let broken = "{\n  // keep user file untouched\n  \"a\": 1\n  \"b\": 2\n}\n";
+    fs::write(&zed_json, broken).expect("write broken jsonc");
+
+    let reloader = Arc::new(MockReloadRunner::new());
+    let svc = fx.build_service(MockDetectEnv::default().with_binary("zed"), reloader);
+    let report = svc
+        .run(None, true, &SyncRuntimeInputs::default())
+        .expect("run");
+    assert_eq!(report.targets[0].status, SyncTargetState::Error);
+    assert_eq!(
+        fs::read_to_string(&zed_json).expect("read"),
+        broken,
+        "invalid JSONC file must remain untouched"
+    );
+}
+
+#[test]
+fn jsonc_revert_preserves_comments_when_all_properties_are_removed() {
+    let original = "{\n  // keep me\n}\n";
+    let patch: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_value(serde_json::json!({ "workbench.colorTheme": "Kylver" }))
+            .expect("patch");
+    let owned = collect_json_owned_keys(Some(original), &patch).expect("collect");
+    let merged = apply_json_merge(Some(original), &patch).expect("merge");
+    let KeyRevertOutcome::Patched(reverted) = revert_json_keys(&merged, &owned) else {
+        panic!("expected Patched outcome preserving comment");
+    };
+    assert!(reverted.contains("// keep me"));
+    assert!(!reverted.contains("workbench.colorTheme"));
 }
