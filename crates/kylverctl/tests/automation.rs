@@ -349,3 +349,87 @@ fn mismatched_reply_id_is_fatal() {
     );
     server.join().expect("server");
 }
+
+#[test]
+fn sandbox_launcher_mounts_only_the_reserved_endpoint() {
+    if !Path::new("/usr/bin/bwrap").exists() || !Path::new("/usr/bin/python3").exists() {
+        return;
+    }
+    let (dir, server) = broker(|owner| {
+        assert_eq!(line(owner), json!({"op":"sandbox.open","version":1,"id":1}));
+        let session = "agent01234567890123456789";
+        reply(
+            owner,
+            json!({"version":1,"ok":true,"id":1,"session":session}),
+        );
+        closed(owner);
+    });
+    let runtime = dir.path();
+    let endpoint = runtime.join("kylver-agent/agent01234567890123456789");
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&endpoint)
+        .expect("session directory");
+    let path = endpoint.join("broker.sock");
+    let session = UnixListener::bind(&path).expect("reserved endpoint");
+    set_permissions(&path, Permissions::from_mode(0o600)).expect("private socket");
+    std::fs::write(runtime.join("canary"), "private").expect("home canary");
+    let _wayland = UnixListener::bind(runtime.join("wayland")).expect("wayland");
+    let _bus = UnixListener::bind(runtime.join("bus")).expect("bus");
+    let _control = UnixListener::bind(runtime.join("control")).expect("control");
+
+    let script = r#"
+import os, socket, sys
+for key in ['HOME','KYLVER_SOCKET','WAYLAND_DISPLAY','DBUS_SESSION_BUS_ADDRESS','XDG_RUNTIME_DIR','DISPLAY']:
+    assert key not in os.environ, key
+for file in ['canary','wayland','bus','control','broker.sock']:
+    assert not os.path.exists(os.path.join(sys.argv[1],file)), file
+assert sys.argv[2] == '--socket'
+assert os.stat("/run/kylver").st_mode & 0o777 == 0o700
+client = socket.socket(socket.AF_UNIX)
+client.connect(os.environ['KYLVER_BROKER_SOCKET'])
+client.sendall(b'private channel')
+"#;
+    let result = command(&runtime.join("broker.sock"))
+        .env("HOME", runtime)
+        .env("XDG_RUNTIME_DIR", runtime)
+        .env("WAYLAND_DISPLAY", runtime.join("wayland"))
+        .env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            format!("unix:path={}/bus", runtime.display()),
+        )
+        .env("KYLVER_SOCKET", runtime.join("control"))
+        .env("DISPLAY", ":42")
+        .args(["drive", "--sandbox", "--", "/usr/bin/python3", "-c", script])
+        .arg(runtime)
+        .arg("--socket")
+        .output()
+        .expect("launch");
+    assert!(result.status.success(), "{result:?}");
+    server.join().expect("server");
+    session.set_nonblocking(true).expect("nonblocking");
+    let (mut peer, _) = session.accept().expect("client");
+    let mut bytes = String::new();
+    peer.read_to_string(&mut bytes).expect("message");
+    assert_eq!(bytes, "private channel");
+}
+
+#[test]
+fn sandbox_launcher_rejects_unsafe_session_identifiers() {
+    let (dir, server) = broker(|owner| {
+        assert_eq!(line(owner)["op"], "sandbox.open");
+        reply(
+            owner,
+            json!({"ok":true,"id":1,"version":1,"session":"../another"}),
+        );
+        closed(owner);
+    });
+    let result = command(&dir.path().join("broker.sock"))
+        .args(["drive", "--sandbox", "--", "/usr/bin/true"])
+        .output()
+        .expect("run");
+    assert!(!result.status.success());
+    server.join().expect("server");
+}

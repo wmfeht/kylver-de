@@ -254,3 +254,63 @@ fn journal_records_early_refusals_for_recognized_operations_only() {
     assert_eq!(entries[2]["op"], "hello");
     assert_eq!(entries[2]["reason"], "denied");
 }
+
+fn reserve(broker: &Broker) -> (Client, PathBuf, Value) {
+    let mut owner = broker.connect();
+    let reply = owner.request(json!({"id":1,"op":"sandbox.open","version":1}));
+    let id = reply["session"].as_str().expect("reserved session");
+    let path = broker.directory.path().join("kylver-agent").join(id);
+    for (file, mode) in [(&path, 0o700), (&path.join("broker.sock"), 0o600)] {
+        assert_eq!(
+            file.metadata().expect("private").permissions().mode() & 0o777,
+            mode
+        );
+    }
+    (owner, path, reply["session"].clone())
+}
+
+fn wait_for_removal(path: &std::path::Path) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while path.exists() {
+        assert!(Instant::now() < deadline, "leaked session");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn sandbox_owner_disconnect_retires_unused_endpoint() {
+    let broker = Broker::start();
+    let (owner, path, _) = reserve(&broker);
+    drop(owner);
+    wait_for_removal(&path);
+}
+
+#[test]
+fn sandbox_endpoint_is_single_use_and_bound_to_launcher() {
+    let broker = Broker::start();
+    let (owner, path, id) = reserve(&broker);
+    let socket = path.join("broker.sock");
+    let stream = UnixStream::connect(&socket).expect("session");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("timeout");
+    let mut child = Client(BufReader::new(stream));
+    let mint = json!({"id":1,"op":"sandbox.open","version":1});
+    assert_eq!(child.request(mint)["error"]["code"], "unsupported");
+    assert_eq!(
+        child.request(json!({"id":2,"op":"hello","version":1,"journal":true}))["error"]["code"],
+        "denied"
+    );
+    let hello = child.request(json!({"id":3,"op":"hello","version":1,"request":["inspect"]}));
+    assert_eq!(hello["session"], id);
+    assert_eq!(hello["granted"], json!([]));
+    assert_eq!(hello["isolation"], "local-unconfined");
+    assert_eq!(
+        child.request(json!({"id":4,"op":"ui.inspect"}))["error"]["code"],
+        "denied"
+    );
+    assert!(UnixStream::connect(socket).is_err());
+    assert!(!path.exists());
+    drop(owner);
+    child.closed();
+}
