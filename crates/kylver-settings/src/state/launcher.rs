@@ -28,18 +28,28 @@ impl SettingsState {
         if delta == 0 {
             return;
         }
-        self.record_host_result(self.host.move_pin(id, delta), None);
+        let prev_idx = self.pinned_items.iter().position(|item| item.id == id);
+        let result = self.host.move_pin(id, delta);
+        let ok = result.is_ok();
+        self.record_host_result(result, None);
         self.refresh_from_host();
-        self.announce_pinned_position(id);
+        if ok && self.pinned_items.iter().position(|item| item.id == id) != prev_idx {
+            self.announce_pinned_position(id);
+        }
         if let Some(tx) = tx {
             self.focus_moved_pin_control(id, delta, tx);
         }
     }
 
     pub fn reorder_pinned_item(&mut self, id: &str, target_id: &str, after: bool) {
-        self.record_host_result(self.host.reorder_pin(id, target_id, after), None);
+        let prev_idx = self.pinned_items.iter().position(|item| item.id == id);
+        let result = self.host.reorder_pin(id, target_id, after);
+        let ok = result.is_ok();
+        self.record_host_result(result, None);
         self.refresh_from_host();
-        self.announce_pinned_position(id);
+        if ok && self.pinned_items.iter().position(|item| item.id == id) != prev_idx {
+            self.announce_pinned_position(id);
+        }
     }
 
     fn announce_pinned_position(&mut self, id: &str) {
@@ -117,7 +127,7 @@ impl SettingsState {
             .resolve_drop_target(&active, &self.pinned_items, pointer_window[1])
             .or(active.drop_target);
         if let Some(target) = target
-            && target.target_id != active.item_id
+            && target.effective
         {
             self.reorder_pinned_item(&active.item_id, &target.target_id, target.after);
         }
@@ -131,7 +141,8 @@ impl SettingsState {
     pub fn record_pinned_item_row_rect(&mut self, id: &str, rect: [f32; 4]) -> bool {
         let changed = self.pinned_item_drag.record_row_rect(id, rect);
         if changed {
-            return self.refresh_active_pin_drag_target() || true;
+            let _ = self.refresh_active_pin_drag_target();
+            return true;
         }
         false
     }
@@ -163,4 +174,69 @@ fn drag_activated(active: &ActivePinnedItemDrag, pointer_window: [f32; 2]) -> bo
 
 fn ghost_moved(prev: [f32; 2], next: [f32; 2]) -> bool {
     (prev[0] - next[0]).abs() > 0.5 || (prev[1] - next[1]).abs() > 0.5
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use crate::host::{InMemorySettingsHost, KylverSettingsHost, PinnedItemSummary};
+    use crate::state::{SettingsPage, SettingsState};
+
+    fn pin(id: &str, label: &str, folder: Option<&str>) -> PinnedItemSummary {
+        PinnedItemSummary {
+            id: id.to_owned(),
+            label: label.to_owned(),
+            folder_id: folder.map(str::to_owned),
+            folder_name: folder.map(str::to_owned),
+        }
+    }
+
+    fn setup_state() -> (Arc<InMemorySettingsHost>, SettingsState) {
+        let host = Arc::new(InMemorySettingsHost::new());
+        host.set_pinned_items(vec![
+            pin("apps.a", "Alpha", None),
+            pin("apps.f1", "Folder One", Some("work")),
+            pin("apps.f2", "Folder Two", Some("work")),
+            pin("apps.b", "Beta", None),
+        ]);
+        let state = SettingsState::new(
+            Arc::clone(&host) as Arc<dyn KylverSettingsHost>,
+            SettingsPage::Launcher,
+        );
+        (host, state)
+    }
+
+    #[test]
+    fn failed_move_and_reorder_set_save_error_without_moved_banner() {
+        let (host, mut state) = setup_state();
+        host.set_pin_write_error(Some("disk full".to_owned()));
+
+        state.move_pinned_item("apps.a", 1, None);
+        assert_eq!(state.save_error.as_deref(), Some("disk full"));
+        assert_eq!(state.status_banner, None);
+        assert_eq!(state.pinned_items[0].id, "apps.a");
+
+        state.reorder_pinned_item("apps.a", "apps.b", true);
+        assert_eq!(state.save_error.as_deref(), Some("disk full"));
+        assert_eq!(state.status_banner, None);
+        assert_eq!(state.pinned_items[0].id, "apps.a");
+    }
+
+    #[test]
+    fn noop_move_and_reorder_do_not_announce_moved_banner() {
+        let (_host, mut state) = setup_state();
+
+        state.move_pinned_item("apps.a", -1, None);
+        assert_eq!(state.save_error, None);
+        assert_eq!(state.status_banner, None);
+
+        state.reorder_pinned_item("apps.a", "apps.f1", false);
+        assert_eq!(state.save_error, None);
+        assert_eq!(state.status_banner, None);
+
+        state.move_pinned_item("apps.b", 1, None);
+        assert_eq!(state.save_error, None);
+        assert_eq!(state.status_banner, None);
+    }
 }

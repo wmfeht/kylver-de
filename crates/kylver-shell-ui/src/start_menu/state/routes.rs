@@ -130,7 +130,7 @@ impl StartMenuState {
                 self.enter_browse_route(route.as_str(), vec!["root".to_owned()]);
             }
             BuiltInMenuRoute::Themes => {
-                // Handled via redirect_to_modal in apply_resolved_route.
+                // Handled via emit_modal_redirect in apply_resolved_route.
                 self.select_root();
             }
             BuiltInMenuRoute::Power => {

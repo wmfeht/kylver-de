@@ -56,7 +56,11 @@ fn mutate_pins(
     host: &InMemorySettingsHost,
     mutate: impl FnOnce(&mut Vec<PinnedItemSummary>),
 ) -> HostResult {
-    mutate(&mut host.lock().pinned_items);
+    let mut g = host.lock();
+    if let Some(err) = g.fail_pin_write.clone() {
+        return Err(err);
+    }
+    mutate(&mut g.pinned_items);
     Ok(())
 }
 
