@@ -53,10 +53,9 @@ impl<R: CommandRunner> NestedActivationEnv<R> {
         );
         if snapshot.has_updates() {
             self.snapshot = Some(snapshot);
-            true
-        } else {
-            false
         }
+        // Only allow later XWayland/cursor systemd hooks when startup set-environment succeeded.
+        report.systemd_updated
     }
 
     pub(crate) fn restore_on_exit(&mut self) -> bool {

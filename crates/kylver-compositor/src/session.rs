@@ -1577,7 +1577,7 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_and_restore_preserves_prior_host_env_and_handles_failures() {
+    fn parse_show_environment_handles_quotes_empty_and_invalid_lines() {
         let parsed = parse_show_environment(
             "WAYLAND_DISPLAY=wayland-0\nEMPTY=\nTHEME=\"Bibata Modern\"\nQ='a\"b'\nBAD\n",
         );
@@ -1593,7 +1593,10 @@ mod tests {
             ),
             (Some(""), Some("a\"b"), false)
         );
+    }
 
+    #[test]
+    fn snapshot_and_restore_preserves_prior_host_env_and_handles_failures() {
         let prior = "WAYLAND_DISPLAY=wayland-0\nDISPLAY=:0\nXDG_CURRENT_DESKTOP=Hyprland\nXDG_SESSION_TYPE=wayland\nXCURSOR_THEME=Bibata\nXCURSOR_SIZE=24\n";
         let sync = SessionEnvSync::with_runner(MockRunner::with_responses([ok_out(prior)]));
         let env = SessionEnv::for_compositor(
@@ -1617,6 +1620,20 @@ mod tests {
         let calls = sync.runner().calls();
         assert_eq!(calls.len(), 6);
         assert_eq!(calls[0].args, vec!["--user", "show-environment"]);
+        assert_eq!(calls[3].program, "systemctl");
+        assert_eq!(
+            calls[3].args,
+            vec![
+                "--user",
+                "set-environment",
+                "DISPLAY=:0",
+                "WAYLAND_DISPLAY=wayland-0",
+                "XCURSOR_SIZE=24",
+                "XCURSOR_THEME=Bibata",
+                "XDG_CURRENT_DESKTOP=Hyprland",
+                "XDG_SESSION_TYPE=wayland",
+            ]
+        );
         assert_eq!(
             calls[4].args,
             vec![
@@ -1747,5 +1764,22 @@ mod tests {
             run_case(true, MockRunner::with_responses([fail_out(1, "no bus")])),
             (false, false, false, false, 1)
         );
+
+        let dbus_only = MockRunner::with_responses([
+            ok_out("WAYLAND_DISPLAY=wayland-0\nDISPLAY=:0\n"),
+            fail_out(1, "denied"),
+        ]);
+        let mut activation = NestedActivationEnv::new(SessionEnvSync::with_runner(dbus_only));
+        let active = activation.sync_startup(&env, !state.headless_mode);
+        state.suppress_activation_env = !active;
+        assert!(!active);
+        assert!(state.suppress_activation_env);
+        assert!(!state.should_publish_activation_env());
+        assert!(activation.restore_on_exit());
+        assert!(!activation.restore_on_exit());
+        let calls = activation.runner().calls();
+        assert_eq!(calls.len(), 4);
+        assert_eq!(calls[3].program, "dbus-update-activation-environment");
+        assert!(!calls[3].args.contains(&"--systemd".to_owned()));
     }
 }
