@@ -67,7 +67,13 @@ For a short offline sequence, request `audio.inspect` and `audio.set_muted`, the
 
 For annotated images, request `capture` and `inspect`. Add `"annotate":{"mode":"interactive","strategy":"deterministic"}` to a screenshot request. Use `image.read` with a handle and byte offset until `next_offset` is null. Read file exports before disconnecting. Use `ui.zoom` with the current capture and a native pixel region for more detail. Marks expire on replacement or a change to the source frame. Delivering a mark action also requires the corresponding action grant.
 
-For the private compositor, use `--isolated --stdio` and request `inspect`, `window_manage` and `desktop_manage`. Read `desktop.snapshot` for the session's window and output references. Pass a window explicitly to focus, close, toggle floating, stash or unstash it. Select an output explicitly when setting a layout or switching workspaces.
+For the private compositor, use `--isolated --stdio` and request `inspect`, `window_manage` and `desktop_manage`. Read `desktop.snapshot` for the session's window and output references. Pass a window explicitly to focus, close, toggle floating, stash or unstash it. Select an output explicitly when setting a layout or switching workspaces. After a change, wait for a stable snapshot.
+
+```jsonl
+{"id":5,"op":"ui.wait","until":{"settled":true},"timeout_ms":3000}
+```
+
+Inspect `structural_revision`, `keyboard_owner`, `pointer_target` and `blocking_modal` separately. Compare each window’s `desired_bounds_logical` and `visual_bounds_logical` once the scene has settled.
 
 ## Replay an inline scenario
 
@@ -89,5 +95,9 @@ With the broker running and Bubblewrap installed, `kylverctl drive --sandbox -- 
 The broker cannot independently verify that a client connecting to a reserved endpoint runs inside the launcher’s namespaces. It therefore reports `local-unconfined` and makes no additional grants.
 
 ## Live release boundary
+
+The broker checks compositor readiness over a separate Unix socket beside the control socket with the suffix `.broker`. Both peers verify the UID, executable path and file identity. The compositor only sends a fixed readiness marker when it has a compatible trusted shell and capture is unblocked. The doctor field `compositor_ready` records this check. It carries no grant or scene data.
+
+The shell exports `org.kylver.Shell.AgentConsent` at `/org/kylver/Shell/AgentConsent`. Its `RequestAudioInspection(h) → b` method verifies the calling broker and identifies the client from an accepted Unix socket. The native protected dialog offers a one-time decision about reading mute and volume. It expires after 15 seconds. Enter and Escape deny the request. Approval requires a matching button press and release. The broker does not invoke the prompt or turn a response into a live grant. Before connecting these components, the broker must authenticate the shell before transferring a descriptor, enforce revocation and meet the visibility requirements.
 
 The [plan](../plans/computer-use-automation.md) tracks the implementation against the [proposal](../proposals/computer-use-and-desktop-automation.md). Protected panel handling and successful fixture runs alone cannot authorize live access. Live inspection requires trusted consent, a verified broker channel, a visible grant indicator and immediate revocation. Live foreground input also requires physical interruption and release tests on nested and DRM backends, confinement evidence and verified application binding.
