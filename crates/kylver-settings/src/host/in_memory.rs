@@ -18,7 +18,8 @@ use std::sync::Mutex;
 use crate::host::{
     ConfigFileKind, ConfigFileStatus, ConfigHealth, DecorationPackSummary, DisplaysSnapshot,
     ExtensionSettingsDescriptor, HdrSettingsSnapshot, InputConfigSnapshot, NetworkSettingsSnapshot,
-    NotificationsRuntimeStatus, PinnedItemSummary, PowerLockSnapshot, ThemeCatalogEntry,
+    NotificationsRuntimeStatus, PinnedItemSummary, PowerLockSnapshot, ReloadAllReport,
+    ResetSelection, ThemeCatalogEntry,
 };
 
 pub(super) mod audio;
@@ -73,13 +74,18 @@ struct InMemoryInner {
     workflow_reloads: u32,
     decoration_reloads: u32,
     reload_all_calls: u32,
+    reload_all_report_override: Option<ReloadAllReport>,
     network_scans: u32,
+    network_connect_calls: Vec<(String, Option<String>, bool)>,
+    network_forget_calls: Vec<String>,
+    fail_wifi_connect_for: BTreeMap<String, String>,
     audio_test_sounds: u32,
     command_history_clears: u32,
     sync_reload_calls: u32,
     hdr_reload_calls: u32,
     extension_reloads: Vec<String>,
     reset_defaults_calls: Vec<Option<String>>,
+    reset_selected_calls: Vec<ResetSelection>,
     editor_opens: Vec<EditorTarget>,
     sync_run_calls: Vec<(Option<String>, bool)>,
     sync_revert_calls: Vec<String>,
@@ -94,6 +100,7 @@ struct InMemoryInner {
     fail_ddc_set: Option<String>,
     async_brightness_errors: Vec<(Option<String>, String)>,
     held_brightness_targets: BTreeSet<Option<String>>,
+    bluetooth_cancel_pairing_calls: Vec<String>,
     config_health: ConfigHealth,
     backup_reset_calls: Vec<ConfigFileKind>,
 }
@@ -162,10 +169,37 @@ impl InMemorySettingsHost {
         self.lock().reload_all_calls
     }
 
+    pub fn set_reload_all_report(&self, report: Option<ReloadAllReport>) {
+        self.lock().reload_all_report_override = report;
+    }
+
     /// Returns how many times `network_scan` was called in tests.
     #[must_use]
     pub fn network_scans(&self) -> u32 {
         self.lock().network_scans
+    }
+
+    #[must_use]
+    pub fn recorded_network_connects(&self) -> Vec<(String, Option<String>, bool)> {
+        self.lock().network_connect_calls.clone()
+    }
+
+    #[must_use]
+    pub fn recorded_network_forgets(&self) -> Vec<String> {
+        self.lock().network_forget_calls.clone()
+    }
+
+    pub fn set_saved_network_profiles(&self, profiles: Vec<super::SavedNetworkProfile>) {
+        self.lock().network.saved_profiles = profiles;
+    }
+
+    pub fn set_wifi_connect_error(&self, uuid: &str, message: Option<String>) {
+        let mut g = self.lock();
+        if let Some(msg) = message {
+            g.fail_wifi_connect_for.insert(uuid.to_owned(), msg);
+        } else {
+            g.fail_wifi_connect_for.remove(uuid);
+        }
     }
 
     /// Returns how many times `audio_test_sound` was called in tests.
@@ -190,6 +224,11 @@ impl InMemorySettingsHost {
     #[must_use]
     pub fn reset_defaults_calls(&self) -> Vec<Option<String>> {
         self.lock().reset_defaults_calls.clone()
+    }
+
+    #[must_use]
+    pub fn reset_selected_calls(&self) -> Vec<ResetSelection> {
+        self.lock().reset_selected_calls.clone()
     }
 
     /// Returns recorded [`EditorTarget`]s opened via `open_in_editor`.
@@ -339,6 +378,11 @@ impl InMemorySettingsHost {
     #[must_use]
     pub fn backup_reset_calls(&self) -> Vec<ConfigFileKind> {
         self.lock().backup_reset_calls.clone()
+    }
+
+    #[must_use]
+    pub fn bluetooth_cancel_pairing_calls(&self) -> Vec<String> {
+        self.lock().bluetooth_cancel_pairing_calls.clone()
     }
 }
 

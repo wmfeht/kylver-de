@@ -281,4 +281,32 @@ fn check_fallback(state: &mut KylverState) {
         )],
         "Terminal=true disconnected fallback must wrap exec_argv with configured terminal `-e`"
     );
+
+    state.terminal_cmd = "foot".to_owned();
+    state.spawned_commands.clear();
+    state.dispatch(Action::OpenOverview);
+    state.dispatch(Action::OverviewSetFilter("htop".to_owned()));
+    state.dispatch(Action::CloseOverview {
+        mode: CloseOverviewMode::Confirm,
+    });
+    assert_eq!(
+        state.spawned_commands,
+        vec![(
+            "foot".to_owned(),
+            vec!["/bin/true".to_owned(), "--htop".to_owned()]
+        )],
+        "Terminal=true fallback must use per-terminal exec flags (foot takes none)"
+    );
+
+    state.terminal_cmd.clear();
+    state.spawned_commands.clear();
+    state.dispatch(Action::OpenOverview);
+    state.dispatch(Action::OverviewSetFilter("htop".to_owned()));
+    state.dispatch(Action::CloseOverview {
+        mode: CloseOverviewMode::Confirm,
+    });
+    assert!(
+        state.spawned_commands.is_empty(),
+        "Terminal=true fallback must not spawn anything when no terminal is available"
+    );
 }

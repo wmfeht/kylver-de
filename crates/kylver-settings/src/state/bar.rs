@@ -30,6 +30,22 @@ impl SettingsState {
         self.update_shell_config(|cfg| cfg.bar.background = bg);
     }
 
+    pub fn arm_reset_bar(&mut self) {
+        self.confirm_reset_bar = true;
+    }
+
+    pub fn cancel_reset_bar(&mut self) {
+        self.confirm_reset_bar = false;
+    }
+
+    pub fn confirm_reset_bar_defaults(&mut self) {
+        if !self.confirm_reset_bar {
+            return;
+        }
+        self.confirm_reset_bar = false;
+        self.reset_defaults(Some("bar"));
+    }
+
     /// Updates top-level `workspace_count` (`1..=10`) in `shell.toml` and clears any legacy
     /// extension-local `kylver.workspaces.min_slots` override so the unified workspace count
     /// applies live across the compositor, overview, built-in status bar, and `kylver.workspaces`.

@@ -442,14 +442,52 @@ fn is_wifi_profile_kind(kind: &str) -> bool {
     )
 }
 
-pub(super) fn is_saved_ssid(saved_profiles: &[SavedNetworkProfile], ssid: &str) -> bool {
+pub(super) fn saved_wifi_uuid<'a>(
+    saved_profiles: &'a [SavedNetworkProfile],
+    ssid: &str,
+) -> Option<&'a str> {
     let target = ssid.trim();
     if target.is_empty() {
-        return false;
+        return None;
     }
     saved_profiles
         .iter()
-        .any(|p| p.name.trim() == target && is_wifi_profile_kind(&p.kind))
+        .find(|p| p.name.trim() == target && is_wifi_profile_kind(&p.kind))
+        .map(|p| p.uuid.trim())
+        .filter(|uuid| !uuid.is_empty())
+}
+
+pub(super) fn is_saved_ssid(saved_profiles: &[SavedNetworkProfile], ssid: &str) -> bool {
+    saved_wifi_uuid(saved_profiles, ssid).is_some()
+}
+
+pub(super) fn is_wifi_credentials_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    [
+        "no-secrets",
+        "no secrets",
+        "secrets were required",
+        "secrets required",
+        "secrets-required",
+        "missing secret",
+        "wrong password",
+        "wrong-password",
+        "bad password",
+        "bad-password",
+        "incorrect password",
+        "invalid password",
+        "invalid passphrase",
+        "bad psk",
+        "invalid psk",
+        "4-way handshake",
+        "4way-handshake",
+        "supplicant-disconnect",
+        "authentication failed",
+        "auth failed",
+        "credentials failed",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
 }
 
 fn wifi_device_iface(snap: &NetworkSnapshot) -> Option<String> {
@@ -481,11 +519,28 @@ pub(super) fn submit_wifi_passphrase(state: &mut SettingsState, ssid: &str) {
         ));
         return;
     }
-    state.network_connect(ssid, Some(&secret));
+    let uuid = saved_wifi_uuid(&state.network.saved_profiles, ssid).map(str::to_owned);
+    if let Some(uuid) = uuid {
+        state.network_connect_profile(ssid, &uuid, Some(&secret));
+    } else {
+        state.network_connect(ssid, Some(&secret));
+    }
+}
+
+fn connect_saved_wifi(state: &mut SettingsState, ssid: &str, uuid: &str, secured: bool) {
+    state.network_connect_profile(ssid, uuid, None);
+    let prompt_needed = secured
+        && state
+            .save_error
+            .as_deref()
+            .is_some_and(is_wifi_credentials_error);
+    if prompt_needed {
+        state.open_wifi_passphrase(ssid);
+    }
 }
 
 pub(super) fn connect_wifi_network(state: &mut SettingsState, ssid: &str) {
-    let saved = is_saved_ssid(&state.network.saved_profiles, ssid);
+    let saved_uuid = saved_wifi_uuid(&state.network.saved_profiles, ssid).map(str::to_owned);
     let secured = state
         .network
         .snapshot
@@ -493,12 +548,12 @@ pub(super) fn connect_wifi_network(state: &mut SettingsState, ssid: &str) {
         .iter()
         .filter(|ap| ap.ssid.trim() == ssid)
         .any(|ap| ap.secured);
-    if secured && !saved {
-        if state.wifi_passphrase_target_ssid.as_deref() != Some(ssid) {
-            state.open_wifi_passphrase(ssid);
-        }
-    } else {
+    if let Some(uuid) = saved_uuid {
+        connect_saved_wifi(state, ssid, &uuid, secured);
+    } else if !secured {
         state.network_connect(ssid, None);
+    } else if state.wifi_passphrase_target_ssid.as_deref() != Some(ssid) {
+        state.open_wifi_passphrase(ssid);
     }
 }
 

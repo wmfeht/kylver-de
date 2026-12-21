@@ -2,7 +2,7 @@
 
 //! Settings page snapshots and catalog entries.
 
-use kylver_luau::KeybindCategory;
+use kylver_luau::{KeybindCategory, validate_chord};
 use kylver_protocol::ipc::{InputDeviceSummary, NightLightSnapshot, OutputSummary, WindowSummary};
 use kylver_services::{
     AppInhibitor, BacklightStatus, BarLayoutConfig, DEFAULT_CHARGE_LIMIT_PERCENT, EditorTarget,
@@ -127,12 +127,50 @@ pub struct KeybindEntry {
     pub description: String,
     /// Default chord from `workflows/keybinds/keybinds.luau`.
     pub default_chord: String,
+    /// Default alias chords from `workflows/keybinds/keybinds.luau`.
+    pub default_aliases: Vec<String>,
     /// Currently active chord (override if present, else default).
     pub current_chord: String,
-    /// `true` when overridden from `default_chord` in `keybinds.toml`.
+    /// Currently active alias chords (empty when an explicit override replaces built-in chords).
+    pub active_aliases: Vec<String>,
+    /// `true` when an explicit override changes the effective chord set from defaults.
     pub overridden: bool,
-    /// Other action IDs sharing the exact same active chord.
+    /// Other action IDs sharing any active chord (primary or alias).
     pub conflict_with: Vec<String>,
+}
+
+fn chords_match(left: &str, right: &str) -> bool {
+    match (validate_chord(left), validate_chord(right)) {
+        (Ok(left_chord), Ok(right_chord)) => left_chord == right_chord,
+        _ => left.trim().eq_ignore_ascii_case(right.trim()),
+    }
+}
+
+impl KeybindEntry {
+    fn replaces_default_aliases(&self) -> bool {
+        self.overridden && self.active_aliases.is_empty()
+    }
+
+    #[must_use]
+    pub fn disabled_aliases(&self) -> Vec<&str> {
+        if !self.replaces_default_aliases() {
+            return Vec::new();
+        }
+        self.default_aliases
+            .iter()
+            .map(String::as_str)
+            .filter(|alias| !chords_match(alias, &self.current_chord))
+            .collect()
+    }
+
+    #[must_use]
+    pub fn disabled_default_chord(&self) -> Option<&str> {
+        if !self.replaces_default_aliases() || self.default_aliases.is_empty() {
+            return None;
+        }
+        (!chords_match(&self.default_chord, &self.current_chord))
+            .then_some(self.default_chord.as_str())
+    }
 }
 
 /// Programmatic `.luau` configuration artifact exposed for 1-click editor handoff.
@@ -203,6 +241,134 @@ pub struct SettingsDiagnostics {
     pub sync_dir: PathBuf,
     /// Path to `hdr.toml`.
     pub hdr_config_path: PathBuf,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ResetGroup {
+    ThemeOverrides,
+    Shell,
+    Keybinds,
+    Layouts,
+}
+
+impl ResetGroup {
+    pub const ALL: [Self; 4] = [
+        Self::ThemeOverrides,
+        Self::Shell,
+        Self::Keybinds,
+        Self::Layouts,
+    ];
+
+    #[must_use]
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::ThemeOverrides => "theme",
+            Self::Shell => "shell",
+            Self::Keybinds => "keybinds",
+            Self::Layouts => "layouts",
+        }
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ThemeOverrides => "Theme overrides",
+            Self::Shell => "Shell & Bar (shell.toml)",
+            Self::Keybinds => "Keybinds (keybinds.toml)",
+            Self::Layouts => "Layouts (layouts.toml)",
+        }
+    }
+
+    #[must_use]
+    pub const fn summary_label(self) -> &'static str {
+        match self {
+            Self::ThemeOverrides => "theme overrides",
+            Self::Shell => "shell.toml",
+            Self::Keybinds => "keybinds.toml",
+            Self::Layouts => "layouts.toml",
+        }
+    }
+
+    #[must_use]
+    pub const fn file_name(self) -> &'static str {
+        match self {
+            Self::ThemeOverrides => "theme.toml",
+            Self::Shell => "shell.toml",
+            Self::Keybinds => "keybinds.toml",
+            Self::Layouts => "layouts.toml",
+        }
+    }
+
+    #[must_use]
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::ThemeOverrides => {
+                "Clear sparse visual overrides in theme.toml while keeping the active preset."
+            }
+            Self::Shell => "Restore bar, launcher, notifications, idle, lock, and editor defaults.",
+            Self::Keybinds => "Restore default keybind chords, resize step, and lockscreen policy.",
+            Self::Layouts => "Clear saved per-workspace and per-output layout assignments.",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResetSelection {
+    pub theme_overrides: bool,
+    pub shell: bool,
+    pub keybinds: bool,
+    pub layouts: bool,
+}
+
+impl Default for ResetSelection {
+    fn default() -> Self {
+        Self {
+            theme_overrides: true,
+            shell: true,
+            keybinds: true,
+            layouts: false,
+        }
+    }
+}
+
+impl ResetSelection {
+    #[must_use]
+    pub const fn is_selected(self, group: ResetGroup) -> bool {
+        match group {
+            ResetGroup::ThemeOverrides => self.theme_overrides,
+            ResetGroup::Shell => self.shell,
+            ResetGroup::Keybinds => self.keybinds,
+            ResetGroup::Layouts => self.layouts,
+        }
+    }
+
+    pub fn set(&mut self, group: ResetGroup, selected: bool) {
+        match group {
+            ResetGroup::ThemeOverrides => self.theme_overrides = selected,
+            ResetGroup::Shell => self.shell = selected,
+            ResetGroup::Keybinds => self.keybinds = selected,
+            ResetGroup::Layouts => self.layouts = selected,
+        }
+    }
+
+    pub fn toggle(&mut self, group: ResetGroup) {
+        let next = !self.is_selected(group);
+        self.set(group, next);
+    }
+
+    #[must_use]
+    pub const fn any_selected(self) -> bool {
+        self.theme_overrides || self.shell || self.keybinds || self.layouts
+    }
+
+    #[must_use]
+    pub fn summary_labels(self) -> Vec<&'static str> {
+        ResetGroup::ALL
+            .into_iter()
+            .filter(|&group| self.is_selected(group))
+            .map(ResetGroup::summary_label)
+            .collect()
+    }
 }
 
 const fn default_night_light_day_k() -> u32 {

@@ -732,11 +732,13 @@ fn check_circuit_breaker(control_sock: &Path, spawns_log: &Path, notify: &mut Mo
 fn recover_shell(control_sock: &Path, spawns_log: &Path, stay_alive_flag: &Path) {
     // Enable healthy stay-alive mode and trigger recovery via `ControlRequest::ShellRestart`.
     fs::write(stay_alive_flag, b"ok\n").expect("create stay_alive marker");
-    let (restart_msg, _) = ipc_ok(control_sock, &ControlRequest::ShellRestart);
+    let (restart_msg, restart_data) =
+        ipc_ok(control_sock, &ControlRequest::ShellRestart { wait: true });
     assert!(
         restart_msg.contains("restarted"),
         "expected restart confirmation message, got `{restart_msg}`"
     );
+    assert_eq!(restart_data, Some(serde_json::json!({ "status": "ready" })));
 
     let recovered = poll_until(
         "shell supervisor resets circuit breaker, enters running state, and shell binds protocol",
@@ -819,6 +821,93 @@ fn shell_crash_loop_supervision_opens_circuit_breaker_and_recovers_on_shell_rest
     assert!(!wayland_sock.exists());
 }
 
+#[test]
+fn shell_restart_reports_queued_and_failed_replacement_spawn() {
+    let env = IsolatedEnv::new();
+    let mut notify = MockNotifySocket::bind(env.path().join("notify.sock"));
+    let wayland_name = "kylver-restart-fail-wl";
+    let control_sock = env.runtime_dir.join("kylver-restart-fail-control.sock");
+    let missing_bin = env.path().join("missing-kylver-shell");
+    let missing_bin_str = missing_bin.to_string_lossy().into_owned();
+
+    let mut compositor = spawn_kylver_headless(
+        &env,
+        SessionSockets {
+            notify: notify.path(),
+            wayland: wayland_name,
+            control: &control_sock,
+        },
+        &["--shell-bin", &missing_bin_str],
+    );
+
+    notify.wait_for_containing("READY=1", POLL_TIMEOUT);
+
+    let (queued_msg, queued_data) =
+        ipc_ok(&control_sock, &ControlRequest::ShellRestart { wait: false });
+    assert_eq!(queued_msg, "kylver-shell restart requested");
+    assert_eq!(queued_data, Some(serde_json::json!({ "status": "queued" })));
+
+    let restart_resp = send_request(&control_sock, &ControlRequest::ShellRestart { wait: true })
+        .expect("send waiting ShellRestart with missing shell binary");
+    match restart_resp {
+        ControlResponse::Err { message } => {
+            assert!(
+                message.contains("failed to restart kylver-shell"),
+                "expected spawn failure message, got `{message}`"
+            );
+        }
+        ControlResponse::Ok { message, .. } => {
+            panic!("missing replacement binary must fail ShellRestart, got Ok({message:?})");
+        }
+    }
+
+    let _ = ipc_ok(&control_sock, &ControlRequest::Quit);
+    let exit_status = compositor.wait_for_exit(POLL_TIMEOUT);
+    assert_eq!(exit_status.code(), Some(0));
+}
+
+#[test]
+fn shell_restart_reports_replacement_exit_before_connect() {
+    let env = IsolatedEnv::new();
+    let mut notify = MockNotifySocket::bind(env.path().join("notify.sock"));
+    let wayland_name = "kylver-restart-exit-wl";
+    let control_sock = env.runtime_dir.join("kylver-restart-exit-control.sock");
+    let stub_bin = env.path().join("exit-shell.sh");
+    fs::write(&stub_bin, "#!/bin/sh\nexit 1\n").expect("write exit stub");
+    fs::set_permissions(&stub_bin, fs::Permissions::from_mode(0o755)).expect("chmod exit stub");
+    let stub_bin_str = stub_bin.to_string_lossy().into_owned();
+
+    let mut compositor = spawn_kylver_headless(
+        &env,
+        SessionSockets {
+            notify: notify.path(),
+            wayland: wayland_name,
+            control: &control_sock,
+        },
+        &["--shell-bin", &stub_bin_str],
+    );
+
+    notify.wait_for_containing("READY=1", POLL_TIMEOUT);
+
+    let restart_resp = send_request(&control_sock, &ControlRequest::ShellRestart { wait: true })
+        .expect("send waiting ShellRestart with exiting shell stub");
+    match restart_resp {
+        ControlResponse::Err { message } => {
+            assert!(
+                message.contains("replacement kylver-shell exited before connecting"),
+                "expected early-exit failure message, got `{message}`"
+            );
+        }
+        ControlResponse::Ok { message, .. } => {
+            panic!("exiting replacement stub must fail ShellRestart, got Ok({message:?})");
+        }
+    }
+
+    let _ = ipc_ok(&control_sock, &ControlRequest::Quit);
+    let exit_status = compositor.wait_for_exit(POLL_TIMEOUT);
+    assert_eq!(exit_status.code(), Some(0));
+}
+
 fn check_external_supervision(control_sock: &Path) {
     let initial_snap = fetch_status(control_sock);
     assert_eq!(
@@ -832,7 +921,7 @@ fn check_external_supervision(control_sock: &Path) {
     assert!(!initial_snap.shell_connected);
 
     // `ShellRestart` must direct the user to systemd in ExternalSystemd mode.
-    let restart_resp = send_request(control_sock, &ControlRequest::ShellRestart)
+    let restart_resp = send_request(control_sock, &ControlRequest::ShellRestart { wait: true })
         .expect("send ShellRestart in ExternalSystemd mode");
     match restart_resp {
         ControlResponse::Err { message } => {

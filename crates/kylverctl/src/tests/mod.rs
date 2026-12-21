@@ -483,41 +483,84 @@ fn mock_socket_settings_and_workflow_reload_round_trip() {
     server.join().expect("server thread finished");
 }
 
-#[test]
-fn mock_socket_shell_restart_round_trip() {
+fn shell_restart_mock_exchanges() -> (
+    Vec<(ControlRequest, ControlResponse)>,
+    ControlResponse,
+    ControlResponse,
+) {
     let external_err = ControlResponse::err(
         "shell is managed externally by systemd; run `systemctl --user restart kylver-shell.service`",
     );
-    let (_dir, sock_path, server) = spawn_mock_server(vec![
+    let ready_ok = ControlResponse::ok_data(
+        "kylver-shell restarted",
+        serde_json::json!({ "status": "ready" }),
+    );
+    let queued_ok = ControlResponse::ok_data(
+        "kylver-shell restart requested",
+        serde_json::json!({ "status": "queued" }),
+    );
+    let spawn_err = ControlResponse::err("failed to restart kylver-shell: No such file");
+    let timeout_err = ControlResponse::err(
+        "kylver-shell restart requested, but timed out waiting for replacement to connect",
+    );
+    let wait_req = ControlRequest::ShellRestart { wait: true };
+    let no_wait_req = ControlRequest::ShellRestart { wait: false };
+    let exchanges = vec![
+        (wait_req.clone(), ready_ok.clone()),
+        (no_wait_req.clone(), queued_ok.clone()),
         (
-            ControlRequest::ShellRestart,
-            ControlResponse::ok("kylver-shell restarted"),
-        ),
-        (
-            ControlRequest::ShellRestart,
+            wait_req.clone(),
             ControlResponse::Ok {
                 message: None,
                 data: None,
             },
         ),
-        (
-            ControlRequest::ShellRestart,
-            ControlResponse::ok("kylver-shell restarted"),
-        ),
-        (ControlRequest::ShellRestart, external_err.clone()),
-    ]);
+        (wait_req.clone(), ready_ok.clone()),
+        (no_wait_req, queued_ok.clone()),
+        (wait_req.clone(), spawn_err),
+        (wait_req.clone(), timeout_err),
+        (wait_req, external_err),
+    ];
+    (exchanges, ready_ok, queued_ok)
+}
+
+#[test]
+fn mock_socket_shell_restart_round_trip() {
+    let (exchanges, ready_ok, queued_ok) = shell_restart_mock_exchanges();
+    let (_dir, sock_path, server) = spawn_mock_server(exchanges);
 
     assert_message(&sock_path, &["shell", "restart"], "kylver-shell restarted");
+    assert_message(
+        &sock_path,
+        &["shell", "restart", "--no-wait"],
+        "kylver-shell restart requested",
+    );
     assert_message(&sock_path, &["shell", "restart"], "Shell restarted");
     let parsed = json_response(
         &sock_path,
         &["shell", "restart", "--json"],
         "valid shell restart JSON",
     );
-    assert_eq!(parsed, ControlResponse::ok("kylver-shell restarted"));
+    assert_eq!(parsed, ready_ok);
+    let parsed_queued = json_response(
+        &sock_path,
+        &["shell", "restart", "--no-wait", "--json"],
+        "valid shell restart queued JSON",
+    );
+    assert_eq!(parsed_queued, queued_ok);
 
-    let err = failure_output(&sock_path, &["shell", "restart"]);
-    assert!(err.contains("systemctl --user restart kylver-shell.service"));
+    assert!(
+        failure_output(&sock_path, &["shell", "restart"])
+            .contains("failed to restart kylver-shell")
+    );
+    assert!(
+        failure_output(&sock_path, &["shell", "restart"])
+            .contains("timed out waiting for replacement")
+    );
+    assert!(
+        failure_output(&sock_path, &["shell", "restart"])
+            .contains("systemctl --user restart kylver-shell.service")
+    );
 
     server.join().expect("server thread finished");
 }

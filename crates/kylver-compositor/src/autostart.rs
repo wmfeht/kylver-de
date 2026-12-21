@@ -15,8 +15,9 @@ use std::{
     time::Duration,
 };
 
+use kylver_core::{ResolvedTerminal, detect_terminal, missing_terminal_message};
 use kylver_tokens::paths::XdgEnv;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::{
     keyring::binary_exists_on_path,
@@ -43,6 +44,8 @@ pub struct AutostartEntry {
     pub working_dir: Option<PathBuf>,
     /// Startup delay from `X-GNOME-Autostart-Delay` clamped to `0..=30s`.
     pub delay: Duration,
+    /// Whether the entry specifies `Terminal=true` and must launch inside a terminal emulator.
+    pub terminal: bool,
 }
 
 /// Discovers and filters XDG autostart entries per the Freedesktop Autostart Specification v0.5.
@@ -275,6 +278,7 @@ struct DesktopEntry<'a> {
     only_show_in: Vec<&'a str>,
     not_show_in: Vec<&'a str>,
     delay: Duration,
+    terminal: bool,
 }
 
 impl<'a> DesktopEntry<'a> {
@@ -316,6 +320,7 @@ impl<'a> DesktopEntry<'a> {
             "OnlyShowIn" => self.only_show_in = split_semicolon_list(value),
             "NotShowIn" => self.not_show_in = split_semicolon_list(value),
             "X-GNOME-Autostart-Delay" => self.delay = parse_clamped_delay(value),
+            "Terminal" => self.terminal = value.eq_ignore_ascii_case("true"),
             _ => {}
         }
     }
@@ -366,6 +371,7 @@ impl<'a> DesktopEntry<'a> {
             args,
             working_dir,
             delay: self.delay,
+            terminal: self.terminal,
         })
     }
 }
@@ -469,25 +475,33 @@ impl AutostartRunner {
             };
         }
 
+        Self::launch_entries_with_hooks(
+            entries,
+            env,
+            LaunchHooks {
+                resolve_terminal: detect_terminal,
+                spawn_fn,
+            },
+        )
+    }
+
+    fn launch_entries_with_hooks<T, F>(
+        entries: Vec<AutostartEntry>,
+        env: &SessionEnv,
+        hooks: LaunchHooks<T, F>,
+    ) -> AutostartLaunchReport
+    where
+        T: Fn() -> Option<ResolvedTerminal> + Send + Sync + 'static,
+        F: Fn(&AutostartEntry, &SessionEnv) -> std::io::Result<()> + Send + Sync + 'static,
+    {
         let mut report = AutostartLaunchReport::default();
         let mut delayed = Vec::new();
 
         for entry in entries {
             if entry.delay.is_zero() {
-                match spawn_fn(&entry, env) {
-                    Ok(()) => {
-                        info!(id = %entry.id, program = %entry.program, "launched XDG autostart entry");
-                        report.launched_immediate.push(entry.id);
-                    }
-                    Err(err) => {
-                        warn!(
-                            id = %entry.id,
-                            program = %entry.program,
-                            error = %err,
-                            "failed to launch XDG autostart entry"
-                        );
-                        report.failed.push(entry.id);
-                    }
+                match launch_single_entry(entry, env, &hooks) {
+                    Ok(id) => report.launched_immediate.push(id),
+                    Err(id) => report.failed.push(id),
                 }
             } else {
                 report.scheduled_delayed.push(entry.id.clone());
@@ -496,14 +510,18 @@ impl AutostartRunner {
         }
 
         if !delayed.is_empty() {
-            Self::schedule_delayed(delayed, env, spawn_fn);
+            Self::schedule_delayed(delayed, env, hooks);
         }
 
         report
     }
 
-    fn schedule_delayed<F>(mut delayed: Vec<AutostartEntry>, env: &SessionEnv, spawn_fn: F)
-    where
+    fn schedule_delayed<T, F>(
+        mut delayed: Vec<AutostartEntry>,
+        env: &SessionEnv,
+        hooks: LaunchHooks<T, F>,
+    ) where
+        T: Fn() -> Option<ResolvedTerminal> + Send + Sync + 'static,
         F: Fn(&AutostartEntry, &SessionEnv) -> std::io::Result<()> + Send + Sync + 'static,
     {
         delayed.sort_by_key(|entry| entry.delay);
@@ -519,26 +537,80 @@ impl AutostartRunner {
                         std::thread::sleep(remaining);
                         elapsed = entry.delay;
                     }
-                    match spawn_fn(&entry, &env_clone) {
-                        Ok(()) => {
-                            info!(
-                                id = %entry.id,
-                                program = %entry.program,
-                                delay_secs = entry.delay.as_secs(),
-                                "launched delayed XDG autostart entry"
-                            );
-                        }
-                        Err(err) => {
-                            warn!(
-                                id = %entry.id,
-                                program = %entry.program,
-                                error = %err,
-                                "failed to launch delayed XDG autostart entry"
-                            );
-                        }
-                    }
+                    let _ = launch_single_entry(entry, &env_clone, &hooks);
                 }
             });
+    }
+}
+
+struct LaunchHooks<T, F> {
+    resolve_terminal: T,
+    spawn_fn: F,
+}
+
+fn resolve_entry_for_launch(
+    entry: &mut AutostartEntry,
+    resolve_terminal: &impl Fn() -> Option<ResolvedTerminal>,
+) -> std::io::Result<()> {
+    if !entry.terminal {
+        return Ok(());
+    }
+    let Some(term) = resolve_terminal() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!(
+                "no terminal emulator found for Terminal=true autostart entry `{}`. {}",
+                entry.id,
+                missing_terminal_message()
+            ),
+        ));
+    };
+    let mut argv = Vec::with_capacity(1 + entry.args.len());
+    argv.push(std::mem::take(&mut entry.program));
+    argv.append(&mut entry.args);
+    entry.args = term.wrap_exec_args(&argv);
+    entry.program = term.program;
+    Ok(())
+}
+
+fn launch_single_entry<T, F>(
+    mut entry: AutostartEntry,
+    env: &SessionEnv,
+    hooks: &LaunchHooks<T, F>,
+) -> Result<String, String>
+where
+    T: Fn() -> Option<ResolvedTerminal>,
+    F: Fn(&AutostartEntry, &SessionEnv) -> std::io::Result<()>,
+{
+    if let Err(err) = resolve_entry_for_launch(&mut entry, &hooks.resolve_terminal) {
+        error!(
+            id = %entry.id,
+            program = %entry.program,
+            error = %err,
+            "skipping Terminal=true XDG autostart entry"
+        );
+        return Err(entry.id);
+    }
+    match (hooks.spawn_fn)(&entry, env) {
+        Ok(()) => {
+            info!(
+                id = %entry.id,
+                program = %entry.program,
+                terminal = entry.terminal,
+                delay_secs = entry.delay.as_secs(),
+                "launched XDG autostart entry"
+            );
+            Ok(entry.id)
+        }
+        Err(err) => {
+            warn!(
+                id = %entry.id,
+                program = %entry.program,
+                error = %err,
+                "failed to launch XDG autostart entry"
+            );
+            Err(entry.id)
+        }
     }
 }
 
@@ -576,10 +648,11 @@ mod tests {
     use tempfile::TempDir;
 
     use super::{
-        AutostartEntry, AutostartRunner, MAX_AUTOSTART_DELAY, discover_autostart_entries,
-        parse_exec_line,
+        AutostartEntry, AutostartRunner, LaunchHooks, MAX_AUTOSTART_DELAY,
+        discover_autostart_entries, parse_exec_line, resolve_entry_for_launch,
     };
     use crate::session::SessionEnv;
+    use kylver_core::configured_terminal;
 
     fn write_desktop(dir: &Path, filename: &str, body: &str) {
         let autostart_dir = dir.join("autostart");
@@ -748,6 +821,7 @@ mod tests {
             args: Vec::new(),
             working_dir: None,
             delay: Duration::ZERO,
+            terminal: false,
         };
         let spawned = Arc::new(Mutex::new(Vec::<String>::new()));
         let spawned_clone = Arc::clone(&spawned);
@@ -792,6 +866,7 @@ mod tests {
             args: Vec::new(),
             working_dir: None,
             delay: Duration::from_millis(40),
+            terminal: false,
         };
         let sooner = AutostartEntry {
             id: "sooner.desktop".to_owned(),
@@ -801,6 +876,7 @@ mod tests {
             args: Vec::new(),
             working_dir: None,
             delay: Duration::from_millis(10),
+            terminal: false,
         };
 
         let spawned = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -830,5 +906,175 @@ mod tests {
             *spawned.lock().expect("lock"),
             vec!["sooner.desktop", "later.desktop"]
         );
+    }
+
+    #[test]
+    fn parses_terminal_flag_from_desktop_entries() {
+        let cfg = TempDir::new().expect("cfg");
+        write_desktop(
+            cfg.path(),
+            "01-term-true.desktop",
+            "[Desktop Entry]\nType=Application\nExec=btop --utf-force\nTerminal=true\n",
+        );
+        write_desktop(
+            cfg.path(),
+            "02-term-upper.desktop",
+            "[Desktop Entry]\nType=Application\nExec=htop\nTerminal=TRUE\n",
+        );
+        write_desktop(
+            cfg.path(),
+            "03-term-false.desktop",
+            "[Desktop Entry]\nType=Application\nExec=app\nTerminal=false\n",
+        );
+        write_desktop(
+            cfg.path(),
+            "04-term-omitted.desktop",
+            "[Desktop Entry]\nType=Application\nExec=daemon\n",
+        );
+
+        let entries = discover_autostart_entries(Some(cfg.path()), &[], &["kylver"], None);
+        assert_eq!(entries.len(), 4);
+        assert!(entries[0].terminal);
+        assert!(entries[1].terminal);
+        assert!(!entries[2].terminal);
+        assert!(!entries[3].terminal);
+    }
+
+    #[test]
+    fn runner_wraps_terminal_entries_with_per_terminal_exec_flags() {
+        let env = SessionEnv::for_compositor("wayland-0", None, "default", 24, []);
+        let cases: &[(&str, &str, &[&str])] = &[
+            ("alacritty", "alacritty", &["-e", "syncthing", "serve"]),
+            ("foot", "foot", &["syncthing", "serve"]),
+            ("kitty", "kitty", &["--", "syncthing", "serve"]),
+            ("wezterm", "wezterm", &["start", "--", "syncthing", "serve"]),
+        ];
+
+        for &(spec, expected_bin, expected_args) in cases {
+            let entry = AutostartEntry {
+                id: "tui.desktop".to_owned(),
+                name: "TUI".to_owned(),
+                source_path: "/tmp/tui.desktop".into(),
+                program: "syncthing".to_owned(),
+                args: vec!["serve".to_owned()],
+                working_dir: Some("/tmp".into()),
+                delay: Duration::ZERO,
+                terminal: true,
+            };
+            let captured = Arc::new(Mutex::new(
+                Vec::<(String, Vec<String>, Option<String>)>::new(),
+            ));
+            let captured_clone = Arc::clone(&captured);
+            let spec_owned = spec.to_owned();
+
+            let report = AutostartRunner::launch_entries_with_hooks(
+                vec![entry],
+                &env,
+                LaunchHooks {
+                    resolve_terminal: move || configured_terminal(&spec_owned),
+                    spawn_fn: move |item: &AutostartEntry, _: &SessionEnv| {
+                        captured_clone.lock().expect("lock").push((
+                            item.program.clone(),
+                            item.args.clone(),
+                            item.working_dir
+                                .as_ref()
+                                .map(|p| p.to_string_lossy().into_owned()),
+                        ));
+                        Ok(())
+                    },
+                },
+            );
+
+            assert_eq!(report.launched_immediate, vec!["tui.desktop"]);
+            assert!(report.failed.is_empty());
+            let expected_vec: Vec<String> = expected_args.iter().map(|s| (*s).to_owned()).collect();
+            assert_eq!(
+                *captured.lock().expect("lock"),
+                vec![(
+                    expected_bin.to_owned(),
+                    expected_vec,
+                    Some("/tmp".to_owned()),
+                )],
+                "terminal spec: {spec}"
+            );
+        }
+    }
+
+    #[test]
+    fn runner_runs_gui_entries_directly_without_resolving_terminal() {
+        let env = SessionEnv::for_compositor("wayland-0", None, "default", 24, []);
+        let gui = AutostartEntry {
+            id: "gui.desktop".to_owned(),
+            name: "GUI".to_owned(),
+            source_path: "/tmp/gui.desktop".into(),
+            program: "/usr/bin/gui".to_owned(),
+            args: vec!["--tray".to_owned()],
+            working_dir: None,
+            delay: Duration::ZERO,
+            terminal: false,
+        };
+        let captured = Arc::new(Mutex::new(Vec::<(String, Vec<String>)>::new()));
+        let captured_clone = Arc::clone(&captured);
+        let report = AutostartRunner::launch_entries_with_hooks(
+            vec![gui],
+            &env,
+            LaunchHooks {
+                resolve_terminal: || panic!("terminal resolver must not run for Terminal=false"),
+                spawn_fn: move |item: &AutostartEntry, _: &SessionEnv| {
+                    captured_clone
+                        .lock()
+                        .expect("lock")
+                        .push((item.program.clone(), item.args.clone()));
+                    Ok(())
+                },
+            },
+        );
+        assert_eq!(report.launched_immediate, vec!["gui.desktop"]);
+        assert!(report.failed.is_empty());
+        assert_eq!(
+            *captured.lock().expect("lock"),
+            vec![("/usr/bin/gui".to_owned(), vec!["--tray".to_owned()])]
+        );
+    }
+
+    #[test]
+    fn runner_fails_clearly_without_spawning_when_no_terminal_is_available() {
+        let env = SessionEnv::for_compositor("wayland-0", None, "default", 24, []);
+        let entry = AutostartEntry {
+            id: "missing-term.desktop".to_owned(),
+            name: "Interactive Tool".to_owned(),
+            source_path: "/tmp/missing-term.desktop".into(),
+            program: "btop".to_owned(),
+            args: vec!["--utf-force".to_owned()],
+            working_dir: None,
+            delay: Duration::ZERO,
+            terminal: true,
+        };
+
+        let mut unresolved = entry.clone();
+        let err = resolve_entry_for_launch(&mut unresolved, &|| None).expect_err("must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+        let msg = err.to_string();
+        assert!(msg.contains("missing-term.desktop"), "msg: {msg}");
+        assert!(msg.contains("$TERMINAL"), "msg: {msg}");
+        assert!(msg.contains("$KYLVER_DEV_TERMINAL"), "msg: {msg}");
+
+        let spawned = Arc::new(Mutex::new(Vec::<String>::new()));
+        let spawned_clone = Arc::clone(&spawned);
+        let report = AutostartRunner::launch_entries_with_hooks(
+            vec![entry],
+            &env,
+            LaunchHooks {
+                resolve_terminal: || None,
+                spawn_fn: move |item: &AutostartEntry, _: &SessionEnv| {
+                    spawned_clone.lock().expect("lock").push(item.id.clone());
+                    Ok(())
+                },
+            },
+        );
+
+        assert!(report.launched_immediate.is_empty());
+        assert_eq!(report.failed, vec!["missing-term.desktop"]);
+        assert!(spawned.lock().expect("lock").is_empty());
     }
 }

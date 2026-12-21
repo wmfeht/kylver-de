@@ -10,14 +10,54 @@ use rune_kit::TableStyle;
 
 use super::{PANEL_RADIUS_BASE, badge_pill, omacast_footer_fill, radius_px, scaled_font};
 use crate::start_menu::state::{
-    FOOTER_POWER_ACTIONS, FooterPowerAction, SETTINGS_BUTTON_KEY, StartMenuState,
-    session_power_action_for,
+    COPY_RETRY_BUTTON_KEY, ClipboardCopyState, FOOTER_POWER_ACTIONS, FooterPowerAction,
+    SETTINGS_BUTTON_KEY, StartMenuState, session_power_action_for,
 };
 
 const FOOTER_HEIGHT: f32 = 54.0;
 const OMACAST_FOOTER_HEIGHT: f32 = 46.0;
 
-fn footer_left_block(state: &StartMenuState, look: &KylverLook) -> El {
+fn default_footer_legend(state: &StartMenuState) -> String {
+    match state.pinned_shortcut_range() {
+        Some(range) => {
+            let noun = if range.count == 1 { "Pin" } else { "Pins" };
+            format!("↑↓ Navigate · ↵ Open · {} {noun} · Esc Close", range.label)
+        }
+        None => "↑↓ Navigate · ↵ Open · Esc Close".to_owned(),
+    }
+}
+
+fn footer_hint_row(
+    state: &StartMenuState,
+    legend: String,
+    look: &KylverLook,
+    interactive: bool,
+) -> El {
+    let kit = &look.kit;
+    let copy_failed = matches!(state.copy_state, ClipboardCopyState::Failed { .. });
+    let hint_color = if copy_failed {
+        kit.c.danger.fg
+    } else {
+        kit.c.text_weak
+    };
+    let hint_el = text(legend)
+        .key("startmenu-footer-hint")
+        .font(scaled_font(look, kit.ty.small))
+        .color(hint_color)
+        .truncate();
+    if !copy_failed {
+        return hint_el;
+    }
+    row()
+        .gap(6.0)
+        .items_center()
+        .shrink()
+        .min_w(0.0)
+        .child(hint_el.shrink().min_w(0.0))
+        .child(retry_copy_button(look, interactive))
+}
+
+fn footer_left_block(state: &StartMenuState, look: &KylverLook, interactive: bool) -> El {
     let kit = &look.kit;
 
     let brand_badge = row()
@@ -51,7 +91,7 @@ fn footer_left_block(state: &StartMenuState, look: &KylverLook) -> El {
         {
             "↵ Copy & Close · Ctrl+C Copy · Esc Clear".to_owned()
         } else {
-            "↑↓ Navigate · ↵ Open · Ctrl+1–9 Pins · Esc Close".to_owned()
+            default_footer_legend(state)
         }
     });
 
@@ -77,14 +117,36 @@ fn footer_left_block(state: &StartMenuState, look: &KylverLook) -> El {
                         )
                         .child(badge_pill(&count_text, look, false)),
                 )
-                .child(
-                    text(legend)
-                        .key("startmenu-footer-hint")
-                        .font(scaled_font(look, kit.ty.small))
-                        .color(kit.c.text_weak)
-                        .truncate(),
-                ),
+                .child(footer_hint_row(state, legend, look, interactive)),
         )
+}
+
+fn retry_copy_button(look: &KylverLook, interactive: bool) -> El {
+    let kit = &look.kit;
+    let btn = row()
+        .key(COPY_RETRY_BUTTON_KEY)
+        .px(6.0)
+        .py(1.0)
+        .items_center()
+        .radius(radius_px(look, 4.0))
+        .fill(kit.alpha(kit.c.danger.fg, if kit.dark { 0.18 } else { 0.14 }))
+        .border(1.0, look.border_danger)
+        .child(
+            text("Retry")
+                .font(scaled_font(look, kit.ty.small_medium))
+                .color(kit.c.danger.fg),
+        );
+    if !interactive {
+        return btn;
+    }
+    btn.role("button")
+        .label("Retry")
+        .cursor(Cursor::Pointer)
+        .hover_fill(kit.alpha(kit.c.danger.fg, if kit.dark { 0.28 } else { 0.22 }))
+        .press_fill(kit.alpha(kit.c.danger.fg, if kit.dark { 0.36 } else { 0.30 }))
+        .on_press(|s: &mut StartMenuState, tx: &mut Tx| {
+            s.retry_clipboard_copy(Some(tx));
+        })
 }
 
 pub(crate) const FOOTER_SETTINGS_ICON: IconName = IconName::Settings;
@@ -201,7 +263,12 @@ impl FooterButton {
     }
 }
 
-fn footer_bar_shell(state: &StartMenuState, look: &KylverLook, actions_row: El) -> El {
+fn footer_bar_shell(
+    state: &StartMenuState,
+    look: &KylverLook,
+    actions_row: El,
+    interactive: bool,
+) -> El {
     let is_omacast = state.config.layout == LauncherLayout::Omacast;
     let base_footer_h = if is_omacast {
         OMACAST_FOOTER_HEIGHT
@@ -217,7 +284,7 @@ fn footer_bar_shell(state: &StartMenuState, look: &KylverLook, actions_row: El) 
         .px(16.0)
         .gap(12.0)
         .items_center()
-        .child(footer_left_block(state, look))
+        .child(footer_left_block(state, look, interactive))
         .child(spacer())
         .child(actions_row);
 
@@ -257,7 +324,7 @@ pub(super) fn footer_bar(state: &StartMenuState, look: &KylverLook) -> El {
         actions_row = actions_row.child(btn);
     }
 
-    footer_bar_shell(state, look, actions_row)
+    footer_bar_shell(state, look, actions_row, true)
 }
 
 pub(super) fn component_footer_bar(state: &StartMenuState, look: &KylverLook) -> El {
@@ -293,5 +360,5 @@ pub(super) fn component_footer_bar(state: &StartMenuState, look: &KylverLook) ->
         actions_row = actions_row.child(btn);
     }
 
-    footer_bar_shell(state, look, actions_row)
+    footer_bar_shell(state, look, actions_row, false)
 }

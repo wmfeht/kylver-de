@@ -330,6 +330,8 @@ impl ExtensionActionSink {
     }
 }
 
+const INPUT_HANDLE_WAIT: std::time::Duration = std::time::Duration::from_millis(25);
+
 pub(crate) fn try_extension_handle(
     extensions: &Mutex<ExtensionManager>,
     ext_id: &str,
@@ -341,9 +343,31 @@ pub(crate) fn try_extension_handle(
     }
 }
 
+// Wait briefly on contention from background event snapshots so discrete user input and action
+// clicks are not silently dropped (especially when a modal sets `dismiss_on_escape = false`).
+pub(crate) fn try_extension_handle_for_input(
+    extensions: &Mutex<ExtensionManager>,
+    ext_id: &str,
+) -> Result<Option<kylver_luau::ExtensionHandle>, ()> {
+    let deadline = std::time::Instant::now() + INPUT_HANDLE_WAIT;
+    let mut attempt = 0_u32;
+    loop {
+        let result = try_extension_handle(extensions, ext_id);
+        if result.is_ok() || std::time::Instant::now() >= deadline {
+            return result;
+        }
+        if attempt < 8 {
+            std::thread::yield_now();
+        } else {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        attempt = attempt.saturating_add(1);
+    }
+}
+
 impl LuauActionSink for ExtensionActionSink {
     fn dispatch_action(&self, ext_id: &str, action_id: &str, payload: Value) {
-        let Ok(Some(handle)) = try_extension_handle(&self.extensions, ext_id) else {
+        let Ok(Some(handle)) = try_extension_handle_for_input(&self.extensions, ext_id) else {
             return;
         };
         let disp_late = self.dispatcher.clone();

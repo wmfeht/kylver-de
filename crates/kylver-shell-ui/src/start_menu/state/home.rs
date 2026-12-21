@@ -13,7 +13,7 @@ use super::{
     RELOAD_THEME_ITEM_ID, StartMenuState, TreeRow, TreeRowKind, ViewMode,
 };
 
-const ALT_SLOT_LABELS: [&str; 9] = ["1", "2", "3", "4", "5", "6", "7", "8", "9"];
+const PIN_SLOT_LABELS: [&str; 9] = ["1", "2", "3", "4", "5", "6", "7", "8", "9"];
 
 impl StartMenuState {
     /// Returns the [`ThemePaletteSummary`] for a theme `preset` slug when available.
@@ -165,7 +165,7 @@ impl StartMenuState {
                 .map(str::to_owned)
                 .unwrap_or_else(|| entry.label.clone());
             let detail = tile_detail(&self.launcher.menu_tree, id, entry);
-            let shortcut = ALT_SLOT_LABELS.get(tiles.len()).copied();
+            let shortcut = PIN_SLOT_LABELS.get(tiles.len()).copied();
             tiles.push(PinnedTile {
                 item_id: entry.id.clone(),
                 label,

@@ -158,3 +158,6 @@ fn reload_path(mgr: &mut ExtensionManager, path: &Path) -> bool {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

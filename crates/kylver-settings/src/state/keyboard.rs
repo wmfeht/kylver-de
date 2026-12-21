@@ -57,6 +57,10 @@ impl SettingsState {
         if self.bar_widget_drag.cancel() || self.dismiss_font_popover(tx) {
             return;
         }
+        if self.display_revert_pending.is_some() {
+            self.revert_display_changes();
+            return;
+        }
         if self.open_choice.is_some() {
             self.open_choice = None;
             return;
@@ -69,16 +73,31 @@ impl SettingsState {
             self.cancel_revert_conflict();
             return;
         }
-        if self.confirm_reset_all {
-            self.confirm_reset_all = false;
+        if self.dismiss_reset_confirmation() {
             return;
         }
         self.dismiss_inline_form_or_close(tx);
     }
 
+    fn dismiss_reset_confirmation(&mut self) -> bool {
+        if self.confirm_reset_all {
+            self.confirm_reset_all = false;
+            return true;
+        }
+        if self.confirm_reset_bar {
+            self.confirm_reset_bar = false;
+            return true;
+        }
+        false
+    }
+
     fn dismiss_inline_form_or_close(&mut self, tx: &mut Tx) {
         if self.wifi_passphrase_target_ssid.is_some() {
             self.cancel_wifi_passphrase();
+            return;
+        }
+        if self.network_forget_confirm_uuid.is_some() {
+            self.cancel_network_forget();
             return;
         }
         if self.bluetooth_remove_confirm_addr.is_some() {

@@ -13,8 +13,8 @@ use super::{
     scaled_font, startmenu_bar_look,
 };
 use crate::start_menu::state::{
-    ContextMenuOrigin, HomeFocus, PINNED_VIEWPORT_KEY, PinnedTile, StartMenuState, monogram_for,
-    pinned_tile_key,
+    ContextMenuOrigin, HomeFocus, PIN_SHORTCUT_MODIFIER, PINNED_VIEWPORT_KEY, PinnedTile,
+    StartMenuState, format_pin_shortcut, monogram_for, pinned_tile_key,
 };
 
 const PIN_TILE_WIDTH: f32 = 120.0;
@@ -47,10 +47,10 @@ fn pinned_header(state: &StartMenuState, look: &KylverLook) -> El {
     let kit = &look.kit;
     let pin_count = state.pinned_tiles.len();
 
-    let header_meta = if pin_count == 0 {
-        "Optional".to_owned()
-    } else {
-        format!("{pin_count} · Alt 1-9")
+    let header_meta = match state.pinned_shortcut_range() {
+        Some(range) => format!("{pin_count} · {}", range.label),
+        None if pin_count == 0 => "Optional".to_owned(),
+        None => pin_count.to_string(),
     };
 
     super::column_header(look)
@@ -64,6 +64,7 @@ fn pinned_header(state: &StartMenuState, look: &KylverLook) -> El {
         .child(spacer())
         .child(
             text(header_meta)
+                .key("startmenu-pinned-meta")
                 .font(scaled_font(look, kit.ty.small))
                 .color(kit.c.text_weak),
         )
@@ -95,7 +96,9 @@ fn empty_pins(look: &KylverLook) -> El {
                 .color(kit.c.text_muted),
         )
         .child(
-            text("Right-click any app or menu item to pin it here. Slots 1–9 map to Ctrl+1–9.")
+            text(format!(
+                "Right-click any app or menu item to pin it here. First 9 pins get {PIN_SHORTCUT_MODIFIER} shortcuts."
+            ))
                 .font(scaled_font(look, kit.ty.small))
                 .color(kit.c.text_weak),
         )
@@ -179,7 +182,7 @@ fn tile_content(tile: &PinnedTile, is_container: bool) -> (AppIconSpec, String) 
     );
 
     let tooltip = match tile.shortcut {
-        Some(key) => format!("{} (Ctrl+{key})", tile.label),
+        Some(key) => format!("{} ({})", tile.label, format_pin_shortcut(key)),
         None => tile.label.clone(),
     };
     (icon_spec, tooltip)
@@ -261,7 +264,7 @@ fn with_shortcut(mut row_el: El, tile: &PinnedTile, selected: bool, look: &Kylve
                     muted_pill_fill(look)
                 })
                 .child(
-                    text(format!("Ctrl+{digit}"))
+                    text(format_pin_shortcut(digit))
                         .font(scaled_font(look, kit.ty.small))
                         .color(if selected {
                             kit.c.text_accent
@@ -448,7 +451,7 @@ fn tile_hint(tile: &PinnedTile, look: &KylverLook, label_slot_h: f32, shortcut_c
             .center()
             .a11y_hidden()
             .child(
-                text(format!("Ctrl+{digit}"))
+                text(format_pin_shortcut(digit))
                     .font(scaled_font(
                         look,
                         TextStyle {
@@ -508,7 +511,7 @@ fn pinned_preview_strip(state: &StartMenuState, look: &KylverLook) -> El {
         }
         if let Some(digit) = tile.shortcut {
             strip = strip.child(
-                text(format!("Ctrl+{digit}"))
+                text(format_pin_shortcut(digit))
                     .font(scaled_font(look, kit.ty.small_medium))
                     .color(kit.c.text_accent),
             );

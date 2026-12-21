@@ -87,13 +87,8 @@ fn outputs_match_needle(outputs: &[OutputSummary], needle: &str) -> bool {
 /// Builds all visible Displays & Color page sections filtered by `state.search_query`.
 #[must_use]
 pub fn build(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
-    let look = &state.look;
     let needle = state.search_query.text.trim().to_ascii_lowercase();
     let mut out = Vec::new();
-
-    if let Some(pending) = &state.display_revert_pending {
-        out.push(revert_safety_banner(look, pending));
-    }
 
     if !matches_search(state, &needle) {
         return out;
@@ -205,69 +200,96 @@ impl DisplaySections<'_> {
     }
 }
 
-fn revert_safety_banner(look: &KylverLook, pending: &DisplayRevertPending) -> El {
+pub(crate) fn revert_confirmation_modal(look: &KylverLook, pending: &DisplayRevertPending) -> El {
     let kit = &look.kit;
     let c = &kit.c;
-    let fill = kit.alpha(c.bg_accent, 0.14);
+    let surface_bg = if look.transparency.enabled {
+        look.transparency.overlay_color(look.bg_overlay)
+    } else {
+        look.bg_overlay
+    };
     let border = kit.alpha(c.bg_accent, 0.55);
-    let ink = readable_accent_ink(look, card_surface(look), fill, c.text_accent);
-
+    let ink = readable_accent_ink(look, card_surface(look), surface_bg, c.text_accent);
+    let remaining = format!("{}s", pending.remaining_secs);
     let title = format!(
         "Keep these display settings? Reverting in {}s\u{2026}",
         pending.remaining_secs
     );
 
-    row()
+    let dialog = col()
         .key("displays-revert-safety-banner")
-        .role("alert")
-        .label(title.clone())
+        .role("alertdialog")
+        .label(title)
         .w_full()
-        .mb(16.0)
-        .px(16.0)
-        .py(12.0)
+        .max_w(460.0)
+        .padding(20.0)
         .gap(14.0)
-        .items_center()
-        .radius(look.round(10.0))
-        .fill(fill)
+        .radius(look.round(12.0))
+        .fill(surface_bg)
         .border(1.0, border)
-        .child(look.icon_el(IconName::Warning, 18.0, ink))
-        .child(
-            col()
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .gap(2.0)
-                .child(text(title).font(row_title_font(look)).color(ink).wrap())
-                .child(
-                    text("Confirm to keep the applied configuration, or revert immediately.")
-                        .font(row_desc_font(look))
-                        .color(c.text_muted)
-                        .wrap(),
-                ),
-        )
+        .modal_tx(false, |s: &mut SettingsState, _| {
+            s.revert_display_changes();
+        })
         .child(
             row()
-                .gap(8.0)
+                .w_full()
+                .gap(12.0)
                 .items_center()
-                .child(action_button(
-                    look,
-                    "displays-revert-keep".to_owned(),
-                    "Keep Changes",
-                    Some(IconName::Check),
-                    true,
-                    false,
-                    |s, _| s.keep_display_changes(),
-                ))
-                .child(action_button(
-                    look,
-                    "displays-revert-now".to_owned(),
-                    "Revert Now",
-                    Some(IconName::Refresh),
-                    false,
-                    false,
-                    |s, _| s.revert_display_changes(),
-                )),
+                .child(look.icon_el(IconName::Warning, 20.0, ink))
+                .child(
+                    text("Keep these display settings?")
+                        .font(row_title_font(look))
+                        .color(ink)
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .wrap(),
+                )
+                .child(badge_pill(look, remaining, BadgeTone::Accent)),
         )
+        .child(
+            text(
+                "Confirm to keep the applied configuration, or revert immediately. Press Escape to revert now.",
+            )
+            .font(row_desc_font(look))
+            .color(c.text_muted)
+            .wrap(),
+        )
+        .child(revert_modal_actions(look));
+
+    el().key("displays-revert-modal-overlay")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .center()
+        .padding(24.0)
+        .fill(look.fill.panel_scrim)
+        .child(kit.elevate(dialog, &kit.elevation.overlay))
+}
+
+fn revert_modal_actions(look: &KylverLook) -> El {
+    row()
+        .w_full()
+        .pt(2.0)
+        .gap(8.0)
+        .items_center()
+        .child(el().grow(1.0))
+        .child(action_button(
+            look,
+            "displays-revert-keep".to_owned(),
+            "Keep Changes",
+            Some(IconName::Check),
+            true,
+            false,
+            |s, _| s.keep_display_changes(),
+        ))
+        .child(action_button(
+            look,
+            "displays-revert-now".to_owned(),
+            "Revert Now",
+            Some(IconName::Refresh),
+            false,
+            false,
+            |s, _| s.revert_display_changes(),
+        ))
 }
 
 fn draft_actions_footer(look: &KylverLook, dirty: bool) -> El {

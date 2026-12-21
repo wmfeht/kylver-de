@@ -23,14 +23,15 @@ use kylver_tokens::{
     TransparencyRuleUpsert, WallpaperFit, WallpaperMode,
 };
 use serde_json::Value;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use super::audio::{AudioTarget, DefaultDevice};
 use crate::host::{
     ConfigFileKind, ConfigHealth, DecorationPackSummary, DisplaysSnapshot,
     ExtensionSettingsDescriptor, HdrSettingsSnapshot, InputConfigSnapshot, KeybindEntry,
     LuauConfigEntry, NetworkSettingsSnapshot, NightLightSettings, NotificationsRuntimeStatus,
-    PinnedItemSummary, PowerLockSnapshot, SettingsDiagnostics, ThemeCatalogEntry,
+    PinnedItemSummary, PowerLockSnapshot, ReloadAllReport, ResetSelection, SettingsDiagnostics,
+    ThemeCatalogEntry,
 };
 
 // Rust requires a single impl per trait and type. Declare the contract once, grouped by
@@ -309,18 +310,34 @@ settings_host! {
         /// Returns aggregate runtime & filesystem path diagnostics.
         fn diagnostics(&self) -> SettingsDiagnostics;
 
+        /// Reloads compositor, shell, workflows, input, and theme configuration and returns
+        /// per-subsystem outcomes.
+        fn reload_all_report(&self) -> ReloadAllReport;
+
         /// Reloads theme, shell config, extensions, decorations, and workflows across the desktop.
         ///
         /// # Errors
-        /// Returns a human-readable error string if reloading fails.
+        /// Returns a human-readable error string if reloading fails or any service is unreachable.
         fn reload_all(&self) -> Result<(), String>;
 
-        /// Resets defaults for `scope` (`Some("appearance" | "bar" | "launcher" | "notifications" |
-        /// "keybinds")` or `None` for all settings).
+        /// Resets defaults for `scope` (`Some("appearance" | "bar" | "bar_layout" | "launcher" |
+        /// "notifications" | "keybinds")` or `None` for all settings).
         ///
         /// # Errors
         /// Returns a human-readable error string if resetting fails.
         fn reset_defaults(&self, scope: Option<&str>) -> Result<(), String>;
+
+        /// Backs up existing selected config files into a timestamped backup directory, then
+        /// resets the selected groups to defaults. Returns `Some(backup_dir)` when any existing
+        /// file was backed up.
+        ///
+        /// # Errors
+        /// Returns a human-readable error string (including the backup directory path when one
+        /// was created) if validation, backup, or writing fails.
+        fn reset_selected_defaults(
+            &self,
+            selection: ResetSelection,
+        ) -> Result<Option<PathBuf>, String>;
 
         /// Requests compositor focus for the running `org.kylver.Settings` window.
         ///
@@ -529,6 +546,17 @@ settings_host! {
         /// Returns a human-readable error string if validation, IPC, or NetworkManager fails.
         fn network_connect(&self, ssid: &str, passphrase: Option<&str>) -> Result<(), String>;
 
+        /// Connects to Wi-Fi network `ssid` by saved NetworkManager profile `uuid`.
+        ///
+        /// # Errors
+        /// Returns a human-readable error string if validation, IPC, or NetworkManager fails.
+        fn network_connect_profile(
+            &self,
+            ssid: &str,
+            uuid: &str,
+            passphrase: Option<&str>,
+        ) -> Result<(), String>;
+
         /// Disconnects the specified network interface `iface` (or the active primary interface when
         /// `None`).
         ///
@@ -536,11 +564,11 @@ settings_host! {
         /// Returns a human-readable error string if IPC or NetworkManager fails.
         fn network_disconnect(&self, iface: Option<&str>) -> Result<(), String>;
 
-        /// Forgets a saved Wi-Fi connection profile matching `ssid`.
+        /// Forgets a saved network connection profile matching `uuid`.
         ///
         /// # Errors
         /// Returns a human-readable error string if IPC or NetworkManager fails.
-        fn network_forget(&self, ssid: &str) -> Result<(), String>;
+        fn network_forget(&self, uuid: &str) -> Result<(), String>;
 
         /// Updates `connection.autoconnect` for the saved NetworkManager profile `uuid`.
         ///
@@ -594,6 +622,16 @@ settings_host! {
         /// # Errors
         /// Returns a human-readable error string if validation, IPC, or BlueZ fails.
         fn bluetooth_pair(&self, address: &str) -> Result<(), String>;
+
+        /// Cancels an active Bluetooth pairing attempt for MAC `address` via BlueZ `CancelPairing`.
+        ///
+        /// # Errors
+        /// Returns a human-readable error string if validation, IPC, or BlueZ fails.
+        fn bluetooth_cancel_pairing(&self, address: &str) -> Result<(), String>;
+
+        /// Returns `true` when Bluetooth mutations should run on a background thread instead of
+        /// inline on the Settings UI thread.
+        fn bluetooth_mutations_async(&self) -> bool;
 
         /// Marks a Bluetooth device by MAC `address` as trusted or untrusted.
         ///

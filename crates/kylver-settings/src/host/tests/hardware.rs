@@ -126,7 +126,7 @@ fn check_network_round_trip(host: &InMemorySettingsHost) {
     host.network_vpn_toggle("wg-work-0001", false)
         .expect("vpn disconnect");
     assert!(host.load_network().snapshot.active_vpn.is_none());
-    host.network_forget("Studio-Guest").expect("forget");
+    host.network_forget("wifi-Studio-Guest").expect("forget");
     host.network_set_wifi(false).expect("disable wifi");
     assert!(!host.load_network().snapshot.wireless_enabled);
     host.network_disconnect(Some("enp4s0"))
@@ -143,6 +143,12 @@ fn check_bluetooth_round_trip(host: &InMemorySettingsHost) {
     assert!(host.load_bluetooth().adapters[0].discoverable);
     assert!(host.load_bluetooth().adapters[0].discovering);
     host.bluetooth_pair("11:22:33:44:55:03").expect("bt pair");
+    host.bluetooth_cancel_pairing("11:22:33:44:55:03")
+        .expect("bt cancel pairing");
+    assert_eq!(
+        host.bluetooth_cancel_pairing_calls(),
+        vec!["11:22:33:44:55:03".to_owned()]
+    );
     host.bluetooth_set_trusted("11:22:33:44:55:03", true)
         .expect("bt trust");
     host.bluetooth_connect("11:22:33:44:55:03")

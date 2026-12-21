@@ -9,19 +9,24 @@ mod config_health;
 mod display;
 mod extensions;
 mod input;
+mod reload;
 mod snapshots;
 mod theme_ops;
 mod trait_def;
 
 pub use config_health::{ConfigFileKind, ConfigFileStatus, ConfigHealth};
 
+#[cfg(test)]
+pub(crate) use display::order_display_layout_commands;
 pub(crate) use display::{
-    build_monitor_set_command, build_night_light_commands, order_display_layout_commands,
+    apply_display_layout_with_rollback, build_monitor_set_command, build_night_light_commands,
+    order_display_layout_entries,
 };
 pub use extensions::{
     ExtensionHealth, ExtensionSettingsDescriptor, parse_shell_extensions_payload,
 };
 pub use input::{discover_cursor_themes, discover_cursor_themes_in, resolve_keybind_entries};
+pub use reload::{ReloadAllReport, ReloadStatus, ReloadSubsystem, SubsystemReloadOutcome};
 pub use snapshots::*;
 pub use theme_ops::copy_theme_file_on_edit;
 pub use trait_def::KylverSettingsHost;

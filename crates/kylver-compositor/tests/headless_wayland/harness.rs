@@ -1,10 +1,43 @@
 // SPDX-License-Identifier: MIT
 
+use std::sync::{Condvar, Mutex, PoisonError};
+
 use super::*;
+
+// Each headless compositor spawns multiple notify watchers, epoll fds, eventfds, and
+// memfds (~55 fds per test). Bounding concurrency prevents EMFILE under the default 1024 limit.
+const MAX_CONCURRENT_HARNESSES: usize = 8;
+
+static HARNESS_SLOTS: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
+
+struct HarnessSlot;
+
+impl HarnessSlot {
+    fn acquire() -> Self {
+        let (lock, cvar) = &HARNESS_SLOTS;
+        let guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut active = cvar
+            .wait_while(guard, |count| *count >= MAX_CONCURRENT_HARNESSES)
+            .unwrap_or_else(PoisonError::into_inner);
+        *active += 1;
+        Self
+    }
+}
+
+impl Drop for HarnessSlot {
+    fn drop(&mut self) {
+        let (lock, cvar) = &HARNESS_SLOTS;
+        let mut active = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        *active -= 1;
+        drop(active);
+        cvar.notify_one();
+    }
+}
 
 pub(super) struct TestHarness {
     pub(super) tmp: TempDir,
     pub(super) handle: HeadlessHandle,
+    _slot: HarnessSlot,
 }
 
 impl TestHarness {
@@ -21,6 +54,7 @@ impl TestHarness {
         active_layout: Option<&str>,
         bindings: Option<&str>,
     ) -> Self {
+        let slot = HarnessSlot::acquire();
         let tmp = TempDir::new().expect("create temp dir for headless Wayland socket");
         let keybinds_path = bindings.map(|toml| {
             let path = tmp.path().join("keybinds.toml");
@@ -42,7 +76,11 @@ impl TestHarness {
             ..CompositorConfig::default()
         };
         let handle = spawn_headless(config).expect("spawn headless compositor");
-        Self { tmp, handle }
+        Self {
+            tmp,
+            handle,
+            _slot: slot,
+        }
     }
 
     pub(super) fn connect(&self) -> Session {

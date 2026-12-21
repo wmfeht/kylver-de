@@ -321,3 +321,192 @@ fn keep_always_on_vrr(rt: &mut Panel, host: &InMemorySettingsHost) {
     assert!(dp1_on.vrr_active);
     render_without_revert_banner(rt, "displays VRR DP-1 On kept");
 }
+
+fn focused_element_key(rt: &Panel) -> Option<String> {
+    rt.runtime()
+        .elements()
+        .into_iter()
+        .find(|el| el.focused)
+        .and_then(|el| el.key)
+}
+
+fn send_key(rt: &mut Panel, ev: KeyEvent, context: &str) {
+    rt.runtime_mut().key(ev);
+    step_expect_frame(rt, context);
+}
+
+fn assert_rect_inside_and_centered(rt: &Panel, key: &str, (vw, vh): (f32, f32), context: &str) {
+    let (rect, opacity) = rt
+        .runtime()
+        .presented(key)
+        .unwrap_or_else(|| panic!("{context}: missing presented rect for {key}"));
+    assert!(opacity > 0.9, "{context}: {key} opacity was {opacity}");
+    let [x, y, w, h] = rect;
+    assert!(
+        w > 0.0 && h > 0.0,
+        "{context}: {key} had non-positive size {rect:?}"
+    );
+    assert!(
+        x >= 0.0 && y >= 0.0 && x + w <= vw && y + h <= vh,
+        "{context}: {key} rect {rect:?} escaped viewport {vw}x{vh}"
+    );
+    if key == "displays-revert-safety-banner" {
+        let cx = x + w * 0.5;
+        let cy = y + h * 0.5;
+        assert!(
+            (cx - vw * 0.5).abs() <= 2.0 && (cy - vh * 0.5).abs() <= 2.0,
+            "{context}: modal center ({cx}, {cy}) not centered in {vw}x{vh}"
+        );
+    }
+}
+
+fn assert_modal_visible_across_view(rt: &Panel, size: (f32, f32), context: &str) {
+    for key in [
+        "displays-revert-safety-banner",
+        "displays-revert-keep",
+        "displays-revert-now",
+    ] {
+        assert_rect_inside_and_centered(rt, key, size, context);
+    }
+}
+
+fn scroll_and_apply_dp1_rotation(rt: &mut Panel, context: &str) {
+    let _ = rt.update_state(|state, tx| {
+        state.select_display("DP-1");
+        state.update_display_draft("DP-1", |out| out.transform = 1);
+        tx.scroll_into_view_in("settings-page-scroll", "displays-apply-changes");
+        true
+    });
+    step_expect_frame(rt, &format!("{context}: scrolled to apply"));
+    rt.runtime_mut().settle_all();
+    step_expect_frame(rt, &format!("{context}: settled scroll"));
+    click_control(rt, "displays-apply-changes", &format!("{context}: apply"));
+    rt.runtime_mut().settle_all();
+    step_expect_frame(rt, &format!("{context}: modal opened"));
+}
+
+fn assert_modal_focus_trap(rt: &mut Panel, label: &str) {
+    assert_eq!(
+        focused_element_key(rt).as_deref(),
+        Some("displays-revert-keep"),
+        "{label}: focus must move into confirmation modal on Apply"
+    );
+    send_key(rt, KeyEvent::from(Key::Tab), &format!("{label}: tab 1"));
+    assert_eq!(
+        focused_element_key(rt).as_deref(),
+        Some("displays-revert-now"),
+        "{label}: Tab must move focus to Revert Now"
+    );
+    send_key(rt, KeyEvent::from(Key::Tab), &format!("{label}: tab 2"));
+    assert_eq!(
+        focused_element_key(rt).as_deref(),
+        Some("displays-revert-keep"),
+        "{label}: Tab must trap and wrap back to Keep Changes"
+    );
+    send_key(
+        rt,
+        KeyEvent {
+            key: Key::Tab,
+            mods: Mods {
+                shift: true,
+                ..Mods::default()
+            },
+        },
+        &format!("{label}: shift+tab"),
+    );
+    assert_eq!(
+        focused_element_key(rt).as_deref(),
+        Some("displays-revert-now"),
+        "{label}: Shift+Tab must trap and wrap to Revert Now"
+    );
+}
+
+#[test]
+fn displays_keep_changes_modal_stays_centered_and_keyboard_accessible() {
+    let viewports = [
+        ("960x720", (SETTINGS_WIDTH, SETTINGS_HEIGHT)),
+        ("760x520", (MIN_WIDTH, MIN_HEIGHT)),
+    ];
+    for (label, size) in viewports {
+        let (host, mut rt) = open_page_at_size(SettingsPage::Displays, size);
+        step_expect_frame(&mut rt, &format!("{label}: initial"));
+
+        scroll_and_apply_dp1_rotation(&mut rt, label);
+        assert_eq!(persisted_dp(&host, label).transform, 1);
+        assert_eq!(
+            rt.inspect_state(|s| s.display_revert_pending.as_ref().map(|p| p.remaining_secs)),
+            Some(DISPLAY_REVERT_TIMEOUT_SECS)
+        );
+        assert_modal_visible_across_view(&rt, size, &format!("{label}: initial modal"));
+        assert_modal_focus_trap(&mut rt, label);
+
+        dispatch_pointer_button(&mut rt, 8.0, 8.0, PointerButton::Primary, true);
+        step_expect_frame(&mut rt, &format!("{label}: scrim click down"));
+        dispatch_pointer_button(&mut rt, 8.0, 8.0, PointerButton::Primary, false);
+        step_expect_frame(&mut rt, &format!("{label}: scrim click up"));
+        assert!(
+            rt.inspect_state(|s| s.display_revert_pending.is_some()),
+            "{label}: clicking outside must not dismiss confirmation modal"
+        );
+
+        let _ = rt.update_state(|state, _| {
+            state.navigate_to(SettingsPage::Appearance);
+            true
+        });
+        step_expect_frame(&mut rt, &format!("{label}: switched to Appearance"));
+        assert_modal_visible_across_view(&rt, size, &format!("{label}: across pages"));
+
+        send_key(
+            &mut rt,
+            KeyEvent::from(Key::Escape),
+            &format!("{label}: escape reverts"),
+        );
+        assert!(rt.inspect_state(|s| s.display_revert_pending.is_none()));
+        assert!(!rt.inspect_state(|s| s.should_close));
+        assert_eq!(
+            persisted_dp(&host, &format!("{label}: after escape")).transform,
+            0,
+            "{label}: Escape must revert display changes"
+        );
+    }
+}
+
+#[test]
+fn displays_keep_changes_modal_accept_and_timeout() {
+    let (host, mut rt) = open_page_at_size(SettingsPage::Displays, (MIN_WIDTH, MIN_HEIGHT));
+    step_expect_frame(&mut rt, "accept/timeout: initial");
+
+    scroll_and_apply_dp1_rotation(&mut rt, "accept");
+    assert_eq!(
+        focused_element_key(&rt).as_deref(),
+        Some("displays-revert-keep")
+    );
+    send_key(&mut rt, KeyEvent::from(Key::Enter), "accept: enter");
+    assert!(rt.inspect_state(|s| s.display_revert_pending.is_none()));
+    assert_eq!(persisted_dp(&host, "after accept").transform, 1);
+    render_without_revert_banner(&mut rt, "after accept");
+
+    let _ = rt.update_state(|state, tx| {
+        state.update_display_draft("DP-1", |out| out.transform = 2);
+        tx.scroll_into_view_in("settings-page-scroll", "displays-apply-changes");
+        true
+    });
+    step_expect_frame(&mut rt, "timeout: scrolled");
+    rt.runtime_mut().settle_all();
+    step_expect_frame(&mut rt, "timeout: settled");
+    click_control(&mut rt, "displays-apply-changes", "timeout: apply");
+    assert_eq!(persisted_dp(&host, "timeout applied").transform, 2);
+
+    let _ = rt.update_state(|state, _| {
+        let future = Instant::now() + Duration::from_secs(u64::from(DISPLAY_REVERT_TIMEOUT_SECS));
+        assert!(state.tick_display_revert_countdown(future));
+        true
+    });
+    assert!(rt.inspect_state(|s| s.display_revert_pending.is_none()));
+    assert_eq!(
+        persisted_dp(&host, "after timeout").transform,
+        1,
+        "countdown timeout must revert to previously kept configuration"
+    );
+    render_without_revert_banner(&mut rt, "after timeout");
+}

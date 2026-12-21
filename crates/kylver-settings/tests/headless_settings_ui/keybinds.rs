@@ -456,3 +456,320 @@ fn press_search_while_recording(rt: &mut Panel) {
     dispatch_pointer_button(rt, 125.0, 68.0, PointerButton::Primary, false);
     step_recording(rt);
 }
+
+fn rendered_row_texts(rt: &Panel, id: &str) -> Vec<String> {
+    let elements = rt.runtime().elements();
+    let row_key = format!("settings-row-{id}");
+    let row_path = elements
+        .iter()
+        .find(|e| !e.exiting && e.key.as_deref() == Some(row_key.as_str()))
+        .map(|e| e.path.clone())
+        .unwrap_or_else(|| panic!("missing rendered row {row_key}"));
+    let prefix = format!("{row_path}/");
+    elements
+        .iter()
+        .filter(|e| !e.exiting && e.path.starts_with(&prefix))
+        .filter_map(|e| e.text.clone())
+        .collect()
+}
+
+fn rendered_reset_disabled(rt: &Panel, id: &str) -> bool {
+    let reset_key = format!("keybind-reset-{id}");
+    rt.runtime()
+        .elements()
+        .into_iter()
+        .find(|e| !e.exiting && e.key.as_deref() == Some(reset_key.as_str()))
+        .unwrap_or_else(|| panic!("missing reset button {reset_key}"))
+        .disabled
+}
+
+fn rendered_disabled_badge(rt: &Panel, id: &str) -> Option<String> {
+    let elements = rt.runtime().elements();
+    let badge_key = format!("keybind-disabled-badge-{id}");
+    let badge_path = elements
+        .iter()
+        .find(|e| !e.exiting && e.key.as_deref() == Some(badge_key.as_str()))
+        .map(|e| e.path.clone())?;
+    let prefix = format!("{badge_path}/");
+    elements
+        .iter()
+        .find(|e| !e.exiting && e.path.starts_with(&prefix) && e.text.is_some())
+        .and_then(|e| e.text.clone())
+}
+
+struct RowExpect<'a> {
+    reset_disabled: bool,
+    badge: Option<&'a str>,
+    desc: &'a str,
+    forbidden: &'a [&'a str],
+}
+
+fn assert_row(rt: &Panel, id: &str, expect: RowExpect<'_>) {
+    assert_eq!(
+        rendered_reset_disabled(rt, id),
+        expect.reset_disabled,
+        "{id}: unexpected reset button disabled state"
+    );
+    assert_eq!(
+        rendered_disabled_badge(rt, id).as_deref(),
+        expect.badge,
+        "{id}: unexpected disabled warning badge"
+    );
+    let texts = rendered_row_texts(rt, id);
+    assert!(
+        texts.iter().any(|t| t.contains(expect.desc)),
+        "{id}: expected text containing `{}`, got {texts:?}",
+        expect.desc
+    );
+    for forbidden in expect.forbidden {
+        assert!(
+            texts.iter().all(|t| !t.contains(forbidden)),
+            "{id}: unexpected text containing `{forbidden}`, got {texts:?}"
+        );
+    }
+}
+
+fn set_and_step(rt: &mut Panel, id: &str, chord: &str) {
+    let _ = rt.update_state(|state, _| {
+        state.set_keybind(id, chord);
+        true
+    });
+    step_recording(rt);
+}
+
+fn reset_and_step(rt: &mut Panel, id: &str) {
+    let _ = rt.update_state(|state, _| {
+        state.reset_keybind(id);
+        true
+    });
+    step_recording(rt);
+}
+
+fn assert_entry_override(
+    entry: &kylver_settings::KeybindEntry,
+    chord: &str,
+    disabled_aliases: &[&str],
+    disabled_default: Option<&str>,
+) {
+    assert_eq!(
+        (
+            entry.current_chord.as_str(),
+            entry.active_aliases.as_slice(),
+            entry.disabled_aliases(),
+            entry.disabled_default_chord(),
+            entry.overridden,
+        ),
+        (
+            chord,
+            &[][..],
+            disabled_aliases.to_vec(),
+            disabled_default,
+            true,
+        )
+    );
+}
+
+fn assert_close_default(rt: &mut Panel) {
+    rt.inspect_state(|s| {
+        let close = keybind(s, "window_close");
+        assert_eq!(
+            (
+                close.current_chord.as_str(),
+                close.active_aliases.as_slice(),
+                close.disabled_aliases(),
+                close.disabled_default_chord(),
+                close.overridden,
+            ),
+            ("Mod+W", &["Mod+Q".to_owned()][..], Vec::new(), None, false,)
+        );
+        assert!(kylver_settings::pages::keybinds::matches_search(s, "mod+q"));
+    });
+    assert_row(
+        rt,
+        "window_close",
+        RowExpect {
+            reset_disabled: true,
+            badge: None,
+            desc: "Also: Mod + Q.",
+            forbidden: &["Disabled"],
+        },
+    );
+}
+
+fn assert_close_alias_conflict(rt: &mut Panel) {
+    set_and_step(rt, "launcher_toggle", "Mod+Q");
+    rt.inspect_state(|s| {
+        let launcher = keybind(s, "launcher_toggle");
+        let close = keybind(s, "window_close");
+        assert_eq!(
+            (
+                launcher.conflict_with.as_slice(),
+                close.conflict_with.as_slice()
+            ),
+            (
+                &["window_close".to_owned()][..],
+                &["launcher_toggle".to_owned()][..]
+            )
+        );
+    });
+
+    set_and_step(rt, "window_close", "Mod+W");
+    rt.inspect_state(|s| {
+        let launcher = keybind(s, "launcher_toggle");
+        let close = keybind(s, "window_close");
+        assert!(launcher.conflict_with.is_empty() && close.conflict_with.is_empty());
+        assert!(close.overridden);
+    });
+    assert_row(
+        rt,
+        "window_close",
+        RowExpect {
+            reset_disabled: false,
+            badge: Some("Alias disabled"),
+            desc: "Disabled alias: Mod + Q.",
+            forbidden: &["Also:"],
+        },
+    );
+}
+
+#[test]
+fn explicit_default_chord_marks_alias_disabled_enables_reset_and_tracks_alias_conflicts() {
+    let (_host, mut rt) = open_page(SettingsPage::Keybinds);
+    step_recording(&mut rt);
+
+    assert_close_default(&mut rt);
+
+    set_and_step(&mut rt, "window_close", "Mod+W");
+    rt.inspect_state(|s| {
+        assert_entry_override(keybind(s, "window_close"), "Mod+W", &["Mod+Q"], None);
+        assert!(kylver_settings::pages::keybinds::matches_search(s, "mod+q"));
+    });
+    assert_row(
+        &rt,
+        "window_close",
+        RowExpect {
+            reset_disabled: false,
+            badge: Some("Alias disabled"),
+            desc: "Disabled alias: Mod + Q.",
+            forbidden: &["Also:", "Disabled default"],
+        },
+    );
+
+    reset_and_step(&mut rt, "window_close");
+    assert_close_default(&mut rt);
+    assert_close_alias_conflict(&mut rt);
+}
+
+#[test]
+fn alias_chord_override_excludes_active_alias_and_notes_dropped_default() {
+    let (_host, mut rt) = open_page(SettingsPage::Keybinds);
+    step_recording(&mut rt);
+
+    // Overriding a single-alias action to its alias chord drops the primary default only.
+    for chord in ["Mod+Q", "super+q"] {
+        set_and_step(&mut rt, "window_close", chord);
+        rt.inspect_state(|s| {
+            assert_entry_override(keybind(s, "window_close"), "Mod+Q", &[], Some("Mod+W"));
+        });
+        assert_row(
+            &rt,
+            "window_close",
+            RowExpect {
+                reset_disabled: false,
+                badge: Some("Default disabled"),
+                desc: "Disabled default: Mod + W.",
+                forbidden: &["Disabled alias", "Disabled aliases", "Also:"],
+            },
+        );
+    }
+
+    reset_and_step(&mut rt, "window_close");
+    assert_close_default(&mut rt);
+
+    // Rebinding a single-chord action without aliases shows no disabled warning badge.
+    set_and_step(&mut rt, "launcher_toggle", "Mod+D");
+    rt.inspect_state(|s| {
+        assert_entry_override(keybind(s, "launcher_toggle"), "Mod+D", &[], None);
+    });
+    assert_row(
+        &rt,
+        "launcher_toggle",
+        RowExpect {
+            reset_disabled: false,
+            badge: None,
+            desc: "Open or close the application launcher.",
+            forbidden: &["Disabled"],
+        },
+    );
+}
+
+#[test]
+fn multi_alias_and_raw_alias_overrides_exclude_active_chord() {
+    let (_host, mut rt) = open_page(SettingsPage::Keybinds);
+    step_recording(&mut rt);
+
+    assert_row(
+        &rt,
+        "workspace_up",
+        RowExpect {
+            reset_disabled: true,
+            badge: None,
+            desc: "Also: Mod + Prior, Mod + Page_Up, Mod + U.",
+            forbidden: &["Disabled"],
+        },
+    );
+
+    set_and_step(&mut rt, "workspace_up", "Mod+U");
+    rt.inspect_state(|s| {
+        assert_entry_override(
+            keybind(s, "workspace_up"),
+            "Mod+U",
+            &["Mod+Prior", "Mod+Page_Up"],
+            Some("Mod+Shift+Tab"),
+        );
+    });
+    assert_row(
+        &rt,
+        "workspace_up",
+        RowExpect {
+            reset_disabled: false,
+            badge: Some("Aliases disabled"),
+            desc: "Disabled default: Mod + Shift + Tab. Disabled aliases: Mod + Prior, Mod + Page_Up.",
+            forbidden: &["Mod + U.", "Also:"],
+        },
+    );
+
+    reset_and_step(&mut rt, "workspace_up");
+    assert_row(
+        &rt,
+        "workspace_up",
+        RowExpect {
+            reset_disabled: true,
+            badge: None,
+            desc: "Also: Mod + Prior, Mod + Page_Up, Mod + U.",
+            forbidden: &["Disabled"],
+        },
+    );
+
+    // Raw non-canonical overrides from keybinds.toml still match canonically.
+    let raw_overrides = kylver_luau::KeybindOverrides::from_toml_str(
+        "[bindings]\nwindow_close = \"super+q\"\nworkspace_up = \"super+u\"\n",
+    )
+    .expect("parse raw keybind overrides");
+    let raw_entries = kylver_settings::resolve_keybind_entries(&raw_overrides);
+    let raw_close = raw_entries
+        .iter()
+        .find(|entry| entry.id == "window_close")
+        .expect("window_close entry");
+    assert_entry_override(raw_close, "super+q", &[], Some("Mod+W"));
+    let raw_up = raw_entries
+        .iter()
+        .find(|entry| entry.id == "workspace_up")
+        .expect("workspace_up entry");
+    assert_entry_override(
+        raw_up,
+        "super+u",
+        &["Mod+Prior", "Mod+Page_Up"],
+        Some("Mod+Shift+Tab"),
+    );
+}

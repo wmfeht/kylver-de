@@ -24,7 +24,7 @@ use smithay::{
         },
     },
     reexports::wayland_server::{Resource, backend::ObjectId, protocol::wl_surface::WlSurface},
-    utils::{IsAlive, Serial},
+    utils::{IsAlive, Logical, Point, Serial},
     wayland::seat::WaylandFocus,
     xwayland::X11Surface,
 };
@@ -164,14 +164,34 @@ impl FocusTarget {
         event
     }
 
+    fn adjusted_location(
+        &self,
+        data: &KylverState,
+        base: Point<f64, Logical>,
+        override_pos: Option<Point<f64, Logical>>,
+    ) -> Point<f64, Logical> {
+        let mut loc = override_pos
+            .and_then(|pos| data.transformed_surface_local_for_target(self, pos))
+            .unwrap_or(base);
+        if let Some((sx, sy)) = self.pointer_scale(data) {
+            loc = (loc.x * sx, loc.y * sy).into();
+        }
+        loc
+    }
+
     fn pointer_motion<'a>(
         &self,
         data: &KylverState,
         event: &'a MotionEvent,
     ) -> Cow<'a, MotionEvent> {
-        self.scaled_event(data, event, |e, (sx, sy)| {
-            e.location = (e.location.x * sx, e.location.y * sy).into();
-        })
+        let loc = self.adjusted_location(data, event.location, Some(data.pointer_location));
+        if loc == event.location {
+            Cow::Borrowed(event)
+        } else {
+            let mut owned = event.clone();
+            owned.location = loc;
+            Cow::Owned(owned)
+        }
     }
 }
 
@@ -441,14 +461,21 @@ impl TouchTarget<KylverState> for FocusTarget {
         event: &DownEvent,
         seq: Serial,
     ) {
-        let event = self.scaled_event(data, event, |e, (sx, sy)| {
-            e.location = (e.location.x * sx, e.location.y * sy).into();
-        });
-        self.input(seat, data).send_sequenced(
-            (event.as_ref(), seq),
-            TouchTarget::down,
-            TouchTarget::down,
+        let loc = self.adjusted_location(
+            data,
+            event.location,
+            data.touch_location_for_slot(event.slot),
         );
+        let mut owned;
+        let ev = if loc == event.location {
+            event
+        } else {
+            owned = event.clone();
+            owned.location = loc;
+            &owned
+        };
+        self.input(seat, data)
+            .send_sequenced((ev, seq), TouchTarget::down, TouchTarget::down);
     }
 
     fn up(&self, seat: &Seat<KylverState>, data: &mut KylverState, event: &UpEvent, seq: Serial) {
@@ -463,14 +490,21 @@ impl TouchTarget<KylverState> for FocusTarget {
         event: &TouchMotionEvent,
         seq: Serial,
     ) {
-        let event = self.scaled_event(data, event, |e, (sx, sy)| {
-            e.location = (e.location.x * sx, e.location.y * sy).into();
-        });
-        self.input(seat, data).send_sequenced(
-            (event.as_ref(), seq),
-            TouchTarget::motion,
-            TouchTarget::motion,
+        let loc = self.adjusted_location(
+            data,
+            event.location,
+            data.touch_location_for_slot(event.slot),
         );
+        let mut owned;
+        let ev = if loc == event.location {
+            event
+        } else {
+            owned = event.clone();
+            owned.location = loc;
+            &owned
+        };
+        self.input(seat, data)
+            .send_sequenced((ev, seq), TouchTarget::motion, TouchTarget::motion);
     }
 
     fn frame(&self, seat: &Seat<KylverState>, data: &mut KylverState, seq: Serial) {

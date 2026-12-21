@@ -10,6 +10,8 @@ use kylver_kit::{IconName, KylverLook, bounded_scroll_with_bar};
 use kylver_protocol::ipc::{SyncFileDiff, SyncPreviewReport, SyncTargetPreview};
 use rune::{Color, El, ScrollSpec, col, row, text};
 
+const DIFF_PREVIEW_LINE_LIMIT: usize = 120;
+
 fn panel_header(look: &KylverLook, report: &SyncPreviewReport) -> El {
     let c = &look.kit.c;
 
@@ -55,7 +57,7 @@ pub(super) fn panel(state: &SettingsState, look: &KylverLook, report: &SyncPrevi
         );
     } else {
         for target_preview in &report.targets {
-            body = body.child(preview_target_block(look, target_preview));
+            body = body.child(preview_target_block(state, look, target_preview));
         }
     }
 
@@ -117,7 +119,24 @@ fn target_header(look: &KylverLook, preview: &SyncTargetPreview) -> El {
         ))
 }
 
-fn preview_target_block(look: &KylverLook, preview: &SyncTargetPreview) -> El {
+#[derive(Clone, Copy)]
+struct DiffSlot<'a> {
+    target_id: &'a str,
+    idx: usize,
+    expanded: bool,
+}
+
+impl DiffSlot<'_> {
+    fn key(self, prefix: &str) -> String {
+        format!("{prefix}-{}-{}", self.target_id, self.idx)
+    }
+}
+
+fn preview_target_block(
+    state: &SettingsState,
+    look: &KylverLook,
+    preview: &SyncTargetPreview,
+) -> El {
     let c = &look.kit.c;
     let mut block = col()
         .key(format!("app-sync-preview-target-{}", preview.target_id))
@@ -144,7 +163,12 @@ fn preview_target_block(look: &KylverLook, preview: &SyncTargetPreview) -> El {
     }
 
     for (idx, file) in preview.files.iter().enumerate() {
-        block = block.child(preview_file_diff_block(look, &preview.target_id, idx, file));
+        let slot = DiffSlot {
+            target_id: &preview.target_id,
+            idx,
+            expanded: state.is_sync_diff_expanded(&preview.target_id, idx),
+        };
+        block = block.child(preview_file_diff_block(look, slot, file));
     }
 
     if !preview.gsettings.is_empty() {
@@ -203,12 +227,7 @@ fn planned_operations(
     list
 }
 
-fn preview_file_diff_block(
-    look: &KylverLook,
-    target_id: &str,
-    idx: usize,
-    file: &SyncFileDiff,
-) -> El {
+fn preview_file_diff_block(look: &KylverLook, slot: DiffSlot<'_>, file: &SyncFileDiff) -> El {
     let c = &look.kit.c;
     let mut header = row()
         .w_full()
@@ -233,7 +252,7 @@ fn preview_file_diff_block(
     }
 
     let mut box_col = col()
-        .key(format!("app-sync-diff-{target_id}-{idx}"))
+        .key(slot.key("app-sync-diff"))
         .w_full()
         .min_w(0.0)
         .px(10.0)
@@ -252,32 +271,172 @@ fn preview_file_diff_block(
         .child(header);
 
     if !file.unified_diff.is_empty() {
-        box_col = box_col.child(diff_body(look, &file.unified_diff));
+        box_col = box_col.child(diff_body(look, slot, &file.unified_diff));
     }
     box_col
 }
 
-fn diff_body(look: &KylverLook, diff: &str) -> El {
-    let c = &look.kit.c;
-    let mut diff_lines = col().w_full().min_w(0.0).gap(2.0);
-    for line in diff.lines().take(120) {
-        let color = if line.starts_with("+++") || line.starts_with("---") {
-            c.text_muted
-        } else if line.starts_with('+') {
-            c.success.fg
-        } else if line.starts_with('-') {
-            c.danger.fg
-        } else if line.starts_with("@@") {
-            c.text_accent
-        } else {
-            c.text_muted
-        };
-        diff_lines = diff_lines.child(
-            text(line.to_owned())
-                .font(mono_font(look))
-                .color(color)
-                .wrap(),
-        );
+#[derive(Debug, PartialEq, Eq)]
+struct DiffWindow<'a> {
+    lines: Vec<&'a str>,
+    omitted: usize,
+    total: usize,
+}
+
+fn diff_window<'a>(diff: &'a str, expanded: bool) -> DiffWindow<'a> {
+    let mut iter = diff.lines();
+    let limit = if expanded {
+        usize::MAX
+    } else {
+        DIFF_PREVIEW_LINE_LIMIT
+    };
+    let lines: Vec<&str> = iter.by_ref().take(limit).collect();
+    let omitted = iter.count();
+    let total = lines.len() + omitted;
+    DiffWindow {
+        lines,
+        omitted,
+        total,
     }
-    diff_lines
+}
+
+fn diff_body(look: &KylverLook, slot: DiffSlot<'_>, diff: &str) -> El {
+    let window = diff_window(diff, slot.expanded);
+    let mut diff_lines = col()
+        .key(slot.key("app-sync-diff-lines"))
+        .w_full()
+        .min_w(0.0)
+        .gap(2.0);
+    for line in window.lines {
+        diff_lines = diff_lines.child(diff_line(look, line));
+    }
+    let container = col().w_full().min_w(0.0).child(diff_lines);
+    if window.omitted > 0 {
+        return container.child(diff_toggle_footer(
+            look,
+            slot,
+            omitted_lines_label(window.omitted),
+            "Show full diff",
+        ));
+    }
+    if slot.expanded && window.total > DIFF_PREVIEW_LINE_LIMIT {
+        return container.child(diff_toggle_footer(
+            look,
+            slot,
+            format!("Showing all {} lines", window.total),
+            "Collapse diff",
+        ));
+    }
+    container
+}
+
+fn diff_line(look: &KylverLook, line: &str) -> El {
+    let c = &look.kit.c;
+    let color = if line.starts_with("+++") || line.starts_with("---") {
+        c.text_muted
+    } else if line.starts_with('+') {
+        c.success.fg
+    } else if line.starts_with('-') {
+        c.danger.fg
+    } else if line.starts_with("@@") {
+        c.text_accent
+    } else {
+        c.text_muted
+    };
+    text(line.to_owned())
+        .font(mono_font(look))
+        .color(color)
+        .wrap()
+}
+
+fn omitted_lines_label(omitted: usize) -> String {
+    let noun = if omitted == 1 { "line" } else { "lines" };
+    format!("{omitted} more {noun} omitted")
+}
+
+fn diff_toggle_footer(
+    look: &KylverLook,
+    slot: DiffSlot<'_>,
+    label: String,
+    button_label: &'static str,
+) -> El {
+    let toggle_target = slot.target_id.to_owned();
+    let idx = slot.idx;
+    row()
+        .key(slot.key("app-sync-diff-footer"))
+        .w_full()
+        .mt(4.0)
+        .pt(6.0)
+        .gap(8.0)
+        .flex_wrap()
+        .items_center()
+        .border_sides([1.0, 0.0, 0.0, 0.0], panel_border(look))
+        .child(
+            text(label)
+                .font(row_desc_font(look))
+                .color(look.kit.c.text_muted)
+                .grow(1.0),
+        )
+        .child(action_button(
+            look,
+            slot.key("app-sync-diff-toggle"),
+            button_label,
+            None,
+            false,
+            false,
+            move |s, _| s.toggle_sync_diff_expanded(&toggle_target, idx),
+        ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fmt::Write as _;
+
+    fn make_diff(line_count: usize) -> String {
+        let mut out = String::new();
+        for i in 1..=line_count {
+            writeln!(out, "+line {i}").ok();
+        }
+        out
+    }
+
+    #[test]
+    fn diff_window_keeps_short_and_exact_limit_diffs_untruncated() {
+        for count in [0, 1, 12, DIFF_PREVIEW_LINE_LIMIT] {
+            let diff = make_diff(count);
+            let collapsed = diff_window(&diff, false);
+            assert_eq!(collapsed.lines.len(), count);
+            assert_eq!(collapsed.omitted, 0);
+            assert_eq!(collapsed.total, count);
+
+            let expanded = diff_window(&diff, true);
+            assert_eq!(expanded, collapsed);
+        }
+    }
+
+    #[test]
+    fn diff_window_reports_omitted_count_and_reveals_final_line_when_expanded() {
+        let total = DIFF_PREVIEW_LINE_LIMIT + 25;
+        let diff = make_diff(total);
+
+        let collapsed = diff_window(&diff, false);
+        assert_eq!(collapsed.lines.len(), DIFF_PREVIEW_LINE_LIMIT);
+        assert_eq!(collapsed.omitted, 25);
+        assert_eq!(collapsed.total, total);
+        assert!(!collapsed.lines.contains(&"+line 145"));
+
+        let expanded = diff_window(&diff, true);
+        assert_eq!(expanded.lines.len(), total);
+        assert_eq!(expanded.omitted, 0);
+        assert_eq!(expanded.total, total);
+        assert_eq!(expanded.lines.last(), Some(&"+line 145"));
+    }
+
+    #[test]
+    fn omitted_lines_label_handles_singular_and_plural() {
+        assert_eq!(omitted_lines_label(1), "1 more line omitted");
+        assert_eq!(omitted_lines_label(2), "2 more lines omitted");
+        assert_eq!(omitted_lines_label(25), "25 more lines omitted");
+    }
 }

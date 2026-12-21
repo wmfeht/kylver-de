@@ -2,8 +2,8 @@
 
 use super::{keyed_group_card, mono_pill};
 use crate::controls::{
-    BadgeTone, badge_pill, icon_button, row_desc_font, row_title_font, small_medium_font,
-    switch_control,
+    BadgeTone, action_button, badge_pill, danger_action_button, icon_button, mono_font,
+    row_desc_font, row_title_font, small_medium_font, switch_control,
 };
 use crate::host::SavedNetworkProfile;
 use crate::state::SettingsState;
@@ -67,7 +67,7 @@ pub(super) fn saved_networks_section(
         },
         || static_match.then(|| empty_saved_profiles(look)),
         |idx, profile| {
-            let row = saved_row(look, idx, profile);
+            let row = saved_row(state, look, idx, profile);
             (format!("saved-{idx}-{}", profile.uuid), row)
         },
     );
@@ -89,7 +89,16 @@ fn empty_saved_profiles(look: &KylverLook) -> El {
         )
 }
 
-fn saved_row(look: &KylverLook, idx: usize, profile: &SavedNetworkProfile) -> El {
+fn has_duplicate_name(profiles: &[SavedNetworkProfile], name: &str) -> bool {
+    profiles.iter().filter(|p| p.name == name).take(2).count() > 1
+}
+
+fn saved_row(
+    state: &SettingsState,
+    look: &KylverLook,
+    idx: usize,
+    profile: &SavedNetworkProfile,
+) -> El {
     let c = &look.kit.c;
     let kind_label = format_profile_kind(&profile.kind);
     let subtitle = if profile.autoconnect {
@@ -97,9 +106,38 @@ fn saved_row(look: &KylverLook, idx: usize, profile: &SavedNetworkProfile) -> El
     } else {
         "Manual connection only"
     };
+    let duplicate_name = has_duplicate_name(&state.network.saved_profiles, &profile.name);
+    let confirming = !profile.uuid.trim().is_empty()
+        && state.network_forget_confirm_uuid.as_deref() == Some(profile.uuid.as_str());
+    let show_uuid = duplicate_name || confirming;
 
     let title_line = profile_title(look, &profile.name, kind_label);
-    let controls = saved_controls(look, idx, profile);
+    let mut info = col()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .gap(2.0)
+        .child(title_line)
+        .child(
+            text(subtitle)
+                .font(row_desc_font(look))
+                .color(c.text_muted)
+                .truncate(),
+        );
+    if show_uuid {
+        info = info.child(
+            text(format!("UUID: {}", profile.uuid))
+                .key(format!("network-saved-uuid-{idx}-{}", profile.uuid))
+                .font(mono_font(look))
+                .color(c.text_muted)
+                .truncate(),
+        );
+    }
+    let controls = if confirming {
+        forget_confirmation(look, idx, profile)
+    } else {
+        saved_controls(look, idx, profile, duplicate_name)
+    };
     row()
         .key(format!("network-saved-row-{idx}-{}", profile.uuid))
         .w_full()
@@ -108,21 +146,33 @@ fn saved_row(look: &KylverLook, idx: usize, profile: &SavedNetworkProfile) -> El
         .py(12.0)
         .gap(12.0)
         .items_center()
-        .child(
-            col()
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .gap(2.0)
-                .child(title_line)
-                .child(
-                    text(subtitle)
-                        .font(row_desc_font(look))
-                        .color(c.text_muted)
-                        .truncate(),
-                ),
-        )
+        .child(info)
         .child(controls)
+}
+
+fn forget_confirmation(look: &KylverLook, idx: usize, profile: &SavedNetworkProfile) -> El {
+    let uuid_forget = profile.uuid.clone();
+    row()
+        .key(format!("network-saved-forget-bar-{idx}-{}", profile.uuid))
+        .gap(8.0)
+        .items_center()
+        .child(action_button(
+            look,
+            format!("network-saved-forget-cancel-{idx}-{}", profile.uuid),
+            "Cancel",
+            None,
+            false,
+            false,
+            |s, _| s.cancel_network_forget(),
+        ))
+        .child(danger_action_button(
+            look,
+            format!("network-saved-forget-confirm-{idx}-{}", profile.uuid),
+            "Forget",
+            Some(IconName::Trash),
+            false,
+            move |s, _| s.network_forget(&uuid_forget),
+        ))
 }
 
 fn profile_title(look: &KylverLook, name: &str, kind_label: &str) -> El {
@@ -140,10 +190,20 @@ fn profile_title(look: &KylverLook, name: &str, kind_label: &str) -> El {
         .child(badge_pill(look, kind_label, BadgeTone::Muted))
 }
 
-fn saved_controls(look: &KylverLook, idx: usize, profile: &SavedNetworkProfile) -> El {
+fn saved_controls(
+    look: &KylverLook,
+    idx: usize,
+    profile: &SavedNetworkProfile,
+    duplicate_name: bool,
+) -> El {
     let c = &look.kit.c;
     let uuid_toggle = profile.uuid.clone();
-    let name_forget = profile.name.clone();
+    let uuid_arm = profile.uuid.clone();
+    let forget_label = if duplicate_name {
+        format!("Forget {} ({})", profile.name, profile.uuid)
+    } else {
+        format!("Forget {}", profile.name)
+    };
     row()
         .gap(10.0)
         .items_center()
@@ -168,10 +228,10 @@ fn saved_controls(look: &KylverLook, idx: usize, profile: &SavedNetworkProfile) 
         .child(icon_button(
             look,
             format!("network-saved-forget-{idx}-{}", profile.uuid),
-            format!("Forget {}", profile.name),
+            forget_label,
             IconName::Trash,
             false,
-            move |s, _| s.network_forget(&name_forget),
+            move |s, _| s.arm_network_forget(&uuid_arm),
         ))
 }
 

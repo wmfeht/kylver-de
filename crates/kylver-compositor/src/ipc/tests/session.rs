@@ -124,6 +124,22 @@ fn focus_settings(state: &mut KylverState, tmp: &Path) {
     assert_eq!(decoded, json!({ "op": "focus", "page": "notifications" }));
 }
 
+fn assert_restart_rejected(
+    state: &mut KylverState,
+    mode: ShellOwnershipMode,
+    status: crate::shell_supervisor::SupervisorStatus,
+    expected: &str,
+) {
+    state.sync_shell_supervisor_telemetry(mode, status, 0);
+    let DispatchOutcome::Immediate(ControlResponse::Err { message }) =
+        handle_request(state, ControlRequest::ShellRestart { wait: true })
+    else {
+        panic!("expected Err response for ShellRestart in {mode:?}");
+    };
+    assert_eq!(message, expected);
+    assert!(!state.pending_shell_restart);
+}
+
 #[test]
 fn shell_restart_request_dispatches_across_all_ownership_modes() {
     use kylver_core::Size;
@@ -143,51 +159,135 @@ fn shell_restart_request_dispatches_across_all_ownership_modes() {
     )
     .expect("init KylverState");
 
-    // 1. Disabled mode refuses restart and does not queue a pending restart.
-    state.sync_shell_supervisor_telemetry(
+    assert_restart_rejected(
+        &mut state,
         ShellOwnershipMode::Disabled,
         SupervisorStatus::Disabled,
-        0,
+        "kylver-shell is disabled (--no-shell)",
     );
-    let DispatchOutcome::Immediate(ControlResponse::Err { message }) =
-        handle_request(&mut state, ControlRequest::ShellRestart)
-    else {
-        panic!("expected Err response for ShellRestart in Disabled mode");
-    };
-    assert_eq!(message, "kylver-shell is disabled (--no-shell)");
-    assert!(!state.pending_shell_restart);
-
-    // 2. ExternalSystemd mode returns a clear systemctl hint and does not queue a restart.
-    state.sync_shell_supervisor_telemetry(
+    assert_restart_rejected(
+        &mut state,
         ShellOwnershipMode::ExternalSystemd,
         SupervisorStatus::External,
-        0,
+        "shell is managed externally by systemd; run `systemctl --user restart kylver-shell.service`",
     );
-    let DispatchOutcome::Immediate(ControlResponse::Err { message }) =
-        handle_request(&mut state, ControlRequest::ShellRestart)
-    else {
-        panic!("expected Err response for ShellRestart in ExternalSystemd mode");
-    };
-    assert_eq!(
-        message,
-        "shell is managed externally by systemd; run `systemctl --user restart kylver-shell.service`"
-    );
-    assert!(!state.pending_shell_restart);
 
-    // 3. CompositorOwned mode queues `pending_shell_restart` and responds Ok.
     state.sync_shell_supervisor_telemetry(
         ShellOwnershipMode::CompositorOwned,
         SupervisorStatus::Idle,
         0,
     );
-    let DispatchOutcome::Immediate(ControlResponse::Ok { message, .. }) =
-        handle_request(&mut state, ControlRequest::ShellRestart)
+    let DispatchOutcome::Immediate(ControlResponse::Ok { message, data }) =
+        handle_request(&mut state, ControlRequest::ShellRestart { wait: false })
     else {
-        panic!("expected Ok response for ShellRestart in CompositorOwned mode");
+        panic!("expected Ok response for ShellRestart no-wait in CompositorOwned mode");
     };
-    assert_eq!(message.as_deref(), Some("kylver-shell restarted"));
+    assert_eq!(message.as_deref(), Some("kylver-shell restart requested"));
+    assert_eq!(data, Some(json!({ "status": "queued" })));
     assert!(state.take_pending_shell_restart());
-    assert!(!state.take_pending_shell_restart());
+
+    let DispatchOutcome::ShellRestart { timeout } =
+        handle_request(&mut state, ControlRequest::ShellRestart { wait: true })
+    else {
+        panic!("expected deferred ShellRestart outcome in CompositorOwned mode");
+    };
+    assert_eq!(timeout, SHELL_RESTART_TIMEOUT);
+    assert!(state.take_pending_shell_restart());
+}
+
+fn send_ipc_line(sock_path: &Path, request: &ControlRequest) -> UnixStream {
+    let mut stream = UnixStream::connect(sock_path).expect("connect control socket");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("set read timeout");
+    let mut line = serde_json::to_string(request).expect("serialize request");
+    line.push('\n');
+    stream.write_all(line.as_bytes()).expect("write request");
+    stream.flush().expect("flush request");
+    stream
+}
+
+fn read_ipc_response(stream: UnixStream) -> ControlResponse {
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    reader.read_line(&mut line).expect("read response line");
+    serde_json::from_str(line.trim()).expect("decode ControlResponse")
+}
+
+#[test]
+fn shell_restart_deferred_ipc_reports_failure_and_timeout() {
+    let dir = tempfile::TempDir::new().expect("create tempdir");
+    let sock_path = dir.path().join("kylver-restart-ipc.sock");
+    let mut server = IpcServer::bind(sock_path.clone()).expect("bind IpcServer");
+    let display: Display<KylverState> = Display::new().expect("create Wayland display");
+    let mut state = KylverState::new(
+        display.handle(),
+        "kylver-ipc-shell-restart-deferred".to_owned(),
+        Size::new(1280, 720),
+        false,
+        None,
+        None,
+        None,
+    )
+    .expect("init KylverState");
+    state.sync_shell_supervisor_telemetry(
+        ShellOwnershipMode::CompositorOwned,
+        crate::shell_supervisor::SupervisorStatus::Idle,
+        0,
+    );
+
+    let client = send_ipc_line(&sock_path, &ControlRequest::ShellRestart { wait: true });
+    let _ = server.poll(&mut state);
+    assert!(server.has_pending_restarts());
+    assert!(state.take_pending_shell_restart());
+
+    state.record_shell_restart_failed("failed to restart kylver-shell: missing binary".to_owned());
+    let _ = server.poll(&mut state);
+    assert!(!server.has_pending_restarts());
+    assert_eq!(
+        read_ipc_response(client),
+        ControlResponse::err("failed to restart kylver-shell: missing binary")
+    );
+    assert_eq!(
+        state.shell_restart_phase,
+        crate::state::ShellRestartPhase::Idle
+    );
+
+    let client_wait = send_ipc_line(&sock_path, &ControlRequest::ShellRestart { wait: true });
+    let _ = server.poll(&mut state);
+    assert!(server.has_pending_restarts());
+    assert!(state.take_pending_shell_restart());
+    let seq_before = state.shell.manager_connect_seq();
+    state.record_shell_restart_spawned(seq_before);
+    let _ = server.poll(&mut state);
+    assert!(server.has_pending_restarts());
+
+    state.record_shell_restart_failed(
+        "replacement kylver-shell exited before connecting".to_owned(),
+    );
+    let _ = server.poll(&mut state);
+    assert!(!server.has_pending_restarts());
+    assert_eq!(
+        read_ipc_response(client_wait),
+        ControlResponse::err("replacement kylver-shell exited before connecting")
+    );
+
+    let client_timeout = send_ipc_line(&sock_path, &ControlRequest::ShellRestart { wait: true });
+    let _ = server.poll(&mut state);
+    assert!(state.take_pending_shell_restart());
+    state.record_shell_restart_spawned(state.shell.manager_connect_seq());
+    let expired = server.complete_restarts_at(
+        &mut state,
+        std::time::Instant::now() + SHELL_RESTART_TIMEOUT,
+    );
+    assert!(expired);
+    assert!(!server.has_pending_restarts());
+    assert_eq!(
+        read_ipc_response(client_timeout),
+        ControlResponse::err(
+            "kylver-shell restart requested, but timed out waiting for replacement to connect"
+        )
+    );
 }
 
 #[test]

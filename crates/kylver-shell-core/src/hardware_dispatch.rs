@@ -8,7 +8,8 @@
 //! without spawning external shell scripts or helper binaries.
 
 use kylver_services::{
-    MediaSnapshot, MprisPlayer, PlaybackStatus, ServiceHub, SessionPowerAction,
+    IncomingNotification, MediaSnapshot, MprisPlayer, NotificationUrgency, PlaybackStatus,
+    ServiceHub, SessionPowerAction,
     pipewire::{clamp_volume, volume_to_percent},
 };
 use serde_json::{Value, json};
@@ -56,7 +57,7 @@ pub fn resolve_max_volume(hub: &ServiceHub) -> f64 {
 /// - `"audio"`: `"volume-step"`, `"toggle-mute"`, `"toggle-mic-mute"`
 /// - `"media"`: `"play-pause"`, `"play"`, `"pause"`, `"stop"`, `"next"`, `"previous"` (alias `"prev"`)
 /// - `"brightness"`: `"display-step"`, `"kbd-step"`
-/// - `"notifications"`: `"toggle-dnd"`, `"dismiss-latest"`, `"dismiss-all"`
+/// - `"notifications"`: `"toggle-dnd"`, `"dismiss-latest"`, `"dismiss-all"`, `"notify"`
 /// - `"session"`: `"lock"`, `"logout"`, `"suspend"`, `"reboot"`, `"shutdown"` (alias `"poweroff"`)
 ///
 /// # Errors
@@ -104,7 +105,7 @@ pub fn dispatch_hardware_command_with_volume_cap(
         "audio" => dispatch_audio(hub, action, args, volume_cap),
         "media" => dispatch_media(hub, action),
         "brightness" => dispatch_brightness(hub, action, args),
-        "notifications" => dispatch_notifications(hub, action),
+        "notifications" => dispatch_notifications(hub, action, args),
         "session" => dispatch_session(dispatcher, action, args),
         other => Err(format!("unsupported hardware command target `{other}`")),
     }
@@ -368,7 +369,11 @@ fn dispatch_brightness(hub: &ServiceHub, action: &str, args: &[String]) -> Resul
     }
 }
 
-fn dispatch_notifications(hub: &ServiceHub, action: &str) -> Result<Value, String> {
+fn dispatch_notifications(
+    hub: &ServiceHub,
+    action: &str,
+    args: &[String],
+) -> Result<Value, String> {
     match action {
         "toggle-dnd" | "toggle_dnd" => {
             let dnd = hub.notifications().toggle_dnd();
@@ -391,10 +396,33 @@ fn dispatch_notifications(hub: &ServiceHub, action: &str) -> Result<Value, Strin
                 "ids": ids,
             }))
         }
+        "notify" => dispatch_notification_error(hub, args),
         other => Err(format!(
             "unsupported notifications hardware action `{other}`"
         )),
     }
+}
+
+fn dispatch_notification_error(hub: &ServiceHub, args: &[String]) -> Result<Value, String> {
+    let summary = args
+        .first()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "notifications.notify requires a non-empty summary".to_owned())?;
+    let body = args.get(1).map(|s| s.trim()).unwrap_or_default();
+    let stored = hub.notifications().ingest(IncomingNotification {
+        app_name: "Kylver".to_owned(),
+        app_icon: "dialog-error-symbolic".to_owned(),
+        summary: summary.to_owned(),
+        body: body.to_owned(),
+        urgency: NotificationUrgency::Critical,
+        expire_timeout: 8000,
+        transient: true,
+        category: Some("system.error".to_owned()),
+        ..IncomingNotification::default()
+    });
+    hub.sync_service_snapshots();
+    Ok(json!({ "id": stored.id }))
 }
 
 fn dispatch_session(
@@ -809,6 +837,23 @@ mod tests {
         assert_eq!(all["dismissed_count"], json!(2));
         assert!(hub.notifications().snapshot().active_toasts.is_empty());
         assert!(first_id != second_id);
+
+        assert!(
+            dispatch_hardware_command(&hub, &dispatcher, "notifications", "notify", &[]).is_err()
+        );
+        let notify_args = vec![
+            "No terminal found".to_owned(),
+            "Install foot or set $TERMINAL".to_owned(),
+        ];
+        let notified =
+            dispatch_hardware_command(&hub, &dispatcher, "notifications", "notify", &notify_args)
+                .expect("notify");
+        assert!(notified["id"].as_u64().is_some());
+        let toasts = hub.notifications().snapshot().active_toasts;
+        assert_eq!(toasts.len(), 1);
+        assert_eq!(toasts[0].record.summary, "No terminal found");
+        assert_eq!(toasts[0].record.body_plain, "Install foot or set $TERMINAL");
+        assert_eq!(toasts[0].record.urgency, NotificationUrgency::Critical);
     }
 
     #[test]

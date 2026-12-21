@@ -268,9 +268,17 @@ fn sd_notify_delivers_datagram_to_socket_path() {
 
 #[test]
 fn sync_requests_use_extended_client_read_timeout() {
-    for request in [ControlRequest::Ping, ControlRequest::Status] {
+    for request in [
+        ControlRequest::Ping,
+        ControlRequest::Status,
+        ControlRequest::ShellRestart { wait: false },
+    ] {
         assert_eq!(request_read_timeout(&request), IO_TIMEOUT);
     }
+    assert_eq!(
+        request_read_timeout(&ControlRequest::ShellRestart { wait: true }),
+        SYNC_IO_TIMEOUT
+    );
     assert_eq!(
         request_read_timeout(&ControlRequest::Sync {
             command: SyncCommand::Run {
@@ -281,4 +289,34 @@ fn sync_requests_use_extended_client_read_timeout() {
         SYNC_IO_TIMEOUT
     );
     assert_eq!(SYNC_IO_TIMEOUT, Duration::from_secs(15));
+    for action in [
+        "bluetooth-pair",
+        "bluetooth-connect",
+        "bluetooth-remove",
+        "bluetooth-cancel-pairing",
+    ] {
+        assert_eq!(
+            request_read_timeout(&ControlRequest::ShellDispatch {
+                target: "settings".to_owned(),
+                action: action.to_owned(),
+                args: vec!["AA:BB:CC:DD:EE:FF".to_owned()],
+            }),
+            SYNC_IO_TIMEOUT,
+            "expected extended read timeout for {action}"
+        );
+    }
+    for (target, action) in [
+        ("settings", "bluetooth-status"),
+        ("launcher", "bluetooth-pair"),
+    ] {
+        assert_eq!(
+            request_read_timeout(&ControlRequest::ShellDispatch {
+                target: target.to_owned(),
+                action: action.to_owned(),
+                args: Vec::new(),
+            }),
+            IO_TIMEOUT,
+            "expected default read timeout for {target}/{action}"
+        );
+    }
 }

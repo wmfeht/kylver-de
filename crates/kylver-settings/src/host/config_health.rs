@@ -154,33 +154,125 @@ fn write_timestamped_backup(path: &Path, bytes: &[u8]) -> Result<PathBuf, String
             format!("{file_name}.bak-{stamp}-{attempt}")
         };
         let candidate = parent.join(candidate_name);
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
-            Ok(mut file) => {
-                file.write_all(bytes)
-                    .and_then(|()| file.sync_all())
-                    .map_err(|err| {
-                        let _ = fs::remove_file(&candidate);
-                        format!("Could not write backup {}: {err}", candidate.display())
-                    })?;
-                return Ok(candidate);
-            }
-            Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
-            Err(err) => {
-                return Err(format!(
-                    "Could not create backup {}: {err}",
-                    candidate.display()
-                ));
-            }
+        match write_new_file(&candidate, bytes) {
+            Ok(true) => return Ok(candidate),
+            Ok(false) => continue,
+            Err(err) => return Err(err),
         }
     }
     Err(format!(
         "Could not allocate unique backup filename for {}",
         path.display()
     ))
+}
+
+pub(super) fn create_reset_backup(
+    backup_root: &Path,
+    targets: &[(&str, PathBuf)],
+) -> Result<Option<PathBuf>, String> {
+    let snapshots = read_backup_snapshots(targets)?;
+    if snapshots.is_empty() {
+        return Ok(None);
+    }
+
+    fs::create_dir_all(backup_root).map_err(|err| {
+        format!(
+            "Could not create backup directory {}: {err}",
+            backup_root.display()
+        )
+    })?;
+    let dir = allocate_backup_dir(backup_root)?;
+    if let Err(err) = write_backup_snapshots(&dir, &snapshots) {
+        let _ = fs::remove_dir_all(&dir);
+        return Err(err);
+    }
+    Ok(Some(dir))
+}
+
+fn read_backup_snapshots<'a>(
+    targets: &[(&'a str, PathBuf)],
+) -> Result<Vec<(&'a str, Vec<u8>)>, String> {
+    let mut snapshots = Vec::new();
+    for (name, path) in targets {
+        match fs::read(path) {
+            Ok(bytes) => snapshots.push((*name, bytes)),
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(format!(
+                    "Could not read {} for backup: {err}",
+                    path.display()
+                ));
+            }
+        }
+    }
+    Ok(snapshots)
+}
+
+fn write_backup_snapshots(dir: &Path, snapshots: &[(&str, Vec<u8>)]) -> Result<(), String> {
+    for (name, bytes) in snapshots {
+        let dest = dir.join(name);
+        if !write_new_file(&dest, bytes)? {
+            return Err(format!("Backup file already exists at {}", dest.display()));
+        }
+    }
+    Ok(())
+}
+
+fn allocate_backup_dir(backup_root: &Path) -> Result<PathBuf, String> {
+    let stamp = utc_timestamp_compact(SystemTime::now());
+    for attempt in 0u32..1000 {
+        let name = backup_dir_name(&stamp, attempt);
+        let candidate = backup_root.join(name);
+        if try_create_backup_dir(&candidate)? {
+            return Ok(candidate);
+        }
+    }
+    Err(format!(
+        "Could not allocate unique backup directory in {}",
+        backup_root.display()
+    ))
+}
+
+fn backup_dir_name(stamp: &str, attempt: u32) -> String {
+    if attempt == 0 {
+        format!("reset-{stamp}")
+    } else {
+        format!("reset-{stamp}-{attempt}")
+    }
+}
+
+fn try_create_backup_dir(candidate: &Path) -> Result<bool, String> {
+    match fs::create_dir(candidate) {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => Ok(false),
+        Err(err) => Err(format!(
+            "Could not create backup directory {}: {err}",
+            candidate.display()
+        )),
+    }
+}
+
+fn write_new_file(candidate: &Path, bytes: &[u8]) -> Result<bool, String> {
+    match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(candidate)
+    {
+        Ok(mut file) => {
+            file.write_all(bytes)
+                .and_then(|()| file.sync_all())
+                .map_err(|err| {
+                    let _ = fs::remove_file(candidate);
+                    format!("Could not write backup {}: {err}", candidate.display())
+                })?;
+            Ok(true)
+        }
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => Ok(false),
+        Err(err) => Err(format!(
+            "Could not create backup {}: {err}",
+            candidate.display()
+        )),
+    }
 }
 
 fn utc_timestamp_compact(now: SystemTime) -> String {

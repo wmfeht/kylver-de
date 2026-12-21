@@ -302,13 +302,21 @@ pub(crate) fn poll_shell_supervisor(
     let now = Instant::now();
     let restart_requested = state.take_pending_shell_restart();
     if restart_requested {
+        let connect_seq_before = state.shell.manager_connect_seq();
         match supervisor.force_restart(display_handle, socket_name, extra_env, now) {
-            Ok(()) => info!("restarted supervised kylver-shell via control IPC"),
-            Err(err) => warn!(error = %err, "forced kylver-shell restart failed"),
+            Ok(()) => {
+                info!("spawned replacement kylver-shell via control IPC");
+                state.record_shell_restart_spawned(connect_seq_before);
+            }
+            Err(err) => {
+                warn!(error = %err, "forced kylver-shell restart failed");
+                state.record_shell_restart_failed(format!("failed to restart kylver-shell: {err}"));
+            }
         }
     }
 
     let outcome = supervisor.poll(display_handle, socket_name, extra_env, now);
+    record_restart_exit_failure(state, outcome);
     if notify_systemd && let SupervisorPollOutcome::CircuitOpened { crashes_in_window } = outcome {
         kylver_protocol::ipc::sd_notify_status(&format!(
             "kylver-shell circuit breaker open ({crashes_in_window} crashes); run `kylverctl shell restart`"
@@ -325,6 +333,27 @@ pub(crate) fn poll_shell_supervisor(
         state.push_shell_state_snapshot();
     }
     changed
+}
+
+fn record_restart_exit_failure(state: &mut state::KylverState, outcome: SupervisorPollOutcome) {
+    let state::ShellRestartPhase::WaitingForConnect { connect_seq_before } =
+        &state.shell_restart_phase
+    else {
+        return;
+    };
+    if state.shell.manager_connect_seq() > *connect_seq_before {
+        return;
+    }
+    let message = match outcome {
+        SupervisorPollOutcome::ScheduledRestart { .. } => {
+            "replacement kylver-shell exited before connecting"
+        }
+        SupervisorPollOutcome::CircuitOpened { .. } => {
+            "replacement kylver-shell exited before connecting (circuit breaker open)"
+        }
+        SupervisorPollOutcome::Unchanged | SupervisorPollOutcome::Respawned { .. } => return,
+    };
+    state.record_shell_restart_failed(message.to_owned());
 }
 
 pub(crate) fn spawn_initial_command(cmd: &[String], session_env: &session::SessionEnv) {

@@ -128,6 +128,25 @@ fn monitor_requests_round_trip() {
         MonitorCommand::Revert {
             name: "DP-1".to_owned(),
         },
+        MonitorCommand::ApplyLayout {
+            outputs: vec![crate::ipc::MonitorLayoutEntry {
+                name: "eDP-1".to_owned(),
+                width: Some(1920),
+                height: Some(1080),
+                refresh_mhz: Some(60_000),
+                scale_120: Some(120),
+                transform: Some(1),
+                x: Some(0),
+                y: Some(0),
+                mirror_of: Some(String::new()),
+                enabled: Some(true),
+                vrr: Some(VrrMode::Off),
+                tearing: Some(TearingPolicy::Off),
+                hdr: Some(false),
+                confirm: false,
+                suppress_confirm_popover: true,
+            }],
+        },
     ] {
         assert_round_trip(&ControlRequest::Monitor { command });
     }
@@ -201,7 +220,8 @@ fn shell_requests_round_trip() {
             args: vec!["apps".to_owned()],
         },
         ControlRequest::ShellReload,
-        ControlRequest::ShellRestart,
+        ControlRequest::ShellRestart { wait: true },
+        ControlRequest::ShellRestart { wait: false },
         ControlRequest::Settings { page: None },
         ControlRequest::Settings {
             page: Some("notifications".to_owned()),
@@ -266,13 +286,24 @@ fn input_requests_round_trip() {
 #[test]
 fn shell_restart_wire_format() {
     assert_eq!(
-        serde_json::to_string(&ControlRequest::ShellRestart).expect("serialize shell-restart"),
+        serde_json::to_string(&ControlRequest::ShellRestart { wait: true })
+            .expect("serialize shell-restart"),
         r#"{"cmd":"shell-restart"}"#
     );
     assert_eq!(
         serde_json::from_str::<ControlRequest>(r#"{"cmd":"shell-restart"}"#)
             .expect("deserialize shell-restart"),
-        ControlRequest::ShellRestart
+        ControlRequest::ShellRestart { wait: true }
+    );
+    assert_eq!(
+        serde_json::to_string(&ControlRequest::ShellRestart { wait: false })
+            .expect("serialize shell-restart no-wait"),
+        r#"{"cmd":"shell-restart","wait":false}"#
+    );
+    assert_eq!(
+        serde_json::from_str::<ControlRequest>(r#"{"cmd":"shell-restart","wait":false}"#)
+            .expect("deserialize shell-restart no-wait"),
+        ControlRequest::ShellRestart { wait: false }
     );
 }
 

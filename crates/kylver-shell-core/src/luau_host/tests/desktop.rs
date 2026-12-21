@@ -390,3 +390,61 @@ fn wave8_network_vpn_list_connect_and_disconnect_bridge() {
 
     hub.stop();
 }
+
+#[test]
+fn wallpaper_dirs_open_folder_and_choose_image_bridge() {
+    let dir = TempDir::new().expect("tempdir");
+    let custom_cfg = dir.path().join("custom-cfg/kylver/wallpapers");
+    let custom_pics = dir.path().join("CustomPictures/Wallpapers");
+    let mut paths = kylver_services::ServicePaths::in_dir(dir.path());
+    paths.wallpaper_dirs = vec![
+        custom_cfg.clone(),
+        custom_pics.clone(),
+        PathBuf::from(kylver_services::SYSTEM_WALLPAPERS_DIR),
+    ];
+    let hub = ServiceHub::with_paths(paths);
+    let (tx, rx) = mpsc::channel();
+    let dispatcher = ShellDispatcher::from_mpsc(tx);
+    let popups = Arc::new(Mutex::new(PopupCoordinator::new()));
+    let bridge = RealHostBridge::new(hub.clone(), dispatcher, popups).with_offline_io_sandbox(true);
+
+    let info = bridge
+        .theme_call("kylver.wallpaper-picker", "wallpaper_dirs", Value::Null)
+        .expect("wallpaper_dirs");
+    assert_eq!(info["primary_dir"], json!(custom_cfg.to_string_lossy()));
+    assert_eq!(
+        info["user_dirs"],
+        json!([custom_cfg.to_string_lossy(), custom_pics.to_string_lossy()])
+    );
+    assert_eq!(info["can_open_folder"], json!(true));
+    assert_eq!(info["can_choose_image"], json!(false));
+
+    // choose_wallpaper_image degrades cleanly when portal/bus is unavailable.
+    let choose = bridge
+        .theme_call(
+            "kylver.wallpaper-picker",
+            "choose_wallpaper_image",
+            Value::Null,
+        )
+        .expect("choose_wallpaper_image");
+    assert_eq!(choose["ok"], json!(false));
+    assert_eq!(choose["reason"], json!("portal_unavailable"));
+
+    // open_wallpaper_folder creates the primary user directory and dispatches OpenFile.
+    assert!(!custom_cfg.exists());
+    let open = bridge
+        .theme_call(
+            "kylver.wallpaper-picker",
+            "open_wallpaper_folder",
+            Value::Null,
+        )
+        .expect("open_wallpaper_folder");
+    assert_eq!(open["ok"], json!(true));
+    assert!(custom_cfg.is_dir());
+    assert_eq!(
+        rx.try_recv().expect("OpenFile action"),
+        ShellAction::OpenFile(custom_cfg.to_string_lossy().into_owned())
+    );
+
+    hub.stop();
+}

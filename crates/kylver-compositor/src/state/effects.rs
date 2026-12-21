@@ -94,7 +94,54 @@ pub(super) fn scrub_user_app_env(cmd: &mut std::process::Command) {
         .env_remove("MALLOC_MMAP_THRESHOLD_");
 }
 
+fn is_missing_terminal_spawn(action: &Action, terminal_cmd: &str) -> bool {
+    terminal_cmd.trim().is_empty()
+        && matches!(action, Action::Spawn { program, args } if args.is_empty() && program.trim().is_empty())
+}
+
+fn rewrite_terminal_spawn(action: &mut Action, terminal_cmd: &str) {
+    let Action::Spawn { program, args } = action else {
+        return;
+    };
+    if !args.is_empty() || program != terminal_cmd {
+        return;
+    }
+    if let Some(term) = kylver_core::configured_terminal(program) {
+        *program = term.program;
+        *args = term.launch_args;
+    }
+}
+
 impl KylverState {
+    pub(super) fn resolve_configured_terminal(&self) -> Option<kylver_core::ResolvedTerminal> {
+        kylver_core::configured_terminal(&self.terminal_cmd)
+    }
+
+    pub(super) fn normalize_terminal_spawn(&mut self, action: &mut Action) {
+        if self.core.is_locked() {
+            return;
+        }
+        if is_missing_terminal_spawn(action, &self.terminal_cmd) {
+            self.notify_missing_terminal();
+            return;
+        }
+        rewrite_terminal_spawn(action, &self.terminal_cmd);
+    }
+
+    pub(super) fn notify_missing_terminal(&mut self) {
+        let body = kylver_core::missing_terminal_message();
+        self.notify_terminal_error("No terminal emulator found", &body);
+    }
+
+    fn notify_terminal_error(&mut self, summary: &str, body: &str) {
+        warn!(%summary, %body, "terminal launch failed");
+        if self.shell.is_connected() {
+            let args_json = serde_json::json!([summary, body]).to_string();
+            self.shell
+                .send_hardware_command("notifications", "notify", &args_json);
+        }
+    }
+
     pub(super) fn spawn_process_effect(&mut self, program: &str, args: &[String]) {
         #[cfg(test)]
         self.spawned_commands
@@ -134,6 +181,17 @@ impl KylverState {
             self.xdg_activation_state
                 .remove_token(&XdgActivationToken::from(activation_token));
             warn!(cmd = %program, error = %err, "failed to spawn process");
+            if err.kind() == std::io::ErrorKind::NotFound
+                && self
+                    .resolve_configured_terminal()
+                    .is_some_and(|term| term.program == program)
+            {
+                let body = format!(
+                    "Configured terminal '{program}' was not found. {}",
+                    kylver_core::missing_terminal_message()
+                );
+                self.notify_terminal_error("Terminal launch failed", &body);
+            }
         }
     }
 
@@ -292,20 +350,20 @@ impl KylverState {
             return;
         };
         if meta.terminal {
-            let term = self.terminal_cmd.trim();
-            let term_bin = if term.is_empty() { "foot" } else { term }.to_owned();
-            let mut wrapped_args = Vec::with_capacity(meta.exec_argv.len() + 1);
-            wrapped_args.push("-e".to_owned());
-            wrapped_args.extend(meta.exec_argv.iter().cloned());
+            let Some(term) = self.resolve_configured_terminal() else {
+                self.notify_missing_terminal();
+                return;
+            };
+            let wrapped_args = term.wrap_exec_args(&meta.exec_argv);
             info!(
                 %desktop_id,
                 target_workspace,
                 target_output = ?target_output,
-                terminal = %term_bin,
+                terminal = %term.program,
                 program = %program,
                 "kylver-shell disconnected; launching Terminal=true ghost app via configured terminal fallback"
             );
-            self.spawn_process_effect(&term_bin, &wrapped_args);
+            self.spawn_process_effect(&term.program, &wrapped_args);
             return;
         }
         info!(

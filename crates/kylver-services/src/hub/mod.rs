@@ -8,8 +8,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Duration;
 
-use kylver_protocol::ipc::KeybindSummary;
-
 use crate::{
     BluetoothService, ClipboardHistoryService, Fcitx5Service, IdleService, MediaService,
     MonitorBrightnessService, NetworkService, NotificationService, PipeWireService, PolkitAgent,
@@ -110,11 +108,11 @@ impl Drop for OwnedRuntime {
 
 struct ServiceHubInner {
     state: RwLock<Arc<ShellSnapshot>>,
-    keybinds: RwLock<Vec<KeybindSummary>>,
     subscribers: Mutex<Vec<SubscriberEntry>>,
     clock_seconds_needed: AtomicBool,
     clock_wake: tokio::sync::Notify,
     theme: ThemeService,
+    wallpaper_catalog: Mutex<Vec<PathBuf>>,
     decorations: Mutex<kylver_luau::DecorationPluginRegistry>,
     icon_cache: Arc<XdgIconCache>,
     tray: TrayService,

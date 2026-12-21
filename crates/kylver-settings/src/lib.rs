@@ -38,8 +38,9 @@ pub use host::{
     ExtensionSettingsDescriptor, HdrSettingsSnapshot, InMemorySettingsHost, InputConfigSnapshot,
     KeybindEntry, KylverSettingsHost, LiveSettingsHost, LuauConfigEntry, NetworkSettingsSnapshot,
     NightLightSettings, NotificationsRuntimeStatus, PinnedItemSummary, PowerLockSnapshot,
-    SavedNetworkProfile, SettingsDiagnostics, ThemeCatalogEntry, copy_theme_file_on_edit,
-    default_bar_layout, discover_cursor_themes, discover_cursor_themes_in,
+    ReloadAllReport, ReloadStatus, ReloadSubsystem, ResetGroup, ResetSelection,
+    SavedNetworkProfile, SettingsDiagnostics, SubsystemReloadOutcome, ThemeCatalogEntry,
+    copy_theme_file_on_edit, default_bar_layout, discover_cursor_themes, discover_cursor_themes_in,
     format_theme_display_name, parse_shell_extensions_payload, resolve_keybind_entries,
 };
 pub use instance::{

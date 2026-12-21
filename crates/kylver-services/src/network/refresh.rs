@@ -56,6 +56,11 @@ impl NetworkService {
 
         let saved_conns = fetch_saved_connections(conn).await;
         let active_conns = fetch_active_connections(conn, &active_conn_paths).await;
+        *self
+            .inner
+            .saved_connections
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = saved_conns.clone();
         (next.vpns, next.active_vpn) = reconcile_vpn_connections(&saved_conns, &active_conns);
         next.select_primary();
         next.stats = self.snapshot().stats;
@@ -237,6 +242,15 @@ fn extract_string_value(map: &HashMap<String, OwnedValue>, key: &str) -> Option<
         .filter(|s| !s.is_empty())
 }
 
+fn extract_ssid_value(settings: &HashMap<String, HashMap<String, OwnedValue>>) -> Option<String> {
+    let bytes = settings
+        .get("802-11-wireless")
+        .and_then(|s| s.get("ssid"))
+        .and_then(|v| Vec::<u8>::try_from(v.clone()).ok())?;
+    let ssid = String::from_utf8_lossy(&bytes).trim().to_owned();
+    (!ssid.is_empty()).then_some(ssid)
+}
+
 pub(super) fn parse_saved_connection_settings(
     settings_path: &str,
     settings: &HashMap<String, HashMap<String, OwnedValue>>,
@@ -245,15 +259,17 @@ pub(super) fn parse_saved_connection_settings(
     let uuid = extract_string_value(conn_section, "uuid")?;
     let conn_type = extract_string_value(conn_section, "type")?;
     let name = extract_string_value(conn_section, "id").unwrap_or_else(|| uuid.clone());
+    let ssid = extract_ssid_value(settings);
     Some(SavedConnectionInfo {
         settings_path: settings_path.to_owned(),
         uuid,
         name,
         conn_type,
+        ssid,
     })
 }
 
-async fn fetch_saved_connections(conn: &Connection) -> Vec<SavedConnectionInfo> {
+pub(super) async fn fetch_saved_connections(conn: &Connection) -> Vec<SavedConnectionInfo> {
     let Ok(settings_proxy) =
         Proxy::new(conn, NM_BUS_NAME, NM_SETTINGS_PATH, NM_SETTINGS_INTERFACE).await
     else {

@@ -46,12 +46,17 @@ impl ServiceHub {
         let theme_paths = self.inner.theme.watched_paths().to_vec();
         let mut theme_targets = file_watch_targets(&theme_paths);
         theme_targets.extend(dir_watch_targets(self.inner.theme.themes_dirs()));
-        theme_targets.extend(dir_watch_targets(self.inner.theme.wallpaper_dirs()));
         self.watch(theme_targets, "theme.toml", |inner| {
             let (_, theme_changed) = inner.reload_theme_with_changed();
             if theme_changed {
                 inner.refresh_launcher();
             }
+        });
+
+        let mut wallpaper_targets = Vec::new();
+        add_plugin_dirs(&mut wallpaper_targets, self.inner.theme.wallpaper_dirs());
+        self.watch(wallpaper_targets, "wallpapers", |inner| {
+            let _ = inner.refresh_wallpaper_catalog();
         });
 
         let mut decorations = Vec::new();
@@ -211,14 +216,22 @@ impl ServiceHubInner {
     fn run_background_sync(&self, do_reload: bool) {
         if do_reload {
             if let Err(err) = self.sync.reload_config() {
+                let path = self
+                    .sync
+                    .config_error()
+                    .map(|(p, _)| p.display().to_string());
                 tracing::warn!(target: "kylver_services",
+                    path = path.as_deref().unwrap_or("sync.toml"),
                     error = %err,
-                    "ignoring invalid sync.toml during reload"
+                    "ignoring invalid sync.toml during reload; pausing automatic sync writes"
                 );
             }
             self.sync.reload_plugins();
         }
         let _ = self.input_store.reload();
+        if self.sync.config_error().is_some() {
+            return;
+        }
         let cfg = self.sync.config();
         if !cfg.enabled || !cfg.auto_sync_on_change {
             return;

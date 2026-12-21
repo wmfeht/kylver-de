@@ -109,7 +109,7 @@ fn pin_action(item_id: String, label: String, pinned: bool) -> KitMenuItem {
             .on_select_tx(move |s: &mut StartMenuState, tx: &mut Tx| {
                 s.close_context_menu();
                 if s.unpin_item(&item_id) {
-                    s.status_hint = Some(format!("Unpinned {label}"));
+                    s.set_status_hint(format!("Unpinned {label}"));
                 }
                 tx.focus(QUERY_FIELD_KEY, true);
             })
@@ -120,7 +120,7 @@ fn pin_action(item_id: String, label: String, pinned: bool) -> KitMenuItem {
             .on_select_tx(move |s: &mut StartMenuState, tx: &mut Tx| {
                 s.close_context_menu();
                 if s.pin_item(&item_id) {
-                    s.status_hint = Some(format!("Pinned {label}"));
+                    s.set_status_hint(format!("Pinned {label}"));
                 }
                 tx.focus(QUERY_FIELD_KEY, true);
             })

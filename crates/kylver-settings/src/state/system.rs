@@ -6,7 +6,7 @@ use kylver_services::{EditorTarget, LidCloseAction, NewAutostartSpec, PowerButto
 use rune::TextEdit;
 
 use super::SettingsState;
-use crate::host::ConfigFileKind;
+use crate::host::{ConfigFileKind, ResetGroup, ResetSelection};
 
 impl SettingsState {
     // ── Page 7: System & Integrations ─────────────────────────────────────────
@@ -92,33 +92,91 @@ impl SettingsState {
 
     // ── Page 8: About & Diagnostics ───────────────────────────────────────────
 
-    /// Reloads theme, shell config, extensions, decorations, and workflows across the desktop.
+    /// Reloads compositor, shell, workflows, input, and theme across the desktop.
     pub fn reload_all(&mut self) {
-        self.record_host_result(
-            self.host.reload_all(),
-            Some("Reloaded theme, shell config, extensions, decorations, and workflows".to_owned()),
-        );
+        let report = self.host.reload_all_report();
+        let summary = report.summary_message();
+        if report.has_failures() {
+            tracing::warn!(summary = %summary, "kylver-settings reload_all had failures");
+            self.save_error = Some(summary);
+            self.status_banner = None;
+        } else {
+            self.save_error = None;
+            self.status_banner = Some(summary);
+        }
+        self.last_reload_report = Some(report);
         self.clear_cached_editors();
         self.refresh_from_host();
     }
 
-    /// Arms the two-step `"Reset Defaults"` confirmation on the About page.
+    /// Arms the selective `"Reset Defaults"` confirmation dialog on the About page.
     pub fn arm_reset_all(&mut self) {
+        self.reset_selection = ResetSelection::default();
         self.confirm_reset_all = true;
     }
 
-    /// Cancels the two-step `"Reset Defaults"` confirmation without resetting anything.
+    /// Cancels the `"Reset Defaults"` confirmation dialog without resetting anything.
     pub fn cancel_reset_all(&mut self) {
         self.confirm_reset_all = false;
     }
 
-    /// Executes the full reset only when [`Self::confirm_reset_all`] is armed.
+    pub fn toggle_reset_group(&mut self, group: ResetGroup) {
+        self.reset_selection.toggle(group);
+    }
+
+    pub fn set_reset_group(&mut self, group: ResetGroup, selected: bool) {
+        self.reset_selection.set(group, selected);
+    }
+
+    /// Executes the selected reset only when [`Self::confirm_reset_all`] is armed and at least
+    /// one group is checked.
     pub fn confirm_reset_all_defaults(&mut self) {
         if !self.confirm_reset_all {
             return;
         }
+        let selection = self.reset_selection;
+        if !selection.any_selected() {
+            return;
+        }
         self.confirm_reset_all = false;
-        self.reset_defaults(None);
+        self.reset_selected_defaults(selection);
+    }
+
+    pub fn reset_selected_defaults(&mut self, selection: ResetSelection) {
+        if !selection.any_selected() {
+            return;
+        }
+        self.bar_widget_drag.cancel();
+        self.confirm_reset_bar = false;
+        if selection.shell && !self.guard_config_write(ConfigFileKind::Shell) {
+            return;
+        }
+        if selection.keybinds && !self.guard_config_write(ConfigFileKind::Keybinds) {
+            return;
+        }
+        match self.host.reset_selected_defaults(selection) {
+            Ok(backup_dir) => {
+                let groups = selection.summary_labels().join(", ");
+                let banner = match backup_dir {
+                    Some(dir) => {
+                        format!(
+                            "Reset {groups} to defaults (backup saved to {})",
+                            dir.display()
+                        )
+                    }
+                    None => format!("Reset {groups} to defaults"),
+                };
+                self.save_error = None;
+                self.status_banner = Some(banner);
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "kylver-settings reset_selected_defaults failed");
+                self.save_error = Some(err);
+                self.status_banner = None;
+            }
+        }
+        self.clear_cached_editors();
+        self.refresh_from_host();
     }
 
     /// Opens `target` in the resolved text editor and displays a status banner on success.
@@ -150,12 +208,13 @@ impl SettingsState {
         }
     }
 
-    /// Resets defaults for `scope` (`Some("appearance" | "bar" | "launcher" | "notifications" |
-    /// "keybinds")` or `None` for all).
+    /// Resets defaults for `scope` (`Some("appearance" | "bar" | "bar_layout" | "launcher" |
+    /// "notifications" | "keybinds")` or `None` for all).
     pub fn reset_defaults(&mut self, scope: Option<&str>) {
         self.bar_widget_drag.cancel();
+        self.confirm_reset_bar = false;
         let guarded = match scope {
-            Some("bar" | "launcher" | "notifications") => {
+            Some("bar" | "bar_layout" | "launcher" | "notifications") => {
                 self.guard_config_write(ConfigFileKind::Shell)
             }
             Some("keybinds") => self.guard_config_write(ConfigFileKind::Keybinds),
@@ -168,11 +227,11 @@ impl SettingsState {
         if !guarded {
             return;
         }
-        let label = scope.unwrap_or("all");
-        self.record_host_result(
-            self.host.reset_defaults(scope),
-            Some(format!("Reset {label} settings to defaults")),
-        );
+        let banner = match scope {
+            Some("bar_layout") => "Reset bar widget layout to defaults".to_owned(),
+            other => format!("Reset {} settings to defaults", other.unwrap_or("all")),
+        };
+        self.record_host_result(self.host.reset_defaults(scope), Some(banner));
         self.clear_cached_editors();
         self.refresh_from_host();
     }

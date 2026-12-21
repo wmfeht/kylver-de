@@ -2,7 +2,10 @@
 
 use super::*;
 use kylver_services::{AutostartSource, NewAutostartSpec};
-use kylver_settings::{ExtensionHealth, SingleInstanceServer, try_focus_existing_at};
+use kylver_settings::{
+    ExtensionHealth, ReloadAllReport, ReloadSubsystem, ResetGroup, ResetSelection,
+    SingleInstanceServer, SubsystemReloadOutcome, try_focus_existing_at,
+};
 
 #[test]
 fn single_instance_socket_round_trip_in_tempdir() {
@@ -106,6 +109,7 @@ fn about_page_diagnostics_paths_reload_all_and_two_step_reset_confirmation() {
         for ext in &s.extensions {
             match &ext.health {
                 ExtensionHealth::Active => a += 1,
+                ExtensionHealth::Configured => {}
                 ExtensionHealth::Disabled => d += 1,
                 ExtensionHealth::Error(_) => e += 1,
             }
@@ -127,26 +131,147 @@ fn about_page_diagnostics_paths_reload_all_and_two_step_reset_confirmation() {
     assert_eq!(host.reload_all_calls(), 1);
     assert_eq!(host.recorded_editor_opens().len(), 2);
 
-    // 2. Two-step Reset Defaults confirmation:
-    //    - Confirming while disarmed is a no-op.
-    //    - Arming sets confirm_reset_all without resetting yet.
-    //    - Cancel disarms without resetting.
-    //    - Arm + Confirm resets all defaults and disarms.
+    verify_reset_checklist_disarm_and_empty(&host, &mut rt);
+    verify_reset_checklist_selection_executes(&host, &mut rt);
+}
+
+#[test]
+fn about_page_offline_extensions_and_partial_reload_retry() {
+    let (host, mut rt) = open_page(SettingsPage::About);
+
+    verify_offline_configured_badges(&mut rt);
+    verify_partial_reload_report_and_retry(&host, &mut rt);
+}
+
+fn verify_offline_configured_badges(rt: &mut Panel) {
+    let _ = rt.update_state(|state, _| {
+        for ext in &mut state.extensions {
+            if ext.health == ExtensionHealth::Active {
+                ext.health = ExtensionHealth::Configured;
+            }
+        }
+        true
+    });
+    let _ = step_expect_frame(rt, "about offline configured extensions");
+    assert_rendered_text(rt, "Shell unavailable");
+    assert_rendered_text(rt, "Shell: Unavailable");
+    assert!(
+        rendered_texts(rt)
+            .iter()
+            .any(|t| t.ends_with(" configured")),
+        "missing configured count badge"
+    );
+}
+
+fn verify_partial_reload_report_and_retry(host: &Arc<InMemorySettingsHost>, rt: &mut Panel) {
+    let partial = ReloadAllReport {
+        outcomes: vec![
+            SubsystemReloadOutcome::ok(ReloadSubsystem::Compositor),
+            SubsystemReloadOutcome::unreachable(
+                ReloadSubsystem::Shell,
+                "kylver-shell is not connected",
+            ),
+            SubsystemReloadOutcome::ok(ReloadSubsystem::Workflows),
+            SubsystemReloadOutcome::ok(ReloadSubsystem::Input),
+            SubsystemReloadOutcome::ok(ReloadSubsystem::Theme),
+        ],
+    };
+    host.set_reload_all_report(Some(partial));
+    let _ = rt.update_state(|state, _| {
+        state.reload_all();
+        true
+    });
+    assert_eq!(host.reload_all_calls(), 1);
+    assert!(rt.inspect_state(|s| {
+        s.status_banner.is_none()
+            && s.save_error
+                .as_deref()
+                .is_some_and(|e| e.contains("4/5") && e.contains("shell"))
+            && s.last_reload_report
+                .as_ref()
+                .is_some_and(ReloadAllReport::has_failures)
+    }));
+    let _ = step_expect_frame(rt, "about partial reload report with retry");
+
+    assert_rendered_text(rt, "Retry");
+    assert_rendered_text(rt, "Shell: Unreachable");
+    assert_rendered_text(rt, "Compositor: OK");
+    assert!(
+        has_element_key(rt, "about-reload-retry"),
+        "missing about-reload-retry element"
+    );
+
+    host.set_reload_all_report(None);
+    let _ = rt.update_state(|state, _| {
+        state.reload_all();
+        true
+    });
+    assert_eq!(host.reload_all_calls(), 2);
+    assert!(rt.inspect_state(|s| {
+        s.save_error.is_none()
+            && s.status_banner
+                .as_deref()
+                .is_some_and(|b| b.contains("compositor") && b.contains("theme"))
+            && s.last_reload_report
+                .as_ref()
+                .is_some_and(|r| !r.has_failures())
+    }));
+    let _ = step_expect_frame(rt, "about after retry succeeds");
+    assert!(
+        !has_element_key(rt, "about-reload-retry"),
+        "retry button should hide once reload succeeds"
+    );
+}
+
+fn has_element_key(rt: &Panel, key: &str) -> bool {
+    rt.runtime()
+        .elements()
+        .iter()
+        .any(|el| !el.exiting && el.key.as_deref() == Some(key))
+}
+
+fn rendered_texts(rt: &Panel) -> Vec<String> {
+    rt.runtime()
+        .elements()
+        .into_iter()
+        .filter(|el| !el.exiting)
+        .filter_map(|el| el.text)
+        .collect()
+}
+
+fn assert_rendered_text(rt: &Panel, expected: &str) {
+    let texts = rendered_texts(rt);
+    assert!(
+        texts.iter().any(|text| text == expected),
+        "expected rendered text `{expected}`, got: {texts:?}"
+    );
+}
+
+fn verify_reset_checklist_disarm_and_empty(host: &Arc<InMemorySettingsHost>, rt: &mut Panel) {
     let _ = rt.update_state(|state, _| {
         state.set_keybind("window_close", "Mod+Q");
+        state.set_layout("kylver.scroll");
         state.confirm_reset_all_defaults();
         true
     });
-    assert!(host.reset_defaults_calls().is_empty());
+    assert!(host.reset_selected_calls().is_empty());
 
     let _ = rt.update_state(|state, _| {
         state.arm_reset_all();
         true
     });
     assert!(rt.inspect_state(|s| s.confirm_reset_all));
-    assert!(host.reset_defaults_calls().is_empty());
+    assert_eq!(
+        rt.inspect_state(|s| s.reset_selection),
+        ResetSelection {
+            theme_overrides: true,
+            shell: true,
+            keybinds: true,
+            layouts: false,
+        }
+    );
+    assert!(host.reset_selected_calls().is_empty());
 
-    // Render armed confirmation state ("Confirm Reset" + "Cancel").
     let commit = rt
         .step_frame(0.016, PanelGlassSpec::default())
         .expect("step_frame on About armed reset")
@@ -159,16 +284,72 @@ fn about_page_diagnostics_paths_reload_all_and_two_step_reset_confirmation() {
         true
     });
     assert!(!rt.inspect_state(|s| s.confirm_reset_all));
-    assert!(host.reset_defaults_calls().is_empty());
+    assert!(host.reset_selected_calls().is_empty());
 
+    let _ = rt.update_state(|state, _| {
+        state.arm_reset_all();
+        for group in [
+            ResetGroup::ThemeOverrides,
+            ResetGroup::Shell,
+            ResetGroup::Keybinds,
+        ] {
+            state.toggle_reset_group(group);
+        }
+        assert!(!state.reset_selection.any_selected());
+        state.confirm_reset_all_defaults();
+        true
+    });
+    assert!(rt.inspect_state(|s| s.confirm_reset_all));
+    assert!(host.reset_selected_calls().is_empty());
+}
+
+fn verify_reset_checklist_selection_executes(host: &Arc<InMemorySettingsHost>, rt: &mut Panel) {
     let _ = rt.update_state(|state, _| {
         state.arm_reset_all();
         state.confirm_reset_all_defaults();
         true
     });
     assert!(!rt.inspect_state(|s| s.confirm_reset_all));
-    assert_eq!(host.reset_defaults_calls(), vec![None]);
+    assert_eq!(host.reset_selected_calls(), vec![ResetSelection::default()]);
     assert!(rt.inspect_state(|s| s.keybinds.iter().all(|kb| !kb.overridden)));
+    assert_eq!(
+        rt.inspect_state(|s| s.diagnostics.active_layout.clone()),
+        "kylver.scroll"
+    );
+    assert!(rt.inspect_state(|s| {
+        s.status_banner
+            .as_deref()
+            .is_some_and(|b| b.contains("backup saved to") && !b.contains("layouts.toml"))
+    }));
+
+    let layouts_only = ResetSelection {
+        theme_overrides: false,
+        shell: false,
+        keybinds: false,
+        layouts: true,
+    };
+    let _ = rt.update_state(|state, _| {
+        state.arm_reset_all();
+        state.set_reset_group(ResetGroup::ThemeOverrides, false);
+        state.set_reset_group(ResetGroup::Shell, false);
+        state.set_reset_group(ResetGroup::Keybinds, false);
+        state.set_reset_group(ResetGroup::Layouts, true);
+        state.confirm_reset_all_defaults();
+        true
+    });
+    assert_eq!(
+        host.reset_selected_calls(),
+        vec![ResetSelection::default(), layouts_only]
+    );
+    assert_eq!(
+        rt.inspect_state(|s| s.diagnostics.active_layout.clone()),
+        "kylver.master"
+    );
+    assert!(rt.inspect_state(|s| {
+        s.status_banner
+            .as_deref()
+            .is_some_and(|b| b.contains("layouts.toml") && b.contains("backup saved to"))
+    }));
 }
 
 #[test]

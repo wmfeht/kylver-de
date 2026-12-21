@@ -50,11 +50,20 @@ pub fn view(state: &SettingsState, _cx: &mut Cx<SettingsState>) -> El {
 
     // Always keep `root` wrapped inside a keyed shell so pushing/popping popovers or drag
     // ghost overlays into `menu_layer` never changes tree depth or drops held pointer capture.
-    el().key("kylver-settings-shell")
+    let mut shell = el()
+        .key("kylver-settings-shell")
         .w_full()
         .h_full()
         .child(root)
-        .children(menu_layer)
+        .children(menu_layer);
+
+    if let Some(pending) = &state.display_revert_pending {
+        shell = shell.child(pages::displays::revert_confirmation_modal(look, pending));
+    } else if state.confirm_reset_all {
+        shell = shell.child(pages::about::reset_confirmation_modal(state, look));
+    }
+
+    shell
 }
 
 fn rail_section_font(look: &KylverLook) -> TextStyle {
@@ -312,7 +321,8 @@ fn prepend_banners(state: &SettingsState, look: &KylverLook, content: &mut Vec<E
                 .child(
                     text(banner.clone())
                         .font(row_desc_font(look))
-                        .color(c.text_accent),
+                        .color(c.text_accent)
+                        .wrap(),
                 ),
         );
     }
@@ -332,7 +342,8 @@ fn prepend_banners(state: &SettingsState, look: &KylverLook, content: &mut Vec<E
                 .child(
                     text(err.clone())
                         .font(row_desc_font(look))
-                        .color(c.danger.fg),
+                        .color(c.danger.fg)
+                        .wrap(),
                 ),
         );
     }

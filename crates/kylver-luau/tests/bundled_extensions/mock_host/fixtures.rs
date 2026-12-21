@@ -51,6 +51,8 @@ impl Default for MockHostState {
             themes: themes(),
             active_theme: "tokyo-night".to_owned(),
             preview_theme: None,
+            wallpapers: None,
+            wallpaper_dirs_info: None,
             night_light_enabled: false,
             night_light_kelvin: 4000,
             brightness_dp1: 75,

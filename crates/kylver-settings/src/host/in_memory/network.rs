@@ -27,20 +27,14 @@ pub(in crate::host) fn network_scan(host: &InMemorySettingsHost) -> HostResult {
 pub(in crate::host) fn network_connect(
     host: &InMemorySettingsHost,
     ssid: &str,
-    _passphrase: Option<&str>,
+    passphrase: Option<&str>,
 ) -> HostResult {
     let trimmed = trait_def::ssid(ssid)?;
+    let has_passphrase = passphrase.is_some_and(|s| !s.is_empty());
     let mut g = host.lock();
-    g.network.snapshot.wireless_enabled = true;
-    g.network.snapshot.active_ssid = Some(trimmed.to_owned());
-    let mut matched_strength = 75u8;
-    for ap in &mut g.network.snapshot.access_points {
-        ap.active = ap.ssid == trimmed;
-        if ap.active {
-            matched_strength = ap.strength;
-        }
-    }
-    g.network.snapshot.signal_strength = matched_strength;
+    g.network_connect_calls
+        .push((trimmed.to_owned(), None, has_passphrase));
+    activate_wifi(&mut g.network.snapshot, trimmed);
     if !g.network.saved_profiles.iter().any(|p| p.name == trimmed) {
         g.network.saved_profiles.push(SavedNetworkProfile {
             uuid: format!("wifi-{trimmed}"),
@@ -50,6 +44,52 @@ pub(in crate::host) fn network_connect(
         });
     }
     Ok(())
+}
+
+pub(in crate::host) fn network_connect_profile(
+    host: &InMemorySettingsHost,
+    ssid: &str,
+    uuid: &str,
+    passphrase: Option<&str>,
+) -> HostResult {
+    let trimmed = trait_def::ssid(ssid)?;
+    let trimmed_uuid = uuid.trim();
+    if trimmed_uuid.is_empty() {
+        return Err("Network profile UUID must not be empty".to_owned());
+    }
+    let has_passphrase = passphrase.is_some_and(|s| !s.is_empty());
+    let mut g = host.lock();
+    g.network_connect_calls.push((
+        trimmed.to_owned(),
+        Some(trimmed_uuid.to_owned()),
+        has_passphrase,
+    ));
+    if let Some(err) = g.fail_wifi_connect_for.get(trimmed_uuid) {
+        return Err(err.clone());
+    }
+    if !g
+        .network
+        .saved_profiles
+        .iter()
+        .any(|p| p.uuid == trimmed_uuid)
+    {
+        return Err(format!("Unknown saved network profile `{trimmed_uuid}`"));
+    }
+    activate_wifi(&mut g.network.snapshot, trimmed);
+    Ok(())
+}
+
+fn activate_wifi(snapshot: &mut NetworkSnapshot, ssid: &str) {
+    snapshot.wireless_enabled = true;
+    snapshot.active_ssid = Some(ssid.to_owned());
+    let mut matched_strength = 75u8;
+    for ap in &mut snapshot.access_points {
+        ap.active = ap.ssid == ssid;
+        if ap.active {
+            matched_strength = ap.strength;
+        }
+    }
+    snapshot.signal_strength = matched_strength;
 }
 
 pub(in crate::host) fn network_disconnect(
@@ -69,14 +109,31 @@ pub(in crate::host) fn network_disconnect(
     Ok(())
 }
 
-pub(in crate::host) fn network_forget(host: &InMemorySettingsHost, ssid: &str) -> HostResult {
-    let trimmed = trait_def::ssid(ssid)?;
+pub(in crate::host) fn network_forget(host: &InMemorySettingsHost, uuid: &str) -> HostResult {
+    let trimmed = uuid.trim();
+    if trimmed.is_empty() {
+        return Err("Network profile UUID must not be empty".to_owned());
+    }
     let mut g = host.lock();
-    g.network.saved_profiles.retain(|p| p.name != trimmed);
-    if g.network.snapshot.active_ssid.as_deref() == Some(trimmed) {
+    g.network_forget_calls.push(trimmed.to_owned());
+    let Some(idx) = g
+        .network
+        .saved_profiles
+        .iter()
+        .position(|p| p.uuid == trimmed)
+    else {
+        return Err(format!("Unknown saved network profile `{trimmed}`"));
+    };
+    let removed = g.network.saved_profiles.remove(idx);
+    let still_has_name = g
+        .network
+        .saved_profiles
+        .iter()
+        .any(|p| p.name == removed.name);
+    if !still_has_name && g.network.snapshot.active_ssid.as_deref() == Some(removed.name.as_str()) {
         g.network.snapshot.active_ssid = None;
         for ap in &mut g.network.snapshot.access_points {
-            if ap.ssid == trimmed {
+            if ap.ssid == removed.name {
                 ap.active = false;
             }
         }

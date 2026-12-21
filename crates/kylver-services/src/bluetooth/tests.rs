@@ -330,6 +330,58 @@ async fn slow_device_connect_does_not_block_other_devices_disconnect_or_snapshot
 }
 
 #[tokio::test]
+async fn delayed_pair_allows_cancel_pairing_rejects_duplicate_and_times_out() {
+    let bt = BluetoothService::with_timeouts(BluetoothTimeouts {
+        device_timeout: Duration::from_millis(250),
+        control_timeout: Duration::from_millis(120),
+        ..BluetoothTimeouts::default()
+    });
+    let release = Arc::new(Notify::new());
+    let started = Arc::new(Notify::new());
+    let bt_pair = bt.clone();
+    let rel_pair = Arc::clone(&release);
+    let start_pair = Arc::clone(&started);
+    let pair_task = tokio::spawn(async move {
+        bt_pair
+            .run_guarded_test_device_op("AA:BB:CC:DD:EE:03", DeviceCommand::Pair, async move {
+                start_pair.notify_one();
+                rel_pair.notified().await;
+                Ok(())
+            })
+            .await
+    });
+    started.notified().await;
+
+    let dup = bt
+        .run_guarded_test_device_op("AA:BB:CC:DD:EE:03", DeviceCommand::Pair, async { Ok(()) })
+        .await
+        .expect_err("duplicate Pair on same device must fail fast");
+    assert!(dup.to_string().contains("already in progress"));
+
+    bt.run_unblocked_test_cancel_pairing("AA:BB:CC:DD:EE:03", async { Ok(()) })
+        .await
+        .expect("CancelPairing must bypass active Pair slot");
+
+    release.notify_one();
+    pair_task
+        .await
+        .expect("join pair")
+        .expect("delayed Pair succeeds once");
+    assert_eq!(bt.in_flight_device_ops(), 0);
+
+    let timed_out = bt
+        .run_guarded_test_device_op(
+            "AA:BB:CC:DD:EE:03",
+            DeviceCommand::Pair,
+            std::future::pending::<Result<(), ServiceError>>(),
+        )
+        .await
+        .expect_err("stalled Pair must time out");
+    assert!(timed_out.to_string().contains("Device1.Pair timed out"));
+    assert_eq!(bt.in_flight_device_ops(), 0);
+}
+
+#[tokio::test]
 async fn monitor_recovers_from_absent_daemon_disconnect_and_restart() {
     let bt = BluetoothService::with_timeouts(BluetoothTimeouts {
         signal_debounce: Duration::from_millis(25),

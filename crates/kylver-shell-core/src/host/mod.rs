@@ -307,11 +307,20 @@ struct DeferredShellReply {
     payload: String,
 }
 
+pub(super) struct ClipboardCopyResult {
+    seq: u64,
+    text: String,
+    feedback: String,
+    error: Option<String>,
+}
+
 struct HostRuntime<T: HostTransport> {
     hub: ServiceHub,
     wayland: T,
     dispatcher: ShellDispatcher,
     sync_reply_tx: Option<Sender<DeferredShellReply>>,
+    clipboard_reply_tx: Option<Sender<ClipboardCopyResult>>,
+    clipboard_copy_seq: u64,
     bar_factory: Option<BarDriverFactory>,
     cutouts: DisplayCutouts,
     bar_anchors: Arc<BarAnchorRegistry>,
@@ -350,6 +359,8 @@ struct HostRuntime<T: HostTransport> {
     settings_bin_override: Option<String>,
     #[cfg(test)]
     launched_desktop_apps: Option<LaunchedDesktopAppLog>,
+    #[cfg(test)]
+    clipboard_override: Option<Arc<kylver_services::ClipboardHistoryService>>,
 }
 
 struct ShowTooltipParams {

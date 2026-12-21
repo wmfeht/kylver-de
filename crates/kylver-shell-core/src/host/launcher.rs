@@ -10,10 +10,10 @@ use kylver_services::{annotated_output_path, build_annotate_command};
 
 use crate::surface::PanelRole;
 
-use super::HostRuntime;
 use super::launch::{spawn_annotator, spawn_detached_app};
 use super::panels::guard_panel_call;
 use super::transport::HostTransport;
+use super::{ClipboardCopyResult, HostRuntime};
 
 impl<T: HostTransport> HostRuntime<T> {
     pub(super) fn handle_launcher_command(&mut self, action: &str, route: Option<&str>) {
@@ -149,23 +149,62 @@ impl<T: HostTransport> HostRuntime<T> {
         }));
     }
 
-    pub(super) fn copy_text(&self, text: String, feedback: String) {
+    pub(super) fn copy_text(&mut self, text: String, feedback: String) {
+        self.clipboard_copy_seq = self.clipboard_copy_seq.wrapping_add(1);
+        let seq = self.clipboard_copy_seq;
         let hub = self.hub.clone();
+        #[cfg(test)]
+        let clipboard_override = self.clipboard_override.clone();
+        let reply_tx = self.clipboard_reply_tx.clone();
         let comp = self.latest_snapshot.compositor.raw();
         let wayland_display =
             (!comp.wayland_display.is_empty()).then(|| comp.wayland_display.clone());
         drop(self.hub.spawn_blocking(move || {
-            if let Err(err) = hub.clipboard().copy_text(&text, wayland_display.as_deref()) {
-                tracing::warn!(
-                    target: super::LOG_TARGET,
-                    feedback = %feedback,
-                    error = %err,
-                    "failed to copy text to clipboard"
-                );
-            } else {
-                tracing::debug!(target: super::LOG_TARGET, feedback = %feedback, "copied text to clipboard");
+            #[cfg(test)]
+            let result = match clipboard_override {
+                Some(ref svc) => svc.copy_text(&text, wayland_display.as_deref()),
+                None => hub.clipboard().copy_text(&text, wayland_display.as_deref()),
+            };
+            #[cfg(not(test))]
+            let result = hub.clipboard().copy_text(&text, wayland_display.as_deref());
+            let error = match result {
+                Ok(()) => {
+                    tracing::debug!(target: super::LOG_TARGET, feedback = %feedback, "copied text to clipboard");
+                    None
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        target: super::LOG_TARGET,
+                        feedback = %feedback,
+                        error = %err,
+                        "failed to copy text to clipboard"
+                    );
+                    Some(err.to_string())
+                }
+            };
+            if let Some(tx) = reply_tx {
+                let _ = tx.send(ClipboardCopyResult {
+                    seq,
+                    text,
+                    feedback,
+                    error,
+                });
             }
         }));
+    }
+
+    pub(super) fn handle_clipboard_copy_result(&mut self, result: ClipboardCopyResult) {
+        if result.seq != self.clipboard_copy_seq {
+            return;
+        }
+        let payload = serde_json::json!({
+            "text": result.text,
+            "feedback": result.feedback,
+            "ok": result.error.is_none(),
+            "error": result.error,
+        })
+        .to_string();
+        self.send_launcher_command(LauncherCommand::Other("clipboard-result"), &[payload]);
     }
 
     pub(super) fn run_command(&self, command: &str, terminal: bool) {

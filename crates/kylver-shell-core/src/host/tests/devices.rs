@@ -174,13 +174,39 @@ fn network_commands(host: &mut TestHost) {
             ("network-disconnect", &["wlan0"]),
             ("network-forget", &[]),
             ("network-forget", &["-bad"]),
-            ("network-forget", &["MyWifi"]),
+            ("network-forget", &["bad uuid"]),
+            ("network-forget", &["uuid-1"]),
             ("network-set-autoconnect", &["-bad", "true"]),
             ("network-set-autoconnect", &["uuid-1", "maybe"]),
             ("network-set-autoconnect", &["uuid-1", "true"]),
             ("network-vpn-toggle", &["wg-1", "nope"]),
             ("network-vpn-toggle", &["wg-1", "true"]),
         ],
+    );
+
+    let bad_uuid_err = host
+        .handle_settings_command("network-connect", &args(&["Kylver-5G", "", "--bad"]))
+        .expect_err("invalid saved profile uuid must reject");
+    assert!(
+        bad_uuid_err.contains("invalid connection UUID"),
+        "unexpected error: {bad_uuid_err}"
+    );
+    let offline_saved_err = host
+        .handle_settings_command(
+            "network-connect",
+            &args(&["Kylver-5G", "", "wifi-kylver-0001"]),
+        )
+        .expect_err("offline saved profile connect must fail cleanly");
+    assert!(
+        offline_saved_err.contains("no Wi-Fi device available"),
+        "unexpected error: {offline_saved_err}"
+    );
+    let bad_forget_uuid_err = host
+        .handle_settings_command("network-forget", &args(&["bad uuid"]))
+        .expect_err("invalid forget uuid must reject");
+    assert!(
+        bad_forget_uuid_err.contains("invalid connection UUID"),
+        "unexpected error: {bad_forget_uuid_err}"
     );
 }
 
@@ -216,6 +242,8 @@ fn bluetooth_commands(host: &mut TestHost, hub: &ServiceHub) {
             ("bluetooth-connect", &["AA:BB:CC:DD:EE:FF"]),
             ("bluetooth-disconnect", &["AA:BB:CC:DD:EE:FF"]),
             ("bluetooth-pair", &["AA:BB:CC:DD:EE:FF"]),
+            ("bluetooth-cancel-pairing", &["invalid-mac"]),
+            ("bluetooth-cancel-pairing", &["AA:BB:CC:DD:EE:FF"]),
             ("bluetooth-trust", &["AA:BB:CC:DD:EE:FF", "notbool"]),
             ("bluetooth-trust", &["AA:BB:CC:DD:EE:FF", "true"]),
             ("bluetooth-remove", &["AA:BB:CC:DD:EE:FF"]),

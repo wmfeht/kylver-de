@@ -130,6 +130,7 @@ mod input_touch;
 mod modal_relocation;
 mod modals;
 mod monitor_config;
+mod monitor_layout;
 mod output_color;
 mod outputs;
 mod overview;
@@ -176,8 +177,8 @@ pub use types::{
     ContentResizeAnchor, DndIcon, INACTIVE_WORKSPACE_FRAME_CALLBACK_INTERVAL, InputDeviceContext,
     KylverXdgOutputUserData, MAX_ACTIVATION_TOKEN_AGE, MAX_ACTIVATION_TOKENS,
     MAX_ACTIVATION_TOKENS_PER_CLIENT, SETTINGS_APP_ID, SETTINGS_BIN_NAME, SelectionOrigin,
-    SettingsLaunchOutcome, SurfaceOutputState, VISUAL_BELL_DURATION, XdgOutputManager,
-    client_is_sandboxed, compute_resize_anchor_offset, resolve_settings_binary,
+    SettingsLaunchOutcome, ShellRestartPhase, SurfaceOutputState, VISUAL_BELL_DURATION,
+    XdgOutputManager, client_is_sandboxed, compute_resize_anchor_offset, resolve_settings_binary,
     resolve_settings_binary_with, settings_socket_path, settings_socket_path_with,
     settings_socket_path_with_uid, vt_switch_target,
 };
@@ -277,6 +278,7 @@ pub struct KylverState {
     /// Set to `true` when `ControlRequest::ShellRestart` requests an immediate supervised
     /// `kylver-shell` restart in [`ShellOwnershipMode::CompositorOwned`] mode.
     pub pending_shell_restart: bool,
+    pub shell_restart_phase: ShellRestartPhase,
     /// Unprivileged `kylver_rune_surface_v1` protocol server state for standalone GPU-free
     /// `xdg_toplevel` apps rendering via `memfd` Rune rings.
     pub rune_surfaces: RuneSurfaceState,

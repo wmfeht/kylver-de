@@ -40,6 +40,18 @@ pub(in crate::host) fn bluetooth_pair(host: &LiveSettingsHost, address: &str) ->
     host.shell_action("bluetooth-pair", vec![addr])
 }
 
+pub(in crate::host) fn bluetooth_cancel_pairing(
+    host: &LiveSettingsHost,
+    address: &str,
+) -> HostResult {
+    let addr = trait_def::bluetooth_address(address)?;
+    host.shell_action("bluetooth-cancel-pairing", vec![addr])
+}
+
+pub(in crate::host) const fn bluetooth_mutations_async(_host: &LiveSettingsHost) -> bool {
+    true
+}
+
 pub(in crate::host) fn bluetooth_set_trusted(
     host: &LiveSettingsHost,
     address: &str,

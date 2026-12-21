@@ -309,3 +309,116 @@ fn mutate_config_refuses_malformed_sync_toml_and_preserves_values_after_repair()
     assert_eq!(updated.tone, ThemeTone::Contrast);
     assert_eq!(updated.debounce_ms, 250);
 }
+
+fn assert_config_flags(svc: &SyncService, enabled: bool, auto_sync: bool) {
+    let cfg = svc.config();
+    assert_eq!(cfg.enabled, enabled);
+    assert_eq!(cfg.auto_sync_on_change, auto_sync);
+}
+
+fn assert_config_error_path(svc: &SyncService, expected_path: &Path) {
+    let (err_path, err_msg) = svc.config_error().expect("config error recorded");
+    assert_eq!(err_path, expected_path);
+    assert!(!err_msg.is_empty());
+}
+
+fn setup_kitty_with_sync_toml(fx: &TestFixture, contents: &str) -> (PathBuf, SyncService) {
+    fx.write_plugin(&KITTY);
+    let kitty_dir = fx.xdg.config_home().expect("cfg").join("kitty");
+    fs::create_dir_all(&kitty_dir).expect("mkdir kitty");
+    let theme_file = kitty_dir.join("kylver-theme.conf");
+    fs::create_dir_all(fx.config_path.parent().expect("cfg parent")).expect("mkdir cfg");
+    fs::write(&fx.config_path, contents).expect("write sync.toml");
+    let svc = fx.build_service(
+        MockDetectEnv::default().with_binary("kitty"),
+        Arc::new(MockReloadRunner::new()),
+    );
+    (theme_file, svc)
+}
+
+#[test]
+fn missing_sync_toml_uses_enabled_defaults_without_error() {
+    let fx = TestFixture::new();
+    let svc = fx.build_service(MockDetectEnv::default(), Arc::new(MockReloadRunner::new()));
+
+    assert_config_flags(&svc, true, true);
+    assert!(svc.config_error().is_none());
+    let snap = svc.status_snapshot();
+    assert!((snap.enabled, snap.auto_sync_on_change) == (true, true));
+}
+
+#[test]
+fn cold_start_malformed_sync_toml_pauses_sync_and_restores_opt_out_after_repair() {
+    let fx = TestFixture::new();
+    let (theme_file, svc) = setup_kitty_with_sync_toml(
+        &fx,
+        "enabled = false\nauto_sync_on_change = false\n[unfinished\n",
+    );
+    let inputs = SyncRuntimeInputs::default();
+
+    assert_config_flags(&svc, false, false);
+    assert_config_error_path(&svc, &fx.config_path);
+    assert!(!svc.should_auto_sync(None) && !svc.should_auto_sync(Some("kylver.kitty")));
+    let snap = svc.status_snapshot();
+    assert!((snap.enabled, snap.auto_sync_on_change) == (false, false));
+
+    let report = svc.run(None, false, &inputs).expect("run paused");
+    assert!(report.targets.is_empty());
+    let auto_report = svc
+        .run_if_auto_sync(None, &inputs)
+        .expect("auto run paused");
+    assert!(auto_report.targets.is_empty() && !theme_file.exists());
+
+    fs::write(
+        &fx.config_path,
+        "enabled = false\nauto_sync_on_change = false\n",
+    )
+    .expect("repair opt-out");
+    let repaired = svc.reload_config().expect("reload repaired");
+    assert!((!repaired.enabled, !repaired.auto_sync_on_change) == (true, true));
+    assert!(svc.config_error().is_none());
+    assert_config_flags(&svc, false, false);
+}
+
+#[test]
+fn hot_reload_malformed_sync_toml_retains_last_good_and_pauses_auto_sync() {
+    let fx = TestFixture::new();
+    let (theme_file, svc) = setup_kitty_with_sync_toml(
+        &fx,
+        "enabled = true\nauto_sync_on_change = true\ntone = \"contrast\"\n",
+    );
+    let inputs = SyncRuntimeInputs::default();
+    assert!(svc.should_auto_sync(None));
+
+    fs::write(
+        &fx.config_path,
+        "enabled = false\nauto_sync_on_change = false\n[unfinished\n",
+    )
+    .expect("corrupt sync.toml");
+    assert!(svc.reload_config().is_err());
+
+    assert_config_flags(&svc, true, true);
+    assert_eq!(svc.config().tone, ThemeTone::Contrast);
+    assert_config_error_path(&svc, &fx.config_path);
+    assert!(!svc.should_auto_sync(None));
+    let paused = svc.run_if_auto_sync(None, &inputs).expect("paused");
+    assert!(paused.targets.is_empty() && !theme_file.exists());
+
+    fs::write(
+        &fx.config_path,
+        "enabled = false\nauto_sync_on_change = false\ntone = \"contrast\"\n",
+    )
+    .expect("repair sync.toml");
+    let repaired = svc.reload_config().expect("reload repaired");
+    assert_eq!(repaired.tone, ThemeTone::Contrast);
+    assert_config_flags(&svc, false, false);
+    assert!(svc.config_error().is_none());
+}
+
+#[test]
+fn load_from_path_errors_when_sync_toml_is_a_directory() {
+    let tmp = TempDir::new().expect("tempdir");
+    let dir_path = tmp.path().join("sync.toml");
+    fs::create_dir(&dir_path).expect("mkdir sync.toml");
+    assert!(SyncConfig::load_from_path(&dir_path).is_err());
+}

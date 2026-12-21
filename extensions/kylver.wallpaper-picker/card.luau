@@ -31,6 +31,11 @@ export type WallpaperPickerState = {
 	mode: string,
 	outputs: { string },
 	target_output: string?,
+	wallpaper_dirs: { string },
+	user_wallpaper_dirs: { string },
+	primary_wallpaper_dir: string?,
+	can_choose_image: boolean,
+	can_open_folder: boolean,
 }
 
 export type CardTransform = {

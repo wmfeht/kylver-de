@@ -380,6 +380,16 @@ pub enum SelectionOrigin {
     CompositorPersisted(u64),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ShellRestartPhase {
+    #[default]
+    Idle,
+    WaitingForConnect {
+        connect_seq_before: u64,
+    },
+    Failed(String),
+}
+
 /// Per-client Wayland state attached to each connected client.
 #[derive(Default)]
 pub struct ClientState {

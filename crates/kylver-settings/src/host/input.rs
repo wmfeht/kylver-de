@@ -3,10 +3,11 @@
 //! Cursor discovery and keybinding presentation.
 
 use kylver_luau::{
-    BUILTIN_KEYBINDS, KeybindOverrides, detect_conflicts, format_key_chord, validate_chord,
+    BUILTIN_KEYBINDS, KeybindOverrides, KeybindSpec, detect_conflicts, format_key_chord,
+    validate_chord,
 };
 use kylver_services::default_xdg_icon_dirs;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::PathBuf;
 
@@ -62,32 +63,51 @@ pub fn resolve_keybind_entries(overrides: &KeybindOverrides) -> Vec<KeybindEntry
             let effective = overrides
                 .effective_chord(spec.id, spec.default_chord)
                 .to_owned();
-            let overridden = overrides
-                .bindings
-                .get(spec.id)
-                .is_some_and(|raw| !raw.trim().is_empty() && effective != spec.default_chord);
-            let canonical_chord = validate_chord(&effective)
-                .map(|c| format_key_chord(&c))
-                .unwrap_or_else(|_| effective.clone());
-            let conflict_with = conflicts_by_chord
-                .get(&canonical_chord)
-                .map(|ids| {
-                    ids.iter()
-                        .filter(|other| other.as_str() != spec.id)
-                        .cloned()
-                        .collect()
-                })
-                .unwrap_or_default();
+            let active_aliases = overrides
+                .active_aliases(spec)
+                .iter()
+                .map(|alias| (*alias).to_owned())
+                .collect();
+            let overridden = overrides.is_spec_overridden(spec);
+            let conflict_with = collect_spec_conflicts(&conflicts_by_chord, spec, overrides);
             KeybindEntry {
                 id: spec.id.to_owned(),
                 category: spec.category,
                 label: spec.label.to_owned(),
                 description: spec.description.to_owned(),
                 default_chord: spec.default_chord.to_owned(),
+                default_aliases: spec
+                    .default_aliases
+                    .iter()
+                    .map(|alias| (*alias).to_owned())
+                    .collect(),
                 current_chord: effective,
+                active_aliases,
                 overridden,
                 conflict_with,
             }
         })
         .collect()
+}
+
+fn collect_spec_conflicts(
+    conflicts_by_chord: &BTreeMap<String, Vec<String>>,
+    spec: &KeybindSpec,
+    overrides: &KeybindOverrides,
+) -> Vec<String> {
+    let mut others = BTreeSet::new();
+    for chord in overrides.effective_chords(spec) {
+        let canonical = validate_chord(chord)
+            .map(|c| format_key_chord(&c))
+            .unwrap_or_else(|_| chord.to_owned());
+        let Some(ids) = conflicts_by_chord.get(&canonical) else {
+            continue;
+        };
+        others.extend(
+            ids.iter()
+                .filter(|other| other.as_str() != spec.id)
+                .cloned(),
+        );
+    }
+    others.into_iter().collect()
 }

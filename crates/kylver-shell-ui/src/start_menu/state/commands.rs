@@ -9,9 +9,41 @@ use serde_json::{Value, json};
 use super::routes::{canonical_key_for_resolved, canonical_key_for_route};
 use super::{START_MENU_ID, StartMenuState, ViewMode};
 
+struct ClipboardCopyResultPayload {
+    text: String,
+    feedback: String,
+    ok: bool,
+    error: Option<String>,
+}
+
+impl ClipboardCopyResultPayload {
+    fn parse(raw: &str) -> Result<Self, String> {
+        let value: Value = serde_json::from_str(raw)
+            .map_err(|err| format!("invalid clipboard-result payload: {err}"))?;
+        let text = value["text"]
+            .as_str()
+            .ok_or("clipboard-result missing string `text`")?
+            .to_owned();
+        let feedback = value["feedback"]
+            .as_str()
+            .ok_or("clipboard-result missing string `feedback`")?
+            .to_owned();
+        let ok = value["ok"]
+            .as_bool()
+            .ok_or("clipboard-result missing boolean `ok`")?;
+        let error = value["error"].as_str().map(str::to_owned);
+        Ok(Self {
+            text,
+            feedback,
+            ok,
+            error,
+        })
+    }
+}
+
 impl StartMenuState {
     /// Handles a relayed `launcher_command` (`toggle`, `show`, `summon`, `close`, `hide`,
-    /// `refresh`, `pin`, `unpin`, `status`).
+    /// `refresh`, `pin`, `unpin`, `clipboard-result`, `status`).
     ///
     /// # Errors
     /// Returns an error string when `action` is unrecognized or required arguments are missing.
@@ -35,6 +67,7 @@ impl StartMenuState {
             "refresh" => Ok(self.refresh_command()),
             // Invalid pin arguments return before draining already queued actions.
             "pin" | "unpin" => Ok(self.pin_command(&normalized, route_arg)?),
+            "clipboard-result" => self.clipboard_result_command(route_arg),
             "status" => Ok(self.status_json()),
             other => Err(format!("unknown launcher command `{other}`")),
         };
@@ -119,7 +152,7 @@ impl StartMenuState {
     }
 
     fn refresh_command(&mut self) -> Value {
-        self.status_hint = None;
+        self.clear_status_hint();
         self.rebuild_all();
         json!({
             "panel_id": START_MENU_ID,
@@ -128,6 +161,24 @@ impl StartMenuState {
             "windows": self.launcher.open_windows.len(),
             "recent": self.launcher.recent_files.len(),
         })
+    }
+
+    fn clipboard_result_command(&mut self, arg: Option<&str>) -> Result<Value, String> {
+        let Some(raw) = arg else {
+            return Err("launcher `clipboard-result` requires a JSON payload".to_owned());
+        };
+        let payload = ClipboardCopyResultPayload::parse(raw)?;
+        let outcome = if payload.ok {
+            Ok(())
+        } else {
+            Err(payload.error.as_deref().unwrap_or("clipboard copy failed"))
+        };
+        let applied = self.apply_clipboard_copy_result(&payload.text, &payload.feedback, outcome);
+        Ok(json!({
+            "panel_id": START_MENU_ID,
+            "applied": applied,
+            "ok": payload.ok,
+        }))
     }
 
     fn pin_command(&mut self, action: &str, arg: Option<&str>) -> Result<Value, String> {

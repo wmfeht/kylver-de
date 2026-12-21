@@ -3,10 +3,14 @@
 //! Page 2: Bar — edge position, background style, height scale, floating margins, bar border,
 //! behavior toggles, and interactive 5-zone widget layout builder.
 
+use kylver_kit::{IconName, KylverLook};
 use kylver_services::{BarLayoutConfig, BarZone};
-use rune::{El, Tx, text};
+use rune::{El, Tx, row, text};
 
-use crate::controls::{row_desc_font, section_heading};
+use crate::controls::{
+    RowSpec, action_button, danger_action_button, group_card, option_row, row_desc_font,
+    section_heading,
+};
 use crate::state::SettingsState;
 
 mod options;
@@ -260,7 +264,7 @@ pub(crate) fn zone_visible_for_search(zone: BarZone, entries: &[String], needle:
 }
 
 /// Searchable keywords for global settings search across the Bar page.
-pub const SEARCH_KEYWORDS: &str = "bar position edge top bottom left right background opaque glassy transparent height scale floating margin border decoration shadow glow inherit show status bar monitors monitor display displays single primary specific output target screen multi-monitor workspaces workspace count slots number clock window title fullscreen passthrough display cutouts notch layout zones left center begin end right widgets add remove reorder move drag drop rearrange reset";
+pub const SEARCH_KEYWORDS: &str = "bar position edge top bottom left right background opaque glassy transparent height scale floating margin border decoration shadow glow inherit show status bar monitors monitor display displays single primary specific output target screen multi-monitor workspaces workspace count slots number clock window title fullscreen passthrough display cutouts notch layout zones left center begin end right widgets add remove reorder move drag drop rearrange reset defaults restore confirm cancel";
 
 /// Returns `true` if `needle` (already lowercased) matches any bar setting, connected/target
 /// monitor connector, or placed widget ID.
@@ -325,19 +329,10 @@ pub fn build(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
 
     let layout_cards = zones::zone_builder_sections(state, look, &needle, menu_layer);
     if !layout_cards.is_empty() {
-        out.push(section_heading(look, "BAR LAYOUT (5 ZONES)", first));
-        out.push(
-            text(
-                "Drag widgets by their grip handle to reorder within a zone or drop into any zone, including empty zones. Press Esc or right-click to cancel.",
-            )
-            .key("bar-layout-drag-hint")
-            .font(row_desc_font(look))
-            .color(look.kit.c.text_muted)
-            .pb(10.0)
-            .wrap(),
-        );
-        out.extend(layout_cards);
+        push_layout_section(look, layout_cards, &mut first, &mut out);
     }
+
+    push_reset_section(state, &matches, first, &mut out);
 
     if let Some(active) = state.bar_widget_drag.active.as_ref()
         && active.dragging
@@ -348,5 +343,96 @@ pub fn build(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
     out
 }
 
+fn push_layout_section(
+    look: &KylverLook,
+    layout_cards: Vec<El>,
+    first: &mut bool,
+    out: &mut Vec<El>,
+) {
+    out.push(section_heading(look, "BAR LAYOUT (5 ZONES)", *first));
+    *first = false;
+    out.push(
+        text(
+            "Drag widgets by their grip handle to reorder within a zone or drop into any zone, including empty zones. Press Esc or right-click to cancel.",
+        )
+        .key("bar-layout-drag-hint")
+        .font(row_desc_font(look))
+        .color(look.kit.c.text_muted)
+        .pb(10.0)
+        .wrap(),
+    );
+    out.extend(layout_cards);
+}
+
+fn push_reset_section(
+    state: &SettingsState,
+    matches: &impl Fn(&str) -> bool,
+    first: bool,
+    out: &mut Vec<El>,
+) {
+    if !matches(
+        "bar reset all defaults restore position floating margin background appearance confirm cancel",
+    ) {
+        return;
+    }
+    let look = &state.look;
+    if let Some(card) = reset_all_bar_section(state, look) {
+        out.push(section_heading(look, "RESET", first));
+        out.push(card);
+    }
+}
+
+fn reset_all_bar_section(state: &SettingsState, look: &KylverLook) -> Option<El> {
+    let controls = if state.confirm_reset_bar {
+        row()
+            .gap(8.0)
+            .items_center()
+            .child(action_button(
+                look,
+                "bar-reset-all-cancel".to_owned(),
+                "Cancel",
+                None,
+                false,
+                false,
+                |s, _| s.cancel_reset_bar(),
+            ))
+            .child(danger_action_button(
+                look,
+                "bar-reset-all-confirm".to_owned(),
+                "Confirm Reset",
+                Some(IconName::Trash),
+                false,
+                |s, _| s.confirm_reset_bar_defaults(),
+            ))
+    } else {
+        action_button(
+            look,
+            "bar-reset-all".to_owned(),
+            "Reset All Bar Settings",
+            Some(IconName::Trash),
+            false,
+            false,
+            |s, _| s.arm_reset_bar(),
+        )
+    };
+
+    let desc = if state.confirm_reset_bar {
+        "Confirm resetting position, background, size, floating margins, behavior toggles, and widget layout to defaults."
+    } else {
+        "Restore position, background, size, floating margins, behavior toggles, and widget layout to defaults (requires confirmation)."
+    };
+
+    group_card(
+        look,
+        vec![Some(option_row(
+            look,
+            RowSpec::new("bar-reset-all", "Reset all bar settings", desc),
+            controls,
+        ))],
+    )
+}
+
+#[cfg(test)]
+mod reset_tests;
 #[cfg(test)]
 mod tests;

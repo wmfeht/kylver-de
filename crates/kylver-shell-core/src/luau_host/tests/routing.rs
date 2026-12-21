@@ -145,6 +145,62 @@ fn service_call_routes_notifications_and_clipboard_to_offline_hub() {
     );
 }
 
+#[test]
+fn service_call_marks_notifications_read_and_validates_ids() {
+    let (bridge, hub, _rx) = make_bridge();
+    let ingest = |app: &str, summary: &str| {
+        hub.notifications()
+            .ingest(kylver_services::notifications::IncomingNotification {
+                app_name: app.to_owned(),
+                summary: summary.to_owned(),
+                expire_timeout: -1,
+                ..Default::default()
+            })
+            .id
+    };
+    let first = ingest("Mail", "First");
+    let second = ingest("Chat", "Second");
+    let third = ingest("CI", "Third");
+
+    let marked = bridge
+        .service_call(
+            "notif-ext",
+            ServiceDomain::Notifications,
+            "mark_read",
+            json!({ "id": first }),
+        )
+        .expect("mark_read");
+    assert_eq!(marked, json!(true));
+    assert_eq!(hub.notifications().snapshot().unread_count, 2);
+
+    assert_eq!(
+        bridge
+            .service_call(
+                "notif-ext",
+                ServiceDomain::Notifications,
+                "mark_read_ids",
+                json!({ "ids": [second, third, second] }),
+            )
+            .expect("mark_read_ids"),
+        json!(2)
+    );
+    assert_eq!(hub.notifications().snapshot().unread_count, 0);
+
+    for (method, params) in [
+        ("mark_read", json!({})),
+        ("mark_read", json!({ "id": 0 })),
+        ("mark_read_ids", json!({})),
+        ("mark_read_ids", json!({ "ids": [0] })),
+    ] {
+        assert!(
+            bridge
+                .service_call("notif-ext", ServiceDomain::Notifications, method, params)
+                .is_err(),
+            "expected invalid argument error for {method}"
+        );
+    }
+}
+
 fn check_settings_actions(rx: &mpsc::Receiver<ShellAction>) {
     assert_eq!(
         rx.try_recv().expect("action 1"),

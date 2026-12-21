@@ -258,6 +258,108 @@ fn sync_ipc_relays_command_to_connected_shell_and_returns_deferred_reply() {
     check_relay_timeouts(&mut state);
 }
 
+fn connect_mock_shell(
+    display: &mut smithay::reexports::wayland_server::Display<KylverState>,
+    state: &mut KylverState,
+) -> (
+    Connection,
+    wayland_client::EventQueue<MockSyncShell>,
+    MockSyncShell,
+) {
+    let prev_seq = state.shell.manager_connect_seq();
+    let (srv_sock, cli_sock) = UnixStream::pair().expect("unix socket pair");
+    display
+        .handle()
+        .insert_client(
+            srv_sock,
+            Arc::new(crate::state::ClientState::trusted_shell()),
+        )
+        .expect("insert trusted shell client");
+    let conn = Connection::from_socket(cli_sock).expect("wayland connection");
+    let mut queue = conn.new_event_queue::<MockSyncShell>();
+    let _reg = conn.display().get_registry(&queue.handle(), ());
+    let mut shell = MockSyncShell::default();
+    for _ in 0..10 {
+        let _ = conn.flush();
+        let _ = display.dispatch_clients(state);
+        let _ = display.flush_clients();
+        let _ = queue.dispatch_pending(&mut shell);
+        dispatch_events(&conn, &mut queue, &mut shell);
+        if state.shell.manager_connect_seq() > prev_seq && shell.manager.is_some() {
+            break;
+        }
+    }
+    (conn, queue, shell)
+}
+
+fn send_restart_wait_request(sock_path: &Path) -> UnixStream {
+    let mut client = UnixStream::connect(sock_path).expect("connect control socket");
+    client
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("set read timeout");
+    let mut req =
+        serde_json::to_string(&ControlRequest::ShellRestart { wait: true }).expect("serialize");
+    req.push('\n');
+    client.write_all(req.as_bytes()).expect("write request");
+    client.flush().expect("flush request");
+    client
+}
+
+#[test]
+fn shell_restart_deferred_ipc_waits_for_replacement_manager_bind() {
+    let dir = tempfile::TempDir::new().expect("create tempdir");
+    let sock_path = dir.path().join("kylver-restart-connect.sock");
+    let mut server = IpcServer::bind(sock_path.clone()).expect("bind IpcServer");
+
+    let mut display =
+        smithay::reexports::wayland_server::Display::<KylverState>::new().expect("create display");
+    let mut state = KylverState::new(
+        display.handle(),
+        "wayland-ipc-restart-connect-test".to_owned(),
+        kylver_core::Size::new(1280, 720),
+        false,
+        None,
+        None,
+        None,
+    )
+    .expect("init state");
+    state.headless_mode = true;
+    state.sync_shell_supervisor_telemetry(
+        ShellOwnershipMode::CompositorOwned,
+        crate::shell_supervisor::SupervisorStatus::Running { pid: 1 },
+        0,
+    );
+
+    let _old_shell = connect_mock_shell(&mut display, &mut state);
+    assert!(state.shell.is_connected());
+    let seq_before = state.shell.manager_connect_seq();
+    assert_eq!(seq_before, 1);
+
+    let client = send_restart_wait_request(&sock_path);
+    let _ = server.poll(&mut state);
+    assert!(server.has_pending_restarts());
+    assert!(state.take_pending_shell_restart());
+
+    state.record_shell_restart_spawned(seq_before);
+    let _ = server.poll(&mut state);
+    assert!(server.has_pending_restarts());
+
+    let _new_shell = connect_mock_shell(&mut display, &mut state);
+    assert_eq!(state.shell.manager_connect_seq(), 2);
+
+    let _ = server.poll(&mut state);
+    assert!(!server.has_pending_restarts());
+    let mut line = String::new();
+    BufReader::new(client)
+        .read_line(&mut line)
+        .expect("read restart reply");
+    let resp: ControlResponse = serde_json::from_str(line.trim()).expect("decode reply");
+    assert_eq!(
+        resp,
+        ControlResponse::ok_data("kylver-shell restarted", json!({ "status": "ready" }))
+    );
+}
+
 impl MockSyncShell {
     fn bind(
         &mut self,
@@ -399,6 +501,7 @@ fn check_relay_timeouts(state: &mut KylverState) {
         ),
         DispatchOutcome::Relayed { timeout, .. } if timeout == SHELL_REPLY_TIMEOUT
     ));
+    check_bluetooth_relay_timeouts(state);
     for forbidden in [
         ControlRequest::ShellShow {
             id: SYNC_SHELL_COMMAND_TARGET.to_owned(),
@@ -422,4 +525,38 @@ fn check_relay_timeouts(state: &mut KylverState) {
         };
         assert_eq!(message, "reserved internal shell target");
     }
+}
+
+fn check_bluetooth_relay_timeouts(state: &mut KylverState) {
+    for action in [
+        "bluetooth-pair",
+        "bluetooth-connect",
+        "bluetooth-remove",
+        "bluetooth-cancel-pairing",
+    ] {
+        assert!(matches!(
+            handle_request(
+                state,
+                ControlRequest::ShellDispatch {
+                    target: "settings".to_owned(),
+                    action: action.to_owned(),
+                    args: vec!["AA:BB:CC:DD:EE:FF".to_owned()],
+                },
+            ),
+            DispatchOutcome::Relayed { timeout, .. } if timeout == BLUETOOTH_SHELL_REPLY_TIMEOUT
+        ));
+    }
+    assert!(matches!(
+        handle_request(
+            state,
+            ControlRequest::ShellDispatch {
+                target: "settings".to_owned(),
+                action: "bluetooth-status".to_owned(),
+                args: Vec::new(),
+            },
+        ),
+        DispatchOutcome::Relayed { timeout, .. } if timeout == SHELL_REPLY_TIMEOUT
+    ));
+    assert_eq!(BLUETOOTH_SHELL_REPLY_TIMEOUT, Duration::from_secs(12));
+    assert_eq!(BLUETOOTH_SHELL_REPLY_TIMEOUT, SYNC_SHELL_REPLY_TIMEOUT);
 }

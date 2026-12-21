@@ -219,7 +219,38 @@ local function render_pill_button(
 	})
 end
 
-local function render_mode_controls(state: WallpaperPickerState, modal_ctx: any): any?
+local function build_library_action_pills(state: WallpaperPickerState, corner_radius: number): { any }
+	local pills: { any } = {}
+	if state.can_choose_image then
+		table.insert(
+			pills,
+			render_pill_button(
+				"wp-action:choose-image",
+				"Choose Image",
+				false,
+				"choose_image",
+				nil,
+				corner_radius
+			)
+		)
+	end
+	if state.can_open_folder then
+		table.insert(
+			pills,
+			render_pill_button(
+				"wp-action:open-folder",
+				"Open Folder",
+				false,
+				"open_folder",
+				nil,
+				corner_radius
+			)
+		)
+	end
+	return pills
+end
+
+local function render_mode_controls(state: WallpaperPickerState, modal_ctx: any, mon_w: number): any?
 	local corner_radius: number = if type(modal_ctx.corner_radius) == "number"
 		then modal_ctx.corner_radius
 		else 10
@@ -237,9 +268,22 @@ local function render_mode_controls(state: WallpaperPickerState, modal_ctx: any)
 			)
 		)
 	end
-	local rows: { any } = {
-		ui.row({
-			key = "wp-mode-switch",
+	local mode_row = ui.row({
+		key = "wp-mode-switch",
+		gap = 6,
+		align = "center",
+		justify = "center",
+		padding = { v = 4, h = 8 },
+		radius = resolve_radius(corner_radius, 12),
+		bg = "surface.base",
+		surface_effects = "panel",
+	}, mode_pills)
+
+	local action_pills = build_library_action_pills(state, corner_radius)
+	local rows: { any } = {}
+	if #action_pills > 0 then
+		local action_row = ui.row({
+			key = "wp-library-actions",
 			gap = 6,
 			align = "center",
 			justify = "center",
@@ -247,8 +291,24 @@ local function render_mode_controls(state: WallpaperPickerState, modal_ctx: any)
 			radius = resolve_radius(corner_radius, 12),
 			bg = "surface.base",
 			surface_effects = "panel",
-		}, mode_pills),
-	}
+		}, action_pills)
+		if mon_w >= 600 then
+			table.insert(
+				rows,
+				ui.row({
+					key = "wp-controls-bar",
+					gap = 8,
+					align = "center",
+					justify = "center",
+				}, { mode_row, action_row })
+			)
+		else
+			table.insert(rows, mode_row)
+			table.insert(rows, action_row)
+		end
+	else
+		table.insert(rows, mode_row)
+	end
 
 	if state.mode == "per-monitor" and #state.outputs > 1 then
 		local out_pills: { any } = {
@@ -305,6 +365,71 @@ function Carousel.render(state: WallpaperPickerState, modal_ctx: any): any
 		local corner_radius: number = if type(modal_ctx.corner_radius) == "number"
 			then modal_ctx.corner_radius
 			else 10
+		local hint_dirs = if #state.user_wallpaper_dirs > 0
+			then state.user_wallpaper_dirs
+			else state.wallpaper_dirs
+		local hint_text = if #hint_dirs > 0
+			then "Add images to:\n" .. table.concat(hint_dirs, "\n")
+			else "No wallpaper folders configured."
+		local empty_children: { any } = {
+			ui.text("No wallpapers found", {
+				key = "wp-empty-label",
+				font_size = 15,
+				font_weight = "semibold",
+				color = "text.strong",
+				align = "center",
+			}),
+			ui.text(hint_text, {
+				key = "wp-empty-hint",
+				wrap = true,
+				font_size = 12,
+				color = "text.muted",
+				align = "center",
+			}),
+		}
+		local action_buttons: { any } = {}
+		if state.can_choose_image then
+			table.insert(
+				action_buttons,
+				ui.button({
+					key = "wp-empty-choose",
+					label = "Choose Image",
+					variant = "primary",
+					on_press = "choose_image",
+				})
+			)
+		end
+		if state.can_open_folder then
+			table.insert(
+				action_buttons,
+				ui.button({
+					key = "wp-empty-open-folder",
+					label = "Open Folder",
+					variant = if state.can_choose_image then "default" else "primary",
+					on_press = "open_folder",
+				})
+			)
+		end
+		if #action_buttons > 0 then
+			table.insert(
+				empty_children,
+				ui.row({
+					key = "wp-empty-actions",
+					gap = 8,
+					align = "center",
+					justify = "center",
+				}, action_buttons)
+			)
+		end
+		table.insert(
+			empty_children,
+			ui.button({
+				key = "wp-empty-close",
+				label = "Close",
+				variant = "ghost",
+				on_press = "close_picker",
+			})
+		)
 		return ui.col({
 			key = "wp-empty-state",
 			max_width = math.floor(mon_w * 0.94),
@@ -316,32 +441,15 @@ function Carousel.render(state: WallpaperPickerState, modal_ctx: any): any
 			backdrop_blur = 14,
 			radius = resolve_radius(corner_radius, 12),
 			surface_effects = "panel",
-		}, {
-			ui.text("No wallpapers found", {
-				key = "wp-empty-label",
-				font_size = 15,
-				font_weight = "semibold",
-				color = "text.strong",
-				align = "center",
-			}),
-			ui.text("Add images to:\n~/.config/kylver/wallpapers\nor ~/Pictures/Wallpapers", {
-				key = "wp-empty-hint",
-				wrap = true,
-				font_size = 12,
-				color = "text.muted",
-				align = "center",
-			}),
-			ui.button({
-				key = "wp-empty-close",
-				label = "Close",
-				variant = "ghost",
-				on_press = "close_picker",
-			}),
-		})
+		}, empty_children)
 	end
 
 	local has_output_strip = state.mode == "per-monitor" and #state.outputs > 1
-	local mode_extra_h = RAIL_GAP + 36 + (if has_output_strip then 42 else 0)
+	local has_stacked_actions = mon_w < 600 and (state.can_choose_image or state.can_open_folder)
+	local mode_extra_h = RAIL_GAP
+		+ 36
+		+ (if has_output_strip then 42 else 0)
+		+ (if has_stacked_actions then 42 else 0)
 	local metrics = compute_metrics(mon_w, positive(modal_ctx.monitor_height, 1080), total > 1, mode_extra_h)
 	local hero_w, hero_h = metrics.hero_w, metrics.hero_h
 	local stage_w, stage_h = metrics.stage_w, metrics.stage_h
@@ -389,7 +497,7 @@ function Carousel.render(state: WallpaperPickerState, modal_ctx: any): any
 		table.insert(column_children, dot_rail)
 	end
 
-	local mode_controls = render_mode_controls(state, modal_ctx)
+	local mode_controls = render_mode_controls(state, modal_ctx, mon_w)
 	if mode_controls ~= nil then
 		table.insert(column_children, mode_controls)
 	end

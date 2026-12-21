@@ -26,6 +26,26 @@ pub(in crate::host) fn network_connect(
     host.shell_action("network-connect", args)
 }
 
+pub(in crate::host) fn network_connect_profile(
+    host: &LiveSettingsHost,
+    ssid: &str,
+    uuid: &str,
+    passphrase: Option<&str>,
+) -> HostResult {
+    let trimmed = trait_def::ssid(ssid)?;
+    let trimmed_uuid = uuid.trim();
+    if trimmed_uuid.is_empty() {
+        return Err("Network profile UUID must not be empty".to_owned());
+    }
+    let secret = passphrase.filter(|s| !s.is_empty()).unwrap_or("");
+    let args = vec![
+        trimmed.to_owned(),
+        secret.to_owned(),
+        trimmed_uuid.to_owned(),
+    ];
+    host.shell_action("network-connect", args)
+}
+
 pub(in crate::host) fn network_disconnect(
     host: &LiveSettingsHost,
     iface: Option<&str>,
@@ -38,8 +58,11 @@ pub(in crate::host) fn network_disconnect(
     host.shell_action("network-disconnect", args)
 }
 
-pub(in crate::host) fn network_forget(host: &LiveSettingsHost, ssid: &str) -> HostResult {
-    let trimmed = trait_def::ssid(ssid)?;
+pub(in crate::host) fn network_forget(host: &LiveSettingsHost, uuid: &str) -> HostResult {
+    let trimmed = uuid.trim();
+    if trimmed.is_empty() {
+        return Err("Network profile UUID must not be empty".to_owned());
+    }
     host.shell_action("network-forget", vec![trimmed.to_owned()])
 }
 

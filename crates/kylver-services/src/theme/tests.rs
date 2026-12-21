@@ -145,3 +145,120 @@ fn reload_theme_does_not_notify_theme_slice_when_theme_is_unchanged() {
         "changed reload_theme must notify Theme subscribers"
     );
 }
+
+#[test]
+fn import_wallpaper_copies_deduplicates_avoids_clobber_and_validates() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let src_dir = dir.path().join("downloads");
+    let lib_dir = dir.path().join("config/kylver/wallpapers");
+    fs::create_dir_all(&src_dir).expect("mkdir src");
+
+    let src = src_dir.join("lake.png");
+    fs::write(&src, b"png-data-one").expect("write lake.png");
+
+    let imported = super::import_wallpaper_to_dir(&src, &lib_dir).expect("import first");
+    assert_eq!(
+        imported.parent(),
+        Some(lib_dir.canonicalize().expect("canon lib").as_path())
+    );
+    assert_eq!(fs::read(&imported).expect("read imported"), b"png-data-one");
+
+    // Re-importing the exact same content returns the existing copy without creating duplicates.
+    let repeat = super::import_wallpaper_to_dir(&src, &lib_dir).expect("import repeat");
+    assert_eq!(repeat, imported);
+
+    // Importing a file already inside the library returns it in place.
+    let in_place = super::import_wallpaper_to_dir(&imported, &lib_dir).expect("import in place");
+    assert_eq!(in_place, imported);
+
+    // Moving/removing the original leaves the copied library file intact.
+    fs::remove_file(&src).expect("remove source");
+    assert_eq!(fs::read(&imported).expect("still present"), b"png-data-one");
+
+    // A different file with the same name gets a unique suffix instead of overwriting.
+    let other = src_dir.join("lake.png");
+    fs::write(&other, b"png-data-two").expect("write different lake.png");
+    let second = super::import_wallpaper_to_dir(&other, &lib_dir).expect("import second");
+    assert_ne!(second, imported);
+    assert_eq!(
+        fs::read(&imported).expect("first unchanged"),
+        b"png-data-one"
+    );
+    assert_eq!(fs::read(&second).expect("second written"), b"png-data-two");
+
+    // Unsupported extension is rejected cleanly.
+    let txt = src_dir.join("notes.txt");
+    fs::write(&txt, b"hello").expect("write txt");
+    assert!(super::import_wallpaper_to_dir(&txt, &lib_dir).is_err());
+}
+
+#[test]
+fn decode_file_uri_handles_escapes_localhost_and_rejects_invalid() {
+    use super::decode_file_uri;
+    use std::path::PathBuf;
+
+    assert_eq!(
+        decode_file_uri("file:///home/user/My%20Walls/sunset%231.png"),
+        Some(PathBuf::from("/home/user/My Walls/sunset#1.png"))
+    );
+    assert_eq!(
+        decode_file_uri("file://localhost/tmp/wall.webp"),
+        Some(PathBuf::from("/tmp/wall.webp"))
+    );
+    assert_eq!(decode_file_uri("file://evil.example/a.png"), None);
+    assert_eq!(decode_file_uri("https://example.com/a.png"), None);
+    assert_eq!(decode_file_uri("file:///tmp/bad%00name.png"), None);
+    assert_eq!(decode_file_uri("file:///tmp/trailing%2"), None);
+}
+
+#[test]
+fn service_hub_wallpaper_dirs_and_watcher_refresh_when_image_arrives() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let custom_cfg = dir.path().join("custom-cfg/kylver/wallpapers");
+    let custom_pics = dir.path().join("MyPictures/Wallpapers");
+    let sys_dir = PathBuf::from(super::SYSTEM_WALLPAPERS_DIR);
+
+    let mut paths = crate::ServicePaths::in_dir(dir.path());
+    paths.wallpaper_dirs = vec![custom_cfg.clone(), custom_pics.clone(), sys_dir.clone()];
+
+    let hub = crate::ServiceHub::with_paths(paths);
+    assert_eq!(
+        hub.wallpaper_dirs(),
+        vec![custom_cfg.clone(), custom_pics.clone(), sys_dir]
+    );
+    assert_eq!(
+        hub.user_wallpaper_dirs(),
+        vec![custom_cfg.clone(), custom_pics.clone()]
+    );
+    assert_eq!(hub.primary_wallpaper_dir(), Some(custom_cfg.clone()));
+
+    let theme_events = Arc::new(AtomicUsize::new(0));
+    let theme_events_cb = Arc::clone(&theme_events);
+    hub.subscribe_slices(&[crate::ServiceSlice::Theme], move |_| {
+        theme_events_cb.fetch_add(1, Ordering::AcqRel);
+    });
+    hub.start_background_watchers();
+
+    // Create the missing primary wallpaper dir and add an image; watcher must notify Theme slice.
+    fs::create_dir_all(&custom_cfg).expect("create custom_cfg");
+    let img_path = custom_cfg.join("arrival.png");
+    fs::write(&img_path, b"fake-png").expect("write arrival.png");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if theme_events.load(Ordering::Acquire) > 0 && hub.list_wallpapers(None, false).len() == 1 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    assert!(
+        theme_events.load(Ordering::Acquire) >= 1,
+        "adding a wallpaper image must notify ServiceSlice::Theme subscribers"
+    );
+    assert_eq!(hub.list_wallpapers(None, false).len(), 1);
+    hub.stop();
+}

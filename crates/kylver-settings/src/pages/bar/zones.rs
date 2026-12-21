@@ -76,11 +76,11 @@ pub(super) fn zone_builder_sections(
             .child(action_button(
                 look,
                 "bar-layout-reset".to_owned(),
-                "Reset bar layout to defaults",
+                "Reset Widget Layout",
                 Some(IconName::Refresh),
                 false,
                 false,
-                |s, _| s.reset_defaults(Some("bar")),
+                |s, _| s.reset_defaults(Some("bar_layout")),
             ));
         cards.push(reset_row);
     }

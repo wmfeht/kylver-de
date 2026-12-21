@@ -762,6 +762,41 @@ pub enum MonitorCommand {
         /// Target connector name (e.g. `"DP-1"`).
         name: String,
     },
+    /// Atomically validate and apply multiple output configurations together.
+    ApplyLayout { outputs: Vec<MonitorLayoutEntry> },
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MonitorLayoutEntry {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_mhz: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale_120: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transform: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub y: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mirror_of: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vrr: Option<VrrMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tearing: Option<TearingPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hdr: Option<bool>,
+    #[serde(default)]
+    pub confirm: bool,
+    #[serde(default)]
+    pub suppress_confirm_popover: bool,
 }
 
 /// Night Light inspection and live configuration subcommands.
@@ -1578,7 +1613,11 @@ pub enum ControlRequest {
     /// Reset any open shell supervisor circuit breaker and respawn `kylver-shell` in
     /// compositor-owned mode (or report systemd restart guidance in external-systemd mode).
     #[serde(rename = "shell-restart")]
-    ShellRestart,
+    ShellRestart {
+        /// When `true` (default), wait for spawn failure, replacement reconnect, or timeout.
+        #[serde(default = "default_true", skip_serializing_if = "is_true")]
+        wait: bool,
+    },
     /// Open or focus the Kylver Desktop Settings window, optionally navigating to `page`.
     Settings {
         /// Optional settings page slug (e.g. `"appearance"`, `"bar"`, `"notifications"`).
@@ -1698,6 +1737,10 @@ const fn is_zero_usize(value: &usize) -> bool {
 
 const fn is_false(value: &bool) -> bool {
     !*value
+}
+
+const fn is_true(value: &bool) -> bool {
+    *value
 }
 
 /// Summary of an open top-level window in [`CompositorSnapshot`].
@@ -2508,9 +2551,28 @@ const fn check_peer_uid(peer_uid: u32, expected_uid: u32) -> Result<u32, IpcErro
     }
 }
 
-const fn request_read_timeout(request: &ControlRequest) -> Duration {
+#[must_use]
+pub fn is_long_running_bluetooth_dispatch(target: &str, action: &str) -> bool {
+    target == "settings"
+        && matches!(
+            action,
+            "bluetooth-pair"
+                | "bluetooth-connect"
+                | "bluetooth-remove"
+                | "bluetooth-cancel-pairing"
+        )
+}
+
+fn request_read_timeout(request: &ControlRequest) -> Duration {
     match request {
-        ControlRequest::Sync { .. } => SYNC_IO_TIMEOUT,
+        ControlRequest::Sync { .. } | ControlRequest::ShellRestart { wait: true } => {
+            SYNC_IO_TIMEOUT
+        }
+        ControlRequest::ShellDispatch { target, action, .. }
+            if is_long_running_bluetooth_dispatch(target, action) =>
+        {
+            SYNC_IO_TIMEOUT
+        }
         _ => IO_TIMEOUT,
     }
 }

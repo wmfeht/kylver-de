@@ -24,13 +24,14 @@ use crate::host::{
     ConfigFileKind, ConfigHealth, DecorationPackSummary, DisplaysSnapshot,
     ExtensionSettingsDescriptor, HdrSettingsSnapshot, InputConfigSnapshot, KeybindEntry,
     KylverSettingsHost, LuauConfigEntry, NetworkSettingsSnapshot, PinnedItemSummary,
-    PowerLockSnapshot, SettingsDiagnostics, ThemeCatalogEntry,
+    PowerLockSnapshot, ReloadAllReport, ResetSelection, SettingsDiagnostics, ThemeCatalogEntry,
 };
 use crate::pages::bar::{ActiveBarWidgetDrag, BarWidgetDragState};
 use crate::watcher::ConfigChange;
 
 mod appearance;
 mod bar;
+mod bluetooth;
 mod devices;
 mod displays;
 mod extensions;
@@ -43,6 +44,7 @@ mod rules;
 mod sync;
 mod system;
 
+pub use bluetooth::{BluetoothAdapterPendingOp, BluetoothDevicePendingOp};
 pub use rules::TransparencyRuleDraft;
 
 pub use keyboard::key_event_to_chord;
@@ -163,6 +165,7 @@ pub struct SettingsState {
     pub sync_preview: Option<SyncPreviewReport>,
     /// Whether the inline/modal dry-run diff preview panel is currently open.
     pub sync_preview_modal_open: bool,
+    pub expanded_sync_diffs: BTreeSet<(String, usize)>,
     /// Status toast / banner message shown after Sync Now, Revert, Reset, or Reducer edits.
     pub sync_feedback: Option<String>,
     pub sync_revert_conflict: Option<SyncRevertConflict>,
@@ -196,6 +199,8 @@ pub struct SettingsState {
     pub expanded_tracebacks: BTreeSet<String>,
     /// Two-step reset-all confirmation state (used by Page 8).
     pub confirm_reset_all: bool,
+    pub reset_selection: ResetSelection,
+    pub confirm_reset_bar: bool,
 
     /// Connector name currently selected on the Displays & Color page.
     pub selected_display_connector: Option<String>,
@@ -215,6 +220,8 @@ pub struct SettingsState {
     pub wifi_passphrase_draft: String,
     /// Paired Bluetooth device MAC address awaiting two-step removal confirmation.
     pub bluetooth_remove_confirm_addr: Option<String>,
+    pub network_forget_confirm_uuid: Option<String>,
+    pub(crate) bluetooth_ops: bluetooth::BluetoothOpsState,
     /// Whether the inline `"+ Add Startup App"` creation form is expanded.
     pub startup_add_open: bool,
     /// Draft application display name for the Startup Apps creation form.
@@ -286,6 +293,8 @@ pub struct SettingsState {
     pub save_error: Option<String>,
     /// Informational banner shown after editor launches, reloads, or resets.
     pub status_banner: Option<String>,
+    /// Last per-subsystem outcome from [`Self::reload_all`].
+    pub last_reload_report: Option<ReloadAllReport>,
     /// Set to `true` when the user closes the window (`Esc` or close button) so the Wayland
     /// `calloop` event loop exits cleanly.
     pub should_close: bool,
@@ -364,6 +373,7 @@ impl SettingsState {
             collapsed_sync_search: None,
             sync_preview: None,
             sync_preview_modal_open: false,
+            expanded_sync_diffs: BTreeSet::new(),
             sync_feedback: None,
             sync_revert_conflict: None,
             window_active: true,
@@ -380,6 +390,8 @@ impl SettingsState {
             collapsed_extension_search: None,
             expanded_tracebacks: BTreeSet::new(),
             confirm_reset_all: false,
+            reset_selection: ResetSelection::default(),
+            confirm_reset_bar: false,
             selected_display_connector,
             display_draft_outputs,
             display_revert_pending: None,
@@ -389,6 +401,8 @@ impl SettingsState {
             wifi_passphrase_target_ssid: None,
             wifi_passphrase_draft: String::new(),
             bluetooth_remove_confirm_addr: None,
+            network_forget_confirm_uuid: None,
+            bluetooth_ops: Default::default(),
             startup_add_open: false,
             startup_draft_name: String::new(),
             startup_draft_exec: String::new(),
@@ -405,14 +419,19 @@ impl SettingsState {
             slider_fields: HashMap::new(),
             save_error: None,
             status_banner: None,
+            last_reload_report: None,
             should_close: false,
             pending_font_sync: false,
             host,
         };
-        state.config_health = state.host.config_health();
-        let _ = state.sync_compositor_hdr_revert_state(&[]);
-        state.apply_page_target(&target);
+        state.finalize_init(&target);
         state
+    }
+
+    fn finalize_init(&mut self, target: &PageTarget) {
+        self.config_health = self.host.config_health();
+        let _ = self.sync_compositor_hdr_revert_state(&[]);
+        self.apply_page_target(target);
     }
 
     /// Applies a cold- or hot-launch [`PageTarget`], clearing global search whenever `section` is
@@ -509,11 +528,14 @@ impl SettingsState {
         self.open_choice = None;
         self.recording_keybind = None;
         self.confirm_reset_all = false;
+        self.confirm_reset_bar = false;
         self.sync_preview_modal_open = false;
+        self.expanded_sync_diffs.clear();
         self.sync_revert_conflict = None;
         self.cancel_wifi_passphrase();
         self.cancel_startup_add_form();
         self.bluetooth_remove_confirm_addr = None;
+        self.network_forget_confirm_uuid = None;
         self.display_canvas_state.dragging_name = None;
         self.display_canvas_state.drag_preview_logical = None;
         self.bar_widget_drag.cancel();
