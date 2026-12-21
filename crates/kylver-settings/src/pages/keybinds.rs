@@ -54,6 +54,8 @@ fn keybind_matches(kb: &KeybindEntry, needle: &str, any_conflicts: bool) -> bool
         &kb.default_chord,
     ]
     .into_iter()
+    .chain(kb.active_aliases.iter())
+    .chain(kb.default_aliases.iter())
     .any(|field| field.to_ascii_lowercase().contains(needle))
         || kb.category.label().to_ascii_lowercase().contains(needle)
 }
@@ -215,25 +217,73 @@ fn lockscreen_keys_row(state: &SettingsState) -> El {
     )
 }
 
+fn format_chords(chords: &[String]) -> String {
+    chords
+        .iter()
+        .map(|chord| chord.replace('+', " + "))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn keybind_description(entry: &KeybindEntry) -> String {
+    let disabled = entry.disabled_aliases();
+    if !disabled.is_empty() {
+        let noun = if disabled.len() == 1 {
+            "alias"
+        } else {
+            "aliases"
+        };
+        return format!(
+            "{} Disabled {noun}: {}.",
+            entry.description,
+            format_chords(disabled)
+        );
+    }
+    if !entry.active_aliases.is_empty() {
+        return format!(
+            "{} Also: {}.",
+            entry.description,
+            format_chords(&entry.active_aliases)
+        );
+    }
+    entry.description.clone()
+}
+
+fn reset_button_label(entry: &KeybindEntry) -> String {
+    if entry.default_aliases.is_empty() {
+        format!("Reset {} to default ({})", entry.label, entry.default_chord)
+    } else {
+        format!(
+            "Reset {} to default ({}, {})",
+            entry.label,
+            entry.default_chord,
+            entry.default_aliases.join(", ")
+        )
+    }
+}
+
+fn conflict_badge_label(state: &SettingsState, entry: &KeybindEntry) -> Option<String> {
+    if entry.conflict_with.is_empty() {
+        return None;
+    }
+    let names: Vec<&str> = entry
+        .conflict_with
+        .iter()
+        .map(|other_id| {
+            state
+                .keybinds
+                .iter()
+                .find(|kb| kb.id == *other_id)
+                .map_or(other_id.as_str(), |kb| kb.label.as_str())
+        })
+        .collect();
+    Some(format!("Conflicts with {}", names.join(", ")))
+}
+
 fn keybind_row(state: &SettingsState, look: &KylverLook, entry: &KeybindEntry) -> El {
     let recording = state.recording_keybind.as_deref() == Some(entry.id.as_str());
-
-    let conflict_label = if entry.conflict_with.is_empty() {
-        None
-    } else {
-        let names: Vec<&str> = entry
-            .conflict_with
-            .iter()
-            .map(|other_id| {
-                state
-                    .keybinds
-                    .iter()
-                    .find(|kb| kb.id == *other_id)
-                    .map_or(other_id.as_str(), |kb| kb.label.as_str())
-            })
-            .collect();
-        Some(format!("Conflicts with {}", names.join(", ")))
-    };
+    let conflict_label = conflict_badge_label(state, entry);
+    let disabled_aliases = entry.disabled_aliases();
 
     let capture_id = entry.id.clone();
     let capture = keybind_capture_button(
@@ -250,21 +300,27 @@ fn keybind_row(state: &SettingsState, look: &KylverLook, entry: &KeybindEntry) -
     let reset_btn = icon_button(
         look,
         format!("keybind-reset-{}", entry.id),
-        format!("Reset {} to default ({})", entry.label, entry.default_chord),
+        reset_button_label(entry),
         IconName::Refresh,
         !entry.overridden,
         move |s, _| s.reset_keybind(&reset_id),
     );
 
-    let controls = row()
-        .gap(8.0)
-        .items_center()
-        .child(capture)
-        .child(reset_btn);
+    let mut controls = row().gap(8.0).items_center();
+    if !disabled_aliases.is_empty() {
+        let badge = if disabled_aliases.len() == 1 {
+            "Alias disabled"
+        } else {
+            "Aliases disabled"
+        };
+        controls = controls.child(badge_pill(look, badge, BadgeTone::Warning));
+    }
+    controls = controls.child(capture).child(reset_btn);
 
+    let description = keybind_description(entry);
     option_row(
         look,
-        RowSpec::new(&entry.id, &entry.label, &entry.description).overridden(entry.overridden),
+        RowSpec::new(&entry.id, &entry.label, &description).overridden(entry.overridden),
         controls,
     )
 }

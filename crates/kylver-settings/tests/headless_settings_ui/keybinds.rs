@@ -456,3 +456,68 @@ fn press_search_while_recording(rt: &mut Panel) {
     dispatch_pointer_button(rt, 125.0, 68.0, PointerButton::Primary, false);
     step_recording(rt);
 }
+
+#[test]
+fn explicit_default_chord_marks_alias_disabled_enables_reset_and_tracks_alias_conflicts() {
+    let (_host, mut rt) = open_page(SettingsPage::Keybinds);
+
+    rt.inspect_state(|s| {
+        let close = keybind(s, "window_close");
+        assert_eq!(close.current_chord, "Mod+W");
+        assert_eq!(close.default_aliases, vec!["Mod+Q"]);
+        assert_eq!(close.active_aliases, vec!["Mod+Q"]);
+        assert!(close.disabled_aliases().is_empty());
+        assert!(!close.overridden);
+        assert!(kylver_settings::pages::keybinds::matches_search(s, "mod+q"));
+    });
+
+    let _ = rt.update_state(|state, _| {
+        state.set_keybind("window_close", "Mod+W");
+        true
+    });
+    rt.inspect_state(|s| {
+        let close = keybind(s, "window_close");
+        assert_eq!(close.current_chord, "Mod+W");
+        assert!(close.active_aliases.is_empty());
+        assert_eq!(close.disabled_aliases(), &["Mod+Q".to_owned()]);
+        assert!(close.overridden);
+        assert!(kylver_settings::pages::keybinds::matches_search(s, "mod+q"));
+    });
+    step_recording(&mut rt);
+
+    let _ = rt.update_state(|state, _| {
+        state.reset_keybind("window_close");
+        true
+    });
+    rt.inspect_state(|s| {
+        let close = keybind(s, "window_close");
+        assert_eq!(close.current_chord, "Mod+W");
+        assert_eq!(close.active_aliases, vec!["Mod+Q"]);
+        assert!(close.disabled_aliases().is_empty());
+        assert!(!close.overridden);
+    });
+
+    let _ = rt.update_state(|state, _| {
+        state.set_keybind("launcher_toggle", "Mod+Q");
+        true
+    });
+    rt.inspect_state(|s| {
+        let launcher = keybind(s, "launcher_toggle");
+        let close = keybind(s, "window_close");
+        assert_eq!(launcher.conflict_with, vec!["window_close"]);
+        assert_eq!(close.conflict_with, vec!["launcher_toggle"]);
+    });
+    step_recording(&mut rt);
+
+    let _ = rt.update_state(|state, _| {
+        state.set_keybind("window_close", "Mod+W");
+        true
+    });
+    rt.inspect_state(|s| {
+        let launcher = keybind(s, "launcher_toggle");
+        let close = keybind(s, "window_close");
+        assert!(launcher.conflict_with.is_empty());
+        assert!(close.conflict_with.is_empty());
+        assert!(close.overridden);
+    });
+}

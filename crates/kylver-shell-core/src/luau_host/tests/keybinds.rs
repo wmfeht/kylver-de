@@ -53,6 +53,7 @@ fn compositor_keybinds_merges_builtin_catalog_with_keybind_overrides() {
         bindings: BTreeMap::from([
             ("launcher_toggle".to_owned(), "Mod+D".to_owned()),
             ("keybinds_cheatsheet".to_owned(), "Mod+F1".to_owned()),
+            ("window_close".to_owned(), "Mod+W".to_owned()),
         ]),
         ..KeybindOverrides::default()
     };
@@ -107,6 +108,14 @@ fn compositor_keybinds_merges_builtin_catalog_with_keybind_overrides() {
     assert_eq!(vol_up["chord"], vol_up["default_chord"]);
     assert_eq!(vol_up["category"], json!("Hardware & Media"));
     assert_eq!(vol_up["overridden"], json!(false));
+
+    let window_close = list
+        .iter()
+        .find(|row| row["id"] == json!("window_close"))
+        .expect("window_close entry");
+    assert_eq!(window_close["chord"], json!("Mod+W"));
+    assert_eq!(window_close["default_chord"], json!("Mod+W"));
+    assert_eq!(window_close["overridden"], json!(true));
 
     hub.stop();
 }

@@ -127,12 +127,27 @@ pub struct KeybindEntry {
     pub description: String,
     /// Default chord from `workflows/keybinds/keybinds.luau`.
     pub default_chord: String,
+    /// Default alias chords from `workflows/keybinds/keybinds.luau`.
+    pub default_aliases: Vec<String>,
     /// Currently active chord (override if present, else default).
     pub current_chord: String,
-    /// `true` when overridden from `default_chord` in `keybinds.toml`.
+    /// Currently active alias chords (empty when an explicit override replaces built-in chords).
+    pub active_aliases: Vec<String>,
+    /// `true` when an explicit override changes the effective chord set from defaults.
     pub overridden: bool,
-    /// Other action IDs sharing the exact same active chord.
+    /// Other action IDs sharing any active chord (primary or alias).
     pub conflict_with: Vec<String>,
+}
+
+impl KeybindEntry {
+    #[must_use]
+    pub fn disabled_aliases(&self) -> &[String] {
+        if self.overridden && self.active_aliases.is_empty() {
+            &self.default_aliases
+        } else {
+            &[]
+        }
+    }
 }
 
 /// Programmatic `.luau` configuration artifact exposed for 1-click editor handoff.
