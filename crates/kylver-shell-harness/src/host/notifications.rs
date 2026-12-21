@@ -340,3 +340,69 @@ fn queued_countdown_survives_expiry_and_hover_until_promoted() {
     assert!(service.expire_due_at(before).is_empty());
     assert_eq!(service.expire_due_at(deadline), vec![older]);
 }
+
+#[test]
+fn opening_from_bar_preserves_unread_for_filter_and_explicit_mark_all_read() {
+    let mut shell = shell(HarnessConfig {
+        viewport_size: (640.0, 480.0),
+        ..HarnessConfig::default()
+    });
+    assert_eq!(shell.hub().notifications().snapshot().unread_count, 5);
+    assert!(shell.click_extension("kylver.notifications"));
+    assert_eq!(shell.hub().notifications().snapshot().unread_count, 5);
+
+    let bar = element(&shell, "luau-bar:kylver.notifications:notif_bar_btn");
+    assert_eq!(
+        bar.accessible_name.as_deref(),
+        Some("Notifications · 5 unread")
+    );
+
+    assert!(shell.click_key("luau:kylver.notifications:notif_view_filter-unread"));
+    assert!(
+        shell
+            .element_rect("luau:kylver.notifications:notif_card:5")
+            .is_some()
+    );
+    assert!(
+        shell
+            .element_rect("luau:kylver.notifications:notif_mark_all_read_btn")
+            .is_some()
+    );
+
+    assert!(shell.click_key("luau:kylver.notifications:notif_mark_all_read_btn"));
+    assert_eq!(shell.hub().notifications().snapshot().unread_count, 0);
+    assert!(
+        shell
+            .element_rect("luau:kylver.notifications:notif_unread_empty")
+            .is_some()
+    );
+    assert!(
+        shell
+            .element_rect("luau:kylver.notifications:notif_mark_all_read_btn")
+            .is_none()
+    );
+    let bar_after = element(&shell, "luau-bar:kylver.notifications:notif_bar_btn");
+    assert_eq!(
+        bar_after.accessible_name.as_deref(),
+        Some("Notifications · All caught up")
+    );
+}
+
+#[test]
+fn closing_opened_panel_from_bar_marks_viewed_notifications_read() {
+    let mut shell = shell(HarnessConfig {
+        viewport_size: (640.0, 480.0),
+        ..HarnessConfig::default()
+    });
+    assert_eq!(shell.hub().notifications().snapshot().unread_count, 5);
+    assert!(shell.click_extension("kylver.notifications"));
+    assert_eq!(shell.hub().notifications().snapshot().unread_count, 5);
+
+    assert!(shell.click_extension("kylver.notifications"));
+    assert_eq!(shell.hub().notifications().snapshot().unread_count, 0);
+    let bar = element(&shell, "luau-bar:kylver.notifications:notif_bar_btn");
+    assert_eq!(
+        bar.accessible_name.as_deref(),
+        Some("Notifications · All caught up")
+    );
+}

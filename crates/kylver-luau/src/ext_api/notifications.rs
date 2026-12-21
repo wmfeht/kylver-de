@@ -306,6 +306,19 @@ fn register_actions(lua: &Lua, ctx: &ApiContext, t: &Table) -> mlua::Result<()> 
 }
 
 fn register_history(lua: &Lua, ctx: &ApiContext, t: &Table) -> mlua::Result<()> {
+    {
+        let c = ctx.clone();
+        t.set(
+            "mark_read",
+            lua.create_function(move |_, id: Value| {
+                const API: &str = "shell.notifications.mark_read";
+                c.require_cap(ExtensionCapability::Notifications, API)?;
+                let parsed_id = parse_lua_notification_id(id, API)?;
+                c.with_host_io(|| c.host.notifications_mark_read(&c.ext_id, parsed_id))
+                    .map_err(host_err)
+            })?,
+        )?;
+    }
     t.set(
         "mark_all_read",
         notification_command(lua, ctx, "shell.notifications.mark_all_read", |c| {

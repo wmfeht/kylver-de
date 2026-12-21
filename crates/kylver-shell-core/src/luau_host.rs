@@ -704,6 +704,10 @@ impl HostBridge for RealHostBridge {
         }
     }
 
+    fn notifications_mark_read(&self, _ext_id: &str, id: u32) -> HostResult<bool> {
+        Ok(self.hub.notifications().mark_read(id))
+    }
+
     fn notifications_mark_all_read(&self, _ext_id: &str) -> HostResult<()> {
         self.hub.notifications().mark_all_read();
         Ok(())

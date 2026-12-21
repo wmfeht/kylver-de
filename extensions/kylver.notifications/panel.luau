@@ -46,7 +46,9 @@ export type NotificationsState = {
 	muted_apps: { [string]: boolean },
 	history: { NotificationEntry },
 	collapsed_groups: { [string]: boolean },
+	viewed_ids: { [number]: boolean },
 	panel_open: boolean,
+	saw_host_panel_open: boolean,
 	panel_open_by_monitor: { [string]: boolean },
 	fingerprint: string,
 	destroyed: boolean,
@@ -1164,6 +1166,38 @@ function Panel.render(state: NotificationsState, panel_ctx: PanelCtx, now_ms_ove
 				on_change = "set_view_mode",
 			})
 		)
+
+		if state.unread_count > 0 then
+			table.insert(
+				list_children,
+				ui.row({
+					key = "notif_unread_bar",
+					width = row_width,
+					align = "center",
+					gap = 6,
+				}, {
+					ui.col({ flex = 1, min_width = 0, clip = true }, {
+						ui.text(string.format("%d unread", state.unread_count), {
+							key = "notif_unread_summary",
+							font_size = 11,
+							font_weight = "semibold",
+							color = "accent.fg",
+							ellipsize = true,
+						}),
+					}),
+					ui.button({
+						key = "notif_mark_all_read_btn",
+						label = "Mark all read",
+						icon = "󰄬",
+						variant = "ghost",
+						padding = { h = 8, v = 3 },
+						tooltip = "Mark all notifications as read",
+						a11y_label = "Mark all read",
+						on_press = "mark_all_read",
+					}),
+				})
+			)
+		end
 
 		if state.view_mode == "grouped" then
 			local groups = Panel.group_history(state.history)

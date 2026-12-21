@@ -758,6 +758,19 @@ impl NotificationStore {
         }
     }
 
+    pub fn mark_read(&mut self, id: u32) -> bool {
+        let Some(rec) = self.history.iter_mut().find(|r| r.id == id) else {
+            return false;
+        };
+        if rec.read {
+            return false;
+        }
+        rec.read = true;
+        self.unread_count = self.unread_count.saturating_sub(1);
+        self.history_dirty = true;
+        true
+    }
+
     /// Marks every history entry as read and resets `unread_count` to `0`.
     pub fn mark_all_read(&mut self) -> bool {
         if self.unread_count == 0 && self.history.iter().all(|r| r.read) {
@@ -912,5 +925,44 @@ mod tests {
                 .expire_due(t_update + Duration::from_secs(10))
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn mark_read_updates_single_entry_decrements_unread_and_persists() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = NotificationPaths::from_dir(dir.path());
+        let resolver = NotificationImageResolver::with_roots_and_cache(
+            Vec::new(),
+            Some(Vec::new()),
+            dir.path().join("ephemeral-images"),
+        );
+        let mut store = NotificationStore::new(NotificationsConfig::default(), paths.clone());
+        let now = Instant::now();
+        let entry = |app: &str, summary: &str| IncomingNotification {
+            app_name: app.to_owned(),
+            summary: summary.to_owned(),
+            expire_timeout: -1,
+            ..IncomingNotification::default()
+        };
+
+        let first = store.ingest(entry("Mail", "First"), &resolver, now);
+        let second = store.ingest(
+            entry("Chat", "Second"),
+            &resolver,
+            now + Duration::from_millis(10),
+        );
+        store.flush_persistence().expect("flush initial");
+        assert!(!store.mark_read(999_999) && !store.has_pending_persistence());
+
+        assert!(store.mark_read(first.id) && store.has_pending_persistence());
+        store.flush_persistence().expect("flush after mark_read");
+        assert!(!store.mark_read(first.id) && !store.has_pending_persistence());
+
+        let reloaded = NotificationStore::new(NotificationsConfig::default(), paths);
+        let snap = reloaded.snapshot();
+        let read_flags: Vec<(u32, bool)> = snap.history.iter().map(|h| (h.id, h.read)).collect();
+        assert_eq!(snap.unread_count, 1);
+        assert!(read_flags.contains(&(first.id, true)));
+        assert!(read_flags.contains(&(second.id, false)));
     }
 }

@@ -36,6 +36,24 @@ impl MockHostState {
         Value::Array(active)
     }
 
+    pub(crate) fn mark_read(&mut self, id: u32) -> bool {
+        let Some(item) = self
+            .history
+            .iter_mut()
+            .find(|item| item["id"].as_u64() == Some(u64::from(id)))
+        else {
+            return false;
+        };
+        if item["read"].as_bool().unwrap_or(false) {
+            return false;
+        }
+        if let Some(obj) = item.as_object_mut() {
+            obj.insert("read".to_owned(), Value::Bool(true));
+        }
+        self.unread_count = self.unread_count.saturating_sub(1);
+        true
+    }
+
     pub(crate) fn mark_all_read(&mut self) {
         self.unread_count = 0;
         for item in &mut self.history {

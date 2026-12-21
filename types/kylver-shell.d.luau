@@ -1382,6 +1382,7 @@ export type ShellNotificationsModule = {
 	dismiss_all: () -> number,
 	invoke: (id: number?) -> boolean,
 	invoke_action: (id: number, key: string) -> boolean,
+	mark_read: (id: number) -> boolean,
 	mark_all_read: () -> (),
 	remove_history: (id: number) -> boolean,
 	clear_history: () -> (),

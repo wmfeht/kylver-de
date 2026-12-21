@@ -53,6 +53,7 @@ impl RealHostBridge {
                 Ok(json!(self.notifications_invoke(ext_id, id)?))
             }
             "invoke_action" => self.invoke_action(ext_id, &params),
+            "mark_read" => self.mark_read(ext_id, &params),
             "mark_all_read" => {
                 self.notifications_mark_all_read(ext_id)?;
                 Ok(json!({ "ok": true }))
@@ -82,12 +83,13 @@ impl RealHostBridge {
         Ok(json!(self.notifications_invoke_action(ext_id, id, key)?))
     }
 
+    fn mark_read(&self, ext_id: &str, params: &Value) -> HostResult<Value> {
+        let id = extract_notification_id(params, "notifications.mark_read")?;
+        Ok(json!(self.notifications_mark_read(ext_id, id)?))
+    }
+
     fn remove_history(&self, ext_id: &str, params: &Value) -> HostResult<Value> {
-        let id = extract_u64(params, &["id"])
-            .and_then(|v| u32::try_from(v).ok())
-            .ok_or_else(|| {
-                HostError::InvalidArgument("notifications.remove_history requires id".to_owned())
-            })?;
+        let id = extract_notification_id(params, "notifications.remove_history")?;
         Ok(json!(self.notifications_remove_history(ext_id, id)?))
     }
 
@@ -135,6 +137,12 @@ pub fn dispatch_notification_invocation(
         return;
     }
     dispatch_focus_notification_sender(hub, target, dispatch);
+}
+
+fn extract_notification_id(params: &Value, api: &str) -> HostResult<u32> {
+    extract_u64(params, &["id"])
+        .and_then(|v| u32::try_from(v).ok())
+        .ok_or_else(|| HostError::InvalidArgument(format!("{api} requires id")))
 }
 
 fn dispatch_focus_notification_sender(
