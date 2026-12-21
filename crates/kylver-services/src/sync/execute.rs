@@ -264,18 +264,13 @@ impl Execution<'_> {
 fn merge_edit_keys(
     prev: Option<&OwnedFileRecord>,
     kind: &str,
-    incoming: Vec<super::OwnedKeyRecord>,
+    incoming: Option<Vec<super::OwnedKeyRecord>>,
 ) -> Vec<super::OwnedKeyRecord> {
-    let Some(prev) = prev else {
-        return incoming;
-    };
-    if incoming.is_empty() {
-        return incoming;
+    match (incoming, prev.filter(|p| p.op_kind == kind)) {
+        (None, _) => Vec::new(),
+        (Some(incoming), Some(prev)) => merge_owned_keys(&prev.owned_keys, incoming),
+        (Some(incoming), None) => incoming,
     }
-    if prev.op_kind != kind {
-        return incoming;
-    }
-    merge_owned_keys(&prev.owned_keys, incoming)
 }
 
 fn link_conflict(link: &Link, owned: Option<&OwnedFileRecord>) -> Result<bool, ServiceError> {

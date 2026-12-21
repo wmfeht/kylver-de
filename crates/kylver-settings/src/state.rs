@@ -299,27 +299,9 @@ impl SettingsState {
     pub fn new(host: Arc<dyn KylverSettingsHost>, initial_target: impl Into<PageTarget>) -> Self {
         let target: PageTarget = initial_target.into();
         let theme_snapshot = host.theme_snapshot();
-        let theme_catalog = host.theme_catalog();
         let shell_config = host.shell_config();
-        let pinned_items = host.pinned_items();
-        let decorations = host.list_decorations();
-        let keybinds = host.keybinds();
-        let resize_step_px = host.resize_step_px();
-        let lockscreen_keybind_policy = host.lockscreen_keybind_policy();
-        let extensions = host.list_extensions();
-        let luau_configs = host.luau_configs();
-        let diagnostics = host.diagnostics();
-        let input_config = host.load_input_config();
         let displays = host.load_displays();
-        let hdr = host.load_hdr_settings();
-        let window_rules = host.load_window_rules();
-        let network = host.load_network();
-        let bluetooth = host.load_bluetooth();
-        let audio = host.load_audio();
-        let power_lock = host.load_power_lock();
-        let autostart_entries = host.list_autostart();
         let sync_status = host.sync_status();
-        let sync_targets = host.sync_plugin_descriptors();
         let selected_display_connector = default_selected_display(&displays.outputs);
         let display_draft_outputs = displays.outputs.clone();
 
@@ -327,7 +309,6 @@ impl SettingsState {
         let t = &theme_snapshot.tokens;
 
         let mut state = Self {
-            host,
             look,
             window_inner_gap: fields::window_gap(f64::from(t.space.inner_gap)),
             window_outer_gap: fields::window_gap(f64::from(t.space.outer_gap)),
@@ -347,38 +328,38 @@ impl SettingsState {
             workspace_slide_gap: fields::slide_gap(t),
             bar_height_scale: fields::bar_scale(&shell_config),
             theme_snapshot,
-            theme_catalog,
+            theme_catalog: host.theme_catalog(),
             shell_config,
-            pinned_items,
-            decorations,
-            keybinds,
-            resize_step_px,
-            lockscreen_keybind_policy,
-            extensions,
-            luau_configs,
-            diagnostics,
+            pinned_items: host.pinned_items(),
+            decorations: host.list_decorations(),
+            keybinds: host.keybinds(),
+            resize_step_px: host.resize_step_px(),
+            lockscreen_keybind_policy: host.lockscreen_keybind_policy(),
+            extensions: host.list_extensions(),
+            luau_configs: host.luau_configs(),
+            diagnostics: host.diagnostics(),
             config_health: ConfigHealth::default(),
-            input_config,
+            input_config: host.load_input_config(),
             displays,
             brightness_holds: BTreeMap::new(),
-            hdr,
+            hdr: host.load_hdr_settings(),
             hdr_windows_query: TextEdit::new(""),
             selected_hdr_rule_id: None,
             hdr_add_profile_open: false,
             hdr_draft_output_scoped: false,
-            window_rules,
+            window_rules: host.load_window_rules(),
             transparency_add_open: false,
             transparency_draft: TransparencyRuleDraft::default(),
             pending_scroll_target: None,
-            network,
-            bluetooth,
-            audio,
-            power_lock,
-            autostart_entries,
+            network: host.load_network(),
+            bluetooth: host.load_bluetooth(),
+            audio: host.load_audio(),
+            power_lock: host.load_power_lock(),
+            autostart_entries: host.list_autostart(),
             sync_enabled: sync_status.enabled,
             sync_auto: sync_status.auto_sync_on_change,
             sync_global_tone: sync_status.global_tone,
-            sync_targets,
+            sync_targets: host.sync_plugin_descriptors(),
             selected_sync_target: None,
             collapsed_sync_search: None,
             sync_preview: None,
@@ -426,6 +407,7 @@ impl SettingsState {
             status_banner: None,
             should_close: false,
             pending_font_sync: false,
+            host,
         };
         state.config_health = state.host.config_health();
         let _ = state.sync_compositor_hdr_revert_state(&[]);

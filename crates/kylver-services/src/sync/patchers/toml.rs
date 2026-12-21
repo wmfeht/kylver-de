@@ -188,12 +188,15 @@ impl<'a> TomlKeyCollector<'a> {
             return Ok(self.record_scalar(base, entry.key, entry.value));
         };
         let mut newly_appended = Vec::new();
+        let mut seen_candidates = Vec::new();
         for item in items {
             let candidate = json_to_toml_value(item)?;
             let already_present = existing_arr
                 .iter()
+                .chain(seen_candidates.iter())
                 .any(|elem| toml_values_semantically_equal(elem, &candidate));
             if !already_present {
+                seen_candidates.push(candidate);
                 newly_appended.push(item.clone());
             }
         }

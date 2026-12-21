@@ -43,7 +43,7 @@ pub(super) struct Edit<'a> {
     pub next: String,
     pub kind: &'static str,
     pub block: Option<(&'a str, &'a str)>,
-    pub owned_keys: Vec<OwnedKeyRecord>,
+    pub owned_keys: Option<Vec<OwnedKeyRecord>>,
 }
 
 pub(super) struct Link {
@@ -87,7 +87,7 @@ impl OperationPaths<'_> {
             } => self.edit(path, *create_if_missing, |old| {
                 let text =
                     apply_managed_block(old.unwrap_or(""), marker, comment, content, *placement)?;
-                Ok(("managed_block", text, Some((marker, comment)), Vec::new()))
+                Ok(("managed_block", text, Some((marker, comment)), None))
             }),
             op
             @ (SyncOp::MergeJson { .. } | SyncOp::MergeToml { .. } | SyncOp::MergeIni { .. }) => {
@@ -205,7 +205,7 @@ fn apply_structured_merge<'a>(
                 "merge_json",
                 apply_json_merge(old, patch)?,
                 None,
-                owned_keys,
+                Some(owned_keys),
             ))
         }
         SyncOp::MergeToml {
@@ -213,8 +213,7 @@ fn apply_structured_merge<'a>(
             append_arrays,
             ..
         } => {
-            let owned_keys =
-                collect_toml_owned_keys(old, patch, append_arrays)?.unwrap_or_default();
+            let owned_keys = collect_toml_owned_keys(old, patch, append_arrays)?;
             Ok((
                 "merge_toml",
                 apply_toml_merge(old, patch, append_arrays)?,
@@ -228,7 +227,7 @@ fn apply_structured_merge<'a>(
                 "merge_ini",
                 apply_ini_merge(old, sections),
                 None,
-                owned_keys,
+                Some(owned_keys),
             ))
         }
         _ => Err(ServiceError::InvalidArgs(
@@ -241,7 +240,7 @@ type PatchedText<'a> = (
     &'static str,
     String,
     Option<(&'a str, &'a str)>,
-    Vec<OwnedKeyRecord>,
+    Option<Vec<OwnedKeyRecord>>,
 );
 
 pub(super) fn is_write_conflict(

@@ -133,18 +133,23 @@ fn restore_descendant_appended_items(
     let Some(serde_json::Value::Array(arr)) = json::get_json_path_mut(map, rel) else {
         return;
     };
-    for item in &desc.appended_items {
-        if let Some(pos) = arr.iter().position(|elem| elem == item) {
-            arr.remove(pos);
-        }
-    }
+    remove_matching_items(arr, &desc.appended_items);
     if arr.is_empty() && desc.original.is_none() {
         json::remove_json_path_pruning(map, rel);
     }
 }
 
+fn remove_matching_items(arr: &mut Vec<serde_json::Value>, items: &[serde_json::Value]) {
+    for item in items {
+        if let Some(pos) = arr.iter().position(|elem| elem == item) {
+            arr.remove(pos);
+        }
+    }
+}
+
 fn merge_same_path_record(prev: &mut OwnedKeyRecord, rec: OwnedKeyRecord) {
     if rec.appended_items.is_empty() {
+        restore_original_after_append_transition(prev, rec.original);
         prev.written = rec.written;
         prev.appended_items.clear();
         return;
@@ -154,6 +159,19 @@ fn merge_same_path_record(prev: &mut OwnedKeyRecord, rec: OwnedKeyRecord) {
         return;
     }
     merge_written_array_append(prev, rec.appended_items);
+}
+
+fn restore_original_after_append_transition(
+    prev: &mut OwnedKeyRecord,
+    original: Option<serde_json::Value>,
+) {
+    if prev.appended_items.is_empty() || prev.original.is_some() {
+        return;
+    }
+    if let Some(serde_json::Value::Array(mut arr)) = original {
+        remove_matching_items(&mut arr, &prev.appended_items);
+        prev.original = (!arr.is_empty()).then_some(serde_json::Value::Array(arr));
+    }
 }
 
 fn merge_written_array_append(prev: &mut OwnedKeyRecord, appended: Vec<serde_json::Value>) {

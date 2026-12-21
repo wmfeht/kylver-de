@@ -391,3 +391,284 @@ fn safe_revert_conflicts_on_corrupt_managed_block_and_invalid_utf8() {
         vec![block_path.to_string_lossy().into_owned()]
     );
 }
+
+const TOML_APPEND_TO_REPLACE: PluginFixture = PluginFixture {
+    source: ManifestSource::Bundled,
+    dir_name: "kylver.toml-append-rep",
+    manifest: r#"
+id = "kylver.toml-append-rep"
+name = "TOML Append Replace"
+version = "0.1.0"
+kind = "sync"
+entry = "sync.luau"
+category = "desktop"
+default_mode = "always"
+
+[permissions]
+writes = ["$XDG_CONFIG_HOME/append/app.toml"]
+"#,
+    script: r#"
+local Sync = {}
+function Sync.reduce(ctx)
+    if ctx.theme.tone == "darker" then
+        return {
+            ops = {
+                {
+                    kind = "merge_toml",
+                    path = "$XDG_CONFIG_HOME/append/app.toml",
+                    create_if_missing = false,
+                    patch = {
+                        general = { import = { "c.toml" } },
+                    },
+                },
+            },
+        }
+    end
+    return {
+        ops = {
+            {
+                kind = "merge_toml",
+                path = "$XDG_CONFIG_HOME/append/app.toml",
+                create_if_missing = false,
+                append_arrays = { "general.import" },
+                patch = {
+                    general = { import = { "b.toml" } },
+                },
+            },
+        },
+    }
+end
+return Sync
+"#,
+};
+
+const TOML_APPEND_DUPLICATE: PluginFixture = PluginFixture {
+    source: ManifestSource::Bundled,
+    dir_name: "kylver.toml-append-dup",
+    manifest: r#"
+id = "kylver.toml-append-dup"
+name = "TOML Append Duplicate"
+version = "0.1.0"
+kind = "sync"
+entry = "sync.luau"
+category = "desktop"
+default_mode = "always"
+
+[permissions]
+writes = ["$XDG_CONFIG_HOME/append/app.toml"]
+"#,
+    script: r#"
+local Sync = {}
+function Sync.reduce(_ctx)
+    return {
+        ops = {
+            {
+                kind = "merge_toml",
+                path = "$XDG_CONFIG_HOME/append/app.toml",
+                create_if_missing = false,
+                append_arrays = { "general.import" },
+                patch = {
+                    general = { import = { "b.toml", "b.toml" } },
+                },
+            },
+        },
+    }
+end
+return Sync
+"#,
+};
+
+fn execute_single_op(
+    svc: &SyncService,
+    target_id: &str,
+    entry: &mut TargetLedgerEntry,
+    op: kylver_luau::SyncOp,
+) {
+    let plan = kylver_luau::SyncPlan {
+        ops: vec![op],
+        reload: Vec::new(),
+    };
+    let outcome = crate::sync::execute::Execution {
+        service: svc,
+        target_id,
+        force: false,
+        trusted_exec: false,
+        entry,
+    }
+    .execute(&plan);
+    assert_eq!(outcome.status, SyncTargetState::Ok);
+}
+
+fn json_obj(value: serde_json::Value) -> serde_json::Map<String, serde_json::Value> {
+    value.as_object().cloned().expect("json object")
+}
+
+fn toml_import_items(text: &str) -> Option<Vec<String>> {
+    let doc: toml::Value = toml::from_str(text).expect("toml");
+    doc.get("general")
+        .and_then(|g| g.get("import"))
+        .and_then(toml::Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(toml::Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+}
+
+#[test]
+fn revert_toml_append_then_delete_preserves_preexisting_array() {
+    let fx = TestFixture::new();
+    let toml_path = fx.xdg.config_home().expect("cfg").join("append/app.toml");
+    fs::create_dir_all(toml_path.parent().expect("parent")).expect("mkdir");
+    fs::write(&toml_path, "[general]\nimport = [\"a.toml\"]\n").expect("write");
+
+    let svc = fx.build_service(MockDetectEnv::default(), Arc::new(MockReloadRunner::new()));
+    let mut entry = TargetLedgerEntry::default();
+    let logical = "$XDG_CONFIG_HOME/append/app.toml".to_owned();
+
+    execute_single_op(
+        &svc,
+        "kylver.toml-append-del",
+        &mut entry,
+        kylver_luau::SyncOp::MergeToml {
+            path: logical.clone(),
+            patch: json_obj(serde_json::json!({ "general": { "import": ["b.toml"] } })),
+            create_if_missing: false,
+            append_arrays: vec!["general.import".to_owned()],
+        },
+    );
+    execute_single_op(
+        &svc,
+        "kylver.toml-append-del",
+        &mut entry,
+        kylver_luau::SyncOp::MergeToml {
+            path: logical,
+            patch: json_obj(serde_json::json!({ "general": { "import": null } })),
+            create_if_missing: false,
+            append_arrays: Vec::new(),
+        },
+    );
+
+    let record = entry
+        .owned_files
+        .get(toml_path.to_string_lossy().as_ref())
+        .expect("owned record");
+    let current = fs::read_to_string(&toml_path).expect("read current");
+    let KeyRevertOutcome::Patched(reverted) = revert_toml_keys(&current, &record.owned_keys) else {
+        panic!("expected Patched outcome");
+    };
+    assert_eq!(
+        toml_import_items(&reverted),
+        Some(vec!["a.toml".to_owned()])
+    );
+}
+
+fn setup_append_fixture(plugin: &PluginFixture) -> (TestFixture, PathBuf, SyncService) {
+    let fx = TestFixture::new();
+    fx.write_plugin(plugin);
+    let toml_path = fx.xdg.config_home().expect("cfg").join("append/app.toml");
+    fs::create_dir_all(toml_path.parent().expect("parent")).expect("mkdir");
+    fs::write(&toml_path, "[general]\nimport = [\"a.toml\"]\n").expect("write");
+    let svc = fx.build_service(MockDetectEnv::default(), Arc::new(MockReloadRunner::new()));
+    (fx, toml_path, svc)
+}
+
+#[test]
+fn revert_toml_append_then_replace_preserves_preexisting_array() {
+    let (_fx, toml_path, svc) = setup_append_fixture(&TOML_APPEND_TO_REPLACE);
+    let inputs = SyncRuntimeInputs::default();
+    svc.run(None, false, &inputs).expect("sync 1");
+    svc.set_global_tone(ThemeTone::Darker).expect("tone");
+    svc.run(None, false, &inputs).expect("sync 2");
+
+    let outcome = svc.revert("kylver.toml-append-rep").expect("revert");
+    assert_eq!(outcome.status, SyncTargetState::Ok);
+    let after = fs::read_to_string(&toml_path).expect("read after");
+    assert_eq!(toml_import_items(&after), Some(vec!["a.toml".to_owned()]));
+}
+
+#[test]
+fn revert_toml_append_deduplicates_duplicate_patch_items() {
+    let (_fx, toml_path, svc) = setup_append_fixture(&TOML_APPEND_DUPLICATE);
+    svc.run(None, false, &SyncRuntimeInputs::default())
+        .expect("sync");
+
+    let edited = fs::read_to_string(&toml_path)
+        .expect("read")
+        .replace("\"b.toml\"", "\"b.toml\", \"b.toml\"");
+    fs::write(&toml_path, edited).expect("add user duplicate");
+
+    let outcome = svc.revert("kylver.toml-append-dup").expect("revert");
+    assert_eq!(outcome.status, SyncTargetState::Ok);
+    let after = fs::read_to_string(&toml_path).expect("read after");
+    assert_eq!(
+        toml_import_items(&after),
+        Some(vec!["a.toml".to_owned(), "b.toml".to_owned()])
+    );
+}
+
+#[test]
+fn revert_json_noop_null_reformat_preserves_owned_keys() {
+    let fx = TestFixture::new();
+    let settings_path = fx
+        .xdg
+        .config_home()
+        .expect("cfg")
+        .join("shape/settings.json");
+    fs::create_dir_all(settings_path.parent().expect("parent")).expect("mkdir");
+    fs::write(
+        &settings_path,
+        "{\n  \"workbench.colorTheme\": \"Default\",\n  \"editor.wordWrap\": \"off\"\n}\n",
+    )
+    .expect("write");
+
+    let svc = fx.build_service(MockDetectEnv::default(), Arc::new(MockReloadRunner::new()));
+    let mut entry = TargetLedgerEntry::default();
+    let logical = "$XDG_CONFIG_HOME/shape/settings.json".to_owned();
+
+    execute_single_op(
+        &svc,
+        "kylver.json-null-reformat",
+        &mut entry,
+        kylver_luau::SyncOp::MergeJson {
+            path: logical.clone(),
+            patch: json_obj(serde_json::json!({ "workbench.colorTheme": "Kylver" })),
+            create_if_missing: false,
+        },
+    );
+    fs::write(
+        &settings_path,
+        "{\"workbench.colorTheme\":\"Kylver\",\"editor.wordWrap\":\"on\"}\n",
+    )
+    .expect("reformat");
+    execute_single_op(
+        &svc,
+        "kylver.json-null-reformat",
+        &mut entry,
+        kylver_luau::SyncOp::MergeJson {
+            path: logical,
+            patch: json_obj(serde_json::json!({ "absent.key": null })),
+            create_if_missing: false,
+        },
+    );
+
+    let record = entry
+        .owned_files
+        .get(settings_path.to_string_lossy().as_ref())
+        .expect("owned record");
+    assert_eq!(record.owned_keys.len(), 1);
+    let current = fs::read_to_string(&settings_path).expect("read current");
+    let KeyRevertOutcome::Patched(reverted) = revert_json_keys(&current, &record.owned_keys) else {
+        panic!("expected Patched outcome");
+    };
+    let after: serde_json::Value = serde_json::from_str(&reverted).expect("json");
+    assert_eq!(
+        after,
+        serde_json::json!({
+            "workbench.colorTheme": "Default",
+            "editor.wordWrap": "on"
+        })
+    );
+}
