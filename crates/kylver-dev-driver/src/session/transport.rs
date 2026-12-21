@@ -2,8 +2,8 @@
 
 use std::fs::{self, Permissions};
 use std::io::{self, BufRead, BufReader, Write};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::os::unix::net::UnixListener;
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::time::Duration;
 
@@ -28,18 +28,29 @@ pub fn socket(path: &Path) -> Result<()> {
             && metadata.mode() & 0o777 == 0o700,
         "socket requires a private 0700 directory"
     );
+    let mut client = accept_once(path)?;
+    let credentials = rustix::net::sockopt::socket_peercred(&client)?;
+    ensure!(credentials.uid == rustix::process::getuid(), "invalid peer");
+    client.set_read_timeout(Some(Duration::from_secs(120)))?;
+    client.set_write_timeout(Some(Duration::from_secs(5)))?;
+    serve(&mut BufReader::new(client.try_clone()?), &mut client)
+}
+
+fn accept_once(path: &Path) -> io::Result<UnixStream> {
     let listener = UnixListener::bind(path)?;
-    let result = (|| {
-        fs::set_permissions(path, Permissions::from_mode(0o600))?;
-        let (mut client, _) = listener.accept()?;
-        let credentials = rustix::net::sockopt::socket_peercred(&client)?;
-        ensure!(credentials.uid == rustix::process::getuid(), "invalid peer");
-        client.set_read_timeout(Some(Duration::from_secs(120)))?;
-        client.set_write_timeout(Some(Duration::from_secs(5)))?;
-        serve(&mut BufReader::new(client.try_clone()?), &mut client)
-    })();
-    fs::remove_file(path)?;
-    result
+    let original = fs::symlink_metadata(path)?;
+    if !original.file_type().is_socket() {
+        return Err(io::Error::other("socket path replaced during bind"));
+    }
+    let accepted =
+        fs::set_permissions(path, Permissions::from_mode(0o600)).and_then(|()| listener.accept());
+    if let Ok(current) = fs::symlink_metadata(path)
+        && current.dev() == original.dev()
+        && current.ino() == original.ino()
+    {
+        fs::remove_file(path)?;
+    }
+    accepted.map(|(client, _)| client)
 }
 
 fn serve(reader: &mut impl BufRead, writer: &mut impl Write) -> Result<()> {

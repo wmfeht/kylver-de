@@ -161,3 +161,51 @@ fn session_audio_refs_survive_default_switch_without_retargeting() {
         current["revision"].as_u64().expect("revision") + 1
     );
 }
+
+#[test]
+fn session_socket_retires_after_accept_and_preserves_replacement() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixStream;
+    use std::time::{Duration, Instant};
+
+    let dir = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .expect("private directory");
+    let path = dir.path().join("driver.sock");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_kylver-dev-driver"))
+        .arg("--socket")
+        .arg(&path)
+        .spawn()
+        .expect("driver");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut client = loop {
+        match UnixStream::connect(&path) {
+            Ok(stream) => break stream,
+            Err(err) if Instant::now() < deadline => {
+                assert!(child.try_wait().expect("child status").is_none(), "{err}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(err) => panic!("socket unavailable: {err}"),
+        }
+    };
+    client
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("timeout");
+    writeln!(client, "{}", json!({"id":1,"op":"hello","version":1})).expect("hello");
+    let mut line = String::new();
+    BufReader::new(&client).read_line(&mut line).expect("reply");
+    let reply: Value = serde_json::from_str(&line).expect("valid JSON");
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(
+        UnixStream::connect(&path)
+            .expect_err("one connection only")
+            .kind(),
+        std::io::ErrorKind::NotFound
+    );
+    fs::write(&path, b"replacement").expect("reuse socket path");
+    drop(client);
+    assert!(child.wait().expect("driver exit").success());
+    assert_eq!(fs::read(&path).expect("replacement file"), b"replacement");
+}
