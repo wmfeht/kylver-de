@@ -2,7 +2,10 @@
 
 //! Stage B readback and pixel checks for the same output across lock transitions.
 
-use std::ops::Range;
+use std::{
+    ops::Range,
+    sync::{Mutex, MutexGuard, PoisonError},
+};
 
 use kylver_compositor::{
     backend::scene::{StageBRenderOptions, StageBSceneHost},
@@ -11,9 +14,20 @@ use kylver_compositor::{
 use kylver_gpu::{MemfdPanelHost, VulkanHostContext, readback_texture_rgba};
 use wgpu::{TextureFormat, TextureUsages};
 
+// Match kylver-gpu's test guard: integration tests link kylver-gpu without
+// cfg(test), so concurrent Vulkan device teardown and pipeline creation can
+// deadlock on NVIDIA drivers (#235, #338).
+static GPU_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+pub(super) fn lock_gpu() -> MutexGuard<'static, ()> {
+    GPU_TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 pub(super) struct Renderer {
     scene: StageBSceneHost,
     pub panels: MemfdPanelHost,
+    // Keep last so Vulkan resources drop before releasing GPU_TEST_LOCK.
+    _gpu_guard: MutexGuard<'static, ()>,
 }
 
 pub(super) struct Target {
@@ -23,20 +37,28 @@ pub(super) struct Target {
 }
 
 impl Renderer {
-    pub fn new() -> Self {
+    fn build(max_idle_renderers: Option<usize>) -> Self {
+        let gpu_guard = lock_gpu();
         let ctx = VulkanHostContext::new_headless_fallback()
             .expect("headless llvmpipe VulkanHostContext");
-        let panels = MemfdPanelHost::new_internal_texture(ctx);
+        let mut panels = MemfdPanelHost::new_internal_texture(ctx);
+        if let Some(max) = max_idle_renderers {
+            panels.set_max_idle_renderers(max);
+        }
         let scene = StageBSceneHost::new(panels.context()).expect("init StageBSceneHost");
-        Self { scene, panels }
+        Self {
+            scene,
+            panels,
+            _gpu_guard: gpu_guard,
+        }
+    }
+
+    pub fn new() -> Self {
+        Self::build(None)
     }
 
     pub fn recycled() -> Self {
-        let ctx = VulkanHostContext::new_headless_fallback().expect("init VulkanHostContext");
-        let mut panels = MemfdPanelHost::new_internal_texture(ctx);
-        panels.set_max_idle_renderers(1);
-        let scene = StageBSceneHost::new(panels.context()).expect("init StageBSceneHost");
-        Self { scene, panels }
+        Self::build(Some(1))
     }
 
     pub fn target(&self, label: &str, size: (u32, u32), extra_usage: TextureUsages) -> Target {

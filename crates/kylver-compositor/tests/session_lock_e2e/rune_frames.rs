@@ -177,6 +177,7 @@ impl LockLabel {
     }
 
     pub fn reference(&self) -> Frame {
+        let _gpu_guard = super::render::lock_gpu();
         let ctx = VulkanHostContext::new_headless_fallback().expect("ref VulkanHostContext");
         let mut host = MemfdPanelHost::new_offscreen(ctx);
         let reader = ShmRingReader::from_fd(
