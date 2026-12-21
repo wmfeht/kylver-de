@@ -586,6 +586,7 @@ impl Dispatch<WlOutput, u32> for WaylandLockState {
             && let Some(surface_slot) = state.surfaces.get(output_id)
             && surface_slot.configured_size.is_some()
             && surface_slot.fractional_scale_120.is_none()
+            && surface_slot.is_rune()
         {
             state.render_and_commit_surface(*output_id, qh);
         }
@@ -777,7 +778,7 @@ impl Dispatch<WpFractionalScaleV1, u32> for WaylandLockState {
         let prev = effective_scale_120(slot.fractional_scale_120, integer_scale);
         slot.fractional_scale_120 = (scale > 0).then_some(scale.clamp(60, 1200));
         let next = effective_scale_120(slot.fractional_scale_120, integer_scale);
-        if slot.configured_size.is_some() && next != prev {
+        if slot.configured_size.is_some() && next != prev && slot.is_rune() {
             state.render_and_commit_surface(*output_id, qh);
         }
     }

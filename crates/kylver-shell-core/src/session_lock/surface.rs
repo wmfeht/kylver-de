@@ -20,6 +20,10 @@ impl LockSurfaceBackend {
 }
 
 impl LockSurfaceSlot {
+    pub(super) fn is_rune(&self) -> bool {
+        matches!(self.backend, LockSurfaceBackend::Rune { .. })
+    }
+
     pub(super) fn destroy(self) {
         self.lock_surface.destroy();
         if let Some(fs) = self.fractional_scale {
