@@ -35,9 +35,10 @@ pub use luau_host::{
     NOTIFICATION_TOAST_SURFACE_ID, RealHostBridge, WORKSPACES_EXTENSION_ID,
     discover_bundled_extensions_dir, discover_bundled_extensions_dir_with,
     discover_user_extensions_dir, discover_user_extensions_dir_with,
-    extension_effective_config_json, service_event_topic, slice_to_domain, slices_changed,
-    snapshot_domain_to_json, spawn_extension_hot_reload, spawn_extension_hot_reload_with_bridge,
-    sync_extensions_config, sync_shell_config_to_extensions, wire_service_events_to_extensions,
+    dispatch_notification_invocation, extension_effective_config_json, service_event_topic,
+    slice_to_domain, slices_changed, snapshot_domain_to_json, spawn_extension_hot_reload,
+    spawn_extension_hot_reload_with_bridge, sync_extensions_config,
+    sync_shell_config_to_extensions, wire_service_events_to_extensions,
 };
 pub use overlay_host::{
     ActivePopout, BackdropClickOutcome, BarAnchorRegistry, BarBleedInsets, BarHitTarget,

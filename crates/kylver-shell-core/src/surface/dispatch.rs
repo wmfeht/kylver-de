@@ -136,6 +136,7 @@ pub enum ShellAction {
         /// JSON-encoded [`kylver_protocol::ipc::CaptureAction`] payload.
         args_json: String,
     },
+    AnnotateScreenshot(String),
     /// Request the compositor to update native Night Light settings via
     /// `kylver_shell_manager_v1.set_night_light` (protocol v3).
     SetNightLight {

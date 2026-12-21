@@ -1096,6 +1096,10 @@ pub enum CaptureSubcommand {
         /// Explicit output PNG file path.
         #[arg(long, short = 'o', value_name = "PATH", value_parser = parse_non_empty)]
         output: Option<String>,
+
+        /// Open the saved screenshot in the configured annotator.
+        #[arg(long, default_value_t = false)]
+        annotate: bool,
     },
 
     /// Start, stop, or toggle hardware-accelerated compositor screen recording.
@@ -1123,11 +1127,13 @@ impl CaptureSubcommand {
                 cursor,
                 no_clipboard,
                 output,
+                annotate,
             } => CaptureAction::Screenshot {
                 target: resolve_cli_capture_target(*region, *window),
                 include_cursor: *cursor,
                 copy_to_clipboard: !*no_clipboard,
                 save_path: output.clone(),
+                annotate: *annotate,
             },
             Self::Record { command } => command.to_action(),
             Self::Status => CaptureAction::Status,

@@ -89,6 +89,7 @@ pub(super) fn check_blocked_requests(control_sock: &Path) {
                 include_cursor: false,
                 copy_to_clipboard: false,
                 save_path: None,
+                annotate: false,
             },
         },
     ];

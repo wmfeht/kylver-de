@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: MIT
+
+[rule]
+id = "satty"
+label = "Satty Screenshot Annotator"
+
+[match]
+app_id = { mode = "exact", value = "com.gabm.satty" }
+
+[placement]
+floating = true
+centered = true

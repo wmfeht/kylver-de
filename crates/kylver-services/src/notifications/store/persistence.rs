@@ -112,11 +112,17 @@ impl NotificationStore {
         };
         let saved_count = records.len();
         let mut max_id = 0u32;
-        for rec in records.into_iter().filter(|r| !r.overlay.transient) {
+        let mut stripped_actions = false;
+        for mut rec in records.into_iter().filter(|r| !r.overlay.transient) {
             max_id = max_id.max(rec.id);
             if rec.app_muted(&self.config, &self.runtime_muted_apps) {
                 continue;
             }
+            // In-memory screenshot path mappings are lost across restarts.
+            let before_actions = rec.actions.len();
+            rec.actions
+                .retain(|a| a.key != crate::SCREENSHOT_ANNOTATE_ACTION_KEY);
+            stripped_actions |= rec.actions.len() != before_actions;
             if !rec.read {
                 self.unread_count = self.unread_count.saturating_add(1);
             }
@@ -126,7 +132,7 @@ impl NotificationStore {
             }
         }
         // Rewrite even when the first muted record was beyond the new limit.
-        self.history_dirty |= self.history.len() != saved_count;
+        self.history_dirty |= self.history.len() != saved_count || stripped_actions;
         self.advance_past_id(max_id);
     }
 

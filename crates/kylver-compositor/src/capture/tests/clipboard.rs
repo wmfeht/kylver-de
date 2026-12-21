@@ -154,6 +154,7 @@ fn capture_to_clipboard(state: &mut KylverState, shot_path: &Path) {
             include_cursor: false,
             copy_to_clipboard: true,
             save_path: Some(shot_path.to_string_lossy().into_owned()),
+            annotate: false,
         })
         .expect("queue screenshot");
     state.process_headless_captures();
@@ -233,6 +234,7 @@ fn assert_clipboard_denials(state: &mut KylverState, shot_path: &Path, disk_png:
             width: 48,
             height: 32,
             png_bytes: Some(disk_png),
+            annotate: false,
         });
     let locked_events = state.drain_capture_completions();
     assert!(matches!(
@@ -255,6 +257,7 @@ fn assert_clipboard_denials(state: &mut KylverState, shot_path: &Path, disk_png:
             width: 48,
             height: 32,
             png_bytes: Some(vec![0x89; MAX_PERSISTED_MIME_BYTES + 1]),
+            annotate: false,
         });
     let oversized_events = state.drain_capture_completions();
     assert!(matches!(

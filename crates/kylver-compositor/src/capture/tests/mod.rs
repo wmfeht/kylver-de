@@ -98,6 +98,7 @@ fn headless_screenshot_writes_valid_png_file() {
                 include_cursor: false,
                 copy_to_clipboard: false,
                 save_path: Some(out_path.to_string_lossy().into_owned()),
+                annotate: false,
             },
             CoreSize::new(1280, 720),
             &[],
@@ -135,6 +136,48 @@ fn headless_screenshot_writes_valid_png_file() {
         }
         other => panic!("expected ScreenshotSaved event, got {other:?}"),
     }
+}
+
+#[test]
+fn screenshot_annotate_flag_propagates_to_completion_event() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let out_path = dir.path().join("annotate.png");
+    let mut mgr = CaptureManager::new();
+    let _ = mgr
+        .handle_action(
+            CaptureAction::Screenshot {
+                target: CaptureTarget::Region {
+                    x: 0,
+                    y: 0,
+                    width: 32,
+                    height: 32,
+                },
+                include_cursor: false,
+                copy_to_clipboard: false,
+                save_path: Some(out_path.to_string_lossy().into_owned()),
+                annotate: true,
+            },
+            CoreSize::new(640, 480),
+            &[],
+            "wayland-test",
+            true,
+        )
+        .expect("queue screenshot");
+    mgr.process_headless_captures();
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut got_event = None;
+    while Instant::now() < deadline {
+        if let Some(ev) = mgr.poll_completions().into_iter().next() {
+            got_event = Some(ev);
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(matches!(
+        got_event,
+        Some(CaptureEventPayload::ScreenshotSaved { annotate: true, .. })
+    ));
 }
 
 #[test]

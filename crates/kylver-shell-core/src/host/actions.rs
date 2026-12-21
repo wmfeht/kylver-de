@@ -49,6 +49,7 @@ impl<T: HostTransport> HostRuntime<T> {
                 terminal,
             } => self.launch_app(program, args, terminal),
             OpenFile(path) => self.open_file(path),
+            AnnotateScreenshot(path) => self.annotate_screenshot(path),
             PinItem(id) => self.pin(&id),
             UnpinItem(id) => self.unpin(&id),
             ApplyThemePreset(preset) => self.apply_preset(&preset),

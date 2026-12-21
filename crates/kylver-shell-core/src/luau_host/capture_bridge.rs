@@ -75,11 +75,13 @@ impl RealHostBridge {
         let copy_to_clipboard =
             extract_bool(params, &["copy_to_clipboard", "clipboard"]).unwrap_or(true);
         let save_path = extract_str(params, &["save_path", "path"]).map(str::to_owned);
+        let annotate = extract_bool(params, &["annotate"]).unwrap_or(false);
         let action = CaptureAction::Screenshot {
             target,
             include_cursor,
             copy_to_clipboard,
             save_path,
+            annotate,
         };
 
         self.dispatch_capture("screenshot", action)
