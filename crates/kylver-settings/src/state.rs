@@ -24,7 +24,7 @@ use crate::host::{
     ConfigFileKind, ConfigHealth, DecorationPackSummary, DisplaysSnapshot,
     ExtensionSettingsDescriptor, HdrSettingsSnapshot, InputConfigSnapshot, KeybindEntry,
     KylverSettingsHost, LuauConfigEntry, NetworkSettingsSnapshot, PinnedItemSummary,
-    PowerLockSnapshot, SettingsDiagnostics, ThemeCatalogEntry,
+    PowerLockSnapshot, ResetSelection, SettingsDiagnostics, ThemeCatalogEntry,
 };
 use crate::pages::bar::{ActiveBarWidgetDrag, BarWidgetDragState};
 use crate::watcher::ConfigChange;
@@ -199,6 +199,7 @@ pub struct SettingsState {
     pub expanded_tracebacks: BTreeSet<String>,
     /// Two-step reset-all confirmation state (used by Page 8).
     pub confirm_reset_all: bool,
+    pub reset_selection: ResetSelection,
     pub confirm_reset_bar: bool,
 
     /// Connector name currently selected on the Displays & Color page.
@@ -387,6 +388,7 @@ impl SettingsState {
             collapsed_extension_search: None,
             expanded_tracebacks: BTreeSet::new(),
             confirm_reset_all: false,
+            reset_selection: ResetSelection::default(),
             confirm_reset_bar: false,
             selected_display_connector,
             display_draft_outputs,

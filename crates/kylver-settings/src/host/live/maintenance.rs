@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT
 
-use crate::host::config_health::ConfigFileKind;
+use crate::host::config_health::{ConfigFileKind, create_reset_backup};
 use crate::host::{
-    HostResult, KylverSettingsHost, LiveSettingsHost, LuauConfigEntry, SettingsDiagnostics,
-    copy_theme_file_on_edit, format_theme_display_name,
+    HostResult, KylverSettingsHost, LiveSettingsHost, LuauConfigEntry, ResetSelection,
+    SettingsDiagnostics, copy_theme_file_on_edit, format_theme_display_name,
 };
 use kylver_luau::WorkspaceLayoutConfig;
 use kylver_protocol::ipc::{
@@ -15,7 +15,7 @@ use kylver_services::{
 };
 use kylver_tokens::{user_theme_path, user_themes_dir};
 use serde_json::Value;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub(in crate::host) fn luau_configs(host: &LiveSettingsHost) -> Vec<LuauConfigEntry> {
     let cfg_root = host.config_root();
@@ -228,22 +228,98 @@ pub(in crate::host) fn reset_defaults(host: &LiveSettingsHost, scope: Option<&st
             host.save_shell_config(&cfg)
         }
         Some("keybinds") => host.reset_all_keybinds(),
-        None => {
-            // Intentionally preserves hardware display calibration (`[[outputs]]` in `hdr.toml`
-            // and `monitors.toml`); per-section reset buttons handle HDR calibration explicitly.
-            host.guard_config_write(ConfigFileKind::Shell)?;
-            host.guard_config_write(ConfigFileKind::Keybinds)?;
-            host.reset_theme_overrides()?;
-            host.save_shell_config(&ShellConfig::default())?;
-            host.reset_all_keybinds()?;
-            if let Some(path) = host.layouts_config_path.as_deref() {
-                WorkspaceLayoutConfig::default()
-                    .save_atomic(path)
-                    .map_err(|err| format!("Failed to reset layouts.toml: {err}"))?;
-            }
-            Ok(())
-        }
+        None => reset_selected_defaults(host, ResetSelection::default()).map(|_| ()),
         Some(other) => Err(format!("Unknown reset scope `{other}`")),
+    }
+}
+
+pub(in crate::host) fn reset_selected_defaults(
+    host: &LiveSettingsHost,
+    selection: ResetSelection,
+) -> HostResult<Option<PathBuf>> {
+    if !selection.any_selected() {
+        return Ok(None);
+    }
+    if selection.shell {
+        host.guard_config_write(ConfigFileKind::Shell)?;
+    }
+    if selection.keybinds {
+        host.guard_config_write(ConfigFileKind::Keybinds)?;
+    }
+
+    let targets = selected_backup_targets(host, selection);
+    let backup_root = host.config_root().join("backups");
+    let backup_dir = create_reset_backup(&backup_root, &targets)?;
+
+    apply_selected_resets(host, selection)
+        .map_err(|err| with_backup_hint(err, backup_dir.as_deref()))?;
+    Ok(backup_dir)
+}
+
+fn selected_backup_targets(
+    host: &LiveSettingsHost,
+    selection: ResetSelection,
+) -> Vec<(&'static str, PathBuf)> {
+    let candidates = [
+        (
+            selection.theme_overrides,
+            "theme.toml",
+            host.service_paths
+                .user_theme
+                .clone()
+                .or_else(user_theme_path),
+        ),
+        (
+            selection.shell,
+            "shell.toml",
+            host.service_paths.shell_config.clone(),
+        ),
+        (
+            selection.keybinds,
+            "keybinds.toml",
+            host.keybinds_path.clone(),
+        ),
+        (
+            selection.layouts,
+            "layouts.toml",
+            host.layouts_config_path.clone(),
+        ),
+    ];
+    candidates
+        .into_iter()
+        .filter_map(|(selected, name, path)| selected.then_some(path?).map(|p| (name, p)))
+        .collect()
+}
+
+fn apply_selected_resets(host: &LiveSettingsHost, selection: ResetSelection) -> HostResult {
+    // Intentionally preserves hardware display calibration (`[[outputs]]` in `hdr.toml`
+    // and `monitors.toml`); per-section reset buttons handle HDR calibration explicitly.
+    if selection.theme_overrides {
+        host.reset_theme_overrides()?;
+    }
+    if selection.shell {
+        host.save_shell_config(&ShellConfig::default())?;
+    }
+    if selection.keybinds {
+        host.reset_all_keybinds()?;
+    }
+    if selection.layouts
+        && let Some(path) = host.layouts_config_path.as_deref()
+    {
+        WorkspaceLayoutConfig::default()
+            .save_atomic(path)
+            .map_err(|err| format!("Failed to reset layouts.toml: {err}"))?;
+    }
+    Ok(())
+}
+
+fn with_backup_hint(err: String, backup_dir: Option<&Path>) -> String {
+    match backup_dir {
+        Some(dir) => format!(
+            "{err}. Previous config files were backed up to {} for recovery.",
+            dir.display()
+        ),
+        None => err,
     }
 }
 

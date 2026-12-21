@@ -59,6 +59,8 @@ pub fn view(state: &SettingsState, _cx: &mut Cx<SettingsState>) -> El {
 
     if let Some(pending) = &state.display_revert_pending {
         shell = shell.child(pages::displays::revert_confirmation_modal(look, pending));
+    } else if state.confirm_reset_all {
+        shell = shell.child(pages::about::reset_confirmation_modal(state, look));
     }
 
     shell
@@ -319,7 +321,8 @@ fn prepend_banners(state: &SettingsState, look: &KylverLook, content: &mut Vec<E
                 .child(
                     text(banner.clone())
                         .font(row_desc_font(look))
-                        .color(c.text_accent),
+                        .color(c.text_accent)
+                        .wrap(),
                 ),
         );
     }
@@ -339,7 +342,8 @@ fn prepend_banners(state: &SettingsState, look: &KylverLook, content: &mut Vec<E
                 .child(
                     text(err.clone())
                         .font(row_desc_font(look))
-                        .color(c.danger.fg),
+                        .color(c.danger.fg)
+                        .wrap(),
                 ),
         );
     }

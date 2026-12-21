@@ -8,14 +8,15 @@ use std::path::Path;
 
 use kylver_kit::{IconName, KylverLook};
 use kylver_services::EditorTarget;
-use rune::{El, col, el, row, text};
+use rune::{Cursor, El, col, el, row, text};
 
 use crate::controls::{
-    BadgeTone, RowSpec, action_button, badge_pill, control_border, danger_action_button,
-    group_card, icon_button, middle_truncate, mono_font, option_row, page_title_font,
-    row_desc_font, section_heading,
+    BadgeTone, RowSpec, action_button, badge_pill, card_surface, control_border,
+    danger_action_button, group_card, icon_button, middle_truncate, mono_font, option_row,
+    page_title_font, panel_border, readable_accent_ink, row_desc_font, row_title_font,
+    section_heading,
 };
-use crate::host::ExtensionHealth;
+use crate::host::{ExtensionHealth, ResetGroup};
 use crate::state::SettingsState;
 
 /// Searchable keywords for global settings search across the About & Diagnostics page.
@@ -62,7 +63,7 @@ pub fn build(state: &SettingsState) -> Vec<El> {
         out.push(card);
     }
 
-    if let Some(card) = maintenance_section(state, look, &matches) {
+    if let Some(card) = maintenance_section(look, &matches) {
         out.push(section_heading(look, "MAINTENANCE", first));
         out.push(card);
     }
@@ -397,18 +398,14 @@ fn shortcuts_row(look: &KylverLook) -> El {
     )
 }
 
-fn maintenance_section(
-    state: &SettingsState,
-    look: &KylverLook,
-    matches: &impl Fn(&str) -> bool,
-) -> Option<El> {
+fn maintenance_section(look: &KylverLook, matches: &impl Fn(&str) -> bool) -> Option<El> {
     let mut rows = Vec::new();
 
     if matches("maintenance reload all theme shell keybinds extensions decorations workflows") {
         rows.push(Some(reload_row(look)));
     }
-    if matches("maintenance reset defaults factory restore confirm cancel") {
-        rows.push(Some(reset_row(state)));
+    if matches("maintenance reset defaults factory restore confirm cancel layouts backup") {
+        rows.push(Some(reset_row(look)));
     }
     group_card(look, rows)
 }
@@ -434,56 +431,188 @@ fn reload_row(look: &KylverLook) -> El {
     )
 }
 
-fn reset_row(state: &SettingsState) -> El {
-    let look = &state.look;
-    let controls = if state.confirm_reset_all {
-        row()
-            .gap(8.0)
-            .items_center()
-            .child(action_button(
-                look,
-                "about-reset-cancel".to_owned(),
-                "Cancel",
-                None,
-                false,
-                false,
-                |s, _| s.cancel_reset_all(),
-            ))
-            .child(danger_action_button(
-                look,
-                "about-reset-confirm".to_owned(),
-                "Confirm Reset",
-                Some(IconName::Trash),
-                false,
-                |s, _| s.confirm_reset_all_defaults(),
-            ))
-    } else {
-        action_button(
-            look,
-            "about-reset-defaults".to_owned(),
-            "Reset Defaults",
-            Some(IconName::Trash),
-            false,
-            false,
-            |s, _| s.arm_reset_all(),
-        )
-    };
-
-    let desc = if state.confirm_reset_all {
-        "Confirm resetting theme overrides, shell.toml, and keybinds.toml back to defaults."
-    } else {
-        "Restore theme overrides, shell.toml, and keybinds.toml to factory defaults (requires confirmation)."
-    };
-
+fn reset_row(look: &KylverLook) -> El {
+    let trigger = action_button(
+        look,
+        "about-reset-defaults".to_owned(),
+        "Reset Defaults",
+        Some(IconName::Trash),
+        false,
+        false,
+        |s, _| s.arm_reset_all(),
+    );
     option_row(
         look,
         RowSpec::new(
             "about-reset-defaults",
-            "Reset all settings to defaults",
-            desc,
+            "Reset settings to defaults",
+            "Choose which setting groups to restore (theme overrides, shell.toml, keybinds.toml, or layouts.toml). Existing files are backed up first.",
         ),
-        controls,
+        trigger,
     )
+}
+
+pub(crate) fn reset_confirmation_modal(state: &SettingsState, look: &KylverLook) -> El {
+    let kit = &look.kit;
+    let c = &kit.c;
+    let surface_bg = if look.transparency.enabled {
+        look.transparency.overlay_color(look.bg_overlay)
+    } else {
+        look.bg_overlay
+    };
+    let border = kit.alpha(c.bg_accent, 0.55);
+    let ink = readable_accent_ink(look, card_surface(look), surface_bg, c.text_accent);
+    let checklist = ResetGroup::ALL
+        .into_iter()
+        .map(|group| reset_group_row(state, look, group));
+    let any_selected = state.reset_selection.any_selected();
+
+    let dialog = col()
+        .key("about-reset-dialog")
+        .role("alertdialog")
+        .label("Reset settings to defaults")
+        .w_full()
+        .max_w(500.0)
+        .padding(20.0)
+        .gap(14.0)
+        .radius(look.round(12.0))
+        .fill(surface_bg)
+        .border(1.0, border)
+        .modal_tx(false, |s: &mut SettingsState, _| s.cancel_reset_all())
+        .child(reset_modal_header(look, ink))
+        .child(
+            text(
+                "Select which setting groups to restore. Existing selected config files are copied to a timestamped backup directory before defaults are written.",
+            )
+            .font(row_desc_font(look))
+            .color(c.text_muted)
+            .wrap(),
+        )
+        .child(
+            col()
+                .key("about-reset-checklist")
+                .w_full()
+                .gap(6.0)
+                .children(checklist),
+        )
+        .child(
+            text("Display calibration (hdr.toml, monitors.toml) is not modified.")
+                .font(row_desc_font(look))
+                .color(c.text_muted)
+                .wrap(),
+        )
+        .child(reset_modal_actions(look, any_selected));
+
+    el().key("about-reset-modal-overlay")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .center()
+        .padding(24.0)
+        .fill(look.fill.panel_scrim)
+        .child(kit.elevate(dialog, &kit.elevation.overlay))
+}
+
+fn reset_modal_header(look: &KylverLook, ink: rune::Color) -> El {
+    row()
+        .w_full()
+        .gap(12.0)
+        .items_center()
+        .child(look.icon_el(IconName::Warning, 20.0, ink))
+        .child(
+            text("Reset settings to defaults")
+                .font(row_title_font(look))
+                .color(ink)
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .wrap(),
+        )
+}
+
+fn reset_group_row(state: &SettingsState, look: &KylverLook, group: ResetGroup) -> El {
+    let c = &look.kit.c;
+    let checked = state.reset_selection.is_selected(group);
+    let (box_fill, box_border) = if checked {
+        (c.bg_accent, c.bg_accent)
+    } else {
+        (look.fill.muted, control_border(look))
+    };
+    let checkbox = el()
+        .size(18.0, 18.0)
+        .center()
+        .radius(look.round(5.0))
+        .fill(box_fill)
+        .border(1.0, box_border)
+        .a11y_hidden()
+        .children(checked.then(|| look.icon_el(IconName::Check, 12.0, c.text_inverse)));
+
+    row()
+        .key(format!("about-reset-group-{}", group.key()))
+        .role("checkbox")
+        .checked(checked)
+        .label(group.label().to_owned())
+        .description(group.description().to_owned())
+        .w_full()
+        .px(12.0)
+        .py(9.0)
+        .gap(12.0)
+        .items_center()
+        .radius(look.round(8.0))
+        .fill(card_surface(look))
+        .border(1.0, panel_border(look))
+        .hover(c.hover)
+        .press(c.pressed)
+        .focusable(true)
+        .focus_ring(2.0, -2.0, c.border_focus)
+        .cursor(Cursor::Pointer)
+        .press_on_return()
+        .on_press(move |s: &mut SettingsState| s.toggle_reset_group(group))
+        .child(checkbox)
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .gap(2.0)
+                .a11y_hidden()
+                .child(
+                    text(group.label().to_owned())
+                        .font(row_title_font(look))
+                        .color(c.text_base)
+                        .wrap(),
+                )
+                .child(
+                    text(group.description().to_owned())
+                        .font(row_desc_font(look))
+                        .color(c.text_muted)
+                        .wrap(),
+                ),
+        )
+}
+
+fn reset_modal_actions(look: &KylverLook, any_selected: bool) -> El {
+    row()
+        .w_full()
+        .pt(2.0)
+        .gap(8.0)
+        .items_center()
+        .child(el().grow(1.0))
+        .child(action_button(
+            look,
+            "about-reset-cancel".to_owned(),
+            "Cancel",
+            None,
+            false,
+            false,
+            |s, _| s.cancel_reset_all(),
+        ))
+        .child(danger_action_button(
+            look,
+            "about-reset-confirm".to_owned(),
+            "Confirm Reset",
+            Some(IconName::Trash),
+            !any_selected,
+            |s, _| s.confirm_reset_all_defaults(),
+        ))
 }
 
 fn keycap_pill(look: &KylverLook, label: &str) -> El {

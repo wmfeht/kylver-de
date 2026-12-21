@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: MIT
 
 use crate::host::{
-    HostResult, InMemorySettingsHost, KylverSettingsHost, LuauConfigEntry, SettingsDiagnostics,
-    default_bar_layout,
+    HostResult, InMemorySettingsHost, KylverSettingsHost, LuauConfigEntry, ResetSelection,
+    SettingsDiagnostics, default_bar_layout,
 };
-use kylver_luau::KeybindOverrides;
 use kylver_services::{EditorTarget, ShellConfig};
 use std::path::{Path, PathBuf};
 
@@ -184,18 +183,39 @@ pub(in crate::host) fn reset_defaults(
             Ok(())
         }
         Some("keybinds") => host.reset_all_keybinds(),
-        None => {
-            // Intentionally preserves hardware display calibration (`[[outputs]]` in `hdr.toml`
-            // and `monitors.toml`).
-            host.reset_theme_overrides()?;
-            let mut g = host.lock();
-            g.shell_config = ShellConfig::default();
-            g.shell_config.bar.layout = Some(default_bar_layout());
-            g.keybinds = KeybindOverrides::default();
-            Ok(())
-        }
+        None => reset_selected_defaults(host, ResetSelection::default()).map(|_| ()),
         Some(other) => Err(format!("Unknown reset scope `{other}`")),
     }
+}
+
+pub(in crate::host) fn reset_selected_defaults(
+    host: &InMemorySettingsHost,
+    selection: ResetSelection,
+) -> HostResult<Option<PathBuf>> {
+    if !selection.any_selected() {
+        return Ok(None);
+    }
+    let backup_dir = {
+        let mut g = host.lock();
+        g.reset_selected_calls.push(selection);
+        PathBuf::from("/virtual/config/kylver/backups/reset-test")
+    };
+    if selection.theme_overrides {
+        host.reset_theme_overrides()?;
+    }
+    if selection.shell {
+        let mut g = host.lock();
+        g.shell_config = ShellConfig::default();
+        g.shell_config.bar.layout = Some(default_bar_layout());
+    }
+    if selection.keybinds {
+        host.reset_all_keybinds()?;
+    }
+    if selection.layouts {
+        let mut g = host.lock();
+        g.active_layout = "kylver.master".to_owned();
+    }
+    Ok(Some(backup_dir))
 }
 
 pub(in crate::host) fn focus_settings_window(_host: &InMemorySettingsHost) -> HostResult {
