@@ -640,11 +640,20 @@ local function apply_async_error(state: BluetoothState, payload: any): boolean
 	if msg == nil then
 		return false
 	end
+	local prev_fp = state.fingerprint
+	local refreshed = refresh_status(state)
+	if type(payload) == "table" and payload.operation == "bluetooth.set_discovery" then
+		local adapter = Panel.default_adapter(state)
+		if adapter == nil or not adapter.discovering then
+			state.owns_discovery = false
+			state.discovery_confirmed = false
+		end
+	end
+	-- Assign after refresh_status so apply_snapshot's recovery clear cannot drop the new error.
 	state.status_message = msg
 	local next_fp = compute_fingerprint(state)
-	local changed = next_fp ~= state.fingerprint
 	state.fingerprint = next_fp
-	return changed
+	return refreshed or next_fp ~= prev_fp
 end
 
 -- Returns `true` ONLY when Bluetooth state visually changed; returns `false` on no-ops

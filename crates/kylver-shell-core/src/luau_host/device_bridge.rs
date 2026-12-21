@@ -245,29 +245,26 @@ pub(super) fn finish_async_bluetooth_outcome(
                 error = %message,
                 "async Bluetooth D-Bus operation failed"
             );
-            notify_bluetooth_async_error(weak_ext, dispatcher, op_name, message);
+            notify_bluetooth_async_error(hub, weak_ext, dispatcher, op_name, message);
         }
     }
 }
 
-fn notify_bluetooth_async_error(
-    weak_ext: &Option<Weak<Mutex<ExtensionManager>>>,
+fn lookup_bluetooth_handle(
+    ext_arc: &Mutex<ExtensionManager>,
+) -> Option<kylver_luau::ExtensionHandle> {
+    let mgr = ext_arc
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    mgr.extension_handle(BLUETOOTH_EXT_ID)
+}
+
+fn deliver_bluetooth_error(
+    handle: kylver_luau::ExtensionHandle,
     dispatcher: &ShellDispatcher,
     op_name: &str,
     error: String,
 ) {
-    let Some(ext_arc) = weak_ext.as_ref().and_then(Weak::upgrade) else {
-        return;
-    };
-    let handle = {
-        let mgr = ext_arc
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        mgr.extension_handle(BLUETOOTH_EXT_ID)
-    };
-    let Some(handle) = handle else {
-        return;
-    };
     let payload = json!({
         "error": error,
         "operation": op_name,
@@ -278,4 +275,36 @@ fn notify_bluetooth_async_error(
             disp.dispatch(ShellAction::RequestRedraw);
         }
     });
+}
+
+fn notify_bluetooth_async_error(
+    hub: &ServiceHub,
+    weak_ext: &Option<Weak<Mutex<ExtensionManager>>>,
+    dispatcher: &ShellDispatcher,
+    op_name: &str,
+    error: String,
+) {
+    let Some(ext_arc) = weak_ext.as_ref().and_then(Weak::upgrade) else {
+        return;
+    };
+    let handle = match ext_arc.try_lock() {
+        Ok(mgr) => mgr.extension_handle(BLUETOOTH_EXT_ID),
+        Err(std::sync::TryLockError::Poisoned(p)) => {
+            p.into_inner().extension_handle(BLUETOOTH_EXT_ID)
+        }
+        Err(std::sync::TryLockError::WouldBlock) => {
+            let ext = ext_arc.clone();
+            let disp = dispatcher.clone();
+            let op = op_name.to_owned();
+            drop(hub.spawn_blocking(move || {
+                if let Some(handle) = lookup_bluetooth_handle(&ext) {
+                    deliver_bluetooth_error(handle, &disp, &op, error);
+                }
+            }));
+            return;
+        }
+    };
+    if let Some(handle) = handle {
+        deliver_bluetooth_error(handle, dispatcher, op_name, error);
+    }
 }
