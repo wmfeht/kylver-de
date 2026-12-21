@@ -211,37 +211,38 @@ impl Test for KeybindsTest {
         // 1. Every effective chord for BUILTIN_KEYBINDS must parse and round-trip through format_key_chord!
         let mut by_parsed: BTreeMap<kylver_core::KeyChord, Vec<String>> = BTreeMap::new();
         for spec in BUILTIN_KEYBINDS {
-            let eff = app.overrides.effective_chord(spec.id, spec.default_chord);
-            let parsed = validate_chord(eff).map_err(|e| {
-                Failure::assert(
-                    "effective-chord-valid",
-                    format!(
-                        "effective chord for {} ({eff:?}) failed validate_chord: {e}",
-                        spec.id
-                    ),
-                )
-            })?;
-            let formatted = format_key_chord(&parsed);
-            let reparsed = validate_chord(&formatted).map_err(|e| {
-                Failure::assert(
-                    "format-chord-reparses",
-                    format!(
-                        "format_key_chord({parsed:?}) -> {formatted:?} failed validate_chord: {e}"
-                    ),
-                )
-            })?;
-            if reparsed != parsed {
-                return Err(Failure::assert(
-                    "format-chord-roundtrip",
-                    format!(
-                        "format_key_chord({parsed:?}) -> {formatted:?} reparsed as {reparsed:?}"
-                    ),
-                ));
+            for eff in app.overrides.effective_chords(spec) {
+                let parsed = validate_chord(eff).map_err(|e| {
+                    Failure::assert(
+                        "effective-chord-valid",
+                        format!(
+                            "effective chord for {} ({eff:?}) failed validate_chord: {e}",
+                            spec.id
+                        ),
+                    )
+                })?;
+                let formatted = format_key_chord(&parsed);
+                let reparsed = validate_chord(&formatted).map_err(|e| {
+                    Failure::assert(
+                        "format-chord-reparses",
+                        format!(
+                            "format_key_chord({parsed:?}) -> {formatted:?} failed validate_chord: {e}"
+                        ),
+                    )
+                })?;
+                if reparsed != parsed {
+                    return Err(Failure::assert(
+                        "format-chord-roundtrip",
+                        format!(
+                            "format_key_chord({parsed:?}) -> {formatted:?} reparsed as {reparsed:?}"
+                        ),
+                    ));
+                }
+                let ids = by_parsed.entry(parsed).or_default();
+                if !ids.iter().any(|existing| existing == spec.id) {
+                    ids.push(spec.id.to_owned());
+                }
             }
-            by_parsed
-                .entry(parsed)
-                .or_default()
-                .push(spec.id.to_owned());
         }
 
         // 2. detect_conflicts must exactly match colliding parsed chords (>= 2 actions).

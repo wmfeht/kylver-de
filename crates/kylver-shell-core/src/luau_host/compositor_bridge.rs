@@ -2,9 +2,7 @@
 
 //! Compositor snapshots, workspace and window commands, and input layout changes.
 
-use kylver_luau::{
-    BUILTIN_KEYBINDS, HostError, HostResult, KeybindOverrides, ServiceDomain, validate_chord,
-};
+use kylver_luau::{BUILTIN_KEYBINDS, HostError, HostResult, KeybindOverrides, ServiceDomain};
 use serde_json::{Value, json};
 
 use super::arguments::{extract_str, extract_u64, parse_json_strict_i32, parse_json_strict_u32};
@@ -142,10 +140,7 @@ impl RealHostBridge {
             .iter()
             .map(|spec| {
                 let chord = overrides.effective_chord(spec.id, spec.default_chord);
-                let overridden = match (validate_chord(spec.default_chord), validate_chord(chord)) {
-                    (Ok(default_kc), Ok(active_kc)) => default_kc != active_kc,
-                    _ => chord != spec.default_chord,
-                };
+                let overridden = overrides.is_spec_overridden(spec);
                 json!({
                     "id": spec.id,
                     "chord": chord,
