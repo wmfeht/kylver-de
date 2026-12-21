@@ -8,7 +8,7 @@ use kylver_protocol::automation::{
     Environment, ErrorCode, Hello, HelloRequest, Isolation, Limits, Operation, OutcomeStrength,
     Reply, Request, VERSION,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -37,6 +37,23 @@ impl Session {
     }
 
     pub fn dispatch(&mut self, value: Value) -> Reply {
+        if !self.journal {
+            return self.process(value);
+        }
+        let Ok(op) = Operation::deserialize(&value["op"]) else {
+            return self.process(value);
+        };
+        let dry_run = self.dry_run || value["dry_run"] == true;
+        let mut reply = self.process(value);
+        if journal::record(op, dry_run, &reply).is_err() {
+            reply
+                .fields
+                .insert("journal_error".into(), Value::Bool(true));
+        }
+        reply
+    }
+
+    fn process(&mut self, value: Value) -> Reply {
         let id = match &value["id"] {
             v @ Value::Number(_) => v.clone(),
             Value::String(s) if s.len() <= 128 => Value::String(s.clone()),
@@ -63,15 +80,9 @@ impl Session {
         if !self.opened {
             return Reply::failure(id, ErrorCode::Denied, "hello required");
         }
-        let dry_run = self.dry_run || request.args.get("dry_run") == Some(&Value::Bool(true));
-        let mut reply = self.route(request.op, request.args, id);
+        let reply = self.route(request.op, request.args, id);
         if self.expired() {
             return revoked(reply.id);
-        }
-        if self.journal && journal::record(request.op, dry_run, &reply).is_err() {
-            reply
-                .fields
-                .insert("journal_error".into(), Value::Bool(true));
         }
         reply
     }

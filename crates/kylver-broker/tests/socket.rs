@@ -220,3 +220,37 @@ fn malformed_frames_are_recoverable_and_fatal_errors_close_the_session() {
     client.0.get_mut().shutdown(Shutdown::Write).expect("eof");
     client.closed();
 }
+
+#[test]
+fn journal_records_early_refusals_for_recognized_operations_only() {
+    let broker = Broker::start();
+    let mut client = broker.connect();
+    let hello = json!({"id":1, "op":"hello", "version":1, "journal":true});
+    assert_eq!(client.request(hello.clone())["ok"], true);
+    let scenario = json!({"id":"CANARY","op":"ui.inspect","fixture":"CANARY","dry_run":true});
+    assert_eq!(client.request(scenario)["error"]["code"], "unsupported");
+    let missing_id = json!({"op":"ui.act","request_id":"CANARY"});
+    assert_eq!(
+        client.request(missing_id)["error"]["code"],
+        "invalid_argument"
+    );
+    assert_eq!(client.request(hello)["error"]["code"], "denied");
+    let unknown = json!({"id":2,"op":"CANARY"});
+    assert_eq!(client.request(unknown)["error"]["code"], "unsupported");
+
+    let lines = fs::read_to_string(broker.journal()).expect("journal");
+    assert!(!lines.contains("CANARY"));
+    let entries: Vec<Value> = lines
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("entry"))
+        .collect();
+    assert_eq!(entries.len(), 3);
+    assert!(entries.iter().all(|entry| entry["kind"] == "refuse"));
+    assert_eq!(entries[0]["op"], "ui.inspect");
+    assert_eq!(entries[0]["reason"], "unsupported");
+    assert_eq!(entries[0]["dry_run"], true);
+    assert_eq!(entries[1]["op"], "ui.act");
+    assert_eq!(entries[1]["reason"], "invalid_argument");
+    assert_eq!(entries[2]["op"], "hello");
+    assert_eq!(entries[2]["reason"], "denied");
+}
