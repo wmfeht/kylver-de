@@ -69,13 +69,26 @@ fn has_configure_window(effects: &[Effect]) -> bool {
         .any(|e| matches!(e, Effect::ConfigureWindow { .. }))
 }
 
+fn computed_rect(layout: &mut Layout, window: u64) -> Rect {
+    let poses = layout
+        .reg
+        .compute(&layout.state.layout_input_for_workspace(1))
+        .expect("scroll layout compute must succeed");
+    poses[&WindowId(window)].rect
+}
+
 #[test]
 fn drop_between_two_stacked_windows_previews_slot_and_inserts_in_middle() {
     let mut layout = stack_column(2);
     layout.add(3);
     let r1_before = layout.rect(1);
     let r2_before = layout.rect(2);
+    let r3_before = layout.rect(3);
     let seam = boundary_point(r1_before, r2_before);
+    let start_ptr = (
+        r3_before.x + r3_before.width * 0.5,
+        r3_before.y + r3_before.height * 0.5,
+    );
 
     let (begin_fx, update_fx) = hover_at(&mut layout, 3, seam);
     assert!(!has_configure_window(&begin_fx));
@@ -88,8 +101,23 @@ fn drop_between_two_stacked_windows_previews_slot_and_inserts_in_middle() {
 
     let r1_preview = layout.rect(1);
     let r2_preview = layout.rect(2);
+    let r3_drag_pose = layout.pose(3);
     assert_eq!(r1_preview.x, r1_before.x);
     assert_eq!(r2_preview.x, r2_before.x);
+    assert_eq!(
+        r3_drag_pose.rect,
+        Rect::new(
+            r3_before.x + (seam.0 - start_ptr.0),
+            r3_before.y + (seam.1 - start_ptr.1),
+            r3_before.width,
+            r3_before.height,
+        ),
+        "grabbed window pose must follow the pointer delta during move grab"
+    );
+    assert!(!r3_drag_pose.hidden && r3_drag_pose.opacity < 1.0);
+    let r3_slot = computed_rect(&mut layout, 3);
+    assert_eq!(r3_slot.x, r1_preview.x);
+    assert_eq!(r3_slot.width, r1_preview.width);
     assert!(
         r1_preview.height < r1_before.height,
         "upper window must shrink for middle slot preview (before={r1_before:?}, preview={r1_preview:?})"
@@ -97,6 +125,10 @@ fn drop_between_two_stacked_windows_previews_slot_and_inserts_in_middle() {
     assert!(
         r2_preview.y > r2_before.y && r2_preview.height < r2_before.height,
         "lower window must shift down for middle slot preview (before={r2_before:?}, preview={r2_preview:?})"
+    );
+    assert!(
+        r1_preview.y + r1_preview.height <= r3_slot.y && r3_slot.y + r3_slot.height <= r2_preview.y,
+        "ScrollLayout.compute must place dragged window slot inside the opened gap (r1={r1_preview:?}, slot={r3_slot:?}, r2={r2_preview:?})"
     );
     let gap_between_preview = r2_preview.y - (r1_preview.y + r1_preview.height);
     assert!(
@@ -131,7 +163,6 @@ fn drop_between_windows_in_three_window_stack_and_from_left_column() {
     assert_eq!(lower_case.order(1), [1, 2, 4, 3].map(WindowId));
     assert_stacked_order(&lower_case, &[1, 2, 4, 3]);
 
-    // Source column on the left (idx 1) dropped into stacked column on the right (idx 2).
     let mut left_src = Layout::scroll();
     left_src.add(1);
     left_src.add(2);
@@ -149,7 +180,6 @@ fn same_column_reorder_and_own_adjacent_boundaries_are_safe_noops() {
     let mut layout = stack_column(3);
     let seam_2_3 = boundary_point(layout.rect(2), layout.rect(3));
 
-    // Drag top window (1) between 2 and 3 -> [2, 1, 3].
     let (_, _) = hover_at(&mut layout, 1, seam_2_3);
     assert!(
         layout.rect(2).y < layout.rect(3).y,
@@ -163,18 +193,15 @@ fn same_column_reorder_and_own_adjacent_boundaries_are_safe_noops() {
     assert_eq!(layout.order(1), [2, 1, 3].map(WindowId));
     assert_stacked_order(&layout, &[2, 1, 3]);
 
-    // Drag bottom window (3) between 2 and 1 -> [2, 3, 1].
     let seam_2_1 = boundary_point(layout.rect(2), layout.rect(1));
     drag_to(&mut layout, 3, seam_2_1);
     assert_eq!(layout.order(1), [2, 3, 1].map(WindowId));
     assert_stacked_order(&layout, &[2, 3, 1]);
 
-    // Dragging each window onto its own adjacent boundary must be a no-op.
     let before = [layout.rect(2), layout.rect(3), layout.rect(1)];
     let s1 = boundary_point(layout.rect(2), layout.rect(3));
     let s2 = boundary_point(layout.rect(3), layout.rect(1));
 
-    // Top window (2) onto boundary below it (2|3).
     drag_to(&mut layout, 2, s1);
     assert_eq!(layout.order(1), [2, 3, 1].map(WindowId));
     assert_eq!(
@@ -183,7 +210,6 @@ fn same_column_reorder_and_own_adjacent_boundaries_are_safe_noops() {
         "dragging top window onto its own lower boundary must be a no-op"
     );
 
-    // Bottom window (1) onto boundary above it (3|1).
     drag_to(&mut layout, 1, s2);
     assert_eq!(layout.order(1), [2, 3, 1].map(WindowId));
     assert_eq!(
@@ -192,7 +218,6 @@ fn same_column_reorder_and_own_adjacent_boundaries_are_safe_noops() {
         "dragging bottom window onto its own upper boundary must be a no-op"
     );
 
-    // Middle window (3) onto both adjacent boundaries (2|3 and 3|1).
     drag_to(&mut layout, 3, s1);
     assert_eq!(layout.order(1), [2, 3, 1].map(WindowId));
     assert_eq!([layout.rect(2), layout.rect(3), layout.rect(1)], before);
@@ -204,7 +229,6 @@ fn same_column_reorder_and_own_adjacent_boundaries_are_safe_noops() {
 
 #[test]
 fn unequal_stack_boundary_and_four_window_outer_seams_stay_targetable() {
-    // Unequal 2-window stack where the seam sits above vy = 0.25.
     let mut unequal = stack_column(2);
     unequal.focus(1);
     unequal.set_height("200px");
@@ -218,7 +242,6 @@ fn unequal_stack_boundary_and_four_window_outer_seams_stay_targetable() {
     assert_eq!(unequal.order(1), [1, 3, 2].map(WindowId));
     assert_stacked_order(&unequal, &[1, 3, 2]);
 
-    // 4-window stack: seam 1|2 sits near vy = 0.25 and seam 3|4 near vy = 0.75.
     let mut four_top = stack_column(4);
     four_top.add(5);
     let seam_1_2 = boundary_point(four_top.rect(1), four_top.rect(2));
@@ -247,13 +270,11 @@ fn cancel_restores_layout_and_other_drop_targets_remain_intact() {
     assert_eq!(layout.order(1), [1, 2, 3].map(WindowId));
     assert_eq!([layout.rect(1), layout.rect(2), layout.rect(3)], orig_rects);
 
-    // Top of column still stacks at index 1.
     let col_cx = orig_rects[0].x + orig_rects[0].width * 0.5;
     drag_to(&mut layout, 3, (col_cx, 80.0));
     assert_eq!(layout.order(1), [3, 1, 2].map(WindowId));
     assert_stacked_order(&layout, &[3, 1, 2]);
 
-    // Bottom of column still stacks at end.
     let mut bottom_case = stack_column(2);
     bottom_case.add(3);
     let b_cx = bottom_case.rect(1).x + bottom_case.rect(1).width * 0.5;
@@ -261,7 +282,6 @@ fn cancel_restores_layout_and_other_drop_targets_remain_intact() {
     assert_eq!(bottom_case.order(1), [1, 2, 3].map(WindowId));
     assert_stacked_order(&bottom_case, &[1, 2, 3]);
 
-    // Left edge of col 1 still inserts a new column to the left.
     let mut side_case = stack_column(2);
     side_case.add(3);
     let left_edge = (side_case.rect(1).x + 40.0, 540.0);
@@ -317,4 +337,76 @@ fn tabbed_column_keeps_center_tab_drop_and_two_stack_boundary_bounce_is_stable()
     assert_eq!(bounce.order(1), [1, 2].map(WindowId));
     assert_eq!(bounce.rect(1), r1);
     assert_eq!(bounce.rect(2), r2);
+}
+
+#[test]
+fn closing_stacked_window_mid_drag_resnapshots_boundaries() {
+    let mut layout = stack_column(3);
+    layout.add(4);
+    let r1_before = layout.rect(1);
+    let r3_before = layout.rect(3);
+    let old_seam_2_3 = boundary_point(layout.rect(2), r3_before);
+
+    hover_at(&mut layout, 4, old_seam_2_3);
+    layout.apply(Action::WindowRemoved { id: WindowId(2) });
+
+    let seam_1_3 = (
+        r1_before.x + r1_before.width * 0.5,
+        (r1_before.y + r3_before.y + r3_before.height) * 0.5,
+    );
+    layout.apply(Action::UpdateGrab { pointer: seam_1_3 });
+    let r1_preview = layout.rect(1);
+    let r4_slot = computed_rect(&mut layout, 4);
+    let r3_preview = layout.rect(3);
+    assert_eq!(r4_slot.x, r1_preview.x);
+    assert!(
+        r1_preview.y + r1_preview.height <= r4_slot.y && r4_slot.y + r4_slot.height <= r3_preview.y,
+        "preview after mid-drag removal must place 4 between 1 and 3 (r1={r1_preview:?}, slot={r4_slot:?}, r3={r3_preview:?})"
+    );
+    assert_eq!(layout.order(1), [1, 3, 4].map(WindowId));
+
+    layout.apply(Action::EndGrab);
+    assert_eq!(layout.order(1), [1, 4, 3].map(WindowId));
+    assert_stacked_order(&layout, &[1, 4, 3]);
+}
+
+#[test]
+fn drop_between_stacked_windows_with_top_inset_and_scrolled_camera() {
+    let mut layout = Layout::scroll();
+    layout.apply(Action::SetTopInset(36));
+    layout.add_windows([1, 2, 3, 4]);
+    layout.command("consume_or_expel_left");
+    layout.add(5);
+
+    let r1 = layout.rect(1);
+    let r3 = layout.rect(3);
+    let r4 = layout.rect(4);
+    assert!(
+        r1.x < 0.0,
+        "strip must be scrolled to a non-zero camera_x before dragging (r1={r1:?})"
+    );
+    assert!(
+        r3.y >= 36.0,
+        "stacked column must respect top_inset (r3={r3:?})"
+    );
+
+    let seam = boundary_point(r3, r4);
+    assert!(
+        seam.1 > 540.0,
+        "seam must be shifted below the un-inset midpoint by top_inset (seam={seam:?})"
+    );
+    let (_, _) = hover_at(&mut layout, 5, seam);
+    let r3_preview = layout.rect(3);
+    let r5_slot = computed_rect(&mut layout, 5);
+    let r4_preview = layout.rect(4);
+    assert_eq!(r3_preview.y, r3.y);
+    assert!(
+        r3_preview.y + r3_preview.height <= r5_slot.y && r5_slot.y + r5_slot.height <= r4_preview.y,
+        "preview must place 5 inside the inset-shifted seam (r3={r3_preview:?}, slot={r5_slot:?}, r4={r4_preview:?})"
+    );
+
+    layout.apply(Action::EndGrab);
+    assert_eq!(layout.order(1), [1, 2, 3, 5, 4].map(WindowId));
+    assert_stacked_order(&layout, &[3, 5, 4]);
+    assert_eq!(layout.rect(3).y, r3.y);
 }

@@ -1366,6 +1366,29 @@ local function compute_column_boundaries(
 	return out
 end
 
+local function expected_boundary_count(col: ScrollColumn): number
+	if col.display == "tabbed" or #col.windows < 2 then
+		return 0
+	end
+	return #col.windows - 1
+end
+
+local function drag_geometry_matches_columns(geo: DragGeometry, columns: { ScrollColumn }): boolean
+	if #geo.spans ~= #columns or #geo.displays ~= #columns or #geo.boundaries ~= #columns then
+		return false
+	end
+	for i = 1, #columns do
+		local col = columns[i]
+		if geo.displays[i] ~= col.display then
+			return false
+		end
+		if #geo.boundaries[i] ~= expected_boundary_count(col) then
+			return false
+		end
+	end
+	return true
+end
+
 local function snapshot_drag_geometry(
 	columns: { ScrollColumn },
 	spans: { ColumnSpan },
@@ -2589,6 +2612,9 @@ function ScrollLayout.on_event(
 		local insert_idx = if prev_col ~= nil then prev_col + 1 else 1
 		local new_col = make_new_column(event.id, cfg, nil)
 		table.insert(state.columns, insert_idx, new_col)
+		if state.active_drag ~= nil then
+			state.active_drag.drag_geometry = nil
+		end
 
 		state.prev_focused_col = prev_col
 		state.focused_col = insert_idx
@@ -2665,6 +2691,9 @@ function ScrollLayout.on_event(
 
 		local insert_idx = if prev_col ~= nil then prev_col + 1 else 1
 		table.insert(state.columns, insert_idx, new_col)
+		if state.active_drag ~= nil then
+			state.active_drag.drag_geometry = nil
+		end
 
 		local active_win_id = new_col.windows[new_col.active_window_idx].id
 		state.prev_focused_col = prev_col
@@ -2677,8 +2706,12 @@ function ScrollLayout.on_event(
 		return state, { handled = true, focus = active_win_id }
 
 	elseif event.type == "window_removed" then
-		if state.active_drag ~= nil and state.active_drag.window == event.id then
-			state.active_drag = nil
+		if state.active_drag ~= nil then
+			if state.active_drag.window == event.id then
+				state.active_drag = nil
+			else
+				state.active_drag.drag_geometry = nil
+			end
 		end
 		local col_idx, win_idx = find_window(state, event.id)
 		if col_idx == nil or win_idx == nil then
@@ -2782,6 +2815,9 @@ function ScrollLayout.on_event(
 				if #col.windows == 0 then
 					table.remove(state.columns, col_idx)
 				end
+				if state.active_drag ~= nil then
+					state.active_drag.drag_geometry = nil
+				end
 				local cur_c, _ = resolve_focused_location(state, ctx)
 				state.focused_col = cur_c
 				local spans, total_w = compute_column_spans(state.columns, vp, win_map)
@@ -2797,6 +2833,9 @@ function ScrollLayout.on_event(
 				end
 				local insert_idx = if prev_col ~= nil then prev_col + 1 else 1
 				table.insert(state.columns, insert_idx, make_new_column(event.id, cfg, nil))
+				if state.active_drag ~= nil then
+					state.active_drag.drag_geometry = nil
+				end
 				state.prev_focused_col = prev_col
 				state.focused_col = insert_idx
 				state.last_focused_id = event.id
@@ -2951,7 +2990,7 @@ function ScrollLayout.on_event(
 
 			local geo_opt = drag.drag_geometry
 			local geo: DragGeometry
-			if geo_opt == nil or #geo_opt.spans ~= #state.columns then
+			if geo_opt == nil or not drag_geometry_matches_columns(geo_opt, state.columns) then
 				local live_spans, live_total_w = compute_column_spans(state.columns, vp, win_map)
 				geo = snapshot_drag_geometry(state.columns, live_spans, live_total_w, vp, win_map)
 				drag.drag_geometry = geo
