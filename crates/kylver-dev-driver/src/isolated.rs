@@ -2,6 +2,7 @@
 
 mod client;
 mod command;
+mod observation;
 
 use std::collections::HashMap;
 use std::env;
@@ -27,6 +28,7 @@ pub(crate) struct Isolated {
     clients: Vec<client::Worker>,
     socket: PathBuf,
     id: String,
+    refs: observation::References,
     grants: Vec<String>,
     dry_run: bool,
     history: HashMap<String, (Op, Value, Response)>,
@@ -52,6 +54,14 @@ impl Isolated {
         let socket = runtime.path().join("control.sock");
         let ready = runtime.path().join("ready");
         let display = runtime.path().join("kylver-fixture");
+        let id = format!(
+            "isolated-{}",
+            runtime
+                .path()
+                .file_name()
+                .context("missing runtime name")?
+                .to_string_lossy()
+        );
         let child = Command::new(executable)
             .env("XDG_RUNTIME_DIR", runtime.path())
             .args([
@@ -85,7 +95,8 @@ impl Isolated {
                 .collect()
         };
         let mut session = Self {
-            id: format!("isolated-{}", child.id()),
+            id,
+            refs: observation::References::default(),
             child,
             _runtime: runtime,
             clients: Vec::new(),
@@ -166,12 +177,7 @@ impl Isolated {
     }
 
     fn snapshot(&mut self) -> Result<CompositorSnapshot, Code> {
-        let snapshot = CompositorSnapshot::deserialize(self.control(&ControlRequest::Status)?)
-            .map_err(|_| Code::Internal)?;
-        if snapshot.locked {
-            return Err(Code::SessionLocked);
-        }
-        Ok(snapshot)
+        observation::snapshot(self.control(&ControlRequest::Status)?)
     }
 
     fn require(&self, capability: &str) -> Result<(), Code> {
@@ -182,38 +188,22 @@ impl Isolated {
             .ok_or(Code::Denied)
     }
 
-    fn window(&self, id: u64) -> String {
-        format!("w{}-{id}", self.id)
+    fn window(&mut self, id: u64) -> String {
+        self.refs.window(&self.id, id)
     }
     fn output(&self, index: usize) -> String {
         format!("o{}-{index}", self.id)
     }
 
-    fn observation(&self, snapshot: &CompositorSnapshot) -> Response {
-        let outputs:Vec<_>=snapshot.outputs.iter().enumerate().map(|(index,o)|json!({
-            "ref":self.output(index),"active_layout":o.active_layout,"active_workspace":o.active_workspace,
-            "bounds_logical":[o.x,o.y,o.width,o.height],"scale_120":o.scale_120
-        })).collect();
-        let windows:Vec<_>=snapshot.windows.iter().map(|w|json!({
-            "ref":self.window(w.id),"app_id":w.app_id,"workspace":w.workspace_id,"floating":w.floating,"stashed":w.stashed,
-            "bounds_logical":w.geometry,"focused":w.focused
-        })).collect();
-        Ok(
-            json!({"session":self.id,"environment":"isolated","max_outcome_strength":"committed",
-            "outputs":outputs,"windows":windows,"focused_window":snapshot.focused_window_id.map(|id|self.window(id)),
-            "overview":snapshot.overview.as_ref().is_some_and(|o|o.active),"locked":false}),
-        )
-    }
-
     pub(crate) fn route(&mut self, op: Op, args: Value) -> Response {
         match op {
-            Op::DesktopSnapshot => self.inspect(args),
+            Op::DesktopSnapshot | Op::UiWait => self.inspect(op, args),
             Op::DesktopManage | Op::WindowManage => self.manage(op, args),
             _ => Err(Code::Unsupported),
         }
     }
 
-    fn inspect(&mut self, mut args: Value) -> Response {
+    fn inspect(&mut self, op: Op, mut args: Value) -> Response {
         if let Some(value) = args
             .as_object_mut()
             .and_then(|a| a.remove("require_strength"))
@@ -224,10 +214,13 @@ impl Isolated {
                 return Err(Code::Unsupported);
             }
         }
+        self.require("inspect")?;
+        if op == Op::UiWait {
+            return self.wait(args);
+        }
         if args != json!({}) {
             return Err(Code::Unsupported);
         }
-        self.require("inspect")?;
         let snapshot = self.snapshot()?;
         self.observation(&snapshot)
     }
