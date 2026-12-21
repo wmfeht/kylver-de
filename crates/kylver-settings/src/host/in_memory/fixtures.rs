@@ -81,6 +81,8 @@ pub(super) fn initial_state() -> InMemoryInner {
         decoration_reloads: 0,
         reload_all_calls: 0,
         network_scans: 0,
+        network_connect_calls: Vec::new(),
+        fail_wifi_connect_for: BTreeMap::new(),
         audio_test_sounds: 0,
         command_history_clears: 0,
         sync_reload_calls: 0,
@@ -101,6 +103,7 @@ pub(super) fn initial_state() -> InMemoryInner {
         fail_ddc_set: None,
         async_brightness_errors: Vec::new(),
         held_brightness_targets: BTreeSet::new(),
+        bluetooth_cancel_pairing_calls: Vec::new(),
         config_health: ConfigHealth::default(),
         backup_reset_calls: Vec::new(),
     }

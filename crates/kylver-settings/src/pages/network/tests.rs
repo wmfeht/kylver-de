@@ -15,7 +15,8 @@ use rune::{FontSmoothing, TextEdit};
 use super::active::{format_throughput_rate, resolve_active_link_detail};
 use super::wifi::{
     connect_wifi_network, disconnect_wifi_network, extract_wifi_passphrase, is_saved_ssid,
-    sort_and_dedup_access_points, submit_wifi_passphrase, wifi_passphrase_draft_key,
+    is_wifi_credentials_error, saved_wifi_uuid, sort_and_dedup_access_points,
+    submit_wifi_passphrase, wifi_passphrase_draft_key,
 };
 use super::*;
 use crate::host::{InMemorySettingsHost, KylverSettingsHost};
@@ -394,6 +395,106 @@ fn headless_rune_renders_connected_passphrase_and_unavailable_states() {
         commit.instance_count
     );
     rt.on_frame_done(commit.slot_idx, commit.frame_seq);
+}
+
+fn assert_connect_ok_and_closed(
+    state: &SettingsState,
+    host: &InMemorySettingsHost,
+    expected_profiles: usize,
+    expected_last: (&str, Option<&str>, bool),
+) {
+    assert!(state.save_error.is_none());
+    assert!(state.wifi_passphrase_target_ssid.is_none());
+    assert_eq!(state.network.saved_profiles.len(), expected_profiles);
+    let actual_last = host.recorded_network_connects().pop();
+    assert_eq!(
+        actual_last,
+        Some((
+            expected_last.0.to_owned(),
+            expected_last.1.map(str::to_owned),
+            expected_last.2
+        ))
+    );
+}
+
+#[test]
+fn saved_secured_wifi_activates_by_uuid_and_prompts_only_on_credentials_failure() {
+    let (host, mut state) = make_state();
+    let initial_profiles = state.network.saved_profiles.len();
+    assert_eq!(
+        saved_wifi_uuid(&state.network.saved_profiles, "Kylver-5G"),
+        Some("wifi-kylver-0001")
+    );
+
+    connect_wifi_network(&mut state, "Kylver-5G");
+    assert_connect_ok_and_closed(
+        &state,
+        &host,
+        initial_profiles,
+        ("Kylver-5G", Some("wifi-kylver-0001"), false),
+    );
+
+    host.set_wifi_connect_error(
+        "wifi-kylver-0001",
+        Some("NetworkManager system D-Bus not connected".to_owned()),
+    );
+    connect_wifi_network(&mut state, "Kylver-5G");
+    assert!(state.save_error.is_some());
+    assert!(state.wifi_passphrase_target_ssid.is_none());
+    assert!(!is_wifi_credentials_error(
+        "NetworkManager system D-Bus not connected"
+    ));
+
+    let cred_err = "ActivateConnection failed: Secrets were required, but not provided";
+    assert!(is_wifi_credentials_error(cred_err));
+    assert!(!is_wifi_credentials_error(
+        "ActivateConnection failed: PermissionDenied"
+    ));
+    host.set_wifi_connect_error("wifi-kylver-0001", Some(cred_err.to_owned()));
+    connect_wifi_network(&mut state, "Kylver-5G");
+    assert_eq!(
+        state.wifi_passphrase_target_ssid.as_deref(),
+        Some("Kylver-5G")
+    );
+    assert_eq!(state.save_error.as_deref(), Some(cred_err));
+
+    host.set_wifi_connect_error("wifi-kylver-0001", None);
+    state.draft_edits.insert(
+        wifi_passphrase_draft_key("Kylver-5G"),
+        TextEdit::new("rotated-secret").secure(),
+    );
+    submit_wifi_passphrase(&mut state, "Kylver-5G");
+    assert_connect_ok_and_closed(
+        &state,
+        &host,
+        initial_profiles,
+        ("Kylver-5G", Some("wifi-kylver-0001"), true),
+    );
+}
+
+#[test]
+fn unsaved_secured_wifi_keeps_new_network_flow_without_uuid() {
+    let (host, mut state) = make_state();
+    let initial_profiles = state.network.saved_profiles.len();
+
+    connect_wifi_network(&mut state, "Studio-Guest");
+    assert_eq!(
+        state.wifi_passphrase_target_ssid.as_deref(),
+        Some("Studio-Guest")
+    );
+    assert!(host.recorded_network_connects().is_empty());
+
+    state.draft_edits.insert(
+        wifi_passphrase_draft_key("Studio-Guest"),
+        TextEdit::new("guest-secret").secure(),
+    );
+    submit_wifi_passphrase(&mut state, "Studio-Guest");
+    assert_connect_ok_and_closed(
+        &state,
+        &host,
+        initial_profiles + 1,
+        ("Studio-Guest", None, true),
+    );
 }
 
 fn check_passphrase_frame(rt: &mut CpuPanelRuntime<SettingsState>) {

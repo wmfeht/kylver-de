@@ -338,6 +338,13 @@ async fn set_dbus_property(
     .await
 }
 
+struct DeviceMethodCall<'a> {
+    method: &'a str,
+    label: &'a str,
+    timeout: Duration,
+    slot_cmd: Option<DeviceCommand>,
+}
+
 impl BluetoothService {
     pub(super) fn reset_in_flight(&self) {
         // Lock `in_flight` before `device_queues` everywhere to preserve lock ordering.
@@ -509,6 +516,19 @@ impl BluetoothService {
         self.call_device_method(address, DeviceCommand::Pair).await
     }
 
+    pub async fn cancel_pairing(&self, address: &str) -> Result<(), ServiceError> {
+        self.call_device_method_raw(
+            address,
+            DeviceMethodCall {
+                method: "CancelPairing",
+                label: "Device1.CancelPairing",
+                timeout: self.inner.timeouts.control_timeout,
+                slot_cmd: None,
+            },
+        )
+        .await
+    }
+
     pub async fn remove(&self, address: &str) -> Result<(), ServiceError> {
         let normalized = validate_bluetooth_address(address)?;
         let conn = self.require_connection()?;
@@ -629,19 +649,13 @@ impl BluetoothService {
         address: &str,
         command: DeviceCommand,
     ) -> Result<(), ServiceError> {
-        let normalized = validate_bluetooth_address(address)?;
-        let conn = self.require_connection()?;
-        let device_path = self.device_path_by_address(&normalized)?;
         // Disconnect must stay unblocked so it can cancel an in-flight Connect/Pair.
-        let _guard = if command == DeviceCommand::Disconnect {
-            None
-        } else {
-            Some(self.acquire_slot(OpSlot::Device(normalized), Some(command))?)
-        };
-        let (method, timeout) = match command {
-            DeviceCommand::Connect => ("Connect", self.inner.timeouts.device_timeout),
-            DeviceCommand::Pair => ("Pair", self.inner.timeouts.device_timeout),
-            DeviceCommand::Disconnect => ("Disconnect", self.inner.timeouts.control_timeout),
+        let (method, timeout, slot_cmd) = match command {
+            DeviceCommand::Connect => {
+                ("Connect", self.inner.timeouts.device_timeout, Some(command))
+            }
+            DeviceCommand::Pair => ("Pair", self.inner.timeouts.device_timeout, Some(command)),
+            DeviceCommand::Disconnect => ("Disconnect", self.inner.timeouts.control_timeout, None),
             DeviceCommand::Remove | DeviceCommand::SetTrusted(_) => {
                 return Err(ServiceError::InvalidArgs(format!(
                     "unexpected device method: {}",
@@ -649,14 +663,43 @@ impl BluetoothService {
                 )));
             }
         };
+        self.call_device_method_raw(
+            address,
+            DeviceMethodCall {
+                method,
+                label: command.label(),
+                timeout,
+                slot_cmd,
+            },
+        )
+        .await
+    }
 
-        run_timed_op(timeout, command.label(), async {
+    async fn call_device_method_raw(
+        &self,
+        address: &str,
+        call: DeviceMethodCall<'_>,
+    ) -> Result<(), ServiceError> {
+        let DeviceMethodCall {
+            method,
+            label,
+            timeout,
+            slot_cmd,
+        } = call;
+        let normalized = validate_bluetooth_address(address)?;
+        let conn = self.require_connection()?;
+        let device_path = self.device_path_by_address(&normalized)?;
+        let _guard = slot_cmd
+            .map(|cmd| self.acquire_slot(OpSlot::Device(normalized), Some(cmd)))
+            .transpose()?;
+
+        run_timed_op(timeout, label, async {
             let proxy =
                 build_bluez_proxy(&conn, &device_path, BLUEZ_DEVICE_INTERFACE, timeout).await?;
             proxy
                 .call_method(method, &())
                 .await
-                .map_err(|e| classify_zbus_error(command.label(), &e))?;
+                .map_err(|e| classify_zbus_error(label, &e))?;
             Ok(())
         })
         .await
@@ -730,6 +773,24 @@ impl BluetoothService {
             _ => self.inner.timeouts.control_timeout,
         };
         run_timed_op(timeout, command.label(), fut).await
+    }
+
+    #[cfg(test)]
+    pub(super) async fn run_unblocked_test_cancel_pairing<F>(
+        &self,
+        address: &str,
+        fut: F,
+    ) -> Result<(), ServiceError>
+    where
+        F: Future<Output = Result<(), ServiceError>>,
+    {
+        let _ = validate_bluetooth_address(address)?;
+        run_timed_op(
+            self.inner.timeouts.control_timeout,
+            "Device1.CancelPairing",
+            fut,
+        )
+        .await
     }
 }
 

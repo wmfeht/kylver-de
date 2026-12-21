@@ -73,11 +73,22 @@ impl SettingsState {
             self.cancel_revert_conflict();
             return;
         }
-        if self.confirm_reset_all {
-            self.confirm_reset_all = false;
+        if self.dismiss_reset_confirmation() {
             return;
         }
         self.dismiss_inline_form_or_close(tx);
+    }
+
+    fn dismiss_reset_confirmation(&mut self) -> bool {
+        if self.confirm_reset_all {
+            self.confirm_reset_all = false;
+            return true;
+        }
+        if self.confirm_reset_bar {
+            self.confirm_reset_bar = false;
+            return true;
+        }
+        false
     }
 
     fn dismiss_inline_form_or_close(&mut self, tx: &mut Tx) {

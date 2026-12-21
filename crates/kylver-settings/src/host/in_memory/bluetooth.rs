@@ -62,6 +62,28 @@ pub(in crate::host) fn bluetooth_pair(host: &InMemorySettingsHost, address: &str
     update_device(host, address, |dev| dev.paired = true)
 }
 
+pub(in crate::host) fn bluetooth_cancel_pairing(
+    host: &InMemorySettingsHost,
+    address: &str,
+) -> HostResult {
+    let normalized = trait_def::bluetooth_address(address)?;
+    let mut g = host.lock();
+    if !g
+        .bluetooth
+        .devices
+        .iter()
+        .any(|dev| dev.address.eq_ignore_ascii_case(&normalized))
+    {
+        return Err(format!("Unknown Bluetooth device `{normalized}`"));
+    }
+    g.bluetooth_cancel_pairing_calls.push(normalized);
+    Ok(())
+}
+
+pub(in crate::host) const fn bluetooth_mutations_async(_host: &InMemorySettingsHost) -> bool {
+    false
+}
+
 pub(in crate::host) fn bluetooth_set_trusted(
     host: &InMemorySettingsHost,
     address: &str,

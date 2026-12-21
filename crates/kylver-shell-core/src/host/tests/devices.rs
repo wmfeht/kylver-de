@@ -182,6 +182,24 @@ fn network_commands(host: &mut TestHost) {
             ("network-vpn-toggle", &["wg-1", "true"]),
         ],
     );
+
+    let bad_uuid_err = host
+        .handle_settings_command("network-connect", &args(&["Kylver-5G", "", "--bad"]))
+        .expect_err("invalid saved profile uuid must reject");
+    assert!(
+        bad_uuid_err.contains("invalid connection UUID"),
+        "unexpected error: {bad_uuid_err}"
+    );
+    let offline_saved_err = host
+        .handle_settings_command(
+            "network-connect",
+            &args(&["Kylver-5G", "", "wifi-kylver-0001"]),
+        )
+        .expect_err("offline saved profile connect must fail cleanly");
+    assert!(
+        offline_saved_err.contains("no Wi-Fi device available"),
+        "unexpected error: {offline_saved_err}"
+    );
 }
 
 fn bluetooth_commands(host: &mut TestHost, hub: &ServiceHub) {
@@ -216,6 +234,8 @@ fn bluetooth_commands(host: &mut TestHost, hub: &ServiceHub) {
             ("bluetooth-connect", &["AA:BB:CC:DD:EE:FF"]),
             ("bluetooth-disconnect", &["AA:BB:CC:DD:EE:FF"]),
             ("bluetooth-pair", &["AA:BB:CC:DD:EE:FF"]),
+            ("bluetooth-cancel-pairing", &["invalid-mac"]),
+            ("bluetooth-cancel-pairing", &["AA:BB:CC:DD:EE:FF"]),
             ("bluetooth-trust", &["AA:BB:CC:DD:EE:FF", "notbool"]),
             ("bluetooth-trust", &["AA:BB:CC:DD:EE:FF", "true"]),
             ("bluetooth-remove", &["AA:BB:CC:DD:EE:FF"]),

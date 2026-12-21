@@ -22,6 +22,8 @@ mod app_sync;
 mod appearance;
 #[path = "headless_settings_ui/bar.rs"]
 mod bar;
+#[path = "headless_settings_ui/bar_reset.rs"]
+mod bar_reset;
 #[path = "headless_settings_ui/connectivity.rs"]
 mod connectivity;
 #[path = "headless_settings_ui/displays.rs"]
