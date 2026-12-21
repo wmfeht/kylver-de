@@ -339,7 +339,7 @@ async fn stop_interrupts_slow_initial_discovery_immediately_and_saturates_extrem
             .adjust_brightness("DP-1", i32::MIN)
             .expect("saturating -MIN")
             .percent,
-        1
+        0
     );
     service.stop();
 }

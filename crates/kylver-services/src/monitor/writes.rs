@@ -8,11 +8,12 @@ struct FinishDispatchGuard {
 
 impl Drop for FinishDispatchGuard {
     fn drop(&mut self) {
-        self.queue
+        let mut dq = self
+            .queue
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .inner
-            .finish_dispatch();
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        dq.in_flight_gen = None;
+        dq.inner.finish_dispatch();
     }
 }
 
@@ -36,7 +37,8 @@ struct DeviceWriter {
 }
 
 impl MonitorBrightnessService {
-    /// Sets brightness for `connector` to `percent` (clamped to `1..=100`).
+    /// Sets brightness for `connector` to `percent` (clamped to `0..=100` for DDC/CI and
+    /// `1..=100` for sysfs).
     ///
     /// Updates cached brightness optimistically, sets the post-write holdoff immediately, and
     /// enqueues the target on the per-device async coalescing/throttled writer (at most one write
@@ -50,14 +52,14 @@ impl MonitorBrightnessService {
         connector: &str,
         percent: u32,
     ) -> Result<DisplayBrightnessInfo, String> {
-        let clamped = percent.clamp(1, 100);
         let now = Instant::now();
-        let optimistic = self.enqueue_write(connector, clamped, now)?;
+        let optimistic = self.enqueue_write(connector, percent, now)?;
         self.inner.notify_subscribers();
         Ok(optimistic)
     }
 
-    /// Adjusts brightness for `connector` relatively by `delta_percent` (clamped to `1..=100`).
+    /// Adjusts brightness for `connector` relatively by `delta_percent` (clamped to `0..=100` for
+    /// DDC/CI and `1..=100` for sysfs).
     ///
     /// # Errors
     /// Returns an error if `connector` has no available brightness backend or updating fails.
@@ -69,22 +71,30 @@ impl MonitorBrightnessService {
         let current = self.get_cached(connector).ok_or_else(|| {
             format!("brightness control unavailable for unknown connector `{connector}`")
         })?;
-        if !current.available && matches!(current.backend, BrightnessBackend::Unavailable) {
-            return Err(format!(
-                "brightness control unavailable for connector `{connector}`"
-            ));
-        }
+        let min_percent = match current.backend {
+            BrightnessBackend::DdcCi { .. } => 0,
+            BrightnessBackend::Sysfs { .. } => 1,
+            BrightnessBackend::Unavailable if !current.available => {
+                return Err(format!(
+                    "brightness control unavailable for connector `{connector}`"
+                ));
+            }
+            BrightnessBackend::Unavailable => 1,
+        };
         let next = i32::try_from(current.percent)
             .unwrap_or(100)
             .saturating_add(delta_percent)
-            .clamp(1, 100);
-        self.set_brightness(connector, u32::try_from(next).unwrap_or(1))
+            .clamp(min_percent, 100);
+        self.set_brightness(
+            connector,
+            u32::try_from(next).unwrap_or(u32::try_from(min_percent).unwrap_or(0)),
+        )
     }
 
     fn enqueue_write(
         &self,
         connector: &str,
-        clamped: u32,
+        percent: u32,
         now: Instant,
     ) -> Result<DisplayBrightnessInfo, String> {
         let mut guard = self
@@ -98,7 +108,7 @@ impl MonitorBrightnessService {
                 "brightness control unavailable for unknown connector `{connector}`"
             ));
         };
-        let (key, target, min_interval) = match &entry.info.backend {
+        let (key, target, min_interval, min_percent) = match &entry.info.backend {
             BrightnessBackend::Sysfs { device } => {
                 let device = device.clone();
                 (
@@ -107,7 +117,8 @@ impl MonitorBrightnessService {
                         backlight_root,
                         device,
                     },
-                    guard.write_debounce.min(DEFAULT_SYSFS_WRITE_DEBOUNCE),
+                    guard.sysfs_write_debounce,
+                    1,
                 )
             }
             BrightnessBackend::DdcCi { bus } => {
@@ -122,6 +133,7 @@ impl MonitorBrightnessService {
                         bus_lock,
                     },
                     guard.write_debounce,
+                    0,
                 )
             }
             BrightnessBackend::Unavailable => {
@@ -131,7 +143,18 @@ impl MonitorBrightnessService {
             }
         };
 
+        let clamped = percent.clamp(min_percent, 100);
         let generation = self.inner.write_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        let effective_gen = Self::enqueue_device_write_locked(
+            &self.inner,
+            &mut guard,
+            key,
+            target,
+            min_interval,
+            min_percent,
+            generation,
+            clamped,
+        );
         let entry = guard
             .entries
             .get_mut(connector)
@@ -140,45 +163,48 @@ impl MonitorBrightnessService {
         entry.info.percent = clamped;
         entry.last_write_at = Some(now);
         entry.last_refreshed = Some(now);
-        entry.last_enqueued_gen = generation;
-        let optimistic = entry.info.clone();
-
-        Self::enqueue_device_write_locked(
-            &self.inner,
-            &mut guard,
-            key,
-            target,
-            min_interval,
-            generation,
-            clamped,
-        );
-        Ok(optimistic)
+        entry.last_enqueued_gen = effective_gen;
+        Ok(entry.info.clone())
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal locked helper grouping queue dispatch parameters without extra wrapper allocation"
+    )]
     fn enqueue_device_write_locked(
         inner: &Arc<MonitorBrightnessServiceInner>,
         guard: &mut ServiceState,
         key: WriteDeviceKey,
         target: WorkerTarget,
         min_interval: Duration,
+        min_percent: u32,
         generation: u64,
         percent: u32,
-    ) {
+    ) -> u64 {
         if let Some(worker) = guard.workers.get(&key)
             && !worker.handle.is_finished()
         {
-            let changed = {
+            let (changed, effective_gen) = {
                 let mut dq = worker
                     .queue
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                dq.latest_gen = generation;
-                dq.inner.enqueue(percent)
+                let changed = dq.inner.enqueue(percent);
+                // Re-selecting the in-flight target clears pending, so preserve the active
+                // write generation so a failure still reconciles back to hardware state.
+                let effective_gen =
+                    if dq.inner.in_flight() == Some(percent) && dq.inner.pending().is_none() {
+                        dq.in_flight_gen.unwrap_or(generation)
+                    } else {
+                        generation
+                    };
+                dq.latest_gen = effective_gen;
+                (changed, effective_gen)
             };
             if changed {
                 worker.notify.notify_one();
             }
-            return;
+            return effective_gen;
         }
 
         let Some(rt) = guard
@@ -191,14 +217,15 @@ impl MonitorBrightnessService {
                 percent,
                 "cannot spawn brightness write worker without a Tokio runtime handle"
             );
-            return;
+            return generation;
         };
 
-        let mut initial_queue = BrightnessWriteQueue::new(min_interval);
+        let mut initial_queue = BrightnessWriteQueue::with_min_percent(min_interval, min_percent);
         let _ = initial_queue.enqueue(percent);
         let queue = Arc::new(Mutex::new(DeviceQueue {
             inner: initial_queue,
             latest_gen: generation,
+            in_flight_gen: None,
         }));
         let notify = Arc::new(Notify::new());
         let writer = DeviceWriter {
@@ -216,6 +243,7 @@ impl MonitorBrightnessService {
                 handle,
             },
         );
+        generation
     }
 }
 
@@ -307,6 +335,7 @@ impl DeviceWriter {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let target_percent = q.inner.begin_dispatch(Instant::now())?;
         let dispatch_gen = q.latest_gen;
+        q.in_flight_gen = Some(dispatch_gen);
         Some((
             dispatch_gen,
             target_percent,
@@ -329,18 +358,24 @@ impl DeviceWriter {
         if !service_inner.active.load(Ordering::Acquire) {
             return true;
         }
-        let Some((_dispatch_gen, target_percent, _finish_guard)) = self.begin_dispatch() else {
+        let Some((dispatch_gen, target_percent, _finish_guard)) = self.begin_dispatch() else {
             return false;
         };
         let write_res = transport.set_brightness(bus, target_percent).await;
-        let notify = service_inner.finish_ddc_write(bus, target_percent, write_res);
+        let (stop, notify, stale_connectors) =
+            service_inner.finish_ddc_write(bus, dispatch_gen, target_percent, write_res);
         drop(_finish_guard);
         drop(bus_guard);
         if notify {
             service_inner.notify_subscribers();
-            return true;
         }
-        false
+        if !stale_connectors.is_empty() {
+            let service = MonitorBrightnessService {
+                inner: Arc::clone(service_inner),
+            };
+            let _ = service.request_connectors_refresh(stale_connectors);
+        }
+        stop
     }
 
     async fn execute_sysfs_write(
@@ -391,36 +426,93 @@ impl DeviceWriter {
     }
 }
 
+impl MonitorBrightnessService {
+    fn request_connectors_refresh(&self, connectors: Vec<String>) -> bool {
+        if connectors.is_empty() || !self.inner.active.load(Ordering::Acquire) {
+            return false;
+        }
+        let mut guard = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.offline || !self.inner.active.load(Ordering::Acquire) {
+            return false;
+        }
+        let to_refresh: Vec<String> = connectors
+            .into_iter()
+            .filter(|conn| {
+                !guard.in_flight_refreshes.contains(conn)
+                    && guard.entries.get(conn).is_some_and(|e| {
+                        !matches!(e.info.backend, BrightnessBackend::Unavailable)
+                            && e.last_write_at.is_none()
+                    })
+            })
+            .collect();
+        if to_refresh.is_empty() {
+            return false;
+        }
+        let Some(rt) = guard
+            .runtime_handle
+            .clone()
+            .or_else(|| tokio::runtime::Handle::try_current().ok())
+        else {
+            return false;
+        };
+        for conn in &to_refresh {
+            guard.in_flight_refreshes.insert(conn.clone());
+        }
+        self.spawn_refresh_connectors_locked(&mut guard, to_refresh, rt);
+        true
+    }
+}
+
 impl MonitorBrightnessServiceInner {
     fn finish_ddc_write(
         &self,
         bus: u32,
+        dispatch_gen: u64,
         target_percent: u32,
         write_res: Result<(), DdcError>,
-    ) -> bool {
+    ) -> (bool, bool, Vec<String>) {
         let now = Instant::now();
+        let mut stop = false;
         let mut notify = false;
+        let mut stale_connectors = Vec::new();
         {
             let mut st = self
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let entries = st
-                .entries
-                .values_mut()
-                .filter(|entry| entry.info.backend == (BrightnessBackend::DdcCi { bus }));
             match write_res {
-                Ok(()) => entries.for_each(|entry| {
-                    entry.last_write_at = Some(now);
-                    entry.last_refreshed = Some(now);
-                }),
-                Err(err) if err.is_unavailable() => entries.for_each(|entry| {
-                    entry.info.available = false;
-                    entry.info.percent = 100;
-                    entry.info.backend = BrightnessBackend::Unavailable;
-                    entry.last_refreshed = Some(now);
-                    notify = true;
-                }),
+                Ok(()) => {
+                    for entry in st
+                        .entries
+                        .values_mut()
+                        .filter(|entry| entry.info.backend == (BrightnessBackend::DdcCi { bus }))
+                    {
+                        entry.last_write_at = Some(now);
+                        entry.last_refreshed = Some(now);
+                    }
+                }
+                Err(err) if err.is_unavailable() => {
+                    for entry in st
+                        .entries
+                        .values_mut()
+                        .filter(|entry| entry.info.backend == (BrightnessBackend::DdcCi { bus }))
+                    {
+                        entry.info.available = false;
+                        entry.info.percent = 100;
+                        entry.info.backend = BrightnessBackend::Unavailable;
+                        entry.last_write_at = None;
+                        entry.last_refreshed = Some(now);
+                        notify = true;
+                    }
+                    // Detach finished worker without aborting the currently executing task.
+                    st.workers.remove(&WriteDeviceKey::DdcBus(bus));
+                    st.bus_locks.remove(&bus);
+                    stop = true;
+                }
                 Err(err) => {
                     tracing::warn!(
                         bus,
@@ -428,13 +520,22 @@ impl MonitorBrightnessServiceInner {
                         error = %err,
                         "DDC/CI brightness write failed"
                     );
+                    for (conn, entry) in st.entries.iter_mut().filter(|(_, entry)| {
+                        entry.info.backend == (BrightnessBackend::DdcCi { bus })
+                    }) {
+                        if entry.last_enqueued_gen == dispatch_gen {
+                            entry.last_write_at = None;
+                            entry.last_refreshed = None;
+                            stale_connectors.push(conn.clone());
+                        }
+                    }
                 }
             }
         }
-        notify
+        (stop, notify, stale_connectors)
     }
 
-    fn finish_sysfs_write(
+    pub(super) fn finish_sysfs_write(
         &self,
         device: &str,
         dispatch_gen: u64,
@@ -463,19 +564,23 @@ impl MonitorBrightnessServiceInner {
                     error = %err,
                     "sysfs brightness write failed"
                 );
-                if let Some((cur, max)) = fallback_raw {
-                    let actual_pct = raw_to_percent(cur, max);
-                    entries.for_each(|entry| {
-                        // Only reconcile when no newer optimistic write superseded this failed one.
-                        if entry.last_enqueued_gen == dispatch_gen
-                            && entry.info.percent != actual_pct
-                        {
+                entries.for_each(|entry| {
+                    // Only reconcile when no newer optimistic write superseded this failed one.
+                    if entry.last_enqueued_gen != dispatch_gen {
+                        return;
+                    }
+                    entry.last_write_at = None;
+                    if let Some((cur, max)) = fallback_raw {
+                        let actual_pct = raw_to_percent(cur, max);
+                        if entry.info.percent != actual_pct {
                             entry.info.percent = actual_pct;
                             entry.last_refreshed = Some(now);
                             notify = true;
                         }
-                    });
-                }
+                    } else {
+                        entry.last_refreshed = None;
+                    }
+                });
             }
         }
         notify

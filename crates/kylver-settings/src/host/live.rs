@@ -55,6 +55,8 @@ pub struct LiveSettingsHost {
     cached_bar_hidden: Mutex<bool>,
     cached_stay_awake: Mutex<bool>,
     cached_backlight_device: Mutex<Option<String>>,
+    cached_backlight_available: Mutex<Option<bool>>,
+    cached_observed_brightness: Mutex<std::collections::BTreeMap<String, u32>>,
     brightness_dispatcher: brightness_worker::BrightnessDispatcher,
 }
 
@@ -94,6 +96,8 @@ impl LiveSettingsHost {
             cached_bar_hidden: Mutex::new(false),
             cached_stay_awake: Mutex::new(false),
             cached_backlight_device: Mutex::new(None),
+            cached_backlight_available: Mutex::new(None),
+            cached_observed_brightness: Mutex::new(std::collections::BTreeMap::new()),
             brightness_dispatcher,
         }
     }
@@ -131,6 +135,8 @@ impl LiveSettingsHost {
             cached_bar_hidden: Mutex::new(false),
             cached_stay_awake: Mutex::new(false),
             cached_backlight_device: Mutex::new(None),
+            cached_backlight_available: Mutex::new(None),
+            cached_observed_brightness: Mutex::new(std::collections::BTreeMap::new()),
             brightness_dispatcher,
         }
     }

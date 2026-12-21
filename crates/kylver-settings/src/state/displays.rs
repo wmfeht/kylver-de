@@ -150,6 +150,7 @@ impl SettingsState {
         let prev_live = self.displays.outputs.clone();
         let had_unsaved_draft = self.display_draft_has_changes();
         let mut next = self.host.load_displays();
+        let _ = self.drain_async_brightness_errors();
         self.apply_brightness_holds(&mut next, Instant::now());
         self.displays = next;
         self.reconcile_display_draft(had_unsaved_draft);
@@ -159,14 +160,32 @@ impl SettingsState {
     pub(crate) fn poll_displays(&mut self) -> bool {
         let prev_live = self.displays.outputs.clone();
         let mut next = self.host.load_displays();
+        let had_error = self.drain_async_brightness_errors();
         self.apply_brightness_holds(&mut next, Instant::now());
-        if next == self.displays {
+        if !had_error && next == self.displays {
             return self.sync_compositor_hdr_revert_state(&prev_live);
         }
         let had_unsaved_draft = self.display_draft_has_changes();
         self.displays = next;
         self.reconcile_display_draft(had_unsaved_draft);
         let _ = self.sync_compositor_hdr_revert_state(&prev_live);
+        true
+    }
+
+    fn drain_async_brightness_errors(&mut self) -> bool {
+        let errors = self.host.take_brightness_errors();
+        if errors.is_empty() {
+            return false;
+        }
+        for (target, err) in errors {
+            let key = match target {
+                None => BrightnessHoldKey::Backlight,
+                Some(connector) => BrightnessHoldKey::Ddc(connector),
+            };
+            self.brightness_holds.remove(&key);
+            self.save_error = Some(err);
+            self.status_banner = None;
+        }
         true
     }
 

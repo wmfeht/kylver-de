@@ -12,7 +12,7 @@ use kylver_protocol::ipc::{
 use kylver_services::{
     BacklightStatus, BrightnessBackend, DisplayBrightnessInfo, read_backlight_status,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -110,13 +110,49 @@ pub(in crate::host) fn set_backlight_percent(
     if host.isolated_paths {
         return Err("Backlight control is unavailable in isolated test paths".to_owned());
     }
-    let device = host
-        .cached_backlight_device
+    let cached_avail = *host
+        .cached_backlight_available
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let device = match cached_avail {
+        Some(true) => host
+            .cached_backlight_device
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone(),
+        Some(false) => {
+            return Err("No backlight device available".to_owned());
+        }
+        None => {
+            let status = read_backlight_status();
+            *host
+                .cached_backlight_available
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(status.available);
+            if let Some(dev) = status.device.clone() {
+                *host
+                    .cached_backlight_device
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(dev);
+            }
+            if !status.available {
+                return Err("No backlight device available".to_owned());
+            }
+            host.cached_observed_brightness
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert("__backlight__".to_owned(), status.percent);
+            status.device
+        }
+    };
+    let observed = host
+        .cached_observed_brightness
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone();
+        .get("__backlight__")
+        .copied();
     host.brightness_dispatcher
-        .enqueue(BrightnessTarget::Backlight, clamped);
+        .enqueue(BrightnessTarget::Backlight, clamped, observed)?;
     Ok(BacklightStatus {
         available: true,
         percent: clamped,
@@ -130,9 +166,31 @@ pub(in crate::host) fn set_ddc_brightness(
     percent: u32,
 ) -> HostResult<u32> {
     let (trimmed, clamped) = crate::host::display::brightness_request(connector, percent)?;
-    host.brightness_dispatcher
-        .enqueue(BrightnessTarget::Ddc(trimmed.to_owned()), clamped);
+    let observed = host
+        .cached_observed_brightness
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(trimmed)
+        .copied();
+    host.brightness_dispatcher.enqueue(
+        BrightnessTarget::Ddc(trimmed.to_owned()),
+        clamped,
+        observed,
+    )?;
     Ok(clamped)
+}
+
+pub(in crate::host) fn take_brightness_errors(
+    host: &LiveSettingsHost,
+) -> Vec<(Option<String>, String)> {
+    host.brightness_dispatcher
+        .take_errors()
+        .into_iter()
+        .map(|(target, err)| match target {
+            BrightnessTarget::Backlight => (None, err),
+            BrightnessTarget::Ddc(connector) => (Some(connector), err),
+        })
+        .collect()
 }
 
 pub(in crate::host) fn set_night_light(
@@ -228,24 +286,54 @@ fn brightness(host: &LiveSettingsHost) -> (BacklightStatus, BTreeMap<String, u32
     }
 
     let now = Instant::now();
+    *host
+        .cached_backlight_available
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(backlight.available);
     if let Some(dev) = backlight.device.clone() {
         *host
             .cached_backlight_device
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(dev);
+    } else if !backlight.available {
+        *host
+            .cached_backlight_device
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
+    {
+        let mut observed = host
+            .cached_observed_brightness
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if backlight.available {
+            observed.insert("__backlight__".to_owned(), backlight.percent);
+        } else {
+            observed.remove("__backlight__");
+        }
+        for (connector, &pct) in &ddc_brightness {
+            observed.insert(connector.clone(), pct);
+        }
+    }
+    let active_ddc: BTreeSet<String> = ddc_brightness.keys().cloned().collect();
+    host.brightness_dispatcher
+        .prune_disconnected(backlight.available, &active_ddc);
+
     if backlight.available
-        && let Some(held) = host
-            .brightness_dispatcher
-            .held_percent(&BrightnessTarget::Backlight, now)
+        && let Some(held) = host.brightness_dispatcher.held_percent(
+            &BrightnessTarget::Backlight,
+            backlight.percent,
+            now,
+        )
     {
         backlight.percent = held;
     }
     for (connector, pct) in &mut ddc_brightness {
-        if let Some(held) = host
-            .brightness_dispatcher
-            .held_percent(&BrightnessTarget::Ddc(connector.clone()), now)
-        {
+        if let Some(held) = host.brightness_dispatcher.held_percent(
+            &BrightnessTarget::Ddc(connector.clone()),
+            *pct,
+            now,
+        ) {
             *pct = held;
         }
     }

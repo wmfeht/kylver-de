@@ -172,6 +172,7 @@ impl MockBrightness {
 struct MonitorMockState {
     outputs: Vec<Value>,
     brightness: Vec<MockBrightness>,
+    brightness_fail_set: Option<String>,
     night_light_available: bool,
     night_light_fail_status: bool,
     night_light_enabled: bool,
@@ -192,6 +193,7 @@ impl MonitorMockState {
                 MockBrightness::ddc_ci("DP-1", 55, 7),
                 MockBrightness::unavailable("HDMI-A-1"),
             ],
+            brightness_fail_set: None,
             night_light_available: true,
             night_light_fail_status: false,
             night_light_enabled: false,
@@ -321,7 +323,12 @@ impl HostBridge for MonitorMockBridge {
                     .collect(),
             )),
             (ServiceDomain::Compositor, "brightness_get") => Ok(s.brightness_get(&params)),
-            (ServiceDomain::Compositor, "brightness_set") => Ok(s.brightness_set(&params)),
+            (ServiceDomain::Compositor, "brightness_set") => {
+                if let Some(err) = s.brightness_fail_set.clone() {
+                    return Err(HostError::Unsupported(err));
+                }
+                Ok(s.brightness_set(&params))
+            }
             (ServiceDomain::Compositor, "brightness_adjust") => Ok(s.brightness_adjust(&params)),
             (ServiceDomain::Compositor, "night_light_get" | "night_light_status") => {
                 if s.night_light_fail_status {

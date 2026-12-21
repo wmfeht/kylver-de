@@ -164,6 +164,12 @@ pub(in crate::host) fn set_ddc_brightness(
     Ok(clamped)
 }
 
+pub(in crate::host) fn take_brightness_errors(
+    _host: &InMemorySettingsHost,
+) -> Vec<(Option<String>, String)> {
+    Vec::new()
+}
+
 pub(in crate::host) fn set_night_light(
     host: &InMemorySettingsHost,
     settings: &NightLightSettings,

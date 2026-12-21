@@ -32,11 +32,12 @@ local function format_rate_str(rate: number): string
 	return s
 end
 
-local function clamp_percent(raw: number): number
+local function clamp_percent(raw: number, min_pct: number?): number
 	if raw ~= raw or raw == math.huge or raw == -math.huge then
 		return 100
 	end
-	return math.clamp(math.floor(raw + 0.5), 0, 100)
+	local floor_pct = if min_pct ~= nil then min_pct else 0
+	return math.clamp(math.floor(raw + 0.5), floor_pct, 100)
 end
 
 local function clamp_kelvin(raw: number): number
@@ -99,8 +100,9 @@ local function parse_output_brightness(raw: any): OutputBrightness?
 		return nil
 	end
 	local available = raw.available == true
-	local pct = if type(raw.percent) == "number" then clamp_percent(raw.percent) else 100
 	local backend = extract_backend_kind(raw)
+	local min_pct = if backend == "sysfs" then 1 else 0
+	local pct = if type(raw.percent) == "number" then clamp_percent(raw.percent, min_pct) else 100
 	if not available and backend == "sysfs" and raw.backend == nil and raw.device == nil then
 		backend = "unavailable"
 	end
@@ -224,7 +226,7 @@ local function find_monitor_by_name(state: MonitorState, name: string?): Monitor
 	return nil
 end
 
-local BRIGHTNESS_HOLD_SECS = 2
+local BRIGHTNESS_HOLD_SECS = 1.5
 
 local function resolve_brightness_hold(state: MonitorState, output_name: string, incoming: OutputBrightness): OutputBrightness
 	local hold = state.brightness_holds[output_name]
@@ -243,7 +245,10 @@ local function resolve_brightness_hold(state: MonitorState, output_name: string,
 			device = incoming.device,
 		}
 	end
-	if incoming.percent == hold.percent or os.time() >= hold.until_sec then
+	local matched = incoming.percent == hold.percent
+	local expired = os.clock() >= hold.until_sec
+	local external_change = hold.stale_percent ~= nil and incoming.percent ~= hold.stale_percent
+	if matched or expired or external_change then
 		state.brightness_holds[output_name] = nil
 		return incoming
 	end
@@ -278,11 +283,20 @@ local function store_backend_brightness(state: MonitorState, output_name: string
 	store_output_brightness(state, output_name, effective)
 end
 
-local function record_brightness_hold(state: MonitorState, output_name: string, percent: number, dragging: boolean)
+local function record_brightness_hold(
+	state: MonitorState,
+	output_name: string,
+	percent: number,
+	dragging: boolean,
+	prev_percent: number?
+)
+	local existing = state.brightness_holds[output_name]
+	local stale_percent = if existing ~= nil then existing.stale_percent else prev_percent
 	state.brightness_holds[output_name] = {
 		dragging = dragging,
 		percent = percent,
-		until_sec = os.time() + BRIGHTNESS_HOLD_SECS,
+		stale_percent = stale_percent,
+		until_sec = os.clock() + BRIGHTNESS_HOLD_SECS,
 	}
 end
 
@@ -296,7 +310,96 @@ local function sync_selected_brightness(state: MonitorState)
 			mon.brightness_backend = if entry.backend ~= "unavailable" then entry.backend else nil
 		end
 		state.brightness_available = (mon.brightness_available == true)
-		state.brightness_percent = clamp_percent(mon.brightness or 100)
+		local min_pct = if mon.brightness_backend == "sysfs" then 1 else 0
+		state.brightness_percent = clamp_percent(mon.brightness or 100, min_pct)
+	end
+end
+
+local function restore_output_brightness(
+	state: MonitorState,
+	output_name: string,
+	target_mon: MonitorInfo?,
+	prev: OutputBrightness?,
+	prev_mon_pct: number?,
+	prev_mon_avail: boolean?,
+	prev_mon_backend: string?
+)
+	if prev ~= nil then
+		store_output_brightness(state, output_name, prev)
+		return
+	end
+	state.brightness_by_output[output_name] = nil
+	state.brightness_by_connector[output_name] = nil
+	if target_mon ~= nil then
+		if prev_mon_pct ~= nil then
+			target_mon.brightness = prev_mon_pct
+		end
+		if prev_mon_avail ~= nil then
+			target_mon.brightness_available = prev_mon_avail
+		end
+		target_mon.brightness_backend = prev_mon_backend
+	end
+end
+
+local function apply_output_brightness(
+	state: MonitorState,
+	target_name: string,
+	target_mon: MonitorInfo?,
+	raw_val: number,
+	is_dragging: boolean,
+	is_commit: boolean,
+	use_table_arg: boolean
+)
+	local prev = state.brightness_by_output[target_name]
+	local prev_selected_pct = state.brightness_percent
+	local prev_mon_pct = if target_mon ~= nil then target_mon.brightness else nil
+	local prev_mon_avail = if target_mon ~= nil then target_mon.brightness_available else nil
+	local prev_mon_backend = if target_mon ~= nil then target_mon.brightness_backend else nil
+	local is_avail = if prev ~= nil
+		then prev.available
+		elseif target_mon ~= nil then (target_mon.brightness_available == true)
+		else state.brightness_available
+	local backend = if prev ~= nil
+		then prev.backend
+		elseif target_mon ~= nil and type(target_mon.brightness_backend) == "string" then target_mon.brightness_backend
+		elseif target_mon ~= nil and target_mon.internal then "sysfs"
+		else "ddc-ci"
+	local min_pct = if backend == "sysfs" then 1 else 0
+	local pct = clamp_percent(raw_val, min_pct)
+	local prev_pct: number? = if prev ~= nil then prev.percent else prev_mon_pct
+
+	record_brightness_hold(state, target_name, pct, is_dragging, prev_pct)
+	store_output_brightness(state, target_name, {
+		available = is_avail,
+		percent = pct,
+		backend = backend,
+		device = if prev ~= nil then prev.device else nil,
+	})
+	if not use_table_arg then
+		state.brightness_percent = pct
+	end
+	sync_selected_brightness(state)
+	if not (is_commit or is_avail) then
+		return
+	end
+
+	local ok: boolean
+	if use_table_arg then
+		local req: { percent: number, connector: string?, monitor: string?, output: string? } = {
+			output = target_name,
+			percent = pct,
+		}
+		ok = pcall(shell.compositor.brightness_set, req, nil)
+	else
+		ok = pcall(shell.compositor.brightness_set, pct, target_name)
+	end
+	if not ok then
+		state.brightness_holds[target_name] = nil
+		restore_output_brightness(state, target_name, target_mon, prev, prev_mon_pct, prev_mon_avail, prev_mon_backend)
+		if not use_table_arg then
+			state.brightness_percent = prev_selected_pct
+		end
+		sync_selected_brightness(state)
 	end
 end
 
@@ -1061,7 +1164,6 @@ function M.on_action(state: MonitorState, action_id: string, payload: any)
 			elseif type(payload) == "number" then payload
 			else nil
 		if val ~= nil then
-			local pct = clamp_percent(val)
 			local explicit_output: string? = nil
 			if type(payload) == "table" then
 				if type(payload.output) == "string" and payload.output ~= "" then
@@ -1085,63 +1187,21 @@ function M.on_action(state: MonitorState, action_id: string, payload: any)
 				local sel_mon = selected_monitor(state)
 				local target_name = explicit_output or (if sel_mon ~= nil then sel_mon.name else nil)
 				if target_name ~= nil and target_name ~= "" then
-					local prev = state.brightness_by_output[target_name]
 					local target_mon = find_monitor_by_name(state, target_name)
-					local is_avail = if prev ~= nil
-						then prev.available
-						elseif target_mon ~= nil then (target_mon.brightness_available == true)
-						else state.brightness_available
-					local backend = if prev ~= nil
-						then prev.backend
-						elseif target_mon ~= nil and type(target_mon.brightness_backend) == "string" then target_mon.brightness_backend
-						elseif target_mon ~= nil and target_mon.internal then "sysfs"
-						else "ddc-ci"
-					record_brightness_hold(state, target_name, pct, is_dragging)
-					store_output_brightness(state, target_name, {
-						available = is_avail,
-						percent = pct,
-						backend = backend,
-						device = if prev ~= nil then prev.device else nil,
-					})
-					sync_selected_brightness(state)
-					if is_commit or is_avail then
-						local req: { percent: number, connector: string?, monitor: string?, output: string? } = {
-							output = target_name,
-							percent = pct,
-						}
-						local ok = pcall(shell.compositor.brightness_set, req, nil)
-						if not ok then
-							state.brightness_holds[target_name] = nil
-						end
-					end
+					apply_output_brightness(state, target_name, target_mon, val, is_dragging, is_commit, true)
 				end
 			else
 				local mon = selected_monitor(state)
-				state.brightness_percent = pct
 				if mon ~= nil then
-					local prev = state.brightness_by_output[mon.name]
-					local is_avail = if prev ~= nil then prev.available else (mon.brightness_available == true)
-					local backend = if prev ~= nil
-						then prev.backend
-						elseif type(mon.brightness_backend) == "string" then mon.brightness_backend
-						elseif mon.internal then "sysfs"
-						else "ddc-ci"
-					record_brightness_hold(state, mon.name, pct, is_dragging)
-					store_output_brightness(state, mon.name, {
-						available = is_avail,
-						percent = pct,
-						backend = backend,
-						device = if prev ~= nil then prev.device else nil,
-					})
-					sync_selected_brightness(state)
-					if is_commit or is_avail then
-						local ok = pcall(shell.compositor.brightness_set, pct, mon.name)
-						if not ok then
-							state.brightness_holds[mon.name] = nil
-						end
-					end
+					apply_output_brightness(state, mon.name, mon, val, is_dragging, is_commit, false)
 				elseif is_commit or state.brightness_available then
-					pcall(shell.compositor.brightness_set, pct, nil)
+					local prev_pct = state.brightness_percent
+					local pct = clamp_percent(val, 1)
+					state.brightness_percent = pct
+					local ok = pcall(shell.compositor.brightness_set, pct, nil)
+					if not ok then
+						state.brightness_percent = prev_pct
+					end
 				end
 			end
 		end

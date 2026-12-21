@@ -13,6 +13,7 @@ pub enum WriteSchedule {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BrightnessWriteQueue {
     min_interval: Duration,
+    min_percent: u32,
     in_flight: Option<u32>,
     pending: Option<u32>,
     last_dispatch_at: Option<Instant>,
@@ -21,8 +22,15 @@ pub struct BrightnessWriteQueue {
 impl BrightnessWriteQueue {
     #[must_use]
     pub const fn new(min_interval: Duration) -> Self {
+        Self::with_min_percent(min_interval, 1)
+    }
+
+    #[must_use]
+    pub const fn with_min_percent(min_interval: Duration, min_percent: u32) -> Self {
+        let bounded_min = if min_percent > 100 { 100 } else { min_percent };
         Self {
             min_interval,
+            min_percent: bounded_min,
             in_flight: None,
             pending: None,
             last_dispatch_at: None,
@@ -32,6 +40,11 @@ impl BrightnessWriteQueue {
     #[must_use]
     pub const fn min_interval(&self) -> Duration {
         self.min_interval
+    }
+
+    #[must_use]
+    pub const fn min_percent(&self) -> u32 {
+        self.min_percent
     }
 
     #[must_use]
@@ -45,7 +58,7 @@ impl BrightnessWriteQueue {
     }
 
     pub fn enqueue(&mut self, percent: u32) -> bool {
-        let clamped = percent.clamp(1, 100);
+        let clamped = percent.clamp(self.min_percent, 100);
         if self.in_flight == Some(clamped) {
             return self.pending.take().is_some();
         }
@@ -168,5 +181,18 @@ mod tests {
             q.schedule(t0 + Duration::from_millis(100)),
             WriteSchedule::Idle
         );
+    }
+
+    #[test]
+    fn respects_configured_min_percent_for_ddc_and_sysfs() {
+        let mut ddc = BrightnessWriteQueue::with_min_percent(Duration::from_millis(30), 0);
+        assert_eq!(ddc.min_percent(), 0);
+        assert!(ddc.enqueue(0));
+        assert_eq!(ddc.pending(), Some(0));
+
+        let mut sysfs = BrightnessWriteQueue::with_min_percent(Duration::from_millis(25), 1);
+        assert_eq!(sysfs.min_percent(), 1);
+        assert!(sysfs.enqueue(0));
+        assert_eq!(sysfs.pending(), Some(1));
     }
 }

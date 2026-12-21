@@ -63,7 +63,7 @@ fn check_internal_display_and_list(mgr: &mut ExtensionManager) {
     let Some(edp_slider) = find_slider(&panel_edp, "brightness_slider:eDP-1") else {
         panic!("expected brightness_slider:eDP-1");
     };
-    assert_eq!(edp_slider.min, 0.0);
+    assert_eq!(edp_slider.min, 1.0);
     assert_eq!(edp_slider.max, 100.0);
     assert_eq!(edp_slider.value, 80.0);
 
@@ -81,6 +81,7 @@ fn check_internal_display_and_list(mgr: &mut ExtensionManager) {
     let Some(multi_dp) = find_slider(&panel_edp, "multi_brightness_slider:DP-1") else {
         panic!("expected multi_brightness_slider:DP-1");
     };
+    assert_eq!(multi_dp.min, 0.0);
     assert_eq!(multi_dp.value, 55.0);
     assert_eq!(
         multi_dp.on_commit.as_ref().map(|a| a.handler.as_str()),
@@ -341,5 +342,153 @@ fn brightness_slider_holds_optimistic_value_against_stale_events_during_drag() {
             .expect("slider")
             .value,
         60.0
+    );
+}
+
+#[test]
+fn brightness_set_failure_rolls_back_optimistic_ui_and_clears_hold() {
+    let bridge = Arc::new(MonitorMockBridge::new(
+        MonitorMockState::mixed_three_outputs(),
+    ));
+    let mut mgr = load_monitor_extension(Arc::clone(&bridge));
+    bridge.lock_state().brightness_fail_set = Some("ipc unavailable".to_owned());
+
+    // Output action path (multi-monitor slider).
+    dispatch_or_panic(
+        &mut mgr,
+        "output_brightness_change",
+        json!({ "output": "DP-1", "value": 20, "phase": "move" }),
+    );
+    let panel_edp = render_panel_or_panic(&mut mgr, "eDP-1");
+    assert_eq!(
+        find_slider(&panel_edp, "multi_brightness_slider:DP-1")
+            .expect("DP-1 multi slider")
+            .value,
+        55.0,
+        "failed output_brightness_change must revert optimistic UI state"
+    );
+
+    // Selected monitor fallback path (brightness_change).
+    dispatch_or_panic(
+        &mut mgr,
+        "brightness_change",
+        json!({ "value": 15, "phase": "move" }),
+    );
+    let panel_after_edp = render_panel_or_panic(&mut mgr, "eDP-1");
+    assert_eq!(
+        find_slider(&panel_after_edp, "brightness_slider:eDP-1")
+            .expect("eDP-1 slider")
+            .value,
+        80.0,
+        "failed brightness_change must revert optimistic UI state"
+    );
+
+    // Hold must be cleared so subsequent backend events apply immediately.
+    let _ = mgr.deliver_event(
+        "compositor.brightness",
+        json!({
+            "brightness_by_connector": {
+                "DP-1": { "available": true, "percent": 62, "backend": { "kind": "ddc-ci", "bus": 7 } }
+            }
+        }),
+    );
+    let panel_live = render_panel_or_panic(&mut mgr, "eDP-1");
+    assert_eq!(
+        find_slider(&panel_live, "multi_brightness_slider:DP-1")
+            .expect("DP-1 multi slider")
+            .value,
+        62.0
+    );
+}
+
+#[test]
+fn clamp_parity_allows_zero_for_ddc_and_one_for_sysfs() {
+    let bridge = Arc::new(MonitorMockBridge::new(
+        MonitorMockState::mixed_three_outputs(),
+    ));
+    let mut mgr = load_monitor_extension(Arc::clone(&bridge));
+    bridge.clear_records();
+
+    dispatch_or_panic(
+        &mut mgr,
+        "output_brightness_commit",
+        json!({ "output": "DP-1", "value": -5 }),
+    );
+    dispatch_or_panic(
+        &mut mgr,
+        "output_brightness_commit",
+        json!({ "output": "eDP-1", "value": -5 }),
+    );
+
+    let s = bridge.lock_state();
+    let set_calls: Vec<(String, u64)> = s
+        .service_calls
+        .iter()
+        .filter(|(dom, method, _)| *dom == ServiceDomain::Compositor && method == "brightness_set")
+        .filter_map(|(_, _, p)| {
+            Some((
+                p.get("output")?.as_str()?.to_owned(),
+                p.get("percent")?.as_u64()?,
+            ))
+        })
+        .collect();
+    assert_eq!(
+        set_calls,
+        vec![("DP-1".to_owned(), 0), ("eDP-1".to_owned(), 1)]
+    );
+}
+
+#[test]
+fn hardware_brightness_key_update_after_slider_release_applies_immediately() {
+    let bridge = Arc::new(MonitorMockBridge::new(
+        MonitorMockState::mixed_three_outputs(),
+    ));
+    let mut mgr = load_monitor_extension(Arc::clone(&bridge));
+
+    dispatch_or_panic(&mut mgr, "select_monitor", json!({ "index": 2 }));
+    dispatch_or_panic(
+        &mut mgr,
+        "brightness_change",
+        json!({ "value": 30, "phase": "move" }),
+    );
+    dispatch_or_panic(
+        &mut mgr,
+        "brightness_commit",
+        json!({ "value": 28, "phase": "up" }),
+    );
+
+    // Stale pre-drag echo (55%) right after release is still suppressed.
+    let _ = mgr.deliver_event(
+        "compositor.brightness",
+        json!({
+            "brightness_by_connector": {
+                "DP-1": { "available": true, "percent": 55, "backend": { "kind": "ddc-ci", "bus": 7 } }
+            }
+        }),
+    );
+    let panel_stale = render_panel_or_panic(&mut mgr, "DP-1");
+    assert_eq!(
+        find_slider(&panel_stale, "brightness_slider:DP-1")
+            .expect("slider")
+            .value,
+        28.0
+    );
+
+    // Genuine hardware key press (33%, distinct from stale 55%) applies immediately without
+    // waiting for a matching 28% echo or hold expiry.
+    let _ = mgr.deliver_event(
+        "compositor.brightness",
+        json!({
+            "brightness_by_connector": {
+                "DP-1": { "available": true, "percent": 33, "backend": { "kind": "ddc-ci", "bus": 7 } }
+            }
+        }),
+    );
+    let panel_hw = render_panel_or_panic(&mut mgr, "DP-1");
+    assert_eq!(
+        find_slider(&panel_hw, "brightness_slider:DP-1")
+            .expect("slider")
+            .value,
+        33.0
     );
 }

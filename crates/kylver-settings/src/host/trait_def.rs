@@ -367,6 +367,10 @@ settings_host! {
         /// Returns a human-readable error string if the connector is unsupported or IPC fails.
         fn set_ddc_brightness(&self, connector: &str, percent: u32) -> Result<u32, String>;
 
+        /// Drains any asynchronous brightness write errors (`(None, err)` for backlight or
+        /// `(Some(connector), err)` for DDC/CI) reported since the previous poll.
+        fn take_brightness_errors(&self) -> Vec<(Option<String>, String)>;
+
         /// Applies and persists Night Light settings via compositor IPC.
         ///
         /// # Errors

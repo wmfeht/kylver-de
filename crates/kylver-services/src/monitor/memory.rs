@@ -23,6 +23,7 @@ struct InMemoryDdcState {
     active_per_bus: BTreeMap<u32, usize>,
     max_concurrent_per_bus: BTreeMap<u32, usize>,
     forced_error: Option<DdcError>,
+    forced_set_error: Option<DdcError>,
 }
 
 impl InMemoryDdcTransport {
@@ -87,6 +88,13 @@ impl InMemoryDdcTransport {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .forced_error = Some(error);
         self
+    }
+
+    pub fn set_forced_set_error(&self, error: Option<DdcError>) {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .forced_set_error = error;
     }
 
     /// Sets or updates the simulated brightness reading for `bus` directly (useful to simulate a
@@ -171,7 +179,13 @@ impl InMemoryDdcTransport {
                     guard.get_calls.push(bus);
                     (guard.get_delay, guard.forced_error.clone())
                 }
-                BusOperation::Write(_) => (guard.set_delay, guard.forced_error.clone()),
+                BusOperation::Write(_) => (
+                    guard.set_delay,
+                    guard
+                        .forced_set_error
+                        .clone()
+                        .or_else(|| guard.forced_error.clone()),
+                ),
             }
         };
         if !delay.is_zero() {
@@ -210,7 +224,7 @@ impl DdcTransport for InMemoryDdcTransport {
 
     fn set_brightness(&self, bus: u32, percent: u32) -> DdcFuture<'_, Result<(), DdcError>> {
         Box::pin(async move {
-            let clamped = percent.clamp(1, 100);
+            let clamped = percent.min(100);
             let forced_error = self.simulate_io(BusOperation::Write(bus)).await;
             let mut guard = self.finish_io(bus);
             if let Some(err) = forced_error {

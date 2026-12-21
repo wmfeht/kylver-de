@@ -112,6 +112,7 @@ enum WriteDeviceKey {
 struct DeviceQueue {
     inner: BrightnessWriteQueue,
     latest_gen: u64,
+    in_flight_gen: Option<u64>,
 }
 
 struct DeviceWorker {
@@ -133,6 +134,7 @@ struct ServiceState {
     cache_ttl: Duration,
     write_holdoff: Duration,
     write_debounce: Duration,
+    sysfs_write_debounce: Duration,
     offline: bool,
     runtime_handle: Option<tokio::runtime::Handle>,
     workers: BTreeMap<WriteDeviceKey, DeviceWorker>,
@@ -371,6 +373,7 @@ impl MonitorBrightnessService {
                     cache_ttl: DEFAULT_BRIGHTNESS_CACHE_TTL,
                     write_holdoff: DEFAULT_BRIGHTNESS_WRITE_HOLDOFF,
                     write_debounce: DEFAULT_BRIGHTNESS_WRITE_DEBOUNCE,
+                    sysfs_write_debounce: DEFAULT_SYSFS_WRITE_DEBOUNCE,
                     offline: true,
                     runtime_handle: None,
                     workers: BTreeMap::new(),
@@ -391,7 +394,7 @@ impl MonitorBrightnessService {
     /// `/sys/class/backlight`, and [`DdcutilTransport`].
     #[must_use]
     pub fn live(runtime_handle: Option<tokio::runtime::Handle>) -> Self {
-        Self::with_deps(
+        let service = Self::with_deps(
             PathBuf::from(SYSFS_DRM_ROOT),
             PathBuf::from(SYSFS_BACKLIGHT_ROOT),
             Arc::new(DdcutilTransport::new()),
@@ -399,7 +402,14 @@ impl MonitorBrightnessService {
             DEFAULT_BRIGHTNESS_WRITE_HOLDOFF,
             DEFAULT_BRIGHTNESS_WRITE_DEBOUNCE,
             runtime_handle,
-        )
+        );
+        service
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .sysfs_write_debounce = DEFAULT_SYSFS_WRITE_DEBOUNCE;
+        service
     }
 
     /// Creates a [`MonitorBrightnessService`] with explicit sysfs roots, [`DdcTransport`], cache
@@ -429,6 +439,7 @@ impl MonitorBrightnessService {
                     cache_ttl,
                     write_holdoff,
                     write_debounce,
+                    sysfs_write_debounce: write_debounce,
                     offline: false,
                     runtime_handle,
                     workers: BTreeMap::new(),
@@ -730,9 +741,10 @@ impl MonitorBrightnessService {
             .collect()
     }
 
-    /// Sets brightness (`1..=100`) for `output_name`, preserving internal backlight behavior when
-    /// `output_name` is `None` (preferring an internal sysfs connector or the first available
-    /// connector) and dispatching external outputs through the cached DDC/CI backend.
+    /// Sets brightness (`0..=100` for DDC/CI, `1..=100` for sysfs) for `output_name`, preserving
+    /// internal backlight behavior when `output_name` is `None` (preferring an internal sysfs
+    /// connector or the first available connector) and dispatching external outputs through the
+    /// cached DDC/CI backend.
     ///
     /// # Errors
     /// Returns an error message if no suitable backlight or DDC/CI monitor is available or
@@ -742,10 +754,9 @@ impl MonitorBrightnessService {
         output_name: Option<&str>,
         percent: u32,
     ) -> Result<MonitorBrightnessEntry, String> {
-        let clamped = percent.clamp(1, 100);
         if let Some(name) = output_name.map(str::trim).filter(|s| !s.is_empty()) {
             return self
-                .set_brightness(name, clamped)
+                .set_brightness(name, percent.min(100))
                 .map(MonitorBrightnessEntry::from);
         }
 
@@ -755,12 +766,12 @@ impl MonitorBrightnessService {
             .find(|info| info.available && matches!(info.backend, BrightnessBackend::Sysfs { .. }))
         {
             return self
-                .set_brightness(&internal.connector, clamped)
+                .set_brightness(&internal.connector, percent.clamp(1, 100))
                 .map(MonitorBrightnessEntry::from);
         }
         if let Some(first_avail) = snap.values().find(|info| info.available) {
             return self
-                .set_brightness(&first_avail.connector, clamped)
+                .set_brightness(&first_avail.connector, percent.min(100))
                 .map(MonitorBrightnessEntry::from);
         }
 
@@ -775,7 +786,7 @@ impl MonitorBrightnessService {
         if offline {
             return Err("no backlight device available in offline mode".to_owned());
         }
-        let status = set_backlight_percent_in(&backlight_root, clamped)?;
+        let status = set_backlight_percent_in(&backlight_root, percent.clamp(1, 100))?;
         Ok(backlight_status_to_entry(None, status))
     }
 }
