@@ -176,6 +176,7 @@ fn settings_host(hub: &ServiceHub, ext_mgr: &Arc<Mutex<ExtensionManager>>) -> (T
         settings_bin_override: None,
         launched_desktop_apps: None,
         clipboard_override: None,
+        audio_test_sound_override: None,
     };
 
     (host, records)
@@ -401,12 +402,39 @@ fn attach_deferred_reply_loop(
     event_loop
 }
 
+fn write_audio_test_sound_fixture(tmp: &TempDir) -> (String, String, PathBuf) {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    let sound = tmp.path().join("chime.oga");
+    fs::write(&sound, b"fixture").expect("write sound");
+    let log = tmp.path().join("played.log");
+    let player = tmp.path().join("fixture-pw-play");
+    fs::write(
+        &player,
+        format!("#!/bin/sh\nprintf '%s' \"$1\" > \"{}\"\n", log.display()),
+    )
+    .expect("write fixture player");
+    fs::set_permissions(&player, fs::Permissions::from_mode(0o755)).expect("chmod fixture player");
+    (
+        sound.to_str().expect("utf8").to_owned(),
+        player.to_str().expect("utf8").to_owned(),
+        log,
+    )
+}
+
 #[test]
 fn audio_test_sound_offloads_to_deferred_reply_on_live_calloop_host() {
     use std::sync::atomic::AtomicBool;
     use std::time::{Duration, Instant};
 
+    let tmp = TempDir::new().expect("tempdir");
+    let (sound_str, player_str, log) = write_audio_test_sound_fixture(&tmp);
     let (mut runtime, records) = new_test_host(DisplayCutouts::empty());
+    runtime.audio_test_sound_override = Some(audio::AudioTestSoundCandidates {
+        sounds: vec![sound_str.clone()],
+        players: vec![player_str.clone()],
+    });
     let mut event_loop = attach_deferred_reply_loop(&mut runtime);
 
     runtime.wayland.push_event(WaylandEvent::ShellCommand {
@@ -424,6 +452,7 @@ fn audio_test_sound_offloads_to_deferred_reply_on_live_calloop_host() {
         serde_json::from_str::<serde_json::Value>(&replies[0].2).expect("json"),
         serde_json::json!({ "ok": true, "played": false, "reason": "offline" })
     );
+    assert!(!log.exists(), "offline path must not invoke player fixture");
 
     let running = Arc::new(AtomicBool::new(false));
     let handle = runtime
@@ -457,8 +486,11 @@ fn audio_test_sound_offloads_to_deferred_reply_on_live_calloop_host() {
     assert_eq!(replies[1].0, 52);
     assert!(replies[1].1);
     let body: serde_json::Value = serde_json::from_str(&replies[1].2).expect("json");
-    assert_eq!(body["ok"], true);
-    assert!(body["played"].is_boolean());
+    assert_eq!(
+        body,
+        serde_json::json!({ "ok": true, "played": true, "player": player_str })
+    );
+    assert_eq!(std::fs::read_to_string(&log).expect("read log"), sound_str);
     handle.abort();
     runtime.hub.pipewire().stop();
 }

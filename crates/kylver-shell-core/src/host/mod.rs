@@ -361,6 +361,8 @@ struct HostRuntime<T: HostTransport> {
     launched_desktop_apps: Option<LaunchedDesktopAppLog>,
     #[cfg(test)]
     clipboard_override: Option<Arc<kylver_services::ClipboardHistoryService>>,
+    #[cfg(test)]
+    audio_test_sound_override: Option<audio::AudioTestSoundCandidates>,
 }
 
 struct ShowTooltipParams {

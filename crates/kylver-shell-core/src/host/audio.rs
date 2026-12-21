@@ -16,6 +16,27 @@ use super::settings::{SettingsRequest, parse_bool_arg, parse_u32_arg, parse_volu
 use super::transport::HostTransport;
 use super::{CommandResult, CommandRoute, DeferredShellReply, HostRuntime};
 
+#[cfg(test)]
+#[derive(Clone)]
+pub(super) struct AudioTestSoundCandidates {
+    pub(super) sounds: Vec<String>,
+    pub(super) players: Vec<String>,
+}
+
+#[cfg(test)]
+fn start_configured_audio_test_sound(
+    override_candidates: Option<AudioTestSoundCandidates>,
+) -> (TestSoundOutcome, Option<Child>) {
+    match override_candidates {
+        Some(candidates) => {
+            let sound_refs: Vec<&str> = candidates.sounds.iter().map(String::as_str).collect();
+            let player_refs: Vec<&str> = candidates.players.iter().map(String::as_str).collect();
+            start_audio_test_sound(&sound_refs, &player_refs)
+        }
+        None => start_audio_test_sound(CANDIDATE_SOUNDS, CANDIDATE_PLAYERS),
+    }
+}
+
 impl<T: HostTransport> HostRuntime<T> {
     pub(super) fn dispatch_deferred_audio_test_sound(&self, route: CommandRoute<'_>) {
         if !self.hub.pipewire().is_live() {
@@ -25,8 +46,17 @@ impl<T: HostTransport> HostRuntime<T> {
         let Some(reply_tx) = self.sync_reply_tx.clone() else {
             return;
         };
-        spawn_deferred_audio_test_sound(&self.hub, reply_tx, route.seq, || {
-            start_audio_test_sound(CANDIDATE_SOUNDS, CANDIDATE_PLAYERS)
+        #[cfg(test)]
+        let override_candidates = self.audio_test_sound_override.clone();
+        spawn_deferred_audio_test_sound(&self.hub, reply_tx, route.seq, move || {
+            #[cfg(test)]
+            {
+                start_configured_audio_test_sound(override_candidates)
+            }
+            #[cfg(not(test))]
+            {
+                start_audio_test_sound(CANDIDATE_SOUNDS, CANDIDATE_PLAYERS)
+            }
         });
     }
 
