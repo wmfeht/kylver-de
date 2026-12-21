@@ -18,6 +18,7 @@ static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
 const HISTORY_LIMIT: usize = 256;
 
 pub struct Session {
+    reserved: Option<String>,
     deadline: Instant,
     opened: bool,
     dry_run: bool,
@@ -28,11 +29,19 @@ pub struct Session {
 impl Session {
     pub fn new(deadline: Instant) -> Self {
         Self {
+            reserved: None,
             deadline,
             opened: false,
             dry_run: false,
             journal: false,
             history: HashMap::new(),
+        }
+    }
+
+    pub fn reserved(deadline: Instant, id: String) -> Self {
+        Self {
+            reserved: Some(id),
+            ..Self::new(deadline)
         }
     }
 
@@ -109,6 +118,9 @@ impl Session {
         if hello.version != VERSION {
             return Reply::failure(id, ErrorCode::UnsupportedVersion, "unsupported version");
         }
+        if self.reserved.is_some() && hello.journal {
+            return Reply::failure(id, ErrorCode::Denied, "journal unavailable");
+        }
         self.opened = true;
         self.dry_run = hello.dry_run;
         self.journal = hello.journal;
@@ -116,12 +128,15 @@ impl Session {
             id,
             Hello {
                 version: VERSION,
-                session: format!(
-                    "s{}-{}",
-                    std::process::id(),
-                    NEXT_SESSION.fetch_add(1, Ordering::Relaxed)
-                ),
+                session: self.reserved.clone().unwrap_or_else(|| {
+                    format!(
+                        "s{}-{}",
+                        std::process::id(),
+                        NEXT_SESSION.fetch_add(1, Ordering::Relaxed)
+                    )
+                }),
                 environment: Environment::Live,
+                // A private endpoint alone cannot attest the peer's mount namespace.
                 isolation: Isolation::LocalUnconfined,
                 max_outcome_strength: OutcomeStrength::Accepted,
                 limits: Limits::default(),

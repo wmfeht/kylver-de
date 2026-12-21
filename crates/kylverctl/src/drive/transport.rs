@@ -108,6 +108,40 @@ impl Connection {
         })
     }
 
+    pub(super) fn reserve_endpoint(&mut self) -> io::Result<String> {
+        let transport = self.stream.get_mut();
+        transport.deadline = Instant::now() + CONNECT_TIMEOUT;
+        let request = serde_json::json!({"op":"sandbox.open","id":1,"version":VERSION});
+        write_frame(
+            &mut transport.socket,
+            &request,
+            self.limits.max_request_bytes,
+        )
+        .map_err(io::Error::other)?;
+        let reply = read_frame::<Reply>(&mut self.stream, self.limits.max_reply_bytes)
+            .map_err(io::Error::other)?
+            .ok_or(io::ErrorKind::UnexpectedEof)?;
+        if !reply.ok
+            || reply.error.is_some()
+            || reply.id != 1
+            || reply.fields.get("version") != Some(&Value::from(VERSION))
+            || !self.stream.buffer().is_empty()
+        {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        reply
+            .fields
+            .get("session")
+            .and_then(Value::as_str)
+            .filter(|id| {
+                id.starts_with("agent")
+                    && id.len() == 25
+                    && id.bytes().all(|b| b.is_ascii_alphanumeric())
+            })
+            .map(String::from)
+            .ok_or_else(|| io::ErrorKind::InvalidData.into())
+    }
+
     pub(super) fn limits(&self) -> Limits {
         self.limits
     }

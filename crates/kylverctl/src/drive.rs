@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+mod sandbox;
 mod stdio;
 pub(crate) mod transport;
 
@@ -18,8 +19,10 @@ use transport::Connection;
 
 #[derive(Args, Debug, Clone, PartialEq)]
 pub struct Options {
-    #[arg(long, required_unless_present="verb", conflicts_with_all=["verb","request"], help="Relay one JSON object per line, starting with hello")]
+    #[arg(long, required_unless_present_any=["verb","sandbox"], conflicts_with_all=["verb","request"], help="Relay one JSON object per line, starting with hello")]
     stdio: bool,
+    #[arg(long, requires="command", conflicts_with_all=["verb","params","stdio","dry_run","journal","request"], help="Run a command from /usr with only a single-use broker endpoint (requires bubblewrap)")]
+    sandbox: bool,
     #[arg(long, help = "Rehearse the entire session without delivering actions")]
     dry_run: bool,
     #[arg(long, help = "Enable the broker's private metadata journal")]
@@ -38,6 +41,8 @@ pub struct Options {
         help = "Operation parameters as a JSON object"
     )]
     params: Option<String>,
+    #[arg(last=true, requires="sandbox", value_name="COMMAND", num_args=1..)]
+    command: Vec<std::ffi::OsString>,
 }
 
 #[derive(ValueEnum, Debug, Clone, Copy, PartialEq)]
@@ -152,6 +157,9 @@ pub fn execute(
 fn run(options: &Options, explicit: Option<PathBuf>, out: &mut impl Write) -> io::Result<bool> {
     let path = socket_path(explicit).ok_or(io::ErrorKind::NotFound)?;
     let mut connection = Connection::open(&path)?;
+    if options.sandbox {
+        return sandbox::launch(&mut connection, &path, &options.command);
+    }
     let Some(verb) = options.verb else {
         return stdio::relay(options, connection);
     };

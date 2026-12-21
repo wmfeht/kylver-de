@@ -2,6 +2,7 @@
 
 mod journal;
 mod readiness;
+mod sandbox;
 mod session;
 
 use std::env;
@@ -67,6 +68,7 @@ fn private_directory(path: &Path) -> Result<()> {
 struct Reader<'a> {
     stream: &'a UnixStream,
     deadline: Instant,
+    owner: Option<&'a UnixStream>,
 }
 
 impl Read for Reader<'_> {
@@ -75,6 +77,9 @@ impl Read for Reader<'_> {
         if remaining.is_zero() {
             return Err(io::ErrorKind::TimedOut.into());
         }
+        if let Some(owner) = self.owner {
+            sandbox::wait(owner, self.stream, remaining)?;
+        }
         self.stream.set_read_timeout(Some(remaining))?;
         self.stream.read(buf)
     }
@@ -82,15 +87,35 @@ impl Read for Reader<'_> {
 
 fn serve(stream: UnixStream) -> Result<()> {
     let deadline = Instant::now() + SESSION_LIFETIME;
-    let mut session = Session::new(deadline);
+    serve_session(&stream, deadline, Session::new(deadline), None)
+}
+
+fn serve_session(
+    mut stream: &UnixStream,
+    deadline: Instant,
+    mut session: Session,
+    owner: Option<&UnixStream>,
+) -> Result<()> {
+    let mut can_mint = owner.is_none();
     let mut reader = BufReader::new(Reader {
-        stream: &stream,
+        stream,
+        owner,
         deadline,
     });
     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
     loop {
         let reply = match read_frame::<Value>(&mut reader, MAX_REQUEST_BYTES) {
-            Ok(Some(value)) => session.dispatch(value),
+            Ok(Some(value))
+                if can_mint && value == sandbox::request() && reader.buffer().is_empty() =>
+            {
+                return sandbox::mint(stream, deadline);
+            }
+            Ok(Some(value)) => {
+                if let Some(launcher) = owner {
+                    sandbox::check_owner(launcher)?;
+                }
+                session.dispatch(value)
+            }
             Ok(None) => return Ok(()),
             Err(FrameError::Io(e)) => return Err(e.into()),
             Err(FrameError::TooLarge) => {
@@ -100,7 +125,11 @@ fn serve(stream: UnixStream) -> Result<()> {
                 Reply::failure(Value::Null, ErrorCode::MalformedFrame, "malformed request")
             }
         };
-        write_frame(&mut &stream, &reply, MAX_REPLY_BYTES)?;
+        can_mint = false;
+        if let Some(launcher) = owner {
+            sandbox::check_owner(launcher)?;
+        }
+        write_frame(&mut stream, &reply, MAX_REPLY_BYTES)?;
         if reply.error.is_some_and(|error| {
             matches!(
                 error.code,

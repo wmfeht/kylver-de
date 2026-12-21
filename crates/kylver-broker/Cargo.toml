@@ -13,12 +13,10 @@ workspace = true
 [dependencies]
 anyhow.workspace = true
 kylver-protocol = { workspace = true, default-features = false }
-rustix.workspace = true
+rustix = { workspace = true, features = ["event"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tokio.workspace = true
 zbus.workspace = true
-
-[dev-dependencies]
 tempfile.workspace = true
