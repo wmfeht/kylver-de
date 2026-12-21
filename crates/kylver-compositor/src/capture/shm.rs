@@ -8,10 +8,86 @@ use smithay::{
     wayland::shm::{BufferData, with_buffer_contents_mut},
 };
 
+enum ShmRowConverter<'a> {
+    Mapped {
+        data: &'a [u8],
+        padded_row: usize,
+        src_is_bgra: bool,
+    },
+    Rgba {
+        data: &'a [u8],
+        row_bytes: usize,
+    },
+}
+
+impl<'a> ShmRowConverter<'a> {
+    fn needs_scratch(&self, dst_format: wl_shm::Format) -> bool {
+        match *self {
+            Self::Mapped { src_is_bgra, .. } => {
+                mapped_row_mode(src_is_bgra, dst_format) != MappedRowMode::DirectCopy
+            }
+            Self::Rgba { .. } => dst_format != wl_shm::Format::Abgr8888,
+        }
+    }
+
+    fn row_slice<'b>(
+        &'b self,
+        y: usize,
+        row_bytes: usize,
+        dst_format: wl_shm::Format,
+        scratch: &'b mut [u8],
+    ) -> &'b [u8]
+    where
+        'a: 'b,
+    {
+        match *self {
+            Self::Mapped {
+                data,
+                padded_row,
+                src_is_bgra,
+            } => {
+                let src_row = &data[y * padded_row..y * padded_row + row_bytes];
+                convert_mapped_row(src_row, scratch, mapped_row_mode(src_is_bgra, dst_format))
+            }
+            Self::Rgba { data, row_bytes } => {
+                let src_row = &data[y * row_bytes..(y + 1) * row_bytes];
+                convert_row(src_row, scratch, dst_format)
+            }
+        }
+    }
+}
+
 #[expect(
     unsafe_code,
     reason = "Smithay's wl_shm::with_buffer_contents_mut provides a raw *mut u8 pointer into client shared memory; raw copy_nonoverlapping avoids UB from aliasing &mut slices"
 )]
+fn copy_rows_to_shm(
+    buffer: &WlBuffer,
+    dims: (i32, i32),
+    row_bytes: usize,
+    converter: ShmRowConverter<'_>,
+) -> Result<(), String> {
+    let mut row_scratch = Vec::new();
+    with_buffer_contents_mut(buffer, |ptr, pool_len, data| {
+        let (offset, stride) = validate_layout(data, pool_len, dims, row_bytes)?;
+        if converter.needs_scratch(data.format) {
+            row_scratch.resize(row_bytes, 0);
+        }
+        for y in 0..dims.1 as usize {
+            let row = converter.row_slice(y, row_bytes, data.format, &mut row_scratch);
+            let dst_ptr = ptr.wrapping_add(offset + y * stride);
+            // SAFETY: validate_layout establishes offset + y * stride + row_bytes <= pool_len.
+            // `row` references either the immutable source buffer or `row_scratch`, both
+            // disjoint from client-mapped shared memory.
+            unsafe {
+                std::ptr::copy_nonoverlapping(row.as_ptr(), dst_ptr, row_bytes);
+            }
+        }
+        Ok(())
+    })
+    .map_err(|err| format!("wl_shm access error: {err:?}"))?
+}
+
 pub(crate) fn write_mapped_capture_to_shm(
     buffer: &WlBuffer,
     src: &MappedCaptureFrame<'_>,
@@ -39,29 +115,16 @@ pub(crate) fn write_mapped_capture_to_shm(
         ));
     }
 
-    let mut row_scratch = Vec::new();
-    with_buffer_contents_mut(buffer, |ptr, pool_len, data| {
-        let (offset, stride) =
-            validate_layout(data, pool_len, (expected_w, expected_h), row_bytes)?;
-        let src_is_bgra = src.pixel_format == CapturePixelFormat::Bgra8ToRgba8Opaque;
-        let mode = mapped_row_mode(src_is_bgra, data.format);
-        if mode != MappedRowMode::DirectCopy {
-            row_scratch.resize(row_bytes, 0);
-        }
-        for y in 0..src.height as usize {
-            let src_start = y * padded_row;
-            let src_row = &src.data[src_start..src_start + row_bytes];
-            let dst_ptr = ptr.wrapping_add(offset + y * stride);
-            let row = convert_mapped_row(src_row, &mut row_scratch, mode);
-            // SAFETY: validate_layout establishes offset + y * stride + row_bytes <= pool_len.
-            // `row` references either `src.data` or `row_scratch`, both disjoint from client shm.
-            unsafe {
-                std::ptr::copy_nonoverlapping(row.as_ptr(), dst_ptr, row_bytes);
-            }
-        }
-        Ok(())
-    })
-    .map_err(|err| format!("wl_shm access error: {err:?}"))?
+    copy_rows_to_shm(
+        buffer,
+        (expected_w, expected_h),
+        row_bytes,
+        ShmRowConverter::Mapped {
+            data: src.data,
+            padded_row,
+            src_is_bgra: src.pixel_format == CapturePixelFormat::Bgra8ToRgba8Opaque,
+        },
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -119,13 +182,6 @@ fn convert_mapped_row<'a>(
     }
 }
 
-/// Copies top-down RGBA8 bytes into a client `wl_shm` buffer formatted as `wl_shm::Format::Argb8888`
-/// (little-endian `[B, G, R, A]`) without creating an aliased `&mut [u8]` slice into client-shared
-/// memory.
-#[expect(
-    unsafe_code,
-    reason = "Smithay's wl_shm::with_buffer_contents_mut provides a raw *mut u8 pointer into client shared memory; raw copy_nonoverlapping avoids UB from aliasing &mut slices"
-)]
 pub(crate) fn write_rgba_to_shm_argb8888(
     buffer: &WlBuffer,
     rgba: &[u8],
@@ -148,25 +204,15 @@ pub(crate) fn write_rgba_to_shm_argb8888(
         ));
     }
 
-    let mut row_scratch = vec![0_u8; row_bytes];
-    with_buffer_contents_mut(buffer, |ptr, pool_len, data| {
-        let (offset, stride) =
-            validate_layout(data, pool_len, (expected_w, expected_h), row_bytes)?;
-        for y in 0..height as usize {
-            let src_row = &rgba[y * row_bytes..(y + 1) * row_bytes];
-            let dst_offset = offset + y * stride;
-            let dst_ptr = ptr.wrapping_add(dst_offset);
-            let row = convert_row(src_row, &mut row_scratch, data.format);
-            // SAFETY: validate_layout establishes dst_offset + row_bytes <= pool_len.
-            // Both possible sources are disjoint Rust slices; the raw destination avoids
-            // creating an aliased &mut [u8] over client-mapped shared memory.
-            unsafe {
-                std::ptr::copy_nonoverlapping(row.as_ptr(), dst_ptr, row_bytes);
-            }
-        }
-        Ok(())
-    })
-    .map_err(|err| format!("wl_shm access error: {err:?}"))?
+    copy_rows_to_shm(
+        buffer,
+        (expected_w, expected_h),
+        row_bytes,
+        ShmRowConverter::Rgba {
+            data: rgba,
+            row_bytes,
+        },
+    )
 }
 
 fn validate_layout(
@@ -229,7 +275,7 @@ fn convert_row<'a>(
 mod tests {
     use super::write_mapped_capture_to_shm;
     use kylver_gpu::{CapturePixelFormat, MappedCaptureFrame};
-    use smithay::reexports::wayland_server::protocol::{wl_buffer::WlBuffer, wl_shm as srv_shm};
+    use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
     use std::os::fd::AsFd;
     use wayland_client::{
         Connection, Dispatch, Proxy, QueueHandle,
@@ -371,7 +417,6 @@ mod tests {
         ];
 
         for (idx, (src_fmt, dst_fmt, expect_r0, expect_r1)) in cases.into_iter().enumerate() {
-            let _ = srv_shm::Format::Argb8888;
             let mut file = tempfile::tempfile().expect("tmp");
             file.write_all(&[0_u8; 16]).expect("zero");
             let pool = shm.create_pool(file.as_fd(), 16, &qh, ());

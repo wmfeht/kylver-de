@@ -242,10 +242,42 @@ fn active_wait_timeout(summary: &OutputScheduleSummary, has_async_wait: bool) ->
 
 const ASYNC_CAPTURE_POLL_INTERVAL: Duration = Duration::from_millis(2);
 
-fn has_in_flight_async_captures(rt: &DrmRuntime) -> bool {
-    rt.scene.capture_readback.in_flight_count() > 0
-        || rt.scene.shm_capture_readback.in_flight_count() > 0
+fn has_in_flight_async_shm(rt: &DrmRuntime) -> bool {
+    rt.scene.shm_capture_readback.in_flight_count() > 0
         || rt.state.image_capture.has_async_shm_in_flight()
+}
+
+fn has_in_flight_async_captures(rt: &DrmRuntime) -> bool {
+    rt.scene.capture_readback.in_flight_count() > 0 || has_in_flight_async_shm(rt)
+}
+
+fn any_slot_available_for_frame(rt: &DrmRuntime) -> bool {
+    rt.outputs
+        .values()
+        .any(|slot| slot_available_for_frame(rt.vt_switch_hdr_recovery_deadline, slot))
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CaptureWaitFlags {
+    any_slot_available: bool,
+    in_flight_shm: bool,
+    in_flight_capture: bool,
+    post_render_due: bool,
+}
+
+fn apply_capture_wait_timeout(base_timeout: Duration, flags: CaptureWaitFlags) -> Duration {
+    let should_poll_async = if flags.any_slot_available {
+        flags.in_flight_capture || flags.in_flight_shm
+    } else {
+        flags.in_flight_shm
+    };
+    if should_poll_async {
+        base_timeout.min(ASYNC_CAPTURE_POLL_INTERVAL)
+    } else if flags.any_slot_available && flags.post_render_due {
+        Duration::ZERO
+    } else {
+        base_timeout
+    }
 }
 
 fn compute_base_wait_timeout(rt: &DrmRuntime, summary: &OutputScheduleSummary) -> Duration {
@@ -254,12 +286,15 @@ fn compute_base_wait_timeout(rt: &DrmRuntime, summary: &OutputScheduleSummary) -
     if !session_presenting {
         return inactive_wait_timeout(has_async_wait);
     }
-    let mut base_timeout = active_wait_timeout(summary, has_async_wait);
-    if has_in_flight_async_captures(rt) {
-        base_timeout = base_timeout.min(ASYNC_CAPTURE_POLL_INTERVAL);
-    } else if has_post_render_capture_work(rt) {
-        base_timeout = Duration::ZERO;
-    }
+    let base_timeout = apply_capture_wait_timeout(
+        active_wait_timeout(summary, has_async_wait),
+        CaptureWaitFlags {
+            any_slot_available: any_slot_available_for_frame(rt),
+            in_flight_shm: has_in_flight_async_shm(rt),
+            in_flight_capture: rt.scene.capture_readback.in_flight_count() > 0,
+            post_render_due: has_post_render_capture_work(rt),
+        },
+    );
     match rt.state.capture.next_recording_wait() {
         Some(rec_wait) => base_timeout.min(rec_wait),
         None => base_timeout,
@@ -729,11 +764,7 @@ fn pace_idle_client_frame_callbacks(rt: &mut DrmRuntime) {
 }
 
 fn drive_active_outputs_frame_pass(rt: &mut DrmRuntime, animating: &mut bool) {
-    if rt
-        .outputs
-        .values()
-        .any(|slot| slot_available_for_frame(rt.vt_switch_hdr_recovery_deadline, slot))
-    {
+    if any_slot_available_for_frame(rt) {
         let flags = prepare_scene_for_render(rt, animating);
         let sched = (Instant::now(), rt.effective_frame_scheduling_config());
         let ready_output_ids: Vec<OutputId> = rt
@@ -745,7 +776,7 @@ fn drive_active_outputs_frame_pass(rt: &mut DrmRuntime, animating: &mut bool) {
         let rendered_any_output = render_ready_outputs(rt, ready_output_ids);
         run_post_render_captures_and_sync(rt, rendered_any_output);
     } else {
-        if rt.state.image_capture.has_async_shm_in_flight() {
+        if has_in_flight_async_shm(rt) {
             rt.state
                 .poll_async_image_copy_captures(&mut rt.scene, &rt.panel_host);
         }
@@ -812,4 +843,79 @@ pub(super) fn run_drm_event_loop(bundle: &mut DrmSessionBundle) -> anyhow::Resul
     }
     bundle.rt.state.shutdown_hdr_state();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apply_capture_wait_timeout_avoids_busy_spin_when_all_outputs_await_vblank() {
+        let base = Duration::from_millis(32);
+
+        assert_eq!(
+            apply_capture_wait_timeout(
+                base,
+                CaptureWaitFlags {
+                    any_slot_available: false,
+                    in_flight_shm: false,
+                    in_flight_capture: false,
+                    post_render_due: true,
+                },
+            ),
+            base
+        );
+
+        assert_eq!(
+            apply_capture_wait_timeout(
+                base,
+                CaptureWaitFlags {
+                    any_slot_available: false,
+                    in_flight_shm: false,
+                    in_flight_capture: true,
+                    post_render_due: false,
+                },
+            ),
+            base
+        );
+
+        assert_eq!(
+            apply_capture_wait_timeout(
+                base,
+                CaptureWaitFlags {
+                    any_slot_available: false,
+                    in_flight_shm: true,
+                    in_flight_capture: false,
+                    post_render_due: true,
+                },
+            ),
+            ASYNC_CAPTURE_POLL_INTERVAL
+        );
+
+        assert_eq!(
+            apply_capture_wait_timeout(
+                base,
+                CaptureWaitFlags {
+                    any_slot_available: true,
+                    in_flight_shm: false,
+                    in_flight_capture: false,
+                    post_render_due: true,
+                },
+            ),
+            Duration::ZERO
+        );
+
+        assert_eq!(
+            apply_capture_wait_timeout(
+                base,
+                CaptureWaitFlags {
+                    any_slot_available: true,
+                    in_flight_shm: false,
+                    in_flight_capture: true,
+                    post_render_due: true,
+                },
+            ),
+            ASYNC_CAPTURE_POLL_INTERVAL
+        );
+    }
 }

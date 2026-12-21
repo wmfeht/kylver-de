@@ -406,7 +406,8 @@ impl KylverState {
             frame.pending_capture
                 && !frame.completed
                 && self.image_capture.sessions.get(&frame.session_id).is_some_and(|session| {
-                    matches!(&session.target, CaptureSourceTarget::Output(name) if name == output_name)
+                    !session.is_cursor()
+                        && matches!(&session.target, CaptureSourceTarget::Output(name) if name == output_name)
                 })
         })
     }
@@ -428,7 +429,7 @@ impl KylverState {
             let Some(session) = self.image_capture.sessions.get(&frame.session_id) else {
                 return false;
             };
-            if !session.dirty && session.has_delivered_frame {
+            if session.is_cursor() || (!session.dirty && session.has_delivered_frame) {
                 return false;
             }
             matches!(&session.target, CaptureSourceTarget::Output(name) if name == output_name)

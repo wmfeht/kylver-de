@@ -441,13 +441,18 @@ pub(super) fn can_reuse_rendered_output_with_cursor_overlay(query: &CaptureReuse
     if !query.options.include_cursor || query.rendered_has_cursor {
         return false;
     }
-    if fmt == wgpu::TextureFormat::Rgba16Float {
-        return tex
-            .usage()
-            .contains(wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC);
+    if !matches!(
+        fmt,
+        wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm
+    ) {
+        let format_ok = fmt == wgpu::TextureFormat::Rgba16Float
+            || CapturePixelFormat::from_wgpu_format(fmt).is_ok();
+        return format_ok
+            && tex
+                .usage()
+                .contains(wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC);
     }
     tex.usage().contains(wgpu::TextureUsages::COPY_SRC)
-        && CapturePixelFormat::from_wgpu_format(fmt).is_ok()
 }
 
 pub(super) fn can_reuse_rendered_output(query: &CaptureReuseQuery<'_>) -> bool {

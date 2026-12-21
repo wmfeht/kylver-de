@@ -1123,3 +1123,255 @@ fn async_shm_capture_reuses_rendered_output_with_cursor_overlay_and_skips_off_ou
     let off_output = poll_first_px(&mut scene_host, &panel_host, (30, 30));
     assert_eq!(off_output, [200, 40, 20]);
 }
+
+fn poll_shm_capture_pixel(
+    host: &mut StageBSceneHost,
+    panels: &MemfdPanelHost,
+    (px, py): (u32, u32),
+) -> [u8; 3] {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(rgb) = host
+            .poll_shm_capture_ready(panels, |frame| {
+                let row = frame.padded_bytes_per_row as usize;
+                let off = (py as usize) * row + (px as usize) * 4;
+                [frame.data[off], frame.data[off + 1], frame.data[off + 2]]
+            })
+            .expect("poll_shm_capture_ready")
+        {
+            return rgb;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out polling async shm capture"
+        );
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn create_solid_texture(
+    ctx: &VulkanHostContext,
+    dims: (u32, u32),
+    format: wgpu::TextureFormat,
+    usage: wgpu::TextureUsages,
+    bytes: &[u8],
+    bytes_per_row: u32,
+) -> wgpu::Texture {
+    let tex = ctx.device().create_texture(&wgpu::TextureDescriptor {
+        label: Some("test-cursor-overlay-src"),
+        size: wgpu::Extent3d {
+            width: dims.0,
+            height: dims.1,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage,
+        view_formats: &[],
+    });
+    ctx.queue().write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        bytes,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(bytes_per_row),
+            rows_per_image: Some(dims.1),
+        },
+        wgpu::Extent3d {
+            width: dims.0,
+            height: dims.1,
+            depth_or_array_layers: 1,
+        },
+    );
+    tex
+}
+
+#[test]
+fn cursor_overlay_reuse_checks_texture_binding_for_srgb_and_handles_cropped_hidpi_and_hdr() {
+    use super::super::targets::{CaptureReuseQuery, can_reuse_rendered_output_with_cursor_overlay};
+
+    let _gpu = scene_gpu_guard();
+    let (out_w, out_h) = (200_u32, 160_u32);
+    let display: Display<KylverState> = Display::new().expect("display");
+    let mut state = KylverState::new(
+        display.handle(),
+        "kylver-cursor-overlay-ext-test".to_owned(),
+        Size::new(out_w as i32, out_h as i32),
+        false,
+        None,
+        None,
+        None,
+    )
+    .expect("state");
+    let out_id = state.core.focused_output();
+    let ctx = VulkanHostContext::new().expect("VulkanHostContext");
+    let mut panel_host = MemfdPanelHost::new_internal_texture(ctx);
+    let mut scene_host = StageBSceneHost::new(panel_host.context()).expect("StageBSceneHost");
+
+    let opts = StageBRenderOptions {
+        include_cursor: true,
+        exclude_capture_ui: true,
+        only_window: None,
+        target_source_key: None,
+    };
+
+    let rgba8_bg: Vec<u8> = [20_u8, 40, 200, 255].repeat((out_w * out_h) as usize);
+    let srgb_no_bind = create_solid_texture(
+        panel_host.context(),
+        (out_w, out_h),
+        wgpu::TextureFormat::Bgra8UnormSrgb,
+        wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+        &rgba8_bg,
+        out_w * 4,
+    );
+    assert!(!can_reuse_rendered_output_with_cursor_overlay(
+        &CaptureReuseQuery {
+            state: &state,
+            rendered_output: Some((
+                &srgb_no_bind,
+                wgpu::TextureFormat::Bgra8UnormSrgb,
+                (out_w, out_h),
+            )),
+            output_size: (out_w, out_h),
+            options: opts,
+            rendered_has_cursor: false,
+        }
+    ));
+
+    let srgb_with_bind = create_solid_texture(
+        panel_host.context(),
+        (out_w, out_h),
+        wgpu::TextureFormat::Bgra8UnormSrgb,
+        wgpu::TextureUsages::COPY_SRC
+            | wgpu::TextureUsages::COPY_DST
+            | wgpu::TextureUsages::TEXTURE_BINDING,
+        &rgba8_bg,
+        out_w * 4,
+    );
+    assert!(can_reuse_rendered_output_with_cursor_overlay(
+        &CaptureReuseQuery {
+            state: &state,
+            rendered_output: Some((
+                &srgb_with_bind,
+                wgpu::TextureFormat::Bgra8UnormSrgb,
+                (out_w, out_h),
+            )),
+            output_size: (out_w, out_h),
+            options: opts,
+            rendered_has_cursor: false,
+        }
+    ));
+
+    let hidpi_bg: Vec<u8> = [200_u8, 40, 20, 255].repeat((out_w * out_h) as usize);
+    let bgra_tex = create_solid_texture(
+        panel_host.context(),
+        (out_w, out_h),
+        wgpu::TextureFormat::Bgra8Unorm,
+        wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+        &hidpi_bg,
+        out_w * 4,
+    );
+    state.pointer_location = (30.0, 30.0).into();
+    let hidpi_spec = OutputRenderTargetSpec {
+        output_id: out_id,
+        logical_rect: Rect::new(0.0, 0.0, (out_w / 2) as f32, (out_h / 2) as f32),
+        physical_size: (out_w, out_h),
+        scale: 2.0,
+        transform: OutputTransform::Normal,
+        mirror_source: None,
+        color_matrix: None,
+        target_encoding: kylver_gpu::OutputTargetEncoding::SdrSrgb,
+        hdr_swap_rb: false,
+    };
+    let req_crop = CaptureRequest {
+        state: &mut state,
+        panel_host: &mut panel_host,
+        rendered_output: Some((&bgra_tex, wgpu::TextureFormat::Bgra8Unorm, (out_w, out_h))),
+        rendered_output_id: Some(out_id),
+        rendered_has_cursor: false,
+        target: SceneCaptureTarget {
+            spec: hidpi_spec,
+            crop: kylver_gpu::CaptureCropRect {
+                x: 40,
+                y: 40,
+                width: 80,
+                height: 60,
+            },
+            options: opts,
+        },
+    };
+    assert!(
+        scene_host
+            .start_shm_capture_async(req_crop)
+            .expect("enqueue cropped hidpi")
+            .is_some()
+    );
+    let cropped_px = poll_shm_capture_pixel(&mut scene_host, &panel_host, (20, 20));
+    assert_ne!(
+        cropped_px,
+        [200, 40, 20],
+        "cropped HiDPI cursor overlay must draw cursor at physical (60,60) -> crop (20,20)"
+    );
+
+    let f16_px: [u8; 8] = [0x00, 0x20, 0x00, 0x30, 0x00, 0x38, 0x00, 0x3C];
+    let hdr_bg: Vec<u8> = f16_px.repeat((out_w * out_h) as usize);
+    let hdr_tex = create_solid_texture(
+        panel_host.context(),
+        (out_w, out_h),
+        wgpu::TextureFormat::Rgba16Float,
+        wgpu::TextureUsages::COPY_SRC
+            | wgpu::TextureUsages::COPY_DST
+            | wgpu::TextureUsages::TEXTURE_BINDING,
+        &hdr_bg,
+        out_w * 8,
+    );
+    let req_hdr = CaptureRequest {
+        state: &mut state,
+        panel_host: &mut panel_host,
+        rendered_output: Some((&hdr_tex, wgpu::TextureFormat::Rgba16Float, (out_w, out_h))),
+        rendered_output_id: Some(out_id),
+        rendered_has_cursor: false,
+        target: SceneCaptureTarget {
+            spec: OutputRenderTargetSpec::unscaled(out_id, (out_w, out_h)),
+            crop: kylver_gpu::CaptureCropRect::full(out_w, out_h),
+            options: opts,
+        },
+    };
+    assert!(
+        scene_host
+            .start_shm_capture_async(req_hdr)
+            .expect("enqueue hdr")
+            .is_some()
+    );
+    let hdr_bg_px = poll_shm_capture_pixel(&mut scene_host, &panel_host, (5, 5));
+    let req_hdr_2 = CaptureRequest {
+        state: &mut state,
+        panel_host: &mut panel_host,
+        rendered_output: Some((&hdr_tex, wgpu::TextureFormat::Rgba16Float, (out_w, out_h))),
+        rendered_output_id: Some(out_id),
+        rendered_has_cursor: false,
+        target: SceneCaptureTarget {
+            spec: OutputRenderTargetSpec::unscaled(out_id, (out_w, out_h)),
+            crop: kylver_gpu::CaptureCropRect::full(out_w, out_h),
+            options: opts,
+        },
+    };
+    assert!(
+        scene_host
+            .start_shm_capture_async(req_hdr_2)
+            .expect("enqueue hdr 2")
+            .is_some()
+    );
+    let hdr_cursor_px = poll_shm_capture_pixel(&mut scene_host, &panel_host, (30, 30));
+    assert_ne!(
+        hdr_cursor_px, hdr_bg_px,
+        "HDR Rgba16Float cursor overlay must draw cursor onto tone-mapped SDR readback"
+    );
+}

@@ -1368,8 +1368,20 @@ fn nonblocking_image_copy_delivers_async_shm_and_aborts_on_lock() {
     );
     assert!(state.image_capture.has_async_shm_in_flight());
     state.dispatch(kylver_core::Action::LockSession);
-    state.poll_async_image_copy_captures(&mut scene_host, &panel_host);
+    let lock_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        state.poll_async_image_copy_captures(&mut scene_host, &panel_host);
+        if scene_host.shm_capture_readback.in_flight_count() == 0 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < lock_deadline,
+            "timed out discarding orphaned async SHM slot while locked"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
     assert!(!state.image_capture.has_async_shm_in_flight());
+    assert_eq!(scene_host.shm_capture_readback.in_flight_count(), 0);
     cap.pump(&mut display, &mut state);
     assert_eq!(
         cap.state.frames[f2_slot].failed,
@@ -1378,4 +1390,162 @@ fn nonblocking_image_copy_delivers_async_shm_and_aborts_on_lock() {
     assert!(!cap.state.frames[f2_slot].ready);
     assert_eq!(read_shm_pixel(&mut file2, 128, 16, 16), [0, 0, 0, 0]);
     f2.destroy();
+
+    state.dispatch(kylver_core::Action::SessionUnlocked);
+    state.image_capture.mark_output_dirty("kylver-0");
+    let (mut file3, _pool3, buf3) =
+        create_shm_buffer(&shm, &qh, (128, 96), (wl_shm::Format::Xrgb8888, [0; 4]));
+    let f3_slot = cap.state.alloc_frame_slot();
+    let f3 = sess.create_frame(&qh, f3_slot);
+    f3.attach_buffer(&buf3);
+    f3.capture();
+    cap.pump(&mut display, &mut state);
+
+    state.process_image_copy_captures_nonblocking_for_output(
+        &mut scene_host,
+        &mut panel_host,
+        Some(out_id),
+        None,
+        false,
+        true,
+    );
+    assert!(state.image_capture.has_async_shm_in_flight());
+    let recover_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while state.image_capture.has_async_shm_in_flight()
+        || scene_host.shm_capture_readback.in_flight_count() > 0
+    {
+        assert!(
+            std::time::Instant::now() < recover_deadline,
+            "timed out draining recovered async SHM frame after unlock"
+        );
+        state.poll_async_image_copy_captures(&mut scene_host, &panel_host);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    cap.pump(&mut display, &mut state);
+    assert!(cap.state.frames[f3_slot].ready);
+    assert!(cap.state.frames[f3_slot].failed.is_none());
+    assert_ne!(read_shm_pixel(&mut file3, 128, 16, 16), [0, 0, 0, 0]);
+    f3.destroy();
+}
+
+#[test]
+fn nonblocking_image_copy_discards_stale_generation_after_immediate_unlock() {
+    let _gpu = crate::backend::scene::scene_gpu_guard();
+    let (mut display, mut state) = init_test_compositor(128, 96);
+    let ctx = VulkanHostContext::new().expect("VulkanHostContext");
+    let mut panel_host = MemfdPanelHost::new_internal_texture(ctx);
+    let mut scene_host = StageBSceneHost::new(panel_host.context()).expect("StageBSceneHost");
+
+    let mut cap = connect(&mut display, &mut state);
+    let qh = cap.queue.handle();
+    let out_mgr = cap.state.output_source_mgr.clone().expect("output mgr");
+    let copy_mgr = cap.state.copy_mgr.clone().expect("copy mgr");
+    let shm = cap.state.shm.clone().expect("shm");
+    let wl_out = cap.state.outputs[0].clone();
+    let src = out_mgr.create_source(&wl_out, &qh, ());
+    let slot = cap.state.alloc_session_slot();
+    let sess = copy_mgr.create_session(
+        &src,
+        ext_image_copy_capture_manager_v1::Options::empty(),
+        &qh,
+        slot,
+    );
+    cap.pump(&mut display, &mut state);
+
+    let (mut file1, _pool1, buf1) =
+        create_shm_buffer(&shm, &qh, (128, 96), (wl_shm::Format::Xrgb8888, [0; 4]));
+    let f1_slot = cap.state.alloc_frame_slot();
+    let f1 = sess.create_frame(&qh, f1_slot);
+    f1.attach_buffer(&buf1);
+    f1.capture();
+    cap.pump(&mut display, &mut state);
+
+    let out_id = state.core.focused_output();
+    state.process_image_copy_captures_nonblocking_for_output(
+        &mut scene_host,
+        &mut panel_host,
+        Some(out_id),
+        None,
+        false,
+        true,
+    );
+    assert!(state.image_capture.has_async_shm_in_flight());
+    state.dispatch(kylver_core::Action::LockSession);
+    state.image_capture.abort_all_for_session_lock();
+    state.dispatch(kylver_core::Action::SessionUnlocked);
+    cap.pump(&mut display, &mut state);
+    assert_eq!(
+        cap.state.frames[f1_slot].failed,
+        Some(ext_image_copy_capture_frame_v1::FailureReason::Unknown)
+    );
+    f1.destroy();
+    cap.pump(&mut display, &mut state);
+    assert!(scene_host.shm_capture_readback.in_flight_count() > 0);
+
+    state.image_capture.mark_output_dirty("kylver-0");
+    let (mut file2, _pool2, buf2) =
+        create_shm_buffer(&shm, &qh, (128, 96), (wl_shm::Format::Xrgb8888, [0; 4]));
+    let f2_slot = cap.state.alloc_frame_slot();
+    let f2 = sess.create_frame(&qh, f2_slot);
+    f2.attach_buffer(&buf2);
+    f2.capture();
+    cap.pump(&mut display, &mut state);
+
+    state.process_image_copy_captures_nonblocking_for_output(
+        &mut scene_host,
+        &mut panel_host,
+        Some(out_id),
+        None,
+        false,
+        true,
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while state.image_capture.has_async_shm_in_flight()
+        || scene_host.shm_capture_readback.in_flight_count() > 0
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out draining stale + recovered async SHM slots"
+        );
+        state.poll_async_image_copy_captures(&mut scene_host, &panel_host);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    cap.pump(&mut display, &mut state);
+    assert_eq!(read_shm_pixel(&mut file1, 128, 16, 16), [0, 0, 0, 0]);
+    assert!(cap.state.frames[f2_slot].ready);
+    assert!(cap.state.frames[f2_slot].failed.is_none());
+    assert_ne!(read_shm_pixel(&mut file2, 128, 16, 16), [0, 0, 0, 0]);
+    f2.destroy();
+}
+
+#[test]
+fn output_capture_helpers_ignore_cursor_only_sessions() {
+    let (mut display, mut state) = init_test_compositor(128, 96);
+    let mut cap = connect(&mut display, &mut state);
+    let qh = cap.queue.handle();
+    let out_mgr = cap.state.output_source_mgr.clone().expect("output mgr");
+    let copy_mgr = cap.state.copy_mgr.clone().expect("copy mgr");
+    let ptr = cap.state.pointer.clone().expect("wl_pointer");
+    let shm = cap.state.shm.clone().expect("wl_shm");
+    let wl_out = cap.state.outputs[0].clone();
+    let src = out_mgr.create_source(&wl_out, &qh, ());
+    let cur_slot = cap.state.alloc_cursor_slot();
+    let cur_sess = copy_mgr.create_pointer_cursor_session(&src, &ptr, &qh, cur_slot);
+    let inner_slot = cap.state.alloc_session_slot();
+    let inner_sess = cur_sess.get_capture_session(&qh, inner_slot);
+    cap.pump(&mut display, &mut state);
+
+    let (w, h) = cap.state.sessions[inner_slot].sizes[0];
+    let (_file, _pool, buf) =
+        create_shm_buffer(&shm, &qh, (w, h), (wl_shm::Format::Argb8888, [0; 4]));
+    let f_slot = cap.state.alloc_frame_slot();
+    let frame = inner_sess.create_frame(&qh, f_slot);
+    frame.attach_buffer(&buf);
+    frame.capture();
+    cap.pump(&mut display, &mut state);
+
+    let out_id = state.core.focused_output();
+    assert!(!state.has_active_output_image_copy_captures_for_output(out_id));
+    assert!(!state.has_due_output_image_copy_captures_for_output(out_id));
+    frame.destroy();
 }

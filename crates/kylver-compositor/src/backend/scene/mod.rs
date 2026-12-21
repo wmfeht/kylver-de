@@ -118,8 +118,6 @@ pub struct StageBSceneHost {
     pub single_pixel_cache: SinglePixelTextureCache,
     /// Pooled double-buffered async/sync offscreen capture readback ring.
     pub capture_readback: AsyncCaptureReadback,
-    /// Dedicated non-blocking triple-buffered async readback ring for live SHM screen captures
-    /// (`ext-image-copy-capture-v1` and `zwlr_screencopy_v1`).
     pub shm_capture_readback: AsyncCaptureReadback,
     /// Zero-copy GPU-to-DMA-BUF capture blitter (direct copy + WGSL crop/swizzle/opaque shader).
     pub dmabuf_capture_blitter: DmabufCaptureBlitter,

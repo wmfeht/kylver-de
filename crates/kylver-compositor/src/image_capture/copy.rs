@@ -10,6 +10,12 @@ pub(super) struct RenderPass<'a> {
     pub(super) include_software_cursor: bool,
 }
 
+enum AsyncShmPollOutcome {
+    StaleSlot,
+    GenerationAhead { mapped_gen: u64 },
+    Finished(Result<(), FailureReason>),
+}
+
 struct PendingCopy {
     resource: ExtImageCopyCaptureFrameV1,
     session_id: ImageCopySessionId,
@@ -243,6 +249,93 @@ impl KylverState {
         }
     }
 
+    fn discard_in_flight_shm_slots(scene: &mut StageBSceneHost, panel_host: &MemfdPanelHost) {
+        while scene.shm_capture_readback.in_flight_count() > 0 {
+            match scene.poll_shm_capture_ready(panel_host, |_| ()) {
+                Ok(Some(())) => {}
+                Ok(None) => break,
+                Err(err) => {
+                    warn!(error = %err, "failed to discard orphaned async SHM capture slot");
+                    break;
+                }
+            }
+        }
+    }
+
+    fn poll_front_async_shm_frame(
+        &mut self,
+        scene: &mut StageBSceneHost,
+        panel_host: &MemfdPanelHost,
+    ) -> bool {
+        let Some(front) = self.image_capture.pending_async_shm.front() else {
+            return false;
+        };
+        let buffer = front.buffer.clone();
+        let expected_gen = front.generation;
+        let frame_alive = front.resource.is_alive();
+        let session_live = self
+            .image_capture
+            .sessions
+            .get(&front.session_id)
+            .is_some_and(|s| !s.stopped);
+        let still_valid = frame_alive
+            && session_live
+            && validate_frame_buffer(self, &buffer, front.size, true, front.is_hdr).is_ok();
+        let poll_res = scene.poll_shm_capture_ready(panel_host, |mapped| {
+            if mapped.generation < expected_gen {
+                return AsyncShmPollOutcome::StaleSlot;
+            }
+            if mapped.generation > expected_gen {
+                return AsyncShmPollOutcome::GenerationAhead {
+                    mapped_gen: mapped.generation,
+                };
+            }
+            if !still_valid {
+                return AsyncShmPollOutcome::Finished(Err(FailureReason::BufferConstraints));
+            }
+            let write_res =
+                crate::capture::write_mapped_capture_to_shm(&buffer, &mapped).map_err(|err| {
+                    warn!(error = %err, "failed to write async ext-image-copy-capture wl_shm buffer");
+                    FailureReason::BufferConstraints
+                });
+            AsyncShmPollOutcome::Finished(write_res)
+        });
+        match poll_res {
+            Ok(Some(AsyncShmPollOutcome::StaleSlot)) => true,
+            Ok(Some(AsyncShmPollOutcome::GenerationAhead { mapped_gen })) => {
+                while self
+                    .image_capture
+                    .pending_async_shm
+                    .front()
+                    .is_some_and(|p| p.generation <= mapped_gen)
+                {
+                    if let Some(pending) = self.image_capture.pending_async_shm.pop_front()
+                        && pending.resource.is_alive()
+                    {
+                        pending.resource.failed(FailureReason::BufferConstraints);
+                    }
+                }
+                true
+            }
+            Ok(Some(AsyncShmPollOutcome::Finished(write_res))) => {
+                if let Some(pending) = self.image_capture.pending_async_shm.pop_front() {
+                    self.finish_async_shm_frame(pending, write_res);
+                }
+                true
+            }
+            Ok(None) => false,
+            Err(err) => {
+                warn!(error = %err, "non-blocking ext-image-copy-capture poll failed");
+                if let Some(pending) = self.image_capture.pending_async_shm.pop_front()
+                    && pending.resource.is_alive()
+                {
+                    pending.resource.failed(FailureReason::Unknown);
+                }
+                false
+            }
+        }
+    }
+
     pub(super) fn drain_async_shm_frames(
         &mut self,
         scene: &mut StageBSceneHost,
@@ -250,49 +343,18 @@ impl KylverState {
     ) {
         if self.core.is_locked() {
             self.image_capture.abort_all_for_session_lock();
+            Self::discard_in_flight_shm_slots(scene, panel_host);
             return;
         }
-        while !self.image_capture.pending_async_shm.is_empty() {
-            let Some(front) = self.image_capture.pending_async_shm.front() else {
+        while !self.image_capture.pending_async_shm.is_empty()
+            || scene.shm_capture_readback.in_flight_count() > 0
+        {
+            if self.image_capture.pending_async_shm.is_empty() {
+                Self::discard_in_flight_shm_slots(scene, panel_host);
                 break;
-            };
-            let buffer = front.buffer.clone();
-            let expected_gen = front.generation;
-            let frame_alive = front.resource.is_alive();
-            let session_live = self
-                .image_capture
-                .sessions
-                .get(&front.session_id)
-                .is_some_and(|s| !s.stopped);
-            let still_valid = frame_alive
-                && session_live
-                && validate_frame_buffer(self, &buffer, front.size, true, front.is_hdr).is_ok();
-            let poll_res = scene.poll_shm_capture_ready(panel_host, |mapped| {
-                if !still_valid || mapped.generation != expected_gen {
-                    return Err(FailureReason::BufferConstraints);
-                }
-                crate::capture::write_mapped_capture_to_shm(&buffer, &mapped).map_err(|err| {
-                    warn!(error = %err, "failed to write async ext-image-copy-capture wl_shm buffer");
-                    FailureReason::BufferConstraints
-                })
-            });
-            match poll_res {
-                Ok(Some(write_res)) => {
-                    let Some(pending) = self.image_capture.pending_async_shm.pop_front() else {
-                        break;
-                    };
-                    self.finish_async_shm_frame(pending, write_res);
-                }
-                Ok(None) => break,
-                Err(err) => {
-                    warn!(error = %err, "non-blocking ext-image-copy-capture poll failed");
-                    if let Some(pending) = self.image_capture.pending_async_shm.pop_front()
-                        && pending.resource.is_alive()
-                    {
-                        pending.resource.failed(FailureReason::Unknown);
-                    }
-                    break;
-                }
+            }
+            if !self.poll_front_async_shm_frame(scene, panel_host) {
+                break;
             }
         }
     }

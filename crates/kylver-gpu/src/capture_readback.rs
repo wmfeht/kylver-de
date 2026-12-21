@@ -192,7 +192,6 @@ pub struct CaptureReadbackF16Result {
     pub rgba_f16: Vec<u16>,
 }
 
-/// Borrowed view over a completed, mapped async capture staging buffer.
 #[derive(Debug, Clone, Copy)]
 pub struct MappedCaptureFrame<'a> {
     pub generation: u64,

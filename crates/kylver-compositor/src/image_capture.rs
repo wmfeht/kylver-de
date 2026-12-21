@@ -326,7 +326,6 @@ struct ImageCopyCursorSession {
     stopped: bool,
 }
 
-/// Pending non-blocking GPU-to-SHM `ext-image-copy-capture-v1` frame awaiting async staging map.
 struct PendingAsyncShmFrame {
     generation: u64,
     resource: ExtImageCopyCaptureFrameV1,
@@ -394,7 +393,7 @@ impl KylverState {
         process_primary_work: bool,
     ) {
         if self.core.is_locked() {
-            self.image_capture.abort_all_for_session_lock();
+            self.drain_async_shm_frames(scene, panel_host);
             return;
         }
         if process_primary_work {
@@ -436,7 +435,7 @@ impl KylverState {
         process_primary_work: bool,
     ) {
         if self.core.is_locked() {
-            self.image_capture.abort_all_for_session_lock();
+            self.drain_async_shm_frames(scene, panel_host);
             return;
         }
         if process_primary_work {

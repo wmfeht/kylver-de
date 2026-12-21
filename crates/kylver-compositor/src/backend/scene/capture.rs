@@ -10,29 +10,56 @@ use kylver_gpu::{
     ScanoutDmabufDesc, SceneFrame, SceneLoadOp, SceneResources, fourcc_to_client_format,
     is_hdr_capture_dmabuf_fourcc,
 };
-use smithay::input::pointer::CursorImageStatus;
+use smithay::{
+    input::pointer::{CursorImageStatus, CursorImageSurfaceData},
+    reexports::wayland_server::protocol::wl_surface::WlSurface,
+    utils::{IsAlive, Logical, Point},
+    wayland::compositor::with_states,
+};
 
 use crate::state::KylverState;
 
 use super::{
     FrameRenderTarget, OutputRenderTargetSpec, StageBRenderOptions, StageBSceneHost,
     cursor::{push_software_cursor_item, scale_to_scale_120},
-    hdr_resolve::{compute_output_capture_tonemap_params, output_id_is_hdr, window_is_native_hdr},
+    hdr_resolve::{
+        OutputHdrFrameState, compute_output_capture_tonemap_params, output_id_is_hdr,
+        window_is_native_hdr,
+    },
     output_viewport::OutputSceneViewport,
+    quads::push_surface_tree_items_with_hdr,
     render_frame_prep::resolve_frame_software_cursor_icon,
     targets::{
         CaptureReuseQuery, can_reuse_rendered_output, can_reuse_rendered_output_for_dmabuf,
         can_reuse_rendered_output_with_cursor_overlay,
     },
-    types::StageBSubmitHooks,
+    types::{StageBSubmitHooks, SyncedSurfaceBuffers},
 };
 
 type CaptureTexture<'a> = (&'a wgpu::Texture, wgpu::TextureFormat, (u32, u32));
+
+#[derive(Clone, Copy)]
+struct ShmAsyncCaptureRequest {
+    crop: CaptureCropRect,
+    tonemap: Option<HdrCaptureTonemapParams>,
+    spec: OutputRenderTargetSpec,
+}
+
+enum CursorOverlaySpec<'a> {
+    Software {
+        metrics: (u32, u32, i32, i32),
+    },
+    Surface {
+        surface: &'a WlSurface,
+        synced: &'a SyncedSurfaceBuffers,
+    },
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CursorReuseAction {
     DirectReuse,
     OverlaySoftwareCursor,
+    OverlaySurfaceCursor,
     FallbackOffscreen,
 }
 
@@ -64,7 +91,7 @@ fn classify_cursor_reuse_action(
         && ssd_hover_cursor == crate::ssd_input::SsdCursorIcon::Default
         && matches!(state.cursor_status, CursorImageStatus::Surface(_));
     if uses_custom_surface_cursor {
-        return CursorReuseAction::FallbackOffscreen;
+        return CursorReuseAction::OverlaySurfaceCursor;
     }
     CursorReuseAction::OverlaySoftwareCursor
 }
@@ -127,7 +154,11 @@ impl CaptureRequest<'_> {
         let is_full_frame = self.target.crop.x == 0
             && self.target.crop.y == 0
             && (self.target.crop.width, self.target.crop.height) == self.target.spec.physical_size;
-        if action == CursorReuseAction::OverlaySoftwareCursor
+        let needs_overlay = matches!(
+            action,
+            CursorReuseAction::OverlaySoftwareCursor | CursorReuseAction::OverlaySurfaceCursor
+        );
+        if needs_overlay
             && !is_full_frame
             && self.target.spec.transform != kylver_gpu::OutputTransform::Normal
         {
@@ -612,22 +643,25 @@ impl StageBSceneHost {
                 .map(Some);
         }
         if !request.should_bypass_sdr_window()
-            && let Some((src, action)) = request.cursor_overlay_source(self.ssd_hover.cursor_icon())
+            && let Some(action) = request
+                .cursor_overlay_source(self.ssd_hover.cursor_icon())
+                .map(|(_, action)| action)
+            && let Some(src) = request.rendered_output
         {
-            let draw_cursor = action == CursorReuseAction::OverlaySoftwareCursor;
-            if draw_cursor {
-                return self
-                    .encode_shm_async_with_cursor_overlay(
-                        request.state,
-                        request.panel_host,
-                        src,
-                        (crop, tonemap, spec),
-                    )
-                    .map(Some);
+            let shm_req = ShmAsyncCaptureRequest {
+                crop,
+                tonemap,
+                spec,
+            };
+            if let Some(ticket) = self.try_encode_shm_async_cursor_reuse(
+                request.state,
+                request.panel_host,
+                src,
+                shm_req,
+                action,
+            )? {
+                return Ok(Some(ticket));
             }
-            return self
-                .encode_shm_async_from_source(request.panel_host, src, (crop, tonemap))
-                .map(Some);
         }
         let encoding = if request.should_bypass_sdr_window() {
             OutputTargetEncoding::SdrDirectBypass
@@ -714,156 +748,283 @@ impl StageBSceneHost {
         Ok(ticket)
     }
 
-    fn encode_shm_async_with_cursor_overlay(
+    fn encode_software_cursor_overlay(
         &mut self,
         state: &KylverState,
         panel_host: &MemfdPanelHost,
         src: CaptureTexture<'_>,
-        args: (
-            CaptureCropRect,
-            Option<HdrCaptureTonemapParams>,
-            OutputRenderTargetSpec,
-        ),
+        req: ShmAsyncCaptureRequest,
     ) -> Result<CaptureSlotTicket, GpuError> {
-        let (crop, tonemap, spec) = args;
         let ctx = panel_host.context();
-        let (dst_format, direct_copy) = match src.1 {
-            wgpu::TextureFormat::Bgra8Unorm => (wgpu::TextureFormat::Bgra8Unorm, true),
-            wgpu::TextureFormat::Rgba8Unorm => (wgpu::TextureFormat::Rgba8Unorm, true),
-            _ => (wgpu::TextureFormat::Rgba8Unorm, false),
-        };
-        let dst_target = self.take_or_create_capture_target_for_format(
-            ctx,
-            crop.width,
-            crop.height,
-            dst_format,
-        )?;
         let max_dim = ctx.device().limits().max_texture_dimension_2d;
-        let vp = OutputSceneViewport::resolve(state, spec, max_dim);
+        let vp = OutputSceneViewport::resolve(state, req.spec, max_dim);
         let icon = resolve_frame_software_cursor_icon(state, self.ssd_hover.cursor_icon());
-        let cursor_res = self.ensure_software_cursor_uploaded(
+        let metrics = self.ensure_software_cursor_uploaded(
             ctx,
             state,
             (icon, scale_to_scale_120(vp.scene_scale)),
-        );
-        let (cw, ch, hx, hy) = match cursor_res {
-            Ok(m) => m,
-            Err(err) => {
-                self.return_capture_target(dst_target);
-                return Err(err);
-            }
-        };
+        )?;
+        self.encode_shm_async_with_cursor_overlay(
+            state,
+            panel_host,
+            src,
+            req,
+            CursorOverlaySpec::Software { metrics },
+        )
+    }
 
-        let mut encoder = ctx
-            .device()
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("kylver-shm-capture-cursor-overlay"),
-            });
-        let full_crop = CaptureCropRect::full(crop.width, crop.height);
-        let copy_res = if direct_copy {
+    fn try_encode_shm_async_cursor_reuse(
+        &mut self,
+        state: &mut KylverState,
+        panel_host: &MemfdPanelHost,
+        src: CaptureTexture<'_>,
+        req: ShmAsyncCaptureRequest,
+        action: CursorReuseAction,
+    ) -> Result<Option<CaptureSlotTicket>, GpuError> {
+        match action {
+            CursorReuseAction::DirectReuse => self
+                .encode_shm_async_from_source(panel_host, src, (req.crop, req.tonemap))
+                .map(Some),
+            CursorReuseAction::OverlaySoftwareCursor => self
+                .encode_software_cursor_overlay(state, panel_host, src, req)
+                .map(Some),
+            CursorReuseAction::OverlaySurfaceCursor => {
+                let cursor_surface = match &state.cursor_status {
+                    CursorImageStatus::Surface(surface) if surface.alive() => surface.clone(),
+                    _ => return Ok(None),
+                };
+                let synced = self.sync_surface_roots(
+                    panel_host.context(),
+                    state,
+                    std::iter::once(&cursor_surface),
+                );
+                if !synced.active_dmabuf_ids.is_empty() {
+                    return Ok(None);
+                }
+                if synced.surfaces.is_empty() {
+                    return self
+                        .encode_software_cursor_overlay(state, panel_host, src, req)
+                        .map(Some);
+                }
+                self.encode_shm_async_with_cursor_overlay(
+                    state,
+                    panel_host,
+                    src,
+                    req,
+                    CursorOverlaySpec::Surface {
+                        surface: &cursor_surface,
+                        synced: &synced,
+                    },
+                )
+                .map(Some)
+            }
+            CursorReuseAction::FallbackOffscreen => Ok(None),
+        }
+    }
+
+    fn copy_or_blit_capture_source(
+        &mut self,
+        ctx: &kylver_gpu::VulkanHostContext,
+        encoder: &mut wgpu::CommandEncoder,
+        src: CaptureTexture<'_>,
+        dst_texture: &wgpu::Texture,
+        req: ShmAsyncCaptureRequest,
+    ) -> Result<(), GpuError> {
+        let direct_copy = matches!(
+            src.1,
+            wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm
+        );
+        if direct_copy {
             encoder.copy_texture_to_texture(
                 wgpu::TexelCopyTextureInfo {
                     texture: src.0,
                     mip_level: 0,
                     origin: wgpu::Origin3d {
-                        x: crop.x,
-                        y: crop.y,
+                        x: req.crop.x,
+                        y: req.crop.y,
                         z: 0,
                     },
                     aspect: wgpu::TextureAspect::All,
                 },
                 wgpu::TexelCopyTextureInfo {
-                    texture: &dst_target.texture,
+                    texture: dst_texture,
                     mip_level: 0,
                     origin: wgpu::Origin3d::ZERO,
                     aspect: wgpu::TextureAspect::All,
                 },
                 wgpu::Extent3d {
-                    width: crop.width,
-                    height: crop.height,
+                    width: req.crop.width,
+                    height: req.crop.height,
                     depth_or_array_layers: 1,
                 },
             );
-            Ok(())
-        } else {
-            let dst_info = fourcc_to_client_format(DRM_FORMAT_ABGR8888).ok_or_else(|| {
-                GpuError::DmabufImport("AB24 missing from format table".to_owned())
-            })?;
-            self.dmabuf_capture_blitter
-                .encode_blit_to_texture(
+            return Ok(());
+        }
+        let dst_info = fourcc_to_client_format(DRM_FORMAT_ABGR8888)
+            .ok_or_else(|| GpuError::DmabufImport("AB24 missing from format table".to_owned()))?;
+        self.dmabuf_capture_blitter
+            .encode_blit_to_texture(
+                ctx,
+                encoder,
+                src.0,
+                src.1,
+                src.2,
+                req.crop,
+                dst_texture,
+                dst_info,
+                req.tonemap,
+            )
+            .map(|_| ())
+    }
+
+    fn cursor_overlay_frame_coords(
+        state: &KylverState,
+        vp: &OutputSceneViewport,
+        crop: CaptureCropRect,
+    ) -> ([f32; 2], Point<f64, Logical>) {
+        let local_ptr = vp.local_pointer(state.pointer_location);
+        let is_full_frame =
+            crop.x == 0 && crop.y == 0 && (crop.width, crop.height) == vp.scene_phys_size;
+        if is_full_frame {
+            return (vp.src_logical_size, local_ptr);
+        }
+        let scale = vp.scene_scale.max(0.5);
+        (
+            [crop.width as f32 / scale, crop.height as f32 / scale],
+            Point::from((
+                local_ptr.x - f64::from(crop.x as f32 / scale),
+                local_ptr.y - f64::from(crop.y as f32 / scale),
+            )),
+        )
+    }
+
+    fn encode_cursor_overlay_pass(
+        &mut self,
+        state: &KylverState,
+        panel_host: &MemfdPanelHost,
+        encoder: &mut wgpu::CommandEncoder,
+        dst_target: &super::PooledRenderTarget,
+        req: ShmAsyncCaptureRequest,
+        overlay: CursorOverlaySpec<'_>,
+    ) -> Result<(), GpuError> {
+        let ctx = panel_host.context();
+        let max_dim = ctx.device().limits().max_texture_dimension_2d;
+        let vp = OutputSceneViewport::resolve(state, req.spec, max_dim);
+        let (logical_size, cursor_pt) = Self::cursor_overlay_frame_coords(state, &vp, req.crop);
+        let mut items = Vec::with_capacity(1);
+        let mut sdr_spec = req.spec;
+        sdr_spec.target_encoding = OutputTargetEncoding::SdrSrgb;
+        sdr_spec.hdr_swap_rb = false;
+        let hdr_ctx = OutputHdrFrameState::resolve(state, sdr_spec, true);
+        let single_pixel = match overlay {
+            CursorOverlaySpec::Software {
+                metrics: (cw, ch, hx, hy),
+            } => {
+                push_software_cursor_item(&mut items, cursor_pt, (cw, ch), (hx, hy));
+                None
+            }
+            CursorOverlaySpec::Surface { surface, synced } => {
+                let hotspot = with_states(surface, |states| {
+                    states
+                        .data_map
+                        .get::<CursorImageSurfaceData>()
+                        .map(|data| data.lock().map(|g| g.hotspot).unwrap_or_default())
+                        .unwrap_or_default()
+                });
+                let origin = (
+                    cursor_pt.x.round() as i32 - hotspot.x,
+                    cursor_pt.y.round() as i32 - hotspot.y,
+                );
+                push_surface_tree_items_with_hdr(
+                    &mut items,
+                    surface,
+                    (origin, 1.0),
+                    synced,
+                    (&hdr_ctx, state, None),
+                );
+                Some(&self.single_pixel_cache)
+            }
+        };
+        let frame = SceneFrame {
+            output_width: req.crop.width,
+            output_height: req.crop.height,
+            logical_size,
+            output_scale: vp.scene_scale,
+            output_transform: vp.scene_transform,
+            color_matrix: None,
+            clear_color: [0.0, 0.0, 0.0, 1.0],
+            hdr_chrome: None,
+            items: &items,
+        };
+        let mut resources = SceneResources {
+            dmabufs: None,
+            shm: Some(&self.shm_cache),
+            single_pixel,
+            panels: None,
+            external_views: &[],
+            backdrop_blur: None,
+            ssd_atlas: None,
+        };
+        self.compositor.begin_frame();
+        self.compositor.encode_pass(
+            ctx,
+            encoder,
+            &dst_target.view,
+            dst_target.format,
+            &frame,
+            &mut resources,
+            SceneLoadOp::Load,
+        )
+    }
+
+    fn encode_shm_async_with_cursor_overlay(
+        &mut self,
+        state: &KylverState,
+        panel_host: &MemfdPanelHost,
+        src: CaptureTexture<'_>,
+        req: ShmAsyncCaptureRequest,
+        overlay: CursorOverlaySpec<'_>,
+    ) -> Result<CaptureSlotTicket, GpuError> {
+        let ctx = panel_host.context();
+        let dst_format = match src.1 {
+            wgpu::TextureFormat::Bgra8Unorm => wgpu::TextureFormat::Bgra8Unorm,
+            wgpu::TextureFormat::Rgba8Unorm => wgpu::TextureFormat::Rgba8Unorm,
+            _ => wgpu::TextureFormat::Rgba8Unorm,
+        };
+        let dst_target = self.take_or_create_capture_target_for_format(
+            ctx,
+            req.crop.width,
+            req.crop.height,
+            dst_format,
+        )?;
+        let mut encoder = ctx
+            .device()
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("kylver-shm-capture-cursor-overlay"),
+            });
+        let full_crop = CaptureCropRect::full(req.crop.width, req.crop.height);
+        let ticket_res = self
+            .copy_or_blit_capture_source(ctx, &mut encoder, src, &dst_target.texture, req)
+            .and_then(|()| {
+                self.encode_cursor_overlay_pass(
+                    state,
+                    panel_host,
+                    &mut encoder,
+                    &dst_target,
+                    req,
+                    overlay,
+                )
+            })
+            .and_then(|()| {
+                self.shm_capture_readback.encode_copy(
                     ctx,
                     &mut encoder,
-                    src.0,
-                    src.1,
-                    src.2,
-                    crop,
                     &dst_target.texture,
-                    dst_info,
-                    tonemap,
+                    dst_target.format,
+                    (req.crop.width, req.crop.height),
+                    full_crop,
                 )
-                .map(|_| ())
-        };
-
-        let ticket_res = copy_res.and_then(|()| {
-            let scale = vp.scene_scale.max(0.5);
-            let is_full_frame =
-                crop.x == 0 && crop.y == 0 && (crop.width, crop.height) == vp.scene_phys_size;
-            let (logical_size, cursor_pt) = if is_full_frame {
-                (
-                    vp.src_logical_size,
-                    vp.local_pointer(state.pointer_location),
-                )
-            } else {
-                let local_ptr = vp.local_pointer(state.pointer_location);
-                (
-                    [crop.width as f32 / scale, crop.height as f32 / scale],
-                    smithay::utils::Point::from((
-                        local_ptr.x - f64::from(crop.x as f32 / scale),
-                        local_ptr.y - f64::from(crop.y as f32 / scale),
-                    )),
-                )
-            };
-            let mut items = Vec::with_capacity(1);
-            push_software_cursor_item(&mut items, cursor_pt, (cw, ch), (hx, hy));
-            let frame = SceneFrame {
-                output_width: crop.width,
-                output_height: crop.height,
-                logical_size,
-                output_scale: vp.scene_scale,
-                output_transform: vp.scene_transform,
-                color_matrix: None,
-                clear_color: [0.0, 0.0, 0.0, 1.0],
-                hdr_chrome: None,
-                items: &items,
-            };
-            let mut resources = SceneResources {
-                dmabufs: None,
-                shm: Some(&self.shm_cache),
-                single_pixel: None,
-                panels: None,
-                external_views: &[],
-                backdrop_blur: None,
-                ssd_atlas: None,
-            };
-            self.compositor.begin_frame();
-            self.compositor.encode_pass(
-                ctx,
-                &mut encoder,
-                &dst_target.view,
-                dst_target.format,
-                &frame,
-                &mut resources,
-                SceneLoadOp::Load,
-            )?;
-            self.shm_capture_readback.encode_copy(
-                ctx,
-                &mut encoder,
-                &dst_target.texture,
-                dst_target.format,
-                (crop.width, crop.height),
-                full_crop,
-            )
-        });
+            });
         self.return_capture_target(dst_target);
         let ticket = ticket_res?;
         let _submission = ctx.queue().submit([encoder.finish()]);
