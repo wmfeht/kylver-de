@@ -11,11 +11,11 @@ use std::os::unix::net::{SocketAddr, UnixDatagram, UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-pub use kylver_tokens::WorkspaceSwitchingMode;
 use kylver_tokens::{
     AccelProfile, ClickMethod, DEFAULT_CURSOR_SIZE, DEFAULT_REPEAT_DELAY_MS, DEFAULT_REPEAT_RATE,
     ScrollMethod, TapButtonMap, ThemeTone,
 };
+pub use kylver_tokens::{WallpaperFit, WallpaperMode, WorkspaceSwitchingMode};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -530,30 +530,35 @@ pub enum DecorationCommand {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "kebab-case")]
 pub enum WallpaperCommand {
-    /// Return the active wallpaper path, fit mode, and active theme.
     Get,
-    /// List discovered Kylver wallpapers for the active theme and global folders.
     List {
-        /// Include wallpapers from other theme subdirectories as well.
         #[serde(default)]
         all: bool,
     },
-    /// Set the active theme's wallpaper to `path` (with optional `fit` mode:
-    /// `"cover"`, `"contain"`, `"stretch"`, `"center"`).
     Set {
-        /// Filesystem path to a supported still image.
         path: String,
-        /// Optional fit mode override.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         fit: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<String>,
     },
-    /// Cycle forward to the next discovered wallpaper.
-    Next,
-    /// Cycle backward to the previous discovered wallpaper.
-    Prev,
-    /// Clear the active theme's wallpaper back to the solid theme backdrop (`surface.base`).
-    Clear,
-    /// Toggle the interactive `kylver-shell` wallpaper picker modal.
+    Mode {
+        mode: String,
+    },
+    Next {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output: Option<String>,
+    },
+    Prev {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output: Option<String>,
+    },
+    Clear {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output: Option<String>,
+    },
     Picker,
 }
 
@@ -1795,6 +1800,10 @@ pub struct OutputSummary {
     /// Workspaces owned by this independent output.
     #[serde(default)]
     pub workspaces: Vec<WorkspaceSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wallpaper: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wallpaper_fit: Option<WallpaperFit>,
     /// Whether an external `zwlr_gamma_control_v1` client currently owns this output's gamma LUT.
     #[serde(default)]
     pub gamma_controlled: bool,
@@ -1869,6 +1878,8 @@ impl Default for OutputSummary {
             active_workspace: 0,
             active_layout: String::new(),
             workspaces: Vec::new(),
+            wallpaper: None,
+            wallpaper_fit: None,
             gamma_controlled: false,
             vrr: VrrMode::Off,
             vrr_capable: false,
@@ -2144,6 +2155,8 @@ pub struct CompositorSnapshot {
     /// Per-monitor workspace switching mode (`"independent"` or `"linked"`).
     #[serde(default)]
     pub workspace_switching: WorkspaceSwitchingMode,
+    #[serde(default)]
+    pub wallpaper_mode: WallpaperMode,
     /// Open top-level windows.
     #[serde(default)]
     pub windows: Vec<WindowSummary>,
@@ -2285,6 +2298,7 @@ impl Default for CompositorSnapshot {
             roundness_percent: 0,
             workspace_count: default_workspace_count(),
             workspace_switching: WorkspaceSwitchingMode::default(),
+            wallpaper_mode: WallpaperMode::default(),
             windows: Vec::new(),
             outputs: Vec::new(),
             panels: Vec::new(),

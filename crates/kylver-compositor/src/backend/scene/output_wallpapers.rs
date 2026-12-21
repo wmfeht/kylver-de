@@ -8,15 +8,24 @@
 //! resolution and crop) on every focus change, and was stretched onto every other output.
 
 use std::collections::HashMap;
+use std::path::Path;
+use std::time::{Duration, Instant};
 
-use kylver_core::OutputId;
+use kylver_core::{OutputId, Rect, compute_span_bbox, compute_span_output_rect};
 use kylver_gpu::{ClientBufferId, ShmPixelFormat, ShmTextureCache, VulkanHostContext};
+use kylver_tokens::WallpaperFit;
 use tracing::warn;
 
 use crate::{
     state::KylverState,
-    wallpaper::{WallpaperLayerDraw, WallpaperRenderer},
+    wallpaper::{
+        SharedSpanImage, WallpaperLayerDraw, WallpaperRenderer, WallpaperSpanJob, WallpaperSpanSpec,
+    },
 };
+
+type OutputGeometryList = Vec<(OutputId, [i32; 4])>;
+
+pub(super) const SPAN_DEBOUNCE_DURATION: Duration = Duration::from_millis(150);
 
 /// Texture slots for one output: reserved buffer id plus the generation it currently holds.
 pub(super) type WallpaperSlots = [(ClientBufferId, Option<u64>); 2];
@@ -29,11 +38,78 @@ pub(super) fn wallpaper_buffer_ids(output: OutputId) -> [ClientBufferId; 2] {
     [ClientBufferId(base), ClientBufferId(base - 1)]
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OutputSyncKey {
+    revision: u64,
+    width: u32,
+    height: u32,
+    path: Option<String>,
+    fit: WallpaperFit,
+    span_bits: Option<[u64; 6]>,
+}
+
+#[derive(Default)]
+struct SpanGeometryDebounce {
+    output_count: usize,
+    applied_geometry: OutputGeometryList,
+    pending_geometry: Option<(OutputGeometryList, Instant)>,
+    span_gen: u64,
+    last_path: Option<String>,
+    last_fit: Option<WallpaperFit>,
+}
+
+impl SpanGeometryDebounce {
+    fn resolve(
+        &mut self,
+        geometry: Vec<(OutputId, [i32; 4])>,
+        path: Option<&str>,
+        fit: WallpaperFit,
+        now: Instant,
+    ) -> (Vec<(OutputId, [i32; 4])>, u64, bool) {
+        let count_changed = self.output_count != geometry.len();
+        let source_changed = self.last_path.as_deref() != path || self.last_fit != Some(fit);
+        if self.applied_geometry.is_empty() || count_changed || source_changed {
+            self.output_count = geometry.len();
+            self.last_path = path.map(str::to_owned);
+            self.last_fit = Some(fit);
+            self.applied_geometry.clone_from(&geometry);
+            self.pending_geometry = None;
+            self.span_gen = self.span_gen.saturating_add(1);
+            return (geometry, self.span_gen, false);
+        }
+        if self.applied_geometry == geometry {
+            self.pending_geometry = None;
+            return (self.applied_geometry.clone(), self.span_gen, false);
+        }
+        match self.pending_geometry.as_mut() {
+            Some((pending, since)) if *pending == geometry => {
+                if now.duration_since(*since) >= SPAN_DEBOUNCE_DURATION {
+                    self.applied_geometry.clone_from(&geometry);
+                    self.pending_geometry = None;
+                    self.span_gen = self.span_gen.saturating_add(1);
+                    return (geometry, self.span_gen, false);
+                }
+            }
+            _ => {
+                self.pending_geometry = Some((geometry, now));
+            }
+        }
+        (self.applied_geometry.clone(), self.span_gen, true)
+    }
+
+    fn reset(&mut self) {
+        self.output_count = 0;
+        self.applied_geometry.clear();
+        self.pending_geometry = None;
+        self.last_path = None;
+        self.last_fit = None;
+    }
+}
+
 struct OutputWallpaper {
     renderer: WallpaperRenderer,
     slots: WallpaperSlots,
-    /// `(theme revision, width, height)` of the last request, to skip steady-state syncs.
-    sync_key: Option<(u64, u32, u32)>,
+    sync_key: Option<OutputSyncKey>,
 }
 
 impl OutputWallpaper {
@@ -47,10 +123,11 @@ impl OutputWallpaper {
     }
 }
 
-/// Per-output wallpaper renderers and their GPU texture slots.
 #[derive(Default)]
 pub(super) struct OutputWallpapers {
     by_output: HashMap<OutputId, OutputWallpaper>,
+    shared_span: SharedSpanImage,
+    span_debounce: SpanGeometryDebounce,
     #[cfg(test)]
     pub(super) sync_runs: u64,
 }
@@ -77,35 +154,110 @@ impl OutputWallpapers {
             (bg.b.clamp(0.0, 1.0) * 255.0).round() as u8,
             255,
         ];
-        let targets: Vec<(OutputId, (u32, u32))> = state
+        let mut targets: Vec<(OutputId, Rect, (u32, u32))> = state
             .outputs
             .iter()
             .filter(|out| out.is_independent())
             .map(|out| {
-                (
-                    out.id,
-                    physical_size(out.logical_size(), out.info.scale_120),
-                )
+                let sz = out.logical_size();
+                let rect = Rect::new(
+                    out.info.x as f32,
+                    out.info.y as f32,
+                    sz.width.max(1) as f32,
+                    sz.height.max(1) as f32,
+                );
+                (out.id, rect, physical_size(sz, out.info.scale_120))
             })
             .collect();
+        targets.sort_by_key(|(id, _, _)| id.0);
 
         let mut retired_buffers = Vec::new();
         self.by_output.retain(|id, wp| {
-            let keep = targets.iter().any(|(t, _)| t == id);
+            let keep = targets.iter().any(|(t, _, _)| t == id);
             if !keep {
                 retired_buffers.extend(wp.slots.iter().map(|(buf, _)| *buf));
             }
             keep
         });
 
-        let mut needs_redraw = false;
-        for (id, (w, h)) in targets {
+        let is_active_span =
+            snap.wallpaper_config.mode == kylver_tokens::WallpaperMode::Span && targets.len() >= 2;
+        let mut debounce_pending = false;
+        let (span_rects, span_gen, span_cell) = if is_active_span {
+            let geometry: Vec<(OutputId, [i32; 4])> = targets
+                .iter()
+                .map(|(id, r, _)| {
+                    (
+                        *id,
+                        [
+                            r.x.round() as i32,
+                            r.y.round() as i32,
+                            r.width.round() as i32,
+                            r.height.round() as i32,
+                        ],
+                    )
+                })
+                .collect();
+            let (span_path, span_fit) = kylver_core::resolve_span_source(
+                &snap.wallpaper_config,
+                snap.tokens.wallpaper.as_deref(),
+                snap.tokens.wallpaper_fit,
+            );
+            let (effective, span_gen_id, pending) =
+                self.span_debounce
+                    .resolve(geometry, span_path, span_fit, Instant::now());
+            debounce_pending = pending;
+            let rects: Vec<Rect> = effective
+                .iter()
+                .map(|(_, [x, y, w, h])| Rect::new(*x as f32, *y as f32, *w as f32, *h as f32))
+                .collect();
+            let cell = span_path.map(|p| self.shared_span.prepare(Path::new(p), span_gen_id));
+            (Some((effective, rects)), span_gen_id, cell)
+        } else {
+            self.span_debounce.reset();
+            self.shared_span.release();
+            (None, 0, None)
+        };
+
+        let mut needs_redraw = debounce_pending;
+        let mut any_span_worker_busy = false;
+        for (id, _, (w, h)) in targets {
+            let resolved = state.resolved_output_wallpaper(id);
+            let span_spec = span_rects.as_ref().and_then(|(effective, all_rects)| {
+                let (_, [x, y, rw, rh]) = effective.iter().find(|(oid, _)| *oid == id)?;
+                let bbox = compute_span_bbox(all_rects)?;
+                let out_rect = Rect::new(*x as f32, *y as f32, *rw as f32, *rh as f32);
+                Some(WallpaperSpanSpec {
+                    output_crop: compute_span_output_rect(out_rect, bbox),
+                    bbox_size: (
+                        f64::from(bbox.width.max(1.0)),
+                        f64::from(bbox.height.max(1.0)),
+                    ),
+                })
+            });
+            let span_bits = span_spec.map(|s| {
+                [
+                    u64::from(s.output_crop.x.to_bits()),
+                    u64::from(s.output_crop.y.to_bits()),
+                    u64::from(s.output_crop.width.to_bits()),
+                    u64::from(s.output_crop.height.to_bits()),
+                    s.bbox_size.0.to_bits(),
+                    s.bbox_size.1.to_bits(),
+                ]
+            });
             let wp = self
                 .by_output
                 .entry(id)
                 .or_insert_with(|| OutputWallpaper::new(id));
-            let key = (snap.revision, w, h);
-            if !wp.renderer.has_pending_work() && wp.sync_key == Some(key) {
+            let key = OutputSyncKey {
+                revision: snap.revision,
+                width: w,
+                height: h,
+                path: resolved.path.clone(),
+                fit: resolved.fit,
+                span_bits,
+            };
+            if !wp.renderer.has_pending_work() && wp.sync_key.as_ref() == Some(&key) {
                 continue;
             }
             wp.sync_key = Some(key);
@@ -113,14 +265,26 @@ impl OutputWallpapers {
             {
                 self.sync_runs = self.sync_runs.saturating_add(1);
             }
-            let changed = wp.renderer.sync(
-                snap.tokens.wallpaper.as_deref(),
-                snap.tokens.wallpaper_fit,
+            let span_job = span_spec.map(|spec| WallpaperSpanJob {
+                spec,
+                shared_cell: span_cell.clone(),
+            });
+            let changed = wp.renderer.sync_with_span(
+                resolved.path.as_deref(),
+                resolved.fit,
                 w,
                 h,
                 bg_rgba,
+                span_job,
             );
             needs_redraw |= changed || wp.renderer.is_animating();
+            if span_spec.is_some() && wp.renderer.has_pending_work() {
+                any_span_worker_busy = true;
+            }
+        }
+        let _ = span_gen;
+        if is_active_span && !any_span_worker_busy && !debounce_pending {
+            self.shared_span.release();
         }
         WallpaperSyncResult {
             needs_redraw,
@@ -128,9 +292,11 @@ impl OutputWallpapers {
         }
     }
 
-    /// Returns `true` while any output's wallpaper is decoding or crossfading.
+    /// Returns `true` while any output's wallpaper is decoding, crossfading, or awaiting span
+    /// geometry debounce.
     pub(super) fn is_animating(&self) -> bool {
-        self.by_output.values().any(|wp| wp.renderer.is_animating())
+        self.span_debounce.pending_geometry.is_some()
+            || self.by_output.values().any(|wp| wp.renderer.is_animating())
     }
 
     /// `output`'s texture slots (empty when it has no wallpaper yet).
@@ -163,6 +329,13 @@ impl OutputWallpapers {
             && find_slot(&wp.slots, settled_gen).is_some()
             && wp.renderer.release_cpu_buffers() > 0
         {
+            if !self
+                .by_output
+                .values()
+                .any(|o| o.renderer.has_pending_work())
+            {
+                self.shared_span.release();
+            }
             trim_process_heap();
         }
         result
@@ -461,5 +634,54 @@ mod tests {
         );
         assert!(!wp.renderer.is_animating());
         assert!(wps.upload_layers(out, &mut shm_cache, &ctx).is_empty());
+    }
+
+    #[test]
+    fn span_geometry_debounce_delays_drag_updates_but_applies_output_count_immediately() {
+        let mut debounce = SpanGeometryDebounce::default();
+        let a = OutputId(1);
+        let b = OutputId(2);
+        let t0 = Instant::now();
+        let initial = vec![(a, [0, 0, 1920, 1080]), (b, [1920, 0, 1920, 1080])];
+        let (eff, g1, pending) = debounce.resolve(
+            initial.clone(),
+            Some("/wp/span.png"),
+            WallpaperFit::Cover,
+            t0,
+        );
+        assert_eq!(eff, initial);
+        assert!(!pending);
+
+        let dragged = vec![(a, [0, 0, 1920, 1080]), (b, [1920, 120, 1920, 1080])];
+        let (eff_mid, g2, pending_mid) = debounce.resolve(
+            dragged.clone(),
+            Some("/wp/span.png"),
+            WallpaperFit::Cover,
+            t0 + Duration::from_millis(50),
+        );
+        assert_eq!(eff_mid, initial);
+        assert_eq!(g2, g1);
+        assert!(pending_mid);
+
+        let (eff_after, g3, pending_after) = debounce.resolve(
+            dragged.clone(),
+            Some("/wp/span.png"),
+            WallpaperFit::Cover,
+            t0 + SPAN_DEBOUNCE_DURATION + Duration::from_millis(60),
+        );
+        assert_eq!(eff_after, dragged);
+        assert!(g3 > g1);
+        assert!(!pending_after);
+
+        let unplugged = vec![(a, [0, 0, 1920, 1080])];
+        let (eff_unplug, g4, pending_unplug) = debounce.resolve(
+            unplugged.clone(),
+            Some("/wp/span.png"),
+            WallpaperFit::Cover,
+            t0 + Duration::from_secs(1),
+        );
+        assert_eq!(eff_unplug, unplugged);
+        assert!(g4 > g3);
+        assert!(!pending_unplug);
     }
 }

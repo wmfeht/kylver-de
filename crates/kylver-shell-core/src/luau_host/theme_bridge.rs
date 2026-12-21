@@ -49,7 +49,10 @@ impl RealHostBridge {
                 Some(path) => json!(path),
                 None => Value::Null,
             }),
+            "wallpaper_mode" => Ok(json!(self.hub.wallpaper_mode().as_str())),
+            "set_wallpaper_mode" => self.set_wallpaper_mode(&params),
             "set_background" => self.set_background(&params),
+            "clear_background" => self.clear_background(&params),
             "next_background" => self.next_background(),
             "prefetch_thumbnails" => self.prefetch_thumbnails(&params),
             "text_size" => Ok(json!(snap.theme.tokens.typography.base_size)),
@@ -98,20 +101,61 @@ impl RealHostBridge {
         Ok(json!({ "ok": true, "slug": slug }))
     }
 
+    fn set_wallpaper_mode(&self, params: &Value) -> HostResult<Value> {
+        let raw = extract_str(params, &["mode", "value"]).ok_or_else(|| {
+            HostError::InvalidArgument("theme.set_wallpaper_mode requires mode string".to_owned())
+        })?;
+        let mode = kylver_services::WallpaperMode::parse_str(raw).ok_or_else(|| {
+            HostError::InvalidArgument(format!(
+                "invalid wallpaper mode `{raw}` (expected same, per-monitor, or span)"
+            ))
+        })?;
+        let next = self
+            .hub
+            .set_wallpaper_mode(mode)
+            .map_err(service_err_to_host)?;
+        self.dispatcher.dispatch(ShellAction::ReloadTheme);
+        Ok(json!({
+            "ok": true,
+            "mode": next.wallpaper_config.mode.as_str(),
+            "preset": next.active_preset,
+        }))
+    }
+
+    fn clear_background(&self, params: &Value) -> HostResult<Value> {
+        let output = extract_str(params, &["output", "output_name", "monitor"])
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let next = self
+            .hub
+            .clear_wallpaper_targeted(output)
+            .map_err(service_err_to_host)?;
+        self.dispatcher.dispatch(ShellAction::ReloadTheme);
+        Ok(json!({
+            "ok": true,
+            "wallpaper": next.tokens.wallpaper,
+            "mode": next.wallpaper_config.mode.as_str(),
+            "preset": next.active_preset,
+        }))
+    }
+
     fn set_background(&self, params: &Value) -> HostResult<Value> {
         let path = extract_str(params, &["path", "wallpaper", "file"]).ok_or_else(|| {
             HostError::InvalidArgument("theme.set_background requires image path".to_owned())
         })?;
         let fit = extract_background_fit(params);
+        let output = extract_background_output(params);
+        let mode = extract_background_mode(params);
         let next = self
             .hub
-            .set_wallpaper(path, fit)
+            .set_wallpaper_targeted(path, fit, output, mode)
             .map_err(service_err_to_host)?;
         self.dispatcher.dispatch(ShellAction::ReloadTheme);
         Ok(json!({
             "ok": true,
             "wallpaper": next.tokens.wallpaper,
             "fit": next.tokens.wallpaper_fit.as_str(),
+            "mode": next.wallpaper_config.mode.as_str(),
             "preset": next.active_preset,
         }))
     }
@@ -230,6 +274,49 @@ fn extract_background_fit(params: &Value) -> Option<kylver_services::WallpaperFi
         return kylver_services::WallpaperFit::parse_str(raw);
     }
     None
+}
+
+fn extract_background_output(params: &Value) -> Option<&str> {
+    if let Some(obj) = params.as_object() {
+        return obj
+            .get("output")
+            .or_else(|| obj.get("output_name"))
+            .or_else(|| obj.get("monitor"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+    }
+    if let Some(arr) = params.as_array() {
+        if let Some(opts) = arr.get(1).and_then(Value::as_object) {
+            return opts
+                .get("output")
+                .or_else(|| opts.get("monitor"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+        }
+        return arr
+            .get(2)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+    }
+    None
+}
+
+fn extract_background_mode(params: &Value) -> Option<kylver_services::WallpaperMode> {
+    let raw = if let Some(obj) = params.as_object() {
+        obj.get("mode").and_then(Value::as_str)
+    } else if let Some(arr) = params.as_array() {
+        if let Some(opts) = arr.get(1).and_then(Value::as_object) {
+            opts.get("mode").and_then(Value::as_str)
+        } else {
+            arr.get(3).and_then(Value::as_str)
+        }
+    } else {
+        None
+    };
+    raw.and_then(kylver_services::WallpaperMode::parse_str)
 }
 
 fn extract_prefetch_args(params: &Value) -> (Vec<PathBuf>, u32) {

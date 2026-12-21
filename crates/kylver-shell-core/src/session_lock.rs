@@ -460,6 +460,7 @@ struct WaylandLockState {
     next_pam_req_id: AtomicU64,
     active_pam_req_id: Option<u64>,
     backdrop: WallpaperBackdrop,
+    output_wallpapers: LockWallpaperCache,
     avatar: Option<Arc<RgbaImageBuffer>>,
 
     compositor: Option<WlCompositor>,

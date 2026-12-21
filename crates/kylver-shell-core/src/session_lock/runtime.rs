@@ -17,6 +17,14 @@ impl WaylandLockState {
             .as_deref()
             .and_then(|p| load_bounded_avatar(p, 112));
         let backdrop = WallpaperBackdrop::from_path(locker.config.wallpaper_path.clone());
+        let output_wallpapers = LockWallpaperCache::from_output_map(
+            locker
+                .config
+                .output_wallpapers
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+        );
 
         Self {
             conn: conn.clone(),
@@ -31,6 +39,7 @@ impl WaylandLockState {
             next_pam_req_id: AtomicU64::new(1),
             active_pam_req_id: None,
             backdrop,
+            output_wallpapers,
             avatar,
 
             compositor: None,

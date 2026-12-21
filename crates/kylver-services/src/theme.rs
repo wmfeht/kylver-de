@@ -10,9 +10,10 @@ use kylver_tokens::Rgba;
 use serde::{Deserialize, Serialize};
 
 pub use kylver_tokens::{
-    BUNDLED_PRESET_NAMES, DEFAULT_PRESET_NAME, SUPPORTED_WALLPAPER_EXTENSIONS, SYSTEM_THEME_PATH,
-    SYSTEM_THEMES_DIR, SYSTEM_WALLPAPERS_DIR, SemanticTokens, ThemeCatalogInfo, ThemeOverride,
-    ThemeSnapshot, ThemeStore, ThemeWallpaperSelection, WallpaperEntry, WallpaperFit,
+    BUNDLED_PRESET_NAMES, DEFAULT_PRESET_NAME, OutputWallpaperEntry,
+    SUPPORTED_WALLPAPER_EXTENSIONS, SYSTEM_THEME_PATH, SYSTEM_THEMES_DIR, SYSTEM_WALLPAPERS_DIR,
+    SemanticTokens, ThemeCatalogInfo, ThemeOverride, ThemeSnapshot, ThemeStore,
+    ThemeWallpaperSelection, WallpaperEntry, WallpaperFit, WallpaperImage, WallpaperMode,
     WallpaperState, available_theme_catalog_in_dirs, available_theme_names_in_dirs,
     bundled_preset_names, bundled_presets, default_themes_dirs, default_wallpaper_dirs,
     discover_wallpapers_in_dirs, is_supported_wallpaper_path, normalize_theme_slug,
@@ -487,10 +488,17 @@ impl ThemeService {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let store_rev = self.store.revision();
                 let revision = guard.next_revision(store_rev);
+                let wallpaper_config = self
+                    .store
+                    .wallpaper_state()
+                    .get(&resolved_slug)
+                    .cloned()
+                    .unwrap_or_default();
                 let preview = ThemeSnapshot {
                     tokens,
                     revision,
                     active_preset: resolved_slug,
+                    wallpaper_config,
                 };
                 guard.active_preview = Some(preview.clone());
                 Ok(preview)
@@ -626,6 +634,29 @@ impl ThemeService {
         path: &str,
         fit: Option<WallpaperFit>,
     ) -> Result<ThemeSnapshot, ServiceError> {
+        self.set_wallpaper_targeted(path, fit, None, None)
+    }
+
+    pub fn set_wallpaper_mode(&self, mode: WallpaperMode) -> Result<ThemeSnapshot, ServiceError> {
+        let active_preset = self.store.snapshot().active_preset.clone();
+        if self.store.wallpaper_state_path().is_some() {
+            self.store
+                .persist_user_wallpaper_mode(&active_preset, mode)
+                .map_err(|err| {
+                    ServiceError::Config(format!("failed to persist wallpaper mode: {err}"))
+                })?;
+        }
+        let next = (*self.store.reload()).clone();
+        Ok(self.finish_committed_update(next))
+    }
+
+    pub fn set_wallpaper_targeted(
+        &self,
+        path: &str,
+        fit: Option<WallpaperFit>,
+        output: Option<&str>,
+        mode: Option<WallpaperMode>,
+    ) -> Result<ThemeSnapshot, ServiceError> {
         let raw = Path::new(path.trim());
         if !raw.is_file() {
             return Err(ServiceError::Config(format!(
@@ -641,12 +672,46 @@ impl ThemeService {
         }
         let canonical = std::fs::canonicalize(raw).unwrap_or_else(|_| raw.to_path_buf());
         let canon_str = canonical.to_string_lossy().into_owned();
-        let active_preset = self.store.snapshot().active_preset.clone();
+        let snap = self.store.snapshot();
+        let active_preset = snap.active_preset.clone();
+        let effective_mode = mode.unwrap_or(snap.wallpaper_config.mode);
+        let target = output.map(str::trim).filter(|s| !s.is_empty());
+        let is_all = target.is_some_and(|s| s.eq_ignore_ascii_case("all"));
+
         if self.store.wallpaper_state_path().is_some() {
-            match self
-                .store
-                .persist_user_wallpaper(&active_preset, Some(&canon_str), fit)
-            {
+            let persist_res = match (is_all, target, effective_mode) {
+                (true, _, WallpaperMode::Span) => self
+                    .store
+                    .persist_user_wallpaper(&active_preset, Some(&canon_str), fit)
+                    .and_then(|()| {
+                        self.store.persist_user_span_wallpaper(
+                            &active_preset,
+                            Some(&canon_str),
+                            fit,
+                        )
+                    }),
+                (true, _, _) | (false, None, WallpaperMode::Same) => self
+                    .store
+                    .persist_user_wallpaper(&active_preset, Some(&canon_str), fit),
+                (false, None, WallpaperMode::Span) => {
+                    self.store
+                        .persist_user_span_wallpaper(&active_preset, Some(&canon_str), fit)
+                }
+                (false, Some(name), _) => self.store.persist_user_output_wallpaper(
+                    &active_preset,
+                    kylver_tokens::MonitorSelector::by_connector(name),
+                    Some(&canon_str),
+                    fit,
+                ),
+                (false, None, WallpaperMode::PerMonitor) => {
+                    self.store
+                        .persist_user_wallpaper(&active_preset, Some(&canon_str), fit)
+                }
+            };
+            if let Some(m) = mode {
+                let _ = self.store.persist_user_wallpaper_mode(&active_preset, m);
+            }
+            match persist_res {
                 Ok(()) => {
                     let next = (*self.store.reload()).clone();
                     return Ok(self.finish_committed_update(next));
@@ -666,6 +731,31 @@ impl ThemeService {
             ..ThemeOverride::default()
         }))
         .clone();
+        Ok(self.finish_committed_update(next))
+    }
+
+    pub fn clear_wallpaper_targeted(
+        &self,
+        output: Option<&str>,
+    ) -> Result<ThemeSnapshot, ServiceError> {
+        let active_preset = self.store.snapshot().active_preset.clone();
+        let target = output.map(str::trim).filter(|s| !s.is_empty());
+        let is_all = target.is_some_and(|s| s.eq_ignore_ascii_case("all"));
+        if self.store.wallpaper_state_path().is_some() {
+            let res = match (is_all, target) {
+                (false, Some(name)) => self.store.persist_user_output_wallpaper(
+                    &active_preset,
+                    kylver_tokens::MonitorSelector::by_connector(name),
+                    None,
+                    None,
+                ),
+                _ => self
+                    .store
+                    .persist_user_wallpaper(&active_preset, None, None),
+            };
+            res.map_err(|err| ServiceError::Config(format!("failed to clear wallpaper: {err}")))?;
+        }
+        let next = (*self.store.reload()).clone();
         Ok(self.finish_committed_update(next))
     }
 

@@ -28,6 +28,9 @@ export type WallpaperPickerState = {
 	allow_direct_fallback: { [string]: boolean },
 	fallback_timer_id: string?,
 	opened: boolean,
+	mode: string,
+	outputs: { string },
+	target_output: string?,
 }
 
 export type CardTransform = {

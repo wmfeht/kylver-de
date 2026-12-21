@@ -370,3 +370,31 @@ fn round_trip_gaps_on_disk() {
     assert_eq!(reloaded.snapshot().tokens.space.inner_gap_px(), 0);
     assert_eq!(reloaded.snapshot().tokens.space.outer_gap_px(), 22);
 }
+
+#[test]
+fn appearance_wallpaper_mode_and_target_selector_switch_modes() {
+    let (_host, mut rt) = open_page(SettingsPage::Appearance);
+    let _ = rt.update_state(|s, _| {
+        s.search_query.replace_text("wallpaper");
+        true
+    });
+    step_expect_frame(&mut rt, "wallpaper controls");
+    assert_eq!(
+        rt.inspect_state(|s| s.theme_snapshot.wallpaper_config.mode),
+        kylver_tokens::WallpaperMode::Same
+    );
+
+    click_control(&mut rt, "appearance-wallpaper-mode-1", "Per Monitor mode");
+    assert_eq!(
+        rt.inspect_state(|s| s.theme_snapshot.wallpaper_config.mode),
+        kylver_tokens::WallpaperMode::PerMonitor
+    );
+    click_control(&mut rt, "appearance-wallpaper-target-1", "Select output");
+    assert!(rt.inspect_state(|s| s.wallpaper_target_output.is_some()));
+
+    click_control(&mut rt, "appearance-wallpaper-mode-2", "Span mode");
+    assert_eq!(
+        rt.inspect_state(|s| s.theme_snapshot.wallpaper_config.mode),
+        kylver_tokens::WallpaperMode::Span
+    );
+}

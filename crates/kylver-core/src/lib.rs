@@ -22,6 +22,7 @@ pub mod rules;
 pub mod session_lock;
 pub mod spring;
 mod state;
+pub mod wallpaper;
 
 pub use action::{
     Action, AudioAction, BrightnessAction, BrightnessTarget, InitialWindowPlacement, KeyChord,
@@ -91,6 +92,11 @@ pub use state::{
     DEFAULT_MASTER_RATIO, DEFAULT_OUTER_GAP, DWINDLE_LAYOUT_ID, FLOATING_LAYOUT_ID,
     MAX_MASTER_RATIO, MAX_WINDOW_GAP, MIN_MASTER_RATIO, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH,
     ResizeEdges, SCROLL_LAYOUT_ID, StackDividerGrab, StashSuspendState, WindowState,
+};
+pub use wallpaper::{
+    OutputWallpaperInput, ResolvedWallpaper, SpanSlice, WallpaperSource, compute_span_bbox,
+    compute_span_output_rect, compute_span_slice, compute_span_slice_from_crop,
+    resolve_output_wallpaper, resolve_span_source,
 };
 
 #[cfg(test)]

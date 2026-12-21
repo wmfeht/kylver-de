@@ -2,7 +2,7 @@
 
 use kylver_tokens::{
     MotionOverride, SpaceOverride, SurfaceEffectsOverride, ThemeOverride, ThemeTone,
-    TransparencyOverride, TypeOverride, WallpaperFit,
+    TransparencyOverride, TypeOverride, WallpaperFit, WallpaperMode,
 };
 use rune::Tx;
 
@@ -166,12 +166,31 @@ impl SettingsState {
         self.refresh_from_host();
     }
 
-    /// Clears the active theme's wallpaper.
+    pub fn set_wallpaper_mode(&mut self, mode: WallpaperMode) {
+        self.record_host_result(self.host.set_wallpaper_mode(mode), None);
+        self.refresh_from_host();
+    }
+
+    pub fn set_wallpaper_target_output(&mut self, output: Option<String>) {
+        self.wallpaper_target_output = output;
+    }
+
+    /// Clears the active theme's wallpaper (or the selected output's override in per-monitor mode).
     pub fn clear_wallpaper(&mut self) {
-        self.record_host_result(
-            self.host.clear_wallpaper(),
-            Some("Cleared desktop wallpaper".to_owned()),
-        );
+        let mode = self.theme_snapshot.wallpaper_config.mode;
+        if mode == WallpaperMode::PerMonitor
+            && let Some(output) = self.wallpaper_target_output.clone()
+        {
+            self.record_host_result(
+                self.host.clear_output_wallpaper(&output),
+                Some(format!("Reverted {output} to fallback wallpaper")),
+            );
+        } else {
+            self.record_host_result(
+                self.host.clear_wallpaper(),
+                Some("Cleared desktop wallpaper".to_owned()),
+            );
+        }
         self.refresh_from_host();
     }
 

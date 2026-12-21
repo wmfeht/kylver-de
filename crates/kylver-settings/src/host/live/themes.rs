@@ -2,7 +2,7 @@
 
 use crate::host::{HostResult, KylverSettingsHost, LiveSettingsHost, ThemeCatalogEntry};
 use kylver_protocol::ipc::{ControlRequest, ControlResponse, ThemeCommand, WallpaperCommand};
-use kylver_tokens::{ThemeOverride, ThemeSnapshot, WallpaperFit};
+use kylver_tokens::{ThemeOverride, ThemeSnapshot, WallpaperFit, WallpaperMode};
 
 pub(in crate::host) fn theme_snapshot(host: &LiveSettingsHost) -> ThemeSnapshot {
     (*host.theme_store.reload()).clone()
@@ -54,6 +54,8 @@ pub(in crate::host) fn set_wallpaper_fit(host: &LiveSettingsHost, fit: Wallpaper
             command: WallpaperCommand::Set {
                 path: path.to_owned(),
                 fit: Some(fit.as_str().to_owned()),
+                output: None,
+                mode: None,
             },
         });
     } else {
@@ -66,13 +68,47 @@ pub(in crate::host) fn set_wallpaper_fit(host: &LiveSettingsHost, fit: Wallpaper
     Ok(())
 }
 
+pub(in crate::host) fn set_wallpaper_mode(
+    host: &LiveSettingsHost,
+    mode: WallpaperMode,
+) -> HostResult {
+    let snap = host.theme_snapshot();
+    host.theme_store
+        .persist_user_wallpaper_mode(&snap.active_preset, mode)
+        .map_err(|err| format!("Failed to save wallpaper mode: {err}"))?;
+    host.reload_theme_and_notify(|| ControlRequest::Wallpaper {
+        command: WallpaperCommand::Mode {
+            mode: mode.as_str().to_owned(),
+        },
+    });
+    Ok(())
+}
+
 pub(in crate::host) fn clear_wallpaper(host: &LiveSettingsHost) -> HostResult {
     let snap = host.theme_snapshot();
     host.theme_store
         .persist_user_wallpaper(&snap.active_preset, None, None)
         .map_err(|err| format!("Failed to clear wallpaper: {err}"))?;
     host.reload_theme_and_notify(|| ControlRequest::Wallpaper {
-        command: WallpaperCommand::Clear,
+        command: WallpaperCommand::Clear { output: None },
+    });
+    Ok(())
+}
+
+pub(in crate::host) fn clear_output_wallpaper(host: &LiveSettingsHost, output: &str) -> HostResult {
+    let snap = host.theme_snapshot();
+    host.theme_store
+        .persist_user_output_wallpaper(
+            &snap.active_preset,
+            kylver_tokens::MonitorSelector::by_connector(output),
+            None,
+            None,
+        )
+        .map_err(|err| format!("Failed to clear wallpaper for {output}: {err}"))?;
+    host.reload_theme_and_notify(|| ControlRequest::Wallpaper {
+        command: WallpaperCommand::Clear {
+            output: Some(output.to_owned()),
+        },
     });
     Ok(())
 }

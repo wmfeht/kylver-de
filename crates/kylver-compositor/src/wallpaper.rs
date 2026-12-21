@@ -9,7 +9,7 @@
 use std::{
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicU64, AtomicUsize, Ordering},
         mpsc::{self, Receiver, Sender},
     },
@@ -18,7 +18,8 @@ use std::{
 };
 
 use image::{ImageReader, Limits, RgbaImage, imageops::FilterType};
-use kylver_tokens::WallpaperFit;
+use kylver_core::compute_span_slice_from_crop;
+use kylver_tokens::{NormalizedRect, WallpaperFit};
 use tracing::warn;
 
 /// Duration of the ease-out crossfade between wallpaper switches.
@@ -31,10 +32,110 @@ const MAX_WALLPAPER_ALLOC_BYTES: u64 = 256 * 1024 * 1024;
 /// Maximum output buffer edge length for decoded wallpaper surfaces.
 const MAX_OUTPUT_EDGE: u32 = 7680;
 
+pub struct WallpaperSpanJob {
+    pub spec: WallpaperSpanSpec,
+    pub shared_cell: Option<Arc<OnceLock<Option<Arc<RgbaImage>>>>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WallpaperSpanSpec {
+    pub output_crop: NormalizedRect,
+    pub bbox_size: (f64, f64),
+}
+
+impl WallpaperSpanSpec {
+    #[must_use]
+    fn key(self) -> SpanKey {
+        let crop = self.output_crop.clamped();
+        SpanKey {
+            x: crop.x.to_bits(),
+            y: crop.y.to_bits(),
+            w: crop.width.to_bits(),
+            h: crop.height.to_bits(),
+            bw: self.bbox_size.0.max(1.0).to_bits(),
+            bh: self.bbox_size.1.max(1.0).to_bits(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SpanKey {
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    bw: u64,
+    bh: u64,
+}
+
+#[derive(Default)]
+struct SharedSpanEntry {
+    path: PathBuf,
+    generation: u64,
+    decoded: Arc<OnceLock<Option<Arc<RgbaImage>>>>,
+}
+
+#[derive(Default)]
+pub struct SharedSpanImage {
+    entry: Mutex<Option<SharedSpanEntry>>,
+}
+
+impl SharedSpanImage {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn prepare(
+        &self,
+        path: &Path,
+        span_generation: u64,
+    ) -> Arc<OnceLock<Option<Arc<RgbaImage>>>> {
+        let mut guard = self
+            .entry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = guard.as_ref()
+            && existing.path == path
+            && existing.generation == span_generation
+        {
+            return Arc::clone(&existing.decoded);
+        }
+        let decoded = Arc::new(OnceLock::new());
+        *guard = Some(SharedSpanEntry {
+            path: path.to_path_buf(),
+            generation: span_generation,
+            decoded: Arc::clone(&decoded),
+        });
+        decoded
+    }
+
+    pub fn release(&self) -> bool {
+        let mut guard = self
+            .entry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.take().is_some()
+    }
+
+    #[must_use]
+    pub fn has_cached_image(&self) -> bool {
+        let guard = self
+            .entry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .as_ref()
+            .and_then(|entry| entry.decoded.get())
+            .is_some_and(Option::is_some)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct WallpaperRequest {
     path: PathBuf,
     output: WallpaperOutput,
+    span_key: Option<SpanKey>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -137,6 +238,18 @@ impl WallpaperRenderer {
         output_height: u32,
         bg_rgba: [u8; 4],
     ) -> bool {
+        self.sync_with_span(path, fit, output_width, output_height, bg_rgba, None)
+    }
+
+    pub fn sync_with_span(
+        &mut self,
+        path: Option<&str>,
+        fit: WallpaperFit,
+        output_width: u32,
+        output_height: u32,
+        bg_rgba: [u8; 4],
+        span: Option<WallpaperSpanJob>,
+    ) -> bool {
         let output = WallpaperOutput {
             width: output_width.clamp(1, MAX_OUTPUT_EDGE),
             height: output_height.clamp(1, MAX_OUTPUT_EDGE),
@@ -144,16 +257,24 @@ impl WallpaperRenderer {
             bg_rgba,
         };
         let desired_path = path.map(str::trim).filter(|s| !s.is_empty()).map(Path::new);
-        let mut dirty = self.update_request(desired_path, output);
+        let mut dirty = self.update_request(desired_path, output, span);
         dirty |= self.drain_decodes();
         dirty |= self.finish_crossfade();
         dirty
     }
 
-    fn update_request(&mut self, desired_path: Option<&Path>, output: WallpaperOutput) -> bool {
+    fn update_request(
+        &mut self,
+        desired_path: Option<&Path>,
+        output: WallpaperOutput,
+        span: Option<WallpaperSpanJob>,
+    ) -> bool {
+        let span_key = span.as_ref().map(|job| job.spec.key());
         let unchanged = match (&self.requested, desired_path) {
             (None, None) => true,
-            (Some(req), Some(p)) => req.output == output && req.path.as_path() == p,
+            (Some(req), Some(p)) => {
+                req.output == output && req.path.as_path() == p && req.span_key == span_key
+            }
             _ => false,
         };
         if unchanged {
@@ -165,9 +286,12 @@ impl WallpaperRenderer {
             let req = WallpaperRequest {
                 path: path.to_path_buf(),
                 output,
+                span_key,
             };
             self.requested = Some(req.clone());
-            self.in_flight_generation = self.spawn_decode_job(req, next_gen).then_some(next_gen);
+            self.in_flight_generation = self
+                .spawn_decode_job(req, next_gen, span)
+                .then_some(next_gen);
             return false;
         }
 
@@ -363,7 +487,12 @@ impl WallpaperRenderer {
         out
     }
 
-    fn spawn_decode_job(&self, req: WallpaperRequest, job_gen: u64) -> bool {
+    fn spawn_decode_job(
+        &self,
+        req: WallpaperRequest,
+        job_gen: u64,
+        span: Option<WallpaperSpanJob>,
+    ) -> bool {
         let latest_gen = Arc::clone(&self.generation);
         let active_workers = Arc::clone(&self.active_workers);
         let tx = self.tx.clone();
@@ -377,13 +506,35 @@ impl WallpaperRenderer {
                 if latest_gen.load(Ordering::Acquire) != job_gen {
                     return;
                 }
-                let decoded = match decode_and_fit_wallpaper(
-                    &req.path,
-                    req.output.fit,
-                    req.output.width,
-                    req.output.height,
-                    req.output.bg_rgba,
-                ) {
+                let result = match span {
+                    Some(job) => {
+                        let shared_src = match job.shared_cell {
+                            Some(cell) => cell
+                                .get_or_init(|| decode_source_rgba(&req.path).ok().map(Arc::new))
+                                .clone(),
+                            None => decode_source_rgba(&req.path).ok().map(Arc::new),
+                        };
+                        match shared_src {
+                            Some(src) => Ok(fit_span_rgba_to_output(
+                                &src,
+                                job.spec,
+                                req.output.fit,
+                                req.output.width,
+                                req.output.height,
+                                req.output.bg_rgba,
+                            )),
+                            None => Err(format!("decode {}", req.path.display())),
+                        }
+                    }
+                    None => decode_and_fit_wallpaper(
+                        &req.path,
+                        req.output.fit,
+                        req.output.width,
+                        req.output.height,
+                        req.output.bg_rgba,
+                    ),
+                };
+                let decoded = match result {
                     Ok(rgba) => Some(DecodedWallpaper {
                         width: req.output.width,
                         height: req.output.height,
@@ -424,16 +575,7 @@ impl WallpaperRenderer {
 /// # Errors
 /// Returns an error description if the image cannot be opened, exceeds safe limits, or fails to
 /// decode.
-pub fn decode_and_fit_wallpaper(
-    path: &Path,
-    fit: WallpaperFit,
-    out_w: u32,
-    out_h: u32,
-    bg_rgba: [u8; 4],
-) -> Result<Vec<u8>, String> {
-    let out_w = out_w.clamp(1, MAX_OUTPUT_EDGE);
-    let out_h = out_h.clamp(1, MAX_OUTPUT_EDGE);
-
+pub fn decode_source_rgba(path: &Path) -> Result<RgbaImage, String> {
     let mut reader = ImageReader::open(path)
         .map_err(|err| format!("open {}: {err}", path.display()))?
         .with_guessed_format()
@@ -447,8 +589,74 @@ pub fn decode_and_fit_wallpaper(
     let decoded = reader
         .decode()
         .map_err(|err| format!("decode {}: {err}", path.display()))?;
-    let src = decoded.to_rgba8();
+    Ok(decoded.to_rgba8())
+}
+
+pub fn decode_and_fit_wallpaper(
+    path: &Path,
+    fit: WallpaperFit,
+    out_w: u32,
+    out_h: u32,
+    bg_rgba: [u8; 4],
+) -> Result<Vec<u8>, String> {
+    let out_w = out_w.clamp(1, MAX_OUTPUT_EDGE);
+    let out_h = out_h.clamp(1, MAX_OUTPUT_EDGE);
+    let src = decode_source_rgba(path)?;
     Ok(fit_rgba_to_output(&src, fit, out_w, out_h, bg_rgba))
+}
+
+#[must_use]
+pub fn fit_span_rgba_to_output(
+    src: &RgbaImage,
+    span: WallpaperSpanSpec,
+    fit: WallpaperFit,
+    out_w: u32,
+    out_h: u32,
+    bg_rgba: [u8; 4],
+) -> Vec<u8> {
+    let output = WallpaperOutput {
+        width: out_w.clamp(1, MAX_OUTPUT_EDGE),
+        height: out_h.clamp(1, MAX_OUTPUT_EDGE),
+        fit,
+        bg_rgba,
+    };
+    let (out_w, out_h) = (output.width, output.height);
+    let Some(slice) = compute_span_slice_from_crop(
+        span.output_crop,
+        span.bbox_size,
+        (src.width(), src.height()),
+        fit,
+    ) else {
+        return output.solid_rgba();
+    };
+    let (sx, sy, sw, sh) = normalized_to_pixel_rect(slice.src_crop, src.width(), src.height());
+    let cropped = image::imageops::crop_imm(src, sx, sy, sw, sh).to_image();
+    let (dx, dy, dw, dh) = normalized_to_pixel_rect(slice.dst_rect, out_w, out_h);
+    let filter = if sw > dw.saturating_mul(2) || sh > dh.saturating_mul(2) {
+        FilterType::Triangle
+    } else {
+        FilterType::CatmullRom
+    };
+    let resized = if sw == dw && sh == dh {
+        cropped
+    } else {
+        image::imageops::resize(&cropped, dw, dh, filter)
+    };
+    if dx == 0 && dy == 0 && dw == out_w && dh == out_h {
+        return resized.into_raw();
+    }
+    output.blit_at(&resized, dx, dy)
+}
+
+fn normalized_to_pixel_rect(rect: NormalizedRect, max_w: u32, max_h: u32) -> (u32, u32, u32, u32) {
+    let max_w = max_w.max(1);
+    let max_h = max_h.max(1);
+    let r = rect.clamped();
+    let x = ((f64::from(r.x) * f64::from(max_w)).round() as u32).min(max_w - 1);
+    let y = ((f64::from(r.y) * f64::from(max_h)).round() as u32).min(max_h - 1);
+    let w = ((f64::from(r.width) * f64::from(max_w)).round() as u32).clamp(1, max_w - x);
+    let h = ((f64::from(r.height) * f64::from(max_h)).round() as u32).clamp(1, max_h - y);
+    (x, y, w, h)
 }
 
 /// Pure RGBA8 scaling/cropping helper implementing [`WallpaperFit`] into exact `(out_w, out_h)`.
@@ -529,6 +737,27 @@ impl WallpaperOutput {
         let mut dst = vec![0u8; (self.width as usize) * (self.height as usize) * 4];
         for px in dst.as_chunks_mut::<4>().0 {
             *px = self.bg_rgba;
+        }
+        dst
+    }
+
+    fn blit_at(self, src: &RgbaImage, dst_x: u32, dst_y: u32) -> Vec<u8> {
+        let mut dst = self.solid_rgba();
+        let (out_w, out_h) = (self.width, self.height);
+        let sw = src.width();
+        let sh = src.height();
+        let copy_w = sw.min(out_w.saturating_sub(dst_x)) as usize;
+        let copy_h = sh.min(out_h.saturating_sub(dst_y)) as usize;
+        let src_raw = src.as_raw();
+        let src_stride = (sw as usize) * 4;
+        let dst_stride = (out_w as usize) * 4;
+        let row_bytes = copy_w * 4;
+        let dx = (dst_x as usize) * 4;
+        for row in 0..copy_h {
+            let s_start = row * src_stride;
+            let d_start = (dst_y as usize + row) * dst_stride + dx;
+            dst[d_start..d_start + row_bytes]
+                .copy_from_slice(&src_raw[s_start..s_start + row_bytes]);
         }
         dst
     }
@@ -781,5 +1010,66 @@ mod tests {
         assert_eq!(renderer.settled_generation(), None);
         let _ = renderer.sync(Some(&path), WallpaperFit::Cover, 32, 32, bg);
         assert_eq!(renderer.generation.load(Ordering::Acquire), 2);
+    }
+
+    #[test]
+    fn span_crop_splits_wide_image_accurately_and_shared_cache_decodes_once_then_releases() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wide_path = dir.path().join("wide.png");
+        let img = RgbaImage::from_fn(200, 100, |x, _| {
+            if x < 100 {
+                image::Rgba([220, 40, 40, 255])
+            } else {
+                image::Rgba([40, 80, 230, 255])
+            }
+        });
+        img.save(&wide_path).expect("save wide.png");
+
+        let left_span = WallpaperSpanSpec {
+            output_crop: NormalizedRect::new(0.0, 0.0, 0.5, 1.0),
+            bbox_size: (200.0, 100.0),
+        };
+        let right_span = WallpaperSpanSpec {
+            output_crop: NormalizedRect::new(0.5, 0.0, 0.5, 1.0),
+            bbox_size: (200.0, 100.0),
+        };
+        let bg = [10, 10, 10, 255];
+
+        let left_px = fit_span_rgba_to_output(&img, left_span, WallpaperFit::Cover, 32, 32, bg);
+        let right_px = fit_span_rgba_to_output(&img, right_span, WallpaperFit::Cover, 32, 32, bg);
+        assert!(left_px[0] > 180 && left_px[2] < 80, "left half must be red");
+        assert!(
+            right_px[2] > 180 && right_px[0] < 80,
+            "right half must be blue"
+        );
+
+        let shared = SharedSpanImage::new();
+        let cell_a = shared.prepare(&wide_path, 7);
+        let cell_b = shared.prepare(&wide_path, 7);
+        assert!(Arc::ptr_eq(&cell_a, &cell_b));
+
+        let decodes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let d_a = Arc::clone(&decodes);
+        let d_b = Arc::clone(&decodes);
+        let p_a = wide_path.clone();
+        let p_b = wide_path.clone();
+        let t_a = thread::spawn(move || {
+            cell_a.get_or_init(|| {
+                d_a.fetch_add(1, Ordering::AcqRel);
+                decode_source_rgba(&p_a).ok().map(Arc::new)
+            });
+        });
+        let t_b = thread::spawn(move || {
+            cell_b.get_or_init(|| {
+                d_b.fetch_add(1, Ordering::AcqRel);
+                decode_source_rgba(&p_b).ok().map(Arc::new)
+            });
+        });
+        t_a.join().expect("join a");
+        t_b.join().expect("join b");
+        assert_eq!(decodes.load(Ordering::Acquire), 1);
+        assert!(shared.has_cached_image());
+        assert!(shared.release());
+        assert!(!shared.has_cached_image());
     }
 }

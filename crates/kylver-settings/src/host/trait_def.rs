@@ -17,7 +17,9 @@ use kylver_tokens::hdr::{
     CaptureHdrConfig, CaptureHdrPatch, HdrContentPatch, OutputHdrConfig, OutputHdrPatch,
     ResolvedWindowHdr, SdrToHdrPatch, WindowHdrRule,
 };
-use kylver_tokens::{InputConfig, ThemeOverride, ThemeSnapshot, ThemeTone, WallpaperFit};
+use kylver_tokens::{
+    InputConfig, ThemeOverride, ThemeSnapshot, ThemeTone, WallpaperFit, WallpaperMode,
+};
 use serde_json::Value;
 use std::path::Path;
 
@@ -107,11 +109,15 @@ settings_host! {
         /// Returns a human-readable error string if persisting or notifying the compositor fails.
         fn set_wallpaper_fit(&self, fit: WallpaperFit) -> Result<(), String>;
 
+        fn set_wallpaper_mode(&self, mode: WallpaperMode) -> Result<(), String>;
+
         /// Clears the active theme's wallpaper back to the solid `surface.base` backdrop.
         ///
         /// # Errors
         /// Returns a human-readable error string if clearing fails.
         fn clear_wallpaper(&self) -> Result<(), String>;
+
+        fn clear_output_wallpaper(&self, output: &str) -> Result<(), String>;
 
         /// Opens the interactive `kylver-shell` wallpaper picker modal.
         ///

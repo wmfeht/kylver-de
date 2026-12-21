@@ -31,6 +31,101 @@ impl ThemeStore {
     ///
     /// # Errors
     /// Returns [`TokenError::InvalidToml`] or [`TokenError::Io`] on write failure.
+    #[must_use]
+    pub fn wallpaper_state(&self) -> WallpaperState {
+        self.wallpaper_state_path
+            .as_deref()
+            .map(WallpaperState::load_from_file)
+            .unwrap_or_default()
+    }
+
+    pub fn persist_user_wallpaper_entry(
+        &self,
+        theme_slug: &str,
+        mutate: impl FnOnce(&mut ThemeWallpaperSelection),
+    ) -> Result<(), TokenError> {
+        let Some(state_path) = self.wallpaper_state_path.as_deref() else {
+            return Ok(());
+        };
+        let slug = normalize_theme_slug(theme_slug);
+        if slug.is_empty() {
+            return Ok(());
+        }
+        let mut state = WallpaperState::load_from_file(state_path);
+        let entry = state.themes.entry(slug.clone()).or_default();
+        mutate(entry);
+        if entry.is_empty() {
+            state.themes.remove(&slug);
+        }
+        state.save_to_file(state_path)
+    }
+
+    pub fn persist_user_wallpaper_mode(
+        &self,
+        theme_slug: &str,
+        mode: WallpaperMode,
+    ) -> Result<(), TokenError> {
+        self.persist_user_wallpaper_entry(theme_slug, |entry| {
+            entry.mode = mode;
+        })
+    }
+
+    pub fn persist_user_span_wallpaper(
+        &self,
+        theme_slug: &str,
+        path: Option<&str>,
+        fit: Option<WallpaperFit>,
+    ) -> Result<(), TokenError> {
+        self.persist_user_wallpaper_entry(theme_slug, |entry| {
+            match path.map(str::trim).filter(|p| !p.is_empty()) {
+                Some(p) => {
+                    let effective_fit = fit
+                        .or_else(|| entry.span.as_ref().map(|s| s.fit))
+                        .unwrap_or(entry.fit);
+                    entry.span = Some(crate::wallpaper::WallpaperImage {
+                        path: p.to_owned(),
+                        fit: effective_fit,
+                    });
+                }
+                None => {
+                    entry.span = None;
+                }
+            }
+        })
+    }
+
+    pub fn persist_user_output_wallpaper(
+        &self,
+        theme_slug: &str,
+        selector: MonitorSelector,
+        path: Option<&str>,
+        fit: Option<WallpaperFit>,
+    ) -> Result<(), TokenError> {
+        let selector = selector.normalized();
+        if selector.is_empty() {
+            return Ok(());
+        }
+        self.persist_user_wallpaper_entry(theme_slug, |entry| {
+            match path.map(str::trim).filter(|p| !p.is_empty()) {
+                Some(p) => {
+                    let effective_fit = fit
+                        .or_else(|| {
+                            entry
+                                .outputs
+                                .iter()
+                                .find(|e| e.monitor == selector)
+                                .map(|e| e.fit)
+                        })
+                        .unwrap_or(entry.fit);
+                    entry.set_output(selector, p.to_owned(), effective_fit);
+                }
+                None => {
+                    entry.remove_output(|existing| existing == &selector);
+                }
+            }
+        })
+    }
+
     pub fn persist_user_wallpaper(
         &self,
         theme_slug: &str,

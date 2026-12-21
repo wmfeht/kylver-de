@@ -256,3 +256,109 @@ fn snapshot_reports_independent_per_output_workspaces_and_layouts() {
             .active
     );
 }
+
+#[test]
+fn wallpaper_status_excludes_disabled_clamshell_and_mirrors_inherit_source_slice() {
+    let (_display, mut state) = test_state("kylver-wp-clamshell-mirror", Size::new(1920, 1080));
+    let _dp1 = state.add_output(OutputSummary {
+        name: "DP-1".to_owned(),
+        width: 1920,
+        height: 1080,
+        refresh_mhz: 60_000,
+        scale_120: 120,
+        x: 0,
+        y: 0,
+        enabled: true,
+        ..OutputSummary::default()
+    });
+    let dp2 = state.add_output(OutputSummary {
+        name: "DP-2".to_owned(),
+        width: 1920,
+        height: 1080,
+        refresh_mhz: 60_000,
+        scale_120: 120,
+        x: 1920,
+        y: 0,
+        enabled: true,
+        ..OutputSummary::default()
+    });
+    let mirror = state.add_output(OutputSummary {
+        name: "HDMI-A-1".to_owned(),
+        width: 1920,
+        height: 1080,
+        refresh_mhz: 60_000,
+        scale_120: 120,
+        mirror_of: Some("DP-2".to_owned()),
+        enabled: true,
+        ..OutputSummary::default()
+    });
+    // Simulate clamshell disabling the primary internal panel (`kylver-0`).
+    let primary = state.primary_output().expect("primary").id;
+    state
+        .outputs
+        .get_mut(primary)
+        .expect("primary mut")
+        .info
+        .enabled = false;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let wp = tmp.path().join("pano.png");
+    let wp_override = tmp.path().join("override.png");
+    std::fs::write(&wp, b"fake").expect("write wp");
+    std::fs::write(&wp_override, b"fake").expect("write override");
+    let wp_state_path = tmp.path().join("wallpapers.toml");
+    state.theme_store = kylver_tokens::ThemeStore::load_from_paths_full(
+        None,
+        Some(tmp.path().join("theme.toml")),
+        Vec::new(),
+        Some(wp_state_path),
+        Vec::new(),
+    );
+
+    let wp_path = wp.to_string_lossy().into_owned();
+    let _ = state
+        .set_wallpaper_targeted(
+            &wp_path,
+            None,
+            None,
+            Some(kylver_tokens::WallpaperMode::Span),
+        )
+        .expect("set span wallpaper");
+
+    let dp2_wp = state.resolved_output_wallpaper(dp2);
+    let mirror_wp = state.resolved_output_wallpaper(mirror);
+    assert_eq!(dp2_wp.source, kylver_core::WallpaperSource::Span);
+    assert_eq!(mirror_wp.source, kylver_core::WallpaperSource::Mirror);
+    assert_eq!(mirror_wp.crop, dp2_wp.crop);
+    assert_eq!(mirror_wp.path, dp2_wp.path);
+    assert_eq!(
+        dp2_wp.crop,
+        Some(kylver_tokens::NormalizedRect::new(0.5, 0.0, 0.5, 1.0))
+    );
+
+    let snap = state.compositor_snapshot();
+    assert_eq!(snap.wallpaper_mode, kylver_tokens::WallpaperMode::Span);
+    let status = state.wallpaper_status_json();
+    let outputs = status["outputs"].as_array().expect("outputs array");
+    assert!(outputs.iter().all(|o| o["name"] != "kylver-0"));
+
+    // Per-monitor override + clear reverts to fallback.
+    let _ = state.set_wallpaper_mode(kylver_tokens::WallpaperMode::PerMonitor);
+    let _ = state
+        .set_wallpaper_targeted(&wp_path, None, Some("all"), None)
+        .expect("set fallback");
+    let ov_path = wp_override.to_string_lossy().into_owned();
+    let _ = state
+        .set_wallpaper_targeted(&ov_path, None, Some("DP-2"), None)
+        .expect("set dp2 override");
+    assert_eq!(
+        state.resolved_output_wallpaper(dp2).source,
+        kylver_core::WallpaperSource::Override
+    );
+    let _ = state
+        .clear_wallpaper_targeted(Some("DP-2"))
+        .expect("clear dp2 override");
+    let reverted = state.resolved_output_wallpaper(dp2);
+    assert_eq!(reverted.source, kylver_core::WallpaperSource::Fallback);
+    assert_eq!(reverted.path.as_deref(), Some(wp_path.as_str()));
+}

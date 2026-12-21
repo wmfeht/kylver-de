@@ -597,3 +597,64 @@ fn effective_scale_120_prefers_fractional_scale_and_falls_back_to_output_scale()
     assert_eq!(effective_scale_120(Some(30), 1), 60);
     assert_eq!(effective_scale_120(Some(2400), 1), 1200);
 }
+
+#[test]
+fn lock_wallpaper_cache_shares_single_decode_and_crops_span_slices_within_caps() {
+    let tmp = TempDir::new().expect("tempdir");
+    let wide_path = tmp.path().join("span.png");
+    let img = ImageBuffer::from_fn(800, 400, |x, _| {
+        if x < 400 {
+            Rgba([220u8, 40, 40, 255])
+        } else {
+            Rgba([30u8, 80, 230, 255])
+        }
+    });
+    img.save(&wide_path).expect("save span.png");
+
+    let mut cfg = LockRuntimeConfig::default();
+    let status = serde_json::json!({
+        "mode": "span",
+        "outputs": [
+            {
+                "name": "DP-1",
+                "path": wide_path.to_string_lossy(),
+                "fit": "cover",
+                "crop": { "x": 0.0, "y": 0.0, "width": 0.5, "height": 1.0 },
+                "bbox": { "width": 3840.0, "height": 1080.0 }
+            },
+            {
+                "name": "DP-2",
+                "path": wide_path.to_string_lossy(),
+                "fit": "cover",
+                "crop": { "x": 0.5, "y": 0.0, "width": 0.5, "height": 1.0 },
+                "bbox": { "width": 3840.0, "height": 1080.0 }
+            }
+        ]
+    });
+    cfg.apply_wallpaper_status_json(&status);
+    assert_eq!(cfg.output_wallpapers.len(), 2);
+
+    let mut cache = LockWallpaperCache::from_output_map(
+        cfg.output_wallpapers
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
+    );
+    let left_blur = cache
+        .prepare_for_output("DP-1", 3840, 2160, true)
+        .expect("DP-1 blurred slice");
+    let right_blur = cache
+        .prepare_for_output("DP-2", 3840, 2160, true)
+        .expect("DP-2 blurred slice");
+    assert_eq!(cache.decoded_source_count(), 1);
+    assert_blur_bounds(&left_blur);
+    assert_blur_bounds(&right_blur);
+    assert!(left_blur.rgba[0] > 180 && left_blur.rgba[2] < 80);
+    assert!(right_blur.rgba[2] > 180 && right_blur.rgba[0] < 80);
+
+    let left_unblurred = cache
+        .prepare_for_output("DP-1", 3840, 2160, false)
+        .expect("DP-1 unblurred slice");
+    assert!(left_unblurred.width <= MAX_UNBLURRED_WALLPAPER_WIDTH);
+    assert!(left_unblurred.height <= MAX_UNBLURRED_WALLPAPER_HEIGHT);
+}

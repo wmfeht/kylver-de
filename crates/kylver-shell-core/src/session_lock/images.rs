@@ -7,9 +7,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use image::{GenericImageView, ImageReader, Limits as ImageLimits};
+use kylver_tokens::{NormalizedRect, WallpaperFit, compute_span_slice_from_crop};
 use rune::Pixels;
 
-use super::is_valid_lock_configure_dimensions;
+use super::{LockOutputWallpaper, is_valid_lock_configure_dimensions};
 
 /// Maximum wallpaper file size accepted on disk (64 MiB) to guard against image bombs.
 pub const MAX_WALLPAPER_FILE_BYTES: u64 = 64 * 1024 * 1024;
@@ -102,7 +103,7 @@ pub fn is_video_extension(path: &Path) -> bool {
 #[derive(Default)]
 pub struct WallpaperBackdrop {
     source_path: Option<PathBuf>,
-    decoded: Option<image::DynamicImage>,
+    decoded: Option<Arc<image::DynamicImage>>,
     scaled_cache: HashMap<(u32, u32, bool), Arc<RgbaImageBuffer>>,
     cache_order: VecDeque<(u32, u32, bool)>,
 }
@@ -124,9 +125,21 @@ impl WallpaperBackdrop {
         if !WALLPAPER_LIMITS.accepts_file(&p) || is_video_extension(&p) {
             return Self::empty();
         }
-        let decoded = WALLPAPER_LIMITS.decode(&p);
+        let decoded = WALLPAPER_LIMITS.decode(&p).map(Arc::new);
         Self {
             source_path: Some(p),
+            decoded,
+            scaled_cache: HashMap::new(),
+            cache_order: VecDeque::new(),
+        }
+    }
+
+    pub fn from_decoded(
+        source_path: Option<PathBuf>,
+        decoded: Option<Arc<image::DynamicImage>>,
+    ) -> Self {
+        Self {
+            source_path,
             decoded,
             scaled_cache: HashMap::new(),
             cache_order: VecDeque::new(),
@@ -172,26 +185,100 @@ impl WallpaperBackdrop {
         height: u32,
         blur: bool,
     ) -> Option<Arc<RgbaImageBuffer>> {
+        self.get_or_prepare_with_spec(width, height, blur, WallpaperFit::Cover, None, None)
+    }
+
+    pub fn get_or_prepare_with_spec(
+        &mut self,
+        width: u32,
+        height: u32,
+        blur: bool,
+        fit: WallpaperFit,
+        span_crop: Option<NormalizedRect>,
+        span_bbox_size: Option<(f64, f64)>,
+    ) -> Option<Arc<RgbaImageBuffer>> {
         let target = WallpaperTarget::new(width, height)?;
+        let use_fast_key = fit == WallpaperFit::Cover && span_crop.is_none();
         let key = (width, height, blur);
-        if let Some(existing) = self.scaled_cache.get(&key) {
+        if use_fast_key && let Some(existing) = self.scaled_cache.get(&key) {
             return Some(Arc::clone(existing));
         }
         let img = self.decoded.as_ref()?;
-        let prepared = if blur {
-            Arc::new(target.blurred(img)?)
-        } else {
-            Arc::new(target.unblurred(img)?)
-        };
-        while self.scaled_cache.len() >= MAX_WALLPAPER_CACHE_ENTRIES {
-            if let Some(oldest) = self.cache_order.pop_front() {
-                self.scaled_cache.remove(&oldest);
-            } else {
-                break;
+        let prepared = Arc::new(target.prepare(img, blur, fit, span_crop, span_bbox_size)?);
+        if use_fast_key {
+            while self.scaled_cache.len() >= MAX_WALLPAPER_CACHE_ENTRIES {
+                if let Some(oldest) = self.cache_order.pop_front() {
+                    self.scaled_cache.remove(&oldest);
+                } else {
+                    break;
+                }
             }
+            self.scaled_cache.insert(key, Arc::clone(&prepared));
+            self.cache_order.push_back(key);
         }
-        self.scaled_cache.insert(key, Arc::clone(&prepared));
-        self.cache_order.push_back(key);
+        Some(prepared)
+    }
+}
+
+#[derive(Default)]
+pub struct LockWallpaperCache {
+    decoded_by_path: HashMap<PathBuf, Option<Arc<image::DynamicImage>>>,
+    specs: HashMap<String, LockOutputWallpaper>,
+    prepared: HashMap<(String, u32, u32, bool), Arc<RgbaImageBuffer>>,
+}
+
+impl LockWallpaperCache {
+    #[must_use]
+    pub fn from_output_map(specs: HashMap<String, LockOutputWallpaper>) -> Self {
+        Self {
+            decoded_by_path: HashMap::new(),
+            specs,
+            prepared: HashMap::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn has_output(&self, output_name: &str) -> bool {
+        self.specs.contains_key(output_name)
+    }
+
+    #[must_use]
+    pub fn decoded_source_count(&self) -> usize {
+        self.decoded_by_path.len()
+    }
+
+    pub fn prepare_for_output(
+        &mut self,
+        output_name: &str,
+        width: u32,
+        height: u32,
+        blur: bool,
+    ) -> Option<Arc<RgbaImageBuffer>> {
+        let spec = self.specs.get(output_name)?.clone();
+        let target = WallpaperTarget::new(width, height)?;
+        let cache_key = (output_name.to_owned(), width, height, blur);
+        if let Some(existing) = self.prepared.get(&cache_key) {
+            return Some(Arc::clone(existing));
+        }
+        let canon = std::fs::canonicalize(&spec.path).unwrap_or_else(|_| spec.path.clone());
+        let decoded = self
+            .decoded_by_path
+            .entry(canon.clone())
+            .or_insert_with(|| {
+                if !WALLPAPER_LIMITS.accepts_file(&canon) || is_video_extension(&canon) {
+                    return None;
+                }
+                WALLPAPER_LIMITS.decode(&canon).map(Arc::new)
+            })
+            .as_ref()?;
+        let prepared = Arc::new(target.prepare(
+            decoded,
+            blur,
+            spec.fit,
+            spec.span_crop,
+            spec.span_bbox_size,
+        )?);
+        self.prepared.insert(cache_key, Arc::clone(&prepared));
         Some(prepared)
     }
 }
@@ -283,12 +370,55 @@ impl WallpaperTarget {
         (w, h)
     }
 
-    fn blurred(&self, img: &image::DynamicImage) -> Option<RgbaImageBuffer> {
-        let cropped = self.center_crop(img)?;
+    fn prepare(
+        &self,
+        img: &image::DynamicImage,
+        blur: bool,
+        fit: WallpaperFit,
+        span_crop: Option<NormalizedRect>,
+        span_bbox_size: Option<(f64, f64)>,
+    ) -> Option<RgbaImageBuffer> {
+        let cropped = if let Some(crop) = span_crop {
+            self.crop_for_span(img, crop, span_bbox_size, fit)?
+        } else if fit == WallpaperFit::Stretch {
+            img.clone()
+        } else {
+            self.center_crop(img)?
+        };
+        if blur {
+            self.blur_image(&cropped)
+        } else {
+            self.bound_image(&cropped)
+        }
+    }
 
-        // Downscale to compact blur resolution (`<= 480×270`, `< 1 MiB`) preserving target aspect
-        // ratio so the 3-pass separable box blur stays isotropic and Rune uploads a tiny image that
-        // the GPU upscales smoothly via `SurfaceFit::Fill` instead of CPU-upscaling to 4K.
+    fn crop_for_span(
+        &self,
+        img: &image::DynamicImage,
+        output_crop: NormalizedRect,
+        bbox_size: Option<(f64, f64)>,
+        fit: WallpaperFit,
+    ) -> Option<image::DynamicImage> {
+        let (src_w, src_h) = img.dimensions();
+        if src_w == 0 || src_h == 0 {
+            return None;
+        }
+        let src_crop = match bbox_size {
+            Some(bbox) => {
+                compute_span_slice_from_crop(output_crop, bbox, (src_w, src_h), fit)?.src_crop
+            }
+            None => output_crop.clamped(),
+        };
+        let cx = ((f64::from(src_crop.x) * f64::from(src_w)).round() as u32).min(src_w - 1);
+        let cy = ((f64::from(src_crop.y) * f64::from(src_h)).round() as u32).min(src_h - 1);
+        let cw =
+            ((f64::from(src_crop.width) * f64::from(src_w)).round() as u32).clamp(1, src_w - cx);
+        let ch =
+            ((f64::from(src_crop.height) * f64::from(src_h)).round() as u32).clamp(1, src_h - cy);
+        Some(img.crop_imm(cx, cy, cw, ch))
+    }
+
+    fn blur_image(&self, cropped: &image::DynamicImage) -> Option<RgbaImageBuffer> {
         let min_scale = (64.0 / f64::from(self.width)).min(1.0);
         let (small_w, small_h) = self.fit_within_bounds_preserving_aspect(
             0.25_f64.max(min_scale),
@@ -314,8 +444,7 @@ impl WallpaperTarget {
         })
     }
 
-    fn unblurred(&self, img: &image::DynamicImage) -> Option<RgbaImageBuffer> {
-        let cropped = self.center_crop(img)?;
+    fn bound_image(&self, cropped: &image::DynamicImage) -> Option<RgbaImageBuffer> {
         let (out_w, out_h) = self.fit_within_bounds_preserving_aspect(
             1.0,
             (

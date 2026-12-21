@@ -535,8 +535,12 @@ fn build_native_locker(cli: &Cli) -> (NativeSessionLocker, String) {
         None
     };
 
-    let runtime_cfg = LockRuntimeConfig::from_system(theme_tokens, shell_cfg.lock, battery, None)
-        .with_decoration(decoration);
+    let mut runtime_cfg =
+        LockRuntimeConfig::from_system(theme_tokens, shell_cfg.lock, battery, None)
+            .with_decoration(decoration);
+    if !cli.no_watchers {
+        runtime_cfg.apply_wallpaper_status_from_ipc();
+    }
     let locker = NativeSessionLocker::with_authenticator(authenticator, runtime_cfg)
         .with_view(lock_screen_view)
         .with_font_setup(lock_screen_font_setup());

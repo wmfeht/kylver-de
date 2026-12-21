@@ -22,12 +22,13 @@ use std::sync::{Arc, RwLock};
 
 use crate::color::Rgba;
 use crate::error::TokenError;
+use crate::monitor::MonitorSelector;
 use crate::paths::{XdgEnv, kylver_data_dirs, kylver_data_file_candidates};
 use crate::presets::{BUNDLED_PRESET_NAMES, DEFAULT_PRESET_NAME, preset_by_name};
 use crate::tokens::{MAX_WINDOW_GAP, SemanticTokens, clamp_roundness};
 use crate::wallpaper::{
-    WallpaperFit, WallpaperState, default_wallpaper_dirs, default_wallpaper_dirs_with_env,
-    user_wallpaper_state_path,
+    ThemeWallpaperSelection, WallpaperFit, WallpaperMode, WallpaperState, default_wallpaper_dirs,
+    default_wallpaper_dirs_with_env, user_wallpaper_state_path,
 };
 
 pub use layers::{
@@ -105,15 +106,12 @@ impl ThemeOverride {
     }
 }
 
-/// Immutable snapshot of the resolved theme published atomically by [`ThemeStore`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct ThemeSnapshot {
-    /// Resolved semantic design tokens.
     pub tokens: SemanticTokens,
-    /// Monotonically increasing revision counter bumped on every reload or update.
     pub revision: u64,
-    /// Active built-in preset slug (`"kylver"` by default).
     pub active_preset: String,
+    pub wallpaper_config: ThemeWallpaperSelection,
 }
 
 /// Thread-safe, atomic theme store supporting lock-light reads, named personal themes, live TOML
@@ -145,6 +143,7 @@ impl ThemeStore {
             tokens: normalized,
             revision: 1,
             active_preset,
+            wallpaper_config: ThemeWallpaperSelection::default(),
         });
         let env = XdgEnv::from_env();
         let system_paths = kylver_data_file_candidates(&env, "theme.toml");
@@ -379,6 +378,7 @@ impl ThemeStore {
             tokens: loaded.tokens,
             revision: guard.revision.saturating_add(1),
             active_preset: loaded.active_preset,
+            wallpaper_config: loaded.wallpaper_config,
         });
         *guard = Arc::clone(&next);
         next
@@ -396,10 +396,18 @@ impl ThemeStore {
         let active_preset = ov
             .apply_to_with_dirs(&mut tokens, &self.themes_dirs)
             .unwrap_or_else(|| guard.active_preset.clone());
+        let mut wallpaper_config = guard.wallpaper_config.clone();
+        if let Some(ref wp) = ov.wallpaper {
+            wallpaper_config.path = wp.trim().to_owned();
+        }
+        if let Some(fit) = ov.wallpaper_fit {
+            wallpaper_config.fit = fit;
+        }
         let next = Arc::new(ThemeSnapshot {
             tokens,
             revision: guard.revision.saturating_add(1),
             active_preset,
+            wallpaper_config,
         });
         *guard = Arc::clone(&next);
         next
@@ -414,13 +422,15 @@ impl ThemeStore {
         let Some((slug, mut tokens)) = self.resolve_theme(name) else {
             return Err(TokenError::UnknownPreset(name.to_owned()));
         };
+        let mut wallpaper_config = ThemeWallpaperSelection::default();
         if let Some(state_path) = self.wallpaper_state_path.as_deref() {
             let state = WallpaperState::load_from_file(state_path);
-            if let Some(entry) = state.get(&slug)
-                && !entry.path.trim().is_empty()
-            {
-                tokens.wallpaper = Some(entry.path.clone());
-                tokens.wallpaper_fit = entry.fit;
+            if let Some(entry) = state.get(&slug) {
+                wallpaper_config = entry.clone();
+                if let Some((path, fit)) = entry.default_image() {
+                    tokens.wallpaper = Some(path.to_owned());
+                    tokens.wallpaper_fit = fit;
+                }
             }
         }
         let mut guard = self
@@ -431,6 +441,7 @@ impl ThemeStore {
             tokens: tokens.normalized(),
             revision: guard.revision.saturating_add(1),
             active_preset: slug,
+            wallpaper_config,
         });
         *guard = Arc::clone(&next);
         Ok(next)
@@ -452,6 +463,7 @@ impl ThemeStore {
             tokens: normalized,
             revision: guard.revision.saturating_add(1),
             active_preset,
+            wallpaper_config: guard.wallpaper_config.clone(),
         });
         *guard = Arc::clone(&next);
         next

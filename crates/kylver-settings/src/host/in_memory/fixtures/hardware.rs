@@ -198,6 +198,8 @@ fn external_display() -> OutputSummary {
         active_workspace: 2,
         active_layout: String::new(),
         workspaces: Vec::new(),
+        wallpaper: None,
+        wallpaper_fit: None,
         gamma_controlled: false,
         vrr: VrrMode::Off,
         vrr_capable: true,

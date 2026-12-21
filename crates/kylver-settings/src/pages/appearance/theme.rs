@@ -5,14 +5,16 @@ use std::rc::Rc;
 
 use kylver_kit::{IconName, KylverLook, bounded_scroll_with_bar, to_rune_color};
 use kylver_services::EditorTarget;
-use kylver_tokens::{SemanticTokens, SurfaceEffectsOverride, WallpaperFit, format_wallpaper_label};
+use kylver_tokens::{
+    SemanticTokens, SurfaceEffectsOverride, WallpaperFit, WallpaperMode, format_wallpaper_label,
+};
 use rune::{Align, Color, Cursor, El, ScrollSpec, Tx, col, el, row, text};
 
 use crate::controls::{
     BadgeTone, ChoiceOption, ChoiceSpec, PickHandler, RowSpec, action_button, badge_pill,
     body_font, card_surface, choice_menu, group_card, icon_button, option_row, panel_border,
     row_desc_font, row_title_font, search_field, section_heading_font, segmented_toggles,
-    settings_bar_look, switch_row,
+    segmented_toggles_owned, settings_bar_look, switch_row,
 };
 
 use crate::host::{ThemeCatalogEntry, format_theme_display_name};
@@ -46,8 +48,10 @@ pub(super) fn theme_card_section(
     if matches(VARIANT_KEYWORDS) {
         rows.push(Some(theme_variant(state, look)));
     }
-    if matches("desktop wallpaper background image fit cover contain stretch center picker clear") {
-        rows.push(Some(wallpaper(look, tokens)));
+    if matches(
+        "desktop wallpaper background image fit cover contain stretch center mode same per-monitor span output picker clear",
+    ) {
+        rows.push(Some(wallpaper(state, look, tokens)));
     }
     if matches("window decoration pack ssd chrome border titlebar luau") {
         rows.push(Some(decoration(state, look, menu_layer)));
@@ -187,15 +191,100 @@ fn wallpaper_fit(look: &KylverLook, fit: WallpaperFit) -> El {
     )
 }
 
-fn wallpaper(look: &KylverLook, tokens: &SemanticTokens) -> El {
-    let wp_label = tokens
-        .wallpaper
-        .as_deref()
-        .map(|p| format_wallpaper_label(std::path::Path::new(p)))
-        .unwrap_or_else(|| "Solid theme backdrop".to_owned());
-    let has_wp = tokens.wallpaper.is_some();
+fn wallpaper_mode_toggle(look: &KylverLook, mode: WallpaperMode) -> El {
+    segmented_toggles(
+        look,
+        "appearance-wallpaper-mode",
+        vec![
+            (
+                "Same",
+                mode == WallpaperMode::Same,
+                Rc::new(|s: &mut SettingsState, _: &mut Tx| {
+                    s.set_wallpaper_mode(WallpaperMode::Same);
+                }) as PickHandler,
+            ),
+            (
+                "Per Monitor",
+                mode == WallpaperMode::PerMonitor,
+                Rc::new(|s: &mut SettingsState, _: &mut Tx| {
+                    s.set_wallpaper_mode(WallpaperMode::PerMonitor);
+                }),
+            ),
+            (
+                "Span",
+                mode == WallpaperMode::Span,
+                Rc::new(|s: &mut SettingsState, _: &mut Tx| {
+                    s.set_wallpaper_mode(WallpaperMode::Span);
+                }),
+            ),
+        ],
+    )
+}
+
+fn wallpaper_target_selector(state: &SettingsState, look: &KylverLook) -> Option<El> {
+    if state.theme_snapshot.wallpaper_config.mode != WallpaperMode::PerMonitor {
+        return None;
+    }
+    let outputs: Vec<String> = state
+        .displays
+        .outputs
+        .iter()
+        .filter(|o| o.enabled && o.mirror_of.is_none())
+        .map(|o| o.name.clone())
+        .collect();
+    if outputs.is_empty() {
+        return None;
+    }
+    let active_target = state.wallpaper_target_output.as_deref();
+    let mut buttons: Vec<(String, bool, PickHandler)> = Vec::with_capacity(1 + outputs.len());
+    buttons.push((
+        "All".to_owned(),
+        active_target.is_none(),
+        Rc::new(|s: &mut SettingsState, _: &mut Tx| {
+            s.set_wallpaper_target_output(None);
+        }) as PickHandler,
+    ));
+    for name in outputs {
+        let selected = active_target == Some(name.as_str());
+        let target = name.clone();
+        buttons.push((
+            name,
+            selected,
+            Rc::new(move |s: &mut SettingsState, _: &mut Tx| {
+                s.set_wallpaper_target_output(Some(target.clone()));
+            }),
+        ));
+    }
+    Some(segmented_toggles_owned(
+        look,
+        "appearance-wallpaper-target",
+        buttons,
+    ))
+}
+
+fn wallpaper(state: &SettingsState, look: &KylverLook, tokens: &SemanticTokens) -> El {
+    let wp_cfg = &state.theme_snapshot.wallpaper_config;
+    let wp_label = match wp_cfg.mode {
+        WallpaperMode::Span => wp_cfg
+            .span_image()
+            .map(|(p, _)| format_wallpaper_label(std::path::Path::new(p)))
+            .or_else(|| {
+                tokens
+                    .wallpaper
+                    .as_deref()
+                    .map(|p| format_wallpaper_label(std::path::Path::new(p)))
+            })
+            .unwrap_or_else(|| "Solid theme backdrop".to_owned()),
+        _ => tokens
+            .wallpaper
+            .as_deref()
+            .map(|p| format_wallpaper_label(std::path::Path::new(p)))
+            .unwrap_or_else(|| "Solid theme backdrop".to_owned()),
+    };
+    let has_wp = tokens.wallpaper.is_some() || wp_cfg.span.is_some() || !wp_cfg.outputs.is_empty();
+    let mode_strip = wallpaper_mode_toggle(look, wp_cfg.mode);
     let fit_strip = wallpaper_fit(look, tokens.wallpaper_fit);
-    let controls = col()
+    let mut controls = col()
         .gap(8.0)
         .items_end()
         .child(
@@ -222,14 +311,18 @@ fn wallpaper(look: &KylverLook, tokens: &SemanticTokens) -> El {
                     |s, _| s.clear_wallpaper(),
                 )),
         )
-        .child(fit_strip);
+        .child(mode_strip);
+    if let Some(target_strip) = wallpaper_target_selector(state, look) {
+        controls = controls.child(target_strip);
+    }
+    controls = controls.child(fit_strip);
 
     option_row(
         look,
         RowSpec::new(
             "desktop-wallpaper",
             "Desktop wallpaper",
-            "Per-theme backdrop image and scaling mode (remembered per theme in wallpapers.toml).",
+            "Per-theme backdrop image, multi-monitor mode, and scaling (remembered per theme in wallpapers.toml).",
         ),
         controls,
     )
