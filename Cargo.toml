@@ -28,6 +28,7 @@ members = [
     "crates/kylver-settings",
     "crates/kylver-shell-harness",
     "crates/kylver-broker",
+    "crates/kylver-dev-driver",
     "crates/kylverctl",
 
     # Workspace tooling — Pure-Rust installer & packaging tasks
