@@ -217,3 +217,92 @@ fn search_bounds_unmatched_text_and_advertises_only_available_actions() {
     assert!(hint.contains("Enter copy"));
     assert!(hint.contains("Esc clear"));
 }
+
+#[test]
+fn emoji_picker_transports_color_glyphs_into_shm_image_atlas() {
+    use kylver_protocol::shm_ring::ShmRingReader;
+
+    let bridge = Arc::new(PickerMockBridge::default());
+    let mut mgr = ExtensionManager::with_dirs(bridge, Some(bundled_extensions_dir()), None);
+    assert!(mgr.discover_and_load().is_empty());
+    let (tx, _rx) = mpsc::channel();
+    let dispatcher = ShellDispatcher::from_mpsc(tx);
+    let surface = LuauModalSurface::new(
+        Arc::new(Mutex::new(mgr)),
+        ActiveModalState::new(),
+        dispatcher.clone(),
+    );
+    let mut harness = ModalLayoutHarness::new(surface, viewport((1440.0, 900.0), 1.0), dispatcher);
+    harness.open_modal(&["kylver.emojis".to_owned(), "{}".to_owned()]);
+    let meta = harness
+        .runtime
+        .step_frame(0.0, Default::default())
+        .expect("step emoji picker frame")
+        .expect("emoji picker commit");
+
+    if !kylver_kit::fonts::has_emoji_font() {
+        let has_footer_glyph = harness
+            .runtime
+            .runtime()
+            .elements()
+            .iter()
+            .any(|el| el.key.as_deref() == Some("luau:kylver.emojis:emoji-footer-glyph"));
+        assert!(!has_footer_glyph);
+        let label = text_in(&harness, "glyph:1");
+        assert!(
+            !label.is_empty() && label != "😀",
+            "expected readable fallback, got {label:?}"
+        );
+        return;
+    }
+
+    if !kylver_kit::fonts::has_color_emoji_font() {
+        let has_footer_glyph = harness
+            .runtime
+            .runtime()
+            .elements()
+            .iter()
+            .any(|el| el.key.as_deref() == Some("luau:kylver.emojis:emoji-footer-glyph"));
+        assert!(has_footer_glyph);
+        assert_eq!(text_in(&harness, "glyph:1"), "😀");
+        return;
+    }
+
+    assert!(
+        harness.runtime.ring_layout().image_region_bytes() > 0,
+        "color emoji glyphs must upgrade modal shm ring to v2 image atlas"
+    );
+    let reader = ShmRingReader::from_fd(
+        harness.runtime.try_clone_ring_fd().expect("clone ring fd"),
+        harness.runtime.ring_layout().total_byte_size(),
+    )
+    .expect("open v2 shm reader");
+    let delta = reader
+        .read_slot_image_delta(meta.slot_idx as usize)
+        .expect("read emoji image delta")
+        .expect("image delta present");
+    let (distinct, has_colorful_px) = summarize_rgba_updates(&delta);
+    assert!(
+        distinct >= 16 && has_colorful_px,
+        "expected colorful RGBA emoji pixels in shm image atlas, got distinct={distinct} colorful={has_colorful_px}"
+    );
+}
+
+fn summarize_rgba_updates(delta: &kylver_protocol::shm_ring::ImageAtlasDelta) -> (usize, bool) {
+    use std::collections::HashSet;
+
+    let mut distinct = HashSet::new();
+    let mut has_colorful_px = false;
+    let opaque = delta
+        .updates
+        .iter()
+        .flat_map(|u| u.rgba.as_chunks::<4>().0)
+        .filter(|px| px[3] >= 200);
+    for px in opaque {
+        distinct.insert(*px);
+        if px[0].max(px[1]).max(px[2]) - px[0].min(px[1]).min(px[2]) >= 40 {
+            has_colorful_px = true;
+        }
+    }
+    (distinct.len(), has_colorful_px)
+}

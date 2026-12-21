@@ -718,6 +718,71 @@ fn query_fc_list() -> Vec<FontCandidate> {
     parse_fc_output(&stdout)
 }
 
+#[must_use]
+pub fn parse_has_emoji_font(fc_output: &str) -> bool {
+    parse_fc_output(fc_output)
+        .iter()
+        .any(|c| is_supported_font_path(&c.path))
+}
+
+#[must_use]
+pub fn parse_has_color_emoji_font(fc_output: &str) -> bool {
+    fc_output.lines().any(|line| {
+        let mut parts = line.trim().splitn(4, '\t');
+        let (Some(family), Some(_style), Some(color), Some(file)) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return false;
+        };
+        !family.trim().is_empty()
+            && color.trim().eq_ignore_ascii_case("true")
+            && is_supported_font_path(Path::new(file.trim()))
+    })
+}
+
+#[must_use]
+pub fn has_emoji_font() -> bool {
+    static HAS_EMOJI: OnceLock<bool> = OnceLock::new();
+    *HAS_EMOJI.get_or_init(discover_has_emoji_font)
+}
+
+#[must_use]
+pub fn has_color_emoji_font() -> bool {
+    static HAS_COLOR_EMOJI: OnceLock<bool> = OnceLock::new();
+    *HAS_COLOR_EMOJI.get_or_init(discover_has_color_emoji_font)
+}
+
+fn discover_has_emoji_font() -> bool {
+    if !rune::text::system_fonts_enabled() {
+        return false;
+    }
+    let Some(stdout) = run_command_stdout_with_timeout(
+        "fc-list",
+        &["--format=%{family}\t%{style}\t%{file}\n", ":charset=1f600"],
+        FC_COMMAND_TIMEOUT,
+    ) else {
+        return false;
+    };
+    parse_has_emoji_font(&stdout)
+}
+
+fn discover_has_color_emoji_font() -> bool {
+    if !rune::text::system_fonts_enabled() {
+        return false;
+    }
+    let Some(stdout) = run_command_stdout_with_timeout(
+        "fc-list",
+        &[
+            "--format=%{family}\t%{style}\t%{color}\t%{file}\n",
+            ":charset=1f600:color=true",
+        ],
+        FC_COMMAND_TIMEOUT,
+    ) else {
+        return false;
+    };
+    parse_has_color_emoji_font(&stdout)
+}
+
 fn register_nerd_font_file(path: &Path) -> Option<String> {
     let bytes = fs::read(path).ok()?;
     let families = rune::text::add_font(bytes);
@@ -986,5 +1051,32 @@ malformed-line
             mono,
             "\"FiraCode Nerd Font\", \"JetBrainsMono Nerd Font\", \"FiraCode Nerd Font Propo\""
         );
+    }
+
+    #[test]
+    fn parses_emoji_font_availability_from_fontconfig_output() {
+        assert!(parse_has_emoji_font(
+            "Noto Color Emoji\tRegular\t/usr/share/fonts/noto/NotoColorEmoji.ttf\n"
+        ));
+        assert!(parse_has_emoji_font(
+            "Symbola\tRegular\t/usr/share/fonts/Symbola.otf\n"
+        ));
+        assert!(!parse_has_emoji_font(""));
+        assert!(!parse_has_emoji_font(
+            "Bad Font\tRegular\t/usr/share/fonts/BadFont.woff2\n"
+        ));
+        assert!(!parse_has_emoji_font("malformed-line\n"));
+
+        assert!(parse_has_color_emoji_font(
+            "Noto Color Emoji\tRegular\tTrue\t/usr/share/fonts/noto/NotoColorEmoji.ttf\n"
+        ));
+        assert!(!parse_has_color_emoji_font(
+            "Symbola\tRegular\tFalse\t/usr/share/fonts/Symbola.otf\n"
+        ));
+        assert!(!parse_has_color_emoji_font(
+            "Bad Color\tRegular\tTrue\t/usr/share/fonts/BadColor.woff2\n"
+        ));
+        assert!(!parse_has_color_emoji_font(""));
+        assert!(!parse_has_color_emoji_font("malformed-line\n"));
     }
 }
