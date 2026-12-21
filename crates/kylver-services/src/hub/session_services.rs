@@ -163,8 +163,9 @@ impl ServiceHub {
                         if attempt == MAX_POLKIT_ATTEMPTS {
                             tracing::warn!(target: "kylver_services",
                                 attempt,
+                                max_attempts = MAX_POLKIT_ATTEMPTS,
                                 error = %err_str,
-                                "failed to register native PolicyKit1 authentication agent after {MAX_POLKIT_ATTEMPTS} attempts"
+                                "failed to register native PolicyKit1 authentication agent"
                             );
                             return;
                         }
@@ -172,7 +173,9 @@ impl ServiceHub {
                             .get(usize::try_from(attempt - 1).unwrap_or(0))
                             .copied()
                             .unwrap_or(4);
-                        if err_str.contains("AlreadyExists") {
+                        if err_str.contains("AlreadyExists")
+                            || err_str.to_ascii_lowercase().contains("already exists")
+                        {
                             tracing::warn!(target: "kylver_services",
                                 attempt,
                                 delay_secs,
