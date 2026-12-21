@@ -21,7 +21,7 @@ use crate::host::KeybindEntry;
 use crate::state::SettingsState;
 
 /// Searchable keywords for global settings search across the Keybinds page.
-pub const SEARCH_KEYWORDS: &str = "keybinds shortcuts hotkeys chords rebind resize step pixels keybinds.toml keybinds.luau workflow shell apps windows layout workspaces session conflict reset reload hardware media audio volume mute mic brightness keyboard backlight system overlays lock lockscreen clipboard emoji theme power menu bar toggle notifications dnd cheatsheet";
+pub const SEARCH_KEYWORDS: &str = "keybinds shortcuts hotkeys chords rebind resize step pixels keybinds.toml keybinds.luau workflow shell apps windows layout workspaces session conflict reset reload hardware media audio volume mute mic brightness keyboard backlight system overlays lock lockscreen clipboard emoji theme power menu bar toggle notifications dnd cheatsheet universal copy paste cut super terminal";
 
 const PAGE_WIDE_KEYWORDS: &str = "keybinds shortcuts hotkeys chords rebind conflict";
 
@@ -101,7 +101,8 @@ fn reset_all_row(state: &SettingsState) -> El {
     let look = &state.look;
     let has_overrides = state.keybinds.iter().any(|kb| kb.overridden)
         || state.resize_step_px != DEFAULT_RESIZE_STEP_PX
-        || !state.lockscreen_keybind_policy.is_default();
+        || !state.lockscreen_keybind_policy.is_default()
+        || !state.universal_copy_paste_policy.is_default();
     row()
         .w_full()
         .pt(look.space.md)
@@ -141,6 +142,9 @@ fn category_section(
         KeybindCategory::HardwareMedia => matches(
             "hardware media audio volume mute mic brightness keyboard backlight lock screen lockscreen allow keys keybinds.toml",
         ).then(|| lockscreen_keys_row(state)),
+        KeybindCategory::SystemOverlays => matches(
+            "system overlays universal copy paste cut super clipboard terminal exclusions keybinds.toml",
+        ).then(|| universal_copy_paste_row(state)),
         _ => None,
     };
     if extra.is_some() {
@@ -215,6 +219,25 @@ fn lockscreen_keys_row(state: &SettingsState) -> El {
         |s, enabled, _| {
             s.cancel_recording_keybind();
             s.set_lockscreen_hardware_keys_allowed(enabled);
+        },
+    )
+}
+
+fn universal_copy_paste_row(state: &SettingsState) -> El {
+    let look = &state.look;
+    let policy = &state.universal_copy_paste_policy;
+    switch_row(
+        look,
+        RowSpec::new(
+            "keybinds-universal-copy-paste",
+            "Universal Super+C / Super+V copy & paste",
+            "Translate Super+C/V/X to Ctrl+Shift+C/V in terminals and Ctrl+C/V/X in other apps. Excluded VMs and remote viewers receive raw Super chords.",
+        )
+        .overridden(!policy.is_default()),
+        policy.enabled,
+        |s, enabled, _| {
+            s.cancel_recording_keybind();
+            s.set_universal_copy_paste_enabled(enabled);
         },
     )
 }

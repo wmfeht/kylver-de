@@ -20,6 +20,7 @@ pub mod sync;
 pub mod sync_helpers;
 pub mod sync_manifest;
 pub mod sync_plan;
+pub mod universal_copy_paste;
 pub mod view_node;
 pub mod watcher;
 pub mod workflow;
@@ -83,6 +84,9 @@ pub use sync_plan::{
     MAX_RELOAD_ACTIONS, MAX_SYNC_OPS, MAX_TOTAL_PLAN_BYTES, ManagedBlockPlacement, ReloadAction,
     SyncAppearanceInput, SyncContextInput, SyncInputSettings, SyncOp, SyncPathsInput, SyncPlan,
     SyncScalar, SyncWallpaperInput, derive_palette_summary,
+};
+pub use universal_copy_paste::{
+    UniversalCopyPasteAction, UniversalCopyPasteDecision, UniversalCopyPastePolicy,
 };
 pub use view_node::{
     ActionBinding, ActionRef, Align, BarSlotKind, BoxShadowSpec, ButtonVariant, CanvasOp,

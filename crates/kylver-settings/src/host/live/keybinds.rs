@@ -5,7 +5,9 @@ use crate::host::{
     HostResult, KeybindEntry, KylverSettingsHost, LiveSettingsHost, resolve_keybind_entries,
     trait_def,
 };
-use kylver_luau::{DEFAULT_RESIZE_STEP_PX, KeybindOverrides, LockscreenKeybindPolicy};
+use kylver_luau::{
+    DEFAULT_RESIZE_STEP_PX, KeybindOverrides, LockscreenKeybindPolicy, UniversalCopyPastePolicy,
+};
 use kylver_protocol::ipc::{ControlRequest, ControlResponse};
 
 pub(in crate::host) fn keybinds(host: &LiveSettingsHost) -> Vec<KeybindEntry> {
@@ -22,6 +24,12 @@ pub(in crate::host) fn lockscreen_keybind_policy(
     host: &LiveSettingsHost,
 ) -> LockscreenKeybindPolicy {
     host.load_keybind_overrides().lockscreen
+}
+
+pub(in crate::host) fn universal_copy_paste_policy(
+    host: &LiveSettingsHost,
+) -> UniversalCopyPastePolicy {
+    host.load_keybind_overrides().universal_copy_paste
 }
 
 pub(in crate::host) fn set_keybind(host: &LiveSettingsHost, id: &str, chord: &str) -> HostResult {
@@ -49,6 +57,15 @@ pub(in crate::host) fn set_lockscreen_keybind_policy(
 ) -> HostResult {
     update_keybinds(host, |overrides| {
         overrides.lockscreen = policy;
+    })
+}
+
+pub(in crate::host) fn set_universal_copy_paste_policy(
+    host: &LiveSettingsHost,
+    policy: UniversalCopyPastePolicy,
+) -> HostResult {
+    update_keybinds(host, |overrides| {
+        overrides.universal_copy_paste = policy.normalized();
     })
 }
 

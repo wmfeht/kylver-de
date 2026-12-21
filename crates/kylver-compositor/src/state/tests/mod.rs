@@ -77,6 +77,7 @@ mod stash;
 mod tablet_delivery;
 mod tablet_pressure;
 mod touch;
+mod universal_copy_paste;
 mod wayland_toplevel;
 
 fn test_state(name: &str, size: Size) -> (Display<KylverState>, KylverState) {

@@ -4,7 +4,9 @@ use crate::host::{
     ConfigFileKind, HostResult, InMemorySettingsHost, KeybindEntry, resolve_keybind_entries,
     trait_def,
 };
-use kylver_luau::{DEFAULT_RESIZE_STEP_PX, KeybindOverrides, LockscreenKeybindPolicy};
+use kylver_luau::{
+    DEFAULT_RESIZE_STEP_PX, KeybindOverrides, LockscreenKeybindPolicy, UniversalCopyPastePolicy,
+};
 use std::collections::BTreeMap;
 
 pub(in crate::host) fn keybinds(host: &InMemorySettingsHost) -> Vec<KeybindEntry> {
@@ -22,6 +24,13 @@ pub(in crate::host) fn lockscreen_keybind_policy(
 ) -> LockscreenKeybindPolicy {
     let g = host.lock();
     g.keybinds.lockscreen
+}
+
+pub(in crate::host) fn universal_copy_paste_policy(
+    host: &InMemorySettingsHost,
+) -> UniversalCopyPastePolicy {
+    let g = host.lock();
+    g.keybinds.universal_copy_paste.clone()
 }
 
 pub(in crate::host) fn set_keybind(
@@ -57,6 +66,16 @@ pub(in crate::host) fn set_lockscreen_keybind_policy(
     let mut g = host.lock();
     g.guard_config_write(ConfigFileKind::Keybinds)?;
     g.keybinds.lockscreen = policy;
+    Ok(())
+}
+
+pub(in crate::host) fn set_universal_copy_paste_policy(
+    host: &InMemorySettingsHost,
+    policy: UniversalCopyPastePolicy,
+) -> HostResult {
+    let mut g = host.lock();
+    g.guard_config_write(ConfigFileKind::Keybinds)?;
+    g.keybinds.universal_copy_paste = policy.normalized();
     Ok(())
 }
 

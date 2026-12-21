@@ -488,7 +488,7 @@ fn active_bindings_reflect_overrides_layout_and_custom_workflows() {
     assert!(
         scroll_bindings
             .iter()
-            .any(|kb| kb.chord == "Mod+C" && kb.layout.as_deref() == Some("kylver.scroll")),
+            .any(|kb| kb.chord == "Mod+Shift+C" && kb.layout.as_deref() == Some("kylver.scroll")),
         "scroll-only bindings must appear under kylver.scroll"
     );
     assert!(
