@@ -295,6 +295,8 @@ impl SettingsState {
                     out.hdr_revert_remaining_secs = None;
                 }
             }
+            self.open_choice = None;
+            self.close_font_pickers();
             self.display_revert_pending = Some(DisplayRevertPending {
                 previous_outputs,
                 remaining_secs: max_hdr_secs.unwrap_or(DISPLAY_REVERT_TIMEOUT_SECS),
@@ -486,6 +488,8 @@ impl SettingsState {
                 if compositor_hdr_outputs.is_empty() && !has_local_non_hdr_changes {
                     self.display_revert_pending = None;
                 } else {
+                    self.open_choice = None;
+                    self.close_font_pickers();
                     self.display_revert_pending = Some(DisplayRevertPending {
                         previous_outputs,
                         remaining_secs: DISPLAY_REVERT_TIMEOUT_SECS,
@@ -530,6 +534,8 @@ impl SettingsState {
                         .find(|base| base.name == out.name)
                         .is_some_and(|base| editable_differs(out, base))
             });
+        self.open_choice = None;
+        self.close_font_pickers();
         self.display_revert_pending = Some(DisplayRevertPending {
             previous_outputs: previous_outputs.to_vec(),
             remaining_secs: DISPLAY_REVERT_TIMEOUT_SECS,

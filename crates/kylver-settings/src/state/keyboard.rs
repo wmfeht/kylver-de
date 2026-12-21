@@ -57,6 +57,10 @@ impl SettingsState {
         if self.bar_widget_drag.cancel() || self.dismiss_font_popover(tx) {
             return;
         }
+        if self.display_revert_pending.is_some() {
+            self.revert_display_changes();
+            return;
+        }
         if self.open_choice.is_some() {
             self.open_choice = None;
             return;
