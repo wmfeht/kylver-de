@@ -390,20 +390,48 @@ fn terminal_shortcut_splits_flags_and_notifies_when_missing() {
         client: &mut client,
     };
 
-    f.state.terminal_cmd = "ghostty --gtk-single-instance=false".to_owned();
+    let missing_bin = "kylver-missing-terminal";
+    f.state.terminal_cmd = format!("{missing_bin} --gtk-single-instance=false");
     f.state.spawned_commands.clear();
     f.client.shell_commands.clear();
     tap_mod_return(&mut f, 10);
     assert_eq!(
         f.state.spawned_commands,
         vec![(
-            "ghostty".to_owned(),
+            missing_bin.to_owned(),
             vec!["--gtk-single-instance=false".to_owned()],
         )],
         "Mod+Return must split launch flags cleanly"
     );
+    f.pump();
+    assert_terminal_notify(
+        &f.client.shell_commands,
+        "Terminal launch failed",
+        &[missing_bin, "ghostty", "$TERMINAL", "$KYLVER_DEV_TERMINAL"],
+    );
 
     assert_missing_terminal_notification(&mut f);
+}
+
+fn assert_terminal_notify(
+    commands: &[(u32, String, String, String)],
+    summary: &str,
+    terms: &[&str],
+) {
+    assert_eq!(commands.len(), 1);
+    let (seq, target, action, args_json) = &commands[0];
+    assert_eq!(*seq, 0);
+    assert_eq!(target, "notifications");
+    assert_eq!(action, "notify");
+    let args: Vec<String> = serde_json::from_str(args_json).expect("valid notify args");
+    assert_eq!(args[0], summary);
+    for term in terms {
+        assert!(
+            args[1].contains(term),
+            "notify body missing {term}: {}",
+            args[1]
+        );
+    }
 }
 
 fn assert_missing_terminal_notification(f: &mut Fixture<'_, HardwareShellClient>) {
@@ -413,16 +441,11 @@ fn assert_missing_terminal_notification(f: &mut Fixture<'_, HardwareShellClient>
     tap_mod_return(f, 20);
     f.pump();
     assert!(f.state.spawned_commands.is_empty());
-    assert_eq!(f.client.shell_commands.len(), 1);
-    let (seq, target, action, args_json) = &f.client.shell_commands[0];
-    assert_eq!(*seq, 0);
-    assert_eq!(target, "notifications");
-    assert_eq!(action, "notify");
-    let args: Vec<String> = serde_json::from_str(args_json).expect("valid notify args");
-    assert_eq!(args[0], "No terminal emulator found");
-    assert!(args[1].contains("ghostty"));
-    assert!(args[1].contains("$TERMINAL"));
-    assert!(args[1].contains("$KYLVER_DEV_TERMINAL"));
+    assert_terminal_notify(
+        &f.client.shell_commands,
+        "No terminal emulator found",
+        &["ghostty", "$TERMINAL", "$KYLVER_DEV_TERMINAL"],
+    );
 
     f.client.shell_commands.clear();
     f.state.dispatch(Action::LockSession);

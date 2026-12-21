@@ -56,9 +56,10 @@ export KYLVER_EXTENSIONS_DIR="${KYLVER_EXTENSIONS_DIR:-${repo_root}/extensions}"
 
 has_executable() {
   local name="$1" dir
-  IFS=: read -r -a _path_dirs <<< "${PATH:-}"
+  [[ -n "${PATH:-}" ]] || return 1
+  IFS=: read -r -a _path_dirs <<< "${PATH}"
   for dir in "${_path_dirs[@]}"; do
-    [[ -n "$dir" ]] || dir="."
+    [[ -n "$dir" ]] || continue
     if [[ -f "${dir}/${name}" && -x "${dir}/${name}" ]]; then
       return 0
     fi
@@ -66,15 +67,100 @@ has_executable() {
   return 1
 }
 
+# Mirrors kylver_core::parse_exec_argv and configured_terminal's launch_args stripping.
+parse_terminal_cmd() {
+  local input="$1"
+  local -i len=${#input} i=0 has_current=0
+  local current="" ch="" next=""
+  term_cmd=()
+
+  while (( i < len )); do
+    ch="${input:i:1}"
+    i+=1
+    case "$ch" in
+      "'")
+        has_current=1
+        while (( i < len )); do
+          next="${input:i:1}"
+          i+=1
+          [[ "$next" == "'" ]] && break
+          current+="$next"
+        done
+        ;;
+      '"')
+        has_current=1
+        while (( i < len )); do
+          next="${input:i:1}"
+          i+=1
+          if [[ "$next" == '"' ]]; then
+            break
+          elif [[ "$next" == '\' ]]; then
+            if (( i < len )); then
+              local esc="${input:i:1}"
+              case "$esc" in
+                '"'|'\'|'$'|'`')
+                  current+="$esc"
+                  i+=1
+                  ;;
+                *)
+                  current+='\'
+                  ;;
+              esac
+            else
+              current+='\'
+            fi
+          else
+            current+="$next"
+          fi
+        done
+        ;;
+      '\')
+        if (( i < len )); then
+          has_current=1
+          current+="${input:i:1}"
+          i+=1
+        fi
+        ;;
+      [[:space:]])
+        if (( has_current )); then
+          term_cmd+=("$current")
+          current=""
+          has_current=0
+        fi
+        ;;
+      *)
+        has_current=1
+        current+="$ch"
+        ;;
+    esac
+  done
+
+  if (( has_current )); then
+    term_cmd+=("$current")
+  fi
+
+  if (( ${#term_cmd[@]} == 0 )) || [[ -z "${term_cmd[0]//[[:space:]]/}" ]]; then
+    term_cmd=()
+    return 1
+  fi
+
+  if (( ${#term_cmd[@]} > 1 )); then
+    local last="${term_cmd[${#term_cmd[@]}-1]}"
+    if [[ "$last" == "-e" || "$last" == "--" ]]; then
+      unset 'term_cmd[${#term_cmd[@]}-1]'
+    fi
+  fi
+  return 0
+}
+
 dev_terminal="${KYLVER_DEV_TERMINAL:-}"
 env_terminal="${TERMINAL:-}"
 declare -a term_cmd=()
-if [[ -n "${dev_terminal//[[:space:]]/}" ]]; then
-  # shellcheck disable=SC2206
-  term_cmd=(${dev_terminal})
-elif [[ -n "${env_terminal//[[:space:]]/}" ]]; then
-  # shellcheck disable=SC2206
-  term_cmd=(${env_terminal})
+used_env_override=false
+if parse_terminal_cmd "$dev_terminal"; then
+  used_env_override=true
+elif parse_terminal_cmd "$env_terminal"; then
+  used_env_override=true
 elif has_executable foot; then
   term_cmd=(foot)
 elif has_executable ghostty; then
@@ -89,7 +175,7 @@ elif has_executable xdg-terminal-exec; then
   term_cmd=(xdg-terminal-exec)
 fi
 
-if [[ ${#term_cmd[@]} -gt 0 && -z "${dev_terminal//[[:space:]]/}" && -z "${env_terminal//[[:space:]]/}" ]]; then
+if [[ ${#term_cmd[@]} -gt 0 && "$used_env_override" == false ]]; then
   export KYLVER_DEV_TERMINAL="${term_cmd[*]}"
 fi
 

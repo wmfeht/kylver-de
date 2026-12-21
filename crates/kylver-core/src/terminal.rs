@@ -151,7 +151,10 @@ pub fn resolve_terminal_with_env(
 
     let path_var = path_var?;
     for &(bin, flags) in FALLBACK_TERMINALS {
-        if std::env::split_paths(path_var).any(|dir| is_executable_file(&dir.join(bin))) {
+        if std::env::split_paths(path_var)
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .any(|dir| is_executable_file(&dir.join(bin)))
+        {
             return Some(ResolvedTerminal {
                 program: bin.to_owned(),
                 launch_args: Vec::new(),
@@ -336,6 +339,18 @@ mod tests {
             resolve_terminal_spec_with_env(None, None, Some(empty_dir.as_os_str())),
             ""
         );
+        assert_eq!(
+            resolve_terminal_with_env(None, None, Some(OsStr::new(""))),
+            None
+        );
+        assert_eq!(
+            resolve_terminal_with_env(None, None, Some(OsStr::new("::"))),
+            None
+        );
+        let padded_path = format!(":{}:", ghostty_dir.display());
+        let padded_detected = resolve_terminal_with_env(None, None, Some(OsStr::new(&padded_path)))
+            .expect("ghostty detected while empty PATH segments are ignored");
+        assert_eq!(padded_detected.program, "ghostty");
 
         let msg = missing_terminal_message();
         for &(bin, _) in FALLBACK_TERMINALS {
