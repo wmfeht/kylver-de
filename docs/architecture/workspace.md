@@ -159,5 +159,5 @@ flowchart BT
 - `data/` — Immutable `/usr/share/kylver/` defaults (themes, emojis, `input.toml`, portal configs, D-Bus activation templates, PAM policy, desktop entries, license notices)
 - `systemd/` — `kylver.service`, `kylver-shell.service`, `xdg-desktop-portal-kylver.service`, `kylver-session.target`
 - `packaging/` — Arch Linux `PKGBUILD`, container builder, and QEMU VM verification harness
-- `scripts/` — Developer scripts (`kylver-dev.sh`, `bench-compositors.py`)
+- `scripts/` — Developer scripts (`kylver-dev.sh`)
 - `tests/` — Tear model-based test hosts (`tear`, `tear-ui`, `tear-compositor`) run via `mise run test-tear-all`
