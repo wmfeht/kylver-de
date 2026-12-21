@@ -398,3 +398,96 @@ fn check_profile_flags(parsed: &[serde_json::Value]) {
     assert_eq!(parsed[1]["kind"], "wireguard");
     assert_eq!(parsed[1]["autoconnect"], false);
 }
+
+#[test]
+fn bluetooth_settings_mutations_offload_to_deferred_reply_on_live_calloop_host() {
+    use calloop::EventLoop;
+    use calloop::channel::{self, Channel, Event as ChannelEvent, Sender};
+    use std::time::{Duration, Instant};
+
+    let (mut runtime, records) = new_test_host(DisplayCutouts::empty());
+    runtime.hub.bluetooth().set_snapshot(BluetoothSnapshot {
+        available: true,
+        adapters: vec![BluetoothAdapter {
+            path: "/org/bluez/hci0".to_owned(),
+            alias: "kylver-bt".to_owned(),
+            powered: true,
+            discovering: false,
+            discoverable: false,
+        }],
+        devices: Vec::new(),
+    });
+    let (reply_tx, reply_rx): (Sender<DeferredShellReply>, Channel<DeferredShellReply>) =
+        channel::channel();
+    runtime.sync_reply_tx = Some(reply_tx);
+
+    let mut event_loop: EventLoop<'_, HostRuntime<MockHostTransport>> =
+        EventLoop::try_new().expect("create calloop EventLoop");
+    event_loop
+        .handle()
+        .insert_source(
+            reply_rx,
+            |event, _, rt: &mut HostRuntime<MockHostTransport>| {
+                if let ChannelEvent::Msg(reply) = event {
+                    rt.wayland.shell_reply(reply.seq, reply.ok, &reply.payload);
+                }
+            },
+        )
+        .expect("insert reply source");
+
+    // Valid mutation is offloaded asynchronously without blocking the calloop turn.
+    runtime.wayland.push_event(WaylandEvent::ShellCommand {
+        seq: 41,
+        target: "settings".to_owned(),
+        action: "bluetooth-set-discoverable".to_owned(),
+        args_json: r#"["true"]"#.to_owned(),
+    });
+    runtime.process_wayland_events();
+    assert!(
+        records
+            .lock()
+            .expect("records lock")
+            .shell_replies
+            .is_empty(),
+        "deferred bluetooth mutation must not emit synchronous inline reply"
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while records
+        .lock()
+        .expect("records lock")
+        .shell_replies
+        .is_empty()
+    {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for deferred reply"
+        );
+        event_loop
+            .dispatch(Some(Duration::from_millis(10)), &mut runtime)
+            .expect("dispatch calloop");
+    }
+
+    let replies = records.lock().expect("records lock").shell_replies.clone();
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0].0, 41);
+    assert!(replies[0].1);
+    let body: serde_json::Value = serde_json::from_str(&replies[0].2).expect("json");
+    assert_eq!(
+        body,
+        serde_json::json!({ "ok": true, "discoverable": true })
+    );
+
+    // Invalid MAC rejects synchronously without spawning background work.
+    runtime.wayland.push_event(WaylandEvent::ShellCommand {
+        seq: 42,
+        target: "settings".to_owned(),
+        action: "bluetooth-connect".to_owned(),
+        args_json: r#"["not-a-mac"]"#.to_owned(),
+    });
+    runtime.process_wayland_events();
+    let replies = records.lock().expect("records lock").shell_replies.clone();
+    assert_eq!(replies.len(), 2);
+    assert_eq!(replies[1].0, 42);
+    assert!(!replies[1].1);
+}

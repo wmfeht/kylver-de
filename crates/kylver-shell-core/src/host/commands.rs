@@ -50,7 +50,9 @@ fn parse_sync_shell_command(
     Ok(cmd)
 }
 
-fn encode_shell_command_reply(result: Result<serde_json::Value, String>) -> (bool, String) {
+pub(super) fn encode_shell_command_reply(
+    result: Result<serde_json::Value, String>,
+) -> (bool, String) {
     match result {
         Ok(val) => {
             let payload = serde_json::to_string(&val).unwrap_or_else(|_| "{}".to_owned());
@@ -72,6 +74,14 @@ impl<T: HostTransport> HostRuntime<T> {
         }
 
         let args = parse_command_args(args_json);
+        if target == "settings"
+            && action.starts_with("bluetooth-")
+            && action != "bluetooth-status"
+            && self.sync_reply_tx.is_some()
+        {
+            self.dispatch_deferred_bluetooth_settings_command(route, &args);
+            return;
+        }
         let result: Result<serde_json::Value, String> = match target {
             "shell" => self.handle_builtin_shell_command(action, &args),
             "settings" => self.handle_settings_command(action, &args),
@@ -174,7 +184,11 @@ impl<T: HostTransport> HostRuntime<T> {
         }
     }
 
-    fn finish_shell_command_reply(&self, route: CommandRoute<'_>, result: CommandResult) {
+    pub(super) fn finish_shell_command_reply(
+        &self,
+        route: CommandRoute<'_>,
+        result: CommandResult,
+    ) {
         let CommandRoute {
             seq,
             target,

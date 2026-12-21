@@ -526,6 +526,115 @@ fn fingerprint_dedupes_redundant_events_and_zero_idle_timers_exist() {
     );
 }
 
+#[test]
+fn closed_bar_ignores_scanning_rssi_and_unpaired_device_floods() {
+    let bridge = Arc::new(BluetoothMockBridge::default());
+    let mut mgr = load_bluetooth_manager(Arc::clone(&bridge));
+
+    // Panel is closed; adding nearby unpaired devices and updating their RSSI must not redraw bar.
+    {
+        let mut s = bridge.lock_state();
+        let mut nearby = sample_device("11:22:33:44:55:99", "Nearby Speaker");
+        nearby.rssi = Some(-65);
+        s.devices.push(nearby);
+    }
+    let first = mgr.deliver_event("bluetooth.changed", bridge.snapshot());
+    assert!(
+        !first.iter().any(|id| id == EXT_ID),
+        "nearby unpaired device while panel is closed must not trigger bar redraw: {first:?}"
+    );
+
+    for rssi in -64..=-50 {
+        bridge.lock_state().devices[0].rssi = Some(rssi);
+        let res = mgr.deliver_event("bluetooth.changed", bridge.snapshot());
+        assert!(
+            !res.iter().any(|id| id == EXT_ID),
+            "RSSI change {rssi} while panel is closed must not trigger bar redraw: {res:?}"
+        );
+    }
+}
+
+#[test]
+fn open_panel_ignores_invisible_ble_beacons_and_handles_async_error_and_daemon_recovery() {
+    let bridge = Arc::new(BluetoothMockBridge::default());
+    let mut mgr = load_bluetooth_manager(Arc::clone(&bridge));
+
+    assert_ok(
+        mgr.dispatch_action(EXT_ID, "toggle_panel", json!({ "monitor": "DP-1" })),
+        "open panel",
+    );
+
+    // MAC-only and UUID-only BLE beacons are filtered out of panel rendering, so bursts return false.
+    {
+        let mut s = bridge.lock_state();
+        let mut beacon = sample_device("DE:AD:BE:EF:10:01", "DE:AD:BE:EF:10:01");
+        beacon.rssi = Some(-55);
+        s.devices.push(beacon);
+    }
+    let beacon_added = mgr.deliver_event("bluetooth.changed", bridge.snapshot());
+    assert!(
+        !beacon_added.iter().any(|id| id == EXT_ID),
+        "invisible MAC beacon must not trigger panel rebuild: {beacon_added:?}"
+    );
+
+    // Async failure snapshot reverts optimistic state and surfaces the error message.
+    bridge.lock_state().adapters[0].powered = false;
+    let mut err_snap = bridge.snapshot();
+    err_snap.as_object_mut().expect("snapshot object").insert(
+        "error".to_owned(),
+        json!("Bluetooth adapter is blocked by rfkill"),
+    );
+    let err_notified = mgr.deliver_event("bluetooth.changed", err_snap);
+    assert!(err_notified.iter().any(|id| id == EXT_ID));
+    let panel_ctx = PanelCtx {
+        monitor_name: "DP-1".to_owned(),
+        width: 350.0,
+        max_height: 520.0,
+        ..PanelCtx::default()
+    };
+    let err_panel = assert_some(mgr.render_panel(EXT_ID, &panel_ctx), "error panel");
+    let mut texts = Vec::new();
+    collect_texts(&err_panel, &mut texts);
+    assert!(
+        texts
+            .iter()
+            .any(|t| t.contains("Bluetooth adapter is blocked by rfkill")),
+        "expected rfkill error banner, got {texts:?}"
+    );
+
+    // Daemon loss clears adapters/devices and shows unavailable; restart recovers cleanly.
+    {
+        let mut s = bridge.lock_state();
+        s.available = false;
+        s.adapters.clear();
+        s.devices.clear();
+    }
+    let lost = mgr.deliver_event("bluetooth.changed", bridge.snapshot());
+    assert!(lost.iter().any(|id| id == EXT_ID));
+
+    {
+        let mut s = bridge.lock_state();
+        s.available = true;
+        s.adapters.push(MockAdapter {
+            path: "/org/bluez/hci0".to_owned(),
+            alias: "recovered-bt".to_owned(),
+            powered: true,
+            discovering: false,
+            discoverable: false,
+        });
+    }
+    let recovered = mgr.deliver_event("bluetooth.changed", bridge.snapshot());
+    assert!(recovered.iter().any(|id| id == EXT_ID));
+    let recovered_panel = assert_some(mgr.render_panel(EXT_ID, &panel_ctx), "recovered panel");
+    let mut rec_texts = Vec::new();
+    collect_texts(&recovered_panel, &mut rec_texts);
+    assert!(rec_texts.contains(&"recovered-bt"));
+    assert!(
+        !rec_texts.iter().any(|t| t.contains("blocked by rfkill")),
+        "stale error banner must clear on daemon recovery: {rec_texts:?}"
+    );
+}
+
 #[path = "ext_kylver_bluetooth_tests/actions.rs"]
 mod actions;
 #[path = "ext_kylver_bluetooth_tests/discovery.rs"]
