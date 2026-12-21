@@ -1724,6 +1724,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "kylver-broker"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "kylver-protocol",
+ "rustix 1.1.6",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "zbus",
+]
+
+[[package]]
 name = "kylver-compositor"
 version = "0.1.0"
 dependencies = [

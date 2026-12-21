@@ -84,6 +84,7 @@ fn line_has_active_env_key(trimmed: &str, key: &str) -> bool {
 pub fn render_systemd_unit(template: &str, params: &UnitRenderParams<'_>) -> String {
     let kylver_bin = params.bin_dir.join("kylver");
     let shell_bin = params.bin_dir.join("kylver-shell");
+    let broker_exec = format_systemd_exec_path(&params.bin_dir.join("kylver-broker"));
     let portal_bin = params.bin_dir.join("kylver-portal");
     let kylver_exec = format_systemd_exec_path(&kylver_bin);
     let shell_exec = format_systemd_exec_path(&shell_bin);
@@ -96,6 +97,7 @@ pub fn render_systemd_unit(template: &str, params: &UnitRenderParams<'_>) -> Str
 
     let executables = [
         ("/usr/bin/kylver-shell", shell_exec.as_str()),
+        ("/usr/bin/kylver-broker", broker_exec.as_str()),
         ("/usr/bin/kylver-portal", portal_exec.as_str()),
         ("/usr/bin/kylver", kylver_exec.as_str()),
     ];

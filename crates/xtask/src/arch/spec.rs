@@ -35,6 +35,7 @@ pub const ARCH_OPTIONS: &[&str] = &["!lto"];
 /// Virtual packages and binaries provided by `kylver-de`.
 pub const ARCH_PROVIDES: &[&str] = &[
     "kylver",
+    "kylver-broker",
     "kylver-portal",
     "kylver-shell",
     "kylver-settings",
@@ -327,6 +328,7 @@ build() {
   export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target}"
   cargo build --release --locked --offline \
     -p kylver \
+    -p kylver-broker \
     -p kylver-portal \
     -p kylver-shell \
     -p kylver-settings \

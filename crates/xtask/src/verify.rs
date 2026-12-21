@@ -163,7 +163,7 @@ fn check_staged_layout(staged_prefix: &Path, errors: &mut Vec<String>) -> PathBu
     }
     check_staged_non_empty_dir(&licenses.join(crate::LICENSE_TEXTS), errors);
 
-    // All 5 binaries under `<destdir>/<prefix>/bin/<bin>` (regular file, non-empty, 0755).
+    // All binaries under `<destdir>/<prefix>/bin/<bin>` (regular file, non-empty, 0755).
     let bin_dir = staged_prefix.join("bin");
     for bin in BINARIES {
         let path = bin_dir.join(bin);

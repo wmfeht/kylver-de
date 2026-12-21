@@ -13,6 +13,7 @@ backup=('etc/pam.d/kylver-lock')
 options=('!lto')
 provides=(
   'kylver'
+  'kylver-broker'
   'kylver-portal'
   'kylver-shell'
   'kylver-settings'
@@ -130,6 +131,7 @@ build() {
   export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target}"
   cargo build --release --locked --offline \
     -p kylver \
+    -p kylver-broker \
     -p kylver-portal \
     -p kylver-shell \
     -p kylver-settings \
