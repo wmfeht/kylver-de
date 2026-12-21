@@ -2,11 +2,41 @@
 
 //! Synchronize enabled extensions before delivering their settings.
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
 use kylver_luau::{ExtensionManager, ExtensionStatus};
 use kylver_services::{ExtensionsConfig, ShellConfig};
 use serde_json::Value;
 
 use super::LOG_TARGET;
+
+pub type RuntimeExtensionConfigs = Arc<Mutex<HashMap<String, serde_json::Map<String, Value>>>>;
+
+pub(crate) fn clock_requires_second_ticks(
+    config: &ShellConfig,
+    clock_override: Option<&serde_json::Map<String, Value>>,
+) -> bool {
+    let clock_mounted =
+        kylver_services::is_bar_widget_mounted("kylver.clock", true, config.bar.layout.as_ref())
+            && !config.extensions.is_disabled("kylver.clock");
+    if clock_mounted {
+        let mut merged = config.extensions.extension_settings_json("kylver.clock");
+        if let (Value::Object(base), Some(overrides)) = (&mut merged, clock_override) {
+            base.extend(overrides.iter().map(|(k, v)| (k.clone(), v.clone())));
+        }
+        let show_seconds = merged
+            .get("show_seconds")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let has_sec_fmt = merged
+            .get("format")
+            .and_then(Value::as_str)
+            .is_some_and(|fmt| fmt.contains("%S"));
+        return show_seconds || has_sec_fmt;
+    }
+    config.bar.show_clock && config.bar.position.is_horizontal()
+}
 
 #[derive(Clone, Copy)]
 enum Source {

@@ -192,6 +192,22 @@ local function format_display(state: ClockState, vertical: boolean): string
 	return time_str
 end
 
+local function display_fingerprint(state: ClockState): string
+	local snap = state.snapshot
+	local base = if state.custom_formatted ~= nil and state.custom_formatted ~= ""
+		then state.custom_formatted
+		else if state.config.show_seconds
+			then snap.date_iso .. "\0" .. snap.date_short .. "\0" .. snap.time_seconds
+			else snap.date_iso .. "\0" .. snap.date_short .. "\0" .. snap.time_short
+	return base
+		.. "\0"
+		.. state.mode
+		.. "\0"
+		.. tostring(state.config.show_seconds)
+		.. "\0"
+		.. tostring(state.panel_open)
+end
+
 local function cycle_mode(state: ClockState): ClockMode
 	local current_idx = 1
 	for idx, mode in ipairs(MODE_RING) do
@@ -361,12 +377,14 @@ function M.init(ctx: InitCtx): ClockState
 		timer_step_ms = 0,
 		panel_open = false,
 		panel_open_by_monitor = {},
+		last_rendered_fingerprint = nil,
 	}
 
 	pcall(shell.clock.on_change, nil)
 	pcall(shell.ipc.register, EXT_ID, nil)
 	refresh_clock(state)
 	jump_today(state)
+	state.last_rendered_fingerprint = display_fingerprint(state)
 	sync_timer(state, true)
 	return state
 end
@@ -406,6 +424,7 @@ function M.render_bar(state: ClockState, monitor_ctx: MonitorCtx): ViewNode
 		state.panel_open = false
 	end
 
+	state.last_rendered_fingerprint = display_fingerprint(state)
 	local label = format_display(state, vertical)
 	-- A multiline text node centers the block, not the individual lines.
 	local lines: { ViewNode } = {}
@@ -510,12 +529,18 @@ function M.on_event(state: ClockState, topic: string, payload: JsonValue): boole
 		else
 			refresh_clock(state)
 		end
-		return true
 	elseif topic == TICK_TOPIC or topic == "timer.wall_clock" then
 		refresh_clock(state)
-		return true
+	else
+		return false
 	end
-	return false
+
+	local next_fp = display_fingerprint(state)
+	if next_fp == state.last_rendered_fingerprint then
+		return false
+	end
+	state.last_rendered_fingerprint = next_fp
+	return true
 end
 
 function M.on_config_changed(state: ClockState, new_config: JsonObject)

@@ -362,6 +362,22 @@ impl BarLayoutConfig {
     }
 }
 
+#[must_use]
+pub fn is_bar_widget_mounted(
+    widget_id: &str,
+    is_bundled: bool,
+    layout: Option<&BarLayoutConfig>,
+) -> bool {
+    if let Some(layout_cfg) = layout {
+        return layout_cfg.contains(widget_id).is_some();
+    }
+    let default_layout = BarLayoutConfig::default_bundled();
+    if default_layout.contains(widget_id).is_some() {
+        return true;
+    }
+    !(is_bundled && widget_id.starts_with("kylver."))
+}
+
 /// `[bar]` section of `~/.config/kylver/shell.toml`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]

@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use super::{ServiceHub, ServiceHubInner};
 use crate::{
-    DEFAULT_DEBOUNCE, WatchTarget, dir_watch_targets, duration_until_next_second,
-    file_watch_targets, spawn_debounced_watcher,
+    DEFAULT_DEBOUNCE, WatchTarget, dir_watch_targets, duration_until_next_minute,
+    duration_until_next_second, file_watch_targets, spawn_debounced_watcher,
 };
 
 impl ServiceHub {
@@ -101,17 +101,48 @@ impl ServiceHub {
         }
     }
 
+    pub fn set_clock_seconds_needed(&self, needed: bool) {
+        let prev = self
+            .inner
+            .clock_seconds_needed
+            .swap(needed, Ordering::AcqRel);
+        if prev != needed {
+            self.inner.clock_wake.notify_one();
+        }
+    }
+
+    #[must_use]
+    pub fn clock_seconds_needed(&self) -> bool {
+        self.inner.clock_seconds_needed.load(Ordering::Acquire)
+    }
+
     fn start_clock(&self) {
         let rt = &self.inner.runtime_handle;
         let inner = Arc::clone(&self.inner);
         let running = Arc::clone(&self.inner.running);
         let task = rt.spawn(async move {
             while running.load(Ordering::Acquire) {
-                tokio::time::sleep(duration_until_next_second()).await;
-                if !running.load(Ordering::Acquire) {
-                    break;
+                let wait = if inner.clock_seconds_needed.load(Ordering::Acquire) {
+                    duration_until_next_second()
+                } else {
+                    duration_until_next_minute()
+                };
+                tokio::select! {
+                    () = tokio::time::sleep(wait) => {
+                        if !running.load(Ordering::Acquire) {
+                            break;
+                        }
+                        inner.refresh_clock();
+                    }
+                    () = inner.clock_wake.notified() => {
+                        if !running.load(Ordering::Acquire) {
+                            break;
+                        }
+                        if inner.clock_seconds_needed.load(Ordering::Acquire) {
+                            inner.refresh_clock();
+                        }
+                    }
                 }
-                inner.refresh_clock();
             }
         });
         self.record_task(task);

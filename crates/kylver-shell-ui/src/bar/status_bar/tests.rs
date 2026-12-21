@@ -639,3 +639,108 @@ fn assert_component_glass(comp: &StatusBar, next_ctx: &SurfaceContext) {
     assert_eq!(comp.glass_spec(next_ctx).blur_px, 0);
     assert_eq!(comp.glass_spec(next_ctx).opacity_u8, u8::MAX);
 }
+
+#[test]
+fn status_bar_skips_clock_only_redraw_when_clock_extension_owns_slot() {
+    let output = OutputInfo::new(1, "DP-1", 1440.0, 900.0, 1.0, 60_000);
+    let base = demo_snapshot(1, false, BarBackgroundMode::Opaque);
+    let init_ctx = SurfaceContext::new(
+        bar_panel_id(&output.connector_name),
+        Arc::clone(&base),
+        Some(output.clone()),
+        (1440.0, BAR_HEIGHT),
+        1.0,
+        true,
+    );
+    let hook: ZoneIndicatorsHook = Arc::new(|_, _, _, _, _| Vec::new());
+    let mut state = StatusBarState::new(init_ctx.clone()).with_zone_indicators(Some(hook));
+
+    let mut next_snap = (*base).clone();
+    next_snap.clock.time_seconds = "14:50:11".to_owned();
+    next_snap.slices.bump(ServiceSlice::Clock);
+    next_snap.revision += 1;
+    let clock_ctx = SurfaceContext::new(
+        bar_panel_id(&output.connector_name),
+        Arc::new(next_snap.clone()),
+        Some(output.clone()),
+        (1440.0, BAR_HEIGHT),
+        1.0,
+        true,
+    );
+    assert!(
+        !state.sync_context(&clock_ctx),
+        "clock-only slice update must not mark dirty when kylver.clock owns the clock"
+    );
+
+    // Explicit RequestRedraw pushes the same slices and must still trigger a redraw.
+    assert!(state.sync_context(&clock_ctx));
+
+    // A non-clock slice change must always mark dirty.
+    next_snap.slices.bump(ServiceSlice::Compositor);
+    next_snap.revision += 1;
+    let comp_ctx = SurfaceContext::new(
+        bar_panel_id(&output.connector_name),
+        Arc::new(next_snap.clone()),
+        Some(output.clone()),
+        (1440.0, BAR_HEIGHT),
+        1.0,
+        true,
+    );
+    assert!(state.sync_context(&comp_ctx));
+
+    // Built-in horizontal clock without zone_indicators still redraws on second ticks,
+    // even when bar.layout mentions kylver.clock.
+    let mut builtin_state = StatusBarState::new(init_ctx);
+    assert!(builtin_state.sync_context(&clock_ctx));
+
+    let mut layout_snap = (*base).clone();
+    layout_snap.config.bar.layout = Some(kylver_services::BarLayoutConfig {
+        right: vec!["kylver.clock".to_owned()],
+        ..kylver_services::BarLayoutConfig::default()
+    });
+    let layout_init = SurfaceContext::new(
+        bar_panel_id(&output.connector_name),
+        Arc::new(layout_snap.clone()),
+        Some(output.clone()),
+        (1440.0, BAR_HEIGHT),
+        1.0,
+        true,
+    );
+    let mut layout_builtin_state = StatusBarState::new(layout_init);
+    layout_snap.clock.time_seconds = "14:50:11".to_owned();
+    layout_snap.slices.bump(ServiceSlice::Clock);
+    layout_snap.revision += 1;
+    let layout_next = SurfaceContext::new(
+        bar_panel_id(&output.connector_name),
+        Arc::new(layout_snap),
+        Some(output.clone()),
+        (1440.0, BAR_HEIGHT),
+        1.0,
+        true,
+    );
+    assert!(layout_builtin_state.sync_context(&layout_next));
+
+    // Built-in bar with show_clock = false skips clock-only ticks.
+    let mut hidden_snap = (*base).clone();
+    hidden_snap.config.bar.show_clock = false;
+    let hidden_init = SurfaceContext::new(
+        bar_panel_id(&output.connector_name),
+        Arc::new(hidden_snap.clone()),
+        Some(output.clone()),
+        (1440.0, BAR_HEIGHT),
+        1.0,
+        true,
+    );
+    let mut hidden_state = StatusBarState::new(hidden_init);
+    hidden_snap.clock.time_seconds = "14:50:12".to_owned();
+    hidden_snap.slices.bump(ServiceSlice::Clock);
+    let hidden_next = SurfaceContext::new(
+        bar_panel_id(&output.connector_name),
+        Arc::new(hidden_snap),
+        Some(output),
+        (1440.0, BAR_HEIGHT),
+        1.0,
+        true,
+    );
+    assert!(!hidden_state.sync_context(&hidden_next));
+}

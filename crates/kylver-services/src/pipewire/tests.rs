@@ -222,3 +222,280 @@ fn resolves_kernel_sec_pid_via_client_id_ignoring_spoofed_application_pid_and_de
         .expect("stream 204");
     assert_eq!(s204.sec_pid, None);
 }
+
+#[test]
+fn stream_parser_handles_split_chunks_strings_and_back_to_back_arrays() {
+    let mut parser = monitor::JsonArrayStreamParser::new();
+    let part1 = br#"[{"id":1,"type":"PipeWire:Interface:Node","info":{"props":{"node.description":"a]b\"[c"}}}"#;
+    let part2 = br#"][{"id":2,"info":null}]"#;
+
+    assert!(parser.push(part1).expect("part1").is_empty());
+    let batches = parser.push(part2).expect("part2");
+    assert_eq!(batches.len(), 2);
+    assert_eq!(batches[0][0]["id"], 1);
+    assert_eq!(batches[1][0]["id"], 2);
+    assert!(batches[1][0]["info"].is_null());
+}
+
+#[test]
+fn accumulator_merges_updates_and_removes_deleted_objects() {
+    let mut acc = monitor::PwDumpAccumulator::default();
+    let initial: Vec<serde_json::Value> = serde_json::from_str(
+        r#"[
+            {
+                "id": 10,
+                "type": "PipeWire:Interface:Metadata",
+                "props": { "metadata.name": "default" },
+                "metadata": [{ "key": "default.audio.sink", "value": { "name": "sink-a" } }]
+            },
+            {
+                "id": 42,
+                "type": "PipeWire:Interface:Node",
+                "info": {
+                    "state": "running",
+                    "props": { "node.name": "sink-a", "media.class": "Audio/Sink", "node.description": "Speakers" },
+                    "params": { "Props": [{ "mute": false, "channelVolumes": [1.0] }] }
+                }
+            },
+            {
+                "id": 99,
+                "type": "PipeWire:Interface:Link",
+                "info": { "state": "active" }
+            },
+            {
+                "id": 100,
+                "type": "PipeWire:Interface:Port",
+                "info": { "direction": "out" }
+            }
+        ]"#,
+    )
+    .expect("initial");
+    assert!(acc.apply_batch(initial));
+    assert_eq!(acc.parse_audio().sinks[0].volume_pct, 100);
+    assert_eq!(acc.parse_audio().default_sink_id, Some(42));
+
+    let irrelevant_update: Vec<serde_json::Value> = serde_json::from_str(
+        r#"[
+            { "id": 99, "type": "PipeWire:Interface:Link", "info": { "state": "paused" } },
+            { "id": 100, "type": "PipeWire:Interface:Port", "info": null },
+            { "id": 101, "type": "PipeWire:Interface:Module", "info": {} }
+        ]"#,
+    )
+    .expect("irrelevant");
+    assert!(!acc.apply_batch(irrelevant_update));
+
+    let partial_update: Vec<serde_json::Value> = serde_json::from_str(
+        r#"[{
+            "id": 42,
+            "type": "PipeWire:Interface:Node",
+            "info": {
+                "params": { "Props": [{ "mute": true, "channelVolumes": [0.125] }] }
+            }
+        }]"#,
+    )
+    .expect("partial update");
+    assert!(acc.apply_batch(partial_update));
+    let parsed = acc.parse_audio();
+    assert_eq!(parsed.sinks.len(), 1);
+    assert_eq!(parsed.sinks[0].name, "sink-a");
+    assert_eq!(parsed.sinks[0].description, "Speakers");
+    assert_eq!(parsed.sinks[0].state, "running");
+    assert_eq!(parsed.sinks[0].volume_pct, 50);
+    assert!(parsed.sinks[0].muted);
+    assert_eq!(parsed.default_sink_id, Some(42));
+
+    let null_prop_removal: Vec<serde_json::Value> = serde_json::from_str(
+        r#"[{
+            "id": 42,
+            "info": { "props": { "node.description": null } }
+        }]"#,
+    )
+    .expect("null prop");
+    assert!(acc.apply_batch(null_prop_removal));
+    assert_eq!(acc.parse_audio().sinks[0].description, "sink-a");
+
+    let removed_with_type: Vec<serde_json::Value> =
+        serde_json::from_str(r#"[{ "id": 42, "type": "PipeWire:Interface:Node", "info": null }]"#)
+            .expect("removed with type");
+    assert!(acc.apply_batch(removed_with_type));
+    assert!(acc.parse_audio().sinks.is_empty());
+
+    let duplicate_remove: Vec<serde_json::Value> =
+        serde_json::from_str(r#"[{ "id": 42, "info": null }]"#).expect("duplicate remove");
+    assert!(!acc.apply_batch(duplicate_remove));
+}
+
+#[cfg(unix)]
+#[test]
+fn start_streams_from_single_monitor_process_and_stops_cleanly() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let count_file = dir.path().join("spawns.txt");
+    let script = dir.path().join("mock-pw-dump.sh");
+    let script_body = format!(
+        r#"#!/bin/sh
+echo x >> "{}"
+cat <<'EOF'
+[{{"id":10,"type":"PipeWire:Interface:Metadata","props":{{"metadata.name":"default"}},"metadata":[{{"key":"default.audio.sink","value":{{"name":"sink-a"}}}}]}},{{"id":42,"type":"PipeWire:Interface:Node","info":{{"state":"running","props":{{"node.name":"sink-a","media.class":"Audio/Sink"}},"params":{{"Props":[{{"mute":false,"channelVolumes":[1.0]}}]}}}}}}]
+EOF
+sleep 0.1
+cat <<'EOF'
+[{{"id":42,"type":"PipeWire:Interface:Node","info":{{"state":"running","props":{{"node.name":"sink-a","media.class":"Audio/Sink"}},"params":{{"Props":[{{"mute":true,"channelVolumes":[0.125]}}]}}}}}}]
+EOF
+sleep 30
+"#,
+        count_file.display()
+    );
+    std::fs::write(&script, script_body).expect("write script");
+    let mut perms = std::fs::metadata(&script).expect("meta").permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script, perms).expect("chmod");
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("rt");
+    let svc = PipeWireService::offline_with_programs(script.to_string_lossy(), "wpctl");
+    let running = Arc::new(AtomicBool::new(true));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let task = svc.start(rt.handle(), Arc::clone(&running), move |snap| {
+        let _ = tx.send(snap);
+    });
+
+    let first = rx
+        .recv_timeout(std::time::Duration::from_secs(3))
+        .expect("initial monitor snapshot");
+    assert_eq!(first.default_sink().expect("sink").volume_pct, 100);
+    assert!(svc.is_monitor_active());
+
+    let second = rx
+        .recv_timeout(std::time::Duration::from_secs(3))
+        .expect("delta monitor snapshot");
+    assert_eq!(second.default_sink().expect("sink").volume_pct, 50);
+    assert!(second.default_sink().expect("sink").muted);
+
+    let spawns = std::fs::read_to_string(&count_file)
+        .expect("read spawn count")
+        .lines()
+        .count();
+    assert_eq!(spawns, 1, "pw-dump --monitor must spawn only one process");
+
+    running.store(false, Ordering::Release);
+    svc.stop();
+    rt.block_on(task).expect("join monitor task");
+    assert!(!svc.is_monitor_active());
+}
+
+#[cfg(unix)]
+#[test]
+fn start_falls_back_to_polling_when_monitor_exits_without_output() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let script = dir.path().join("mock-pw-dump-no-monitor.sh");
+    std::fs::write(
+        &script,
+        r#"#!/bin/sh
+if [ "$1" = "--monitor" ]; then
+    echo "pw-dump: unrecognized option '--monitor'" >&2
+    exit 1
+fi
+cat <<'EOF'
+[{"id":10,"type":"PipeWire:Interface:Metadata","props":{"metadata.name":"default"},"metadata":[{"key":"default.audio.sink","value":{"name":"sink-b"}}]},{"id":55,"type":"PipeWire:Interface:Node","info":{"state":"running","props":{"node.name":"sink-b","media.class":"Audio/Sink"},"params":{"Props":[{"mute":false,"channelVolumes":[0.125]}]}}}]
+EOF
+"#,
+    )
+    .expect("write script");
+    let mut perms = std::fs::metadata(&script).expect("meta").permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script, perms).expect("chmod");
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("rt");
+    let svc = PipeWireService::offline_with_programs(script.to_string_lossy(), "wpctl");
+    let running = Arc::new(AtomicBool::new(true));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let task = svc.start(rt.handle(), Arc::clone(&running), move |snap| {
+        let _ = tx.send(snap);
+    });
+
+    let snap = rx
+        .recv_timeout(std::time::Duration::from_secs(6))
+        .expect("fallback poll snapshot");
+    assert_eq!(snap.default_sink().expect("sink").volume_pct, 50);
+    assert!(!svc.is_monitor_active());
+
+    running.store(false, Ordering::Release);
+    svc.stop();
+    rt.block_on(task).expect("join fallback task");
+}
+
+#[cfg(unix)]
+#[test]
+fn monitor_retries_after_transient_connect_failure() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let marker = dir.path().join("attempted");
+    let script = dir.path().join("mock-pw-dump-transient.sh");
+    let body = format!(
+        r#"#!/bin/sh
+if [ ! -f "{0}" ]; then
+    touch "{0}"
+    echo "can't connect: Host is down" >&2
+    exit 1
+fi
+cat <<'EOF'
+[{{"id":10,"type":"PipeWire:Interface:Metadata","props":{{"metadata.name":"default"}},"metadata":[{{"key":"default.audio.sink","value":{{"name":"sink-c"}}}}]}},{{"id":77,"type":"PipeWire:Interface:Node","info":{{"state":"running","props":{{"node.name":"sink-c","media.class":"Audio/Sink"}},"params":{{"Props":[{{"mute":false,"channelVolumes":[1.0]}}]}}}}}}]
+EOF
+sleep 30
+"#,
+        marker.display()
+    );
+    std::fs::write(&script, body).expect("write script");
+    let mut perms = std::fs::metadata(&script).expect("meta").permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script, perms).expect("chmod");
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("rt");
+    let svc = PipeWireService::offline_with_programs(script.to_string_lossy(), "wpctl");
+    svc.inner.live.store(true, Ordering::Release);
+    let running = Arc::new(AtomicBool::new(true));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let cb: ChangeCallback = Arc::new(move |snap| {
+        let _ = tx.send(snap);
+    });
+
+    let first_exit = rt.block_on(monitor::run_monitor_session(&svc, &running, &cb));
+    assert_eq!(
+        first_exit,
+        monitor::MonitorExit::Disconnected { saw_batch: false },
+        "transient connect failure must retry --monitor rather than permanently downgrade"
+    );
+
+    let svc_retry = svc.clone();
+    let running_retry = Arc::clone(&running);
+    let task = rt
+        .spawn(async move { monitor::run_monitor_session(&svc_retry, &running_retry, &cb).await });
+    let snap = rx
+        .recv_timeout(std::time::Duration::from_secs(3))
+        .expect("retried monitor snapshot");
+    assert_eq!(snap.default_sink().expect("sink").volume_pct, 100);
+    assert!(svc.is_monitor_active());
+
+    running.store(false, Ordering::Release);
+    svc.stop();
+    assert_eq!(
+        rt.block_on(task).expect("join retry"),
+        monitor::MonitorExit::Stopped
+    );
+}
