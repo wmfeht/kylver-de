@@ -74,6 +74,7 @@ impl Session {
                             | "capture"
                             | "semantic_act"
                             | "foreground_input"
+                            | "harness.replay"
                             | "audio.inspect"
                             | "audio.set_muted"
                     )
@@ -145,6 +146,10 @@ impl Session {
     fn route(&mut self, op: Op, mut args: Value) -> Result<Value, images::Failure> {
         Self::check_strength(&mut args)?;
         match op {
+            Op::HarnessReplay => {
+                self.require("harness.replay")?;
+                crate::replay::execute_inline(args, self.dry_run)
+            }
             Op::UiScreenshot | Op::UiZoom | Op::ImageRead => return self.image(op, args),
             Op::UiInspect | Op::UiFind | Op::DesktopSnapshot | Op::UiWait => self.observe(op, args),
             _ => Err(Code::Unsupported),

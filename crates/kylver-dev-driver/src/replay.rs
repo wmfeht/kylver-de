@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: MIT
 
+mod inline;
+
+pub(crate) use inline::execute as execute_inline;
+
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -16,6 +20,29 @@ struct Replay {
 }
 
 impl Replay {
+    fn new(run: &Run) -> Result<Self> {
+        Ok(Self {
+            desktop: Desktop::new(run.fixture, &run.variant)?,
+            devices: HashMap::new(),
+            trace: Vec::new(),
+        })
+    }
+
+    fn record(&mut self, line: usize, step: &Step) -> Result<()> {
+        let result = self.run(step);
+        let audio = self
+            .desktop
+            .default_output()
+            .ok()
+            .map(|d| json!({"id":d.id, "muted":d.muted, "volume_pct":d.volume_pct}));
+        self.trace.push(json!({
+            "line":line, "command":step, "at_ms":self.desktop.now_ms,
+            "recipient":self.desktop.recipient, "ok":result.is_ok(),
+            "surface":self.desktop.surface(), "default_output":audio
+        }));
+        result
+    }
+
     fn matches(&self, predicate: &Predicate) -> Result<bool> {
         match predicate {
             Predicate::Visible { visible } => Ok(self.desktop.find(visible)?.is_some()),
@@ -107,17 +134,11 @@ pub fn execute(run: &Run) -> Result<()> {
 }
 
 fn execute_in(run: &Run, root: &Path) -> Result<()> {
-    let mut replay = Replay {
-        desktop: Desktop::new(run.fixture, &run.variant)?,
-        devices: HashMap::new(),
-        trace: Vec::new(),
-    };
+    let mut replay = Replay::new(run)?;
     let mut failures = Vec::new();
     for (index, step) in run.steps.iter().enumerate() {
         let line = index + 2;
-        let result = replay.run(step);
-        replay.trace.push(json!({"line":line,"command":step,"at_ms":replay.desktop.now_ms,"recipient":replay.desktop.recipient,"ok":result.is_ok()}));
-        if let Err(error) = result {
+        if let Err(error) = replay.record(line, step) {
             let reason = format!("{}:{line} {error:#}", run.name());
             let mut dir = root.join(run.name());
             if !failures.is_empty() {

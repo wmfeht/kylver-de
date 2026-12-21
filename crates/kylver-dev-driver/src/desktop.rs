@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use std::path::Path;
+use std::time::Instant;
 
 use anyhow::{Context, Result, ensure};
 use image::RgbaImage;
@@ -21,6 +22,7 @@ pub struct Desktop {
     pub now_ms: u64,
     pub recipient: Option<String>,
     suppress: bool,
+    pub(crate) deadline: Option<Instant>,
     #[cfg(test)]
     pub(crate) hover_lag_ms: u64,
 }
@@ -58,6 +60,7 @@ impl Desktop {
             now_ms: 0,
             recipient: None,
             suppress: false,
+            deadline: None,
             #[cfg(test)]
             hover_lag_ms: 0,
         };
@@ -67,6 +70,9 @@ impl Desktop {
 
     pub fn advance(&mut self, mut ms: u64) -> Result<()> {
         while ms > 0 {
+            if let Some(deadline) = self.deadline {
+                ensure!(Instant::now() < deadline, "fixture deadline exceeded");
+            }
             let delta = ms.min(16);
             self.now_ms += delta;
             self.panels.step(self.now_ms, delta)?;
