@@ -82,6 +82,7 @@ pub const ARCH_MAKEDEPENDS: &[&str] = &[
 
 /// Optional runtime integrations (`optdepends`) for `kylver-de`.
 pub const ARCH_OPTDEPENDS: &[&str] = &[
+    "bubblewrap: isolated client launcher for kylverctl drive --sandbox",
     "xdg-desktop-portal-gtk: FileChooser, OpenURI, Access, Background, and Notification portal fallback",
     "networkmanager: Wi-Fi, Ethernet, and VPN management in shell and settings",
     "bluez: Bluetooth adapter and device management",
