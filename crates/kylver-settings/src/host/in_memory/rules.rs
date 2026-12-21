@@ -83,13 +83,19 @@ pub(in crate::host) fn clear_window_transparency_rule(
             kind: RuleMutationKind::NoChange,
         });
     };
+    if g.window_rules[idx].config.transparency.is_none() {
+        return Ok(RuleMutationOutcome {
+            id: id.clone(),
+            path: rule_path(&id),
+            kind: RuleMutationKind::NoChange,
+        });
+    }
     let is_system = g.window_rules[idx].layer == RuleSourceLayer::System;
-    let had_transparency = g.window_rules[idx].config.transparency.is_some();
     g.window_rules[idx].config.transparency = None;
     let kind = if has_any_domain_section(&g.window_rules[idx].config) {
         g.window_rules[idx].layer = RuleSourceLayer::User;
         RuleMutationKind::WroteUserFile
-    } else if is_system && had_transparency {
+    } else if is_system {
         g.window_rules[idx].layer = RuleSourceLayer::User;
         g.window_rules[idx].config.rule.enabled = false;
         RuleMutationKind::SuppressedSystemRule
@@ -125,4 +131,48 @@ pub(in crate::host) fn suppress_window_rule(
         path: rule_path(&id),
         kind,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use kylver_tokens::{PlacementRuleSection, WindowRuleMatch, hdr::MatchPattern};
+
+    use super::*;
+
+    #[test]
+    fn clear_placement_only_rule_returns_no_change() {
+        for layer in [RuleSourceLayer::User, RuleSourceLayer::System] {
+            let host = InMemorySettingsHost::default();
+            host.set_window_rules(vec![WindowRuleSummary {
+                id: "placement-only".to_owned(),
+                filename: "placement-only.toml".to_owned(),
+                layer,
+                config: WindowRuleConfig {
+                    rule: RuleMeta {
+                        id: "placement-only".to_owned(),
+                        label: "Placement Only".to_owned(),
+                        enabled: true,
+                        priority: 0,
+                    },
+                    matcher: WindowRuleMatch {
+                        app_id: Some(MatchPattern::Exact("mpv".to_owned())),
+                        ..WindowRuleMatch::default()
+                    },
+                    placement: Some(PlacementRuleSection {
+                        floating: Some(true),
+                        ..PlacementRuleSection::default()
+                    }),
+                    transparency: None,
+                    hdr: None,
+                },
+            }]);
+
+            let outcome = clear_window_transparency_rule(&host, "placement-only").expect("clear");
+            assert_eq!(outcome.kind, RuleMutationKind::NoChange);
+            let rules = load_window_rules(&host);
+            assert_eq!(rules.len(), 1);
+            assert_eq!(rules[0].layer, layer);
+            assert!(rules[0].config.placement.is_some());
+        }
+    }
 }

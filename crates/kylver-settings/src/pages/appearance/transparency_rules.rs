@@ -9,10 +9,16 @@ use rune::{El, Tx, col, row, text};
 
 use crate::controls::{
     BadgeTone, OwnedSegmentChoice, PickHandler, Range, RowSpec, action_button, badge_pill,
-    danger_action_button, group_card, keyed_draft_text_field, keyed_slider_control, option_row,
-    row_desc_font, row_title_font, segmented_toggles_owned, switch_control,
+    danger_action_button, group_card, keyed_draft_text_field, keyed_slider_commit_control,
+    keyed_slider_control, option_row, row_desc_font, row_title_font, segmented_toggles_owned,
+    switch_control,
 };
 use crate::state::SettingsState;
+
+const MIN_OPACITY_PERCENT: f64 = 0.0;
+const MAX_OPACITY_PERCENT: f64 = 100.0;
+const MIN_UNFOCUSED_PERCENT: f64 = 0.0;
+const MAX_UNFOCUSED_PERCENT: f64 = 200.0;
 
 fn match_summary(rule: &WindowRuleSummary) -> String {
     let mut parts = Vec::new();
@@ -208,10 +214,11 @@ fn draft_percent_sliders(state: &SettingsState, look: &KylverLook) -> El {
         "trans-draft-opacity".to_owned(),
         "Opacity".to_owned(),
         f64::from(state.transparency_draft.opacity_percent),
-        Range::new(5.0, 100.0, 1.0),
+        Range::new(MIN_OPACITY_PERCENT, MAX_OPACITY_PERCENT, 1.0),
         "%",
         |s, val, _| {
-            s.transparency_draft.opacity_percent = val.round().clamp(5.0, 100.0) as u8;
+            s.transparency_draft.opacity_percent =
+                val.round().clamp(MIN_OPACITY_PERCENT, MAX_OPACITY_PERCENT) as u8;
         },
     );
     let unfocused_slider = keyed_slider_control(
@@ -220,10 +227,12 @@ fn draft_percent_sliders(state: &SettingsState, look: &KylverLook) -> El {
         "trans-draft-unfocused".to_owned(),
         "Unfocused".to_owned(),
         f64::from(state.transparency_draft.unfocused_percent),
-        Range::new(5.0, 150.0, 1.0),
+        Range::new(MIN_UNFOCUSED_PERCENT, MAX_UNFOCUSED_PERCENT, 1.0),
         "%",
         |s, val, _| {
-            s.transparency_draft.unfocused_percent = val.round().clamp(5.0, 150.0) as u8;
+            s.transparency_draft.unfocused_percent =
+                val.round()
+                    .clamp(MIN_UNFOCUSED_PERCENT, MAX_UNFOCUSED_PERCENT) as u8;
         },
     );
     row()
@@ -254,38 +263,38 @@ fn rule_percent_sliders(
     let opacity_pct = f64::from(
         (opacity.unwrap_or(theme_t.surface_opacity) * 100.0)
             .round()
-            .clamp(5.0, 100.0),
+            .clamp(MIN_OPACITY_PERCENT as f32, MAX_OPACITY_PERCENT as f32),
     );
     let unfocused_pct = f64::from(
         (unfocused_multiplier.unwrap_or(theme_t.unfocused_multiplier) * 100.0)
             .round()
-            .clamp(5.0, 150.0),
+            .clamp(MIN_UNFOCUSED_PERCENT as f32, MAX_UNFOCUSED_PERCENT as f32),
     );
     let op_id = rule_id.to_owned();
-    let opacity_slider = keyed_slider_control(
+    let opacity_slider = keyed_slider_commit_control(
         state,
         look,
         format!("trans-rule-opacity-{rule_id}"),
         format!("Opacity for {title}"),
         opacity_pct,
-        Range::new(5.0, 100.0, 1.0),
+        Range::new(MIN_OPACITY_PERCENT, MAX_OPACITY_PERCENT, 1.0),
         "%",
         move |s, val, _| {
-            let next = (val.clamp(5.0, 100.0) / 100.0) as f32;
+            let next = (val.clamp(MIN_OPACITY_PERCENT, MAX_OPACITY_PERCENT) / 100.0) as f32;
             s.update_transparency_rule_section(&op_id, |sec| sec.opacity = Some(next));
         },
     );
     let uf_id = rule_id.to_owned();
-    let unfocused_slider = keyed_slider_control(
+    let unfocused_slider = keyed_slider_commit_control(
         state,
         look,
         format!("trans-rule-unfocused-{rule_id}"),
         format!("Unfocused multiplier for {title}"),
         unfocused_pct,
-        Range::new(5.0, 150.0, 1.0),
+        Range::new(MIN_UNFOCUSED_PERCENT, MAX_UNFOCUSED_PERCENT, 1.0),
         "%",
         move |s, val, _| {
-            let next = (val.clamp(5.0, 150.0) / 100.0) as f32;
+            let next = (val.clamp(MIN_UNFOCUSED_PERCENT, MAX_UNFOCUSED_PERCENT) / 100.0) as f32;
             s.update_transparency_rule_section(&uf_id, |sec| {
                 sec.unfocused_multiplier = Some(next);
             });
@@ -511,13 +520,27 @@ mod tests {
         state.transparency_draft.app_id = "foot".to_owned();
         state.transparency_draft.label = "Foot Terminal".to_owned();
         state.transparency_draft.mode = Some(TransparencyMode::Native);
+        state.transparency_draft.opacity_percent = 0;
+        state.transparency_draft.unfocused_percent = 200;
         state.transparency_draft.blur = true;
         state.add_transparency_rule_from_draft();
         assert!(state.save_error.is_none());
         assert_eq!(state.transparency_rules().len(), 3);
+        let foot = state
+            .window_rules
+            .iter()
+            .find(|r| r.id == "foot")
+            .expect("foot added");
+        let foot_t = foot.config.transparency.as_ref().expect("foot trans");
+        assert_eq!(foot_t.opacity, Some(0.0));
+        assert_eq!(foot_t.unfocused_multiplier, Some(2.0));
 
-        // Toggle blur off on mixed while preserving sibling placement & hdr.
-        state.update_transparency_rule_section("mixed", |sec| sec.blur = Some(false));
+        // Update blur, opacity, and unfocused_multiplier on mixed while preserving sibling placement & hdr.
+        state.update_transparency_rule_section("mixed", |sec| {
+            sec.blur = Some(false);
+            sec.opacity = Some(0.42);
+            sec.unfocused_multiplier = Some(1.75);
+        });
         let mixed = state
             .window_rules
             .iter()
@@ -525,10 +548,10 @@ mod tests {
             .expect("mixed");
         assert!(mixed.config.placement.is_some());
         assert!(mixed.config.hdr.is_some());
-        assert_eq!(
-            mixed.config.transparency.as_ref().and_then(|t| t.blur),
-            Some(false)
-        );
+        let mixed_t = mixed.config.transparency.as_ref().expect("mixed trans");
+        assert_eq!(mixed_t.blur, Some(false));
+        assert_eq!(mixed_t.opacity, Some(0.42));
+        assert_eq!(mixed_t.unfocused_multiplier, Some(1.75));
 
         // Clearing mixed removes only [transparency], keeping [placement] & [hdr].
         state.clear_transparency_rule("mixed");

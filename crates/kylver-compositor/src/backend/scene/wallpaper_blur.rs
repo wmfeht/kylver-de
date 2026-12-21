@@ -14,6 +14,7 @@ use super::window_layout::OrderedVisibleWindow;
 
 pub(super) const WALLPAPER_BLUR_VIEW_ID_BASE: u64 = 1_u64 << 62;
 const MAX_BLUR_LAYERS: usize = 2;
+const MIN_VISIBLE_BLUR_ALPHA: f32 = 0.001;
 
 #[must_use]
 pub(super) const fn wallpaper_blur_view_id(output_id: OutputId, slot: usize) -> u64 {
@@ -128,6 +129,7 @@ pub(super) struct WallpaperBlurRequest<'a> {
 #[derive(Default)]
 pub(super) struct OutputWallpaperBlurs {
     by_output: HashMap<OutputId, CachedOutputWallpaperBlur>,
+    pending_evictions: Vec<u64>,
     next_content_revision: u64,
 }
 
@@ -139,6 +141,23 @@ impl OutputWallpaperBlurs {
 
     pub(super) fn clear(&mut self) {
         self.by_output.clear();
+        self.pending_evictions.clear();
+    }
+
+    fn drain_pending_evictions(&mut self, evicted_view_ids: &mut Vec<u64>) {
+        if !self.pending_evictions.is_empty() {
+            evicted_view_ids.append(&mut self.pending_evictions);
+        }
+    }
+
+    fn prune_empty_output(&mut self, output_id: OutputId) {
+        if self
+            .by_output
+            .get(&output_id)
+            .is_some_and(|entry| entry.slots.iter().all(Option::is_none))
+        {
+            self.by_output.remove(&output_id);
+        }
     }
 
     pub(super) fn evict_output(&mut self, output_id: OutputId) -> Vec<u64> {
@@ -226,28 +245,34 @@ impl OutputWallpaperBlurs {
         ctx: &VulkanHostContext,
         encoder: &mut wgpu::CommandEncoder,
     ) -> Result<WallpaperBlurFrameResult, GpuError> {
+        let mut evicted_view_ids = Vec::new();
+        self.drain_pending_evictions(&mut evicted_view_ids);
         let Some(blur_px) = max_tiled_blur_px(req.ordered_windows) else {
+            evicted_view_ids.extend(self.evict_output(req.render_output_id));
             return Ok(WallpaperBlurFrameResult {
-                evicted_view_ids: self.evict_output(req.render_output_id),
+                evicted_view_ids,
                 ..WallpaperBlurFrameResult::default()
             });
         };
         if req.wallpaper_draws.is_empty() {
+            evicted_view_ids.extend(self.evict_output(req.render_output_id));
             return Ok(WallpaperBlurFrameResult {
-                evicted_view_ids: self.evict_output(req.render_output_id),
+                evicted_view_ids,
                 ..WallpaperBlurFrameResult::default()
             });
         }
 
         let color_key = BlurColorTargetKey::from_target(req.color_target);
-        let mut result = WallpaperBlurFrameResult::default();
+        let mut result = WallpaperBlurFrameResult {
+            evicted_view_ids,
+            ..WallpaperBlurFrameResult::default()
+        };
         let mut used_slots = [false; MAX_BLUR_LAYERS];
 
-        for &(source_buffer_id, alpha) in req.wallpaper_draws.iter().take(MAX_BLUR_LAYERS) {
-            let clamped_alpha = alpha.clamp(0.0, 1.0);
-            if clamped_alpha <= 0.001 {
-                continue;
-            }
+        for (source_buffer_id, clamped_alpha) in active_wallpaper_draws(req.wallpaper_draws)
+            .into_iter()
+            .flatten()
+        {
             let Some(source_tex) = shm_cache.get(source_buffer_id) else {
                 continue;
             };
@@ -272,6 +297,7 @@ impl OutputWallpaperBlurs {
                 (source_tex.view(), blur_px),
                 (backdrop_blur, ctx, encoder),
                 &mut result.stats,
+                &mut result.evicted_view_ids,
             )?
             else {
                 continue;
@@ -289,6 +315,10 @@ impl OutputWallpaperBlurs {
         Ok(result)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal helper forwards borrowed GPU encoder and frame outputs"
+    )]
     fn ensure_layer_slot(
         &mut self,
         req: &WallpaperBlurRequest<'_>,
@@ -301,6 +331,7 @@ impl OutputWallpaperBlurs {
             &mut wgpu::CommandEncoder,
         ),
         stats_out: &mut BlurPassStats,
+        evicted_view_ids: &mut Vec<u64>,
     ) -> Result<Option<usize>, GpuError> {
         if let Some(hit_idx) = self
             .by_output
@@ -316,6 +347,7 @@ impl OutputWallpaperBlurs {
         let entry = self.by_output.entry(req.render_output_id).or_default();
         let target_slot = entry.pick_write_slot(used_slots);
         let mut cached_tex = entry.slots[target_slot].take().map(|l| l.texture);
+        let had_existing = cached_tex.is_some();
         backdrop_blur.set_color_target(req.color_target);
         match backdrop_blur.encode_full_texture_blur(
             ctx,
@@ -329,6 +361,11 @@ impl OutputWallpaperBlurs {
             Ok(stats) => {
                 stats_out.accumulate(stats);
                 let Some(texture) = cached_tex else {
+                    if had_existing {
+                        evicted_view_ids
+                            .push(wallpaper_blur_view_id(req.render_output_id, target_slot));
+                    }
+                    self.prune_empty_output(req.render_output_id);
                     return Ok(None);
                 };
                 entry.slots[target_slot] = Some(CachedWallpaperBlurLayer {
@@ -344,6 +381,11 @@ impl OutputWallpaperBlurs {
                     output_id = req.render_output_id.0,
                     "failed to blur cached wallpaper"
                 );
+                if had_existing {
+                    self.pending_evictions
+                        .push(wallpaper_blur_view_id(req.render_output_id, target_slot));
+                }
+                self.prune_empty_output(req.render_output_id);
                 Err(err)
             }
         }
@@ -371,6 +413,27 @@ impl OutputWallpaperBlurs {
     }
 }
 
+fn active_wallpaper_draws(
+    wallpaper_draws: &[(ClientBufferId, f32)],
+) -> [Option<(ClientBufferId, f32)>; MAX_BLUR_LAYERS] {
+    let mut out = [None; MAX_BLUR_LAYERS];
+    let mut count = 0;
+    for &(id, alpha) in wallpaper_draws {
+        let clamped = alpha.clamp(0.0, 1.0);
+        if clamped <= MIN_VISIBLE_BLUR_ALPHA {
+            continue;
+        }
+        if count < MAX_BLUR_LAYERS {
+            out[count] = Some((id, clamped));
+            count += 1;
+        } else {
+            out.rotate_left(1);
+            out[MAX_BLUR_LAYERS - 1] = Some((id, clamped));
+        }
+    }
+    out
+}
+
 fn max_tiled_blur_px(ordered_windows: &[OrderedVisibleWindow]) -> Option<u32> {
     ordered_windows
         .iter()
@@ -378,4 +441,30 @@ fn max_tiled_blur_px(ordered_windows: &[OrderedVisibleWindow]) -> Option<u32> {
         .map(|w| w.transparency.blur_px)
         .filter(|&px| px > 0)
         .max()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn active_wallpaper_draws_skips_near_zero_and_retains_newest_layers() {
+        let a = ClientBufferId(1);
+        let b = ClientBufferId(2);
+        let c = ClientBufferId(3);
+
+        assert_eq!(
+            active_wallpaper_draws(&[(a, 0.0005), (b, 0.4), (c, 1.2)]),
+            [Some((b, 0.4)), Some((c, 1.0))]
+        );
+        assert_eq!(
+            active_wallpaper_draws(&[(a, 0.2), (b, 0.5), (c, 0.9)]),
+            [Some((b, 0.5)), Some((c, 0.9))]
+        );
+        assert_eq!(
+            active_wallpaper_draws(&[(a, 0.2), (b, 0.5), (c, 0.0)]),
+            [Some((a, 0.2)), Some((b, 0.5))]
+        );
+        assert_eq!(active_wallpaper_draws(&[(a, 0.0)]), [None, None]);
+    }
 }

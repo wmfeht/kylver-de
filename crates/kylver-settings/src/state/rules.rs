@@ -96,11 +96,11 @@ impl SettingsState {
                 return;
             }
         };
-        let opacity = (f32::from(self.transparency_draft.opacity_percent.clamp(5, 100)) / 100.0)
-            .clamp(0.05, 1.0);
-        let unfocused = (f32::from(self.transparency_draft.unfocused_percent.clamp(5, 150))
+        let opacity = (f32::from(self.transparency_draft.opacity_percent.clamp(0, 100)) / 100.0)
+            .clamp(0.0, 1.0);
+        let unfocused = (f32::from(self.transparency_draft.unfocused_percent.clamp(0, 200))
             / 100.0)
-            .clamp(0.05, 1.5);
+            .clamp(0.0, 2.0);
         let label = if self.transparency_draft.label.trim().is_empty() {
             app_id.clone()
         } else {

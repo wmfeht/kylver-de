@@ -635,12 +635,53 @@ pub fn keyed_slider_control(
     unit: &str,
     on_change: impl Fn(&mut SettingsState, f64, &mut Tx) + 'static,
 ) -> El {
+    keyed_slider_with_mode(
+        state,
+        look,
+        (key, label, value, range, unit),
+        false,
+        on_change,
+    )
+}
+
+#[must_use]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors keyed_slider_control for commit-on-release persistence"
+)]
+pub fn keyed_slider_commit_control(
+    state: &SettingsState,
+    look: &KylverLook,
+    key: String,
+    label: String,
+    value: f64,
+    range: Range,
+    unit: &str,
+    on_commit: impl Fn(&mut SettingsState, f64, &mut Tx) + 'static,
+) -> El {
+    keyed_slider_with_mode(
+        state,
+        look,
+        (key, label, value, range, unit),
+        true,
+        on_commit,
+    )
+}
+
+fn keyed_slider_with_mode(
+    state: &SettingsState,
+    look: &KylverLook,
+    spec: (String, String, f64, Range, &str),
+    commit_on_release: bool,
+    on_change: impl Fn(&mut SettingsState, f64, &mut Tx) + 'static,
+) -> El {
+    let (key, label, value, range, unit) = spec;
     let field = numeric::KeyedNumber::new(FieldLabel::new(key, label), value, range, unit);
     let current = match state.slider_fields.get(&field.key) {
         Some(sf) if sf.slider.dragging() => sf.slider.value(),
         _ => field.clamped,
     };
-    field.slider(current, look, on_change)
+    field.slider(current, look, commit_on_release, on_change)
 }
 
 /// Interactive multi-monitor arrangement canvas (`w_full`, `h: 210px`) scaling logical monitor

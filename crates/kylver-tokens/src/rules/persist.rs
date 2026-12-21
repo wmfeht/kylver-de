@@ -318,7 +318,7 @@ pub fn clear_transparency_rule(
         .is_some_and(|rule| rule.config.transparency.is_some());
 
     if (!user_exists && !system_has_transparency)
-        || (user_exists && !system_has_transparency && !table.contains_key("transparency"))
+        || (user_exists && !table.contains_key("transparency"))
     {
         return Ok(RuleMutationOutcome {
             id,
@@ -563,5 +563,75 @@ floating = true
         assert_eq!(outcome.kind, RuleMutationKind::NoChange);
         assert_eq!(outcome.path, file);
         assert_eq!(fs::read_to_string(&file).expect("read"), original);
+    }
+
+    #[test]
+    fn clear_returns_no_change_when_user_override_lacks_transparency_over_system_rule() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let sys_dir = tmp.path().join("sys");
+        let user_dir = tmp.path().join("user");
+        fs::create_dir_all(&sys_dir).expect("mkdir sys");
+        fs::create_dir_all(&user_dir).expect("mkdir user");
+        let sys_rule = r#"
+[rule]
+id = "shadowed"
+enabled = true
+
+[match]
+app_id = { mode = "exact", value = "kitty" }
+
+[placement]
+floating = true
+
+[transparency]
+mode = "compositor"
+opacity = 0.8
+"#;
+        fs::write(sys_dir.join("shadowed.toml"), sys_rule).expect("write sys");
+        let user_placement = r#"
+[rule]
+id = "shadowed"
+enabled = true
+
+[match]
+app_id = { mode = "exact", value = "kitty" }
+
+[placement]
+floating = false
+"#;
+        let user_file = user_dir.join("shadowed.toml");
+        fs::write(&user_file, user_placement).expect("write user");
+        let dirs = vec![sys_dir.clone(), user_dir.clone()];
+
+        let outcome = clear_transparency_rule(&dirs, &user_dir, "shadowed").expect("clear");
+        assert_eq!(outcome.kind, RuleMutationKind::NoChange);
+        assert_eq!(outcome.path, user_file);
+        assert_eq!(
+            fs::read_to_string(&user_file).expect("read"),
+            user_placement
+        );
+
+        let sys_only = r#"
+[rule]
+id = "suppressed"
+enabled = true
+
+[match]
+app_id = { mode = "exact", value = "foot" }
+
+[transparency]
+mode = "native"
+blur = true
+"#;
+        fs::write(sys_dir.join("suppressed.toml"), sys_only).expect("write sys only");
+        let first = clear_transparency_rule(&dirs, &user_dir, "suppressed").expect("first clear");
+        assert_eq!(first.kind, RuleMutationKind::SuppressedSystemRule);
+        let suppressed_content = fs::read_to_string(&first.path).expect("read suppressed");
+        let second = clear_transparency_rule(&dirs, &user_dir, "suppressed").expect("second clear");
+        assert_eq!(second.kind, RuleMutationKind::NoChange);
+        assert_eq!(
+            fs::read_to_string(&second.path).expect("read suppressed again"),
+            suppressed_content
+        );
     }
 }
