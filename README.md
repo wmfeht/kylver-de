@@ -10,7 +10,9 @@ Kylver ships the compositor, desktop shell, Settings app, XDG Desktop Portal bac
   <a href="docs/screenshots/tiling.webp"><img src="docs/screenshots/tiling.webp" width="49%" alt="Tokyo Night: Neovim and Fastfetch tiled side by side in Master Stack over a neon city street"></a>
   <a href="docs/screenshots/calendar.webp"><img src="docs/screenshots/calendar.webp" width="49%" alt="Retro 82: floating bar and calendar over the Industrial Moon skyline"></a><br>
   <a href="docs/screenshots/floating.webp"><img src="docs/screenshots/floating.webp" width="49%" alt="Nord: a floating image viewer showing a fjord over Strata’s wallpaper grid in 10xer mode"></a>
-  <a href="docs/screenshots/dwindle.webp"><img src="docs/screenshots/dwindle.webp" width="49%" alt="Gruvbox: Zed beside stacked Fastfetch and shell terminals in the Dwindle layout over red rock cliffs"></a>
+  <a href="docs/screenshots/dwindle.webp"><img src="docs/screenshots/dwindle.webp" width="49%" alt="Gruvbox: Zed beside stacked Fastfetch and shell terminals in the Dwindle layout over red rock cliffs"></a><br>
+  <a href="docs/screenshots/workspace.webp"><img src="docs/screenshots/workspace.webp" width="49%" alt="Master Stack with Zed editing the Kylver README beside OpenCode, btop, and Kylver Settings"></a>
+  <a href="docs/screenshots/overview.webp"><img src="docs/screenshots/overview.webp" width="49%" alt="Kylver overview with window thumbnails grouped by workspace and two apps in the stash"></a>
 </p>
 
 ## What You Get

@@ -6,6 +6,7 @@ These desktop captures use the following wallpapers:
 - **Retro 82 · Calendar:** `ristretto/backgrounds/3-industrial-moon.webp` from [Omarchy theme backgrounds](https://github.com/omacom/omarchy-themes-backgrounds).
 - **Nord · Floating:** [Preikestolen, Norway](https://wallhaven.cc/w/o559gl) (Wallhaven). The listing gives no original author or license.
 - **Gruvbox · Dwindle:** [Red rock road](https://images.unsplash.com/photo-1500530855697-b586d89ba3ee) (Unsplash).
+- **Kylver · Master Stack and overview:** [Mountain lake by Aleš Krivec](https://unsplash.com/photos/1mLKfWKMoPc) (Unsplash).
 
 The Strata grid also shows [Tokyo crossing](https://images.unsplash.com/photo-1540959733332-eab4deabeeaf), [Lantern alley](https://images.unsplash.com/photo-1554797589-7241bb691973), and [Moonrise by Kyle Johnson](https://unsplash.com/photos/8Gl7Ew-q6D8). The [Unsplash License](https://unsplash.com/license) applies to the Unsplash photos.
 
