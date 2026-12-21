@@ -386,8 +386,10 @@ pub(super) fn submit_stage_b_commands(
 
             if let Some(sync) = scanout.explicit_sync.take() {
                 if let Err(err) = submit_with_explicit_sync(ctx, submit_cmds, sync) {
-                    if let (Some(slot), Some(false)) = (scanout.release_slot, release_was_defined) {
-                        slot.set_contents_defined(false);
+                    if let (Some(slot), Some(was_defined)) =
+                        (scanout.release_slot, release_was_defined)
+                    {
+                        slot.rollback_contents_defined(was_defined);
                     }
                     return Err(err);
                 }

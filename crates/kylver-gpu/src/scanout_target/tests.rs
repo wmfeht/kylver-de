@@ -797,10 +797,18 @@ fn scanout_slot_holds_defined_contents_only_after_a_release_is_encoded() {
         "a released slot must be acquired preserving its pixels next time"
     );
 
-    slot.set_contents_defined(false);
+    slot.rollback_contents_defined(false);
     assert!(
         !slot.has_defined_contents(),
         "rolling back a failed first-frame submit must reset contents_defined"
+    );
+
+    let _release_again = encode_composited_release_barriers(&ctx, Some(&slot), &[]);
+    assert!(slot.has_defined_contents());
+    slot.rollback_contents_defined(true);
+    assert!(
+        slot.has_defined_contents(),
+        "rolling back a failed submit for an already-defined slot must preserve contents_defined"
     );
 }
 

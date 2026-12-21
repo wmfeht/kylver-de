@@ -53,10 +53,23 @@ pub(super) fn log_selected_scanout_config(
         .iter()
         .map(|&m| describe_drm_modifier(u64::from(m)))
         .collect();
-    let has_amd_dcc = selection
+    let amd_infos: Vec<_> = selection
         .modifiers
         .iter()
-        .any(|&m| decode_amd_modifier(u64::from(m)).is_some_and(|i| i.dcc));
+        .filter_map(|&m| decode_amd_modifier(u64::from(m)))
+        .collect();
+    let has_amd_dcc = amd_infos.iter().any(|i| i.dcc);
+    if amd_infos
+        .iter()
+        .any(|i| i.is_pipe_aligned_non_displayable())
+    {
+        warn!(
+            connector = %connector,
+            fourcc = ?selection.fourcc,
+            modifiers = ?modifier_descs,
+            "selected scanout format includes pipe-aligned AMD DCC modifier without retile bit"
+        );
+    }
     info!(
         connector = %connector,
         fourcc = ?selection.fourcc,
@@ -547,22 +560,18 @@ fn allows_implicit_linear_fallback(plane_mods: &[u64], vk_mods: &[u64]) -> bool 
 }
 
 fn sort_modifiers_preferred_first(mods: &mut [u64]) {
-    for &m in mods.iter() {
-        if decode_amd_modifier(m).is_some_and(|i| i.is_pipe_aligned_non_displayable()) {
-            warn!(
-                modifier_desc = %describe_drm_modifier(m),
-                "plane/Vulkan intersection contains pipe-aligned AMD DCC modifier without retile bit"
-            );
-        }
-    }
     // Order explicit displayable non-CCS modifiers first, LINEAR second, non-displayable
     // pipe-aligned AMD DCC third, and INVALID last.
-    mods.sort_by_key(|&m| match m {
+    mods.sort_by_cached_key(|&m| match m {
         DRM_FORMAT_MOD_INVALID => 3_u8,
         DRM_FORMAT_MOD_LINEAR => 1_u8,
         other
             if decode_amd_modifier(other).is_some_and(|i| i.is_pipe_aligned_non_displayable()) =>
         {
+            debug!(
+                modifier_desc = %describe_drm_modifier(other),
+                "deprioritizing pipe-aligned AMD DCC modifier without retile bit"
+            );
             2_u8
         }
         _ => 0_u8,

@@ -12,6 +12,7 @@ use crate::format_table::{
 use ash::vk;
 
 pub const DRM_FORMAT_MOD_VENDOR_AMD: u64 = 0x02;
+const AMD_FMT_MOD_TILE_VER_GFX9: u8 = 1;
 const AMD_FMT_MOD_TILE_VER_GFX12: u8 = 5;
 const AMD_FMT_MOD_TILE_VERSION_MASK: u64 = 0xFF;
 const AMD_FMT_MOD_TILE_SHIFT: u32 = 8;
@@ -42,7 +43,8 @@ impl AmdModifierInfo {
     // GFX9–GFX11 pipe-aligned DCC without a retiled display surface cannot be scanned out by DCN.
     #[must_use]
     pub const fn is_pipe_aligned_non_displayable(self) -> bool {
-        self.tile_version < AMD_FMT_MOD_TILE_VER_GFX12
+        self.tile_version >= AMD_FMT_MOD_TILE_VER_GFX9
+            && self.tile_version < AMD_FMT_MOD_TILE_VER_GFX12
             && self.dcc
             && self.dcc_pipe_align
             && !self.dcc_retile
@@ -441,6 +443,24 @@ mod tests {
         assert!(desc.contains("dcc=1"));
         assert!(desc.contains("retile=1"));
         assert!(desc.contains("tile_ver=4"));
+
+        // Reserved tile_version == 0 (GFX8 and older) must not be classified as GFX9-GFX11 pipe-aligned DCC.
+        let tile_ver_zero =
+            amd((1 << AMD_FMT_MOD_DCC_SHIFT) | (1 << AMD_FMT_MOD_DCC_PIPE_ALIGN_SHIFT));
+        assert!(
+            !decode_amd_modifier(tile_ver_zero)
+                .expect("tile_ver 0 modifier")
+                .is_pipe_aligned_non_displayable()
+        );
+
+        // GFX9 (tile_version == 1) pipe-aligned DCC without retile is non-displayable.
+        let gfx9_pipe_only =
+            amd(1_u64 | (1 << AMD_FMT_MOD_DCC_SHIFT) | (1 << AMD_FMT_MOD_DCC_PIPE_ALIGN_SHIFT));
+        assert!(
+            decode_amd_modifier(gfx9_pipe_only)
+                .expect("GFX9 modifier")
+                .is_pipe_aligned_non_displayable()
+        );
 
         // GFX11 pipe-aligned DCC without retile is non-displayable.
         let gfx11_pipe_only = amd(4_u64

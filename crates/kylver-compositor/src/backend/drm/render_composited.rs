@@ -430,10 +430,10 @@ fn run_post_capture_dmabuf_release(
             )
         })?;
     let restore_cmd = run_slot_wgpu_capture_pass(rt, slot, scanout_slot, &args);
-    let was_defined = scanout_slot.has_defined_contents();
-    let post_capture_release = encode_scanout_release(rt.panel_host.context(), scanout_slot);
     let post_capture_signal =
         prepare_post_capture_release_signal(rt, client_syncs, args.need_release_sync)?;
+    let was_defined = scanout_slot.has_defined_contents();
+    let post_capture_release = encode_scanout_release(rt.panel_host.context(), scanout_slot);
     let res = submit_post_capture_release(
         rt,
         slot,
@@ -441,10 +441,9 @@ fn run_post_capture_dmabuf_release(
         ([restore_cmd, post_capture_release], post_capture_signal),
     );
     if res.is_err()
-        && !was_defined
         && let Some(s) = slot.scanout_swapchain.get_slot(args.slot_key)
     {
-        s.set_contents_defined(false);
+        s.rollback_contents_defined(was_defined);
     }
     res
 }

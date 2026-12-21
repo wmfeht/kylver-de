@@ -118,8 +118,10 @@ impl ScanoutSlot {
         self.contents_defined.store(true, Ordering::Release);
     }
 
-    pub fn set_contents_defined(&self, defined: bool) {
-        self.contents_defined.store(defined, Ordering::Release);
+    pub fn rollback_contents_defined(&self, was_defined: bool) {
+        if !was_defined {
+            self.contents_defined.store(false, Ordering::Release);
+        }
     }
 
     /// Returns `true` when this slot's backing format (`XR30`/`AR30`) swaps red and blue channels
