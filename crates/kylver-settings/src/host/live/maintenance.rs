@@ -2,12 +2,14 @@
 
 use crate::host::config_health::{ConfigFileKind, create_reset_backup};
 use crate::host::{
-    HostResult, KylverSettingsHost, LiveSettingsHost, LuauConfigEntry, ResetSelection,
-    SettingsDiagnostics, copy_theme_file_on_edit, format_theme_display_name,
+    HostResult, KylverSettingsHost, LiveSettingsHost, LuauConfigEntry, ReloadAllReport,
+    ReloadStatus, ReloadSubsystem, ResetSelection, SettingsDiagnostics, SubsystemReloadOutcome,
+    copy_theme_file_on_edit, format_theme_display_name,
 };
 use kylver_luau::WorkspaceLayoutConfig;
 use kylver_protocol::ipc::{
-    CompositorSnapshot, ControlRequest, DecorationCommand, HdrCommand, ThemeCommand,
+    CompositorSnapshot, ControlRequest, ControlResponse, DecorationCommand, HdrCommand,
+    InputCommand, IpcError, ThemeCommand, send_request,
 };
 use kylver_services::{
     EditorTarget, ShellConfig, detect_editor_display_name,
@@ -187,21 +189,115 @@ pub(in crate::host) fn diagnostics(host: &LiveSettingsHost) -> SettingsDiagnosti
     }
 }
 
-pub(in crate::host) fn reload_all(host: &LiveSettingsHost) -> HostResult {
+pub(in crate::host) fn reload_all_report(host: &LiveSettingsHost) -> ReloadAllReport {
+    let compositor = combine_reload_statuses(
+        send_labeled_reload(
+            host,
+            &ControlRequest::Decoration {
+                command: DecorationCommand::Reload,
+            },
+            "decorations",
+        ),
+        send_labeled_reload(
+            host,
+            &ControlRequest::Hdr {
+                command: HdrCommand::Reload,
+            },
+            "hdr",
+        ),
+    );
+    let shell_ipc = send_reload_request(host, &ControlRequest::ShellReload);
+    let sync_status = match host.sync_reload_plugins() {
+        Ok(()) => ReloadStatus::Ok,
+        Err(err) if is_unreachable_message(&err) => ReloadStatus::Unreachable(err),
+        Err(err) => ReloadStatus::Failed(err),
+    };
+    let shell = match (&shell_ipc, &sync_status) {
+        (ReloadStatus::Unreachable(_), ReloadStatus::Ok) => shell_ipc,
+        _ => combine_reload_statuses(shell_ipc, sync_status),
+    };
+    let workflows = send_reload_request(host, &ControlRequest::WorkflowReload);
+    let input = send_reload_request(
+        host,
+        &ControlRequest::Input {
+            command: InputCommand::Reload,
+        },
+    );
     let _ = host.theme_store.reload();
-    let _ = host.sync_reload_plugins();
-    let _ = host.send_ipc(&ControlRequest::Theme {
-        command: ThemeCommand::Reload,
-    });
-    let _ = host.send_ipc(&ControlRequest::Decoration {
-        command: DecorationCommand::Reload,
-    });
-    let _ = host.send_ipc(&ControlRequest::WorkflowReload);
-    let _ = host.send_ipc(&ControlRequest::ShellReload);
-    let _ = host.send_ipc(&ControlRequest::Hdr {
-        command: HdrCommand::Reload,
-    });
-    Ok(())
+    let theme = send_reload_request(
+        host,
+        &ControlRequest::Theme {
+            command: ThemeCommand::Reload,
+        },
+    );
+
+    ReloadAllReport {
+        outcomes: vec![
+            SubsystemReloadOutcome::new(ReloadSubsystem::Compositor, compositor),
+            SubsystemReloadOutcome::new(ReloadSubsystem::Shell, shell),
+            SubsystemReloadOutcome::new(ReloadSubsystem::Workflows, workflows),
+            SubsystemReloadOutcome::new(ReloadSubsystem::Input, input),
+            SubsystemReloadOutcome::new(ReloadSubsystem::Theme, theme),
+        ],
+    }
+}
+
+pub(in crate::host) fn reload_all(host: &LiveSettingsHost) -> HostResult {
+    reload_all_report(host).into_result()
+}
+
+fn send_reload_request(host: &LiveSettingsHost, req: &ControlRequest) -> ReloadStatus {
+    match send_request(&host.socket_path, req) {
+        Ok(ControlResponse::Ok { .. }) => ReloadStatus::Ok,
+        Ok(ControlResponse::Err { message }) => {
+            if is_unreachable_message(&message) {
+                ReloadStatus::Unreachable(message)
+            } else {
+                ReloadStatus::Failed(message)
+            }
+        }
+        Err(IpcError::Connect { source, .. }) => ReloadStatus::Unreachable(source.to_string()),
+        Err(err) => ReloadStatus::Failed(err.to_string()),
+    }
+}
+
+fn send_labeled_reload(host: &LiveSettingsHost, req: &ControlRequest, part: &str) -> ReloadStatus {
+    match send_reload_request(host, req) {
+        ReloadStatus::Ok => ReloadStatus::Ok,
+        ReloadStatus::Unreachable(msg) => ReloadStatus::Unreachable(msg),
+        ReloadStatus::Failed(msg) => ReloadStatus::Failed(format!("{part}: {msg}")),
+    }
+}
+
+fn is_unreachable_message(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("not connected")
+        || lower.contains("not reachable")
+        || lower.contains("unavailable")
+}
+
+fn combine_reload_statuses(first: ReloadStatus, second: ReloadStatus) -> ReloadStatus {
+    match (first, second) {
+        (ReloadStatus::Ok, other) | (other, ReloadStatus::Ok) => other,
+        (ReloadStatus::Unreachable(a), ReloadStatus::Unreachable(b)) => {
+            ReloadStatus::Unreachable(join_unique_reasons(a, b))
+        }
+        (a, b) => {
+            let reason_a = a.reason().unwrap_or_default().to_owned();
+            let reason_b = b.reason().unwrap_or_default().to_owned();
+            ReloadStatus::Failed(join_unique_reasons(reason_a, reason_b))
+        }
+    }
+}
+
+fn join_unique_reasons(a: String, b: String) -> String {
+    if a == b || b.is_empty() {
+        a
+    } else if a.is_empty() {
+        b
+    } else {
+        format!("{a}; {b}")
+    }
 }
 
 pub(in crate::host) fn reset_defaults(host: &LiveSettingsHost, scope: Option<&str>) -> HostResult {

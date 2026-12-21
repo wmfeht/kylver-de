@@ -14,6 +14,8 @@ pub enum ExtensionHealth {
     /// Extension loaded and running cleanly.
     #[default]
     Active,
+    /// Widget derived from bar configuration because `kylver-shell` IPC is unreachable.
+    Configured,
     /// Extension explicitly disabled by configuration.
     Disabled,
     /// Extension encountered a load or runtime Luau error.
@@ -130,6 +132,7 @@ impl ShellExtensionWire {
                 ExtensionHealth::Error(extension_error(self.error_message, self.error_traceback))
             }
             Some("disabled") => ExtensionHealth::Disabled,
+            Some("configured") => ExtensionHealth::Configured,
             Some("active") => ExtensionHealth::Active,
             _ if !self.enabled => ExtensionHealth::Disabled,
             _ => ExtensionHealth::Active,
