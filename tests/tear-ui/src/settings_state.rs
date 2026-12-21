@@ -7,7 +7,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use kylver_services::{
-    BarBackgroundMode, BarPosition, BarZone, LauncherLayout, NotificationsConfig, PinnedLayout,
+    BarBackgroundMode, BarPosition, BarZone, NotificationsConfig,
 };
 use kylver_settings::controls::{NumberFieldState, Range};
 use kylver_settings::font_picker::{
@@ -78,8 +78,6 @@ pub enum SettingsAction {
         widget_id: String,
         target: u8,
     },
-    SetLauncherLayout(bool),
-    SetPinnedLayout(bool),
     UnpinLauncherItem(String),
     SetDnd(bool),
     SetNotificationsConfig {
@@ -416,22 +414,6 @@ impl SettingsApp {
                 let z = zone_from_u8(target);
                 self.update(|s| s.move_widget_to_zone(&widget_id, z));
             }
-            SetLauncherLayout(omacast) => {
-                let layout = if omacast {
-                    LauncherLayout::Omacast
-                } else {
-                    LauncherLayout::StartMenu
-                };
-                self.update(|s| s.set_launcher_layout(layout));
-            }
-            SetPinnedLayout(list) => {
-                let layout = if list {
-                    PinnedLayout::List
-                } else {
-                    PinnedLayout::Tiles
-                };
-                self.update(|s| s.set_pinned_layout(layout));
-            }
             UnpinLauncherItem(id) => self.update(|s| s.unpin_launcher_item(&id)),
             SetDnd(dnd) => self.update(|s| s.set_dnd(dnd)),
             SetNotificationsConfig {
@@ -566,8 +548,6 @@ impl SettingsApp {
             | RemoveWidgetFromZone { .. }
             | MoveWidgetInZone { .. }
             | MoveWidgetToZone { .. }
-            | SetLauncherLayout(..)
-            | SetPinnedLayout(..)
             | UnpinLauncherItem(..)
             | SetDnd(..)
             | SetNotificationsConfig { .. }

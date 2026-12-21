@@ -1,25 +1,28 @@
 // SPDX-License-Identifier: MIT
 
-//! Page 3: Launcher — StartMenu vs Omacast layout, PinnedLayout, open windows, max recent files,
-//! automatic/custom top inset, enhanced providers & safety controls, `pins.toml` management, and
+//! Page 3: Launcher — open windows, max recent files, automatic/custom top inset, enhanced
+//! providers & safety controls, `pins.toml` management (drag-and-drop and keyboard reorder), and
 //! provider reload.
 
-use std::rc::Rc;
-
 use kylver_kit::{IconName, KylverLook};
-use kylver_services::{LauncherLayout, MAX_RECENT_LIMIT, PinnedLayout};
-use rune::{El, col, row, text};
+use kylver_services::MAX_RECENT_LIMIT;
+use rune::{Color, Cursor, Drag, El, Phase, Tx, col, el, row, text};
 
 use crate::controls::{
-    BadgeTone, Range, RowSpec, SegmentChoice, action_button, badge_pill, body_font, group_card,
-    icon_button, keyed_number_stepper, option_row, row_desc_font, section_heading,
-    segmented_toggles, switch_row,
+    BadgeTone, Range, RowSpec, action_button, badge_pill, body_font, group_card, icon_button,
+    keyed_number_stepper, option_row, row_desc_font, section_heading, switch_row,
 };
 use crate::host::PinnedItemSummary;
 use crate::state::SettingsState;
 
+mod drag;
+
+pub use drag::{
+    ActivePinnedItemDrag, PIN_DRAG_ACTIVATE_THRESHOLD_PX, PinDropTarget, PinnedItemDragState,
+};
+
 /// Searchable keywords for global settings search across the Launcher page.
-pub const SEARCH_KEYWORDS: &str = "launcher startmenu omacast dialog layout pinned tiles list open windows recent files max top inset auto custom pixels calculator math command runner prefix confirm power safety history clear pins.toml unpin reload providers apps desktop";
+pub const SEARCH_KEYWORDS: &str = "launcher open windows recent files max top inset auto custom pixels calculator math command runner prefix confirm power safety history clear pins.toml pin unpin reorder move drag reload providers apps desktop";
 
 /// Returns `true` if `needle` (already lowercased) matches any setting or pinned item on this page.
 #[must_use]
@@ -40,7 +43,7 @@ fn pinned_item_matches(item: &PinnedItemSummary, needle: &str) -> bool {
 
 /// Builds all visible Launcher page sections filtered by `state.search_query`.
 #[must_use]
-pub fn build(state: &SettingsState) -> Vec<El> {
+pub fn build(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
     let look = &state.look;
     let needle = state.search_query.text.trim().to_ascii_lowercase();
     let matches = |keywords: &str| needle.is_empty() || keywords.contains(&needle);
@@ -64,7 +67,7 @@ pub fn build(state: &SettingsState) -> Vec<El> {
         out.push(card);
     }
 
-    if let Some(card) = pinned_items_section(state, look, &needle) {
+    if let Some(card) = pinned_items_section(state, look, &needle, menu_layer) {
         out.push(section_heading(look, "PINNED ITEMS (pins.toml)", first));
         first = false;
         out.push(card);
@@ -86,12 +89,6 @@ fn layout_section(
     let mut rows = Vec::new();
     let cfg = &state.shell_config.launcher;
 
-    if matches("launcher style layout startmenu omacast dialog centered top-left") {
-        rows.push(Some(launcher_style_row(look, cfg.layout)));
-    }
-    if matches("launcher pinned items display tiles grid list") {
-        rows.push(Some(pinned_layout_row(look, cfg.pinned_layout)));
-    }
     if matches("launcher show open windows search switch") {
         rows.push(Some(open_windows_row(look, cfg.show_open_windows)));
     }
@@ -105,68 +102,6 @@ fn layout_section(
         rows.push(Some(custom_inset_row(state)));
     }
     group_card(look, rows)
-}
-
-fn layout_choices<T: Copy + PartialEq + 'static>(
-    current: T,
-    options: [(&'static str, T); 2],
-    set_layout: fn(&mut SettingsState, T),
-) -> Vec<SegmentChoice> {
-    options
-        .into_iter()
-        .map(|(label, layout)| -> SegmentChoice {
-            (
-                label,
-                current == layout,
-                Rc::new(move |s, _| set_layout(s, layout)),
-            )
-        })
-        .collect()
-}
-
-fn launcher_style_row(look: &KylverLook, current: LauncherLayout) -> El {
-    let control = segmented_toggles(
-        look,
-        "settings-launcher-mode",
-        layout_choices(
-            current,
-            [
-                ("StartMenu", LauncherLayout::StartMenu),
-                ("Omacast", LauncherLayout::Omacast),
-            ],
-            SettingsState::set_launcher_layout,
-        ),
-    );
-    option_row(
-        look,
-        RowSpec::new(
-            "launcher-layout",
-            "Launcher style",
-            "Anchor StartMenu below the top-left bar icon or center the wider Omacast command palette.",
-        ),
-        control,
-    )
-}
-
-fn pinned_layout_row(look: &KylverLook, current: PinnedLayout) -> El {
-    let control = segmented_toggles(
-        look,
-        "settings-launcher-pinned-layout",
-        layout_choices(
-            current,
-            [("Tiles", PinnedLayout::Tiles), ("List", PinnedLayout::List)],
-            SettingsState::set_pinned_layout,
-        ),
-    );
-    option_row(
-        look,
-        RowSpec::new(
-            "launcher-pinned-layout",
-            "Pinned items display",
-            "Render pinned apps and shortcuts as a compact tile grid or single-column vertical list.",
-        ),
-        control,
-    )
 }
 
 fn open_windows_row(look: &KylverLook, show_open_windows: bool) -> El {
@@ -256,73 +191,328 @@ fn custom_inset_row(state: &SettingsState) -> El {
         )
 }
 
-fn pinned_items_section(state: &SettingsState, look: &KylverLook, needle: &str) -> Option<El> {
-    let generic_match =
-        needle.is_empty() || "pinned items pins.toml unpin shortcuts apps".contains(needle);
-    let matching: Vec<_> = state
+fn pinned_items_section(
+    state: &SettingsState,
+    look: &KylverLook,
+    needle: &str,
+    menu_layer: &mut Vec<El>,
+) -> Option<El> {
+    let generic_match = needle.is_empty()
+        || "pinned items pins.toml pin unpin reorder move drag shortcuts apps".contains(needle);
+    let matching: Vec<(usize, &PinnedItemSummary)> = state
         .pinned_items
         .iter()
-        .filter(|item| generic_match || pinned_item_matches(item, needle))
+        .enumerate()
+        .filter(|(_, item)| generic_match || pinned_item_matches(item, needle))
         .collect();
 
     if !generic_match && matching.is_empty() {
         return None;
     }
 
-    let c = &look.kit.c;
-    let mut rows: Vec<Option<El>> = Vec::new();
-
-    if matching.is_empty() {
-        rows.push(Some(
-            row().w_full().px(18.0).py(14.0).child(
-                text("No pinned items yet. Right-click any app in Start Menu to pin it.")
-                    .font(row_desc_font(look))
-                    .color(c.text_muted),
-            ),
-        ));
+    let rows = if matching.is_empty() {
+        vec![Some(empty_pins_row(look))]
     } else {
-        for (idx, item) in matching.into_iter().enumerate() {
-            rows.push(Some(pinned_item_row(look, idx, item)));
-        }
+        pinned_item_rows(state, look, &matching, generic_match)
+    };
+
+    if let Some(active) = state.pinned_item_drag.active.as_ref()
+        && active.dragging
+    {
+        menu_layer.push(drag::drag_ghost_overlay(look, active));
     }
+
     group_card(look, rows)
 }
 
-fn pinned_item_row(look: &KylverLook, idx: usize, item: &PinnedItemSummary) -> El {
-    let c = &look.kit.c;
-    let id = item.id.clone();
-    let label = item.label.clone();
-    let id_unpin = id.clone();
-    let shortcut_badge =
-        (idx < 9).then(|| badge_pill(look, format!("Ctrl+{}", idx + 1), BadgeTone::Muted));
+fn empty_pins_row(look: &KylverLook) -> El {
+    row().w_full().px(18.0).py(14.0).child(
+        text("No pinned items yet. Right-click any app in Start Menu to pin it.")
+            .font(row_desc_font(look))
+            .color(look.kit.c.text_muted),
+    )
+}
+
+fn pinned_item_rows(
+    state: &SettingsState,
+    look: &KylverLook,
+    matching: &[(usize, &PinnedItemSummary)],
+    drag_enabled: bool,
+) -> Vec<Option<El>> {
+    let active_drag = state.pinned_item_drag.active.as_ref();
+    let is_any_dragging = active_drag.is_some_and(|a| a.dragging);
+    let effective_target =
+        active_drag.and_then(|a| a.is_effective_drop().then_some(a.drop_target.as_ref()?));
+
+    matching
+        .iter()
+        .map(|&(idx, item)| {
+            let (can_up, can_down) = pinned_move_bounds(&state.pinned_items, idx);
+            let is_this_dragging =
+                is_any_dragging && active_drag.is_some_and(|a| a.item_id == item.id);
+            let drop_after =
+                effective_target.and_then(|t| (t.target_id == item.id).then_some(t.after));
+            Some(pinned_item_row(
+                look,
+                PinRowSpec {
+                    idx,
+                    item,
+                    can_up,
+                    can_down,
+                    drag_enabled,
+                    is_this_dragging,
+                    is_any_dragging,
+                    drop_after,
+                },
+            ))
+        })
+        .collect()
+}
+
+#[must_use]
+pub fn pinned_move_bounds(items: &[PinnedItemSummary], idx: usize) -> (bool, bool) {
+    let Some(item) = items.get(idx) else {
+        return (false, false);
+    };
+    match item.folder_id.as_deref() {
+        Some(fid) => {
+            let can_up = idx > 0 && items[idx - 1].folder_id.as_deref() == Some(fid);
+            let can_down =
+                idx + 1 < items.len() && items[idx + 1].folder_id.as_deref() == Some(fid);
+            (can_up, can_down)
+        }
+        None => (idx > 0, idx + 1 < items.len()),
+    }
+}
+
+pub fn pin_move_up_key(id: &str) -> String {
+    format!("launcher-pin-move-up-{id}")
+}
+
+pub fn pin_move_down_key(id: &str) -> String {
+    format!("launcher-pin-move-down-{id}")
+}
+
+struct PinRowSpec<'a> {
+    idx: usize,
+    item: &'a PinnedItemSummary,
+    can_up: bool,
+    can_down: bool,
+    drag_enabled: bool,
+    is_this_dragging: bool,
+    is_any_dragging: bool,
+    drop_after: Option<bool>,
+}
+
+fn pinned_item_row(look: &KylverLook, spec: PinRowSpec<'_>) -> El {
+    let kit = &look.kit;
+    let c = &kit.c;
+    let id = spec.item.id.clone();
 
     let mut item_row = row()
-        .key(format!("launcher-pin-{idx}-{id}"))
+        .key(format!("launcher-pin-{id}"))
         .w_full()
-        .px(18.0)
-        .py(11.0)
+        .pl(12.0)
+        .pr(18.0)
+        .py(4.0)
+        .gap(8.0)
+        .items_center()
+        .fill(if spec.is_this_dragging {
+            kit.alpha(c.bg_accent, 0.08)
+        } else {
+            Color::TRANSPARENT
+        });
+
+    if spec.drag_enabled {
+        item_row =
+            item_row.on_layout_tx(move |s: &mut SettingsState, rect: [f32; 4], tx: &mut Tx| {
+                if !s.record_pinned_item_row_rect(&id, rect) {
+                    tx.live_only();
+                }
+            });
+    }
+
+    item_row = item_row.child(pin_drag_handle(look, &spec));
+    item_row = append_pin_badges(item_row, look, &spec);
+    item_row = append_pin_actions(item_row, look, &spec);
+
+    if spec.is_this_dragging {
+        item_row = item_row.layer_opacity(0.45);
+    }
+    if let Some(after) = spec.drop_after {
+        item_row = item_row.child(drag::drop_insertion_indicator(look, !after));
+    }
+    item_row
+}
+
+fn append_pin_badges(mut item_row: El, look: &KylverLook, spec: &PinRowSpec<'_>) -> El {
+    if let Some(folder_name) = &spec.item.folder_name {
+        item_row = item_row.child(badge_pill(look, folder_name.clone(), BadgeTone::Muted));
+    }
+    if spec.idx < 9 {
+        item_row = item_row.child(badge_pill(
+            look,
+            format!("Ctrl+{}", spec.idx + 1),
+            BadgeTone::Muted,
+        ));
+    }
+    item_row
+}
+
+fn append_pin_actions(item_row: El, look: &KylverLook, spec: &PinRowSpec<'_>) -> El {
+    let label = &spec.item.label;
+    let id_up = spec.item.id.clone();
+    let id_down = spec.item.id.clone();
+    let id_unpin = spec.item.id.clone();
+    item_row
+        .child(icon_button(
+            look,
+            pin_move_up_key(&id_up),
+            format!("Move {label} up"),
+            IconName::ChevronUp,
+            !spec.can_up,
+            move |s, tx| s.move_pinned_item(&id_up, -1, Some(tx)),
+        ))
+        .child(icon_button(
+            look,
+            pin_move_down_key(&id_down),
+            format!("Move {label} down"),
+            IconName::ChevronDown,
+            !spec.can_down,
+            move |s, tx| s.move_pinned_item(&id_down, 1, Some(tx)),
+        ))
+        .child(icon_button(
+            look,
+            format!("launcher-unpin-{id_unpin}"),
+            format!("Unpin {label}"),
+            IconName::Close,
+            false,
+            move |s, _| s.unpin_launcher_item(&id_unpin),
+        ))
+}
+
+struct PinDragSource {
+    id: String,
+    label: String,
+    folder_id: Option<String>,
+}
+
+impl PinDragSource {
+    fn handle(&self, s: &mut SettingsState, d: &mut Drag, tx: &mut Tx) {
+        match d.phase {
+            Phase::Down => {
+                let grab_offset = [d.start_x.clamp(12.0, 120.0), d.start_y.clamp(8.0, 28.0)];
+                let ghost_width = s
+                    .pinned_item_drag
+                    .row_rect(&self.id)
+                    .map_or(d.w + 48.0, |r| r[2] * 0.65);
+                let start_window = d.window_point();
+                s.begin_pinned_item_drag(ActivePinnedItemDrag {
+                    item_id: self.id.clone(),
+                    label: self.label.clone(),
+                    folder_id: self.folder_id.clone(),
+                    start_window,
+                    pointer_window: start_window,
+                    grab_offset,
+                    ghost_width,
+                    dragging: false,
+                    drop_target: None,
+                });
+            }
+            Phase::Move => {
+                if s.pinned_item_drag.active_item_id() != Some(&self.id) {
+                    tx.live_only();
+                    return;
+                }
+                if !s.update_pinned_item_drag(d.window_point()) {
+                    tx.live_only();
+                }
+            }
+            Phase::Up => {
+                if s.pinned_item_drag.active_item_id() != Some(&self.id) {
+                    tx.live_only();
+                    return;
+                }
+                let _ = s.finish_pinned_item_drag(d.window_point(), d.cancelled());
+            }
+        }
+    }
+}
+
+fn pin_drag_handle(look: &KylverLook, spec: &PinRowSpec<'_>) -> El {
+    let c = &look.kit.c;
+    let item = spec.item;
+    let icon = if spec.drag_enabled {
+        IconName::GripVertical
+    } else {
+        IconName::Pin
+    };
+    let icon_color = if spec.is_this_dragging {
+        c.icon_accent
+    } else {
+        c.text_muted
+    };
+    let mut handle = row()
+        .key(format!("launcher-pin-drag-{}", item.id))
+        .grow(1.0)
+        .min_w(0.0)
+        .px(6.0)
+        .py(8.0)
         .gap(10.0)
         .items_center()
-        .child(look.icon_el(IconName::Pin, 14.0, c.icon_accent))
+        .radius(look.round(6.0))
         .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(2.0)
-                .child(text(label.clone()).font(body_font(look)).color(c.text_base))
-                .child(text(id).font(row_desc_font(look)).color(c.text_muted)),
-        );
-    if let Some(badge) = shortcut_badge {
-        item_row = item_row.child(badge);
+            el().size(18.0, 22.0)
+                .center()
+                .a11y_hidden()
+                .child(look.icon_el(icon, 15.0, icon_color)),
+        )
+        .child(pin_handle_caption(look, item));
+
+    if spec.drag_enabled {
+        let source = PinDragSource {
+            id: item.id.clone(),
+            label: item.label.clone(),
+            folder_id: item.folder_id.clone(),
+        };
+        handle = handle
+            .role("button")
+            .label(format!("Drag {} to reorder pinned items", item.label))
+            .cursor(if spec.is_this_dragging {
+                Cursor::Grabbing
+            } else {
+                Cursor::Grab
+            })
+            .hover(if spec.is_any_dragging {
+                Color::TRANSPARENT
+            } else {
+                c.hover
+            })
+            .on_drag(move |s: &mut SettingsState, d: &mut Drag, tx: &mut Tx| {
+                source.handle(s, d, tx);
+            });
     }
-    item_row.child(icon_button(
-        look,
-        format!("launcher-unpin-{idx}"),
-        format!("Unpin {label}"),
-        IconName::Close,
-        false,
-        move |s, _| s.unpin_launcher_item(&id_unpin),
-    ))
+    handle
+}
+
+fn pin_handle_caption(look: &KylverLook, item: &PinnedItemSummary) -> El {
+    let c = &look.kit.c;
+    col()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(2.0)
+        .child(
+            text(item.label.clone())
+                .font(body_font(look))
+                .color(c.text_base)
+                .truncate(),
+        )
+        .child(
+            text(item.id.clone())
+                .font(row_desc_font(look))
+                .color(c.text_muted)
+                .truncate(),
+        )
 }
 
 fn providers_safety_section(
@@ -483,12 +673,18 @@ mod tests {
         for word in ["calculator", "command runner", "confirm", "history"] {
             assert!(matches_search(&state, word), "must match `{word}`");
             state.search_query.replace_text(word.to_owned());
-            assert!(!build(&state).is_empty(), "must render for `{word}`");
+            assert!(
+                !build(&state, &mut Vec::new()).is_empty(),
+                "must render for `{word}`"
+            );
         }
         for word in SEARCH_KEYWORDS.split_whitespace() {
             assert!(matches_search(&state, word), "must match `{word}`");
             state.search_query.replace_text(word.to_owned());
-            assert!(!build(&state).is_empty(), "must render for `{word}`");
+            assert!(
+                !build(&state, &mut Vec::new()).is_empty(),
+                "must render for `{word}`"
+            );
         }
     }
 

@@ -1,14 +1,12 @@
 // SPDX-License-Identifier: MIT
 
 //! Page 1: Appearance — Theme Library with swatches & custom theme editing, wallpaper fit &
-//! picker, window decoration pack, Interface & Monospace font pickers, base text size, launcher
-//! layout shortcuts, corner shape, hover scrollbars, transparency/frosted glass, and effects &
-//! motion.
+//! picker, window decoration pack, Interface & Monospace font pickers, base text size, corner
+//! shape, hover scrollbars, transparency/frosted glass, and effects & motion.
 
 use std::rc::Rc;
 
 use kylver_kit::{IconName, KylverLook};
-use kylver_services::{LauncherLayout, PinnedLayout};
 use kylver_tokens::{
     MAX_WINDOW_GAP, MotionOverride, SpaceOverride, SurfaceEffectsOverride, ThemeOverride,
     TransparencyOverride,
@@ -17,8 +15,7 @@ use rune::{El, Tx, row};
 
 use crate::controls::{
     OwnedSegmentChoice, PickHandler, RowSpec, action_button, group_card, number_field_el,
-    option_row, section_heading, segmented_toggles, segmented_toggles_owned, slider_field_el,
-    switch_row,
+    option_row, section_heading, segmented_toggles_owned, slider_field_el, switch_row,
 };
 use crate::font_picker::{self, FontSlot};
 use crate::host::BASE_FONT_SIZE_STOPS;
@@ -29,7 +26,7 @@ mod theme;
 mod transparency_rules;
 
 /// Searchable keywords for global settings search across the Appearance page.
-pub const SEARCH_KEYWORDS: &str = "appearance theme preset custom library palette colors dark light wallpaper cover contain stretch center picker decoration pack ssd inherit shell surfaces panels popups start menu notifications floating bar decoration shadow glow text interface font monospace mono typeface family typography base size scale layout omacast startmenu pinned tiles list window spacing gaps inner gap outer gap gapless tiling margin padding shape corner roundness base radius panel border menu border scrollbar scrollbars expand width transparency translucent opacity frosted glass blur unfocused per-application rules native compositor fullscreen exempt effects element glow bar glow spread drop shadow bar shadow offset backdrop dim darken scrim animations motion workspace slide gap reset theme overrides";
+pub const SEARCH_KEYWORDS: &str = "appearance theme preset custom library palette colors dark light wallpaper cover contain stretch center picker decoration pack ssd inherit shell surfaces panels popups start menu notifications floating bar decoration shadow glow text interface font monospace mono typeface family typography base size scale window spacing gaps inner gap outer gap gapless tiling margin padding shape corner roundness base radius panel border menu border scrollbar scrollbars expand width transparency translucent opacity frosted glass blur unfocused per-application rules native compositor fullscreen exempt effects element glow bar glow spread drop shadow bar shadow offset backdrop dim darken scrim animations motion workspace slide gap reset theme overrides";
 
 /// Returns `true` if `needle` (already lowercased) matches any setting or theme on this page.
 #[must_use]
@@ -196,7 +193,6 @@ pub fn build(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
         }
     };
     section("TEXT", text_section(state, look, &matches, menu_layer));
-    section("LAYOUT", layout_section(state, look, &matches));
     section(
         "WINDOW SPACING",
         window_spacing_section(state, look, &matches),
@@ -297,69 +293,6 @@ fn text_section(
                 "base-font-size",
                 "Base text size",
                 "Global UI typography base size in pixels (scales all headings, rows, and controls).",
-            ),
-            strip,
-        )));
-    }
-
-    group_card(look, rows)
-}
-
-fn layout_section(
-    state: &SettingsState,
-    look: &KylverLook,
-    matches: &impl Fn(&str) -> bool,
-) -> Option<El> {
-    let mut rows = Vec::new();
-
-    if matches("layout omacast dialog startmenu launcher") {
-        let is_omacast = state.shell_config.launcher.layout == LauncherLayout::Omacast;
-        rows.push(Some(switch_row(
-            look,
-            RowSpec::new(
-                "appearance-omacast",
-                "Omacast dialog",
-                "Center the launcher as a wider command-palette dialog instead of a top-left Start Menu.",
-            ),
-            is_omacast,
-            |s, on, _| {
-                s.set_launcher_layout(if on {
-                    LauncherLayout::Omacast
-                } else {
-                    LauncherLayout::StartMenu
-                });
-            },
-        )));
-    }
-
-    if matches("layout pinned items tiles list grid") {
-        let current = state.shell_config.launcher.pinned_layout;
-        let strip = segmented_toggles(
-            look,
-            "appearance-pinned-layout",
-            vec![
-                (
-                    "Tiles",
-                    current == PinnedLayout::Tiles,
-                    Rc::new(|s: &mut SettingsState, _: &mut Tx| {
-                        s.set_pinned_layout(PinnedLayout::Tiles);
-                    }) as PickHandler,
-                ),
-                (
-                    "List",
-                    current == PinnedLayout::List,
-                    Rc::new(|s: &mut SettingsState, _: &mut Tx| {
-                        s.set_pinned_layout(PinnedLayout::List);
-                    }),
-                ),
-            ],
-        );
-        rows.push(Some(option_row(
-            look,
-            RowSpec::new(
-                "appearance-pinned-items",
-                "Pinned items",
-                "Display launcher pinned shortcuts as a compact tile grid or single-column list.",
             ),
             strip,
         )));

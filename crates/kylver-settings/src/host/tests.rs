@@ -410,3 +410,72 @@ fn live_settings_host_isolated_round_trips_input_autostart_and_command_history()
         .expect("clear_command_history falls back to file path when IPC offline");
     assert!(CommandHistoryStore::load_from_path(&hist_path).is_empty());
 }
+
+#[test]
+fn live_host_move_and_reorder_pins_preserve_custom_names_and_folders() {
+    use kylver_services::{PinEntry, PinStore, PinnedChild};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let paths = ServicePaths::in_dir(tmp.path());
+    let pins_path = paths.pins.clone().expect("pins path");
+    let store = PinStore::from_entries(vec![
+        PinEntry::Item {
+            id: "apps.foot".to_owned(),
+            label: Some("My Terminal".to_owned()),
+        },
+        PinEntry::Folder {
+            id: "folder.work".to_owned(),
+            name: "Work".to_owned(),
+            expanded: true,
+            items: vec![
+                PinnedChild {
+                    id: "apps.zed".to_owned(),
+                    label: Some("Editor".to_owned()),
+                },
+                PinnedChild {
+                    id: "apps.firefox".to_owned(),
+                    label: Some("Browser".to_owned()),
+                },
+            ],
+        },
+    ]);
+    store.save(&pins_path).expect("save pins.toml");
+
+    let host =
+        LiveSettingsHost::with_service_paths(paths, None, tmp.path().join("missing.sock"), None);
+
+    host.move_pin("apps.zed", 1)
+        .expect("move zed down in folder");
+    let items = host.pinned_items();
+    assert_eq!(items[0].id, "apps.foot");
+    assert_eq!(items[0].label, "My Terminal");
+    assert_eq!(items[0].folder_id, None);
+    assert_eq!(items[1].id, "apps.firefox");
+    assert_eq!(items[1].label, "Browser");
+    assert_eq!(items[1].folder_name.as_deref(), Some("Work"));
+    assert_eq!(items[2].id, "apps.zed");
+    assert_eq!(items[2].label, "Editor");
+    assert_eq!(items[2].folder_name.as_deref(), Some("Work"));
+
+    host.reorder_pin("apps.foot", "apps.zed", true)
+        .expect("move foot after folder");
+    let reloaded = PinStore::load(&pins_path).expect("reload pins.toml");
+    assert_eq!(reloaded.entries().len(), 2);
+    match &reloaded.entries()[0] {
+        PinEntry::Folder { name, items, .. } => {
+            assert_eq!(name, "Work");
+            assert_eq!(items[0].id, "apps.firefox");
+            assert_eq!(items[0].label.as_deref(), Some("Browser"));
+            assert_eq!(items[1].id, "apps.zed");
+            assert_eq!(items[1].label.as_deref(), Some("Editor"));
+        }
+        other => panic!("expected folder first, got {other:?}"),
+    }
+    assert_eq!(
+        reloaded.entries()[1],
+        PinEntry::Item {
+            id: "apps.foot".to_owned(),
+            label: Some("My Terminal".to_owned()),
+        }
+    );
+}

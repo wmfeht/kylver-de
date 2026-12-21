@@ -5,10 +5,9 @@ use std::fs;
 use std::path::PathBuf;
 
 use kylver_services::config::{
-    BarBackgroundMode, BarPosition, LauncherLayout, MAX_BAR_HEIGHT_SCALE, MAX_FLOATING_MARGIN,
+    BarBackgroundMode, BarPosition, MAX_BAR_HEIGHT_SCALE, MAX_FLOATING_MARGIN,
     MAX_IDLE_TIMEOUT_SECS, MAX_LAUNCHER_BACKDROP_DIM, MAX_LAUNCHER_TOP_INSET_PX, MAX_RECENT_LIMIT,
-    MAX_SCROLLBAR_HOVER_WIDTH, MIN_BAR_HEIGHT_SCALE, MIN_SCROLLBAR_HOVER_WIDTH, PinnedLayout,
-    ShellConfig,
+    MAX_SCROLLBAR_HOVER_WIDTH, MIN_BAR_HEIGHT_SCALE, MIN_SCROLLBAR_HOVER_WIDTH, ShellConfig,
 };
 use kylver_services::theme::{ThemeService, WallpaperFit};
 use serde::{Deserialize, Serialize};
@@ -239,16 +238,6 @@ impl ConfigThemeTzApp {
             0 => BarBackgroundMode::Opaque,
             1 => BarBackgroundMode::Glassy,
             _ => BarBackgroundMode::Transparent,
-        };
-        self.config.launcher.layout = if hover_width.is_multiple_of(2) {
-            LauncherLayout::StartMenu
-        } else {
-            LauncherLayout::Omacast
-        };
-        self.config.launcher.pinned_layout = if max_recent.is_multiple_of(2) {
-            PinnedLayout::Tiles
-        } else {
-            PinnedLayout::List
         };
     }
 

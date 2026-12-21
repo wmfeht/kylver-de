@@ -132,10 +132,6 @@ fn navigation() -> Vec<Choice<StartMenuAction>> {
 
 fn snapshot_changes() -> Vec<Choice<StartMenuAction>> {
     vec![
-        Choice::exact(StartMenuAction::SwitchLayout(true)),
-        Choice::exact(StartMenuAction::SwitchLayout(false)),
-        Choice::exact(StartMenuAction::SwitchPinnedLayout(true)),
-        Choice::exact(StartMenuAction::SwitchPinnedLayout(false)),
         Choice::exact(StartMenuAction::ToggleShowOpenWindows),
         Choice::exact(StartMenuAction::SetMaxRecent(0)),
         Choice::exact(StartMenuAction::SetMaxRecent(2)),

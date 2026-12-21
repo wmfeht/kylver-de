@@ -149,10 +149,7 @@ impl StartMenuState {
 
     fn layout_changed(&self, next: &LauncherConfig) -> bool {
         let recent_resized = self.recent_expanded && self.config.max_recent != next.max_recent;
-        self.config.layout != next.layout
-            || self.config.pinned_layout != next.pinned_layout
-            || self.config.show_open_windows != next.show_open_windows
-            || recent_resized
+        self.config.show_open_windows != next.show_open_windows || recent_resized
     }
 
     fn sync_launcher(&mut self, snap: &ShellSnapshot, changes: &mut Changes) {

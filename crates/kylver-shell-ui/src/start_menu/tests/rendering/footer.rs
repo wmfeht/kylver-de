@@ -51,7 +51,7 @@ fn footer_settings_button_replaces_duplicate_reload_icon_and_keeps_ctrl_r() {
 
     // 2. Direct footer_bar: no reload-theme button, Settings button has distinct icon from
     //    Reboot, emits OpenSettings(None) + HideLauncher, and Ctrl+R still emits ReloadTheme.
-    let mut menu = MenuPanel::with_layout(LauncherLayout::StartMenu);
+    let mut menu = MenuPanel::default_visible();
     menu.panel.on_keyboard_enter();
     assert_footer_icons(menu.panel.cpu_runtime());
     let a11y_json = menu.panel.cpu_runtime().runtime().a11y_json();
@@ -110,7 +110,7 @@ fn footer_button_hover_and_press_highlighting_matches_menu_items_and_distinguish
         check_footer_style(&look);
     }
 
-    let mut menu = MenuPanel::with_layout(LauncherLayout::StartMenu);
+    let mut menu = MenuPanel::default_visible();
     let srgb = menu.panel.cpu_runtime().runtime().srgb_blend();
     for (key, style) in footer_buttons(&menu.state().look) {
         check_hover_and_press(&mut menu, key, style, srgb);

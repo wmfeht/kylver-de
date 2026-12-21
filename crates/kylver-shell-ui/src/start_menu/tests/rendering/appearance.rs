@@ -61,13 +61,13 @@ fn check_live_font_families() {
 fn check_base_size_scaling() {
     let mut small_tokens = SemanticTokens::dark_default();
     small_tokens.typography.base_size = 12.0;
-    let (small_panel, _, _) = render_panel_with_tokens(small_tokens, LauncherLayout::StartMenu);
+    let (small_panel, _, _) = render_panel_with_tokens(small_tokens);
 
     let mut large_tokens = SemanticTokens::dark_default();
     large_tokens.typography.base_size = 18.0;
-    let (large_panel, _, _) = render_panel_with_tokens(large_tokens, LauncherLayout::StartMenu);
+    let (large_panel, _, _) = render_panel_with_tokens(large_tokens);
 
-    for key in ["startmenu-search-box", "startmenu-footer"] {
+    for key in ["startmenu-header", "startmenu-footer"] {
         let small = presented(small_panel.cpu_runtime(), key);
         let large = presented(large_panel.cpu_runtime(), key);
         assert!(
@@ -82,8 +82,7 @@ fn check_base_size_scaling() {
 fn check_panel_border() {
     let mut bordered_tokens = SemanticTokens::dark_default();
     bordered_tokens.effects.panel_border = true;
-    let (bordered_panel, _, _) =
-        render_panel_with_tokens(bordered_tokens, LauncherLayout::StartMenu);
+    let (bordered_panel, _, _) = render_panel_with_tokens(bordered_tokens);
     assert!(
         bordered_panel
             .cpu_runtime()
@@ -95,8 +94,7 @@ fn check_panel_border() {
 
     let mut borderless_tokens = SemanticTokens::dark_default();
     borderless_tokens.effects.panel_border = false;
-    let (borderless_panel, _, _) =
-        render_panel_with_tokens(borderless_tokens, LauncherLayout::StartMenu);
+    let (borderless_panel, _, _) = render_panel_with_tokens(borderless_tokens);
     assert!(
         borderless_panel
             .cpu_runtime()
@@ -118,7 +116,7 @@ fn check_corner_radii() {
         let mut tokens = SemanticTokens::dark_default();
         tokens.roundness = roundness;
         tokens.base_radius = base_radius;
-        let (p, _, _) = render_panel_with_tokens(tokens, LauncherLayout::StartMenu);
+        let (p, _, _) = render_panel_with_tokens(tokens);
         let inst = painted_rect(p.cpu_runtime(), "startmenu-panel");
         for corner in inst.radii {
             assert!(
@@ -132,7 +130,7 @@ fn check_corner_radii() {
 
 fn check_theme_fills() {
     for theme in [tokyo_night(), kylver_light()] {
-        let (p, _, look) = render_panel_with_tokens(theme, LauncherLayout::StartMenu);
+        let (p, _, look) = render_panel_with_tokens(theme);
         let srgb = p.cpu_runtime().runtime().srgb_blend();
         let inst = filled_rect(p.cpu_runtime(), "startmenu-panel");
         let expected = expected_premul(look.transparency.panel_fill(look.bg_overlay), srgb);
@@ -231,4 +229,50 @@ fn start_menu_branded_app_icon_glyphs_stay_opaque_at_zero_surface_opacity() {
         &row_element_key(row_idx),
         expected_glyph,
     );
+}
+
+#[test]
+fn start_menu_tooltips_use_active_kylver_theme_tokens() {
+    for tokens in [
+        SemanticTokens::dark_default(),
+        kylver_light(),
+        tokyo_night(),
+    ] {
+        let (mut panel, _, look) = render_panel_with_tokens(tokens);
+        let help_look = view::startmenu_help_look(&look);
+        assert_ne!(
+            help_look,
+            rune::HelpLook::system(look.kit.dark),
+            "start menu tooltips must override Rune's unthemed system tooltip look"
+        );
+        let (bx, by) = panel
+            .cpu_runtime()
+            .runtime()
+            .find(SETTINGS_BUTTON_KEY)
+            .expect("settings button center");
+        panel.cpu_runtime_mut().pointer_move(bx, by);
+        let rt = panel.cpu_runtime_mut().runtime_mut();
+        rt.frame(1.0 / 60.0);
+        rt.frame(0.6);
+        rt.frame(0.2);
+        let tip_rect = rt
+            .help_tooltip()
+            .map(|(_, rect)| rect)
+            .expect("tooltip visible after hovering settings button");
+        let srgb = rt.srgb_blend();
+        let tip_inst = panel
+            .cpu_runtime()
+            .instances()
+            .iter()
+            .copied()
+            .rfind(|inst| inst.params[1] == 0.0 && same_rect(inst.rect, tip_rect))
+            .expect("tooltip background instance");
+        let expected_fill = expected_premul(look.transparency.panel_fill(look.bg_elevated), srgb);
+        assert!(
+            approx_rgba(tip_inst.fill, expected_fill, 0.02),
+            "tooltip fill {:?} != themed expected {:?}",
+            tip_inst.fill,
+            expected_fill
+        );
+    }
 }

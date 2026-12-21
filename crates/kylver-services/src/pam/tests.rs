@@ -347,9 +347,9 @@ fn pam_auth_worker_async_round_trip_and_waker() {
         }
     );
     assert!(!worker.is_busy());
-    assert_eq!(wake_count.load(Ordering::Relaxed), 2);
 
     worker.shutdown();
+    assert_eq!(wake_count.load(Ordering::Relaxed), 2);
 }
 
 struct BlockingAuthenticator {

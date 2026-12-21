@@ -136,7 +136,7 @@ fn shell_component_adapter_renders_and_handles_commands() {
 
 #[test]
 fn panel_background_click_absorbs_without_dismissing_and_preserves_child_clicks() {
-    let mut menu = MenuPanel::with_layout(LauncherLayout::StartMenu);
+    let mut menu = MenuPanel::default_visible();
     menu.panel.on_keyboard_enter();
 
     // Focus the query input by typing a character first, then click a non-interactive area
@@ -210,12 +210,11 @@ fn panel_background_click_absorbs_without_dismissing_and_preserves_child_clicks(
 
 #[test]
 fn start_menu_respects_pinned_layout_top_inset_backdrop_dim_and_scrollbars() {
-    use kylver_services::{BarPosition, PinnedLayout};
+    use kylver_services::BarPosition;
 
     let hub = ServiceHub::offline();
     let mut snap = hub.snapshot();
     snap.launcher = Arc::new(fixture_launcher());
-    snap.config.launcher.pinned_layout = PinnedLayout::List;
     snap.config.launcher.top_inset_auto = true;
     snap.config.launcher.top_inset_px = 72.0;
     snap.config.launcher.backdrop_dim = 55;
@@ -230,12 +229,11 @@ fn start_menu_respects_pinned_layout_top_inset_backdrop_dim_and_scrollbars() {
 
     // Switching to explicit top_inset_px & disabled scrollbar hover expansion updates live.
     snap.config.launcher.top_inset_auto = false;
-    snap.config.launcher.pinned_layout = PinnedLayout::Tiles;
     snap.config.scrollbars.expand_on_hover = false;
     snap.slices.bump(ServiceSlice::Config);
     let ctx = context(snap, true);
     assert!(state.apply_context(&ctx));
-    assert_tiles_with_fixed_inset(&state);
+    assert_list_with_fixed_inset(&state);
 }
 
 fn assert_list_with_auto_inset(state: &StartMenuState) {
@@ -244,22 +242,37 @@ fn assert_list_with_auto_inset(state: &StartMenuState) {
     assert_eq!(state.look.scrollbar_hover_width, Some(14.0));
 }
 
-fn assert_tiles_with_fixed_inset(state: &StartMenuState) {
-    assert_eq!(state.pinned_cols(), OMACAST_PIN_GRID_COLS);
+fn assert_list_with_fixed_inset(state: &StartMenuState) {
+    assert_eq!(state.pinned_cols(), 1);
     assert!((state.effective_top_inset() - 72.0).abs() < 0.01);
     assert_eq!(state.look.scrollbar_hover_width, None);
 }
 
 #[test]
 fn selecting_a_theme_keeps_the_menu_toned_until_the_hub_publishes_its_variant() {
+    use kylver_services::launcher::{LauncherActionKind, MenuItem, MenuKind};
+
     let hub = ServiceHub::offline();
     hub.update_config(|cfg| {
         cfg.theme_variants
             .insert("nord".into(), kylver_tokens::ThemeTone::Contrast);
     })
     .expect("select variant");
-    let mut state = StartMenuState::from_snapshot(&hub.snapshot());
-    state.open_route("themes", None);
+    let mut snap = hub.snapshot();
+    Arc::make_mut(&mut snap.launcher)
+        .menu_tree
+        .insert(MenuItem {
+            id: "appearance.themes.nord".to_owned(),
+            parent: "appearance".to_owned(),
+            kind: MenuKind::Action,
+            label: "Nord".to_owned(),
+            action_kind: LauncherActionKind::SwitchTheme {
+                preset: "nord".to_owned(),
+            },
+            ..MenuItem::default()
+        });
+    let mut state = StartMenuState::from_snapshot(&snap);
+    state.open_route("appearance", None);
     let index = state
         .browse_rows
         .iter()
@@ -319,21 +332,17 @@ fn scrollbars_only_config_change_marks_dirty_and_switch_theme_preserves_hover_wi
 
     state.open_route("themes", None);
     assert!(
-        !state.browse_rows.is_empty(),
-        "built-in themes route contains theme presets"
-    );
-    state.activate_browse_index(0, None);
-    assert!(
         matches!(
             state.take_actions().as_slice(),
-            [ShellAction::ApplyThemePreset(_)]
+            [ShellAction::OpenModal { modal_id, .. }, ShellAction::HideLauncher]
+                if modal_id == "kylver.theme-picker"
         ),
-        "activating first row in themes route must execute SwitchTheme"
+        "themes route must redirect to kylver.theme-picker modal"
     );
     assert_eq!(
         state.look.scrollbar_hover_width,
         Some(15.0),
-        "SwitchTheme must preserve configured scrollbar_hover_width"
+        "theme redirect must preserve configured scrollbar_hover_width"
     );
 }
 

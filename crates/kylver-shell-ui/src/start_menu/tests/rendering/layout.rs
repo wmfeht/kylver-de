@@ -7,36 +7,53 @@ fn home_snapshot() -> ShellSnapshot {
     snap.launcher = Arc::new(fixture_launcher());
     Arc::make_mut(&mut snap.launcher).pins =
         PinStore::from_ids(snap.launcher.apps.iter().map(|app| app.id.clone()));
-    snap.config.launcher = layout_config(LauncherLayout::StartMenu);
+    snap.config.launcher = default_test_config();
     snap.config.launcher.top_inset_auto = true;
     snap.config.bar.position = kylver_services::BarPosition::Top;
     snap.config.bar.floating = false;
     snap
 }
 
-fn check_frame<S>(rt: &CpuPanelRuntime<S>, height: f32) {
+fn check_frame<S>(rt: &CpuPanelRuntime<S>, height: f32, scale: f32) {
     let [_, top, _, h] = presented(rt, "startmenu-panel");
     assert!(
         top >= 30.0 && top + h <= height,
         "panel {top}..{} at {height}",
         top + h
     );
-    assert_eq!(h, START_MENU_HEIGHT.min(height - 30.0));
+    assert_eq!(h, OMACAST_HEIGHT.min(height - 30.0));
     let [_, header, _, header_h] = presented(rt, "startmenu-header");
     let [_, body, _, body_h] = presented(rt, "startmenu-home-body");
     let [_, footer, _, footer_h] = presented(rt, "startmenu-footer");
-    assert!(header >= top && header_h >= 70.0 && header + header_h <= body);
+    assert!(header >= top && header_h >= 50.0 && header + header_h <= body);
     assert!(body + body_h <= footer && footer + footer_h <= top + h);
-    check_footer(rt, footer, footer_h);
+    check_footer(rt, footer, footer_h, scale);
 }
 
-fn check_footer<S>(rt: &CpuPanelRuntime<S>, footer: f32, footer_h: f32) {
+fn check_footer<S>(rt: &CpuPanelRuntime<S>, footer: f32, footer_h: f32, scale: f32) {
     let [_, hint, _, hint_h] = presented(rt, "startmenu-footer-hint");
     assert!(hint >= footer && hint_h > 0.0 && hint + hint_h <= footer + footer_h);
+    let footer_mid = footer + footer_h * 0.5;
     let check_button = |key: &str| {
-        let [_, y, w, h] = presented(rt, key);
-        assert_eq!([w, h], [30.0, 30.0], "{key}");
+        let [x, y, w, h] = presented(rt, key);
+        assert_eq!([w, h], [28.0, 28.0], "{key}");
         assert!(y >= footer && y + h <= footer + footer_h, "{key}");
+        let mid = y + h * 0.5;
+        assert!(
+            (mid - footer_mid).abs() <= 1.0,
+            "{key} center {mid} not aligned with footer center {footer_mid}"
+        );
+        let scaled = [x * scale, y * scale, w * scale, h * scale];
+        let icon = rt
+            .instances()
+            .iter()
+            .rfind(|inst| is_icon_inside(inst, scaled))
+            .unwrap_or_else(|| panic!("{key} renders an icon"));
+        let icon_mid = (icon.rect[1] + icon.rect[3] * 0.5) / scale;
+        assert!(
+            (icon_mid - footer_mid).abs() <= 1.0,
+            "{key} icon center {icon_mid} not aligned with footer center {footer_mid}"
+        );
     };
     check_button(SETTINGS_BUTTON_KEY);
     for i in 0..FOOTER_POWER_ACTIONS.len() {
@@ -49,22 +66,14 @@ fn check_columns<S>(rt: &CpuPanelRuntime<S>, state: &StartMenuState) {
     let [_, pin_y, _, pin_h] = presented(rt, "startmenu-pinned-heading");
     assert_eq!([menu_y, menu_h], [pin_y, pin_h]);
     let first_row = presented(rt, &tree_row_key(&state.tree_rows[0].item_id));
-    let tile = |i: usize| presented(rt, &pinned_tile_key(&state.pinned_tiles[i].item_id));
-    assert_eq!(first_row[1], tile(0)[1]);
+    let item = |i: usize| presented(rt, &pinned_tile_key(&state.pinned_tiles[i].item_id));
+    assert_eq!(first_row[1], item(0)[1]);
+    assert!(item(1)[1] > item(0)[1]);
+    assert_eq!(item(0)[0], item(1)[0]);
 
-    let [x, _, width, _] = presented(rt, "startmenu-pinned-col");
-    for (first, last) in [(0, 2), (3, 3)] {
-        let left = tile(first)[0] - x;
-        let right = x + width - tile(last)[0] - tile(last)[2];
-        assert!(
-            left > 0.0 && (left - right).abs() <= 1.0,
-            "gutters {left}, {right}"
-        );
-    }
-    assert!(tile(3)[1] > tile(2)[1]);
     let [_, preview, _, preview_h] = presented(rt, "startmenu-pinned-preview");
-    let [_, grid, _, grid_h] = presented(rt, PINNED_VIEWPORT_KEY);
-    assert!(grid <= tile(0)[1] && grid + grid_h <= preview);
+    let [_, list, _, list_h] = presented(rt, PINNED_VIEWPORT_KEY);
+    assert!(list <= item(0)[1] && list + list_h <= preview);
     assert!(preview_h >= 32.0 && preview + preview_h <= presented(rt, "startmenu-footer")[1]);
 }
 
@@ -86,7 +95,7 @@ fn interactive_home_fits_below_bar_and_centers_full_and_partial_rows() {
             .step_frame(FRAME, &dispatcher)
             .expect("settled layout");
         let rt = panel.cpu_runtime();
-        check_frame(rt, size.1);
+        check_frame(rt, size.1, scale);
         check_columns(rt, &rt.runtime().state);
     }
 }
@@ -103,7 +112,7 @@ fn component_home_fits_below_bar_and_centers_full_and_partial_rows() {
             ctx,
             ShellDispatcher::from_mpsc(tx),
         );
-        check_frame(&rt, size.1);
+        check_frame(&rt, size.1, scale);
         check_columns(&rt, &state);
     }
 }
@@ -115,22 +124,17 @@ fn viewports() -> impl Iterator<Item = ((f32, f32), f32)> {
 }
 
 #[test]
-fn vertical_navigation_follows_the_centered_fourth_pin_in_both_directions() {
+fn vertical_navigation_steps_through_pinned_list_rows() {
     let mut menu = MenuPanel::visible(StartMenuState::from_snapshot(&home_snapshot()));
     menu.panel.on_keyboard_enter();
     menu.press(Key::Tab);
-    menu.press(Key::Right);
+    assert_eq!(menu.state().pinned_selected, 0);
+    menu.press(Key::Down);
     assert_eq!(menu.state().pinned_selected, 1);
-    let pins = &menu.state().pinned_tiles;
-    let second = menu.center(&pinned_tile_key(&pins[1].item_id));
-    let fourth = menu.center(&pinned_tile_key(&pins[3].item_id));
-    assert_eq!(second.0, fourth.0);
-    assert!(second.1 < fourth.1);
-
-    for (key, expected) in [(Key::Down, 3), (Key::Down, 1), (Key::Up, 3), (Key::Up, 1)] {
-        menu.press(key);
-        assert_eq!(menu.state().pinned_selected, expected);
-    }
+    menu.press(Key::Down);
+    assert_eq!(menu.state().pinned_selected, 2);
+    menu.press(Key::Up);
+    assert_eq!(menu.state().pinned_selected, 1);
 }
 
 fn overflow_snapshot() -> ShellSnapshot {
@@ -150,7 +154,7 @@ fn check_visible_pin<S>(rt: &CpuPanelRuntime<S>, key: &str) {
         top + height
     );
     assert!(top + height <= presented(rt, "startmenu-pinned-preview")[1]);
-    check_frame(rt, 720.0);
+    check_frame(rt, 720.0, 1.0);
 }
 
 #[test]

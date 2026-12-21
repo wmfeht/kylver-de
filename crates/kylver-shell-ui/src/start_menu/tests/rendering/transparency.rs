@@ -16,7 +16,7 @@ fn start_menu_glass_spec_and_panel_fill_reflect_disabled_and_low_medium_high_tra
     disabled_tokens.transparency.backdrop_blur = 24.0;
 
     let (disabled_panel, disabled_meta, disabled_look) =
-        render_panel_with_tokens(disabled_tokens.clone(), LauncherLayout::StartMenu);
+        render_panel_with_tokens(disabled_tokens.clone());
     assert!(!disabled_look.transparency.enabled);
     let opaque = PanelGlassSpec {
         blur_px: 0,
@@ -49,9 +49,7 @@ fn start_menu_glass_spec_and_panel_fill_reflect_disabled_and_low_medium_high_tra
         0.02
     ));
 
-    let (disabled_omacast, _, _) =
-        render_panel_with_tokens(disabled_tokens, LauncherLayout::Omacast);
-    let disabled_footer_inst = painted_rect(disabled_omacast.cpu_runtime(), "startmenu-footer");
+    let disabled_footer_inst = painted_rect(disabled_panel.cpu_runtime(), "startmenu-footer");
     assert!(
         (disabled_footer_inst.fill[3] - 1.0).abs() < 0.01,
         "disabled transparency must keep opaque omacast footer, got {:?}",
@@ -73,7 +71,7 @@ fn check_opacity_levels(frosted: bool, opaque_alpha: f32) {
         tokens.transparency.frosted_glass = frosted;
         tokens.transparency.backdrop_blur = 24.0;
 
-        let (panel, meta, look) = render_panel_with_tokens(tokens, LauncherLayout::StartMenu);
+        let (panel, meta, look) = render_panel_with_tokens(tokens);
         let expected_blur = if frosted { 24 } else { 0 };
         assert_eq!(
             meta.glass,
@@ -117,19 +115,14 @@ fn start_menu_subregions_preserve_transparency_without_opaque_fills() {
     tokens.transparency.frosted_glass = true;
     tokens.transparency.backdrop_blur = 20.0;
 
-    // 1. Classic StartMenu layout: panel, search box, All apps button, pinned tile, context menu.
-    let (mut panel, meta, look) =
-        render_panel_with_tokens(tokens.clone(), LauncherLayout::StartMenu);
+    let (mut panel, meta, look) = render_panel_with_tokens(tokens.clone());
     assert_eq!(meta.glass.blur_px, 20);
     assert_eq!(meta.glass.opacity_u8, 77);
     check_translucent_controls(panel.cpu_runtime(), &look);
     check_context_popup(&mut panel);
 
-    // 2. Omacast layout: footer strip must remain translucent (not opaque `kit.c.layer_01`).
-    let (omacast_panel, _, omacast_look) =
-        render_panel_with_tokens(tokens.clone(), LauncherLayout::Omacast);
-    let omacast_srgb = omacast_panel.cpu_runtime().runtime().srgb_blend();
-    let footer_inst = painted_rect(omacast_panel.cpu_runtime(), "startmenu-footer");
+    let footer_inst = painted_rect(panel.cpu_runtime(), "startmenu-footer");
+    let srgb = panel.cpu_runtime().runtime().srgb_blend();
     assert!(
         footer_inst.fill[3] < 0.20,
         "Omacast footer must stay softly translucent rather than opaque layer_01, got {}",
@@ -137,15 +130,14 @@ fn start_menu_subregions_preserve_transparency_without_opaque_fills() {
     );
     assert!(approx_rgba(
         footer_inst.fill,
-        expected_premul(view::omacast_footer_fill(&omacast_look), omacast_srgb),
+        expected_premul(view::omacast_footer_fill(&look), srgb),
         0.02
     ));
 
-    check_component_surfaces(tokens, omacast_look);
+    check_component_surfaces(tokens, look);
 }
 
-fn check_translucent_controls(rt: &CpuPanelRuntime<StartMenuState>, look: &KylverLook) {
-    let srgb = rt.runtime().srgb_blend();
+fn check_translucent_controls(rt: &CpuPanelRuntime<StartMenuState>, _look: &KylverLook) {
     let panel_inst = filled_rect(rt, "startmenu-panel");
     assert!(
         panel_inst.fill[3] < 0.35,
@@ -153,30 +145,11 @@ fn check_translucent_controls(rt: &CpuPanelRuntime<StartMenuState>, look: &Kylve
         panel_inst.fill[3]
     );
 
-    let search_inst = filled_rect(rt, "startmenu-search-box");
-    assert!(
-        search_inst.fill[3] < 0.30,
-        "search box must not paint an opaque fill over translucent panel, got {}",
-        search_inst.fill[3]
-    );
-    assert!(approx_rgba(
-        search_inst.fill,
-        expected_premul(view::control_surface_fill(look), srgb),
-        0.02
-    ));
-
     let all_apps_inst = filled_rect(rt, "startmenu-all-apps-btn");
     assert!(
         all_apps_inst.fill[3] < 0.30,
         "All apps button must stay translucent, got {}",
         all_apps_inst.fill[3]
-    );
-
-    let pin_inst = filled_rect(rt, &pinned_tile_key("apps.foot"));
-    assert!(
-        pin_inst.fill[3] < 0.30,
-        "pinned tile must scale with overlay opacity, got {}",
-        pin_inst.fill[3]
     );
 }
 
@@ -230,17 +203,13 @@ fn check_component_surfaces(tokens: SemanticTokens, omacast_look: KylverLook) {
     let mut snap = hub.snapshot();
     snap.theme.tokens = tokens;
     snap.theme.revision = 5;
-    snap.config.launcher.layout = LauncherLayout::Omacast;
     let ctx = context(snap, true);
     let (tx_c, _rx_c) = mpsc::channel();
     let disp_c = ShellDispatcher::from_mpsc(tx_c);
     let comp = StartMenu::from_state(StartMenuState::new(
         omacast_look,
         fixture_launcher(),
-        LauncherConfig {
-            layout: LauncherLayout::Omacast,
-            ..LauncherConfig::default()
-        },
+        LauncherConfig::default(),
     ));
     let rt = render_component(comp, ctx, disp_c);
     let comp_panel_inst = filled_rect(&rt, "startmenu-panel");

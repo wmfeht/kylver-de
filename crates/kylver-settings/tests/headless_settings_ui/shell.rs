@@ -1,14 +1,12 @@
 // SPDX-License-Identifier: MIT
 
 use super::*;
-use kylver_services::{LauncherLayout, NotificationAnchor, NotificationsConfig, PinnedLayout};
+use kylver_services::{NotificationAnchor, NotificationsConfig};
 
 #[test]
 fn launcher_layout_pinned_unpinning_and_inset_toggles() {
     let (host, mut state) = page_state(SettingsPage::Launcher);
 
-    state.set_launcher_layout(LauncherLayout::Omacast);
-    state.set_pinned_layout(PinnedLayout::List);
     state.update_shell_config(|cfg| {
         cfg.launcher.show_open_windows = false;
         cfg.launcher.max_recent = 20;
@@ -17,13 +15,133 @@ fn launcher_layout_pinned_unpinning_and_inset_toggles() {
     });
 
     let launcher = &state.shell_config.launcher;
-    assert_eq!(launcher.layout, LauncherLayout::Omacast);
-    assert_eq!(launcher.pinned_layout, PinnedLayout::List);
     assert_launcher_window_list(launcher);
     assert_manual_inset(launcher);
     unpin_terminal(&mut state);
     state.reload_launcher();
     assert_eq!(host.launcher_reloads(), 1);
+}
+
+#[test]
+fn launcher_pinned_move_and_drag_reorder_update_badges_focus_and_status() {
+    let (host, mut rt) = open_page_at_size(SettingsPage::Launcher, (SETTINGS_WIDTH, 2000.0));
+    let _ = step_expect_frame(&mut rt, "launcher initial");
+    let items: Vec<kylver_settings::PinnedItemSummary> = (1..=10)
+        .map(|n| kylver_settings::PinnedItemSummary {
+            id: format!("apps.app-{n}"),
+            label: format!("App {n}"),
+            folder_id: None,
+            folder_name: None,
+        })
+        .collect();
+    host.set_pinned_items(items);
+    let _ = rt.update_state(|s, _| {
+        s.refresh_from_host();
+        true
+    });
+    let _ = step_expect_frame(&mut rt, "launcher ten pins");
+
+    assert_slot_9_to_10_and_back(&mut rt);
+    assert_drag_reorder(&mut rt);
+}
+
+fn click_key(rt: &mut Panel, key: &str, label: &str) {
+    rt.runtime_mut().settle_all();
+    let _ = step_expect_frame(rt, label);
+    let (x, y) = rt.runtime().find(key).unwrap_or_else(|| panic!("{key}"));
+    rt.pointer_move(x, y);
+    rt.pointer_button(x, y, rune::PointerButton::Primary, true);
+    rt.pointer_button(x, y, rune::PointerButton::Primary, false);
+    let _ = step_expect_frame(rt, label);
+}
+
+fn assert_row_ctrl9(rt: &Panel, key: &str, expected: bool) {
+    let rect = rt.runtime().presented(key).expect("pin row").0;
+    let has_ctrl9 = rt.runtime().elements().into_iter().any(|el| {
+        let [x, y, w, h] = el.rect;
+        let (cx, cy) = (x + w * 0.5, y + h * 0.5);
+        cx >= rect[0]
+            && cx <= rect[0] + rect[2]
+            && cy >= rect[1]
+            && cy <= rect[1] + rect[3]
+            && el.text.as_deref() == Some("Ctrl+9")
+    });
+    assert_eq!(has_ctrl9, expected, "{key} Ctrl+9 badge");
+}
+
+fn assert_slot_9_to_10_and_back(rt: &mut Panel) {
+    let down_9 = kylver_settings::pages::launcher::pin_move_down_key("apps.app-9");
+    let up_9 = kylver_settings::pages::launcher::pin_move_up_key("apps.app-9");
+    click_key(rt, &down_9, "move 9 to 10");
+
+    assert_eq!(
+        rt.inspect_state(|s| s.pinned_items[9].id.clone()),
+        "apps.app-9"
+    );
+    assert_eq!(
+        rt.inspect_state(|s| s.pinned_items[8].id.clone()),
+        "apps.app-10"
+    );
+    assert_eq!(
+        rt.inspect_state(|s| s.status_banner.clone()),
+        Some("Moved App 9 to slot 10 of 10".to_owned())
+    );
+    assert!(
+        rt.runtime()
+            .elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some("settings-status-banner") && e.role == "status")
+    );
+    assert!(
+        rt.runtime()
+            .elements()
+            .iter()
+            .any(|e| e.focused && e.key.as_deref() == Some(up_9.as_str()))
+    );
+    assert_row_ctrl9(rt, "launcher-pin-apps.app-9", false);
+    assert_row_ctrl9(rt, "launcher-pin-apps.app-10", true);
+
+    click_key(rt, &up_9, "move 10 to 9");
+    assert_eq!(
+        rt.inspect_state(|s| s.pinned_items[8].id.clone()),
+        "apps.app-9"
+    );
+    assert_eq!(
+        rt.inspect_state(|s| s.status_banner.clone()),
+        Some("Moved App 9 to slot 9 of 10 (Ctrl+9)".to_owned())
+    );
+    assert!(
+        rt.runtime()
+            .elements()
+            .iter()
+            .any(|e| e.focused && e.key.as_deref() == Some(up_9.as_str()))
+    );
+}
+
+fn assert_drag_reorder(rt: &mut Panel) {
+    let (sx, sy) = rt
+        .runtime()
+        .find("launcher-pin-drag-apps.app-1")
+        .expect("app-1 drag handle");
+    let target_rect = rt
+        .runtime()
+        .presented("launcher-pin-apps.app-3")
+        .expect("app-3 row")
+        .0;
+    let ty = target_rect[1] + target_rect[3] * 0.8;
+    rt.pointer_move(sx, sy);
+    rt.pointer_button(sx, sy, rune::PointerButton::Primary, true);
+    rt.pointer_move(sx, sy + 10.0);
+    let _ = step_expect_frame(rt, "drag start");
+    rt.pointer_move(sx, ty);
+    let _ = step_expect_frame(rt, "drag hover");
+    rt.pointer_button(sx, ty, rune::PointerButton::Primary, false);
+    let _ = step_expect_frame(rt, "drag drop");
+
+    assert_eq!(
+        rt.inspect_state(|s| s.pinned_items[2].id.clone()),
+        "apps.app-1"
+    );
 }
 
 fn assert_launcher_window_list(launcher: &kylver_services::LauncherConfig) {

@@ -79,6 +79,12 @@ pub struct PinnedItemSummary {
     pub id: String,
     /// Human-readable label shown in Settings.
     pub label: String,
+    /// Enclosing folder ID when this item belongs to a pinned folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder_id: Option<String>,
+    /// Enclosing folder display name when this item belongs to a pinned folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder_name: Option<String>,
 }
 
 /// Summary of a discovered `.luau` window decoration pack.

@@ -177,6 +177,9 @@ lock_secs = 999999
         reloaded.extensions.extension_settings_json("kylver.clock"),
         serde_json::json!({ "format": "%H:%M", "nested": { "keep": 1 } })
     );
+    let saved_toml = full.to_toml_string_pretty().expect("serialize shell.toml");
+    assert!(!saved_toml.contains("layout ="));
+    assert!(!saved_toml.contains("pinned_layout ="));
 }
 
 #[test]
@@ -268,8 +271,6 @@ fn assert_default_bar_outputs(bar: &BarConfig) {
 }
 
 fn assert_launcher_layout(launcher: &LauncherConfig) {
-    assert_eq!(launcher.layout, LauncherLayout::Omacast);
-    assert_eq!(launcher.pinned_layout, PinnedLayout::List);
     assert_eq!(launcher.max_recent, DEFAULT_MAX_RECENT);
 }
 
@@ -280,8 +281,6 @@ fn assert_launcher_backdrop(launcher: &LauncherConfig) {
 }
 
 fn assert_launcher_custom_layout(launcher: &LauncherConfig) {
-    assert_eq!(launcher.layout, LauncherLayout::StartMenu);
-    assert_eq!(launcher.pinned_layout, PinnedLayout::Tiles);
     assert_eq!(launcher.max_recent, 12);
 }
 
