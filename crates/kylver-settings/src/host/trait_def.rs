@@ -23,14 +23,14 @@ use kylver_tokens::{
     TransparencyRuleUpsert, WallpaperFit, WallpaperMode,
 };
 use serde_json::Value;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use super::audio::{AudioTarget, DefaultDevice};
 use crate::host::{
     ConfigFileKind, ConfigHealth, DecorationPackSummary, DisplaysSnapshot,
     ExtensionSettingsDescriptor, HdrSettingsSnapshot, InputConfigSnapshot, KeybindEntry,
     LuauConfigEntry, NetworkSettingsSnapshot, NightLightSettings, NotificationsRuntimeStatus,
-    PinnedItemSummary, PowerLockSnapshot, SettingsDiagnostics, ThemeCatalogEntry,
+    PinnedItemSummary, PowerLockSnapshot, ResetSelection, SettingsDiagnostics, ThemeCatalogEntry,
 };
 
 // Rust requires a single impl per trait and type. Declare the contract once, grouped by
@@ -321,6 +321,18 @@ settings_host! {
         /// # Errors
         /// Returns a human-readable error string if resetting fails.
         fn reset_defaults(&self, scope: Option<&str>) -> Result<(), String>;
+
+        /// Backs up existing selected config files into a timestamped backup directory, then
+        /// resets the selected groups to defaults. Returns `Some(backup_dir)` when any existing
+        /// file was backed up.
+        ///
+        /// # Errors
+        /// Returns a human-readable error string (including the backup directory path when one
+        /// was created) if validation, backup, or writing fails.
+        fn reset_selected_defaults(
+            &self,
+            selection: ResetSelection,
+        ) -> Result<Option<PathBuf>, String>;
 
         /// Requests compositor focus for the running `org.kylver.Settings` window.
         ///

@@ -6,7 +6,7 @@ use kylver_services::{EditorTarget, LidCloseAction, NewAutostartSpec, PowerButto
 use rune::TextEdit;
 
 use super::SettingsState;
-use crate::host::ConfigFileKind;
+use crate::host::{ConfigFileKind, ResetGroup, ResetSelection};
 
 impl SettingsState {
     // ── Page 7: System & Integrations ─────────────────────────────────────────
@@ -102,23 +102,74 @@ impl SettingsState {
         self.refresh_from_host();
     }
 
-    /// Arms the two-step `"Reset Defaults"` confirmation on the About page.
+    /// Arms the selective `"Reset Defaults"` confirmation dialog on the About page.
     pub fn arm_reset_all(&mut self) {
+        self.reset_selection = ResetSelection::default();
         self.confirm_reset_all = true;
     }
 
-    /// Cancels the two-step `"Reset Defaults"` confirmation without resetting anything.
+    /// Cancels the `"Reset Defaults"` confirmation dialog without resetting anything.
     pub fn cancel_reset_all(&mut self) {
         self.confirm_reset_all = false;
     }
 
-    /// Executes the full reset only when [`Self::confirm_reset_all`] is armed.
+    pub fn toggle_reset_group(&mut self, group: ResetGroup) {
+        self.reset_selection.toggle(group);
+    }
+
+    pub fn set_reset_group(&mut self, group: ResetGroup, selected: bool) {
+        self.reset_selection.set(group, selected);
+    }
+
+    /// Executes the selected reset only when [`Self::confirm_reset_all`] is armed and at least
+    /// one group is checked.
     pub fn confirm_reset_all_defaults(&mut self) {
         if !self.confirm_reset_all {
             return;
         }
+        let selection = self.reset_selection;
+        if !selection.any_selected() {
+            return;
+        }
         self.confirm_reset_all = false;
-        self.reset_defaults(None);
+        self.reset_selected_defaults(selection);
+    }
+
+    pub fn reset_selected_defaults(&mut self, selection: ResetSelection) {
+        if !selection.any_selected() {
+            return;
+        }
+        self.bar_widget_drag.cancel();
+        self.confirm_reset_bar = false;
+        if selection.shell && !self.guard_config_write(ConfigFileKind::Shell) {
+            return;
+        }
+        if selection.keybinds && !self.guard_config_write(ConfigFileKind::Keybinds) {
+            return;
+        }
+        match self.host.reset_selected_defaults(selection) {
+            Ok(backup_dir) => {
+                let groups = selection.summary_labels().join(", ");
+                let banner = match backup_dir {
+                    Some(dir) => {
+                        format!(
+                            "Reset {groups} to defaults (backup saved to {})",
+                            dir.display()
+                        )
+                    }
+                    None => format!("Reset {groups} to defaults"),
+                };
+                self.save_error = None;
+                self.status_banner = Some(banner);
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "kylver-settings reset_selected_defaults failed");
+                self.save_error = Some(err);
+                self.status_banner = None;
+            }
+        }
+        self.clear_cached_editors();
+        self.refresh_from_host();
     }
 
     /// Opens `target` in the resolved text editor and displays a status banner on success.

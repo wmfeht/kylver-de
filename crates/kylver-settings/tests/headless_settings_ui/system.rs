@@ -2,7 +2,9 @@
 
 use super::*;
 use kylver_services::{AutostartSource, NewAutostartSpec};
-use kylver_settings::{ExtensionHealth, SingleInstanceServer, try_focus_existing_at};
+use kylver_settings::{
+    ExtensionHealth, ResetGroup, ResetSelection, SingleInstanceServer, try_focus_existing_at,
+};
 
 #[test]
 fn single_instance_socket_round_trip_in_tempdir() {
@@ -127,26 +129,35 @@ fn about_page_diagnostics_paths_reload_all_and_two_step_reset_confirmation() {
     assert_eq!(host.reload_all_calls(), 1);
     assert_eq!(host.recorded_editor_opens().len(), 2);
 
-    // 2. Two-step Reset Defaults confirmation:
-    //    - Confirming while disarmed is a no-op.
-    //    - Arming sets confirm_reset_all without resetting yet.
-    //    - Cancel disarms without resetting.
-    //    - Arm + Confirm resets all defaults and disarms.
+    verify_reset_checklist_disarm_and_empty(&host, &mut rt);
+    verify_reset_checklist_selection_executes(&host, &mut rt);
+}
+
+fn verify_reset_checklist_disarm_and_empty(host: &Arc<InMemorySettingsHost>, rt: &mut Panel) {
     let _ = rt.update_state(|state, _| {
         state.set_keybind("window_close", "Mod+Q");
+        state.set_layout("kylver.scroll");
         state.confirm_reset_all_defaults();
         true
     });
-    assert!(host.reset_defaults_calls().is_empty());
+    assert!(host.reset_selected_calls().is_empty());
 
     let _ = rt.update_state(|state, _| {
         state.arm_reset_all();
         true
     });
     assert!(rt.inspect_state(|s| s.confirm_reset_all));
-    assert!(host.reset_defaults_calls().is_empty());
+    assert_eq!(
+        rt.inspect_state(|s| s.reset_selection),
+        ResetSelection {
+            theme_overrides: true,
+            shell: true,
+            keybinds: true,
+            layouts: false,
+        }
+    );
+    assert!(host.reset_selected_calls().is_empty());
 
-    // Render armed confirmation state ("Confirm Reset" + "Cancel").
     let commit = rt
         .step_frame(0.016, PanelGlassSpec::default())
         .expect("step_frame on About armed reset")
@@ -159,16 +170,72 @@ fn about_page_diagnostics_paths_reload_all_and_two_step_reset_confirmation() {
         true
     });
     assert!(!rt.inspect_state(|s| s.confirm_reset_all));
-    assert!(host.reset_defaults_calls().is_empty());
+    assert!(host.reset_selected_calls().is_empty());
 
+    let _ = rt.update_state(|state, _| {
+        state.arm_reset_all();
+        for group in [
+            ResetGroup::ThemeOverrides,
+            ResetGroup::Shell,
+            ResetGroup::Keybinds,
+        ] {
+            state.toggle_reset_group(group);
+        }
+        assert!(!state.reset_selection.any_selected());
+        state.confirm_reset_all_defaults();
+        true
+    });
+    assert!(rt.inspect_state(|s| s.confirm_reset_all));
+    assert!(host.reset_selected_calls().is_empty());
+}
+
+fn verify_reset_checklist_selection_executes(host: &Arc<InMemorySettingsHost>, rt: &mut Panel) {
     let _ = rt.update_state(|state, _| {
         state.arm_reset_all();
         state.confirm_reset_all_defaults();
         true
     });
     assert!(!rt.inspect_state(|s| s.confirm_reset_all));
-    assert_eq!(host.reset_defaults_calls(), vec![None]);
+    assert_eq!(host.reset_selected_calls(), vec![ResetSelection::default()]);
     assert!(rt.inspect_state(|s| s.keybinds.iter().all(|kb| !kb.overridden)));
+    assert_eq!(
+        rt.inspect_state(|s| s.diagnostics.active_layout.clone()),
+        "kylver.scroll"
+    );
+    assert!(rt.inspect_state(|s| {
+        s.status_banner
+            .as_deref()
+            .is_some_and(|b| b.contains("backup saved to") && !b.contains("layouts.toml"))
+    }));
+
+    let layouts_only = ResetSelection {
+        theme_overrides: false,
+        shell: false,
+        keybinds: false,
+        layouts: true,
+    };
+    let _ = rt.update_state(|state, _| {
+        state.arm_reset_all();
+        state.set_reset_group(ResetGroup::ThemeOverrides, false);
+        state.set_reset_group(ResetGroup::Shell, false);
+        state.set_reset_group(ResetGroup::Keybinds, false);
+        state.set_reset_group(ResetGroup::Layouts, true);
+        state.confirm_reset_all_defaults();
+        true
+    });
+    assert_eq!(
+        host.reset_selected_calls(),
+        vec![ResetSelection::default(), layouts_only]
+    );
+    assert_eq!(
+        rt.inspect_state(|s| s.diagnostics.active_layout.clone()),
+        "kylver.master"
+    );
+    assert!(rt.inspect_state(|s| {
+        s.status_banner
+            .as_deref()
+            .is_some_and(|b| b.contains("layouts.toml") && b.contains("backup saved to"))
+    }));
 }
 
 #[test]
