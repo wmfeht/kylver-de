@@ -188,7 +188,11 @@ pub(crate) fn reconcile_focused_output_floating_rects(state: &mut CompositorStat
 }
 
 pub(crate) fn handle_set_floating_rect(ctx: &mut ReduceCtx<'_, '_>, id: WindowId, rect: Rect) {
-    let Some((ws, is_stashed)) = ctx.state.windows.get(&id).map(|w| (w.workspace, w.stashed))
+    let Some((ws, is_stashed, was_floating)) = ctx
+        .state
+        .windows
+        .get(&id)
+        .map(|w| (w.workspace, w.stashed, w.floating))
     else {
         return;
     };
@@ -208,6 +212,9 @@ pub(crate) fn handle_set_floating_rect(ctx: &mut ReduceCtx<'_, '_>, id: WindowId
     }
     if ctx.state.last_maximized_focus.get(&ws) == Some(&id) {
         ctx.state.last_maximized_focus.remove(&ws);
+    }
+    if !was_floating && !is_stashed {
+        super::window_modes::dispatch_floating_changed(ctx, ws, id, true);
     }
 }
 

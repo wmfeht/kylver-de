@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: MIT
+
+[rule]
+id = "portal-kde"
+label = "KDE Desktop Portal Dialog"
+
+[match]
+app_id = { mode = "exact", value = "org.freedesktop.impl.portal.desktop.kde" }
+
+[placement]
+floating = true
+centered = true

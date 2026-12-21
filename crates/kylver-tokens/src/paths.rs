@@ -21,6 +21,12 @@ pub const SYSTEM_SYNC_DIR: &str = "/usr/share/kylver/sync";
 /// Environment variable specifying an extra external sync plugin directory override.
 pub const SYNC_DIR_ENV_VAR: &str = "KYLVER_SYNC_DIR";
 
+/// Immutable distribution-level directory containing bundled window rule TOML files.
+pub const SYSTEM_RULES_DIR: &str = "/usr/share/kylver/rules";
+
+/// Environment variable specifying an extra window rule directory override.
+pub const RULES_DIR_ENV_VAR: &str = "KYLVER_RULES_DIR";
+
 /// Environment-injectable snapshot of XDG Base Directory variables and process paths.
 ///
 /// Construct via [`XdgEnv::from_env`] in production code or populate fields directly in hermetic
@@ -279,6 +285,34 @@ pub fn default_sync_dirs_with_env(
     kylver_layered_asset_dirs(env, "sync", env_override, explicit_override, true)
 }
 
+/// Resolves the per-user window rules directory: `$XDG_CONFIG_HOME/kylver/rules` or
+/// `~/.config/kylver/rules`.
+#[must_use]
+pub fn user_rules_dir() -> Option<PathBuf> {
+    XdgEnv::from_env()
+        .kylver_config_dir()
+        .map(|dir| dir.join("rules"))
+}
+
+/// Returns layered window rule search directories in ascending precedence order using the current
+/// process environment and [`RULES_DIR_ENV_VAR`] (`$KYLVER_RULES_DIR`) when set.
+#[must_use]
+pub fn default_rules_dirs() -> Vec<PathBuf> {
+    let env = XdgEnv::from_env();
+    let env_override = read_non_empty_path(RULES_DIR_ENV_VAR);
+    default_rules_dirs_with_env(&env, env_override.as_deref(), None)
+}
+
+/// Deterministic helper backing [`default_rules_dirs`] for isolated tests and explicit overrides.
+#[must_use]
+pub fn default_rules_dirs_with_env(
+    env: &XdgEnv,
+    env_override: Option<&Path>,
+    explicit_override: Option<&Path>,
+) -> Vec<PathBuf> {
+    kylver_layered_asset_dirs(env, "rules", env_override, explicit_override, true)
+}
+
 fn read_non_empty_path(var: &str) -> Option<PathBuf> {
     std::env::var_os(var)
         .filter(|value| !value.is_empty())
@@ -355,7 +389,7 @@ fn push_unique_promote(out: &mut Vec<PathBuf>, path: PathBuf) {
     out.push(path);
 }
 
-fn normalize_lexical(path: &Path) -> PathBuf {
+pub(crate) fn normalize_lexical(path: &Path) -> PathBuf {
     let mut normalized = PathBuf::new();
     for component in path.components() {
         match component {

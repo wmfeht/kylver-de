@@ -32,6 +32,7 @@ use smithay::{
             PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
             decoration::XdgDecorationHandler, dialog::XdgDialogHandler,
         },
+        xdg_foreign::{XdgForeignHandler, XdgForeignState},
         xdg_system_bell::XdgSystemBellHandler,
     },
 };
@@ -39,7 +40,7 @@ use tracing::{debug, warn};
 
 use crate::focus::FocusTarget;
 
-use super::{KylverState, effects::set_xdg_state_flag};
+use super::{KylverState, UnmappedWaylandToplevel, effects::set_xdg_state_flag};
 
 type ConfigureKey = (Size, Option<DecorationStyle>, bool, bool, bool, bool);
 
@@ -247,13 +248,21 @@ impl XdgShellHandler for KylverState {
     }
 
     fn new_toplevel(&mut self, surface: ToplevelSurface) {
-        self.unmapped_wayland_toplevels
-            .remove(&surface.wl_surface().id());
-        let _ = self.register_wayland_toplevel(surface, None, None);
+        let wl_id = surface.wl_surface().id();
+        self.unmapped_wayland_toplevels.insert(
+            wl_id,
+            UnmappedWaylandToplevel {
+                surface,
+                requested_maximized: None,
+                requested_fullscreen: None,
+                awaiting_initial_commit: true,
+            },
+        );
     }
 
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
         let wl_id = surface.wl_surface().id();
+        self.xdg_dialog_surfaces.remove(&wl_id);
         self.unmapped_wayland_toplevels.remove(&wl_id);
         let _ = self.unmanage_wayland_toplevel(&wl_id, "xdg_toplevel destroyed");
         if !self.rune_surfaces.prune_dead_surfaces().is_empty() {
@@ -392,10 +401,14 @@ impl XdgShellHandler for KylverState {
     }
 
     fn parent_changed(&mut self, surface: ToplevelSurface) {
-        if !self.modal_windows.is_empty() {
+        let win_id = self
+            .surface_to_window
+            .get(&surface.wl_surface().id())
+            .copied();
+        if self.has_elevated_dialogs() || win_id.is_some_and(|id| self.is_elevated_dialog(id)) {
             self.sync_core_modal_parents();
         }
-        let Some(&id) = self.surface_to_window.get(&surface.wl_surface().id()) else {
+        let Some(id) = win_id else {
             return;
         };
         self.notify_window_hdr_changed(id);
@@ -430,6 +443,12 @@ impl XdgDialogHandler for KylverState {
                 self.restore_focus_after_modal(parent_id, was_focused);
             }
         }
+    }
+}
+
+impl XdgForeignHandler for KylverState {
+    fn xdg_foreign_state(&mut self) -> &mut XdgForeignState {
+        &mut self.xdg_foreign_state
     }
 }
 

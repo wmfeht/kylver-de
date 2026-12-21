@@ -25,9 +25,16 @@ pub(super) fn clamp_root(float_before_commit: bool) {
     desktop.attach(&win, (300, 200));
 
     if !float_before_commit {
-        // Toggling floating AFTER commit must immediately pre-sync floating SSD insets and
-        // frame/configure at the clamped 300x200 content size without requiring a second
-        // client buffer commit.
+        assert!(
+            desktop.state.core.window(win_id).expect("win").floating,
+            "fixed-size window must auto-float on commit"
+        );
+        // Toggle back to tiled, then floating again to verify floating transition pre-syncs
+        // floating SSD insets and frame/configure at the clamped 300x200 content size.
+        desktop
+            .state
+            .dispatch(Action::ToggleFloating { id: win_id });
+        desktop.pump();
         desktop
             .state
             .dispatch(Action::ToggleFloating { id: win_id });

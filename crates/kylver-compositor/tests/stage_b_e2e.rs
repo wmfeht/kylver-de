@@ -175,6 +175,58 @@ fn stage_b_direct_scanout_transition_sequence_and_fallback_stats() {
 }
 
 #[test]
+fn stage_b_non_modal_shm_dialog_above_fullscreen_dmabuf_forces_composite() {
+    let mut server = Server::new("kylver-stage-b-scanout-shm-dialog", (1280, 720));
+    scanout::advertise(&mut server);
+    let mut app = server.app();
+    let game = scanout::fullscreen_game(&mut server, &mut app);
+    let expected = scanout::expected_candidate(&server);
+    let mut gpu = Gpu::new();
+    let scene = &mut gpu.scene;
+    let caps = scanout::caps(server.size);
+
+    assert_eq!(
+        scene.evaluate_output_scanout(&server.state, &caps),
+        expected
+    );
+
+    let dialog = app.child_dialog(&mut server, "Open File", &game.window.toplevel);
+    let shm_buf = app.solid_buffer((480, 320), [240, 240, 240, 255]);
+    shm_buf.commit_to(&dialog.window);
+    app.pump(&mut server);
+    server.settle_springs();
+
+    let game_id = server.state.core.window_order()[0];
+    let dialog_id = server
+        .state
+        .core
+        .focused_window()
+        .expect("dialog window mapped");
+    assert_ne!(dialog_id, game_id);
+    assert!(server.state.core.window(game_id).expect("game").fullscreen);
+    assert!(!server.state.modal_windows.contains(&dialog_id));
+    assert!(server.state.core.has_dialog_parents());
+
+    assert_eq!(
+        scene.evaluate_output_scanout(&server.state, &caps),
+        DirectScanoutDecision::Composite {
+            reason: DirectScanoutFallbackReason::ObstructedByOverlay(
+                OverlayBlockerKind::ShellPanel,
+            ),
+        }
+    );
+
+    dialog.window.surface.attach(None, 0, 0);
+    dialog.window.surface.commit();
+    app.pump(&mut server);
+    server.settle_springs();
+    assert_eq!(
+        scene.evaluate_output_scanout(&server.state, &caps),
+        expected
+    );
+}
+
+#[test]
 fn stage_b_e2e_gpu_lost_recovery_rebuilds_pipeline_and_shell_glyphs() {
     let mut server = Server::new("kylver-stage-b-gpu-lost-e2e", (320, 200));
     let mut app = server.app();

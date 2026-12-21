@@ -35,10 +35,13 @@ use wayland_protocols::{
     wp::linux_dmabuf::zv1::client::{
         zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1, zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1,
     },
-    xdg::shell::client::{
-        xdg_surface::{self, XdgSurface},
-        xdg_toplevel::XdgToplevel,
-        xdg_wm_base::{self, XdgWmBase},
+    xdg::{
+        dialog::v1::client::{xdg_dialog_v1::XdgDialogV1, xdg_wm_dialog_v1::XdgWmDialogV1},
+        shell::client::{
+            xdg_surface::{self, XdgSurface},
+            xdg_toplevel::XdgToplevel,
+            xdg_wm_base::{self, XdgWmBase},
+        },
     },
 };
 
@@ -177,6 +180,7 @@ pub(super) struct App {
     shm: Option<WlShm>,
     wm_base: Option<XdgWmBase>,
     pub dmabuf: Option<ZwpLinuxDmabufV1>,
+    pub wm_dialog: Option<XdgWmDialogV1>,
     configured_count: u32,
 }
 
@@ -189,6 +193,8 @@ delegate_noop!(App: ignore WlShmPool);
 delegate_noop!(App: ignore WlBuffer);
 delegate_noop!(App: ignore WlSurface);
 delegate_noop!(App: ignore XdgToplevel);
+delegate_noop!(App: ignore XdgWmDialogV1);
+delegate_noop!(App: ignore XdgDialogV1);
 delegate_noop!(App: ignore ZwpLinuxDmabufV1);
 delegate_noop!(App: ignore ZwpLinuxBufferParamsV1);
 
@@ -214,6 +220,9 @@ impl HandleEvent<WlRegistry> for App {
             }
             "zwp_linux_dmabuf_v1" if self.dmabuf.is_none() => {
                 self.dmabuf = Some(registry.bind(name, version.min(4), qh, ()));
+            }
+            "xdg_wm_dialog_v1" if self.wm_dialog.is_none() => {
+                self.wm_dialog = Some(registry.bind(name, version.min(1), qh, ()));
             }
             _ => {}
         }
@@ -259,6 +268,11 @@ impl SolidShmBuffer {
     }
 }
 
+pub(super) struct Dialog {
+    pub window: Window,
+    _role: XdgDialogV1,
+}
+
 impl Client<App> {
     pub fn window(&mut self, server: &mut Server, title: &str) -> Window {
         let qh = self.queue.handle();
@@ -274,6 +288,38 @@ impl Client<App> {
             surface,
             _xdg_surface: xdg_surface,
             toplevel,
+        }
+    }
+
+    pub fn child_dialog(
+        &mut self,
+        server: &mut Server,
+        title: &str,
+        parent: &XdgToplevel,
+    ) -> Dialog {
+        let qh = self.queue.handle();
+        let comp = self.events.compositor.as_ref().expect("wl_compositor");
+        let wm = self.events.wm_base.as_ref().expect("xdg_wm_base");
+        let wm_dialog = self
+            .events
+            .wm_dialog
+            .as_ref()
+            .expect("client must bind xdg_wm_dialog_v1");
+        let surface = comp.create_surface(&qh, ());
+        let xdg_surface = wm.get_xdg_surface(&surface, &qh, ());
+        let toplevel = xdg_surface.get_toplevel(&qh, ());
+        toplevel.set_title(title.to_owned());
+        toplevel.set_parent(Some(parent));
+        let role = wm_dialog.get_xdg_dialog(&toplevel, &qh, ());
+        surface.commit();
+        self.pump(server);
+        Dialog {
+            window: Window {
+                surface,
+                _xdg_surface: xdg_surface,
+                toplevel,
+            },
+            _role: role,
         }
     }
 

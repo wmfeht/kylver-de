@@ -58,6 +58,7 @@ env -u DISPLAY -u WAYLAND_SOCKET -u HYPRLAND_INSTANCE_SIGNATURE -u SWAYSOCK -u K
   KYLVER_WORKFLOWS_DIR="$PWD/workflows" \
   KYLVER_DECORATIONS_DIR="$PWD/decorations" \
   KYLVER_SYNC_DIR="$PWD/sync" \
+  KYLVER_RULES_DIR="$PWD/rules" \
   cargo test --workspace --all-targets --all-features "$@"
 '''
 
@@ -86,6 +87,7 @@ env -u DISPLAY -u WAYLAND_SOCKET -u HYPRLAND_INSTANCE_SIGNATURE -u SWAYSOCK -u K
   KYLVER_LAYOUTS_DIR="$PWD/layouts" \
   KYLVER_WORKFLOWS_DIR="$PWD/workflows" \
   KYLVER_DECORATIONS_DIR="$PWD/decorations" \
+  KYLVER_RULES_DIR="$PWD/rules" \
   cargo test -p kylver-compositor --test headless_wayland "$@"
 '''
 

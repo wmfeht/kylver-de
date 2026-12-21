@@ -444,6 +444,23 @@ pub fn floating_window_ssd_insets(
     )
 }
 
+pub(crate) fn ssd_insets_for_managed(
+    state: &KylverState,
+    managed: &ManagedWindow,
+    style: DecorationStyle,
+    is_focused: bool,
+    policy: SsdNegotiationPolicy,
+) -> kylver_ssd::SsdInsets {
+    let client_prefers_csd = extract_managed_window_ssd_flags(managed).0;
+    let resolved = negotiate_decoration_style(policy.mode, style, client_prefers_csd, false);
+    let ssd_state = if is_focused {
+        SsdWindowState::Focused
+    } else {
+        SsdWindowState::Normal
+    };
+    insets_for_resolved_style(state, resolved, ssd_state)
+}
+
 fn target_insets(
     state: &KylverState,
     window_id: WindowId,

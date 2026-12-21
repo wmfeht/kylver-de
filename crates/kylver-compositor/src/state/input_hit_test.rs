@@ -293,14 +293,14 @@ impl KylverState {
         PopupManager::popups_for_surface(toplevel.wl_surface()).next()?;
         let (pose, offset_x, offset_y) = self.active_window_visual_pose_ref(w, sliding)?;
         is_pose_opaque_and_shown(pose, w.desired_pose.opacity).then_some((
-            pose.z_index,
+            self.effective_modal_z_index(win_id, pose.z_index),
             win_id,
             pose.rect.x + offset_x,
             pose.rect.y + offset_y,
         ))
     }
 
-    fn collect_visible_popup_parents(&self) -> Vec<(i32, WindowId, f32, f32)> {
+    pub(super) fn collect_visible_popup_parents(&self) -> Vec<(i32, WindowId, f32, f32)> {
         let sliding = self.reconciler.is_workspace_sliding();
         let mut popup_parents: Vec<(i32, WindowId, f32, f32)> = self
             .core

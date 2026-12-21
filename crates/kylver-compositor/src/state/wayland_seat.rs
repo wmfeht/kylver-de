@@ -12,16 +12,22 @@ use smithay::{
     delegate_foreign_toplevel_list, delegate_fractional_scale, delegate_idle_inhibit,
     delegate_pointer_constraints, delegate_pointer_gestures, delegate_presentation,
     delegate_relative_pointer, delegate_seat, delegate_shm, delegate_single_pixel_buffer,
-    delegate_viewporter, delegate_xdg_activation, delegate_xdg_decoration, delegate_xdg_dialog,
+    delegate_viewporter, delegate_xdg_activation, delegate_xdg_decoration, delegate_xdg_foreign,
     delegate_xdg_shell, delegate_xdg_system_bell, delegate_xwayland_keyboard_grab,
     delegate_xwayland_shell,
     input::{Seat, SeatHandler, SeatState, keyboard::LedState, pointer::CursorImageStatus},
     reexports::{
-        wayland_protocols::wp::tablet::zv2::server::{
-            zwp_tablet_manager_v2::{self, ZwpTabletManagerV2},
-            zwp_tablet_seat_v2::{self, ZwpTabletSeatV2},
-            zwp_tablet_tool_v2::ZwpTabletToolV2,
-            zwp_tablet_v2::ZwpTabletV2,
+        wayland_protocols::{
+            wp::tablet::zv2::server::{
+                zwp_tablet_manager_v2::{self, ZwpTabletManagerV2},
+                zwp_tablet_seat_v2::{self, ZwpTabletSeatV2},
+                zwp_tablet_tool_v2::ZwpTabletToolV2,
+                zwp_tablet_v2::ZwpTabletV2,
+            },
+            xdg::dialog::v1::server::{
+                xdg_dialog_v1::{self, XdgDialogV1},
+                xdg_wm_dialog_v1::{self, XdgWmDialogV1},
+            },
         },
         wayland_server::{
             Client, DataInit, Dispatch, DisplayHandle, Resource,
@@ -50,6 +56,7 @@ use smithay::{
                 PrimarySelectionHandler, PrimarySelectionState, set_primary_focus,
             },
         },
+        shell::xdg::{ToplevelSurface, dialog::XdgDialogState},
         tablet_manager::{
             TabletManagerState, TabletSeatHandler, TabletSeatUserData, TabletToolUserData,
             TabletUserData,
@@ -263,8 +270,85 @@ delegate_dispatch!(KylverState: [
 
 delegate_xdg_shell!(KylverState);
 delegate_xdg_decoration!(KylverState);
-delegate_xdg_dialog!(KylverState);
+delegate_xdg_foreign!(KylverState);
 delegate_xdg_system_bell!(KylverState);
+delegate_global_dispatch!(KylverState: [
+    XdgWmDialogV1: ()
+] => XdgDialogState);
+
+impl Dispatch<XdgWmDialogV1, ()> for KylverState {
+    fn request(
+        state: &mut Self,
+        client: &Client,
+        resource: &XdgWmDialogV1,
+        request: xdg_wm_dialog_v1::Request,
+        data: &(),
+        dhandle: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        let dialog_target = match &request {
+            xdg_wm_dialog_v1::Request::GetXdgDialog { toplevel, .. } => state
+                .xdg_shell_state
+                .get_toplevel(toplevel)
+                .map(|t| t.wl_surface().id()),
+            _ => None,
+        };
+        let had_dialog = dialog_target
+            .as_ref()
+            .is_some_and(|wl_id| state.xdg_dialog_surfaces.contains(wl_id));
+        <XdgDialogState as Dispatch<XdgWmDialogV1, (), Self>>::request(
+            state, client, resource, request, data, dhandle, data_init,
+        );
+        if !had_dialog && let Some(wl_id) = dialog_target {
+            state.xdg_dialog_surfaces.insert(wl_id.clone());
+            if let Some(&win_id) = state.surface_to_window.get(&wl_id) {
+                state.sync_core_modal_parents();
+                let _ = state.apply_auto_float_placement(win_id, true);
+            }
+        }
+    }
+}
+
+impl Dispatch<XdgDialogV1, ToplevelSurface> for KylverState {
+    fn request(
+        state: &mut Self,
+        client: &Client,
+        resource: &XdgDialogV1,
+        request: xdg_dialog_v1::Request,
+        data: &ToplevelSurface,
+        dhandle: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        let is_destroy = matches!(request, xdg_dialog_v1::Request::Destroy);
+        <XdgDialogState as Dispatch<XdgDialogV1, ToplevelSurface, Self>>::request(
+            state, client, resource, request, data, dhandle, data_init,
+        );
+        if is_destroy {
+            let wl_id = data.wl_surface().id();
+            if state.xdg_dialog_surfaces.remove(&wl_id)
+                && state.surface_to_window.contains_key(&wl_id)
+            {
+                state.sync_core_modal_parents();
+            }
+        }
+    }
+
+    fn destroyed(
+        state: &mut Self,
+        client_id: ClientId,
+        resource: &XdgDialogV1,
+        data: &ToplevelSurface,
+    ) {
+        <XdgDialogState as Dispatch<XdgDialogV1, ToplevelSurface, Self>>::destroyed(
+            state, client_id, resource, data,
+        );
+        let wl_id = data.wl_surface().id();
+        if state.xdg_dialog_surfaces.remove(&wl_id) && state.surface_to_window.contains_key(&wl_id)
+        {
+            state.sync_core_modal_parents();
+        }
+    }
+}
 delegate_foreign_toplevel_list!(KylverState);
 delegate_seat!(KylverState);
 delegate_viewporter!(KylverState);

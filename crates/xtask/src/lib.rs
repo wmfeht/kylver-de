@@ -67,6 +67,7 @@ pub const BUNDLED_ASSET_DIRS: &[(&str, &str)] = &[
     ("decorations", "decorations"),
     ("workflows", "workflows"),
     ("sync", "sync"),
+    ("rules", "rules"),
     ("types", "types"),
     ("data/themes", "themes"),
     ("data/emojis", "emojis"),

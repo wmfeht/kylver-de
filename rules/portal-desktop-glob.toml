@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: MIT
+
+[rule]
+id = "portal-desktop-glob"
+label = "Desktop Portal Backend Dialog"
+
+[match]
+app_id = { mode = "glob", value = "org.freedesktop.impl.portal.desktop.*" }
+
+[placement]
+floating = true
+centered = true

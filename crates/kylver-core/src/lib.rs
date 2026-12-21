@@ -17,13 +17,14 @@ pub mod night_light;
 pub mod output;
 pub mod overview;
 mod reducer;
+pub mod rules;
 pub mod session_lock;
 pub mod spring;
 mod state;
 
 pub use action::{
-    Action, AudioAction, BrightnessAction, BrightnessTarget, KeyChord, KeyModifiers, MediaAction,
-    NotificationAction,
+    Action, AudioAction, BrightnessAction, BrightnessTarget, InitialWindowPlacement, KeyChord,
+    KeyModifiers, MediaAction, NotificationAction,
 };
 pub use astronomy::{
     DaylightKind, DaylightTimes, SolarPosition, daylight_times, solar_position, subsolar_point,

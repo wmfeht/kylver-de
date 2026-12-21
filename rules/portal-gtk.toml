@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: MIT
+
+[rule]
+id = "portal-gtk"
+label = "GTK Desktop Portal Dialog"
+
+[match]
+app_id = { mode = "exact", value = "xdg-desktop-portal-gtk" }
+
+[placement]
+floating = true
+centered = true
