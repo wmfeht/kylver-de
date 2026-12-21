@@ -521,3 +521,82 @@ fn session_sequence_deadline_must_allow_for_pointer_motion_before_press() {
     assert_eq!(snapshot["surface"], "bar");
     assert_eq!(snapshot["structural_revision"], 1);
 }
+
+fn audio_replay() -> Value {
+    let mut lines = include_str!("../../../tests/scenarios/audio/mute-preserves-volume.jsonl")
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).expect("audio JSONL"));
+    let header = lines.next().expect("header");
+    json!({"id":3,"op":"harness.replay","header":header,"variant":"compact","steps":lines.collect::<Vec<_>>()})
+}
+
+#[test]
+fn harness_replay_is_private_and_compares_the_first_difference() {
+    let mut client = Client::open(&["harness.replay", "audio.inspect"], false);
+    let before = client.audio();
+    let mut request = audio_replay();
+    let reply = client.send(request.clone());
+    assert_eq!(reply["status"], "passed", "{reply}");
+    assert_eq!(reply["variant"]["id"], "compact");
+    assert_eq!(reply["first_divergence"], Value::Null);
+    let trace = &reply["trace"];
+    assert_eq!(trace[7]["default_output"]["muted"], true);
+    assert_eq!(trace[7]["default_output"]["volume_pct"], 68);
+    assert_eq!(trace[7]["surface"], "audio");
+    request["expected_trace"] = trace.clone();
+    assert_eq!(client.send(request.clone()), reply);
+    request["expected_trace"][2]["recipient"] = json!("wrong");
+    request["expected_trace"][3]["at_ms"] = json!(0);
+    let mismatch = client.send(request);
+    assert_eq!(mismatch["status"], "diverged");
+    assert_eq!(mismatch["first_divergence"], 4);
+    assert_eq!(mismatch["trace"].as_array().expect("trace").len(), 3);
+    assert_eq!(client.audio(), before);
+}
+
+#[test]
+fn harness_replay_failed_assertion_stops_before_remaining_steps() {
+    let mut client = Client::open(&["harness.replay"], false);
+    let mut request = audio_replay();
+    request["steps"][1] = json!({"expect":{"device":{"ref":"speakers","muted":true}},"message":"fixture starts muted"});
+    let reply = client.send(request);
+    assert_eq!(reply["first_divergence"], 3);
+    assert_eq!(reply["trace"][1]["ok"], false);
+    assert_eq!(reply["trace"].as_array().expect("trace").len(), 2);
+}
+
+#[test]
+fn harness_replay_preflights_host_variant_limits_and_every_step() {
+    let mut client = Client::open(&["harness.replay"], false);
+    for (path, value) in [
+        ("/header/host", json!("live")),
+        ("/variant", json!("unknown")),
+        ("/steps/7", json!({"tick":{"ms":1},"extra":true})),
+        ("/steps/7", json!({"tick":{"ms":15000}})),
+        ("/steps", json!(vec![json!({"tick":{"ms":1}}); 17])),
+        ("/steps/7/message", json!("x".repeat(16384))),
+    ] {
+        let mut request = audio_replay();
+        *request.pointer_mut(path).expect("scenario field") = value;
+        assert_eq!(
+            client.send(request)["error"]["code"],
+            "invalid_argument",
+            "{path}"
+        );
+    }
+    let mut external = audio_replay();
+    external["path"] = json!("/etc/passwd");
+    assert_eq!(client.send(external)["error"]["code"], "invalid_argument");
+}
+
+#[test]
+fn harness_replay_needs_explicit_grant_and_refuses_dry_runs() {
+    let mut denied = Client::open(&["inspect", "semantic_act", "foreground_input"], false);
+    assert_eq!(denied.send(audio_replay())["error"]["code"], "denied");
+    for session_dry in [true, false] {
+        let mut client = Client::open(&["harness.replay"], session_dry);
+        let mut request = audio_replay();
+        request["dry_run"] = json!(!session_dry);
+        assert_eq!(client.send(request)["error"]["code"], "unsupported");
+    }
+}

@@ -69,6 +69,19 @@ For annotated images, request `capture` and `inspect`. Add `"annotate":{"mode":"
 
 For the private compositor, use `--isolated --stdio` and request `inspect`, `window_manage` and `desktop_manage`. Read `desktop.snapshot` for the session's window and output references. Pass a window explicitly to focus, close, toggle floating, stash or unstash it. Select an output explicitly when setting a layout or switching workspaces.
 
+## Replay an inline scenario
+
+In a new offline session, request `harness.replay` explicitly. Send the scenario header and steps as JSON objects and choose a variant by ID. The following example runs with `kylver-dev-driver --stdio`.
+
+```jsonl
+{"id":1,"op":"hello","version":1,"request":["harness.replay"]}
+{"id":2,"op":"harness.replay","header":{"version":1,"scenario":"speakers","host":"offline","fixture":"rich"},"variant":"default","steps":[{"remember":{"device":"default_output"},"as":"speakers"},{"expect":{"device":{"ref":"speakers","volume_pct":68}},"message":"Expected 68%"}]}
+```
+
+Each request creates a fresh fixture in memory. The interactive desktop and its references stay intact. Supply the returned `trace` as `expected_trace` to check another run. Check `status` for `passed` or `diverged`. A failed step or trace mismatch stops replay and sets `first_divergence` to the scenario line, counting the header as line 1.
+
+Replay accepts up to 16 steps, 16 KiB of compact scenario JSONL and 15 seconds of combined waits and ticks. A five-second wall-clock budget limits execution. File paths and dry runs are refused. Replay returns its evidence in the reply and writes no failure bundle.
+
 ## Launch a confined client
 
 With the broker running and Bubblewrap installed, `kylverctl drive --sandbox -- /usr/bin/COMMAND` starts a client from the installed system runtime. The launcher mounts a single private socket at `$KYLVER_BROKER_SOCKET` in the child, clears inherited environment variables and provides a temporary working directory. It leaves the user's home, session bus, Wayland display and ordinary control socket outside the mount namespace. The broker retires the endpoint on connection and stops serving it when the launcher disconnects.

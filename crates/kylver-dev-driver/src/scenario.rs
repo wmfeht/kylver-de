@@ -237,7 +237,7 @@ fn validate(step: &Step, aliases: &mut HashSet<String>) -> Result<()> {
     Ok(())
 }
 
-fn parse(text: &str) -> Result<Vec<Run>> {
+pub(crate) fn parse(text: &str) -> Result<Vec<Run>> {
     let mut lines = text.lines();
     let header: Header =
         serde_json::from_str(lines.next().context("missing header")?).context("line 1")?;
