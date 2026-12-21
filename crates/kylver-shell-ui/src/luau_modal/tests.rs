@@ -1141,3 +1141,123 @@ fn protected_modal_covers_security_prompts_and_leaves_picker_public() {
         assert_eq!(surface.is_protected(), id != "test.picker");
     }
 }
+
+fn consent_driver(active: &ActiveModalState) -> ComponentPanelDriver {
+    let tmp = TempDir::new().expect("tempdir");
+    let dispatcher = ShellDispatcher::noop();
+    let surface = LuauModalSurface::new(
+        Arc::new(Mutex::new(load_modals(&tmp))),
+        active.clone(),
+        dispatcher.clone(),
+    );
+    let ctx = SurfaceContext::new(
+        LUAU_MODAL_SURFACE_ID,
+        ServiceHub::offline().snapshot_arc(),
+        None,
+        (1440.0, 900.0),
+        1.0,
+        true,
+    );
+    let mut driver =
+        ComponentPanelDriver::new(Box::new(surface), ctx, dispatcher.clone()).expect("driver");
+    driver.set_visible(true);
+    driver
+        .step_frame(0.0, &dispatcher)
+        .expect("frame")
+        .expect("commit");
+    assert!(driver.is_protected());
+    driver
+}
+
+#[test]
+fn agent_consent_defaults_to_deny_and_retires_stale_callbacks() {
+    let active = ActiveModalState::new();
+    for key in [Key::Enter, Key::Escape] {
+        let (prompt, mut decision) =
+            kylver_services::ConsentPrompt::channel("/usr/bin/test (PID 100)".into());
+        let id = prompt.id();
+        assert!(active.open_audio_consent(prompt));
+        let mut driver = consent_driver(&active);
+        driver.on_keyboard_enter();
+        assert!(driver.on_key(KeyEvent::from(key), true, false, &ShellDispatcher::noop()));
+        driver
+            .step_frame(1. / 60., &ShellDispatcher::noop())
+            .expect("key frame");
+        assert_eq!(decision.try_recv(), Ok(false));
+        assert!(!active.is_open());
+        assert!(!active.answer_audio_consent(id, true));
+    }
+}
+
+#[test]
+fn agent_consent_allows_only_a_direct_pointer_click_on_the_current_button() {
+    let active = ActiveModalState::new();
+    let (prompt, mut decision) =
+        kylver_services::ConsentPrompt::channel("/usr/bin/test (PID 100)".into());
+    assert!(active.open_audio_consent(prompt));
+    let mut driver = consent_driver(&active);
+    assert!(
+        driver
+            .on_command("allow", &[], &ShellDispatcher::noop())
+            .is_err()
+    );
+    let button = driver
+        .cpu_runtime()
+        .runtime()
+        .elements()
+        .into_iter()
+        .find(|e| e.accessible_name.as_deref() == Some("Allow once") && e.role == "button")
+        .expect("Allow once");
+    let key = button.key.expect("key");
+    let _ = driver.cpu_runtime_mut().runtime_mut().accessibility_action(
+        &key,
+        rune::rune_a11y::Action::Click,
+        None,
+    );
+    driver
+        .step_frame(1. / 60., &ShellDispatcher::noop())
+        .expect("accessibility frame");
+    assert!(decision.try_recv().is_err());
+    assert!(active.is_open());
+    let [x, y, w, h] = button.visible;
+    assert!(w > 0.0 && h > 0.0);
+    let (x, y) = (x + w * 0.5, y + h * 0.5);
+    driver.on_pointer_move(x, y);
+    driver.on_pointer_button(x, y, rune::PointerButton::Primary, false);
+    driver.on_pointer_button(x, y, rune::PointerButton::Primary, true);
+    driver.on_pointer_button(1.0, 1.0, rune::PointerButton::Primary, false);
+    assert!(active.is_open());
+    for pressed in [true, false] {
+        driver.on_pointer_button(x, y, rune::PointerButton::Primary, pressed);
+    }
+    driver
+        .step_frame(1. / 60., &ShellDispatcher::noop())
+        .expect("click frame");
+    assert_eq!(decision.try_recv(), Ok(true));
+    assert!(!active.is_open());
+}
+
+#[test]
+fn agent_consent_denies_hidden_and_replaced_prompts() {
+    let active = ActiveModalState::new();
+    let (first, mut dropped) = kylver_services::ConsentPrompt::channel("first".into());
+    let id = first.id();
+    assert!(active.open_audio_consent(first));
+    let (second, _) = kylver_services::ConsentPrompt::channel("second".into());
+    assert!(!active.open_audio_consent(second));
+    let mut driver = consent_driver(&active);
+    driver.set_visible(false);
+    assert_eq!(dropped.try_recv(), Ok(false));
+    let (third, replaced) = kylver_services::ConsentPrompt::channel("third".into());
+    assert!(active.open_audio_consent(third));
+    assert!(!active.answer_audio_consent(id, true));
+    active.set(ActiveModal {
+        ext_id: "kylver.portal-picker".into(),
+        args: json!({}),
+        monitor: None,
+        spec: ModalSpec::default(),
+    });
+    assert!(replaced.blocking_recv().is_err());
+    let (fourth, _) = kylver_services::ConsentPrompt::channel("fourth".into());
+    assert!(!active.open_audio_consent(fourth));
+}

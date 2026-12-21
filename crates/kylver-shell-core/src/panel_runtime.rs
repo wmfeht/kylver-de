@@ -934,6 +934,17 @@ impl PanelDriver for ComponentPanelDriver {
     }
 
     fn on_pointer_button(&mut self, x: f32, y: f32, button: PointerButton, pressed: bool) {
+        if button == PointerButton::Primary && self.is_visible() && self.is_protected() {
+            let picked =
+                self.runtime
+                    .runtime()
+                    .element_at_with(x, y, Pick::new().interactive(true));
+            self.runtime
+                .runtime_mut()
+                .state
+                .component
+                .protected_primary_button(picked.as_ref().and_then(|target| target.key()), pressed);
+        }
         self.runtime.pointer_button(x, y, button, pressed);
     }
 
