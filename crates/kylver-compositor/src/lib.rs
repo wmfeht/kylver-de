@@ -333,6 +333,8 @@ pub(crate) fn spawn_initial_command(cmd: &[String], session_env: &session::Sessi
         .args(args)
         .envs(session_env.as_map())
         .env_remove("WAYLAND_SOCKET")
+        .env_remove("MALLOC_ARENA_MAX")
+        .env_remove("MALLOC_MMAP_THRESHOLD_")
         .env_remove("DISPLAY")
         .spawn()
     {

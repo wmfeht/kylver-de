@@ -86,12 +86,12 @@ pub const SYSTEMD_UNITS: &[(&str, &str, bool)] = &[
         "kylver-session.target",
         false,
     ),
-    ("systemd/kylver.service", "kylver.service", false),
+    ("systemd/kylver.service", "kylver.service", true),
     ("systemd/kylver-shell.service", "kylver-shell.service", true),
     (
         "systemd/xdg-desktop-portal-kylver.service",
         "xdg-desktop-portal-kylver.service",
-        false,
+        true,
     ),
 ];
 

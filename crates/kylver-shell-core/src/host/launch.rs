@@ -130,6 +130,8 @@ fn configure_command(mut cmd: Command, displays: &Displays) -> Command {
         .env("MOZ_ENABLE_WAYLAND", "1")
         .env("ELECTRON_OZONE_PLATFORM_HINT", "auto")
         .env_remove("WAYLAND_SOCKET")
+        .env_remove("MALLOC_ARENA_MAX")
+        .env_remove("MALLOC_MMAP_THRESHOLD_")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

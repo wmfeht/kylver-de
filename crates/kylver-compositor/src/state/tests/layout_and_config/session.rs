@@ -114,3 +114,21 @@ fn spawn_process_effect_redirects_stdio_to_dev_null() {
         "Effect::SpawnProcess child must have /dev/null for stdin, stdout, and stderr"
     );
 }
+
+#[test]
+fn scrub_user_app_env_removes_private_socket_and_allocator_tuning() {
+    let mut cmd = std::process::Command::new("/bin/true");
+    crate::state::effects::scrub_user_app_env(&mut cmd);
+    let envs: Vec<_> = cmd.get_envs().collect();
+    for key in [
+        "WAYLAND_SOCKET",
+        "MALLOC_ARENA_MAX",
+        "MALLOC_MMAP_THRESHOLD_",
+    ] {
+        assert!(
+            envs.iter()
+                .any(|(k, v)| *k == std::ffi::OsStr::new(key) && v.is_none()),
+            "user app launch must strip {key}"
+        );
+    }
+}

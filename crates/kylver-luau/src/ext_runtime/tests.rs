@@ -479,3 +479,79 @@ return M
     let unchanged = mgr.deliver_event("compositor.changed", serde_json::json!({ "value": 1 }));
     assert!(unchanged.is_empty());
 }
+
+#[test]
+fn discover_and_load_with_disabled_skips_vm_creation_until_enabled() {
+    let tmp = TempDir::new().expect("tempdir");
+    let bundled = tmp.path().join("bundled");
+    let ext_dir = bundled.join("lazy_ext");
+    std::fs::create_dir_all(&ext_dir).expect("mkdir");
+    std::fs::write(
+        ext_dir.join("manifest.toml"),
+        r#"
+id = "test.lazy"
+name = "Lazy"
+version = "0.1.0"
+kinds = ["bar"]
+capabilities = ["compositor"]
+"#,
+    )
+    .expect("manifest");
+    std::fs::write(
+        ext_dir.join("init.luau"),
+        r#"
+local M = {}
+function M.init()
+    shell.compositor.workspaces()
+    return { ready = true }
+end
+function M.render_bar(state)
+    return ui.text(state.ready and "ready" or "off")
+end
+return M
+"#,
+    )
+    .expect("init.luau");
+
+    let host = Arc::new(InitCountingHostBridge::default());
+    let mut mgr = ExtensionManager::with_dirs(host.clone(), Some(bundled), None);
+    let mut disabled = BTreeSet::new();
+    disabled.insert("test.lazy".to_owned());
+
+    let errors = mgr.discover_and_load_with_disabled(&disabled);
+    assert!(errors.is_empty());
+    assert_eq!(
+        mgr.extension_status("test.lazy"),
+        Some(&ExtensionStatus::Disabled)
+    );
+    assert!(
+        !mgr.extensions
+            .get("test.lazy")
+            .expect("ext")
+            .handle
+            .has_lua()
+    );
+    assert_eq!(host.init_calls(), 0);
+    assert!(
+        mgr.render_bar("test.lazy", &MonitorCtx::default())
+            .is_none()
+    );
+
+    mgr.set_enabled("test.lazy", true).expect("enable lazy ext");
+    assert_eq!(host.init_calls(), 1);
+    assert_eq!(
+        mgr.extension_status("test.lazy"),
+        Some(&ExtensionStatus::Active)
+    );
+    assert!(
+        mgr.extensions
+            .get("test.lazy")
+            .expect("ext")
+            .handle
+            .has_lua()
+    );
+    assert!(matches!(
+        mgr.render_bar("test.lazy", &MonitorCtx::default()),
+        Some(ViewNode::Text { text, .. }) if text == "ready"
+    ));
+}

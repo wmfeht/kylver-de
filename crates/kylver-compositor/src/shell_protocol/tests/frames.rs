@@ -208,7 +208,7 @@ fn overwrite_slot(f: &mut Fixture<'_, PanelCommitClient>, panel: &ClientPanel) {
 
 fn reattach(f: &mut Fixture<'_, PanelCommitClient>, panel: &ClientPanel, layout: RingLayout) {
     // 5. Retain Commit 12 by superseding with Commit 13 (slot 1), then re-attach a ring:
-    //    `attach_ring` must drain `superseded_atlas_commits` and emit Commit 12's `frame_done`.
+    //    `attach_ring` must drain `superseded_atlas_commits` AND discard/ack stale `pending_commit`.
     panel.commit_frame(1, 13, 0, 0, 0, 2048, 128, 0, 255, 0);
     f.pump_panels();
     assert!(f.client.frame_dones.is_empty());
@@ -217,7 +217,76 @@ fn reattach(f: &mut Fixture<'_, PanelCommitClient>, panel: &ClientPanel, layout:
     f.pump_panels();
     let rec = f.state.shell.panels().next().expect("panel record");
     assert!(rec.superseded_atlas_commits.is_empty());
-    assert_eq!(f.client.frame_dones, vec![(0, 12)]);
+    assert!(rec.pending_commit.is_none());
+    assert_eq!(f.client.frame_dones, vec![(0, 12), (1, 13)]);
+}
+
+#[test]
+fn attach_compact_ring_discards_and_acks_stale_pending_commit() {
+    let mut display: Display<KylverState> = Display::new().expect("create Wayland display");
+    let mut state = KylverState::new(
+        display.handle(),
+        "kylver-attach-compact-test".to_owned(),
+        Size::new(1280, 720),
+        true,
+        None,
+        None,
+        None,
+    )
+    .expect("init KylverState");
+
+    let (server_sock, client_sock) = UnixStream::pair().expect("socket pair");
+    let _server_client = display
+        .handle()
+        .insert_client(server_sock, Arc::new(ClientState::trusted_shell()))
+        .expect("insert trusted shell");
+
+    let conn = Connection::from_socket(client_sock).expect("connect shell");
+    let mut queue = conn.new_event_queue::<PanelCommitClient>();
+    let qh = queue.handle();
+    let mut client = PanelCommitClient::default();
+    let _registry = conn.display().get_registry(&qh, ());
+    pump_panels((&mut display, &mut state), (&conn, &mut queue, &mut client));
+
+    let compositor = client.compositor.clone().expect("wl_compositor");
+    let manager = client.manager.clone().expect("kylver_shell_manager_v1");
+    let surface = compositor.create_surface(&qh, ());
+    let panel = manager.create_panel(
+        &surface,
+        None,
+        ClientRole::Bar,
+        ClientLayer::Top,
+        "bar:compact-ring-test".to_owned(),
+        &qh,
+        (),
+    );
+    let large_layout = RingLayout::new(1024, 2048, 256).expect("large layout");
+    let large_writer = ShmRingWriter::create("shell-compact-large", large_layout).expect("large");
+    panel.attach_ring(large_writer.as_fd(), large_writer.byte_size_u32());
+    // Queue an unconsumed commit referencing rows/instances beyond the compact ring.
+    panel.commit_frame(0, 42, 900, 0, 256, 2048, 256, 0, 255, 0);
+    pump_panels((&mut display, &mut state), (&conn, &mut queue, &mut client));
+    assert_eq!(
+        state
+            .shell
+            .panels()
+            .next()
+            .and_then(|r| r.pending_commit.map(|c| c.frame_seq)),
+        Some(42)
+    );
+    assert!(client.frame_dones.is_empty());
+
+    let compact_layout = RingLayout::new(256, 2048, 128).expect("compact layout");
+    let compact_writer =
+        ShmRingWriter::create("shell-compact-small", compact_layout).expect("compact");
+    panel.attach_ring(compact_writer.as_fd(), compact_writer.byte_size_u32());
+    pump_panels((&mut display, &mut state), (&conn, &mut queue, &mut client));
+
+    let rec = state.shell.panels().next().expect("panel record");
+    assert!(rec.pending_commit.is_none());
+    assert!(rec.pending_ring.is_some());
+    assert_eq!(rec.ring_layout, Some(compact_layout));
+    assert_eq!(client.frame_dones, vec![(0, 42)]);
 }
 
 #[test]

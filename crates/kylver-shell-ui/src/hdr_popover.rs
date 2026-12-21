@@ -128,6 +128,10 @@ impl PanelDriver for HdrPopoverSurface {
         });
     }
 
+    fn compact_when_hidden(&mut self) -> bool {
+        self.inner.compact_when_hidden()
+    }
+
     fn set_visible(&mut self, visible: bool) {
         if !visible {
             self.ab_space_held = false;

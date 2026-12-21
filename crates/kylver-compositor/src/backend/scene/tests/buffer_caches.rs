@@ -132,3 +132,206 @@ fn stage_b_single_pixel_eviction_bounds_scene_compositor_bind_groups() {
         );
     }
 }
+
+#[test]
+fn hidden_panel_swaps_pending_ring_without_allocating_or_rendering() {
+    let _gpu = scene_gpu_guard();
+    let (mut panel_host, _scene_host) = init_headless_panel_and_scene();
+    let mut display: Display<KylverState> = Display::new().expect("display");
+    let mut state = KylverState::new(
+        display.handle(),
+        "kylver-hidden-ring-swap-test".to_owned(),
+        Size::new(640, 480),
+        true,
+        None,
+        None,
+        None,
+    )
+    .expect("init state");
+
+    let (server_sock, client_sock) = UnixStream::pair().expect("socket pair");
+    let _server_client = display
+        .handle()
+        .insert_client(server_sock, Arc::new(ClientState::trusted_shell()))
+        .expect("insert trusted shell");
+    let conn = Connection::from_socket(client_sock).expect("connect shell");
+    let mut queue = conn.new_event_queue::<MockShellClient>();
+    let qh = queue.handle();
+    let mut client = MockShellClient::default();
+    let _registry = conn.display().get_registry(&qh, ());
+    pump_wayland_client(
+        (&mut display, &mut state),
+        (&conn, &mut queue, &mut client),
+        4,
+    );
+
+    let comp = client.compositor.as_ref().expect("wl_compositor");
+    let mgr = client.manager.as_ref().expect("kylver_shell_manager_v1");
+
+    // Panel A: registered and rendered once while visible.
+    let surf_a = comp.create_surface(&qh, ());
+    let panel_a = mgr.create_panel(
+        &surf_a,
+        None,
+        PanelRole::Panel,
+        PanelLayer::Overlay,
+        "popup:registered".to_owned(),
+        &qh,
+        (),
+    );
+    let large_layout = RingLayout::new(1024, 2048, 256).expect("large layout");
+    let large_writer = ShmRingWriter::create("hidden-swap-large", large_layout).expect("large");
+    let mut rt = Runtime::new(
+        TestPanelModel {
+            bg: Color::srgba_u8(10, 20, 30, 255),
+            label: "hi",
+        },
+        test_panel_view,
+        (160.0, 48.0),
+        Env::new(true, 1.0),
+    );
+    rt.set_font_smoothing(FontSmoothing::Off);
+    let _ = rt.frame(0.0);
+    let inst_bytes: &[u8] = bytemuck::cast_slice(rt.instances.as_slice());
+    let count = large_writer
+        .write_slot_instances(0, inst_bytes)
+        .expect("write instances");
+    let atlas_h = u32::try_from(rt.text.atlas.data.len() / 2048).expect("atlas h");
+    large_writer
+        .write_slot_atlas_rows(0, 0, atlas_h, &rt.text.atlas.data)
+        .expect("write atlas");
+    panel_a.attach_ring(
+        large_writer.as_fd(),
+        u32::try_from(large_writer.byte_size()).expect("size"),
+    );
+    panel_a.commit_frame(0, 1, count, 0, atlas_h, 2048, atlas_h, 0, 255, 0);
+
+    // Panel B: never registered, hidden, with a pending ring.
+    let surf_b = comp.create_surface(&qh, ());
+    let panel_b = mgr.create_panel(
+        &surf_b,
+        None,
+        PanelRole::Panel,
+        PanelLayer::Overlay,
+        "popup:unregistered".to_owned(),
+        &qh,
+        (),
+    );
+    let compact_layout = RingLayout::new(256, 2048, 128).expect("compact layout");
+    let compact_b = ShmRingWriter::create("hidden-swap-b", compact_layout).expect("compact b");
+    panel_b.attach_ring(
+        compact_b.as_fd(),
+        u32::try_from(compact_b.byte_size()).expect("size"),
+    );
+    pump_wayland_client(
+        (&mut display, &mut state),
+        (&conn, &mut queue, &mut client),
+        4,
+    );
+
+    let id_a = state
+        .shell
+        .panels_mut()
+        .find(|p| p.panel_key == "popup:registered")
+        .expect("panel a")
+        .id;
+    let id_b = state
+        .shell
+        .panels_mut()
+        .find(|p| p.panel_key == "popup:unregistered")
+        .expect("panel b")
+        .id;
+    state.shell.panel_mut(id_a).expect("panel a").visible = true;
+    state.shell.panel_mut(id_b).expect("panel b").visible = false;
+
+    let mut deferred = Vec::new();
+    let mut enc =
+        panel_host
+            .context()
+            .device()
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("hidden-ring-swap-enc-1"),
+            });
+    let dirty =
+        panels::sync_shell_panel_records(&mut state, &mut panel_host, &mut enc, &mut deferred)
+            .expect("initial sync");
+    let _ = panel_host.context().queue().submit([enc.finish()]);
+    let _ = panel_host.context().device().poll(wgpu::PollType::Poll);
+    assert_eq!(dirty, 1);
+    assert_eq!(
+        panel_host
+            .panel(id_a)
+            .expect("panel a host")
+            .last_frame_seq(),
+        Some(1)
+    );
+    assert_eq!(
+        panel_host.panel(id_a).expect("panel a host").render_count(),
+        1
+    );
+    assert!(
+        panel_host.panel(id_b).is_none(),
+        "unregistered hidden panel must not allocate a GPU target"
+    );
+
+    // Hide panel A and attach a compact replacement ring with no pending commit.
+    state.shell.panel_mut(id_a).expect("panel a").visible = false;
+    let compact_a = ShmRingWriter::create("hidden-swap-a", compact_layout).expect("compact a");
+    panel_a.attach_ring(
+        compact_a.as_fd(),
+        u32::try_from(compact_a.byte_size()).expect("size"),
+    );
+    pump_wayland_client(
+        (&mut display, &mut state),
+        (&conn, &mut queue, &mut client),
+        4,
+    );
+    assert!(
+        state
+            .shell
+            .panel_mut(id_a)
+            .expect("panel a")
+            .pending_ring
+            .is_some()
+    );
+
+    let mut enc2 =
+        panel_host
+            .context()
+            .device()
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("hidden-ring-swap-enc-2"),
+            });
+    let dirty2 =
+        panels::sync_shell_panel_records(&mut state, &mut panel_host, &mut enc2, &mut deferred)
+            .expect("hidden ring swap sync");
+    assert_eq!(dirty2, 0, "swapping ring while hidden must not render");
+    assert!(
+        state
+            .shell
+            .panel_mut(id_a)
+            .expect("panel a")
+            .pending_ring
+            .is_none(),
+        "pending compact ring must be consumed while hidden"
+    );
+    let host_a = panel_host.panel(id_a).expect("panel a still registered");
+    assert!(host_a.has_ring());
+    assert_eq!(host_a.last_frame_seq(), None);
+    assert!(host_a.atlas().atlas().data.is_empty());
+    assert_eq!(host_a.render_count(), 1);
+
+    assert!(
+        panel_host.panel(id_b).is_none(),
+        "unregistered hidden panel must remain unregistered"
+    );
+    assert!(
+        state
+            .shell
+            .panel_mut(id_b)
+            .expect("panel b")
+            .pending_ring
+            .is_some(),
+        "unregistered hidden panel keeps its pending ring until shown"
+    );
+}

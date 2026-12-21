@@ -333,11 +333,19 @@ impl ExtensionRuntime {
         let mut mgr = ext_mgr
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let load_errors = mgr.discover_and_load();
+        let shell_cfg = hub.snapshot().config;
+        let disabled: std::collections::BTreeSet<String> = shell_cfg
+            .extensions
+            .disabled
+            .iter()
+            .map(|id| id.trim().to_owned())
+            .filter(|id| !id.is_empty())
+            .collect();
+        let load_errors = mgr.discover_and_load_with_disabled(&disabled);
         for err in load_errors {
             warn!(error = %err, "isolated Luau extension load error");
         }
-        let _ = sync_shell_config_to_extensions(&mut mgr, &hub.snapshot().config);
+        let _ = sync_shell_config_to_extensions(&mut mgr, &shell_cfg);
         let loaded = mgr.list_extensions();
         self.loaded_count = loaded.len();
         #[cfg(test)]

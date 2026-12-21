@@ -14,6 +14,77 @@ fn scaled_image_pool_enforces_lru_eviction() {
     assert_eq!(pool.len(), 2);
     pool.clear();
     assert!(pool.is_empty());
+    assert_eq!(pool.total_bytes(), 0);
+}
+
+#[test]
+fn scaled_image_pool_enforces_byte_budget_and_skips_oversized_entries() {
+    // Each 4x4 RGBA8 image is 64 bytes; cap at 128 bytes (2 images max).
+    let pool = ScaledImagePool::with_limits(16, 128);
+    let img = CachedPixels::new(4, 4, Arc::from(vec![255u8; 64]));
+    pool.insert_ready("a.png", 4, 4, img.clone());
+    pool.insert_ready("b.png", 4, 4, img.clone());
+    assert_eq!(pool.len(), 2);
+    assert_eq!(pool.total_bytes(), 128);
+
+    // Inserting a third 64-byte image evicts the oldest LRU entry ("a.png").
+    pool.insert_ready("c.png", 4, 4, img);
+    assert_eq!(pool.len(), 2);
+    assert_eq!(pool.total_bytes(), 128);
+    assert!(matches!(
+        pool.get_or_load("b.png", Some(4.0), Some(4.0)),
+        ScaledImageStatus::Ready(_)
+    ));
+    assert!(matches!(
+        pool.get_or_load("c.png", Some(4.0), Some(4.0)),
+        ScaledImageStatus::Ready(_)
+    ));
+    assert!(matches!(
+        pool.get_or_load("a.png", Some(4.0), Some(4.0)),
+        ScaledImageStatus::Failed
+    ));
+
+    // A single image larger than max_bytes (256 > 128) is not retained in the pool.
+    let oversized = CachedPixels::new(8, 8, Arc::from(vec![128u8; 256]));
+    pool.insert_ready("huge.png", 8, 8, oversized);
+    assert!(pool.total_bytes() <= 128);
+    pool.clear();
+    assert_eq!(pool.total_bytes(), 0);
+}
+
+#[test]
+fn scaled_image_pool_overwrite_updates_bytes_and_oversized_overwrite_evicts_stale() {
+    let pool = ScaledImagePool::with_limits(4, 128);
+    let img_64 = CachedPixels::new(4, 4, Arc::from(vec![1u8; 64]));
+    let img_16 = CachedPixels::new(2, 2, Arc::from(vec![2u8; 16]));
+    let img_256 = CachedPixels::new(8, 8, Arc::from(vec![3u8; 256]));
+
+    pool.insert_ready("a.png", 4, 4, img_64.clone());
+    pool.insert_ready("b.png", 4, 4, img_64);
+    assert_eq!(pool.len(), 2);
+    assert_eq!(pool.total_bytes(), 128);
+
+    // Overwriting an existing key with a smaller image keeps total_bytes exact.
+    pool.insert_ready("a.png", 4, 4, img_16);
+    assert_eq!(pool.len(), 2);
+    assert_eq!(pool.total_bytes(), 80);
+    assert!(matches!(
+        pool.get_or_load("a.png", Some(4.0), Some(4.0)),
+        ScaledImageStatus::Ready(px) if px.rgba.len() == 16
+    ));
+
+    // Overwriting an existing key with an oversized image must evict the stale entry.
+    pool.insert_ready("a.png", 4, 4, img_256);
+    assert_eq!(pool.len(), 1);
+    assert_eq!(pool.total_bytes(), 64);
+    assert!(matches!(
+        pool.get_or_load("a.png", Some(4.0), Some(4.0)),
+        ScaledImageStatus::Failed
+    ));
+    assert!(matches!(
+        pool.get_or_load("b.png", Some(4.0), Some(4.0)),
+        ScaledImageStatus::Ready(_)
+    ));
 }
 
 #[test]

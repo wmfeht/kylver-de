@@ -685,3 +685,17 @@ fn multi_output_revert_clear_preserves_sibling_and_720p_body_scrolls_within_blur
     p.click_key("hdr-output-enabled");
     assert!(p.take_actions().is_empty());
 }
+
+#[test]
+fn hdr_popover_forwards_compact_when_hidden() {
+    let mut p = TestPopover::new();
+    p.send_snapshot(&sdr_snapshot(true));
+    let _ = p.surface.take_ring_reattach();
+    assert!(!p.surface.compact_when_hidden());
+
+    let before = p.surface.ring_byte_size();
+    p.surface.set_visible(false);
+    assert!(p.surface.compact_when_hidden());
+    assert!(p.surface.take_ring_reattach());
+    assert!(p.surface.ring_byte_size() < before);
+}

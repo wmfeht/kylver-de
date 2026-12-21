@@ -12,6 +12,35 @@ use rune::text::ATLAS_SIZE;
 use super::images::ImageBytes;
 use super::{CpuPanelRuntime, PanelRuntimeError};
 
+/// Compact initial instance capacity per ring slot; rings grow on demand when frames exceed it.
+pub const COMPACT_MAX_INSTANCES: u32 = 256;
+
+/// Compact initial glyph atlas row height per ring slot; rings grow on demand when glyphs exceed it.
+pub const COMPACT_ATLAS_HEIGHT: u32 = 128;
+
+pub(super) fn compact_ring_layout() -> Result<RingLayout, PanelRuntimeError> {
+    Ok(RingLayout::new(
+        COMPACT_MAX_INSTANCES,
+        ATLAS_SIZE,
+        COMPACT_ATLAS_HEIGHT,
+    )?)
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[expect(
+    unsafe_code,
+    reason = "glibc malloc_trim(0) has no safe std wrapper and returns freed heap pages after compacting hidden panels"
+)]
+pub(crate) fn trim_process_heap() {
+    // SAFETY: `malloc_trim(0)` is thread-safe in glibc and takes no pointers.
+    unsafe {
+        let _ = libc::malloc_trim(0);
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+pub(crate) fn trim_process_heap() {}
+
 pub(super) fn create_ring(
     panel_id: &str,
     layout: RingLayout,
@@ -67,6 +96,43 @@ impl<S: 'static> CpuPanelRuntime<S> {
     /// needs `kylver_shell_panel_v1.attach_ring`.
     pub fn take_ring_reattach(&mut self) -> bool {
         std::mem::replace(&mut self.ring_needs_reattach, false)
+    }
+
+    /// Shrinks an oversized `memfd` ring back to the compact initial layout
+    /// ([`COMPACT_MAX_INSTANCES`], [`COMPACT_ATLAS_HEIGHT`]) while a panel is hidden.
+    ///
+    /// Leaves Rune's retained `instances` intact so incremental paint-keep stays valid, and marks
+    /// glyph and image atlases for full resync so the next visible frame restores all pixels
+    /// without visual or state loss.
+    ///
+    /// # Errors
+    /// Returns [`PanelRuntimeError`] if creating the compact replacement ring fails.
+    pub fn compact_hidden_buffers(&mut self) -> Result<bool, PanelRuntimeError> {
+        let cur = *self.ring.layout();
+        let ring_grown = cur.max_instances() > COMPACT_MAX_INSTANCES
+            || cur.atlas_max_height() > COMPACT_ATLAS_HEIGHT
+            || cur.image_region_bytes() > 0;
+        if !ring_grown {
+            return Ok(false);
+        }
+
+        let compact = compact_ring_layout()?;
+        self.ring = create_ring(self.panel_id(), compact)?;
+        self.ring_needs_reattach = true;
+        self.force_full_atlas_resync = true;
+        self.force_full_image_resync = true;
+        self.last_image_pages.clear();
+        self.last_image_pages.shrink_to_fit();
+        self.next_slot = 0;
+        self.in_flight_seq = None;
+        self.dirty = true;
+        tracing::debug!(
+            panel_id = %self.panel_id,
+            prev_bytes = cur.total_byte_size(),
+            next_bytes = self.ring.byte_size(),
+            "compacted hidden panel memfd ring"
+        );
+        Ok(true)
     }
 
     /// Returns the last committed monotonic frame sequence number (`0` before the first commit).

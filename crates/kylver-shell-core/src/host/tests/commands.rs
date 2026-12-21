@@ -22,6 +22,16 @@ fn detached_app_command_strips_private_wayland_socket_and_exports_xwayland_displ
     );
     assert!(
         envs.iter()
+            .any(|(k, v)| *k == std::ffi::OsStr::new("MALLOC_ARENA_MAX") && v.is_none()),
+        "spawned apps from kylver-shell must strip MALLOC_ARENA_MAX"
+    );
+    assert!(
+        envs.iter()
+            .any(|(k, v)| *k == std::ffi::OsStr::new("MALLOC_MMAP_THRESHOLD_") && v.is_none()),
+        "spawned apps from kylver-shell must strip MALLOC_MMAP_THRESHOLD_"
+    );
+    assert!(
+        envs.iter()
             .any(|(k, v)| *k == std::ffi::OsStr::new("DISPLAY")
                 && *v == Some(std::ffi::OsStr::new(":0"))),
         "spawned apps must receive Kylver's XWayland DISPLAY"

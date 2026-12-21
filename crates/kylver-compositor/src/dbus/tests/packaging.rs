@@ -124,6 +124,28 @@ pub(super) fn compositor_service(repo_root: &Path) {
             ("LimitNOFILE", "1024:524288"),
         ],
     );
+    let compositor_envs = ini_values(&compositor, "Service", "Environment");
+    assert!(
+        compositor_envs.contains(&"MALLOC_ARENA_MAX=2"),
+        "kylver.service must set MALLOC_ARENA_MAX=2"
+    );
+    assert!(
+        compositor_envs.contains(&"MALLOC_MMAP_THRESHOLD_=131072"),
+        "kylver.service must set MALLOC_MMAP_THRESHOLD_=131072"
+    );
+    let portal_raw =
+        fs::read_to_string(repo_root.join("systemd/xdg-desktop-portal-kylver.service"))
+            .expect("read systemd/xdg-desktop-portal-kylver.service");
+    let portal = parse_ini_sections(&portal_raw);
+    let portal_envs = ini_values(&portal, "Service", "Environment");
+    assert!(
+        portal_envs.contains(&"MALLOC_ARENA_MAX=2"),
+        "xdg-desktop-portal-kylver.service must set MALLOC_ARENA_MAX=2"
+    );
+    assert!(
+        portal_envs.contains(&"MALLOC_MMAP_THRESHOLD_=131072"),
+        "xdg-desktop-portal-kylver.service must set MALLOC_MMAP_THRESHOLD_=131072"
+    );
 }
 
 pub(super) fn shell_service(repo_root: &Path) {
