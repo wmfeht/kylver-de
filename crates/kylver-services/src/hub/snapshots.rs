@@ -20,6 +20,8 @@ use crate::{
 pub struct ShellSnapshot {
     /// Live compositor workspaces, active layout, open windows, and outputs.
     pub compositor: KylverCompositorSnapshot,
+    /// Active compositor keybind summaries from `kylver_shell_v1.keybinds_snapshot`.
+    pub keybinds: Arc<Vec<KeybindSummary>>,
     /// Formatted local wall-clock time and date.
     pub clock: ClockSnapshot,
     /// Resolved semantic theme tokens and active preset metadata.
@@ -288,23 +290,18 @@ impl ServiceHub {
     }
 
     pub fn update_keybinds(&self, keybinds: Vec<KeybindSummary>) {
-        let mut guard = self
-            .inner
-            .keybinds
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if *guard != keybinds {
-            *guard = keybinds;
-        }
+        self.inner.mutate_slice(ServiceSlice::Compositor, |snap| {
+            if *snap.keybinds == keybinds {
+                return false;
+            }
+            snap.keybinds = Arc::new(keybinds);
+            true
+        });
     }
 
     #[must_use]
     pub fn keybinds(&self) -> Vec<KeybindSummary> {
-        self.inner
-            .keybinds
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+        (*self.inner.snapshot_arc().keybinds).clone()
     }
 
     /// Refreshes the wall-clock snapshot immediately and wakes [`ServiceSlice::Clock`]

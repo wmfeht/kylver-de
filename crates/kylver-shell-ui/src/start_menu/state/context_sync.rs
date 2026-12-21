@@ -8,7 +8,7 @@ use kylver_services::{BarPosition, LauncherConfig, ServiceSlice, ShellSnapshot};
 use kylver_shell_core::SurfaceContext;
 use rune::Tx;
 
-use super::{StartMenuState, augment_menu_tree};
+use super::{StartMenuState, augment_menu_tree, resolve_launcher_shortcut};
 
 struct Changes {
     redraw: bool,
@@ -57,6 +57,7 @@ impl StartMenuState {
         );
         state.active_theme_name = active_theme_slug_from_snapshot(snapshot);
         state.bar_top_inset = compute_bar_top_inset(snapshot);
+        state.launcher_shortcut = resolve_launcher_shortcut(&snapshot.keybinds);
         state.last_slices = Some(snapshot.slices);
         state.rebuild_tree_rows();
         state
@@ -155,6 +156,11 @@ impl StartMenuState {
     }
 
     fn sync_launcher(&mut self, snap: &ShellSnapshot, changes: &mut Changes) {
+        let next_shortcut = resolve_launcher_shortcut(&snap.keybinds);
+        if self.launcher_shortcut != next_shortcut {
+            self.launcher_shortcut = next_shortcut;
+            changes.redraw = true;
+        }
         let next = launcher_from_snapshot(snap);
         if self.launcher != next {
             changes.dismiss_menu |= self.context_target_shifted(&next);

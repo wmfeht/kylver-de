@@ -3,6 +3,7 @@
 mod appearance;
 mod footer;
 mod layout;
+mod shortcuts;
 mod swatches;
 mod transparency;
 
