@@ -74,6 +74,8 @@ pub struct KeybindSpec {
     pub description: &'static str,
     /// Default key chord string matching `workflows/keybinds/keybinds.luau`.
     pub default_chord: &'static str,
+    /// Additional default alias chords bound in `workflows/keybinds/keybinds.luau`.
+    pub default_aliases: &'static [&'static str],
     /// Whether this binding may fire while `ext-session-lock-v1` is active (subject to user
     /// `[lockscreen]` configuration in `keybinds.toml`).
     pub allow_when_locked: bool,
@@ -93,14 +95,21 @@ const fn window_key(
         label,
         description,
         default_chord,
+        default_aliases: &[],
         allow_when_locked: false,
         repeatable: false,
     }
 }
 
-const fn resize_key(id: &'static str, label: &'static str, chord: &'static str) -> KeybindSpec {
+const fn resize_key(
+    id: &'static str,
+    label: &'static str,
+    chord: &'static str,
+    default_aliases: &'static [&'static str],
+) -> KeybindSpec {
     KeybindSpec {
         repeatable: true,
+        default_aliases,
         ..window_key(
             id,
             label,
@@ -121,6 +130,7 @@ pub const BUILTIN_KEYBINDS: &[KeybindSpec] = &[
         label: "Toggle Launcher",
         description: "Open or close the application launcher.",
         default_chord: "Mod+Space",
+        default_aliases: &[],
         allow_when_locked: false,
         repeatable: false,
     },
@@ -130,6 +140,7 @@ pub const BUILTIN_KEYBINDS: &[KeybindSpec] = &[
         label: "Open Terminal",
         description: "Launch the configured terminal emulator.",
         default_chord: "Mod+Return",
+        default_aliases: &[],
         allow_when_locked: false,
         repeatable: false,
     },
@@ -139,6 +150,7 @@ pub const BUILTIN_KEYBINDS: &[KeybindSpec] = &[
         label: "Open Settings",
         description: "Open the Kylver Desktop Settings window.",
         default_chord: "Mod+Comma",
+        default_aliases: &[],
         allow_when_locked: false,
         repeatable: false,
     },
@@ -148,6 +160,7 @@ pub const BUILTIN_KEYBINDS: &[KeybindSpec] = &[
         label: "Wallpaper Picker",
         description: "Open the wallpaper switcher modal.",
         default_chord: "Mod+Shift+W",
+        default_aliases: &[],
         allow_when_locked: false,
         repeatable: false,
     },
@@ -157,6 +170,7 @@ pub const BUILTIN_KEYBINDS: &[KeybindSpec] = &[
         label: "Next Wallpaper",
         description: "Cycle immediately to the next wallpaper.",
         default_chord: "Mod+Ctrl+Space",
+        default_aliases: &[],
         allow_when_locked: false,
         repeatable: false,
     },
@@ -166,6 +180,7 @@ pub const BUILTIN_KEYBINDS: &[KeybindSpec] = &[
         label: "Screenshot Overlay",
         description: "Open the interactive screenshot capture overlay.",
         default_chord: "Print",
+        default_aliases: &[],
         allow_when_locked: false,
         repeatable: false,
     },
@@ -175,6 +190,7 @@ pub const BUILTIN_KEYBINDS: &[KeybindSpec] = &[
         label: "Screenshot Overlay (Secondary)",
         description: "Secondary shortcut for the screenshot capture overlay.",
         default_chord: "Mod+Shift+S",
+        default_aliases: &[],
         allow_when_locked: false,
         repeatable: false,
     },
@@ -184,6 +200,7 @@ pub const BUILTIN_KEYBINDS: &[KeybindSpec] = &[
         label: "Toggle Recording",
         description: "Start or stop native screen recording.",
         default_chord: "Mod+Shift+R",
+        default_aliases: &[],
         allow_when_locked: false,
         repeatable: false,
     },
@@ -194,6 +211,7 @@ pub const BUILTIN_KEYBINDS: &[KeybindSpec] = &[
         label: "Close Focused Window",
         description: "Request the focused window to close.",
         default_chord: "Mod+W",
+        default_aliases: &["Mod+Q"],
         allow_when_locked: false,
         repeatable: false,
     },
@@ -203,6 +221,7 @@ pub const BUILTIN_KEYBINDS: &[KeybindSpec] = &[
         label: "Toggle Overview",
         description: "Open or close the horizontal workspace window overview.",
         default_chord: "Mod+O",
+        default_aliases: &[],
         allow_when_locked: false,
         repeatable: false,
     },
@@ -212,6 +231,7 @@ pub const BUILTIN_KEYBINDS: &[KeybindSpec] = &[
         label: "Stash Window",
         description: "Hide the focused window into the Stash (accessible via Overview).",
         default_chord: "Mod+S",
+        default_aliases: &[],
         allow_when_locked: false,
         repeatable: false,
     },
@@ -221,6 +241,7 @@ pub const BUILTIN_KEYBINDS: &[KeybindSpec] = &[
         label: "Toggle Floating",
         description: "Toggle floating mode for the focused window.",
         default_chord: "Mod+T",
+        default_aliases: &["Mod+V"],
         allow_when_locked: false,
         repeatable: false,
     },
@@ -230,6 +251,7 @@ pub const BUILTIN_KEYBINDS: &[KeybindSpec] = &[
         label: "Toggle Fullscreen",
         description: "Toggle fullscreen state for the focused window.",
         default_chord: "Mod+F",
+        default_aliases: &["Mod+Shift+F"],
         allow_when_locked: false,
         repeatable: false,
     },
@@ -257,61 +279,89 @@ pub const BUILTIN_KEYBINDS: &[KeybindSpec] = &[
         "Mod+Down",
         "Focus the window below.",
     ),
-    window_key(
-        "window_move_left",
-        "Move Left",
-        "Mod+Shift+Left",
-        "Move the tile or column left.",
+    KeybindSpec {
+        default_aliases: &["Mod+Ctrl+H"],
+        ..window_key(
+            "window_move_left",
+            "Move Left",
+            "Mod+Shift+Left",
+            "Move the tile or column left.",
+        )
+    },
+    KeybindSpec {
+        default_aliases: &["Mod+Ctrl+L"],
+        ..window_key(
+            "window_move_right",
+            "Move Right",
+            "Mod+Shift+Right",
+            "Move the tile or column right.",
+        )
+    },
+    KeybindSpec {
+        default_aliases: &["Mod+Ctrl+K"],
+        ..window_key(
+            "window_move_up",
+            "Move Up",
+            "Mod+Shift+Up",
+            "Move the tile up.",
+        )
+    },
+    KeybindSpec {
+        default_aliases: &["Mod+Ctrl+J"],
+        ..window_key(
+            "window_move_down",
+            "Move Down",
+            "Mod+Shift+Down",
+            "Move the tile down.",
+        )
+    },
+    resize_key(
+        "window_resize_width_down",
+        "Reduce Width",
+        "Mod+Minus",
+        &["Mod+Shift+H"],
     ),
-    window_key(
-        "window_move_right",
-        "Move Right",
-        "Mod+Shift+Right",
-        "Move the tile or column right.",
+    resize_key(
+        "window_resize_width_up",
+        "Increase Width",
+        "Mod+Equal",
+        &["Mod+Shift+L"],
     ),
-    window_key(
-        "window_move_up",
-        "Move Up",
-        "Mod+Shift+Up",
-        "Move the tile up.",
-    ),
-    window_key(
-        "window_move_down",
-        "Move Down",
-        "Mod+Shift+Down",
-        "Move the tile down.",
-    ),
-    resize_key("window_resize_width_down", "Reduce Width", "Mod+Minus"),
-    resize_key("window_resize_width_up", "Increase Width", "Mod+Equal"),
     resize_key(
         "window_resize_height_down",
         "Reduce Height",
         "Mod+Shift+Minus",
+        &["Mod+Shift+K"],
     ),
     resize_key(
         "window_resize_height_up",
         "Increase Height",
         "Mod+Shift+Equal",
+        &["Mod+Shift+J"],
     ),
     resize_key(
         "window_resize_width_down_large",
         "Reduce Width (3×)",
         "Mod+Ctrl+Minus",
+        &[],
     ),
     resize_key(
         "window_resize_width_up_large",
         "Increase Width (3×)",
         "Mod+Ctrl+Equal",
+        &[],
     ),
     resize_key(
         "window_resize_height_down_large",
         "Reduce Height (3×)",
         "Mod+Ctrl+Shift+Minus",
+        &[],
     ),
     resize_key(
         "window_resize_height_up_large",
         "Increase Height (3×)",
         "Mod+Ctrl+Shift+Equal",
+        &[],
     ),
     KeybindSpec {
         id: "window_focus_next",
@@ -319,6 +369,7 @@ pub const BUILTIN_KEYBINDS: &[KeybindSpec] = &[
         label: "Focus Next Window",
         description: "Move keyboard focus to the next window.",
         default_chord: "Mod+BackSpace",
+        default_aliases: &[],
         allow_when_locked: false,
         repeatable: false,
     },
@@ -328,6 +379,7 @@ pub const BUILTIN_KEYBINDS: &[KeybindSpec] = &[
         label: "Focus Previous Window",
         description: "Move keyboard focus to the previous window.",
         default_chord: "Mod+Shift+BackSpace",
+        default_aliases: &[],
         allow_when_locked: false,
         repeatable: false,
     },
@@ -337,6 +389,7 @@ pub const BUILTIN_KEYBINDS: &[KeybindSpec] = &[
         label: "Swap Master",
         description: "Promote or swap the focused window with the master slot.",
         default_chord: "Mod+Shift+Return",
+        default_aliases: &[],
         allow_when_locked: false,
         repeatable: false,
     },
@@ -346,6 +399,7 @@ pub const BUILTIN_KEYBINDS: &[KeybindSpec] = &[
         label: "Switch Floating / Tiling Focus",
         description: "Jump focus between floating and tiled windows.",
         default_chord: "Mod+Ctrl+V",
+        default_aliases: &[],
         allow_when_locked: false,
         repeatable: false,
     },
@@ -355,6 +409,7 @@ pub const BUILTIN_KEYBINDS: &[KeybindSpec] = &[
         label: "Cycle Workspace Layout",
         description: "Switch the current workspace to the next layout.",
         default_chord: "Mod+L",
+        default_aliases: &["XF86Display"],
         allow_when_locked: false,
         repeatable: false,
     },
@@ -365,6 +420,7 @@ pub const BUILTIN_KEYBINDS: &[KeybindSpec] = &[
         label: "Previous Workspace",
         description: "Switch back to the previously visited workspace.",
         default_chord: "Mod+Ctrl+Tab",
+        default_aliases: &["Mod+Grave"],
         allow_when_locked: false,
         repeatable: false,
     },
@@ -374,6 +430,7 @@ pub const BUILTIN_KEYBINDS: &[KeybindSpec] = &[
         label: "Workspace Up",
         description: "Switch to the previous workspace in order.",
         default_chord: "Mod+Shift+Tab",
+        default_aliases: &["Mod+Prior", "Mod+Page_Up", "Mod+U"],
         allow_when_locked: false,
         repeatable: false,
     },
@@ -383,6 +440,7 @@ pub const BUILTIN_KEYBINDS: &[KeybindSpec] = &[
         label: "Workspace Down",
         description: "Switch to the next workspace in order.",
         default_chord: "Mod+Tab",
+        default_aliases: &["Mod+Next", "Mod+Page_Down", "Mod+I"],
         allow_when_locked: false,
         repeatable: false,
     },
@@ -392,6 +450,7 @@ pub const BUILTIN_KEYBINDS: &[KeybindSpec] = &[
         label: "Lock Session",
         description: "Lock the active Kylver desktop session.",
         default_chord: "Mod+Escape",
+        default_aliases: &[],
         allow_when_locked: false,
         repeatable: false,
     },
@@ -401,6 +460,7 @@ pub const BUILTIN_KEYBINDS: &[KeybindSpec] = &[
         label: "Lock Session (Hardware Key)",
         description: "Lock the active Kylver desktop session via the hardware screensaver key.",
         default_chord: "XF86ScreenSaver",
+        default_aliases: &[],
         allow_when_locked: false,
         repeatable: false,
     },
@@ -410,6 +470,7 @@ pub const BUILTIN_KEYBINDS: &[KeybindSpec] = &[
         label: "Quit Session",
         description: "Exit the Kylver compositor session.",
         default_chord: "Mod+Shift+E",
+        default_aliases: &[],
         allow_when_locked: false,
         repeatable: false,
     },
@@ -420,6 +481,7 @@ pub const BUILTIN_KEYBINDS: &[KeybindSpec] = &[
         label: "Volume Up",
         description: "Increase default audio output volume.",
         default_chord: "XF86AudioRaiseVolume",
+        default_aliases: &[],
         allow_when_locked: true,
         repeatable: true,
     },
@@ -429,6 +491,7 @@ pub const BUILTIN_KEYBINDS: &[KeybindSpec] = &[
         label: "Volume Down",
         description: "Decrease default audio output volume.",
         default_chord: "XF86AudioLowerVolume",
+        default_aliases: &[],
         allow_when_locked: true,
         repeatable: true,
     },
@@ -438,6 +501,7 @@ pub const BUILTIN_KEYBINDS: &[KeybindSpec] = &[
         label: "Toggle Output Mute",
         description: "Mute or unmute the default audio output sink.",
         default_chord: "XF86AudioMute",
+        default_aliases: &[],
         allow_when_locked: true,
         repeatable: false,
     },
@@ -447,6 +511,7 @@ pub const BUILTIN_KEYBINDS: &[KeybindSpec] = &[
         label: "Toggle Microphone Mute",
         description: "Mute or unmute the default microphone input source.",
         default_chord: "XF86AudioMicMute",
+        default_aliases: &[],
         allow_when_locked: true,
         repeatable: false,
     },
@@ -456,6 +521,7 @@ pub const BUILTIN_KEYBINDS: &[KeybindSpec] = &[
         label: "Media Play / Pause",
         description: "Toggle playback on the active MPRIS2 media player.",
         default_chord: "XF86AudioPlay",
+        default_aliases: &[],
         allow_when_locked: true,
         repeatable: false,
     },
@@ -465,6 +531,7 @@ pub const BUILTIN_KEYBINDS: &[KeybindSpec] = &[
         label: "Media Pause",
         description: "Pause playback on the active MPRIS2 media player.",
         default_chord: "XF86AudioPause",
+        default_aliases: &[],
         allow_when_locked: true,
         repeatable: false,
     },
@@ -474,6 +541,7 @@ pub const BUILTIN_KEYBINDS: &[KeybindSpec] = &[
         label: "Next Track",
         description: "Skip to the next track on the active MPRIS2 media player.",
         default_chord: "XF86AudioNext",
+        default_aliases: &[],
         allow_when_locked: true,
         repeatable: false,
     },
@@ -483,6 +551,7 @@ pub const BUILTIN_KEYBINDS: &[KeybindSpec] = &[
         label: "Previous Track",
         description: "Return to the previous track on the active MPRIS2 media player.",
         default_chord: "XF86AudioPrev",
+        default_aliases: &[],
         allow_when_locked: true,
         repeatable: false,
     },
@@ -492,6 +561,7 @@ pub const BUILTIN_KEYBINDS: &[KeybindSpec] = &[
         label: "Brightness Up",
         description: "Increase display backlight brightness.",
         default_chord: "XF86MonBrightnessUp",
+        default_aliases: &[],
         allow_when_locked: true,
         repeatable: true,
     },
@@ -501,6 +571,7 @@ pub const BUILTIN_KEYBINDS: &[KeybindSpec] = &[
         label: "Brightness Down",
         description: "Decrease display backlight brightness.",
         default_chord: "XF86MonBrightnessDown",
+        default_aliases: &[],
         allow_when_locked: true,
         repeatable: true,
     },
@@ -510,6 +581,7 @@ pub const BUILTIN_KEYBINDS: &[KeybindSpec] = &[
         label: "Keyboard Brightness Up",
         description: "Increase keyboard LED backlight brightness.",
         default_chord: "XF86KbdBrightnessUp",
+        default_aliases: &[],
         allow_when_locked: true,
         repeatable: true,
     },
@@ -519,6 +591,7 @@ pub const BUILTIN_KEYBINDS: &[KeybindSpec] = &[
         label: "Keyboard Brightness Down",
         description: "Decrease keyboard LED backlight brightness.",
         default_chord: "XF86KbdBrightnessDown",
+        default_aliases: &[],
         allow_when_locked: true,
         repeatable: true,
     },
@@ -529,6 +602,7 @@ pub const BUILTIN_KEYBINDS: &[KeybindSpec] = &[
         label: "Clipboard History",
         description: "Open the clipboard history picker modal.",
         default_chord: "Mod+Shift+V",
+        default_aliases: &[],
         allow_when_locked: false,
         repeatable: false,
     },
@@ -538,6 +612,7 @@ pub const BUILTIN_KEYBINDS: &[KeybindSpec] = &[
         label: "Emoji Picker",
         description: "Open the emoji picker modal.",
         default_chord: "Mod+Period",
+        default_aliases: &[],
         allow_when_locked: false,
         repeatable: false,
     },
@@ -547,6 +622,7 @@ pub const BUILTIN_KEYBINDS: &[KeybindSpec] = &[
         label: "Theme Picker",
         description: "Open the theme preset switcher modal.",
         default_chord: "Mod+Shift+T",
+        default_aliases: &[],
         allow_when_locked: false,
         repeatable: false,
     },
@@ -556,6 +632,7 @@ pub const BUILTIN_KEYBINDS: &[KeybindSpec] = &[
         label: "Toggle Do Not Disturb",
         description: "Mute or unmute desktop notification popups.",
         default_chord: "Mod+Shift+N",
+        default_aliases: &[],
         allow_when_locked: false,
         repeatable: false,
     },
@@ -565,6 +642,7 @@ pub const BUILTIN_KEYBINDS: &[KeybindSpec] = &[
         label: "Dismiss Notification",
         description: "Dismiss the most recent active notification toast.",
         default_chord: "Mod+Ctrl+N",
+        default_aliases: &[],
         allow_when_locked: false,
         repeatable: false,
     },
@@ -574,6 +652,7 @@ pub const BUILTIN_KEYBINDS: &[KeybindSpec] = &[
         label: "Power Menu",
         description: "Open the unified session power and logout menu.",
         default_chord: "Mod+Shift+P",
+        default_aliases: &[],
         allow_when_locked: false,
         repeatable: false,
     },
@@ -583,6 +662,7 @@ pub const BUILTIN_KEYBINDS: &[KeybindSpec] = &[
         label: "Toggle Status Bar",
         description: "Show or hide the desktop status bar.",
         default_chord: "Mod+Shift+B",
+        default_aliases: &[],
         allow_when_locked: false,
         repeatable: false,
     },
@@ -592,6 +672,7 @@ pub const BUILTIN_KEYBINDS: &[KeybindSpec] = &[
         label: "Keybindings Cheatsheet",
         description: "Open the searchable keyboard shortcuts cheatsheet modal.",
         default_chord: "Mod+Slash",
+        default_aliases: &[],
         allow_when_locked: false,
         repeatable: false,
     },
@@ -601,6 +682,7 @@ pub const BUILTIN_KEYBINDS: &[KeybindSpec] = &[
         label: "Toggle Live HDR Controls",
         description: "Open or close the live per-window and display HDR controls popover.",
         default_chord: "Mod+H",
+        default_aliases: &[],
         allow_when_locked: false,
         repeatable: false,
     },
@@ -610,6 +692,7 @@ pub const BUILTIN_KEYBINDS: &[KeybindSpec] = &[
         label: "Toggle Display HDR",
         description: "Toggle binary HDR mode on the focused display output.",
         default_chord: "Mod+Ctrl+Shift+H",
+        default_aliases: &[],
         allow_when_locked: false,
         repeatable: false,
     },
@@ -779,17 +862,55 @@ impl KeybindOverrides {
         self.resize_step_px.is_none() && self.lockscreen.is_default() && self.bindings.is_empty()
     }
 
+    #[must_use]
+    pub fn valid_override<'a>(&'a self, action_id: &str) -> Option<&'a str> {
+        let raw = self.bindings.get(action_id.trim())?;
+        let trimmed = raw.trim();
+        (!trimmed.is_empty() && validate_chord(trimmed).is_ok()).then_some(trimmed)
+    }
+
     /// Returns the effective chord string for `action_id`: the trimmed user override when present
     /// and valid under [`validate_chord`], or `default_chord` otherwise.
     #[must_use]
     pub fn effective_chord<'a>(&'a self, action_id: &str, default_chord: &'a str) -> &'a str {
-        if let Some(raw) = self.bindings.get(action_id.trim()) {
-            let trimmed = raw.trim();
-            if !trimmed.is_empty() && validate_chord(trimmed).is_ok() {
-                return trimmed;
-            }
+        self.valid_override(action_id).unwrap_or(default_chord)
+    }
+
+    #[must_use]
+    pub fn active_aliases<'a>(&'a self, spec: &'a KeybindSpec) -> &'a [&'a str] {
+        if self.valid_override(spec.id).is_some() {
+            &[]
+        } else {
+            spec.default_aliases
         }
-        default_chord
+    }
+
+    #[must_use]
+    pub fn effective_chords<'a>(&'a self, spec: &'a KeybindSpec) -> Vec<&'a str> {
+        if let Some(override_chord) = self.valid_override(spec.id) {
+            return vec![override_chord];
+        }
+        let mut chords = Vec::with_capacity(1 + spec.default_aliases.len());
+        chords.push(spec.default_chord);
+        chords.extend_from_slice(spec.default_aliases);
+        chords
+    }
+
+    #[must_use]
+    pub fn is_spec_overridden(&self, spec: &KeybindSpec) -> bool {
+        let Some(override_chord) = self.valid_override(spec.id) else {
+            return false;
+        };
+        if !spec.default_aliases.is_empty() {
+            return true;
+        }
+        match (
+            validate_chord(spec.default_chord),
+            validate_chord(override_chord),
+        ) {
+            (Ok(default_kc), Ok(active_kc)) => default_kc != active_kc,
+            _ => override_chord != spec.default_chord,
+        }
     }
 }
 
@@ -914,10 +1035,7 @@ pub fn detect_conflicts(
 ) -> BTreeMap<String, Vec<String>> {
     let mut by_chord: BTreeMap<KeyChord, Vec<String>> = BTreeMap::new();
     for spec in catalog {
-        let chord_str = overrides.effective_chord(spec.id, spec.default_chord);
-        if let Ok(parsed) = validate_chord(chord_str) {
-            by_chord.entry(parsed).or_default().push(spec.id.to_owned());
-        }
+        record_spec_chords(&mut by_chord, spec, overrides);
     }
 
     by_chord
@@ -925,6 +1043,22 @@ pub fn detect_conflicts(
         .filter(|(_, ids)| ids.len() > 1)
         .map(|(chord, ids)| (format_key_chord(&chord), ids))
         .collect()
+}
+
+fn record_spec_chords(
+    by_chord: &mut BTreeMap<KeyChord, Vec<String>>,
+    spec: &KeybindSpec,
+    overrides: &KeybindOverrides,
+) {
+    for chord_str in overrides.effective_chords(spec) {
+        let Ok(parsed) = validate_chord(chord_str) else {
+            continue;
+        };
+        let ids = by_chord.entry(parsed).or_default();
+        if !ids.iter().any(|existing| existing == spec.id) {
+            ids.push(spec.id.to_owned());
+        }
+    }
 }
 
 fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), LuauError> {
@@ -991,6 +1125,22 @@ mod tests {
                 "default chord for {} must use canonical formatting",
                 spec.id
             );
+            for alias in spec.default_aliases {
+                let parsed_alias = validate_chord(alias).unwrap_or_else(|err| {
+                    panic!("invalid default alias `{alias}` for {}: {err}", spec.id)
+                });
+                assert_eq!(
+                    format_key_chord(&parsed_alias),
+                    *alias,
+                    "default alias `{alias}` for {} must use canonical formatting",
+                    spec.id
+                );
+                assert_ne!(
+                    parsed_alias, parsed,
+                    "default alias `{alias}` duplicates primary chord for {}",
+                    spec.id
+                );
+            }
             assert_eq!(builtin_keybind_by_id(spec.id), Some(spec));
         }
         // Every category in KeybindCategory::ALL must have at least one built-in keybind.
@@ -1150,5 +1300,49 @@ allow_media_keys = false
                 "terminal_open".to_owned()
             ])
         );
+    }
+
+    #[test]
+    fn explicit_default_chord_disables_aliases_and_tracks_conflicts() {
+        let window_close = builtin_keybind_by_id("window_close").expect("window_close");
+        let cheatsheet = builtin_keybind_by_id("keybinds_cheatsheet").expect("keybinds_cheatsheet");
+
+        let default_overrides = KeybindOverrides::default();
+        assert!(!default_overrides.is_spec_overridden(window_close));
+        assert_eq!(default_overrides.active_aliases(window_close), &["Mod+Q"]);
+        assert_eq!(
+            default_overrides.effective_chords(window_close),
+            vec!["Mod+W", "Mod+Q"]
+        );
+
+        let alias_collision = KeybindOverrides {
+            bindings: BTreeMap::from([("launcher_toggle".to_owned(), "Mod+Q".to_owned())]),
+            ..KeybindOverrides::default()
+        };
+        let conflicts = detect_conflicts(BUILTIN_KEYBINDS, &alias_collision);
+        assert_eq!(
+            conflicts.get("Mod+Q"),
+            Some(&vec![
+                "launcher_toggle".to_owned(),
+                "window_close".to_owned()
+            ])
+        );
+
+        let explicit_default = KeybindOverrides {
+            bindings: BTreeMap::from([
+                ("window_close".to_owned(), "Mod+W".to_owned()),
+                ("launcher_toggle".to_owned(), "Mod+Q".to_owned()),
+                ("keybinds_cheatsheet".to_owned(), "Mod+Slash".to_owned()),
+            ]),
+            ..KeybindOverrides::default()
+        };
+        assert!(explicit_default.is_spec_overridden(window_close));
+        assert!(explicit_default.active_aliases(window_close).is_empty());
+        assert_eq!(
+            explicit_default.effective_chords(window_close),
+            vec!["Mod+W"]
+        );
+        assert!(!explicit_default.is_spec_overridden(cheatsheet));
+        assert!(detect_conflicts(BUILTIN_KEYBINDS, &explicit_default).is_empty());
     }
 }

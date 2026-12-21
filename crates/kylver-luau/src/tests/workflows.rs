@@ -466,3 +466,66 @@ return M
     // Returning `{}` explicitly intercepts with zero actions (`Some(vec![])`).
     assert_eq!(registry.dispatch_key(&mod_x, &master_ctx), Some(Vec::new()));
 }
+
+#[test]
+fn explicit_default_chord_drops_aliases_and_reset_restores_both() {
+    let workflows_root = super::bundled_root().join("workflows");
+    let tmp = TempDir::new().expect("tempdir");
+    let keybinds_path = tmp.path().join("keybinds.toml");
+
+    let overrides = KeybindOverrides {
+        bindings: BTreeMap::from([("window_close".to_owned(), "Mod+W".to_owned())]),
+        ..KeybindOverrides::default()
+    };
+    overrides
+        .save_atomic(&keybinds_path)
+        .expect("save keybinds.toml");
+
+    let mut registry = WorkflowRegistry::discover_with_keybinds_path(
+        vec![workflows_root],
+        Some(keybinds_path.clone()),
+    );
+    let ctx = master_context();
+
+    assert_dispatch(&registry, &ctx, "Mod+W", Some(Action::CloseFocused));
+    assert_dispatch(&registry, &ctx, "Mod+Q", None);
+    let active = registry.active_bindings(DEFAULT_MASTER_LAYOUT_ID);
+    let close_binding = active
+        .iter()
+        .find(|kb| kb.id == "window_close")
+        .expect("window_close binding");
+    assert!(close_binding.overridden);
+
+    KeybindOverrides::default()
+        .save_atomic(&keybinds_path)
+        .expect("reset keybinds.toml");
+    registry.rescan_and_reload();
+
+    assert_dispatch(&registry, &ctx, "Mod+W", Some(Action::CloseFocused));
+    assert_dispatch(&registry, &ctx, "Mod+Q", Some(Action::CloseFocused));
+    let restored: Vec<_> = registry
+        .active_bindings(DEFAULT_MASTER_LAYOUT_ID)
+        .into_iter()
+        .filter(|kb| kb.id == "window_close")
+        .collect();
+    assert_eq!(restored.len(), 2);
+    assert!(restored.iter().all(|kb| !kb.overridden));
+}
+
+#[test]
+fn builtin_default_aliases_match_bundled_keybinds_workflow() {
+    let registry = WorkflowRegistry::discover(vec![super::bundled_root().join("workflows")]);
+    let bindings = registry.active_bindings(DEFAULT_MASTER_LAYOUT_ID);
+
+    for spec in BUILTIN_KEYBINDS {
+        let actual: std::collections::BTreeSet<&str> = bindings
+            .iter()
+            .filter(|kb| kb.id == spec.id)
+            .map(|kb| kb.chord.as_str())
+            .collect();
+        let expected: std::collections::BTreeSet<&str> = std::iter::once(spec.default_chord)
+            .chain(spec.default_aliases.iter().copied())
+            .collect();
+        assert_eq!(actual, expected, "mismatched chords for {}", spec.id);
+    }
+}
