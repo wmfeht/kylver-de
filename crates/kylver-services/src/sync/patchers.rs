@@ -48,17 +48,130 @@ pub fn merge_owned_keys(
     by_path.into_values().collect()
 }
 
-fn merge_owned_key(by_path: &mut BTreeMap<Vec<String>, OwnedKeyRecord>, rec: OwnedKeyRecord) {
+fn merge_owned_key(by_path: &mut BTreeMap<Vec<String>, OwnedKeyRecord>, mut rec: OwnedKeyRecord) {
+    if let Some(anc_path) = find_strict_ancestor(by_path, &rec.path) {
+        if let Some(anc) = by_path.get_mut(&anc_path) {
+            fold_into_ancestor(anc, &rec);
+        }
+        return;
+    }
+    for desc in take_strict_descendants(by_path, &rec.path) {
+        restore_descendant_original(&mut rec, desc);
+    }
     let Some(prev) = by_path.get_mut(&rec.path) else {
         by_path.insert(rec.path.clone(), rec);
         return;
     };
+    merge_same_path_record(prev, rec);
+}
+
+fn find_strict_ancestor(
+    by_path: &BTreeMap<Vec<String>, OwnedKeyRecord>,
+    path: &[String],
+) -> Option<Vec<String>> {
+    (1..path.len())
+        .map(|len| &path[..len])
+        .find(|prefix| by_path.contains_key(*prefix))
+        .map(<[String]>::to_vec)
+}
+
+fn take_strict_descendants(
+    by_path: &mut BTreeMap<Vec<String>, OwnedKeyRecord>,
+    prefix: &[String],
+) -> Vec<OwnedKeyRecord> {
+    let keys: Vec<Vec<String>> = by_path
+        .keys()
+        .filter(|path| path.len() > prefix.len() && path.starts_with(prefix))
+        .cloned()
+        .collect();
+    keys.into_iter()
+        .filter_map(|key| by_path.remove(&key))
+        .collect()
+}
+
+fn fold_into_ancestor(anc: &mut OwnedKeyRecord, rec: &OwnedKeyRecord) {
+    let Some(serde_json::Value::Object(map)) = anc.written.as_mut() else {
+        return;
+    };
+    let rel = &rec.path[anc.path.len()..];
+    if !rec.appended_items.is_empty() {
+        if let Some(serde_json::Value::Array(arr)) = json::get_json_path_mut(map, rel) {
+            append_unique_items(arr, rec.appended_items.clone());
+        }
+        return;
+    }
+    match &rec.written {
+        Some(val) => {
+            json::set_json_path(map, rel, val.clone());
+        }
+        None => json::remove_json_path_leaf(map, rel),
+    }
+}
+
+fn restore_descendant_original(rec: &mut OwnedKeyRecord, desc: OwnedKeyRecord) {
+    let Some(serde_json::Value::Object(map)) = rec.original.as_mut() else {
+        return;
+    };
+    let rel = &desc.path[rec.path.len()..];
+    if !desc.appended_items.is_empty() {
+        restore_descendant_appended_items(map, rel, &desc);
+    } else if let Some(orig) = desc.original {
+        json::set_json_path(map, rel, orig);
+    } else {
+        json::remove_json_path_pruning(map, rel);
+    }
+    if map.is_empty() {
+        rec.original = None;
+    }
+}
+
+fn restore_descendant_appended_items(
+    map: &mut serde_json::Map<String, serde_json::Value>,
+    rel: &[String],
+    desc: &OwnedKeyRecord,
+) {
+    let Some(serde_json::Value::Array(arr)) = json::get_json_path_mut(map, rel) else {
+        return;
+    };
+    for item in &desc.appended_items {
+        if let Some(pos) = arr.iter().position(|elem| elem == item) {
+            arr.remove(pos);
+        }
+    }
+    if arr.is_empty() && desc.original.is_none() {
+        json::remove_json_path_pruning(map, rel);
+    }
+}
+
+fn merge_same_path_record(prev: &mut OwnedKeyRecord, rec: OwnedKeyRecord) {
     if rec.appended_items.is_empty() {
         prev.written = rec.written;
         prev.appended_items.clear();
         return;
     }
-    append_unique_items(&mut prev.appended_items, rec.appended_items);
+    if !prev.appended_items.is_empty() {
+        append_unique_items(&mut prev.appended_items, rec.appended_items);
+        return;
+    }
+    merge_written_array_append(prev, rec.appended_items);
+}
+
+fn merge_written_array_append(prev: &mut OwnedKeyRecord, appended: Vec<serde_json::Value>) {
+    match prev.written.as_mut() {
+        Some(serde_json::Value::Array(items)) if prev.original.is_none() => {
+            let mut created = std::mem::take(items);
+            append_unique_items(&mut created, appended);
+            prev.appended_items = created;
+            prev.written = None;
+        }
+        Some(serde_json::Value::Array(items)) => {
+            append_unique_items(items, appended);
+        }
+        None if prev.original.is_none() => {
+            prev.appended_items = appended;
+        }
+        _ => {}
+    }
 }
 
 fn append_unique_items(target: &mut Vec<serde_json::Value>, items: Vec<serde_json::Value>) {

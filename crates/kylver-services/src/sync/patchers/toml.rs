@@ -198,7 +198,10 @@ impl<'a> TomlKeyCollector<'a> {
             }
         }
         if !newly_appended.is_empty() {
-            self.push_entry(None, None, newly_appended);
+            let original = existing_arr
+                .is_empty()
+                .then(|| serde_json::Value::Array(Vec::new()));
+            self.push_entry(original, None, newly_appended);
         }
         Ok(true)
     }
@@ -305,7 +308,7 @@ pub fn revert_toml_keys(current: &str, keys: &[OwnedKeyRecord]) -> KeyRevertOutc
 
 fn revert_single_toml_key(doc: &mut DocumentMut, rec: &OwnedKeyRecord) -> Result<bool, ()> {
     if !rec.appended_items.is_empty() {
-        return revert_toml_appended_items(doc, &rec.path, &rec.appended_items);
+        return revert_toml_appended_items(doc, rec);
     }
     let cur = get_toml_path_json(doc.as_table(), &rec.path);
     if cur == rec.original {
@@ -326,16 +329,12 @@ fn revert_single_toml_key(doc: &mut DocumentMut, rec: &OwnedKeyRecord) -> Result
     Ok(true)
 }
 
-fn revert_toml_appended_items(
-    doc: &mut DocumentMut,
-    path: &[String],
-    appended_items: &[serde_json::Value],
-) -> Result<bool, ()> {
-    let Some(arr) = get_toml_array_mut(doc.as_table_mut(), path) else {
+fn revert_toml_appended_items(doc: &mut DocumentMut, rec: &OwnedKeyRecord) -> Result<bool, ()> {
+    let Some(arr) = get_toml_array_mut(doc.as_table_mut(), &rec.path) else {
         return Err(());
     };
     let mut removed_any = false;
-    for item in appended_items {
+    for item in &rec.appended_items {
         let candidate = json_to_toml_value(item).map_err(|_| ())?;
         let pos = arr
             .iter()
@@ -344,6 +343,10 @@ fn revert_toml_appended_items(
             arr.remove(pos);
             removed_any = true;
         }
+    }
+    let created_empty = arr.is_empty() && rec.original.is_none();
+    if removed_any && created_empty {
+        remove_toml_path_pruning(doc.as_table_mut(), &rec.path);
     }
     Ok(removed_any)
 }

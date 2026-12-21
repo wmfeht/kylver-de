@@ -234,7 +234,19 @@ fn get_json_path<'a>(root: &'a JsonMap, path: &[String]) -> Option<&'a serde_jso
     map.get(last)
 }
 
-fn set_json_path(root: &mut JsonMap, path: &[String], value: serde_json::Value) -> bool {
+pub(super) fn get_json_path_mut<'a>(
+    root: &'a mut JsonMap,
+    path: &[String],
+) -> Option<&'a mut serde_json::Value> {
+    let (last, parents) = path.split_last()?;
+    let mut map = root;
+    for seg in parents {
+        map = map.get_mut(seg)?.as_object_mut()?;
+    }
+    map.get_mut(last)
+}
+
+pub(super) fn set_json_path(root: &mut JsonMap, path: &[String], value: serde_json::Value) -> bool {
     let Some((last, parents)) = path.split_last() else {
         return false;
     };
@@ -252,7 +264,21 @@ fn set_json_path(root: &mut JsonMap, path: &[String], value: serde_json::Value) 
     true
 }
 
-fn remove_json_path_pruning(map: &mut JsonMap, path: &[String]) -> bool {
+pub(super) fn remove_json_path_leaf(root: &mut JsonMap, path: &[String]) {
+    let Some((last, parents)) = path.split_last() else {
+        return;
+    };
+    let mut map = root;
+    for seg in parents {
+        let Some(serde_json::Value::Object(next)) = map.get_mut(seg) else {
+            return;
+        };
+        map = next;
+    }
+    map.remove(last);
+}
+
+pub(super) fn remove_json_path_pruning(map: &mut JsonMap, path: &[String]) -> bool {
     let Some((first, rest)) = path.split_first() else {
         return false;
     };

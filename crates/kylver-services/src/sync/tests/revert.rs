@@ -3,7 +3,7 @@
 use super::*;
 use kylver_protocol::ipc::SyncRevertMode;
 
-const VSCODE_LIKE: PluginFixture = PluginFixture {
+pub(super) const VSCODE_LIKE: PluginFixture = PluginFixture {
     source: ManifestSource::Bundled,
     dir_name: "kylver.vscode-test",
     manifest: r#"
@@ -42,7 +42,7 @@ return Sync
 "#,
 };
 
-const CREATED_TARGETS: PluginFixture = PluginFixture {
+pub(super) const CREATED_TARGETS: PluginFixture = PluginFixture {
     source: ManifestSource::Bundled,
     dir_name: "kylver.created",
     manifest: r#"

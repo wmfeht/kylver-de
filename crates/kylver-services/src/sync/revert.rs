@@ -126,8 +126,9 @@ impl SyncService {
         record: &'a OwnedFileRecord,
         mode: SyncRevertMode,
     ) -> Result<PlannedRevert<'a>, ServiceError> {
-        let symlink = record.op_kind == "symlink";
-        verify_safe_write_target(path, &self.inner.xdg, symlink)?;
+        if mode != SyncRevertMode::Keep {
+            verify_safe_write_target(path, &self.inner.xdg, record.op_kind == "symlink")?;
+        }
         let backup = self.verified_backup(record)?;
         let action = match mode {
             SyncRevertMode::Keep => RevertAction::Keep,
@@ -161,7 +162,7 @@ fn plan_force_revert(
     if record.op_kind == "managed_block"
         && let (Some(marker), Some(comment)) = (&record.marker, &record.comment)
     {
-        return plan_block_revert(path, marker, comment, false);
+        return plan_safe_block_revert(path, marker, comment, false);
     }
     Ok(RevertAction::Noop)
 }
@@ -198,7 +199,7 @@ fn plan_unchanged_revert(
     if record.op_kind == "managed_block"
         && let (Some(marker), Some(comment)) = (&record.marker, &record.comment)
     {
-        return plan_block_revert(path, marker, comment, false);
+        return plan_safe_block_revert(path, marker, comment, false);
     }
     if is_structured_merge(&record.op_kind) && !record.owned_keys.is_empty() {
         return plan_structured_revert(path, record);
@@ -213,12 +214,24 @@ fn plan_drifted_revert(
     if record.op_kind == "managed_block"
         && let (Some(marker), Some(comment)) = (&record.marker, &record.comment)
     {
-        return plan_block_revert(path, marker, comment, !record.existed_before);
+        return plan_safe_block_revert(path, marker, comment, !record.existed_before);
     }
     if is_structured_merge(&record.op_kind) && !record.owned_keys.is_empty() {
         return plan_structured_revert(path, record);
     }
     Ok(RevertAction::Conflict)
+}
+
+fn plan_safe_block_revert(
+    path: &Path,
+    marker: &str,
+    comment: &str,
+    delete_if_blank: bool,
+) -> Result<RevertAction, ServiceError> {
+    match plan_block_revert(path, marker, comment, delete_if_blank) {
+        Err(ServiceError::InvalidArgs(_)) => Ok(RevertAction::Conflict),
+        other => other,
+    }
 }
 
 fn plan_block_revert(

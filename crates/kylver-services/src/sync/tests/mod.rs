@@ -18,6 +18,7 @@ mod patching;
 mod persistence;
 mod restrictions;
 mod revert;
+mod revert_transitions;
 mod settings;
 
 struct PluginFixture {
