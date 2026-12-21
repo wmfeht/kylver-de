@@ -21,6 +21,17 @@ pub struct Desktop {
     suppress: bool,
 }
 
+fn matches_control(el: &ElementInfo, selector: &Selector) -> bool {
+    if let Some(key) = &selector.key {
+        return el.key.as_ref() == Some(key);
+    }
+    Some(el.role) == selector.role.as_deref() && el.accessible_name == selector.name
+}
+
+fn label(value: Option<&str>) -> Option<String> {
+    value.map(|s| s.chars().take(128).collect())
+}
+
 impl Desktop {
     pub fn new(fixture: FixtureProfile, variant: &Variant) -> Result<Self> {
         let [width, height] = variant.size;
@@ -87,15 +98,38 @@ impl Desktop {
         if self.surface() != selector.within.surface {
             return Ok(None);
         }
-        let mut matches = self.elements().into_iter().filter(|el| {
-            if let Some(key) = &selector.key {
-                return el.key.as_ref() == Some(key);
-            }
-            Some(el.role) == selector.role.as_deref() && el.accessible_name == selector.name
-        });
+        let mut matches = self
+            .elements()
+            .into_iter()
+            .filter(|el| matches_control(el, selector));
         let first = matches.next();
         ensure!(matches.next().is_none(), "ambiguous target");
         Ok(first)
+    }
+
+    pub(crate) fn selector_evidence(&self, selector: &Selector) -> Value {
+        const LIMIT: usize = 32;
+        let in_scope = self.surface() == selector.within.surface;
+        let mut candidates = self.elements();
+        candidates.retain(|el| match &selector.role {
+            Some(role) => el.role == role || el.accessible_name == selector.name,
+            None => el.key.is_some(),
+        });
+        let matched = |el: &ElementInfo| in_scope && matches_control(el, selector);
+        candidates.sort_by_key(|el| !matched(el));
+        let count = candidates.iter().take_while(|el| matched(el)).count();
+        let controls: Vec<_> = candidates
+            .iter()
+            .take(LIMIT)
+            .map(|el| {
+                json!({
+                    "key":label(el.key.as_deref()), "role":el.role,
+                    "name":label(el.accessible_name.as_deref()), "matches":matched(el),
+                    "disabled":el.disabled, "bounds":el.visible
+                })
+            })
+            .collect();
+        json!({"in_scope":in_scope,"match_count":count,"controls":controls,"truncated":candidates.len()>LIMIT})
     }
 
     fn pointer(

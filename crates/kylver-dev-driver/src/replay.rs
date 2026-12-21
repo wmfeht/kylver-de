@@ -70,10 +70,25 @@ impl Replay {
 
     fn failure(&self, dir: &Path, run: &Run, line: usize, reason: &str) -> Result<()> {
         std::fs::create_dir_all(dir)?;
+        let mut actual = self.desktop.observation();
+        match &run.steps[line - 2] {
+            Step::Click { click: selector }
+            | Step::Wait {
+                wait: Predicate::Visible { visible: selector },
+                ..
+            }
+            | Step::Expect {
+                expect: Predicate::Visible { visible: selector },
+                ..
+            } => {
+                actual["resolution"] = self.desktop.selector_evidence(selector);
+            }
+            _ => {}
+        }
         let bundle = json!({
             "scenario":run.scenario, "fixture":run.fixture.as_str(),"variant":run.variant,
             "line":line, "reason":reason,"trace":self.trace,"aliases":self.devices,
-            "actual":self.desktop.observation()
+            "actual":actual
         });
         let mut file = tempfile::NamedTempFile::new_in(dir)?;
         serde_json::to_writer_pretty(&mut file, &bundle)?;
@@ -104,7 +119,10 @@ fn execute_in(run: &Run, root: &Path) -> Result<()> {
         replay.trace.push(json!({"line":line,"command":step,"at_ms":replay.desktop.now_ms,"recipient":replay.desktop.recipient,"ok":result.is_ok()}));
         if let Err(error) = result {
             let reason = format!("{}:{line} {error:#}", run.name());
-            let dir = root.join(run.name());
+            let mut dir = root.join(run.name());
+            if !failures.is_empty() {
+                dir.push(format!("line-{line}"));
+            }
             if let Err(bundle) = replay.failure(&dir, run, line, &reason) {
                 anyhow::bail!("{reason} (failure bundle: {bundle:#})");
             }
@@ -147,5 +165,45 @@ mod tests {
         let bundle = dir.path().join(runs[0].name());
         assert!(bundle.join("failure.json").is_file());
         assert!(bundle.join("surface.png").is_file());
+    }
+
+    #[test]
+    fn failed_labels_preserve_each_observed_state_and_image() {
+        let dir = tempfile::tempdir().expect("private bundles");
+        let file = dir.path().join("labels.jsonl");
+        let source = r#"{"version":1,"scenario":"labels","host":"offline","fixture":"rich"}
+{"click":{"key":"luau-bar:kylver.audio:audio_bar_btn","within":{"surface":"bar"}}}
+{"expect":{"visible":{"role":"button","name":"Wrong label","within":{"surface":"audio"}}},"message":"before mute"}
+{"click":{"role":"button","name":"Mute default output","within":{"surface":"audio"}}}
+{"expect":{"visible":{"role":"button","name":"Wrong label","within":{"surface":"audio"}}},"message":"after mute"}"#;
+        std::fs::write(&file, source).expect("scenario");
+        let runs = crate::scenario::load(&[file], None).expect("labels");
+        let err = execute_in(&runs[0], dir.path()).expect_err("two failed labels");
+        let message = err.to_string();
+        assert!(
+            message.contains(":3 before mute") && message.contains(":5 after mute"),
+            "{message}"
+        );
+        let root = dir.path().join(runs[0].name());
+        check_label(&root, 3, "Mute default output");
+        check_label(&root.join("line-5"), 5, "Unmute default output");
+    }
+
+    fn check_label(dir: &Path, line: usize, label: &str) {
+        let data = std::fs::read(dir.join("failure.json")).expect("bundle");
+        let bundle: Value = serde_json::from_slice(&data).expect("json");
+        assert_eq!(bundle["line"], line);
+        let resolution = &bundle["actual"]["resolution"];
+        assert_eq!(resolution["in_scope"], true);
+        assert_eq!(resolution["match_count"], 0);
+        let controls = resolution["controls"].as_array().expect("controls");
+        assert!(controls.len() <= 32);
+        assert!(
+            controls
+                .iter()
+                .any(|el| el["role"] == "button" && el["name"] == label),
+            "{resolution}"
+        );
+        assert!(dir.join("surface.png").is_file());
     }
 }
