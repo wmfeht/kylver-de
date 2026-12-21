@@ -401,10 +401,14 @@ impl XdgShellHandler for KylverState {
     }
 
     fn parent_changed(&mut self, surface: ToplevelSurface) {
-        if !self.modal_windows.is_empty() {
+        let win_id = self
+            .surface_to_window
+            .get(&surface.wl_surface().id())
+            .copied();
+        if self.has_elevated_dialogs() || win_id.is_some_and(|id| self.is_elevated_dialog(id)) {
             self.sync_core_modal_parents();
         }
-        let Some(&id) = self.surface_to_window.get(&surface.wl_surface().id()) else {
+        let Some(id) = win_id else {
             return;
         };
         self.notify_window_hdr_changed(id);

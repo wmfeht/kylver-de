@@ -181,12 +181,23 @@ impl KylverState {
         Some((parent_id, parent_z))
     }
 
+    pub(super) fn is_elevated_dialog(&self, win_id: WindowId) -> bool {
+        self.modal_windows.contains(&win_id)
+            || self.has_cross_client_parent(win_id)
+            || (self.has_xdg_dialog_role(win_id) && self.modal_parent_window(win_id).is_some())
+    }
+
+    pub(crate) fn has_elevated_dialogs(&self) -> bool {
+        !self.modal_windows.is_empty() || self.core.has_dialog_parents()
+    }
+
     /// Computes the effective stacking `z_index` for `win_id`, guaranteeing that every active
-    /// `xdg_dialog_v1` modal dialog stacks strictly above its parent (including fullscreen or
-    /// floating parents and transitive modal chains) with zero heap allocation and cycle safety.
+    /// `xdg_dialog_v1` modal or non-modal dialog stacks strictly above its parent (including
+    /// fullscreen or floating parents and transitive chains) with zero heap allocation and cycle
+    /// safety.
     #[must_use]
     pub(crate) fn effective_modal_z_index(&self, win_id: WindowId, base_z: i32) -> i32 {
-        if !self.modal_windows.contains(&win_id) {
+        if !self.is_elevated_dialog(win_id) {
             return base_z;
         }
         let Some(win_ws) = self.core.window(win_id).map(|w| w.workspace) else {
@@ -206,7 +217,7 @@ impl KylverState {
             chain[len] = (parent_id, parent_z);
             len += 1;
             cursor = parent_id;
-            if !self.modal_windows.contains(&parent_id) {
+            if !self.is_elevated_dialog(parent_id) {
                 break;
             }
         }
@@ -218,21 +229,29 @@ impl KylverState {
         effective
     }
 
-    /// Mirrors the current acyclic `xdg_dialog_v1` modal parent graph into
-    /// `kylver_core::CompositorState` so fullscreen focus checks preserve a fullscreen ancestor
-    /// while its modal child is focused.
+    /// Mirrors the current acyclic modal and non-modal dialog parent graphs into
+    /// `kylver_core::CompositorState` so fullscreen focus rules preserve a fullscreen ancestor
+    /// while its dialog child is focused, without enabling modal scrim or focus trapping.
     pub(super) fn sync_core_modal_parents(&mut self) {
-        let links: Vec<(WindowId, WindowId)> = self
-            .modal_windows
-            .iter()
-            .filter_map(|&modal_id| {
-                self.modal_parent_window(modal_id)
-                    .map(|parent_id| (modal_id, parent_id))
-            })
-            .collect();
+        let mut modal_links = Vec::new();
+        let mut dialog_links = Vec::new();
+        for &win_id in self.windows.keys() {
+            let Some(parent_id) = self.modal_parent_window(win_id) else {
+                continue;
+            };
+            if self.modal_windows.contains(&win_id) {
+                modal_links.push((win_id, parent_id));
+            } else if self.is_elevated_dialog(win_id) {
+                dialog_links.push((win_id, parent_id));
+            }
+        }
         self.core.clear_modal_parents();
-        for (modal_id, parent_id) in links {
+        for (modal_id, parent_id) in modal_links {
             self.core.set_modal_parent(modal_id, Some(parent_id));
+        }
+        self.core.clear_dialog_parents();
+        for (dialog_id, parent_id) in dialog_links {
+            self.core.set_dialog_parent(dialog_id, Some(parent_id));
         }
     }
 

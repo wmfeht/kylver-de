@@ -79,18 +79,42 @@ pub(crate) fn is_modal_descendant_of(
     let Some(ws) = state.windows.get(&child).map(|w| w.workspace) else {
         return false;
     };
-    find_modal_ancestor(state, child, ws, |w| w.id == ancestor).is_some()
+    find_parent_chain_ancestor(state, child, ws, false, |w| w.id == ancestor).is_some()
 }
 
-fn find_modal_ancestor(
+fn is_dialog_or_modal_descendant_of(
+    state: &CompositorState,
+    child: WindowId,
+    ancestor: WindowId,
+) -> bool {
+    let Some(ws) = state.windows.get(&child).map(|w| w.workspace) else {
+        return false;
+    };
+    find_parent_chain_ancestor(state, child, ws, true, |w| w.id == ancestor).is_some()
+}
+
+fn parent_in_state(
+    state: &CompositorState,
+    id: WindowId,
+    include_non_modal: bool,
+) -> Option<WindowId> {
+    state.modal_parents.get(&id).copied().or_else(|| {
+        include_non_modal
+            .then(|| state.dialog_parents.get(&id).copied())
+            .flatten()
+    })
+}
+
+fn find_parent_chain_ancestor(
     state: &CompositorState,
     child: WindowId,
     ws: u32,
+    include_non_modal: bool,
     pred: impl Fn(&WindowState) -> bool,
 ) -> Option<WindowId> {
     let mut cur = child;
     for _ in 0..MAX_MODAL_ANCESTOR_HOPS {
-        let &parent = state.modal_parents.get(&cur)?;
+        let parent = parent_in_state(state, cur, include_non_modal)?;
         let pwin = state.windows.get(&parent)?;
         if pwin.workspace != ws {
             return None;
@@ -116,7 +140,7 @@ fn is_obstructing_fullscreen(
     if !is_other_active_on_ws(win, focused_id, ws) {
         return false;
     }
-    win.fullscreen && !is_modal_descendant_of(state, focused_id, win.id)
+    win.fullscreen && !is_dialog_or_modal_descendant_of(state, focused_id, win.id)
 }
 
 fn exit_obstructing_fullscreen_for_focus(
@@ -345,7 +369,7 @@ pub(crate) fn top_fullscreen_on_workspace(state: &CompositorState, ws: u32) -> O
         if is_window_fullscreen(state, fid) {
             return Some(fid);
         }
-        if let Some(ancestor) = find_modal_ancestor(state, fid, ws, |w| w.fullscreen) {
+        if let Some(ancestor) = find_parent_chain_ancestor(state, fid, ws, true, |w| w.fullscreen) {
             return Some(ancestor);
         }
     }
@@ -367,7 +391,9 @@ pub(crate) fn top_maximized_tiled_on_workspace(
         if state.windows.get(&fid).is_some_and(is_maximized_tiled) {
             return Some(fid);
         }
-        if let Some(ancestor) = find_modal_ancestor(state, fid, ws, is_maximized_tiled) {
+        if let Some(ancestor) =
+            find_parent_chain_ancestor(state, fid, ws, false, is_maximized_tiled)
+        {
             return Some(ancestor);
         }
     }

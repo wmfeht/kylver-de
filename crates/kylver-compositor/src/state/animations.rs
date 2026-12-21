@@ -248,7 +248,7 @@ impl KylverState {
     pub(super) fn window_at_visual(&self, px: f32, py: f32) -> Option<(WindowId, f32, f32)> {
         let pt = HitPoint { x: px, y: py };
         let mut best = self.base_window_at_visual(&pt);
-        if self.modal_windows.is_empty() || self.reconciler.is_workspace_sliding() {
+        if !self.has_elevated_dialogs() || self.reconciler.is_workspace_sliding() {
             return best;
         }
         let mut best_key = best.map(|(id, _, _)| {
@@ -257,7 +257,12 @@ impl KylverState {
                 .map_or(0, |pose| self.effective_modal_z_index(id, pose.z_index));
             (z, id)
         });
-        for &modal_id in &self.modal_windows {
+        for modal_id in self
+            .modal_windows
+            .iter()
+            .copied()
+            .chain(self.core.dialog_parent_ids())
+        {
             let Some(cand) = self.modal_hit_candidate(modal_id, &pt) else {
                 continue;
             };

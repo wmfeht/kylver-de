@@ -159,6 +159,7 @@ pub struct CompositorState {
     pub(crate) last_maximized_focus: BTreeMap<u32, WindowId>,
     pub(crate) workspace_focus_history: BTreeMap<u32, Vec<WindowId>>,
     pub(crate) modal_parents: BTreeMap<WindowId, WindowId>,
+    pub(crate) dialog_parents: BTreeMap<WindowId, WindowId>,
     pub(crate) active_grab: Option<ActiveGrab>,
     pub(crate) drag_plugin_handled: bool,
     pub(crate) snap_tiled_springs: bool,
@@ -209,6 +210,7 @@ impl CompositorState {
             last_maximized_focus: BTreeMap::new(),
             workspace_focus_history: BTreeMap::new(),
             modal_parents: BTreeMap::new(),
+            dialog_parents: BTreeMap::new(),
             active_grab: None,
             drag_plugin_handled: false,
             snap_tiled_springs: false,
@@ -359,6 +361,30 @@ impl CompositorState {
     /// Clears all recorded modal parent links (used by the compositor before re-syncing).
     pub fn clear_modal_parents(&mut self) {
         self.modal_parents.clear();
+    }
+
+    pub fn set_dialog_parent(&mut self, child: WindowId, parent: Option<WindowId>) {
+        match parent {
+            Some(pid) if pid != child => {
+                self.dialog_parents.insert(child, pid);
+            }
+            _ => {
+                self.dialog_parents.remove(&child);
+            }
+        }
+    }
+
+    pub fn clear_dialog_parents(&mut self) {
+        self.dialog_parents.clear();
+    }
+
+    #[must_use]
+    pub fn has_dialog_parents(&self) -> bool {
+        !self.dialog_parents.is_empty()
+    }
+
+    pub fn dialog_parent_ids(&self) -> impl Iterator<Item = WindowId> + '_ {
+        self.dialog_parents.keys().copied()
     }
 
     /// Returns the currently focused window, if any.

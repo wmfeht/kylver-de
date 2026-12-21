@@ -118,6 +118,8 @@ fn purge_removed_window_records(state: &mut CompositorState, id: WindowId, was_f
     focus::prune_window_from_focus_history(state, id);
     state.modal_parents.remove(&id);
     state.modal_parents.retain(|_, p| *p != id);
+    state.dialog_parents.remove(&id);
+    state.dialog_parents.retain(|_, p| *p != id);
     state.overview_saved_decorations.remove(&id);
     state.overview_saved_poses.remove(&id);
     state.window_decorations.remove(&id);

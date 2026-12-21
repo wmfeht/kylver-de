@@ -302,6 +302,7 @@ impl Dispatch<XdgWmDialogV1, ()> for KylverState {
         if !had_dialog && let Some(wl_id) = dialog_target {
             state.xdg_dialog_surfaces.insert(wl_id.clone());
             if let Some(&win_id) = state.surface_to_window.get(&wl_id) {
+                state.sync_core_modal_parents();
                 let _ = state.apply_auto_float_placement(win_id, true);
             }
         }
@@ -323,7 +324,12 @@ impl Dispatch<XdgDialogV1, ToplevelSurface> for KylverState {
             state, client, resource, request, data, dhandle, data_init,
         );
         if is_destroy {
-            state.xdg_dialog_surfaces.remove(&data.wl_surface().id());
+            let wl_id = data.wl_surface().id();
+            if state.xdg_dialog_surfaces.remove(&wl_id)
+                && state.surface_to_window.contains_key(&wl_id)
+            {
+                state.sync_core_modal_parents();
+            }
         }
     }
 
@@ -336,7 +342,11 @@ impl Dispatch<XdgDialogV1, ToplevelSurface> for KylverState {
         <XdgDialogState as Dispatch<XdgDialogV1, ToplevelSurface, Self>>::destroyed(
             state, client_id, resource, data,
         );
-        state.xdg_dialog_surfaces.remove(&data.wl_surface().id());
+        let wl_id = data.wl_surface().id();
+        if state.xdg_dialog_surfaces.remove(&wl_id) && state.surface_to_window.contains_key(&wl_id)
+        {
+            state.sync_core_modal_parents();
+        }
     }
 }
 delegate_foreign_toplevel_list!(KylverState);

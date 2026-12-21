@@ -394,6 +394,9 @@ impl KylverState {
             return true;
         }
         if let Some(unmapped) = self.unmapped_wayland_toplevels.get(&surface.id()) {
+            if unmapped.awaiting_initial_commit {
+                return false;
+            }
             unmapped.surface.reset_initial_configure_sent();
             return true;
         }
@@ -417,8 +420,9 @@ impl KylverState {
         surface: &WlSurface,
         snap: &SurfaceCommitSnapshot,
     ) -> bool {
-        if snap.commit_info.kind == PendingBufferCommitKind::Removed {
-            return self.handle_removed_buffer_toplevel_commit(surface);
+        let is_removed = snap.commit_info.kind == PendingBufferCommitKind::Removed;
+        if is_removed && self.handle_removed_buffer_toplevel_commit(surface) {
+            return true;
         }
         let Some(awaiting_initial) = self
             .unmapped_wayland_toplevels
@@ -427,7 +431,7 @@ impl KylverState {
         else {
             return false;
         };
-        if awaiting_initial || self.has_mapping_buffer(surface, snap) {
+        if awaiting_initial || (!is_removed && self.has_mapping_buffer(surface, snap)) {
             if let Some(unmapped) = self.unmapped_wayland_toplevels.remove(&surface.id()) {
                 let _ = self.register_wayland_toplevel(
                     unmapped.surface,

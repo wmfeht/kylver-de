@@ -456,3 +456,59 @@ fn output_and_output_name_both_checked_with_consistent_case_sensitivity() {
     );
     assert!(resolve_placement(std::slice::from_ref(&output_only), on_dp1).is_some());
 }
+
+#[test]
+fn output_and_output_serial_and_output_name_use_and_semantics() {
+    let serial_and_output = with_placement(
+        make_rule(
+            "serial-and-output.toml",
+            0,
+            WindowRuleMatch {
+                app_id: Some(MatchPattern::Exact("app".into())),
+                output_serial: Some("SN-1".into()),
+                output: Some("HDMI-1".into()),
+                ..WindowRuleMatch::default()
+            },
+        ),
+        true,
+        true,
+    );
+    let dp1_sn1 = WindowRuleInput {
+        app_id: "app",
+        title: "",
+        output_name: "DP-1",
+        output_serial: "SN-1",
+        is_dialog: false,
+        is_modal: false,
+    };
+    let hdmi1_sn1 = WindowRuleInput {
+        output_name: "HDMI-1",
+        ..dp1_sn1
+    };
+    assert!(
+        resolve_placement(std::slice::from_ref(&serial_and_output), dp1_sn1).is_none(),
+        "mismatched output must reject rule even when output_serial matches"
+    );
+    assert!(
+        resolve_placement(std::slice::from_ref(&serial_and_output), hdmi1_sn1).is_some(),
+        "rule must match when both output_serial and output match"
+    );
+
+    let all_three = with_placement(
+        make_rule(
+            "all-three.toml",
+            0,
+            WindowRuleMatch {
+                app_id: Some(MatchPattern::Exact("app".into())),
+                output_serial: Some("SN-1".into()),
+                output_name: Some("DP-1".into()),
+                output: Some("DP-1".into()),
+                ..WindowRuleMatch::default()
+            },
+        ),
+        true,
+        true,
+    );
+    assert!(resolve_placement(std::slice::from_ref(&all_three), hdmi1_sn1).is_none());
+    assert!(resolve_placement(std::slice::from_ref(&all_three), dp1_sn1).is_some());
+}

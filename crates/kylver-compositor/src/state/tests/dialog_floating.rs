@@ -124,6 +124,56 @@ fn assert_no_parent_split_configures(
     }
 }
 
+fn toplevel_configure_len(client: &DesktopClient, win: &ClientWindow) -> usize {
+    let top_id = win.top.id().protocol_id();
+    client
+        .events
+        .toplevel_configure_history
+        .get(&top_id)
+        .map_or(0, Vec::len)
+}
+
+fn assert_toplevel_first_configure_floating(
+    client: &DesktopClient,
+    win: &ClientWindow,
+    label: &str,
+) {
+    let top_id = win.top.id().protocol_id();
+    let history = client
+        .events
+        .toplevel_configure_history
+        .get(&top_id)
+        .unwrap_or_else(|| panic!("{label}: expected configure history for toplevel {top_id}"));
+    let (size, states) = history
+        .first()
+        .unwrap_or_else(|| panic!("{label}: expected configure [0] for toplevel {top_id}"));
+    assert!(
+        !is_tiled_state(states),
+        "{label}: configure [0] must be non-tiled, got size={size:?}, states={states:?}"
+    );
+}
+
+fn assert_toplevel_no_split_configures_since(
+    client: &DesktopClient,
+    win: &ClientWindow,
+    start_idx: usize,
+    expected_size: (i32, i32),
+    label: &str,
+) {
+    let top_id = win.top.id().protocol_id();
+    let new_events = client
+        .events
+        .toplevel_configure_history
+        .get(&top_id)
+        .map_or(&[][..], |v| &v[start_idx..]);
+    for (idx, (size, states)) in new_events.iter().enumerate() {
+        assert_eq!(
+            *size, expected_size,
+            "{label}: base toplevel configure #{idx} changed size from {expected_size:?} to {size:?} (states={states:?})"
+        );
+    }
+}
+
 fn assert_centered_over(child_rect: Rect, anchor: Rect, label: &str) {
     let expected_cx = anchor.x + anchor.width * 0.5;
     let expected_cy = anchor.y + anchor.height * 0.5;
@@ -332,24 +382,21 @@ fn non_modal_xdg_dialog_v1_floats_centered_without_modal_scrim_or_reflow() {
     let base_id = client.map(&mut display, &mut state, &base);
     let base_rect_before = state.core.window(base_id).expect("base").desired_pose.rect;
     let base_size_before = client.events.last_size;
-    let hist_before = client.events.configure_history.len();
+    let base_hist_before = toplevel_configure_len(&client, &base);
 
     let dlg_win = shell.window();
     let wm_dialog: XdgWmDialogV1 = client.bind(1);
     let dlg: XdgDialogV1 = wm_dialog.get_xdg_dialog(&dlg_win.top, &shell.qh, ());
     let dlg_id = client.map(&mut display, &mut state, &dlg_win);
 
-    let new_events = &client.events.configure_history[hist_before..];
-    assert!(
-        new_events
-            .iter()
-            .all(|(sz, states)| !is_tiled_state(states) || *sz == base_size_before),
-        "expected no transient split tiled configure, got {new_events:?}"
+    assert_toplevel_no_split_configures_since(
+        &client,
+        &base,
+        base_hist_before,
+        base_size_before,
+        "non-modal dialog base",
     );
-    assert!(
-        new_events.iter().any(|(_, states)| !is_tiled_state(states)),
-        "expected dialog first configure to be floating, got {new_events:?}"
-    );
+    assert_toplevel_first_configure_floating(&client, &dlg_win, "non-modal dialog");
 
     assert!(state.has_xdg_dialog_role(dlg_id));
     assert!(!state.modal_windows.contains(&dlg_id));
@@ -447,7 +494,115 @@ fn dialog_over_fullscreen_parent_preserves_fullscreen() {
         "fullscreen parent",
     );
     assert_first_configure_floating(&portal_client, 0, "chooser over fullscreen parent");
-    assert!(state.core.window(chooser_id).expect("chooser").floating);
+    let chooser_win = state.core.window(chooser_id).expect("chooser");
+    assert!(chooser_win.floating);
+    let chooser_rect = chooser_win.desired_pose.rect;
+    assert!(!state.modal_windows.contains(&chooser_id));
+    assert!(
+        !state.has_active_modal_child(parent_id),
+        "non-modal cross-client dialog must not trigger modal scrim on fullscreen parent"
+    );
+
+    for _ in 0..180 {
+        if !state.reconciler.reconcile(&state.core, 1.0 / 60.0) {
+            break;
+        }
+    }
+    let parent_z = state
+        .visual_pose(parent_id)
+        .expect("fullscreen parent pose")
+        .z_index;
+    let chooser_z = state.visual_pose(chooser_id).expect("chooser pose").z_index;
+    assert!(
+        state.effective_modal_z_index(chooser_id, chooser_z)
+            > state.effective_modal_z_index(parent_id, parent_z),
+        "non-modal cross-client dialog must stack strictly above fullscreen parent"
+    );
+    let cx = chooser_rect.x + chooser_rect.width * 0.5;
+    let cy = chooser_rect.y + chooser_rect.height * 0.5;
+    assert_eq!(
+        state.window_at_visual(cx, cy).map(|(id, _, _)| id),
+        Some(chooser_id),
+        "non-modal cross-client dialog must hit-test above fullscreen parent"
+    );
+
+    state.dispatch(Action::FocusWindow { id: parent_id });
+    assert!(state.core.window(parent_id).expect("parent").fullscreen);
+    state.dispatch(Action::FocusWindow { id: chooser_id });
+    assert_eq!(state.core.focused_window(), Some(chooser_id));
+    assert!(
+        state.core.window(parent_id).expect("parent").fullscreen,
+        "refocusing non-modal cross-client dialog must preserve parent fullscreen"
+    );
+
+    let same_dlg_win = app_shell.window();
+    same_dlg_win.top.set_parent(Some(&parent.top));
+    let wm_dialog: XdgWmDialogV1 = app_client.bind(1);
+    let _same_dlg: XdgDialogV1 = wm_dialog.get_xdg_dialog(&same_dlg_win.top, &app_shell.qh, ());
+    let same_dlg_id = app_client.map(&mut display, &mut state, &same_dlg_win);
+    assert!(!state.modal_windows.contains(&same_dlg_id));
+    assert!(!state.has_active_modal_child(parent_id));
+    let same_dlg_rect = state
+        .core
+        .window(same_dlg_id)
+        .expect("same dlg")
+        .desired_pose
+        .rect;
+    for _ in 0..180 {
+        if !state.reconciler.reconcile(&state.core, 1.0 / 60.0) {
+            break;
+        }
+    }
+    let same_dlg_z = state
+        .visual_pose(same_dlg_id)
+        .expect("same dlg pose")
+        .z_index;
+    assert!(
+        state.effective_modal_z_index(same_dlg_id, same_dlg_z)
+            > state.effective_modal_z_index(parent_id, parent_z),
+        "non-modal xdg_dialog_v1 must stack strictly above fullscreen parent"
+    );
+    assert_eq!(
+        state
+            .window_at_visual(
+                same_dlg_rect.x + same_dlg_rect.width * 0.5,
+                same_dlg_rect.y + same_dlg_rect.height * 0.5,
+            )
+            .map(|(id, _, _)| id),
+        Some(same_dlg_id)
+    );
+    state.dispatch(Action::FocusWindow { id: parent_id });
+    state.dispatch(Action::FocusWindow { id: same_dlg_id });
+    assert!(
+        state.core.window(parent_id).expect("parent").fullscreen,
+        "refocusing non-modal xdg_dialog_v1 must preserve parent fullscreen"
+    );
+}
+
+#[test]
+fn explicit_null_attach_on_initial_toplevel_commit_completes_configure_handshake() {
+    let (mut display, mut state, mut client) =
+        desktop("kylver-initial-null-attach-test", Size::new(1600, 900));
+    let shell = client.shell(6, 6);
+    let win = shell.window();
+    win.surface.attach(None, 0, 0);
+    win.surface.commit();
+    client.pump(&mut display, &mut state);
+
+    assert_eq!(
+        toplevel_configure_len(&client, &win),
+        1,
+        "initial commit with explicit wl_surface.attach(NULL) must emit initial configure"
+    );
+    assert_eq!(
+        state.surface_to_window.len(),
+        1,
+        "initial commit with explicit wl_surface.attach(NULL) must register managed toplevel"
+    );
+    assert!(
+        state.unmapped_wayland_toplevels.is_empty(),
+        "initial commit with explicit wl_surface.attach(NULL) must drain unmapped entry"
+    );
 }
 
 #[test]
@@ -462,24 +617,21 @@ fn fixed_size_hints_auto_float_centered_without_reflow() {
     let base_id = client.map(&mut display, &mut state, &base);
     let base_rect_before = state.core.window(base_id).expect("base").desired_pose.rect;
     let base_size_before = client.events.last_size;
-    let hist_before = client.events.configure_history.len();
+    let base_hist_before = toplevel_configure_len(&client, &base);
 
     let fixed = shell.window();
     fixed.top.set_min_size(420, 300);
     fixed.top.set_max_size(420, 300);
     let fixed_id = client.map(&mut display, &mut state, &fixed);
 
-    let new_events = &client.events.configure_history[hist_before..];
-    assert!(
-        new_events
-            .iter()
-            .all(|(sz, states)| !is_tiled_state(states) || *sz == base_size_before),
-        "expected no transient split tiled configure, got {new_events:?}"
+    assert_toplevel_no_split_configures_since(
+        &client,
+        &base,
+        base_hist_before,
+        base_size_before,
+        "fixed-size dialog base",
     );
-    assert!(
-        new_events.iter().any(|(_, states)| !is_tiled_state(states)),
-        "expected fixed-size dialog first configure to be floating, got {new_events:?}"
-    );
+    assert_toplevel_first_configure_floating(&client, &fixed, "fixed-size dialog");
 
     let usable = Rect::new(0.0, 36.0, 1600.0, 864.0);
     let win = state.core.window(fixed_id).expect("fixed");
@@ -731,23 +883,20 @@ fn bundled_portal_rules_float_and_user_enabled_false_suppresses() {
     let base_id = client.map(&mut display, &mut state, &base);
     let base_rect_before = state.core.window(base_id).expect("base").desired_pose.rect;
     let base_size_before = client.events.last_size;
-    let hist_before = client.events.configure_history.len();
+    let base_hist_before = toplevel_configure_len(&client, &base);
 
     let portal = shell.window();
     portal.top.set_app_id("xdg-desktop-portal-gtk".to_owned());
     let portal_id = client.map(&mut display, &mut state, &portal);
 
-    let new_events = &client.events.configure_history[hist_before..];
-    assert!(
-        new_events
-            .iter()
-            .all(|(sz, states)| !is_tiled_state(states) || *sz == base_size_before),
-        "expected no transient split tiled configure, got {new_events:?}"
+    assert_toplevel_no_split_configures_since(
+        &client,
+        &base,
+        base_hist_before,
+        base_size_before,
+        "portal rule base",
     );
-    assert!(
-        new_events.iter().any(|(_, states)| !is_tiled_state(states)),
-        "expected portal first configure to be floating, got {new_events:?}"
-    );
+    assert_toplevel_first_configure_floating(&client, &portal, "portal rule");
 
     let usable = Rect::new(0.0, 36.0, 1600.0, 864.0);
     let portal_win = state.core.window(portal_id).expect("portal");

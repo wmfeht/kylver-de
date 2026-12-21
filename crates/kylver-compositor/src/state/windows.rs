@@ -249,11 +249,11 @@ impl KylverState {
     ) {
         if is_modal {
             self.modal_windows.insert(id);
-            self.sync_core_modal_parents();
             if !should_focus && !self.core.is_locked() {
                 self.dispatch(Action::SetUrgent { id, urgent: true });
             }
-        } else if !self.modal_windows.is_empty() {
+        }
+        if is_modal || has_parent || self.has_elevated_dialogs() {
             self.sync_core_modal_parents();
         }
         if has_parent {
@@ -554,7 +554,7 @@ impl KylverState {
         self.pending_resize_anchors.remove(&id);
         self.surface_to_window.remove(wl_id);
         let removed_window = self.windows.remove(&id);
-        if was_modal || !self.modal_windows.is_empty() {
+        if was_modal || self.has_elevated_dialogs() {
             self.sync_core_modal_parents();
         }
         self.foreign_toplevels

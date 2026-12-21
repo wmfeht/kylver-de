@@ -6,7 +6,7 @@ use kylver_tokens::rules::{
 
 use crate::{
     geometry::{Rect, Size},
-    hdr::{match_pattern, output_scope_matches},
+    hdr::match_pattern,
 };
 
 #[cfg(test)]
@@ -88,35 +88,44 @@ fn match_rule_output(
     display_name: &str,
     display_serial: &str,
 ) -> Option<bool> {
-    let has_serial = matcher
+    let mut scoped = false;
+    if let Some(req_serial) = matcher
         .output_serial
         .as_deref()
-        .is_some_and(|s| !s.trim().is_empty());
-    if has_serial {
-        return output_scope_matches(
-            matcher.output_serial.as_deref(),
-            matcher.output_name.as_deref(),
-            display_name,
-            display_serial,
-        );
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let actual = display_serial.trim();
+        if actual.is_empty() || actual != req_serial {
+            return None;
+        }
+        scoped = true;
     }
-    let name_scoped = output_scope_matches(
-        None,
-        matcher.output_name.as_deref(),
-        display_name,
-        display_serial,
-    )?;
-    let Some(selector) = matcher
+    if let Some(req_name) = matcher
+        .output_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if display_name.trim() != req_name {
+            return None;
+        }
+        scoped = true;
+    }
+    if let Some(selector) = matcher
         .output
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-    else {
-        return Some(name_scoped);
-    };
-    let matches_serial = !display_serial.trim().is_empty() && display_serial.trim() == selector;
-    let matches_name = display_name.trim() == selector;
-    (matches_serial || matches_name).then_some(true)
+    {
+        let matches_serial = !display_serial.trim().is_empty() && display_serial.trim() == selector;
+        let matches_name = display_name.trim() == selector;
+        if !matches_serial && !matches_name {
+            return None;
+        }
+        scoped = true;
+    }
+    Some(scoped)
 }
 
 const fn matches_rule_flags(matcher: &WindowRuleMatch, input: WindowRuleInput<'_>) -> bool {
