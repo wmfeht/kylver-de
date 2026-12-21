@@ -1048,7 +1048,7 @@ fn failed_apply_rollback_preserves_active_hdr_revert_countdown() {
 
     state.update_display_draft("DP-1", |o| o.hdr_enabled = true);
     state.apply_display_draft();
-    let _ = host.mutate_displays(|d| {
+    host.mutate_displays(|d| {
         if let Some(dp) = d.outputs.iter_mut().find(|o| o.name == "DP-1") {
             dp.hdr_revert_remaining_secs = Some(5);
         }
