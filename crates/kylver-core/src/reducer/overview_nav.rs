@@ -35,21 +35,19 @@ pub(crate) fn handle_select_delta(ctx: &mut ReduceCtx<'_, '_>, delta: i32) {
     if !ctx.state.overview.active || ctx.state.overview.filtered_items.is_empty() {
         return;
     }
-    let len = ctx.state.overview.filtered_items.len() as i64;
-    let cur = ctx
-        .state
-        .overview
-        .selected_item
-        .as_ref()
-        .and_then(|sel| {
-            ctx.state
-                .overview
-                .filtered_items
-                .iter()
-                .position(|item| item == sel)
-        })
-        .map_or(0, |idx| idx as i64);
-    let next = (cur + i64::from(delta)).rem_euclid(len) as usize;
+    let len = ctx.state.overview.filtered_items.len();
+    let cur = ctx.state.overview.selected_item.as_ref().and_then(|sel| {
+        ctx.state
+            .overview
+            .filtered_items
+            .iter()
+            .position(|item| item == sel)
+    });
+    let next = match cur {
+        Some(idx) => (idx as i64 + i64::from(delta)).rem_euclid(len as i64) as usize,
+        None if delta < 0 => len - 1,
+        None => 0,
+    };
     let next_item = ctx.state.overview.filtered_items[next].clone();
     select_overview_item(ctx.state, next_item, true);
     ctx.layout_dirty = true;
