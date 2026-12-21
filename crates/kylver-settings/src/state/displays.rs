@@ -461,6 +461,7 @@ impl SettingsState {
             Some(pending) => pending.previous_outputs.clone(),
             None => self.displays.outputs.clone(),
         };
+        let pre_apply_live = self.displays.outputs.clone();
         let staged = self.display_draft_outputs.clone();
         match self.host.save_display_layout(&staged) {
             Ok(()) => {
@@ -497,7 +498,7 @@ impl SettingsState {
             }
             Err(err) => {
                 tracing::warn!(error = %err, "kylver-settings display layout apply failed");
-                self.reconcile_failed_display_apply(err, &previous_outputs);
+                self.reconcile_failed_display_apply(err, &previous_outputs, &pre_apply_live);
             }
         }
     }
@@ -506,10 +507,11 @@ impl SettingsState {
         &mut self,
         err: String,
         previous_outputs: &[OutputSummary],
+        pre_apply_live: &[OutputSummary],
     ) {
         self.status_banner = None;
         let _ = self.poll_displays();
-        let remaining = remaining_changed_outputs(&self.displays.outputs, previous_outputs);
+        let remaining = remaining_changed_outputs(&self.displays.outputs, pre_apply_live);
         if remaining.is_empty() {
             self.save_error = Some(err);
             return;

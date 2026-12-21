@@ -342,6 +342,32 @@ fn in_memory_apply_layout_is_atomic_on_error() {
     assert_eq!(outputs[1].transform, 0);
 }
 
+#[test]
+fn in_memory_apply_layout_orders_enable_before_disable() {
+    let mem = InMemorySettingsHost::new();
+    mem.mutate_displays(|d| {
+        if let Some(dp) = d.outputs.iter_mut().find(|o| o.name == "DP-1") {
+            dp.enabled = false;
+        }
+    });
+    let entry = |name: &str, enabled: bool| kylver_protocol::ipc::MonitorLayoutEntry {
+        name: name.to_owned(),
+        enabled: Some(enabled),
+        ..kylver_protocol::ipc::MonitorLayoutEntry::default()
+    };
+
+    mem.apply_monitor_command(MonitorCommand::ApplyLayout {
+        outputs: vec![entry("eDP-1", false), entry("DP-1", true)],
+    })
+    .expect("ApplyLayout must sort enabled independent outputs before disabled ones");
+
+    let outputs = mem.load_displays().outputs;
+    let edp = outputs.iter().find(|o| o.name == "eDP-1").expect("eDP-1");
+    let dp = outputs.iter().find(|o| o.name == "DP-1").expect("DP-1");
+    assert!(!edp.enabled);
+    assert!(dp.enabled);
+}
+
 fn legacy_monitor_reply(
     req: &kylver_protocol::ipc::ControlRequest,
     list_payload: &serde_json::Value,

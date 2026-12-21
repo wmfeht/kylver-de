@@ -990,7 +990,7 @@ fn failed_display_apply_with_remaining_changes_arms_revert_and_names_outputs() {
             edp.transform = 1;
         }
     });
-    state.reconcile_failed_display_apply("dp modeset failed".to_owned(), &previous);
+    state.reconcile_failed_display_apply("dp modeset failed".to_owned(), &previous, &previous);
 
     let err = state.save_error.as_deref().expect("save_error");
     assert_eq!(err, "dp modeset failed (remaining changes on: eDP-1)");
@@ -1001,5 +1001,75 @@ fn failed_display_apply_with_remaining_changes_arms_revert_and_names_outputs() {
     assert!(pending.has_local_non_hdr_changes);
 
     state.revert_display_changes();
+    assert_eq!(host.load_displays().outputs[0].transform, 0);
+}
+
+#[test]
+fn failed_apply_rollback_preserves_existing_revert_countdown() {
+    let host = Arc::new(InMemorySettingsHost::new());
+    let mut state = display_state_for(Arc::clone(&host));
+
+    // Apply an initial local non-HDR change on DP-1 and simulate 5s left on its countdown.
+    state.update_display_draft("DP-1", |o| o.transform = 1);
+    state.apply_display_draft();
+    state
+        .display_revert_pending
+        .as_mut()
+        .expect("initial revert countdown armed")
+        .remaining_secs = 5;
+
+    // A second apply fails on DP-1 and rolls back cleanly.
+    host.set_monitor_set_error("DP-1", Some("modeset failed".to_owned()));
+    state.update_display_draft("eDP-1", |o| o.transform = 1);
+    state.update_display_draft("DP-1", |o| o.transform = 2);
+    state.apply_display_draft();
+
+    assert_eq!(state.save_error.as_deref(), Some("modeset failed"));
+    let pending = state
+        .display_revert_pending
+        .as_ref()
+        .expect("existing revert countdown must remain active");
+    assert_eq!(pending.remaining_secs, 5);
+    assert!(pending.has_local_non_hdr_changes);
+
+    let after = host.load_displays().outputs;
+    assert_eq!(after[0].transform, 0);
+    assert_eq!(after[1].transform, 1);
+
+    host.set_monitor_set_error("DP-1", None);
+    state.revert_display_changes();
+    assert_eq!(host.load_displays().outputs[1].transform, 0);
+}
+
+#[test]
+fn failed_apply_rollback_preserves_active_hdr_revert_countdown() {
+    let host = Arc::new(InMemorySettingsHost::new());
+    let mut state = display_state_for(Arc::clone(&host));
+
+    state.update_display_draft("DP-1", |o| o.hdr_enabled = true);
+    state.apply_display_draft();
+    let _ = host.mutate_displays(|d| {
+        if let Some(dp) = d.outputs.iter_mut().find(|o| o.name == "DP-1") {
+            dp.hdr_revert_remaining_secs = Some(5);
+        }
+    });
+    state
+        .display_revert_pending
+        .as_mut()
+        .expect("HDR revert countdown armed")
+        .remaining_secs = 5;
+
+    host.set_monitor_set_error("DP-1", Some("modeset failed".to_owned()));
+    state.update_display_draft("eDP-1", |o| o.transform = 1);
+    state.update_display_draft("DP-1", |o| o.transform = 1);
+    state.apply_display_draft();
+
+    assert_eq!(state.save_error.as_deref(), Some("modeset failed"));
+    let pending = state
+        .display_revert_pending
+        .as_ref()
+        .expect("HDR revert countdown must remain active");
+    assert_eq!(pending.remaining_secs, 5);
+    assert!(pending.compositor_hdr_outputs.contains("DP-1"));
     assert_eq!(host.load_displays().outputs[0].transform, 0);
 }

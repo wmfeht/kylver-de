@@ -251,13 +251,32 @@ fn apply_layout_entry(
     Ok(out.clone())
 }
 
+fn projected_entry_rank(outputs: &[OutputSummary], entry: &MonitorLayoutEntry) -> u8 {
+    let existing = outputs.iter().find(|o| o.name == entry.name.trim());
+    let enabled = entry
+        .enabled
+        .unwrap_or_else(|| existing.is_some_and(|o| o.enabled));
+    if !enabled {
+        return 2;
+    }
+    let mirror = match entry.mirror_of.as_deref() {
+        Some(m) => m.trim(),
+        None => existing
+            .and_then(|o| o.mirror_of.as_deref())
+            .map(str::trim)
+            .unwrap_or_default(),
+    };
+    if mirror.is_empty() { 0 } else { 1 }
+}
+
 fn apply_layout_batch(
     state: &mut super::InMemoryInner,
-    entries: Vec<MonitorLayoutEntry>,
+    mut entries: Vec<MonitorLayoutEntry>,
 ) -> HostResult<OutputSummary> {
     if entries.is_empty() {
         return Err("Display layout must contain at least one monitor".to_owned());
     }
+    entries.sort_by_key(|entry| projected_entry_rank(&state.displays.outputs, entry));
     let snapshot = state.displays.outputs.clone();
     let mut last = None;
     for entry in entries {

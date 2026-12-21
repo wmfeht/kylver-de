@@ -10,7 +10,9 @@ use tracing::warn;
 use crate::output_management::restoration_order_rank;
 
 use super::KylverState;
-use super::monitor_config::{MonitorModeUpdate, MonitorPolicyUpdate, pending_change_from_summary};
+use super::monitor_config::{
+    MonitorModeUpdate, MonitorPolicyUpdate, PendingDisplayConfirmation, pending_change_from_summary,
+};
 
 struct PlannedLayoutItem {
     target_id: OutputId,
@@ -225,6 +227,71 @@ impl KylverState {
         }
     }
 
+    fn take_planned_confirmations(
+        &mut self,
+        planned: &[PlannedLayoutItem],
+    ) -> Vec<(OutputId, PendingDisplayConfirmation)> {
+        planned
+            .iter()
+            .filter_map(|item| {
+                self.pending_display_confirmations
+                    .remove(&item.target_id)
+                    .map(|conf| (item.target_id, conf))
+            })
+            .collect()
+    }
+
+    fn restore_confirmations_after_rollback(
+        &mut self,
+        saved: Vec<(OutputId, PendingDisplayConfirmation)>,
+    ) {
+        let mut restored_any = false;
+        for (id, conf) in saved {
+            let output_enabled = self.outputs.get(id).is_some_and(|out| out.enabled);
+            if output_enabled {
+                self.pending_display_confirmations.insert(id, conf);
+                restored_any = true;
+            } else {
+                if let Some(managed) = self.outputs.get_mut(id) {
+                    managed.info.hdr_enabled = false;
+                    managed.info.hdr_active = false;
+                }
+                self.queue_hdr_revert_event(conf.output_name, 0, String::new());
+                self.hdr_state_dirty_for_popover = true;
+            }
+        }
+        if restored_any {
+            self.push_shell_state_snapshot();
+        }
+    }
+
+    fn execute_layout_plan(
+        &mut self,
+        planned: &[PlannedLayoutItem],
+    ) -> Result<Vec<(usize, OutputSummary)>, String> {
+        // Defer confirmation pruning until after the batch commits so a rollback does not drop
+        // an active HDR safety countdown or emit a premature revert-cancelled event.
+        let saved_confirmations = self.take_planned_confirmations(planned);
+        self.output_management.suppress_sync = true;
+        let commit_result = apply_batch_with_rollback(planned, |target_id, next| {
+            self.reconfigure_output(target_id, next)
+        });
+        self.output_management.suppress_sync = false;
+        self.sync_output_management();
+        match commit_result {
+            Ok(committed) => {
+                for (id, conf) in saved_confirmations {
+                    self.pending_display_confirmations.insert(id, conf);
+                }
+                Ok(committed)
+            }
+            Err(err) => {
+                self.restore_confirmations_after_rollback(saved_confirmations);
+                Err(err)
+            }
+        }
+    }
+
     pub fn apply_monitor_layout(
         &mut self,
         entries: &[MonitorLayoutEntry],
@@ -245,12 +312,7 @@ impl KylverState {
 
         // Apply independent outputs before mirrors and disabled outputs so role swaps stay valid.
         planned.sort_by_key(|item| restoration_order_rank(&item.next));
-        self.output_management.suppress_sync = true;
-        let commit_result = apply_batch_with_rollback(&planned, |target_id, next| {
-            self.reconfigure_output(target_id, next)
-        });
-        self.output_management.suppress_sync = false;
-        let committed = commit_result?;
+        let committed = self.execute_layout_plan(&planned)?;
 
         let now = Instant::now();
         let mut updated_outputs = Vec::with_capacity(committed.len());
@@ -481,5 +543,57 @@ mod tests {
         assert_eq!(calls, vec![(1, 1), (2, 1), (3, 1), (2, 0), (1, 0)]);
         assert!(err.contains("backend rejected DP-1"));
         assert!(err.contains("HDMI-1: hdmi stuck"));
+    }
+
+    #[test]
+    fn execute_layout_plan_rollback_preserves_pending_hdr_confirmation_without_cancel_event() {
+        let (_tmp, _display, mut state, edp, dp) = make_state_with_pair();
+        state
+            .apply_monitor_layout(&[rotation_entry("eDP-1", 0, Some(true))])
+            .expect("enable unconfirmed HDR on eDP-1");
+        let original = state
+            .pending_display_confirmations
+            .get(&edp)
+            .expect("pending HDR confirmation armed")
+            .clone();
+        let _ = state.drain_hdr_revert_events();
+
+        let make_disable = |target_id: OutputId| {
+            let prev = state.outputs.get(target_id).expect("output").info.clone();
+            let mut next = prev.clone();
+            next.enabled = false;
+            next.hdr_enabled = false;
+            next.hdr_active = false;
+            PlannedLayoutItem {
+                target_id,
+                prev,
+                next,
+                policy: MonitorPolicyUpdate {
+                    mirror_of: None,
+                    enabled: Some(false),
+                    vrr: None,
+                    tearing: None,
+                    hdr: None,
+                },
+                confirm: false,
+                suppress_confirm_popover: true,
+            }
+        };
+        let planned = vec![make_disable(edp), make_disable(dp)];
+
+        let _ = state
+            .execute_layout_plan(&planned)
+            .expect_err("disabling last active output must fail and roll back");
+
+        let edp_info = &state.outputs.get(edp).expect("edp").info;
+        assert!(edp_info.enabled);
+        assert!(edp_info.hdr_enabled);
+        let restored = state
+            .pending_display_confirmations
+            .get(&edp)
+            .expect("pending HDR confirmation must survive rollback");
+        assert_eq!(restored.previous, original.previous);
+        assert_eq!(restored.deadline, original.deadline);
+        assert!(state.drain_hdr_revert_events().is_empty());
     }
 }
