@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use kylver_protocol::ipc::{SyncTargetMode, SyncToneOverride};
@@ -129,6 +130,15 @@ impl Default for SyncConfig {
 }
 
 impl SyncConfig {
+    #[must_use]
+    pub fn paused() -> Self {
+        Self {
+            enabled: false,
+            auto_sync_on_change: false,
+            ..Self::default()
+        }
+    }
+
     /// Parses a [`SyncConfig`] from TOML text and normalizes bounds and collections.
     ///
     /// # Errors
@@ -158,10 +168,11 @@ impl SyncConfig {
     /// Returns [`ServiceError::Io`] or [`ServiceError::Toml`] if reading or parsing an existing
     /// file fails.
     pub fn load_from_path(path: &Path) -> Result<Self, ServiceError> {
-        if !path.is_file() {
-            return Ok(Self::default());
-        }
-        let raw = fs::read_to_string(path)?;
+        let raw = match fs::read_to_string(path) {
+            Ok(raw) => raw,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Self::default()),
+            Err(err) => return Err(ServiceError::Io(err)),
+        };
         Self::from_toml_str(&raw)
     }
 

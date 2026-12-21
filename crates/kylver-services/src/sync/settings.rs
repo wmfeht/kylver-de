@@ -172,7 +172,13 @@ impl SyncService {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
         let mut next = if let Some(path) = self.inner.config_path.as_deref() {
-            SyncConfig::load_from_path(path)?
+            match SyncConfig::load_from_path(path) {
+                Ok(cfg) => cfg,
+                Err(err) => {
+                    self.record_config_error(path, &err);
+                    return Err(err);
+                }
+            }
         } else {
             self.config()
         };
@@ -181,11 +187,13 @@ impl SyncService {
         if let Some(path) = self.inner.config_path.as_deref() {
             next.save_to_path(path)?;
         }
-        self.inner
+        let mut state = self
+            .inner
             .state
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .config = next.clone();
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.config = next.clone();
+        state.config_error = None;
         Ok(next)
     }
 }
