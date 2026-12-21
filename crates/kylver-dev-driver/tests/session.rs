@@ -371,3 +371,153 @@ fn session_image_tiny_preview_and_pointer_only_mark() {
     let unsupported = client.send(json!({"id":4,"op":"ui.screenshot","delivery":"url"}));
     assert_eq!(unsupported["error"]["code"], "unsupported");
 }
+
+fn bar_click(client: &mut Client) -> Value {
+    let bar = client.send(json!({
+        "id":3, "op":"ui.find","within":{"surface":"bar"},
+        "key":"luau-bar:kylver.audio:audio_bar_btn"
+    }));
+    assert_eq!(bar["ok"], true, "{bar}");
+    json!({"op":"input.perform","ref":bar["ref"],"events":[{"click":true}]})
+}
+
+fn mute_step(device: &Value, muted: bool) -> Value {
+    json!({"op":"ui.act","ref":device["ref"],"action":"set_muted","value":muted})
+}
+
+#[test]
+fn session_sequence_invalid_final_step_rejects_before_first_click() {
+    let mut client = Client::open(&["inspect", "foreground_input"], false);
+    let click = bar_click(&mut client);
+    let mute = mute_step(&client.audio(), true);
+    for (index, (step, code)) in [
+        (json!({"op":"sequence","steps":[]}), "unsupported"),
+        (json!({"op":"input.perform","ref":"missing","events":[{"click":true}]}), "stale_target"),
+        (json!({"op":"input.perform","ref":click["ref"],"events":[{"click":true}],"dry_run":true}), "invalid_argument"),
+        (mute,"denied")
+    ].into_iter().enumerate() {
+        let mut request = json!({"op":"sequence","id":4,"request_id":format!("bad{index}"),"steps":[click,step]});
+        let rejected = client.send(request.clone());
+        assert_eq!(rejected["error"]["code"],code,"{rejected}");
+        assert_eq!(rejected["completed"],json!([]));
+        assert_eq!(rejected["delivered"],false);
+        assert_eq!(client.send(request.clone()),rejected);
+        request["steps"] = json!([click]);
+        assert_eq!(client.send(request)["error"]["code"],"request_conflict");
+    }
+    let snapshot = client.send(json!({"id":5,"op":"desktop.snapshot"}));
+    assert_eq!(snapshot["surface"], "bar");
+    assert_eq!(snapshot["structural_revision"], 1);
+}
+
+#[test]
+fn session_sequence_panel_change_stops_before_audio_and_replays_prefix() {
+    let mut client = Client::open(&["inspect", "foreground_input", "audio.set_muted"], false);
+    let device = client.audio();
+    let request = json!({"id":4,"op":"sequence","request_id":"change","observe_after":"desktop",
+        "steps":[bar_click(&mut client),mute_step(&device,true)]});
+    let interrupted = client.send(request.clone());
+    assert_eq!(interrupted["ok"], false, "{interrupted}");
+    assert_eq!(interrupted["error"]["code"], "interrupted");
+    assert_eq!(interrupted["status"], "interrupted");
+    assert_eq!(interrupted["completed"], json!([0]));
+    assert_eq!(interrupted["stopped_before"], 1);
+    assert_eq!(interrupted["observation"]["surface"], "audio");
+    assert_eq!(client.send(request), interrupted);
+    assert_eq!(client.audio(), device);
+}
+
+#[test]
+fn session_sequence_audio_revalidates_and_deduplicates_whole_request() {
+    for dry in [true, false] {
+        let mut client = Client::open(&["audio.inspect", "audio.set_muted"], dry);
+        let device = client.audio();
+        let mut request = json!({"id":3,"op":"sequence","request_id":"audio","observe_after":"ui",
+            "steps":[mute_step(&device,true),mute_step(&device,false)]});
+        let outcome = client.send(request.clone());
+        assert_eq!(
+            outcome["status"],
+            if dry { "rehearsed" } else { "applied" },
+            "{outcome}"
+        );
+        assert_eq!(
+            outcome["completed"],
+            if dry { json!([]) } else { json!([0, 1]) }
+        );
+        assert_eq!(outcome["observation"]["ref"], device["ref"]);
+        assert_eq!(outcome["observation"]["muted"], false);
+        assert_eq!(outcome["observation"]["volume_pct"], 68);
+        assert_eq!(outcome["observation"]["revision"], if dry { 1 } else { 3 });
+        assert_eq!(client.send(request.clone()), outcome);
+        request["steps"][1]["value"] = json!(true);
+        assert_eq!(client.send(request)["error"]["code"], "request_conflict");
+        assert_eq!(
+            client.audio()["revision"],
+            outcome["observation"]["revision"]
+        );
+    }
+}
+
+#[test]
+fn session_sequence_limits_and_observation_grant_are_preflighted() {
+    let mut client = Client::open(&["audio.inspect", "audio.set_muted"], false);
+    let device = client.audio();
+    let step = mute_step(&device, true);
+    for (index, (count, timeout, after, code)) in [
+        (0, 5000, "none", "invalid_argument"),
+        (17, 5000, "none", "invalid_argument"),
+        (1, 5001, "none", "invalid_argument"),
+        (1, 0, "none", "invalid_argument"),
+        (1, 5000, "desktop", "denied"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let request = json!({"id":4,"op":"sequence","request_id":format!("limits{index}"),"timeout_ms":timeout,
+            "observe_after":after,"steps":vec![step.clone();count]});
+        let response = client.send(request);
+        assert_eq!(response["error"]["code"], code, "{response}");
+        assert_eq!(response["completed"], json!([]));
+    }
+    assert_eq!(client.audio(), device);
+    let request = json!({"id":5,"op":"sequence","request_id":"timeout","timeout_ms":16,
+        "steps":[step,mute_step(&device,false)]});
+    let response = client.send(request);
+    assert_eq!(response["reason"], "timeout", "{response}");
+    assert_eq!(response["completed"], json!([0]));
+    assert_eq!(client.audio()["muted"], true);
+}
+
+#[test]
+fn session_sequence_rechecks_revision_before_second_step() {
+    let mut client = Client::open(&["audio.inspect", "audio.set_muted"], false);
+    let device = client.audio();
+    let mut stale = mute_step(&device, false);
+    stale["expected_revision"] = device["revision"].clone();
+    let mut request = json!({"id":4,"op":"sequence","request_id":"guard","observe_after":"ui",
+        "steps":[mute_step(&device,true),stale],"dry_run":true});
+    let rehearsal = client.send(request.clone());
+    assert_eq!(rehearsal["status"], "rehearsed");
+    assert_eq!(rehearsal["observation"]["muted"], false);
+    request["dry_run"] = json!(false);
+    request["request_id"] = json!("deliver");
+    let result = client.send(request);
+    assert_eq!(result["status"], "interrupted");
+    assert_eq!(result["reason"], "stale_target");
+    assert_eq!(result["completed"], json!([0]));
+    assert_eq!(result["observation"]["muted"], true);
+    assert_eq!(result["observation"]["volume_pct"], 68);
+}
+
+#[test]
+fn session_sequence_deadline_must_allow_for_pointer_motion_before_press() {
+    let mut client = Client::open(&["inspect", "foreground_input"], false);
+    let request = json!({"id":4,"op":"sequence","request_id":"short","timeout_ms":16,
+        "steps":[bar_click(&mut client)]});
+    let rejected = client.send(request);
+    assert_eq!(rejected["error"]["code"], "timeout", "{rejected}");
+    assert_eq!(rejected["completed"], json!([]));
+    let snapshot = client.send(json!({"id":5,"op":"desktop.snapshot"}));
+    assert_eq!(snapshot["surface"], "bar");
+    assert_eq!(snapshot["structural_revision"], 1);
+}

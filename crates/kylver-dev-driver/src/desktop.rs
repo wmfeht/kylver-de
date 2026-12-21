@@ -14,6 +14,8 @@ use serde_json::{Value, json};
 
 use crate::scenario::{Edge, Fault, Selector, Variant};
 
+pub(crate) const POINTER_SETTLE_MS: u64 = 16;
+
 pub struct Desktop {
     panels: OfflinePanels,
     pub now_ms: u64,
@@ -82,6 +84,10 @@ impl Desktop {
         } else {
             &self.panels.bar
         }
+    }
+
+    pub(crate) fn focus_key(&self) -> Option<&str> {
+        self.panel().cpu_runtime().runtime().presented_focus_key()
     }
 
     pub fn elements(&self) -> Vec<ElementInfo> {
@@ -202,7 +208,7 @@ impl Desktop {
         let (x, y) = (left + w * 0.5, top + h * 0.5);
         let before = self.panels.hub().pipewire().snapshot();
         self.pointer(key, &element.path, x, y, None)?;
-        self.advance(16)?;
+        self.advance(POINTER_SETTLE_MS)?;
         self.pointer(key, &element.path, x, y, Some(true))?;
         self.recipient = Some(key.to_owned());
         self.pointer(key, &element.path, x, y, Some(false))?;

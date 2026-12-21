@@ -179,8 +179,10 @@ impl Session {
         let mut observation = self.audio(Some(&wait.until.target))?;
         if let Some(key) = wait.request_id {
             let record = self.history.get(&key).ok_or(Code::NotFound)?;
-            let result = record.result.as_ref().map_err(|e| *e)?;
-            observation["status"] = result["status"].clone();
+            if let Some(error) = &record.result.error {
+                return Err(error.code);
+            }
+            observation["status"] = record.result.fields["status"].clone();
             observation["request_id"] = Value::String(key);
         }
         // Offline device updates are synchronous. No pending update can change this predicate.
