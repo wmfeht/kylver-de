@@ -118,13 +118,18 @@ async fn discovers_mixed_internal_sysfs_and_external_ddc_fallback_and_handles_un
         })
     );
 
-    // Adjusting internal panel writes directly to mock sysfs.
+    // Adjusting internal panel writes asynchronously to mock sysfs with immediate optimistic value.
     let set_internal = service.set_brightness("eDP-1", 45).expect("set eDP-1");
     assert_eq!(set_internal.percent, 45);
+    let bl_path = intel_bl.join("brightness");
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while fs::read_to_string(&bl_path).ok().as_deref().map(str::trim) != Some("450")
+        && Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     assert_eq!(
-        fs::read_to_string(intel_bl.join("brightness"))
-            .expect("read sysfs")
-            .trim(),
+        fs::read_to_string(&bl_path).expect("read sysfs").trim(),
         "450"
     );
 

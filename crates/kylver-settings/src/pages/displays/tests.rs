@@ -730,3 +730,37 @@ fn apply_fullscreen_tearing(rt: &mut CpuPanelRuntime<SettingsState>, host: &InMe
         .expect("DP-1 after applying tearing");
     assert_eq!(applied.tearing, TearingPolicy::Fullscreen);
 }
+
+#[test]
+fn optimistic_brightness_holds_prevent_stale_poll_snap_back_and_reconcile_on_error() {
+    let host = Arc::new(InMemorySettingsHost::new());
+    let mut state = SettingsState::new(host.clone(), SettingsPage::Displays);
+
+    state.set_display_backlight(35);
+    state.set_display_ddc_brightness("DP-1", 42);
+    assert_eq!(state.displays.backlight.percent, 35);
+    assert_eq!(state.displays.ddc_brightness.get("DP-1"), Some(&42));
+
+    // Stale readbacks arriving while holds are active must NOT snap sliders back.
+    host.mutate_displays(|d| {
+        d.backlight.percent = 80;
+        d.ddc_brightness.insert("DP-1".to_owned(), 80);
+    });
+    let _ = state.poll_displays();
+    assert_eq!(state.displays.backlight.percent, 35);
+    assert_eq!(state.displays.ddc_brightness.get("DP-1"), Some(&42));
+
+    // Matching readback clears hold cleanly.
+    host.mutate_displays(|d| {
+        d.backlight.percent = 35;
+        d.ddc_brightness.insert("DP-1".to_owned(), 42);
+    });
+    let _ = state.poll_displays();
+    assert!(state.brightness_holds.is_empty());
+
+    // Host failure clears optimistic value and surfaces error.
+    host.set_ddc_brightness_error(Some("write failed".to_owned()));
+    state.set_display_ddc_brightness("DP-1", 15);
+    assert_eq!(state.displays.ddc_brightness.get("DP-1"), Some(&42));
+    assert_eq!(state.save_error.as_deref(), Some("write failed"));
+}

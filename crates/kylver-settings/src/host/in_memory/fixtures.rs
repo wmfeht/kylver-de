@@ -88,5 +88,6 @@ pub(super) fn initial_state() -> InMemoryInner {
         fail_monitor_set_for: BTreeMap::new(),
         fail_confirm_monitors: BTreeMap::new(),
         fail_revert_monitors: BTreeMap::new(),
+        fail_ddc_set: None,
     }
 }

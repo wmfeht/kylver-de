@@ -4,11 +4,18 @@ use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 use kylver_protocol::ipc::{OutputSummary, TearingPolicy, VrrMode};
+use kylver_services::DEFAULT_BRIGHTNESS_WRITE_HOLDOFF;
 
 use super::{
     DISPLAY_REVERT_TIMEOUT_SECS, DisplayRevertPending, SettingsState, default_selected_display,
 };
 use crate::host::{DisplaysSnapshot, NightLightSettings, build_monitor_set_command};
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum BrightnessHoldKey {
+    Backlight,
+    Ddc(String),
+}
 
 type EditableFields<'a> = (
     u32,
@@ -142,14 +149,17 @@ impl SettingsState {
     pub fn refresh_displays(&mut self) {
         let prev_live = self.displays.outputs.clone();
         let had_unsaved_draft = self.display_draft_has_changes();
-        self.displays = self.host.load_displays();
+        let mut next = self.host.load_displays();
+        self.apply_brightness_holds(&mut next, Instant::now());
+        self.displays = next;
         self.reconcile_display_draft(had_unsaved_draft);
         let _ = self.sync_compositor_hdr_revert_state(&prev_live);
     }
 
     pub(crate) fn poll_displays(&mut self) -> bool {
         let prev_live = self.displays.outputs.clone();
-        let next = self.host.load_displays();
+        let mut next = self.host.load_displays();
+        self.apply_brightness_holds(&mut next, Instant::now());
         if next == self.displays {
             return self.sync_compositor_hdr_revert_state(&prev_live);
         }
@@ -158,6 +168,36 @@ impl SettingsState {
         self.reconcile_display_draft(had_unsaved_draft);
         let _ = self.sync_compositor_hdr_revert_state(&prev_live);
         true
+    }
+
+    fn apply_brightness_holds(&mut self, next: &mut DisplaysSnapshot, now: Instant) {
+        self.brightness_holds.retain(|key, &mut (held, at)| {
+            if now.saturating_duration_since(at) >= DEFAULT_BRIGHTNESS_WRITE_HOLDOFF {
+                return false;
+            }
+            match key {
+                BrightnessHoldKey::Backlight => {
+                    if !next.backlight.available {
+                        return false;
+                    }
+                    if next.backlight.percent == held {
+                        return false;
+                    }
+                    next.backlight.percent = held;
+                    true
+                }
+                BrightnessHoldKey::Ddc(connector) => {
+                    let Some(slot) = next.ddc_brightness.get_mut(connector) else {
+                        return false;
+                    };
+                    if *slot == held {
+                        return false;
+                    }
+                    *slot = held;
+                    true
+                }
+            }
+        });
     }
 
     fn reconcile_display_draft(&mut self, had_unsaved_draft: bool) {
@@ -509,27 +549,76 @@ impl SettingsState {
         }
     }
 
-    /// Sets internal panel sysfs backlight brightness (`1..=100%`).
+    /// Sets internal panel sysfs backlight brightness (`1..=100%`) optimistically.
     pub fn set_display_backlight(&mut self, percent: u32) {
-        let result = self
-            .host
-            .set_backlight_percent(percent.clamp(1, 100))
-            .inspect_err(|err| {
+        let clamped = percent.clamp(1, 100);
+        let prev_percent = self.displays.backlight.percent;
+        let was_available = self.displays.backlight.available;
+        if was_available {
+            self.displays.backlight.percent = clamped;
+            self.brightness_holds
+                .insert(BrightnessHoldKey::Backlight, (clamped, Instant::now()));
+        }
+        match self.host.set_backlight_percent(clamped) {
+            Ok(status) => {
+                if status.available {
+                    self.brightness_holds.insert(
+                        BrightnessHoldKey::Backlight,
+                        (status.percent, Instant::now()),
+                    );
+                } else {
+                    self.brightness_holds.remove(&BrightnessHoldKey::Backlight);
+                }
+                self.displays.backlight = status;
+                self.save_error = None;
+            }
+            Err(err) => {
                 tracing::warn!(error = %err, "kylver-settings backlight update failed");
-            });
-        self.record_display_update(result, |displays, status| displays.backlight = status);
+                self.brightness_holds.remove(&BrightnessHoldKey::Backlight);
+                if was_available {
+                    self.displays.backlight.percent = prev_percent;
+                }
+                self.save_error = Some(err);
+                self.status_banner = None;
+            }
+        }
     }
 
-    /// Sets external monitor DDC/CI brightness (`0..=100%`) for `connector`.
+    /// Sets external monitor DDC/CI brightness (`0..=100%`) for `connector` optimistically.
     pub fn set_display_ddc_brightness(&mut self, connector: &str, percent: u32) {
-        let result = self.host.set_ddc_brightness(connector, percent.min(100)).inspect_err(|err| {
+        let clamped = percent.min(100);
+        let key = BrightnessHoldKey::Ddc(connector.to_owned());
+        let prev = self
+            .displays
+            .ddc_brightness
+            .insert(connector.to_owned(), clamped);
+        self.brightness_holds
+            .insert(key.clone(), (clamped, Instant::now()));
+        match self.host.set_ddc_brightness(connector, clamped) {
+            Ok(updated) => {
+                self.displays
+                    .ddc_brightness
+                    .insert(connector.to_owned(), updated);
+                self.brightness_holds.insert(key, (updated, Instant::now()));
+                self.save_error = None;
+            }
+            Err(err) => {
                 tracing::warn!(error = %err, connector, "kylver-settings DDC brightness update failed");
-        });
-        self.record_display_update(result, |displays, updated| {
-            displays
-                .ddc_brightness
-                .insert(connector.to_owned(), updated);
-        });
+                self.brightness_holds.remove(&key);
+                match prev {
+                    Some(old) => {
+                        self.displays
+                            .ddc_brightness
+                            .insert(connector.to_owned(), old);
+                    }
+                    None => {
+                        self.displays.ddc_brightness.remove(connector);
+                    }
+                }
+                self.save_error = Some(err);
+                self.status_banner = None;
+            }
+        }
     }
 
     /// Applies and persists updated [`NightLightSettings`] via [`Self::host`].

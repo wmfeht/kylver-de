@@ -3,7 +3,7 @@
 //! Core state model (`SettingsState`), navigation (`SettingsPage`), live [`KylverLook`]
 //! synchronization, and mutation helpers for Kylver Desktop Settings.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -116,6 +116,8 @@ pub struct SettingsState {
     pub input_config: InputConfigSnapshot,
     /// Cached display outputs, Night Light settings, backlight, and DDC/CI brightness.
     pub displays: DisplaysSnapshot,
+    /// Active optimistic brightness holds preventing stale readbacks from snapping sliders back.
+    pub(crate) brightness_holds: BTreeMap<displays::BrightnessHoldKey, (u32, Instant)>,
     /// Cached HDR defaults, calibration, capture settings, window rules, and presets.
     pub hdr: HdrSettingsSnapshot,
     /// Search filter input for the Per-Window HDR Profiles accordion.
@@ -350,6 +352,7 @@ impl SettingsState {
             diagnostics,
             input_config,
             displays,
+            brightness_holds: BTreeMap::new(),
             hdr,
             hdr_windows_query: TextEdit::new(""),
             selected_hdr_rule_id: None,

@@ -32,6 +32,12 @@ export type NightLightState = {
 	yielded_outputs: { string },
 }
 
+export type BrightnessHold = {
+	dragging: boolean,
+	percent: number,
+	until_sec: number,
+}
+
 export type MonitorState = {
 	config: { [string]: any },
 	monitors: { MonitorInfo },
@@ -41,6 +47,7 @@ export type MonitorState = {
 	brightness_percent: number,
 	brightness_by_output: { [string]: OutputBrightness },
 	brightness_by_connector: { [string]: ConnectorBrightness },
+	brightness_holds: { [string]: BrightnessHold },
 	night_light_available: boolean,
 	night_light_enabled: boolean,
 	night_light_temp_k: number,

@@ -1,18 +1,22 @@
 // SPDX-License-Identifier: MIT
 
+use super::brightness_worker::{BrightnessDispatcher, BrightnessTarget};
 use crate::host::{
     DisplaysSnapshot, HostResult, KylverSettingsHost, LiveSettingsHost, NightLightSettings,
     build_night_light_commands, order_display_layout_commands,
 };
 use kylver_protocol::ipc::{
     ControlRequest, ControlResponse, MonitorCommand, NightLightCommand, NightLightSnapshot,
-    OutputSummary,
+    OutputSummary, send_request,
 };
 use kylver_services::{
     BacklightStatus, BrightnessBackend, DisplayBrightnessInfo, read_backlight_status,
 };
 use std::collections::BTreeMap;
 use std::fs;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Instant;
 
 use crate::host::display::MAX_NIGHT_LIGHT_TRANSITION_MINS;
 
@@ -73,6 +77,31 @@ pub(in crate::host) fn revert_monitor(
     })
 }
 
+pub(in crate::host) fn make_brightness_dispatcher(
+    socket_path: PathBuf,
+    isolated_paths: bool,
+) -> BrightnessDispatcher {
+    BrightnessDispatcher::new(Arc::new(move |target, percent| match target {
+        BrightnessTarget::Backlight => {
+            if isolated_paths {
+                return Err("Backlight control is unavailable in isolated test paths".to_owned());
+            }
+            kylver_services::set_backlight_percent(percent).map(|_| ())
+        }
+        BrightnessTarget::Ddc(connector) => {
+            let req = ControlRequest::ShellDispatch {
+                target: "settings".to_owned(),
+                action: "monitor-set-brightness".to_owned(),
+                args: vec![connector.clone(), percent.to_string()],
+            };
+            match send_request(&socket_path, &req).map_err(|err| err.to_string())? {
+                ControlResponse::Ok { .. } => Ok(()),
+                ControlResponse::Err { message } => Err(message),
+            }
+        }
+    }))
+}
+
 pub(in crate::host) fn set_backlight_percent(
     host: &LiveSettingsHost,
     percent: u32,
@@ -81,7 +110,18 @@ pub(in crate::host) fn set_backlight_percent(
     if host.isolated_paths {
         return Err("Backlight control is unavailable in isolated test paths".to_owned());
     }
-    kylver_services::set_backlight_percent(clamped)
+    let device = host
+        .cached_backlight_device
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    host.brightness_dispatcher
+        .enqueue(BrightnessTarget::Backlight, clamped);
+    Ok(BacklightStatus {
+        available: true,
+        percent: clamped,
+        device,
+    })
 }
 
 pub(in crate::host) fn set_ddc_brightness(
@@ -90,15 +130,8 @@ pub(in crate::host) fn set_ddc_brightness(
     percent: u32,
 ) -> HostResult<u32> {
     let (trimmed, clamped) = crate::host::display::brightness_request(connector, percent)?;
-    let data = host.dispatch_shell_settings(
-        "monitor-set-brightness",
-        vec![trimmed.to_owned(), clamped.to_string()],
-    )?;
-    if let Some(val) = data
-        && let Ok(info) = serde_json::from_value::<DisplayBrightnessInfo>(val)
-    {
-        return Ok(info.percent);
-    }
+    host.brightness_dispatcher
+        .enqueue(BrightnessTarget::Ddc(trimmed.to_owned()), clamped);
     Ok(clamped)
 }
 
@@ -191,6 +224,29 @@ fn brightness(host: &LiveSettingsHost) -> (BacklightStatus, BTreeMap<String, u32
                 }
                 BrightnessBackend::Sysfs { .. } | BrightnessBackend::Unavailable => {}
             }
+        }
+    }
+
+    let now = Instant::now();
+    if let Some(dev) = backlight.device.clone() {
+        *host
+            .cached_backlight_device
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(dev);
+    }
+    if backlight.available
+        && let Some(held) = host
+            .brightness_dispatcher
+            .held_percent(&BrightnessTarget::Backlight, now)
+    {
+        backlight.percent = held;
+    }
+    for (connector, pct) in &mut ddc_brightness {
+        if let Some(held) = host
+            .brightness_dispatcher
+            .held_percent(&BrightnessTarget::Ddc(connector.clone()), now)
+        {
+            *pct = held;
         }
     }
 

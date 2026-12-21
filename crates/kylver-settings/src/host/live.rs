@@ -24,6 +24,7 @@ use std::sync::{Arc, Mutex};
 pub(super) mod audio;
 pub(super) mod autostart;
 pub(super) mod bluetooth;
+mod brightness_worker;
 pub(super) mod decorations;
 pub(super) mod displays;
 pub(super) mod extensions;
@@ -53,6 +54,8 @@ pub struct LiveSettingsHost {
     sync_config_path: Option<PathBuf>,
     cached_bar_hidden: Mutex<bool>,
     cached_stay_awake: Mutex<bool>,
+    cached_backlight_device: Mutex<Option<String>>,
+    brightness_dispatcher: brightness_worker::BrightnessDispatcher,
 }
 
 impl LiveSettingsHost {
@@ -75,18 +78,23 @@ impl LiveSettingsHost {
             .clone()
             .or_else(|| sync_config_path_with_env(&xdg));
         let sync_service = SyncService::new(xdg, sync_dirs);
+        let socket_path = compositor_socket_path();
+        let brightness_dispatcher =
+            displays::make_brightness_dispatcher(socket_path.clone(), false);
         Self {
             theme_store: ThemeStore::load_default(),
             service_paths,
             keybinds_path: default_keybinds_path(),
             layouts_config_path: default_layouts_config_path(),
-            socket_path: compositor_socket_path(),
+            socket_path,
             shell_fonts,
             isolated_paths: false,
             sync_service,
             sync_config_path,
             cached_bar_hidden: Mutex::new(false),
             cached_stay_awake: Mutex::new(false),
+            cached_backlight_device: Mutex::new(None),
+            brightness_dispatcher,
         }
     }
 
@@ -109,6 +117,7 @@ impl LiveSettingsHost {
         });
 
         let sync_service = isolated_sync_service(&service_paths, &sync_config_path);
+        let brightness_dispatcher = displays::make_brightness_dispatcher(socket_path.clone(), true);
         Self {
             theme_store,
             service_paths,
@@ -121,6 +130,8 @@ impl LiveSettingsHost {
             sync_config_path,
             cached_bar_hidden: Mutex::new(false),
             cached_stay_awake: Mutex::new(false),
+            cached_backlight_device: Mutex::new(None),
+            brightness_dispatcher,
         }
     }
 

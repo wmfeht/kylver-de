@@ -155,6 +155,9 @@ pub(in crate::host) fn set_ddc_brightness(
 ) -> HostResult<u32> {
     let (trimmed, clamped) = crate::host::display::brightness_request(connector, percent)?;
     let mut g = host.lock();
+    if let Some(err) = g.fail_ddc_set.clone() {
+        return Err(err);
+    }
     g.displays
         .ddc_brightness
         .insert(trimmed.to_owned(), clamped);

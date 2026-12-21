@@ -85,6 +85,7 @@ struct InMemoryInner {
     fail_monitor_set_for: BTreeMap<String, String>,
     fail_confirm_monitors: BTreeMap<String, String>,
     fail_revert_monitors: BTreeMap<String, String>,
+    fail_ddc_set: Option<String>,
 }
 
 /// Deterministic in-memory [`super::KylverSettingsHost`] pre-populated with realistic fixtures for
@@ -287,5 +288,10 @@ impl InMemorySettingsHost {
         } else {
             g.fail_revert_monitors.remove(name);
         }
+    }
+
+    /// Injects an error for `set_ddc_brightness` calls.
+    pub fn set_ddc_brightness_error(&self, message: Option<String>) {
+        self.lock().fail_ddc_set = message;
     }
 }

@@ -144,7 +144,7 @@ fn check_brightness_updates(bridge: &RealHostBridge, hub: &ServiceHub, intel_bl:
         .expect("table brightness_set");
     assert_eq!(dp_set_tbl["percent"], json!(30));
 
-    // 1-arg backwards-compatible brightness_set(60) targets focused eDP-1 and writes mock sysfs.
+    // 1-arg backwards-compatible brightness_set(60) targets focused eDP-1 and writes mock sysfs asynchronously.
     let edp_set = bridge
         .service_call(
             "kylver.monitor",
@@ -155,8 +155,19 @@ fn check_brightness_updates(bridge: &RealHostBridge, hub: &ServiceHub, intel_bl:
         .expect("1-arg brightness_set");
     assert_eq!(edp_set["connector"], json!("eDP-1"));
     assert_eq!(edp_set["percent"], json!(60));
+    let bl_path = intel_bl.join("brightness");
+    let bl_deadline = Instant::now() + Duration::from_secs(1);
+    while std::fs::read_to_string(&bl_path)
+        .ok()
+        .as_deref()
+        .map(str::trim)
+        != Some("600")
+        && Instant::now() < bl_deadline
+    {
+        thread::sleep(Duration::from_millis(5));
+    }
     assert_eq!(
-        std::fs::read_to_string(intel_bl.join("brightness"))
+        std::fs::read_to_string(&bl_path)
             .expect("read mock sysfs")
             .trim(),
         "600"

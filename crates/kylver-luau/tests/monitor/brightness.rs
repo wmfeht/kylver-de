@@ -260,3 +260,86 @@ fn check_bar_output_bindings(mgr: &mut ExtensionManager) {
         Some("DP-1")
     );
 }
+
+#[test]
+fn brightness_slider_holds_optimistic_value_against_stale_events_during_drag() {
+    let bridge = Arc::new(MonitorMockBridge::new(
+        MonitorMockState::mixed_three_outputs(),
+    ));
+    let mut mgr = load_monitor_extension(Arc::clone(&bridge));
+
+    // Start dragging DP-1 slider from 55% down to 30%.
+    dispatch_or_panic(&mut mgr, "select_monitor", json!({ "index": 2 }));
+    dispatch_or_panic(
+        &mut mgr,
+        "brightness_change",
+        json!({ "value": 30, "phase": "move" }),
+    );
+    let panel = render_panel_or_panic(&mut mgr, "DP-1");
+    let slider = find_slider(&panel, "brightness_slider:DP-1").expect("DP-1 slider");
+    assert_eq!(slider.value, 30.0);
+
+    // Stale compositor.brightness event reporting 55% arrives mid-drag -> must NOT snap back.
+    let _ = mgr.deliver_event(
+        "compositor.brightness",
+        json!({
+            "brightness_by_connector": {
+                "DP-1": { "available": true, "percent": 55, "backend": { "kind": "ddc-ci", "bus": 7 } }
+            }
+        }),
+    );
+    let panel_after_stale = render_panel_or_panic(&mut mgr, "DP-1");
+    let slider_after_stale =
+        find_slider(&panel_after_stale, "brightness_slider:DP-1").expect("DP-1 slider");
+    assert_eq!(
+        slider_after_stale.value, 30.0,
+        "stale backend readback must not snap slider back during drag"
+    );
+
+    // Commit at 28%; stale 55% still ignored, matching 28% accepted and clears hold.
+    dispatch_or_panic(
+        &mut mgr,
+        "brightness_commit",
+        json!({ "value": 28, "phase": "up" }),
+    );
+    let _ = mgr.deliver_event(
+        "compositor.brightness",
+        json!({
+            "brightness_by_connector": {
+                "DP-1": { "available": true, "percent": 55, "backend": { "kind": "ddc-ci", "bus": 7 } }
+            }
+        }),
+    );
+    let panel_after_commit = render_panel_or_panic(&mut mgr, "DP-1");
+    assert_eq!(
+        find_slider(&panel_after_commit, "brightness_slider:DP-1")
+            .expect("slider")
+            .value,
+        28.0
+    );
+
+    // Matching echo clears hold so a subsequent genuine external change to 60% applies.
+    let _ = mgr.deliver_event(
+        "compositor.brightness",
+        json!({
+            "brightness_by_connector": {
+                "DP-1": { "available": true, "percent": 28, "backend": { "kind": "ddc-ci", "bus": 7 } }
+            }
+        }),
+    );
+    let _ = mgr.deliver_event(
+        "compositor.brightness",
+        json!({
+            "brightness_by_connector": {
+                "DP-1": { "available": true, "percent": 60, "backend": { "kind": "ddc-ci", "bus": 7 } }
+            }
+        }),
+    );
+    let panel_external = render_panel_or_panic(&mut mgr, "DP-1");
+    assert_eq!(
+        find_slider(&panel_external, "brightness_slider:DP-1")
+            .expect("slider")
+            .value,
+        60.0
+    );
+}

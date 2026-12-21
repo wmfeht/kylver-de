@@ -14,8 +14,9 @@
 //!   - Per-connector brightness cache with 30 s on-demand refresh TTL (no unconditional background
 //!     polling while idle) and 1.5 s post-write readback holdoff to eliminate slider flicker during
 //!     rapid drags.
-//!   - Per-bus coalesced latest-value writer (`tokio::sync::watch`) with 150 ms debounce,
-//!     guaranteeing at most one in-flight `ddcutil` command per physical I2C bus.
+//!   - Per-device async coalescing/throttled writer ensuring at most one write in flight per
+//!     device, live intermediate updates during drags, and immediate flush after slow DDC/CI
+//!     writes finish.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
@@ -32,7 +33,7 @@ use kylver_protocol::ipc::OutputSummary;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::io::AsyncReadExt;
-use tokio::sync::{Mutex as AsyncMutex, Notify, watch};
+use tokio::sync::{Mutex as AsyncMutex, Notify};
 
 mod backlight;
 mod detection;
@@ -44,6 +45,7 @@ mod provider;
 mod refresh;
 mod transport;
 mod upower;
+mod write_queue;
 mod writes;
 
 pub use backlight::*;
@@ -54,6 +56,7 @@ pub use outputs::*;
 pub use provider::*;
 pub use transport::*;
 pub use upower::*;
+pub use write_queue::*;
 
 const SYSFS_BACKLIGHT_ROOT: &str = "/sys/class/backlight";
 const SYSFS_LEDS_ROOT: &str = "/sys/class/leds";
@@ -79,8 +82,11 @@ pub const DEFAULT_BRIGHTNESS_CACHE_TTL: Duration = Duration::from_secs(30);
 /// optimistic slider updates (1.5 seconds).
 pub const DEFAULT_BRIGHTNESS_WRITE_HOLDOFF: Duration = Duration::from_millis(1_500);
 
-/// Default per-bus write debounce interval coalescing rapid slider drags (150 ms).
-pub const DEFAULT_BRIGHTNESS_WRITE_DEBOUNCE: Duration = Duration::from_millis(150);
+/// Default per-bus DDC/CI write throttle interval coalescing rapid slider drags (30 ms).
+pub const DEFAULT_BRIGHTNESS_WRITE_DEBOUNCE: Duration = Duration::from_millis(30);
+
+/// Default per-device sysfs backlight write throttle interval (25 ms).
+pub const DEFAULT_SYSFS_WRITE_DEBOUNCE: Duration = Duration::from_millis(25);
 
 /// Default write debounce interval for standalone per-monitor DDC/CI slider coalescing (250 ms).
 pub const DEFAULT_MONITOR_WRITE_DEBOUNCE: Duration = Duration::from_millis(250);
@@ -94,10 +100,23 @@ struct ConnectorEntry {
     info: DisplayBrightnessInfo,
     last_refreshed: Option<Instant>,
     last_write_at: Option<Instant>,
+    last_enqueued_gen: u64,
 }
 
-struct BusWorker {
-    tx: watch::Sender<Option<(u64, u32)>>,
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum WriteDeviceKey {
+    DdcBus(u32),
+    Sysfs(String),
+}
+
+struct DeviceQueue {
+    inner: BrightnessWriteQueue,
+    latest_gen: u64,
+}
+
+struct DeviceWorker {
+    queue: Arc<Mutex<DeviceQueue>>,
+    notify: Arc<Notify>,
     handle: tokio::task::JoinHandle<()>,
 }
 
@@ -116,7 +135,7 @@ struct ServiceState {
     write_debounce: Duration,
     offline: bool,
     runtime_handle: Option<tokio::runtime::Handle>,
-    workers: BTreeMap<u32, BusWorker>,
+    workers: BTreeMap<WriteDeviceKey, DeviceWorker>,
     bus_locks: BTreeMap<u32, Arc<AsyncMutex<()>>>,
     in_flight_refreshes: BTreeSet<String>,
     refresh_tasks: Vec<tokio::task::JoinHandle<()>>,
@@ -265,22 +284,30 @@ impl MonitorBrightnessServiceInner {
     }
 
     fn prune_unused_workers_locked(guard: &mut ServiceState) {
-        let active_buses: BTreeSet<u32> = guard
-            .entries
-            .values()
-            .filter_map(|entry| match entry.info.backend {
-                BrightnessBackend::DdcCi { bus } => Some(bus),
-                BrightnessBackend::Sysfs { .. } | BrightnessBackend::Unavailable => None,
-            })
-            .collect();
-        let stale: Vec<u32> = guard
+        let mut active_buses = BTreeSet::new();
+        let mut active_sysfs = BTreeSet::new();
+        for entry in guard.entries.values() {
+            match &entry.info.backend {
+                BrightnessBackend::DdcCi { bus } => {
+                    active_buses.insert(*bus);
+                }
+                BrightnessBackend::Sysfs { device } => {
+                    active_sysfs.insert(device.clone());
+                }
+                BrightnessBackend::Unavailable => {}
+            }
+        }
+        let stale: Vec<WriteDeviceKey> = guard
             .workers
             .keys()
-            .copied()
-            .filter(|bus| !active_buses.contains(bus))
+            .filter(|key| match key {
+                WriteDeviceKey::DdcBus(bus) => !active_buses.contains(bus),
+                WriteDeviceKey::Sysfs(device) => !active_sysfs.contains(device),
+            })
+            .cloned()
             .collect();
-        for bus in stale {
-            if let Some(worker) = guard.workers.remove(&bus) {
+        for key in stale {
+            if let Some(worker) = guard.workers.remove(&key) {
                 worker.handle.abort();
             }
         }
@@ -296,8 +323,8 @@ impl Drop for MonitorBrightnessServiceInner {
 
 /// Asynchronous per-connector brightness service supporting internal sysfs backlights and
 /// external DDC/CI displays with on-demand 30 s TTL caching (zero idle polling), 1.5 s post-write
-/// readback holdoff, and per-bus coalesced writes (`150 ms` debounce, at most one in-flight
-/// `ddcutil` command per I2C bus).
+/// readback holdoff, and per-device async coalesced writes (at most one in-flight write per
+/// device).
 #[derive(Clone)]
 pub struct MonitorBrightnessService {
     inner: Arc<MonitorBrightnessServiceInner>,
@@ -488,6 +515,7 @@ impl MonitorBrightnessService {
                         info,
                         last_refreshed: Some(Instant::now()),
                         last_write_at: None,
+                        last_enqueued_gen: 0,
                     },
                 );
                 true
