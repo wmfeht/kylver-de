@@ -1,0 +1,211 @@
+// SPDX-License-Identifier: MIT
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
+
+use kylver_protocol::automation::{
+    Environment, ErrorCode, Hello, HelloRequest, Isolation, Limits, Operation, OutcomeStrength,
+    Reply, Request, VERSION,
+};
+use serde::Serialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use crate::{journal, readiness};
+
+static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
+const HISTORY_LIMIT: usize = 256;
+
+pub struct Session {
+    deadline: Instant,
+    opened: bool,
+    dry_run: bool,
+    journal: bool,
+    history: HashMap<String, [u8; 32]>,
+}
+
+impl Session {
+    pub fn new(deadline: Instant) -> Self {
+        Self {
+            deadline,
+            opened: false,
+            dry_run: false,
+            journal: false,
+            history: HashMap::new(),
+        }
+    }
+
+    pub fn dispatch(&mut self, value: Value) -> Reply {
+        let id = match &value["id"] {
+            v @ Value::Number(_) => v.clone(),
+            Value::String(s) if s.len() <= 128 => Value::String(s.clone()),
+            _ => Value::Null,
+        };
+        if self.expired() {
+            return revoked(id);
+        }
+        if ["scenario", "fixture", "fault", "tick", "host"]
+            .iter()
+            .any(|key| value.get(key).is_some())
+        {
+            return unsupported(id);
+        }
+        if id.is_null() {
+            return Reply::failure(Value::Null, ErrorCode::InvalidArgument, "invalid id");
+        }
+        let Ok(request) = serde_json::from_value::<Request>(value) else {
+            return unsupported(id);
+        };
+        if request.op == Operation::Hello {
+            return self.open(request);
+        }
+        if !self.opened {
+            return Reply::failure(id, ErrorCode::Denied, "hello required");
+        }
+        let dry_run = self.dry_run || request.args.get("dry_run") == Some(&Value::Bool(true));
+        let mut reply = self.route(request.op, request.args, id);
+        if self.expired() {
+            return revoked(reply.id);
+        }
+        if self.journal && journal::record(request.op, dry_run, &reply).is_err() {
+            reply
+                .fields
+                .insert("journal_error".into(), Value::Bool(true));
+        }
+        reply
+    }
+
+    fn expired(&self) -> bool {
+        Instant::now() >= self.deadline
+    }
+
+    fn remaining(&self) -> u64 {
+        self.deadline
+            .saturating_duration_since(Instant::now())
+            .as_secs()
+            .max(1)
+    }
+
+    fn open(&mut self, request: Request) -> Reply {
+        let id = request.id;
+        if self.opened {
+            return Reply::failure(id, ErrorCode::Denied, "session already open");
+        }
+        let Ok(hello) = serde_json::from_value::<HelloRequest>(Value::Object(request.args)) else {
+            return Reply::failure(id, ErrorCode::InvalidArgument, "invalid hello");
+        };
+        if hello.version != VERSION {
+            return Reply::failure(id, ErrorCode::UnsupportedVersion, "unsupported version");
+        }
+        self.opened = true;
+        self.dry_run = hello.dry_run;
+        self.journal = hello.journal;
+        success(
+            id,
+            Hello {
+                version: VERSION,
+                session: format!(
+                    "s{}-{}",
+                    std::process::id(),
+                    NEXT_SESSION.fetch_add(1, Ordering::Relaxed)
+                ),
+                environment: Environment::Live,
+                isolation: Isolation::LocalUnconfined,
+                max_outcome_strength: OutcomeStrength::Accepted,
+                limits: Limits::default(),
+                granted: Vec::new(),
+                expires_in_s: self.remaining(),
+                delivery_modes: Vec::new(),
+            },
+        )
+    }
+
+    fn route(&mut self, op: Operation, args: serde_json::Map<String, Value>, id: Value) -> Reply {
+        if args.get("dry_run").is_some_and(|v| !v.is_boolean()) {
+            return Reply::failure(id, ErrorCode::InvalidArgument, "invalid dry_run");
+        }
+        if op == Operation::DoctorAutomation {
+            if args.keys().any(|key| key != "dry_run") {
+                return Reply::failure(id, ErrorCode::InvalidArgument, "invalid doctor request");
+            }
+            return success(id, readiness::report(self.remaining()));
+        }
+        if op == Operation::HarnessReplay
+            || args.get("route").and_then(Value::as_str) == Some("compositor")
+        {
+            return unsupported(id);
+        }
+        if op.is_mutation()
+            && let Err(code) = self.remember(op, &args)
+        {
+            return Reply::failure(id, code, "invalid mutation identity");
+        }
+        let mut reply = Reply::failure(id, ErrorCode::Denied, "no active grant");
+        if op.is_mutation() {
+            reply.fields.insert("delivered".into(), Value::Bool(false));
+        }
+        reply
+    }
+
+    fn remember(
+        &mut self,
+        op: Operation,
+        args: &serde_json::Map<String, Value>,
+    ) -> Result<(), ErrorCode> {
+        let Some(key) = args.get("request_id").and_then(Value::as_str) else {
+            return Ok(());
+        };
+        if key.is_empty() || key.len() > 128 {
+            return Err(ErrorCode::InvalidArgument);
+        }
+        let bytes = serde_json::to_vec(&(op, args)).map_err(|_| ErrorCode::Internal)?;
+        let digest: [u8; 32] = Sha256::digest(bytes).into();
+        if let Some(prior) = self.history.get(key) {
+            return if *prior == digest {
+                Ok(())
+            } else {
+                Err(ErrorCode::RequestConflict)
+            };
+        }
+        if self.history.len() == HISTORY_LIMIT {
+            return Err(ErrorCode::Unavailable);
+        }
+        self.history.insert(key.to_owned(), digest);
+        Ok(())
+    }
+}
+
+fn success(id: Value, payload: impl Serialize) -> Reply {
+    match json!(payload) {
+        Value::Object(fields) => Reply::success(id, fields),
+        _ => Reply::failure(id, ErrorCode::Internal, "invalid reply"),
+    }
+}
+
+fn unsupported(id: Value) -> Reply {
+    Reply::failure(id, ErrorCode::Unsupported, "unsupported live operation")
+}
+
+fn revoked(id: Value) -> Reply {
+    Reply::failure(id, ErrorCode::Revoked, "session expired")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expired_session_loses_even_diagnostic_access() {
+        let mut session = Session::new(Instant::now() + crate::SESSION_LIFETIME);
+        assert!(
+            session
+                .dispatch(json!({"id":1,"op":"hello","version":1}))
+                .ok
+        );
+        session.deadline = Instant::now();
+        let reply = session.dispatch(json!({"id":2,"op":"doctor.automation"}));
+        assert_eq!(reply.error.expect("expired").code, ErrorCode::Revoked);
+        assert!(reply.fields.is_empty());
+    }
+}

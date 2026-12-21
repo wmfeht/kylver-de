@@ -48,6 +48,7 @@ pkgbase = kylver-de
 	optdepends = vulkan-virtio: hardware-accelerated Vulkan (virgl/Venus) inside QEMU VMs
 	optdepends = vulkan-swrast: software Vulkan (llvmpipe) fallback for headless or QEMU testing
 	provides = kylver
+	provides = kylver-broker
 	provides = kylver-portal
 	provides = kylver-shell
 	provides = kylver-settings

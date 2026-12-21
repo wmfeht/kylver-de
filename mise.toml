@@ -166,16 +166,16 @@ description = "Run all local pre-push quality checks"
 depends = ["fmt", "compile", "clippy", "doc", "test", "deny", "typos", "luau-check"]
 
 [tasks.build]
-description = "Build release binaries for kylver, kylver-portal, kylver-shell, kylver-settings, and kylverctl"
-run = "cargo build --release -p kylver -p kylver-portal -p kylver-shell -p kylver-settings -p kylverctl"
+description = "Build release binaries for kylver, kylver-broker, kylver-portal, kylver-shell, kylver-settings, and kylverctl"
+run = "cargo build --release -p kylver -p kylver-broker -p kylver-portal -p kylver-shell -p kylver-settings -p kylverctl"
 
 [tasks."build:debug"]
-description = "Build debug binaries for kylver, kylver-portal, kylver-shell, kylver-settings, and kylverctl"
-run = "cargo build -p kylver -p kylver-portal -p kylver-shell -p kylver-settings -p kylverctl"
+description = "Build debug binaries for kylver, kylver-broker, kylver-portal, kylver-shell, kylver-settings, and kylverctl"
+run = "cargo build -p kylver -p kylver-broker -p kylver-portal -p kylver-shell -p kylver-settings -p kylverctl"
 
 [tasks."build:release"]
-description = "Build release binaries for kylver, kylver-portal, kylver-shell, kylver-settings, and kylverctl"
-run = "cargo build --release -p kylver -p kylver-portal -p kylver-shell -p kylver-settings -p kylverctl"
+description = "Build release binaries for kylver, kylver-broker, kylver-portal, kylver-shell, kylver-settings, and kylverctl"
+run = "cargo build --release -p kylver -p kylver-broker -p kylver-portal -p kylver-shell -p kylver-settings -p kylverctl"
 
 [tasks."run:debug"]
 description = "Build and run debug kylver + kylver-shell + kylver-settings (auto-detects DRM on VT or nested in a desktop session)"

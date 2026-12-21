@@ -112,7 +112,9 @@ Package `/tmp/kylver-stage` with your distro's package manager and install that 
 - **From a display manager:** After a system package install above, select **Kylver** in GDM / SDDM / greetd.
 - **From a Linux TTY:** Run `kylver --session` (works with either a local or system install).
 
-When `systemd --user` is available, Kylver starts `kylver-session.target` (`kylver.service`, `kylver-shell.service`, and `xdg-desktop-portal-kylver.service`); otherwise it falls back cleanly to standalone supervision (`--no-systemd`).
+When `systemd --user` is available, Kylver starts `kylver-session.target` (`kylver.service`, `kylver-shell.service`, `kylver-broker.service`, and `xdg-desktop-portal-kylver.service`). Otherwise it uses standalone supervision (`--no-systemd`).
+
+The automation broker listens on `$XDG_RUNTIME_DIR/kylver-broker.sock` for the current user. Sessions expire after two minutes. Readiness checks are available with zero grants. Live inspection, capture and actions remain denied until trusted consent is available. Opt-in journals store timestamps, broker call numbers, operations, rehearsal flags and outcomes under `$XDG_STATE_HOME/kylver-broker` (default `~/.local/state/kylver-broker`). At 1 MiB the broker stops appending and reports `journal_error`. Run `kylver-broker --clear-journal` to delete the journal.
 
 ```bash
 # Verify binaries, Vulkan/seat readiness, systemd/D-Bus units, assets, and live IPC
@@ -167,7 +169,7 @@ mise run test-compositor
 # Run the offline Rune shell/bar/widget development harness
 mise run harness
 
-# Build release binaries (kylver, kylver-portal, kylver-shell, kylver-settings, kylverctl)
+# Build release binaries (kylver, kylver-broker, kylver-portal, kylver-shell, kylver-settings, kylverctl)
 mise run build
 ```
 

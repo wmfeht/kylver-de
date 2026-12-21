@@ -1,0 +1,14 @@
+[Unit]
+Description=Kylver Desktop Automation Broker
+PartOf=kylver-session.target
+BindsTo=kylver.service
+After=kylver.service kylver-shell.service
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/kylver-broker
+Restart=on-failure
+RestartSec=1s
+UMask=0077
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX

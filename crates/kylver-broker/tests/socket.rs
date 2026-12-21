@@ -1,0 +1,222 @@
+// SPDX-License-Identifier: MIT
+
+use std::fs::{self, Permissions};
+use std::io::{BufReader, Write};
+use std::net::Shutdown;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::process::{Child, Command};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use kylver_protocol::automation::{MAX_REPLY_BYTES, MAX_REQUEST_BYTES, read_frame, write_frame};
+use serde_json::{Value, json};
+
+const BIN: &str = env!("CARGO_BIN_EXE_kylver-broker");
+
+struct Broker {
+    child: Child,
+    directory: tempfile::TempDir,
+}
+
+impl Drop for Broker {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Broker {
+    fn start() -> Self {
+        let directory = tempfile::Builder::new()
+            .permissions(Permissions::from_mode(0o700))
+            .tempdir()
+            .expect("runtime");
+        let child = Command::new(BIN)
+            .env("XDG_RUNTIME_DIR", directory.path())
+            .env("XDG_STATE_HOME", directory.path())
+            .env(
+                "DBUS_SESSION_BUS_ADDRESS",
+                "unix:path=/nonexistent/kylver-test-no-bus",
+            )
+            .spawn()
+            .expect("start broker");
+        Self { child, directory }
+    }
+
+    fn connect(&self) -> Client {
+        let socket = self.directory.path().join("kylver-broker.sock");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(stream) = UnixStream::connect(&socket) {
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .expect("timeout");
+                return Client(BufReader::new(stream));
+            }
+            assert!(Instant::now() < deadline, "broker failed to bind");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn journal(&self) -> PathBuf {
+        self.directory.path().join("kylver-broker/journal.jsonl")
+    }
+}
+
+struct Client(BufReader<UnixStream>);
+
+impl Client {
+    fn request(&mut self, value: Value) -> Value {
+        write_frame(self.0.get_mut(), &value, MAX_REQUEST_BYTES).expect("send request");
+        self.receive()
+    }
+
+    fn receive(&mut self) -> Value {
+        read_frame(&mut self.0, MAX_REPLY_BYTES)
+            .expect("reply")
+            .expect("connected")
+    }
+
+    fn closed(&mut self) {
+        assert!(
+            read_frame::<Value>(&mut self.0, MAX_REPLY_BYTES)
+                .expect("read")
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn sessions_never_accept_self_grants_or_scenario_commands() {
+    let broker = Broker::start();
+    let mut client = broker.connect();
+    let hello =
+        json!({"id":1, "op":"hello", "version":1, "request":["inspect","foreground_input"]});
+    let session = client.request(hello.clone());
+    assert_eq!(session["environment"], "live");
+    assert_eq!(session["isolation"], "local-unconfined");
+    assert_eq!(session["granted"], json!([]));
+    assert_eq!(
+        fs::metadata(broker.directory.path().join("kylver-broker.sock"))
+            .expect("bound")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    for op in [
+        "desktop.snapshot",
+        "ui.inspect",
+        "ui.act",
+        "ui.screenshot",
+        "image.read",
+        "window.manage",
+        "desktop.manage",
+        "input.perform",
+        "sequence",
+    ] {
+        let denied = client.request(json!({"op":op,"id":2, "granted":["inspect"],"dry_run":true}));
+        assert_eq!(denied["error"]["code"], "denied");
+    }
+    for command in [
+        json!({"scenario":"unsafe", "host":"offline"}),
+        json!({"id":3, "op":"tick"}),
+        json!({"id":4, "op":"input.perform","route":"compositor"}),
+        json!({"id":5,"op":"harness.replay"}),
+        json!({"id":6,"op":"ui.inspect","fixture":"rich"}),
+    ] {
+        assert_eq!(client.request(command)["error"]["code"], "unsupported");
+    }
+    assert_eq!(client.request(hello.clone())["error"]["code"], "denied");
+    let mut other = broker.connect();
+    assert_eq!(
+        other.request(json!({"op":"ui.inspect","id":1}))["error"]["code"],
+        "denied"
+    );
+    assert_ne!(other.request(hello)["session"], session["session"]);
+    assert!(!broker.journal().exists());
+}
+
+#[test]
+fn journal_only_records_allowed_metadata_and_rehearsal_cannot_be_weakened() {
+    let broker = Broker::start();
+    let mut client = broker.connect();
+    let hello = json!({"id":1,"op":"hello","version":1,"journal":true,"dry_run":true,"client_name":"CANARY"});
+    assert_eq!(client.request(hello)["ok"], true);
+    let readiness = client.request(json!({"id":2,"op":"doctor.automation"}));
+    assert_eq!(readiness["windows"], json!([]));
+    assert_eq!(readiness["atspi_bus"], false);
+    assert_eq!(readiness["foreground_input"], false);
+    assert_eq!(readiness["physical_abort"], false);
+    let action = json!({"id":3,"op":"ui.act","request_id":"CANARY","ref":"CANARY","dry_run":false,"value":"CANARY"});
+    let refused = client.request(action.clone());
+    assert_eq!(refused["delivered"], false);
+    assert_eq!(refused["error"]["code"], "denied");
+    assert!(!refused.to_string().contains("CANARY"));
+    assert_eq!(client.request(action), refused);
+    let conflict = client.request(json!({"id":5,"op":"input.perform","request_id":"CANARY"}));
+    assert_eq!(conflict["error"]["code"], "request_conflict");
+    let path = broker.journal();
+    assert_eq!(
+        path.metadata().expect("journal").permissions().mode() & 0o777,
+        0o600
+    );
+    let lines = fs::read_to_string(&path).expect("journal");
+    assert!(!lines.contains("CANARY"));
+    let entries: Vec<Value> = lines
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("entry"))
+        .collect();
+    assert_eq!(entries.len(), 4);
+    assert_eq!(entries[0]["kind"], "observe");
+    assert_eq!(entries[1]["kind"], "refuse");
+    assert_eq!(entries[1]["dry_run"], true);
+    assert_eq!(entries[3]["reason"], "request_conflict");
+    let status = Command::new(BIN)
+        .arg("--clear-journal")
+        .env("XDG_STATE_HOME", broker.directory.path())
+        .status()
+        .expect("clear");
+    assert!(status.success());
+    assert!(!path.exists());
+    let sentinel = broker.directory.path().join("sentinel");
+    fs::write(&sentinel, "intact").expect("sentinel");
+    symlink(&sentinel, &path).expect("journal symlink");
+    let report = client.request(json!({"id":7,"op":"doctor.automation"}));
+    assert_eq!(report["ok"], true);
+    assert_eq!(report["journal_error"], true);
+    assert_eq!(fs::read_to_string(sentinel).expect("read"), "intact");
+}
+
+#[test]
+fn malformed_frames_are_recoverable_and_fatal_errors_close_the_session() {
+    let broker = Broker::start();
+    let mut client = broker.connect();
+    client
+        .0
+        .get_mut()
+        .write_all(b"{broken}\n")
+        .expect("write malformed");
+    assert_eq!(client.receive()["error"]["code"], "malformed_frame");
+    let unsupported = client.request(json!({"op":"hello","id":1,"version":0}));
+    assert_eq!(unsupported["error"]["code"], "unsupported_version");
+    client.closed();
+    let mut client = broker.connect();
+    client
+        .0
+        .get_mut()
+        .write_all(&vec![b' '; MAX_REQUEST_BYTES + 1])
+        .expect("oversized");
+    assert_eq!(client.receive()["error"]["code"], "frame_too_large");
+    client.closed();
+    let mut client = broker.connect();
+    client
+        .0
+        .get_mut()
+        .write_all(br#"{"op":"hello","id":1,"version":1}"#)
+        .expect("partial");
+    client.0.get_mut().shutdown(Shutdown::Write).expect("eof");
+    client.closed();
+}

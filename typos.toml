@@ -41,6 +41,7 @@ CLL = "CLL"
 LOD = "LOD"
 
 [default.extend-identifiers]
+WRONLY = "WRONLY"
 PNGs = "PNGs"
 # FFmpeg audio output label, PipeWire buffer fields, Vulkan semaphores.
 aout = "aout"

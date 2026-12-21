@@ -1,0 +1,113 @@
+// SPDX-License-Identifier: MIT
+
+mod journal;
+mod readiness;
+mod session;
+
+use std::env;
+use std::io::{self, BufReader, Read};
+use std::os::unix::fs::MetadataExt;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, ensure};
+use kylver_protocol::automation::{
+    ErrorCode, FrameError, MAX_REPLY_BYTES, MAX_REQUEST_BYTES, Reply, read_frame, write_frame,
+};
+use kylver_protocol::ipc::{bind_listener, verify_peer_uid};
+use serde_json::Value;
+
+use session::Session;
+
+const MAX_CLIENTS: usize = 16;
+const SESSION_LIFETIME: Duration = Duration::from_secs(120);
+
+fn main() -> Result<()> {
+    let mut args = env::args_os().skip(1);
+    if let Some(option) = args.next() {
+        ensure!(
+            option == "--clear-journal" && args.next().is_none(),
+            "usage: kylver-broker [--clear-journal]"
+        );
+        return journal::clear();
+    }
+    let runtime =
+        PathBuf::from(env::var_os("XDG_RUNTIME_DIR").context("missing runtime directory")?);
+    private_directory(&runtime)?;
+    let listener = bind_listener(&runtime.join("kylver-broker.sock"))?;
+    let slots = Arc::new(());
+    for client in listener.incoming() {
+        let stream = client?;
+        if Arc::strong_count(&slots) > MAX_CLIENTS || verify_peer_uid(&stream).is_err() {
+            continue;
+        }
+        let guard = slots.clone();
+        std::thread::Builder::new().spawn(move || {
+            let _slot = guard;
+            let _ = serve(stream);
+        })?;
+    }
+    Ok(())
+}
+
+fn private_directory(path: &Path) -> Result<()> {
+    let meta = path.symlink_metadata()?;
+    ensure!(
+        path.is_absolute()
+            && meta.is_dir()
+            && meta.uid() == rustix::process::geteuid().as_raw()
+            && meta.mode() & 0o777 == 0o700,
+        "expected a private directory"
+    );
+    Ok(())
+}
+
+struct Reader<'a> {
+    stream: &'a UnixStream,
+    deadline: Instant,
+}
+
+impl Read for Reader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        self.stream.set_read_timeout(Some(remaining))?;
+        self.stream.read(buf)
+    }
+}
+
+fn serve(stream: UnixStream) -> Result<()> {
+    let deadline = Instant::now() + SESSION_LIFETIME;
+    let mut session = Session::new(deadline);
+    let mut reader = BufReader::new(Reader {
+        stream: &stream,
+        deadline,
+    });
+    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+    loop {
+        let reply = match read_frame::<Value>(&mut reader, MAX_REQUEST_BYTES) {
+            Ok(Some(value)) => session.dispatch(value),
+            Ok(None) => return Ok(()),
+            Err(FrameError::Io(e)) => return Err(e.into()),
+            Err(FrameError::TooLarge) => {
+                Reply::failure(Value::Null, ErrorCode::FrameTooLarge, "request too large")
+            }
+            Err(FrameError::Malformed) => {
+                Reply::failure(Value::Null, ErrorCode::MalformedFrame, "malformed request")
+            }
+        };
+        write_frame(&mut &stream, &reply, MAX_REPLY_BYTES)?;
+        if reply.error.is_some_and(|error| {
+            matches!(
+                error.code,
+                ErrorCode::FrameTooLarge | ErrorCode::UnsupportedVersion | ErrorCode::Revoked
+            )
+        }) {
+            return Ok(());
+        }
+    }
+}
