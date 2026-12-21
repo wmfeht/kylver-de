@@ -1172,6 +1172,16 @@ impl InputConfigStore {
         }
     }
 
+    /// Loads and validates a single user `input.toml` override file without ignoring errors.
+    ///
+    /// Returns `Ok(None)` when `path` does not exist.
+    ///
+    /// # Errors
+    /// Returns [`TokenError::Io`] or [`TokenError::InvalidToml`] if reading or parsing fails.
+    pub fn load_user_override(path: &Path) -> Result<Option<InputConfigOverride>, TokenError> {
+        read_override_if_exists(path)
+    }
+
     /// Returns the primary configured system defaults path, if any.
     #[must_use]
     pub fn system_path(&self) -> Option<&Path> {

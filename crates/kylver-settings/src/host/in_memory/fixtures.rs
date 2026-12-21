@@ -7,7 +7,9 @@ use kylver_services::ShellConfig;
 use kylver_tokens::{SemanticTokens, ThemeSnapshot, ThemeTone, ThemeWallpaperSelection};
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::host::{HdrSettingsSnapshot, NotificationsRuntimeStatus, default_bar_layout};
+use crate::host::{
+    ConfigHealth, HdrSettingsSnapshot, NotificationsRuntimeStatus, default_bar_layout,
+};
 
 mod audio;
 mod desktop;
@@ -23,24 +25,19 @@ pub(super) fn initial_state() -> InMemoryInner {
     shell_config.bar.layout = Some(default_bar_layout());
     shell_config.notifications.muted_apps = vec!["Discord".to_owned(), "Slack".to_owned()];
 
-    let extensions = desktop::extensions();
-    let pinned_items = desktop::pinned_items();
-    let decorations = desktop::decorations();
-    let initial_tokens = SemanticTokens::default();
-
     InMemoryInner {
         theme_snapshot: ThemeSnapshot {
-            tokens: initial_tokens,
+            tokens: SemanticTokens::default(),
             revision: 1,
             active_preset: kylver_services::DEFAULT_PRESET_NAME.to_owned(),
             wallpaper_config: ThemeWallpaperSelection::default(),
         },
         catalog,
         shell_config,
-        pinned_items,
+        pinned_items: desktop::pinned_items(),
         keybinds: KeybindOverrides::default(),
-        extensions,
-        decorations,
+        extensions: desktop::extensions(),
+        decorations: desktop::decorations(),
         active_layout: "kylver.master".to_owned(),
         bar_hidden: false,
         stay_awake: false,
@@ -93,5 +90,7 @@ pub(super) fn initial_state() -> InMemoryInner {
         fail_ddc_set: None,
         async_brightness_errors: Vec::new(),
         held_brightness_targets: BTreeSet::new(),
+        config_health: ConfigHealth::default(),
+        backup_reset_calls: Vec::new(),
     }
 }

@@ -126,6 +126,38 @@ fn shell_config_layers_for_env_and_save_atomic_protect_system_path() {
 }
 
 #[test]
+fn load_layered_with_errors_reports_malformed_and_invalid_layers() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sys_path = dir.path().join("system/shell.toml");
+    let user_path = dir.path().join("user/shell.toml");
+    let missing_path = dir.path().join("user/missing.toml");
+    fs::create_dir_all(sys_path.parent().expect("sys parent")).expect("mkdir sys");
+    fs::create_dir_all(user_path.parent().expect("user parent")).expect("mkdir user");
+
+    fs::write(&sys_path, "[bar]\nfloating = true\n").expect("write sys");
+    assert!(
+        ShellConfig::inspect_user_file(&missing_path)
+            .expect("missing")
+            .is_none()
+    );
+
+    fs::write(&user_path, "[bar]\nfloating_margin_x = 31.0\n[broken\n").expect("write broken");
+    let loaded = ShellConfig::load_layered_with_errors(&[sys_path.clone(), user_path.clone()])
+        .expect("load_layered_with_errors");
+    assert!(loaded.config.bar.floating);
+    assert_eq!(loaded.errors.len(), 1);
+    assert_eq!(loaded.errors[0].path, user_path);
+    assert!(!loaded.errors[0].message.is_empty());
+    assert!(ShellConfig::inspect_user_file(&user_path).is_err());
+
+    fs::write(&user_path, "[idle]\ndim_secs = 90\n").expect("write alias user");
+    let inspected = ShellConfig::inspect_user_file(&user_path)
+        .expect("inspect alias")
+        .expect("some");
+    assert_eq!(inspected.idle.screensaver_secs, 90);
+}
+
+#[test]
 fn load_layered_canonicalizes_idle_and_lock_alias_overrides() {
     let dir = tempfile::tempdir().expect("tempdir");
     let sys_path = dir.path().join("system/shell.toml");

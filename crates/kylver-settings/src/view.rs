@@ -7,10 +7,11 @@ use kylver_kit::{IconName, KylverLook, bounded_scroll_with_bar};
 use rune::{Color, Cursor, Cx, DragAutoScroll, El, ScrollSpec, TextStyle, Tx, col, el, row, text};
 
 use crate::controls::{
-    BadgeTone, SCROLLBAR_EDGE_INSET, SCROLLBAR_END_INSET, badge_pill, body_font, page_title_font,
-    panel_border, row_desc_font, row_title_font, scaled_font, search_field, section_heading_font,
-    settings_bar_look,
+    BadgeTone, SCROLLBAR_EDGE_INSET, SCROLLBAR_END_INSET, action_button, badge_pill, body_font,
+    danger_action_button, mono_font, page_title_font, panel_border, row_desc_font, row_title_font,
+    scaled_font, search_field, section_heading_font, settings_bar_look,
 };
+use crate::host::ConfigFileKind;
 use crate::pages;
 use crate::state::{NAV_GROUPS, NavEntry, SettingsPage, SettingsState};
 
@@ -335,6 +336,85 @@ fn prepend_banners(state: &SettingsState, look: &KylverLook, content: &mut Vec<E
                 ),
         );
     }
+
+    for &kind in state.page.config_files().iter().rev() {
+        if let Some((path, message)) = state.config_health.error_for(kind) {
+            content.insert(
+                0,
+                config_error_banner(look, kind, &path.display().to_string(), message),
+            );
+        }
+    }
+}
+
+fn config_error_banner(look: &KylverLook, kind: ConfigFileKind, path: &str, message: &str) -> El {
+    let c = &look.kit.c;
+    let key_base = format!("settings-config-error-{}", kind.as_str());
+    let title = format!(
+        "Malformed {} \u{2014} edits blocked until repaired",
+        kind.file_name()
+    );
+    let actions = row()
+        .gap(8.0)
+        .pt(4.0)
+        .items_center()
+        .child(action_button(
+            look,
+            format!("{key_base}-open"),
+            "Open file",
+            Some(IconName::FileText),
+            false,
+            false,
+            move |s, _| s.open_config_file(kind),
+        ))
+        .child(action_button(
+            look,
+            format!("{key_base}-retry"),
+            "Retry",
+            Some(IconName::Refresh),
+            false,
+            false,
+            move |s, _| s.retry_config_file(kind),
+        ))
+        .child(danger_action_button(
+            look,
+            format!("{key_base}-backup-reset"),
+            "Back up & Reset",
+            Some(IconName::Trash),
+            false,
+            move |s, _| s.backup_and_reset_config(kind),
+        ));
+
+    col()
+        .key(key_base)
+        .w_full()
+        .mb(16.0)
+        .px(14.0)
+        .py(12.0)
+        .gap(6.0)
+        .radius(look.round(8.0))
+        .fill(c.warning.bg)
+        .border(1.0, c.warning.border)
+        .child(
+            row()
+                .gap(8.0)
+                .items_center()
+                .child(look.icon_el(IconName::Warning, 16.0, c.warning.fg))
+                .child(text(title).font(row_title_font(look)).color(c.warning.fg)),
+        )
+        .child(
+            text(path.to_owned())
+                .font(mono_font(look))
+                .color(c.text_base)
+                .wrap(),
+        )
+        .child(
+            text(message.to_owned())
+                .font(row_desc_font(look))
+                .color(c.warning.fg)
+                .wrap(),
+        )
+        .child(actions)
 }
 
 fn page_body(state: &SettingsState, look: &KylverLook, content: Vec<El>) -> El {

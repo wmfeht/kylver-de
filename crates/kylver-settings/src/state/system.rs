@@ -6,6 +6,7 @@ use kylver_services::{EditorTarget, LidCloseAction, NewAutostartSpec, PowerButto
 use rune::TextEdit;
 
 use super::SettingsState;
+use crate::host::ConfigFileKind;
 
 impl SettingsState {
     // ── Page 7: System & Integrations ─────────────────────────────────────────
@@ -153,6 +154,20 @@ impl SettingsState {
     /// "keybinds")` or `None` for all).
     pub fn reset_defaults(&mut self, scope: Option<&str>) {
         self.bar_widget_drag.cancel();
+        let guarded = match scope {
+            Some("bar" | "launcher" | "notifications") => {
+                self.guard_config_write(ConfigFileKind::Shell)
+            }
+            Some("keybinds") => self.guard_config_write(ConfigFileKind::Keybinds),
+            None => {
+                self.guard_config_write(ConfigFileKind::Shell)
+                    && self.guard_config_write(ConfigFileKind::Keybinds)
+            }
+            _ => true,
+        };
+        if !guarded {
+            return;
+        }
         let label = scope.unwrap_or("all");
         self.record_host_result(
             self.host.reset_defaults(scope),

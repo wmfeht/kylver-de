@@ -3,6 +3,7 @@
 use serde_json::Value;
 
 use super::SettingsState;
+use crate::host::ConfigFileKind;
 
 impl SettingsState {
     pub(super) fn reconcile_extension_selection(&mut self) {
@@ -17,6 +18,9 @@ impl SettingsState {
 
     /// Updates a single extension setting value via the host.
     pub fn update_extension_setting(&mut self, id: &str, key: &str, value: Value) {
+        if !self.guard_config_write(ConfigFileKind::Shell) {
+            return;
+        }
         self.record_host_result(self.host.update_extension_setting(id, key, value), None);
         self.refresh_from_host();
     }
@@ -51,6 +55,9 @@ impl SettingsState {
 
     /// Enables or disables shell extension `id`.
     pub fn set_extension_enabled(&mut self, id: &str, enabled: bool) {
+        if !self.guard_config_write(ConfigFileKind::Shell) {
+            return;
+        }
         self.record_host_result(self.host.set_extension_enabled(id, enabled), None);
         self.refresh_from_host();
     }

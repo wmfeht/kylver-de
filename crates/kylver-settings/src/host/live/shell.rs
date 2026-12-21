@@ -1,25 +1,23 @@
 // SPDX-License-Identifier: MIT
 
+use crate::host::config_health::ConfigFileKind;
 use crate::host::{HostResult, LiveSettingsHost, PinnedItemSummary, format_theme_display_name};
 use kylver_protocol::ipc::{BarAction, ControlRequest, ControlResponse, LauncherAction};
 use kylver_services::{CommandHistoryStore, PinEntry, PinStore, ShellConfig};
 use kylver_tokens::ThemeTone;
 
 pub(in crate::host) fn shell_config(host: &LiveSettingsHost) -> ShellConfig {
-    let layers = host.service_paths.shell_config_layers();
-    if layers.is_empty() {
-        ShellConfig::default()
-    } else {
-        ShellConfig::load_layered(&layers).unwrap_or_default()
-    }
+    host.load_shell_config_tracked()
 }
 
 pub(in crate::host) fn save_shell_config(host: &LiveSettingsHost, cfg: &ShellConfig) -> HostResult {
     let Some(path) = host.service_paths.shell_config.as_deref() else {
         return Err("Could not determine shell.toml path".to_owned());
     };
+    host.guard_config_write(ConfigFileKind::Shell)?;
     cfg.save_atomic(path)
         .map_err(|err| format!("Failed to save shell.toml: {err}"))?;
+    host.record_saved(crate::host::live::config_guard::SavedConfig::Shell(cfg));
     let _ = host.send_ipc(&ControlRequest::ShellReload);
     Ok(())
 }
@@ -32,8 +30,14 @@ pub(in crate::host) fn save_theme_variant(
     let Some(path) = host.service_paths.shell_config.as_deref() else {
         return Err("Could not determine shell.toml path".to_owned());
     };
-    ShellConfig::save_theme_variant(path, slug, tone)
-        .map_err(|err| format!("Failed to save shell theme variant: {err}"))?;
+    host.guard_config_write(ConfigFileKind::Shell)?;
+    ShellConfig::save_theme_variant(path, slug, tone).map_err(|err| {
+        format!(
+            "Failed to save shell theme variant ({}): {err}",
+            path.display()
+        )
+    })?;
+    let _ = host.load_shell_config_tracked();
     // ShellReload also reloads theme.toml, which would cancel a live theme preview.
     let _ = host.shell_action("reload-shell-config", Vec::new());
     Ok(())

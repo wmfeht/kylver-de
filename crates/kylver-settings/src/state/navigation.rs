@@ -3,6 +3,7 @@
 use kylver_kit::IconName;
 
 use super::SettingsState;
+use crate::host::ConfigFileKind;
 use crate::pages;
 
 /// Logical left-rail navigation section grouping related [`SettingsPage`]s.
@@ -238,6 +239,28 @@ impl SettingsPage {
     #[must_use]
     pub const fn title(self) -> &'static str {
         self.title_and_key().0
+    }
+
+    #[must_use]
+    pub const fn config_files(self) -> &'static [ConfigFileKind] {
+        match self {
+            Self::Appearance
+            | Self::Bar
+            | Self::Launcher
+            | Self::Notifications
+            | Self::Extensions
+            | Self::PowerLock => &[ConfigFileKind::Shell],
+            Self::Keybinds => &[ConfigFileKind::Keybinds],
+            Self::Input => &[ConfigFileKind::Input],
+            Self::AppSync => &[ConfigFileKind::Sync],
+            Self::System => &[ConfigFileKind::Shell, ConfigFileKind::Keybinds],
+            Self::Displays
+            | Self::Audio
+            | Self::Network
+            | Self::Bluetooth
+            | Self::Startup
+            | Self::About => &[],
+        }
     }
 
     /// Stable canonical slug key used for UI element keys, navigation, and reset scopes.

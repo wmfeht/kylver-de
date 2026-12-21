@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+use crate::host::config_health::ConfigFileKind;
 use crate::host::{HostResult, KylverSettingsHost, LiveSettingsHost};
 use kylver_protocol::ipc::{
     ControlRequest, ControlResponse, SyncCommand, SyncPreviewReport, SyncRunReport,
@@ -10,6 +11,7 @@ use kylver_tokens::ThemeTone;
 use serde_json::Value;
 
 pub(in crate::host) fn sync_status(host: &LiveSettingsHost) -> SyncStatusSnapshot {
+    host.refresh_sync_config_health();
     if let Some(snapshot) = shell_sync_status(host) {
         return snapshot;
     }
@@ -20,6 +22,7 @@ pub(in crate::host) fn sync_status(host: &LiveSettingsHost) -> SyncStatusSnapsho
 pub(in crate::host) fn sync_plugin_descriptors(
     host: &LiveSettingsHost,
 ) -> Vec<SyncPluginDescriptor> {
+    host.refresh_sync_config_health();
     let _ = host.sync_service.reload_config();
     let mut descriptors = host.sync_service.plugin_descriptors();
     if let Some(snapshot) = shell_sync_status(host) {
@@ -42,6 +45,7 @@ pub(in crate::host) fn sync_plugin_descriptors(
 }
 
 pub(in crate::host) fn sync_set_enabled(host: &LiveSettingsHost, enabled: bool) -> HostResult {
+    host.guard_config_write(ConfigFileKind::Sync)?;
     host.update_config(
         host.sync_service.set_enabled(enabled),
         "Failed to update sync enabled state",
@@ -49,6 +53,7 @@ pub(in crate::host) fn sync_set_enabled(host: &LiveSettingsHost, enabled: bool) 
 }
 
 pub(in crate::host) fn sync_set_auto(host: &LiveSettingsHost, auto_sync: bool) -> HostResult {
+    host.guard_config_write(ConfigFileKind::Sync)?;
     host.update_config(
         host.sync_service.set_auto_sync(auto_sync),
         "Failed to update auto-sync setting",
@@ -145,6 +150,7 @@ pub(in crate::host) fn sync_revert(
 }
 
 pub(in crate::host) fn sync_reload_plugins(host: &LiveSettingsHost) -> HostResult {
+    host.refresh_sync_config_health();
     match host.try_sync_ipc(SyncCommand::Reload) {
         SyncIpcOutcome::ShellError(msg) => Err(msg),
         SyncIpcOutcome::Ok(_) | SyncIpcOutcome::Unavailable => {
@@ -225,17 +231,19 @@ fn shell_sync_status(host: &LiveSettingsHost) -> Option<SyncStatusSnapshot> {
 }
 
 impl LiveSettingsHost {
-    fn update_config<T>(
+    fn update_config(
         &self,
-        result: Result<T, impl std::fmt::Display>,
+        result: Result<kylver_services::SyncConfig, impl std::fmt::Display>,
         context: &str,
     ) -> HostResult {
-        result.map_err(|err| format!("{context}: {err}"))?;
+        let saved = result.map_err(|err| format!("{context}: {err}"))?;
+        self.record_saved(crate::host::live::config_guard::SavedConfig::Sync(&saved));
         self.notify_shell_sync_reload();
         Ok(())
     }
 
     fn update_sync(&self, change: Change<'_>) -> HostResult {
+        self.guard_config_write(ConfigFileKind::Sync)?;
         match self.try_sync_ipc(change.command()) {
             SyncIpcOutcome::Ok(_) => Ok(()),
             SyncIpcOutcome::ShellError(msg) => Err(msg),
@@ -300,23 +308,38 @@ impl<'a> Change<'a> {
         match self {
             Self::GlobalTone(tone) => service
                 .set_global_tone(tone)
-                .map(|_| None)
+                .map(|cfg| {
+                    host.record_saved(crate::host::live::config_guard::SavedConfig::Sync(&cfg));
+                    None
+                })
                 .map_err(|err| format!("Failed to update global theme tone: {err}")),
             Self::Mode(id, mode) => service
                 .set_target_mode(id, mode)
-                .map(|_| Some(id))
+                .map(|cfg| {
+                    host.record_saved(crate::host::live::config_guard::SavedConfig::Sync(&cfg));
+                    Some(id)
+                })
                 .map_err(|err| format!("Failed to update target mode for `{id}`: {err}")),
             Self::Tone(id, tone) => service
                 .set_target_tone(id, tone)
-                .map(|_| Some(id))
+                .map(|cfg| {
+                    host.record_saved(crate::host::live::config_guard::SavedConfig::Sync(&cfg));
+                    Some(id)
+                })
                 .map_err(|err| format!("Failed to update target tone for `{id}`: {err}")),
             Self::Setting(id, key, value) => service
                 .set_target_setting(id, key, value)
-                .map(|_| Some(id))
+                .map(|cfg| {
+                    host.record_saved(crate::host::live::config_guard::SavedConfig::Sync(&cfg));
+                    Some(id)
+                })
                 .map_err(|err| format!("Failed to update `{key}` for `{id}`: {err}")),
             Self::Reset(id) => service
                 .reset_target_settings(id)
-                .map(|_| Some(id))
+                .map(|cfg| {
+                    host.record_saved(crate::host::live::config_guard::SavedConfig::Sync(&cfg));
+                    Some(id)
+                })
                 .map_err(|err| format!("Failed to reset settings for `{id}`: {err}")),
         }
     }

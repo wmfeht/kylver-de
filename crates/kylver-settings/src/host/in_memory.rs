@@ -16,14 +16,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
 use crate::host::{
-    DecorationPackSummary, DisplaysSnapshot, ExtensionSettingsDescriptor, HdrSettingsSnapshot,
-    InputConfigSnapshot, NetworkSettingsSnapshot, NotificationsRuntimeStatus, PinnedItemSummary,
-    PowerLockSnapshot, ThemeCatalogEntry,
+    ConfigFileKind, ConfigFileStatus, ConfigHealth, DecorationPackSummary, DisplaysSnapshot,
+    ExtensionSettingsDescriptor, HdrSettingsSnapshot, InputConfigSnapshot, NetworkSettingsSnapshot,
+    NotificationsRuntimeStatus, PinnedItemSummary, PowerLockSnapshot, ThemeCatalogEntry,
 };
 
 pub(super) mod audio;
 pub(super) mod autostart;
 pub(super) mod bluetooth;
+pub(super) mod config_guard;
 pub(super) mod decorations;
 pub(super) mod displays;
 pub(super) mod extensions;
@@ -92,6 +93,8 @@ struct InMemoryInner {
     fail_ddc_set: Option<String>,
     async_brightness_errors: Vec<(Option<String>, String)>,
     held_brightness_targets: BTreeSet<Option<String>>,
+    config_health: ConfigHealth,
+    backup_reset_calls: Vec<ConfigFileKind>,
 }
 
 /// Deterministic in-memory [`super::KylverSettingsHost`] pre-populated with realistic fixtures for
@@ -321,5 +324,23 @@ impl InMemorySettingsHost {
         } else {
             g.held_brightness_targets.remove(&target);
         }
+    }
+
+    pub fn set_config_file_status(&self, kind: ConfigFileKind, status: ConfigFileStatus) {
+        self.lock().config_health.set(kind, status);
+    }
+
+    #[must_use]
+    pub fn backup_reset_calls(&self) -> Vec<ConfigFileKind> {
+        self.lock().backup_reset_calls.clone()
+    }
+}
+
+impl InMemoryInner {
+    pub(super) fn guard_config_write(&self, kind: ConfigFileKind) -> super::HostResult {
+        if let Some(err) = self.config_health.write_guard_error(kind) {
+            return Err(err);
+        }
+        Ok(())
     }
 }
