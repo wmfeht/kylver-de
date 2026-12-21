@@ -37,7 +37,7 @@ use super::{
     transforms::{logical_to_physical_scanout_rect, map_smithay_transform},
 };
 use crate::{
-    backend::scene::{CURSOR_HEIGHT, CURSOR_WIDTH, StageBSceneHost},
+    backend::scene::{CURSOR_HEIGHT, CURSOR_WIDTH, StageBSceneHost, non_scanout_occluder_blocker},
     capture::{CAPTURE_HUD_PANEL_KEY, CAPTURE_OVERLAY_PANEL_KEY},
     color_management::{
         SurfaceColorDescription, SurfaceColorRange, SurfacePrimaries, SurfaceTransferFunction,
@@ -401,6 +401,11 @@ fn collect_window_scanout_candidates(
         }
         if let Some(candidate) = build_window_scanout_candidate(input, win_id, &pose) {
             candidates.push(candidate);
+        } else if !candidates.is_empty()
+            && let Some(blocker) =
+                non_scanout_occluder_blocker(&pose, input.logical_rect, input.caps)
+        {
+            blockers.push(blocker);
         }
     }
     candidates

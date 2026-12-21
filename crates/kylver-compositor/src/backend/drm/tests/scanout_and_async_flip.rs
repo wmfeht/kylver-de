@@ -146,6 +146,145 @@ fn evaluate_drm_multi_plane_scanout_blocks_with_session_locked_when_locked() {
     );
 }
 
+fn settle_reconciler_springs(state: &mut crate::state::KylverState) {
+    for _ in 0..240 {
+        if !state.reconciler.reconcile(&state.core, 1.0 / 60.0) {
+            break;
+        }
+    }
+}
+
+fn init_dmabuf_scanout_state(
+    display: &smithay::reexports::wayland_server::Display<crate::state::KylverState>,
+    size: kylver_core::Size,
+) -> (crate::state::KylverState, kylver_core::OutputId) {
+    let mut state = crate::state::KylverState::new(
+        display.handle(),
+        "test-drm-shm-dialog-scanout".to_owned(),
+        size,
+        false,
+        None,
+        None,
+        None,
+    )
+    .expect("init KylverState");
+    let advertised = state.init_dmabuf_from_vulkan(
+        &[kylver_gpu::DrmFormatModifier {
+            fourcc: DRM_FORMAT_XRGB8888,
+            modifier: DRM_FORMAT_MOD_LINEAR,
+            sampleable: true,
+            renderable: true,
+        }],
+        None,
+        None,
+    );
+    assert!(advertised, "zwp_linux_dmabuf_v1 must advertise XRGB8888");
+    let output_id = state.outputs.primary_output().expect("primary output").id;
+    (state, output_id)
+}
+
+#[test]
+fn evaluate_drm_multi_plane_scanout_blocks_non_modal_shm_dialog_above_fullscreen_dmabuf() {
+    use kylver_core::{Rect, Size};
+    use kylver_gpu::{
+        DirectScanoutFallbackReason, MemfdPanelHost, MultiPlaneScanoutDecision, OverlayBlockerKind,
+        VulkanHostContext,
+    };
+    use smithay::reexports::wayland_server::Display;
+
+    use super::wayland_harness::ConnectedTestClient;
+    use crate::{backend::scene::StageBSceneHost, state::KylverState};
+
+    let Ok(ctx) = VulkanHostContext::new_headless_fallback() else {
+        return;
+    };
+    let panel_host = MemfdPanelHost::new(ctx);
+    let scene = StageBSceneHost::new(panel_host.context()).expect("StageBSceneHost");
+    let mut display = Display::<KylverState>::new().expect("display");
+    let size = Size::new(1280, 720);
+    let (mut state, output_id) = init_dmabuf_scanout_state(&display, size);
+    let logical_rect = Rect::new(0.0, 0.0, 1280.0, 720.0);
+    let mut caps = linear_xrgb_scanout_caps();
+    caps.output_size = size;
+    let eval = |state: &KylverState| {
+        evaluate_drm_multi_plane_scanout(MultiPlaneScanoutEvalInput {
+            state,
+            scene: &scene,
+            panel_host: &panel_host,
+            output_id,
+            logical_rect,
+            pointer_on_this_output: false,
+            caps: &caps,
+            overlay_planes: &[],
+        })
+    };
+
+    let mut client = ConnectedTestClient::connect(&mut display, &mut state);
+    let comp = client.state.compositor.clone().expect("wl_compositor");
+    let game_surf = comp.create_surface(&client.qh, ());
+    let (_game_xdg, game_tl) = client.create_toplevel(&game_surf);
+    game_tl.set_title("Fullscreen Game".to_owned());
+    game_tl.set_fullscreen(None);
+    game_surf.commit();
+    client.pump(&mut display, &mut state);
+
+    let (_dmabuf_file, _dmabuf_params, dmabuf) =
+        client.create_dmabuf_buffer((1280, 720), DRM_FORMAT_XRGB8888);
+    game_surf.attach(Some(&dmabuf), 0, 0);
+    game_surf.damage_buffer(0, 0, 1280, 720);
+    game_surf.commit();
+    client.pump(&mut display, &mut state);
+    settle_reconciler_springs(&mut state);
+
+    let game_id = state.core.window_order()[0];
+    let game_wl_surface = state.windows[&game_id]
+        .wl_surface()
+        .expect("game wl_surface");
+    let info = super::super::scanout_eval::inspect_surface_scanout_info(&game_wl_surface)
+        .expect("committed dmabuf scanout info");
+    let buffer_id = state
+        .lookup_client_buffer_id(&info.wl_buffer)
+        .expect("committed dmabuf ClientBufferId");
+    let expected = MultiPlaneScanoutDecision::DirectScanout {
+        window_id: game_id,
+        buffer_id: buffer_id.0,
+        format: ScanoutFormatModifier::new(DRM_FORMAT_XRGB8888, DRM_FORMAT_MOD_LINEAR),
+        allow_async_flip: false,
+        overlays: Vec::new(),
+    };
+    assert_eq!(eval(&state), expected);
+
+    let (dialog_surf, _dialog_xdg, _dialog_tl, _dialog_role) =
+        client.create_dialog_toplevel(&game_tl, "Open File");
+    client.pump(&mut display, &mut state);
+    let (_shm_file, _shm_pool, shm_buf) = client.create_shm_buffer(c"drm-scanout-dialog");
+    dialog_surf.attach(Some(&shm_buf), 0, 0);
+    dialog_surf.damage_buffer(0, 0, 64, 64);
+    dialog_surf.commit();
+    client.pump(&mut display, &mut state);
+    settle_reconciler_springs(&mut state);
+
+    let dialog_id = state.core.focused_window().expect("dialog window mapped");
+    assert_ne!(dialog_id, game_id);
+    assert!(state.core.window(game_id).expect("game").fullscreen);
+    assert!(!state.modal_windows.contains(&dialog_id));
+    assert!(state.core.has_dialog_parents());
+    assert_eq!(
+        eval(&state),
+        MultiPlaneScanoutDecision::Composite {
+            reason: DirectScanoutFallbackReason::ObstructedByOverlay(
+                OverlayBlockerKind::ShellPanel,
+            ),
+        }
+    );
+
+    dialog_surf.attach(None, 0, 0);
+    dialog_surf.commit();
+    client.pump(&mut display, &mut state);
+    settle_reconciler_springs(&mut state);
+    assert_eq!(eval(&state), expected);
+}
+
 #[test]
 fn drm_async_flip_guards_block_vrr_inactive_rotated_overlays_damage_clips_and_modifier_changes() {
     use smithay::utils::Transform;

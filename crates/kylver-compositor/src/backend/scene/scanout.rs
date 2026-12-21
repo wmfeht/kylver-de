@@ -298,28 +298,26 @@ fn build_scanout_candidate(
     })
 }
 
-fn push_non_scanout_occluder_blocker(
-    ctx: &ScanoutEvalContext<'_>,
-    win_id: WindowId,
+pub(crate) fn non_scanout_occluder_blocker(
     pose: &WindowPose,
-    has_candidate_below: bool,
-    blockers: &mut Vec<OverlayBlocker>,
-) {
+    logical_rect: Rect,
+    caps: &OutputScanoutCaps,
+) -> Option<OverlayBlocker> {
     let visible =
         !pose.hidden && pose.opacity > 0.01 && pose.rect.width > 0.0 && pose.rect.height > 0.0;
-    if !visible || !(has_candidate_below || ctx.state.is_elevated_dialog(win_id)) {
-        return;
+    if !visible {
+        return None;
     }
     let local_rect = Rect::new(
-        pose.rect.x - ctx.logical_rect.x,
-        pose.rect.y - ctx.logical_rect.y,
+        pose.rect.x - logical_rect.x,
+        pose.rect.y - logical_rect.y,
         pose.rect.width,
         pose.rect.height,
     );
-    blockers.push(opaque_blocker(
+    Some(opaque_blocker(
         OverlayBlockerKind::ShellPanel,
-        logical_to_physical_scanout_rect(local_rect, ctx.caps),
-    ));
+        logical_to_physical_scanout_rect(local_rect, caps),
+    ))
 }
 
 fn collect_ordered_scanout_windows(
@@ -388,14 +386,11 @@ impl StageBSceneHost {
             }
             if let Some(candidate) = build_scanout_candidate(self, ctx, win_id, pose) {
                 self.scanout_candidates_scratch.push(candidate);
-            } else {
-                push_non_scanout_occluder_blocker(
-                    ctx,
-                    win_id,
-                    pose,
-                    !self.scanout_candidates_scratch.is_empty(),
-                    &mut self.scanout_blockers_scratch,
-                );
+            } else if !self.scanout_candidates_scratch.is_empty()
+                && let Some(blocker) =
+                    non_scanout_occluder_blocker(pose, ctx.logical_rect, ctx.caps)
+            {
+                self.scanout_blockers_scratch.push(blocker);
             }
         }
         self.scanout_ordered_scratch = ordered;
