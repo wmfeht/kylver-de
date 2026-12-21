@@ -43,7 +43,8 @@ const ADD_OUTPUT_SCOPED_META: SearchMeta = SearchMeta::new(
 
 fn add_profile_matches(state: &SettingsState, query: &SearchQuery) -> bool {
     state.hdr_add_profile_open
-        && (ADD_INSTALLED_APP_META.matches(query) || ADD_OUTPUT_SCOPED_META.matches(query))
+        && ((!state.hdr_installed_apps.is_empty() && ADD_INSTALLED_APP_META.matches(query))
+            || ADD_OUTPUT_SCOPED_META.matches(query))
 }
 
 fn any_rule_matches(state: &SettingsState, query: &SearchQuery) -> bool {

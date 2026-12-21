@@ -223,12 +223,7 @@ fn resize_step_row(state: &SettingsState) -> El {
     );
     option_row(
         look,
-        RowSpec::new(
-            "keybinds-resize-step",
-            "Window resize step",
-            "Logical pixel increment applied per keyboard resize step (16–160 px).",
-        )
-        .overridden(overridden),
+        RESIZE_STEP_META.row_spec().overridden(overridden),
         stepper,
     )
 }
@@ -239,15 +234,7 @@ fn numbered_workspaces_row(look: &KylverLook) -> El {
         .items_center()
         .child(keycap_pill(look, "Mod + 1..9, 0"))
         .child(keycap_pill(look, "Mod + Shift + 1..9, 0"));
-    option_row(
-        look,
-        RowSpec::new(
-            "keybinds-numbered-workspaces",
-            "Numbered workspaces (1–10)",
-            "Mod+1–0 switches workspace. Add Shift to move a window or, on scroll, Ctrl to move a column.",
-        ),
-        summary,
-    )
+    option_row(look, NUMBERED_WORKSPACES_META.row_spec(), summary)
 }
 
 fn lockscreen_keys_row(state: &SettingsState) -> El {
@@ -257,12 +244,9 @@ fn lockscreen_keys_row(state: &SettingsState) -> El {
         policy.allow_audio_keys || policy.allow_media_keys || policy.allow_brightness_keys;
     switch_row(
         look,
-        RowSpec::new(
-            "keybinds-lockscreen-hardware-keys",
-            "Allow media & brightness keys on lock screen",
-            "Permit volume, mute, media transport, and backlight keys while the session is locked.",
-        )
-        .overridden(!policy.is_default()),
+        LOCKSCREEN_KEYS_META
+            .row_spec()
+            .overridden(!policy.is_default()),
         checked,
         |s, enabled, _| {
             s.cancel_recording_keybind();

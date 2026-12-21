@@ -142,13 +142,41 @@ const TEMPERATURE_META: SearchMeta = SearchMeta::new(
     "night light color temperature kelvin warm amber daylight",
 );
 
+fn backlight_description(available: bool, device: Option<&str>) -> std::borrow::Cow<'static, str> {
+    match (available, device) {
+        (true, Some(dev)) => {
+            std::borrow::Cow::Owned(format!("Internal panel backlight via {dev} (1–100%)."))
+        }
+        (true, None) => std::borrow::Cow::Borrowed(BACKLIGHT_META.description),
+        (false, _) => std::borrow::Cow::Borrowed(
+            "No kernel sysfs backlight interface detected for this panel.",
+        ),
+    }
+}
+
+fn backlight_matches(state: &SettingsState, query: &SearchQuery) -> bool {
+    let backlight = &state.displays.backlight;
+    let dev = if backlight.available {
+        backlight.device.as_deref().unwrap_or("")
+    } else {
+        ""
+    };
+    let status = if backlight.available {
+        ""
+    } else {
+        "Backlight unavailable"
+    };
+    let desc = backlight_description(backlight.available, backlight.device.as_deref());
+    BACKLIGHT_META.matches_with(query, &[dev, status, desc.as_ref()])
+}
+
 fn selected_brightness_matches(
     state: &SettingsState,
     sel: &OutputSummary,
     query: &SearchQuery,
 ) -> bool {
     if sel.internal {
-        return BACKLIGHT_META.matches(query);
+        return backlight_matches(state, query);
     }
     let meta = if state.displays.ddc_brightness.contains_key(&sel.name) {
         DDC_META
@@ -164,7 +192,7 @@ pub(super) fn brightness_matches_query(
     query: &SearchQuery,
 ) -> bool {
     let Some(sel) = selected else {
-        return state.displays.backlight.available && BACKLIGHT_META.matches(query);
+        return state.displays.backlight.available && backlight_matches(state, query);
     };
     if selected_brightness_matches(state, sel, query) {
         return true;
@@ -185,7 +213,7 @@ fn other_brightness_matches(
     query: &SearchQuery,
 ) -> bool {
     if other.internal {
-        state.displays.backlight.available && BACKLIGHT_META.matches(query)
+        state.displays.backlight.available && backlight_matches(state, query)
     } else {
         state.displays.ddc_brightness.contains_key(&other.name) && DDC_META.matches(query)
     }
@@ -313,11 +341,7 @@ fn internal_backlight_row(state: &SettingsState, connector: &str, indented: bool
     let device = backlight.device.as_deref();
     let row_key = format!("displays-backlight-{connector}");
     let title = format!("{connector} brightness (Built-in)");
-    let desc = match (available, device) {
-        (true, Some(dev)) => format!("Internal panel backlight via {dev} (1–100%)."),
-        (true, None) => "Internal panel sysfs backlight brightness (1–100%).".to_owned(),
-        (false, _) => "No kernel sysfs backlight interface detected for this panel.".to_owned(),
-    };
+    let desc = backlight_description(available, device);
     let control = if available {
         keyed_slider_control(
             state,

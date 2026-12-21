@@ -624,3 +624,47 @@ fn issue_351_about_and_displays_dynamic_search_gates() {
             .is_some()
     );
 }
+
+#[test]
+fn issue_351_backlight_dynamic_device_and_unavailable_search() {
+    let (_host, mut rt) = open_page(SettingsPage::Displays);
+    let _ = rt.update_state(|state, _| {
+        state.select_display("eDP-1");
+        state.displays.backlight.available = true;
+        state.displays.backlight.device = Some("intel_backlight".to_owned());
+        state.search_query.replace_text("intel_backlight");
+        true
+    });
+    assert!(rt.inspect_state(|s| s.page_matches_search(SettingsPage::Displays)));
+    let _ = step_expect_frame(&mut rt, "backlight live device search");
+    assert!(
+        rt.runtime()
+            .find("settings-row-title-displays-backlight-eDP-1")
+            .is_some()
+    );
+
+    let _ = rt.update_state(|state, _| {
+        state.search_query.replace_text("Backlight unavailable");
+        true
+    });
+    assert!(rt.inspect_state(|s| !s.page_matches_search(SettingsPage::Displays)));
+
+    let _ = rt.update_state(|state, _| {
+        state.displays.backlight.available = false;
+        state.displays.backlight.device = Some("stale_backlight".to_owned());
+        true
+    });
+    assert!(rt.inspect_state(|s| s.page_matches_search(SettingsPage::Displays)));
+    let _ = step_expect_frame(&mut rt, "backlight unavailable search");
+    assert!(
+        rt.runtime()
+            .find("settings-row-title-displays-backlight-eDP-1")
+            .is_some()
+    );
+
+    let _ = rt.update_state(|state, _| {
+        state.search_query.replace_text("stale_backlight");
+        true
+    });
+    assert!(rt.inspect_state(|s| !s.page_matches_search(SettingsPage::Displays)));
+}

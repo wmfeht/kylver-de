@@ -69,21 +69,18 @@ const UNAVAILABLE_META: SearchMeta = SearchMeta::new(
     "Could not reach org.bluez on the system D-Bus. Start the bluetooth service and retry.",
     SEARCH_KEYWORDS,
 );
+const NO_ADAPTER_META: SearchMeta = SearchMeta::new(
+    "bluetooth-no-adapter",
+    "No Bluetooth adapter detected",
+    "BlueZ is running, but no local Bluetooth controller was found. Check hardware switches or USB dongles.",
+    SEARCH_KEYWORDS,
+);
 
 const ADAPTER_METAS: &[SearchMeta] = &[
     ADAPTER_SUMMARY_META,
     ADAPTER_POWER_META,
     DISCOVERABLE_META,
     DISCOVERY_META,
-];
-const ALL_STATIC_METAS: &[SearchMeta] = &[
-    ADAPTER_SUMMARY_META,
-    ADAPTER_POWER_META,
-    DISCOVERABLE_META,
-    DISCOVERY_META,
-    PAIRED_META,
-    NEARBY_META,
-    POWERED_OFF_META,
 ];
 
 #[must_use]
@@ -96,11 +93,20 @@ pub fn matches_query(state: &SettingsState, query: &SearchQuery) -> bool {
     if query.is_empty() {
         return true;
     }
-    if !state.bluetooth.available || state.bluetooth.default_adapter().is_none() {
+    if !state.bluetooth.available {
         return UNAVAILABLE_META.matches(query);
     }
-    ALL_STATIC_METAS.iter().any(|meta| meta.matches(query))
-        || adapter_or_device_matches(state, query)
+    let Some(adapter) = state.bluetooth.default_adapter() else {
+        return NO_ADAPTER_META.matches(query);
+    };
+    let static_match = if adapter.powered {
+        ADAPTER_METAS.iter().any(|meta| meta.matches(query))
+            || PAIRED_META.matches(query)
+            || NEARBY_META.matches(query)
+    } else {
+        ADAPTER_METAS.iter().any(|meta| meta.matches(query)) || POWERED_OFF_META.matches(query)
+    };
+    static_match || adapter_or_device_matches(state, query)
 }
 
 fn adapter_or_device_matches(state: &SettingsState, query: &SearchQuery) -> bool {
@@ -254,17 +260,12 @@ fn append_powered_off(state: &SettingsState, query: &SearchQuery, out: &mut Vec<
 
 fn unavailable_view(service_available: bool, look: &KylverLook) -> Vec<El> {
     let c = &look.kit.c;
-    let (title, subtitle) = if !service_available {
-        (
-            "BlueZ daemon unavailable",
-            "Could not reach org.bluez on the system D-Bus. Start the bluetooth service and retry.",
-        )
+    let meta = if !service_available {
+        UNAVAILABLE_META
     } else {
-        (
-            "No Bluetooth adapter detected",
-            "BlueZ is running, but no local Bluetooth controller was found. Check hardware switches or USB dongles.",
-        )
+        NO_ADAPTER_META
     };
+    let (title, subtitle) = (meta.label, meta.description);
 
     let icon_tile = el()
         .key("bluetooth-unavailable-icon")
@@ -1254,6 +1255,70 @@ mod tests {
             ..BluetoothDevice::default()
         };
         assert_ne!(device_key_suffix(&hci0), device_key_suffix(&hci1));
+    }
+
+    #[test]
+    fn search_parity_for_powered_state_and_unavailable_variants() {
+        let host: Arc<dyn KylverSettingsHost> = Arc::new(InMemorySettingsHost::new());
+        let mut state = SettingsState::new(host, SettingsPage::Bluetooth);
+        let mut menu_layer = Vec::new();
+
+        for q in ["Bluetooth is turned off", "turned"] {
+            let matched = matches_search(&state, q);
+            state.search_query.replace_text(q);
+            let rendered = build(&state, &mut menu_layer);
+            assert!(!matched, "powered-on Bluetooth must not match `{q}`");
+            assert_eq!(matched, !rendered.is_empty(), "parity mismatch for `{q}`");
+        }
+
+        state.bluetooth_set_powered(false);
+        for q in ["Bluetooth is turned off", "turned"] {
+            let matched = matches_search(&state, q);
+            state.search_query.replace_text(q);
+            let rendered = build(&state, &mut menu_layer);
+            assert!(matched, "powered-off Bluetooth must match `{q}`");
+            assert_eq!(matched, !rendered.is_empty(), "parity mismatch for `{q}`");
+        }
+
+        state.bluetooth = BluetoothSnapshot::default();
+        for (q, expected) in [
+            ("BlueZ daemon unavailable", true),
+            ("org.bluez", true),
+            ("No Bluetooth adapter detected", false),
+            ("dongles", false),
+        ] {
+            let matched = matches_search(&state, q);
+            state.search_query.replace_text(q);
+            let rendered = build(&state, &mut menu_layer);
+            assert_eq!(matched, expected, "unavailable matches_search(`{q}`)");
+            assert_eq!(
+                matched,
+                !rendered.is_empty(),
+                "unavailable parity mismatch for `{q}`"
+            );
+        }
+
+        state.bluetooth = BluetoothSnapshot {
+            available: true,
+            adapters: Vec::new(),
+            devices: Vec::new(),
+        };
+        for (q, expected) in [
+            ("No Bluetooth adapter detected", true),
+            ("dongles", true),
+            ("BlueZ daemon unavailable", false),
+            ("org.bluez", false),
+        ] {
+            let matched = matches_search(&state, q);
+            state.search_query.replace_text(q);
+            let rendered = build(&state, &mut menu_layer);
+            assert_eq!(matched, expected, "no-adapter matches_search(`{q}`)");
+            assert_eq!(
+                matched,
+                !rendered.is_empty(),
+                "no-adapter parity mismatch for `{q}`"
+            );
+        }
     }
 
     #[test]
