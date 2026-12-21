@@ -845,6 +845,14 @@ export type BackgroundEntry = {
 	file_size: number?,
 }
 
+export type WallpaperDirsInfo = {
+	dirs: { string },
+	user_dirs: { string },
+	primary_dir: string?,
+	can_choose_image: boolean,
+	can_open_folder: boolean,
+}
+
 export type ShellThemeModule = {
 	tokens: () -> JsonObject,
 	on_change: (cb: TopicCallback?) -> (),
@@ -853,6 +861,9 @@ export type ShellThemeModule = {
 	current: () -> ThemeCurrent,
 	backgrounds: (opts: BackgroundsOpts?) -> { BackgroundEntry },
 	current_background: () -> string?,
+	wallpaper_dirs: () -> WallpaperDirsInfo,
+	choose_wallpaper_image: () -> JsonValue,
+	open_wallpaper_folder: () -> JsonValue,
 	wallpaper_mode: () -> string,
 	set_wallpaper_mode: (mode: string) -> JsonValue,
 	apply: (slug: string) -> JsonValue,

@@ -46,12 +46,17 @@ impl ServiceHub {
         let theme_paths = self.inner.theme.watched_paths().to_vec();
         let mut theme_targets = file_watch_targets(&theme_paths);
         theme_targets.extend(dir_watch_targets(self.inner.theme.themes_dirs()));
-        theme_targets.extend(dir_watch_targets(self.inner.theme.wallpaper_dirs()));
         self.watch(theme_targets, "theme.toml", |inner| {
             let (_, theme_changed) = inner.reload_theme_with_changed();
             if theme_changed {
                 inner.refresh_launcher();
             }
+        });
+
+        let mut wallpaper_targets = Vec::new();
+        add_plugin_dirs(&mut wallpaper_targets, self.inner.theme.wallpaper_dirs());
+        self.watch(wallpaper_targets, "wallpapers", |inner| {
+            let _ = inner.refresh_wallpaper_catalog();
         });
 
         let mut decorations = Vec::new();

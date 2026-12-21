@@ -58,6 +58,8 @@ pub(super) struct MockHostState {
     pub(super) themes: Vec<Value>,
     pub(super) active_theme: String,
     pub(super) preview_theme: Option<String>,
+    pub(super) wallpapers: Option<Vec<Value>>,
+    pub(super) wallpaper_dirs_info: Option<Value>,
     // Compositor Night Light, brightness, XKB, Caps Lock
     pub(super) night_light_enabled: bool,
     night_light_kelvin: u32,

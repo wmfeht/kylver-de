@@ -26,8 +26,15 @@ use crate::ServiceError;
 use crate::thumbnails::{ThumbnailManager, read_image_dimensions};
 
 mod catalog;
+mod portal;
 mod removal;
 mod wallpapers;
+
+pub use portal::{
+    choose_wallpaper_image_via_portal, decode_file_uri, file_chooser_available, has_session_bus_env,
+};
+pub(crate) use wallpapers::discover_wallpaper_paths;
+pub use wallpapers::{import_wallpaper_to_dir, is_system_wallpaper_dir};
 
 /// Formats a theme slug (e.g. `"tokyo-night"`) into a clean title-cased display name
 /// (e.g. `"Tokyo Night"`).

@@ -10,7 +10,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -129,6 +129,8 @@ pub struct RealHostBridge {
     virtual_now_ms: AtomicU64,
     virtual_timers: Mutex<HashMap<String, VirtualTimer>>,
     next_timer_id: AtomicU64,
+    choosing_wallpaper: Arc<AtomicBool>,
+    file_chooser_counter: AtomicU64,
     hud_input_mode: Mutex<OverlayInputMode>,
     tcp_pool: TcpSocketManager,
     unix_pool: UnixSocketManager,
@@ -177,6 +179,8 @@ impl RealHostBridge {
             virtual_now_ms: AtomicU64::new(0),
             virtual_timers: Mutex::new(HashMap::new()),
             next_timer_id: AtomicU64::new(1),
+            choosing_wallpaper: Arc::new(AtomicBool::new(false)),
+            file_chooser_counter: AtomicU64::new(1),
             hud_input_mode: Mutex::new(OverlayInputMode::None),
             tcp_pool: TcpSocketManager::new(rt_handle.clone()),
             unix_pool: UnixSocketManager::new(rt_handle),
