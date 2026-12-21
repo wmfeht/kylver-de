@@ -82,7 +82,14 @@ fn vs_main(@builtin(vertex_index) vertex_index: u32) -> VertexOut {
         f32((vertex_index >> 1u) & 1u),
     );
 
-    let local_pos = unit * u.rect_size;
+    let non_axis_aligned = abs(sin(2.0 * u.rotation)) > 1e-4;
+    let px_scale = max(u.scale * u.output_scale, 0.0001);
+    let pad_local = select(0.0, 1.0 / px_scale, non_axis_aligned);
+    let local_pos = mix(
+        vec2<f32>(-pad_local, -pad_local),
+        u.rect_size + vec2<f32>(pad_local, pad_local),
+        unit,
+    );
 
     // Full 2D WindowPose affine transform around `anchor_px`:
     // Inverse matches `kylver_core::WindowPose::hit_test_local` and
@@ -100,10 +107,15 @@ fn vs_main(@builtin(vertex_index) vertex_index: u32) -> VertexOut {
     // `OutputTransform` orientations and arbitrary fractional `output_scale` in 2 FMAs.
     let ndc = u.ndc_origin + logical_pos.x * u.ndc_x_axis + logical_pos.y * u.ndc_y_axis;
 
+    let safe_size = max(u.rect_size, vec2<f32>(1e-4, 1e-4));
     var out: VertexOut;
     out.clip_pos = vec4<f32>(ndc, 0.0, 1.0);
     out.local_pos = local_pos;
-    out.uv = u.uv_origin + unit * u.uv_size;
+    out.uv = select(
+        u.uv_origin + unit * u.uv_size,
+        u.uv_origin + (local_pos / safe_size) * u.uv_size,
+        non_axis_aligned,
+    );
     return out;
 }
 
@@ -114,25 +126,79 @@ fn sd_rounded_box(p: vec2<f32>, half_size: vec2<f32>, radius: f32) -> f32 {
     return length(max(q, vec2<f32>(0.0, 0.0))) + min(max(q.x, q.y), 0.0) - radius;
 }
 
+fn decode_texture_tap(raw: vec4<f32>) -> vec4<f32> {
+    var color = raw;
+    if ((u.flags & FLAG_SWAP_RB) != 0u) {
+        color = vec4<f32>(color.b, color.g, color.r, color.a);
+    }
+    if ((u.flags & FLAG_FORCE_OPAQUE) != 0u) {
+        color.a = 1.0;
+    } else if ((u.flags & FLAG_TEXTURE_IS_STRAIGHT_ALPHA) != 0u) {
+        color = vec4<f32>(color.rgb * color.a, color.a);
+    }
+    return color;
+}
+
+fn sample_filtered(
+    uv: vec2<f32>,
+    duv_dx: vec2<f32>,
+    duv_dy: vec2<f32>,
+    tex_size: vec2<f32>,
+    footprint: f32,
+) -> vec4<f32> {
+    let uv_min = min(u.uv_origin, u.uv_origin + u.uv_size);
+    let uv_max = max(u.uv_origin, u.uv_origin + u.uv_size);
+    let tex_half = vec2<f32>(0.5) / max(tex_size, vec2<f32>(1.0));
+    let uv_mid = 0.5 * (uv_min + uv_max);
+    let clamp_min = min(uv_min + tex_half, uv_mid);
+    let clamp_max = max(uv_max - tex_half, uv_mid);
+
+    if (footprint <= 1.25) {
+        return decode_texture_tap(
+            textureSampleLevel(src_tex, src_sampler, clamp(uv, clamp_min, clamp_max), 0.0),
+        );
+    }
+
+    if (footprint > 2.25) {
+        let step = 1.0 / 3.0;
+        var acc = vec4<f32>(0.0);
+        for (var oy = -1; oy <= 1; oy = oy + 1) {
+            for (var ox = -1; ox <= 1; ox = ox + 1) {
+                let off = duv_dx * (f32(ox) * step) + duv_dy * (f32(oy) * step);
+                let tap_uv = clamp(uv + off, clamp_min, clamp_max);
+                acc = acc + decode_texture_tap(
+                    textureSampleLevel(src_tex, src_sampler, tap_uv, 0.0),
+                );
+            }
+        }
+        return acc * (1.0 / 9.0);
+    }
+
+    let o0 = duv_dx * -0.375 + duv_dy * -0.125;
+    let o1 = duv_dx * 0.125 + duv_dy * -0.375;
+    let o2 = duv_dx * 0.375 + duv_dy * 0.125;
+    let o3 = duv_dx * -0.125 + duv_dy * 0.375;
+    let s0 = decode_texture_tap(textureSampleLevel(src_tex, src_sampler, clamp(uv + o0, clamp_min, clamp_max), 0.0));
+    let s1 = decode_texture_tap(textureSampleLevel(src_tex, src_sampler, clamp(uv + o1, clamp_min, clamp_max), 0.0));
+    let s2 = decode_texture_tap(textureSampleLevel(src_tex, src_sampler, clamp(uv + o2, clamp_min, clamp_max), 0.0));
+    let s3 = decode_texture_tap(textureSampleLevel(src_tex, src_sampler, clamp(uv + o3, clamp_min, clamp_max), 0.0));
+    return (s0 + s1 + s2 + s3) * 0.25;
+}
+
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
-    // Sample unconditionally in uniform control flow (solid draws bind a 1x1 white dummy texture).
-    let sampled = textureSample(src_tex, src_sampler, in.uv);
+    // Compute derivatives in uniform control flow before branching.
+    let tex_size = vec2<f32>(textureDimensions(src_tex));
+    let duv_dx = dpdx(in.uv);
+    let duv_dy = dpdy(in.uv);
+    let footprint = max(length(duv_dx * tex_size), length(duv_dy * tex_size));
 
     var color: vec4<f32>;
     if ((u.flags & FLAG_SOLID_COLOR) != 0u) {
         let a = clamp(u.solid_color.a, 0.0, 1.0);
         color = vec4<f32>(u.solid_color.rgb * a, a);
     } else {
-        color = sampled;
-        if ((u.flags & FLAG_SWAP_RB) != 0u) {
-            color = vec4<f32>(color.b, color.g, color.r, color.a);
-        }
-        if ((u.flags & FLAG_FORCE_OPAQUE) != 0u) {
-            color.a = 1.0;
-        } else if ((u.flags & FLAG_TEXTURE_IS_STRAIGHT_ALPHA) != 0u) {
-            color = vec4<f32>(color.rgb * color.a, color.a);
-        }
+        color = sample_filtered(in.uv, duv_dx, duv_dy, tex_size, footprint);
     }
 
     let px_scale = max(u.scale * u.output_scale, 0.0001);
@@ -140,7 +206,8 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     var coverage = 1.0;
     let max_r = 0.5 * min(u.rect_size.x, u.rect_size.y);
     let r = clamp(u.corner_radius_px, 0.0, max_r);
-    if (r > 0.0) {
+    let needs_edge_aa = r > 0.0 || abs(sin(2.0 * u.rotation)) > 1e-4;
+    if (needs_edge_aa) {
         let half_size = 0.5 * u.rect_size;
         let p = in.local_pos - half_size;
         let d_local = sd_rounded_box(p, half_size, r);

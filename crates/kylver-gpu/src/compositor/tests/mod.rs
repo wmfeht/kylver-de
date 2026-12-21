@@ -73,6 +73,7 @@ mod hdr_coverage;
 mod hdr_paths;
 mod output;
 mod panels;
+mod scaled_pose;
 mod ssd;
 mod textures;
 mod uniforms;
