@@ -54,6 +54,13 @@ use wayland_client::{
         wl_surface::{self, WlSurface as ClientWlSurface},
     },
 };
+use wayland_protocols::{
+    wp::linux_dmabuf::zv1::client::{
+        zwp_linux_buffer_params_v1::{Flags as DmabufFlags, ZwpLinuxBufferParamsV1},
+        zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1,
+    },
+    xdg::dialog::v1::client::{xdg_dialog_v1::XdgDialogV1, xdg_wm_dialog_v1::XdgWmDialogV1},
+};
 
 use crate::state::{ClientState, KylverState};
 
@@ -143,6 +150,8 @@ pub(super) struct WaylandTestClient {
     pub(super) subcompositor: Option<WlSubcompositor>,
     shm: Option<WlShm>,
     wm_base: Option<xdg_wm_base::XdgWmBase>,
+    dmabuf: Option<ZwpLinuxDmabufV1>,
+    wm_dialog: Option<XdgWmDialogV1>,
     toplevel_source_mgr: Option<ExtForeignToplevelImageCaptureSourceManagerV1>,
     copy_mgr: Option<ExtImageCopyCaptureManagerV1>,
     pub(super) shell_manager: Option<KylverShellManagerV1>,
@@ -159,6 +168,10 @@ wayland_client::delegate_noop!(WaylandTestClient: ignore WlShm);
 wayland_client::delegate_noop!(WaylandTestClient: ignore WlShmPool);
 wayland_client::delegate_noop!(WaylandTestClient: ignore WlBuffer);
 wayland_client::delegate_noop!(WaylandTestClient: ignore XdgToplevel);
+wayland_client::delegate_noop!(WaylandTestClient: ignore XdgWmDialogV1);
+wayland_client::delegate_noop!(WaylandTestClient: ignore XdgDialogV1);
+wayland_client::delegate_noop!(WaylandTestClient: ignore ZwpLinuxDmabufV1);
+wayland_client::delegate_noop!(WaylandTestClient: ignore ZwpLinuxBufferParamsV1);
 wayland_client::delegate_noop!(WaylandTestClient: ignore KylverShellManagerV1);
 wayland_client::delegate_noop!(WaylandTestClient: ignore KylverShellPanelV1);
 wayland_client::delegate_noop!(WaylandTestClient: ignore ExtForeignToplevelImageCaptureSourceManagerV1);
@@ -283,6 +296,12 @@ impl ConnectedTestClient {
                 state.subcompositor = Some(reg.bind(name, version.min(1), qh, ()));
             }
             "wl_shm" => state.shm = Some(reg.bind(name, version.min(1), qh, ())),
+            "zwp_linux_dmabuf_v1" => {
+                state.dmabuf = Some(reg.bind(name, version.min(4), qh, ()));
+            }
+            "xdg_wm_dialog_v1" => {
+                state.wm_dialog = Some(reg.bind(name, version.min(1), qh, ()));
+            }
             "kylver_shell_manager_v1" => {
                 state.shell_manager = Some(reg.bind(name, version.min(1), qh, ()));
             }
@@ -352,6 +371,50 @@ impl ConnectedTestClient {
         let pool = shm.create_pool(file.as_fd(), 64 * 64 * 4, &self.qh, ());
         let buf = pool.create_buffer(0, 64, 64, 64 * 4, ShmFormat::Argb8888, &self.qh, ());
         (file, pool, buf)
+    }
+
+    pub(super) fn create_dmabuf_buffer(
+        &self,
+        size: (u32, u32),
+        fourcc: u32,
+    ) -> (std::fs::File, ZwpLinuxBufferParamsV1, WlBuffer) {
+        let (width, height) = size;
+        let dmabuf = self.state.dmabuf.as_ref().expect("zwp_linux_dmabuf_v1");
+        let file = tempfile::tempfile().expect("dmabuf backing fd");
+        file.set_len(u64::from(width) * u64::from(height) * 4)
+            .expect("resize dmabuf file");
+        let params = dmabuf.create_params(&self.qh, ());
+        params.add(file.as_fd(), 0, 0, width * 4, 0, 0);
+        let buf = params.create_immed(
+            width as i32,
+            height as i32,
+            fourcc,
+            DmabufFlags::empty(),
+            &self.qh,
+            (),
+        );
+        (file, params, buf)
+    }
+
+    pub(super) fn create_dialog_toplevel(
+        &self,
+        parent: &XdgToplevel,
+        title: &str,
+    ) -> (
+        ClientWlSurface,
+        xdg_surface::XdgSurface,
+        XdgToplevel,
+        XdgDialogV1,
+    ) {
+        let comp = self.state.compositor.as_ref().expect("wl_compositor");
+        let wm_dialog = self.state.wm_dialog.as_ref().expect("xdg_wm_dialog_v1");
+        let surf = comp.create_surface(&self.qh, ());
+        let (xdg, tl) = self.create_toplevel(&surf);
+        tl.set_title(title.to_owned());
+        tl.set_parent(Some(parent));
+        let role = wm_dialog.get_xdg_dialog(&tl, &self.qh, ());
+        surf.commit();
+        (surf, xdg, tl, role)
     }
 
     pub(super) fn create_mapped_toplevel(

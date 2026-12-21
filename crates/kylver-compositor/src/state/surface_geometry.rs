@@ -259,22 +259,26 @@ pub fn window_geometry_offset(surface: &WlSurface) -> Point<i32, Logical> {
         .unwrap_or_default()
 }
 
+pub(super) fn wayland_toplevel_metadata(surface: &WlSurface) -> (String, String) {
+    with_states(surface, |states| {
+        let data = states
+            .data_map
+            .get::<XdgToplevelSurfaceData>()
+            .and_then(|mutex| mutex.lock().ok());
+        (
+            data.as_ref()
+                .and_then(|d| d.app_id.clone())
+                .unwrap_or_default(),
+            data.as_ref()
+                .and_then(|d| d.title.clone())
+                .unwrap_or_default(),
+        )
+    })
+}
+
 pub(crate) fn managed_window_metadata(window: &ManagedWindow) -> (String, String) {
     match window {
-        ManagedWindow::Wayland(toplevel) => with_states(toplevel.wl_surface(), |states| {
-            let data = states
-                .data_map
-                .get::<XdgToplevelSurfaceData>()
-                .and_then(|mutex| mutex.lock().ok());
-            (
-                data.as_ref()
-                    .and_then(|d| d.app_id.clone())
-                    .unwrap_or_default(),
-                data.as_ref()
-                    .and_then(|d| d.title.clone())
-                    .unwrap_or_default(),
-            )
-        }),
+        ManagedWindow::Wayland(toplevel) => wayland_toplevel_metadata(toplevel.wl_surface()),
         ManagedWindow::X11(x11) => (x11.class(), x11.title()),
     }
 }
@@ -299,7 +303,7 @@ fn clamp_axis_hint(min_dim: &mut i32, max_dim: &mut i32, clamp: AxisHintClamp) {
     }
 }
 
-fn raw_wayland_size_hints(surface: &WlSurface) -> WindowSizeHints {
+pub(super) fn raw_wayland_size_hints(surface: &WlSurface) -> WindowSizeHints {
     let (raw_hints, declared_geo) = with_states(surface, |states| {
         let mut guard = states.cached_state.get::<SurfaceCachedState>();
         let cur = guard.current();

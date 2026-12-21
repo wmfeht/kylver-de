@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use super::{ServiceHub, ServiceHubInner, ServiceSlice, ShellDecorationSnapshot, ShellSnapshot};
 use crate::{
@@ -75,8 +76,9 @@ impl ServiceHubInner {
             if snap.launcher.theme_palettes != theme_palettes
                 || snap.launcher.menu_tree != next_tree
             {
-                snap.launcher.theme_palettes = theme_palettes;
-                snap.launcher.menu_tree = next_tree;
+                let launcher = Arc::make_mut(&mut snap.launcher);
+                launcher.theme_palettes = theme_palettes;
+                launcher.menu_tree = next_tree;
                 true
             } else {
                 false

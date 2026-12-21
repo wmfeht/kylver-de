@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: MIT
+
+[rule]
+id = "portal-gnome"
+label = "GNOME Desktop Portal Dialog"
+
+[match]
+app_id = { mode = "exact", value = "org.freedesktop.impl.portal.desktop.gnome" }
+
+[placement]
+floating = true
+centered = true

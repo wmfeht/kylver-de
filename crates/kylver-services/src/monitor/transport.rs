@@ -221,7 +221,7 @@ impl DdcTransport for DdcutilTransport {
 
     fn set_brightness(&self, bus: u32, percent: u32) -> DdcFuture<'_, Result<(), DdcError>> {
         Box::pin(async move {
-            let clamped = percent.clamp(1, 100);
+            let clamped = percent.min(100);
             let args = vec![
                 "--bus".to_owned(),
                 bus.to_string(),

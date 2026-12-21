@@ -24,7 +24,7 @@ use kylver_protocol::{
     },
 };
 use kylver_ssd::SsdEngine;
-use kylver_tokens::{InputConfigStore, KeyboardConfig, ThemeSnapshot, ThemeStore};
+use kylver_tokens::{InputConfigStore, KeyboardConfig, ThemeSnapshot, ThemeStore, WindowRuleStore};
 use smithay::{
     input::{
         Seat, SeatState,
@@ -67,6 +67,7 @@ use smithay::{
         tablet_manager::TabletManagerState,
         viewporter::ViewporterState,
         xdg_activation::XdgActivationState,
+        xdg_foreign::XdgForeignState,
         xdg_system_bell::XdgSystemBellState,
         xwayland_keyboard_grab::XWaylandKeyboardGrabState,
         xwayland_shell::XWaylandShellState,
@@ -149,6 +150,7 @@ state_parts! {
         xdg_shell_state: XdgShellState,
         xdg_decoration_state: XdgDecorationState,
         xdg_dialog_state: XdgDialogState,
+        xdg_foreign_state: XdgForeignState,
         xdg_system_bell_state: XdgSystemBellState,
         foreign_toplevel_list: ForeignToplevelListState,
         shm_state: ShmState,
@@ -226,9 +228,12 @@ state_parts! {
         capture: CaptureManager,
         image_capture: ImageCopyCaptureManager,
         perf: PerfMonitor,
+        perf_telemetry_enabled: bool,
         monitor_store: MonitorConfigStore,
         hdr_store: HdrConfigStore,
         hdr_watcher: Option<ThemeWatcher>,
+        rules_store: WindowRuleStore,
+        rules_watcher: Option<ThemeWatcher>,
         gamma_control: GammaControlState,
         color_management: ColorManagementState,
         color_arbiter: ColorControlArbiter,
@@ -254,7 +259,7 @@ state_parts! {
         modifiers, nested_alt_mod, keyboard_locks, pending_led_state, active_key_repeat,
         suppressed_keys, suppressed_pointer_buttons, suppressed_tablet_buttons,
         suppressed_tablet_tip,
-        modal_windows, pending_toplevel_placement, unmapped_wayland_toplevels,
+        modal_windows, xdg_dialog_surfaces, pending_toplevel_placement, unmapped_wayland_toplevels,
         pending_compositor_resize_serial, suppress_compositor_resize_serial_for,
         pending_resize_anchors, last_visual_bell, system_bell_count, pending_bell_event,
         bell_last_ring_by_client, bell_last_unattributed_ring,
@@ -403,6 +408,7 @@ fn init_protocol_globals(display_handle: &DisplayHandle) -> ProtocolGlobals {
         xdg_shell_state: XdgShellState::new::<KylverState>(display_handle),
         xdg_decoration_state: XdgDecorationState::new::<KylverState>(display_handle),
         xdg_dialog_state: XdgDialogState::new::<KylverState>(display_handle),
+        xdg_foreign_state: XdgForeignState::new::<KylverState>(display_handle),
         xdg_system_bell_state: XdgSystemBellState::new::<KylverState>(display_handle),
         foreign_toplevel_list: ForeignToplevelListState::new_with_filter::<KylverState>(
             display_handle,
@@ -722,6 +728,35 @@ fn init_desktop_services() -> DesktopServices {
             .and_then(|path| init_single_file_watcher(path, "hdr.toml"));
         (store, watcher)
     };
+    #[cfg(test)]
+    let (rules_store, rules_watcher) = (WindowRuleStore::in_memory(Vec::new()), None);
+    #[cfg(not(test))]
+    let (rules_store, rules_watcher) = {
+        let store = WindowRuleStore::load_default();
+        for err in store.last_errors() {
+            warn!(
+                path = %err.path.display(),
+                error = %err.message,
+                "failed to load window rule"
+            );
+        }
+        let watch_dirs = store
+            .user_dir()
+            .map(|d| vec![d.to_path_buf()])
+            .unwrap_or_default();
+        let watcher = if watch_dirs.is_empty() {
+            None
+        } else {
+            match ThemeWatcher::new(Vec::new(), watch_dirs) {
+                Ok(w) => Some(w),
+                Err(err) => {
+                    warn!(error = %err, "failed to initialize rules/*.toml hot-reload watcher");
+                    None
+                }
+            }
+        };
+        (store, watcher)
+    };
     DesktopServices {
         shell: ShellProtocolState::new(),
         shell_ownership_mode: ShellOwnershipMode::Disabled,
@@ -730,9 +765,12 @@ fn init_desktop_services() -> DesktopServices {
         capture: CaptureManager::new(),
         image_capture: ImageCopyCaptureManager::new(),
         perf: PerfMonitor::new(),
+        perf_telemetry_enabled: crate::stash::PerfTelemetryConfig::load_default().enabled,
         monitor_store: MonitorConfigStore::load_default(),
         hdr_store,
         hdr_watcher,
+        rules_store,
+        rules_watcher,
         gamma_control: GammaControlState::new(),
         color_management: ColorManagementState::new(),
         color_arbiter: ColorControlArbiter,

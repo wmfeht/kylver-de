@@ -16,7 +16,7 @@ use kylver_luau::{
 };
 use kylver_protocol::ipc::{InputDeviceSummary, KeyboardLockState};
 use kylver_ssd::SsdEngine;
-use kylver_tokens::{InputConfigStore, KeyboardConfig, ThemeStore};
+use kylver_tokens::{InputConfigStore, KeyboardConfig, ThemeStore, WindowRuleStore};
 use smithay::{
     backend::input::{Keycode, TabletToolDescriptor, TouchSlot},
     desktop::PopupManager,
@@ -61,6 +61,7 @@ use smithay::{
         tablet_manager::TabletManagerState,
         viewporter::ViewporterState,
         xdg_activation::XdgActivationState,
+        xdg_foreign::XdgForeignState,
         xdg_system_bell::XdgSystemBellState,
         xwayland_keyboard_grab::XWaylandKeyboardGrabState,
         xwayland_shell::XWaylandShellState,
@@ -134,6 +135,7 @@ mod outputs;
 mod overview;
 mod overview_keys;
 mod overview_rescue;
+mod placement;
 mod shell_panels;
 mod snapshots;
 mod stash;
@@ -162,6 +164,7 @@ pub use surface_geometry::{
 pub(crate) use surface_geometry::{
     expand_size_hints_with_insets, managed_window_metadata, raw_managed_window_size_hints,
 };
+use surface_geometry::{raw_wayland_size_hints, wayland_toplevel_metadata};
 #[cfg(test)]
 use surface_outputs::{ceil_scale_from_120, wl_output_transform_from_quarter_turns};
 #[cfg(test)]
@@ -281,6 +284,7 @@ pub struct KylverState {
     pub image_capture: ImageCopyCaptureManager,
     /// Live presented FPS and compositor process CPU% sampler.
     pub perf: PerfMonitor,
+    pub perf_telemetry_enabled: bool,
     /// Persisted `~/.config/kylver/monitors.toml` display configuration store.
     pub monitor_store: MonitorConfigStore,
     /// Persisted `~/.config/kylver/hdr.toml` HDR configuration store and Tier 3 session state.
@@ -370,6 +374,8 @@ pub struct KylverState {
     pub xdg_decoration_state: XdgDecorationState,
     /// `xdg_wm_dialog_v1` global state for modal dialog hints.
     pub xdg_dialog_state: XdgDialogState,
+    /// `zxdg_exporter_v2` / `zxdg_importer_v2` global state for cross-client parent linkage.
+    pub xdg_foreign_state: XdgForeignState,
     /// `xdg_system_bell_v1` global state for client system bell requests.
     pub xdg_system_bell_state: XdgSystemBellState,
     /// `ext_foreign_toplevel_list_v1` global state (filtered to non-sandboxed clients).
@@ -378,6 +384,12 @@ pub struct KylverState {
     pub foreign_toplevels: ForeignToplevelRegistry,
     /// Set of currently modal `xdg_dialog_v1` managed windows.
     pub modal_windows: HashSet<WindowId>,
+    /// Surfaces with a live `xdg_dialog_v1` role object (modal or non-modal).
+    pub(crate) xdg_dialog_surfaces: HashSet<ObjectId>,
+    /// Layered `rules/*.toml` store for placement, transparency, and HDR rules.
+    pub rules_store: WindowRuleStore,
+    /// Non-recursive filesystem watcher for live `rules/*.toml` hot-reload.
+    pub(crate) rules_watcher: Option<ThemeWatcher>,
     /// Newly created unmapped Wayland toplevels eligible for parent-workspace placement on
     /// `xdg_toplevel::set_parent`.
     pending_toplevel_placement: HashMap<WindowId, PendingToplevelPlacement>,

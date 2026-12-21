@@ -61,6 +61,7 @@ macro_rules! desktop_event {
 
 mod activation;
 mod commits_and_frames;
+mod dialog_floating;
 mod gestures;
 mod hdr_input;
 mod keyboard;
@@ -99,12 +100,16 @@ fn desktop(name: &str, size: Size) -> (Display<KylverState>, KylverState, Deskto
     (display, state, client)
 }
 
+type ConfigureEvent = ((i32, i32), Vec<u32>);
+
 #[derive(Default)]
 struct DesktopProtoClient {
     globals: HashMap<String, (u32, u32)>,
     configure_count: usize,
     last_size: (i32, i32),
     last_states: Vec<u32>,
+    configure_history: Vec<ConfigureEvent>,
+    toplevel_configure_history: HashMap<u32, Vec<ConfigureEvent>>,
     tokens: Vec<String>,
     frames: commits_and_frames::FrameEvents,
 }
@@ -146,7 +151,7 @@ impl DesktopProtoClient {
 
     fn toplevel_configure(
         &mut self,
-        _: &client_toplevel::XdgToplevel,
+        toplevel: &client_toplevel::XdgToplevel,
         event: client_toplevel::Event,
         (): &(),
     ) {
@@ -157,13 +162,20 @@ impl DesktopProtoClient {
         } = event
         {
             self.last_size = (width, height);
-            self.last_states = states
+            let parsed_states: Vec<u32> = states
                 .as_chunks::<4>()
                 .0
                 .iter()
                 .copied()
                 .map(u32::from_ne_bytes)
                 .collect();
+            self.configure_history
+                .push(((width, height), parsed_states.clone()));
+            self.toplevel_configure_history
+                .entry(toplevel.id().protocol_id())
+                .or_default()
+                .push(((width, height), parsed_states.clone()));
+            self.last_states = parsed_states;
         }
     }
 

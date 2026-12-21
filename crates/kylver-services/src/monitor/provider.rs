@@ -12,7 +12,7 @@ pub trait DdcBrightnessProvider {
     /// unavailable.
     fn read_external(&self, output: &OutputBrightnessHint) -> Option<(u32, u32)>;
 
-    /// Sets DDC/CI brightness (`1..=100`, `VCP 0x10`) for the external monitor identified by
+    /// Sets DDC/CI brightness (`0..=100`, `VCP 0x10`) for the external monitor identified by
     /// `output_name`, returning the bound Linux I2C bus index on success.
     ///
     /// # Errors
@@ -41,7 +41,7 @@ impl DdcBrightnessProvider for MonitorBrightnessService {
         })?;
         match info.backend {
             BrightnessBackend::DdcCi { .. } => {
-                let updated = self.set_brightness(output_name, percent.clamp(1, 100))?;
+                let updated = self.set_brightness(output_name, percent.min(100))?;
                 match updated.backend {
                     BrightnessBackend::DdcCi { bus } => Ok(bus),
                     BrightnessBackend::Sysfs { .. } => Err(format!(
@@ -219,7 +219,7 @@ impl DdcBrightnessProvider for LiveDdcBrightnessProvider {
     }
 
     fn write_external(&self, output_name: &str, percent: u32) -> Result<u32, String> {
-        let clamped = percent.clamp(1, 100);
+        let clamped = percent.min(100);
         let descriptor = OutputDescriptor {
             connector: output_name.to_owned(),
             internal: false,
@@ -357,19 +357,19 @@ pub fn set_monitor_brightness_in(
     output_name: Option<&str>,
     percent: u32,
 ) -> Result<MonitorBrightnessEntry, String> {
-    let clamped = percent.clamp(1, 100);
     let target = output_name.map(str::trim).filter(|s| !s.is_empty());
 
     match target {
         None => {
-            let status = set_backlight_percent_in(backlight_root, clamped)?;
+            let status = set_backlight_percent_in(backlight_root, percent.clamp(1, 100))?;
             Ok(backlight_status_to_entry(None, status))
         }
         Some(name) if is_internal_connector(name) => {
-            let status = set_backlight_percent_in(backlight_root, clamped)?;
+            let status = set_backlight_percent_in(backlight_root, percent.clamp(1, 100))?;
             Ok(backlight_status_to_entry(Some(name), status))
         }
         Some(name) => {
+            let clamped = percent.min(100);
             let bus = ddc_provider.write_external(name, clamped)?;
             Ok(MonitorBrightnessEntry {
                 output_name: name.to_owned(),

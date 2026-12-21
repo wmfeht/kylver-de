@@ -188,7 +188,7 @@ fn pin_btop_and_check_dismissal(state: &mut StartMenuState) {
 fn context_menu_reconciles_on_apply_context_pin_mutations_and_survives_unrelated_ticks() {
     let hub = ServiceHub::offline();
     let mut snap = hub.snapshot();
-    snap.launcher = fixture_launcher();
+    snap.launcher = Arc::new(fixture_launcher());
 
     let mut state = StartMenuState::from_snapshot(&snap);
     state.visible = true;
@@ -214,7 +214,7 @@ fn context_menu_reconciles_on_apply_context_pin_mutations_and_survives_unrelated
 fn menu_item_context_menu_validates_active_view_layout_shifts_and_reload_theme_activation() {
     let hub = ServiceHub::offline();
     let mut snap = hub.snapshot();
-    snap.launcher = fixture_launcher();
+    snap.launcher = Arc::new(fixture_launcher());
 
     let mut state = StartMenuState::from_snapshot(&snap);
     state.visible = true;
@@ -238,15 +238,17 @@ fn check_unrelated_ticks(state: &mut StartMenuState, snap: &mut ShellSnapshot) {
     );
 
     // Unrelated compositor open-window update (pins & apps unchanged) preserves it.
-    snap.launcher.open_windows.push(OpenWindowEntry {
-        window_id: 99,
-        app_id: "btop".to_owned(),
-        title: "System Monitor".to_owned(),
-        workspace_id: 3,
-        focused: false,
-        floating: false,
-        fullscreen: false,
-    });
+    Arc::make_mut(&mut snap.launcher)
+        .open_windows
+        .push(OpenWindowEntry {
+            window_id: 99,
+            app_id: "btop".to_owned(),
+            title: "System Monitor".to_owned(),
+            workspace_id: 3,
+            focused: false,
+            floating: false,
+            fullscreen: false,
+        });
     snap.slices.bump(ServiceSlice::Compositor);
     assert!(state.apply_context(&context(snap.clone(), true)));
     assert!(
@@ -259,7 +261,8 @@ fn check_unrelated_ticks(state: &mut StartMenuState, snap: &mut ShellSnapshot) {
 
 fn check_pin_changes(state: &mut StartMenuState, snap: &mut ShellSnapshot) {
     // Reordering pins via `apply_context` (e.g. Settings / pins.toml reload) closes it.
-    snap.launcher.pins = PinStore::from_ids(["apps.firefox".to_owned(), "apps.foot".to_owned()]);
+    Arc::make_mut(&mut snap.launcher).pins =
+        PinStore::from_ids(["apps.firefox".to_owned(), "apps.foot".to_owned()]);
     snap.slices.bump(ServiceSlice::Launcher);
     assert!(state.apply_context(&context(snap.clone(), true)));
     assert!(
@@ -275,7 +278,7 @@ fn check_pin_changes(state: &mut StartMenuState, snap: &mut ShellSnapshot) {
         ContextMenuOrigin::PinnedTile { index: 0 },
         PointerPress { x: 640.0, y: 260.0 },
     );
-    snap.launcher.pins = PinStore::from_ids(["apps.foot".to_owned()]);
+    Arc::make_mut(&mut snap.launcher).pins = PinStore::from_ids(["apps.foot".to_owned()]);
     snap.slices.bump(ServiceSlice::Launcher);
     assert!(state.apply_context(&context(snap.clone(), true)));
     assert!(
@@ -285,7 +288,8 @@ fn check_pin_changes(state: &mut StartMenuState, snap: &mut ShellSnapshot) {
 
     // Appending a new pin via `apply_context` closes an open PinnedTile context menu.
     open_pinned_foot(state);
-    snap.launcher.pins = PinStore::from_ids(["apps.foot".to_owned(), "apps.btop".to_owned()]);
+    Arc::make_mut(&mut snap.launcher).pins =
+        PinStore::from_ids(["apps.foot".to_owned(), "apps.btop".to_owned()]);
     snap.slices.bump(ServiceSlice::Launcher);
     assert!(state.apply_context(&context(snap.clone(), true)));
     assert!(
@@ -309,7 +313,7 @@ fn check_pin_changes(state: &mut StartMenuState, snap: &mut ShellSnapshot) {
             .is_some_and(|ctx| state.is_context_menu_valid(ctx)),
         "MenuItem context menu for an item in Browse Apps must be valid"
     );
-    snap.launcher.pins.pin("apps.firefox");
+    Arc::make_mut(&mut snap.launcher).pins.pin("apps.firefox");
     snap.slices.bump(ServiceSlice::Launcher);
     assert!(state.apply_context(&context(snap.clone(), true)));
     assert!(
@@ -373,15 +377,17 @@ fn check_window_matches(state: &mut StartMenuState, snap: &mut ShellSnapshot) {
     );
 
     // Unrelated open window that does not match "cpu" leaves search_rows unchanged.
-    snap.launcher.open_windows.push(OpenWindowEntry {
-        window_id: 201,
-        app_id: "foot".to_owned(),
-        title: "Unrelated Terminal".to_owned(),
-        workspace_id: 2,
-        focused: false,
-        floating: false,
-        fullscreen: false,
-    });
+    Arc::make_mut(&mut snap.launcher)
+        .open_windows
+        .push(OpenWindowEntry {
+            window_id: 201,
+            app_id: "foot".to_owned(),
+            title: "Unrelated Terminal".to_owned(),
+            workspace_id: 2,
+            focused: false,
+            floating: false,
+            fullscreen: false,
+        });
     snap.slices.bump(ServiceSlice::Compositor);
     assert!(state.apply_context(&context(snap.clone(), true)));
     assert!(
@@ -390,15 +396,17 @@ fn check_window_matches(state: &mut StartMenuState, snap: &mut ShellSnapshot) {
     );
 
     // Matching open window changes search_rows and must invalidate the open context menu.
-    snap.launcher.open_windows.push(OpenWindowEntry {
-        window_id: 202,
-        app_id: "foot".to_owned(),
-        title: "CPU Profiler".to_owned(),
-        workspace_id: 2,
-        focused: false,
-        floating: false,
-        fullscreen: false,
-    });
+    Arc::make_mut(&mut snap.launcher)
+        .open_windows
+        .push(OpenWindowEntry {
+            window_id: 202,
+            app_id: "foot".to_owned(),
+            title: "CPU Profiler".to_owned(),
+            workspace_id: 2,
+            focused: false,
+            floating: false,
+            fullscreen: false,
+        });
     snap.slices.bump(ServiceSlice::Compositor);
     assert!(state.apply_context(&context(snap.clone(), true)));
     assert!(
@@ -412,7 +420,11 @@ fn remove_btop_search_aliases(state: &mut StartMenuState, snap: &mut ShellSnapsh
     // menu_tree with the same label/kind but no longer matches query "cpu".
     open_btop(state, PointerPress { x: 240.0, y: 200.0 });
     let search_ctx = state.context_menu.clone().expect("open search menu");
-    if let Some(entry) = snap.launcher.menu_tree.items.get_mut("apps.btop") {
+    if let Some(entry) = Arc::make_mut(&mut snap.launcher)
+        .menu_tree
+        .items
+        .get_mut("apps.btop")
+    {
         entry.aliases.clear();
         entry.description.clear();
     }
@@ -568,14 +580,16 @@ fn add_recent_note(
     name: &str,
     modified_unix: i64,
 ) {
-    snap.launcher.recent_files.push(RecentFile {
-        path: PathBuf::from("/home/tester/notes").join(name),
-        name: name.to_owned(),
-        parent_display: "~/notes".to_owned(),
-        is_dir: false,
-        modified_unix,
-        relative_time: "just now".to_owned(),
-    });
+    Arc::make_mut(&mut snap.launcher)
+        .recent_files
+        .push(RecentFile {
+            path: PathBuf::from("/home/tester/notes").join(name),
+            name: name.to_owned(),
+            parent_display: "~/notes".to_owned(),
+            is_dir: false,
+            modified_unix,
+            relative_time: "just now".to_owned(),
+        });
     snap.slices.bump(ServiceSlice::Launcher);
     assert!(state.apply_context(&context(snap.clone(), true)));
 }

@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use kylver_kit::{fonts::ShellFonts, look::KylverLook};
 use kylver_protocol::shm_ring::PanelGlassSpec;
-use kylver_services::{ScrollbarsConfig, ShellSnapshot};
+use kylver_services::{ScrollbarsConfig, ServiceSlice, ShellSnapshot};
 use kylver_shell_core::{
     BarAnchorRegistry, BarEdge, LogicalRect, NotchSpec, ShellAction, ShellDispatcher,
     SurfaceContext,
@@ -255,9 +255,56 @@ impl StatusBarState {
         self.sync_context_with_tx(ctx, None)
     }
 
+    fn has_clock_extension(&self, ctx: &SurfaceContext) -> bool {
+        if self.zone_indicators.is_none()
+            || ctx.snapshot.config.extensions.is_disabled("kylver.clock")
+        {
+            return false;
+        }
+        match ctx.snapshot.config.bar.layout.as_ref() {
+            Some(layout) => layout.contains("kylver.clock").is_some(),
+            None => true,
+        }
+    }
+
+    fn should_skip_clock_only_redraw(&self, ctx: &SurfaceContext) -> bool {
+        if self.panel_id != ctx.panel_id
+            || self.visible != ctx.visible
+            || self.ctx.output != ctx.output
+            || self.ctx.logical_size != ctx.logical_size
+            || (self.ctx.scale - ctx.scale).abs() > f32::EPSILON
+            || self.ctx.active_popout_owner != ctx.active_popout_owner
+        {
+            return false;
+        }
+        let changed = ctx
+            .snapshot
+            .slices
+            .changed_slices(&self.ctx.snapshot.slices);
+        if changed.as_slice() != [ServiceSlice::Clock] {
+            return false;
+        }
+        if !ctx.snapshot.config.bar.show_clock || self.has_clock_extension(ctx) {
+            return true;
+        }
+        let prev_clock = &self.ctx.snapshot.clock;
+        let next_clock = &ctx.snapshot.clock;
+        if self.effective_edge().is_horizontal() {
+            prev_clock.date_short == next_clock.date_short
+                && prev_clock.time_seconds == next_clock.time_seconds
+        } else {
+            prev_clock.date_short == next_clock.date_short
+                && prev_clock.time_short == next_clock.time_short
+        }
+    }
+
     /// Updates state from a newly pushed [`SurfaceContext`] and live-syncs Rune font families
     /// via `tx` whenever theme typography families change.
     pub fn sync_context_with_tx(&mut self, ctx: &SurfaceContext, tx: Option<&mut Tx>) -> bool {
+        if self.should_skip_clock_only_redraw(ctx) {
+            self.ctx = ctx.clone();
+            return false;
+        }
         self.panel_id.clone_from(&ctx.panel_id);
         self.visible = ctx.visible;
         let prev_families = self.look.families.clone();

@@ -42,7 +42,10 @@ pub(super) fn handle_request(state: &mut KylverState, request: ControlRequest) -
     use ControlRequest::*;
     let response = match request {
         Ping => ControlResponse::ok("pong"),
-        Status => query::status(state),
+        Status => {
+            let _ = state.perf.poll();
+            query::status(state)
+        }
         SwitchWorkspace { id, output } => layout::switch_workspace(state, id, output.as_deref()),
         LayoutList => layout::list(state),
         LayoutGet { output } => layout::active(state, output.as_deref()),

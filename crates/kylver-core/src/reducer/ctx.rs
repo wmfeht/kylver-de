@@ -17,6 +17,7 @@ pub(crate) struct ReduceCtx<'a, 'b> {
     pub(crate) configure_dirty: bool,
     pub(crate) force_focus_event: bool,
     pub(crate) check_obstructing_visibility: bool,
+    pub(crate) preserve_obstructing: bool,
     pub(crate) prev_focus: Option<WindowId>,
 }
 
@@ -34,6 +35,7 @@ impl<'a, 'b> ReduceCtx<'a, 'b> {
             configure_dirty: false,
             force_focus_event: false,
             check_obstructing_visibility: false,
+            preserve_obstructing: false,
             prev_focus,
         }
     }

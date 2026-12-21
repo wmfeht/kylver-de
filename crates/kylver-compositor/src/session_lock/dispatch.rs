@@ -157,8 +157,8 @@ impl KylverState {
         let lock_surface_res = data_init.init(id, LockSurfaceUserData::active(surface.downgrade()));
 
         let lock_surface = LockSurface::install(&surface, lock_surface_res);
-        lock_surface.send_configure_size(width, height);
         self.sync_surface_outputs_for_lock(&surface, logical_rect, output_id);
+        lock_surface.send_configure_size(width, height);
 
         if let Some(active) = self.session_lock.active.as_mut() {
             active.surfaces.insert(

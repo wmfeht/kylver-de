@@ -217,7 +217,7 @@ impl CompositorState {
     }
 
     #[must_use]
-    pub(crate) fn usable_rect_for_output(&self, output: OutputId) -> Rect {
+    pub fn usable_rect_for_output(&self, output: OutputId) -> Rect {
         self.outputs.get(&output).map_or_else(
             || {
                 let top = self.top_inset.max(0);
@@ -235,6 +235,11 @@ impl CompositorState {
     #[must_use]
     pub(crate) fn usable_rect_for_key(&self, key: WorkspaceKey) -> Rect {
         self.usable_rect_for_output(key.output)
+    }
+
+    #[must_use]
+    pub fn usable_rect_for_workspace(&self, workspace: u32) -> Rect {
+        self.usable_rect_for_output(self.workspace_output(workspace))
     }
 
     #[must_use]

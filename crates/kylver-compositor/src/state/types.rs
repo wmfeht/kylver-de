@@ -125,6 +125,7 @@ pub(super) struct UnmappedWaylandToplevel {
     pub(super) surface: ToplevelSurface,
     pub(super) requested_maximized: Option<bool>,
     pub(super) requested_fullscreen: Option<bool>,
+    pub(super) awaiting_initial_commit: bool,
 }
 
 /// Per-surface tracked output membership and last-emitted scale/transform preferences stored in

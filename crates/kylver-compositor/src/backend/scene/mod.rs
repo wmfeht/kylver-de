@@ -88,6 +88,7 @@ pub(crate) use self::frozen_render::FrozenScreenshot;
 pub(crate) use self::hdr_helpers::window_is_native_hdr;
 pub(crate) use self::hdr_resolve::{output_id_is_hdr, resolve_output_hdr_calibration};
 pub use self::scanout::ScanoutRequest;
+pub(crate) use self::scanout::non_scanout_occluder_blocker;
 pub(crate) use self::targets::has_visible_capture_ui;
 pub use self::types::{
     CURSOR_HEIGHT, CURSOR_WIDTH, MirrorLetterboxTransform, OutputRenderTargetSpec,

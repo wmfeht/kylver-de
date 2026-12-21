@@ -203,6 +203,19 @@ pub enum NotificationAction {
     DismissAll,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct InitialWindowPlacement {
+    pub output: OutputId,
+    pub workspace: u32,
+    pub floating_rect: Option<Rect>,
+    pub app_id: String,
+    pub title: String,
+    pub size_hints: WindowSizeHints,
+    pub modal_parent: Option<WindowId>,
+    pub preserve_obstructing: bool,
+    pub focus: bool,
+}
+
 /// Input actions processed by the pure compositor reducer.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
@@ -225,6 +238,10 @@ pub enum Action {
     WindowAdded {
         /// Newly allocated window ID.
         id: WindowId,
+    },
+    WindowAddedWithPlacement {
+        id: WindowId,
+        placement: InitialWindowPlacement,
     },
     /// A toplevel window was destroyed or unmapped.
     WindowRemoved {

@@ -38,7 +38,7 @@ pub(crate) fn handle_toggle_focused_floating(ctx: &mut ReduceCtx<'_, '_>) {
     ctx.layout_dirty = true;
 }
 
-fn dispatch_floating_changed(
+pub(crate) fn dispatch_floating_changed(
     ctx: &mut ReduceCtx<'_, '_>,
     key: WorkspaceKey,
     id: WindowId,

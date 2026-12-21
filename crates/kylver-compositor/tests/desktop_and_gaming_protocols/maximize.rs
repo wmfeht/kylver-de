@@ -102,11 +102,12 @@ fn check_modal_restore(user: bool) {
     let child = desktop.app.titled("modal");
     let dialog = desktop.app.dialog(&child);
     dialog.set_modal();
-    desktop.pump();
+    desktop.commit(&child);
     let id = desktop.find_window_by_title("modal");
     let rect = desktop.frame(id);
     assert!(rect.width < 1600.0);
     if user {
+        desktop.state.dispatch(Action::FocusWindow { id });
         desktop.state.dispatch(Action::ToggleMaximize);
     } else {
         child.role.set_maximized();
@@ -173,6 +174,7 @@ fn check_late_modal(user: bool) {
     let implicit = desktop.state.core.window(id).expect("implicit float");
     assert!(!implicit.floating);
     if user {
+        desktop.state.dispatch(Action::FocusWindow { id });
         desktop.state.dispatch(Action::ToggleMaximize);
     } else {
         win.role.set_maximized();

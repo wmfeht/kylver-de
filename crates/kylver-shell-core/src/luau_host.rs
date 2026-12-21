@@ -61,9 +61,10 @@ pub use discovery::{
     discover_bundled_extensions_dir, discover_bundled_extensions_dir_with,
     discover_user_extensions_dir, discover_user_extensions_dir_with,
 };
+pub(crate) use extension_config::clock_requires_second_ticks;
 pub use extension_config::{
-    WORKSPACES_EXTENSION_ID, extension_effective_config_json, sync_extensions_config,
-    sync_shell_config_to_extensions,
+    RuntimeExtensionConfigs, WORKSPACES_EXTENSION_ID, extension_effective_config_json,
+    sync_extensions_config, sync_shell_config_to_extensions,
 };
 pub use hot_reload::{
     ExtensionHotReloadGuard, spawn_extension_hot_reload, spawn_extension_hot_reload_with_bridge,
@@ -121,7 +122,7 @@ pub struct RealHostBridge {
     extensions: Mutex<Option<Weak<Mutex<ExtensionManager>>>>,
     modal_registry: Mutex<ModalRegistryCache>,
     ipc_owners: Mutex<HashMap<String, String>>,
-    ext_configs: Mutex<HashMap<String, serde_json::Map<String, Value>>>,
+    ext_configs: RuntimeExtensionConfigs,
     timers: Arc<Mutex<HashMap<String, ActiveTimer>>>,
     virtual_timers_enabled: bool,
     virtual_now_ms: AtomicU64,
@@ -169,7 +170,7 @@ impl RealHostBridge {
             extensions: Mutex::new(None),
             modal_registry: Mutex::new(ModalRegistryCache::default()),
             ipc_owners: Mutex::new(HashMap::new()),
-            ext_configs: Mutex::new(HashMap::new()),
+            ext_configs: Arc::new(Mutex::new(HashMap::new())),
             timers: Arc::new(Mutex::new(HashMap::new())),
             virtual_timers_enabled: false,
             virtual_now_ms: AtomicU64::new(0),
@@ -196,6 +197,13 @@ impl RealHostBridge {
     #[must_use]
     pub fn with_bar_anchors(mut self, bar_anchors: Arc<BarAnchorRegistry>) -> Self {
         self.bar_anchors = bar_anchors;
+        self
+    }
+
+    /// Shares runtime extension config overrides with [`crate::ShellHost`].
+    #[must_use]
+    pub fn with_ext_configs(mut self, ext_configs: RuntimeExtensionConfigs) -> Self {
+        self.ext_configs = ext_configs;
         self
     }
 
@@ -391,6 +399,11 @@ impl HostBridge for RealHostBridge {
         }
         let updated = Value::Object(entry.clone());
         drop(guard);
+        if ext_id == "kylver.clock" {
+            let cfg = self.hub.snapshot_arc().config.clone();
+            let needed = clock_requires_second_ticks(&cfg, updated.as_object());
+            self.hub.set_clock_seconds_needed(needed);
+        }
         self.dispatcher.dispatch(ShellAction::RequestRedraw);
         Ok(updated)
     }

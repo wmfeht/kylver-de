@@ -8,9 +8,14 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::thread::JoinHandle;
 
-use kylver_luau::{ExtensionHandle, ExtensionManager, ServiceDomain};
-use kylver_protocol::ipc::KeyboardLayoutSnapshot;
-use kylver_services::{ServiceHub, ServiceSlice, ShellConfig, ShellSnapshot, SliceRevisions};
+use kylver_luau::{
+    ExtensionHandle, ExtensionKind, ExtensionManager, ManifestSource, ServiceDomain,
+};
+use kylver_protocol::ipc::{CompositorSnapshot, KeyboardLayoutSnapshot};
+use kylver_services::{
+    BarLayoutConfig, ServiceHub, ServiceSlice, ShellConfig, ShellSnapshot, SliceRevisions,
+    is_bar_widget_mounted,
+};
 use serde_json::json;
 
 use super::extension_config::sync_enabled_and_collect_changes;
@@ -22,7 +27,7 @@ use crate::surface::{ShellAction, ShellDispatcher};
 /// worker cleanly when dropped.
 pub struct ExtensionEventGuard {
     active: Arc<AtomicBool>,
-    tx: Option<mpsc::Sender<Option<ShellSnapshot>>>,
+    tx: Option<mpsc::Sender<Option<Arc<ShellSnapshot>>>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -46,20 +51,28 @@ impl Drop for ExtensionEventGuard {
     }
 }
 
+struct PendingEvent {
+    topic: &'static str,
+    payload: serde_json::Value,
+    target_ext_id: Option<&'static str>,
+}
+
 struct EventState {
     slices: SliceRevisions,
     wallpaper: Option<String>,
     keyboard: KeyboardLayoutSnapshot,
+    compositor: CompositorSnapshot,
     config: ShellConfig,
 }
 
 impl EventState {
-    fn new(snap: ShellSnapshot) -> Self {
+    fn new(snap: &ShellSnapshot) -> Self {
         Self {
             slices: snap.slices,
-            wallpaper: snap.theme.tokens.wallpaper,
+            wallpaper: snap.theme.tokens.wallpaper.clone(),
             keyboard: snap.compositor.raw().input.keyboard.clone(),
-            config: snap.config,
+            compositor: snap.compositor.raw().clone(),
+            config: snap.config.clone(),
         }
     }
 
@@ -99,7 +112,12 @@ impl EventState {
             for slice in changed {
                 self.collect_slice_events(snap, slice, &mut events);
             }
-            fan_out_events(&handles, &events, dispatcher);
+            fan_out_events(
+                &handles,
+                &events,
+                snap.config.bar.layout.as_ref(),
+                dispatcher,
+            );
         }));
         if let Err(err_payload) = outcome {
             tracing::error!(target: LOG_TARGET,
@@ -128,8 +146,12 @@ impl EventState {
         &mut self,
         snap: &ShellSnapshot,
         slice: ServiceSlice,
-        out: &mut Vec<(&'static str, serde_json::Value)>,
+        out: &mut Vec<PendingEvent>,
     ) {
+        if slice == ServiceSlice::Compositor {
+            self.collect_compositor(snap, out);
+            return;
+        }
         let domain = slice_to_domain(slice);
         let topic = service_event_topic(slice);
         let payload_res = if slice == ServiceSlice::Monitor {
@@ -138,38 +160,58 @@ impl EventState {
             snapshot_domain_to_json(snap, domain)
         };
         if let Ok(payload) = payload_res {
-            out.push((topic, payload));
+            out.push(PendingEvent {
+                topic,
+                payload,
+                target_ext_id: None,
+            });
         }
-        match slice {
-            ServiceSlice::Compositor => {
-                self.collect_keyboard(&snap.compositor.raw().input.keyboard, out);
-            }
-            ServiceSlice::Theme => {
-                self.collect_wallpaper(snap, out);
-            }
-            _ => {}
+        if slice == ServiceSlice::Theme {
+            self.collect_wallpaper(snap, out);
         }
     }
 
-    fn collect_keyboard(
-        &mut self,
-        next: &KeyboardLayoutSnapshot,
-        out: &mut Vec<(&'static str, serde_json::Value)>,
-    ) {
+    fn collect_compositor(&mut self, snap: &ShellSnapshot, out: &mut Vec<PendingEvent>) {
+        let next = snap.compositor.raw();
+        let perf_only = compositor_perf_only_delta(&self.compositor, next);
+        self.compositor = next.clone();
+        if perf_only {
+            if is_bar_widget_mounted("kylver.perf", true, snap.config.bar.layout.as_ref())
+                && let Ok(payload) = snapshot_domain_to_json(snap, ServiceDomain::Compositor)
+            {
+                out.push(PendingEvent {
+                    topic: service_event_topic(ServiceSlice::Compositor),
+                    payload,
+                    target_ext_id: Some("kylver.perf"),
+                });
+            }
+            return;
+        }
+        if let Ok(payload) = snapshot_domain_to_json(snap, ServiceDomain::Compositor) {
+            out.push(PendingEvent {
+                topic: service_event_topic(ServiceSlice::Compositor),
+                payload,
+                target_ext_id: None,
+            });
+        }
+        self.collect_keyboard(&next.input.keyboard, out);
+    }
+
+    fn collect_keyboard(&mut self, next: &KeyboardLayoutSnapshot, out: &mut Vec<PendingEvent>) {
         if !keyboard_layout_changed(&self.keyboard, next) {
             return;
         }
         self.keyboard = next.clone();
         if let Ok(payload) = serialize_json(next) {
-            out.push(("compositor.keyboard_layout_changed", payload));
+            out.push(PendingEvent {
+                topic: "compositor.keyboard_layout_changed",
+                payload,
+                target_ext_id: None,
+            });
         }
     }
 
-    fn collect_wallpaper(
-        &mut self,
-        snap: &ShellSnapshot,
-        out: &mut Vec<(&'static str, serde_json::Value)>,
-    ) {
+    fn collect_wallpaper(&mut self, snap: &ShellSnapshot, out: &mut Vec<PendingEvent>) {
         if snap.theme.tokens.wallpaper != self.wallpaper {
             self.wallpaper.clone_from(&snap.theme.tokens.wallpaper);
             let bg_payload = json!({
@@ -177,14 +219,43 @@ impl EventState {
                 "fit": snap.theme.tokens.wallpaper_fit.as_str(),
                 "theme": snap.theme.active_preset,
             });
-            out.push(("background.changed", bg_payload));
+            out.push(PendingEvent {
+                topic: "background.changed",
+                payload: bg_payload,
+                target_ext_id: None,
+            });
         }
     }
 }
 
+fn compositor_perf_only_delta(prev: &CompositorSnapshot, next: &CompositorSnapshot) -> bool {
+    if prev.compositor_fps == next.compositor_fps
+        && prev.compositor_cpu_tenths == next.compositor_cpu_tenths
+    {
+        return false;
+    }
+    let mut normalized = prev.clone();
+    normalized.compositor_fps = next.compositor_fps;
+    normalized.compositor_cpu_tenths = next.compositor_cpu_tenths;
+    normalized == *next
+}
+
+fn is_unmounted_bar_only(handle: &ExtensionHandle, bar_layout: Option<&BarLayoutConfig>) -> bool {
+    let manifest = handle.manifest();
+    if manifest.kinds.len() != 1 || !handle.has_kind(ExtensionKind::Bar) {
+        return false;
+    }
+    !is_bar_widget_mounted(
+        handle.id(),
+        handle.source() == ManifestSource::Bundled,
+        bar_layout,
+    )
+}
+
 fn fan_out_events(
     handles: &[ExtensionHandle],
-    events: &[(&'static str, serde_json::Value)],
+    events: &[PendingEvent],
+    bar_layout: Option<&BarLayoutConfig>,
     dispatcher: &ShellDispatcher,
 ) {
     if events.is_empty() {
@@ -193,15 +264,19 @@ fn fan_out_events(
     for handle in handles {
         let batch: Vec<(String, serde_json::Value)> = events
             .iter()
-            .filter(|(topic, _)| handle.subscribes_to(topic))
-            .map(|(topic, payload)| ((*topic).to_owned(), payload.clone()))
+            .filter(|ev| {
+                ev.target_ext_id.is_none_or(|id| id == handle.id())
+                    && handle.subscribes_to(ev.topic)
+            })
+            .map(|ev| (ev.topic.to_owned(), ev.payload.clone()))
             .collect();
         if batch.is_empty() {
             continue;
         }
+        let should_redraw = !is_unmounted_bar_only(handle, bar_layout);
         let disp = dispatcher.clone();
         let _ = handle.spawn_events_if_idle(batch, move |changed| {
-            if changed {
+            if changed && should_redraw {
                 disp.dispatch(ShellAction::RequestRedraw);
             }
         });
@@ -264,10 +339,10 @@ pub fn wire_service_events_to_extensions(
     let active_sub = Arc::clone(&active);
     let active_worker = Arc::clone(&active);
 
-    let mut state = EventState::new(hub.snapshot());
+    let mut state = EventState::new(&hub.snapshot_arc());
 
     let weak_ext = Arc::downgrade(&extensions);
-    let (tx, rx) = mpsc::channel::<Option<ShellSnapshot>>();
+    let (tx, rx) = mpsc::channel::<Option<Arc<ShellSnapshot>>>();
     let sub_tx = tx.clone();
 
     let worker = thread::Builder::new()
@@ -286,11 +361,11 @@ pub fn wire_service_events_to_extensions(
         })
         .ok();
 
-    hub.subscribe_slices(EXTENSION_EVENT_SLICES, move |snap| {
+    hub.subscribe_slices_arc(EXTENSION_EVENT_SLICES, move |snap| {
         if !active_sub.load(Ordering::Relaxed) {
             return;
         }
-        let _ = sub_tx.send(Some(snap.clone()));
+        let _ = sub_tx.send(Some(Arc::clone(snap)));
     });
 
     ExtensionEventGuard {
@@ -358,4 +433,125 @@ pub const fn service_event_topic(slice: ServiceSlice) -> &'static str {
 #[must_use]
 pub fn slices_changed(prev: &SliceRevisions, next: &SliceRevisions) -> bool {
     !next.changed_slices(prev).is_empty()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    #[test]
+    fn compositor_perf_only_delta_detects_only_fps_or_cpu_changes() {
+        let base = CompositorSnapshot::default();
+        assert!(!compositor_perf_only_delta(&base, &base));
+
+        let mut perf = base.clone();
+        perf.compositor_fps = 144;
+        perf.compositor_cpu_tenths = 23;
+        assert!(compositor_perf_only_delta(&base, &perf));
+
+        let mut mixed = perf.clone();
+        mixed.outputs.push(kylver_protocol::ipc::OutputSummary {
+            name: "DP-1".to_owned(),
+            active_workspace: 2,
+            ..kylver_protocol::ipc::OutputSummary::default()
+        });
+        assert!(!compositor_perf_only_delta(&base, &mixed));
+    }
+
+    #[test]
+    fn perf_only_delta_wakes_only_mounted_perf_extension() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let make_ext = |dir_name: &str, id: &str| {
+            let ext_dir = tmp.path().join(dir_name);
+            std::fs::create_dir_all(&ext_dir).expect("mkdir");
+            std::fs::write(
+                ext_dir.join("manifest.toml"),
+                format!(
+                    r#"
+id = "{id}"
+name = "{id}"
+version = "0.1.0"
+kinds = ["bar"]
+capabilities = ["compositor"]
+"#
+                ),
+            )
+            .expect("manifest");
+            std::fs::write(
+                ext_dir.join("init.luau"),
+                r#"
+local M = {}
+function M.init()
+    local s = { events = 0 }
+    pcall(shell.compositor.on_change, nil)
+    return s
+end
+function M.on_event(s, topic, _payload)
+    if topic == "compositor.changed" then
+        s.events = s.events + 1
+        return true
+    end
+    return false
+end
+function M.render_bar(s)
+    return ui.text(tostring(s.events))
+end
+return M
+"#,
+            )
+            .expect("init");
+            ext_dir
+        };
+
+        let perf_dir = make_ext("perf", "kylver.perf");
+        let other_dir = make_ext("other", "kylver.workspaces");
+        let mut mgr = ExtensionManager::new(Arc::new(kylver_luau::NoopHostBridge));
+        mgr.load_extension_dir(&perf_dir, ManifestSource::Bundled)
+            .expect("load perf");
+        mgr.load_extension_dir(&other_dir, ManifestSource::Bundled)
+            .expect("load other");
+        let mgr = Arc::new(Mutex::new(mgr));
+
+        let hub = ServiceHub::offline();
+        let (tx, rx) = mpsc::channel();
+        let disp = ShellDispatcher::from_mpsc(tx);
+        let mut state = EventState::new(&hub.snapshot_arc());
+
+        // Perf-only delta when kylver.perf is NOT mounted wakes neither extension.
+        hub.update_compositor_snapshot(CompositorSnapshot {
+            compositor_fps: 60,
+            compositor_cpu_tenths: 10,
+            ..CompositorSnapshot::default()
+        });
+        state.forward(&mgr, &hub.snapshot_arc(), &disp);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(rx.try_recv().is_err());
+
+        // Mounting kylver.perf lets perf-only deltas wake ONLY kylver.perf.
+        let mut cfg = hub.snapshot().config;
+        let mut layout = BarLayoutConfig::default_bundled();
+        layout.add_to_zone(kylver_services::BarZone::Right, "kylver.perf");
+        cfg.bar.layout = Some(layout);
+        hub.set_config(cfg);
+        state.forward(&mgr, &hub.snapshot_arc(), &disp);
+
+        hub.update_compositor_snapshot(CompositorSnapshot {
+            compositor_fps: 120,
+            compositor_cpu_tenths: 20,
+            ..CompositorSnapshot::default()
+        });
+        state.forward(&mgr, &hub.snapshot_arc(), &disp);
+        let _ = rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("mounted kylver.perf redraw");
+
+        let mut guard = mgr.lock().expect("lock");
+        let perf_node = guard.render_bar("kylver.perf", &kylver_luau::MonitorCtx::default());
+        let other_node = guard.render_bar("kylver.workspaces", &kylver_luau::MonitorCtx::default());
+        assert!(matches!(perf_node, Some(kylver_luau::ViewNode::Text { text, .. }) if text == "1"));
+        assert!(
+            matches!(other_node, Some(kylver_luau::ViewNode::Text { text, .. }) if text == "0")
+        );
+    }
 }

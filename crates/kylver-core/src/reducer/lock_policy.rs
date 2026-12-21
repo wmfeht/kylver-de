@@ -36,6 +36,7 @@ const fn is_allowed_while_locked(action: &Action) -> bool {
             | Action::SetWorkspaceCount(_)
             | Action::Relayout
             | Action::WindowAdded { .. }
+            | Action::WindowAddedWithPlacement { .. }
             | Action::WindowAddedOnWorkspace { .. }
             | Action::RelocateWindowToWorkspace { .. }
             | Action::WindowRemoved { .. }

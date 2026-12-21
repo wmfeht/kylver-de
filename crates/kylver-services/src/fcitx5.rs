@@ -12,12 +12,14 @@ use std::time::Duration;
 
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
-use zbus::fdo::DBusProxy;
+use zbus::fdo::{DBusProxy, NameOwnerChangedStream, PropertiesProxy};
+use zbus::names::{BusName, InterfaceName, OwnedBusName};
 use zbus::proxy::CacheProperties;
 use zbus::{Connection, MatchRule, MessageStream, Proxy};
 
 use crate::ServiceError;
 use crate::fs_watch::{self, WatchGuard, WatchTarget};
+use crate::tray::{SNI_DEFAULT_PATH, SNI_INTERFACE};
 
 /// Fcitx5 well-known D-Bus service name.
 pub const FCITX5_BUS_NAME: &str = "org.fcitx.Fcitx5";
@@ -637,91 +639,59 @@ impl Fcitx5Service {
         let Some(conn) = self.connect().await else {
             return;
         };
-        let Some(proxy) = build_fcitx5_proxy(&conn).await else {
+        let Some(mut monitor) = Fcitx5Monitor::connect(&conn).await else {
             self.disconnect();
             return;
         };
-        let mut owner_stream = match DBusProxy::new(&conn).await {
-            Ok(dbus) => dbus.receive_name_owner_changed().await.ok(),
-            Err(_) => None,
-        };
-        let props = MatchRule::builder()
-            .msg_type(zbus::message::Type::Signal)
-            .interface("org.freedesktop.DBus.Properties")
-            .and_then(|b| b.member("PropertiesChanged"))
-            .and_then(|b| b.path(FCITX5_CONTROLLER_PATH));
-        let mut props_stream = signal_stream(&conn, props.ok().map(|b| b.build())).await;
-        let controller = MatchRule::builder()
-            .msg_type(zbus::message::Type::Signal)
-            .interface(FCITX5_CONTROLLER_INTERFACE);
-
-        let mut controller_stream = signal_stream(&conn, controller.ok().map(|b| b.build())).await;
-        refresh_fcitx5_from_dbus(self, &proxy, &on_change).await;
-
-        let mut poll_interval = tokio::time::interval(Duration::from_secs(2));
-        poll_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        // Consume the immediate first tick because we just refreshed above.
-        poll_interval.tick().await;
+        if monitor.fcitx5_owner.is_some() {
+            refresh_fcitx5_from_dbus(self, &monitor.proxy, &on_change).await;
+        }
 
         while running.load(Ordering::Acquire) {
+            let poll_delay = monitor.poll_interval();
             tokio::select! {
-                signal = next_signal(&mut owner_stream) => {
+                signal = next_signal(&mut monitor.owner_stream) => {
                     if let Some(signal) = signal {
-                        self.owner_changed(signal, &proxy, &on_change).await;
+                        monitor.handle_owner_change(self, signal, &on_change).await;
                     } else {
-                        owner_stream = None;
+                        monitor.owner_stream = None;
                     }
                 }
-                message = next_signal(&mut props_stream) => {
+                message = next_signal(&mut monitor.sni_stream) => {
                     match message {
-                        Some(Ok(_)) => refresh_fcitx5_from_dbus(self, &proxy, &on_change).await,
-                        Some(Err(_)) => {}
-                        None => props_stream = None,
+                        Some(Ok(msg)) if is_sni_refresh_signal(&msg) => {
+                            refresh_fcitx5_from_dbus(self, &monitor.proxy, &on_change).await;
+                        }
+                        Some(Ok(_) | Err(_)) => {}
+                        None => monitor.sni_stream = None,
                     }
                 }
-                message = next_signal(&mut controller_stream) => {
+                message = next_signal(&mut monitor.props_stream) => {
                     match message {
-                        Some(Ok(_)) => refresh_fcitx5_from_dbus(self, &proxy, &on_change).await,
-                        Some(Err(_)) => {}
-                        None => controller_stream = None,
+                        Some(Ok(_)) if monitor.fcitx5_owner.is_some() => {
+                            refresh_fcitx5_from_dbus(self, &monitor.proxy, &on_change).await;
+                        }
+                        Some(Ok(_) | Err(_)) => {}
+                        None => monitor.props_stream = None,
                     }
                 }
-                _ = poll_interval.tick() => {
-                    refresh_fcitx5_from_dbus(self, &proxy, &on_change).await;
+                message = next_signal(&mut monitor.controller_stream) => {
+                    match message {
+                        Some(Ok(_)) if monitor.fcitx5_owner.is_some() => {
+                            refresh_fcitx5_from_dbus(self, &monitor.proxy, &on_change).await;
+                        }
+                        Some(Ok(_) | Err(_)) => {}
+                        None => monitor.controller_stream = None,
+                    }
+                }
+                () = next_poll_tick(poll_delay) => {
+                    if monitor.fcitx5_owner.is_some() {
+                        refresh_fcitx5_from_dbus(self, &monitor.proxy, &on_change).await;
+                    }
                 }
             }
         }
         self.disconnect();
-    }
-
-    async fn owner_changed(
-        &self,
-        signal: zbus::fdo::NameOwnerChanged,
-        proxy: &Proxy<'_>,
-        on_change: &Arc<impl Fn(Fcitx5Snapshot) + Send + Sync + 'static>,
-    ) {
-        let Ok(args) = signal.args() else { return };
-        if args.name().as_str() != FCITX5_BUS_NAME {
-            return;
-        }
-        if args
-            .new_owner()
-            .as_ref()
-            .is_none_or(|owner| owner.is_empty())
-        {
-            let cur = self.snapshot();
-            let profile_available = !cur.input_methods.is_empty();
-            let fallback_im = if profile_available {
-                cur.active_im
-            } else {
-                String::new()
-            };
-            if self.apply_active_im(fallback_im, profile_available) {
-                on_change(self.snapshot());
-            }
-        } else {
-            refresh_fcitx5_from_dbus(self, proxy, on_change).await;
-        }
     }
 
     fn next_im_name(&self) -> Option<String> {
@@ -843,6 +813,117 @@ impl Fcitx5Service {
     }
 }
 
+struct Fcitx5Monitor<'a> {
+    conn: &'a Connection,
+    proxy: Proxy<'a>,
+    owner_stream: Option<NameOwnerChangedStream>,
+    props_stream: Option<MessageStream>,
+    controller_stream: Option<MessageStream>,
+    sni_stream: Option<MessageStream>,
+    fcitx5_owner: Option<String>,
+}
+
+impl<'a> Fcitx5Monitor<'a> {
+    async fn connect(conn: &'a Connection) -> Option<Self> {
+        let proxy = build_fcitx5_proxy(conn).await?;
+        let dbus_proxy = DBusProxy::builder(conn)
+            .cache_properties(CacheProperties::No)
+            .build()
+            .await
+            .ok();
+        let owner_stream = match dbus_proxy.as_ref() {
+            Some(dbus) => dbus
+                .receive_name_owner_changed_with_args(&[(0, FCITX5_BUS_NAME)])
+                .await
+                .ok(),
+            None => None,
+        };
+        let props = MatchRule::builder()
+            .msg_type(zbus::message::Type::Signal)
+            .interface("org.freedesktop.DBus.Properties")
+            .and_then(|b| b.member("PropertiesChanged"))
+            .and_then(|b| b.path(FCITX5_CONTROLLER_PATH));
+        let props_stream = signal_stream(conn, props.ok().map(|b| b.build())).await;
+        let controller = MatchRule::builder()
+            .msg_type(zbus::message::Type::Signal)
+            .interface(FCITX5_CONTROLLER_INTERFACE);
+        let controller_stream = signal_stream(conn, controller.ok().map(|b| b.build())).await;
+        let mut monitor = Self {
+            conn,
+            proxy,
+            owner_stream,
+            props_stream,
+            controller_stream,
+            sni_stream: None,
+            fcitx5_owner: None,
+        };
+        if let Some(dbus) = dbus_proxy.as_ref()
+            && let Some(owner) = get_fcitx5_owner(dbus).await
+        {
+            monitor.attach_sni(owner).await;
+        }
+        Some(monitor)
+    }
+
+    fn poll_interval(&self) -> Option<Duration> {
+        fcitx5_poll_interval(
+            self.fcitx5_owner.is_some(),
+            self.owner_stream.is_some(),
+            self.sni_stream.is_some(),
+        )
+    }
+
+    async fn handle_owner_change(
+        &mut self,
+        service: &Fcitx5Service,
+        signal: zbus::fdo::NameOwnerChanged,
+        on_change: &Arc<impl Fn(Fcitx5Snapshot) + Send + Sync + 'static>,
+    ) {
+        let Ok(args) = signal.args() else { return };
+        if args.name().as_str() != FCITX5_BUS_NAME {
+            return;
+        }
+        let next_owner = args
+            .new_owner()
+            .as_ref()
+            .filter(|owner| !owner.is_empty())
+            .map(ToString::to_string);
+        match next_owner {
+            None => {
+                self.sni_stream = None;
+                self.fcitx5_owner = None;
+                apply_fcitx5_offline(service, on_change);
+            }
+            Some(owner) => {
+                self.attach_sni(owner).await;
+                refresh_fcitx5_from_dbus(service, &self.proxy, on_change).await;
+            }
+        }
+    }
+
+    async fn attach_sni(&mut self, owner: String) {
+        self.sni_stream = None;
+        self.sni_stream = open_sni_stream(self.conn, &owner).await;
+        self.fcitx5_owner = Some(owner);
+    }
+}
+
+fn apply_fcitx5_offline(
+    service: &Fcitx5Service,
+    on_change: &Arc<impl Fn(Fcitx5Snapshot) + Send + Sync + 'static>,
+) {
+    let cur = service.snapshot();
+    let profile_available = !cur.input_methods.is_empty();
+    let fallback_im = if profile_available {
+        cur.active_im
+    } else {
+        String::new()
+    };
+    if service.apply_active_im(fallback_im, profile_available) {
+        on_change(service.snapshot());
+    }
+}
+
 async fn signal_stream(
     conn: &Connection,
     rule: Option<MatchRule<'static>>,
@@ -850,6 +931,93 @@ async fn signal_stream(
     MessageStream::for_match_rule(rule?, conn, Some(32))
         .await
         .ok()
+}
+
+const FCITX5_DEGRADED_POLL_INTERVAL: Duration = Duration::from_secs(2);
+const FCITX5_SNI_PROBE_TIMEOUT: Duration = Duration::from_millis(250);
+
+// Upstream fcitx5 emits no Controller1/PropertiesChanged signal on hotkey IM switches,
+// so keep polling while running unless /StatusNotifierItem events are verified active.
+fn fcitx5_poll_interval(
+    fcitx5_running: bool,
+    owner_stream_active: bool,
+    sni_active: bool,
+) -> Option<Duration> {
+    if !fcitx5_running || (owner_stream_active && sni_active) {
+        None
+    } else {
+        Some(FCITX5_DEGRADED_POLL_INTERVAL)
+    }
+}
+
+fn build_sni_match_rule(owner: &str) -> Option<MatchRule<'static>> {
+    let sender = OwnedBusName::try_from(owner.to_owned()).ok()?;
+    MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .sender(sender)
+        .ok()?
+        .path(SNI_DEFAULT_PATH)
+        .ok()?
+        .interface(SNI_INTERFACE)
+        .ok()
+        .map(|b| b.build())
+}
+
+fn is_sni_refresh_signal(msg: &zbus::Message) -> bool {
+    matches!(
+        msg.header().member().map(|m| m.as_str()),
+        Some("NewIcon" | "NewToolTip")
+    )
+}
+
+async fn get_fcitx5_owner(dbus: &DBusProxy<'_>) -> Option<String> {
+    let name = BusName::try_from(FCITX5_BUS_NAME).ok()?;
+    tokio::time::timeout(FCITX5_SNI_PROBE_TIMEOUT, dbus.get_name_owner(name))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .map(|owner| owner.to_string())
+}
+
+async fn probe_sni_object(conn: &Connection, owner: &str) -> bool {
+    let Ok(interface) = InterfaceName::try_from(SNI_INTERFACE) else {
+        return false;
+    };
+    tokio::time::timeout(FCITX5_SNI_PROBE_TIMEOUT, async {
+        let proxy = PropertiesProxy::builder(conn)
+            .destination(owner)
+            .ok()?
+            .path(SNI_DEFAULT_PATH)
+            .ok()?
+            .cache_properties(CacheProperties::No)
+            .build()
+            .await
+            .ok()?;
+        if proxy.get(interface.clone(), "Id").await.is_ok() {
+            return Some(());
+        }
+        proxy.get(interface, "IconName").await.ok().map(|_| ())
+    })
+    .await
+    .ok()
+    .flatten()
+    .is_some()
+}
+
+async fn open_sni_stream(conn: &Connection, owner: &str) -> Option<MessageStream> {
+    let stream = signal_stream(conn, build_sni_match_rule(owner)).await?;
+    if probe_sni_object(conn, owner).await {
+        Some(stream)
+    } else {
+        None
+    }
+}
+
+async fn next_poll_tick(interval: Option<Duration>) {
+    match interval {
+        Some(delay) => tokio::time::sleep(delay).await,
+        None => std::future::pending().await,
+    }
 }
 
 async fn next_signal<S: futures_util::Stream + Unpin>(stream: &mut Option<S>) -> Option<S::Item> {
@@ -1057,5 +1225,42 @@ Layout=
             Err(ServiceError::InvalidArgs(_))
         ));
         assert!(!svc.snapshot().available);
+    }
+
+    #[test]
+    fn poll_interval_suppresses_polling_when_absent_or_sni_active() {
+        assert_eq!(fcitx5_poll_interval(false, false, false), None);
+        assert_eq!(fcitx5_poll_interval(false, true, false), None);
+        assert_eq!(fcitx5_poll_interval(false, true, true), None);
+        assert_eq!(fcitx5_poll_interval(false, false, true), None);
+        assert_eq!(fcitx5_poll_interval(true, true, true), None);
+        assert_eq!(
+            fcitx5_poll_interval(true, true, false),
+            Some(FCITX5_DEGRADED_POLL_INTERVAL)
+        );
+        assert_eq!(
+            fcitx5_poll_interval(true, false, true),
+            Some(FCITX5_DEGRADED_POLL_INTERVAL)
+        );
+        assert_eq!(
+            fcitx5_poll_interval(true, false, false),
+            Some(FCITX5_DEGRADED_POLL_INTERVAL)
+        );
+    }
+
+    #[test]
+    fn build_sni_match_rule_scopes_to_owner_path_and_interface() {
+        let rule = build_sni_match_rule(":1.42").expect("valid unique bus name rule");
+        assert_eq!(rule.msg_type(), Some(zbus::message::Type::Signal));
+        assert_eq!(rule.sender().map(|sender| sender.as_str()), Some(":1.42"));
+        assert!(matches!(
+            rule.path_spec(),
+            Some(zbus::match_rule::PathSpec::Path(path)) if path.as_str() == SNI_DEFAULT_PATH
+        ));
+        assert_eq!(
+            rule.interface().map(|iface| iface.as_str()),
+            Some(SNI_INTERFACE)
+        );
+        assert!(build_sni_match_rule("not a valid bus name").is_none());
     }
 }

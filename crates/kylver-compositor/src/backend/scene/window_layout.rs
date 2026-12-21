@@ -315,7 +315,7 @@ pub(super) fn collect_visible_windows_for_output_into(
             collect_overview_all_items(state, query, out, seen);
         }
     }
-    if !state.modal_windows.is_empty() || !sliding_this_output {
+    if state.has_elevated_dialogs() || !sliding_this_output {
         out.sort_by_key(|w| {
             (
                 !w.outgoing,

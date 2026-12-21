@@ -60,6 +60,11 @@ impl WaylandLockState {
                     (),
                 ));
             }
+            "wp_fractional_scale_manager_v1" if self.fractional_scale_manager.is_none() => {
+                self.fractional_scale_manager = Some(
+                    registry.bind::<WpFractionalScaleManagerV1, _, _>(name, version.min(1), qh, ()),
+                );
+            }
             "wl_seat" if self.seat.is_none() => {
                 self.seat = Some(registry.bind::<WlSeat, _, _>(name, version.min(9), qh, ()));
             }

@@ -51,6 +51,7 @@ fn action_mutates_metadata_revision(action: &Action) -> bool {
         action,
         Action::WindowMetadataChanged { .. }
             | Action::WindowAdded { .. }
+            | Action::WindowAddedWithPlacement { .. }
             | Action::WindowAddedOnWorkspace { .. }
             | Action::RelocateWindowToWorkspace { .. }
             | Action::WindowRemoved { .. }
@@ -361,8 +362,13 @@ impl KylverState {
                     .map_or_else(|| self.core.focused_workspace_key(), |w| w.workspace_key()),
                 _ => self.core.focused_workspace_key(),
             },
-            added_window_id: match *action {
-                Action::WindowAdded { id } => Some(id),
+            added_window_id: match action {
+                Action::WindowAdded { id } => Some(*id),
+                Action::WindowAddedWithPlacement { id, placement }
+                    if placement.app_id.trim().is_empty() =>
+                {
+                    Some(*id)
+                }
                 _ => None,
             },
             metadata_app_id: match action {
@@ -654,6 +660,9 @@ impl KylverState {
             .is_some_and(|w| w.app_id != app_id || w.title != title);
         if changed {
             self.dispatch(Action::WindowMetadataChanged { id, app_id, title });
+            if self.pending_toplevel_placement.contains_key(&id) {
+                let _ = self.apply_auto_float_placement(id, true);
+            }
             true
         } else {
             false
@@ -735,6 +744,9 @@ impl KylverState {
         let changed = self.core.window(id).is_some_and(|w| w.size_hints != hints);
         if changed {
             self.dispatch(Action::SetWindowSizeHints { id, hints });
+            if self.pending_toplevel_placement.contains_key(&id) {
+                let _ = self.apply_auto_float_placement(id, true);
+            }
             true
         } else {
             false

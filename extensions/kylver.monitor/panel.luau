@@ -32,6 +32,14 @@ export type NightLightState = {
 	yielded_outputs: { string },
 }
 
+export type BrightnessHold = {
+	dragging: boolean,
+	percent: number,
+	stale_percent: number?,
+	emitted_values: { [number]: boolean },
+	until_sec: number,
+}
+
 export type MonitorState = {
 	config: { [string]: any },
 	monitors: { MonitorInfo },
@@ -41,6 +49,7 @@ export type MonitorState = {
 	brightness_percent: number,
 	brightness_by_output: { [string]: OutputBrightness },
 	brightness_by_connector: { [string]: ConnectorBrightness },
+	brightness_holds: { [string]: BrightnessHold },
 	night_light_available: boolean,
 	night_light_enabled: boolean,
 	night_light_temp_k: number,
@@ -325,6 +334,18 @@ local function available_refresh_rates(mon: MonitorInfo): { RefreshOption }
 	return out
 end
 
+local function resolve_brightness_backend(mon: MonitorInfo, entry: OutputBrightness?): string
+	if entry ~= nil then
+		return entry.backend
+	elseif type(mon.brightness_backend) == "string" then
+		return mon.brightness_backend
+	elseif mon.internal then
+		return "sysfs"
+	else
+		return "ddc-ci"
+	end
+end
+
 function Panel.render(state: MonitorState, panel_ctx: any): any
 	local mon = state.monitors[state.selected_index] or state.monitors[1]
 	local inner_width = if panel_ctx and panel_ctx.width and panel_ctx.width > 0 then panel_ctx.width else 336
@@ -433,10 +454,11 @@ function Panel.render(state: MonitorState, panel_ctx: any): any
 	-- Per-monitor Brightness slider (reading brightness_by_output[selected.name]; hidden when unavailable)
 	local sel_entry = state.brightness_by_output[mon.name]
 	local sel_bright_avail = if sel_entry ~= nil then sel_entry.available else (mon.brightness_available == true)
+	local sel_backend = resolve_brightness_backend(mon, sel_entry)
+	local sel_min_pct = if sel_backend == "sysfs" then 1 else 0
 	local sel_bright_pct = if sel_entry ~= nil
-		then math.clamp(math.floor(sel_entry.percent + 0.5), 0, 100)
-		else math.clamp(math.floor((mon.brightness or 100) + 0.5), 0, 100)
-	local sel_backend: string? = if sel_entry ~= nil then sel_entry.backend else mon.brightness_backend
+		then math.clamp(math.floor(sel_entry.percent + 0.5), sel_min_pct, 100)
+		else math.clamp(math.floor((mon.brightness or 100) + 0.5), sel_min_pct, 100)
 
 	if sel_bright_avail then
 		local header_left: any
@@ -470,7 +492,7 @@ function Panel.render(state: MonitorState, panel_ctx: any): any
 					key = "brightness_slider:" .. mon.name,
 					tooltip = "Brightness for " .. mon.name,
 					width = inner_width,
-					min = 0,
+					min = sel_min_pct,
 					max = 100,
 					step = 1,
 					value = sel_bright_pct,
@@ -491,11 +513,7 @@ function Panel.render(state: MonitorState, panel_ctx: any): any
 				local pct = if entry ~= nil
 					then math.clamp(math.floor(entry.percent + 0.5), 0, 100)
 					else math.clamp(math.floor((m.brightness or 100) + 0.5), 0, 100)
-				local backend = if entry ~= nil
-					then entry.backend
-					elseif type(m.brightness_backend) == "string" then m.brightness_backend
-					elseif m.internal then "sysfs"
-					else "ddc-ci"
+				local backend = resolve_brightness_backend(m, entry)
 				table.insert(controllable, {
 					mon = m,
 					percent = pct,
@@ -515,6 +533,8 @@ function Panel.render(state: MonitorState, panel_ctx: any): any
 				}),
 			}
 			for _, item in ipairs(controllable) do
+				local item_min_pct = if item.backend == "sysfs" then 1 else 0
+				local item_pct = math.clamp(item.percent, item_min_pct, 100)
 				local tag = if item.backend == "ddc-ci"
 					then "DDC/CI"
 					elseif item.backend == "sysfs" then "Internal"
@@ -540,7 +560,7 @@ function Panel.render(state: MonitorState, panel_ctx: any): any
 					ui.col({ key = "multi_brightness_row:" .. item.mon.name, width = section_width, gap = 2 }, {
 						ui.row({ width = section_width, align = "center", justify = "space-between" }, {
 							ui.row({ align = "center", gap = 6 }, label_parts),
-							ui.text(string.format("%d%%", item.percent), {
+							ui.text(string.format("%d%%", item_pct), {
 								key = "multi_brightness_value:" .. item.mon.name,
 								font_size = 11,
 								color = "text.muted",
@@ -550,10 +570,10 @@ function Panel.render(state: MonitorState, panel_ctx: any): any
 							key = "multi_brightness_slider:" .. item.mon.name,
 							tooltip = "All Displays: Brightness for " .. item.mon.name,
 							width = section_width,
-							min = 0,
+							min = item_min_pct,
 							max = 100,
 							step = 1,
-							value = item.percent,
+							value = item_pct,
 							on_change = ui.action("output_brightness_change", { output = item.mon.name }),
 							on_commit = ui.action("output_brightness_commit", { output = item.mon.name }),
 						}),

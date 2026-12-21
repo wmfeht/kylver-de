@@ -14,6 +14,7 @@ pub mod loader;
 pub mod monitor;
 pub mod paths;
 pub mod presets;
+pub mod rules;
 pub mod tokens;
 pub mod tone;
 pub mod wallpaper;
@@ -47,14 +48,20 @@ pub use monitor::{
     WorkspaceSwitchingMode,
 };
 pub use paths::{
-    DEFAULT_XDG_CONFIG_DIRS, DEFAULT_XDG_DATA_DIRS, SYNC_DIR_ENV_VAR, SYSTEM_DATA_SUBDIR,
-    SYSTEM_SYNC_DIR, XdgEnv, default_sync_dirs, default_sync_dirs_with_env, kylver_data_dirs,
-    kylver_data_file_candidates, kylver_layered_asset_dirs, user_sync_dir,
+    DEFAULT_XDG_CONFIG_DIRS, DEFAULT_XDG_DATA_DIRS, RULES_DIR_ENV_VAR, SYNC_DIR_ENV_VAR,
+    SYSTEM_DATA_SUBDIR, SYSTEM_RULES_DIR, SYSTEM_SYNC_DIR, XdgEnv, default_rules_dirs,
+    default_rules_dirs_with_env, default_sync_dirs, default_sync_dirs_with_env, kylver_data_dirs,
+    kylver_data_file_candidates, kylver_layered_asset_dirs, user_rules_dir, user_sync_dir,
 };
 pub use presets::{
     BUNDLED_PRESET_NAMES, DEFAULT_PRESET_NAME, bundled_preset_names, bundled_presets,
     catppuccin_mocha, gruvbox_dark, kylver, kylver_dark, kylver_light, nord, preset_by_name,
     tokyo_night,
+};
+pub use rules::{
+    HdrRuleSection, PlacementRuleSection, RuleLoadError, RuleMeta, RuleSourceLayer,
+    TransparencyMode, TransparencyRuleSection, WindowRule, WindowRuleConfig, WindowRuleMatch,
+    WindowRuleStore, discover_rules_in_dirs,
 };
 pub use tokens::{
     BorderTokens, DEFAULT_DECORATION_ID, DEFAULT_WINDOW_INNER_GAP, DEFAULT_WINDOW_OUTER_GAP,

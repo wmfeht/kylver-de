@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: MIT
+
+[rule]
+id = "gtk-file-chooser"
+label = "GTK File Chooser Dialog"
+
+[match]
+app_id = { mode = "exact", value = "GtkFileChooserDialog" }
+
+[placement]
+floating = true
+centered = true

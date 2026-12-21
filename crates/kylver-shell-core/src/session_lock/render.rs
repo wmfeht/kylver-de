@@ -24,7 +24,7 @@ struct LockFrame {
     time_text: String,
     date_text: String,
     wallpaper: Option<Arc<RgbaImageBuffer>>,
-    scale: f32,
+    scale_120: u32,
     xkb_layout: String,
 }
 
@@ -40,7 +40,7 @@ impl LockFrame {
         } else {
             self.wallpaper
         };
-        runtime.set_viewport((width as f32, height as f32), self.scale);
+        runtime.set_viewport((width as f32, height as f32), self.scale_120 as f32 / 120.0);
         runtime.update_state(|st, _tx| {
             st.width = width;
             st.height = height;
@@ -98,10 +98,12 @@ impl WaylandLockState {
             height,
             self.config.lock_config.blur_wallpaper,
         );
-        let scale = self
-            .outputs
+        let int_scale = self.outputs.get(&output_id).map_or(1, |o| o.scale);
+        let frac_scale = self
+            .surfaces
             .get(&output_id)
-            .map_or(1.0, |o| (o.scale.max(1)) as f32);
+            .and_then(|s| s.fractional_scale_120);
+        let scale_120 = effective_scale_120(frac_scale, int_scale);
         let xkb_layout = self.xkb_layout_name.clone();
         LockFrame {
             size: (width, height),
@@ -118,7 +120,7 @@ impl WaylandLockState {
             time_text,
             date_text,
             wallpaper,
-            scale,
+            scale_120,
             xkb_layout,
         }
     }
@@ -234,7 +236,7 @@ impl LockSurfaceSlot {
         let now_inst = frame.now_inst;
         let is_primary = frame.is_primary;
         let shake_active = frame.shake_active;
-        let render_scale_120 = (frame.scale * 120.0).round().max(1.0) as u32;
+        let render_scale_120 = frame.scale_120;
         frame.update_rune(runtime, *wallpaper_disabled);
         // Respect `kylver_rune_surface_v1.frame_done` backpressure (matching
         // `ShellHost` and `kylver-settings`): stepping a second frame before the

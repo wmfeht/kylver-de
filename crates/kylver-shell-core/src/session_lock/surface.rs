@@ -20,8 +20,15 @@ impl LockSurfaceBackend {
 }
 
 impl LockSurfaceSlot {
+    pub(super) fn is_rune(&self) -> bool {
+        matches!(self.backend, LockSurfaceBackend::Rune { .. })
+    }
+
     pub(super) fn destroy(self) {
         self.lock_surface.destroy();
+        if let Some(fs) = self.fractional_scale {
+            fs.destroy();
+        }
         match self.backend {
             LockSurfaceBackend::Rune { rune_surface, .. } => {
                 rune_surface.destroy();
@@ -44,10 +51,15 @@ impl LockSurfaceSlot {
 
 impl WaylandLockState {
     pub(super) fn rune_target(&self, output_id: u32, size: (u32, u32)) -> RuneTarget {
-        let (out_name, scale) = self.outputs.get(&output_id).map_or_else(
-            || (format!("output-{output_id}"), 1.0_f32),
-            |o| (o.name.clone(), (o.scale.max(1)) as f32),
+        let (out_name, int_scale) = self.outputs.get(&output_id).map_or_else(
+            || (format!("output-{output_id}"), 1_i32),
+            |o| (o.name.clone(), o.scale.max(1)),
         );
+        let frac_scale = self
+            .surfaces
+            .get(&output_id)
+            .and_then(|s| s.fractional_scale_120);
+        let scale = effective_scale_120(frac_scale, int_scale) as f32 / 120.0;
         let is_primary = self.machine().primary_output_id() == Some(output_id);
         RuneTarget {
             output: OutputInfo {
@@ -104,6 +116,12 @@ impl WaylandLockState {
         let surface = compositor.create_surface(qh, ());
         let surface_id = surface.id();
         let lock_surface = lock.get_lock_surface(&surface, &out.wl_output, qh, output_id);
+        // Request fractional scale after `get_lock_surface` so the compositor has already entered
+        // this surface on `out.wl_output` and never reports another output's fallback scale.
+        let fractional_scale = self
+            .fractional_scale_manager
+            .as_ref()
+            .map(|mgr| mgr.get_fractional_scale(&surface, qh, output_id));
 
         let backend = if let Some(rune_manager) = &self.rune_manager {
             let target = self.rune_target(output_id, (out.width.max(1), out.height.max(1)));
@@ -137,6 +155,8 @@ impl WaylandLockState {
             LockSurfaceSlot {
                 surface,
                 lock_surface,
+                fractional_scale,
+                fractional_scale_120: None,
                 configured_size: None,
                 backend,
             },

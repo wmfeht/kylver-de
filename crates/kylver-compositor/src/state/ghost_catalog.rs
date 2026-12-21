@@ -53,22 +53,32 @@ impl KylverState {
             });
     }
 
+    pub(super) fn take_matching_ghost_launch_affinity(
+        &mut self,
+        app_id: &str,
+        now: Instant,
+    ) -> Option<super::PendingGhostLaunchAffinity> {
+        if app_id.trim().is_empty() {
+            return None;
+        }
+        self.pending_ghost_launches
+            .retain(|entry| entry.expires_at > now);
+        let idx = self
+            .pending_ghost_launches
+            .iter()
+            .position(|entry| entry.matches_app_id(app_id))?;
+        Some(self.pending_ghost_launches.remove(idx))
+    }
+
     pub(super) fn try_apply_ghost_launch_affinity(
         &mut self,
         id: WindowId,
         app_id: &str,
         now: Instant,
     ) {
-        self.pending_ghost_launches
-            .retain(|entry| entry.expires_at > now);
-        let Some(idx) = self
-            .pending_ghost_launches
-            .iter()
-            .position(|entry| entry.matches_app_id(app_id))
-        else {
+        let Some(affinity) = self.take_matching_ghost_launch_affinity(app_id, now) else {
             return;
         };
-        let affinity = self.pending_ghost_launches.remove(idx);
         let current_ws = self
             .core
             .window(id)

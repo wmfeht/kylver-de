@@ -21,7 +21,7 @@ use transport::{HostTransport, PanelTransport, SurfaceKey};
 
 use crate::cutout::DisplayCutouts;
 use crate::idle_daemon::IdleDaemon;
-use crate::luau_host::ActiveModalState;
+use crate::luau_host::{ActiveModalState, RuntimeExtensionConfigs};
 use crate::overlay_host::{BarAnchorRegistry, LogicalRect, PopupCoordinator, TooltipManager};
 use crate::panel_runtime::PanelRuntimeError;
 use crate::surface::{
@@ -171,6 +171,7 @@ pub struct ShellHost {
     popups: Arc<Mutex<PopupCoordinator>>,
     tooltips: Arc<TooltipManager>,
     active_modal: ActiveModalState,
+    ext_configs: RuntimeExtensionConfigs,
     extensions: Option<Arc<Mutex<ExtensionManager>>>,
     launcher_panel_id: String,
     action_tx: Sender<ShellAction>,
@@ -191,6 +192,7 @@ impl ShellHost {
             popups: Arc::new(Mutex::new(PopupCoordinator::new())),
             tooltips: Arc::new(TooltipManager::new()),
             active_modal: ActiveModalState::new(),
+            ext_configs: Arc::new(Mutex::new(std::collections::HashMap::new())),
             extensions: None,
             launcher_panel_id: DEFAULT_LAUNCHER_PANEL_ID.to_owned(),
             action_tx,
@@ -232,6 +234,12 @@ impl ShellHost {
     #[must_use]
     pub fn active_modal(&self) -> ActiveModalState {
         self.active_modal.clone()
+    }
+
+    /// Returns the shared runtime extension config overrides map.
+    #[must_use]
+    pub fn ext_configs(&self) -> RuntimeExtensionConfigs {
+        Arc::clone(&self.ext_configs)
     }
 
     /// Configures the per-output bar factory invoked for every connected (and hotplugged) Wayland
@@ -309,6 +317,7 @@ struct HostRuntime<T: HostTransport> {
     bar_anchors: Arc<BarAnchorRegistry>,
     popups: Arc<Mutex<PopupCoordinator>>,
     active_modal: ActiveModalState,
+    ext_configs: RuntimeExtensionConfigs,
     extensions: Option<Arc<Mutex<ExtensionManager>>>,
     tooltips: Arc<TooltipManager>,
     idle_daemon: IdleDaemon,
@@ -318,6 +327,7 @@ struct HostRuntime<T: HostTransport> {
     configured_geometry: BTreeMap<String, outputs::ConfiguredGeometry>,
     panels: BTreeMap<String, MountedPanel>,
     latest_snapshot: Arc<ShellSnapshot>,
+    snapshot_channel_active: bool,
     last_slices: SliceRevisions,
     last_activity_snapshot: Option<ActivitySnapshot>,
     last_app_catalog: Option<Vec<AppCatalogWireEntry>>,

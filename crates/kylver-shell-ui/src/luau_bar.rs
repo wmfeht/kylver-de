@@ -197,8 +197,14 @@ impl LuauBarExtensions {
         // explicitly added to `bar.layout`.
         let mut custom_matches: Vec<(i64, String)> = active_bar_exts
             .into_iter()
-            .filter(|ext| default_layout.contains(&ext.id).is_none())
-            .filter(|ext| !(ext.source == ManifestSource::Bundled && ext.id.starts_with("kylver.")))
+            .filter(|ext| {
+                default_layout.contains(&ext.id).is_none()
+                    && kylver_services::is_bar_widget_mounted(
+                        &ext.id,
+                        ext.source == ManifestSource::Bundled,
+                        None,
+                    )
+            })
             .filter(|ext| ext.section == section)
             .map(|ext| (ext.priority, ext.id))
             .collect();

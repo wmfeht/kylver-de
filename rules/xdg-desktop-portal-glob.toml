@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: MIT
+
+[rule]
+id = "xdg-desktop-portal-glob"
+label = "XDG Desktop Portal Dialog"
+
+[match]
+app_id = { mode = "glob", value = "xdg-desktop-portal-*" }
+
+[placement]
+floating = true
+centered = true
