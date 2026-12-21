@@ -211,14 +211,22 @@ impl ServiceHubInner {
     fn run_background_sync(&self, do_reload: bool) {
         if do_reload {
             if let Err(err) = self.sync.reload_config() {
+                let path = self
+                    .sync
+                    .config_error()
+                    .map(|(p, _)| p.display().to_string());
                 tracing::warn!(target: "kylver_services",
+                    path = path.as_deref().unwrap_or("sync.toml"),
                     error = %err,
-                    "ignoring invalid sync.toml during reload"
+                    "ignoring invalid sync.toml during reload; pausing automatic sync writes"
                 );
             }
             self.sync.reload_plugins();
         }
         let _ = self.input_store.reload();
+        if self.sync.config_error().is_some() {
+            return;
+        }
         let cfg = self.sync.config();
         if !cfg.enabled || !cfg.auto_sync_on_change {
             return;

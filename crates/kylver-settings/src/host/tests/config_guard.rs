@@ -174,6 +174,76 @@ fn malformed_sync_toml_blocks_writes_and_preserves_after_repair() {
 }
 
 #[test]
+fn cold_start_malformed_sync_toml_pauses_status_surfaces_error_and_restores_opt_out() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let paths = ServicePaths::in_dir(tmp.path());
+    let sync_path = paths.sync_config.clone().expect("sync_config path");
+    fs::create_dir_all(sync_path.parent().expect("sync parent")).expect("mkdir sync parent");
+    fs::write(
+        &sync_path,
+        "enabled = false\nauto_sync_on_change = false\n[unfinished\n",
+    )
+    .expect("write malformed sync.toml");
+
+    let host = LiveSettingsHost::with_service_paths(
+        paths,
+        Some(tmp.path().join("config/keybinds.toml")),
+        tmp.path().join("missing.sock"),
+        None,
+    );
+    let status = host.sync_status();
+    assert!(!status.enabled);
+    assert!(!status.auto_sync_on_change);
+    let health = host.config_health();
+    let (err_path, err_msg) = health
+        .error_for(ConfigFileKind::Sync)
+        .expect("sync error surfaced");
+    assert_eq!(err_path, sync_path.as_path());
+    assert!(!err_msg.is_empty());
+
+    fs::write(&sync_path, "enabled = false\nauto_sync_on_change = false\n")
+        .expect("repair sync.toml");
+    let repaired = host.sync_status();
+    assert!(!repaired.enabled);
+    assert!(!repaired.auto_sync_on_change);
+    assert_eq!(host.config_health().sync, ConfigFileStatus::Ok);
+}
+
+#[test]
+fn hot_reload_malformed_sync_toml_retains_last_good_status_and_surfaces_error() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let (host, paths, _) = make_live_host(tmp.path());
+    let sync_path = paths.sync_config.expect("sync_config path");
+    fs::create_dir_all(sync_path.parent().expect("sync parent")).expect("mkdir sync parent");
+    fs::write(
+        &sync_path,
+        "enabled = true\nauto_sync_on_change = false\ntone = \"contrast\"\n",
+    )
+    .expect("write valid sync.toml");
+
+    let initial = host.sync_status();
+    assert!(initial.enabled);
+    assert!(!initial.auto_sync_on_change);
+    assert_eq!(initial.global_tone, ThemeTone::Contrast);
+    assert_eq!(host.config_health().sync, ConfigFileStatus::Ok);
+
+    fs::write(
+        &sync_path,
+        "enabled = false\nauto_sync_on_change = true\n[unfinished\n",
+    )
+    .expect("corrupt sync.toml");
+    let while_broken = host.sync_status();
+    assert!(while_broken.enabled);
+    assert!(!while_broken.auto_sync_on_change);
+    assert_eq!(while_broken.global_tone, ThemeTone::Contrast);
+    let health = host.config_health();
+    let (err_path, _) = health
+        .error_for(ConfigFileKind::Sync)
+        .expect("sync error surfaced");
+    assert_eq!(err_path, sync_path.as_path());
+}
+
+#[test]
 fn backup_and_reset_config_saves_timestamped_backup_before_resetting() {
     let tmp = tempfile::TempDir::new().expect("tempdir");
     let (host, paths, _) = make_live_host(tmp.path());

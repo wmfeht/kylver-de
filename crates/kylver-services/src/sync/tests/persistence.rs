@@ -175,3 +175,76 @@ fn wave4_bug5_set_auto_sync_persists_atomically_and_updates_snapshot() {
             .auto_sync_on_change
     );
 }
+
+#[test]
+fn service_hub_pauses_background_sync_when_sync_toml_is_malformed_on_startup() {
+    let tmp = TempDir::new().expect("tempdir");
+    let paths = crate::ServicePaths::in_dir(tmp.path());
+    let plugin_dir = tmp.path().join("system/sync/kylver.demo");
+    fs::create_dir_all(&plugin_dir).expect("mkdir plugin");
+    fs::write(
+        plugin_dir.join("manifest.toml"),
+        r#"
+id = "kylver.demo"
+name = "Demo Target"
+version = "0.1.0"
+kind = "sync"
+entry = "sync.luau"
+category = "desktop"
+default_mode = "always"
+
+[permissions]
+writes = ["$XDG_CONFIG_HOME/demo/active.txt"]
+"#,
+    )
+    .expect("write manifest");
+    fs::write(
+        plugin_dir.join("sync.luau"),
+        r#"
+local Sync = {}
+function Sync.reduce(ctx)
+    return {
+        ops = {
+            { kind = "write", path = "$XDG_CONFIG_HOME/demo/active.txt", content = ctx.theme.slug .. "\n" },
+        },
+    }
+end
+return Sync
+"#,
+    )
+    .expect("write script");
+
+    let sync_cfg_path = paths.sync_config.clone().expect("sync_config");
+    fs::create_dir_all(sync_cfg_path.parent().expect("cfg parent")).expect("mkdir cfg");
+    fs::write(
+        &sync_cfg_path,
+        "enabled = false\nauto_sync_on_change = false\ndebounce_ms = 25\n[unfinished\n",
+    )
+    .expect("write malformed sync.toml");
+
+    let hub = crate::ServiceHub::with_paths(paths);
+    assert!(!hub.sync().config().enabled);
+    assert!(!hub.sync().config().auto_sync_on_change);
+    assert_eq!(
+        hub.sync().config_error().map(|(p, _)| p),
+        Some(sync_cfg_path.clone())
+    );
+
+    hub.start_background_watchers();
+    hub.apply_theme_preset("tokyo-night").expect("apply preset");
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    hub.stop();
+
+    let output_file = tmp.path().join("config/demo/active.txt");
+    assert!(!output_file.exists());
+
+    fs::write(
+        &sync_cfg_path,
+        "enabled = false\nauto_sync_on_change = false\ndebounce_ms = 25\n",
+    )
+    .expect("repair sync.toml");
+    let repaired = hub.sync().reload_config().expect("reload repaired");
+    assert!(!repaired.enabled);
+    assert!(!repaired.auto_sync_on_change);
+    assert!(hub.sync().config_error().is_none());
+}
