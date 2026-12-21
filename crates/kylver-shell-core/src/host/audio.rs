@@ -9,8 +9,9 @@ use std::time::{Duration, Instant};
 
 use calloop::channel::Sender;
 use kylver_services::ServiceHub;
+
 mod change;
-use change::{Change, Edit};
+use change::Edit;
 
 use super::commands::encode_shell_command_reply;
 use super::settings::{SettingsRequest, parse_bool_arg, parse_u32_arg, parse_volume_arg};
@@ -88,35 +89,13 @@ impl<T: HostTransport> HostRuntime<T> {
     fn edit_audio(&self, request: SettingsRequest<'_>, live: bool) -> CommandResult {
         let edit = Edit::parse(request)?;
         let service = self.hub.pipewire();
-        let mut snapshot =
-            if live && (edit.require_default || matches!(edit.change, Change::Muted(_))) {
-                self.block_on_settings_future(request.action, service.refresh_now())?
-                    .map_err(|err| err.to_string())?
-            } else {
-                service.snapshot()
-            };
-        if !edit.apply(&mut snapshot)? {
-            return Ok(edit.reply("unchanged"));
-        }
         let status = if live {
-            let mut refreshed = self
-                .block_on_settings_future(request.action, async {
-                    match edit.change {
-                        Change::Default { sink: true } => service.set_default_sink(edit.id).await,
-                        Change::Default { sink: false } => {
-                            service.set_default_source(edit.id).await
-                        }
-                        Change::Muted(value) => service.set_muted(edit.id, value).await,
-                        Change::Volume(value) => service.set_volume(edit.id, value).await,
-                    }
-                })?
-                .map_err(|err| err.to_string())?;
-            if matches!(edit.apply(&mut refreshed), Ok(false)) {
-                "applied"
-            } else {
-                "accepted"
-            }
+            self.block_on_settings_future(request.action, edit.deliver(service))??
         } else {
+            let mut snapshot = service.snapshot();
+            if !edit.apply(&mut snapshot)? {
+                return Ok(edit.reply("unchanged"));
+            }
             service.set_snapshot(snapshot);
             "applied"
         };

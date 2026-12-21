@@ -41,6 +41,13 @@ pub fn parse_pw_dump_json(raw: &str) -> Result<Vec<PipeWireNode>, ServiceError> 
     Ok(parse_pw_dump_audio(raw)?.nodes)
 }
 
+#[derive(Clone, Copy)]
+pub enum PipeWireChange {
+    Default { sink: bool },
+    Volume(f64),
+    Muted(bool),
+}
+
 type ChangeCallback = Arc<dyn Fn(PipeWireSnapshot) + Send + Sync>;
 
 struct PipeWireServiceInner {
@@ -155,7 +162,10 @@ impl PipeWireService {
 
     fn apply_dump(&self, parsed: ParsedPwDump) -> (PipeWireSnapshot, bool) {
         let current_peak = self.snapshot().mic_peak;
-        let mut next = build_snapshot_from_pw_dump(parsed, current_peak, true);
+        self.cache_snapshot(build_snapshot_from_pw_dump(parsed, current_peak, true))
+    }
+
+    fn cache_snapshot(&self, mut next: PipeWireSnapshot) -> (PipeWireSnapshot, bool) {
         self.preserve_active_volume_holds(&mut next);
         let changed = {
             let mut guard = self
@@ -179,19 +189,60 @@ impl PipeWireService {
     /// # Errors
     /// Returns [`ServiceError`] if `pw-dump` fails or outputs invalid JSON.
     pub async fn refresh_now(&self) -> Result<PipeWireSnapshot, ServiceError> {
+        let next = self.query_snapshot().await?;
+        Ok(self.publish_snapshot(next))
+    }
+
+    async fn query_snapshot(&self) -> Result<PipeWireSnapshot, ServiceError> {
         let parsed = query_pw_dump_audio(&self.inner.pw_dump_program).await?;
-        let (next, changed) = self.apply_dump(parsed);
-        if changed
-            && let Some(cb) = self
+        Ok(build_snapshot_from_pw_dump(
+            parsed,
+            self.snapshot().mic_peak,
+            true,
+        ))
+    }
+
+    pub async fn refresh_authoritative(&self) -> Result<PipeWireSnapshot, ServiceError> {
+        let observed = self.query_snapshot().await?;
+        // Only the UI cache may include optimistic slider holds.
+        self.publish_snapshot(observed.clone());
+        Ok(observed)
+    }
+
+    fn publish_snapshot(&self, observed: PipeWireSnapshot) -> PipeWireSnapshot {
+        let (next, changed) = self.cache_snapshot(observed);
+        if changed {
+            let callback = self
                 .inner
                 .on_change
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone()
-        {
-            cb(next.clone());
+                .clone();
+            if let Some(cb) = callback {
+                cb(next.clone());
+            }
         }
-        Ok(next)
+        next
+    }
+
+    pub async fn write_setting(
+        &self,
+        node_id: u32,
+        change: PipeWireChange,
+    ) -> Result<(), ServiceError> {
+        let program = &self.inner.wpctl_program;
+        let id = node_id.to_string();
+        match change {
+            PipeWireChange::Default { .. } => run_wpctl(program, &["set-default", &id]).await,
+            PipeWireChange::Volume(volume) => {
+                let value = format!("{:.4}", clamp_volume(volume));
+                run_wpctl(program, &["set-volume", "-l", "1.5", &id, &value]).await
+            }
+            PipeWireChange::Muted(muted) => {
+                let flag = if muted { "1" } else { "0" };
+                run_wpctl(program, &["set-mute", &id, flag]).await
+            }
+        }
     }
 
     /// Sets the default PipeWire output sink by node `id` via `wpctl set-default <id>` and
@@ -200,7 +251,8 @@ impl PipeWireService {
     /// # Errors
     /// Returns [`ServiceError`] if `wpctl` fails.
     pub async fn set_default_sink(&self, id: u32) -> Result<PipeWireSnapshot, ServiceError> {
-        run_wpctl(&self.inner.wpctl_program, &["set-default", &id.to_string()]).await?;
+        self.write_setting(id, PipeWireChange::Default { sink: true })
+            .await?;
         self.refresh_after_mutation().await
     }
 
@@ -210,7 +262,8 @@ impl PipeWireService {
     /// # Errors
     /// Returns [`ServiceError`] if `wpctl` fails.
     pub async fn set_default_source(&self, id: u32) -> Result<PipeWireSnapshot, ServiceError> {
-        run_wpctl(&self.inner.wpctl_program, &["set-default", &id.to_string()]).await?;
+        self.write_setting(id, PipeWireChange::Default { sink: false })
+            .await?;
         self.refresh_after_mutation().await
     }
 
@@ -224,14 +277,8 @@ impl PipeWireService {
         node_id: u32,
         volume: f64,
     ) -> Result<PipeWireSnapshot, ServiceError> {
-        let clamped = clamp_volume(volume);
-        let id_str = node_id.to_string();
-        let vol_str = format!("{clamped:.4}");
-        run_wpctl(
-            &self.inner.wpctl_program,
-            &["set-volume", "-l", "1.5", &id_str, &vol_str],
-        )
-        .await?;
+        self.write_setting(node_id, PipeWireChange::Volume(volume))
+            .await?;
         self.refresh_after_mutation().await
     }
 
@@ -244,9 +291,8 @@ impl PipeWireService {
         node_id: u32,
         muted: bool,
     ) -> Result<PipeWireSnapshot, ServiceError> {
-        let id_str = node_id.to_string();
-        let flag = if muted { "1" } else { "0" };
-        run_wpctl(&self.inner.wpctl_program, &["set-mute", &id_str, flag]).await?;
+        self.write_setting(node_id, PipeWireChange::Muted(muted))
+            .await?;
         self.refresh_after_mutation().await
     }
 

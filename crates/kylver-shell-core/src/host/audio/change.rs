@@ -1,23 +1,20 @@
 // SPDX-License-Identifier: MIT
 
-use kylver_services::PipeWireSnapshot;
+use kylver_services::pipewire::PipeWireChange as Change;
 use kylver_services::pipewire::volume_to_percent;
+use kylver_services::{PipeWireService, PipeWireSnapshot};
 
 use super::{SettingsRequest, parse_bool_arg, parse_u32_arg, parse_volume_arg};
 
-#[derive(Clone, Copy)]
-pub(super) enum Change {
-    Default { sink: bool },
-    Volume(f64),
-    Muted(bool),
-}
+#[cfg(test)]
+mod tests;
 
 #[derive(Clone, Copy)]
 pub(super) struct Edit {
-    pub id: u32,
-    pub change: Change,
+    id: u32,
+    change: Change,
     stream: bool,
-    pub require_default: bool,
+    require_default: bool,
 }
 
 impl Edit {
@@ -51,6 +48,28 @@ impl Edit {
             change,
             stream: action.starts_with("audio-set-stream-"),
             require_default,
+        })
+    }
+
+    pub async fn deliver(self, service: &PipeWireService) -> Result<&'static str, String> {
+        let mut observed = service
+            .refresh_authoritative()
+            .await
+            .map_err(|err| err.to_string())?;
+        if !self.apply(&mut observed)? {
+            return Ok("unchanged");
+        }
+        service
+            .write_setting(self.id, self.change)
+            .await
+            .map_err(|err| err.to_string())?;
+        let Ok(mut refreshed) = service.refresh_authoritative().await else {
+            return Ok("accepted");
+        };
+        Ok(if matches!(self.apply(&mut refreshed), Ok(false)) {
+            "applied"
+        } else {
+            "accepted"
         })
     }
 
@@ -110,8 +129,12 @@ impl Edit {
         match self.change {
             Change::Muted(value) => std::mem::replace(muted, value) != value,
             Change::Volume(value) => {
+                if format!("{volume:.4}") == format!("{value:.4}") {
+                    return false;
+                }
                 *pct = volume_to_percent(value);
-                std::mem::replace(volume, value) != value
+                *volume = value;
+                true
             }
             Change::Default { .. } => unreachable!(),
         }
