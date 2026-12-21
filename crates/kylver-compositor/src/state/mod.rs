@@ -164,6 +164,7 @@ pub use surface_geometry::{
 pub(crate) use surface_geometry::{
     expand_size_hints_with_insets, managed_window_metadata, raw_managed_window_size_hints,
 };
+use surface_geometry::{raw_wayland_size_hints, wayland_toplevel_metadata};
 #[cfg(test)]
 use surface_outputs::{ceil_scale_from_120, wl_output_transform_from_quarter_turns};
 #[cfg(test)]

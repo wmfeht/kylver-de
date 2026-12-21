@@ -420,10 +420,14 @@ impl KylverState {
         if snap.commit_info.kind == PendingBufferCommitKind::Removed {
             return self.handle_removed_buffer_toplevel_commit(surface);
         }
-        if !self.unmapped_wayland_toplevels.contains_key(&surface.id()) {
+        let Some(awaiting_initial) = self
+            .unmapped_wayland_toplevels
+            .get(&surface.id())
+            .map(|u| u.awaiting_initial_commit)
+        else {
             return false;
-        }
-        if self.has_mapping_buffer(surface, snap) {
+        };
+        if awaiting_initial || self.has_mapping_buffer(surface, snap) {
             if let Some(unmapped) = self.unmapped_wayland_toplevels.remove(&surface.id()) {
                 let _ = self.register_wayland_toplevel(
                     unmapped.surface,
@@ -657,10 +661,13 @@ impl KylverState {
         let committed_size = self.resolve_window_committed_size(surface, snap);
         let first_buffer = self.pending_toplevel_placement.contains_key(&win_id)
             && self.has_mapping_buffer(surface, snap);
-        if self.pending_toplevel_placement.contains_key(&win_id) {
+        self.apply_committed_window_size(win_id, committed_size, false);
+        if first_buffer {
+            let _ = self.apply_auto_float_placement(win_id, true);
+            self.pending_toplevel_placement.remove(&win_id);
+        } else if self.pending_toplevel_placement.contains_key(&win_id) {
             let _ = self.apply_auto_float_placement(win_id, false);
         }
-        self.apply_committed_window_size(win_id, committed_size, first_buffer);
 
         let has_pending_resize =
             self.reconcile_pending_resize_state(win_id, surface, committed_size);

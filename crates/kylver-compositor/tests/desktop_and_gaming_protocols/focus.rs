@@ -109,7 +109,7 @@ fn client_maximize_before_parent_does_not_override_a_later_user_action() {
     desktop.state.dispatch(Action::SwitchWorkspace(2));
     let child = desktop.app.titled("user-maximized");
     child.role.set_maximized();
-    desktop.pump();
+    desktop.commit(&child);
     let id = desktop.find_window_by_title("user-maximized");
     desktop.state.dispatch(Action::ToggleMaximize);
     child.role.set_parent(Some(&parent.role));

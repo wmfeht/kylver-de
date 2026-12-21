@@ -3,7 +3,12 @@
 //! Wayland `xdg_toplevel` lifecycle (register, unmanage, null-buffer unmap), surface-root
 //! resolution, and window focus/usable-rect helpers on [`KylverState`].
 
-use kylver_core::{Action, Rect, StashSuspendState, WindowId};
+use std::time::Instant;
+
+use kylver_core::{
+    Action, DecorationStyle, InitialWindowPlacement, Rect, StashSuspendState, WindowId,
+    WindowSizeHints, rules::InitialPlacement,
+};
 use smithay::{
     desktop::{PopupManager, find_popup_root_surface},
     reexports::{
@@ -22,7 +27,8 @@ use crate::{focus::FocusTarget, xwayland::ManagedWindow};
 
 use super::{
     KylverState, PendingToplevelPlacement, UnmappedWaylandToplevel, effects::set_xdg_modes,
-    managed_window_metadata,
+    expand_size_hints_with_insets, modals::ModalFocusCheck,
+    placement::surface_has_cross_client_parent, raw_wayland_size_hints, wayland_toplevel_metadata,
 };
 
 struct PreAddWorkspaceSnapshot {
@@ -237,37 +243,21 @@ impl KylverState {
     fn finalize_registered_toplevel_modal_state(
         &mut self,
         id: WindowId,
-        toplevel_handle: &ToplevelSurface,
+        has_parent: bool,
         is_modal: bool,
+        should_focus: bool,
     ) {
-        let has_dialog = self.has_xdg_dialog_role(id);
-        let has_cross_parent = self.has_cross_client_parent(id);
-        let is_fixed = self.window_has_fixed_size_hints(id);
-        if !is_modal {
-            if !self.modal_windows.is_empty() {
-                self.sync_core_modal_parents();
+        if is_modal {
+            self.modal_windows.insert(id);
+            self.sync_core_modal_parents();
+            if !should_focus && !self.core.is_locked() {
+                self.dispatch(Action::SetUrgent { id, urgent: true });
             }
-            if toplevel_handle.parent().is_some() {
-                if !self.maybe_rescue_overview_close_modal_for_child(id)
-                    && !self.relocate_unmapped_child_to_parent_workspace(id)
-                    && (has_cross_parent || has_dialog || is_fixed)
-                {
-                    let _ = self.apply_auto_float_placement(id, true);
-                }
-            } else if has_dialog || is_fixed {
-                let _ = self.apply_auto_float_placement(id, true);
-            }
-            return;
+        } else if !self.modal_windows.is_empty() {
+            self.sync_core_modal_parents();
         }
-        let was_focused = self.core.focused_window() == Some(id);
-        self.modal_windows.insert(id);
-        self.sync_core_modal_parents();
-        if self.maybe_rescue_overview_close_modal_for_child(id) {
-            return;
-        }
-        if !self.relocate_unmapped_child_to_parent_workspace(id) {
-            let restored_maximized = was_focused && self.restore_pending_maximized_for_modal(id);
-            self.finish_child_placement(id, restored_maximized);
+        if has_parent {
+            let _ = self.maybe_rescue_overview_close_modal_for_child(id);
         }
     }
 
@@ -293,16 +283,16 @@ impl KylverState {
             .and_then(|parent| self.surface_to_window.get(&parent.id()))
             .and_then(|&id| self.core.window(id));
         let workspace = parent_win.map_or_else(|| self.core.active_workspace(), |p| p.workspace);
-        let cross_client_parent = surface.parent().is_some_and(|parent| {
-            matches!(
-                (wl_surface.client(), parent.client()),
-                (Some(c), Some(p)) if c.id() != p.id()
-            )
-        });
+        let is_modal = is_surface_modal(wl_surface);
         self.core.is_workspace_floating_layout(workspace)
-            || is_surface_modal(wl_surface)
-            || cross_client_parent
+            || is_modal
+            || surface_has_cross_client_parent(surface)
             || self.xdg_dialog_surfaces.contains(&wl_surface.id())
+            || raw_wayland_size_hints(wl_surface).is_fixed_size()
+            || matches!(
+                self.resolve_surface_placement(surface, workspace, is_modal),
+                InitialPlacement::Float { .. }
+            )
     }
 
     pub(super) fn configure_remapping_toplevel(
@@ -327,12 +317,67 @@ impl KylverState {
         surface.send_configure();
     }
 
+    fn resolve_initial_wayland_target(
+        &mut self,
+        surface: &ToplevelSurface,
+        id: WindowId,
+        app_id: &str,
+        fallback_ws: u32,
+    ) -> (u32, Option<WindowId>) {
+        let raw_parent = surface
+            .parent()
+            .and_then(|parent| self.surface_to_window.get(&parent.id()).copied())
+            .filter(|&pid| pid != id && self.core.window(pid).is_some());
+        if let Some(parent_id) = raw_parent
+            && let Some(parent_ws) = self.core.window(parent_id).map(|w| w.workspace)
+        {
+            return (parent_ws, Some(parent_id));
+        }
+        if let Some(affinity) = self.take_matching_ghost_launch_affinity(app_id, Instant::now()) {
+            info!(
+                ?id,
+                app_id,
+                desktop_id = %affinity.desktop_id,
+                target_workspace = affinity.target_workspace,
+                target_output = ?affinity.target_output,
+                "routing newly mapped ghost-launched window to launch affinity workspace"
+            );
+            return (affinity.target_workspace, None);
+        }
+        (fallback_ws, None)
+    }
+
+    fn initial_wayland_size_hints(
+        &self,
+        managed: &ManagedWindow,
+        raw_hints: WindowSizeHints,
+        floating_initial: bool,
+        workspace: u32,
+        is_focused: bool,
+    ) -> WindowSizeHints {
+        if raw_hints == WindowSizeHints::UNCONSTRAINED {
+            return WindowSizeHints::UNCONSTRAINED;
+        }
+        let style = if floating_initial || self.core.is_workspace_floating_layout(workspace) {
+            DecorationStyle::FloatingTitlebar
+        } else {
+            DecorationStyle::TilingBorder
+        };
+        let insets = crate::ssd_input::ssd_insets_for_managed(
+            self,
+            managed,
+            style,
+            is_focused,
+            kylver_ssd::SsdNegotiationPolicy::default(),
+        );
+        expand_size_hints_with_insets(raw_hints, insets)
+    }
+
     /// Registers a native Wayland `xdg_toplevel` as a managed window in `core`, `self.windows`,
     /// `self.surface_to_window`, and `self.foreign_toplevels`.
     ///
-    /// Shared by `XdgShellHandler::new_toplevel` and the null-buffer remap path so remapped
-    /// toplevels preserve their `title`, `app_id`, `parent`, `min_size`/`max_size`, modal state,
-    /// and any pre-remap maximize/fullscreen requests.
+    /// Shared by initial-commit registration and the null-buffer remap path so dialog/rule
+    /// classification happens before inserting into `kylver-core` (no transient tiled reflow).
     pub(super) fn register_wayland_toplevel(
         &mut self,
         surface: ToplevelSurface,
@@ -342,31 +387,91 @@ impl KylverState {
         let id = self.core.allocate_window_id();
         let wl_surface = surface.wl_surface().clone();
         let wl_id = wl_surface.id();
-        let toplevel_handle = surface.clone();
         let is_modal = is_surface_modal(&wl_surface);
+        let has_parent = surface.parent().is_some();
+        let (app_id, title) = wayland_toplevel_metadata(&wl_surface);
+        let raw_hints = raw_wayland_size_hints(&wl_surface);
+        let signals = self.surface_dialog_signals(&surface, is_modal, raw_hints);
         let pre = self.capture_pre_add_workspace_snapshot();
+        let (target_ws, raw_parent) =
+            self.resolve_initial_wayland_target(&surface, id, &app_id, pre.initial_workspace);
+        let same_ws_parent = raw_parent.filter(|&pid| self.window_is_on_workspace(pid, target_ws));
+        let should_focus = if is_modal {
+            self.modal_can_take_focus(&ModalFocusCheck {
+                id,
+                win_ws: target_ws,
+                same_ws_parent,
+                focused: self.core.focused_window(),
+                was_focused_before_restore: false,
+            })
+        } else {
+            target_ws == self.core.active_workspace() && !self.core.is_locked()
+        };
+        let preserve_obstructing = is_modal
+            || signals.cross_client_parent
+            || (signals.has_dialog_role && raw_parent.is_some());
+        let placement_decision = self.resolve_surface_placement(&surface, target_ws, is_modal);
+        let managed = ManagedWindow::Wayland(surface);
+        let floating_rect = self.resolve_initial_floating_rect(
+            &managed,
+            target_ws,
+            same_ws_parent,
+            placement_decision,
+            raw_hints,
+            should_focus,
+        );
+        let size_hints = self.initial_wayland_size_hints(
+            &managed,
+            raw_hints,
+            floating_rect.is_some(),
+            target_ws,
+            should_focus,
+        );
 
         self.enter_surface_on_focused_output(&wl_surface);
-        self.windows.insert(id, ManagedWindow::Wayland(surface));
+        self.windows.insert(id, managed);
         self.surface_to_window.insert(wl_id, id);
-        let (app_id, title) = self
-            .windows
-            .get(&id)
-            .map(managed_window_metadata)
-            .unwrap_or_default();
-        info!(?id, "new xdg_toplevel");
-        self.dispatch(Action::WindowAdded { id });
+        info!(
+            ?id,
+            floating = floating_rect.is_some(),
+            workspace = target_ws,
+            "new xdg_toplevel"
+        );
+        let placement_action = InitialWindowPlacement {
+            workspace: target_ws,
+            floating_rect,
+            app_id: app_id.clone(),
+            title: title.clone(),
+            size_hints,
+            modal_parent: is_modal.then_some(raw_parent).flatten(),
+            preserve_obstructing,
+            focus: should_focus,
+        };
+        self.dispatch(Action::WindowAddedWithPlacement {
+            id,
+            placement: placement_action,
+        });
 
-        let placement = self.build_pending_placement(pre);
-        self.pending_toplevel_placement.insert(id, placement);
+        let pending = if target_ws == pre.initial_workspace {
+            self.build_pending_placement(pre)
+        } else {
+            PendingToplevelPlacement {
+                initial_workspace: target_ws,
+                client_maximize: false,
+                prev_focus: None,
+                exited_fullscreen: Vec::new(),
+                prev_last_fullscreen_focus: None,
+                exited_maximized: Vec::new(),
+                prev_last_maximized_focus: None,
+            }
+        };
+        self.pending_toplevel_placement.insert(id, pending);
         self.foreign_toplevels
             .register::<Self>(&mut self.foreign_toplevel_list, id, title, app_id);
         self.sync_window_output_membership(id);
-        let _ = self.sync_window_metadata(id);
-        self.sync_window_size_hints(id);
         self.capture_wayland_window_pidfd(id);
         self.thaw_frozen_unit_for_new_wayland_window(id);
-        self.finalize_registered_toplevel_modal_state(id, &toplevel_handle, is_modal);
+        self.finalize_registered_toplevel_modal_state(id, has_parent, is_modal, should_focus);
 
         if requested_maximized == Some(true) {
             self.apply_wayland_client_maximize(id, true);
@@ -492,6 +597,7 @@ impl KylverState {
                 surface: toplevel,
                 requested_maximized: None,
                 requested_fullscreen: None,
+                awaiting_initial_commit: false,
             },
         );
     }

@@ -3,6 +3,7 @@
 //! Window lifecycle (add, remove, commit, hints, metadata, urgent, close) and workspace slot
 //! ordering helpers.
 
+use crate::action::InitialWindowPlacement;
 use crate::effect::Effect;
 use crate::geometry::{Rect, Size, WindowId, WindowPose, WindowSizeHints};
 use crate::layout_contract::LayoutEvent;
@@ -10,7 +11,7 @@ use crate::overview::OverviewItemId;
 use crate::state::{CompositorState, SCROLL_LAYOUT_ID, StashSuspendState, WindowState};
 
 use super::ctx::ReduceCtx;
-use super::{focus, grab, layout_apply, overview};
+use super::{floating, focus, grab, layout_apply, overview};
 
 pub(crate) fn handle_window_added(ctx: &mut ReduceCtx<'_, '_>, id: WindowId) {
     let ws = ctx.state.active_workspace;
@@ -23,6 +24,60 @@ pub(crate) fn handle_window_added_on_workspace(
     workspace: u32,
 ) {
     add_window_on_workspace_internal(ctx, id, workspace.max(1));
+}
+
+pub(crate) fn handle_window_added_with_placement(
+    ctx: &mut ReduceCtx<'_, '_>,
+    id: WindowId,
+    placement: InitialWindowPlacement,
+) {
+    if ctx.state.windows.contains_key(&id) {
+        return;
+    }
+    let ws = placement.workspace.max(1);
+    let mut win = new_window_state(id, ws);
+    win.app_id = placement.app_id;
+    win.title = placement.title;
+    win.size_hints = placement.size_hints;
+    if let Some(rect) = placement.floating_rect {
+        let usable = ctx.state.usable_rect_for_workspace(ws);
+        let clamped = floating::ensure_floating_rect_visible(rect, usable);
+        win.floating = true;
+        win.floating_rect = Some(clamped);
+        win.desired_pose.rect = clamped;
+    }
+    let is_floating = win.floating;
+    let app_id = win.app_id.clone();
+    let title = win.title.clone();
+    ctx.state.order.push(id);
+    ctx.state.windows.insert(id, win);
+    if let Some(parent) = placement.modal_parent {
+        ctx.state.modal_parents.insert(id, parent);
+    }
+    ctx.preserve_obstructing |= placement.preserve_obstructing;
+
+    if placement.focus && ws == ctx.state.active_workspace && !ctx.state.is_locked() {
+        ctx.state.focused = Some(id);
+        if !ctx.state.overview.active
+            && !ctx.preserve_obstructing
+            && focus::exit_obstructing_visibility_for_focus(ctx.state, id)
+        {
+            ctx.layout_dirty = true;
+        }
+    }
+    if !is_floating {
+        let _ = layout_apply::dispatch_layout_event(
+            ctx,
+            ws,
+            &LayoutEvent::WindowAdded { id, app_id, title },
+        );
+    }
+    if ctx.state.overview.active {
+        overview::refresh_overview_items(ctx.state, ctx.layout);
+    }
+    if ctx.state.is_workspace_visible(ws) {
+        ctx.layout_dirty = true;
+    }
 }
 
 pub(crate) fn handle_window_removed(ctx: &mut ReduceCtx<'_, '_>, id: WindowId) {

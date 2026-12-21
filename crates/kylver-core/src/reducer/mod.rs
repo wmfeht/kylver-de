@@ -201,6 +201,9 @@ fn try_dispatch_window_lifecycle(
 ) -> Result<(), Action> {
     match action {
         Action::WindowAdded { id } => window::handle_window_added(ctx, id),
+        Action::WindowAddedWithPlacement { id, placement } => {
+            window::handle_window_added_with_placement(ctx, id, placement);
+        }
         Action::WindowAddedOnWorkspace { id, workspace } => {
             window::handle_window_added_on_workspace(ctx, id, workspace);
         }
@@ -521,7 +524,7 @@ fn finalize_reduce(ctx: &mut ReduceCtx<'_, '_>) {
 }
 
 fn clear_obstructing_on_focus_change(ctx: &mut ReduceCtx<'_, '_>) {
-    if ctx.state.overview.active || ctx.state.is_locked() {
+    if ctx.state.overview.active || ctx.state.is_locked() || ctx.preserve_obstructing {
         return;
     }
     let focus_or_check = ctx.state.focused != ctx.prev_focus || ctx.check_obstructing_visibility;
@@ -549,7 +552,8 @@ fn notify_layout_focus_change(ctx: &mut ReduceCtx<'_, '_>) {
     };
     let _ = layout_apply::dispatch_layout_event(ctx, ws, &event);
     ctx.layout_dirty = true;
-    if let Some(fid) = ctx.state.focused
+    if !ctx.preserve_obstructing
+        && let Some(fid) = ctx.state.focused
         && focus::exit_obstructing_visibility_for_focus(ctx.state, fid)
     {
         ctx.layout_dirty = true;

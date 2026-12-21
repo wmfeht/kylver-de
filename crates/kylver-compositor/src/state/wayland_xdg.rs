@@ -40,7 +40,7 @@ use tracing::{debug, warn};
 
 use crate::focus::FocusTarget;
 
-use super::{KylverState, effects::set_xdg_state_flag};
+use super::{KylverState, UnmappedWaylandToplevel, effects::set_xdg_state_flag};
 
 type ConfigureKey = (Size, Option<DecorationStyle>, bool, bool, bool, bool);
 
@@ -248,9 +248,16 @@ impl XdgShellHandler for KylverState {
     }
 
     fn new_toplevel(&mut self, surface: ToplevelSurface) {
-        self.unmapped_wayland_toplevels
-            .remove(&surface.wl_surface().id());
-        let _ = self.register_wayland_toplevel(surface, None, None);
+        let wl_id = surface.wl_surface().id();
+        self.unmapped_wayland_toplevels.insert(
+            wl_id,
+            UnmappedWaylandToplevel {
+                surface,
+                requested_maximized: None,
+                requested_fullscreen: None,
+                awaiting_initial_commit: true,
+            },
+        );
     }
 
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {

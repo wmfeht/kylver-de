@@ -155,7 +155,7 @@ impl CompositorState {
 
     /// Returns the global logical usable workspace rectangle on the output owning `workspace`.
     #[must_use]
-    pub(crate) fn usable_rect_for_workspace(&self, workspace: u32) -> Rect {
+    pub fn usable_rect_for_workspace(&self, workspace: u32) -> Rect {
         self.outputs
             .get(&self.workspace_output(workspace))
             .map_or_else(

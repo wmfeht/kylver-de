@@ -23,8 +23,8 @@ pub mod spring;
 mod state;
 
 pub use action::{
-    Action, AudioAction, BrightnessAction, BrightnessTarget, KeyChord, KeyModifiers, MediaAction,
-    NotificationAction,
+    Action, AudioAction, BrightnessAction, BrightnessTarget, InitialWindowPlacement, KeyChord,
+    KeyModifiers, MediaAction, NotificationAction,
 };
 pub use astronomy::{
     DaylightKind, DaylightTimes, SolarPosition, daylight_times, solar_position, subsolar_point,

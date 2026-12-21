@@ -378,7 +378,7 @@ fn protocol_signals_take_precedence_over_rules() {
         resolve_initial_placement(DialogSignals::default(), Some(&allow_float)),
         InitialPlacement::Float {
             centered: false,
-            center_on_parent: true,
+            center_on_parent: false,
             initial_size: Some(Size::new(800, 600)),
         }
     );
@@ -398,4 +398,61 @@ fn centered_floating_rect_centers_on_anchor_and_clamps_to_usable() {
     let edge_anchor = Rect::new(0.0, 36.0, 200.0, 200.0);
     let clamped = centered_floating_rect(usable, edge_anchor, (500.0, 400.0));
     assert_eq!(clamped, Rect::new(0.0, 36.0, 500.0, 400.0));
+}
+
+#[test]
+fn output_and_output_name_both_checked_with_consistent_case_sensitivity() {
+    let both_set = with_placement(
+        make_rule(
+            "both.toml",
+            0,
+            WindowRuleMatch {
+                app_id: Some(MatchPattern::Exact("app".into())),
+                output: Some("DP-1".into()),
+                output_name: Some("HDMI-1".into()),
+                ..WindowRuleMatch::default()
+            },
+        ),
+        true,
+        true,
+    );
+    let on_dp1 = WindowRuleInput {
+        app_id: "app",
+        title: "",
+        output_name: "DP-1",
+        output_serial: "SN-1",
+        is_dialog: false,
+        is_modal: false,
+    };
+    assert!(
+        resolve_placement(std::slice::from_ref(&both_set), on_dp1).is_none(),
+        "output_name mismatch must not be silently ignored when output is also set"
+    );
+
+    let lower_case = WindowRuleInput {
+        app_id: "app",
+        title: "",
+        output_name: "dp-1",
+        output_serial: "SN-1",
+        is_dialog: false,
+        is_modal: false,
+    };
+    let output_only = with_placement(
+        make_rule(
+            "output-only.toml",
+            0,
+            WindowRuleMatch {
+                app_id: Some(MatchPattern::Exact("app".into())),
+                output: Some("DP-1".into()),
+                ..WindowRuleMatch::default()
+            },
+        ),
+        true,
+        true,
+    );
+    assert!(
+        resolve_placement(std::slice::from_ref(&output_only), lower_case).is_none(),
+        "output matching must align with case-sensitive output_scope_matches"
+    );
+    assert!(resolve_placement(std::slice::from_ref(&output_only), on_dp1).is_some());
 }

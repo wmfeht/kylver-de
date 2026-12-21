@@ -238,7 +238,8 @@ fn parse_rule_file(
 }
 
 fn classify_layer(dir: &Path, user_dir: Option<&Path>) -> RuleSourceLayer {
-    if user_dir.is_some_and(|u| u == dir) {
+    let normalized_dir = crate::paths::normalize_lexical(dir);
+    if user_dir.is_some_and(|u| crate::paths::normalize_lexical(u) == normalized_dir) {
         RuleSourceLayer::User
     } else {
         RuleSourceLayer::System

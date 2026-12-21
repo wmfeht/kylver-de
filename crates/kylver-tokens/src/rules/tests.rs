@@ -191,3 +191,26 @@ fn default_rules_dirs_follows_layered_precedence() {
         ]
     );
 }
+
+#[test]
+fn discover_rules_normalizes_user_dir_lexically() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let user_dir = tmp.path().join("rules");
+    std::fs::create_dir_all(&user_dir).expect("mkdir");
+    std::fs::write(
+        user_dir.join("override.toml"),
+        r#"
+[match]
+app_id = { mode = "exact", value = "org.example.App" }
+
+[placement]
+floating = true
+"#,
+    )
+    .expect("write rule");
+    let unnormalized = user_dir.join("..").join("rules");
+    let (rules, errors) = discover_rules_in_dirs(&[user_dir], Some(&unnormalized));
+    assert!(errors.is_empty());
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0].layer, RuleSourceLayer::User);
+}

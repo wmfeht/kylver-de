@@ -5,26 +5,25 @@
 
 use std::time::Instant;
 
-use kylver_core::{Action, Rect, WindowId};
+use kylver_core::{Action, Rect, WindowId, WindowSizeHints, rules::centered_floating_rect};
 use smithay::{
-    reexports::wayland_server::Resource,
-    utils::Serial,
-    wayland::{
-        compositor::with_states,
-        shell::xdg::{SurfaceCachedState, ToplevelSurface},
-    },
+    reexports::wayland_server::Resource, utils::Serial, wayland::shell::xdg::ToplevelSurface,
 };
 
 use crate::xwayland::ManagedWindow;
 
-use super::{KylverState, MAX_MODAL_CHAIN_DEPTH};
+use super::{
+    KylverState, MAX_MODAL_CHAIN_DEPTH,
+    placement::{DialogSizeSpec, compute_dialog_desired_size},
+    raw_wayland_size_hints,
+};
 
-struct ModalFocusCheck {
-    id: WindowId,
-    win_ws: u32,
-    same_ws_parent: Option<WindowId>,
-    focused: Option<WindowId>,
-    was_focused_before_restore: bool,
+pub(super) struct ModalFocusCheck {
+    pub(super) id: WindowId,
+    pub(super) win_ws: u32,
+    pub(super) same_ws_parent: Option<WindowId>,
+    pub(super) focused: Option<WindowId>,
+    pub(super) was_focused_before_restore: bool,
 }
 
 fn check_cycle_edge(
@@ -260,45 +259,33 @@ impl KylverState {
         toplevel: &ToplevelSurface,
         anchor_rect: Rect,
     ) -> (f32, f32) {
+        let Some(win) = self.core.window(id) else {
+            return (360.0, 240.0);
+        };
         let insets = crate::ssd_input::floating_window_ssd_insets(
             self,
             id,
             kylver_ssd::SsdNegotiationPolicy::default(),
         );
-        let extra_w = insets.left + insets.right;
-        let extra_h = insets.top + insets.bottom;
-        let Some(win) = self.core.window(id) else {
-            return (360.0, 240.0);
+        let raw_hints = raw_wayland_size_hints(toplevel.wl_surface());
+        let non_fixed_hints = if raw_hints.is_fixed_size() {
+            WindowSizeHints::UNCONSTRAINED
+        } else {
+            raw_hints
         };
-        if win.committed_size.width > 0 && win.committed_size.height > 0 {
-            return (
-                win.committed_size.width as f32 + extra_w,
-                win.committed_size.height as f32 + extra_h,
-            );
-        }
-        let existing_sized = win
-            .floating_rect
-            .filter(|r| r.width >= 160.0 && r.height >= 100.0);
-        if let Some(existing) = existing_sized {
-            return (existing.width, existing.height);
-        }
-        let hinted_min = with_states(toplevel.wl_surface(), |states| {
-            let mut guard = states.cached_state.get::<SurfaceCachedState>();
-            let cur = guard.current();
-            (cur.min_size.w > 0 && cur.min_size.h > 0).then_some((
-                cur.min_size.w as f32 + extra_w,
-                cur.min_size.h as f32 + extra_h,
-            ))
-        });
-        hinted_min.unwrap_or_else(|| {
-            (
-                (anchor_rect.width * 0.5).clamp(360.0, 640.0),
-                (anchor_rect.height * 0.5).clamp(240.0, 440.0),
-            )
-        })
+        compute_dialog_desired_size(
+            anchor_rect,
+            &DialogSizeSpec {
+                insets,
+                committed_size: win.committed_size,
+                rule_size: None,
+                raw_hints: non_fixed_hints,
+                existing_floating_rect: win.floating_rect,
+            },
+        )
     }
 
-    fn modal_can_take_focus(&self, check: &ModalFocusCheck) -> bool {
+    pub(super) fn modal_can_take_focus(&self, check: &ModalFocusCheck) -> bool {
         if self.core.is_locked() || self.core.is_overview_active() {
             return false;
         }
@@ -323,10 +310,10 @@ impl KylverState {
             && let Some(ManagedWindow::Wayland(toplevel)) = self.windows.get(&id).cloned()
         {
             self.apply_modal_presentation(id, &toplevel, was_focused);
-        } else if self.has_cross_client_parent(id) {
+        } else if self.has_cross_client_parent(id)
+            || self.pending_toplevel_placement.contains_key(&id)
+        {
             let _ = self.apply_auto_float_placement(id, true);
-        } else if self.pending_toplevel_placement.contains_key(&id) {
-            let _ = self.apply_auto_float_placement(id, false);
         }
         self.reconcile_initial_maximize(id);
     }
@@ -347,17 +334,9 @@ impl KylverState {
         }
         let usable = self.usable_rect_for_window(id);
         let anchor_rect = self.modal_anchor_rect(parent, usable);
-        let (desired_w, desired_h) = self.modal_desired_size(id, toplevel, anchor_rect);
-        let w = desired_w.clamp(160.0, usable.width.max(160.0));
-        let h = desired_h.clamp(100.0, usable.height.max(100.0));
-        let max_x = (usable.x + usable.width - w).max(usable.x);
-        let max_y = (usable.y + usable.height - h).max(usable.y);
-        let x = (anchor_rect.x + (anchor_rect.width - w) * 0.5).clamp(usable.x, max_x);
-        let y = (anchor_rect.y + (anchor_rect.height - h) * 0.5).clamp(usable.y, max_y);
-        self.dispatch(Action::SetFloatingRect {
-            id,
-            rect: Rect::new(x, y, w, h),
-        });
+        let desired = self.modal_desired_size(id, toplevel, anchor_rect);
+        let rect = centered_floating_rect(usable, anchor_rect, desired);
+        self.dispatch(Action::SetFloatingRect { id, rect });
     }
 
     fn apply_modal_presentation(

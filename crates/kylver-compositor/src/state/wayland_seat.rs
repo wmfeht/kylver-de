@@ -329,10 +329,13 @@ impl Dispatch<XdgDialogV1, ToplevelSurface> for KylverState {
 
     fn destroyed(
         state: &mut Self,
-        _client_id: ClientId,
-        _resource: &XdgDialogV1,
+        client_id: ClientId,
+        resource: &XdgDialogV1,
         data: &ToplevelSurface,
     ) {
+        <XdgDialogState as Dispatch<XdgDialogV1, ToplevelSurface, Self>>::destroyed(
+            state, client_id, resource, data,
+        );
         state.xdg_dialog_surfaces.remove(&data.wl_surface().id());
     }
 }

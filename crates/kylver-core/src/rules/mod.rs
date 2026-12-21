@@ -100,23 +100,23 @@ fn match_rule_output(
             display_serial,
         );
     }
-    if let Some(selector) = matcher
-        .output
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let matches_serial = !display_serial.trim().is_empty()
-            && display_serial.trim().eq_ignore_ascii_case(selector);
-        let matches_name = display_name.trim().eq_ignore_ascii_case(selector);
-        return (matches_serial || matches_name).then_some(true);
-    }
-    output_scope_matches(
+    let name_scoped = output_scope_matches(
         None,
         matcher.output_name.as_deref(),
         display_name,
         display_serial,
-    )
+    )?;
+    let Some(selector) = matcher
+        .output
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Some(name_scoped);
+    };
+    let matches_serial = !display_serial.trim().is_empty() && display_serial.trim() == selector;
+    let matches_name = display_name.trim() == selector;
+    (matches_serial || matches_name).then_some(true)
 }
 
 const fn matches_rule_flags(matcher: &WindowRuleMatch, input: WindowRuleInput<'_>) -> bool {
@@ -228,9 +228,10 @@ pub fn resolve_initial_placement(
         };
     }
     if placement_rule.and_then(|r| r.floating) == Some(true) {
+        let centered = placement_rule.and_then(|r| r.centered).unwrap_or(true);
         return InitialPlacement::Float {
-            centered: placement_rule.and_then(|r| r.centered).unwrap_or(true),
-            center_on_parent: true,
+            centered,
+            center_on_parent: centered,
             initial_size,
         };
     }
