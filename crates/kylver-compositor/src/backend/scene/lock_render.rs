@@ -582,6 +582,11 @@ impl StageBSceneHost {
                 synced: &synced,
             },
         );
+        if let StageBSubmitHooks::Scanout(scanout) = &mut target.hooks
+            && let Some(contents) = scanout.contents.as_deref_mut()
+        {
+            contents.record_draws(state, &pending_items);
+        }
         let (scene_passes_encoded, used_intermediate) = self.encode_locked_passes(
             panel_host_ref,
             encoder,

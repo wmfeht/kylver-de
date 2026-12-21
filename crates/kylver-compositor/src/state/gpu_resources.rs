@@ -26,7 +26,7 @@ use smithay::{
 use tracing::{debug, info, warn};
 
 use crate::{
-    presentation::{LastVBlankSample, surface_content_type},
+    presentation::{FrameContents, LastVBlankSample, surface_content_type},
     security_context::{
         GuardedSecurityContextSource, MAX_SECURITY_CONTEXT_LISTENERS,
         MAX_SECURITY_CONTEXT_LISTENERS_PER_CLIENT,
@@ -65,19 +65,39 @@ impl KylverState {
         timestamp: Duration,
         sequence: u64,
     ) {
-        self.last_output_vblanks.insert(
+        self.record_output_frame(
             output_id,
             LastVBlankSample {
                 timestamp,
                 sequence,
             },
+            FrameContents::default(),
         );
+    }
+
+    pub(crate) fn record_output_frame(
+        &mut self,
+        output_id: OutputId,
+        sample: LastVBlankSample,
+        contents: FrameContents,
+    ) -> FrameContents {
+        let previous = self
+            .last_output_vblanks
+            .insert(output_id, (sample, contents));
+        previous.map(|(_, contents)| contents).unwrap_or_default()
+    }
+
+    pub fn last_output_frame(
+        &self,
+        output_id: OutputId,
+    ) -> Option<&(LastVBlankSample, FrameContents)> {
+        self.last_output_vblanks.get(&output_id)
     }
 
     /// Returns the latest recorded VBlank timing sample for `output_id`, if any.
     #[must_use]
     pub fn last_output_vblank(&self, output_id: OutputId) -> Option<LastVBlankSample> {
-        self.last_output_vblanks.get(&output_id).copied()
+        self.last_output_frame(output_id).map(|(sample, _)| *sample)
     }
 
     /// Removes any retained VBlank timing sample for a disconnected or removed output.

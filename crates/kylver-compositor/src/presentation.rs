@@ -8,6 +8,8 @@
 
 mod async_flip;
 mod content_type;
+mod contents;
+pub use contents::FrameContents;
 mod tearing;
 mod timing;
 mod visibility;

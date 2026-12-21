@@ -347,6 +347,7 @@ fn render_scene_into_scanout_slot(
         },
     )
     .with_scanout(StageBScanoutSubmission {
+        contents: Some(&mut slot.rendered),
         acquire_slot: Some(scanout_slot),
         release_slot: (!args.had_capture_work).then_some(scanout_slot),
         explicit_sync: Some(StageBExplicitSyncBatch {
@@ -829,7 +830,7 @@ struct SubmittedDmabufFrame {
 }
 
 fn record_composited_dmabuf_submitted(
-    rt: &DrmRuntime,
+    rt: &mut DrmRuntime,
     slot: &mut DrmOutputSlot,
     render_started_at: Instant,
     frame: SubmittedDmabufFrame,
@@ -842,11 +843,14 @@ fn record_composited_dmabuf_submitted(
     }
     slot.active_overlay_planes.clear();
     slot.gbm_swapchain.submitted(&frame.gbm_slot);
+    let receipts = slot.take_receipts(&mut rt.state);
     slot.pending_frame = Some(PresentedFrame::new_with_damage_clips(
         PresentedBuffer::CompositedGbm {
             _slot: frame.gbm_slot,
         },
         frame.feedbacks,
+        std::mem::take(&mut slot.rendered),
+        receipts,
         frame.damage_clips_blob,
     ));
     slot.vblank_pending = true;

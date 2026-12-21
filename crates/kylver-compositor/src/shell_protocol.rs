@@ -68,7 +68,7 @@ pub struct ShellProtocolState {
     manager_connect_seq: u64,
     panels: BTreeMap<PanelId, ShellPanelRecord>,
     removed_panel_ids: Vec<PanelId>,
-    pending_frame_dones: Vec<(PanelId, u32, u32)>,
+    pub(crate) pending_frame_dones: Vec<(PanelId, u32, u32)>,
     completed_replies: Vec<ShellCommandReply>,
     last_snapshot_json: Option<String>,
     last_keybinds_json: Option<String>,

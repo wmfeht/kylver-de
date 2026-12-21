@@ -338,6 +338,7 @@ pub struct StageBDamageHook<'a> {
 /// `1` `vkQueueSubmit`).
 #[derive(Default)]
 pub struct StageBScanoutSubmission<'a> {
+    pub contents: Option<&'a mut crate::presentation::FrameContents>,
     /// Scanout slot whose acquire barrier is merged into the single pre-scene barrier
     /// `CommandEncoder` alongside any active client DMA-BUF acquire barriers.
     pub acquire_slot: Option<&'a ScanoutSlot>,
