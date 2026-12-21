@@ -164,7 +164,7 @@ impl PolkitAgent {
         let outcome = match kind {
             PolkitPromptKind::Polkit => {
                 run_polkit_helper(
-                    &self.inner.helpers.polkit_helper_program,
+                    &self.inner.helpers,
                     HelperRequest {
                         cookie,
                         username: &effective_user,

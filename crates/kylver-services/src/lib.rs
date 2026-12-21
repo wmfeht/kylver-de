@@ -161,14 +161,15 @@ pub use pipewire::{
     PipeWireSnapshot,
 };
 pub use polkit::{
-    DEFAULT_POLKIT_HELPER_PATH, DEFAULT_UDISKSCTL_PROGRAM, DRIVE_UNLOCK_ACTION_ID, HelperLine,
-    POLKIT_AGENT_INTERFACE, POLKIT_AGENT_PATH, POLKIT_AUTHORITY_INTERFACE, POLKIT_AUTHORITY_PATH,
-    POLKIT_BUS_NAME, POLKIT_HELPER_CANDIDATE_PATHS, POLKIT_HELPER_ENV_VAR, PolkitAgent,
-    PolkitDbusError, PolkitHelperConfig, PolkitIdentity, PolkitPrompt, PolkitPromptKind,
-    PolkitPromptStatus, PolkitSnapshot, SecretBytes, SubmitOutcome, lookup_username_by_uid,
-    parse_helper_line, parse_polkit_identities, parse_username_from_passwd,
-    resolve_polkit_helper_path, resolve_polkit_helper_path_with, validate_block_device_path,
-    validate_polkit_cookie, validate_polkit_username,
+    DEFAULT_POLKIT_HELPER_PATH, DEFAULT_POLKIT_HELPER_SOCKET, DEFAULT_UDISKSCTL_PROGRAM,
+    DRIVE_UNLOCK_ACTION_ID, HelperLine, POLKIT_AGENT_INTERFACE, POLKIT_AGENT_PATH,
+    POLKIT_AUTHORITY_INTERFACE, POLKIT_AUTHORITY_PATH, POLKIT_BUS_NAME,
+    POLKIT_HELPER_CANDIDATE_PATHS, POLKIT_HELPER_ENV_VAR, PolkitAgent, PolkitDbusError,
+    PolkitHelperConfig, PolkitIdentity, PolkitPrompt, PolkitPromptKind, PolkitPromptStatus,
+    PolkitSnapshot, SecretBytes, SubmitOutcome, lookup_username_by_uid, parse_helper_line,
+    parse_polkit_identities, parse_username_from_passwd, resolve_polkit_helper_path,
+    resolve_polkit_helper_path_with, validate_block_device_path, validate_polkit_cookie,
+    validate_polkit_username,
 };
 pub use portal_picker::{
     PORTAL_PICKER_BUS_NAME, PORTAL_PICKER_INTERFACE, PORTAL_PICKER_OBJECT_PATH, PortalCandidate,

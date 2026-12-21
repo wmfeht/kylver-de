@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use zbus::zvariant::OwnedValue;
 
 use super::{
-    DEFAULT_POLKIT_HELPER_PATH, POLKIT_HELPER_CANDIDATE_PATHS, POLKIT_HELPER_ENV_VAR,
-    PolkitIdentity, ServiceError,
+    DEFAULT_POLKIT_HELPER_PATH, DEFAULT_POLKIT_HELPER_SOCKET, POLKIT_HELPER_CANDIDATE_PATHS,
+    POLKIT_HELPER_ENV_VAR, PolkitIdentity, ServiceError,
 };
 
 fn is_empty_or_flag(value: &str) -> bool {
@@ -78,6 +78,26 @@ pub fn resolve_polkit_helper_path_with(
         }
     }
     PathBuf::from(DEFAULT_POLKIT_HELPER_PATH)
+}
+
+pub(super) fn resolve_polkit_helper_defaults() -> (PathBuf, Option<PathBuf>) {
+    let env_override = std::env::var(POLKIT_HELPER_ENV_VAR).ok();
+    let candidates: Vec<&Path> = POLKIT_HELPER_CANDIDATE_PATHS
+        .iter()
+        .map(Path::new)
+        .collect();
+    resolve_polkit_helper_defaults_with(env_override.as_deref(), &candidates)
+}
+
+pub(super) fn resolve_polkit_helper_defaults_with(
+    env_override: Option<&str>,
+    candidates: &[&Path],
+) -> (PathBuf, Option<PathBuf>) {
+    let has_override = env_override.is_some_and(is_valid_helper_override);
+    let program = resolve_polkit_helper_path_with(env_override, candidates);
+    // An explicit KYLVER_POLKIT_HELPER override bypasses the systemd socket so the selected binary runs.
+    let socket = (!has_override).then(|| PathBuf::from(DEFAULT_POLKIT_HELPER_SOCKET));
+    (program, socket)
 }
 
 fn validate_device_characters(device: &str) -> Result<(), ServiceError> {

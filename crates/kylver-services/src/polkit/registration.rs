@@ -8,8 +8,8 @@ use zbus::{Connection, Proxy};
 
 use super::{
     LOGIND_BUS_NAME, LOGIND_MANAGER_INTERFACE, LOGIND_MANAGER_PATH, LOGIND_SESSION_INTERFACE,
-    POLKIT_AGENT_PATH, POLKIT_AUTHORITY_INTERFACE, POLKIT_AUTHORITY_PATH, POLKIT_BUS_NAME,
-    PolkitAgent, PolkitDbusInterface, ServiceError,
+    LOGIND_USER_INTERFACE, POLKIT_AGENT_PATH, POLKIT_AUTHORITY_INTERFACE, POLKIT_AUTHORITY_PATH,
+    POLKIT_BUS_NAME, PolkitAgent, PolkitDbusInterface, ServiceError,
 };
 
 impl PolkitAgent {
@@ -109,10 +109,7 @@ impl PolkitAgent {
         self.inner.notify();
     }
 
-    /// Unregisters the PolicyKit1 authentication agent cleanly from
-    /// `org.freedesktop.PolicyKit1.Authority`.
-    pub async fn unregister(&self) {
-        let _ = self.inner.cancel_all();
+    fn take_registration(&self) -> (Option<Connection>, Option<String>) {
         let conn = self
             .inner
             .connection
@@ -125,6 +122,14 @@ impl PolkitAgent {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
+        (conn, session_id)
+    }
+
+    /// Unregisters the PolicyKit1 authentication agent cleanly from
+    /// `org.freedesktop.PolicyKit1.Authority`.
+    pub async fn unregister(&self) {
+        let _ = self.inner.cancel_all();
+        let (conn, session_id) = self.take_registration();
 
         {
             let mut st = self
@@ -145,18 +150,7 @@ impl PolkitAgent {
 impl Drop for PolkitAgent {
     fn drop(&mut self) {
         let _ = self.inner.cancel_all();
-        let conn = self
-            .inner
-            .connection
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        let session_id = self
-            .inner
-            .session_id
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
+        let (conn, session_id) = self.take_registration();
         let rt = self
             .inner
             .rt_handle
@@ -212,31 +206,84 @@ async fn resolve_session_id(conn: &Connection) -> Result<String, ServiceError> {
     .await
     .map_err(|e| ServiceError::Dbus(format!("logind manager proxy failed: {e}")))?;
 
+    let pid_err = match lookup_logind_session(conn, &manager, SessionLookup::ByPid).await {
+        Ok(id) => return Ok(id),
+        Err(err) => err,
+    };
+
+    // Processes started under systemd --user sit outside any session scope, so GetSessionByPID fails.
+    match lookup_logind_session(conn, &manager, SessionLookup::DisplayUser).await {
+        Ok(id) => {
+            tracing::debug!(
+                target: "kylver_services::polkit",
+                session_id = %id,
+                pid_error = %pid_err,
+                "resolved logind session via User.Display fallback"
+            );
+            Ok(id)
+        }
+        Err(display_err) => Err(ServiceError::Dbus(format!(
+            "{pid_err}; User.Display fallback failed: {display_err}"
+        ))),
+    }
+}
+
+enum SessionLookup {
+    ByPid,
+    DisplayUser,
+}
+
+async fn lookup_logind_session(
+    conn: &Connection,
+    manager: &Proxy<'_>,
+    lookup: SessionLookup,
+) -> Result<String, ServiceError> {
+    let (method, arg, iface) = match lookup {
+        SessionLookup::ByPid => (
+            "GetSessionByPID",
+            std::process::id(),
+            LOGIND_SESSION_INTERFACE,
+        ),
+        SessionLookup::DisplayUser => (
+            "GetUser",
+            rustix::process::getuid().as_raw(),
+            LOGIND_USER_INTERFACE,
+        ),
+    };
     let reply = manager
-        .call_method("GetSessionByPID", &(std::process::id(),))
+        .call_method(method, &(arg,))
         .await
-        .map_err(|e| ServiceError::Dbus(format!("logind GetSessionByPID failed: {e}")))?;
-    let session_path: OwnedObjectPath = reply
+        .map_err(|e| ServiceError::Dbus(format!("logind {method} failed: {e}")))?;
+    let object_path: OwnedObjectPath = reply
         .body()
         .deserialize()
-        .map_err(|e| ServiceError::Dbus(format!("invalid logind session path: {e}")))?;
-
-    let session_proxy = Proxy::new(
-        conn,
-        LOGIND_BUS_NAME,
-        session_path,
-        LOGIND_SESSION_INTERFACE,
-    )
-    .await
-    .map_err(|e| ServiceError::Dbus(format!("logind session proxy failed: {e}")))?;
-    let id: String = session_proxy
-        .get_property("Id")
+        .map_err(|e| ServiceError::Dbus(format!("invalid logind object path for {method}: {e}")))?;
+    let proxy = Proxy::new(conn, LOGIND_BUS_NAME, object_path, iface)
         .await
-        .map_err(|e| ServiceError::Dbus(format!("logind Session.Id lookup failed: {e}")))?;
+        .map_err(|e| ServiceError::Dbus(format!("logind {iface} proxy failed: {e}")))?;
+    let (id, err_msg) = match lookup {
+        SessionLookup::ByPid => (
+            proxy
+                .get_property::<String>("Id")
+                .await
+                .map_err(|e| ServiceError::Dbus(format!("logind Session.Id lookup failed: {e}")))?,
+            "logind returned empty session id",
+        ),
+        SessionLookup::DisplayUser => (
+            proxy
+                .get_property::<(String, OwnedObjectPath)>("Display")
+                .await
+                .map_err(|e| ServiceError::Dbus(format!("logind User.Display lookup failed: {e}")))?
+                .0,
+            "logind User.Display returned empty session id",
+        ),
+    };
+    non_empty_session_id(id, err_msg)
+}
+
+fn non_empty_session_id(id: String, err_msg: &str) -> Result<String, ServiceError> {
     if id.trim().is_empty() {
-        return Err(ServiceError::Dbus(
-            "logind returned empty session id".to_owned(),
-        ));
+        return Err(ServiceError::Dbus(err_msg.to_owned()));
     }
     Ok(id)
 }

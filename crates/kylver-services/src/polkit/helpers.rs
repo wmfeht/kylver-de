@@ -4,12 +4,15 @@ use std::fmt;
 use std::path::Path;
 use std::process::Stdio;
 
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::net::UnixStream;
 use tokio::process::Command;
 use tokio::sync::oneshot;
 use zeroize::Zeroize;
 
-use super::{ServiceError, validate_block_device_path};
+use super::{PolkitHelperConfig, ServiceError, validate_block_device_path};
+
+const MAX_STDERR_BYTES: usize = 4096;
 
 /// Parsed message emitted on stdout by `polkit-agent-helper-1`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -114,31 +117,54 @@ pub(super) struct HelperRequest<'a> {
     pub(super) username: &'a str,
 }
 
-async fn write_cookie(stdin: &mut Option<tokio::process::ChildStdin>, cookie: &str) {
-    if let Some(s) = stdin {
-        let mut cookie_line = Vec::with_capacity(cookie.len() + 1);
-        cookie_line.extend_from_slice(cookie.as_bytes());
-        cookie_line.push(b'\n');
-        let write_res = s.write_all(&cookie_line).await;
-        let flush_res = s.flush().await;
+async fn write_bytes<W: AsyncWrite + Unpin>(writer: &mut Option<W>, data: &[u8], context: &str) {
+    if let Some(w) = writer {
+        let write_res = w.write_all(data).await;
+        let flush_res = w.flush().await;
         if let Err(err) = write_res.and(flush_res) {
-            tracing::debug!(target: "kylver_services::polkit", error = %err, "polkit helper closed stdin after cookie");
-            let _ = stdin.take();
+            tracing::debug!(target: "kylver_services::polkit", error = %err, "{context}");
+            let _ = writer.take();
         }
     }
 }
 
-async fn answer_prompt(stdin: &mut Option<tokio::process::ChildStdin>, secret: &mut SecretBytes) {
-    if let Some(mut s) = stdin.take() {
+async fn write_cookie<W: AsyncWrite + Unpin>(writer: &mut Option<W>, cookie: &str) {
+    let mut cookie_line = Vec::with_capacity(cookie.len() + 1);
+    cookie_line.extend_from_slice(cookie.as_bytes());
+    cookie_line.push(b'\n');
+    write_bytes(
+        writer,
+        &cookie_line,
+        "polkit helper closed stdin after cookie",
+    )
+    .await;
+}
+
+async fn write_socket_header<W: AsyncWrite + Unpin>(
+    writer: &mut Option<W>,
+    username: &str,
+    cookie: &str,
+) {
+    // polkit-agent-helper-1 --socket-activated reads username first, then cookie.
+    let mut header = Vec::with_capacity(username.len() + cookie.len() + 2);
+    header.extend_from_slice(username.as_bytes());
+    header.push(b'\n');
+    header.extend_from_slice(cookie.as_bytes());
+    header.push(b'\n');
+    write_bytes(writer, &header, "polkit helper closed socket after header").await;
+}
+
+async fn answer_prompt<W: AsyncWrite + Unpin>(writer: &mut Option<W>, secret: &mut SecretBytes) {
+    if let Some(mut w) = writer.take() {
         let mut raw_line = Vec::with_capacity(secret.as_bytes().len() + 1);
         raw_line.extend_from_slice(secret.as_bytes());
         raw_line.push(b'\n');
         secret.zeroize_now();
         let mut pw_line = SecretBytes::from_vec(raw_line);
-        let write_res = s.write_all(pw_line.as_bytes()).await;
+        let write_res = w.write_all(pw_line.as_bytes()).await;
         pw_line.zeroize_now();
-        let flush_res = s.flush().await;
-        drop(s);
+        let flush_res = w.flush().await;
+        drop(w);
         if let Err(err) = write_res.and(flush_res) {
             tracing::debug!(target: "kylver_services::polkit", error = %err, "polkit helper closed stdin during password write");
         }
@@ -150,79 +176,195 @@ fn spawn_polkit_helper(program: &Path, username: &str) -> std::io::Result<tokio:
         .arg(username)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
 }
 
-pub(super) async fn run_polkit_helper(
-    program: &Path,
-    request: HelperRequest<'_>,
+fn spawn_bounded_stderr_drain(
+    stderr: Option<tokio::process::ChildStderr>,
+) -> tokio::task::JoinHandle<String> {
+    tokio::spawn(async move {
+        let Some(mut pipe) = stderr else {
+            return String::new();
+        };
+        let mut collected = Vec::new();
+        let mut chunk = [0u8; 1024];
+        loop {
+            match pipe.read(&mut chunk).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let remaining = MAX_STDERR_BYTES.saturating_sub(collected.len());
+                    if remaining > 0 {
+                        collected.extend_from_slice(&chunk[..n.min(remaining)]);
+                    }
+                }
+            }
+        }
+        String::from_utf8_lossy(&collected).trim().to_owned()
+    })
+}
+
+async fn converse_with_helper<R, W>(
+    reader: R,
+    mut writer: Option<W>,
     mut secret: SecretBytes,
-    mut cancel_rx: oneshot::Receiver<()>,
-) -> Result<SubmitOutcome, ServiceError> {
-    let mut child = spawn_polkit_helper(program, request.username)?;
-    let mut stdin = child.stdin.take();
-    write_cookie(&mut stdin, request.cookie).await;
-
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| ServiceError::Dbus("polkit helper missing stdout".to_owned()))?;
-    let mut lines = BufReader::new(stdout).lines();
-
+    cancel_rx: &mut oneshot::Receiver<()>,
+) -> Result<SubmitOutcome, ServiceError>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut lines = BufReader::new(reader).lines();
     let mut last_error = None;
-    let saw_success = loop {
+    let outcome = loop {
         let next = tokio::select! {
-            _ = &mut cancel_rx => {
+            _ = &mut *cancel_rx => {
                 secret.zeroize_now();
-                drop(stdin);
-                let _ = child.kill().await;
+                drop(writer);
                 return Ok(SubmitOutcome::Cancelled);
             }
             next = lines.next_line() => next,
         };
         let line = match next {
             Ok(Some(line)) => line,
-            Ok(None) => break false,
+            Ok(None) => {
+                break SubmitOutcome::Failed(
+                    last_error.unwrap_or_else(|| "Authentication failed".to_owned()),
+                );
+            }
             Err(err) => {
                 secret.zeroize_now();
-                drop(stdin);
-                let _ = child.kill().await;
+                drop(writer);
                 return Err(ServiceError::Io(err));
             }
         };
         match parse_helper_line(&line) {
             HelperLine::PamPromptEchoOff(_) | HelperLine::PamPromptEchoOn(_) => {
-                answer_prompt(&mut stdin, &mut secret).await;
+                answer_prompt(&mut writer, &mut secret).await;
             }
-            HelperLine::Success => break true,
-            HelperLine::Failure => break false,
+            HelperLine::Success => break SubmitOutcome::Succeeded,
+            HelperLine::Failure => {
+                break SubmitOutcome::Failed(
+                    last_error.unwrap_or_else(|| "Authentication failed".to_owned()),
+                );
+            }
             HelperLine::PamErrorMsg(msg) if !msg.is_empty() => {
                 last_error = Some(msg);
             }
             HelperLine::PamTextInfo(_) | HelperLine::PamErrorMsg(_) | HelperLine::Unknown(_) => {}
         }
     };
-
     secret.zeroize_now();
-    drop(stdin);
+    drop(writer);
+    Ok(outcome)
+}
+
+async fn run_polkit_helper_socket(
+    stream: UnixStream,
+    request: HelperRequest<'_>,
+    secret: SecretBytes,
+    mut cancel_rx: oneshot::Receiver<()>,
+) -> Result<SubmitOutcome, ServiceError> {
+    let (read_half, write_half) = stream.into_split();
+    let mut writer = Some(write_half);
+    write_socket_header(&mut writer, request.username, request.cookie).await;
+    converse_with_helper(read_half, writer, secret, &mut cancel_rx).await
+}
+
+async fn run_polkit_helper_process(
+    program: &Path,
+    request: HelperRequest<'_>,
+    secret: SecretBytes,
+    mut cancel_rx: oneshot::Receiver<()>,
+) -> Result<SubmitOutcome, ServiceError> {
+    let mut child = spawn_polkit_helper(program, request.username)?;
+    let stderr_task = spawn_bounded_stderr_drain(child.stderr.take());
+    let mut stdin = child.stdin.take();
+    write_cookie(&mut stdin, request.cookie).await;
+
+    let Some(stdout) = child.stdout.take() else {
+        drop(stdin);
+        let _ = child.kill().await;
+        stderr_task.abort();
+        return Err(ServiceError::Dbus(
+            "polkit helper missing stdout".to_owned(),
+        ));
+    };
+
+    let outcome = match converse_with_helper(stdout, stdin, secret, &mut cancel_rx).await {
+        Ok(SubmitOutcome::Cancelled) => {
+            let _ = child.kill().await;
+            stderr_task.abort();
+            return Ok(SubmitOutcome::Cancelled);
+        }
+        Ok(outcome) => outcome,
+        Err(err) => {
+            let _ = child.kill().await;
+            stderr_task.abort();
+            return Err(err);
+        }
+    };
 
     let status = tokio::select! {
         _ = &mut cancel_rx => {
             let _ = child.kill().await;
+            stderr_task.abort();
             return Ok(SubmitOutcome::Cancelled);
         }
         st = child.wait() => st?,
     };
+    let stderr = stderr_task.await.unwrap_or_default();
 
-    if saw_success && status.success() {
+    if matches!(outcome, SubmitOutcome::Succeeded) && status.success() {
         Ok(SubmitOutcome::Succeeded)
     } else {
-        Ok(SubmitOutcome::Failed(
-            last_error.unwrap_or_else(|| "Authentication failed".to_owned()),
-        ))
+        if !stderr.is_empty() {
+            tracing::debug!(
+                target: "kylver_services::polkit",
+                status = %status,
+                stderr = %stderr,
+                "polkit helper binary failed"
+            );
+        }
+        Ok(match outcome {
+            SubmitOutcome::Failed(msg) => SubmitOutcome::Failed(msg),
+            SubmitOutcome::Succeeded | SubmitOutcome::Cancelled => {
+                SubmitOutcome::Failed("Authentication failed".to_owned())
+            }
+        })
     }
+}
+
+pub(super) async fn run_polkit_helper(
+    helpers: &PolkitHelperConfig,
+    request: HelperRequest<'_>,
+    mut secret: SecretBytes,
+    mut cancel_rx: oneshot::Receiver<()>,
+) -> Result<SubmitOutcome, ServiceError> {
+    if let Some(socket_path) = helpers.polkit_helper_socket.as_deref() {
+        let connect_res = tokio::select! {
+            _ = &mut cancel_rx => {
+                secret.zeroize_now();
+                return Ok(SubmitOutcome::Cancelled);
+            }
+            res = UnixStream::connect(socket_path) => res,
+        };
+        match connect_res {
+            Ok(stream) => {
+                return run_polkit_helper_socket(stream, request, secret, cancel_rx).await;
+            }
+            Err(err) => {
+                tracing::debug!(
+                    target: "kylver_services::polkit",
+                    socket = %socket_path.display(),
+                    error = %err,
+                    "polkit helper socket unavailable; falling back to helper binary"
+                );
+            }
+        }
+    }
+    run_polkit_helper_process(&helpers.polkit_helper_program, request, secret, cancel_rx).await
 }
 
 pub(super) async fn run_udisks_unlock(
