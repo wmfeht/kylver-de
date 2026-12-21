@@ -784,24 +784,15 @@ impl ExtensionHandle {
     }
     fn spawn_pending_worker(
         &self,
-        mut guard: super::InFlightGuard,
+        guard: super::InFlightGuard,
         on_complete: impl Fn(bool) + Send + Sync + 'static,
     ) -> bool {
-        let (pending_cfg, batch) = loop {
-            let pending_cfg = self.take_pending_config();
-            let batch = self.take_pending_events();
-            if pending_cfg.is_some() || !batch.is_empty() {
-                break (pending_cfg, batch);
-            }
-            drop(guard);
-            // Re-check after releasing `in_flight` so work enqueued right before drop is never
-            // stranded until some unrelated future event arrives.
-            if self.has_pending_work()
-                && let Some(reacquired) = self.try_acquire_in_flight()
-            {
-                guard = reacquired;
-                continue;
-            }
+        let Some(PendingBatch {
+            guard,
+            config: pending_cfg,
+            events: batch,
+        }) = take_pending_or_release(self, guard)
+        else {
             return false;
         };
         let worker_handle = self.clone();
@@ -856,6 +847,39 @@ pub(super) fn finish_timed_worker(
     }
 }
 
+struct PendingBatch {
+    guard: super::InFlightGuard,
+    config: Option<serde_json::Value>,
+    events: Vec<(String, serde_json::Value)>,
+}
+
+fn take_pending_or_release(
+    handle: &ExtensionHandle,
+    mut guard: super::InFlightGuard,
+) -> Option<PendingBatch> {
+    loop {
+        let config = handle.take_pending_config();
+        let events = handle.take_pending_events();
+        if config.is_some() || !events.is_empty() {
+            return Some(PendingBatch {
+                guard,
+                config,
+                events,
+            });
+        }
+        drop(guard);
+        // Re-check after releasing `in_flight` so work enqueued right before drop is never
+        // stranded until some unrelated future event arrives.
+        if handle.has_pending_work()
+            && let Some(reacquired) = handle.try_acquire_in_flight()
+        {
+            guard = reacquired;
+            continue;
+        }
+        return None;
+    }
+}
+
 fn drain_pending_work(
     handle: ExtensionHandle,
     mut guard: super::InFlightGuard,
@@ -890,31 +914,13 @@ fn drain_pending_work(
             on_complete(any_changed);
             return;
         }
-        let next_cfg = handle.take_pending_config();
-        let next_events = handle.take_pending_events();
-        if next_cfg.is_some() || !next_events.is_empty() {
-            pending_cfg = next_cfg;
-            batch = next_events;
-            continue;
-        }
-        drop(guard);
-        // Re-check after releasing `in_flight` so work enqueued right before drop is never
-        // stranded until some unrelated future event arrives.
-        if handle.has_pending_work()
-            && let Some(reacquired) = handle.try_acquire_in_flight()
-        {
-            guard = reacquired;
-            let retry_cfg = handle.take_pending_config();
-            let retry_events = handle.take_pending_events();
-            if retry_cfg.is_some() || !retry_events.is_empty() {
-                pending_cfg = retry_cfg;
-                batch = retry_events;
-                continue;
-            }
-            drop(guard);
-        }
-        on_complete(any_changed);
-        return;
+        let Some(next) = take_pending_or_release(&handle, guard) else {
+            on_complete(any_changed);
+            return;
+        };
+        guard = next.guard;
+        pending_cfg = next.config;
+        batch = next.events;
     }
 }
 
