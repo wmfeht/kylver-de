@@ -52,11 +52,45 @@ pub(in crate::host) fn reset_theme_overrides(host: &InMemorySettingsHost) -> Hos
 
 pub(in crate::host) fn set_wallpaper_fit(
     host: &InMemorySettingsHost,
+    mode: WallpaperMode,
+    target_output: Option<&str>,
     fit: WallpaperFit,
 ) -> HostResult {
     let mut g = host.lock();
-    g.theme_snapshot.tokens.wallpaper_fit = fit;
-    g.theme_snapshot.wallpaper_config.fit = fit;
+    let target = target_output
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"));
+    match (mode, target) {
+        (WallpaperMode::Span, _) => {
+            if let Some(span) = &mut g.theme_snapshot.wallpaper_config.span
+                && !span.path.trim().is_empty()
+            {
+                span.fit = fit;
+            } else {
+                g.theme_snapshot.tokens.wallpaper_fit = fit;
+                g.theme_snapshot.wallpaper_config.fit = fit;
+            }
+        }
+        (WallpaperMode::PerMonitor, Some(output)) => {
+            let sel = MonitorSelector::by_connector(output);
+            if let Some(out) = g
+                .theme_snapshot
+                .wallpaper_config
+                .outputs
+                .iter_mut()
+                .find(|e| e.monitor == sel || e.monitor.id.as_deref() == Some(output))
+            {
+                out.fit = fit;
+            } else {
+                g.theme_snapshot.tokens.wallpaper_fit = fit;
+                g.theme_snapshot.wallpaper_config.fit = fit;
+            }
+        }
+        _ => {
+            g.theme_snapshot.tokens.wallpaper_fit = fit;
+            g.theme_snapshot.wallpaper_config.fit = fit;
+        }
+    }
     g.advance_theme_revision();
     Ok(())
 }
@@ -73,10 +107,13 @@ pub(in crate::host) fn set_wallpaper_mode(
 
 pub(in crate::host) fn clear_wallpaper(host: &InMemorySettingsHost) -> HostResult {
     let mut g = host.lock();
-    g.theme_snapshot.tokens.wallpaper = None;
-    g.theme_snapshot.wallpaper_config.path.clear();
-    g.theme_snapshot.wallpaper_config.span = None;
-    g.theme_snapshot.wallpaper_config.outputs.clear();
+    if g.theme_snapshot.wallpaper_config.mode == WallpaperMode::Span {
+        g.theme_snapshot.wallpaper_config.span = None;
+    } else {
+        g.theme_snapshot.tokens.wallpaper = None;
+        g.theme_snapshot.wallpaper_config.path.clear();
+        g.theme_snapshot.wallpaper_config.fit = WallpaperFit::default();
+    }
     g.advance_theme_revision();
     Ok(())
 }

@@ -18,7 +18,7 @@ use std::{
 };
 
 use image::{ImageReader, Limits, RgbaImage, imageops::FilterType};
-use kylver_core::compute_span_slice_from_crop;
+use kylver_core::{compute_span_slice_from_crop, normalized_to_pixel_rect};
 use kylver_tokens::{NormalizedRect, WallpaperFit};
 use tracing::warn;
 
@@ -630,7 +630,7 @@ pub fn fit_span_rgba_to_output(
         return output.solid_rgba();
     };
     let (sx, sy, sw, sh) = normalized_to_pixel_rect(slice.src_crop, src.width(), src.height());
-    let cropped = image::imageops::crop_imm(src, sx, sy, sw, sh).to_image();
+    let cropped = image::imageops::crop_imm(src, sx, sy, sw, sh);
     let (dx, dy, dw, dh) = normalized_to_pixel_rect(slice.dst_rect, out_w, out_h);
     let filter = if sw > dw.saturating_mul(2) || sh > dh.saturating_mul(2) {
         FilterType::Triangle
@@ -638,25 +638,14 @@ pub fn fit_span_rgba_to_output(
         FilterType::CatmullRom
     };
     let resized = if sw == dw && sh == dh {
-        cropped
+        cropped.to_image()
     } else {
-        image::imageops::resize(&cropped, dw, dh, filter)
+        image::imageops::resize(&*cropped, dw, dh, filter)
     };
     if dx == 0 && dy == 0 && dw == out_w && dh == out_h {
         return resized.into_raw();
     }
     output.blit_at(&resized, dx, dy)
-}
-
-fn normalized_to_pixel_rect(rect: NormalizedRect, max_w: u32, max_h: u32) -> (u32, u32, u32, u32) {
-    let max_w = max_w.max(1);
-    let max_h = max_h.max(1);
-    let r = rect.clamped();
-    let x = ((f64::from(r.x) * f64::from(max_w)).round() as u32).min(max_w - 1);
-    let y = ((f64::from(r.y) * f64::from(max_h)).round() as u32).min(max_h - 1);
-    let w = ((f64::from(r.width) * f64::from(max_w)).round() as u32).clamp(1, max_w - x);
-    let h = ((f64::from(r.height) * f64::from(max_h)).round() as u32).clamp(1, max_h - y);
-    (x, y, w, h)
 }
 
 /// Pure RGBA8 scaling/cropping helper implementing [`WallpaperFit`] into exact `(out_w, out_h)`.

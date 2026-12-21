@@ -7,9 +7,11 @@ use std::path::PathBuf;
 use std::sync::{Mutex, Weak};
 
 use kylver_luau::{ExtensionManager, HostError, HostResult, ServiceDomain};
+use kylver_protocol::ipc::{ControlRequest, ControlResponse, WallpaperCommand, send_request};
 use serde_json::{Value, json};
 
 use super::arguments::{extract_f64, extract_str};
+use super::monitor_settings::resolve_compositor_control_socket;
 use super::runtime::panic_payload_message;
 use super::{
     LOG_TARGET, RealHostBridge, serialize_json, service_err_to_host, snapshot_domain_to_json,
@@ -101,6 +103,29 @@ impl RealHostBridge {
         Ok(json!({ "ok": true, "slug": slug }))
     }
 
+    fn try_compositor_wallpaper_ipc(
+        &self,
+        command: WallpaperCommand,
+    ) -> HostResult<Option<kylver_services::ThemeSnapshot>> {
+        if self.offline_io_sandbox || self.hub.monitors().is_offline() {
+            return Ok(None);
+        }
+        let snap = self.hub.snapshot();
+        let sock = resolve_compositor_control_socket(&snap);
+        match send_request(&sock, &ControlRequest::Wallpaper { command }) {
+            Ok(ControlResponse::Ok { .. }) => Ok(Some(self.hub.reload_theme())),
+            Ok(ControlResponse::Err { message }) => Err(HostError::OperationFailed(message)),
+            Err(err) => {
+                tracing::debug!(
+                    target: LOG_TARGET,
+                    error = %err,
+                    "compositor wallpaper IPC unavailable; falling back to local service"
+                );
+                Ok(None)
+            }
+        }
+    }
+
     fn set_wallpaper_mode(&self, params: &Value) -> HostResult<Value> {
         let raw = extract_str(params, &["mode", "value"]).ok_or_else(|| {
             HostError::InvalidArgument("theme.set_wallpaper_mode requires mode string".to_owned())
@@ -110,10 +135,15 @@ impl RealHostBridge {
                 "invalid wallpaper mode `{raw}` (expected same, per-monitor, or span)"
             ))
         })?;
-        let next = self
-            .hub
-            .set_wallpaper_mode(mode)
-            .map_err(service_err_to_host)?;
+        let next = match self.try_compositor_wallpaper_ipc(WallpaperCommand::Mode {
+            mode: mode.as_str().to_owned(),
+        })? {
+            Some(snap) => snap,
+            None => self
+                .hub
+                .set_wallpaper_mode(mode)
+                .map_err(service_err_to_host)?,
+        };
         self.dispatcher.dispatch(ShellAction::ReloadTheme);
         Ok(json!({
             "ok": true,
@@ -126,10 +156,15 @@ impl RealHostBridge {
         let output = extract_str(params, &["output", "output_name", "monitor"])
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let next = self
-            .hub
-            .clear_wallpaper_targeted(output)
-            .map_err(service_err_to_host)?;
+        let next = match self.try_compositor_wallpaper_ipc(WallpaperCommand::Clear {
+            output: output.map(str::to_owned),
+        })? {
+            Some(snap) => snap,
+            None => self
+                .hub
+                .clear_wallpaper_targeted(output)
+                .map_err(service_err_to_host)?,
+        };
         self.dispatcher.dispatch(ShellAction::ReloadTheme);
         Ok(json!({
             "ok": true,
@@ -146,10 +181,18 @@ impl RealHostBridge {
         let fit = extract_background_fit(params);
         let output = extract_background_output(params);
         let mode = extract_background_mode(params);
-        let next = self
-            .hub
-            .set_wallpaper_targeted(path, fit, output, mode)
-            .map_err(service_err_to_host)?;
+        let next = match self.try_compositor_wallpaper_ipc(WallpaperCommand::Set {
+            path: path.to_owned(),
+            fit: fit.map(|f| f.as_str().to_owned()),
+            output: output.map(str::to_owned),
+            mode: mode.map(|m| m.as_str().to_owned()),
+        })? {
+            Some(snap) => snap,
+            None => self
+                .hub
+                .set_wallpaper_targeted(path, fit, output, mode)
+                .map_err(service_err_to_host)?,
+        };
         self.dispatcher.dispatch(ShellAction::ReloadTheme);
         Ok(json!({
             "ok": true,
@@ -263,17 +306,18 @@ fn extract_background_query(params: &Value) -> (Option<&str>, bool) {
 }
 
 fn extract_background_fit(params: &Value) -> Option<kylver_services::WallpaperFit> {
-    if let Some(obj) = params.as_object()
-        && let Some(raw) = obj.get("fit").and_then(Value::as_str)
-    {
-        return kylver_services::WallpaperFit::parse_str(raw);
-    }
-    if let Some(arr) = params.as_array()
-        && let Some(raw) = arr.get(1).and_then(Value::as_str)
-    {
-        return kylver_services::WallpaperFit::parse_str(raw);
-    }
-    None
+    let raw = if let Some(obj) = params.as_object() {
+        obj.get("fit").and_then(Value::as_str)
+    } else if let Some(arr) = params.as_array() {
+        match arr.get(1) {
+            Some(Value::String(s)) => Some(s.as_str()),
+            Some(Value::Object(opts)) => opts.get("fit").and_then(Value::as_str),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    raw.and_then(kylver_services::WallpaperFit::parse_str)
 }
 
 fn extract_background_output(params: &Value) -> Option<&str> {
@@ -385,5 +429,34 @@ fn parse_theme_preview_slug(params: &Value) -> HostResult<Option<String>> {
         other => Err(HostError::InvalidArgument(format!(
             "theme.preview_colors expects optional string slug, got {other}"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kylver_services::WallpaperFit;
+
+    #[test]
+    fn extract_background_fit_reads_object_string_and_array_opts_table() {
+        assert_eq!(
+            extract_background_fit(&json!({ "path": "/wp/a.png", "fit": "contain" })),
+            Some(WallpaperFit::Contain)
+        );
+        assert_eq!(
+            extract_background_fit(&json!(["/wp/a.png", "stretch"])),
+            Some(WallpaperFit::Stretch)
+        );
+        assert_eq!(
+            extract_background_fit(&json!([
+                "/wp/a.png",
+                { "fit": "contain", "output": "DP-1" }
+            ])),
+            Some(WallpaperFit::Contain)
+        );
+        assert_eq!(
+            extract_background_fit(&json!(["/wp/a.png", { "output": "DP-1" }])),
+            None
+        );
     }
 }

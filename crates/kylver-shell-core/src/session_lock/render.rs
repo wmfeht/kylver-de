@@ -95,22 +95,21 @@ impl WaylandLockState {
         let date_text = now.format("%A, %B %-d").to_string();
         let output_name = self.outputs.get(&output_id).map(|o| o.name.as_str());
         let blur = self.config.lock_config.blur_wallpaper;
-        let wallpaper = output_name
-            .filter(|name| self.output_wallpapers.has_output(name))
-            .and_then(|name| {
-                self.output_wallpapers
-                    .prepare_for_output(name, width, height, blur)
-            })
-            .or_else(|| {
-                self.backdrop.get_or_prepare_with_spec(
-                    width,
-                    height,
-                    blur,
-                    self.config.wallpaper_fit,
-                    None,
-                    None,
-                )
-            });
+        let wallpaper = if let Some(name) =
+            output_name.filter(|name| self.output_wallpapers.has_output(name))
+        {
+            self.output_wallpapers
+                .prepare_for_output(name, width, height, blur)
+        } else {
+            self.backdrop.get_or_prepare_with_spec(
+                width,
+                height,
+                blur,
+                self.config.wallpaper_fit,
+                None,
+                None,
+            )
+        };
         let int_scale = self.outputs.get(&output_id).map_or(1, |o| o.scale);
         let frac_scale = self
             .surfaces

@@ -96,7 +96,7 @@ pub use state::{
 pub use wallpaper::{
     OutputWallpaperInput, ResolvedWallpaper, SpanSlice, WallpaperSource, compute_span_bbox,
     compute_span_output_rect, compute_span_slice, compute_span_slice_from_crop,
-    resolve_output_wallpaper, resolve_span_source,
+    normalized_to_pixel_rect, resolve_output_wallpaper, resolve_span_source,
 };
 
 #[cfg(test)]

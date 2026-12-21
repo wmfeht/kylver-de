@@ -16,7 +16,9 @@ impl WaylandLockState {
             .avatar_path
             .as_deref()
             .and_then(|p| load_bounded_avatar(p, 112));
-        let backdrop = WallpaperBackdrop::from_path(locker.config.wallpaper_path.clone());
+        let bg_rgba = images::surface_base_rgba(&locker.config.tokens);
+        let backdrop = WallpaperBackdrop::from_path(locker.config.wallpaper_path.clone())
+            .with_bg_rgba(bg_rgba);
         let output_wallpapers = LockWallpaperCache::from_output_map(
             locker
                 .config
@@ -24,7 +26,8 @@ impl WaylandLockState {
                 .iter()
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect(),
-        );
+        )
+        .with_bg_rgba(bg_rgba);
 
         Self {
             conn: conn.clone(),

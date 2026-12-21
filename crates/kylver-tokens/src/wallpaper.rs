@@ -458,6 +458,24 @@ pub fn compute_span_slice_from_crop(
     Some(SpanSlice { src_crop, dst_rect })
 }
 
+#[must_use]
+pub fn normalized_to_pixel_rect(
+    rect: NormalizedRect,
+    max_w: u32,
+    max_h: u32,
+) -> (u32, u32, u32, u32) {
+    let max_w = max_w.max(1);
+    let max_h = max_h.max(1);
+    let r = rect.clamped();
+    let mw = f64::from(max_w);
+    let mh = f64::from(max_h);
+    let x0 = ((f64::from(r.x) * mw).round() as u32).min(max_w - 1);
+    let y0 = ((f64::from(r.y) * mh).round() as u32).min(max_h - 1);
+    let x1 = (((f64::from(r.x) + f64::from(r.width)) * mw).round() as u32).clamp(x0 + 1, max_w);
+    let y1 = (((f64::from(r.y) + f64::from(r.height)) * mh).round() as u32).clamp(y0 + 1, max_h);
+    (x0, y0, x1 - x0, y1 - y0)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WallpaperImage {
     pub path: String,
@@ -919,5 +937,130 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(cleared.get("nord"), Some(nord));
+    }
+
+    #[test]
+    fn normalized_to_pixel_rect_three_way_split_has_no_seams_or_overlaps() {
+        let a = normalized_to_pixel_rect(
+            NormalizedRect::new(0.0, 0.0, 1.0 / 3.0, 1.0 / 3.0),
+            1000,
+            777,
+        );
+        let b = normalized_to_pixel_rect(
+            NormalizedRect::new(1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0),
+            1000,
+            777,
+        );
+        let c = normalized_to_pixel_rect(
+            NormalizedRect::new(2.0 / 3.0, 2.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0),
+            1000,
+            777,
+        );
+        assert_eq!(a.0, 0);
+        assert_eq!(a.0 + a.2, b.0);
+        assert_eq!(b.0 + b.2, c.0);
+        assert_eq!(c.0 + c.2, 1000);
+        assert_eq!(a.1, 0);
+        assert_eq!(a.1 + a.3, b.1);
+        assert_eq!(b.1 + b.3, c.1);
+        assert_eq!(c.1 + c.3, 777);
+    }
+
+    #[test]
+    fn clearing_default_wallpaper_preserves_mode_span_and_outputs() {
+        let dir = TempDir::new().expect("tempdir");
+        let theme_path = dir.path().join("theme.toml");
+        let state_path = dir.path().join("wallpapers.toml");
+        fs::write(&theme_path, "preset = \"nord\"\n").expect("write theme.toml");
+        let store = crate::ThemeStore::load_from_paths_full(
+            None,
+            Some(theme_path),
+            Vec::new(),
+            Some(state_path.clone()),
+            Vec::new(),
+        );
+        store
+            .persist_user_wallpaper_mode("nord", WallpaperMode::PerMonitor)
+            .expect("persist mode");
+        store
+            .persist_user_wallpaper("nord", Some("/wp/default.png"), Some(WallpaperFit::Contain))
+            .expect("persist default");
+        store
+            .persist_user_span_wallpaper("nord", Some("/wp/span.png"), Some(WallpaperFit::Stretch))
+            .expect("persist span");
+        store
+            .persist_user_output_wallpaper(
+                "nord",
+                MonitorSelector::by_id("desk-main"),
+                Some("/wp/out.png"),
+                Some(WallpaperFit::Center),
+            )
+            .expect("persist output");
+
+        store
+            .persist_user_wallpaper("nord", None, None)
+            .expect("clear default");
+        let state = WallpaperState::load_from_file(&state_path);
+        let entry = state.get("nord").expect("entry preserved");
+        assert_eq!(entry.mode, WallpaperMode::PerMonitor);
+        assert!(entry.path.is_empty());
+        assert_eq!(entry.fit, WallpaperFit::Cover);
+        assert_eq!(
+            entry.span_image(),
+            Some(("/wp/span.png", WallpaperFit::Stretch))
+        );
+        assert_eq!(entry.outputs.len(), 1);
+        assert_eq!(entry.outputs[0].path, "/wp/out.png");
+
+        store
+            .persist_user_wallpaper_entry("nord", |e| {
+                e.mode = WallpaperMode::Same;
+                e.span = None;
+                e.outputs.clear();
+            })
+            .expect("clear remainder");
+        assert!(
+            WallpaperState::load_from_file(&state_path)
+                .get("nord")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn theme_toml_wallpaper_override_takes_precedence_over_wallpapers_toml() {
+        let dir = TempDir::new().expect("tempdir");
+        let theme_path = dir.path().join("theme.toml");
+        let state_path = dir.path().join("wallpapers.toml");
+        let mut ws = WallpaperState::default();
+        ws.set("nord", "/wp/state.png".to_owned(), WallpaperFit::Stretch);
+        ws.set_mode("nord", WallpaperMode::Same);
+        ws.save_to_file(&state_path).expect("save state");
+
+        fs::write(
+            &theme_path,
+            "preset = \"nord\"\nwallpaper = \"/wp/theme.png\"\nwallpaper_fit = \"contain\"\n",
+        )
+        .expect("write theme.toml");
+        let snap = crate::load_merged_from_paths_with_state(
+            None,
+            Some(&theme_path),
+            &[],
+            Some(&state_path),
+        );
+        assert_eq!(snap.tokens.wallpaper.as_deref(), Some("/wp/theme.png"));
+        assert_eq!(snap.tokens.wallpaper_fit, WallpaperFit::Contain);
+        assert_eq!(snap.wallpaper_config.default_image(), None);
+        assert_eq!(snap.wallpaper_config.fit, WallpaperFit::Contain);
+
+        fs::write(&theme_path, "preset = \"nord\"\nwallpaper = \"\"\n")
+            .expect("write clear override");
+        let cleared = crate::load_merged_from_paths_with_state(
+            None,
+            Some(&theme_path),
+            &[],
+            Some(&state_path),
+        );
+        assert_eq!(cleared.tokens.wallpaper, None);
+        assert_eq!(cleared.wallpaper_config.default_image(), None);
     }
 }

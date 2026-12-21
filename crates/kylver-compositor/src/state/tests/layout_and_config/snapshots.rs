@@ -361,4 +361,21 @@ fn wallpaper_status_excludes_disabled_clamshell_and_mirrors_inherit_source_slice
     let reverted = state.resolved_output_wallpaper(dp2);
     assert_eq!(reverted.source, kylver_core::WallpaperSource::Fallback);
     assert_eq!(reverted.path.as_deref(), Some(wp_path.as_str()));
+
+    // Conflicting --output + --mode span is rejected without writing a per-output entry.
+    let err = state
+        .set_wallpaper_targeted(
+            &ov_path,
+            None,
+            Some("DP-2"),
+            Some(kylver_tokens::WallpaperMode::Span),
+        )
+        .expect_err("output + span must fail");
+    assert!(err.contains("span"));
+
+    // Clearing an unknown output returns an error (matching set_wallpaper_targeted).
+    let clear_err = state
+        .clear_wallpaper_targeted(Some("MISSING-9"))
+        .expect_err("unknown output clear must fail");
+    assert!(clear_err.contains("MISSING-9"));
 }

@@ -103,11 +103,16 @@ settings_host! {
         /// Returns a human-readable error string on persistence failure.
         fn reset_theme_overrides(&self) -> Result<(), String>;
 
-        /// Updates wallpaper scaling/alignment fit mode for the active theme.
+        /// Updates wallpaper scaling/alignment fit mode for the active theme target.
         ///
         /// # Errors
         /// Returns a human-readable error string if persisting or notifying the compositor fails.
-        fn set_wallpaper_fit(&self, fit: WallpaperFit) -> Result<(), String>;
+        fn set_wallpaper_fit(
+            &self,
+            mode: WallpaperMode,
+            target_output: Option<&str>,
+            fit: WallpaperFit,
+        ) -> Result<(), String>;
 
         fn set_wallpaper_mode(&self, mode: WallpaperMode) -> Result<(), String>;
 

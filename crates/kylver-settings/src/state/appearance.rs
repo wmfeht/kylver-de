@@ -160,9 +160,14 @@ impl SettingsState {
         }
     }
 
-    /// Updates wallpaper scaling fit mode.
+    /// Updates wallpaper scaling fit mode for the active mode and selected output target.
     pub fn set_wallpaper_fit(&mut self, fit: WallpaperFit) {
-        self.record_host_result(self.host.set_wallpaper_fit(fit), None);
+        let mode = self.theme_snapshot.wallpaper_config.mode;
+        let target = self.wallpaper_target_output.clone();
+        self.record_host_result(
+            self.host.set_wallpaper_fit(mode, target.as_deref(), fit),
+            None,
+        );
         self.refresh_from_host();
     }
 

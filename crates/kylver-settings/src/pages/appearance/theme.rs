@@ -262,28 +262,80 @@ fn wallpaper_target_selector(state: &SettingsState, look: &KylverLook) -> Option
     ))
 }
 
-fn wallpaper(state: &SettingsState, look: &KylverLook, tokens: &SemanticTokens) -> El {
+fn active_wallpaper_fit(state: &SettingsState, tokens: &SemanticTokens) -> WallpaperFit {
     let wp_cfg = &state.theme_snapshot.wallpaper_config;
-    let wp_label = match wp_cfg.mode {
+    match wp_cfg.mode {
+        WallpaperMode::Span => wp_cfg.span_image().map_or(tokens.wallpaper_fit, |(_, f)| f),
+        WallpaperMode::PerMonitor => {
+            if let Some(target) = state.wallpaper_target_output.as_deref() {
+                let sel = kylver_tokens::MonitorSelector::by_connector(target);
+                if let Some(entry) = wp_cfg
+                    .outputs
+                    .iter()
+                    .find(|e| e.monitor == sel || e.monitor.id.as_deref() == Some(target))
+                {
+                    return entry.fit;
+                }
+                if let Some(fit) = state
+                    .displays
+                    .outputs
+                    .iter()
+                    .find(|o| o.name == target)
+                    .and_then(|o| o.wallpaper_fit)
+                {
+                    return fit;
+                }
+            }
+            wp_cfg
+                .default_image()
+                .map_or(tokens.wallpaper_fit, |(_, f)| f)
+        }
+        WallpaperMode::Same => wp_cfg
+            .default_image()
+            .map_or(tokens.wallpaper_fit, |(_, f)| f),
+    }
+}
+
+fn active_wallpaper_label(state: &SettingsState, tokens: &SemanticTokens) -> String {
+    let wp_cfg = &state.theme_snapshot.wallpaper_config;
+    let resolved_path = match wp_cfg.mode {
         WallpaperMode::Span => wp_cfg
             .span_image()
-            .map(|(p, _)| format_wallpaper_label(std::path::Path::new(p)))
-            .or_else(|| {
-                tokens
-                    .wallpaper
-                    .as_deref()
-                    .map(|p| format_wallpaper_label(std::path::Path::new(p)))
-            })
-            .unwrap_or_else(|| "Solid theme backdrop".to_owned()),
-        _ => tokens
-            .wallpaper
+            .map(|(p, _)| p)
+            .or(tokens.wallpaper.as_deref()),
+        WallpaperMode::PerMonitor => state
+            .wallpaper_target_output
             .as_deref()
-            .map(|p| format_wallpaper_label(std::path::Path::new(p)))
-            .unwrap_or_else(|| "Solid theme backdrop".to_owned()),
+            .and_then(|target| {
+                let sel = kylver_tokens::MonitorSelector::by_connector(target);
+                wp_cfg
+                    .outputs
+                    .iter()
+                    .find(|e| e.monitor == sel || e.monitor.id.as_deref() == Some(target))
+                    .map(|e| e.path.as_str())
+                    .or_else(|| {
+                        state
+                            .displays
+                            .outputs
+                            .iter()
+                            .find(|o| o.name == target)
+                            .and_then(|o| o.wallpaper.as_deref())
+                    })
+            })
+            .or(tokens.wallpaper.as_deref()),
+        WallpaperMode::Same => tokens.wallpaper.as_deref(),
     };
+    resolved_path
+        .map(|p| format_wallpaper_label(std::path::Path::new(p)))
+        .unwrap_or_else(|| "Solid theme backdrop".to_owned())
+}
+
+fn wallpaper(state: &SettingsState, look: &KylverLook, tokens: &SemanticTokens) -> El {
+    let wp_cfg = &state.theme_snapshot.wallpaper_config;
+    let wp_label = active_wallpaper_label(state, tokens);
     let has_wp = tokens.wallpaper.is_some() || wp_cfg.span.is_some() || !wp_cfg.outputs.is_empty();
     let mode_strip = wallpaper_mode_toggle(look, wp_cfg.mode);
-    let fit_strip = wallpaper_fit(look, tokens.wallpaper_fit);
+    let fit_strip = wallpaper_fit(look, active_wallpaper_fit(state, tokens));
     let mut controls = col()
         .gap(8.0)
         .items_end()

@@ -376,6 +376,11 @@ fn plan_event_loop_wait(bundle: &mut DrmSessionBundle, animating: bool) -> Durat
             bundle.rt.state.next_key_repeat_deadline(now),
             bundle
                 .rt
+                .scene
+                .span_debounce_deadline()
+                .map(|deadline| deadline.saturating_duration_since(now)),
+            bundle
+                .rt
                 .vt_switch_hdr_recovery_deadline
                 .map(|deadline| deadline.saturating_duration_since(now)),
             bundle.rt.logind.next_deadline(now),

@@ -398,3 +398,97 @@ fn appearance_wallpaper_mode_and_target_selector_switch_modes() {
         kylver_tokens::WallpaperMode::Span
     );
 }
+
+#[test]
+fn live_settings_host_wallpaper_fit_and_clear_target_span_and_per_monitor_entries() {
+    use kylver_services::ServicePaths;
+    use kylver_settings::host::{KylverSettingsHost, LiveSettingsHost};
+    use kylver_tokens::{MonitorSelector, ThemeStore, WallpaperMode, WallpaperState};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let theme_path = tmp.path().join("theme.toml");
+    let state_path = tmp.path().join("wallpapers.toml");
+    std::fs::write(&theme_path, "preset = \"nord\"\n").expect("write theme.toml");
+
+    let store = ThemeStore::load_from_paths_full(
+        None,
+        Some(theme_path.clone()),
+        Vec::new(),
+        Some(state_path.clone()),
+        Vec::new(),
+    );
+    store
+        .persist_user_wallpaper_mode("nord", WallpaperMode::PerMonitor)
+        .expect("mode");
+    store
+        .persist_user_wallpaper("nord", Some("/wp/default.png"), Some(WallpaperFit::Cover))
+        .expect("default");
+    store
+        .persist_user_span_wallpaper("nord", Some("/wp/span.png"), Some(WallpaperFit::Cover))
+        .expect("span");
+    store
+        .persist_user_output_wallpaper(
+            "nord",
+            MonitorSelector::by_connector("DP-1"),
+            Some("/wp/dp1.png"),
+            Some(WallpaperFit::Cover),
+        )
+        .expect("dp1");
+
+    let paths = ServicePaths {
+        user_theme: Some(theme_path),
+        state_dir: Some(tmp.path().to_path_buf()),
+        ..ServicePaths::offline()
+    };
+    let host = LiveSettingsHost::with_service_paths(
+        paths,
+        None,
+        tmp.path().join("nonexistent.sock"),
+        None,
+    );
+
+    host.set_wallpaper_fit(WallpaperMode::Span, None, WallpaperFit::Stretch)
+        .expect("span fit");
+    let after_span = WallpaperState::load_from_file(&state_path);
+    let entry = after_span.get("nord").expect("entry");
+    assert_eq!(entry.path, "/wp/default.png");
+    assert_eq!(entry.fit, WallpaperFit::Cover);
+    assert_eq!(
+        entry.span_image(),
+        Some(("/wp/span.png", WallpaperFit::Stretch))
+    );
+
+    host.set_wallpaper_fit(
+        WallpaperMode::PerMonitor,
+        Some("DP-1"),
+        WallpaperFit::Contain,
+    )
+    .expect("dp1 fit");
+    let after_dp1 = WallpaperState::load_from_file(&state_path);
+    let entry = after_dp1.get("nord").expect("entry");
+    assert_eq!(entry.path, "/wp/default.png");
+    assert_eq!(entry.outputs[0].path, "/wp/dp1.png");
+    assert_eq!(entry.outputs[0].fit, WallpaperFit::Contain);
+
+    host.set_wallpaper_fit(
+        WallpaperMode::PerMonitor,
+        Some("DP-2"),
+        WallpaperFit::Center,
+    )
+    .expect("dp2 fallback fit");
+    let after_dp2 = WallpaperState::load_from_file(&state_path);
+    let entry = after_dp2.get("nord").expect("entry");
+    assert_eq!(entry.outputs.len(), 1);
+    assert_eq!(entry.fit, WallpaperFit::Center);
+
+    host.clear_wallpaper().expect("clear default");
+    let after_clear = WallpaperState::load_from_file(&state_path);
+    let entry = after_clear.get("nord").expect("entry preserved");
+    assert_eq!(entry.mode, WallpaperMode::PerMonitor);
+    assert!(entry.path.is_empty());
+    assert_eq!(entry.outputs.len(), 1);
+    assert_eq!(
+        entry.span_image(),
+        Some(("/wp/span.png", WallpaperFit::Stretch))
+    );
+}

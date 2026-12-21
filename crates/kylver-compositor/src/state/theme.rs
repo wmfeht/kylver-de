@@ -307,6 +307,48 @@ impl KylverState {
         self.finish_wallpaper_change(snap)
     }
 
+    fn output_selector(&self, out_id: OutputId) -> Option<MonitorSelector> {
+        let managed = self.outputs.get(out_id)?;
+        let ident = self
+            .core
+            .output_identity(out_id)
+            .cloned()
+            .unwrap_or_else(|| MonitorIdentity::connector_only(&managed.info.name));
+        Some(self.selector_for_output(out_id, &managed.info.name, &ident))
+    }
+
+    fn resolve_wallpaper_write_target(
+        &self,
+        target_arg: Option<&str>,
+        is_all: bool,
+        effective_mode: WallpaperMode,
+    ) -> Result<WallpaperWriteTarget, String> {
+        if !is_all && target_arg.is_some() && effective_mode == WallpaperMode::Span {
+            return Err(
+                "cannot combine --output with --mode span (use --output all or omit --output)"
+                    .to_owned(),
+            );
+        }
+        match (is_all, target_arg, effective_mode) {
+            (true, _, WallpaperMode::Span) => Ok(WallpaperWriteTarget::DefaultAndSpan),
+            (true, _, _) | (false, None, WallpaperMode::Same) => Ok(WallpaperWriteTarget::Default),
+            (false, None, WallpaperMode::Span) => Ok(WallpaperWriteTarget::Span),
+            (false, Some(name), _) => {
+                let out_id = self.resolve_target_output(name)?;
+                let selector = self
+                    .output_selector(out_id)
+                    .ok_or_else(|| format!("unknown output `{name}`"))?;
+                Ok(WallpaperWriteTarget::Output(selector))
+            }
+            (false, None, WallpaperMode::PerMonitor) => {
+                let focused = self.core.focused_output();
+                Ok(self
+                    .output_selector(focused)
+                    .map_or(WallpaperWriteTarget::Default, WallpaperWriteTarget::Output))
+            }
+        }
+    }
+
     pub fn set_wallpaper_targeted(
         &mut self,
         path: &str,
@@ -315,100 +357,29 @@ impl KylverState {
         mode: Option<WallpaperMode>,
     ) -> Result<Arc<ThemeSnapshot>, String> {
         let canon_str = Self::validate_wallpaper_file(path)?;
-        let active_preset = self.theme_store.snapshot().active_preset.clone();
-        let current_mode = self.theme_store.snapshot().wallpaper_config.mode;
-        let effective_mode = mode.unwrap_or(current_mode);
+        let current_snap = self.theme_store.snapshot();
+        let active_preset = current_snap.active_preset.clone();
+        let effective_mode = mode.unwrap_or(current_snap.wallpaper_config.mode);
         let target_arg = output.map(str::trim).filter(|s| !s.is_empty());
         let is_all = target_arg.is_some_and(|s| s.eq_ignore_ascii_case("all"));
+        let write_target =
+            self.resolve_wallpaper_write_target(target_arg, is_all, effective_mode)?;
 
         let snap = if self.theme_store.wallpaper_state_path().is_some() {
-            let persist_res = match (is_all, target_arg, effective_mode) {
-                (true, _, WallpaperMode::Span) => self
-                    .theme_store
-                    .persist_user_wallpaper(&active_preset, Some(&canon_str), fit)
-                    .and_then(|()| {
-                        self.theme_store.persist_user_span_wallpaper(
-                            &active_preset,
-                            Some(&canon_str),
-                            fit,
-                        )
-                    }),
-                (true, _, _) => {
-                    self.theme_store
-                        .persist_user_wallpaper(&active_preset, Some(&canon_str), fit)
-                }
-                (false, Some(name), _) => {
-                    let out_id = self.resolve_target_output(name)?;
-                    let managed = self
-                        .outputs
-                        .get(out_id)
-                        .ok_or_else(|| format!("unknown output `{name}`"))?;
-                    let ident = self
-                        .core
-                        .output_identity(out_id)
-                        .cloned()
-                        .unwrap_or_else(|| MonitorIdentity::connector_only(&managed.info.name));
-                    let selector = self.selector_for_output(out_id, &managed.info.name, &ident);
-                    self.theme_store.persist_user_output_wallpaper(
-                        &active_preset,
-                        selector,
-                        Some(&canon_str),
-                        fit,
-                    )
-                }
-                (false, None, WallpaperMode::Span) => self.theme_store.persist_user_span_wallpaper(
-                    &active_preset,
-                    Some(&canon_str),
-                    fit,
-                ),
-                (false, None, WallpaperMode::PerMonitor) => {
-                    let focused = self.core.focused_output();
-                    if let Some(managed) = self.outputs.get(focused) {
-                        let ident = self
-                            .core
-                            .output_identity(focused)
-                            .cloned()
-                            .unwrap_or_else(|| MonitorIdentity::connector_only(&managed.info.name));
-                        let selector =
-                            self.selector_for_output(focused, &managed.info.name, &ident);
-                        self.theme_store.persist_user_output_wallpaper(
-                            &active_preset,
-                            selector,
-                            Some(&canon_str),
-                            fit,
-                        )
-                    } else {
-                        self.theme_store.persist_user_wallpaper(
-                            &active_preset,
-                            Some(&canon_str),
-                            fit,
-                        )
-                    }
-                }
-                (false, None, WallpaperMode::Same) => {
-                    self.theme_store
-                        .persist_user_wallpaper(&active_preset, Some(&canon_str), fit)
-                }
-            };
-            if let Some(m) = mode {
-                let _ = self
-                    .theme_store
-                    .persist_user_wallpaper_mode(&active_preset, m);
-            }
-            match persist_res {
-                Ok(()) => {
-                    self.drain_theme_watcher();
-                    self.theme_store.reload()
-                }
-                Err(err) => {
+            let clear_theme_toml = matches!(
+                write_target,
+                WallpaperWriteTarget::Default | WallpaperWriteTarget::DefaultAndSpan
+            );
+            self.theme_store
+                .persist_user_wallpaper_update(&active_preset, clear_theme_toml, |entry| {
+                    apply_wallpaper_write(entry, &write_target, &canon_str, fit, mode);
+                })
+                .map_err(|err| {
                     warn!(wallpaper = %canon_str, error = %err, "failed to persist wallpaper");
-                    self.theme_store.apply_override(&ThemeOverride {
-                        wallpaper: Some(canon_str),
-                        wallpaper_fit: fit,
-                        ..ThemeOverride::default()
-                    })
-                }
-            }
+                    err.to_string()
+                })?;
+            self.drain_theme_watcher();
+            self.theme_store.reload()
         } else {
             self.theme_store.apply_override(&ThemeOverride {
                 wallpaper: Some(canon_str),
@@ -431,20 +402,22 @@ impl KylverState {
         &mut self,
         output: Option<&str>,
     ) -> Result<Arc<ThemeSnapshot>, String> {
-        let active_preset = self.theme_store.snapshot().active_preset.clone();
-        let current_mode = self.theme_store.snapshot().wallpaper_config.mode;
+        let current_snap = self.theme_store.snapshot();
+        let active_preset = current_snap.active_preset.clone();
+        let current_mode = current_snap.wallpaper_config.mode;
         let target_arg = output.map(str::trim).filter(|s| !s.is_empty());
         let is_all = target_arg.is_some_and(|s| s.eq_ignore_ascii_case("all"));
 
         let snap = if self.theme_store.wallpaper_state_path().is_some() {
-            let persist_res = match (is_all, target_arg, current_mode) {
+            let persist_res: Result<(), String> = match (is_all, target_arg, current_mode) {
                 (true, _, _) | (false, None, WallpaperMode::Same) => self
                     .theme_store
-                    .persist_user_wallpaper(&active_preset, None, None),
-                (false, None, WallpaperMode::Span) => {
-                    self.theme_store
-                        .persist_user_span_wallpaper(&active_preset, None, None)
-                }
+                    .persist_user_wallpaper(&active_preset, None, None)
+                    .map_err(|err| err.to_string()),
+                (false, None, WallpaperMode::Span) => self
+                    .theme_store
+                    .persist_user_span_wallpaper(&active_preset, None, None)
+                    .map_err(|err| err.to_string()),
                 (false, Some(name), _) => {
                     self.clear_matching_output_wallpaper(&active_preset, name)
                 }
@@ -455,22 +428,16 @@ impl KylverState {
                     } else {
                         self.theme_store
                             .persist_user_wallpaper(&active_preset, None, None)
+                            .map_err(|err| err.to_string())
                     }
                 }
             };
-            match persist_res {
-                Ok(()) => {
-                    self.drain_theme_watcher();
-                    self.theme_store.reload()
-                }
-                Err(err) => {
-                    warn!(theme = %active_preset, error = %err, "failed to clear persisted wallpaper");
-                    self.theme_store.apply_override(&ThemeOverride {
-                        wallpaper: Some(String::new()),
-                        ..ThemeOverride::default()
-                    })
-                }
+            if let Err(err) = persist_res {
+                warn!(theme = %active_preset, error = %err, "failed to clear persisted wallpaper");
+                return Err(err);
             }
+            self.drain_theme_watcher();
+            self.theme_store.reload()
         } else {
             self.theme_store.apply_override(&ThemeOverride {
                 wallpaper: Some(String::new()),
@@ -484,19 +451,12 @@ impl KylverState {
         &self,
         active_preset: &str,
         name: &str,
-    ) -> Result<(), kylver_tokens::TokenError> {
-        let Ok(out_id) = self.resolve_target_output(name) else {
-            let selector = MonitorSelector::by_connector(name);
-            return self.theme_store.persist_user_output_wallpaper(
-                active_preset,
-                selector,
-                None,
-                None,
-            );
-        };
-        let Some(managed) = self.outputs.get(out_id) else {
-            return Ok(());
-        };
+    ) -> Result<(), String> {
+        let out_id = self.resolve_target_output(name)?;
+        let managed = self
+            .outputs
+            .get(out_id)
+            .ok_or_else(|| format!("unknown output `{name}`"))?;
         let ident = self
             .core
             .output_identity(out_id)
@@ -509,6 +469,7 @@ impl KylverState {
                     monitor_selector_specificity(selector, &ident, saved_id.as_deref()).is_some()
                 });
             })
+            .map_err(|err| err.to_string())
     }
 
     pub fn clear_wallpaper(&mut self) -> Arc<ThemeSnapshot> {
@@ -947,6 +908,67 @@ impl KylverState {
             overrides = self.workflow_registry.overrides().bindings.len(),
             "reloaded Luau workflows and keybinds.toml overrides"
         );
+    }
+}
+
+enum WallpaperWriteTarget {
+    DefaultAndSpan,
+    Default,
+    Span,
+    Output(MonitorSelector),
+}
+
+fn apply_wallpaper_write(
+    entry: &mut kylver_tokens::ThemeWallpaperSelection,
+    target: &WallpaperWriteTarget,
+    path: &str,
+    fit: Option<WallpaperFit>,
+    mode: Option<WallpaperMode>,
+) {
+    if let Some(m) = mode {
+        entry.mode = m;
+    }
+    match target {
+        WallpaperWriteTarget::DefaultAndSpan => {
+            entry.path = path.to_owned();
+            entry.fit = fit.unwrap_or(entry.fit);
+            let span_fit = fit
+                .or_else(|| entry.span.as_ref().map(|s| s.fit))
+                .unwrap_or(entry.fit);
+            entry.span = Some(kylver_tokens::WallpaperImage {
+                path: path.to_owned(),
+                fit: span_fit,
+            });
+        }
+        WallpaperWriteTarget::Default => {
+            entry.path = path.to_owned();
+            entry.fit = fit.unwrap_or(entry.fit);
+        }
+        WallpaperWriteTarget::Span => {
+            let span_fit = fit
+                .or_else(|| entry.span.as_ref().map(|s| s.fit))
+                .unwrap_or(entry.fit);
+            entry.span = Some(kylver_tokens::WallpaperImage {
+                path: path.to_owned(),
+                fit: span_fit,
+            });
+        }
+        WallpaperWriteTarget::Output(selector) => {
+            let sel = selector.clone().normalized();
+            if sel.is_empty() {
+                return;
+            }
+            let out_fit = fit
+                .or_else(|| {
+                    entry
+                        .outputs
+                        .iter()
+                        .find(|e| e.monitor == sel)
+                        .map(|e| e.fit)
+                })
+                .unwrap_or(entry.fit);
+            entry.set_output(sel, path.to_owned(), out_fit);
+        }
     }
 }
 

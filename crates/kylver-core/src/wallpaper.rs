@@ -2,7 +2,7 @@
 
 pub use kylver_tokens::{
     MonitorIdentity, NormalizedRect, SpanSlice, ThemeWallpaperSelection, WallpaperFit,
-    WallpaperMode, compute_span_slice_from_crop,
+    WallpaperMode, compute_span_slice_from_crop, normalized_to_pixel_rect,
 };
 
 use crate::{Rect, monitor_selector_specificity, normalize_rect_in_output};

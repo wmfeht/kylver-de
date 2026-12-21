@@ -141,11 +141,17 @@ pub fn load_merged_from_layers_with_state(
         let state = WallpaperState::load_from_file(path);
         if let Some(entry) = state.get(&active_preset) {
             wallpaper_config = entry.clone();
-            if !user_overrode_wallpaper && let Some((wp_path, fit)) = entry.default_image() {
+            if user_overrode_wallpaper {
+                wallpaper_config.path.clear();
+                wallpaper_config.fit = tokens.wallpaper_fit;
+            } else if let Some((wp_path, fit)) = entry.default_image() {
                 tokens.wallpaper = Some(wp_path.to_owned());
                 tokens.wallpaper_fit = fit;
             }
         }
+    }
+    if user_overrode_wallpaper {
+        wallpaper_config.fit = tokens.wallpaper_fit;
     }
     ThemeSnapshot {
         tokens: tokens.normalized(),

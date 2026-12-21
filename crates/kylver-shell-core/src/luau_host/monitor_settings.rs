@@ -176,7 +176,7 @@ fn scale(params: &Value) -> Option<u32> {
         })
 }
 
-fn resolve_compositor_control_socket(snap: &ShellSnapshot) -> PathBuf {
+pub(super) fn resolve_compositor_control_socket(snap: &ShellSnapshot) -> PathBuf {
     if let Some(explicit) = std::env::var_os("KYLVER_SOCKET").filter(|v| !v.is_empty()) {
         return PathBuf::from(explicit);
     }

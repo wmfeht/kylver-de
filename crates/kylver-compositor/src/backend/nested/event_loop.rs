@@ -380,6 +380,10 @@ impl NestedBackend {
                 self.state.next_idle_deadline(now),
                 self.state.next_stash_freeze_deadline(now),
                 self.state.next_key_repeat_deadline(now),
+                self.graphics
+                    .scene
+                    .span_debounce_deadline()
+                    .map(|deadline| deadline.saturating_duration_since(now)),
                 self.session.logind.next_deadline(now),
                 self.session.locker_supervisor.next_deadline(now),
             ],
