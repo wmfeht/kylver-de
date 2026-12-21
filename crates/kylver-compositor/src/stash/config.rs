@@ -422,22 +422,24 @@ impl PerfTelemetryConfig {
     pub fn from_toml_str(raw: &str) -> Result<Self, toml::de::Error> {
         let env: PerfTelemetryEnvelope = toml::from_str(raw)?;
         let mut layout = PartialBarZones::default();
+        let mut has_layout = false;
         let mut disabled = false;
-        Self::apply_envelope(env, &mut layout, &mut disabled);
+        Self::apply_envelope(env, &mut layout, &mut has_layout, &mut disabled);
         Ok(Self {
-            enabled: layout.contains(Self::PERF_EXT_ID) && !disabled,
+            enabled: Self::is_mounted(&layout, has_layout) && !disabled,
         })
     }
 
     #[must_use]
     pub fn load_layered(paths: &[PathBuf]) -> Self {
         let mut layout = PartialBarZones::default();
+        let mut has_layout = false;
         let mut disabled = false;
         apply_layers(paths, "perf telemetry", |env: PerfTelemetryEnvelope| {
-            Self::apply_envelope(env, &mut layout, &mut disabled);
+            Self::apply_envelope(env, &mut layout, &mut has_layout, &mut disabled);
         });
         Self {
-            enabled: layout.contains(Self::PERF_EXT_ID) && !disabled,
+            enabled: Self::is_mounted(&layout, has_layout) && !disabled,
         }
     }
 
@@ -446,12 +448,22 @@ impl PerfTelemetryConfig {
         Self::load_layered(&default_layers())
     }
 
+    fn is_mounted(layout: &PartialBarZones, has_layout: bool) -> bool {
+        if has_layout {
+            layout.contains(Self::PERF_EXT_ID)
+        } else {
+            true
+        }
+    }
+
     fn apply_envelope(
         env: PerfTelemetryEnvelope,
         layout: &mut PartialBarZones,
+        has_layout: &mut bool,
         disabled: &mut bool,
     ) {
         if let Some(layer_layout) = env.bar.and_then(|b| b.layout) {
+            *has_layout = true;
             layout.merge_from(layer_layout);
         }
         if let Some(list) = env.extensions.and_then(|e| e.disabled) {
@@ -538,11 +550,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn perf_telemetry_config_defaults_off_and_tracks_layout_and_disabled() {
+    fn perf_telemetry_config_defaults_on_and_tracks_layout_and_disabled() {
         assert!(
-            !PerfTelemetryConfig::from_toml_str("")
+            PerfTelemetryConfig::from_toml_str("")
                 .expect("empty")
                 .enabled
+        );
+        assert!(
+            !PerfTelemetryConfig::from_toml_str(
+                r#"
+[extensions]
+disabled = ["kylver.perf"]
+"#
+            )
+            .expect("default layout with disabled perf")
+            .enabled
         );
         assert!(
             !PerfTelemetryConfig::from_toml_str(

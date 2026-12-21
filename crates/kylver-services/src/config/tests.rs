@@ -63,8 +63,8 @@ center_end = ["kylver.capture"]
 right = ["kylver.audio", "kylver.power"]
 
 [launcher]
-layout = "omacast"
-pinned_layout = "list"
+layout = "start-menu"
+pinned_layout = "tiles"
 max_recent = 12
 show_open_windows = false
 top_inset_auto = false
@@ -268,8 +268,8 @@ fn assert_default_bar_outputs(bar: &BarConfig) {
 }
 
 fn assert_launcher_layout(launcher: &LauncherConfig) {
-    assert_eq!(launcher.layout, LauncherLayout::StartMenu);
-    assert_eq!(launcher.pinned_layout, PinnedLayout::Tiles);
+    assert_eq!(launcher.layout, LauncherLayout::Omacast);
+    assert_eq!(launcher.pinned_layout, PinnedLayout::List);
     assert_eq!(launcher.max_recent, DEFAULT_MAX_RECENT);
 }
 
@@ -280,8 +280,8 @@ fn assert_launcher_backdrop(launcher: &LauncherConfig) {
 }
 
 fn assert_launcher_custom_layout(launcher: &LauncherConfig) {
-    assert_eq!(launcher.layout, LauncherLayout::Omacast);
-    assert_eq!(launcher.pinned_layout, PinnedLayout::List);
+    assert_eq!(launcher.layout, LauncherLayout::StartMenu);
+    assert_eq!(launcher.pinned_layout, PinnedLayout::Tiles);
     assert_eq!(launcher.max_recent, 12);
 }
 

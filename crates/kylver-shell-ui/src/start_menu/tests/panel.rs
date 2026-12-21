@@ -245,7 +245,7 @@ fn assert_list_with_auto_inset(state: &StartMenuState) {
 }
 
 fn assert_tiles_with_fixed_inset(state: &StartMenuState) {
-    assert_eq!(state.pinned_cols(), PIN_GRID_COLS);
+    assert_eq!(state.pinned_cols(), OMACAST_PIN_GRID_COLS);
     assert!((state.effective_top_inset() - 72.0).abs() < 0.01);
     assert_eq!(state.look.scrollbar_hover_width, None);
 }

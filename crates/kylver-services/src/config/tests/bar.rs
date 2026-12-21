@@ -134,6 +134,8 @@ fn bar_layout_config_default_bundled_matches_five_zone_spec() {
     assert_eq!(
         layout.right,
         vec![
+            "kylver.perf",
+            "kylver.media",
             "kylver.tray",
             "kylver.keyboard-layout",
             "kylver.bluetooth",
@@ -141,6 +143,7 @@ fn bar_layout_config_default_bundled_matches_five_zone_spec() {
             "kylver.network",
             "kylver.notifications",
             "kylver.power",
+            "kylver.monitor",
         ]
     );
     assert_eq!(
@@ -148,7 +151,7 @@ fn bar_layout_config_default_bundled_matches_five_zone_spec() {
             .into_iter()
             .map(|z| layout.zone(z).len())
             .sum::<usize>(),
-        11
+        15
     );
 }
 
@@ -201,7 +204,10 @@ fn drop_between_right_widgets(layout: &mut BarLayoutConfig) {
 }
 
 fn assert_bundled_center_zones(layout: &BarLayoutConfig) {
-    assert_eq!(layout.center_begin, vec!["kylver.media"]);
+    assert!(layout.center_begin.is_empty());
     assert_eq!(layout.center, vec!["kylver.clock"]);
-    assert_eq!(layout.center_end, vec!["kylver.indicators"]);
+    assert_eq!(
+        layout.center_end,
+        vec!["kylver.capture", "kylver.indicators", "kylver.stay-awake"]
+    );
 }

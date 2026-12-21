@@ -2,7 +2,7 @@
 
 //! Layout and legibility of the opt-in performance widget with Rune's embedded fonts.
 
-use kylver_services::{BarLayoutConfig, BarZone};
+use kylver_services::BarLayoutConfig;
 use kylver_shell_core::BarEdge;
 use kylver_shell_harness::HeadlessHarness;
 use kylver_shell_harness::fixtures::FixtureProfile;
@@ -21,9 +21,10 @@ fn placed_perf(edge: BarEdge, scale: f32, text_size: f32) -> HeadlessHarness {
     let mut harness = HeadlessHarness::new(cfg).expect("initialize perf harness");
     harness.hub().set_text_size(text_size).expect("text size");
     let mut config = harness.hub().snapshot().config;
-    let mut layout = BarLayoutConfig::default_bundled();
-    layout.add_to_zone(BarZone::Right, "kylver.perf");
-    config.bar.layout = Some(layout);
+    config.bar.layout = Some(BarLayoutConfig {
+        right: vec!["kylver.perf".to_owned()],
+        ..BarLayoutConfig::default()
+    });
     harness.hub().set_config(config);
     harness.settle();
     harness

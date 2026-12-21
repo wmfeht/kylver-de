@@ -156,7 +156,7 @@ fn vertical_drawer_leaves_the_workspace_strip_and_clock_neighbors_intact() {
 
 #[test]
 fn scrolling_the_chevron_reaches_all_six_live_targets() {
-    let mut harness = bar(BarEdge::Left, 720.0);
+    let mut harness = bar(BarEdge::Left, 900.0);
     let (x, y) = harness.runtime.find(CHEVRON).expect("chevron");
     hover(&mut harness, CHEVRON);
     let mut visited = HashSet::new();

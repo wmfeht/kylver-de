@@ -311,6 +311,8 @@ fn default_bar_layout_matches_five_zone_bundled_bar_spec() {
     assert_eq!(
         layout.right,
         vec![
+            "kylver.perf",
+            "kylver.media",
             "kylver.tray",
             "kylver.keyboard-layout",
             "kylver.bluetooth",
@@ -318,6 +320,7 @@ fn default_bar_layout_matches_five_zone_bundled_bar_spec() {
             "kylver.network",
             "kylver.notifications",
             "kylver.power",
+            "kylver.monitor",
         ]
     );
     // Normalized layout must preserve exact membership with zero duplicates.
@@ -343,9 +346,12 @@ fn discover_cursor_themes_in_filters_valid_cursor_subdirectories() {
 }
 
 fn check_center_zones(layout: &BarLayoutConfig) {
-    assert_eq!(layout.center_begin, vec!["kylver.media"]);
+    assert!(layout.center_begin.is_empty());
     assert_eq!(layout.center, vec!["kylver.clock"]);
-    assert_eq!(layout.center_end, vec!["kylver.indicators"]);
+    assert_eq!(
+        layout.center_end,
+        vec!["kylver.capture", "kylver.indicators", "kylver.stay-awake"]
+    );
 }
 #[test]
 fn live_settings_host_isolated_round_trips_input_autostart_and_command_history() {

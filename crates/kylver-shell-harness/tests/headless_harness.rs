@@ -21,7 +21,9 @@ mod widgets;
 #[path = "headless_harness/workspaces.rs"]
 mod workspaces;
 
-const DEFAULT_RIGHT_ZONE: [&str; 7] = [
+const DEFAULT_RIGHT_ZONE: [&str; 10] = [
+    "kylver.perf",
+    "kylver.media",
     "kylver.tray",
     "kylver.keyboard-layout",
     "kylver.bluetooth",
@@ -29,6 +31,7 @@ const DEFAULT_RIGHT_ZONE: [&str; 7] = [
     "kylver.network",
     "kylver.notifications",
     "kylver.power",
+    "kylver.monitor",
 ];
 
 fn bundled_extensions_path() -> PathBuf {
@@ -118,13 +121,10 @@ fn assert_default_right_zone(harness: &HeadlessHarness) {
         );
     }
     for opt_in in [
-        "kylver.stay-awake",
-        "kylver.perf",
-        "kylver.monitor",
-        "kylver.capture",
         "kylver.clipboard",
         "kylver.emojis",
         "kylver.theme-picker",
+        "kylver.wallpaper-picker",
     ] {
         assert!(
             harness.anchor_rect(opt_in).is_none(),
@@ -142,7 +142,7 @@ fn stay_awake_with_config(config: HarnessConfig) -> HeadlessHarness {
     let mut cfg = harness.hub().snapshot().config;
     let mut layout = kylver_services::BarLayoutConfig::default_bundled();
     let id = "kylver.stay-awake";
-    layout.add_to_zone(kylver_services::BarZone::Right, id);
+    layout.move_to_zone(id, kylver_services::BarZone::Right);
     cfg.bar.layout = Some(layout);
     harness.hub().set_config(cfg);
     harness.settle();
@@ -477,12 +477,11 @@ fn clicking_panel_extensions_opens_anchored_popup_within_viewport_and_escape_dis
         check_default_panel(&mut harness, ext_id);
     }
 
-    // Opt-in extensions (`kylver.monitor`, `kylver.capture`) render in the bar when added via
-    // `bar.layout`; verify both click-to-open and `kylver.capture`'s right-click panel toggle.
+    // `BarMode::StatusBar` renders Luau widgets placed in `Right`; move `kylver.capture` there
+    // alongside `kylver.monitor` to verify both click-to-open and right-click panel toggle.
     let mut cfg = harness.hub().snapshot().config;
     let mut layout = kylver_services::BarLayoutConfig::default_bundled();
-    layout.add_to_zone(kylver_services::BarZone::Right, "kylver.monitor");
-    layout.add_to_zone(kylver_services::BarZone::Right, "kylver.capture");
+    layout.move_to_zone("kylver.capture", kylver_services::BarZone::Right);
     cfg.bar.layout = Some(layout);
     harness.hub().set_config(cfg);
     harness.settle();

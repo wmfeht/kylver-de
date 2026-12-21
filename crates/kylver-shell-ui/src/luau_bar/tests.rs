@@ -375,10 +375,6 @@ fn assert_widget_positions(anchors: &BarAnchorRegistry, widgets: [(&str, &str, B
 
 fn assert_opt_in_widgets_excluded(all_ids: &[String]) {
     for opt_in in [
-        "kylver.stay-awake",
-        "kylver.perf",
-        "kylver.monitor",
-        "kylver.capture",
         "kylver.clipboard",
         "kylver.emojis",
         "kylver.theme-picker",
@@ -428,14 +424,14 @@ fn default_bar_config_with_all_bundled_extensions_matches_default_bundled_layout
     }
 
     let all_ids = composer.all_bar_extension_ids_with_layout(default_cfg.layout.as_ref());
-    assert_eq!(all_ids.len(), 11);
+    assert_eq!(all_ids.len(), 15);
     assert_eq!(
         composer
             .extension_ids_for_section_with_layout(BarSection::Right, None)
             .first()
             .map(String::as_str),
-        Some("kylver.tray"),
-        "kylver.tray must be first in Right zone by default"
+        Some("kylver.perf"),
+        "kylver.perf must be first in Right zone by default"
     );
     assert_opt_in_widgets_excluded(&all_ids);
 
@@ -460,7 +456,12 @@ fn default_bar_config_with_all_bundled_extensions_matches_default_bundled_layout
     );
     assert_eq!(
         composer_with_user.extension_ids_for_section_with_layout(BarSection::CenterEnd, None),
-        vec!["kylver.indicators".to_owned(), "acme.weather".to_owned()],
+        vec![
+            "kylver.capture".to_owned(),
+            "kylver.indicators".to_owned(),
+            "kylver.stay-awake".to_owned(),
+            "acme.weather".to_owned(),
+        ],
         "user custom bar extensions must be preserved alongside default_bundled()"
     );
 }
