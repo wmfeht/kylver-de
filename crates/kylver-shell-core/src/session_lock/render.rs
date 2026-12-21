@@ -26,6 +26,7 @@ struct LockFrame {
     wallpaper: Option<Arc<RgbaImageBuffer>>,
     scale_120: u32,
     xkb_layout: String,
+    media: Option<LockMediaInfo>,
 }
 
 impl LockFrame {
@@ -54,6 +55,7 @@ impl LockFrame {
             st.failed_attempts = self.failed_attempts;
             st.shake_offset_x = if self.is_primary { self.shake_x } else { 0.0 };
             st.xkb_layout = self.xkb_layout;
+            st.media = self.media;
             st.pending_power_confirm = self.pending_confirm;
             st.set_wallpaper(rune_wallpaper);
             true
@@ -117,6 +119,7 @@ impl WaylandLockState {
             .and_then(|s| s.fractional_scale_120);
         let scale_120 = effective_scale_120(frac_scale, int_scale);
         let xkb_layout = self.xkb_layout_name.clone();
+        let media = self.current_media();
         LockFrame {
             size: (width, height),
             now_inst,
@@ -134,6 +137,7 @@ impl WaylandLockState {
             wallpaper,
             scale_120,
             xkb_layout,
+            media,
         }
     }
 

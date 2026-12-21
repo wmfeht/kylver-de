@@ -28,7 +28,8 @@ use kylver_kit::panel_ui::{
     scale_text_style,
 };
 use kylver_shell_core::{
-    LockFontSetupFn, LockPowerAction, LockSurfaceState, LockUiAction, MAX_DISPLAYED_PASSWORD_DOTS,
+    LockFontSetupFn, LockMediaCommand, LockPowerAction, LockSurfaceState, LockUiAction,
+    MAX_DISPLAYED_PASSWORD_DOTS,
 };
 use kylver_tokens::SemanticTokens;
 use rune::{Color, Cursor, Cx, El, Family, SurfaceFit, TextStyle, col, el, row, spacer, text};
@@ -487,6 +488,13 @@ struct AuthCardStyle<'a> {
     inner_radius: f32,
 }
 
+struct MediaControlSpec {
+    key: &'static str,
+    icon: IconName,
+    enabled: bool,
+    command: LockMediaCommand,
+}
+
 impl LockScreenView {
     /// Builds the complete lock screen [`El`] tree for `state` using [`KylverLook`] derived from
     /// `state.tokens` (and optional inherited `state.decoration` when
@@ -623,7 +631,7 @@ impl LockScreenView {
             .fill(pal.pill_bg)
             .border(1.0, pal.pill_border);
 
-        if let Some(media) = Self::media_pill(state, pal, label_style) {
+        if let Some(media) = Self::media_pill(state, pal, label_style, pstyle) {
             strip = strip
                 .child(media)
                 .child(Self::status_divider(pal.pill_border));
@@ -656,6 +664,7 @@ impl LockScreenView {
         state: &LockSurfaceState,
         pal: &LockScreenPalette,
         label_style: TextStyle,
+        pstyle: PanelStyle,
     ) -> Option<El> {
         let media = state.media.as_ref()?;
         let raw_label = media.compact_label();
@@ -663,19 +672,74 @@ impl LockScreenView {
             return None;
         }
         let truncated = truncate_label(&raw_label, MAX_MEDIA_LABEL_CHARS);
-        let media_icon = if media.playing {
-            IconName::Music
-        } else {
+        let toggle_icon = if media.playing {
             IconName::Pause
+        } else {
+            IconName::Play
         };
+        let buttons = [
+            MediaControlSpec {
+                key: "lock-media-prev",
+                icon: IconName::SkipBack,
+                enabled: media.can_previous(),
+                command: LockMediaCommand::Previous,
+            },
+            MediaControlSpec {
+                key: "lock-media-play-pause",
+                icon: toggle_icon,
+                enabled: media.can_toggle_playback(),
+                command: LockMediaCommand::PlayPause,
+            },
+            MediaControlSpec {
+                key: "lock-media-next",
+                icon: IconName::SkipForward,
+                enabled: media.can_next(),
+                command: LockMediaCommand::Next,
+            },
+        ];
+        let mut controls = row().key("lock-media-controls").items_center().gap(2.0);
+        for spec in buttons {
+            controls = controls.child(Self::media_control_button(spec, pal, pstyle));
+        }
         Some(
             row()
                 .key("lock-media-pill")
                 .items_center()
-                .gap(6.0)
-                .child(icon_el(media_icon, 14.0, pal.pill_muted_ink))
+                .gap(8.0)
+                .child(controls)
                 .child(text(truncated).font(label_style).color(pal.pill_ink)),
         )
+    }
+
+    fn media_control_button(
+        spec: MediaControlSpec,
+        pal: &LockScreenPalette,
+        pstyle: PanelStyle,
+    ) -> El {
+        let radius = resolve_pill_radius(999.0, pstyle.corner_radius);
+        let icon_color = if spec.enabled {
+            pal.pill_ink
+        } else {
+            pal.pill_muted_ink
+        };
+        let btn = el()
+            .key(spec.key)
+            .size(22.0, 22.0)
+            .radius(radius)
+            .center()
+            .child(icon_el(spec.icon, 13.0, icon_color));
+        if spec.enabled {
+            let command = spec.command;
+            btn.hover_fill(pal.pill_hover)
+                .press_fill(pal.pill_press)
+                .press_scale(0.94)
+                .cursor(Cursor::Pointer)
+                .on_press(move |s: &mut LockSurfaceState| {
+                    s.push_action(LockUiAction::MediaCommand(command));
+                })
+        } else {
+            btn.disabled(true).opacity(0.4).cursor(Cursor::Default)
+        }
     }
 
     fn battery_pill(
@@ -1144,6 +1208,11 @@ mod tests {
                 title: "Midnight City".to_owned(),
                 artist: "M83".to_owned(),
                 playing: true,
+                can_go_previous: true,
+                can_go_next: true,
+                can_play: true,
+                can_pause: true,
+                can_control: true,
             }),
             ..LockRuntimeConfig::default()
         };
@@ -1701,5 +1770,134 @@ mod tests {
                 .map(|u| (u.active, u.width, u.height, u.rgba.len()))
                 .collect::<Vec<_>>()
         );
+    }
+
+    fn render_lock_rt(name: &str, state: LockSurfaceState) -> CpuPanelRuntime<LockSurfaceState> {
+        let mut rt = CpuPanelRuntime::new(name, state, lock_screen_view, (1280.0, 720.0), 1.0)
+            .expect("create runtime");
+        let _ = rt.step_frame(0.0, PanelGlassSpec::default()).expect("step");
+        rt
+    }
+
+    fn click_control(rt: &mut CpuPanelRuntime<LockSurfaceState>, key: &str) -> Vec<LockUiAction> {
+        use rune::PointerButton;
+
+        let (x, y) = rt.runtime().find(key).expect("button laid out");
+        rt.pointer_move(x, y);
+        rt.pointer_button(x, y, PointerButton::Primary, true);
+        rt.pointer_button(x, y, PointerButton::Primary, false);
+        let _ = rt
+            .step_frame(0.016, PanelGlassSpec::default())
+            .expect("step after click");
+        rt.inspect_state(LockSurfaceState::drain_actions)
+    }
+
+    fn update_media(
+        rt: &mut CpuPanelRuntime<LockSurfaceState>,
+        mutate: impl FnOnce(&mut LockMediaInfo),
+    ) {
+        rt.update_state(|s, _| {
+            if let Some(m) = s.media.as_mut() {
+                mutate(m);
+            }
+            true
+        });
+        let _ = rt
+            .step_frame(0.016, PanelGlassSpec::default())
+            .expect("step media update");
+    }
+
+    #[test]
+    fn media_controls_visibility_and_switch_disabled() {
+        use kylver_services::LockConfig;
+
+        let active_rt = render_lock_rt(
+            "test-media-on",
+            sample_state(SemanticTokens::dark_default(), true),
+        );
+        for key in [
+            "lock-media-pill",
+            "lock-media-prev",
+            "lock-media-play-pause",
+            "lock-media-next",
+        ] {
+            assert!(active_rt.runtime().find(key).is_some(), "missing `{key}`");
+        }
+
+        let mut no_player_state = sample_state(SemanticTokens::dark_default(), true);
+        no_player_state.media = None;
+        let no_player_rt = render_lock_rt("test-media-no-player", no_player_state);
+        assert!(no_player_rt.runtime().find("lock-media-pill").is_none());
+
+        let disabled_cfg = LockRuntimeConfig {
+            lock_config: LockConfig {
+                show_media_widget: false,
+                ..LockConfig::default()
+            },
+            media: Some(LockMediaInfo {
+                title: "Midnight City".to_owned(),
+                artist: "M83".to_owned(),
+                playing: true,
+                can_go_previous: true,
+                can_go_next: true,
+                can_play: true,
+                can_pause: true,
+                can_control: true,
+            }),
+            ..LockRuntimeConfig::default()
+        };
+        let disabled_state =
+            LockSurfaceState::new(1, "eDP-1".to_owned(), 1280, 720, true, &disabled_cfg, None);
+        let disabled_rt = render_lock_rt("test-media-switch-off", disabled_state);
+        assert!(disabled_rt.runtime().find("lock-media-pill").is_none());
+    }
+
+    #[test]
+    fn media_controls_dispatch_and_respect_capabilities() {
+        let mut rt = render_lock_rt(
+            "test-media-actions",
+            sample_state(SemanticTokens::dark_default(), true),
+        );
+        assert_eq!(
+            click_control(&mut rt, "lock-media-prev"),
+            vec![LockUiAction::MediaCommand(LockMediaCommand::Previous)]
+        );
+        assert_eq!(
+            click_control(&mut rt, "lock-media-play-pause"),
+            vec![LockUiAction::MediaCommand(LockMediaCommand::PlayPause)]
+        );
+        assert_eq!(
+            click_control(&mut rt, "lock-media-next"),
+            vec![LockUiAction::MediaCommand(LockMediaCommand::Next)]
+        );
+
+        update_media(&mut rt, |m| {
+            m.can_go_previous = false;
+            m.can_pause = false;
+            m.can_go_next = false;
+        });
+        for key in [
+            "lock-media-prev",
+            "lock-media-play-pause",
+            "lock-media-next",
+        ] {
+            assert!(
+                click_control(&mut rt, key).is_empty(),
+                "disabled button `{key}` must not dispatch actions"
+            );
+        }
+
+        update_media(&mut rt, |m| {
+            m.playing = false;
+            m.can_play = true;
+            m.can_control = true;
+        });
+        assert_eq!(
+            click_control(&mut rt, "lock-media-play-pause"),
+            vec![LockUiAction::MediaCommand(LockMediaCommand::PlayPause)]
+        );
+
+        update_media(&mut rt, |m| m.can_control = false);
+        assert!(click_control(&mut rt, "lock-media-play-pause").is_empty());
     }
 }
