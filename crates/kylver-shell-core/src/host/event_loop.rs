@@ -220,6 +220,8 @@ impl ShellHost {
             launched_desktop_apps: None,
             #[cfg(test)]
             clipboard_override: None,
+            #[cfg(test)]
+            audio_test_sound_override: None,
         }
     }
 }

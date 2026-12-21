@@ -552,6 +552,7 @@ fn new_test_host_with_hub(
         settings_bin_override: None,
         launched_desktop_apps: None,
         clipboard_override: None,
+        audio_test_sound_override: None,
     };
     (runtime, records)
 }

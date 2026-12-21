@@ -309,7 +309,10 @@ fn audio_commands(host: &mut TestHost, hub: &ServiceHub) {
     let test_snd = host
         .handle_settings_command("audio-test-sound", &[])
         .expect("audio-test-sound offline");
-    assert_eq!(test_snd, serde_json::json!({ "ok": true, "played": false }));
+    assert_eq!(
+        test_snd,
+        serde_json::json!({ "ok": true, "played": false, "reason": "offline" })
+    );
 }
 
 fn invalid_volume(host: &mut TestHost) {

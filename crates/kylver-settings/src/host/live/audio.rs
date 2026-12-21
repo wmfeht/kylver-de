@@ -10,7 +10,39 @@ pub(in crate::host) fn load_audio(host: &LiveSettingsHost) -> PipeWireSnapshot {
 }
 
 pub(in crate::host) fn audio_test_sound(host: &LiveSettingsHost) -> HostResult {
-    host.shell_action("audio-test-sound", Vec::new())
+    let data = host.dispatch_shell_settings("audio-test-sound", Vec::new())?;
+    parse_test_sound_response(data)
+}
+
+fn parse_test_sound_response(data: Option<serde_json::Value>) -> HostResult {
+    let Some(value) = data else {
+        return Err("Test sound did not play: empty response from audio service".to_owned());
+    };
+    let ok = value.get("ok").and_then(serde_json::Value::as_bool) != Some(false);
+    if ok && value.get("played").and_then(serde_json::Value::as_bool) == Some(true) {
+        return Ok(());
+    }
+    let reason = value
+        .get("reason")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("unknown");
+    let detail = value.get("error").and_then(serde_json::Value::as_str);
+    Err(test_sound_error_message(reason, detail))
+}
+
+fn test_sound_error_message(reason: &str, detail: Option<&str>) -> String {
+    match reason {
+        "offline" => "Audio service is offline; cannot play test sound".to_owned(),
+        "missing_sound" => "No test sound file found on this system".to_owned(),
+        "unavailable_player" => {
+            "No audio playback tool available (pw-play or paplay not found)".to_owned()
+        }
+        "playback_failed" => match detail.filter(|d| !d.trim().is_empty()) {
+            Some(err) => format!("Test sound playback failed: {err}"),
+            None => "Test sound playback failed".to_owned(),
+        },
+        _ => "Test sound did not play".to_owned(),
+    }
 }
 
 pub(in crate::host) fn set_default(
@@ -25,16 +57,24 @@ pub(in crate::host) fn set_default(
     host.shell_action(action, vec![id.to_string()])
 }
 
+fn target_action<'a>(
+    target: AudioTarget,
+    device_action: &'a str,
+    stream_action: &'a str,
+) -> (&'a str, u32) {
+    match target {
+        AudioTarget::Device(id) => (device_action, id),
+        AudioTarget::Stream(id) => (stream_action, id),
+    }
+}
+
 pub(in crate::host) fn set_volume(
     host: &LiveSettingsHost,
     target: AudioTarget,
     volume: f64,
 ) -> HostResult {
     let clamped = target.volume(volume)?;
-    let (action, id) = match target {
-        AudioTarget::Device(id) => ("audio-set-volume", id),
-        AudioTarget::Stream(id) => ("audio-set-stream-volume", id),
-    };
+    let (action, id) = target_action(target, "audio-set-volume", "audio-set-stream-volume");
     host.shell_action(action, vec![id.to_string(), format!("{clamped:.4}")])
 }
 
@@ -43,9 +83,183 @@ pub(in crate::host) fn set_muted(
     target: AudioTarget,
     muted: bool,
 ) -> HostResult {
-    let (action, id) = match target {
-        AudioTarget::Device(id) => ("audio-set-muted", id),
-        AudioTarget::Stream(id) => ("audio-set-stream-muted", id),
-    };
+    let (action, id) = target_action(target, "audio-set-muted", "audio-set-stream-muted");
     host.shell_action(action, vec![id.to_string(), muted.to_string()])
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    use std::sync::Arc;
+    use std::thread;
+
+    use kylver_protocol::ipc::{ControlRequest, ControlResponse};
+    use kylver_services::ServicePaths;
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::state::{SettingsPage, SettingsState};
+
+    fn spawn_audio_mock(data: Option<serde_json::Value>) -> (TempDir, Arc<LiveSettingsHost>) {
+        let tmp = TempDir::new().expect("tempdir");
+        let sock = tmp.path().join("kylver.sock");
+        let listener = UnixListener::bind(&sock).expect("bind mock socket");
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let Ok(req) = serde_json::from_str::<ControlRequest>(line.trim()) else {
+                    continue;
+                };
+                let resp = match req {
+                    ControlRequest::ShellDispatch { action, .. }
+                        if action == "audio-test-sound" =>
+                    {
+                        ControlResponse::Ok {
+                            message: None,
+                            data: data.clone(),
+                        }
+                    }
+                    _ => ControlResponse::Ok {
+                        message: None,
+                        data: None,
+                    },
+                };
+                let mut out = serde_json::to_string(&resp).expect("serialize resp");
+                out.push('\n');
+                let mut writer = stream;
+                let _ = writer.write_all(out.as_bytes());
+                let _ = writer.flush();
+            }
+        });
+        let host = Arc::new(LiveSettingsHost::with_service_paths(
+            ServicePaths::in_dir(tmp.path()),
+            None,
+            sock,
+            None,
+        ));
+        (tmp, host)
+    }
+
+    #[test]
+    fn parse_test_sound_distinguishes_all_outcomes() {
+        assert_eq!(
+            parse_test_sound_response(Some(serde_json::json!({
+                "ok": true,
+                "played": true,
+                "player": "pw-play"
+            }))),
+            Ok(())
+        );
+        assert!(
+            parse_test_sound_response(Some(serde_json::json!({
+                "ok": false,
+                "played": true
+            })))
+            .is_err()
+        );
+        assert_eq!(
+            parse_test_sound_response(Some(serde_json::json!({
+                "ok": true,
+                "played": false,
+                "reason": "offline"
+            }))),
+            Err("Audio service is offline; cannot play test sound".to_owned())
+        );
+        assert_eq!(
+            parse_test_sound_response(Some(serde_json::json!({
+                "ok": true,
+                "played": false,
+                "reason": "missing_sound"
+            }))),
+            Err("No test sound file found on this system".to_owned())
+        );
+        assert_eq!(
+            parse_test_sound_response(Some(serde_json::json!({
+                "ok": true,
+                "played": false,
+                "reason": "unavailable_player"
+            }))),
+            Err("No audio playback tool available (pw-play or paplay not found)".to_owned())
+        );
+        assert_eq!(
+            parse_test_sound_response(Some(serde_json::json!({
+                "ok": true,
+                "played": false,
+                "reason": "playback_failed",
+                "error": "pw-play exited with exit status: 1"
+            }))),
+            Err("Test sound playback failed: pw-play exited with exit status: 1".to_owned())
+        );
+        assert_eq!(
+            parse_test_sound_response(Some(serde_json::json!({
+                "ok": true,
+                "played": false,
+                "reason": "playback_failed"
+            }))),
+            Err("Test sound playback failed".to_owned())
+        );
+        assert_eq!(
+            parse_test_sound_response(Some(serde_json::json!({
+                "ok": true,
+                "played": false
+            }))),
+            Err("Test sound did not play".to_owned())
+        );
+        assert_eq!(
+            parse_test_sound_response(None),
+            Err("Test sound did not play: empty response from audio service".to_owned())
+        );
+    }
+
+    #[test]
+    fn settings_state_reports_status_banner_only_when_playback_starts() {
+        let cases = [
+            (
+                serde_json::json!({ "ok": true, "played": false, "reason": "missing_sound" }),
+                "No test sound file found on this system",
+            ),
+            (
+                serde_json::json!({ "ok": true, "played": false, "reason": "unavailable_player" }),
+                "No audio playback tool available (pw-play or paplay not found)",
+            ),
+            (
+                serde_json::json!({
+                    "ok": true,
+                    "played": false,
+                    "reason": "playback_failed",
+                    "error": "pw-play exited with exit status: 7"
+                }),
+                "Test sound playback failed: pw-play exited with exit status: 7",
+            ),
+            (
+                serde_json::json!({ "ok": true, "played": false, "reason": "offline" }),
+                "Audio service is offline; cannot play test sound",
+            ),
+        ];
+        for (payload, expected_err) in cases {
+            let (_tmp, host) = spawn_audio_mock(Some(payload));
+            let mut state = SettingsState::new(host, SettingsPage::Audio);
+            state.audio_test_sound();
+            assert_eq!(state.save_error.as_deref(), Some(expected_err));
+            assert_eq!(state.status_banner, None);
+        }
+
+        let (_tmp, host) = spawn_audio_mock(Some(serde_json::json!({
+            "ok": true,
+            "played": true,
+            "player": "pw-play"
+        })));
+        let mut state = SettingsState::new(host, SettingsPage::Audio);
+        state.audio_test_sound();
+        assert_eq!(state.save_error, None);
+        assert_eq!(
+            state.status_banner.as_deref(),
+            Some("Played test sound on default output")
+        );
+    }
 }

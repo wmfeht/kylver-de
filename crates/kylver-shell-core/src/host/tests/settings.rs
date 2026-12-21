@@ -176,6 +176,7 @@ fn settings_host(hub: &ServiceHub, ext_mgr: &Arc<Mutex<ExtensionManager>>) -> (T
         settings_bin_override: None,
         launched_desktop_apps: None,
         clipboard_override: None,
+        audio_test_sound_override: None,
     };
 
     (host, records)
@@ -374,4 +375,122 @@ fn config_reload_preserves_runtime_clock_show_seconds_override() {
         hub.clock_seconds_needed(),
         "unrelated shell.toml reload must not clobber runtime kylver.clock show_seconds override"
     );
+}
+
+fn attach_deferred_reply_loop(
+    runtime: &mut HostRuntime<MockHostTransport>,
+) -> calloop::EventLoop<'static, HostRuntime<MockHostTransport>> {
+    use calloop::EventLoop;
+    use calloop::channel::{self, Channel, Event as ChannelEvent, Sender};
+
+    let (reply_tx, reply_rx): (Sender<DeferredShellReply>, Channel<DeferredShellReply>) =
+        channel::channel();
+    runtime.sync_reply_tx = Some(reply_tx);
+    let event_loop: EventLoop<'static, HostRuntime<MockHostTransport>> =
+        EventLoop::try_new().expect("create calloop EventLoop");
+    event_loop
+        .handle()
+        .insert_source(
+            reply_rx,
+            |event, _, rt: &mut HostRuntime<MockHostTransport>| {
+                if let ChannelEvent::Msg(reply) = event {
+                    rt.wayland.shell_reply(reply.seq, reply.ok, &reply.payload);
+                }
+            },
+        )
+        .expect("insert reply source");
+    event_loop
+}
+
+fn write_audio_test_sound_fixture(tmp: &TempDir) -> (String, String, PathBuf) {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    let sound = tmp.path().join("chime.oga");
+    fs::write(&sound, b"fixture").expect("write sound");
+    let log = tmp.path().join("played.log");
+    let player = tmp.path().join("fixture-pw-play");
+    fs::write(
+        &player,
+        format!("#!/bin/sh\nprintf '%s' \"$1\" > \"{}\"\n", log.display()),
+    )
+    .expect("write fixture player");
+    fs::set_permissions(&player, fs::Permissions::from_mode(0o755)).expect("chmod fixture player");
+    (
+        sound.to_str().expect("utf8").to_owned(),
+        player.to_str().expect("utf8").to_owned(),
+        log,
+    )
+}
+
+#[test]
+fn audio_test_sound_offloads_to_deferred_reply_on_live_calloop_host() {
+    use std::sync::atomic::AtomicBool;
+    use std::time::{Duration, Instant};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let (sound_str, player_str, log) = write_audio_test_sound_fixture(&tmp);
+    let (mut runtime, records) = new_test_host(DisplayCutouts::empty());
+    runtime.audio_test_sound_override = Some(audio::AudioTestSoundCandidates {
+        sounds: vec![sound_str.clone()],
+        players: vec![player_str.clone()],
+    });
+    let mut event_loop = attach_deferred_reply_loop(&mut runtime);
+
+    runtime.wayland.push_event(WaylandEvent::ShellCommand {
+        seq: 51,
+        target: "settings".to_owned(),
+        action: "audio-test-sound".to_owned(),
+        args_json: "[]".to_owned(),
+    });
+    runtime.process_wayland_events();
+    let replies = records.lock().expect("records lock").shell_replies.clone();
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0].0, 51);
+    assert!(replies[0].1);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&replies[0].2).expect("json"),
+        serde_json::json!({ "ok": true, "played": false, "reason": "offline" })
+    );
+    assert!(!log.exists(), "offline path must not invoke player fixture");
+
+    let running = Arc::new(AtomicBool::new(false));
+    let handle = runtime
+        .hub
+        .pipewire()
+        .start(&runtime.hub.runtime_handle(), running, |_| {});
+    runtime.wayland.push_event(WaylandEvent::ShellCommand {
+        seq: 52,
+        target: "settings".to_owned(),
+        action: "audio-test-sound".to_owned(),
+        args_json: "[]".to_owned(),
+    });
+    runtime.process_wayland_events();
+    assert_eq!(
+        records.lock().expect("records lock").shell_replies.len(),
+        1,
+        "deferred audio-test-sound must not emit synchronous inline reply"
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while records.lock().expect("records lock").shell_replies.len() < 2 {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for deferred audio-test-sound reply"
+        );
+        event_loop
+            .dispatch(Some(Duration::from_millis(10)), &mut runtime)
+            .expect("dispatch calloop");
+    }
+    let replies = records.lock().expect("records lock").shell_replies.clone();
+    assert_eq!(replies[1].0, 52);
+    assert!(replies[1].1);
+    let body: serde_json::Value = serde_json::from_str(&replies[1].2).expect("json");
+    assert_eq!(
+        body,
+        serde_json::json!({ "ok": true, "played": true, "player": player_str })
+    );
+    assert_eq!(std::fs::read_to_string(&log).expect("read log"), sound_str);
+    handle.abort();
+    runtime.hub.pipewire().stop();
 }
