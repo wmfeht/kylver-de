@@ -315,8 +315,8 @@ settings_host! {
         /// Returns a human-readable error string if reloading fails.
         fn reload_all(&self) -> Result<(), String>;
 
-        /// Resets defaults for `scope` (`Some("appearance" | "bar" | "launcher" | "notifications" |
-        /// "keybinds")` or `None` for all settings).
+        /// Resets defaults for `scope` (`Some("appearance" | "bar" | "bar_layout" | "launcher" |
+        /// "notifications" | "keybinds")` or `None` for all settings).
         ///
         /// # Errors
         /// Returns a human-readable error string if resetting fails.
@@ -528,6 +528,17 @@ settings_host! {
         /// # Errors
         /// Returns a human-readable error string if validation, IPC, or NetworkManager fails.
         fn network_connect(&self, ssid: &str, passphrase: Option<&str>) -> Result<(), String>;
+
+        /// Connects to Wi-Fi network `ssid` by saved NetworkManager profile `uuid`.
+        ///
+        /// # Errors
+        /// Returns a human-readable error string if validation, IPC, or NetworkManager fails.
+        fn network_connect_profile(
+            &self,
+            ssid: &str,
+            uuid: &str,
+            passphrase: Option<&str>,
+        ) -> Result<(), String>;
 
         /// Disconnects the specified network interface `iface` (or the active primary interface when
         /// `None`).

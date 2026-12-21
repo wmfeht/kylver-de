@@ -27,20 +27,14 @@ pub(in crate::host) fn network_scan(host: &InMemorySettingsHost) -> HostResult {
 pub(in crate::host) fn network_connect(
     host: &InMemorySettingsHost,
     ssid: &str,
-    _passphrase: Option<&str>,
+    passphrase: Option<&str>,
 ) -> HostResult {
     let trimmed = trait_def::ssid(ssid)?;
+    let has_passphrase = passphrase.is_some_and(|s| !s.is_empty());
     let mut g = host.lock();
-    g.network.snapshot.wireless_enabled = true;
-    g.network.snapshot.active_ssid = Some(trimmed.to_owned());
-    let mut matched_strength = 75u8;
-    for ap in &mut g.network.snapshot.access_points {
-        ap.active = ap.ssid == trimmed;
-        if ap.active {
-            matched_strength = ap.strength;
-        }
-    }
-    g.network.snapshot.signal_strength = matched_strength;
+    g.network_connect_calls
+        .push((trimmed.to_owned(), None, has_passphrase));
+    activate_wifi(&mut g.network.snapshot, trimmed);
     if !g.network.saved_profiles.iter().any(|p| p.name == trimmed) {
         g.network.saved_profiles.push(SavedNetworkProfile {
             uuid: format!("wifi-{trimmed}"),
@@ -50,6 +44,52 @@ pub(in crate::host) fn network_connect(
         });
     }
     Ok(())
+}
+
+pub(in crate::host) fn network_connect_profile(
+    host: &InMemorySettingsHost,
+    ssid: &str,
+    uuid: &str,
+    passphrase: Option<&str>,
+) -> HostResult {
+    let trimmed = trait_def::ssid(ssid)?;
+    let trimmed_uuid = uuid.trim();
+    if trimmed_uuid.is_empty() {
+        return Err("Network profile UUID must not be empty".to_owned());
+    }
+    let has_passphrase = passphrase.is_some_and(|s| !s.is_empty());
+    let mut g = host.lock();
+    g.network_connect_calls.push((
+        trimmed.to_owned(),
+        Some(trimmed_uuid.to_owned()),
+        has_passphrase,
+    ));
+    if let Some(err) = g.fail_wifi_connect_for.get(trimmed_uuid) {
+        return Err(err.clone());
+    }
+    if !g
+        .network
+        .saved_profiles
+        .iter()
+        .any(|p| p.uuid == trimmed_uuid)
+    {
+        return Err(format!("Unknown saved network profile `{trimmed_uuid}`"));
+    }
+    activate_wifi(&mut g.network.snapshot, trimmed);
+    Ok(())
+}
+
+fn activate_wifi(snapshot: &mut NetworkSnapshot, ssid: &str) {
+    snapshot.wireless_enabled = true;
+    snapshot.active_ssid = Some(ssid.to_owned());
+    let mut matched_strength = 75u8;
+    for ap in &mut snapshot.access_points {
+        ap.active = ap.ssid == ssid;
+        if ap.active {
+            matched_strength = ap.strength;
+        }
+    }
+    snapshot.signal_strength = matched_strength;
 }
 
 pub(in crate::host) fn network_disconnect(

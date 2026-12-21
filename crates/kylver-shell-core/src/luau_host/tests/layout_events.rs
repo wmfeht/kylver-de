@@ -139,14 +139,16 @@ fn compositor_keyboard_layout_changed_event_fires_only_on_layout_changes() {
     let guard =
         wire_service_events_to_extensions(&hub, Arc::clone(&ext_mgr), ShellDispatcher::noop());
 
-    let wait_stats = |expected_comp: i64| -> Value {
+    let wait_stats = |expected_comp: i64, expected_kbd: i64| -> Value {
         for _ in 0..50 {
             let stats = {
                 let mut mgr = ext_mgr.lock().expect("ext lock");
                 mgr.on_ipc("test.kbd_events", "stats", Vec::new())
                     .expect("stats")
             };
-            if stats["comp_events"].as_i64() == Some(expected_comp) {
+            if stats["comp_events"].as_i64() == Some(expected_comp)
+                && stats["kbd_events"].as_i64() == Some(expected_kbd)
+            {
                 return stats;
             }
             std::thread::sleep(Duration::from_millis(10));
@@ -160,7 +162,7 @@ fn compositor_keyboard_layout_changed_event_fires_only_on_layout_changes() {
     comp.outputs[0].active_workspace = 2;
     comp.input.keyboard.repeat_rate = 45;
     hub.update_compositor_snapshot(comp.clone());
-    let stats1 = wait_stats(1);
+    let stats1 = wait_stats(1, 0);
     assert_eq!(stats1["comp_events"], json!(1));
     assert_eq!(stats1["kbd_events"], json!(0));
 
@@ -169,7 +171,7 @@ fn compositor_keyboard_layout_changed_event_fires_only_on_layout_changes() {
     comp.input.keyboard.active_name = "German".to_owned();
     comp.input.keyboard.active_short_code = "DE".to_owned();
     hub.update_compositor_snapshot(comp.clone());
-    let stats2 = wait_stats(2);
+    let stats2 = wait_stats(2, 1);
     assert_eq!(stats2["comp_events"], json!(2));
     assert_eq!(stats2["kbd_events"], json!(1));
     check_german_layout(&stats2);
@@ -177,14 +179,14 @@ fn compositor_keyboard_layout_changed_event_fires_only_on_layout_changes() {
     // 3. Another unrelated update (workspace 2 -> 3) must NOT re-emit layout event.
     comp.outputs[0].active_workspace = 3;
     hub.update_compositor_snapshot(comp.clone());
-    let stats3 = wait_stats(3);
+    let stats3 = wait_stats(3, 1);
     assert_eq!(stats3["comp_events"], json!(3));
     assert_eq!(stats3["kbd_events"], json!(1));
 
     // 4. Changing configured layouts vector emits compositor.keyboard_layout_changed again.
     comp.input.keyboard.layouts = vec![us, de, jp];
     hub.update_compositor_snapshot(comp);
-    let stats4 = wait_stats(4);
+    let stats4 = wait_stats(4, 2);
     assert_eq!(stats4["comp_events"], json!(4));
     assert_eq!(stats4["kbd_events"], json!(2));
     assert_eq!(stats4["layout_count"], json!(3));

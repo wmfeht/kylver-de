@@ -198,6 +198,7 @@ pub struct SettingsState {
     pub expanded_tracebacks: BTreeSet<String>,
     /// Two-step reset-all confirmation state (used by Page 8).
     pub confirm_reset_all: bool,
+    pub confirm_reset_bar: bool,
 
     /// Connector name currently selected on the Displays & Color page.
     pub selected_display_connector: Option<String>,
@@ -383,6 +384,7 @@ impl SettingsState {
             collapsed_extension_search: None,
             expanded_tracebacks: BTreeSet::new(),
             confirm_reset_all: false,
+            confirm_reset_bar: false,
             selected_display_connector,
             display_draft_outputs,
             display_revert_pending: None,
@@ -517,6 +519,7 @@ impl SettingsState {
         self.open_choice = None;
         self.recording_keybind = None;
         self.confirm_reset_all = false;
+        self.confirm_reset_bar = false;
         self.sync_preview_modal_open = false;
         self.sync_revert_conflict = None;
         self.cancel_wifi_passphrase();

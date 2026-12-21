@@ -56,115 +56,13 @@ pub(crate) fn spawn_detached_tracked(
     Ok(())
 }
 
-const FALLBACK_TERMINALS: &[(&str, &[&str])] = &[
-    ("foot", &[]),
-    ("ghostty", &["-e"]),
-    ("kitty", &["--"]),
-    ("alacritty", &["-e"]),
-    ("wezterm", &["start", "--"]),
-    ("xdg-terminal-exec", &[]),
-];
+pub use kylver_core::parse_exec_argv;
 
-/// Tokenizes a desktop `Exec=` command string respecting POSIX-style single quotes, double quotes,
-/// and backslash escapes.
-#[must_use]
-pub fn parse_exec_argv(exec: &str) -> Vec<String> {
-    let mut argv = Vec::new();
-    // An empty quoted argument is distinct from no argument.
-    let mut current: Option<String> = None;
-    let mut chars = exec.chars().peekable();
-
-    while let Some(ch) = chars.next() {
-        match ch {
-            '\'' => {
-                current
-                    .get_or_insert_default()
-                    .extend(chars.by_ref().take_while(|&c| c != '\''));
-            }
-            '"' => read_double_quoted(&mut chars, current.get_or_insert_default()),
-            '\\' => {
-                if let Some(next) = chars.next() {
-                    current.get_or_insert_default().push(next);
-                }
-            }
-            c if c.is_whitespace() => argv.extend(current.take()),
-            _ => current.get_or_insert_default().push(ch),
-        }
-    }
-
-    argv.extend(current);
-    argv
-}
-
-fn read_double_quoted(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, arg: &mut String) {
-    while let Some(ch) = chars.next() {
-        match ch {
-            '"' => break,
-            '\\' => arg.push(
-                chars
-                    .next_if(|c| matches!(c, '"' | '\\' | '$' | '`'))
-                    .unwrap_or('\\'),
-            ),
-            _ => arg.push(ch),
-        }
-    }
-}
-
-fn default_terminal_exec_flags(program: &str) -> &'static [&'static str] {
-    let basename = Path::new(program)
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or(program);
-    for &(bin, flags) in FALLBACK_TERMINALS {
-        if basename.eq_ignore_ascii_case(bin) {
-            return flags;
-        }
-    }
-    &["-e"]
-}
-
-fn configured_terminal(value: &str) -> Option<(String, Vec<String>)> {
-    let mut parts = parse_exec_argv(value).into_iter();
-    let program = parts.next().filter(|p| !p.trim().is_empty())?;
-    let mut args: Vec<_> = parts.collect();
-    if !args.iter().any(|a| a == "-e" || a == "--") {
-        let flags = default_terminal_exec_flags(&program);
-        if flags == ["start", "--"] && args.iter().any(|a| a == "start") {
-            args.push("--".to_owned());
-        } else {
-            args.extend(flags.iter().map(|flag| (*flag).to_owned()));
-        }
-    }
-    Some((program, args))
-}
-
-fn resolve_terminal_command_with_env(
-    terminal_env: Option<&str>,
-    path_var: Option<&std::ffi::OsStr>,
-) -> Option<(String, Vec<String>)> {
-    if let Some(terminal) = terminal_env.and_then(configured_terminal) {
-        return Some(terminal);
-    }
-
-    let path_var = path_var?;
-    for &(bin, flags) in FALLBACK_TERMINALS {
-        if std::env::split_paths(path_var).any(|dir| dir.join(bin).is_file()) {
-            return Some((
-                bin.to_owned(),
-                flags.iter().map(|s| (*s).to_owned()).collect(),
-            ));
-        }
-    }
-    None
-}
-
-/// Detects the user's preferred terminal emulator (`$TERMINAL` or first available terminal in
-/// `$PATH`).
+/// Detects the user's preferred terminal emulator (`$KYLVER_DEV_TERMINAL`, `$TERMINAL`, or first
+/// executable fallback terminal in `$PATH`).
 #[must_use]
 pub fn detect_terminal_command() -> Option<(String, Vec<String>)> {
-    let terminal_env = std::env::var("TERMINAL").ok();
-    let path_var = std::env::var_os("PATH");
-    resolve_terminal_command_with_env(terminal_env.as_deref(), path_var.as_deref())
+    kylver_core::detect_terminal().map(kylver_core::ResolvedTerminal::into_exec_command)
 }
 
 /// Builds a detached [`Command`] for launching a desktop `exec` string, inheriting
@@ -526,11 +424,24 @@ mod tests {
         for &(value, program, flags) in cases {
             let args = flags.iter().map(|s| (*s).to_owned()).collect();
             assert_eq!(
-                resolve_terminal_command_with_env(Some(value), None),
+                kylver_core::resolve_terminal_with_env(None, Some(value), None)
+                    .map(kylver_core::ResolvedTerminal::into_exec_command),
                 Some((program.to_owned(), args)),
                 "{value}"
             );
         }
+        assert_eq!(
+            kylver_core::resolve_terminal_with_env(
+                Some("ghostty --gtk-single-instance=false"),
+                Some("kitty"),
+                None,
+            )
+            .map(kylver_core::ResolvedTerminal::into_exec_command),
+            Some((
+                "ghostty".to_owned(),
+                vec!["--gtk-single-instance=false".to_owned(), "-e".to_owned()],
+            ))
+        );
     }
 
     static REAP_TEST_GUARD: Mutex<()> = Mutex::new(());

@@ -168,6 +168,11 @@ pub(in crate::host) fn reset_defaults(
             g.shell_config.bar.layout = Some(default_bar_layout());
             Ok(())
         }
+        Some("bar_layout") => {
+            let mut g = host.lock();
+            g.shell_config.bar.layout = Some(default_bar_layout());
+            Ok(())
+        }
         Some("launcher") => {
             let mut g = host.lock();
             g.shell_config.launcher = kylver_services::LauncherConfig::default();
