@@ -188,7 +188,7 @@ pub struct ModalCtx {
     pub reduce_motion: bool,
     /// `true` when the active theme is a light theme.
     pub is_light: bool,
-    #[serde(default = "default_true")]
+    #[serde(default = "ModalCtx::default_emoji_font")]
     pub emoji_font: bool,
     /// Monotonic counter incremented each time this modal opens.
     pub open_generation: u64,
@@ -197,8 +197,10 @@ pub struct ModalCtx {
     pub args: serde_json::Value,
 }
 
-const fn default_true() -> bool {
-    true
+impl ModalCtx {
+    const fn default_emoji_font() -> bool {
+        true
+    }
 }
 
 impl Default for ModalCtx {
@@ -212,7 +214,7 @@ impl Default for ModalCtx {
             corner_radius: 12.0,
             reduce_motion: false,
             is_light: false,
-            emoji_font: true,
+            emoji_font: Self::default_emoji_font(),
             open_generation: 0,
             args: serde_json::Value::Null,
         }
