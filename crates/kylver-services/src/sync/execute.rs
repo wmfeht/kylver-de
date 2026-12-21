@@ -266,10 +266,15 @@ fn merge_edit_keys(
     kind: &str,
     incoming: Option<Vec<super::OwnedKeyRecord>>,
 ) -> Vec<super::OwnedKeyRecord> {
-    match (incoming, prev.filter(|p| p.op_kind == kind)) {
-        (None, _) => Vec::new(),
-        (Some(incoming), Some(prev)) => merge_owned_keys(&prev.owned_keys, incoming),
+    match (incoming, prev) {
         (Some(incoming), None) => incoming,
+        (Some(incoming), Some(prev)) => prev
+            .op_kind
+            .eq(kind)
+            .then_some(prev.owned_keys.as_slice())
+            .filter(|keys| !keys.is_empty())
+            .map_or_else(Vec::new, |keys| merge_owned_keys(keys, incoming)),
+        (None, _) => Vec::new(),
     }
 }
 

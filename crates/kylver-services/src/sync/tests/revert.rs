@@ -439,6 +439,111 @@ fn legacy_ledger_without_owned_keys_conflicts_when_merged_file_drifted() {
     assert_eq!(outcome.status, SyncTargetState::Conflict);
 }
 
+fn resync_with_ledger_mutation(
+    mutate: impl FnOnce(&mut OwnedFileRecord),
+) -> (TestFixture, SyncService, PathBuf, String, String) {
+    let fx = TestFixture::new();
+    fx.write_plugin(&VSCODE_LIKE);
+    let settings_path = fx
+        .xdg
+        .config_home()
+        .expect("cfg")
+        .join("Code/User/settings.json");
+    fs::create_dir_all(settings_path.parent().expect("parent")).expect("mkdir");
+    let original =
+        "{\n  \"editor.wordWrap\": \"off\",\n  \"workbench.colorTheme\": \"Default Dark Modern\"\n}\n"
+            .to_owned();
+    fs::write(&settings_path, &original).expect("write");
+
+    let svc = fx.build_service(MockDetectEnv::default(), Arc::new(MockReloadRunner::new()));
+    let inputs = SyncRuntimeInputs::default();
+    svc.run(None, false, &inputs).expect("first sync");
+
+    let key = settings_path.to_string_lossy().into_owned();
+    let mut ledger = SyncLedger::load_from_path(&fx.ledger_path).expect("load ledger");
+    let record = ledger
+        .targets
+        .get_mut("kylver.vscode-test")
+        .expect("entry")
+        .owned_files
+        .get_mut(&key)
+        .expect("record");
+    mutate(record);
+    ledger.save_to_path(&fx.ledger_path).expect("save ledger");
+
+    svc.set_global_tone(ThemeTone::Darker).expect("switch tone");
+    svc.run(None, false, &inputs).expect("second sync");
+    (fx, svc, settings_path, key, original)
+}
+
+fn edit_word_wrap_on(settings_path: &Path) -> String {
+    let mut current: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(settings_path).expect("read")).expect("json");
+    current["editor.wordWrap"] = serde_json::json!("on");
+    let edited = serde_json::to_string_pretty(&current).expect("serialize");
+    fs::write(settings_path, &edited).expect("edit");
+    edited
+}
+
+#[test]
+fn legacy_ledger_resync_does_not_adopt_previous_sync_values_as_original() {
+    let (fx, svc, settings_path, key, original) =
+        resync_with_ledger_mutation(|rec| rec.owned_keys.clear());
+
+    let after_resync = SyncLedger::load_from_path(&fx.ledger_path).expect("reload ledger");
+    assert!(
+        after_resync.targets["kylver.vscode-test"].owned_files[&key]
+            .owned_keys
+            .is_empty()
+    );
+
+    let edited = edit_word_wrap_on(&settings_path);
+    let conflict = svc
+        .revert_with_mode("kylver.vscode-test", SyncRevertMode::Safe)
+        .expect("safe revert");
+    assert_eq!(conflict.status, SyncTargetState::Conflict);
+    assert_eq!(conflict.conflicts, vec![key]);
+    assert_eq!(
+        fs::read_to_string(&settings_path).expect("still edited"),
+        edited
+    );
+    assert!(
+        SyncLedger::load_from_path(&fx.ledger_path)
+            .expect("ledger still tracked")
+            .targets
+            .contains_key("kylver.vscode-test")
+    );
+
+    let forced = svc
+        .revert_with_mode("kylver.vscode-test", SyncRevertMode::Force)
+        .expect("force revert");
+    assert_eq!(forced.status, SyncTargetState::Ok);
+    assert_eq!(
+        fs::read_to_string(&settings_path).expect("restored"),
+        original
+    );
+}
+
+#[test]
+fn resync_with_mismatched_op_kind_does_not_adopt_previous_sync_values_as_original() {
+    let (fx, svc, settings_path, key, _original) =
+        resync_with_ledger_mutation(|rec| rec.op_kind = "write".to_owned());
+
+    let after_resync = SyncLedger::load_from_path(&fx.ledger_path).expect("reload ledger");
+    assert!(
+        after_resync.targets["kylver.vscode-test"].owned_files[&key]
+            .owned_keys
+            .is_empty()
+    );
+
+    edit_word_wrap_on(&settings_path);
+    let conflict = svc
+        .revert_with_mode("kylver.vscode-test", SyncRevertMode::Safe)
+        .expect("safe revert");
+    assert_eq!(conflict.status, SyncTargetState::Conflict);
+    assert_eq!(conflict.conflicts, vec![key]);
+}
+
 #[cfg(unix)]
 #[test]
 fn drifted_symlink_conflicts_on_safe_revert_and_deletes_on_force() {
