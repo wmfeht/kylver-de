@@ -61,24 +61,58 @@ mise install
 mise run dev
 ```
 
-### Install locally or build an Arch Linux package
+### Local install (TTY launch only)
+
+Installs binaries into `~/.local/bin`, bundled assets into `~/.local/share/kylver`, and user units into `~/.config/systemd/user`. This mode **does not** install `/usr/share/wayland-sessions/kylver.desktop` (or `/etc/pam.d/kylver-lock`, which falls back to `/etc/pam.d/login`), so **Kylver** will not appear in GDM, SDDM, or greetd.
 
 ```bash
-# Build and install into ~/.local and ~/.config/systemd/user
+# Build and install for the current user
 mise run install-local          # supports --dry-run, --skip-build, --enable-systemd
 mise run uninstall-local        # reversible (--purge-config also removes ~/.config/kylver)
+```
 
-# Build a native Arch Linux package (or containerized via Docker/Podman)
+Start a local session from a Linux TTY with `kylver --session` (ensure `~/.local/bin` is on `PATH`, or invoke `~/.local/bin/kylver --session`).
+
+### System install (display-manager login)
+
+Display managers discover sessions from `/usr/share/wayland-sessions/kylver.desktop`. That entry (along with `/etc/pam.d/kylver-lock`) is present only after installing a system package or deploying a staged FHS tree into `/`.
+
+#### Arch Linux package
+
+These commands **build and verify** the package archive and a local `pacman` repository database under `${CARGO_TARGET_DIR:-target}/arch-pkg/`—they do **not** install the package:
+
+```bash
+# Build on Arch Linux (requires makepkg and repo-add)
 mise run pkg:arch
-mise run pkg:arch:container
 
-# Stage an FHS distro install (e.g. for custom packaging)
+# Or build inside an Arch Linux container from any Linux host (Docker/Podman)
+mise run pkg:arch:container
+```
+
+Install the built archive with `pacman` (replace `<pkgver>-<pkgrel>-<arch>` with the filename written to `target/arch-pkg/`, or `$CARGO_TARGET_DIR/arch-pkg/` if `CARGO_TARGET_DIR` is set):
+
+```bash
+sudo pacman -U target/arch-pkg/kylver-de-<pkgver>-<pkgrel>-<arch>.pkg.tar.zst
+```
+
+After installation, **Kylver** appears in GDM, SDDM, and greetd via `/usr/share/wayland-sessions/kylver.desktop` (restart your greeter or reboot if it caches session lists).
+
+#### Other distributions (FHS staging)
+
+Stage an FHS tree (including `usr/share/wayland-sessions/kylver.desktop` and `etc/pam.d/kylver-lock`) under a temporary directory for custom packaging. This command does **not** install into `/`:
+
+```bash
 mise run install-destdir -- --destdir /tmp/kylver-stage --prefix /usr
 ```
 
+Package `/tmp/kylver-stage` with your distro's package manager and install that package to enable display-manager login.
+
 ### Start a login session & check health
 
-Select **Kylver** in GDM / SDDM / greetd (`kylver.desktop`), or run `kylver --session` from a Linux TTY. When `systemd --user` is available, Kylver starts `kylver-session.target` (`kylver.service`, `kylver-shell.service`, and `xdg-desktop-portal-kylver.service`); otherwise it falls back cleanly to standalone supervision (`--no-systemd`).
+- **From a display manager:** After a system package install above, select **Kylver** in GDM / SDDM / greetd.
+- **From a Linux TTY:** Run `kylver --session` (works with either a local or system install).
+
+When `systemd --user` is available, Kylver starts `kylver-session.target` (`kylver.service`, `kylver-shell.service`, and `xdg-desktop-portal-kylver.service`); otherwise it falls back cleanly to standalone supervision (`--no-systemd`).
 
 ```bash
 # Verify binaries, Vulkan/seat readiness, systemd/D-Bus units, assets, and live IPC
