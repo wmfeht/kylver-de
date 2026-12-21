@@ -189,9 +189,23 @@ type ScrollColumn = {
 	active_window_idx: number,
 }
 
+type ColumnBoundary = {
+	y: number,
+	half_band: number,
+	insert_idx: number,
+}
+
+type DragGeometry = {
+	spans: { ColumnSpan },
+	displays: { ColumnDisplay },
+	boundaries: { { ColumnBoundary } },
+	total_w: number,
+}
+
 type DropTarget = {
-	kind: "new_col" | "stack_top" | "stack_bottom" | "tab",
+	kind: "new_col" | "stack_top" | "stack_bottom" | "stack_insert" | "tab",
 	col_idx: number,
+	insert_idx: number?,
 }
 
 type SavedWindowHeight = {
@@ -246,9 +260,7 @@ type ActiveDrag = {
 	vertical_pair: VerticalResizePair?,
 	resize_edges: ResizeEdges?,
 	drop_target: DropTarget?,
-	drag_spans: { ColumnSpan }?,
-	drag_col_displays: { ColumnDisplay }?,
-	drag_total_w: number?,
+	drag_geometry: DragGeometry?,
 }
 
 type ScrollWorkspaceState = {
@@ -1326,20 +1338,75 @@ local function required_scroll_px(cam_x: number, left: number, right: number, vi
 	end
 end
 
+local function compute_column_boundaries(
+	col: ScrollColumn,
+	vp: Viewport,
+	win_map: { [number]: LayoutWindow }
+): { ColumnBoundary }
+	local out: { ColumnBoundary } = {}
+	if col.display == "tabbed" or #col.windows < 2 then
+		return out
+	end
+	local heights = resolve_column_heights(col, vp, win_map)
+	local cur_y = vp.y0
+	local gap_half = vp.inner * 0.5
+	for j = 1, #col.windows - 1 do
+		local h_above = heights[j] or vp.h
+		local h_below = heights[j + 1] or vp.h
+		local seam_y = cur_y + h_above + gap_half
+		-- Scale hit band with adjacent windows so short or unequal stacks stay targetable.
+		local half_band = math.max(gap_half + 8, math.min(h_above, h_below) * 0.25)
+		table.insert(out, {
+			y = seam_y,
+			half_band = half_band,
+			insert_idx = j + 1,
+		})
+		cur_y += h_above + vp.inner
+	end
+	return out
+end
+
 local function snapshot_drag_geometry(
 	columns: { ScrollColumn },
-	spans: { ColumnSpan }
-): ({ ColumnSpan }, { ColumnDisplay })
+	spans: { ColumnSpan },
+	total_w: number,
+	vp: Viewport,
+	win_map: { [number]: LayoutWindow }
+): DragGeometry
 	local frozen_spans = table.create(#spans) :: { ColumnSpan }
 	local frozen_displays = table.create(#columns) :: { ColumnDisplay }
+	local frozen_boundaries = table.create(#columns) :: { { ColumnBoundary } }
 	for i = 1, #spans do
 		local s = spans[i]
 		frozen_spans[i] = { left = s.left, right = s.right, width = s.width }
 	end
 	for i = 1, #columns do
 		frozen_displays[i] = columns[i].display
+		frozen_boundaries[i] = compute_column_boundaries(columns[i], vp, win_map)
 	end
-	return frozen_spans, frozen_displays
+	return {
+		spans = frozen_spans,
+		displays = frozen_displays,
+		boundaries = frozen_boundaries,
+		total_w = total_w,
+	}
+end
+
+local function find_stack_insert_boundary(boundaries: { ColumnBoundary }?, py: number): number?
+	if boundaries == nil or #boundaries == 0 then
+		return nil
+	end
+	local best_idx: number? = nil
+	local best_dist = math.huge
+	for k = 1, #boundaries do
+		local b = boundaries[k]
+		local dist = math.abs(py - b.y)
+		if dist <= b.half_band and dist < best_dist then
+			best_dist = dist
+			best_idx = b.insert_idx
+		end
+	end
+	return best_idx
 end
 
 local function clone_columns_for_preview(columns: { ScrollColumn }): { ScrollColumn }
@@ -1366,11 +1433,12 @@ end
 local function compute_drag_drop_target(
 	state: ScrollWorkspaceState,
 	vp: Viewport,
-	spans: { ColumnSpan },
-	col_displays: { ColumnDisplay },
+	geo: DragGeometry,
 	px: number,
 	py: number
 ): DropTarget
+	local spans = geo.spans
+	local col_displays = geo.displays
 	local cam_x = state.camera_x + state.gesture_offset_x
 	local sx = px - vp.x0 + cam_x
 	local vy = clamp((py - vp.y0) / math.max(1, vp.h), 0.0, 1.0)
@@ -1395,6 +1463,13 @@ local function compute_drag_drop_target(
 				return { kind = "new_col", col_idx = i }
 			elseif rel_x > 0.82 then
 				return { kind = "new_col", col_idx = i + 1 }
+			end
+
+			-- Check stacked interior seams before outer top/bottom bands so short top/bottom
+			-- windows and 4+ window stacks keep their boundary slots reachable.
+			local insert_idx = find_stack_insert_boundary(geo.boundaries[i], py)
+			if insert_idx ~= nil then
+				return { kind = "stack_insert", col_idx = i, insert_idx = insert_idx }
 			elseif vy < 0.25 then
 				return { kind = "stack_top", col_idx = i }
 			elseif vy > 0.75 then
@@ -1402,8 +1477,8 @@ local function compute_drag_drop_target(
 			elseif display == "tabbed" then
 				return { kind = "tab", col_idx = i }
 			else
-				local insert_idx = if rel_x < 0.5 then i else i + 1
-				return { kind = "new_col", col_idx = insert_idx }
+				local insert_col = if rel_x < 0.5 then i else i + 1
+				return { kind = "new_col", col_idx = insert_col }
 			end
 		end
 
@@ -1440,6 +1515,14 @@ local function apply_move_drop(
 			return
 		end
 		if target.kind == "new_col" and (target_idx == src_col_idx or target_idx == src_col_idx + 1) then
+			return
+		end
+	end
+
+	-- Dropping a stacked window onto either of its own adjacent boundaries is a no-op.
+	if target.kind == "stack_insert" and target_idx == src_col_idx then
+		local raw_idx = target.insert_idx
+		if raw_idx == nil or raw_idx == src_win_idx or raw_idx == src_win_idx + 1 then
 			return
 		end
 	end
@@ -1486,6 +1569,14 @@ local function apply_move_drop(
 			elseif target.kind == "stack_bottom" then
 				table.insert(dest_col.windows, moved_win)
 				dest_col.active_window_idx = #dest_col.windows
+			elseif target.kind == "stack_insert" then
+				local raw_idx = target.insert_idx or (#dest_col.windows + 1)
+				if src_col_idx == target.col_idx and src_win_idx < raw_idx then
+					raw_idx -= 1
+				end
+				local insert_at = clamp(raw_idx, 1, #dest_col.windows + 1)
+				table.insert(dest_col.windows, insert_at, moved_win)
+				dest_col.active_window_idx = insert_at
 			else
 				-- "tab"
 				dest_col.display = "tabbed"
@@ -2777,8 +2868,8 @@ function ScrollLayout.on_event(
 		local col = state.columns[col_idx]
 		local spans, total_w = compute_column_spans(state.columns, vp, win_map)
 		if event.kind == "move" then
-			local frozen_spans, frozen_displays = snapshot_drag_geometry(state.columns, spans)
-			local target = compute_drag_drop_target(state, vp, frozen_spans, frozen_displays, event.x, event.y)
+			local geo = snapshot_drag_geometry(state.columns, spans, total_w, vp, win_map)
+			local target = compute_drag_drop_target(state, vp, geo, event.x, event.y)
 			state.active_drag = {
 				kind = "move",
 				window = event.window,
@@ -2798,9 +2889,7 @@ function ScrollLayout.on_event(
 				vertical_pair = nil,
 				resize_edges = nil,
 				drop_target = target,
-				drag_spans = frozen_spans,
-				drag_col_displays = frozen_displays,
-				drag_total_w = total_w,
+				drag_geometry = geo,
 			}
 			return state, { handled = true }
 		else
@@ -2837,9 +2926,7 @@ function ScrollLayout.on_event(
 				vertical_pair = resolve_vertical_resize_pair(col, win_idx, event.edges),
 				resize_edges = event.edges,
 				drop_target = nil,
-				drag_spans = nil,
-				drag_col_displays = nil,
-				drag_total_w = nil,
+				drag_geometry = nil,
 			}
 			return state, { handled = true, snap_springs = true }
 		end
@@ -2862,16 +2949,14 @@ function ScrollLayout.on_event(
 				return state, { handled = true }
 			end
 
-			local hit_spans = drag.drag_spans
-			local hit_displays = drag.drag_col_displays
-			local hit_total_w = drag.drag_total_w
-			if hit_spans == nil or hit_displays == nil or hit_total_w == nil or #hit_spans ~= #state.columns then
+			local geo_opt = drag.drag_geometry
+			local geo: DragGeometry
+			if geo_opt == nil or #geo_opt.spans ~= #state.columns then
 				local live_spans, live_total_w = compute_column_spans(state.columns, vp, win_map)
-				hit_spans, hit_displays = snapshot_drag_geometry(state.columns, live_spans)
-				hit_total_w = live_total_w
-				drag.drag_spans = hit_spans
-				drag.drag_col_displays = hit_displays
-				drag.drag_total_w = hit_total_w
+				geo = snapshot_drag_geometry(state.columns, live_spans, live_total_w, vp, win_map)
+				drag.drag_geometry = geo
+			else
+				geo = geo_opt
 			end
 
 			-- Auto-scroll when dragging near left/right output edges.
@@ -2879,19 +2964,12 @@ function ScrollLayout.on_event(
 				state.camera_x = math.max(-round(vp.w * 0.5), state.camera_x - DRAG_EDGE_SCROLL_STEP_PX)
 				state.manual_camera = true
 			elseif event.x > ctx.output.width - DRAG_EDGE_SCROLL_ZONE_PX then
-				local hi = math.max(0, (hit_total_w :: number) - round(vp.w * 0.5))
+				local hi = math.max(0, geo.total_w - round(vp.w * 0.5))
 				state.camera_x = math.min(hi, state.camera_x + DRAG_EDGE_SCROLL_STEP_PX)
 				state.manual_camera = true
 			end
 
-			local target = compute_drag_drop_target(
-				state,
-				vp,
-				hit_spans :: { ColumnSpan },
-				hit_displays :: { ColumnDisplay },
-				event.x,
-				event.y
-			)
+			local target = compute_drag_drop_target(state, vp, geo, event.x, event.y)
 			drag.drop_target = target
 			return state, { handled = true }
 		else
