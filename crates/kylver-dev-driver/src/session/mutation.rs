@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 
-use super::{Code, History, Op, Response, Session, json};
+mod sequence;
+
+use super::{Code, History, Op, Reply, Response, Session, json, reply};
 use rune::ElementInfo;
 use serde::Deserialize;
 use serde_json::Value;
@@ -49,33 +51,57 @@ enum Action {
 }
 
 impl Session {
-    pub(super) fn mutate(&mut self, op: Op, args: Value) -> Response {
+    pub(super) fn mutate(&mut self, id: Value, op: Op, args: Value) -> Reply {
+        let result = self.try_mutate(op, &args);
+        let mut outcome = result.unwrap_or_else(|code| reply(Value::Null, Err(code)));
+        outcome.id = id;
+        if op == Op::Sequence && !outcome.ok && outcome.fields.is_empty() {
+            outcome.fields.insert("status".into(), json!("rejected"));
+            outcome.fields.insert("completed".into(), json!([]));
+            outcome.fields.insert("delivered".into(), json!(false));
+            if let Some(key) = args["request_id"].as_str().filter(|s| s.len() <= 128) {
+                outcome.fields.insert("request_id".into(), json!(key));
+            }
+        }
+        outcome
+    }
+
+    fn try_mutate(&mut self, op: Op, args: &Value) -> Result<Reply, Code> {
         let request_id = args["request_id"].as_str().ok_or(Code::InvalidArgument)?;
         if request_id.is_empty() || request_id.len() > 128 {
             return Err(Code::InvalidArgument);
         }
         if let Some(prior) = self.history.get(request_id) {
-            if prior.op != op || prior.args != args {
+            if prior.op != op || &prior.args != args {
                 return Err(Code::RequestConflict);
             }
-            return prior.result.clone();
+            return Ok(prior.result.clone());
         }
         if self.history.len() >= 256 {
             return Err(Code::Unavailable);
         }
         let result = self
-            .resolve_mark(args.clone())
-            .and_then(|value| Mutation::deserialize(value).map_err(|_| Code::InvalidArgument))
-            .and_then(|command| self.deliver(op, &command));
+            .run_mutation(op, args.clone())
+            .unwrap_or_else(|code| reply(Value::Null, Err(code)));
         self.history.insert(
             request_id.to_owned(),
             History {
                 op,
-                args,
+                args: args.clone(),
                 result: result.clone(),
             },
         );
-        result
+        Ok(result)
+    }
+
+    fn run_mutation(&mut self, op: Op, mut args: Value) -> Result<Reply, Code> {
+        Self::check_strength(&mut args)?;
+        if op == Op::Sequence {
+            return self.sequence(args);
+        }
+        let command =
+            Mutation::deserialize(self.resolve_mark(args)?).map_err(|_| Code::InvalidArgument)?;
+        Ok(reply(Value::Null, self.deliver(op, &command)))
     }
 
     fn plan(&self, op: Op, cmd: &Mutation) -> Result<Action, Code> {
@@ -145,26 +171,34 @@ impl Session {
 
     fn deliver(&mut self, op: Op, command: &Mutation) -> Response {
         let action = self.plan(op, command)?;
-        let before = self.desktop.outputs();
         let dry_run = self.dry_run || command.dry_run;
         let original = self.desktop.surface();
         let audio = matches!(action, Action::Mute(..));
         let status = if dry_run {
             "rehearsed"
         } else {
-            self.execute(action)?
+            self.execute(action, |_| Ok(()))?
         };
-        if before != self.desktop.outputs() {
-            self.audio_revision += 1;
-        }
         let mut result = json!({"status":status,"request_id":command.request_id,"ref":command.target,
             "revision":if audio {self.audio_revision} else {self.revision},
             "delivered":!dry_run && status!="unchanged"});
         if dry_run {
             result["would_act"] = json!(op);
         }
+        self.observe_after(&mut result, command, &original, dry_run);
+        Ok(result)
+    }
+
+    fn observe_after(
+        &mut self,
+        result: &mut Value,
+        command: &Mutation,
+        original: &str,
+        dry_run: bool,
+    ) {
+        let audio = command.action.as_deref() == Some("set_muted");
         let observation = match command.observe_after {
-            After::None => return Ok(result),
+            After::None => return,
             After::Ui if audio => self.audio(Some(&command.target)),
             After::Ui if self.desktop.surface() != original => Err(Code::StaleTarget),
             _ => self.observe(Op::DesktopSnapshot, json!({})),
@@ -176,10 +210,14 @@ impl Session {
             }
             Err(code) => result["observation_error"] = json!({"code":code}),
         }
-        Ok(result)
     }
 
-    fn execute(&mut self, action: Action) -> Result<&'static str, Code> {
+    fn execute(
+        &mut self,
+        action: Action,
+        before_press: impl FnOnce(&Self) -> Result<(), Code>,
+    ) -> Result<&'static str, Code> {
+        let before = self.desktop.outputs();
         let status = match action {
             Action::Mute(id, value) => self
                 .desktop
@@ -187,7 +225,9 @@ impl Session {
                 .map_err(|_| Code::StaleTarget)?,
             Action::Control(element, pointer) => {
                 if pointer {
-                    self.desktop.click(&element)
+                    self.desktop.hover(&element).map_err(|_| Code::Blocked)?;
+                    before_press(self)?;
+                    self.desktop.press_and_release(&element)
                 } else {
                     self.desktop.activate(&element)
                 }
@@ -195,6 +235,9 @@ impl Session {
                 "rendered_offline"
             }
         };
+        if before != self.desktop.outputs() {
+            self.audio_revision += 1;
+        }
         if status != "unchanged" {
             self.revision += 1;
             self.controls.clear();

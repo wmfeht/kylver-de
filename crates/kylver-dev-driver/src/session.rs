@@ -25,7 +25,7 @@ type Response = Result<Value, Code>;
 struct History {
     op: Op,
     args: Value,
-    result: Response,
+    result: Reply,
 }
 
 struct Session {
@@ -128,20 +128,24 @@ impl Session {
         self.has(capability).then_some(()).ok_or(Code::Denied)
     }
 
-    fn route(&mut self, op: Op, mut args: Value) -> Result<Value, images::Failure> {
+    fn check_strength(args: &mut Value) -> Result<(), Code> {
         if let Some(value) = args.get_mut("require_strength") {
             let strength =
                 OutcomeStrength::deserialize(&*value).map_err(|_| Code::InvalidArgument)?;
             if !OutcomeStrength::RenderedOffline.supports(strength) {
-                return Err(Code::Unsupported.into());
+                return Err(Code::Unsupported);
             }
             args.as_object_mut()
                 .ok_or(Code::InvalidArgument)?
                 .remove("require_strength");
         }
+        Ok(())
+    }
+
+    fn route(&mut self, op: Op, mut args: Value) -> Result<Value, images::Failure> {
+        Self::check_strength(&mut args)?;
         match op {
             Op::UiScreenshot | Op::UiZoom | Op::ImageRead => return self.image(op, args),
-            Op::UiAct | Op::InputPerform => self.mutate(op, args),
             Op::UiInspect | Op::UiFind | Op::DesktopSnapshot | Op::UiWait => self.observe(op, args),
             _ => Err(Code::Unsupported),
         }
@@ -174,6 +178,9 @@ impl Connection {
                 })
             }
             (Self::Waiting { .. }, _) | (_, Op::Hello) => Err(Code::Denied),
+            (Self::Offline(session), op @ (Op::UiAct | Op::InputPerform | Op::Sequence)) => {
+                return session.mutate(id, op, args);
+            }
             (Self::Offline(session), op) => match session.route(op, args) {
                 Ok(fields) => Ok(fields),
                 Err(error) => return error.reply(id),
