@@ -164,3 +164,74 @@ fn scene_tracks_explicit_stash_workspace_overview_and_float() {
     }
     harness.handle.stop().expect("shutdown");
 }
+
+fn check_buffer_transitions(
+    handle: &HeadlessHandle,
+    session: &mut Session,
+    surface: &wl_surface::WlSurface,
+    xdg: &xdg_surface::XdgSurface,
+    buffer: &wl_buffer::WlBuffer,
+) {
+    let mut commit = || {
+        surface.commit();
+        session.sync("commit surface");
+        handle
+            .compositor_snapshot()
+            .expect("snapshot")
+            .structural_revision
+    };
+    xdg.set_window_geometry(0, 0, 4, 4);
+    let configured = commit();
+    surface.attach(Some(buffer), 0, 0);
+    let mapped = commit();
+    assert!(mapped > configured, "first buffer must advance revision");
+    surface.attach(Some(buffer), 0, 0);
+    surface.damage(0, 0, 4, 4);
+    assert_eq!(commit(), mapped, "same-size redraw must preserve revision");
+    surface.attach(None, 0, 0);
+    assert!(commit() > mapped, "removal must advance revision");
+}
+
+#[test]
+fn scene_tracks_toplevel_buffer_transitions_after_geometry_commit() {
+    let harness = TestHarness::start(Size::new(1200, 800));
+    let mut session = harness.connect();
+    let w = session.create(1);
+    session.wait(|s| s.pending_serials.contains_key(&1));
+    w.xdg_surface
+        .ack_configure(session.state.pending_serials[&1]);
+    check_buffer_transitions(
+        &harness.handle,
+        &mut session,
+        &w.surface,
+        &w.xdg_surface,
+        &w.buffer,
+    );
+    w.destroy();
+    harness.handle.stop().expect("shutdown");
+}
+
+#[test]
+fn scene_tracks_popup_buffer_transitions_after_geometry_commit() {
+    let harness = TestHarness::start(Size::new(1200, 800));
+    let mut session = harness.connect();
+    let w = session.map(1);
+    let compositor = session.state.compositor.as_ref().expect("wl_compositor");
+    let wm = session.state.wm_base.as_ref().expect("xdg_wm_base");
+    let surface = compositor.create_surface(&session.qh, ());
+    let xdg = wm.get_xdg_surface(&surface, &session.qh, 2);
+    let pos = wm.create_positioner(&session.qh, ());
+    pos.set_size(4, 4);
+    pos.set_anchor_rect(0, 0, 1, 1);
+    let popup = xdg.get_popup(Some(&w.xdg_surface), &pos, &session.qh, 2);
+    surface.commit();
+    session.wait(|s| s.pending_serials.contains_key(&2));
+    xdg.ack_configure(session.state.pending_serials[&2]);
+    check_buffer_transitions(&harness.handle, &mut session, &surface, &xdg, &w.buffer);
+    popup.destroy();
+    xdg.destroy();
+    surface.destroy();
+    pos.destroy();
+    w.destroy();
+    harness.handle.stop().expect("shutdown");
+}

@@ -65,7 +65,26 @@ fn popup_geometry_changed(surface: &WlSurface) -> bool {
     })
 }
 
+#[derive(Default)]
+struct XdgBufferAttached(Cell<bool>);
+
+fn xdg_mapping_changed(states: &SurfaceData, kind: PendingBufferCommitKind) -> bool {
+    let attached = match kind {
+        PendingBufferCommitKind::NewBuffer => true,
+        PendingBufferCommitKind::Removed => false,
+        PendingBufferCommitKind::None => return false,
+    };
+    if states.data_map.get::<XdgToplevelSurfaceData>().is_none()
+        && states.data_map.get::<XdgPopupSurfaceData>().is_none()
+    {
+        return false;
+    }
+    let previous = states.data_map.get_or_insert(XdgBufferAttached::default);
+    previous.0.replace(attached) != attached
+}
+
 struct SurfaceCommitSnapshot {
+    xdg_mapping_changed: bool,
     fallback_size: Option<Size>,
     committed_buffer: Option<wl_buffer::WlBuffer>,
     commit_info: PendingCommitInfo,
@@ -180,6 +199,7 @@ fn extract_surface_commit_snapshot(surface: &WlSurface) -> SurfaceCommitSnapshot
         bump_content_commit_seq(states, commit_info);
         update_cached_surface_buffer_size(states, commit_info.kind, fallback_size);
         SurfaceCommitSnapshot {
+            xdg_mapping_changed: xdg_mapping_changed(states, commit_info.kind),
             fallback_size,
             committed_buffer,
             commit_info,
@@ -206,6 +226,9 @@ fn toplevel_configure_serial_is_pending(surface: &WlSurface, req_serial: Serial)
 impl KylverState {
     pub(super) fn handle_surface_commit(&mut self, surface: &WlSurface) {
         let snap = extract_surface_commit_snapshot(surface);
+        if snap.xdg_mapping_changed {
+            self.bump_structure();
+        }
         self.handle_commit_damage_and_sync(surface, &snap);
 
         if self.session_lock.contains_surface(&surface.id()) {

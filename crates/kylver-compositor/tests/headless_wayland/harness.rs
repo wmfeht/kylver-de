@@ -125,7 +125,7 @@ pub(super) struct ManagedTestWindow {
     pub(super) toplevel: xdg_toplevel::XdgToplevel,
     decoration: zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1,
     _pool: wl_shm_pool::WlShmPool,
-    buffer: wl_buffer::WlBuffer,
+    pub(super) buffer: wl_buffer::WlBuffer,
     _memfd: File,
 }
 
