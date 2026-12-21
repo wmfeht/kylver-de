@@ -151,7 +151,7 @@ impl SyncService {
                 .state
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let enabled = state.config.enabled;
+            let enabled = state.config.enabled && state.config_error.is_none();
             let auto_sync_on_change = state.config.auto_sync_on_change;
             let Some(id) = target_id else {
                 return decision_for(enabled, auto_sync_on_change, true);
