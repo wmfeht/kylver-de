@@ -26,10 +26,10 @@ use std::path::Path;
 
 use super::audio::{AudioTarget, DefaultDevice};
 use crate::host::{
-    DecorationPackSummary, DisplaysSnapshot, ExtensionSettingsDescriptor, HdrSettingsSnapshot,
-    InputConfigSnapshot, KeybindEntry, LuauConfigEntry, NetworkSettingsSnapshot,
-    NightLightSettings, NotificationsRuntimeStatus, PinnedItemSummary, PowerLockSnapshot,
-    SettingsDiagnostics, ThemeCatalogEntry,
+    ConfigFileKind, ConfigHealth, DecorationPackSummary, DisplaysSnapshot,
+    ExtensionSettingsDescriptor, HdrSettingsSnapshot, InputConfigSnapshot, KeybindEntry,
+    LuauConfigEntry, NetworkSettingsSnapshot, NightLightSettings, NotificationsRuntimeStatus,
+    PinnedItemSummary, PowerLockSnapshot, SettingsDiagnostics, ThemeCatalogEntry,
 };
 
 // Rust requires a single impl per trait and type. Declare the contract once, grouped by
@@ -793,6 +793,11 @@ settings_host! {
         /// # Errors
         /// Returns a human-readable error string if reloading fails.
         fn sync_reload_plugins(&self) -> Result<(), String>;
+    }
+
+    config_guard {
+        fn config_health(&self) -> ConfigHealth;
+        fn backup_and_reset_config(&self, kind: ConfigFileKind) -> Result<String, String>;
     }
 
     rules {

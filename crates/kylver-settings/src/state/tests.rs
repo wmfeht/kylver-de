@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 
+mod config_banner;
+
 use std::sync::Arc;
 
 use kylver_services::{LidCloseAction, PowerButtonAction, ShellConfig};
@@ -545,4 +547,99 @@ fn assert_countdown_tick(state: &mut SettingsState, now: std::time::Instant, rem
 fn assert_auto_revert(state: &mut SettingsState, t0: std::time::Instant) {
     assert!(state.tick_display_revert_countdown(t0 + std::time::Duration::from_secs(15)));
     assert!(state.display_revert_pending.is_none());
+}
+
+fn make_bar_runtime(
+    host: Arc<InMemorySettingsHost>,
+) -> kylver_shell_core::CpuPanelRuntime<SettingsState> {
+    let state = SettingsState::new(host as Arc<dyn KylverSettingsHost>, SettingsPage::Bar);
+    kylver_shell_core::CpuPanelRuntime::new(
+        crate::APP_ID,
+        state,
+        crate::view::view,
+        (crate::SETTINGS_WIDTH, crate::SETTINGS_HEIGHT),
+        1.0,
+    )
+    .expect("bar runtime")
+}
+
+fn step_and_count(rt: &mut kylver_shell_core::CpuPanelRuntime<SettingsState>) -> u32 {
+    let commit = rt
+        .step_frame(0.0, kylver_protocol::shm_ring::PanelGlassSpec::default())
+        .expect("step frame")
+        .expect("frame commit");
+    let count = commit.instance_count;
+    rt.on_frame_done(commit.slot_idx, commit.frame_seq);
+    count
+}
+
+#[test]
+fn config_error_blocks_ui_writes_renders_recovery_banner_and_handles_actions() {
+    use std::path::PathBuf;
+
+    use crate::host::{ConfigFileKind, ConfigFileStatus};
+
+    let mut healthy_rt = make_bar_runtime(Arc::new(InMemorySettingsHost::new()));
+    let healthy_count = step_and_count(&mut healthy_rt);
+
+    let host = Arc::new(InMemorySettingsHost::new());
+    let path = PathBuf::from("/virtual/config/kylver/shell.toml");
+    host.set_config_file_status(
+        ConfigFileKind::Shell,
+        ConfigFileStatus::ParseError {
+            path: path.clone(),
+            message: "unclosed table header".to_owned(),
+        },
+    );
+    let mut error_rt = make_bar_runtime(Arc::clone(&host));
+    let error_count = step_and_count(&mut error_rt);
+    assert!(error_count > 10, "expected rendered banner ({error_count})");
+    assert_ne!(
+        error_count, healthy_count,
+        "expected recovery banner to change rendered frame"
+    );
+
+    error_rt.update_state(|s, _| {
+        let orig_floating = s.shell_config.bar.floating;
+        s.update_shell_config(|cfg| cfg.bar.floating = !orig_floating);
+        assert_eq!(s.shell_config.bar.floating, orig_floating);
+        assert!(
+            s.save_error
+                .as_deref()
+                .is_some_and(|e| e.contains("shell.toml"))
+        );
+
+        s.open_config_file(ConfigFileKind::Shell);
+        assert_eq!(
+            host.recorded_editor_opens(),
+            vec![kylver_services::EditorTarget::File(path)]
+        );
+        host.set_config_file_status(ConfigFileKind::Shell, ConfigFileStatus::Ok);
+        s.retry_config_file(ConfigFileKind::Shell);
+        assert!(!s.config_health.shell.is_error());
+        assert!(s.save_error.is_none());
+        true
+    });
+
+    error_rt.update_state(|s, _| {
+        host.set_config_file_status(
+            ConfigFileKind::Keybinds,
+            ConfigFileStatus::ParseError {
+                path: PathBuf::from("/virtual/config/kylver/keybinds.toml"),
+                message: "bad toml".to_owned(),
+            },
+        );
+        s.refresh_from_host();
+        s.navigate_to(SettingsPage::Keybinds);
+        s.set_resize_step_px(48);
+        assert!(
+            s.save_error
+                .as_deref()
+                .is_some_and(|e| e.contains("keybinds.toml"))
+        );
+        s.backup_and_reset_config(ConfigFileKind::Keybinds);
+        assert_eq!(host.backup_reset_calls(), vec![ConfigFileKind::Keybinds]);
+        assert!(!s.config_health.keybinds.is_error());
+        true
+    });
 }

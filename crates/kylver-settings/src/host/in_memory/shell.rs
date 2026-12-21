@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-use crate::host::{HostResult, InMemorySettingsHost, PinnedItemSummary};
+use crate::host::{ConfigFileKind, HostResult, InMemorySettingsHost, PinnedItemSummary};
 use kylver_services::ShellConfig;
 use kylver_tokens::ThemeTone;
 
@@ -13,6 +13,7 @@ pub(in crate::host) fn save_shell_config(
     cfg: &ShellConfig,
 ) -> HostResult {
     let mut g = host.lock();
+    g.guard_config_write(ConfigFileKind::Shell)?;
     g.shell_config = cfg.clone().normalized();
     Ok(())
 }
@@ -22,10 +23,9 @@ pub(in crate::host) fn save_theme_variant(
     slug: &str,
     tone: ThemeTone,
 ) -> HostResult {
-    host.lock()
-        .shell_config
-        .theme_variants
-        .insert(slug.to_owned(), tone);
+    let mut g = host.lock();
+    g.guard_config_write(ConfigFileKind::Shell)?;
+    g.shell_config.theme_variants.insert(slug.to_owned(), tone);
     Ok(())
 }
 

@@ -1,18 +1,17 @@
 // SPDX-License-Identifier: MIT
 
+use crate::host::config_health::ConfigFileKind;
 use crate::host::{
     HostResult, InputConfigSnapshot, LiveSettingsHost, discover_cursor_themes,
     discover_cursor_themes_in,
 };
 use kylver_protocol::ipc::{ControlRequest, ControlResponse, InputCommand, InputSnapshot};
 use kylver_tokens::InputConfig;
-use std::path::Path;
 
 use crate::host::theme_ops::write_file_atomic;
 
 pub(in crate::host) fn load_input_config(host: &LiveSettingsHost) -> InputConfigSnapshot {
-    let store = host.input_config_store();
-    let config = store.snapshot().config;
+    let config = host.load_input_config_tracked();
     let available_cursor_themes = if host.isolated_paths {
         discover_cursor_themes_in(&host.service_paths.icon_dirs)
     } else {
@@ -47,15 +46,18 @@ pub(in crate::host) fn save_input_config(
     config: &InputConfig,
 ) -> HostResult {
     let normalized = config.clone().normalized();
-    let store = host.input_config_store();
-    let Some(user_path) = store.user_path().map(Path::to_path_buf) else {
+    let Some(user_path) = host.input_config_paths().1 else {
         return Err("Could not determine input.toml path".to_owned());
     };
+    host.guard_config_write(ConfigFileKind::Input)?;
     let toml_body = normalized
         .to_toml_string_pretty()
         .map_err(|err| format!("Failed to serialize input.toml: {err}"))?;
     write_file_atomic(&user_path, toml_body.as_bytes())
         .map_err(|err| format!("Failed to save input.toml: {err}"))?;
+    host.record_saved(crate::host::live::config_guard::SavedConfig::Input(
+        &normalized,
+    ));
     let _ = host.send_ipc(&ControlRequest::Input {
         command: InputCommand::Reload,
     });

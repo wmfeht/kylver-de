@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-use crate::host::{HostResult, InMemorySettingsHost};
+use crate::host::{ConfigFileKind, HostResult, InMemorySettingsHost};
 use kylver_luau::{ManifestSource, SyncCategory};
 use kylver_protocol::ipc::{
     SyncFileDiff, SyncPreviewReport, SyncRunReport, SyncStatusSnapshot, SyncTargetMode,
@@ -52,12 +52,14 @@ pub(in crate::host) fn sync_plugin_descriptors(
 
 pub(in crate::host) fn sync_set_enabled(host: &InMemorySettingsHost, enabled: bool) -> HostResult {
     let mut g = host.lock();
+    g.guard_config_write(ConfigFileKind::Sync)?;
     g.sync_enabled = enabled;
     Ok(())
 }
 
 pub(in crate::host) fn sync_set_auto(host: &InMemorySettingsHost, auto_sync: bool) -> HostResult {
     let mut g = host.lock();
+    g.guard_config_write(ConfigFileKind::Sync)?;
     g.sync_auto = auto_sync;
     Ok(())
 }
@@ -67,6 +69,7 @@ pub(in crate::host) fn sync_set_global_tone(
     tone: ThemeTone,
 ) -> HostResult {
     let mut g = host.lock();
+    g.guard_config_write(ConfigFileKind::Sync)?;
     g.sync_global_tone = tone;
     for target in &mut g.sync_targets {
         if target.tone_override.is_none() {
@@ -82,6 +85,7 @@ pub(in crate::host) fn sync_set_target_mode(
     mode: SyncTargetMode,
 ) -> HostResult {
     let mut g = host.lock();
+    g.guard_config_write(ConfigFileKind::Sync)?;
     let target = g.sync_target(id)?;
     target.mode = mode;
     target.active = match mode {
@@ -106,10 +110,22 @@ pub(in crate::host) fn sync_set_target_tone(
     tone: SyncToneOverride,
 ) -> HostResult {
     let mut g = host.lock();
+    g.guard_config_write(ConfigFileKind::Sync)?;
     let global = g.sync_global_tone;
     let target = g.sync_target(id)?;
     target.tone_override = tone.as_tone();
     target.effective_tone = target.tone_override.unwrap_or(global);
+    Ok(())
+}
+
+fn edit_sync_target(
+    host: &InMemorySettingsHost,
+    id: &str,
+    mutate: impl FnOnce(&mut SyncPluginDescriptor),
+) -> HostResult {
+    let mut g = host.lock();
+    g.guard_config_write(ConfigFileKind::Sync)?;
+    mutate(g.sync_target(id)?);
     Ok(())
 }
 
@@ -119,22 +135,20 @@ pub(in crate::host) fn sync_set_target_setting(
     key: &str,
     value: Value,
 ) -> HostResult {
-    let mut g = host.lock();
-    let target = g.sync_target(id)?;
-    target.user_settings.insert(key.to_owned(), value.clone());
-    target.resolved_settings.insert(key.to_owned(), value);
-    Ok(())
+    edit_sync_target(host, id, |target| {
+        target.user_settings.insert(key.to_owned(), value.clone());
+        target.resolved_settings.insert(key.to_owned(), value);
+    })
 }
 
 pub(in crate::host) fn sync_reset_target_settings(
     host: &InMemorySettingsHost,
     id: &str,
 ) -> HostResult {
-    let mut g = host.lock();
-    let target = g.sync_target(id)?;
-    target.user_settings.clear();
-    target.resolved_settings = target.defaults.clone();
-    Ok(())
+    edit_sync_target(host, id, |target| {
+        target.user_settings.clear();
+        target.resolved_settings = target.defaults.clone();
+    })
 }
 
 pub(in crate::host) fn sync_run(

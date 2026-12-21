@@ -10,6 +10,7 @@ use serde_json::Value;
 
 use super::SettingsState;
 use super::extensions::{PluginSetting, StringListEdit};
+use crate::host::ConfigFileKind;
 
 impl SettingsState {
     /// Refreshes external app sync configuration, tone, and discovered target descriptors from
@@ -20,6 +21,7 @@ impl SettingsState {
         self.sync_auto = status.auto_sync_on_change;
         self.sync_global_tone = status.global_tone;
         self.sync_targets = self.host.sync_plugin_descriptors();
+        self.config_health = self.host.config_health();
         if self
             .selected_sync_target
             .as_deref()
@@ -63,6 +65,9 @@ impl SettingsState {
 
     /// Updates the master external app sync enabled toggle.
     pub fn set_sync_enabled(&mut self, enabled: bool) {
+        if !self.guard_config_write(ConfigFileKind::Sync) {
+            return;
+        }
         self.finish_sync_change(self.host.sync_set_enabled(enabled), || {
             Some(if enabled {
                 "External app sync enabled".to_owned()
@@ -74,6 +79,9 @@ impl SettingsState {
 
     /// Updates whether theme, wallpaper, input, and setting edits auto-sync external apps.
     pub fn set_sync_auto(&mut self, auto_sync: bool) {
+        if !self.guard_config_write(ConfigFileKind::Sync) {
+            return;
+        }
         self.finish_sync_change(self.host.sync_set_auto(auto_sync), || {
             Some(if auto_sync {
                 "Auto-sync on theme and setting changes enabled".to_owned()
@@ -85,6 +93,9 @@ impl SettingsState {
 
     /// Updates the global Strata-style [`ThemeTone`] applied to synced app palettes.
     pub fn set_sync_global_tone(&mut self, tone: ThemeTone) {
+        if !self.guard_config_write(ConfigFileKind::Sync) {
+            return;
+        }
         self.finish_sync_change(self.host.sync_set_global_tone(tone), || {
             Some(format!("Global theme tone set to {}", tone.as_str()))
         });
@@ -92,6 +103,9 @@ impl SettingsState {
 
     /// Updates the activation mode (`auto`, `enabled`, or `disabled`) for sync target `id`.
     pub fn set_sync_target_mode(&mut self, id: &str, mode: SyncTargetMode) {
+        if !self.guard_config_write(ConfigFileKind::Sync) {
+            return;
+        }
         self.finish_sync_change(self.host.sync_set_target_mode(id, mode), || {
             Some(format!("Set `{id}` mode to {}", mode.as_str()))
         });
@@ -99,6 +113,9 @@ impl SettingsState {
 
     /// Updates or clears (`SyncToneOverride::Inherit`) the tone override for sync target `id`.
     pub fn set_sync_target_tone(&mut self, id: &str, tone: SyncToneOverride) {
+        if !self.guard_config_write(ConfigFileKind::Sync) {
+            return;
+        }
         self.finish_sync_change(self.host.sync_set_target_tone(id, tone), || {
             Some(format!("Set `{id}` tone to {}", tone.as_str()))
         });
@@ -106,6 +123,9 @@ impl SettingsState {
 
     /// Updates a single RuneShell-style setting value for sync target `id`.
     pub fn update_sync_target_setting(&mut self, id: &str, key: &str, value: Value) {
+        if !self.guard_config_write(ConfigFileKind::Sync) {
+            return;
+        }
         self.finish_sync_change(self.host.sync_set_target_setting(id, key, value), || None);
     }
 
@@ -127,6 +147,9 @@ impl SettingsState {
 
     /// Resets all user setting overrides for sync target `id` back to manifest `[defaults]`.
     pub fn reset_sync_target_settings(&mut self, id: &str) {
+        if !self.guard_config_write(ConfigFileKind::Sync) {
+            return;
+        }
         match self.host.sync_reset_target_settings(id) {
             Ok(()) => {
                 self.clear_cached_editors();

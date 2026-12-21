@@ -171,7 +171,11 @@ impl SyncService {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-        let mut next = self.config();
+        let mut next = if let Some(path) = self.inner.config_path.as_deref() {
+            SyncConfig::load_from_path(path)?
+        } else {
+            self.config()
+        };
         mutate(&mut next)?;
         let next = next.normalized();
         if let Some(path) = self.inner.config_path.as_deref() {

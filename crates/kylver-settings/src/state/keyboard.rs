@@ -7,6 +7,7 @@ use kylver_luau::{
 use rune::{Key, KeyEvent, Tx};
 
 use super::SettingsState;
+use crate::host::ConfigFileKind;
 
 impl SettingsState {
     /// Window-level fallback keyboard handler (`Esc` cancels recording, dismisses popovers, disarms
@@ -115,6 +116,9 @@ impl SettingsState {
     /// Validates and persists a chord override for action `id`, refreshing conflicts immediately.
     pub fn set_keybind(&mut self, id: &str, chord: &str) {
         self.recording_keybind = None;
+        if !self.guard_config_write(ConfigFileKind::Keybinds) {
+            return;
+        }
         let parsed = match validate_chord(chord) {
             Ok(parsed) => parsed,
             Err(err) => {
@@ -160,12 +164,18 @@ impl SettingsState {
         if self.recording_keybind.as_deref() == Some(id) {
             self.recording_keybind = None;
         }
+        if !self.guard_config_write(ConfigFileKind::Keybinds) {
+            return;
+        }
         self.record_host_result(self.host.reset_keybind(id), None);
         self.refresh_from_host();
     }
 
     /// Updates window resize step (`16..=160 px`) in `keybinds.toml`.
     pub fn set_resize_step_px(&mut self, px: i32) {
+        if !self.guard_config_write(ConfigFileKind::Keybinds) {
+            return;
+        }
         let clamped = px.clamp(MIN_RESIZE_STEP_PX, MAX_RESIZE_STEP_PX);
         self.record_host_result(self.host.set_resize_step_px(clamped), None);
         self.refresh_from_host();
@@ -173,6 +183,9 @@ impl SettingsState {
 
     /// Updates the `[lockscreen]` hardware keybind allowlist policy in `keybinds.toml`.
     pub fn set_lockscreen_keybind_policy(&mut self, policy: LockscreenKeybindPolicy) {
+        if !self.guard_config_write(ConfigFileKind::Keybinds) {
+            return;
+        }
         self.record_host_result(self.host.set_lockscreen_keybind_policy(policy), None);
         self.refresh_from_host();
     }
@@ -190,6 +203,9 @@ impl SettingsState {
     /// Resets all keybinds and resize step back to built-in defaults.
     pub fn reset_all_keybinds(&mut self) {
         self.recording_keybind = None;
+        if !self.guard_config_write(ConfigFileKind::Keybinds) {
+            return;
+        }
         self.record_host_result(
             self.host.reset_all_keybinds(),
             Some("Reset all keybinds to defaults".to_owned()),

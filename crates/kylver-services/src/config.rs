@@ -260,6 +260,20 @@ fn clamp_finite(value: f32, default: f32, min: f32, max: f32) -> f32 {
     }
 }
 
+/// Read, syntax, or schema error captured while loading a `shell.toml` layer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LayeredShellConfigError {
+    pub path: PathBuf,
+    pub message: String,
+}
+
+/// Merged [`ShellConfig`] paired with any per-layer read, parse, or validation errors.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LayeredShellConfig {
+    pub config: ShellConfig,
+    pub errors: Vec<LayeredShellConfigError>,
+}
+
 const fn default_workspace_count() -> u32 {
     DEFAULT_WORKSPACE_COUNT
 }
@@ -413,6 +427,74 @@ impl ShellConfig {
         Self::from_toml_str(&raw)
     }
 
+    /// Loads and validates a single `shell.toml` file (including legacy alias canonicalization).
+    ///
+    /// Returns `Ok(None)` when `path` does not exist.
+    ///
+    /// # Errors
+    /// Returns [`ServiceError::Io`] or [`ServiceError::Toml`] if reading or parsing fails.
+    pub fn inspect_user_file(path: &Path) -> Result<Option<Self>, ServiceError> {
+        let Some(table) = read_shell_layer_if_exists(path)? else {
+            return Ok(None);
+        };
+        let parsed: Self = toml::Value::Table(table).try_into()?;
+        Ok(Some(parsed.normalized()))
+    }
+
+    /// Loads and recursively merges ascending-precedence `shell.toml` layers, returning any
+    /// per-layer read, parse, or validation errors instead of dropping them silently.
+    ///
+    /// # Errors
+    /// Returns [`ServiceError::Toml`] if the final merged table cannot be deserialized into
+    /// [`ShellConfig`].
+    pub fn load_layered_with_errors(
+        layer_paths: &[PathBuf],
+    ) -> Result<LayeredShellConfig, ServiceError> {
+        let mut merged = toml::Table::new();
+        let mut errors = Vec::new();
+        for path in layer_paths {
+            let table = match read_shell_layer_if_exists(path) {
+                Ok(Some(table)) => table,
+                Ok(None) => continue,
+                Err(err) => {
+                    let message = err.to_string();
+                    tracing::warn!(
+                        path = %path.display(),
+                        error = %message,
+                        "ignoring malformed or unreadable shell.toml layer"
+                    );
+                    errors.push(LayeredShellConfigError {
+                        path: path.clone(),
+                        message,
+                    });
+                    continue;
+                }
+            };
+            let mut candidate = merged.clone();
+            merge_toml_tables(&mut candidate, table);
+            match toml::Value::Table(candidate.clone()).try_into::<Self>() {
+                Ok(_) => merged = candidate,
+                Err(err) => {
+                    let message = err.to_string();
+                    tracing::warn!(
+                        path = %path.display(),
+                        error = %message,
+                        "ignoring invalid shell.toml layer"
+                    );
+                    errors.push(LayeredShellConfigError {
+                        path: path.clone(),
+                        message,
+                    });
+                }
+            }
+        }
+        let parsed: Self = toml::Value::Table(merged).try_into()?;
+        Ok(LayeredShellConfig {
+            config: parsed.normalized(),
+            errors,
+        })
+    }
+
     /// Loads and recursively merges ascending-precedence `shell.toml` layers.
     ///
     /// Later entries in `layer_paths` override earlier entries key-by-key via
@@ -424,51 +506,7 @@ impl ShellConfig {
     /// Returns [`ServiceError::Toml`] if the final merged table cannot be deserialized into
     /// [`ShellConfig`].
     pub fn load_layered(layer_paths: &[PathBuf]) -> Result<Self, ServiceError> {
-        let mut merged = toml::Table::new();
-        for path in layer_paths {
-            if !path.is_file() {
-                continue;
-            }
-            let raw = match fs::read_to_string(path) {
-                Ok(raw) => raw,
-                Err(err) => {
-                    tracing::warn!(
-                        path = %path.display(),
-                        error = %err,
-                        "failed to read shell.toml layer; skipping"
-                    );
-                    continue;
-                }
-            };
-            let mut table = match toml::from_str::<toml::Table>(&raw) {
-                Ok(table) => table,
-                Err(err) => {
-                    tracing::warn!(
-                        path = %path.display(),
-                        error = %err,
-                        "ignoring malformed shell.toml layer"
-                    );
-                    continue;
-                }
-            };
-            canonicalize_shell_toml_aliases(&mut table);
-            let mut candidate = merged.clone();
-            merge_toml_tables(&mut candidate, table);
-            match toml::Value::Table(candidate.clone()).try_into::<Self>() {
-                Ok(_) => {
-                    merged = candidate;
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        path = %path.display(),
-                        error = %err,
-                        "ignoring invalid shell.toml layer"
-                    );
-                }
-            }
-        }
-        let parsed: Self = toml::Value::Table(merged).try_into()?;
-        Ok(parsed.normalized())
+        Ok(Self::load_layered_with_errors(layer_paths)?.config)
     }
 
     /// Loads layered `shell.toml` from `$XDG_DATA_DIRS` / `$XDG_DATA_HOME` (`kylver/shell.toml`,
@@ -550,6 +588,17 @@ pub fn merge_toml_tables(base: &mut toml::Table, overlay: toml::Table) {
             }
         }
     }
+}
+
+fn read_shell_layer_if_exists(path: &Path) -> Result<Option<toml::Table>, ServiceError> {
+    let raw = match fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err.into()),
+    };
+    let mut table = toml::from_str::<toml::Table>(&raw)?;
+    canonicalize_shell_toml_aliases(&mut table);
+    Ok(Some(table))
 }
 
 fn canonicalize_shell_toml_aliases(table: &mut toml::Table) {
