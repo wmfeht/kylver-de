@@ -347,3 +347,122 @@ fn disable_audio_keys(f: &mut Fixture<'_, HardwareShellClient>) {
         "XF86AudioMute must be blocked while locked when allow_audio_keys = false"
     );
 }
+
+#[test]
+fn terminal_shortcut_splits_flags_and_notifies_when_missing() {
+    let workflows_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../workflows");
+    let mut display = Display::<KylverState>::new().expect("create display");
+    let mut state = KylverState::new(
+        display.handle(),
+        "wayland-term-fallback-test".to_owned(),
+        kylver_core::Size::new(1280, 720),
+        false,
+        None,
+        Some(&workflows_root),
+        None,
+    )
+    .expect("init KylverState");
+    state.headless_mode = true;
+
+    let (srv, cli) = UnixStream::pair().expect("socket pair");
+    let _handle = display
+        .handle()
+        .insert_client(srv, Arc::new(ClientState::trusted_shell()))
+        .expect("insert trusted shell");
+    let conn = Connection::from_socket(cli).expect("connect shell");
+    let mut queue = conn.new_event_queue::<HardwareShellClient>();
+    let qh = queue.handle();
+    let mut client = HardwareShellClient::default();
+    let _reg = conn.display().get_registry(&qh, ());
+
+    pump(
+        (&mut display, &mut state),
+        (&conn, &mut queue, &mut client),
+        4,
+    );
+    assert!(client.manager.is_some(), "shell manager must bind");
+
+    let mut f = Fixture {
+        display: &mut display,
+        state: &mut state,
+        conn: &conn,
+        queue: &mut queue,
+        client: &mut client,
+    };
+
+    let missing_bin = "kylver-missing-terminal";
+    f.state.terminal_cmd = format!("{missing_bin} --gtk-single-instance=false");
+    f.state.spawned_commands.clear();
+    f.client.shell_commands.clear();
+    tap_mod_return(&mut f, 10);
+    assert_eq!(
+        f.state.spawned_commands,
+        vec![(
+            missing_bin.to_owned(),
+            vec!["--gtk-single-instance=false".to_owned()],
+        )],
+        "Mod+Return must split launch flags cleanly"
+    );
+    f.pump();
+    assert_terminal_notify(
+        &f.client.shell_commands,
+        "Terminal launch failed",
+        &[missing_bin, "ghostty", "$TERMINAL", "$KYLVER_DEV_TERMINAL"],
+    );
+
+    assert_missing_terminal_notification(&mut f);
+}
+
+fn assert_terminal_notify(
+    commands: &[(u32, String, String, String)],
+    summary: &str,
+    terms: &[&str],
+) {
+    assert_eq!(commands.len(), 1);
+    let (seq, target, action, args_json) = &commands[0];
+    assert_eq!(*seq, 0);
+    assert_eq!(target, "notifications");
+    assert_eq!(action, "notify");
+    let args: Vec<String> = serde_json::from_str(args_json).expect("valid notify args");
+    assert_eq!(args[0], summary);
+    for term in terms {
+        assert!(
+            args[1].contains(term),
+            "notify body missing {term}: {}",
+            args[1]
+        );
+    }
+}
+
+fn assert_missing_terminal_notification(f: &mut Fixture<'_, HardwareShellClient>) {
+    f.state.terminal_cmd.clear();
+    f.state.spawned_commands.clear();
+    f.client.shell_commands.clear();
+    tap_mod_return(f, 20);
+    f.pump();
+    assert!(f.state.spawned_commands.is_empty());
+    assert_terminal_notify(
+        &f.client.shell_commands,
+        "No terminal emulator found",
+        &["ghostty", "$TERMINAL", "$KYLVER_DEV_TERMINAL"],
+    );
+
+    f.client.shell_commands.clear();
+    f.state.dispatch(Action::LockSession);
+    assert!(f.state.is_session_locked());
+    tap_mod_return(f, 30);
+    f.pump();
+    assert!(f.state.spawned_commands.is_empty());
+    assert!(f.client.shell_commands.is_empty());
+}
+
+fn tap_mod_return(f: &mut Fixture<'_, HardwareShellClient>, base_time: u32) {
+    f.state
+        .handle_key_event(Keycode::new(KEY_SUPER_L), KeyState::Pressed, base_time);
+    f.state
+        .handle_key_event(Keycode::new(KEY_RETURN), KeyState::Pressed, base_time + 1);
+    f.state
+        .handle_key_event(Keycode::new(KEY_RETURN), KeyState::Released, base_time + 2);
+    f.state
+        .handle_key_event(Keycode::new(KEY_SUPER_L), KeyState::Released, base_time + 3);
+}
