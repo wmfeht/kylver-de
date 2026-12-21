@@ -29,6 +29,15 @@ enum WorkerTarget {
     },
 }
 
+struct DeviceWriteRequest {
+    key: WriteDeviceKey,
+    target: WorkerTarget,
+    min_interval: Duration,
+    min_percent: u32,
+    generation: u64,
+    percent: u32,
+}
+
 struct DeviceWriter {
     target: WorkerTarget,
     queue: Arc<Mutex<DeviceQueue>>,
@@ -148,12 +157,14 @@ impl MonitorBrightnessService {
         let effective_gen = Self::enqueue_device_write_locked(
             &self.inner,
             &mut guard,
-            key,
-            target,
-            min_interval,
-            min_percent,
-            generation,
-            clamped,
+            DeviceWriteRequest {
+                key,
+                target,
+                min_interval,
+                min_percent,
+                generation,
+                percent: clamped,
+            },
         );
         let entry = guard
             .entries
@@ -167,20 +178,19 @@ impl MonitorBrightnessService {
         Ok(entry.info.clone())
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal locked helper grouping queue dispatch parameters without extra wrapper allocation"
-    )]
     fn enqueue_device_write_locked(
         inner: &Arc<MonitorBrightnessServiceInner>,
         guard: &mut ServiceState,
-        key: WriteDeviceKey,
-        target: WorkerTarget,
-        min_interval: Duration,
-        min_percent: u32,
-        generation: u64,
-        percent: u32,
+        req: DeviceWriteRequest,
     ) -> u64 {
+        let DeviceWriteRequest {
+            key,
+            target,
+            min_interval,
+            min_percent,
+            generation,
+            percent,
+        } = req;
         if let Some(worker) = guard.workers.get(&key)
             && !worker.handle.is_finished()
         {

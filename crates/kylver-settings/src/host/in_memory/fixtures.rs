@@ -5,7 +5,7 @@
 use kylver_luau::KeybindOverrides;
 use kylver_services::ShellConfig;
 use kylver_tokens::{SemanticTokens, ThemeSnapshot, ThemeTone};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::host::{HdrSettingsSnapshot, NotificationsRuntimeStatus, default_bar_layout};
 
@@ -89,5 +89,7 @@ pub(super) fn initial_state() -> InMemoryInner {
         fail_confirm_monitors: BTreeMap::new(),
         fail_revert_monitors: BTreeMap::new(),
         fail_ddc_set: None,
+        async_brightness_errors: Vec::new(),
+        held_brightness_targets: BTreeSet::new(),
     }
 }

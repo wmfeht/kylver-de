@@ -144,6 +144,8 @@ pub(in crate::host) fn set_backlight_percent(
     if !g.displays.backlight.available {
         return Err("No backlight device available".to_owned());
     }
+    g.async_brightness_errors
+        .retain(|(target, _)| target.is_some());
     g.displays.backlight.percent = percent.clamp(1, 100);
     Ok(g.displays.backlight.clone())
 }
@@ -158,6 +160,8 @@ pub(in crate::host) fn set_ddc_brightness(
     if let Some(err) = g.fail_ddc_set.clone() {
         return Err(err);
     }
+    g.async_brightness_errors
+        .retain(|(target, _)| target.as_deref() != Some(trimmed));
     g.displays
         .ddc_brightness
         .insert(trimmed.to_owned(), clamped);
@@ -165,9 +169,17 @@ pub(in crate::host) fn set_ddc_brightness(
 }
 
 pub(in crate::host) fn take_brightness_errors(
-    _host: &InMemorySettingsHost,
+    host: &InMemorySettingsHost,
 ) -> Vec<(Option<String>, String)> {
-    Vec::new()
+    std::mem::take(&mut host.lock().async_brightness_errors)
+}
+
+pub(in crate::host) fn is_brightness_held(
+    host: &InMemorySettingsHost,
+    connector: Option<&str>,
+) -> bool {
+    let target = connector.map(str::to_owned);
+    host.lock().held_brightness_targets.contains(&target)
 }
 
 pub(in crate::host) fn set_night_light(

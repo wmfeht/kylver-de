@@ -492,3 +492,63 @@ fn hardware_brightness_key_update_after_slider_release_applies_immediately() {
         33.0
     );
 }
+
+#[test]
+fn delayed_intermediate_drag_echo_does_not_clear_hold_while_external_jump_applies() {
+    let bridge = Arc::new(MonitorMockBridge::new(
+        MonitorMockState::mixed_three_outputs(),
+    ));
+    let mut mgr = load_monitor_extension(Arc::clone(&bridge));
+
+    dispatch_or_panic(&mut mgr, "select_monitor", json!({ "index": 2 }));
+    dispatch_or_panic(
+        &mut mgr,
+        "brightness_change",
+        json!({ "value": 42, "phase": "move" }),
+    );
+    dispatch_or_panic(
+        &mut mgr,
+        "brightness_change",
+        json!({ "value": 30, "phase": "move" }),
+    );
+    dispatch_or_panic(
+        &mut mgr,
+        "brightness_commit",
+        json!({ "value": 28, "phase": "up" }),
+    );
+
+    // Delayed intermediate echo (42%) emitted during this drag must stay suppressed.
+    let _ = mgr.deliver_event(
+        "compositor.brightness",
+        json!({
+            "brightness_by_connector": {
+                "DP-1": { "available": true, "percent": 42, "backend": { "kind": "ddc-ci", "bus": 7 } }
+            }
+        }),
+    );
+    let panel_mid = render_panel_or_panic(&mut mgr, "DP-1");
+    assert_eq!(
+        find_slider(&panel_mid, "brightness_slider:DP-1")
+            .expect("slider")
+            .value,
+        28.0,
+        "delayed intermediate drag echo must not flicker slider back"
+    );
+
+    // Genuine hardware key value (33%) not emitted during this drag passes right through.
+    let _ = mgr.deliver_event(
+        "compositor.brightness",
+        json!({
+            "brightness_by_connector": {
+                "DP-1": { "available": true, "percent": 33, "backend": { "kind": "ddc-ci", "bus": 7 } }
+            }
+        }),
+    );
+    let panel_hw = render_panel_or_panic(&mut mgr, "DP-1");
+    assert_eq!(
+        find_slider(&panel_hw, "brightness_slider:DP-1")
+            .expect("slider")
+            .value,
+        33.0
+    );
+}

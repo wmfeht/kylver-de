@@ -10,7 +10,7 @@ use kylver_services::{
 };
 use kylver_tokens::hdr::{HdrContentPatch, SdrToHdrPatch};
 use kylver_tokens::{ThemeSnapshot, ThemeTone};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
 use crate::host::{
@@ -86,6 +86,8 @@ struct InMemoryInner {
     fail_confirm_monitors: BTreeMap<String, String>,
     fail_revert_monitors: BTreeMap<String, String>,
     fail_ddc_set: Option<String>,
+    async_brightness_errors: Vec<(Option<String>, String)>,
+    held_brightness_targets: BTreeSet<Option<String>>,
 }
 
 /// Deterministic in-memory [`super::KylverSettingsHost`] pre-populated with realistic fixtures for
@@ -293,5 +295,22 @@ impl InMemorySettingsHost {
     /// Injects an error for `set_ddc_brightness` calls.
     pub fn set_ddc_brightness_error(&self, message: Option<String>) {
         self.lock().fail_ddc_set = message;
+    }
+
+    /// Queues an asynchronous brightness write error to be returned by the next
+    /// `take_brightness_errors()` call (`None` for backlight, `Some(connector)` for DDC/CI).
+    pub fn push_async_brightness_error(&self, target: Option<String>, message: String) {
+        self.lock().async_brightness_errors.push((target, message));
+    }
+
+    /// Overrides whether the host reports an active optimistic brightness hold for `target`
+    /// (`None` for backlight, `Some(connector)` for DDC/CI).
+    pub fn set_brightness_held(&self, target: Option<String>, held: bool) {
+        let mut g = self.lock();
+        if held {
+            g.held_brightness_targets.insert(target);
+        } else {
+            g.held_brightness_targets.remove(&target);
+        }
     }
 }

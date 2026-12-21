@@ -371,6 +371,10 @@ settings_host! {
         /// `(Some(connector), err)` for DDC/CI) reported since the previous poll.
         fn take_brightness_errors(&self) -> Vec<(Option<String>, String)>;
 
+        /// Returns `true` when the host is still holding an optimistic brightness value for
+        /// backlight (`None`) or DDC/CI (`Some(connector)`).
+        fn is_brightness_held(&self, connector: Option<&str>) -> bool;
+
         /// Applies and persists Night Light settings via compositor IPC.
         ///
         /// # Errors

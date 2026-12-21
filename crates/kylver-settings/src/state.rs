@@ -117,7 +117,7 @@ pub struct SettingsState {
     /// Cached display outputs, Night Light settings, backlight, and DDC/CI brightness.
     pub displays: DisplaysSnapshot,
     /// Active optimistic brightness holds preventing stale readbacks from snapping sliders back.
-    pub(crate) brightness_holds: BTreeMap<displays::BrightnessHoldKey, (u32, Instant)>,
+    pub(crate) brightness_holds: BTreeMap<displays::BrightnessHoldKey, displays::BrightnessHold>,
     /// Cached HDR defaults, calibration, capture settings, window rules, and presets.
     pub hdr: HdrSettingsSnapshot,
     /// Search filter input for the Per-Window HDR Profiles accordion.

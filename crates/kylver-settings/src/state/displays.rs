@@ -17,6 +17,17 @@ pub(crate) enum BrightnessHoldKey {
     Ddc(String),
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BrightnessHold {
+    pub(crate) target: u32,
+    pub(crate) pre_write_value: Option<u32>,
+    pub(crate) recorded_at: Instant,
+}
+
+fn should_release_hold(hold: &BrightnessHold, observed: u32) -> bool {
+    observed == hold.target || hold.pre_write_value.is_some_and(|pre| observed != pre)
+}
+
 type EditableFields<'a> = (
     u32,
     u32,
@@ -178,11 +189,14 @@ impl SettingsState {
             return false;
         }
         for (target, err) in errors {
+            let host_held = self.host.is_brightness_held(target.as_deref());
             let key = match target {
                 None => BrightnessHoldKey::Backlight,
                 Some(connector) => BrightnessHoldKey::Ddc(connector),
             };
-            self.brightness_holds.remove(&key);
+            if !host_held {
+                self.brightness_holds.remove(&key);
+            }
             self.save_error = Some(err);
             self.status_banner = None;
         }
@@ -190,33 +204,59 @@ impl SettingsState {
     }
 
     fn apply_brightness_holds(&mut self, next: &mut DisplaysSnapshot, now: Instant) {
-        self.brightness_holds.retain(|key, &mut (held, at)| {
-            if now.saturating_duration_since(at) >= DEFAULT_BRIGHTNESS_WRITE_HOLDOFF {
+        let host = &self.host;
+        self.brightness_holds.retain(|key, hold| {
+            if now.saturating_duration_since(hold.recorded_at) >= DEFAULT_BRIGHTNESS_WRITE_HOLDOFF {
                 return false;
             }
+            let host_key = match key {
+                BrightnessHoldKey::Backlight => None,
+                BrightnessHoldKey::Ddc(connector) => Some(connector.as_str()),
+            };
+            let host_held = host.is_brightness_held(host_key);
             match key {
                 BrightnessHoldKey::Backlight => {
                     if !next.backlight.available {
                         return false;
                     }
-                    if next.backlight.percent == held {
+                    if !host_held && should_release_hold(hold, next.backlight.percent) {
                         return false;
                     }
-                    next.backlight.percent = held;
+                    next.backlight.percent = hold.target;
                     true
                 }
                 BrightnessHoldKey::Ddc(connector) => {
                     let Some(slot) = next.ddc_brightness.get_mut(connector) else {
                         return false;
                     };
-                    if *slot == held {
+                    if !host_held && should_release_hold(hold, *slot) {
                         return false;
                     }
-                    *slot = held;
+                    *slot = hold.target;
                     true
                 }
             }
         });
+    }
+
+    fn upsert_brightness_hold(
+        &mut self,
+        key: BrightnessHoldKey,
+        target: u32,
+        fallback_pre_write: Option<u32>,
+    ) {
+        let pre_write_value = self
+            .brightness_holds
+            .get(&key)
+            .map_or(fallback_pre_write, |h| h.pre_write_value);
+        self.brightness_holds.insert(
+            key,
+            BrightnessHold {
+                target,
+                pre_write_value,
+                recorded_at: Instant::now(),
+            },
+        );
     }
 
     fn reconcile_display_draft(&mut self, had_unsaved_draft: bool) {
@@ -575,15 +615,15 @@ impl SettingsState {
         let was_available = self.displays.backlight.available;
         if was_available {
             self.displays.backlight.percent = clamped;
-            self.brightness_holds
-                .insert(BrightnessHoldKey::Backlight, (clamped, Instant::now()));
+            self.upsert_brightness_hold(BrightnessHoldKey::Backlight, clamped, Some(prev_percent));
         }
         match self.host.set_backlight_percent(clamped) {
             Ok(status) => {
                 if status.available {
-                    self.brightness_holds.insert(
+                    self.upsert_brightness_hold(
                         BrightnessHoldKey::Backlight,
-                        (status.percent, Instant::now()),
+                        status.percent,
+                        was_available.then_some(prev_percent),
                     );
                 } else {
                     self.brightness_holds.remove(&BrightnessHoldKey::Backlight);
@@ -611,14 +651,13 @@ impl SettingsState {
             .displays
             .ddc_brightness
             .insert(connector.to_owned(), clamped);
-        self.brightness_holds
-            .insert(key.clone(), (clamped, Instant::now()));
+        self.upsert_brightness_hold(key.clone(), clamped, prev);
         match self.host.set_ddc_brightness(connector, clamped) {
             Ok(updated) => {
                 self.displays
                     .ddc_brightness
                     .insert(connector.to_owned(), updated);
-                self.brightness_holds.insert(key, (updated, Instant::now()));
+                self.upsert_brightness_hold(key, updated, prev);
                 self.save_error = None;
             }
             Err(err) => {

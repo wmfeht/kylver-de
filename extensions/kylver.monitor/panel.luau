@@ -36,6 +36,7 @@ export type BrightnessHold = {
 	dragging: boolean,
 	percent: number,
 	stale_percent: number?,
+	emitted_values: { [number]: boolean },
 	until_sec: number,
 }
 
@@ -333,6 +334,18 @@ local function available_refresh_rates(mon: MonitorInfo): { RefreshOption }
 	return out
 end
 
+local function resolve_brightness_backend(mon: MonitorInfo, entry: OutputBrightness?): string
+	if entry ~= nil then
+		return entry.backend
+	elseif type(mon.brightness_backend) == "string" then
+		return mon.brightness_backend
+	elseif mon.internal then
+		return "sysfs"
+	else
+		return "ddc-ci"
+	end
+end
+
 function Panel.render(state: MonitorState, panel_ctx: any): any
 	local mon = state.monitors[state.selected_index] or state.monitors[1]
 	local inner_width = if panel_ctx and panel_ctx.width and panel_ctx.width > 0 then panel_ctx.width else 336
@@ -441,7 +454,7 @@ function Panel.render(state: MonitorState, panel_ctx: any): any
 	-- Per-monitor Brightness slider (reading brightness_by_output[selected.name]; hidden when unavailable)
 	local sel_entry = state.brightness_by_output[mon.name]
 	local sel_bright_avail = if sel_entry ~= nil then sel_entry.available else (mon.brightness_available == true)
-	local sel_backend: string? = if sel_entry ~= nil then sel_entry.backend else mon.brightness_backend
+	local sel_backend = resolve_brightness_backend(mon, sel_entry)
 	local sel_min_pct = if sel_backend == "sysfs" then 1 else 0
 	local sel_bright_pct = if sel_entry ~= nil
 		then math.clamp(math.floor(sel_entry.percent + 0.5), sel_min_pct, 100)
@@ -500,11 +513,7 @@ function Panel.render(state: MonitorState, panel_ctx: any): any
 				local pct = if entry ~= nil
 					then math.clamp(math.floor(entry.percent + 0.5), 0, 100)
 					else math.clamp(math.floor((m.brightness or 100) + 0.5), 0, 100)
-				local backend = if entry ~= nil
-					then entry.backend
-					elseif type(m.brightness_backend) == "string" then m.brightness_backend
-					elseif m.internal then "sysfs"
-					else "ddc-ci"
+				local backend = resolve_brightness_backend(m, entry)
 				table.insert(controllable, {
 					mon = m,
 					percent = pct,

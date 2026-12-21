@@ -193,6 +193,17 @@ pub(in crate::host) fn take_brightness_errors(
         .collect()
 }
 
+pub(in crate::host) fn is_brightness_held(
+    host: &LiveSettingsHost,
+    connector: Option<&str>,
+) -> bool {
+    let target = match connector {
+        None => BrightnessTarget::Backlight,
+        Some(name) => BrightnessTarget::Ddc(name.to_owned()),
+    };
+    host.brightness_dispatcher.is_holding(&target)
+}
+
 pub(in crate::host) fn set_night_light(
     host: &LiveSettingsHost,
     settings: &NightLightSettings,

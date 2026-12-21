@@ -41,12 +41,6 @@ impl SlotState {
         self.pre_write_value = None;
     }
 
-    fn clear_hold_if_current(&mut self, dispatch_gen: u64) {
-        if self.queue.pending().is_none() && self.latest_gen == dispatch_gen {
-            self.clear_hold();
-        }
-    }
-
     fn is_idle_without_error(&self) -> bool {
         self.queue.pending().is_none()
             && self.queue.in_flight().is_none()
@@ -98,6 +92,7 @@ impl DeviceSlot {
         guard.last_written_at = Some(Instant::now());
         guard.last_target = Some(clamped);
         guard.write_completed = false;
+        guard.last_error = None;
         let changed = guard.queue.enqueue(clamped);
         guard.latest_gen =
             if guard.queue.in_flight() == Some(clamped) && guard.queue.pending().is_none() {
@@ -177,6 +172,20 @@ impl DeviceSlot {
         Some(target)
     }
 
+    fn is_holding(&self, now: Instant, holdoff: Duration) -> bool {
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.queue.pending().is_some() || guard.queue.in_flight().is_some() {
+            return true;
+        }
+        guard.last_target.is_some()
+            && guard
+                .last_written_at
+                .is_some_and(|at| now.saturating_duration_since(at) < holdoff)
+    }
+
     fn take_error(&self) -> Option<String> {
         self.state
             .lock()
@@ -227,8 +236,10 @@ impl<'a> DispatchGuard<'a> {
             }
             Err(err) => {
                 tracing::warn!(?target, percent, error = %err, "async settings brightness write failed");
-                guard.clear_hold_if_current(self.dispatch_gen);
-                guard.last_error = Some(err);
+                if guard.queue.pending().is_none() && guard.latest_gen == self.dispatch_gen {
+                    guard.clear_hold();
+                    guard.last_error = Some(err);
+                }
             }
         }
     }
@@ -246,8 +257,10 @@ impl Drop for DispatchGuard<'_> {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.in_flight_gen = None;
         let _ = guard.queue.finish_dispatch();
-        guard.clear_hold_if_current(self.dispatch_gen);
-        guard.last_error = Some("Brightness write worker panicked".to_owned());
+        if guard.queue.pending().is_none() && guard.latest_gen == self.dispatch_gen {
+            guard.clear_hold();
+            guard.last_error = Some("Brightness write worker panicked".to_owned());
+        }
     }
 }
 
@@ -282,6 +295,38 @@ impl BrightnessDispatcher {
         }
     }
 
+    fn clear_pending_errors(&self, target: &BrightnessTarget) {
+        self.errors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|(t, _)| t != target);
+    }
+
+    fn get_or_replace_slot(
+        &self,
+        target: &BrightnessTarget,
+        min_interval: Duration,
+        min_percent: u32,
+    ) -> (Arc<DeviceSlot>, bool) {
+        let mut map = self
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = map.get(target) {
+            let is_finished = existing
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .finished;
+            if !is_finished {
+                return (Arc::clone(existing), false);
+            }
+        }
+        let created = Arc::new(DeviceSlot::new(min_interval, min_percent));
+        map.insert(target.clone(), Arc::clone(&created));
+        (created, true)
+    }
+
     pub(in crate::host) fn enqueue(
         &self,
         target: BrightnessTarget,
@@ -292,41 +337,17 @@ impl BrightnessDispatcher {
             BrightnessTarget::Backlight => (DEFAULT_SYSFS_WRITE_DEBOUNCE, 1),
             BrightnessTarget::Ddc(_) => (DEFAULT_BRIGHTNESS_WRITE_DEBOUNCE, 0),
         };
-        let (slot, spawn) = {
-            let mut map = self
-                .slots
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(existing) = map.get(&target) {
-                let is_finished = existing
-                    .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .finished;
-                if !is_finished {
-                    (Arc::clone(existing), false)
-                } else {
-                    if let Some(err) = existing.take_error() {
-                        self.errors
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .push((target.clone(), err));
-                    }
-                    let created = Arc::new(DeviceSlot::new(min_interval, min_percent));
-                    map.insert(target.clone(), Arc::clone(&created));
-                    (created, true)
-                }
-            } else {
-                let created = Arc::new(DeviceSlot::new(min_interval, min_percent));
-                map.insert(target.clone(), Arc::clone(&created));
-                (created, true)
+        self.clear_pending_errors(&target);
+        loop {
+            let (slot, spawn) = self.get_or_replace_slot(&target, min_interval, min_percent);
+            if !slot.enqueue(percent, observed_percent) {
+                continue;
             }
-        };
-        let _ = slot.enqueue(percent, observed_percent);
-        if spawn {
-            self.spawn_device_worker(slot, target)?;
+            if spawn {
+                self.spawn_device_worker(slot, target)?;
+            }
+            return Ok(());
         }
-        Ok(())
     }
 
     fn spawn_device_worker(
@@ -369,13 +390,19 @@ impl BrightnessDispatcher {
                         map.remove(&target);
                     }
                 }
-                self.errors
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .push((target, msg.clone()));
                 Err(msg)
             }
         }
+    }
+
+    pub(in crate::host) fn is_holding(&self, target: &BrightnessTarget) -> bool {
+        let slot = self
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(target)
+            .cloned();
+        slot.is_some_and(|s| s.is_holding(Instant::now(), self.holdoff))
     }
 
     pub(in crate::host) fn held_percent(
@@ -476,55 +503,52 @@ impl Drop for BrightnessDispatcher {
     }
 }
 
-fn run_device_worker(slot: &DeviceSlot, target: &BrightnessTarget, write_fn: &WriteFn) {
-    let _exit_guard = WorkerExitGuard { slot };
+fn begin_slot_dispatch(guard: &mut SlotState, now: Instant) -> Option<(u64, u32)> {
+    let percent = guard.queue.begin_dispatch(now)?;
+    let dispatch_gen = guard.latest_gen;
+    guard.in_flight_gen = Some(dispatch_gen);
+    Some((dispatch_gen, percent))
+}
+
+fn wait_next_dispatch(slot: &DeviceSlot) -> Option<(u64, u32)> {
+    let mut guard = slot
+        .state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     loop {
-        let next_dispatch = {
-            let mut guard = slot
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            loop {
-                let now = Instant::now();
-                match guard.queue.schedule(now) {
-                    WriteSchedule::Ready => {
-                        if let Some(percent) = guard.queue.begin_dispatch(now) {
-                            let dispatch_gen = guard.latest_gen;
-                            guard.in_flight_gen = Some(dispatch_gen);
-                            break Some((dispatch_gen, percent));
-                        }
-                    }
-                    WriteSchedule::Idle if guard.stopping => break None,
-                    WriteSchedule::Idle | WriteSchedule::InFlight => {
-                        guard = slot
-                            .cvar
-                            .wait(guard)
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    }
-                    WriteSchedule::WaitUntil(deadline) => {
-                        if guard.stopping {
-                            // Flush final pending target immediately on shutdown; Drop bounds wait.
-                            if let Some(percent) = guard.queue.begin_dispatch(now) {
-                                let dispatch_gen = guard.latest_gen;
-                                guard.in_flight_gen = Some(dispatch_gen);
-                                break Some((dispatch_gen, percent));
-                            }
-                            break None;
-                        }
-                        let timeout = deadline.saturating_duration_since(now);
-                        let (next_guard, _) = slot
-                            .cvar
-                            .wait_timeout(guard, timeout)
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        guard = next_guard;
-                    }
+        let now = Instant::now();
+        match guard.queue.schedule(now) {
+            WriteSchedule::Ready => {
+                if let Some(next) = begin_slot_dispatch(&mut guard, now) {
+                    return Some(next);
                 }
             }
-        };
+            WriteSchedule::Idle if guard.stopping => return None,
+            WriteSchedule::Idle | WriteSchedule::InFlight => {
+                guard = slot
+                    .cvar
+                    .wait(guard)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+            WriteSchedule::WaitUntil(_) if guard.stopping => {
+                // Flush final pending target immediately on shutdown; Drop bounds wait.
+                return begin_slot_dispatch(&mut guard, now);
+            }
+            WriteSchedule::WaitUntil(deadline) => {
+                let timeout = deadline.saturating_duration_since(now);
+                let (next_guard, _) = slot
+                    .cvar
+                    .wait_timeout(guard, timeout)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard = next_guard;
+            }
+        }
+    }
+}
 
-        let Some((dispatch_gen, percent)) = next_dispatch else {
-            return;
-        };
+fn run_device_worker(slot: &DeviceSlot, target: &BrightnessTarget, write_fn: &WriteFn) {
+    let _exit_guard = WorkerExitGuard { slot };
+    while let Some((dispatch_gen, percent)) = wait_next_dispatch(slot) {
         let guard = DispatchGuard {
             slot,
             dispatch_gen,
@@ -783,5 +807,120 @@ mod tests {
             .cloned()
             .collect();
         assert_eq!(keys, vec![dp1]);
+    }
+
+    #[test]
+    fn enqueue_replaces_finished_slot_and_clears_pending_errors_for_target() {
+        let recorded = Arc::new(Mutex::new(Vec::<u32>::new()));
+        let recorded_w = Arc::clone(&recorded);
+        let dispatcher = BrightnessDispatcher::new(Arc::new(move |_target, pct| {
+            recorded_w.lock().expect("recorded lock").push(pct);
+            Ok(())
+        }));
+
+        let dp1 = BrightnessTarget::Ddc("DP-1".to_owned());
+        let dp2 = BrightnessTarget::Ddc("DP-2".to_owned());
+        let finished_slot = Arc::new(DeviceSlot::new(Duration::from_millis(10), 0));
+        {
+            let mut guard = finished_slot.state.lock().expect("state lock");
+            guard.finished = true;
+            guard.last_error = Some("stale slot error".to_owned());
+        }
+        dispatcher
+            .slots
+            .lock()
+            .expect("slots lock")
+            .insert(dp1.clone(), finished_slot);
+        dispatcher
+            .errors
+            .lock()
+            .expect("errors lock")
+            .push((dp1.clone(), "queued stale error".to_owned()));
+        dispatcher
+            .errors
+            .lock()
+            .expect("errors lock")
+            .push((dp2.clone(), "unrelated error".to_owned()));
+
+        dispatcher
+            .enqueue(dp1, 55, Some(80))
+            .expect("enqueue replaces finished slot");
+        drop(dispatcher);
+
+        assert_eq!(*recorded.lock().expect("recorded lock"), vec![55]);
+    }
+
+    #[test]
+    fn superseded_write_failure_preserves_newer_hold_and_drops_stale_error() {
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let started_tx = Arc::new(Mutex::new(Some(started_tx)));
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let attempt = Arc::new(AtomicUsize::new(0));
+        let attempt_w = Arc::clone(&attempt);
+
+        let dispatcher = BrightnessDispatcher::with_timeouts(
+            Arc::new(move |_target, _pct| {
+                let idx = attempt_w.fetch_add(1, Ordering::AcqRel);
+                if idx == 0 {
+                    if let Some(tx) = started_tx.lock().expect("started lock").take() {
+                        let _ = tx.send(());
+                    }
+                    let _ = release_rx
+                        .lock()
+                        .expect("release lock")
+                        .recv_timeout(Duration::from_secs(2));
+                    return Err("superseded failure".to_owned());
+                }
+                Ok(())
+            }),
+            Duration::from_secs(5),
+            Duration::from_millis(500),
+        );
+
+        let target = BrightnessTarget::Ddc("DP-1".to_owned());
+        dispatcher
+            .enqueue(target.clone(), 20, Some(80))
+            .expect("first enqueue");
+        started_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("first write started");
+
+        // Enqueue a newer target while the first write is still in flight.
+        dispatcher
+            .enqueue(target.clone(), 65, Some(80))
+            .expect("second enqueue");
+        let _ = release_tx.send(());
+
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while attempt.load(Ordering::Acquire) < 2 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        thread::sleep(Duration::from_millis(20));
+
+        assert!(
+            dispatcher.take_errors().is_empty(),
+            "superseded write failure must not emit an error"
+        );
+        assert_eq!(
+            dispatcher.held_percent(&target, 80, Instant::now()),
+            Some(65),
+            "newer valid hold must remain active after superseded failure"
+        );
+    }
+
+    #[test]
+    fn cleared_pending_errors_only_remove_matching_target() {
+        let dispatcher = BrightnessDispatcher::new(Arc::new(|_, _| Ok(())));
+        let dp1 = BrightnessTarget::Ddc("DP-1".to_owned());
+        let dp2 = BrightnessTarget::Ddc("DP-2".to_owned());
+        {
+            let mut errs = dispatcher.errors.lock().expect("errors lock");
+            errs.push((dp1.clone(), "dp1 old".to_owned()));
+            errs.push((dp2.clone(), "dp2 keep".to_owned()));
+        }
+        dispatcher.enqueue(dp1, 40, Some(80)).expect("enqueue dp1");
+        let remaining = dispatcher.take_errors();
+        assert_eq!(remaining, vec![(dp2, "dp2 keep".to_owned())]);
     }
 }
