@@ -47,7 +47,7 @@ Read in order from workspace boundaries down through the runtime stack:
 
 Design drafts and finalized proposals for review or implementation:
 
-- **[Computer Use for UI Testing and Desktop Automation](../proposals/computer-use-and-desktop-automation.md)** (draft) — Reproducible shell and Settings walkthroughs, compositor target identity, action verification, and consent for live desktop agents.
+- **[Computer Use for UI Testing and Desktop Automation](../proposals/computer-use-and-desktop-automation.md)** — Versioned JSONL automation protocol (`kylver-protocol::automation`), first-class `kylver-broker` daemon + `kylverctl drive` / `doctor --automation`, dev-only `kylver-dev-driver` offline/isolated scenario runner, compositor protected-surface & presentation guarantees, and staged live consent.
 - **[Multi-Monitor Identity, Contiguous Topology & Hotplug](../proposals/multi-monitor-identity-and-topology.md)** — Layer-0 KWin Plasma 6 identity cascade, contiguous `[[setups]]`, Model A hotplug migration, and contracts for per-monitor workspaces (`#292`) and wallpapers (`#294`).
 - **[Unified Window Rules (`rules/*.toml`), Dialog Floating & Window Transparency](../proposals/window-rules-and-transparency.md)** — One-file-per-rule `rules/*.toml` engine, explicit opt-in transparency + safe `wgpu`/WGSL blur (`#301`), protocol-first dialog auto-floating (`#279`), and Satty screenshot annotation (`#280`).
 - **[Service Restart Resilience & Session Recovery](../proposals/service-restart-and-session-recovery.md)** — Systemd socket activation (`LISTEN_FDS`), restart-aware `kylver --session` supervision, fail-closed crash-lock & stash-thaw recovery, `kylver-settings`/service reconnect, and `xdg-session-management-v1` restoration.
