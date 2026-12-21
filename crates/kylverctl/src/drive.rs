@@ -114,7 +114,9 @@ impl Options {
         let mut handshake = hello();
         handshake.args.insert("request".into(), json!(self.request));
         self.enforce(&mut handshake);
-        let reply = connection.exchange(&handshake)?;
+        let reply = connection
+            .exchange(&handshake)
+            .map_err(|error| error.code)?;
         if !reply.ok {
             return Ok(reply);
         }
@@ -124,7 +126,9 @@ impl Options {
             args,
         };
         self.enforce(&mut request);
-        connection.exchange(&request)
+        Ok(connection
+            .exchange(&request)
+            .unwrap_or_else(|error| error.reply(&request)))
     }
 }
 

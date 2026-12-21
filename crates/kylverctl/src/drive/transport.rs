@@ -20,6 +20,37 @@ pub(crate) struct Connection {
     stream: BufReader<TimedStream>,
     limits: Limits,
     ready: bool,
+    dry_run: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct ExchangeError {
+    pub code: ErrorCode,
+    uncertain: bool,
+}
+
+impl ExchangeError {
+    fn before_send(code: ErrorCode) -> Self {
+        Self {
+            code,
+            uncertain: false,
+        }
+    }
+
+    pub fn reply(self, request: &Request) -> Reply {
+        let mut reply = Reply::failure(request.id.clone(), self.code, "automation exchange failed");
+        if request.op.is_mutation() {
+            if let Some(id @ Value::String(_)) = request.args.get("request_id") {
+                reply.fields.insert("request_id".into(), id.clone());
+            }
+            if self.uncertain {
+                reply.fields.insert("status".into(), "unknown".into());
+            } else {
+                reply.fields.insert("delivered".into(), false.into());
+            }
+        }
+        reply
+    }
 }
 
 struct TimedStream {
@@ -73,6 +104,7 @@ impl Connection {
             }),
             limits: Limits::default(),
             ready: false,
+            dry_run: false,
         })
     }
 
@@ -80,19 +112,31 @@ impl Connection {
         self.limits
     }
 
-    pub(crate) fn exchange(&mut self, request: &Request) -> Result<Reply, ErrorCode> {
+    pub(super) fn exchange(&mut self, request: &Request) -> Result<Reply, ExchangeError> {
         self.exchange_with_timeout(request, EXCHANGE_TIMEOUT)
     }
 
     pub(crate) fn probe(&mut self, request: &Request) -> Result<Reply, ErrorCode> {
         self.exchange_with_timeout(request, CONNECT_TIMEOUT)
+            .map_err(|error| error.code)
     }
 
     fn exchange_with_timeout(
         &mut self,
         request: &Request,
         timeout: Duration,
-    ) -> Result<Reply, ErrorCode> {
+    ) -> Result<Reply, ExchangeError> {
+        self.send(request, timeout)
+            .map_err(ExchangeError::before_send)?;
+        self.receive(request).map_err(|code| ExchangeError {
+            code,
+            uncertain: request.op.is_mutation()
+                && !self.dry_run
+                && request.args.get("dry_run") != Some(&Value::Bool(true)),
+        })
+    }
+
+    fn send(&mut self, request: &Request, timeout: Duration) -> Result<(), ErrorCode> {
         let hello = request.op == Operation::Hello;
         if hello == self.ready {
             return Err(ErrorCode::InvalidArgument);
@@ -100,7 +144,17 @@ impl Connection {
         if hello && request.args.get("version") != Some(&Value::from(VERSION)) {
             return Err(ErrorCode::UnsupportedVersion);
         }
-        self.send(request, timeout)?;
+        let transport = self.stream.get_mut();
+        transport.deadline = Instant::now() + timeout;
+        write_frame(
+            &mut transport.socket,
+            request,
+            self.limits.max_request_bytes,
+        )
+        .map_err(transport_error)
+    }
+
+    fn receive(&mut self, request: &Request) -> Result<Reply, ErrorCode> {
         let reply = read_frame::<Reply>(&mut self.stream, self.limits.max_reply_bytes)
             .map_err(transport_error)?
             .ok_or(ErrorCode::Unavailable)?;
@@ -110,21 +164,11 @@ impl Connection {
         {
             return Err(ErrorCode::MalformedFrame);
         }
-        if hello && reply.ok {
+        if request.op == Operation::Hello && reply.ok {
             self.negotiate(&reply)?;
+            self.dry_run = request.args.get("dry_run") == Some(&Value::Bool(true));
         }
         Ok(reply)
-    }
-
-    fn send(&mut self, request: &Request, timeout: Duration) -> Result<(), ErrorCode> {
-        let transport = self.stream.get_mut();
-        transport.deadline = Instant::now() + timeout;
-        write_frame(
-            &mut transport.socket,
-            request,
-            self.limits.max_request_bytes,
-        )
-        .map_err(transport_error)
     }
 
     fn negotiate(&mut self, reply: &Reply) -> Result<(), ErrorCode> {
@@ -176,14 +220,29 @@ mod tests {
                 deadline: Instant::now(),
             }),
             limits: Limits::default(),
-            ready: false,
+            ready: true,
+            dry_run: false,
         };
-        let result =
-            client.exchange_with_timeout(&crate::drive::hello(), Duration::from_millis(40));
-        assert_eq!(result, Err(ErrorCode::Timeout));
+        let request: Request = serde_json::from_value(serde_json::json!({
+            "id": 9, "op":"ui.act", "request_id":"mute-1"
+        }))
+        .expect("request");
+        let error = client
+            .exchange_with_timeout(&request, Duration::from_millis(40))
+            .expect_err("timeout");
+        assert_eq!(error.code, ErrorCode::Timeout);
+        let reply = error.reply(&request);
+        assert_eq!(reply.id, 9);
+        assert_eq!(reply.fields["request_id"], "mute-1");
+        assert_eq!(reply.fields["status"], "unknown");
+        assert!(!reply.fields.contains_key("delivered"));
         drop(client);
         let mut bytes = String::new();
         peer.read_to_string(&mut bytes).expect("EOF");
         assert_eq!(bytes.lines().count(), 1);
+        assert_eq!(
+            serde_json::from_str::<Request>(&bytes).expect("sent once"),
+            request
+        );
     }
 }

@@ -156,14 +156,89 @@ fn no_replay_or_reconnect_on_broker_loss() {
     let (dir, server) = broker(|socket| {
         let _ = line(socket);
         reply(socket, hello());
-        assert_eq!(line(socket)["op"], "ui.act");
+        let action = line(socket);
+        assert_eq!(action["op"], "ui.act");
+        assert_eq!(action["request_id"], "one-shot");
     });
     let out = command(&dir.path().join("broker.sock"))
         .args(["drive", "act", r#"{"action":"set_muted","value":true}"#])
         .output()
         .expect("action");
     assert!(!out.status.success());
-    assert_eq!(line(&mut &out.stdout[..])["error"]["code"], "unavailable");
+    let failure: Value = serde_json::from_slice(&out.stdout).expect("one reply");
+    assert_eq!(failure["error"]["code"], "unavailable");
+    assert_eq!(failure["status"], "unknown");
+    assert_eq!(failure["id"], 2);
+    assert_eq!(failure["request_id"], "one-shot");
+    assert!(failure.get("delivered").is_none());
+    server.join().expect("server");
+}
+
+#[test]
+fn stdio_broker_loss_reports_unknown_and_stops_before_queued_action() {
+    let (dir, server) = broker(|socket| {
+        let _ = line(socket);
+        reply(socket, hello());
+        assert_eq!(line(socket)["request_id"], "mute-1");
+        socket
+            .get_mut()
+            .shutdown(std::net::Shutdown::Write)
+            .expect("disconnect");
+        closed(socket);
+    });
+    let mut child = command(&dir.path().join("broker.sock"))
+        .args(["drive", "--stdio"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("start");
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(
+            br#"{"id":1,"op":"hello","version":1}
+{"id":7,"op":"ui.act","request_id":"mute-1","action":"set_muted","value":true}
+{"id":8,"op":"ui.act","request_id":"mute-2","action":"set_muted","value":false}
+"#,
+        )
+        .expect("send");
+    let out = child.wait_with_output().expect("wait");
+    assert!(!out.status.success());
+    let mut frames = out.stdout.as_slice();
+    assert_eq!(line(&mut frames), hello());
+    let failure = line(&mut frames);
+    assert_eq!(failure["error"]["code"], "unavailable");
+    assert_eq!(failure["status"], "unknown");
+    assert_eq!(failure["id"], 7);
+    assert_eq!(failure["request_id"], "mute-1");
+    assert!(frames.is_empty());
+    server.join().expect("server");
+}
+
+#[test]
+fn rejected_before_transmission_has_no_uncertain_outcome() {
+    let (dir, server) = broker(|socket| {
+        let _ = line(socket);
+        let mut limited = hello();
+        limited["limits"]["max_request_bytes"] = json!(24);
+        reply(socket, limited);
+        closed(socket);
+    });
+    let out = command(&dir.path().join("broker.sock"))
+        .args([
+            "drive",
+            "act",
+            r#"{"request_id":"m1","action":"set_muted","value":true}"#,
+        ])
+        .output()
+        .expect("action");
+    assert!(!out.status.success());
+    let failure: Value = serde_json::from_slice(&out.stdout).expect("one reply");
+    assert_eq!(failure["error"]["code"], "frame_too_large");
+    assert_eq!(failure["request_id"], "m1");
+    assert_eq!(failure["delivered"], false);
+    assert!(failure.get("status").is_none());
     server.join().expect("server");
 }
 

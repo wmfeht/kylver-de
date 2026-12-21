@@ -114,7 +114,7 @@ fn process(frame: Value, options: &Options, connection: &mut Connection) -> (Rep
     options.enforce(&mut request);
     let reply = match connection.exchange(&request) {
         Ok(reply) => reply,
-        Err(code) => return (Reply::failure(id, code, "automation exchange failed"), true),
+        Err(error) => return (error.reply(&request), true),
     };
     let fatal = (!reply.ok && request.op == Operation::Hello)
         || reply.error.as_ref().is_some_and(|error| {
