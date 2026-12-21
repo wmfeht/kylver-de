@@ -19,6 +19,7 @@ use crate::host::{
 mod config_guard;
 mod display;
 mod hardware;
+mod sync;
 
 #[test]
 fn copy_theme_file_on_edit_copies_system_theme_without_clobbering_user_override() {

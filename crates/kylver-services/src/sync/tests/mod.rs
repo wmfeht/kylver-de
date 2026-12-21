@@ -11,6 +11,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use tempfile::TempDir;
 
+mod auto_sync;
 mod commands;
 mod lifecycle;
 mod ownership;

@@ -97,13 +97,45 @@ impl SettingsState {
         });
     }
 
+    fn is_manual_sync(&self) -> bool {
+        self.sync_enabled && !self.sync_auto
+    }
+
+    fn sync_pending_suffix(&self, pending: bool) -> &'static str {
+        if pending && self.is_manual_sync() {
+            " — pending Sync Now"
+        } else {
+            ""
+        }
+    }
+
+    fn is_sync_target_active(&self, id: &str) -> bool {
+        self.sync_targets.iter().any(|t| t.id == id && t.active)
+    }
+
+    fn sync_target_will_be_active(&self, id: &str, mode: SyncTargetMode) -> bool {
+        match mode {
+            SyncTargetMode::Enabled => true,
+            SyncTargetMode::Disabled => false,
+            SyncTargetMode::Auto => self
+                .sync_targets
+                .iter()
+                .find(|t| t.id == id)
+                .is_some_and(|t| t.detected),
+        }
+    }
+
     /// Updates the global Strata-style [`ThemeTone`] applied to synced app palettes.
     pub fn set_sync_global_tone(&mut self, tone: ThemeTone) {
         if !self.guard_config_write(ConfigFileKind::Sync) {
             return;
         }
+        let suffix = self.sync_pending_suffix(true);
         self.finish_sync_change(self.host.sync_set_global_tone(tone), || {
-            Some(format!("Global theme tone set to {}", tone.as_str()))
+            Some(format!(
+                "Global theme tone set to {}{suffix}",
+                tone.as_str()
+            ))
         });
     }
 
@@ -112,8 +144,9 @@ impl SettingsState {
         if !self.guard_config_write(ConfigFileKind::Sync) {
             return;
         }
+        let suffix = self.sync_pending_suffix(self.sync_target_will_be_active(id, mode));
         self.finish_sync_change(self.host.sync_set_target_mode(id, mode), || {
-            Some(format!("Set `{id}` mode to {}", mode.as_str()))
+            Some(format!("Set `{id}` mode to {}{suffix}", mode.as_str()))
         });
     }
 
@@ -122,8 +155,9 @@ impl SettingsState {
         if !self.guard_config_write(ConfigFileKind::Sync) {
             return;
         }
+        let suffix = self.sync_pending_suffix(self.is_sync_target_active(id));
         self.finish_sync_change(self.host.sync_set_target_tone(id, tone), || {
-            Some(format!("Set `{id}` tone to {}", tone.as_str()))
+            Some(format!("Set `{id}` tone to {}{suffix}", tone.as_str()))
         });
     }
 
@@ -132,7 +166,10 @@ impl SettingsState {
         if !self.guard_config_write(ConfigFileKind::Sync) {
             return;
         }
-        self.finish_sync_change(self.host.sync_set_target_setting(id, key, value), || None);
+        let pending = self.is_manual_sync() && self.is_sync_target_active(id);
+        self.finish_sync_change(self.host.sync_set_target_setting(id, key, value), || {
+            pending.then(|| "Setting saved — pending Sync Now".to_owned())
+        });
     }
 
     /// Appends a non-empty string item to a `StringList` setting on sync target `id`.
@@ -156,10 +193,13 @@ impl SettingsState {
         if !self.guard_config_write(ConfigFileKind::Sync) {
             return;
         }
+        let suffix = self.sync_pending_suffix(self.is_sync_target_active(id));
         match self.host.sync_reset_target_settings(id) {
             Ok(()) => {
                 self.clear_cached_editors();
-                self.record_sync_ok(Some(format!("Reset settings for `{id}` to defaults")));
+                self.record_sync_ok(Some(format!(
+                    "Reset settings for `{id}` to defaults{suffix}"
+                )));
             }
             Err(err) => self.record_sync_err(err),
         }
