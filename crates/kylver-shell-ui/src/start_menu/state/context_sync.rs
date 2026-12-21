@@ -177,7 +177,18 @@ impl StartMenuState {
             self.menu_stack.clear();
             self.context_menu = None;
         }
+        let selected = self
+            .selected_search_row()
+            .map(|entry| entry.row.item_id.clone());
         self.rebuild_all();
+        if let Some(id) = selected
+            && let Some(index) = self
+                .search_rows
+                .iter()
+                .position(|entry| entry.row.item_id == id)
+        {
+            self.search_selected = index;
+        }
         if prev_search_rows.is_some_and(|prev| prev != self.search_rows) {
             self.context_menu = None;
         }
