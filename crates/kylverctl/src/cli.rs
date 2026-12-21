@@ -41,7 +41,7 @@ pub const MAX_ROUNDNESS_PERCENT: u16 = 200;
     long_about = "Send JSON-line control commands to a running `kylver` compositor over its Unix domain socket."
 )]
 pub struct Cli {
-    /// Override the compositor control socket path (defaults to `$KYLVER_SOCKET` or `$XDG_RUNTIME_DIR/kylver-<WAYLAND_DISPLAY>.sock`).
+    /// Override the broker socket for automation or the compositor socket for other commands.
     #[arg(
         long,
         global = true,
@@ -244,8 +244,13 @@ pub enum Command {
     /// Ask the compositor session to shut down cleanly.
     Quit,
 
+    #[command(about = "Drive a broker or private test driver through the automation protocol")]
+    Drive(crate::drive::Options),
+
     /// Run local environment, asset, packaging, hardware, and live compositor diagnostics.
     Doctor {
+        #[arg(long, help = "Check only automation readiness through the broker")]
+        automation: bool,
         /// Treat warnings as failures (exit non-zero on `warn` as well as `fail`).
         #[arg(long, default_value_t = false)]
         strict: bool,
@@ -292,7 +297,7 @@ impl Command {
             Self::Input { command } => command.to_request(),
             Self::Sync { command } => command.to_request(),
             Self::Quit => ControlRequest::Quit,
-            Self::Doctor { .. } => return None,
+            Self::Doctor { .. } | Self::Drive(_) => return None,
         })
     }
 }

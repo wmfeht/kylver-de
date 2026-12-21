@@ -215,6 +215,7 @@ fn build_healthy_fixture() -> (TempDir, DoctorContext) {
     };
 
     let ctx = DoctorContext {
+        broker_path: None,
         path_dirs: vec![bin_dir],
         xdg_runtime_dir: Some(runtime_dir),
         wayland_display: Some("wayland-1".to_owned()),
