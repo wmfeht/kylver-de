@@ -91,7 +91,14 @@ fn vs_main(@builtin(vertex_index) vertex_index: u32) -> VertexOut {
         f32((vertex_index >> 1u) & 1u),
     );
     let q = u.quad;
-    let local_pos = unit * q.rect_size;
+    let non_axis_aligned = abs(sin(2.0 * q.rotation)) > 1e-4;
+    let px_scale = max(q.scale * q.output_scale, 0.0001);
+    let pad_local = select(0.0, 1.0 / px_scale, non_axis_aligned);
+    let local_pos = mix(
+        vec2<f32>(-pad_local, -pad_local),
+        q.rect_size + vec2<f32>(pad_local, pad_local),
+        unit,
+    );
     let rel = (local_pos - q.anchor_px) * q.scale;
     let cs = cos(q.rotation);
     let sn = sin(q.rotation);
@@ -99,10 +106,15 @@ fn vs_main(@builtin(vertex_index) vertex_index: u32) -> VertexOut {
     let logical_pos = q.rect_origin + q.anchor_px + rotated;
     let ndc = q.ndc_origin + logical_pos.x * q.ndc_x_axis + logical_pos.y * q.ndc_y_axis;
 
+    let safe_size = max(q.rect_size, vec2<f32>(1e-4, 1e-4));
     var out: VertexOut;
     out.clip_pos = vec4<f32>(ndc, 0.0, 1.0);
     out.local_pos = local_pos;
-    out.uv = q.uv_origin + unit * q.uv_size;
+    out.uv = select(
+        q.uv_origin + unit * q.uv_size,
+        q.uv_origin + (local_pos / safe_size) * q.uv_size,
+        non_axis_aligned,
+    );
     return out;
 }
 
@@ -150,7 +162,8 @@ fn compute_coverage(local_pos: vec2<f32>) -> f32 {
     var coverage = 1.0;
     let max_r = 0.5 * min(q.rect_size.x, q.rect_size.y);
     let r = clamp(q.corner_radius_px, 0.0, max_r);
-    if (r > 0.0) {
+    let needs_edge_aa = r > 0.0 || abs(sin(2.0 * q.rotation)) > 1e-4;
+    if (needs_edge_aa) {
         let half_size = 0.5 * q.rect_size;
         let d_local = sd_rounded_box(local_pos - half_size, half_size, r);
         coverage = 1.0 - smoothstep(-0.5, 0.5, d_local * px_scale);
@@ -273,14 +286,7 @@ fn map_path_b_linear(rgb_in: vec3<f32>, c: QuadColorUniforms) -> vec3<f32> {
     return rgb;
 }
 
-@fragment
-fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
-    // Stage 1: Sample unconditionally (uniform control flow) & sanitize FP16 NaN/Inf/>65504.
-    let sampled = textureSample(src_tex, src_sampler, in.uv);
-    let q = u.quad;
-    let c = u.color;
-    let is_solid = (q.flags & FLAG_SOLID_COLOR) != 0u;
-    let raw_input = select(sampled, q.solid_color, is_solid);
+fn sanitize_hdr_sample(raw_input: vec4<f32>, is_solid: bool, q: QuadUniforms) -> vec4<f32> {
     let bits = bitcast<vec4<u32>>(raw_input);
     let non_finite = (bits & vec4<u32>(0x7f800000u)) == vec4<u32>(0x7f800000u);
     let bad = non_finite | (abs(raw_input) > vec4<f32>(65504.0));
@@ -288,59 +294,186 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     if (!is_solid && (q.flags & FLAG_SWAP_RB) != 0u) {
         color = vec4<f32>(color.b, color.g, color.r, color.a);
     }
-    let force_opaque = (q.flags & FLAG_FORCE_OPAQUE) != 0u;
-    if (force_opaque) {
+    if ((q.flags & FLAG_FORCE_OPAQUE) != 0u) {
         color.a = 1.0;
     }
+    return color;
+}
 
-    let coverage = compute_coverage(in.local_pos);
-    let alpha_scale = clamp(q.opacity, 0.0, 1.0) * coverage;
-
-    // Stage 2: Linear BT.2020 nits passthrough fast-exit.
-    if (c.input_kind == INPUT_KIND_LINEAR_BT2020_PASSTHROUGH) {
-        if (alpha_scale <= 0.0) {
-            discard;
-        }
-        return color * alpha_scale;
-    }
-
-    // Stage 3: Limited range expansion strictly before Stage 4 electrical un-premultiply.
-    var rgb = color.rgb;
-    if ((c.color_flags & COLOR_FLAG_LIMITED_RANGE) != 0u) {
-        rgb = (rgb - vec3<f32>(c.params_c.y)) * c.params_c.z;
-    }
-
-    // Stage 4: Alpha mode & electrical un-premultiply.
-    let safe_a = clamp(color.a, 0.0, 1.0);
-    let alpha_mode = select(
-        c.color_flags & 3u,
-        2u,
-        (q.flags & FLAG_TEXTURE_IS_STRAIGHT_ALPHA) != 0u,
-    );
-    if (alpha_mode == 0u && !force_opaque) {
-        rgb = select(vec3<f32>(0.0), rgb / max(safe_a, 1e-5), safe_a > 1e-5);
-    }
-
-    // Stage 5a: EOTF / inverse-OETF decode ONLY.
-    let is_path_a = c.input_kind == INPUT_KIND_SDR || c.input_kind == INPUT_KIND_DESKTOP_CHROME_SDR;
+fn decode_eotf_stage(
+    rgb_in: vec3<f32>,
+    c: QuadColorUniforms,
+    alpha_mode: u32,
+    is_path_a: bool,
+) -> vec3<f32> {
+    var rgb = rgb_in;
     if (is_path_a) {
         let b = c.params_b.x;
         if (c.input_kind == INPUT_KIND_SDR && alpha_mode != 1u && b != 0.0) {
             rgb = clamp((rgb + vec3<f32>(b)) / (1.0 + b), vec3<f32>(0.0), vec3<f32>(1.0));
         }
-        rgb = decode_sdr_eotf(rgb, c.sdr_eotf_mode, c.params_a.y);
-    } else if (c.input_kind == INPUT_KIND_PQ) {
-        rgb = pq_to_linear_vec3(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0))) * PQ_MAX_NITS;
-    } else if (c.input_kind == INPUT_KIND_HLG) {
-        rgb = hlg_inverse_oetf_vec3(rgb);
-    } else {
-        rgb = rgb * c.params_b.w;
+        return decode_sdr_eotf(rgb, c.sdr_eotf_mode, c.params_a.y);
     }
+    if (c.input_kind == INPUT_KIND_PQ) {
+        return pq_to_linear_vec3(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0))) * PQ_MAX_NITS;
+    }
+    if (c.input_kind == INPUT_KIND_HLG) {
+        return hlg_inverse_oetf_vec3(rgb);
+    }
+    return rgb * c.params_b.w;
+}
 
-    // Stage 5b: Optical un-premultiply + deferred electrical black-floor trim.
-    if (alpha_mode == 1u && !force_opaque) {
+fn decode_tap_to_linear_premul(
+    raw_sample: vec4<f32>,
+    q: QuadUniforms,
+    c: QuadColorUniforms,
+    alpha_mode: u32,
+    force_opaque: bool,
+    is_path_a: bool,
+) -> vec4<f32> {
+    let color = sanitize_hdr_sample(raw_sample, false, q);
+    if (c.input_kind == INPUT_KIND_LINEAR_BT2020_PASSTHROUGH) {
+        return color;
+    }
+    var rgb = color.rgb;
+    if ((c.color_flags & COLOR_FLAG_LIMITED_RANGE) != 0u) {
+        rgb = (rgb - vec3<f32>(c.params_c.y)) * c.params_c.z;
+    }
+    let safe_a = clamp(color.a, 0.0, 1.0);
+    if (alpha_mode == 0u && !force_opaque) {
         rgb = select(vec3<f32>(0.0), rgb / max(safe_a, 1e-5), safe_a > 1e-5);
     }
+    rgb = decode_eotf_stage(rgb, c, alpha_mode, is_path_a);
+    if (alpha_mode != 1u && !force_opaque) {
+        rgb = rgb * safe_a;
+    }
+    return vec4<f32>(rgb, safe_a);
+}
+
+fn sample_hdr_filtered_linear_premul(
+    uv: vec2<f32>,
+    duv_dx: vec2<f32>,
+    duv_dy: vec2<f32>,
+    tex_size: vec2<f32>,
+    uv_min: vec2<f32>,
+    uv_max: vec2<f32>,
+    footprint: f32,
+    q: QuadUniforms,
+    c: QuadColorUniforms,
+    alpha_mode: u32,
+    force_opaque: bool,
+    is_path_a: bool,
+) -> vec4<f32> {
+    // Load integer texels directly so hardware bilinear filtering cannot blend
+    // electrical-space values before EOTF decoding.
+    let max_idx = max(vec2<i32>(tex_size) - vec2<i32>(1, 1), vec2<i32>(0, 0));
+    let min_tx = clamp(vec2<i32>(floor(uv_min * tex_size + vec2<f32>(1e-4))), vec2<i32>(0, 0), max_idx);
+    let max_tx = max(
+        clamp(vec2<i32>(ceil(uv_max * tex_size - vec2<f32>(1e-4))) - vec2<i32>(1, 1), vec2<i32>(0, 0), max_idx),
+        min_tx,
+    );
+    let base_px = uv * tex_size;
+    let dx_px = duv_dx * tex_size;
+    let dy_px = duv_dy * tex_size;
+
+    if (footprint > 2.25) {
+        let step = 1.0 / 3.0;
+        var acc = vec4<f32>(0.0);
+        for (var oy = -1; oy <= 1; oy = oy + 1) {
+            for (var ox = -1; ox <= 1; ox = ox + 1) {
+                let tap_px = base_px + dx_px * (f32(ox) * step) + dy_px * (f32(oy) * step);
+                let tx = clamp(vec2<i32>(floor(tap_px)), min_tx, max_tx);
+                let raw = textureLoad(src_tex, tx, 0);
+                acc = acc + decode_tap_to_linear_premul(raw, q, c, alpha_mode, force_opaque, is_path_a);
+            }
+        }
+        return acc * (1.0 / 9.0);
+    }
+
+    let t0 = clamp(vec2<i32>(floor(base_px + dx_px * -0.375 + dy_px * -0.125)), min_tx, max_tx);
+    let t1 = clamp(vec2<i32>(floor(base_px + dx_px * 0.125 + dy_px * -0.375)), min_tx, max_tx);
+    let t2 = clamp(vec2<i32>(floor(base_px + dx_px * 0.375 + dy_px * 0.125)), min_tx, max_tx);
+    let t3 = clamp(vec2<i32>(floor(base_px + dx_px * -0.125 + dy_px * 0.375)), min_tx, max_tx);
+    let s0 = decode_tap_to_linear_premul(textureLoad(src_tex, t0, 0), q, c, alpha_mode, force_opaque, is_path_a);
+    let s1 = decode_tap_to_linear_premul(textureLoad(src_tex, t1, 0), q, c, alpha_mode, force_opaque, is_path_a);
+    let s2 = decode_tap_to_linear_premul(textureLoad(src_tex, t2, 0), q, c, alpha_mode, force_opaque, is_path_a);
+    let s3 = decode_tap_to_linear_premul(textureLoad(src_tex, t3, 0), q, c, alpha_mode, force_opaque, is_path_a);
+    return (s0 + s1 + s2 + s3) * 0.25;
+}
+
+@fragment
+fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
+    // Compute derivatives in uniform control flow before branching.
+    let tex_size = vec2<f32>(textureDimensions(src_tex));
+    let duv_dx = dpdx(in.uv);
+    let duv_dy = dpdy(in.uv);
+    let footprint = max(length(duv_dx * tex_size), length(duv_dy * tex_size));
+
+    let q = u.quad;
+    let c = u.color;
+    let is_solid = (q.flags & FLAG_SOLID_COLOR) != 0u;
+    let force_opaque = (q.flags & FLAG_FORCE_OPAQUE) != 0u;
+    let alpha_mode = select(
+        c.color_flags & 3u,
+        2u,
+        (q.flags & FLAG_TEXTURE_IS_STRAIGHT_ALPHA) != 0u,
+    );
+    let is_path_a = c.input_kind == INPUT_KIND_SDR || c.input_kind == INPUT_KIND_DESKTOP_CHROME_SDR;
+
+    let uv_min = min(q.uv_origin, q.uv_origin + q.uv_size);
+    let uv_max = max(q.uv_origin, q.uv_origin + q.uv_size);
+    let tex_half = vec2<f32>(0.5) / max(tex_size, vec2<f32>(1.0));
+    let uv_mid = 0.5 * (uv_min + uv_max);
+    let clamp_min = min(uv_min + tex_half, uv_mid);
+    let clamp_max = max(uv_max - tex_half, uv_mid);
+
+    let coverage = compute_coverage(in.local_pos);
+    let alpha_scale = clamp(q.opacity, 0.0, 1.0) * coverage;
+
+    var rgb: vec3<f32>;
+    var safe_a: f32;
+
+    if (!is_solid && footprint > 1.25) {
+        let filtered = sample_hdr_filtered_linear_premul(
+            in.uv, duv_dx, duv_dy, tex_size, uv_min, uv_max, footprint,
+            q, c, alpha_mode, force_opaque, is_path_a,
+        );
+        if (c.input_kind == INPUT_KIND_LINEAR_BT2020_PASSTHROUGH) {
+            if (alpha_scale <= 0.0) {
+                discard;
+            }
+            return filtered * alpha_scale;
+        }
+        safe_a = clamp(filtered.a, 0.0, 1.0);
+        rgb = select(vec3<f32>(0.0), filtered.rgb / max(safe_a, 1e-5), safe_a > 1e-5);
+    } else {
+        let raw_input = select(
+            textureSampleLevel(src_tex, src_sampler, clamp(in.uv, clamp_min, clamp_max), 0.0),
+            q.solid_color,
+            is_solid,
+        );
+        let color = sanitize_hdr_sample(raw_input, is_solid, q);
+        if (c.input_kind == INPUT_KIND_LINEAR_BT2020_PASSTHROUGH) {
+            if (alpha_scale <= 0.0) {
+                discard;
+            }
+            return color * alpha_scale;
+        }
+        rgb = color.rgb;
+        if ((c.color_flags & COLOR_FLAG_LIMITED_RANGE) != 0u) {
+            rgb = (rgb - vec3<f32>(c.params_c.y)) * c.params_c.z;
+        }
+        safe_a = clamp(color.a, 0.0, 1.0);
+        if (alpha_mode == 0u && !force_opaque) {
+            rgb = select(vec3<f32>(0.0), rgb / max(safe_a, 1e-5), safe_a > 1e-5);
+        }
+        rgb = decode_eotf_stage(rgb, c, alpha_mode, is_path_a);
+        if (alpha_mode == 1u && !force_opaque) {
+            rgb = select(vec3<f32>(0.0), rgb / max(safe_a, 1e-5), safe_a > 1e-5);
+        }
+    }
+
+    // Deferred electrical black-floor trim for optically premultiplied SDR inputs.
     if (c.input_kind == INPUT_KIND_SDR && alpha_mode == 1u && c.params_b.x != 0.0) {
         let b = c.params_b.x;
         var e = encode_sdr_oetf(rgb, c.sdr_eotf_mode, c.params_a.y);
