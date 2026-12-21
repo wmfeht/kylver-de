@@ -16,6 +16,7 @@ mod fields;
 mod fonts;
 mod indicators;
 mod numeric;
+mod reflow;
 mod rows;
 mod snapping;
 
@@ -32,6 +33,7 @@ pub use fonts::{
 };
 pub use indicators::{battery_pill, level_meter_bar, readable_accent_ink, signal_badge};
 pub use numeric::{NumberFieldState, SliderFieldState, SliderState};
+pub(crate) use reflow::reflow_outputs_after_resize;
 pub use rows::{RowSpec, group_card, option_row, section_heading, switch_row};
 pub use snapping::{LogicalMonitorRect, MONITOR_SNAP_THRESHOLD_PX, snap_monitor_position};
 

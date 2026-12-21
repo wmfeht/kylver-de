@@ -67,6 +67,7 @@ impl<T: HostTransport> HostRuntime<T> {
                 output_name,
             } => self.handle_hdr_popover_command(&action, target_window_id, &output_name),
             HdrStateSnapshot(snapshot) => self.handle_hdr_state_snapshot(*snapshot),
+            KeybindsSnapshot(keybinds) => self.hub.update_keybinds(keybinds),
             HdrRevertPending {
                 output_name,
                 remaining_secs,

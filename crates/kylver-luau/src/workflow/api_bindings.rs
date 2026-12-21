@@ -17,7 +17,22 @@ use super::{
 };
 use crate::{keybinds::KeybindOverrides, manifest::DefaultValue};
 
-type PendingBindings = Arc<Mutex<BTreeMap<KeyChord, RegistryKey>>>;
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct BindingMeta {
+    pub(super) id: Option<String>,
+    pub(super) label: Option<String>,
+    pub(super) description: Option<String>,
+    pub(super) category: Option<String>,
+    pub(super) layout: Option<String>,
+    pub(super) overridden: Option<bool>,
+}
+
+pub(super) struct PendingBinding {
+    pub(super) key: RegistryKey,
+    pub(super) meta: BindingMeta,
+}
+
+type PendingBindings = Arc<Mutex<BTreeMap<KeyChord, PendingBinding>>>;
 
 pub(super) fn build_kylver_api(
     lua: &Lua,
@@ -61,34 +76,63 @@ fn resolve_chord(overrides: &KeybindOverrides, id: &str, default: String) -> Str
     default
 }
 
+fn non_empty_string(tbl: &Table, field: &str) -> Option<String> {
+    let val: Option<String> = tbl.get(field).ok().flatten();
+    val.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
+}
+
+fn parse_binding_meta(raw: Option<Table>) -> BindingMeta {
+    let Some(tbl) = raw else {
+        return BindingMeta::default();
+    };
+    BindingMeta {
+        id: non_empty_string(&tbl, "id"),
+        label: non_empty_string(&tbl, "label"),
+        description: non_empty_string(&tbl, "description"),
+        category: non_empty_string(&tbl, "category"),
+        layout: non_empty_string(&tbl, "layout"),
+        overridden: tbl.get::<Option<bool>>("overridden").ok().flatten(),
+    }
+}
+
 fn register_bindings(
     lua: &Lua,
     api: &Table,
     pending_bindings: PendingBindings,
 ) -> mlua::Result<()> {
-    // `kylver.bind(chord_str, callback)`
     let bind_pending = Arc::clone(&pending_bindings);
-    let bind_fn = lua.create_function(move |lua_ctx, (spec, handler): (String, Function)| {
-        let chord = KeyChord::parse(&spec).map_err(mlua::Error::RuntimeError)?;
-        let key = lua_ctx.create_registry_value(handler)?;
-        let unused_key = match bind_pending.lock() {
-            Ok(mut guard) => guard.insert(chord, key),
-            Err(_) => Some(key),
-        };
-        if let Some(old_key) = unused_key {
-            let _ = lua_ctx.remove_registry_value(old_key);
-        }
-        Ok(())
-    })?;
+    let bind_fn = lua.create_function(
+        move |lua_ctx, (spec, handler, meta): (String, Function, Option<Table>)| {
+            let chord = KeyChord::parse(&spec).map_err(mlua::Error::RuntimeError)?;
+            let key = lua_ctx.create_registry_value(handler)?;
+            let entry = PendingBinding {
+                key,
+                meta: parse_binding_meta(meta),
+            };
+            let unused_key = match bind_pending.lock() {
+                Ok(mut guard) => guard.insert(chord, entry).map(|old| old.key),
+                Err(_) => Some(entry.key),
+            };
+            if let Some(old_key) = unused_key {
+                let _ = lua_ctx.remove_registry_value(old_key);
+            }
+            Ok(())
+        },
+    )?;
     api.set("bind", bind_fn)?;
 
-    // `kylver.bind_if_unbound(chord_str, callback)` binds fallback/alias chords only when no
-    // earlier binding has already claimed the normalized chord.
-    let bind_if_unbound_fn =
-        lua.create_function(move |lua, (spec, handler): (String, Function)| {
+    let bind_if_unbound_fn = lua.create_function(
+        move |lua, (spec, handler, meta): (String, Function, Option<Table>)| {
             let chord = KeyChord::parse(&spec).map_err(mlua::Error::RuntimeError)?;
-            bind_if_unbound(lua, &pending_bindings, chord, handler)
-        })?;
+            bind_if_unbound(
+                lua,
+                &pending_bindings,
+                chord,
+                handler,
+                parse_binding_meta(meta),
+            )
+        },
+    )?;
     api.set("bind_if_unbound", bind_if_unbound_fn)
 }
 
@@ -97,6 +141,7 @@ fn bind_if_unbound(
     pending_bindings: &PendingBindings,
     chord: KeyChord,
     handler: Function,
+    meta: BindingMeta,
 ) -> mlua::Result<()> {
     let skip = match pending_bindings.lock() {
         Ok(guard) => guard.contains_key(&chord),
@@ -106,15 +151,16 @@ fn bind_if_unbound(
         return Ok(());
     }
     let key = lua.create_registry_value(handler)?;
+    let entry = PendingBinding { key, meta };
     let unused_key = match pending_bindings.lock() {
         Ok(mut guard) => match guard.entry(chord) {
             Entry::Vacant(slot) => {
-                slot.insert(key);
+                slot.insert(entry);
                 None
             }
-            Entry::Occupied(_) => Some(key),
+            Entry::Occupied(_) => Some(entry.key),
         },
-        Err(_) => Some(key),
+        Err(_) => Some(entry.key),
     };
     if let Some(dropped_key) = unused_key {
         let _ = lua.remove_registry_value(dropped_key);

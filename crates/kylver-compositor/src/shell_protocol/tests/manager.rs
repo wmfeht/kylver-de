@@ -97,7 +97,7 @@ fn manager_v2_quit_session_dispatches_action_quit_and_populates_snapshot_telemet
         4,
     );
 
-    assert_eq!(client.advertised_manager_version, Some(7));
+    assert_eq!(client.advertised_manager_version, Some(8));
     let manager = client
         .manager
         .clone()

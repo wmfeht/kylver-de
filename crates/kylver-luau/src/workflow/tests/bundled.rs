@@ -461,3 +461,174 @@ return M
         }
     ));
 }
+
+#[test]
+fn active_bindings_reflect_overrides_layout_and_custom_workflows() {
+    let workflows_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../workflows");
+    let bundled = WorkflowRegistry::discover(vec![workflows_root.clone()]);
+
+    let master_bindings = bundled.active_bindings("kylver.master");
+    let cheatsheet = master_bindings
+        .iter()
+        .find(|kb| kb.id == "keybinds_cheatsheet")
+        .expect("cheatsheet binding must be listed");
+    assert_eq!(cheatsheet.chord, "Mod+Slash");
+    assert_eq!(cheatsheet.default_chord, "Mod+Slash");
+    assert!(!cheatsheet.overridden);
+    assert!(
+        master_bindings.iter().any(|kb| kb.chord == "Mod+Q"),
+        "default alias Mod+Q must appear"
+    );
+    assert!(
+        master_bindings.iter().all(|kb| kb.layout.is_none()),
+        "scroll-only bindings must not appear under kylver.master"
+    );
+
+    let scroll_bindings = bundled.active_bindings("kylver.scroll");
+    assert!(
+        scroll_bindings
+            .iter()
+            .any(|kb| kb.chord == "Mod+C" && kb.layout.as_deref() == Some("kylver.scroll")),
+        "scroll-only bindings must appear under kylver.scroll"
+    );
+    assert!(
+        scroll_bindings
+            .iter()
+            .any(|kb| kb.chord == "Mod+R" && kb.layout.as_deref() == Some("kylver.scroll"))
+    );
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let kb_path = tmp.path().join("keybinds.toml");
+    let overrides = KeybindOverrides {
+        bindings: BTreeMap::from([
+            ("window_close".to_owned(), "Mod+X".to_owned()),
+            ("keybinds_cheatsheet".to_owned(), "Mod+Slash".to_owned()),
+            ("launcher_toggle".to_owned(), "super+space".to_owned()),
+        ]),
+        ..KeybindOverrides::default()
+    };
+    overrides.save_atomic(&kb_path).expect("save overrides");
+
+    let overridden_only = WorkflowRegistry::discover_with_keybinds_path(
+        vec![workflows_root.clone()],
+        Some(kb_path.clone()),
+    );
+    let without_custom = overridden_only.active_bindings("kylver.master");
+    let window_close = without_custom
+        .iter()
+        .find(|kb| kb.id == "window_close")
+        .expect("overridden window_close");
+    assert_eq!(window_close.chord, "Mod+X");
+    assert!(window_close.overridden);
+    assert!(
+        !window_close.description.contains("Mod+Q"),
+        "overridden window_close must not claim Mod+Q alias: {}",
+        window_close.description
+    );
+    assert!(
+        !without_custom.iter().any(|kb| kb.chord == "Mod+W"),
+        "overriding window_close must drop Mod+W"
+    );
+    assert!(
+        !without_custom.iter().any(|kb| kb.chord == "Mod+Q"),
+        "overriding window_close must drop Mod+Q on its own"
+    );
+    let unchanged_cheatsheet = without_custom
+        .iter()
+        .find(|kb| kb.id == "keybinds_cheatsheet")
+        .expect("keybinds_cheatsheet");
+    assert_eq!(unchanged_cheatsheet.chord, "Mod+Slash");
+    assert!(
+        !unchanged_cheatsheet.overridden,
+        "explicitly setting default chord must not mark binding overridden"
+    );
+    let unchanged_launcher = without_custom
+        .iter()
+        .find(|kb| kb.id == "launcher_toggle")
+        .expect("launcher_toggle");
+    assert_eq!(unchanged_launcher.chord, "Mod+Space");
+    assert!(
+        !unchanged_launcher.overridden,
+        "case/alias-equivalent default chord must not mark binding overridden"
+    );
+
+    let custom_overrides = KeybindOverrides {
+        bindings: BTreeMap::from([
+            ("window_close".to_owned(), "Mod+X".to_owned()),
+            ("keybinds_cheatsheet".to_owned(), "Mod+F1".to_owned()),
+        ]),
+        ..KeybindOverrides::default()
+    };
+    custom_overrides
+        .save_atomic(&kb_path)
+        .expect("save custom overrides");
+
+    let user_wf_dir = tmp.path().join("workflows/custom");
+    std::fs::create_dir_all(&user_wf_dir).expect("mkdir custom workflow");
+    write_init_plugin(
+        &user_wf_dir,
+        r#"
+id = "user.custom"
+name = "Custom"
+version = "0.1.0"
+kind = "workflow"
+entry = "init.luau"
+capabilities = ["window.manage"]
+"#,
+        r#"
+local M = {}
+function M.setup(kylver)
+    kylver.bind("Mod+Y", function(_ctx)
+        return { kylver.action.focus_next() }
+    end)
+    kylver.bind("Mod+Z", function(_ctx)
+        return { kylver.action.focus_prev() }
+    end, { category = "Alpha Extras" })
+    kylver.bind("Mod+Q", function(_ctx)
+        return { kylver.action.focus_prev() }
+    end)
+end
+return M
+"#,
+    );
+
+    let registry = WorkflowRegistry::discover_with_keybinds_path(
+        vec![workflows_root, tmp.path().join("workflows")],
+        Some(kb_path),
+    );
+    let live = registry.active_bindings("kylver.master");
+    assert!(
+        live.iter()
+            .any(|kb| kb.id == "window_close" && kb.chord == "Mod+X" && kb.overridden)
+    );
+    assert!(
+        !live
+            .iter()
+            .any(|kb| kb.id == "window_close" && kb.chord == "Mod+W")
+    );
+    assert!(
+        live.iter()
+            .any(|kb| kb.id == "keybinds_cheatsheet" && kb.chord == "Mod+F1" && kb.overridden)
+    );
+    assert!(
+        live.iter()
+            .any(|kb| kb.chord == "Mod+Y" && kb.category == "Custom Workflows")
+    );
+    assert!(
+        live.iter()
+            .any(|kb| kb.chord == "Mod+Q" && kb.category == "Custom Workflows"),
+        "later custom plugin must shadow earlier alias"
+    );
+    let custom_wf_pos = live
+        .iter()
+        .position(|kb| kb.category == "Custom Workflows")
+        .expect("Custom Workflows entry");
+    let unknown_cat_pos = live
+        .iter()
+        .position(|kb| kb.category == "Alpha Extras")
+        .expect("Alpha Extras entry");
+    assert!(
+        custom_wf_pos < unknown_cat_pos,
+        "Custom Workflows must sort before unknown categories"
+    );
+}

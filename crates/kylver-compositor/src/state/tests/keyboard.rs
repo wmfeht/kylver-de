@@ -276,6 +276,43 @@ fn nested_fullscreen_toggle_round_trips_and_follows_rebindings() {
 }
 
 #[test]
+fn compositor_snapshot_omits_keybinds_while_active_keybind_summaries_track_overrides() {
+    let (_display, mut state) = keyboard_state("snapshot-keybinds", Size::new(1280, 720));
+
+    let snap = state.compositor_snapshot();
+    let json = serde_json::to_string(&snap).expect("serialize snapshot");
+    assert!(
+        !json.contains("\"keybinds\""),
+        "CompositorSnapshot must stay free of keybinds payload"
+    );
+    assert!(
+        json.len() <= 3072,
+        "CompositorSnapshot must stay inline-sized, got {} bytes",
+        json.len()
+    );
+
+    let initial = state.active_keybind_summaries();
+    assert!(
+        initial
+            .iter()
+            .any(|kb| kb.id == "keybinds_cheatsheet" && kb.chord == "Mod+Slash" && !kb.overridden),
+        "live keybind summaries must expose keybinds_cheatsheet"
+    );
+
+    let mut overrides = kylver_luau::KeybindOverrides::default();
+    overrides
+        .bindings
+        .insert("keybinds_cheatsheet".into(), "Mod+F1".into());
+    state.workflow_registry.set_overrides(overrides);
+    let updated = state.active_keybind_summaries();
+    assert!(
+        updated
+            .iter()
+            .any(|kb| kb.id == "keybinds_cheatsheet" && kb.chord == "Mod+F1" && kb.overridden)
+    );
+}
+
+#[test]
 fn shift_chords_and_fullscreen_alt_policy_preserved() {
     let (_display, mut state) =
         keyboard_state("kylver-shift-fullscreen-keybind-test", Size::new(1280, 720));

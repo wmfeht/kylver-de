@@ -44,6 +44,7 @@ const LOCK_CLEAR_COLOR: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
 /// Target view, format, render options, and submission hooks for a locked or frozen output frame.
 pub(super) struct SpecialFrameTarget<'a> {
     pub(super) view: &'a wgpu::TextureView,
+    pub(super) texture: Option<&'a wgpu::Texture>,
     pub(super) format: wgpu::TextureFormat,
     pub(super) spec: OutputRenderTargetSpec,
     pub(super) options: StageBRenderOptions,
@@ -145,6 +146,51 @@ fn lock_software_cursor_icon(
     }
 }
 
+fn powered_off_lock_surface_ids(
+    state: &KylverState,
+    active_output: kylver_core::OutputId,
+) -> Vec<ObjectId> {
+    state
+        .session_lock
+        .live_surfaces()
+        .filter(|entry| {
+            entry.output_id != active_output
+                && state.session_lock.is_output_powered_off(entry.output_id)
+        })
+        .map(|entry| entry.lock_surface.wl_surface().id())
+        .collect()
+}
+
+fn sync_single_lock_rune_surface(
+    state: &mut KylverState,
+    panel_host: &mut MemfdPanelHost,
+    encoder: &mut wgpu::CommandEncoder,
+    target: (&ObjectId, bool, &mut Vec<(PanelId, u32, u32)>),
+) -> (usize, Option<PanelId>, bool) {
+    let (surface_id, require_pending, deferred_dones) = target;
+    let Some(record) = state.rune_surfaces.surface_mut(surface_id) else {
+        return (0, None, false);
+    };
+    if (require_pending && record.pending_commit.is_none())
+        || should_skip_rune_surface(record, panel_host)
+    {
+        return (0, None, false);
+    }
+    match sync_single_memfd_target(record, panel_host, encoder, deferred_dones) {
+        Ok(dirty) => {
+            let ready_id = panel_host
+                .panel(record.id)
+                .is_some_and(|panel| {
+                    panel.texture_view().is_some() && panel.last_frame_seq().is_some()
+                })
+                .then_some(record.id);
+            (dirty, ready_id, false)
+        }
+        Err(GpuError::DeviceLost) => (0, None, true),
+        Err(_) => (0, None, false),
+    }
+}
+
 impl StageBSceneHost {
     fn reclaim_dead_lock_rune_surfaces(
         &mut self,
@@ -160,15 +206,13 @@ impl StageBSceneHost {
         }
     }
 
-    /// Synchronizes and encodes **only** the `kylver_rune_surface_v1` backing `lock_surface_id`
-    /// while locked, without touching any desktop `kylver-shell` panels or client Rune windows.
     fn sync_and_encode_lock_rune_surface(
         &mut self,
         state: &mut KylverState,
         panel_host: &mut MemfdPanelHost,
-        encoder_and_id: (&mut wgpu::CommandEncoder, &ObjectId),
+        sync_ctx: (&mut wgpu::CommandEncoder, Option<&ObjectId>, &[ObjectId]),
     ) -> Result<(usize, Option<PanelId>), GpuError> {
-        let (encoder, lock_surface_id) = encoder_and_id;
+        let (encoder, lock_surface_id, powered_off_ids) = sync_ctx;
         self.reclaim_dead_lock_rune_surfaces(state, panel_host);
 
         let mut deferred_dones: Vec<(PanelId, u32, u32)> = Vec::new();
@@ -176,18 +220,30 @@ impl StageBSceneHost {
         let mut resolved_panel_id = None;
         let mut device_lost = false;
 
-        if let Some(record) = state.rune_surfaces.surface_mut(lock_surface_id)
-            && !should_skip_rune_surface(record, panel_host)
-        {
-            match sync_single_memfd_target(record, panel_host, encoder, &mut deferred_dones) {
-                Ok(n) => {
-                    dirty_encoded = n;
-                    if panel_host.panel(record.id).is_some() {
-                        resolved_panel_id = Some(record.id);
-                    }
+        if let Some(surface_id) = lock_surface_id {
+            let (dirty, panel_id, lost) = sync_single_lock_rune_surface(
+                state,
+                panel_host,
+                encoder,
+                (surface_id, false, &mut deferred_dones),
+            );
+            dirty_encoded += dirty;
+            resolved_panel_id = panel_id;
+            device_lost = lost;
+        }
+        if !device_lost {
+            for surface_id in powered_off_ids {
+                let (dirty, _, lost) = sync_single_lock_rune_surface(
+                    state,
+                    panel_host,
+                    encoder,
+                    (surface_id, true, &mut deferred_dones),
+                );
+                dirty_encoded += dirty;
+                if lost {
+                    device_lost = true;
+                    break;
                 }
-                Err(GpuError::DeviceLost) => device_lost = true,
-                Err(_) => {}
             }
         }
 
@@ -395,7 +451,8 @@ impl StageBSceneHost {
         encoder_and_output: (&mut wgpu::CommandEncoder, kylver_core::OutputId),
     ) -> Result<(Option<WlSurface>, usize, Option<PanelId>), GpuError> {
         let (encoder, scene_output_id) = encoder_and_output;
-        let committed_lock_surface = (state.core.session_lock_phase() == SessionLockPhase::Locked)
+        let is_locked = state.core.session_lock_phase() == SessionLockPhase::Locked;
+        let committed_lock_surface = is_locked
             .then(|| {
                 state
                     .session_lock
@@ -403,9 +460,19 @@ impl StageBSceneHost {
                     .map(|entry| entry.lock_surface.wl_surface().clone())
             })
             .flatten();
+        let powered_off_ids = if is_locked {
+            powered_off_lock_surface_ids(state, scene_output_id)
+        } else {
+            Vec::new()
+        };
+        let active_lock_id = committed_lock_surface.as_ref().map(Resource::id);
         let (dirty_panels_encoded, lock_rune_panel_id) =
-            if let Some(ref lock_wl) = committed_lock_surface {
-                self.sync_and_encode_lock_rune_surface(state, panel_host, (encoder, &lock_wl.id()))?
+            if active_lock_id.is_some() || !powered_off_ids.is_empty() {
+                self.sync_and_encode_lock_rune_surface(
+                    state,
+                    panel_host,
+                    (encoder, active_lock_id.as_ref(), &powered_off_ids),
+                )?
             } else {
                 self.reclaim_dead_lock_rune_surfaces(state, panel_host);
                 (0, None)
@@ -568,6 +635,12 @@ impl StageBSceneHost {
                     lock_rune_panel_id,
                 ),
             )?;
+        if let super::types::StageBSubmitHooks::Scanout(ref scanout) = target.hooks
+            && (scanout.acquire_slot.is_some() || scanout.release_slot.is_some())
+            && let Some(target_tex) = target.texture
+        {
+            kylver_gpu::transition_texture_to_color_target(&mut encoder, target_tex);
+        }
         self.finish_and_submit_locked_frame(
             (panel_host_ref.context(), encoder),
             &synced,

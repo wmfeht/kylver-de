@@ -764,6 +764,9 @@ fn pace_idle_client_frame_callbacks(rt: &mut DrmRuntime) {
 }
 
 fn drive_active_outputs_frame_pass(rt: &mut DrmRuntime, animating: &mut bool) {
+    if rt.state.flush_pending_atlas_resync() {
+        rt.mark_all_enabled_outputs_dirty();
+    }
     if any_slot_available_for_frame(rt) {
         let flags = prepare_scene_for_render(rt, animating);
         let sched = (Instant::now(), rt.effective_frame_scheduling_config());

@@ -7,7 +7,9 @@ use std::fs::File;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::FileExt;
 
-use kylver_protocol::ipc::{CaptureEventPayload, CompositorSnapshot, HdrPopoverStateSnapshot};
+use kylver_protocol::ipc::{
+    CaptureEventPayload, CompositorSnapshot, HdrPopoverStateSnapshot, KeybindSummary,
+};
 use kylver_protocol::wayland::client::kylver_shell_manager_v1::Event;
 use kylver_protocol::wayland::{pack_u64, unpack_u64};
 use rustix::fs::{MemfdFlags, memfd_create};
@@ -491,6 +493,16 @@ fn hdr_snapshot_event(json: &str, label: &str) -> Option<WaylandEvent> {
     }
 }
 
+fn keybinds_snapshot_event(json: &str, label: &str) -> Option<WaylandEvent> {
+    match serde_json::from_str::<Vec<KeybindSummary>>(json) {
+        Ok(keybinds) => Some(WaylandEvent::KeybindsSnapshot(keybinds)),
+        Err(err) => {
+            tracing::warn!(error = %err, "ignoring malformed {label} payload");
+            None
+        }
+    }
+}
+
 fn event_payload(memfd: OwnedFd, byte_size: u32, label: &str) -> Option<String> {
     match read_shell_event_memfd(memfd, byte_size, label) {
         Ok(payload) => Some(payload),
@@ -592,6 +604,13 @@ pub(super) fn translate_event(event: Event) -> Option<WaylandEvent> {
                 remaining_secs: u8::try_from(remaining_secs).unwrap_or(u8::MAX),
                 error_message: (!truncated.is_empty()).then(|| truncated.to_owned()),
             })
+        }
+        Event::KeybindsSnapshot { json_payload } => {
+            keybinds_snapshot_event(&json_payload, "keybinds_snapshot")
+        }
+        Event::KeybindsSnapshotFd { memfd, byte_size } => {
+            event_payload(memfd, byte_size, "keybinds_snapshot_fd")
+                .and_then(|json| keybinds_snapshot_event(&json, "keybinds_snapshot_fd"))
         }
         _ => None,
     }

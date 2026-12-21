@@ -730,3 +730,111 @@ fn apply_fullscreen_tearing(rt: &mut CpuPanelRuntime<SettingsState>, host: &InMe
         .expect("DP-1 after applying tearing");
     assert_eq!(applied.tearing, TearingPolicy::Fullscreen);
 }
+
+#[test]
+fn settings_draft_rescale_reflows_preview_and_applies_flush_positions() {
+    let host = Arc::new(InMemorySettingsHost::new());
+    host.mutate_displays(|d| {
+        d.outputs = vec![
+            make_output("eDP-1", (0, 0), (2560, 1600, 120), true),
+            make_output("HDMI-A-1", (2560, 0), (3840, 2160, 120), false),
+        ];
+    });
+    let mut state = display_state_for(Arc::clone(&host));
+
+    state.update_display_draft("eDP-1", |o| o.scale_120 = 180);
+    let hdmi_draft = state
+        .display_draft_outputs
+        .iter()
+        .find(|o| o.name == "HDMI-A-1")
+        .expect("HDMI-A-1 draft");
+    assert_eq!((hdmi_draft.x, hdmi_draft.y), (1707, 0));
+
+    host.clear_recorded_monitor_commands();
+    state.apply_display_draft();
+    let cmds = host.recorded_monitor_commands();
+    assert!(cmds.iter().any(|cmd| matches!(
+        cmd,
+        kylver_protocol::ipc::MonitorCommand::Set {
+            name,
+            x: Some(1707),
+            y: Some(0),
+            ..
+        } if name == "HDMI-A-1"
+    )));
+    let applied_hdmi = host
+        .load_displays()
+        .outputs
+        .into_iter()
+        .find(|o| o.name == "HDMI-A-1")
+        .expect("HDMI-A-1 applied");
+    assert_eq!((applied_hdmi.x, applied_hdmi.y), (1707, 0));
+
+    state.revert_display_changes();
+    let reverted_hdmi = host
+        .load_displays()
+        .outputs
+        .into_iter()
+        .find(|o| o.name == "HDMI-A-1")
+        .expect("HDMI-A-1 reverted");
+    assert_eq!((reverted_hdmi.x, reverted_hdmi.y), (2560, 0));
+
+    for s120 in (126..=180).step_by(6) {
+        state.update_display_draft("eDP-1", |o| o.scale_120 = s120);
+        let edp = LogicalMonitorRect::from_output(&state.display_draft_outputs[0]);
+        assert_eq!(state.display_draft_outputs[1].x, edp.x + edp.width);
+    }
+    for s120 in (120..=180).rev().step_by(6) {
+        state.update_display_draft("eDP-1", |o| o.scale_120 = s120);
+        let edp = LogicalMonitorRect::from_output(&state.display_draft_outputs[0]);
+        assert_eq!(state.display_draft_outputs[1].x, edp.x + edp.width);
+    }
+    assert_eq!(state.display_draft_outputs[1].x, 2560);
+}
+
+#[test]
+fn settings_draft_preserves_deliberate_position_moves_and_ignores_inactive_edits() {
+    let host = Arc::new(InMemorySettingsHost::new());
+    host.mutate_displays(|d| {
+        let mut disabled = make_output("DP-2", (0, 0), (1920, 1080, 120), false);
+        disabled.enabled = false;
+        let mut mirrored = make_output("DP-3", (0, 0), (1920, 1080, 120), false);
+        mirrored.mirror_of = Some("eDP-1".to_owned());
+        d.outputs = vec![
+            make_output("eDP-1", (0, 0), (2560, 1600, 120), true),
+            make_output("HDMI-A-1", (2560, 0), (3840, 2160, 120), false),
+            disabled,
+            mirrored,
+        ];
+    });
+    let mut state = display_state_for(Arc::clone(&host));
+
+    state.update_display_draft("HDMI-A-1", |o| o.x = 3000);
+    state.update_display_draft("eDP-1", |o| o.scale_120 = 180);
+    assert_eq!(state.display_draft_outputs[1].x, 3000);
+
+    state.reset_display_draft();
+    state.update_display_draft("eDP-1", |o| {
+        o.scale_120 = 180;
+        o.x = 100;
+    });
+    assert_eq!(state.display_draft_outputs[1].x, 2560);
+
+    state.reset_display_draft();
+    state.update_display_draft("eDP-1", |o| o.scale_120 = 180);
+    assert_eq!(state.display_draft_outputs[1].x, 1707);
+    state.update_display_draft("HDMI-A-1", |o| o.x = 2560);
+    state.apply_display_draft();
+    let hdmi = host
+        .load_displays()
+        .outputs
+        .into_iter()
+        .find(|o| o.name == "HDMI-A-1")
+        .expect("HDMI-A-1");
+    assert_eq!(hdmi.x, 2560);
+
+    state.reset_display_draft();
+    state.update_display_draft("DP-2", |o| o.scale_120 = 180);
+    state.update_display_draft("DP-3", |o| o.scale_120 = 180);
+    assert_eq!(state.display_draft_outputs[1].x, 2560);
+}

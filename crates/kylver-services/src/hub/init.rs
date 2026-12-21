@@ -64,6 +64,7 @@ impl ServiceHub {
         let (initial, decorations) = startup.snapshot(&paths, seed);
         let inner = Arc::new(ServiceHubInner {
             state: RwLock::new(initial),
+            keybinds: RwLock::new(Vec::new()),
             subscribers: Mutex::new(Vec::new()),
             theme: startup.theme,
             decorations: Mutex::new(decorations),
