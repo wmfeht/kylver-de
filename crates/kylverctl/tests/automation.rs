@@ -1,0 +1,351 @@
+// SPDX-License-Identifier: MIT
+
+use std::fs::{Permissions, set_permissions};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+use kylver_protocol::automation::{Limits, MAX_REQUEST_BYTES};
+use serde_json::{Value, json};
+
+fn command(path: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_kylverctl"));
+    command
+        .env("KYLVER_BROKER_SOCKET", path)
+        .env("KYLVER_SOCKET", "/unreachable");
+    command
+}
+
+fn broker(
+    handler: impl FnOnce(&mut BufReader<UnixStream>) + Send + 'static,
+) -> (tempfile::TempDir, std::thread::JoinHandle<()>) {
+    let dir = tempfile::tempdir().expect("socket directory");
+    set_permissions(dir.path(), Permissions::from_mode(0o700)).expect("runtime mode");
+    let path = dir.path().join("broker.sock");
+    let listener = UnixListener::bind(&path).expect("bind");
+    set_permissions(&path, Permissions::from_mode(0o600)).expect("socket mode");
+    let handle = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().expect("accept");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
+        handler(&mut BufReader::new(stream));
+    });
+    (dir, handle)
+}
+
+fn line(input: &mut impl BufRead) -> Value {
+    let mut buf = String::new();
+    input.read_line(&mut buf).expect("frame");
+    serde_json::from_str(&buf).expect("JSON")
+}
+
+fn hello() -> Value {
+    json!({"id":1,"ok":true,"version":1,"session":"s1","limits": Limits::default(),"environment":"live","isolation":"local-unconfined","max_outcome_strength":"accepted","granted":[],"expires_in_s":120,"delivery_modes":[]})
+}
+
+fn reply(socket: &mut BufReader<UnixStream>, reply: Value) {
+    writeln!(socket.get_mut(), "{reply}").expect("reply");
+}
+
+fn closed(socket: &mut BufReader<UnixStream>) {
+    assert_eq!(socket.read(&mut [0; 1]).expect("EOF"), 0);
+}
+
+#[test]
+fn flushes_each_reply_preserves_refusal_and_discards_trailing_partial_line() {
+    let (dir, server) = broker(|socket| {
+        assert_eq!(
+            line(socket),
+            json!({"id":1,"op":"hello","version":1,"dry_run":true,"journal":true})
+        );
+        reply(socket, hello());
+        let action = line(socket);
+        assert_eq!(action["dry_run"], true);
+        reply(socket, json!({"id":2,"ok":false,"error":{"code":"denied"}}));
+        closed(socket);
+    });
+    let mut child = command(&dir.path().join("broker.sock"))
+        .args(["drive", "--stdio", "--dry-run", "--journal"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("start");
+    let mut input = child.stdin.take().expect("stdin");
+    let mut output = BufReader::new(child.stdout.take().expect("stdout"));
+    writeln!(input, "malformed").expect("invalid");
+    assert_eq!(line(&mut output)["error"]["code"], "malformed_frame");
+    writeln!(
+        input,
+        "{}",
+        json!({"id":1,"op":"hello","version":1,"dry_run":false})
+    )
+    .expect("hello");
+    assert_eq!(line(&mut output), hello());
+    writeln!(input, "{}", json!({"id":2,"op":"ui.act","dry_run":false})).expect("action");
+    assert_eq!(line(&mut output)["error"]["code"], "denied");
+    write!(input, "{}", json!({"id":3,"op":"ui.act"})).expect("partial");
+    drop(input);
+    assert!(child.wait().expect("wait").success());
+    server.join().expect("server");
+}
+
+#[test]
+fn rejects_incompatible_versions_and_overflow_before_delivery() {
+    for (frame, code) in [
+        (vec![b' '; MAX_REQUEST_BYTES + 1], "frame_too_large"),
+        (
+            b"{\"id\":1,\"op\":\"hello\",\"version\":2}\n".to_vec(),
+            "unsupported_version",
+        ),
+    ] {
+        let (dir, server) = broker(closed);
+        let mut child = command(&dir.path().join("broker.sock"))
+            .args(["drive", "--stdio"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("start");
+        child
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(&frame)
+            .expect("send");
+        let out = child.wait_with_output().expect("wait");
+        assert!(!out.status.success());
+        assert_eq!(line(&mut &out.stdout[..])["error"]["code"], code);
+        server.join().expect("server");
+    }
+}
+
+#[test]
+fn ephemeral_verb_uses_explicit_socket_and_no_ambient_compositor() {
+    let (dir, server) = broker(|socket| {
+        let request = line(socket);
+        assert_eq!(request["request"], json!(["audio.inspect"]));
+        reply(socket, hello());
+        assert_eq!(
+            line(socket),
+            json!({"id":2,"op":"ui.inspect","scope":"audio.default_output"})
+        );
+        reply(socket, json!({"id":2,"ok":true,"muted":true}));
+    });
+    let out = command(Path::new("/unreachable"))
+        .args([
+            "drive",
+            "inspect",
+            r#"{"scope":"audio.default_output"}"#,
+            "--request",
+            "audio.inspect",
+            "--socket",
+        ])
+        .arg(dir.path().join("broker.sock"))
+        .output()
+        .expect("inspect");
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(line(&mut &out.stdout[..])["muted"], true);
+    server.join().expect("server");
+}
+
+#[test]
+fn no_replay_or_reconnect_on_broker_loss() {
+    let (dir, server) = broker(|socket| {
+        let _ = line(socket);
+        reply(socket, hello());
+        let action = line(socket);
+        assert_eq!(action["op"], "ui.act");
+        assert_eq!(action["request_id"], "one-shot");
+    });
+    let out = command(&dir.path().join("broker.sock"))
+        .args(["drive", "act", r#"{"action":"set_muted","value":true}"#])
+        .output()
+        .expect("action");
+    assert!(!out.status.success());
+    let failure: Value = serde_json::from_slice(&out.stdout).expect("one reply");
+    assert_eq!(failure["error"]["code"], "unavailable");
+    assert_eq!(failure["status"], "unknown");
+    assert_eq!(failure["id"], 2);
+    assert_eq!(failure["request_id"], "one-shot");
+    assert!(failure.get("delivered").is_none());
+    server.join().expect("server");
+}
+
+#[test]
+fn stdio_broker_loss_reports_unknown_and_stops_before_queued_action() {
+    let (dir, server) = broker(|socket| {
+        let _ = line(socket);
+        reply(socket, hello());
+        assert_eq!(line(socket)["request_id"], "mute-1");
+        socket
+            .get_mut()
+            .shutdown(std::net::Shutdown::Write)
+            .expect("disconnect");
+        closed(socket);
+    });
+    let mut child = command(&dir.path().join("broker.sock"))
+        .args(["drive", "--stdio"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("start");
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(
+            br#"{"id":1,"op":"hello","version":1}
+{"id":7,"op":"ui.act","request_id":"mute-1","action":"set_muted","value":true}
+{"id":8,"op":"ui.act","request_id":"mute-2","action":"set_muted","value":false}
+"#,
+        )
+        .expect("send");
+    let out = child.wait_with_output().expect("wait");
+    assert!(!out.status.success());
+    let mut frames = out.stdout.as_slice();
+    assert_eq!(line(&mut frames), hello());
+    let failure = line(&mut frames);
+    assert_eq!(failure["error"]["code"], "unavailable");
+    assert_eq!(failure["status"], "unknown");
+    assert_eq!(failure["id"], 7);
+    assert_eq!(failure["request_id"], "mute-1");
+    assert!(frames.is_empty());
+    server.join().expect("server");
+}
+
+#[test]
+fn rejected_before_transmission_has_no_uncertain_outcome() {
+    let (dir, server) = broker(|socket| {
+        let _ = line(socket);
+        let mut limited = hello();
+        limited["limits"]["max_request_bytes"] = json!(24);
+        reply(socket, limited);
+        closed(socket);
+    });
+    let out = command(&dir.path().join("broker.sock"))
+        .args([
+            "drive",
+            "act",
+            r#"{"request_id":"m1","action":"set_muted","value":true}"#,
+        ])
+        .output()
+        .expect("action");
+    assert!(!out.status.success());
+    let failure: Value = serde_json::from_slice(&out.stdout).expect("one reply");
+    assert_eq!(failure["error"]["code"], "frame_too_large");
+    assert_eq!(failure["request_id"], "m1");
+    assert_eq!(failure["delivered"], false);
+    assert!(failure.get("status").is_none());
+    server.join().expect("server");
+}
+
+#[test]
+fn doctor_reports_scoped_coverage_and_omits_free_form_extras() {
+    let (dir, server) = broker(|socket| {
+        assert_eq!(line(socket), json!({"id":1,"op":"hello","version":1}));
+        reply(socket, hello());
+        assert_eq!(line(socket), json!({"id":2,"op":"doctor.automation"}));
+        let windows: Vec<_>=["complete","frame-only","ambiguous","unreachable"].into_iter().enumerate().map(|(i,coverage)|json!({
+            "ref":format!("w{i}"),"app_id":"Chromium","provider":"atspi","coverage":coverage,"bounds_usable":i==0,"paths":["semantic"],"title":"canary"
+        })).collect();
+        reply(
+            socket,
+            json!({"id":2,"ok":true,"version":1,"isolation":"local-unconfined","granted":["inspect"],"expires_in_s":30,"atspi_bus":true,"atspi_registry":true,"delivery_modes":["handle"],"max_inline_png_bytes":49152,"private_exports":false,"foreground_input":false,"physical_abort":false,"windows":windows,"secret":"canary"}),
+        );
+    });
+    let out = command(&dir.path().join("broker.sock"))
+        .args(["doctor", "--automation", "--strict", "--json"])
+        .output()
+        .expect("doctor");
+    assert!(!out.status.success());
+    let report: Value = serde_json::from_slice(&out.stdout).expect("report");
+    assert_eq!(report["overall"], "warn");
+    assert_eq!(report["checks"].as_array().expect("checks").len(), 6);
+    assert_eq!(report["automation"]["windows"][2]["coverage"], "ambiguous");
+    assert!(!report.to_string().contains("canary"));
+    assert!(
+        report
+            .to_string()
+            .contains("--force-renderer-accessibility")
+    );
+    server.join().expect("server");
+}
+
+#[test]
+fn doctor_distinguishes_stopped_service_from_invalid_permissions_and_protocol() {
+    let (dir, server) = broker(|socket| {
+        let _ = line(socket);
+        let mut invalid = hello();
+        invalid["version"] = json!(42);
+        reply(socket, invalid);
+    });
+    let path = dir.path().join("broker.sock");
+    let doctor = |path: &Path| {
+        command(path)
+            .args(["doctor", "--automation", "--json"])
+            .output()
+            .expect("doctor")
+    };
+    let missing = doctor(&dir.path().join("missing.sock"));
+    assert!(missing.status.success());
+    set_permissions(&path, Permissions::from_mode(0o666)).expect("public");
+    assert!(!doctor(&path).status.success());
+    set_permissions(&path, Permissions::from_mode(0o600)).expect("private");
+    assert!(!doctor(&path).status.success());
+    server.join().expect("server");
+}
+
+#[test]
+fn closed_broker_terminates_even_while_stdin_is_idle() {
+    let (dir, server) = broker(|socket| {
+        let _ = line(socket);
+        reply(socket, hello());
+    });
+    let mut child = command(&dir.path().join("broker.sock"))
+        .args(["drive", "--stdio"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start");
+    let mut input = child.stdin.take().expect("stdin");
+    writeln!(input, "{}", json!({"id":1,"op":"hello","version":1})).expect("hello");
+    let mut output = BufReader::new(child.stdout.take().expect("stdout"));
+    assert_eq!(line(&mut output), hello());
+    server.join().expect("server");
+    for _ in 0..100 {
+        if let Some(status) = child.try_wait().expect("status") {
+            assert!(!status.success());
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(input);
+    let _ = child.kill();
+    let _ = child.wait();
+    panic!("broker loss should close idle session");
+}
+
+#[test]
+fn mismatched_reply_id_is_fatal() {
+    let (dir, server) = broker(|socket| {
+        let _ = line(socket);
+        let mut mismatch = hello();
+        mismatch["id"] = json!(10);
+        reply(socket, mismatch);
+        closed(socket);
+    });
+    let out = command(&dir.path().join("broker.sock"))
+        .args(["drive", "snapshot"])
+        .output()
+        .expect("snapshot");
+    assert!(!out.status.success());
+    assert_eq!(
+        line(&mut &out.stdout[..])["error"]["code"],
+        "malformed_frame"
+    );
+    server.join().expect("server");
+}

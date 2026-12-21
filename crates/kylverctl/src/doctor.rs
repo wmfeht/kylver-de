@@ -7,6 +7,7 @@
 //! are 100% hermetic in `TempDir`-backed unit tests without probing the host operating system.
 
 mod assets_config;
+pub mod automation;
 mod binaries;
 mod compositor_ipc;
 mod hardware_seat;
@@ -107,6 +108,7 @@ impl DoctorCheck {
 /// Aggregate diagnostic report returned by [`run_doctor`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DoctorReport {
+    automation: Option<Box<kylver_protocol::automation::DoctorAutomationReport>>,
     /// Worst [`CheckStatus`] across all checks (`Fail` > `Warn` > `Pass`).
     pub overall: CheckStatus,
     /// Ordered list of individual diagnostic check outcomes.
@@ -123,7 +125,11 @@ impl DoctorReport {
             .map(|check| check.status)
             .max()
             .unwrap_or(CheckStatus::Pass);
-        Self { overall, checks }
+        Self {
+            overall,
+            checks,
+            automation: None,
+        }
     }
 
     /// Computes the process [`ExitCode`] according to the strictness policy:
@@ -145,6 +151,9 @@ impl DoctorReport {
     #[must_use]
     pub fn to_json_value(&self) -> Value {
         let mut obj = Map::new();
+        if let Some(report) = &self.automation {
+            obj.insert("automation".into(), serde_json::json!(report));
+        }
         obj.insert(
             "overall".to_owned(),
             Value::String(self.overall.as_str().to_owned()),
@@ -172,6 +181,7 @@ impl DoctorReport {
 /// and variable inside a `TempDir` so diagnostic logic never inspects the host OS.
 #[derive(Debug, Clone)]
 pub struct DoctorContext {
+    pub broker_path: Option<PathBuf>,
     /// Directories searched for required and optional executables (typically `$PATH`).
     pub path_dirs: Vec<PathBuf>,
     /// Value of `$XDG_RUNTIME_DIR`, if set and non-empty.
@@ -234,6 +244,7 @@ impl DoctorContext {
         let display = read_non_empty_string("DISPLAY");
         let kylver_socket_env = read_non_empty_path("KYLVER_SOCKET");
 
+        let broker_path = crate::drive::socket_path(socket_override.clone());
         let socket_path = socket_override.unwrap_or_else(|| {
             kylver_socket_env.clone().unwrap_or_else(|| {
                 socket_path_for_display(xdg_runtime_dir.as_deref(), wayland_display.as_deref())
@@ -245,6 +256,7 @@ impl DoctorContext {
         let dbus_service_dirs = dbus_service_dirs(&xdg_env);
 
         Self {
+            broker_path,
             path_dirs,
             xdg_runtime_dir,
             wayland_display,

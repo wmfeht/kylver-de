@@ -655,6 +655,7 @@ fn offline_doctor_context(base: &Path) -> DoctorContext {
     .expect("notif dbus");
 
     DoctorContext {
+        broker_path: None,
         path_dirs: vec![bin_dir],
         xdg_runtime_dir: Some(runtime_dir.clone()),
         wayland_display: None,
@@ -692,6 +693,7 @@ fn execute_doctor_strict_and_json_round_trip() {
     let mut out = Vec::new();
     let mut err = Vec::new();
     let normal = DoctorOptions {
+        automation: false,
         strict: false,
         json: false,
     };
@@ -704,6 +706,7 @@ fn execute_doctor_strict_and_json_round_trip() {
     let mut out_strict = Vec::new();
     let mut err_strict = Vec::new();
     let strict_json = DoctorOptions {
+        automation: false,
         strict: true,
         json: true,
     };
