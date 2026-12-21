@@ -346,6 +346,8 @@ pub enum CaptureAction {
         /// Optional explicit output file path (defaults to `$XDG_PICTURES_DIR/Screenshots/...`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         save_path: Option<String>,
+        #[serde(default)]
+        annotate: bool,
     },
     /// Start a hardware-accelerated (NVENC/VAAPI/libx264) compositor video recording.
     RecordStart {
@@ -448,6 +450,8 @@ pub enum CaptureEventPayload {
         height: u32,
         /// Whether the PNG image was also copied to the Wayland clipboard.
         copied_to_clipboard: bool,
+        #[serde(default)]
+        annotate: bool,
     },
     /// A screen recording started successfully.
     RecordingStarted {

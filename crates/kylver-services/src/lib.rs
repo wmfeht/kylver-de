@@ -63,17 +63,18 @@ pub use clock::{
 pub use compositor::{KylverCompositorSnapshot, layout_icon_for, primary_output_summary};
 pub use config::{
     AudioPreferencesConfig, BarBackgroundMode, BarConfig, BarDisplayMode, BarEdge, BarLayoutConfig,
-    BarPosition, BarZone, DEFAULT_DPMS_SECS, DEFAULT_FLOATING_MARGIN_X, DEFAULT_FLOATING_MARGIN_Y,
-    DEFAULT_IDLE_DIM_PERCENT, DEFAULT_LAUNCHER_BACKDROP_DIM, DEFAULT_LAUNCHER_TOP_INSET_PX,
-    DEFAULT_MAX_RECENT, DEFAULT_POWER_CHARGE_LIMIT_PCT, DEFAULT_SCROLLBAR_HOVER_WIDTH,
-    DEFAULT_SUSPEND_SECS, DEFAULT_WORKSPACE_COUNT, ExtensionsConfig, GeneralConfig, IdleConfig,
-    LauncherConfig, LauncherLayout, LidCloseAction, LockConfig, LockScreenConfig,
-    MAX_BAR_HEIGHT_SCALE, MAX_FLOATING_MARGIN, MAX_IDLE_DIM_PERCENT, MAX_IDLE_TIMEOUT_SECS,
-    MAX_LAUNCHER_BACKDROP_DIM, MAX_LAUNCHER_TOP_INSET_PX, MAX_POWER_CHARGE_LIMIT_PCT,
-    MAX_RECENT_LIMIT, MAX_SCROLLBAR_HOVER_WIDTH, MAX_WORKSPACE_COUNT, MIN_BAR_HEIGHT_SCALE,
-    MIN_IDLE_DIM_PERCENT, MIN_POWER_CHARGE_LIMIT_PCT, MIN_SCROLLBAR_HOVER_WIDTH,
-    MIN_WORKSPACE_COUNT, PinnedLayout, PowerButtonAction, PowerPolicyConfig, PowerTriggerAction,
-    SYSTEM_SHELL_CONFIG_PATH, ScrollbarsConfig, ShellConfig, SystemBellMode, clamp_workspace_count,
+    BarPosition, BarZone, CaptureConfig, DEFAULT_ANNOTATE_COMMAND, DEFAULT_DPMS_SECS,
+    DEFAULT_FLOATING_MARGIN_X, DEFAULT_FLOATING_MARGIN_Y, DEFAULT_IDLE_DIM_PERCENT,
+    DEFAULT_LAUNCHER_BACKDROP_DIM, DEFAULT_LAUNCHER_TOP_INSET_PX, DEFAULT_MAX_RECENT,
+    DEFAULT_POWER_CHARGE_LIMIT_PCT, DEFAULT_SCROLLBAR_HOVER_WIDTH, DEFAULT_SUSPEND_SECS,
+    DEFAULT_WORKSPACE_COUNT, ExtensionsConfig, GeneralConfig, IdleConfig, LauncherConfig,
+    LauncherLayout, LidCloseAction, LockConfig, LockScreenConfig, MAX_BAR_HEIGHT_SCALE,
+    MAX_FLOATING_MARGIN, MAX_IDLE_DIM_PERCENT, MAX_IDLE_TIMEOUT_SECS, MAX_LAUNCHER_BACKDROP_DIM,
+    MAX_LAUNCHER_TOP_INSET_PX, MAX_POWER_CHARGE_LIMIT_PCT, MAX_RECENT_LIMIT,
+    MAX_SCROLLBAR_HOVER_WIDTH, MAX_WORKSPACE_COUNT, MIN_BAR_HEIGHT_SCALE, MIN_IDLE_DIM_PERCENT,
+    MIN_POWER_CHARGE_LIMIT_PCT, MIN_SCROLLBAR_HOVER_WIDTH, MIN_WORKSPACE_COUNT, PinnedLayout,
+    PowerButtonAction, PowerPolicyConfig, PowerTriggerAction, SYSTEM_SHELL_CONFIG_PATH,
+    ScrollbarsConfig, ShellConfig, SystemBellMode, clamp_workspace_count,
     default_shell_config_path, is_bar_widget_mounted, kylver_cache_dir, kylver_config_dir,
     kylver_state_dir, merge_toml_tables, shell_config_layers_for_env,
 };
@@ -217,8 +218,9 @@ pub use tz::{
 };
 
 pub use hub::{
-    CaptureServiceSnapshot, RecentCaptureEntry, ServiceHub, ServicePaths, ServiceSlice,
-    ShellDecorationSnapshot, ShellSnapshot, SliceRevisions, resolve_shell_decoration_from_roots,
+    CaptureServiceSnapshot, RecentCaptureEntry, SCREENSHOT_ANNOTATE_ACTION_KEY, ServiceHub,
+    ServicePaths, ServiceSlice, ShellDecorationSnapshot, ShellSnapshot, SliceRevisions,
+    annotated_output_path, build_annotate_command, resolve_shell_decoration_from_roots,
 };
 
 /// Errors returned by `kylver-services` operations.

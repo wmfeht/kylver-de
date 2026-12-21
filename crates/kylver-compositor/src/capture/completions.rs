@@ -50,6 +50,7 @@ impl CaptureManager {
                 hdr_path,
                 width,
                 height,
+                annotate,
                 ..
             } => {
                 self.last_screenshot_path = Some(path.clone());
@@ -59,6 +60,7 @@ impl CaptureManager {
                     width,
                     height,
                     copied_to_clipboard,
+                    annotate,
                 })
             }
             AsyncCaptureCompletion::RecordingFinished {

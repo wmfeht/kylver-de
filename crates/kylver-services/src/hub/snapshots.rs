@@ -344,6 +344,9 @@ impl ServiceHub {
                     if *snap.notifications != notifications {
                         snap.notifications = Arc::new(notifications);
                         changed.push(ServiceSlice::Notifications);
+                        if snap.capture.prune_notification_paths(&snap.notifications) {
+                            changed.push(ServiceSlice::Capture);
+                        }
                     }
                     changed
                 });

@@ -38,6 +38,23 @@ fn screenshot_region_and_output_options() {
                 include_cursor: true,
                 copy_to_clipboard: false,
                 save_path: Some("/tmp/out.png".to_owned()),
+                annotate: false,
+            },
+        },
+    );
+}
+
+#[test]
+fn screenshot_annotate_flag() {
+    assert_request(
+        &["capture", "screenshot", "--annotate"],
+        ControlRequest::Capture {
+            action: CaptureAction::Screenshot {
+                target: CaptureTarget::FullScreen,
+                include_cursor: false,
+                copy_to_clipboard: true,
+                save_path: None,
+                annotate: true,
             },
         },
     );

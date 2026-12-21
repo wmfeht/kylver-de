@@ -160,6 +160,7 @@ pub(super) fn fullscreen_png(
             include_cursor: false,
             copy_to_clipboard: false,
             save_path: Some(png_path.to_string_lossy().into_owned()),
+            annotate: false,
         })
         .expect("queue screenshot");
     process(server, gpu, Some(target));
@@ -251,6 +252,7 @@ pub(super) fn assert_frozen_crop(server: &mut Server, gpu: &mut Gpu) {
             include_cursor: false,
             copy_to_clipboard: false,
             save_path: Some(png_path.to_string_lossy().into_owned()),
+            annotate: false,
         })
         .expect("queue region screenshot against frozen frame");
     process(server, gpu, None);

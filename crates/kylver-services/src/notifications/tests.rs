@@ -517,3 +517,53 @@ fn service_update_config_at_resumes_paused_timers_relative_to_virtual_now() {
     let expired = svc.expire_due_at(t_resume + Duration::from_secs(3));
     assert_eq!(expired, vec![outcome.id]);
 }
+
+#[test]
+fn load_persisted_strips_annotate_action_and_marks_dirty() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cfg = NotificationsConfig {
+        persist_history: true,
+        ..NotificationsConfig::default()
+    };
+    let paths = NotificationPaths::from_dir(dir.path());
+    let mut store = NotificationStore::new(cfg.clone(), paths.clone());
+    let resolver = NotificationImageResolver::with_roots_and_cache(
+        Vec::new(),
+        Some(Vec::new()),
+        dir.path().join("cache"),
+    );
+    store.ingest(
+        IncomingNotification {
+            app_name: "Kylver Capture".to_owned(),
+            summary: "Screenshot Saved".to_owned(),
+            body: "shot.png".to_owned(),
+            actions: vec![
+                "default".to_owned(),
+                "Open".to_owned(),
+                crate::SCREENSHOT_ANNOTATE_ACTION_KEY.to_owned(),
+                "Annotate".to_owned(),
+            ],
+            ..IncomingNotification::default()
+        },
+        &resolver,
+        Instant::now(),
+    );
+    store.flush_persistence().expect("flush history");
+
+    let mut reloaded = NotificationStore::new(cfg, paths.clone());
+    assert!(reloaded.has_pending_persistence());
+    let snap = reloaded.snapshot();
+    assert_eq!(snap.history.len(), 1);
+    let keys: Vec<&str> = snap.history[0]
+        .actions
+        .iter()
+        .map(|a| a.key.as_str())
+        .collect();
+    assert_eq!(keys, vec!["default"]);
+
+    reloaded
+        .flush_persistence()
+        .expect("rewrite stripped history");
+    let raw = std::fs::read_to_string(paths.history_path.expect("history path")).expect("read");
+    assert!(!raw.contains(crate::SCREENSHOT_ANNOTATE_ACTION_KEY));
+}

@@ -354,6 +354,7 @@ fn apply_capture_fixture(hub: &ServiceHub, profile: FixtureProfile) {
             width: 2560,
             height: 1440,
             copied_to_clipboard: true,
+            annotate: false,
         });
         hub.record_capture_event(CaptureEventPayload::RecordingStopped {
             path: "/tmp/kylver-demo-1035.mp4".to_owned(),

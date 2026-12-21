@@ -178,6 +178,7 @@ fn hdr_popover_snapshot_and_screenshot_saved_hdr_path_round_trip() {
         width: 3840,
         height: 2160,
         copied_to_clipboard: true,
+        annotate: true,
     };
     assert_round_trip(&event);
 
@@ -194,6 +195,7 @@ fn hdr_popover_snapshot_and_screenshot_saved_hdr_path_round_trip() {
             width: 800,
             height: 600,
             copied_to_clipboard: false,
+            annotate: false,
         }
     );
 }

@@ -248,6 +248,7 @@ pub(super) fn capture(control_sock: &Path, shot_path: &Path) {
                 include_cursor: false,
                 copy_to_clipboard: true,
                 save_path: Some(shot_path.to_string_lossy().into_owned()),
+                annotate: false,
             },
         },
     )

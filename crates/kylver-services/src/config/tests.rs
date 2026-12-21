@@ -411,3 +411,30 @@ fn assert_finite_bar_fallbacks(bar: &BarConfig) {
     assert_eq!(bar.floating_margin_x, DEFAULT_FLOATING_MARGIN_X);
     assert_eq!(bar.floating_margin_y, DEFAULT_FLOATING_MARGIN_Y);
 }
+
+#[test]
+fn parses_and_normalizes_capture_annotate_command() {
+    let defaults = ShellConfig::from_toml_str("").expect("default config");
+    assert_eq!(defaults.capture.annotate_command, DEFAULT_ANNOTATE_COMMAND);
+
+    let custom = ShellConfig::from_toml_str(
+        r#"
+[capture]
+annotate_command = "  swappy -f {input} -o {output}  "
+"#,
+    )
+    .expect("custom capture config");
+    assert_eq!(
+        custom.capture.annotate_command,
+        "swappy -f {input} -o {output}"
+    );
+
+    let blank = ShellConfig::from_toml_str(
+        r#"
+[capture]
+annotate_command = "   "
+"#,
+    )
+    .expect("blank capture config");
+    assert_eq!(blank.capture.annotate_command, DEFAULT_ANNOTATE_COMMAND);
+}

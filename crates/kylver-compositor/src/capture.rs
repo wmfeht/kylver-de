@@ -111,6 +111,7 @@ struct PendingScreenshot {
     include_cursor: bool,
     copy_to_clipboard: bool,
     save_path: PathBuf,
+    annotate: bool,
 }
 
 struct ScreencopyFrameSpec {
@@ -132,6 +133,7 @@ enum AsyncCaptureCompletion {
         width: u32,
         height: u32,
         png_bytes: Option<Vec<u8>>,
+        annotate: bool,
     },
     RecordingFinished {
         path: String,
@@ -316,6 +318,7 @@ impl CaptureManager {
                 include_cursor,
                 copy_to_clipboard,
                 save_path,
+                annotate,
             } => {
                 let (region, only_window) =
                     resolve_target_region(target, env.output_size, env.windows, false)?;
@@ -327,6 +330,7 @@ impl CaptureManager {
                     include_cursor,
                     copy_to_clipboard,
                     save_path,
+                    annotate,
                 }));
             }
             CaptureAction::RecordStop => return self.stop_recording(),
