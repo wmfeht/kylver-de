@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 
+mod config_banner;
+
 use std::sync::Arc;
 
 use kylver_services::{LidCloseAction, PowerButtonAction, ShellConfig};

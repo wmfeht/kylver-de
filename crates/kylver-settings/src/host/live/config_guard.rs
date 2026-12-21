@@ -294,17 +294,33 @@ impl LiveSettingsHost {
         }
     }
 
-    pub(super) fn guard_config_write(&self, kind: ConfigFileKind) -> HostResult {
+    pub(in crate::host) fn guard_config_write(&self, kind: ConfigFileKind) -> HostResult {
         let Some(path) = self.config_file_path(kind) else {
             return Ok(());
         };
         let status = inspect_config_file(kind, &path);
         let guard_err = status.write_guard_error(kind);
-        self.record_config_status(kind, status);
+        self.record_user_config_status(kind, &path, status);
         if let Some(err) = guard_err {
             return Err(err);
         }
         Ok(())
+    }
+
+    fn record_user_config_status(
+        &self,
+        kind: ConfigFileKind,
+        user_path: &Path,
+        status: ConfigFileStatus,
+    ) {
+        let mut cache = self
+            .config_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if should_preserve_shell_layer_error(kind, user_path, &status, &cache.health) {
+            return;
+        }
+        cache.health.set(kind, status);
     }
 
     pub(super) fn backup_and_reset_config_impl(&self, kind: ConfigFileKind) -> HostResult<String> {
@@ -384,6 +400,23 @@ pub(in crate::host) fn backup_and_reset_config(
     kind: ConfigFileKind,
 ) -> HostResult<String> {
     host.backup_and_reset_config_impl(kind)
+}
+
+fn should_preserve_shell_layer_error(
+    kind: ConfigFileKind,
+    user_path: &Path,
+    status: &ConfigFileStatus,
+    health: &ConfigHealth,
+) -> bool {
+    if kind != ConfigFileKind::Shell {
+        return false;
+    }
+    if status.is_error() {
+        return false;
+    }
+    health
+        .error_for(ConfigFileKind::Shell)
+        .is_some_and(|(err_path, _)| err_path != user_path)
 }
 
 fn inspect_config_file(kind: ConfigFileKind, path: &Path) -> ConfigFileStatus {

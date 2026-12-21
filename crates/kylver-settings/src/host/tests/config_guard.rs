@@ -275,6 +275,63 @@ fn backup_and_reset_refuses_to_reset_healthy_user_shell_for_malformed_system_lay
 }
 
 #[test]
+fn guard_config_write_preserves_malformed_system_shell_layer_across_failing_reset() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let sys_dir = tmp.path().join("system");
+    let cfg_dir = tmp.path().join("config");
+    fs::create_dir_all(&sys_dir).expect("mkdir system");
+    fs::create_dir_all(&cfg_dir).expect("mkdir config");
+
+    let sys_shell = sys_dir.join("shell.toml");
+    let user_shell = cfg_dir.join("shell.toml");
+    let kb_path = cfg_dir.join("keybinds.toml");
+    let sys_broken = "[bar]\nfloating = true\n[unfinished\n";
+    let user_valid = "[bar]\nfloating = false\nfloating_margin_x = 31.0\n";
+    let kb_broken = "resize_step_px = 32\n[unfinished\n";
+    fs::write(&sys_shell, sys_broken).expect("write malformed system shell.toml");
+    fs::write(&user_shell, user_valid).expect("write valid user shell.toml");
+    fs::write(&kb_path, kb_broken).expect("write malformed keybinds.toml");
+
+    let mut paths = ServicePaths::in_dir(tmp.path());
+    paths.system_shell_configs = vec![sys_shell.clone()];
+    let host = LiveSettingsHost::with_service_paths(
+        paths,
+        Some(kb_path.clone()),
+        tmp.path().join("missing.sock"),
+        None,
+    );
+
+    let _ = host.shell_config();
+    assert_eq!(
+        host.config_health()
+            .error_for(ConfigFileKind::Shell)
+            .map(|(p, _)| p.to_path_buf()),
+        Some(sys_shell.clone())
+    );
+
+    host.guard_config_write(ConfigFileKind::Shell)
+        .expect("healthy user shell.toml passes write guard");
+    assert_eq!(
+        host.config_health()
+            .error_for(ConfigFileKind::Shell)
+            .map(|(p, _)| p.to_path_buf()),
+        Some(sys_shell.clone())
+    );
+
+    let err = host
+        .reset_defaults(None)
+        .expect_err("malformed keybinds.toml must block reset_defaults(None)");
+    assert!(err.contains("keybinds.toml"), "{err}");
+    assert_eq!(
+        host.config_health()
+            .error_for(ConfigFileKind::Shell)
+            .map(|(p, _)| p.to_path_buf()),
+        Some(sys_shell)
+    );
+    assert_files_match(&[(&user_shell, user_valid), (&kb_path, kb_broken)]);
+}
+
+#[test]
 fn reset_defaults_all_guards_shell_and_keybinds_before_mutating_files() {
     let tmp = tempfile::TempDir::new().expect("tempdir");
     let (host, paths, kb_path) = make_live_host(tmp.path());

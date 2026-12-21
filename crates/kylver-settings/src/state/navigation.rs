@@ -249,17 +249,13 @@ impl SettingsPage {
             | Self::Launcher
             | Self::Notifications
             | Self::Extensions
+            | Self::Audio
             | Self::PowerLock => &[ConfigFileKind::Shell],
             Self::Keybinds => &[ConfigFileKind::Keybinds],
             Self::Input => &[ConfigFileKind::Input],
             Self::AppSync => &[ConfigFileKind::Sync],
-            Self::System => &[ConfigFileKind::Shell, ConfigFileKind::Keybinds],
-            Self::Displays
-            | Self::Audio
-            | Self::Network
-            | Self::Bluetooth
-            | Self::Startup
-            | Self::About => &[],
+            Self::System | Self::About => &[ConfigFileKind::Shell, ConfigFileKind::Keybinds],
+            Self::Displays | Self::Network | Self::Bluetooth | Self::Startup => &[],
         }
     }
 
