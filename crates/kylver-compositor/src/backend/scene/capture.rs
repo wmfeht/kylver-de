@@ -7,7 +7,7 @@ use kylver_gpu::{
     CaptureBlitReport, CaptureCropRect, CaptureReadbackF16Result, CaptureReadbackResult,
     CaptureSlotTicket, DRM_FORMAT_ABGR8888, DRM_FORMAT_XBGR2101010, GpuError,
     HdrCaptureTonemapParams, MappedCaptureFrame, MemfdPanelHost, OutputTargetEncoding,
-    ScanoutDmabufDesc, SceneFrame, SceneLoadOp, SceneResources, fourcc_to_client_format,
+    ScanoutDmabufDesc, SceneFrame, SceneItem, SceneLoadOp, SceneResources, fourcc_to_client_format,
     is_hdr_capture_dmabuf_fourcc,
 };
 use smithay::{
@@ -748,6 +748,16 @@ impl StageBSceneHost {
         Ok(ticket)
     }
 
+    fn upload_software_cursor_for_viewport(
+        &mut self,
+        ctx: &kylver_gpu::VulkanHostContext,
+        state: &KylverState,
+        scene_scale: f32,
+    ) -> Result<(u32, u32, i32, i32), GpuError> {
+        let icon = resolve_frame_software_cursor_icon(state, self.ssd_hover.cursor_icon());
+        self.ensure_software_cursor_uploaded(ctx, state, (icon, scale_to_scale_120(scene_scale)))
+    }
+
     fn encode_software_cursor_overlay(
         &mut self,
         state: &KylverState,
@@ -758,12 +768,7 @@ impl StageBSceneHost {
         let ctx = panel_host.context();
         let max_dim = ctx.device().limits().max_texture_dimension_2d;
         let vp = OutputSceneViewport::resolve(state, req.spec, max_dim);
-        let icon = resolve_frame_software_cursor_icon(state, self.ssd_hover.cursor_icon());
-        let metrics = self.ensure_software_cursor_uploaded(
-            ctx,
-            state,
-            (icon, scale_to_scale_120(vp.scene_scale)),
-        )?;
+        let metrics = self.upload_software_cursor_for_viewport(ctx, state, vp.scene_scale)?;
         self.encode_shm_async_with_cursor_overlay(
             state,
             panel_host,
@@ -800,11 +805,6 @@ impl StageBSceneHost {
                 );
                 if !synced.active_dmabuf_ids.is_empty() {
                     return Ok(None);
-                }
-                if synced.surfaces.is_empty() {
-                    return self
-                        .encode_software_cursor_overlay(state, panel_host, src, req)
-                        .map(Some);
                 }
                 self.encode_shm_async_with_cursor_overlay(
                     state,
@@ -898,6 +898,45 @@ impl StageBSceneHost {
         )
     }
 
+    fn push_surface_cursor_items(
+        items: &mut Vec<SceneItem<'_>>,
+        state: &KylverState,
+        target: (OutputRenderTargetSpec, Point<f64, Logical>),
+        overlay: (&WlSurface, &SyncedSurfaceBuffers),
+    ) -> bool {
+        let (spec, cursor_pt) = target;
+        let (surface, synced) = overlay;
+        if synced.surfaces.is_empty() {
+            return false;
+        }
+        // The cursor overlay pass draws into an already tone-mapped SDR Rgba8Unorm/Bgra8Unorm
+        // target, so bypass the HDR scene pipeline even when the output itself is HDR.
+        let mut sdr_spec = spec;
+        sdr_spec.target_encoding = OutputTargetEncoding::SdrDirectBypass;
+        sdr_spec.hdr_swap_rb = false;
+        let hdr_ctx = OutputHdrFrameState::resolve(state, sdr_spec, true);
+        let hotspot = with_states(surface, |states| {
+            states
+                .data_map
+                .get::<CursorImageSurfaceData>()
+                .map(|data| data.lock().map(|g| g.hotspot).unwrap_or_default())
+                .unwrap_or_default()
+        });
+        let origin = (
+            cursor_pt.x.round() as i32 - hotspot.x,
+            cursor_pt.y.round() as i32 - hotspot.y,
+        );
+        let before = items.len();
+        push_surface_tree_items_with_hdr(
+            items,
+            surface,
+            (origin, 1.0),
+            synced,
+            (&hdr_ctx, state, None),
+        );
+        items.len() > before
+    }
+
     fn encode_cursor_overlay_pass(
         &mut self,
         state: &KylverState,
@@ -912,37 +951,26 @@ impl StageBSceneHost {
         let vp = OutputSceneViewport::resolve(state, req.spec, max_dim);
         let (logical_size, cursor_pt) = Self::cursor_overlay_frame_coords(state, &vp, req.crop);
         let mut items = Vec::with_capacity(1);
-        let mut sdr_spec = req.spec;
-        sdr_spec.target_encoding = OutputTargetEncoding::SdrSrgb;
-        sdr_spec.hdr_swap_rb = false;
-        let hdr_ctx = OutputHdrFrameState::resolve(state, sdr_spec, true);
-        let single_pixel = match overlay {
+        let use_single_pixel = match overlay {
             CursorOverlaySpec::Software {
                 metrics: (cw, ch, hx, hy),
             } => {
                 push_software_cursor_item(&mut items, cursor_pt, (cw, ch), (hx, hy));
-                None
+                false
             }
             CursorOverlaySpec::Surface { surface, synced } => {
-                let hotspot = with_states(surface, |states| {
-                    states
-                        .data_map
-                        .get::<CursorImageSurfaceData>()
-                        .map(|data| data.lock().map(|g| g.hotspot).unwrap_or_default())
-                        .unwrap_or_default()
-                });
-                let origin = (
-                    cursor_pt.x.round() as i32 - hotspot.x,
-                    cursor_pt.y.round() as i32 - hotspot.y,
-                );
-                push_surface_tree_items_with_hdr(
+                let emitted = Self::push_surface_cursor_items(
                     &mut items,
-                    surface,
-                    (origin, 1.0),
-                    synced,
-                    (&hdr_ctx, state, None),
+                    state,
+                    (req.spec, cursor_pt),
+                    (surface, synced),
                 );
-                Some(&self.single_pixel_cache)
+                if !emitted {
+                    let (cw, ch, hx, hy) =
+                        self.upload_software_cursor_for_viewport(ctx, state, vp.scene_scale)?;
+                    push_software_cursor_item(&mut items, cursor_pt, (cw, ch), (hx, hy));
+                }
+                emitted
             }
         };
         let frame = SceneFrame {
@@ -959,7 +987,7 @@ impl StageBSceneHost {
         let mut resources = SceneResources {
             dmabufs: None,
             shm: Some(&self.shm_cache),
-            single_pixel,
+            single_pixel: use_single_pixel.then_some(&self.single_pixel_cache),
             panels: None,
             external_views: &[],
             backdrop_blur: None,

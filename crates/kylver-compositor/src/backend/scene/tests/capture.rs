@@ -1375,3 +1375,405 @@ fn cursor_overlay_reuse_checks_texture_binding_for_srgb_and_handles_cropped_hidp
         "HDR Rgba16Float cursor overlay must draw cursor onto tone-mapped SDR readback"
     );
 }
+
+fn connect_cursor_test_client(
+    display: &mut Display<KylverState>,
+    state: &mut KylverState,
+) -> (
+    smithay::reexports::wayland_server::Client,
+    Connection,
+    EventQueue<BasicXdgShmClient>,
+    BasicXdgShmClient,
+) {
+    let (server_sock, client_sock) = UnixStream::pair().expect("UnixStream::pair");
+    let server_client = display
+        .handle()
+        .insert_client(server_sock, Arc::new(ClientState::default()))
+        .expect("insert client");
+    let conn = Connection::from_socket(client_sock).expect("client connection");
+    let mut queue = conn.new_event_queue::<BasicXdgShmClient>();
+    let qh = queue.handle();
+    let mut client = BasicXdgShmClient::default();
+    let _reg = conn.display().get_registry(&qh, ());
+    pump_wayland_client((display, state), (&conn, &mut queue, &mut client), 4);
+    (server_client, conn, queue, client)
+}
+
+fn server_wl_surface(
+    display: &Display<KylverState>,
+    server_client: &smithay::reexports::wayland_server::Client,
+    client_surf: &WlSurface,
+) -> smithay::reexports::wayland_server::protocol::wl_surface::WlSurface {
+    server_client
+        .object_from_protocol_id::<smithay::reexports::wayland_server::protocol::wl_surface::WlSurface>(
+            &display.handle(),
+            client_surf.id().protocol_id(),
+        )
+        .expect("server WlSurface")
+}
+
+fn make_cursor_shm_buffer(
+    shm: &ClientWlShm,
+    qh: &QueueHandle<BasicXdgShmClient>,
+    size: (i32, i32),
+    bgra: [u8; 4],
+) -> (ClientWlShmPool, ClientWlBuffer) {
+    let (w, h) = size;
+    let bytes: Vec<u8> = bgra.repeat((w * h) as usize);
+    let mut file: File = tempfile::tempfile().expect("cursor shm file");
+    file.write_all(&bytes).expect("write cursor shm");
+    file.flush().expect("flush cursor shm");
+    let pool = shm.create_pool(file.as_fd(), bytes.len() as i32, qh, ());
+    let buf = pool.create_buffer(
+        0,
+        w,
+        h,
+        w * 4,
+        wayland_client::protocol::wl_shm::Format::Argb8888,
+        qh,
+        (),
+    );
+    (pool, buf)
+}
+
+fn poll_shm_capture_frame(host: &mut StageBSceneHost, panels: &MemfdPanelHost) -> (Vec<u8>, u32) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(res) = host
+            .poll_shm_capture_ready(panels, |frame| {
+                (frame.data.to_vec(), frame.padded_bytes_per_row)
+            })
+            .expect("poll_shm_capture_ready")
+        {
+            return res;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out polling async shm capture"
+        );
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn frame_pixel_rgb(frame: &(Vec<u8>, u32), (px, py): (u32, u32)) -> [u8; 3] {
+    let (data, row) = frame;
+    let off = (py as usize) * (*row as usize) + (px as usize) * 4;
+    [data[off], data[off + 1], data[off + 2]]
+}
+
+fn assert_rgb_close(actual: [u8; 3], expected: [u8; 3], tol: u8, label: &str) {
+    assert!(
+        actual[0].abs_diff(expected[0]) <= tol
+            && actual[1].abs_diff(expected[1]) <= tol
+            && actual[2].abs_diff(expected[2]) <= tol,
+        "{label}: actual={actual:?}, expected={expected:?} (tol={tol})"
+    );
+}
+
+#[test]
+fn overlay_surface_cursor_shm_hotspot_sdr_and_hdr() {
+    use smithay::input::pointer::{CursorImageStatus, CursorImageSurfaceData};
+
+    let _gpu = scene_gpu_guard();
+    let (out_w, out_h) = (160_u32, 120_u32);
+    let mut display: Display<KylverState> = Display::new().expect("display");
+    let mut state = KylverState::new(
+        display.handle(),
+        "kylver-surface-cursor-overlay-test".to_owned(),
+        Size::new(out_w as i32, out_h as i32),
+        false,
+        None,
+        None,
+        None,
+    )
+    .expect("state");
+    let out_id = state.core.focused_output();
+
+    let (server_client, conn, mut queue, mut client) =
+        connect_cursor_test_client(&mut display, &mut state);
+    let qh = queue.handle();
+    let cursor_wl = client
+        .compositor
+        .as_ref()
+        .expect("comp")
+        .create_surface(&qh, ());
+    // Mid-tone color chosen so linear BT.2020 nit scaling on HDR (> 203/80 = 2.53x) clamps R to 255
+    // if the overlay pass fails to bypass the HDR scene pipeline.
+    let cursor_bgra = [60_u8, 120, 200, 255];
+    let (_pool, buf) = make_cursor_shm_buffer(
+        client.shm.as_ref().expect("shm"),
+        &qh,
+        (12, 12),
+        cursor_bgra,
+    );
+    cursor_wl.attach(Some(&buf), 0, 0);
+    cursor_wl.damage_buffer(0, 0, 12, 12);
+    cursor_wl.commit();
+    pump_wayland_client(
+        (&mut display, &mut state),
+        (&conn, &mut queue, &mut client),
+        4,
+    );
+
+    let cursor_srv = server_wl_surface(&display, &server_client, &cursor_wl);
+    with_states(&cursor_srv, |states| {
+        states.data_map.insert_if_missing(|| {
+            Mutex::new(smithay::input::pointer::CursorImageAttributes::default())
+        });
+        let data = states
+            .data_map
+            .get::<CursorImageSurfaceData>()
+            .expect("CursorImageSurfaceData");
+        data.lock().expect("lock hotspot").hotspot = (4, 5).into();
+    });
+    state.cursor_status = CursorImageStatus::Surface(cursor_srv);
+    state.pointer_location = (40.0, 40.0).into();
+
+    let ctx = VulkanHostContext::new().expect("VulkanHostContext");
+    let mut panel_host = MemfdPanelHost::new_internal_texture(ctx);
+    let mut scene_host = StageBSceneHost::new(panel_host.context()).expect("StageBSceneHost");
+    let opts = StageBRenderOptions {
+        include_cursor: true,
+        exclude_capture_ui: true,
+        only_window: None,
+        target_source_key: None,
+    };
+
+    let sdr_bg = [20_u8, 40, 200, 255].repeat((out_w * out_h) as usize);
+    let sdr_tex = create_solid_texture(
+        panel_host.context(),
+        (out_w, out_h),
+        wgpu::TextureFormat::Bgra8Unorm,
+        wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+        &sdr_bg,
+        out_w * 4,
+    );
+    let sdr_req = CaptureRequest {
+        state: &mut state,
+        panel_host: &mut panel_host,
+        rendered_output: Some((&sdr_tex, wgpu::TextureFormat::Bgra8Unorm, (out_w, out_h))),
+        rendered_output_id: Some(out_id),
+        rendered_has_cursor: false,
+        target: SceneCaptureTarget {
+            spec: OutputRenderTargetSpec::unscaled(out_id, (out_w, out_h)),
+            crop: kylver_gpu::CaptureCropRect::full(out_w, out_h),
+            options: opts,
+        },
+    };
+    assert!(
+        scene_host
+            .start_shm_capture_async(sdr_req)
+            .expect("enqueue sdr surface cursor")
+            .is_some()
+    );
+    let sdr_frame = poll_shm_capture_frame(&mut scene_host, &panel_host);
+    // Hotspot (4, 5) at pointer (40, 40) places the 12x12 cursor at [36..48, 35..47].
+    assert_rgb_close(
+        frame_pixel_rgb(&sdr_frame, (36, 35)),
+        [60, 120, 200],
+        3,
+        "SDR surface cursor top-left",
+    );
+    assert_rgb_close(
+        frame_pixel_rgb(&sdr_frame, (47, 46)),
+        [60, 120, 200],
+        3,
+        "SDR surface cursor bottom-right",
+    );
+    assert_eq!(frame_pixel_rgb(&sdr_frame, (35, 35)), [20, 40, 200]);
+    assert_eq!(frame_pixel_rgb(&sdr_frame, (48, 35)), [20, 40, 200]);
+
+    state
+        .outputs
+        .get_mut(out_id)
+        .expect("output")
+        .info
+        .hdr_enabled = true;
+    let f16_px: [u8; 8] = [0x00, 0x20, 0x00, 0x30, 0x00, 0x38, 0x00, 0x3C];
+    let hdr_bg = f16_px.repeat((out_w * out_h) as usize);
+    let hdr_tex = create_solid_texture(
+        panel_host.context(),
+        (out_w, out_h),
+        wgpu::TextureFormat::Rgba16Float,
+        wgpu::TextureUsages::COPY_SRC
+            | wgpu::TextureUsages::COPY_DST
+            | wgpu::TextureUsages::TEXTURE_BINDING,
+        &hdr_bg,
+        out_w * 8,
+    );
+    let hdr_req = CaptureRequest {
+        state: &mut state,
+        panel_host: &mut panel_host,
+        rendered_output: Some((&hdr_tex, wgpu::TextureFormat::Rgba16Float, (out_w, out_h))),
+        rendered_output_id: Some(out_id),
+        rendered_has_cursor: false,
+        target: SceneCaptureTarget {
+            spec: OutputRenderTargetSpec::unscaled(out_id, (out_w, out_h)),
+            crop: kylver_gpu::CaptureCropRect::full(out_w, out_h),
+            options: opts,
+        },
+    };
+    assert!(
+        scene_host
+            .start_shm_capture_async(hdr_req)
+            .expect("enqueue hdr surface cursor")
+            .is_some()
+    );
+    let hdr_frame = poll_shm_capture_frame(&mut scene_host, &panel_host);
+    let hdr_bg_px = frame_pixel_rgb(&hdr_frame, (5, 5));
+    // Rgba16Float captures blit into Rgba8Unorm, so cursor color is [R, G, B] = [200, 120, 60].
+    assert_rgb_close(
+        frame_pixel_rgb(&hdr_frame, (36, 35)),
+        [200, 120, 60],
+        3,
+        "HDR surface cursor top-left",
+    );
+    assert_rgb_close(
+        frame_pixel_rgb(&hdr_frame, (47, 46)),
+        [200, 120, 60],
+        3,
+        "HDR surface cursor bottom-right",
+    );
+    assert_eq!(frame_pixel_rgb(&hdr_frame, (35, 35)), hdr_bg_px);
+    assert_eq!(frame_pixel_rgb(&hdr_frame, (48, 35)), hdr_bg_px);
+}
+
+#[test]
+fn overlay_surface_cursor_empty_and_unmapped_root_fall_back_to_software_cursor() {
+    use smithay::input::pointer::CursorImageStatus;
+
+    let _gpu = scene_gpu_guard();
+    let (out_w, out_h) = (160_u32, 120_u32);
+    let mut display: Display<KylverState> = Display::new().expect("display");
+    let mut state = KylverState::new(
+        display.handle(),
+        "kylver-surface-cursor-fallback-test".to_owned(),
+        Size::new(out_w as i32, out_h as i32),
+        false,
+        None,
+        None,
+        None,
+    )
+    .expect("state");
+    let out_id = state.core.focused_output();
+
+    let (server_client, conn, mut queue, mut client) =
+        connect_cursor_test_client(&mut display, &mut state);
+    let qh = queue.handle();
+    let comp = client.compositor.as_ref().expect("comp");
+    let empty_wl = comp.create_surface(&qh, ());
+    let root_wl = comp.create_surface(&qh, ());
+    let sub_wl = comp.create_surface(&qh, ());
+    let sub = client
+        .subcompositor
+        .as_ref()
+        .expect("subcomp")
+        .get_subsurface(&sub_wl, &root_wl, &qh, ());
+    sub.set_desync();
+    let (_pool, buf) = make_cursor_shm_buffer(
+        client.shm.as_ref().expect("shm"),
+        &qh,
+        (12, 12),
+        [10, 220, 10, 255],
+    );
+    sub_wl.attach(Some(&buf), 0, 0);
+    sub_wl.damage_buffer(0, 0, 12, 12);
+    sub_wl.commit();
+    // Commit root with no buffer so RendererSurfaceState exists with view() == None while the child
+    // subsurface still carries a committed SHM buffer.
+    root_wl.commit();
+    pump_wayland_client(
+        (&mut display, &mut state),
+        (&conn, &mut queue, &mut client),
+        4,
+    );
+
+    let empty_srv = server_wl_surface(&display, &server_client, &empty_wl);
+    let root_srv = server_wl_surface(&display, &server_client, &root_wl);
+    smithay::backend::renderer::utils::on_commit_buffer_handler::<KylverState>(&root_srv);
+
+    let ctx = VulkanHostContext::new().expect("VulkanHostContext");
+    let mut panel_host = MemfdPanelHost::new_internal_texture(ctx);
+    let mut scene_host = StageBSceneHost::new(panel_host.context()).expect("StageBSceneHost");
+    let bg_px = [200_u8, 40, 20];
+    let bg_bytes = [200_u8, 40, 20, 255].repeat((out_w * out_h) as usize);
+    let src_tex = create_solid_texture(
+        panel_host.context(),
+        (out_w, out_h),
+        wgpu::TextureFormat::Bgra8Unorm,
+        wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+        &bg_bytes,
+        out_w * 4,
+    );
+    let opts = StageBRenderOptions {
+        include_cursor: true,
+        exclude_capture_ui: true,
+        only_window: None,
+        target_source_key: None,
+    };
+    state.pointer_location = (40.0, 40.0).into();
+
+    state.cursor_status = CursorImageStatus::Surface(empty_srv);
+    let req_empty = CaptureRequest {
+        state: &mut state,
+        panel_host: &mut panel_host,
+        rendered_output: Some((&src_tex, wgpu::TextureFormat::Bgra8Unorm, (out_w, out_h))),
+        rendered_output_id: Some(out_id),
+        rendered_has_cursor: false,
+        target: SceneCaptureTarget {
+            spec: OutputRenderTargetSpec::unscaled(out_id, (out_w, out_h)),
+            crop: kylver_gpu::CaptureCropRect::full(out_w, out_h),
+            options: opts,
+        },
+    };
+    assert!(
+        scene_host
+            .start_shm_capture_async(req_empty)
+            .expect("enqueue empty surface cursor")
+            .is_some()
+    );
+    let empty_frame = poll_shm_capture_frame(&mut scene_host, &panel_host);
+    assert_ne!(
+        frame_pixel_rgb(&empty_frame, (40, 40)),
+        bg_px,
+        "empty surface cursor must fall back to software cursor overlay"
+    );
+
+    let synced =
+        scene_host.sync_surface_roots(panel_host.context(), &mut state, std::iter::once(&root_srv));
+    assert!(
+        !synced.surfaces.is_empty(),
+        "child subsurface must keep synced.surfaces non-empty"
+    );
+    assert!(
+        super::super::quads::collect_surface_tree_back_to_front(&root_srv, (0, 0))
+            .iter()
+            .all(|(s, _)| synced.get(s).is_none()),
+        "unmapped root with committed child subsurface must yield 0 scene items"
+    );
+    state.cursor_status = CursorImageStatus::Surface(root_srv);
+    let req_unmapped = CaptureRequest {
+        state: &mut state,
+        panel_host: &mut panel_host,
+        rendered_output: Some((&src_tex, wgpu::TextureFormat::Bgra8Unorm, (out_w, out_h))),
+        rendered_output_id: Some(out_id),
+        rendered_has_cursor: false,
+        target: SceneCaptureTarget {
+            spec: OutputRenderTargetSpec::unscaled(out_id, (out_w, out_h)),
+            crop: kylver_gpu::CaptureCropRect::full(out_w, out_h),
+            options: opts,
+        },
+    };
+    assert!(
+        scene_host
+            .start_shm_capture_async(req_unmapped)
+            .expect("enqueue unmapped-root surface cursor")
+            .is_some()
+    );
+    let unmapped_frame = poll_shm_capture_frame(&mut scene_host, &panel_host);
+    assert_ne!(
+        frame_pixel_rgb(&unmapped_frame, (40, 40)),
+        bg_px,
+        "unmapped root cursor with non-empty synced.surfaces must fall back to software cursor"
+    );
+}
