@@ -348,7 +348,28 @@ fn overview_groups_by_workspace_with_focused_monitor_first_and_badges() {
         .collect();
     assert_eq!(badges, vec![Some("WS 1 · output-1"), Some("WS 1 · DP-2")]);
 
-    // Confirming w2 switches focus to out2; Pulling w2 from out2 to out1 moves it to out1.
+    // Confirming w2 with Confirm switches focus to out2 and w2's workspace.
+    let _ = reduce(&mut state, Action::FocusOutput { id: out2 });
+    let _ = reduce(&mut state, Action::SwitchWorkspace(3));
+    let w2_ws3 = state.allocate_window_id();
+    let _ = reduce(&mut state, Action::WindowAdded { id: w2_ws3 });
+    let _ = reduce(&mut state, Action::SwitchWorkspace(1));
+    let _ = reduce(&mut state, Action::FocusOutput { id: out1 });
+    let _ = reduce(&mut state, Action::OpenOverview);
+    let _ = reduce(&mut state, Action::OverviewSelectWindow(w2_ws3));
+    let _ = reduce(
+        &mut state,
+        Action::CloseOverview {
+            mode: CloseOverviewMode::Confirm,
+        },
+    );
+    assert_eq!(state.focused_output(), out2);
+    assert_eq!(state.active_workspace_on(out2), 3);
+    assert_eq!(state.focused_window(), Some(w2_ws3));
+
+    // Confirming w2 with PullToCurrent moves it to out1.
+    let _ = reduce(&mut state, Action::FocusOutput { id: out1 });
+    let _ = reduce(&mut state, Action::OpenOverview);
     let _ = reduce(&mut state, Action::OverviewSelectWindow(w2));
     let _ = reduce(
         &mut state,
@@ -359,4 +380,110 @@ fn overview_groups_by_workspace_with_focused_monitor_first_and_badges() {
     assert_eq!(state.focused_output(), out1);
     assert_eq!(state.output_for_window(w2), Some(out1));
     assert_eq!(state.window(w2).expect("w2").workspace, 1);
+}
+
+#[test]
+fn workspace_key_bounds_selector_round_trip_and_identity_guards() {
+    use crate::output::WorkspaceKey;
+
+    assert_eq!(WorkspaceKey::new(OutputId(1), 0).index, 1);
+    assert_eq!(
+        WorkspaceKey::new(OutputId(1), u32::MAX).index,
+        WorkspaceKey::MAX_INDEX
+    );
+    let out1_max = WorkspaceKey::new(OutputId(1), u32::MAX).engine_id();
+    let out2_min = WorkspaceKey::new(OutputId(2), 1).engine_id();
+    assert_eq!(out1_max, 0x0000_FFFF);
+    assert_eq!(out2_min, 0x0001_0001);
+    assert_ne!(out1_max, out2_min);
+
+    let conn_sel = MonitorSelector::by_connector("DP-1");
+    assert_eq!(conn_sel.as_shorthand(), None);
+
+    let invalid_edid = MonitorIdentity {
+        pnp_id: "DEL".to_owned(),
+        serial: "AAA".to_owned(),
+        connector_name: "DP-1".to_owned(),
+        edid_valid: false,
+        ..MonitorIdentity::default()
+    };
+    let edid_sel = MonitorSelector {
+        pnp_id: Some("DEL".to_owned()),
+        serial: Some("AAA".to_owned()),
+        ..MonitorSelector::default()
+    };
+    assert_eq!(
+        monitor_selector_specificity(&edid_sel, &invalid_edid, None),
+        None
+    );
+
+    let valid_edid = edid_identity("DP-1", "DEL", 1, "AAA", 0x11, Some("mst-1"));
+    let conflicting_id_sel = MonitorSelector {
+        id: Some("main".to_owned()),
+        serial: Some("OTHER".to_owned()),
+        ..MonitorSelector::default()
+    };
+    assert_eq!(
+        monitor_selector_specificity(&conflicting_id_sel, &valid_edid, Some("main")),
+        None
+    );
+    let matching_id_sel = MonitorSelector {
+        id: Some("main".to_owned()),
+        serial: Some("AAA".to_owned()),
+        ..MonitorSelector::default()
+    };
+    assert!(monitor_selector_specificity(&matching_id_sel, &valid_edid, Some("main")).is_some());
+}
+
+#[test]
+fn output_added_with_identity_preserves_edid_bookmark_matching() {
+    let mut state = CompositorState::new(Size::new(1920, 1080));
+    let out1 = OutputId(1);
+    let out2 = OutputId(2);
+    let ident1 = edid_identity("DP-1", "DEL", 0x1001, "SN-1", 0x1111, Some("mst-1"));
+    let ident2 = edid_identity("DP-2", "GSM", 0x2002, "SN-2", 0x2222, Some("mst-2"));
+    let _ = reduce(
+        &mut state,
+        Action::SetOutputMonitorIdentity {
+            output: out1,
+            identity: Box::new(ident1),
+        },
+    );
+    let _ = reduce(
+        &mut state,
+        Action::OutputAddedWithIdentity {
+            spec: make_output(2, "DP-2", Rect::new(1920.0, 0.0, 1280.0, 720.0), 1),
+            identity: Box::new(ident2.clone()),
+        },
+    );
+    let _ = reduce(&mut state, Action::FocusOutput { id: out2 });
+    let w_sn2 = state.allocate_window_id();
+    let _ = reduce(&mut state, Action::WindowAdded { id: w_sn2 });
+    let _ = reduce(&mut state, Action::OutputRemoved { id: out2 });
+    assert_eq!(state.output_for_window(w_sn2), Some(out1));
+
+    // Reconnecting a DIFFERENT monitor on the same connector with OutputAddedWithIdentity must NOT
+    // consume w_sn2's EDID bookmark.
+    let other_ident = edid_identity("DP-2", "SAM", 0x3003, "SN-OTHER", 0x3333, Some("mst-3"));
+    let out3 = OutputId(3);
+    let _ = reduce(
+        &mut state,
+        Action::OutputAddedWithIdentity {
+            spec: make_output(3, "DP-2", Rect::new(1920.0, 0.0, 1280.0, 720.0), 1),
+            identity: Box::new(other_ident),
+        },
+    );
+    assert_eq!(state.output_for_window(w_sn2), Some(out1));
+    assert!(state.return_home_bookmarks().contains_key(&w_sn2));
+
+    // Reconnecting the real SN-2 monitor restores w_sn2.
+    let _ = reduce(
+        &mut state,
+        Action::OutputAddedWithIdentity {
+            spec: make_output(4, "DP-5", Rect::new(3200.0, 0.0, 1280.0, 720.0), 1),
+            identity: Box::new(ident2),
+        },
+    );
+    assert_eq!(state.output_for_window(w_sn2), Some(OutputId(4)));
+    assert_ne!(out3, OutputId(4));
 }

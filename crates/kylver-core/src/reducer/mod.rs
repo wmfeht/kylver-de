@@ -97,7 +97,10 @@ fn try_dispatch_output_action(ctx: &mut ReduceCtx<'_, '_>, action: Action) -> Re
             inner_gap,
             outer_gap,
         } => monitor::handle_set_window_gaps(ctx, inner_gap, outer_gap),
-        Action::OutputAdded(spec) => monitor::handle_output_added(ctx, spec),
+        Action::OutputAdded(spec) => monitor::handle_output_added(ctx, spec, None),
+        Action::OutputAddedWithIdentity { spec, identity } => {
+            monitor::handle_output_added(ctx, spec, Some(*identity));
+        }
         Action::OutputUpdated(spec) => monitor::handle_output_updated(ctx, spec),
         Action::OutputRemoved { id } => monitor::handle_output_removed(ctx, id),
         Action::FocusOutput { id } => monitor::focus_output_internal(ctx, id),
@@ -304,7 +307,14 @@ fn try_dispatch_grab_and_resize(ctx: &mut ReduceCtx<'_, '_>, action: Action) -> 
 fn try_dispatch_layout_action(ctx: &mut ReduceCtx<'_, '_>, action: Action) -> Result<(), Action> {
     match action {
         Action::LayoutCommand { command, args } => {
-            layout_apply::handle_layout_command(ctx, &command, &args);
+            layout_apply::handle_layout_command(ctx, None, &command, &args);
+        }
+        Action::LayoutCommandOnOutput {
+            output,
+            command,
+            args,
+        } => {
+            layout_apply::handle_layout_command(ctx, Some(output), &command, &args);
         }
         Action::LayoutGesture {
             phase,

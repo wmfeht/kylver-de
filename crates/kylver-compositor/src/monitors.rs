@@ -26,6 +26,8 @@ static NEXT_MONITORS_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 pub struct SavedMonitorConfig {
     /// Connector name (e.g. `"DP-1"`, `"HDMI-A-1"`, `"eDP-1"`).
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     /// Physical mode width in pixels.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub width: Option<u32>,
@@ -209,8 +211,11 @@ fn find_monitor_upsert_index(
     })
 }
 
-fn upsert_entry(entries: &mut Vec<SavedMonitorConfig>, cfg: SavedMonitorConfig) {
+fn upsert_entry(entries: &mut Vec<SavedMonitorConfig>, mut cfg: SavedMonitorConfig) {
     if let Some(idx) = find_monitor_upsert_index(entries, &cfg.name, cfg.serial.as_deref()) {
+        if cfg.id.is_none() {
+            cfg.id = entries[idx].id.clone();
+        }
         entries[idx] = cfg;
     } else {
         entries.push(cfg);
@@ -420,6 +425,7 @@ mod tests {
 
         let cfg = SavedMonitorConfig {
             name: "DP-1".to_owned(),
+            id: Some("main-display".to_owned()),
             width: Some(3840),
             height: Some(2160),
             refresh_mhz: Some(144_000),

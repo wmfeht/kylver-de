@@ -107,19 +107,29 @@ fn ensure_valid_focused_output(ctx: &mut ReduceCtx<'_, '_>, candidate: OutputId,
     }
 }
 
-pub(crate) fn handle_output_added(ctx: &mut ReduceCtx<'_, '_>, mut spec: OutputCoreState) {
+pub(crate) fn handle_output_added(
+    ctx: &mut ReduceCtx<'_, '_>,
+    mut spec: OutputCoreState,
+    identity: Option<MonitorIdentity>,
+) {
     spec.insets = spec.insets.clamped();
-    spec.active_workspace = spec.active_workspace.max(1);
-    spec.prev_workspace = spec.prev_workspace.max(1);
+    spec.active_workspace = spec.active_workspace.clamp(1, WorkspaceKey::MAX_INDEX);
+    spec.prev_workspace = spec.prev_workspace.clamp(1, WorkspaceKey::MAX_INDEX);
 
     let added_id = spec.id;
     let is_indep = spec.is_independent();
     let name = spec.name.clone();
     ctx.state.outputs.insert(added_id, spec);
-    ctx.state
-        .output_identities
-        .entry(added_id)
-        .or_insert_with(|| MonitorIdentity::connector_only(&name));
+    if let Some(ident) = identity {
+        ctx.state
+            .output_identities
+            .insert(added_id, ident.normalized());
+    } else {
+        ctx.state
+            .output_identities
+            .entry(added_id)
+            .or_insert_with(|| MonitorIdentity::connector_only(&name));
+    }
     ctx.state.refresh_monitor_keys();
 
     if is_indep {
@@ -143,7 +153,7 @@ pub(crate) fn handle_output_added(ctx: &mut ReduceCtx<'_, '_>, mut spec: OutputC
 pub(crate) fn handle_output_updated(ctx: &mut ReduceCtx<'_, '_>, mut spec: OutputCoreState) {
     spec.insets = spec.insets.clamped();
     let Some(prev) = ctx.state.outputs.get(&spec.id).cloned() else {
-        handle_output_added(ctx, spec);
+        handle_output_added(ctx, spec, None);
         return;
     };
 
@@ -317,6 +327,10 @@ fn relocate_windows_model_a(
                 rel_floating_rect,
             });
         win.output = to;
+        focus::prune_window_from_all_focus_maps(state, id);
+        let Some(win) = state.windows.get_mut(&id) else {
+            continue;
+        };
         if win.stashed {
             win.stash_origin_output = Some(to);
             continue;
@@ -405,7 +419,7 @@ fn restore_bookmarked_windows_to_output(ctx: &mut ReduceCtx<'_, '_>, output: Out
             );
         }
         if old_output != output || old_ws != dest_ws {
-            focus::prune_window_from_focus_history(ctx.state, id);
+            focus::prune_window_from_all_focus_maps(ctx.state, id);
         }
     }
 }

@@ -156,6 +156,7 @@ pub(crate) fn unmaximize_window_state(state: &mut CompositorState, id: WindowId)
         win.maximized = false;
         restore_pre_maximize_rect(win, treat_as_floating, usable);
     }
+    state.return_home_bookmarks.remove(&id);
     clear_last_maximized_if(state, key, id);
     true
 }

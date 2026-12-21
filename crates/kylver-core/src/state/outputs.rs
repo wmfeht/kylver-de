@@ -253,6 +253,13 @@ impl CompositorState {
     }
 
     #[must_use]
+    pub fn active_workspace_on(&self, output: OutputId) -> u32 {
+        self.outputs
+            .get(&output)
+            .map_or(self.active_workspace, |o| o.active_workspace.max(1))
+    }
+
+    #[must_use]
     pub const fn prev_workspace(&self) -> u32 {
         self.prev_workspace
     }

@@ -885,12 +885,15 @@ fn apply_slot_mode_and_vrr_refresh(
     let mut refresh_metadata_live = false;
     let mut notify_cm_changed = false;
 
-    let identity_changed = rt.state.core.output_identity(output_id) != Some(&disc.monitor_identity);
+    let prev_identity = rt.state.core.output_identity(output_id);
+    let guarded_identity =
+        kylver_core::guard_empty_edid(prev_identity, disc.monitor_identity.clone());
+    let identity_changed = prev_identity != Some(&guarded_identity);
     if identity_changed {
         rt.state
             .dispatch(kylver_core::Action::SetOutputMonitorIdentity {
                 output: output_id,
-                identity: Box::new(disc.monitor_identity.clone()),
+                identity: Box::new(guarded_identity),
             });
         rt.state.reload_workspace_layouts();
     }
@@ -1546,12 +1549,9 @@ fn attach_new_active_connector(
         disc,
         summary_spec_from_defaults(defs, true, rt.outputs.is_empty()),
     );
-    let output_id = rt.state.add_output(summary);
-    rt.state
-        .dispatch(kylver_core::Action::SetOutputMonitorIdentity {
-            output: output_id,
-            identity: Box::new(disc.monitor_identity.clone()),
-        });
+    let output_id = rt
+        .state
+        .add_output_with_identity(summary, disc.monitor_identity.clone());
     rt.state.reload_workspace_layouts();
     let mirror_of = rt.state.outputs.get(output_id).and_then(|m| m.mirror_of);
     let slot_res = create_drm_output_slot(
@@ -1678,12 +1678,9 @@ fn register_new_overflow_connector(
     let mut summary =
         build_output_summary_for_connector(disc, summary_spec_from_defaults(defs, false, false));
     summary.hdr_capable = overflow_connector_is_hdr_capable(rt, disc, defs.force_hdr_capable);
-    let output_id = rt.state.add_output(summary);
-    rt.state
-        .dispatch(kylver_core::Action::SetOutputMonitorIdentity {
-            output: output_id,
-            identity: Box::new(disc.monitor_identity.clone()),
-        });
+    let output_id = rt
+        .state
+        .add_output_with_identity(summary, disc.monitor_identity.clone());
     rt.state.set_output_gamma_size(output_id, 0);
     rt.state.set_output_hdr_active(output_id, false);
     rt.overflow_connectors.insert(output_id, disc.clone());

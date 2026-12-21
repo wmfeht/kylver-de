@@ -5,7 +5,7 @@
 
 use std::{collections::BTreeMap, time::Instant};
 
-use kylver_core::{Action, GesturePhase, Size, WindowId, WindowSizeHints};
+use kylver_core::{Action, GesturePhase, OutputId, Size, WindowId, WindowSizeHints, WorkspaceKey};
 
 use crate::xwayland::ManagedWindow;
 
@@ -25,7 +25,7 @@ struct PreDispatchSnapshot {
 enum ClearResizeAnchor {
     None,
     Window(WindowId),
-    Workspace(u32),
+    Workspace(WorkspaceKey),
     All,
 }
 
@@ -36,7 +36,9 @@ struct DispatchContext {
     skip_tab_badge_refresh: bool,
     should_broadcast: bool,
     post_sync_size_hints: bool,
-    prev_workspace_layouts: Option<BTreeMap<kylver_core::WorkspaceKey, String>>,
+    prev_workspace_layouts: Option<BTreeMap<WorkspaceKey, String>>,
+    persist_target_output: Option<OutputId>,
+    post_sync_key: WorkspaceKey,
     added_window_id: Option<WindowId>,
     metadata_app_id: Option<(WindowId, String)>,
     ending_resize_grab: Option<(WindowId, ContentResizeAnchor)>,
@@ -112,6 +114,8 @@ fn action_needs_post_size_hints_sync(action: &Action) -> bool {
         action,
         Action::CycleWorkspaceLayout
             | Action::SetWorkspaceLayout(_)
+            | Action::CycleWorkspaceLayoutOnOutput { .. }
+            | Action::SetWorkspaceLayoutOnOutput { .. }
             | Action::ToggleFloating { .. }
             | Action::ToggleFocusedFloating
             | Action::SetFullscreen { .. }
@@ -197,25 +201,33 @@ impl KylverState {
     fn sync_pre_dispatch_size_hints(&mut self, action: &Action) {
         match action {
             Action::BeginResize { window, .. } => {
-                if let Some(ws) = self.core.window(*window).map(|w| w.workspace) {
-                    self.sync_workspace_size_hints_into_core(ws, Some(*window));
+                if let Some(key) = self
+                    .core
+                    .window(*window)
+                    .map(|w| WorkspaceKey::new(w.output, w.workspace))
+                {
+                    self.sync_workspace_size_hints_into_core(key, Some(*window));
                 }
             }
             Action::UpdateGrab { .. } => {
-                if let Some(ws) = self
+                if let Some(key) = self
                     .core
                     .grabbed_window()
                     .and_then(|id| self.core.window(id))
-                    .map(|w| w.workspace)
+                    .map(|w| WorkspaceKey::new(w.output, w.workspace))
                 {
-                    self.sync_workspace_size_hints_into_core(ws, None);
+                    self.sync_workspace_size_hints_into_core(key, None);
                 }
             }
             Action::ResizeFocused { .. }
             | Action::ResizeMaster { .. }
             | Action::LayoutCommand { .. } => {
-                let ws = self.core.active_workspace();
-                self.sync_workspace_size_hints_into_core(ws, None);
+                let key = self.core.focused_workspace_key();
+                self.sync_workspace_size_hints_into_core(key, None);
+            }
+            Action::LayoutCommandOnOutput { output, .. } => {
+                let key = WorkspaceKey::new(*output, self.core.active_workspace_on(*output));
+                self.sync_workspace_size_hints_into_core(key, None);
             }
             Action::ToggleFloating { id } => self.sync_pre_dispatch_floating_hint(*id),
             Action::ToggleFocusedFloating => {
@@ -243,12 +255,13 @@ impl KylverState {
                 .core
                 .focused_window()
                 .map_or(ClearResizeAnchor::None, ClearResizeAnchor::Window),
-            Action::SetWorkspaceLayout(_)
-            | Action::CycleWorkspaceLayout
-            | Action::SetWorkspaceLayoutOnOutput { .. }
-            | Action::CycleWorkspaceLayoutOnOutput { .. } => {
-                ClearResizeAnchor::Workspace(self.core.active_workspace())
+            Action::SetWorkspaceLayout(_) | Action::CycleWorkspaceLayout => {
+                ClearResizeAnchor::Workspace(self.core.focused_workspace_key())
             }
+            Action::SetWorkspaceLayoutOnOutput { output, .. }
+            | Action::CycleWorkspaceLayoutOnOutput { output } => ClearResizeAnchor::Workspace(
+                WorkspaceKey::new(*output, self.core.active_workspace_on(*output)),
+            ),
             Action::SetWorkspaceLayouts(_) | Action::SetOutputWorkspaceLayouts { .. } => {
                 ClearResizeAnchor::All
             }
@@ -332,6 +345,18 @@ impl KylverState {
             prev_workspace_layouts: snap
                 .persist_layout_change
                 .then(|| self.core.all_workspace_layouts().clone()),
+            persist_target_output: match *action {
+                Action::CycleWorkspaceLayoutOnOutput { output }
+                | Action::SetWorkspaceLayoutOnOutput { output, .. } => Some(output),
+                _ => None,
+            },
+            post_sync_key: match *action {
+                Action::CycleWorkspaceLayoutOnOutput { output }
+                | Action::SetWorkspaceLayoutOnOutput { output, .. } => {
+                    WorkspaceKey::new(output, self.core.active_workspace_on(output))
+                }
+                _ => self.core.focused_workspace_key(),
+            },
             added_window_id: match *action {
                 Action::WindowAdded { id } => Some(id),
                 _ => None,
@@ -357,9 +382,12 @@ impl KylverState {
             ClearResizeAnchor::Window(win_id) => {
                 self.pending_resize_anchors.remove(&win_id);
             }
-            ClearResizeAnchor::Workspace(ws) => {
-                self.pending_resize_anchors
-                    .retain(|wid, _| self.core.window(*wid).is_some_and(|w| w.workspace != ws));
+            ClearResizeAnchor::Workspace(key) => {
+                self.pending_resize_anchors.retain(|wid, _| {
+                    self.core
+                        .window(*wid)
+                        .is_some_and(|w| w.output != key.output || w.workspace != key.index)
+                });
             }
             ClearResizeAnchor::All => {
                 self.pending_resize_anchors.clear();
@@ -530,7 +558,7 @@ impl KylverState {
         if let Some(ref prev_layouts) = ctx.prev_workspace_layouts
             && self.core.all_workspace_layouts() != prev_layouts
         {
-            self.persist_workspace_layouts();
+            self.persist_workspace_layouts(prev_layouts, ctx.persist_target_output);
         }
         self.execute_effects(effects);
         self.apply_clear_resize_anchor(ctx.clear_anchor);
@@ -538,8 +566,9 @@ impl KylverState {
             self.update_ending_resize_anchor(win_id, anchor);
         }
         if ctx.post_sync_size_hints {
-            let ws = self.core.active_workspace();
-            if self.sync_workspace_size_hints_into_core(ws, None) && !self.core.is_overview_active()
+            let key = ctx.post_sync_key;
+            if self.sync_workspace_size_hints_into_core(key, None)
+                && !self.core.is_overview_active()
             {
                 let relayout_effects = kylver_core::reduce_with_layout(
                     &mut self.core,
@@ -559,19 +588,19 @@ impl KylverState {
         {
             self.tab_badge_refresh_count += 1;
         }
-        let ws = self.core.active_workspace();
-        self.tab_badge_cache.retain(|&(cached_ws, id), _| {
-            cached_ws != ws
+        let key = self.core.focused_workspace_key();
+        self.tab_badge_cache.retain(|&(cached_key, id), _| {
+            cached_key != key
                 && self
                     .core
                     .window(id)
-                    .is_some_and(|w| w.workspace == cached_ws)
+                    .is_some_and(|w| WorkspaceKey::new(w.output, w.workspace) == cached_key)
         });
         for &id in self.core.window_order() {
             let Some(win) = self.core.window(id) else {
                 continue;
             };
-            if win.workspace != ws {
+            if win.output != key.output || win.workspace != key.index {
                 continue;
             }
             if let Some(ref strip) = win.desired_pose.tab_strip
@@ -580,7 +609,7 @@ impl KylverState {
                 let total = strip.tabs.len();
                 for (idx, entry) in strip.tabs.iter().enumerate() {
                     self.tab_badge_cache
-                        .insert((ws, entry.id), (idx + 1, total));
+                        .insert((key, entry.id), (idx + 1, total));
                 }
             }
         }
@@ -601,8 +630,9 @@ impl KylverState {
                 return Some(format!("Tab {}/{}", pos + 1, strip.tabs.len()));
             }
         }
+        let key = WorkspaceKey::new(win.output, win.workspace);
         self.tab_badge_cache
-            .get(&(win.workspace, id))
+            .get(&(key, id))
             .map(|&(idx, total)| format!("Tab {idx}/{total}"))
     }
 
@@ -659,10 +689,12 @@ impl KylverState {
             return crate::ssd_input::resize_window_content_insets(self, id, as_floating, policy);
         }
         let grabbed_floating = self.core.grabbed_window() == Some(id)
-            && self
-                .core
-                .window(id)
-                .is_some_and(|w| w.floating || self.core.is_workspace_floating_layout(w.workspace));
+            && self.core.window(id).is_some_and(|w| {
+                w.floating
+                    || self
+                        .core
+                        .is_workspace_key_floating_layout(WorkspaceKey::new(w.output, w.workspace))
+            });
         if grabbed_floating {
             crate::ssd_input::floating_window_ssd_insets(self, id, policy)
         } else {
@@ -710,15 +742,21 @@ impl KylverState {
     /// hints changed.
     fn sync_workspace_size_hints_into_core(
         &mut self,
-        workspace: u32,
+        key: WorkspaceKey,
         resize_begin_target: Option<WindowId>,
     ) -> bool {
-        let ids: Vec<WindowId> = self.core.workspace_window_order(workspace);
+        let ids: Vec<WindowId> = self.core.workspace_window_order_for_key(key);
         let mut any_changed = false;
         for wid in ids {
             let resize_override = (resize_begin_target == Some(wid)).then(|| {
                 self.core.window(wid).is_some_and(|w| {
-                    w.floating || self.core.is_workspace_floating_layout(w.workspace)
+                    w.floating
+                        || self
+                            .core
+                            .is_workspace_key_floating_layout(WorkspaceKey::new(
+                                w.output,
+                                w.workspace,
+                            ))
                 })
             });
             let hints = self.compute_window_size_hints(wid, resize_override);

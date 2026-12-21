@@ -882,41 +882,65 @@ fn handle_lid_opened(rt: &mut DrmRuntime, now: Instant) {
         rt.state.notify_user_activity(now);
     }
     sync_core_dpms_mode(rt, DpmsMode::On);
-    set_internal_panels_core_enabled(rt, true);
+    restore_clamshell_disabled_panels(rt);
     rt.mark_all_enabled_outputs_dirty();
 }
 
-fn set_internal_panels_core_enabled(rt: &mut DrmRuntime, enabled: bool) {
-    let internal_ids: Vec<OutputId> = rt
+fn disable_internal_panels_for_clamshell(rt: &mut DrmRuntime) {
+    let internal_outputs: Vec<(OutputId, String)> = rt
         .outputs
         .values()
         .filter(|slot| is_internal_connector(&slot.name))
-        .map(|slot| slot.output_id)
+        .map(|slot| (slot.output_id, slot.name.clone()))
         .collect();
-    for id in internal_ids {
-        let Some(mut spec) = rt.state.core.output(id).cloned() else {
+    for (id, name) in internal_outputs {
+        let Some(mut info) = rt.state.outputs.get(id).map(|m| m.info.clone()) else {
             continue;
         };
-        if spec.enabled == enabled {
+        if !info.enabled {
             continue;
         }
-        if !enabled
-            && rt
-                .state
-                .core
-                .outputs()
-                .values()
-                .filter(|o| o.id != id && o.is_independent())
-                .count()
-                == 0
-        {
+        let has_other_independent = rt
+            .state
+            .outputs
+            .iter()
+            .any(|m| m.id != id && m.is_independent());
+        if !has_other_independent {
             continue;
         }
-        spec.enabled = enabled;
-        rt.state.dispatch(Action::OutputUpdated(spec));
+        info.enabled = false;
+        match rt.state.reconfigure_output(id, info) {
+            Ok(_) => {
+                rt.clamshell_disabled_outputs.insert(name);
+            }
+            Err(err) => {
+                warn!(output = %name, error = %err, "failed to disable internal panel for clamshell");
+            }
+        }
     }
-    if rt.state.shell.is_connected() {
-        rt.state.push_shell_state_snapshot();
+}
+
+fn restore_clamshell_disabled_panels(rt: &mut DrmRuntime) {
+    let to_restore = std::mem::take(&mut rt.clamshell_disabled_outputs);
+    if to_restore.is_empty() {
+        return;
+    }
+    for name in to_restore {
+        let Some((id, mut info)) = rt
+            .state
+            .outputs
+            .output_by_name(&name)
+            .map(|m| (m.id, m.info.clone()))
+        else {
+            continue;
+        };
+        if info.enabled {
+            continue;
+        }
+        info.enabled = true;
+        if let Err(err) = rt.state.reconfigure_output(id, info) {
+            warn!(output = %name, error = %err, "failed to re-enable clamshell-disabled internal panel");
+        }
     }
 }
 
@@ -929,7 +953,7 @@ fn handle_lid_synced_closed(rt: &mut DrmRuntime, now: Instant) {
             "authoritative logind LidClosed=true synced; applying clamshell internal panel power-off"
         );
         if power_off_drm_slots(rt, true, None, now) {
-            set_internal_panels_core_enabled(rt, false);
+            disable_internal_panels_for_clamshell(rt);
             rt.mark_all_enabled_outputs_dirty();
         }
     } else {
@@ -954,13 +978,13 @@ fn handle_lid_closed(rt: &mut DrmRuntime, now: Instant) {
     match outcome {
         LidCloseOutcome::DisableInternalPanel => {
             if power_off_drm_slots(rt, true, None, now) {
-                set_internal_panels_core_enabled(rt, false);
+                disable_internal_panels_for_clamshell(rt);
             }
         }
         LidCloseOutcome::LockOnly => {
             lock_session_if_unlocked(rt);
             if power_off_drm_slots(rt, true, None, now) && has_external {
-                set_internal_panels_core_enabled(rt, false);
+                disable_internal_panels_for_clamshell(rt);
             }
             if !rt.outputs.values().any(DrmOutputSlot::is_active) {
                 sync_core_dpms_mode(rt, DpmsMode::Off);

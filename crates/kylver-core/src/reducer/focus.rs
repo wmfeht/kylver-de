@@ -217,6 +217,14 @@ pub(crate) fn prune_window_from_focus_history(state: &mut CompositorState, id: W
     });
 }
 
+pub(crate) fn prune_window_from_all_focus_maps(state: &mut CompositorState, id: WindowId) {
+    state.last_tiled_focus.retain(|_, wid| *wid != id);
+    state.last_floating_focus.retain(|_, wid| *wid != id);
+    state.last_fullscreen_focus.retain(|_, wid| *wid != id);
+    state.last_maximized_focus.retain(|_, wid| *wid != id);
+    prune_window_from_focus_history(state, id);
+}
+
 fn is_active_on_key(state: &CompositorState, id: &WindowId, key: WorkspaceKey) -> bool {
     state
         .windows

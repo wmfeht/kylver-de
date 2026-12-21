@@ -3,13 +3,13 @@
 //! Theme presets, decoration packs, wallpapers, roundness, workspace layouts, and workflow
 //! reloading on [`KylverState`].
 
-use std::{path::Path, sync::Arc};
+use std::{collections::BTreeMap, path::Path, sync::Arc};
 
-use kylver_core::{Action, WindowId};
-use kylver_luau::WorkspaceLayoutConfig;
+use kylver_core::{Action, OutputId, WindowId, WorkspaceKey, monitor_selector_specificity};
+use kylver_luau::{OutputWorkspaceLayoutConfig, WorkspaceLayoutConfig};
 use kylver_tokens::{
-    ThemeOverride, ThemeSnapshot, WallpaperEntry, WallpaperFit, discover_wallpapers_in_dirs,
-    is_supported_wallpaper_path,
+    MonitorIdentity, MonitorKey, MonitorSelector, ThemeOverride, ThemeSnapshot, WallpaperEntry,
+    WallpaperFit, discover_wallpapers_in_dirs, is_supported_wallpaper_path,
 };
 use tracing::{debug, info, warn};
 
@@ -394,19 +394,22 @@ impl KylverState {
         Ok(resolved)
     }
 
-    /// Focuses window `id`, switching to its workspace first if needed. Returns `true` if the
-    /// window exists and is not stashed.
+    /// Focuses window `id`, switching to its output and workspace first if needed. Returns `true`
+    /// if the window exists and is not stashed.
     pub fn focus_window(&mut self, id: WindowId) -> bool {
-        let Some(workspace) = self
+        let Some((output, workspace)) = self
             .core
             .window(id)
             .filter(|w| !w.stashed)
-            .map(|w| w.workspace)
+            .map(|w| (w.output, w.workspace))
         else {
             return false;
         };
-        if workspace != self.core.active_workspace() {
-            self.dispatch(Action::SwitchWorkspace(workspace));
+        if self.core.focused_output() != output {
+            self.dispatch(Action::FocusOutput { id: output });
+        }
+        if workspace != self.core.active_workspace_on(output) {
+            self.dispatch(Action::SwitchWorkspaceOnOutput { output, workspace });
         }
         self.dispatch(Action::FocusWindow { id });
         true
@@ -431,24 +434,66 @@ impl KylverState {
         })
     }
 
-    pub(super) fn persist_workspace_layouts(&self) {
+    fn saved_monitor_id(&self, name: &str, ident: &MonitorIdentity) -> Option<String> {
+        let serial = (!ident.serial.trim().is_empty()).then_some(ident.serial.as_str());
+        self.monitor_store
+            .get_for_output(name, serial)
+            .and_then(|s| s.id.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    }
+
+    fn selector_for_output(
+        &self,
+        out_id: OutputId,
+        name: &str,
+        ident: &MonitorIdentity,
+    ) -> MonitorSelector {
+        if let Some(id) = self.saved_monitor_id(name, ident) {
+            return MonitorSelector::by_id(id);
+        }
+        let key = self
+            .core
+            .monitor_key_for_output(out_id)
+            .cloned()
+            .unwrap_or_else(|| MonitorKey::ConnectorName(name.to_owned()));
+        match key {
+            MonitorKey::EdidIdentifier(edid) => MonitorSelector {
+                pnp_id: Some(edid.pnp_id),
+                product_code: Some(edid.product_code),
+                serial: Some(edid.serial),
+                manufacture_week: Some(edid.manufacture_week),
+                manufacture_year: Some(edid.manufacture_year),
+                ..MonitorSelector::default()
+            },
+            MonitorKey::EdidHash(hash) => MonitorSelector {
+                edid_hash: Some(hash),
+                ..MonitorSelector::default()
+            },
+            MonitorKey::MstPath(path) => MonitorSelector {
+                mst_path: Some(path),
+                ..MonitorSelector::default()
+            },
+            MonitorKey::ConnectorName(connector) => MonitorSelector::by_connector(connector),
+        }
+    }
+
+    pub(super) fn persist_workspace_layouts(
+        &self,
+        prev_layouts: &BTreeMap<WorkspaceKey, String>,
+        target_output: Option<OutputId>,
+    ) {
         let Some(ref path) = self.workspace_layouts_path else {
             return;
         };
+        let curr_layouts = self.core.all_workspace_layouts();
         let mut cfg = WorkspaceLayoutConfig::load_from_path(path).unwrap_or_default();
-        let focused = self.core.focused_output();
-        cfg.workspaces = self.core.workspace_layouts_on(focused);
-        for (out_id, managed) in self.outputs.iter().map(|m| (m.id, m)) {
-            if !managed.is_independent() {
-                continue;
-            }
-            let ws_map = self.core.workspace_layouts_on(out_id);
-            if !ws_map.is_empty() || out_id != focused {
-                cfg.set_output_workspaces(
-                    kylver_tokens::MonitorSelector::by_connector(&managed.info.name),
-                    ws_map,
-                );
-            }
+        let changed = diff_workspace_layouts(prev_layouts, curr_layouts);
+        if let Some(out_id) = target_output {
+            self.persist_output_layout_changes(&mut cfg, out_id, &changed);
+        } else {
+            apply_global_layout_changes(&mut cfg, &changed);
         }
         if let Err(err) = cfg.save_atomic(path) {
             warn!(
@@ -461,6 +506,62 @@ impl KylverState {
         }
     }
 
+    fn persist_output_layout_changes(
+        &self,
+        cfg: &mut WorkspaceLayoutConfig,
+        out_id: OutputId,
+        changed: &[(WorkspaceKey, Option<String>)],
+    ) {
+        let Some(managed) = self.outputs.get(out_id).filter(|m| m.is_independent()) else {
+            return;
+        };
+        let out_changes: Vec<(u32, Option<&str>)> = changed
+            .iter()
+            .filter(|(key, _)| key.output == out_id)
+            .map(|(key, val)| (key.index, val.as_deref()))
+            .collect();
+        if out_changes.is_empty() {
+            return;
+        }
+        let ident = self
+            .core
+            .output_identity(out_id)
+            .cloned()
+            .unwrap_or_else(|| MonitorIdentity::connector_only(&managed.info.name));
+        let saved_id = self.saved_monitor_id(&managed.info.name, &ident);
+        let best_idx = cfg
+            .outputs
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, entry)| {
+                monitor_selector_specificity(&entry.monitor, &ident, saved_id.as_deref())
+                    .map(|rank| (rank, idx))
+            })
+            .max()
+            .map(|(_, idx)| idx);
+        let target_map = if let Some(idx) = best_idx {
+            &mut cfg.outputs[idx].workspaces
+        } else {
+            let selector = self.selector_for_output(out_id, &managed.info.name, &ident);
+            cfg.outputs.push(OutputWorkspaceLayoutConfig {
+                monitor: selector,
+                workspaces: BTreeMap::new(),
+            });
+            let last = cfg.outputs.len() - 1;
+            &mut cfg.outputs[last].workspaces
+        };
+        for (ws, val) in out_changes {
+            match val {
+                Some(layout) => {
+                    target_map.insert(ws, layout.to_owned());
+                }
+                None => {
+                    target_map.remove(&ws);
+                }
+            }
+        }
+    }
+
     pub fn reload_workspace_layouts(&mut self) {
         let Some(ref path) = self.workspace_layouts_path else {
             return;
@@ -468,19 +569,21 @@ impl KylverState {
         match WorkspaceLayoutConfig::load_from_path(path) {
             Ok(cfg) => {
                 let available = self.core.available_layouts().to_vec();
-                let outputs: Vec<(kylver_core::OutputId, kylver_tokens::MonitorIdentity)> = self
-                    .outputs
-                    .iter()
-                    .filter(|m| m.is_independent())
-                    .map(|m| {
-                        let ident = self.core.output_identity(m.id).cloned().unwrap_or_else(|| {
-                            kylver_tokens::MonitorIdentity::connector_only(&m.info.name)
-                        });
-                        (m.id, ident)
-                    })
-                    .collect();
-                for (out_id, ident) in outputs {
-                    let resolved = cfg.resolve_for_output(&ident, None, &available);
+                let outputs: Vec<(OutputId, String, MonitorIdentity)> =
+                    self.outputs
+                        .iter()
+                        .filter(|m| m.is_independent())
+                        .map(|m| {
+                            let ident =
+                                self.core.output_identity(m.id).cloned().unwrap_or_else(|| {
+                                    MonitorIdentity::connector_only(&m.info.name)
+                                });
+                            (m.id, m.info.name.clone(), ident)
+                        })
+                        .collect();
+                for (out_id, name, ident) in outputs {
+                    let saved_id = self.saved_monitor_id(&name, &ident);
+                    let resolved = cfg.resolve_for_output(&ident, saved_id.as_deref(), &available);
                     self.dispatch(Action::SetOutputWorkspaceLayouts {
                         output: out_id,
                         layouts: resolved,
@@ -509,5 +612,39 @@ impl KylverState {
             overrides = self.workflow_registry.overrides().bindings.len(),
             "reloaded Luau workflows and keybinds.toml overrides"
         );
+    }
+}
+
+fn diff_workspace_layouts(
+    prev: &BTreeMap<WorkspaceKey, String>,
+    curr: &BTreeMap<WorkspaceKey, String>,
+) -> Vec<(WorkspaceKey, Option<String>)> {
+    let mut changed = Vec::new();
+    for (&key, val) in curr {
+        if prev.get(&key) != Some(val) {
+            changed.push((key, Some(val.clone())));
+        }
+    }
+    for &key in prev.keys() {
+        if !curr.contains_key(&key) {
+            changed.push((key, None));
+        }
+    }
+    changed
+}
+
+fn apply_global_layout_changes(
+    cfg: &mut WorkspaceLayoutConfig,
+    changed: &[(WorkspaceKey, Option<String>)],
+) {
+    for (key, val) in changed {
+        match val {
+            Some(layout) => {
+                cfg.workspaces.insert(key.index, layout.clone());
+            }
+            None => {
+                cfg.workspaces.remove(&key.index);
+            }
+        }
     }
 }

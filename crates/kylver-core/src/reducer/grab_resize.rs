@@ -64,6 +64,7 @@ pub(super) fn start_floating_resize_grab(
         }
         win_mut.floating_rect = Some(start_rect);
     }
+    ctx.state.return_home_bookmarks.remove(&window_id);
     ctx.state.active_grab = Some(ActiveGrab::Resize {
         window: window_id,
         start_pointer: pointer,
@@ -196,6 +197,7 @@ fn apply_floating_resize_drag(
         |h| hints.clamp_floating_height(h),
     );
     let new_rect = Rect::new(new_x, new_y, new_w, new_h);
+    ctx.state.return_home_bookmarks.remove(&window_id);
     let keep_tiled_membership = ctx.state.is_workspace_key_floating_layout(key);
     if let Some(win) = ctx.state.windows.get_mut(&window_id) {
         if !keep_tiled_membership {

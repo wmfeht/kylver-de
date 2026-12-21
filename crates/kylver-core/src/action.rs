@@ -389,6 +389,11 @@ pub enum Action {
         /// Optional key-value argument map.
         args: BTreeMap<String, LayoutValue>,
     },
+    LayoutCommandOnOutput {
+        output: OutputId,
+        command: String,
+        args: BTreeMap<String, LayoutValue>,
+    },
     /// Move keyboard focus in a cardinal spatial direction (forwarded to the active layout plugin,
     /// falling back to spatial neighbor lookup by window geometry within the focused layer when
     /// unhandled).
@@ -544,6 +549,10 @@ pub enum Action {
     OverviewSetFilter(String),
     /// Register a newly connected or virtual display output.
     OutputAdded(OutputCoreState),
+    OutputAddedWithIdentity {
+        spec: OutputCoreState,
+        identity: Box<MonitorIdentity>,
+    },
     /// Update geometry, scaling, transform, insets, mirroring, or enabled state for an output.
     OutputUpdated(OutputCoreState),
     /// Remove a disconnected display output and migrate its workspaces/windows to the remaining

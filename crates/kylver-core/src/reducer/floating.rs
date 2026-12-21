@@ -210,6 +210,7 @@ pub(crate) fn handle_update_floating_rect(ctx: &mut ReduceCtx<'_, '_>, id: Windo
         return;
     };
     let usable = ctx.state.usable_rect_for_key(key);
+    ctx.state.return_home_bookmarks.remove(&id);
     let clamped = ensure_floating_rect_visible(rect, usable);
     let is_visible_ws = !is_stashed && ctx.state.is_workspace_key_visible(key);
     let update_pose = !ctx.state.overview.active && !is_stashed;

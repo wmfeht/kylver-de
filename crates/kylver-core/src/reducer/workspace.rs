@@ -177,7 +177,7 @@ pub(crate) fn switch_workspace_on_output_internal(
     output: OutputId,
     target_ws: u32,
 ) {
-    let target_ws = target_ws.max(1);
+    let target_ws = target_ws.clamp(1, WorkspaceKey::MAX_INDEX);
     if resolve_output_active_workspace(ctx.state, output).is_none() {
         return;
     }

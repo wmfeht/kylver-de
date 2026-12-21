@@ -855,6 +855,7 @@ pub(super) struct DrmRuntime {
     /// Last monotonic instant when user input triggered a full DRM connector re-probe because zero
     /// output slots were registered.
     pub(super) last_empty_output_reprobe: Option<Instant>,
+    pub(super) clamshell_disabled_outputs: HashSet<String>,
     /// Shared live snapshot read by the installed synchronous `OutputConfigValidator`.
     pub(super) validator_snapshot: Option<SharedDrmValidatorSnapshot>,
 }

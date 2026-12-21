@@ -2,7 +2,7 @@
 
 //! Initial workspace routing and pending maximized-state restoration for modal dialogs.
 
-use kylver_core::{Action, OutputId, WindowId};
+use kylver_core::{Action, OutputId, WindowId, WorkspaceKey};
 
 use super::{KylverState, PendingToplevelPlacement};
 
@@ -10,7 +10,7 @@ struct RelocateWorkspaceSpec<'a> {
     to_move: Vec<WindowId>,
     parent_output: Option<OutputId>,
     parent_ws: u32,
-    win_ws: u32,
+    win_key: WorkspaceKey,
     focused_entry: Option<&'a PendingToplevelPlacement>,
 }
 
@@ -18,7 +18,7 @@ impl KylverState {
     fn collect_unmapped_descendants_on_workspace(
         &self,
         root_id: WindowId,
-        win_ws: u32,
+        win_key: WorkspaceKey,
     ) -> Vec<WindowId> {
         let mut to_move = vec![root_id];
         let mut scan_idx = 0usize;
@@ -31,7 +31,7 @@ impl KylverState {
                 .copied()
                 .filter(|&cand| {
                     !to_move.contains(&cand)
-                        && self.window_is_on_workspace(cand, win_ws)
+                        && self.window_is_on_workspace_key(cand, win_key)
                         && self.modal_parent_window(cand) == Some(parent_cursor)
                 })
                 .collect();
@@ -45,11 +45,11 @@ impl KylverState {
         &self,
         ids: &[WindowId],
         to_move: &[WindowId],
-        win_ws: u32,
+        win_key: WorkspaceKey,
     ) -> Vec<WindowId> {
         ids.iter()
             .copied()
-            .filter(|&wid| !to_move.contains(&wid) && self.window_is_on_workspace(wid, win_ws))
+            .filter(|&wid| !to_move.contains(&wid) && self.window_is_on_workspace_key(wid, win_key))
             .collect()
     }
 
@@ -57,23 +57,24 @@ impl KylverState {
         &self,
         candidate: Option<WindowId>,
         to_move: &[WindowId],
-        win_ws: u32,
+        win_key: WorkspaceKey,
     ) -> Option<WindowId> {
-        candidate.filter(|&wid| !to_move.contains(&wid) && self.window_is_on_workspace(wid, win_ws))
+        candidate
+            .filter(|&wid| !to_move.contains(&wid) && self.window_is_on_workspace_key(wid, win_key))
     }
 
     fn build_relocate_action(&self, spec: RelocateWorkspaceSpec<'_>) -> (Action, Option<WindowId>) {
-        let prev = spec
-            .focused_entry
-            .and_then(|entry| self.resolve_pending_prev_focus(spec.win_ws, entry.prev_focus));
-        let restore_focus = self.filter_restorable_single(prev, &spec.to_move, spec.win_ws);
+        let prev = spec.focused_entry.and_then(|entry| {
+            self.resolve_pending_prev_focus(spec.win_key.index, entry.prev_focus)
+        });
+        let restore_focus = self.filter_restorable_single(prev, &spec.to_move, spec.win_key);
         let restore_fullscreen = spec
             .focused_entry
             .map(|e| {
                 self.filter_restorable_on_workspace(
                     &e.exited_fullscreen,
                     &spec.to_move,
-                    spec.win_ws,
+                    spec.win_key,
                 )
             })
             .unwrap_or_default();
@@ -81,18 +82,22 @@ impl KylverState {
             spec.focused_entry
                 .and_then(|e| e.prev_last_fullscreen_focus),
             &spec.to_move,
-            spec.win_ws,
+            spec.win_key,
         );
         let restore_maximized = spec
             .focused_entry
             .map(|e| {
-                self.filter_restorable_on_workspace(&e.exited_maximized, &spec.to_move, spec.win_ws)
+                self.filter_restorable_on_workspace(
+                    &e.exited_maximized,
+                    &spec.to_move,
+                    spec.win_key,
+                )
             })
             .unwrap_or_default();
         let restore_last_maximized_focus = self.filter_restorable_single(
             spec.focused_entry.and_then(|e| e.prev_last_maximized_focus),
             &spec.to_move,
-            spec.win_ws,
+            spec.win_key,
         );
         let action = Action::RelocateWindowToWorkspace {
             windows: spec.to_move,
@@ -179,7 +184,8 @@ impl KylverState {
             return false;
         }
 
-        let to_move = self.collect_unmapped_descendants_on_workspace(id, win_ws);
+        let win_key = WorkspaceKey::new(win_out, win_ws);
+        let to_move = self.collect_unmapped_descendants_on_workspace(id, win_key);
         let focused_entry = self
             .core
             .focused_window()
@@ -192,7 +198,7 @@ impl KylverState {
             to_move: to_move.clone(),
             parent_output,
             parent_ws,
-            win_ws,
+            win_key,
             focused_entry: focused_entry.as_ref(),
         });
         self.dispatch(action);
@@ -204,14 +210,19 @@ impl KylverState {
         true
     }
 
-    fn try_restore_maximized_window(&mut self, mid: WindowId, excluded: WindowId, ws: u32) -> bool {
+    fn try_restore_maximized_window(
+        &mut self,
+        mid: WindowId,
+        excluded: WindowId,
+        key: WorkspaceKey,
+    ) -> bool {
         if mid == excluded {
             return false;
         }
         let needs_restore = self
             .core
             .window(mid)
-            .is_some_and(|w| w.workspace == ws && !w.maximized);
+            .is_some_and(|w| w.output == key.output && w.workspace == key.index && !w.maximized);
         if !needs_restore {
             return false;
         }
@@ -223,13 +234,19 @@ impl KylverState {
     }
 
     pub(super) fn restore_pending_maximized_for_modal(&mut self, id: WindowId) -> bool {
-        let Some(win_ws) = self.core.window(id).map(|w| w.workspace) else {
+        let Some(win_key) = self
+            .core
+            .window(id)
+            .map(|w| WorkspaceKey::new(w.output, w.workspace))
+        else {
             return false;
         };
         let Some((exited_maximized, prev_last_maximized_focus)) = self
             .pending_toplevel_placement
             .get_mut(&id)
-            .filter(|entry| entry.initial_workspace == win_ws && !entry.exited_maximized.is_empty())
+            .filter(|entry| {
+                entry.initial_workspace == win_key.index && !entry.exited_maximized.is_empty()
+            })
             .map(|entry| {
                 (
                     std::mem::take(&mut entry.exited_maximized),
@@ -243,14 +260,14 @@ impl KylverState {
         let mut restored_any = false;
         for &mid in &exited_maximized {
             if Some(mid) != prev_last_maximized_focus
-                && self.try_restore_maximized_window(mid, id, win_ws)
+                && self.try_restore_maximized_window(mid, id, win_key)
             {
                 restored_any = true;
             }
         }
         let restore_last = prev_last_maximized_focus.filter(|lmf| exited_maximized.contains(lmf));
         if let Some(lmf) = restore_last {
-            restored_any |= self.try_restore_maximized_window(lmf, id, win_ws);
+            restored_any |= self.try_restore_maximized_window(lmf, id, win_key);
         }
         restored_any
     }

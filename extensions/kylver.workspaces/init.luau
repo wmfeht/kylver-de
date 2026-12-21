@@ -382,13 +382,14 @@ local function extract_wheel_delta(payload: any): number
 	return 0
 end
 
-local function next_layout_id(state: WorkspacesState): string
+local function next_layout_id(state: WorkspacesState, monitor_name: string?): string
 	local list = state.available_layouts
 	if #list == 0 then
 		return DEFAULT_LAYOUT
 	end
+	local current = monitor_layout(state, monitor_name)
 	for idx, name in ipairs(list) do
-		if name == state.active_layout or normalize_layout_slug(name) == normalize_layout_slug(state.active_layout) then
+		if name == current or normalize_layout_slug(name) == normalize_layout_slug(current) then
 			return list[(idx % #list) + 1]
 		end
 	end
@@ -412,15 +413,24 @@ local function switch_to_workspace(state: WorkspacesState, ws_id: number, monito
 		apply_snapshot(state, res)
 		return
 	end
+	local target_list = if monitor_name ~= nil and monitor_name ~= ""
+		then state.output_workspace_lists[monitor_name]
+		else state.workspaces_list
 	if monitor_name ~= nil and monitor_name ~= "" then
 		state.output_workspaces[monitor_name] = normalized
 	else
 		state.active_workspace = normalized
 	end
-	for _, ws in ipairs(state.workspaces_list) do
-		ws.active = (ws.id == normalized)
-		if ws.active and ws.layout_id ~= "" then
-			state.active_layout = ws.layout_id
+	if target_list ~= nil then
+		for _, ws in ipairs(target_list) do
+			ws.active = (ws.id == normalized)
+			if ws.active and ws.layout_id ~= "" then
+				if monitor_name ~= nil and monitor_name ~= "" then
+					state.output_layouts[monitor_name] = ws.layout_id
+				else
+					state.active_layout = ws.layout_id
+				end
+			end
 		end
 	end
 	refresh_compositor(state)
@@ -439,20 +449,27 @@ local function cycle_active_layout(state: WorkspacesState, monitor_name: string?
 	elseif ok and type(res) == "string" and res ~= "" then
 		if monitor_name ~= nil and monitor_name ~= "" then
 			state.output_layouts[monitor_name] = res
+		else
+			state.active_layout = res
 		end
-		state.active_layout = res
 		return
 	end
-	local fallback_next = next_layout_id(state)
+	local fallback_next = next_layout_id(state, monitor_name)
 	refresh_compositor(state)
 	if monitor_layout(state, monitor_name) == prev_layout then
 		if monitor_name ~= nil and monitor_name ~= "" then
 			state.output_layouts[monitor_name] = fallback_next
-		end
-		state.active_layout = fallback_next
-		local active_ws = state.workspaces_by_id[state.active_workspace]
-		if active_ws ~= nil then
-			active_ws.layout_id = fallback_next
+			local out_map = state.output_workspace_maps[monitor_name]
+			local out_ws = if out_map ~= nil then out_map[monitor_workspace(state, monitor_name)] else nil
+			if out_ws ~= nil then
+				out_ws.layout_id = fallback_next
+			end
+		else
+			state.active_layout = fallback_next
+			local active_ws = state.workspaces_by_id[state.active_workspace]
+			if active_ws ~= nil then
+				active_ws.layout_id = fallback_next
+			end
 		end
 	end
 end
@@ -611,8 +628,8 @@ function M.on_action(state: WorkspacesState, action_id: string, payload: JsonVal
 				state.output_layouts[monitor] = layout_id
 			else
 				pcall(shell.compositor.set_layout, layout_id)
+				state.active_layout = layout_id
 			end
-			state.active_layout = layout_id
 			refresh_compositor(state)
 		end
 	elseif action_id == "wheel_step" then
@@ -680,7 +697,7 @@ function M.on_ipc(state: WorkspacesState, action: string, args: { JsonValue }): 
 		switch_to_workspace(state, target, monitor)
 		return {
 			ok = true,
-			active_workspace = state.active_workspace,
+			active_workspace = monitor_workspace(state, monitor),
 		}
 	elseif action == "cycle_layout" then
 		local raw_monitor = args[1]
@@ -688,7 +705,7 @@ function M.on_ipc(state: WorkspacesState, action: string, args: { JsonValue }): 
 		cycle_active_layout(state, monitor)
 		return {
 			ok = true,
-			active_layout = state.active_layout,
+			active_layout = monitor_layout(state, monitor),
 		}
 	elseif action == "status" then
 		return {

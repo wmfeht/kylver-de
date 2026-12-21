@@ -22,10 +22,24 @@ use super::{focus, grab, overview, window_modes, workspace, workspace_move};
 
 pub(crate) fn handle_layout_command(
     ctx: &mut ReduceCtx<'_, '_>,
+    target_output: Option<OutputId>,
     command: &str,
     args: &BTreeMap<String, LayoutValue>,
 ) {
-    let key = ctx.state.focused_workspace_key();
+    let key = match target_output {
+        Some(output) => {
+            let Some(out) = ctx
+                .state
+                .outputs
+                .get(&output)
+                .filter(|o| o.is_independent())
+            else {
+                return;
+            };
+            WorkspaceKey::new(output, out.active_workspace)
+        }
+        None => ctx.state.focused_workspace_key(),
+    };
     let maybe_fx = if let Some(engine) = ctx.layout.as_deref_mut() {
         let input = ctx.state.layout_input_for_key(key);
         engine

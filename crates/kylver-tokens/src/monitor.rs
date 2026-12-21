@@ -260,18 +260,6 @@ impl MonitorSelector {
         if only_id {
             return self.id.as_deref();
         }
-        let only_connector = self.connector_name.is_some()
-            && self.id.is_none()
-            && self.pnp_id.is_none()
-            && self.product_code.is_none()
-            && self.serial.is_none()
-            && self.manufacture_week.is_none()
-            && self.manufacture_year.is_none()
-            && self.edid_hash.is_none()
-            && self.mst_path.is_none();
-        if only_connector {
-            return self.connector_name.as_deref();
-        }
         None
     }
 }
@@ -347,5 +335,24 @@ impl<'de> Deserialize<'de> for MonitorSelector {
             }
             .normalized()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::MonitorSelector;
+
+    #[test]
+    fn connector_only_selector_round_trips_as_table_not_id_shorthand() {
+        let sel = MonitorSelector::by_connector("DP-1");
+        assert_eq!(sel.as_shorthand(), None);
+        let encoded = toml::to_string(&sel).expect("serialize connector selector");
+        let decoded: MonitorSelector =
+            toml::from_str(&encoded).expect("deserialize connector selector");
+        assert_eq!(decoded.connector_name.as_deref(), Some("DP-1"));
+        assert_eq!(decoded.id, None);
+
+        let id_sel = MonitorSelector::by_id("desk-left");
+        assert_eq!(id_sel.as_shorthand(), Some("desk-left"));
     }
 }

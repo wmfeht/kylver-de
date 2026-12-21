@@ -152,25 +152,61 @@ fn match_selector_id(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())?;
-    if saved_id.map(str::trim) == Some(target) {
-        return Some(SELECTOR_RANK_ID);
+    let id_rank = if saved_id.map(str::trim) == Some(target) {
+        SELECTOR_RANK_ID
+    } else if identity.connector_name.trim() == target {
+        SELECTOR_RANK_CONNECTOR
+    } else if !identity.serial.trim().is_empty() && identity.serial.trim() == target {
+        SELECTOR_RANK_EDID_ID
+    } else {
+        return None;
+    };
+    if !other_selector_fields_match(selector, identity) {
+        return None;
     }
-    if identity.connector_name.trim() == target {
-        return Some(SELECTOR_RANK_CONNECTOR);
-    }
-    if !identity.serial.trim().is_empty() && identity.serial.trim() == target {
-        return Some(SELECTOR_RANK_EDID_ID);
-    }
-    None
+    Some(id_rank)
 }
 
-fn match_edid_fields(selector: &MonitorSelector, identity: &MonitorIdentity) -> Option<u8> {
-    let has_any = selector.pnp_id.is_some()
+fn other_selector_fields_match(selector: &MonitorSelector, identity: &MonitorIdentity) -> bool {
+    if has_edid_selector_fields(selector) && match_edid_fields(selector, identity).is_none() {
+        return false;
+    }
+    if let Some(hash) = selector.edid_hash
+        && !(identity.edid_valid && identity.edid_hash == Some(hash))
+    {
+        return false;
+    }
+    if let Some(path) = selector
+        .mst_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && identity.mst_path.as_deref().map(str::trim) != Some(path)
+    {
+        return false;
+    }
+    if let Some(req_name) = selector
+        .connector_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && identity.connector_name.trim() != req_name
+    {
+        return false;
+    }
+    true
+}
+
+const fn has_edid_selector_fields(selector: &MonitorSelector) -> bool {
+    selector.pnp_id.is_some()
         || selector.product_code.is_some()
         || selector.serial.is_some()
         || selector.manufacture_week.is_some()
-        || selector.manufacture_year.is_some();
-    if !has_any {
+        || selector.manufacture_year.is_some()
+}
+
+fn match_edid_fields(selector: &MonitorSelector, identity: &MonitorIdentity) -> Option<u8> {
+    if !has_edid_selector_fields(selector) || !identity.edid_valid {
         return None;
     }
     if let Some(req_pnp) = selector

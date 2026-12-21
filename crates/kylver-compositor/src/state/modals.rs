@@ -74,6 +74,16 @@ impl KylverState {
         self.core.window(id).is_some_and(|w| w.workspace == ws)
     }
 
+    pub(super) fn window_is_on_workspace_key(
+        &self,
+        id: WindowId,
+        key: kylver_core::WorkspaceKey,
+    ) -> bool {
+        self.core
+            .window(id)
+            .is_some_and(|w| w.output == key.output && w.workspace == key.index)
+    }
+
     fn raw_modal_parent_window(&self, window_id: WindowId) -> Option<WindowId> {
         let ManagedWindow::Wayland(toplevel) = self.windows.get(&window_id)? else {
             return None;

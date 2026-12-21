@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use kylver_core::{Action, LayoutValue, OutputId};
+use kylver_core::{Action, LayoutValue, OutputId, WorkspaceKey};
 use kylver_protocol::ipc::ControlResponse;
 use serde_json::json;
 
@@ -30,6 +30,12 @@ pub(super) fn switch_workspace(
     id: u32,
     output_name: Option<&str>,
 ) -> ControlResponse {
+    if id > WorkspaceKey::MAX_INDEX {
+        return ControlResponse::err(format!(
+            "workspace index {id} out of range (expected 1..={})",
+            WorkspaceKey::MAX_INDEX
+        ));
+    }
     let target = id.max(1);
     let output = match resolve_target_output(state, output_name) {
         Ok(out) => out,
@@ -121,25 +127,31 @@ pub(super) fn command(
         Ok(out) => out,
         Err(err) => return ControlResponse::err(err),
     };
-    if let Some(output_id) = output {
-        state.dispatch(Action::FocusOutput { id: output_id });
-    }
+    let target_output = output.unwrap_or_else(|| state.core.focused_output());
     let cmd_name = trimmed.to_owned();
     let layout_args: BTreeMap<String, LayoutValue> = args
         .into_iter()
         .map(|(k, v)| (k, json_to_layout_value(v, 0)))
         .collect();
-    state.dispatch(Action::LayoutCommand {
-        command: cmd_name.clone(),
-        args: layout_args,
-    });
-    let active_layout = state.core.active_layout_id().to_owned();
+    if let Some(output_id) = output {
+        state.dispatch(Action::LayoutCommandOnOutput {
+            output: output_id,
+            command: cmd_name.clone(),
+            args: layout_args,
+        });
+    } else {
+        state.dispatch(Action::LayoutCommand {
+            command: cmd_name.clone(),
+            args: layout_args,
+        });
+    }
+    let active_layout = state.core.active_layout_id_on(target_output).to_owned();
     ControlResponse::ok_data(
         format!("Dispatched layout command {cmd_name}"),
         json!({
             "command": cmd_name,
             "active_layout": active_layout,
-            "active_workspace": state.core.active_workspace(),
+            "active_workspace": state.core.active_workspace_on(target_output),
             "focused_window_id": state.core.focused_window().map(|id| id.0),
         }),
     )

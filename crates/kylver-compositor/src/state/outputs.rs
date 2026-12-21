@@ -112,11 +112,34 @@ impl KylverState {
     /// Registers a new output (e.g. DRM hotplug or headless virtual output), synchronizes it into
     /// [`Self::core`] via [`Action::OutputAdded`], and refreshes snapshots and surface membership.
     pub fn add_output(&mut self, info: OutputSummary) -> OutputId {
+        self.add_output_inner(info, None)
+    }
+
+    pub fn add_output_with_identity(
+        &mut self,
+        info: OutputSummary,
+        identity: kylver_tokens::MonitorIdentity,
+    ) -> OutputId {
+        self.add_output_inner(info, Some(identity))
+    }
+
+    fn add_output_inner(
+        &mut self,
+        info: OutputSummary,
+        identity: Option<kylver_tokens::MonitorIdentity>,
+    ) -> OutputId {
         let had_independent = self.outputs.iter().any(ManagedOutput::is_independent);
         let id = self.outputs.register_output(&self.display_handle, info);
         if let Some(managed) = self.outputs.get(id) {
             let core_spec = managed.to_core_state(1, 1, OutputInsets::default());
-            self.dispatch(Action::OutputAdded(core_spec));
+            if let Some(ident) = identity {
+                self.dispatch(Action::OutputAddedWithIdentity {
+                    spec: core_spec,
+                    identity: Box::new(ident),
+                });
+            } else {
+                self.dispatch(Action::OutputAdded(core_spec));
+            }
         }
         self.sync_output_management();
         self.sync_shell_exclusive_zone();

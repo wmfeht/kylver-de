@@ -97,7 +97,7 @@ fn manager_v2_quit_session_dispatches_action_quit_and_populates_snapshot_telemet
         4,
     );
 
-    assert_eq!(client.advertised_manager_version, Some(8));
+    assert_eq!(client.advertised_manager_version, Some(9));
     let manager = client
         .manager
         .clone()
@@ -294,4 +294,123 @@ fn connect_first_shell(display: &mut Display<KylverState>, state: &mut KylverSta
     assert_eq!(client1.snapshots.len(), 1);
     assert_eq!(client1.theme_updates, 1);
     assert!(state.shell.is_connected());
+}
+
+#[derive(Default)]
+struct V9ShellClient {
+    advertised_version: Option<u32>,
+    manager: Option<ClientManager>,
+}
+
+delegate_dispatch!(V9ShellClient: [wl_registry::WlRegistry: ()] => TestDispatch);
+
+impl HandleEvent<wl_registry::WlRegistry> for V9ShellClient {
+    fn handle(
+        &mut self,
+        event: wl_registry::Event,
+        (): &(),
+        (registry, qh): (&wl_registry::WlRegistry, &QueueHandle<Self>),
+    ) {
+        if let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = event
+            && interface == "kylver_shell_manager_v1"
+        {
+            self.advertised_version = Some(version);
+            self.manager = Some(registry.bind::<ClientManager, _, _>(name, version.min(9), qh, ()));
+        }
+    }
+}
+
+delegate_dispatch!(V9ShellClient: [ClientManager: ()] => TestDispatch);
+
+impl HandleEvent<ClientManager> for V9ShellClient {
+    fn handle(
+        &mut self,
+        _event: ClientManagerEvent,
+        (): &(),
+        _: (&ClientManager, &QueueHandle<Self>),
+    ) {
+    }
+}
+
+#[test]
+fn v9_per_output_workspace_and_layout_requests_target_specific_output() {
+    use kylver_core::Action;
+    use kylver_protocol::ipc::OutputSummary;
+
+    let mut display: Display<KylverState> = Display::new().expect("display");
+    let mut state = KylverState::new(
+        display.handle(),
+        "kylver-shell-v9-test".to_owned(),
+        Size::new(1920, 1080),
+        false,
+        None,
+        None,
+        None,
+    )
+    .expect("state");
+    let out1 = state.primary_output().expect("primary").id;
+    let out2 = state.add_output(OutputSummary {
+        name: "DP-2".to_owned(),
+        width: 1920,
+        height: 1080,
+        refresh_mhz: 60_000,
+        scale_120: 120,
+        x: 1920,
+        y: 0,
+        enabled: true,
+        ..OutputSummary::default()
+    });
+    state.dispatch(Action::SetAvailableLayouts {
+        layouts: vec![
+            "kylver.master".to_owned(),
+            "kylver.dwindle".to_owned(),
+            "kylver.scroll".to_owned(),
+        ],
+        default_layout: "kylver.master".to_owned(),
+    });
+
+    let (server_sock, client_sock) = UnixStream::pair().expect("socket pair");
+    let _server_client = display
+        .handle()
+        .insert_client(server_sock, Arc::new(ClientState::trusted_shell()))
+        .expect("insert trusted client");
+    let conn = Connection::from_socket(client_sock).expect("connect client");
+    let mut queue = conn.new_event_queue::<V9ShellClient>();
+    let qh = queue.handle();
+    let mut client = V9ShellClient::default();
+    let _registry = conn.display().get_registry(&qh, ());
+
+    pump(
+        (&mut display, &mut state),
+        (&conn, &mut queue, &mut client),
+        4,
+    );
+    assert_eq!(client.advertised_version, Some(9));
+    let manager = client.manager.clone().expect("bound v9 manager");
+    assert_eq!(wayland_client::Proxy::version(&manager), 9);
+
+    manager.switch_workspace_on_output("DP-2".to_owned(), 3);
+    manager.cycle_layout_on_output("DP-2".to_owned());
+    pump(
+        (&mut display, &mut state),
+        (&conn, &mut queue, &mut client),
+        2,
+    );
+    assert_eq!(state.core.active_workspace_on(out1), 1);
+    assert_eq!(state.core.active_workspace_on(out2), 3);
+    assert_eq!(state.core.active_layout_id_on(out1), "kylver.master");
+    assert_eq!(state.core.active_layout_id_on(out2), "kylver.dwindle");
+
+    manager.set_layout_on_output("DP-2".to_owned(), "scroll".to_owned());
+    pump(
+        (&mut display, &mut state),
+        (&conn, &mut queue, &mut client),
+        2,
+    );
+    assert_eq!(state.core.active_layout_id_on(out1), "kylver.master");
+    assert_eq!(state.core.active_layout_id_on(out2), "kylver.scroll");
 }
