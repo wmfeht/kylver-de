@@ -12,6 +12,7 @@ use super::images::{NotificationImageData, RawImageData};
 use super::markup::MarkupSpan;
 use super::{NotificationUrgency, NotificationsConfig};
 
+mod history;
 mod ingest;
 mod muting;
 mod persistence;
@@ -732,45 +733,6 @@ impl NotificationStore {
         })
     }
 
-    /// Clears all Notification Center history and resets `unread_count` to `0`.
-    pub fn clear_history(&mut self) -> bool {
-        if self.history.is_empty() && self.unread_count == 0 {
-            return false;
-        }
-        self.history.clear();
-        self.unread_count = 0;
-        self.history_dirty = true;
-        true
-    }
-
-    /// Removes a single history entry by `id`.
-    pub fn remove_history(&mut self, id: u32) -> bool {
-        if let Some(pos) = self.history.iter().position(|r| r.id == id) {
-            if let Some(removed) = self.history.remove(pos)
-                && !removed.read
-            {
-                self.unread_count = self.unread_count.saturating_sub(1);
-            }
-            self.history_dirty = true;
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Marks every history entry as read and resets `unread_count` to `0`.
-    pub fn mark_all_read(&mut self) -> bool {
-        if self.unread_count == 0 && self.history.iter().all(|r| r.read) {
-            return false;
-        }
-        for rec in &mut self.history {
-            rec.read = true;
-        }
-        self.unread_count = 0;
-        self.history_dirty = true;
-        true
-    }
-
     /// Produces an immutable [`NotificationSnapshot`] suitable for reactive UI consumption.
     #[must_use]
     pub fn snapshot(&self) -> NotificationSnapshot {
@@ -790,127 +752,4 @@ impl NotificationStore {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::notifications::images::NotificationImageResolver;
-
-    fn running_toast(config: NotificationsConfig, start: Instant) -> (NotificationStore, u32) {
-        let mut store = NotificationStore::new(config, NotificationPaths::in_memory());
-        let toast = store.ingest(
-            IncomingNotification {
-                app_name: "Mail".into(),
-                summary: "New message".into(),
-                expire_timeout: 5_000,
-                ..IncomingNotification::default()
-            },
-            &NotificationImageResolver::new(),
-            start,
-        );
-        assert!(toast.shown_toast);
-        assert_eq!(
-            store.next_expiry_deadline(),
-            Some(start + Duration::from_secs(5))
-        );
-        (store, toast.id)
-    }
-
-    #[test]
-    fn deferring_a_running_toast_preserves_only_its_unspent_lifetime() {
-        let start = Instant::now();
-        let (mut store, id) = running_toast(NotificationsConfig::default(), start);
-        assert!(store.defer_toasts(&[id], start + Duration::from_secs(1)));
-        assert!(!store.snapshot().timers_paused);
-        assert!(store.next_expiry_deadline().is_none());
-
-        let promoted = start + Duration::from_secs(30);
-        assert!(store.expire_due(promoted).is_empty());
-        assert!(store.defer_toasts(&[], promoted));
-        let deadline = promoted + Duration::from_secs(4);
-        assert_eq!(store.next_expiry_deadline(), Some(deadline));
-        let before = deadline - Duration::from_millis(1);
-        assert!(store.expire_due(before).is_empty());
-        assert_eq!(store.expire_due(deadline), vec![id]);
-    }
-
-    #[test]
-    fn update_config_at_resumes_paused_timers_relative_to_virtual_now() {
-        let mut cfg = NotificationsConfig {
-            pause_on_hover: true,
-            default_timeout_ms: 5_000,
-            ..NotificationsConfig::default()
-        };
-        let t0 = Instant::now();
-        let (mut store, id) = running_toast(cfg.clone(), t0);
-
-        // Pause 2s into the 5s timeout -> 3s remaining.
-        let t_pause = t0 + Duration::from_secs(2);
-        assert!(store.pause_timers(t_pause));
-        assert!(store.snapshot().timers_paused);
-        assert!(store.next_expiry_deadline().is_none());
-
-        // Advance to a virtual clock well ahead of wall-clock Instant::now(), then disable
-        // `pause_on_hover` via `update_config_at`.
-        let t_resume = t0 + Duration::from_secs(60);
-        cfg.pause_on_hover = false;
-        assert!(store.update_config_at(cfg, t_resume));
-        assert!(!store.snapshot().timers_paused);
-
-        let deadline = store
-            .next_expiry_deadline()
-            .expect("resumed toast should have an expiry deadline");
-        assert!(
-            deadline > t_resume,
-            "resumed deadline must be strictly after virtual now"
-        );
-        assert_eq!(deadline, t_resume + Duration::from_secs(3));
-
-        // Must not prematurely expire at `t_resume` or just before the remaining 3s elapses.
-        assert!(store.expire_due(t_resume).is_empty());
-        assert!(
-            store
-                .expire_due(t_resume + Duration::from_millis(2_999))
-                .is_empty()
-        );
-        assert_eq!(store.snapshot().active_toasts.len(), 1);
-
-        // Expires deterministically at `t_resume + 3s`.
-        let expired = store.expire_due(t_resume + Duration::from_secs(3));
-        assert_eq!(expired, vec![id]);
-        assert!(store.snapshot().active_toasts.is_empty());
-    }
-
-    #[test]
-    fn update_config_at_keeps_timers_paused_when_pause_on_hover_stays_enabled() {
-        let mut cfg = NotificationsConfig {
-            pause_on_hover: true,
-            ..NotificationsConfig::default()
-        };
-        let mut store = NotificationStore::new(cfg.clone(), NotificationPaths::in_memory());
-        let resolver = NotificationImageResolver::new();
-
-        let t0 = Instant::now();
-        let outcome = store.ingest(
-            IncomingNotification {
-                app_name: "Chat".to_owned(),
-                summary: "Ping".to_owned(),
-                expire_timeout: 4_000,
-                ..IncomingNotification::default()
-            },
-            &resolver,
-            t0,
-        );
-        assert!(outcome.shown_toast);
-        assert!(store.pause_timers(t0 + Duration::from_secs(1)));
-
-        cfg.history_limit = 50;
-        let t_update = t0 + Duration::from_secs(60);
-        assert!(store.update_config_at(cfg, t_update));
-        assert!(store.snapshot().timers_paused);
-        assert!(store.next_expiry_deadline().is_none());
-        assert!(
-            store
-                .expire_due(t_update + Duration::from_secs(10))
-                .is_empty()
-        );
-    }
-}
+mod tests;
