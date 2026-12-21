@@ -964,3 +964,162 @@ fn stage_b_wgpu_captures_cover_async_recording_screencopy_and_window_isolation()
         (&out_tex, (out_w, out_h)),
     );
 }
+
+#[test]
+fn async_shm_capture_reuses_rendered_output_with_cursor_overlay_and_skips_off_output_cursor() {
+    let _gpu = scene_gpu_guard();
+    let (out_w, out_h) = (160_u32, 120_u32);
+    let display: Display<KylverState> = Display::new().expect("display");
+    let mut state = KylverState::new(
+        display.handle(),
+        "kylver-cursor-overlay-test".to_owned(),
+        Size::new(out_w as i32, out_h as i32),
+        false,
+        None,
+        None,
+        None,
+    )
+    .expect("state");
+    let out1_id = state.core.focused_output();
+    let _out2_id = state.add_output(kylver_protocol::ipc::OutputSummary {
+        name: "DP-2".to_owned(),
+        width: out_w,
+        height: out_h,
+        refresh_mhz: 60_000,
+        scale_120: 120,
+        x: 500,
+        y: 0,
+        enabled: true,
+        ..kylver_protocol::ipc::OutputSummary::default()
+    });
+
+    let ctx = VulkanHostContext::new().expect("VulkanHostContext");
+    let mut panel_host = MemfdPanelHost::new_internal_texture(ctx);
+    let mut scene_host = StageBSceneHost::new(panel_host.context()).expect("StageBSceneHost");
+
+    // Solid blue Bgra8Unorm texture pretending to be a rendered hw-cursor-only scanout slot.
+    let src_tex = panel_host
+        .context()
+        .device()
+        .create_texture(&wgpu::TextureDescriptor {
+            label: Some("test-hw-cursor-scanout"),
+            size: wgpu::Extent3d {
+                width: out_w,
+                height: out_h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Bgra8Unorm,
+            usage: wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+    let mut bg = vec![0_u8; (out_w * out_h * 4) as usize];
+    for px in bg.as_chunks_mut::<4>().0 {
+        *px = [200, 40, 20, 255]; // BGRA: B=200, G=40, R=20
+    }
+    panel_host.context().queue().write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &src_tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &bg,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(out_w * 4),
+            rows_per_image: Some(out_h),
+        },
+        wgpu::Extent3d {
+            width: out_w,
+            height: out_h,
+            depth_or_array_layers: 1,
+        },
+    );
+
+    let poll_first_px =
+        |host: &mut StageBSceneHost, panels: &MemfdPanelHost, (px, py): (u32, u32)| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Some(rgb) = host
+                    .poll_shm_capture_ready(panels, |frame| {
+                        let row = frame.padded_bytes_per_row as usize;
+                        let off = (py as usize) * row + (px as usize) * 4;
+                        [frame.data[off], frame.data[off + 1], frame.data[off + 2]]
+                    })
+                    .expect("poll_shm_capture_ready")
+                {
+                    return rgb;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out polling async shm capture"
+                );
+                thread::sleep(Duration::from_millis(2));
+            }
+        };
+
+    // 1. Pointer on output 1 at (30, 30): cursor overlay MUST draw the arrow hotspot pixel on top
+    //    of the reused blue BGRA texture (zero full-scene re-render).
+    state.pointer_location = (30.0, 30.0).into();
+    let req_on = CaptureRequest {
+        state: &mut state,
+        panel_host: &mut panel_host,
+        rendered_output: Some((&src_tex, wgpu::TextureFormat::Bgra8Unorm, (out_w, out_h))),
+        rendered_output_id: Some(out1_id),
+        rendered_has_cursor: false,
+        target: SceneCaptureTarget {
+            spec: OutputRenderTargetSpec::unscaled(out1_id, (out_w, out_h)),
+            crop: kylver_gpu::CaptureCropRect::full(out_w, out_h),
+            options: StageBRenderOptions {
+                include_cursor: true,
+                exclude_capture_ui: true,
+                only_window: None,
+                target_source_key: None,
+            },
+        },
+    };
+    assert!(
+        scene_host
+            .start_shm_capture_async(req_on)
+            .expect("enqueue on")
+            .is_some()
+    );
+    let at_cursor = poll_first_px(&mut scene_host, &panel_host, (30, 30));
+    assert_ne!(
+        at_cursor,
+        [200, 40, 20],
+        "cursor overlay must paint pointer arrow over reused scanout texture"
+    );
+
+    // 2. Pointer moved to DP-2 (x=550, y=30): DirectReuse skips cursor overlay completely and
+    //    preserves the exact blue BGRA background pixel at (30, 30).
+    state.pointer_location = (550.0, 30.0).into();
+    let req_off = CaptureRequest {
+        state: &mut state,
+        panel_host: &mut panel_host,
+        rendered_output: Some((&src_tex, wgpu::TextureFormat::Bgra8Unorm, (out_w, out_h))),
+        rendered_output_id: Some(out1_id),
+        rendered_has_cursor: false,
+        target: SceneCaptureTarget {
+            spec: OutputRenderTargetSpec::unscaled(out1_id, (out_w, out_h)),
+            crop: kylver_gpu::CaptureCropRect::full(out_w, out_h),
+            options: StageBRenderOptions {
+                include_cursor: true,
+                exclude_capture_ui: true,
+                only_window: None,
+                target_source_key: None,
+            },
+        },
+    };
+    assert!(
+        scene_host
+            .start_shm_capture_async(req_off)
+            .expect("enqueue off")
+            .is_some()
+    );
+    let off_output = poll_first_px(&mut scene_host, &panel_host, (30, 30));
+    assert_eq!(off_output, [200, 40, 20]);
+}

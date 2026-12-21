@@ -146,6 +146,194 @@ impl KylverState {
         }
     }
 
+    pub(super) fn submit_single_wgpu_frame_nonblocking(
+        &mut self,
+        frame_id: ImageCopyFrameId,
+        pass: &mut RenderPass<'_>,
+    ) {
+        let is_shm_content = self.image_capture.frames.get(&frame_id).is_some_and(|f| {
+            let is_content = self
+                .image_capture
+                .sessions
+                .get(&f.session_id)
+                .is_some_and(|s| !s.is_cursor());
+            let is_shm = f
+                .attached_buffer
+                .as_ref()
+                .is_some_and(|buf| get_dmabuf(buf).is_err());
+            is_content && is_shm
+        });
+        if is_shm_content && pass.scene.shm_capture_readback.idle_slot_count() == 0 {
+            return;
+        }
+        let Some(copy) = self.prepare_copy(frame_id) else {
+            return;
+        };
+        match copy.kind {
+            SessionKind::Cursor => self.copy_to_shm(&copy, false),
+            SessionKind::Content { paint_cursors } => {
+                if get_dmabuf(&copy.buffer).is_ok() {
+                    self.copy_content(&copy, pass, paint_cursors);
+                } else {
+                    self.enqueue_content_shm_async(frame_id, &copy, pass, paint_cursors);
+                }
+            }
+        }
+    }
+
+    fn enqueue_content_shm_async(
+        &mut self,
+        frame_id: ImageCopyFrameId,
+        copy: &PendingCopy,
+        pass: &mut RenderPass<'_>,
+        paint_cursors: bool,
+    ) {
+        let geom = &copy.geom;
+        let live_size = (geom.crop.width, geom.crop.height);
+        if !self.validate_copy(copy, live_size, true, geom.output_is_hdr) {
+            return;
+        }
+        let opts = StageBRenderOptions {
+            include_cursor: paint_cursors,
+            exclude_capture_ui: true,
+            only_window: geom.only_window,
+            target_source_key: None,
+        };
+        let transform = output_transform_to_wl(geom.target_spec.transform);
+        let timestamp = presentation_timestamp_for_output(self, geom.output_id);
+        let request = CaptureRequest {
+            state: self,
+            panel_host: pass.panel_host,
+            rendered_output: pass.rendered_output,
+            rendered_output_id: pass.rendered_output_id,
+            rendered_has_cursor: pass.include_software_cursor,
+            target: SceneCaptureTarget {
+                spec: geom.target_spec,
+                crop: geom.crop,
+                options: opts,
+            },
+        };
+        match pass.scene.start_shm_capture_async(request) {
+            Ok(Some(ticket)) => {
+                self.image_capture
+                    .pending_async_shm
+                    .push_back(PendingAsyncShmFrame {
+                        generation: ticket.generation(),
+                        resource: copy.resource.clone(),
+                        session_id: copy.session_id,
+                        buffer: copy.buffer.clone(),
+                        output_id: geom.output_id,
+                        size: live_size,
+                        is_hdr: geom.output_is_hdr,
+                        transform,
+                        timestamp,
+                    });
+            }
+            Ok(None) => {
+                if let Some(frame) = self.image_capture.frames.get_mut(&frame_id) {
+                    frame.pending_capture = true;
+                    frame.completed = false;
+                    frame.attached_buffer = Some(copy.buffer.clone());
+                }
+            }
+            Err(err) => {
+                warn!(error = %err, "non-blocking ext-image-copy-capture SHM enqueue failed");
+                copy.resource.failed(FailureReason::Unknown);
+            }
+        }
+    }
+
+    pub(super) fn drain_async_shm_frames(
+        &mut self,
+        scene: &mut StageBSceneHost,
+        panel_host: &MemfdPanelHost,
+    ) {
+        if self.core.is_locked() {
+            self.image_capture.abort_all_for_session_lock();
+            return;
+        }
+        while !self.image_capture.pending_async_shm.is_empty() {
+            let Some(front) = self.image_capture.pending_async_shm.front() else {
+                break;
+            };
+            let buffer = front.buffer.clone();
+            let expected_gen = front.generation;
+            let frame_alive = front.resource.is_alive();
+            let session_live = self
+                .image_capture
+                .sessions
+                .get(&front.session_id)
+                .is_some_and(|s| !s.stopped);
+            let still_valid = frame_alive
+                && session_live
+                && validate_frame_buffer(self, &buffer, front.size, true, front.is_hdr).is_ok();
+            let poll_res = scene.poll_shm_capture_ready(panel_host, |mapped| {
+                if !still_valid || mapped.generation != expected_gen {
+                    return Err(FailureReason::BufferConstraints);
+                }
+                crate::capture::write_mapped_capture_to_shm(&buffer, &mapped).map_err(|err| {
+                    warn!(error = %err, "failed to write async ext-image-copy-capture wl_shm buffer");
+                    FailureReason::BufferConstraints
+                })
+            });
+            match poll_res {
+                Ok(Some(write_res)) => {
+                    let Some(pending) = self.image_capture.pending_async_shm.pop_front() else {
+                        break;
+                    };
+                    self.finish_async_shm_frame(pending, write_res);
+                }
+                Ok(None) => break,
+                Err(err) => {
+                    warn!(error = %err, "non-blocking ext-image-copy-capture poll failed");
+                    if let Some(pending) = self.image_capture.pending_async_shm.pop_front()
+                        && pending.resource.is_alive()
+                    {
+                        pending.resource.failed(FailureReason::Unknown);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    fn finish_async_shm_frame(
+        &mut self,
+        pending: PendingAsyncShmFrame,
+        write_res: Result<(), FailureReason>,
+    ) {
+        if self.core.is_locked() {
+            if pending.resource.is_alive() {
+                pending.resource.failed(FailureReason::Unknown);
+            }
+            return;
+        }
+        if !pending.resource.is_alive() {
+            return;
+        }
+        let session_stopped = self
+            .image_capture
+            .sessions
+            .get(&pending.session_id)
+            .is_none_or(|s| s.stopped);
+        if session_stopped {
+            pending.resource.failed(FailureReason::Stopped);
+            return;
+        }
+        match write_res {
+            Ok(()) => {
+                let ts = if pending.timestamp.is_zero() {
+                    presentation_timestamp_for_output(self, pending.output_id)
+                } else {
+                    pending.timestamp
+                };
+                emit_frame_ready(&pending.resource, pending.transform, pending.size, ts);
+                mark_session_delivered(&mut self.image_capture, pending.session_id);
+            }
+            Err(reason) => pending.resource.failed(reason),
+        }
+    }
+
     fn copy_content(&mut self, copy: &PendingCopy, pass: &mut RenderPass<'_>, paint_cursors: bool) {
         let geom = &copy.geom;
         let live_size = (geom.crop.width, geom.crop.height);

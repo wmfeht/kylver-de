@@ -211,7 +211,7 @@ fn run_cpu_fallback_captures(
     let Some(target_tex) = slot.cpu_fallback.target_texture() else {
         return;
     };
-    rt.state.process_wgpu_captures_for_output(
+    rt.state.process_wgpu_captures_nonblocking_for_output(
         &mut rt.scene,
         &mut rt.panel_host,
         Some(slot.output_id),

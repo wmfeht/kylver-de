@@ -36,6 +36,7 @@ use geometry::{logical_point_to_physical_transformed, resolve_target_geometry};
 pub(crate) use geometry::{resolve_window_geometry, unrotated_window_render_target};
 use std::{
     collections::HashMap,
+    collections::VecDeque,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -298,6 +299,7 @@ struct ImageCopySession {
     current_is_hdr: bool,
     dirty: bool,
     has_delivered_frame: bool,
+    last_cursor_inside: bool,
     live_frame: Option<ImageCopyFrameId>,
     stopped: bool,
     resource_destroyed: bool,
@@ -324,6 +326,19 @@ struct ImageCopyCursorSession {
     stopped: bool,
 }
 
+/// Pending non-blocking GPU-to-SHM `ext-image-copy-capture-v1` frame awaiting async staging map.
+struct PendingAsyncShmFrame {
+    generation: u64,
+    resource: ExtImageCopyCaptureFrameV1,
+    session_id: ImageCopySessionId,
+    buffer: WlBuffer,
+    output_id: OutputId,
+    size: (u32, u32),
+    is_hdr: bool,
+    transform: wl_output::Transform,
+    timestamp: Duration,
+}
+
 /// Compositor-owned runtime managing `ext-image-capture-source-v1` and
 /// `ext-image-copy-capture-v1` sessions, cursor sessions, and damage-paced frame fulfillment.
 pub struct ImageCopyCaptureManager {
@@ -332,8 +347,10 @@ pub struct ImageCopyCaptureManager {
     next_cursor_session_id: u64,
     sessions: HashMap<ImageCopySessionId, ImageCopySession>,
     frames: HashMap<ImageCopyFrameId, ImageCopyFrame>,
+    pending_async_shm: VecDeque<PendingAsyncShmFrame>,
     cursor_sessions: HashMap<ImageCopyCursorSessionId, ImageCopyCursorSession>,
     last_cursor_signature: Option<CursorSignature>,
+    last_pointer_location: Option<(f64, f64)>,
 }
 
 impl KylverState {
@@ -398,6 +415,49 @@ impl KylverState {
         };
         for frame_id in due_frame_ids {
             self.fulfill_single_wgpu_frame(frame_id, &mut pass);
+        }
+    }
+
+    pub fn poll_async_image_copy_captures(
+        &mut self,
+        scene: &mut StageBSceneHost,
+        panel_host: &MemfdPanelHost,
+    ) {
+        self.drain_async_shm_frames(scene, panel_host);
+    }
+
+    pub fn process_image_copy_captures_nonblocking_for_output(
+        &mut self,
+        scene: &mut StageBSceneHost,
+        panel_host: &mut MemfdPanelHost,
+        rendered_output_id: Option<OutputId>,
+        rendered_output: Option<(&wgpu::Texture, wgpu::TextureFormat, (u32, u32))>,
+        include_software_cursor: bool,
+        process_primary_work: bool,
+    ) {
+        if self.core.is_locked() {
+            self.image_capture.abort_all_for_session_lock();
+            return;
+        }
+        if process_primary_work {
+            self.drain_async_shm_frames(scene, panel_host);
+            self.sync_image_copy_cursors();
+        }
+        if self.image_capture.frames.is_empty() {
+            return;
+        }
+        self.sync_image_copy_constraints();
+
+        let due_frame_ids = self.collect_due_frame_ids(rendered_output_id, process_primary_work);
+        let mut pass = copy::RenderPass {
+            scene,
+            panel_host,
+            rendered_output_id,
+            rendered_output,
+            include_software_cursor,
+        };
+        for frame_id in due_frame_ids {
+            self.submit_single_wgpu_frame_nonblocking(frame_id, &mut pass);
         }
     }
 }

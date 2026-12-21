@@ -137,12 +137,9 @@ fn finish_request(
     result: Result<bool, FailureReason>,
 ) {
     match result {
-        Ok(is_due_now) => {
+        Ok(_is_due_now) => {
             if let Some(frame) = state.image_capture.frames.get_mut(&frame_id) {
                 frame.pending_capture = true;
-            }
-            if is_due_now {
-                state.needs_redraw = true;
             }
         }
         Err(reason) => {

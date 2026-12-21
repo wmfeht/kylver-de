@@ -45,6 +45,8 @@ mod window_layout;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use self::tests::scene_gpu_guard;
 
 use std::collections::{HashMap, HashSet};
 
@@ -116,6 +118,9 @@ pub struct StageBSceneHost {
     pub single_pixel_cache: SinglePixelTextureCache,
     /// Pooled double-buffered async/sync offscreen capture readback ring.
     pub capture_readback: AsyncCaptureReadback,
+    /// Dedicated non-blocking triple-buffered async readback ring for live SHM screen captures
+    /// (`ext-image-copy-capture-v1` and `zwlr_screencopy_v1`).
+    pub shm_capture_readback: AsyncCaptureReadback,
     /// Zero-copy GPU-to-DMA-BUF capture blitter (direct copy + WGSL crop/swizzle/opaque shader).
     pub dmabuf_capture_blitter: DmabufCaptureBlitter,
     /// CPU-only Rune Server-Side Decoration (SSD) layout engine & per-window instance cache.
@@ -154,6 +159,7 @@ pub struct StageBSceneHost {
     pub(crate) deco_sync_full_runs: u64,
     intermediate_target: Option<PooledRenderTarget>,
     capture_target: Option<PooledRenderTarget>,
+    capture_bgra_target: Option<PooledRenderTarget>,
     capture_hdr_target: Option<PooledRenderTarget>,
     capture_pq10_target: Option<PooledRenderTarget>,
     hdr_output_pass: Option<HdrOutputEncodePass>,
@@ -193,6 +199,7 @@ impl StageBSceneHost {
             shm_cache: ShmTextureCache::new(),
             single_pixel_cache: SinglePixelTextureCache::new(),
             capture_readback: AsyncCaptureReadback::new(),
+            shm_capture_readback: AsyncCaptureReadback::with_slot_count(3),
             dmabuf_capture_blitter: DmabufCaptureBlitter::new(),
             ssd_builder: SsdSceneBuilder::new(),
             ssd_hover: SsdHoverState::new(),
@@ -225,6 +232,7 @@ impl StageBSceneHost {
             deco_sync_full_runs: 0,
             intermediate_target: None,
             capture_target: None,
+            capture_bgra_target: None,
             capture_hdr_target: None,
             capture_pq10_target: None,
             hdr_output_pass: None,
@@ -421,6 +429,7 @@ impl StageBSceneHost {
         self.single_pixel_cache.clear();
         self.backdrop_blur.invalidate();
         self.capture_readback.reset_for_gpu_lost();
+        self.shm_capture_readback.reset_for_gpu_lost();
         self.dmabuf_capture_blitter.reset_for_gpu_lost();
         self.ssd_builder.invalidate_all();
         self.scanout_stats.reset();
@@ -440,6 +449,7 @@ impl StageBSceneHost {
         self.decoration_host.clear();
         self.intermediate_target = None;
         self.capture_target = None;
+        self.capture_bgra_target = None;
         self.capture_hdr_target = None;
         self.capture_pq10_target = None;
         self.hdr_output_pass = None;

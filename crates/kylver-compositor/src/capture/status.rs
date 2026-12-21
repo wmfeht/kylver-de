@@ -56,6 +56,30 @@ impl CaptureManager {
             .any(|f| f.target_output_id == output_id && f.pending_buffer.is_some())
     }
 
+    #[must_use]
+    pub fn has_output_reusing_work_due(&self, output_id: OutputId, is_primary: bool) -> bool {
+        if self.has_pending_screencopy_for_output(output_id) {
+            return true;
+        }
+        let rec_reuses = self.active_recording.as_ref().is_some_and(|rec| {
+            rec.only_window.is_none()
+                && rec.target_output_id == output_id
+                && Instant::now() >= rec.next_frame_at
+        });
+        if rec_reuses {
+            return true;
+        }
+        if !is_primary {
+            return false;
+        }
+        self.has_pending_freeze()
+            || self.frozen_release_requested
+            || self
+                .pending_screenshots
+                .iter()
+                .any(|req| req.only_window.is_none())
+    }
+
     /// Returns `true` if the active screen recording is due to capture a frame right now.
     #[must_use]
     pub fn recording_frame_due(&self) -> bool {
