@@ -311,7 +311,7 @@ fn cross_page_search_matches_and_renders_all_seven_new_pages() {
     }
 }
 
-fn issue_351_cases(active_layout_name: &str) -> Vec<(&str, SettingsPage, SettingsPage, &str)> {
+fn exact_label_cases() -> Vec<(&'static str, SettingsPage, SettingsPage, &'static str)> {
     vec![
         (
             "Test Sound",
@@ -337,6 +337,30 @@ fn issue_351_cases(active_layout_name: &str) -> Vec<(&str, SettingsPage, Setting
             SettingsPage::Audio,
             "settings-row-title-desktop-wallpaper",
         ),
+        (
+            "Link workspaces across monitors",
+            SettingsPage::Bar,
+            SettingsPage::Appearance,
+            "settings-row-title-bar-workspace-switching",
+        ),
+        (
+            "vertical clearance 120 px",
+            SettingsPage::Launcher,
+            SettingsPage::Appearance,
+            "settings-row-title-launcher-top-inset-custom",
+        ),
+        (
+            "touchpad snapping 1.00",
+            SettingsPage::Input,
+            SettingsPage::Appearance,
+            "settings-row-title-input-touchpad-accel-speed",
+        ),
+    ]
+}
+
+fn issue_351_cases(active_layout_name: &str) -> Vec<(&str, SettingsPage, SettingsPage, &str)> {
+    let mut cases = exact_label_cases();
+    cases.extend([
         (
             "tiling",
             SettingsPage::Extensions,
@@ -367,7 +391,8 @@ fn issue_351_cases(active_layout_name: &str) -> Vec<(&str, SettingsPage, Setting
             SettingsPage::Appearance,
             "settings-row-title-extensions-window-layouts",
         ),
-    ]
+    ]);
+    cases
 }
 
 fn build_page_elements(probe: &SettingsState, page: SettingsPage) -> Vec<rune::El> {

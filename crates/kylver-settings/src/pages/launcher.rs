@@ -9,7 +9,7 @@ use kylver_services::MAX_RECENT_LIMIT;
 use rune::{Color, Cursor, Drag, El, Phase, Tx, col, el, row, text};
 
 use crate::controls::{
-    BadgeTone, Range, RowSpec, action_button, badge_pill, body_font, group_card, icon_button,
+    BadgeTone, Range, action_button, badge_pill, body_font, group_card, icon_button,
     keyed_number_stepper, option_row, row_desc_font, section_heading, switch_row,
 };
 use crate::host::PinnedItemSummary;
@@ -46,7 +46,7 @@ const AUTO_INSET_META: SearchMeta = SearchMeta::new(
 const CUSTOM_INSET_META: SearchMeta = SearchMeta::new(
     "launcher-top-inset-custom",
     "Custom top inset",
-    "Custom launcher top inset pixels offset margin.",
+    "Manual vertical clearance below the top monitor edge when Auto inset is off (0\u{2013}120 px).",
     "launcher custom top inset pixels offset margin",
 );
 const CALCULATOR_META: SearchMeta = SearchMeta::new(
@@ -235,16 +235,10 @@ fn custom_inset_row(state: &SettingsState) -> El {
         },
     );
     option_row(
-            look,
-            RowSpec::new(
-                "launcher-top-inset-custom",
-                "Custom top inset",
-                "Manual vertical clearance below the top monitor edge when Auto inset is off (0–120 px).",
-            )
-            .indented()
-            .disabled(disabled),
-            control,
-        )
+        look,
+        CUSTOM_INSET_META.row_spec().indented().disabled(disabled),
+        control,
+    )
 }
 
 fn pinned_items_section(

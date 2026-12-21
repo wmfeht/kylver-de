@@ -86,14 +86,14 @@ const BAR_TARGET_MONITOR_META: SearchMeta = SearchMeta::new(
 );
 const WORKSPACE_COUNT_META: SearchMeta = SearchMeta::new(
     "bar-workspace-count",
-    "Workspace count",
-    "Number of workspace slots in the bar strip and overview.",
+    "Workspaces",
+    "Number of workspace slots shown in the status bar and compositor workspace list (1\u{2013}10). Windows on higher workspaces remain accessible.",
     "workspaces workspace count slots number bar strip overview",
 );
 const WORKSPACE_SWITCH_META: SearchMeta = SearchMeta::new(
     "bar-workspace-switching",
-    "Workspace switching",
-    "Linked or independent per-monitor workspace switching.",
+    "Link workspaces across monitors",
+    "When enabled, switching workspaces moves all independent monitors to the same index together.",
     "workspaces workspace switching linked independent monitor per-monitor sync",
 );
 const SHOW_CLOCK_META: SearchMeta = SearchMeta::new(
@@ -464,15 +464,12 @@ fn workspace_count(state: &SettingsState) -> El {
         },
     );
     option_row(
-            look,
-            RowSpec::new(
-                "bar-workspace-count",
-                "Workspaces",
-                "Number of workspace slots shown in the status bar and compositor workspace list (1–10). Windows on higher workspaces remain accessible.",
-            )
+        look,
+        WORKSPACE_COUNT_META
+            .row_spec()
             .overridden(count != DEFAULT_WORKSPACE_COUNT),
-            ctrl,
-        )
+        ctrl,
+    )
 }
 
 fn workspace_switching(state: &SettingsState) -> El {
@@ -481,12 +478,7 @@ fn workspace_switching(state: &SettingsState) -> El {
         state.shell_config.workspace_switching == kylver_services::WorkspaceSwitchingMode::Linked;
     switch_row(
         look,
-        RowSpec::new(
-            "bar-workspace-switching",
-            "Link workspaces across monitors",
-            "When enabled, switching workspaces moves all independent monitors to the same index together.",
-        )
-        .overridden(linked),
+        WORKSPACE_SWITCH_META.row_spec().overridden(linked),
         linked,
         |s, on, _| {
             let mode = if on {

@@ -101,17 +101,15 @@ const HDR_WINDOWS_META: SearchMeta = SearchMeta::new(
     "hdr per-window profiles rules overrides session app title editor mod+h",
 );
 
-const DISPLAY_METAS: &[SearchMeta] = &[
+const ALWAYS_VISIBLE_METAS: &[SearchMeta] = &[
     ARRANGEMENT_META,
-    SELECTED_DISPLAY_META,
-    BRIGHTNESS_META,
     NIGHT_LIGHT_META,
-    HDR_CALIBRATION_META,
-    HDR_SDR_MAPPING_META,
-    HDR_CONTENT_META,
     HDR_CAPTURE_META,
     HDR_WINDOWS_META,
 ];
+
+const SELECTED_ONLY_METAS: &[SearchMeta] =
+    &[HDR_CALIBRATION_META, HDR_SDR_MAPPING_META, HDR_CONTENT_META];
 
 const SLIDER_PREVIEW_WIDTH: f32 = 176.0;
 
@@ -133,11 +131,42 @@ pub fn matches_search(state: &SettingsState, needle: &str) -> bool {
     matches_query(state, &SearchQuery::parse(needle))
 }
 
+fn selected_display(state: &SettingsState) -> Option<&OutputSummary> {
+    state
+        .selected_display_draft()
+        .or_else(|| state.display_draft_outputs.first())
+}
+
+fn matches_any_meta(state: &SettingsState, query: &SearchQuery) -> bool {
+    let has_selected = selected_display(state).is_some();
+    let groups = [
+        (true, ALWAYS_VISIBLE_METAS),
+        (
+            has_selected || state.display_draft_has_changes(),
+            std::slice::from_ref(&SELECTED_DISPLAY_META),
+        ),
+        (
+            has_selected || state.displays.backlight.available,
+            std::slice::from_ref(&BRIGHTNESS_META),
+        ),
+        (has_selected, SELECTED_ONLY_METAS),
+    ];
+    groups
+        .into_iter()
+        .filter(|(visible, _)| *visible)
+        .flat_map(|(_, metas)| metas)
+        .any(|meta| meta.matches(query))
+}
+
 #[must_use]
 pub fn matches_query(state: &SettingsState, query: &SearchQuery) -> bool {
-    query.is_empty()
-        || DISPLAY_METAS.iter().any(|meta| meta.matches(query))
-        || matches_output(state, query)
+    if query.is_empty() {
+        return true;
+    }
+    if matches_any_meta(state, query) {
+        return true;
+    }
+    matches_output(state, query)
 }
 
 fn matches_output(state: &SettingsState, query: &SearchQuery) -> bool {
@@ -187,9 +216,7 @@ fn append_sections(
 ) {
     let ctx = SectionContext {
         state,
-        selected: state
-            .selected_display_draft()
-            .or_else(|| state.display_draft_outputs.first()),
+        selected: selected_display(state),
         query,
         output_hit: !query.is_empty() && matches_output(state, query),
     };

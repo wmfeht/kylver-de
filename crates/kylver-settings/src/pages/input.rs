@@ -98,7 +98,7 @@ const TOUCHPAD_DWT_META: SearchMeta = SearchMeta::new(
 const TOUCHPAD_SPEED_META: SearchMeta = SearchMeta::new(
     "input-touchpad-accel-speed",
     "Touchpad Speed",
-    "Adjust touchpad pointer acceleration sensitivity.",
+    "Adjust touchpad pointer speed from -1.00 to +1.00, snapping at 0.00.",
     "input touchpad speed pointer acceleration sensitivity",
 );
 const CURSOR_THEME_META: SearchMeta = SearchMeta::new(
@@ -155,29 +155,23 @@ pub fn matches_query(state: &SettingsState, query: &SearchQuery) -> bool {
 }
 
 fn dynamic_matches(state: &SettingsState, query: &SearchQuery) -> bool {
-    if cursor_dynamic_matches(state, query) {
-        return true;
-    }
-    state
-        .input_config
-        .connected_devices
-        .iter()
-        .any(|d| query.matches_fields(&[&d.name, &d.kind]))
+    mouse_dynamic_matches(state, query)
+        || touchpad_dynamic_matches(state, query)
+        || keyboard::keyboard_dynamic_matches(state, query)
+        || cursor_dynamic_matches(state, query)
 }
 
 fn mouse_dynamic_matches(state: &SettingsState, query: &SearchQuery) -> bool {
     state.input_config.connected_devices.iter().any(|d| {
         (d.kind.eq_ignore_ascii_case("pointer") || d.kind.eq_ignore_ascii_case("mouse"))
-            && query.matches_text(&d.name)
+            && query.matches_fields(&[&d.name, &d.kind])
     })
 }
 
 fn touchpad_dynamic_matches(state: &SettingsState, query: &SearchQuery) -> bool {
-    state
-        .input_config
-        .connected_devices
-        .iter()
-        .any(|d| d.kind.eq_ignore_ascii_case("touchpad") && query.matches_text(&d.name))
+    state.input_config.connected_devices.iter().any(|d| {
+        d.kind.eq_ignore_ascii_case("touchpad") && query.matches_fields(&[&d.name, &d.kind])
+    })
 }
 
 fn cursor_dynamic_matches(state: &SettingsState, query: &SearchQuery) -> bool {
@@ -451,11 +445,7 @@ fn build_touchpad_row(state: &SettingsState, id: &str) -> El {
 fn touchpad_speed_row(state: &SettingsState) -> El {
     speed_row(
         state,
-        RowSpec::new(
-            "input-touchpad-accel-speed",
-            "Touchpad Speed",
-            "Adjust touchpad pointer speed from -1.00 to +1.00, snapping at 0.00.",
-        ),
+        TOUCHPAD_SPEED_META.row_spec(),
         state.input_config.config.touchpad.accel_speed,
         |cfg, v| cfg.touchpad.accel_speed = v,
     )
@@ -793,6 +783,52 @@ mod tests {
             .replace_text("zzzz-no-such-setting-999".to_owned());
         let mut menu_layer = Vec::new();
         assert!(build(&state, &mut menu_layer).is_empty());
+    }
+
+    fn test_device(name: &str, kind: &str) -> kylver_protocol::ipc::InputDeviceSummary {
+        kylver_protocol::ipc::InputDeviceSummary {
+            sysname: String::new(),
+            name: name.to_owned(),
+            kind: kind.to_owned(),
+            vendor_id: 0,
+            product_id: 0,
+            tap_supported: false,
+            natural_scroll_supported: false,
+            mapped_output: None,
+        }
+    }
+
+    #[test]
+    fn search_matches_device_kind_and_name_consistently() {
+        let host: Arc<dyn KylverSettingsHost> = Arc::new(InMemorySettingsHost::new());
+        let mut state = SettingsState::new(host, SettingsPage::Input);
+        state.input_config.connected_devices = vec![
+            test_device("Synaptics TM3276", "touchpad"),
+            test_device("Logitech MX Master", "mouse"),
+            test_device("Keychron Q1", "keyboard"),
+            test_device("Wacom Intuos", "tablet"),
+        ];
+
+        for (needle, expected) in [
+            ("touchpad Synaptics", true),
+            ("mouse Logitech", true),
+            ("keyboard Keychron", true),
+            ("touchpad snapping 1.00", true),
+            ("tablet Wacom", false),
+        ] {
+            let matched = matches_search(&state, needle);
+            state.search_query.replace_text(needle.to_owned());
+            let rendered = build(&state, &mut Vec::new());
+            assert_eq!(
+                matched, expected,
+                "expected matches_search(`{needle}`) == {expected}"
+            );
+            assert_eq!(
+                matched,
+                !rendered.is_empty(),
+                "sidebar match and build() diverged for `{needle}`"
+            );
+        }
     }
 
     #[test]

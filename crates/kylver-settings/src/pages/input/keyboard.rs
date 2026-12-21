@@ -114,11 +114,9 @@ pub(super) fn keyboard_dynamic_matches(state: &SettingsState, query: &SearchQuer
             return true;
         }
     }
-    state
-        .input_config
-        .connected_devices
-        .iter()
-        .any(|d| d.kind.eq_ignore_ascii_case("keyboard") && query.matches_text(&d.name))
+    state.input_config.connected_devices.iter().any(|d| {
+        d.kind.eq_ignore_ascii_case("keyboard") && query.matches_fields(&[&d.name, &d.kind])
+    })
 }
 
 pub(super) fn keyboard_section(

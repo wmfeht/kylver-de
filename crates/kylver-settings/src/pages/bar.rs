@@ -250,8 +250,6 @@ fn rect_is_valid(rect: [f32; 4]) -> bool {
     rect.iter().all(|v| v.is_finite()) && rect[2] > 0.0 && rect[3] > 0.0
 }
 
-/// Returns `true` if `zone` should be displayed in the 5-zone builder for lowercased search
-/// query `needle`.
 const ZONE_META: SearchMeta = SearchMeta::new(
     "bar-zone",
     "Bar Layout (5 Zones)",
@@ -265,10 +263,12 @@ const RESET_BAR_META: SearchMeta = SearchMeta::new(
     "bar reset all defaults restore position floating margin background appearance confirm cancel",
 );
 
+#[must_use]
 pub(crate) fn zone_visible_for_search(zone: BarZone, entries: &[String], needle: &str) -> bool {
     zone_visible_for_query(zone, entries, &SearchQuery::parse(needle))
 }
 
+#[must_use]
 pub(crate) fn zone_visible_for_query(
     zone: BarZone,
     entries: &[String],
