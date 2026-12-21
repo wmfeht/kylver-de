@@ -132,20 +132,9 @@ impl Desktop {
         json!({"in_scope":in_scope,"match_count":count,"controls":controls,"truncated":candidates.len()>LIMIT})
     }
 
-    fn pointer(
-        &mut self,
-        key: &str,
-        path: &str,
-        x: f32,
-        y: f32,
-        phase: Option<bool>,
-    ) -> Result<()> {
-        let panel = if self.panels.popup.is_visible() {
-            &mut self.panels.popup
-        } else {
-            &mut self.panels.bar
-        };
-        let picked = panel
+    fn validate_hit(&self, key: &str, path: &str, x: f32, y: f32) -> Result<()> {
+        let picked = self
+            .panel()
             .cpu_runtime()
             .runtime()
             .element_at_with(x, y, Pick::new().interactive(true))
@@ -155,6 +144,49 @@ impl Desktop {
             "pointer target changed, hit {:?}",
             picked.key()
         );
+        Ok(())
+    }
+
+    pub(crate) fn check_hit(&self, element: &ElementInfo) -> Result<()> {
+        let [x, y, w, h] = element.visible;
+        self.validate_hit(
+            element.key.as_deref().context("unkeyed")?,
+            &element.path,
+            x + w * 0.5,
+            y + h * 0.5,
+        )
+    }
+
+    pub(crate) fn activate(&mut self, element: &ElementInfo) -> Result<()> {
+        let key = element.key.as_deref().context("unkeyed")?;
+        let panel = if self.panels.popup.is_visible() {
+            &mut self.panels.popup
+        } else {
+            &mut self.panels.bar
+        };
+        let runtime = panel.cpu_runtime_mut().runtime_mut();
+        ensure!(
+            runtime.accessibility_action(key, rune::rune_a11y::Action::Click, None),
+            "unavailable action"
+        );
+        self.recipient = Some(key.into());
+        self.advance(96)
+    }
+
+    fn pointer(
+        &mut self,
+        key: &str,
+        path: &str,
+        x: f32,
+        y: f32,
+        phase: Option<bool>,
+    ) -> Result<()> {
+        self.validate_hit(key, path, x, y)?;
+        let panel = if self.panels.popup.is_visible() {
+            &mut self.panels.popup
+        } else {
+            &mut self.panels.bar
+        };
         if let Some(pressed) = phase {
             panel.on_pointer_button(x, y, PointerButton::Primary, pressed);
         } else {
@@ -192,12 +224,12 @@ impl Desktop {
             .context("no default output")
     }
 
+    pub(crate) fn outputs(&self) -> Vec<AudioDevice> {
+        self.panels.hub().pipewire().snapshot().sinks
+    }
+
     pub fn device(&self, id: u32) -> Result<AudioDevice> {
-        self.panels
-            .hub()
-            .pipewire()
-            .snapshot()
-            .sinks
+        self.outputs()
             .into_iter()
             .find(|s| s.id == id)
             .context("stale device")

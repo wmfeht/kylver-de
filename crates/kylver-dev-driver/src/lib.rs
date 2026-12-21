@@ -4,3 +4,4 @@ pub mod desktop;
 pub mod isolation;
 pub mod replay;
 pub mod scenario;
+pub mod session;

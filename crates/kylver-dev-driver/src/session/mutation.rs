@@ -1,0 +1,202 @@
+// SPDX-License-Identifier: MIT
+
+use super::{Code, History, Op, Response, Session, json};
+use rune::ElementInfo;
+use serde::Deserialize;
+use serde_json::Value;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Mutation {
+    request_id: String,
+    #[serde(rename = "ref")]
+    target: String,
+    expected_revision: Option<u64>,
+    #[serde(default)]
+    dry_run: bool,
+    action: Option<String>,
+    value: Option<bool>,
+    events: Option<Vec<Click>>,
+    preconditions: Option<Conditions>,
+    #[serde(default)]
+    observe_after: After,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Conditions {
+    still_default: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Click {
+    click: bool,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum After {
+    #[default]
+    None,
+    Ui,
+    Desktop,
+}
+
+enum Action {
+    Mute(u32, bool),
+    Control(Box<ElementInfo>, bool),
+}
+
+impl Session {
+    pub(super) fn mutate(&mut self, op: Op, args: Value) -> Response {
+        let command = Mutation::deserialize(&args).map_err(|_| Code::InvalidArgument)?;
+        let request_id = &command.request_id;
+        if request_id.is_empty() || request_id.len() > 128 {
+            return Err(Code::InvalidArgument);
+        }
+        if let Some(prior) = self.history.get(request_id) {
+            if prior.op != op || prior.args != args {
+                return Err(Code::RequestConflict);
+            }
+            return prior.result.clone();
+        }
+        if self.history.len() >= 256 {
+            return Err(Code::Unavailable);
+        }
+        let result = self.deliver(op, &command);
+        self.history.insert(
+            request_id.clone(),
+            History {
+                op,
+                args,
+                result: result.clone(),
+            },
+        );
+        result
+    }
+
+    fn plan(&self, op: Op, cmd: &Mutation) -> Result<Action, Code> {
+        let mute = op == Op::UiAct && cmd.action.as_deref() == Some("set_muted");
+        match cmd.observe_after {
+            After::None => {}
+            After::Ui if mute && self.has("audio.inspect") => {}
+            After::Ui | After::Desktop => self.require("inspect")?,
+        }
+        if mute {
+            self.require("audio.set_muted")?;
+            let device = self.bound_output(&cmd.target)?;
+            if cmd
+                .expected_revision
+                .is_some_and(|n| n != self.audio_revision)
+            {
+                return Err(Code::StaleTarget);
+            }
+            if cmd.events.is_some() {
+                return Err(Code::InvalidArgument);
+            }
+            if cmd.preconditions.as_ref().is_some_and(|c| c.still_default)
+                && self
+                    .desktop
+                    .default_output()
+                    .map_err(|_| Code::StaleTarget)?
+                    .id
+                    != device.id
+            {
+                return Err(Code::StaleTarget);
+            }
+            return Ok(Action::Mute(
+                device.id,
+                cmd.value.ok_or(Code::InvalidArgument)?,
+            ));
+        }
+        let pointer = op == Op::InputPerform;
+        self.require(if pointer {
+            "foreground_input"
+        } else {
+            "semantic_act"
+        })?;
+        if cmd.value.is_some() || cmd.preconditions.is_some() {
+            return Err(Code::InvalidArgument);
+        }
+        match (pointer, cmd.action.as_deref(), cmd.events.as_deref()) {
+            (true, None, Some([Click { click: true }]))
+            | (false, Some("click" | "activate"), None) => {}
+            _ => return Err(Code::Unsupported),
+        }
+        let element = self.element(&cmd.target)?;
+        if cmd.expected_revision.is_some_and(|n| n != self.revision) {
+            return Err(Code::StaleTarget);
+        }
+        if element.disabled {
+            return Err(Code::Disabled);
+        }
+        if pointer {
+            self.desktop
+                .check_hit(&element)
+                .map_err(|_| Code::Blocked)?;
+        } else if element.role != "button" {
+            return Err(Code::Unsupported);
+        }
+        Ok(Action::Control(Box::new(element), pointer))
+    }
+
+    fn deliver(&mut self, op: Op, command: &Mutation) -> Response {
+        let action = self.plan(op, command)?;
+        let before = self.desktop.outputs();
+        let dry_run = self.dry_run || command.dry_run;
+        let original = self.desktop.surface();
+        let audio = matches!(action, Action::Mute(..));
+        let status = if dry_run {
+            "rehearsed"
+        } else {
+            self.execute(action)?
+        };
+        if before != self.desktop.outputs() {
+            self.audio_revision += 1;
+        }
+        let mut result = json!({"status":status,"request_id":command.request_id,"ref":command.target,
+            "revision":if audio {self.audio_revision} else {self.revision},
+            "delivered":!dry_run && status!="unchanged"});
+        if dry_run {
+            result["would_act"] = json!(op);
+        }
+        let observation = match command.observe_after {
+            After::None => return Ok(result),
+            After::Ui if audio => self.audio(Some(&command.target)),
+            After::Ui if self.desktop.surface() != original => Err(Code::StaleTarget),
+            _ => self.observe(Op::DesktopSnapshot, json!({})),
+        };
+        match observation {
+            Ok(mut observation) => {
+                observation["phase"] = json!(if dry_run { "current" } else { "after" });
+                result["observation"] = observation;
+            }
+            Err(code) => result["observation_error"] = json!({"code":code}),
+        }
+        Ok(result)
+    }
+
+    fn execute(&mut self, action: Action) -> Result<&'static str, Code> {
+        let status = match action {
+            Action::Mute(id, value) => self
+                .desktop
+                .set_muted(id, value)
+                .map_err(|_| Code::StaleTarget)?,
+            Action::Control(element, pointer) => {
+                if pointer {
+                    self.desktop.click(&element)
+                } else {
+                    self.desktop.activate(&element)
+                }
+                .map_err(|_| Code::Blocked)?;
+                "rendered_offline"
+            }
+        };
+        if status != "unchanged" {
+            self.revision += 1;
+            self.controls.clear();
+        }
+        Ok(status)
+    }
+}
