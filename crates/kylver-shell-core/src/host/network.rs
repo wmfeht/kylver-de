@@ -37,13 +37,26 @@ impl<T: HostTransport> HostRuntime<T> {
             "network-connect" => {
                 let ssid = request.required("ssid")?;
                 let passphrase = args.get(1).map(String::as_str).filter(|s| !s.is_empty());
+                let uuid = args
+                    .get(2)
+                    .map(String::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|raw| validate_nm_uuid_value(action, raw))
+                    .transpose()?;
                 self.block_on_settings_future(
                     "network-connect",
-                    self.hub.network().wifi_connect(ssid, passphrase),
+                    self.hub
+                        .network()
+                        .wifi_connect_profile(ssid, uuid, passphrase),
                 )?
                 .map_err(|err| err.to_string())?;
                 self.hub.sync_service_snapshots();
-                Ok(serde_json::json!({ "ok": true, "ssid": ssid }))
+                let mut reply = serde_json::json!({ "ok": true, "ssid": ssid });
+                if let Some(uuid) = uuid {
+                    reply["uuid"] = serde_json::json!(uuid);
+                }
+                Ok(reply)
             }
             "network-disconnect" => {
                 let iface = args.first().map(|s| s.trim()).filter(|s| !s.is_empty());
@@ -188,20 +201,31 @@ fn autoconnect_spec(uuid_owned: String, flag: &str) -> ProcessRunSpec {
     }
 }
 
-fn validate_nm_uuid_arg(request: SettingsRequest<'_>) -> Result<&str, String> {
-    let action = request.action;
-    let trimmed = request.required("uuid")?;
-    if trimmed.len() > 128 || trimmed.starts_with('-') {
-        return Err(format!("{action} invalid connection UUID `{trimmed}`"));
+fn is_allowed_nm_uuid(value: &str) -> bool {
+    if value.is_empty() {
+        return false;
     }
-    let valid = trimmed
+    if value.len() > 128 {
+        return false;
+    }
+    if value.starts_with('-') {
+        return false;
+    }
+    value
         .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
 
-    if !valid {
+fn validate_nm_uuid_value<'a>(action: &str, raw: &'a str) -> Result<&'a str, String> {
+    let trimmed = raw.trim();
+    if !is_allowed_nm_uuid(trimmed) {
         return Err(format!("{action} invalid connection UUID `{trimmed}`"));
     }
     Ok(trimmed)
+}
+
+fn validate_nm_uuid_arg(request: SettingsRequest<'_>) -> Result<&str, String> {
+    validate_nm_uuid_value(request.action, request.required("uuid")?)
 }
 async fn query_nmcli_saved_profiles() -> Vec<serde_json::Value> {
     let Ok(res) = process_run(ProcessRunSpec {

@@ -153,6 +153,17 @@ impl SettingsState {
         self.refresh_network();
     }
 
+    pub fn network_connect_profile(&mut self, ssid: &str, uuid: &str, passphrase: Option<&str>) {
+        self.record_host_result(
+            self.host.network_connect_profile(ssid, uuid, passphrase),
+            None,
+        );
+        if self.save_error.is_none() {
+            self.cancel_wifi_passphrase();
+        }
+        self.refresh_network();
+    }
+
     /// Disconnects `iface` (or the active primary network interface when `None`).
     pub fn network_disconnect(&mut self, iface: Option<&str>) {
         self.record_host_result(self.host.network_disconnect(iface), None);

@@ -74,6 +74,8 @@ struct InMemoryInner {
     decoration_reloads: u32,
     reload_all_calls: u32,
     network_scans: u32,
+    network_connect_calls: Vec<(String, Option<String>, bool)>,
+    fail_wifi_connect_for: BTreeMap<String, String>,
     audio_test_sounds: u32,
     command_history_clears: u32,
     sync_reload_calls: u32,
@@ -166,6 +168,20 @@ impl InMemorySettingsHost {
     #[must_use]
     pub fn network_scans(&self) -> u32 {
         self.lock().network_scans
+    }
+
+    #[must_use]
+    pub fn recorded_network_connects(&self) -> Vec<(String, Option<String>, bool)> {
+        self.lock().network_connect_calls.clone()
+    }
+
+    pub fn set_wifi_connect_error(&self, uuid: &str, message: Option<String>) {
+        let mut g = self.lock();
+        if let Some(msg) = message {
+            g.fail_wifi_connect_for.insert(uuid.to_owned(), msg);
+        } else {
+            g.fail_wifi_connect_for.remove(uuid);
+        }
     }
 
     /// Returns how many times `audio_test_sound` was called in tests.

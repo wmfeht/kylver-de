@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 mod reconciliation;
+mod wifi;
 
 use super::refresh::parse_saved_connection_settings;
 use super::vpn_actions::{NmcliVpnAction, build_nmcli_vpn_args, is_dbus_auth_error};
@@ -14,6 +15,7 @@ fn saved_conn(path: &str, uuid: &str, name: &str, conn_type: &str) -> SavedConne
         uuid: uuid.to_owned(),
         name: name.to_owned(),
         conn_type: conn_type.to_owned(),
+        ssid: None,
     }
 }
 

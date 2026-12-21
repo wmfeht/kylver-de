@@ -529,6 +529,17 @@ settings_host! {
         /// Returns a human-readable error string if validation, IPC, or NetworkManager fails.
         fn network_connect(&self, ssid: &str, passphrase: Option<&str>) -> Result<(), String>;
 
+        /// Connects to Wi-Fi network `ssid` by saved NetworkManager profile `uuid`.
+        ///
+        /// # Errors
+        /// Returns a human-readable error string if validation, IPC, or NetworkManager fails.
+        fn network_connect_profile(
+            &self,
+            ssid: &str,
+            uuid: &str,
+            passphrase: Option<&str>,
+        ) -> Result<(), String>;
+
         /// Disconnects the specified network interface `iface` (or the active primary interface when
         /// `None`).
         ///
