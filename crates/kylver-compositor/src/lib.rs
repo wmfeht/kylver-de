@@ -168,6 +168,9 @@ pub struct CompositorConfig {
     /// `500..=3000` µs). When `None`, loads from layered `shell.toml` / `kylver.toml`
     /// configuration (or uses the rolling per-output EMA when unset).
     pub render_margin_us: Option<u32>,
+    /// Publish session environment variables to the host's `systemd --user` and D-Bus activation
+    /// environments in nested mode, snapshotting and restoring prior values on exit.
+    pub publish_activation_env: bool,
 }
 
 impl Default for CompositorConfig {
@@ -193,6 +196,7 @@ impl Default for CompositorConfig {
             enable_keyring: false,
             frame_scheduling: None,
             render_margin_us: None,
+            publish_activation_env: false,
         }
     }
 }

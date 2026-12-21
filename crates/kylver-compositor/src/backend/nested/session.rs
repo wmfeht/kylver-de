@@ -11,7 +11,7 @@ use crate::{
     ipc::{IpcServer, resolve_control_socket_path},
     logind::{LogindBridge, LogindConfig},
     security_context::SecurityContextHost,
-    session::{SessionEnv, SessionEnvSync},
+    session::{CommandRunner, SessionEnv, SessionEnvSnapshot, SessionEnvSync, SystemCommandRunner},
     shell_protocol::ExternalShellTrustConfig,
     spawn_initial_command,
     state::KylverState,
@@ -28,12 +28,57 @@ pub(super) struct InitialOutput {
     pub(super) dmabuf_advertised: bool,
 }
 
+pub(crate) struct NestedActivationEnv<R = SystemCommandRunner> {
+    sync: SessionEnvSync<R>,
+    snapshot: Option<SessionEnvSnapshot>,
+}
+
+impl<R: CommandRunner> NestedActivationEnv<R> {
+    pub(crate) const fn new(sync: SessionEnvSync<R>) -> Self {
+        Self {
+            sync,
+            snapshot: None,
+        }
+    }
+
+    pub(crate) fn sync_startup(&mut self, env: &SessionEnv, publish: bool) -> bool {
+        if !publish {
+            return false;
+        }
+        let (report, snapshot) = self.sync.publish_with_snapshot(env);
+        debug!(target: super::LOG_TARGET,
+            systemd_updated = report.systemd_updated,
+            dbus_updated = report.dbus_updated,
+            "published nested compositor startup session environment"
+        );
+        if snapshot.has_updates() {
+            self.snapshot = Some(snapshot);
+        }
+        // Only allow later XWayland/cursor systemd hooks when startup set-environment succeeded.
+        report.systemd_updated
+    }
+
+    pub(crate) fn restore_on_exit(&mut self) -> bool {
+        self.snapshot
+            .take()
+            .is_some_and(|snapshot| self.sync.restore_snapshot(&snapshot))
+    }
+
+    pub(super) fn is_systemd_autostart_active(&self) -> bool {
+        self.sync.is_systemd_autostart_active()
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn runner(&self) -> &R {
+        self.sync.runner()
+    }
+}
+
 pub(super) struct Session {
     pub(super) logind: LogindBridge,
     pub(super) locker_supervisor: LockerSupervisor,
     pub(super) shell_supervisor: ShellSupervisor,
-    session_env_published: bool,
-    session_env_sync: SessionEnvSync,
+    activation_env: NestedActivationEnv,
     pub(super) session_env_pairs: Vec<(String, String)>,
     session_env: SessionEnv,
     pub(super) external_trust: Option<ExternalShellTrustConfig>,
@@ -81,17 +126,12 @@ impl Session {
             config.enable_keyring,
         );
         let session_env_pairs = session_env.as_pairs();
-        let session_env_sync = SessionEnvSync::new();
-        let session_env_published = if !state.headless_mode {
-            let report = session_env_sync.publish_startup(&session_env);
-            debug!(target: super::LOG_TARGET, systemd_updated = report.systemd_updated,
-                dbus_updated = report.dbus_updated,
-                "published compositor startup session environment"
-            );
-            report.systemd_updated
-        } else {
-            false
-        };
+        let mut activation_env = NestedActivationEnv::new(SessionEnvSync::new());
+        let published = activation_env.sync_startup(
+            &session_env,
+            config.publish_activation_env && !state.headless_mode,
+        );
+        state.suppress_activation_env = !published;
 
         let shell_supervisor =
             ShellSupervisor::with_defaults(config.shell_ownership, config.shell_binary.clone());
@@ -107,8 +147,7 @@ impl Session {
             logind,
             locker_supervisor,
             shell_supervisor,
-            session_env_published,
-            session_env_sync,
+            activation_env,
             session_env_pairs,
             session_env,
             external_trust,
@@ -165,7 +204,7 @@ impl Session {
         spawn_initial_command(&config.spawn_command, &self.session_env);
 
         if config.enable_autostart && !state.headless_mode {
-            let systemd_autostart_active = self.session_env_sync.is_systemd_autostart_active();
+            let systemd_autostart_active = self.activation_env.is_systemd_autostart_active();
             let report = AutostartRunner::launch_if_not_systemd_managed(
                 &self.session_env,
                 systemd_autostart_active,
@@ -193,8 +232,6 @@ impl Session {
     pub(super) fn close_sockets(&mut self, listener: ListeningSocket) {
         drop(self.ipc_server.take());
         drop(listener);
-        if self.session_env_published {
-            let _ = self.session_env_sync.unset_session_env();
-        }
+        let _ = self.activation_env.restore_on_exit();
     }
 }

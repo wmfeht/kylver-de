@@ -104,6 +104,7 @@ fn build_auto_modal_ctx(hub: &ServiceHub, args: serde_json::Value) -> ModalCtx {
         is_light: snap.theme.tokens.is_light,
         args,
         open_generation: 1,
+        ..ModalCtx::default()
     }
 }
 

@@ -241,6 +241,7 @@ fn default_modal_ctx() -> ModalCtx {
         is_light: false,
         args: json!({}),
         open_generation: 1,
+        ..ModalCtx::default()
     }
 }
 
