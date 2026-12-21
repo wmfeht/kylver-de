@@ -7,7 +7,9 @@ use smithay::reexports::wayland_server::Resource;
 
 use super::{
     ShellProtocolState,
-    payloads::{send_hdr_state_snapshot, send_state_snapshot, send_theme_changed},
+    payloads::{
+        send_hdr_state_snapshot, send_keybinds_snapshot, send_state_snapshot, send_theme_changed,
+    },
 };
 
 const MAX_HDR_REVERT_ERROR_BYTES: usize = 1024;
@@ -36,6 +38,25 @@ impl ShellProtocolState {
             send_state_snapshot(manager, &json);
         }
         self.last_snapshot_json = Some(json);
+    }
+
+    pub fn broadcast_keybinds_snapshot(&mut self, layout: &str, json: String) {
+        self.managers.retain(|(_, mgr)| mgr.is_alive());
+        if self.managers.is_empty() {
+            self.last_keybinds_json = None;
+            self.last_keybinds_layout = None;
+            return;
+        }
+        if self.last_keybinds_json.as_deref() == Some(json.as_str())
+            && self.last_keybinds_layout.as_deref() == Some(layout)
+        {
+            return;
+        }
+        for (_, manager) in &self.managers {
+            send_keybinds_snapshot(manager, &json);
+        }
+        self.last_keybinds_json = Some(json);
+        self.last_keybinds_layout = Some(layout.to_owned());
     }
 
     /// Broadcasts `theme_changed(toml_payload)` (or `theme_changed_fd` via `memfd` when large) to

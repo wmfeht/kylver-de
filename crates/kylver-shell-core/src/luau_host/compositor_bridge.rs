@@ -2,7 +2,9 @@
 
 //! Compositor snapshots, workspace and window commands, and input layout changes.
 
-use kylver_luau::{BUILTIN_KEYBINDS, HostError, HostResult, KeybindOverrides, ServiceDomain};
+use kylver_luau::{
+    BUILTIN_KEYBINDS, HostError, HostResult, KeybindOverrides, ServiceDomain, validate_chord,
+};
 use serde_json::{Value, json};
 
 use super::arguments::{extract_str, extract_u64, parse_json_strict_i32, parse_json_strict_u32};
@@ -61,7 +63,7 @@ impl RealHostBridge {
             "kbd_brightness_get" => self.kbd_brightness_get(&snap),
             "kbd_brightness_set" => self.kbd_brightness_set(&snap, &params),
             "kbd_brightness_adjust" => self.kbd_brightness_adjust(&snap, &params),
-            "keybinds" => self.keybinds(&snap),
+            "keybinds" => self.keybinds(),
 
             other => Err(HostError::Unsupported(format!(
                 "service.compositor.{other}"
@@ -102,10 +104,10 @@ impl RealHostBridge {
         Ok(json!({"ok":true,"window_id":win_id}))
     }
 
-    fn keybinds(&self, snap: &kylver_services::ShellSnapshot) -> HostResult<Value> {
-        let live = &snap.compositor.raw().keybinds;
+    fn keybinds(&self) -> HostResult<Value> {
+        let live = self.hub.keybinds();
         if !live.is_empty() {
-            return serialize_json(live);
+            return serialize_json(&live);
         }
         let overrides = if let Some(ref path) = self.keybinds_path {
             KeybindOverrides::load_from_path(path).unwrap_or_default()
@@ -118,6 +120,10 @@ impl RealHostBridge {
             .iter()
             .map(|spec| {
                 let chord = overrides.effective_chord(spec.id, spec.default_chord);
+                let overridden = match (validate_chord(spec.default_chord), validate_chord(chord)) {
+                    (Ok(default_kc), Ok(active_kc)) => default_kc != active_kc,
+                    _ => chord != spec.default_chord,
+                };
                 json!({
                     "id": spec.id,
                     "chord": chord,
@@ -125,7 +131,7 @@ impl RealHostBridge {
                     "label": spec.label,
                     "description": spec.description,
                     "category": spec.category.label(),
-                    "overridden": chord != spec.default_chord,
+                    "overridden": overridden,
                 })
             })
             .collect();

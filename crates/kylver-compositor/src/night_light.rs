@@ -1328,24 +1328,10 @@ mod tests {
             _: &Connection,
             _: &QueueHandle<Self>,
         ) {
-            match event {
-                ClientManagerEvent::StateSnapshot { json_payload } => {
-                    if let Ok(snap) = serde_json::from_str::<CompositorSnapshot>(&json_payload) {
-                        state.snapshots.push(snap);
-                    }
-                }
-                ClientManagerEvent::StateSnapshotFd { memfd, byte_size } => {
-                    use std::os::unix::fs::FileExt;
-                    let mut buf = vec![0_u8; byte_size as usize];
-                    if std::fs::File::from(memfd)
-                        .read_exact_at(&mut buf, 0)
-                        .is_ok()
-                        && let Ok(snap) = serde_json::from_slice::<CompositorSnapshot>(&buf)
-                    {
-                        state.snapshots.push(snap);
-                    }
-                }
-                _ => {}
+            if let ClientManagerEvent::StateSnapshot { json_payload } = event
+                && let Ok(snap) = serde_json::from_str::<CompositorSnapshot>(&json_payload)
+            {
+                state.snapshots.push(snap);
             }
         }
     }

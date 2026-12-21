@@ -134,7 +134,7 @@ mod tests {
 
     #[cfg(any(feature = "client", feature = "server"))]
     fn assert_manager_interface(iface: &wayland_backend::protocol::Interface) {
-        assert_eq!(iface.version, 7);
+        assert_eq!(iface.version, 8);
         for (opcode, name, since) in [
             (12, "quit_session", 2),
             (13, "set_night_light", 3),
@@ -164,6 +164,8 @@ mod tests {
             (14, "hdr_state_snapshot", 7),
             (15, "hdr_state_snapshot_fd", 7),
             (16, "hdr_revert_pending", 7),
+            (17, "keybinds_snapshot", 8),
+            (18, "keybinds_snapshot_fd", 8),
         ] {
             assert_eq!(iface.events[opcode].name, name);
             assert_eq!(iface.events[opcode].since, since);
@@ -343,6 +345,12 @@ mod tests {
                 error_message,
             } => {
                 let _ = (output_name, remaining_secs, error_message);
+            }
+            ManagerEvent::KeybindsSnapshot { json_payload } => {
+                let _ = json_payload;
+            }
+            ManagerEvent::KeybindsSnapshotFd { memfd, byte_size } => {
+                let _ = (memfd, byte_size);
             }
         };
     }

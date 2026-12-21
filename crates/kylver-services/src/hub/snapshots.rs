@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-use kylver_protocol::ipc::CompositorSnapshot;
+use kylver_protocol::ipc::{CompositorSnapshot, KeybindSummary};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -246,6 +246,26 @@ impl ServiceHub {
         if outputs_changed {
             let _ = self.inner.monitors.on_outputs_changed(&next_outputs);
         }
+    }
+
+    pub fn update_keybinds(&self, keybinds: Vec<KeybindSummary>) {
+        let mut guard = self
+            .inner
+            .keybinds
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *guard != keybinds {
+            *guard = keybinds;
+        }
+    }
+
+    #[must_use]
+    pub fn keybinds(&self) -> Vec<KeybindSummary> {
+        self.inner
+            .keybinds
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Refreshes the wall-clock snapshot immediately and wakes [`ServiceSlice::Clock`]

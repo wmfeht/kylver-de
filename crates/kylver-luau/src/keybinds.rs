@@ -192,7 +192,7 @@ pub const BUILTIN_KEYBINDS: &[KeybindSpec] = &[
         id: "window_close",
         category: KeybindCategory::WindowsLayout,
         label: "Close Focused Window",
-        description: "Request the focused window to close (also Mod+Q by default).",
+        description: "Request the focused window to close.",
         default_chord: "Mod+W",
         allow_when_locked: false,
         repeatable: false,

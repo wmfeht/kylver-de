@@ -113,35 +113,31 @@ fn compositor_keybinds_merges_builtin_catalog_with_keybind_overrides() {
 
 #[test]
 fn compositor_keybinds_prefers_live_snapshot_bindings() {
-    use kylver_protocol::ipc::{CompositorSnapshot, KeybindSummary};
+    use kylver_protocol::ipc::KeybindSummary;
 
     let hub = ServiceHub::offline();
-    hub.update_compositor_snapshot(CompositorSnapshot {
-        active_layout: "kylver.scroll".to_owned(),
-        keybinds: vec![
-            KeybindSummary {
-                id: "keybinds_cheatsheet".to_owned(),
-                chord: "Mod+Slash".to_owned(),
-                default_chord: "Mod+Slash".to_owned(),
-                label: "Keybindings Cheatsheet".to_owned(),
-                description: "Open help dialog".to_owned(),
-                category: "System & Overlays".to_owned(),
-                overridden: false,
-                layout: None,
-            },
-            KeybindSummary {
-                id: "scroll.center_column".to_owned(),
-                chord: "Mod+C".to_owned(),
-                default_chord: "Mod+C".to_owned(),
-                label: "Center Column".to_owned(),
-                description: "Center the focused column.".to_owned(),
-                category: "Windows & Layout".to_owned(),
-                overridden: false,
-                layout: Some("kylver.scroll".to_owned()),
-            },
-        ],
-        ..CompositorSnapshot::default()
-    });
+    hub.update_keybinds(vec![
+        KeybindSummary {
+            id: "keybinds_cheatsheet".to_owned(),
+            chord: "Mod+Slash".to_owned(),
+            default_chord: "Mod+Slash".to_owned(),
+            label: "Keybindings Cheatsheet".to_owned(),
+            description: "Open help dialog".to_owned(),
+            category: "System & Overlays".to_owned(),
+            overridden: false,
+            layout: None,
+        },
+        KeybindSummary {
+            id: "scroll.center_column".to_owned(),
+            chord: "Mod+C".to_owned(),
+            default_chord: "Mod+C".to_owned(),
+            label: "Center Column".to_owned(),
+            description: "Center the focused column.".to_owned(),
+            category: "Windows & Layout".to_owned(),
+            overridden: false,
+            layout: Some("kylver.scroll".to_owned()),
+        },
+    ]);
 
     let popups = Arc::new(Mutex::new(PopupCoordinator::new()));
     let bridge = Arc::new(

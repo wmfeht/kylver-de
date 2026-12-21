@@ -111,7 +111,7 @@ function Keybinds.setup(kylver: KylverApi)
 	local function bind_defaults(id: string, chords: { string }, handler: Handler)
 		local override = kylver.chord(id, "")
 		if override ~= "" then
-			kylver.bind(override, handler, { id = id, overridden = true })
+			kylver.bind(override, handler, { id = id, overridden = if #chords > 1 then true else nil })
 			return
 		end
 		for _, chord in chords do

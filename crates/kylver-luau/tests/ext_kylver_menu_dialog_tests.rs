@@ -660,6 +660,26 @@ fn menu_dialog_keybindings_supports_multitoken_action_alias_filter_and_clamped_p
     }
     assert_eq!(dialog.state("action id match")["filtered_count"], json!(1));
 
+    assert!(
+        dialog
+            .mgr
+            .on_modal_key("kylver.menu-dialog", json!({ "key": "u", "ctrl": true }))
+    );
+    for ch in "viewport".chars() {
+        let s = ch.to_string();
+        dialog.type_char(&s, &s);
+    }
+    assert_eq!(
+        dialog.state("description-only match")["filtered_count"],
+        json!(1)
+    );
+    assert!(
+        dialog
+            .rendered_texts("render viewport match")
+            .iter()
+            .any(|t| t.contains("Center Column"))
+    );
+
     dialog.press("Escape");
     assert_eq!(dialog.state("closed by escape")["opened"], json!(false));
 }

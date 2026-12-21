@@ -361,7 +361,7 @@ fn category_sort_rank(category: &str) -> usize {
     KeybindCategory::ALL
         .iter()
         .position(|c| c.label() == category)
-        .unwrap_or_else(|| if category == "Custom Workflows" { 6 } else { 5 })
+        .unwrap_or_else(|| if category == "Custom Workflows" { 5 } else { 6 })
 }
 
 fn resolve_active_keybind(plugin_id: &str, chord: &KeyChord, meta: &BindingMeta) -> ActiveKeybind {

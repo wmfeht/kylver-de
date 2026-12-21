@@ -134,6 +134,7 @@ impl KylverState {
         self.layout_registry.rescan_and_reload();
         self.workflow_registry.rescan_and_reload();
         self.decoration_registry.rescan_and_reload();
+        self.push_shell_keybinds_snapshot();
         self.decorations_dirty = true;
         self.needs_redraw = true;
         let available_layouts = self.layout_registry.ordered_layout_ids();
@@ -231,7 +232,7 @@ impl KylverState {
         {
             info!("detected keybinds.toml change; reloading workflows");
             self.workflow_registry.rescan_and_reload();
-            self.push_shell_state_snapshot();
+            self.push_shell_keybinds_snapshot();
         }
 
         if self

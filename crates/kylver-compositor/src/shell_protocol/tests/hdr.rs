@@ -33,9 +33,11 @@ pub(super) struct HdrShellClient {
     pub(super) compositor: Option<WlCompositor>,
     pub(super) manager: Option<ClientManager>,
     pub(super) snapshots: Vec<CompositorSnapshot>,
+    pub(super) inline_snapshot_bytes: Vec<usize>,
     pub(super) hdr_commands: Vec<(String, u64, String)>,
     pub(super) hdr_snapshots: Vec<String>,
     pub(super) hdr_revert_events: Vec<(String, u32, String)>,
+    pub(super) keybinds_snapshots: Vec<String>,
     pub(super) panel_events: Vec<String>,
 }
 
@@ -101,7 +103,8 @@ impl HandleEvent<ClientManager> for HdrShellClient {
     ) {
         match event {
             ClientManagerEvent::StateSnapshot { json_payload } => {
-                self.record_snapshot(json_payload)
+                self.inline_snapshot_bytes.push(json_payload.len());
+                self.record_snapshot(json_payload);
             }
             ClientManagerEvent::StateSnapshotFd { memfd, byte_size } => {
                 let json = Self::read_memfd(memfd, byte_size);
@@ -132,6 +135,13 @@ impl HandleEvent<ClientManager> for HdrShellClient {
             } => {
                 self.hdr_revert_events
                     .push((output_name, remaining_secs, error_message));
+            }
+            ClientManagerEvent::KeybindsSnapshot { json_payload } => {
+                self.keybinds_snapshots.push(json_payload);
+            }
+            ClientManagerEvent::KeybindsSnapshotFd { memfd, byte_size } => {
+                self.keybinds_snapshots
+                    .push(Self::read_memfd(memfd, byte_size));
             }
             _ => {}
         }
@@ -247,7 +257,9 @@ pub(super) fn make_hdr_state(
 ) {
     let tmp = TempDir::new().expect("tempdir");
     let display = Display::new().expect("display");
-    let mut state = KylverState::new(
+    let theme_store =
+        kylver_tokens::ThemeStore::load_from_paths(None, Some(tmp.path().join("theme.toml")));
+    let mut state = KylverState::new_with_config_paths(
         display.handle(),
         name.to_owned(),
         Size::new(1920, 1080),
@@ -255,6 +267,9 @@ pub(super) fn make_hdr_state(
         None,
         None,
         None,
+        theme_store,
+        Some(tmp.path().join("keybinds.toml")),
+        Some(tmp.path().join("settings.sock")),
     )
     .expect("state");
     state.monitor_store =
@@ -329,8 +344,8 @@ fn v7_hdr_events_are_gated_by_manager_version_and_truncate_or_use_fd() {
     let (_tmp, mut display, mut state, _dp1, _dp2) = make_hdr_state("kylver-hdr-v7-gate");
     let (v6_conn, mut v6_q, mut v6) = connect_client(&mut display, &mut state, 6);
     let (v7_conn, mut v7_q, mut v7) = connect_client(&mut display, &mut state, 7);
-    assert_eq!(v6.advertised_version, Some(7));
-    assert_eq!(v7.advertised_version, Some(7));
+    assert_eq!(v6.advertised_version, Some(8));
+    assert_eq!(v7.advertised_version, Some(8));
 
     state
         .shell
@@ -641,4 +656,74 @@ fn v7_hdr_requests_dispatch_window_output_confirm_ab_and_blur_rect() {
     check_window_hdr_requests(&mut f, &mgr, app.window_id);
     check_output_hdr_and_blur_rect(&mut f, &mgr, &panel, dp1);
     check_output_hdr_rejections_and_geometry_reclamp(&mut f, &mgr, dp1);
+}
+
+#[test]
+fn v8_keybinds_snapshot_is_version_gated_and_sent_out_of_band() {
+    use kylver_protocol::ipc::KeybindSummary;
+
+    let (_tmp, mut display, mut state, _dp1, _dp2) = make_hdr_state("kylver-keybinds-v8-gate");
+    let (v7_conn, mut v7_q, mut v7) = connect_client(&mut display, &mut state, 7);
+    let (v8_conn, mut v8_q, mut v8) = connect_client(&mut display, &mut state, 8);
+    assert_eq!(v8.advertised_version, Some(8));
+
+    pump(
+        (&mut display, &mut state),
+        (&v7_conn, &mut v7_q, &mut v7),
+        4,
+    );
+    pump(
+        (&mut display, &mut state),
+        (&v8_conn, &mut v8_q, &mut v8),
+        4,
+    );
+
+    assert!(v7.keybinds_snapshots.is_empty());
+    assert!(
+        !v8.inline_snapshot_bytes.is_empty(),
+        "state_snapshot must arrive inline without keybinds bloat"
+    );
+    assert_eq!(v8.keybinds_snapshots.len(), 1);
+    let initial: Vec<KeybindSummary> =
+        serde_json::from_str(&v8.keybinds_snapshots[0]).expect("parse initial keybinds");
+    assert!(initial.iter().any(|kb| kb.id == "keybinds_cheatsheet"));
+    assert!(initial.iter().all(|kb| kb.layout.is_none()));
+
+    state.dispatch(kylver_core::Action::SetWorkspaceLayout(
+        "kylver.scroll".to_owned(),
+    ));
+    pump(
+        (&mut display, &mut state),
+        (&v8_conn, &mut v8_q, &mut v8),
+        4,
+    );
+    let scroll: Vec<KeybindSummary> =
+        serde_json::from_str(v8.keybinds_snapshots.last().expect("scroll keybinds"))
+            .expect("parse scroll keybinds");
+    assert!(
+        scroll
+            .iter()
+            .any(|kb| kb.layout.as_deref() == Some("kylver.scroll"))
+    );
+
+    let mut overrides = kylver_luau::KeybindOverrides::default();
+    overrides
+        .bindings
+        .insert("keybinds_cheatsheet".into(), "Mod+F1".into());
+    state.workflow_registry.set_overrides(overrides);
+    state.push_shell_keybinds_snapshot();
+    pump(
+        (&mut display, &mut state),
+        (&v8_conn, &mut v8_q, &mut v8),
+        4,
+    );
+    let reloaded: Vec<KeybindSummary> =
+        serde_json::from_str(v8.keybinds_snapshots.last().expect("reloaded keybinds"))
+            .expect("parse reloaded keybinds");
+    assert!(
+        reloaded
+            .iter()
+            .any(|kb| kb.id == "keybinds_cheatsheet" && kb.chord == "Mod+F1" && kb.overridden)
+    );
+    assert!(v7.keybinds_snapshots.is_empty());
 }

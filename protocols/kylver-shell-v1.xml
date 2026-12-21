@@ -16,7 +16,7 @@
     (`wl_output`), clipboard (`wl_data_device`), and IME (`text-input-v3`).
   </description>
 
-  <interface name="kylver_shell_manager_v1" version="7">
+  <interface name="kylver_shell_manager_v1" version="8">
     <description summary="privileged manager global for Kylver shell panels and control">
       Bound exclusively by the trusted `kylver-shell` process to register shell
       panels, issue compositor workspace/layout/window actions, receive live
@@ -478,6 +478,23 @@
       <arg name="output_name" type="string" summary="Wayland output connector name"/>
       <arg name="remaining_secs" type="uint" summary="seconds remaining before automatic revert (0 when cleared)"/>
       <arg name="error_message" type="string" summary="optional error description (up to 1024 bytes, empty if none)"/>
+    </event>
+
+    <event name="keybinds_snapshot" since="8">
+      <description summary="push active compositor keybindings catalog to the shell">
+        Delivers a UTF-8 JSON array of `KeybindSummary` entries on manager bind,
+        workflow or `keybinds.toml` reload, and active layout changes.
+      </description>
+      <arg name="json_payload" type="string" summary="JSON-encoded array of KeybindSummary entries"/>
+    </event>
+
+    <event name="keybinds_snapshot_fd" since="8">
+      <description summary="push active compositor keybindings catalog to the shell via memfd">
+        Memfd fallback for `keybinds_snapshot` when the UTF-8 JSON payload exceeds
+        Wayland's inline wire buffer limit.
+      </description>
+      <arg name="memfd" type="fd" summary="memfd containing UTF-8 JSON KeybindSummary array bytes at offset 0"/>
+      <arg name="byte_size" type="uint" summary="exact byte length of the UTF-8 JSON payload"/>
     </event>
   </interface>
 

@@ -34,6 +34,7 @@ pub(super) fn bound(state: &mut KylverState, client: &Client, manager: KylverShe
     if let Ok(json) = serde_json::to_string(&snapshot) {
         state.shell.broadcast_state_snapshot(json);
     }
+    state.push_shell_keybinds_snapshot();
     let theme_toml = state.theme_toml_payload();
     if !theme_toml.is_empty() {
         send_theme_changed(&manager, &theme_toml);

@@ -2,7 +2,9 @@
 
 //! Events consumed by the shell, including conversions from the input state machines.
 
-use kylver_protocol::ipc::{CaptureEventPayload, CompositorSnapshot, HdrPopoverStateSnapshot};
+use kylver_protocol::ipc::{
+    CaptureEventPayload, CompositorSnapshot, HdrPopoverStateSnapshot, KeybindSummary,
+};
 use kylver_services::IdleNotificationKind;
 use rune::{KeyEvent, KeyModifierState, Mods, PointerButton, TouchPhase, WheelEvent};
 use wayland_client::backend::ObjectId;
@@ -85,6 +87,7 @@ pub enum WaylandEvent {
     },
     /// Compositor pushed an updated [`HdrPopoverStateSnapshot`] (`v7`).
     HdrStateSnapshot(Box<HdrPopoverStateSnapshot>),
+    KeybindsSnapshot(Vec<KeybindSummary>),
     /// Compositor ticked or cleared a 15-second HDR revert confirmation countdown (`v7`).
     HdrRevertPending {
         /// Connector name awaiting confirmation.

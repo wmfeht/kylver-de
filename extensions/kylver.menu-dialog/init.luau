@@ -691,46 +691,31 @@ local function category_rank(cat: string): number
 	return CATEGORY_ORDER[cat] or 99
 end
 
+local KEY_SEARCH_ALIASES: { { tokens: { string }, alias: string } } = {
+	{ tokens = { "mod+" }, alias = "super" },
+	{ tokens = { "slash" }, alias = "/" },
+	{ tokens = { "return" }, alias = "enter" },
+	{ tokens = { "escape" }, alias = "esc" },
+	{ tokens = { "prior", "page_up" }, alias = "pageup pgup" },
+	{ tokens = { "next", "page_down" }, alias = "pagedown pgdn" },
+	{ tokens = { "comma" }, alias = "," },
+	{ tokens = { "period" }, alias = "." },
+	{ tokens = { "minus" }, alias = "-" },
+	{ tokens = { "equal" }, alias = "=" },
+	{ tokens = { "grave" }, alias = "`" },
+	{ tokens = { "bracketleft" }, alias = "[" },
+	{ tokens = { "bracketright" }, alias = "]" },
+}
+
 local function key_search_aliases(keys_lower: string): string
 	local parts: { string } = {}
-	if string.find(keys_lower, "mod+", 1, true) ~= nil then
-		table.insert(parts, "super")
-	end
-	if string.find(keys_lower, "slash", 1, true) ~= nil then
-		table.insert(parts, "/")
-	end
-	if string.find(keys_lower, "return", 1, true) ~= nil then
-		table.insert(parts, "enter")
-	end
-	if string.find(keys_lower, "escape", 1, true) ~= nil then
-		table.insert(parts, "esc")
-	end
-	if string.find(keys_lower, "prior", 1, true) ~= nil or string.find(keys_lower, "page_up", 1, true) ~= nil then
-		table.insert(parts, "pageup pgup")
-	end
-	if string.find(keys_lower, "next", 1, true) ~= nil or string.find(keys_lower, "page_down", 1, true) ~= nil then
-		table.insert(parts, "pagedown pgdn")
-	end
-	if string.find(keys_lower, "comma", 1, true) ~= nil then
-		table.insert(parts, ",")
-	end
-	if string.find(keys_lower, "period", 1, true) ~= nil then
-		table.insert(parts, ".")
-	end
-	if string.find(keys_lower, "minus", 1, true) ~= nil then
-		table.insert(parts, "-")
-	end
-	if string.find(keys_lower, "equal", 1, true) ~= nil then
-		table.insert(parts, "=")
-	end
-	if string.find(keys_lower, "grave", 1, true) ~= nil then
-		table.insert(parts, "`")
-	end
-	if string.find(keys_lower, "bracketleft", 1, true) ~= nil then
-		table.insert(parts, "[")
-	end
-	if string.find(keys_lower, "bracketright", 1, true) ~= nil then
-		table.insert(parts, "]")
+	for _, entry in KEY_SEARCH_ALIASES do
+		for _, token in entry.tokens do
+			if string.find(keys_lower, token, 1, true) ~= nil then
+				table.insert(parts, entry.alias)
+				break
+			end
+		end
 	end
 	return table.concat(parts, " ")
 end

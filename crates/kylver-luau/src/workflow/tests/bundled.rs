@@ -502,11 +502,66 @@ fn active_bindings_reflect_overrides_layout_and_custom_workflows() {
     let overrides = KeybindOverrides {
         bindings: BTreeMap::from([
             ("window_close".to_owned(), "Mod+X".to_owned()),
-            ("keybinds_cheatsheet".to_owned(), "Mod+F1".to_owned()),
+            ("keybinds_cheatsheet".to_owned(), "Mod+Slash".to_owned()),
+            ("launcher_toggle".to_owned(), "super+space".to_owned()),
         ]),
         ..KeybindOverrides::default()
     };
     overrides.save_atomic(&kb_path).expect("save overrides");
+
+    let overridden_only = WorkflowRegistry::discover_with_keybinds_path(
+        vec![workflows_root.clone()],
+        Some(kb_path.clone()),
+    );
+    let without_custom = overridden_only.active_bindings("kylver.master");
+    let window_close = without_custom
+        .iter()
+        .find(|kb| kb.id == "window_close")
+        .expect("overridden window_close");
+    assert_eq!(window_close.chord, "Mod+X");
+    assert!(window_close.overridden);
+    assert!(
+        !window_close.description.contains("Mod+Q"),
+        "overridden window_close must not claim Mod+Q alias: {}",
+        window_close.description
+    );
+    assert!(
+        !without_custom.iter().any(|kb| kb.chord == "Mod+W"),
+        "overriding window_close must drop Mod+W"
+    );
+    assert!(
+        !without_custom.iter().any(|kb| kb.chord == "Mod+Q"),
+        "overriding window_close must drop Mod+Q on its own"
+    );
+    let unchanged_cheatsheet = without_custom
+        .iter()
+        .find(|kb| kb.id == "keybinds_cheatsheet")
+        .expect("keybinds_cheatsheet");
+    assert_eq!(unchanged_cheatsheet.chord, "Mod+Slash");
+    assert!(
+        !unchanged_cheatsheet.overridden,
+        "explicitly setting default chord must not mark binding overridden"
+    );
+    let unchanged_launcher = without_custom
+        .iter()
+        .find(|kb| kb.id == "launcher_toggle")
+        .expect("launcher_toggle");
+    assert_eq!(unchanged_launcher.chord, "Mod+Space");
+    assert!(
+        !unchanged_launcher.overridden,
+        "case/alias-equivalent default chord must not mark binding overridden"
+    );
+
+    let custom_overrides = KeybindOverrides {
+        bindings: BTreeMap::from([
+            ("window_close".to_owned(), "Mod+X".to_owned()),
+            ("keybinds_cheatsheet".to_owned(), "Mod+F1".to_owned()),
+        ]),
+        ..KeybindOverrides::default()
+    };
+    custom_overrides
+        .save_atomic(&kb_path)
+        .expect("save custom overrides");
 
     let user_wf_dir = tmp.path().join("workflows/custom");
     std::fs::create_dir_all(&user_wf_dir).expect("mkdir custom workflow");
@@ -526,6 +581,9 @@ function M.setup(kylver)
     kylver.bind("Mod+Y", function(_ctx)
         return { kylver.action.focus_next() }
     end)
+    kylver.bind("Mod+Z", function(_ctx)
+        return { kylver.action.focus_prev() }
+    end, { category = "Alpha Extras" })
     kylver.bind("Mod+Q", function(_ctx)
         return { kylver.action.focus_prev() }
     end)
@@ -560,5 +618,17 @@ return M
         live.iter()
             .any(|kb| kb.chord == "Mod+Q" && kb.category == "Custom Workflows"),
         "later custom plugin must shadow earlier alias"
+    );
+    let custom_wf_pos = live
+        .iter()
+        .position(|kb| kb.category == "Custom Workflows")
+        .expect("Custom Workflows entry");
+    let unknown_cat_pos = live
+        .iter()
+        .position(|kb| kb.category == "Alpha Extras")
+        .expect("Alpha Extras entry");
+    assert!(
+        custom_wf_pos < unknown_cat_pos,
+        "Custom Workflows must sort before unknown categories"
     );
 }

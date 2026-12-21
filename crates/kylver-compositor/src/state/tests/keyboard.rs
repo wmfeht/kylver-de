@@ -276,19 +276,27 @@ fn nested_fullscreen_toggle_round_trips_and_follows_rebindings() {
 }
 
 #[test]
-fn compositor_snapshot_exposes_live_keybinds_and_redacts_public_snapshot() {
+fn compositor_snapshot_omits_keybinds_while_active_keybind_summaries_track_overrides() {
     let (_display, mut state) = keyboard_state("snapshot-keybinds", Size::new(1280, 720));
 
     let snap = state.compositor_snapshot();
+    let json = serde_json::to_string(&snap).expect("serialize snapshot");
     assert!(
-        snap.keybinds
-            .iter()
-            .any(|kb| kb.id == "keybinds_cheatsheet" && kb.chord == "Mod+Slash"),
-        "live snapshot must expose keybinds_cheatsheet"
+        !json.contains("\"keybinds\""),
+        "CompositorSnapshot must stay free of keybinds payload"
     );
     assert!(
-        state.public_compositor_snapshot().keybinds.is_empty(),
-        "public control snapshot must omit keybind list"
+        json.len() <= 3072,
+        "CompositorSnapshot must stay inline-sized, got {} bytes",
+        json.len()
+    );
+
+    let initial = state.active_keybind_summaries();
+    assert!(
+        initial
+            .iter()
+            .any(|kb| kb.id == "keybinds_cheatsheet" && kb.chord == "Mod+Slash" && !kb.overridden),
+        "live keybind summaries must expose keybinds_cheatsheet"
     );
 
     let mut overrides = kylver_luau::KeybindOverrides::default();
@@ -296,12 +304,11 @@ fn compositor_snapshot_exposes_live_keybinds_and_redacts_public_snapshot() {
         .bindings
         .insert("keybinds_cheatsheet".into(), "Mod+F1".into());
     state.workflow_registry.set_overrides(overrides);
-    let updated = state.compositor_snapshot();
+    let updated = state.active_keybind_summaries();
     assert!(
         updated
-            .keybinds
             .iter()
-            .any(|kb| { kb.id == "keybinds_cheatsheet" && kb.chord == "Mod+F1" && kb.overridden })
+            .any(|kb| kb.id == "keybinds_cheatsheet" && kb.chord == "Mod+F1" && kb.overridden)
     );
 }
 

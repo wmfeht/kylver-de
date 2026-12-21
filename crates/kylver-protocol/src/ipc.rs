@@ -2164,9 +2164,6 @@ pub struct CompositorSnapshot {
     /// Distinct labels of visible Wayland idle inhibitors, for the trusted shell only.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub wayland_inhibitors: Vec<String>,
-    /// Active compositor keybindings for the trusted shell only.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub keybinds: Vec<KeybindSummary>,
 }
 
 /// Compact Start Menu application catalog entry pushed from `kylver-shell` to `kylver` over
@@ -2275,7 +2272,6 @@ impl Default for CompositorSnapshot {
             input: InputSnapshot::default(),
             keyboard_locks: KeyboardLockState::default(),
             wayland_inhibitors: Vec::new(),
-            keybinds: Vec::new(),
         }
     }
 }

@@ -89,7 +89,7 @@ impl KylverState {
         outputs
     }
 
-    fn active_keybind_summaries(&self) -> Vec<KeybindSummary> {
+    pub(crate) fn active_keybind_summaries(&self) -> Vec<KeybindSummary> {
         self.workflow_registry
             .active_bindings(self.core.active_layout_id())
             .into_iter()
@@ -143,7 +143,6 @@ impl KylverState {
             input: self.build_input_snapshot(),
             keyboard_locks: self.keyboard_locks,
             wayland_inhibitors: self.wayland_inhibitors(),
-            keybinds: self.active_keybind_summaries(),
         }
     }
 
@@ -165,7 +164,6 @@ impl KylverState {
     pub fn public_compositor_snapshot(&self) -> CompositorSnapshot {
         let mut snapshot = self.compositor_snapshot();
         snapshot.wayland_inhibitors.clear();
-        snapshot.keybinds.clear();
         if self.core.is_locked() {
             snapshot.windows.clear();
             snapshot.focused_window_id = None;
@@ -288,6 +286,20 @@ impl KylverState {
         let snapshot = self.compositor_snapshot();
         if let Ok(json) = serde_json::to_string(&snapshot) {
             self.shell.broadcast_state_snapshot(json);
+        }
+        if self.shell.last_keybinds_layout() != Some(self.core.active_layout_id()) {
+            self.push_shell_keybinds_snapshot();
+        }
+    }
+
+    pub fn push_shell_keybinds_snapshot(&mut self) {
+        if !self.shell.is_connected() {
+            return;
+        }
+        let keybinds = self.active_keybind_summaries();
+        if let Ok(json) = serde_json::to_string(&keybinds) {
+            self.shell
+                .broadcast_keybinds_snapshot(self.core.active_layout_id(), json);
         }
     }
 }
