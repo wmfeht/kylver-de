@@ -74,12 +74,7 @@ impl<T: HostTransport> HostRuntime<T> {
         }
 
         let args = parse_command_args(args_json);
-        if target == "settings"
-            && action.starts_with("bluetooth-")
-            && action != "bluetooth-status"
-            && self.sync_reply_tx.is_some()
-        {
-            self.dispatch_deferred_bluetooth_settings_command(route, &args);
+        if target == "settings" && self.try_dispatch_deferred_settings(route, &args) {
             return;
         }
         let result: Result<serde_json::Value, String> = match target {
@@ -109,6 +104,21 @@ impl<T: HostTransport> HostRuntime<T> {
             _ => self.panel_command(route, &args),
         };
         self.finish_shell_command_reply(route, result);
+    }
+
+    fn try_dispatch_deferred_settings(&self, route: CommandRoute<'_>, args: &[String]) -> bool {
+        if self.sync_reply_tx.is_none() {
+            return false;
+        }
+        if route.action.starts_with("bluetooth-") && route.action != "bluetooth-status" {
+            self.dispatch_deferred_bluetooth_settings_command(route, args);
+            return true;
+        }
+        if route.action == "audio-test-sound" {
+            self.dispatch_deferred_audio_test_sound(route);
+            return true;
+        }
+        false
     }
 
     // The idle IPC target belongs to an extension even when its bar button isn't placed.

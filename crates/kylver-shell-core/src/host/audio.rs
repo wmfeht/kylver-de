@@ -7,14 +7,29 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use calloop::channel::Sender;
 use kylver_services::ServiceHub;
 use kylver_services::pipewire::volume_to_percent;
 
+use super::commands::encode_shell_command_reply;
 use super::settings::{SettingsRequest, parse_bool_arg, parse_u32_arg, parse_volume_arg};
 use super::transport::HostTransport;
-use super::{CommandResult, HostRuntime};
+use super::{CommandResult, CommandRoute, DeferredShellReply, HostRuntime};
 
 impl<T: HostTransport> HostRuntime<T> {
+    pub(super) fn dispatch_deferred_audio_test_sound(&self, route: CommandRoute<'_>) {
+        if !self.hub.pipewire().is_live() {
+            self.finish_shell_command_reply(route, Ok(TestSoundOutcome::Offline.to_json()));
+            return;
+        }
+        let Some(reply_tx) = self.sync_reply_tx.clone() else {
+            return;
+        };
+        spawn_deferred_audio_test_sound(&self.hub, reply_tx, route.seq, || {
+            start_audio_test_sound(CANDIDATE_SOUNDS, CANDIDATE_PLAYERS)
+        });
+    }
+
     pub(super) fn handle_settings_audio_command(
         &mut self,
         action: &str,
@@ -215,6 +230,42 @@ fn play_audio_test_sound_detached(hub: &ServiceHub) -> TestSoundOutcome {
         drop(hub.spawn_blocking(move || wait_for_sound(&mut child)));
     }
     outcome
+}
+
+fn spawn_deferred_audio_test_sound(
+    hub: &ServiceHub,
+    reply_tx: Sender<DeferredShellReply>,
+    seq: u32,
+    start: impl FnOnce() -> (TestSoundOutcome, Option<Child>) + Send + 'static,
+) {
+    drop(hub.spawn_blocking(move || {
+        let (outcome, running) = start();
+        send_deferred_audio_reply(seq, &reply_tx, &outcome);
+        if let Some(mut child) = running {
+            wait_for_sound(&mut child);
+        }
+    }));
+}
+
+fn send_deferred_audio_reply(
+    seq: u32,
+    reply_tx: &Sender<DeferredShellReply>,
+    outcome: &TestSoundOutcome,
+) {
+    if seq == 0 {
+        return;
+    }
+    let (ok, payload) = encode_shell_command_reply(Ok(outcome.to_json()));
+    if reply_tx
+        .send(DeferredShellReply { seq, ok, payload })
+        .is_err()
+    {
+        tracing::debug!(
+            target: super::LOG_TARGET,
+            seq,
+            "dropping deferred audio-test-sound shell_reply because shell event loop shut down"
+        );
+    }
 }
 
 fn start_audio_test_sound(
@@ -491,6 +542,122 @@ mod tests {
         assert_eq!(
             fs::read_to_string(&log).expect("read log"),
             sound.to_str().expect("utf8")
+        );
+    }
+
+    fn deferred_reply_loop() -> (
+        calloop::EventLoop<'static, Vec<DeferredShellReply>>,
+        Sender<DeferredShellReply>,
+    ) {
+        use calloop::EventLoop;
+        use calloop::channel::{self, Channel, Event as ChannelEvent};
+
+        let (reply_tx, reply_rx): (Sender<DeferredShellReply>, Channel<DeferredShellReply>) =
+            channel::channel();
+        let event_loop: EventLoop<'static, Vec<DeferredShellReply>> =
+            EventLoop::try_new().expect("create calloop EventLoop");
+        event_loop
+            .handle()
+            .insert_source(reply_rx, |event, _, out| {
+                if let ChannelEvent::Msg(reply) = event {
+                    out.push(reply);
+                }
+            })
+            .expect("insert reply source");
+        (event_loop, reply_tx)
+    }
+
+    #[test]
+    fn deferred_audio_test_sound_replies_before_child_exits_and_reaps_it() {
+        let tmp = TempDir::new().expect("tempdir");
+        let sound = tmp.path().join("chime.oga");
+        fs::write(&sound, b"fixture").expect("write sound");
+        let done = tmp.path().join("done.flag");
+        let player = tmp.path().join("pw-play");
+        write_fixture(
+            &player,
+            &format!("#!/bin/sh\nsleep 0.35\n: > \"{}\"\n", done.display()),
+            true,
+        );
+
+        let hub = ServiceHub::offline();
+        let (mut event_loop, reply_tx) = deferred_reply_loop();
+        let mut received = Vec::new();
+        let sound_str = sound.to_str().expect("utf8").to_owned();
+        let player_str = player.to_str().expect("utf8").to_owned();
+        let expected_player = player_str.clone();
+        let started_at = Instant::now();
+        spawn_deferred_audio_test_sound(&hub, reply_tx, 77, move || {
+            start_audio_test_sound(&[&sound_str], &[&player_str])
+        });
+        assert!(
+            started_at.elapsed() < Duration::from_millis(50),
+            "deferred audio-test-sound must return without blocking the event loop"
+        );
+        assert!(received.is_empty());
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while received.is_empty() {
+            assert!(Instant::now() < deadline, "timed out waiting for reply");
+            event_loop
+                .dispatch(Some(Duration::from_millis(10)), &mut received)
+                .expect("dispatch calloop");
+        }
+        assert!(
+            !done.exists(),
+            "reply should arrive as soon as startup succeeds, before playback finishes"
+        );
+        assert_eq!(received.len(), 1);
+        assert_eq!(received[0].seq, 77);
+        assert!(received[0].ok);
+        let body: serde_json::Value = serde_json::from_str(&received[0].payload).expect("json");
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "ok": true,
+                "played": true,
+                "player": expected_player,
+            })
+        );
+
+        while !done.exists() {
+            assert!(Instant::now() < deadline, "timed out waiting for child");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn deferred_audio_test_sound_skips_reply_for_fire_and_forget() {
+        let tmp = TempDir::new().expect("tempdir");
+        let sound = tmp.path().join("chime.oga");
+        fs::write(&sound, b"fixture").expect("write sound");
+        let fire_log = tmp.path().join("fire.flag");
+        let fire_player = tmp.path().join("paplay");
+        write_fixture(
+            &fire_player,
+            &format!("#!/bin/sh\n: > \"{}\"\n", fire_log.display()),
+            true,
+        );
+
+        let hub = ServiceHub::offline();
+        let (mut event_loop, reply_tx) = deferred_reply_loop();
+        let mut received = Vec::new();
+        let sound_str = sound.to_str().expect("utf8").to_owned();
+        let fire_player_str = fire_player.to_str().expect("utf8").to_owned();
+        spawn_deferred_audio_test_sound(&hub, reply_tx, 0, move || {
+            start_audio_test_sound(&[&sound_str], &[&fire_player_str])
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !fire_log.exists() {
+            assert!(Instant::now() < deadline, "timed out waiting for seq=0 run");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        event_loop
+            .dispatch(Some(Duration::from_millis(20)), &mut received)
+            .expect("dispatch calloop");
+        assert!(
+            received.is_empty(),
+            "seq=0 must not deliver a deferred reply"
         );
     }
 }
