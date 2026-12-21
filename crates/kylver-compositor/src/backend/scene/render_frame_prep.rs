@@ -77,7 +77,10 @@ pub(super) struct PreparedFrameScene {
     pub(super) active_fades: HashMap<WindowId, ActiveCrossfadeDraw>,
 }
 
-fn resolve_frame_software_cursor_icon(state: &KylverState, ssd_icon: SsdCursorIcon) -> CursorIcon {
+pub(super) fn resolve_frame_software_cursor_icon(
+    state: &KylverState,
+    ssd_icon: SsdCursorIcon,
+) -> CursorIcon {
     let force_default =
         state.shell.has_visible_overlay_or_launcher() || state.core.is_overview_active();
     if force_default {

@@ -295,13 +295,11 @@ impl StageBSceneHost {
         self.sync_batch_surfaces(ctx, state, batch);
     }
 
-    /// Synchronizes GPU buffers **only** for the committed lock surface (if standard Wayland
-    /// `wl_shm`/DMA-BUF/single-pixel) and optional lock-client cursor surface.
-    pub(super) fn sync_lock_surface_buffers(
+    pub(super) fn sync_surface_roots<'a>(
         &mut self,
         ctx: &VulkanHostContext,
         state: &mut KylverState,
-        surfaces: (Option<&WlSurface>, Option<&WlSurface>),
+        roots: impl IntoIterator<Item = &'a WlSurface>,
     ) -> SyncedSurfaceBuffers {
         let mut batch = SurfaceSyncBatch {
             synced: SyncedSurfaceBuffers::default(),
@@ -309,7 +307,7 @@ impl StageBSceneHost {
             visited_surfaces: HashSet::new(),
             surfaces_scratch: Vec::new(),
         };
-        for root in surfaces.0.into_iter().chain(surfaces.1) {
+        for root in roots {
             expand_surface_tree(
                 root,
                 &mut batch.visited_surfaces,
@@ -318,6 +316,17 @@ impl StageBSceneHost {
         }
         self.sync_batch_surfaces(ctx, state, &mut batch);
         batch.synced
+    }
+
+    /// Synchronizes GPU buffers **only** for the committed lock surface (if standard Wayland
+    /// `wl_shm`/DMA-BUF/single-pixel) and optional lock-client cursor surface.
+    pub(super) fn sync_lock_surface_buffers(
+        &mut self,
+        ctx: &VulkanHostContext,
+        state: &mut KylverState,
+        surfaces: (Option<&WlSurface>, Option<&WlSurface>),
+    ) -> SyncedSurfaceBuffers {
+        self.sync_surface_roots(ctx, state, surfaces.0.into_iter().chain(surfaces.1))
     }
 
     fn clear_retired_surface(&mut self, surface_id: &ObjectId) {

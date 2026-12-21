@@ -75,8 +75,10 @@ impl ImageCopyCaptureManager {
             next_cursor_session_id: 1,
             sessions: HashMap::new(),
             frames: HashMap::new(),
+            pending_async_shm: VecDeque::new(),
             cursor_sessions: HashMap::new(),
             last_cursor_signature: None,
+            last_pointer_location: None,
         }
     }
 
@@ -142,9 +144,24 @@ impl ImageCopyCaptureManager {
     /// fulfillment (even if its parent session resource was already destroyed).
     #[must_use]
     pub fn has_in_flight_frames(&self) -> bool {
-        self.frames
-            .values()
-            .any(|frame| frame.pending_capture && !frame.completed)
+        !self.pending_async_shm.is_empty()
+            || self
+                .frames
+                .values()
+                .any(|frame| frame.pending_capture && !frame.completed)
+    }
+
+    #[must_use]
+    pub fn has_async_shm_in_flight(&self) -> bool {
+        !self.pending_async_shm.is_empty()
+    }
+
+    pub fn fail_pending_async_shm_for_gpu_lost(&mut self) {
+        for pending in self.pending_async_shm.drain(..) {
+            if pending.resource.is_alive() {
+                pending.resource.failed(FailureReason::Unknown);
+            }
+        }
     }
 
     /// Returns `true` if any pending `ext_image_copy_capture_frame_v1` is ready to be fulfilled
@@ -201,6 +218,19 @@ impl ImageCopyCaptureManager {
         }
     }
 
+    pub(super) fn update_paint_cursor_inside(
+        &mut self,
+        session_id: ImageCopySessionId,
+        inside: bool,
+    ) {
+        if let Some(session) = self.sessions.get_mut(&session_id) {
+            if inside || session.last_cursor_inside {
+                session.dirty = true;
+            }
+            session.last_cursor_inside = inside;
+        }
+    }
+
     /// Stops every active capture session and cursor session targeting `output_name` (invoked
     /// when an output disconnects or is disabled), emitting `session.stopped()` and failing any
     /// pending frames with [`FailureReason::Stopped`].
@@ -223,6 +253,11 @@ impl ImageCopyCaptureManager {
     pub fn abort_all_for_session_lock(&mut self) {
         for frame in self.frames.values_mut() {
             frame.fail_pending(FailureReason::Unknown);
+        }
+        for pending in self.pending_async_shm.drain(..) {
+            if pending.resource.is_alive() {
+                pending.resource.failed(FailureReason::Unknown);
+            }
         }
         for cursor in self.cursor_sessions.values_mut() {
             cursor.leave_on_lock();
@@ -347,6 +382,58 @@ impl KylverState {
     #[must_use]
     pub fn has_due_image_copy_captures(&self) -> bool {
         self.image_capture.has_due_frames()
+    }
+
+    #[must_use]
+    pub fn has_active_output_image_copy_captures_for_output(&self, output_id: OutputId) -> bool {
+        let Some(output_name) = self
+            .outputs
+            .get(output_id)
+            .filter(|out| out.is_independent())
+            .map(|out| out.info.name.as_str())
+        else {
+            return false;
+        };
+        let active_session = self.image_capture.sessions.values().any(|session| {
+            session.is_active()
+                && !session.is_cursor()
+                && matches!(&session.target, CaptureSourceTarget::Output(name) if name == output_name)
+        });
+        if active_session {
+            return true;
+        }
+        self.image_capture.frames.values().any(|frame| {
+            frame.pending_capture
+                && !frame.completed
+                && self.image_capture.sessions.get(&frame.session_id).is_some_and(|session| {
+                    !session.is_cursor()
+                        && matches!(&session.target, CaptureSourceTarget::Output(name) if name == output_name)
+                })
+        })
+    }
+
+    #[must_use]
+    pub fn has_due_output_image_copy_captures_for_output(&self, output_id: OutputId) -> bool {
+        let Some(output_name) = self
+            .outputs
+            .get(output_id)
+            .filter(|out| out.is_independent())
+            .map(|out| out.info.name.as_str())
+        else {
+            return false;
+        };
+        self.image_capture.frames.values().any(|frame| {
+            if !frame.pending_capture || frame.completed {
+                return false;
+            }
+            let Some(session) = self.image_capture.sessions.get(&frame.session_id) else {
+                return false;
+            };
+            if session.is_cursor() || (!session.dirty && session.has_delivered_frame) {
+                return false;
+            }
+            matches!(&session.target, CaptureSourceTarget::Output(name) if name == output_name)
+        })
     }
 
     /// Returns `true` when a parked `ext_image_copy_capture_frame_v1` targeting `output_id` is

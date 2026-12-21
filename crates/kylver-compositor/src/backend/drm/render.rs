@@ -417,6 +417,7 @@ pub(super) fn recover_drm_gpu_lost(rt: &mut DrmRuntime) {
     );
     rt.pending_release_syncs.signal_all_and_clear();
     rt.explicit_sync.reset_for_gpu_lost();
+    rt.state.image_capture.fail_pending_async_shm_for_gpu_lost();
     rt.client_fb_cache.clear();
     rt.overlay_fb_cache.clear();
     reset_all_slots_for_gpu_lost(rt);

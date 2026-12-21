@@ -192,6 +192,16 @@ pub struct CaptureReadbackF16Result {
     pub rgba_f16: Vec<u16>,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct MappedCaptureFrame<'a> {
+    pub generation: u64,
+    pub width: u32,
+    pub height: u32,
+    pub padded_bytes_per_row: u32,
+    pub pixel_format: CapturePixelFormat,
+    pub data: &'a [u8],
+}
+
 /// Ticket returned by [`AsyncCaptureReadback::encode_copy`] identifying the staging slot to map
 /// once the caller's command encoder has been submitted to the GPU queue.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -527,6 +537,14 @@ impl AsyncCaptureReadback {
         &mut self,
         ctx: &VulkanHostContext,
     ) -> Result<Option<CaptureReadbackResult>, GpuError> {
+        self.try_poll_ready_with(ctx, staging::unpack_mapped_frame)
+    }
+
+    pub fn try_poll_ready_with<R>(
+        &mut self,
+        ctx: &VulkanHostContext,
+        on_ready: impl FnOnce(MappedCaptureFrame<'_>) -> R,
+    ) -> Result<Option<R>, GpuError> {
         if ctx.gpu_lost() {
             return Err(GpuError::DeviceLost);
         }
@@ -562,7 +580,7 @@ impl AsyncCaptureReadback {
             return Ok(None);
         };
 
-        let result = self.slots[slot_index].finish_mapping(meta, &outcome);
+        let result = self.slots[slot_index].finish_mapping_with(meta, &outcome, on_ready);
         if result.is_err() {
             self.evict_slot(slot_index);
         }

@@ -400,3 +400,60 @@ pub(super) fn check_fifo(
             .is_none()
     );
 }
+
+#[test]
+fn try_poll_ready_with_exposes_mapped_rows_and_generation() {
+    let ctx = VulkanHostContext::new().expect("init VulkanHostContext");
+    let mut readback = AsyncCaptureReadback::new();
+    let crop = CaptureCropRect::new(0, 0, 12, 6);
+    let src = upload_pattern_texture(&ctx, (16, 12), wgpu::TextureFormat::Bgra8Unorm, 7);
+    let mut encoder = ctx
+        .device()
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("test-mapped-view"),
+        });
+    let ticket = readback
+        .encode_copy(
+            &ctx,
+            &mut encoder,
+            &src,
+            wgpu::TextureFormat::Bgra8Unorm,
+            (16, 12),
+            crop,
+        )
+        .expect("encode copy");
+    let _ = ctx.queue().submit([encoder.finish()]);
+    readback.begin_map(ticket);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let seen = loop {
+        if let Some(info) = readback
+            .try_poll_ready_with(&ctx, |frame| {
+                let first_px = [frame.data[0], frame.data[1], frame.data[2], frame.data[3]];
+                (
+                    frame.generation,
+                    frame.width,
+                    frame.height,
+                    frame.padded_bytes_per_row,
+                    frame.pixel_format,
+                    first_px,
+                    frame.data.len(),
+                )
+            })
+            .expect("try_poll_ready_with")
+        {
+            break info;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for async map");
+        thread::sleep(Duration::from_millis(2));
+    };
+
+    assert_eq!(seen.0, ticket.generation());
+    assert_eq!((seen.1, seen.2), (12, 6));
+    assert_eq!(seen.3, wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+    assert_eq!(seen.4, super::super::CapturePixelFormat::Bgra8ToRgba8Opaque);
+    // (0, 0) with frame_tag=7 -> R=7, G=17, B=0, A=0 stored in BGRA order.
+    assert_eq!(seen.5, [0, 17, 7, 0]);
+    assert_eq!(seen.6, (wgpu::COPY_BYTES_PER_ROW_ALIGNMENT * 6) as usize);
+    assert_eq!(readback.idle_slot_count(), 2);
+}

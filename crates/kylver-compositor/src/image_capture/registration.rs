@@ -18,6 +18,7 @@ impl ImageCopySession {
             current_is_hdr,
             dirty: true,
             has_delivered_frame: false,
+            last_cursor_inside: false,
             live_frame: None,
             stopped: false,
             resource_destroyed: false,

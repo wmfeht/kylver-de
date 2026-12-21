@@ -66,24 +66,14 @@ pub(super) fn slot_capture_work_flags(rt: &DrmRuntime, slot: &DrmOutputSlot) -> 
         .state
         .primary_output()
         .is_some_and(|p| p.id == slot.output_id);
-    let has_slot_screencopy = rt
+    let has_slot_capture = rt
         .state
         .capture
-        .has_pending_screencopy_for_output(slot.output_id)
+        .has_output_reusing_work_due(slot.output_id, is_primary_capture_slot)
         || rt
             .state
-            .has_due_image_copy_captures_for_output(slot.output_id);
-    let primary_global_work = is_primary_capture_slot && has_global_capture_work(rt);
-    (
-        is_primary_capture_slot,
-        has_slot_screencopy || primary_global_work,
-    )
-}
-
-fn has_global_capture_work(rt: &DrmRuntime) -> bool {
-    rt.state.capture.has_work_due()
-        || rt.state.has_due_image_copy_captures()
-        || rt.scene.capture_readback.in_flight_count() > 0
+            .has_due_output_image_copy_captures_for_output(slot.output_id);
+    (is_primary_capture_slot, has_slot_capture)
 }
 
 pub(super) fn slot_include_software_cursor(
@@ -473,7 +463,7 @@ fn run_slot_wgpu_capture_pass(
     } else {
         None
     };
-    rt.state.process_wgpu_captures_for_output(
+    rt.state.process_wgpu_captures_nonblocking_for_output(
         &mut rt.scene,
         &mut rt.panel_host,
         Some(slot.output_id),

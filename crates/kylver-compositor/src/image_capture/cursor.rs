@@ -114,6 +114,16 @@ impl KylverState {
             .is_some_and(|prev| *prev != current_sig);
         self.image_capture.last_cursor_signature = Some(current_sig);
 
+        let pointer_tuple = (self.pointer_location.x, self.pointer_location.y);
+        let pointer_moved = self
+            .image_capture
+            .last_pointer_location
+            .is_none_or(|(px, py)| {
+                (px - pointer_tuple.0).abs() > f64::EPSILON
+                    || (py - pointer_tuple.1).abs() > f64::EPSILON
+            });
+        self.image_capture.last_pointer_location = Some(pointer_tuple);
+
         if self.image_capture.cursor_sessions.is_empty()
             && !self
                 .image_capture
@@ -128,7 +138,11 @@ impl KylverState {
             return;
         }
 
-        self.image_capture.mark_cursor_dirty(cursor_image_changed);
+        if cursor_image_changed {
+            self.image_capture.mark_cursor_dirty(true);
+        } else if pointer_moved {
+            self.mark_paint_cursor_sessions_for_pointer_move();
+        }
 
         let sprite = resolve_current_cursor_sprite(&self.cursor_status);
         let pointer = self.pointer_location;
@@ -138,9 +152,30 @@ impl KylverState {
         for cursor_id in cursor_ids {
             self.sync_cursor_session(cursor_id, pointer, sprite.as_ref());
         }
+    }
 
-        if self.image_capture.has_due_frames() {
-            self.needs_redraw = true;
+    fn mark_paint_cursor_sessions_for_pointer_move(&mut self) {
+        let targets: Vec<(ImageCopySessionId, CaptureSourceTarget)> = self
+            .image_capture
+            .sessions
+            .iter()
+            .filter(|(_, s)| s.tracks_damage() && s.paint_cursors())
+            .map(|(&id, s)| (id, s.target.clone()))
+            .collect();
+        if targets.is_empty() {
+            return;
+        }
+        let sprite = resolve_current_cursor_sprite(&self.cursor_status);
+        let pointer = self.pointer_location;
+        for (session_id, target) in targets {
+            let inside = resolve_target_geometry(self, &target).is_some_and(|geom| {
+                sprite
+                    .as_ref()
+                    .and_then(|spr| cursor_position(&geom, pointer, spr))
+                    .is_some()
+            });
+            self.image_capture
+                .update_paint_cursor_inside(session_id, inside);
         }
     }
 

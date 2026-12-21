@@ -30,7 +30,7 @@ pub use capture_readback::{
     AsyncCaptureReadback, CAPTURE_BLIT_WGSL, CaptureBlitPlan, CaptureBlitReport,
     CaptureBlitStrategy, CaptureColorTransform, CaptureCropRect, CaptureDmabufFormat,
     CapturePixelFormat, CaptureReadbackF16Result, CaptureReadbackResult, CaptureSlotTicket,
-    DEFAULT_CAPTURE_SLOT_COUNT, DmabufCaptureBlitter, HdrCaptureTonemapParams,
+    DEFAULT_CAPTURE_SLOT_COUNT, DmabufCaptureBlitter, HdrCaptureTonemapParams, MappedCaptureFrame,
     aligned_bytes_per_row, aligned_bytes_per_row_for_bpp, capture_dmabuf_formats_from_modifiers,
     is_hdr_capture_dmabuf_fourcc, is_supported_capture_dmabuf_fourcc, select_capture_blit_plan,
     validate_capture_dmabuf_desc,
