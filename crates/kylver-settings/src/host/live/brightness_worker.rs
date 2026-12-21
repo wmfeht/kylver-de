@@ -266,7 +266,6 @@ impl Drop for DispatchGuard<'_> {
 
 pub(in crate::host) struct BrightnessDispatcher {
     slots: Mutex<BTreeMap<BrightnessTarget, Arc<DeviceSlot>>>,
-    errors: Mutex<Vec<(BrightnessTarget, String)>>,
     write_fn: WriteFn,
     holdoff: Duration,
     shutdown_timeout: Duration,
@@ -277,7 +276,6 @@ impl BrightnessDispatcher {
     pub(in crate::host) fn new(write_fn: WriteFn) -> Self {
         Self {
             slots: Mutex::new(BTreeMap::new()),
-            errors: Mutex::new(Vec::new()),
             write_fn,
             holdoff: DEFAULT_BRIGHTNESS_WRITE_HOLDOFF,
             shutdown_timeout: DEFAULT_SHUTDOWN_TIMEOUT,
@@ -288,18 +286,10 @@ impl BrightnessDispatcher {
     fn with_timeouts(write_fn: WriteFn, holdoff: Duration, shutdown_timeout: Duration) -> Self {
         Self {
             slots: Mutex::new(BTreeMap::new()),
-            errors: Mutex::new(Vec::new()),
             write_fn,
             holdoff,
             shutdown_timeout,
         }
-    }
-
-    fn clear_pending_errors(&self, target: &BrightnessTarget) {
-        self.errors
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .retain(|(t, _)| t != target);
     }
 
     fn get_or_replace_slot(
@@ -337,7 +327,6 @@ impl BrightnessDispatcher {
             BrightnessTarget::Backlight => (DEFAULT_SYSFS_WRITE_DEBOUNCE, 1),
             BrightnessTarget::Ddc(_) => (DEFAULT_BRIGHTNESS_WRITE_DEBOUNCE, 0),
         };
-        self.clear_pending_errors(&target);
         loop {
             let (slot, spawn) = self.get_or_replace_slot(&target, min_interval, min_percent);
             if !slot.enqueue(percent, observed_percent) {
@@ -421,12 +410,6 @@ impl BrightnessDispatcher {
     }
 
     pub(in crate::host) fn take_errors(&self) -> Vec<(BrightnessTarget, String)> {
-        let mut out = std::mem::take(
-            &mut *self
-                .errors
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        );
         let slots: Vec<(BrightnessTarget, Arc<DeviceSlot>)> = self
             .slots
             .lock()
@@ -434,6 +417,7 @@ impl BrightnessDispatcher {
             .iter()
             .map(|(k, v)| (k.clone(), Arc::clone(v)))
             .collect();
+        let mut out = Vec::new();
         for (target, slot) in slots {
             if let Some(err) = slot.take_error() {
                 out.push((target, err));
@@ -820,33 +804,31 @@ mod tests {
 
         let dp1 = BrightnessTarget::Ddc("DP-1".to_owned());
         let dp2 = BrightnessTarget::Ddc("DP-2".to_owned());
-        let finished_slot = Arc::new(DeviceSlot::new(Duration::from_millis(10), 0));
+        let finished_dp1 = Arc::new(DeviceSlot::new(Duration::from_millis(10), 0));
         {
-            let mut guard = finished_slot.state.lock().expect("state lock");
+            let mut guard = finished_dp1.state.lock().expect("state lock");
             guard.finished = true;
             guard.last_error = Some("stale slot error".to_owned());
         }
-        dispatcher
-            .slots
-            .lock()
-            .expect("slots lock")
-            .insert(dp1.clone(), finished_slot);
-        dispatcher
-            .errors
-            .lock()
-            .expect("errors lock")
-            .push((dp1.clone(), "queued stale error".to_owned()));
-        dispatcher
-            .errors
-            .lock()
-            .expect("errors lock")
-            .push((dp2.clone(), "unrelated error".to_owned()));
+        let finished_dp2 = Arc::new(DeviceSlot::new(Duration::from_millis(10), 0));
+        {
+            let mut guard = finished_dp2.state.lock().expect("state lock");
+            guard.finished = true;
+            guard.last_error = Some("unrelated error".to_owned());
+        }
+        {
+            let mut slots = dispatcher.slots.lock().expect("slots lock");
+            slots.insert(dp1.clone(), finished_dp1);
+            slots.insert(dp2.clone(), finished_dp2);
+        }
 
         dispatcher
             .enqueue(dp1, 55, Some(80))
             .expect("enqueue replaces finished slot");
+        let errors = dispatcher.take_errors();
         drop(dispatcher);
 
+        assert_eq!(errors, vec![(dp2, "unrelated error".to_owned())]);
         assert_eq!(*recorded.lock().expect("recorded lock"), vec![55]);
     }
 
@@ -910,17 +892,56 @@ mod tests {
     }
 
     #[test]
-    fn cleared_pending_errors_only_remove_matching_target() {
-        let dispatcher = BrightnessDispatcher::new(Arc::new(|_, _| Ok(())));
+    fn enqueue_clears_active_slot_error_only_for_matching_target() {
+        let should_fail = Arc::new(AtomicBool::new(true));
+        let should_fail_w = Arc::clone(&should_fail);
+        let dispatcher = BrightnessDispatcher::new(Arc::new(move |target, _pct| {
+            if should_fail_w.load(Ordering::Acquire) {
+                return Err(match target {
+                    BrightnessTarget::Ddc(conn) => format!("{conn} failed"),
+                    BrightnessTarget::Backlight => "backlight failed".to_owned(),
+                });
+            }
+            Ok(())
+        }));
+
         let dp1 = BrightnessTarget::Ddc("DP-1".to_owned());
         let dp2 = BrightnessTarget::Ddc("DP-2".to_owned());
-        {
-            let mut errs = dispatcher.errors.lock().expect("errors lock");
-            errs.push((dp1.clone(), "dp1 old".to_owned()));
-            errs.push((dp2.clone(), "dp2 keep".to_owned()));
-        }
-        dispatcher.enqueue(dp1, 40, Some(80)).expect("enqueue dp1");
+        dispatcher
+            .enqueue(dp1.clone(), 40, Some(80))
+            .expect("enqueue dp1 fail");
+        dispatcher
+            .enqueue(dp2.clone(), 50, Some(80))
+            .expect("enqueue dp2 fail");
+
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let both_failed = loop {
+            let ready = {
+                let slots = dispatcher.slots.lock().expect("slots lock");
+                [&dp1, &dp2].into_iter().all(|target| {
+                    slots.get(target).is_some_and(|slot| {
+                        slot.state.lock().expect("state lock").last_error.is_some()
+                    })
+                })
+            };
+            if ready {
+                break true;
+            }
+            if Instant::now() >= deadline {
+                break false;
+            }
+            thread::sleep(Duration::from_millis(5));
+        };
+        assert!(
+            both_failed,
+            "expected initial writes to populate last_error on both slots"
+        );
+
+        should_fail.store(false, Ordering::Release);
+        dispatcher
+            .enqueue(dp1, 60, Some(80))
+            .expect("enqueue dp1 retry");
         let remaining = dispatcher.take_errors();
-        assert_eq!(remaining, vec![(dp2, "dp2 keep".to_owned())]);
+        assert_eq!(remaining, vec![(dp2, "DP-2 failed".to_owned())]);
     }
 }

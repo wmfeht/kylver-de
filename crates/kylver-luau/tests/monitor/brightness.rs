@@ -552,3 +552,76 @@ fn delayed_intermediate_drag_echo_does_not_clear_hold_while_external_jump_applie
         33.0
     );
 }
+
+#[test]
+fn new_drag_after_expired_hold_does_not_inherit_stale_or_emitted_values() {
+    let bridge = Arc::new(MonitorMockBridge::new(
+        MonitorMockState::mixed_three_outputs(),
+    ));
+    let mut mgr = load_monitor_extension(Arc::clone(&bridge));
+
+    // Record holds on DP-1 (initial 55%, drag 42% -> commit 28%) and eDP-1 (initial 80% -> commit 75%).
+    dispatch_or_panic(&mut mgr, "select_monitor", json!({ "index": 2 }));
+    dispatch_or_panic(
+        &mut mgr,
+        "brightness_change",
+        json!({ "value": 42, "phase": "move" }),
+    );
+    dispatch_or_panic(
+        &mut mgr,
+        "brightness_commit",
+        json!({ "value": 28, "phase": "up" }),
+    );
+    dispatch_or_panic(
+        &mut mgr,
+        "output_brightness_commit",
+        json!({ "output": "eDP-1", "value": 75 }),
+    );
+
+    // Wait past BRIGHTNESS_HOLD_SECS (1.5s) without delivering any compositor.brightness event.
+    std::thread::sleep(std::time::Duration::from_millis(1600));
+
+    // Start new holds on both outputs after expiry.
+    dispatch_or_panic(
+        &mut mgr,
+        "brightness_change",
+        json!({ "value": 70, "phase": "move" }),
+    );
+    dispatch_or_panic(
+        &mut mgr,
+        "brightness_commit",
+        json!({ "value": 68, "phase": "up" }),
+    );
+    dispatch_or_panic(
+        &mut mgr,
+        "output_brightness_commit",
+        json!({ "output": "eDP-1", "value": 60 }),
+    );
+
+    // Older drag's intermediate value (42%) and old stale_percent (80%) must pass straight through.
+    let _ = mgr.deliver_event(
+        "compositor.brightness",
+        json!({
+            "brightness_by_connector": {
+                "DP-1": { "available": true, "percent": 42, "backend": { "kind": "ddc-ci", "bus": 7 } },
+                "eDP-1": { "available": true, "percent": 80, "backend": { "kind": "sysfs", "device": "intel_backlight" } }
+            }
+        }),
+    );
+
+    let panel_dp = render_panel_or_panic(&mut mgr, "DP-1");
+    assert_eq!(
+        find_slider(&panel_dp, "brightness_slider:DP-1")
+            .expect("DP-1 slider")
+            .value,
+        42.0,
+        "expired hold emitted_values must not leak into a new drag"
+    );
+    assert_eq!(
+        find_slider(&panel_dp, "multi_brightness_slider:eDP-1")
+            .expect("eDP-1 multi slider")
+            .value,
+        80.0,
+        "expired hold stale_percent must not leak into a new drag"
+    );
+}
