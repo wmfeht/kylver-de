@@ -52,18 +52,18 @@ impl Edit {
     }
 
     pub async fn deliver(self, service: &PipeWireService) -> Result<&'static str, String> {
-        let mut observed = service
-            .refresh_authoritative()
+        let (mut snapshot, observed) = service
+            .refresh_setting(self.id, self.change)
             .await
             .map_err(|err| err.to_string())?;
-        if !self.apply(&mut observed)? {
+        if !self.apply(&mut snapshot)? && observed {
             return Ok("unchanged");
         }
         service
             .write_setting(self.id, self.change)
             .await
             .map_err(|err| err.to_string())?;
-        let Ok(mut refreshed) = service.refresh_authoritative().await else {
+        let Ok((mut refreshed, true)) = service.refresh_setting(self.id, self.change).await else {
             return Ok("accepted");
         };
         Ok(if matches!(self.apply(&mut refreshed), Ok(false)) {

@@ -189,24 +189,22 @@ impl PipeWireService {
     /// # Errors
     /// Returns [`ServiceError`] if `pw-dump` fails or outputs invalid JSON.
     pub async fn refresh_now(&self) -> Result<PipeWireSnapshot, ServiceError> {
-        let next = self.query_snapshot().await?;
+        let parsed = query_pw_dump_audio(&self.inner.pw_dump_program).await?;
+        let next = build_snapshot_from_pw_dump(parsed, self.snapshot().mic_peak, true);
         Ok(self.publish_snapshot(next))
     }
 
-    async fn query_snapshot(&self) -> Result<PipeWireSnapshot, ServiceError> {
-        let parsed = query_pw_dump_audio(&self.inner.pw_dump_program).await?;
-        Ok(build_snapshot_from_pw_dump(
-            parsed,
-            self.snapshot().mic_peak,
-            true,
-        ))
-    }
-
-    pub async fn refresh_authoritative(&self) -> Result<PipeWireSnapshot, ServiceError> {
-        let observed = self.query_snapshot().await?;
+    pub async fn refresh_setting(
+        &self,
+        node_id: u32,
+        change: PipeWireChange,
+    ) -> Result<(PipeWireSnapshot, bool), ServiceError> {
+        let raw = query_pw_dump(&self.inner.pw_dump_program).await?;
+        let (parsed, observed) = dump::parse_setting(&raw, node_id, change)?;
+        let snapshot = build_snapshot_from_pw_dump(parsed, self.snapshot().mic_peak, true);
         // Only the UI cache may include optimistic slider holds.
-        self.publish_snapshot(observed.clone());
-        Ok(observed)
+        self.publish_snapshot(snapshot.clone());
+        Ok((snapshot, observed))
     }
 
     fn publish_snapshot(&self, observed: PipeWireSnapshot) -> PipeWireSnapshot {
@@ -398,6 +396,10 @@ async fn run_audio_tool(
 }
 
 async fn query_pw_dump_audio(program: &str) -> Result<ParsedPwDump, ServiceError> {
+    parse_pw_dump_audio(&query_pw_dump(program).await?)
+}
+
+async fn query_pw_dump(program: &str) -> Result<String, ServiceError> {
     let res = run_audio_tool(AudioTool::Dump, program, &[]).await?;
     if res.exit_code != 0 {
         return Err(ServiceError::Dbus(format!(
@@ -405,7 +407,7 @@ async fn query_pw_dump_audio(program: &str) -> Result<ParsedPwDump, ServiceError
             res.exit_code
         )));
     }
-    parse_pw_dump_audio(&res.stdout)
+    Ok(res.stdout)
 }
 
 async fn run_wpctl(program: &str, args: &[&str]) -> Result<(), ServiceError> {

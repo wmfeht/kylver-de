@@ -92,3 +92,47 @@ async fn audio_edits_use_wpctl_precision_after_cubic_round_trip() {
     assert_eq!(volume.deliver(&service).await.expect("check"), "unchanged");
     assert!(!dir.path().join("writes").exists());
 }
+
+#[tokio::test]
+async fn audio_edits_do_not_confirm_missing_properties_before_or_after_writing() {
+    let dir = tempfile::tempdir().expect("fixture");
+    let service = fixture(dir.path());
+    for (action, args) in [
+        ("audio-set-muted", ["43", "false"]),
+        ("audio-set-volume", ["43", "1"]),
+        ("audio-set-muted", ["42", "false"]),
+    ] {
+        let result = edit(action, &args).deliver(&service).await.expect("write");
+        assert_eq!(result, "accepted");
+    }
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("writes")).expect("control log"),
+        "set-mute 43 0\nset-volume -l 1.5 43 1.0000\nset-mute 42 0\n"
+    );
+}
+
+#[tokio::test]
+async fn audio_edits_confirm_only_an_observed_property_after_delivery() {
+    let dir = tempfile::tempdir().expect("fixture");
+    let service = fixture(dir.path());
+    mock(
+        dir.path(),
+        "pw-dump",
+        r#"
+if [ -e "${0%/*}/writes" ]; then
+    props='{"mute":false}'
+else
+    props='{"mute":true,"volume":0.125}'
+fi
+echo '[{"id":43,"type":"PipeWire:Interface:Node","info":{"props":{"node.name":"headphones","media.class":"Audio/Sink"},"params":{"Props":['"$props"']}}}]'
+"#,
+    );
+    let volume = edit("audio-set-volume", &["43", "1.0"]);
+    assert_eq!(volume.deliver(&service).await.expect("write"), "accepted");
+    let mute = edit("audio-set-muted", &["43", "false"]);
+    assert_eq!(mute.deliver(&service).await.expect("read"), "unchanged");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("writes")).expect("control log"),
+        "set-volume -l 1.5 43 1.0000\n"
+    );
+}
