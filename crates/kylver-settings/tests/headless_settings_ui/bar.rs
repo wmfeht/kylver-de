@@ -152,19 +152,19 @@ fn bar_widget_drag_and_drop_headless_pointer_end_to_end() {
     move_audio_with_fallback_button(&mut rt, &host);
 }
 
-// Keep all five zone cards visible simultaneously.
-fn tall_bar_panel(state: SettingsState) -> Panel {
+// Keep all five zone cards and footer reset controls visible simultaneously.
+pub(super) fn tall_bar_panel(state: SettingsState) -> Panel {
     CpuPanelRuntime::new(
         kylver_settings::APP_ID,
         state,
         view,
-        (SETTINGS_WIDTH, 2400.0),
+        (SETTINGS_WIDTH, 3000.0),
         1.0,
     )
     .expect("create tall Bar CpuPanelRuntime")
 }
 
-fn drain_layout(rt: &mut Panel, context: &str) {
+pub(super) fn drain_layout(rt: &mut Panel, context: &str) {
     // Drain any on_layout_tx callbacks from the previous frame before hit testing.
     if rt.needs_frame() {
         step_expect_frame(rt, context);
@@ -397,6 +397,16 @@ fn bar_widget_drag_survives_same_page_nav_click_and_bar_reset() {
 
     click_control(&mut rt, "settings-nav-bar", "same-page bar nav");
     assert_zone_rects(&mut rt, "same-page navigate_to(Bar)");
+    let _ = rt.update_state(|state, _| {
+        state.update_shell_config(|cfg| {
+            cfg.bar.floating = true;
+            cfg.bar.position = BarPosition::Bottom;
+            cfg.bar.background = BarBackgroundMode::Glassy;
+            cfg.bar.floating_margin_x = 20.0;
+            cfg.bar.floating_margin_y = 12.0;
+        });
+        true
+    });
     drag_to_left(&mut rt, "kylver.media", "post-nav");
     drain_layout(&mut rt, "post-nav drain layout frame");
     assert_eq!(
@@ -408,9 +418,23 @@ fn bar_widget_drag_survives_same_page_nav_click_and_bar_reset() {
         Some(BarZone::Left)
     );
 
-    click_control(&mut rt, "bar-layout-reset", "bar reset");
+    click_control(&mut rt, "bar-layout-reset", "bar widget layout reset");
     drain_layout(&mut rt, "bar reset drain layout frame");
     assert_zone_rects(&mut rt, "after bar-layout-reset");
+    let after_layout_reset = host.shell_config().bar;
+    assert_eq!(
+        after_layout_reset.layout,
+        Some(kylver_settings::default_bar_layout())
+    );
+    assert!(after_layout_reset.floating);
+    assert_eq!(after_layout_reset.position, BarPosition::Bottom);
+    assert_eq!(after_layout_reset.background, BarBackgroundMode::Glassy);
+    assert!((after_layout_reset.floating_margin_x - 20.0).abs() < 1e-4);
+    assert!((after_layout_reset.floating_margin_y - 12.0).abs() < 1e-4);
+    assert_eq!(
+        host.reset_defaults_calls(),
+        vec![Some("bar_layout".to_owned())]
+    );
     drag_to_left(&mut rt, "kylver.clock", "post-reset");
 
     assert_eq!(

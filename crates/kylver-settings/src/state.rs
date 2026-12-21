@@ -196,6 +196,7 @@ pub struct SettingsState {
     pub expanded_tracebacks: BTreeSet<String>,
     /// Two-step reset-all confirmation state (used by Page 8).
     pub confirm_reset_all: bool,
+    pub confirm_reset_bar: bool,
 
     /// Connector name currently selected on the Displays & Color page.
     pub selected_display_connector: Option<String>,
@@ -380,6 +381,7 @@ impl SettingsState {
             collapsed_extension_search: None,
             expanded_tracebacks: BTreeSet::new(),
             confirm_reset_all: false,
+            confirm_reset_bar: false,
             selected_display_connector,
             display_draft_outputs,
             display_revert_pending: None,
@@ -409,10 +411,14 @@ impl SettingsState {
             pending_font_sync: false,
             host,
         };
-        state.config_health = state.host.config_health();
-        let _ = state.sync_compositor_hdr_revert_state(&[]);
-        state.apply_page_target(&target);
+        state.finalize_init(&target);
         state
+    }
+
+    fn finalize_init(&mut self, target: &PageTarget) {
+        self.config_health = self.host.config_health();
+        let _ = self.sync_compositor_hdr_revert_state(&[]);
+        self.apply_page_target(target);
     }
 
     /// Applies a cold- or hot-launch [`PageTarget`], clearing global search whenever `section` is
@@ -509,6 +515,7 @@ impl SettingsState {
         self.open_choice = None;
         self.recording_keybind = None;
         self.confirm_reset_all = false;
+        self.confirm_reset_bar = false;
         self.sync_preview_modal_open = false;
         self.sync_revert_conflict = None;
         self.cancel_wifi_passphrase();
