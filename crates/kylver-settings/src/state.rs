@@ -149,6 +149,8 @@ pub struct SettingsState {
     pub audio: PipeWireSnapshot,
     /// Cached UPower battery, power profiles, charge-limit, stay-awake, and idle monitor state.
     pub power_lock: PowerLockSnapshot,
+    /// Whether the Power & Lock active sleep-inhibitor list is expanded beyond its preview limit.
+    pub power_inhibitors_expanded: bool,
     /// Cached XDG autostart `.desktop` applications.
     pub autostart_entries: Vec<AutostartEntry>,
     /// Master toggle controlling whether external theme/settings sync is enabled.
@@ -364,6 +366,7 @@ impl SettingsState {
             bluetooth: host.load_bluetooth(),
             audio: host.load_audio(),
             power_lock: host.load_power_lock(),
+            power_inhibitors_expanded: false,
             autostart_entries: host.list_autostart(),
             sync_enabled: sync_status.enabled,
             sync_auto: sync_status.auto_sync_on_change,
