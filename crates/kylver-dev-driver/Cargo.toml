@@ -18,7 +18,7 @@ kylver-luau.workspace = true
 kylver-protocol.workspace = true
 kylver-services.workspace = true
 kylver-shell-core.workspace = true
-kylver-shell-harness = { path = "../kylver-shell-harness" }
+kylver-shell-harness = { version = "0.1.0", path = "../kylver-shell-harness" }
 kylver-shell-ui.workspace = true
 rune = { workspace = true, features = ["cpu-boot", "tooling"] }
 rustix.workspace = true
