@@ -621,7 +621,17 @@ fn app_sync_feedback_marks_changes_pending_when_auto_sync_is_disabled() {
     );
 }
 
-fn single_file_preview_report(target_id: &str, unified_diff: String) -> SyncPreviewReport {
+fn file_diff(path: &str, unified_diff: String) -> SyncFileDiff {
+    SyncFileDiff {
+        path: path.to_owned(),
+        op_kind: "write".to_owned(),
+        changed: true,
+        conflict: false,
+        unified_diff,
+    }
+}
+
+fn preview_report(target_id: &str, files: Vec<SyncFileDiff>) -> SyncPreviewReport {
     SyncPreviewReport {
         global_tone: ThemeTone::Default,
         targets: vec![SyncTargetPreview {
@@ -629,18 +639,19 @@ fn single_file_preview_report(target_id: &str, unified_diff: String) -> SyncPrev
             detected: true,
             active: true,
             effective_tone: ThemeTone::Default,
-            files: vec![SyncFileDiff {
-                path: "/virtual/kitty.conf".to_owned(),
-                op_kind: "write".to_owned(),
-                changed: true,
-                conflict: false,
-                unified_diff,
-            }],
+            files,
             gsettings: Vec::new(),
             reloads: Vec::new(),
             error: None,
         }],
     }
+}
+
+fn single_file_preview_report(target_id: &str, unified_diff: String) -> SyncPreviewReport {
+    preview_report(
+        target_id,
+        vec![file_diff("/virtual/kitty.conf", unified_diff)],
+    )
 }
 
 fn long_unified_diff() -> String {
@@ -662,9 +673,70 @@ fn open_preview_report(rt: &mut Panel, report: SyncPreviewReport) {
     });
 }
 
+fn has_rendered_text(rt: &Panel, expected: &str) -> bool {
+    rt.runtime()
+        .elements()
+        .iter()
+        .any(|el| !el.exiting && el.text.as_deref() == Some(expected))
+}
+
+fn assert_diff_collapsed_labels(rt: &Panel) {
+    assert!(has_rendered_text(rt, "22 more lines omitted"));
+    assert!(has_rendered_text(rt, "Show full diff"));
+    assert!(!has_rendered_text(rt, "-old_final_setting = 0"));
+    assert!(!has_rendered_text(rt, "+new_final_setting = 1"));
+}
+
+fn assert_diff_expanded_labels(rt: &Panel) {
+    assert!(has_rendered_text(rt, "Showing all 142 lines"));
+    assert!(has_rendered_text(rt, "Collapse diff"));
+    assert!(has_rendered_text(rt, "-old_final_setting = 0"));
+    assert!(has_rendered_text(rt, "+new_final_setting = 1"));
+}
+
+fn scroll_and_click_diff_toggle(rt: &mut Panel, toggle_key: &str, context: &str) {
+    settle_drawer(rt);
+    let _ = rt.update_state(|_, tx| {
+        tx.scroll_center_in_instant("settings-page-scroll", "app-sync-preview-panel");
+        true
+    });
+    step_expect_frame(rt, context);
+    let _ = rt.update_state(|_, tx| {
+        tx.scroll_center_in_instant("app-sync-preview-scroll", toggle_key);
+        true
+    });
+    step_expect_frame(rt, context);
+
+    let elements = rt.runtime().elements();
+    let toggle = elements
+        .iter()
+        .find(|el| el.key.as_deref() == Some(toggle_key))
+        .unwrap_or_else(|| panic!("{context}: missing {toggle_key}"));
+    let viewport = elements
+        .iter()
+        .find(|el| el.key.as_deref() == Some("app-sync-preview-scroll"))
+        .unwrap_or_else(|| panic!("{context}: missing app-sync-preview-scroll"));
+    assert!(!toggle.disabled, "{context}: toggle must be enabled");
+    assert!(
+        toggle.visible[2] > 0.0 && toggle.visible[3] > 0.0,
+        "{context}: toggle must be visible after scrolling ({:?})",
+        toggle.visible
+    );
+    let [_, y, _, height] = toggle.rect;
+    let [_, top, _, shown] = viewport.rect;
+    assert!(
+        y >= top - 1.0 && y + height <= top + shown + 1.0,
+        "{context}: toggle {:?} outside preview viewport {:?}",
+        toggle.rect,
+        viewport.rect
+    );
+    click_control(rt, toggle_key, context);
+}
+
 #[test]
 fn app_sync_preview_expands_and_collapses_long_diffs() {
     let (_host, mut rt) = open_page(SettingsPage::AppSync);
+    let toggle = "app-sync-diff-toggle-kylver.kitty-0";
     let short_diff = "--- a/k\n+++ b/k\n@@ -1 +1 @@\n-a\n+b\n".to_owned();
     open_preview_report(
         &mut rt,
@@ -681,58 +753,86 @@ fn app_sync_preview_expands_and_collapses_long_diffs() {
         &mut rt,
         single_file_preview_report("kylver.kitty", long_unified_diff()),
     );
-    let _ = step_expect_frame(&mut rt, "collapsed long sync diff preview");
+    settle_drawer(&mut rt);
     let collapsed_max = rt.inspect_state(|s| s.sync_preview_bar.pos().max[1]);
     assert!(
         rt.runtime()
             .find("app-sync-diff-footer-kylver.kitty-0")
             .is_some()
     );
-    assert!(
-        rt.runtime()
-            .find("app-sync-diff-toggle-kylver.kitty-0")
-            .is_some()
-    );
     assert!(!rt.inspect_state(|s| s.is_sync_diff_expanded("kylver.kitty", 0)));
     assert!(collapsed_max > 0.0);
+    assert_diff_collapsed_labels(&rt);
 
-    let _ = rt.update_state(|state, _| {
-        state.toggle_sync_diff_expanded("kylver.kitty", 0);
-        true
-    });
-    let _ = step_expect_frame(&mut rt, "expanded long sync diff preview");
+    scroll_and_click_diff_toggle(&mut rt, toggle, "expand long sync diff");
     let expanded_max = rt.inspect_state(|s| s.sync_preview_bar.pos().max[1]);
     assert!(rt.inspect_state(|s| s.is_sync_diff_expanded("kylver.kitty", 0)));
     assert!(
         expanded_max > collapsed_max,
         "expanding must increase scrollable diff height ({expanded_max} <= {collapsed_max})"
     );
-    assert!(
-        rt.runtime()
-            .find("app-sync-diff-toggle-kylver.kitty-0")
-            .is_some()
-    );
+    assert!(rt.runtime().find(toggle).is_some());
+    assert_diff_expanded_labels(&rt);
 
-    let _ = rt.update_state(|state, _| {
-        state.toggle_sync_diff_expanded("kylver.kitty", 0);
-        true
-    });
+    scroll_and_click_diff_toggle(&mut rt, toggle, "collapse long sync diff");
     assert!(!rt.inspect_state(|s| s.is_sync_diff_expanded("kylver.kitty", 0)));
-    let _ = step_expect_frame(&mut rt, "re-collapsed long sync diff preview");
     let recollapsed_max = rt.inspect_state(|s| s.sync_preview_bar.pos().max[1]);
     assert!((recollapsed_max - collapsed_max).abs() < 0.5);
+    assert_diff_collapsed_labels(&rt);
 
+    scroll_and_click_diff_toggle(&mut rt, toggle, "re-expand before close");
+    assert!(rt.inspect_state(|s| s.is_sync_diff_expanded("kylver.kitty", 0)));
     let _ = rt.update_state(|state, _| {
-        state.toggle_sync_diff_expanded("kylver.kitty", 0);
         state.close_sync_preview();
         true
     });
     assert!(!rt.inspect_state(|s| s.is_sync_diff_expanded("kylver.kitty", 0)));
 
+    open_preview_report(
+        &mut rt,
+        single_file_preview_report("kylver.kitty", long_unified_diff()),
+    );
+    scroll_and_click_diff_toggle(&mut rt, toggle, "expand before re-preview");
+    assert!(rt.inspect_state(|s| s.is_sync_diff_expanded("kylver.kitty", 0)));
     let _ = rt.update_state(|state, _| {
-        state.toggle_sync_diff_expanded("kylver.kitty", 0);
         state.preview_sync_target(Some("kylver.kitty".to_owned()));
         true
     });
     assert!(!rt.inspect_state(|s| s.is_sync_diff_expanded("kylver.kitty", 0)));
+}
+
+#[test]
+fn app_sync_preview_toggle_targets_nonzero_file_index() {
+    let (_host, mut rt) = open_page(SettingsPage::AppSync);
+    let short_diff = "--- a/short.conf\n+++ b/short.conf\n@@ -1 +1 @@\n-x\n+y\n".to_owned();
+    let report = preview_report(
+        "kylver.kitty",
+        vec![
+            file_diff("/virtual/short.conf", short_diff),
+            file_diff("/virtual/long.conf", long_unified_diff()),
+        ],
+    );
+    open_preview_report(&mut rt, report);
+    settle_drawer(&mut rt);
+    assert!(
+        rt.runtime()
+            .find("app-sync-diff-footer-kylver.kitty-0")
+            .is_none()
+    );
+    assert!(
+        rt.runtime()
+            .find("app-sync-diff-footer-kylver.kitty-1")
+            .is_some()
+    );
+    assert_diff_collapsed_labels(&rt);
+
+    let toggle = "app-sync-diff-toggle-kylver.kitty-1";
+    scroll_and_click_diff_toggle(&mut rt, toggle, "expand second file diff");
+    assert!(!rt.inspect_state(|s| s.is_sync_diff_expanded("kylver.kitty", 0)));
+    assert!(rt.inspect_state(|s| s.is_sync_diff_expanded("kylver.kitty", 1)));
+    assert_diff_expanded_labels(&rt);
+
+    scroll_and_click_diff_toggle(&mut rt, toggle, "collapse second file diff");
+    assert!(!rt.inspect_state(|s| s.is_sync_diff_expanded("kylver.kitty", 1)));
+    assert_diff_collapsed_labels(&rt);
 }
