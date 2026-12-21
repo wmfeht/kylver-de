@@ -174,18 +174,19 @@ fn assert_emoji_cells_visible(harness: &HeadlessHarness) {
         .expect("modal-emojis PNG decode")
         .to_rgba8();
     let has_emoji = kylver_kit::fonts::has_emoji_font();
+    let has_color_emoji = has_emoji && kylver_kit::fonts::has_color_emoji_font();
     for idx in 1..=8 {
         let cell_key = format!("luau:kylver.emojis:emoji-cell:{idx}");
         let cell = harness
             .element_rect(&cell_key)
             .unwrap_or_else(|| panic!("missing `{cell_key}`"));
-        assert_cell_has_rendered_content(&decoded, &cell_key, cell, has_emoji);
+        assert_cell_has_rendered_content(&decoded, &cell_key, cell, has_color_emoji);
     }
     if has_emoji {
         let footer = harness
             .element_rect("luau:kylver.emojis:emoji-footer-glyph")
             .expect("missing emoji-footer-glyph");
-        assert_cell_has_rendered_content(&decoded, "emoji-footer-glyph", footer, true);
+        assert_cell_has_rendered_content(&decoded, "emoji-footer-glyph", footer, has_color_emoji);
     } else {
         assert!(
             harness

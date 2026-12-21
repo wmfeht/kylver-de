@@ -20,8 +20,8 @@ pub mod scrollbar;
 pub use fonts::{
     DEFAULT_MONO_FONT_FAMILY, DEFAULT_NERD_FONT_FAMILY, DEFAULT_UI_FONT_FAMILY, FontCandidate,
     ShellFonts, active_nerd_font_family, apply_shell_fonts_to_runtime, build_shell_family_lists,
-    has_emoji_font, parse_has_emoji_font, rank_nerd_font_candidates,
-    register_shell_fonts_on_runtime, select_best_nerd_font, shell_fonts,
+    has_color_emoji_font, has_emoji_font, parse_has_color_emoji_font, parse_has_emoji_font,
+    rank_nerd_font_candidates, register_shell_fonts_on_runtime, select_best_nerd_font, shell_fonts,
 };
 pub use icons::{
     AppIconSpec, IconName, IconStrokeContext, icon, icon_el, lucide, render_icon, resolve_app_icon,

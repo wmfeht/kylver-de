@@ -1031,7 +1031,9 @@ fn missing_emoji_font_renders_readable_fallback_labels_and_hides_footer_glyph() 
             "emojis": [
                 { "glyph": "😀", "name": "grinning face" },
                 { "glyph": "🚀", "name": "rocket" },
-                { "glyph": "😂", "name": "face with tears of joy" }
+                { "glyph": "😂", "name": "face with tears of joy" },
+                { "glyph": "🥐", "name": "éclair" },
+                { "glyph": "🇦🇽", "name": "Åland Islands" }
             ]
         }),
         &ctx,
@@ -1044,6 +1046,7 @@ fn missing_emoji_font_renders_readable_fallback_labels_and_hides_footer_glyph() 
     assert_eq!(text_at_key(&tree, "emoji-glyph:2"), Some("rocket"));
     assert_eq!(text_at_key(&tree, "emoji-glyph:3:l1"), Some("tears"));
     assert_eq!(text_at_key(&tree, "emoji-glyph:3:l2"), Some("joy"));
+    assert_eq!(text_at_key(&tree, "emoji-glyph:4"), Some("éclair"));
 
     let narrow_ctx = ModalCtx {
         monitor_width: 320,
@@ -1055,6 +1058,9 @@ fn missing_emoji_font_renders_readable_fallback_labels_and_hides_footer_glyph() 
     let narrow_tree = mgr
         .render_modal("kylver.emojis", &narrow_ctx)
         .expect("render narrow fallback modal");
+    assert!(find_node_by_key(&narrow_tree, "emoji-footer-glyph").is_none());
     assert_eq!(text_at_key(&narrow_tree, "emoji-glyph:1"), Some("GR"));
     assert_eq!(text_at_key(&narrow_tree, "emoji-glyph:3"), Some("TJ"));
+    assert_eq!(text_at_key(&narrow_tree, "emoji-glyph:4"), Some("éC"));
+    assert_eq!(text_at_key(&narrow_tree, "emoji-glyph:5"), Some("ÅI"));
 }

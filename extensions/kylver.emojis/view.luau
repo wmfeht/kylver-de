@@ -184,14 +184,24 @@ local function fallback_words(name: string): { string }
 	return { "?" }
 end
 
+local function utf8_char_at(s: string, index: number): string
+	local start_byte = utf8.offset(s, index)
+	if start_byte == nil or start_byte > #s then
+		return ""
+	end
+	local next_byte = utf8.offset(s, index + 1)
+	local end_byte = if next_byte ~= nil then next_byte - 1 else #s
+	return string.sub(s, start_byte, end_byte)
+end
+
 local function fallback_glyph_node(idx: number, name: string, cell_size: number, is_sel: boolean): ViewNode
 	local words = fallback_words(name)
 	local fg = if is_sel then "text.inverse" else "text.strong"
 	local max_w = math.max(8, cell_size - 6)
 	local key = "emoji-glyph:" .. tostring(idx)
 	if cell_size < 32 then
-		local first = string.sub(words[1], 1, 1)
-		local second = if #words >= 2 then string.sub(words[2], 1, 1) else string.sub(words[1], 2, 2)
+		local first = utf8_char_at(words[1], 1)
+		local second = if #words >= 2 then utf8_char_at(words[2], 1) else utf8_char_at(words[1], 2)
 		return ui.text(string.upper(first .. second), {
 			key = key,
 			font_size = 9,
@@ -405,6 +415,39 @@ function View.render_modal(state: EmojiState, modal_ctx: any, layout: Layout): V
 	local copy_hint = if cur ~= nil then "Enter copy · " else ""
 	local tab_hint = if layout.short_hint then "" else "Tab category · "
 	local escape_hint = if has_query then "Esc clear" else "Esc close"
+	local preview_children: { ViewNode } = {}
+	if has_emoji_font then
+		table.insert(
+			preview_children,
+			ui.text(if cur ~= nil then cur.glyph else "", {
+				key = "emoji-footer-glyph",
+				font_size = if layout.compact then 14 else 26,
+			})
+		)
+	end
+	table.insert(
+		preview_children,
+		ui.col({
+			key = "emoji-footer-meta",
+			flex = 1,
+			min_width = 0,
+			gap = 2,
+		}, {
+			ui.text(footer_name, {
+				key = "emoji-footer-name",
+				color = "text.strong",
+				font_size = 13,
+				font_weight = "semibold",
+				ellipsize = true,
+			}),
+			if layout.compact then nil else ui.text(footer_keywords, {
+				key = "emoji-footer-keywords",
+				color = "text.muted",
+				font_size = 11,
+				ellipsize = true,
+			}),
+		})
+	)
 	local footer_container: typeof(ui.col) = if layout.stack_footer then ui.col else ui.row
 	local footer = footer_container({
 		key = "emoji-footer",
@@ -421,34 +464,7 @@ function View.render_modal(state: EmojiState, modal_ctx: any, layout: Layout): V
 			width = if layout.stack_footer then inner_w else nil,
 			flex = if layout.stack_footer then nil else 1,
 			min_width = 0,
-		}, {
-			if has_emoji_font
-				then ui.text(if cur ~= nil then cur.glyph else "", {
-					key = "emoji-footer-glyph",
-					font_size = if layout.compact then 14 else 26,
-				})
-				else nil,
-			ui.col({
-				key = "emoji-footer-meta",
-				flex = 1,
-				min_width = 0,
-				gap = 2,
-			}, {
-				ui.text(footer_name, {
-					key = "emoji-footer-name",
-					color = "text.strong",
-					font_size = 13,
-					font_weight = "semibold",
-					ellipsize = true,
-				}),
-				if layout.compact then nil else ui.text(footer_keywords, {
-					key = "emoji-footer-keywords",
-					color = "text.muted",
-					font_size = 11,
-					ellipsize = true,
-				}),
-			}),
-		}),
+		}, preview_children),
 		ui.text(copy_hint .. tab_hint .. escape_hint, {
 			key = "emoji-footer-hint",
 			color = "text.muted",

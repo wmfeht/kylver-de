@@ -256,6 +256,18 @@ fn emoji_picker_transports_color_glyphs_into_shm_image_atlas() {
         return;
     }
 
+    if !kylver_kit::fonts::has_color_emoji_font() {
+        let has_footer_glyph = harness
+            .runtime
+            .runtime()
+            .elements()
+            .iter()
+            .any(|el| el.key.as_deref() == Some("luau:kylver.emojis:emoji-footer-glyph"));
+        assert!(has_footer_glyph);
+        assert_eq!(text_in(&harness, "glyph:1"), "😀");
+        return;
+    }
+
     assert!(
         harness.runtime.ring_layout().image_region_bytes() > 0,
         "color emoji glyphs must upgrade modal shm ring to v2 image atlas"
