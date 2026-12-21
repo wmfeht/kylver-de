@@ -1,105 +1,111 @@
 // SPDX-License-Identifier: MIT
 
+use jsonc_parser::ParseOptions;
+use jsonc_parser::cst::{CstInputValue, CstNode, CstObject, CstObjectProp, CstRootNode};
+
 use super::{KeyRevertOutcome, has_non_null_patch_entry};
 use crate::ServiceError;
 use crate::sync::OwnedKeyRecord;
 
-/// Strips JSONC single-line (`//`) and block (`/* ... */`) comments plus trailing commas before
-/// `}` and `]` outside JSON string literals, producing strict RFC 8259 JSON.
-///
-/// # Errors
-/// Returns [`ServiceError::Config`] if `input` contains an unterminated `/*` block comment.
-pub fn strip_jsonc_comments_and_trailing_commas(input: &str) -> Result<String, ServiceError> {
-    let src = input.strip_prefix('\u{feff}').unwrap_or(input);
-    let no_comments = strip_jsonc_comments(src)?;
-    Ok(strip_json_trailing_commas(&no_comments))
-}
-
-fn copy_string(chars: &mut std::str::Chars<'_>, out: &mut String) {
-    out.push('"');
-    while let Some(ch) = chars.next() {
-        out.push(ch);
-        match ch {
-            '"' => break,
-            '\\' => out.extend(chars.next()),
-            _ => {}
-        }
-    }
-}
-
-fn strip_jsonc_comments(input: &str) -> Result<String, ServiceError> {
-    let mut chars = input.chars();
-    let mut out = String::with_capacity(input.len());
-    while let Some(ch) = chars.next() {
-        match ch {
-            '"' => copy_string(&mut chars, &mut out),
-            '/' if chars.as_str().starts_with('/') => {
-                let rest = chars.as_str();
-                chars = rest[rest.find('\n').unwrap_or(rest.len())..].chars();
-            }
-            '/' if chars.as_str().starts_with('*') => {
-                chars.next();
-                let (comment, rest) = chars.as_str().split_once("*/").ok_or_else(|| {
-                    ServiceError::Config(
-                        "unterminated `/*` block comment in JSONC document".to_owned(),
-                    )
-                })?;
-                out.extend(comment.chars().filter(|&c| c == '\n'));
-                chars = rest.chars();
-            }
-            _ => out.push(ch),
-        }
-    }
-    Ok(out)
-}
-
-fn strip_json_trailing_commas(input: &str) -> String {
-    let mut chars = input.chars();
-    let mut out = String::with_capacity(input.len());
-    while let Some(ch) = chars.next() {
-        match ch {
-            '"' => copy_string(&mut chars, &mut out),
-            ',' if chars.as_str().trim_start().starts_with(['}', ']']) => {}
-            _ => out.push(ch),
-        }
-    }
-    out
-}
-
 type JsonMap = serde_json::Map<String, serde_json::Value>;
 
-fn parse_json_object_root(raw: &str) -> Result<JsonMap, ServiceError> {
-    let cleaned = strip_jsonc_comments_and_trailing_commas(raw)?;
-    let parsed: serde_json::Value = serde_json::from_str(&cleaned)?;
-    match parsed {
-        serde_json::Value::Object(map) => Ok(map),
+// Restrict extensions to VS Code JSONC (comments and trailing commas) so malformed JSONC fails.
+const JSONC_PARSE_OPTIONS: ParseOptions = ParseOptions {
+    allow_comments: true,
+    allow_trailing_commas: true,
+    allow_loose_object_property_names: false,
+    allow_missing_commas: false,
+    allow_single_quoted_strings: false,
+    allow_hexadecimal_numbers: false,
+    allow_unary_plus_numbers: false,
+    allow_bare_decimal_point_numbers: false,
+    allow_non_finite_numbers: false,
+    allow_extended_string_escapes: false,
+};
+
+fn split_bom(raw: &str) -> (bool, &str) {
+    match raw.strip_prefix('\u{feff}') {
+        Some(rest) => (true, rest),
+        None => (false, raw),
+    }
+}
+
+fn parse_jsonc_cst(raw: &str) -> Result<(bool, CstRootNode), ServiceError> {
+    let (has_bom, src) = split_bom(raw);
+    let root = CstRootNode::parse(src, &JSONC_PARSE_OPTIONS)
+        .map_err(|err| ServiceError::Config(format!("JSONC parse error: {err}")))?;
+    Ok((has_bom, root))
+}
+
+fn parse_jsonc_object_cst(raw: &str) -> Result<(bool, CstRootNode), ServiceError> {
+    let (has_bom, root) = parse_jsonc_cst(raw)?;
+    if root.object_value().is_none() {
+        return Err(ServiceError::Config(
+            "merge_json target document root must be a JSON object".to_owned(),
+        ));
+    }
+    Ok((has_bom, root))
+}
+
+fn render_cst(has_bom: bool, root: &CstRootNode) -> String {
+    let body = root.to_string();
+    if has_bom {
+        let mut out = String::with_capacity('\u{feff}'.len_utf8() + body.len());
+        out.push('\u{feff}');
+        out.push_str(&body);
+        out
+    } else {
+        body
+    }
+}
+
+fn node_contains_comment(node: &CstNode) -> bool {
+    node.is_comment() || node.children().iter().any(node_contains_comment)
+}
+
+fn object_has_comments(obj: &CstObject) -> bool {
+    obj.children().iter().any(node_contains_comment)
+}
+
+fn root_has_comments(root: &CstRootNode) -> bool {
+    root.children().iter().any(node_contains_comment)
+}
+
+pub fn strip_jsonc_comments_and_trailing_commas(input: &str) -> Result<String, ServiceError> {
+    let (_, root) = parse_jsonc_cst(input)?;
+    if root.value().is_none() {
+        return Ok(String::new());
+    }
+    let value = root
+        .to_serde_value()
+        .ok_or_else(|| ServiceError::Config("invalid JSONC value".to_owned()))?;
+    Ok(serde_json::to_string(&value)?)
+}
+
+fn load_optional_json_root(existing: Option<&str>) -> Result<JsonMap, ServiceError> {
+    let Some(raw) = existing.filter(|s| !s.trim().is_empty()) else {
+        return Ok(JsonMap::new());
+    };
+    let (_, root) = parse_jsonc_object_cst(raw)?;
+    match root.to_serde_value() {
+        Some(serde_json::Value::Object(map)) => Ok(map),
         _ => Err(ServiceError::Config(
             "merge_json target document root must be a JSON object".to_owned(),
         )),
     }
 }
 
-fn load_optional_json_root(existing: Option<&str>) -> Result<JsonMap, ServiceError> {
-    match existing {
-        Some(raw) if !raw.trim().is_empty() => parse_json_object_root(raw),
-        _ => Ok(JsonMap::new()),
-    }
-}
-
-/// Deep-merges `patch` into an optional existing JSON/JSONC document, preserving unrelated keys.
-///
-/// - `null` values in `patch` delete the corresponding key if present.
-/// - Nested JSON objects merge recursively.
-/// - Arrays and primitive values replace the target key.
-/// - Outputs pretty-formatted JSON with a trailing newline.
-///
-/// # Errors
-/// Returns [`ServiceError::Json`] or [`ServiceError::Config`] if `existing` is malformed JSON/JSONC
-/// (including unterminated block comments) or does not have a JSON object root.
 pub fn apply_json_merge(existing: Option<&str>, patch: &JsonMap) -> Result<String, ServiceError> {
-    let mut root = load_optional_json_root(existing)?;
-    deep_merge_json_map(&mut root, patch);
-    render_json_map(root)
+    let Some(raw) = existing.filter(|s| !s.trim().is_empty()) else {
+        let mut root = JsonMap::new();
+        deep_merge_json_map(&mut root, patch);
+        return render_json_map(root);
+    };
+    let (has_bom, root) = parse_jsonc_object_cst(raw)?;
+    if let Some(obj) = root.object_value() {
+        deep_merge_json_cst(&obj, patch);
+    }
+    Ok(render_cst(has_bom, &root))
 }
 
 fn render_json_map(root: JsonMap) -> Result<String, ServiceError> {
@@ -184,54 +190,180 @@ pub fn revert_json_keys(current: &str, keys: &[OwnedKeyRecord]) -> KeyRevertOutc
     if current.trim().is_empty() {
         return KeyRevertOutcome::Conflict;
     }
-    let Ok(mut root) = parse_json_object_root(current) else {
+    let Ok((has_bom, root)) = parse_jsonc_object_cst(current) else {
+        return KeyRevertOutcome::Conflict;
+    };
+    let Some(root_obj) = root.object_value() else {
         return KeyRevertOutcome::Conflict;
     };
     let mut changed = false;
     for rec in keys {
-        match revert_single_json_key(&mut root, rec) {
+        match revert_single_json_key(&root_obj, rec) {
             Ok(did_change) => changed |= did_change,
             Err(()) => return KeyRevertOutcome::Conflict,
         }
     }
-    finish_json_revert(root, changed)
+    finish_json_revert(has_bom, &root, &root_obj, changed)
 }
 
-fn revert_single_json_key(root: &mut JsonMap, rec: &OwnedKeyRecord) -> Result<bool, ()> {
-    let cur = get_json_path(root, &rec.path);
-    if cur == rec.original.as_ref() {
+fn revert_single_json_key(root: &CstObject, rec: &OwnedKeyRecord) -> Result<bool, ()> {
+    let cur = get_cst_prop(root, &rec.path).and_then(|prop| prop.to_serde_value());
+    if cur == rec.original {
         return Ok(false);
     }
-    if cur != rec.written.as_ref() {
+    if cur != rec.written {
         return Err(());
     }
     match &rec.original {
-        Some(orig) if set_json_path(root, &rec.path, orig.clone()) => Ok(true),
+        Some(orig) if set_cst_path(root, &rec.path, orig) => Ok(true),
         Some(_) => Err(()),
         None => {
-            remove_json_path_pruning(root, &rec.path);
+            remove_cst_path_pruning(root, &rec.path);
             Ok(true)
         }
     }
 }
 
-fn finish_json_revert(root: JsonMap, changed: bool) -> KeyRevertOutcome {
+fn finish_json_revert(
+    has_bom: bool,
+    root: &CstRootNode,
+    root_obj: &CstObject,
+    changed: bool,
+) -> KeyRevertOutcome {
     if !changed {
         return KeyRevertOutcome::Unchanged;
     }
-    if root.is_empty() {
+    if root_obj.properties().is_empty() && !root_has_comments(root) {
         return KeyRevertOutcome::Empty;
     }
-    render_json_map(root).map_or(KeyRevertOutcome::Conflict, KeyRevertOutcome::Patched)
+    KeyRevertOutcome::Patched(render_cst(has_bom, root))
 }
 
-fn get_json_path<'a>(root: &'a JsonMap, path: &[String]) -> Option<&'a serde_json::Value> {
+fn get_cst_prop(root: &CstObject, path: &[String]) -> Option<CstObjectProp> {
     let (last, parents) = path.split_last()?;
-    let mut map = root;
+    let mut obj = root.clone();
     for seg in parents {
-        map = map.get(seg)?.as_object()?;
+        obj = obj.get(seg)?.object_value()?;
     }
-    map.get(last)
+    obj.get(last)
+}
+
+fn set_cst_path(root: &CstObject, path: &[String], value: &serde_json::Value) -> bool {
+    let Some((last, parents)) = path.split_last() else {
+        return false;
+    };
+    let mut current = root.clone();
+    for seg in parents {
+        let next = match current.get(seg) {
+            Some(prop) => match prop.object_value() {
+                Some(obj) => obj,
+                None => return false,
+            },
+            None => current
+                .append(seg, CstInputValue::Object(Vec::new()))
+                .object_value_or_set(),
+        };
+        current = next;
+    }
+    let cst_val = json_to_cst_value(value);
+    if let Some(prop) = current.get(last) {
+        prop.set_value(cst_val);
+    } else {
+        current.append(last, cst_val);
+    }
+    true
+}
+
+fn is_empty_without_comments(obj: &CstObject) -> bool {
+    obj.properties().is_empty() && !object_has_comments(obj)
+}
+
+fn remove_cst_path_pruning(obj: &CstObject, path: &[String]) -> bool {
+    let Some((first, rest)) = path.split_first() else {
+        return false;
+    };
+    let Some(prop) = obj.get(first) else {
+        return false;
+    };
+    if rest.is_empty() {
+        prop.remove();
+        return true;
+    }
+    let Some(child) = prop.object_value() else {
+        return false;
+    };
+    let removed = remove_cst_path_pruning(&child, rest);
+    if removed && is_empty_without_comments(&child) {
+        prop.remove();
+    }
+    removed
+}
+
+fn deep_merge_json_cst(obj: &CstObject, patch: &JsonMap) {
+    for (key, value) in patch {
+        apply_json_cst_entry(obj, key, value);
+    }
+}
+
+fn apply_json_cst_entry(obj: &CstObject, key: &str, value: &serde_json::Value) {
+    match value {
+        serde_json::Value::Null => {
+            if let Some(prop) = obj.get(key) {
+                prop.remove();
+            }
+        }
+        serde_json::Value::Object(patch_sub) => merge_json_cst_object(obj, key, patch_sub),
+        other => set_json_cst_leaf(obj, key, other),
+    }
+}
+
+fn merge_json_cst_object(obj: &CstObject, key: &str, patch_sub: &JsonMap) {
+    if let Some(prop) = obj.get(key) {
+        if let Some(child) = prop.object_value() {
+            deep_merge_json_cst(&child, patch_sub);
+            return;
+        }
+        if has_non_null_patch_entry(patch_sub) {
+            prop.set_value(build_pruned_cst_object(patch_sub));
+        }
+        return;
+    }
+    if has_non_null_patch_entry(patch_sub) {
+        obj.append(key, build_pruned_cst_object(patch_sub));
+    }
+}
+
+fn set_json_cst_leaf(obj: &CstObject, key: &str, value: &serde_json::Value) {
+    if let Some(prop) = obj.get(key) {
+        if prop.to_serde_value().as_ref() != Some(value) {
+            prop.set_value(json_to_cst_value(value));
+        }
+    } else {
+        obj.append(key, json_to_cst_value(value));
+    }
+}
+
+fn build_pruned_cst_object(patch_sub: &JsonMap) -> CstInputValue {
+    let mut fresh = JsonMap::new();
+    deep_merge_json_map(&mut fresh, patch_sub);
+    json_to_cst_value(&serde_json::Value::Object(fresh))
+}
+
+fn json_to_cst_value(value: &serde_json::Value) -> CstInputValue {
+    match value {
+        serde_json::Value::Null => CstInputValue::Null,
+        serde_json::Value::Bool(b) => CstInputValue::Bool(*b),
+        serde_json::Value::Number(n) => CstInputValue::Number(n.to_string()),
+        serde_json::Value::String(s) => CstInputValue::String(s.clone()),
+        serde_json::Value::Array(items) => {
+            CstInputValue::Array(items.iter().map(json_to_cst_value).collect())
+        }
+        serde_json::Value::Object(map) => CstInputValue::Object(
+            map.iter()
+                .map(|(k, v)| (k.clone(), json_to_cst_value(v)))
+                .collect(),
+        ),
+    }
 }
 
 pub(super) fn get_json_path_mut<'a>(
