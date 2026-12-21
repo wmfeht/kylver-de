@@ -585,3 +585,15 @@ fn check_single_frame_deadline(t0: Instant, timeout: Duration) {
         Some(Duration::ZERO)
     );
 }
+
+#[test]
+fn effective_scale_120_prefers_fractional_scale_and_falls_back_to_output_scale() {
+    assert_eq!(effective_scale_120(None, 2), 240);
+    assert_eq!(effective_scale_120(None, 0), 120);
+    assert_eq!(effective_scale_120(None, -3), 120);
+    assert_eq!(effective_scale_120(Some(0), 2), 240);
+    assert_eq!(effective_scale_120(Some(180), 2), 180);
+    assert_eq!(effective_scale_120(Some(120), 1), 120);
+    assert_eq!(effective_scale_120(Some(30), 1), 60);
+    assert_eq!(effective_scale_120(Some(2400), 1), 1200);
+}

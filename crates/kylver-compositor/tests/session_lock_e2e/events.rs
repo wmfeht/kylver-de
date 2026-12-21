@@ -29,6 +29,10 @@ use wayland_protocols::{
         ext_session_lock_surface_v1::{self, ExtSessionLockSurfaceV1},
         ext_session_lock_v1::{self, ExtSessionLockV1},
     },
+    wp::fractional_scale::v1::client::{
+        wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1,
+        wp_fractional_scale_v1::{self, WpFractionalScaleV1},
+    },
     xdg::shell::client::{
         xdg_surface::{self, XdgSurface},
         xdg_toplevel::XdgToplevel,
@@ -74,6 +78,7 @@ pub(super) struct Events {
     pub shell_manager: Option<KylverShellManagerV1>,
     pub lock_manager: Option<ExtSessionLockManagerV1>,
     pub rune_manager: Option<KylverRuneSurfaceManagerV1>,
+    pub fractional_scale_manager: Option<WpFractionalScaleManagerV1>,
     pub screencopy_global: Option<(u32, u32)>,
     seat: Option<WlSeat>,
     keyboard: Option<WlKeyboard>,
@@ -83,6 +88,7 @@ pub(super) struct Events {
     pub locked: bool,
     pub finished: bool,
     pub last_configure: Option<(u32, u32, u32)>,
+    pub last_preferred_scale: Option<u32>,
     pub frame_dones: Vec<(u32, u32)>,
 }
 
@@ -141,6 +147,9 @@ impl Events {
             (Locker, "kylver_rune_surface_manager_v1") => {
                 self.rune_manager = Some(registry.bind(name, version.min(1), qh, ()));
             }
+            (Locker, "wp_fractional_scale_manager_v1") => {
+                self.fractional_scale_manager = Some(registry.bind(name, version.min(1), qh, ()));
+            }
             _ => {}
         }
     }
@@ -197,6 +206,12 @@ impl Events {
         }
     }
 
+    fn preferred_scale(&mut self, event: wp_fractional_scale_v1::Event) {
+        if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event {
+            self.last_preferred_scale = Some(scale);
+        }
+    }
+
     fn frame_done(&mut self, event: kylver_rune_surface_v1::Event) {
         if let kylver_rune_surface_v1::Event::FrameDone {
             slot_idx,
@@ -235,6 +250,7 @@ dispatch!(XdgWmBase => ping, proxy);
 dispatch!(XdgSurface => configure_app, proxy);
 dispatch!(ExtSessionLockV1 => lock_event);
 dispatch!(ExtSessionLockSurfaceV1 => configure_lock, proxy);
+dispatch!(WpFractionalScaleV1 => preferred_scale);
 dispatch!(KylverRuneSurfaceV1 => frame_done);
 
 delegate_noop!(Events: ignore WlCompositor);
@@ -249,3 +265,4 @@ delegate_noop!(Events: ignore KylverShellManagerV1);
 delegate_noop!(Events: ignore KylverShellPanelV1);
 delegate_noop!(Events: ignore ExtSessionLockManagerV1);
 delegate_noop!(Events: ignore KylverRuneSurfaceManagerV1);
+delegate_noop!(Events: ignore WpFractionalScaleManagerV1);
