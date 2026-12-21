@@ -61,6 +61,8 @@ impl ServiceHub {
         monitors.attach_runtime(handle.clone());
 
         let (startup, seed) = Startup::load(&paths, monitors);
+        let initial_wallpapers =
+            crate::theme::discover_wallpaper_paths(startup.theme.wallpaper_dirs());
         let (initial, decorations) = startup.snapshot(&paths, seed);
         let inner = Arc::new(ServiceHubInner {
             state: RwLock::new(Arc::new(initial)),
@@ -69,6 +71,7 @@ impl ServiceHub {
             clock_seconds_needed: AtomicBool::new(false),
             clock_wake: tokio::sync::Notify::new(),
             theme: startup.theme,
+            wallpaper_catalog: Mutex::new(initial_wallpapers),
             decorations: Mutex::new(decorations),
             icon_cache: startup.icon_cache,
             tray: startup.tray,

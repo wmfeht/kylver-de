@@ -10,7 +10,16 @@ const WP: &str = "luau:kylver.wallpaper-picker:wp-";
 
 #[test]
 fn empty_wallpaper_hint_wraps_both_paths_inside_the_panel() {
-    let hub = ServiceHub::offline();
+    let tmp = TempDir::new().expect("tempdir");
+    let custom_cfg = tmp.path().join("custom-xdg-config/kylver/wallpapers");
+    let custom_pics = tmp.path().join("CustomPictures/Wallpapers");
+    let mut paths = ServicePaths::in_dir(tmp.path());
+    paths.wallpaper_dirs = vec![
+        custom_cfg.clone(),
+        custom_pics.clone(),
+        std::path::PathBuf::from(kylver_services::SYSTEM_WALLPAPERS_DIR),
+    ];
+    let hub = ServiceHub::with_paths(paths);
     let size = (360.0, 720.0);
     let (mut harness, _bridge, _rx) = wallpaper_harness(&hub, size);
     harness.open_modal(&["kylver.wallpaper-picker".into()]);
@@ -21,11 +30,17 @@ fn empty_wallpaper_hint_wraps_both_paths_inside_the_panel() {
     assert_centered_in_viewport("empty wallpaper panel", panel, size, 1.0);
     let [x, y, w, h] = harness.element_rect(&format!("{WP}empty-hint"));
     assert!(x > panel[0] && x + w < panel[0] + panel[2]);
-    assert!(h > 20.0 && y + h <= harness.element_rect(&format!("{WP}empty-close"))[1]);
+    let [_, btn_y, _, _] = harness.element_rect(&format!("{WP}empty-open-folder"));
+    assert!(h > 20.0 && y + h <= btn_y);
     let tree = harness.runtime.runtime().a11y_json();
-    for path in ["~/.config/kylver/wallpapers", "~/Pictures/Wallpapers"] {
-        assert!(tree.contains(path), "missing {path}: {tree}");
+    for path in [custom_cfg, custom_pics] {
+        let s = path.to_string_lossy();
+        assert!(tree.contains(s.as_ref()), "missing {s}: {tree}");
     }
+    assert!(
+        !tree.contains(kylver_services::SYSTEM_WALLPAPERS_DIR),
+        "empty hint should not prompt adding images to system dir: {tree}"
+    );
     hub.stop();
 }
 

@@ -10,7 +10,16 @@ impl MockHostState {
         match method {
             "text_size" => Ok(json!(13.0)),
             "set_text_size" => Ok(json!({ "ok": true, "base_size": 14.0 })),
-            "backgrounds" => Ok(backgrounds()),
+            "backgrounds" => Ok(self
+                .wallpapers
+                .clone()
+                .map_or_else(backgrounds, Value::Array)),
+            "wallpaper_dirs" => Ok(self
+                .wallpaper_dirs_info
+                .clone()
+                .unwrap_or_else(default_wallpaper_dirs_info)),
+            "choose_wallpaper_image" => Ok(json!({ "ok": true, "started": true })),
+            "open_wallpaper_folder" => Ok(json!({ "ok": true })),
             "list" => Ok(self.theme_list()),
             "current" => Ok(Value::String(self.active_theme.clone())),
             "apply" => {
@@ -72,6 +81,23 @@ impl MockHostState {
         }
         Ok(json!({ "ok": true }))
     }
+}
+
+fn default_wallpaper_dirs_info() -> Value {
+    json!({
+        "dirs": [
+            "/home/tester/.config/kylver/wallpapers",
+            "/home/tester/Pictures/Wallpapers",
+            "/usr/share/kylver/wallpapers"
+        ],
+        "user_dirs": [
+            "/home/tester/.config/kylver/wallpapers",
+            "/home/tester/Pictures/Wallpapers"
+        ],
+        "primary_dir": "/home/tester/.config/kylver/wallpapers",
+        "can_choose_image": true,
+        "can_open_folder": true
+    })
 }
 
 fn backgrounds() -> Value {

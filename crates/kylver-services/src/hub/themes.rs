@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: MIT
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use super::{ServiceHub, ServiceHubInner, ServiceSlice, ShellDecorationSnapshot, ShellSnapshot};
 use crate::{
     ServiceError, ThemeCatalogEntry, ThemeCurrentInfo, ThemePaletteSummary, ThemeSnapshot,
-    ThumbnailReady, WallpaperCatalogEntry, WallpaperFit, launcher,
+    ThumbnailReady, WallpaperCatalogEntry, WallpaperFit, is_system_wallpaper_dir, launcher,
 };
 
 use super::decorations::decoration_content_changed;
@@ -105,6 +105,29 @@ impl ServiceHubInner {
         self.refresh_launcher();
         Ok(())
     }
+
+    pub(super) fn refresh_wallpaper_catalog(&self) -> bool {
+        let next = crate::theme::discover_wallpaper_paths(self.theme.wallpaper_dirs());
+        let changed = {
+            let mut guard = self
+                .wallpaper_catalog
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if *guard == next {
+                false
+            } else {
+                *guard = next;
+                true
+            }
+        };
+        if changed {
+            self.mutate_slice(ServiceSlice::Theme, |snap| {
+                snap.theme.revision = snap.theme.revision.saturating_add(1);
+                true
+            });
+        }
+        changed
+    }
 }
 
 impl ServiceHub {
@@ -198,6 +221,42 @@ impl ServiceHub {
         self.inner
             .theme
             .list_wallpapers(theme_override, include_all_themes, &self.inner.thumbnails)
+    }
+
+    #[must_use]
+    pub fn wallpaper_dirs(&self) -> Vec<PathBuf> {
+        self.inner.theme.wallpaper_dirs().to_vec()
+    }
+
+    #[must_use]
+    pub fn user_wallpaper_dirs(&self) -> Vec<PathBuf> {
+        self.inner
+            .theme
+            .wallpaper_dirs()
+            .iter()
+            .filter(|dir| !is_system_wallpaper_dir(dir))
+            .cloned()
+            .collect()
+    }
+
+    #[must_use]
+    pub fn primary_wallpaper_dir(&self) -> Option<PathBuf> {
+        self.inner
+            .theme
+            .wallpaper_dirs()
+            .iter()
+            .find(|dir| !is_system_wallpaper_dir(dir))
+            .cloned()
+    }
+
+    pub fn import_wallpaper(&self, src: &Path) -> Result<PathBuf, ServiceError> {
+        let dest = self.inner.theme.import_wallpaper(src)?;
+        let _ = self.inner.refresh_wallpaper_catalog();
+        Ok(dest)
+    }
+
+    pub fn refresh_wallpaper_catalog(&self) -> bool {
+        self.inner.refresh_wallpaper_catalog()
     }
 
     /// Returns the currently active wallpaper path, if any.
