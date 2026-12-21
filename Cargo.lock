@@ -1787,6 +1787,7 @@ dependencies = [
  "anyhow",
  "clap",
  "image",
+ "kylver-core",
  "kylver-luau",
  "kylver-protocol",
  "kylver-services",
@@ -1799,6 +1800,8 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "wayland-client",
+ "wayland-protocols",
 ]
 
 [[package]]

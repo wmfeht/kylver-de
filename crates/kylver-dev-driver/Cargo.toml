@@ -14,6 +14,7 @@ workspace = true
 anyhow.workspace = true
 clap.workspace = true
 image.workspace = true
+kylver-core.workspace = true
 kylver-luau.workspace = true
 kylver-protocol.workspace = true
 kylver-services.workspace = true
@@ -22,7 +23,9 @@ kylver-shell-core.workspace = true
 kylver-shell-harness = { version = "0.1.0", path = "../kylver-shell-harness" }
 kylver-shell-ui.workspace = true
 rune = { workspace = true, features = ["cpu-boot", "tooling"] }
-rustix.workspace = true
+rustix = { workspace = true, features = ["event"] }
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
+wayland-client.workspace = true
+wayland-protocols.workspace = true

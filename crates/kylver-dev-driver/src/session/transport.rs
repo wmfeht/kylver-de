@@ -15,11 +15,11 @@ use serde_json::Value;
 
 use super::{Code, Connection, reply};
 
-pub fn stdio() -> Result<()> {
-    serve(&mut io::stdin().lock(), &mut io::stdout().lock())
+pub fn stdio(isolated: bool) -> Result<()> {
+    serve(&mut io::stdin().lock(), &mut io::stdout().lock(), isolated)
 }
 
-pub fn socket(path: &Path) -> Result<()> {
+pub fn socket(path: &Path, isolated: bool) -> Result<()> {
     let parent = path.parent().context("socket needs private parent")?;
     let metadata = fs::symlink_metadata(parent)?;
     ensure!(
@@ -33,7 +33,11 @@ pub fn socket(path: &Path) -> Result<()> {
     ensure!(credentials.uid == rustix::process::getuid(), "invalid peer");
     client.set_read_timeout(Some(Duration::from_secs(120)))?;
     client.set_write_timeout(Some(Duration::from_secs(5)))?;
-    serve(&mut BufReader::new(client.try_clone()?), &mut client)
+    serve(
+        &mut BufReader::new(client.try_clone()?),
+        &mut client,
+        isolated,
+    )
 }
 
 fn accept_once(path: &Path) -> io::Result<UnixStream> {
@@ -53,8 +57,8 @@ fn accept_once(path: &Path) -> io::Result<UnixStream> {
     accepted.map(|(client, _)| client)
 }
 
-fn serve(reader: &mut impl BufRead, writer: &mut impl Write) -> Result<()> {
-    let mut connection = Connection::default();
+fn serve(reader: &mut impl BufRead, writer: &mut impl Write, isolated: bool) -> Result<()> {
+    let mut connection = Connection::Waiting { isolated };
     loop {
         let response = match read_frame(reader, MAX_REQUEST_BYTES) {
             Ok(Some(value)) => connection.dispatch(value),

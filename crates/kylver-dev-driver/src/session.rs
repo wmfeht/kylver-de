@@ -142,8 +142,11 @@ impl Session {
     }
 }
 
-#[derive(Default)]
-struct Connection(Option<Session>);
+enum Connection {
+    Waiting { isolated: bool },
+    Offline(Box<Session>),
+    Isolated(Box<crate::isolated::Isolated>),
+}
 
 impl Connection {
     fn dispatch(&mut self, value: Value) -> Reply {
@@ -156,18 +159,28 @@ impl Connection {
             return reply(id, Err(Code::Unsupported));
         };
         let args = Value::Object(request.args);
-        let result = match (&mut self.0, request.op) {
-            (None, Op::Hello) => self.hello(args),
-            (None, _) | (Some(_), Op::Hello) => Err(Code::Denied),
-            (Some(session), op) => session.route(op, args),
+        let result = match (&mut *self, request.op) {
+            (Self::Waiting { isolated }, Op::Hello) => {
+                Self::open(*isolated, args).map(|(connection, welcome)| {
+                    *self = connection;
+                    welcome
+                })
+            }
+            (Self::Waiting { .. }, _) | (_, Op::Hello) => Err(Code::Denied),
+            (Self::Offline(session), op) => session.route(op, args),
+            (Self::Isolated(session), op) => session.route(op, args),
         };
         reply(id, result)
     }
 
-    fn hello(&mut self, args: Value) -> Response {
+    fn open(isolated: bool, args: Value) -> Result<(Self, Value), Code> {
         let request = HelloRequest::deserialize(args).map_err(|_| Code::InvalidArgument)?;
-        let (session, welcome) = Session::open(request)?;
-        self.0 = Some(session);
-        Ok(welcome)
+        if isolated {
+            let (session, welcome) = crate::isolated::Isolated::open(request)?;
+            Ok((Self::Isolated(Box::new(session)), welcome))
+        } else {
+            let (session, welcome) = Session::open(request)?;
+            Ok((Self::Offline(Box::new(session)), welcome))
+        }
     }
 }

@@ -14,6 +14,8 @@ struct Options {
     select: Option<String>,
     #[arg(long, conflicts_with_all=["list","files","select","socket"])]
     stdio: bool,
+    #[arg(long,conflicts_with_all=["list","select","files"],help="Start a private headless compositor with two disposable clients")]
+    isolated: bool,
     #[arg(long, conflicts_with_all=["list","files","select"])]
     socket: Option<PathBuf>,
     #[arg(
@@ -30,10 +32,10 @@ fn main() -> Result<()> {
     let options = Options::parse();
     isolation::run(|| {
         if options.stdio {
-            return kylver_dev_driver::session::stdio();
+            return kylver_dev_driver::session::stdio(options.isolated);
         }
         if let Some(path) = &options.socket {
-            return kylver_dev_driver::session::socket(path);
+            return kylver_dev_driver::session::socket(path, options.isolated);
         }
         if options.check_views {
             println!("{}", kylver_dev_driver::views::check()?);
