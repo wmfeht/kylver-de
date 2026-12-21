@@ -183,6 +183,7 @@ fn check_invalid_and_revert(runtime: &mut TestHost, records: &Records, target_fi
         6,
         &SyncCommand::Revert {
             target: "kylver.test-app".to_owned(),
+            mode: kylver_protocol::ipc::SyncRevertMode::Safe,
         },
     );
     assert!(ok, "Revert must succeed: {payload}");

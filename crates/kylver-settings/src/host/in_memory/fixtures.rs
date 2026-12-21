@@ -83,6 +83,7 @@ pub(super) fn initial_state() -> InMemoryInner {
         editor_opens: Vec::new(),
         sync_run_calls: Vec::new(),
         sync_revert_calls: Vec::new(),
+        sync_revert_modes: Vec::new(),
         sync_preview_calls: Vec::new(),
         monitor_commands: Vec::new(),
         hdr_commands: Vec::new(),

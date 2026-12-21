@@ -17,6 +17,7 @@ mod ownership;
 mod patching;
 mod persistence;
 mod restrictions;
+mod revert;
 mod settings;
 
 struct PluginFixture {

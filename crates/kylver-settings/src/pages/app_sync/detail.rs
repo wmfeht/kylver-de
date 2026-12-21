@@ -28,6 +28,13 @@ pub(super) fn card(
     if !target.conflict_paths.is_empty() {
         rows.push(Some(issue_banner(look, target, Issue::Conflict)));
     }
+    if let Some(conflict) = state
+        .sync_revert_conflict
+        .as_ref()
+        .filter(|c| c.target_id == target.id)
+    {
+        rows.push(Some(revert_conflict_banner(look, target, &conflict.paths)));
+    }
     if let Some(err) = &target.last_error {
         rows.push(Some(issue_banner(look, target, Issue::Error(err))));
     }
@@ -36,6 +43,93 @@ pub(super) fn card(
     rows.push(Some(target_actions(look, target, has_conflict)));
     rows.extend(schema_rows(state, target, needle, menu_layer));
     group_card(look, rows)
+}
+
+fn revert_conflict_actions(look: &KylverLook, target_id: &str) -> El {
+    let force_id = target_id.to_owned();
+    let keep_id = target_id.to_owned();
+    row()
+        .w_full()
+        .flex_wrap()
+        .gap(8.0)
+        .items_center()
+        .child(action_button(
+            look,
+            format!("app-sync-revert-force-{target_id}"),
+            "Force Revert",
+            Some(IconName::Warning),
+            false,
+            false,
+            move |s, _| s.force_revert_sync_target(&force_id),
+        ))
+        .child(action_button(
+            look,
+            format!("app-sync-revert-keep-{target_id}"),
+            "Keep File & Untrack",
+            Some(IconName::Check),
+            false,
+            false,
+            move |s, _| s.keep_and_untrack_sync_target(&keep_id),
+        ))
+        .child(action_button(
+            look,
+            format!("app-sync-revert-cancel-{target_id}"),
+            "Cancel",
+            Some(IconName::Close),
+            false,
+            false,
+            |s, _| s.cancel_revert_conflict(),
+        ))
+}
+
+fn revert_conflict_banner(
+    look: &KylverLook,
+    target: &SyncPluginDescriptor,
+    paths: &[String],
+) -> El {
+    let c = &look.kit.c;
+    col()
+        .key(format!("app-sync-revert-conflict-{}", target.id))
+        .w_full()
+        .min_w(0.0)
+        .px(18.0)
+        .py(14.0)
+        .gap(6.0)
+        .child(
+            col()
+                .w_full()
+                .min_w(0.0)
+                .px(12.0)
+                .py(10.0)
+                .gap(8.0)
+                .radius(look.round(8.0))
+                .fill(c.warning.bg)
+                .border(1.0, c.warning.border)
+                .child(
+                    row()
+                        .gap(6.0)
+                        .items_center()
+                        .child(look.icon_el(IconName::Warning, 14.0, c.warning.fg))
+                        .child(
+                            text("Revert paused — post-sync edits detected")
+                                .font(row_title_font(look))
+                                .color(c.warning.fg),
+                        ),
+                )
+                .child(
+                    text("Choose whether to discard later edits, keep the files on disk and stop tracking them, or cancel.")
+                        .font(row_desc_font(look))
+                        .color(c.warning.fg)
+                        .wrap(),
+                )
+                .child(
+                    text(paths.join("\n"))
+                        .font(mono_font(look))
+                        .color(c.warning.fg)
+                        .wrap(),
+                )
+                .child(revert_conflict_actions(look, &target.id)),
+        )
 }
 
 enum Issue<'a> {

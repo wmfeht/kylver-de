@@ -374,6 +374,7 @@ fn check_revert() {
         &ControlRequest::Sync {
             command: SyncCommand::Revert {
                 target: "kylver.kitty".to_owned(),
+                mode: kylver_protocol::ipc::SyncRevertMode::Safe,
             },
         },
         &ControlResponse::ok_data(
@@ -397,6 +398,7 @@ fn check_revert() {
         &ControlRequest::Sync {
             command: SyncCommand::Revert {
                 target: "kylver.zed".to_owned(),
+                mode: kylver_protocol::ipc::SyncRevertMode::Safe,
             },
         },
         &ControlResponse::ok_data(
@@ -409,5 +411,56 @@ fn check_revert() {
     assert_eq!(
         skipped_human,
         "Nothing to revert for kylver.zed (status: skipped)."
+    );
+    check_revert_conflict_and_keep();
+}
+
+fn check_revert_conflict_and_keep() {
+    let conflict_revert = SyncTargetRunOutcome {
+        target_id: "kylver.vscode".to_owned(),
+        status: SyncTargetState::Conflict,
+        conflicts: vec!["/home/u/.config/Code/User/settings.json".to_owned()],
+        ..SyncTargetRunOutcome::default()
+    };
+    let conflict_human = format_response(
+        &ControlRequest::Sync {
+            command: SyncCommand::Revert {
+                target: "kylver.vscode".to_owned(),
+                mode: kylver_protocol::ipc::SyncRevertMode::Safe,
+            },
+        },
+        &ControlResponse::ok_data(
+            "ok",
+            serde_json::to_value(&conflict_revert).expect("serialize conflict revert"),
+        ),
+        false,
+    )
+    .expect("format conflict revert");
+    assert!(conflict_human.contains("Revert paused for kylver.vscode"));
+    assert!(conflict_human.contains("--force"));
+    assert!(conflict_human.contains("--keep"));
+
+    let keep_human = format_response(
+        &ControlRequest::Sync {
+            command: SyncCommand::Revert {
+                target: "kylver.vscode".to_owned(),
+                mode: kylver_protocol::ipc::SyncRevertMode::Keep,
+            },
+        },
+        &ControlResponse::ok_data(
+            "ok",
+            serde_json::to_value(&SyncTargetRunOutcome {
+                target_id: "kylver.vscode".to_owned(),
+                status: SyncTargetState::Ok,
+                ..SyncTargetRunOutcome::default()
+            })
+            .expect("serialize keep revert"),
+        ),
+        false,
+    )
+    .expect("format keep revert");
+    assert_eq!(
+        keep_human,
+        "Untracked kylver.vscode without modifying files: status=ok"
     );
 }

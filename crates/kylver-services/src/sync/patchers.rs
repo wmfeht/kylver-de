@@ -10,14 +10,64 @@ mod json;
 mod toml;
 
 pub use diff::unified_diff;
-pub use ini::apply_ini_merge;
-pub use json::{apply_json_merge, strip_jsonc_comments_and_trailing_commas};
-pub use toml::apply_toml_merge;
+pub use ini::{apply_ini_merge, collect_ini_owned_keys, revert_ini_keys};
+pub use json::{
+    apply_json_merge, collect_json_owned_keys, revert_json_keys,
+    strip_jsonc_comments_and_trailing_commas,
+};
+pub use toml::{apply_toml_merge, collect_toml_owned_keys, revert_toml_keys};
 
+use super::OwnedKeyRecord;
 use kylver_luau::ManagedBlockPlacement;
+use std::collections::BTreeMap;
 use std::ops::Range;
 
 use crate::ServiceError;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum KeyRevertOutcome {
+    Patched(String),
+    Empty,
+    Unchanged,
+    Conflict,
+}
+
+#[must_use]
+pub fn merge_owned_keys(
+    existing: &[OwnedKeyRecord],
+    incoming: Vec<OwnedKeyRecord>,
+) -> Vec<OwnedKeyRecord> {
+    let mut by_path: BTreeMap<Vec<String>, OwnedKeyRecord> = existing
+        .iter()
+        .cloned()
+        .map(|rec| (rec.path.clone(), rec))
+        .collect();
+    for rec in incoming {
+        merge_owned_key(&mut by_path, rec);
+    }
+    by_path.into_values().collect()
+}
+
+fn merge_owned_key(by_path: &mut BTreeMap<Vec<String>, OwnedKeyRecord>, rec: OwnedKeyRecord) {
+    let Some(prev) = by_path.get_mut(&rec.path) else {
+        by_path.insert(rec.path.clone(), rec);
+        return;
+    };
+    if rec.appended_items.is_empty() {
+        prev.written = rec.written;
+        prev.appended_items.clear();
+        return;
+    }
+    append_unique_items(&mut prev.appended_items, rec.appended_items);
+}
+
+fn append_unique_items(target: &mut Vec<serde_json::Value>, items: Vec<serde_json::Value>) {
+    for item in items {
+        if !target.contains(&item) {
+            target.push(item);
+        }
+    }
+}
 
 fn has_non_null_patch_entry(map: &serde_json::Map<String, serde_json::Value>) -> bool {
     map.values().any(|v| match v {

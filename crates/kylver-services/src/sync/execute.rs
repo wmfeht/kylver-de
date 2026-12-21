@@ -8,7 +8,7 @@ use std::path::Path;
 
 use super::{
     DEFAULT_SYNC_FILE_MODE, OwnedFileRecord, SyncService, TargetLedgerEntry,
-    create_first_touch_backup, sha256_hex,
+    create_first_touch_backup, merge_owned_keys, sha256_hex,
 };
 
 use super::backups::{discard_backup, restore_backup};
@@ -140,6 +140,7 @@ impl Execution<'_> {
                 last_written_sha256: sha256_hex(new_bytes),
                 existed_before,
                 backup_path,
+                owned_keys: Vec::new(),
             },
         );
         Ok(ExecOpOutcome::Written)
@@ -160,8 +161,14 @@ impl Execution<'_> {
             self.first_touch(&edit.path, edit.existing.is_some())?;
         let file_mode = existing_file_mode(&edit.path).unwrap_or(DEFAULT_SYNC_FILE_MODE);
         write_file_atomic_with_mode(&edit.path, edit.next.as_bytes(), file_mode)?;
+        let real_str = edit.path.to_string_lossy().into_owned();
+        let owned_keys = merge_edit_keys(
+            self.entry.owned_files.get(&real_str),
+            edit.kind,
+            edit.owned_keys,
+        );
         self.entry.owned_files.insert(
-            edit.path.to_string_lossy().into_owned(),
+            real_str,
             OwnedFileRecord {
                 op_kind: edit.kind.to_owned(),
                 marker: edit.block.map(|(marker, _)| marker.to_owned()),
@@ -169,6 +176,7 @@ impl Execution<'_> {
                 last_written_sha256: sha256_hex(edit.next.as_bytes()),
                 existed_before,
                 backup_path,
+                owned_keys,
             },
         );
         Ok(ExecOpOutcome::Written)
@@ -199,6 +207,7 @@ impl Execution<'_> {
                 last_written_sha256: sha256_hex(link.destination.to_string_lossy().as_bytes()),
                 existed_before,
                 backup_path,
+                owned_keys: Vec::new(),
             },
         );
         Ok(ExecOpOutcome::Written)
@@ -250,6 +259,23 @@ impl Execution<'_> {
         };
         Ok((true, backup_path))
     }
+}
+
+fn merge_edit_keys(
+    prev: Option<&OwnedFileRecord>,
+    kind: &str,
+    incoming: Vec<super::OwnedKeyRecord>,
+) -> Vec<super::OwnedKeyRecord> {
+    let Some(prev) = prev else {
+        return incoming;
+    };
+    if incoming.is_empty() {
+        return incoming;
+    }
+    if prev.op_kind != kind {
+        return incoming;
+    }
+    merge_owned_keys(&prev.owned_keys, incoming)
 }
 
 fn link_conflict(link: &Link, owned: Option<&OwnedFileRecord>) -> Result<bool, ServiceError> {

@@ -4,8 +4,9 @@
 
 use kylver_luau::{LockscreenKeybindPolicy, format_key_chord, validate_chord};
 use kylver_protocol::ipc::{
-    HdrPresetTarget, HdrSaveScope, MonitorCommand, OutputSummary, SyncPreviewReport, SyncRunReport,
-    SyncStatusSnapshot, SyncTargetMode, SyncTargetRunOutcome, SyncToneOverride, WindowRuleSummary,
+    HdrPresetTarget, HdrSaveScope, MonitorCommand, OutputSummary, SyncPreviewReport,
+    SyncRevertMode, SyncRunReport, SyncStatusSnapshot, SyncTargetMode, SyncTargetRunOutcome,
+    SyncToneOverride, WindowRuleSummary,
 };
 use kylver_services::bluetooth::validate_bluetooth_address;
 use kylver_services::{
@@ -786,7 +787,7 @@ settings_host! {
         ///
         /// # Errors
         /// Returns a human-readable error string if `id` is unknown or revert fails.
-        fn sync_revert(&self, id: &str) -> Result<SyncTargetRunOutcome, String>;
+        fn sync_revert(&self, id: &str, mode: SyncRevertMode) -> Result<SyncTargetRunOutcome, String>;
 
         /// Re-discovers sync plugins and reloads `sync.toml` from disk.
         ///

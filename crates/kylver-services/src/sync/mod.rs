@@ -49,13 +49,15 @@ pub use config::{
 };
 pub use detect::{DetectEnv, HostDetectEnv, MockDetectEnv, SYSTEM_FLATPAK_APP_DIR, detect_target};
 pub use ledger::{
-    OwnedFileRecord, SYNC_LEDGER_SCHEMA_VERSION, SyncLedger, TargetLedgerEntry,
+    OwnedFileRecord, OwnedKeyRecord, SYNC_LEDGER_SCHEMA_VERSION, SyncLedger, TargetLedgerEntry,
     create_first_touch_backup, sanitize_target_dir_name, sha256_hex, sync_backups_dir_with_env,
     sync_ledger_path_with_env,
 };
 pub use patchers::{
-    apply_ini_merge, apply_json_merge, apply_managed_block, apply_toml_merge,
-    strip_jsonc_comments_and_trailing_commas, strip_managed_block, unified_diff,
+    KeyRevertOutcome, apply_ini_merge, apply_json_merge, apply_managed_block, apply_toml_merge,
+    collect_ini_owned_keys, collect_json_owned_keys, collect_toml_owned_keys, merge_owned_keys,
+    revert_ini_keys, revert_json_keys, revert_toml_keys, strip_jsonc_comments_and_trailing_commas,
+    strip_managed_block, unified_diff,
 };
 pub use reload::{
     HostReloadRunner, MAX_RELOAD_PIPE_BYTES, MockReloadRunner, RELOAD_COMMAND_TIMEOUT,

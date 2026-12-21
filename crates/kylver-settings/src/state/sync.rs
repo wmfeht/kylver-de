@@ -3,13 +3,19 @@
 use std::path::Path;
 
 use kylver_luau::ManifestSource;
-use kylver_protocol::ipc::{SyncTargetMode, SyncTargetState, SyncToneOverride};
+use kylver_protocol::ipc::{SyncRevertMode, SyncTargetMode, SyncTargetState, SyncToneOverride};
 use kylver_services::EditorTarget;
 use kylver_tokens::ThemeTone;
 use serde_json::Value;
 
 use super::SettingsState;
 use super::extensions::{PluginSetting, StringListEdit};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SyncRevertConflict {
+    pub target_id: String,
+    pub paths: Vec<String>,
+}
 
 impl SettingsState {
     /// Refreshes external app sync configuration, tone, and discovered target descriptors from
@@ -201,14 +207,57 @@ impl SettingsState {
         self.sync_preview_bar.release();
     }
 
-    /// Cleanly reverts all Kylver-managed files and blocks for sync target `id`.
     pub fn revert_sync_target(&mut self, id: &str) {
-        match self.host.sync_revert(id) {
-            Ok(outcome) => self.record_sync_ok(Some(format!(
-                "Reverted `{}` ({} file(s) restored or removed)",
-                outcome.target_id, outcome.files_written
-            ))),
-            Err(err) => self.record_sync_err(err),
+        self.run_revert_sync_target(id, SyncRevertMode::Safe);
+    }
+
+    pub fn force_revert_sync_target(&mut self, id: &str) {
+        self.run_revert_sync_target(id, SyncRevertMode::Force);
+    }
+
+    pub fn keep_and_untrack_sync_target(&mut self, id: &str) {
+        self.run_revert_sync_target(id, SyncRevertMode::Keep);
+    }
+
+    pub fn cancel_revert_conflict(&mut self) {
+        self.sync_revert_conflict = None;
+    }
+
+    fn run_revert_sync_target(&mut self, id: &str, mode: SyncRevertMode) {
+        match self.host.sync_revert(id, mode) {
+            Ok(outcome) if outcome.status == SyncTargetState::Conflict => {
+                self.save_error = None;
+                self.status_banner = None;
+                self.sync_feedback = None;
+                self.sync_revert_conflict = Some(SyncRevertConflict {
+                    target_id: outcome.target_id,
+                    paths: outcome.conflicts,
+                });
+            }
+            Ok(outcome) => {
+                self.sync_revert_conflict = None;
+                let msg = match mode {
+                    SyncRevertMode::Keep => {
+                        format!(
+                            "Stopped tracking `{}` and kept existing files",
+                            outcome.target_id
+                        )
+                    }
+                    SyncRevertMode::Force => format!(
+                        "Force-reverted `{}` ({} file(s) restored or removed)",
+                        outcome.target_id, outcome.files_written
+                    ),
+                    SyncRevertMode::Safe => format!(
+                        "Reverted `{}` ({} file(s) restored or removed)",
+                        outcome.target_id, outcome.files_written
+                    ),
+                };
+                self.record_sync_ok(Some(msg));
+            }
+            Err(err) => {
+                self.sync_revert_conflict = None;
+                self.record_sync_err(err);
+            }
         }
         self.refresh_sync();
     }

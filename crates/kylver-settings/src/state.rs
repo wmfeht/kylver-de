@@ -50,7 +50,7 @@ pub use navigation::{
     NAV_ENTRIES, NAV_GROUPS, NavEntry, NavGroup, NavSection, PageTarget, SettingsPage,
     parse_page_target,
 };
-pub use sync::is_safe_sync_target_id;
+pub use sync::{SyncRevertConflict, is_safe_sync_target_id};
 
 /// Duration in seconds before unconfirmed display configuration changes automatically revert.
 pub const DISPLAY_REVERT_TIMEOUT_SECS: u8 = 15;
@@ -164,6 +164,7 @@ pub struct SettingsState {
     pub sync_preview_modal_open: bool,
     /// Status toast / banner message shown after Sync Now, Revert, Reset, or Reducer edits.
     pub sync_feedback: Option<String>,
+    pub sync_revert_conflict: Option<SyncRevertConflict>,
 
     /// Whether the `xdg_toplevel` window currently has compositor activation.
     pub window_active: bool,
@@ -384,6 +385,7 @@ impl SettingsState {
             sync_preview: None,
             sync_preview_modal_open: false,
             sync_feedback: None,
+            sync_revert_conflict: None,
             window_active: true,
             page: target.page,
             search_query: TextEdit::new(""),
@@ -526,6 +528,7 @@ impl SettingsState {
         self.recording_keybind = None;
         self.confirm_reset_all = false;
         self.sync_preview_modal_open = false;
+        self.sync_revert_conflict = None;
         self.cancel_wifi_passphrase();
         self.cancel_startup_add_form();
         self.bluetooth_remove_confirm_addr = None;

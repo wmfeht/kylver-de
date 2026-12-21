@@ -33,7 +33,7 @@ pub(super) fn default_sync_confirmation(command: &SyncCommand) -> String {
         SyncCommand::ResetSettings { target } => {
             format!("Reset settings for {target} to defaults")
         }
-        SyncCommand::Revert { target } => format!("Reverted {target}"),
+        SyncCommand::Revert { target, .. } => format!("Reverted {target}"),
         SyncCommand::Reload => "Sync plugins reloaded".to_owned(),
     }
 }
@@ -52,7 +52,7 @@ pub(super) fn format_sync_response(
         | SyncCommand::SetSetting { .. }
         | SyncCommand::ResetSettings { .. } => format_sync_run_report(command, message, data),
         SyncCommand::SetMode { target, mode } => format_sync_set_mode(target, *mode, message, data),
-        SyncCommand::Revert { target } => format_sync_revert(target, message, data),
+        SyncCommand::Revert { target, mode } => format_sync_revert(target, *mode, message, data),
         SyncCommand::Reload => format_sync_reload(message, data),
     }
 }
@@ -285,13 +285,27 @@ fn outcome_row(outcome: &SyncTargetRunOutcome) -> Vec<String> {
     ]
 }
 
-fn format_sync_revert(target: &str, message: Option<&str>, data: Option<&Value>) -> String {
+fn format_sync_revert(
+    target: &str,
+    mode: kylver_protocol::ipc::SyncRevertMode,
+    message: Option<&str>,
+    data: Option<&Value>,
+) -> String {
     let Some(outcome) = extract_sync_target_outcome(data) else {
         return fallback_text(message, data, &format!("Reverted {target}"));
     };
     let id = non_empty_or(&outcome.target_id, target);
-    let mut out = if outcome.status == SyncTargetState::Skipped && outcome.files_written == 0 {
+    let mut out = if outcome.status == SyncTargetState::Conflict {
+        format!(
+            "Revert paused for {id} due to post-sync edits (status: conflict). Use --force to discard edits or --keep to untrack."
+        )
+    } else if outcome.status == SyncTargetState::Skipped && outcome.files_written == 0 {
         format!("Nothing to revert for {id} (status: skipped).")
+    } else if mode == kylver_protocol::ipc::SyncRevertMode::Keep {
+        format!(
+            "Untracked {id} without modifying files: status={}",
+            outcome.status
+        )
     } else {
         format!(
             "Reverted {id}: status={}, {} restored/removed, {} unchanged",

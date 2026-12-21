@@ -9,7 +9,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use kylver_protocol::ipc::{
     BarAction, CaptureAction, CaptureAudioMode, CaptureOverlayMode, CaptureTarget, ControlRequest,
     DecorationCommand, Direction, DpmsAction, LauncherAction, LockAction, OverviewAction,
-    SyncCommand, SyncTargetMode, SyncToneOverride, ThemeCommand, WallpaperCommand,
+    SyncCommand, SyncRevertMode, SyncTargetMode, SyncToneOverride, ThemeCommand, WallpaperCommand,
     default_socket_path,
 };
 use kylver_tokens::{MAX_ROUNDNESS, MIN_ROUNDNESS, SemanticTokens, clamp_roundness};
@@ -1372,6 +1372,14 @@ pub enum SyncSubcommand {
         /// Target plugin ID to revert.
         #[arg(value_name = "TARGET", value_parser = parse_non_empty)]
         target: String,
+
+        /// Discard post-sync edits and restore original backups or delete created files.
+        #[arg(long, conflicts_with = "keep")]
+        force: bool,
+
+        /// Keep current files on disk and stop tracking the target in the ledger.
+        #[arg(long, conflicts_with = "force")]
+        keep: bool,
     },
 
     /// Re-discover sync manifests, reducers, and templates from disk.
@@ -1416,8 +1424,19 @@ impl SyncSubcommand {
             Self::Reset { target } => SyncCommand::ResetSettings {
                 target: target.clone(),
             },
-            Self::Revert { target } => SyncCommand::Revert {
+            Self::Revert {
+                target,
+                force,
+                keep,
+            } => SyncCommand::Revert {
                 target: target.clone(),
+                mode: if *force {
+                    SyncRevertMode::Force
+                } else if *keep {
+                    SyncRevertMode::Keep
+                } else {
+                    SyncRevertMode::Safe
+                },
             },
             Self::Reload => SyncCommand::Reload,
         };
