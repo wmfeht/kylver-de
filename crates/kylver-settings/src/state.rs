@@ -24,7 +24,7 @@ use crate::host::{
     ConfigFileKind, ConfigHealth, DecorationPackSummary, DisplaysSnapshot,
     ExtensionSettingsDescriptor, HdrSettingsSnapshot, InputConfigSnapshot, KeybindEntry,
     KylverSettingsHost, LuauConfigEntry, NetworkSettingsSnapshot, PinnedItemSummary,
-    PowerLockSnapshot, ResetSelection, SettingsDiagnostics, ThemeCatalogEntry,
+    PowerLockSnapshot, ReloadAllReport, ResetSelection, SettingsDiagnostics, ThemeCatalogEntry,
 };
 use crate::pages::bar::{ActiveBarWidgetDrag, BarWidgetDragState};
 use crate::watcher::ConfigChange;
@@ -293,6 +293,8 @@ pub struct SettingsState {
     pub save_error: Option<String>,
     /// Informational banner shown after editor launches, reloads, or resets.
     pub status_banner: Option<String>,
+    /// Last per-subsystem outcome from [`Self::reload_all`].
+    pub last_reload_report: Option<ReloadAllReport>,
     /// Set to `true` when the user closes the window (`Esc` or close button) so the Wayland
     /// `calloop` event loop exits cleanly.
     pub should_close: bool,
@@ -417,6 +419,7 @@ impl SettingsState {
             slider_fields: HashMap::new(),
             save_error: None,
             status_banner: None,
+            last_reload_report: None,
             should_close: false,
             pending_font_sync: false,
             host,

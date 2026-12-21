@@ -92,12 +92,19 @@ impl SettingsState {
 
     // ── Page 8: About & Diagnostics ───────────────────────────────────────────
 
-    /// Reloads theme, shell config, extensions, decorations, and workflows across the desktop.
+    /// Reloads compositor, shell, workflows, input, and theme across the desktop.
     pub fn reload_all(&mut self) {
-        self.record_host_result(
-            self.host.reload_all(),
-            Some("Reloaded theme, shell config, extensions, decorations, and workflows".to_owned()),
-        );
+        let report = self.host.reload_all_report();
+        let summary = report.summary_message();
+        if report.has_failures() {
+            tracing::warn!(summary = %summary, "kylver-settings reload_all had failures");
+            self.save_error = Some(summary);
+            self.status_banner = None;
+        } else {
+            self.save_error = None;
+            self.status_banner = Some(summary);
+        }
+        self.last_reload_report = Some(report);
         self.clear_cached_editors();
         self.refresh_from_host();
     }

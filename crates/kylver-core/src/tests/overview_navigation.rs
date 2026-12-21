@@ -197,3 +197,34 @@ fn filter_clear_recenters_empty_origin_and_boundary_jumps_keep_wrapped_row() {
         "OverviewJumpSection(+1) at last populated section must not jump back to row 0"
     );
 }
+
+#[test]
+fn select_delta_from_empty_origin_picks_ends_and_wraps() {
+    let mut state = CompositorState::new(Size::new(1280, 720));
+    let w1 = add(&mut state, 1, "One");
+    let w2 = add(&mut state, 1, "Two");
+    let w3 = add(&mut state, 3, "Three");
+
+    let _ = reduce(&mut state, Action::SwitchWorkspace(2));
+    let _ = reduce(&mut state, Action::OpenOverview);
+    assert_eq!(state.overview().selected_item, None);
+
+    for expected in [w1, w2, w3, w1] {
+        let _ = reduce(&mut state, Action::OverviewSelectDelta(1));
+        assert_eq!(state.overview().selected, Some(expected));
+    }
+
+    let _ = reduce(
+        &mut state,
+        Action::CloseOverview {
+            mode: CloseOverviewMode::Cancel,
+        },
+    );
+    let _ = reduce(&mut state, Action::OpenOverview);
+    assert_eq!(state.overview().selected_item, None);
+
+    for expected in [w3, w2, w1, w3] {
+        let _ = reduce(&mut state, Action::OverviewSelectDelta(-1));
+        assert_eq!(state.overview().selected, Some(expected));
+    }
+}
