@@ -1,0 +1,9 @@
+{"version":1,"scenario":"mute-preserves-volume","host":"offline","fixture":"rich","variants":[{"id":"wide","size":[1440,900]},{"id":"compact","size":[800,600]},{"id":"left","size":[1024,768],"edge":"left"}]}
+{"remember":{"device":"default_output"},"as":"speakers"}
+{"wait":{"device":{"ref":"speakers","muted":false,"volume_pct":68}},"message":"the fixture starts with audible speakers at 68%"}
+{"click":{"key":"luau-bar:kylver.audio:audio_bar_btn","within":{"surface":"bar"}}}
+{"wait":{"visible":{"role":"button","name":"Mute default output","within":{"surface":"audio"}}},"message":"Audio offers Mute"}
+{"click":{"role":"button","name":"Mute default output","within":{"surface":"audio"}}}
+{"wait":{"device":{"ref":"speakers","muted":true}},"message":"the original speakers become muted"}
+{"wait":{"visible":{"role":"button","name":"Unmute default output","within":{"surface":"audio"}}},"message":"Audio reflects the muted state"}
+{"expect":{"device":{"ref":"speakers","volume_pct":68}},"message":"muting preserves the volume"}
