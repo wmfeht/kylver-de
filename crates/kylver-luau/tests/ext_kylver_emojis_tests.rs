@@ -188,6 +188,7 @@ fn default_modal_ctx() -> ModalCtx {
         is_light: false,
         args: json!({}),
         open_generation: 1,
+        ..ModalCtx::default()
     }
 }
 
@@ -1014,4 +1015,46 @@ fn installed_prefix_and_xdg_data_home_load_full_emoji_dataset() {
         xdg_count >= 1500,
         "XDG data_home must load full dataset (>=1500), got {xdg_count}"
     );
+}
+
+#[test]
+fn missing_emoji_font_renders_readable_fallback_labels_and_hides_footer_glyph() {
+    let bridge = Arc::new(EmojiMockBridge::new(false));
+    let mut mgr = load_manager(bridge);
+    let ctx = ModalCtx {
+        emoji_font: false,
+        ..default_modal_ctx()
+    };
+    open_emojis_modal(
+        &mut mgr,
+        json!({
+            "emojis": [
+                { "glyph": "😀", "name": "grinning face" },
+                { "glyph": "🚀", "name": "rocket" },
+                { "glyph": "😂", "name": "face with tears of joy" }
+            ]
+        }),
+        &ctx,
+    );
+    let tree = mgr
+        .render_modal("kylver.emojis", &ctx)
+        .expect("render fallback modal");
+    assert!(find_node_by_key(&tree, "emoji-footer-glyph").is_none());
+    assert_eq!(text_at_key(&tree, "emoji-glyph:1"), Some("grinning"));
+    assert_eq!(text_at_key(&tree, "emoji-glyph:2"), Some("rocket"));
+    assert_eq!(text_at_key(&tree, "emoji-glyph:3:l1"), Some("tears"));
+    assert_eq!(text_at_key(&tree, "emoji-glyph:3:l2"), Some("joy"));
+
+    let narrow_ctx = ModalCtx {
+        monitor_width: 320,
+        monitor_height: 320,
+        font_scale: 2.0,
+        emoji_font: false,
+        ..default_modal_ctx()
+    };
+    let narrow_tree = mgr
+        .render_modal("kylver.emojis", &narrow_ctx)
+        .expect("render narrow fallback modal");
+    assert_eq!(text_at_key(&narrow_tree, "emoji-glyph:1"), Some("GR"));
+    assert_eq!(text_at_key(&narrow_tree, "emoji-glyph:3"), Some("TJ"));
 }

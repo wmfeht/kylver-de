@@ -360,18 +360,12 @@ impl RealHostBridge {
 
         if let Some(mgr_arc) = self.upgrade_extensions() {
             let snap = self.hub.snapshot();
-            let modal_ctx = ModalCtx {
-                monitor_name: monitor.unwrap_or_default(),
-                monitor_width: DEFAULT_OUTPUT_WIDTH as u32,
-                monitor_height: DEFAULT_OUTPUT_HEIGHT as u32,
-                scale: 1.0,
-                font_scale: 1.0,
-                corner_radius: snap.theme.tokens.base_radius,
-                reduce_motion: false,
-                is_light: snap.theme.tokens.is_light,
-                args: args.clone(),
-                open_generation: 1,
-            };
+            let modal_ctx = overlay_modal_ctx(
+                monitor.unwrap_or_default(),
+                snap.theme.tokens.base_radius,
+                snap.theme.tokens.is_light,
+                args.clone(),
+            );
             let prev_id = previous
                 .map(|p| p.ext_id)
                 .filter(|prev| prev != &resolved_id);
@@ -544,5 +538,26 @@ impl RealHostBridge {
             UiCommand::HideTooltip => self.hide_tooltip(ext_id),
             UiCommand::Custom { name, payload } => self.custom_command(ext_id, &name, payload),
         }
+    }
+}
+
+fn overlay_modal_ctx(
+    monitor_name: String,
+    corner_radius: f32,
+    is_light: bool,
+    args: serde_json::Value,
+) -> ModalCtx {
+    ModalCtx {
+        monitor_name,
+        monitor_width: DEFAULT_OUTPUT_WIDTH as u32,
+        monitor_height: DEFAULT_OUTPUT_HEIGHT as u32,
+        scale: 1.0,
+        font_scale: 1.0,
+        corner_radius,
+        reduce_motion: false,
+        is_light,
+        args,
+        open_generation: 1,
+        ..ModalCtx::default()
     }
 }

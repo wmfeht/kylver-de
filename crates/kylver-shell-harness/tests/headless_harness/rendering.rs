@@ -160,7 +160,94 @@ fn check_modal(
     );
     if matches!(profile, FixtureProfile::Rich | FixtureProfile::Minimal) {
         assert_non_blank_software_png(harness, scene, Some(inner_rect));
+        if scene == "modal-emojis" {
+            assert_emoji_cells_visible(harness);
+        }
     }
+}
+
+fn assert_emoji_cells_visible(harness: &HeadlessHarness) {
+    let png_bytes = harness
+        .render_software_png()
+        .unwrap_or_else(|err| panic!("modal-emojis software PNG render failed: {err}"));
+    let decoded = image::load_from_memory(&png_bytes)
+        .expect("modal-emojis PNG decode")
+        .to_rgba8();
+    let has_emoji = kylver_kit::fonts::has_emoji_font();
+    for idx in 1..=8 {
+        let cell_key = format!("luau:kylver.emojis:emoji-cell:{idx}");
+        let cell = harness
+            .element_rect(&cell_key)
+            .unwrap_or_else(|| panic!("missing `{cell_key}`"));
+        assert_cell_has_rendered_content(&decoded, &cell_key, cell, has_emoji);
+    }
+    if has_emoji {
+        let footer = harness
+            .element_rect("luau:kylver.emojis:emoji-footer-glyph")
+            .expect("missing emoji-footer-glyph");
+        assert_cell_has_rendered_content(&decoded, "emoji-footer-glyph", footer, true);
+    } else {
+        assert!(
+            harness
+                .element_rect("luau:kylver.emojis:emoji-footer-glyph")
+                .is_none(),
+            "footer raw glyph must be hidden without an emoji font"
+        );
+    }
+}
+
+fn assert_cell_has_rendered_content(
+    decoded: &RgbaImage,
+    label: &str,
+    [rx, ry, rw, rh]: [f32; 4],
+    expect_color: bool,
+) {
+    let (w, h) = decoded.dimensions();
+    let inset = 4.0;
+    let x0 = ((rx + inset).max(0.0).floor() as u32).min(w);
+    let y0 = ((ry + inset).max(0.0).floor() as u32).min(h);
+    let x1 = ((rx + rw - inset).ceil() as u32).min(w);
+    let y1 = ((ry + rh - inset).ceil() as u32).min(h);
+    assert!(
+        x1 > x0 && y1 > y0,
+        "{label} rect is empty: [{rx},{ry},{rw},{rh}]"
+    );
+    let bg = decoded.get_pixel(x0, y0).0;
+    let (non_bg, colorful) = count_cell_pixels(decoded, x0..x1, y0..y1, bg);
+    assert!(
+        non_bg >= 20,
+        "{label} appears blank inside [{rx:.1},{ry:.1},{rw:.1},{rh:.1}]: non_bg={non_bg}"
+    );
+    if expect_color {
+        assert!(
+            colorful >= 10,
+            "{label} lacks color emoji pixels inside [{rx:.1},{ry:.1},{rw:.1},{rh:.1}]: colorful={colorful} non_bg={non_bg}"
+        );
+    }
+}
+
+fn count_cell_pixels(
+    decoded: &RgbaImage,
+    xs: std::ops::Range<u32>,
+    ys: std::ops::Range<u32>,
+    bg: [u8; 4],
+) -> (usize, usize) {
+    let mut non_bg = 0usize;
+    let mut colorful = 0usize;
+    let pixels = ys.flat_map(|y| xs.clone().map(move |x| decoded.get_pixel(x, y).0));
+    for px in pixels {
+        let diff = u16::from(px[0].abs_diff(bg[0]))
+            + u16::from(px[1].abs_diff(bg[1]))
+            + u16::from(px[2].abs_diff(bg[2]));
+        if diff <= 12 {
+            continue;
+        }
+        non_bg += 1;
+        if px[0].max(px[1]).max(px[2]) - px[0].min(px[1]).min(px[2]) >= 40 {
+            colorful += 1;
+        }
+    }
+    (non_bg, colorful)
 }
 
 fn assert_non_blank_software_png(

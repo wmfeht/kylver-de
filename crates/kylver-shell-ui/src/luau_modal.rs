@@ -367,6 +367,7 @@ impl ShellComponent for LuauModalSurface {
             corner_radius: panel_style.corner_radius,
             reduce_motion: !look.animations,
             is_light: ctx.snapshot.theme.tokens.is_light,
+            emoji_font: kylver_kit::fonts::has_emoji_font(),
             args: modal.args.clone(),
             open_generation: self.open_generation,
         };

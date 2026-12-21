@@ -3302,6 +3302,7 @@ dependencies = [
  "objc2-core-video",
  "objc2-foundation 0.3.2",
  "objc2-metal 0.3.2",
+ "png",
  "procwatch",
  "raw-window-handle",
  "rune-a11y",
@@ -3414,6 +3415,7 @@ source = "git+https://github.com/anomalyco/rune?rev=77fbc5b60c2aaeffe11997446d6e
 dependencies = [
  "objc2 0.6.5",
  "objc2-foundation 0.3.2",
+ "png",
  "procwatch",
  "rune-core",
  "rune-svg",
@@ -3586,6 +3588,7 @@ dependencies = [
  "objc2-app-kit 0.3.2",
  "objc2-core-foundation",
  "objc2-foundation 0.3.2",
+ "png",
  "rune-core",
  "rune-edit",
  "rune-image",

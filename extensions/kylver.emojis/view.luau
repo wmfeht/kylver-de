@@ -152,10 +152,100 @@ local function category_tabs(state: EmojiState, width: number, tab_count: number
 	}, tabs)
 end
 
+local FILLER_WORDS: { [string]: boolean } = {
+	a = true,
+	an = true,
+	["and"] = true,
+	face = true,
+	["in"] = true,
+	of = true,
+	on = true,
+	showing = true,
+	the = true,
+	to = true,
+	with = true,
+}
+
+local function fallback_words(name: string): { string }
+	local kept: { string } = {}
+	local all: { string } = {}
+	for word in string.gmatch(name, "%S+") do
+		table.insert(all, word)
+		if not FILLER_WORDS[string.lower(word)] then
+			table.insert(kept, word)
+		end
+	end
+	if #kept > 0 then
+		return kept
+	end
+	if #all > 0 then
+		return all
+	end
+	return { "?" }
+end
+
+local function fallback_glyph_node(idx: number, name: string, cell_size: number, is_sel: boolean): ViewNode
+	local words = fallback_words(name)
+	local fg = if is_sel then "text.inverse" else "text.strong"
+	local max_w = math.max(8, cell_size - 6)
+	local key = "emoji-glyph:" .. tostring(idx)
+	if cell_size < 32 then
+		local first = string.sub(words[1], 1, 1)
+		local second = if #words >= 2 then string.sub(words[2], 1, 1) else string.sub(words[1], 2, 2)
+		return ui.text(string.upper(first .. second), {
+			key = key,
+			font_size = 9,
+			font_weight = "semibold",
+			color = fg,
+			max_width = max_w,
+			align = "center",
+			ellipsize = true,
+		})
+	end
+	if #words == 1 then
+		return ui.text(words[1], {
+			key = key,
+			font_size = 9,
+			color = fg,
+			max_width = max_w,
+			align = "center",
+			ellipsize = true,
+		})
+	end
+	local rest = table.concat(words, " ", 2)
+	return ui.col({
+		key = key,
+		width = max_w,
+		align = "center",
+		justify = "center",
+		gap = 0,
+	}, {
+		ui.text(words[1], {
+			key = key .. ":l1",
+			font_size = 9,
+			color = fg,
+			max_width = max_w,
+			align = "center",
+			ellipsize = true,
+		}),
+		ui.text(rest, {
+			key = key .. ":l2",
+			font_size = 9,
+			color = fg,
+			max_width = max_w,
+			align = "center",
+			ellipsize = true,
+		}),
+	})
+end
+
 function View.render_modal(state: EmojiState, modal_ctx: any, layout: Layout): ViewNode
 	local corner_radius: number = if type(modal_ctx) == "table" and type(modal_ctx.corner_radius) == "number"
 		then modal_ctx.corner_radius
 		else 12
+	local has_emoji_font = if type(modal_ctx) == "table" and modal_ctx.emoji_font == false
+		then false
+		else true
 	local radius = math.min(math.max(0, corner_radius), 12)
 	local cell_radius = math.min(radius, 8)
 	local cols = state.config.columns
@@ -274,11 +364,13 @@ function View.render_modal(state: EmojiState, modal_ctx: any, layout: Layout): V
 					tooltip = item.name,
 					on_press = ui.action("select_emoji", { index = idx }),
 				}, {
-					ui.text(item.glyph, {
-						key = "emoji-glyph:" .. tostring(idx),
-						font_size = layout.glyph_size,
-						align = "center",
-					}),
+					if has_emoji_font
+						then ui.text(item.glyph, {
+							key = "emoji-glyph:" .. tostring(idx),
+							font_size = layout.glyph_size,
+							align = "center",
+						})
+						else fallback_glyph_node(idx, item.name, cell_size, is_sel),
 				})
 			)
 		end
@@ -330,10 +422,12 @@ function View.render_modal(state: EmojiState, modal_ctx: any, layout: Layout): V
 			flex = if layout.stack_footer then nil else 1,
 			min_width = 0,
 		}, {
-			ui.text(if cur ~= nil then cur.glyph else "", {
-				key = "emoji-footer-glyph",
-				font_size = if layout.compact then 14 else 26,
-			}),
+			if has_emoji_font
+				then ui.text(if cur ~= nil then cur.glyph else "", {
+					key = "emoji-footer-glyph",
+					font_size = if layout.compact then 14 else 26,
+				})
+				else nil,
 			ui.col({
 				key = "emoji-footer-meta",
 				flex = 1,

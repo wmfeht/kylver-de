@@ -264,6 +264,7 @@ fn modal_open_and_close_from_luau_callback_do_not_deadlock() {
         is_light: false,
         args: json!({}),
         open_generation: 1,
+        ..ModalCtx::default()
     };
     let mut saw_open = false;
     for _ in 0..40 {
