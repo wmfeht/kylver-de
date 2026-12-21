@@ -33,11 +33,12 @@ impl<T: HostTransport> HostRuntime<T> {
             "audio-set-volume" | "audio-set-stream-volume" => self.set_volume(request, live),
             "audio-set-muted" | "audio-set-stream-muted" => self.set_muted(request, live),
             "audio-test-sound" => {
-                if !live {
-                    return Ok(serde_json::json!({ "ok": true, "played": false }));
-                }
-                let played = play_audio_test_sound_detached(&self.hub);
-                Ok(serde_json::json!({ "ok": true, "played": played }))
+                let outcome = if live {
+                    play_audio_test_sound_detached(&self.hub)
+                } else {
+                    TestSoundOutcome::Offline
+                };
+                Ok(outcome.to_json())
             }
             other => Err(format!("unknown settings command `{other}`")),
         }
@@ -149,42 +150,152 @@ fn apply_offline_pipewire_mute(hub: &ServiceHub, id: u32, muted: bool) {
     hub.pipewire().set_snapshot(snap);
 }
 
-fn play_audio_test_sound_detached(hub: &ServiceHub) -> bool {
-    const CANDIDATE_SOUNDS: &[&str] = &[
-        "/usr/share/sounds/freedesktop/stereo/audio-volume-change.oga",
-        "/usr/share/sounds/freedesktop/stereo/bell.oga",
-        "/usr/share/sounds/freedesktop/stereo/complete.oga",
-        "/usr/share/sounds/freedesktop/stereo/message.oga",
-    ];
-    let Some(sound_path) = CANDIDATE_SOUNDS
+const CANDIDATE_SOUNDS: &[&str] = &[
+    "/usr/share/sounds/freedesktop/stereo/audio-volume-change.oga",
+    "/usr/share/sounds/freedesktop/stereo/bell.oga",
+    "/usr/share/sounds/freedesktop/stereo/complete.oga",
+    "/usr/share/sounds/freedesktop/stereo/message.oga",
+];
+const CANDIDATE_PLAYERS: &[&str] = &["pw-play", "paplay"];
+const STARTUP_CHECK_WINDOW: Duration = Duration::from_millis(100);
+const STARTUP_POLL_INTERVAL: Duration = Duration::from_millis(5);
+const PLAYBACK_TIMEOUT: Duration = Duration::from_secs(3);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TestSoundOutcome {
+    Started { player: String },
+    Offline,
+    MissingSound,
+    UnavailablePlayer,
+    PlaybackFailed { detail: String },
+}
+
+impl TestSoundOutcome {
+    fn to_json(&self) -> serde_json::Value {
+        match self {
+            Self::Started { player } => serde_json::json!({
+                "ok": true,
+                "played": true,
+                "player": player,
+            }),
+            Self::Offline => serde_json::json!({
+                "ok": true,
+                "played": false,
+                "reason": "offline",
+            }),
+            Self::MissingSound => serde_json::json!({
+                "ok": true,
+                "played": false,
+                "reason": "missing_sound",
+            }),
+            Self::UnavailablePlayer => serde_json::json!({
+                "ok": true,
+                "played": false,
+                "reason": "unavailable_player",
+            }),
+            Self::PlaybackFailed { detail } => serde_json::json!({
+                "ok": true,
+                "played": false,
+                "reason": "playback_failed",
+                "error": detail,
+            }),
+        }
+    }
+}
+
+enum PlayerStart {
+    Started(Option<Child>),
+    NotFound,
+    Failed(String),
+}
+
+fn play_audio_test_sound_detached(hub: &ServiceHub) -> TestSoundOutcome {
+    let (outcome, running) = start_audio_test_sound(CANDIDATE_SOUNDS, CANDIDATE_PLAYERS);
+    if let Some(mut child) = running {
+        drop(hub.spawn_blocking(move || wait_for_sound(&mut child)));
+    }
+    outcome
+}
+
+fn start_audio_test_sound(
+    sound_candidates: &[&str],
+    player_candidates: &[&str],
+) -> (TestSoundOutcome, Option<Child>) {
+    let Some(sound_path) = sound_candidates
         .iter()
         .map(Path::new)
         .find(|path| path.is_file())
-        .map(Path::to_path_buf)
     else {
-        return false;
+        return (TestSoundOutcome::MissingSound, None);
     };
-    drop(hub.spawn_blocking(move || {
-        for program in ["pw-play", "paplay"] {
-            let mut cmd = Command::new(program);
-            cmd.arg(&sound_path)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .env_remove("WAYLAND_SOCKET")
-                .process_group(0);
-            if let Ok(mut child) = cmd.spawn() {
-                wait_for_sound(&mut child);
-                return;
+    let mut last_failure = None;
+    for &program in player_candidates {
+        match try_start_player(program, sound_path) {
+            PlayerStart::Started(running) => {
+                return (
+                    TestSoundOutcome::Started {
+                        player: program.to_owned(),
+                    },
+                    running,
+                );
+            }
+            PlayerStart::NotFound => {}
+            PlayerStart::Failed(detail) => last_failure = Some(detail),
+        }
+    }
+    let outcome = match last_failure {
+        Some(detail) => TestSoundOutcome::PlaybackFailed { detail },
+        None => TestSoundOutcome::UnavailablePlayer,
+    };
+    tracing::debug!(
+        target: super::LOG_TARGET,
+        ?outcome,
+        "audio-test-sound could not start playback"
+    );
+    (outcome, None)
+}
+
+fn try_start_player(program: &str, sound_path: &Path) -> PlayerStart {
+    let mut cmd = Command::new(program);
+    cmd.arg(sound_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .env_remove("WAYLAND_SOCKET")
+        .process_group(0);
+    let child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return PlayerStart::NotFound,
+        Err(err) => return PlayerStart::Failed(format!("{program}: {err}")),
+    };
+    check_player_startup(program, child)
+}
+
+fn check_player_startup(program: &str, mut child: Child) -> PlayerStart {
+    // Poll briefly so immediate exit failures (missing daemon, bad file) are reported instead of
+    // claiming playback started.
+    let deadline = Instant::now() + STARTUP_CHECK_WINDOW;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return PlayerStart::Started(None),
+            Ok(Some(status)) => {
+                return PlayerStart::Failed(format!("{program} exited with {status}"));
+            }
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(STARTUP_POLL_INTERVAL);
+            }
+            Ok(None) => return PlayerStart::Started(Some(child)),
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return PlayerStart::Failed(format!("{program}: {err}"));
             }
         }
-        tracing::debug!(target: super::LOG_TARGET, "audio-test-sound: neither pw-play nor paplay available");
-    }));
-    true
+    }
 }
 
 fn wait_for_sound(child: &mut Child) {
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + PLAYBACK_TIMEOUT;
     loop {
         match child.try_wait() {
             Ok(Some(_)) => break,
@@ -197,5 +308,189 @@ fn wait_for_sound(child: &mut Child) {
                 break;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    use tempfile::TempDir;
+
+    use super::*;
+
+    fn write_fixture(path: &Path, body: &str, executable: bool) {
+        fs::write(path, body).expect("write fixture");
+        let mode = if executable { 0o755 } else { 0o644 };
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("chmod fixture");
+    }
+
+    #[test]
+    fn missing_sound_is_reported_without_invoking_players() {
+        let tmp = TempDir::new().expect("tempdir");
+        let missing = tmp.path().join("missing.oga");
+        let log = tmp.path().join("invoked.log");
+        let player = tmp.path().join("player");
+        write_fixture(
+            &player,
+            &format!("#!/bin/sh\necho \"$1\" > \"{}\"\n", log.display()),
+            true,
+        );
+        let (outcome, child) = start_audio_test_sound(
+            &[missing.to_str().expect("utf8")],
+            &[player.to_str().expect("utf8")],
+        );
+        assert!(child.is_none());
+        assert_eq!(outcome, TestSoundOutcome::MissingSound);
+        assert_eq!(
+            outcome.to_json(),
+            serde_json::json!({
+                "ok": true,
+                "played": false,
+                "reason": "missing_sound",
+            })
+        );
+        assert!(!log.exists());
+    }
+
+    #[test]
+    fn unavailable_players_are_distinguished_from_missing_sound() {
+        let tmp = TempDir::new().expect("tempdir");
+        let sound = tmp.path().join("chime.oga");
+        fs::write(&sound, b"fixture").expect("write sound");
+        let missing_player_a = tmp.path().join("no-pw-play");
+        let missing_player_b = tmp.path().join("no-paplay");
+        let (outcome, child) = start_audio_test_sound(
+            &[sound.to_str().expect("utf8")],
+            &[
+                missing_player_a.to_str().expect("utf8"),
+                missing_player_b.to_str().expect("utf8"),
+            ],
+        );
+        assert!(child.is_none());
+        assert_eq!(outcome, TestSoundOutcome::UnavailablePlayer);
+        assert_eq!(
+            outcome.to_json(),
+            serde_json::json!({
+                "ok": true,
+                "played": false,
+                "reason": "unavailable_player",
+            })
+        );
+    }
+
+    #[test]
+    fn non_executable_player_reports_playback_failed() {
+        let tmp = TempDir::new().expect("tempdir");
+        let sound = tmp.path().join("chime.oga");
+        fs::write(&sound, b"fixture").expect("write sound");
+        let player = tmp.path().join("pw-play");
+        write_fixture(&player, "#!/bin/sh\nexit 0\n", false);
+        let (outcome, child) = start_audio_test_sound(
+            &[sound.to_str().expect("utf8")],
+            &[player.to_str().expect("utf8")],
+        );
+        assert!(child.is_none());
+        match outcome {
+            TestSoundOutcome::PlaybackFailed { detail } => {
+                assert!(detail.contains("pw-play"), "unexpected detail: {detail}");
+            }
+            other => panic!("expected PlaybackFailed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn failing_player_reports_playback_failed_even_if_fallback_missing() {
+        let tmp = TempDir::new().expect("tempdir");
+        let sound = tmp.path().join("chime.oga");
+        fs::write(&sound, b"fixture").expect("write sound");
+        let failing = tmp.path().join("pw-play");
+        let missing = tmp.path().join("no-paplay");
+        write_fixture(&failing, "#!/bin/sh\nexit 7\n", true);
+        let (outcome, child) = start_audio_test_sound(
+            &[sound.to_str().expect("utf8")],
+            &[
+                failing.to_str().expect("utf8"),
+                missing.to_str().expect("utf8"),
+            ],
+        );
+        assert!(child.is_none());
+        match &outcome {
+            TestSoundOutcome::PlaybackFailed { detail } => {
+                assert!(detail.contains("7"), "unexpected detail: {detail}");
+            }
+            other => panic!("expected PlaybackFailed, got {other:?}"),
+        }
+        let json = outcome.to_json();
+        assert_eq!(json["ok"], true);
+        assert_eq!(json["played"], false);
+        assert_eq!(json["reason"], "playback_failed");
+        assert!(json["error"].as_str().is_some_and(|s| s.contains('7')));
+    }
+
+    #[test]
+    fn working_fallback_player_reports_started_for_fast_exit() {
+        let tmp = TempDir::new().expect("tempdir");
+        let sound = tmp.path().join("chime.oga");
+        fs::write(&sound, b"fixture").expect("write sound");
+        let log = tmp.path().join("played.log");
+        let failing = tmp.path().join("pw-play");
+        let working = tmp.path().join("paplay");
+        write_fixture(&failing, "#!/bin/sh\nexit 1\n", true);
+        write_fixture(
+            &working,
+            &format!("#!/bin/sh\nprintf '%s' \"$1\" > \"{}\"\n", log.display()),
+            true,
+        );
+        let working_str = working.to_str().expect("utf8");
+        let (outcome, child) = start_audio_test_sound(
+            &[sound.to_str().expect("utf8")],
+            &[failing.to_str().expect("utf8"), working_str],
+        );
+        assert!(child.is_none());
+        assert_eq!(
+            outcome,
+            TestSoundOutcome::Started {
+                player: working_str.to_owned(),
+            }
+        );
+        assert_eq!(
+            fs::read_to_string(&log).expect("read log"),
+            sound.to_str().expect("utf8")
+        );
+    }
+
+    #[test]
+    fn running_player_returns_child_handle_after_startup_check() {
+        let tmp = TempDir::new().expect("tempdir");
+        let sound = tmp.path().join("chime.oga");
+        fs::write(&sound, b"fixture").expect("write sound");
+        let log = tmp.path().join("started.log");
+        let player = tmp.path().join("pw-play");
+        write_fixture(
+            &player,
+            &format!(
+                "#!/bin/sh\nprintf '%s' \"$1\" > \"{}\"\nsleep 0.25\n",
+                log.display()
+            ),
+            true,
+        );
+        let player_str = player.to_str().expect("utf8");
+        let (outcome, child) =
+            start_audio_test_sound(&[sound.to_str().expect("utf8")], &[player_str]);
+        assert_eq!(
+            outcome,
+            TestSoundOutcome::Started {
+                player: player_str.to_owned(),
+            }
+        );
+        let mut child = child.expect("long-running player should return child handle");
+        let status = child.wait().expect("wait child");
+        assert!(status.success());
+        assert_eq!(
+            fs::read_to_string(&log).expect("read log"),
+            sound.to_str().expect("utf8")
+        );
     }
 }
