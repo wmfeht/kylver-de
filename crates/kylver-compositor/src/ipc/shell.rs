@@ -21,6 +21,8 @@ pub(super) const SYNC_SHELL_REPLY_TIMEOUT: Duration = Duration::from_secs(12);
 
 pub(super) const BLUETOOTH_SHELL_REPLY_TIMEOUT: Duration = Duration::from_secs(12);
 
+pub(super) const SHELL_RESTART_TIMEOUT: Duration = Duration::from_secs(12);
+
 /// Reserved internal `kylver_shell_v1.shell_command` target used to relay `ControlRequest::Sync`
 /// commands to `kylver-shell`'s `SyncService`.
 pub(super) const SYNC_SHELL_COMMAND_TARGET: &str = "__kylver_sync__";
@@ -166,17 +168,26 @@ pub(super) fn reload(state: &mut KylverState) -> DispatchOutcome {
     relay(state, "shell", "reload", &[])
 }
 
-pub(super) fn restart(state: &mut KylverState) -> ControlResponse {
+pub(super) fn restart(state: &mut KylverState, wait: bool) -> DispatchOutcome {
     match state.shell_ownership_mode {
         ShellOwnershipMode::CompositorOwned => {
-            state.pending_shell_restart = true;
-            ControlResponse::ok("kylver-shell restarted")
+            state.request_shell_restart();
+            if wait {
+                DispatchOutcome::ShellRestart {
+                    timeout: SHELL_RESTART_TIMEOUT,
+                }
+            } else {
+                DispatchOutcome::Immediate(ControlResponse::ok_data(
+                    "kylver-shell restart requested",
+                    serde_json::json!({ "status": "queued" }),
+                ))
+            }
         }
-        ShellOwnershipMode::ExternalSystemd => ControlResponse::err(
+        ShellOwnershipMode::ExternalSystemd => DispatchOutcome::Immediate(ControlResponse::err(
             "shell is managed externally by systemd; run `systemctl --user restart kylver-shell.service`",
-        ),
-        ShellOwnershipMode::Disabled => {
-            ControlResponse::err("kylver-shell is disabled (--no-shell)")
-        }
+        )),
+        ShellOwnershipMode::Disabled => DispatchOutcome::Immediate(ControlResponse::err(
+            "kylver-shell is disabled (--no-shell)",
+        )),
     }
 }

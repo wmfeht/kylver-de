@@ -308,7 +308,7 @@ fn desktop_requests(win_id: WindowId) -> Vec<ControlRequest> {
             args: Vec::new(),
         },
         ControlRequest::ShellReload,
-        ControlRequest::ShellRestart,
+        ControlRequest::ShellRestart { wait: true },
         ControlRequest::Settings { page: None },
         ControlRequest::WorkflowReload,
         ControlRequest::Capture {

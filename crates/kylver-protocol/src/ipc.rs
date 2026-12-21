@@ -1613,7 +1613,11 @@ pub enum ControlRequest {
     /// Reset any open shell supervisor circuit breaker and respawn `kylver-shell` in
     /// compositor-owned mode (or report systemd restart guidance in external-systemd mode).
     #[serde(rename = "shell-restart")]
-    ShellRestart,
+    ShellRestart {
+        /// When `true` (default), wait for spawn failure, replacement reconnect, or timeout.
+        #[serde(default = "default_true", skip_serializing_if = "is_true")]
+        wait: bool,
+    },
     /// Open or focus the Kylver Desktop Settings window, optionally navigating to `page`.
     Settings {
         /// Optional settings page slug (e.g. `"appearance"`, `"bar"`, `"notifications"`).
@@ -1733,6 +1737,10 @@ const fn is_zero_usize(value: &usize) -> bool {
 
 const fn is_false(value: &bool) -> bool {
     !*value
+}
+
+const fn is_true(value: &bool) -> bool {
+    *value
 }
 
 /// Summary of an open top-level window in [`CompositorSnapshot`].
@@ -2557,7 +2565,9 @@ pub fn is_long_running_bluetooth_dispatch(target: &str, action: &str) -> bool {
 
 fn request_read_timeout(request: &ControlRequest) -> Duration {
     match request {
-        ControlRequest::Sync { .. } => SYNC_IO_TIMEOUT,
+        ControlRequest::Sync { .. } | ControlRequest::ShellRestart { wait: true } => {
+            SYNC_IO_TIMEOUT
+        }
         ControlRequest::ShellDispatch { target, action, .. }
             if is_long_running_bluetooth_dispatch(target, action) =>
         {

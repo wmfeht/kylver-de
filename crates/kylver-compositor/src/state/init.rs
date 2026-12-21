@@ -255,7 +255,7 @@ state_parts! {
     defaults {
         metadata_revision, input_store_explicit, device_summaries, pending_device_reconfig,
         cursor_generation, device_scroll_factors, device_mapped_outputs,
-        shell_restart_count, xwayland_restart_count, pending_shell_restart,
+        shell_restart_count, xwayland_restart_count, pending_shell_restart, shell_restart_phase,
         last_night_light_snapshot_push, headless_mode, suppress_activation_env, default_top_inset,
         modifiers, nested_alt_mod, keyboard_locks, pending_led_state, active_key_repeat,
         suppressed_keys, suppressed_pointer_buttons, suppressed_tablet_buttons,

@@ -125,7 +125,14 @@ fn shell_dispatch_with_arguments_and_trailing_json() {
 #[test]
 fn shell_reload_and_restart() {
     assert_request(&["shell", "reload"], ControlRequest::ShellReload);
-    assert_request(&["shell", "restart"], ControlRequest::ShellRestart);
+    assert_request(
+        &["shell", "restart"],
+        ControlRequest::ShellRestart { wait: true },
+    );
+    assert_request(
+        &["shell", "restart", "--no-wait"],
+        ControlRequest::ShellRestart { wait: false },
+    );
 }
 
 #[test]

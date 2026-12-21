@@ -16,6 +16,7 @@ use crate::state::KylverState;
 pub(super) enum DispatchOutcome {
     Immediate(ControlResponse),
     Relayed { seq: u32, timeout: Duration },
+    ShellRestart { timeout: Duration },
 }
 
 fn allowed_while_locked(request: &ControlRequest) -> bool {
@@ -94,7 +95,7 @@ pub(super) fn handle_request(state: &mut KylverState, request: ControlRequest) -
             args,
         } => return shell::relay(state, &target, &action, &args),
         ShellReload => return shell::reload(state),
-        ShellRestart => shell::restart(state),
+        ShellRestart { wait } => return shell::restart(state, wait),
         Settings { page } => session::settings(state, page),
         WorkflowReload => session::reload_workflows(state),
         Capture { action } => session::capture(state, action),

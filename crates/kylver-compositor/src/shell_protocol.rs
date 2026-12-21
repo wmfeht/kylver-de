@@ -65,6 +65,7 @@ pub struct ShellProtocolState {
     next_panel_id: u64,
     next_command_seq: u32,
     managers: Vec<(ClientId, KylverShellManagerV1)>,
+    manager_connect_seq: u64,
     panels: BTreeMap<PanelId, ShellPanelRecord>,
     removed_panel_ids: Vec<PanelId>,
     pending_frame_dones: Vec<(PanelId, u32, u32)>,
@@ -90,6 +91,7 @@ impl ShellProtocolState {
             next_panel_id: 1,
             next_command_seq: 1,
             managers: Vec::new(),
+            manager_connect_seq: 0,
             panels: BTreeMap::new(),
             removed_panel_ids: Vec::new(),
             pending_frame_dones: Vec::new(),
@@ -117,6 +119,11 @@ impl ShellProtocolState {
     #[must_use]
     pub fn is_connected(&self) -> bool {
         self.managers.iter().any(|(_, mgr)| mgr.is_alive())
+    }
+
+    #[must_use]
+    pub const fn manager_connect_seq(&self) -> u64 {
+        self.manager_connect_seq
     }
 
     #[must_use]
@@ -191,6 +198,7 @@ impl ShellProtocolState {
     fn register_manager(&mut self, client_id: ClientId, manager: KylverShellManagerV1) {
         self.managers.retain(|(_, mgr)| mgr.is_alive());
         self.managers.push((client_id, manager));
+        self.manager_connect_seq = self.manager_connect_seq.wrapping_add(1);
         self.last_snapshot_json = None;
         self.last_keybinds_json = None;
         self.last_keybinds_layout = None;

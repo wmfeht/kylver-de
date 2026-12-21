@@ -322,18 +322,46 @@ fn check_shell_actions(empty_ok: &ControlResponse) {
         "Workflows reloaded"
     );
     assert_eq!(
-        format_response(&ControlRequest::ShellRestart, empty_ok, false)
-            .expect("shell restart default"),
+        format_response(
+            &ControlRequest::ShellRestart { wait: true },
+            empty_ok,
+            false
+        )
+        .expect("shell restart default"),
         "Shell restarted"
     );
     assert_eq!(
         format_response(
-            &ControlRequest::ShellRestart,
-            &ControlResponse::ok("kylver-shell restarted"),
+            &ControlRequest::ShellRestart { wait: false },
+            empty_ok,
+            false
+        )
+        .expect("shell restart no-wait default"),
+        "Shell restart requested"
+    );
+    assert_eq!(
+        format_response(
+            &ControlRequest::ShellRestart { wait: true },
+            &ControlResponse::ok_data(
+                "kylver-shell restarted",
+                serde_json::json!({ "status": "ready" }),
+            ),
             false
         )
         .expect("shell restart server message"),
         "kylver-shell restarted"
+    );
+    assert_eq!(
+        format_response(
+            &ControlRequest::ShellRestart { wait: false },
+            &ControlResponse::ok_data(
+                "kylver-shell restart requested",
+                serde_json::json!({ "status": "queued" })
+            ),
+            false
+        )
+        .expect("shell restart queued message"),
+        "kylver-shell restart requested"
     );
 }
 

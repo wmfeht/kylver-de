@@ -220,7 +220,8 @@ fn shell_requests_round_trip() {
             args: vec!["apps".to_owned()],
         },
         ControlRequest::ShellReload,
-        ControlRequest::ShellRestart,
+        ControlRequest::ShellRestart { wait: true },
+        ControlRequest::ShellRestart { wait: false },
         ControlRequest::Settings { page: None },
         ControlRequest::Settings {
             page: Some("notifications".to_owned()),
@@ -285,13 +286,24 @@ fn input_requests_round_trip() {
 #[test]
 fn shell_restart_wire_format() {
     assert_eq!(
-        serde_json::to_string(&ControlRequest::ShellRestart).expect("serialize shell-restart"),
+        serde_json::to_string(&ControlRequest::ShellRestart { wait: true })
+            .expect("serialize shell-restart"),
         r#"{"cmd":"shell-restart"}"#
     );
     assert_eq!(
         serde_json::from_str::<ControlRequest>(r#"{"cmd":"shell-restart"}"#)
             .expect("deserialize shell-restart"),
-        ControlRequest::ShellRestart
+        ControlRequest::ShellRestart { wait: true }
+    );
+    assert_eq!(
+        serde_json::to_string(&ControlRequest::ShellRestart { wait: false })
+            .expect("serialize shell-restart no-wait"),
+        r#"{"cmd":"shell-restart","wait":false}"#
+    );
+    assert_eq!(
+        serde_json::from_str::<ControlRequest>(r#"{"cmd":"shell-restart","wait":false}"#)
+            .expect("deserialize shell-restart no-wait"),
+        ControlRequest::ShellRestart { wait: false }
     );
 }
 
