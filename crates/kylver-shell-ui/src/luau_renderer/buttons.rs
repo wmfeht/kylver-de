@@ -3,8 +3,9 @@
 //! Panel action buttons and labelled toggle switches.
 
 use kylver_kit::panel_ui::{
-    ActionTone, PanelActionSpec, PanelGlyph, panel_action_button_frame, resolve_panel_radius,
-    resolve_pill_radius, scale_text_style, toggle_switch_styled,
+    ActionTone, PanelActionSpec, PanelGlyph, has_accessible_text, panel_action_button_frame,
+    panel_button_text, resolve_panel_radius, resolve_pill_radius, scale_text_style,
+    toggle_switch_styled,
 };
 use kylver_luau::{ButtonVariant, ViewNode};
 use rune::{Color, Cursor, El, col, row, text};
@@ -72,6 +73,12 @@ pub(super) fn button<S: LuauHostTarget>(render: NodeRenderCtx<'_>, node: &ViewNo
         }
     };
 
+    let btn = match &render.props.events.tooltip {
+        Some(tooltip) if !has_accessible_text(label) && has_accessible_text(tooltip) => {
+            btn.label(tooltip)
+        }
+        _ => btn,
+    };
     let btn = if disabled {
         btn.opacity(0.5).cursor(Cursor::Default)
     } else {
@@ -153,7 +160,7 @@ impl CompactButton<'_> {
         }
         if !label.is_empty() {
             ghost = ghost.child(
-                text(label)
+                panel_button_text(label)
                     .font(scale_text_style(
                         look.kit.ty.ui_compact,
                         ctx.panel_style.font_scale,
@@ -201,7 +208,7 @@ impl CompactButton<'_> {
         }
         if !label.is_empty() {
             pill = pill.child(
-                text(label)
+                panel_button_text(label)
                     .font(scale_text_style(
                         look.kit.ty.small_medium,
                         ctx.panel_style.font_scale,

@@ -227,6 +227,7 @@ pub(super) fn render_inline_glyph(raw: &str, size: f32, color: Color) -> El {
             .font(TextStyle::new(size, 400.0).family(Family::Named(active_nerd_font_family())))
             .color(color)
     }
+    .a11y_hidden()
 }
 
 pub(super) const fn map_font_weight(weight: FontWeight) -> f32 {
