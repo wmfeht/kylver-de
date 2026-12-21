@@ -396,3 +396,187 @@ fn check_screenshot_keyboard_modes(runtime: &TestHost) {
         "capture-overlay must drop to KeyboardMode::None on completion"
     );
 }
+
+#[test]
+fn annotate_screenshot_spawns_configured_template_safely_without_shell_expansion() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let script = dir.path().join("fake-annotator.sh");
+    let arg_log = dir.path().join("argv.log");
+    let marker = dir.path().join("injected");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n",
+            arg_log.display()
+        ),
+    )
+    .expect("write script");
+    let mut perms = std::fs::metadata(&script).expect("stat").permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script, perms).expect("chmod");
+
+    let (mut runtime, _) = new_test_host(DisplayCutouts::empty());
+    let mut snap = runtime.hub.snapshot();
+    snap.config.capture.annotate_command =
+        format!("'{}' -f {{input}} -o {{output}}", script.display());
+    runtime.latest_snapshot = Arc::new(snap);
+
+    let input = dir
+        .path()
+        .join(format!("shot $(touch {}).png", marker.display()));
+    let expected_output = dir
+        .path()
+        .join(format!("shot $(touch {})-annotated.png", marker.display()));
+
+    runtime.handle_action(ShellAction::AnnotateScreenshot(
+        input.to_string_lossy().into_owned(),
+    ));
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && !arg_log.exists() {
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    let logged = std::fs::read_to_string(&arg_log).expect("annotator should write argv log");
+    let args: Vec<&str> = logged.lines().collect();
+    assert_eq!(
+        args,
+        vec![
+            "-f",
+            input.to_str().expect("utf8 input"),
+            "-o",
+            expected_output.to_str().expect("utf8 output"),
+        ]
+    );
+    assert!(!marker.exists(), "shell metacharacters must never execute");
+}
+
+#[test]
+fn annotate_screenshot_missing_binary_reports_error_toast() {
+    let (mut runtime, _) = new_test_host(DisplayCutouts::empty());
+    let missing_bin = "kylver-nonexistent-annotator-280";
+    let mut snap = runtime.hub.snapshot();
+    snap.config.capture.annotate_command = format!("{missing_bin} {{input}} {{output}}");
+    runtime.latest_snapshot = Arc::new(snap);
+
+    runtime.handle_action(ShellAction::AnnotateScreenshot("/tmp/shot.png".to_owned()));
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut found = false;
+    while Instant::now() < deadline {
+        let toasts = runtime.hub.snapshot().notifications.active_toasts;
+        if let Some(toast) = toasts.iter().find(|t| t.summary() == "Capture Error") {
+            assert!(toast.record.body_plain.contains(missing_bin));
+            assert!(
+                toast
+                    .record
+                    .body_plain
+                    .contains("[capture].annotate_command")
+            );
+            assert_eq!(
+                toast.record.urgency,
+                kylver_services::NotificationUrgency::Critical
+            );
+            found = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(found, "missing annotator must post a Capture Error toast");
+}
+
+#[test]
+fn screenshot_saved_with_annotate_flag_records_toast_and_launches_annotator() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let script = dir.path().join("fake-satty.sh");
+    let arg_log = dir.path().join("satty-argv.log");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n",
+            arg_log.display()
+        ),
+    )
+    .expect("write script");
+    let mut perms = std::fs::metadata(&script).expect("stat").permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script, perms).expect("chmod");
+
+    let (mut runtime, _) = new_test_host(DisplayCutouts::empty());
+    let mut snap = runtime.hub.snapshot();
+    snap.config.capture.annotate_command = format!(
+        "'{}' --filename {{input}} --output-filename {{output}}",
+        script.display()
+    );
+    runtime.latest_snapshot = Arc::new(snap);
+
+    let input = dir.path().join("direct.png");
+    let expected_output = dir.path().join("direct-annotated.png");
+    runtime.wayland.push_event(WaylandEvent::CaptureEvent(
+        kylver_protocol::ipc::CaptureEventPayload::ScreenshotSaved {
+            path: input.to_string_lossy().into_owned(),
+            hdr_path: None,
+            width: 640,
+            height: 480,
+            copied_to_clipboard: true,
+            annotate: true,
+        },
+    ));
+    runtime.process_wayland_events();
+
+    let toast_snap = runtime.hub.snapshot().notifications;
+    assert_eq!(toast_snap.active_toasts.len(), 1);
+    assert_eq!(toast_snap.active_toasts[0].summary(), "Screenshot Saved");
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && !arg_log.exists() {
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    let logged = std::fs::read_to_string(&arg_log).expect("direct annotate should launch editor");
+    assert_eq!(
+        logged.lines().collect::<Vec<_>>(),
+        vec![
+            "--filename",
+            input.to_str().expect("utf8 input"),
+            "--output-filename",
+            expected_output.to_str().expect("utf8 output"),
+        ]
+    );
+}
+
+#[test]
+fn luau_notification_annotate_action_dispatches_annotate_screenshot() {
+    use kylver_luau::HostBridge;
+
+    let hub = ServiceHub::offline();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let dispatcher = ShellDispatcher::from_mpsc(tx);
+    let bridge = crate::luau_host::RealHostBridge::new(
+        hub.clone(),
+        dispatcher,
+        Arc::new(std::sync::Mutex::new(
+            crate::overlay_host::PopupCoordinator::new(),
+        )),
+    );
+
+    hub.record_capture_event(kylver_protocol::ipc::CaptureEventPayload::ScreenshotSaved {
+        path: "/tmp/center-shot.png".to_owned(),
+        hdr_path: None,
+        width: 1920,
+        height: 1080,
+        copied_to_clipboard: false,
+        annotate: false,
+    });
+    let toast_id = hub.snapshot().notifications.active_toasts[0].id();
+    let ok = bridge
+        .notifications_invoke_action("kylver.notifications", toast_id, "annotate")
+        .expect("invoke annotate action");
+    assert!(ok);
+    assert_eq!(
+        rx.try_recv().expect("dispatched action"),
+        ShellAction::AnnotateScreenshot("/tmp/center-shot.png".to_owned())
+    );
+}

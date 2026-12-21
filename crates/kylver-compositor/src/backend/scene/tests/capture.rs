@@ -216,6 +216,7 @@ fn verify_cropped_and_reused_screenshots(
             include_cursor: false,
             copy_to_clipboard: false,
             save_path: Some(png_path.to_string_lossy().into_owned()),
+            annotate: false,
         })
         .expect("queue screenshot");
     state.process_wgpu_captures(
@@ -282,6 +283,7 @@ fn verify_direct_reuse_screenshot(
             include_cursor: false,
             copy_to_clipboard: false,
             save_path: Some(reuse_png_path.to_string_lossy().into_owned()),
+            annotate: false,
         })
         .expect("queue reuse screenshot");
     state.process_wgpu_captures(
@@ -557,6 +559,7 @@ fn verify_isolated_window_screenshot(
             include_cursor: false,
             copy_to_clipboard: false,
             save_path: Some(win_png.to_string_lossy().into_owned()),
+            annotate: false,
         })
         .expect("queue window screenshot");
     state.process_wgpu_captures(

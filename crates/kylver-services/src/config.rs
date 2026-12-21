@@ -19,6 +19,7 @@ use crate::notifications::NotificationsConfig;
 
 mod atomic;
 mod bar;
+mod capture;
 mod extensions;
 mod power;
 
@@ -28,6 +29,7 @@ pub use bar::{
     DEFAULT_FLOATING_MARGIN_X, DEFAULT_FLOATING_MARGIN_Y, MAX_BAR_HEIGHT_SCALE,
     MAX_FLOATING_MARGIN, MIN_BAR_HEIGHT_SCALE,
 };
+pub use capture::{CaptureConfig, DEFAULT_ANNOTATE_COMMAND};
 pub use extensions::ExtensionsConfig;
 pub use power::{
     DEFAULT_DPMS_SECS, DEFAULT_IDLE_DIM_PERCENT, DEFAULT_POWER_CHARGE_LIMIT_PCT,
@@ -293,6 +295,8 @@ pub struct ShellConfig {
     pub lock: LockConfig,
     /// Audio and system bell preferences.
     pub audio: AudioPreferencesConfig,
+    /// Screenshot annotation and capture shell preferences.
+    pub capture: CaptureConfig,
     /// Luau shell extension enablement and per-extension setting overrides.
     pub extensions: ExtensionsConfig,
 }
@@ -311,6 +315,7 @@ impl Default for ShellConfig {
             power: PowerPolicyConfig::default(),
             lock: LockConfig::default(),
             audio: AudioPreferencesConfig::default(),
+            capture: CaptureConfig::default(),
             extensions: ExtensionsConfig::default(),
         }
     }
@@ -514,6 +519,7 @@ impl ShellConfig {
             power: self.power.normalized(),
             lock: self.lock.normalized(),
             audio: self.audio.normalized(),
+            capture: self.capture.normalized(),
             extensions: self.extensions.normalized(),
         }
     }

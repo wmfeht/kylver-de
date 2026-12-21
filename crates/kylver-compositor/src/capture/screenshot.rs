@@ -43,6 +43,7 @@ impl PendingScreenshot {
         let Self {
             save_path,
             copy_to_clipboard,
+            annotate,
             ..
         } = self;
         let CaptureReadbackResult {
@@ -76,6 +77,7 @@ impl PendingScreenshot {
                     width,
                     height,
                     png_bytes: copy_to_clipboard.then_some(png_bytes),
+                    annotate,
                 });
             });
     }
@@ -90,6 +92,7 @@ impl PendingScreenshot {
         let Self {
             save_path,
             copy_to_clipboard,
+            annotate,
             ..
         } = self;
         let width = f16_frame.width;
@@ -111,6 +114,7 @@ impl PendingScreenshot {
                             width,
                             height,
                             png_bytes: encoded.clipboard_png,
+                            annotate,
                         });
                     }
                     Err(message) => {

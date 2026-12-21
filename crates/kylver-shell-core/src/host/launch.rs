@@ -331,6 +331,24 @@ pub(super) fn spawn_detached_app(
     Ok(())
 }
 
+pub(super) fn spawn_annotator(
+    program: &str,
+    args: &[String],
+    displays: &Displays,
+) -> Result<(), String> {
+    let mut cmd = build_detached_app_command(program, args, false, displays)?;
+    match cmd.spawn() {
+        Ok(child) => {
+            track_child(child);
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Err(format!(
+            "Screenshot annotator `{program}` is not installed (configure [capture].annotate_command in shell.toml)"
+        )),
+        Err(err) => Err(format!("Failed to launch annotator `{program}`: {err}")),
+    }
+}
+
 fn track_child(child: Child) {
     let mut guard = HOST_SPAWNED_CHILDREN
         .lock()

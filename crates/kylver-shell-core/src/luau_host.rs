@@ -683,7 +683,7 @@ impl HostBridge for RealHostBridge {
 
     fn notifications_invoke_action(&self, _ext_id: &str, id: u32, key: &str) -> HostResult<bool> {
         if let Some(target) = self.hub.notifications().invoke_action(id, key, None) {
-            self.focus_notification_sender(&target);
+            self.handle_notification_invocation(&target);
             Ok(true)
         } else {
             Ok(false)

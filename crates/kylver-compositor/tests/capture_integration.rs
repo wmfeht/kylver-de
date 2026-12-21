@@ -214,6 +214,7 @@ fn screenshot(
                 include_cursor: false,
                 copy_to_clipboard,
                 save_path: Some(shot_path.to_string_lossy().into_owned()),
+                annotate: false,
             },
         },
     )

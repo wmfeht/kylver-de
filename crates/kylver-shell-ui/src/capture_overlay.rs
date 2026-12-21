@@ -511,6 +511,7 @@ impl CaptureOverlayState {
                     include_cursor: self.include_cursor,
                     copy_to_clipboard: self.copy_to_clipboard,
                     save_path: None,
+                    annotate: false,
                 },
             ),
             CaptureOverlayMode::Video => (

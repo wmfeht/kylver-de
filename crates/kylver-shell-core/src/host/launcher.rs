@@ -2,14 +2,16 @@
 
 //! Launcher commands, app and file actions, clipboard and command history.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
+use kylver_protocol::ipc::CaptureEventPayload;
 use kylver_services::launcher::actions::{open_recent_file_with_env, spawn_command_line_with_env};
+use kylver_services::{annotated_output_path, build_annotate_command};
 
 use crate::surface::PanelRole;
 
 use super::HostRuntime;
-use super::launch::spawn_detached_app;
+use super::launch::{spawn_annotator, spawn_detached_app};
 use super::panels::guard_panel_call;
 use super::transport::HostTransport;
 
@@ -116,6 +118,29 @@ impl<T: HostTransport> HostRuntime<T> {
                 tracing::warn!(target: super::LOG_TARGET, path = %path, error = %err, "failed to open file");
             }
         });
+    }
+
+    pub(super) fn annotate_screenshot(&self, path: String) {
+        let template = self.latest_snapshot.config.capture.annotate_command.clone();
+        let input = Path::new(&path);
+        let output = annotated_output_path(input);
+        let (program, args) = match build_annotate_command(&template, input, &output) {
+            Ok(cmd) => cmd,
+            Err(err) => {
+                tracing::warn!(target: super::LOG_TARGET, path = %path, error = %err, "invalid screenshot annotator command");
+                self.hub
+                    .record_capture_event(CaptureEventPayload::Error { message: err });
+                return;
+            }
+        };
+        let hub = self.hub.clone();
+        let displays = self.displays();
+        drop(self.hub.spawn_blocking(move || {
+            if let Err(err) = spawn_annotator(&program, &args, &displays) {
+                tracing::warn!(target: super::LOG_TARGET, program = %program, path = %path, error = %err, "failed to launch screenshot annotator");
+                hub.record_capture_event(CaptureEventPayload::Error { message: err });
+            }
+        }));
     }
 
     pub(super) fn copy_text(&self, text: String, feedback: String) {

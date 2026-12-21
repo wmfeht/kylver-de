@@ -879,7 +879,7 @@ fn bundled_portal_rules_float_and_user_enabled_false_suppresses() {
         "bundled rules/*.toml must load with zero errors, got {:?}",
         state.rules_store.last_errors()
     );
-    assert_eq!(state.rules_store.rules().len(), 6);
+    assert_eq!(state.rules_store.rules().len(), 7);
 
     let shell = client.shell(6, 6);
     let base = shell.window();
@@ -950,6 +950,52 @@ app_id = { mode = "glob", value = "xdg-desktop-portal-*" }
     assert!(
         !state.core.window(portal2_id).expect("portal2").floating,
         "user enabled = false override must suppress bundled portal rules"
+    );
+
+    state.set_rules_store(WindowRuleStore::in_memory(Vec::new()));
+}
+
+#[test]
+fn bundled_satty_rule_floats_and_centers_annotator() {
+    let repo_rules = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../rules");
+    assert!(repo_rules.is_dir(), "expected repo rules/ directory");
+
+    let (mut display, mut state, mut client) =
+        desktop("kylver-rules-satty-test", Size::new(1600, 900));
+    state.dispatch(Action::SetTopInset(36));
+    state.dispatch(Action::SetWorkspaceLayout("kylver.master".into()));
+    state.reload_rules_from_dirs(vec![repo_rules], None);
+    assert!(
+        state.rules_store.last_errors().is_empty(),
+        "bundled rules/*.toml must load with zero errors, got {:?}",
+        state.rules_store.last_errors()
+    );
+
+    let shell = client.shell(6, 6);
+    let base = shell.window();
+    let base_id = client.map(&mut display, &mut state, &base);
+    let base_rect_before = state.core.window(base_id).expect("base").desired_pose.rect;
+
+    let satty = shell.window();
+    satty.top.set_app_id("com.gabm.satty".to_owned());
+    let satty_id = client.map(&mut display, &mut state, &satty);
+
+    let usable = Rect::new(0.0, 36.0, 1600.0, 864.0);
+    let satty_win = state.core.window(satty_id).expect("satty");
+    assert!(
+        satty_win.floating,
+        "bundled satty.toml must float com.gabm.satty"
+    );
+    assert_centered_over(satty_win.desired_pose.rect, usable, "satty rule");
+    assert_eq!(
+        state
+            .core
+            .window(base_id)
+            .expect("base after")
+            .desired_pose
+            .rect,
+        base_rect_before,
+        "tiled window must not reflow when Satty opens"
     );
 
     state.set_rules_store(WindowRuleStore::in_memory(Vec::new()));

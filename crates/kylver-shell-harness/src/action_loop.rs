@@ -269,6 +269,7 @@ impl HarnessActionLoop {
             SetKeyboardMode { .. }
             | LaunchApp { .. }
             | OpenFile(_)
+            | AnnotateScreenshot(_)
             | OpenCaptureOverlay(_)
             | CloseCaptureOverlay
             | CaptureRequest { .. }
@@ -355,6 +356,7 @@ fn action_to_json(action: &ShellAction) -> Value {
             json!({ "kind": "LaunchApp", "program": program, "args": args, "terminal": terminal })
         }
         OpenFile(path) => json!({ "kind": "OpenFile", "path": path }),
+        AnnotateScreenshot(path) => json!({ "kind": "AnnotateScreenshot", "path": path }),
         PinItem(id) => json!({ "kind": "PinItem", "id": id }),
         UnpinItem(id) => json!({ "kind": "UnpinItem", "id": id }),
         ApplyThemePreset(name) => {

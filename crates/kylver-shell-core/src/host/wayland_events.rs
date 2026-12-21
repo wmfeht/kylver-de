@@ -50,7 +50,18 @@ impl<T: HostTransport> HostRuntime<T> {
                 self.handle_capture_command(&action, &args_json)
             }
             CaptureEvent(ev) => {
+                let annotate_path = match &ev {
+                    kylver_protocol::ipc::CaptureEventPayload::ScreenshotSaved {
+                        path,
+                        annotate: true,
+                        ..
+                    } => Some(path.clone()),
+                    _ => None,
+                };
                 self.hub.record_capture_event(ev);
+                if let Some(path) = annotate_path {
+                    self.annotate_screenshot(path);
+                }
             }
             DpmsChanged {
                 output_name,

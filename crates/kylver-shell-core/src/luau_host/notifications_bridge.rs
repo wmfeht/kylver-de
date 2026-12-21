@@ -100,6 +100,24 @@ impl RealHostBridge {
         Ok(json!({ "ok": true }))
     }
 
+    pub(super) fn handle_notification_invocation(&self, target: &InvokeTarget) {
+        if target.dbus_action_key.as_deref()
+            == Some(kylver_services::SCREENSHOT_ANNOTATE_ACTION_KEY)
+        {
+            if let Some(path) = self.hub.screenshot_path_for_notification(target.id) {
+                self.dispatcher
+                    .dispatch(ShellAction::AnnotateScreenshot(path));
+            } else {
+                tracing::warn!(
+                    notification_id = target.id,
+                    "annotate action clicked without a tracked screenshot path"
+                );
+            }
+            return;
+        }
+        self.focus_notification_sender(target);
+    }
+
     pub(super) fn focus_notification_sender(&self, target: &InvokeTarget) {
         let snap = self.hub.snapshot();
         if let Some(window_id) = kylver_services::notifications::match_notification_window_id(

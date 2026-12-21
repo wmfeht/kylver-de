@@ -1,11 +1,18 @@
 // SPDX-License-Identifier: MIT
 
+use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
+
 use kylver_protocol::ipc::{CaptureEventPayload, CaptureStatusSnapshot};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
 
 use super::{ServiceHub, ServiceSlice};
+use crate::launcher::actions::parse_exec_argv;
 use crate::{IncomingNotification, NotificationUrgency};
+
+pub const SCREENSHOT_ANNOTATE_ACTION_KEY: &str = "annotate";
+const MAX_NOTIFICATION_PATHS: usize = 64;
 
 /// Single completed screenshot or video recording tracked in [`CaptureServiceSnapshot`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,6 +48,77 @@ pub struct CaptureServiceSnapshot {
     /// Most recent capture lifecycle event received from the compositor, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_event: Option<CaptureEventPayload>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub notification_paths: BTreeMap<u32, String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct CaptureToastSpec {
+    summary: String,
+    body: String,
+    urgency: NotificationUrgency,
+    actions: Vec<String>,
+}
+
+#[must_use]
+pub fn annotated_output_path(input: &Path) -> PathBuf {
+    let mut filename = input
+        .file_stem()
+        .filter(|s| !s.is_empty())
+        .map_or_else(|| OsString::from("screenshot"), OsStr::to_os_string);
+    filename.push("-annotated.");
+    match input.extension().filter(|s| !s.is_empty()) {
+        Some(ext) => filename.push(ext),
+        None => filename.push("png"),
+    }
+    input.with_file_name(filename)
+}
+
+fn substitute_placeholders(arg: &str, input: &str, output: &str) -> String {
+    let mut out = String::with_capacity(arg.len());
+    let mut rest = arg;
+    while let Some(idx) = rest.find('{') {
+        out.push_str(&rest[..idx]);
+        let after = &rest[idx..];
+        if let Some(tail) = after.strip_prefix("{input}") {
+            out.push_str(input);
+            rest = tail;
+        } else if let Some(tail) = after.strip_prefix("{output}") {
+            out.push_str(output);
+            rest = tail;
+        } else {
+            out.push('{');
+            rest = &after[1..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+pub fn build_annotate_command(
+    template: &str,
+    input: &Path,
+    output: &Path,
+) -> Result<(String, Vec<String>), String> {
+    let argv = parse_exec_argv(template.trim());
+    let Some((program, raw_args)) = argv.split_first() else {
+        return Err("screenshot annotator command is empty".to_owned());
+    };
+    if program.trim().is_empty() {
+        return Err("screenshot annotator command is empty".to_owned());
+    }
+    let input_str = input
+        .to_str()
+        .ok_or_else(|| "screenshot path contains invalid UTF-8".to_owned())?;
+    let output_str = output
+        .to_str()
+        .ok_or_else(|| "annotated output path contains invalid UTF-8".to_owned())?;
+    // Substitute placeholders after tokenization so untrusted filenames remain single argv elements.
+    let args = raw_args
+        .iter()
+        .map(|arg| substitute_placeholders(arg, input_str, output_str))
+        .collect();
+    Ok((program.clone(), args))
 }
 
 fn filename(path: &str) -> &str {
@@ -56,7 +134,7 @@ fn companion_hdr_path<'a>(path: &str, hdr_path: Option<&'a str>) -> Option<&'a s
         .filter(|hdr| !hdr.is_empty() && *hdr != path)
 }
 
-fn capture_toast(event: &CaptureEventPayload) -> Option<(String, String, NotificationUrgency)> {
+fn capture_toast(event: &CaptureEventPayload) -> Option<CaptureToastSpec> {
     match event {
         CaptureEventPayload::ScreenshotSaved {
             path,
@@ -64,6 +142,7 @@ fn capture_toast(event: &CaptureEventPayload) -> Option<(String, String, Notific
             width,
             height,
             copied_to_clipboard,
+            ..
         } => {
             let name = filename(path);
             let files_label = match companion_hdr_path(path, hdr_path.as_deref()) {
@@ -75,11 +154,15 @@ fn capture_toast(event: &CaptureEventPayload) -> Option<(String, String, Notific
             } else {
                 ""
             };
-            Some((
-                "Screenshot Saved".to_owned(),
-                format!("{files_label} ({width}×{height}){clip_note}"),
-                NotificationUrgency::Normal,
-            ))
+            Some(CaptureToastSpec {
+                summary: "Screenshot Saved".to_owned(),
+                body: format!("{files_label} ({width}×{height}){clip_note}"),
+                urgency: NotificationUrgency::Normal,
+                actions: vec![
+                    SCREENSHOT_ANNOTATE_ACTION_KEY.to_owned(),
+                    "Annotate".to_owned(),
+                ],
+            })
         }
         CaptureEventPayload::RecordingStopped {
             path,
@@ -90,26 +173,46 @@ fn capture_toast(event: &CaptureEventPayload) -> Option<(String, String, Notific
         } => {
             let name = filename(path);
             let secs = duration_ms / 1000;
-            Some((
-                "Recording Saved".to_owned(),
-                format!(
+            Some(CaptureToastSpec {
+                summary: "Recording Saved".to_owned(),
+                body: format!(
                     "{name} ({width}×{height} • {:02}:{:02})",
                     secs / 60,
                     secs % 60
                 ),
-                NotificationUrgency::Normal,
-            ))
+                urgency: NotificationUrgency::Normal,
+                actions: Vec::new(),
+            })
         }
-        CaptureEventPayload::Error { message } => Some((
-            "Capture Error".to_owned(),
-            message.clone(),
-            NotificationUrgency::Critical,
-        )),
+        CaptureEventPayload::Error { message } => Some(CaptureToastSpec {
+            summary: "Capture Error".to_owned(),
+            body: message.clone(),
+            urgency: NotificationUrgency::Critical,
+            actions: Vec::new(),
+        }),
         CaptureEventPayload::RecordingStarted { .. } => None,
     }
 }
 
 impl CaptureServiceSnapshot {
+    fn record_notification_path(&mut self, notification_id: u32, path: String) {
+        self.notification_paths.insert(notification_id, path);
+        while self.notification_paths.len() > MAX_NOTIFICATION_PATHS {
+            if let Some(oldest) = self.notification_paths.keys().next().copied() {
+                self.notification_paths.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn screenshot_path_for_notification(&self, notification_id: u32) -> Option<&str> {
+        self.notification_paths
+            .get(&notification_id)
+            .map(String::as_str)
+    }
+
     fn record(&mut self, event: CaptureEventPayload, now_ms: u64) {
         match &event {
             CaptureEventPayload::ScreenshotSaved {
@@ -118,6 +221,7 @@ impl CaptureServiceSnapshot {
                 width,
                 height,
                 copied_to_clipboard: _,
+                annotate: _,
             } => {
                 let normalized_hdr =
                     companion_hdr_path(path, hdr_path.as_deref()).map(str::to_owned);
@@ -177,34 +281,53 @@ impl ServiceHub {
             .and_then(|d| u64::try_from(d.as_millis()).ok())
             .unwrap_or(0);
 
+        let screenshot_path = match &event {
+            CaptureEventPayload::ScreenshotSaved { path, .. } => Some(path.clone()),
+            _ => None,
+        };
         let toast = capture_toast(&event);
         self.inner.mutate_slice(ServiceSlice::Capture, |snap| {
             snap.capture.record(event, now_ms);
             true
         });
 
-        if let Some((summary, body, urgency)) = toast {
+        if let Some(spec) = toast {
             let incoming = IncomingNotification {
                 app_name: "Kylver Capture".to_owned(),
-                summary,
-                body,
-                urgency,
+                summary: spec.summary,
+                body: spec.body,
+                actions: spec.actions,
+                urgency: spec.urgency,
                 expire_timeout: 4500,
                 ..IncomingNotification::default()
             };
-            let _ = self.inner.notifications.ingest(incoming);
+            let outcome = self.inner.notifications.ingest(incoming);
             let next_notif = self.inner.notifications.snapshot();
             self.inner.mutate_slices(|snap| {
+                if !outcome.ignored
+                    && let Some(path) = screenshot_path
+                {
+                    snap.capture.record_notification_path(outcome.id, path);
+                }
                 snap.notifications = next_notif;
                 vec![ServiceSlice::Notifications]
             });
         }
+    }
+
+    #[must_use]
+    pub fn screenshot_path_for_notification(&self, notification_id: u32) -> Option<String> {
+        self.snapshot()
+            .capture
+            .screenshot_path_for_notification(notification_id)
+            .map(str::to_owned)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::DEFAULT_ANNOTATE_COMMAND;
 
     #[test]
     fn dual_screenshot_reports_both_sdr_and_hdr_files() {
@@ -214,15 +337,17 @@ mod tests {
             width: 3840,
             height: 2160,
             copied_to_clipboard: true,
+            annotate: false,
         };
 
-        let (summary, body, urgency) = capture_toast(&event).expect("screenshot toast");
-        assert_eq!(summary, "Screenshot Saved");
+        let spec = capture_toast(&event).expect("screenshot toast");
+        assert_eq!(spec.summary, "Screenshot Saved");
         assert_eq!(
-            body,
+            spec.body,
             "shot-1.png + shot-1-hdr.png (3840×2160) • copied to clipboard"
         );
-        assert_eq!(urgency, NotificationUrgency::Normal);
+        assert_eq!(spec.urgency, NotificationUrgency::Normal);
+        assert_eq!(spec.actions, vec!["annotate", "Annotate"]);
 
         let mut snap = CaptureServiceSnapshot::default();
         snap.record(event, 42);
@@ -253,9 +378,11 @@ mod tests {
                 width: 1920,
                 height: 1080,
                 copied_to_clipboard: false,
+                annotate: false,
             };
-            let (_, body, _) = capture_toast(&event).expect("screenshot toast");
-            assert_eq!(body, format!("{expected_name} (1920×1080)"));
+            let spec = capture_toast(&event).expect("screenshot toast");
+            assert_eq!(spec.body, format!("{expected_name} (1920×1080)"));
+            assert_eq!(spec.actions, vec!["annotate", "Annotate"]);
 
             let mut snap = CaptureServiceSnapshot::default();
             snap.record(event, 7);
@@ -263,5 +390,136 @@ mod tests {
             assert_eq!(snap.recent[0].hdr_path, None);
             assert_eq!(snap.recent[0].filename, expected_name);
         }
+    }
+
+    #[test]
+    fn annotated_output_path_preserves_parent_and_handles_edge_cases() {
+        for (input, expected) in [
+            (
+                "/home/user/Pictures/Screenshots/kylver-2026-12-21-120000.png",
+                "/home/user/Pictures/Screenshots/kylver-2026-12-21-120000-annotated.png",
+            ),
+            ("/tmp/my.dir/shot", "/tmp/my.dir/shot-annotated.png"),
+            ("/tmp/shot.v2.jpg", "/tmp/shot.v2-annotated.jpg"),
+            ("/tmp/.hidden", "/tmp/.hidden-annotated.png"),
+            ("shot.png", "shot-annotated.png"),
+            (
+                "/tmp/shot-annotated.png",
+                "/tmp/shot-annotated-annotated.png",
+            ),
+        ] {
+            assert_eq!(
+                annotated_output_path(Path::new(input)),
+                PathBuf::from(expected),
+                "unexpected annotated path for {input}"
+            );
+        }
+    }
+
+    #[test]
+    fn build_annotate_command_substitutes_safely_without_shell_expansion() {
+        let input = Path::new("/tmp/my shots/evil $(id); 'quoted' {output}.png");
+        let output = annotated_output_path(input);
+        let (program, args) = build_annotate_command(DEFAULT_ANNOTATE_COMMAND, input, &output)
+            .expect("default template");
+        assert_eq!(program, "satty");
+        assert_eq!(
+            args,
+            vec![
+                "--filename",
+                "/tmp/my shots/evil $(id); 'quoted' {output}.png",
+                "--output-filename",
+                "/tmp/my shots/evil $(id); 'quoted' {output}-annotated.png",
+            ]
+        );
+
+        let (swappy_prog, swappy_args) = build_annotate_command(
+            "swappy -f '{input}' -o {output}",
+            Path::new("/tmp/a.png"),
+            Path::new("/tmp/a-annotated.png"),
+        )
+        .expect("swappy template");
+        assert_eq!(swappy_prog, "swappy");
+        assert_eq!(
+            swappy_args,
+            vec!["-f", "/tmp/a.png", "-o", "/tmp/a-annotated.png"]
+        );
+
+        let (inline_prog, inline_args) = build_annotate_command(
+            "satty --filename={input}",
+            Path::new("/tmp/b.png"),
+            Path::new("/tmp/b-annotated.png"),
+        )
+        .expect("inline template");
+        assert_eq!(inline_prog, "satty");
+        assert_eq!(inline_args, vec!["--filename=/tmp/b.png"]);
+
+        for invalid in ["", "   ", "''", "\"\""] {
+            assert!(
+                build_annotate_command(invalid, input, &output).is_err(),
+                "expected error for empty template {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn record_capture_event_maps_notification_ids_to_screenshot_paths() {
+        let hub = ServiceHub::offline();
+        hub.record_capture_event(CaptureEventPayload::ScreenshotSaved {
+            path: "/tmp/first.png".to_owned(),
+            hdr_path: None,
+            width: 800,
+            height: 600,
+            copied_to_clipboard: false,
+            annotate: false,
+        });
+        hub.record_capture_event(CaptureEventPayload::ScreenshotSaved {
+            path: "/tmp/second.png".to_owned(),
+            hdr_path: None,
+            width: 1920,
+            height: 1080,
+            copied_to_clipboard: true,
+            annotate: false,
+        });
+
+        let snap = hub.snapshot();
+        assert_eq!(snap.notifications.active_toasts.len(), 2);
+        let second_toast = &snap.notifications.active_toasts[0];
+        let first_toast = &snap.notifications.active_toasts[1];
+        assert_eq!(
+            hub.screenshot_path_for_notification(first_toast.id()),
+            Some("/tmp/first.png".to_owned())
+        );
+        assert_eq!(
+            hub.screenshot_path_for_notification(second_toast.id()),
+            Some("/tmp/second.png".to_owned())
+        );
+        assert!(
+            first_toast
+                .record
+                .actions
+                .iter()
+                .any(|a| a.key == SCREENSHOT_ANNOTATE_ACTION_KEY && a.label == "Annotate")
+        );
+        assert_eq!(hub.screenshot_path_for_notification(9999), None);
+    }
+
+    #[test]
+    fn notification_path_map_is_bounded() {
+        let mut snap = CaptureServiceSnapshot::default();
+        for id in 1..=(MAX_NOTIFICATION_PATHS as u32 + 10) {
+            snap.record_notification_path(id, format!("/tmp/shot-{id}.png"));
+        }
+        assert_eq!(snap.notification_paths.len(), MAX_NOTIFICATION_PATHS);
+        assert_eq!(snap.screenshot_path_for_notification(1), None);
+        assert_eq!(snap.screenshot_path_for_notification(10), None);
+        assert_eq!(
+            snap.screenshot_path_for_notification(11),
+            Some("/tmp/shot-11.png")
+        );
+        assert_eq!(
+            snap.screenshot_path_for_notification(MAX_NOTIFICATION_PATHS as u32 + 10),
+            Some("/tmp/shot-74.png")
+        );
     }
 }

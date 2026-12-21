@@ -32,7 +32,10 @@ mod tests;
 mod themes;
 mod watchers;
 
-pub use capture::{CaptureServiceSnapshot, RecentCaptureEntry};
+pub use capture::{
+    CaptureServiceSnapshot, RecentCaptureEntry, SCREENSHOT_ANNOTATE_ACTION_KEY,
+    annotated_output_path, build_annotate_command,
+};
 pub use decorations::{ShellDecorationSnapshot, resolve_shell_decoration_from_roots};
 pub use paths::ServicePaths;
 pub use revisions::{ServiceSlice, SliceRevisions};
