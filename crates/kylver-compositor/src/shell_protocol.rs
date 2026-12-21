@@ -476,7 +476,7 @@ impl Dispatch<KylverShellPanelV1, PanelId> for KylverState {
 // The IPC and protocol fixtures use the same client-side Wayland boundary.
 // None of them need the connection to handle events.
 #[cfg(test)]
-pub(super) mod test_client {
+pub(crate) mod test_client {
     use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
     use wayland_protocols::xdg::shell::client::{
         xdg_surface::{self, XdgSurface},

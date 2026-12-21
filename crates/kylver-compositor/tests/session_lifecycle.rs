@@ -866,6 +866,48 @@ fn shell_restart_reports_queued_and_failed_replacement_spawn() {
     assert_eq!(exit_status.code(), Some(0));
 }
 
+#[test]
+fn shell_restart_reports_replacement_exit_before_connect() {
+    let env = IsolatedEnv::new();
+    let mut notify = MockNotifySocket::bind(env.path().join("notify.sock"));
+    let wayland_name = "kylver-restart-exit-wl";
+    let control_sock = env.runtime_dir.join("kylver-restart-exit-control.sock");
+    let stub_bin = env.path().join("exit-shell.sh");
+    fs::write(&stub_bin, "#!/bin/sh\nexit 1\n").expect("write exit stub");
+    fs::set_permissions(&stub_bin, fs::Permissions::from_mode(0o755)).expect("chmod exit stub");
+    let stub_bin_str = stub_bin.to_string_lossy().into_owned();
+
+    let mut compositor = spawn_kylver_headless(
+        &env,
+        SessionSockets {
+            notify: notify.path(),
+            wayland: wayland_name,
+            control: &control_sock,
+        },
+        &["--shell-bin", &stub_bin_str],
+    );
+
+    notify.wait_for_containing("READY=1", POLL_TIMEOUT);
+
+    let restart_resp = send_request(&control_sock, &ControlRequest::ShellRestart { wait: true })
+        .expect("send waiting ShellRestart with exiting shell stub");
+    match restart_resp {
+        ControlResponse::Err { message } => {
+            assert!(
+                message.contains("replacement kylver-shell exited before connecting"),
+                "expected early-exit failure message, got `{message}`"
+            );
+        }
+        ControlResponse::Ok { message, .. } => {
+            panic!("exiting replacement stub must fail ShellRestart, got Ok({message:?})");
+        }
+    }
+
+    let _ = ipc_ok(&control_sock, &ControlRequest::Quit);
+    let exit_status = compositor.wait_for_exit(POLL_TIMEOUT);
+    assert_eq!(exit_status.code(), Some(0));
+}
+
 fn check_external_supervision(control_sock: &Path) {
     let initial_snap = fetch_status(control_sock);
     assert_eq!(
