@@ -264,6 +264,7 @@ fn doctor_reports_scoped_coverage_and_omits_free_form_extras() {
     let report: Value = serde_json::from_slice(&out.stdout).expect("report");
     assert_eq!(report["overall"], "warn");
     assert_eq!(report["checks"].as_array().expect("checks").len(), 6);
+    assert_eq!(report["automation"]["compositor_ready"], false);
     assert_eq!(report["automation"]["windows"][2]["coverage"], "ambiguous");
     assert!(!report.to_string().contains("canary"));
     assert!(

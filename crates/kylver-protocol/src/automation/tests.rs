@@ -112,16 +112,24 @@ fn errors_and_readiness_keep_wire_spellings() {
         serde_json::to_value(reply).expect("serialize"),
         json!({"id":2,"ok":false,"error":{"code":"stale_target","message":"target changed"}})
     );
-    let report = json!({
+    let mut report = json!({
         "version":1, "isolation":"local-unconfined", "granted":["inspect"], "expires_in_s":120,
         "atspi_bus":true, "atspi_registry":true, "delivery_modes":["handle","inline"],
         "max_inline_png_bytes":49152, "private_exports":false, "foreground_input":false,
         "physical_abort":false, "windows":[{"ref":"w4","provider":"atspi","coverage":"frame-only",
             "bounds_usable":false,"paths":[]}]
     });
-    let parsed: DoctorAutomationReport = serde_json::from_value(report.clone()).expect("report");
-    assert_eq!(parsed.windows[0].coverage, Coverage::FrameOnly);
-    assert_eq!(serde_json::to_value(parsed).expect("serialize"), report);
+    let legacy: DoctorAutomationReport =
+        serde_json::from_value(report.clone()).expect("legacy report");
+    assert!(!legacy.compositor_ready);
+    for ready in [false, true] {
+        report["compositor_ready"] = json!(ready);
+        let parsed: DoctorAutomationReport =
+            serde_json::from_value(report.clone()).expect("report");
+        assert_eq!(parsed.compositor_ready, ready);
+        assert_eq!(parsed.windows[0].coverage, Coverage::FrameOnly);
+        assert_eq!(serde_json::to_value(parsed).expect("serialize"), report);
+    }
 }
 
 #[test]
