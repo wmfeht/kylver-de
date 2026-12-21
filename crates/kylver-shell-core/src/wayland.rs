@@ -35,6 +35,7 @@ use crate::surface::{
     bar_edge_to_protocol,
 };
 
+mod axis;
 mod client;
 mod events;
 mod idle;
@@ -46,6 +47,7 @@ mod registry;
 mod seat;
 mod text_input;
 
+pub use axis::{PointerAxisState, WHEEL_DETENT_POINTS};
 pub use client::{WaylandClientError, WaylandShellClient};
 pub use events::{TrackedTouchEvent, WaylandEvent};
 use keyboard::XkbState;
@@ -270,9 +272,7 @@ pub struct WaylandShellState {
     repeat_info: KeyRepeatInfo,
     pointer_focus: Option<ObjectId>,
     pointer_pos: (f32, f32),
-    pending_axis_dx: f32,
-    pending_axis_dy: f32,
-    has_pending_axis: bool,
+    pointer_axis: PointerAxisState,
     keyboard_focus: Option<ObjectId>,
     events: VecDeque<WaylandEvent>,
     surface_to_panel: HashMap<ObjectId, String>,
@@ -506,12 +506,27 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandShellState {
                 value,
                 ..
             } => {
-                state.accumulate_axis(axis, value);
+                state.pointer_axis.on_axis(axis, value);
                 if pointer.version() < 5 {
-                    state.flush_axis();
+                    state.flush_axis(false);
                 }
             }
-            wl_pointer::Event::Frame => state.flush_axis(),
+            wl_pointer::Event::AxisSource {
+                axis_source: WEnum::Value(source),
+            } => state.pointer_axis.on_axis_source(source),
+            wl_pointer::Event::AxisDiscrete {
+                axis: WEnum::Value(axis),
+                discrete,
+            } => state.pointer_axis.on_axis_discrete(axis, discrete),
+            wl_pointer::Event::AxisValue120 {
+                axis: WEnum::Value(axis),
+                value120,
+            } => state.pointer_axis.on_axis_value120(axis, value120),
+            wl_pointer::Event::AxisStop {
+                axis: WEnum::Value(axis),
+                ..
+            } => state.pointer_axis.on_axis_stop(axis),
+            wl_pointer::Event::Frame => state.flush_axis(true),
             _ => {}
         }
     }

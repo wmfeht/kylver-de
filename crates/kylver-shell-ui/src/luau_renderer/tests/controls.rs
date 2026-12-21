@@ -460,6 +460,96 @@ fn check_wheel_steps() {
     }
 }
 
+#[derive(Default)]
+struct WheelTestState {
+    tree: Option<ViewNode>,
+    sink: Arc<RecordingSink>,
+    wheel_state: WheelState,
+}
+
+impl LuauHostTarget for WheelTestState {
+    fn emit_shell_action(&mut self, _action: ShellAction) {}
+}
+
+fn render_wheel_test(s: &WheelTestState, _cx: &mut rune::Cx<WheelTestState>) -> El {
+    let look = KylverLook::default();
+    let mut ctx = RenderViewCtx::panel(
+        &look,
+        "audio",
+        Arc::clone(&s.sink) as Arc<dyn LuauActionSink>,
+    );
+    ctx.wheel_state = Some(&s.wheel_state);
+    let el = s.tree.as_ref().map_or_else(el, |node| {
+        render_view_node_for::<WheelTestState>(node, &ctx)
+    });
+    s.wheel_state.finish_frame();
+    el
+}
+
+#[test]
+fn wheel_event_v120_emits_single_step_and_accumulates_hires_quarters() {
+    let sink = Arc::new(RecordingSink::default());
+    let state = WheelTestState {
+        tree: Some(ViewNode::Box {
+            props: NodeProps {
+                style: NodeStyle {
+                    width: Some(120.0),
+                    height: Some(40.0),
+                    ..NodeStyle::default()
+                },
+                events: ActionBinding {
+                    key: Some("wheel-v120-target".to_owned()),
+                    on_wheel: Some(ActionRef::new("wheel_volume")),
+                    ..ActionBinding::default()
+                },
+            },
+            children: Vec::new(),
+        }),
+        sink: Arc::clone(&sink),
+        wheel_state: WheelState::default(),
+    };
+    let mut rt = CpuPanelRuntime::new(
+        "test-wheel-v120",
+        state,
+        render_wheel_test,
+        (160.0, 60.0),
+        1.0,
+    )
+    .expect("wheel runtime");
+    let _ = rt.step_frame(0.0, Default::default()).expect("layout");
+    rt.pointer_move(40.0, 20.0);
+
+    rt.pointer_wheel(
+        rune::WheelEvent::new(0.0, -120.0)
+            .at(40.0, 20.0)
+            .notch(true)
+            .ticks(Some(-1.0)),
+    );
+    let _ = rt
+        .step_frame(1.0 / 60.0, Default::default())
+        .expect("after v120 detent");
+
+    for _ in 0..4 {
+        rt.pointer_wheel(
+            rune::WheelEvent::new(0.0, 30.0)
+                .at(40.0, 20.0)
+                .ticks(Some(0.25)),
+        );
+        let _ = rt
+            .step_frame(1.0 / 60.0, Default::default())
+            .expect("after quarter detent");
+    }
+
+    let events = sink.events.lock().expect("v120 events");
+    assert_eq!(
+        events.len(),
+        2,
+        "expected 1 full detent + 1 accumulated quarter-detent step, got {events:?}"
+    );
+    assert_eq!(events[0].2["steps_y"], json!(-1));
+    assert_eq!(events[1].2["steps_y"], json!(1));
+}
+
 fn layout_slider(state: TestRuntimeState, height: f32) -> CpuPanelRuntime<TestRuntimeState> {
     let mut rt = CpuPanelRuntime::new("test-slider", state, render_audio, (220.0, height), 1.0)
         .expect("slider runtime");

@@ -5,7 +5,7 @@
 use std::time::{Duration, Instant};
 
 use kylver_shell_core::wayland::{KeyRepeatInfo, TextInputEvent};
-use rune::{KeyEvent, KeyModifierState, Mods, PointerButton, TouchPhase};
+use rune::{KeyEvent, KeyModifierState, Mods, PointerButton, TouchPhase, WheelEvent};
 
 use super::{
     HeldKey, LoopData, MAX_SURFACE_DIMENSION, dispatch_pointer_button,
@@ -48,12 +48,7 @@ pub(super) enum WindowEvent {
         button: PointerButton,
         pressed: bool,
     },
-    PointerScroll {
-        x: f32,
-        y: f32,
-        dx: f32,
-        dy: f32,
-    },
+    PointerScroll(WheelEvent),
     KeyboardEnter,
     KeyboardLeave,
     KeyboardKey(KeyboardKey),
@@ -154,7 +149,7 @@ impl LoopData {
                 button,
                 pressed,
             } => dispatch_pointer_button(&mut self.runtime, x, y, button, pressed),
-            PointerScroll { x, y, dx, dy } => self.runtime.pointer_scroll(x, y, dx, dy),
+            PointerScroll(event) => self.runtime.pointer_wheel(event),
             KeyboardEnter => self.runtime.set_keyboard_focus(true),
             KeyboardLeave => {
                 self.held_key = None;

@@ -757,6 +757,10 @@ impl PanelDriver for CaptureOverlay {
         self.inner.on_pointer_scroll(x, y, dx, dy);
     }
 
+    fn on_pointer_wheel(&mut self, event: rune::WheelEvent) {
+        self.inner.on_pointer_wheel(event);
+    }
+
     fn on_pointer_leave(&mut self) {
         self.canvas_drag_active = false;
         self.inner.on_pointer_leave();

@@ -12,6 +12,7 @@ use super::pointer::{BTN_EXTRA, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, BTN_SIDE};
 
 use super::*;
 
+mod axis;
 mod harness;
 mod ime;
 mod touch;

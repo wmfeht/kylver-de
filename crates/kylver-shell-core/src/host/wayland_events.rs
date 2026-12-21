@@ -151,15 +151,11 @@ impl<T: HostTransport> HostRuntime<T> {
                 },
                 Instant::now(),
             ),
-            PointerScroll {
-                surface_id,
-                x,
-                y,
-                dx,
-                dy,
-            } => self.dispatch_input(Wayland(surface_id), "on_pointer_scroll", |d, _| {
-                d.on_pointer_scroll(x, y, dx, dy)
-            }),
+            PointerScroll { surface_id, event } => {
+                self.dispatch_input(Wayland(surface_id), "on_pointer_wheel", |d, _| {
+                    d.on_pointer_wheel(event)
+                })
+            }
             _ => unreachable!("only pointer events are routed here"),
         }
     }
