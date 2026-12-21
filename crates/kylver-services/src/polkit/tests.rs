@@ -128,6 +128,14 @@ fn resolves_multi_distro_helper_paths_and_validates_env_override() {
     }
 }
 
+fn process_agent(polkit_helper_program: PathBuf, udisksctl_program: PathBuf) -> PolkitAgent {
+    PolkitAgent::offline_with_helpers(PolkitHelperConfig {
+        polkit_helper_program,
+        polkit_helper_socket: None,
+        udisksctl_program,
+    })
+}
+
 fn retry_agent(dir: &tempfile::TempDir) -> PolkitAgent {
     let helper = write_executable_script(
         dir,
@@ -147,10 +155,7 @@ fi
 "#,
     );
 
-    PolkitAgent::offline_with_helpers(PolkitHelperConfig {
-        polkit_helper_program: helper,
-        udisksctl_program: PathBuf::from(DEFAULT_UDISKSCTL_PROGRAM),
-    })
+    process_agent(helper, PathBuf::from(DEFAULT_UDISKSCTL_PROGRAM))
 }
 
 fn assert_prompt_priority(
@@ -260,10 +265,10 @@ fn cancels_in_flight_helper_process_cleanly() {
         "#!/bin/sh\nIFS= read -r _cookie\necho 'PAM_PROMPT_ECHO_OFF Password:'\nIFS= read -r _pw\nexec sleep 30\n",
     );
 
-    let agent = Arc::new(PolkitAgent::offline_with_helpers(PolkitHelperConfig {
-        polkit_helper_program: helper,
-        udisksctl_program: PathBuf::from(DEFAULT_UDISKSCTL_PROGRAM),
-    }));
+    let agent = Arc::new(process_agent(
+        helper,
+        PathBuf::from(DEFAULT_UDISKSCTL_PROGRAM),
+    ));
 
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -327,10 +332,7 @@ fn unlock_drive_passes_passphrase_strictly_over_stdin_never_argv() {
     let argv_dump = dir.path().join("argv.txt");
     let stdin_dump = dir.path().join("stdin.txt");
     let mock_udisks = recording_udisks(&dir, &argv_dump, &stdin_dump);
-    let agent = PolkitAgent::offline_with_helpers(PolkitHelperConfig {
-        polkit_helper_program: PathBuf::from(DEFAULT_POLKIT_HELPER_PATH),
-        udisksctl_program: mock_udisks,
-    });
+    let agent = process_agent(PathBuf::from(DEFAULT_POLKIT_HELPER_PATH), mock_udisks);
 
     let cookie = agent
         .unlock_drive("/dev/nvme0n1p3", "Backup SSD · 1T")
@@ -465,10 +467,7 @@ fn assert_nonzero_exit_fails(dir: &tempfile::TempDir, rt: &tokio::runtime::Runti
         "success-exit1.sh",
         "#!/bin/sh\nIFS= read -r _c\necho 'PAM_PROMPT_ECHO_OFF Password:'\nIFS= read -r _p\necho SUCCESS\nexit 1\n",
     );
-    let agent2 = PolkitAgent::offline_with_helpers(PolkitHelperConfig {
-        polkit_helper_program: success_exit1,
-        udisksctl_program: PathBuf::from(DEFAULT_UDISKSCTL_PROGRAM),
-    });
+    let agent2 = process_agent(success_exit1, PathBuf::from(DEFAULT_UDISKSCTL_PROGRAM));
     let _rx2 = agent2.enqueue_test_prompt(
         "c2",
         "org.freedesktop.policykit.exec",
@@ -496,10 +495,10 @@ fn assert_overlapping_cancellation(dir: &tempfile::TempDir, rt: &tokio::runtime:
         "slow-overlap.sh",
         "#!/bin/sh\nIFS= read -r _c\necho 'PAM_PROMPT_ECHO_OFF Password:'\nIFS= read -r _p\nexec sleep 30\n",
     );
-    let agent3 = Arc::new(PolkitAgent::offline_with_helpers(PolkitHelperConfig {
-        polkit_helper_program: slow_helper,
-        udisksctl_program: PathBuf::from(DEFAULT_UDISKSCTL_PROGRAM),
-    }));
+    let agent3 = Arc::new(process_agent(
+        slow_helper,
+        PathBuf::from(DEFAULT_UDISKSCTL_PROGRAM),
+    ));
     let _rx3 = agent3.enqueue_test_prompt(
         "c3",
         "org.freedesktop.policykit.exec",
@@ -540,10 +539,7 @@ fn validates_username_cookie_strict_success_and_attempt_tagged_cancels() {
         "exit0-no-success.sh",
         "#!/bin/sh\nIFS= read -r _c\necho 'PAM_PROMPT_ECHO_OFF Password:'\nIFS= read -r _p\nexit 0\n",
     );
-    let agent1 = PolkitAgent::offline_with_helpers(PolkitHelperConfig {
-        polkit_helper_program: exit0_no_success,
-        udisksctl_program: PathBuf::from(DEFAULT_UDISKSCTL_PROGRAM),
-    });
+    let agent1 = process_agent(exit0_no_success, PathBuf::from(DEFAULT_UDISKSCTL_PROGRAM));
     let _rx1 = agent1.enqueue_test_prompt(
         "c1",
         "org.freedesktop.policykit.exec",

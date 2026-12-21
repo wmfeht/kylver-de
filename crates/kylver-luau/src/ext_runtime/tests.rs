@@ -484,53 +484,15 @@ return M
 fn discover_and_load_with_disabled_skips_vm_creation_until_enabled() {
     let tmp = TempDir::new().expect("tempdir");
     let bundled = tmp.path().join("bundled");
-    let ext_dir = bundled.join("lazy_ext");
-    std::fs::create_dir_all(&ext_dir).expect("mkdir");
-    std::fs::write(
-        ext_dir.join("manifest.toml"),
-        r#"
-id = "test.lazy"
-name = "Lazy"
-version = "0.1.0"
-kinds = ["bar"]
-capabilities = ["compositor"]
-"#,
-    )
-    .expect("manifest");
-    std::fs::write(
-        ext_dir.join("init.luau"),
-        r#"
-local M = {}
-function M.init()
-    shell.compositor.workspaces()
-    return { ready = true }
-end
-function M.render_bar(state)
-    return ui.text(state.ready and "ready" or "off")
-end
-return M
-"#,
-    )
-    .expect("init.luau");
+    write_counting_bar_ext(&bundled, "lazy_ext", "test.lazy", "ready");
 
     let host = Arc::new(InitCountingHostBridge::default());
     let mut mgr = ExtensionManager::with_dirs(host.clone(), Some(bundled), None);
-    let mut disabled = BTreeSet::new();
-    disabled.insert("test.lazy".to_owned());
+    let disabled = BTreeSet::from(["test.lazy".to_owned()]);
 
     let errors = mgr.discover_and_load_with_disabled(&disabled);
     assert!(errors.is_empty());
-    assert_eq!(
-        mgr.extension_status("test.lazy"),
-        Some(&ExtensionStatus::Disabled)
-    );
-    assert!(
-        !mgr.extensions
-            .get("test.lazy")
-            .expect("ext")
-            .handle
-            .has_lua()
-    );
+    assert_disabled_without_vm(&mgr, "test.lazy");
     assert_eq!(host.init_calls(), 0);
     assert!(
         mgr.render_bar("test.lazy", &MonitorCtx::default())
@@ -554,4 +516,101 @@ return M
         mgr.render_bar("test.lazy", &MonitorCtx::default()),
         Some(ViewNode::Text { text, .. }) if text == "ready"
     ));
+}
+
+fn write_counting_bar_ext(root: &Path, dir_name: &str, id: &str, label: &str) {
+    write_ext(
+        &root.join(dir_name),
+        &format!(
+            r#"
+id = "{id}"
+name = "{label}"
+version = "0.1.0"
+kinds = ["bar"]
+capabilities = ["compositor"]
+"#
+        ),
+        &format!(
+            r#"
+local M = {{}}
+function M.init()
+    shell.compositor.workspaces()
+    return {{}}
+end
+function M.render_bar()
+    return ui.text("{label}")
+end
+return M
+"#
+        ),
+    );
+}
+
+fn assert_disabled_without_vm(mgr: &ExtensionManager, id: &str) {
+    assert_eq!(mgr.extension_status(id), Some(&ExtensionStatus::Disabled));
+    assert!(!mgr.extensions.get(id).expect("ext").handle.has_lua());
+}
+
+#[test]
+fn discover_and_load_reuses_disabled_set_when_new_extension_is_added() {
+    let tmp = TempDir::new().expect("tempdir");
+    let root = tmp.path().join("extensions");
+    write_counting_bar_ext(&root, "disabled_at_boot", "test.disabled", "Disabled");
+
+    let host = Arc::new(InitCountingHostBridge::default());
+    let mut mgr = ExtensionManager::with_dirs(host.clone(), None, Some(root.clone()));
+    let disabled = BTreeSet::from([
+        " test.disabled ".to_owned(),
+        "test.future_disabled".to_owned(),
+    ]);
+
+    assert!(mgr.discover_and_load_with_disabled(&disabled).is_empty());
+    assert_eq!(host.init_calls(), 0);
+    assert_disabled_without_vm(&mgr, "test.disabled");
+
+    write_counting_bar_ext(&root, "installed_later", "test.added", "Added");
+    write_counting_bar_ext(
+        &root,
+        "future_disabled",
+        "test.future_disabled",
+        "FutureDisabled",
+    );
+
+    assert!(mgr.discover_and_load().is_empty());
+    assert_eq!(host.init_calls(), 1);
+    assert_disabled_without_vm(&mgr, "test.disabled");
+    assert_disabled_without_vm(&mgr, "test.future_disabled");
+    assert_eq!(
+        mgr.extension_status("test.added"),
+        Some(&ExtensionStatus::Active)
+    );
+}
+
+#[test]
+fn discover_and_load_tracks_runtime_enable_and_disable_changes() {
+    let tmp = TempDir::new().expect("tempdir");
+    let root = tmp.path().join("extensions");
+    write_counting_bar_ext(&root, "disabled_ext", "test.disabled", "Disabled");
+    write_counting_bar_ext(&root, "active_ext", "test.active", "Active");
+
+    let host = Arc::new(InitCountingHostBridge::default());
+    let mut mgr = ExtensionManager::with_dirs(host.clone(), None, Some(root));
+    let disabled = BTreeSet::from(["test.disabled".to_owned()]);
+
+    assert!(mgr.discover_and_load_with_disabled(&disabled).is_empty());
+    assert_eq!(host.init_calls(), 1);
+
+    mgr.set_enabled("test.active", false)
+        .expect("disable active ext");
+    mgr.set_enabled("test.disabled", true)
+        .expect("enable disabled ext");
+    assert_eq!(host.init_calls(), 2);
+
+    assert!(mgr.discover_and_load().is_empty());
+    assert_eq!(host.init_calls(), 3);
+    assert_disabled_without_vm(&mgr, "test.active");
+    assert_eq!(
+        mgr.extension_status("test.disabled"),
+        Some(&ExtensionStatus::Active)
+    );
 }
