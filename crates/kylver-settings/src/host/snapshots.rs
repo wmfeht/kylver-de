@@ -2,7 +2,7 @@
 
 //! Settings page snapshots and catalog entries.
 
-use kylver_luau::KeybindCategory;
+use kylver_luau::{KeybindCategory, validate_chord};
 use kylver_protocol::ipc::{InputDeviceSummary, NightLightSnapshot, OutputSummary, WindowSummary};
 use kylver_services::{
     AppInhibitor, BacklightStatus, BarLayoutConfig, DEFAULT_CHARGE_LIMIT_PERCENT, EditorTarget,
@@ -139,14 +139,37 @@ pub struct KeybindEntry {
     pub conflict_with: Vec<String>,
 }
 
+fn chords_match(left: &str, right: &str) -> bool {
+    match (validate_chord(left), validate_chord(right)) {
+        (Ok(left_chord), Ok(right_chord)) => left_chord == right_chord,
+        _ => left.trim().eq_ignore_ascii_case(right.trim()),
+    }
+}
+
 impl KeybindEntry {
+    fn replaces_default_aliases(&self) -> bool {
+        self.overridden && self.active_aliases.is_empty()
+    }
+
     #[must_use]
-    pub fn disabled_aliases(&self) -> &[String] {
-        if self.overridden && self.active_aliases.is_empty() {
-            &self.default_aliases
-        } else {
-            &[]
+    pub fn disabled_aliases(&self) -> Vec<&str> {
+        if !self.replaces_default_aliases() {
+            return Vec::new();
         }
+        self.default_aliases
+            .iter()
+            .map(String::as_str)
+            .filter(|alias| !chords_match(alias, &self.current_chord))
+            .collect()
+    }
+
+    #[must_use]
+    pub fn disabled_default_chord(&self) -> Option<&str> {
+        if !self.replaces_default_aliases() || self.default_aliases.is_empty() {
+            return None;
+        }
+        (!chords_match(&self.default_chord, &self.current_chord))
+            .then_some(self.default_chord.as_str())
     }
 }
 

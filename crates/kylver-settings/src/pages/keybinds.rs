@@ -3,6 +3,8 @@
 //! Page 5: Keybinds — declarative chord rebinding (`keybinds.toml`), live conflict badges,
 //! window resize step stepper, `keybinds.luau` editor handoff & reload, and reset-all action.
 
+use std::fmt::Write as _;
+
 use kylver_kit::{IconName, KylverLook};
 use kylver_luau::{
     DEFAULT_RESIZE_STEP_PX, KeybindCategory, MAX_RESIZE_STEP_PX, MIN_RESIZE_STEP_PX,
@@ -217,36 +219,70 @@ fn lockscreen_keys_row(state: &SettingsState) -> El {
     )
 }
 
-fn format_chords(chords: &[String]) -> String {
+fn format_chord(chord: &str) -> String {
+    chord.replace('+', " + ")
+}
+
+fn format_chords<'a>(chords: impl IntoIterator<Item = &'a str>) -> String {
     chords
-        .iter()
-        .map(|chord| chord.replace('+', " + "))
+        .into_iter()
+        .map(format_chord)
         .collect::<Vec<_>>()
         .join(", ")
 }
 
-fn keybind_description(entry: &KeybindEntry) -> String {
-    let disabled = entry.disabled_aliases();
-    if !disabled.is_empty() {
-        let noun = if disabled.len() == 1 {
-            "alias"
-        } else {
-            "aliases"
-        };
-        return format!(
-            "{} Disabled {noun}: {}.",
-            entry.description,
-            format_chords(disabled)
-        );
-    }
-    if !entry.active_aliases.is_empty() {
-        return format!(
+fn active_keybind_description(entry: &KeybindEntry) -> String {
+    if entry.active_aliases.is_empty() {
+        entry.description.clone()
+    } else {
+        format!(
             "{} Also: {}.",
             entry.description,
-            format_chords(&entry.active_aliases)
-        );
+            format_chords(entry.active_aliases.iter().map(String::as_str))
+        )
     }
-    entry.description.clone()
+}
+
+fn push_disabled_aliases(out: &mut String, disabled_aliases: &[&str]) {
+    let noun = if disabled_aliases.len() == 1 {
+        "alias"
+    } else {
+        "aliases"
+    };
+    write!(
+        out,
+        " Disabled {noun}: {}.",
+        format_chords(disabled_aliases.iter().copied())
+    )
+    .ok();
+}
+
+fn keybind_description(entry: &KeybindEntry) -> String {
+    let disabled_aliases = entry.disabled_aliases();
+    let disabled_default = entry.disabled_default_chord();
+    if disabled_aliases.is_empty() && disabled_default.is_none() {
+        return active_keybind_description(entry);
+    }
+    let mut out = entry.description.clone();
+    if let Some(default_chord) = disabled_default {
+        write!(out, " Disabled default: {}.", format_chord(default_chord)).ok();
+    }
+    if !disabled_aliases.is_empty() {
+        push_disabled_aliases(&mut out, &disabled_aliases);
+    }
+    out
+}
+
+fn disabled_badge_label(
+    disabled_aliases: &[&str],
+    disabled_default: Option<&str>,
+) -> Option<&'static str> {
+    match (disabled_aliases.len(), disabled_default.is_some()) {
+        (0, false) => None,
+        (0, true) => Some("Default disabled"),
+        (1, _) => Some("Alias disabled"),
+        _ => Some("Aliases disabled"),
+    }
 }
 
 fn reset_button_label(entry: &KeybindEntry) -> String {
@@ -284,6 +320,7 @@ fn keybind_row(state: &SettingsState, look: &KylverLook, entry: &KeybindEntry) -
     let recording = state.recording_keybind.as_deref() == Some(entry.id.as_str());
     let conflict_label = conflict_badge_label(state, entry);
     let disabled_aliases = entry.disabled_aliases();
+    let disabled_default = entry.disabled_default_chord();
 
     let capture_id = entry.id.clone();
     let capture = keybind_capture_button(
@@ -307,13 +344,11 @@ fn keybind_row(state: &SettingsState, look: &KylverLook, entry: &KeybindEntry) -
     );
 
     let mut controls = row().gap(8.0).items_center();
-    if !disabled_aliases.is_empty() {
-        let badge = if disabled_aliases.len() == 1 {
-            "Alias disabled"
-        } else {
-            "Aliases disabled"
-        };
-        controls = controls.child(badge_pill(look, badge, BadgeTone::Warning));
+    if let Some(badge) = disabled_badge_label(&disabled_aliases, disabled_default) {
+        controls = controls.child(
+            badge_pill(look, badge, BadgeTone::Warning)
+                .key(format!("keybind-disabled-badge-{}", entry.id)),
+        );
     }
     controls = controls.child(capture).child(reset_btn);
 
