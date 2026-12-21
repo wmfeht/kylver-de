@@ -271,18 +271,21 @@ impl OverviewConfig {
     }
 }
 
-/// Top-level workspace count configuration parsed from `shell.toml` / `kylver.toml`.
+/// Top-level workspace count and switching configuration parsed from `shell.toml` / `kylver.toml`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WorkspaceConfig {
     /// Configured minimum number of workspace slots (`1..=10`, default `5`).
     pub workspace_count: u32,
+    /// Per-monitor workspace switching mode (`"independent"` or `"linked"`).
+    pub workspace_switching: kylver_core::WorkspaceSwitchingMode,
 }
 
 impl Default for WorkspaceConfig {
     fn default() -> Self {
         Self {
             workspace_count: DEFAULT_WORKSPACE_COUNT,
+            workspace_switching: kylver_core::WorkspaceSwitchingMode::default(),
         }
     }
 }
@@ -291,6 +294,7 @@ impl Default for WorkspaceConfig {
 #[serde(default)]
 struct WorkspaceConfigEnvelope {
     workspace_count: Option<u32>,
+    workspace_switching: Option<kylver_core::WorkspaceSwitchingMode>,
 }
 
 impl WorkspaceConfig {
@@ -299,34 +303,35 @@ impl WorkspaceConfig {
     pub const fn sanitized(self) -> Self {
         Self {
             workspace_count: clamp_workspace_count(self.workspace_count),
+            workspace_switching: self.workspace_switching,
         }
     }
 
-    /// Parses top-level `workspace_count` from a full TOML configuration document.
-    ///
-    /// Missing keys fall back to [`WorkspaceConfig::default`] (`5`); out-of-range values are
-    /// clamped into `1..=10`.
+    /// Parses top-level `workspace_count` and `workspace_switching` from TOML.
     ///
     /// # Errors
-    /// Returns [`toml::de::Error`] if `raw` is not valid TOML or has a mistyped
-    /// `workspace_count` field.
+    /// Returns [`toml::de::Error`] if `raw` is not valid TOML or has mistyped fields.
     pub fn from_toml_str(raw: &str) -> Result<Self, toml::de::Error> {
         let env: WorkspaceConfigEnvelope = toml::from_str(raw)?;
         let mut cfg = Self::default();
         if let Some(count) = env.workspace_count {
             cfg.workspace_count = clamp_workspace_count(count);
         }
+        if let Some(mode) = env.workspace_switching {
+            cfg.workspace_switching = mode;
+        }
         Ok(cfg.sanitized())
     }
 
-    /// Loads workspace count configuration by merging each existing TOML layer in ascending
-    /// precedence order (later layers override earlier layers).
     #[must_use]
     pub fn load_layered(paths: &[PathBuf]) -> Self {
         let mut cfg = Self::default();
         apply_layers(paths, "workspace_count", |env: WorkspaceConfigEnvelope| {
             if let Some(count) = env.workspace_count {
                 cfg.workspace_count = clamp_workspace_count(count);
+            }
+            if let Some(mode) = env.workspace_switching {
+                cfg.workspace_switching = mode;
             }
         });
         cfg.sanitized()

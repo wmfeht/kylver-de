@@ -292,11 +292,17 @@ fn xdg_activation_v1_rejects_unvalidated_sets_urgent_clears_on_focus_and_accepts
     let win_a = a.map("A registry", "win-ws1");
     let snap1 = handle.compositor_snapshot().expect("snapshot 1");
     let id_a = snap1.focused_window_id.expect("win A focused on ws 1");
-    assert_eq!(snap1.active_workspace, 1);
+    assert_eq!(snap1.outputs[0].active_workspace, 1);
 
     // Switch to workspace 2 and map Client B's window there.
-    let sw2 = send_request(&control_sock, &ControlRequest::SwitchWorkspace { id: 2 })
-        .expect("switch ws 2");
+    let sw2 = send_request(
+        &control_sock,
+        &ControlRequest::SwitchWorkspace {
+            id: 2,
+            output: None,
+        },
+    )
+    .expect("switch ws 2");
     assert!(sw2.is_ok(), "switch ws 2 failed: {sw2:?}");
 
     let conn_b =
@@ -307,14 +313,20 @@ fn xdg_activation_v1_rejects_unvalidated_sets_urgent_clears_on_focus_and_accepts
     let snap2 = handle.compositor_snapshot().expect("snapshot 2");
     let id_b = snap2.focused_window_id.expect("win B focused on ws 2");
     assert_ne!(id_a, id_b);
-    assert_eq!(snap2.active_workspace, 2);
+    assert_eq!(snap2.outputs[0].active_workspace, 2);
 
     // Switch back to workspace 1 so Window A is focused and Window B is hidden on workspace 2.
-    let sw1 = send_request(&control_sock, &ControlRequest::SwitchWorkspace { id: 1 })
-        .expect("switch ws 1");
+    let sw1 = send_request(
+        &control_sock,
+        &ControlRequest::SwitchWorkspace {
+            id: 1,
+            output: None,
+        },
+    )
+    .expect("switch ws 1");
     assert!(sw1.is_ok());
     let snap_ws1 = handle.compositor_snapshot().expect("snapshot ws 1");
-    assert_eq!(snap_ws1.active_workspace, 1);
+    assert_eq!(snap_ws1.outputs[0].active_workspace, 1);
     assert_eq!(snap_ws1.focused_window_id, Some(id_a));
 
     // (a) Background Client B requests activation WITHOUT a valid recent input serial ->
@@ -325,8 +337,14 @@ fn xdg_activation_v1_rejects_unvalidated_sets_urgent_clears_on_focus_and_accepts
     // (c) Return to workspace 1, click Window A to get a real recent seat input serial, mint
     //     a token from focused Client A with that serial, and hand it to Client B -> switches
     //     cleanly to workspace 2 and focuses Window B!
-    let sw1_again = send_request(&control_sock, &ControlRequest::SwitchWorkspace { id: 1 })
-        .expect("switch back to ws 1");
+    let sw1_again = send_request(
+        &control_sock,
+        &ControlRequest::SwitchWorkspace {
+            id: 1,
+            output: None,
+        },
+    )
+    .expect("switch back to ws 1");
     assert!(sw1_again.is_ok());
 
     click_window(&handle, id_a);

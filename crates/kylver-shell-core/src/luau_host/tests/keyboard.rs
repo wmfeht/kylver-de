@@ -7,7 +7,12 @@ fn seed_input_snapshot(hub: &ServiceHub) {
         CompositorSnapshot, CursorSnapshot, InputDeviceSummary, InputSnapshot, XkbLayoutEntry,
     };
     let initial_comp = CompositorSnapshot {
-        active_workspace: 1,
+        outputs: vec![kylver_protocol::ipc::OutputSummary {
+            name: "DP-1".to_owned(),
+            focused: true,
+            active_workspace: 1,
+            ..kylver_protocol::ipc::OutputSummary::default()
+        }],
         input: InputSnapshot {
             keyboard: KeyboardLayoutSnapshot {
                 active_index: 0,

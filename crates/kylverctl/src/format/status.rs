@@ -16,9 +16,7 @@ use super::{fallback_text, format_list, list_value, non_empty_or, object_with_an
 pub(super) fn format_status(message: Option<&str>, data: Option<&Value>) -> String {
     let keys = [
         "wayland_display",
-        "active_workspace",
-        "active_layout",
-        "workspaces",
+        "available_layouts",
         "windows",
         "outputs",
         "panels",
@@ -28,8 +26,13 @@ pub(super) fn format_status(message: Option<&str>, data: Option<&Value>) -> Stri
     else {
         return fallback_text(message, data, "ok");
     };
+    let focused_output = snapshot
+        .outputs
+        .iter()
+        .find(|o| o.focused)
+        .or_else(|| snapshot.outputs.first());
     let mut out = String::new();
-    append_workspace(&mut out, &snapshot);
+    append_workspace(&mut out, &snapshot, focused_output);
     if let Some(ov) = snapshot.overview.as_ref().filter(|ov| ov.active) {
         append_overview(&mut out, ov);
     }
@@ -41,12 +44,14 @@ pub(super) fn format_status(message: Option<&str>, data: Option<&Value>) -> Stri
         &snapshot.outputs,
         render_outputs_table,
     );
-    append_section(
-        &mut out,
-        "Workspaces:",
-        &snapshot.workspaces,
-        render_workspaces_table,
-    );
+    if let Some(focused) = focused_output {
+        append_section(
+            &mut out,
+            "Workspaces:",
+            &focused.workspaces,
+            render_workspaces_table,
+        );
+    }
     append_section(
         &mut out,
         "Windows:",
@@ -59,7 +64,11 @@ pub(super) fn format_status(message: Option<&str>, data: Option<&Value>) -> Stri
     out.trim_end().to_owned()
 }
 
-fn append_workspace(out: &mut String, snapshot: &CompositorSnapshot) {
+fn append_workspace(
+    out: &mut String,
+    snapshot: &CompositorSnapshot,
+    focused_output: Option<&OutputSummary>,
+) {
     let display = non_empty_or(&snapshot.wayland_display, "none");
     let _ = writeln!(out, "Display:    {display}");
     if let Some(xdisp) = snapshot
@@ -70,15 +79,14 @@ fn append_workspace(out: &mut String, snapshot: &CompositorSnapshot) {
         let _ = writeln!(out, "XWayland:   {xdisp}");
     }
 
-    if snapshot.active_layout.trim().is_empty() {
-        let _ = writeln!(out, "Workspace:  {}", snapshot.active_workspace);
+    let active_ws = focused_output.map_or(0, |o| o.active_workspace);
+    let active_layout = focused_output.map_or("", |o| o.active_layout.as_str());
+    if active_layout.trim().is_empty() {
+        let _ = writeln!(out, "Workspace:  {active_ws}");
     } else {
-        let _ = writeln!(
-            out,
-            "Workspace:  {} (layout: {})",
-            snapshot.active_workspace, snapshot.active_layout
-        );
+        let _ = writeln!(out, "Workspace:  {active_ws} (layout: {active_layout})");
     }
+    let _ = writeln!(out, "Switching:  {}", snapshot.workspace_switching.as_str());
 
     if !snapshot.available_layouts.is_empty() {
         let _ = writeln!(out, "Layouts:    {}", snapshot.available_layouts.join(", "));

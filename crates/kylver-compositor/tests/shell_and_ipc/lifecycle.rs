@@ -87,7 +87,7 @@ fn bind_shell(shell: &mut Shell) -> KylverShellManagerV1 {
         "trusted shell must receive initial state_snapshot on bind"
     );
     assert!(shell.state.snapshots[0].shell_connected);
-    assert_eq!(shell.state.snapshots[0].active_workspace, 1);
+    assert_eq!(shell.state.snapshots[0].outputs[0].active_workspace, 1);
     check_initial_theme(&shell.state);
     shell.bind_pointer();
     shell.bind_keyboard();
@@ -176,7 +176,7 @@ fn switch_workspace(sock: &Path, shell: &mut Shell, manager: &KylverShellManager
     shell.wait(|s| {
         s.snapshots
             .last()
-            .is_some_and(|snap| snap.active_workspace == 3)
+            .is_some_and(|snap| snap.outputs[0].active_workspace == 3)
     });
     let status = send_request(sock, &ControlRequest::Status).expect("status ws 3");
     let ControlResponse::Ok {
@@ -186,7 +186,7 @@ fn switch_workspace(sock: &Path, shell: &mut Shell, manager: &KylverShellManager
         panic!("expected status Ok");
     };
     let parsed_snap: CompositorSnapshot = serde_json::from_value(val).expect("parse snapshot");
-    assert_eq!(parsed_snap.active_workspace, 3);
+    assert_eq!(parsed_snap.outputs[0].active_workspace, 3);
     assert!(parsed_snap.shell_connected);
     assert_eq!(parsed_snap.panels.len(), 1);
     assert_eq!(parsed_snap.panels[0].panel_id, "bar:kylver-0");

@@ -882,7 +882,42 @@ fn handle_lid_opened(rt: &mut DrmRuntime, now: Instant) {
         rt.state.notify_user_activity(now);
     }
     sync_core_dpms_mode(rt, DpmsMode::On);
+    set_internal_panels_core_enabled(rt, true);
     rt.mark_all_enabled_outputs_dirty();
+}
+
+fn set_internal_panels_core_enabled(rt: &mut DrmRuntime, enabled: bool) {
+    let internal_ids: Vec<OutputId> = rt
+        .outputs
+        .values()
+        .filter(|slot| is_internal_connector(&slot.name))
+        .map(|slot| slot.output_id)
+        .collect();
+    for id in internal_ids {
+        let Some(mut spec) = rt.state.core.output(id).cloned() else {
+            continue;
+        };
+        if spec.enabled == enabled {
+            continue;
+        }
+        if !enabled
+            && rt
+                .state
+                .core
+                .outputs()
+                .values()
+                .filter(|o| o.id != id && o.is_independent())
+                .count()
+                == 0
+        {
+            continue;
+        }
+        spec.enabled = enabled;
+        rt.state.dispatch(Action::OutputUpdated(spec));
+    }
+    if rt.state.shell.is_connected() {
+        rt.state.push_shell_state_snapshot();
+    }
 }
 
 fn handle_lid_synced_closed(rt: &mut DrmRuntime, now: Instant) {
@@ -894,6 +929,7 @@ fn handle_lid_synced_closed(rt: &mut DrmRuntime, now: Instant) {
             "authoritative logind LidClosed=true synced; applying clamshell internal panel power-off"
         );
         if power_off_drm_slots(rt, true, None, now) {
+            set_internal_panels_core_enabled(rt, false);
             rt.mark_all_enabled_outputs_dirty();
         }
     } else {
@@ -917,11 +953,15 @@ fn handle_lid_closed(rt: &mut DrmRuntime, now: Instant) {
 
     match outcome {
         LidCloseOutcome::DisableInternalPanel => {
-            let _ = power_off_drm_slots(rt, true, None, now);
+            if power_off_drm_slots(rt, true, None, now) {
+                set_internal_panels_core_enabled(rt, false);
+            }
         }
         LidCloseOutcome::LockOnly => {
             lock_session_if_unlocked(rt);
-            let _ = power_off_drm_slots(rt, true, None, now);
+            if power_off_drm_slots(rt, true, None, now) && has_external {
+                set_internal_panels_core_enabled(rt, false);
+            }
             if !rt.outputs.values().any(DrmOutputSlot::is_active) {
                 sync_core_dpms_mode(rt, DpmsMode::Off);
             }

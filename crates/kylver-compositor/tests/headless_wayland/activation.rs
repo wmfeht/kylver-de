@@ -187,7 +187,7 @@ fn headless_xdg_activation_rejects_untrusted_focus_steal_and_accepts_clicked_cli
     let a = map_window(&mut q_a, &mut c_a);
     let snap_a = harness.handle.compositor_snapshot().expect("snapshot A");
     let win_a = snap_a.focused_window_id.expect("win A focused");
-    assert_eq!(snap_a.active_workspace, 1);
+    assert_eq!(snap_a.outputs[0].active_workspace, 1);
 
     // Switch to workspace 2 and map window B.
     harness
@@ -198,7 +198,7 @@ fn headless_xdg_activation_rejects_untrusted_focus_steal_and_accepts_clicked_cli
     let snap_b = harness.handle.compositor_snapshot().expect("snapshot B");
     let win_b = snap_b.focused_window_id.expect("win B focused");
     assert_ne!(win_a, win_b);
-    assert_eq!(snap_b.active_workspace, 2);
+    assert_eq!(snap_b.outputs[0].active_workspace, 2);
 
     // Return to workspace 1 (win A focused).
     harness
@@ -206,7 +206,7 @@ fn headless_xdg_activation_rejects_untrusted_focus_steal_and_accepts_clicked_cli
         .send_key_chord(KeyChord::parse("Mod+1").expect("Mod+1"))
         .expect("switch back to ws 1");
     let snap_ws1 = harness.handle.compositor_snapshot().expect("snapshot ws 1");
-    assert_eq!(snap_ws1.active_workspace, 1);
+    assert_eq!(snap_ws1.outputs[0].active_workspace, 1);
     assert_eq!(snap_ws1.focused_window_id, Some(win_a));
 
     request_without_serial(&mut q_b, &mut c_b, &b.surface);
@@ -234,7 +234,7 @@ fn headless_xdg_activation_rejects_untrusted_focus_steal_and_accepts_clicked_cli
         .handle
         .compositor_snapshot()
         .expect("snapshot replay");
-    assert_eq!(snap_replay.active_workspace, 1);
+    assert_eq!(snap_replay.outputs[0].active_workspace, 1);
     assert_eq!(snap_replay.focused_window_id, Some(win_a));
 
     harness
@@ -271,7 +271,7 @@ fn assert_rejected(harness: &TestHarness, win_a: u64, win_b: u64) {
         .handle
         .compositor_snapshot()
         .expect("snapshot rejected");
-    assert_eq!(snap_rejected.active_workspace, 1);
+    assert_eq!(snap_rejected.outputs[0].active_workspace, 1);
     assert_eq!(snap_rejected.focused_window_id, Some(win_a));
     assert!(
         snap_rejected
@@ -283,7 +283,7 @@ fn assert_rejected(harness: &TestHarness, win_a: u64, win_b: u64) {
         "rejected xdg_activation_v1 must mark target window urgent"
     );
     assert!(
-        snap_rejected
+        snap_rejected.outputs[0]
             .workspaces
             .iter()
             .find(|ws| ws.id == 2)
@@ -359,7 +359,7 @@ fn assert_accepted(harness: &TestHarness, win_b: u64) {
         .handle
         .compositor_snapshot()
         .expect("snapshot accepted");
-    assert_eq!(snap_accepted.active_workspace, 2);
+    assert_eq!(snap_accepted.outputs[0].active_workspace, 2);
     assert_eq!(snap_accepted.focused_window_id, Some(win_b));
     assert!(
         !snap_accepted

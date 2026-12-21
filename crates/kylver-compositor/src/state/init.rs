@@ -629,6 +629,10 @@ fn init_outputs_and_core(
     );
     core.set_overview_config(overview_cfg.cell_size, overview_cfg.max_ghost_cards);
     let _ = core.set_workspace_count(workspace_cfg.workspace_count);
+    let _ = kylver_core::reduce(
+        &mut core,
+        Action::SetWorkspaceSwitching(workspace_cfg.workspace_switching),
+    );
     (outputs, primary_id, core)
 }
 

@@ -11,6 +11,7 @@ pub mod error;
 pub mod hdr;
 pub mod input;
 pub mod loader;
+pub mod monitor;
 pub mod paths;
 pub mod presets;
 pub mod tokens;
@@ -40,6 +41,10 @@ pub use loader::{
     discover_themes_in_dirs, load_merged_from_paths, load_merged_from_paths_with_dirs,
     load_merged_from_paths_with_state, normalize_theme_slug, resolve_theme_default,
     resolve_theme_in_dirs, themes_dirs_for_paths, user_theme_path, user_themes_dir,
+};
+pub use monitor::{
+    EdidIdentifier, MonitorIdentity, MonitorKey, MonitorSelector, NormalizedRect,
+    WorkspaceSwitchingMode,
 };
 pub use paths::{
     DEFAULT_XDG_CONFIG_DIRS, DEFAULT_XDG_DATA_DIRS, SYNC_DIR_ENV_VAR, SYSTEM_DATA_SUBDIR,

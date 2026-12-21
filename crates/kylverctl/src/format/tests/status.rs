@@ -11,31 +11,11 @@ fn sample_snapshot() -> CompositorSnapshot {
     CompositorSnapshot {
         wayland_display: "wayland-1".to_owned(),
         xwayland_display: None,
-        active_workspace: 2,
-        active_layout: "master".to_owned(),
         available_layouts: vec!["master".to_owned(), "dwindle".to_owned()],
         focused_window_id: Some(1001),
         shell_connected: true,
         theme_name: "kylver-dark".to_owned(),
         roundness_percent: 120,
-        workspaces: vec![
-            WorkspaceSnapshot {
-                id: 1,
-                name: "1".to_owned(),
-                layout_id: "master".to_owned(),
-                window_count: 0,
-                active: false,
-                urgent: false,
-            },
-            WorkspaceSnapshot {
-                id: 2,
-                name: "2".to_owned(),
-                layout_id: "master".to_owned(),
-                window_count: 1,
-                active: true,
-                urgent: false,
-            },
-        ],
         windows: vec![WindowSummary {
             id: 1001,
             app_id: "foot".to_owned(),
@@ -56,6 +36,26 @@ fn sample_snapshot() -> CompositorSnapshot {
             refresh_mhz: 240_000,
             scale_120: 120,
             focused: true,
+            active_workspace: 2,
+            active_layout: "master".to_owned(),
+            workspaces: vec![
+                WorkspaceSnapshot {
+                    id: 1,
+                    name: "1".to_owned(),
+                    layout_id: "master".to_owned(),
+                    window_count: 0,
+                    active: false,
+                    urgent: false,
+                },
+                WorkspaceSnapshot {
+                    id: 2,
+                    name: "2".to_owned(),
+                    layout_id: "master".to_owned(),
+                    window_count: 1,
+                    active: true,
+                    urgent: false,
+                },
+            ],
             ..OutputSummary::default()
         }],
         panels: vec![PanelSummary {
@@ -290,6 +290,7 @@ fn check_layout_and_settings(empty_ok: &ControlResponse) {
             &ControlRequest::LayoutCommand {
                 command: "center_column".to_owned(),
                 args: std::collections::BTreeMap::new(),
+                output: None,
             },
             empty_ok,
             false

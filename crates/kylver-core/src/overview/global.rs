@@ -319,7 +319,9 @@ impl<'a> Grid<'a> {
                 col: col_in_row,
                 index: self.layout.cards.len(),
             };
-            self.add_card(slot, CardSource::Window(win, None));
+            let badge = (self.input.output_count > 1)
+                .then(|| origin_badge_for_window(win, self.input.output_count));
+            self.add_card(slot, CardSource::Window(win, badge));
         }
         let first_mid = rows_top + total_row_h * 0.5;
         let last_mid = rows_top

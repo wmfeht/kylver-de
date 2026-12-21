@@ -92,7 +92,12 @@ fn seed_layouts(hub: &ServiceHub) -> (CompositorSnapshot, [XkbLayoutEntry; 3]) {
     };
 
     let comp = CompositorSnapshot {
-        active_workspace: 1,
+        outputs: vec![kylver_protocol::ipc::OutputSummary {
+            name: "DP-1".to_owned(),
+            focused: true,
+            active_workspace: 1,
+            ..kylver_protocol::ipc::OutputSummary::default()
+        }],
         input: InputSnapshot {
             keyboard: KeyboardLayoutSnapshot {
                 active_index: 0,
@@ -152,7 +157,7 @@ fn compositor_keyboard_layout_changed_event_fires_only_on_layout_changes() {
     };
 
     // 1. Unrelated workspace/repeat update must NOT emit compositor.keyboard_layout_changed.
-    comp.active_workspace = 2;
+    comp.outputs[0].active_workspace = 2;
     comp.input.keyboard.repeat_rate = 45;
     hub.update_compositor_snapshot(comp.clone());
     let stats1 = wait_stats(1);
@@ -170,7 +175,7 @@ fn compositor_keyboard_layout_changed_event_fires_only_on_layout_changes() {
     check_german_layout(&stats2);
 
     // 3. Another unrelated update (workspace 2 -> 3) must NOT re-emit layout event.
-    comp.active_workspace = 3;
+    comp.outputs[0].active_workspace = 3;
     hub.update_compositor_snapshot(comp.clone());
     let stats3 = wait_stats(3);
     assert_eq!(stats3["comp_events"], json!(3));

@@ -102,16 +102,15 @@ fn cancel_active_grab_for_overview(ctx: &mut ReduceCtx<'_, '_>, ws: u32) {
             ..
         } => (DragKind::Resize, window, current_pointer),
     };
-    let grab_ws = ctx
-        .state
-        .windows
-        .get(&window_id)
-        .map_or(ws, |w| w.workspace);
-    let (ox, oy) = ctx.state.output_layout_origin(grab_ws);
+    let grab_key = ctx.state.windows.get(&window_id).map_or_else(
+        || crate::output::WorkspaceKey::new(ctx.state.focused_output, ws),
+        crate::state::WindowState::workspace_key,
+    );
+    let (ox, oy) = ctx.state.output_layout_origin_for_output(grab_key.output);
     if let Some(engine) = ctx.layout.as_deref_mut() {
-        let input = ctx.state.layout_input_for_workspace(grab_ws);
+        let input = ctx.state.layout_input_for_key(grab_key);
         let _ = engine.on_event(
-            grab_ws,
+            grab_key.engine_id(),
             &LayoutEvent::DragEnd {
                 kind,
                 window: window_id,
@@ -143,6 +142,7 @@ fn open_overview_internal(ctx: &mut ReduceCtx<'_, '_>) {
     ctx.state.overview.filter_query.clear();
     refresh_overview_items(ctx.state, ctx.layout);
 
+    let focused_output = ctx.state.focused_output;
     let initial_selected = ctx
         .state
         .focused
@@ -150,7 +150,7 @@ fn open_overview_internal(ctx: &mut ReduceCtx<'_, '_>) {
         .filter(|item| ctx.state.overview.filtered_items.contains(item))
         .or_else(|| {
             ctx.state
-                .workspace_window_order(ws)
+                .workspace_window_order_on(focused_output, ws)
                 .first()
                 .copied()
                 .map(OverviewItemId::Window)
@@ -289,13 +289,14 @@ fn close_overview_pull_window(
         return;
     }
 
-    let src_ws = ctx
+    let dest_key = ctx.state.focused_workspace_key();
+    let src_key = ctx
         .state
         .windows
         .get(&win_id)
-        .map_or(dest_ws, |w| w.workspace);
-    if src_ws != dest_ws {
-        workspace_move::move_windows_to_workspace_internal(ctx, &[win_id], dest_ws, None);
+        .map_or(dest_key, crate::state::WindowState::workspace_key);
+    if src_key != dest_key {
+        workspace_move::move_windows_to_key_internal(ctx, &[win_id], dest_key, None);
     }
     window::promote_window_to_primary_slot(ctx.state, win_id);
     ctx.state.focused = Some(win_id);
@@ -308,24 +309,26 @@ fn close_overview_focus_in_place(
     origin: OverviewOrigin,
     win_id: WindowId,
 ) {
-    let target_ws = ctx
+    let (target_output, target_ws) = ctx
         .state
         .windows
         .get(&win_id)
-        .map_or(origin.preview_workspace, |w| w.workspace);
-    let target_output = ctx.state.workspace_output(target_ws);
+        .map_or((origin.output, origin.preview_workspace), |w| {
+            (w.output, w.workspace)
+        });
     if ctx.state.focused_output != target_output {
         monitor::focus_output_internal(ctx, target_output);
     }
-    if ctx.state.active_workspace != target_ws {
-        let focused_out = ctx.state.focused_output;
-        workspace::switch_workspace_on_output_internal(ctx, focused_out, target_ws);
-    }
-    let raise_floating = ctx
-        .state
-        .windows
-        .get(&win_id)
-        .is_some_and(|w| w.floating || ctx.state.is_workspace_floating_layout(target_ws));
+    workspace::switch_workspace_on_output_internal(ctx, target_output, target_ws);
+    let raise_floating = ctx.state.windows.get(&win_id).is_some_and(|w| {
+        w.floating
+            || ctx
+                .state
+                .is_workspace_key_floating_layout(crate::output::WorkspaceKey::new(
+                    target_output,
+                    target_ws,
+                ))
+    });
     if raise_floating {
         window::promote_window_to_primary_slot(ctx.state, win_id);
     }
@@ -380,13 +383,31 @@ fn build_workspace_overview_section(
     ws: u32,
     fallback_size: (f32, f32),
 ) -> GlobalOverviewSectionInput {
-    let ws_ids = ordered_overview_workspace_ids(state, layout, ws);
-    let out_id = state.workspace_output(ws);
-    let output_name = state.outputs.get(&out_id).map(|o| o.name.clone());
-    let windows = ws_ids
-        .into_iter()
-        .filter_map(|id| build_global_overview_window(state, id, fallback_size))
-        .collect();
+    let origin_out = state.overview.origin_output;
+    let mut ordered_outputs = vec![origin_out];
+    for out_id in state.independent_output_ids_ordered() {
+        if out_id != origin_out {
+            ordered_outputs.push(out_id);
+        }
+    }
+    let mut windows = Vec::new();
+    for out_id in ordered_outputs {
+        let key = crate::output::WorkspaceKey::new(out_id, ws);
+        let ws_ids = ordered_overview_workspace_ids(state, layout, key);
+        for id in ws_ids {
+            if let Some(win) = build_global_overview_window(state, id, fallback_size) {
+                windows.push(win);
+            }
+        }
+    }
+    let output_name = (state
+        .outputs
+        .values()
+        .filter(|o| o.is_independent())
+        .count()
+        <= 1)
+        .then(|| state.outputs.get(&origin_out).map(|o| o.name.clone()))
+        .flatten();
     GlobalOverviewSectionInput {
         kind: OverviewSectionKind::Workspace {
             workspace: ws,
@@ -400,12 +421,12 @@ fn build_workspace_overview_section(
 fn ordered_overview_workspace_ids(
     state: &CompositorState,
     layout: &mut Option<&mut dyn LayoutEngine>,
-    ws: u32,
+    key: crate::output::WorkspaceKey,
 ) -> Vec<WindowId> {
-    let fallback = state.workspace_window_order(ws);
+    let fallback = state.workspace_window_order_for_key(key);
     let mut ws_ids = Vec::with_capacity(fallback.len());
-    if let Some(plugin_order) = query_plugin_overview_order(state, layout, ws) {
-        append_valid_overview_ids(state, ws, plugin_order, &mut ws_ids);
+    if let Some(plugin_order) = query_plugin_overview_order(state, layout, key) {
+        append_valid_overview_ids(state, key, plugin_order, &mut ws_ids);
     }
     append_missing_ids(fallback, &mut ws_ids);
     ws_ids
@@ -414,16 +435,16 @@ fn ordered_overview_workspace_ids(
 fn query_plugin_overview_order(
     state: &CompositorState,
     layout: &mut Option<&mut dyn LayoutEngine>,
-    ws: u32,
+    key: crate::output::WorkspaceKey,
 ) -> Option<Vec<WindowId>> {
     let engine = layout.as_deref_mut()?;
-    let input = state.layout_input_for_workspace(ws);
-    engine.overview_order(ws, &input)
+    let input = state.layout_input_for_key(key);
+    engine.overview_order(key.engine_id(), &input)
 }
 
 fn append_valid_overview_ids(
     state: &CompositorState,
-    ws: u32,
+    key: crate::output::WorkspaceKey,
     candidates: Vec<WindowId>,
     ws_ids: &mut Vec<WindowId>,
 ) {
@@ -431,7 +452,7 @@ fn append_valid_overview_ids(
         let valid = state
             .windows
             .get(&id)
-            .is_some_and(|w| !w.stashed && w.workspace == ws);
+            .is_some_and(|w| !w.stashed && w.workspace_key() == key);
         if valid && !ws_ids.contains(&id) {
             ws_ids.push(id);
         }
@@ -462,8 +483,7 @@ fn build_global_overview_window(
         win.configured_size.height,
         fallback_size.1,
     );
-    let out_id = state.workspace_output(win.workspace);
-    let output_name = state.outputs.get(&out_id).map(|o| o.name.clone());
+    let output_name = state.outputs.get(&win.output).map(|o| o.name.clone());
     Some(GlobalOverviewWindow {
         id,
         workspace: win.workspace,
@@ -568,14 +588,17 @@ fn restore_origin_workspace_selection(
     state: &CompositorState,
     ranked: &[OverviewItemId],
 ) -> Option<OverviewItemId> {
-    let origin_ws = state.overview.origin_workspace;
+    let origin_key = crate::output::WorkspaceKey::new(
+        state.overview.origin_output,
+        state.overview.origin_workspace,
+    );
     let on_origin = |item: &OverviewItemId| {
         ranked.contains(item)
             && item.window_id().is_some_and(|id| {
                 state
                     .windows
                     .get(&id)
-                    .is_some_and(|w| !w.stashed && w.workspace == origin_ws)
+                    .is_some_and(|w| !w.stashed && w.workspace_key() == origin_key)
             })
     };
     state
@@ -585,7 +608,7 @@ fn restore_origin_workspace_selection(
         .filter(on_origin)
         .or_else(|| {
             state
-                .workspace_window_order(origin_ws)
+                .workspace_window_order_for_key(origin_key)
                 .first()
                 .copied()
                 .map(OverviewItemId::Window)

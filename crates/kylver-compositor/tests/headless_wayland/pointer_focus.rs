@@ -122,7 +122,7 @@ fn switch_away_and_back(harness: &TestHarness, session: &mut Session, win: &Mana
         .handle
         .compositor_snapshot()
         .expect("snapshot on workspace 2");
-    assert_eq!(snap.active_workspace, 2);
+    assert_eq!(snap.outputs[0].active_workspace, 2);
     assert_eq!(
         harness
             .handle

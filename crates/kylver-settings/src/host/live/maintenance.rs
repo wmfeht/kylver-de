@@ -288,7 +288,16 @@ fn stay_awake(host: &LiveSettingsHost) -> bool {
 
 fn layouts(comp: Option<CompositorSnapshot>) -> (bool, String, Vec<String>) {
     match comp {
-        Some(status) => (true, status.active_layout, status.available_layouts),
+        Some(status) => {
+            let active = status
+                .outputs
+                .iter()
+                .find(|o| o.focused)
+                .or_else(|| status.outputs.first())
+                .map(|o| o.active_layout.clone())
+                .unwrap_or_default();
+            (true, active, status.available_layouts)
+        }
         None => (
             false,
             "kylver.master".to_owned(),

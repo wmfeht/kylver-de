@@ -18,27 +18,25 @@ fn assert_distinct_workspaces(state: &CompositorState) {
 #[test]
 fn multi_output_isolates_workspaces_and_translates_poses_globally() {
     let mut state = CompositorState::new(Size::new(1920, 1080));
-    // Adding a second output requesting workspace 1 must automatically assign distinct ws 2.
     let out2 = make_output(2, "HDMI-A-1", Rect::new(1920.0, 0.0, 1280.0, 720.0), 1);
     let _ = reduce(&mut state, Action::OutputAdded(out2));
 
     assert_eq!(state.outputs().len(), 2);
-    assert_distinct_workspaces(&state);
+    assert_eq!(state.output(OutputId(1)).expect("out1").active_workspace, 1);
+    assert_eq!(state.output(OutputId(2)).expect("out2").active_workspace, 1);
     assert_eq!(state.focused_output(), OutputId(1));
 
-    // Add window w1 on output 1 (ws 1), then focus output 2 and add w2 (ws 2).
     let w1 = state.allocate_window_id();
     let _ = reduce(&mut state, Action::WindowAdded { id: w1 });
 
     let focus_fx = reduce(&mut state, Action::FocusOutputDirection(Direction::Right));
     assert_output_focus(&state, &focus_fx, OutputId(2));
-    assert_eq!(state.active_workspace(), 2);
+    assert_eq!(state.active_workspace(), 1);
     assert_eq!(state.output_size(), Size::new(1280, 720));
 
     let w2 = state.allocate_window_id();
     let _ = reduce(&mut state, Action::WindowAdded { id: w2 });
 
-    // Output 1's window stays in [0..1920], while output 2's window is translated to [1920..3200].
     let r1 = state.window(w1).expect("w1").desired_pose.rect;
     let r2 = state.window(w2).expect("w2").desired_pose.rect;
     assert_eq!((r1.x, r1.width), (12.0, 1896.0));
@@ -46,13 +44,18 @@ fn multi_output_isolates_workspaces_and_translates_poses_globally() {
     for (x, id) in [(500.0, w1), (2400.0, w2)] {
         assert_eq!(state.window_at(x, 400.0).map(|(id, _, _)| id), Some(id));
     }
-    // Switching output 2 to workspace 1 (already visible on output 1) focuses output 1
-    // rather than duplicating workspace 1 on two outputs.
-    let sw_fx = reduce(&mut state, Action::SwitchWorkspace(1));
-    assert_output_focus(&state, &sw_fx, OutputId(1));
-    assert_distinct_workspaces(&state);
 
-    // Per-output insets (all 4 edges) shrink usable layout area while translating left inset.
+    // Switching output 2 to workspace 2 leaves output 1 on workspace 1.
+    let _ = reduce(&mut state, Action::SwitchWorkspace(2));
+    assert_distinct_workspaces(&state);
+    assert_eq!(state.focused_output(), OutputId(2));
+
+    // Switching output 2 back to workspace 1 keeps focus on output 2.
+    let _ = reduce(&mut state, Action::SwitchWorkspace(1));
+    assert_eq!(state.focused_output(), OutputId(2));
+    assert_eq!(state.output(OutputId(1)).expect("out1").active_workspace, 1);
+    assert_eq!(state.output(OutputId(2)).expect("out2").active_workspace, 1);
+
     let _ = reduce(
         &mut state,
         Action::SetOutputInsets {
@@ -104,12 +107,13 @@ fn output_removal_migrates_workspaces_and_floating_windows_to_primary() {
     assert!(remove_fx.contains(&Effect::WorkspacesMigrated {
         from: OutputId(2),
         to: OutputId(1),
-        workspaces: vec![2, 4],
+        workspaces: vec![2],
     }));
     assert_output_focus(&state, &remove_fx, OutputId(1));
     assert_eq!(state.focused_window(), Some(w1));
-    assert_eq!(state.workspace_output(2), OutputId(1));
-    assert_eq!(state.workspace_output(4), OutputId(1));
+    assert_eq!(state.output_for_window(w2), Some(OutputId(1)));
+    assert_eq!(state.window(w2).expect("w2").workspace, 2);
+    assert!(state.return_home_bookmarks().contains_key(&w2));
 
     // Floating window on migrated workspace 2 was translated from x=2020 back into [0..1920].
     let w2_rect = state

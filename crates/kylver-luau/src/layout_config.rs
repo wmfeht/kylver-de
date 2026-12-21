@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
-//! Persistent per-workspace layout selection (`~/.config/kylver/layouts.toml`) with atomic saves
-//! and safe normalization.
+//! Persistent per-workspace and per-output layout selection (`~/.config/kylver/layouts.toml`) with
+//! atomic saves and safe normalization.
 
 use std::{
     collections::BTreeMap,
@@ -11,6 +11,8 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
+use kylver_core::monitor_selector_specificity;
+use kylver_tokens::{MonitorIdentity, MonitorSelector};
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
@@ -21,30 +23,40 @@ static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
-struct RawWorkspaceLayoutsFile {
+struct RawOutputWorkspaceLayouts {
+    monitor: Option<MonitorSelector>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     workspaces: BTreeMap<String, String>,
 }
 
-/// Persisted per-workspace layout selections stored in `~/.config/kylver/layouts.toml`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct WorkspaceLayoutConfig {
-    /// Map of 1-based workspace ID (`>= 1`) to layout plugin ID (e.g. `1 => "kylver.scroll"`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct RawWorkspaceLayoutsFile {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    workspaces: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    outputs: Vec<RawOutputWorkspaceLayouts>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutputWorkspaceLayoutConfig {
+    pub monitor: MonitorSelector,
     pub workspaces: BTreeMap<u32, String>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorkspaceLayoutConfig {
+    pub workspaces: BTreeMap<u32, String>,
+    pub outputs: Vec<OutputWorkspaceLayoutConfig>,
+}
+
 impl WorkspaceLayoutConfig {
-    /// Resolves the canonical user config path (`$XDG_CONFIG_HOME/kylver/layouts.toml` or
-    /// `~/.config/kylver/layouts.toml`).
     #[must_use]
     pub fn default_path() -> Option<PathBuf> {
         default_layouts_config_path()
     }
 
     /// Parses [`WorkspaceLayoutConfig`] from a TOML string and normalizes entries.
-    ///
-    /// Workspace keys that are not positive 1-based integers (`>= 1`) and blank layout IDs are
-    /// dropped cleanly.
     ///
     /// # Errors
     /// Returns [`LuauError::LayoutConfigParse`] if the TOML syntax or field types are invalid.
@@ -57,17 +69,27 @@ impl WorkspaceLayoutConfig {
         Ok(Self::from_raw(parsed))
     }
 
-    /// Serializes this configuration to clean, numeric-ordered TOML with a trailing newline.
     #[must_use]
     pub fn to_toml_string_pretty(&self) -> String {
         let normalized = self.clone().normalized();
-        if normalized.workspaces.is_empty() {
+        if normalized.is_empty() {
             return String::new();
         }
-        let mut out = String::from("[workspaces]\n");
-        for (ws, layout_id) in &normalized.workspaces {
-            let quoted = toml::Value::String(layout_id.clone()).to_string();
-            out.push_str(&format!("{ws} = {quoted}\n"));
+        let mut out = String::new();
+        if !normalized.workspaces.is_empty() {
+            out.push_str("[workspaces]\n");
+            append_workspace_entries(&mut out, &normalized.workspaces);
+        }
+        for entry in &normalized.outputs {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str("[[outputs]]\n");
+            if let Ok(monitor_val) = toml::Value::try_from(&entry.monitor) {
+                out.push_str(&format!("monitor = {monitor_val}\n"));
+            }
+            out.push_str("[outputs.workspaces]\n");
+            append_workspace_entries(&mut out, &entry.workspaces);
         }
         out
     }
@@ -94,8 +116,6 @@ impl WorkspaceLayoutConfig {
         Ok(Self::from_raw(parsed))
     }
 
-    /// Loads `layouts.toml` from [`default_layouts_config_path`], falling back to defaults if
-    /// absent or malformed.
     #[must_use]
     pub fn load_default() -> Self {
         let Some(path) = default_layouts_config_path() else {
@@ -114,8 +134,7 @@ impl WorkspaceLayoutConfig {
         }
     }
 
-    /// Persists a normalized copy of `self` atomically to `path` via a unique sibling temporary
-    /// file + `sync_all` + POSIX rename so live watchers never observe partial writes.
+    /// Persists a normalized copy of `self` atomically to `path`.
     ///
     /// # Errors
     /// Returns [`LuauError::Io`] if disk persistence fails.
@@ -124,75 +143,171 @@ impl WorkspaceLayoutConfig {
         write_file_atomic(path, text.as_bytes())
     }
 
-    /// Returns a normalized copy with workspace `0` and blank layout IDs removed and all layout
-    /// IDs trimmed.
     #[must_use]
     pub fn normalized(self) -> Self {
-        let mut cleaned = BTreeMap::new();
-        for (ws, raw_id) in self.workspaces {
-            let trimmed = raw_id.trim();
-            if ws >= 1 && !trimmed.is_empty() {
-                cleaned.insert(ws, trimmed.to_owned());
-            }
-        }
+        let workspaces = clean_workspace_map(self.workspaces);
+        let outputs = self
+            .outputs
+            .into_iter()
+            .filter_map(|entry| {
+                let monitor = entry.monitor.normalized();
+                let ws = clean_workspace_map(entry.workspaces);
+                (!monitor.is_empty() && !ws.is_empty()).then_some(OutputWorkspaceLayoutConfig {
+                    monitor,
+                    workspaces: ws,
+                })
+            })
+            .collect();
         Self {
-            workspaces: cleaned,
+            workspaces,
+            outputs,
         }
     }
 
-    /// Resolves persisted layout IDs (accepting either full IDs such as `"kylver.floating"` or
-    /// short slugs such as `"floating"`, case-insensitively) against `available_layouts`, dropping
-    /// any unknown layout IDs cleanly.
     #[must_use]
     pub fn resolve_against(&self, available_layouts: &[String]) -> BTreeMap<u32, String> {
-        let mut resolved = BTreeMap::new();
-        for (&ws, raw_id) in &self.workspaces {
-            if ws < 1 {
-                continue;
-            }
-            let needle = raw_id.trim();
-            if needle.is_empty() {
-                continue;
-            }
-            if let Some(found) = available_layouts
-                .iter()
-                .find(|id| id.eq_ignore_ascii_case(needle))
-                .or_else(|| {
-                    let prefixed = format!("kylver.{needle}");
-                    available_layouts
-                        .iter()
-                        .find(|id| id.eq_ignore_ascii_case(&prefixed))
-                })
-            {
-                resolved.insert(ws, found.clone());
-            }
-        }
-        resolved
+        resolve_layout_map(&self.workspaces, available_layouts)
     }
 
-    /// Returns `true` when no per-workspace layout selections are stored.
+    #[must_use]
+    pub fn resolve_for_output(
+        &self,
+        identity: &MonitorIdentity,
+        saved_id: Option<&str>,
+        available_layouts: &[String],
+    ) -> BTreeMap<u32, String> {
+        let mut merged = resolve_layout_map(&self.workspaces, available_layouts);
+        let mut best: Option<(u8, &OutputWorkspaceLayoutConfig)> = None;
+        for entry in &self.outputs {
+            let Some(rank) = monitor_selector_specificity(&entry.monitor, identity, saved_id)
+            else {
+                continue;
+            };
+            if best.is_none_or(|(best_rank, _)| rank >= best_rank) {
+                best = Some((rank, entry));
+            }
+        }
+        if let Some((_, entry)) = best {
+            for (ws, layout) in resolve_layout_map(&entry.workspaces, available_layouts) {
+                merged.insert(ws, layout);
+            }
+        }
+        merged
+    }
+
+    pub fn set_output_workspaces(
+        &mut self,
+        selector: MonitorSelector,
+        workspaces: BTreeMap<u32, String>,
+    ) {
+        let selector = selector.normalized();
+        if selector.is_empty() {
+            return;
+        }
+        let cleaned = clean_workspace_map(workspaces);
+        if let Some(pos) = self.outputs.iter().position(|e| e.monitor == selector) {
+            if cleaned.is_empty() {
+                self.outputs.remove(pos);
+            } else {
+                self.outputs[pos].workspaces = cleaned;
+            }
+            return;
+        }
+        if !cleaned.is_empty() {
+            self.outputs.push(OutputWorkspaceLayoutConfig {
+                monitor: selector,
+                workspaces: cleaned,
+            });
+        }
+    }
+
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.workspaces.is_empty()
+        self.workspaces.is_empty() && self.outputs.is_empty()
     }
 
     fn from_raw(raw: RawWorkspaceLayoutsFile) -> Self {
-        let mut workspaces = BTreeMap::new();
-        for (raw_ws, raw_id) in raw.workspaces {
-            let Ok(ws) = raw_ws.trim().parse::<u32>() else {
-                continue;
-            };
-            let id = raw_id.trim();
-            if ws >= 1 && !id.is_empty() {
-                workspaces.insert(ws, id.to_owned());
-            }
+        let workspaces = parse_raw_workspace_map(raw.workspaces);
+        let outputs = raw
+            .outputs
+            .into_iter()
+            .filter_map(|entry| {
+                let monitor = entry.monitor?.normalized();
+                let ws = parse_raw_workspace_map(entry.workspaces);
+                (!monitor.is_empty() && !ws.is_empty()).then_some(OutputWorkspaceLayoutConfig {
+                    monitor,
+                    workspaces: ws,
+                })
+            })
+            .collect();
+        Self {
+            workspaces,
+            outputs,
         }
-        Self { workspaces }
     }
 }
 
-/// Resolves the canonical user `layouts.toml` path (`$XDG_CONFIG_HOME/kylver/layouts.toml` or
-/// `~/.config/kylver/layouts.toml`).
+fn parse_raw_workspace_map(raw: BTreeMap<String, String>) -> BTreeMap<u32, String> {
+    let mut workspaces = BTreeMap::new();
+    for (raw_ws, raw_id) in raw {
+        let Ok(ws) = raw_ws.trim().parse::<u32>() else {
+            continue;
+        };
+        let id = raw_id.trim();
+        if ws >= 1 && !id.is_empty() {
+            workspaces.insert(ws, id.to_owned());
+        }
+    }
+    workspaces
+}
+
+fn clean_workspace_map(workspaces: BTreeMap<u32, String>) -> BTreeMap<u32, String> {
+    let mut cleaned = BTreeMap::new();
+    for (ws, raw_id) in workspaces {
+        let trimmed = raw_id.trim();
+        if ws >= 1 && !trimmed.is_empty() {
+            cleaned.insert(ws, trimmed.to_owned());
+        }
+    }
+    cleaned
+}
+
+fn resolve_layout_map(
+    raw: &BTreeMap<u32, String>,
+    available_layouts: &[String],
+) -> BTreeMap<u32, String> {
+    let mut resolved = BTreeMap::new();
+    for (&ws, raw_id) in raw {
+        if ws < 1 {
+            continue;
+        }
+        let needle = raw_id.trim();
+        if needle.is_empty() {
+            continue;
+        }
+        if let Some(found) = available_layouts
+            .iter()
+            .find(|id| id.eq_ignore_ascii_case(needle))
+            .or_else(|| {
+                let prefixed = format!("kylver.{needle}");
+                available_layouts
+                    .iter()
+                    .find(|id| id.eq_ignore_ascii_case(&prefixed))
+            })
+        {
+            resolved.insert(ws, found.clone());
+        }
+    }
+    resolved
+}
+
+fn append_workspace_entries(out: &mut String, workspaces: &BTreeMap<u32, String>) {
+    for (ws, layout_id) in workspaces {
+        let quoted = toml::Value::String(layout_id.clone()).to_string();
+        out.push_str(&format!("{ws} = {quoted}\n"));
+    }
+}
+
 #[must_use]
 pub fn default_layouts_config_path() -> Option<PathBuf> {
     if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
@@ -321,6 +436,78 @@ abc = "kylver.scroll"
         assert_eq!(parsed.workspaces.len(), 1);
         assert_eq!(
             parsed.workspaces.get(&2).map(String::as_str),
+            Some("kylver.floating")
+        );
+    }
+
+    #[test]
+    fn per_output_overrides_round_trip_and_fall_back_to_global_workspaces() {
+        let tmp = TempDir::new().expect("tempdir");
+        let path = tmp.path().join("layouts.toml");
+        let raw = r#"
+[workspaces]
+1 = "master"
+2 = "dwindle"
+
+[[outputs]]
+monitor = "dell-u2723qe-a1b2"
+[outputs.workspaces]
+1 = "scroll"
+
+[[outputs]]
+monitor = { connector_name = "DP-2" }
+[outputs.workspaces]
+2 = "floating"
+"#;
+        let parsed = WorkspaceLayoutConfig::from_toml_str(raw).expect("parse per-output");
+        parsed.save_atomic(&path).expect("save per-output");
+        let reloaded = WorkspaceLayoutConfig::load_from_path(&path).expect("reload");
+        assert_eq!(reloaded.outputs.len(), 2);
+
+        let available = vec![
+            "kylver.master".to_owned(),
+            "kylver.dwindle".to_owned(),
+            "kylver.scroll".to_owned(),
+            "kylver.floating".to_owned(),
+        ];
+        let dell = MonitorIdentity {
+            pnp_id: "DEL".to_owned(),
+            product_code: Some(0x41B5),
+            serial: "ABC123".to_owned(),
+            connector_name: "DP-1".to_owned(),
+            edid_valid: true,
+            ..MonitorIdentity::default()
+        };
+        let dell_resolved =
+            reloaded.resolve_for_output(&dell, Some("dell-u2723qe-a1b2"), &available);
+        assert_eq!(
+            dell_resolved.get(&1).map(String::as_str),
+            Some("kylver.scroll")
+        );
+        assert_eq!(
+            dell_resolved.get(&2).map(String::as_str),
+            Some("kylver.dwindle")
+        );
+
+        let other = MonitorIdentity::connector_only("HDMI-A-1");
+        let other_resolved = reloaded.resolve_for_output(&other, None, &available);
+        assert_eq!(
+            other_resolved.get(&1).map(String::as_str),
+            Some("kylver.master")
+        );
+        assert_eq!(
+            other_resolved.get(&2).map(String::as_str),
+            Some("kylver.dwindle")
+        );
+
+        let dp2 = MonitorIdentity::connector_only("DP-2");
+        let dp2_resolved = reloaded.resolve_for_output(&dp2, None, &available);
+        assert_eq!(
+            dp2_resolved.get(&1).map(String::as_str),
+            Some("kylver.master")
+        );
+        assert_eq!(
+            dp2_resolved.get(&2).map(String::as_str),
             Some("kylver.floating")
         );
     }

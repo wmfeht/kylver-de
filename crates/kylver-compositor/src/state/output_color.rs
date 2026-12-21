@@ -263,7 +263,11 @@ impl KylverState {
             let Some(win_state) = self.core.window(wid) else {
                 continue;
             };
-            if win_state.stashed || !self.core.is_workspace_visible(win_state.workspace) {
+            if win_state.stashed
+                || !self
+                    .core
+                    .is_workspace_key_visible(win_state.workspace_key())
+            {
                 continue;
             }
             let wrect = self.x11_surface_logical_rect(x11);

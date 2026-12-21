@@ -287,8 +287,13 @@ fn check_compositor_counts(hub: &ServiceHub, ws_slot_count: impl Fn() -> usize) 
     //    shadowed by RealHostBridge's injected ShellConfig.workspace_count.
     hub.update_compositor_snapshot(kylver_protocol::ipc::CompositorSnapshot {
         wayland_display: "wayland-test".to_owned(),
-        active_workspace: 1,
-        active_layout: "master".to_owned(),
+        outputs: vec![kylver_protocol::ipc::OutputSummary {
+            name: "DP-1".to_owned(),
+            focused: true,
+            active_workspace: 1,
+            active_layout: "master".to_owned(),
+            ..kylver_protocol::ipc::OutputSummary::default()
+        }],
         workspace_count: 9,
         ..kylver_protocol::ipc::CompositorSnapshot::default()
     });
@@ -321,8 +326,13 @@ fn check_compositor_counts(hub: &ServiceHub, ws_slot_count: impl Fn() -> usize) 
     // 3. Subsequent connected compositor snapshot update (9 -> 7) takes effect live.
     hub.update_compositor_snapshot(kylver_protocol::ipc::CompositorSnapshot {
         wayland_display: "wayland-test".to_owned(),
-        active_workspace: 1,
-        active_layout: "master".to_owned(),
+        outputs: vec![kylver_protocol::ipc::OutputSummary {
+            name: "DP-1".to_owned(),
+            focused: true,
+            active_workspace: 1,
+            active_layout: "master".to_owned(),
+            ..kylver_protocol::ipc::OutputSummary::default()
+        }],
         workspace_count: 7,
         ..kylver_protocol::ipc::CompositorSnapshot::default()
     });

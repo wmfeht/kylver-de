@@ -185,7 +185,7 @@ fn map_act_window_headless(
 pub(super) fn assert_rejected(handle: &HeadlessHandle, id_a: u64, id_b: u64) {
     let snap_rejected = handle.compositor_snapshot().expect("snapshot after reject");
     assert_eq!(
-        snap_rejected.active_workspace, 1,
+        snap_rejected.outputs[0].active_workspace, 1,
         "unvalidated activation MUST NOT switch workspace"
     );
     assert_eq!(
@@ -202,7 +202,7 @@ pub(super) fn assert_rejected(handle: &HeadlessHandle, id_a: u64, id_b: u64) {
         win_b_snap.urgent,
         "rejected activation target window MUST become urgent"
     );
-    let ws2_snap = snap_rejected
+    let ws2_snap = snap_rejected.outputs[0]
         .workspaces
         .iter()
         .find(|ws| ws.id == 2)
@@ -230,7 +230,7 @@ pub(super) fn focus_and_check_urgency(handle: &HeadlessHandle, control_sock: &Pa
         "focusing window B MUST clear urgent"
     );
     assert!(
-        !snap_cleared
+        !snap_cleared.outputs[0]
             .workspaces
             .iter()
             .find(|ws| ws.id == 2)
@@ -255,7 +255,7 @@ pub(super) fn assert_activated(handle: &HeadlessHandle, id_b: u64) {
         .compositor_snapshot()
         .expect("snapshot after valid activation");
     assert_eq!(
-        snap_activated.active_workspace, 2,
+        snap_activated.outputs[0].active_workspace, 2,
         "valid recent-serial token MUST switch to target workspace 2"
     );
     assert_eq!(

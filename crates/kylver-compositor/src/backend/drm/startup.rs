@@ -518,6 +518,11 @@ fn init_allocated_startup_output(
     } else {
         ctx.state.add_output(summary)
     };
+    ctx.state
+        .dispatch(kylver_core::Action::SetOutputMonitorIdentity {
+            output: output_id,
+            identity: Box::new(plan.disc.monitor_identity.clone()),
+        });
 
     let build_spec = OutputSlotBuildSpec {
         output_id,
@@ -598,6 +603,11 @@ fn init_overflow_startup_output(
         },
     );
     let output_id = ctx.state.add_output(summary);
+    ctx.state
+        .dispatch(kylver_core::Action::SetOutputMonitorIdentity {
+            output: output_id,
+            identity: Box::new(plan.disc.monitor_identity.clone()),
+        });
     ctx.state.set_output_gamma_size(output_id, 0);
     ctx.state.set_output_hdr_active(output_id, false);
     ctx.out

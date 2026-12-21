@@ -99,15 +99,15 @@ impl KylverState {
         let rect = self.initial_floating_x11_rect(id, &plan);
         self.dispatch(Action::SetFloatingRect { id, rect });
         if restored && was_focused {
-            self.restore_x11_focus(id, plan.workspace);
+            self.restore_x11_focus(id);
         }
     }
 
-    fn restore_x11_focus(&mut self, id: WindowId, workspace: u32) {
+    fn restore_x11_focus(&mut self, id: WindowId) {
         if self.core.is_locked() || self.core.is_overview_active() {
             return;
         }
-        if self.core.is_workspace_visible(workspace) {
+        if self.core.is_window_visible(id) {
             self.dispatch(Action::FocusWindow { id });
         }
     }

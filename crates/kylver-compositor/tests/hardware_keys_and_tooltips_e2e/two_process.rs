@@ -316,7 +316,7 @@ fn exercise_workspace_and_bar(handle: &HeadlessHandle, guard: &mut ShellChildGua
     send_mod_combo(handle, false, EVDEV_KEY_6);
     poll_until_alive("Mod+6 switches active workspace to 6", guard, || {
         let snap = handle.compositor_snapshot().ok()?;
-        (snap.active_workspace == 6).then_some(())
+        (snap.outputs.first()?.active_workspace == 6).then_some(())
     });
 
     // `Mod+Shift+B` -> hides status bar, second `Mod+Shift+B` restores it.

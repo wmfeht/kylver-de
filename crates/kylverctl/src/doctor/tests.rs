@@ -24,21 +24,11 @@ fn healthy_snapshot() -> CompositorSnapshot {
     CompositorSnapshot {
         wayland_display: "wayland-1".to_owned(),
         xwayland_display: Some(":0".to_owned()),
-        active_workspace: 1,
-        active_layout: "master".to_owned(),
         available_layouts: vec!["master".to_owned(), "dwindle".to_owned()],
         focused_window_id: None,
         shell_connected: true,
         theme_name: "kylver-dark".to_owned(),
         roundness_percent: 100,
-        workspaces: vec![WorkspaceSnapshot {
-            id: 1,
-            name: "1".to_owned(),
-            layout_id: "master".to_owned(),
-            window_count: 0,
-            active: true,
-            urgent: false,
-        }],
         windows: Vec::new(),
         outputs: vec![OutputSummary {
             name: "DP-1".to_owned(),
@@ -47,6 +37,16 @@ fn healthy_snapshot() -> CompositorSnapshot {
             refresh_mhz: 144_000,
             scale_120: 120,
             focused: true,
+            active_workspace: 1,
+            active_layout: "master".to_owned(),
+            workspaces: vec![WorkspaceSnapshot {
+                id: 1,
+                name: "1".to_owned(),
+                layout_id: "master".to_owned(),
+                window_count: 0,
+                active: true,
+                urgent: false,
+            }],
             ..OutputSummary::default()
         }],
         panels: vec![PanelSummary {

@@ -414,7 +414,14 @@ fn idle_inhibit_suppresses_standard_idle_not_input_idle_and_uninhibits_on_worksp
 
     // Switch to workspace 2 -> inhibiting surface on workspace 1 is no longer visible ->
     // idle inhibition drops immediately and standard notification fires after 80 ms.
-    let sw2 = send_request(ctl, &ControlRequest::SwitchWorkspace { id: 2 }).expect("switch ws 2");
+    let sw2 = send_request(
+        ctl,
+        &ControlRequest::SwitchWorkspace {
+            id: 2,
+            output: None,
+        },
+    )
+    .expect("switch ws 2");
     assert!(sw2.is_ok(), "SwitchWorkspace(2) failed: {sw2:?}");
 
     assert!(
@@ -425,7 +432,14 @@ fn idle_inhibit_suppresses_standard_idle_not_input_idle_and_uninhibits_on_worksp
     );
 
     // Switching back to workspace 1 re-activates inhibition and resumes the idled notification.
-    let sw1 = send_request(ctl, &ControlRequest::SwitchWorkspace { id: 1 }).expect("switch ws 1");
+    let sw1 = send_request(
+        ctl,
+        &ControlRequest::SwitchWorkspace {
+            id: 1,
+            output: None,
+        },
+    )
+    .expect("switch ws 1");
     assert!(sw1.is_ok(), "SwitchWorkspace(1) failed: {sw1:?}");
     assert!(
         wait_for_client(&mut queue, &mut client, Duration::from_secs(2), |c| {

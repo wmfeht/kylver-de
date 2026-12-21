@@ -6,6 +6,7 @@
 use crate::effect::Effect;
 use crate::geometry::{Rect, Size, WindowId, WindowPose, WindowSizeHints};
 use crate::layout_contract::LayoutEvent;
+use crate::output::{OutputId, WorkspaceKey};
 use crate::overview::OverviewItemId;
 use crate::state::{CompositorState, SCROLL_LAYOUT_ID, StashSuspendState, WindowState};
 
@@ -29,21 +30,21 @@ pub(crate) fn handle_window_removed(ctx: &mut ReduceCtx<'_, '_>, id: WindowId) {
     let Some(removed) = ctx.state.windows.remove(&id) else {
         return;
     };
-    let removed_ws = removed.workspace;
+    let removed_key = removed.workspace_key();
     let was_stashed = removed.stashed;
     let was_focused = ctx.state.focused == Some(id);
     purge_removed_window_records(ctx.state, id, was_focused);
     if !was_stashed {
-        let _ = layout_apply::dispatch_layout_event(
+        let _ = layout_apply::dispatch_layout_event_for_key(
             ctx,
-            removed_ws,
+            removed_key,
             &LayoutEvent::WindowRemoved { id },
         );
     }
     if was_focused && !ctx.state.is_locked() {
         ctx.state.focused = focus::resolve_focus_after_loss(
             ctx.state,
-            ctx.state.active_workspace,
+            ctx.state.focused_workspace_key(),
             ctx.state.focused,
         );
     }
@@ -66,6 +67,8 @@ fn purge_removed_window_records(state: &mut CompositorState, id: WindowId, was_f
     state.overview_saved_decorations.remove(&id);
     state.overview_saved_poses.remove(&id);
     state.window_decorations.remove(&id);
+    state.return_home_bookmarks.remove(&id);
+    state.limbo_window_monitors.remove(&id);
     if state.pre_lock_focus == Some(id) {
         state.pre_lock_focus = None;
     }
@@ -186,30 +189,31 @@ pub(crate) fn handle_set_urgent(ctx: &mut ReduceCtx<'_, '_>, id: WindowId, urgen
 }
 
 fn is_window_visible_on_desktop(state: &CompositorState, id: WindowId) -> bool {
-    state
-        .windows
-        .get(&id)
-        .is_some_and(|w| !w.stashed && state.is_workspace_visible(w.workspace))
+    state.is_window_visible(id)
 }
 
 fn add_window_on_workspace_internal(ctx: &mut ReduceCtx<'_, '_>, id: WindowId, workspace: u32) {
     if ctx.state.windows.contains_key(&id) {
         return;
     }
+    let output = ctx.state.focused_output;
     let ws = workspace.max(1);
+    let key = WorkspaceKey::new(output, ws);
     ctx.state.order.push(id);
-    ctx.state.windows.insert(id, new_window_state(id, ws));
+    ctx.state
+        .windows
+        .insert(id, new_window_state(id, output, ws));
 
-    if ws == ctx.state.active_workspace && !ctx.state.is_locked() {
+    if key == ctx.state.focused_workspace_key() && !ctx.state.is_locked() {
         ctx.state.focused = Some(id);
         if !ctx.state.overview.active && focus::exit_obstructing_visibility_for_focus(ctx.state, id)
         {
             ctx.layout_dirty = true;
         }
     }
-    let _ = layout_apply::dispatch_layout_event(
+    let _ = layout_apply::dispatch_layout_event_for_key(
         ctx,
-        ws,
+        key,
         &LayoutEvent::WindowAdded {
             id,
             app_id: String::new(),
@@ -219,14 +223,15 @@ fn add_window_on_workspace_internal(ctx: &mut ReduceCtx<'_, '_>, id: WindowId, w
     if ctx.state.overview.active {
         overview::refresh_overview_items(ctx.state, ctx.layout);
     }
-    if ctx.state.is_workspace_visible(ws) {
+    if ctx.state.is_workspace_key_visible(key) {
         ctx.layout_dirty = true;
     }
 }
 
-fn new_window_state(id: WindowId, workspace: u32) -> WindowState {
+fn new_window_state(id: WindowId, output: OutputId, workspace: u32) -> WindowState {
     WindowState {
         id,
+        output,
         workspace,
         configured_size: Size::default(),
         committed_size: Size::default(),
@@ -245,6 +250,7 @@ fn new_window_state(id: WindowId, workspace: u32) -> WindowState {
         configured_suspended: false,
         stashed: false,
         stash_origin_workspace: None,
+        stash_origin_output: None,
         stash_suspend_state: StashSuspendState::Active,
         urgent: false,
         app_id: String::new(),
@@ -255,53 +261,53 @@ fn new_window_state(id: WindowId, workspace: u32) -> WindowState {
 
 /// Promotes `id` on its destination workspace according to per-layout semantics.
 pub(crate) fn promote_window_to_primary_slot(state: &mut CompositorState, id: WindowId) {
-    let Some((ws, is_floating)) = state
+    let Some((key, is_floating)) = state
         .windows
         .get(&id)
         .filter(|w| !w.stashed)
-        .map(|w| (w.workspace, w.floating))
+        .map(|w| (w.workspace_key(), w.floating))
     else {
         return;
     };
 
-    if is_floating || state.is_workspace_floating_layout(ws) {
-        move_to_workspace_end(state, id, ws);
+    if is_floating || state.is_workspace_key_floating_layout(key) {
+        move_to_workspace_end(state, id, key);
         return;
     }
-    if state.workspace_layout_id(ws) == SCROLL_LAYOUT_ID {
+    if state.workspace_layout_id_for_key(key) == SCROLL_LAYOUT_ID {
         if !state.order.contains(&id) {
             state.order.push(id);
         }
         return;
     }
-    move_to_workspace_start(state, id, ws);
+    move_to_workspace_start(state, id, key);
 }
 
-fn move_to_workspace_end(state: &mut CompositorState, id: WindowId, ws: u32) {
+fn move_to_workspace_end(state: &mut CompositorState, id: WindowId, key: WorkspaceKey) {
     state.order.retain(|&w| w != id);
     let insert_idx = state
         .order
         .iter()
-        .rposition(|&w| is_active_window_on(state, w, ws))
+        .rposition(|&w| is_active_window_on(state, w, key))
         .map_or(state.order.len(), |last| last + 1);
     state.order.insert(insert_idx, id);
 }
 
-fn move_to_workspace_start(state: &mut CompositorState, id: WindowId, ws: u32) {
+fn move_to_workspace_start(state: &mut CompositorState, id: WindowId, key: WorkspaceKey) {
     state.order.retain(|&w| w != id);
     let insert_idx = state
         .order
         .iter()
-        .position(|&w| is_active_window_on(state, w, ws))
+        .position(|&w| is_active_window_on(state, w, key))
         .unwrap_or(state.order.len());
     state.order.insert(insert_idx, id);
 }
 
-fn is_active_window_on(state: &CompositorState, id: WindowId, ws: u32) -> bool {
+fn is_active_window_on(state: &CompositorState, id: WindowId, key: WorkspaceKey) -> bool {
     state
         .windows
         .get(&id)
-        .is_some_and(|win| !win.stashed && win.workspace == ws)
+        .is_some_and(|win| !win.stashed && win.workspace_key() == key)
 }
 
 pub(crate) fn swap_window_order(order: &mut [WindowId], a: WindowId, b: WindowId) {

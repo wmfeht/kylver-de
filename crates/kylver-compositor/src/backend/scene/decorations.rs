@@ -295,6 +295,7 @@ fn collect_primary_sync_entries(
 
 struct SecondaryOutputWindow {
     id: WindowId,
+    output: OutputId,
     workspace: u32,
     floating: bool,
     fullscreen: bool,
@@ -328,6 +329,7 @@ fn collect_secondary_output_windows(
             };
             SecondaryOutputWindow {
                 id: win.id,
+                output: win.output,
                 workspace: win.workspace,
                 floating: win.floating,
                 fullscreen: win.fullscreen,
@@ -359,7 +361,7 @@ fn update_secondary_window_ssd(
         xwayland: matches!(state.windows.get(&win.id), Some(ManagedWindow::X11(_))),
         is_light: tokens.is_light,
         decoration_style: win.pose.decorations,
-        layout_id: state.core.workspace_layout_id(win.workspace),
+        layout_id: state.core.workspace_layout_id_on(win.output, win.workspace),
         workspace: win.workspace,
         window_count,
         app_id: &win.app_id,

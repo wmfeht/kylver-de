@@ -36,7 +36,7 @@ struct DispatchContext {
     skip_tab_badge_refresh: bool,
     should_broadcast: bool,
     post_sync_size_hints: bool,
-    prev_workspace_layouts: Option<BTreeMap<u32, String>>,
+    prev_workspace_layouts: Option<BTreeMap<kylver_core::WorkspaceKey, String>>,
     added_window_id: Option<WindowId>,
     metadata_app_id: Option<(WindowId, String)>,
     ending_resize_grab: Option<(WindowId, ContentResizeAnchor)>,
@@ -243,10 +243,15 @@ impl KylverState {
                 .core
                 .focused_window()
                 .map_or(ClearResizeAnchor::None, ClearResizeAnchor::Window),
-            Action::SetWorkspaceLayout(_) | Action::CycleWorkspaceLayout => {
+            Action::SetWorkspaceLayout(_)
+            | Action::CycleWorkspaceLayout
+            | Action::SetWorkspaceLayoutOnOutput { .. }
+            | Action::CycleWorkspaceLayoutOnOutput { .. } => {
                 ClearResizeAnchor::Workspace(self.core.active_workspace())
             }
-            Action::SetWorkspaceLayouts(_) => ClearResizeAnchor::All,
+            Action::SetWorkspaceLayouts(_) | Action::SetOutputWorkspaceLayouts { .. } => {
+                ClearResizeAnchor::All
+            }
             _ => ClearResizeAnchor::None,
         }
     }
@@ -298,7 +303,10 @@ impl KylverState {
         self.sync_pre_dispatch_size_hints(action);
         let persist_layout_change = matches!(
             action,
-            Action::CycleWorkspaceLayout | Action::SetWorkspaceLayout(_)
+            Action::CycleWorkspaceLayout
+                | Action::SetWorkspaceLayout(_)
+                | Action::CycleWorkspaceLayoutOnOutput { .. }
+                | Action::SetWorkspaceLayoutOnOutput { .. }
         );
         let snap = PreDispatchSnapshot {
             prev_focus,
@@ -323,7 +331,7 @@ impl KylverState {
             post_sync_size_hints: action_needs_post_size_hints_sync(action),
             prev_workspace_layouts: snap
                 .persist_layout_change
-                .then(|| self.core.workspace_layouts().clone()),
+                .then(|| self.core.all_workspace_layouts().clone()),
             added_window_id: match *action {
                 Action::WindowAdded { id } => Some(id),
                 _ => None,
@@ -520,7 +528,7 @@ impl KylverState {
             Some(&mut self.layout_registry),
         );
         if let Some(ref prev_layouts) = ctx.prev_workspace_layouts
-            && self.core.workspace_layouts() != prev_layouts
+            && self.core.all_workspace_layouts() != prev_layouts
         {
             self.persist_workspace_layouts();
         }

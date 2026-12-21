@@ -4,56 +4,55 @@
 
 use crate::effect::Effect;
 use crate::geometry::WindowId;
+use crate::output::WorkspaceKey;
 use crate::state::{CompositorState, MAX_MODAL_ANCESTOR_HOPS, WindowState};
 
 use super::ctx::ReduceCtx;
 use super::window_modes;
 
 pub(crate) fn handle_focus_window(ctx: &mut ReduceCtx<'_, '_>, id: WindowId) {
-    let Some(ws) = ctx
+    let Some(key) = ctx
         .state
         .windows
         .get(&id)
         .filter(|w| !w.stashed)
-        .map(|w| w.workspace)
+        .map(WindowState::workspace_key)
     else {
         return;
     };
-    if !ctx.state.is_workspace_visible(ws) {
+    if !ctx.state.is_workspace_key_visible(key) {
         return;
     }
-    if let Some(out_id) = ctx.state.output_displaying_workspace(ws)
-        && out_id != ctx.state.focused_output
-    {
-        ctx.state.focused_output = out_id;
+    if key.output != ctx.state.focused_output {
+        ctx.state.focused_output = key.output;
         ctx.state.sync_focused_output_cache();
         ctx.effects
-            .push(Effect::OutputFocusChanged { output: out_id });
+            .push(Effect::OutputFocusChanged { output: key.output });
     }
     ctx.state.focused = Some(id);
     ctx.check_obstructing_visibility = true;
 }
 
 pub(crate) fn handle_switch_floating_tiling_focus(ctx: &mut ReduceCtx<'_, '_>) {
-    let ws = ctx.state.active_workspace;
+    let key = ctx.state.focused_workspace_key();
     let currently_floating = ctx
         .state
         .focused
         .and_then(|id| ctx.state.windows.get(&id))
         .is_some_and(|w| !w.stashed && w.floating);
     let want_floating = !currently_floating;
-    if let Some(next) = find_layer_focus_target(ctx.state, ws, want_floating) {
+    if let Some(next) = find_layer_focus_target(ctx.state, key, want_floating) {
         ctx.state.focused = Some(next);
     }
 }
 
 fn find_layer_focus_target(
     state: &CompositorState,
-    ws: u32,
+    key: WorkspaceKey,
     want_floating: bool,
 ) -> Option<WindowId> {
     let matches_layer = |id: &WindowId| {
-        is_active_on_ws(state, id, ws)
+        is_active_on_key(state, id, key)
             && state
                 .windows
                 .get(id)
@@ -65,7 +64,7 @@ fn find_layer_focus_target(
         &state.last_tiled_focus
     };
     last_map
-        .get(&ws)
+        .get(&key)
         .copied()
         .filter(matches_layer)
         .or_else(|| state.order.iter().copied().find(matches_layer))
@@ -76,23 +75,23 @@ pub(crate) fn is_modal_descendant_of(
     child: WindowId,
     ancestor: WindowId,
 ) -> bool {
-    let Some(ws) = state.windows.get(&child).map(|w| w.workspace) else {
+    let Some(key) = state.windows.get(&child).map(WindowState::workspace_key) else {
         return false;
     };
-    find_modal_ancestor(state, child, ws, |w| w.id == ancestor).is_some()
+    find_modal_ancestor(state, child, key, |w| w.id == ancestor).is_some()
 }
 
 fn find_modal_ancestor(
     state: &CompositorState,
     child: WindowId,
-    ws: u32,
+    key: WorkspaceKey,
     pred: impl Fn(&WindowState) -> bool,
 ) -> Option<WindowId> {
     let mut cur = child;
     for _ in 0..MAX_MODAL_ANCESTOR_HOPS {
         let &parent = state.modal_parents.get(&cur)?;
         let pwin = state.windows.get(&parent)?;
-        if pwin.workspace != ws {
+        if pwin.workspace_key() != key {
             return None;
         }
         if pred(pwin) {
@@ -103,17 +102,17 @@ fn find_modal_ancestor(
     None
 }
 
-fn is_other_active_on_ws(win: &WindowState, focused_id: WindowId, ws: u32) -> bool {
-    !win.stashed && win.workspace == ws && win.id != focused_id
+fn is_other_active_on_key(win: &WindowState, focused_id: WindowId, key: WorkspaceKey) -> bool {
+    !win.stashed && win.workspace_key() == key && win.id != focused_id
 }
 
 fn is_obstructing_fullscreen(
     state: &CompositorState,
     win: &WindowState,
     focused_id: WindowId,
-    ws: u32,
+    key: WorkspaceKey,
 ) -> bool {
-    if !is_other_active_on_ws(win, focused_id, ws) {
+    if !is_other_active_on_key(win, focused_id, key) {
         return false;
     }
     win.fullscreen && !is_modal_descendant_of(state, focused_id, win.id)
@@ -123,11 +122,11 @@ fn exit_obstructing_fullscreen_for_focus(
     state: &mut CompositorState,
     focused_id: WindowId,
 ) -> bool {
-    let Some((ws, is_fullscreen)) = state
+    let Some((key, is_fullscreen)) = state
         .windows
         .get(&focused_id)
         .filter(|w| !w.stashed)
-        .map(|w| (w.workspace, w.fullscreen))
+        .map(|w| (w.workspace_key(), w.fullscreen))
     else {
         return false;
     };
@@ -137,7 +136,7 @@ fn exit_obstructing_fullscreen_for_focus(
     let to_exit: Vec<WindowId> = state
         .windows
         .values()
-        .filter(|w| is_obstructing_fullscreen(state, w, focused_id, ws))
+        .filter(|w| is_obstructing_fullscreen(state, w, focused_id, key))
         .map(|w| w.id)
         .collect();
     if to_exit.is_empty() {
@@ -148,8 +147,8 @@ fn exit_obstructing_fullscreen_for_focus(
             .windows
             .entry(id)
             .and_modify(|win| win.fullscreen = false);
-        if state.last_fullscreen_focus.get(&ws) == Some(&id) {
-            state.last_fullscreen_focus.remove(&ws);
+        if state.last_fullscreen_focus.get(&key) == Some(&id) {
+            state.last_fullscreen_focus.remove(&key);
         }
     }
     true
@@ -158,10 +157,10 @@ fn exit_obstructing_fullscreen_for_focus(
 fn is_obstructing_maximized(
     win: &WindowState,
     focused_id: WindowId,
-    ws: u32,
+    key: WorkspaceKey,
     focused_is_maximized: bool,
 ) -> bool {
-    if !is_other_active_on_ws(win, focused_id, ws) {
+    if !is_other_active_on_key(win, focused_id, key) {
         return false;
     }
     if !win.maximized || win.fullscreen {
@@ -171,19 +170,19 @@ fn is_obstructing_maximized(
 }
 
 fn exit_obstructing_maximized_for_focus(state: &mut CompositorState, focused_id: WindowId) -> bool {
-    let Some((ws, skip, is_maximized)) = state.windows.get(&focused_id).map(|w| {
+    let Some((key, skip, is_maximized)) = state.windows.get(&focused_id).map(|w| {
         let skip = w.fullscreen || w.floating;
-        (w.workspace, skip, w.maximized)
+        (w.workspace_key(), skip, w.maximized)
     }) else {
         return false;
     };
-    if skip || state.is_workspace_floating_layout(ws) {
+    if skip || state.is_workspace_key_floating_layout(key) {
         return false;
     }
     let to_exit: Vec<WindowId> = state
         .windows
         .values()
-        .filter(|w| is_obstructing_maximized(w, focused_id, ws, is_maximized))
+        .filter(|w| is_obstructing_maximized(w, focused_id, key, is_maximized))
         .map(|w| w.id)
         .collect();
     let mut changed = false;
@@ -202,8 +201,8 @@ pub(crate) fn exit_obstructing_visibility_for_focus(
     exited_fs || exited_max
 }
 
-pub(crate) fn record_focus_history(state: &mut CompositorState, ws: u32, id: WindowId) {
-    let stack = state.workspace_focus_history.entry(ws).or_default();
+pub(crate) fn record_focus_history(state: &mut CompositorState, key: WorkspaceKey, id: WindowId) {
+    let stack = state.workspace_focus_history.entry(key).or_default();
     if stack.last() == Some(&id) {
         return;
     }
@@ -218,11 +217,11 @@ pub(crate) fn prune_window_from_focus_history(state: &mut CompositorState, id: W
     });
 }
 
-fn is_active_on_ws(state: &CompositorState, id: &WindowId, ws: u32) -> bool {
+fn is_active_on_key(state: &CompositorState, id: &WindowId, key: WorkspaceKey) -> bool {
     state
         .windows
         .get(id)
-        .is_some_and(|w| !w.stashed && w.workspace == ws)
+        .is_some_and(|w| !w.stashed && w.workspace_key() == key)
 }
 
 fn is_floating_or_maximized(state: &CompositorState, id: WindowId) -> bool {
@@ -243,29 +242,30 @@ fn is_window_fullscreen(state: &CompositorState, id: WindowId) -> bool {
         .is_some_and(|w| !w.stashed && w.fullscreen)
 }
 
-pub(crate) fn mru_focus_on_workspace(state: &CompositorState, ws: u32) -> Option<WindowId> {
+pub(crate) fn mru_focus_on_key(state: &CompositorState, key: WorkspaceKey) -> Option<WindowId> {
     state
         .workspace_focus_history
-        .get(&ws)?
+        .get(&key)?
         .iter()
         .rev()
         .copied()
-        .find(|id| is_active_on_ws(state, id, ws))
+        .find(|id| is_active_on_key(state, id, key))
 }
 
 fn preferred_by_predicate(
     state: &CompositorState,
-    ws: u32,
+    key: WorkspaceKey,
     hint: Option<WindowId>,
     pred: impl Fn(&WindowState) -> bool,
 ) -> Option<WindowId> {
-    let matches =
-        |id: &WindowId| is_active_on_ws(state, id, ws) && state.windows.get(id).is_some_and(&pred);
+    let matches = |id: &WindowId| {
+        is_active_on_key(state, id, key) && state.windows.get(id).is_some_and(&pred)
+    };
     hint.filter(matches)
         .or_else(|| {
             state
                 .workspace_focus_history
-                .get(&ws)?
+                .get(&key)?
                 .iter()
                 .rev()
                 .copied()
@@ -274,37 +274,37 @@ fn preferred_by_predicate(
         .or_else(|| state.order.iter().rev().copied().find(matches))
 }
 
-pub(crate) fn preferred_fullscreen_on_workspace(
+pub(crate) fn preferred_fullscreen_on_key(
     state: &CompositorState,
-    ws: u32,
+    key: WorkspaceKey,
 ) -> Option<WindowId> {
-    let hint = state.last_fullscreen_focus.get(&ws).copied();
-    preferred_by_predicate(state, ws, hint, |w| w.fullscreen)
+    let hint = state.last_fullscreen_focus.get(&key).copied();
+    preferred_by_predicate(state, key, hint, |w| w.fullscreen)
 }
 
-pub(crate) fn preferred_maximized_tiled_on_workspace(
+pub(crate) fn preferred_maximized_tiled_on_key(
     state: &CompositorState,
-    ws: u32,
+    key: WorkspaceKey,
 ) -> Option<WindowId> {
-    let hint = state.last_maximized_focus.get(&ws).copied();
-    preferred_by_predicate(state, ws, hint, is_maximized_tiled)
+    let hint = state.last_maximized_focus.get(&key).copied();
+    preferred_by_predicate(state, key, hint, is_maximized_tiled)
 }
 
 pub(crate) fn resolve_focus_after_loss(
     state: &CompositorState,
-    ws: u32,
+    key: WorkspaceKey,
     plugin_suggested: Option<WindowId>,
 ) -> Option<WindowId> {
-    let valid_suggestion = plugin_suggested.filter(|fid| is_active_on_ws(state, fid, ws));
-    if let Some(fs_id) = preferred_fullscreen_on_workspace(state, ws) {
+    let valid_suggestion = plugin_suggested.filter(|fid| is_active_on_key(state, fid, key));
+    if let Some(fs_id) = preferred_fullscreen_on_key(state, key) {
         return pick_fullscreen_after_loss(state, valid_suggestion, fs_id);
     }
-    if let Some(max_target) = resolve_maximized_focus_after_loss(state, ws, valid_suggestion) {
+    if let Some(max_target) = resolve_maximized_focus_after_loss(state, key, valid_suggestion) {
         return Some(max_target);
     }
     valid_suggestion
-        .or_else(|| mru_focus_on_workspace(state, ws))
-        .or_else(|| state.workspace_window_order(ws).last().copied())
+        .or_else(|| mru_focus_on_key(state, key))
+        .or_else(|| state.workspace_window_order_for_key(key).last().copied())
 }
 
 fn pick_fullscreen_after_loss(
@@ -320,19 +320,18 @@ fn pick_fullscreen_after_loss(
 
 fn resolve_maximized_focus_after_loss(
     state: &CompositorState,
-    ws: u32,
+    key: WorkspaceKey,
     valid_suggestion: Option<WindowId>,
 ) -> Option<WindowId> {
-    if state.is_workspace_floating_layout(ws) {
+    if state.is_workspace_key_floating_layout(key) {
         return None;
     }
-    let max_id = preferred_maximized_tiled_on_workspace(state, ws)?;
+    let max_id = preferred_maximized_tiled_on_key(state, key)?;
     if let Some(fid) = valid_suggestion.filter(|&id| is_floating_or_maximized(state, id)) {
         return Some(fid);
     }
     if valid_suggestion.is_none() {
-        let mru_floating =
-            mru_focus_on_workspace(state, ws).filter(|&id| is_window_floating(state, id));
+        let mru_floating = mru_focus_on_key(state, key).filter(|&id| is_window_floating(state, id));
         if let Some(mru_id) = mru_floating {
             return Some(mru_id);
         }
@@ -340,67 +339,76 @@ fn resolve_maximized_focus_after_loss(
     Some(max_id)
 }
 
-pub(crate) fn top_fullscreen_on_workspace(state: &CompositorState, ws: u32) -> Option<WindowId> {
-    if let Some(fid) = state.focused.filter(|id| is_active_on_ws(state, id, ws)) {
+pub(crate) fn top_fullscreen_on_key(
+    state: &CompositorState,
+    key: WorkspaceKey,
+) -> Option<WindowId> {
+    if let Some(fid) = state.focused.filter(|id| is_active_on_key(state, id, key)) {
         if is_window_fullscreen(state, fid) {
             return Some(fid);
         }
-        if let Some(ancestor) = find_modal_ancestor(state, fid, ws, |w| w.fullscreen) {
+        if let Some(ancestor) = find_modal_ancestor(state, fid, key, |w| w.fullscreen) {
             return Some(ancestor);
         }
     }
-    preferred_fullscreen_on_workspace(state, ws)
+    preferred_fullscreen_on_key(state, key)
 }
 
 fn is_maximized_tiled(w: &WindowState) -> bool {
     w.maximized && !w.fullscreen && !w.floating
 }
 
-pub(crate) fn top_maximized_tiled_on_workspace(
+pub(crate) fn top_maximized_tiled_on_key(
     state: &CompositorState,
-    ws: u32,
+    key: WorkspaceKey,
 ) -> Option<WindowId> {
-    let focused_on_ws = state
-        .focused
-        .filter(|id| state.windows.get(id).is_some_and(|w| w.workspace == ws));
-    if let Some(fid) = focused_on_ws {
+    let focused_on_key = state.focused.filter(|id| {
+        state
+            .windows
+            .get(id)
+            .is_some_and(|w| w.workspace_key() == key)
+    });
+    if let Some(fid) = focused_on_key {
         if state.windows.get(&fid).is_some_and(is_maximized_tiled) {
             return Some(fid);
         }
-        if let Some(ancestor) = find_modal_ancestor(state, fid, ws, is_maximized_tiled) {
+        if let Some(ancestor) = find_modal_ancestor(state, fid, key, is_maximized_tiled) {
             return Some(ancestor);
         }
     }
-    preferred_maximized_tiled_on_workspace(state, ws)
+    preferred_maximized_tiled_on_key(state, key)
 }
 
-pub(crate) fn resolve_focus_for_workspace(state: &CompositorState, ws: u32) -> Option<WindowId> {
-    preferred_fullscreen_on_workspace(state, ws)
-        .or_else(|| resolve_maximized_focus_for_workspace(state, ws))
-        .or_else(|| mru_focus_on_workspace(state, ws))
+pub(crate) fn resolve_focus_for_key(
+    state: &CompositorState,
+    key: WorkspaceKey,
+) -> Option<WindowId> {
+    preferred_fullscreen_on_key(state, key)
+        .or_else(|| resolve_maximized_focus_for_key(state, key))
+        .or_else(|| mru_focus_on_key(state, key))
         .or_else(|| {
             state
                 .last_tiled_focus
-                .get(&ws)
+                .get(&key)
                 .copied()
-                .filter(|id| is_active_on_ws(state, id, ws))
+                .filter(|id| is_active_on_key(state, id, key))
         })
         .or_else(|| {
             state
                 .last_floating_focus
-                .get(&ws)
+                .get(&key)
                 .copied()
-                .filter(|id| is_active_on_ws(state, id, ws))
+                .filter(|id| is_active_on_key(state, id, key))
         })
-        .or_else(|| state.workspace_window_order(ws).last().copied())
+        .or_else(|| state.workspace_window_order_for_key(key).last().copied())
 }
 
-fn resolve_maximized_focus_for_workspace(state: &CompositorState, ws: u32) -> Option<WindowId> {
-    if state.is_workspace_floating_layout(ws) {
+fn resolve_maximized_focus_for_key(state: &CompositorState, key: WorkspaceKey) -> Option<WindowId> {
+    if state.is_workspace_key_floating_layout(key) {
         return None;
     }
-    let max_id = preferred_maximized_tiled_on_workspace(state, ws)?;
+    let max_id = preferred_maximized_tiled_on_key(state, key)?;
     let mru_override =
-        mru_focus_on_workspace(state, ws).filter(|&id| is_floating_or_maximized(state, id));
+        mru_focus_on_key(state, key).filter(|&id| is_floating_or_maximized(state, id));
     Some(mru_override.unwrap_or(max_id))
 }

@@ -27,7 +27,14 @@ impl RealHostBridge {
 
             "switch_workspace" => self.switch_workspace(&params),
             "cycle_layout" => {
-                self.dispatcher.dispatch(ShellAction::CycleLayout);
+                if let Some(output_name) =
+                    extract_str(&params, &["output", "output_name", "monitor"])
+                {
+                    self.dispatcher
+                        .dispatch(ShellAction::CycleLayoutOnOutput(output_name.to_owned()));
+                } else {
+                    self.dispatcher.dispatch(ShellAction::CycleLayout);
+                }
                 Ok(json!({"ok":true}))
             }
             "set_layout" => self.set_layout(&params),
@@ -77,8 +84,16 @@ impl RealHostBridge {
             .ok_or_else(|| {
                 HostError::InvalidArgument("switch_workspace requires workspace id".to_owned())
             })?;
-        self.dispatcher
-            .dispatch(ShellAction::SwitchWorkspace(ws_id));
+        if let Some(output_name) = extract_str(params, &["output", "output_name", "monitor"]) {
+            self.dispatcher
+                .dispatch(ShellAction::SwitchWorkspaceOnOutput {
+                    output_name: output_name.to_owned(),
+                    workspace_id: ws_id,
+                });
+        } else {
+            self.dispatcher
+                .dispatch(ShellAction::SwitchWorkspace(ws_id));
+        }
         Ok(json!({ "ok": true, "workspace": ws_id }))
     }
 
@@ -87,8 +102,15 @@ impl RealHostBridge {
             extract_str(params, &["layout", "layout_id", "name", "id"]).ok_or_else(|| {
                 HostError::InvalidArgument("set_layout requires layout name".to_owned())
             })?;
-        self.dispatcher
-            .dispatch(ShellAction::SetLayout(layout.to_owned()));
+        if let Some(output_name) = extract_str(params, &["output", "output_name", "monitor"]) {
+            self.dispatcher.dispatch(ShellAction::SetLayoutOnOutput {
+                output_name: output_name.to_owned(),
+                layout_id: layout.to_owned(),
+            });
+        } else {
+            self.dispatcher
+                .dispatch(ShellAction::SetLayout(layout.to_owned()));
+        }
         Ok(json!({ "ok": true, "layout": layout }))
     }
 

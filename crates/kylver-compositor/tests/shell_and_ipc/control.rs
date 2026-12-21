@@ -63,8 +63,8 @@ fn check_initial_status(sock: &Path) {
     };
     let snap: CompositorSnapshot =
         serde_json::from_value(status_val).expect("parse CompositorSnapshot");
-    assert_eq!(snap.active_workspace, 1);
-    assert_eq!(snap.active_layout, "kylver.master");
+    assert_eq!(snap.outputs[0].active_workspace, 1);
+    assert_eq!(snap.outputs[0].active_layout, "kylver.master");
     assert!(!snap.shell_connected);
     assert!(snap.windows.is_empty());
     check_output(&snap);
@@ -77,7 +77,14 @@ fn check_output(snap: &CompositorSnapshot) {
 
 fn switch_workspace(sock: &Path) {
     // SwitchWorkspace
-    let sw = send_request(sock, &ControlRequest::SwitchWorkspace { id: 3 }).expect("switch ws");
+    let sw = send_request(
+        sock,
+        &ControlRequest::SwitchWorkspace {
+            id: 3,
+            output: None,
+        },
+    )
+    .expect("switch ws");
     assert!(sw.is_ok());
     let status_after_ws = send_request(sock, &ControlRequest::Status).expect("status after ws");
     let ControlResponse::Ok {
@@ -87,11 +94,11 @@ fn switch_workspace(sock: &Path) {
         panic!("expected status Ok");
     };
     let snap: CompositorSnapshot = serde_json::from_value(val).expect("snapshot");
-    assert_eq!(snap.active_workspace, 3);
+    assert_eq!(snap.outputs[0].active_workspace, 3);
 }
 
 fn assert_layout(sock: &Path, label: &str, expected: &str) {
-    let get_resp = send_request(sock, &ControlRequest::LayoutGet).expect(label);
+    let get_resp = send_request(sock, &ControlRequest::LayoutGet { output: None }).expect(label);
     let ControlResponse::Ok {
         data: Some(get_val),
         ..
@@ -117,7 +124,8 @@ fn exercise_layouts(sock: &Path) {
     assert!(layouts.contains(&"kylver.master".to_owned()));
     assert!(layouts.contains(&"kylver.dwindle".to_owned()));
 
-    let cycle_resp = send_request(sock, &ControlRequest::LayoutCycle).expect("layout cycle");
+    let cycle_resp =
+        send_request(sock, &ControlRequest::LayoutCycle { output: None }).expect("layout cycle");
     assert!(cycle_resp.is_ok());
     assert_layout(sock, "layout get", "kylver.dwindle");
     for (id, label, get_label, expected) in [
@@ -135,8 +143,14 @@ fn exercise_layouts(sock: &Path) {
             "kylver.master",
         ),
     ] {
-        let response =
-            send_request(sock, &ControlRequest::LayoutSet { id: id.to_owned() }).expect(label);
+        let response = send_request(
+            sock,
+            &ControlRequest::LayoutSet {
+                id: id.to_owned(),
+                output: None,
+            },
+        )
+        .expect(label);
         assert!(response.is_ok());
         assert_layout(sock, get_label, expected);
     }
@@ -144,6 +158,7 @@ fn exercise_layouts(sock: &Path) {
         sock,
         &ControlRequest::LayoutSet {
             id: "bogus".to_owned(),
+            output: None,
         },
     )
     .expect("bogus layout response");

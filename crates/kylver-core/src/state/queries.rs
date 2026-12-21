@@ -7,20 +7,19 @@ use std::collections::BTreeMap;
 
 use crate::geometry::{Rect, WindowId};
 use crate::layout_engine::{LayoutInput, LayoutWindow};
-use crate::output::OutputId;
+use crate::output::{OutputId, WorkspaceKey};
 
 use super::{CompositorState, WindowState};
 
-/// Query parameters for locating a tiled drop-target slot on a workspace.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct TiledSlotQuery {
-    pub(crate) workspace: u32,
+    pub(crate) key: WorkspaceKey,
     pub(crate) pointer: (f32, f32),
     pub(crate) exclude: WindowId,
 }
 
-fn is_active_tiled_on_workspace(win: &WindowState, workspace: u32) -> bool {
-    !win.stashed && win.workspace == workspace && !win.floating
+fn is_active_tiled_on_key(win: &WindowState, key: WorkspaceKey) -> bool {
+    !win.stashed && win.workspace_key() == key && !win.floating
 }
 
 fn build_layout_window(
@@ -62,21 +61,17 @@ fn has_positive_extent(rect: Rect) -> bool {
 }
 
 impl CompositorState {
-    /// Returns all currently visible windows across all independent outputs ordered by ascending
-    /// `z_index` (back-to-front for rendering).
     #[must_use]
     pub fn windows_back_to_front(&self) -> Vec<&WindowState> {
         let mut list: Vec<&WindowState> = self
             .windows
             .values()
-            .filter(|w| !w.stashed && self.is_workspace_visible(w.workspace))
+            .filter(|w| !w.stashed && self.is_workspace_key_visible(w.workspace_key()))
             .collect();
         list.sort_by_key(|w| (w.desired_pose.z_index, w.id));
         list
     }
 
-    /// Returns all visible windows on `output`'s active workspace ordered by ascending `z_index`
-    /// (back-to-front for per-output rendering).
     #[must_use]
     pub fn windows_back_to_front_on_output(&self, output: OutputId) -> Vec<&WindowState> {
         let Some(out) = self.outputs.get(&output) else {
@@ -85,40 +80,44 @@ impl CompositorState {
         if !out.is_independent() {
             return Vec::new();
         }
-        let ws = out.active_workspace;
+        let key = WorkspaceKey::new(output, out.active_workspace);
         let mut list: Vec<&WindowState> = self
             .windows
             .values()
-            .filter(|w| !w.stashed && w.workspace == ws)
+            .filter(|w| !w.stashed && w.workspace_key() == key)
             .collect();
         list.sort_by_key(|w| (w.desired_pose.z_index, w.id));
         list
     }
 
-    /// Returns ordered window IDs belonging to the currently active workspace.
     #[must_use]
     pub fn active_workspace_window_order(&self) -> Vec<WindowId> {
-        self.workspace_window_order(self.active_workspace)
+        self.workspace_window_order_for_key(self.focused_workspace_key())
     }
 
-    /// Returns ordered non-stashed window IDs belonging to `workspace`.
     #[must_use]
-    pub fn workspace_window_order(&self, workspace: u32) -> Vec<WindowId> {
+    pub fn workspace_window_order_for_key(&self, key: WorkspaceKey) -> Vec<WindowId> {
         self.order
             .iter()
             .copied()
             .filter(|id| {
                 self.windows
                     .get(id)
-                    .is_some_and(|w| !w.stashed && w.workspace == workspace)
+                    .is_some_and(|w| !w.stashed && w.workspace_key() == key)
             })
             .collect()
     }
 
-    /// Hit-tests visible windows front-to-back against a global logical pointer position.
-    ///
-    /// When global overview mode is active, hit-tests all currently matched overview window cards
-    /// (`overview.items`) front-to-back after applying `(overview.camera_x, overview.camera_y)`.
+    #[must_use]
+    pub fn workspace_window_order_on(&self, output: OutputId, workspace: u32) -> Vec<WindowId> {
+        self.workspace_window_order_for_key(WorkspaceKey::new(output, workspace))
+    }
+
+    #[must_use]
+    pub fn workspace_window_order(&self, workspace: u32) -> Vec<WindowId> {
+        self.workspace_window_order_on(self.focused_output, workspace)
+    }
+
     #[must_use]
     pub fn window_at(&self, px: f32, py: f32) -> Option<(WindowId, f32, f32)> {
         if self.overview.active {
@@ -144,26 +143,25 @@ impl CompositorState {
         hit_test_windows_front_to_back(&list, camera_pointer)
     }
 
-    /// Builds an output-local [`LayoutInput`] snapshot for all windows on the focused output's
-    /// active workspace (both tiled and pinned floating so `.luau` layouts own focus and z-index
-    /// behavior).
     #[must_use]
     pub fn layout_input(&self) -> LayoutInput {
-        self.layout_input_for_workspace(self.active_workspace)
+        self.layout_input_for_key(self.focused_workspace_key())
     }
 
-    /// Builds an output-local [`LayoutInput`] snapshot for all windows on `workspace` (both tiled
-    /// and pinned floating so `.luau` layouts own focus and z-index behavior), sized to its owning
-    /// output's logical dimensions and insets.
     #[must_use]
     pub fn layout_input_for_workspace(&self, workspace: u32) -> LayoutInput {
-        let origin = self.output_layout_origin(workspace);
+        self.layout_input_for_key(WorkspaceKey::new(self.focused_output, workspace))
+    }
+
+    #[must_use]
+    pub fn layout_input_for_key(&self, key: WorkspaceKey) -> LayoutInput {
+        let origin = self.output_layout_origin_for_output(key.output);
         let mut windows = Vec::new();
         for &id in &self.order {
             let Some(win) = self.windows.get(&id) else {
                 continue;
             };
-            if win.stashed || win.workspace != workspace {
+            if win.stashed || win.workspace_key() != key {
                 continue;
             }
             let order = windows.len();
@@ -177,26 +175,26 @@ impl CompositorState {
         let focused = self.focused.filter(|id| {
             self.windows
                 .get(id)
-                .is_some_and(|w| !w.stashed && w.workspace == workspace)
+                .is_some_and(|w| !w.stashed && w.workspace_key() == key)
         });
-        let (output_size, top_inset) = self.workspace_output_metrics(workspace);
+        let (output_size, top_inset) = self.output_metrics(key.output);
         LayoutInput {
-            workspace,
-            layout_id: self.workspace_layout_id(workspace).to_owned(),
+            workspace: key.engine_id(),
+            layout_id: self.workspace_layout_id_for_key(key).to_owned(),
             output_size,
             top_inset,
             outer_gap: self.outer_gap,
             inner_gap: self.inner_gap,
-            master_ratio: self.workspace_master_ratio(workspace),
+            master_ratio: self.workspace_master_ratio_for_key(key),
             focused,
             windows,
         }
     }
 
-    pub(crate) fn tiled_window_count_on(&self, workspace: u32) -> usize {
+    pub(crate) fn tiled_window_count_on_key(&self, key: WorkspaceKey) -> usize {
         self.windows
             .values()
-            .filter(|w| is_active_tiled_on_workspace(w, workspace))
+            .filter(|w| is_active_tiled_on_key(w, key))
             .count()
     }
 
@@ -227,7 +225,7 @@ impl CompositorState {
             let rect = snapshot
                 .and_then(|map| map.get(&id).copied())
                 .unwrap_or(win.tiled_rect);
-            if is_active_tiled_on_workspace(win, query.workspace)
+            if is_active_tiled_on_key(win, query.key)
                 && rect.contains(query.pointer.0, query.pointer.1)
             {
                 return Some(id);

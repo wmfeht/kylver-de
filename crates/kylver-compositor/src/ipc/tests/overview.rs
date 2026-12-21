@@ -205,6 +205,7 @@ fn layout_command(state: &mut KylverState) {
         ControlRequest::LayoutCommand {
             command: "set_column_width".to_owned(),
             args: BTreeMap::from([("spec".to_owned(), json!("+10%"))]),
+            output: None,
         },
     ) else {
         panic!("expected immediate Ok response for valid LayoutCommand");
@@ -223,6 +224,7 @@ fn layout_command(state: &mut KylverState) {
         ControlRequest::LayoutCommand {
             command: "   ".to_owned(),
             args: BTreeMap::new(),
+            output: None,
         },
     ) else {
         panic!("expected immediate Err response for empty LayoutCommand");

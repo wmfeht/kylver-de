@@ -5,6 +5,7 @@
 use crate::geometry::{Rect, WindowId, WindowSizeHints};
 use crate::layout_contract::LayoutEvent;
 use crate::layout_engine::LayoutWindow;
+use crate::output::WorkspaceKey;
 use crate::state::{
     CompositorState, DWINDLE_LAYOUT_ID, MIN_WINDOW_HEIGHT, MasterRatioClamp, ResizeEdges,
     StackDividerGrab,
@@ -54,7 +55,7 @@ struct FloatingResizeRequest {
 #[derive(Debug, Clone, Copy)]
 struct TiledResizeRequest {
     id: WindowId,
-    workspace: u32,
+    key: WorkspaceKey,
     start_rect: Rect,
     delta: (f32, f32),
 }
@@ -159,9 +160,12 @@ pub(crate) fn clamp_stack_divider_upper_weight(req: StackDividerClamp) -> f32 {
 }
 
 pub(crate) fn handle_resize_focused(ctx: &mut ReduceCtx<'_, '_>, dx: f32, dy: f32) {
-    let ws = ctx.state.active_workspace;
-    let handled =
-        layout_apply::dispatch_layout_event(ctx, ws, &LayoutEvent::ResizeFocused { dx, dy });
+    let key = ctx.state.focused_workspace_key();
+    let handled = layout_apply::dispatch_layout_event_for_key(
+        ctx,
+        key,
+        &LayoutEvent::ResizeFocused { dx, dy },
+    );
     if handled {
         return;
     }
@@ -178,24 +182,24 @@ pub(crate) fn handle_resize_master(ctx: &mut ReduceCtx<'_, '_>, delta: f32) {
     if !delta.is_finite() {
         return;
     }
-    let ws = ctx.state.active_workspace;
-    let cur = ctx.state.workspace_master_ratio(ws);
+    let key = ctx.state.focused_workspace_key();
+    let cur = ctx.state.workspace_master_ratio_for_key(key);
     let effective_cur = ctx
         .state
         .clamp_master_ratio_for_size_hints(MasterRatioClamp {
-            workspace: ws,
+            key,
             current: cur,
             target: cur,
         });
     let next = ctx
         .state
         .clamp_master_ratio_for_size_hints(MasterRatioClamp {
-            workspace: ws,
+            key,
             current: effective_cur,
             target: effective_cur + delta,
         });
     if (next - cur).abs() > f32::EPSILON {
-        ctx.state.set_workspace_master_ratio(ws, next);
+        ctx.state.set_workspace_master_ratio_for_key(key, next);
         ctx.layout_dirty = true;
     }
 }
@@ -205,9 +209,9 @@ fn apply_keyboard_resize(state: &mut CompositorState, id: WindowId, delta: (f32,
     if !dx.is_finite() || !dy.is_finite() {
         return false;
     }
-    let Some((ws, start_rect, hints, floating)) = state.windows.get(&id).map(|w| {
+    let Some((key, start_rect, hints, floating)) = state.windows.get(&id).map(|w| {
         (
-            w.workspace,
+            w.workspace_key(),
             w.desired_pose.rect,
             w.size_hints.normalized(),
             w.floating,
@@ -216,7 +220,7 @@ fn apply_keyboard_resize(state: &mut CompositorState, id: WindowId, delta: (f32,
         return false;
     };
 
-    if floating || state.is_workspace_floating_layout(ws) {
+    if floating || state.is_workspace_key_floating_layout(key) {
         return apply_keyboard_resize_floating(
             state,
             FloatingResizeRequest {
@@ -227,14 +231,14 @@ fn apply_keyboard_resize(state: &mut CompositorState, id: WindowId, delta: (f32,
             },
         );
     }
-    if state.tiled_window_count_on(ws) <= 1 {
+    if state.tiled_window_count_on_key(key) <= 1 {
         return false;
     }
     apply_keyboard_resize_tiled(
         state,
         TiledResizeRequest {
             id,
-            workspace: ws,
+            key,
             start_rect,
             delta,
         },
@@ -268,11 +272,11 @@ fn apply_keyboard_resize_floating(state: &mut CompositorState, req: FloatingResi
 
 fn apply_keyboard_resize_tiled(state: &mut CompositorState, req: TiledResizeRequest) -> bool {
     let (dx, dy) = req.delta;
-    let (out_size, out_top_inset) = state.workspace_output_metrics(req.workspace);
+    let (out_size, out_top_inset) = state.output_metrics(req.key.output);
     let mut changed = false;
 
     if dx.abs() > f32::EPSILON {
-        changed |= apply_tiled_horizontal_keyboard_delta(state, req.workspace, out_size.width, dx);
+        changed |= apply_tiled_horizontal_keyboard_delta(state, req.key, out_size.width, dx);
     }
     if dy.abs() > f32::EPSILON {
         let usable_h = (out_size.height - out_top_inset - state.outer_gap * 2).max(1);
@@ -283,27 +287,27 @@ fn apply_keyboard_resize_tiled(state: &mut CompositorState, req: TiledResizeRequ
 
 fn apply_tiled_horizontal_keyboard_delta(
     state: &mut CompositorState,
-    ws: u32,
+    key: WorkspaceKey,
     out_width: i32,
     dx: f32,
 ) -> bool {
     let usable_w = (out_width - state.outer_gap * 2).max(1);
     let avail_w = (usable_w - state.inner_gap).max(2) as f32;
-    let cur = state.workspace_master_ratio(ws);
+    let cur = state.workspace_master_ratio_for_key(key);
     let effective_cur = state.clamp_master_ratio_for_size_hints(MasterRatioClamp {
-        workspace: ws,
+        key,
         current: cur,
         target: cur,
     });
     let next = state.clamp_master_ratio_for_size_hints(MasterRatioClamp {
-        workspace: ws,
+        key,
         current: effective_cur,
         target: effective_cur + dx / avail_w,
     });
     if (next - cur).abs() <= f32::EPSILON {
         return false;
     }
-    state.set_workspace_master_ratio(ws, next);
+    state.set_workspace_master_ratio_for_key(key, next);
     true
 }
 
@@ -373,11 +377,11 @@ pub(super) fn stack_divider_height(
     usable_h: i32,
 ) -> f32 {
     if let Some(upper) = state.windows.get(&div.upper)
-        && state.workspace_layout_id(upper.workspace) == DWINDLE_LAYOUT_ID
+        && state.workspace_layout_id_for_key(upper.workspace_key()) == DWINDLE_LAYOUT_ID
     {
         // Dwindle splits the remaining region, not an evenly stacked column.
         // Its lower subtree reaches the bottom of the usable workspace.
-        let area = state.usable_rect_for_workspace(upper.workspace);
+        let area = state.usable_rect_for_key(upper.workspace_key());
         let bottom = area.y + area.height - state.outer_gap as f32;
         return (bottom - upper.desired_pose.rect.y - state.inner_gap as f32).max(2.0);
     }
@@ -423,9 +427,9 @@ pub(crate) fn compute_stack_divider_grab(
     start_rect: Rect,
     pointer_y: f32,
 ) -> Option<StackDividerGrab> {
-    let ws = state.windows.get(&window)?.workspace;
+    let key = state.windows.get(&window)?.workspace_key();
     let tiled: Vec<LayoutWindow> = state
-        .layout_input_for_workspace(ws)
+        .layout_input_for_key(key)
         .windows
         .into_iter()
         .filter(|w| !w.floating)
@@ -436,7 +440,7 @@ pub(crate) fn compute_stack_divider_grab(
     }
     let stack = &tiled[1..];
     let stack_idx = stack.iter().position(|w| w.id == window)?;
-    if state.workspace_layout_id(ws) == DWINDLE_LAYOUT_ID {
+    if state.workspace_layout_id_for_key(key) == DWINDLE_LAYOUT_ID {
         return dwindle_divider(state, stack, stack_idx, pointer_y);
     }
     let (upper_idx, lower_idx) = select_stack_pair(stack_idx, stack.len(), start_rect, pointer_y);

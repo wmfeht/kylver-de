@@ -363,6 +363,37 @@ impl KylverState {
         Ok(resolved)
     }
 
+    pub fn set_layout_on_output(
+        &mut self,
+        output: kylver_core::OutputId,
+        layout_id: &str,
+    ) -> Result<String, String> {
+        let needle = layout_id.trim();
+        if needle.is_empty() {
+            return Err("layout name must not be empty".to_owned());
+        }
+        let available = self.core.available_layouts();
+        let resolved = available
+            .iter()
+            .find(|id| id.eq_ignore_ascii_case(needle))
+            .or_else(|| {
+                let prefixed = format!("kylver.{needle}");
+                available
+                    .iter()
+                    .find(|id| id.eq_ignore_ascii_case(&prefixed))
+            })
+            .cloned()
+            .ok_or_else(|| format!("layout `{needle}` is not registered"))?;
+
+        if self.core.active_layout_id_on(output) != resolved {
+            self.dispatch(Action::SetWorkspaceLayoutOnOutput {
+                output,
+                layout_id: resolved.clone(),
+            });
+        }
+        Ok(resolved)
+    }
+
     /// Focuses window `id`, switching to its workspace first if needed. Returns `true` if the
     /// window exists and is not stashed.
     pub fn focus_window(&mut self, id: WindowId) -> bool {
@@ -400,14 +431,25 @@ impl KylverState {
         })
     }
 
-    /// Persists the current per-workspace layout map atomically to `~/.config/kylver/layouts.toml`.
     pub(super) fn persist_workspace_layouts(&self) {
         let Some(ref path) = self.workspace_layouts_path else {
             return;
         };
-        let cfg = WorkspaceLayoutConfig {
-            workspaces: self.core.workspace_layouts().clone(),
-        };
+        let mut cfg = WorkspaceLayoutConfig::load_from_path(path).unwrap_or_default();
+        let focused = self.core.focused_output();
+        cfg.workspaces = self.core.workspace_layouts_on(focused);
+        for (out_id, managed) in self.outputs.iter().map(|m| (m.id, m)) {
+            if !managed.is_independent() {
+                continue;
+            }
+            let ws_map = self.core.workspace_layouts_on(out_id);
+            if !ws_map.is_empty() || out_id != focused {
+                cfg.set_output_workspaces(
+                    kylver_tokens::MonitorSelector::by_connector(&managed.info.name),
+                    ws_map,
+                );
+            }
+        }
         if let Err(err) = cfg.save_atomic(path) {
             warn!(
                 path = %path.display(),
@@ -419,15 +461,31 @@ impl KylverState {
         }
     }
 
-    /// Reloads persisted per-workspace layout assignments from `layouts.toml`, if configured.
     pub fn reload_workspace_layouts(&mut self) {
         let Some(ref path) = self.workspace_layouts_path else {
             return;
         };
         match WorkspaceLayoutConfig::load_from_path(path) {
             Ok(cfg) => {
-                let resolved = cfg.resolve_against(self.core.available_layouts());
-                self.dispatch(Action::SetWorkspaceLayouts(resolved));
+                let available = self.core.available_layouts().to_vec();
+                let outputs: Vec<(kylver_core::OutputId, kylver_tokens::MonitorIdentity)> = self
+                    .outputs
+                    .iter()
+                    .filter(|m| m.is_independent())
+                    .map(|m| {
+                        let ident = self.core.output_identity(m.id).cloned().unwrap_or_else(|| {
+                            kylver_tokens::MonitorIdentity::connector_only(&m.info.name)
+                        });
+                        (m.id, ident)
+                    })
+                    .collect();
+                for (out_id, ident) in outputs {
+                    let resolved = cfg.resolve_for_output(&ident, None, &available);
+                    self.dispatch(Action::SetOutputWorkspaceLayouts {
+                        output: out_id,
+                        layouts: resolved,
+                    });
+                }
             }
             Err(err) => {
                 warn!(

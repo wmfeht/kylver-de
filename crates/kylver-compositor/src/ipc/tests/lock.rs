@@ -249,16 +249,21 @@ fn unlock(state: &mut KylverState) {
 
 fn desktop_requests(win_id: WindowId) -> Vec<ControlRequest> {
     vec![
-        ControlRequest::SwitchWorkspace { id: 2 },
+        ControlRequest::SwitchWorkspace {
+            id: 2,
+            output: None,
+        },
         ControlRequest::LayoutList,
-        ControlRequest::LayoutGet,
+        ControlRequest::LayoutGet { output: None },
         ControlRequest::LayoutSet {
             id: "kylver.master".to_owned(),
+            output: None,
         },
-        ControlRequest::LayoutCycle,
+        ControlRequest::LayoutCycle { output: None },
         ControlRequest::LayoutCommand {
             command: "swap".to_owned(),
             args: BTreeMap::new(),
+            output: None,
         },
         ControlRequest::Overview {
             action: OverviewAction::Toggle,

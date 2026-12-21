@@ -193,12 +193,12 @@ fn reposition_and_workspace_transfer_translate_live_and_saved_coordinates() {
         Some(Rect::new(-400.0, 240.0, 400.0, 300.0))
     );
 
-    // Moving a floating window to a workspace owned by a different output translates & clamps it.
+    // Moving a floating window to another output translates & clamps its rect into that output.
     let _ = reduce(
         &mut state,
-        Action::MoveWindowsToWorkspace {
-            windows: vec![w_norm],
-            workspace: 1,
+        Action::MoveWindowToOutput {
+            window: w_norm,
+            output: OutputId(1),
         },
     );
     let on_out1 = state.window(w_norm).expect("w_norm");
@@ -251,9 +251,18 @@ fn inset_clamping_survives_output_removal_and_adoption() {
         Some(Rect::new(60.0, 40.0, 300.0, 200.0))
     );
 
-    // Adding a new output 3 adopting existing workspace 2 translates its floating windows onto output 3.
+    // Adding a new output 3 with active_workspace 2 does not steal w_big from output 1; moving
+    // w_big to output 3 translates its floating rect onto output 3.
     let out3 = make_output(3, "HDMI-A-1", Rect::new(1920.0, 0.0, 1280.0, 720.0), 2);
     let _ = reduce(&mut state, Action::OutputAdded(out3));
+    assert_eq!(state.output_for_window(w_big), Some(OutputId(1)));
+    let _ = reduce(
+        &mut state,
+        Action::MoveWindowToOutput {
+            window: w_big,
+            output: OutputId(3),
+        },
+    );
     let adopted_big = state.window(w_big).expect("w_big");
     assert_eq!(
         adopted_big.floating_rect,

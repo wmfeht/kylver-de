@@ -302,7 +302,7 @@ impl KylverState {
         if self.core.is_locked() || self.core.is_overview_active() {
             return false;
         }
-        if !self.core.is_workspace_visible(check.win_ws) {
+        if !self.core.is_window_visible(check.id) {
             return false;
         }
         if check.was_focused_before_restore || check.focused == Some(check.id) {
@@ -401,7 +401,7 @@ impl KylverState {
             && self
                 .core
                 .window(pid)
-                .is_some_and(|w| self.core.is_workspace_visible(w.workspace))
+                .is_some_and(|w| self.core.is_workspace_key_visible(w.workspace_key()))
         {
             let target = self.topmost_modal_descendant(pid).unwrap_or(pid);
             self.dispatch(Action::FocusWindow { id: target });

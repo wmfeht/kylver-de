@@ -81,6 +81,7 @@ fn compositor_snapshot(snap: &ShellSnapshot) -> Value {
                 } else {
                     kylver_services::clamp_workspace_count(snap.config.workspace_count)
                 },
+                "workspace_switching": snap.compositor.workspace_switching().as_str(),
                 "workspaces": snap.compositor.workspaces(),
                 "active_workspace": snap.compositor.active_workspace(),
                 "outputs": snap.compositor.outputs(),

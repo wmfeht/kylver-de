@@ -137,7 +137,10 @@ fn formats_action_confirmations_and_errors() {
     };
     assert_eq!(
         format_response(
-            &ControlRequest::SwitchWorkspace { id: 5 },
+            &ControlRequest::SwitchWorkspace {
+                id: 5,
+                output: None,
+            },
             &empty_msg,
             false
         )

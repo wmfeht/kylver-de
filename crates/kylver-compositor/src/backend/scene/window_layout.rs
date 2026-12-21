@@ -75,7 +75,7 @@ fn fallback_isolated_pose(
 
 fn should_use_desired_isolated_pose(
     state: &KylverState,
-    win_workspace: u32,
+    win: &kylver_core::WindowState,
     output_id: OutputId,
 ) -> bool {
     let target_workspace = state
@@ -84,7 +84,7 @@ fn should_use_desired_isolated_pose(
         .map_or_else(|| state.core.active_workspace(), |o| o.active_workspace);
     let overview_active = overview_on_output(state, output_id);
     let sliding = is_sliding_output(state, output_id);
-    win_workspace != target_workspace || overview_active || sliding
+    win.output != output_id || win.workspace != target_workspace || overview_active || sliding
 }
 
 /// Resolves the canonical compositor-global logical [`WindowPose`] used for isolated single-window
@@ -100,7 +100,7 @@ pub(crate) fn resolve_isolated_window_pose(
     output_id: OutputId,
 ) -> Option<WindowPose> {
     let win = state.core.window(win_id)?;
-    if !should_use_desired_isolated_pose(state, win.workspace, output_id)
+    if !should_use_desired_isolated_pose(state, win, output_id)
         && let Some(vis) = state.visual_pose(win_id).filter(is_usable_visual_pose)
     {
         return Some(vis);
@@ -163,13 +163,13 @@ fn is_sliding_output(state: &KylverState, output_id: OutputId) -> bool {
 fn matches_output_workspace(
     state: &KylverState,
     query: VisibleWindowQuery,
-    win_workspace: u32,
+    win: &kylver_core::WindowState,
     outgoing: bool,
 ) -> bool {
-    if state.core.outputs().len() <= 1 || win_workspace == query.target_workspace {
+    if state.core.outputs().len() <= 1 {
         return true;
     }
-    outgoing && state.core.workspace_output(win_workspace) == query.output_id
+    win.output == query.output_id && (win.workspace == query.target_workspace || outgoing)
 }
 
 fn reconciler_entry_matches_output(
@@ -186,7 +186,7 @@ fn reconciler_entry_matches_output(
     if win.stashed && !allowed_in_overview {
         return false;
     }
-    allowed_in_overview || matches_output_workspace(state, query, win.workspace, entry.outgoing)
+    allowed_in_overview || matches_output_workspace(state, query, win, entry.outgoing)
 }
 
 fn collect_reconciler_windows(

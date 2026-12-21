@@ -76,7 +76,7 @@ fn snapshot_exposes_live_urgency_and_maximized_window_state() {
     });
 
     let snap = state.compositor_snapshot();
-    let ws1 = snap
+    let ws1 = snap.outputs[0]
         .workspaces
         .iter()
         .find(|w| w.id == 1)
@@ -103,7 +103,7 @@ fn snapshot_exposes_live_urgency_and_maximized_window_state() {
     state.dispatch(Action::FocusWindow { id: w1 });
     let cleared = state.compositor_snapshot();
     assert!(
-        !cleared
+        !cleared.outputs[0]
             .workspaces
             .iter()
             .find(|w| w.id == 1)
@@ -130,7 +130,7 @@ fn assert_workspaces(state: &KylverState, count: u32, ids: &[u32]) {
     let snapshot = state.compositor_snapshot();
     assert_eq!(snapshot.workspace_count, count);
     assert_eq!(
-        snapshot
+        snapshot.outputs[0]
             .workspaces
             .iter()
             .map(|ws| ws.id)
@@ -159,7 +159,7 @@ fn workspace_count_hot_reload_updates_snapshot_and_preserves_occupied_workspaces
     assert_workspaces(&state, 4, &[1, 2, 3, 4, 9]);
     let snap4 = state.compositor_snapshot();
     assert_eq!(
-        snap4
+        snap4.outputs[0]
             .workspaces
             .iter()
             .find(|ws| ws.id == 9)

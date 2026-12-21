@@ -88,6 +88,15 @@ impl KylverState {
         }
     }
 
+    pub fn set_workspace_switching(&mut self, mode: kylver_core::WorkspaceSwitchingMode) {
+        if self.core.workspace_switching() != mode {
+            self.dispatch(Action::SetWorkspaceSwitching(mode));
+            self.metadata_revision = self.metadata_revision.wrapping_add(1);
+            self.needs_redraw = true;
+            self.push_shell_state_snapshot();
+        }
+    }
+
     /// Returns the active DRM late-latching [`FrameSchedulingConfig`].
     #[must_use]
     pub const fn frame_scheduling_config(&self) -> FrameSchedulingConfig {
@@ -103,18 +112,22 @@ impl KylverState {
     /// Reloads layered `workspace_count`, `[stash]`, `[overview]`, and `[compositor]` settings
     /// from `shell.toml` / `kylver.toml` default paths and applies them live.
     pub fn reload_shell_toml_config(&mut self) {
+        let ws_cfg = WorkspaceConfig::load_default();
         self.set_stash_config(StashConfig::load_default());
         self.set_overview_config(OverviewConfig::load_default());
-        self.set_workspace_count(WorkspaceConfig::load_default().workspace_count);
+        self.set_workspace_count(ws_cfg.workspace_count);
+        self.set_workspace_switching(ws_cfg.workspace_switching);
         self.set_frame_scheduling_config(FrameSchedulingConfig::load_default());
     }
 
     /// Reloads layered `workspace_count`, `[stash]`, `[overview]`, and `[compositor]` settings
     /// from explicit `paths` in ascending precedence order and applies them live.
     pub fn reload_shell_toml_from_paths(&mut self, paths: &[PathBuf]) {
+        let ws_cfg = WorkspaceConfig::load_layered(paths);
         self.set_stash_config(StashConfig::load_layered(paths));
         self.set_overview_config(OverviewConfig::load_layered(paths));
-        self.set_workspace_count(WorkspaceConfig::load_layered(paths).workspace_count);
+        self.set_workspace_count(ws_cfg.workspace_count);
+        self.set_workspace_switching(ws_cfg.workspace_switching);
         self.set_frame_scheduling_config(FrameSchedulingConfig::load_layered(paths));
     }
 

@@ -127,7 +127,7 @@ impl KylverState {
         }
         self.core
             .window(win_id)
-            .is_some_and(|w| self.core.is_workspace_visible(w.workspace))
+            .is_some_and(|w| self.core.is_workspace_key_visible(w.workspace_key()))
     }
 
     /// Returns `true` if at least one window is currently targeted by an active toplevel capture

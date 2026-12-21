@@ -27,8 +27,6 @@ fn demo_snapshot(
     hub.update_compositor_snapshot(CompositorSnapshot {
         wayland_display: "wayland-test".to_owned(),
         xwayland_display: None,
-        active_workspace: active_ws,
-        active_layout: "dwindle".to_owned(),
         available_layouts: vec![
             "master".to_owned(),
             "dwindle".to_owned(),
@@ -39,7 +37,6 @@ fn demo_snapshot(
         shell_connected: true,
         theme_name: "kylver-dark".to_owned(),
         roundness_percent: 100,
-        workspaces: demo_workspaces(active_ws),
         windows: demo_windows(active_ws, floating),
         outputs: vec![OutputSummary {
             name: "DP-1".to_owned(),
@@ -48,6 +45,9 @@ fn demo_snapshot(
             refresh_mhz: 60_000,
             scale_120: 120,
             focused: true,
+            active_workspace: active_ws,
+            active_layout: "dwindle".to_owned(),
+            workspaces: demo_workspaces(active_ws),
             ..OutputSummary::default()
         }],
         panels: Vec::new(),
@@ -357,11 +357,17 @@ fn context_update_switches_glass_spec_theme_scale_and_active_workspace_behavior(
 
     // Workspace 3 is now active, so clicking it cycles layout; workspace 1 switches to 1.
     click_rect_center(&mut bar, "bar-ws-3", &dispatcher);
-    assert_eq!(next_non_tooltip_action(&rx), ShellAction::CycleLayout);
+    assert_eq!(
+        next_non_tooltip_action(&rx),
+        ShellAction::CycleLayoutOnOutput("DP-1".to_owned())
+    );
     click_rect_center(&mut bar, "bar-ws-1", &dispatcher);
     assert_eq!(
         next_non_tooltip_action(&rx),
-        ShellAction::SwitchWorkspace(1)
+        ShellAction::SwitchWorkspaceOnOutput {
+            output_name: "DP-1".to_owned(),
+            workspace_id: 1,
+        }
     );
 }
 

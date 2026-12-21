@@ -334,10 +334,10 @@ fn ordinary_bar_updates_with_tray_stay_instant() {
     let title = tray.presented("bar-active-window");
     let snap = Arc::make_mut(&mut tray.ctx.snapshot);
     let mut raw = snap.compositor.raw().clone();
-    raw.active_workspace += 1;
-    raw.workspaces[0].active = false;
-    raw.workspaces[1].active = true;
-    raw.windows[0].workspace_id = raw.active_workspace;
+    raw.outputs[0].active_workspace += 1;
+    raw.outputs[0].workspaces[0].active = false;
+    raw.outputs[0].workspaces[1].active = true;
+    raw.windows[0].workspace_id = raw.outputs[0].active_workspace;
     raw.windows[0].title = "Updated title".to_owned();
     snap.compositor = KylverCompositorSnapshot::from_protocol(raw);
     snap.clock.time_seconds = "13:45:59".to_owned();

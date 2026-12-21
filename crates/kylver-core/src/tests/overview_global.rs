@@ -55,13 +55,15 @@ fn cancelling_remote_selection_restores_origin_and_keeps_order() {
         },
     );
     assert_origin(&state, w1);
-    assert_eq!(state.workspace_window_order(2), vec![w2, w3, f2]);
+    assert_eq!(
+        state.workspace_window_order_on(OutputId(2), 2),
+        vec![w2, w3, f2]
+    );
 }
 
 fn confirmed_remote_tile() -> (CompositorState, [WindowId; 4]) {
     let (mut state, windows @ [_, _, w3, _]) = two_outputs();
     let _ = reduce(&mut state, Action::OpenOverview);
-    let _ = reduce(&mut state, Action::OverviewSwitchWorkspaceDelta(1));
     let _ = reduce(&mut state, Action::OverviewSelectWindow(w3));
     let confirm_fx = reduce(
         &mut state,

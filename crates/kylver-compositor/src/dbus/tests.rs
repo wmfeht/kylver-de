@@ -120,8 +120,13 @@ fn dbus_bridge_degrades_gracefully_offline_when_bus_absent_or_nonexistent() {
     let dark = kylver_dark();
     let snap = CompositorSnapshot {
         wayland_display: "wayland-test".to_owned(),
-        active_workspace: 2,
-        active_layout: "kylver.master".to_owned(),
+        outputs: vec![kylver_protocol::ipc::OutputSummary {
+            name: "DP-1".to_owned(),
+            focused: true,
+            active_workspace: 2,
+            active_layout: "kylver.master".to_owned(),
+            ..kylver_protocol::ipc::OutputSummary::default()
+        }],
         ..CompositorSnapshot::default()
     };
 
@@ -168,8 +173,13 @@ fn compositor_dbus_interface_reads_status_appearance_and_queues_all_commands() {
 
     let initial = CompositorSnapshot {
         wayland_display: "wayland-dbus-test".to_owned(),
-        active_workspace: 3,
-        active_layout: "kylver.dwindle".to_owned(),
+        outputs: vec![kylver_protocol::ipc::OutputSummary {
+            name: "DP-1".to_owned(),
+            focused: true,
+            active_workspace: 3,
+            active_layout: "kylver.dwindle".to_owned(),
+            ..kylver_protocol::ipc::OutputSummary::default()
+        }],
         theme_name: "tokyo-night".to_owned(),
         ..CompositorSnapshot::default()
     };
@@ -288,7 +298,14 @@ fn dbus_bridge_poll_applies_commands_and_syncs_state_and_theme_revisions() {
         .read()
         .expect("read cached snapshot")
         .clone();
-    assert_eq!(cached_snap.active_workspace, 4);
+    assert_eq!(
+        cached_snap
+            .outputs
+            .iter()
+            .find(|o| o.focused)
+            .map(|o| o.active_workspace),
+        Some(4)
+    );
     assert_eq!(cached_snap.theme_name, "kylver-light");
 
     let cached_portal = bridge

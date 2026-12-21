@@ -15,7 +15,7 @@ fn active_ids_skip_blank_aliases_and_prefer_data_over_message() {
     let decoration = ControlRequest::Decoration {
         command: DecorationCommand::Get,
     };
-    let layout = ControlRequest::LayoutGet;
+    let layout = ControlRequest::LayoutGet { output: None };
     for (request, data, expected) in [
         (&layout, json!("  master "), "master"),
         (

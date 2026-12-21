@@ -1,11 +1,19 @@
 // SPDX-License-Identifier: MIT
 
-//! Multi-output lifecycle, workspace migration, directional output focus, and inset/gap updates.
+//! Multi-output lifecycle, Model A hotplug workspace migration, zero-output limbo, directional
+//! output focus, and inset/gap updates.
+
+use std::collections::BTreeSet;
+
+use kylver_tokens::{MonitorIdentity, MonitorKey, WorkspaceSwitchingMode};
 
 use crate::effect::Effect;
 use crate::geometry::{Rect, Size, WindowId};
 use crate::layout_contract::Direction;
-use crate::output::{OutputCoreState, OutputId, OutputInsets};
+use crate::monitor_identity::{
+    denormalize_rect_in_output, guard_empty_edid, normalize_rect_in_output,
+};
+use crate::output::{OutputCoreState, OutputId, OutputInsets, ReturnHomeBookmark, WorkspaceKey};
 use crate::state::{ActiveGrab, CompositorState};
 
 use super::ctx::ReduceCtx;
@@ -59,30 +67,26 @@ pub(crate) fn handle_set_output_insets(
     if output == ctx.state.focused_output {
         ctx.state.sync_focused_output_cache();
     }
-    floating::reconcile_output_floating_rects(ctx.state, output, None, None);
+    floating::reconcile_output_floating_rects(ctx.state, output, None);
     ctx.layout_dirty = true;
 }
 
-fn has_workspace_collision(state: &CompositorState, output_id: OutputId, ws: u32) -> bool {
-    state.outputs.values().any(|other| {
-        other.id != output_id && other.is_independent() && other.active_workspace == ws
-    })
-}
-
-fn adopted_workspace_prev_rect(
-    state: &CompositorState,
-    ws: u32,
-    new_owner: OutputId,
-) -> Option<(u32, Rect)> {
-    let prev_owner = state.workspace_output(ws);
-    if prev_owner == new_owner {
-        return None;
+pub(crate) fn handle_set_output_monitor_identity(
+    ctx: &mut ReduceCtx<'_, '_>,
+    output: OutputId,
+    incoming: MonitorIdentity,
+) {
+    let prev = ctx.state.output_identities.get(&output);
+    let guarded = guard_empty_edid(prev, incoming);
+    ctx.state.output_identities.insert(output, guarded);
+    ctx.state.refresh_monitor_keys();
+    if let Some(out) = ctx.state.outputs.get(&output)
+        && out.is_independent()
+    {
+        restore_bookmarked_windows_to_output(ctx, output);
+        sync_linked_workspace_after_reconnect(ctx.state, output);
+        ctx.layout_dirty = true;
     }
-    state
-        .outputs
-        .get(&prev_owner)
-        .filter(|o| o.is_independent())
-        .map(|o| (ws, o.logical_rect))
 }
 
 fn ensure_valid_focused_output(ctx: &mut ReduceCtx<'_, '_>, candidate: OutputId, is_indep: bool) {
@@ -95,7 +99,7 @@ fn ensure_valid_focused_output(ctx: &mut ReduceCtx<'_, '_>, candidate: OutputId,
         ctx.state.focused_output = candidate;
         ctx.state.sync_focused_output_cache();
         ctx.state.focused =
-            focus::resolve_focus_for_workspace(ctx.state, ctx.state.active_workspace);
+            focus::resolve_focus_for_key(ctx.state, ctx.state.focused_workspace_key());
         ctx.effects
             .push(Effect::OutputFocusChanged { output: candidate });
     } else {
@@ -103,52 +107,35 @@ fn ensure_valid_focused_output(ctx: &mut ReduceCtx<'_, '_>, candidate: OutputId,
     }
 }
 
-fn reconcile_adopted_workspace(
-    state: &mut CompositorState,
-    adopted: Option<(u32, Rect)>,
-    new_logical: Rect,
-    new_usable: Rect,
-) -> Option<u32> {
-    let (adopted_ws, prev_logical) = adopted?;
-    floating::reconcile_workspace_floating_rects(
-        state,
-        adopted_ws,
-        Some((prev_logical, new_logical)),
-        new_usable,
-    );
-    Some(adopted_ws)
-}
-
 pub(crate) fn handle_output_added(ctx: &mut ReduceCtx<'_, '_>, mut spec: OutputCoreState) {
     spec.insets = spec.insets.clamped();
     spec.active_workspace = spec.active_workspace.max(1);
     spec.prev_workspace = spec.prev_workspace.max(1);
 
-    let mut adopted_ws = None;
-    if spec.is_independent() {
-        if has_workspace_collision(ctx.state, spec.id, spec.active_workspace) {
-            let assigned = ctx.state.allocate_unused_workspace(Some(spec.id));
-            spec.active_workspace = assigned;
-            spec.prev_workspace = assigned;
-        }
-        adopted_ws = adopted_workspace_prev_rect(ctx.state, spec.active_workspace, spec.id);
-        ctx.state
-            .workspace_output
-            .insert(spec.active_workspace, spec.id);
-    }
-
     let added_id = spec.id;
     let is_indep = spec.is_independent();
-    let new_logical = spec.logical_rect;
-    let new_usable = spec.usable_global_rect();
+    let name = spec.name.clone();
     ctx.state.outputs.insert(added_id, spec);
+    ctx.state
+        .output_identities
+        .entry(added_id)
+        .or_insert_with(|| MonitorIdentity::connector_only(&name));
+    ctx.state.refresh_monitor_keys();
+
+    if is_indep {
+        let was_limbo = ctx.state.zero_output_limbo;
+        ctx.state.zero_output_limbo = false;
+        restore_bookmarked_windows_to_output(ctx, added_id);
+        if was_limbo {
+            reattach_limbo_windows_to_output(ctx, added_id);
+        }
+        sync_linked_workspace_after_reconnect(ctx.state, added_id);
+    }
 
     ensure_valid_focused_output(ctx, added_id, is_indep);
 
     if is_indep {
-        let excluded_ws =
-            reconcile_adopted_workspace(ctx.state, adopted_ws, new_logical, new_usable);
-        floating::reconcile_output_floating_rects(ctx.state, added_id, None, excluded_ws);
+        floating::reconcile_output_floating_rects(ctx.state, added_id, None);
     }
     ctx.layout_dirty = true;
 }
@@ -170,67 +157,48 @@ pub(crate) fn handle_output_updated(ctx: &mut ReduceCtx<'_, '_>, mut spec: Outpu
         spec.prev_workspace = prev.prev_workspace.max(1);
     }
 
-    let adopted_ws = prepare_updated_output_workspace(ctx.state, &mut spec, &prev);
-
     let id = spec.id;
     let new_logical = spec.logical_rect;
     let new_insets = spec.insets;
-    let new_usable = spec.usable_global_rect();
+    if prev.name != spec.name
+        && let Some(ident) = ctx.state.output_identities.get_mut(&id)
+    {
+        ident.connector_name = spec.name.trim().to_owned();
+    }
     ctx.state.outputs.insert(id, spec);
+    ctx.state.refresh_monitor_keys();
 
     if was_independent && !now_independent {
-        migrate_output_workspaces(ctx, id, &prev);
+        migrate_output_windows_model_a(ctx, id, &prev);
+    } else if !was_independent && now_independent {
+        let was_limbo = ctx.state.zero_output_limbo;
+        ctx.state.zero_output_limbo = false;
+        restore_bookmarked_windows_to_output(ctx, id);
+        if was_limbo {
+            reattach_limbo_windows_to_output(ctx, id);
+        }
+        sync_linked_workspace_after_reconnect(ctx.state, id);
     }
     ensure_valid_focused_output(ctx, id, now_independent);
 
     if now_independent {
-        let excluded_ws =
-            reconcile_adopted_workspace(ctx.state, adopted_ws, new_logical, new_usable);
-        reconcile_updated_output_rects(ctx.state, &prev, (new_logical, new_insets), excluded_ws);
+        reconcile_updated_output_rects(ctx.state, &prev, (new_logical, new_insets));
     }
     ctx.layout_dirty = true;
-}
-
-fn prepare_updated_output_workspace(
-    state: &mut CompositorState,
-    spec: &mut OutputCoreState,
-    prev: &OutputCoreState,
-) -> Option<(u32, Rect)> {
-    if !spec.is_independent() {
-        return None;
-    }
-    if has_workspace_collision(state, spec.id, spec.active_workspace) {
-        spec.active_workspace = if !prev.is_independent() {
-            state.allocate_unused_workspace(Some(spec.id))
-        } else {
-            prev.active_workspace.max(1)
-        };
-    }
-    let adopted = adopted_workspace_prev_rect(state, spec.active_workspace, spec.id);
-    state
-        .workspace_output
-        .insert(spec.active_workspace, spec.id);
-    adopted
 }
 
 fn reconcile_updated_output_rects(
     state: &mut CompositorState,
     prev: &OutputCoreState,
     new_geom: (Rect, OutputInsets),
-    excluded_ws: Option<u32>,
 ) {
     let (new_logical, new_insets) = new_geom;
     if !prev.is_independent() {
-        floating::reconcile_output_floating_rects(state, prev.id, None, excluded_ws);
+        floating::reconcile_output_floating_rects(state, prev.id, None);
         return;
     }
     if prev.logical_rect != new_logical || prev.insets != new_insets {
-        floating::reconcile_output_floating_rects(
-            state,
-            prev.id,
-            Some(prev.logical_rect),
-            excluded_ws,
-        );
+        floating::reconcile_output_floating_rects(state, prev.id, Some(prev.logical_rect));
     }
 }
 
@@ -239,7 +207,9 @@ pub(crate) fn handle_output_removed(ctx: &mut ReduceCtx<'_, '_>, id: OutputId) {
         return;
     };
 
-    migrate_output_workspaces(ctx, id, &removed);
+    migrate_output_windows_model_a(ctx, id, &removed);
+    ctx.state.output_identities.remove(&id);
+    ctx.state.output_monitor_keys.remove(&id);
 
     if let Some(ActiveGrab::Move { origin_output, .. }) = &ctx.state.active_grab
         && *origin_output == id
@@ -250,70 +220,250 @@ pub(crate) fn handle_output_removed(ctx: &mut ReduceCtx<'_, '_>, id: OutputId) {
         ctx.state.drop_preview = None;
     }
 
+    ctx.state.refresh_monitor_keys();
     ctx.state.sync_focused_output_cache();
     ctx.layout_dirty = true;
 }
 
-fn migrate_output_workspaces(
+fn migrate_output_windows_model_a(
     ctx: &mut ReduceCtx<'_, '_>,
     from: OutputId,
     removed: &OutputCoreState,
 ) {
     let fallback_id = ctx.state.fallback_independent_output(from);
-    let migrated = collect_migrated_workspaces(ctx.state, from, removed);
+    let monitor_key = ctx.state.fallback_monitor_key(from, &removed.name);
 
     if ctx.state.focused_output == from {
         overview::close_overview_abruptly(ctx.state);
     }
 
     let Some(to) = fallback_id else {
-        ctx.state.workspace_output.retain(|_, owner| *owner != from);
+        enter_zero_output_limbo(ctx.state, from, monitor_key);
         return;
     };
 
     let target_logical = ctx.state.outputs[&to].logical_rect;
     let target_usable = ctx.state.outputs[&to].usable_global_rect();
-    for &ws in &migrated {
-        ctx.state.workspace_output.insert(ws, to);
-        floating::reconcile_workspace_floating_rects(
-            ctx.state,
-            ws,
-            Some((removed.logical_rect, target_logical)),
-            target_usable,
-        );
-    }
-    if !migrated.is_empty() {
+    let migrated_ws = relocate_windows_model_a(
+        ctx.state,
+        from,
+        to,
+        &monitor_key,
+        removed.logical_rect,
+        (target_logical, target_usable),
+    );
+    if !migrated_ws.is_empty() {
         ctx.effects.push(Effect::WorkspacesMigrated {
             from,
             to,
-            workspaces: migrated,
+            workspaces: migrated_ws,
         });
     }
     if ctx.state.focused_output == from {
         ctx.state.focused_output = to;
         ctx.state.sync_focused_output_cache();
         ctx.state.focused =
-            focus::resolve_focus_for_workspace(ctx.state, ctx.state.active_workspace);
+            focus::resolve_focus_for_key(ctx.state, ctx.state.focused_workspace_key());
         ctx.effects.push(Effect::OutputFocusChanged { output: to });
     }
 }
 
-fn collect_migrated_workspaces(
-    state: &CompositorState,
-    from: OutputId,
-    removed: &OutputCoreState,
-) -> Vec<u32> {
-    let mut migrated: Vec<u32> = state
-        .workspace_output
-        .iter()
-        .filter_map(|(&ws, &owner)| (owner == from).then_some(ws))
-        .collect();
-    if removed.is_independent() && !migrated.contains(&removed.active_workspace) {
-        migrated.push(removed.active_workspace);
+fn enter_zero_output_limbo(state: &mut CompositorState, from: OutputId, monitor_key: MonitorKey) {
+    state.zero_output_limbo = true;
+    for (&id, win) in &state.windows {
+        if win.output == from {
+            state
+                .limbo_window_monitors
+                .entry(id)
+                .or_insert_with(|| monitor_key.clone());
+        }
     }
-    migrated.sort_unstable();
-    migrated.dedup();
-    migrated
+}
+
+fn relocate_windows_model_a(
+    state: &mut CompositorState,
+    from: OutputId,
+    to: OutputId,
+    monitor_key: &MonitorKey,
+    src_logical: Rect,
+    target: (Rect, Rect),
+) -> Vec<u32> {
+    let (target_logical, target_usable) = target;
+    let mut migrated_set = BTreeSet::new();
+    let win_ids: Vec<WindowId> = state
+        .windows
+        .values()
+        .filter(|w| w.output == from)
+        .map(|w| w.id)
+        .collect();
+
+    for id in win_ids {
+        let Some(win) = state.windows.get_mut(&id) else {
+            continue;
+        };
+        let ws = win.workspace.max(1);
+        let rel_floating_rect = if win.floating {
+            win.floating_rect
+                .map(|r| normalize_rect_in_output(r, src_logical))
+        } else {
+            None
+        };
+        state
+            .return_home_bookmarks
+            .entry(id)
+            .or_insert_with(|| ReturnHomeBookmark {
+                monitor: monitor_key.clone(),
+                workspace_index: ws,
+                rel_floating_rect,
+            });
+        win.output = to;
+        if win.stashed {
+            win.stash_origin_output = Some(to);
+            continue;
+        }
+        migrated_set.insert(ws);
+        let is_floating_ws = state.is_workspace_key_floating_layout(WorkspaceKey::new(to, ws));
+        let Some(win) = state.windows.get_mut(&id) else {
+            continue;
+        };
+        floating::reconcile_window_floating_rects(
+            win,
+            floating::FloatingReconcileOpts {
+                is_floating_ws,
+                translation: Some((src_logical, target_logical)),
+                usable: target_usable,
+                skip_pose: state.overview.active,
+            },
+        );
+    }
+
+    migrated_set.into_iter().collect()
+}
+
+fn restore_bookmarked_windows_to_output(ctx: &mut ReduceCtx<'_, '_>, output: OutputId) {
+    let Some(target_key) = ctx.state.output_monitor_keys.get(&output).cloned() else {
+        return;
+    };
+    let Some(dst_out) = ctx
+        .state
+        .outputs
+        .get(&output)
+        .filter(|o| o.is_independent())
+        .cloned()
+    else {
+        return;
+    };
+    let dst_logical = dst_out.logical_rect;
+    let dst_usable = dst_out.usable_global_rect();
+    let matching: Vec<(WindowId, ReturnHomeBookmark)> = ctx
+        .state
+        .return_home_bookmarks
+        .iter()
+        .filter(|(_, bm)| bm.monitor == target_key)
+        .map(|(&id, bm)| (id, bm.clone()))
+        .collect();
+
+    for (id, bm) in matching {
+        ctx.state.return_home_bookmarks.remove(&id);
+        ctx.state.limbo_window_monitors.remove(&id);
+        let dest_ws = bm.workspace_index.max(1);
+        let dest_key = WorkspaceKey::new(output, dest_ws);
+        let is_floating_ws = ctx.state.is_workspace_key_floating_layout(dest_key);
+        let Some(win) = ctx.state.windows.get_mut(&id) else {
+            continue;
+        };
+        let old_output = win.output;
+        let old_ws = win.workspace;
+        win.output = output;
+        win.workspace = dest_ws;
+        if win.stashed {
+            win.stash_origin_output = Some(output);
+            win.stash_origin_workspace = Some(dest_ws);
+            continue;
+        }
+        if let Some(rel) = bm.rel_floating_rect
+            && win.floating
+        {
+            let restored = denormalize_rect_in_output(rel, dst_logical);
+            win.floating_rect = Some(floating::clamp_floating_rect_to_usable(
+                restored, dst_usable,
+            ));
+        } else if old_output != output {
+            let src_logical = ctx.state.outputs.get(&old_output).map(|o| o.logical_rect);
+            let translation = src_logical.map(|src| (src, dst_logical));
+            let Some(win) = ctx.state.windows.get_mut(&id) else {
+                continue;
+            };
+            floating::reconcile_window_floating_rects(
+                win,
+                floating::FloatingReconcileOpts {
+                    is_floating_ws,
+                    translation,
+                    usable: dst_usable,
+                    skip_pose: ctx.state.overview.active,
+                },
+            );
+        }
+        if old_output != output || old_ws != dest_ws {
+            focus::prune_window_from_focus_history(ctx.state, id);
+        }
+    }
+}
+
+fn reattach_limbo_windows_to_output(ctx: &mut ReduceCtx<'_, '_>, output: OutputId) {
+    let Some(dst_key) = ctx.state.output_monitor_keys.get(&output).cloned() else {
+        return;
+    };
+    let orphans: Vec<WindowId> = ctx
+        .state
+        .windows
+        .iter()
+        .filter(|(_, w)| {
+            !ctx.state
+                .outputs
+                .get(&w.output)
+                .is_some_and(OutputCoreState::is_independent)
+        })
+        .map(|(&id, _)| id)
+        .collect();
+
+    for id in orphans {
+        let recorded_monitor = ctx.state.limbo_window_monitors.remove(&id);
+        let Some(win) = ctx.state.windows.get_mut(&id) else {
+            continue;
+        };
+        if let Some(orig_key) = recorded_monitor
+            && orig_key != dst_key
+        {
+            let ws = win.workspace.max(1);
+            ctx.state
+                .return_home_bookmarks
+                .entry(id)
+                .or_insert_with(|| ReturnHomeBookmark {
+                    monitor: orig_key,
+                    workspace_index: ws,
+                    rel_floating_rect: None,
+                });
+        }
+        win.output = output;
+        if win.stashed {
+            win.stash_origin_output = Some(output);
+        }
+    }
+}
+
+fn sync_linked_workspace_after_reconnect(state: &mut CompositorState, output: OutputId) {
+    if state.workspace_switching != WorkspaceSwitchingMode::Linked {
+        return;
+    }
+    let linked_ws = state.active_workspace.max(1);
+    if let Some(out) = state.outputs.get_mut(&output)
+        && out.is_independent()
+        && out.active_workspace != linked_ws
+    {
+        out.prev_workspace = out.active_workspace.max(1);
+        out.active_workspace = linked_ws;
+    }
 }
 
 pub(crate) fn focus_output_internal(ctx: &mut ReduceCtx<'_, '_>, id: OutputId) {
@@ -325,7 +475,7 @@ pub(crate) fn focus_output_internal(ctx: &mut ReduceCtx<'_, '_>, id: OutputId) {
     }
     ctx.state.focused_output = id;
     ctx.state.sync_focused_output_cache();
-    ctx.state.focused = focus::resolve_focus_for_workspace(ctx.state, ctx.state.active_workspace);
+    ctx.state.focused = focus::resolve_focus_for_key(ctx.state, ctx.state.focused_workspace_key());
     ctx.effects.push(Effect::OutputFocusChanged { output: id });
     ctx.layout_dirty = true;
 }
@@ -395,20 +545,20 @@ pub(crate) fn handle_move_window_to_output(
     else {
         return;
     };
-    let target_ws = target_out.active_workspace;
+    let target_key = WorkspaceKey::new(output, target_out.active_workspace);
 
-    let Some(src_ws) = ctx
+    let Some(src_key) = ctx
         .state
         .windows
         .get(&window)
         .filter(|w| !w.stashed)
-        .map(|w| w.workspace)
+        .map(|w| w.workspace_key())
     else {
         return;
     };
-    if src_ws == target_ws {
+    if src_key == target_key {
         return;
     }
 
-    workspace_move::move_windows_to_workspace_internal(ctx, &[window], target_ws, None);
+    workspace_move::move_windows_to_key_internal(ctx, &[window], target_key, None);
 }

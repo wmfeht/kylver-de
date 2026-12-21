@@ -5,7 +5,7 @@
 
 use kylver_protocol::ipc::{
     CompositorSnapshot, CursorSnapshot, InputSnapshot, KeybindSummary, OverviewSnapshot,
-    WindowSummary, WorkspaceSnapshot,
+    WindowSummary,
 };
 
 use crate::shell_supervisor::{ShellOwnershipMode, SupervisorStatus};
@@ -52,21 +52,6 @@ impl KylverState {
             },
             devices: self.device_summaries.clone(),
         }
-    }
-
-    fn build_workspace_snapshots(&self) -> Vec<WorkspaceSnapshot> {
-        self.core
-            .configured_workspace_summaries()
-            .into_iter()
-            .map(|ws| WorkspaceSnapshot {
-                id: ws.id,
-                name: ws.id.to_string(),
-                layout_id: self.core.workspace_layout_id(ws.id).to_owned(),
-                window_count: ws.window_count,
-                active: ws.active,
-                urgent: self.core.workspace_has_urgent(ws.id),
-            })
-            .collect()
     }
 
     /// Returns [`kylver_protocol::ipc::OutputSummary`] entries enriched with live calibrated
@@ -117,15 +102,13 @@ impl KylverState {
         CompositorSnapshot {
             wayland_display: self.socket_name.clone(),
             xwayland_display: self.xwayland_display.clone(),
-            active_workspace: self.core.active_workspace(),
-            active_layout: self.core.active_layout_id().to_owned(),
             available_layouts: self.core.available_layouts().to_vec(),
             focused_window_id: self.core.focused_window().map(|id| id.0),
             shell_connected: self.shell.is_connected(),
             theme_name: theme.tokens.name.clone(),
             roundness_percent,
             workspace_count: self.core.workspace_count(),
-            workspaces: self.build_workspace_snapshots(),
+            workspace_switching: self.core.workspace_switching(),
             windows: self.window_summaries(),
             outputs,
             panels: self.shell.panel_summaries(),

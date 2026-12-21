@@ -2,9 +2,40 @@
 
 //! Pure multi-output geometry, identifier, and per-output workspace state models.
 
+use kylver_tokens::{MonitorKey, NormalizedRect};
 use serde::{Deserialize, Serialize};
 
 use crate::{Rect, Size};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct WorkspaceKey {
+    pub output: OutputId,
+    pub index: u32,
+}
+
+impl WorkspaceKey {
+    #[must_use]
+    pub const fn new(output: OutputId, index: u32) -> Self {
+        Self {
+            output,
+            index: if index < 1 { 1 } else { index },
+        }
+    }
+
+    #[must_use]
+    pub const fn engine_id(self) -> u32 {
+        let out = self.output.0.saturating_sub(1);
+        let idx = self.index & 0xFFFF;
+        (out << 16) | idx
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReturnHomeBookmark {
+    pub monitor: MonitorKey,
+    pub workspace_index: u32,
+    pub rel_floating_rect: Option<NormalizedRect>,
+}
 
 /// Stable monotonic compositor-assigned identifier for a display output (`1..`, never reused
 /// within a session).

@@ -45,7 +45,10 @@ pub(in crate::host) fn reload_decorations(host: &LiveSettingsHost) -> HostResult
 }
 
 pub(in crate::host) fn set_layout(host: &LiveSettingsHost, id: &str) -> HostResult {
-    match host.send_ipc(&ControlRequest::LayoutSet { id: id.to_owned() })? {
+    match host.send_ipc(&ControlRequest::LayoutSet {
+        id: id.to_owned(),
+        output: None,
+    })? {
         ControlResponse::Ok { .. } => Ok(()),
         ControlResponse::Err { message } => Err(message),
     }

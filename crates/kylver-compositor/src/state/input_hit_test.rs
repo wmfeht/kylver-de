@@ -107,7 +107,7 @@ impl KylverState {
         sliding: bool,
     ) -> Option<HitWindowCandidate> {
         let w = self.core.window(win_id)?;
-        if !self.core.is_workspace_visible(w.workspace) {
+        if !self.core.is_workspace_key_visible(w.workspace_key()) {
             return None;
         }
         let (pose, offset_x, offset_y) = self.active_window_visual_pose_ref(w, sliding)?;
@@ -284,7 +284,7 @@ impl KylverState {
         sliding: bool,
     ) -> Option<(i32, WindowId, f32, f32)> {
         let w = self.core.window(win_id)?;
-        if !self.core.is_workspace_visible(w.workspace) {
+        if !self.core.is_workspace_key_visible(w.workspace_key()) {
             return None;
         }
         let ManagedWindow::Wayland(toplevel) = self.windows.get(&win_id)? else {

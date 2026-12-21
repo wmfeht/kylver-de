@@ -2,12 +2,13 @@
 
 //! Initial workspace routing and pending maximized-state restoration for modal dialogs.
 
-use kylver_core::{Action, WindowId};
+use kylver_core::{Action, OutputId, WindowId};
 
 use super::{KylverState, PendingToplevelPlacement};
 
 struct RelocateWorkspaceSpec<'a> {
     to_move: Vec<WindowId>,
+    parent_output: Option<OutputId>,
     parent_ws: u32,
     win_ws: u32,
     focused_entry: Option<&'a PendingToplevelPlacement>,
@@ -95,11 +96,12 @@ impl KylverState {
         );
         let action = Action::RelocateWindowToWorkspace {
             windows: spec.to_move,
+            output: spec.parent_output,
             workspace: spec.parent_ws,
             restore_focus,
-            restore_fullscreen,
+            restore_fullscreen: restore_fullscreen.into_boxed_slice(),
             restore_last_fullscreen_focus,
-            restore_maximized,
+            restore_maximized: restore_maximized.into_boxed_slice(),
             restore_last_maximized_focus,
         };
         (action, restore_focus)
@@ -136,19 +138,19 @@ impl KylverState {
     }
 
     pub(super) fn relocate_unmapped_child_to_parent_workspace(&mut self, id: WindowId) -> bool {
-        let Some(parent_ws) = self
+        let Some((parent_out, parent_ws)) = self
             .modal_parent_window(id)
             .and_then(|pid| self.core.window(pid))
-            .map(|w| w.workspace)
+            .map(|w| (w.output, w.workspace))
         else {
             return false;
         };
-        self.relocate_unmapped_window(id, parent_ws)
+        self.relocate_unmapped_window_to_target(id, Some(parent_out), parent_ws)
     }
 
     /// Route a launch or rescued dialog without treating initial placement as a user move.
     pub(super) fn route_window_to_workspace(&mut self, id: WindowId, workspace: u32) {
-        if self.relocate_unmapped_window(id, workspace) {
+        if self.relocate_unmapped_window_to_target(id, None, workspace) {
             return;
         }
         if !self.window_is_on_workspace(id, workspace) {
@@ -160,14 +162,20 @@ impl KylverState {
         self.finish_child_placement(id, false);
     }
 
-    fn relocate_unmapped_window(&mut self, id: WindowId, parent_ws: u32) -> bool {
+    fn relocate_unmapped_window_to_target(
+        &mut self,
+        id: WindowId,
+        parent_output: Option<OutputId>,
+        parent_ws: u32,
+    ) -> bool {
         if !self.pending_toplevel_placement.contains_key(&id) {
             return false;
         }
-        let Some(win_ws) = self.core.window(id).map(|w| w.workspace) else {
+        let Some((win_out, win_ws)) = self.core.window(id).map(|w| (w.output, w.workspace)) else {
             return false;
         };
-        if win_ws == parent_ws {
+        let target_out = parent_output.unwrap_or(win_out);
+        if win_out == target_out && win_ws == parent_ws {
             return false;
         }
 
@@ -182,6 +190,7 @@ impl KylverState {
 
         let (action, restore_focus) = self.build_relocate_action(RelocateWorkspaceSpec {
             to_move: to_move.clone(),
+            parent_output,
             parent_ws,
             win_ws,
             focused_entry: focused_entry.as_ref(),
