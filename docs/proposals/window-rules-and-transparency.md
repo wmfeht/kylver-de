@@ -2,7 +2,7 @@
 
 - **Status:** Proposed (Design Finalized)
 - **Scope:** `kylver-tokens`, `kylver-core`, `kylver-protocol`, `kylver-gpu`, `kylver-compositor`, `kylver-services`, `kylver-settings`, `kylverctl`, `xtask`, `rules/`
-- **Related:** [Workspace Architecture](./workspace.md), [Settings App](./settings-app.md), [External Theme & Settings Sync](./external-theme-sync.md), [Multi-Monitor Identity & Topology](./multi-monitor-identity-and-topology.md), [#301](https://github.com/wmfeht/kylver-de/issues/301), [#279](https://github.com/wmfeht/kylver-de/issues/279), [#280](https://github.com/wmfeht/kylver-de/issues/280)
+- **Related:** [Workspace Architecture](../architecture/workspace.md), [Shell & Protocols](../architecture/shell-and-protocols.md#5-standalone-settings-app-kylver-settings), [Theming & Plugins](../architecture/theming-and-plugins.md#4-external-theme--settings-sync-kylver-sync), [Multi-Monitor Identity & Topology](./multi-monitor-identity-and-topology.md), [#301](https://github.com/wmfeht/kylver-de/issues/301), [#279](https://github.com/wmfeht/kylver-de/issues/279), [#280](https://github.com/wmfeht/kylver-de/issues/280)
 
 ---
 

@@ -1,0 +1,63 @@
+# Semantic Tokens, External Sync & Luau Platform
+
+Kylver drives all visual styling from a single semantic token schema (`kylver-tokens`) and replaces bash desktop glue with five sandboxed, statically typed `--!strict` Luau plugin families (`kylver-luau`).
+
+## 1. Semantic Tokens & Layered Configuration (`kylver-tokens`)
+
+- **Dark-first semantic schema:** One TOML token model drives the compositor SSD, shell panels, notifications, lock screen, Settings app, and external theme sync:
+  - `surface.*`, `border.*`, `text.*`, `space.*`, `typography.*`, `motion.*`, `transparency.*`, `effects.*`
+  - Curated dark and light presets ship in `data/themes/`; tone/contrast transforms (`default`, `darker`, `lighter`, `contrast`) derive palette variants deterministically (`tone/`).
+  - **ANSI 16 palette (`ansi.rs`):** Deterministically derived from `SemanticTokens` unless explicitly overridden via `[ansi]`, alongside optional `[external.<target>]` hints for native app themes.
+- **Parametric roundness (`0–200%`):** A single roundness multiplier computes concentric inner radii consistently across `kylver-gpu` SDF window clipping, `kylver-ssd` chrome, and `kylver-kit` surfaces.
+- **Layered immutable defaults + atomic hot-reload (`loader/`, `paths.rs`):** Immutable defaults live in `/usr/share/kylver/`; user overrides live sparsely in `~/.config/kylver/`. Merging defaults + overrides at load time removes configuration migration scripts, and atomic write-rename + `inotify` reload keeps every component live-synced without restarts.
+
+## 2. Sandboxed Luau Runtime (`kylver-luau`)
+
+All scripting runs inside a vendored `mlua` Luau VM (`sandbox.rs`) enforcing strict isolation:
+
+- **Zero ambient I/O:** Standard `os`, `io`, `package`, and shell execution APIs are removed. Every host interaction goes through an explicit, capability-gated API defined per plugin family.
+- **Execution budgets:** Every plugin invocation runs under instruction and wall-clock time budgets (`run_with_budget`); an infinite loop or runtime error isolates to that plugin without stalling the compositor or crashing `kylver-shell`.
+- **Declarative manifests & settings schemas:** Each plugin carries a `manifest.toml` declaring metadata, capabilities, defaults, and an optional `settings_schema` (`bool`, `int`, `float`, `enum`, `string`, `string_list`, `object_list` with descriptions, bounds, units, and section headers) that `kylver-settings` renders automatically into native controls.
+- **Layered discovery & hot-reload:** User plugins in `~/.config/kylver/<family>/<id>/` override bundled `/usr/share/kylver/<family>/<id>/` plugins of the same ID. `inotify` watchers (`watcher.rs`, `ext_watcher.rs`) hot-reload changes automatically.
+- **Static typing (`types/`):** Every plugin family has a dedicated host definition file (`types/kylver-{layout,decoration,shell,workflow,sync}.d.luau`) verified by `luau-compile` and `luau-lsp analyze` in `mise run luau-check`.
+
+## 3. The Five Plugin Families
+
+| Family | Bundled Dir | Host Defs | Runtime Contract |
+| --- | --- | --- | --- |
+| **Layouts** | `layouts/` (`dwindle`, `floating`, `master`, `scroll`) | `types/kylver-layout.d.luau` | Pure layout calculation returning transform-rich `WindowPose` tables; falls back to Rust layouts on error. |
+| **Decorations** | `decorations/` (`default`, `minimal`, `neon`) | `types/kylver-decoration.d.luau` | Declarative border, gradient, glow, shadow, and titlebar style recipes consumed by `kylver-ssd`. |
+| **Workflows & Keybinds** | `workflows/` (`keybinds`) | `types/kylver-workflow.d.luau` | Registers `kylver.chord(id, default_keys)` bindings merged with declarative `~/.config/kylver/keybinds.toml` overrides and `[lockscreen]` policy, allowing GUI chord rebinding while preserving scripted workflow logic. |
+| **Shell Extensions** | `extensions/` (23 bundled) | `types/kylver-shell.d.luau` | Emit declarative `ViewNode` UI trees (bar widgets, popups, carousels, modals) rendered by `kylver-shell-ui` against `ShellSnapshot` and `HostBridge`. Includes system modals (`kylver.polkit`, `kylver.portal-picker`, `kylver.menu-dialog`, `kylver.osd`) and daily-driver widgets (`audio`, `bluetooth`, `capture`, `clipboard`, `clock`, `emojis`, `indicators`, `keyboard-layout`, `media`, `monitor`, `network`, `notifications`, `perf`, `power`, `stay-awake`, `theme-picker`, `tray`, `wallpaper-picker`, `workspaces`). |
+| **External Theme Sync** | `sync/` (16 bundled) | `types/kylver-sync.d.luau` | Pure reducers emitting declarative `SyncPlan` IR executed by Rust (`kylver-services::sync`). |
+
+## 4. External Theme & Settings Sync (`kylver-sync`)
+
+`kylver-sync` propagates theme tokens, ANSI 16 palettes, fonts, cursor settings, and per-app hints to external Linux apps without shell scripts:
+
+```mermaid
+flowchart LR
+    Tokens["kylver-tokens +\nsync.toml"] --> Context["SyncContext\n(tokens, ANSI 16, tone, fonts,\ncursor, bounded read-only files)"]
+    Context --> Reducer["Sandboxed sync.luau\n(15 ms budget, pure)"]
+    Reducer --> Plan["SyncPlan IR\n(write, managed_block, merge_*,\ngsettings, signal, command)"]
+    Plan --> Exec["Rust Sync Executor\n(manifest allowlists + SHA-256 ledger)"]
+    Exec --> Apps["External App Configs +\nSame-UID Reload Signals"]
+```
+
+- **Pure reducer + declarative `SyncPlan` IR (`kylver-luau::sync`, `sync_plan.rs`):** Each target's `sync.luau` inspects `SyncContext` and returns structured operations (`write`, `managed_block`, `merge_ini`, `merge_toml`, `merge_json`, `symlink`, `remove`, `gsettings`, `signal`, `command`). Reducers never touch the filesystem or spawn processes directly.
+- **Static security boundaries (`sync_manifest.rs`, `kylver-services::sync::execute`):**
+  - Every mutated path, read-only input (capped at 512 KiB), GSettings schema, reload signal, and allowlisted non-shell command must be statically declared in `manifest.toml`.
+  - The Rust executor enforces a sensitive-path denylist, canonical parent symlink checks, same-UID process signaling via `/proc` + `rustix`, and explicit user approval in `sync.toml` before running commands from non-bundled plugins.
+- **Atomic ledger, conflict safety & revert (`ledger.rs`, `preview.rs`):**
+  - `debounce_ms` (default 150 ms) coalesces rapid theme/slider edits; unchanged content hashes make startup reconciliation and repeat runs zero-write no-ops.
+  - `managed_block` and `merge_*` preserve user edits; full `write` files detect SHA-256 drift and pause in `conflict` state rather than overwriting manual changes.
+  - Supports dry-run diffs (`kylverctl sync preview`), immediate runs, and clean revert (`kylverctl sync revert`), plus auto-rendered controls and "Edit Reducer" copy-on-edit inside `kylver-settings`.
+- **16 bundled first-party targets (`default_mode = "auto"` skips apps not detected on the machine):**
+  - **Toolkits:** `kylver.gtk` (GSettings + `settings.ini` + `kylver-colors.css`), `kylver.qt` (`qt5ct`/`qt6ct`/`kdeglobals`), `kylver.xresources`.
+  - **Terminals & CLI:** `kylver.ghostty` (`SIGUSR2`), `kylver.kitty` (`SIGUSR1`), `kylver.alacritty`, `kylver.foot`, `kylver.btop` (`SIGUSR2`), `kylver.tmux`, `kylver.opencode-cli`.
+  - **Editors:** `kylver.neovim`, `kylver.zed`, `kylver.vscode`.
+  - **Desktop apps:** `kylver.obsidian`, `kylver.opencode-desktop`, `kylver.strata`.
+
+## 5. Known Gaps to Revisit
+
+- **Theme & window decoration coupling:** Theme definitions and window decoration assignment are currently disjointed and slated for a dedicated cleanup pass. Built-in theme presets are compiled in Rust (`crates/kylver-tokens/src/presets.rs`, all defaulting to `kylver.default`) alongside TOML overrides (`data/themes/`, `~/.config/kylver/theme.toml`), while decoration packs live separately as Luau plugins (`decorations/`) referenced by a single `decoration` ID string. Per-theme decoration defaults, global user overrides, and shell-surface inheritance (`effects.shell_inherit_decorations`, `effects.bar_decoration_effects`, and `kylver-shell-ui::decoration_bridge`) lack a unified model for how themes declare, bundle, or override window and shell decorations when switching themes.

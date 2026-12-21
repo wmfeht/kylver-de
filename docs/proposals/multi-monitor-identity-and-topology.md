@@ -2,7 +2,7 @@
 
 - **Status:** Proposed (Design Finalized)
 - **Scope:** `kylver-tokens`, `kylver-core`, `kylver-protocol`, `kylver-luau`, `kylver-compositor`, `kylver-shell-core`, `kylver-shell-ui`, `kylver-settings`, `kylverctl`
-- **Related:** [Workspace Architecture](./workspace.md), [Overview v2 & Window Stash](./overview-v2-and-window-stash.md), [Settings App](./settings-app.md), [Window Rules & Transparency](./window-rules-and-transparency.md), [#292](https://github.com/wmfeht/kylver-de/issues/292), [#294](https://github.com/wmfeht/kylver-de/issues/294), [#303](https://github.com/wmfeht/kylver-de/issues/303)
+- **Related:** [Workspace Architecture](../architecture/workspace.md), [Compositor & Rendering](../architecture/compositor-and-rendering.md#6-global-overview-modo--window-stash-mods), [Shell & Protocols](../architecture/shell-and-protocols.md#5-standalone-settings-app-kylver-settings), [Window Rules & Transparency](./window-rules-and-transparency.md), [#292](https://github.com/wmfeht/kylver-de/issues/292), [#294](https://github.com/wmfeht/kylver-de/issues/294), [#303](https://github.com/wmfeht/kylver-de/issues/303)
 
 ---
 
@@ -288,7 +288,7 @@ monitor = "dell-u2723qe-a1b2"
   - *Layout cycling:* Remains **per-monitor in both modes** (clicking the active pill on bar `X` cycles bar `X`'s workspace layout).
 - **Window movement:** `MoveFocusedToWorkspace(k)` targets `(focused_output, k)`; `MoveWindowToOutput(target)` targets `(target, target.active_workspace)`. Both wipe any Model A return-home bookmark.
 - **IPC, snapshot & bars (no backwards-compatibility shims):** Add `workspaces: Vec<WorkspaceSnapshot>`, `active_workspace`, and `active_layout` onto `OutputSummary` as the single source of truth, plus `workspace_switching` onto `CompositorSnapshot`. Add optional `output: Option<String>` to workspace/layout `ControlRequest` variants and `--output <name>` to `kylverctl`. Update both `extensions/kylver.workspaces/init.luau` and `build_workspace_slots` (`crates/kylver-shell-ui/src/bar/status_bar/workspaces.rs`) to render each bar's own output slice.
-- **Overview (`Mod+O`):** Keep sections grouped by **workspace number** (`WORKSPACE 1`, `WORKSPACE 2`, …, `STASH`) — not grouped by monitor — placing the **current (focused) monitor's windows at the top/front of each workspace group**, followed by other monitors with per-card monitor badges (`WS k · <output>`). See [Overview v2 & Window Stash](./overview-v2-and-window-stash.md).
+- **Overview (`Mod+O`):** Keep sections grouped by **workspace number** (`WORKSPACE 1`, `WORKSPACE 2`, …, `STASH`) — not grouped by monitor — placing the **current (focused) monitor's windows at the top/front of each workspace group**, followed by other monitors with per-card monitor badges (`WS k · <output>`). See [Global Overview & Window Stash](../architecture/compositor-and-rendering.md#6-global-overview-modo--window-stash-mods).
 
 ### 7.2 Multi-Monitor Wallpaper ([`#294`](https://github.com/wmfeht/kylver-de/issues/294))
 
