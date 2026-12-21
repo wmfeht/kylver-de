@@ -1787,6 +1787,7 @@ dependencies = [
  "anyhow",
  "clap",
  "image",
+ "kylver-core",
  "kylver-luau",
  "kylver-protocol",
  "kylver-services",

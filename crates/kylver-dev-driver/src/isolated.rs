@@ -198,7 +198,15 @@ impl Isolated {
         )
     }
 
-    pub(crate) fn route(&mut self, op: Op, mut args: Value) -> Response {
+    pub(crate) fn route(&mut self, op: Op, args: Value) -> Response {
+        match op {
+            Op::DesktopSnapshot => self.inspect(args),
+            Op::DesktopManage | Op::WindowManage => self.manage(op, args),
+            _ => Err(Code::Unsupported),
+        }
+    }
+
+    fn inspect(&mut self, mut args: Value) -> Response {
         if let Some(value) = args
             .as_object_mut()
             .and_then(|a| a.remove("require_strength"))
@@ -209,14 +217,11 @@ impl Isolated {
                 return Err(Code::Unsupported);
             }
         }
-        match op {
-            Op::DesktopSnapshot if args == json!({}) => {
-                self.require("inspect")?;
-                let snapshot = self.snapshot()?;
-                self.observation(&snapshot)
-            }
-            Op::DesktopManage | Op::WindowManage => self.manage(op, args),
-            _ => Err(Code::Unsupported),
+        if args != json!({}) {
+            return Err(Code::Unsupported);
         }
+        self.require("inspect")?;
+        let snapshot = self.snapshot()?;
+        self.observation(&snapshot)
     }
 }

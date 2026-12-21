@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use super::*;
+use kylver_core::WorkspaceKey;
 use kylver_protocol::ipc::OverviewAction;
 
 #[derive(Deserialize)]
@@ -15,6 +16,12 @@ struct Manage {
     #[serde(default)]
     dry_run: bool,
     observe_after: Option<String>,
+    #[serde(default = "default_strength")]
+    require_strength: OutcomeStrength,
+}
+
+fn default_strength() -> OutcomeStrength {
+    OutcomeStrength::Accepted
 }
 
 impl Isolated {
@@ -44,6 +51,9 @@ impl Isolated {
     }
 
     fn dispatch(&mut self, op: Op, cmd: &Manage) -> Response {
+        if !OutcomeStrength::Accepted.supports(cmd.require_strength) {
+            return Err(Code::Unsupported);
+        }
         let observe = match cmd.observe_after.as_deref() {
             None | Some("none") => false,
             Some("desktop") => {
@@ -83,17 +93,18 @@ impl Isolated {
             return Err(Code::InvalidArgument);
         }
         let target = cmd.window.as_deref().ok_or(Code::InvalidArgument)?;
-        let id = s
+        let window = s
             .windows
             .iter()
             .find(|w| self.window(w.id) == target)
-            .ok_or(Code::StaleTarget)?
-            .id;
+            .ok_or(Code::StaleTarget)?;
+        let id = window.id;
         Ok(match cmd.action.as_str() {
             "focus" => ControlRequest::WindowFocus { id },
             "toggle_float" => ControlRequest::WindowToggleFloat { id: Some(id) },
             "close" => ControlRequest::WindowClose { id: Some(id) },
             "stash" => ControlRequest::StashWindow { id: Some(id) },
+            "unstash" if !window.stashed => return Err(Code::Blocked),
             "unstash" => ControlRequest::UnstashWindow { id: Some(id) },
             _ => return Err(Code::Unsupported),
         })
@@ -133,7 +144,7 @@ impl Isolated {
             ("cycle_layout", None, None, Some(out)) => {
                 ControlRequest::LayoutCycle { output: Some(out) }
             }
-            ("switch_workspace", None, Some(id @ 1..), Some(out)) => {
+            ("switch_workspace", None, Some(id @ 1..=WorkspaceKey::MAX_INDEX), Some(out)) => {
                 ControlRequest::SwitchWorkspace {
                     id,
                     output: Some(out),

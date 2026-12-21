@@ -62,8 +62,8 @@ pub(super) fn spawn(display: &Path, index: usize) -> Result<Worker> {
         .name(format!("fixture-{index}"))
         .spawn(move || {
             use rustix::event::{PollFd, PollFlags, poll};
-            while !client.closed
-                && queue.dispatch_pending(&mut client).is_ok()
+            while queue.dispatch_pending(&mut client).is_ok()
+                && !client.closed
                 && connection.flush().is_ok()
             {
                 let Some(read) = queue.prepare_read() else {
