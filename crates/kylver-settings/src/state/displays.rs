@@ -461,6 +461,7 @@ impl SettingsState {
             Some(pending) => pending.previous_outputs.clone(),
             None => self.displays.outputs.clone(),
         };
+        let pre_apply_live = self.displays.outputs.clone();
         let staged = self.display_draft_outputs.clone();
         match self.host.save_display_layout(&staged) {
             Ok(()) => {
@@ -497,11 +498,50 @@ impl SettingsState {
             }
             Err(err) => {
                 tracing::warn!(error = %err, "kylver-settings display layout apply failed");
-                self.save_error = Some(err);
-                self.status_banner = None;
-                let _ = self.poll_displays();
+                self.reconcile_failed_display_apply(err, &previous_outputs, &pre_apply_live);
             }
         }
+    }
+
+    pub(crate) fn reconcile_failed_display_apply(
+        &mut self,
+        err: String,
+        previous_outputs: &[OutputSummary],
+        pre_apply_live: &[OutputSummary],
+    ) {
+        self.status_banner = None;
+        let _ = self.poll_displays();
+        let remaining = remaining_changed_outputs(&self.displays.outputs, pre_apply_live);
+        if remaining.is_empty() {
+            self.save_error = Some(err);
+            return;
+        }
+        let (compositor_hdr_outputs, _) = pending_hdr_outputs(&self.displays.outputs);
+        let pre_hdr_local_revert_outputs = compute_pre_hdr_local_outputs(
+            &compositor_hdr_outputs,
+            &self.displays.outputs,
+            previous_outputs,
+        );
+        let has_local_non_hdr_changes = !pre_hdr_local_revert_outputs.is_empty()
+            || self.displays.outputs.iter().any(|out| {
+                !compositor_hdr_outputs.contains(&out.name)
+                    && previous_outputs
+                        .iter()
+                        .find(|base| base.name == out.name)
+                        .is_some_and(|base| editable_differs(out, base))
+            });
+        self.display_revert_pending = Some(DisplayRevertPending {
+            previous_outputs: previous_outputs.to_vec(),
+            remaining_secs: DISPLAY_REVERT_TIMEOUT_SECS,
+            last_tick: Instant::now(),
+            compositor_hdr_outputs,
+            pre_hdr_local_revert_outputs,
+            has_local_non_hdr_changes,
+        });
+        self.save_error = Some(format!(
+            "{err} (remaining changes on: {})",
+            remaining.join(", ")
+        ));
     }
 
     /// Confirms the applied display layout and any pending compositor HDR confirmations.
@@ -779,6 +819,22 @@ fn recompute_local_non_hdr_flag(
     let changed = pending.has_local_non_hdr_changes != next_local;
     pending.has_local_non_hdr_changes = next_local;
     changed
+}
+
+fn remaining_changed_outputs(
+    live_outputs: &[OutputSummary],
+    previous_outputs: &[OutputSummary],
+) -> Vec<String> {
+    live_outputs
+        .iter()
+        .filter(|live| {
+            previous_outputs
+                .iter()
+                .find(|base| base.name == live.name)
+                .is_some_and(|base| editable_differs(live, base))
+        })
+        .map(|live| live.name.clone())
+        .collect()
 }
 
 fn compute_pre_hdr_local_outputs(

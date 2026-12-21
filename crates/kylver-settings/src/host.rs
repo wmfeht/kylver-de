@@ -15,8 +15,11 @@ mod trait_def;
 
 pub use config_health::{ConfigFileKind, ConfigFileStatus, ConfigHealth};
 
+#[cfg(test)]
+pub(crate) use display::order_display_layout_commands;
 pub(crate) use display::{
-    build_monitor_set_command, build_night_light_commands, order_display_layout_commands,
+    apply_display_layout_with_rollback, build_monitor_set_command, build_night_light_commands,
+    order_display_layout_entries,
 };
 pub use extensions::{
     ExtensionHealth, ExtensionSettingsDescriptor, parse_shell_extensions_payload,

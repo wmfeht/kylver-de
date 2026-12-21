@@ -352,20 +352,19 @@ fn apply_display_draft_recomputes_pre_hdr_and_surfaces_partial_failure() {
     assert!(state.display_revert_pending.is_none());
 
     // Partial failure: DP-1 (independent) enables HDR first, then eDP-1 (disabled, ordered last)
-    // fails -> error recorded, draft stays dirty, and poll_displays surfaces DP-1's pending HDR
-    // revert banner.
+    // fails -> DP-1 is rolled back to SDR baseline, error recorded, draft stays dirty, and no
+    // revert banner remains pending.
     host.set_monitor_set_error("eDP-1", Some("modeset busy".to_owned()));
     state.update_display_draft("DP-1", |o| o.hdr_enabled = true);
     state.update_display_draft("eDP-1", |o| o.enabled = false);
     state.apply_display_draft();
     assert_eq!(state.save_error.as_deref(), Some("modeset busy"));
     assert!(state.display_draft_has_changes());
-    assert!(
-        state
-            .display_revert_pending
-            .as_ref()
-            .is_some_and(|p| p.compositor_hdr_outputs.contains("DP-1"))
-    );
+    assert!(state.display_revert_pending.is_none());
+    let live = host.load_displays();
+    let dp1 = find_output(&live.outputs, "DP-1");
+    assert!(!dp1.hdr_enabled);
+    assert!(dp1.hdr_revert_remaining_secs.is_none());
 }
 
 #[test]

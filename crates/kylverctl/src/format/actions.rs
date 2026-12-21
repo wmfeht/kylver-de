@@ -199,6 +199,9 @@ fn monitor_confirmation(command: &MonitorCommand) -> String {
         MonitorCommand::Set { name, .. } => format!("Updated monitor {name}"),
         MonitorCommand::Confirm { name } => format!("Confirmed HDR on monitor {name}"),
         MonitorCommand::Revert { name } => format!("Reverted monitor {name} to SDR"),
+        MonitorCommand::ApplyLayout { outputs } => {
+            format!("Updated {} monitor(s)", outputs.len())
+        }
     }
 }
 

@@ -258,3 +258,211 @@ fn in_memory_set_stay_awake_and_integer_solar_toml_coordinates_stay_consistent()
     let transition = displays.night_light.transition_mins;
     assert_eq!(transition, 720);
 }
+
+#[test]
+fn apply_display_layout_with_rollback_replays_baseline_and_reports_rollback_errors() {
+    let mut base_edp = make_out("eDP-1", true, None);
+    base_edp.transform = 0;
+    let mut base_dp = make_out("DP-1", true, None);
+    base_dp.transform = 0;
+    let baseline = vec![base_edp.clone(), base_dp.clone()];
+
+    let mut next_edp = base_edp;
+    next_edp.transform = 1;
+    let mut next_dp = base_dp;
+    next_dp.transform = 3;
+    let staged = vec![next_edp, next_dp];
+
+    let mut seen = Vec::new();
+    let err = crate::host::apply_display_layout_with_rollback(&staged, &baseline, |cmd| {
+        let MonitorCommand::Set {
+            name, transform, ..
+        } = cmd
+        else {
+            panic!("expected Set command");
+        };
+        seen.push((name.clone(), transform));
+        if name == "DP-1" && transform == Some(3) {
+            return Err("dp modeset failed".to_owned());
+        }
+        Ok(make_out(&name, true, None))
+    })
+    .expect_err("layout apply must fail");
+
+    assert_eq!(err, "dp modeset failed");
+    assert_eq!(
+        seen,
+        vec![
+            ("eDP-1".to_owned(), Some(1)),
+            ("DP-1".to_owned(), Some(3)),
+            ("eDP-1".to_owned(), Some(0)),
+        ]
+    );
+
+    let rb_err = crate::host::apply_display_layout_with_rollback(&staged, &baseline, |cmd| {
+        let MonitorCommand::Set {
+            name, transform, ..
+        } = cmd
+        else {
+            panic!("expected Set command");
+        };
+        if name == "DP-1" {
+            return Err("dp modeset failed".to_owned());
+        }
+        if name == "eDP-1" && transform == Some(0) {
+            return Err("edp rollback stuck".to_owned());
+        }
+        Ok(make_out(&name, true, None))
+    })
+    .expect_err("layout apply with failed rollback must report both errors");
+
+    assert!(rb_err.contains("dp modeset failed"));
+    assert!(rb_err.contains("eDP-1: edp rollback stuck"));
+}
+
+#[test]
+fn in_memory_apply_layout_is_atomic_on_error() {
+    let mem = InMemorySettingsHost::new();
+    mem.set_monitor_set_error("DP-1", Some("modeset busy".to_owned()));
+    let entry = |name: &str, transform: u8| kylver_protocol::ipc::MonitorLayoutEntry {
+        name: name.to_owned(),
+        transform: Some(transform),
+        ..kylver_protocol::ipc::MonitorLayoutEntry::default()
+    };
+
+    let err = mem
+        .apply_monitor_command(MonitorCommand::ApplyLayout {
+            outputs: vec![entry("eDP-1", 1), entry("DP-1", 1)],
+        })
+        .expect_err("batch must fail when DP-1 fails");
+
+    assert_eq!(err, "modeset busy");
+    let outputs = mem.load_displays().outputs;
+    assert_eq!(outputs[0].transform, 0);
+    assert_eq!(outputs[1].transform, 0);
+}
+
+#[test]
+fn in_memory_apply_layout_orders_enable_before_disable() {
+    let mem = InMemorySettingsHost::new();
+    mem.mutate_displays(|d| {
+        if let Some(dp) = d.outputs.iter_mut().find(|o| o.name == "DP-1") {
+            dp.enabled = false;
+        }
+    });
+    let entry = |name: &str, enabled: bool| kylver_protocol::ipc::MonitorLayoutEntry {
+        name: name.to_owned(),
+        enabled: Some(enabled),
+        ..kylver_protocol::ipc::MonitorLayoutEntry::default()
+    };
+
+    mem.apply_monitor_command(MonitorCommand::ApplyLayout {
+        outputs: vec![entry("eDP-1", false), entry("DP-1", true)],
+    })
+    .expect("ApplyLayout must sort enabled independent outputs before disabled ones");
+
+    let outputs = mem.load_displays().outputs;
+    let edp = outputs.iter().find(|o| o.name == "eDP-1").expect("eDP-1");
+    let dp = outputs.iter().find(|o| o.name == "DP-1").expect("DP-1");
+    assert!(!edp.enabled);
+    assert!(dp.enabled);
+}
+
+fn legacy_monitor_reply(
+    req: &kylver_protocol::ipc::ControlRequest,
+    list_payload: &serde_json::Value,
+) -> kylver_protocol::ipc::ControlResponse {
+    use kylver_protocol::ipc::{ControlRequest, ControlResponse};
+    match req {
+        ControlRequest::Monitor {
+            command: MonitorCommand::ApplyLayout { .. },
+        } => ControlResponse::err("invalid control request: unknown variant `apply-layout`"),
+        ControlRequest::Monitor {
+            command: MonitorCommand::List,
+        } => ControlResponse::Ok {
+            message: Some("monitors".to_owned()),
+            data: Some(list_payload.clone()),
+        },
+        ControlRequest::Monitor {
+            command: MonitorCommand::Set { name, .. },
+        } if name == "DP-1" => ControlResponse::err("dp failed"),
+        ControlRequest::Monitor {
+            command: MonitorCommand::Set { name, .. },
+        } => ControlResponse::Ok {
+            message: Some("updated".to_owned()),
+            data: Some(serde_json::to_value(make_out(name, true, None)).expect("val")),
+        },
+        _ => ControlResponse::err("unexpected request"),
+    }
+}
+
+fn spawn_legacy_monitor_server(
+    listener: std::os::unix::net::UnixListener,
+    requests: std::sync::Arc<std::sync::Mutex<Vec<kylver_protocol::ipc::ControlRequest>>>,
+) -> std::thread::JoinHandle<()> {
+    use std::io::{BufRead, BufReader, Write};
+    let baseline_outputs = vec![make_out("eDP-1", true, None), make_out("DP-1", true, None)];
+    let list_payload = serde_json::to_value(&baseline_outputs).expect("serialize list");
+    std::thread::spawn(move || {
+        for _ in 0..5 {
+            let Ok((stream, _)) = listener.accept() else {
+                break;
+            };
+            let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+            let mut line = String::new();
+            if reader.read_line(&mut line).expect("read") == 0 {
+                break;
+            }
+            let req = serde_json::from_str(line.trim()).expect("parse request");
+            let resp = legacy_monitor_reply(&req, &list_payload);
+            requests.lock().expect("lock").push(req);
+            let mut writer = stream;
+            writeln!(writer, "{}", serde_json::to_string(&resp).expect("json")).expect("write");
+            writer.flush().expect("flush");
+        }
+    })
+}
+
+#[test]
+fn live_save_display_layout_sends_apply_layout_and_falls_back_on_legacy_compositor() {
+    use kylver_protocol::ipc::ControlRequest;
+    use std::os::unix::net::UnixListener;
+    use std::sync::{Arc, Mutex};
+
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let sock_path = tmp.path().join("kylver.sock");
+    let listener = UnixListener::bind(&sock_path).expect("bind socket");
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let handle = spawn_legacy_monitor_server(listener, Arc::clone(&requests));
+
+    let paths = ServicePaths::in_dir(tmp.path());
+    let live = LiveSettingsHost::with_service_paths(paths, None, sock_path, None);
+    let mut edp = make_out("eDP-1", true, None);
+    edp.transform = 1;
+    let mut dp = make_out("DP-1", true, None);
+    dp.transform = 1;
+
+    let err = live
+        .save_display_layout(&[edp, dp])
+        .expect_err("fallback must propagate DP-1 error");
+    handle.join().expect("server thread");
+
+    assert_eq!(err, "dp failed");
+    let recorded = requests.lock().expect("lock");
+    assert!(matches!(
+        recorded.first(),
+        Some(ControlRequest::Monitor {
+            command: MonitorCommand::ApplyLayout { .. }
+        })
+    ));
+    assert!(matches!(
+        recorded.last(),
+        Some(ControlRequest::Monitor {
+            command: MonitorCommand::Set {
+                name,
+                transform: Some(0),
+                ..
+            }
+        }) if name == "eDP-1"
+    ));
+}
