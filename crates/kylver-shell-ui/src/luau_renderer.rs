@@ -330,6 +330,8 @@ impl ExtensionActionSink {
     }
 }
 
+const INPUT_HANDLE_WAIT: std::time::Duration = std::time::Duration::from_millis(25);
+
 pub(crate) fn try_extension_handle(
     extensions: &Mutex<ExtensionManager>,
     ext_id: &str,
@@ -338,6 +340,28 @@ pub(crate) fn try_extension_handle(
         Ok(mgr) => Ok(mgr.extension_handle(ext_id)),
         Err(std::sync::TryLockError::Poisoned(p)) => Ok(p.into_inner().extension_handle(ext_id)),
         Err(std::sync::TryLockError::WouldBlock) => Err(()),
+    }
+}
+
+// Wait briefly on contention from background event snapshots so discrete modal keypresses are not
+// silently dropped (especially when a modal sets `dismiss_on_escape = false`).
+pub(crate) fn try_extension_handle_for_input(
+    extensions: &Mutex<ExtensionManager>,
+    ext_id: &str,
+) -> Result<Option<kylver_luau::ExtensionHandle>, ()> {
+    let deadline = std::time::Instant::now() + INPUT_HANDLE_WAIT;
+    let mut attempt = 0_u32;
+    loop {
+        let result = try_extension_handle(extensions, ext_id);
+        if result.is_ok() || std::time::Instant::now() >= deadline {
+            return result;
+        }
+        if attempt < 8 {
+            std::thread::yield_now();
+        } else {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        attempt = attempt.saturating_add(1);
     }
 }
 

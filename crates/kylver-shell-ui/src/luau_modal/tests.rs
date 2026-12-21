@@ -11,11 +11,14 @@ use tempfile::TempDir;
 use super::*;
 
 fn load_modals(tmp: &TempDir) -> ExtensionManager {
-    let mut mgr = ExtensionManager::with_dirs(
-        Arc::new(NoopHostBridge),
-        Some(tmp.path().to_path_buf()),
-        None,
-    );
+    load_modals_with_bridge(tmp, Arc::new(NoopHostBridge))
+}
+
+fn load_modals_with_bridge(
+    tmp: &TempDir,
+    bridge: Arc<dyn kylver_luau::HostBridge>,
+) -> ExtensionManager {
+    let mut mgr = ExtensionManager::with_dirs(bridge, Some(tmp.path().to_path_buf()), None);
     assert!(mgr.discover_and_load().is_empty());
     mgr
 }
@@ -982,5 +985,132 @@ return ext
         driver.blur_rect(),
         None,
         "fullscreen card modal must not emit a full-output blur_rect"
+    );
+}
+
+#[derive(Default)]
+struct EscapeCountBridge {
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl kylver_luau::HostBridge for EscapeCountBridge {
+    fn compositor_call(
+        &self,
+        _ext_id: &str,
+        method: &str,
+        _params: serde_json::Value,
+    ) -> kylver_luau::HostResult<serde_json::Value> {
+        if method == "workspaces" {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        Ok(json!([]))
+    }
+}
+
+fn write_lua_escape_modal(tmp: &TempDir) {
+    let ext_dir = tmp.path().join("lua-escape");
+    std::fs::create_dir_all(&ext_dir).expect("mkdir");
+    std::fs::write(
+        ext_dir.join("manifest.toml"),
+        r#"
+id = "test.lua_escape"
+name = "Lua Escape"
+version = "0.1.0"
+kinds = ["modal"]
+capabilities = ["compositor"]
+
+[modal]
+placement = "center"
+dismiss_on_escape = false
+"#,
+    )
+    .expect("manifest");
+    std::fs::write(
+        ext_dir.join("init.luau"),
+        r#"
+local ext = {}
+function ext.render_modal()
+    return ui.text("BODY")
+end
+function ext.on_key(_state, ev)
+    if ev.key == "Escape" then
+        shell.compositor.workspaces()
+        return true
+    end
+    return false
+end
+return ext
+"#,
+    )
+    .expect("script");
+}
+
+#[test]
+fn luau_modal_escape_retries_briefly_contended_extension_manager() {
+    let tmp = TempDir::new().expect("tempdir");
+    write_lua_escape_modal(&tmp);
+
+    let bridge = Arc::new(EscapeCountBridge::default());
+    let mgr = load_modals_with_bridge(&tmp, bridge.clone());
+    assert_eq!(
+        mgr.extension_status("test.lua_escape"),
+        Some(&kylver_luau::ExtensionStatus::Active)
+    );
+    let spec = mgr.modal_spec("test.lua_escape").expect("modal spec");
+    assert!(!spec.dismiss_on_escape);
+
+    let extensions = Arc::new(Mutex::new(mgr));
+    let active_modal = ActiveModalState::new();
+    active_modal.set(ActiveModal {
+        ext_id: "test.lua_escape".to_owned(),
+        args: json!({}),
+        monitor: None,
+        spec,
+    });
+    let (tx, rx) = mpsc::channel();
+    let dispatcher = ShellDispatcher::from_mpsc(tx);
+    let surface = LuauModalSurface::new(Arc::clone(&extensions), active_modal, dispatcher.clone());
+    let hub = ServiceHub::offline();
+    let ctx = SurfaceContext::new(
+        LUAU_MODAL_SURFACE_ID,
+        Arc::new(hub.snapshot()),
+        None,
+        (1440.0, 900.0),
+        1.0,
+        true,
+    );
+    let mut driver = ComponentPanelDriver::new(Box::new(surface), ctx, dispatcher.clone())
+        .expect("create modal driver");
+    let _ = driver
+        .step_frame(0.0, &dispatcher)
+        .expect("step modal")
+        .expect("commit");
+    driver.on_keyboard_enter();
+
+    let (locked_tx, locked_rx) = mpsc::channel();
+    let contended = Arc::clone(&extensions);
+    let holder = std::thread::spawn(move || {
+        let _guard = contended.lock().expect("lock extensions");
+        locked_tx.send(()).expect("signal locked");
+        std::thread::sleep(std::time::Duration::from_millis(8));
+    });
+    locked_rx.recv().expect("wait for lock");
+
+    let _ = driver.on_key(KeyEvent::from(Key::Escape), true, false, &dispatcher);
+    let _ = driver
+        .step_frame(1.0 / 60.0, &dispatcher)
+        .expect("step after escape");
+    holder.join().expect("join holder");
+
+    let actions: Vec<_> = rx.try_iter().collect();
+    assert_eq!(
+        actions,
+        vec![ShellAction::RequestRedraw],
+        "expected Escape to reach Lua on_key and request redraw"
+    );
+    assert_eq!(
+        bridge.calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "expected Lua on_key to invoke compositor_call once"
     );
 }

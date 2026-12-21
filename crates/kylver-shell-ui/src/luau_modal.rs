@@ -317,7 +317,7 @@ impl ShellComponent for LuauModalSurface {
         self.sync_image_pool_for_modal(Some(&modal.ext_id));
 
         let (handled, reveal) =
-            crate::luau_renderer::try_extension_handle(&self.extensions, &modal.ext_id)
+            crate::luau_renderer::try_extension_handle_for_input(&self.extensions, &modal.ext_id)
                 .ok()
                 .flatten()
                 .map_or((false, None), |h| {
