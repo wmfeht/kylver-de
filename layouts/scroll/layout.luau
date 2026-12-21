@@ -194,21 +194,56 @@ type DropTarget = {
 	col_idx: number,
 }
 
+type SavedWindowHeight = {
+	id: number,
+	height: WindowHeight,
+	preset_height_idx: number?,
+}
+
+type VerticalResizePair = {
+	upper_id: number,
+	lower_id: number,
+	upper_sign: number,
+}
+
+type VerticalPairStep = {
+	start_upper: number,
+	start_lower: number,
+	target_upper: number,
+}
+
+type VerticalPairBounds = {
+	min_upper: number,
+	min_lower: number,
+	max_upper_hint: number?,
+	max_lower_hint: number?,
+}
+
+type VerticalPairRange = {
+	hard_lo: number,
+	hard_hi: number,
+	lo_min: number,
+	hi_min: number,
+	pair_sum: number,
+}
+
 type ActiveDrag = {
 	kind: "move" | "resize",
 	window: number,
 	start_x: number,
 	start_y: number,
 	start_col_w: number?,
-	start_win_h: number?,
+	start_win_heights: { [number]: number }?,
 	start_camera_x: number,
 	start_manual_camera: boolean,
+	horizontal_applied: boolean,
+	vertical_applied: boolean,
 	orig_col_width: ColumnWidth?,
 	orig_col_maximized: boolean?,
 	orig_col_saved_width: ColumnWidth?,
 	orig_col_preset_width_idx: number?,
-	orig_win_height: WindowHeight?,
-	orig_win_preset_height_idx: number?,
+	orig_win_heights: { SavedWindowHeight }?,
+	vertical_pair: VerticalResizePair?,
 	resize_edges: ResizeEdges?,
 	drop_target: DropTarget?,
 	drag_spans: { ColumnSpan }?,
@@ -872,6 +907,20 @@ local function window_height_bounds_for_idx(
 	return min_h, max_h
 end
 
+local function proportion_to_height_px(
+	value: number,
+	vp: Viewport,
+	min_h: number,
+	max_h: number?
+): number
+	local p = clamp(value, 0.05, 1.0)
+	local raw = round((vp.h + vp.inner) * p - vp.inner)
+	if max_h ~= nil then
+		return clamp(raw, min_h, max_h)
+	end
+	return math.max(min_h, raw)
+end
+
 local function resolve_column_heights(
 	col: ScrollColumn,
 	vp: Viewport,
@@ -901,8 +950,7 @@ local function resolve_column_heights(
 		local min_i = mins[i] or 1
 		local h = col.windows[i].height
 		if h.kind == "proportion" then
-			local p = clamp(h.value, 0.05, 1.0)
-			local desired = math.max(min_i, round((vp.h + vp.inner) * p - vp.inner))
+			local desired = proportion_to_height_px(h.value, vp, min_i, nil)
 			explicit_h[i] = desired
 			table.insert(explicit_indices, i)
 			explicit_sum += desired
@@ -1752,10 +1800,297 @@ local function apply_column_width_spec(
 	return false
 end
 
+local function find_window_in_column(col: ScrollColumn, id: number): number?
+	for i = 1, #col.windows do
+		if col.windows[i].id == id then
+			return i
+		end
+	end
+	return nil
+end
+
+local function window_max_height_hint(
+	win_id: number,
+	win_map: { [number]: LayoutWindow }
+): number?
+	local lw = win_map[win_id]
+	if lw ~= nil and type(lw.max_height) == "number" and lw.max_height > 0 then
+		return round(lw.max_height)
+	end
+	return nil
+end
+
+local function resolve_vertical_resize_pair(
+	col: ScrollColumn,
+	win_idx: number,
+	edges: ResizeEdges?
+): VerticalResizePair?
+	local n = #col.windows
+	if n < 2 or col.display ~= "tiled" or edges == nil or edges.top == edges.bottom then
+		return nil
+	end
+	if edges.top then
+		if win_idx > 1 then
+			return {
+				upper_id = col.windows[win_idx - 1].id,
+				lower_id = col.windows[win_idx].id,
+				upper_sign = 1.0,
+			}
+		end
+		return {
+			upper_id = col.windows[1].id,
+			lower_id = col.windows[2].id,
+			upper_sign = -1.0,
+		}
+	end
+	if win_idx < n then
+		return {
+			upper_id = col.windows[win_idx].id,
+			lower_id = col.windows[win_idx + 1].id,
+			upper_sign = 1.0,
+		}
+	end
+	return {
+		upper_id = col.windows[n - 1].id,
+		lower_id = col.windows[n].id,
+		upper_sign = -1.0,
+	}
+end
+
+local function clamp_vertical_pair_feasible(
+	step: VerticalPairStep,
+	range: VerticalPairRange,
+	bounds: VerticalPairBounds
+): number
+	local cur_c = clamp(step.start_upper, range.hard_lo, range.hard_hi)
+	local tgt_c = clamp(step.target_upper, range.hard_lo, range.hard_hi)
+	local eff_max_hi = range.hi_min
+	if bounds.max_upper_hint ~= nil then
+		local cap = if cur_c <= bounds.max_upper_hint then bounds.max_upper_hint else cur_c
+		eff_max_hi = clamp(cap, range.hard_lo, range.hard_hi)
+	end
+	local eff_max_lo = range.lo_min
+	if bounds.max_lower_hint ~= nil then
+		local cur_lower = range.pair_sum - cur_c
+		local floor = if cur_lower <= bounds.max_lower_hint then range.pair_sum - bounds.max_lower_hint else cur_c
+		eff_max_lo = clamp(floor, range.hard_lo, range.hard_hi)
+	end
+	local combined_lo = math.max(range.lo_min, eff_max_lo)
+	local combined_hi = math.min(range.hi_min, eff_max_hi)
+	if combined_lo <= combined_hi then
+		return clamp(tgt_c, combined_lo, combined_hi)
+	end
+
+	local base = clamp(tgt_c, range.lo_min, range.hi_min)
+	local cur_in_min = clamp(cur_c, range.lo_min, range.hi_min)
+	if base > cur_in_min and bounds.max_upper_hint ~= nil then
+		local cap = clamp(bounds.max_upper_hint, range.lo_min, range.hi_min)
+		return math.min(base, math.max(cur_in_min, cap))
+	end
+	if base < cur_in_min and bounds.max_lower_hint ~= nil then
+		local floor = clamp(range.pair_sum - bounds.max_lower_hint, range.lo_min, range.hi_min)
+		return math.max(base, math.min(cur_in_min, floor))
+	end
+	return base
+end
+
+local function clamp_vertical_pair_upper_height(
+	step: VerticalPairStep,
+	bounds: VerticalPairBounds
+): (number, number)
+	local pair_sum = step.start_upper + step.start_lower
+	local hard_lo = math.min(1, pair_sum)
+	local hard_hi = math.max(hard_lo, pair_sum - hard_lo)
+	if hard_lo >= hard_hi then
+		return hard_lo, pair_sum - hard_lo
+	end
+	local cur_c = clamp(step.start_upper, hard_lo, hard_hi)
+	local tgt_c = clamp(step.target_upper, hard_lo, hard_hi)
+	local lo_min = clamp(bounds.min_upper, hard_lo, hard_hi)
+	local hi_min = clamp(pair_sum - bounds.min_lower, hard_lo, hard_hi)
+
+	local new_upper: number
+	if lo_min > hi_min then
+		-- Impossible to satisfy both minimums; never push an already-undersized side lower.
+		if cur_c < hi_min then
+			new_upper = clamp(tgt_c, cur_c, hi_min)
+		elseif cur_c > lo_min then
+			new_upper = clamp(tgt_c, lo_min, cur_c)
+		else
+			new_upper = cur_c
+		end
+	else
+		new_upper = clamp_vertical_pair_feasible(step, {
+			hard_lo = hard_lo,
+			hard_hi = hard_hi,
+			lo_min = lo_min,
+			hi_min = hi_min,
+			pair_sum = pair_sum,
+		}, bounds)
+	end
+	return new_upper, pair_sum - new_upper
+end
+
+local function sibling_heights_match(
+	col: ScrollColumn,
+	upper_idx: number,
+	lower_idx: number,
+	resolved: { number },
+	start_heights: { [number]: number }
+): boolean
+	for i = 1, #col.windows do
+		if i ~= upper_idx and i ~= lower_idx then
+			local expected = start_heights[col.windows[i].id]
+			if expected ~= nil and resolved[i] ~= expected then
+				return false
+			end
+		end
+	end
+	return true
+end
+
+local function materialize_sibling_heights(
+	col: ScrollColumn,
+	upper_idx: number,
+	lower_idx: number,
+	start_heights: { [number]: number }
+)
+	for i = 1, #col.windows do
+		if i ~= upper_idx and i ~= lower_idx then
+			local expected = start_heights[col.windows[i].id]
+			if expected ~= nil then
+				col.windows[i].height = { kind = "fixed", px = expected }
+				col.windows[i].preset_height_idx = nil
+			end
+		end
+	end
+end
+
+local function apply_vertical_resize_drag(
+	col: ScrollColumn,
+	drag: ActiveDrag,
+	dy: number,
+	vp: Viewport,
+	win_map: { [number]: LayoutWindow }
+)
+	local pair = drag.vertical_pair
+	local start_heights = drag.start_win_heights
+	if pair == nil or start_heights == nil or #col.windows < 2 or col.display ~= "tiled" then
+		return
+	end
+	local upper_idx = find_window_in_column(col, pair.upper_id)
+	local lower_idx = find_window_in_column(col, pair.lower_id)
+	if upper_idx == nil or lower_idx == nil or upper_idx == lower_idx then
+		return
+	end
+	local start_upper = start_heights[pair.upper_id]
+	local start_lower = start_heights[pair.lower_id]
+	if start_upper == nil or start_lower == nil then
+		return
+	end
+
+	local mins, _ = window_min_heights(col, vp, win_map)
+	local target_upper = round(start_upper + dy * pair.upper_sign)
+	local new_upper, new_lower = clamp_vertical_pair_upper_height({
+		start_upper = start_upper,
+		start_lower = start_lower,
+		target_upper = target_upper,
+	}, {
+		min_upper = mins[upper_idx] or 1,
+		min_lower = mins[lower_idx] or 1,
+		max_upper_hint = window_max_height_hint(pair.upper_id, win_map),
+		max_lower_hint = window_max_height_hint(pair.lower_id, win_map),
+	})
+
+	col.windows[upper_idx].height = { kind = "fixed", px = new_upper }
+	col.windows[upper_idx].preset_height_idx = nil
+	col.windows[lower_idx].height = { kind = "fixed", px = new_lower }
+	col.windows[lower_idx].preset_height_idx = nil
+
+	-- Materialize sibling heights only if oversubscribed explicit heights or auto rounding
+	-- would shift any non-participating window from its pre-drag height.
+	local resolved = resolve_column_heights(col, vp, win_map)
+	local exact = resolved[upper_idx] == new_upper
+		and resolved[lower_idx] == new_lower
+		and sibling_heights_match(col, upper_idx, lower_idx, resolved, start_heights)
+	if not exact then
+		materialize_sibling_heights(col, upper_idx, lower_idx, start_heights)
+	end
+end
+
+local function rebalance_explicit_siblings_for_height(
+	col: ScrollColumn,
+	win_idx: number,
+	cur_heights: { number },
+	target_h: number,
+	vp: Viewport,
+	win_map: { [number]: LayoutWindow }
+)
+	local n = #col.windows
+	if n < 2 then
+		return
+	end
+	for i = 1, n do
+		if i ~= win_idx and col.windows[i].height.kind == "auto" then
+			return
+		end
+	end
+
+	local mins, avail_h = window_min_heights(col, vp, win_map)
+	local target_other_total = avail_h - target_h
+	local cur_other_total = 0
+	local other_min_sum = 0
+	local last_other = 0
+	for i = 1, n do
+		if i ~= win_idx then
+			cur_other_total += cur_heights[i] or (mins[i] or 1)
+			other_min_sum += mins[i] or 1
+			last_other = i
+		end
+	end
+	if target_other_total < other_min_sum or last_other == 0 then
+		return
+	end
+
+	local scale = if cur_other_total > 0 then target_other_total / cur_other_total else 1.0
+	local used = 0
+	local rem_min = other_min_sum
+	local denom = math.max(1, vp.h + vp.inner)
+	for i = 1, n do
+		if i ~= win_idx then
+			local min_i = mins[i] or 1
+			rem_min -= min_i
+			local cur_i = cur_heights[i] or min_i
+			local next_i: number
+			if i == last_other then
+				next_i = math.max(min_i, target_other_total - used)
+			else
+				local max_i = math.max(min_i, target_other_total - used - rem_min)
+				next_i = clamp(round(cur_i * scale), min_i, max_i)
+			end
+			local sibling = col.windows[i]
+			if sibling.height.kind == "proportion" then
+				local expected_px = proportion_to_height_px(sibling.height.value, vp, min_i, nil)
+				if math.abs(expected_px - next_i) > 1 then
+					sibling.height = {
+						kind = "proportion",
+						value = clamp((next_i + vp.inner) / denom, 0.05, 1.0),
+					}
+					sibling.preset_height_idx = nil
+				end
+			elseif sibling.height.kind == "fixed" and (next_i ~= cur_i or round(sibling.height.px) ~= next_i) then
+				sibling.height = { kind = "fixed", px = next_i }
+				sibling.preset_height_idx = nil
+			end
+			used += next_i
+		end
+	end
+end
+
 local function apply_window_height_spec(
 	col: ScrollColumn,
 	win_idx: number,
-	cur_h: number,
+	heights: { number },
 	spec_raw: string,
 	vp: Viewport,
 	win_map: { [number]: LayoutWindow }
@@ -1769,6 +2104,7 @@ local function apply_window_height_spec(
 		return false
 	end
 
+	local cur_h = heights[win_idx] or vp.h
 	local min_h, max_h = window_height_bounds_for_idx(col, win_idx, vp, win_map)
 
 	if s == "auto" then
@@ -1789,6 +2125,8 @@ local function apply_window_height_spec(
 			local next_p = clamp(cur_p + dir * ((delta :: number) / 100.0), lo_p, hi_p)
 			win.height = { kind = "proportion", value = next_p }
 			win.preset_height_idx = nil
+			local desired_px = proportion_to_height_px(next_p, vp, min_h, max_h)
+			rebalance_explicit_siblings_for_height(col, win_idx, heights, desired_px, vp, win_map)
 			return true
 		end
 	end
@@ -1804,6 +2142,7 @@ local function apply_window_height_spec(
 			local next_px = clamp(round(cur_h + dir * (delta :: number)), min_h, max_h)
 			win.height = { kind = "fixed", px = next_px }
 			win.preset_height_idx = nil
+			rebalance_explicit_siblings_for_height(col, win_idx, heights, next_px, vp, win_map)
 			return true
 		end
 	end
@@ -1811,7 +2150,13 @@ local function apply_window_height_spec(
 	local parsed = parse_window_height_token(s)
 	if parsed ~= nil then
 		if parsed.kind == "fixed" then
-			win.height = { kind = "fixed", px = clamp(parsed.px, min_h, max_h) }
+			local next_px = clamp(parsed.px, min_h, max_h)
+			win.height = { kind = "fixed", px = next_px }
+			rebalance_explicit_siblings_for_height(col, win_idx, heights, next_px, vp, win_map)
+		elseif parsed.kind == "proportion" then
+			win.height = parsed
+			local desired_px = proportion_to_height_px(parsed.value, vp, min_h, max_h)
+			rebalance_explicit_siblings_for_height(col, win_idx, heights, desired_px, vp, win_map)
 		else
 			win.height = parsed
 		end
@@ -2410,6 +2755,7 @@ function ScrollLayout.on_event(
 			if next_h ~= cur_h then
 				col.windows[win_idx].height = { kind = "fixed", px = next_h }
 				col.windows[win_idx].preset_height_idx = nil
+				rebalance_explicit_siblings_for_height(col, win_idx, heights, next_h, vp, win_map)
 			end
 		end
 
@@ -2429,7 +2775,6 @@ function ScrollLayout.on_event(
 		end
 
 		local col = state.columns[col_idx]
-		local sw = col.windows[win_idx]
 		local spans, total_w = compute_column_spans(state.columns, vp, win_map)
 		if event.kind == "move" then
 			local frozen_spans, frozen_displays = snapshot_drag_geometry(state.columns, spans)
@@ -2440,15 +2785,17 @@ function ScrollLayout.on_event(
 				start_x = event.x,
 				start_y = event.y,
 				start_col_w = spans[col_idx].width,
-				start_win_h = nil,
+				start_win_heights = nil,
 				start_camera_x = state.camera_x,
 				start_manual_camera = state.manual_camera,
+				horizontal_applied = false,
+				vertical_applied = false,
 				orig_col_width = nil,
 				orig_col_maximized = nil,
 				orig_col_saved_width = nil,
 				orig_col_preset_width_idx = nil,
-				orig_win_height = nil,
-				orig_win_preset_height_idx = nil,
+				orig_win_heights = nil,
+				vertical_pair = nil,
 				resize_edges = nil,
 				drop_target = target,
 				drag_spans = frozen_spans,
@@ -2458,23 +2805,36 @@ function ScrollLayout.on_event(
 			return state, { handled = true }
 		else
 			local heights = resolve_column_heights(col, vp, win_map)
+			local start_win_heights: { [number]: number } = {}
+			local orig_win_heights = table.create(#col.windows) :: { SavedWindowHeight }
+			for i = 1, #col.windows do
+				local win_entry = col.windows[i]
+				start_win_heights[win_entry.id] = heights[i] or vp.h
+				orig_win_heights[i] = {
+					id = win_entry.id,
+					height = copy_window_height(win_entry.height),
+					preset_height_idx = win_entry.preset_height_idx,
+				}
+			end
 			state.active_drag = {
 				kind = "resize",
 				window = event.window,
 				start_x = event.x,
 				start_y = event.y,
 				start_col_w = spans[col_idx].width,
-				start_win_h = heights[win_idx],
+				start_win_heights = start_win_heights,
 				start_camera_x = state.camera_x,
 				start_manual_camera = state.manual_camera,
+				horizontal_applied = false,
+				vertical_applied = false,
 				orig_col_width = copy_column_width(col.width),
 				orig_col_maximized = col.maximized,
 				orig_col_saved_width = if col.saved_width ~= nil
 					then copy_column_width(col.saved_width)
 					else nil,
 				orig_col_preset_width_idx = col.preset_width_idx,
-				orig_win_height = copy_window_height(sw.height),
-				orig_win_preset_height_idx = sw.preset_height_idx,
+				orig_win_heights = orig_win_heights,
+				vertical_pair = resolve_vertical_resize_pair(col, win_idx, event.edges),
 				resize_edges = event.edges,
 				drop_target = nil,
 				drag_spans = nil,
@@ -2545,8 +2905,10 @@ function ScrollLayout.on_event(
 			local dy = event.y - drag.start_y
 			local edges = drag.resize_edges
 
-			if edges == nil or edges.left or edges.right then
-				local sign_x = if edges ~= nil and edges.left and not edges.right then -1.0 else 1.0
+			if (edges == nil or edges.left ~= edges.right) and (drag.horizontal_applied or dx ~= 0) then
+				drag.horizontal_applied = true
+				local is_left = edges ~= nil and edges.left and not edges.right
+				local sign_x = if is_left then -1.0 else 1.0
 				local min_w, max_w = column_width_bounds(col, vp, win_map)
 				local base_w = drag.start_col_w or spans[col_idx].width
 				local next_w = clamp(round(base_w + dx * sign_x), min_w, max_w)
@@ -2554,15 +2916,15 @@ function ScrollLayout.on_event(
 				col.maximized = false
 				col.saved_width = nil
 				col.preset_width_idx = nil
+				if is_left then
+					state.camera_x = drag.start_camera_x + (next_w - base_w)
+					state.manual_camera = true
+				end
 			end
 
-			if #col.windows > 1 and col.display == "tiled" and edges ~= nil and (edges.top or edges.bottom) then
-				local sign_y = if edges.top and not edges.bottom then -1.0 else 1.0
-				local min_h, max_h = window_height_bounds_for_idx(col, win_idx, vp, win_map)
-				local base_h = drag.start_win_h or round(vp.h / #col.windows)
-				local next_h = clamp(round(base_h + dy * sign_y), min_h, max_h)
-				col.windows[win_idx].height = { kind = "fixed", px = next_h }
-				col.windows[win_idx].preset_height_idx = nil
+			if drag.vertical_applied or dy ~= 0 then
+				drag.vertical_applied = true
+				apply_vertical_resize_drag(col, drag, dy, vp, win_map)
 			end
 
 			return state, { handled = true, snap_springs = true }
@@ -2584,11 +2946,11 @@ function ScrollLayout.on_event(
 				commit_move_drop(state, drag.window, drag.drop_target, vp, cfg, win_map)
 			end
 		elseif drag.kind == "resize" then
-			local col_idx, win_idx = find_window(state, drag.window)
+			local col_idx, _ = find_window(state, drag.window)
 			if event.cancelled then
 				state.camera_x = drag.start_camera_x
 				state.manual_camera = drag.start_manual_camera
-				if col_idx ~= nil and win_idx ~= nil then
+				if col_idx ~= nil then
 					local col = state.columns[col_idx]
 					if drag.orig_col_width ~= nil then
 						col.width = copy_column_width(drag.orig_col_width)
@@ -2600,12 +2962,18 @@ function ScrollLayout.on_event(
 						then copy_column_width(drag.orig_col_saved_width)
 						else nil
 					col.preset_width_idx = drag.orig_col_preset_width_idx
-					if drag.orig_win_height ~= nil then
-						col.windows[win_idx].height = copy_window_height(drag.orig_win_height)
-						col.windows[win_idx].preset_height_idx = drag.orig_win_preset_height_idx
+					if drag.orig_win_heights ~= nil then
+						for i = 1, #drag.orig_win_heights do
+							local saved = drag.orig_win_heights[i]
+							local idx = find_window_in_column(col, saved.id)
+							if idx ~= nil then
+								col.windows[idx].height = copy_window_height(saved.height)
+								col.windows[idx].preset_height_idx = saved.preset_height_idx
+							end
+						end
 					end
 				end
-			elseif col_idx ~= nil then
+			elseif col_idx ~= nil and drag.horizontal_applied then
 				state.manual_camera = false
 				local spans, total_w = compute_column_spans(state.columns, vp, win_map)
 				update_camera_for_focus(state, col_idx, state.prev_focused_col, vp, cfg, spans, total_w)
@@ -2929,8 +3297,17 @@ function ScrollLayout.on_command(
 		else
 			next_idx = if backwards then n else 1
 		end
+		local heights = resolve_column_heights(col, vp, win_map)
+		local next_spec = copy_window_height(presets[next_idx])
 		sw.preset_height_idx = next_idx
-		sw.height = copy_window_height(presets[next_idx])
+		sw.height = next_spec
+		if next_spec.kind ~= "auto" then
+			local min_h, max_h = window_height_bounds_for_idx(col, win_idx, vp, win_map)
+			local desired_px = if next_spec.kind == "fixed"
+				then clamp(next_spec.px, min_h, max_h)
+				else proportion_to_height_px(next_spec.value, vp, min_h, max_h)
+			rebalance_explicit_siblings_for_height(col, win_idx, heights, desired_px, vp, win_map)
+		end
 		return state, { handled = true }
 
 	elseif command == "reset_window_height" then
@@ -2941,8 +3318,7 @@ function ScrollLayout.on_command(
 	elseif command == "set_window_height" then
 		if type(args.spec) == "string" then
 			local heights = resolve_column_heights(col, vp, win_map)
-			local cur_h = heights[win_idx] or vp.h
-			if apply_window_height_spec(col, win_idx, cur_h, args.spec, vp, win_map) then
+			if apply_window_height_spec(col, win_idx, heights, args.spec, vp, win_map) then
 				return state, { handled = true }
 			end
 		end
