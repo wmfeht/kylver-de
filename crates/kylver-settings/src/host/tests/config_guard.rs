@@ -92,10 +92,10 @@ fn malformed_keybinds_toml_blocks_writes_keeps_last_good_and_preserves_after_rep
         .expect_err("malformed keybinds.toml must refuse resize step edit");
     assert!(err.contains(&kb_path.display().to_string()), "{err}");
     assert!(err.contains("keybinds.toml"), "{err}");
-    assert_eq!(fs::read_to_string(&kb_path).expect("read"), broken);
+    assert_files_match(&[(&kb_path, broken)]);
 
     assert!(host.reset_all_keybinds().is_err());
-    assert_eq!(fs::read_to_string(&kb_path).expect("read"), broken);
+    assert_files_match(&[(&kb_path, broken)]);
 
     fs::write(&kb_path, valid).expect("repair keybinds.toml");
     host.set_resize_step_px(64).expect("save after repair");
@@ -203,4 +203,113 @@ fn backup_and_reset_config_saves_timestamped_backup_before_resetting() {
     );
     let reset = ShellConfig::load_from_path(&shell_path).expect("load reset shell.toml");
     assert_eq!(reset, ShellConfig::default());
+}
+
+fn assert_files_match(entries: &[(&std::path::Path, &str)]) {
+    for &(path, expected) in entries {
+        assert_eq!(
+            fs::read_to_string(path).expect("read"),
+            expected,
+            "unexpected contents in {}",
+            path.display()
+        );
+    }
+}
+
+#[test]
+fn backup_and_reset_refuses_to_reset_healthy_user_shell_for_malformed_system_layer() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let sys_dir = tmp.path().join("system");
+    let cfg_dir = tmp.path().join("config");
+    fs::create_dir_all(&sys_dir).expect("mkdir system");
+    fs::create_dir_all(&cfg_dir).expect("mkdir config");
+
+    let sys_shell = sys_dir.join("shell.toml");
+    let user_shell = cfg_dir.join("shell.toml");
+    let sys_broken = "[bar]\nfloating = true\n[unfinished\n";
+    let user_valid = "[bar]\nfloating = false\nfloating_margin_x = 31.0\n";
+    fs::write(&sys_shell, sys_broken).expect("write malformed system shell.toml");
+    fs::write(&user_shell, user_valid).expect("write valid user shell.toml");
+
+    let mut paths = ServicePaths::in_dir(tmp.path());
+    paths.system_shell_configs = vec![sys_shell.clone()];
+    let host = LiveSettingsHost::with_service_paths(
+        paths,
+        Some(cfg_dir.join("keybinds.toml")),
+        tmp.path().join("missing.sock"),
+        None,
+    );
+
+    let _ = host.shell_config();
+    let reported_path = host
+        .config_health()
+        .error_for(ConfigFileKind::Shell)
+        .map(|(p, _)| p.to_path_buf());
+    assert_eq!(reported_path.as_deref(), Some(sys_shell.as_path()));
+
+    let err = host
+        .backup_and_reset_config(ConfigFileKind::Shell)
+        .expect_err("must refuse resetting user shell.toml when system layer is malformed");
+    assert!(err.contains(&user_shell.display().to_string()), "{err}");
+    assert!(err.contains(&sys_shell.display().to_string()), "{err}");
+    assert_files_match(&[(&user_shell, user_valid), (&sys_shell, sys_broken)]);
+
+    let backups: Vec<_> = fs::read_dir(&cfg_dir)
+        .expect("read_dir")
+        .filter_map(Result::ok)
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("shell.toml.bak-")
+        })
+        .collect();
+    assert!(
+        backups.is_empty(),
+        "must not create backup of healthy user file"
+    );
+    let after_path = host
+        .config_health()
+        .error_for(ConfigFileKind::Shell)
+        .map(|(p, _)| p.to_path_buf());
+    assert_eq!(after_path.as_deref(), Some(sys_shell.as_path()));
+}
+
+#[test]
+fn reset_defaults_all_guards_shell_and_keybinds_before_mutating_files() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let (host, paths, kb_path) = make_live_host(tmp.path());
+    let shell_path = paths.shell_config.expect("shell_config path");
+    let theme_path = paths.user_theme.expect("user_theme path");
+
+    let theme_valid = "[palette]\naccent = \"#112233\"\n";
+    let shell_valid = "[bar]\nfloating = false\nfloating_margin_x = 31.0\n";
+    let kb_broken = "resize_step_px = 32\n[unfinished\n";
+    fs::write(&theme_path, theme_valid).expect("write theme.toml");
+    fs::write(&shell_path, shell_valid).expect("write shell.toml");
+    fs::write(&kb_path, kb_broken).expect("write malformed keybinds.toml");
+
+    let err = host
+        .reset_defaults(None)
+        .expect_err("malformed keybinds.toml must block reset_defaults(None)");
+    assert!(err.contains("keybinds.toml"), "{err}");
+    assert_files_match(&[
+        (&theme_path, theme_valid),
+        (&shell_path, shell_valid),
+        (&kb_path, kb_broken),
+    ]);
+
+    let shell_broken = "[bar]\nfloating_margin_x = 31.0\n[unfinished\n";
+    let kb_valid = "resize_step_px = 32\n[bindings]\nwindow_close = \"Mod+X\"\n";
+    fs::write(&shell_path, shell_broken).expect("write malformed shell.toml");
+    fs::write(&kb_path, kb_valid).expect("write keybinds.toml");
+
+    let err = host
+        .reset_defaults(None)
+        .expect_err("malformed shell.toml must block reset_defaults(None)");
+    assert!(err.contains("shell.toml"), "{err}");
+    assert_files_match(&[
+        (&theme_path, theme_valid),
+        (&shell_path, shell_broken),
+        (&kb_path, kb_valid),
+    ]);
 }

@@ -338,23 +338,68 @@ fn prepend_banners(state: &SettingsState, look: &KylverLook, content: &mut Vec<E
     }
 
     for &kind in state.page.config_files().iter().rev() {
-        if let Some((path, message)) = state.config_health.error_for(kind) {
-            content.insert(
-                0,
-                config_error_banner(look, kind, &path.display().to_string(), message),
-            );
+        if let Some(banner) = config_error_banner(state, look, kind) {
+            content.insert(0, banner);
         }
     }
 }
 
-fn config_error_banner(look: &KylverLook, kind: ConfigFileKind, path: &str, message: &str) -> El {
+fn config_error_banner(
+    state: &SettingsState,
+    look: &KylverLook,
+    kind: ConfigFileKind,
+) -> Option<El> {
+    let (path, message) = state.config_health.error_for(kind)?;
+    let can_reset = kind != ConfigFileKind::Shell || path == state.diagnostics.shell_config_path;
     let c = &look.kit.c;
     let key_base = format!("settings-config-error-{}", kind.as_str());
     let title = format!(
         "Malformed {} \u{2014} edits blocked until repaired",
         kind.file_name()
     );
-    let actions = row()
+    let actions = config_error_actions(look, kind, &key_base, can_reset);
+
+    Some(
+        col()
+            .key(key_base)
+            .w_full()
+            .mb(16.0)
+            .px(14.0)
+            .py(12.0)
+            .gap(6.0)
+            .radius(look.round(8.0))
+            .fill(c.warning.bg)
+            .border(1.0, c.warning.border)
+            .child(
+                row()
+                    .gap(8.0)
+                    .items_center()
+                    .child(look.icon_el(IconName::Warning, 16.0, c.warning.fg))
+                    .child(text(title).font(row_title_font(look)).color(c.warning.fg)),
+            )
+            .child(
+                text(path.display().to_string())
+                    .font(mono_font(look))
+                    .color(c.text_base)
+                    .wrap(),
+            )
+            .child(
+                text(message.to_owned())
+                    .font(row_desc_font(look))
+                    .color(c.warning.fg)
+                    .wrap(),
+            )
+            .child(actions),
+    )
+}
+
+fn config_error_actions(
+    look: &KylverLook,
+    kind: ConfigFileKind,
+    key_base: &str,
+    can_reset: bool,
+) -> El {
+    let mut actions = row()
         .gap(8.0)
         .pt(4.0)
         .items_center()
@@ -375,8 +420,9 @@ fn config_error_banner(look: &KylverLook, kind: ConfigFileKind, path: &str, mess
             false,
             false,
             move |s, _| s.retry_config_file(kind),
-        ))
-        .child(danger_action_button(
+        ));
+    if can_reset {
+        actions = actions.child(danger_action_button(
             look,
             format!("{key_base}-backup-reset"),
             "Back up & Reset",
@@ -384,37 +430,8 @@ fn config_error_banner(look: &KylverLook, kind: ConfigFileKind, path: &str, mess
             false,
             move |s, _| s.backup_and_reset_config(kind),
         ));
-
-    col()
-        .key(key_base)
-        .w_full()
-        .mb(16.0)
-        .px(14.0)
-        .py(12.0)
-        .gap(6.0)
-        .radius(look.round(8.0))
-        .fill(c.warning.bg)
-        .border(1.0, c.warning.border)
-        .child(
-            row()
-                .gap(8.0)
-                .items_center()
-                .child(look.icon_el(IconName::Warning, 16.0, c.warning.fg))
-                .child(text(title).font(row_title_font(look)).color(c.warning.fg)),
-        )
-        .child(
-            text(path.to_owned())
-                .font(mono_font(look))
-                .color(c.text_base)
-                .wrap(),
-        )
-        .child(
-            text(message.to_owned())
-                .font(row_desc_font(look))
-                .color(c.warning.fg)
-                .wrap(),
-        )
-        .child(actions)
+    }
+    actions
 }
 
 fn page_body(state: &SettingsState, look: &KylverLook, content: Vec<El>) -> El {

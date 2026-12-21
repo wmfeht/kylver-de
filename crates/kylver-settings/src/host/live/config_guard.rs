@@ -311,13 +311,8 @@ impl LiveSettingsHost {
         let Some(path) = self.config_file_path(kind) else {
             return Err(format!("Could not determine {} path", kind.file_name()));
         };
-        if kind == ConfigFileKind::Shell
-            && path == Path::new(kylver_services::SYSTEM_SHELL_CONFIG_PATH)
-        {
-            return Err(format!(
-                "Refusing to reset immutable system file {}",
-                path.display()
-            ));
+        if kind == ConfigFileKind::Shell {
+            self.guard_shell_layer_reset(&path)?;
         }
         let default_toml = default_toml_for(kind)?;
         let backup_path = backup_and_reset_file(&path, default_toml.as_bytes())?;
@@ -330,6 +325,27 @@ impl LiveSettingsHost {
             ),
             None => format!("Reset {} to defaults", kind.file_name()),
         })
+    }
+
+    fn guard_shell_layer_reset(&self, user_path: &Path) -> HostResult {
+        if user_path == Path::new(kylver_services::SYSTEM_SHELL_CONFIG_PATH) {
+            return Err(format!(
+                "Refusing to reset immutable system file {}",
+                user_path.display()
+            ));
+        }
+        let _ = self.load_shell_config_tracked();
+        let health = self.config_health_snapshot();
+        if let Some((err_path, _)) = health.error_for(ConfigFileKind::Shell)
+            && err_path != user_path
+        {
+            return Err(format!(
+                "Refusing to reset {}: malformed layer is {}",
+                user_path.display(),
+                err_path.display()
+            ));
+        }
+        Ok(())
     }
 
     fn reset_cache_and_reload(&self, kind: ConfigFileKind) {
@@ -360,10 +376,6 @@ impl LiveSettingsHost {
 }
 
 pub(in crate::host) fn config_health(host: &LiveSettingsHost) -> ConfigHealth {
-    let _ = host.load_shell_config_tracked();
-    let _ = host.load_keybind_overrides_tracked();
-    let _ = host.load_input_config_tracked();
-    host.refresh_sync_config_health();
     host.config_health_snapshot()
 }
 
