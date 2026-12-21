@@ -318,6 +318,7 @@ struct HostRuntime<T: HostTransport> {
     configured_geometry: BTreeMap<String, outputs::ConfiguredGeometry>,
     panels: BTreeMap<String, MountedPanel>,
     latest_snapshot: Arc<ShellSnapshot>,
+    snapshot_channel_active: bool,
     last_slices: SliceRevisions,
     last_activity_snapshot: Option<ActivitySnapshot>,
     last_app_catalog: Option<Vec<AppCatalogWireEntry>>,

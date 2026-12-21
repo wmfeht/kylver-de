@@ -658,12 +658,12 @@ impl Fcitx5Service {
         let mut controller_stream = signal_stream(&conn, controller.ok().map(|b| b.build())).await;
         refresh_fcitx5_from_dbus(self, &proxy, &on_change).await;
 
-        let mut poll_interval = tokio::time::interval(Duration::from_secs(2));
-        poll_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        // Consume the immediate first tick because we just refreshed above.
-        poll_interval.tick().await;
-
         while running.load(Ordering::Acquire) {
+            let poll_delay = fcitx5_poll_interval(
+                owner_stream.is_some(),
+                props_stream.is_some(),
+                controller_stream.is_some(),
+            );
             tokio::select! {
                 signal = next_signal(&mut owner_stream) => {
                     if let Some(signal) = signal {
@@ -686,7 +686,7 @@ impl Fcitx5Service {
                         None => controller_stream = None,
                     }
                 }
-                _ = poll_interval.tick() => {
+                () = next_poll_tick(poll_delay) => {
                     refresh_fcitx5_from_dbus(self, &proxy, &on_change).await;
                 }
             }
@@ -850,6 +850,23 @@ async fn signal_stream(
     MessageStream::for_match_rule(rule?, conn, Some(32))
         .await
         .ok()
+}
+
+const FCITX5_DEGRADED_POLL_INTERVAL: Duration = Duration::from_secs(2);
+
+fn fcitx5_poll_interval(owner_ok: bool, props_ok: bool, controller_ok: bool) -> Option<Duration> {
+    if owner_ok && (props_ok || controller_ok) {
+        None
+    } else {
+        Some(FCITX5_DEGRADED_POLL_INTERVAL)
+    }
+}
+
+async fn next_poll_tick(interval: Option<Duration>) {
+    match interval {
+        Some(delay) => tokio::time::sleep(delay).await,
+        None => std::future::pending().await,
+    }
 }
 
 async fn next_signal<S: futures_util::Stream + Unpin>(stream: &mut Option<S>) -> Option<S::Item> {
@@ -1057,5 +1074,24 @@ Layout=
             Err(ServiceError::InvalidArgs(_))
         ));
         assert!(!svc.snapshot().available);
+    }
+
+    #[test]
+    fn poll_interval_suppresses_polling_only_when_signals_are_healthy() {
+        assert_eq!(fcitx5_poll_interval(true, true, true), None);
+        assert_eq!(fcitx5_poll_interval(true, true, false), None);
+        assert_eq!(fcitx5_poll_interval(true, false, true), None);
+        assert_eq!(
+            fcitx5_poll_interval(true, false, false),
+            Some(FCITX5_DEGRADED_POLL_INTERVAL)
+        );
+        assert_eq!(
+            fcitx5_poll_interval(false, true, true),
+            Some(FCITX5_DEGRADED_POLL_INTERVAL)
+        );
+        assert_eq!(
+            fcitx5_poll_interval(false, false, false),
+            Some(FCITX5_DEGRADED_POLL_INTERVAL)
+        );
     }
 }

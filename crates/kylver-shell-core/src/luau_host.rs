@@ -391,6 +391,30 @@ impl HostBridge for RealHostBridge {
         }
         let updated = Value::Object(entry.clone());
         drop(guard);
+        if ext_id == "kylver.clock" {
+            let cfg = self.hub.snapshot_arc().config.clone();
+            let clock_mounted = kylver_services::is_bar_widget_mounted(
+                "kylver.clock",
+                true,
+                cfg.bar.layout.as_ref(),
+            ) && !cfg.extensions.is_disabled("kylver.clock");
+            if clock_mounted {
+                let mut merged = cfg.extensions.extension_settings_json("kylver.clock");
+                if let (Value::Object(base), Value::Object(overrides)) = (&mut merged, &updated) {
+                    base.extend(overrides.iter().map(|(k, v)| (k.clone(), v.clone())));
+                }
+                let show_seconds = merged
+                    .get("show_seconds")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let has_sec_fmt = merged
+                    .get("format")
+                    .and_then(Value::as_str)
+                    .is_some_and(|fmt| fmt.contains("%S"));
+                self.hub
+                    .set_clock_seconds_needed(show_seconds || has_sec_fmt);
+            }
+        }
         self.dispatcher.dispatch(ShellAction::RequestRedraw);
         Ok(updated)
     }

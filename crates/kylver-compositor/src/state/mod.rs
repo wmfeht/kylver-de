@@ -281,6 +281,7 @@ pub struct KylverState {
     pub image_capture: ImageCopyCaptureManager,
     /// Live presented FPS and compositor process CPU% sampler.
     pub perf: PerfMonitor,
+    pub perf_telemetry_enabled: bool,
     /// Persisted `~/.config/kylver/monitors.toml` display configuration store.
     pub monitor_store: MonitorConfigStore,
     /// Persisted `~/.config/kylver/hdr.toml` HDR configuration store and Tier 3 session state.

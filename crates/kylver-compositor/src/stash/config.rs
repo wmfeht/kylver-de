@@ -341,6 +341,98 @@ impl WorkspaceConfig {
     }
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct PerfTelemetryEnvelope {
+    bar: Option<PartialBarLayoutEnvelope>,
+    extensions: Option<PartialExtensionsEnvelope>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct PartialBarLayoutEnvelope {
+    layout: Option<PartialBarZones>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct PartialBarZones {
+    left: Option<Vec<String>>,
+    #[serde(alias = "center-begin")]
+    center_begin: Option<Vec<String>>,
+    center: Option<Vec<String>>,
+    #[serde(alias = "center-end")]
+    center_end: Option<Vec<String>>,
+    right: Option<Vec<String>>,
+}
+
+impl PartialBarZones {
+    fn contains(&self, widget_id: &str) -> bool {
+        [
+            self.left.as_deref(),
+            self.center_begin.as_deref(),
+            self.center.as_deref(),
+            self.center_end.as_deref(),
+            self.right.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|id| id.trim() == widget_id)
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct PartialExtensionsEnvelope {
+    disabled: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PerfTelemetryConfig {
+    pub enabled: bool,
+}
+
+impl PerfTelemetryConfig {
+    const PERF_EXT_ID: &str = "kylver.perf";
+
+    pub fn from_toml_str(raw: &str) -> Result<Self, toml::de::Error> {
+        let env: PerfTelemetryEnvelope = toml::from_str(raw)?;
+        let mut mounted = false;
+        let mut disabled = false;
+        Self::apply_envelope(env, &mut mounted, &mut disabled);
+        Ok(Self {
+            enabled: mounted && !disabled,
+        })
+    }
+
+    #[must_use]
+    pub fn load_layered(paths: &[PathBuf]) -> Self {
+        let mut mounted = false;
+        let mut disabled = false;
+        apply_layers(paths, "perf telemetry", |env: PerfTelemetryEnvelope| {
+            Self::apply_envelope(env, &mut mounted, &mut disabled);
+        });
+        Self {
+            enabled: mounted && !disabled,
+        }
+    }
+
+    #[must_use]
+    pub fn load_default() -> Self {
+        Self::load_layered(&default_layers())
+    }
+
+    fn apply_envelope(env: PerfTelemetryEnvelope, mounted: &mut bool, disabled: &mut bool) {
+        if let Some(layout) = env.bar.and_then(|b| b.layout) {
+            *mounted = layout.contains(Self::PERF_EXT_ID);
+        }
+        if let Some(list) = env.extensions.and_then(|e| e.disabled) {
+            *disabled = list.iter().any(|id| id.trim() == Self::PERF_EXT_ID);
+        }
+    }
+}
+
 fn apply_layers<T: serde::de::DeserializeOwned>(
     paths: &[PathBuf],
     section: &str,
@@ -412,4 +504,51 @@ fn glob_match_ascii_bytes(pat: &[u8], text: &[u8]) -> bool {
     }
 
     pat[p..].iter().all(|&byte| byte == b'*')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn perf_telemetry_config_defaults_off_and_tracks_layout_and_disabled() {
+        assert!(
+            !PerfTelemetryConfig::from_toml_str("")
+                .expect("empty")
+                .enabled
+        );
+        assert!(
+            !PerfTelemetryConfig::from_toml_str(
+                r#"
+[bar.layout]
+right = ["kylver.tray", "kylver.power"]
+"#
+            )
+            .expect("without perf")
+            .enabled
+        );
+        assert!(
+            PerfTelemetryConfig::from_toml_str(
+                r#"
+[bar.layout]
+center-end = ["kylver.perf"]
+"#
+            )
+            .expect("with perf")
+            .enabled
+        );
+        assert!(
+            !PerfTelemetryConfig::from_toml_str(
+                r#"
+[bar.layout]
+right = ["kylver.perf"]
+
+[extensions]
+disabled = ["kylver.perf"]
+"#
+            )
+            .expect("disabled perf")
+            .enabled
+        );
+    }
 }

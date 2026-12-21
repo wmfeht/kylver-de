@@ -195,7 +195,7 @@ impl ServiceHub {
             let _ = self.inner.notifications.ingest(incoming);
             let next_notif = self.inner.notifications.snapshot();
             self.inner.mutate_slices(|snap| {
-                snap.notifications = next_notif;
+                snap.notifications = std::sync::Arc::new(next_notif);
                 vec![ServiceSlice::Notifications]
             });
         }

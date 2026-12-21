@@ -286,10 +286,14 @@ fn app_catalog_builds_from_launcher_deduplicates_syncs_and_dispatches_launch_des
 
     let (firefox, htop) = desktop_apps();
     let mut snap = (*host.latest_snapshot).clone();
-    snap.launcher.apps = vec![firefox.clone(), htop.clone()];
-    snap.launcher.pins = PinStore::from_ids(vec!["apps.org.mozilla.firefox".to_owned()]);
-    snap.launcher.menu_tree = build_kylver_menu_tree::<&str>(&snap.launcher.apps, &[]);
+    {
+        let launcher = Arc::make_mut(&mut snap.launcher);
+        launcher.apps = vec![firefox.clone(), htop.clone()];
+        launcher.pins = PinStore::from_ids(vec!["apps.org.mozilla.firefox".to_owned()]);
+        launcher.menu_tree = build_kylver_menu_tree::<&str>(&launcher.apps, &[]);
+    }
     snap.slices.launcher = snap.slices.launcher.wrapping_add(1);
+    snap.revision = snap.revision.wrapping_add(1);
     host.apply_service_snapshot(Arc::new(snap.clone()));
     check_catalog(&records);
     check_catalog_changes(&mut host, &records, &snap);
@@ -380,11 +384,12 @@ fn check_catalog_changes(host: &mut TestHost, records: &Records, snap: &ShellSna
 
     // Mutating pins changes catalog -> resent once.
     let mut updated_snap = snap.clone();
-    updated_snap.launcher.pins = PinStore::from_ids(vec![
+    Arc::make_mut(&mut updated_snap.launcher).pins = PinStore::from_ids(vec![
         "apps.org.mozilla.firefox".to_owned(),
         "apps.htop".to_owned(),
     ]);
     updated_snap.slices.launcher = updated_snap.slices.launcher.wrapping_add(2);
+    updated_snap.revision = updated_snap.revision.wrapping_add(2);
     host.apply_service_snapshot(Arc::new(updated_snap));
     assert_eq!(records.lock().expect("lock").app_catalogs.len(), 2);
 }

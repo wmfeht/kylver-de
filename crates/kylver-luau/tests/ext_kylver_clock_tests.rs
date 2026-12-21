@@ -1062,3 +1062,47 @@ fn monitorless_ipc_open_and_escape_dismiss_resets_view_on_reopen() {
     assert_eq!(status_after["view_year"], json!(2025));
     assert_eq!(status_after["view_month"], json!(12));
 }
+
+#[test]
+fn clock_on_event_skips_redraw_when_seconds_hidden_and_minute_unchanged() {
+    let bridge = Arc::new(ClockMockBridge::default());
+    let mut mgr = load_clock_manager(Arc::clone(&bridge));
+    let mon = default_monitor_ctx();
+    let _ = render_bar_ok(&mut mgr, &mon);
+
+    let same_minute = json!({
+        "time_short": "09:42",
+        "time_seconds": "09:42:59",
+        "date_short": "Wed Dec 10",
+        "date_iso": "2025-12-10",
+        "unix_seconds": 1_765_359_779,
+    });
+    assert!(mgr.deliver_event("clock.changed", same_minute).is_empty());
+
+    let next_minute = json!({
+        "time_short": "09:43",
+        "time_seconds": "09:43:00",
+        "date_short": "Wed Dec 10",
+        "date_iso": "2025-12-10",
+        "unix_seconds": 1_765_359_780,
+    });
+    assert_eq!(
+        mgr.deliver_event("clock.changed", next_minute),
+        vec!["kylver.clock".to_owned()]
+    );
+
+    dispatch_ok(&mut mgr, "toggle_seconds", Value::Null);
+    let _ = render_bar_ok(&mut mgr, &mon);
+
+    let next_second = json!({
+        "time_short": "09:43",
+        "time_seconds": "09:43:01",
+        "date_short": "Wed Dec 10",
+        "date_iso": "2025-12-10",
+        "unix_seconds": 1_765_359_781,
+    });
+    assert_eq!(
+        mgr.deliver_event("clock.changed", next_second),
+        vec!["kylver.clock".to_owned()]
+    );
+}

@@ -214,7 +214,7 @@ fn start_menu_respects_pinned_layout_top_inset_backdrop_dim_and_scrollbars() {
 
     let hub = ServiceHub::offline();
     let mut snap = hub.snapshot();
-    snap.launcher = fixture_launcher();
+    snap.launcher = Arc::new(fixture_launcher());
     snap.config.launcher.pinned_layout = PinnedLayout::List;
     snap.config.launcher.top_inset_auto = true;
     snap.config.launcher.top_inset_px = 72.0;
@@ -280,7 +280,7 @@ fn selecting_a_theme_keeps_the_menu_toned_until_the_hub_publishes_its_variant() 
 fn scrollbars_only_config_change_marks_dirty_and_switch_theme_preserves_hover_width() {
     let hub = ServiceHub::offline();
     let mut snap = hub.snapshot();
-    snap.launcher = fixture_launcher();
+    snap.launcher = Arc::new(fixture_launcher());
     snap.config.scrollbars.expand_on_hover = true;
     snap.config.scrollbars.hover_width = 12;
 
@@ -343,7 +343,7 @@ fn start_menu_rune_panel_handles_ime_preedit_commit_and_touch() {
 
     let hub = ServiceHub::offline();
     let mut snap = hub.snapshot();
-    snap.launcher = fixture_launcher();
+    snap.launcher = Arc::new(fixture_launcher());
     let mut panel = StartMenu::from_snapshot(&snap)
         .into_rune_panel()
         .expect("build start menu rune panel");

@@ -121,8 +121,7 @@ pub(super) fn deliver_event_to_instance(
             state: &state,
         };
         let ran_callback = event.run_handlers(&handlers, &subscribed_patterns, &guard)?;
-        let mut module_changed = true;
-        if let Some(on_event_fn) = module
+        let changed = if let Some(on_event_fn) = module
             .get::<Option<Function>>("on_event")
             .map_err(|e| split_lua_error(&e, guard.was_timed_out()))?
         {
@@ -130,10 +129,12 @@ pub(super) fn deliver_event_to_instance(
                 .call::<Value>((state, topic, lua_payload))
                 .map_err(|e| split_lua_error(&e, guard.was_timed_out()))?;
             guard.check_timeout()?;
-            module_changed = !matches!(ret, Value::Boolean(false));
-        }
+            !matches!(ret, Value::Boolean(false))
+        } else {
+            ran_callback
+        };
 
-        Ok(ran_callback || module_changed)
+        Ok(changed)
     })();
 
     match call_res {

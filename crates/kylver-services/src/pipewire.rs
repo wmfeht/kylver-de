@@ -13,7 +13,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use tokio::sync::Notify;
 
@@ -24,6 +24,7 @@ const PW_DUMP_TIMEOUT_MS: u64 = 5_000;
 const WPCTL_TIMEOUT_MS: u64 = 5_000;
 
 mod dump;
+mod monitor;
 mod pactl;
 mod snapshot;
 mod volume;
@@ -46,9 +47,11 @@ struct PipeWireServiceInner {
     snapshot: RwLock<PipeWireSnapshot>,
     on_change: Mutex<Option<ChangeCallback>>,
     refresh_wake: Notify,
+    stop_wake: Notify,
     pw_dump_program: String,
     wpctl_program: String,
     live: AtomicBool,
+    monitor_active: AtomicBool,
     pending_volumes: Mutex<HashMap<u32, f64>>,
     volume_holds: Mutex<HashMap<u32, (f64, Instant)>>,
     volume_writer_active: AtomicBool,
@@ -79,9 +82,11 @@ impl PipeWireService {
                 snapshot: RwLock::new(PipeWireSnapshot::default()),
                 on_change: Mutex::new(None),
                 refresh_wake: Notify::new(),
+                stop_wake: Notify::new(),
                 pw_dump_program: pw_dump_program.into(),
                 wpctl_program: wpctl_program.into(),
                 live: AtomicBool::new(false),
+                monitor_active: AtomicBool::new(false),
                 pending_volumes: Mutex::new(HashMap::new()),
                 volume_holds: Mutex::new(HashMap::new()),
                 volume_writer_active: AtomicBool::new(false),
@@ -93,6 +98,17 @@ impl PipeWireService {
     #[must_use]
     pub fn is_live(&self) -> bool {
         self.inner.live.load(Ordering::Acquire)
+    }
+
+    #[must_use]
+    pub fn is_monitor_active(&self) -> bool {
+        self.inner.monitor_active.load(Ordering::Acquire)
+    }
+
+    pub fn stop(&self) {
+        self.inner.live.store(false, Ordering::Release);
+        self.inner.monitor_active.store(false, Ordering::Release);
+        self.inner.stop_wake.notify_waiters();
     }
 
     /// Returns a cloned copy of the latest [`PipeWireSnapshot`].
@@ -269,7 +285,9 @@ impl PipeWireService {
     }
 
     async fn refresh_after_mutation(&self) -> Result<PipeWireSnapshot, ServiceError> {
-        self.inner.refresh_wake.notify_one();
+        if !self.inner.monitor_active.load(Ordering::Acquire) {
+            self.inner.refresh_wake.notify_one();
+        }
         match self.refresh_now().await {
             Ok(snap) => Ok(snap),
             Err(err) => {
@@ -279,8 +297,8 @@ impl PipeWireService {
         }
     }
 
-    /// Starts the async PipeWire node monitor on `rt`. Fails over gracefully to offline state when
-    /// `pw-dump` / PipeWire is unavailable.
+    /// Starts the event-driven `pw-dump --monitor` stream on `rt`, falling back cleanly to
+    /// backed-off polling if `--monitor` is unavailable.
     pub fn start(
         &self,
         rt: &tokio::runtime::Handle,
@@ -297,30 +315,7 @@ impl PipeWireService {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&on_change));
 
         rt.spawn(async move {
-            let mut poll_delay = Duration::from_secs(3);
-            while running.load(Ordering::Acquire) {
-                match query_pw_dump_audio(&service.inner.pw_dump_program).await {
-                    Ok(parsed) => {
-                        let (next, changed) = service.apply_dump(parsed);
-                        if changed {
-                            poll_delay = Duration::from_secs(3);
-                            on_change(next);
-                        } else {
-                            poll_delay = (poll_delay * 2).min(Duration::from_secs(15));
-                        }
-                    }
-                    Err(err) => {
-                        tracing::debug!(error = %err, "PipeWire unavailable; backing off");
-                        poll_delay = (poll_delay * 2).min(Duration::from_secs(30));
-                    }
-                }
-                tokio::select! {
-                    () = tokio::time::sleep(poll_delay) => {}
-                    () = service.inner.refresh_wake.notified() => {
-                        poll_delay = Duration::from_secs(3);
-                    }
-                }
-            }
+            monitor::run_monitor_loop(&service, &running, &on_change).await;
         })
     }
 }

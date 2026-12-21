@@ -152,6 +152,7 @@ fn settings_host(hub: &ServiceHub, ext_mgr: &Arc<Mutex<ExtensionManager>>) -> (T
         configured_geometry: BTreeMap::new(),
         panels: BTreeMap::new(),
         latest_snapshot: snap,
+        snapshot_channel_active: false,
         last_slices: slices,
         last_activity_snapshot: None,
         last_app_catalog: None,

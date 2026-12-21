@@ -25,16 +25,21 @@ local function normalize_config(raw: any): PerfConfig
 	}
 end
 
-local function apply_snapshot(state: PerfState, snap: any)
+local function apply_snapshot(state: PerfState, snap: any): boolean
 	if type(snap) ~= "table" then
-		return
+		return false
 	end
+	local prev_fps = state.fps
+	local prev_cpu = state.cpu_tenths
 	if type(snap.compositor_fps) == "number" then
 		state.fps = math.max(0, math.floor(snap.compositor_fps + 0.5))
 	end
 	if type(snap.compositor_cpu_tenths) == "number" then
 		state.cpu_tenths = math.max(0, math.floor(snap.compositor_cpu_tenths + 0.5))
 	end
+	local fps_changed = state.config.show_fps and state.fps ~= prev_fps
+	local cpu_changed = state.config.show_cpu and state.cpu_tenths ~= prev_cpu
+	return fps_changed or cpu_changed
 end
 
 local function format_cpu(tenths: number): string
@@ -55,9 +60,7 @@ function M.init(): PerfState
 		apply_snapshot(state, snap)
 	end
 
-	shell.compositor.on_change(function(payload: any)
-		apply_snapshot(state, payload)
-	end)
+	pcall(shell.compositor.on_change, nil)
 
 	return state
 end
@@ -66,10 +69,11 @@ function M.on_config_changed(state: PerfState, cfg: any)
 	state.config = normalize_config(cfg)
 end
 
-function M.on_event(state: PerfState, topic: string, payload: any)
+function M.on_event(state: PerfState, topic: string, payload: any): boolean
 	if topic == "compositor.changed" or string.sub(topic, 1, 11) == "compositor." then
-		apply_snapshot(state, payload)
+		return apply_snapshot(state, payload)
 	end
+	return false
 end
 
 -- build_styled_text clamps the scaled font to at least six logical pixels.

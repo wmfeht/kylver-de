@@ -428,3 +428,54 @@ fn check_broken_reload(mgr: &mut ExtensionManager) {
 fn check_single_reload(mgr: &ExtensionManager, id: &str) {
     assert_eq!(mgr.diagnostics(id).expect("diag").reloads, 1);
 }
+
+#[test]
+fn on_event_explicit_false_overrides_topic_callback() {
+    let tmp = TempDir::new().expect("tempdir");
+    let ext_dir = tmp.path().join("quiet_ext");
+    std::fs::create_dir_all(&ext_dir).expect("mkdir");
+    std::fs::write(
+        ext_dir.join("manifest.toml"),
+        r#"
+id = "test.quiet"
+name = "Quiet"
+version = "0.1.0"
+kinds = ["bar"]
+capabilities = ["compositor"]
+"#,
+    )
+    .expect("manifest");
+    std::fs::write(
+        ext_dir.join("init.luau"),
+        r#"
+local M = {}
+function M.init()
+    local state = { last = nil }
+    shell.compositor.on_change(function() end)
+    return state
+end
+function M.on_event(state, topic, payload)
+    if topic ~= "compositor.changed" then return false end
+    if payload.value == state.last then return false end
+    state.last = payload.value
+    return true
+end
+function M.render_bar(state)
+    return ui.text(tostring(state.last or "none"))
+end
+return M
+"#,
+    )
+    .expect("init.luau");
+
+    let mut mgr = ExtensionManager::new(Arc::new(NoopHostBridge));
+    mgr.load_extension_dir(&ext_dir, ManifestSource::User)
+        .expect("load");
+    let _ = mgr.render_bar("test.quiet", &MonitorCtx::default());
+
+    let changed = mgr.deliver_event("compositor.changed", serde_json::json!({ "value": 1 }));
+    assert_eq!(changed, vec!["test.quiet".to_owned()]);
+
+    let unchanged = mgr.deliver_event("compositor.changed", serde_json::json!({ "value": 1 }));
+    assert!(unchanged.is_empty());
+}

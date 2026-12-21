@@ -2,7 +2,6 @@
 
 //! Drain compositor events in order and route them to the appropriate host handlers.
 
-use std::sync::Arc;
 use std::time::Instant;
 
 use kylver_services::IdleNotificationKind;
@@ -254,7 +253,9 @@ impl<T: HostTransport> HostRuntime<T> {
             .sync_from_compositor_snapshot(locked, next_dpms_on);
         self.idle_daemon.sync_to_service(self.hub.idle());
         self.hub.update_compositor_snapshot(snapshot);
-        self.apply_service_snapshot(Arc::new(self.hub.snapshot()));
+        if !self.snapshot_channel_active {
+            self.apply_service_snapshot(self.hub.snapshot_arc());
+        }
         if locked || overview_active {
             self.dismiss_hdr_popover();
         }

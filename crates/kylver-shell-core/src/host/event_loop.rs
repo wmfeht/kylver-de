@@ -66,23 +66,25 @@ impl ShellHost {
         let dispatcher = self.dispatcher();
 
         let (snapshot_tx, snapshot_rx) = channel::channel::<Arc<ShellSnapshot>>();
-        self.hub.subscribe(move |snap| {
-            let _ = snapshot_tx.send(Arc::new(snap.clone()));
+        self.hub.subscribe_arc(move |snap| {
+            let _ = snapshot_tx.send(Arc::clone(snap));
         });
         self.hub.start_background_watchers();
 
         // Retain the builder’s service and action channel handles through shutdown.
         let _keep_alive = (self.hub.clone(), self.action_tx.clone());
         let mut panels = std::mem::take(&mut self.global_panels);
-        let (mut runtime, sync_reply_rx) = self.build_runtime(wayland_state, dispatcher);
+        let (mut runtime, sync_reply_rx) = self.build_runtime(wayland_state, dispatcher, true);
         runtime.mount_initial_panels(&mut panels);
         // Arm initial ext-idle-notify-v1 timeout stages and process any events captured during the
         // initial roundtrip (e.g. initial state_snapshot or theme_changed) before entering the
         // steady-state loop.
         runtime.arm_idle_timers();
+        runtime.sync_clock_precision();
         runtime.sync_activity_snapshot_if_changed(true);
         runtime.sync_app_catalog_if_changed(true);
         runtime.process_wayland_events();
+        runtime.apply_service_snapshot(runtime.hub.snapshot_arc());
         runtime.commit_pending_frames();
         let _ = connection.flush();
 
@@ -134,8 +136,9 @@ impl ShellHost {
         mut self,
         wayland_state: WaylandShellState,
         dispatcher: ShellDispatcher,
+        snapshot_channel_active: bool,
     ) -> (HostRuntime<WaylandShellState>, Channel<DeferredShellReply>) {
-        let initial_snapshot = Arc::new(self.hub.snapshot());
+        let initial_snapshot = self.hub.snapshot_arc();
         let initial_slices = initial_snapshot.slices;
         let initial_outputs = wayland_state.outputs();
 
@@ -178,6 +181,7 @@ impl ShellHost {
             configured_geometry: BTreeMap::new(),
             panels: BTreeMap::new(),
             latest_snapshot: initial_snapshot,
+            snapshot_channel_active,
             last_slices: initial_slices,
             last_activity_snapshot: None,
             last_app_catalog: None,

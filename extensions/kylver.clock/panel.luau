@@ -54,6 +54,7 @@ export type ClockState = {
 	timer_step_ms: number,
 	panel_open: boolean,
 	panel_open_by_monitor: { [string]: boolean },
+	last_rendered_fingerprint: string?,
 }
 
 local Panel = {}

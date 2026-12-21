@@ -5,7 +5,8 @@
 use std::sync::Arc;
 
 use kylver_services::{
-    IdleAction, IdleNotificationKind, ServiceHub, ServiceSlice, ShellSnapshot, SliceRevisions,
+    IdleAction, IdleNotificationKind, ServiceHub, ServiceSlice, ShellConfig, ShellSnapshot,
+    SliceRevisions, is_bar_widget_mounted,
 };
 
 use crate::idle_daemon::{IdleCommandSink, IdleTimerSink, suspend_via_logind};
@@ -100,7 +101,16 @@ impl<T: HostTransport> HostRuntime<T> {
             .execute_actions_async(actions, &self.hub, &mut cmd_sink);
     }
 
+    pub(super) fn sync_clock_precision(&self) {
+        self.hub
+            .set_clock_seconds_needed(clock_requires_second_ticks(&self.latest_snapshot.config));
+    }
+
     pub(super) fn apply_service_snapshot(&mut self, snapshot: Arc<ShellSnapshot>) {
+        if snapshot.revision == self.latest_snapshot.revision && snapshot.slices == self.last_slices
+        {
+            return;
+        }
         let prev_slices = self.last_slices;
 
         let changes = Changes::new(&self.latest_snapshot, &snapshot);
@@ -111,6 +121,9 @@ impl<T: HostTransport> HostRuntime<T> {
             .slices
             .any_changed(&prev_slices, &[ServiceSlice::Notifications]);
         self.update_service_state(&snapshot);
+        if changes.config {
+            self.sync_clock_precision();
+        }
         if changes.theme {
             self.refresh_tooltip_style();
         }
@@ -288,5 +301,71 @@ impl<T: HostTransport> HostRuntime<T> {
         if resized_panicked {
             self.recover_from_panel_panic(&id);
         }
+    }
+}
+
+pub(super) fn clock_requires_second_ticks(config: &ShellConfig) -> bool {
+    let clock_mounted = is_bar_widget_mounted("kylver.clock", true, config.bar.layout.as_ref())
+        && !config.extensions.is_disabled("kylver.clock");
+    if clock_mounted {
+        let settings = config.extensions.extension_settings_json("kylver.clock");
+        let show_seconds = settings
+            .get("show_seconds")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let has_sec_fmt = settings
+            .get("format")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|fmt| fmt.contains("%S"));
+        return show_seconds || has_sec_fmt;
+    }
+    config.bar.show_clock && config.bar.position.is_horizontal()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kylver_services::{BarLayoutConfig, BarPosition};
+
+    #[test]
+    fn clock_second_ticks_follow_mounted_clock_settings_and_fallback() {
+        let mut cfg = ShellConfig::default();
+        assert!(!clock_requires_second_ticks(&cfg));
+
+        cfg.extensions.set_extension_setting(
+            "kylver.clock",
+            "show_seconds",
+            serde_json::json!(true),
+        );
+        assert!(clock_requires_second_ticks(&cfg));
+
+        cfg.extensions.set_extension_setting(
+            "kylver.clock",
+            "show_seconds",
+            serde_json::json!(false),
+        );
+        cfg.extensions.set_extension_setting(
+            "kylver.clock",
+            "format",
+            serde_json::json!("%H:%M:%S"),
+        );
+        assert!(clock_requires_second_ticks(&cfg));
+
+        cfg.extensions
+            .set_extension_setting("kylver.clock", "format", serde_json::json!("%H:%M"));
+        assert!(!clock_requires_second_ticks(&cfg));
+
+        // When kylver.clock is not mounted, fallback horizontal clock needs seconds.
+        cfg.bar.layout = Some(BarLayoutConfig::default());
+        cfg.bar.show_clock = true;
+        cfg.bar.position = BarPosition::Top;
+        assert!(clock_requires_second_ticks(&cfg));
+
+        cfg.bar.position = BarPosition::Left;
+        assert!(!clock_requires_second_ticks(&cfg));
+
+        cfg.bar.position = BarPosition::Top;
+        cfg.bar.show_clock = false;
+        assert!(!clock_requires_second_ticks(&cfg));
     }
 }

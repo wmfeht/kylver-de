@@ -4,8 +4,9 @@ use super::*;
 
 fn home_snapshot() -> ShellSnapshot {
     let mut snap = ServiceHub::offline().snapshot();
-    snap.launcher = fixture_launcher();
-    snap.launcher.pins = PinStore::from_ids(snap.launcher.apps.iter().map(|app| app.id.clone()));
+    snap.launcher = Arc::new(fixture_launcher());
+    Arc::make_mut(&mut snap.launcher).pins =
+        PinStore::from_ids(snap.launcher.apps.iter().map(|app| app.id.clone()));
     snap.config.launcher = layout_config(LauncherLayout::StartMenu);
     snap.config.launcher.top_inset_auto = true;
     snap.config.bar.position = kylver_services::BarPosition::Top;
@@ -134,7 +135,8 @@ fn vertical_navigation_follows_the_centered_fourth_pin_in_both_directions() {
 
 fn overflow_snapshot() -> ShellSnapshot {
     let mut snap = home_snapshot();
-    snap.launcher.pins = PinStore::from_ids(snap.launcher.menu_tree.order.iter().take(13).cloned());
+    let pins = PinStore::from_ids(snap.launcher.menu_tree.order.iter().take(13).cloned());
+    Arc::make_mut(&mut snap.launcher).pins = pins;
     snap
 }
 

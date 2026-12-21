@@ -314,3 +314,61 @@ fn check_connector_write(hub: &ServiceHub, transport: &InMemoryDdcTransport) {
     }
     assert_eq!(transport.brightness_for_bus(7), Some(42));
 }
+
+#[test]
+fn unrelated_slice_updates_share_arc_heavy_slices_and_snapshot_arc() {
+    let hub = ServiceHub::offline();
+    let seen = Arc::new(std::sync::Mutex::new(None::<Arc<ShellSnapshot>>));
+    let seen_cb = Arc::clone(&seen);
+    hub.subscribe_arc(move |snap| {
+        *seen_cb.lock().expect("lock") = Some(Arc::clone(snap));
+    });
+
+    let before = hub.snapshot_arc();
+    hub.set_clock_snapshot(ClockSnapshot {
+        time_short: "12:34".to_owned(),
+        time_seconds: "12:34:56".to_owned(),
+        date_short: "Mon Jan 1".to_owned(),
+        date_iso: "2026-01-01".to_owned(),
+        unix_seconds: 1_767_270_896,
+    });
+    let after_clock = hub.snapshot_arc();
+    let delivered = seen.lock().expect("lock").clone().expect("delivered arc");
+    assert!(Arc::ptr_eq(&after_clock, &delivered));
+    assert!(Arc::ptr_eq(&before.launcher, &after_clock.launcher));
+    assert!(Arc::ptr_eq(&before.clipboard, &after_clock.clipboard));
+    assert!(Arc::ptr_eq(
+        &before.notifications,
+        &after_clock.notifications
+    ));
+
+    hub.update_compositor_snapshot(CompositorSnapshot {
+        active_workspace: 2,
+        ..CompositorSnapshot::default()
+    });
+    let after_comp = hub.snapshot_arc();
+    assert!(Arc::ptr_eq(&before.launcher, &after_comp.launcher));
+    assert!(Arc::ptr_eq(&before.clipboard, &after_comp.clipboard));
+    assert!(Arc::ptr_eq(
+        &before.notifications,
+        &after_comp.notifications
+    ));
+
+    hub.set_launcher_snapshot(crate::LauncherSnapshot::default());
+    let mut updated_launcher = (*after_comp.launcher).clone();
+    updated_launcher.pins.pin("apps.foot");
+    hub.set_launcher_snapshot(updated_launcher);
+    let after_pin = hub.snapshot_arc();
+    assert!(!Arc::ptr_eq(&after_comp.launcher, &after_pin.launcher));
+    assert!(Arc::ptr_eq(&after_comp.clipboard, &after_pin.clipboard));
+    assert!(Arc::ptr_eq(
+        &after_comp.notifications,
+        &after_pin.notifications
+    ));
+
+    assert!(!hub.clock_seconds_needed());
+    hub.set_clock_seconds_needed(true);
+    assert!(hub.clock_seconds_needed());
+    hub.set_clock_seconds_needed(false);
+    assert!(!hub.clock_seconds_needed());
+}

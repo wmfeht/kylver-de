@@ -107,6 +107,7 @@ impl KylverState {
         self.set_overview_config(OverviewConfig::load_default());
         self.set_workspace_count(WorkspaceConfig::load_default().workspace_count);
         self.set_frame_scheduling_config(FrameSchedulingConfig::load_default());
+        self.perf_telemetry_enabled = crate::stash::PerfTelemetryConfig::load_default().enabled;
     }
 
     /// Reloads layered `workspace_count`, `[stash]`, `[overview]`, and `[compositor]` settings
@@ -116,6 +117,8 @@ impl KylverState {
         self.set_overview_config(OverviewConfig::load_layered(paths));
         self.set_workspace_count(WorkspaceConfig::load_layered(paths).workspace_count);
         self.set_frame_scheduling_config(FrameSchedulingConfig::load_layered(paths));
+        self.perf_telemetry_enabled =
+            crate::stash::PerfTelemetryConfig::load_layered(paths).enabled;
     }
 
     fn poll_luau_plugin_watcher(&mut self) {
@@ -259,7 +262,7 @@ impl KylverState {
             self.reload_shell_toml_config();
         }
 
-        if self.perf.poll() {
+        if self.perf_telemetry_enabled && self.perf.poll() {
             self.push_shell_state_snapshot();
         }
     }
