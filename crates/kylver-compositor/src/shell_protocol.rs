@@ -121,14 +121,18 @@ impl ShellProtocolState {
         self.managers.iter().any(|(_, mgr)| mgr.is_alive())
     }
 
-    pub(crate) fn supports_protection(&self) -> bool {
+    fn sole_live_manager(&self) -> Option<&(ClientId, KylverShellManagerV1)> {
         let mut live = self
             .managers
             .iter()
             .filter(|(_, manager)| manager.is_alive());
-        live.next()
+        let manager = live.next()?;
+        live.next().is_none().then_some(manager)
+    }
+
+    pub(crate) fn supports_protection(&self) -> bool {
+        self.sole_live_manager()
             .is_some_and(|(_, manager)| manager.version() >= 10)
-            && live.next().is_none()
     }
 
     #[must_use]

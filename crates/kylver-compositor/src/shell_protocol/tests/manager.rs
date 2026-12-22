@@ -97,7 +97,7 @@ fn manager_v2_quit_session_dispatches_action_quit_and_populates_snapshot_telemet
         4,
     );
 
-    assert_eq!(client.advertised_manager_version, Some(11));
+    assert_eq!(client.advertised_manager_version, Some(12));
     let manager = client
         .manager
         .clone()
@@ -389,7 +389,7 @@ fn v9_per_output_workspace_and_layout_requests_target_specific_output() {
         (&conn, &mut queue, &mut client),
         4,
     );
-    assert_eq!(client.advertised_version, Some(11));
+    assert_eq!(client.advertised_version, Some(12));
     let manager = client.manager.clone().expect("bound v9 manager");
     assert_eq!(wayland_client::Proxy::version(&manager), 9);
 
@@ -413,4 +413,67 @@ fn v9_per_output_workspace_and_layout_requests_target_specific_output() {
     );
     assert_eq!(state.core.active_layout_id_on(out1), "kylver.master");
     assert_eq!(state.core.active_layout_id_on(out2), "kylver.scroll");
+}
+
+#[test]
+fn observe_panel_requires_one_v12_manager_owning_the_surface() {
+    use std::os::{fd::AsFd, unix::net::UnixDatagram};
+
+    use kylver_protocol::wayland::client::kylver_shell_manager_v1::{PanelLayer, PanelRole};
+    use wayland_client::Proxy;
+
+    for version in [11, 12] {
+        let (_dir, mut display, mut state, ..) = hdr::make_hdr_state("panel-observation");
+        let (conn, mut queue, mut client) = hdr::connect_client(&mut display, &mut state, version);
+        let qh = queue.handle();
+        let surface = client
+            .compositor
+            .as_ref()
+            .expect("compositor")
+            .create_surface(&qh, ());
+        let panel = client.manager.as_ref().expect("manager").create_panel(
+            &surface,
+            None,
+            PanelRole::Bar,
+            PanelLayer::Bar,
+            "bar".into(),
+            &qh,
+            (),
+        );
+        panel.set_visible(1);
+        pump(
+            (&mut display, &mut state),
+            (&conn, &mut queue, &mut client),
+            4,
+        );
+
+        let (receiver, reply) = UnixDatagram::pair().expect("reply pair");
+        let send = |state: &KylverState| {
+            let panel = state.shell.panels().next().expect("panel");
+            state.shell.request_panel_observation(panel, reply.as_fd())
+        };
+        assert_eq!(send(&state), version == 12);
+        pump(
+            (&mut display, &mut state),
+            (&conn, &mut queue, &mut client),
+            4,
+        );
+        if version == 11 {
+            assert!(client.observations.is_empty());
+            continue;
+        }
+        let [(id, fd)] = client.observations.try_into().expect("one observation");
+        assert_eq!(id, surface.id().protocol_id());
+        UnixDatagram::from(fd).send(b"tree").expect("reply");
+        receiver.set_nonblocking(true).expect("nonblocking");
+        let mut bytes = [0; 8];
+        assert_eq!(receiver.recv(&mut bytes).expect("received"), 4);
+        assert_eq!(&bytes[..4], b"tree");
+
+        let original = state.shell.managers[0].1.clone();
+        let _replacement = hdr::connect_client(&mut display, &mut state, 12);
+        assert!(!send(&state));
+        state.shell.remove_manager(&original);
+        assert!(!send(&state));
+    }
 }

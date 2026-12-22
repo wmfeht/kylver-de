@@ -2,16 +2,21 @@
 
 //! Manager broadcasts and version-gated events.
 
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, BorrowedFd};
 
 use kylver_protocol::{
     ipc::CaptureEventPayload,
-    wayland::{command::seal_args, server::kylver_shell_manager_v1::EVT_SHELL_COMMAND_FD_SINCE},
+    wayland::{
+        command::seal_args,
+        server::kylver_shell_manager_v1::{
+            EVT_OBSERVE_PANEL_SINCE, EVT_SHELL_COMMAND_FD_SINCE, Event,
+        },
+    },
 };
 use smithay::reexports::wayland_server::Resource;
 
 use super::{
-    ShellProtocolState,
+    ShellPanelRecord, ShellProtocolState,
     payloads::{
         send_hdr_state_snapshot, send_keybinds_snapshot, send_state_snapshot, send_theme_changed,
     },
@@ -43,6 +48,33 @@ impl ShellCommand<'_> {
 }
 
 impl ShellProtocolState {
+    pub fn request_panel_observation(
+        &self,
+        panel: &ShellPanelRecord,
+        reply: BorrowedFd<'_>,
+    ) -> bool {
+        let Some((client, manager)) = self.sole_live_manager() else {
+            return false;
+        };
+        if manager.version() < EVT_OBSERVE_PANEL_SINCE
+            || *client != panel.client_id
+            || !panel.visible
+            || panel.protection.blocked()
+            || !panel.resource.is_alive()
+            || !panel.surface.is_alive()
+            || !manager.id().same_client_as(&panel.resource.id())
+            || !manager.id().same_client_as(&panel.surface.id())
+        {
+            return false;
+        }
+        manager
+            .send_event(Event::ObservePanel {
+                wl_surface_id: panel.surface.id().protocol_id(),
+                reply,
+            })
+            .is_ok()
+    }
+
     /// Broadcasts `state_snapshot(json)` to all live shell managers if `json` differs from the
     /// previously pushed snapshot.
     pub fn broadcast_state_snapshot(&mut self, json: String) {

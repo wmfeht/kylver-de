@@ -39,6 +39,7 @@ pub(super) struct HdrShellClient {
     pub(super) hdr_revert_events: Vec<(String, u32, String)>,
     pub(super) keybinds_snapshots: Vec<String>,
     pub(super) panel_events: Vec<String>,
+    pub(super) observations: Vec<(u32, OwnedFd)>,
 }
 
 impl HdrShellClient {
@@ -102,6 +103,12 @@ impl HandleEvent<ClientManager> for HdrShellClient {
         _: (&ClientManager, &QueueHandle<Self>),
     ) {
         match event {
+            ClientManagerEvent::ObservePanel {
+                wl_surface_id,
+                reply,
+            } => {
+                self.observations.push((wl_surface_id, reply));
+            }
             ClientManagerEvent::StateSnapshot { json_payload } => {
                 self.inline_snapshot_bytes.push(json_payload.len());
                 self.record_snapshot(json_payload);
@@ -344,8 +351,8 @@ fn v7_hdr_events_are_gated_by_manager_version_and_truncate_or_use_fd() {
     let (_tmp, mut display, mut state, _dp1, _dp2) = make_hdr_state("kylver-hdr-v7-gate");
     let (v6_conn, mut v6_q, mut v6) = connect_client(&mut display, &mut state, 6);
     let (v7_conn, mut v7_q, mut v7) = connect_client(&mut display, &mut state, 7);
-    assert_eq!(v6.advertised_version, Some(11));
-    assert_eq!(v7.advertised_version, Some(11));
+    assert_eq!(v6.advertised_version, Some(12));
+    assert_eq!(v7.advertised_version, Some(12));
 
     state
         .shell
@@ -665,7 +672,7 @@ fn v8_keybinds_snapshot_is_version_gated_and_sent_out_of_band() {
     let (_tmp, mut display, mut state, _dp1, _dp2) = make_hdr_state("kylver-keybinds-v8-gate");
     let (v7_conn, mut v7_q, mut v7) = connect_client(&mut display, &mut state, 7);
     let (v8_conn, mut v8_q, mut v8) = connect_client(&mut display, &mut state, 8);
-    assert_eq!(v8.advertised_version, Some(11));
+    assert_eq!(v8.advertised_version, Some(12));
 
     pump(
         (&mut display, &mut state),

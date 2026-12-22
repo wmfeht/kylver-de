@@ -467,7 +467,7 @@ fn connect_shell(
     let mut shell = HeadlessShellClient::default();
     let _registry = conn.display().get_registry(&queue.handle(), ());
     queue.roundtrip(&mut shell).expect("shell registry");
-    assert_eq!(shell.version, Some(11));
+    assert_eq!(shell.version, Some(12));
     queue.roundtrip(&mut shell).expect("initial snapshot");
     (shell, queue)
 }
