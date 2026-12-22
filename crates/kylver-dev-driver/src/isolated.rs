@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: MIT
 
+mod app;
 mod client;
 mod command;
 mod observation;
 
 use std::collections::HashMap;
 use std::env;
+use std::os::unix::fs::FileTypeExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -20,11 +22,14 @@ use kylver_protocol::ipc::{CompositorSnapshot, ControlRequest, ControlResponse, 
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::session::App;
+
 type Response = std::result::Result<Value, Code>;
 
 pub(crate) struct Isolated {
     child: Child,
-    _runtime: tempfile::TempDir,
+    app: Option<app::Application>,
+    runtime: tempfile::TempDir,
     clients: Vec<client::Worker>,
     socket: PathBuf,
     id: String,
@@ -36,23 +41,66 @@ pub(crate) struct Isolated {
 
 impl Drop for Isolated {
     fn drop(&mut self) {
+        self.app.take();
         self.clients.clear();
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
 }
 
+fn launch_host(runtime: &Path, socket: &Path, display: &Path, app_mode: bool) -> Result<Child> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let layouts = root.join("layouts");
+    let workflows = root.join("workflows");
+    let name = if app_mode {
+        "kylver-test-host"
+    } else {
+        "kylver"
+    };
+    let mut host = Command::new(env::current_exe()?.with_file_name(name));
+    host.env("XDG_RUNTIME_DIR", runtime);
+    if app_mode {
+        host.arg(display)
+            .arg(socket)
+            .arg(layouts)
+            .arg(workflows)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+    } else {
+        host.args([
+            "--backend",
+            "headless",
+            "--no-shell",
+            "--no-systemd",
+            "--no-keyring",
+            "--no-autostart",
+            "--socket",
+            "kylver-fixture",
+        ])
+        .arg("--control-socket")
+        .arg(socket)
+        .arg("--ready-file")
+        .arg(runtime.join("ready"))
+        .arg("--layouts-dir")
+        .arg(layouts)
+        .arg("--workflows-dir")
+        .arg(workflows)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null());
+    }
+    host.spawn()
+        .with_context(|| format!("could not start {name}"))
+}
+
 impl Isolated {
-    fn spawn(request: HelloRequest, count: usize) -> Result<Self> {
+    fn spawn(request: HelloRequest, count: usize, app: Option<App>) -> Result<Self> {
         let worker = env::var_os("XDG_RUNTIME_DIR").context("missing worker runtime")?;
         let runtime = tempfile::Builder::new()
             .prefix("compositor-")
             .permissions(std::fs::Permissions::from_mode(0o700))
             .tempdir_in(worker)?;
-        let executable = env::current_exe()?.with_file_name("kylver");
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+
         let socket = runtime.path().join("control.sock");
-        let ready = runtime.path().join("ready");
         let display = runtime.path().join("kylver-fixture");
         let id = format!(
             "isolated-{}",
@@ -62,43 +110,25 @@ impl Isolated {
                 .context("missing runtime name")?
                 .to_string_lossy()
         );
-        let child = Command::new(executable)
-            .env("XDG_RUNTIME_DIR", runtime.path())
-            .args([
-                "--backend",
-                "headless",
-                "--no-shell",
-                "--no-systemd",
-                "--no-keyring",
-                "--no-autostart",
-                "--socket",
-                "kylver-fixture",
-            ])
-            .arg("--control-socket")
-            .arg(&socket)
-            .arg("--ready-file")
-            .arg(&ready)
-            .arg("--layouts-dir")
-            .arg(root.join("layouts"))
-            .arg("--workflows-dir")
-            .arg(root.join("workflows"))
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .spawn()?;
+        let child = launch_host(runtime.path(), &socket, &display, app.is_some())?;
         let grants = if request.request.is_empty() {
             vec!["inspect".into()]
         } else {
             request
                 .request
                 .into_iter()
-                .filter(|s| matches!(s.as_str(), "inspect" | "desktop_manage" | "window_manage"))
+                .filter(|s| {
+                    matches!(s.as_str(), "inspect" | "desktop_manage" | "window_manage")
+                        || (app.is_some() && s == "foreground_input")
+                })
                 .collect()
         };
         let mut session = Self {
             id,
             refs: observation::References::default(),
             child,
-            _runtime: runtime,
+            app: None,
+            runtime,
             clients: Vec::new(),
             socket,
             grants,
@@ -106,13 +136,42 @@ impl Isolated {
             history: HashMap::new(),
         };
         let deadline = Instant::now() + Duration::from_secs(8);
-        while !ready.is_file() {
+        while !session.ready(&display, app.is_some()) {
             ensure!(
                 session.child.try_wait()?.is_none() && Instant::now() < deadline,
                 "compositor startup failed"
             );
             std::thread::sleep(Duration::from_millis(10));
         }
+        let before = session.map_clients(display.clone(), count, deadline)?;
+        if let Some(app) = app {
+            session.app = Some(app::Application::start(
+                &mut session,
+                app,
+                &display,
+                &before,
+                deadline,
+            )?);
+        }
+        Ok(session)
+    }
+
+    fn ready(&self, display: &Path, app_mode: bool) -> bool {
+        if !app_mode {
+            return self.runtime.path().join("ready").is_file();
+        }
+        [display, self.socket.as_path()].iter().all(|p| {
+            p.symlink_metadata()
+                .is_ok_and(|m| m.file_type().is_socket())
+        })
+    }
+
+    fn map_clients(
+        &mut self,
+        display: PathBuf,
+        count: usize,
+        deadline: Instant,
+    ) -> Result<CompositorSnapshot> {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         std::thread::Builder::new().spawn(move || {
             let _ = tx.send(
@@ -121,19 +180,25 @@ impl Isolated {
                     .collect::<Result<Vec<_>>>(),
             );
         })?;
-        session.clients = rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))??;
-        while session.snapshot().is_ok_and(|s| s.windows.len() < count) {
+        self.clients = rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))??;
+        loop {
             ensure!(Instant::now() < deadline, "clients failed to map");
+            let scene = self
+                .poll_snapshot(deadline)
+                .map_err(|_| anyhow::anyhow!("fixture unavailable"))?;
+            ensure!(scene.windows.len() <= count, "unexpected windows");
+            if scene.windows.len() == count {
+                return Ok(scene);
+            }
             std::thread::sleep(Duration::from_millis(10));
         }
-        ensure!(
-            session.snapshot().is_ok_and(|s| s.windows.len() == count),
-            "missing clients"
-        );
-        Ok(session)
     }
 
-    pub(crate) fn open(request: HelloRequest, clients: u8) -> Result<(Self, Value), Code> {
+    pub(crate) fn open(
+        request: HelloRequest,
+        clients: u8,
+        app: Option<App>,
+    ) -> Result<(Self, Value), Code> {
         if request.version != VERSION {
             return Err(Code::UnsupportedVersion);
         }
@@ -143,7 +208,7 @@ impl Isolated {
         if !(2..=4).contains(&clients) {
             return Err(Code::InvalidArgument);
         }
-        let session = Self::spawn(request, usize::from(clients)).map_err(|err| {
+        let session = Self::spawn(request, usize::from(clients), app).map_err(|err| {
             eprintln!("isolated compositor: {err:#}");
             Code::Unavailable
         })?;
