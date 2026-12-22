@@ -197,3 +197,39 @@ fn broker_scene_badge_shields_hover_and_revokes_only_on_press() {
     scene.poll();
     assert!(scene.state.surface_under_pointer().is_some());
 }
+
+#[test]
+fn broker_scene_badge_shields_overview_pointer_motion_over_a_bar() {
+    use kylver_core::{Action, OverviewItemId};
+
+    let mut scene = Scene::new();
+    scene.bar.set_geometry(0, 0, 1920, 1080);
+    scene.pump_bar();
+    let id = scene.state.core.allocate_window_id();
+    scene.state.dispatch(Action::WindowAdded { id });
+    scene.state.dispatch(Action::OpenOverview);
+    scene.grant();
+    scene.poll();
+    aim(&mut scene, "DP-1");
+    let center = scene.state.pointer_location;
+    let state = &mut scene.state;
+    assert!(state.core.is_overview_active());
+    assert!(state.broker_badge_contains(center));
+    let delta = (100.0, 0.0).into();
+    state.apply_pointer_motion(center - delta, 10);
+    assert!(state.pointer.current_focus().is_some());
+    state.apply_relative_pointer_motion(delta, delta, 20, 20_000);
+    assert!(state.pointer.current_focus().is_none());
+    assert!(state.shell_panel_under_pointer().is_some());
+
+    scene.poll();
+    assert!(scene.state.broker_activity);
+
+    let state = &mut scene.state;
+    let item = OverviewItemId::Window(id);
+    state.dispatch(Action::OverviewHoverItem(Some(item)));
+    assert!(state.core.overview().hovered_item.is_some());
+    state.apply_pointer_motion(center, 30);
+    assert!(state.core.overview().hovered_item.is_none());
+    assert!(state.pointer.current_focus().is_none());
+}
