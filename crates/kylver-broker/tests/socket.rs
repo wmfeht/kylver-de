@@ -316,3 +316,40 @@ fn sandbox_endpoint_is_single_use_and_bound_to_launcher() {
     drop(owner);
     child.closed();
 }
+
+#[test]
+fn sandbox_verifies_kylverctl_child_without_granting_access() {
+    let cli = std::path::Path::new(BIN).with_file_name("kylverctl");
+    if !cli.is_file()
+        || !std::path::Path::new("/usr/bin/bwrap").is_file()
+        || !std::path::Path::new("/usr/bin/python3").is_file()
+    {
+        return;
+    }
+    let broker = Broker::start();
+    drop(broker.connect());
+    let check = r#"
+import json, os, socket
+with socket.socket(socket.AF_UNIX) as client:
+    client.settimeout(5)
+    client.connect(os.environ['KYLVER_BROKER_SOCKET'])
+    stream=client.makefile("rb")
+    def ask(**fields):
+        client.sendall((json.dumps(fields)+"\n").encode())
+        return json.loads(stream.readline())
+    hello=ask(id=1, op='hello', version=1, request=['foreground_input', 'inspect'])
+    doctor=ask(id=2, op='doctor.automation')
+    for response in [hello, doctor]:
+        assert response['ok'] and response['isolation']=='sandboxed', response
+        assert response['granted']==[]
+    assert not doctor['foreground_input']
+    assert ask(id=3, op='input.perform',request_id='test')['error']['code']=='denied'
+"#;
+    let result = Command::new(cli)
+        .env_clear()
+        .env("XDG_RUNTIME_DIR", broker.directory.path())
+        .args(["drive", "--sandbox", "--", "/usr/bin/python3", "-c", check])
+        .output()
+        .expect("private launch");
+    assert!(result.status.success(), "{result:?}");
+}

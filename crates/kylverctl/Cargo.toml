@@ -15,6 +15,7 @@ anyhow.workspace = true
 clap.workspace = true
 kylver-protocol = { workspace = true, default-features = false }
 kylver-tokens.workspace = true
+libc.workspace = true
 rustix.workspace = true
 serde_json.workspace = true
 

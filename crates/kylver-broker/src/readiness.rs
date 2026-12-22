@@ -16,12 +16,12 @@ use zbus::{
     Address, Connection, Proxy, address::Transport, connection::Builder, proxy::MethodFlags,
 };
 
-pub fn report(expires_in_s: u64) -> DoctorAutomationReport {
+pub fn report(expires_in_s: u64, isolation: Isolation) -> DoctorAutomationReport {
     let (compositor_ready, (atspi_bus, atspi_registry)) = probe().unwrap_or_default();
     DoctorAutomationReport {
         compositor_ready,
         version: VERSION,
-        isolation: Isolation::LocalUnconfined,
+        isolation,
         granted: Vec::new(),
         expires_in_s,
         atspi_bus,

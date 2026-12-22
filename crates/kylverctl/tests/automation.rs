@@ -387,13 +387,36 @@ for key in ['HOME','KYLVER_SOCKET','WAYLAND_DISPLAY','DBUS_SESSION_BUS_ADDRESS',
     assert key not in os.environ, key
 for file in ['canary','wayland','bus','control','broker.sock']:
     assert not os.path.exists(os.path.join(sys.argv[1],file)), file
+for name in ('wayland', 'control', 'bus'):
+    with socket.socket(socket.AF_UNIX) as denied:
+        try:
+            denied.connect(os.path.join(sys.argv[1], name))
+        except (FileNotFoundError, PermissionError):
+            pass
+        else:
+            raise AssertionError(name)
+for fd in os.listdir('/proc/self/fd'):
+    if int(fd) > 2:
+        try:
+            os.fstat(int(fd))
+        except OSError:
+            continue
+        raise AssertionError('extra descriptor '+fd)
 assert sys.argv[2] == '--socket'
 assert os.stat("/run/kylver").st_mode & 0o777 == 0o700
 client = socket.socket(socket.AF_UNIX)
 client.connect(os.environ['KYLVER_BROKER_SOCKET'])
 client.sendall(b'private channel')
 "#;
-    let result = command(&runtime.join("broker.sock"))
+    let inherit = r#"
+import os, sys
+canary = os.open(os.path.join(os.environ['HOME'], 'canary'), os.O_RDONLY)
+os.set_inheritable(canary, True)
+os.execv(sys.argv[1], sys.argv[1:])
+"#;
+    let result = Command::new("/usr/bin/python3")
+        .args(["-c", inherit, env!("CARGO_BIN_EXE_kylverctl")])
+        .env("KYLVER_BROKER_SOCKET", runtime.join("broker.sock"))
         .env("HOME", runtime)
         .env("XDG_RUNTIME_DIR", runtime)
         .env("WAYLAND_DISPLAY", runtime.join("wayland"))
@@ -428,6 +451,19 @@ fn sandbox_launcher_rejects_unsafe_session_identifiers() {
         closed(owner);
     });
     let result = command(&dir.path().join("broker.sock"))
+        .args(["drive", "--sandbox", "--", "/usr/bin/true"])
+        .output()
+        .expect("run");
+    assert!(!result.status.success());
+    server.join().expect("server");
+}
+
+#[test]
+fn sandbox_launcher_refuses_ambient_descriptors_on_stdio() {
+    let (dir, server) = broker(closed);
+    let (private, _peer) = UnixStream::pair().expect("private test socket");
+    let result = command(&dir.path().join("broker.sock"))
+        .stdin(Stdio::from(std::os::fd::OwnedFd::from(private)))
         .args(["drive", "--sandbox", "--", "/usr/bin/true"])
         .output()
         .expect("run");
