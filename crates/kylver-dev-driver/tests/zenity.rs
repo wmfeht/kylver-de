@@ -134,6 +134,7 @@ test "$1" = "--entry"
 test "$2" = "a b"
 test "$HOME" = /tmp
 test ! -e /app/sibling
+test ! -e /tmp/Workspace
 test -f /tmp/Demo/Projects/Notes.txt
 test ! -w /tmp/Demo/Projects/Notes.txt
 exec /usr/bin/zenity "$1" --text "$2"
@@ -446,5 +447,47 @@ fn zenity_captures_accessibility_marks_without_changing_application_pixels() {
         assert_eq!(raw["size_px"], overlay["size_px"]);
         assert_ne!(raw["image"]["data"], overlay["image"]["data"]);
         break;
+    }
+}
+
+#[test]
+#[ignore = "requires Zenity and Bubblewrap, run mise run test-zenity"]
+fn zenity_starts_with_a_fresh_writable_demo_workspace() {
+    let check_files = r#"
+cd /tmp/Workspace/Projects
+test ! -e Renamed.txt
+test ! -w /tmp/Demo/Projects
+test ! -w /tmp/Demo/Projects/Notes.txt
+test "$(cat Notes.txt)" = "$(cat /tmp/Demo/Projects/Notes.txt)"
+printf 'Draft\n' > New.txt
+mv New.txt Renamed.txt
+test ! -e New.txt
+test "$(cat Renamed.txt)" = Draft
+printf 'Changed\n' > Notes.txt
+test "$(cat Notes.txt)" = Changed
+test "$(cat /tmp/Demo/Projects/Notes.txt)" = "Open this file in the preview pane."
+test ! -e /tmp/Demo/Projects/Renamed.txt
+exec /usr/bin/zenity --entry --title="Workspace verified"
+"#;
+    for _ in 0..2 {
+        let mut session = Session::with_app(
+            &["inspect"],
+            &[
+                "--clients",
+                "0",
+                "--app-exec",
+                "/usr/bin/sh",
+                "--app-arg=-euc",
+                "--app-arg",
+                check_files,
+                "--demo-files",
+                "--writable-demo",
+            ],
+        );
+        let state = session.send(json!({"op":"desktop.snapshot"}));
+        assert_eq!(
+            state["application"]["title"], "Workspace verified",
+            "{state}"
+        );
     }
 }

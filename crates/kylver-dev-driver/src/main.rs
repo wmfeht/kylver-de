@@ -56,6 +56,12 @@ struct Options {
         help = "Provide a sample directory tree in /tmp/Demo inside the sandbox"
     )]
     demo_files: bool,
+    #[arg(
+        long,
+        requires = "demo_files",
+        help = "Add a temporary writable copy of the demo files at /tmp/Workspace"
+    )]
+    writable_demo: bool,
     #[arg(long, conflicts_with_all=["list","files","select"])]
     socket: Option<PathBuf>,
     #[arg(long, conflicts_with_all=["isolated", "check_views", "list", "files", "select"],
@@ -75,13 +81,20 @@ fn main() -> Result<()> {
     let options = Options::parse();
     isolation::run(|| {
         let host = if options.isolated {
+            let demo_files = if options.writable_demo {
+                session::DemoFiles::Workspace
+            } else if options.demo_files {
+                session::DemoFiles::ReadOnly
+            } else {
+                session::DemoFiles::None
+            };
             session::Host::Isolated {
                 clients: options.clients,
                 app: options.app.or_else(|| {
                     options.app_exec.map(|path| session::App::Executable {
                         path,
                         args: options.app_arg,
-                        demo_files: options.demo_files,
+                        demo_files,
                     })
                 }),
             }
@@ -143,6 +156,7 @@ mod tests {
             ],
             &["--isolated", "--app-arg", "hello"],
             &["--isolated", "--demo-files"],
+            &["--isolated", "--app-exec", "/opt/strata", "--writable-demo"],
         ] {
             assert!(Options::try_parse_from(["driver", "--stdio"].iter().chain(args)).is_err());
         }
@@ -156,10 +170,11 @@ mod tests {
             "--app-arg",
             "/tmp/Demo/a b",
             "--demo-files",
+            "--writable-demo",
         ])
         .expect("sandboxed executable");
         assert_eq!(args.app_arg, ["--open", "/tmp/Demo/a b"]);
-        assert!(args.demo_files);
+        assert!(args.demo_files && args.writable_demo);
     }
 
     #[test]
