@@ -66,12 +66,15 @@ impl Host {
                 )
                 .await
                 .ok()??;
-                if Instant::now() >= prompt_deadline {
+                if Instant::now() >= prompt_deadline || !display.owns_shell(&channel.shell.peer) {
                     return None;
                 }
                 let prompt = channel.prompt("BeginAudioInspection");
                 let ticket = timeout_at(prompt_deadline.into(), prompt).await.ok()??;
-                let ticket = NonZeroU64::new(ticket.body().deserialize().ok()?)?;
+                let Some(ticket) = NonZeroU64::new(ticket.body().deserialize().ok()?) else {
+                    eprintln!("Audio inspection not approved");
+                    return None;
+                };
                 let until = deadline.min(Instant::now() + TICKET_LIMIT);
                 let caller = channel.caller(session)?;
                 let approval = Approval {
@@ -134,6 +137,20 @@ impl Display {
             pid,
             peer,
         })
+    }
+
+    fn owns_shell(&self, shell: &Peer) -> bool {
+        // The trusted shell is a direct child of the compositor serving this socket.
+        let Ok(status) = std::fs::read(shell.proc_exe.with_file_name("status")) else {
+            return false;
+        };
+        let parent = status
+            .split(|&c| c == b'\n')
+            .find_map(|line| line.strip_prefix(b"PPid:"))
+            .and_then(|field| std::str::from_utf8(field.trim_ascii()).ok())
+            .and_then(|field| field.parse().ok())
+            .and_then(Pid::from_raw);
+        parent == Some(self.pid) && self.peer.current() && shell.current()
     }
 
     async fn present(self, until: Instant) -> Option<ActivityWatch> {

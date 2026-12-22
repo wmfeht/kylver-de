@@ -12,14 +12,14 @@ use tokio::time::timeout;
 const TICKET: u64 = 87;
 
 struct Service {
-    approval: bool,
+    prompt: Option<oneshot::Sender<oneshot::Sender<bool>>>,
     sender: Option<String>,
     reads: mpsc::UnboundedSender<oneshot::Sender<(bool, u32)>>,
 }
 
 #[zbus::interface(name = "org.kylver.Shell.AgentConsent")]
 impl Service {
-    fn begin_audio_inspection(
+    async fn begin_audio_inspection(
         &mut self,
         socket: zbus::zvariant::OwnedFd,
         #[zbus(header)] header: zbus::message::Header<'_>,
@@ -29,7 +29,13 @@ impl Service {
             SocketType::STREAM
         );
         self.sender = Some(header.sender().expect("broker").to_string());
-        if self.approval { TICKET } else { 0 }
+        let (reply, rx) = oneshot::channel();
+        self.prompt
+            .take()
+            .expect("one prompt")
+            .send(reply)
+            .expect("prompt");
+        if rx.await.expect("answer") { TICKET } else { 0 }
     }
 
     async fn read_audio_inspection(
@@ -57,6 +63,7 @@ enum Case {
     ReplaceShell,
     Disconnect,
     InvalidVolume,
+    OtherSession,
 }
 
 async fn badge(listener: &UnixListener) -> tokio::net::UnixStream {
@@ -76,15 +83,15 @@ async fn badge(listener: &UnixListener) -> tokio::net::UnixStream {
     peer
 }
 
-async fn run(case: Case) {
-    let bus = Bus::new();
+async fn serve_shell(address: Address, path: PathBuf) {
+    let (prompt, decision) = oneshot::channel();
     let (tx, mut reads) = mpsc::unbounded_channel();
     let service = Service {
-        approval: case != Case::Deny,
+        prompt: Some(prompt),
         sender: None,
         reads: tx,
     };
-    let shell = Builder::address(bus.address.clone())
+    let shell = Builder::address(address)
         .expect("bus")
         .serve_at(PATH, service)
         .expect("service")
@@ -93,6 +100,81 @@ async fn run(case: Case) {
         .build()
         .await
         .expect("connection");
+    let mut link = tokio::net::UnixStream::connect(path).await.expect("link");
+    let reply = tokio::select! {
+        reply = decision => reply.expect("prompt"),
+        result = link.read_u8() => {
+            assert!(result.is_err());
+            return;
+        }
+    };
+    link.write_u8(b'?').await.expect("prompt");
+    reply
+        .send(link.read_u8().await.expect("decision") == b'y')
+        .expect("answer");
+    tokio::select! {
+        reply = reads.recv() => {
+            link.write_u8(b'r').await.expect("read");
+            let volume = link.read_u8().await.expect("volume");
+            let _ = reply.expect("read").send((true, u32::from(volume)));
+        }
+        result = link.read_u8() => {
+            if result.is_err() { return; }
+            assert_eq!(result.expect("replace"), b'x');
+            shell.release_name(NAME).await.expect("release");
+            shell.request_name(NAME).await.expect("own name");
+        }
+    }
+    assert!(link.read_u8().await.is_err());
+    assert!(reads.try_recv().is_err());
+}
+
+#[tokio::test]
+#[ignore = "private child of the audio demo test"]
+async fn audio_demo_shell_child() {
+    let Ok(raw) = std::env::var("TEST_AUDIO_BUS") else {
+        return;
+    };
+    let address = raw.parse().expect("bus");
+    let path = std::env::var_os("TEST_AUDIO_LINK").expect("path");
+    serve_shell(address, path.into()).await;
+}
+
+async fn start_shell(
+    bus: &Bus,
+    case: Case,
+) -> (tokio::net::UnixStream, Option<tokio::process::Child>) {
+    let path = bus.dir.path().join("link");
+    let listener = UnixListener::bind(&path).expect("link");
+    let child = if case == Case::OtherSession {
+        tokio::spawn(serve_shell(bus.address.clone(), path));
+        None
+    } else {
+        Some(
+            tokio::process::Command::new(std::env::current_exe().expect("binary"))
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "consent::demo::tests::audio_demo_shell_child",
+                ])
+                .env("TEST_AUDIO_BUS", bus.address.to_string())
+                .env("TEST_AUDIO_LINK", path)
+                .stdout(std::process::Stdio::null())
+                .kill_on_drop(true)
+                .spawn()
+                .expect("shell"),
+        )
+    };
+    let (link, _) = timeout(Duration::from_secs(3), listener.accept())
+        .await
+        .expect("child deadline")
+        .expect("link");
+    (link, child)
+}
+
+async fn run(case: Case) {
+    let bus = Bus::new();
+    let (mut link, child) = start_shell(&bus, case).await;
     let exe = std::env::current_exe().expect("binary");
     let host = Host {
         address: bus.address.clone(),
@@ -110,12 +192,21 @@ async fn run(case: Case) {
         Instant::now() + Duration::from_secs(5),
     );
     let drive = async {
-        for marker in [READY, &[], READY] {
+        let (mut peer, _) = ready.accept().await.expect("probe");
+        peer.write_all(READY).await.expect("marker");
+        drop(peer);
+        if case == Case::OtherSession {
+            return;
+        }
+        assert_eq!(link.read_u8().await.expect("prompt"), b'?');
+        if case == Case::Deny {
+            link.write_u8(b'n').await.expect("deny");
+            return;
+        }
+        link.write_u8(b'y').await.expect("allow");
+        for marker in [&[][..], READY] {
             let (mut peer, _) = ready.accept().await.expect("probe");
             peer.write_all(marker).await.expect("marker");
-            if case == Case::Deny {
-                return;
-            }
         }
         let mut watch = badge(&activity).await;
         let shown = Instant::now();
@@ -125,19 +216,20 @@ async fn run(case: Case) {
                 watch.write_all(b"stop").await.expect("stop");
             }
             Case::ReplaceShell => {
-                shell.release_name(NAME).await.expect("release");
-                shell.request_name(NAME).await.expect("own name");
+                link.write_u8(b'x').await.expect("replace");
             }
             Case::Disconnect => client
                 .shutdown(std::net::Shutdown::Both)
                 .expect("disconnect"),
             _ => {
-                let reply = reads.recv().await.expect("read");
+                assert_eq!(link.read_u8().await.expect("read"), b'r');
                 assert!(shown.elapsed() >= Duration::from_millis(950));
                 if case == Case::StopDuringRead {
                     watch.write_all(b"stop").await.expect("stop");
                 }
-                let _ = reply.send((true, if case == Case::InvalidVolume { 151 } else { 50 }));
+                link.write_u8(if case == Case::InvalidVolume { 151 } else { 50 })
+                    .await
+                    .expect("volume");
             }
         }
         assert!(watch.read_u8().await.is_err());
@@ -147,7 +239,15 @@ async fn run(case: Case) {
     })
     .await
     .expect("deadline");
-    assert!(reads.try_recv().is_err());
+    timeout(Duration::from_secs(2), async {
+        link.shutdown().await.expect("finish");
+        assert!(link.read_u8().await.is_err(), "unexpected prompt or read");
+        if let Some(mut child) = child {
+            assert!(child.wait().await.expect("child status").success());
+        }
+    })
+    .await
+    .expect("shell exit");
     drop(server);
     client
         .set_read_timeout(Some(Duration::from_millis(250)))
@@ -183,4 +283,9 @@ async fn audio_demo_denial_stop_and_peer_loss_prevent_read_and_disclosure() {
     ] {
         run(case).await;
     }
+}
+
+#[tokio::test]
+async fn audio_demo_does_not_forward_socket_to_another_sessions_shell() {
+    run(Case::OtherSession).await;
 }
