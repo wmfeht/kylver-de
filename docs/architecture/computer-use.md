@@ -75,6 +75,10 @@ For the private compositor, use `--isolated --stdio` and request `inspect`, `win
 
 Inspect `structural_revision`, `keyboard_owner`, `pointer_target` and `blocking_modal` separately. Compare each window’s `desired_bounds_logical` and `visual_bounds_logical` once the scene has settled.
 
+## Optional adaptive annotations
+
+The [Decisions API guide](decisions.md) covers Gemini configuration, data sharing, and a fixture example. Remote ranking requires a separate broker process and explicit authorization. The default driver remains local.
+
 ## Replay an inline scenario
 
 In a new offline session, request `harness.replay` explicitly. Send the scenario header and steps as JSON objects and choose a variant by ID. The following example runs with `kylver-dev-driver --stdio`.
