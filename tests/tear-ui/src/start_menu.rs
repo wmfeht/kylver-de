@@ -267,6 +267,7 @@ fn blank_shell_snapshot() -> ShellSnapshot {
         decoration: Default::default(),
         config: Default::default(),
         launcher: Default::default(),
+        keybinds: Default::default(),
         tray: Default::default(),
         media: Default::default(),
         network: Default::default(),
@@ -275,7 +276,7 @@ fn blank_shell_snapshot() -> ShellSnapshot {
         idle: Default::default(),
         fcitx5: Default::default(),
         bluetooth: Default::default(),
-        clipboard: Vec::new(),
+        clipboard: Default::default(),
         notifications: Default::default(),
         capture: Default::default(),
         brightness_by_connector: Default::default(),
@@ -414,7 +415,7 @@ impl StartMenuApp {
     fn update_config(&mut self, change: impl FnOnce(&mut LauncherConfig)) {
         self.snap_rev += 1;
         let mut snap = blank_shell_snapshot();
-        snap.launcher = self.state.launcher.clone();
+        snap.launcher = Arc::new(self.state.launcher.clone());
         snap.config.launcher = self.state.config.clone();
         change(&mut snap.config.launcher);
         let mut slices = SliceRevisions::default();
@@ -440,7 +441,7 @@ impl StartMenuApp {
     fn apply_snapshot(&mut self, changes: LauncherChanges, light_theme: bool, top_bar: bool) {
         self.snap_rev += 1;
         let mut snap = blank_shell_snapshot();
-        snap.launcher = build_launcher(changes);
+        snap.launcher = Arc::new(build_launcher(changes));
         snap.config.launcher = self.state.config.clone();
         snap.config.bar.position = if top_bar {
             BarPosition::Top
