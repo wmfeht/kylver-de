@@ -101,3 +101,4 @@ fn broker_readiness_withholds_signal_during_protection_and_lock() {
 
 mod process;
 mod scene;
+mod session;
