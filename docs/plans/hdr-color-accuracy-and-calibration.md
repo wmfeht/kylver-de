@@ -98,7 +98,7 @@ These items live strictly in Layer 0 (`kylver-tokens`, `kylver-protocol`, `kylve
     - CIEDE2000 matches Sharma/Wu/Dalal reference vectors within `< 1e-4`.
   - **Verification:** `mise run test -- hdr::lut` and `mise run check`.
 
-- [ ] **Core BT.1886, BT.2390 minLum, and Oklab math**
+- [x] **Core BT.1886, BT.2390 minLum, and Oklab math**
   - **Branch:** `hdr/core-colorimetry-math`
   - **Depends on:** None
   - **Parallelizable with:** `hdr/cube-lut-and-delta-e`, `hdr/calibration-tokens-and-ipc`
