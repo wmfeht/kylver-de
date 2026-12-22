@@ -349,7 +349,7 @@ impl crate::ShellComponent for ProtectedModal {
     }
 }
 
-fn mount_protected_modal(host: &mut TestHost) -> std::rc::Rc<std::cell::Cell<bool>> {
+pub(super) fn mount_protected_modal(host: &mut TestHost) -> std::rc::Rc<std::cell::Cell<bool>> {
     let ctx = SurfaceContext::new(
         LUAU_MODAL_SURFACE_ID,
         Arc::clone(&host.latest_snapshot),

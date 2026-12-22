@@ -188,6 +188,7 @@ impl ShellHost {
         let last_slices = args.latest_snapshot.slices;
         HostRuntime {
             observation: None,
+            panel_consent: None,
             hub: self.hub,
             wayland: args.wayland,
             dispatcher: args.dispatcher,

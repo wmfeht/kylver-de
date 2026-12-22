@@ -19,6 +19,10 @@ impl<T: HostTransport> HostRuntime<T> {
         if let Some(request) = &self.observation {
             earliest = Some(earliest.map_or(request.deadline, |t| t.min(request.deadline)));
         }
+        if let Some(request) = &self.panel_consent {
+            let check = request.next_check(now);
+            earliest = Some(earliest.map_or(check, |t| t.min(check)));
+        }
         if let Some(tt_deadline) = self.tooltips.next_deadline() {
             earliest = Some(earliest.map_or(tt_deadline, |prev| prev.min(tt_deadline)));
         }
@@ -31,6 +35,7 @@ impl<T: HostTransport> HostRuntime<T> {
 
     pub(super) fn tick_timers_at(&mut self, now: Instant) {
         self.observation.take_if(|r| now >= r.deadline);
+        self.tick_panel_consent(now);
         self.repeat_key(now);
         self.tick_tooltip(now);
     }
