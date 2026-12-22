@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: MIT
 
 use std::hash::{BuildHasher, RandomState};
+use std::io;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use kylver_protocol::automation::{ErrorCode, Reply, Request};
+use kylver_protocol::automation::{ErrorCode, MAX_REPLY_BYTES, Reply, Request, write_frame};
 use kylver_protocol::ipc::broker::{
     TrustedExecutable,
     scene::{InspectPanel, PANEL_PROMPT_SECONDS, PANEL_READ_LIMIT, PANEL_READ_SECONDS, VERSION},
@@ -39,9 +40,8 @@ struct Client {
 }
 
 impl Client {
-    fn pin(socket: UnixStream) -> Option<Self> {
+    fn pin(socket: UnixStream, session: String) -> Option<Self> {
         let peer = Peer::client(&socket)?;
-        let session = format!("panel-{:016x}", RandomState::new().hash_one(0u8));
         let caller = peer.caller(&socket, session)?;
         Some(Self {
             peer,
@@ -108,7 +108,8 @@ impl PendingPanel {
             return None;
         }
         let until = deadline.min(Instant::now() + PROMPT_LIMIT);
-        let client = Client::pin(client)?;
+        let session = format!("panel-{:016x}", RandomState::new().hash_one(0u8));
+        let client = Client::pin(client, session)?;
         client.check(until).ok()?;
         let (decision, sender) = UnixStream::pair().ok()?;
         let prompt = PanelPrompt {
@@ -170,6 +171,10 @@ impl ApprovedPanel {
             self.deadline,
         );
         let panel = self.client.run(self.deadline, open).await.ok()??;
+        self.authorize(panel)
+    }
+
+    fn authorize(self, panel: PanelInspection) -> Option<PanelSession> {
         let caller = &self.client.caller;
         let mut refs = References::new(Grants::new(caller.clone(), self.deadline).ok()?);
         let consent = refs
@@ -200,6 +205,51 @@ pub struct PanelSession {
 }
 
 impl PanelSession {
+    pub async fn request_bar(
+        socket: &UnixStream,
+        session: String,
+        deadline: Instant,
+    ) -> Option<Self> {
+        use kylver_protocol::ipc::{broker::scene::path, default_socket_path};
+        std::env::var_os("KYLVER_SOCKET").filter(|path| Path::new(path).is_absolute())?;
+        let compositor = TrustedExecutable::sibling("kylver", None)?;
+        let scene_path = path(&default_socket_path());
+        let client = Client::pin(socket.try_clone().ok()?, session)?;
+        let until = deadline.min(Instant::now() + PROMPT_LIMIT + Duration::from_secs(3));
+        let request = crate::scene::SceneWatch::consent_bar(
+            &scene_path,
+            compositor,
+            &client.socket,
+            deadline,
+        );
+        let (watch, tree) = client.run(until, request).await.ok()??;
+        let scene = *watch.current()?;
+        let approval = ApprovedPanel {
+            client,
+            scope: scene.scope,
+            shell_generation: scene.shell_generation,
+            deadline: deadline.min(Instant::now() + READ_WINDOW),
+        };
+        let panel = PanelInspection::new(scene.scope, scene.shell_generation, watch, tree).ok()?;
+        approval.authorize(panel)
+    }
+
+    pub async fn deliver(&mut self, request: Request) -> io::Result<bool> {
+        let id = request.id.clone();
+        let reply = match self.query(request).await {
+            Ok(reply) => reply,
+            Err(ErrorCode::Denied | ErrorCode::Revoked) => return Ok(false),
+            Err(code) => Reply::failure(id, code, "panel query failed"),
+        };
+        let mut frame = Vec::new();
+        write_frame(&mut frame, &reply, MAX_REPLY_BYTES).map_err(io::Error::other)?;
+        if self.client.check(self.deadline).is_err() || !self.panel.current() {
+            return Ok(false);
+        }
+        super::write_once(&self.client.socket, &frame)?;
+        Ok(true)
+    }
+
     pub fn surface(&self) -> &str {
         self.panel.surface()
     }

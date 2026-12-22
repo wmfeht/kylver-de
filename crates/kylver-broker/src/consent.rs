@@ -33,6 +33,16 @@ const NAME: &str = "org.kylver.Shell.AgentConsent";
 const PATH: &str = "/org/kylver/Shell/AgentConsent";
 const PROMPT_LIMIT: Duration = Duration::from_secs(15);
 
+#[cfg(debug_assertions)]
+fn write_once(socket: &UnixStream, frame: &[u8]) -> std::io::Result<()> {
+    use rustix::net::{SendFlags, send};
+    let sent = send(socket, frame, SendFlags::DONTWAIT | SendFlags::NOSIGNAL)?;
+    if sent != frame.len() {
+        return Err(std::io::ErrorKind::WriteZero.into());
+    }
+    Ok(())
+}
+
 struct Peer {
     process: OwnedFd,
     proc_exe: PathBuf,

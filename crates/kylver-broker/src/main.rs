@@ -37,6 +37,8 @@ fn main() -> Result<()> {
         [] => listen(Session::new),
         #[cfg(debug_assertions)]
         [flag] if flag == "--demo-audio-inspection" => listen(Session::audio_demo),
+        #[cfg(debug_assertions)]
+        [flag] if flag == "--demo-panel-inspection" => listen(Session::panel_demo),
         [flag] if flag == "--clear-journal" => journal::clear(),
         [flag] if flag == "--check-decisions" => decisions_config::check(None),
         [flag, option, path] if flag == "--check-decisions" && option == "--decisions-config" => {
@@ -55,7 +57,7 @@ fn main() -> Result<()> {
         [flag] if flag == "--help" => {
             println!("{USAGE}");
             #[cfg(debug_assertions)]
-            println!("       kylver-broker --demo-audio-inspection");
+            println!("       kylver-broker --demo-audio-inspection | --demo-panel-inspection");
             Ok(())
         }
         _ => anyhow::bail!(USAGE),
@@ -144,6 +146,10 @@ fn serve_session(
                     && let Some((id, name)) = session.take_audio_request(&value)
                     && kylver_broker::consent::deliver_audio_demo(stream, name, id, deadline)?
                 {
+                    continue;
+                }
+                #[cfg(debug_assertions)]
+                if owner.is_none() && session.deliver_panel(stream, &value)? {
                     continue;
                 }
                 session.dispatch(value)
