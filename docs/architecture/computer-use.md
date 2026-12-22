@@ -363,6 +363,28 @@ After the decision, the launcher repeats the exact inspection request, tries a n
 
 For DRM, record the commit, output layout, resolution, scale and rotation. Repeat the click test on each enabled display. For each trigger, record where the badge appeared and cleared and whether the read was prevented. Report any missing evidence separately.
 
+## Test scoped panel inspection
+
+Run these checks headlessly. Only tests can issue a panel lease. The packaged broker still denies desktop reads.
+
+```sh
+mise run test -- -- scoped_panel_
+mise run test -- -- panel::tests
+```
+
+The first check commits the offline Rune bar through Wayland, checks its Bluetooth control and matches the frame to the authenticated compositor watch. A replacement frame revokes the watch. The second exercises the broker library with a private scene socket. Each query needs the exact granted surface and spends one use, even for an empty result. A replacement grant cannot reopen the view.
+
+| Query | Behavior for one committed frame |
+| --- | --- |
+| `desktop.snapshot` | Returns panel geometry, scale and a cursor. Only this snapshot cursor works with `changes_since`, which returns `unchanged`. Other cursors return `cursor_expired`. |
+| `ui.inspect` | Defaults to 64 actionable controls per page. Set `max_items` up to 128. Pass `next_cursor` as `cursor` with the same depth and `include_non_actionable` setting to continue. |
+| `ui.find` | Matches an exact role and accessible name, including line breaks. Duplicate matches return `ambiguous`. |
+| `ui.wait` | Requires the same surface to stay stable for 1 to 15,000 ms within the timeout. Losing the watch or grant interrupts the wait. |
+
+The driver caps a tree at 512 nodes, depth 32 and 512 bytes per name. It redacts input and secure element names and hides their descendants. The pinned Rune version reserves the low 16 accessibility ID bits for subnodes. The driver uses the remaining bits to check the owning element and redacts unknown owners. Replies omit values and test keys and advertise no actions.
+
+The driver tracks its own `semantic_revision` because Rune keeps its revision internal. Consecutive observations of the same surface retain the revision when the redacted tree, size and scale match. A change or skipped frame advances it. The broker assigns an opaque `frame_id` to the view. These checks establish a commit only. Physical presentation and delivery from a separate shell process remain unverified.
+
 ## Live release boundary
 
 The broker checks compositor readiness over a separate Unix socket beside the control socket with the suffix `.broker`. Both peers verify the UID, executable path and file identity. The compositor only sends a fixed readiness marker when it has a compatible trusted shell and capture is unblocked. The doctor field `compositor_ready` records this check. It carries no grant or scene data.
