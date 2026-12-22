@@ -114,12 +114,12 @@ fn bluetooth_and_device_actions_have_spoken_names() {
         assert_eq!(switch.role, "switch");
         assert_eq!(switch.accessible_name.as_deref(), Some("Bluetooth power"));
         for (action, suffix, name) in [
-            ("primary", "34", "Disconnect MX Master 3S"),
+            ("primary", "34", "MX Master 3S, disconnect"),
             ("disconnect", "34", "Disconnect MX Master 3S"),
-            ("primary", "44", "Connect to Keychron K3"),
+            ("primary", "44", "Keychron K3, connect"),
             ("connect", "44", "Connect to Keychron K3"),
             ("more", "44", "Show options for Keychron K3"),
-            ("primary", "55", "Pair and connect to JBL Flip 6"),
+            ("primary", "55", "JBL Flip 6, pair and connect"),
             ("pair", "55", "Pair and connect to JBL Flip 6"),
             ("pair", "66", "Pair and connect to Xbox Wireless Controller"),
         ] {
