@@ -9,18 +9,18 @@ use std::time::{Duration, Instant};
 use kylver_protocol::automation::{ErrorCode, Reply, Request};
 use kylver_protocol::ipc::broker::{
     TrustedExecutable,
-    scene::{InspectPanel, VERSION},
+    scene::{InspectPanel, PANEL_PROMPT_SECONDS, PANEL_READ_LIMIT, PANEL_READ_SECONDS, VERSION},
 };
 use rustix::event::PollFlags;
 use tokio::{io::AsyncReadExt, sync::watch, time::sleep};
 
-use super::{PROMPT_LIMIT, Peer, quiet};
+use super::{Peer, quiet};
 use crate::grants::{Caller, Grants, Revocation};
 use crate::panel::PanelInspection;
 use crate::references::References;
 
-const READ_LIMIT: u16 = 8;
-const READ_WINDOW: Duration = Duration::from_secs(10);
+const PROMPT_LIMIT: Duration = Duration::from_secs(PANEL_PROMPT_SECONDS);
+const READ_WINDOW: Duration = Duration::from_secs(PANEL_READ_SECONDS);
 
 #[derive(Clone)]
 pub struct PanelStop(watch::Sender<bool>);
@@ -176,7 +176,7 @@ impl ApprovedPanel {
             .request(
                 caller,
                 panel.access(),
-                READ_LIMIT,
+                PANEL_READ_LIMIT,
                 self.deadline,
                 Instant::now(),
             )

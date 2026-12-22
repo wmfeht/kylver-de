@@ -2,6 +2,7 @@
 
 use kylver_kit::look::KylverLook;
 use kylver_kit::panel_ui::{PanelStyle, scale_text_style};
+use kylver_protocol::ipc::broker::scene::{PANEL_READ_LIMIT, PANEL_READ_SECONDS};
 use kylver_services::ConsentPurpose;
 use kylver_shell_core::{ComponentHost, LUAU_MODAL_SURFACE_ID, ShellAction};
 use rune::{Cursor, El, col, el, row, spacer, text};
@@ -11,21 +12,24 @@ use super::LuauModalSurface;
 impl LuauModalSurface {
     pub(super) fn consent_body(&self, look: &KylverLook, style: PanelStyle) -> Option<El> {
         let (id, caller, purpose) = self.active_modal.agent_consent()?;
+        let seconds = purpose.prompt_timeout().as_secs();
         let (title, scope, allow) = match purpose {
             ConsentPurpose::Audio => (
                 "Share audio settings once?".to_owned(),
-                "Allow one read of the default output’s volume and mute state.",
-                "Allow once",
+                "Allow one read of the default output’s volume and mute state.".to_owned(),
+                "Allow once".to_owned(),
             ),
             ConsentPurpose::StatusBar { output } => (
                 format!("Share the status bar on {output}?"),
-                "Allow up to 8 reads in 10 seconds from one frame. This includes potentially private labels, control states and geometry. No actions or screenshots.",
-                "Allow for 10 seconds",
+                format!(
+                    "Allow up to {PANEL_READ_LIMIT} reads in {PANEL_READ_SECONDS} seconds from one frame. This includes potentially private labels, control states and geometry. No actions or screenshots."
+                ),
+                format!("Allow for {PANEL_READ_SECONDS} seconds"),
             ),
         };
         self.rendered_consent.set(Some(id));
         let kit = &look.kit;
-        let line = |value: &str| {
+        let line = |value: String| {
             text(value)
                 .font(scale_text_style(kit.ty.small, style.font_scale))
                 .color(kit.c.text_base)
@@ -43,7 +47,7 @@ impl LuauModalSurface {
             .gap(10.0)
             .child(spacer())
             .child(self.decision_button(id, None, look, style))
-            .child(self.decision_button(id, Some(allow), look, style));
+            .child(self.decision_button(id, Some(&allow), look, style));
         Some(
             col()
                 .key(format!("agent-consent-{id}"))
@@ -51,12 +55,14 @@ impl LuauModalSurface {
                 .padding(16.0)
                 .gap(10.0)
                 .child(title)
-                .child(line(&caller))
-                .child(line("Local, unconfined application via kylver-broker"))
-                .child(line(scope))
+                .child(line(caller))
                 .child(line(
-                    "This request expires after 15 seconds. Enter or Escape denies it.",
+                    "Local, unconfined application via kylver-broker".into(),
                 ))
+                .child(line(scope))
+                .child(line(format!(
+                    "This request expires after {seconds} seconds. Enter or Escape denies it."
+                )))
                 .child(choices),
         )
     }
@@ -64,7 +70,7 @@ impl LuauModalSurface {
     fn decision_button(
         &self,
         id: u64,
-        approval: Option<&'static str>,
+        approval: Option<&str>,
         look: &KylverLook,
         style: PanelStyle,
     ) -> El {

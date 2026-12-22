@@ -1284,39 +1284,55 @@ fn agent_consent_hide_retires_only_the_rendered_prompt() {
     assert_eq!(answer.try_recv(), Ok(false));
 }
 
-fn with_panel_client(check: impl FnOnce(&std::os::unix::net::UnixStream, String)) {
+#[test]
+#[ignore = "private peer for the status bar modal tests"]
+fn status_bar_modal_peer() {
     use std::io::Read;
-    use std::process::{Command, Stdio};
-
-    let python = std::path::Path::new("/usr/bin/python3");
-    if !python.exists() {
+    let Some(path) = std::env::var_os("KYLVER_TEST_PANEL_SOCKET") else {
         return;
-    }
-    let dir = TempDir::new().expect("tempdir");
+    };
+    let _client = std::os::unix::net::UnixStream::connect(path).expect("connect");
+    assert_eq!(std::io::stdin().read(&mut [0]).expect("wait for parent"), 0);
+}
+
+fn with_panel_client(check: impl FnOnce(&std::os::unix::net::UnixStream, String)) {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    // The visible caller path is limited to 64 bytes.
+    let dir = TempDir::new_in("/tmp").expect("tempdir");
+    let binary = dir.path().join("client");
+    std::fs::copy(std::env::current_exe().expect("binary"), &binary).expect("copy");
     let path = dir.path().join("broker");
     let listener = std::os::unix::net::UnixListener::bind(&path).expect("bind");
-    let script = "import socket, sys
-s = socket.socket(socket.AF_UNIX)
-s.connect(sys.argv[1])
-print('!', flush=True)
-sys.stdin.read(1)";
-    let mut client = Command::new(python)
-        .args(["-I", "-S", "-c", script])
-        .arg(path)
+    listener.set_nonblocking(true).expect("nonblocking");
+    let mut client = Command::new(&binary)
+        .args([
+            "--ignored",
+            "--exact",
+            "luau_modal::tests::status_bar_modal_peer",
+        ])
+        .env("KYLVER_TEST_PANEL_SOCKET", path)
         .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
+        .stdout(Stdio::null())
         .spawn()
         .expect("client");
-    let mut ready = [0];
-    client
-        .stdout
-        .take()
-        .expect("pipe")
-        .read_exact(&mut ready)
-        .expect("connected");
-    let (socket, _) = listener.accept().expect("accept");
-    let path = python.canonicalize().expect("path");
-    check(&socket, format!("{} (PID {})", path.display(), client.id()));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let socket = loop {
+        match listener.accept() {
+            Ok((socket, _)) => break socket,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(client.try_wait().expect("status").is_none());
+                assert!(Instant::now() < deadline, "client timeout");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) => panic!("accept failed: {e}"),
+        }
+    };
+    check(
+        &socket,
+        format!("{} (PID {})", binary.display(), client.id()),
+    );
     assert!(client.wait().expect("exit").success());
 }
 
