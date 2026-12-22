@@ -3,7 +3,10 @@
 //! Settings page snapshots and catalog entries.
 
 use kylver_luau::{DefaultValue, FocusPolicy, KeybindCategory, SettingFieldSchema, validate_chord};
-use kylver_protocol::ipc::{InputDeviceSummary, NightLightSnapshot, OutputSummary, WindowSummary};
+use kylver_protocol::ipc::{
+    CalibrationPatchEncoding, InputDeviceSummary, NightLightSnapshot, OutputSummary, WindowSummary,
+};
+use kylver_services::calibration::{ArgyllToolStatus, CcssEntry, SensorProbeResult};
 use kylver_services::{
     AppInhibitor, BacklightStatus, BarLayoutConfig, DEFAULT_CHARGE_LIMIT_PERCENT, EditorTarget,
     IdleMonitorStatus, NetworkSnapshot, PowerSnapshot,
@@ -549,6 +552,63 @@ pub struct DisplaysSnapshot {
     pub ddc_brightness: BTreeMap<String, u32>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CalibrationLutSummarySnapshot {
+    pub path: String,
+    pub size: usize,
+    pub has_shaper: bool,
+    pub tetrahedral: bool,
+    pub shaper_mode: String,
+    pub generation: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CalibrationPatchSummarySnapshot {
+    pub session_id: u64,
+    pub revision: u64,
+    pub encoding: CalibrationPatchEncoding,
+    pub rgb: [f32; 3],
+    pub apply_calibration_lut: bool,
+    pub remaining_ms: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct OutputCalibrationStatusSnapshot {
+    pub output: String,
+    #[serde(default)]
+    pub hdr_enabled: bool,
+    #[serde(default)]
+    pub calibration_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_lut: Option<CalibrationLutSummarySnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_patch: Option<CalibrationPatchSummarySnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CalibrationPatchSetRequest {
+    pub output: String,
+    pub session_id: u64,
+    pub encoding: CalibrationPatchEncoding,
+    pub rgb: [f32; 3],
+    pub surround_rgb: [f32; 3],
+    pub window_area_fraction: f32,
+    pub apply_calibration_lut: bool,
+    pub ttl_secs: u32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CalibrationPreflightReport {
+    pub tools: ArgyllToolStatus,
+    pub sensor: SensorProbeResult,
+    #[serde(default)]
+    pub ccss_entries: Vec<CcssEntry>,
+    #[serde(default)]
+    pub hdr_enabled: bool,
+}
+
 /// Complete HDR defaults, per-output calibration, capture policy, saved rules, open windows,
 /// and built-in presets surfaced on the Displays & Color page.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -580,6 +640,10 @@ pub struct HdrSettingsSnapshot {
     /// Whether the live compositor answered `HdrCommand::Status`.
     #[serde(default)]
     pub loaded: bool,
+    #[serde(default)]
+    pub calibration_status: BTreeMap<String, OutputCalibrationStatusSnapshot>,
+    #[serde(skip)]
+    pub calibration_wizard: crate::pages::displays::hdr_calibration::CalibrationWizardState,
 }
 
 impl Default for HdrSettingsSnapshot {
@@ -594,6 +658,8 @@ impl Default for HdrSettingsSnapshot {
             window_profiles: BTreeMap::new(),
             presets: builtin_hdr_presets(),
             loaded: false,
+            calibration_status: BTreeMap::new(),
+            calibration_wizard: Default::default(),
         }
     }
 }

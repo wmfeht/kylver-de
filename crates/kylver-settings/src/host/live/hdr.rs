@@ -3,9 +3,15 @@
 //! Live compositor IPC bridge for HDR calibration, defaults, capture, rules, and presets.
 
 use std::fs;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use kylver_protocol::ipc::{
     ControlRequest, ControlResponse, HdrCommand, HdrPresetTarget, HdrSaveScope,
+};
+use kylver_services::calibration::{
+    DEFAULT_SENSOR_PROBE_TIMEOUT, SensorProbeResult, default_ccss_dirs, discover_tools,
+    list_ccss_in_dirs, parse_sensor_probe_output,
 };
 use kylver_tokens::hdr::{
     CaptureHdrConfig, CaptureHdrPatch, HdrConfigFile, HdrContentPatch, HdrDefaultsConfig,
@@ -14,7 +20,10 @@ use kylver_tokens::hdr::{
 };
 use serde_json::Value;
 
-use crate::host::{HdrSettingsSnapshot, HostResult, LiveSettingsHost};
+use crate::host::{
+    CalibrationPatchSetRequest, CalibrationPreflightReport, HdrSettingsSnapshot, HostResult,
+    LiveSettingsHost, OutputCalibrationStatusSnapshot,
+};
 
 pub(in crate::host) fn load_hdr_settings(host: &LiveSettingsHost) -> HdrSettingsSnapshot {
     let mut snap = HdrSettingsSnapshot::default();
@@ -211,6 +220,149 @@ pub(in crate::host) fn hdr_preset_apply(
 
 pub(in crate::host) fn hdr_reload(host: &LiveSettingsHost) -> HostResult {
     send_hdr(host, HdrCommand::Reload).map(|_| ())
+}
+
+pub(in crate::host) fn hdr_calibration_status(
+    host: &LiveSettingsHost,
+    output: Option<&str>,
+) -> HostResult<Vec<OutputCalibrationStatusSnapshot>> {
+    let val = send_hdr(
+        host,
+        HdrCommand::CalibrationStatus {
+            output: output.map(str::to_owned),
+        },
+    )?
+    .ok_or_else(|| "Compositor returned no calibration status payload".to_owned())?;
+    parse_calibration_status_payload(&val)
+}
+
+pub(in crate::host) fn hdr_calibration_reload(
+    host: &LiveSettingsHost,
+    output: Option<&str>,
+) -> HostResult {
+    send_hdr_ok(
+        host,
+        HdrCommand::CalibrationReload {
+            output: output.map(str::to_owned),
+        },
+    )
+}
+
+pub(in crate::host) fn hdr_calibration_patch_set(
+    host: &LiveSettingsHost,
+    request: &CalibrationPatchSetRequest,
+) -> HostResult {
+    send_hdr_ok(
+        host,
+        HdrCommand::CalibrationPatchSet {
+            output: request.output.clone(),
+            session_id: request.session_id,
+            encoding: request.encoding,
+            rgb: request.rgb,
+            surround_rgb: request.surround_rgb,
+            window_area_fraction: request.window_area_fraction,
+            apply_calibration_lut: request.apply_calibration_lut,
+            ttl_secs: request.ttl_secs,
+        },
+    )
+}
+
+pub(in crate::host) fn hdr_calibration_patch_clear(
+    host: &LiveSettingsHost,
+    output: &str,
+    session_id: u64,
+) -> HostResult {
+    send_hdr_ok(
+        host,
+        HdrCommand::CalibrationPatchClear {
+            output: output.to_owned(),
+            session_id,
+        },
+    )
+}
+
+fn send_hdr_ok(host: &LiveSettingsHost, command: HdrCommand) -> HostResult {
+    send_hdr(host, command).map(|_| ())
+}
+
+pub(in crate::host) fn hdr_calibration_preflight(
+    host: &LiveSettingsHost,
+    output: &str,
+) -> HostResult<CalibrationPreflightReport> {
+    let tools = discover_tools();
+    let ccss_entries = list_ccss_in_dirs(&default_ccss_dirs());
+    let sensor = tools.spotread.as_deref().map_or_else(
+        || SensorProbeResult {
+            connected: false,
+            instrument_name: None,
+            detail: "spotread not found on PATH".to_owned(),
+        },
+        probe_sensor_blocking,
+    );
+    let hdr_enabled = hdr_calibration_status(host, Some(output))
+        .ok()
+        .and_then(|list| list.into_iter().next())
+        .is_some_and(|status| status.hdr_enabled);
+    Ok(CalibrationPreflightReport {
+        tools,
+        sensor,
+        ccss_entries,
+        hdr_enabled,
+    })
+}
+
+fn parse_calibration_status_payload(
+    val: &Value,
+) -> HostResult<Vec<OutputCalibrationStatusSnapshot>> {
+    if let Some(arr) = val.get("outputs") {
+        return serde_json::from_value::<Vec<OutputCalibrationStatusSnapshot>>(arr.clone())
+            .map_err(|err| format!("Invalid calibration status array: {err}"));
+    }
+    let single = serde_json::from_value::<OutputCalibrationStatusSnapshot>(val.clone())
+        .map_err(|err| format!("Invalid calibration status payload: {err}"))?;
+    Ok(vec![single])
+}
+
+fn probe_sensor_blocking(spotread_path: &std::path::Path) -> SensorProbeResult {
+    let Ok(mut child) = Command::new(spotread_path)
+        .args(["-e", "-O"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    else {
+        return SensorProbeResult {
+            connected: false,
+            instrument_name: None,
+            detail: format!("failed to launch '{}'", spotread_path.display()),
+        };
+    };
+    let deadline = Instant::now() + DEFAULT_SENSOR_PROBE_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break;
+            }
+        }
+    }
+    match child.wait_with_output() {
+        Ok(out) => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            parse_sensor_probe_output(&stdout, &stderr)
+        }
+        Err(err) => SensorProbeResult {
+            connected: false,
+            instrument_name: None,
+            detail: format!("sensor probe failed: {err}"),
+        },
+    }
 }
 
 fn send_hdr(host: &LiveSettingsHost, command: HdrCommand) -> HostResult<Option<Value>> {

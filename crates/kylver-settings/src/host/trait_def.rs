@@ -30,10 +30,11 @@ use std::path::{Path, PathBuf};
 
 use super::audio::{AudioTarget, DefaultDevice};
 use crate::host::{
-    ConfigFileKind, ConfigHealth, DecorationPackSummary, DisplaysSnapshot,
-    ExtensionSettingsDescriptor, HdrSettingsSnapshot, InputConfigSnapshot, KeybindEntry,
-    LayoutPluginSummary, LuauConfigEntry, NetworkSettingsSnapshot, NightLightSettings,
-    NotificationsRuntimeStatus, PinnedItemSummary, PowerLockSnapshot, ReloadAllReport,
+    CalibrationPatchSetRequest, CalibrationPreflightReport, ConfigFileKind, ConfigHealth,
+    DecorationPackSummary, DisplaysSnapshot, ExtensionSettingsDescriptor, HdrSettingsSnapshot,
+    InputConfigSnapshot, KeybindEntry, LayoutPluginSummary, LuauConfigEntry,
+    NetworkSettingsSnapshot, NightLightSettings, NotificationsRuntimeStatus,
+    OutputCalibrationStatusSnapshot, PinnedItemSummary, PowerLockSnapshot, ReloadAllReport,
     ResetSelection, SettingsDiagnostics, ThemeCatalogEntry,
 };
 
@@ -558,6 +559,25 @@ settings_host! {
         /// # Errors
         /// Returns a human-readable error string if IPC fails.
         fn hdr_reload(&self) -> Result<(), String>;
+
+        fn hdr_calibration_status(
+            &self,
+            output: Option<&str>,
+        ) -> Result<Vec<OutputCalibrationStatusSnapshot>, String>;
+
+        fn hdr_calibration_reload(&self, output: Option<&str>) -> Result<(), String>;
+
+        fn hdr_calibration_patch_set(
+            &self,
+            request: &CalibrationPatchSetRequest,
+        ) -> Result<(), String>;
+
+        fn hdr_calibration_patch_clear(&self, output: &str, session_id: u64) -> Result<(), String>;
+
+        fn hdr_calibration_preflight(
+            &self,
+            output: &str,
+        ) -> Result<CalibrationPreflightReport, String>;
     }
 
     network {

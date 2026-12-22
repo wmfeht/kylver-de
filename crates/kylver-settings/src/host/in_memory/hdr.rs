@@ -14,6 +14,10 @@ use kylver_tokens::hdr::{
 
 use crate::host::{HdrSettingsSnapshot, HostResult, InMemorySettingsHost};
 
+#[path = "hdr_calibration.rs"]
+mod calibration;
+pub(in crate::host) use calibration::*;
+
 pub(in crate::host) fn load_hdr_settings(host: &InMemorySettingsHost) -> HdrSettingsSnapshot {
     host.lock().hdr.clone()
 }
