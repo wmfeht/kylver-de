@@ -110,6 +110,7 @@ pub(super) fn snapshot(value: Value) -> Result<CompositorSnapshot, Code> {
 
 impl Isolated {
     pub(super) fn observation(&mut self, snapshot: &CompositorSnapshot) -> Response {
+        self.require("inspect")?;
         let outputs: Vec<_> = snapshot.outputs.iter().enumerate().map(|(index,o)|json!({
             "ref":self.output(index),"active_layout":o.active_layout,"active_workspace":o.active_workspace,
             "bounds_logical":[o.x,o.y,o.width,o.height],"scale_120":o.scale_120
@@ -147,7 +148,7 @@ impl Isolated {
         });
         if let Some(app) = &mut self.app {
             let window = self.refs.window(&self.id, app.window_id());
-            result["application"] = app.observation(window)?;
+            result["application"] = app.observation(window, &snapshot.windows)?;
         }
         Ok(result)
     }

@@ -206,7 +206,7 @@ impl Isolated {
         if request.journal {
             return Err(Code::Unsupported);
         }
-        if !(2..=4).contains(&clients) {
+        if clients > 4 || (clients < 2 && app.is_none()) {
             return Err(Code::InvalidArgument);
         }
         let session = Self::spawn(request, usize::from(clients), app).map_err(|err| {

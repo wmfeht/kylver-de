@@ -163,9 +163,15 @@ impl Session {
     }
 }
 
-#[derive(Clone, Copy, clap::ValueEnum)]
+#[derive(Clone, clap::ValueEnum)]
 pub enum App {
     Zenity,
+    #[value(skip)]
+    Executable {
+        path: PathBuf,
+        args: Vec<std::ffi::OsString>,
+        demo_files: bool,
+    },
 }
 
 pub enum Host {
@@ -214,7 +220,8 @@ impl Connection {
         let request = HelloRequest::deserialize(args).map_err(|_| Code::InvalidArgument)?;
         match host {
             Host::Isolated { clients, app } => {
-                let (session, welcome) = crate::isolated::Isolated::open(request, *clients, *app)?;
+                let (session, welcome) =
+                    crate::isolated::Isolated::open(request, *clients, app.clone())?;
                 Ok((Self::Isolated(Box::new(session)), welcome))
             }
             Host::Offline { decisions_socket } => {
