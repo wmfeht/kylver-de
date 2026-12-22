@@ -168,7 +168,7 @@ fn input_labels_descendants_and_derived_ancestor_names_are_redacted() {
             node.set_value("secret");
             node.add_action(Action::Click);
         }
-        let nodes = project(tree, [100, 20]).expect("project inputs");
+        let nodes = project(tree, [100, 20], |_| false).expect("project inputs");
         assert_eq!(nodes.len(), 2);
         assert!(nodes.iter().all(|node| node.name.is_none()
             && node.name_status == NameStatus::Redacted
@@ -183,7 +183,7 @@ fn nested_transforms_clip_to_parent_in_logical_points() {
     tree.nodes[1].1.set_transform(Affine::translate((15., 0.)));
     tree.nodes[1].1.set_clips_children();
     tree.nodes[2].1.set_transform(Affine::translate((-5., 0.)));
-    let nodes = project(tree, [200, 20]).expect("project transforms");
+    let nodes = project(tree, [200, 20], |_| false).expect("project transforms");
     assert_eq!(nodes[1].bounds_logical, [15., 0., 95., 20.]);
 }
 
@@ -191,10 +191,40 @@ fn nested_transforms_clip_to_parent_in_logical_points() {
 fn reject_oversize_or_incomplete_tree_instead_of_skipping_matches() {
     let mut tree = chain(&[Role::Window, Role::Button]);
     tree.nodes[1].1.set_label("x".repeat(MAX_NAME_BYTES + 1));
-    assert!(project(tree.clone(), [100, 20]).is_none());
+    assert!(project(tree.clone(), [100, 20], |_| false).is_none());
     tree.nodes.pop();
-    assert!(project(tree, [100, 20]).is_none());
+    assert!(project(tree, [100, 20], |_| false).is_none());
     for count in [usize::from(MAX_DEPTH) + 2, MAX_NODES + 1] {
-        assert!(project(chain(&vec![Role::Group; count]), [100, 20]).is_none());
+        assert!(project(chain(&vec![Role::Group; count]), [100, 20], |_| false).is_none());
     }
+}
+
+#[test]
+fn panel_observation_redacts_secure_non_input_and_subtree() {
+    let mut panel =
+        RunePanelComponent::new(SurfaceSpec::bar("test", BarEdge::Top, 32.), (), |_, _| {
+            rune::row()
+                .child(button("private").secure().on_press(|_: &mut ()| {}))
+                .child(
+                    el().size(112., 24.)
+                        .secure()
+                        .child(el().size(110., 22.).role("button").label("nested")),
+                )
+                .child(el().size(112., 24.).role("button").label("public"))
+        })
+        .expect("create panel");
+    panel.set_viewport((400., 32.), 1.);
+    panel.observe_next_frame(7);
+    let seq = step(&mut panel);
+    let tree = panel.panel_tree(7, seq).expect("observed frame");
+    assert_eq!(
+        tree.nodes
+            .iter()
+            .filter_map(|n| n.name.as_deref())
+            .collect::<Vec<_>>(),
+        ["public"]
+    );
+    assert!(tree.nodes.iter().any(|node| node.role == "button"
+        && node.name_status == NameStatus::Redacted
+        && node.actions.is_empty()));
 }

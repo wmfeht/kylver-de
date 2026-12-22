@@ -6,12 +6,17 @@ use kylver_protocol::automation::{ControlState, NameStatus};
 use kylver_protocol::ipc::broker::panel::{MAX_DEPTH, MAX_NAME_BYTES, MAX_NODES, PanelNode};
 use rune::rune_a11y::{Action, Affine, Node, NodeId, Rect, Role, Toggled, TreeUpdate};
 
-pub(super) fn project(tree: TreeUpdate, size: [u32; 2]) -> Option<Vec<PanelNode>> {
+pub(super) fn project(
+    tree: TreeUpdate,
+    size: [u32; 2],
+    secure: impl Fn(NodeId) -> bool,
+) -> Option<Vec<PanelNode>> {
     let count = tree.nodes.len();
     if count > MAX_NODES {
         return None;
     }
     let mut projection = Projection {
+        secure,
         remaining: tree.nodes.into_iter().collect(),
         focus: tree.focus,
         controls: Vec::new(),
@@ -27,13 +32,14 @@ pub(super) fn project(tree: TreeUpdate, size: [u32; 2]) -> Option<Vec<PanelNode>
         .then_some(projection.controls)
 }
 
-struct Projection {
+struct Projection<F> {
+    secure: F,
     remaining: HashMap<NodeId, Node>,
     focus: NodeId,
     controls: Vec<PanelNode>,
 }
 
-impl Projection {
+impl<F: Fn(NodeId) -> bool> Projection<F> {
     fn visit(
         &mut self,
         id: NodeId,
@@ -57,7 +63,7 @@ impl Projection {
             .map(|b| transform.transform_rect_bbox(b).intersect(clip));
         let hidden = hidden || node.is_hidden();
         let index = self.controls.len();
-        let input = is_input(node.role());
+        let sensitive = is_input(node.role()) || (depth != 0 && (self.secure)(id));
         if !hidden
             && depth != 0
             && let Some(rect) = bounds.filter(visible)
@@ -66,9 +72,9 @@ impl Projection {
                 .push(control(id, &node, rect, depth, self.focus == id));
         }
         let child_clip = if node.clips_children() { bounds? } else { clip };
-        let mut redact = input;
+        let mut redact = sensitive;
         for &child in node.children() {
-            redact |= self.visit(child, depth + 1, transform, child_clip, hidden || input)?;
+            redact |= self.visit(child, depth + 1, transform, child_clip, hidden || sensitive)?;
         }
         // Accessible names can be computed from descendant content.
         if let Some(control) = self.controls.get_mut(index).filter(|c| c.node == id.0) {

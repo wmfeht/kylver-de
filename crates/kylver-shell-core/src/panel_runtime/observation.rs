@@ -91,7 +91,12 @@ impl Observation {
         if scale_120 == 0 {
             return None;
         }
-        let nodes = projection::project(runtime.runtime().accessibility_tree(), size_logical)?;
+        let rune = runtime.runtime();
+        let nodes = projection::project(rune.accessibility_tree(), size_logical, |id| {
+            // Rune reserves the low 16 accessibility ID bits for element-owned subnodes.
+            rune.element_path(rune::NodeId(id.0 >> 16))
+                .is_none_or(|(path, _)| rune.element_is_secure(path))
+        })?;
         if !self.last.as_ref().is_some_and(|old| {
             old.frame_seq.checked_add(1) == Some(runtime.frame_seq())
                 && old.wl_surface_id == wl_surface_id
