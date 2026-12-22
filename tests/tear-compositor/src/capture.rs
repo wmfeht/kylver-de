@@ -317,6 +317,7 @@ impl CaptureApp {
                 include_cursor: false,
                 copy_to_clipboard: false,
                 save_path: Some(path),
+                annotate: false,
             },
         );
         if res.is_ok() && !self.mgr.has_pending_one_shot() {
