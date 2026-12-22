@@ -95,6 +95,8 @@ pub enum Step {
     },
 }
 
+pub(crate) const REPLY_DELAY_MS: u64 = 160;
+
 fn timeout() -> u64 {
     1500
 }
@@ -109,6 +111,7 @@ pub struct Tick {
 #[serde(rename_all = "snake_case")]
 pub enum Fault {
     SuppressServiceUpdate,
+    DelayReply,
     ChangeDefaultDevice,
 }
 
