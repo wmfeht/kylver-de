@@ -1,6 +1,6 @@
 # Computer use implementation plan
 
-**Goal — full desktop control with the user's permission.** An agent should be able to find an application in the launcher or Overview, manage its windows across workspaces and outputs, inspect and capture an authorized surface, and interact with Wayland and XWayland applications. Bind accessibility objects to the granted window and guard keyboard and pointer delivery against focus changes, modals and physical takeover. Rune controls are the first test surfaces.
+**Goal — full desktop control with the user's permission.** An agent should be able to find an application in the launcher or Overview, manage its windows across workspaces and outputs, inspect and capture an authorized surface, and interact with Wayland XWayland applications. Bind accessibility objects to the granted window and guard keyboard and pointer delivery against focus changes, modals and physical takeover. Rune controls are the first test surfaces.
 
 **Next live broker milestone — one Audio inspection.** The user approves a single read of the default output's mute state and volume. Access must stay visible and immediately revocable. A second read must require fresh consent. The broker still returns zero grants. Its live dispatcher does not invoke the protected prompt.
 
@@ -8,7 +8,7 @@ See the [operator guide](../architecture/computer-use.md) for the available host
 
 ## How to schedule the work
 
-Develop the compositor indicator and stop controls alongside authoritative shell observations and adoption of the typed protocol. Connect the broker to the grant and reference policies before enabling scoped queries. Wire the consent prompt only once access can be shown and stopped. In parallel, exercise desktop navigation and input on private compositor hosts. Serialize changes to each shared dispatcher or protocol definition.
+Confirm that the activity indicator has been presented before authorizing access. Continue authoritative shell observations and adoption of the typed protocol in parallel. Connect the broker to the grant and reference policies before enabling scoped queries. Wire the consent prompt only once access can be shown and stopped. In parallel, exercise desktop navigation and input on private compositor hosts. Serialize changes to each shared dispatcher or protocol definition.
 
 Implement new operations behind closed live gates. A reviewed implementation can merge while its capability remains unavailable. Check off a task when its tests pass and record the command, backend, result and any missing evidence. Promote only the named capability after its release criteria pass. Never fall back to another session or the ambient desktop after a refusal.
 
@@ -18,7 +18,8 @@ Keep the private application work runnable on a checkout while live access stays
 
 - [x] **Populated application overlays** — Run the installed Strata binary on a disposable archive. Verify an untruncated control tree and the same committed frame in both the full and filtered screenshots. Keep the original mark numbers and geometry for Markdown files. Check tags against every control including those hidden by the filter.
 - [x] **Single primary click on a capture** — The private compositor checks the chosen application, frame, focus and pixel hit before delivery. Firefox submits the local form and Strata previews the project brief from its filtered capture.
-- [ ] **Additional application pointer delivery** — Prove a superseded capture, changed frame, missing permission or different keyboard owner cannot receive input. Test hover, secondary click, double-click, scroll and drag separately. Confirm outcomes through application state.
+- [x] **Select by mark** — Use the current capture ID and a number from the returned page with a single click event. The driver checks that the accessibility tree and frame still match and refuses clipped or overlapping targets. A mark click requires foreground input permission.
+- [ ] **Additional application pointer delivery** — Keep refusal coverage for a superseded capture, changed frame, missing permission or different keyboard owner. Test hover, secondary click, double-click, scroll and drag separately. Confirm outcomes through application state.
 - [x] **Disposable file workspace** — A private child verifies create, rename, edit, read-only originals and reset on a second launch. `mise run demo-strata -- --rename` checks the new filename, disappearance of the old row and preview text in Strata.
 - [ ] **Additional file workflows** — Exercise creation and context menus through Strata. Verify the resulting files and paths independently of the application's visible selection in the same private session.
 - [ ] **Multi-application QA** — Run Strata, a temporary Firefox profile and Settings on the same private desktop. Distinguish each application and its dialogs. Exercise focus transfers and refusals after replacement. Cover GPU-backed content, mixed output scales, rotation and hotplug.
@@ -34,7 +35,7 @@ The live inspection, semantic action, capture and foreground input checks below 
 
 - [ ] **Wire contract adoption**
 
-  Use the typed decoder consistently across the CLI, broker and drivers. Complete response and round-trip coverage for the remaining operations, old clients and byte limits. Keep fixture types out of shipped binaries and preserve the CLI dependency boundary.
+  The live broker now decodes commands before authorization and mutation history. Complete adoption across the CLI and both drivers. Complete response and round-trip coverage for the remaining operations, old clients and byte limits. Keep fixture types out of shipped binaries and preserve the CLI dependency boundary.
 
 - [x] **Grant lifecycle policy**
 
@@ -52,9 +53,13 @@ The live inspection, semantic action, capture and foreground input checks below 
 
   Connect the policy to the authenticated session, its cancellation events and the compositor. Require a visible, revocable grant before issuing a production lease. Extend scene coverage to authorized windows and outputs. Verify zero protected bytes and no access via the ordinary control socket.
 
+- [x] **Test lease indicator and stop controls**
+
+  The compositor draws a STOP badge while a private test lease or watch is active and suppresses direct scanout. Super+Escape and primary clicks revoke access before ordinary shortcut and pointer dispatch. Socket tests cover pending, active and interrupted requests, overlapping keyboards and multiple pointers. Vulkan tests cover badge pixels, clearing and window-only exclusion.
+
 - [ ] **Visible access and stop**
 
-  Use the panel channel and grant policy to show a compositor-owned indicator throughout access. Handle a physical stop chord and indicator click before client shortcuts. Block delivery if the indicator cannot be shown. Test cancellation during a wait and restart with an active grant. No queued work may resume on unlock.
+  Verify visibility on each required physical output with the no-access drill. Require a compositor presentation receipt before issuing production leases. Block delivery if the indicator cannot be shown. Test cancellation during a wait and restart with an active grant. No queued work may resume on unlock.
 
 - [x] **Surface identity policy**
 
@@ -224,7 +229,7 @@ These tasks belong to `kylver-dev-driver` and its private fixtures. Keep each be
 
 - [ ] **Seat delivery**
 
-  After the indicator, surface identity and isolated input tasks, implement separately granted `input.perform` in the compositor. Before each event check the authorized window, modal chain, keyboard owner or pointer hit, clipping and current frame. Exercise text, chords, `click_px`, wheel and drag on Wayland and XWayland clients. Prove synthetic Super chords never invoke live global shortcuts and reject live compositor routing.
+  After the indicator, surface identity and isolated input tasks, implement separately granted `input.perform` in the compositor. Before each event check the authorized window, modal chain, keyboard owner or pointer hit, clipping and current frame. Exercise text, chords, `click_px`, wheel and drag on Wayland XWayland clients. Prove synthetic Super chords never invoke live global shortcuts and reject live compositor routing.
 
 - [ ] **Interruption and sequences**
 
@@ -281,7 +286,8 @@ The [operator guide](../architecture/computer-use.md) gives commands and example
 | Wayland | `mise run test -- -- isolated_` covers headless Overview filtering, directional selection with window references, explicit focus, settling after four layout changes, workspace switching, stashed focus refusal, close and duplicate delivery. Scene tests cover modal changes, popup geometry and buffer transitions. | Nested rendering, multiple outputs, hotplug and physical presentation checks. |
 | Timing | `mise run test -- -- session_clock` covers repeatable virtual steps and screenshots. `mise run test-zenity` covers virtual compositor stepping and 150 ms of window stability in hybrid and realtime sessions. | More hover and timing regressions across backends. |
 | Private Wayland applications | `mise run test-zenity` checked submission, discovery and capture. `mise run test-firefox` confirmed the saved title and visible result. `mise run demo-strata` entered Projects, previewed Launch.txt and returned to Demo. | GPU buffers, additional scale and transform combinations, multiple application windows and XWayland. |
-| Application overlays and clicks | `mise run demo-strata -- --overlays` compares full and filtered overlays on one committed frame and checks the preview text after a click. `mise run test-zenity` checks real AT-SPI bounds and annotations. `mise run test-firefox` verifies the submission result and stale capture refusals. | Mark-based activation, more pointer events and live binding. |
+| Application overlays and clicks | `mise run demo-strata -- --overlays` compares full and filtered overlays on one committed frame, refuses a superseded capture and a filtered-out mark, then checks the preview text after a mark click. `mise run test-zenity` checks real AT-SPI bounds and annotations. `mise run test-firefox` verifies the submission result and stale capture refusals. | Semantic activation, more pointer events and live binding. |
+| File workflows | `mise run demo-strata -- --rename` opened the Rename editor with F2, replaced Launch.txt with Brief.txt and verified its text. The private child test verified read-only originals and reset between launches. | Verify on-disk results independently during the same Strata run. |
 | Presentation | Per-output DRM tests cover vblank correlation, sequence wrap, a frozen capture selector and an active mirror with a sleeping source. | Physical scanout on independent CRTCs, hardware timestamps and capture correlation. |
 | Live session | Broker startup, mutually authenticated readiness, private journal and zero-grant refusal. Protected panels suppress capture and inspection during sensitive transitions. Shell tests cover a native one-time Audio consent prompt, denial, expiry, pointer leave and prompt replacement. | End-to-end broker consent and scoped authorization, visible activity and emergency stop, revocation under real input, first-party dispatch and third-party binding. |
 
