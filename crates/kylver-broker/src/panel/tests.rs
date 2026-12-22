@@ -146,10 +146,7 @@ async fn rejects_mismatched_scene_or_invalid_projection() {
     ] {
         let mut t = tree();
         modify(&mut t);
-        assert_eq!(
-            observation::validate(&scene(), &t),
-            Err(ErrorCode::StaleFrame)
-        );
+        assert_eq!(t.validate(&scene()), Err(ErrorCode::StaleFrame));
     }
     for modify in [
         |t: &mut PanelTree| t.nodes[0].name_status = NameStatus::Redacted,
@@ -161,10 +158,7 @@ async fn rejects_mismatched_scene_or_invalid_projection() {
     ] {
         let mut t = tree();
         modify(&mut t);
-        assert_eq!(
-            observation::validate(&scene(), &t),
-            Err(ErrorCode::InvalidArgument)
-        );
+        assert_eq!(t.validate(&scene()), Err(ErrorCode::InvalidArgument));
     }
     let mut other = scene().scope;
     other.grant = 4.try_into().expect("grant");

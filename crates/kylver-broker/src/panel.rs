@@ -77,7 +77,7 @@ impl PanelInspection {
         {
             return Err(ErrorCode::Denied);
         }
-        observation::validate(&scene, &tree)?;
+        tree.validate(&scene)?;
         let namespace = RandomState::new();
         Ok(Self {
             watch,
