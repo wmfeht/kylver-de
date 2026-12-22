@@ -102,7 +102,8 @@ pub(super) fn has_potential_direct_scanout_candidate_for_output(
 }
 
 fn has_global_scanout_mode_blocker(state: &KylverState) -> bool {
-    state.core.is_overview_active()
+    state.broker_activity
+        || state.core.is_overview_active()
         || state.reconciler.is_workspace_sliding()
         || state.core.active_grab().is_some()
 }

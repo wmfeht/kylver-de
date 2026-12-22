@@ -388,3 +388,31 @@ mod stop {
         assert!(scene.server.has_active_io());
     }
 }
+
+#[test]
+fn broker_scene_badge_tracks_access_without_exposing_partial_requests() {
+    let mut scene = Scene::new();
+    let peer = open(&scene.server);
+    scene.poll();
+    assert!(!scene.state.broker_activity);
+    drop(peer);
+    scene.grant();
+    assert!(scene.server.needs_poll(&scene.state));
+    assert!(scene.server.poll(&mut scene.state));
+    assert!(scene.state.broker_activity);
+    assert!(!scene.server.poll(&mut scene.state));
+    let peer = scene.inspect(scene.scope);
+    assert!(matches!(event(&peer), Event::Panel(_)));
+    assert!(scene.state.broker_activity);
+    scene.server.suspend_broker(&scene.state);
+    revoked(peer);
+    assert!(!scene.server.has_active_io());
+    assert!(scene.server.needs_poll(&scene.state));
+    assert!(scene.server.poll(&mut scene.state));
+    assert!(!scene.state.broker_activity);
+    assert!(!scene.server.needs_poll(&scene.state));
+    let peer = scene.subscribe();
+    drop(peer);
+    assert!(scene.server.poll(&mut scene.state));
+    assert!(!scene.state.broker_activity);
+}

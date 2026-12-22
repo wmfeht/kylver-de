@@ -919,6 +919,7 @@ pub(super) fn build_output_damage_snapshot(input: &DamageSnapshotInput<'_>) -> O
         wallpaper_generations: input.wallpaper_generations,
         active_workspace: input.target_workspace,
         has_fullscreen: input.has_fullscreen,
+        broker_activity: input.state.broker_activity,
         shader_ctm_bits: input.active_color_matrix.map(|m| m.map(f32::to_bits)),
         force_full_frame: input.force_full_frame,
     };

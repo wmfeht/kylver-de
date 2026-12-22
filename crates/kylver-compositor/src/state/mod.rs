@@ -417,6 +417,7 @@ pub struct KylverState {
     pending_resize_anchors: HashMap<WindowId, PendingResizeAnchor>,
     /// Timestamp of the most recent visual bell pulse (for scene flash and shell hooks).
     pub last_visual_bell: Option<Instant>,
+    pub(crate) broker_activity: bool,
     /// Cumulative number of accepted `xdg_system_bell_v1::ring` requests.
     system_bell_count: u64,
     /// Latest pending system bell notification `(Option<WindowId>)` awaiting shell/audio pickup.
@@ -730,6 +731,18 @@ impl<'a> StartupPaths<'a> {
             settings_socket_path: None,
         }
     }
+}
+
+pub(crate) fn broker_badge_rect([width, height]: [f32; 2]) -> kylver_core::Rect {
+    let scale = 1.0_f32.min(width / 112.0).min(height / 36.0);
+    let w = 112.0 * scale;
+    let h = 36.0 * scale;
+    kylver_core::Rect::new(
+        ((width - w) * 0.5).floor().max(0.0),
+        (height - h).clamp(0.0, 8.0),
+        w,
+        h,
+    )
 }
 
 impl KylverState {

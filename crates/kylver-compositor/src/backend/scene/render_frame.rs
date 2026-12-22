@@ -476,6 +476,13 @@ impl StageBSceneHost {
             (prepared, state, isolating_window),
             (&mut pending_items, &mut planned_backdrops),
         );
+        if !isolating_window && !options.exclude_capture_ui {
+            super::broker_badge::emit(
+                &mut pending_items,
+                state,
+                prepared.viewport.src_logical_size,
+            );
+        }
         if let Some(contents) = contents {
             contents.record_draws(state, &pending_items);
         }
