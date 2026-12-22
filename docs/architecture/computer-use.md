@@ -372,7 +372,7 @@ mise run test -- -- scoped_panel_
 mise run test -- -- panel::tests
 ```
 
-The first check commits the offline Rune bar through Wayland, checks its Bluetooth control and matches the frame to the authenticated compositor watch. A replacement frame revokes the watch. The second exercises the broker library with a private scene socket. Each query needs the exact granted surface and spends one use, even for an empty result. A replacement grant cannot reopen the view.
+The first check commits the offline Rune bar through Wayland and calls the broker library in the same process. All four queries report the same frame and semantic revision. Inspection and exact-name lookup return the same opaque Bluetooth button reference. The broker library denies another scope. A new frame revokes the compositor watch during a second wait, and the inspection retry is denied. The second check uses a private scene socket to verify that even an empty result spends one grant use and a replacement grant cannot reopen the view.
 
 | Query | Behavior for one committed frame |
 | --- | --- |
