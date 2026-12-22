@@ -205,3 +205,50 @@ pub enum ImageSource {
     File { path: String, expires_in_s: u64 },
     Inline { encoding: String, data: String },
 }
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioOutput {
+    #[serde(rename = "ref")]
+    pub target: String,
+    pub revision: u64,
+    pub muted: bool,
+    pub volume_pct: u16,
+    pub actions: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ScopedObservation<T> {
+    pub scope: super::command::Scope,
+    pub cursor: super::command::Cursor,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<super::command::Cursor>,
+    pub items: Vec<T>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Outcome<T> {
+    pub request_id: String,
+    pub status: super::Status,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delivered: Option<bool>,
+    #[serde(rename = "ref", skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revision: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub would_act: Option<super::Operation>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub completed: Option<Vec<usize>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stopped_before: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub partial_event_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observation: Option<T>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observation_error: Option<super::Error>,
+}

@@ -1,0 +1,194 @@
+// SPDX-License-Identifier: MIT
+
+use serde_json::json;
+
+use super::super::{
+    AudioOutput, FrameError, MAX_REQUEST_BYTES, Outcome, ScopedObservation, read_frame, write_frame,
+};
+use super::*;
+
+fn decode(
+    input: Value,
+    environment: Environment,
+    ceiling: OutcomeStrength,
+) -> Result<TypedRequest, ErrorCode> {
+    let mut frame = Vec::new();
+    write_frame(&mut frame, &input, MAX_REQUEST_BYTES).expect("write v1");
+    let req: Request = read_frame(&mut frame.as_slice(), MAX_REQUEST_BYTES)
+        .expect("read v1")
+        .expect("complete");
+    req.decode(environment, ceiling)
+}
+
+fn roundtrip(input: Value, environment: Environment, ceiling: OutcomeStrength) -> TypedRequest {
+    let request = decode(input.clone(), environment, ceiling)
+        .unwrap_or_else(|code| panic!("{input}: {code:?}"));
+    let serialized = serde_json::to_value(&request).expect("typed request");
+    assert_eq!(
+        decode(serialized, environment, ceiling),
+        Ok(request.clone())
+    );
+    request
+}
+
+#[test]
+fn existing_driver_and_broker_requests_roundtrip_through_v1() {
+    for input in [
+        json!({"id":1,"op":"hello","version":1,"request":["inspect","audio.inspect","future.capability"]}),
+        json!({"id":"doctor","op":"doctor.automation","dry_run":true}),
+        json!({"id":3,"op":"ui.inspect","scope":"audio.default_output"}),
+        json!({"id":4,"op":"desktop.snapshot","changes_since":8,"max_items":128}),
+        json!({"id":5,"op":"ui.inspect","ref":"b7","cursor":9,"depth":2,"include_non_actionable":true}),
+        json!({"id":6,"op":"ui.inspect","capture":"c3","mark":1}),
+        json!({"id":7,"op":"ui.find","within":{"surface":"audio"},"role":"button","name":"Mute default output"}),
+        json!({"id":8,"op":"ui.wait","until":{"ref":"d7","muted":true},"timeout_ms":1500,"request_id":"m1"}),
+        json!({"id":9,"op":"ui.wait","request_id":"q"}),
+        json!({"id":10,"op":"ui.act","request_id":"m1","ref":"d7","expected_revision":18,"preconditions":{"still_default":true},"action":"set_muted","value":true}),
+        json!({"id":11,"op":"ui.screenshot","scope":"bar","region_px":[1,1,180,16],"delivery":"inline","annotate":{"mode":"accessibility","strategy":"adaptive","intent":"Find audio","max_marks":3}}),
+        json!({"id":12,"op":"ui.zoom","capture":"c1","region_px":[0,0,20,20],"delivery":"file"}),
+        json!({"id":13,"op":"image.read","handle":"h","offset":0,"max_bytes":49152}),
+        json!({"id":14,"op":"input.perform","request_id":"m2","mark":3,"capture":"c2","events":[{"click":true}]}),
+        json!({"id":15,"op":"sequence","request_id":"q1","window":"w4","timeout_ms":1500,"steps":[{"op":"input.perform","ref":"field7","events":[{"click":true}],"expect_focus":"field7"},{"op":"input.perform","ref":"field7","events":[{"text":"Cedar Ridge"},{"key":"Enter"}]}],"observe_after":"ui"}),
+        json!({"id":16,"op":"ui.act","request_id":"m3","capture":"c1","mark":3,"action":"click","observe_after":"screenshot","observation":{"max_width_px":300}}),
+    ] {
+        roundtrip(input, Environment::Live, OutcomeStrength::Accepted);
+    }
+    let audio = roundtrip(
+        json!({"id":1,"op":"ui.inspect","scope":"audio.default_output"}),
+        Environment::Live,
+        OutcomeStrength::Accepted,
+    );
+    assert!(matches!(
+        audio.command,
+        Command::UiInspect(Inspect {
+            subject: Subject::Scope {
+                scope: Scope::Audio(AudioScope::DefaultOutput)
+            },
+            ..
+        })
+    ));
+}
+
+#[test]
+fn isolated_and_offline_requests_preserve_backend_boundaries() {
+    let isolated = Environment::Isolated;
+    let live = Environment::Live;
+    let committed = OutcomeStrength::Committed;
+    for input in [
+        json!({"id":1,"op":"desktop.manage","action":"switch_workspace","workspace":2,"output":"o1","request_id":"s"}),
+        json!({"id":2,"op":"window.manage","action":"focus","window":"w1","request_id":"f"}),
+        json!({"id":3,"op":"ui.wait","until":{"settled":true},"require_strength":"committed"}),
+        json!({"id":4,"op":"desktop.manage","action":"overview.open","request_id":"o","dry_run":true}),
+    ] {
+        roundtrip(input, isolated, committed);
+    }
+    let input = json!({"id":5,"op":"input.perform","request_id":"p","ref":"w1","route":"compositor","events":[{"key":"a","mods":["ctrl"],"action":"press"}]});
+    roundtrip(input.clone(), isolated, committed);
+    assert_eq!(decode(input, live, committed), Err(ErrorCode::Unsupported));
+    for input in [
+        json!({"id":6,"op":"ui.find","within":{"surface":"bar"},"key":"luau-bar:kylver.audio:audio_bar_btn"}),
+        json!({"id":8,"op":"harness.replay","header":{"host":"offline","fixture":"rich","version":1},"steps":[{"tick":{"ms":20}}],"variant":"default","expected_trace":[{"ms":20}],"preserve_timing":true}),
+        json!({"id":7,"op":"harness.replay","header":{"host":"offline","fixture":"rich","version":1},"steps":[{"tick":{"ms":20}}],"variant":"default"}),
+    ] {
+        roundtrip(
+            input.clone(),
+            Environment::Offline,
+            OutcomeStrength::RenderedOffline,
+        );
+        assert_eq!(decode(input, live, committed), Err(ErrorCode::Unsupported));
+    }
+    for strength in ["presented", "composited", "rendered_offline"] {
+        assert_eq!(
+            decode(
+                json!({"id":8,"op":"desktop.snapshot","require_strength":strength}),
+                isolated,
+                committed
+            ),
+            Err(ErrorCode::Unsupported)
+        );
+    }
+    assert_eq!(
+        decode(json!({"id":9,"op":"hello","version":2}), live, committed),
+        Err(ErrorCode::UnsupportedVersion)
+    );
+}
+
+#[test]
+fn invalid_commands_never_become_a_broader_query_or_action() {
+    for input in [
+        json!({"id":1,"op":"ui.inspect","bogus":true}),
+        json!({"id":1,"op":"ui.wait","until":["d1",true]}),
+        json!({"id":1,"op":"ui.act","action":"set_muted","request_id":"k","value":true,"ref":"d1","preconditions":[true]}),
+        json!({"id":1,"op":"input.perform","request_id":"k","ref":"b","events":[[true]]}),
+        json!({"id":1,"op":"ui.screenshot","annotate":["accessibility"]}),
+        json!({"id":1,"op":"ui.inspect","ref":"b","scope":"bar"}),
+        json!({"id":1,"op":"ui.inspect","scope":"bar","mark":1}),
+        json!({"id":1,"op":"ui.inspect","capture":"c","mark":0}),
+        json!({"id":1,"op":"ui.inspect","scope":""}),
+        json!({"id":1,"op":"ui.inspect","cursor":-1}),
+        json!({"id":1,"op":"desktop.snapshot","max_items":129}),
+        json!({"id":1,"op":"ui.wait","until":{"settled":true},"timeout_ms":15001}),
+        json!({"id":1,"op":"ui.wait","until":{"settled":true,"extra":true}}),
+        json!({"id":1,"op":"ui.wait"}),
+        json!({"id":1,"op":"ui.find","role":"button","name":"Mute","within":{"surface":"audio","window":"w1"}}),
+        json!({"id":1,"op":"ui.find","role":"button","name":"Mute","key":"k","within":{"surface":"audio"}}),
+        json!({"id":1,"op":"ui.act","request_id":"a","action":"click","ref":"d1","other":true}),
+        json!({"id":1,"op":"ui.act","request_id":"a","action":"set_muted","ref":"d1","value":1}),
+        json!({"id":1,"op":"ui.act","request_id":"a","action":"click","ref":"d1","capture":"c","mark":3}),
+        json!({"id":1,"op":"input.perform","request_id":"a","events":[{"click":true,"text":"a"}],"ref":"b"}),
+        json!({"id":1,"op":"window.manage","request_id":"a","action":"focus"}),
+        json!({"id":1,"op":"window.manage","request_id":"a","action":"move_output","window":"w"}),
+        json!({"id":1,"op":"desktop.manage","request_id":"a","action":"overview.open","window":"w"}),
+        json!({"id":1,"op":"sequence","request_id":"q","steps":[{"op":"sequence","steps":[]}]}),
+        json!({"id":1,"op":"sequence","request_id":"q","steps":[{"op":"ui.act","action":"click","ref":"b","dry_run":false}]}),
+        json!({"id":1,"op":"sequence","request_id":"q","steps":vec![json!({"op":"ui.act","ref":"b","action":"click"});17]}),
+        json!({"id":1,"op":"ui.screenshot","annotate":{"mode":"interactive","send_crop":true}}),
+        json!({"id":1,"op":"ui.zoom","capture":"c","region_px":[u32::MAX,1,20,20]}),
+        json!({"id":1,"op":"image.read","handle":"h","offset":0,"max_bytes":49153}),
+        json!({"id":1,"op":"harness.replay","header":{"host":"live"},"steps":[{"tick":{"ms":20}}],"variant":"default"}),
+        json!({"id":1,"op":"harness.replay","header":{"host":"offline"},"steps":[{"tick":{"ms":20}}],"variant":"default","preserve_timing":true}),
+    ] {
+        assert_eq!(
+            decode(
+                input.clone(),
+                Environment::Offline,
+                OutcomeStrength::RenderedOffline
+            ),
+            Err(ErrorCode::InvalidArgument),
+            "{input}"
+        );
+    }
+}
+
+#[test]
+fn exact_request_byte_limit_precedes_typed_decoding() {
+    let mut frame = json!({"id":1,"op":"hello","version":1,"client_name":""});
+    let capacity = MAX_REQUEST_BYTES - frame.to_string().len() - 1;
+    frame["client_name"] = json!("x".repeat(capacity));
+    roundtrip(frame.clone(), Environment::Live, OutcomeStrength::Accepted);
+    frame["client_name"] = json!("x".repeat(capacity + 1));
+    let bytes = format!("{frame}\n");
+    assert!(matches!(
+        read_frame::<Request>(&mut bytes.as_bytes(), MAX_REQUEST_BYTES),
+        Err(FrameError::TooLarge)
+    ));
+}
+
+#[test]
+fn scoped_observations_and_outcomes_keep_the_original_effect() {
+    let audio = json!({"ref":"d7","revision":8,"muted":true,"volume_pct":68,"actions":[]});
+    let page = json!({"scope":"audio.default_output","cursor":89,"next_cursor":90,"items":[audio]});
+    let parsed: ScopedObservation<AudioOutput> =
+        serde_json::from_value(page.clone()).expect("page");
+    assert_eq!(parsed.items[0].volume_pct, 68);
+    assert_eq!(serde_json::to_value(parsed).expect("write"), page);
+    for value in [
+        json!({"request_id":"m","status":"applied","delivered":true,"observation":audio}),
+        json!({"request_id":"m","status":"applied","delivered":true,"observation_error":{"code":"revoked"}}),
+        json!({"request_id":"q","status":"interrupted","completed":[0,1],"stopped_before":2,"partial_event_count":1,"reason":"modal_opened"}),
+        json!({"request_id":"lost","status":"unknown"}),
+    ] {
+        let result: Outcome<AudioOutput> = serde_json::from_value(value.clone()).expect("outcome");
+        assert_eq!(serde_json::to_value(result).expect("write"), value);
+    }
+}
