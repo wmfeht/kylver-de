@@ -342,26 +342,14 @@ fn source_gamut_hint_and_uniform_hashes_distinguish_black_params() {
         .expect("pq");
     let with_floor = pq_u.with_black_floor(0.005, 0.05);
     let with_beta = pq_u.with_hlg_display_black(0.1);
-    assert_ne!(
-        (quad_hash(pq_u), quad_hash(pq_u), quad_hash(with_floor)),
-        (
-            quad_hash(with_floor),
-            quad_hash(with_beta),
-            quad_hash(with_beta)
-        )
+    let (q_base, q_floor, q_beta) = (quad_hash(pq_u), quad_hash(with_floor), quad_hash(with_beta));
+    assert!(q_base != q_floor && q_base != q_beta && q_floor != q_beta);
+    let (b_base, b_floor, b_beta) = (
+        backdrop_hash(pq_u),
+        backdrop_hash(with_floor),
+        backdrop_hash(with_beta),
     );
-    assert_ne!(
-        (
-            backdrop_hash(pq_u),
-            backdrop_hash(pq_u),
-            backdrop_hash(with_floor)
-        ),
-        (
-            backdrop_hash(with_floor),
-            backdrop_hash(with_beta),
-            backdrop_hash(with_beta)
-        )
-    );
+    assert!(b_base != b_floor && b_base != b_beta && b_floor != b_beta);
 }
 
 #[test]
