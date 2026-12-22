@@ -14,6 +14,9 @@ use tokio::net::{UnixListener, UnixStream};
 use super::*;
 use crate::grants::Grants;
 
+#[cfg(debug_assertions)]
+mod consent;
+
 const TTL: Duration = Duration::from_secs(5);
 
 fn scene() -> PanelScene {
@@ -82,6 +85,24 @@ fn observation(change: impl FnOnce(&mut ObservedPanel)) -> Vec<u8> {
     response
 }
 
+async fn serve_observation(listener: UnixListener, response: &[u8], close: bool) -> UnixStream {
+    let (mut peer, _) = listener.accept().await.expect("connection");
+    let mut bytes = Vec::new();
+    BufReader::new(&mut peer)
+        .read_until(b'\n', &mut bytes)
+        .await
+        .expect("request");
+    let request = read_frame::<ObservePanel>(&mut bytes.as_slice(), FRAME_BYTES)
+        .expect("valid request")
+        .expect("complete request");
+    assert_eq!(request.observe, scene().scope);
+    peer.write_all(response).await.expect("send");
+    if close {
+        peer.shutdown().await.expect("close");
+    }
+    peer
+}
+
 async fn observe(response: &[u8], close: bool) -> (Option<PanelInspection>, UnixStream) {
     let dir = tempfile::tempdir().expect("temp");
     let path = dir.path().join("scene");
@@ -93,23 +114,7 @@ async fn observe(response: &[u8], close: bool) -> (Option<PanelInspection>, Unix
         scene().shell_generation,
         Instant::now() + TTL,
     );
-    let serve = async {
-        let (mut peer, _) = listener.accept().await.expect("connection");
-        let mut bytes = Vec::new();
-        BufReader::new(&mut peer)
-            .read_until(b'\n', &mut bytes)
-            .await
-            .expect("request");
-        let request = read_frame::<ObservePanel>(&mut bytes.as_slice(), FRAME_BYTES)
-            .expect("valid request")
-            .expect("complete request");
-        assert_eq!(request.observe, scene().scope);
-        peer.write_all(response).await.expect("send");
-        if close {
-            peer.shutdown().await.expect("close");
-        }
-        peer
-    };
+    let serve = serve_observation(listener, response, close);
     tokio::join!(connect, serve)
 }
 

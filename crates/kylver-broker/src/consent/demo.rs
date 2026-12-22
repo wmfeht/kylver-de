@@ -3,7 +3,7 @@
 use super::*;
 use crate::grants::{Access, Caller, Grants, Target};
 use crate::scene::{ActivityWatch, readiness};
-use kylver_protocol::automation::{Capability, Isolation, MAX_REPLY_BYTES, Reply, write_frame};
+use kylver_protocol::automation::{Capability, MAX_REPLY_BYTES, Reply, write_frame};
 use kylver_protocol::ipc::{
     broker::{TrustedExecutable, readiness_path, scene},
     default_socket_path,
@@ -76,7 +76,7 @@ impl Host {
                     return None;
                 };
                 let until = deadline.min(Instant::now() + TICKET_LIMIT);
-                let caller = channel.caller(session)?;
+                let caller = channel.client.caller(channel.socket, session)?;
                 let approval = Approval {
                     channel,
                     caller,
@@ -93,17 +93,6 @@ impl Host {
 }
 
 impl Channel<'_> {
-    fn caller(&self, session: String) -> Option<Caller> {
-        let peer = sockopt::socket_peercred(self.socket).ok()?;
-        Some(Caller {
-            uid: peer.uid.as_raw(),
-            pid: peer.pid.as_raw_nonzero().unsigned_abs(),
-            process_generation: rustix::fs::fstat(&self.client.process).ok()?.st_ino,
-            session,
-            isolation: Isolation::LocalUnconfined,
-        })
-    }
-
     async fn read_audio(&self, ticket: NonZeroU64) -> Option<(bool, u32)> {
         let reply = self
             .shell
