@@ -268,6 +268,123 @@ fn spotread_parser_accepts_valid_and_rejects_malformed_output() {
 }
 
 #[test]
+fn spotread_parser_rejects_malformed_yxy_and_trailing_garbage() {
+    let bad_inputs = [
+        "Result is XYZ: 1.0 2.0 3.0, garbage\n",
+        "Result is XYZ: 1.0 2.0 3.0, \n",
+        "Result is XYZ: 1.0 2.0 3.0, Yxy: 2.0 0.3\n",
+        "Result is XYZ: 1.0 2.0 3.0, Yxy: inf 0.3 0.3\n",
+        "Result is XYZ: 1.0 2.0 3.0\nYxy: NaN 0.3 0.3\n",
+    ];
+    assert!(bad_inputs.iter().all(|s| parse_spotread_output(s).is_err()));
+}
+
+#[test]
+fn classify_stderr_maps_known_instrument_errors() {
+    assert!(
+        classify_stderr("Error - Couldn't find instrument")
+            .expect("no instrument")
+            .contains("no colorimeter instrument found")
+    );
+    assert!(
+        classify_stderr("libusb_open failed: EACCES")
+            .expect("permission denied")
+            .contains("USB permission denied")
+    );
+    assert!(
+        classify_stderr("Dark calibration failed - check shutter")
+            .expect("sensor calibration")
+            .contains("sensor calibration failed")
+    );
+    assert_eq!(classify_stderr("some unrelated error"), None);
+    assert_eq!(classify_stderr("   \n\t "), None);
+}
+
+#[test]
+fn probe_args_omit_skip_initial_calibration_flag() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut job = sample_job(dir.path().join("panel"), None, true);
+    job.run.probe_first = true;
+    job.run.spotread.skip_initial_calibration = true;
+    let probe = build_spotread_probe_args(&job.run.spotread).expect("probe args");
+    let session = build_spotread_persistent_args(&job.run.spotread).expect("session args");
+    assert!(probe.contains(&"-O".to_owned()) && !probe.contains(&"-N".to_owned()));
+    assert!(!session.contains(&"-O".to_owned()) && session.contains(&"-N".to_owned()));
+
+    let preset = default_calibration_preset(
+        CalibrationTargetMode::Hdr10Pq,
+        CalibrationPresetKind::Profiling,
+    );
+    let readings = (0..preset.patches.len())
+        .map(|_| Ok(synthetic_reading(100.0)))
+        .collect();
+    let state = Arc::new(Mutex::new(MockState::default()));
+    let mut ipc = MockIpc::new(Arc::clone(&state), true);
+    let mut runner = MockRunner {
+        state: Arc::clone(&state),
+        probe_result: Ok(synthetic_reading(100.0)),
+        session_readings: readings,
+        panic_on_read: false,
+    };
+    run_calibrate(&job, &mut ipc, &mut runner).expect("calibrate ok");
+    let rec = state.lock().expect("mock lock");
+    assert!(!rec.probe_args[0].contains(&"-N".to_owned()));
+    assert!(rec.session_args[0].contains(&"-N".to_owned()));
+}
+
+#[test]
+fn resolve_preset_rejects_mismatched_kind() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state = Arc::new(Mutex::new(MockState::default()));
+    let mut ipc = MockIpc::new(Arc::clone(&state), true);
+    let mut runner = MockRunner {
+        state: Arc::clone(&state),
+        probe_result: Ok(synthetic_reading(100.0)),
+        session_readings: VecDeque::new(),
+        panic_on_read: false,
+    };
+
+    let mut verify_job = sample_job(dir.path().join("x"), None, true);
+    verify_job.run.preset_slug = Some("hdr10-verify-standard".to_owned());
+    let cal_err = run_calibrate(&verify_job, &mut ipc, &mut runner)
+        .expect_err("verify preset rejected by calibrate");
+    assert!(cal_err.contains("mismatches requested kind"));
+
+    let mut prof_run = sample_job(dir.path().join("y"), None, true).run;
+    prof_run.preset_slug = Some("hdr10-profile-standard".to_owned());
+    let ver_err = run_verify(&prof_run, &mut ipc, &mut runner)
+        .expect_err("profiling preset rejected by verify");
+    assert!(ver_err.contains("mismatches requested kind"));
+}
+
+#[test]
+fn write_ti3_file_replaces_atomically_and_cleans_temp_on_error() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("nested").join("panel.ti3");
+    write_ti3_file(&path, "first").expect("initial write");
+    assert_eq!(std::fs::read_to_string(&path).expect("read"), "first");
+    write_ti3_file(&path, "second").expect("atomic replace");
+    assert_eq!(std::fs::read_to_string(&path).expect("read"), "second");
+    let nested = path.parent().expect("parent");
+    assert!(
+        std::fs::read_dir(nested)
+            .expect("read_dir")
+            .filter_map(Result::ok)
+            .all(|entry| !entry.file_name().to_string_lossy().ends_with(".tmp"))
+    );
+
+    let dir_target = dir.path().join("existing_dir");
+    std::fs::create_dir(&dir_target).expect("create dir");
+    assert!(write_ti3_file(&dir_target, "data").is_err());
+    assert!(
+        std::fs::read_dir(dir.path())
+            .expect("read_dir")
+            .filter_map(Result::ok)
+            .all(|entry| !entry.file_name().to_string_lossy().ends_with(".tmp"))
+    );
+}
+
+#[test]
 fn mocked_calibrate_runs_probe_sweep_ti3_and_argyll() {
     let dir = tempfile::tempdir().expect("tempdir");
     let out_base = dir.path().join("panel.v2");

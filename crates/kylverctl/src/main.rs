@@ -55,8 +55,7 @@ fn execute(cli: &Cli, out: &mut impl Write, err: &mut impl Write) -> ExitCode {
     };
 
     if let Err(msg) = validate_request(&request) {
-        let _ = writeln!(err, "error: {msg}");
-        return ExitCode::FAILURE;
+        return write_cli_error(err, cli.json, msg);
     }
 
     let response = match send_request(&socket_path, &request) {
@@ -188,14 +187,12 @@ fn execute_hdr_calibration(
                 ExitCode::FAILURE
             }
         },
-        Err(msg) => {
-            if cli.json {
-                let payload = kylver_protocol::ipc::ControlResponse::err(msg);
-                let _ = writeln!(err, "{}", format_error_response(&payload, true));
-            } else {
-                let _ = writeln!(err, "error: {msg}");
-            }
-            ExitCode::FAILURE
-        }
+        Err(msg) => write_cli_error(err, cli.json, msg),
     })
+}
+
+fn write_cli_error(err: &mut impl Write, json: bool, msg: String) -> ExitCode {
+    let payload = kylver_protocol::ipc::ControlResponse::err(msg);
+    let _ = writeln!(err, "{}", format_error_response(&payload, json));
+    ExitCode::FAILURE
 }

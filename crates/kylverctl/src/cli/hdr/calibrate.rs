@@ -2,7 +2,9 @@
 
 use std::fmt::Write as _;
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use kylver_protocol::ipc::{CalibrationPatchEncoding, ControlRequest, ControlResponse, HdrCommand};
@@ -288,6 +290,12 @@ fn resolve_preset(
             preset.slug, preset.mode, mode
         ));
     }
+    if preset.kind != kind {
+        return Err(format!(
+            "preset `{}` is {:?}, which mismatches requested kind {:?}",
+            preset.slug, preset.kind, kind
+        ));
+    }
     Ok(preset)
 }
 
@@ -339,7 +347,11 @@ fn sweep_patches(
 ) -> Result<(Option<SpotReading>, Vec<MeasuredPatch>), String> {
     let run = sweep.run;
     let probe = if run.probe_first {
-        Some(runner.probe_spotread(&build_spotread_probe_args(&run.spotread)?)?)
+        let probe_cfg = SpotSessionConfig {
+            skip_initial_calibration: false,
+            ..run.spotread.clone()
+        };
+        Some(runner.probe_spotread(&build_spotread_probe_args(&probe_cfg)?)?)
     } else {
         None
     };
@@ -391,12 +403,63 @@ fn validate_run_config(run: &CalibrationRunConfig) -> Result<(), String> {
     Ok(())
 }
 
-fn write_ti3_file(path: &Path, text: &str) -> Result<(), String> {
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+pub(crate) fn write_ti3_file(path: &Path, text: &str) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if parent != Path::new(".") {
         fs::create_dir_all(parent)
             .map_err(|err| format!("failed to create directory `{}`: {err}", parent.display()))?;
     }
-    fs::write(path, text).map_err(|err| format!("failed to write `{}`: {err}", path.display()))
+    let (tmp_path, mut file) = create_temp_ti3_file(path, parent)?;
+    let write_result = file
+        .write_all(text.as_bytes())
+        .and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(err) = write_result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("failed to write `{}`: {err}", tmp_path.display()));
+    }
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "failed to rename `{}` to `{}`: {err}",
+            tmp_path.display(),
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+fn create_temp_ti3_file(path: &Path, parent: &Path) -> Result<(PathBuf, fs::File), String> {
+    static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+    let file_name = path
+        .file_name()
+        .map_or_else(|| "calibration.ti3".into(), |name| name.to_string_lossy());
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = parent.join(format!(".{file_name}.{pid}.{seq}.tmp"));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+        {
+            Ok(file) => return Ok((tmp_path, file)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(format!(
+                    "failed to create temp file `{}`: {err}",
+                    tmp_path.display()
+                ));
+            }
+        }
+    }
+    Err(format!(
+        "failed to allocate unique temp file for `{}`",
+        path.display()
+    ))
 }
 
 fn maybe_run_argyll_tools(

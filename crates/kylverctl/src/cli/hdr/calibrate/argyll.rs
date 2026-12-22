@@ -86,7 +86,7 @@ fn build_spotread_args_inner(
         args.push("-O".to_owned());
     }
     args.push("-x".to_owned());
-    if config.skip_initial_calibration {
+    if !one_shot && config.skip_initial_calibration {
         args.push("-N".to_owned());
     }
     if let Some(display_type) = &config.display_type {
@@ -278,8 +278,13 @@ fn parse_result_xyz_payload(payload: &str) -> Result<([f32; 3], Option<[f32; 3]>
     };
     let xyz = parse_exact_triplet(xyz_part, "XYZ")?;
     let yxy = match suffix {
+        None => None,
         Some(tail) if tail.starts_with("Yxy:") => parse_yxy_line(tail)?,
-        _ => None,
+        Some(tail) => {
+            return Err(format!(
+                "unexpected trailing text in spotread XYZ line: '{tail}'"
+            ));
+        }
     };
     Ok((xyz, yxy))
 }

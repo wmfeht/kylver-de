@@ -238,6 +238,66 @@ fn validates_patch_encoding_bounds() {
 }
 
 #[test]
+fn validates_patch_spec_rejects_non_finite_surround_and_area() {
+    let mut nan_area = patch_spec(CalibrationPatchEncoding::PqBt2020, [0.5; 3], [0.0; 3]);
+    nan_area.window_area_fraction = f32::NAN;
+    let mut inf_area = nan_area;
+    inf_area.window_area_fraction = f32::INFINITY;
+    let mut neg_inf_area = nan_area;
+    neg_inf_area.window_area_fraction = f32::NEG_INFINITY;
+    let cases = [
+        patch_spec(
+            CalibrationPatchEncoding::PqBt2020,
+            [0.5; 3],
+            [f32::NAN, 0.0, 0.0],
+        ),
+        patch_spec(
+            CalibrationPatchEncoding::PqBt2020,
+            [0.5; 3],
+            [0.0, f32::INFINITY, 0.0],
+        ),
+        patch_spec(
+            CalibrationPatchEncoding::LinearBt2020Nits,
+            [100.0; 3],
+            [0.0, 0.0, f32::NEG_INFINITY],
+        ),
+        nan_area,
+        inf_area,
+        neg_inf_area,
+    ];
+    assert!(cases.iter().all(|s| validate_patch_spec(s).is_err()));
+}
+
+#[test]
+fn validate_request_formats_json_error_when_requested() {
+    let cli = parse(&[
+        "--json",
+        "hdr",
+        "calibration",
+        "patch",
+        "--output",
+        "DP-1",
+        "--session-id",
+        "1",
+        "--encoding",
+        "pq-bt2020",
+        "--rgb",
+        "2.0,0.0,0.0",
+    ])
+    .expect("parse out-of-range patch");
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = crate::execute(&cli, &mut out, &mut err);
+    assert_eq!(code, std::process::ExitCode::FAILURE);
+    assert!(out.is_empty());
+    let parsed: ControlResponse = serde_json::from_slice(&err).expect("json error response");
+    assert!(matches!(
+        parsed,
+        ControlResponse::Err { ref message } if message.contains("rgb components")
+    ));
+}
+
+#[test]
 fn formats_calibration_status_and_reload_responses() {
     let status_resp = ControlResponse::ok_data(
         "hdr-calibration-status",
