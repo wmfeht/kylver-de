@@ -416,3 +416,13 @@ for crate in crates/*; do
 done
 mise run test -- "${exclude[@]}" --test "$app" -- --ignored --nocapture "${app}_"
 '''
+
+[tasks.demo-strata]
+description = "Navigate Strata on a private Wayland display and save screenshots (--show for a live preview)"
+raw_args = true
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+cargo build --workspace --all-features --bin kylver-test-host --bin kylver-dev-driver
+exec python3 scripts/demo-strata.py "$@"
+'''
