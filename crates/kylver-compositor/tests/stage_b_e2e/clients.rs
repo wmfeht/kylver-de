@@ -51,6 +51,7 @@ pub(super) struct Server {
     pub state: KylverState,
     display: Display<KylverState>,
     pub size: (u32, u32),
+    _tmp: Option<tempfile::TempDir>,
 }
 
 impl Server {
@@ -74,7 +75,7 @@ impl Server {
             Some(id) => cfg.with_layout(id),
             None => cfg,
         };
-        let state = cfg
+        let (state, _tmp) = cfg
             .with_renderer_buffers(true)
             .new_state(
                 display.handle(),
@@ -86,6 +87,7 @@ impl Server {
             state,
             display,
             size,
+            _tmp,
         }
     }
 

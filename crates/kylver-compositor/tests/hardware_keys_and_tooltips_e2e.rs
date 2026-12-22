@@ -96,7 +96,7 @@ fn create_isolated_state(
 ) -> (Display<KylverState>, KylverState) {
     let display: Display<KylverState> = Display::new().expect("create Wayland display");
     let cfg = common::TestConfig::in_dir(tmp.path());
-    let mut state = cfg
+    let (mut state, _tmp) = cfg
         .with_renderer_buffers(true)
         .new_state(display.handle(), socket_name.to_owned(), output_size)
         .expect("initialize isolated KylverState");

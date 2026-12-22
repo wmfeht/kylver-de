@@ -6,18 +6,23 @@ use wlr::InProcessWatcher;
 pub(super) struct Server {
     pub(super) state: KylverState,
     display: Display<KylverState>,
+    _tmp: Option<tempfile::TempDir>,
 }
 
 impl Server {
     pub(super) fn new(name: &str) -> Self {
         let display: Display<KylverState> = Display::new().expect("display");
         let cfg = common::TestConfig::new();
-        let mut state = cfg
+        let (mut state, _tmp) = cfg
             .new_state(display.handle(), name.to_owned(), Size::new(1280, 720))
             .expect("KylverState");
         state.headless_mode = true;
 
-        Self { state, display }
+        Self {
+            state,
+            display,
+            _tmp,
+        }
     }
 
     fn connect<C: Default + Dispatch<wl_registry::WlRegistry, ()> + 'static>(

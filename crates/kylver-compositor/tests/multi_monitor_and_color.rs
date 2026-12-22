@@ -256,7 +256,7 @@ fn compositor_state(
     socket_name: String,
     initial_size: Size,
     track_renderer_buffers: bool,
-) -> KylverState {
+) -> (KylverState, Option<TempDir>) {
     common::TestConfig::new()
         .with_renderer_buffers(track_renderer_buffers)
         .new_state(display.handle(), socket_name, initial_size)
@@ -266,9 +266,9 @@ fn compositor_state(
 fn create_headless_compositor(
     initial_size: Size,
     name_tag: &str,
-) -> (Display<KylverState>, KylverState) {
+) -> (Display<KylverState>, KylverState, Option<TempDir>) {
     let display: Display<KylverState> = Display::new().expect("create Wayland display");
-    let mut state = compositor_state(
+    let (mut state, _tmp) = compositor_state(
         &display,
         format!("kylver-multi-monitor-{name_tag}"),
         initial_size,
@@ -276,7 +276,7 @@ fn create_headless_compositor(
     );
     state.monitor_store = MonitorConfigStore::in_memory();
     state.night_light = kylver_compositor::night_light::NightLightManager::in_memory();
-    (display, state)
+    (display, state, _tmp)
 }
 
 fn settle_layout(state: &mut KylverState) {
@@ -317,7 +317,7 @@ where
 
 #[test]
 fn multi_output_lifecycle_hotplug_workspace_isolation_and_unplug_migration() {
-    let (mut display, mut state) = create_headless_compositor(Size::new(2560, 1440), "test1");
+    let (mut display, mut state, _tmp) = create_headless_compositor(Size::new(2560, 1440), "test1");
     state.configure_primary_output(dp1_summary());
     let dp1_id = state.primary_output().expect("DP-1 primary output").id;
 
@@ -363,7 +363,7 @@ fn multi_output_lifecycle_hotplug_workspace_isolation_and_unplug_migration() {
 
 #[test]
 fn cross_output_pointer_drag_and_fractional_scale_update() {
-    let (mut display, mut state) = create_headless_compositor(Size::new(2560, 1440), "test2");
+    let (mut display, mut state, _tmp) = create_headless_compositor(Size::new(2560, 1440), "test2");
     state.configure_primary_output(dp1_summary());
     let dp1_id = state.primary_output().expect("DP-1").id;
     let hdmi_id = state.add_output(hdmi1_summary());
@@ -437,7 +437,7 @@ fn wlr_output_management_transaction_and_monitors_toml_persistence() {
     let monitors_path = tmp.path().join("monitors.toml");
     let ipc_socket_path = tmp.path().join("kylver-test3.sock");
 
-    let (mut display, mut state) = create_headless_compositor(Size::new(2560, 1440), "test3");
+    let (mut display, mut state, _tmp) = create_headless_compositor(Size::new(2560, 1440), "test3");
     state.monitor_store = MonitorConfigStore::load_from_path(&monitors_path);
     state.configure_primary_output(dp1_summary());
     let _hdmi_id = state.add_output(hdmi1_summary());
@@ -497,7 +497,7 @@ fn wlr_output_management_transaction_and_monitors_toml_persistence() {
 #[test]
 fn gamma_control_and_night_light_arbitration_yield_and_resume() {
     use gamma::*;
-    let (mut display, mut state) = create_headless_compositor(Size::new(2560, 1440), "test4");
+    let (mut display, mut state, _tmp) = create_headless_compositor(Size::new(2560, 1440), "test4");
     state.configure_primary_output(dp1_summary());
     let dp1_id = state.primary_output().expect("DP-1").id;
     let hdmi_id = state.add_output(hdmi1_summary());
@@ -544,7 +544,7 @@ fn stage_b_llvmpipe_rotated_scaled_blur_and_shader_ctm_pixels() {
     // Wayland CCW Rotate90 mapping of logical point (lx, ly) to physical pixel:
     //   px = ly * 1.5
     //   py = 720 - lx * 1.5
-    let (mut display, mut state) = create_headless_compositor(Size::new(960, 720), "test5");
+    let (mut display, mut state, _tmp) = create_headless_compositor(Size::new(960, 720), "test5");
     let output_id = configure_portrait(&mut state);
     // 1. Connect a Wayland app client with two floating windows in portrait logical 480x640 space:
     //    - Top window:    logical (20, 20, 440, 260)  cool blue-white RGBA [200, 210, 255, 255]
@@ -619,7 +619,8 @@ fn mirrored_output_hides_wl_output_global_while_preserving_management_and_restor
     let monitors_path = tmp.path().join("monitors.toml");
     let ipc_socket_path = tmp.path().join("kylver-mirror-test.sock");
 
-    let (mut display, mut state) = create_headless_compositor(Size::new(2560, 1440), "mirror");
+    let (mut display, mut state, _tmp) =
+        create_headless_compositor(Size::new(2560, 1440), "mirror");
     state.monitor_store = MonitorConfigStore::load_from_path(&monitors_path);
     state.configure_primary_output(dp1_summary());
     let dp1_id = state.primary_output().expect("DP-1 primary").id;
@@ -695,7 +696,7 @@ fn mirrored_output_hides_wl_output_global_while_preserving_management_and_restor
 fn reenabling_or_unmirroring_output_emits_no_events_on_removed_wl_output_global() {
     use retired::*;
     let mut display: Display<KylverState> = Display::new().expect("display");
-    let mut state = compositor_state(
+    let (mut state, _tmp) = compositor_state(
         &display,
         "kylver-issue-156-test".to_owned(),
         Size::new(1600, 900),
@@ -759,7 +760,7 @@ fn reenabling_or_unmirroring_output_emits_no_events_on_removed_wl_output_global(
 #[test]
 fn offscreen_scroll_columns_and_overhanging_floating_windows_do_not_enter_neighbour_output() {
     let mut display: Display<KylverState> = Display::new().expect("display");
-    let mut state = compositor_state(
+    let (mut state, _tmp) = compositor_state(
         &display,
         "kylver-issue-167-test".to_owned(),
         Size::new(1600, 900),
@@ -831,7 +832,7 @@ fn xwayland_native_xdg_output_single_4k_fractional_and_mixed_scale_multi_output(
 
     use xwayland::*;
     let mut display: Display<KylverState> = Display::new().expect("create Wayland display");
-    let mut state = compositor_state(
+    let (mut state, _tmp) = compositor_state(
         &display,
         "kylver-xwayland-native-single-test".to_owned(),
         Size::new(2560, 1440),

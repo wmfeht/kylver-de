@@ -198,16 +198,16 @@ impl SettingsSession {
         let wayland_sock = runtime_dir.join(wayland);
         let control_sock = runtime_dir.join(control);
         let settings_sock = runtime_dir.join("kylver-settings.sock");
-        let keybinds_path = config_dir.join("kylver/keybinds.toml");
-        let cfg = common::TestConfig::in_dir(&config_dir)
+        let kylver_config_dir = config_dir.join("kylver");
+        let keybinds_path = kylver_config_dir.join("keybinds.toml");
+        let cfg = common::TestConfig::in_dir(&kylver_config_dir)
             .with_socket_path(&wayland_sock)
             .with_control_socket(control_sock.clone())
-            .with_settings_socket(settings_sock)
-            .with_theme_path(
-                config_dir.join("kylver/theme.toml"),
-                common::TEST_THEME_TOML,
-            )
-            .with_keybinds_path(keybinds_path.clone(), common::TEST_KEYBINDS_TOML);
+            .with_settings_socket(settings_sock);
+        assert!(!config_dir.join("theme.toml").exists());
+        assert!(!config_dir.join("keybinds.toml").exists());
+        assert!(kylver_config_dir.join("theme.toml").is_file());
+        assert!(keybinds_path.is_file());
         let handle = spawn_headless(cfg.compositor_config(Size::new(1280, 800)))
             .expect("spawn headless compositor");
         Self {

@@ -176,13 +176,13 @@ impl TestConfig {
     }
 
     pub fn new_state(
-        &self,
+        self,
         display_handle: DisplayHandle,
         socket_name: String,
         size: Size,
-    ) -> anyhow::Result<KylverState> {
-        let theme_store = ThemeStore::load_from_paths(None, Some(self.theme_path.clone()));
-        KylverState::new_with_config_paths(
+    ) -> anyhow::Result<(KylverState, Option<TempDir>)> {
+        let theme_store = ThemeStore::load_from_paths(None, Some(self.theme_path));
+        let state = KylverState::new_with_config_paths(
             display_handle,
             socket_name,
             size,
@@ -191,8 +191,9 @@ impl TestConfig {
             Some(&self.workflows_dir),
             Some(&self.active_layout),
             theme_store,
-            Some(self.keybinds_path.clone()),
-            Some(self.settings_socket_path.clone()),
-        )
+            Some(self.keybinds_path),
+            Some(self.settings_socket_path),
+        )?;
+        Ok((state, self._tmp))
     }
 }

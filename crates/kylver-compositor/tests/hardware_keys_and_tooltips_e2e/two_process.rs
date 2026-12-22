@@ -239,18 +239,15 @@ pub(super) fn run_shell_scenarios() {
 
 fn start_compositor(dirs: &IsolatedEnvDirs) -> HeadlessHandle {
     let wayland_sock = dirs.runtime.join("kylver-wp078-wayland.sock");
-    let cfg = crate::common::TestConfig::in_dir(&dirs.config)
+    let kylver_config_dir = dirs.config.join("kylver");
+    let cfg = crate::common::TestConfig::in_dir(&kylver_config_dir)
         .with_socket_path(&wayland_sock)
         .with_control_socket(dirs.control_sock.clone())
-        .with_settings_socket(dirs.runtime.join("kylver-settings.sock"))
-        .with_theme_path(
-            dirs.config.join("kylver/theme.toml"),
-            crate::common::TEST_THEME_TOML,
-        )
-        .with_keybinds_path(
-            dirs.config.join("kylver/keybinds.toml"),
-            crate::common::TEST_KEYBINDS_TOML,
-        );
+        .with_settings_socket(dirs.runtime.join("kylver-settings.sock"));
+    assert!(!dirs.config.join("theme.toml").exists());
+    assert!(!dirs.config.join("keybinds.toml").exists());
+    assert!(kylver_config_dir.join("theme.toml").is_file());
+    assert!(kylver_config_dir.join("keybinds.toml").is_file());
     spawn_headless(cfg.compositor_config(Size::new(1280, 720))).expect("spawn headless compositor")
 }
 

@@ -74,7 +74,7 @@ impl Server {
             Some(layout) => cfg.with_layout(layout),
             None => cfg,
         };
-        let mut state = cfg
+        let (mut state, _tmp) = cfg
             .with_renderer_buffers(true)
             .new_state(dh, socket_name.to_owned(), output_size)
             .expect("initialize isolated KylverState");

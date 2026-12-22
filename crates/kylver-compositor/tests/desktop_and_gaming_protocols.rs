@@ -501,3 +501,21 @@ fn floating_top_and_left_resize_anchors_stale_content_to_fixed_edges_until_commi
     anchors::retain_until_commit();
     anchors::clear_on_transition();
 }
+
+#[test]
+fn explicit_test_config_temp_dir_persists_with_desktop_and_cleans_up_on_drop() {
+    let desktop = fixture::Desktop::with_layout("kylver.floating");
+    let config_dir = desktop
+        .state
+        .theme_store
+        .user_path()
+        .expect("explicit theme path")
+        .parent()
+        .expect("temp config dir")
+        .to_path_buf();
+    assert!(config_dir.join("theme.toml").is_file());
+    assert!(config_dir.join("keybinds.toml").is_file());
+    assert!(config_dir.join("layouts.toml").is_file());
+    drop(desktop);
+    assert!(!config_dir.exists());
+}

@@ -77,9 +77,14 @@ fn request_maximize(conn: &impl Connection, root: u32, window: u32) -> anyhow::R
     Ok(())
 }
 
-fn private_xwayland() -> anyhow::Result<(Display<KylverState>, XWaylandHost, KylverState)> {
+fn private_xwayland() -> anyhow::Result<(
+    Display<KylverState>,
+    XWaylandHost,
+    KylverState,
+    Option<tempfile::TempDir>,
+)> {
     let mut display = Display::new()?;
-    let mut state = common::TestConfig::new().new_state(
+    let (mut state, _tmp) = common::TestConfig::new().new_state(
         display.handle(),
         "x11-maximize".into(),
         Size::new(1280, 720),
@@ -89,7 +94,7 @@ fn private_xwayland() -> anyhow::Result<(Display<KylverState>, XWaylandHost, Kyl
     pump_until(&mut display, &mut host, &mut state, |s| {
         s.xwayland_display.is_some()
     });
-    Ok((display, host, state))
+    Ok((display, host, state, _tmp))
 }
 
 #[test]
@@ -97,7 +102,7 @@ fn x11_client_maximize_respects_placement_and_user_actions() -> anyhow::Result<(
     if !std::path::Path::new("/usr/bin/Xwayland").exists() {
         return Ok(());
     }
-    let (mut display, mut host, mut state) = private_xwayland()?;
+    let (mut display, mut host, mut state, _tmp) = private_xwayland()?;
     let name = state.xwayland_display.as_deref().expect("private display");
     let (conn, screen) = x11rb::connect(Some(name))?;
     let root = conn.setup().roots[screen].root;
@@ -141,7 +146,7 @@ fn x11_client_maximize_after_overview_cancel_accepts_another_add() -> anyhow::Re
     if !std::path::Path::new("/usr/bin/Xwayland").exists() {
         return Ok(());
     }
-    let (mut display, mut host, mut state) = private_xwayland()?;
+    let (mut display, mut host, mut state, _tmp) = private_xwayland()?;
     let name = state.xwayland_display.as_deref().expect("private display");
     let (conn, screen) = x11rb::connect(Some(name))?;
     let root = conn.setup().roots[screen].root;

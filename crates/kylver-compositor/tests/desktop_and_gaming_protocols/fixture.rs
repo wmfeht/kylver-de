@@ -185,6 +185,7 @@ pub(super) struct Desktop {
     pub app: App,
     pub state: KylverState,
     display: Display<KylverState>,
+    _tmp: Option<tempfile::TempDir>,
 }
 
 impl Desktop {
@@ -193,7 +194,7 @@ impl Desktop {
         size: Size,
         track_renderer_buffers: bool,
         layout: Option<&str>,
-    ) -> (Display<KylverState>, KylverState) {
+    ) -> (Display<KylverState>, KylverState, Option<tempfile::TempDir>) {
         let display = Display::new().expect("display");
         let cfg = crate::common::TestConfig::new();
         let cfg = match layout {
@@ -202,28 +203,33 @@ impl Desktop {
         };
         // Keep workspace layout changes local to this desktop. Parallel scenarios
         // otherwise restore one another's layouts.toml from the shared test HOME.
-        let mut state = cfg
+        let (mut state, _tmp) = cfg
             .with_renderer_buffers(track_renderer_buffers)
             .new_state(display.handle(), name.to_owned(), size)
             .expect("KylverState");
         state.headless_mode = true;
-        (display, state)
+        (display, state, _tmp)
     }
 
-    pub fn connect(display: Display<KylverState>, state: KylverState) -> Self {
+    pub fn connect(
+        display: Display<KylverState>,
+        state: KylverState,
+        _tmp: Option<tempfile::TempDir>,
+    ) -> Self {
         let app = App::inproc(&display);
         let mut desktop = Self {
             app,
             state,
             display,
+            _tmp,
         };
         desktop.pump();
         desktop
     }
 
     pub fn new(size: Size) -> Self {
-        let (display, state) = Self::start("wayland-desktop-gaming", size, false, None);
-        Self::connect(display, state)
+        let (display, state, _tmp) = Self::start("wayland-desktop-gaming", size, false, None);
+        Self::connect(display, state, _tmp)
     }
 
     pub fn with_layout(layout: &str) -> Self {

@@ -73,12 +73,13 @@ use wayland_protocols::{
 struct InProcessServer {
     display: Display<KylverState>,
     state: KylverState,
+    _tmp: Option<tempfile::TempDir>,
 }
 
 impl InProcessServer {
     fn new(track_renderer_buffers: bool) -> Self {
         let display: Display<KylverState> = Display::new().expect("create Wayland display");
-        let state = common::TestConfig::new()
+        let (state, _tmp) = common::TestConfig::new()
             .with_renderer_buffers(track_renderer_buffers)
             .new_state(
                 display.handle(),
@@ -86,7 +87,11 @@ impl InProcessServer {
                 Size::new(1280, 720),
             )
             .expect("init KylverState");
-        Self { display, state }
+        Self {
+            display,
+            state,
+            _tmp,
+        }
     }
 
     fn connect_client(&mut self, bind_dmabuf_v4: bool) -> InProcessClient {

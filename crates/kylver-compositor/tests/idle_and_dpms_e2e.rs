@@ -512,19 +512,19 @@ fn check_redraw_pause(state: &mut KylverState, dpms: &mut DpmsController, t0: In
     );
 }
 
-fn test_display(name: &str) -> (Display<KylverState>, KylverState) {
+fn test_display(name: &str) -> (Display<KylverState>, KylverState, Option<TempDir>) {
     let display: Display<KylverState> = Display::new().expect("create Wayland display");
     let cfg = common::TestConfig::new();
-    let state = cfg
+    let (state, _tmp) = cfg
         .with_renderer_buffers(true)
         .new_state(display.handle(), name.to_owned(), Size::new(1280, 720))
         .expect("init KylverState");
-    (display, state)
+    (display, state, _tmp)
 }
 
 fn check_nested_input_wake() {
     // Part B: Redraw pause plan + incoming pointer/key input wakes dpms_on == true.
-    let (_display, mut state) = test_display("kylver-dpms-wake-e2e");
+    let (_display, mut state, _tmp) = test_display("kylver-dpms-wake-e2e");
     let mut dpms = DpmsController::new();
     dpms.register_output("nested-0", OutputPowerState::On);
     let mut adapter = NestedInputAdapter::new(1280, 720, false);
@@ -741,7 +741,7 @@ fn connect_locker(display: &Display<KylverState>) -> Connection {
 
 #[test]
 fn sleep_inhibit_coordinator_holds_inhibitor_until_locked_secure_and_frame_submitted() {
-    let (mut display, mut state) = test_display("kylver-sleep-inhibit-e2e");
+    let (mut display, mut state, _tmp) = test_display("kylver-sleep-inhibit-e2e");
 
     // Offline LogindBridge degrades gracefully without panicking.
     let mut offline_bridge = LogindBridge::offline(LogindConfig::default());

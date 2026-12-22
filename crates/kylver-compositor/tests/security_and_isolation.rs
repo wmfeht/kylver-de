@@ -353,7 +353,7 @@ fn xdg_activation_v1_rejects_unvalidated_sets_urgent_clears_on_focus_and_accepts
 fn xdg_activation_v1_external_token_focuses_and_stale_token_over_10s_is_rejected() {
     let mut display: Display<KylverState> = Display::new().expect("display");
     let cfg = common::TestConfig::new();
-    let mut state = cfg
+    let (mut state, _tmp) = cfg
         .new_state(
             display.handle(),
             "wayland-act-stale".to_owned(),
