@@ -374,9 +374,9 @@ fn agent_consent_queued_hide_preserves_replacement_prompt() {
     let (mut host, _) = new_test_host(DisplayCutouts::empty());
     mount_protected_modal(&mut host);
     let (prompt, _) = kylver_services::ConsentPrompt::channel("test client".into());
-    assert!(host.active_modal.open_audio_consent(prompt));
+    assert!(host.active_modal.open_agent_consent(prompt));
     host.set_panel_visibility(LUAU_MODAL_SURFACE_ID, true);
-    assert!(host.active_modal.deny_audio_consent());
+    assert!(host.active_modal.deny_agent_consent());
     let queued = ShellAction::HidePanel(LUAU_MODAL_SURFACE_ID.to_owned());
     host.active_modal.set(crate::ActiveModal {
         ext_id: POLKIT_MODAL_EXTENSION_ID.to_owned(),

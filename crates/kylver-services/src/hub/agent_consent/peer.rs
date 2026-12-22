@@ -9,6 +9,7 @@ use rustix::net::{SocketType, sockopt};
 use rustix::process::{Pid, PidfdFlags, getuid, pidfd_open};
 use zbus::{Connection, fdo::DBusProxy, message::Header, names::BusName};
 
+#[derive(Debug)]
 pub(super) struct Peer {
     process: OwnedFd,
     pid: Pid,

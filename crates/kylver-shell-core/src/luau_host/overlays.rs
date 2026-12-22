@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use kylver_luau::{HostResult, ModalCtx, ModalSpec, UiCommand};
-use kylver_services::{BarConfig, ConsentPrompt, ShellSnapshot};
+use kylver_services::{BarConfig, ConsentPrompt, ConsentPurpose, ShellSnapshot};
 use serde_json::{Value, json};
 
 use super::{
@@ -71,7 +71,7 @@ struct ModalSlot {
 }
 
 impl ActiveModalState {
-    pub fn open_audio_consent(&self, prompt: ConsentPrompt) -> bool {
+    pub fn open_agent_consent(&self, prompt: ConsentPrompt) -> bool {
         let mut slot = self
             .inner
             .lock()
@@ -96,16 +96,30 @@ impl ActiveModalState {
         true
     }
 
-    pub fn audio_consent(&self) -> Option<(u64, String)> {
+    pub fn agent_consent(&self) -> Option<(u64, String, ConsentPurpose)> {
         let slot = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let prompt = slot.as_ref()?.prompt.as_ref()?;
-        Some((prompt.id(), prompt.caller().to_owned()))
+        Some((prompt.id(), prompt.caller().to_owned(), prompt.purpose()))
     }
 
-    pub fn answer_audio_consent(&self, id: u64, allow: bool) -> bool {
+    pub fn agent_consent_current(&self, id: u64) -> bool {
+        let slot = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let check = slot
+            .as_ref()
+            .and_then(|s| s.prompt.as_ref())
+            .filter(|prompt| prompt.id() == id)
+            .map(ConsentPrompt::current_check);
+        drop(slot);
+        check.is_some_and(|current| current())
+    }
+
+    pub fn answer_agent_consent(&self, id: u64, allow: bool) -> bool {
         let mut slot = self
             .inner
             .lock()
@@ -114,15 +128,16 @@ impl ActiveModalState {
             && prompt.id() == id
             && let Some(prompt) = slot.take().and_then(|s| s.prompt)
         {
+            drop(slot);
             prompt.answer(allow);
             return true;
         }
         false
     }
 
-    pub fn deny_audio_consent(&self) -> bool {
-        self.audio_consent()
-            .is_some_and(|(id, _)| self.answer_audio_consent(id, false))
+    pub fn deny_agent_consent(&self) -> bool {
+        self.agent_consent()
+            .is_some_and(|(id, ..)| self.answer_agent_consent(id, false))
     }
 
     /// Creates an empty [`ActiveModalState`].
