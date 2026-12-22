@@ -46,6 +46,12 @@ impl ApplicationControl {
         )
     }
 
+    fn overlaps(&self, other: &Self) -> bool {
+        let a = self.bounds_px.map(i64::from);
+        let b = other.bounds_px.map(i64::from);
+        (0..2).all(|i| a[i] < b[i] + b[i + 2] && b[i] < a[i] + a[i + 2])
+    }
+
     fn matches(&self, options: &Annotation) -> bool {
         options.role.as_ref().is_none_or(|role| *role == self.role)
             && options
@@ -56,6 +62,40 @@ impl ApplicationControl {
 }
 
 impl Candidate<'_> {
+    fn click_pixel(
+        &self,
+        capture: &Capture,
+        controls: &[ApplicationControl],
+    ) -> Result<[u32; 2], Code> {
+        let [x, y, w, h] = self.bounds;
+        let center = [x + w / 2, y + h / 2];
+        // Require the whole control in the crop and the whole preview pixel inside the control.
+        let pixel = capture
+            .window_mapper()
+            .and_then(|mapper| mapper.native_region([center[0], center[1], 1, 1]))
+            .ok_or(Code::Blocked)?
+            .map(i64::from);
+        let target = self.control.bounds_px.map(i64::from);
+        let size = [capture.native.width(), capture.native.height()];
+        for i in 0..2 {
+            let start = target[i] - i64::from(capture.offset[i]);
+            let end = start + target[i + 2];
+            if start < 0
+                || end > i64::from(size[i])
+                || pixel[i] < start
+                || pixel[i] + pixel[i + 2] > end
+            {
+                return Err(Code::Blocked);
+            }
+        }
+        if controls.iter().any(|other| {
+            !std::ptr::eq(self.control, other) && other.is_control() && self.control.overlaps(other)
+        }) {
+            return Err(Code::Ambiguous);
+        }
+        Ok(center)
+    }
+
     fn draw(
         &self,
         capture: &Capture,
@@ -137,28 +177,34 @@ impl Capture {
     }
 
     pub(in crate::session::images) fn application_overlay(
-        &self,
+        &mut self,
         image: &mut RgbaImage,
         options: &Annotation,
-        controls: &[ApplicationControl],
+        controls: Vec<ApplicationControl>,
     ) -> Result<Value, Code> {
         check_window_annotation(options)?;
         let mut layout = Layout::new(self.preview, None);
-        let candidates = self.candidates(controls, options, &mut layout);
+        let candidates = self.candidates(&controls, options, &mut layout);
         let limit = options.max_marks.unwrap_or(32);
         let offset = options.offset.unwrap_or(0).min(candidates.len());
         let end = (offset + limit).min(candidates.len());
-        let next_offset =
-            (options.strategy == Strategy::Raw && end < candidates.len()).then_some(end);
-        let marks: Vec<_> = candidates[offset..end]
+        let truncated = end < candidates.len();
+        let next_offset = (options.strategy == Strategy::Raw && truncated).then_some(end);
+        let page = &candidates[offset..end];
+        self.window_marks.points = page
+            .iter()
+            .map(|candidate| (candidate.number, candidate.click_pixel(self, &controls)))
+            .collect();
+        let marks: Vec<_> = page
             .iter()
             .map(|candidate| {
                 candidate.draw(self, image, &mut layout, options.labels.unwrap_or(true))
             })
             .collect();
+        self.window_marks.controls = controls;
         Ok(json!({
             "capture":self.id, "source":"atspi", "strategy":options.strategy,
-            "next_offset":next_offset, "truncated":end < candidates.len(), "marks":marks,
+            "next_offset":next_offset, "truncated":truncated, "marks":marks,
         }))
     }
 }

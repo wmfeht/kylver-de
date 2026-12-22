@@ -52,6 +52,8 @@ Use `mise run demo-strata -- --overlays` to check full and filtered screenshots 
 
 To send a single primary click in an isolated application, request `inspect`, `capture` and `foreground_input`. Use the latest screenshot ID as `capture` instead of `ref` on `input.perform` with one event such as `{"click_px":[350,82]}`. Use a visible point inside the control in the delivered PNG. Never click the number label. Verify the recipient and focus and provide the current `expected_revision` and `expect_focus`. Reobserve on a stale frame or capture.
 
+For a numbered control, use `capture` and `mark` from the latest returned page with `"events":[{"click":true}]` on `input.perform`. Supply the same focus and revision checks as for a pixel click. This sends a pointer click and requires the same permissions. Refused marks may be clipped, overlapping, filtered out or stale. Reinspect before trying again. Verify application state after delivery.
+
 Before keyboard input, require `focused_window`, `keyboard_owner.ref` and any `blocking_modal.ref` to match the application. Use that reference for `input.perform` fields `ref` and `expect_focus`, and the settled `structural_revision` for `expected_revision`. Use synthetic text and at most 256 taps per batch. The driver supports printable US ASCII, navigation keys, Shift+Tab and Ctrl+L, Ctrl+A and Ctrl+F. Put `Enter` or `Escape` last. Check the result separately after `accepted`.
 
 Only `--app zenity` reports submitted text. After Enter, poll `desktop.snapshot` for up to five seconds while `application.status` is `running`. Require `submitted` and the exact expected `application.text` before reporting success.

@@ -85,7 +85,14 @@ pub(crate) struct Store {
     delivery: delivery::DeliveryStore,
 }
 
+#[derive(Default)]
+struct WindowMarks {
+    controls: Vec<ApplicationControl>,
+    points: std::collections::BTreeMap<usize, Result<[u32; 2], Code>>,
+}
+
 struct Capture {
+    window_marks: WindowMarks,
     id: String,
     revision: u64,
     frame_id: u64,
@@ -275,6 +282,7 @@ impl Store {
             offset,
             preview: [0; 2],
             targets: Vec::new(),
+            window_marks: WindowMarks::default(),
         }
     }
 
@@ -297,7 +305,7 @@ impl Store {
         let marks = options
             .annotate
             .as_ref()
-            .map(|opts| capture.application_overlay(&mut rendered, opts, &controls))
+            .map(|opts| capture.application_overlay(&mut rendered, opts, controls))
             .transpose()?;
         let result = self.deliver(
             &capture,

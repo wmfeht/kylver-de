@@ -382,6 +382,7 @@ mod tests {
             offset: [3, 3],
             preview: [0, 0],
             targets: Vec::new(),
+            window_marks: Default::default(),
         };
         for y in 3..9 {
             for x in 9..15 {

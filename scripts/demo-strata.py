@@ -189,11 +189,14 @@ class Demo:
         check_overlays(full, filtered)
         marks = filtered["control_map"]["marks"]
         brief = next(m for m in marks if m["name"] == "Project brief.md")
-        x, y, width, height = brief["bounds_px"]
-        point = [x + width // 2, y + height // 2]
+        click = dict(expect_focus=self.window, expected_revision=self.revision, events=[{"click": True}])
+        hidden = next(m for m in full["control_map"]["marks"] if m["name"] == "Budget.csv")
+        for source, mark, reason in [(full, brief, "stale_capture"), (filtered, hidden, "not_found")]:
+            refusal = self.send("input.perform", request_id=f"reject-{reason}", dry_run=True,
+                                capture=source["capture"], mark=mark["mark"], retry=(reason,), **click)
+            check(not refusal["ok"], f"Expected {reason} for mark {mark['mark']}")
         reply = self.send("input.perform", request_id="select-brief", capture=filtered["capture"],
-                          expect_focus=self.window, expected_revision=self.revision,
-                          events=[{"click_px": point}])
+                          mark=brief["mark"], **click)
         check(reply["status"] == "accepted" and reply["delivered"], "Click was not delivered")
         self.wait_for_brief()
         self.capture("04-brief.png")
