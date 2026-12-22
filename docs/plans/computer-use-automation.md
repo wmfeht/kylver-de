@@ -148,6 +148,26 @@ These tasks belong to `kylver-dev-driver` and its private fixtures. Keep each be
 
   The [Zenity example](../architecture/computer-use.md#type-into-an-isolated-zenity-dialog) runs a sandboxed GTK entry dialog alongside disposable windows on the private Wayland display. The driver targets the dialog by session reference and checks focus, keyboard ownership, modal state and scene revision. Use `mise run test-zenity` to compare submitted text with the intended input. This covers a single application on the headless backend. Browser and XWayland clients, AT-SPI binding and live input remain open.
 
+- [ ] **Operator-selected Wayland applications**
+
+  Accept an explicit executable and arguments at driver startup. Keep launch authority outside the request stream. Use a disposable home, private display and synthetic files. Bind input and observations to the mapped application window and retain Zenity submission checks. Reject missing, ambiguous and replaced targets. Keep the live broker gates below in place.
+
+- [ ] **Application screenshots**
+
+  Expose the selected window's current shared-memory pixels through a capture grant and `ui.screenshot`. Check the window reference, visibility, format and bounds before returning a size-limited PNG. Test unsupported buffers and cross-window denial. Avoid any dependency on a desktop recording or a remote model.
+
+- [ ] **Private AT-SPI discovery**
+
+  Give the sandbox a private accessibility bus and expose bounded, read-only discovery for the selected application. Exercise real GTK controls, unavailable providers, ambiguous trees and refusal without inspection permission. Keep the user's session bus outside the sandbox.
+
+- [ ] **Browser automation**
+
+  Start a real browser with a fresh profile on a local test page. Focus the browser, type into a form, submit it and observe the changed page. Capture visual evidence and exercise discovery where the toolkit exposes it. Keep personal profiles and network access outside the test.
+
+- [ ] **Live Strata demonstration**
+
+  Start the installed Strata file manager under the private Kylver compositor with a disposable directory tree. Use the public driver to identify and focus Strata, navigate into a directory and back, and capture each state. Save the request log, screenshots and a short video. Document replay commands and report separately which observations are available on Strata.
+
 - [ ] **Input delivery**
 
   After private compositor hosts and scenario preflight, extend input beyond the Zenity dialog to other clients and scenarios. Add broader text support, modifier chords, pointer movement, button transitions, drags and scrolling. Verify exact text and keysyms at the intended client. Test compositor routing only in isolation. Open a modal after typing and move a window mid-drag. Check the completed prefix, released inputs and absence of stray Enter.
