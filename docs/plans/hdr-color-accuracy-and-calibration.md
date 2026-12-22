@@ -261,7 +261,7 @@ These items live strictly in Layer 0 (`kylver-tokens`, `kylver-protocol`, `kylve
 
 ## ArgyllCMS Service, CLI & Settings Wizard
 
-- [ ] **ArgyllCMS async calibration service**
+- [x] **ArgyllCMS async calibration service**
   - **Branch:** `hdr/services-argyll-calibration`
   - **Depends on:** `hdr/cube-lut-and-delta-e`, `hdr/calibration-tokens-and-ipc`
   - **Parallelizable with:** `hdr/core-icc-moxcms`, `hdr/scene-shader-colorimetry`, `hdr/gpu-output-lut-and-patch`, `hdr/compositor-color-accuracy`, `hdr/compositor-lut-and-patch-lease`, `hdr/wayland-input-icc`

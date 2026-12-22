@@ -441,13 +441,14 @@ Verified CLI invocation contract:
 
 1. **Sensor spot measurement (`spotread`):**
    ```text
-   spotread -e -O -x [-y <display_type>] [-X <correction.ccss>]
+   Persistent session: spotread -e -x [-y <display_type>] [-X <correction.ccss>]
+   One-shot / probe:   spotread -e -O -x [-y <display_type>] [-X <correction.ccss>]
    ```
    - `-e`: emissive display measurement mode (absolute XYZ in cd/m²).
-   - `-O`: streamlined scripted output (suppresses interactive chatter).
+   - `-O`: streamlined single calibration/measurement mode that exits after one reading (use for one-shot/probe invocations, **omit** for persistent newline-triggered sessions).
    - `-x`: emit `Yxy:` coordinates alongside `Result is XYZ:`.
    - `-X <file.ccss>`: apply spectral correction matching panel technology (WOLED, QD-OLED, Mini-LED quantum dot, WLED, PFS phosphor).
-   - **Persistent session vs. one-shot `-N`:** Prefer keeping a single interactive `spotread` process alive across a full patch sweep (sending trigger newlines to stdin after each patch settles) to avoid USB reopen overhead (~0.5–1.5 s per patch, or 3–5 min per 200-patch sweep). If falling back to one-shot invocations, pass `-N` only after the initial calibration reading on instruments that retain dark calibration across processes (such as i1Display Pro / Calibrite HL, which use an internal shutter rather than a manual cap).
+   - **Persistent session vs. one-shot `-N`:** Prefer keeping a single interactive `spotread` process alive across a full patch sweep (omitting `-O` and sending trigger newlines to stdin after each patch settles) to avoid USB reopen overhead (~0.5–1.5 s per patch, or 3–5 min per 200-patch sweep). If falling back to one-shot invocations, pass `-O` and add `-N` only after the initial calibration reading on instruments that retain dark calibration across processes (such as i1Display Pro / Calibrite HL, which use an internal shutter rather than a manual cap).
    - Machine parsing: parse `Result is XYZ:\s+([\d.eE+-]+)\s+([\d.eE+-]+)\s+([\d.eE+-]+)` (and optional `Yxy:` line); enforce finite values, bounded per-reading timeout (`15 s`, allowing OLED ultra-low-light adaptive integration), and clean stderr classification (no instrument, USB permission/udev rule missing, calibration cap/shutter error, timeout).
    - Note: `spotread -e` writes absolute `Y` in `cd/m²`.
 
