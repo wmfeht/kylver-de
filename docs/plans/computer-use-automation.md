@@ -88,6 +88,12 @@ Implement new operations behind closed live gates. A reviewed implementation can
 
   After capture authorization, implement session-private handle, inline and file delivery with identical PNG bytes. Recheck every `image.read` chunk. Test 49,152 and 49,153 bytes, oversized control maps, unavailable directories, symlinks and no implicit fallback. Verify exclusive private files, expiry, disconnect, revocation, startup crash cleanup and zero further bytes after revocation.
 
+- [ ] **Keep numbered tags clear of control zones**
+
+  Start in the offline driver’s [annotation renderer](../../crates/kylver-dev-driver/src/session/images/annotation.rs) and reuse the placement algorithm for live annotations. Before filtering or drawing marks, project every visible control zone into final image pixels, including clipped portions that remain visible and controls without tags. Try nearby positions in a deterministic order. Keep the full tag, including its background and padding, inside the image and clear of its own control, neighboring controls and other tags. Connect each tag to the correct outline with an unambiguous leader line.
+
+  If no position fits, omit the visual tag and report the omission in the control map. Preserve mark numbers, target references and hit geometry. Test dense rows, edge controls, multi-digit marks, fractional scales, rotation and tiny crops. Assert zero intersections, stable placement across identical renders and correct target lookup even when no tag fits.
+
 - [ ] **Live annotations**
 
   After capture authorization and surface identity, project interactive and accessibility marks on a private image copy. Support raw pagination and deterministic ranking. Bind marks to the exact capture, generation and revision. Test transformed crops, native zoom, second-capture invalidation and a stale click after movement. Capture alone must never authorize activation.
@@ -138,7 +144,7 @@ These tasks belong to `kylver-dev-driver` and its private fixtures. Keep each be
 
 - [ ] **Sandbox verification**
 
-  Extend the broker and `kylverctl drive --sandbox` tests to independently verify confinement. Try opening the actual private test compositor, raw control and session bus sockets from inside the child. Check inherited descriptors and mount visibility as well as environment variables. A local process that learns a reserved path must gain neither a sandbox classification nor a larger grant.
+  Have the broker independently verify the connecting process’s confinement before reporting `sandboxed`. Classify unverifiable peers as `local-unconfined` and deny them `foreground_input` by default. Test both a verified `kylverctl drive --sandbox` child and an unconfined client that knows the reserved socket path. Verify the latter gains no additional rights. From inside the child, try opening the private test compositor, raw control and session bus sockets. Check inherited descriptors and mount visibility as well as environment variables.
 
 - [ ] **Native accessibility**
 
@@ -154,7 +160,7 @@ These tasks belong to `kylver-dev-driver` and its private fixtures. Keep each be
 
 - [ ] **Interruption and sequences**
 
-  After seat delivery and mutation outcomes, implement broker `sequence` with full preflight, negotiated limits and per-event guards for focus, topology and deadlines. Stop on physical input above the jitter threshold, lock, stop chord, disconnect, process death or expiry. Atomically release held keys, modifiers and buttons. Verify zero events for an invalid tail, an exact completed prefix and partial event count on interruption, no automatic resume and at most one final authorized observation.
+  After seat delivery and mutation outcomes, implement broker `sequence` with full preflight, negotiated limits and per-event guards for focus, topology and deadlines. Interrupt immediately on any physical key or button press. Apply the jitter threshold only to pointer motion. Also stop on lock, the stop chord, disconnect, process death or expiry. Test each trigger independently, including motion on both sides of the threshold. Every interruption must atomically release all held keys, modifiers and buttons. Verify zero events for an invalid tail, an exact completed prefix and partial event count on interruption, no automatic resume and at most one final authorized observation.
 
 **Release evidence.** Keep live foreground input and third-party automation closed until scoped capture passes and all four checks below have automated evidence. Exercise candidate implementations only in controlled test sessions while gathering evidence.
 

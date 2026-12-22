@@ -378,6 +378,7 @@ A read-only grant omits `set_muted` from `actions` and rejects line 3 with `{"id
 #### Annotation modes & candidate selection
 
 - `ui.screenshot` with `annotate` draws numbered outlines and leader lines onto a **private copy** (distinct from `kylverctl capture screenshot --annotate`, which launches the interactive editor) without touching desktop, clipboard, or user screenshot folders.
+- [Follow-on task for numbered tags](../plans/computer-use-automation.md#scoped-capture). Place each number and its background clear of every visible control zone and other tags. If no placement fits, report the omitted tag in the control map and preserve its target binding.
 - **Modes:** `interactive` (visible controls with permitted actions, optional role/action filter), `accessibility` (also flags missing/icon-only names, disabled controls, action gaps), `focus` (keyboard owner, focused control, selected item, modal blocker), `layout` (bounds, clipping, hit regions), `windows` (granted window refs, output, workspace), `diff` (changes since a prior `capture` ID in the same scope, matched by identity). Start with `interactive` and `accessibility`.
 - **Strategies (`annotate.strategy`):**
   - `raw`: all permitted candidates in scope (paginated); provider auditing.
