@@ -378,7 +378,7 @@ fn evaluate_global_blockers(
         return Some(DirectScanoutFallbackReason::CaptureInProgress);
     }
 
-    if caps.has_ctm_color_override || (caps.hdr_enabled && caps.has_output_hdr_shader_override) {
+    if caps.has_ctm_color_override || caps.has_output_hdr_shader_override {
         return Some(DirectScanoutFallbackReason::ColorTransformRequiresComposite);
     }
 
@@ -2348,7 +2348,7 @@ mod tests {
             );
         }
 
-        // Output HDR shader override blocks scanout only when hdr_enabled == true.
+        // Output shader override blocks scanout on HDR outputs.
         caps.has_output_hdr_shader_override = true;
         assert_eq!(
             evaluate_direct_scanout(&caps, std::slice::from_ref(&cand), &[]).fallback_reason(),
@@ -2385,12 +2385,19 @@ mod tests {
                 OverlayBlockerKind::HudOrOsd
             ))
         );
+    }
 
-        // SDR symmetry: output HDR shader override is ignored when hdr_enabled == false, while
-        // non-SDR transfer or primaries still fail closed with ColorSpaceOrHdrTransformRequiresComposite.
+    #[test]
+    fn sdr_direct_scanout_blocks_on_output_shader_override_and_non_sdr_color() {
         let mut sdr_caps = sample_caps();
         sdr_caps.has_output_hdr_shader_override = true;
         let sdr_cand = fullscreen_game_candidate();
+        assert_eq!(
+            evaluate_direct_scanout(&sdr_caps, std::slice::from_ref(&sdr_cand), &[])
+                .fallback_reason(),
+            Some(DirectScanoutFallbackReason::ColorTransformRequiresComposite)
+        );
+        sdr_caps.has_output_hdr_shader_override = false;
         assert!(
             evaluate_direct_scanout(&sdr_caps, std::slice::from_ref(&sdr_cand), &[])
                 .is_direct_scanout()

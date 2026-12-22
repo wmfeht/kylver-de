@@ -162,7 +162,7 @@ fn uniform_sizes_and_wgsl_uniform_layout_have_no_array_f32_4() {
     const {
         assert!(size_of::<QuadColorUniforms>() == 128);
         assert!(size_of::<HdrQuadUniforms>() == 256);
-        assert!(size_of::<HdrOutputUniforms>() == 112);
+        assert!(size_of::<HdrOutputUniforms>() == 192);
     }
     for (name, wgsl) in [
         ("hdr_common.wgsl", HDR_COMMON_WGSL),
