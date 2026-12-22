@@ -18,6 +18,8 @@ use serde_json::{Value, json};
 use crate::scenario::{Edge, Fault, Selector, Variant};
 
 pub(crate) const POINTER_SETTLE_MS: u64 = 16;
+pub(crate) const FIXTURE_START_MS: u64 = 96;
+pub(crate) const ACTION_SETTLE_MS: u64 = 96;
 
 pub struct Desktop {
     panels: OfflinePanels,
@@ -25,6 +27,7 @@ pub struct Desktop {
     pub now_ms: u64,
     pub recipient: Option<String>,
     suppress: bool,
+    delayed: bool,
     pub(crate) deadline: Option<Instant>,
     #[cfg(test)]
     pub(crate) hover_lag_ms: u64,
@@ -65,11 +68,12 @@ impl Desktop {
             now_ms: 0,
             recipient: None,
             suppress: false,
+            delayed: false,
             deadline: None,
             #[cfg(test)]
             hover_lag_ms: 0,
         };
-        desktop.advance(96)?;
+        desktop.advance(FIXTURE_START_MS)?;
         Ok(desktop)
     }
 
@@ -195,7 +199,7 @@ impl Desktop {
             "unavailable action"
         );
         self.recipient = Some(key.into());
-        self.advance(96)
+        self.advance(ACTION_SETTLE_MS)
     }
 
     fn pointer(&mut self, element: &ElementInfo, phase: Option<bool>) -> Result<()> {
@@ -230,7 +234,7 @@ impl Desktop {
         self.pointer(element, Some(true))?;
         self.recipient.clone_from(&element.key);
         self.pointer(element, Some(false))?;
-        self.advance(96)
+        self.advance(ACTION_SETTLE_MS)
     }
 
     pub fn click(&mut self, element: &ElementInfo) -> Result<()> {
@@ -288,6 +292,7 @@ impl Desktop {
     pub fn fault(&mut self, fault: &Fault) -> Result<()> {
         match fault {
             Fault::SuppressServiceUpdate => self.suppress = true,
+            Fault::DelayReply => self.delayed = true,
             Fault::ChangeDefaultDevice => {
                 let service = self.panels.hub().pipewire();
                 let mut snapshot = service.snapshot();
@@ -326,6 +331,21 @@ impl Desktop {
         let rt = self.panel().cpu_runtime().runtime();
         let ctx = &rt.state.ctx;
         Ok(render_runtime(rt, ctx.logical_size, ctx.scale)?.0)
+    }
+
+    pub(crate) fn finish_reply(&mut self) -> Result<()> {
+        if std::mem::take(&mut self.delayed) {
+            self.advance(crate::scenario::REPLY_DELAY_MS)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn effects(&self) -> Vec<Value> {
+        self.panels.effects()
+    }
+
+    pub(crate) fn theme_preset(&self) -> String {
+        self.panels.hub().snapshot_arc().theme.active_preset.clone()
     }
 
     pub fn observation(&self) -> Value {

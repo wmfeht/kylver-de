@@ -570,6 +570,21 @@ fn harness_replay_is_private_and_compares_the_first_difference() {
     assert_eq!(trace[7]["default_output"]["muted"], true);
     assert_eq!(trace[7]["default_output"]["volume_pct"], 68);
     assert_eq!(trace[7]["surface"], "audio");
+    assert_eq!(trace[2]["renderer"], "production-panel-driver");
+    assert_eq!(trace[2]["view_mode"], "interactive");
+    assert_eq!(trace[2]["config"]["variant"]["size"], json!([800, 600]));
+    assert_eq!(trace[2]["config"]["fixture"], "rich");
+    assert!(trace[2]["config"]["theme_preset"].is_string());
+    assert_eq!(trace[2]["changes"]["surface"], json!(["bar", "audio"]));
+    assert_eq!(trace[4]["resolved"]["key"], trace[4]["recipient"]);
+    assert_eq!(trace[4]["resolved"]["name"], "Mute default output");
+    assert!(trace[4]["frame_id"].is_number());
+    assert!(
+        trace[4]["effects"]
+            .as_array()
+            .is_some_and(|entries| !entries.is_empty())
+    );
+    assert_eq!(trace[4]["changes"]["outputs"]["after"][0]["muted"], true);
     request["expected_trace"] = trace.clone();
     assert_eq!(client.send(request.clone()), reply);
     request["expected_trace"][2]["recipient"] = json!("wrong");
@@ -715,4 +730,88 @@ fn session_filtered_panel_tags_clear_even_unselected_controls() {
             );
         }
     }
+}
+
+#[test]
+fn harness_replay_restores_recorded_gaps_and_bounds_the_complete_schedule() {
+    let mut client = Client::open(&["harness.replay"], false);
+    let mut req = audio_replay();
+    req["steps"] = json!([
+        {"remember":{"device":"default_output"},"as":"first"},
+        {"tick":{"ms":64}},
+        {"remember":{"device":"default_output"},"as":"second"}
+    ]);
+    let reply = client.send(req.clone());
+    let trace = &reply["trace"];
+    req["steps"].as_array_mut().expect("steps").remove(1);
+    req["expected_trace"] = json!([trace[0], trace[2]]);
+    req["expected_trace"][1]["line"] = json!(3);
+    assert_eq!(client.send(req.clone())["first_divergence"], 3);
+    req["preserve_timing"] = json!(true);
+    let replay = client.send(req.clone());
+    assert_eq!(replay["status"], "passed", "{replay}");
+    assert_eq!(replay["trace"], req["expected_trace"]);
+    for (start, end) in [
+        (95, 95),
+        (200, 199),
+        (15200, 15200),
+        (u64::MAX, u64::MAX),
+        (160, u64::MAX),
+    ] {
+        let mut invalid = req.clone();
+        invalid["expected_trace"][1]["start_ms"] = json!(start);
+        invalid["expected_trace"][1]["at_ms"] = json!(end);
+        invalid["expected_trace"][0]["recipient"] = json!("earlier divergence");
+        assert_eq!(client.send(invalid)["error"]["code"], "invalid_argument");
+    }
+    req["expected_trace"] = Value::Null;
+    assert_eq!(client.send(req)["error"]["code"], "invalid_argument");
+}
+
+#[test]
+fn harness_replay_delay_exposes_first_reply_timing_divergence() {
+    let mut client = Client::open(&["harness.replay"], false);
+    let mut req = audio_replay();
+    req["steps"] = json!([
+        {"remember":{"device":"default_output"},"as":"device"},
+        {"fault":"delay_reply"},
+        {"activate":{"ref":"device","action":"set_muted","value":true}},
+        {"activate":{"ref":"device","action":"set_muted","value":false}}
+    ]);
+    let reply = client.send(req.clone());
+    let trace = &reply["trace"];
+    assert_eq!(trace[2]["at_ms"], 272);
+    assert_eq!(trace[3]["at_ms"], 288);
+    assert_eq!(trace[2]["effects"][0]["status"], "applied");
+    assert_eq!(
+        trace[2]["resolved"]["device"],
+        trace[0]["resolved"]["device"]
+    );
+    assert_eq!(trace[2]["semantic_revision"], 2);
+    req["expected_trace"] = trace.clone();
+    req["preserve_timing"] = json!(true);
+    assert_eq!(client.send(req.clone()), reply);
+    req["expected_trace"][2]["at_ms"] = json!(112);
+    let mismatch = client.send(req);
+    assert_eq!(mismatch["first_divergence"], 4);
+    assert_eq!(mismatch["trace"].as_array().expect("steps").len(), 3);
+}
+
+#[test]
+fn harness_replay_distinguishes_intercepted_actions_from_observed_changes() {
+    let mut client = Client::open(&["harness.replay"], false);
+    let mut req = audio_replay();
+    req["steps"] = json!([
+        {"remember":{"device":"default_output"},"as":"device"},
+        {"fault":"suppress_service_update"},
+        {"activate":{"ref":"device","action":"set_muted","value":true}},
+        {"expect":{"device":{"ref":"device","muted":true}},"message":"must change"}
+    ]);
+    let reply = client.send(req);
+    assert_eq!(reply["first_divergence"], 5);
+    let muted = &reply["trace"][2];
+    assert_eq!(muted["effects"][0]["status"], "accepted");
+    assert_eq!(muted["changes"], json!({}));
+    assert_eq!(muted["default_output"]["muted"], false);
+    assert_eq!(reply["trace"][3]["effects"], json!([]));
 }
