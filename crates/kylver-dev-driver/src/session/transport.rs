@@ -9,16 +9,20 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use kylver_protocol::automation::{
-    FrameError, MAX_REPLY_BYTES, MAX_REQUEST_BYTES, read_frame, write_frame,
+    Environment, FrameError, Hello, Isolation, Limits, MAX_REPLY_BYTES, MAX_REQUEST_BYTES,
+    OutcomeStrength, VERSION, read_frame, write_frame,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 
-use super::{Code, Connection, reply};
+use super::{Code, Connection, fields, reply};
+
+type Frame = Result<Option<Value>, FrameError>;
 
 pub fn stdio(isolated: bool, decisions_socket: Option<PathBuf>) -> Result<()> {
     serve(
         &mut io::stdin().lock(),
         &mut io::stdout().lock(),
+        None,
         isolated,
         decisions_socket,
     )
@@ -33,39 +37,83 @@ pub fn socket(path: &Path, isolated: bool, decisions_socket: Option<PathBuf>) ->
             && metadata.mode() & 0o777 == 0o700,
         "socket requires a private 0700 directory"
     );
-    let mut client = accept_once(path)?;
-    let credentials = rustix::net::sockopt::socket_peercred(&client)?;
-    ensure!(credentials.uid == rustix::process::getuid(), "invalid peer");
-    client.set_read_timeout(Some(Duration::from_secs(120)))?;
-    client.set_write_timeout(Some(Duration::from_secs(5)))?;
+    let (mut reader, first) = accept_session(path, isolated)?;
+    let mut client = reader.get_ref().try_clone()?;
     serve(
-        &mut BufReader::new(client.try_clone()?),
+        &mut reader,
         &mut client,
+        Some(first),
         isolated,
         decisions_socket,
     )
 }
 
-fn accept_once(path: &Path) -> io::Result<UnixStream> {
+fn accept_session(path: &Path, isolated: bool) -> io::Result<(BufReader<UnixStream>, Frame)> {
     let listener = UnixListener::bind(path)?;
     let original = fs::symlink_metadata(path)?;
     if !original.file_type().is_socket() {
         return Err(io::Error::other("socket path replaced during bind"));
     }
-    let accepted =
-        fs::set_permissions(path, Permissions::from_mode(0o600)).and_then(|()| listener.accept());
+    let accepted = fs::set_permissions(path, Permissions::from_mode(0o600))
+        .and_then(|()| wait_for_session(&listener, isolated));
     if let Ok(current) = fs::symlink_metadata(path)
         && current.dev() == original.dev()
         && current.ino() == original.ino()
     {
         fs::remove_file(path)?;
     }
-    accepted.map(|(client, _)| client)
+    accepted
+}
+
+fn wait_for_session(
+    listener: &UnixListener,
+    isolated: bool,
+) -> io::Result<(BufReader<UnixStream>, Frame)> {
+    let probe = json!({"id":1,"op":"hello","version":VERSION,"client_name":"kylverctl doctor --automation"});
+    loop {
+        let (client, _) = listener.accept()?;
+        let credentials = rustix::net::sockopt::socket_peercred(&client)?;
+        if credentials.uid != rustix::process::getuid() {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        client.set_read_timeout(Some(Duration::from_secs(120)))?;
+        client.set_write_timeout(Some(Duration::from_secs(5)))?;
+        let mut reader = BufReader::new(client);
+        let first = read_frame(&mut reader, MAX_REQUEST_BYTES);
+        if !matches!(&first, Ok(Some(value)) if *value == probe) {
+            return Ok((reader, first));
+        }
+        // A diagnostic disconnect must not consume the fixture's single session.
+        let _ = write_frame(reader.get_mut(), &probe_reply(isolated), MAX_REPLY_BYTES);
+    }
+}
+
+fn probe_reply(isolated: bool) -> kylver_protocol::automation::Reply {
+    let (environment, isolation) = if isolated {
+        (Environment::Isolated, Isolation::Isolated)
+    } else {
+        (Environment::Offline, Isolation::Offline)
+    };
+    reply(
+        1.into(),
+        fields(Hello {
+            version: VERSION,
+            session: "driver-probe".into(),
+            environment,
+            isolation,
+            max_outcome_strength: OutcomeStrength::Accepted,
+            limits: Limits::default(),
+            granted: Vec::new(),
+            expires_in_s: 0,
+            delivery_modes: Vec::new(),
+        }),
+    )
 }
 
 fn serve(
     reader: &mut impl BufRead,
     writer: &mut impl Write,
+    mut first: Option<Frame>,
     isolated: bool,
     decisions_socket: Option<PathBuf>,
 ) -> Result<()> {
@@ -74,7 +122,10 @@ fn serve(
         decisions_socket,
     };
     loop {
-        let response = match read_frame(reader, MAX_REQUEST_BYTES) {
+        let frame = first
+            .take()
+            .unwrap_or_else(|| read_frame(reader, MAX_REQUEST_BYTES));
+        let response = match frame {
             Ok(Some(value)) => connection.dispatch(value),
             Ok(None) => return Ok(()),
             Err(FrameError::Io(err)) => return Err(err.into()),

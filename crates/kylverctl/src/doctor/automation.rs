@@ -14,7 +14,7 @@ use crate::drive::{hello, transport::Connection};
 
 pub fn report(ctx: &DoctorContext) -> DoctorReport {
     match probe(ctx.broker_path.as_deref()) {
-        Ok(data) => checks(data),
+        Ok(report) => report,
         Err(error) => {
             let (status, message) = match error.kind() {
                 ErrorKind::NotFound | ErrorKind::ConnectionRefused => (
@@ -35,7 +35,7 @@ pub fn report(ctx: &DoctorContext) -> DoctorReport {
     }
 }
 
-fn probe(path: Option<&Path>) -> io::Result<DoctorAutomationReport> {
+fn probe(path: Option<&Path>) -> io::Result<DoctorReport> {
     let path = path.ok_or(ErrorKind::NotFound)?;
     let dir = path
         .parent()
@@ -50,11 +50,18 @@ fn probe(path: Option<&Path>) -> io::Result<DoctorAutomationReport> {
         return Err(ErrorKind::PermissionDenied.into());
     }
     let mut connection = Connection::open(path)?;
+    let mut handshake = hello();
+    handshake
+        .args
+        .insert("client_name".into(), json!("kylverctl doctor --automation"));
     let response = connection
-        .probe(&hello())
+        .probe(&handshake)
         .map_err(|_| ErrorKind::InvalidData)?;
     if !response.ok {
         return Err(ErrorKind::InvalidData.into());
+    }
+    if response.fields.get("session") == Some(&json!("driver-probe")) {
+        return fixture_report(&response.fields);
     }
     let request = Request {
         id: 2.into(),
@@ -69,7 +76,24 @@ fn probe(path: Option<&Path>) -> io::Result<DoctorAutomationReport> {
     if !reply.ok || report.version != VERSION {
         return Err(ErrorKind::InvalidData.into());
     }
-    Ok(report)
+    Ok(checks(report))
+}
+
+fn fixture_report(fields: &Map<String, Value>) -> io::Result<DoctorReport> {
+    let environment = fields.get("environment").and_then(Value::as_str);
+    let Some(mode @ ("offline" | "isolated")) = environment else {
+        return Err(ErrorKind::InvalidData.into());
+    };
+    if fields.get("isolation") != Some(&json!(mode)) || fields.get("granted") != Some(&json!([])) {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    Ok(DoctorReport::from_checks(vec![check(
+        "automation.fixture",
+        CheckStatus::Pass,
+        format!(
+            "{mode} development driver is listening. Start the fixture with drive --socket PATH --stdio and hello."
+        ),
+    )]))
 }
 
 fn check(id: &'static str, status: CheckStatus, summary: String) -> DoctorCheck {
