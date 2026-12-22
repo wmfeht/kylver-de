@@ -30,7 +30,7 @@ impl Default for Config {
         Self {
             enabled: false,
             provider: "gemini".into(),
-            model: "gemini-3.5-flash-lite".into(),
+            model: "gemini-decision-2".into(),
             timeout_ms: 5000,
             send_crop: false,
             max_requests: 16,
@@ -50,11 +50,12 @@ fn config_path() -> Option<PathBuf> {
         .map(|root| root.join("kylver/decisions.toml"))
 }
 
-fn valid_identifier(value: &str, punctuation: &[u8]) -> bool {
+fn valid_api_key_env(value: &str) -> bool {
     (1..=128).contains(&value.len())
         && value
             .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || punctuation.contains(&c))
+            .all(|c| c.is_ascii_alphanumeric() || c == b'_')
+        && !value.starts_with(|c: char| c.is_ascii_digit())
 }
 
 impl Config {
@@ -82,17 +83,13 @@ impl Config {
         let config: Self = toml::from_str(input).map_err(|_| anyhow!(INVALID))?;
         ensure!(config.provider == "gemini", INVALID);
         ensure!(
-            valid_identifier(&config.model, b"-_.")
-                && config
-                    .model
-                    .starts_with(|c: char| c.is_ascii_alphanumeric()),
+            matches!(
+                config.model.as_str(),
+                "gemini-decision-1" | "gemini-decision-2"
+            ),
             INVALID
         );
-        ensure!(
-            valid_identifier(&config.api_key_env, b"_")
-                && !config.api_key_env.starts_with(|c: char| c.is_ascii_digit()),
-            INVALID
-        );
+        ensure!(valid_api_key_env(&config.api_key_env), INVALID);
         ensure!((100..=8000).contains(&config.timeout_ms), INVALID);
         ensure!((1..=128).contains(&config.max_requests), INVALID);
         Ok(config)
@@ -134,7 +131,7 @@ mod tests {
         assert!(!config.send_crop);
         assert!(config.api_key().is_none());
         assert_eq!(config.provider, "gemini");
-        assert_eq!(config.model, "gemini-3.5-flash-lite");
+        assert_eq!(config.model, "gemini-decision-2");
         assert_eq!(config.api_key_env, "GEMINI_API_KEY");
         assert_eq!(config.timeout_ms, 5000);
         assert_eq!(config.max_requests, 16);
