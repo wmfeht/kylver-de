@@ -108,6 +108,21 @@ class Demo:
               and (reply["role"], reply["name"]) == (role, name), "Unexpected AT-SPI match")
         return present
 
+    def wait_for_brief(self):
+        # A preview can exceed the tree limit. Only assert presence, never uniqueness.
+        deadline = time.monotonic() + 6
+        while time.monotonic() < deadline:
+            state = self.send("ui.wait", until={"surface": self.window, "stable_ms": 150},
+                              timeout_ms=5000)
+            check(state["focused_window"] == state["keyboard_owner"]["ref"] == self.window
+                  and not state["blocking_modal"], "Strata lost focus after the click")
+            if state["application"].get("title") == "Aurora — Strata":
+                tree = self.send("ui.inspect", ref=self.window, retry=("unavailable", "stale_target"))
+                labels = {c["name"] for c in tree.get("controls", []) if c["role"] == "label"}
+                if {"Project brief.md", "A field guide to the northern lights."} <= labels:
+                    return
+        raise TimeoutError("The project brief did not appear after the click")
+
     def wait(self, folder, role, name, present=True):
         deadline = time.monotonic() + 6
         title = f"{folder} — Strata"
@@ -172,6 +187,16 @@ class Demo:
         full = self.capture("02-full.png", annotate=options)
         filtered = self.capture("03-markdown.png", annotate=dict(options, name_suffix=".md"))
         check_overlays(full, filtered)
+        marks = filtered["control_map"]["marks"]
+        brief = next(m for m in marks if m["name"] == "Project brief.md")
+        x, y, width, height = brief["bounds_px"]
+        point = [x + width // 2, y + height // 2]
+        reply = self.send("input.perform", request_id="select-brief", capture=filtered["capture"],
+                          expect_focus=self.window, expected_revision=self.revision,
+                          events=[{"click_px": point}])
+        check(reply["status"] == "accepted" and reply["delivered"], "Click was not delivered")
+        self.wait_for_brief()
+        self.capture("04-brief.png")
 
     def run(self):
         self.start()

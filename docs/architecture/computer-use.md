@@ -155,7 +155,7 @@ mise run demo-strata -- --overlays
 
 The [demo](../../scripts/demo-strata.py) starts the installed file manager under Kylver, enters `Projects`, previews `Launch.txt`, closes the preview and returns to `Demo`. It checks the folder titles and accessible names. It verifies that the preview contains `Launch Strata on Wayland.` and saves five PNGs and a JSONL trace in a new `target/strata-demo-*` directory. Use `mise run demo-strata -- --strata /absolute/path/to/strata --output-dir /path/to/runs` to override the executable and output parent.
 
-Use `--overlays` to compare a populated directory before annotation, with every mapped control and with only Markdown files. The script checks all 57 file and folder rows and compares the three selected names, numbers and rectangles on the same frame. Each run saves the screenshots and JSONL trace in its own directory. Add `--show` to see each step.
+Use `--overlays` to compare a populated directory before annotation, with every mapped control and with only Markdown files. The script checks all 57 file and folder rows and compares the three selected names, numbers and rectangles on the same frame. It clicks the project brief in the latest screenshot and verifies the preview text. This last check only needs positive evidence of the filename and document text because the preview can extend beyond the tree limit. Each run saves the screenshots and JSONL trace in its own directory. Add `--show` to see each step.
 
 The demo needs Python 3, Bubblewrap at `/usr/bin/bwrap`, user namespaces, `/usr/bin/dbus-daemon`, `/usr/lib/at-spi2-registryd` and a Strata build with AT-SPI support. The driver starts a private accessibility bus when inspection is granted. A missing provider can leave discovery unavailable while keyboard input and capture still work.
 
@@ -199,7 +199,7 @@ Confirm that `focused_window`, `keyboard_owner.ref` and any `blocking_modal.ref`
 {"id":13,"op":"image.read","handle":"IMAGE_HANDLE","offset":0}
 ```
 
-Send up to 256 taps in a batch. Use printable US ASCII text, `Backspace`, `Enter`, `Escape`, `Space`, `Tab`, arrow keys such as `ArrowDown`, `Home`, `End`, `PageUp`, `PageDown` or `Delete`. Put Enter or Escape last. Supported chords include Shift+Tab and Ctrl+L, Ctrl+A and Ctrl+F. For example, use `{"key":"L","mods":["ctrl"]}` for a location field. Held keys, global shortcuts and pointer actions are unavailable.
+Send up to 256 taps in a batch. Use printable US ASCII text, `Backspace`, `Enter`, `Escape`, `Space`, `Tab`, arrow keys such as `ArrowDown`, `Home`, `End`, `PageUp`, `PageDown` or `Delete`. Put Enter or Escape last. Supported chords include Shift+Tab and Ctrl+L, Ctrl+A and Ctrl+F. For example, use `{"key":"L","mods":["ctrl"]}` for a location field. Held keys and global shortcuts are unavailable.
 
 ### Capture the window
 
@@ -219,6 +219,16 @@ Request `inspect` and `capture`. Use the focused window reference and wait for a
 Only supported control roles with usable bounds intersecting the screenshot receive marks. The driver rejects incomplete trees and frame changes during inspection. Use the `control_map` from the returned capture. A mark's `bounds_px` refers to the delivered image, including any crop and preview scaling. Its number is assigned before filtering. It can have a null `tag_bounds_px` when space is tight. The original control coordinates stay fixed.
 
 Use `role` for an exact role match and `name_suffix` for a case-sensitive suffix. The default deterministic strategy removes exact duplicates and orders controls by position. Use `strategy: "raw"` and pass `next_offset` as `offset` to page through results. Compare only the same frame and crop. Each screenshot issues a new capture ID. A mark alone gives no permission to interact with the application.
+
+### Click a private window
+
+With `inspect`, `capture` and `foreground_input`, send one primary click against the latest screenshot. Replace the capture ID, window reference, structural revision and pixel coordinates with values from the current session. Use the target in the delivered PNG, never the number label.
+
+```jsonl
+{"id":16,"op":"input.perform","capture":"CAPTURE_ID","expect_focus":"WINDOW_REF","expected_revision":12,"request_id":"select-file","events":[{"click_px":[930,551]}]}
+```
+
+An out-of-bounds point is invalid. A new capture supersedes the previous one. A frame change, moved window or failed hit check can also invalidate a click. Inspect again after refusal. Verify the result independently after an accepted click. This route does not support held buttons, dragging or scrolling.
 
 ## Submit a Firefox form
 
