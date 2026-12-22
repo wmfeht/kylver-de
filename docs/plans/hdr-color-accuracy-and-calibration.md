@@ -193,7 +193,7 @@ These items live strictly in Layer 0 (`kylver-tokens`, `kylver-protocol`, `kylve
 
 ## Compositor Color Management, Patch Leases & ICC
 
-- [ ] **Compositor explicit sRGB, render intents, EDID primaries, and PNG metadata**
+- [x] **Compositor explicit sRGB, render intents, EDID primaries, and PNG metadata**
   - **Branch:** `hdr/compositor-color-accuracy`
   - **Depends on:** `hdr/scene-shader-colorimetry`
   - **Parallelizable with:** `hdr/gpu-output-lut-and-patch`, `hdr/services-argyll-calibration`
