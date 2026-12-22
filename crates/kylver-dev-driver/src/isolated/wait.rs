@@ -155,6 +155,13 @@ impl Isolated {
         Ok(())
     }
 
+    pub(super) fn sample_frame(&mut self, window: u64, deadline: Instant) -> Result<u64, Code> {
+        match self.host_reply(json!({"sample":window}), deadline)? {
+            Reply::Sampled { frame_id } => Ok(frame_id),
+            _ => Err(Code::Unavailable),
+        }
+    }
+
     fn sample(
         &mut self,
         target: &mut Surface,
@@ -174,10 +181,7 @@ impl Isolated {
             target.last = None;
             return Ok(Duration::from_millis(STEP_MS));
         }
-        let Reply::Sampled { frame_id } = self.host_reply(json!({"sample":target.id}), deadline)?
-        else {
-            return Err(Code::Unavailable);
-        };
+        let frame_id = self.sample_frame(target.id, deadline)?;
         let now = if self.timing == Timing::Virtual {
             Duration::from_millis(self.virtual_ms)
         } else {
