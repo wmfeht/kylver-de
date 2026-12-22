@@ -90,6 +90,9 @@ fn monitor_set() -> MonitorCommand {
         enabled: None,
         vrr: None,
         tearing: None,
+        hdr: Some(true),
+        confirm: false,
+        suppress_confirm_popover: false,
     }
 }
 
@@ -105,6 +108,7 @@ fn screenshot_request() -> ControlRequest {
             include_cursor: true,
             copy_to_clipboard: false,
             save_path: Some("/tmp/shot.png".to_owned()),
+            annotate: true,
         },
     }
 }
@@ -125,11 +129,13 @@ fn build_request(kind: RequestKind) -> ControlRequest {
     match kind {
         RequestKind::Ping => ControlRequest::Ping,
         RequestKind::Status => ControlRequest::Status,
-        RequestKind::SwitchWorkspace(id) => ControlRequest::SwitchWorkspace { id },
+        RequestKind::SwitchWorkspace(id) => ControlRequest::SwitchWorkspace { id, output: None },
         RequestKind::LayoutSet => ControlRequest::LayoutSet {
+            output: Some("DP-1".to_owned()),
             id: "kylver.scroll".to_owned(),
         },
         RequestKind::LayoutCommandWithNewlines => ControlRequest::LayoutCommand {
+            output: Some("DP-1".to_owned()),
             command: "set_column_width".to_owned(),
             args: BTreeMap::from([
                 ("spec".to_owned(), json!("+10%\nline2")),
@@ -302,8 +308,6 @@ fn snapshot(has_overview: bool, recording: bool, window_count: usize) -> Composi
     CompositorSnapshot {
         wayland_display: "wayland-1".to_owned(),
         xwayland_display: Some(":0".to_owned()),
-        active_workspace: 1,
-        active_layout: "kylver.scroll".to_owned(),
         available_layouts: vec![
             "kylver.master".to_owned(),
             "kylver.dwindle".to_owned(),
@@ -314,14 +318,6 @@ fn snapshot(has_overview: bool, recording: bool, window_count: usize) -> Composi
         shell_connected: true,
         theme_name: "kylver-dark".to_owned(),
         roundness_percent: 120,
-        workspaces: vec![WorkspaceSnapshot {
-            id: 1,
-            name: "1".to_owned(),
-            layout_id: "kylver.scroll".to_owned(),
-            window_count,
-            active: true,
-            urgent: false,
-        }],
         windows,
         outputs: vec![OutputSummary {
             name: "DP-1".to_owned(),
@@ -330,6 +326,16 @@ fn snapshot(has_overview: bool, recording: bool, window_count: usize) -> Composi
             refresh_mhz: 144_000,
             scale_120: 150,
             focused: true,
+            active_workspace: 1,
+            active_layout: "kylver.scroll".to_owned(),
+            workspaces: vec![WorkspaceSnapshot {
+                id: 1,
+                name: "1".to_owned(),
+                layout_id: "kylver.scroll".to_owned(),
+                window_count,
+                active: true,
+                urgent: false,
+            }],
             available_modes: vec![OutputModeSummary {
                 width: 2560,
                 height: 1440,
@@ -563,6 +569,8 @@ impl IpcApp {
         let ev = match variant % 4 {
             0 => CaptureEventPayload::ScreenshotSaved {
                 path: "/tmp/a.png".to_owned(),
+                hdr_path: Some("/tmp/a-hdr.png".to_owned()),
+                annotate: true,
                 width: 1920,
                 height: 1080,
                 copied_to_clipboard: true,
