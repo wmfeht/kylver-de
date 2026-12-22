@@ -14,6 +14,9 @@ use smithay::reexports::wayland_server::{Display, Resource};
 use super::*;
 use crate::shell_protocol::{ShellPanelRecord, spawn_trusted_shell_for_state};
 
+mod queries;
+
+const BUNDLED: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../extensions");
 const TTL: Duration = Duration::from_secs(10);
 
 struct Shell(Child);
@@ -61,7 +64,7 @@ impl Fixture {
         self.display.flush_clients().expect("flush");
     }
 
-    async fn until(&mut self, ready: impl Fn(&Self) -> bool) {
+    async fn until(&mut self, mut ready: impl FnMut(&Self) -> bool) {
         tokio::time::timeout(TTL, async {
             while !ready(self) {
                 self.pump();
@@ -72,12 +75,11 @@ impl Fixture {
         .expect("shell condition timed out");
     }
 
-    async fn launch(&mut self) -> Shell {
+    async fn launch(&mut self, extensions: &str) -> Shell {
         let binary = PathBuf::from(
             env::var_os("KYLVER_SHELL_BIN").expect("run mise run test-panel-inspection"),
         );
         assert!(binary.is_absolute());
-        let extensions = concat!(env!("CARGO_MANIFEST_DIR"), "/../../extensions");
         let (_, child) = spawn_trusted_shell_for_state(
             &self.state,
             Some(&binary),
@@ -86,9 +88,39 @@ impl Fixture {
         )
         .expect("private shell");
         let shell = Shell(child);
-        self.until(|f| f.state.shell.supports_protection() && f.bar().is_some())
-            .await;
+        self.wait_for_settled_bar().await;
         shell
+    }
+
+    async fn wait_for_settled_bar(&mut self) {
+        // The first bar frame precedes the geometry changes from initial panel configures.
+        let mut last = None;
+        let mut since = Instant::now();
+        self.until(|f| {
+            let current = f
+                .bar()
+                .filter(|bar| {
+                    f.state.shell.supports_protection()
+                        && bar.pending_commit.is_none()
+                        && !bar.wants_next_frame
+                        && bar.last_frame_seq.is_some_and(|seq| seq > 1)
+                })
+                .map(|bar| {
+                    (
+                        f.state.structural_revision,
+                        bar.id,
+                        bar.last_frame_seq,
+                        bar.effective_output_id(),
+                        bar.geometry,
+                    )
+                });
+            if last != current {
+                last = current;
+                since = Instant::now();
+            }
+            current.is_some() && since.elapsed() >= Duration::from_millis(30)
+        })
+        .await;
     }
 
     fn grant(&mut self, grant: u64) -> InspectPanel {
@@ -103,26 +135,38 @@ impl Fixture {
     }
 
     async fn open(&mut self, scope: InspectPanel) -> Option<SceneWatch> {
-        let binary = env::current_exe().expect("test binary");
-        let compositor = TrustedExecutable::sibling("kylver", Some(&binary)).expect("compositor");
         let socket = path(self.server.socket_path());
-        let open = SceneWatch::open(&socket, compositor, scope, Instant::now() + TTL);
-        tokio::pin!(open);
+        self.drive(SceneWatch::open(
+            &socket,
+            compositor(),
+            scope,
+            Instant::now() + TTL,
+        ))
+        .await
+    }
+
+    async fn drive<T>(&mut self, operation: impl Future<Output = T>) -> T {
+        tokio::pin!(operation);
         loop {
             tokio::select! {
                 biased;
-                result = &mut open => return result,
-                () = tokio::task::yield_now() => { self.server.poll(&mut self.state); }
+                result = &mut operation => return result,
+                () = tokio::task::yield_now() => self.pump(),
             }
         }
     }
+}
+
+fn compositor() -> TrustedExecutable {
+    let binary = env::current_exe().expect("test binary");
+    TrustedExecutable::sibling("kylver", Some(&binary)).expect("compositor")
 }
 
 #[tokio::test]
 #[ignore = "run mise run test-panel-inspection to build the matching shell"]
 async fn panel_process_watch_is_revoked_on_shell_restart() {
     let mut fixture = Fixture::new();
-    let shell = fixture.launch().await;
+    let shell = fixture.launch(BUNDLED).await;
     let issued = Instant::now();
     let scope = fixture.grant(1);
     let watch = fixture.open(scope).await.expect("first scene");
@@ -139,7 +183,7 @@ async fn panel_process_watch_is_revoked_on_shell_restart() {
     fixture.until(|f| !f.state.shell.is_connected()).await;
     assert!(issued.elapsed() < TTL);
     assert!(watch.current().is_none());
-    let _replacement = fixture.launch().await;
+    let _replacement = fixture.launch(BUNDLED).await;
     assert_ne!(
         fixture.state.shell.manager_connect_seq(),
         scene.shell_generation
