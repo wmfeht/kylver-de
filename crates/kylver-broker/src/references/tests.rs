@@ -367,6 +367,14 @@ fn protected_bind_retires_the_scope_and_all_pending_work() {
     assert!(s.refs.acquire(&s.caller, &inspect(), s.now).is_err());
 }
 
+fn unrelated_row() -> Snapshot {
+    let mut unrelated = row("a");
+    if let Identity::Visual { surface, .. } = &mut unrelated.identity {
+        *surface = "s3".into();
+    }
+    unrelated
+}
+
 fn surface_changes() -> [Snapshot; 3] {
     let mut reconnected = row("a");
     if let Identity::Visual { output, .. } = &mut reconnected.identity {
@@ -393,10 +401,7 @@ fn surface_changes_cancel_sibling_permits_without_disturbing_other_surfaces() {
             target: Target::Surface("s3".into()),
             ..inspect()
         };
-        let mut unrelated = row("a");
-        if let Identity::Visual { surface, .. } = &mut unrelated.identity {
-            *surface = "s3".into();
-        }
+        let unrelated = unrelated_row();
         s.approve(&other, 2);
         let unaffected = s.bind(&other, unrelated.clone()).expect("unrelated");
         s.approve(&inspect(), 3);
@@ -427,5 +432,61 @@ fn surface_changes_cancel_sibling_permits_without_disturbing_other_surfaces() {
             s.resolve(&inspect(), &sibling, Some(second)),
             Err(ErrorCode::StaleTarget)
         );
+    }
+}
+
+#[test]
+fn bind_rejecting_a_new_owner_retires_the_previous_generation() {
+    for protected in [false, true] {
+        let mut s = Session::new();
+        s.approve(&inspect(), 4);
+        let first = s.bind(&inspect(), row("a")).expect("first");
+        let second = visual(Item::Control {
+            node: 3,
+            item: "b".into(),
+        });
+        let sibling = s.bind(&inspect(), second.clone()).expect("sibling");
+        let pending = action(sibling.clone());
+        s.approve(&pending, 1);
+        let permit = s.permit(&pending);
+        let changed = Snapshot {
+            owner_generation: 3,
+            protected,
+            ..row("a")
+        };
+        let other = Access {
+            target: Target::Surface("s3".into()),
+            ..inspect()
+        };
+        let unrelated = unrelated_row();
+        s.approve(&other, 3);
+        let unaffected = s.bind(&other, unrelated.clone()).expect("unrelated");
+        let write = Access {
+            capability: Capability::SemanticAct,
+            ..inspect()
+        };
+        s.approve(&write, 1);
+        assert_eq!(s.bind(&write, changed.clone()), Err(ErrorCode::Denied));
+        assert_eq!(s.bind(&other, changed.clone()), Err(ErrorCode::Denied));
+        assert!(!permit.cancellation().cancelled(s.now));
+        let expected = if protected {
+            ErrorCode::ProtectedSurface
+        } else {
+            ErrorCode::Denied
+        };
+        assert_eq!(s.bind(&inspect(), changed), Err(expected));
+        assert!(permit.cancellation().cancelled(s.now));
+        assert!(s.refs.acquire(&s.caller, &inspect(), s.now).is_err());
+        assert_eq!(
+            s.resolve(&other, &unaffected, Some(unrelated.clone())),
+            Ok(unrelated)
+        );
+        s.approve(&inspect(), 2);
+        for (id, prior) in [(first, row("a")), (sibling, second)] {
+            assert_eq!(
+                s.resolve(&inspect(), &id, Some(prior)),
+                Err(ErrorCode::StaleTarget)
+            );
+        }
     }
 }

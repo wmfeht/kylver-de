@@ -273,14 +273,21 @@ impl References {
         if !matches!(
             access.capability,
             Capability::Inspect | Capability::AudioInspect
-        ) || access.generation != current.owner_generation
-            || !current.identity.within(&access.target)
+        ) || !current.identity.within(&access.target)
         {
             return Err(ErrorCode::Denied);
         }
         if current.protected {
             self.invalidate(&access.target);
             return Err(ErrorCode::ProtectedSurface);
+        }
+        if access.generation != current.owner_generation {
+            self.grants.invalidate(&access.target);
+            self.retire(|entry| {
+                entry.bound.owner_generation != current.owner_generation
+                    && entry.bound.identity.within(&access.target)
+            });
+            return Err(ErrorCode::Denied);
         }
         if !current.identity.valid() {
             return Err(ErrorCode::InvalidArgument);
