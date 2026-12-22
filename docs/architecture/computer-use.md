@@ -374,7 +374,7 @@ mise run test -- -- panel::tests
 
 The first check commits the offline Rune bar through Wayland and calls the broker library in the same process. All four queries report the same frame and semantic revision. Inspection and exact-name lookup return the same opaque Bluetooth button reference. The broker library denies another scope. A new frame revokes the compositor watch during a second wait, and the inspection retry is denied. The second check uses a private scene socket to verify that even an empty result spends one grant use and a replacement grant cannot reopen the view.
 
-`mise run test-panel-inspection` builds the matching shell and runs three opt-in tests. The headless compositor and broker library share the test process. They launch `kylver-shell --no-watchers` as a separate child. The tests exercise the bundled bar and a [privacy fixture](../../tests/fixtures/panel-inspection/fixture.inspection/init.luau). Exact lookup finds **Check panel** while both the plain and password fields stay redacted. Shell exit interrupts a wait and the replacement shell needs a new lease.
+`mise run test-panel-inspection` builds the matching shell and CLI for the opt-in checks. It requires permission to execute temporary binaries under `/tmp`. The headless compositor and broker library share the test process. They launch `kylver-shell --no-watchers` as a separate child. The tests exercise the bundled bar and a [privacy fixture](../../tests/fixtures/panel-inspection/fixture.inspection/init.luau). Exact lookup finds **Check panel** while both the plain and password fields stay redacted. Shell exit interrupts a wait and the replacement shell needs a new lease.
 
 The compositor sends the v12 `observe_panel` event over the inherited Wayland socket with the surface ID and a one-use Unix datagram socket. The offline shell checks that both sockets belong to its direct parent under the same UID. It sends one redacted tree of at most 128 KiB after `frame_done` acknowledges a fresh frame. The compositor checks the lease, shell generation, surface, frame, geometry and scale before forwarding the tree over the authenticated `.broker.scene` connection. The handshake allows at most one second. A busy panel, a v11 manager or a failed check yields no tree. There is no fallback to the ordinary control socket or the current desktop.
 
@@ -388,6 +388,26 @@ The compositor sends the v12 `observe_panel` event over the inherited Wayland so
 The driver caps a tree at 512 nodes, depth 32 and 512 bytes per name. It redacts input and secure element names and hides their descendants. The pinned Rune version reserves the low 16 accessibility ID bits for subnodes. The driver uses the remaining bits to check the owning element and redacts unknown owners. Replies omit values and test keys and advertise no actions.
 
 The driver tracks its own `semantic_revision` because Rune keeps its revision internal. Consecutive observations of the same surface retain the revision when the redacted tree, size and scale match. A change or skipped frame advances it. The broker assigns an opaque `frame_id` to the view. These tests verify a compositor commit. Physical presentation remains unverified.
+
+## Test status bar consent
+
+Run from the checkout with execution enabled under `/tmp`. The tests use short private paths there so the shell can display the full caller executable path. These headless checks require no operator input. The packaged broker still issues no grants.
+
+```sh
+mise run test -- -- consent
+mise run test-panel-inspection
+```
+
+The first command exercises the native dialog, the shell host and the debug broker library in separate tests. The dialog identifies the caller by executable and PID, describes the local, unconfined session and names the display. It warns that the bar may expose private labels. **Deny is the default.** Enter and Escape deny the request. Allow requires a matching pointer press and release on the current prompt. A replacement prompt cannot use an earlier decision. Audio consent never applies to a bar.
+
+The decision expires after 15 seconds. Approval permits at most eight queries against one committed frame within ten seconds, subject to the session deadline. Each query that acquires a permit spends a use, even for an empty result. Only the four [read-only queries](#test-scoped-panel-inspection) are available. Actions and screenshots remain denied. If the caller disconnects, the grant expires or the operator uses STOP, the broker interrupts any wait and refuses further reads.
+
+The process tests start a real `kylverctl drive --stdio` client on a private socket. The fixture checks its peer PID and its `hello` request for `inspect`. The CLI stays connected to establish caller identity but sends only this initial request. The fixture calls the broker library directly for subsequent queries.
+
+- **Protected prompt.** Shell manager v13 sends `request_panel_consent` to the bar owner with its Wayland surface ID, the accepted client socket and a one-use decision stream. The offline shell checks that the inherited Wayland connection and decision stream belong to its direct parent under the same UID. It derives the caller from the client socket and the display from the mounted bar. Check that capture and readiness are blocked while the prompt is visible. On client exit or unattended expiry, expect the prompt to disappear without issuing a lease.
+- **Approved read.** The read and resize checks use mock decisions. Check that the library reads the bar on `DP-1` and refuses a different surface. Resizing the output while approval is pending must prevent a lease. The fixture sends Super+Escape to the compositor during `ui.wait`. Both the wait and a subsequent read must fail.
+
+An operator-approved read through the broker service remains unverified. The decision and the Wayland hide event travel separately. Before issuing a lease, the service must wait for the protected prompt to clear, revalidate the caller and exact target, and confirm that every enabled display presented the STOP indicator.
 
 ## Live release boundary
 
