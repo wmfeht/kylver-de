@@ -52,7 +52,7 @@ def await_ready(*, stable=False):
         if BROKER.is_socket() and (ROOT / "run/control.sock.broker.scene").is_socket() and ready():
             bar = mounted_bar()
         if bar and (not stable or bar == previous):
-            return
+            return bar
         previous = bar
         time.sleep(0.1)
     raise SystemExit("Private broker and shell did not become ready.")
@@ -91,7 +91,7 @@ def prompt(client, stream, mode):
         "allow": "Click Allow for 10 seconds and keep the nested window focused.",
         "deny": "Press Escape to deny the request.",
         "expire": "Leave the prompt untouched for 15 seconds.",
-        "stop": "Click Allow for 10 seconds. Keep the nested window focused until told to press Escape.",
+        "stop": "Click Allow for 10 seconds. Keep the nested window focused until told to stop.",
     }
     started = time.monotonic()
     send(stream, PROMPT)
@@ -142,19 +142,21 @@ def approved(stream, first, mode):
         check("STOP badge stopped by user" not in host_log(), "STOP preceded the wait.")
         send(stream, wait)
         print("Press Escape or click STOP now, within five seconds.")
-        denied(receive(stream, wait["id"]))
-        check(re.search(r'STOP badge stopped by user trigger="(click|Escape|Super\+Escape)"', host_log()),
-              "Missing explicit STOP trigger.")
+        reply = receive(stream, wait["id"])
+        trigger = re.search(r'STOP badge stopped by user trigger="(click|Escape|Super\+Escape)"', host_log())
+        check(trigger, "The wait ended without an explicit STOP. Keep focus and stop within five seconds.")
+        denied(reply)
         denied(exchange(stream, snapshot))
         denied(exchange(stream, {"id": 9, "op": "ui.inspect", "ref": button["ref"]}))
         denied(exchange(stream, {"id": 10, "op": "ui.inspect", "scope": surface}))
-        print("STOP interrupted the wait. Snapshot replay, stale reference and fresh read were refused.")
+        print(f"STOP via {trigger[1]} interrupted the wait. Snapshot replay, stale reference and fresh read were refused.")
     else:
-        wait["until"]["stable_ms"] = 150
+        wait["until"]["stable_ms"] = 1500
         stable = exchange(stream, wait)
-        check(stable["ok"] and stable["stable_ms"] == 150 and stable["surface"] == surface
+        check(stable["ok"] and stable["stable_ms"] == 1500 and stable["surface"] == surface
               and stable["frame_id"] == first["frame_id"],
               "The approved frame changed during the wait.")
+        print("The approved frame remained stable for 1.5 seconds.")
 
 
 def rehearse(client, stream, mode):
@@ -173,7 +175,8 @@ def rehearse(client, stream, mode):
 
 
 def main(mode):
-    await_ready(stable=True)
+    bar = await_ready(stable=True)
+    print(f"Test bar on {bar['output_name']} at {bar['width']}×{bar['height']} logical pixels.")
     command = [CLI, "drive", "--socket", BROKER, "--stdio"]
     client, peer = socket.socketpair()
     with client, peer, subprocess.Popen(command, stdin=peer, stdout=peer) as child:

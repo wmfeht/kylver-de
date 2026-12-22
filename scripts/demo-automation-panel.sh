@@ -26,7 +26,9 @@ done
 CARGO_PROFILE_DEV_DEBUG_ASSERTIONS=true cargo build -p kylver -p kylver-shell -p kylver-broker -p kylverctl
 tmp=$(mktemp -d /tmp/kylver-panel.XXXXXXXX)
 trap 'rm -rf -- "$tmp"' EXIT
-mkdir -m700 "$tmp/run" "$tmp/bin"
+mkdir -m700 -p "$tmp/run" "$tmp/bin" "$tmp/.config/kylver"
+# Periodic performance snapshots redraw the static bar and revoke the inspected frame.
+printf '%s\n' '[extensions]' 'disabled = ["kylver.perf"]' >"$tmp/.config/kylver/shell.toml"
 cp --reflink=auto "${CARGO_TARGET_DIR:-$PWD/target}/debug/"{kylver,kylver-shell,kylver-broker,kylverctl} "$tmp/bin/"
 cp -r tests/fixtures/panel-inspection "$tmp/extensions"
 cp scripts/demo-automation-panel.py "$tmp/verify.py"
