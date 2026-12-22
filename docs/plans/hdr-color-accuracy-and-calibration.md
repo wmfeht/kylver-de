@@ -240,7 +240,7 @@ These items live strictly in Layer 0 (`kylver-tokens`, `kylver-protocol`, `kylve
     - Headless compositor tests verify direct-scanout and hardware-cursor gating on both HDR and SDR outputs.
   - **Verification:** `mise run test -- hdr_store` and `mise run check`.
 
-- [ ] **Wayland input ICC ingestion**
+- [x] **Wayland input ICC ingestion**
   - **Branch:** `hdr/wayland-input-icc`
   - **Depends on:** `hdr/core-icc-moxcms`, `hdr/compositor-color-accuracy`
   - **Parallelizable with:** `hdr/compositor-lut-and-patch-lease` *(if `scene_hdr.wgsl` is already merged)*, `hdr/services-argyll-calibration`, `hdr/cli-calibration`, `hdr/settings-calibration-wizard`

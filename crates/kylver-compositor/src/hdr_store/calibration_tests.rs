@@ -303,9 +303,9 @@ fn patch_lease_validates_polarity_bounds_and_lut_match() {
         bad_rgb.rgb = [bad_val, 0.0, 0.0];
         assert!(store.calibration_mut().set_patch(bad_rgb).is_err());
 
-        let mut bad_sur = patch_req((oid, false), 1, CalibrationPatchEncoding::SdrRgb, t0);
-        bad_sur.surround_rgb = [0.0, bad_val, 0.0];
-        assert!(store.calibration_mut().set_patch(bad_sur).is_err());
+        let mut bad_surround = patch_req((oid, false), 1, CalibrationPatchEncoding::SdrRgb, t0);
+        bad_surround.surround_rgb = [0.0, bad_val, 0.0];
+        assert!(store.calibration_mut().set_patch(bad_surround).is_err());
     }
 
     let mut bad_nits = patch_req(
