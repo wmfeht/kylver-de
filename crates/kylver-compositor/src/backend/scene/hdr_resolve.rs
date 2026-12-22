@@ -11,7 +11,8 @@ use kylver_core::{
 };
 use kylver_gpu::{
     ALPHA_MODE_PREMULTIPLIED_ELECTRICAL, BlurColorTarget, HdrOutputEncodeParams,
-    INPUT_KIND_EXT_LINEAR, OutputTargetEncoding, OutputTransform, QuadColorUniforms,
+    INPUT_KIND_EXT_LINEAR, INPUT_KIND_HLG, OutputTargetEncoding, OutputTransform,
+    QuadColorUniforms,
 };
 use kylver_tokens::hdr::{
     DEFAULT_SDR_WHITE_NITS, EffectiveOutputCalibration, HdrContentConfig, InverseToneMapMode,
@@ -21,17 +22,19 @@ use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 
 use crate::{
     color_management::{
-        SurfaceColorDescription, SurfaceColorRange, SurfaceColorRepresentation, SurfacePrimaries,
-        edid_calibration_from_summary, surface_color_description, surface_color_representation,
+        SurfaceColorDescription, SurfaceColorRange, SurfaceColorRenderIntent,
+        SurfaceColorRepresentation, SurfacePrimaries, edid_calibration_from_summary,
+        surface_color_description, surface_color_representation,
     },
     state::KylverState,
 };
 
 pub(super) use super::hdr_helpers::{
     build_surface_scene_item, classify_hdr_input, compute_hdr_global_hash,
-    compute_output_capture_tonemap_params, compute_scene_hdr_peak_nits, hash_quad_color_uniforms,
-    is_10bit_resolved_buffer, map_alpha_mode, mix_backdrop_color_uniforms, primaries_matrix_for,
-    resolve_hdr_source_max_nits, resolve_ime_parent_window_id, surface_desc_is_hdr,
+    compute_output_capture_tonemap_params, compute_scene_hdr_peak_nits, ext_linear_reference_scale,
+    hash_quad_color_uniforms, is_10bit_resolved_buffer, is_relative_gamut_intent, map_alpha_mode,
+    mix_backdrop_color_uniforms, primaries_matrix_for, resolve_hdr_source_max_nits,
+    resolve_ime_parent_window_id, surface_desc_is_hdr, surface_min_lum_nits,
     surface_tf_to_sdr_eotf, window_is_native_hdr,
 };
 use super::types::OutputRenderTargetSpec;
@@ -338,28 +341,39 @@ impl OutputHdrFrameState {
         ))
     }
 
-    fn build_path_b_uniforms(
-        hdr_cfg: &HdrContentConfig,
-        desc: Option<SurfaceColorDescription>,
-        (input_kind, primaries, ext_max): (u32, SurfacePrimaries, f32),
-        target_peak: f32,
-        alpha_mode: u32,
-        limited: bool,
-        is_10bit_buffer: bool,
-    ) -> QuadColorUniforms {
-        let source_max = resolve_hdr_source_max_nits(desc, hdr_cfg, target_peak);
-        let mut u = QuadColorUniforms::from_hdr_config(
-            input_kind,
-            hdr_cfg,
-            primaries_matrix_for(primaries),
-            source_max,
-            target_peak,
-            alpha_mode,
-        );
-        if input_kind == INPUT_KIND_EXT_LINEAR {
-            u = u.with_ext_linear_primary_max_nits(ext_max);
+    fn build_path_b_uniforms(ctx: PathBContext<'_>) -> QuadColorUniforms {
+        let intent = ctx
+            .desc
+            .map_or(SurfaceColorRenderIntent::Perceptual, |d| d.render_intent);
+        let is_relative = is_relative_gamut_intent(ctx.desc);
+        let bpc_enabled = intent != SurfaceColorRenderIntent::Relative;
+        let ref_scale = if ctx.input_kind == INPUT_KIND_EXT_LINEAR {
+            ext_linear_reference_scale(ctx.desc, ctx.desktop_sdr_white_nits, intent)
+        } else {
+            1.0
+        };
+        let mut source_max = resolve_hdr_source_max_nits(ctx.desc, ctx.hdr_cfg, ctx.target_peak);
+        if ref_scale != 1.0 && ctx.hdr_cfg.source_max_nits_override.as_option().is_none() {
+            source_max *= ref_scale;
         }
-        u.with_limited_range(limited, is_10bit_buffer)
+        let mut u = QuadColorUniforms::from_hdr_config(
+            ctx.input_kind,
+            ctx.hdr_cfg,
+            primaries_matrix_for(ctx.primaries),
+            source_max,
+            ctx.target_peak,
+            ctx.alpha_mode,
+        );
+        if ctx.input_kind == INPUT_KIND_EXT_LINEAR {
+            u = u.with_ext_linear_primary_max_nits(ctx.ext_max * ref_scale);
+        }
+        if ctx.input_kind == INPUT_KIND_HLG {
+            u = u.with_hlg_display_black(ctx.display_min_nits);
+        } else if bpc_enabled {
+            u = u.with_black_floor(surface_min_lum_nits(ctx.desc), ctx.display_min_nits);
+        }
+        u.with_relative_gamut_intent(is_relative)
+            .with_limited_range(ctx.limited, ctx.is_10bit_buffer)
     }
 
     fn resolve_sdr_output_uniforms(
@@ -383,23 +397,29 @@ impl OutputHdrFrameState {
         }
 
         let sdr_ref_nits = self.desktop_sdr_white_nits.max(80.0);
-        if let Some(hdr_input) = classify_hdr_input(hdr_cfg.color_override, desc) {
+        if let Some((input_kind, primaries, ext_max)) =
+            classify_hdr_input(hdr_cfg.color_override, desc)
+        {
             return Some(
-                Self::build_path_b_uniforms(
+                Self::build_path_b_uniforms(PathBContext {
                     hdr_cfg,
                     desc,
-                    hdr_input,
-                    sdr_ref_nits,
+                    input_kind,
+                    primaries,
+                    ext_max,
+                    target_peak: sdr_ref_nits,
+                    display_min_nits: 0.0,
+                    desktop_sdr_white_nits: self.desktop_sdr_white_nits,
                     alpha_mode,
                     limited,
                     is_10bit_buffer,
-                )
+                })
                 .with_output_is_sdr(true, sdr_ref_nits),
             );
         }
 
         let eotf = desc
-            .map(|d| surface_tf_to_sdr_eotf(d.transfer, SdrEotfMode::SrgbPiecewise))
+            .map(|d| surface_tf_to_sdr_eotf(d, SdrEotfMode::SrgbPiecewise))
             .unwrap_or(SdrEotfMode::SrgbPiecewise);
         let primaries = desc.map_or(SurfacePrimaries::Rec709, |d| d.primaries);
         let neutral = SdrToHdrConfig {
@@ -417,6 +437,7 @@ impl OutputHdrFrameState {
                 primaries_matrix_for(primaries),
                 alpha_mode,
             )
+            .with_relative_gamut_intent(is_relative_gamut_intent(desc))
             .with_limited_range(limited, is_10bit_buffer)
             .with_output_is_sdr(true, DEFAULT_SDR_WHITE_NITS),
         )
@@ -431,26 +452,32 @@ impl OutputHdrFrameState {
         limited: bool,
         is_10bit_buffer: bool,
     ) -> QuadColorUniforms {
-        if let Some(hdr_input) = classify_hdr_input(hdr_cfg.color_override, desc) {
+        if let Some((input_kind, primaries, ext_max)) =
+            classify_hdr_input(hdr_cfg.color_override, desc)
+        {
             let target_peak = hdr_cfg
                 .target_peak_nits
                 .as_option()
                 .filter(|v| v.is_finite() && *v > 0.0)
                 .unwrap_or(self.effective_peak_nits)
                 .max(self.calibration.min_luminance_nits + 10.0);
-            return Self::build_path_b_uniforms(
+            return Self::build_path_b_uniforms(PathBContext {
                 hdr_cfg,
                 desc,
-                hdr_input,
+                input_kind,
+                primaries,
+                ext_max,
                 target_peak,
+                display_min_nits: self.calibration.min_luminance_nits.max(0.0),
+                desktop_sdr_white_nits: self.desktop_sdr_white_nits,
                 alpha_mode,
                 limited,
                 is_10bit_buffer,
-            );
+            });
         }
 
         let effective_eotf = desc
-            .map(|d| surface_tf_to_sdr_eotf(d.transfer, sdr_cfg.eotf))
+            .map(|d| surface_tf_to_sdr_eotf(d, sdr_cfg.eotf))
             .unwrap_or(sdr_cfg.eotf);
         let effective_sdr = SdrToHdrConfig {
             eotf: effective_eotf,
@@ -465,6 +492,21 @@ impl OutputHdrFrameState {
             Some(other) => primaries_matrix_for(other),
         };
         QuadColorUniforms::from_sdr_config(&effective_sdr, primaries_mat, alpha_mode)
+            .with_relative_gamut_intent(is_relative_gamut_intent(desc))
             .with_limited_range(limited, is_10bit_buffer)
     }
+}
+
+struct PathBContext<'a> {
+    hdr_cfg: &'a HdrContentConfig,
+    desc: Option<SurfaceColorDescription>,
+    input_kind: u32,
+    primaries: SurfacePrimaries,
+    ext_max: f32,
+    target_peak: f32,
+    display_min_nits: f32,
+    desktop_sdr_white_nits: f32,
+    alpha_mode: u32,
+    limited: bool,
+    is_10bit_buffer: bool,
 }

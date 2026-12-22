@@ -4,7 +4,9 @@
 //! [`ColorManagementSurfaceCachedState`] on `wl_surface`.
 
 use kylver_protocol::wayland::frog_color_management::{
-    frog_color_managed_surface::{self, FrogColorManagedSurface, Primaries, TransferFunction},
+    frog_color_managed_surface::{
+        self, FrogColorManagedSurface, Primaries, RenderIntent, TransferFunction,
+    },
     frog_color_management_factory_v1::{self, FrogColorManagementFactoryV1},
 };
 use smithay::{
@@ -86,6 +88,7 @@ impl Dispatch<FrogColorManagementFactoryV1, ()> for KylverState {
                     pending_target_primaries: None,
                     pending_max_cll: None,
                     pending_max_fall: None,
+                    pending_render_intent: SurfaceColorRenderIntent::Perceptual,
                     last_metadata: Some(packed),
                 },
             );
@@ -112,66 +115,7 @@ impl Dispatch<FrogColorManagedSurface, FrogSurfaceData> for KylverState {
                 }
                 return;
             }
-            match request {
-                frog_color_managed_surface::Request::Destroy => {
-                    clear_pending = true;
-                }
-                frog_color_managed_surface::Request::SetKnownTransferFunction {
-                    transfer_function,
-                } => {
-                    rec.pending_transfer = map_frog_transfer(transfer_function);
-                    new_desc = Some(build_frog_desc(rec));
-                }
-                frog_color_managed_surface::Request::SetKnownContainerColorVolume { primaries } => {
-                    rec.pending_primaries = map_frog_primaries(primaries);
-                    new_desc = Some(build_frog_desc(rec));
-                }
-                frog_color_managed_surface::Request::SetRenderIntent { .. } => {}
-                frog_color_managed_surface::Request::SetHdrMetadata {
-                    mastering_display_primary_red_x,
-                    mastering_display_primary_red_y,
-                    mastering_display_primary_green_x,
-                    mastering_display_primary_green_y,
-                    mastering_display_primary_blue_x,
-                    mastering_display_primary_blue_y,
-                    mastering_white_point_x,
-                    mastering_white_point_y,
-                    max_display_mastering_luminance,
-                    min_display_mastering_luminance,
-                    max_cll,
-                    max_fall,
-                } => {
-                    if max_display_mastering_luminance > 0 {
-                        rec.pending_max_lum = max_display_mastering_luminance as f32;
-                    }
-                    rec.pending_min_lum = min_display_mastering_luminance as f32 / 10_000.0;
-                    if mastering_display_primary_red_x > 0 || mastering_display_primary_green_y > 0
-                    {
-                        rec.pending_target_primaries = Some([
-                            [
-                                mastering_display_primary_red_x as f32 / 50_000.0,
-                                mastering_display_primary_red_y as f32 / 50_000.0,
-                            ],
-                            [
-                                mastering_display_primary_green_x as f32 / 50_000.0,
-                                mastering_display_primary_green_y as f32 / 50_000.0,
-                            ],
-                            [
-                                mastering_display_primary_blue_x as f32 / 50_000.0,
-                                mastering_display_primary_blue_y as f32 / 50_000.0,
-                            ],
-                            [
-                                mastering_white_point_x as f32 / 50_000.0,
-                                mastering_white_point_y as f32 / 50_000.0,
-                            ],
-                        ]);
-                    }
-                    rec.pending_max_cll = (max_cll > 0).then_some(max_cll);
-                    rec.pending_max_fall = (max_fall > 0).then_some(max_fall);
-                    new_desc = Some(build_frog_desc(rec));
-                }
-                _ => {}
-            }
+            (clear_pending, new_desc) = apply_frog_request(rec, request);
         }
         if clear_pending {
             state.color_management.frog_by_wl.remove(&data.surface_id);
@@ -195,6 +139,70 @@ impl Dispatch<FrogColorManagedSurface, FrogSurfaceData> for KylverState {
         if should_remove {
             state.color_management.frog_by_wl.remove(&data.surface_id);
         }
+    }
+}
+
+fn apply_frog_request(
+    rec: &mut FrogSurfaceRecord,
+    request: frog_color_managed_surface::Request,
+) -> (bool, Option<Option<SurfaceColorDescription>>) {
+    match request {
+        frog_color_managed_surface::Request::Destroy => (true, None),
+        frog_color_managed_surface::Request::SetKnownTransferFunction { transfer_function } => {
+            rec.pending_transfer = map_frog_transfer(transfer_function);
+            (false, Some(build_frog_desc(rec)))
+        }
+        frog_color_managed_surface::Request::SetKnownContainerColorVolume { primaries } => {
+            rec.pending_primaries = map_frog_primaries(primaries);
+            (false, Some(build_frog_desc(rec)))
+        }
+        frog_color_managed_surface::Request::SetRenderIntent { render_intent } => {
+            rec.pending_render_intent = map_frog_render_intent(render_intent);
+            (false, Some(build_frog_desc(rec)))
+        }
+        frog_color_managed_surface::Request::SetHdrMetadata {
+            mastering_display_primary_red_x,
+            mastering_display_primary_red_y,
+            mastering_display_primary_green_x,
+            mastering_display_primary_green_y,
+            mastering_display_primary_blue_x,
+            mastering_display_primary_blue_y,
+            mastering_white_point_x,
+            mastering_white_point_y,
+            max_display_mastering_luminance,
+            min_display_mastering_luminance,
+            max_cll,
+            max_fall,
+        } => {
+            if max_display_mastering_luminance > 0 {
+                rec.pending_max_lum = max_display_mastering_luminance as f32;
+            }
+            rec.pending_min_lum = min_display_mastering_luminance as f32 / 10_000.0;
+            if mastering_display_primary_red_x > 0 || mastering_display_primary_green_y > 0 {
+                rec.pending_target_primaries = Some([
+                    [
+                        mastering_display_primary_red_x as f32 / 50_000.0,
+                        mastering_display_primary_red_y as f32 / 50_000.0,
+                    ],
+                    [
+                        mastering_display_primary_green_x as f32 / 50_000.0,
+                        mastering_display_primary_green_y as f32 / 50_000.0,
+                    ],
+                    [
+                        mastering_display_primary_blue_x as f32 / 50_000.0,
+                        mastering_display_primary_blue_y as f32 / 50_000.0,
+                    ],
+                    [
+                        mastering_white_point_x as f32 / 50_000.0,
+                        mastering_white_point_y as f32 / 50_000.0,
+                    ],
+                ]);
+            }
+            rec.pending_max_cll = (max_cll > 0).then_some(max_cll);
+            rec.pending_max_fall = (max_fall > 0).then_some(max_fall);
+            (false, Some(build_frog_desc(rec)))
+        }
+        _ => (false, None),
     }
 }
 
@@ -232,6 +240,14 @@ fn map_frog_primaries(raw: WEnum<Primaries>) -> Option<SurfacePrimaries> {
     }
 }
 
+fn map_frog_render_intent(raw: WEnum<RenderIntent>) -> SurfaceColorRenderIntent {
+    match raw {
+        WEnum::Value(RenderIntent::Perceptual) => SurfaceColorRenderIntent::Perceptual,
+        // frog-color-management-v1 only defines perceptual = 0; treat unknown values safely.
+        _ => SurfaceColorRenderIntent::Perceptual,
+    }
+}
+
 fn build_frog_desc(rec: &FrogSurfaceRecord) -> Option<SurfaceColorDescription> {
     let transfer = rec.pending_transfer?;
     let primaries = rec.pending_primaries.unwrap_or(match transfer {
@@ -257,7 +273,7 @@ fn build_frog_desc(rec: &FrogSurfaceRecord) -> Option<SurfaceColorDescription> {
         target_max_lum_nits,
         max_cll_nits: rec.pending_max_cll,
         max_fall_nits: rec.pending_max_fall,
-        render_intent: SurfaceColorRenderIntent::Perceptual,
+        render_intent: rec.pending_render_intent,
         is_windows_scrgb: transfer == SurfaceTransferFunction::ExtLinear,
         is_windows_bt2100: false,
         has_named_primaries: true,
