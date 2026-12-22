@@ -111,9 +111,19 @@ pub(super) struct Channel {
     pending: Vec<Pending>,
     lease: Option<Lease>,
     watch: Option<Watch>,
+    #[cfg(debug_assertions)]
+    drill_deadline: Option<Instant>,
 }
 
 impl Channel {
+    #[cfg(debug_assertions)]
+    pub(super) fn with_drill(requested: bool) -> Self {
+        Self {
+            drill_deadline: requested.then(|| Instant::now() + std::time::Duration::from_secs(30)),
+            ..Self::default()
+        }
+    }
+
     pub(super) fn cancel(&mut self, state: &KylverState) -> bool {
         let mut lease = self.lease.take();
         if let Some(mut watch) = self.watch.take() {
@@ -121,6 +131,11 @@ impl Channel {
             lease = Some(watch.lease);
         }
         self.pending.clear();
+        #[cfg(debug_assertions)]
+        if self.drill_deadline.take().is_some() {
+            tracing::info!("STOP badge drill cancelled");
+            return true;
+        }
         lease.is_some_and(|lease| lease.observe(state).is_some())
     }
 
@@ -137,7 +152,11 @@ impl Channel {
         self.lease = lease.observe(state).map(|_| lease);
     }
 
-    pub(super) fn has_access(&self) -> bool {
+    pub(super) fn shows_badge(&self) -> bool {
+        #[cfg(debug_assertions)]
+        if self.drill_deadline.is_some() {
+            return true;
+        }
         self.lease.is_some() || self.watch.is_some()
     }
 
@@ -151,6 +170,9 @@ impl Channel {
         executable: &TrustedExecutable,
         state: &KylverState,
     ) {
+        #[cfg(debug_assertions)]
+        self.drill_deadline
+            .take_if(|deadline| Instant::now() >= *deadline || state.capture_blocked());
         self.watch
             .take_if(|watch| !watch.current(state, executable));
         self.lease.take_if(|lease| lease.observe(state).is_none());
@@ -200,5 +222,61 @@ impl Channel {
         if send(&mut peer, Event::Panel(scene)) {
             self.watch = Some(Watch { peer, lease });
         }
+    }
+}
+
+#[cfg(all(test, debug_assertions))]
+mod tests {
+    use super::*;
+    use kylver_core::{Action, Size};
+    use smithay::reexports::wayland_server::Display;
+
+    #[test]
+    fn broker_scene_stop_drill_is_one_shot_and_never_grants_a_lease() {
+        let display: Display<KylverState> = Display::new().expect("display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "stop-drill".into(),
+            Size::new(800, 600),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("state");
+        let temp = tempfile::tempdir().expect("directory");
+        let listener = UnixListener::bind(temp.path().join("listener")).expect("listener");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let exe = std::env::current_exe().expect("binary");
+        let executable = TrustedExecutable::sibling("kylver-broker", Some(&exe)).expect("peer");
+        assert!(!Channel::with_drill(false).shows_badge());
+        let mut channel = Channel::with_drill(true);
+        channel.poll(&listener, &executable, &state);
+        assert!(channel.shows_badge());
+        let (client, server) = UnixStream::pair().expect("pair");
+        let scope = InspectPanel {
+            version: VERSION,
+            grant: 1.try_into().expect("grant"),
+            panel: 1.try_into().expect("panel"),
+        };
+        channel.inspect(&state, server, scope);
+        assert!(matches!(
+            read_frame::<Event>(&mut io::BufReader::new(client), FRAME_BYTES),
+            Ok(Some(Event::Revoked))
+        ));
+        assert!(channel.cancel(&state));
+        channel.poll(&listener, &executable, &state);
+        assert!(!channel.shows_badge());
+        assert!(!channel.cancel(&state));
+
+        let mut expired = Channel::with_drill(true);
+        expired.drill_deadline = Some(Instant::now());
+        expired.poll(&listener, &executable, &state);
+        assert!(!expired.shows_badge());
+
+        let mut locked = Channel::with_drill(true);
+        state.dispatch(Action::LockSession);
+        locked.poll(&listener, &executable, &state);
+        assert!(!locked.shows_badge());
     }
 }

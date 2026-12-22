@@ -417,6 +417,12 @@ done
 mise run test -- "${exclude[@]}" --test "$app" -- --ignored --nocapture "${app}_"
 '''
 
+[tasks.demo-automation-stop]
+description = "Rehearse the STOP badge without granting desktop access (nested or drm)"
+raw_args = true
+interactive = true
+run = "./scripts/demo-automation-stop.sh"
+
 [tasks.demo-strata]
 description = "Navigate Strata on a private Wayland display and save screenshots (--show for a live preview)"
 raw_args = true
