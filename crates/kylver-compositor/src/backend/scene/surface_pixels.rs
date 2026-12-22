@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: MIT
 
-use image::RgbaImage;
+use image::{RgbaImage, imageops::overlay};
 use kylver_gpu::ShmPixelFormat;
 use smithay::{
     reexports::wayland_server::{
         Resource,
         protocol::{wl_output::Transform, wl_surface::WlSurface},
     },
+    utils::{Logical, Point},
     wayland::{
         compositor::{BufferAssignment, SurfaceAttributes, with_states},
         viewporter::ViewportCachedState,
@@ -16,6 +17,39 @@ use smithay::{
 use super::surface_extract::{ValidatedShmCopy, with_wl_shm_buffer_bytes};
 
 pub(crate) fn headless_surface_pixels(surface: &WlSurface) -> Option<RgbaImage> {
+    const MAX_TREE_PIXELS: u32 = 8 * 1024 * 1024;
+    let mut remaining = MAX_TREE_PIXELS;
+    let layers = super::headless_surface_tree(surface)?;
+    compose(surface, &layers, |layer| {
+        surface_layer(layer, &mut remaining)
+    })
+}
+
+fn compose<T: PartialEq>(
+    root: &T,
+    layers: &[(T, Point<i32, Logical>)],
+    mut read: impl FnMut(&T) -> Option<RgbaImage>,
+) -> Option<RgbaImage> {
+    let index = layers.iter().position(|(layer, _)| layer == root)?;
+    let mut window = read(root)?;
+    let mut paint = |canvas: &mut RgbaImage, layers: &[(T, Point<i32, Logical>)]| {
+        for (layer, loc) in layers {
+            let pixels = read(layer)?;
+            overlay(canvas, &pixels, i64::from(loc.x), i64::from(loc.y));
+        }
+        Some(())
+    };
+    if index != 0 {
+        let mut canvas = RgbaImage::new(window.width(), window.height());
+        paint(&mut canvas, &layers[..index])?;
+        overlay(&mut canvas, &window, 0, 0);
+        window = canvas;
+    }
+    paint(&mut window, &layers[index + 1..])?;
+    Some(window)
+}
+
+fn surface_layer(surface: &WlSurface, remaining: &mut u32) -> Option<RgbaImage> {
     // The headless backend leaves the committed buffer in SurfaceAttributes until replacement.
     let (buffer, viewport) = with_states(surface, |states| {
         let mut attrs = states.cached_state.get::<SurfaceAttributes>();
@@ -44,6 +78,7 @@ pub(crate) fn headless_surface_pixels(surface: &WlSurface) -> Option<RgbaImage> 
         {
             return None;
         }
+        *remaining = remaining.checked_sub(layout.width.checked_mul(layout.height)?)?;
         rgba(layout, bytes)
     })
     .ok()?
@@ -89,6 +124,28 @@ fn rgba(layout: ValidatedShmCopy, bytes: &[u8]) -> Option<RgbaImage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn headless_capture_clips_layers_in_painter_order() {
+        let layers = [(1, (-1, 0).into()), (2, (0, 0).into()), (3, (1, 0).into())];
+        let canvas = compose(&2, &layers, |id| {
+            let color = match id {
+                1 => [255, 0, 0, 255],
+                2 => [0, 0, 255, 128],
+                _ => [0, 255, 0, 255],
+            };
+            Some(RgbaImage::from_pixel(2, 1, image::Rgba(color)))
+        })
+        .expect("composited image");
+        assert_eq!(canvas.dimensions(), (2, 1));
+        let mixed = canvas.get_pixel(0, 0).0;
+        // Floating-point source-over rounds down by up to one code value.
+        for (actual, expected) in mixed.into_iter().zip([127, 0, 128, 255]) {
+            assert!(actual.abs_diff(expected) <= 1);
+        }
+        assert_eq!(canvas.get_pixel(1, 0).0, [0, 255, 0, 255]);
+        assert!(compose(&2, &layers, |id| (*id != 3).then(|| RgbaImage::new(2, 1))).is_none());
+    }
 
     #[test]
     fn headless_capture_ignores_padding_and_normalizes_channels() {
