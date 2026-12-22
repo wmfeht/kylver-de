@@ -1,0 +1,219 @@
+// SPDX-License-Identifier: MIT
+
+use super::*;
+use crate::grants::{Access, Caller, Grants, Target};
+use crate::scene::{ActivityWatch, readiness};
+use kylver_protocol::automation::{Capability, Isolation, MAX_REPLY_BYTES, Reply, write_frame};
+use kylver_protocol::ipc::{
+    broker::{TrustedExecutable, readiness_path, scene},
+    default_socket_path,
+};
+use rustix::net::{SendFlags, send};
+use serde_json::Value;
+use std::io;
+use std::num::NonZeroU64;
+
+const TICKET_LIMIT: Duration = Duration::from_secs(3);
+const STOP_WINDOW: Duration = Duration::from_secs(1);
+
+pub fn deliver_audio_demo(
+    socket: &UnixStream,
+    session: String,
+    id: Value,
+    deadline: Instant,
+) -> io::Result<bool> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let result = runtime.block_on(async {
+        let host = Host {
+            address: Address::session().ok()?,
+            shell: std::env::current_exe().ok()?.with_file_name("kylver-shell"),
+            control: default_socket_path(),
+            compositor: TrustedExecutable::sibling("kylver", None)?,
+        };
+        host.deliver(socket, session, id, deadline).await
+    });
+    result.transpose().map(|written| written.is_some())
+}
+
+struct Host {
+    address: Address,
+    shell: PathBuf,
+    control: PathBuf,
+    compositor: TrustedExecutable,
+}
+
+impl Host {
+    async fn deliver(
+        self,
+        socket: &UnixStream,
+        session: String,
+        id: Value,
+        deadline: Instant,
+    ) -> Option<io::Result<()>> {
+        let prompt_deadline = deadline.min(Instant::now() + PROMPT_LIMIT);
+        let deadline = deadline.min(prompt_deadline + TICKET_LIMIT);
+        let request = authenticated(
+            self.address,
+            socket,
+            &self.shell,
+            deadline,
+            async move |channel| {
+                let display = timeout_at(
+                    prompt_deadline.into(),
+                    Display::connect(self.control, self.compositor),
+                )
+                .await
+                .ok()??;
+                if Instant::now() >= prompt_deadline {
+                    return None;
+                }
+                let prompt = channel.prompt("BeginAudioInspection");
+                let ticket = timeout_at(prompt_deadline.into(), prompt).await.ok()??;
+                let ticket = NonZeroU64::new(ticket.body().deserialize().ok()?)?;
+                let until = deadline.min(Instant::now() + TICKET_LIMIT);
+                let caller = channel.caller(session)?;
+                let approval = Approval {
+                    channel,
+                    caller,
+                    ticket,
+                    until,
+                };
+                timeout_at(until.into(), approval.inspect(display, id))
+                    .await
+                    .ok()?
+            },
+        );
+        timeout_at(deadline.into(), request).await.ok()?
+    }
+}
+
+impl Channel<'_> {
+    fn caller(&self, session: String) -> Option<Caller> {
+        let peer = sockopt::socket_peercred(self.socket).ok()?;
+        Some(Caller {
+            uid: peer.uid.as_raw(),
+            pid: peer.pid.as_raw_nonzero().unsigned_abs(),
+            process_generation: rustix::fs::fstat(&self.client.process).ok()?.st_ino,
+            session,
+            isolation: Isolation::LocalUnconfined,
+        })
+    }
+
+    async fn read_audio(&self, ticket: NonZeroU64) -> Option<(bool, u32)> {
+        let reply = self
+            .shell
+            .call(
+                self.bus.inner().connection(),
+                "ReadAudioInspection",
+                &ticket.get(),
+            )
+            .await?;
+        let (muted, volume) = reply.body().deserialize().ok()?;
+        (volume <= 150).then_some((muted, volume))
+    }
+}
+
+struct Display {
+    control: PathBuf,
+    compositor: TrustedExecutable,
+    pid: Pid,
+    peer: Peer,
+}
+
+impl Display {
+    async fn connect(control: PathBuf, compositor: TrustedExecutable) -> Option<Self> {
+        let (pid, true) = readiness(&readiness_path(&control), &compositor).await? else {
+            return None;
+        };
+        let peer = Peer::pin(pid, geteuid().as_raw(), None)?;
+        Some(Self {
+            control,
+            compositor,
+            pid,
+            peer,
+        })
+    }
+
+    async fn present(self, until: Instant) -> Option<ActivityWatch> {
+        // The protected prompt can still be closing when its decision reaches the broker.
+        let path = readiness_path(&self.control);
+        loop {
+            let (pid, ready) = readiness(&path, &self.compositor).await?;
+            if pid != self.pid || !self.peer.current() {
+                return None;
+            }
+            if ready {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+        let watch =
+            ActivityWatch::open(&scene::path(&self.control), self.compositor, until).await?;
+        (watch.compositor_pid()? == self.pid && self.peer.current()).then_some(watch)
+    }
+}
+
+struct Approval<'a> {
+    channel: &'a Channel<'a>,
+    caller: Caller,
+    ticket: NonZeroU64,
+    until: Instant,
+}
+
+impl Approval<'_> {
+    async fn inspect(self, display: Display, id: Value) -> Option<io::Result<()>> {
+        let caller = &self.caller;
+        let access = Access {
+            capability: Capability::AudioInspect,
+            target: Target::DefaultAudio,
+            generation: self.ticket.get(),
+        };
+        let mut grants = Grants::new(caller.clone(), self.until).ok()?;
+        let pending = grants
+            .request(caller, access.clone(), 1, self.until, Instant::now())
+            .ok()?;
+        let mut watch = display.present(self.until).await?;
+        tokio::select! {
+            biased;
+            () = watch.revoked() => return None,
+            () = sleep(STOP_WINDOW) => {},
+        }
+        if !self.channel.trusted().await || !watch.current() {
+            return None;
+        }
+        grants.resolve(caller, pending, true, Instant::now()).ok()?;
+        let permit = grants.acquire(caller, &access, Instant::now()).ok()?;
+        let (muted, volume) = tokio::select! {
+            biased;
+            () = watch.revoked() => return None,
+            result = self.channel.read_audio(self.ticket) => result?,
+        };
+        let fields = [
+            ("muted".into(), Value::Bool(muted)),
+            ("volume_pct".into(), volume.into()),
+        ];
+        let reply = Reply::success(id, fields.into_iter().collect());
+        let mut frame = Vec::new();
+        write_frame(&mut frame, &reply, MAX_REPLY_BYTES).ok()?;
+        if !self.channel.trusted().await || !watch.current() {
+            return None;
+        }
+        grants
+            .finish(caller, &access, permit, Instant::now())
+            .ok()?;
+        Some(write_once(self.channel.socket, &frame))
+    }
+}
+
+fn write_once(socket: &UnixStream, frame: &[u8]) -> io::Result<()> {
+    let sent = send(socket, frame, SendFlags::DONTWAIT | SendFlags::NOSIGNAL)?;
+    if sent != frame.len() {
+        return Err(io::ErrorKind::WriteZero.into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

@@ -20,6 +20,29 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 use tokio::time::timeout_at;
 
+pub async fn readiness(
+    socket: &Path,
+    executable: &TrustedExecutable,
+) -> Option<(rustix::process::Pid, bool)> {
+    use kylver_protocol::ipc::broker::READY;
+
+    let peer = UnixStream::connect(socket).await.ok()?;
+    if !executable.authenticates(&peer) {
+        return None;
+    }
+    let credentials = rustix::net::sockopt::socket_peercred(&peer).ok()?;
+    let mut response = Vec::new();
+    peer.take((READY.len() + 1) as u64)
+        .read_to_end(&mut response)
+        .await
+        .ok()?;
+    match response.as_slice() {
+        READY => Some((credentials.pid, true)),
+        [] => Some((credentials.pid, false)),
+        _ => None,
+    }
+}
+
 struct Channel {
     peer: UnixStream,
     compositor: TrustedExecutable,
@@ -121,7 +144,20 @@ impl ActivityWatch {
         Self::open(&path(&default_socket_path()), compositor, deadline).await
     }
 
-    async fn open(socket: &Path, compositor: TrustedExecutable, deadline: Instant) -> Option<Self> {
+    #[cfg(debug_assertions)]
+    pub(crate) fn compositor_pid(&self) -> Option<rustix::process::Pid> {
+        Some(
+            rustix::net::sockopt::socket_peercred(&self.0.as_ref()?.peer)
+                .ok()?
+                .pid,
+        )
+    }
+
+    pub(crate) async fn open(
+        socket: &Path,
+        compositor: TrustedExecutable,
+        deadline: Instant,
+    ) -> Option<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let request = ShowActivity {
             version: VERSION,

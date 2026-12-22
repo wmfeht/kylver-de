@@ -1,5 +1,11 @@
 // SPDX-License-Identifier: MIT
 
+#[cfg(debug_assertions)]
+mod demo;
+
+#[cfg(debug_assertions)]
+pub use demo::deliver_audio_demo;
+
 use std::future::poll_fn;
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::MetadataExt;
@@ -102,31 +108,64 @@ impl Shell {
         (peer.identity == (installed.dev(), installed.ino())).then_some(Self { owner, peer })
     }
 
-    async fn inspect(&self, connection: &Connection, socket: &UnixStream) -> Option<bool> {
+    async fn call<T: serde::Serialize + zbus::zvariant::DynamicType>(
+        &self,
+        connection: &Connection,
+        method: &str,
+        args: &T,
+    ) -> Option<zbus::Message> {
         // Never send a descriptor to a movable well-known name.
         let reply = connection
-            .call_method(
-                Some(&self.owner),
-                PATH,
-                Some(NAME),
-                "RequestAudioInspection",
-                &Fd::from(socket.as_fd()),
-            )
+            .call_method(Some(&self.owner), PATH, Some(NAME), method, args)
             .await
             .ok()?;
-        if reply.header().sender()?.as_str() != self.owner.as_str() {
-            return None;
-        }
-        reply.body().deserialize().ok()
+        (reply.header().sender()?.as_str() == self.owner.as_str()).then_some(reply)
     }
 }
 
-async fn ask(
+struct Channel<'a> {
+    socket: &'a UnixStream,
+    client: Peer,
+    shell: Shell,
+    bus: DBusProxy<'a>,
+    deadline: Instant,
+}
+
+impl Channel<'_> {
+    fn current(&self) -> bool {
+        Instant::now() < self.deadline
+            && self.client.current()
+            && self.shell.peer.current()
+            && quiet(self.socket, PollFlags::RDHUP)
+    }
+
+    async fn trusted(&self) -> bool {
+        owner(&self.bus).await.as_ref() == Some(&self.shell.owner) && self.current()
+    }
+
+    async fn prompt(&self, method: &str) -> Option<zbus::Message> {
+        if !self.trusted().await {
+            return None;
+        }
+        let reply = self
+            .shell
+            .call(
+                self.bus.inner().connection(),
+                method,
+                &Fd::from(self.socket.as_fd()),
+            )
+            .await?;
+        self.trusted().await.then_some(reply)
+    }
+}
+
+async fn authenticated<T>(
     address: Address,
     socket: &UnixStream,
     expected: &Path,
     deadline: Instant,
-) -> Option<bool> {
+    request: impl AsyncFnOnce(&Channel<'_>) -> Option<T>,
+) -> Option<T> {
     if !matches!(address.transport(), Transport::Unix(_)) {
         return None;
     }
@@ -138,24 +177,18 @@ async fn ask(
         .await
         .ok()?;
     let shell = Shell::resolve(&bus, expected).await?;
-    let valid = || {
-        Instant::now() < deadline
-            && client.current()
-            && shell.peer.current()
-            && quiet(socket, PollFlags::RDHUP)
-    };
-    let request = async {
-        if owner(&bus).await? != shell.owner || !valid() {
-            return None;
-        }
-        let approved = shell.inspect(&connection, socket).await?;
-        Some(approved && owner(&bus).await? == shell.owner && valid())
+    let channel = Channel {
+        socket,
+        client,
+        shell,
+        bus,
+        deadline,
     };
     tokio::select! {
         biased;
         _ = poll_fn(|cx| std::pin::Pin::new(&mut changes).poll_next(cx)) => None,
-        () = async { while valid() { sleep(Duration::from_millis(50)).await; } } => None,
-        result = request => result,
+        () = async { while channel.current() { sleep(Duration::from_millis(50)).await; } } => None,
+        result = request(&channel) => result,
     }
 }
 
@@ -166,10 +199,16 @@ async fn bounded(
     deadline: Instant,
 ) -> bool {
     let deadline = deadline.min(Instant::now() + PROMPT_LIMIT);
-    matches!(
-        timeout_at(deadline.into(), ask(address, socket, expected, deadline)).await,
-        Ok(Some(true))
-    ) && Instant::now() < deadline
+    let request = authenticated(address, socket, expected, deadline, async |channel| {
+        channel
+            .prompt("RequestAudioInspection")
+            .await?
+            .body()
+            .deserialize::<bool>()
+            .ok()
+    });
+    matches!(timeout_at(deadline.into(), request).await, Ok(Some(true)))
+        && Instant::now() < deadline
 }
 
 pub async fn request_audio_inspection(client: &UnixStream, deadline: Instant) -> bool {

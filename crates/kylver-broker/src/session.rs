@@ -19,7 +19,16 @@ static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
 const HISTORY_LIMIT: usize = 256;
 const MAX_STRENGTH: OutcomeStrength = OutcomeStrength::Accepted;
 
+#[cfg(debug_assertions)]
+enum Demo {
+    Disabled,
+    Offered,
+    Requested(String),
+}
+
 pub struct Session {
+    #[cfg(debug_assertions)]
+    demo: Demo,
     reserved: Option<String>,
     proof: Option<crate::sandbox::Proof>,
     deadline: Instant,
@@ -32,6 +41,8 @@ pub struct Session {
 impl Session {
     pub fn new(deadline: Instant) -> Self {
         Self {
+            #[cfg(debug_assertions)]
+            demo: Demo::Disabled,
             reserved: None,
             proof: None,
             deadline,
@@ -40,6 +51,41 @@ impl Session {
             journal: false,
             history: HashMap::new(),
         }
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn audio_demo(deadline: Instant) -> Self {
+        Self {
+            demo: Demo::Offered,
+            ..Self::new(deadline)
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn take_audio_request(&mut self, value: &Value) -> Option<(Value, String)> {
+        use kylver_protocol::automation::command::{AudioScope, Scope, Subject};
+
+        if !matches!(self.demo, Demo::Requested(_)) || self.expired() {
+            return None;
+        }
+        let request = Request::deserialize(value).ok()?;
+        if request.args.len() != 1 {
+            return None;
+        }
+        let typed = request.decode(Environment::Live, MAX_STRENGTH).ok()?;
+        let Command::UiInspect(inspect) = typed.command else {
+            return None;
+        };
+        let Subject::Scope {
+            scope: Scope::Audio(AudioScope::DefaultOutput),
+        } = inspect.subject
+        else {
+            return None;
+        };
+        let Demo::Requested(name) = std::mem::replace(&mut self.demo, Demo::Disabled) else {
+            return None;
+        };
+        Some((typed.id, name))
     }
 
     pub fn reserved(deadline: Instant, id: String, proof: Option<crate::sandbox::Proof>) -> Self {
@@ -125,17 +171,26 @@ impl Session {
         self.opened = true;
         self.dry_run = hello.dry_run;
         self.journal = hello.journal;
+        let session = self.reserved.clone().unwrap_or_else(|| {
+            format!(
+                "s{}-{}",
+                std::process::id(),
+                NEXT_SESSION.fetch_add(1, Ordering::Relaxed)
+            )
+        });
+        #[cfg(debug_assertions)]
+        if matches!(self.demo, Demo::Offered)
+            && !hello.journal
+            && !hello.dry_run
+            && hello.request == ["audio.inspect"]
+        {
+            self.demo = Demo::Requested(session.clone());
+        }
         success(
             id,
             Hello {
                 version: VERSION,
-                session: self.reserved.clone().unwrap_or_else(|| {
-                    format!(
-                        "s{}-{}",
-                        std::process::id(),
-                        NEXT_SESSION.fetch_add(1, Ordering::Relaxed)
-                    )
-                }),
+                session,
                 environment: Environment::Live,
                 timing: Timing::Realtime,
                 isolation: self.isolation(),
@@ -253,5 +308,50 @@ mod tests {
         let reply = session.dispatch(json!({"id":2,"op":"doctor.automation"}));
         assert_eq!(reply.error.expect("expired").code, ErrorCode::Revoked);
         assert!(reply.fields.is_empty());
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn audio_demo_arms_one_exact_request_only_after_opt_in() {
+        let deadline = Instant::now() + crate::SESSION_LIFETIME;
+        let hello = json!({"id":1,"op":"hello","version":1,"request":["audio.inspect"]});
+        let inspect = json!({"id":2,"op":"ui.inspect","scope":"audio.default_output"});
+        for mut session in [
+            Session::new(deadline),
+            Session::reserved(deadline, "s".into(), None),
+        ] {
+            assert!(session.dispatch(hello.clone()).ok);
+            assert!(session.take_audio_request(&inspect).is_none());
+        }
+        for (key, value) in [
+            ("journal", json!(true)),
+            ("dry_run", json!(true)),
+            ("request", json!(["audio.inspect", "inspect"])),
+            ("request", json!([])),
+        ] {
+            let mut session = Session::audio_demo(deadline);
+            let mut request = hello.clone();
+            request[key] = value;
+            assert!(session.dispatch(request).ok);
+            assert!(session.take_audio_request(&inspect).is_none());
+        }
+        let mut session = Session::audio_demo(deadline);
+        assert!(session.take_audio_request(&inspect).is_none());
+        let reply = session.dispatch(hello);
+        assert_eq!(reply.fields["granted"], json!([]));
+        for invalid in [
+            json!({"id":2,"op":"ui.inspect","scope":"audio.default_output","depth":1}),
+            json!({"id":2,"op":"ui.inspect","scope":"bar"}),
+            json!({"id":2,"op":"desktop.snapshot","scope":"audio.default_output"}),
+            json!({"id":null,"op":"ui.inspect","scope":"audio.default_output"}),
+        ] {
+            assert!(session.take_audio_request(&invalid).is_none());
+            assert!(!session.dispatch(invalid).ok);
+        }
+        let (id, name) = session.take_audio_request(&inspect).expect("one attempt");
+        assert_eq!(id, 2);
+        assert_eq!(reply.fields["session"], name);
+        assert!(session.take_audio_request(&inspect).is_none());
+        assert!(!session.dispatch(inspect).ok);
     }
 }

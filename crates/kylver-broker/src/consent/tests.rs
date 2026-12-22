@@ -30,10 +30,10 @@ impl Service {
     }
 }
 
-struct Bus {
+pub(super) struct Bus {
     child: Child,
-    address: Address,
-    dir: tempfile::TempDir,
+    pub(super) address: Address,
+    pub(super) dir: tempfile::TempDir,
 }
 
 impl Drop for Bus {
@@ -44,7 +44,7 @@ impl Drop for Bus {
 }
 
 impl Bus {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let dir = tempfile::tempdir().expect("private bus");
         let mut child = Command::new("dbus-daemon")
             .args(["--session", "--nofork", "--print-address=1"])
@@ -80,7 +80,7 @@ impl Bus {
         (conn, rx)
     }
 
-    fn pair(&self) -> (UnixStream, UnixStream) {
+    pub(super) fn pair(&self) -> (UnixStream, UnixStream) {
         let path = self.dir.path().join("client");
         let listener = UnixListener::bind(&path).expect("bind");
         let peer = UnixStream::connect(&path).expect("connect");

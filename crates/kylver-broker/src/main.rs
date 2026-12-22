@@ -34,11 +34,13 @@ const USAGE: &str = "usage: kylver-broker [--clear-journal | \
 fn main() -> Result<()> {
     let args: Vec<_> = env::args_os().skip(1).collect();
     match args.as_slice() {
-        [] => {}
-        [flag] if flag == "--clear-journal" => return journal::clear(),
-        [flag] if flag == "--check-decisions" => return decisions_config::check(None),
+        [] => listen(Session::new),
+        #[cfg(debug_assertions)]
+        [flag] if flag == "--demo-audio-inspection" => listen(Session::audio_demo),
+        [flag] if flag == "--clear-journal" => journal::clear(),
+        [flag] if flag == "--check-decisions" => decisions_config::check(None),
         [flag, option, path] if flag == "--check-decisions" && option == "--decisions-config" => {
-            return decisions_config::check(Some(Path::new(path)));
+            decisions_config::check(Some(Path::new(path)))
         }
         [flag, socket, consent, rest @ ..]
             if flag == "--decisions-socket" && consent == "--allow-remote-decisions" =>
@@ -48,14 +50,19 @@ fn main() -> Result<()> {
                 [option, path] if option == "--decisions-config" => Some(Path::new(path)),
                 _ => anyhow::bail!(USAGE),
             };
-            return decisions::run(Path::new(socket), config);
+            decisions::run(Path::new(socket), config)
         }
         [flag] if flag == "--help" => {
             println!("{USAGE}");
-            return Ok(());
+            #[cfg(debug_assertions)]
+            println!("       kylver-broker --demo-audio-inspection");
+            Ok(())
         }
         _ => anyhow::bail!(USAGE),
     }
+}
+
+fn listen(new_session: fn(Instant) -> Session) -> Result<()> {
     let runtime =
         PathBuf::from(env::var_os("XDG_RUNTIME_DIR").context("missing runtime directory")?);
     private_directory(&runtime)?;
@@ -69,7 +76,8 @@ fn main() -> Result<()> {
         let guard = slots.clone();
         std::thread::Builder::new().spawn(move || {
             let _slot = guard;
-            let _ = serve(stream);
+            let deadline = Instant::now() + SESSION_LIFETIME;
+            let _ = serve_session(&stream, deadline, new_session(deadline), None);
         })?;
     }
     Ok(())
@@ -107,11 +115,6 @@ impl Read for Reader<'_> {
     }
 }
 
-fn serve(stream: UnixStream) -> Result<()> {
-    let deadline = Instant::now() + SESSION_LIFETIME;
-    serve_session(&stream, deadline, Session::new(deadline), None)
-}
-
 fn serve_session(
     mut stream: &UnixStream,
     deadline: Instant,
@@ -135,6 +138,13 @@ fn serve_session(
             Ok(Some(value)) => {
                 if let Some(launcher) = owner {
                     sandbox::check_owner(launcher)?;
+                }
+                #[cfg(debug_assertions)]
+                if owner.is_none()
+                    && let Some((id, name)) = session.take_audio_request(&value)
+                    && kylver_broker::consent::deliver_audio_demo(stream, name, id, deadline)?
+                {
+                    continue;
                 }
                 session.dispatch(value)
             }
