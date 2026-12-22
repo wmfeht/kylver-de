@@ -328,8 +328,13 @@ fn map_path_b_linear(rgb_in: vec3<f32>, c: QuadColorUniforms) -> vec3<f32> {
     let black_off = c.params_b.x;
     let midtone_gamma = c.params_a.y;
     let has_b4 = black_off != 0.0 || midtone_gamma != 1.0;
-    let compress_scale = select(target_peak, max(c.params_c.x, 80.0), output_is_sdr && calibrated_sdr_linear);
-    if (has_b4 || !output_is_sdr || calibrated_sdr_linear) {
+    let has_b5 = c.params_a.w != 1.0;
+    let compress_scale = select(
+        target_peak,
+        max(c.params_c.x, 80.0),
+        output_is_sdr && (calibrated_sdr_linear || (has_b5 && !has_b4)),
+    );
+    if (has_b4 || has_b5 || !output_is_sdr || calibrated_sdr_linear) {
         rgb = compress_negative_to_bt2020(rgb, compress_scale, is_relative, unclipped);
     }
     if (has_b4) {
@@ -352,7 +357,7 @@ fn map_path_b_linear(rgb_in: vec3<f32>, c: QuadColorUniforms) -> vec3<f32> {
     }
 
     // Step B5: linear BT.2020 saturation.
-    if (c.params_a.w != 1.0) {
+    if (has_b5) {
         let y_b5 = dot(rgb, BT2020_LUMA);
         rgb = max(mix(vec3<f32>(y_b5), rgb, c.params_a.w), vec3<f32>(0.0));
     }
