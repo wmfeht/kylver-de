@@ -84,7 +84,7 @@ flowchart TD
 
 These items live strictly in Layer 0 (`kylver-tokens`, `kylver-protocol`, `kylver-core`) and form the initial parallel fan-out.
 
-- [ ] **Cube 3D LUT parser and perceptual delta-E math**
+- [x] **Cube 3D LUT parser and perceptual delta-E math**
   - **Branch:** `hdr/cube-lut-and-delta-e`
   - **Depends on:** None
   - **Parallelizable with:** `hdr/core-colorimetry-math`, `hdr/calibration-tokens-and-ipc`
