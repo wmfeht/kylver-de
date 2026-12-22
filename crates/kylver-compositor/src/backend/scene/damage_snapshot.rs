@@ -650,7 +650,7 @@ fn push_surface_tree_damage(
 
 fn push_popup_elements(input: &DamageSnapshotInput<'_>, out: &mut Vec<TrackedDamageElement>) {
     for item in input.ordered_windows {
-        if item.outgoing {
+        if item.outgoing || item.pose.projected_corners().is_none() {
             continue;
         }
         let Some(ManagedWindow::Wayland(toplevel)) = input.state.windows.get(&item.id) else {
@@ -662,21 +662,15 @@ fn push_popup_elements(input: &DamageSnapshotInput<'_>, out: &mut Vec<TrackedDam
             .filter(|(_, pending)| pending.is_some())
             .map(|(ssd_spec, _)| input.ssd_metrics.insets(ssd_spec.style, ssd_spec.state))
             .unwrap_or(SsdInsets::ZERO);
-        let content_rect = insets.content_rect(item.pose.rect);
-        let win_x = content_rect.x.round() as i32;
-        let win_y = content_rect.y.round() as i32;
         for (popup, popup_loc) in PopupManager::popups_for_surface(toplevel.wl_surface()) {
-            let popup_geo_loc = popup.geometry().loc;
-            let (anchor_x, anchor_y) = item
-                .pose
-                .project_point(
-                    insets.left + popup_loc.x as f32,
-                    insets.top + popup_loc.y as f32,
-                )
-                .map_or((win_x + popup_loc.x, win_y + popup_loc.y), |(sx, sy)| {
-                    (sx.round() as i32, sy.round() as i32)
-                });
-            let origin = (anchor_x - popup_geo_loc.x, anchor_y - popup_geo_loc.y);
+            let Some(origin) = super::render_windows::project_popup_origin(
+                &item.pose,
+                insets,
+                popup_loc,
+                popup.geometry().loc,
+            ) else {
+                continue;
+            };
             let _ = push_surface_tree_damage(
                 input,
                 (popup.wl_surface(), origin, item.pose.opacity, Some(item.id)),

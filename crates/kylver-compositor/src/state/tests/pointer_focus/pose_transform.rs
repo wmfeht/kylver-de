@@ -12,7 +12,9 @@ use wayland_client::{
         wl_subcompositor, wl_subsurface, wl_surface, wl_touch,
     },
 };
-use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+use wayland_protocols::xdg::shell::client::{
+    xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base,
+};
 
 const POSE_TEST_MANIFEST: &str = r#"
 id = "kylver.test_pose"
@@ -176,6 +178,8 @@ wayland_client::delegate_noop!(PoseClient: ignore wl_surface::WlSurface);
 wayland_client::delegate_noop!(PoseClient: ignore wl_subcompositor::WlSubcompositor);
 wayland_client::delegate_noop!(PoseClient: ignore wl_subsurface::WlSubsurface);
 wayland_client::delegate_noop!(PoseClient: ignore xdg_toplevel::XdgToplevel);
+wayland_client::delegate_noop!(PoseClient: ignore xdg_popup::XdgPopup);
+wayland_client::delegate_noop!(PoseClient: ignore xdg_positioner::XdgPositioner);
 wayland_client::delegate_noop!(PoseClient: ignore wl_seat::WlSeat);
 dispatch_event!(PoseClient, xdg_wm_base::XdgWmBase, |_, wm, event, _| pong(
     wm, event
@@ -627,4 +631,90 @@ fn near_plane_crossing_3d_pose_rejects_pointer_hit_testing() {
             .surface_under_point((400.0, 250.0).into())
             .is_none()
     );
+}
+
+fn attach_test_popup(
+    fix: &mut PoseFixture,
+    size: (i32, i32),
+) -> (
+    wl_surface::WlSurface,
+    xdg_surface::XdgSurface,
+    xdg_positioner::XdgPositioner,
+    xdg_popup::XdgPopup,
+    wl_shm_pool::WlShmPool,
+    wl_buffer::WlBuffer,
+) {
+    let qh = fix.client.handle();
+    let popup_surface = fix
+        .client
+        .data
+        .globals
+        .compositor
+        .as_ref()
+        .expect("wl_compositor")
+        .create_surface(&qh, ());
+    let wm_base = fix.client.data.globals.wm_base();
+    let popup_xdg = wm_base.get_xdg_surface(&popup_surface, &qh, ());
+    let positioner = wm_base.create_positioner(&qh, ());
+    positioner.set_size(size.0, size.1);
+    positioner.set_anchor_rect(0, 0, 10, 10);
+    let popup = popup_xdg.get_popup(Some(&fix.window.xdg), &positioner, &qh, ());
+    popup_surface.commit();
+    fix.pump();
+    let (pool, buffer) = fix.client.data.globals.buffer(&qh, c"pose-popup", size);
+    popup_surface.attach(Some(&buffer), 0, 0);
+    popup_surface.damage_buffer(0, 0, size.0, size.1);
+    popup_surface.commit();
+    fix.pump();
+    (popup_surface, popup_xdg, positioner, popup, pool, buffer)
+}
+
+#[test]
+fn degenerate_and_near_plane_3d_poses_reject_popup_hit_testing() {
+    let mut fix = PoseFixture::new("kylver-pose-popup-reject-test");
+    let (popup_surface, _popup_xdg, _positioner, _popup, _pool, _buffer) =
+        attach_test_popup(&mut fix, (120, 80));
+
+    let mut tilted = BTreeMap::new();
+    tilted.insert("x".to_owned(), LayoutValue::Float(100.0));
+    tilted.insert("y".to_owned(), LayoutValue::Float(100.0));
+    tilted.insert("width".to_owned(), LayoutValue::Float(600.0));
+    tilted.insert("height".to_owned(), LayoutValue::Float(300.0));
+    tilted.insert("scale".to_owned(), LayoutValue::Float(1.0));
+    tilted.insert("rotate_y".to_owned(), LayoutValue::Float(0.25));
+    tilted.insert("perspective".to_owned(), LayoutValue::Float(800.0));
+    fix.set_pose(tilted);
+    let (px, py) = fix
+        .pose()
+        .project_point(0.0, 0.0)
+        .expect("valid popup anchor");
+    fix.state
+        .apply_pointer_motion((f64::from(px) + 10.0, f64::from(py) + 10.0).into(), 10);
+    fix.pump();
+    assert_eq!(
+        fix.client.data.pointer_surface.as_ref(),
+        Some(&popup_surface.id()),
+        "popup on valid 3D pose must be hittable"
+    );
+
+    let rejected = [
+        ("near-plane", 1.1_f32, 200.0_f32),
+        ("edge-on", std::f32::consts::FRAC_PI_2, 800.0_f32),
+    ];
+    for (label, rotate_y, perspective) in rejected {
+        let mut pose_args = BTreeMap::new();
+        pose_args.insert("rotate_y".to_owned(), LayoutValue::Float(rotate_y.into()));
+        pose_args.insert(
+            "perspective".to_owned(),
+            LayoutValue::Float(perspective.into()),
+        );
+        fix.set_pose(pose_args);
+        assert_eq!(fix.pose().projected_corners(), None);
+        for pt in [(110.0, 110.0), (410.0, 260.0)] {
+            assert!(
+                fix.state.surface_under_point(pt.into()).is_none(),
+                "popup hit-test must reject {label} parent pose at {pt:?}"
+            );
+        }
+    }
 }

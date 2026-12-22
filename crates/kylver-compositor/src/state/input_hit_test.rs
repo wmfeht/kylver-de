@@ -444,18 +444,23 @@ impl KylverState {
             .core
             .window(win_id)
             .and_then(|w| self.active_window_visual_pose_ref(w, sliding));
+        if visual_pose.is_some_and(|(pose, _, _)| pose.projected_corners().is_none()) {
+            return None;
+        }
         let popups: Vec<_> = PopupManager::popups_for_surface(toplevel.wl_surface()).collect();
         for (popup, popup_loc) in popups.into_iter().rev() {
             let popup_geo_loc = popup.geometry().loc;
             let (anchor_x, anchor_y) = if let Some((pose, ox, oy)) = visual_pose {
-                projected_popup_anchor_origin(
-                    pose,
+                let Some((sx, sy)) = pose.project_point_with_offset(
                     (ox, oy),
                     (
                         insets.left + popup_loc.x as f32,
                         insets.top + popup_loc.y as f32,
                     ),
-                )
+                ) else {
+                    continue;
+                };
+                (sx.round() as i32, sy.round() as i32)
             } else {
                 (
                     (win_origin.0 + insets.left).round() as i32 + popup_loc.x,

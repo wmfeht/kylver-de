@@ -211,6 +211,10 @@ impl ShmGlobals {
         self.seat.as_ref().expect("wl_seat")
     }
 
+    pub fn wm_base(&self) -> &XdgWmBase {
+        self.wm_base.as_ref().expect("xdg_wm_base")
+    }
+
     pub fn window<C>(&self, qh: &QueueHandle<C>) -> TestWindow
     where
         C: Dispatch<WlSurface, ()> + Dispatch<XdgSurface, ()> + Dispatch<XdgToplevel, ()> + 'static,

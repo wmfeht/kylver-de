@@ -765,7 +765,7 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
             return;
         }
         for item in ordered_windows {
-            if item.outgoing {
+            if item.outgoing || item.pose.projected_corners().is_none() {
                 continue;
             }
             let Some(ManagedWindow::Wayland(toplevel)) = self.state.windows.get(&item.id) else {
@@ -777,26 +777,16 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
                 .filter(|(_, pending)| pending.is_some())
                 .map(|(spec, _)| self.ssd_metrics.insets(spec.style, spec.state))
                 .unwrap_or(SsdInsets::ZERO);
-            let content_rect = insets.content_rect(item.pose.rect);
-            let win_x = content_rect.x.round() as i32;
-            let win_y = content_rect.y.round() as i32;
             for (popup, popup_loc) in PopupManager::popups_for_surface(toplevel.wl_surface()) {
-                let popup_geo_loc = popup.geometry().loc;
-                let (anchor_x, anchor_y) = item
-                    .pose
-                    .project_point(
-                        insets.left + popup_loc.x as f32,
-                        insets.top + popup_loc.y as f32,
-                    )
-                    .map_or((win_x + popup_loc.x, win_y + popup_loc.y), |(sx, sy)| {
-                        (sx.round() as i32, sy.round() as i32)
-                    });
-                let px = anchor_x - popup_geo_loc.x;
-                let py = anchor_y - popup_geo_loc.y;
+                let Some(origin) =
+                    project_popup_origin(&item.pose, insets, popup_loc, popup.geometry().loc)
+                else {
+                    continue;
+                };
                 push_surface_tree_items_with_hdr(
                     items,
                     popup.wl_surface(),
-                    ((px, py), item.pose.opacity),
+                    (origin, item.pose.opacity),
                     self.synced,
                     (self.hdr_ctx, self.state, Some(item.id)),
                 );
@@ -860,6 +850,22 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
             self.emit_single_override_redirect(items, or_win);
         }
     }
+}
+
+pub(super) fn project_popup_origin(
+    pose: &WindowPose,
+    insets: SsdInsets,
+    popup_loc: Point<i32, Logical>,
+    popup_geo_loc: Point<i32, Logical>,
+) -> Option<(i32, i32)> {
+    let (sx, sy) = pose.project_point(
+        insets.left + popup_loc.x as f32,
+        insets.top + popup_loc.y as f32,
+    )?;
+    Some((
+        sx.round() as i32 - popup_geo_loc.x,
+        sy.round() as i32 - popup_geo_loc.y,
+    ))
 }
 
 fn compute_deco_radius(
