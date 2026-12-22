@@ -73,7 +73,7 @@ run_session() {
         XDG_RUNTIME_DIR="$tmp/run" DBUS_SYSTEM_BUS_ADDRESS="unix:path=$tmp/no-system-bus" \
         PIPEWIRE_RUNTIME_DIR="$tmp/run" PULSE_SERVER="unix:$tmp/no-pulse" \
         KYLVER_SOCKET="$tmp/run/control.sock" RUST_LOG=info NO_COLOR=1 \
-        timeout --kill-after=4s 45s dbus-run-session -- bash -s -- "$mode" "$backend" "${host_env[@]}" <<'SESSION'
+        dbus-run-session -- timeout --kill-after=4s 45s bash -s -- "$mode" "$backend" "${host_env[@]}" <<'SESSION'
 # SPDX-License-Identifier: MIT
 set -euo pipefail
 mode=$1
@@ -86,7 +86,14 @@ env "$@" KYLVER_TEST_PANEL_INSPECTION=1 KYLVER_SHELL_BIN="$HOME/bin/demo-shell" 
 host=$!
 kylver-broker --demo-panel-inspection >broker.log 2>&1 &
 broker=$!
-trap 'kill "$broker" "$host" 2>/dev/null || true; wait || true' EXIT
+cleanup() {
+    # Keep timeout's monitored shell alive until all children exit or the group is killed.
+    trap '' TERM
+    kill "$broker" "$host" 2>/dev/null || true
+    wait || true
+}
+trap cleanup EXIT
+trap 'exit 143' TERM
 python3 -I -u verify.py "$mode" "$backend"
 SESSION
 }
