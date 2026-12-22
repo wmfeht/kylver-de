@@ -13,6 +13,21 @@ use super::{HeadlessControl, HeadlessHandle, LoopData};
 use crate::{focus::FocusTarget, state::KylverState};
 
 impl HeadlessHandle {
+    pub fn capture_window(
+        &self,
+        window: WindowId,
+        revision: u64,
+    ) -> anyhow::Result<Option<(u64, image::RgbaImage)>> {
+        self.request(
+            |reply| HeadlessControl::CaptureWindow {
+                window,
+                revision,
+                reply,
+            },
+            "headless compositor exited during window capture",
+        )
+    }
+
     pub fn send_window_keys(
         &self,
         window: WindowId,
@@ -64,7 +79,7 @@ fn scene_ready(scene: &CompositorSnapshot, window_id: u64, revision: u64) -> boo
         && scene
             .windows
             .iter()
-            .any(|w| w.id == window_id && w.focused && !w.stashed)
+            .any(|w| w.id == window_id && w.focused && !w.stashed && !w.settling)
 }
 
 fn keyboard_ready(state: &KylverState, window: WindowId) -> bool {
@@ -86,6 +101,23 @@ fn keyboard_ready(state: &KylverState, window: WindowId) -> bool {
 }
 
 impl LoopData {
+    pub(super) fn capture_window(
+        &self,
+        window: WindowId,
+        revision: u64,
+    ) -> Option<(u64, image::RgbaImage)> {
+        if self.state.capture_blocked()
+            || self.state.track_renderer_buffers
+            || !scene_ready(&self.state.compositor_snapshot(), window.0, revision)
+            || !keyboard_ready(&self.state, window)
+        {
+            return None;
+        }
+        let surface = self.state.windows.get(&window)?.as_wayland()?.wl_surface();
+        let pixels = crate::backend::scene::headless_surface_pixels(surface)?;
+        Some((crate::state::surface_content_commit_seq(surface), pixels))
+    }
+
     pub(super) fn target_keys(
         &mut self,
         window: WindowId,

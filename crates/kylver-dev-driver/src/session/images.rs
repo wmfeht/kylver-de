@@ -16,9 +16,9 @@ use serde_json::{Value, json};
 
 use super::{Code, Op, Response, Session};
 use annotation::Annotation;
-pub(super) use delivery::modes;
+pub(crate) use delivery::modes;
 
-pub(super) enum Failure {
+pub(crate) enum Failure {
     Code(Code),
     Size { bytes: usize, limit: usize },
 }
@@ -61,7 +61,7 @@ struct Options {
 }
 
 #[derive(Default)]
-pub(super) struct Store {
+pub(crate) struct Store {
     serial: u64,
     current: Option<Capture>,
     delivery: delivery::DeliveryStore,
@@ -169,20 +169,13 @@ impl Session {
             return Err(Code::NotFound);
         }
         let image = self.desktop.pixels().map_err(|_| Code::Unavailable)?;
-        let Some(region) = opts.region_px else {
-            return Ok((image, [0; 2]));
-        };
-        let size = image.dimensions().into();
-        let mapper = CoordinateMapper::new([0., 0.], 120, Transform::Normal, size, size)
-            .ok_or(Code::InvalidArgument)?;
-        let [x, y, w, h] = mapper.native_region(region).ok_or(Code::InvalidArgument)?;
-        Ok((imageops::crop_imm(&image, x, y, w, h).to_image(), [x, y]))
+        crop_native(image, opts.region_px)
     }
 
     pub(super) fn image(&mut self, op: Op, args: Value) -> Result<Value, Failure> {
         self.require("capture")?;
         if op == Op::ImageRead {
-            return self.images.delivery.read(args).map_err(Into::into);
+            return self.images.read(args).map_err(Into::into);
         }
         if let Some(mode) = args.get("delivery")
             && Delivery::deserialize(mode).is_err()
@@ -195,18 +188,9 @@ impl Session {
         }
         let (native, offset) = self.source(op, &opts)?;
         let (origin, scale_120, frame_id) = self.desktop.image_geometry();
-        self.images.serial += 1;
-        let id = format!("c{}-{}", self.id, self.images.serial);
-        let mut capture = Capture {
-            id: id.clone(),
-            revision: self.revision,
-            frame_id,
-            created: Instant::now(),
-            native,
-            offset,
-            preview: [0; 2],
-            targets: Vec::new(),
-        };
+        let mut capture =
+            self.images
+                .next_capture(&self.id, self.revision, frame_id, native, offset);
         let mut rendered = capture.preview_image(opts.max_width_px);
         let scale = f64::from(scale_120) / 120.;
         let marks = if let Some(annotation) = opts.annotate {
@@ -220,6 +204,115 @@ impl Session {
         } else {
             None
         };
+        let result = self.images.deliver(
+            &capture,
+            rendered,
+            DeliveryOptions {
+                surface: self.desktop.surface(),
+                origin,
+                scale_120,
+                parent: opts.capture,
+                mode: opts.delivery,
+                marks,
+            },
+        )?;
+        self.images.current = Some(capture);
+        Ok(result)
+    }
+}
+
+fn crop_native(image: RgbaImage, region: Option<[u32; 4]>) -> Result<(RgbaImage, [u32; 2]), Code> {
+    let Some(region) = region else {
+        return Ok((image, [0; 2]));
+    };
+    let size = image.dimensions().into();
+    let mapper = CoordinateMapper::new([0., 0.], 120, Transform::Normal, size, size)
+        .ok_or(Code::InvalidArgument)?;
+    let [x, y, w, h] = mapper.native_region(region).ok_or(Code::InvalidArgument)?;
+    Ok((imageops::crop_imm(&image, x, y, w, h).to_image(), [x, y]))
+}
+
+struct DeliveryOptions {
+    surface: String,
+    origin: [f64; 2],
+    scale_120: u32,
+    parent: Option<String>,
+    mode: Delivery,
+    marks: Option<Value>,
+}
+
+impl Store {
+    fn next_capture(
+        &mut self,
+        scope: &str,
+        revision: u64,
+        frame_id: u64,
+        native: RgbaImage,
+        offset: [u32; 2],
+    ) -> Capture {
+        self.serial += 1;
+        Capture {
+            id: format!("c{scope}-{}", self.serial),
+            revision,
+            frame_id,
+            created: Instant::now(),
+            native,
+            offset,
+            preview: [0; 2],
+            targets: Vec::new(),
+        }
+    }
+
+    pub(crate) fn read(&mut self, args: Value) -> Response {
+        self.delivery.read(args)
+    }
+
+    pub(crate) fn window_image(
+        &mut self,
+        surface: String,
+        revision: u64,
+        frame_id: u64,
+        pixels: RgbaImage,
+        options: kylver_protocol::automation::command::Screenshot,
+    ) -> Result<Value, Failure> {
+        let (native, offset) = crop_native(pixels, options.region_px)?;
+        let mut capture = self.next_capture(&surface, revision, frame_id, native, offset);
+        let rendered = capture.preview_image(options.max_width_px.map(Into::into));
+        self.deliver(
+            &capture,
+            rendered,
+            DeliveryOptions {
+                surface,
+                origin: [0.; 2],
+                scale_120: 120,
+                parent: None,
+                mode: options.delivery,
+                marks: None,
+            },
+        )
+    }
+
+    fn deliver(
+        &mut self,
+        capture: &Capture,
+        rendered: RgbaImage,
+        options: DeliveryOptions,
+    ) -> Result<Value, Failure> {
+        let DeliveryOptions {
+            surface,
+            origin,
+            scale_120,
+            parent,
+            mode,
+            marks,
+        } = options;
+        let scale = f64::from(scale_120) / 120.;
+        let Capture {
+            id,
+            frame_id,
+            offset,
+            ..
+        } = capture;
         let mut png = Cursor::new(Vec::new());
         rendered
             .write_to(&mut png, ImageFormat::Png)
@@ -227,36 +320,32 @@ impl Session {
         if let Some(map) = &marks {
             check_size(map)?;
         }
-        let result =
-            self.images
-                .delivery
-                .deliver(opts.delivery, &id, png.into_inner(), |descriptor| {
-                    let image = Image {
-                        capture: id.clone(),
-                        parent: opts.capture,
-                        frame_id,
-                        source_semantic_revision: self.revision,
-                        origin_logical: std::array::from_fn(|i| {
-                            origin[i] + f64::from(offset[i]) / scale
-                        }),
-                        scale_120,
-                        scale,
-                        transform: Transform::Normal,
-                        preview_scale: Some(
-                            f64::from(capture.preview[0]) / f64::from(capture.native.width()),
-                        ),
-                        size_px: rendered.dimensions().into(),
-                        image: descriptor,
-                    };
-                    let mut result = super::fields(image)?;
-                    result["surface"] = json!(self.desktop.surface());
-                    if let Some(marks) = marks {
-                        result["control_map"] = marks;
-                    }
-                    Ok(result)
-                })?;
-        self.images.current = Some(capture);
-        Ok(result)
+        self.delivery
+            .deliver(mode, id, png.into_inner(), |descriptor| {
+                let image = Image {
+                    capture: id.clone(),
+                    parent,
+                    frame_id: *frame_id,
+                    source_semantic_revision: capture.revision,
+                    origin_logical: std::array::from_fn(|i| {
+                        origin[i] + f64::from(offset[i]) / scale
+                    }),
+                    scale_120,
+                    scale,
+                    transform: Transform::Normal,
+                    preview_scale: Some(
+                        f64::from(capture.preview[0]) / f64::from(capture.native.width()),
+                    ),
+                    size_px: rendered.dimensions().into(),
+                    image: descriptor,
+                };
+                let mut result = super::fields(image)?;
+                result["surface"] = json!(surface);
+                if let Some(marks) = marks {
+                    result["control_map"] = marks;
+                }
+                Ok(result)
+            })
     }
 }
 
