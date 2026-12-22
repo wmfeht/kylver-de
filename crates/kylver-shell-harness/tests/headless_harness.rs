@@ -140,10 +140,14 @@ fn placed_stay_awake() -> HeadlessHarness {
 fn stay_awake_with_config(config: HarnessConfig) -> HeadlessHarness {
     let mut harness = HeadlessHarness::new(config).expect("initialize headless harness");
     let mut cfg = harness.hub().snapshot().config;
-    let mut layout = kylver_services::BarLayoutConfig::default_bundled();
     let id = "kylver.stay-awake";
-    layout.move_to_zone(id, kylver_services::BarZone::Right);
-    cfg.bar.layout = Some(layout);
+    cfg.bar.layout = Some(kylver_services::BarLayoutConfig {
+        left: Vec::new(),
+        center_begin: Vec::new(),
+        center: Vec::new(),
+        center_end: Vec::new(),
+        right: vec![id.to_owned()],
+    });
     harness.hub().set_config(cfg);
     harness.settle();
     assert!(harness.anchor_rect(id).is_some(), "missing static widget");
@@ -480,9 +484,13 @@ fn clicking_panel_extensions_opens_anchored_popup_within_viewport_and_escape_dis
     // `BarMode::StatusBar` renders Luau widgets placed in `Right`; move `kylver.capture` there
     // alongside `kylver.monitor` to verify both click-to-open and right-click panel toggle.
     let mut cfg = harness.hub().snapshot().config;
-    let mut layout = kylver_services::BarLayoutConfig::default_bundled();
-    layout.move_to_zone("kylver.capture", kylver_services::BarZone::Right);
-    cfg.bar.layout = Some(layout);
+    cfg.bar.layout = Some(kylver_services::BarLayoutConfig {
+        left: Vec::new(),
+        center_begin: Vec::new(),
+        center: Vec::new(),
+        center_end: Vec::new(),
+        right: vec!["kylver.capture".to_owned(), "kylver.monitor".to_owned()],
+    });
     harness.hub().set_config(cfg);
     harness.settle();
 

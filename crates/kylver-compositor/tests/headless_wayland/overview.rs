@@ -14,7 +14,7 @@ fn physical_ctrl_close_override_targets_overview_selection() {
     let harness = TestHarness::start_configured(
         Size::new(1280, 720),
         None,
-        Some("[bindings]\nwindow_close = \"Ctrl+X\"\n"),
+        Some("[bindings]\nwindow_close = \"Ctrl+X\"\noverview_toggle = \"Mod+O\"\n"),
     );
     let mut session = harness.connect();
     let window = session.map(1);

@@ -356,7 +356,7 @@ fn client_maximize_hidden_tiled_replies_subtract_ssd_from_saved_slot() {
 }
 
 fn bordered_desktop() -> Desktop {
-    let (display, mut state) = Desktop::start(
+    let (display, mut state, _tmp) = Desktop::start(
         "hidden-slot",
         Size::new(1600, 900),
         true,
@@ -364,7 +364,7 @@ fn bordered_desktop() -> Desktop {
     );
     // The built-in border reserves client space; Luau borders draw outside it.
     state.decoration_registry = kylver_luau::DecorationPluginRegistry::discover(Vec::new(), None);
-    Desktop::connect(display, state)
+    Desktop::connect(display, state, _tmp)
 }
 
 fn check_hidden_slot(mut desktop: Desktop) {
@@ -447,9 +447,9 @@ fn client_maximize_overview_cancel_corrects_acknowledged_fallback() {
 }
 
 fn tabbed_scroll() -> (Desktop, Toplevel, WindowId, Toplevel) {
-    let (display, state) =
+    let (display, state, _tmp) =
         Desktop::start("tabbed", Size::new(1600, 900), false, Some("kylver.scroll"));
-    let mut desktop = Desktop::connect(display, state);
+    let mut desktop = Desktop::connect(display, state, _tmp);
     let peer = desktop.app.toplevel();
     desktop.map(&peer, (640, 480));
     let tab = desktop.app.titled("active-tab");

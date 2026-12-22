@@ -302,7 +302,7 @@ pub(super) fn check_initial_text(server: &mut Server, renderer: &mut Renderer, t
 }
 
 pub(super) fn check_deferred_text(server: &mut Server, renderer: &mut Renderer, target: &Target) {
-    let Server { display, state } = server;
+    let Server { display, state, .. } = server;
     let deadline = Instant::now() + Duration::from_secs(2);
     while Instant::now() < deadline && !state.rune_surfaces.has_pending_commits() {
         display.dispatch_clients(state).expect("dispatch");

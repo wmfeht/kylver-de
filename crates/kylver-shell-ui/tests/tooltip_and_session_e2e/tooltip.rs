@@ -535,9 +535,13 @@ pub(super) fn exercise_hover_transitions() {
 fn mount_stay_awake() -> (TooltipHarness, LogicalRect) {
     let hub = ServiceHub::offline();
     let mut config = hub.snapshot().config;
-    let mut layout = kylver_services::BarLayoutConfig::default_bundled();
-    layout.add_to_zone(kylver_services::BarZone::Right, "kylver.stay-awake");
-    config.bar.layout = Some(layout);
+    config.bar.layout = Some(kylver_services::BarLayoutConfig {
+        left: Vec::new(),
+        center_begin: Vec::new(),
+        center: Vec::new(),
+        center_end: Vec::new(),
+        right: vec!["kylver.stay-awake".to_owned()],
+    });
     hub.set_config(config);
     let anchors = Arc::new(BarAnchorRegistry::new());
     let mut harness = TooltipHarness::mount(&bundled_extensions_dir(), &hub, &anchors);

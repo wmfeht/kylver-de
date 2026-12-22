@@ -5,6 +5,8 @@
 //! strict `x-kde-passwordManagerHint` secret non-persistence, bounded memory caps, and native
 //! screenshot-to-clipboard PNG publication without `wl-copy`.
 
+mod common;
+
 use std::{
     collections::HashMap,
     ffi::CString,
@@ -20,7 +22,7 @@ use std::{
 };
 
 use kylver_compositor::{
-    BackendKind, CompositorConfig, HeadlessHandle, ShellOwnershipMode,
+    HeadlessHandle,
     data_control::{
         MAX_PERSISTED_CLIPBOARD_BYTES, MAX_PERSISTED_MIME_BYTES, PASSWORD_MANAGER_HINT_MIME,
     },
@@ -191,14 +193,9 @@ type App = Peer<AppClient>;
 fn ext_and_wlr_data_control_receive_live_offers_and_serve_bytes_over_pipes() {
     let dir = tempfile::tempdir().expect("tempdir");
     let sock = dir.path().join("kylver-dc-live.sock");
-    let handle = spawn_headless(CompositorConfig {
-        backend: BackendKind::Headless,
-        socket_name: Some(sock.to_string_lossy().into_owned()),
-        initial_size: Size::new(1280, 720),
-        shell_ownership: ShellOwnershipMode::Disabled,
-        ..CompositorConfig::default()
-    })
-    .expect("spawn headless compositor");
+    let cfg = common::TestConfig::in_dir(dir.path()).with_socket_path(&sock);
+    let handle = spawn_headless(cfg.compositor_config(Size::new(1280, 720)))
+        .expect("spawn headless compositor");
 
     // 1. Connect normal Wayland app client, map a focused toplevel, and click it for a real serial.
     let owner_conn =
@@ -260,14 +257,9 @@ fn ext_and_wlr_data_control_receive_live_offers_and_serve_bytes_over_pipes() {
 fn clipboard_persists_across_owner_disconnect_and_respects_explicit_clear() {
     let dir = tempfile::tempdir().expect("tempdir");
     let sock = dir.path().join("kylver-dc-persist.sock");
-    let handle = spawn_headless(CompositorConfig {
-        backend: BackendKind::Headless,
-        socket_name: Some(sock.to_string_lossy().into_owned()),
-        initial_size: Size::new(1280, 720),
-        shell_ownership: ShellOwnershipMode::Disabled,
-        ..CompositorConfig::default()
-    })
-    .expect("spawn headless compositor");
+    let cfg = common::TestConfig::in_dir(dir.path()).with_socket_path(&sock);
+    let handle = spawn_headless(cfg.compositor_config(Size::new(1280, 720)))
+        .expect("spawn headless compositor");
 
     // Watcher stays connected across Client A's disconnect so we observe the promotion directly.
     let watch_conn = Connection::from_socket(
@@ -367,15 +359,11 @@ fn native_screenshot_to_clipboard_publishes_valid_png_to_ext_and_wl_data_device_
     let control_sock = dir.path().join("kylver-dc-shot-ctl.sock");
     let shot_path = dir.path().join("native-clip-shot.png");
 
-    let handle = spawn_headless(CompositorConfig {
-        backend: BackendKind::Headless,
-        socket_name: Some(sock.to_string_lossy().into_owned()),
-        initial_size: Size::new(1280, 720),
-        control_socket: Some(control_sock.clone()),
-        shell_ownership: ShellOwnershipMode::Disabled,
-        ..CompositorConfig::default()
-    })
-    .expect("spawn headless compositor");
+    let cfg = common::TestConfig::in_dir(dir.path())
+        .with_socket_path(&sock)
+        .with_control_socket(control_sock.clone());
+    let handle = spawn_headless(cfg.compositor_config(Size::new(1280, 720)))
+        .expect("spawn headless compositor");
 
     // 1. Connect trusted shell watcher (`kylver_shell_manager_v1` + `ext_data_control_v1`).
     let shell_stream = handle

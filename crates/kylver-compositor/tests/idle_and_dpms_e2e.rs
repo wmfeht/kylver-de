@@ -4,6 +4,7 @@
 //! workspace-scoped inhibition, DPMS off/on + wake-on-input, and `SleepInhibitCoordinator` /
 //! `LogindBridge` pre-suspend lock readiness gating.
 
+mod common;
 #[path = "lifecycle/dispatch.rs"]
 mod dispatch;
 
@@ -12,14 +13,12 @@ use std::{
     fs::File,
     io::Write,
     os::{fd::AsFd, unix::net::UnixStream},
-    path::Path,
     sync::Arc,
     thread,
     time::{Duration, Instant},
 };
 
 use kylver_compositor::{
-    BackendKind, CompositorConfig, ShellOwnershipMode,
     backend::nested::{
         NestedDpmsRenderAction, NestedInputAdapter, SsdButtonTracker, apply_nested_event_with_dpms,
         plan_nested_dpms_render,
@@ -270,21 +269,11 @@ fn wait_for_client(
 fn spawn_test_compositor(tmp: &TempDir, name: &str) -> kylver_compositor::HeadlessHandle {
     let wayland_sock = tmp.path().join(format!("{name}.sock"));
     let control_sock = tmp.path().join(format!("{name}-ctl.sock"));
-    let layouts_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../layouts");
-    let workflows_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../workflows");
+    let cfg = common::TestConfig::in_dir(tmp.path())
+        .with_socket_path(&wayland_sock)
+        .with_control_socket(control_sock);
 
-    spawn_headless(CompositorConfig {
-        backend: BackendKind::Headless,
-        socket_name: Some(wayland_sock.to_string_lossy().into_owned()),
-        initial_size: Size::new(1280, 720),
-        layouts_dir: Some(layouts_dir),
-        workflows_dir: Some(workflows_dir),
-        control_socket: Some(control_sock),
-        user_theme_path: Some(tmp.path().join("theme.toml")),
-        shell_ownership: ShellOwnershipMode::Disabled,
-        ..CompositorConfig::default()
-    })
-    .expect("spawn headless compositor")
+    spawn_headless(cfg.compositor_config(Size::new(1280, 720))).expect("spawn headless compositor")
 }
 
 // ---------------------------------------------------------------------------
@@ -523,24 +512,19 @@ fn check_redraw_pause(state: &mut KylverState, dpms: &mut DpmsController, t0: In
     );
 }
 
-fn test_display(name: &str) -> (Display<KylverState>, KylverState) {
+fn test_display(name: &str) -> (Display<KylverState>, KylverState, Option<TempDir>) {
     let display: Display<KylverState> = Display::new().expect("create Wayland display");
-    let state = KylverState::new(
-        display.handle(),
-        name.to_owned(),
-        Size::new(1280, 720),
-        true,
-        None,
-        None,
-        None,
-    )
-    .expect("init KylverState");
-    (display, state)
+    let cfg = common::TestConfig::new();
+    let (state, _tmp) = cfg
+        .with_renderer_buffers(true)
+        .new_state(display.handle(), name.to_owned(), Size::new(1280, 720))
+        .expect("init KylverState");
+    (display, state, _tmp)
 }
 
 fn check_nested_input_wake() {
     // Part B: Redraw pause plan + incoming pointer/key input wakes dpms_on == true.
-    let (_display, mut state) = test_display("kylver-dpms-wake-e2e");
+    let (_display, mut state, _tmp) = test_display("kylver-dpms-wake-e2e");
     let mut dpms = DpmsController::new();
     dpms.register_output("nested-0", OutputPowerState::On);
     let mut adapter = NestedInputAdapter::new(1280, 720, false);
@@ -757,7 +741,7 @@ fn connect_locker(display: &Display<KylverState>) -> Connection {
 
 #[test]
 fn sleep_inhibit_coordinator_holds_inhibitor_until_locked_secure_and_frame_submitted() {
-    let (mut display, mut state) = test_display("kylver-sleep-inhibit-e2e");
+    let (mut display, mut state, _tmp) = test_display("kylver-sleep-inhibit-e2e");
 
     // Offline LogindBridge degrades gracefully without panicking.
     let mut offline_bridge = LogindBridge::offline(LogindConfig::default());

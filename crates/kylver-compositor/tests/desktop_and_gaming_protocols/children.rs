@@ -46,11 +46,11 @@ fn open_children(
 }
 
 pub(super) fn preserve_workspace_focus() {
-    let (display, mut state) =
+    let (display, mut state, _tmp) =
         Desktop::start("wayland-child-ws-test", Size::new(1600, 900), false, None);
     state.dispatch(Action::SetTopInset(36));
 
-    let mut desktop = Desktop::connect(display, state);
+    let mut desktop = Desktop::connect(display, state, _tmp);
 
     // Map parent P on workspace 1 at an off-center floating rect so centering on P
     //    is clearly distinguishable from centering on workspace 2's usable area.
@@ -267,7 +267,7 @@ fn check_modal_before_parent(
 }
 
 fn two_outputs() -> (Desktop, OutputId, OutputId) {
-    let (display, mut state) = Desktop::start(
+    let (display, mut state, _tmp) = Desktop::start(
         "wayland-child-multimon-test",
         Size::new(1600, 900),
         false,
@@ -311,7 +311,7 @@ fn two_outputs() -> (Desktop, OutputId, OutputId) {
     });
     state.dispatch(Action::FocusOutput { id: out1 });
 
-    (Desktop::connect(display, state), out1, out2)
+    (Desktop::connect(display, state, _tmp), out1, out2)
 }
 
 pub(super) fn preserve_output_focus() {
@@ -398,7 +398,7 @@ fn assert_focused_output(state: &KylverState, out2: OutputId, w2_id: WindowId) {
 }
 
 pub(super) fn preserve_fullscreen_and_lock() {
-    let (display, mut state) = Desktop::start(
+    let (display, mut state, _tmp) = Desktop::start(
         "wayland-child-fs-preserve-test",
         Size::new(1600, 900),
         false,
@@ -406,7 +406,7 @@ pub(super) fn preserve_fullscreen_and_lock() {
     );
     state.dispatch(Action::SetTopInset(36));
 
-    let mut desktop = Desktop::connect(display, state);
+    let mut desktop = Desktop::connect(display, state, _tmp);
 
     // Map parent P on workspace 1.
     let p_window = desktop.app.titled("parent-ws1");

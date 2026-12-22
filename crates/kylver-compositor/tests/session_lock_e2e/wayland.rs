@@ -40,22 +40,26 @@ use super::events::{Events, Role};
 pub(super) struct Server {
     pub state: KylverState,
     pub display: Display<KylverState>,
+    _tmp: Option<tempfile::TempDir>,
 }
 
 impl Server {
     pub fn new(name: &str, (width, height): (u32, u32), track_renderer_buffers: bool) -> Self {
         let display = Display::new().expect("create Wayland display");
-        let state = KylverState::new(
-            display.handle(),
-            name.to_owned(),
-            Size::new(width as i32, height as i32),
-            track_renderer_buffers,
-            None,
-            None,
-            None,
-        )
-        .expect("init KylverState");
-        Self { state, display }
+        let cfg = crate::common::TestConfig::new();
+        let (state, _tmp) = cfg
+            .with_renderer_buffers(track_renderer_buffers)
+            .new_state(
+                display.handle(),
+                name.to_owned(),
+                Size::new(width as i32, height as i32),
+            )
+            .expect("init KylverState");
+        Self {
+            state,
+            display,
+            _tmp,
+        }
     }
 
     pub fn insert_client(&self, role: Role) -> (UnixStream, ServerClient) {

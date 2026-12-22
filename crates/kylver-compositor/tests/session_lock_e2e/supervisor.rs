@@ -114,7 +114,7 @@ impl ShellServer {
     }
 
     fn dispatch_and_present(&mut self) {
-        let Server { display, state } = &mut self.server;
+        let Server { display, state, .. } = &mut self.server;
         while let Some(stream) = self.listener.accept().expect("accept locker client") {
             let client = display
                 .handle()
@@ -188,7 +188,7 @@ impl ShellServer {
         let deadline = Instant::now() + Duration::from_secs(12);
         while Instant::now() < deadline {
             self.dispatch_and_present();
-            let Server { display, state } = &mut self.server;
+            let Server { display, state, .. } = &mut self.server;
             display.flush_clients().expect("flush");
             if state.is_session_lock_secure() {
                 // Let Locked, pointer Enter and keyboard Enter round-trip before VSync.

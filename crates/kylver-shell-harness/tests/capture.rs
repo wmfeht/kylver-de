@@ -2,7 +2,7 @@
 
 //! Recording controls with synthetic capture and PipeWire snapshots.
 
-use kylver_services::{BarLayoutConfig, BarZone};
+use kylver_services::BarLayoutConfig;
 use kylver_shell_core::BarEdge;
 use kylver_shell_harness::fixtures::FixtureProfile;
 use kylver_shell_harness::{BarMode, HarnessConfig, HarnessMode, HeadlessHarness};
@@ -30,9 +30,13 @@ fn recording(edge: BarEdge, popup: bool) -> HeadlessHarness {
     .expect("recording fixture");
     if !popup {
         let mut config = harness.hub().snapshot().config;
-        let mut layout = BarLayoutConfig::default_bundled();
-        layout.add_to_zone(BarZone::Right, CAPTURE);
-        config.bar.layout = Some(layout);
+        config.bar.layout = Some(BarLayoutConfig {
+            left: Vec::new(),
+            center_begin: Vec::new(),
+            center: Vec::new(),
+            center_end: Vec::new(),
+            right: vec![CAPTURE.to_owned()],
+        });
         harness.hub().set_config(config);
         harness.settle();
     }

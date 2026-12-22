@@ -31,8 +31,9 @@ fn assert_tiled_reply(desktop: &Desktop, win: &Toplevel, id: WindowId) {
 #[test]
 fn client_maximize_before_map_keeps_the_tiled_slot() {
     for layout in ["kylver.master", "kylver.dwindle", "kylver.scroll"] {
-        let (display, state) = Desktop::start(layout, Size::new(1600, 900), false, Some(layout));
-        let mut desktop = Desktop::connect(display, state);
+        let (display, state, _tmp) =
+            Desktop::start(layout, Size::new(1600, 900), false, Some(layout));
+        let mut desktop = Desktop::connect(display, state, _tmp);
         let peer = desktop.app.toplevel();
         desktop.map(&peer, (800, 600));
         let win = desktop.app.titled("startup");
@@ -354,7 +355,7 @@ fn assert_modal_child(state: &KylverState, parent_id: WindowId, modal_id: Window
 }
 
 pub(super) fn ring_background_bell() {
-    let (mut display, mut state) =
+    let (mut display, mut state, _tmp) =
         Desktop::start("wayland-bell-test", Size::new(1280, 720), false, None);
     let mut a = App::inproc(&display);
     let mut b = App::inproc(&display);
@@ -441,7 +442,7 @@ fn click_center(desktop: &mut Desktop, rect: Rect, time: u32) -> (f64, f64) {
 }
 
 pub(super) fn check_maximized_visibility(layout_id: &str) {
-    let (display, state) = Desktop::start(
+    let (display, state, _tmp) = Desktop::start(
         &format!("wayland-max-vis-{layout_id}"),
         Size::new(1600, 900),
         false,
@@ -449,7 +450,7 @@ pub(super) fn check_maximized_visibility(layout_id: &str) {
     );
     assert_eq!(state.core.active_layout_id(), layout_id);
 
-    let mut desktop = Desktop::connect(display, state);
+    let mut desktop = Desktop::connect(display, state, _tmp);
 
     // The user can maximize A even on a tiling workspace.
     let a_window = desktop.app.titled("win-a");

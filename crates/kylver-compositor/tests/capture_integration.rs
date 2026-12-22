@@ -4,6 +4,8 @@
 //! `capture_event` delivery, and `zwlr_screencopy_manager_v1` global advertisement + `grim`
 //! compatibility against a live headless `kylver` compositor.
 
+mod common;
+
 use std::{
     collections::HashMap,
     io::Read,
@@ -14,7 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use kylver_compositor::{BackendKind, CompositorConfig, HeadlessHandle, spawn_headless};
+use kylver_compositor::{HeadlessHandle, spawn_headless};
 use kylver_core::Size;
 use kylver_protocol::{
     ipc::{
@@ -221,15 +223,9 @@ fn screenshot(
     .expect("send screenshot IPC")
 }
 
-fn start_compositor(control_sock: &Path) -> HeadlessHandle {
-    spawn_headless(CompositorConfig {
-        backend: BackendKind::Headless,
-        initial_size: Size::new(1280, 720),
-        control_socket: Some(control_sock.to_owned()),
-        shell_ownership: kylver_compositor::ShellOwnershipMode::Disabled,
-        ..CompositorConfig::default()
-    })
-    .expect("spawn headless compositor")
+fn start_compositor(dir: &Path, control_sock: &Path) -> HeadlessHandle {
+    let cfg = common::TestConfig::in_dir(dir).with_control_socket(control_sock.to_owned());
+    spawn_headless(cfg.compositor_config(Size::new(1280, 720))).expect("spawn headless compositor")
 }
 
 #[test]
@@ -239,7 +235,7 @@ fn headless_capture_ipc_screenshot_recording_and_screencopy_work() {
     let shot_path = dir.path().join("region-shot.png");
     let rec_path = dir.path().join("screen-rec.mp4");
 
-    let handle = start_compositor(&control_sock);
+    let handle = start_compositor(dir.path(), &control_sock);
     // 1. Connect as a trusted shell client to verify both `zwlr_screencopy_manager_v1` global
     //    advertisement and `capture_event` delivery.
     let shell_stream = handle
@@ -505,7 +501,7 @@ fn headless_screenshot_to_clipboard_serves_exact_png_over_ext_data_control() {
     let control_sock = dir.path().join("kylver-clip-shot.sock");
     let shot_path = dir.path().join("clipboard-shot.png");
 
-    let handle = start_compositor(&control_sock);
+    let handle = start_compositor(dir.path(), &control_sock);
     let stream = handle
         .connect_trusted_shell()
         .expect("connect trusted shell");

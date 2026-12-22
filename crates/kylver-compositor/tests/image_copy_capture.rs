@@ -12,6 +12,7 @@
 //!   errors
 //! - Upgraded `zwlr_screencopy_v1` `wl_output` resolution & stale/invalid output failure
 
+mod common;
 #[path = "image_copy_capture/events.rs"]
 mod events;
 #[path = "image_copy_capture/inactive.rs"]
@@ -272,20 +273,21 @@ impl ConnectedPeer {
     }
 }
 
-fn init_compositor(width: i32, height: i32) -> (Display<KylverState>, KylverState) {
+fn init_compositor(
+    width: i32,
+    height: i32,
+) -> (Display<KylverState>, KylverState, Option<tempfile::TempDir>) {
     let display: Display<KylverState> = Display::new().expect("display");
-    let mut state = KylverState::new(
-        display.handle(),
-        "wayland-img-cap-test".to_owned(),
-        Size::new(width, height),
-        false,
-        None,
-        None,
-        None,
-    )
-    .expect("KylverState");
+    let cfg = common::TestConfig::new();
+    let (mut state, _tmp) = cfg
+        .new_state(
+            display.handle(),
+            "wayland-img-cap-test".to_owned(),
+            Size::new(width, height),
+        )
+        .expect("KylverState");
     state.headless_mode = true;
-    (display, state)
+    (display, state, _tmp)
 }
 
 type ShmBuffer = (File, wl_shm_pool::WlShmPool, wl_buffer::WlBuffer);
@@ -415,7 +417,7 @@ impl Window {
 #[test]
 fn output_capture_wl_shm_verifies_rendered_pixels_transform_damage_presentation_time_and_ready() {
     let (out_w, out_h) = (240_u32, 160_u32);
-    let (mut display, mut state) = init_compositor(out_w as i32, out_h as i32);
+    let (mut display, mut state, _tmp) = init_compositor(out_w as i32, out_h as i32);
     let output_id = state.primary_output().expect("primary output").id;
 
     // Record a deterministic monotonic hardware VBlank timestamp on the output.
@@ -553,7 +555,7 @@ fn check_output_frame(f1: &FrameRecord, shm_file1: &mut File, (out_w, out_h): (u
 #[test]
 fn single_window_isolated_toplevel_capture_blocks_sibling_and_shell_panel_bleed() {
     let (out_w, out_h) = (240_u32, 160_u32);
-    let (mut display, mut state) = init_compositor(out_w as i32, out_h as i32);
+    let (mut display, mut state, _tmp) = init_compositor(out_w as i32, out_h as i32);
 
     // Map Window A ("target-green") and overlapping sibling Window B ("sibling-blue").
     let mut app =
@@ -760,7 +762,7 @@ fn check_isolated_target(display: &mut Display<KylverState>, state: &mut KylverS
 
 #[test]
 fn resize_buffer_constraints_recovery_and_toplevel_close_emit_stopped() {
-    let (mut display, mut state) = init_compositor(160, 120);
+    let (mut display, mut state, _tmp) = init_compositor(160, 120);
 
     // Part A: Output resize emits updated `buffer_size` + `done`, fails stale-size frame with
     // `FailureReason::BufferConstraints`, and recovers cleanly with a matching buffer.
@@ -895,7 +897,7 @@ fn check_toplevel_close(
 
 #[test]
 fn cursor_session_events_cursor_frame_capture_and_protocol_errors() {
-    let (mut display, mut state) = init_compositor(240, 160);
+    let (mut display, mut state, _tmp) = init_compositor(240, 160);
 
     let mut app =
         ConnectedPeer::connect(&mut display, &mut state, Arc::new(ClientState::default()));
@@ -1111,7 +1113,7 @@ fn check_frame_errors(display: &mut Display<KylverState>, state: &mut KylverStat
 
 #[test]
 fn upgraded_zwlr_screencopy_v1_resolves_wl_output_and_fails_on_stale_or_invalid_output() {
-    let (mut display, mut state) = init_compositor(640, 480);
+    let (mut display, mut state, _tmp) = init_compositor(640, 480);
 
     // Add a distinct secondary output `HDMI-A-1` (800x600 at x=640).
     let hdmi_id = state.add_output(OutputSummary {
@@ -1148,7 +1150,7 @@ fn upgraded_zwlr_screencopy_v1_resolves_wl_output_and_fails_on_stale_or_invalid_
 
 #[test]
 fn inactive_workspace_toplevel_screencast_receives_active_frame_callbacks_and_continuous_frames() {
-    let (mut display, mut state) = init_compositor(240, 180);
+    let (mut display, mut state, _tmp) = init_compositor(240, 180);
 
     // Connect an app client with two toplevel windows on workspace 1.
     let mut app =

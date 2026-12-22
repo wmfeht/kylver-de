@@ -7,6 +7,8 @@
 //!    `switch_workspace`, exclusive zones, native seat pointer & exclusive keyboard focus,
 //!    seq-matched `shell_command`/`shell_reply` relay, and crash/disconnect cleanup).
 
+mod common;
+
 use std::{
     collections::HashSet,
     io::Write,
@@ -16,7 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use kylver_compositor::{BackendKind, CompositorConfig, HeadlessHandle, spawn_headless};
+use kylver_compositor::{HeadlessHandle, spawn_headless};
 use kylver_core::{KeyChord, Size};
 use kylver_protocol::{
     ipc::{
@@ -68,21 +70,11 @@ impl Harness {
         let tmp = TempDir::new().expect("create temp dir");
         let wayland_sock = tmp.path().join("kylver-wayland.sock");
         let control_sock = tmp.path().join("kylver-control.sock");
-        let user_theme_path = tmp.path().join("theme.toml");
-        let layouts_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../layouts");
-        let workflows_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../workflows");
-        let config = CompositorConfig {
-            backend: BackendKind::Headless,
-            socket_name: Some(wayland_sock.to_string_lossy().into_owned()),
-            initial_size: size,
-            layouts_dir: Some(layouts_dir),
-            workflows_dir: Some(workflows_dir),
-            control_socket: Some(control_sock),
-            user_theme_path: Some(user_theme_path),
-            shell_ownership: kylver_compositor::ShellOwnershipMode::Disabled,
-            ..CompositorConfig::default()
-        };
-        let handle = spawn_headless(config).expect("spawn headless compositor");
+        let cfg = common::TestConfig::in_dir(tmp.path())
+            .with_socket_path(&wayland_sock)
+            .with_control_socket(control_sock);
+        let handle =
+            spawn_headless(cfg.compositor_config(size)).expect("spawn headless compositor");
         Self { _tmp: tmp, handle }
     }
 
