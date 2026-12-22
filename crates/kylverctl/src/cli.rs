@@ -278,7 +278,7 @@ impl Command {
             ),
             Self::Monitor { command } => command.to_request(),
             Self::NightLight { command } => command.to_request(),
-            Self::Hdr { command } => command.to_request(),
+            Self::Hdr { command } => return command.to_request(),
             Self::Rules { command } => command.to_request(),
             Self::Shell { command } => command.to_request(),
             Self::Settings { page } => ControlRequest::Settings { page: page.clone() },
