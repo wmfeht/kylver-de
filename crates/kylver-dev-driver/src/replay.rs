@@ -191,6 +191,37 @@ mod tests {
     }
 
     #[test]
+    fn missing_microphone_label_crops_the_panel_after_a_speaker_click() {
+        let dir = tempfile::tempdir().expect("private bundles");
+        let source = r#"{"version":1,"scenario":"microphone","host":"offline","fixture":"rich"}
+{"click":{"key":"luau-bar:kylver.audio:audio_bar_btn","within":{"surface":"bar"}}}
+{"click":{"role":"button","name":"Mute default output","within":{"surface":"audio"}}}
+{"expect":{"visible":{"role":"button","name":"Unmute microphone","within":{"surface":"audio"}}},"message":"microphone label"}"#;
+        let runs = crate::scenario::parse(source).expect("scenario");
+        let run = &runs[0];
+        execute_in(run, dir.path()).expect_err("microphone is still audible");
+        let bundle = dir.path().join(run.name());
+        let data = std::fs::read(bundle.join("failure.json")).expect("bundle");
+        let report: Value = serde_json::from_slice(&data).expect("report");
+        assert_eq!(
+            report["last_recipient"],
+            "luau:kylver.audio:audio_hero_mute_btn"
+        );
+        let controls = report["actual"]["resolution"]["controls"]
+            .as_array()
+            .expect("controls");
+        let microphone = controls
+            .iter()
+            .find(|el| el["name"] == "Mute microphone")
+            .expect("microphone");
+        let [a, b, u, v]: [f64; 4] =
+            serde_json::from_value(microphone["bounds"].clone()).expect("microphone bounds");
+        let [x, y, w, h]: [f64; 4] =
+            serde_json::from_value(report["crop_px"].clone()).expect("crop");
+        assert!(x <= a && y <= b && x + w >= a + u && y + h >= b + v);
+    }
+
+    #[test]
     fn failed_labels_preserve_each_observed_state_and_image() {
         let dir = tempfile::tempdir().expect("private bundles");
         let file = dir.path().join("labels.jsonl");

@@ -4,6 +4,7 @@ use std::path::Path;
 
 use anyhow::Result;
 use image::{ImageFormat, RgbaImage, imageops};
+use rune::ElementInfo;
 use serde_json::json;
 
 use super::{Predicate, Replay, Run, Step};
@@ -16,25 +17,25 @@ fn save_png(dir: &Path, name: &str, pixels: &RgbaImage) -> Result<()> {
 }
 
 impl Replay {
-    fn crop(&self, pixels: &RgbaImage) -> [u32; 4] {
-        let elements = self.desktop.elements();
-        let recipient = self.desktop.recipient.as_ref();
-        let target = elements
-            .iter()
-            .find(|el| el.key.is_some() && el.key.as_ref() == recipient);
+    fn crop(&self, pixels: &RgbaImage, target: Option<ElementInfo>) -> [u32; 4] {
+        let elements = match target {
+            Some(element) => vec![element],
+            None => {
+                let mut controls = self.desktop.elements();
+                controls.retain(|el| {
+                    el.key.is_some()
+                        && el.key.as_deref() != Some("luau-panel-backdrop")
+                        && matches!(el.role, "button" | "slider" | "checkbox" | "switch")
+                });
+                controls
+            }
+        };
         let scale = self.desktop.image_geometry().1 as f32 / 120.;
         let mut left = pixels.width();
         let mut top = pixels.height();
         let mut right = 0;
         let mut bottom = 0;
         for element in &elements {
-            if target.is_some_and(|el| el.path != element.path)
-                || element.key.as_deref() == Some("luau-panel-backdrop")
-                || element.key.is_none()
-                || !matches!(element.role, "button" | "slider" | "checkbox" | "switch")
-            {
-                continue;
-            }
             let [x, y, w, h] = element.visible;
             left = left.min(((x * scale) as u32).saturating_sub(12));
             top = top.min(((y * scale) as u32).saturating_sub(12));
@@ -53,7 +54,7 @@ impl Replay {
         std::fs::create_dir_all(dir)?;
         let mut actual = self.desktop.observation();
         let step = &run.steps[line - 2];
-        match step {
+        let target = match step {
             Step::Click { click: selector }
             | Step::Wait {
                 wait: Predicate::Visible { visible: selector },
@@ -64,15 +65,16 @@ impl Replay {
                 ..
             } => {
                 actual["resolution"] = self.desktop.selector_evidence(selector);
+                self.desktop.find(selector).ok().flatten()
             }
-            _ => {}
-        }
+            _ => None,
+        };
         let expected = match step {
             Step::Wait { wait, .. } | Step::Expect { expect: wait, .. } => json!(wait),
             _ => json!(step),
         };
         let pixels = self.desktop.pixels()?;
-        let crop @ [x, y, w, h] = self.crop(&pixels);
+        let crop @ [x, y, w, h] = self.crop(&pixels, target);
         save_png(dir, "surface.png", &pixels)?;
         save_png(
             dir,

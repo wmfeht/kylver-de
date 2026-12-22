@@ -12,6 +12,14 @@ struct State {
     controls: Vec<(String, Option<String>, bool)>,
 }
 
+// Lock contention adds a temporary tooltip to the last good label. Keep the raw name on resolved targets.
+fn semantic_name(mut name: String) -> String {
+    if let Some(label) = name.strip_suffix(" (stale: extension manager busy)") {
+        name.truncate(label.len());
+    }
+    name
+}
+
 impl State {
     fn capture(desktop: &Desktop) -> Self {
         Self {
@@ -20,7 +28,7 @@ impl State {
                 "id":d.id, "muted":d.muted, "volume_pct":d.volume_pct, "default":d.is_default
             })).collect(),
             controls: desktop.elements().into_iter()
-                .filter_map(|el| Some((el.key?, el.accessible_name, el.disabled)))
+                .filter_map(|el| Some((el.key?, el.accessible_name.map(semantic_name), el.disabled)))
                 .collect(),
         }
     }
@@ -133,6 +141,13 @@ fn retained_prefix(previous: &[Value], current: &[Value]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replay_ignores_transient_tooltip_contention_but_keeps_mute_changes() {
+        let mute = semantic_name("Mute (stale: extension manager busy)".into());
+        assert_eq!(mute, "Mute");
+        assert_ne!(mute, semantic_name("Unmute".into()));
+    }
 
     #[test]
     fn replay_effects_follow_the_rolling_harness_history() {
