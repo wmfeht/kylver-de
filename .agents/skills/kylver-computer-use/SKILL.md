@@ -7,7 +7,7 @@ description: Inspect and operate authorized Kylver UI controls with kylverctl dr
 
 ## Private development drivers
 
-For either the offline or isolated driver, start one `kylverctl drive --socket PATH --stdio` process against the supplied private socket. Send `hello` first, verify the returned environment and grants, and keep this connection open for all subsequent requests. The driver serves a single session. Never retry against the user's desktop if the socket fails.
+For either the offline or isolated driver, start one `kylverctl drive --socket PATH --stdio` process against the supplied private socket. Send `hello` first, verify the returned environment, timing and grants, and keep this connection open for all subsequent requests. The driver serves a single session. Never retry against the user's desktop if the socket fails.
 
 ```jsonl
 {"id":1,"op":"hello","version":1,"request":["inspect"]}
@@ -18,13 +18,39 @@ A matching `kylverctl doctor --automation --socket PATH --json` can check that a
 
 For offline sliders, request `inspect` and `semantic_act` in the original handshake. Check the slider's `actions`, `value` and `range`. Use `ui.act` with `ref`, `expected_revision` and a new `request_id`. Supply a numeric `value` for `set_value` and omit it for `increment` or `decrement`. Find the slider again after a change. Never substitute a pointer drag for a refused semantic action.
 
-For isolated desktop navigation, request `inspect` and `desktop_manage`. Read window references from `desktop.snapshot`. While Overview is open, `overview_state` reports the filter, visible windows and selection. Use `desktop.manage` with `overview.set_filter` or `overview.move_selection` and verify the resulting references. The private compositor provides committed scene state and no screenshots.
+For isolated desktop navigation, request `inspect` and `desktop_manage`. Read window references from `desktop.snapshot`. While Overview is open, `overview_state` reports the filter, visible windows and selection. Use `desktop.manage` with `overview.set_filter` or `overview.move_selection` and verify the resulting references.
 
-### Isolated Zenity dialog
+### Timing and stability
 
-Only a driver started with `--isolated --app zenity` supports keyboard input to this dialog. Request `inspect`, `window_manage` and `foreground_input` in the original handshake. Use synthetic text only. Read `application.window` from `desktop.snapshot`, focus it with `window.manage` and wait for `ui.wait` with `{"until":{"settled":true}}`. Require the same reference in `focused_window`, `keyboard_owner.ref` and any `blocking_modal.ref`.
+Check `hello.timing`. Offline Rune fixtures use `virtual`. The isolated compositor defaults to `hybrid` with an application or `realtime` without one. Request `"timing":"virtual"` for a deterministic compositor fixture without an application. Use `realtime` for a live broker or an application test with real compositor timing.
 
-Use the dialog reference for `input.perform` fields `ref` and `expect_focus`, and the settled `structural_revision` for `expected_revision`. Send at most 256 taps in a batch using printable US ASCII text and unmodified `Backspace`, `Enter` or `Escape`. Put `Enter` or `Escape` last. After `Enter`, poll `desktop.snapshot` for up to five seconds while `application.status` is `running`. Require `submitted` and the exact expected `application.text` before reporting success. An `accepted` reply alone does not confirm submission.
+In `virtual` or `hybrid`, read `virtual_ms` from a snapshot before using `ui.wait` with `{"until":{"virtual_ms":250}}`. The timestamp is absolute and cannot go backwards. Refresh offline control references after advancing. Hybrid timing advances compositor animations while external applications keep their own clocks.
+
+For a private application, first check for the expected title or accessible control. Then wait for its surface to settle using the current window reference.
+
+```jsonl
+{"id":7,"op":"ui.wait","until":{"surface":"WINDOW_REF","stable_ms":150},"timeout_ms":5000}
+```
+
+A window or frame change restarts the interval. Use a positive `stable_ms` below the timeout and allow for redraws. A quiet window alone cannot prove an action succeeded. Recheck the result. With only disposable clients on a realtime compositor, use `{"until":{"settled":true}}`.
+
+### Isolated applications
+
+The operator selects one Wayland executable at startup using `--isolated --app-exec /absolute/path` with repeatable `--app-arg`, or the `--app zenity` preset. To run the self-checking examples from the checkout, use `mise run demo-strata` for a trace and five screenshots, `mise run demo-strata -- --show` for an FFplay preview, or `mise run test-firefox` for a local form with a temporary browser profile.
+
+Request `inspect`, `window_manage` and `foreground_input` in the initial handshake. Add `capture` for images. Read `application.window` from `desktop.snapshot`, verify its app ID, focus it with `window.manage` and wait for scene settlement. Use that window reference for each placeholder below.
+
+```jsonl
+{"id":4,"op":"ui.inspect","ref":"WINDOW_REF"}
+{"id":5,"op":"ui.find","within":{"window":"WINDOW_REF"},"role":"list item","name":"Projects"}
+{"id":6,"op":"ui.screenshot","window":"WINDOW_REF","delivery":"handle"}
+```
+
+AT-SPI discovery is read-only. Check `truncated` and stop on ambiguity. A match proves presence only. Use a bounded retry if the provider is still starting. For a focused window, read `image.handle` with `image.read` from offset zero through the last chunk. PNGs include mapped 1× shared-memory subsurfaces. The application driver cannot capture the desktop or GPU buffers.
+
+Before input, require `focused_window`, `keyboard_owner.ref` and any `blocking_modal.ref` to match the application. Use that reference for `input.perform` fields `ref` and `expect_focus`, and the settled `structural_revision` for `expected_revision`. Use synthetic text and at most 256 taps per batch. The driver supports printable US ASCII, navigation keys, Shift+Tab and Ctrl+L, Ctrl+A and Ctrl+F. Put `Enter` or `Escape` last. Check the result separately after `accepted`.
+
+Only `--app zenity` reports submitted text. After Enter, poll `desktop.snapshot` for up to five seconds while `application.status` is `running`. Require `submitted` and the exact expected `application.text` before reporting success.
 
 ## Live broker
 

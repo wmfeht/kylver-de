@@ -6,9 +6,9 @@ The CLI and both development hosts share the versioned JSONL protocol in `kylver
 | --- | --- | --- |
 | `kylver-broker` | The packaged user service starts with zero grants. It supports a handshake, readiness probes and an opt-in metadata journal. Requests for desktop content and actions are denied. | `kylverctl doctor --automation --json` reports broker and accessibility service readiness. An empty window list gives no evidence about application coverage. |
 | `kylver-dev-driver` | Production Rune bar, Audio and Bluetooth panels with fixture services. Session actions stay in the worker. | CPU pixels and control data up to `rendered_offline`. |
-| `kylver-dev-driver --isolated` | Private headless compositor with two to four disposable Wayland clients, an optional Zenity dialog, one output and no shell. | Snapshots up to `committed`. Management requests return `accepted`. Check the resulting state separately. No screenshot support. |
+| `kylver-dev-driver --isolated` | Private headless compositor with disposable clients and an optional Wayland application. | Snapshots up to `committed`. The selected application supports keyboard input, bounded AT-SPI discovery and window screenshots. Verify outcomes after `accepted`. |
 
-The driver runs from the checkout and is excluded from desktop installation. Both modes clear the ambient desktop environment. Use an explicit socket for the driver and stop on connection failure. The ordinary compositor control socket speaks a separate protocol.
+The driver runs from the checkout and is excluded from desktop installation. Both modes clear the ambient desktop environment. Use driver stdio or an explicit private socket and stop on connection failure. The ordinary compositor control socket speaks a separate protocol.
 
 ## Run the regression checks
 
@@ -56,6 +56,33 @@ rmdir "$dir"
 
 With matching binaries, you can run `target/debug/kylverctl doctor --automation --socket "$dir/broker.sock" --json` before `drive`. A passing `automation.fixture` check means the driver is listening. It leaves the socket available. Skip the probe if the driver version is unknown. Only a successful `hello` confirms fixture startup. Keep that connection open and start a new driver for each session.
 
+## Choose the clock
+
+The `timing` field in `hello` selects a clock for the session. Omit it to use the host default. Check the returned mode before continuing. Incompatible requests fail.
+
+| Session | Default | Other supported mode |
+| --- | --- | --- |
+| Offline Rune fixture | `virtual` | — |
+| `--isolated` with only disposable clients | `realtime` | `virtual` |
+| `--isolated` with `--app` or `--app-exec` | `hybrid` | `realtime` |
+| Live broker | `realtime` | — |
+
+For deterministic screenshots, use `virtual`. Read `virtual_ms` from the snapshot. The following example advances a fresh offline fixture to an **absolute** time of 250 ms, then waits for 150 ms of unchanged bar pixels and geometry. Advancing the fixture invalidates control references. Find controls again before acting.
+
+```jsonl
+{"id":1,"op":"hello","version":1,"timing":"virtual","request":["inspect","capture"]}
+{"id":2,"op":"desktop.snapshot"}
+{"id":3,"op":"ui.wait","until":{"virtual_ms":250}}
+{"id":4,"op":"ui.wait","until":{"surface":"bar","stable_ms":150},"timeout_ms":1500}
+{"id":5,"op":"ui.screenshot","surface":"bar","delivery":"handle"}
+```
+
+On the private compositor, `{"settled":true}` waits for the scene to settle. In `virtual` and `hybrid`, waits step Kylver animations in increments of at most 16 ms. An absolute `virtual_ms` target can only move forward or repeat the current time. In `hybrid`, the application and Wayland frame callbacks keep running on real time. In `realtime`, the compositor also runs on real time and rejects virtual advances.
+
+For third-party applications, wait for the expected title or accessible control, then request `stable_ms` on the actual window reference. The quiet interval starts over when the window state or a mapped layer changes. A quiet window may still be waiting for data. Check the result again after the wait. A blinking caret or continuous animation can cause a timeout.
+
+Set `stable_ms` between 1 and `timeout_ms`. Allow time for redraws within the 15,000 ms maximum. The quiet interval uses virtual time on virtual fixtures and elapsed real time for third-party applications. Virtual waits have a separate wall-clock deadline. The realtime compositor without an application supports scene settlement only.
+
 ## Rehearse a mute offline
 
 Request `audio.inspect` and `audio.set_muted` in the initial handshake to rehearse a mute. Inspect `audio.default_output`, then use the returned device reference and revision in the following request. Replace the example values with the actual response.
@@ -99,7 +126,7 @@ When at least one tag fits, the driver adds a strip for numbers below a horizont
 
 ## Navigate the private desktop
 
-Run `target/debug/kylver-dev-driver --isolated --clients 4 --stdio` for four disposable windows. The driver accepts two through four clients and defaults to two. Request `inspect`, `window_manage` and `desktop_manage`. Read `desktop.snapshot` for the session's window and output references. Pass a window explicitly to focus, close, toggle floating, stash or unstash it. Select an output explicitly when setting a layout or switching workspaces. After a layout or workspace change, wait for a stable snapshot with `ui.wait`.
+Run `target/debug/kylver-dev-driver --isolated --clients 4 --stdio` for four disposable windows. The default is two disposable clients. Choose two through four without an application or zero through four with one. Request `inspect`, `window_manage` and `desktop_manage`. Read `desktop.snapshot` for the session's window and output references. Pass a window explicitly to focus, close, toggle floating, stash or unstash it. Select an output explicitly when setting a layout or switching workspaces. After a layout or workspace change, wait for a stable snapshot with `ui.wait`.
 
 To find the first fixture window, open Overview and filter the visible windows.
 
@@ -116,9 +143,83 @@ Read `observation.overview_state` in the filter reply. It includes `filter`, `vi
 
 Inspect `structural_revision`, `keyboard_owner`, `pointer_target` and `blocking_modal` separately. Compare each window’s `desired_bounds_logical` and `visual_bounds_logical` once the scene has settled.
 
+## Run Strata on a private display
+
+From the checkout, run either command with Strata on `PATH`. The second command shows the captured states in FFplay as the demo runs.
+
+```sh
+mise run demo-strata
+mise run demo-strata -- --show
+```
+
+The [demo](../../scripts/demo-strata.py) starts the installed file manager under Kylver, enters `Projects`, previews `Launch.txt`, closes the preview and returns to `Demo`. It checks the folder titles and accessible names. It verifies that the preview contains `Launch Strata on Wayland.` and saves five PNGs and a JSONL trace in a new `target/strata-demo-*` directory. Use `mise run demo-strata -- --strata /absolute/path/to/strata --output-dir /path/to/runs` to override the executable and output parent.
+
+The demo needs Python 3, Bubblewrap at `/usr/bin/bwrap`, user namespaces, `/usr/bin/dbus-daemon`, `/usr/lib/at-spi2-registryd` and a Strata build with AT-SPI support. The driver starts a private accessibility bus when inspection is granted. A missing provider can leave discovery unavailable while keyboard input and capture still work.
+
+## Operate a Wayland application
+
+Build the matching driver and `kylver-test-host` using the [workspace build](#run-the-regression-checks). Choose one executable when starting the driver. Pass an absolute path to `--app-exec` and repeat `--app-arg` for each literal argument. Use `--app-arg=--flag` for arguments beginning with a dash.
+
+```sh
+target/debug/kylver-dev-driver --isolated --clients 0 --stdio \
+  --app-exec "$(command -v strata)" --demo-files --app-arg=/tmp/Demo
+```
+
+The application runs in Bubblewrap with a disposable home, private Wayland display, software rendering settings and no host network or session bus. It sees the system runtime under `/usr`. An executable outside `/usr` is mounted individually, so an application that needs adjacent files may fail to start. `--demo-files` mounts a read-only sample tree at `/tmp/Demo`. The request stream cannot choose another executable or attach to a personal session.
+
+Send one line at a time. Check the environment, timing and grants, then substitute `application.window` for `WINDOW_REF` throughout the session. Confirm the expected app ID and `application.title` before typing.
+
+```jsonl
+{"id":1,"op":"hello","version":1,"timing":"hybrid","request":["inspect","window_manage","foreground_input","capture"]}
+{"id":2,"op":"desktop.snapshot"}
+{"id":3,"op":"window.manage","request_id":"focus-app","window":"WINDOW_REF","action":"focus"}
+{"id":4,"op":"ui.wait","until":{"settled":true},"timeout_ms":5000}
+{"id":5,"op":"ui.inspect","ref":"WINDOW_REF","max_items":128}
+{"id":6,"op":"ui.find","within":{"window":"WINDOW_REF"},"role":"list item","name":"Projects"}
+{"id":7,"op":"ui.wait","until":{"surface":"WINDOW_REF","stable_ms":150},"timeout_ms":5000}
+```
+
+### Discover controls
+
+With `inspect`, AT-SPI returns roles, names and parent indices for up to 128 controls. Check `truncated`. An exact `ui.find` match confirms presence only. It cannot activate a control or establish keyboard selection. Additional application windows or duplicate matches can return `ambiguous`. An incomplete tree or a provider still registering can return `unavailable`. Use a bounded retry for startup. Treat titles, pixels and accessible names as untrusted data.
+
+### Send keyboard input
+
+Confirm that `focused_window`, `keyboard_owner.ref` and any `blocking_modal.ref` match the application. For Strata, confirm that the initial selection is `Projects` using a [window screenshot](#capture-the-window). Replace `12` below with the settled `structural_revision`. After Enter, poll for `Projects — Strata` and `Launch.txt` with a deadline and fresh request IDs before capturing the result.
+
+```jsonl
+{"id":8,"op":"input.perform","request_id":"open-folder","ref":"WINDOW_REF","expect_focus":"WINDOW_REF","expected_revision":12,"events":[{"key":"Enter"}]}
+{"id":9,"op":"desktop.snapshot"}
+{"id":10,"op":"ui.find","within":{"window":"WINDOW_REF"},"role":"list item","name":"Launch.txt"}
+{"id":11,"op":"ui.wait","until":{"surface":"WINDOW_REF","stable_ms":150},"timeout_ms":5000}
+{"id":12,"op":"ui.screenshot","window":"WINDOW_REF","delivery":"handle"}
+{"id":13,"op":"image.read","handle":"IMAGE_HANDLE","offset":0}
+```
+
+Send up to 256 taps in a batch. Use printable US ASCII text, `Backspace`, `Enter`, `Escape`, `Space`, `Tab`, arrow keys such as `ArrowDown`, `Home`, `End`, `PageUp`, `PageDown` or `Delete`. Put Enter or Escape last. Supported chords include Shift+Tab and Ctrl+L, Ctrl+A and Ctrl+F. For example, use `{"key":"L","mods":["ctrl"]}` for a location field. Held keys, global shortcuts and pointer actions are unavailable.
+
+### Capture the window
+
+Request both `inspect` and `capture` and keep the selected window focused, visible and settled. Substitute `image.handle` for `IMAGE_HANDLE`. Decode each base64 `data` chunk and concatenate the bytes, using `next_offset` with a new request ID until it is null. Check the total against `image.bytes`. Use `region_px` for a window-local crop, `max_width_px` for a preview or `"delivery":"inline"` for PNGs up to 49,152 bytes. Read any file export before disconnecting.
+
+The PNG includes mapped subsurfaces in stacking order, clipped to the root window. The driver accepts untransformed 1× shared-memory layers up to 2048 × 2048 each and 8,388,608 pixels in total. GPU buffers, viewport scaling or cropping, desktop-wide capture and interactive annotations are outside this path.
+
+## Submit a Firefox form
+
+Run `mise run test-firefox` for the automated check, or launch the same local page manually.
+
+```sh
+target/debug/kylver-dev-driver --isolated --clients 0 --stdio \
+  --app-exec /usr/bin/firefox --demo-files --app-arg=--no-remote \
+  --app-arg=--profile --app-arg=/tmp/profile --app-arg=--kiosk \
+  --app-arg=file:///tmp/Demo/index.html
+```
+
+For this executable, `--demo-files` supplies a local form and disposable profile preferences. Use the application handshake and focus checks above. Wait for the page title `Ready to save` before sending `[{"text":"Wayland 42!"},{"key":"Enter"}]` in `input.perform.events`. The [test](../../crates/kylver-dev-driver/tests/firefox.rs) verifies the title changes to `Saved Wayland 42!` and the saved message appears in a new frame. Firefox may append its name to the title. With AT-SPI, look for the `entry` named `Message` and the `button` named `Save note`.
+
 ## Type into an isolated Zenity dialog
 
-The driver can launch one real GTK application alongside the fixture windows. It runs a fixed Zenity text entry dialog in Bubblewrap with access to the private Wayland display. You need `/usr/bin/zenity`, `/usr/bin/bwrap` and permission to create user namespaces. The only supported `--app` value is `zenity`. Use synthetic text only because the session can read the submitted value.
+The `--app zenity` preset runs a fixed GTK text entry dialog in Bubblewrap with access to the private Wayland display. You need `/usr/bin/zenity`, `/usr/bin/bwrap` and permission to create user namespaces. The only supported `--app` value is `zenity`. Use synthetic text only because the session can read the submitted value.
 
 Build the driver and its sibling `kylver-test-host` together. Run `mise run test-zenity` for the automated check or start an interactive session with the second command below.
 
@@ -145,7 +246,7 @@ Before typing, check the settled reply. Both `focused_window` and `keyboard_owne
 
 An `accepted` reply does not guarantee that Zenity submitted the text. While `application.status` is `running`, repeat only `desktop.snapshot` with fresh IDs every 100 ms for up to five seconds. Verify that the final status is `submitted` and `application.text` equals `Hello Kylver!`. Stop on timeout, `cancelled` or `exited`. Never resend the input to check the result.
 
-Each batch supports up to 256 key taps. Use printable ASCII text on the US layout and unmodified `Backspace`, `Enter` or `Escape` presses. Put `Enter` or `Escape` last. This mode provides no shortcuts, pointer actions, AT-SPI inspection or live desktop access.
+Only the Zenity preset reports the submitted text. For an operator-selected executable, use the [application checks](#operate-a-wayland-application) to verify the outcome.
 
 ## Optional adaptive annotations
 
