@@ -245,3 +245,146 @@ fn broker_scene_refuses_malformed_and_untrusted_clients_and_bounds_stalls() {
     drop(scene);
     assert!(!socket.exists());
 }
+
+mod stop {
+    use super::*;
+    use crate::backend::nested::{NestedEvent, NestedInputAdapter};
+    use winit::{
+        event::ElementState::{self, Pressed, Released},
+        keyboard::{
+            KeyCode::{self, Escape, SuperLeft, SuperRight},
+            PhysicalKey,
+        },
+    };
+
+    fn key(scene: &mut Scene, key: KeyCode, transition: ElementState) -> bool {
+        let mut adapter = NestedInputAdapter::new(800, 600, false);
+        let Some(NestedEvent::Input(input)) = adapter.translate_keyboard_input(
+            PhysicalKey::Code(key),
+            transition,
+            false,
+            false,
+            5000,
+        ) else {
+            panic!("expected a keyboard event")
+        };
+        scene.server.intercept_broker_stop(&scene.state, &input)
+    }
+
+    #[test]
+    fn broker_scene_stop_tracks_super_and_escape_per_keyboard() {
+        use smithay::backend::input::KeyState;
+        let mut scene = Scene::new();
+        let peer = scene.subscribe();
+        let mut send = |keyboard: &str, code: u32, transition| {
+            scene
+                .server
+                .intercept_broker_key(&scene.state, (code + 8).into(), transition, || {
+                    keyboard.to_owned()
+                })
+        };
+        const SUPER: u32 = 125;
+        const ESC: u32 = 1;
+        assert!(!send("event1", SUPER, KeyState::Pressed));
+        assert!(!send("event2", SUPER, KeyState::Pressed));
+        assert!(!send("event1", SUPER, KeyState::Released));
+        assert!(send("event2", ESC, KeyState::Pressed));
+        revoked(peer);
+        assert!(!send("event1", ESC, KeyState::Pressed));
+        assert!(!send("event1", ESC, KeyState::Released));
+        assert!(send("event2", ESC, KeyState::Released));
+        assert!(!send("event2", SUPER, KeyState::Released));
+        assert!(!send("event2", ESC, KeyState::Pressed));
+        assert!(!send("event2", ESC, KeyState::Released));
+    }
+
+    #[test]
+    fn broker_scene_stop_forgets_removed_keyboard_before_id_reuse() {
+        use crate::backend::nested::{NestedInputBackend, NestedInputDevice};
+        use smithay::backend::input::InputEvent;
+
+        let mut scene = Scene::new();
+        let peer = scene.subscribe();
+        assert!(!key(&mut scene, SuperLeft, Pressed));
+        let removed = InputEvent::<NestedInputBackend>::DeviceRemoved {
+            device: NestedInputDevice,
+        };
+        assert!(!scene.server.intercept_broker_stop(&scene.state, &removed));
+        revoked(peer);
+
+        let _fresh = scene.subscribe();
+        assert!(!key(&mut scene, Escape, Pressed));
+        assert!(!key(&mut scene, Escape, Released));
+        assert!(scene.server.has_active_io());
+    }
+
+    #[test]
+    fn broker_scene_stop_revokes_watch_before_next_poll_and_swallows_release() {
+        let mut scene = Scene::new();
+        let peer = scene.subscribe();
+        assert!(!key(&mut scene, SuperLeft, Pressed));
+        assert!(key(&mut scene, Escape, Pressed));
+        revoked(peer);
+        assert!(!scene.server.has_active_io());
+        assert!(key(&mut scene, Escape, Pressed));
+        assert!(!key(&mut scene, SuperLeft, Released));
+        assert!(key(&mut scene, Escape, Released));
+        assert!(!key(&mut scene, Escape, Pressed));
+        assert!(!key(&mut scene, Escape, Released));
+        revoked(scene.inspect(scene.scope));
+    }
+
+    #[test]
+    fn broker_scene_stop_closes_partial_readers_and_spends_unclaimed_lease() {
+        let mut scene = Scene::new();
+        scene.grant();
+        let mut peer = open(&scene.server);
+        peer.write_all(b"{").expect("partial");
+        scene.poll();
+        assert!(scene.server.has_active_io());
+        assert!(!key(&mut scene, SuperRight, Pressed));
+        assert!(key(&mut scene, Escape, Pressed));
+        closed(peer);
+        assert!(!scene.server.has_active_io());
+        revoked(scene.inspect(scene.scope));
+        assert!(key(&mut scene, Escape, Released));
+        assert!(!key(&mut scene, Escape, Pressed));
+    }
+
+    #[test]
+    fn broker_scene_stop_handles_interrupted_release() {
+        for released in [true, false] {
+            let mut scene = Scene::new();
+            scene.grant();
+            assert!(!key(&mut scene, SuperLeft, Pressed));
+            assert!(key(&mut scene, Escape, Pressed));
+            scene.server.suspend_broker(&scene.state);
+            if released {
+                assert!(key(&mut scene, Escape, Released));
+            }
+            assert!(!key(&mut scene, Escape, Pressed));
+            assert!(!key(&mut scene, Escape, Released));
+        }
+    }
+
+    #[test]
+    fn broker_scene_stop_passes_through_inactive_chords_and_plain_escape() {
+        let mut scene = Scene::new();
+        assert!(!key(&mut scene, SuperRight, Pressed));
+        assert!(!key(&mut scene, Escape, Pressed));
+        assert!(!key(&mut scene, Escape, Released));
+        assert!(!key(&mut scene, SuperRight, Released));
+        let peer = scene.subscribe();
+        assert!(!key(&mut scene, Escape, Pressed));
+        assert!(!key(&mut scene, Escape, Released));
+        scene.poll();
+        assert!(scene.server.has_active_io());
+        assert!(!key(&mut scene, SuperLeft, Pressed));
+        scene.server.suspend_broker(&scene.state);
+        revoked(peer);
+        revoked(scene.inspect(scene.scope));
+        let _fresh = scene.subscribe();
+        assert!(!key(&mut scene, Escape, Pressed));
+        assert!(scene.server.has_active_io());
+    }
+}

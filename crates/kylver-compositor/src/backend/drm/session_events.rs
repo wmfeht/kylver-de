@@ -212,6 +212,9 @@ fn handle_session_pause(rt: &mut DrmRuntime) {
         "libseat session paused; releasing cursors, resetting input/CTM/gamma, and suspending libinput + DRM"
     );
     rt.vt_switch_hdr_recovery_deadline = None;
+    if let Some(ipc) = &mut rt.ipc_server {
+        ipc.suspend_broker(&rt.state);
+    }
     rt.state.reset_input_state_for_session_pause();
     rt.locked_frame_submitted = false;
     let mut pending_overlay_dones = Vec::new();

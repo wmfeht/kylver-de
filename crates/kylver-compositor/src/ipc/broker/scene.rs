@@ -114,13 +114,20 @@ pub(super) struct Channel {
 }
 
 impl Channel {
+    pub(super) fn cancel(&mut self, state: &KylverState) -> bool {
+        let mut lease = self.lease.take();
+        if let Some(mut watch) = self.watch.take() {
+            send(&mut watch.peer, Event::Revoked);
+            lease = Some(watch.lease);
+        }
+        self.pending.clear();
+        lease.is_some_and(|lease| lease.observe(state).is_some())
+    }
+
     // No production issuer until consent and a compositor-owned indicator are both available.
     #[cfg(test)]
     pub(super) fn grant(&mut self, state: &KylverState, scope: InspectPanel, deadline: Instant) {
-        self.pending.clear();
-        if let Some(mut old) = self.watch.take() {
-            send(&mut old.peer, Event::Revoked);
-        }
+        self.cancel(state);
         let lease = Lease {
             scope,
             revision: state.structural_revision,

@@ -15,6 +15,9 @@ use std::{
 use anyhow::Context;
 
 use kylver_protocol::ipc::{ControlRequest, ControlResponse, bind_listener};
+use smithay::backend::input::{
+    Device, DeviceCapability, Event, InputBackend, InputEvent, KeyState, KeyboardKeyEvent, Keycode,
+};
 use tracing::{debug, info, warn};
 
 use super::{
@@ -124,6 +127,47 @@ impl IpcServer {
             pending_restarts: Vec::new(),
             writers: Vec::new(),
         })
+    }
+
+    pub(crate) fn intercept_broker_stop<B: InputBackend>(
+        &mut self,
+        state: &KylverState,
+        input: &InputEvent<B>,
+    ) -> bool {
+        match input {
+            InputEvent::Keyboard { event } => {
+                self.intercept_broker_key(state, event.key_code(), event.state(), || {
+                    event.device().id()
+                })
+            }
+            InputEvent::DeviceRemoved { device }
+                if device.has_capability(DeviceCapability::Keyboard) =>
+            {
+                if let Some(broker) = &mut self.broker {
+                    broker.remove_keyboard(state, &device.id());
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn intercept_broker_key(
+        &mut self,
+        state: &KylverState,
+        key: Keycode,
+        transition: KeyState,
+        keyboard: impl FnOnce() -> String,
+    ) -> bool {
+        self.broker
+            .as_mut()
+            .is_some_and(|broker| broker.physical_key(state, key, transition, keyboard))
+    }
+
+    pub(crate) fn suspend_broker(&mut self, state: &KylverState) {
+        if let Some(broker) = &mut self.broker {
+            broker.suspend(state);
+        }
     }
 
     #[cfg(test)]
