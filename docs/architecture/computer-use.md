@@ -329,8 +329,10 @@ Run `mise run demo-automation-stop -- nested` from a graphical session. This bui
 
 1. Look for the red STOP badge at the top center of the display.
 2. Click the badge. It should disappear immediately and stay gone.
-3. Restart the drill and try Super+Escape instead. A parent compositor can intercept this chord before the nested window receives it. Losing window focus also ends the drill.
-4. For physical verification, log in on a dedicated Linux virtual console and run `mise run demo-automation-stop -- drm`. Repeat both checks and verify every physical output. Record the backend, output configuration and result for each trigger.
+3. Restart the drill, keep the window focused and press **Escape** while the badge is visible. It should disappear immediately.
+4. For physical verification, log in on a dedicated Linux virtual console and run `mise run demo-automation-stop -- drm`. Test the badge click and **Super+Escape** in separate runs. Verify every physical output and record the backend, output configuration and result for each trigger.
+
+The [default Kylver shortcuts](../../workflows/keybinds/keybinds.luau) bind Super+Escape to session lock. The parent desktop can take that shortcut before the nested window receives it. Both nested debug launchers set `KYLVER_TEST_NESTED_STOP_ESCAPE=1` for the compositor to enable plain Escape while STOP is active. The DRM drill keeps Super+Escape.
 
 The badge expires after 30 seconds. The launcher requests compositor shutdown after 35 seconds and allows five seconds for cleanup. Wait for the terminal to return before starting another drill. An expiry or lost focus does not count as a successful stop. Verify actual grant revocation separately when live access becomes available.
 
@@ -338,13 +340,13 @@ The badge expires after 30 seconds. The launcher requests compositor shutdown af
 
 From the repository root in a graphical session, run each command separately. The [launcher](../../scripts/demo-automation-audio.sh) starts a nested debug compositor, shell, broker and CLI with a temporary home, runtime directory and private session bus. It supplies a synthetic `pw-dump` with one muted output at 50%. Use the launcher for isolation. Starting the debug broker alone does not provide a synthetic output. The packaged broker still refuses desktop access.
 
-Keep the nested window focused and visible. A person must respond to the protected prompt within 15 seconds. Never automate the decision.
+Keep the nested window focused and visible. A person must respond to the protected prompt within 15 seconds. Never automate the decision. **Escape denies the prompt.** After approval, Escape stops the pending read while the red STOP badge is visible.
 
 | Command | Operator action | Expected result |
 | --- | --- | --- |
 | `mise run demo-automation-audio -- deny` | Press Escape while the prompt is visible. | No badge or Audio data. Count this as an explicit denial only if you dismissed the prompt before expiry. |
 | `mise run demo-automation-audio -- allow` | Click **Allow once** and wait for the red STOP badge to clear. | The first read returns only `{"id":2,"ok":true,"muted":true,"volume_pct":50}`. |
-| `mise run demo-automation-audio -- stop` | Click **Allow once**. As soon as STOP appears, press Super+Escape or click STOP within one second. | The launcher confirms an explicit emergency stop and no Audio data. Repeat with the other trigger. |
+| `mise run demo-automation-audio -- stop` | Click **Allow once**. When the red badge appears, press **Escape** or click STOP within one second. | The launcher confirms an explicit emergency stop and no Audio data. Repeat with the other trigger. |
 
 Every run checks that the second read, desktop snapshot, screenshot and mute change are refused. The mutation must report `delivered` as `false`. A new attempt requires a new session and fresh consent. Save the terminal output before closing it. The launcher removes its private files on exit.
 

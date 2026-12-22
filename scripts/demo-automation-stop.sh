@@ -24,7 +24,12 @@ bin_dir="${CARGO_TARGET_DIR:-$PWD/target}/debug"
 tmp=$(mktemp -d /tmp/kylver-stop.XXXXXXXX)
 trap 'rm -rf -- "$tmp"' EXIT
 mkdir -m700 "$tmp/run"
+unset KYLVER_TEST_NESTED_STOP_ESCAPE
+drill_env=(KYLVER_TEST_AUTOMATION_STOP=1)
+stop_key=Super+Escape
 if [[ $backend == nested ]]; then
+    drill_env+=(KYLVER_TEST_NESTED_STOP_ESCAPE=1)
+    stop_key=Escape
     if [[ -n ${WAYLAND_DISPLAY:-} && $WAYLAND_DISPLAY != /* ]]; then
         export WAYLAND_DISPLAY="${XDG_RUNTIME_DIR:?Missing parent runtime directory}/$WAYLAND_DISPLAY"
     fi
@@ -35,9 +40,9 @@ unset WAYLAND_SOCKET KYLVER_SOCKET DBUS_SESSION_BUS_ADDRESS
 export HOME="$tmp" XDG_RUNTIME_DIR="$tmp/run" XDG_CONFIG_HOME="$tmp/config"
 export XDG_STATE_HOME="$tmp/state" XDG_CACHE_HOME="$tmp/cache" XDG_DATA_HOME="$tmp/data"
 
-echo "Press Super+Escape or click STOP. The demo exits after 35 seconds."
+echo "When the badge appears, press $stop_key or click STOP. The demo exits after 35 seconds."
 status=0
-dbus-run-session -- timeout --foreground --kill-after=5s 35s env KYLVER_TEST_AUTOMATION_STOP=1 \
+dbus-run-session -- timeout --foreground --kill-after=5s 35s env "${drill_env[@]}" \
     "$bin_dir/kylver" --backend "$backend" --no-shell --no-systemd --no-keyring --no-autostart \
     --broker-bin "$bin_dir/kylver-broker" --ready-file "$tmp/ready" || status=$?
 if [[ $status != 124 || ! -s $tmp/ready ]]; then
