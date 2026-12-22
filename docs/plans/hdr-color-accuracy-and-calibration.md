@@ -96,7 +96,7 @@ These items live strictly in Layer 0 (`kylver-tokens`, `kylver-protocol`, `kylve
     - Parses valid 3D-only and combined 1D+3D `.cube` files (`17`, `33`, `65`) and verifies red-fastest indexing.
     - Rejects `NaN`/`±Inf`, size `< 17` or `> 65` in production loader, `> 16 MiB`, trailing garbage, and non-monotonic `DOMAIN_MIN`/`DOMAIN_MAX`.
     - CIEDE2000 matches Sharma/Wu/Dalal reference vectors within `< 1e-4`.
-  - **Verification:** `mise run test -- -p kylver-core` and `mise run check`.
+  - **Verification:** `mise run test -- hdr::lut` and `mise run check`.
 
 - [ ] **Core BT.1886, BT.2390 minLum, and Oklab math**
   - **Branch:** `hdr/core-colorimetry-math`
@@ -111,7 +111,7 @@ These items live strictly in Layer 0 (`kylver-tokens`, `kylver-protocol`, `kylve
     - BT.2390-10 `E3` is monotonically non-decreasing across `minLum` in `[0.0, 0.25]` with zero step discontinuity at input `0.0`.
     - HLG pre-$\text{OETF}^{-1}$ lift gives exact $L_B$ at $E' = 0$.
     - Oklab compression keeps in-gamut colors within `< 1e-4`, preserves hue angle within `< 0.5°`, and handles negative LMS values without `NaN`.
-  - **Verification:** `mise run test -- -p kylver-core` and `mise run check`.
+  - **Verification:** `mise run test -- hdr::tests` and `mise run check`.
 
 - [ ] **Calibration tokens, patch presets, and IPC contract**
   - **Branch:** `hdr/calibration-tokens-and-ipc`
@@ -131,7 +131,7 @@ These items live strictly in Layer 0 (`kylver-tokens`, `kylver-protocol`, `kylve
     - TOML round-trips cleanly with absent fields defaulting safely; invalid/non-finite calibration numbers sanitize deterministically.
     - Serde round-trip tests cover every new `HdrCommand` and `CalibrationPatchEncoding` variant.
     - Zero new crate dependencies added to `kylver-tokens` or `kylver-protocol`.
-  - **Verification:** `mise run test -- -p kylver-tokens -p kylver-protocol` and `mise run check`.
+  - **Verification:** `mise run test -- hdr` and `mise run check`.
 
 - [ ] **Opt-in moxcms ICC profile parser and LUT compiler**
   - **Branch:** `hdr/core-icc-moxcms`
@@ -147,7 +147,7 @@ These items live strictly in Layer 0 (`kylver-tokens`, `kylver-protocol`, `kylve
     - Compiles cleanly both with and without `--features icc` (`kylver-tokens`, `kylver-protocol`, and `kylverctl` remain free of `moxcms`/`sha2`).
     - Accepts valid ICC v2/v4 matrix+TRC and LUT display profiles; rejects CMYK, Gray, Lab, DeviceLink, Abstract, malformed, and non-finite profiles.
     - Uses `moxcms` `0.8` without introducing duplicate versions in `Cargo.lock`.
-  - **Verification:** `mise run test -- -p kylver-core --features icc`, `mise run test -- -p kylver-core`, and `mise run check`.
+  - **Verification:** `mise run test -- hdr::icc`, `cargo test -p kylver-core --no-default-features`, and `mise run check`.
 
 ---
 
@@ -169,7 +169,7 @@ These items live strictly in Layer 0 (`kylver-tokens`, `kylver-protocol`, `kylve
     - `QuadColorUniforms` stays exactly 128 bytes (`HdrQuadUniforms` 256 bytes).
     - Headless GPU tests verify explicit `SrgbPiecewise`/`CompoundPower24` vs untagged `Gamma22`, BT.1886 black lift, BT.2390 `minLum` monotonicity and continuity, HLG pre-$\text{OETF}^{-1}$ lift (no double lift), and Oklab gamut compression without NaN/hue twist.
     - All existing `capture_blit.wgsl` tests pass with the updated `bt2020_to_rec709_clamped`.
-  - **Verification:** `mise run test -- -p kylver-gpu` and `mise run check`.
+  - **Verification:** `mise run test -- compositor::tests::hdr` and `mise run check`.
 
 - [ ] **Output 3D LUT, 1D shaper, and raw patch pass**
   - **Branch:** `hdr/gpu-output-lut-and-patch`
@@ -187,7 +187,7 @@ These items live strictly in Layer 0 (`kylver-tokens`, `kylver-protocol`, `kylve
     - Tetrahedral interpolation matches trilinear at vertices, stays smooth on neutral ramps, and never reads out of bounds at `u_1 == 1.0`.
     - Raw patch bypass ignores dimmer, Night Light, and peak clamp while preserving `FLAG_SWAP_RB` on `XR30`/`AR30` for all encodings.
     - Direct scanout blocks on `has_output_hdr_shader_override` on **both** HDR and SDR outputs.
-  - **Verification:** `mise run test -- -p kylver-gpu` and `mise run check`.
+  - **Verification:** `mise run test -- hdr_output` and `mise run check`.
 
 ---
 
@@ -211,7 +211,7 @@ These items live strictly in Layer 0 (`kylver-tokens`, `kylver-protocol`, `kylve
     - Explicitly tagged `srgb` and `compound_power_2_4` surfaces decode as piecewise sRGB on HDR outputs; untagged SDR continues decoding with `default_sdr.eotf`.
     - `output_color_description` advertises EDID chromaticity when valid (and keeps container `primaries` strictly `BT2020` for HDR PQ).
     - SDR companion PNGs carry matching `sRGB`/`gAMA` metadata (or `SrgbPiecewise` encoding).
-  - **Verification:** `mise run test -- -p kylver-compositor` and `mise run check`.
+  - **Verification:** `mise run test -- backend::scene::tests::hdr` and `mise run check`.
 
 - [ ] **Compositor calibration LUT lifecycle, patch lease, and teardown**
   - **Branch:** `hdr/compositor-lut-and-patch-lease`
@@ -238,7 +238,7 @@ These items live strictly in Layer 0 (`kylver-tokens`, `kylver-protocol`, `kylve
     - Patch lease rejects conflicting `session_id`, rejects mismatched polarity/shaper encoding, expires cleanly on TTL, and clears unconditionally on lock, VT pause, and output transitions.
     - Offscreen captures, screenshots, and recordings never bake in calibration LUTs or patches.
     - Headless compositor tests verify direct-scanout and hardware-cursor gating on both HDR and SDR outputs.
-  - **Verification:** `mise run test -- -p kylver-compositor` and `mise run check`.
+  - **Verification:** `mise run test -- hdr_store` and `mise run check`.
 
 - [ ] **Wayland input ICC ingestion**
   - **Branch:** `hdr/wayland-input-icc`
@@ -255,7 +255,7 @@ These items live strictly in Layer 0 (`kylver-tokens`, `kylver-protocol`, `kylve
   - **Acceptance criteria:**
     - Protocol error tests cover `AlreadySet`, `IncompleteSet`, `BadFd`, `BadSize` (`0` and `> 32 MiB`), `OutOfFile`, `> 4 MiB` graceful `Unsupported`, and `get_information` denial (`allow_info: false`).
     - Matrix+TRC and A2B/LUT ICC v2/v4 RGB profiles render accurately through `scene_hdr.wgsl` and hit the LRU cache on identical SHA-256 digests.
-  - **Verification:** `mise run test -- -p kylver-gpu -p kylver-compositor` and `mise run check`.
+  - **Verification:** `mise run test -- color_management` and `mise run check`.
 
 ---
 
@@ -277,7 +277,7 @@ These items live strictly in Layer 0 (`kylver-tokens`, `kylver-protocol`, `kylve
   - **Acceptance criteria:**
     - Mocked tests cover happy path, malformed `spotread` stdout, missing instrument / `udev` permission failure, cancellation killing subprocess cleanly, and `.ti3` formatting.
     - Never passes `-am`, `-bn`, `-qu`, `-G` immediately before `<src_profile.icm>`, or `-ir`/`-B` for mismatched HDR10 PQ targets.
-  - **Verification:** `mise run test -- -p kylver-services` and `mise run check`.
+  - **Verification:** `mise run test -- calibration` and `mise run check`.
 
 - [ ] **Thin synchronous CLI calibration runner**
   - **Branch:** `hdr/cli-calibration`
@@ -293,7 +293,7 @@ These items live strictly in Layer 0 (`kylver-tokens`, `kylver-protocol`, `kylve
   - **Acceptance criteria:**
     - `Cargo.toml` / `Cargo.lock` show zero new async/service/GPU deps in `kylverctl`.
     - CLI argument parsing, formatting, and JSON output tests pass, including polarity and TTL flag validation.
-  - **Verification:** `mise run test -- -p kylverctl` and `mise run check`.
+  - **Verification:** `mise run test -- cli::hdr` and `mise run check`.
 
 - [ ] **Settings Displays HDR calibration wizard**
   - **Branch:** `hdr/settings-calibration-wizard`
@@ -313,7 +313,7 @@ These items live strictly in Layer 0 (`kylver-tokens`, `kylver-protocol`, `kylve
   - **Acceptance criteria:**
     - Pure reducer unit tests cover every transition, cancel mid-sweep clearing patch, error recovery, and conflicting-mutation blocking.
     - Settings remains GPU-free (`FontSmoothing::Off`) and builds cleanly with `InMemorySettingsHost` and `LiveSettingsHost`.
-  - **Verification:** `mise run test -- -p kylver-settings` and `mise run check`.
+  - **Verification:** `mise run test -- pages::displays::hdr` and `mise run check`.
 
 ---
 
