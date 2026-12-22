@@ -1,18 +1,29 @@
 // SPDX-License-Identifier: MIT
 
 use super::*;
-use kylver_core::WorkspaceKey;
-use kylver_protocol::ipc::OverviewAction;
+use kylver_core::{MAX_OVERVIEW_FILTER_CHARS, WorkspaceKey};
+use kylver_protocol::automation::command::DesktopAction;
+use kylver_protocol::ipc::{Direction, OverviewAction};
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Action {
+    Desktop(DesktopAction),
+    Window(Window),
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct Window {
+    action: String,
+    window: String,
+}
+
+#[derive(Deserialize)]
 struct Manage {
     request_id: String,
-    action: String,
-    window: Option<String>,
-    output: Option<String>,
-    layout: Option<String>,
-    workspace: Option<u32>,
+    #[serde(flatten)]
+    action: Action,
     #[serde(default)]
     dry_run: bool,
     observe_after: Option<String>,
@@ -63,10 +74,12 @@ impl Isolated {
             _ => return Err(Code::Unsupported),
         };
         let before = self.snapshot()?;
-        let request = if op == Op::WindowManage {
-            self.window_command(&before, cmd)?
-        } else {
-            self.desktop_command(&before, cmd)?
+        let request = match (op, &cmd.action) {
+            (Op::WindowManage, Action::Window(window)) => self.window_command(&before, window)?,
+            (Op::DesktopManage, Action::Desktop(desktop)) => {
+                self.desktop_command(&before, desktop)?
+            }
+            _ => return Err(Code::InvalidArgument),
         };
         let dry_run = cmd.dry_run || self.dry_run;
         let mut result = json!({"request_id":cmd.request_id,"status":if dry_run{"rehearsed"}else{"accepted"},"delivered":!dry_run});
@@ -88,12 +101,8 @@ impl Isolated {
         Ok(result)
     }
 
-    fn window_command(&self, s: &CompositorSnapshot, cmd: &Manage) -> Result<ControlRequest, Code> {
-        if cmd.output.is_some() || cmd.workspace.is_some() || cmd.layout.is_some() {
-            return Err(Code::InvalidArgument);
-        }
-        let target = cmd.window.as_deref().ok_or(Code::InvalidArgument)?;
-        let id = self.refs.resolve_window(&self.id, target)?;
+    fn window_command(&self, s: &CompositorSnapshot, cmd: &Window) -> Result<ControlRequest, Code> {
+        let id = self.refs.resolve_window(&self.id, &cmd.window)?;
         let window = s
             .windows
             .iter()
@@ -114,53 +123,77 @@ impl Isolated {
     fn desktop_command(
         &self,
         s: &CompositorSnapshot,
-        cmd: &Manage,
+        cmd: &DesktopAction,
     ) -> Result<ControlRequest, Code> {
-        if cmd.window.is_some() {
-            return Err(Code::InvalidArgument);
-        }
-        let output = cmd
-            .output
-            .as_ref()
-            .map(|target| {
-                s.outputs
-                    .iter()
-                    .enumerate()
-                    .find(|(index, _)| self.output(*index) == *target)
-                    .map(|(_, o)| o.name.clone())
-                    .ok_or(Code::StaleTarget)
-            })
-            .transpose()?;
-        let layout = cmd.layout.as_deref();
-        Ok(match (cmd.action.as_str(), layout, cmd.workspace, output) {
-            (
-                "set_layout",
-                Some(id @ ("master" | "scroll" | "dwindle" | "floating")),
-                None,
-                Some(out),
-            ) => ControlRequest::LayoutSet {
-                id: id.to_owned(),
-                output: Some(out),
-            },
-            ("cycle_layout", None, None, Some(out)) => {
-                ControlRequest::LayoutCycle { output: Some(out) }
-            }
-            ("switch_workspace", None, Some(id @ 1..=WorkspaceKey::MAX_INDEX), Some(out)) => {
-                ControlRequest::SwitchWorkspace {
-                    id,
-                    output: Some(out),
+        let resolve = |target: &str| {
+            s.outputs
+                .iter()
+                .enumerate()
+                .find(|(index, _)| self.output(*index) == target)
+                .map(|(_, o)| o.name.clone())
+                .ok_or(Code::StaleTarget)
+        };
+        Ok(match cmd {
+            DesktopAction::SetLayout { layout, output } => {
+                if !matches!(
+                    layout.as_str(),
+                    "master" | "scroll" | "dwindle" | "floating"
+                ) {
+                    return Err(Code::InvalidArgument);
+                }
+                ControlRequest::LayoutSet {
+                    id: layout.clone(),
+                    output: Some(resolve(output)?),
                 }
             }
-            ("overview.open", None, None, None) => ControlRequest::Overview {
-                action: OverviewAction::Open,
+            DesktopAction::CycleLayout { output } => ControlRequest::LayoutCycle {
+                output: Some(resolve(output)?),
             },
-            ("overview.close", None, None, None) => ControlRequest::Overview {
-                action: OverviewAction::Close { confirm: false },
+            DesktopAction::SwitchWorkspace { workspace, output } => {
+                if workspace.get() > WorkspaceKey::MAX_INDEX {
+                    return Err(Code::InvalidArgument);
+                }
+                ControlRequest::SwitchWorkspace {
+                    id: workspace.get(),
+                    output: Some(resolve(output)?),
+                }
+            }
+            _ => ControlRequest::Overview {
+                action: overview_command(s, cmd)?,
             },
-            ("overview.toggle", None, None, None) => ControlRequest::Overview {
-                action: OverviewAction::Toggle,
-            },
-            _ => return Err(Code::InvalidArgument),
         })
     }
+}
+
+fn overview_command(s: &CompositorSnapshot, cmd: &DesktopAction) -> Result<OverviewAction, Code> {
+    let action = match cmd {
+        DesktopAction::OverviewOpen {} => return Ok(OverviewAction::Open),
+        DesktopAction::OverviewClose {} => return Ok(OverviewAction::Close { confirm: false }),
+        DesktopAction::OverviewToggle {} => return Ok(OverviewAction::Toggle),
+        DesktopAction::OverviewFilter { filter } => {
+            if filter.starts_with(char::is_whitespace)
+                || filter.chars().any(char::is_control)
+                || filter.chars().count() > MAX_OVERVIEW_FILTER_CHARS
+            {
+                return Err(Code::InvalidArgument);
+            }
+            OverviewAction::SetFilter {
+                query: filter.clone(),
+            }
+        }
+        DesktopAction::OverviewMove { direction } => OverviewAction::MoveSelection {
+            direction: match direction.as_str() {
+                "left" => Direction::Left,
+                "right" => Direction::Right,
+                "up" => Direction::Up,
+                "down" => Direction::Down,
+                _ => return Err(Code::InvalidArgument),
+            },
+        },
+        _ => return Err(Code::Unsupported),
+    };
+    if !s.overview.as_ref().is_some_and(|o| o.active) {
+        return Err(Code::Blocked);
+    }
+    Ok(action)
 }
