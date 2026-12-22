@@ -299,3 +299,69 @@ fn broker_scene_consent_stop_cancels_queued_requests_and_pending_decisions() {
     demo.scene.pump_bar();
     assert!(demo.scene.shell.2.consents.is_empty());
 }
+
+#[test]
+fn panel_badge_can_be_clicked_across_outputs_without_hover_revoking_the_watch() {
+    use smithay::backend::input::ButtonState;
+
+    let mut demo = Inspection::new();
+    let (_caller, peer) = demo.start();
+    demo.approve();
+    let reply = demo.present();
+    demo.send_tree(&reply, vec![]);
+    let observation: ObservedPanel = read_frame(&mut BufReader::new(&peer), OBSERVATION_BYTES)
+        .expect("response")
+        .expect("tree");
+    let scene = &mut demo.scene;
+    let primary = scene.state.core.focused_output();
+    let second = scene.state.outputs.output_by_name("DP-2").expect("DP-2").id;
+    assert_ne!(primary, second);
+    let crossing = (2120., 500.).into();
+    let delta = crossing - scene.state.pointer_location;
+    scene
+        .state
+        .apply_relative_pointer_motion(delta, delta, 10, 10_000);
+    scene.poll();
+    assert_eq!(scene.state.pointer_location, crossing);
+    assert_eq!(scene.state.core.focused_output(), primary);
+    assert_eq!(
+        scene.state.structural_revision,
+        observation.scene.structural_revision
+    );
+
+    scene.state.apply_pointer_motion((3200., 26.).into(), 20);
+    scene.poll();
+    assert!(scene.state.broker_badge_presented());
+    assert!(
+        scene
+            .server
+            .intercept_broker_primary(&scene.state, ButtonState::Pressed, || "mouse".into(),)
+    );
+    revoked(peer);
+    scene.poll();
+    assert!(!scene.state.broker_activity);
+    scene.state.apply_pointer_motion(crossing, 30);
+    assert_eq!(scene.state.core.focused_output(), second);
+}
+
+#[test]
+fn panel_badge_still_revokes_on_explicit_output_focus_change() {
+    use smithay::backend::input::ButtonState;
+
+    let mut demo = Inspection::new();
+    let (_caller, peer) = demo.start();
+    demo.approve();
+    let _reply = demo.present();
+    let scene = &mut demo.scene;
+    let second = scene.state.outputs.output_by_name("DP-2").expect("DP-2").id;
+    scene.state.apply_pointer_motion((2120., 500.).into(), 10);
+    scene.poll();
+    assert!(scene.state.broker_badge_presented());
+    scene
+        .state
+        .apply_pointer_button(0x110, ButtonState::Pressed, 20);
+    assert_eq!(scene.state.core.focused_output(), second);
+    scene.poll();
+    revoked(peer);
+    assert!(!scene.state.broker_activity);
+}
