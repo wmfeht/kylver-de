@@ -420,15 +420,10 @@ impl CubeParserState {
 
     fn push_triplet(&mut self, line: usize, content: &str) -> Result<(), CubeParseError> {
         let raw = parse_triplet(line, content)?;
-        let clamped = [
-            raw[0].clamp(0.0, self.upper_bound),
-            raw[1].clamp(0.0, self.upper_bound),
-            raw[2].clamp(0.0, self.upper_bound),
-        ];
         if let Some(expected_1d) = self.shaper_1d_size
             && self.shaper_1d.len() < expected_1d
         {
-            self.shaper_1d.push(clamped);
+            self.shaper_1d.push(clamp_triplet(raw, 1.0));
             return Ok(());
         }
         let Some(size_3d) = self.lut_3d_size else {
@@ -438,7 +433,7 @@ impl CubeParserState {
         if self.data_3d.len() >= expected_3d {
             return Err(CubeParseError::TrailingData { line });
         }
-        self.data_3d.push(clamped);
+        self.data_3d.push(clamp_triplet(raw, self.upper_bound));
         Ok(())
     }
 
@@ -513,11 +508,20 @@ fn validate_domain(min: [f32; 3], max: [f32; 3]) -> Result<(), CubeParseError> {
     Ok(())
 }
 
+fn clamp_triplet(raw: [f32; 3], upper_bound: f32) -> [f32; 3] {
+    [
+        raw[0].clamp(0.0, upper_bound),
+        raw[1].clamp(0.0, upper_bound),
+        raw[2].clamp(0.0, upper_bound),
+    ]
+}
+
 fn domain_axis_valid(min: f32, max: f32) -> bool {
     if !min.is_finite() || !max.is_finite() {
         return false;
     }
-    max > min + MIN_DOMAIN_SPAN
+    let span = max - min;
+    span.is_finite() && span > MIN_DOMAIN_SPAN
 }
 
 struct SizeSpec {
@@ -735,6 +739,12 @@ fn lab_f(t: f64) -> f64 {
 
 #[must_use]
 pub fn ciede2000_xyz_d65(xyz1: [f32; 3], xyz2: [f32; 3], ref_white_xyz: [f32; 3]) -> f32 {
+    if !is_valid_reference_white(ref_white_xyz) {
+        return 0.0;
+    }
+    if !is_finite_vec3(xyz1) || !is_finite_vec3(xyz2) {
+        return 0.0;
+    }
     let lab1 = xyz_to_lab_d65(xyz1, ref_white_xyz);
     let lab2 = xyz_to_lab_d65(xyz2, ref_white_xyz);
     ciede2000(lab1, lab2)
@@ -860,6 +870,9 @@ pub fn xyz_to_itp(xyz_nits: [f32; 3]) -> [f32; 3] {
 
 #[must_use]
 pub fn delta_e_itp(xyz1_nits: [f32; 3], xyz2_nits: [f32; 3]) -> f32 {
+    if !is_finite_vec3(xyz1_nits) || !is_finite_vec3(xyz2_nits) {
+        return 0.0;
+    }
     let a = xyz_to_itp(xyz1_nits);
     let b = xyz_to_itp(xyz2_nits);
     let di = f64::from(a[0]) - f64::from(b[0]);
@@ -1147,6 +1160,52 @@ LUT_3D_SIZE 2
     }
 
     #[test]
+    fn rejects_overflowed_domain_span() {
+        let text = "\
+LUT_3D_SIZE 2
+DOMAIN_MIN -3.0e38 0.0 0.0
+DOMAIN_MAX 3.0e38 1.0 1.0
+0 0 0
+0 0 0
+0 0 0
+0 0 0
+0 0 0
+0 0 0
+0 0 0
+0 0 0
+";
+        assert_eq!(
+            parse_cube_unrestricted(text, CubeOutputBounds::DisplayEncoded),
+            Err(CubeParseError::NonMonotonicDomain { axis: 0 })
+        );
+    }
+
+    #[test]
+    fn clamps_shaper_1d_to_unit_range_for_linear_hdr() {
+        let text = "\
+LUT_1D_SIZE 2
+LUT_3D_SIZE 2
+-0.2 0.5 2.5
+0.1 1.5 10.0
+-0.2 0.5 1.8
+0.0 0.0 0.0
+0.0 0.0 0.0
+0.0 0.0 0.0
+0.0 0.0 0.0
+0.0 0.0 0.0
+0.0 0.0 0.0
+2.5 5.0 100.0
+";
+        let lut = parse_cube_unrestricted(text, CubeOutputBounds::LinearHdr { max_value: 10.0 })
+            .expect("combined linear HDR LUT");
+        assert_eq!(lut.shaper_1d(), &[[0.0, 0.5, 1.0], [0.1, 1.0, 1.0]]);
+        assert_eq!(
+            (lut.entry_3d(0, 0, 0), lut.entry_3d(1, 1, 1)),
+            (Some([0.0, 0.5, 1.8]), Some([2.5, 5.0, 10.0]))
+        );
+    }
+
+    #[test]
     fn f16_conversion_matches_ieee754() {
         assert_eq!(
             [
@@ -1245,5 +1304,25 @@ LUT_3D_SIZE 2
         let diff_dark = delta_e_itp(w10, d65_reference_white_xyz(15.0));
         assert!(diff_bright > 0.0 && diff_dark > diff_bright);
         assert_close(xyz_to_itp(d65_reference_white_xyz(10_000.0))[0], 1.0, 1e-3);
+    }
+
+    #[test]
+    fn delta_e_returns_zero_for_one_sided_non_finite_inputs() {
+        let white = d65_reference_white_xyz(203.0);
+        for bad in [
+            [f32::NAN, 0.0, 0.0],
+            [0.0, f32::INFINITY, 0.0],
+            [0.0, 0.0, f32::NEG_INFINITY],
+        ] {
+            assert_eq!(ciede2000_xyz_d65(white, bad, white), 0.0);
+            assert_eq!(ciede2000_xyz_d65(bad, white, white), 0.0);
+            assert_eq!(delta_e_itp(white, bad), 0.0);
+            assert_eq!(delta_e_itp(bad, white), 0.0);
+        }
+        assert_eq!(ciede2000_xyz_d65(white, white, [0.0, 203.0, 203.0]), 0.0);
+        assert_eq!(
+            ciede2000_xyz_d65(white, white, [f32::NAN, 203.0, 203.0]),
+            0.0
+        );
     }
 }
