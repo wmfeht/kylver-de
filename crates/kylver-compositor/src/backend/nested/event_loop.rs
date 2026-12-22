@@ -119,7 +119,9 @@ impl NestedBackend {
         for event in events.drain(..) {
             if let Some(ipc) = &mut self.session.ipc_server {
                 match &event {
-                    NestedEvent::FocusChanged(false) => ipc.suspend_broker(&self.state),
+                    NestedEvent::FocusChanged(false) | NestedEvent::Occluded(true) => {
+                        ipc.suspend_broker(&self.state);
+                    }
                     NestedEvent::Input(input) if ipc.intercept_broker_stop(&self.state, input) => {
                         continue;
                     }
@@ -251,6 +253,14 @@ impl NestedBackend {
 
     fn poll_services(&mut self) {
         let was_active = self.state.broker_activity;
+        if self.state.broker_badge_presented()
+            && (!self.window.has_focus() || self.window.is_minimized() == Some(true))
+        {
+            self.state.invalidate_broker_badge();
+            if let Some(ipc) = &mut self.session.ipc_server {
+                ipc.suspend_broker(&self.state);
+            }
+        }
         if let Some(ref mut srv) = self.session.ipc_server
             && srv.poll_with_accept_limit(&mut self.state, ACCEPTS_PER_LISTENER)
         {

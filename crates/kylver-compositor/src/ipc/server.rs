@@ -279,7 +279,7 @@ impl IpcServer {
             broker.shows_badge()
         });
         let mut handled_any = active != state.broker_activity;
-        state.broker_activity = active;
+        state.set_broker_activity(active);
         handled_any |= self.complete_replies(state, now);
         handled_any |= self.expire_replies(state, now);
         handled_any |= self.complete_restarts_at(state, now);

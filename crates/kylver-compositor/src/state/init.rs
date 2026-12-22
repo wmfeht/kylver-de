@@ -263,7 +263,7 @@ state_parts! {
         suppressed_tablet_tip,
         modal_windows, xdg_dialog_surfaces, pending_toplevel_placement, unmapped_wayland_toplevels,
         pending_compositor_resize_serial, suppress_compositor_resize_serial_for,
-        pending_resize_anchors, broker_activity, last_visual_bell, system_bell_count, pending_bell_event,
+        pending_resize_anchors, broker_activity, broker_badge, last_visual_bell, system_bell_count, pending_bell_event,
         bell_last_ring_by_client, bell_last_unattributed_ring,
         dmabuf_global, capture_dmabuf_formats, capture_dmabuf_dev_t, drm_syncobj_state,
         pending_syncobj_sources, app_catalog_cache, pending_ghost_launches,

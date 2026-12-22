@@ -104,6 +104,7 @@ use smithay::wayland::selection::SelectionTarget;
 mod activation;
 mod animations;
 mod bell;
+mod broker_badge;
 mod capture_actions;
 mod config_input;
 mod config_reloads;
@@ -418,6 +419,7 @@ pub struct KylverState {
     /// Timestamp of the most recent visual bell pulse (for scene flash and shell hooks).
     pub last_visual_bell: Option<Instant>,
     pub(crate) broker_activity: bool,
+    broker_badge: broker_badge::Presentation,
     /// Cumulative number of accepted `xdg_system_bell_v1::ring` requests.
     system_bell_count: u64,
     /// Latest pending system bell notification `(Option<WindowId>)` awaiting shell/audio pickup.
@@ -734,9 +736,10 @@ impl<'a> StartupPaths<'a> {
 }
 
 pub(crate) fn broker_badge_rect([width, height]: [f32; 2]) -> kylver_core::Rect {
-    let scale = 1.0_f32.min(width / 112.0).min(height / 36.0);
-    let w = 112.0 * scale;
-    let h = 36.0 * scale;
+    let [badge_width, badge_height] = broker_badge::SIZE;
+    let scale = 1.0_f32.min(width / badge_width).min(height / badge_height);
+    let w = badge_width * scale;
+    let h = badge_height * scale;
     kylver_core::Rect::new(
         ((width - w) * 0.5).floor().max(0.0),
         (height - h).clamp(0.0, 8.0),

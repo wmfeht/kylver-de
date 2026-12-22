@@ -162,3 +162,72 @@ fn nested_scene_cursor_generation_sync_reloads_on_input_config_change() {
     );
     assert!(!scene.sync_cursor_generation(&state));
 }
+
+#[test]
+fn broker_badge_requires_a_visible_nested_surface_matching_the_output() {
+    let (_display, mut state) = create_test_state(Size::new(800, 600));
+    let spec = build_nested_output_render_spec(&state, (800, 600));
+    let resized = build_nested_output_render_spec(&state, (800, 700));
+    state.set_broker_activity(true);
+    let badge = state.broker_badge_epoch();
+    for (target, visible, expected) in [
+        (&spec, true, true),
+        (&spec, false, false),
+        (&resized, true, false),
+        (&spec, true, true),
+    ] {
+        render::record_badge_on_present(&mut state, target, badge, visible);
+        assert_eq!(state.broker_badge_presented(), expected);
+    }
+    render::record_badge_on_present(&mut state, &spec, None, true);
+    assert!(!state.broker_badge_presented());
+}
+
+#[test]
+fn broker_badge_loses_its_receipt_without_redrawing_when_occluded() {
+    let (_display, mut state) = create_test_state(Size::new(800, 600));
+    let mut input = TestInput::default();
+    let mut adapter = NestedInputAdapter::new(800, 600, false);
+    let mut occlusion = |hidden| {
+        adapter
+            .translate_window_event(&winit::event::WindowEvent::Occluded(hidden), 0)
+            .expect("visibility event")
+    };
+    let spec = build_nested_output_render_spec(&state, (800, 600));
+    state.set_broker_activity(true);
+    let badge = state.broker_badge_epoch();
+    render::record_badge_on_present(&mut state, &spec, badge, true);
+    assert!(state.broker_badge_presented());
+
+    input.apply(&mut state, occlusion(true));
+    assert!(!state.broker_badge_presented());
+    assert!(state.broker_badge_epoch().is_none());
+    render::record_badge_on_present(&mut state, &spec, badge, true);
+    assert!(!state.broker_badge_presented());
+
+    input.apply(&mut state, occlusion(false));
+    render::record_badge_on_present(&mut state, &spec, badge, true);
+    assert!(!state.broker_badge_presented());
+    let fresh = state.broker_badge_epoch();
+    render::record_badge_on_present(&mut state, &spec, fresh, true);
+    assert!(state.broker_badge_presented());
+}
+
+#[test]
+fn broker_badge_rejects_a_matching_tiny_nested_surface() {
+    let (_display, mut state) = create_test_state(Size::new(800, 600));
+    let mut input = TestInput::default();
+    input.apply(
+        &mut state,
+        NestedEvent::Resized {
+            width: 0,
+            height: 0,
+        },
+    );
+    let spec = build_nested_output_render_spec(&state, (1, 1));
+    state.set_broker_activity(true);
+    let badge = state.broker_badge_epoch();
+    assert!(badge.is_some());
+    render::record_badge_on_present(&mut state, &spec, badge, true);
+    assert!(!state.broker_badge_presented());
+}

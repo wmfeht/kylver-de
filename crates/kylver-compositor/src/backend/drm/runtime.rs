@@ -110,6 +110,7 @@ pub(super) enum PresentedBuffer {
 /// `FB_DAMAGE_CLIPS` property blob ownership (destroyed automatically on [`Drop`]), and drained
 /// `wp_presentation_feedback` callbacks.
 pub(super) struct PresentedFrame {
+    pub(super) broker_badge: Option<std::num::NonZeroU64>,
     pub(super) contents: crate::presentation::FrameContents,
     pub(super) receipts: super::receipts::FrameReceipts,
     pub(super) buffer: PresentedBuffer,
@@ -130,22 +131,22 @@ impl PresentedFrame {
             contents,
             receipts,
             _damage_clips: None,
+            broker_badge: None,
         }
     }
 
-    pub(super) const fn new_with_damage_clips(
+    pub(super) fn composited(
         buffer: PresentedBuffer,
         feedbacks: PendingPresentationFeedbacks,
         contents: crate::presentation::FrameContents,
         receipts: super::receipts::FrameReceipts,
         damage_clips: Option<PlaneDamageClips>,
+        broker_badge: Option<std::num::NonZeroU64>,
     ) -> Self {
         Self {
-            buffer,
-            feedbacks,
-            contents,
-            receipts,
             _damage_clips: damage_clips,
+            broker_badge,
+            ..Self::new(buffer, feedbacks, contents, receipts)
         }
     }
 
