@@ -154,14 +154,30 @@ impl Channel {
         }
     }
 
-    pub(super) fn stop(&mut self, state: &KylverState, _executable: &TrustedExecutable) -> bool {
+    #[cfg(debug_assertions)]
+    pub(super) fn demo_active(&self, state: &KylverState) -> bool {
+        self.activity.as_ref().is_some_and(|a| a.active(state))
+            || (self.drill_deadline.is_some_and(|end| Instant::now() < end)
+                && state.broker_badge_epoch().is_some())
+    }
+
+    pub(super) fn stop(
+        &mut self,
+        state: &KylverState,
+        _executable: &TrustedExecutable,
+        _trigger: &'static str,
+    ) -> bool {
+        #[cfg(debug_assertions)]
+        if self.drill_deadline.is_some() {
+            tracing::info!(trigger = _trigger, "STOP badge drill stopped by user");
+        }
         #[cfg(debug_assertions)]
         if self
             .activity
             .as_mut()
             .is_some_and(|a| a.presented(state, _executable))
         {
-            tracing::info!("STOP badge stopped by user");
+            tracing::info!(trigger = _trigger, "STOP badge stopped by user");
         }
         self.cancel(state)
     }
@@ -344,6 +360,9 @@ mod tests {
         let mut channel = Channel::with_drill(true);
         channel.poll(&listener, &executable, &mut state);
         assert!(channel.shows_badge());
+        assert!(!channel.demo_active(&state));
+        state.set_broker_activity(true);
+        assert!(channel.demo_active(&state));
         let (client, server) = UnixStream::pair().expect("pair");
         let scope = InspectPanel {
             version: VERSION,
@@ -355,7 +374,9 @@ mod tests {
             read_frame::<Event>(&mut io::BufReader::new(client), FRAME_BYTES),
             Ok(Some(Event::Revoked))
         ));
-        assert!(channel.cancel(&state));
+        assert!(channel.stop(&state, &executable, "Escape"));
+        assert!(!channel.demo_active(&state));
+        state.set_broker_activity(false);
         channel.poll(&listener, &executable, &mut state);
         assert!(!channel.shows_badge());
         assert!(!channel.cancel(&state));

@@ -130,6 +130,13 @@ impl IpcServer {
         })
     }
 
+    #[cfg(debug_assertions)]
+    pub(crate) fn enable_nested_stop_escape(&mut self) {
+        if let Some(broker) = &mut self.broker {
+            broker.nested_stop_escape = true;
+        }
+    }
+
     pub(crate) fn intercept_broker_stop<B: InputBackend>(
         &mut self,
         state: &KylverState,

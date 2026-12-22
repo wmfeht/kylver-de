@@ -195,3 +195,60 @@ fn broker_activity_stop_retires_even_unaccepted_socket_requests() {
     let peer = start(&mut scene);
     present(&mut scene, &peer);
 }
+
+fn escape(scene: &mut Scene, transition: KeyState) -> bool {
+    scene
+        .server
+        .intercept_broker_key(&scene.state, 9_u32.into(), transition, || {
+            "keyboard".to_owned()
+        })
+}
+
+#[test]
+fn broker_activity_nested_escape_requires_opt_in_and_an_active_demo() {
+    let mut scene = Scene::new();
+    let peer = start(&mut scene);
+    present(&mut scene, &peer);
+    assert!(!escape(&mut scene, KeyState::Pressed));
+    assert!(!escape(&mut scene, KeyState::Released));
+    waiting(&peer);
+
+    scene.server.enable_nested_stop_escape();
+    assert!(escape(&mut scene, KeyState::Pressed));
+    revoked(peer);
+    scene.poll();
+    assert!(escape(&mut scene, KeyState::Pressed));
+    assert!(escape(&mut scene, KeyState::Released));
+    assert!(!escape(&mut scene, KeyState::Pressed));
+    assert!(!escape(&mut scene, KeyState::Released));
+
+    let panel = scene.subscribe();
+    assert!(!escape(&mut scene, KeyState::Pressed));
+    assert!(!escape(&mut scene, KeyState::Released));
+    waiting(&panel);
+}
+
+#[test]
+fn broker_activity_nested_escape_leaves_protected_dialog_input_alone() {
+    let mut scene = Scene::new();
+    scene.server.enable_nested_stop_escape();
+    let peer = start(&mut scene);
+    present(&mut scene, &peer);
+    scene.protect();
+    assert!(!escape(&mut scene, KeyState::Pressed));
+    assert!(!escape(&mut scene, KeyState::Released));
+    scene.poll();
+    revoked(peer);
+}
+
+#[test]
+fn broker_activity_nested_escape_survives_interruption_without_eating_the_next_press() {
+    let mut scene = Scene::new();
+    scene.server.enable_nested_stop_escape();
+    let peer = start(&mut scene);
+    assert!(escape(&mut scene, KeyState::Pressed));
+    revoked(peer);
+    scene.server.suspend_broker(&scene.state);
+    assert!(!escape(&mut scene, KeyState::Pressed));
+    assert!(!escape(&mut scene, KeyState::Released));
+}

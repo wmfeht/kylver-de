@@ -69,11 +69,20 @@ impl Channel {
 }
 
 impl Activity {
-    fn current(&mut self, state: &KylverState, executable: &TrustedExecutable) -> bool {
+    pub(super) fn active(&self, state: &KylverState) -> bool {
+        let deadline = if self.sent {
+            self.until
+        } else {
+            self.handshake
+        };
         state.broker_badge_epoch() == Some(self.epoch)
+            && (!self.sent || state.broker_badge_presented())
             && Context::current(state) == Some(self.context)
-            && quiet(&mut self.peer, executable)
-            && Instant::now() < self.until
+            && Instant::now() < deadline
+    }
+
+    fn current(&mut self, state: &KylverState, executable: &TrustedExecutable) -> bool {
+        quiet(&mut self.peer, executable) && self.active(state)
     }
 
     pub(super) fn presented(
@@ -81,7 +90,7 @@ impl Activity {
         state: &KylverState,
         executable: &TrustedExecutable,
     ) -> bool {
-        self.sent && state.broker_badge_presented() && self.current(state, executable)
+        self.sent && self.current(state, executable)
     }
 
     pub(super) fn revoke(&mut self) {
@@ -89,10 +98,7 @@ impl Activity {
     }
 
     pub(super) fn poll(&mut self, state: &KylverState, executable: &TrustedExecutable) -> bool {
-        if !self.current(state, executable)
-            || (!self.sent && Instant::now() >= self.handshake)
-            || (self.sent && !state.broker_badge_presented())
-        {
+        if !self.current(state, executable) {
             self.revoke();
             return false;
         }

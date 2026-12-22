@@ -59,6 +59,12 @@ impl ApplicationHandler for FrameEventCollector<'_> {
 
 impl NestedBackend {
     pub(super) fn run_loop(&mut self) -> anyhow::Result<()> {
+        #[cfg(debug_assertions)]
+        if std::env::var_os("KYLVER_TEST_NESTED_STOP_ESCAPE").is_some_and(|v| v == "1")
+            && let Some(ipc) = &mut self.session.ipc_server
+        {
+            ipc.enable_nested_stop_escape();
+        }
         if std::env::var_os("KYLVER_NESTED_SIMULATE_HDR").is_some_and(|v| v == "1") {
             self.state.simulated_nested_hdr = true;
             info!(
