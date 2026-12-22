@@ -230,6 +230,13 @@ impl IpcServer {
             || !self.writers.is_empty()
     }
 
+    pub(crate) fn needs_poll(&self, state: &KylverState) -> bool {
+        // Stop can revoke the last watch between polls, leaving only the badge to clear.
+        state.broker_activity
+            || self.has_active_io()
+            || self.broker.as_ref().is_some_and(BrokerProbe::has_access)
+    }
+
     fn inflight_count(&self) -> usize {
         self.readers.len()
             + self.pending_replies.len()
@@ -250,11 +257,13 @@ impl IpcServer {
     pub(crate) fn poll_with_accept_limit(&mut self, state: &mut KylverState, limit: usize) -> bool {
         let now = Instant::now();
         let _ = state.poll_session_lock();
-        if let Some(broker) = &mut self.broker {
+        let active = self.broker.as_mut().is_some_and(|broker| {
             broker.poll(state);
-        }
-
-        let mut handled_any = self.complete_replies(state, now);
+            broker.has_access()
+        });
+        let mut handled_any = active != state.broker_activity;
+        state.broker_activity = active;
+        handled_any |= self.complete_replies(state, now);
         handled_any |= self.expire_replies(state, now);
         handled_any |= self.complete_restarts_at(state, now);
         handled_any |= self.accept_connections(now, limit);

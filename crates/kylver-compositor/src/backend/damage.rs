@@ -480,6 +480,7 @@ pub struct OutputSceneGlobalState {
     pub active_workspace: u32,
     /// Whether fullscreen mode is active on this output.
     pub has_fullscreen: bool,
+    pub broker_activity: bool,
     /// Bit-exact software CTM matrix when active (`None` when hardware CTM or identity).
     pub shader_ctm_bits: Option<[u32; 9]>,
     /// Conservative full-frame override set whenever overview, workspace slide, spring animations,
@@ -792,6 +793,7 @@ mod tests {
             wallpaper_generations: [None, None],
             active_workspace: 1,
             has_fullscreen: false,
+            broker_activity: false,
             shader_ctm_bits: None,
             force_full_frame: false,
         }

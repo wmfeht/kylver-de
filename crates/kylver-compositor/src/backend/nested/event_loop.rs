@@ -10,8 +10,8 @@ use super::{
     map_ssd_cursor_icon, render::FrameResult,
 };
 use crate::{
-    LockerPollOutcome, ipc::IpcServer, poll_shell_supervisor,
-    shell_protocol::classify_accepted_client, state::INACTIVE_WORKSPACE_FRAME_CALLBACK_INTERVAL,
+    LockerPollOutcome, poll_shell_supervisor, shell_protocol::classify_accepted_client,
+    ssd_input::SsdCursorIcon, state::INACTIVE_WORKSPACE_FRAME_CALLBACK_INTERVAL,
 };
 use anyhow::Context;
 use schedule::{FramePace, FrameTarget, Scheduler};
@@ -159,8 +159,17 @@ impl NestedBackend {
             self.power.exposed(&self.state);
         }
         if let Some(icon) = outcome.ssd_cursor_icon {
-            self.window.set_cursor(map_ssd_cursor_icon(icon));
+            self.set_host_cursor(icon);
         }
+    }
+
+    fn set_host_cursor(&self, icon: SsdCursorIcon) {
+        let icon = if self.state.broker_activity {
+            SsdCursorIcon::Default
+        } else {
+            icon
+        };
+        self.window.set_cursor(map_ssd_cursor_icon(icon));
     }
 
     pub(super) fn sync_dimensions(&mut self) -> (u32, u32) {
@@ -241,9 +250,13 @@ impl NestedBackend {
     }
 
     fn poll_services(&mut self) {
+        let was_active = self.state.broker_activity;
         if let Some(ref mut srv) = self.session.ipc_server
             && srv.poll_with_accept_limit(&mut self.state, ACCEPTS_PER_LISTENER)
         {
+            if was_active != self.state.broker_activity {
+                self.set_host_cursor(self.graphics.scene.ssd_hover.cursor_icon());
+            }
             self.needs_redraw = true;
         }
 
@@ -315,9 +328,7 @@ impl NestedBackend {
         }
 
         if self.graphics.scene.sync_cursor_generation(&self.state) {
-            self.window.set_cursor(map_ssd_cursor_icon(
-                self.graphics.scene.ssd_hover.cursor_icon(),
-            ));
+            self.set_host_cursor(self.graphics.scene.ssd_hover.cursor_icon());
             self.needs_redraw = true;
         }
 
@@ -373,7 +384,7 @@ impl NestedBackend {
             .session
             .ipc_server
             .as_ref()
-            .is_some_and(IpcServer::has_active_io)
+            .is_some_and(|srv| srv.needs_poll(&self.state))
             .then_some(Duration::from_millis(4));
         pace.timeout(
             now,

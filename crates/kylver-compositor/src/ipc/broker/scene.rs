@@ -137,6 +137,10 @@ impl Channel {
         self.lease = lease.observe(state).map(|_| lease);
     }
 
+    pub(super) fn has_access(&self) -> bool {
+        self.lease.is_some() || self.watch.is_some()
+    }
+
     pub(super) fn active(&self) -> bool {
         !self.pending.is_empty() || self.watch.is_some()
     }

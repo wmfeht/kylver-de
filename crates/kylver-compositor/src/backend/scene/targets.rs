@@ -424,7 +424,8 @@ fn common_reuse_preconditions_ignoring_cursor<'a>(
     let compatible = !query.state.capture_blocked()
         && size == query.output_size
         && query.options.only_window.is_none()
-        && !(query.options.exclude_capture_ui && super::has_visible_capture_ui(query.state));
+        && !(query.options.exclude_capture_ui
+            && (query.state.broker_activity || super::has_visible_capture_ui(query.state)));
     compatible.then_some((tex, fmt))
 }
 

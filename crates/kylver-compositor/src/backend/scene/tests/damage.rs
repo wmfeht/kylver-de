@@ -317,3 +317,153 @@ fn select_partial_render_rects_suppresses_partial_damage_until_slot_contents_def
         None
     );
 }
+
+#[test]
+fn broker_badge_changes_output_pixels_and_damage_but_never_window_pixels() {
+    let _gpu = scene_gpu_guard();
+    let (w, h) = (200_u32, 160_u32);
+    let mut display: Display<KylverState> = Display::new().expect("display");
+    let mut state = KylverState::new_with_theme_store(
+        display.handle(),
+        "kylver-broker-badge".to_owned(),
+        Size::new(w as i32, h as i32),
+        true,
+        None,
+        None,
+        None,
+        kylver_tokens::ThemeStore::new(SemanticTokens::dark_default()),
+    )
+    .expect("state");
+    state.headless_mode = true;
+    let _client = DamageTestSurface::setup(&mut display, &mut state, (w, h));
+    settle_springs(&mut state, 240);
+    let mut panels =
+        MemfdPanelHost::new_internal_texture(VulkanHostContext::new().expect("Vulkan"));
+    let mut host = StageBSceneHost::new(panels.context()).expect("scene");
+    let usage = wgpu::TextureUsages::RENDER_ATTACHMENT
+        | wgpu::TextureUsages::TEXTURE_BINDING
+        | wgpu::TextureUsages::COPY_SRC;
+    let (tex, view) = create_offscreen_target(panels.context(), w, h, usage);
+    let spec = OutputRenderTargetSpec::unscaled(state.core.focused_output(), (w, h));
+    let mut tracker = OutputDamageTracker::new();
+    let mut frames = Vec::new();
+    for active in [false, true, false] {
+        state.broker_activity = active;
+        let (_, plan) = render_damage_slot(
+            (&mut host, &mut state, &mut panels),
+            (&tex, &view, spec),
+            Some((&tracker, 1)),
+        );
+        let plan = plan.expect("damage");
+        assert!(plan.scanout_damage_clips.is_none());
+        tracker.commit(plan.pending_commit);
+        frames.push(readback_texture_rgba(panels.context(), &tex, w, h).expect("readback"));
+        if active {
+            assert_eq!(
+                host.evaluate_output_scanout(&state, &lock_and_ime::unscaled_scanout_caps((w, h))),
+                DirectScanoutDecision::Composite {
+                    reason: DirectScanoutFallbackReason::ObstructedByOverlay(
+                        OverlayBlockerKind::HudOrOsd
+                    )
+                }
+            );
+        }
+    }
+    assert_eq!(frames[0], frames[2]);
+    let square = (26 * w as usize + 64) * 4;
+    assert_ne!(
+        &frames[0][square..square + 4],
+        &frames[1][square..square + 4]
+    );
+    assert!(frames[1][square..square + 3].iter().all(|v| *v > 220));
+    let options = StageBRenderOptions {
+        include_cursor: false,
+        only_window: Some(*state.windows.keys().next().expect("client")),
+        ..StageBRenderOptions::display()
+    };
+    let mut window = |active| {
+        state.broker_activity = active;
+        host.render_output_frame_into_view(
+            &mut state,
+            &mut panels,
+            &view,
+            Some(&tex),
+            wgpu::TextureFormat::Rgba8Unorm,
+            spec,
+            options,
+        )
+        .expect("window");
+        readback_texture_rgba(panels.context(), &tex, w, h).expect("window readback")
+    };
+    assert_eq!(window(false), window(true));
+    state.dispatch(Action::LockSession);
+    let mut items = Vec::new();
+    broker_badge::emit(&mut items, &state, [200.0, 160.0]);
+    assert!(items.is_empty());
+}
+
+#[test]
+fn broker_badge_keeps_trusted_pointer_above_client_surfaces() {
+    use smithay::input::pointer::CursorImageStatus;
+
+    let _gpu = scene_gpu_guard();
+    let (w, h) = (200_u32, 160_u32);
+    let mut display = Display::new().expect("display");
+    let mut state = KylverState::new(
+        display.handle(),
+        "trusted-cursor".into(),
+        Size::new(w as i32, h as i32),
+        true,
+        None,
+        None,
+        None,
+    )
+    .expect("state");
+    state.headless_mode = true;
+    let _client = DamageTestSurface::setup(&mut display, &mut state, (w, h));
+    settle_springs(&mut state, 240);
+    let client_surface = state
+        .windows
+        .values()
+        .next()
+        .and_then(|win| win.wl_surface())
+        .expect("surface");
+    state.pointer_location = Point::from((80.0, 15.0));
+    let mut panels =
+        MemfdPanelHost::new_internal_texture(VulkanHostContext::new().expect("Vulkan"));
+    let mut host = StageBSceneHost::new(panels.context()).expect("scene");
+    let usage = wgpu::TextureUsages::RENDER_ATTACHMENT
+        | wgpu::TextureUsages::TEXTURE_BINDING
+        | wgpu::TextureUsages::COPY_SRC;
+    let (tex, view) = create_offscreen_target(panels.context(), w, h, usage);
+    let spec = OutputRenderTargetSpec::unscaled(state.core.focused_output(), (w, h));
+    let mut render = |active, status, include_cursor| {
+        state.broker_activity = active;
+        state.cursor_status = status;
+        host.render_output_frame_into_view(
+            &mut state,
+            &mut panels,
+            &view,
+            Some(&tex),
+            wgpu::TextureFormat::Rgba8Unorm,
+            spec,
+            StageBRenderOptions {
+                include_cursor,
+                ..StageBRenderOptions::display()
+            },
+        )
+        .expect("cursor render");
+        readback_texture_rgba(panels.context(), &tex, w, h).expect("readback")
+    };
+    let surface = CursorImageStatus::Surface(client_surface);
+    let before = render(false, surface.clone(), true);
+    let badge = render(true, CursorImageStatus::Hidden, false);
+    let trusted = render(true, CursorImageStatus::Hidden, true);
+    assert!((10..42).any(|y| {
+        let start = (y * w as usize + 50) * 4;
+        let row = start..start + 100 * 4;
+        trusted[row.clone()] != badge[row]
+    }));
+    assert!(trusted == render(true, surface.clone(), true));
+    assert!(before == render(false, surface, true));
+}
