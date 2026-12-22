@@ -1735,6 +1735,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "tokio",
+ "toml",
  "zbus",
 ]
 

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+mod decisions_config;
 mod journal;
 mod readiness;
 mod sandbox;
@@ -25,14 +26,19 @@ use session::Session;
 const MAX_CLIENTS: usize = 16;
 const SESSION_LIFETIME: Duration = Duration::from_secs(120);
 
+const USAGE: &str =
+    "usage: kylver-broker [--clear-journal | --check-decisions [--decisions-config PATH]]";
+
 fn main() -> Result<()> {
-    let mut args = env::args_os().skip(1);
-    if let Some(option) = args.next() {
-        ensure!(
-            option == "--clear-journal" && args.next().is_none(),
-            "usage: kylver-broker [--clear-journal]"
-        );
-        return journal::clear();
+    let args: Vec<_> = env::args_os().skip(1).collect();
+    match args.as_slice() {
+        [] => {}
+        [flag] if flag == "--clear-journal" => return journal::clear(),
+        [flag] if flag == "--check-decisions" => return decisions_config::check(None),
+        [flag, option, path] if flag == "--check-decisions" && option == "--decisions-config" => {
+            return decisions_config::check(Some(Path::new(path)));
+        }
+        _ => anyhow::bail!(USAGE),
     }
     let runtime =
         PathBuf::from(env::var_os("XDG_RUNTIME_DIR").context("missing runtime directory")?);
