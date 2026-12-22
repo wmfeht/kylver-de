@@ -10,7 +10,7 @@ use kylver_protocol::automation::{
 use kylver_protocol::ipc::{CompositorSnapshot, SceneTarget};
 use serde_json::{Value, json};
 
-use super::{Code, Isolated, Op, Response};
+use super::{Code, Isolated, Op, Response, images::ApplicationControl, input};
 
 pub(super) use bus::Bus;
 
@@ -110,6 +110,27 @@ fn validate(scene: &CompositorSnapshot, fixtures: &[u64], window: u64) -> Result
     Ok(())
 }
 
+fn overlay_controls(tree: tree::Tree) -> Result<Vec<ApplicationControl>, Code> {
+    if tree.truncated {
+        return Err(Code::Unavailable);
+    }
+    let controls: Vec<_> = tree
+        .controls
+        .into_iter()
+        .filter_map(|node| {
+            Some(ApplicationControl {
+                bounds_px: node.bounds_px?,
+                role: node.role,
+                name: node.name,
+            })
+        })
+        .collect();
+    if controls.is_empty() {
+        return Err(Code::Unavailable);
+    }
+    Ok(controls)
+}
+
 impl Isolated {
     pub(super) fn discover(&mut self, op: Op, args: Value) -> Response {
         self.require("inspect")?;
@@ -123,16 +144,39 @@ impl Isolated {
             return Err(Code::Denied);
         }
         let before = self.snapshot()?;
+        let (tree, _) = self.inspect_window(&before, window, query.limit)?;
+        query.response(tree)
+    }
+
+    pub(super) fn window_controls(
+        &mut self,
+        before: &CompositorSnapshot,
+        window: u64,
+    ) -> Result<Vec<ApplicationControl>, Code> {
+        let (tree, after) = self.inspect_window(before, window, 128)?;
+        input::guard(&after, window, Some(before.structural_revision))?;
+        overlay_controls(tree)
+    }
+
+    fn inspect_window(
+        &mut self,
+        before: &CompositorSnapshot,
+        window: u64,
+        limit: usize,
+    ) -> Result<(tree::Tree, CompositorSnapshot), Code> {
         let bus = self.accessibility.as_ref().ok_or(Code::Unavailable)?;
-        validate(&before, &bus.fixtures, window)?;
+        validate(before, &bus.fixtures, window)?;
         let fixtures = bus.fixtures.clone();
-        let tree = bus.inspect(query.limit)?;
+        let tree = bus.inspect(limit)?;
         let after = self.snapshot()?;
         validate(&after, &fixtures, window)?;
-        if before.structural_revision != after.structural_revision {
+        if before.structural_revision != after.structural_revision
+            || before.windows.iter().find(|w| w.id == window)
+                != after.windows.iter().find(|w| w.id == window)
+        {
             return Err(Code::StaleTarget);
         }
-        query.response(tree)
+        Ok((tree, after))
     }
 }
 
@@ -192,6 +236,34 @@ mod tests {
             assert_eq!(list["controls"][0].get("bounds_px"), expected.as_ref());
             assert_eq!(found.get("bounds_px"), expected.as_ref());
         }
+    }
+
+    #[test]
+    fn isolated_atspi_overlays_reject_incomplete_trees_and_skip_missing_geometry() {
+        let button = |bounds_px| Control {
+            name: "Save".into(),
+            role: "button".into(),
+            parent: None,
+            bounds_px,
+        };
+        let valid = [40, 25, 70, 22];
+        let mut tree = Tree {
+            controls: vec![button(None)],
+            truncated: false,
+        };
+        assert!(matches!(overlay_controls(tree), Err(Code::Unavailable)));
+        tree = Tree {
+            controls: vec![button(Some(valid))],
+            truncated: true,
+        };
+        assert!(matches!(overlay_controls(tree), Err(Code::Unavailable)));
+        tree = Tree {
+            controls: vec![button(None), button(Some(valid))],
+            truncated: false,
+        };
+        let result = overlay_controls(tree).expect("complete control map");
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].bounds_px, valid);
     }
 
     #[test]

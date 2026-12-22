@@ -410,3 +410,41 @@ fn zenity_wait_timeout_preserves_the_host_and_virtual_clock() {
     let advance = session.send(json!({"op":"ui.wait","until":{"virtual_ms":now+16}}));
     assert_eq!(advance["virtual_ms"], now + 16, "{advance}");
 }
+
+#[test]
+#[ignore = "requires Zenity, Bubblewrap, dbus-daemon and at-spi2-registryd, run mise run test-zenity"]
+fn zenity_captures_accessibility_marks_without_changing_application_pixels() {
+    let mut session = Session::open(&["inspect", "capture", "window_manage"]);
+    let scene = session.send(json!({"op":"desktop.snapshot"}));
+    let window = &scene["application"]["window"];
+    session.focus(window);
+    let plain =
+        json!({"op":"ui.screenshot","window":window,"delivery":"inline","max_width_px":160});
+    let mut annotated = plain.clone();
+    annotated["annotate"] = json!({"mode":"accessibility","role":"button"});
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        assert!(Instant::now() < deadline, "no stable annotated GTK frame");
+        let overlay = session.send(annotated.clone());
+        if matches!(
+            overlay["error"]["code"].as_str(),
+            Some("unavailable" | "stale_target" | "stale_frame")
+        ) {
+            std::thread::sleep(POLL);
+            continue;
+        }
+        assert_eq!(overlay["ok"], true, "{overlay}");
+        let raw = session.send(plain.clone());
+        assert_eq!(raw["ok"], true, "{raw}");
+        if raw["frame_id"] != overlay["frame_id"] {
+            continue;
+        }
+        let marks = overlay["control_map"]["marks"].as_array().expect("marks");
+        assert!(marks.iter().any(|m| m["name"] == "OK"), "{marks:?}");
+        assert!(marks.iter().all(|m| m["role"] == "button"));
+        assert!(raw.get("control_map").is_none());
+        assert_eq!(raw["size_px"], overlay["size_px"]);
+        assert_ne!(raw["image"]["data"], overlay["image"]["data"]);
+        break;
+    }
+}
