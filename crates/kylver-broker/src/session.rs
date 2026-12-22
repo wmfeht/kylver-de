@@ -7,6 +7,7 @@ use std::time::Instant;
 use kylver_protocol::automation::{
     Environment, ErrorCode, Hello, HelloRequest, Isolation, Limits, Operation, OutcomeStrength,
     Reply, Request, Timing, VERSION,
+    command::{Command, TypedRequest},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -16,6 +17,7 @@ use crate::{journal, readiness};
 
 static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
 const HISTORY_LIMIT: usize = 256;
+const MAX_STRENGTH: OutcomeStrength = OutcomeStrength::Accepted;
 
 pub struct Session {
     reserved: Option<String>,
@@ -98,13 +100,7 @@ impl Session {
         let Ok(request) = serde_json::from_value::<Request>(value) else {
             return unsupported(id);
         };
-        if request.op == Operation::Hello {
-            return self.open(request);
-        }
-        if !self.opened {
-            return Reply::failure(id, ErrorCode::Denied, "hello required");
-        }
-        let reply = self.route(request.op, request.args, id);
+        let reply = self.route(request, id);
         if self.expired() {
             return revoked(reply.id);
         }
@@ -122,23 +118,7 @@ impl Session {
             .max(1)
     }
 
-    fn open(&mut self, request: Request) -> Reply {
-        let id = request.id;
-        if self.opened {
-            return Reply::failure(id, ErrorCode::Denied, "session already open");
-        }
-        let Ok(hello) = serde_json::from_value::<HelloRequest>(Value::Object(request.args)) else {
-            return Reply::failure(id, ErrorCode::InvalidArgument, "invalid hello");
-        };
-        if hello.version != VERSION {
-            return Reply::failure(id, ErrorCode::UnsupportedVersion, "unsupported version");
-        }
-        if hello
-            .timing
-            .is_some_and(|mode| !mode.supports(Environment::Live))
-        {
-            return unsupported(id);
-        }
+    fn open(&mut self, id: Value, hello: HelloRequest) -> Reply {
         if self.reserved.is_some() && hello.journal {
             return Reply::failure(id, ErrorCode::Denied, "journal unavailable");
         }
@@ -159,7 +139,7 @@ impl Session {
                 environment: Environment::Live,
                 timing: Timing::Realtime,
                 isolation: self.isolation(),
-                max_outcome_strength: OutcomeStrength::Accepted,
+                max_outcome_strength: MAX_STRENGTH,
                 limits: Limits::default(),
                 granted: Vec::new(),
                 expires_in_s: self.remaining(),
@@ -168,45 +148,56 @@ impl Session {
         )
     }
 
-    fn route(&mut self, op: Operation, args: serde_json::Map<String, Value>, id: Value) -> Reply {
-        if args.get("dry_run").is_some_and(|v| !v.is_boolean()) {
-            return Reply::failure(id, ErrorCode::InvalidArgument, "invalid dry_run");
+    fn route(&mut self, request: Request, id: Value) -> Reply {
+        let op = request.op;
+        if !self.opened && op != Operation::Hello {
+            return Reply::failure(id, ErrorCode::Denied, "hello required");
         }
-        if op == Operation::DoctorAutomation {
-            if args.keys().any(|key| key != "dry_run") {
-                return Reply::failure(id, ErrorCode::InvalidArgument, "invalid doctor request");
-            }
-            return success(id, readiness::report(self.remaining(), self.isolation()));
+        if self.opened && op == Operation::Hello {
+            return Reply::failure(id, ErrorCode::Denied, "session already open");
         }
         if op == Operation::HarnessReplay
-            || args.get("route").and_then(Value::as_str) == Some("compositor")
+            || request.args.get("route").and_then(Value::as_str) == Some("compositor")
         {
             return unsupported(id);
         }
-        if op.is_mutation()
-            && let Err(code) = self.remember(op, &args)
+        if !matches!(op, Operation::Hello | Operation::DoctorAutomation)
+            && request.args.contains_key("granted")
         {
-            return Reply::failure(id, code, "invalid mutation identity");
+            return denied(id, op.is_mutation());
         }
-        let mut reply = Reply::failure(id, ErrorCode::Denied, "no active grant");
-        if op.is_mutation() {
-            reply.fields.insert("delivered".into(), Value::Bool(false));
+        let typed = match request.decode(Environment::Live, MAX_STRENGTH) {
+            Ok(typed) => typed,
+            Err(code) => return Reply::failure(id, code, "invalid live request"),
+        };
+        match typed.command {
+            Command::Hello(hello) => self.open(typed.id, hello),
+            Command::DoctorAutomation(_) => success(
+                typed.id,
+                readiness::report(self.remaining(), self.isolation()),
+            ),
+            _ => self.refuse(typed),
         }
-        reply
     }
 
-    fn remember(
-        &mut self,
-        op: Operation,
-        args: &serde_json::Map<String, Value>,
-    ) -> Result<(), ErrorCode> {
-        let Some(key) = args.get("request_id").and_then(Value::as_str) else {
-            return Ok(());
+    fn refuse(&mut self, request: TypedRequest) -> Reply {
+        let key = match &request.command {
+            Command::UiAct(cmd) => &cmd.request_id,
+            Command::InputPerform(cmd) => &cmd.request_id,
+            Command::WindowManage(cmd) => &cmd.request_id,
+            Command::DesktopManage(cmd) => &cmd.request_id,
+            Command::Sequence(cmd) => &cmd.request_id,
+            _ => return denied(request.id, false),
         };
-        if key.is_empty() || key.len() > 128 {
-            return Err(ErrorCode::InvalidArgument);
+        if let Err(code) = self.remember(key, &request) {
+            return Reply::failure(request.id, code, "invalid mutation identity");
         }
-        let bytes = serde_json::to_vec(&(op, args)).map_err(|_| ErrorCode::Internal)?;
+        denied(request.id, true)
+    }
+
+    fn remember(&mut self, key: &str, request: &TypedRequest) -> Result<(), ErrorCode> {
+        let bytes = serde_json::to_vec(&(&request.command, request.require_strength))
+            .map_err(|_| ErrorCode::Internal)?;
         let digest: [u8; 32] = Sha256::digest(bytes).into();
         if let Some(prior) = self.history.get(key) {
             return if *prior == digest {
@@ -228,6 +219,14 @@ fn success(id: Value, payload: impl Serialize) -> Reply {
         Value::Object(fields) => Reply::success(id, fields),
         _ => Reply::failure(id, ErrorCode::Internal, "invalid reply"),
     }
+}
+
+fn denied(id: Value, mutation: bool) -> Reply {
+    let mut reply = Reply::failure(id, ErrorCode::Denied, "no active grant");
+    if mutation {
+        reply.fields.insert("delivered".into(), Value::Bool(false));
+    }
+    reply
 }
 
 fn unsupported(id: Value) -> Reply {
