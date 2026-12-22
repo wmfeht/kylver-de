@@ -19,6 +19,7 @@ const FLAG_SWAP_RB: u32 = 4u;
 const FLAG_TEXTURE_IS_STRAIGHT_ALPHA: u32 = 8u;
 const FLAG_CLIP_RECT: u32 = 16u;
 const FLAG_EDGE_AA: u32 = 32u;
+const FLAG_SCREEN_SPACE_UV: u32 = 64u;
 
 struct QuadUniforms {
     // Homogeneous clip X row in `xyz`; `w` holds horizontal AA pad in local pixels.
@@ -180,12 +181,31 @@ fn sample_filtered(
     return (s0 + s1 + s2 + s3) * 0.25;
 }
 
+fn screen_space_uv(clip_xy: vec2<f32>, inv_fb_size: vec2<f32>, transform_code: u32) -> vec2<f32> {
+    let f = clamp(clip_xy * inv_fb_size, vec2<f32>(0.0), vec2<f32>(1.0));
+    switch transform_code {
+        case 1u: { return vec2<f32>(1.0 - f.y, f.x); }
+        case 2u: { return vec2<f32>(1.0 - f.x, 1.0 - f.y); }
+        case 3u: { return vec2<f32>(f.y, 1.0 - f.x); }
+        case 4u: { return vec2<f32>(1.0 - f.x, f.y); }
+        case 5u: { return vec2<f32>(f.y, f.x); }
+        case 6u: { return vec2<f32>(f.x, 1.0 - f.y); }
+        case 7u: { return vec2<f32>(1.0 - f.y, 1.0 - f.x); }
+        default: { return f; }
+    }
+}
+
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     // Compute derivatives in uniform control flow before branching.
     let tex_size = vec2<f32>(textureDimensions(src_tex));
-    let duv_dx = dpdx(in.uv);
-    let duv_dy = dpdy(in.uv);
+    let sample_uv = select(
+        in.uv,
+        screen_space_uv(in.clip_pos.xy, u.solid_color.xy, u._pad0),
+        (u.flags & FLAG_SCREEN_SPACE_UV) != 0u,
+    );
+    let duv_dx = dpdx(sample_uv);
+    let duv_dy = dpdy(sample_uv);
     let dpos_dx = dpdx(in.local_pos);
     let dpos_dy = dpdy(in.local_pos);
     let footprint = max(length(duv_dx * tex_size), length(duv_dy * tex_size));
@@ -195,7 +215,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         let a = clamp(u.solid_color.a, 0.0, 1.0);
         color = vec4<f32>(u.solid_color.rgb * a, a);
     } else {
-        color = sample_filtered(in.uv, duv_dx, duv_dy, tex_size, footprint);
+        color = sample_filtered(sample_uv, duv_dx, duv_dy, tex_size, footprint);
     }
 
     let aa_scale = u.clip_row2.w;

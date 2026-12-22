@@ -606,3 +606,25 @@ fn edge_on_3d_pose_rejects_pointer_hit_testing() {
             .is_none()
     );
 }
+
+#[test]
+fn near_plane_crossing_3d_pose_rejects_pointer_hit_testing() {
+    let mut fix = PoseFixture::new("kylver-pose-near-plane-test");
+    let mut args = BTreeMap::new();
+    args.insert("x".to_owned(), LayoutValue::Float(100.0));
+    args.insert("y".to_owned(), LayoutValue::Float(100.0));
+    args.insert("width".to_owned(), LayoutValue::Float(600.0));
+    args.insert("height".to_owned(), LayoutValue::Float(300.0));
+    args.insert("scale".to_owned(), LayoutValue::Float(1.0));
+    args.insert("rotate_y".to_owned(), LayoutValue::Float(1.1));
+    args.insert("perspective".to_owned(), LayoutValue::Float(200.0));
+    fix.set_pose(args);
+    let pose = fix.pose();
+    assert_eq!(pose.projected_corners(), None);
+    // Anchor center (400, 250) has w = 1.0, yet rendering skips the whole window.
+    assert!(
+        fix.state
+            .surface_under_point((400.0, 250.0).into())
+            .is_none()
+    );
+}

@@ -13,6 +13,7 @@ const FLAG_SWAP_RB: u32 = 4u;
 const FLAG_TEXTURE_IS_STRAIGHT_ALPHA: u32 = 8u;
 const FLAG_CLIP_RECT: u32 = 16u;
 const FLAG_EDGE_AA: u32 = 32u;
+const FLAG_SCREEN_SPACE_UV: u32 = 64u;
 
 const INPUT_KIND_SDR: u32 = 0u;
 const INPUT_KIND_PQ: u32 = 1u;
@@ -425,18 +426,36 @@ fn sample_hdr_filtered_linear_premul(
     return (s0 + s1 + s2 + s3) * 0.25;
 }
 
+fn screen_space_uv(clip_xy: vec2<f32>, inv_fb_size: vec2<f32>, transform_code: u32) -> vec2<f32> {
+    let f = clamp(clip_xy * inv_fb_size, vec2<f32>(0.0), vec2<f32>(1.0));
+    switch transform_code {
+        case 1u: { return vec2<f32>(1.0 - f.y, f.x); }
+        case 2u: { return vec2<f32>(1.0 - f.x, 1.0 - f.y); }
+        case 3u: { return vec2<f32>(f.y, 1.0 - f.x); }
+        case 4u: { return vec2<f32>(1.0 - f.x, f.y); }
+        case 5u: { return vec2<f32>(f.y, f.x); }
+        case 6u: { return vec2<f32>(f.x, 1.0 - f.y); }
+        case 7u: { return vec2<f32>(1.0 - f.y, 1.0 - f.x); }
+        default: { return f; }
+    }
+}
+
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     // Compute derivatives in uniform control flow before branching.
+    let q = u.quad;
+    let c = u.color;
     let tex_size = vec2<f32>(textureDimensions(src_tex));
-    let duv_dx = dpdx(in.uv);
-    let duv_dy = dpdy(in.uv);
+    let sample_uv = select(
+        in.uv,
+        screen_space_uv(in.clip_pos.xy, q.solid_color.xy, q._pad0),
+        (q.flags & FLAG_SCREEN_SPACE_UV) != 0u,
+    );
+    let duv_dx = dpdx(sample_uv);
+    let duv_dy = dpdy(sample_uv);
     let dpos_dx = dpdx(in.local_pos);
     let dpos_dy = dpdy(in.local_pos);
     let footprint = max(length(duv_dx * tex_size), length(duv_dy * tex_size));
-
-    let q = u.quad;
-    let c = u.color;
     let is_solid = (q.flags & FLAG_SOLID_COLOR) != 0u;
     let force_opaque = (q.flags & FLAG_FORCE_OPAQUE) != 0u;
     let alpha_mode = select(
@@ -461,7 +480,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
 
     if (!is_solid && footprint > 1.25) {
         let filtered = sample_hdr_filtered_linear_premul(
-            in.uv, duv_dx, duv_dy, tex_size, uv_min, uv_max, footprint,
+            sample_uv, duv_dx, duv_dy, tex_size, uv_min, uv_max, footprint,
             q, c, alpha_mode, force_opaque, is_path_a,
         );
         if (c.input_kind == INPUT_KIND_LINEAR_BT2020_PASSTHROUGH) {
@@ -474,7 +493,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         rgb = select(vec3<f32>(0.0), filtered.rgb / max(safe_a, 1e-5), safe_a > 1e-5);
     } else {
         let raw_input = select(
-            textureSampleLevel(src_tex, src_sampler, clamp(in.uv, clamp_min, clamp_max), 0.0),
+            textureSampleLevel(src_tex, src_sampler, clamp(sample_uv, clamp_min, clamp_max), 0.0),
             q.solid_color,
             is_solid,
         );

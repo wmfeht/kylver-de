@@ -6,7 +6,10 @@ use kylver_core::{Rect, WindowPose};
 use kylver_gpu::{SceneItem, SceneQuad, SceneTextureKey};
 use kylver_ssd::RenderMode;
 
-use super::quads::{clip_rect_with_uv, screen_pose};
+use super::quads::{
+    child_pose_sharing_pivot, clip_rect_with_uv, pose_is_rotated_or_tilted, screen_pose,
+    unscale_clip_for_pose,
+};
 
 /// Draw parameters for a single decoration sub-quad emitted from an external decoration texture.
 #[derive(Debug, Clone, Copy)]
@@ -37,6 +40,40 @@ fn is_drawable_subquad(spec: &DecorationSubquadSpec<'_>) -> bool {
     valid_dst && valid_uv && spec.alpha > 0.005
 }
 
+fn has_non_uniform_or_3d(parent_pose: Option<&WindowPose>) -> bool {
+    parent_pose.is_some_and(|parent| {
+        parent.has_non_uniform_or_3d_transform() || parent.rotation.abs() > 1e-4
+    })
+}
+
+fn clip_subquad(
+    spec: &DecorationSubquadSpec<'_>,
+    rotated_or_tilted: bool,
+    non_uniform_or_3d: bool,
+) -> Option<(Rect, Rect)> {
+    let Some(vp) = spec.viewport_clip.filter(|_| !rotated_or_tilted) else {
+        return Some((spec.dst_rect, spec.src_uv));
+    };
+    let clip = spec
+        .parent_pose
+        .filter(|_| non_uniform_or_3d)
+        .map_or(vp, |parent| unscale_clip_for_pose(vp, parent));
+    clip_rect_with_uv(spec.dst_rect, spec.src_uv, clip)
+}
+
+fn build_subquad_pose(
+    spec: &DecorationSubquadSpec<'_>,
+    final_rect: Rect,
+    non_uniform_or_3d: bool,
+) -> WindowPose {
+    if non_uniform_or_3d && let Some(parent) = spec.parent_pose {
+        let mut p = child_pose_sharing_pivot(parent, final_rect);
+        p.opacity = spec.alpha;
+        return p;
+    }
+    screen_pose(final_rect, spec.alpha)
+}
+
 pub(super) fn push_decoration_subquad_item(
     items: &mut Vec<SceneItem<'_>>,
     spec: DecorationSubquadSpec<'_>,
@@ -44,31 +81,25 @@ pub(super) fn push_decoration_subquad_item(
     if !is_drawable_subquad(&spec) {
         return;
     }
-    let (final_rect, final_uv) = match spec.viewport_clip {
-        Some(vp) => {
-            let Some(clipped) = clip_rect_with_uv(spec.dst_rect, spec.src_uv, vp) else {
-                return;
-            };
-            clipped
-        }
-        None => (spec.dst_rect, spec.src_uv),
+    let rotated_or_tilted = spec.parent_pose.is_some_and(pose_is_rotated_or_tilted);
+    let non_uniform_or_3d = has_non_uniform_or_3d(spec.parent_pose);
+    let Some((final_rect, final_uv)) = clip_subquad(&spec, rotated_or_tilted, non_uniform_or_3d)
+    else {
+        return;
     };
-    let pose = match spec.parent_pose {
-        Some(parent)
-            if parent.has_non_uniform_or_3d_transform() || parent.rotation.abs() > 1e-4 =>
-        {
-            let mut p = super::quads::child_pose_sharing_pivot(parent, final_rect);
-            p.opacity = spec.alpha;
-            p
-        }
-        _ => screen_pose(final_rect, spec.alpha),
-    };
-    let mut quad = SceneQuad::new(pose);
+    let screen_clip = rotated_or_tilted.then_some(spec.viewport_clip).flatten();
+    if let Some(vp) = screen_clip {
+        items.push(SceneItem::SetScreenClip(Some(vp)));
+    }
+    let mut quad = SceneQuad::new(build_subquad_pose(&spec, final_rect, non_uniform_or_3d));
     quad.uv_rect = final_uv;
     items.push(SceneItem::TexturedQuad {
         texture: SceneTextureKey::ExternalView(spec.external_view_id),
         quad,
     });
+    if screen_clip.is_some() {
+        items.push(SceneItem::SetScreenClip(None));
+    }
 }
 
 fn build_nine_slice_quads(

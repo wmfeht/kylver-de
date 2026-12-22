@@ -166,7 +166,7 @@ pub(super) fn scene_item_logical_aabb(item: &SceneItem<'_>) -> Option<Rect> {
                 pose_logical_aabb(&ssd.pose, None)
             }
         }
-        SceneItem::PhysicalTexturedQuad { .. } => None,
+        SceneItem::PhysicalTexturedQuad { .. } | SceneItem::SetScreenClip(_) => None,
     }
 }
 
@@ -427,7 +427,8 @@ fn mix_textured_quad_item(
     h.mix_u32(
         u32::from(quad.flags.force_opaque)
             | (u32::from(quad.flags.swap_rb) << 1)
-            | (u32::from(quad.flags.straight_alpha) << 2),
+            | (u32::from(quad.flags.straight_alpha) << 2)
+            | (u32::from(quad.flags.screen_space_uv) << 3),
     );
     if let Some(clip) = quad.clip_rect {
         h.mix_u64(1);
@@ -497,6 +498,15 @@ fn mix_scene_item(
         }
         SceneItem::SsdOverlay(ssd) => mix_ssd_overlay_item(h, ssd),
         SceneItem::PhysicalTexturedQuad { .. } => {}
+        SceneItem::SetScreenClip(clip) => {
+            h.mix_u64(4);
+            if let Some(rect) = clip {
+                h.mix_u64(1);
+                h.mix_rect(*rect);
+            } else {
+                h.mix_u64(0);
+            }
+        }
     }
 }
 

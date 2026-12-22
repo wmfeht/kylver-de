@@ -428,3 +428,86 @@ fn degenerate_and_near_plane_poses_are_safely_skipped() {
         .expect("render degenerate poses");
     assert!(rgba.iter().all(|&b| b == 0));
 }
+
+#[test]
+fn tilted_quad_screen_space_uv_samples_backdrop_at_screen_position() {
+    let ctx = VulkanHostContext::new().expect("init VulkanHostContext");
+    let mut compositor = SceneCompositor::new(&ctx).expect("init SceneCompositor");
+    // Left half red, right half blue in screen space.
+    let backdrop = build_rgba8(128, 128, |x, _| {
+        if x < 64 {
+            [255, 0, 0, 255]
+        } else {
+            [0, 0, 255, 255]
+        }
+    });
+    let (view, _tex) = create_rgba_texture(&ctx, 128, 128, &backdrop);
+    let ext = [external(1, &view)];
+    let mut resources = SceneResources {
+        external_views: &ext,
+        ..SceneResources::default()
+    };
+    let pose = WindowPose {
+        rect: Rect::new(24.0, 24.0, 80.0, 80.0),
+        rotate_y: 0.45,
+        perspective: 240.0,
+        ..WindowPose::default()
+    };
+    let mut quad = SceneQuad::new(pose);
+    quad.flags.screen_space_uv = true;
+    let items = [SceneItem::TexturedQuad {
+        texture: SceneTextureKey::ExternalView(1),
+        quad,
+    }];
+    let rgba = compositor
+        .render_offscreen_rgba(
+            &ctx,
+            &unscaled((128, 128), [0.0; 4], &items),
+            &mut resources,
+        )
+        .expect("render screen_space_uv tilted quad");
+    // With screen-space UVs the midpoint split stays anchored at screen x = 64 regardless of tilt.
+    let left_of_split = pixel_at(&rgba, 128, 56, 64);
+    let right_of_split = pixel_at(&rgba, 128, 72, 64);
+    assert!(
+        left_of_split[0] > 200 && left_of_split[2] < 40,
+        "{left_of_split:?}"
+    );
+    assert!(
+        right_of_split[2] > 200 && right_of_split[0] < 40,
+        "{right_of_split:?}"
+    );
+}
+
+#[test]
+fn set_screen_clip_scissors_tilted_quad_in_screen_space() {
+    let ctx = VulkanHostContext::new().expect("init VulkanHostContext");
+    let mut compositor = SceneCompositor::new(&ctx).expect("init SceneCompositor");
+    let pose = WindowPose {
+        rect: Rect::new(16.0, 16.0, 96.0, 96.0),
+        rotate_y: 0.35,
+        perspective: 240.0,
+        ..WindowPose::default()
+    };
+    let items = [
+        SceneItem::SetScreenClip(Some(Rect::new(0.0, 48.0, 128.0, 80.0))),
+        SceneItem::SolidRect {
+            pose,
+            corner_radius_px: 0.0,
+            color: [0.0, 1.0, 0.0, 1.0],
+            clip_rect: None,
+            color_uniforms: None,
+        },
+        SceneItem::SetScreenClip(None),
+    ];
+    let mut resources = SceneResources::default();
+    let rgba = compositor
+        .render_offscreen_rgba(
+            &ctx,
+            &unscaled((128, 128), [0.0; 4], &items),
+            &mut resources,
+        )
+        .expect("render clipped tilted quad");
+    assert_eq!(pixel_at(&rgba, 128, 64, 32), [0, 0, 0, 0]);
+    assert_eq!(pixel_at(&rgba, 128, 64, 64), [0, 255, 0, 255]);
+}

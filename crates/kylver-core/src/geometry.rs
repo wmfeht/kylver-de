@@ -334,13 +334,17 @@ impl WindowPose {
         (self.scale * self.scale_x, self.scale * self.scale_y)
     }
 
-    /// Returns `true` when non-uniform scaling or 3D tilt (`rotate_x`/`rotate_y`) is active.
+    /// Returns `true` when non-uniform scaling or 3D tilt (`rotate_x`/`rotate_y`) is active,
+    /// or when any of those fields or `perspective` is non-finite.
     #[must_use]
     pub fn has_non_uniform_or_3d_transform(&self) -> bool {
-        (self.scale_x - 1.0).abs() > IDENTITY_TRANSFORM_EPS
-            || (self.scale_y - 1.0).abs() > IDENTITY_TRANSFORM_EPS
-            || self.rotate_x.abs() > IDENTITY_TRANSFORM_EPS
-            || self.rotate_y.abs() > IDENTITY_TRANSFORM_EPS
+        let non_unit = [self.scale_x, self.scale_y]
+            .into_iter()
+            .any(|v| !v.is_finite() || (v - 1.0).abs() > IDENTITY_TRANSFORM_EPS);
+        let non_zero = [self.rotate_x, self.rotate_y]
+            .into_iter()
+            .any(|v| !v.is_finite() || v.abs() > IDENTITY_TRANSFORM_EPS);
+        non_unit || non_zero || !self.perspective.is_finite()
     }
 
     /// Returns `true` when all scale and rotation components are identity within tolerance.
@@ -453,7 +457,7 @@ impl WindowPose {
     /// transform. Returns `None` if the window is hidden or the point falls outside its logical rect.
     #[must_use]
     pub fn hit_test_local(&self, px: f32, py: f32) -> Option<(f32, f32)> {
-        if !self.is_hittable() {
+        if !self.is_hittable() || self.projected_corners().is_none() {
             return None;
         }
         let (local_x, local_y) = self.unproject_point(px, py)?;

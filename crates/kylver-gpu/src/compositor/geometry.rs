@@ -219,6 +219,16 @@ impl PhysicalRect {
         self.inflate(0, max_width, max_height)
     }
 
+    /// Returns the intersection of `self` and `other`, or `None` when empty.
+    #[must_use]
+    pub(super) fn intersect(self, other: Self) -> Option<Self> {
+        let x0 = self.x.max(other.x);
+        let y0 = self.y.max(other.y);
+        let x1 = self.right().min(other.right());
+        let y1 = self.bottom().min(other.bottom());
+        (x1 > x0 && y1 > y0).then(|| Self::from_edges([x0, y0], [x1, y1]))
+    }
+
     /// Returns `true` when `self` and `other` share at least one physical pixel.
     #[must_use]
     pub const fn intersects(self, other: Self) -> bool {
@@ -446,6 +456,7 @@ impl SceneItem<'_> {
                 phys_rect: [_, _, width, height],
                 ..
             } => *width != 0 && *height != 0,
+            Self::SetScreenClip(_) => false,
         }
     }
 }
@@ -454,6 +465,7 @@ impl SceneItem<'_> {
 pub(super) struct PassGeometry {
     pub(super) basis: OutputNdcBasis,
     pub(super) size: PhysicalSize,
+    pub(super) transform: OutputTransform,
     pub(super) scissors: Option<Vec<PhysicalRect>>,
 }
 
@@ -470,8 +482,31 @@ impl PassGeometry {
         Self {
             basis,
             size,
+            transform: frame.output_transform,
             scissors,
         }
+    }
+
+    pub(super) fn logical_rect_to_physical(&self, rect: Rect) -> Option<PhysicalRect> {
+        if self.size.is_empty() || !drawable_rect(&rect) {
+            return None;
+        }
+        let pw = self.size.width as f32;
+        let ph = self.size.height as f32;
+        let p0 = self.basis.project_logical_point(rect.x, rect.y);
+        let p1 = self
+            .basis
+            .project_logical_point(rect.x + rect.width, rect.y + rect.height);
+        let to_px =
+            |ndc: [f32; 2]| -> [f32; 2] { [(ndc[0] + 1.0) * 0.5 * pw, (1.0 - ndc[1]) * 0.5 * ph] };
+        let a = to_px(p0);
+        let b = to_px(p1);
+        let x0 = a[0].min(b[0]).round().clamp(0.0, pw) as u32;
+        let y0 = a[1].min(b[1]).round().clamp(0.0, ph) as u32;
+        let x1 = a[0].max(b[0]).round().clamp(0.0, pw) as u32;
+        let y1 = a[1].max(b[1]).round().clamp(0.0, ph) as u32;
+        let phys = PhysicalRect::from_edges([x0, y0], [x1, y1]);
+        (!phys.is_empty()).then_some(phys)
     }
 
     pub(super) fn clear_scissors(&self, op: SceneLoadOp) -> bool {
@@ -487,6 +522,7 @@ impl PassGeometry {
                 let [x, y, width, height] = *phys_rect;
                 return self.size.clamp(PhysicalRect::new(x, y, width, height));
             }
+            SceneItem::SetScreenClip(_) => return None,
         };
         self.pose_bounds(pose)
     }

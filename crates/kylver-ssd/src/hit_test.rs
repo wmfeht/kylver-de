@@ -314,7 +314,7 @@ pub fn inverse_transform_point_with_y_offset(
     point_x: f32,
     point_y: f32,
 ) -> Option<(f32, f32)> {
-    if !pose_is_opaque(pose) {
+    if !pose_is_opaque(pose) || pose.projected_corners().is_none() {
         return None;
     }
     let (local_x, local_y) =
@@ -1243,9 +1243,19 @@ mod tests {
 
         let edge_on = WindowPose {
             rotate_y: FRAC_PI_2,
-            ..pose
+            ..pose.clone()
         };
         let edge_spec = sample_spec(DecorationStyle::FloatingTitlebar, edge_on);
         assert_eq!(hit_test_window(&edge_spec, &tokens, 440.0, 280.0), None);
+
+        let near_plane = WindowPose {
+            rect: Rect::new(100.0, 100.0, 600.0, 300.0),
+            rotate_y: 1.1,
+            perspective: 200.0,
+            ..pose
+        };
+        assert_eq!(near_plane.projected_corners(), None);
+        let near_spec = sample_spec(DecorationStyle::FloatingTitlebar, near_plane);
+        assert_eq!(hit_test_window(&near_spec, &tokens, 400.0, 250.0), None);
     }
 }

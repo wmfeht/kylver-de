@@ -38,6 +38,22 @@ const FLAG_CLIP_RECT: u32 = 16;
 /// Shader flag: apply analytical edge anti-aliasing for rotated or perspective-tilted quads.
 const FLAG_EDGE_AA: u32 = 32;
 
+/// Shader flag: sample texture using screen-space UVs derived from fragment position.
+const FLAG_SCREEN_SPACE_UV: u32 = 64;
+
+const fn output_transform_code(transform: crate::OutputTransform) -> u32 {
+    match transform {
+        crate::OutputTransform::Normal => 0,
+        crate::OutputTransform::Rotate90 => 1,
+        crate::OutputTransform::Rotate180 => 2,
+        crate::OutputTransform::Rotate270 => 3,
+        crate::OutputTransform::Flipped => 4,
+        crate::OutputTransform::Flipped90 => 5,
+        crate::OutputTransform::Flipped180 => 6,
+        crate::OutputTransform::Flipped270 => 7,
+    }
+}
+
 /// Uniform payload matching `QuadUniforms` in `crates/kylver-gpu/src/shaders/scene.wgsl`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
@@ -77,6 +93,9 @@ impl SceneQuadFlags {
         }
         if self.straight_alpha {
             bits |= FLAG_TEXTURE_IS_STRAIGHT_ALPHA;
+        }
+        if self.screen_space_uv {
+            bits |= FLAG_SCREEN_SPACE_UV;
         }
         bits
     }
@@ -135,8 +154,8 @@ impl QuadUniforms {
         })
     }
 
-    fn textured(quad: &SceneQuad, basis: &OutputNdcBasis) -> Option<Self> {
-        let base = Self::logical(&quad.pose, basis)?;
+    fn textured(quad: &SceneQuad, geometry: &PassGeometry) -> Option<Self> {
+        let base = Self::logical(&quad.pose, &geometry.basis)?;
         let mut uniforms = Self {
             corner_radius_px: sanitize_radius(quad.corner_radius_px),
             opacity: quad.effective_opacity(),
@@ -145,6 +164,18 @@ impl QuadUniforms {
             flags: base.flags | quad.flags.to_bitmask(),
             ..base
         };
+        if quad.flags.screen_space_uv {
+            uniforms.uv_origin = [0.0, 0.0];
+            uniforms.uv_size = [1.0, 1.0];
+            // `solid_color` is unused for textured quads; carry inverse framebuffer size here.
+            uniforms.solid_color = [
+                1.0 / (geometry.size.width.max(1) as f32),
+                1.0 / (geometry.size.height.max(1) as f32),
+                0.0,
+                0.0,
+            ];
+            uniforms._pad0 = output_transform_code(geometry.transform);
+        }
         if let Some(clip) = quad.clip_rect
             && !uniforms.apply_clip_rect(&quad.pose, clip)
         {
@@ -229,8 +260,13 @@ impl SceneCompositor {
     ) -> Option<(usize, ScenePipelineMode)> {
         self.uniform_staging.clear();
         self.prepared_draws.clear();
+        let mut active_screen_clip: Option<Option<PhysicalRect>> = None;
         for item in pass.frame.items {
-            self.stage_item(pass, item);
+            if let SceneItem::SetScreenClip(clip) = item {
+                active_screen_clip = clip.map(|rect| pass.geometry.logical_rect_to_physical(rect));
+                continue;
+            }
+            self.stage_item(pass, item, active_screen_clip);
         }
         if !pass.geometry.clear_scissors(load_op) {
             return None;
@@ -255,15 +291,28 @@ impl SceneCompositor {
         Some((self.prepared_draws.len(), clear_mode))
     }
 
-    fn stage_item(&mut self, pass: &DrawInputs<'_>, item: &SceneItem<'_>) {
+    fn stage_item(
+        &mut self,
+        pass: &DrawInputs<'_>,
+        item: &SceneItem<'_>,
+        active_screen_clip: Option<Option<PhysicalRect>>,
+    ) {
         if !item.is_drawable() {
             return;
         }
+        let screen_clip = match active_screen_clip {
+            Some(None) => return,
+            Some(Some(clip)) => Some(clip),
+            None => None,
+        };
         let bounds = if pass.geometry.scissors.is_some() {
             let Some(rect) = pass.geometry.bounds(item) else {
                 return;
             };
-            Some(rect)
+            let Some(clipped) = screen_clip.map_or(Some(rect), |clip| rect.intersect(clip)) else {
+                return;
+            };
+            Some(clipped)
         } else {
             None
         };
@@ -286,6 +335,7 @@ impl SceneCompositor {
             slot_index: self.prepared_draws.len(),
             bind_group_index,
             bounds,
+            screen_clip,
             pipeline_mode,
         });
     }
@@ -306,6 +356,7 @@ pub(super) struct PreparedDraw {
     pub(super) slot_index: usize,
     pub(super) bind_group_index: Option<usize>,
     pub(super) bounds: Option<PhysicalRect>,
+    pub(super) screen_clip: Option<PhysicalRect>,
     pub(super) pipeline_mode: ScenePipelineMode,
 }
 
@@ -350,6 +401,38 @@ impl DrawInputs<'_> {
         Some((uniforms, resolved_color, mode))
     }
 
+    fn resolve_textured_quad<'a>(
+        &'a self,
+        texture: SceneTextureKey,
+        quad: &SceneQuad,
+    ) -> Option<(
+        QuadUniforms,
+        QuadColorUniforms,
+        ScenePipelineMode,
+        Option<TextureBinding<'a>>,
+    )> {
+        let mut uniforms = QuadUniforms::textured(quad, self.geometry)?;
+        let Some((binding, flags)) = self.texture(texture) else {
+            trace!(
+                target: "kylver_gpu::compositor",
+                ?texture,
+                "skipping TexturedQuad: texture not found in caches"
+            );
+            return None;
+        };
+        uniforms.flags |= flags.to_bitmask();
+        let mode = select_pipeline_mode(self.target_format, quad.color_uniforms.as_ref());
+        let resolved_color = resolve_color_uniforms(
+            self.target_format,
+            mode,
+            self.frame.hdr_chrome,
+            quad.color_uniforms,
+            ALPHA_MODE_PREMULTIPLIED_ELECTRICAL,
+            false,
+        );
+        Some((uniforms, resolved_color, mode, Some(binding)))
+    }
+
     fn resolve<'a>(
         &'a self,
         item: &SceneItem<'_>,
@@ -376,28 +459,7 @@ impl DrawInputs<'_> {
                 )?;
                 Some((u, c, m, None))
             }
-            SceneItem::TexturedQuad { texture, quad } => {
-                let mut uniforms = QuadUniforms::textured(quad, basis)?;
-                let Some((binding, flags)) = self.texture(*texture) else {
-                    trace!(
-                        target: "kylver_gpu::compositor",
-                        ?texture,
-                        "skipping TexturedQuad: texture not found in caches"
-                    );
-                    return None;
-                };
-                uniforms.flags |= flags.to_bitmask();
-                let mode = select_pipeline_mode(self.target_format, quad.color_uniforms.as_ref());
-                let resolved_color = resolve_color_uniforms(
-                    self.target_format,
-                    mode,
-                    self.frame.hdr_chrome,
-                    quad.color_uniforms,
-                    ALPHA_MODE_PREMULTIPLIED_ELECTRICAL,
-                    false,
-                );
-                Some((uniforms, resolved_color, mode, Some(binding)))
-            }
+            SceneItem::TexturedQuad { texture, quad } => self.resolve_textured_quad(*texture, quad),
             SceneItem::SsdOverlay(item) => {
                 let (view, generation) = ssd.view(item.window_id)?;
                 let binding = TextureBinding {
@@ -450,6 +512,7 @@ impl DrawInputs<'_> {
                     Some(binding),
                 ))
             }
+            SceneItem::SetScreenClip(_) => None,
         }
     }
 

@@ -39,6 +39,7 @@ fn inverse_pose_local_point(
     offset_y: f32,
     pos: Point<f64, Logical>,
 ) -> Option<(f64, f64)> {
+    pose.projected_corners()?;
     let (local_x, local_y) = pose.unproject_point_f64((offset_x, offset_y), (pos.x, pos.y))?;
     let in_x = (0.0..f64::from(pose.rect.width)).contains(&local_x);
     let in_y = (0.0..f64::from(pose.rect.height)).contains(&local_y);
@@ -110,7 +111,7 @@ impl KylverState {
         let win = self.core.window(win_id)?;
         let (pose, offset_x, offset_y) =
             self.active_window_visual_pose_ref(win, self.reconciler.is_workspace_sliding())?;
-        if pose.is_identity_transform() {
+        if pose.is_identity_transform() || pose.projected_corners().is_none() {
             return None;
         }
         let local = pose.unproject_point_f64((offset_x, offset_y), (pos.x, pos.y))?;

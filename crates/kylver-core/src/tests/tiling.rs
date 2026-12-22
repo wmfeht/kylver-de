@@ -347,4 +347,36 @@ fn window_pose_rejects_edge_on_and_near_plane_crossings() {
     assert_eq!(near_plane.projected_corners(), None);
     assert_eq!(near_plane.projected_aabb(), None);
     assert_eq!(near_plane.projection_basis_rows(), None);
+    // Anchor center (300, 150) projects to (400, 250) with w = 1.0, yet the window must not
+    // intercept hits while another corner crosses behind the near plane.
+    assert_eq!(near_plane.hit_test_local(400.0, 250.0), None);
+}
+
+#[test]
+fn window_pose_treats_non_finite_3d_and_scale_fields_as_non_identity() {
+    for nan_pose in [
+        WindowPose {
+            scale_x: f32::NAN,
+            ..WindowPose::default()
+        },
+        WindowPose {
+            scale_y: f32::NAN,
+            ..WindowPose::default()
+        },
+        WindowPose {
+            rotate_x: f32::NAN,
+            ..WindowPose::default()
+        },
+        WindowPose {
+            rotate_y: f32::INFINITY,
+            ..WindowPose::default()
+        },
+        WindowPose {
+            perspective: f32::NAN,
+            ..WindowPose::default()
+        },
+    ] {
+        assert!(nan_pose.has_non_uniform_or_3d_transform());
+        assert!(!nan_pose.is_identity_transform());
+    }
 }

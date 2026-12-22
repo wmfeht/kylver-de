@@ -938,6 +938,13 @@ mod tests {
             Some(DirectScanoutFallbackReason::TransformMismatch)
         );
 
+        let mut non_uniform_or_3d = fullscreen_game_candidate();
+        non_uniform_or_3d.has_non_uniform_or_3d_transform = true;
+        assert_eq!(
+            evaluate_direct_scanout(&caps, &[non_uniform_or_3d], &[]).fallback_reason(),
+            Some(DirectScanoutFallbackReason::TransformMismatch)
+        );
+
         // Non-normal transforms and fractional positive output scale succeed when matched.
         let mut rotated_caps = sample_caps();
         rotated_caps.scale = 1.5;
