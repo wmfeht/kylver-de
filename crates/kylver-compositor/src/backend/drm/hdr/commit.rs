@@ -496,12 +496,15 @@ pub(in crate::backend::drm) fn revert_slot_hdr_to_sdr_fail_closed(
     slot.last_night_light_sync = None;
     slot.sync_sdr_pending_mode = Some(slot.current_mode);
 
+    rt.state.set_output_hdr_active(output_id, false);
     if let Some(mut summary) = rt.state.outputs.get(output_id).map(|m| m.info.clone()) {
         summary.hdr_enabled = false;
         summary.hdr_active = false;
-        let _ = rt.state.reconfigure_output(output_id, summary);
+        let _ = rt.state.reconfigure_output(output_id, summary.clone());
+        let _ = rt
+            .state
+            .reload_output_calibration_with_primaries(output_id, &summary);
     }
-    rt.state.set_output_hdr_active(output_id, false);
     if rt
         .state
         .pending_display_confirmations

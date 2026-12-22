@@ -31,7 +31,10 @@ use super::{
     render_composited::{
         build_slot_render_target_spec, slot_capture_work_flags, slot_include_software_cursor,
     },
-    runtime::{DrmOutputSlot, DrmRuntime, PresentedBuffer, PresentedFrame, slot_frame_interval},
+    runtime::{
+        DrmOutputSlot, DrmRuntime, PresentedBuffer, PresentedFrame,
+        has_calibration_shader_override, slot_frame_interval,
+    },
     transforms::resolve_plane_transform_for_buffer,
 };
 use crate::{
@@ -216,11 +219,18 @@ fn run_cpu_fallback_captures(
     let Some(target_tex) = slot.cpu_fallback.target_texture() else {
         return;
     };
+    let sdr_has_cal_override = !slot.hdr_enabled
+        && has_calibration_shader_override(&rt.state, slot.output_id, slot.hdr_enabled);
+    let rendered_target = (!sdr_has_cal_override).then_some((
+        target_tex,
+        wgpu::TextureFormat::Bgra8Unorm,
+        output_u32,
+    ));
     rt.state.process_wgpu_captures_nonblocking_for_output(
         &mut rt.scene,
         &mut rt.panel_host,
         Some(slot.output_id),
-        Some((target_tex, wgpu::TextureFormat::Bgra8Unorm, output_u32)),
+        rendered_target,
         include_cursor,
         is_primary_capture_slot,
     );

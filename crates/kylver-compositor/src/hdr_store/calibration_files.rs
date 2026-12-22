@@ -2,6 +2,7 @@
 
 use std::{
     fs,
+    io::Read,
     path::{Component, Path, PathBuf},
 };
 
@@ -205,15 +206,31 @@ pub fn load_validated_cube_file(
     let canon_dir = canonicalize_profiles_dir(profiles_dir)?;
     let rel = normalize_profile_rel_path(spec)?;
     let canonical = verify_canonical_contained_file(&canon_dir, &canon_dir.join(rel), spec)?;
-    let file_len = fs::metadata(&canonical)
-        .map_err(|err| format!("failed to stat `{spec}`: {err}"))?
-        .len();
+    let file =
+        fs::File::open(&canonical).map_err(|err| format!("failed to open `{spec}`: {err}"))?;
+    let file_meta = file
+        .metadata()
+        .map_err(|err| format!("failed to stat `{spec}`: {err}"))?;
+    if !file_meta.is_file() {
+        return Err(format!("calibration file `{spec}` is not a regular file"));
+    }
+    let file_len = file_meta.len();
     if file_len > MAX_CUBE_FILE_BYTES as u64 {
         return Err(format!(
             ".cube file `{spec}` size {file_len} bytes exceeds limit {MAX_CUBE_FILE_BYTES}"
         ));
     }
-    let raw = fs::read_to_string(&canonical)
+    let mut bytes = Vec::with_capacity(file_len as usize);
+    file.take(MAX_CUBE_FILE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|err| format!("failed to read `{spec}`: {err}"))?;
+    if bytes.len() > MAX_CUBE_FILE_BYTES {
+        return Err(format!(
+            ".cube file `{spec}` size {} bytes exceeds limit {MAX_CUBE_FILE_BYTES}",
+            bytes.len()
+        ));
+    }
+    let raw = String::from_utf8(bytes)
         .map_err(|err| format!("failed to read `{spec}` as UTF-8: {err}"))?;
     let lut = parse_cube(&raw).map_err(|err| format!("invalid .cube `{spec}`: {err}"))?;
     let meta = load_profile_meta_contained(&canon_dir, &canonical);

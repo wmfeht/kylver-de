@@ -908,7 +908,11 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> anyhow::Result<Option<FileFingerpr
     }
     let dir = parent.unwrap_or_else(|| Path::new("."));
     let seq = NEXT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_name = format!(".hdr.toml.tmp.{}.{seq}", std::process::id());
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("config");
+    let tmp_name = format!(".{file_name}.tmp.{}.{seq}", std::process::id());
     let tmp_path = dir.join(tmp_name);
     if let Err(err) = fs::write(&tmp_path, bytes) {
         let _ = fs::remove_file(&tmp_path);

@@ -173,7 +173,7 @@ pub struct CalibrationRuntimeState {
     next_patch_revision: u64,
     hdr_luts: HashMap<OutputId, OutputCalibrationLutState>,
     sdr_luts: HashMap<OutputId, OutputCalibrationLutState>,
-    last_errors: HashMap<OutputId, String>,
+    last_errors: HashMap<(OutputId, bool), String>,
     patches: HashMap<OutputId, OutputCalibrationPatchState>,
 }
 
@@ -213,8 +213,27 @@ impl CalibrationRuntimeState {
     }
 
     #[must_use]
-    pub fn last_error(&self, output_id: OutputId) -> Option<&str> {
-        self.last_errors.get(&output_id).map(String::as_str)
+    pub fn last_error(&self, output_id: OutputId, hdr_enabled: bool) -> Option<&str> {
+        self.last_errors
+            .get(&(output_id, hdr_enabled))
+            .map(String::as_str)
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_lut_shaper_mode_for_test(
+        &mut self,
+        output_id: OutputId,
+        hdr_enabled: bool,
+        mode: LutShaperMode,
+    ) {
+        let map = if hdr_enabled {
+            &mut self.hdr_luts
+        } else {
+            &mut self.sdr_luts
+        };
+        if let Some(lut) = map.get_mut(&output_id) {
+            lut.shaper_mode = mode;
+        }
     }
 
     pub fn reload_output_lut(&mut self, req: LutReloadRequest<'_>) -> CalibrationReloadResult {
@@ -222,7 +241,7 @@ impl CalibrationRuntimeState {
             extract_profile_selection(req.hdr_enabled, req.config);
         if !enabled || profile_spec.is_none() {
             self.clear_slot_lut(req.output_id, req.hdr_enabled);
-            self.last_errors.remove(&req.output_id);
+            self.last_errors.remove(&(req.output_id, req.hdr_enabled));
             return CalibrationReloadResult {
                 output_id: req.output_id,
                 hdr_enabled: req.hdr_enabled,
@@ -287,7 +306,7 @@ impl CalibrationRuntimeState {
             &mut self.sdr_luts
         };
         map.insert(args.output_id, state);
-        self.last_errors.remove(&args.output_id);
+        self.last_errors.remove(&(args.output_id, args.hdr_enabled));
         CalibrationReloadResult {
             output_id: args.output_id,
             hdr_enabled: args.hdr_enabled,
@@ -305,7 +324,8 @@ impl CalibrationRuntimeState {
         error: String,
     ) -> CalibrationReloadResult {
         warn!(?output_id, hdr_enabled, %error, "calibration LUT reload failed closed");
-        self.last_errors.insert(output_id, error.clone());
+        self.last_errors
+            .insert((output_id, hdr_enabled), error.clone());
         let prev = self.active_lut(output_id, hdr_enabled);
         CalibrationReloadResult {
             output_id,
@@ -432,9 +452,10 @@ impl CalibrationRuntimeState {
     pub fn remove_output(&mut self, output_id: OutputId) -> bool {
         let removed_hdr = self.hdr_luts.remove(&output_id).is_some();
         let removed_sdr = self.sdr_luts.remove(&output_id).is_some();
-        let removed_err = self.last_errors.remove(&output_id).is_some();
+        let removed_hdr_err = self.last_errors.remove(&(output_id, true)).is_some();
+        let removed_sdr_err = self.last_errors.remove(&(output_id, false)).is_some();
         let removed_patch = self.patches.remove(&output_id).is_some();
-        removed_hdr || removed_sdr || removed_err || removed_patch
+        removed_hdr || removed_sdr || removed_hdr_err || removed_sdr_err || removed_patch
     }
 
     #[must_use]
@@ -452,7 +473,10 @@ impl CalibrationRuntimeState {
             calibration_enabled: query.calibration_enabled,
             active_lut,
             active_patch,
-            last_error: self.last_errors.get(&query.output_id).cloned(),
+            last_error: self
+                .last_errors
+                .get(&(query.output_id, query.hdr_enabled))
+                .cloned(),
         }
     }
 }
@@ -527,19 +551,29 @@ fn validate_patch_request(req: &PatchSetRequest) -> Result<(), String> {
     validate_patch_color_values(req.encoding, req.surround_rgb, "surround_rgb")
 }
 
+fn encoding_kebab_name(encoding: CalibrationPatchEncoding) -> &'static str {
+    match encoding {
+        CalibrationPatchEncoding::PqBt2020 => "pq-bt2020",
+        CalibrationPatchEncoding::LinearBt2020Nits => "linear-bt2020-nits",
+        CalibrationPatchEncoding::SdrRgb => "sdr-rgb",
+    }
+}
+
 fn validate_patch_polarity(
     hdr_enabled: bool,
     encoding: CalibrationPatchEncoding,
 ) -> Result<(), String> {
     match (hdr_enabled, encoding) {
-        (true, CalibrationPatchEncoding::SdrRgb) => {
-            Err("patch encoding `sdr-rgb` is not valid on an HDR output".to_owned())
-        }
+        (true, CalibrationPatchEncoding::SdrRgb) => Err(format!(
+            "patch encoding `{}` is not valid on an HDR output",
+            encoding_kebab_name(encoding)
+        )),
         (
             false,
             CalibrationPatchEncoding::PqBt2020 | CalibrationPatchEncoding::LinearBt2020Nits,
         ) => Err(format!(
-            "patch encoding `{encoding:?}` is not valid on an SDR output"
+            "patch encoding `{}` is not valid on an SDR output",
+            encoding_kebab_name(encoding)
         )),
         _ => Ok(()),
     }

@@ -276,9 +276,42 @@ fn patch_teardown_on_lock_rename_hdr_drop_and_super_shift_escape() {
         &mut state,
         patch_cmd("DP-2", 1, CalibrationPatchEncoding::SdrRgb, false),
     )));
+    press_super_shift_escape(&mut state);
+    assert!(!state.hdr_store.calibration().has_active_patch(oid));
+}
+
+fn press_super_shift_escape(state: &mut KylverState) {
     state.handle_key_event(Keycode::new(EV_LEFTMETA + 8), KeyState::Pressed, 10);
     state.handle_key_event(Keycode::new(EV_LEFTSHIFT + 8), KeyState::Pressed, 11);
     state.handle_key_event(Keycode::new(EV_ESC + 8), KeyState::Pressed, 12);
+    state.handle_key_event(Keycode::new(EV_ESC + 8), KeyState::Released, 13);
+    state.handle_key_event(Keycode::new(EV_LEFTSHIFT + 8), KeyState::Released, 14);
+    state.handle_key_event(Keycode::new(EV_LEFTMETA + 8), KeyState::Released, 15);
+}
+
+#[test]
+fn super_shift_escape_cancels_in_overview_and_forwards_when_idle() {
+    let (_tmp, _display, mut state, oid) = setup_state_with_output(false);
+
+    state.handle_key_event(Keycode::new(EV_LEFTMETA + 8), KeyState::Pressed, 1);
+    state.handle_key_event(Keycode::new(EV_LEFTSHIFT + 8), KeyState::Pressed, 2);
+    state.handle_key_event(Keycode::new(EV_ESC + 8), KeyState::Pressed, 3);
+    assert!(!state.is_key_suppressed(Keycode::new(EV_ESC + 8)));
+    state.handle_key_event(Keycode::new(EV_ESC + 8), KeyState::Released, 4);
+    state.handle_key_event(Keycode::new(EV_LEFTSHIFT + 8), KeyState::Released, 5);
+    state.handle_key_event(Keycode::new(EV_LEFTMETA + 8), KeyState::Released, 6);
+
+    assert!(is_ok(&send_hdr(
+        &mut state,
+        patch_cmd("DP-1", 3, CalibrationPatchEncoding::SdrRgb, false),
+    )));
+    state.dispatch(Action::OpenOverview);
+    assert!(state.core.is_overview_active());
+
+    state.handle_key_event(Keycode::new(EV_LEFTMETA + 8), KeyState::Pressed, 10);
+    state.handle_key_event(Keycode::new(EV_LEFTSHIFT + 8), KeyState::Pressed, 11);
+    state.handle_key_event(Keycode::new(EV_ESC + 8), KeyState::Pressed, 12);
+    assert!(state.is_key_suppressed(Keycode::new(EV_ESC + 8)));
     assert!(!state.hdr_store.calibration().has_active_patch(oid));
     state.handle_key_event(Keycode::new(EV_ESC + 8), KeyState::Released, 13);
     state.handle_key_event(Keycode::new(EV_LEFTSHIFT + 8), KeyState::Released, 14);

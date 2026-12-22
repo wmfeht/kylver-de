@@ -84,13 +84,14 @@ pub(crate) fn resolve_output_hdr_calibration(
 
 /// Returns `true` when rendering `spec` on `state` should route through the linear optical
 /// BT.2020 `Rgba16Float` scene pipeline (`hdr_scene_target`).
+#[cfg(test)]
 #[must_use]
 pub(super) fn output_uses_hdr_scene(state: &KylverState, spec: OutputRenderTargetSpec) -> bool {
     output_uses_hdr_scene_for_mode(state, spec, false)
 }
 
 #[must_use]
-fn output_uses_hdr_scene_for_mode(
+pub(super) fn output_uses_hdr_scene_for_mode(
     state: &KylverState,
     spec: OutputRenderTargetSpec,
     is_offscreen_capture: bool,

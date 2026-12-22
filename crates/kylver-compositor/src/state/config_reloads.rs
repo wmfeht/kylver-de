@@ -240,6 +240,14 @@ impl KylverState {
                 crate::hdr_store::HdrReloadOutcome::Reloaded => {
                     info!("detected external hdr.toml change; reloaded HDR configuration");
                     self.recompute_all_output_hdr_capabilities(Some(&prev_force));
+                    let outputs: Vec<_> = self
+                        .outputs
+                        .iter()
+                        .map(|m| (m.id, m.info.clone()))
+                        .collect();
+                    for (oid, info) in outputs {
+                        let _ = self.reload_output_calibration_with_primaries(oid, &info);
+                    }
                     self.notify_all_hdr_state_changed();
                 }
                 crate::hdr_store::HdrReloadOutcome::IgnoredSelfWrite

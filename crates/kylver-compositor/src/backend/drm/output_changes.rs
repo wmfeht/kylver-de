@@ -126,6 +126,7 @@ struct SlotChangeOutcome {
     pending_overlay_dones: Vec<(PanelId, u32, u32)>,
     disabled_vrr_capable: Option<bool>,
     hdr_active: Option<bool>,
+    hdr_polarity_changed: bool,
 }
 
 pub(super) fn apply_drm_output_change(rt: &mut DrmRuntime, change: &PendingOutputChange) {
@@ -350,26 +351,19 @@ fn apply_slot_enable_or_update(
 
     outcome.mode_switched =
         switch_slot_mode_for_change(slot, update.target_id, change, (prev_hdr, next_hdr));
-    slot.hdr_enabled = next_hdr;
-    outcome.hdr_active = Some(next_hdr);
-
-    if hdr_toggled || format_polarity_mismatch {
-        let effective_hdr = rebuild_slot_swapchain_with_sdr_fallback(
-            slot,
-            &rt.gbm,
-            &vulkan_modifiers,
-            supports_dmabuf_export,
+    let effective_hdr = update_slot_hdr_polarity(
+        slot,
+        &rt.gbm,
+        (&vulkan_modifiers, supports_dmabuf_export),
+        (
+            prev_hdr,
             next_hdr,
-        );
-        slot.hdr_enabled = effective_hdr;
-        outcome.hdr_active = Some(effective_hdr);
-        if !effective_hdr {
-            slot.hdr_scene_target = None;
-        }
-        slot.hdr_needs_modeset_commit = true;
-    } else if update.enable_crtc && slot.hdr_enabled {
-        slot.hdr_needs_modeset_commit = true;
-    }
+            format_polarity_mismatch,
+            update.enable_crtc,
+        ),
+    );
+    outcome.hdr_active = Some(effective_hdr);
+    outcome.hdr_polarity_changed = prev_hdr != effective_hdr;
 
     let (phys_w, phys_h) = slot.current_mode.size();
     let actual_w = u32::from(phys_w);
@@ -404,6 +398,36 @@ fn apply_slot_enable_or_update(
         slot.needs_redraw = true;
     }
     outcome
+}
+
+fn update_slot_hdr_polarity(
+    slot: &mut DrmOutputSlot,
+    gbm: &smithay::backend::allocator::gbm::GbmDevice<smithay::backend::drm::DrmDeviceFd>,
+    vulkan: (&[kylver_gpu::DrmFormatModifier], bool),
+    flags: (bool, bool, bool, bool),
+) -> bool {
+    let (vulkan_modifiers, supports_dmabuf_export) = vulkan;
+    let (prev_hdr, next_hdr, format_polarity_mismatch, enable_crtc) = flags;
+    slot.hdr_enabled = next_hdr;
+    if prev_hdr != next_hdr || format_polarity_mismatch {
+        let effective_hdr = rebuild_slot_swapchain_with_sdr_fallback(
+            slot,
+            gbm,
+            vulkan_modifiers,
+            supports_dmabuf_export,
+            next_hdr,
+        );
+        slot.hdr_enabled = effective_hdr;
+        if !effective_hdr {
+            slot.hdr_scene_target = None;
+        }
+        slot.hdr_needs_modeset_commit = true;
+        return effective_hdr;
+    }
+    if enable_crtc && slot.hdr_enabled {
+        slot.hdr_needs_modeset_commit = true;
+    }
+    slot.hdr_enabled
 }
 
 fn refresh_slot_buffers_for_change(
@@ -644,6 +668,7 @@ fn finalize_output_change(
     if let Some(hdr_active) = outcome.hdr_active {
         rt.state.set_output_hdr_active(update.target_id, hdr_active);
     }
+    sync_output_calibration_after_change(rt, update, &outcome);
     flush_overlay_frame_dones(&rt.state, outcome.pending_overlay_dones);
     if update.enable_crtc {
         let _ = rt.state.set_output_powered_for_lock(update.target_id, true);
@@ -671,6 +696,29 @@ fn finalize_output_change(
         mode_switched = outcome.mode_switched,
         "applied live DRM monitor settings"
     );
+}
+
+fn sync_output_calibration_after_change(
+    rt: &mut DrmRuntime,
+    update: &ResolvedSlotUpdate,
+    outcome: &SlotChangeOutcome,
+) {
+    if !outcome.hdr_polarity_changed {
+        return;
+    }
+    if let Some(mut info) = rt
+        .state
+        .outputs
+        .get(update.target_id)
+        .map(|m| m.info.clone())
+    {
+        if let Some(hdr_active) = outcome.hdr_active {
+            info.hdr_enabled = hdr_active;
+        }
+        let _ = rt
+            .state
+            .reload_output_calibration_with_primaries(update.target_id, &info);
+    }
 }
 
 fn reconcile_actual_mode_in_registry(

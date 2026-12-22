@@ -197,7 +197,7 @@ fn bad_cube_reload_fails_closed_and_preserves_active_lut() {
     assert!(failed.active);
     assert_eq!(failed.generation, Some(first_gen));
     assert_eq!(failed.measured_primaries, expected_primaries);
-    assert!(store.calibration().last_error(oid).is_some());
+    assert!(store.calibration().last_error(oid, true).is_some());
 
     // Disabling calibration unloads the LUT and clears the error.
     store
@@ -216,55 +216,97 @@ fn bad_cube_reload_fails_closed_and_preserves_active_lut() {
     assert!(!disabled.active);
     assert!(disabled.measured_primaries.is_none());
     assert!(store.calibration().active_lut(oid, true).is_none());
-    assert!(store.calibration().last_error(oid).is_none());
+    assert!(store.calibration().last_error(oid, true).is_none());
 }
 
 #[test]
-fn patch_lease_enforces_exclusivity_polarity_lut_match_bounds_and_ttl() {
+fn reload_errors_are_isolated_by_hdr_polarity() {
     let (_tmp, profiles, mut store) = setup_store_with_profiles();
-    let _ = write_cube(&profiles, "panel-sdr.cube", &valid_cube_17());
+    let _ = write_cube(&profiles, "bad-hdr.cube", "LUT_3D_SIZE 17\nNaN 0.0 0.0\n");
+    let _ = write_cube(&profiles, "ok-sdr.cube", &valid_cube_17());
+    store
+        .upsert_output_patch(
+            "DP-1",
+            Some("SER1"),
+            &OutputHdrPatch {
+                calibration_enabled: Some(true),
+                calibration_profile: Some("bad-hdr.cube".to_owned()),
+                calibration_sdr_profile: Some("ok-sdr.cube".to_owned()),
+                ..OutputHdrPatch::default()
+            },
+            false,
+        )
+        .expect("upsert polarity profiles");
+
+    let oid = OutputId(3);
+    let hdr_res = store.reload_output_calibration_lut(oid, ("DP-1", Some("SER1")), true);
+    assert!(hdr_res.error.is_some());
+    assert!(store.calibration().last_error(oid, true).is_some());
+    assert!(store.calibration().last_error(oid, false).is_none());
+
+    let now = Instant::now();
+    let sdr_status = store
+        .calibration()
+        .status_for(super::CalibrationStatusQuery {
+            output_id: oid,
+            output_name: "DP-1",
+            hdr_enabled: false,
+            calibration_enabled: true,
+            now,
+        });
+    assert!(sdr_status.last_error.is_none());
+
+    let sdr_res = store.reload_output_calibration_lut(oid, ("DP-1", Some("SER1")), false);
+    assert!(sdr_res.error.is_none());
+    assert!(store.calibration().last_error(oid, true).is_some());
+    assert!(store.calibration().last_error(oid, false).is_none());
+}
+
+#[test]
+fn oversized_cube_file_is_rejected() {
+    let (_tmp, profiles, _store) = setup_store_with_profiles();
+    let oversized = vec![b'#'; kylver_core::hdr::MAX_CUBE_FILE_BYTES + 1];
+    fs::write(profiles.join("huge.cube"), oversized).expect("write oversized cube");
+    let err = load_validated_cube_file(&profiles, "huge.cube").err();
+    assert!(
+        err.as_deref()
+            .is_some_and(|msg| msg.contains("exceeds limit")),
+        "expected oversized error, got {err:?}"
+    );
+}
+
+#[test]
+fn patch_lease_validates_polarity_bounds_and_lut_match() {
+    let (_tmp, profiles, mut store) = setup_store_with_profiles();
+    let _ = write_cube(&profiles, "panel-hdr.cube", &valid_cube_17());
     let oid = OutputId(7);
     let t0 = Instant::now();
 
-    // Polarity mismatches rejected.
-    assert!(
-        store
+    for (hdr, enc, expected_name) in [
+        (true, CalibrationPatchEncoding::SdrRgb, "sdr-rgb"),
+        (false, CalibrationPatchEncoding::PqBt2020, "pq-bt2020"),
+        (
+            false,
+            CalibrationPatchEncoding::LinearBt2020Nits,
+            "linear-bt2020-nits",
+        ),
+    ] {
+        let err = store
             .calibration_mut()
-            .set_patch(patch_req(
-                (oid, true),
-                1,
-                CalibrationPatchEncoding::SdrRgb,
-                t0
-            ))
-            .is_err()
-    );
-    assert!(
-        store
-            .calibration_mut()
-            .set_patch(patch_req(
-                (oid, false),
-                1,
-                CalibrationPatchEncoding::PqBt2020,
-                t0,
-            ))
-            .is_err()
-    );
-    assert!(
-        store
-            .calibration_mut()
-            .set_patch(patch_req(
-                (oid, false),
-                1,
-                CalibrationPatchEncoding::LinearBt2020Nits,
-                t0,
-            ))
-            .is_err()
-    );
+            .set_patch(patch_req((oid, hdr), 1, enc, t0))
+            .expect_err("expected polarity mismatch");
+        assert!(err.contains(expected_name), "unexpected error: {err}");
+    }
 
-    // Non-finite or out-of-range color values rejected.
-    let mut bad_rgb = patch_req((oid, false), 1, CalibrationPatchEncoding::SdrRgb, t0);
-    bad_rgb.rgb = [1.2, 0.0, 0.0];
-    assert!(store.calibration_mut().set_patch(bad_rgb).is_err());
+    for bad_val in [1.2, f32::NAN, f32::INFINITY, -0.01] {
+        let mut bad_rgb = patch_req((oid, false), 1, CalibrationPatchEncoding::SdrRgb, t0);
+        bad_rgb.rgb = [bad_val, 0.0, 0.0];
+        assert!(store.calibration_mut().set_patch(bad_rgb).is_err());
+
+        let mut bad_sur = patch_req((oid, false), 1, CalibrationPatchEncoding::SdrRgb, t0);
+        bad_sur.surround_rgb = [0.0, bad_val, 0.0];
+        assert!(store.calibration_mut().set_patch(bad_sur).is_err());
+    }
 
     let mut bad_nits = patch_req(
         (oid, true),
@@ -275,12 +317,47 @@ fn patch_lease_enforces_exclusivity_polarity_lut_match_bounds_and_ttl() {
     bad_nits.rgb = [10_500.0, 0.0, 0.0];
     assert!(store.calibration_mut().set_patch(bad_nits).is_err());
 
-    // `apply_calibration_lut` rejected when no matching LUT is active.
+    for bad_frac in [f32::NAN, f32::INFINITY] {
+        let mut req = patch_req((oid, false), 1, CalibrationPatchEncoding::SdrRgb, t0);
+        req.window_area_fraction = bad_frac;
+        assert!(store.calibration_mut().set_patch(req).is_err());
+    }
+
     let mut need_lut = patch_req((oid, false), 1, CalibrationPatchEncoding::SdrRgb, t0);
     need_lut.apply_calibration_lut = true;
     assert!(store.calibration_mut().set_patch(need_lut).is_err());
 
-    // Active lease enforces exclusive session_id and clamps fraction & TTL.
+    store
+        .upsert_output_patch(
+            "DP-1",
+            Some("SER1"),
+            &OutputHdrPatch {
+                calibration_enabled: Some(true),
+                calibration_profile: Some("panel-hdr.cube".to_owned()),
+                ..OutputHdrPatch::default()
+            },
+            false,
+        )
+        .expect("enable hdr lut");
+    let _ = store.reload_output_calibration_lut(oid, ("DP-1", Some("SER1")), true);
+    store
+        .calibration_mut()
+        .set_lut_shaper_mode_for_test(oid, true, LutShaperMode::Linear);
+    let mut mismatch = patch_req((oid, true), 1, CalibrationPatchEncoding::PqBt2020, t0);
+    mismatch.apply_calibration_lut = true;
+    let err = store
+        .calibration_mut()
+        .set_patch(mismatch)
+        .expect_err("expected shaper mismatch");
+    assert!(err.contains("does not match"), "unexpected error: {err}");
+}
+
+#[test]
+fn patch_lease_enforces_exclusivity_renewal_and_ttl_expiry() {
+    let (_tmp, _profiles, mut store) = setup_store_with_profiles();
+    let oid = OutputId(7);
+    let t0 = Instant::now();
+
     let mut req = patch_req((oid, false), 42, CalibrationPatchEncoding::SdrRgb, t0);
     req.window_area_fraction = 0.001;
     req.ttl_secs = 999;
@@ -292,7 +369,6 @@ fn patch_lease_enforces_exclusivity_polarity_lut_match_bounds_and_ttl() {
     assert!(store.calibration_mut().set_patch(conflict).is_err());
     assert!(store.calibration_mut().clear_patch(oid, 99, t0).is_err());
 
-    // Same session renews and bumps revision.
     let mut renew = patch_req((oid, false), 42, CalibrationPatchEncoding::SdrRgb, t0);
     renew.ttl_secs = 2;
     let renewed = store
@@ -301,7 +377,6 @@ fn patch_lease_enforces_exclusivity_polarity_lut_match_bounds_and_ttl() {
         .expect("renew patch");
     assert!(renewed.revision > lease.revision);
 
-    // TTL expiry clears lease automatically.
     assert!(
         store
             .prune_expired_calibration_patches(t0 + Duration::from_secs(1))
