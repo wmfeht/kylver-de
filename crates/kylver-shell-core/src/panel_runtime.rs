@@ -8,6 +8,7 @@
 
 use std::os::fd::BorrowedFd;
 
+use kylver_protocol::ipc::broker::panel::PanelTree;
 use kylver_protocol::shm_ring::{
     FrameCommitMeta, INSTANCE_BYTE_SIZE, PanelGlassSpec, RingLayout, ShmRingError, ShmRingWriter,
 };
@@ -28,6 +29,7 @@ use crate::surface::{
 mod frame;
 mod images;
 mod ime;
+mod observation;
 mod surface_state;
 
 pub(crate) use frame::trim_process_heap;
@@ -571,6 +573,20 @@ impl<S: 'static> RunePanelComponent<S> {
 }
 
 impl<S: 'static> PanelDriver for RunePanelComponent<S> {
+    fn observe_next_frame(&mut self, wl_surface_id: u32) {
+        let allowed = self.is_visible() && !self.is_protected();
+        self.surface
+            .observation
+            .request(&mut self.runtime, wl_surface_id, allowed);
+    }
+
+    fn panel_tree(&self, wl_surface_id: u32, frame_seq: u32) -> Option<&PanelTree> {
+        let allowed = self.is_visible() && !self.is_protected();
+        self.surface
+            .observation
+            .get(&self.runtime, wl_surface_id, frame_seq, allowed)
+    }
+
     fn spec(&self) -> &SurfaceSpec {
         &self.surface.spec
     }
@@ -738,7 +754,10 @@ impl<S: 'static> PanelDriver for RunePanelComponent<S> {
         dispatcher: &ShellDispatcher,
     ) -> Result<Option<FrameCommitMeta>, PanelRuntimeError> {
         let glass = self.glass_spec();
-        let meta = self.runtime.step_frame(dt, glass)?;
+        let meta = self
+            .surface
+            .observation
+            .step(&mut self.runtime, dt, glass, |_| false)?;
         self.drain_actions(dispatcher);
         Ok(meta)
     }
@@ -861,6 +880,20 @@ impl ComponentPanelDriver {
 impl PanelDriver for ComponentPanelDriver {
     fn is_protected(&self) -> bool {
         self.runtime.runtime().state.component.is_protected()
+    }
+
+    fn observe_next_frame(&mut self, wl_surface_id: u32) {
+        let allowed = self.is_visible() && !self.is_protected();
+        self.surface
+            .observation
+            .request(&mut self.runtime, wl_surface_id, allowed);
+    }
+
+    fn panel_tree(&self, wl_surface_id: u32, frame_seq: u32) -> Option<&PanelTree> {
+        let allowed = self.is_visible() && !self.is_protected();
+        self.surface
+            .observation
+            .get(&self.runtime, wl_surface_id, frame_seq, allowed)
     }
 
     fn spec(&self) -> &SurfaceSpec {
@@ -1041,7 +1074,11 @@ impl PanelDriver for ComponentPanelDriver {
         _dispatcher: &ShellDispatcher,
     ) -> Result<Option<FrameCommitMeta>, PanelRuntimeError> {
         let glass = self.glass_spec();
-        self.runtime.step_frame(dt, glass)
+        self.surface
+            .observation
+            .step(&mut self.runtime, dt, glass, |host| {
+                host.component.is_protected()
+            })
     }
 
     fn glass_spec(&self) -> PanelGlassSpec {

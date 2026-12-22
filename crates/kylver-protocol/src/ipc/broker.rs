@@ -54,4 +54,5 @@ impl TrustedExecutable {
     }
 }
 
+pub mod panel;
 pub mod scene;

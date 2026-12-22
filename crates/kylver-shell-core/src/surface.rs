@@ -13,6 +13,7 @@ use std::os::fd::BorrowedFd;
 use std::sync::Arc;
 
 pub use dispatch::{ShellAction, ShellDispatcher};
+use kylver_protocol::ipc::broker::panel::PanelTree;
 use kylver_protocol::shm_ring::{FrameCommitMeta, PanelGlassSpec};
 use kylver_services::{ServiceSlice, ShellSnapshot};
 use rune::{Cx, El, KeyEvent, KeyModifierState, Mods, PointerButton, TouchPhase, Tx, WheelEvent};
@@ -237,6 +238,12 @@ pub struct PanelBlurRect {
 /// Implemented automatically by [`crate::RunePanelComponent`] (for stateful concrete Rune
 /// state types `S`) and [`crate::ComponentPanelDriver`] (for [`ShellComponent`] trait objects).
 pub trait PanelDriver: 'static {
+    fn observe_next_frame(&mut self, _wl_surface_id: u32) {}
+
+    fn panel_tree(&self, _wl_surface_id: u32, _frame_seq: u32) -> Option<&PanelTree> {
+        None
+    }
+
     fn is_protected(&self) -> bool {
         false
     }
