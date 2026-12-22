@@ -13,10 +13,43 @@ use kylver_protocol::ipc::broker::{
     TrustedExecutable,
     scene::{Event, FRAME_BYTES, HANDSHAKE, InspectPanel, PanelScene, VERSION},
 };
+use smithay::reexports::wayland_server::Resource;
 
-use crate::state::KylverState;
+use crate::{shell_protocol::ShellPanelRecord, state::KylverState};
 
 const MAX_CLIENTS: usize = 4;
+
+fn inspectable_panel(state: &KylverState, id: PanelId) -> Option<&ShellPanelRecord> {
+    let panel = state.shell.panel(id)?;
+    if !panel.visible
+        || panel.pending_commit.is_some()
+        || panel.protection.blocked()
+        || !panel.surface.is_alive()
+        || !panel.resource.is_alive()
+    {
+        return None;
+    }
+    let client = panel.surface.client()?;
+    (panel.client_id == client.id() && state.shell.is_shell_client(&client)).then_some(panel)
+}
+
+fn panel_output_id(state: &KylverState, panel: &ShellPanelRecord) -> Option<u64> {
+    let id = panel
+        .effective_output_id()
+        .unwrap_or_else(|| state.core.focused_output());
+    let output = state.outputs.get(id)?;
+    if !output.is_independent()
+        || output.pending_change.is_some()
+        || output.info.scale_120 != panel.scale_120
+        || panel
+            .output_name
+            .as_ref()
+            .is_some_and(|name| *name != output.info.name)
+    {
+        return None;
+    }
+    Some(u64::from(id.0))
+}
 
 struct Lease {
     scope: InspectPanel,
@@ -35,15 +68,15 @@ impl Lease {
         {
             return None;
         }
-        let panel = state.shell.panel(PanelId(self.scope.panel.get()))?;
-        if !panel.visible || panel.protection.blocked() {
-            return None;
-        }
+        let panel = inspectable_panel(state, PanelId(self.scope.panel.get()))?;
         let geometry = panel.geometry;
         Some(PanelScene {
             scope: self.scope,
             structural_revision: self.revision,
             shell_generation: self.generation,
+            wl_surface_id: panel.surface.id().protocol_id(),
+            output_id: panel_output_id(state, panel)?,
+            output_epoch: u64::from(state.output_management.serial()),
             origin_logical: [geometry.x, geometry.y],
             size_logical: [geometry.width, geometry.height],
             scale_120: panel.scale_120,
@@ -120,11 +153,12 @@ fn quiet(peer: &mut UnixStream, executable: &TrustedExecutable) -> bool {
 struct Watch {
     peer: UnixStream,
     lease: Lease,
+    scene: PanelScene,
 }
 
 impl Watch {
     fn current(&mut self, state: &KylverState, executable: &TrustedExecutable) -> bool {
-        if quiet(&mut self.peer, executable) && self.lease.observe(state).is_some() {
+        if quiet(&mut self.peer, executable) && self.lease.observe(state) == Some(self.scene) {
             return true;
         }
         send(&mut self.peer, Event::Revoked);
@@ -327,7 +361,7 @@ impl Channel {
             return;
         };
         if send(&mut peer, Event::Panel(scene)) {
-            self.watch = Some(Watch { peer, lease });
+            self.watch = Some(Watch { peer, lease, scene });
         }
     }
 }
