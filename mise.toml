@@ -417,6 +417,26 @@ done
 mise run test -- "${exclude[@]}" --test "$app" -- --ignored --nocapture "${app}_"
 '''
 
+[tasks.test-audio-inspection]
+description = "Verify single-use Audio observations against a private PipeWire server"
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+for tool in /usr/bin/{pipewire,pw-metadata,pw-dump}; do
+  if [[ ! -x "$tool" ]]; then
+    echo "test-audio-inspection requires $tool" >&2
+    exit 1
+  fi
+done
+exclude=()
+for crate in crates/*; do
+  if [[ "$crate" != crates/kylver-services ]]; then
+    exclude+=(--exclude "${crate##*/}")
+  fi
+done
+CARGO_PROFILE_TEST_DEBUG_ASSERTIONS=true mise run test -- "${exclude[@]}" --lib -- --ignored inspect_private_pipewire_default
+'''
+
 [tasks.demo-automation-audio]
 description = "Rehearse one protected Audio read (allow, deny or stop) on nested or DRM"
 raw_args = true
