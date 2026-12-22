@@ -375,7 +375,7 @@ mise run test -- -- panel::tests
 
 The first check commits the offline Rune bar through Wayland and calls the broker library in the same process. All four queries report the same frame and semantic revision. Inspection and exact-name lookup return the same opaque Bluetooth button reference. The broker library denies another scope. A new frame revokes the compositor watch during a second wait, and the inspection retry is denied. The second check uses a private scene socket to verify that even an empty result spends one grant use and a replacement grant cannot reopen the view.
 
-`mise run test-panel-inspection` builds the matching shell and CLI for the opt-in checks. It requires permission to execute temporary binaries under `/tmp`. The headless compositor and broker library share the test process. They launch `kylver-shell --no-watchers` as a separate child. The tests exercise the bundled bar and a [privacy fixture](../../tests/fixtures/panel-inspection/fixture.inspection/init.luau). Exact lookup finds **Check panel** while both the plain and password fields stay redacted. Shell exit interrupts a wait and the replacement shell needs a new lease.
+`mise run test-panel-inspection` builds the matching shell, CLI and broker for the opt-in checks. It requires permission to execute temporary binaries under `/tmp`. In the shell fixture, the headless compositor and broker library share the test process. They launch `kylver-shell --no-watchers` as a separate child. The tests exercise the bundled bar and a [privacy fixture](../../tests/fixtures/panel-inspection/fixture.inspection/init.luau). Exact lookup finds **Check panel** while both the plain and password fields stay redacted. Shell exit interrupts a wait and the replacement shell needs a new lease.
 
 The compositor sends the v12 `observe_panel` event over the inherited Wayland socket with the surface ID and a one-use Unix datagram socket. The offline shell checks that both sockets belong to its direct parent under the same UID. It sends one redacted tree of at most 128 KiB after `frame_done` acknowledges a fresh frame. The compositor checks the lease, shell generation, surface, frame, geometry and scale before forwarding the tree over the authenticated `.broker.scene` connection. The handshake allows at most one second. A busy panel, a v11 manager or a failed check yields no tree. There is no fallback to the ordinary control socket or the current desktop.
 
@@ -408,9 +408,13 @@ The headless shell fixture in `mise run test-panel-inspection` starts a real `ky
 - **Protected prompt.** Shell manager v13 sends `request_panel_consent` to the bar owner with its Wayland surface ID, the accepted client socket and a one-use decision stream. The offline shell checks that the inherited Wayland connection and decision stream belong to its direct parent under the same UID. It derives the caller from the client socket and the display from the mounted bar. Check that capture and readiness are blocked while the prompt is visible. On client exit or unattended expiry, expect the prompt to disappear without issuing a lease.
 - **Approved read.** The read and resize checks use mock decisions. Check that the library reads the bar on `DP-1` and refuses a different surface. Resizing the output while approval is pending must prevent a lease. The fixture sends Super+Escape to the compositor during `ui.wait`. Both the wait and a subsequent read must fail.
 
+A separate [process test](../../crates/kylver-compositor/src/shell_protocol/tests/broker/scene/inspection/process.rs) sends all four queries through the real CLI and broker to a headless compositor fixture. A mock Wayland client supplies approval and a synthetic **Check panel** button. The first read stays pending until the fixture supplies the STOP badge presentation receipt. All four queries agree on one frame. The broker refuses another scope, a screenshot and an action. Simulated STOP interrupts a longer wait and blocks snapshot replay, a stale reference and a fresh read.
+
 ## Rehearse status bar inspection
 
 From a graphical session, run each command separately in the checkout. The [launcher](../../scripts/demo-automation-panel.sh) builds the debug binaries and starts a nested compositor, an offline shell with the [test bar](../../tests/fixtures/panel-inspection/fixture.inspection/init.luau), a private broker and the CLI. They use a temporary home, runtime directory and session bus. This requires executable storage under `/tmp` and `dbus-run-session`, `python3` and `timeout` in `/usr/bin`. No installation or switch to a physical console is needed.
+
+Only the debug panel rehearsal adds a readiness check for an eligible bar with a committed frame, no pending commit and a shell manager supporting v13 consent. Before requesting inspection, the verifier checks readiness and waits for the same visible bar in two consecutive shell listings.
 
 Keep the terminal visible beside the nested window. **Wait for “Readiness blocked” before responding** so the [verification script](../../scripts/demo-automation-panel.py) can detect the protected prompt. Keep the nested window focused throughout each run.
 
@@ -425,7 +429,7 @@ Run `stop` once per trigger. Check that the badge clears. Loss of focus and expi
 
 ### How the private broker request works
 
-The launcher sets `KYLVER_TEST_PANEL_INSPECTION=1` on the debug compositor and starts `kylver-broker --demo-panel-inspection`. The verifier runs `kylverctl drive --socket "$XDG_RUNTIME_DIR/kylver-broker.sock" --stdio` inside that private session. The verifier sends these opening requests automatically.
+The launcher sets `KYLVER_TEST_PANEL_INSPECTION=1` on the debug compositor and starts `kylver-broker --demo-panel-inspection`. Both opt-ins are required. The verifier runs `kylverctl drive --socket "$XDG_RUNTIME_DIR/kylver-broker.sock" --stdio` inside that private session. The verifier sends these opening requests automatically.
 
 ```jsonl
 {"id":1,"op":"hello","version":1,"request":["inspect"]}
