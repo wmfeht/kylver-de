@@ -53,6 +53,7 @@ mod network;
 mod observation;
 mod outputs;
 mod overlays;
+mod panel_consent;
 mod panel_layout;
 mod panels;
 mod power;
@@ -318,6 +319,7 @@ pub(super) struct ClipboardCopyResult {
 
 struct HostRuntime<T: HostTransport> {
     observation: Option<observation::Observation>,
+    panel_consent: Option<panel_consent::PanelConsent>,
     hub: ServiceHub,
     wayland: T,
     dispatcher: ShellDispatcher,

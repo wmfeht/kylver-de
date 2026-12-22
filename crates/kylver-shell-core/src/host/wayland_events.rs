@@ -24,7 +24,24 @@ impl<T: HostTransport> HostRuntime<T> {
     fn process_event(&mut self, event: WaylandEvent) {
         use WaylandEvent::*;
         match event {
-            PanelConsent { .. } => {}
+            PanelConsent {
+                surface_id,
+                client,
+                decision,
+                deadline,
+            } => {
+                if let (Ok(client), Ok(decision)) = (
+                    std::sync::Arc::try_unwrap(client),
+                    std::sync::Arc::try_unwrap(decision),
+                ) {
+                    self.request_panel_consent(
+                        SurfaceKey::Wayland(surface_id),
+                        client,
+                        decision,
+                        deadline,
+                    );
+                }
+            }
             ObservePanel {
                 surface_id,
                 reply,
@@ -278,6 +295,7 @@ impl<T: HostTransport> HostRuntime<T> {
         let locked = snapshot.locked;
         if locked {
             self.observation = None;
+            self.cancel_panel_consent();
         }
         let _ = self
             .idle_daemon
@@ -305,6 +323,7 @@ impl<T: HostTransport> HostRuntime<T> {
 
     fn gpu_reset(&mut self) {
         self.observation = None;
+        self.cancel_panel_consent();
         tracing::info!(target: super::LOG_TARGET, "received compositor gpu_reset; resyncing all panel atlases");
         for panel in self.panels.values_mut() {
             panel.in_flight_seq = None;
@@ -321,6 +340,7 @@ impl<T: HostTransport> HostRuntime<T> {
         let trimmed = output_name.trim();
         let target = (!trimmed.is_empty()).then_some(trimmed);
         if !powered {
+            self.cancel_panel_consent();
             self.hub.monitors().invalidate_cache(target);
         } else if let Some(connector) = target {
             let _ = self
@@ -337,6 +357,7 @@ impl<T: HostTransport> HostRuntime<T> {
         self.idle_daemon.sync_to_service(self.hub.idle());
         if locked {
             self.observation = None;
+            self.cancel_panel_consent();
             self.dismiss_hdr_popover();
         }
     }
@@ -375,6 +396,9 @@ impl<T: HostTransport> HostRuntime<T> {
         if panel_id == HDR_POPOVER_SURFACE_ID {
             self.dismiss_hdr_popover();
             return;
+        }
+        if panel_id == crate::luau_host::LUAU_MODAL_SURFACE_ID {
+            self.cancel_panel_consent();
         }
         self.clear_panel_focus(&panel_id);
         let cleared_hover = self.clear_hover(&panel_id);

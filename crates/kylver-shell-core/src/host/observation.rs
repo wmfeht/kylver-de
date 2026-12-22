@@ -63,7 +63,7 @@ impl Observation {
     }
 }
 
-fn eligible(panel: &MountedPanel) -> bool {
+pub(super) fn eligible(panel: &MountedPanel) -> bool {
     panel.last_visible == Some(true)
         && !panel.protected
         && guard_panel_call(&panel.panel_id, "check visibility", || {
@@ -80,6 +80,8 @@ impl<T: HostTransport> HostRuntime<T> {
         deadline: Instant,
     ) {
         if self.observation.is_some()
+            || self.panel_consent.is_some()
+            || self.active_modal.is_protected()
             || self.idle_daemon.lock_status().locked
             || Instant::now() >= deadline
         {
