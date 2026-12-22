@@ -129,25 +129,29 @@ done
 kylverctl drive --socket "$socket" --stdio >replies.jsonl <<'REQUESTS'
 {"id":1,"op":"hello","version":1,"request":["audio.inspect"]}
 {"id":2,"op":"ui.inspect","scope":"audio.default_output"}
+{"id":2,"op":"ui.inspect","scope":"audio.default_output"}
 {"id":3,"op":"ui.inspect","scope":"audio.default_output"}
-{"id":4,"op":"desktop.snapshot"}
-{"id":5,"op":"ui.screenshot","surface":"bar","delivery":"handle"}
-{"id":6,"op":"ui.act","request_id":"test","ref":"device","expected_revision":1,"action":"set_muted","value":true}
+{"id":4,"op":"ui.inspect","ref":"device"}
+{"id":5,"op":"desktop.snapshot"}
+{"id":6,"op":"ui.screenshot","surface":"bar","delivery":"handle"}
+{"id":7,"op":"ui.act","request_id":"test","ref":"device","expected_revision":1,"action":"set_muted","value":true}
+{"id":8,"op":"ui.act","request_id":"test","ref":"device","expected_revision":1,"action":"set_muted","value":true}
 REQUESTS
 SESSION
 
 cd "$tmp"
-jq -es --arg mode "$mode" '
-    def denied:
-        .ok == false and .error.code == "denied" and (.error | keys) == ["code","message"]
-        and (keys == ["error","id","ok"]);
-    map(.id) == [1,2,3,4,5,6] and .[0].ok and .[0].granted == [] and
-    (if $mode == "allow" then .[1] == {id:2,ok:true,muted:true,volume_pct:50}
-     else (.[1] | denied) end) and
-    all(.[2:5][]; denied) and .[5].delivered == false and (.[5] | del(.delivered) | denied)
-' replies.jsonl >/dev/null || { echo "Unexpected Audio demo replies." >&2; exit 1; }
+jq -ecs --arg mode "$mode" '
+    def denied($id): {id:$id, ok:false, error:{code:"denied", message:"no active grant"}};
+    def refused_action($id): denied($id) + {delivered:false};
+    def decision:
+        if $mode == "allow" then {id:2,ok:true,muted:true,volume_pct:50}
+        else denied(2) end;
+    select(.[0].id == 1 and .[0].ok == true and .[0].granted == [] and
+           .[1:] == [decision, denied(2), denied(3), denied(4), denied(5), denied(6),
+                     refused_action(7), refused_action(8)]) |
+    (.[0] | {id,ok,granted}), .[1:][]
+' replies.jsonl 2>/dev/null || { echo "Unexpected Audio demo replies." >&2; exit 1; }
 
-cat replies.jsonl
 if [[ $mode == deny ]]; then
     if ! grep -Fq "Audio inspection not approved" broker.log ||
         grep -Fq "STOP badge presented on all enabled outputs" host.log; then
@@ -169,4 +173,4 @@ else
         echo "Verified one approved read of the synthetic output."
     fi
 fi
-echo "The second read, desktop snapshot, screenshot and mute change were refused."
+echo "The exact replay, fresh read, unissued device reference, snapshot, screenshot and both mute attempts were refused."
