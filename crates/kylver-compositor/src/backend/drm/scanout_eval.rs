@@ -339,11 +339,21 @@ fn push_ime_popup_blockers(
     }
 }
 
+fn should_push_software_cursor_blocker(input: &MultiPlaneScanoutEvalInput<'_>) -> bool {
+    input.pointer_on_this_output
+        && !is_software_cursor_hidden(input.state)
+        && !input
+            .state
+            .hdr_store
+            .calibration()
+            .has_active_patch(input.output_id)
+}
+
 fn push_cursor_and_bell_blockers(
     input: &MultiPlaneScanoutEvalInput<'_>,
     blockers: &mut Vec<OverlayBlocker>,
 ) {
-    if input.pointer_on_this_output && !is_software_cursor_hidden(input.state) {
+    if should_push_software_cursor_blocker(input) {
         let local_cursor = Rect::new(
             input.state.pointer_location.x as f32 - input.logical_rect.x,
             input.state.pointer_location.y as f32 - input.logical_rect.y,

@@ -1125,17 +1125,20 @@ fn update_registry_after_slot_refresh(
             "failed to update OutputRegistry after connector mode/EDID refresh"
         );
     }
-    if outcome.dropped_hdr_to_sdr {
-        rt.state.set_output_hdr_active(output_id, false);
-        if rt
+    rt.state.sync_output_calibration_edid(
+        output_id,
+        disc.edid_hdr_caps.chromaticity,
+        outcome.dropped_hdr_to_sdr,
+    );
+    if outcome.dropped_hdr_to_sdr
+        && rt
             .state
             .pending_display_confirmations
             .remove(&output_id)
             .is_some()
-        {
-            rt.state
-                .queue_hdr_revert_event(disc.name.clone(), 0, String::new());
-        }
+    {
+        rt.state
+            .queue_hdr_revert_event(disc.name.clone(), 0, String::new());
     }
     if outcome.notify_cm_changed {
         rt.state.notify_color_management_output_changed(output_id);
@@ -1555,6 +1558,9 @@ fn attach_new_active_connector(
     let output_id = rt
         .state
         .add_output_with_identity(summary, disc.monitor_identity.clone());
+    rt.state
+        .color_management
+        .set_output_edid_primaries(output_id, disc.edid_hdr_caps.chromaticity);
     rt.state.reload_workspace_layouts();
     let mirror_of = rt.state.outputs.get(output_id).and_then(|m| m.mirror_of);
     let slot_res = create_drm_output_slot(
@@ -1684,6 +1690,9 @@ fn register_new_overflow_connector(
     let output_id = rt
         .state
         .add_output_with_identity(summary, disc.monitor_identity.clone());
+    rt.state
+        .color_management
+        .set_output_edid_primaries(output_id, disc.edid_hdr_caps.chromaticity);
     rt.state.set_output_gamma_size(output_id, 0);
     rt.state.set_output_hdr_active(output_id, false);
     rt.overflow_connectors.insert(output_id, disc.clone());

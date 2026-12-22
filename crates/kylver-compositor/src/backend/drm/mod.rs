@@ -93,3 +93,21 @@ pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
     startup::teardown_drm_session(bundle);
     loop_result
 }
+
+#[cfg(test)]
+pub(crate) fn cursor_sync_suppresses_hw_cursor_for_test(
+    state: &crate::state::KylverState,
+    output_id: kylver_core::OutputId,
+    hdr_enabled: bool,
+) -> bool {
+    cursor_sync::should_suppress_hw_cursor_for_calibration(state, output_id, hdr_enabled)
+}
+
+#[cfg(test)]
+pub(crate) fn scanout_override_for_calibration_for_test(
+    state: &crate::state::KylverState,
+    output_id: kylver_core::OutputId,
+    hdr_enabled: bool,
+) -> bool {
+    runtime::has_calibration_shader_override(state, output_id, hdr_enabled)
+}

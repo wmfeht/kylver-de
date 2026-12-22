@@ -119,6 +119,14 @@ pub(super) fn prepare_drm_render_tick(rt: &mut DrmRuntime) {
     // reclaimed immediately on the same tick.
     let _ = drain_drm_evictions(rt);
     let _ = maintain_drm_wgpu_and_sync(rt);
+    if !rt
+        .state
+        .hdr_store
+        .prune_expired_calibration_patches(Instant::now())
+        .is_empty()
+    {
+        rt.mark_all_enabled_outputs_dirty();
+    }
     sync_all_hw_cursors(rt);
 }
 

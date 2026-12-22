@@ -476,6 +476,9 @@ pub(super) fn power_off_drm_slots(
     if powered_off_ids.is_empty() {
         return false;
     }
+    for &output_id in &powered_off_ids {
+        let _ = rt.state.hdr_store.force_clear_calibration_patch(output_id);
+    }
     finalize_powered_off_slots(rt, powered_off_ids, pending_overlay_dones);
     true
 }

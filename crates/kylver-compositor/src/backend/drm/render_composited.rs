@@ -146,7 +146,12 @@ pub(super) fn render_composited_dmabuf_frame_for_slot(
     let (acquire_waits, release_signal) =
         prepare_dmabuf_sync_handles(rt, &client_syncs, need_release_sync, had_capture_work)?;
 
-    let include_cursor = slot_include_software_cursor(slot, ctx.pointer_on_this_output);
+    let include_cursor = !rt
+        .state
+        .hdr_store
+        .calibration()
+        .has_active_patch(slot.output_id)
+        && slot_include_software_cursor(slot, ctx.pointer_on_this_output);
     let (mut sync_outcome, damage_plan) = render_scene_into_scanout_slot(
         rt,
         slot,

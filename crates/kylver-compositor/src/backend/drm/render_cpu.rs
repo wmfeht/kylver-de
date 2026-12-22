@@ -58,7 +58,12 @@ pub(super) fn render_composited_cpu_fallback_frame_for_slot(
         ctx.pointer_on_this_output,
     );
     let acquire_waits = prepare_cpu_acquire_waits(rt, &client_syncs)?;
-    let include_cursor = slot_include_software_cursor(slot, ctx.pointer_on_this_output);
+    let include_cursor = !rt
+        .state
+        .hdr_store
+        .calibration()
+        .has_active_patch(slot.output_id)
+        && slot_include_software_cursor(slot, ctx.pointer_on_this_output);
 
     render_scene_into_cpu_target(
         rt,

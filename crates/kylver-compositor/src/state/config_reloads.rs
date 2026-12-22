@@ -249,6 +249,13 @@ impl KylverState {
         }
         let now = Instant::now();
         let _ = self.hdr_store.poll_debounced_write(now);
+        if !self
+            .hdr_store
+            .prune_expired_calibration_patches(now)
+            .is_empty()
+        {
+            self.needs_redraw = true;
+        }
         let _ = self.tick_display_confirmations(now);
     }
 

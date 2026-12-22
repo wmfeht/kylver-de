@@ -286,6 +286,35 @@ pub(super) fn return_stage2_hdr_target(
     }
 }
 
+fn sync_output_lut_to_pass(
+    pass: &mut kylver_gpu::HdrOutputEncodePass,
+    ctx: &VulkanHostContext,
+    hdr_ctx: &super::hdr_resolve::OutputHdrFrameState,
+) -> Result<(), GpuError> {
+    if hdr_ctx.is_offscreen_capture {
+        return Ok(());
+    }
+    let output_id_u32 = hdr_ctx.output_id.0;
+    if let Some(ref lut) = hdr_ctx.calibration_lut {
+        if pass.output_lut_generation(output_id_u32) != Some(lut.generation) {
+            pass.upload_cube_lut(
+                ctx,
+                kylver_gpu::OutputLutUpload {
+                    output_id: output_id_u32,
+                    generation: lut.generation,
+                    lut: &lut.lut,
+                    shaper_mode: lut.shaper_mode,
+                    tetrahedral: lut.tetrahedral,
+                    output_is_encoded: lut.output_is_encoded,
+                },
+            )?;
+        }
+    } else {
+        let _ = pass.remove_output_lut(output_id_u32);
+    }
+    Ok(())
+}
+
 /// Shared final `HdrOutputEncodePass` resolve helper across `render_frame`, `lock_render`, and
 /// `frozen_render`.
 pub(super) fn encode_hdr_resolve_pass_inner(
@@ -323,15 +352,22 @@ pub(super) fn encode_hdr_resolve_pass_inner(
     let Some(pass) = hdr_output_pass.as_mut() else {
         return Ok(0);
     };
+    sync_output_lut_to_pass(pass, ctx, hdr_ctx)?;
+    let calibration = hdr_ctx.hdr_output_calibration();
     pass.begin_frame();
-    let encoded = pass.encode(
+    let encoded = pass.encode_calibrated(
         ctx,
-        encoder,
-        source_view,
-        dst_view,
-        dst_format,
-        &params,
-        damage_rects,
+        kylver_gpu::HdrOutputEncodeTarget {
+            encoder,
+            source_view,
+            target_view: dst_view,
+            target_format: dst_format,
+        },
+        kylver_gpu::HdrOutputEncodeOptions {
+            params: &params,
+            damage_rects,
+            calibration: calibration.as_ref(),
+        },
     )?;
     Ok(usize::from(encoded))
 }
