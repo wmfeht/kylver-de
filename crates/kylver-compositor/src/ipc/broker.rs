@@ -220,6 +220,11 @@ impl BrokerProbe {
         self.channel.active()
     }
 
+    #[cfg(all(test, debug_assertions))]
+    pub(super) fn enable_panel_consent(&mut self) {
+        self.channel.allow_consent = true;
+    }
+
     #[cfg(test)]
     pub(super) fn grant(
         &mut self,

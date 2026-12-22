@@ -5,6 +5,8 @@ mod activity;
 mod badge;
 mod bar;
 mod consent;
+#[cfg(debug_assertions)]
+mod inspection;
 mod observation;
 
 use std::io::{BufReader, ErrorKind, Read, Write};
