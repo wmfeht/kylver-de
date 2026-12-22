@@ -460,14 +460,22 @@ fn poll_ready_ipc(rt: &mut DrmRuntime, readiness: super::runtime::DrmLoopReadine
         return;
     }
     if rt.state.broker_activity {
+        #[cfg(debug_assertions)]
+        let already_presented = rt.state.broker_badge_presented();
         // Only VBlank promotes a submitted frame to current_frame.
         rt.state.record_broker_badge_frames(|id| {
-            let slot = rt.outputs.get(&id)?;
-            if !rt.session_active || !slot.is_active() || !slot.surface_is_active() {
-                return None;
-            }
-            slot.current_frame.as_ref()?.broker_badge
+            rt.outputs
+                .get(&id)?
+                .active_frame(rt.session_active)?
+                .broker_badge
         });
+        #[cfg(debug_assertions)]
+        if !already_presented
+            && rt.state.broker_badge_presented()
+            && crate::ipc::panel_inspection_requested()
+        {
+            rt.state.record_drm_badge_presentation();
+        }
     }
     if srv.poll(&mut rt.state) {
         rt.mark_all_enabled_outputs_dirty();

@@ -245,8 +245,7 @@ impl Channel {
     #[cfg(debug_assertions)]
     pub(super) fn with_drill(requested: bool) -> Self {
         Self {
-            allow_consent: !cfg!(test)
-                && std::env::var_os("KYLVER_TEST_PANEL_INSPECTION").is_some_and(|v| v == "1"),
+            allow_consent: !cfg!(test) && crate::ipc::panel_inspection_requested(),
             drill_deadline: requested.then(|| Instant::now() + std::time::Duration::from_secs(30)),
             ..Self::default()
         }
@@ -278,6 +277,9 @@ impl Channel {
             || (self.bar_badge() && state.broker_badge_presented())
         {
             tracing::info!(trigger = _trigger, "STOP badge stopped by user");
+            if _trigger == "click" && self.bar_badge() {
+                state.record_drm_badge_click();
+            }
         }
         self.cancel(state)
     }

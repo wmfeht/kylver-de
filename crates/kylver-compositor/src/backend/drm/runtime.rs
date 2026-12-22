@@ -380,6 +380,13 @@ pub(super) struct DrmOutputSlot {
 }
 
 impl DrmOutputSlot {
+    pub(super) fn active_frame(&self, session_active: bool) -> Option<&PresentedFrame> {
+        if !session_active || !self.is_active() || !self.surface_is_active() {
+            return None;
+        }
+        self.current_frame.as_ref()
+    }
+
     pub(super) fn take_receipts(&self, rt: &mut DrmRuntime) -> super::receipts::FrameReceipts {
         super::receipts::FrameReceipts::collect(
             &mut rt.state,

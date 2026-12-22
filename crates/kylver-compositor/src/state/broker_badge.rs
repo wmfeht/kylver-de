@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: MIT
 
+#[cfg(debug_assertions)]
+mod drm;
+
 use std::num::NonZeroU64;
 
 use kylver_core::{OutputId, Rect};
@@ -27,6 +30,8 @@ pub(super) struct Presentation {
     epoch: u64,
     complete: bool,
     occluded: bool,
+    #[cfg(debug_assertions)]
+    drm: Option<drm::Receipt>,
 }
 
 impl KylverState {

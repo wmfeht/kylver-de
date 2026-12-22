@@ -133,3 +133,92 @@ fn broker_badge_rejects_enabled_mirrors_even_with_current_frames() {
         state.remove_output(mirror).expect("unplug");
     }
 }
+
+#[cfg(debug_assertions)]
+#[test]
+fn drm_badge_proof_requires_a_fresh_clear_flip_on_each_presented_output() {
+    let (_display, mut state) = test_state("drm-badge", Size::new(800, 600));
+    let first = state.primary_output().expect("first").id;
+    let second = state.add_output(OutputSummary {
+        name: "HDMI-A-1".to_owned(),
+        x: -800,
+        ..state.primary_output_info().expect("summary").clone()
+    });
+    state.set_broker_activity(true);
+    let epoch = state.broker_badge_epoch().expect("epoch");
+    state.record_broker_badge_frames(|id| (id == first).then_some(epoch));
+    assert!(state.drm_badge_presentation().is_none());
+    state.record_broker_badge_frames(|_| Some(epoch));
+    let proof = state.drm_badge_presentation().expect("presented");
+    assert!(state.drm_badge_presentation().is_none());
+    assert_eq!(proof["event"], "presented");
+    assert_eq!(proof["epoch"], epoch.get());
+    assert_eq!(proof["outputs"].as_array().expect("outputs").len(), 2);
+    assert_eq!(
+        proof["outputs"][1],
+        serde_json::json!({
+            "id": second.0, "name":"HDMI-A-1", "width":800,"height":600,
+            "x":-800,"y":0,"scale_120":120,"transform":0
+        })
+    );
+    state.pointer_location = (-400., 26.).into();
+    assert_eq!(
+        state.drm_badge_click().expect("click"),
+        serde_json::json!({
+            "event":"click","id":second.0,"epoch":epoch.get()
+        })
+    );
+    assert!(state.drm_badge_clear_epoch().is_none());
+    assert!(state.drm_badge_clear(|_| Some(epoch)).is_none());
+    state.set_broker_activity(false);
+    assert!(state.drm_badge_click().is_none());
+    let stamp = state.drm_badge_clear_epoch();
+    assert_eq!(stamp, Some(epoch));
+    assert!(state.drm_badge_clear(|_| None).is_none());
+    assert!(
+        state
+            .drm_badge_clear(|id| if id == first { stamp } else { None })
+            .is_none()
+    );
+    let stale = std::num::NonZeroU64::new(epoch.get() + 1);
+    assert!(
+        state
+            .drm_badge_clear(|id| if id == first { stale } else { stamp })
+            .is_none()
+    );
+    let cleared = state.drm_badge_clear(|_| stamp).expect("cleared");
+    assert_eq!(cleared["event"], "cleared");
+    assert_eq!(cleared["epoch"], proof["epoch"]);
+    assert_eq!(cleared["outputs"], proof["outputs"]);
+    assert!(state.drm_badge_clear_epoch().is_none());
+    assert!(state.drm_badge_clear(|_| stamp).is_none());
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn drm_badge_proof_rejects_reconfiguration_and_session_loss() {
+    for case in 0..3 {
+        let (_display, mut state) = test_state("drm-badge-stale", Size::new(800, 600));
+        let second = state.add_output(OutputSummary {
+            name: "HDMI-A-1".to_owned(),
+            x: 800,
+            ..state.primary_output_info().expect("summary").clone()
+        });
+        state.set_broker_activity(true);
+        let epoch = state.broker_badge_epoch();
+        state.record_broker_badge_frames(|_| epoch);
+        assert!(state.drm_badge_presentation().is_some());
+        state.set_broker_activity(false);
+        let stamp = state.drm_badge_clear_epoch();
+        assert_eq!(stamp, epoch);
+        match case {
+            0 => {
+                state.remove_output(second).expect("unplug");
+            }
+            1 => state.invalidate_broker_badge(),
+            _ => state.resize_output(Size::new(1024, 768)),
+        }
+        assert!(state.drm_badge_clear_epoch().is_none());
+        assert!(state.drm_badge_clear(|_| stamp).is_none());
+    }
+}
