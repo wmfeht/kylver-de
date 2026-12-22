@@ -83,6 +83,8 @@ pub(super) struct BrokerProbe {
     scene: Option<Endpoint>,
     executable: TrustedExecutable,
     channel: scene::Channel,
+    #[cfg(debug_assertions)]
+    pub(super) nested_stop_escape: bool,
     keyboards: HashMap<String, Keyboard>,
     stopped_pointers: HashSet<String>,
 }
@@ -101,6 +103,8 @@ impl BrokerProbe {
             ),
             #[cfg(not(debug_assertions))]
             channel: scene::Channel::default(),
+            #[cfg(debug_assertions)]
+            nested_stop_escape: false,
             scene,
             keyboards: HashMap::new(),
             stopped_pointers: HashSet::new(),
@@ -151,7 +155,7 @@ impl BrokerProbe {
             return false;
         }
         // The badge can stay visible until the next poll after revocation.
-        self.channel.stop(state, &self.executable);
+        self.channel.stop(state, &self.executable, "click");
         self.stopped_pointers.insert(id);
         true
     }
@@ -188,7 +192,13 @@ impl BrokerProbe {
         if transition == KeyState::Released {
             return !matches!(std::mem::take(escape), Escape::Up);
         }
-        if super_held && self.channel.stop(state, &self.executable)
+        let trigger = match super_held {
+            true => Some("Super+Escape"),
+            #[cfg(debug_assertions)]
+            false if self.nested_stop_escape && self.channel.demo_active(state) => Some("Escape"),
+            false => None,
+        };
+        if trigger.is_some_and(|key| self.channel.stop(state, &self.executable, key))
             || matches!(escape, Escape::Consumed)
         {
             *escape = Escape::Consumed;
