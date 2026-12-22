@@ -173,12 +173,23 @@ pub struct HlgDisplayRange {
     pub peak_nits: f32,
 }
 
-#[derive(Debug, Clone, Copy)]
-struct Bt2390Range {
-    src_min: f32,
-    src_max: f32,
-    tgt_min: f32,
-    tgt_max: f32,
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LuminanceRange {
+    pub min_nits: f32,
+    pub max_nits: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Bt2390Range {
+    pub source: LuminanceRange,
+    pub target: LuminanceRange,
+}
+
+struct Bt2390Params {
+    e_lb: f32,
+    span: f32,
+    min_lum: f32,
+    max_lum: f32,
 }
 
 const BRADFORD_FWD: Mat3 = [
@@ -452,72 +463,93 @@ pub fn pq_to_linear(pq: f32) -> f32 {
 /// Bypasses cleanly whenever `source_max_nits <= target_peak_nits`.
 #[must_use]
 pub fn bt2390_eetf_nits(l_nits: f32, source_max_nits: f32, target_peak_nits: f32) -> f32 {
-    bt2390_eetf_nits_with_black(l_nits, 0.0, source_max_nits, 0.0, target_peak_nits)
+    bt2390_eetf_nits_with_black(
+        l_nits,
+        Bt2390Range {
+            source: LuminanceRange {
+                min_nits: 0.0,
+                max_nits: source_max_nits,
+            },
+            target: LuminanceRange {
+                min_nits: 0.0,
+                max_nits: target_peak_nits,
+            },
+        },
+    )
 }
 
-#[must_use]
-pub fn bt2390_eetf_nits_with_black(
-    l_nits: f32,
-    source_min_nits: f32,
-    source_max_nits: f32,
-    target_min_nits: f32,
-    target_max_nits: f32,
-) -> f32 {
+fn sanitize_luminance_range(range: LuminanceRange) -> LuminanceRange {
     let clamp_nonneg = |v: f32| if v.is_finite() { v.max(0.0) } else { 0.0 };
-    let range = Bt2390Range {
-        src_min: clamp_nonneg(source_min_nits),
-        src_max: clamp_nonneg(source_max_nits),
-        tgt_min: clamp_nonneg(target_min_nits),
-        tgt_max: clamp_nonneg(target_max_nits),
-    };
-    bt2390_eetf_nits_range(l_nits, range)
+    LuminanceRange {
+        min_nits: clamp_nonneg(range.min_nits),
+        max_nits: clamp_nonneg(range.max_nits),
+    }
 }
 
-fn bt2390_eetf_nits_range(l_nits: f32, range: Bt2390Range) -> f32 {
-    if !l_nits.is_finite() {
-        return 0.0;
-    }
-    let has_black_floor =
-        range.tgt_min > BT2390_BLACK_BYPASS_NITS || range.src_min > BT2390_BLACK_BYPASS_NITS;
-    if l_nits <= BT2390_ZERO_INPUT_NITS {
-        return if has_black_floor {
-            range.tgt_min.max(range.src_min)
-        } else {
-            0.0
-        };
-    }
-    let no_peak_rolloff = range.tgt_max <= 0.0 || range.src_max <= range.tgt_max;
-    if !has_black_floor && no_peak_rolloff {
-        return l_nits;
-    }
-    bt2390_curve_nits(l_nits, range)
-}
-
-fn bt2390_curve_nits(l_nits: f32, range: Bt2390Range) -> f32 {
-    let e_lb = linear_to_pq_unclamped(range.src_min / PQ_MAX_NITS);
-    let e_lw = linear_to_pq_unclamped(range.src_max / PQ_MAX_NITS).max(e_lb + 1e-5);
+fn bt2390_params(range: Bt2390Range) -> Bt2390Params {
+    let e_lb = linear_to_pq_unclamped(range.source.min_nits / PQ_MAX_NITS);
+    let e_lw = linear_to_pq_unclamped(range.source.max_nits / PQ_MAX_NITS).max(e_lb + 1e-5);
     let span = e_lw - e_lb;
-    let e_min = linear_to_pq_unclamped(range.tgt_min / PQ_MAX_NITS);
-    let e_max = linear_to_pq_unclamped(range.tgt_max.max(range.tgt_min + 1e-3) / PQ_MAX_NITS);
+    let e_min = linear_to_pq_unclamped(range.target.min_nits / PQ_MAX_NITS);
+    let e_max = linear_to_pq_unclamped(
+        range.target.max_nits.max(range.target.min_nits + 1e-3) / PQ_MAX_NITS,
+    );
     let min_lum = ((e_min - e_lb) / span).clamp(0.0, BT2390_MAX_MIN_LUM);
     let max_lum = ((e_max - e_lb) / span).clamp((min_lum + 0.05).max(0.05), 0.9999);
-    let e1 = ((linear_to_pq_unclamped(l_nits / PQ_MAX_NITS) - e_lb) / span).clamp(0.0, 1.0);
-    let ks = (1.5 * max_lum - 0.5).max(0.0);
+    Bt2390Params {
+        e_lb,
+        span,
+        min_lum,
+        max_lum,
+    }
+}
+
+fn bt2390_curve_nits(l_nits: f32, p: &Bt2390Params) -> f32 {
+    let e1 = ((linear_to_pq_unclamped(l_nits / PQ_MAX_NITS) - p.e_lb) / p.span).clamp(0.0, 1.0);
+    let ks = (1.5 * p.max_lum - 0.5).max(0.0);
     let e2 = if e1 <= ks {
         e1
     } else {
-        let m0 = (1.0 - ks).min(3.0 * (max_lum - ks));
+        let m0 = (1.0 - ks).min(3.0 * (p.max_lum - ks));
         let t = (e1 - ks) / (1.0 - ks).max(1e-5);
         let t2 = t * t;
         let t3 = t2 * t;
         (2.0 * t3 - 3.0 * t2 + 1.0) * ks
             + (t3 - 2.0 * t2 + t) * m0
-            + (-2.0 * t3 + 3.0 * t2) * max_lum
+            + (-2.0 * t3 + 3.0 * t2) * p.max_lum
     };
     let d = 1.0 - e2;
     let d2 = d * d;
-    let e3 = (e2 + min_lum * d2 * d2).clamp(0.0, 1.0);
-    pq_to_linear(e3 * span + e_lb) * PQ_MAX_NITS
+    let e3 = (e2 + p.min_lum * d2 * d2).clamp(0.0, 1.0);
+    pq_to_linear(e3 * p.span + p.e_lb) * PQ_MAX_NITS
+}
+
+#[must_use]
+pub fn bt2390_eetf_nits_with_black(l_nits: f32, range: Bt2390Range) -> f32 {
+    if !l_nits.is_finite() {
+        return 0.0;
+    }
+    let clean = Bt2390Range {
+        source: sanitize_luminance_range(range.source),
+        target: sanitize_luminance_range(range.target),
+    };
+    let has_black_floor = clean.target.min_nits > BT2390_BLACK_BYPASS_NITS
+        || clean.source.min_nits > BT2390_BLACK_BYPASS_NITS;
+    if l_nits <= BT2390_ZERO_INPUT_NITS {
+        return if has_black_floor {
+            let p = bt2390_params(clean);
+            pq_to_linear(p.min_lum * p.span + p.e_lb) * PQ_MAX_NITS
+        } else {
+            0.0
+        };
+    }
+    let no_peak_rolloff =
+        clean.target.max_nits <= 0.0 || clean.source.max_nits <= clean.target.max_nits;
+    if !has_black_floor && no_peak_rolloff {
+        return l_nits;
+    }
+    let p = bt2390_params(clean);
+    bt2390_curve_nits(l_nits, &p)
 }
 
 #[cfg_attr(
@@ -525,15 +557,15 @@ fn bt2390_curve_nits(l_nits: f32, range: Bt2390Range) -> f32 {
     expect(dead_code, reason = "re-exported from hdr module on integration")
 )]
 #[must_use]
-pub fn bt1886_k(min_lum_nits: f32, max_lum_nits: f32) -> f32 {
-    if !min_lum_nits.is_finite() || !max_lum_nits.is_finite() {
+pub fn bt1886_k(range: LuminanceRange) -> f32 {
+    if !range.min_nits.is_finite() || !range.max_nits.is_finite() {
         return 0.0;
     }
-    let lb = min_lum_nits.max(0.0);
-    if lb <= 0.0 || max_lum_nits <= lb + BT1886_MIN_SPAN_NITS {
+    let lb = range.min_nits.max(0.0);
+    if lb <= 0.0 || range.max_nits <= lb + BT1886_MIN_SPAN_NITS {
         return 0.0;
     }
-    (lb / max_lum_nits)
+    (lb / range.max_nits)
         .powf(1.0 / BT1886_GAMMA)
         .clamp(0.0, 1.0 - f32::EPSILON)
 }
@@ -543,11 +575,11 @@ pub fn bt1886_k(min_lum_nits: f32, max_lum_nits: f32) -> f32 {
     expect(dead_code, reason = "re-exported from hdr module on integration")
 )]
 #[must_use]
-pub fn decode_bt1886_scalar(v: f32, min_lum_nits: f32, max_lum_nits: f32) -> f32 {
+pub fn decode_bt1886_scalar(v: f32, range: LuminanceRange) -> f32 {
     if !v.is_finite() {
         return 0.0;
     }
-    let k = bt1886_k(min_lum_nits, max_lum_nits);
+    let k = bt1886_k(range);
     ((1.0 - k) * v + k).max(0.0).powf(BT1886_GAMMA)
 }
 
@@ -790,3 +822,7 @@ fn lerp_mat3(a: Mat3, b: Mat3, t: f32) -> Mat3 {
     }
     out
 }
+
+#[cfg(test)]
+#[path = "color_tests.rs"]
+mod color_tests;
