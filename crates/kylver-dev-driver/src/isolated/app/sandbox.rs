@@ -107,11 +107,24 @@ fn executable(command: &mut Command, path: &Path) -> Result<PathBuf> {
     Ok(dest)
 }
 
-fn demo_tree() -> Result<tempfile::TempDir> {
+fn demo_tree(command: &mut Command, app: &Path) -> Result<tempfile::TempDir> {
     let root = tempfile::tempdir()?;
-    let projects = root.path().join("Projects");
+    let demo = root.path().join("Demo");
+    fs::create_dir(&demo)?;
+    command.arg("--ro-bind").arg(&demo).arg("/tmp/Demo");
+    if app == Path::new("/usr/bin/firefox") {
+        let prefs = root.path().join("user.js");
+        fs::write(&prefs, include_str!("firefox/user.js"))?;
+        fs::write(demo.join("index.html"), include_str!("firefox/index.html"))?;
+        command
+            .args(["--dir", "/tmp/profile", "--ro-bind"])
+            .arg(prefs)
+            .arg("/tmp/profile/user.js");
+        return Ok(root);
+    }
+    let projects = demo.join("Projects");
     fs::create_dir(&projects)?;
-    fs::write(root.path().join("Welcome.txt"), "Welcome to Kylver!\n")?;
+    fs::write(demo.join("Welcome.txt"), "Welcome to Kylver!\n")?;
     fs::write(projects.join("Launch.txt"), "Launch Strata on Wayland.\n")?;
     fs::write(
         projects.join("Notes.txt"),
@@ -142,9 +155,7 @@ pub(super) fn launch(app: &App, display: &Path, bus: Option<&Path>) -> Result<Sa
         } => {
             let program = executable(&mut command, path)?;
             if *demo_files {
-                let files = demo_tree()?;
-                command.arg("--ro-bind").arg(files.path()).arg("/tmp/Demo");
-                demo = Some(files);
+                demo = Some(demo_tree(&mut command, path)?);
             }
             command.arg("--").arg(program).args(args);
         }
@@ -156,6 +167,23 @@ pub(super) fn launch(app: &App, display: &Path, bus: Option<&Path>) -> Result<Sa
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn isolated_app_keeps_firefox_preferences_outside_demo_files() {
+        for (app, browser) in [("/usr/bin/firefox", true), ("/app/strata", false)] {
+            let mut command = Command::new("/usr/bin/bwrap");
+            let root = demo_tree(&mut command, Path::new(app)).expect("demo tree");
+            let demo = root.path().join("Demo");
+            assert!(!demo.join("user.js").exists());
+            assert_eq!(demo.join("index.html").is_file(), browser);
+            assert_eq!(root.path().join("user.js").is_file(), browser);
+            assert_eq!(demo.join("Projects/Notes.txt").is_file(), !browser);
+            assert_eq!(
+                command.get_args().any(|arg| arg == "/tmp/profile/user.js"),
+                browser
+            );
+        }
+    }
 
     #[test]
     fn isolated_app_refuses_directories_and_non_executables() {
