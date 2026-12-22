@@ -48,6 +48,7 @@ fn named_key(key: &str, mods: &[Modifier]) -> Result<Tap, Code> {
         ("f" | "F", [Modifier::Ctrl]) => 33,
         ("l" | "L", [Modifier::Ctrl]) => 38,
         ("Space", []) => 57,
+        ("F2", []) => 60,
         ("Home", []) => 102,
         ("ArrowUp", []) => 103,
         ("PageUp", []) => 104,
@@ -337,7 +338,7 @@ mod tests {
             {"key":"Tab"},{"key":"Tab","mods":["shift"]},{"key":"Space"},
             {"key":"Home"},{"key":"ArrowUp"},{"key":"PageUp"},{"key":"ArrowLeft"},
             {"key":"ArrowRight"},{"key":"End"},{"key":"ArrowDown"},{"key":"PageDown"},
-            {"key":"Delete"},{"key":"L","mods":["ctrl"]},{"key":"a","mods":["ctrl"]},
+            {"key":"Delete"},{"key":"F2"},{"key":"L","mods":["ctrl"]},{"key":"a","mods":["ctrl"]},
             {"key":"F","mods":["ctrl"]},{"text":"a"}
         ]);
         let ctrl = Some(Modifier::Ctrl);
@@ -356,6 +357,7 @@ mod tests {
                 (108, None),
                 (109, None),
                 (111, None),
+                (60, None),
                 (38, ctrl),
                 (30, ctrl),
                 (33, ctrl),
@@ -370,6 +372,7 @@ mod tests {
             json!({"key":"Enter","mods":["ctrl"]}),
             json!({"key":"Escape","action":"down"}),
             json!({"key":"Tab","mods":["ctrl"]}),
+            json!({"key":"F2","mods":["shift"]}),
             json!({"key":"L","mods":["super"]}),
             json!({"key":"a","mods":["ctrl","shift"]}),
             json!({"key":"w","mods":["ctrl"]}),
