@@ -2,7 +2,7 @@
 
 **Goal — full desktop control with the user's permission.** An agent should be able to find an application in the launcher or Overview, manage its windows across workspaces and outputs, inspect and capture an authorized surface, and interact with Wayland and XWayland applications. Bind accessibility objects to the granted window and guard keyboard and pointer delivery against focus changes, modals and physical takeover. Rune controls are the first test surfaces.
 
-**Next live milestone — one Audio inspection.** The user approves a single read of the default output's mute state and volume. Access must stay visible and immediately revocable. A second read must require fresh consent. The broker still returns zero grants. Its live dispatcher does not invoke the protected prompt.
+**Next live broker milestone — one Audio inspection.** The user approves a single read of the default output's mute state and volume. Access must stay visible and immediately revocable. A second read must require fresh consent. The broker still returns zero grants. Its live dispatcher does not invoke the protected prompt.
 
 See the [operator guide](../architecture/computer-use.md) for the available hosts, the [verification record](#verification-record) for test coverage and the [automation proposal](../proposals/computer-use-and-desktop-automation.md) for the full contract.
 
@@ -122,11 +122,11 @@ These tasks belong to `kylver-dev-driver` and its private fixtures. Keep each be
 
 - [ ] **Scenario preflight**
 
-  Extend `scenario.rs` beyond offline Audio and Bluetooth with isolated backend selection, theme, outputs, launcher pins and typed aliases for controls, windows and outputs. Validate command support per host before opening any socket. Reject live hosts, isolated ticks, wrong alias types and malformed final steps with zero effects. Run each selected variant on a fresh fixture.
+  Extend `scenario.rs` beyond offline Audio and Bluetooth with isolated backend selection, theme, outputs, launcher pins and typed aliases for controls, windows and outputs. Validate command support per host before opening any socket. Reject live hosts, ticks on realtime clocks, wrong alias types and malformed final steps with zero effects. Run each selected variant on a fresh fixture.
 
 - [x] **Private headless windows and Overview**
 
-  `--isolated --clients N` maps two through four disposable Wayland clients on one output. A session can focus and stash windows, change layouts and workspaces, filter Overview and move its selection. Snapshots report visible and selected windows by session reference.
+  `--isolated --clients N` maps two through four disposable Wayland clients on one output. With an application, the driver also accepts zero or one disposable client. A session can focus and stash windows, change layouts and workspaces, filter Overview and move its selection. Snapshots report visible and selected windows by session reference.
 
 - [ ] **Private compositor hosts**
 
@@ -146,37 +146,37 @@ These tasks belong to `kylver-dev-driver` and its private fixtures. Keep each be
 
 - [x] **Keyboard input to an isolated Zenity dialog**
 
-  The [Zenity example](../architecture/computer-use.md#type-into-an-isolated-zenity-dialog) runs a sandboxed GTK entry dialog alongside disposable windows on the private Wayland display. The driver targets the dialog by session reference and checks focus, keyboard ownership, modal state and scene revision. Use `mise run test-zenity` to compare submitted text with the intended input. This covers a single application on the headless backend. Browser and XWayland clients, AT-SPI binding and live input remain open.
+  The [Zenity example](../architecture/computer-use.md#type-into-an-isolated-zenity-dialog) runs a sandboxed GTK entry dialog alongside disposable windows on the private Wayland display. The driver targets the dialog by session reference and checks focus, keyboard ownership, modal state and scene revision. Use `mise run test-zenity` to compare submitted text with the intended input. XWayland, live AT-SPI binding and live input remain open.
 
-- [ ] **Clock selection and surface stability**
+- [x] **Clock selection and surface stability**
 
-  Report `timing` in the handshake and reject incompatible timing requests. Use `virtual` for deterministic Kylver and Rune fixture timers and animation steps, `hybrid` for a stepped compositor with real third-party processes and Wayland callbacks, and `realtime` for live automation. Never advance an external process clock. Keep permissions, deadlines and leases on monotonic real time.
+  The [clock guide](../architecture/computer-use.md#choose-the-clock) covers `hello.timing`, absolute virtual advances and bounded waits. `virtual` steps Kylver and Rune fixtures. `hybrid` steps compositor animation while external applications and their frame callbacks continue in real time. The live broker uses `realtime` and retains its zero-grant policy.
 
-  Accept `{"op":"ui.wait","until":{"surface":"w4","stable_ms":150}}` with the session's actual surface reference. Require a settled visible target and a continuous interval of unchanged content and geometry. Reset on changes, bound timeouts, and reject stale or inaccessible surfaces. Exercise delayed redraws, continuous updates, stale references, hover timing and deterministic repeated fixtures. Prefer condition checks to fixed sleeps in application demos.
+  `{"op":"ui.wait","until":{"surface":"w4","stable_ms":150}}` uses the session's actual surface reference. A window or frame change restarts the quiet interval. Tests compare repeated virtual screenshots, reject stale targets and measure elapsed time for a real Zenity window under both supported clocks.
 
-- [ ] **Operator-selected Wayland applications**
+- [x] **Operator-selected Wayland applications**
 
-  Accept an explicit executable and arguments at driver startup. Keep launch authority outside the request stream. Use a disposable home, private display and synthetic files. Bind input and observations to the mapped application window and retain Zenity submission checks. Reject missing, ambiguous and replaced targets. Keep the live broker gates below in place.
+  The [application launcher](../architecture/computer-use.md#operate-a-wayland-application) accepts an absolute executable and literal arguments at startup. Bubblewrap isolates the home directory, display, bus and network. The driver binds the single new window and checks focus before input. Tests cover file isolation, literal arguments and the separate Zenity submission path.
 
-- [ ] **Application screenshots**
+- [x] **Application screenshots**
 
-  Expose the selected window's current shared-memory pixels through a capture grant and `ui.screenshot`. Check the window reference, visibility, format and bounds before returning a size-limited PNG. Test unsupported buffers and cross-window denial. Avoid any dependency on a desktop recording or a remote model.
+  With `inspect` and `capture`, `ui.screenshot` returns a PNG of the focused application, including its mapped shared-memory subsurfaces. Tests cover unrelated windows, stale references, clipping, layer order, alpha blending and changes to Firefox content on a child surface.
 
-- [ ] **Private AT-SPI discovery**
+- [x] **Private AT-SPI discovery**
 
-  Give the sandbox a private accessibility bus and expose bounded, read-only discovery for the selected application. Exercise real GTK controls, unavailable providers, ambiguous trees and refusal without inspection permission. Keep the user's session bus outside the sandbox.
+  A private accessibility bus supplies bounded, read-only `ui.inspect` and `ui.find` results. Tests verify Zenity's OK button and text field, denial without inspection permission, ambiguous trees and continued discovery after an unrelated fixture window closes.
 
-- [ ] **Browser automation**
+- [x] **Browser automation**
 
-  Start a real browser with a fresh profile on a local test page. Focus the browser, type into a form, submit it and observe the changed page. Capture visual evidence and exercise discovery where the toolkit exposes it. Keep personal profiles and network access outside the test.
+  [Firefox](../architecture/computer-use.md#submit-a-firefox-form) runs a local form with a disposable profile. The test checks field focus, submits text via Wayland, verifies the exact saved title and checks for a visible result in a changed frame. Private AT-SPI also exposed the Message entry and Save note button.
 
-- [ ] **Live Strata demonstration**
+- [x] **Live Strata demonstration**
 
-  Start the installed Strata file manager under the private Kylver compositor with a disposable directory tree. Use the public driver to identify and focus Strata, navigate into a directory and back, and capture each state. Save the request log, screenshots and a short video. Document replay commands and report separately which observations are available on Strata.
+  The [Strata demo](../architecture/computer-use.md#run-strata-on-a-private-display) drives the installed file manager on a private Kylver display. AT-SPI confirms the folder, file and preview text. The demo saves a JSONL trace and five PNGs. `--show` displays the captured states as the demo runs. Video evidence is produced separately.
 
 - [ ] **Input delivery**
 
-  After private compositor hosts and scenario preflight, extend input beyond the Zenity dialog to other clients and scenarios. Add broader text support, modifier chords, pointer movement, button transitions, drags and scrolling. Verify exact text and keysyms at the intended client. Test compositor routing only in isolation. Open a modal after typing and move a window mid-drag. Check the completed prefix, released inputs and absence of stray Enter.
+  The isolated driver supports US ASCII text, navigation keys and selected chords. Extend input to broader text, additional chords, pointer movement, button transitions, drags and scrolling in applications and scenarios. Verify exact text and keysyms at the intended client. Test compositor routing only in isolation. Open a modal after typing and move a window mid-drag. Check the completed prefix, released inputs and absence of stray Enter.
 
 - [ ] **Interactive views**
 
@@ -265,6 +265,8 @@ The [operator guide](../architecture/computer-use.md) gives commands and example
 | Images | Matched PNG bytes for inline, file and handle delivery. Verified native zoom, bounded replies, lease cleanup on disconnect, stale marks and duplicate activation. | Live frame correlation, capture revocation in flight and recovery after a whole-process crash. |
 | Numbered tags | The protocol tests in `mise run test` verified the wire format for visible and omitted tags with and without a strip. | Reuse and verify placement on live captures. |
 | Wayland | `mise run test -- -- isolated_` covers headless Overview filtering, directional selection with window references, explicit focus, settling after four layout changes, workspace switching, stashed focus refusal, close and duplicate delivery. Scene tests cover modal changes, popup geometry and buffer transitions. | Nested rendering, multiple outputs, hotplug and physical presentation checks. |
+| Timing | `mise run test -- -- session_clock` covers repeatable virtual steps and screenshots. `mise run test-zenity` covers virtual compositor stepping and 150 ms of window stability in hybrid and realtime sessions. | More hover and timing regressions across backends. |
+| Private Wayland applications | `mise run test-zenity` checked submission, discovery and capture. `mise run test-firefox` confirmed the saved title and visible result. `mise run demo-strata` entered Projects, previewed Launch.txt and returned to Demo. | GPU buffers, additional scale and transform combinations, multiple application windows and XWayland. |
 | Presentation | Per-output DRM tests cover vblank correlation, sequence wrap, a frozen capture selector and an active mirror with a sleeping source. | Physical scanout on independent CRTCs, hardware timestamps and capture correlation. |
 | Live session | Broker startup, mutually authenticated readiness, private journal and zero-grant refusal. Protected panels suppress capture and inspection during sensitive transitions. Shell tests cover a native one-time Audio consent prompt, denial, expiry, pointer leave and prompt replacement. | End-to-end broker consent and scoped authorization, visible activity and emergency stop, revocation under real input, first-party dispatch and third-party binding. |
 
