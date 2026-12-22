@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use kylver_core::WindowId;
+use kylver_protocol::automation::command::Modifier;
 use kylver_protocol::ipc::{CompositorSnapshot, SceneTarget};
 use smithay::{
     backend::input::{KeyState, Keycode},
@@ -33,7 +34,7 @@ impl HeadlessHandle {
         window: WindowId,
         revision: u64,
         dry_run: bool,
-        keys: Vec<(u32, bool)>,
+        keys: Vec<(u32, Option<Modifier>)>,
     ) -> anyhow::Result<bool> {
         if !valid_keys(&keys) {
             return Ok(false);
@@ -51,12 +52,16 @@ impl HeadlessHandle {
     }
 }
 
-fn valid_keys(keys: &[(u32, bool)]) -> bool {
+fn valid_keys(keys: &[(u32, Option<Modifier>)]) -> bool {
     (1..=256).contains(&keys.len())
-        && keys.iter().all(|&(key, shift)| match key {
-            2..=13 | 16..=27 | 30..=41 | 43..=53 => true,
-            1 | 14 | 28 | 57 => !shift,
-            _ => false,
+        && keys.iter().all(|&(key, modifier)| match modifier {
+            Some(Modifier::Ctrl) => matches!(key, 30 | 33 | 38),
+            Some(Modifier::Alt | Modifier::Super) => false,
+            None | Some(Modifier::Shift) => match key {
+                2..=13 | 15..=27 | 30..=41 | 43..=53 => true,
+                1 | 14 | 28 | 57 | 102..=109 | 111 => modifier.is_none(),
+                _ => false,
+            },
         })
 }
 
@@ -144,7 +149,7 @@ impl LoopData {
         window: WindowId,
         revision: u64,
         dry_run: bool,
-        keys: &[(u32, bool)],
+        keys: &[(u32, Option<Modifier>)],
     ) -> bool {
         if !scene_ready(&self.state.compositor_snapshot(), window.0, revision)
             || !keyboard_ready(&self.state, window)
@@ -153,14 +158,14 @@ impl LoopData {
         }
         if !dry_run {
             // One calloop turn keeps focus fixed through every release. Skip global bindings.
-            for &(key, shift) in keys {
-                self.tap(key, shift);
+            for &(key, modifier) in keys {
+                self.tap(key, modifier);
             }
         }
         true
     }
 
-    fn tap(&mut self, key: u32, shift: bool) {
+    fn tap(&mut self, key: u32, modifier: Option<Modifier>) {
         let keyboard = self.state.keyboard.clone();
         let time = self.input_time_ms();
         let mut send = |code: u32, state| {
@@ -173,14 +178,19 @@ impl LoopData {
                 |_, _, _| FilterResult::Forward,
             );
         };
-        const LEFT_SHIFT: u32 = 42;
-        if shift {
-            send(LEFT_SHIFT, KeyState::Pressed);
+        let modifier = match modifier {
+            Some(Modifier::Shift) => Some(42),
+            Some(Modifier::Ctrl) => Some(29),
+            Some(Modifier::Alt | Modifier::Super) => return,
+            None => None,
+        };
+        if let Some(code) = modifier {
+            send(code, KeyState::Pressed);
         }
         send(key, KeyState::Pressed);
         send(key, KeyState::Released);
-        if shift {
-            send(LEFT_SHIFT, KeyState::Released);
+        if let Some(code) = modifier {
+            send(code, KeyState::Released);
         }
     }
 }
@@ -224,17 +234,24 @@ mod tests {
 
     #[test]
     fn targeted_input_requires_complete_bounded_us_taps() {
+        let shift = Some(Modifier::Shift);
+        let ctrl = Some(Modifier::Ctrl);
         assert!(!valid_keys(&[]));
-        assert!(valid_keys(&[(2, true); 256]));
-        assert!(!valid_keys(&[(30, false); 257]));
+        assert!(valid_keys(&[(2, shift); 256]));
+        assert!(!valid_keys(&[(30, None); 257]));
+        assert!(valid_keys(&[(1, None), (14, None), (28, None), (57, None)]));
         assert!(valid_keys(&[
-            (1, false),
-            (14, false),
-            (28, false),
-            (57, false)
+            (15, shift),
+            (30, ctrl),
+            (33, ctrl),
+            (38, ctrl)
         ]));
-        for disallowed in [1, 14, 15, 28, 29, 42, 54, 56, 57, 58, 125, u32::MAX] {
-            assert!(!valid_keys(&[(30, false), (disallowed, true)]));
+        for disallowed in [1, 14, 28, 29, 42, 54, 56, 57, 58, 102, 111, 125, u32::MAX] {
+            assert!(!valid_keys(&[(30, None), (disallowed, shift)]));
         }
+        for modifier in [ctrl, Some(Modifier::Alt), Some(Modifier::Super)] {
+            assert!(!valid_keys(&[(30, None), (17, modifier)]));
+        }
+        assert!(!valid_keys(&[(30, Some(Modifier::Super))]));
     }
 }

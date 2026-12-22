@@ -238,6 +238,7 @@ fn scene_tracks_popup_buffer_transitions_after_geometry_commit() {
 
 #[test]
 fn targeted_input_revalidates_before_sending_complete_taps() {
+    use kylver_protocol::automation::command::Modifier::{Ctrl, Shift};
     use wl_keyboard::KeyState::{Pressed, Released};
     let harness = TestHarness::start_with_control(Size::new(1200, 800));
     let handle = &harness.handle;
@@ -261,10 +262,16 @@ fn targeted_input_revalidates_before_sending_complete_taps() {
             .send_window_keys(WindowId(target), revision, dry_run, keys)
             .expect("targeted batch")
     };
-    let batch = vec![(30, true), (57, false), (28, false)];
+    let batch = vec![
+        (30, Some(Shift)),
+        (15, Some(Shift)),
+        (38, Some(Ctrl)),
+        (57, None),
+        (28, None),
+    ];
     assert!(!deliver(other, rev, false, batch.clone()));
     assert!(!deliver(id, rev + 1, false, batch.clone()));
-    assert!(!deliver(id, rev, false, vec![(30, false), (125, false)]));
+    assert!(!deliver(id, rev, false, vec![(30, None), (125, None)]));
     assert!(deliver(id, rev, true, batch.clone()), "{mapped:?}");
     for client in &mut clients {
         client.sync("after refusals and rehearsal");
@@ -283,6 +290,14 @@ fn targeted_input_revalidates_before_sending_complete_taps() {
                     (30, Pressed),
                     (30, Released),
                     (42, Released),
+                    (42, Pressed),
+                    (15, Pressed),
+                    (15, Released),
+                    (42, Released),
+                    (29, Pressed),
+                    (38, Pressed),
+                    (38, Released),
+                    (29, Released),
                     (57, Pressed),
                     (57, Released),
                     (28, Pressed),

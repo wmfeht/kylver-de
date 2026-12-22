@@ -12,6 +12,7 @@ use kylver_compositor::{
     spawn_headless,
 };
 use kylver_core::WindowId;
+use kylver_protocol::automation::command::Modifier;
 use kylver_protocol::automation::{FrameError, read_frame, write_frame};
 use serde::Deserialize;
 use serde_json::json;
@@ -22,7 +23,7 @@ struct Batch {
     window: u64,
     revision: u64,
     dry_run: bool,
-    keys: Vec<(u32, bool)>,
+    keys: Vec<(u32, Option<Modifier>)>,
 }
 
 #[derive(Deserialize)]
