@@ -221,27 +221,30 @@ fn submit(child: &mut Child, batch: &Batch) -> Result<Option<Answer>, Code> {
     })
 }
 
+const HOST_TIMEOUT: Duration = Duration::from_secs(2);
+
 pub(super) fn exchange<T>(
     child: &mut Child,
     request: &impl Serialize,
     receive: impl FnOnce(&mut dyn BufRead) -> Option<T>,
 ) -> Result<Option<T>, Code> {
-    exchange_until(
-        child,
-        request,
-        Instant::now() + Duration::from_secs(2),
-        receive,
-    )
+    exchange_until(child, request, Instant::now() + HOST_TIMEOUT, receive)
 }
 
 pub(super) fn exchange_until<T>(
     child: &mut Child,
     request: &impl Serialize,
-    deadline: Instant,
+    submit_by: Instant,
     receive: impl FnOnce(&mut dyn BufRead) -> Option<T>,
 ) -> Result<Option<T>, Code> {
     let tx = child.stdin.as_ref().ok_or(Code::Unavailable)?;
-    ready(tx, PollFlags::OUT, deadline).map_err(|_| Code::Unavailable)?;
+    let writable = ready(tx, PollFlags::OUT, submit_by);
+    if Instant::now() >= submit_by {
+        return Err(Code::Timeout);
+    }
+    writable.map_err(|_| Code::Unavailable)?;
+    // Drain a submitted request even if the wait expires, so its reply and clock stay in sync.
+    let deadline = Instant::now() + HOST_TIMEOUT;
     let mut tx = child.stdin.take().ok_or(Code::Unavailable)?;
     let rx = child.stdout.take().ok_or(Code::Unavailable)?;
     // One writer, with a frame bounded to Linux PIPE_BUF. Retire both ends on any
@@ -428,6 +431,36 @@ mod tests {
                 Err(Code::Unavailable)
             ]
         );
+    }
+
+    #[test]
+    fn isolated_wait_drains_late_host_acknowledgement_before_retry() {
+        let mut child = Process::new("/bin/sh")
+            .args([
+                "-c",
+                r#"read -r req || exit 1
+                /usr/bin/sleep 0.1
+                echo '{"status":"advanced","virtual_ms":16}'
+                read -r req || exit 2
+                echo '{"status":"sampled","frame_id":42}'"#,
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("mock host");
+        let read = |reader: &mut dyn BufRead| read_frame::<Value>(reader, 128).ok().flatten();
+        let deadline = Instant::now() + Duration::from_millis(50);
+        let advance = exchange_until(&mut child, &json!({"advance_ms":16}), deadline, read);
+        assert!(Instant::now() >= deadline);
+        let sample = exchange(&mut child, &json!({"sample":7}), read);
+        drop(child.stdin.take());
+        let status = child.wait().expect("mock status");
+        assert_eq!(
+            advance,
+            Ok(Some(json!({"status":"advanced","virtual_ms":16})))
+        );
+        assert_eq!(sample, Ok(Some(json!({"status":"sampled","frame_id":42}))));
+        assert!(status.success());
     }
 
     #[test]

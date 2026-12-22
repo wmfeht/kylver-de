@@ -130,9 +130,6 @@ impl Isolated {
         let reply = input::exchange_until(&mut self.child, &request, deadline, |reader| {
             read_frame(reader, 128).ok().flatten()
         });
-        if Instant::now() >= deadline {
-            return Err(Code::Timeout);
-        }
         match reply? {
             Some(Reply::Blocked {}) => Err(Code::Blocked),
             Some(reply) => Ok(reply),
