@@ -20,13 +20,14 @@ use super::{
     ArgyllToolStatus, COLLINK_PROGRAM, COLPROF_PROGRAM, CcssEntry, CollinkRequest, CollinkResult,
     ColprofRequest, DEFAULT_PROCESS_TIMEOUT, DEFAULT_SENSOR_PROBE_TIMEOUT,
     DEFAULT_SPOTREAD_TIMEOUT, SPOTREAD_PROGRAM, SensorProbeResult, SpotMeasureRequest,
-    SpotReadLineParser, SpotReading, SpotSessionConfig, build_collink_args, build_colprof_args,
-    build_spotread_args, classify_spotread_error, default_ccss_dirs, discover_tools_in_dirs,
-    list_ccss_in_dirs, locate_and_validate_cube, parse_sensor_probe_output,
+    SpotReadLineParser, SpotReading, SpotSessionConfig, append_icm_extension, build_collink_args,
+    build_colprof_args, build_spotread_args, classify_spotread_error, default_ccss_dirs,
+    discover_tools_in_dirs, list_ccss_in_dirs, locate_and_validate_cube, parse_sensor_probe_output,
 };
 
 const MAX_LOG_BYTES: usize = 256 * 1024;
 const YXY_GRACE_TIMEOUT: Duration = Duration::from_millis(100);
+const SPOT_EXIT_WAIT_TIMEOUT: Duration = Duration::from_millis(500);
 
 pub type CalibrationFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -360,7 +361,7 @@ impl CalibrationTransport for ArgyllTransport {
                 args: &args,
             };
             let _ = self.run_batch_command(spec, &cancel).await?;
-            let icm_path = request.out_base.with_extension("icm");
+            let icm_path = append_icm_extension(&request.out_base);
             if !icm_path.is_file() {
                 return Err(CalibrationError::CommandFailed(format!(
                     "colprof did not produce '{}'",
@@ -384,7 +385,7 @@ impl CalibrationTransport for ArgyllTransport {
                 args: &args,
             };
             let _ = self.run_batch_command(spec, &cancel).await?;
-            locate_and_validate_cube(&request.devlink_output)
+            validate_cube_blocking(request.devlink_output).await
         })
     }
 }
@@ -473,7 +474,12 @@ impl ArgyllSpotSession {
     }
 
     async fn classify_exit(&mut self, fallback: Option<String>) -> CalibrationError {
-        let _ = self.child.wait().await;
+        if tokio::time::timeout(SPOT_EXIT_WAIT_TIMEOUT, self.child.wait())
+            .await
+            .is_err()
+        {
+            kill_and_reap(&mut self.child).await;
+        }
         if let Some(task) = self.stderr_task.take() {
             let _ = tokio::time::timeout(Duration::from_millis(200), task).await;
         }
@@ -513,61 +519,13 @@ impl Drop for ArgyllSpotSession {
     }
 }
 
-#[derive(Debug, Default)]
-pub struct OfflineCalibrationTransport;
-
-impl CalibrationTransport for OfflineCalibrationTransport {
-    fn probe_tools(&self) -> CalibrationFuture<'_, Result<ArgyllToolStatus, CalibrationError>> {
-        Box::pin(async { Ok(ArgyllToolStatus::default()) })
-    }
-
-    fn probe_sensor(&self) -> CalibrationFuture<'_, Result<SensorProbeResult, CalibrationError>> {
-        Box::pin(async {
-            Err(CalibrationError::ToolUnavailable(
-                "offline calibration transport".to_owned(),
-            ))
-        })
-    }
-
-    fn list_ccss(&self) -> CalibrationFuture<'_, Result<Vec<CcssEntry>, CalibrationError>> {
-        Box::pin(async { Ok(Vec::new()) })
-    }
-
-    fn measure_spot(
-        &self,
-        _request: SpotMeasureRequest,
-        _cancel: CalibrationCancelToken,
-    ) -> CalibrationFuture<'_, Result<SpotReading, CalibrationError>> {
-        Box::pin(async {
-            Err(CalibrationError::ToolUnavailable(
-                "offline calibration transport".to_owned(),
-            ))
-        })
-    }
-
-    fn run_colprof(
-        &self,
-        _request: ColprofRequest,
-        _cancel: CalibrationCancelToken,
-    ) -> CalibrationFuture<'_, Result<PathBuf, CalibrationError>> {
-        Box::pin(async {
-            Err(CalibrationError::ToolUnavailable(
-                "offline calibration transport".to_owned(),
-            ))
-        })
-    }
-
-    fn run_collink(
-        &self,
-        _request: CollinkRequest,
-        _cancel: CalibrationCancelToken,
-    ) -> CalibrationFuture<'_, Result<CollinkResult, CalibrationError>> {
-        Box::pin(async {
-            Err(CalibrationError::ToolUnavailable(
-                "offline calibration transport".to_owned(),
-            ))
-        })
-    }
+async fn validate_cube_blocking(
+    devlink_output: PathBuf,
+) -> Result<CollinkResult, CalibrationError> {
+    let task = tokio::task::spawn_blocking(move || locate_and_validate_cube(&devlink_output));
+    task.await.map_err(|err| {
+        CalibrationError::CommandFailed(format!("cube validation task failed: {err}"))
+    })?
 }
 
 fn spawn_piped(

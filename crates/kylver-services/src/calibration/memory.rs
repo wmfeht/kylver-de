@@ -8,7 +8,7 @@ use std::time::Duration;
 use super::{
     ArgyllToolStatus, CalibrationCancelToken, CalibrationError, CalibrationFuture,
     CalibrationTransport, CcssEntry, CollinkRequest, CollinkResult, ColprofRequest,
-    SensorProbeResult, SpotMeasureRequest, SpotReading,
+    SensorProbeResult, SpotMeasureRequest, SpotReading, append_icm_extension,
 };
 
 #[derive(Debug, Default)]
@@ -191,7 +191,7 @@ impl CalibrationTransport for InMemoryCalibrationTransport {
             if let Some(err) = self.wait_or_cancel(&cancel).await? {
                 return Err(err);
             }
-            let icm_path = request.out_base.with_extension("icm");
+            let icm_path = append_icm_extension(&request.out_base);
             self.lock().colprof_calls.push(request);
             Ok(icm_path)
         })
@@ -221,5 +221,55 @@ impl CalibrationTransport for InMemoryCalibrationTransport {
                 lut_size,
             })
         })
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct OfflineCalibrationTransport;
+
+fn offline_unavailable<T: Send + 'static>()
+-> CalibrationFuture<'static, Result<T, CalibrationError>> {
+    Box::pin(async {
+        Err(CalibrationError::ToolUnavailable(
+            "offline calibration transport".to_owned(),
+        ))
+    })
+}
+
+impl CalibrationTransport for OfflineCalibrationTransport {
+    fn probe_tools(&self) -> CalibrationFuture<'_, Result<ArgyllToolStatus, CalibrationError>> {
+        Box::pin(async { Ok(ArgyllToolStatus::default()) })
+    }
+
+    fn probe_sensor(&self) -> CalibrationFuture<'_, Result<SensorProbeResult, CalibrationError>> {
+        offline_unavailable()
+    }
+
+    fn list_ccss(&self) -> CalibrationFuture<'_, Result<Vec<CcssEntry>, CalibrationError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn measure_spot(
+        &self,
+        _request: SpotMeasureRequest,
+        _cancel: CalibrationCancelToken,
+    ) -> CalibrationFuture<'_, Result<SpotReading, CalibrationError>> {
+        offline_unavailable()
+    }
+
+    fn run_colprof(
+        &self,
+        _request: ColprofRequest,
+        _cancel: CalibrationCancelToken,
+    ) -> CalibrationFuture<'_, Result<PathBuf, CalibrationError>> {
+        offline_unavailable()
+    }
+
+    fn run_collink(
+        &self,
+        _request: CollinkRequest,
+        _cancel: CalibrationCancelToken,
+    ) -> CalibrationFuture<'_, Result<CollinkResult, CalibrationError>> {
+        offline_unavailable()
     }
 }

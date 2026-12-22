@@ -169,7 +169,25 @@ impl CliArgKind {
 }
 
 pub fn build_spotread_args(config: &SpotSessionConfig) -> Result<Vec<String>, CalibrationError> {
-    let mut args = vec!["-e".to_owned(), "-O".to_owned(), "-x".to_owned()];
+    build_spotread_args_inner(config, false)
+}
+
+pub fn build_spotread_one_shot_args(
+    config: &SpotSessionConfig,
+) -> Result<Vec<String>, CalibrationError> {
+    build_spotread_args_inner(config, true)
+}
+
+fn build_spotread_args_inner(
+    config: &SpotSessionConfig,
+    one_shot: bool,
+) -> Result<Vec<String>, CalibrationError> {
+    let mut args = vec!["-e".to_owned()];
+    // Omit -O for persistent sessions because ArgyllCMS exits after one reading when -O is set.
+    if one_shot {
+        args.push("-O".to_owned());
+    }
+    args.push("-x".to_owned());
     if config.skip_initial_calibration {
         args.push("-N".to_owned());
     }
@@ -185,6 +203,12 @@ pub fn build_spotread_args(config: &SpotSessionConfig) -> Result<Vec<String>, Ca
         args.push(text);
     }
     Ok(args)
+}
+
+pub(crate) fn append_icm_extension(out_base: &Path) -> PathBuf {
+    let mut path = out_base.as_os_str().to_owned();
+    path.push(".icm");
+    PathBuf::from(path)
 }
 
 pub fn build_colprof_args(request: &ColprofRequest) -> Result<Vec<String>, CalibrationError> {

@@ -54,6 +54,7 @@ async fn argyll_transport_covers_sessions_cancel_timeout_and_cube_validation() {
     let tmp = tempdir().expect("tempdir");
     verify_persistent_spot_session(tmp.path()).await;
     verify_cancel_and_timeout(tmp.path()).await;
+    verify_stuck_exit_is_bounded(tmp.path()).await;
     verify_colprof_and_collink(tmp.path()).await;
 }
 
@@ -81,7 +82,7 @@ async fn verify_in_memory_pipeline(transport: &InMemoryCalibrationTransport) {
     let icm = transport
         .run_colprof(
             ColprofRequest {
-                out_base: PathBuf::from("/tmp/display"),
+                out_base: PathBuf::from("/tmp/LG-OLED-27.5-hdr"),
                 mode: ColprofMode::XyzClutFallbackMatrix,
             },
             cancel.clone(),
@@ -105,7 +106,7 @@ async fn verify_in_memory_pipeline(transport: &InMemoryCalibrationTransport) {
         (spot.xyz, icm, link.lut_size, link.cube_path),
         (
             [95.0, 100.0, 108.9],
-            PathBuf::from("/tmp/display.icm"),
+            PathBuf::from("/tmp/LG-OLED-27.5-hdr.icm"),
             33,
             PathBuf::from("/tmp/link.cube"),
         )
@@ -151,7 +152,8 @@ async fn verify_persistent_spot_session(root: &Path) {
     let fake_spot = root.join("spotread_stream");
     write_exec_script(
         &fake_spot,
-        "read -r _\n\
+        "for a in \"$@\"; do [ \"$a\" = \"-O\" ] && exit 42; done\n\
+         read -r _\n\
          printf 'Result is XYZ: 10.0 20.0 30.0, Yxy: 20.0 0.1667 0.3333\\n'\n\
          read -r _\n\
          printf 'Result is XYZ: 50.0 100.0 110.0\\n'\n\
@@ -209,6 +211,46 @@ async fn verify_cancel_and_timeout(root: &Path) {
     ));
 }
 
+async fn verify_stuck_exit_is_bounded(root: &Path) {
+    let ready = root.join("stuck.ready");
+    let pid_file = root.join("stuck.pid");
+    let stuck_spot = root.join("spotread_stuck_exit");
+    write_exec_script(
+        &stuck_spot,
+        &format!(
+            "echo $$ > '{}'\nexec 0<&-\necho 'Error - internal shutter stuck' >&2\n: > '{}'\nexec sleep 30\n",
+            pid_file.display(),
+            ready.display(),
+        ),
+    );
+    let stuck_transport = ArgyllTransport::with_programs(&stuck_spot, "colprof", "collink")
+        .with_reading_timeout(Duration::from_secs(2));
+    let mut stuck_session = stuck_transport
+        .open_spot_session(&SpotSessionConfig::default(), CalibrationCancelToken::new())
+        .expect("open stuck");
+    for _ in 0..100 {
+        if ready.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let start = tokio::time::Instant::now();
+    let err = stuck_session
+        .trigger_reading()
+        .await
+        .expect_err("stuck exit");
+    let pid = fs::read_to_string(&pid_file)
+        .expect("stuck pid")
+        .trim()
+        .parse::<u32>()
+        .expect("pid");
+    assert!(
+        matches!(err, CalibrationError::CalibrationCap(_))
+            && start.elapsed() < Duration::from_secs(3)
+            && !Path::new(&format!("/proc/{pid}")).exists()
+    );
+}
+
 async fn verify_colprof_and_collink(root: &Path) {
     let cube_text = identity_cube_17();
     let fake_colprof = root.join("colprof_mock");
@@ -228,7 +270,7 @@ async fn verify_colprof_and_collink(root: &Path) {
     let icm = transport
         .run_colprof(
             ColprofRequest {
-                out_base: root.join("panel"),
+                out_base: root.join("LG-OLED-27.5-hdr"),
                 mode: ColprofMode::XyzClutFallbackMatrix,
             },
             cancel.clone(),
@@ -250,7 +292,11 @@ async fn verify_colprof_and_collink(root: &Path) {
         .expect("collink");
     assert_eq!(
         (icm.clone(), link.lut_size, link.cube_path),
-        (root.join("panel.icm"), 17, root.join("devlink.cube"))
+        (
+            root.join("LG-OLED-27.5-hdr.icm"),
+            17,
+            root.join("devlink.cube")
+        )
     );
 
     write_exec_script(
@@ -393,16 +439,22 @@ fn verify_spotread_error_classification() {
 }
 
 fn verify_spotread_and_colprof_args() {
-    let spot = build_spotread_args(&SpotSessionConfig {
+    let config = SpotSessionConfig {
         display_type: Some("l".to_owned()),
         ccss_path: Some(PathBuf::from("/tmp/oled.ccss")),
         skip_initial_calibration: true,
-    })
-    .expect("spotread args");
+    };
+    let persistent = build_spotread_args(&config).expect("persistent spotread args");
+    let one_shot = build_spotread_one_shot_args(&config).expect("one-shot spotread args");
     assert_eq!(
-        spot,
+        persistent,
+        vec!["-e", "-x", "-N", "-y", "l", "-X", "/tmp/oled.ccss"]
+    );
+    assert_eq!(
+        one_shot,
         vec!["-e", "-O", "-x", "-N", "-y", "l", "-X", "/tmp/oled.ccss"]
     );
+    assert!(!persistent.iter().any(|a| a == "-O") && one_shot.iter().any(|a| a == "-O"));
     assert!(
         build_spotread_args(&SpotSessionConfig {
             display_type: Some("-bad".to_owned()),
@@ -514,6 +566,21 @@ fn verify_ti3_output(root: &Path) {
     write_ti3(&ti3_path, &doc).expect("write ti3");
     assert_eq!(fs::read_to_string(&ti3_path).expect("read ti3"), text);
 
+    let (bare_parent, bare_tmp_0) =
+        atomic_parent_and_tmp_path(Path::new("patches.ti3"), 0).expect("bare path 0");
+    let (_, bare_tmp_1) =
+        atomic_parent_and_tmp_path(Path::new("patches.ti3"), 1).expect("bare path 1");
+    assert!(bare_parent == Path::new(".") && bare_tmp_0 != bare_tmp_1);
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| write_ti3(&ti3_path, &doc).expect("concurrent write ti3"));
+        }
+    });
+    assert_eq!(
+        fs::read_to_string(&ti3_path).expect("read ti3 after concurrent writes"),
+        text
+    );
+
     let invalid = [
         Ti3Document::new([95.0, 100.0, 108.0], vec![]),
         Ti3Document::new([95.0, 0.0, 108.0], doc.samples.clone()),
@@ -603,6 +670,14 @@ fn verify_synthetic_icc_pq_scaling() {
         build_synthetic_icc(SyntheticSourceProfile::Rec2020St2084Pq { peak_nits: 0.0 }).is_err()
             && build_synthetic_icc(SyntheticSourceProfile::Rec2020St2084Pq {
                 peak_nits: f32::NAN
+            })
+            .is_err()
+            && build_synthetic_icc(SyntheticSourceProfile::Rec2020St2084Pq {
+                peak_nits: 10_000.1
+            })
+            .is_err()
+            && build_synthetic_icc(SyntheticSourceProfile::Rec2020St2084Pq {
+                peak_nits: f32::INFINITY
             })
             .is_err()
     );

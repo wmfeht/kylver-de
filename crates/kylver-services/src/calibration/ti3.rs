@@ -3,7 +3,8 @@
 use std::fmt::Write as _;
 use std::fs;
 use std::io::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use kylver_core::hdr::{
     BT2020_PRIMARIES, ColorPrimaries, D65_WHITE, PQ_MAX_NITS, REC709_PRIMARIES,
@@ -18,6 +19,7 @@ const ICC_HEADER_BYTES: usize = 128;
 const ICC_VERSION_2_4: u32 = 0x0240_0000;
 const TRC_TABLE_ENTRIES: usize = 4096;
 const D50_WHITE_XYZ: [f32; 3] = [0.9642, 1.0, 0.8249];
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Ti3Sample {
@@ -235,10 +237,10 @@ struct ProfileSpec {
 fn profile_spec(profile: SyntheticSourceProfile) -> Result<ProfileSpec, CalibrationError> {
     match profile {
         SyntheticSourceProfile::Rec2020St2084Pq { peak_nits } => {
-            if !peak_nits.is_finite() || peak_nits <= 0.0 {
-                return Err(CalibrationError::InvalidInput(
-                    "PQ synthetic ICC peak_nits must be finite and positive".to_owned(),
-                ));
+            if !is_valid_pq_peak_nits(peak_nits) {
+                return Err(CalibrationError::InvalidInput(format!(
+                    "PQ synthetic ICC peak_nits must be finite and in (0, {PQ_MAX_NITS}]"
+                )));
             }
             let scale = PQ_MAX_NITS / peak_nits;
             let trc = build_trc_table(|v| (pq_to_linear(v) * scale).clamp(0.0, 1.0));
@@ -262,6 +264,13 @@ fn profile_spec(profile: SyntheticSourceProfile) -> Result<ProfileSpec, Calibrat
             trc: build_trc_table(|v| decode_sdr_eotf_scalar(v, SdrEotfMode::Gamma22)),
         }),
     }
+}
+
+fn is_valid_pq_peak_nits(peak_nits: f32) -> bool {
+    if !peak_nits.is_finite() {
+        return false;
+    }
+    peak_nits > 0.0 && peak_nits <= PQ_MAX_NITS
 }
 
 fn primaries_to_d50_matrix(primaries: ColorPrimaries) -> [[f32; 3]; 3] {
@@ -358,15 +367,9 @@ fn pad_to_4(buf: &mut Vec<u8>) {
 }
 
 fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), CalibrationError> {
-    let parent = path.parent().ok_or_else(|| {
-        CalibrationError::InvalidInput(format!("path '{}' has no parent directory", path.display()))
-    })?;
-    fs::create_dir_all(parent).map_err(|err| CalibrationError::Io(err.to_string()))?;
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("artifact");
-    let tmp_path = parent.join(format!(".{name}.tmp.{}", std::process::id()));
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let (parent, tmp_path) = atomic_parent_and_tmp_path(path, seq)?;
+    fs::create_dir_all(&parent).map_err(|err| CalibrationError::Io(err.to_string()))?;
     let write_res = (|| {
         let mut file = fs::File::create(&tmp_path)?;
         file.write_all(bytes)?;
@@ -378,4 +381,24 @@ fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), CalibrationError> 
         return Err(CalibrationError::Io(err.to_string()));
     }
     Ok(())
+}
+
+pub(crate) fn atomic_parent_and_tmp_path(
+    path: &Path,
+    seq: u64,
+) -> Result<(PathBuf, PathBuf), CalibrationError> {
+    let raw_parent = path.parent().ok_or_else(|| {
+        CalibrationError::InvalidInput(format!("path '{}' has no parent directory", path.display()))
+    })?;
+    let parent = if raw_parent.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        raw_parent.to_path_buf()
+    };
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("artifact");
+    let tmp_path = parent.join(format!(".{name}.tmp.{}.{seq}", std::process::id()));
+    Ok((parent, tmp_path))
 }
