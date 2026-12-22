@@ -168,6 +168,10 @@ impl Host for ScanoutHost {
                 has_ctm_color_override: false,
                 supports_async_flip: false,
                 tearing_policy: kylver_gpu::TearingPolicy::Off,
+                hdr_enabled: false,
+                output_transfer: kylver_gpu::ScanoutTransfer::Sdr,
+                output_primaries: kylver_gpu::ScanoutPrimaries::Rec709,
+                has_output_hdr_shader_override: false,
             },
             overlay_planes: vec![
                 OverlayPlaneCaps {
@@ -312,6 +316,10 @@ impl ScanoutApp {
             has_active_animation_or_crossfade: animating,
             requires_explicit_sync: explicit_sync,
             wants_async_flip: false,
+            surface_transfer: kylver_gpu::ScanoutTransfer::Sdr,
+            surface_primaries: kylver_gpu::ScanoutPrimaries::Rec709,
+            surface_range_limited: false,
+            has_window_hdr_override: false,
         });
     }
 
