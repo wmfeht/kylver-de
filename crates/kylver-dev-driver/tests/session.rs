@@ -333,6 +333,9 @@ fn session_image_marks_are_scoped_and_never_replayed() {
         .iter()
         .find(|mark| mark["name"] == "Mute default output")
         .expect("mute");
+    assert!(mute["tag_bounds_px"].is_array(), "{map}");
+    assert!(map.get("content_size_px").is_none());
+    assert_eq!(first["control_map"]["marks"], map["marks"]);
     let mut inspect =
         json!({"id":5,"op":"ui.inspect","capture":first["capture"],"mark":mute["mark"]});
     assert_eq!(
@@ -377,6 +380,8 @@ fn session_image_tiny_preview_and_pointer_only_mark() {
     let _: kylver_protocol::automation::ControlMap =
         serde_json::from_value(map.clone()).expect("typed control map");
     assert_eq!(map["marks"][0]["bounds_px"], json!([0, 0, 1, 1]), "{map}");
+    assert_eq!(map["marks"][0].get("tag_bounds_px"), Some(&Value::Null));
+    assert!(map.get("content_size_px").is_none());
     let pointer = json!({"id":3,"op":"input.perform","request_id":"p","capture":first["capture"],"mark":1,"events":[{"click":true}]});
     let rehearsal = client.send(pointer);
     assert_eq!(rehearsal["status"], "rehearsed", "{rehearsal}");
@@ -618,5 +623,94 @@ fn harness_replay_needs_explicit_grant_and_refuses_dry_runs() {
         let mut request = audio_replay();
         request["dry_run"] = json!(!session_dry);
         assert_eq!(client.send(request)["error"]["code"], "unsupported");
+    }
+}
+
+#[test]
+fn session_bar_tags_are_outside_content_and_zoom_uses_only_content() {
+    let mut client = Client::open(&["inspect", "capture"], false);
+    let mut req = json!({"id":2, "op":"ui.screenshot","region_px":[11,0,437,30],"max_width_px":393,"delivery":"inline"});
+    let plain = client.send(req.clone());
+    assert_eq!(plain["ok"], true);
+    req["annotate"] = json!({"mode":"accessibility"});
+    let shot = client.send(req.clone());
+    let map = &shot["control_map"];
+    assert_eq!(map["content_size_px"], plain["size_px"]);
+    assert_eq!(shot["preview_scale"], plain["preview_scale"]);
+    assert_eq!(shot["origin_logical"], plain["origin_logical"]);
+    let h = plain["size_px"][1].as_u64().expect("height");
+    let png = image::load_from_memory(&decoded(&shot["image"])).expect("png");
+    assert_eq!(shot["size_px"], json!([png.width(), png.height()]));
+    assert_eq!(shot["size_px"], json!([393, h + 20]));
+    assert_eq!(map["marks"][0]["bounds_px"][0], 0);
+    for mark in map["marks"].as_array().expect("marks") {
+        assert!(mark["tag_bounds_px"][1].as_u64().expect("tag y") >= h);
+    }
+    let repeated = client.send(req);
+    assert_eq!(repeated["image"], shot["image"]);
+    let mut zoom =
+        json!({"id":3,"op":"ui.zoom","capture":repeated["capture"],"region_px":[0,h,10,1]});
+    assert_eq!(
+        client.send(zoom.clone())["error"]["code"],
+        "invalid_argument"
+    );
+    zoom["region_px"] = json!([0, 0, 393, h]);
+    assert_eq!(client.send(zoom)["size_px"], json!([437, 30]));
+}
+
+#[test]
+fn session_filtered_panel_tags_clear_even_unselected_controls() {
+    let mut client = Client::open(&["inspect", "capture", "foreground_input"], false);
+    let mut open = bar_click(&mut client);
+    open["id"] = json!(2);
+    open["request_id"] = json!("panel");
+    assert_eq!(client.send(open)["ok"], true);
+    let mut request = json!({"id":4,"op":"ui.screenshot","annotate":{"mode":"accessibility"}});
+    let full = client.send(request.clone());
+    let zones = full["control_map"]["marks"]
+        .as_array()
+        .expect("all controls");
+    request["annotate"]["role"] = json!("button");
+    let filtered = client.send(request);
+    let buttons = filtered["control_map"]["marks"]
+        .as_array()
+        .expect("buttons");
+    assert!(buttons.len() < zones.len());
+    let rect =
+        |bounds: &Value| serde_json::from_value::<[u32; 4]>(bounds.clone()).expect("rectangle");
+    for name in ["Mute output", "Mute microphone"] {
+        let mute = zones
+            .iter()
+            .find(|m| m["name"] == name)
+            .expect("mute button");
+        let [x, y, w, h] = rect(&mute["bounds_px"]);
+        let [a, b, u, v] = rect(&mute["tag_bounds_px"]);
+        assert!(a + u <= x || x + w <= a, "{name} tag must sit to the side");
+        assert!(
+            b >= y && b + v <= y + h,
+            "{name} tag must clear the heading"
+        );
+    }
+    let microphone = buttons
+        .iter()
+        .find(|m| m["name"] == "Rode NT-USB Microphone")
+        .expect("microphone");
+    assert!(microphone["tag_bounds_px"].is_array());
+    for button in buttons {
+        if button["test_key"] == "luau-panel-backdrop" {
+            assert_eq!(button["tag_bounds_px"], Value::Null);
+            continue;
+        }
+        let [x, y, w, h] = rect(&button["tag_bounds_px"]);
+        for zone in zones
+            .iter()
+            .filter(|z| z["test_key"] != "luau-panel-backdrop")
+        {
+            let [a, b, u, v] = rect(&zone["bounds_px"]);
+            assert!(
+                x + w <= a || a + u <= x || y + h <= b || b + v <= y,
+                "{button} overlaps {zone}"
+            );
+        }
     }
 }
