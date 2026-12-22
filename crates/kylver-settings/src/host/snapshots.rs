@@ -552,14 +552,33 @@ pub struct DisplaysSnapshot {
     pub ddc_brightness: BTreeMap<String, u32>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CalibrationProfileMetaSnapshot {
+    pub primaries_xy: Option<[[f32; 2]; 4]>,
+    pub white_point_xy: Option<[f32; 2]>,
+    pub peak_nits: Option<f32>,
+    pub min_nits: Option<f32>,
+    pub avg_de2000: Option<f32>,
+    pub max_de2000: Option<f32>,
+    pub ccss: Option<String>,
+    pub argyll_version: Option<String>,
+    pub patch_count: Option<u32>,
+    pub timestamp: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CalibrationLutSummarySnapshot {
+    pub profile: String,
     pub path: String,
-    pub size: usize,
-    pub has_shaper: bool,
-    pub tetrahedral: bool,
-    pub shaper_mode: String,
     pub generation: u64,
+    pub lut_3d_size: usize,
+    pub shaper_1d_size: usize,
+    pub shaper_mode: String,
+    pub tetrahedral: bool,
+    pub output_is_encoded: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<CalibrationProfileMetaSnapshot>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

@@ -150,8 +150,12 @@ pub struct HardwareAdjustState {
 
 impl HardwareAdjustState {
     #[must_use]
-    pub const fn checklist_complete(&self) -> bool {
-        self.dtm_disabled_confirmed && self.hgig_confirmed && self.true_black_confirmed
+    pub const fn checklist_complete(&self, target_mode: CalibrationTargetMode) -> bool {
+        let hgig_ok = match target_mode {
+            CalibrationTargetMode::Hdr10Pq => self.hgig_confirmed,
+            CalibrationTargetMode::SdrRgb => true,
+        };
+        self.dtm_disabled_confirmed && hgig_ok && self.true_black_confirmed
     }
 }
 
@@ -236,6 +240,16 @@ impl CalibrationWizardState {
     #[must_use]
     pub const fn is_active(&self) -> bool {
         !matches!(self.phase, CalibrationPhase::Idle)
+    }
+
+    #[must_use]
+    pub const fn holds_idle_inhibition(&self) -> bool {
+        matches!(
+            self.phase,
+            CalibrationPhase::Measuring { .. }
+                | CalibrationPhase::Computing { .. }
+                | CalibrationPhase::Verifying { .. }
+        )
     }
 
     #[must_use]

@@ -616,7 +616,7 @@ fn hardware_actions_row(
         "Start Sweep",
         Some(IconName::Check),
         true,
-        !adjust.checklist_complete(),
+        !adjust.checklist_complete(selection.target_mode),
         move |s, _| {
             s.dispatch_calibration_event(CalibrationEvent::ConfirmHardwareAdjust {
                 total_patches: total,

@@ -72,7 +72,7 @@ impl SettingsState {
         }
     }
 
-    pub(super) fn guard_calibration_unlocked(&mut self, output: Option<&str>) -> bool {
+    pub(in crate::state) fn guard_calibration_unlocked(&mut self, output: Option<&str>) -> bool {
         if self.is_calibration_mutation_locked(output) {
             self.save_error = Some(
                 "HDR settings are locked while calibration measurement or verification is active"
@@ -142,8 +142,25 @@ impl SettingsState {
                 self.refresh_calibration_status(Some(&output));
             }
             CalibrationEffect::InhibitIdle(enabled) => {
-                let _ = self.host.power_set_stay_awake(enabled);
+                self.set_calibration_stay_awake(enabled);
             }
+        }
+    }
+
+    fn set_calibration_stay_awake(&mut self, enabled: bool) {
+        if enabled {
+            let already_awake = self.calibration_owns_stay_awake || self.power_lock.stay_awake;
+            if already_awake || self.host.load_power_lock().stay_awake {
+                return;
+            }
+            if self.host.power_set_stay_awake(true).is_ok() {
+                self.calibration_owns_stay_awake = true;
+                self.power_lock.stay_awake = true;
+            }
+        } else if self.calibration_owns_stay_awake {
+            self.calibration_owns_stay_awake = false;
+            let _ = self.host.power_set_stay_awake(false);
+            self.power_lock.stay_awake = false;
         }
     }
 }

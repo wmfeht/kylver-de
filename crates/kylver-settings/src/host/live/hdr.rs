@@ -299,10 +299,11 @@ pub(in crate::host) fn hdr_calibration_preflight(
         },
         probe_sensor_blocking,
     );
-    let hdr_enabled = hdr_calibration_status(host, Some(output))
-        .ok()
-        .and_then(|list| list.into_iter().next())
-        .is_some_and(|status| status.hdr_enabled);
+    let hdr_enabled = hdr_calibration_status(host, Some(output))?
+        .into_iter()
+        .next()
+        .ok_or_else(|| format!("Compositor returned no calibration status for `{output}`"))?
+        .hdr_enabled;
     Ok(CalibrationPreflightReport {
         tools,
         sensor,
@@ -764,5 +765,148 @@ mod tests {
         assert!(offline.defaults.sdr.sdr_white_nits <= 1000.0);
         assert!(offline.defaults.hdr.exposure_ev.is_finite());
         assert_eq!(offline.defaults.hdr.exposure_ev, 0.0);
+    }
+
+    fn compositor_calibration_status_json(name: &str) -> Value {
+        serde_json::json!({
+            "output": name,
+            "hdr_enabled": true,
+            "calibration_enabled": true,
+            "active_lut": {
+                "profile": "profiles/dp1-hdr.cube",
+                "path": "/home/user/.config/kylver/profiles/dp1-hdr.cube",
+                "generation": 4,
+                "lut_3d_size": 33,
+                "shaper_1d_size": 1024,
+                "shaper_mode": "pq",
+                "tetrahedral": true,
+                "output_is_encoded": true,
+                "meta": {
+                    "primaries_xy": [[0.68, 0.32], [0.265, 0.69], [0.15, 0.06], [0.3127, 0.329]],
+                    "white_point_xy": [0.3127, 0.329],
+                    "peak_nits": 992.5,
+                    "min_nits": 0.0002,
+                    "avg_de2000": 0.61,
+                    "max_de2000": 1.84,
+                    "ccss": "QD_OLED.ccss",
+                    "argyll_version": "3.2.0",
+                    "patch_count": 120,
+                    "timestamp": "2026-12-22T20:00:00Z"
+                }
+            },
+            "active_patch": null
+        })
+    }
+
+    #[test]
+    fn hdr_calibration_status_round_trips_single_active_lut() {
+        let (_tmp, host, _seen) = spawn_mock_compositor(|req| match req {
+            ControlRequest::Hdr {
+                command: HdrCommand::CalibrationStatus { output: Some(name) },
+            } => ControlResponse::Ok {
+                message: None,
+                data: Some(compositor_calibration_status_json(name)),
+            },
+            _ => ControlResponse::Err {
+                message: "unexpected".to_owned(),
+            },
+        });
+
+        let single = hdr_calibration_status(&host, Some("DP-1")).expect("single status");
+        let lut = single[0].active_lut.as_ref().expect("active_lut present");
+        let meta = lut.meta.as_ref().expect("meta present");
+        assert_eq!(
+            (
+                single.len(),
+                single[0].hdr_enabled,
+                lut.profile.as_str(),
+                lut.generation,
+                lut.lut_3d_size,
+                lut.shaper_1d_size,
+                lut.shaper_mode.as_str(),
+                lut.tetrahedral,
+                lut.output_is_encoded,
+                meta.ccss.as_deref(),
+                meta.patch_count,
+            ),
+            (
+                1,
+                true,
+                "profiles/dp1-hdr.cube",
+                4,
+                33,
+                1024,
+                "pq",
+                true,
+                true,
+                Some("QD_OLED.ccss"),
+                Some(120),
+            )
+        );
+    }
+
+    #[test]
+    fn hdr_calibration_status_round_trips_outputs_list() {
+        let (_tmp, host, _seen) = spawn_mock_compositor(|req| match req {
+            ControlRequest::Hdr {
+                command: HdrCommand::CalibrationStatus { output: None },
+            } => ControlResponse::Ok {
+                message: None,
+                data: Some(serde_json::json!({
+                    "outputs": [{
+                        "output": "DP-1",
+                        "hdr_enabled": false,
+                        "calibration_enabled": false,
+                        "active_lut": {
+                            "profile": "profiles/dp1-sdr.cube",
+                            "path": "/home/user/.config/kylver/profiles/dp1-sdr.cube",
+                            "generation": 2,
+                            "lut_3d_size": 65,
+                            "shaper_1d_size": 0,
+                            "shaper_mode": "sdr-electrical",
+                            "tetrahedral": false,
+                            "output_is_encoded": false
+                        }
+                    }]
+                })),
+            },
+            _ => ControlResponse::Err {
+                message: "unexpected".to_owned(),
+            },
+        });
+
+        let list = hdr_calibration_status(&host, None).expect("outputs status");
+        let sdr_lut = list[0].active_lut.as_ref().expect("sdr active_lut");
+        assert_eq!(
+            (
+                list.len(),
+                sdr_lut.lut_3d_size,
+                sdr_lut.shaper_1d_size,
+                sdr_lut.shaper_mode.as_str(),
+                sdr_lut.meta.is_none(),
+            ),
+            (1, 65, 0, "sdr-electrical", true)
+        );
+    }
+
+    #[test]
+    fn hdr_calibration_preflight_propagates_status_errors() {
+        let (_tmp, host, _seen) = spawn_mock_compositor(|req| match req {
+            ControlRequest::Hdr {
+                command: HdrCommand::CalibrationStatus { .. },
+            } => ControlResponse::Err {
+                message: "compositor rejected calibration status".to_owned(),
+            },
+            _ => ControlResponse::Err {
+                message: "unexpected".to_owned(),
+            },
+        });
+
+        let err = hdr_calibration_preflight(&host, "DP-1")
+            .expect_err("IPC status error must propagate out of preflight");
+        assert!(
+            err.contains("compositor rejected calibration status"),
+            "unexpected err: {err}"
+        );
     }
 }

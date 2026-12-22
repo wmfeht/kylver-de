@@ -18,8 +18,11 @@ impl SettingsState {
     /// Refreshes [`Self::hdr`] from [`Self::host`] while preserving any open drawer selection.
     pub fn refresh_hdr(&mut self) {
         let wizard = self.hdr.calibration_wizard.clone();
+        let mut calibration_status = std::mem::take(&mut self.hdr.calibration_status);
         self.hdr = self.host.load_hdr_settings();
         self.hdr.calibration_wizard = wizard;
+        calibration_status.extend(std::mem::take(&mut self.hdr.calibration_status));
+        self.hdr.calibration_status = calibration_status;
         if let Some(key) = self.selected_hdr_rule_id.as_deref()
             && let Some(win_id) = key.strip_prefix("win:").and_then(|s| s.parse::<u64>().ok())
             && let Ok(profile) = self.host.hdr_window_get(Some(win_id))

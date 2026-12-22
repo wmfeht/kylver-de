@@ -520,3 +520,284 @@ fn wizard_ui_renders_gpu_free_across_active_steps() {
             && rt.runtime().find("hdr-cal-discard").is_some()
     );
 }
+
+fn advance_to_computing(session_id: u64) -> CalibrationWizardState {
+    let measuring = advance_to_measuring(session_id);
+    let (computing, fx) = reduce(
+        measuring,
+        CalibrationEvent::MeasureComplete {
+            stage: "Running colprof".to_owned(),
+        },
+    );
+    assert_eq!(computing.step_kind(), CalibrationStepKind::Computing);
+    assert!(!fx.contains(&CalibrationEffect::InhibitIdle(false)));
+    computing
+}
+
+#[test]
+fn reducer_computing_abort_and_fail_release_idle_inhibition() {
+    let events = [
+        CalibrationEvent::Cancel,
+        CalibrationEvent::WindowClosed,
+        CalibrationEvent::DiscardProfile,
+        CalibrationEvent::DismissError,
+        CalibrationEvent::OutputDisconnected {
+            output: "DP-1".to_owned(),
+        },
+        CalibrationEvent::OutputModeChanged {
+            output: "DP-1".to_owned(),
+            hdr_enabled: false,
+        },
+        CalibrationEvent::Fail {
+            reason: "colprof failed".to_owned(),
+            recoverable: true,
+        },
+        CalibrationEvent::Retry,
+    ];
+    for event in events {
+        let computing = advance_to_computing(11);
+        assert!(computing.holds_idle_inhibition());
+        let (_next, fx) = reduce(computing, event.clone());
+        assert!(
+            fx.contains(&CalibrationEffect::InhibitIdle(false)),
+            "Computing event {event:?} must release idle inhibition"
+        );
+    }
+}
+
+#[test]
+fn sdr_checklist_does_not_require_hgig_while_hdr_does() {
+    let adjust = HardwareAdjustState {
+        dtm_disabled_confirmed: true,
+        hgig_confirmed: false,
+        true_black_confirmed: true,
+        ..HardwareAdjustState::default()
+    };
+    assert!(adjust.checklist_complete(CalibrationTargetMode::SdrRgb));
+    assert!(!adjust.checklist_complete(CalibrationTargetMode::Hdr10Pq));
+
+    let hdr_ready = HardwareAdjustState {
+        hgig_confirmed: true,
+        ..adjust
+    };
+    assert!(hdr_ready.checklist_complete(CalibrationTargetMode::Hdr10Pq));
+}
+
+#[test]
+fn verifying_lock_blocks_hdr_polarity_apply_display_draft() {
+    let (host, mut state) = new_host_and_state();
+    host.mutate_displays(|d| {
+        if let Some(dp) = d.outputs.iter_mut().find(|o| o.name == "DP-1") {
+            dp.hdr_capable = true;
+            dp.hdr_enabled = true;
+        }
+    });
+    state.refresh_displays();
+    state.update_display_draft("DP-1", |out| out.hdr_enabled = false);
+
+    state.start_hdr_calibration("DP-1", true);
+    state.dispatch_calibration_event(CalibrationEvent::ContinueToHardwareAdjust);
+    state.dispatch_calibration_event(CalibrationEvent::ConfirmHardwareAdjust { total_patches: 12 });
+    state.dispatch_calibration_event(CalibrationEvent::MeasureComplete {
+        stage: "colprof".to_owned(),
+    });
+    state.dispatch_calibration_event(CalibrationEvent::ComputeComplete {
+        total_verify_patches: 8,
+    });
+    assert_eq!(
+        state.calibration_wizard().step_kind(),
+        CalibrationStepKind::Verifying
+    );
+    assert!(state.is_calibration_mutation_locked(Some("DP-1")));
+
+    state.apply_display_draft();
+    assert!(state.save_error.is_some());
+    let live_hdr = host
+        .load_displays()
+        .outputs
+        .into_iter()
+        .find(|o| o.name == "DP-1")
+        .expect("DP-1")
+        .hdr_enabled;
+    assert!(live_hdr, "locked HDR polarity change must not be applied");
+}
+
+#[test]
+fn stay_awake_ownership_preserves_preexisting_user_lease() {
+    let (host, mut state) = new_host_and_state();
+    state.power_set_stay_awake(true);
+    assert!(host.load_power_lock().stay_awake);
+
+    state.start_hdr_calibration("DP-1", true);
+    state.dispatch_calibration_event(CalibrationEvent::ContinueToHardwareAdjust);
+    state.dispatch_calibration_event(CalibrationEvent::ConfirmHardwareAdjust { total_patches: 8 });
+    assert!(!state.calibration_owns_stay_awake);
+    state.cancel_hdr_calibration();
+    assert!(
+        host.load_power_lock().stay_awake,
+        "cancelling wizard must not clear pre-existing user stay-awake"
+    );
+
+    state.power_set_stay_awake(false);
+    assert!(!host.load_power_lock().stay_awake);
+    state.start_hdr_calibration("DP-1", true);
+    state.dispatch_calibration_event(CalibrationEvent::ContinueToHardwareAdjust);
+    state.dispatch_calibration_event(CalibrationEvent::ConfirmHardwareAdjust { total_patches: 8 });
+    assert!(state.calibration_owns_stay_awake && host.load_power_lock().stay_awake);
+    state.cancel_hdr_calibration();
+    assert!(!state.calibration_owns_stay_awake && !host.load_power_lock().stay_awake);
+}
+
+#[test]
+fn display_poll_handles_disconnect_and_mode_change_and_refresh_hdr_preserves_status() {
+    let (host, mut state) = new_host_and_state();
+    host.mutate_displays(|d| {
+        if let Some(dp) = d.outputs.iter_mut().find(|o| o.name == "DP-1") {
+            dp.hdr_capable = true;
+            dp.hdr_enabled = true;
+        }
+    });
+    state.refresh_displays();
+    state.refresh_calibration_status(Some("DP-1"));
+    assert!(state.hdr.calibration_status.contains_key("DP-1"));
+    state.refresh_hdr();
+    assert!(
+        state.hdr.calibration_status.contains_key("DP-1"),
+        "refresh_hdr must preserve calibration_status"
+    );
+
+    state.start_hdr_calibration("DP-1", true);
+    state.dispatch_calibration_event(CalibrationEvent::ContinueToHardwareAdjust);
+    state.dispatch_calibration_event(CalibrationEvent::ConfirmHardwareAdjust { total_patches: 8 });
+    host.mutate_displays(|d| {
+        if let Some(dp) = d.outputs.iter_mut().find(|o| o.name == "DP-1") {
+            dp.hdr_enabled = false;
+        }
+    });
+    assert!(state.poll_displays());
+    assert_eq!(
+        state.calibration_wizard().step_kind(),
+        CalibrationStepKind::Error
+    );
+
+    state.dispatch_calibration_event(CalibrationEvent::Retry);
+    host.mutate_displays(|d| d.outputs.retain(|o| o.name != "DP-1"));
+    assert!(state.poll_displays());
+    assert_eq!(
+        state.calibration_wizard().step_kind(),
+        CalibrationStepKind::Idle
+    );
+}
+
+fn hdr_runtime() -> CpuPanelRuntime<SettingsState> {
+    let (host, mut state) = new_host_and_state();
+    host.mutate_displays(|d| {
+        if let Some(dp) = d.outputs.iter_mut().find(|o| o.name == "DP-1") {
+            dp.hdr_capable = true;
+            dp.hdr_enabled = true;
+        }
+    });
+    state.refresh_displays();
+    state.select_display("DP-1");
+    CpuPanelRuntime::new(APP_ID, state, view, (SETTINGS_WIDTH, SETTINGS_HEIGHT), 1.0)
+        .expect("runtime")
+}
+
+#[test]
+fn wizard_ui_smoke_preflight_and_adjust_ignore_search() {
+    let mut rt = hdr_runtime();
+    let _ = rt.update_state(|s, _| {
+        s.hdr.calibration_wizard = CalibrationWizardState {
+            output: Some("DP-1".to_owned()),
+            session_id: 1,
+            output_hdr_enabled: true,
+            phase: CalibrationPhase::PreflightCheck { report: None },
+        };
+        s.search_query.replace_text("zzzznonmatchingfilter");
+        true
+    });
+    let _ = rt
+        .step_frame(0.0, PanelGlassSpec::default())
+        .expect("preflight frame");
+    assert!(
+        rt.font_smoothing() == FontSmoothing::Off
+            && rt
+                .runtime()
+                .find("settings-row-hdr-cal-preflight")
+                .is_some()
+            && rt.runtime().find("hdr-cal-cancel").is_some()
+    );
+
+    let _ = rt.update_state(|s, _| {
+        s.dispatch_calibration_event(CalibrationEvent::PreflightComplete(ok_preflight(true)));
+        s.dispatch_calibration_event(CalibrationEvent::ContinueToHardwareAdjust);
+        true
+    });
+    let _ = rt
+        .step_frame(0.0, PanelGlassSpec::default())
+        .expect("hardware adjust frame");
+    assert!(
+        rt.runtime().find("hdr-cal-start-sweep").is_some()
+            && rt
+                .runtime()
+                .find("settings-row-hdr-cal-live-read")
+                .is_some()
+    );
+}
+
+#[test]
+fn wizard_ui_smoke_computing_verifying_and_error() {
+    let mut rt = hdr_runtime();
+    let _ = rt.update_state(|s, _| {
+        s.start_hdr_calibration("DP-1", true);
+        s.dispatch_calibration_event(CalibrationEvent::ContinueToHardwareAdjust);
+        s.dispatch_calibration_event(CalibrationEvent::ConfirmHardwareAdjust { total_patches: 10 });
+        s.dispatch_calibration_event(CalibrationEvent::MeasureComplete {
+            stage: "Running colprof".to_owned(),
+        });
+        true
+    });
+    let _ = rt
+        .step_frame(0.0, PanelGlassSpec::default())
+        .expect("computing frame");
+    assert!(
+        rt.runtime()
+            .find("settings-row-hdr-cal-computing")
+            .is_some()
+    );
+
+    let _ = rt.update_state(|s, _| {
+        s.dispatch_calibration_event(CalibrationEvent::ComputeComplete {
+            total_verify_patches: 12,
+        });
+        true
+    });
+    let _ = rt
+        .step_frame(0.0, PanelGlassSpec::default())
+        .expect("verifying frame");
+    assert!(
+        rt.runtime()
+            .find("settings-row-hdr-calibration-lock-DP-1")
+            .is_some()
+            && rt
+                .runtime()
+                .find("settings-row-hdr-cal-sweep-progress")
+                .is_some()
+    );
+
+    let _ = rt.update_state(|s, _| {
+        s.dispatch_calibration_event(CalibrationEvent::Fail {
+            reason: "sensor disconnected".to_owned(),
+            recoverable: true,
+        });
+        true
+    });
+    let _ = rt
+        .step_frame(0.0, PanelGlassSpec::default())
+        .expect("error frame");
+    assert!(
+        rt.runtime().find("settings-row-hdr-cal-error").is_some()
+            && rt.runtime().find("hdr-cal-retry").is_some()
+            && rt.runtime().find("hdr-cal-dismiss-error").is_some()
+    );
+}

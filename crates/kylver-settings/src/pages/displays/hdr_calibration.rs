@@ -79,7 +79,8 @@ fn should_abort_on_mode_change(
     hdr_enabled: bool,
 ) -> bool {
     let same_output = state.output.as_deref() == Some(output);
-    state.is_active() && same_output && state.output_hdr_enabled != hdr_enabled
+    let in_error = matches!(state.phase, CalibrationPhase::Error(_));
+    state.is_active() && !in_error && same_output && state.output_hdr_enabled != hdr_enabled
 }
 
 fn reduce_mode_change(
@@ -409,7 +410,7 @@ fn to_error(
 
 fn teardown_effects(state: &CalibrationWizardState) -> Vec<CalibrationEffect> {
     let mut effects = clear_patch_effects(state);
-    if state.is_mutation_locked(None) {
+    if state.holds_idle_inhibition() {
         effects.push(CalibrationEffect::InhibitIdle(false));
     }
     effects

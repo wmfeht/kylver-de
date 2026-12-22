@@ -139,6 +139,7 @@ pub struct SettingsState {
     pub(crate) brightness_holds: BTreeMap<displays::BrightnessHoldKey, displays::BrightnessHold>,
     /// Cached HDR defaults, calibration, capture settings, window rules, and presets.
     pub hdr: HdrSettingsSnapshot,
+    pub(crate) calibration_owns_stay_awake: bool,
     /// Search filter input for the Per-Window HDR Profiles accordion.
     pub hdr_windows_query: TextEdit,
     /// Currently expanded row key in the Per-Window HDR Profiles accordion (`rule:<id>` or `win:<id>`).
@@ -328,7 +329,6 @@ impl SettingsState {
     /// Creates a new [`SettingsState`] populated from `host` and opened on `initial_target`.
     #[must_use]
     pub fn new(host: Arc<dyn KylverSettingsHost>, initial_target: impl Into<PageTarget>) -> Self {
-        let target: PageTarget = initial_target.into();
         let theme_snapshot = host.theme_snapshot();
         let shell_config = host.shell_config();
         let sync_status = host.sync_status();
@@ -370,6 +370,7 @@ impl SettingsState {
             displays: host.load_displays(),
             brightness_holds: BTreeMap::new(),
             hdr: host.load_hdr_settings(),
+            calibration_owns_stay_awake: false,
             hdr_windows_query: TextEdit::new(""),
             selected_hdr_rule_id: None,
             hdr_add_profile_open: false,
@@ -397,7 +398,7 @@ impl SettingsState {
             sync_feedback: None,
             sync_revert_conflict: None,
             window_active: true,
-            page: target.page,
+            page: SettingsPage::default(),
             search_query: TextEdit::new(""),
             theme_query: TextEdit::new(""),
             theme_filter: ThemeFilter::All,
@@ -451,7 +452,7 @@ impl SettingsState {
             shell_config,
             host,
         };
-        state.finalize_init(&target);
+        state.finalize_init(&initial_target.into());
         state
     }
 
@@ -754,6 +755,7 @@ impl SettingsState {
         let _ = self.cancel_active_drag();
         self.close_font_pickers();
         self.startup_app_picker.close();
+        self.notify_calibration_window_closed();
         self.should_close = true;
         tx.quit();
     }
