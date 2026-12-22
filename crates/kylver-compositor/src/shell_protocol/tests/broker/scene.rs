@@ -4,6 +4,7 @@
 mod activity;
 mod badge;
 mod bar;
+mod observation;
 
 use std::io::{BufReader, ErrorKind, Read, Write};
 use std::time::Instant;
@@ -45,9 +46,13 @@ fn event(peer: &UnixStream) -> Event {
 
 impl Scene {
     fn new() -> Self {
+        Self::with_version(10)
+    }
+
+    fn with_version(version: u32) -> Self {
         let (dir, mut display, mut state, ..) = make_hdr_state("broker-scene");
         let server = trusted_server(dir.path());
-        let (conn, mut queue, mut client) = connect_client(&mut display, &mut state, 10);
+        let (conn, mut queue, mut client) = connect_client(&mut display, &mut state, version);
         let qh = queue.handle();
         let compositor = client.compositor.as_ref().expect("compositor");
         let manager = client.manager.as_ref().expect("manager");

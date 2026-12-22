@@ -2,6 +2,7 @@
 
 #[cfg(debug_assertions)]
 mod activity;
+mod observation;
 
 use std::io::{self, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -11,6 +12,7 @@ use kylver_gpu::PanelId;
 use kylver_protocol::automation::{read_frame, write_frame};
 use kylver_protocol::ipc::broker::{
     TrustedExecutable,
+    panel::ObservePanel,
     scene::{Event, FRAME_BYTES, HANDSHAKE, InspectPanel, PanelScene, VERSION},
 };
 use smithay::reexports::wayland_server::Resource;
@@ -22,7 +24,6 @@ const MAX_CLIENTS: usize = 4;
 fn inspectable_panel(state: &KylverState, id: PanelId) -> Option<&ShellPanelRecord> {
     let panel = state.shell.panel(id)?;
     if !panel.visible
-        || panel.pending_commit.is_some()
         || panel.protection.blocked()
         || !panel.surface.is_alive()
         || !panel.resource.is_alive()
@@ -60,6 +61,11 @@ struct Lease {
 
 impl Lease {
     fn observe(&self, state: &KylverState) -> Option<PanelScene> {
+        let (scene, panel) = self.snapshot(state)?;
+        panel.pending_commit.is_none().then_some(scene)
+    }
+
+    fn snapshot<'a>(&self, state: &'a KylverState) -> Option<(PanelScene, &'a ShellPanelRecord)> {
         if state.capture_blocked()
             || !state.shell.supports_protection()
             || state.shell.manager_connect_seq() != self.generation
@@ -70,7 +76,7 @@ impl Lease {
         }
         let panel = inspectable_panel(state, PanelId(self.scope.panel.get()))?;
         let geometry = panel.geometry;
-        Some(PanelScene {
+        let scene = PanelScene {
             scope: self.scope,
             structural_revision: self.revision,
             shell_generation: self.generation,
@@ -81,7 +87,8 @@ impl Lease {
             size_logical: [geometry.width, geometry.height],
             scale_120: panel.scale_120,
             last_frame_seq: panel.last_frame_seq,
-        })
+        };
+        Some((scene, panel))
     }
 }
 
@@ -89,6 +96,7 @@ impl Lease {
 #[serde(untagged)]
 enum Request {
     Panel(InspectPanel),
+    Observe(ObservePanel),
     #[cfg(debug_assertions)]
     Activity(kylver_protocol::ipc::broker::scene::ShowActivity),
 }
@@ -97,6 +105,7 @@ impl Request {
     fn version(&self) -> u32 {
         match self {
             Self::Panel(request) => request.version,
+            Self::Observe(request) => request.observe.version,
             #[cfg(debug_assertions)]
             Self::Activity(request) => request.version,
         }
@@ -154,15 +163,21 @@ struct Watch {
     peer: UnixStream,
     lease: Lease,
     scene: PanelScene,
+    observation: Option<observation::Reply>,
 }
 
 impl Watch {
     fn current(&mut self, state: &KylverState, executable: &TrustedExecutable) -> bool {
-        if quiet(&mut self.peer, executable) && self.lease.observe(state) == Some(self.scene) {
-            return true;
+        let current = quiet(&mut self.peer, executable)
+            && if self.observation.is_some() {
+                self.poll_observation(state, executable).is_some()
+            } else {
+                self.lease.observe(state) == Some(self.scene)
+            };
+        if !current {
+            send(&mut self.peer, Event::Revoked);
         }
-        send(&mut self.peer, Event::Revoked);
-        false
+        current
     }
 }
 
@@ -237,7 +252,7 @@ impl Channel {
             tracing::info!("STOP badge drill cancelled");
             return true;
         }
-        lease.is_some_and(|lease| lease.observe(state).is_some())
+        lease.is_some_and(|lease| lease.snapshot(state).is_some())
     }
 
     // No production issuer until consent and a compositor-owned indicator are both available.
@@ -310,7 +325,10 @@ impl Channel {
                 continue;
             }
             match request {
-                Request::Panel(scope) => self.inspect(state, pending.peer, scope),
+                Request::Panel(scope) => self.inspect(state, pending.peer, scope, None),
+                Request::Observe(request) => {
+                    self.inspect(state, pending.peer, request.observe, Some(pending.deadline))
+                }
                 #[cfg(debug_assertions)]
                 Request::Activity(request) => self.show(state, pending, request),
             }
@@ -351,7 +369,13 @@ impl Channel {
         }
     }
 
-    fn inspect(&mut self, state: &KylverState, mut peer: UnixStream, scope: InspectPanel) {
+    fn inspect(
+        &mut self,
+        state: &KylverState,
+        mut peer: UnixStream,
+        scope: InspectPanel,
+        observation_deadline: Option<Instant>,
+    ) {
         let Some(lease) = self.lease.take_if(|lease| lease.scope == scope) else {
             send(&mut peer, Event::Revoked);
             return;
@@ -360,9 +384,24 @@ impl Channel {
             send(&mut peer, Event::Revoked);
             return;
         };
-        if send(&mut peer, Event::Panel(scene)) {
-            self.watch = Some(Watch { peer, lease, scene });
-        }
+        let observation = if let Some(deadline) = observation_deadline {
+            let Some(reply) = observation::Reply::request(state, scope, deadline) else {
+                send(&mut peer, Event::Revoked);
+                return;
+            };
+            Some(reply)
+        } else {
+            if !send(&mut peer, Event::Panel(scene)) {
+                return;
+            }
+            None
+        };
+        self.watch = Some(Watch {
+            peer,
+            lease,
+            scene,
+            observation,
+        });
     }
 }
 
@@ -403,7 +442,7 @@ mod tests {
             grant: 1.try_into().expect("grant"),
             panel: 1.try_into().expect("panel"),
         };
-        channel.inspect(&state, server, scope);
+        channel.inspect(&state, server, scope, None);
         assert!(matches!(
             read_frame::<Event>(&mut io::BufReader::new(client), FRAME_BYTES),
             Ok(Some(Event::Revoked))
