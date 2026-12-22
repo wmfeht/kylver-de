@@ -48,6 +48,8 @@ Request `inspect`, `window_manage` and `foreground_input` in the initial handsha
 
 AT-SPI discovery is read-only. Check `truncated` and stop on ambiguity. A match proves presence only. Use a bounded retry if the provider is still starting. For a focused window, read `image.handle` with `image.read` from offset zero through the last chunk. PNGs include mapped 1× shared-memory subsurfaces. The application driver cannot capture the desktop or GPU buffers.
 
+Use `mise run demo-strata -- --overlays` to check full and filtered screenshots on a populated file tree. For a private window, add `"annotate":{"mode":"accessibility","strategy":"raw","max_marks":128}` to `ui.screenshot`. Filter with `"role":"list item"` or `"name_suffix":".md"` inside `annotate`. Use the new capture and its own `control_map.marks` each time. Numbers can have gaps. A null `tag_bounds_px` means the number could not be placed or was hidden. On a changed frame, wait for stability and inspect again.
+
 Before input, require `focused_window`, `keyboard_owner.ref` and any `blocking_modal.ref` to match the application. Use that reference for `input.perform` fields `ref` and `expect_focus`, and the settled `structural_revision` for `expected_revision`. Use synthetic text and at most 256 taps per batch. The driver supports printable US ASCII, navigation keys, Shift+Tab and Ctrl+L, Ctrl+A and Ctrl+F. Put `Enter` or `Escape` last. Check the result separately after `accepted`.
 
 Only `--app zenity` reports submitted text. After Enter, poll `desktop.snapshot` for up to five seconds while `application.status` is `running`. Require `submitted` and the exact expected `application.text` before reporting success.

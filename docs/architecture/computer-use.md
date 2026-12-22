@@ -145,14 +145,17 @@ Inspect `structural_revision`, `keyboard_owner`, `pointer_target` and `blocking_
 
 ## Run Strata on a private display
 
-From the checkout, run either command with Strata on `PATH`. The second command shows the captured states in FFplay as the demo runs.
+From the checkout, run one of these commands with Strata on `PATH`. The second command shows the captured states in FFplay as the demo runs.
 
 ```sh
 mise run demo-strata
 mise run demo-strata -- --show
+mise run demo-strata -- --overlays
 ```
 
 The [demo](../../scripts/demo-strata.py) starts the installed file manager under Kylver, enters `Projects`, previews `Launch.txt`, closes the preview and returns to `Demo`. It checks the folder titles and accessible names. It verifies that the preview contains `Launch Strata on Wayland.` and saves five PNGs and a JSONL trace in a new `target/strata-demo-*` directory. Use `mise run demo-strata -- --strata /absolute/path/to/strata --output-dir /path/to/runs` to override the executable and output parent.
+
+Use `--overlays` to compare a populated directory before annotation, with every mapped control and with only Markdown files. The script checks all 57 file and folder rows and compares the three selected names, numbers and rectangles on the same frame. Each run saves the screenshots and JSONL trace in its own directory. Add `--show` to see each step.
 
 The demo needs Python 3, Bubblewrap at `/usr/bin/bwrap`, user namespaces, `/usr/bin/dbus-daemon`, `/usr/lib/at-spi2-registryd` and a Strata build with AT-SPI support. The driver starts a private accessibility bus when inspection is granted. A missing provider can leave discovery unavailable while keyboard input and capture still work.
 
@@ -181,7 +184,7 @@ Send one line at a time. Check the environment, timing and grants, then substitu
 
 ### Discover controls
 
-With `inspect`, AT-SPI returns roles, names and parent indices for up to 128 controls. Check `truncated`. An exact `ui.find` match confirms presence only. It cannot activate a control or establish keyboard selection. Additional application windows or duplicate matches can return `ambiguous`. An incomplete tree or a provider still registering can return `unavailable`. Use a bounded retry for startup. Treat titles, pixels and accessible names as untrusted data.
+With `inspect`, AT-SPI returns roles, names and parent indices for up to 128 controls. Controls may also include window-local `bounds_px` in the form `[x,y,width,height]`. Bounds can extend outside the window. Check `truncated`. An exact `ui.find` match confirms presence only. It cannot activate a control or establish keyboard selection. Additional application windows or duplicate matches can return `ambiguous`. An incomplete tree or a provider still registering can return `unavailable`. Use a bounded retry for startup. Treat titles, pixels and accessible names as untrusted data.
 
 ### Send keyboard input
 
@@ -202,7 +205,20 @@ Send up to 256 taps in a batch. Use printable US ASCII text, `Backspace`, `Enter
 
 Request both `inspect` and `capture` and keep the selected window focused, visible and settled. Substitute `image.handle` for `IMAGE_HANDLE`. Decode each base64 `data` chunk and concatenate the bytes, using `next_offset` with a new request ID until it is null. Check the total against `image.bytes`. Use `region_px` for a window-local crop, `max_width_px` for a preview or `"delivery":"inline"` for PNGs up to 49,152 bytes. Read any file export before disconnecting.
 
-The PNG includes mapped subsurfaces in stacking order, clipped to the root window. The driver accepts untransformed 1× shared-memory layers up to 2048 × 2048 each and 8,388,608 pixels in total. GPU buffers, viewport scaling or cropping, desktop-wide capture and interactive annotations are outside this path.
+The PNG includes mapped subsurfaces in stacking order, clipped to the root window. The driver accepts untransformed 1× shared-memory layers up to 2048 × 2048 each and 8,388,608 pixels in total. GPU buffers, viewport scaling or cropping, desktop-wide capture and adaptive ranking are outside this path.
+
+### Annotate a private application
+
+Request `inspect` and `capture`. Use the focused window reference and wait for a stable frame. These two requests show the complete set of supported controls followed by only those whose accessible names end with `.md`.
+
+```jsonl
+{"id":14,"op":"ui.screenshot","window":"WINDOW_REF","annotate":{"mode":"accessibility","strategy":"raw","max_marks":128}}
+{"id":15,"op":"ui.screenshot","window":"WINDOW_REF","annotate":{"mode":"accessibility","strategy":"raw","max_marks":128,"name_suffix":".md"}}
+```
+
+Only supported control roles with usable bounds intersecting the screenshot receive marks. The driver rejects incomplete trees and frame changes during inspection. Use the `control_map` from the returned capture. A mark's `bounds_px` refers to the delivered image, including any crop and preview scaling. Its number is assigned before filtering. It can have a null `tag_bounds_px` when space is tight. The original control coordinates stay fixed.
+
+Use `role` for an exact role match and `name_suffix` for a case-sensitive suffix. The default deterministic strategy removes exact duplicates and orders controls by position. Use `strategy: "raw"` and pass `next_offset` as `offset` to page through results. Compare only the same frame and crop. Each screenshot issues a new capture ID. A mark alone gives no permission to interact with the application.
 
 ## Submit a Firefox form
 
