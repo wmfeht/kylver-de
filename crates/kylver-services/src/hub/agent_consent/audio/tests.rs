@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 
+mod private_pipewire;
+
 use std::os::unix::fs::PermissionsExt;
 
 use super::super::tests::fixture;
