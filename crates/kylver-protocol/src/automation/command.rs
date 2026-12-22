@@ -100,7 +100,13 @@ impl Request {
                 self.op,
                 Operation::Hello | Operation::DoctorAutomation
             ))?;
-            if !ceiling.supports(strength) {
+            let operation_ceiling = match (environment, self.op) {
+                (Environment::Isolated, Operation::DesktopManage | Operation::WindowManage) => {
+                    OutcomeStrength::Accepted
+                }
+                _ => ceiling,
+            };
+            if !operation_ceiling.supports(strength) {
                 return Err(ErrorCode::Unsupported);
             }
         }

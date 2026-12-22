@@ -3,7 +3,8 @@
 use serde_json::json;
 
 use super::super::{
-    AudioOutput, FrameError, MAX_REQUEST_BYTES, Outcome, ScopedObservation, read_frame, write_frame,
+    AudioOutput, FrameError, MAX_REQUEST_BYTES, ObservationPhase, Outcome, ScopedObservation,
+    WaitOutcome, read_frame, write_frame,
 };
 use super::*;
 
@@ -190,5 +191,89 @@ fn scoped_observations_and_outcomes_keep_the_original_effect() {
     ] {
         let result: Outcome<AudioOutput> = serde_json::from_value(value.clone()).expect("outcome");
         assert_eq!(serde_json::to_value(result).expect("write"), value);
+    }
+}
+
+#[test]
+fn isolated_management_only_confirms_acceptance() {
+    let env = Environment::Isolated;
+    let ceiling = OutcomeStrength::Committed;
+    for mut request in [
+        json!({"id":1,"op":"desktop.manage","request_id":"d","action":"switch_workspace","workspace":2,"output":"o1"}),
+        json!({"id":2,"op":"window.manage","request_id":"w","action":"focus","window":"w1"}),
+    ] {
+        request["require_strength"] = json!("accepted");
+        roundtrip(request.clone(), env, ceiling);
+        for strength in ["applied", "committed"] {
+            request["require_strength"] = json!(strength);
+            assert_eq!(
+                decode(request.clone(), env, ceiling),
+                Err(ErrorCode::Unsupported)
+            );
+        }
+    }
+    roundtrip(
+        json!({"id":3,"op":"desktop.snapshot","require_strength":"committed"}),
+        env,
+        ceiling,
+    );
+}
+
+#[test]
+fn diff_annotations_require_an_explicit_previous_capture() {
+    let env = Environment::Live;
+    let ceiling = OutcomeStrength::Accepted;
+    let screenshot = |annotation: Value| json!({"id":1,"op":"ui.screenshot","annotate":annotation});
+    roundtrip(screenshot(json!({"mode":"windows"})), env, ceiling);
+    roundtrip(
+        screenshot(json!({"mode":"diff","previous_capture":"c8"})),
+        env,
+        ceiling,
+    );
+    for annotation in [
+        json!({"mode":"window"}),
+        json!({"mode":"diff"}),
+        json!({"mode":"diff","previous_capture":"  "}),
+        json!({"mode":"diff","previous_capture":"x".repeat(129)}),
+        json!({"mode":"windows","previous_capture":"c8"}),
+    ] {
+        assert_eq!(
+            decode(screenshot(annotation), env, ceiling),
+            Err(ErrorCode::InvalidArgument)
+        );
+    }
+}
+
+#[test]
+fn audio_action_and_wait_preserve_the_driver_observation_shapes() {
+    let wait = json!({
+        "request_id":"m1","status":"applied","ref":"d1","revision":2,
+        "actions":["set_muted"],"muted":true,"volume_pct":68
+    });
+    let result: WaitOutcome<AudioOutput> = serde_json::from_value(wait.clone()).expect("wait");
+    assert!(result.observation.muted);
+    assert_eq!(result.observation.phase, None);
+    assert_eq!(serde_json::to_value(result).expect("write wait"), wait);
+    for (delivered, status, wire_phase, phase) in [
+        (true, "applied", "after", ObservationPhase::After),
+        (false, "rehearsed", "current", ObservationPhase::Current),
+    ] {
+        let revision = if delivered { 2 } else { 1 };
+        let mut action = json!({
+            "request_id":"m1","status":status,"ref":"d1","revision":revision,
+            "delivered":delivered,"observation":{
+                "actions":["set_muted"],"muted":delivered,"phase":wire_phase,
+                "ref":"d1","revision":revision,"volume_pct":68
+            }
+        });
+        if !delivered {
+            action["would_act"] = json!("ui.act");
+        }
+        let result: Outcome<AudioOutput> = serde_json::from_value(action.clone()).expect("action");
+        assert_eq!(
+            result.observation.as_ref().expect("audio").phase,
+            Some(phase)
+        );
+        assert_eq!(serde_json::to_value(result).expect("write action"), action);
     }
 }

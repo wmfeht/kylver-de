@@ -206,8 +206,17 @@ pub enum ImageSource {
     Inline { encoding: String, data: String },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ObservationPhase {
+    Current,
+    After,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AudioOutput {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phase: Option<ObservationPhase>,
     #[serde(rename = "ref")]
     pub target: String,
     pub revision: u64,
@@ -225,6 +234,14 @@ pub struct ScopedObservation<T> {
     pub items: Vec<T>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub removed: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WaitOutcome<T> {
+    pub request_id: String,
+    pub status: super::Status,
+    #[serde(flatten)]
+    pub observation: T,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

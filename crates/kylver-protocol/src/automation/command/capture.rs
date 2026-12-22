@@ -12,7 +12,7 @@ pub enum Mode {
     Accessibility,
     Focus,
     Layout,
-    Window,
+    Windows,
     Diff,
 }
 
@@ -29,6 +29,8 @@ pub enum Strategy {
 #[serde(deny_unknown_fields)]
 pub struct Annotation {
     pub mode: Mode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous_capture: Option<String>,
     #[serde(default, skip_serializing_if = "super::is_default")]
     pub strategy: Strategy,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -49,6 +51,10 @@ pub struct Annotation {
 
 impl Annotation {
     pub(super) fn validate(&self) -> Result<(), ErrorCode> {
+        check(match self.mode {
+            Mode::Diff => self.previous_capture.as_deref().is_some_and(valid_id),
+            _ => self.previous_capture.is_none(),
+        })?;
         check(
             self.max_marks
                 .is_none_or(|limit| (1..=128).contains(&limit)),
