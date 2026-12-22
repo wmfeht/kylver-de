@@ -2,9 +2,16 @@
 
 #[cfg(debug_assertions)]
 mod demo;
+#[cfg(debug_assertions)]
+pub mod panel;
 
 #[cfg(debug_assertions)]
 pub use demo::deliver_audio_demo;
+
+#[cfg(debug_assertions)]
+use crate::grants::Caller;
+#[cfg(debug_assertions)]
+use kylver_protocol::automation::Isolation;
 
 use std::future::poll_fn;
 use std::os::fd::{AsFd, OwnedFd};
@@ -68,6 +75,18 @@ impl Peer {
         }
         let peer = sockopt::socket_peercred(socket).ok()?;
         Self::pin(peer.pid, peer.uid.as_raw(), None)
+    }
+
+    #[cfg(debug_assertions)]
+    fn caller(&self, socket: &UnixStream, session: String) -> Option<Caller> {
+        let peer = sockopt::socket_peercred(socket).ok()?;
+        Some(Caller {
+            uid: peer.uid.as_raw(),
+            pid: peer.pid.as_raw_nonzero().unsigned_abs(),
+            process_generation: rustix::fs::fstat(&self.process).ok()?.st_ino,
+            session,
+            isolation: Isolation::LocalUnconfined,
+        })
     }
 
     fn current(&self) -> bool {
