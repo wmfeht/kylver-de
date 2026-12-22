@@ -4,10 +4,10 @@ use std::path::Path;
 use std::time::Duration;
 
 use kylver_protocol::ipc::{
-    broker::{READY, TrustedExecutable, readiness_path},
+    broker::{TrustedExecutable, readiness_path},
     default_socket_path,
 };
-use tokio::{io::AsyncReadExt, net::UnixStream, time::timeout};
+use tokio::time::timeout;
 
 use kylver_protocol::automation::{
     DoctorAutomationReport, Isolation, MAX_INLINE_PNG_BYTES, VERSION,
@@ -54,20 +54,14 @@ async fn compositor_ready(path: &Path, executable: Option<TrustedExecutable>) ->
     let Some(executable) = executable else {
         return false;
     };
-    let ready = timeout(Duration::from_millis(500), async {
-        let peer = UnixStream::connect(path).await.ok()?;
-        if !executable.authenticates(&peer) {
-            return None;
-        }
-        let mut response = Vec::new();
-        peer.take((READY.len() + 1) as u64)
-            .read_to_end(&mut response)
-            .await
-            .ok()?;
-        Some(response == READY)
-    })
-    .await;
-    matches!(ready, Ok(Some(true)))
+    matches!(
+        timeout(
+            Duration::from_millis(500),
+            kylver_broker::scene::readiness(path, &executable)
+        )
+        .await,
+        Ok(Some((_, true)))
+    )
 }
 
 async fn connect(address: Address) -> Option<Connection> {
@@ -102,6 +96,7 @@ async fn registry_running(bus: &Connection) -> zbus::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kylver_protocol::ipc::broker::READY;
     use tokio::{io::AsyncWriteExt, net::UnixListener};
 
     async fn sample(expected: &Path, marker: &[u8]) -> bool {
