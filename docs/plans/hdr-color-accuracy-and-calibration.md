@@ -279,7 +279,7 @@ These items live strictly in Layer 0 (`kylver-tokens`, `kylver-protocol`, `kylve
     - Never passes `-am`, `-bn`, `-qu`, `-G` immediately before `<src_profile.icm>`, or `-ir`/`-B` for mismatched HDR10 PQ targets.
   - **Verification:** `mise run test -- calibration` and `mise run check`.
 
-- [ ] **Thin synchronous CLI calibration runner**
+- [x] **Thin synchronous CLI calibration runner**
   - **Branch:** `hdr/cli-calibration`
   - **Depends on:** `hdr/calibration-tokens-and-ipc`, `hdr/compositor-lut-and-patch-lease`
   - **Parallelizable with:** `hdr/settings-calibration-wizard`, `hdr/wayland-input-icc`
