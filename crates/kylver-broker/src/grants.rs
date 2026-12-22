@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use std::num::NonZeroU32;
+use std::sync::Arc;
 use std::time::Instant;
 
 use kylver_protocol::automation::{Capability, ErrorCode, Isolation};
@@ -71,6 +72,7 @@ pub enum Revocation {
 }
 
 struct Grant {
+    identity: Arc<()>,
     access: Access,
     until: Instant,
     remaining: u16,
@@ -91,7 +93,7 @@ impl Grant {
 }
 
 // Closing the grant's sender wakes every waiter, even after its last use is reserved.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Cancellation {
     until: Instant,
     live: watch::Receiver<()>,
@@ -118,9 +120,13 @@ impl Consent {
 }
 
 #[derive(Debug)]
-pub struct Permit(Cancellation);
+pub struct Permit(Cancellation, Arc<()>);
 
 impl Permit {
+    pub(crate) fn identity(&self) -> &Arc<()> {
+        &self.1
+    }
+
     pub fn cancellation(&self) -> &Cancellation {
         &self.0
     }
@@ -219,6 +225,7 @@ impl Grants {
         }
         let (live, receiver) = watch::channel(());
         self.pending = Some(Grant {
+            identity: Arc::new(()),
             access,
             until,
             remaining: uses,
@@ -263,7 +270,7 @@ impl Grants {
             .find(|grant| grant.access == *access && grant.remaining > 0)
             .ok_or(ErrorCode::Denied)?;
         grant.remaining -= 1;
-        Ok(Permit(grant.pending()))
+        Ok(Permit(grant.pending(), Arc::clone(&grant.identity)))
     }
 
     pub fn finish(
