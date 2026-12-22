@@ -425,7 +425,7 @@ fn sanitize_bt1886(
     }
     let min_lum = clamp_warn(
         raw_min,
-        (0.0, MAX_HDR_PEAK_NITS),
+        (MIN_DISPLAY_MIN_NITS, MAX_DISPLAY_MIN_NITS),
         FieldPath {
             prefix,
             name: "eotf.min_lum",

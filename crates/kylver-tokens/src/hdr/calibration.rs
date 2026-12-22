@@ -187,13 +187,16 @@ fn build_preset(spec: PresetSpec<'_>) -> CalibrationPatchPreset {
 }
 
 fn nits_to_pq(nits: f32) -> f32 {
+    if !nits.is_finite() || nits <= 0.0 {
+        return 0.0;
+    }
     const M1: f32 = 2610.0 / 16384.0;
     const M2: f32 = (2523.0 / 4096.0) * 128.0;
     const C1: f32 = 3424.0 / 4096.0;
     const C2: f32 = (2413.0 / 4096.0) * 32.0;
     const C3: f32 = (2392.0 / 4096.0) * 32.0;
 
-    let y = (nits.max(0.0) / 10_000.0).clamp(0.0, 1.0);
+    let y = (nits / 10_000.0).clamp(0.0, 1.0);
     let ym1 = y.powf(M1);
     ((C1 + C2 * ym1) / (1.0 + C3 * ym1)).powf(M2)
 }
@@ -403,5 +406,24 @@ mod tests {
             assert!((24..=48).contains(&ver.patches.len()));
             assert!(!rgb_collides(&prof.patches, &ver.patches));
         }
+    }
+
+    #[test]
+    fn hdr10_zero_nit_patch_encodes_exact_black() {
+        let prof = default_calibration_preset(
+            CalibrationTargetMode::Hdr10Pq,
+            CalibrationPresetKind::Profiling,
+        );
+        let black = prof
+            .patches
+            .iter()
+            .find(|p| p.id == "gray-00")
+            .expect("HDR10 black patch");
+        assert_eq!(black.rgb, [0.0, 0.0, 0.0]);
+        assert_eq!(nits_to_pq(0.0), 0.0);
+        assert_eq!(nits_to_pq(-1.0), 0.0);
+        assert_eq!(nits_to_pq(f32::NAN), 0.0);
+        assert_eq!(nits_to_pq(f32::INFINITY), 0.0);
+        assert_eq!(nits_to_pq(f32::NEG_INFINITY), 0.0);
     }
 }

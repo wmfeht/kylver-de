@@ -399,10 +399,11 @@ fn bt1886_eotf_serde_validate_and_sanitize() {
 #[test]
 fn bt1886_invalid_luminance_falls_back_to_gamma24() {
     let cases = [
-        (100.0, 100.0),
-        (50.0, 50.000_05),
+        (5.0, 5.0),
+        (5.0, 5.000_05),
         (f32::NAN, 100.0),
         (0.0, f32::INFINITY),
+        (100.0, 5.0),
     ];
     for (min_lum, max_lum) in cases {
         let mut bad = SdrToHdrConfig {
@@ -414,6 +415,40 @@ fn bt1886_invalid_luminance_falls_back_to_gamma24() {
         assert_eq!(bad.eotf, SdrEotfMode::Gamma24);
         assert!(!warnings.is_empty());
     }
+}
+
+#[test]
+fn bt1886_min_lum_above_display_max_clamps_to_max_display_min_nits() {
+    let mut cfg = SdrToHdrConfig {
+        eotf: SdrEotfMode::Bt1886 {
+            min_lum: 100.0,
+            max_lum: 200.0,
+        },
+        ..Default::default()
+    };
+    let mut warnings = Vec::new();
+    sanitize_sdr_config(&mut cfg, "defaults.sdr", &mut warnings);
+    assert_eq!(
+        cfg.eotf,
+        SdrEotfMode::Bt1886 {
+            min_lum: MAX_DISPLAY_MIN_NITS,
+            max_lum: 200.0,
+        }
+    );
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(warnings[0].field, "defaults.sdr.eotf.min_lum");
+
+    let mut fallback = SdrToHdrConfig {
+        eotf: SdrEotfMode::Bt1886 {
+            min_lum: 100.0,
+            max_lum: MAX_DISPLAY_MIN_NITS,
+        },
+        ..Default::default()
+    };
+    let mut fallback_warnings = Vec::new();
+    sanitize_sdr_config(&mut fallback, "defaults.sdr", &mut fallback_warnings);
+    assert_eq!(fallback.eotf, SdrEotfMode::Gamma24);
+    assert_eq!(fallback_warnings.len(), 2);
 }
 
 #[test]
