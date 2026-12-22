@@ -114,12 +114,10 @@ fn hero_row(snap: &NetworkSnapshot, look: &KylverLook) -> El {
     let (hero_title, hero_subtitle) = connection_labels(snap);
     let icon_tile = transport_tile(look, transport_icon, connected);
     let right_cluster = connection_badges(snap, look, connected);
-    row()
-        .key("network-active-hero")
-        .w_full()
-        .min_w(0.0)
-        .px(18.0)
-        .py(15.0)
+    let header = row()
+        .grow(1.0)
+        .shrink()
+        .min_w(200.0)
         .gap(14.0)
         .items_center()
         .child(icon_tile)
@@ -141,7 +139,17 @@ fn hero_row(snap: &NetworkSnapshot, look: &KylverLook) -> El {
                         .color(c.text_muted)
                         .truncate(),
                 ),
-        )
+        );
+    row()
+        .key("network-active-hero")
+        .w_full()
+        .min_w(0.0)
+        .px(18.0)
+        .py(15.0)
+        .flex_wrap()
+        .gaps(8.0, 14.0)
+        .items_center()
+        .child(header)
         .child(right_cluster)
 }
 
@@ -195,7 +203,12 @@ fn transport_tile(look: &KylverLook, transport_icon: IconName, connected: bool) 
 fn connection_badges(snap: &NetworkSnapshot, look: &KylverLook, connected: bool) -> El {
     let kit = &look.kit;
     let c = &kit.c;
-    let mut right_cluster = row().gap(8.0).items_center();
+    let mut right_cluster = row()
+        .gaps(6.0, 8.0)
+        .flex_wrap()
+        .min_w(0.0)
+        .max_w_full()
+        .items_center();
 
     if let Some(vpn_name) = snap.active_vpn.as_deref().filter(|s| !s.trim().is_empty()) {
         let vpn_fill = kit.alpha(c.bg_accent, 0.14);
@@ -298,12 +311,10 @@ fn ethernet_row(look: &KylverLook, idx: usize, dev: &NetworkDeviceInfo) -> El {
         "Wired Ethernet interface (disconnected)"
     };
 
-    row()
-        .key(format!("network-eth-row-{idx}-{}", dev.iface))
-        .w_full()
-        .min_w(0.0)
-        .px(18.0)
-        .py(12.0)
+    let header = row()
+        .grow(1.0)
+        .shrink()
+        .min_w(210.0)
         .gap(12.0)
         .items_center()
         .child(look.icon_el(
@@ -333,14 +344,28 @@ fn ethernet_row(look: &KylverLook, idx: usize, dev: &NetworkDeviceInfo) -> El {
                         .color(c.text_muted)
                         .truncate(),
                 ),
-        )
+        );
+
+    row()
+        .key(format!("network-eth-row-{idx}-{}", dev.iface))
+        .w_full()
+        .min_w(0.0)
+        .px(18.0)
+        .py(12.0)
+        .flex_wrap()
+        .gaps(8.0, 12.0)
+        .items_center()
+        .child(header)
         .child(controls)
 }
 
 fn ethernet_controls(look: &KylverLook, idx: usize, dev: &NetworkDeviceInfo) -> El {
     let mut controls = row()
         .key(format!("network-eth-controls-{idx}-{}", dev.iface))
-        .gap(8.0)
+        .gaps(6.0, 8.0)
+        .flex_wrap()
+        .min_w(0.0)
+        .max_w_full()
         .items_center();
 
     if let Some(mbps) = dev.speed_mbps.filter(|&speed| speed > 0) {

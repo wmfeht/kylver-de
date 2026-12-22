@@ -159,6 +159,9 @@ fn current_theme(state: &SettingsState, look: &KylverLook) -> El {
     let theme_path = state.diagnostics.theme_path.clone();
     let preview = row()
         .gap(look.space.md)
+        .flex_wrap()
+        .min_w(0.0)
+        .max_w_full()
         .items_center()
         .child(tokens_swatch(look, tokens, false))
         .child(
@@ -363,10 +366,15 @@ fn wallpaper(state: &SettingsState, look: &KylverLook, tokens: &SemanticTokens) 
     let fit_strip = wallpaper_fit(look, active_wallpaper_fit(state, tokens));
     let mut controls = col()
         .gap(8.0)
+        .min_w(0.0)
+        .max_w_full()
         .items_end()
         .child(
             row()
                 .gap(8.0)
+                .flex_wrap()
+                .min_w(0.0)
+                .max_w_full()
                 .items_center()
                 .child(badge_pill(look, wp_label, BadgeTone::Muted))
                 .child(action_button(
@@ -434,6 +442,9 @@ fn decoration(state: &SettingsState, look: &KylverLook, menu_layer: &mut Vec<El>
     let edit_target = active_pack.map(|p| p.editor_target.clone());
     let control = row()
         .gap(8.0)
+        .flex_wrap()
+        .min_w(0.0)
+        .max_w_full()
         .items_center()
         .child(picker)
         .child(icon_button(

@@ -252,7 +252,10 @@ fn layout_row(state: &SettingsState, menu_layer: &mut Vec<El>) -> El {
     );
 
     let controls = row()
-        .gap(8.0)
+        .gaps(6.0, 8.0)
+        .flex_wrap()
+        .min_w(0.0)
+        .max_w_full()
         .items_center()
         .child(picker)
         .child(edit_btn)
@@ -338,7 +341,10 @@ fn decoration_row(state: &SettingsState, menu_layer: &mut Vec<El>) -> El {
     );
 
     let controls = row()
-        .gap(8.0)
+        .gaps(6.0, 8.0)
+        .flex_wrap()
+        .min_w(0.0)
+        .max_w_full()
         .items_center()
         .child(picker)
         .child(edit_btn)
@@ -469,7 +475,15 @@ fn extension_controls(
         move |s, on, _| s.set_extension_enabled(&toggle_id, on),
     );
 
-    let mut controls = row().gap(8.0).items_center();
+    let mut controls = row()
+        .gap(8.0)
+        .pl(18.0)
+        .pr(18.0)
+        .py(10.0)
+        .flex_wrap()
+        .min_w(0.0)
+        .max_w_full()
+        .items_center();
     if matches!(&ext.health, ExtensionHealth::Error(_)) {
         let tb_id = ext.id.clone();
         controls = controls.child(action_button(
@@ -509,9 +523,10 @@ fn extension_row(
     let main_row = row()
         .w_full()
         .min_w(0.0)
-        .pr(18.0)
+        .flex_wrap()
+        .gaps(0.0, 0.0)
         .items_center()
-        .child(trigger.grow(1.0).shrink())
+        .child(trigger.grow(1.0).shrink().min_w(210.0))
         .child(extension_controls(state, ext, traceback));
 
     let mut wrapper = PluginRow::container(look, open)

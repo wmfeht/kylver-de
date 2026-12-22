@@ -246,16 +246,28 @@ fn header_toolbar_row(state: &SettingsState, look: &KylverLook) -> El {
         },
     );
 
+    let controls = row()
+        .gap(8.0)
+        .flex_wrap()
+        .min_w(0.0)
+        .max_w_full()
+        .items_center()
+        .child(badge_pill(look, summary, BadgeTone::Accent))
+        .child(add_btn);
+
     row()
         .key("startup-toolbar")
         .w_full()
+        .min_w(0.0)
         .pb(8.0)
-        .gap(10.0)
+        .flex_wrap()
+        .gaps(8.0, 10.0)
         .items_center()
         .child(
             col()
                 .grow(1.0)
-                .min_w(0.0)
+                .shrink()
+                .min_w(250.0)
                 .gap(2.0)
                 .child(
                     text("Session Login Autostart")
@@ -265,11 +277,11 @@ fn header_toolbar_row(state: &SettingsState, look: &KylverLook) -> El {
                 .child(
                     text("Manage XDG autostart .desktop applications launched when you sign in.")
                         .font(row_desc_font(look))
-                        .color(c.text_muted),
+                        .color(c.text_muted)
+                        .wrap(),
                 ),
         )
-        .child(badge_pill(look, summary, BadgeTone::Accent))
-        .child(add_btn)
+        .child(controls)
 }
 
 fn add_startup_app_card(
@@ -506,16 +518,25 @@ fn autostart_entry_row(look: &KylverLook, entry: &AutostartEntry) -> El {
         .child(look.icon_el(icon, 16.0, icon_color))
         .a11y_hidden();
 
+    let header = row()
+        .grow(1.0)
+        .shrink()
+        .min_w(210.0)
+        .gap(12.0)
+        .items_center()
+        .child(icon_tile)
+        .child(meta_col);
+
     row()
         .key(format!("startup-entry-{}", entry.id))
         .w_full()
         .min_w(0.0)
         .px(18.0)
         .py(12.0)
-        .gap(12.0)
+        .flex_wrap()
+        .gaps(8.0, 12.0)
         .items_center()
-        .child(icon_tile)
-        .child(meta_col)
+        .child(header)
         .child(actions)
 }
 
@@ -534,6 +555,9 @@ fn entry_actions(look: &KylverLook, entry: &AutostartEntry) -> El {
 
     let mut actions = row()
         .gap(10.0)
+        .flex_wrap()
+        .min_w(0.0)
+        .max_w_full()
         .items_center()
         .child(source_pill)
         .child(toggle);
