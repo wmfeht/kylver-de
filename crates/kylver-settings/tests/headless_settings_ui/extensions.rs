@@ -426,3 +426,29 @@ fn layout_management_cards_reload_defaults_and_workspace_assignments() {
     });
     assert_eq!(host.layout_reloads(), 2);
 }
+
+#[test]
+fn layout_empty_state_keeps_reload_button_visible() {
+    let (host, mut rt) = open_page_at_size(SettingsPage::Extensions, (SETTINGS_WIDTH, 1600.0));
+    let _ = rt.update_state(|s, _| {
+        s.layouts.clear();
+        true
+    });
+    step_expect_frame(&mut rt, "extensions layouts empty state");
+
+    let els = rt.runtime().elements();
+    assert!(
+        els.iter()
+            .any(|e| e.key.as_deref() == Some("layouts-empty-state"))
+    );
+    assert!(
+        els.iter()
+            .any(|e| e.key.as_deref() == Some("layouts-reload-button"))
+    );
+    click_control(
+        &mut rt,
+        "layouts-reload-button",
+        "empty state reload layouts button",
+    );
+    assert_eq!(host.layout_reloads(), 1);
+}

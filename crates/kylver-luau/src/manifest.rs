@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     error::LuauError,
-    ext_manifest::{SettingFieldSchema, validate_settings_schema},
+    ext_manifest::{SettingFieldKind, SettingFieldSchema, validate_settings_schema},
 };
 
 /// Category of `.luau` plugin loaded by `kylver-de`.
@@ -186,6 +186,22 @@ impl PluginManifest {
             });
         }
         validate_settings_schema(&self.id, &self.settings_schema)?;
+        if self.kind == PluginKind::Layout {
+            for field in &self.settings_schema {
+                if matches!(
+                    field.kind,
+                    SettingFieldKind::StringList | SettingFieldKind::ObjectList { .. }
+                ) {
+                    return Err(LuauError::InvalidManifest {
+                        id: self.id.clone(),
+                        message: format!(
+                            "layout settings_schema field `{}` does not support list kinds",
+                            field.key
+                        ),
+                    });
+                }
+            }
+        }
         Ok(())
     }
 
@@ -199,5 +215,40 @@ impl PluginManifest {
     #[must_use]
     pub fn entry_path(&self, plugin_dir: &Path) -> PathBuf {
         plugin_dir.join(&self.entry)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn layout_manifest(schema_toml: &str) -> Result<PluginManifest, LuauError> {
+        let raw = format!(
+            "id = \"test.layout\"\nname = \"Test Layout\"\nkind = \"layout\"\n\n{schema_toml}"
+        );
+        let manifest: PluginManifest = toml::from_str(&raw).expect("parse manifest");
+        manifest.validate()?;
+        Ok(manifest)
+    }
+
+    #[test]
+    fn layout_manifest_rejects_list_settings_schema_kinds() {
+        let string_list = layout_manifest(
+            "[[settings_schema]]\nkey = \"tags\"\nlabel = \"Tags\"\ntype = \"string_list\"\n",
+        );
+        assert!(string_list.is_err());
+
+        let object_list = layout_manifest(
+            "[[settings_schema]]\nkey = \"rules\"\nlabel = \"Rules\"\ntype = \"object_list\"\n[[settings_schema.item_fields]]\nkey = \"name\"\nlabel = \"Name\"\ntype = \"string\"\n",
+        );
+        assert!(object_list.is_err());
+    }
+
+    #[test]
+    fn layout_manifest_accepts_scalar_settings_schema_kinds() {
+        let scalar = layout_manifest(
+            "[[settings_schema]]\nkey = \"ratio\"\nlabel = \"Ratio\"\ntype = \"float\"\nmin = 0.1\nmax = 0.9\n\n[[settings_schema]]\nkey = \"enabled\"\nlabel = \"Enabled\"\ntype = \"bool\"\n",
+        );
+        assert!(scalar.is_ok());
     }
 }

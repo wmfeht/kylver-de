@@ -71,7 +71,7 @@ impl SchemaFormTarget {
         match self {
             Self::Extension(id) => state.add_extension_string_list_item(id, key, raw_item),
             Self::SyncTarget(id) => state.add_sync_target_string_list_item(id, key, raw_item),
-            Self::Layout(id) => state.add_layout_string_list_item(id, key, raw_item),
+            Self::Layout(_) => {}
         }
     }
 
@@ -79,7 +79,7 @@ impl SchemaFormTarget {
         match self {
             Self::Extension(id) => state.remove_extension_string_list_item(id, key, index),
             Self::SyncTarget(id) => state.remove_sync_target_string_list_item(id, key, index),
-            Self::Layout(id) => state.remove_layout_string_list_item(id, key, index),
+            Self::Layout(_) => {}
         }
     }
 

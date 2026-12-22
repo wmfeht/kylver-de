@@ -132,3 +132,133 @@ fn live_host_discovers_bundled_and_user_layouts_updates_defaults_and_persists_wo
     );
     assert!(!loaded.workspaces.contains_key(&3));
 }
+
+#[test]
+fn bundled_layout_roots_match_layered_precedence_and_exclude_user_root() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let sys_share = tmp.path().join("sys/share");
+    let data_home = tmp.path().join("data");
+    let exe_dir = tmp.path().join("repo/target/debug");
+    let cwd = tmp.path().join("cwd");
+    let env_dir = tmp.path().join("env-layouts");
+    let config_home = tmp.path().join("config");
+    let user_root = config_home.join("kylver/layouts");
+
+    let env = XdgEnv {
+        home: Some(tmp.path().to_path_buf()),
+        xdg_config_home: Some(config_home),
+        xdg_data_home: Some(data_home.clone()),
+        xdg_data_dirs: Some(sys_share.display().to_string()),
+        exe_dir: Some(exe_dir),
+        cwd: Some(cwd.clone()),
+        ..XdgEnv::default()
+    };
+
+    let roots = crate::host::live::layouts::bundled_layout_roots_with(
+        &env,
+        Some(&env_dir),
+        true,
+        &user_root,
+    );
+    assert_eq!(
+        roots,
+        vec![
+            sys_share.join("kylver/layouts"),
+            tmp.path().join("repo/target/share/kylver/layouts"),
+            data_home.join("kylver/layouts"),
+            tmp.path().join("repo/layouts"),
+            cwd.join("layouts"),
+            env_dir,
+        ]
+    );
+    assert!(!roots.contains(&user_root));
+}
+
+#[test]
+fn update_layout_default_rejects_arrays_before_copying_bundled_layout() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    write_fixture_layouts(tmp.path());
+
+    let sock_path = tmp.path().join("unused.sock");
+    let host = isolated_host_with_xdg(&tmp, sock_path);
+    let user_master_dir = tmp.path().join("config/layouts/master");
+    assert!(!user_master_dir.exists());
+
+    let err = host
+        .update_layout_default("kylver.master", "tags", json!(["a", "b"]))
+        .expect_err("array default must be rejected");
+    assert!(err.contains("only support bool, number, or string"));
+    assert!(
+        !user_master_dir.exists(),
+        "rejected default update must not materialize a copy-on-edit directory"
+    );
+}
+
+fn spawn_mock_ipc_only_server(sock_path: &Path, bundled_dir: std::path::PathBuf) -> JoinHandle<()> {
+    let listener = UnixListener::bind(sock_path).expect("bind mock socket");
+    thread::spawn(move || {
+        let Ok((mut stream, _)) = listener.accept() else {
+            return;
+        };
+        let req = read_request(&stream).expect("read request");
+        let resp = match req {
+            ControlRequest::LayoutList => ControlResponse::ok_data(
+                "layouts",
+                json!({
+                    "layouts": ["kylver.ipc-with-dir", "kylver.ipc-no-dir"],
+                    "active": "kylver.ipc-with-dir",
+                    "entries": [
+                        {
+                            "id": "kylver.ipc-with-dir",
+                            "name": "IPC With Dir",
+                            "version": "1.0.0",
+                            "entry": "layout.luau",
+                            "dir": bundled_dir,
+                            "is_user_dir": false,
+                        },
+                        {
+                            "id": "kylver.ipc-no-dir",
+                            "name": "IPC No Dir",
+                            "version": "1.0.0",
+                            "entry": "layout.luau",
+                            "is_user_dir": false,
+                        },
+                    ],
+                }),
+            ),
+            other => ControlResponse::err(format!("unexpected: {other:?}")),
+        };
+        write_response(&mut stream, &resp).expect("write response");
+    })
+}
+
+#[test]
+fn ipc_only_layouts_use_bundled_plugin_target_only_when_dir_exists() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let extra_bundled = tmp.path().join("extra/ipc-layout");
+    fs::create_dir_all(&extra_bundled).expect("mkdir extra bundled");
+
+    let sock_path = tmp.path().join("mock-ipc-only.sock");
+    let server = spawn_mock_ipc_only_server(&sock_path, extra_bundled.clone());
+    let host = isolated_host_with_xdg(&tmp, sock_path);
+
+    let layouts = host.list_layouts();
+    server.join().expect("server join");
+
+    let with_dir = layouts
+        .iter()
+        .find(|l| l.id == "kylver.ipc-with-dir")
+        .expect("with_dir entry");
+    assert!(with_dir.is_bundled);
+    assert!(matches!(
+        &with_dir.manifest_target,
+        EditorTarget::BundledPlugin { bundled_dir, .. } if bundled_dir == &extra_bundled
+    ));
+
+    let no_dir = layouts
+        .iter()
+        .find(|l| l.id == "kylver.ipc-no-dir")
+        .expect("no_dir entry");
+    assert!(!no_dir.is_bundled);
+    assert!(matches!(no_dir.manifest_target, EditorTarget::File(_)));
+}

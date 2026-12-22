@@ -37,6 +37,7 @@ fn layout_reload_discovers_newly_created_user_layout_and_returns_metadata() {
         None,
     )
     .expect("init KylverState");
+    state.workspace_layouts_path = Some(tmp.path().join("layouts.toml"));
 
     write_custom_layout(&layouts_dir);
 
@@ -74,5 +75,12 @@ fn layout_reload_discovers_newly_created_user_layout_and_returns_metadata() {
     assert_eq!(custom["icon"], "layout-grid");
     assert_eq!(custom["focus_policy"], "click");
     assert_eq!(custom["description"], "Test custom grid layout.");
+    assert_eq!(custom["is_user_dir"], true);
     assert_eq!(custom["defaults"]["gap_scale"], json!(1.5));
+    let dir = custom["dir"].as_str().expect("layout dir string");
+    assert_eq!(
+        Path::new(dir),
+        layouts_dir.join("test-grid"),
+        "expected plugin dir in entry metadata"
+    );
 }

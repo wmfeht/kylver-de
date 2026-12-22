@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 
 use kylver_kit::{IconName, KylverLook};
 use kylver_luau::{DefaultValue, FocusPolicy, SettingFieldSchema};
+use kylver_services::EditorTarget;
 use rune::{El, col, row, text};
 use serde_json::Value;
 
@@ -69,19 +70,22 @@ pub(super) fn layouts_list_section(
     if visible.is_empty() {
         return group_card(
             look,
-            vec![Some(
-                row()
-                    .key("layouts-empty-state")
-                    .w_full()
-                    .px(18.0)
-                    .py(18.0)
-                    .child(
-                        text("No layout plugins found. Place custom layouts in ~/.config/kylver/layouts/ and click Reload Layouts.")
-                            .font(row_desc_font(look))
-                            .color(look.kit.c.text_muted)
-                            .wrap(),
-                    ),
-            )],
+            vec![
+                Some(reload_layouts_row(look)),
+                Some(
+                    row()
+                        .key("layouts-empty-state")
+                        .w_full()
+                        .px(18.0)
+                        .py(18.0)
+                        .child(
+                            text("No layout plugins found. Place custom layouts in ~/.config/kylver/layouts/ and click Reload Layouts.")
+                                .font(row_desc_font(look))
+                                .color(look.kit.c.text_muted)
+                                .wrap(),
+                        ),
+                ),
+            ],
         );
     }
 
@@ -258,6 +262,7 @@ fn layout_header(
             }),
     );
 
+    header = header.child(badge_pill(look, layout.id.clone(), BadgeTone::Muted));
     if !layout.version.trim().is_empty() {
         header = header.child(badge_pill(
             look,
@@ -358,10 +363,12 @@ fn layout_file_actions_row(look: &KylverLook, layout: &LayoutPluginSummary) -> E
         .child(edit_script)
         .child(edit_manifest);
     let files_key = format!("layouts-files-{}", layout.id);
-    let desc = if layout.is_bundled && !layout.is_override {
+    let has_copy_on_edit = matches!(layout.manifest_target, EditorTarget::BundledPlugin { .. })
+        || matches!(layout.script_target, EditorTarget::BundledPlugin { .. });
+    let desc = if has_copy_on_edit {
         "Bundled layout files are copied into ~/.config/kylver/layouts/ on edit."
     } else {
-        "Opens user layout plugin files directly in your configured editor."
+        "Opens layout plugin files directly in your configured editor."
     };
     option_row(
         look,

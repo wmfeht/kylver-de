@@ -11,7 +11,7 @@ use kylver_luau::{
 };
 use kylver_protocol::ipc::{ControlRequest, ControlResponse};
 use kylver_services::{EditorTarget, prepare_editor_target};
-use kylver_tokens::{XdgEnv, kylver_data_dirs};
+use kylver_tokens::{XdgEnv, kylver_layered_asset_dirs};
 use serde_json::Value;
 
 use crate::host::{HostResult, LayoutPluginSummary, LiveSettingsHost, format_theme_display_name};
@@ -34,7 +34,7 @@ pub(in crate::host) fn list_layouts(host: &LiveSettingsHost) -> Vec<LayoutPlugin
     let user_root = host.config_root().join("layouts");
     let mut map: BTreeMap<String, DiscoveredLayout> = BTreeMap::new();
 
-    for root in bundled_layout_roots(host) {
+    for root in bundled_layout_roots(host, &user_root) {
         collect_manifests(&root, false, &mut map);
     }
     collect_manifests(&user_root, true, &mut map);
@@ -97,13 +97,14 @@ pub(in crate::host) fn update_layout_default(
     if trimmed_key.is_empty() {
         return Err("Layout default key must not be empty".to_owned());
     }
+    let toml_val = json_to_toml(&value)?;
     let summary = list_layouts(host)
         .into_iter()
         .find(|entry| entry.id == id)
         .ok_or_else(|| format!("Layout plugin `{id}` not found"))?;
     let (manifest_path, _) = prepare_editor_target(&summary.manifest_target)
         .map_err(|err| format!("Failed to prepare layout manifest: {err}"))?;
-    write_manifest_default(&manifest_path, trimmed_key, &value)?;
+    write_manifest_default(&manifest_path, trimmed_key, toml_val)?;
     let _ = reload_layouts(host);
     Ok(())
 }
@@ -114,23 +115,34 @@ fn layouts_config_path(host: &LiveSettingsHost) -> PathBuf {
         .unwrap_or_else(|| host.config_root().join("layouts.toml"))
 }
 
-fn bundled_layout_roots(host: &LiveSettingsHost) -> Vec<PathBuf> {
-    let mut roots = Vec::new();
+fn bundled_layout_roots(host: &LiveSettingsHost, user_root: &Path) -> Vec<PathBuf> {
     if let Some(xdg) = &host.service_paths.xdg_env {
-        roots.extend(kylver_data_dirs(xdg, "layouts"));
+        bundled_layout_roots_with(xdg, None, !host.isolated_paths, user_root)
     } else if !host.isolated_paths {
-        roots.extend(kylver_data_dirs(&XdgEnv::from_env(), "layouts"));
-        if let Ok(env_dir) = std::env::var("KYLVER_LAYOUTS_DIR")
-            && !env_dir.trim().is_empty()
-        {
-            roots.push(PathBuf::from(env_dir));
-        }
-        let repo_dir = PathBuf::from("layouts");
-        if repo_dir.is_dir() {
-            roots.push(repo_dir);
-        }
+        let env = XdgEnv::from_env();
+        let env_dir = std::env::var_os("KYLVER_LAYOUTS_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        bundled_layout_roots_with(&env, env_dir.as_deref(), true, user_root)
+    } else {
+        Vec::new()
     }
-    roots
+}
+
+pub(in crate::host) fn bundled_layout_roots_with(
+    env: &XdgEnv,
+    env_dir: Option<&Path>,
+    include_dev_tree: bool,
+    user_root: &Path,
+) -> Vec<PathBuf> {
+    let canon_user = fs::canonicalize(user_root).unwrap_or_else(|_| user_root.to_path_buf());
+    kylver_layered_asset_dirs(env, "layouts", env_dir, None, include_dev_tree)
+        .into_iter()
+        .filter(|root| {
+            let canon_root = fs::canonicalize(root).unwrap_or_else(|_| root.clone());
+            canon_root != canon_user
+        })
+        .collect()
 }
 
 fn collect_manifests(root: &Path, is_user: bool, out: &mut BTreeMap<String, DiscoveredLayout>) {
@@ -274,11 +286,24 @@ fn summary_from_ipc_entry(id: &str, item: &Value, user_root: &Path) -> LayoutPlu
         .filter(|s| !s.trim().is_empty())
         .unwrap_or("layout.luau")
         .to_owned();
-    let user_dir = user_root.join(slug);
     let is_user_dir = item
         .get("is_user_dir")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let ipc_dir = item
+        .get("dir")
+        .and_then(Value::as_str)
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir());
+    let bundled_dir = if is_user_dir { None } else { ipc_dir.clone() };
+    let user_dir = if is_user_dir {
+        ipc_dir.unwrap_or_else(|| user_root.join(slug))
+    } else {
+        user_root.join(slug)
+    };
+    let manifest_target =
+        editor_target_for_file(bundled_dir.as_deref(), &user_dir, "manifest.toml");
+    let script_target = editor_target_for_file(bundled_dir.as_deref(), &user_dir, &entry_file);
     let focus_policy = item
         .get("focus_policy")
         .and_then(|v| serde_json::from_value::<FocusPolicy>(v.clone()).ok())
@@ -313,10 +338,10 @@ fn summary_from_ipc_entry(id: &str, item: &Value, user_root: &Path) -> LayoutPlu
             .to_owned(),
         icon: item.get("icon").and_then(Value::as_str).map(str::to_owned),
         focus_policy,
-        is_bundled: !is_user_dir,
+        is_bundled: bundled_dir.is_some(),
         is_override: false,
-        manifest_target: EditorTarget::File(user_dir.join("manifest.toml")),
-        script_target: EditorTarget::File(user_dir.join(&entry_file)),
+        manifest_target,
+        script_target,
         entry_file,
         defaults,
         settings_schema,
@@ -337,7 +362,7 @@ fn fallback_summary(id: &str, user_root: &Path) -> LayoutPluginSummary {
         } else {
             FocusPolicy::Hover
         },
-        is_bundled: id.starts_with("kylver."),
+        is_bundled: false,
         is_override: false,
         entry_file: "layout.luau".to_owned(),
         manifest_target: EditorTarget::File(user_dir.join("manifest.toml")),
@@ -360,7 +385,7 @@ fn sort_summaries(mut list: Vec<LayoutPluginSummary>) -> Vec<LayoutPluginSummary
     list
 }
 
-fn write_manifest_default(path: &Path, key: &str, value: &Value) -> HostResult {
+fn write_manifest_default(path: &Path, key: &str, toml_val: toml::Value) -> HostResult {
     let raw = fs::read_to_string(path)
         .map_err(|err| format!("Failed to read {}: {err}", path.display()))?;
     let mut doc: toml::Value =
@@ -377,7 +402,6 @@ fn write_manifest_default(path: &Path, key: &str, value: &Value) -> HostResult {
             path.display()
         ));
     };
-    let toml_val = json_to_toml(value)?;
     defaults_table.insert(key.to_owned(), toml_val);
     let rendered = toml::to_string_pretty(&doc)
         .map_err(|err| format!("Failed to serialize {}: {err}", path.display()))?;

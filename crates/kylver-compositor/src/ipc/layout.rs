@@ -58,10 +58,7 @@ fn layout_entries(state: &KylverState) -> Vec<serde_json::Value> {
         .as_deref()
         .and_then(std::path::Path::parent)
         .map(|d| d.join("layouts"))
-        .or_else(|| {
-            kylver_luau::default_layouts_config_path()
-                .and_then(|p| p.parent().map(|d| d.join("layouts")))
-        });
+        .map(|p| std::fs::canonicalize(&p).unwrap_or(p));
     state
         .core
         .available_layouts()
@@ -71,7 +68,11 @@ fn layout_entries(state: &KylverState) -> Vec<serde_json::Value> {
             let dir = state.layout_registry.dir_for(id);
             let is_user_dir = dir
                 .zip(user_root.as_deref())
-                .is_some_and(|(plugin_dir, root)| plugin_dir.starts_with(root));
+                .is_some_and(|(plugin_dir, root)| {
+                    let canon_dir =
+                        std::fs::canonicalize(plugin_dir).unwrap_or_else(|_| plugin_dir.to_owned());
+                    canon_dir.starts_with(root)
+                });
             json!({
                 "id": id,
                 "name": manifest.map_or_else(|| id.clone(), |m| m.name.clone()),
@@ -80,6 +81,7 @@ fn layout_entries(state: &KylverState) -> Vec<serde_json::Value> {
                 "icon": manifest.and_then(|m| m.icon.as_deref()),
                 "focus_policy": state.layout_registry.focus_policy_for(id),
                 "entry": manifest.map_or("layout.luau", |m| m.entry.as_str()),
+                "dir": dir,
                 "is_user_dir": is_user_dir,
                 "defaults": manifest.map(|m| &m.defaults),
                 "settings_schema": manifest.map(|m| &m.settings_schema),

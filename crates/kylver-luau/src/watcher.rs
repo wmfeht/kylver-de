@@ -167,10 +167,28 @@ fn record_root(root: PathBuf, watched_roots: &mut Vec<PathBuf>, pending: &mut Ve
 }
 
 fn normalize_root(root: PathBuf) -> PathBuf {
-    if root.is_absolute() {
-        return root;
+    let abs = if root.is_absolute() {
+        root
+    } else {
+        std::env::current_dir().map_or(root.clone(), |cwd| cwd.join(root))
+    };
+    let mut tail = Vec::new();
+    let mut cursor = abs.as_path();
+    while !cursor.exists() {
+        let Some(name) = cursor.file_name() else {
+            return abs;
+        };
+        tail.push(name);
+        let Some(parent) = cursor.parent() else {
+            return abs;
+        };
+        cursor = parent;
     }
-    std::env::current_dir().map_or(root.clone(), |cwd| cwd.join(root))
+    let mut resolved = std::fs::canonicalize(cursor).unwrap_or_else(|_| cursor.to_path_buf());
+    for part in tail.into_iter().rev() {
+        resolved.push(part);
+    }
+    resolved
 }
 
 fn nearest_existing_ancestor(path: &Path) -> Option<&Path> {
@@ -232,6 +250,17 @@ mod tests {
         false
     }
 
+    fn wait_for_poll(watcher: &PluginWatcher, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if watcher.poll_changed() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        false
+    }
+
     #[test]
     fn watches_missing_plugin_root_once_created() {
         let tmp = tempfile::TempDir::new().expect("tempdir");
@@ -241,6 +270,11 @@ mod tests {
 
         let plugin_dir = missing.join("custom");
         std::fs::create_dir_all(&plugin_dir).expect("create nested plugin dir");
+        assert!(
+            wait_for_poll(&watcher, Duration::from_secs(2)),
+            "expected parent watch to emit reload event when missing root is created"
+        );
+
         std::fs::write(plugin_dir.join("manifest.toml"), "id = \"user.custom\"\n")
             .expect("write manifest");
         std::fs::write(plugin_dir.join("layout.luau"), "return {}\n").expect("write script");
@@ -259,6 +293,28 @@ mod tests {
             wait_for_change(&mut watcher, Duration::from_secs(2)),
             "expected edit inside newly attached root to trigger reload"
         );
+    }
+
+    #[test]
+    fn normalize_root_canonicalizes_symlinked_ancestor_prefix() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let real_home = tmp.path().join("real-home");
+        std::fs::create_dir_all(&real_home).expect("create real home");
+        let link_home = tmp.path().join("link-home");
+        std::os::unix::fs::symlink(&real_home, &link_home).expect("symlink home");
+
+        let via_link = link_home.join(".config/kylver/layouts");
+        let normalized = normalize_root(via_link);
+        let expected = std::fs::canonicalize(&real_home)
+            .expect("canonical real home")
+            .join(".config/kylver/layouts");
+        assert_eq!(normalized, expected);
+
+        let pending = Arc::new(Mutex::new(vec![normalized]));
+        assert!(matches_pending_root(
+            expected.parent().expect("parent"),
+            &pending
+        ));
     }
 
     #[test]

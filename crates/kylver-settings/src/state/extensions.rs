@@ -75,31 +75,6 @@ impl SettingsState {
         self.refresh_from_host();
     }
 
-    pub fn add_layout_string_list_item(&mut self, layout_id: &str, key: &str, raw_item: &str) {
-        let Some(edit) = StringListEdit::append(raw_item) else {
-            return;
-        };
-        let current = self
-            .layouts
-            .iter()
-            .find(|l| l.id == layout_id)
-            .and_then(|l| l.default_json(key));
-        if let Some(updated) = edit.apply(current.as_ref()) {
-            self.update_layout_default(layout_id, key, updated);
-        }
-    }
-
-    pub fn remove_layout_string_list_item(&mut self, layout_id: &str, key: &str, index: usize) {
-        let current = self
-            .layouts
-            .iter()
-            .find(|l| l.id == layout_id)
-            .and_then(|l| l.default_json(key));
-        if let Some(updated) = StringListEdit::Remove(index).apply(current.as_ref()) {
-            self.update_layout_default(layout_id, key, updated);
-        }
-    }
-
     /// Reloads `.luau` window decoration packs on the compositor.
     pub fn reload_decorations(&mut self) {
         self.record_host_result(

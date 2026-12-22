@@ -76,19 +76,8 @@ fn dispatch_unlocked(state: &mut KylverState, request: ControlRequest) -> Dispat
             action,
             route,
             item_id,
-        } => {
-            let msg = format!("Dispatched launcher {}", action.as_str());
-            shell::dispatch_panel(state, msg, |s| {
-                s.send_launcher_command(
-                    action.as_str(),
-                    route.as_deref().or(item_id.as_deref()).unwrap_or(""),
-                );
-            })
-        }
-        Bar { action } => {
-            let msg = format!("Dispatched bar {}", action.as_str());
-            shell::dispatch_panel(state, msg, |s| s.send_bar_command(action.as_str()))
-        }
+        } => dispatch_launcher(state, action.as_str(), route.as_deref(), item_id.as_deref()),
+        Bar { action } => dispatch_bar(state, action.as_str()),
         ShellList => query::panels(state),
         ShellShow { id } => return shell::relay(state, &id, "show", &[]),
         ShellHide { id } => return shell::relay(state, &id, "hide", &[]),
@@ -116,4 +105,21 @@ fn dispatch_unlocked(state: &mut KylverState, request: ControlRequest) -> Dispat
         }
     };
     DispatchOutcome::Immediate(response)
+}
+
+fn dispatch_launcher(
+    state: &mut KylverState,
+    action: &str,
+    route: Option<&str>,
+    item_id: Option<&str>,
+) -> ControlResponse {
+    let msg = format!("Dispatched launcher {action}");
+    shell::dispatch_panel(state, msg, |s| {
+        s.send_launcher_command(action, route.or(item_id).unwrap_or(""));
+    })
+}
+
+fn dispatch_bar(state: &mut KylverState, action: &str) -> ControlResponse {
+    let msg = format!("Dispatched bar {action}");
+    shell::dispatch_panel(state, msg, |s| s.send_bar_command(action))
 }
