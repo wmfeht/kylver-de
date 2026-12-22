@@ -38,7 +38,10 @@ zbus.workspace = true
 
 [dev-dependencies]
 bytemuck.workspace = true
+kylver-broker = { version = "0.1.0", path = "../kylver-broker" }
 kylver-protocol = { workspace = true, features = ["client", "server"] }
+kylver-shell-core.workspace = true
+kylver-shell-harness = { version = "0.1.0", path = "../kylver-shell-harness" }
 rustix.workspace = true
 tempfile.workspace = true
 wayland-client.workspace = true
