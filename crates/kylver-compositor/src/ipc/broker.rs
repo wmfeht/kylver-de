@@ -2,6 +2,7 @@
 
 mod scene;
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
 use std::os::fd::{AsFd, OwnedFd};
@@ -56,13 +57,18 @@ enum Escape {
     Interrupted,
 }
 
+#[derive(Default)]
+struct Keyboard {
+    super_keys: [bool; 2],
+    escape: Escape,
+}
+
 pub(super) struct BrokerProbe {
     ready: Endpoint,
     scene: Option<Endpoint>,
     executable: TrustedExecutable,
     channel: scene::Channel,
-    super_keys: [bool; 2],
-    escape: Escape,
+    keyboards: HashMap<String, Keyboard>,
 }
 
 impl BrokerProbe {
@@ -72,8 +78,7 @@ impl BrokerProbe {
             ready: Endpoint::bind(readiness_path(control))?,
             scene: Endpoint::bind(path(control)),
             channel: scene::Channel::default(),
-            super_keys: [false; 2],
-            escape: Escape::Up,
+            keyboards: HashMap::new(),
         })
     }
 
@@ -86,11 +91,18 @@ impl BrokerProbe {
     }
 
     pub(super) fn suspend(&mut self, state: &KylverState) {
-        self.super_keys = [false; 2];
-        // Focus loss may produce a synthetic release, or no release at all.
-        if matches!(self.escape, Escape::Consumed) {
-            self.escape = Escape::Interrupted;
+        for keyboard in self.keyboards.values_mut() {
+            keyboard.super_keys = [false; 2];
+            // Focus loss may produce a synthetic release, or no release at all.
+            if matches!(keyboard.escape, Escape::Consumed) {
+                keyboard.escape = Escape::Interrupted;
+            }
         }
+        self.channel.cancel(state);
+    }
+
+    pub(super) fn remove_keyboard(&mut self, state: &KylverState, id: &str) {
+        self.keyboards.remove(id);
         self.channel.cancel(state);
     }
 
@@ -99,24 +111,38 @@ impl BrokerProbe {
         state: &KylverState,
         key: Keycode,
         transition: KeyState,
+        keyboard: impl FnOnce() -> String,
     ) -> bool {
         // Use physical evdev keys, independent of the client keymap and virtual modifiers.
         const ESC: u32 = 1;
         const LEFT_META: u32 = 125;
         const RIGHT_META: u32 = 126;
-        let pressed = transition == KeyState::Pressed;
-        match key.raw().saturating_sub(8) {
-            LEFT_META => self.super_keys[0] = pressed,
-            RIGHT_META => self.super_keys[1] = pressed,
-            ESC if !pressed => return !matches!(std::mem::take(&mut self.escape), Escape::Up),
-            ESC if matches!(self.escape, Escape::Consumed) => return true,
-            ESC if self.super_keys.contains(&true) && self.channel.cancel(state) => {
-                self.escape = Escape::Consumed;
-                return true;
+        let code = key.raw().saturating_sub(8);
+        match code {
+            LEFT_META | RIGHT_META => {
+                let held = &mut self.keyboards.entry(keyboard()).or_default().super_keys;
+                held[usize::from(code == RIGHT_META)] = transition == KeyState::Pressed;
+                false
             }
-            ESC => self.escape = Escape::Up,
-            _ => {}
+            ESC => self.escape(state, keyboard(), transition),
+            _ => false,
         }
+    }
+
+    fn escape(&mut self, state: &KylverState, id: String, transition: KeyState) -> bool {
+        let super_held = self
+            .keyboards
+            .values()
+            .any(|k| k.super_keys.contains(&true));
+        let escape = &mut self.keyboards.entry(id).or_default().escape;
+        if transition == KeyState::Released {
+            return !matches!(std::mem::take(escape), Escape::Up);
+        }
+        if super_held && self.channel.cancel(state) || matches!(escape, Escape::Consumed) {
+            *escape = Escape::Consumed;
+            return true;
+        }
+        *escape = Escape::Up;
         false
     }
 

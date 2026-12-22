@@ -272,6 +272,53 @@ mod stop {
     }
 
     #[test]
+    fn broker_scene_stop_tracks_super_and_escape_per_keyboard() {
+        use smithay::backend::input::KeyState;
+        let mut scene = Scene::new();
+        let peer = scene.subscribe();
+        let mut send = |keyboard: &str, code: u32, transition| {
+            scene
+                .server
+                .intercept_broker_key(&scene.state, (code + 8).into(), transition, || {
+                    keyboard.to_owned()
+                })
+        };
+        const SUPER: u32 = 125;
+        const ESC: u32 = 1;
+        assert!(!send("event1", SUPER, KeyState::Pressed));
+        assert!(!send("event2", SUPER, KeyState::Pressed));
+        assert!(!send("event1", SUPER, KeyState::Released));
+        assert!(send("event2", ESC, KeyState::Pressed));
+        revoked(peer);
+        assert!(!send("event1", ESC, KeyState::Pressed));
+        assert!(!send("event1", ESC, KeyState::Released));
+        assert!(send("event2", ESC, KeyState::Released));
+        assert!(!send("event2", SUPER, KeyState::Released));
+        assert!(!send("event2", ESC, KeyState::Pressed));
+        assert!(!send("event2", ESC, KeyState::Released));
+    }
+
+    #[test]
+    fn broker_scene_stop_forgets_removed_keyboard_before_id_reuse() {
+        use crate::backend::nested::{NestedInputBackend, NestedInputDevice};
+        use smithay::backend::input::InputEvent;
+
+        let mut scene = Scene::new();
+        let peer = scene.subscribe();
+        assert!(!key(&mut scene, SuperLeft, Pressed));
+        let removed = InputEvent::<NestedInputBackend>::DeviceRemoved {
+            device: NestedInputDevice,
+        };
+        assert!(!scene.server.intercept_broker_stop(&scene.state, &removed));
+        revoked(peer);
+
+        let _fresh = scene.subscribe();
+        assert!(!key(&mut scene, Escape, Pressed));
+        assert!(!key(&mut scene, Escape, Released));
+        assert!(scene.server.has_active_io());
+    }
+
+    #[test]
     fn broker_scene_stop_revokes_watch_before_next_poll_and_swallows_release() {
         let mut scene = Scene::new();
         let peer = scene.subscribe();
