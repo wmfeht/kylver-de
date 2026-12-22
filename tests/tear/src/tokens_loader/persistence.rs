@@ -9,7 +9,7 @@ use std::fs;
 use tear_host::Choice;
 
 impl TokensApp {
-    fn check_corrupt_write(&mut self, res: Result<(), TokenError>) {
+    pub(super) fn check_corrupt_write(&mut self, res: Result<(), TokenError>) {
         if !matches!(res, Err(TokenError::InvalidToml(_))) {
             self.err = Some((
                 "corrupt-toml-persist-fails".to_owned(),
