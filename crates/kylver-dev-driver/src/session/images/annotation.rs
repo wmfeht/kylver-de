@@ -66,9 +66,16 @@ impl Annotation {
     }
 }
 
+#[derive(Clone)]
+struct Projection {
+    native: [u32; 4],
+    preview: [u32; 4],
+}
+
 impl Capture {
-    fn project(&self, rect: [f32; 4], scale: f64) -> Option<[u32; 4]> {
-        let mut bounds = [0; 4];
+    fn project(&self, rect: [f32; 4], scale: f64) -> Option<Projection> {
+        let mut native = [0; 4];
+        let mut preview = [0; 4];
         for (i, size) in [self.native.width(), self.native.height()]
             .into_iter()
             .enumerate()
@@ -81,17 +88,20 @@ impl Capture {
             if left >= right {
                 return None;
             }
-            bounds[i] = left;
-            bounds[i + 2] = right - left;
+            preview[i] = left;
+            preview[i + 2] = right - left;
+            // A visible outline rounds out, but only fully covered native pixels may be shared.
+            native[i] = start.ceil() as u32;
+            native[i + 2] = (end.min(f64::from(size)).floor() as u32).saturating_sub(native[i]);
         }
-        Some(bounds)
+        Some(Projection { native, preview })
     }
 }
 
 #[derive(Clone)]
 struct Mark {
     target: String,
-    bounds: [u32; 4],
+    bounds: Projection,
     control: Value,
 }
 
@@ -109,7 +119,7 @@ impl Mark {
             } else {
                 Vec::new()
             },
-            bounds_px: self.bounds,
+            bounds_px: self.bounds.preview,
             actions: self.control["actions"]
                 .as_array()
                 .into_iter()
@@ -125,7 +135,7 @@ impl Mark {
         capture.targets.push(self.target);
         let index = capture.targets.len();
         self.control["mark"] = json!(index);
-        draw(image, self.bounds, index);
+        draw(image, self.bounds.preview, index);
         self.control
     }
 }
@@ -145,12 +155,24 @@ fn ranked(marks: &[Mark], ranking: Ranking) -> Vec<Mark> {
         .collect()
 }
 
-fn masked_crop(image: &RgbaImage, marks: &[Mark]) -> Option<String> {
+fn masked_image(image: &RgbaImage, regions: impl Iterator<Item = [u32; 4]>) -> RgbaImage {
     let mut masked = RgbaImage::new(image.width(), image.height());
-    for mark in marks {
-        let [x, y, w, h] = mark.bounds;
-        let region = imageops::crop_imm(image, x, y, w, h).to_image();
-        imageops::replace(&mut masked, &region, x.into(), y.into());
+    for [x, y, w, h] in regions {
+        if w != 0 && h != 0 {
+            let region = imageops::crop_imm(image, x, y, w, h);
+            imageops::replace(&mut masked, &*region, x.into(), y.into());
+        }
+    }
+    masked
+}
+
+fn masked_crop(capture: &Capture, marks: &[Mark]) -> Option<String> {
+    let mut masked = masked_image(&capture.native, marks.iter().map(|mark| mark.bounds.native));
+    let [w, h] = capture.preview;
+    if masked.dimensions() != (w, h) {
+        // Resampling must neither import excluded neighbors nor extend beyond the preview marks.
+        let preview = imageops::resize(&masked, w, h, imageops::FilterType::Triangle);
+        masked = masked_image(&preview, marks.iter().map(|mark| mark.bounds.preview));
     }
     let mut png = Cursor::new(Vec::new());
     masked.write_to(&mut png, ImageFormat::Png).ok()?;
@@ -173,7 +195,7 @@ impl Session {
             let result = if self.dry_run || dry_run {
                 Err("dry_run")
             } else {
-                self.adaptive_ranking(capture, image, options, &marks, limit)
+                self.adaptive_ranking(capture, options, &marks, limit)
             };
             match result {
                 Ok(ranking) => {
@@ -199,7 +221,6 @@ impl Session {
     fn adaptive_ranking(
         &mut self,
         capture: &Capture,
-        image: &RgbaImage,
         options: &Annotation,
         marks: &[Mark],
         limit: usize,
@@ -225,7 +246,7 @@ impl Session {
                 .map(|(i, mark)| mark.candidate(i as u32 + 1))
                 .collect(),
             png_base64: if options.send_crop {
-                masked_crop(image, marks)
+                masked_crop(capture, marks)
             } else {
                 None
             },
@@ -283,7 +304,7 @@ impl Session {
                 }
                 break;
             }
-            control["bounds_px"] = json!(bounds);
+            control["bounds_px"] = json!(bounds.preview);
             control["states"] = if element.disabled {
                 json!(["disabled"])
             } else {
@@ -366,6 +387,56 @@ fn draw(image: &mut RgbaImage, [x, y, w, h]: [u32; 4], mark: usize) {
                 {
                     *pixel = INK;
                 }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use super::*;
+
+    fn adaptive_preview(background: Rgba<u8>) -> String {
+        let mut capture = Capture {
+            id: "test".into(),
+            frame_id: 1,
+            revision: 1,
+            created: Instant::now(),
+            native: RgbaImage::from_pixel(15, 11, background),
+            offset: [3, 3],
+            preview: [0, 0],
+            targets: Vec::new(),
+        };
+        for y in 3..9 {
+            for x in 9..15 {
+                capture.native.put_pixel(x, y, Rgba([0, 255, 0, 255]));
+            }
+        }
+        capture.preview_image(Some(7));
+        let bounds = capture.project([8., 4., 4.25, 4.25], 1.5).expect("visible");
+        assert_eq!(bounds.native, [9, 3, 6, 6]);
+        assert_eq!(bounds.preview, [4, 1, 3, 4]);
+        let mark = Mark {
+            target: "button".into(),
+            bounds,
+            control: Value::Null,
+        };
+        masked_crop(&capture, &[mark]).expect("masked preview")
+    }
+
+    #[test]
+    fn adaptive_downsampling_excludes_private_neighbors_before_filtering() {
+        let png = adaptive_preview(Rgba([255, 0, 0, 255]));
+        assert_eq!(png, adaptive_preview(Rgba([0, 0, 255, 255])));
+        let bytes = BASE64_STANDARD.decode(png).expect("base64");
+        let image = image::load_from_memory(&bytes).expect("png").to_rgba8();
+        assert_eq!(image.dimensions(), (7, 5));
+        assert_eq!(image.get_pixel(5, 2).0, [0, 255, 0, 255]);
+        for (x, y, pixel) in image.enumerate_pixels() {
+            if !(4..7).contains(&x) || !(1..5).contains(&y) {
+                assert_eq!(pixel.0, [0; 4]);
             }
         }
     }
