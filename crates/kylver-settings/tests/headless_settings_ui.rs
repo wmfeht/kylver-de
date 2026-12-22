@@ -24,6 +24,8 @@ mod appearance;
 mod bar;
 #[path = "headless_settings_ui/bar_reset.rs"]
 mod bar_reset;
+#[path = "headless_settings_ui/compact_layout.rs"]
+mod compact_layout;
 #[path = "headless_settings_ui/connectivity.rs"]
 mod connectivity;
 #[path = "headless_settings_ui/displays.rs"]

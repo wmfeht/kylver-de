@@ -202,7 +202,14 @@ impl<'a> TextField<'a> {
             },
         );
 
-        row().gap(8.0).items_center().child(box_el).child(apply_btn)
+        row()
+            .gap(8.0)
+            .flex_wrap()
+            .min_w(0.0)
+            .max_w_full()
+            .items_center()
+            .child(box_el)
+            .child(apply_btn)
     }
 
     pub(super) fn live(

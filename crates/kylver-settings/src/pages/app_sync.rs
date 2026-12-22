@@ -405,6 +405,8 @@ fn global_tone_row(state: &SettingsState, look: &KylverLook) -> El {
     let swatch_strip = tone_swatch_strip(look, &state.theme_snapshot.tokens, tone);
     let controls = col()
         .gap(8.0)
+        .min_w(0.0)
+        .max_w_full()
         .items_end()
         .child(tone_strip)
         .child(swatch_strip);
@@ -421,7 +423,10 @@ fn sync_summary_row(state: &SettingsState, look: &KylverLook) -> El {
     );
 
     let controls = row()
-        .gap(8.0)
+        .gaps(6.0, 8.0)
+        .flex_wrap()
+        .min_w(0.0)
+        .max_w_full()
         .items_center()
         .child(action_button(
             look,
@@ -474,7 +479,9 @@ fn tone_swatch_strip(look: &KylverLook, tokens: &SemanticTokens, tone: ThemeTone
         .key("app-sync-tone-swatches")
         .px(10.0)
         .py(6.0)
-        .gap(10.0)
+        .gaps(6.0, 10.0)
+        .flex_wrap()
+        .max_w_full()
         .items_center()
         .radius(look.round(8.0))
         .fill(look.fill.muted)

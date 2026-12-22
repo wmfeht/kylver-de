@@ -213,18 +213,22 @@ fn layout_header(look: &KylverLook, total: usize, add_control: El) -> El {
     row()
         .key("input-xkb-layouts-header")
         .w_full()
+        .min_w(0.0)
         .px(18.0)
         .py(12.0)
-        .gap(look.space.md)
+        .flex_wrap()
+        .gaps(8.0, look.space.md)
         .items_center()
         .child(
             col()
                 .grow(1.0)
-                .min_w(0.0)
+                .shrink()
+                .min_w(250.0)
                 .gap(2.0)
                 .child(
                     row()
                         .gap(look.space.sm)
+                        .flex_wrap()
                         .items_center()
                         .child(
                             text("Keyboard Layouts")
@@ -236,7 +240,8 @@ fn layout_header(look: &KylverLook, total: usize, add_control: El) -> El {
                 .child(
                     text("Ordered XKB layouts applied to the compositor seat.")
                         .font(row_desc_font(look))
-                        .color(c.text_muted),
+                        .color(c.text_muted)
+                        .wrap(),
                 ),
         )
         .child(add_control)
@@ -275,26 +280,13 @@ fn layout_row(
     } else {
         c.icon_muted
     };
-
-    let mut label_cluster = row()
-        .grow(1.0)
-        .min_w(0.0)
-        .gap(look.space.sm)
-        .items_center()
-        .child(look.icon_el(IconName::Keyboard, 15.0, icon_color))
-        .child(
-            text(layout_label)
-                .font(body_font(look))
-                .color(c.text_base)
-                .truncate(),
-        );
-
-    if !slot.variant.is_empty() {
-        label_cluster = label_cluster.child(badge_pill(look, &slot.variant, BadgeTone::Accent));
-    }
+    let label_cluster = layout_row_label(look, icon_color, layout_label, &slot.variant);
 
     let controls = row()
         .gap(6.0)
+        .flex_wrap()
+        .min_w(0.0)
+        .max_w_full()
         .items_center()
         .child(variant_menu)
         .child(up_btn)
@@ -304,12 +296,42 @@ fn layout_row(
     row()
         .key(format!("input-xkb-layout-{idx}-{}", slot.code))
         .w_full()
+        .min_w(0.0)
         .px(18.0)
         .py(10.0)
-        .gap(look.space.md)
+        .flex_wrap()
+        .gaps(8.0, look.space.md)
         .items_center()
         .child(label_cluster)
         .child(controls)
+}
+
+fn layout_row_label(
+    look: &KylverLook,
+    icon_color: rune::Color,
+    label: String,
+    variant: &str,
+) -> El {
+    let mut cluster = row()
+        .grow(1.0)
+        .shrink()
+        .min_w(180.0)
+        .gap(look.space.sm)
+        .items_center()
+        .child(look.icon_el(IconName::Keyboard, 15.0, icon_color))
+        .child(
+            text(label)
+                .font(body_font(look))
+                .color(look.kit.c.text_base)
+                .shrink()
+                .min_w(0.0)
+                .truncate(),
+        );
+
+    if !variant.is_empty() {
+        cluster = cluster.child(badge_pill(look, variant, BadgeTone::Accent));
+    }
+    cluster
 }
 
 fn layout_actions(look: &KylverLook, layout_label: &str, idx: usize, total: usize) -> [El; 3] {

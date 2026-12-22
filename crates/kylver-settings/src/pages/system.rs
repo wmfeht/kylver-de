@@ -198,7 +198,13 @@ fn preferred_editor_row(state: &SettingsState) -> El {
         },
     );
 
-    let mut input_row = row().gap(8.0).items_center().child(field);
+    let mut input_row = row()
+        .gap(8.0)
+        .flex_wrap()
+        .min_w(0.0)
+        .max_w_full()
+        .items_center()
+        .child(field);
     if has_override {
         input_row = input_row.child(icon_button(
             look,
@@ -212,6 +218,8 @@ fn preferred_editor_row(state: &SettingsState) -> El {
 
     let controls = col()
         .gap(6.0)
+        .min_w(0.0)
+        .max_w_full()
         .items_end()
         .child(input_row)
         .child(badge_pill(
@@ -243,13 +251,19 @@ fn ipc_row(state: &SettingsState) -> El {
     };
     let truncated = middle_truncate(&diag.socket_path, 38);
     let controls = row()
-        .gap(10.0)
+        .gaps(6.0, 10.0)
+        .flex_wrap()
+        .min_w(0.0)
+        .max_w_full()
         .items_center()
         .child(
             text(truncated)
                 .key("system-ipc-socket-path")
                 .font(mono_font(look))
-                .color(c.text_muted),
+                .color(c.text_muted)
+                .shrink()
+                .min_w(0.0)
+                .truncate(),
         )
         .child(badge_pill(look, status_label, status_tone));
 
@@ -282,7 +296,10 @@ fn portal_row(state: &SettingsState) -> El {
         .a11y_hidden();
 
     let controls = row()
-        .gap(8.0)
+        .gaps(6.0, 8.0)
+        .flex_wrap()
+        .min_w(0.0)
+        .max_w_full()
         .items_center()
         .child(badge_pill(look, polarity, BadgeTone::Muted))
         .child(swatch)
@@ -309,6 +326,8 @@ fn session_environment_row(look: &KylverLook) -> El {
     let controls = col()
         .key("system-session-env-values")
         .gap(6.0)
+        .min_w(0.0)
+        .max_w_full()
         .items_end()
         .child(env_diag_chip(
             look,
@@ -340,7 +359,9 @@ fn env_diag_chip(look: &KylverLook, key: &str, var_name: &str, value: &str) -> E
         .key(key)
         .px(8.0)
         .py(3.0)
-        .gap(6.0)
+        .gaps(4.0, 6.0)
+        .flex_wrap()
+        .max_w_full()
         .items_center()
         .radius(look.round(6.0))
         .fill(look.fill.muted)
