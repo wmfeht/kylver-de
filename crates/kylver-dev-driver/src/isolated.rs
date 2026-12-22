@@ -43,7 +43,7 @@ impl Drop for Isolated {
 }
 
 impl Isolated {
-    fn spawn(request: HelloRequest) -> Result<Self> {
+    fn spawn(request: HelloRequest, count: usize) -> Result<Self> {
         let worker = env::var_os("XDG_RUNTIME_DIR").context("missing worker runtime")?;
         let runtime = tempfile::Builder::new()
             .prefix("compositor-")
@@ -116,31 +116,34 @@ impl Isolated {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         std::thread::Builder::new().spawn(move || {
             let _ = tx.send(
-                (1..=2)
+                (1..=count)
                     .map(|index| client::spawn(&display, index))
                     .collect::<Result<Vec<_>>>(),
             );
         })?;
         session.clients = rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))??;
-        while session.snapshot().is_ok_and(|s| s.windows.len() < 2) {
+        while session.snapshot().is_ok_and(|s| s.windows.len() < count) {
             ensure!(Instant::now() < deadline, "clients failed to map");
             std::thread::sleep(Duration::from_millis(10));
         }
         ensure!(
-            session.snapshot().is_ok_and(|s| s.windows.len() == 2),
+            session.snapshot().is_ok_and(|s| s.windows.len() == count),
             "missing clients"
         );
         Ok(session)
     }
 
-    pub(crate) fn open(request: HelloRequest) -> Result<(Self, Value), Code> {
+    pub(crate) fn open(request: HelloRequest, clients: u8) -> Result<(Self, Value), Code> {
         if request.version != VERSION {
             return Err(Code::UnsupportedVersion);
         }
         if request.journal {
             return Err(Code::Unsupported);
         }
-        let session = Self::spawn(request).map_err(|err| {
+        if !(2..=4).contains(&clients) {
+            return Err(Code::InvalidArgument);
+        }
+        let session = Self::spawn(request, usize::from(clients)).map_err(|err| {
             eprintln!("isolated compositor: {err:#}");
             Code::Unavailable
         })?;

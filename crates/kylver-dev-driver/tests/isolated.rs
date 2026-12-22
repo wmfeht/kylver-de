@@ -21,7 +21,22 @@ fn isolated_rejects_offline_view_checks() {
 }
 
 #[test]
-fn isolated_compositor_round_trip() {
+fn isolated_clients_reject_invalid_counts_and_offline_hosts() {
+    for args in [
+        &["--stdio", "--isolated", "--clients", "1"][..],
+        &["--stdio", "--isolated", "--clients", "5"],
+        &["--stdio", "--clients", "2"],
+        &["--clients", "3", "--check-views"],
+        &["--clients", "3", "--list", "unused.jsonl"],
+        &["--clients", "3", "--stdio", "--decisions-socket", "unused"],
+    ] {
+        let output = Command::new(DRIVER).args(args).output().expect("driver");
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert!(output.stdout.is_empty());
+    }
+}
+
+fn ensure_compositor() {
     if !Path::new(DRIVER).with_file_name("kylver").is_file() {
         let status = Command::new(env!("CARGO"))
             .args(["build", "-p", "kylver"])
@@ -29,6 +44,40 @@ fn isolated_compositor_round_trip() {
             .expect("build compositor");
         assert!(status.success());
     }
+}
+
+#[test]
+fn isolated_clients_map_three_distinct_windows_on_stdio() {
+    ensure_compositor();
+    let mut child = Command::new(DRIVER)
+        .args(["--isolated", "--clients", "3", "--stdio"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("driver");
+    let mut input = child.stdin.take().expect("stdin");
+    let hello = json!({"id":1,"op":"hello","version":1,"request":["inspect"]});
+    let snapshot = json!({"id":2,"op":"desktop.snapshot"});
+    writeln!(input, "{hello}\n{snapshot}").expect("write");
+    drop(input);
+    let output = child.wait_with_output().expect("driver exit");
+    assert!(output.status.success());
+    let mut replies = serde_json::Deserializer::from_slice(&output.stdout).into_iter::<Value>();
+    let hello = replies.next().expect("hello").expect("JSONL");
+    assert_eq!(hello["environment"], "isolated");
+    let state = replies.next().expect("snapshot").expect("JSONL");
+    let windows = state["windows"].as_array().expect("windows");
+    let refs = windows
+        .iter()
+        .map(|window| window["ref"].as_str().expect("window ref"))
+        .collect::<std::collections::HashSet<_>>();
+    assert_eq!(windows.len(), 3);
+    assert_eq!(refs.len(), 3);
+}
+
+#[test]
+fn isolated_compositor_round_trip() {
+    ensure_compositor();
     let mut child = Command::new(DRIVER)
         .args(["--isolated", "--stdio"])
         .stdin(Stdio::piped())

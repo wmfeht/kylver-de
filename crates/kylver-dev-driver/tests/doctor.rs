@@ -55,7 +55,7 @@ fn exercise(mode: &str) {
     let path = dir.path().join("driver.sock");
     let mut command = Command::new(DRIVER);
     if mode == "isolated" {
-        command.arg("--isolated");
+        command.args(["--isolated", "--clients", "4"]);
     }
     let mut child = Driver(command.arg("--socket").arg(&path).spawn().expect("driver"));
     let probe =
@@ -83,9 +83,18 @@ fn exercise(mode: &str) {
     assert_eq!(welcome["environment"], mode);
     assert_eq!(welcome["granted"], json!(["inspect"]));
     assert!(!path.exists());
-    request(&mut client, json!({"id":2,"op":"desktop.snapshot"}));
+    let state = request(&mut client, json!({"id":2,"op":"desktop.snapshot"}));
+    if mode == "isolated" {
+        let windows = state["windows"].as_array().expect("windows");
+        assert_eq!(windows.len(), 4);
+        for index in 1..=4 {
+            let id = format!("org.kylver.Fixture{index}");
+            assert!(windows.iter().any(|window| window["app_id"] == id));
+        }
+    }
     drop(client);
     assert!(child.0.wait().expect("driver exit").success());
+    assert!(!path.exists());
 }
 
 #[test]

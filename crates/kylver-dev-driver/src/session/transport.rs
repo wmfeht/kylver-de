@@ -4,7 +4,7 @@ use std::fs::{self, Permissions};
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
@@ -14,21 +14,20 @@ use kylver_protocol::automation::{
 };
 use serde_json::{Value, json};
 
-use super::{Code, Connection, fields, reply};
+use super::{Code, Connection, Host, fields, reply};
 
 type Frame = Result<Option<Value>, FrameError>;
 
-pub fn stdio(isolated: bool, decisions_socket: Option<PathBuf>) -> Result<()> {
+pub fn stdio(host: Host) -> Result<()> {
     serve(
         &mut io::stdin().lock(),
         &mut io::stdout().lock(),
         None,
-        isolated,
-        decisions_socket,
+        host,
     )
 }
 
-pub fn socket(path: &Path, isolated: bool, decisions_socket: Option<PathBuf>) -> Result<()> {
+pub fn socket(path: &Path, host: Host) -> Result<()> {
     let parent = path.parent().context("socket needs private parent")?;
     let metadata = fs::symlink_metadata(parent)?;
     ensure!(
@@ -37,15 +36,9 @@ pub fn socket(path: &Path, isolated: bool, decisions_socket: Option<PathBuf>) ->
             && metadata.mode() & 0o777 == 0o700,
         "socket requires a private 0700 directory"
     );
-    let (mut reader, first) = accept_session(path, isolated)?;
+    let (mut reader, first) = accept_session(path, matches!(host, Host::Isolated { .. }))?;
     let mut client = reader.get_ref().try_clone()?;
-    serve(
-        &mut reader,
-        &mut client,
-        Some(first),
-        isolated,
-        decisions_socket,
-    )
+    serve(&mut reader, &mut client, Some(first), host)
 }
 
 fn accept_session(path: &Path, isolated: bool) -> io::Result<(BufReader<UnixStream>, Frame)> {
@@ -114,13 +107,9 @@ fn serve(
     reader: &mut impl BufRead,
     writer: &mut impl Write,
     mut first: Option<Frame>,
-    isolated: bool,
-    decisions_socket: Option<PathBuf>,
+    host: Host,
 ) -> Result<()> {
-    let mut connection = Connection::Waiting {
-        isolated,
-        decisions_socket,
-    };
+    let mut connection = Connection::Waiting(host);
     loop {
         let frame = first
             .take()
