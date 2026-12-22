@@ -9,8 +9,9 @@ use tracing::trace;
 use super::geometry::{PassGeometry, PhysicalSize, drawable_rect};
 use super::gpu_state::{BindGroupKey, TextureBinding};
 use super::hdr_uniforms::{
-    ALPHA_MODE_PREMULTIPLIED_ELECTRICAL, ALPHA_MODE_STRAIGHT, HdrQuadUniforms, QuadColorUniforms,
-    ScenePipelineMode, resolve_color_uniforms, select_pipeline_mode,
+    ALPHA_MODE_PREMULTIPLIED_ELECTRICAL, ALPHA_MODE_STRAIGHT, HdrQuadUniforms,
+    INPUT_KIND_ICC_LUT_3D, INPUT_KIND_ICC_MATRIX_TRC, QuadColorUniforms, ScenePipelineMode,
+    resolve_color_uniforms, select_pipeline_mode,
 };
 use super::{
     OutputNdcBasis, PhysicalRect, RoundedClipRect, SceneCompositor, SceneFrame, SceneItem,
@@ -316,8 +317,13 @@ impl SceneCompositor {
         } else {
             None
         };
-        let Some((uniforms, color_uniforms, pipeline_mode, binding)) =
-            pass.resolve(item, &self.ssd)
+        let Some(StagedDrawResolved {
+            uniforms,
+            color_uniforms,
+            pipeline_mode,
+            binding,
+            icc_digest,
+        }) = pass.resolve(item, &self.ssd)
         else {
             return;
         };
@@ -330,10 +336,15 @@ impl SceneCompositor {
             }
             index
         });
+        let icc_bind_group_index = is_icc_input_kind(color_uniforms.input_kind)
+            .then_some(icc_digest)
+            .flatten()
+            .and_then(|digest| self.gpu.touch_icc_digest(digest));
         self.push_uniform(&uniforms, color_uniforms);
         self.prepared_draws.push(PreparedDraw {
             slot_index: self.prepared_draws.len(),
             bind_group_index,
+            icc_bind_group_index,
             bounds,
             screen_clip,
             pipeline_mode,
@@ -355,9 +366,25 @@ impl SceneCompositor {
 pub(super) struct PreparedDraw {
     pub(super) slot_index: usize,
     pub(super) bind_group_index: Option<usize>,
+    pub(super) icc_bind_group_index: Option<usize>,
     pub(super) bounds: Option<PhysicalRect>,
     pub(super) screen_clip: Option<PhysicalRect>,
     pub(super) pipeline_mode: ScenePipelineMode,
+}
+
+const fn is_icc_input_kind(input_kind: u32) -> bool {
+    matches!(
+        input_kind,
+        INPUT_KIND_ICC_MATRIX_TRC | INPUT_KIND_ICC_LUT_3D
+    )
+}
+
+struct StagedDrawResolved<'a> {
+    uniforms: QuadUniforms,
+    color_uniforms: QuadColorUniforms,
+    pipeline_mode: ScenePipelineMode,
+    binding: Option<TextureBinding<'a>>,
+    icc_digest: Option<[u8; 32]>,
 }
 
 pub(super) struct DrawInputs<'a> {
@@ -405,12 +432,7 @@ impl DrawInputs<'_> {
         &'a self,
         texture: SceneTextureKey,
         quad: &SceneQuad,
-    ) -> Option<(
-        QuadUniforms,
-        QuadColorUniforms,
-        ScenePipelineMode,
-        Option<TextureBinding<'a>>,
-    )> {
+    ) -> Option<StagedDrawResolved<'a>> {
         let mut uniforms = QuadUniforms::textured(quad, self.geometry)?;
         let Some((binding, flags)) = self.texture(texture) else {
             trace!(
@@ -421,29 +443,90 @@ impl DrawInputs<'_> {
             return None;
         };
         uniforms.flags |= flags.to_bitmask();
-        let mode = select_pipeline_mode(self.target_format, quad.color_uniforms.as_ref());
-        let resolved_color = resolve_color_uniforms(
+        let pipeline_mode = select_pipeline_mode(self.target_format, quad.color_uniforms.as_ref());
+        let color_uniforms = resolve_color_uniforms(
             self.target_format,
-            mode,
+            pipeline_mode,
             self.frame.hdr_chrome,
             quad.color_uniforms,
             ALPHA_MODE_PREMULTIPLIED_ELECTRICAL,
             false,
         );
-        Some((uniforms, resolved_color, mode, Some(binding)))
+        Some(StagedDrawResolved {
+            uniforms,
+            color_uniforms,
+            pipeline_mode,
+            binding: Some(binding),
+            icc_digest: quad.icc_digest,
+        })
+    }
+
+    fn resolve_ssd_overlay<'a>(
+        &'a self,
+        item: &super::SsdDrawItem<'_>,
+        ssd: &'a super::SsdGpuHost,
+    ) -> Option<StagedDrawResolved<'a>> {
+        let (view, generation) = ssd.view(item.window_id)?;
+        let binding = TextureBinding {
+            key: BindGroupKey::SsdSurface(item.window_id),
+            view,
+            generation,
+        };
+        let pipeline_mode = select_pipeline_mode(self.target_format, item.color_uniforms.as_ref());
+        let color_uniforms = resolve_color_uniforms(
+            self.target_format,
+            pipeline_mode,
+            self.frame.hdr_chrome,
+            item.color_uniforms,
+            ALPHA_MODE_PREMULTIPLIED_ELECTRICAL,
+            false,
+        );
+        Some(StagedDrawResolved {
+            uniforms: QuadUniforms::logical(&item.pose, &self.geometry.basis)?,
+            color_uniforms,
+            pipeline_mode,
+            binding: Some(binding),
+            icc_digest: None,
+        })
+    }
+
+    fn resolve_physical_quad<'a>(
+        &'a self,
+        texture: SceneTextureKey,
+        phys_rect: [u32; 4],
+        color_uniforms: Option<QuadColorUniforms>,
+    ) -> Option<StagedDrawResolved<'a>> {
+        let Some((binding, flags)) = self.texture(texture) else {
+            trace!(
+                target: "kylver_gpu::compositor",
+                ?texture,
+                "skipping PhysicalTexturedQuad: texture not found in caches"
+            );
+            return None;
+        };
+        let pipeline_mode = select_pipeline_mode(self.target_format, color_uniforms.as_ref());
+        let resolved_color = resolve_color_uniforms(
+            self.target_format,
+            pipeline_mode,
+            self.frame.hdr_chrome,
+            color_uniforms,
+            ALPHA_MODE_PREMULTIPLIED_ELECTRICAL,
+            true,
+        );
+        Some(StagedDrawResolved {
+            uniforms: QuadUniforms::physical(phys_rect, self.geometry.size, flags),
+            color_uniforms: resolved_color,
+            pipeline_mode,
+            binding: Some(binding),
+            icc_digest: None,
+        })
     }
 
     fn resolve<'a>(
         &'a self,
         item: &SceneItem<'_>,
         ssd: &'a super::SsdGpuHost,
-    ) -> Option<(
-        QuadUniforms,
-        QuadColorUniforms,
-        ScenePipelineMode,
-        Option<TextureBinding<'a>>,
-    )> {
-        let basis = &self.geometry.basis;
+    ) -> Option<StagedDrawResolved<'a>> {
         match item {
             SceneItem::SolidRect {
                 pose,
@@ -452,66 +535,26 @@ impl DrawInputs<'_> {
                 clip_rect,
                 color_uniforms,
             } => {
-                let (u, c, m) = self.resolve_solid_rect(
+                let (uniforms, color_uniforms, pipeline_mode) = self.resolve_solid_rect(
                     pose,
                     (*corner_radius_px, *color),
                     (*clip_rect, *color_uniforms),
                 )?;
-                Some((u, c, m, None))
+                Some(StagedDrawResolved {
+                    uniforms,
+                    color_uniforms,
+                    pipeline_mode,
+                    binding: None,
+                    icc_digest: None,
+                })
             }
             SceneItem::TexturedQuad { texture, quad } => self.resolve_textured_quad(*texture, quad),
-            SceneItem::SsdOverlay(item) => {
-                let (view, generation) = ssd.view(item.window_id)?;
-                let binding = TextureBinding {
-                    key: BindGroupKey::SsdSurface(item.window_id),
-                    view,
-                    generation,
-                };
-                let mode = select_pipeline_mode(self.target_format, item.color_uniforms.as_ref());
-                let resolved_color = resolve_color_uniforms(
-                    self.target_format,
-                    mode,
-                    self.frame.hdr_chrome,
-                    item.color_uniforms,
-                    ALPHA_MODE_PREMULTIPLIED_ELECTRICAL,
-                    false,
-                );
-                Some((
-                    QuadUniforms::logical(&item.pose, basis)?,
-                    resolved_color,
-                    mode,
-                    Some(binding),
-                ))
-            }
+            SceneItem::SsdOverlay(item) => self.resolve_ssd_overlay(item, ssd),
             SceneItem::PhysicalTexturedQuad {
                 texture,
                 phys_rect,
                 color_uniforms,
-            } => {
-                let Some((binding, flags)) = self.texture(*texture) else {
-                    trace!(
-                        target: "kylver_gpu::compositor",
-                        ?texture,
-                        "skipping PhysicalTexturedQuad: texture not found in caches"
-                    );
-                    return None;
-                };
-                let mode = select_pipeline_mode(self.target_format, color_uniforms.as_ref());
-                let resolved_color = resolve_color_uniforms(
-                    self.target_format,
-                    mode,
-                    self.frame.hdr_chrome,
-                    *color_uniforms,
-                    ALPHA_MODE_PREMULTIPLIED_ELECTRICAL,
-                    true,
-                );
-                Some((
-                    QuadUniforms::physical(*phys_rect, self.geometry.size, flags),
-                    resolved_color,
-                    mode,
-                    Some(binding),
-                ))
-            }
+            } => self.resolve_physical_quad(*texture, *phys_rect, *color_uniforms),
             SceneItem::SetScreenClip(_) => None,
         }
     }

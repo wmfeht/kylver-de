@@ -6,7 +6,7 @@
 use bytemuck::{Pod, Zeroable};
 use kylver_core::hdr::{
     HlgDisplayRange, LuminanceRange, Mat3, PQ_MAX_NITS, bt1886_k, decode_sdr_eotf_rgb,
-    hlg_black_lift_beta, linear_to_pq, mul_mat3_vec3, rec709_to_bt2020_matrix,
+    hlg_black_lift_beta, identity_mat3, linear_to_pq, mul_mat3_vec3, rec709_to_bt2020_matrix,
 };
 use kylver_tokens::hdr::{
     DEFAULT_SDR_WHITE_NITS, HdrContentConfig, InverseToneMapMode, SdrEotfMode, SdrToHdrConfig,
@@ -27,6 +27,10 @@ pub const INPUT_KIND_EXT_LINEAR: u32 = 3;
 pub const INPUT_KIND_DESKTOP_CHROME_SDR: u32 = 4;
 /// Source color encoding: linear BT.2020 nits passthrough (e.g. cached `Rgba16Float` backdrop).
 pub const INPUT_KIND_LINEAR_BT2020_PASSTHROUGH: u32 = 5;
+/// Source color encoding: ICC matrix+TRC profile compiled to 1D TRC texture + D50->BT.2020 matrix.
+pub const INPUT_KIND_ICC_MATRIX_TRC: u32 = 6;
+/// Source color encoding: ICC A2B/LUT profile compiled to 33³ linear BT.2020 `Rgba16Float` 3D LUT.
+pub const INPUT_KIND_ICC_LUT_3D: u32 = 7;
 
 /// SDR EOTF decode/encode mode: piecewise sRGB.
 pub const SDR_EOTF_SRGB_PIECEWISE: u32 = 0;
@@ -173,6 +177,14 @@ const _: () = {
     assert!(size_of::<HdrQuadUniforms>().is_multiple_of(16));
 };
 
+struct SimpleSdrSpec {
+    input_kind: u32,
+    primaries: Mat3,
+    white_nits: f32,
+    eotf: SdrEotfMode,
+    alpha_mode: u32,
+}
+
 impl HdrQuadUniforms {
     pub(super) const fn new(quad: QuadUniforms, color: QuadColorUniforms) -> Self {
         Self { quad, color }
@@ -227,26 +239,36 @@ impl QuadColorUniforms {
         }
     }
 
-    /// Builds uniforms for desktop chrome (`input_kind == 4u`) decoded using the output's default
-    /// SDR EOTF and `white_nits`.
-    #[must_use]
-    pub fn desktop_chrome_sdr(white_nits: f32, eotf: SdrEotfMode, alpha_mode: u32) -> Self {
-        let (eotf_mode, power_gamma) = Self::sdr_eotf_params(eotf);
-        let [r0, r1, r2] = Self::mat3_to_rows(rec709_to_bt2020_matrix());
-        let safe_white = sanitize_positive(white_nits, DEFAULT_SDR_WHITE_NITS);
+    fn simple_sdr_uniforms(spec: SimpleSdrSpec) -> Self {
+        let (eotf_mode, power_gamma) = Self::sdr_eotf_params(spec.eotf);
+        let [r0, r1, r2] = Self::mat3_to_rows(spec.primaries);
+        let safe_white = sanitize_positive(spec.white_nits, DEFAULT_SDR_WHITE_NITS);
         Self {
-            input_kind: INPUT_KIND_DESKTOP_CHROME_SDR,
+            input_kind: spec.input_kind,
             sdr_eotf_mode: eotf_mode,
             tone_map_mode: ITM_MODE_OFF,
-            color_flags: alpha_mode & COLOR_FLAG_ALPHA_MODE_MASK,
+            color_flags: spec.alpha_mode & COLOR_FLAG_ALPHA_MODE_MASK,
             params_a: [safe_white, power_gamma, 1.0, 1.0],
             params_b: [0.0, 0.75, safe_white, 0.0],
             primaries_row0: r0,
             primaries_row1: r1,
             primaries_row2: r2,
-            params_c: [safe_white, 0.0, 1.0, sdr_eotf_bt1886_k(eotf)],
+            params_c: [safe_white, 0.0, 1.0, sdr_eotf_bt1886_k(spec.eotf)],
             black_params: [0.0; 4],
         }
+    }
+
+    /// Builds uniforms for desktop chrome (`input_kind == 4u`) decoded using the output's default
+    /// SDR EOTF and `white_nits`.
+    #[must_use]
+    pub fn desktop_chrome_sdr(white_nits: f32, eotf: SdrEotfMode, alpha_mode: u32) -> Self {
+        Self::simple_sdr_uniforms(SimpleSdrSpec {
+            input_kind: INPUT_KIND_DESKTOP_CHROME_SDR,
+            primaries: rec709_to_bt2020_matrix(),
+            white_nits,
+            eotf,
+            alpha_mode,
+        })
     }
 
     /// Builds passthrough uniforms (`input_kind == 5u`) for already-linear BT.2020 nits textures
@@ -266,6 +288,28 @@ impl QuadColorUniforms {
             params_c: [DEFAULT_SDR_WHITE_NITS, 0.0, 1.0, 0.0],
             black_params: [0.0; 4],
         }
+    }
+
+    #[must_use]
+    pub fn from_icc_matrix_trc(rgb_to_bt2020: Mat3, white_nits: f32, alpha_mode: u32) -> Self {
+        Self::simple_sdr_uniforms(SimpleSdrSpec {
+            input_kind: INPUT_KIND_ICC_MATRIX_TRC,
+            primaries: rgb_to_bt2020,
+            white_nits,
+            eotf: SdrEotfMode::SrgbPiecewise,
+            alpha_mode,
+        })
+    }
+
+    #[must_use]
+    pub fn from_icc_lut_3d(white_nits: f32, alpha_mode: u32) -> Self {
+        Self::simple_sdr_uniforms(SimpleSdrSpec {
+            input_kind: INPUT_KIND_ICC_LUT_3D,
+            primaries: identity_mat3(),
+            white_nits,
+            eotf: SdrEotfMode::SrgbPiecewise,
+            alpha_mode,
+        })
     }
 
     /// Builds Path A (`input_kind == 0u`) uniforms from an [`SdrToHdrConfig`] and pre-composed

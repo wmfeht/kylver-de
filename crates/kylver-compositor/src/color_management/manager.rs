@@ -33,8 +33,8 @@ use crate::state::KylverState;
 use super::{
     ColorFeedbackRecord, ColorOutputRecord, ColorSurfaceRecord,
     image_desc::{
-        ImageDescCreatorData, ImageDescData, ImageDescState, init_failed_desc, init_ready_desc,
-        windows_bt2100_desc, windows_scrgb_desc,
+        IccCreatorData, ImageDescCreatorData, ImageDescData, ImageDescState, init_failed_desc,
+        init_ready_desc, windows_bt2100_desc, windows_scrgb_desc,
     },
     types::{
         ColorManagementSurfaceCachedState, SurfaceColorDescription, SurfaceColorRenderIntent,
@@ -87,6 +87,7 @@ fn advertise_manager_capabilities(manager: &WpColorManagerV1) {
     manager.supported_intent(RenderIntent::Relative);
     manager.supported_intent(RenderIntent::RelativeBpc);
 
+    manager.supported_feature(Feature::IccV2V4);
     manager.supported_feature(Feature::Parametric);
     manager.supported_feature(Feature::SetPrimaries);
     manager.supported_feature(Feature::SetTfPower);
@@ -201,11 +202,7 @@ impl Dispatch<WpColorManagerV1, ()> for KylverState {
                 );
             }
             wp_color_manager_v1::Request::CreateIccCreator { obj } => {
-                let _ = data_init.init(obj, ());
-                resource.post_error(
-                    ManagerError::UnsupportedFeature,
-                    "ICC image descriptions are not supported",
-                );
+                let _ = data_init.init(obj, IccCreatorData::new());
             }
             wp_color_manager_v1::Request::CreateParametricCreator { obj } => {
                 let _ = data_init.init(obj, ImageDescCreatorData::new(resource.version()));

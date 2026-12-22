@@ -438,6 +438,7 @@ fn mix_textured_quad_item(
         h.mix_u64(0);
     }
     super::hdr_resolve::mix_backdrop_color_uniforms(h, quad.color_uniforms);
+    super::hdr_resolve::mix_backdrop_icc_digest(h, quad.icc_digest);
     mix_texture_key(h, texture, caches);
 }
 

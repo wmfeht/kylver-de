@@ -21,6 +21,8 @@ const INPUT_KIND_HLG: u32 = 2u;
 const INPUT_KIND_EXT_LINEAR: u32 = 3u;
 const INPUT_KIND_DESKTOP_CHROME_SDR: u32 = 4u;
 const INPUT_KIND_LINEAR_BT2020_PASSTHROUGH: u32 = 5u;
+const INPUT_KIND_ICC_MATRIX_TRC: u32 = 6u;
+const INPUT_KIND_ICC_LUT_3D: u32 = 7u;
 
 const COLOR_FLAG_LIMITED_RANGE: u32 = 4u;
 const COLOR_FLAG_OUTPUT_IS_SDR: u32 = 8u;
@@ -77,6 +79,15 @@ var src_tex: texture_2d<f32>;
 
 @group(1) @binding(1)
 var src_sampler: sampler;
+
+@group(2) @binding(0)
+var icc_lut_3d: texture_3d<f32>;
+
+@group(2) @binding(1)
+var icc_trc_1d: texture_2d<f32>;
+
+@group(2) @binding(2)
+var icc_sampler: sampler;
 
 struct VertexOut {
     @builtin(position) clip_pos: vec4<f32>,
@@ -378,6 +389,23 @@ fn sanitize_hdr_sample(raw_input: vec4<f32>, is_solid: bool, q: QuadUniforms) ->
     return color;
 }
 
+fn sample_icc_trc_1d(rgb: vec3<f32>) -> vec3<f32> {
+    let clamped = clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    let dim = f32(max(textureDimensions(icc_trc_1d).x, 1u));
+    let u = (clamped * (dim - 1.0) + vec3<f32>(0.5)) / dim;
+    let r = textureSampleLevel(icc_trc_1d, icc_sampler, vec2<f32>(u.r, 0.5), 0.0).r;
+    let g = textureSampleLevel(icc_trc_1d, icc_sampler, vec2<f32>(u.g, 0.5), 0.0).g;
+    let b = textureSampleLevel(icc_trc_1d, icc_sampler, vec2<f32>(u.b, 0.5), 0.0).b;
+    return vec3<f32>(r, g, b);
+}
+
+fn sample_icc_lut_3d(rgb: vec3<f32>) -> vec3<f32> {
+    let clamped = clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    let dims = vec3<f32>(max(textureDimensions(icc_lut_3d), vec3<u32>(1u)));
+    let uvw = (clamped * (dims - vec3<f32>(1.0)) + vec3<f32>(0.5)) / dims;
+    return textureSampleLevel(icc_lut_3d, icc_sampler, uvw, 0.0).rgb;
+}
+
 fn decode_eotf_stage(
     rgb_in: vec3<f32>,
     c: QuadColorUniforms,
@@ -385,6 +413,12 @@ fn decode_eotf_stage(
     is_path_a: bool,
 ) -> vec3<f32> {
     var rgb = rgb_in;
+    if (c.input_kind == INPUT_KIND_ICC_MATRIX_TRC) {
+        return sample_icc_trc_1d(rgb);
+    }
+    if (c.input_kind == INPUT_KIND_ICC_LUT_3D) {
+        return sample_icc_lut_3d(rgb);
+    }
     if (is_path_a) {
         let b = c.params_b.x;
         if (c.input_kind == INPUT_KIND_SDR && alpha_mode != 1u && b != 0.0) {
@@ -518,7 +552,10 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         2u,
         (q.flags & FLAG_TEXTURE_IS_STRAIGHT_ALPHA) != 0u,
     );
-    let is_path_a = c.input_kind == INPUT_KIND_SDR || c.input_kind == INPUT_KIND_DESKTOP_CHROME_SDR;
+    let is_path_a = c.input_kind == INPUT_KIND_SDR
+        || c.input_kind == INPUT_KIND_DESKTOP_CHROME_SDR
+        || c.input_kind == INPUT_KIND_ICC_MATRIX_TRC
+        || c.input_kind == INPUT_KIND_ICC_LUT_3D;
 
     let uv_min = min(q.uv_origin, q.uv_origin + q.uv_size);
     let uv_max = max(q.uv_origin, q.uv_origin + q.uv_size);
