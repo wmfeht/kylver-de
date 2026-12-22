@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 mod decisions;
-mod images;
+pub(crate) mod images;
 mod mutation;
 mod observe;
 mod transport;
@@ -205,6 +205,12 @@ impl Connection {
                 Ok(fields) => Ok(fields),
                 Err(error) => return error.reply(id),
             },
+            (Self::Isolated(session), op @ (Op::UiScreenshot | Op::ImageRead)) => {
+                match session.image(op, args) {
+                    Ok(fields) => Ok(fields),
+                    Err(error) => return error.reply(id),
+                }
+            }
             (Self::Isolated(session), op) => session.route(op, args),
         };
         reply(id, result)

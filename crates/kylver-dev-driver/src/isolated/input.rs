@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-use std::io::{self, BufReader, Read};
+use std::io::{self, BufRead, BufReader, Read};
 use std::os::fd::AsFd;
 use std::process::Child;
 use std::time::{Duration, Instant};
@@ -93,7 +93,11 @@ fn decode(args: &Value) -> Result<Mutation<Input>, Code> {
     Ok(cmd)
 }
 
-fn guard(scene: &CompositorSnapshot, id: u64, revision: Option<u64>) -> Result<(), Code> {
+pub(super) fn guard(
+    scene: &CompositorSnapshot,
+    id: u64,
+    revision: Option<u64>,
+) -> Result<(), Code> {
     if revision.is_some_and(|r| r != scene.structural_revision) {
         return Err(Code::StaleTarget);
     }
@@ -212,17 +216,27 @@ impl<R: Read + AsFd> Read for Timed<R> {
 }
 
 fn submit(child: &mut Child, batch: &Batch) -> Result<Option<Answer>, Code> {
+    exchange(child, batch, |reader| {
+        read_frame(reader, 128).ok().flatten()
+    })
+}
+
+pub(super) fn exchange<T>(
+    child: &mut Child,
+    request: &impl Serialize,
+    receive: impl FnOnce(&mut dyn BufRead) -> Option<T>,
+) -> Result<Option<T>, Code> {
     let mut tx = child.stdin.take().ok_or(Code::Unavailable)?;
     let rx = child.stdout.take().ok_or(Code::Unavailable)?;
     let deadline = Instant::now() + Duration::from_secs(2);
     ready(&tx, PollFlags::OUT, deadline).map_err(|_| Code::Unavailable)?;
     // One writer, with a frame bounded to Linux PIPE_BUF. Retire both ends on any
     // uncertain reply so a delayed response cannot acknowledge the next request.
-    if write_frame(&mut tx, batch, 4096).is_err() {
+    if write_frame(&mut tx, request, 4096).is_err() {
         return Ok(None);
     }
     let mut reader = BufReader::new(Timed(rx, deadline));
-    let Ok(Some(answer)) = read_frame(&mut reader, 128) else {
+    let Some(answer) = receive(&mut reader) else {
         return Ok(None);
     };
     if !reader.buffer().is_empty() || Instant::now() >= deadline {

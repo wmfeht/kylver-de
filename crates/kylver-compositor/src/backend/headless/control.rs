@@ -39,6 +39,11 @@ pub(super) enum HeadlessControl {
         keys: Vec<(u32, bool)>,
         reply: mpsc::Sender<bool>,
     },
+    CaptureWindow {
+        window: WindowId,
+        revision: u64,
+        reply: mpsc::Sender<Option<(u64, image::RgbaImage)>>,
+    },
     PointerMotion(f64, f64),
     PointerButton(u32, ButtonState),
     PointerAxis(f64, f64),
@@ -358,6 +363,13 @@ impl LoopData {
                 reply,
             } => {
                 let _ = reply.send(self.target_keys(window, revision, dry_run, &keys));
+            }
+            HeadlessControl::CaptureWindow {
+                window,
+                revision,
+                reply,
+            } => {
+                let _ = reply.send(self.capture_window(window, revision));
             }
             HeadlessControl::QuerySnapshot { reply } => {
                 let _ = reply.send(self.state.compositor_snapshot());

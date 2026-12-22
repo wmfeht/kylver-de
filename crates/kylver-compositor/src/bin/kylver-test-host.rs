@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: MIT
 
-use std::{env, io, path::PathBuf};
+use std::{
+    env,
+    io::{self, Write},
+    path::PathBuf,
+};
 
 use anyhow::{Context, Result, ensure};
 use kylver_compositor::{BackendKind, CompositorConfig, HeadlessHandle, spawn_headless};
@@ -16,6 +20,13 @@ struct Batch {
     revision: u64,
     dry_run: bool,
     keys: Vec<(u32, bool)>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum Request {
+    Keys(Batch),
+    Capture { capture: u64, revision: u64 },
 }
 
 fn config() -> Result<CompositorConfig> {
@@ -46,8 +57,23 @@ fn serve(host: &HeadlessHandle) -> Result<()> {
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
     loop {
-        let accepted = match read_frame::<Batch>(&mut input, 4096) {
-            Ok(Some(batch)) => host.send_window_keys(
+        let accepted = match read_frame::<Request>(&mut input, 4096) {
+            Ok(Some(Request::Capture { capture, revision })) => {
+                if let Some((frame_id, pixels)) =
+                    host.capture_window(WindowId(capture), revision)?
+                {
+                    write_frame(
+                        &mut output,
+                        &json!({"status":"captured","frame_id":frame_id,"size":pixels.dimensions()}),
+                        128,
+                    )?;
+                    output.write_all(pixels.as_raw())?;
+                    output.flush()?;
+                    continue;
+                }
+                false
+            }
+            Ok(Some(Request::Keys(batch))) => host.send_window_keys(
                 WindowId(batch.window),
                 batch.revision,
                 batch.dry_run,

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 mod app;
+mod capture;
 mod client;
 mod command;
 mod input;
@@ -23,7 +24,7 @@ use kylver_protocol::ipc::{CompositorSnapshot, ControlRequest, ControlResponse, 
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::session::App;
+use crate::session::{App, images};
 
 type Response = std::result::Result<Value, Code>;
 
@@ -35,6 +36,7 @@ pub(crate) struct Isolated {
     socket: PathBuf,
     id: String,
     refs: observation::References,
+    images: images::Store,
     grants: Vec<String>,
     dry_run: bool,
     history: HashMap<String, (Op, Value, Response)>,
@@ -120,13 +122,14 @@ impl Isolated {
                 .into_iter()
                 .filter(|s| {
                     matches!(s.as_str(), "inspect" | "desktop_manage" | "window_manage")
-                        || (app.is_some() && s == "foreground_input")
+                        || (app.is_some() && matches!(s.as_str(), "foreground_input" | "capture"))
                 })
                 .collect()
         };
         let mut session = Self {
             id,
             refs: observation::References::default(),
+            images: images::Store::default(),
             child,
             app: None,
             runtime,
@@ -222,7 +225,7 @@ impl Isolated {
             limits: Limits::default(),
             granted: session.grants.clone(),
             expires_in_s: 0,
-            delivery_modes: vec![],
+            delivery_modes: images::modes(&session.grants),
         };
         Ok((
             session,

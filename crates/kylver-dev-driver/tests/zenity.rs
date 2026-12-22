@@ -167,6 +167,10 @@ fn zenity_requires_input_grant() {
     let state = session.send(json!({"op":"desktop.snapshot"}));
     let target = &state["application"]["window"];
     session.focus(target);
+    assert_eq!(
+        session.send(json!({"op":"ui.screenshot","window":target}))["error"]["code"],
+        "denied"
+    );
     let request = input("deny", target, json!([{"key":"Enter"}]));
     assert_eq!(session.send(request)["error"]["code"], "denied");
     let state = session.send(json!({"op":"desktop.snapshot"}));
@@ -185,4 +189,66 @@ fn zenity_discards_cancelled_text() {
     let result = session.result();
     assert_eq!(result["status"], "cancelled", "{result}");
     assert!(result.get("text").is_none());
+}
+
+#[test]
+#[ignore = "requires Zenity and Bubblewrap, run mise run test-zenity"]
+fn zenity_window_capture_is_bound_to_the_focused_application() {
+    use base64::prelude::*;
+    let mut session = Session::open(&["inspect", "capture", "window_manage", "foreground_input"]);
+    let scene = session.send(json!({"op":"desktop.snapshot"}));
+    let window = &scene["application"]["window"];
+    let other = scene["windows"]
+        .as_array()
+        .expect("windows")
+        .iter()
+        .find(|w| &w["ref"] != window)
+        .expect("fixture");
+    session.focus(window);
+    for (target, code) in [
+        (other["ref"].clone(), "denied"),
+        (json!("missing"), "stale_target"),
+    ] {
+        let denied = session.send(json!({"op":"ui.screenshot","window":target}));
+        assert_eq!(denied["error"]["code"], code, "{denied}");
+    }
+    let full = session.send(json!({"op":"ui.screenshot","window":window}));
+    assert_eq!(full["surface"], *window, "{full}");
+    let first =
+        session.send(json!({"op":"image.read","handle":full["image"]["handle"],"offset":0}));
+    let png = BASE64_STANDARD
+        .decode(first["data"].as_str().expect("base64"))
+        .expect("PNG bytes");
+    assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+    let outside =
+        session.send(json!({"op":"ui.screenshot","window":window,"region_px":[2048,0,1,1]}));
+    assert_eq!(outside["error"]["code"], "invalid_argument", "{outside}");
+    let preview =
+        json!({"op":"ui.screenshot","surface":window,"delivery":"inline","max_width_px":160});
+    let before = session.send(preview.clone());
+    assert_eq!(before["size_px"][0], 160, "{before}");
+    let typing = input("type", window, json!([{"text":"Screenshot"}]));
+    assert_eq!(session.send(typing)["status"], "accepted");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let after = session.send(preview.clone());
+        let bytes = BASE64_STANDARD
+            .decode(after["image"]["data"].as_str().expect("inline"))
+            .expect("PNG bytes");
+        assert_eq!(
+            image::load_from_memory(&bytes).expect("valid PNG").width(),
+            160
+        );
+        if after["image"]["data"] != before["image"]["data"]
+            && after["frame_id"].as_u64() > before["frame_id"].as_u64()
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "no new GTK frame");
+        std::thread::sleep(POLL);
+    }
+    let close = input("cancel", window, json!([{"key":"Escape"}]));
+    assert_eq!(session.send(close)["status"], "accepted");
+    assert_eq!(session.result()["status"], "cancelled");
+    assert_eq!(session.send(preview)["ok"], false);
 }
