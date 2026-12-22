@@ -184,19 +184,42 @@ pub(super) enum PipelineKind {
 }
 
 impl PipelineBindings {
+    pub(super) fn create_icc_resources(
+        &self,
+        device: &wgpu::Device,
+    ) -> (wgpu::PipelineLayout, wgpu::BindGroupLayout, wgpu::Sampler) {
+        let icc_bgl = lut_layout(device, "kylver-scene-hdr-icc-bgl");
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("kylver-scene-hdr-pipeline-layout"),
+            bind_group_layouts: &[
+                Some(&self.uniform_bind_layout),
+                Some(&self.texture_bind_layout),
+                Some(&icc_bgl),
+            ],
+            immediate_size: 0,
+        });
+        let sampler = create_clamped_sampler(
+            device,
+            "kylver-scene-hdr-icc-linear-sampler",
+            wgpu::FilterMode::Linear,
+        );
+        (layout, icc_bgl, sampler)
+    }
+
     pub(super) fn create_pipeline(
         &self,
         device: &wgpu::Device,
         format: wgpu::TextureFormat,
         kind: PipelineKind,
     ) -> wgpu::RenderPipeline {
-        self.create_pipeline_with_shader(device, &self.shader, format, kind)
+        self.create_pipeline_with_layout(device, &self.shader, &self.pipeline_layout, format, kind)
     }
 
-    pub(super) fn create_pipeline_with_shader(
+    pub(super) fn create_pipeline_with_layout(
         &self,
         device: &wgpu::Device,
         shader: &wgpu::ShaderModule,
+        pipeline_layout: &wgpu::PipelineLayout,
         format: wgpu::TextureFormat,
         kind: PipelineKind,
     ) -> wgpu::RenderPipeline {
@@ -230,7 +253,7 @@ impl PipelineBindings {
         };
         device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some(label),
-            layout: Some(&self.pipeline_layout),
+            layout: Some(pipeline_layout),
             vertex: wgpu::VertexState {
                 module: shader,
                 entry_point: Some(vs),

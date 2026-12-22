@@ -4,12 +4,23 @@
 //! `wp_image_description_v1`, `wp_image_description_info_v1`, and
 //! `wp_image_description_reference_v1` dispatch handlers.
 
-use std::sync::Mutex;
+use std::fs::File;
+use std::io::Seek;
+use std::os::unix::fs::FileExt;
+use std::sync::{Arc, Mutex};
 
+use kylver_core::hdr::icc::{
+    CompiledIccProfile, IccTransform, MAX_ICC_BAD_SIZE_BYTES, MAX_ICC_SUPPORTED_BYTES,
+    parse_icc_profile,
+};
+use kylver_core::hdr::identity_mat3;
+use rustix::fs::{OFlags, fcntl_getfl};
 use smithay::reexports::{
     wayland_protocols::wp::color_management::v1::server::{
         wp_color_manager_v1::{Primaries, TransferFunction},
-        wp_image_description_creator_icc_v1::{self, WpImageDescriptionCreatorIccV1},
+        wp_image_description_creator_icc_v1::{
+            self, Error as IccCreatorError, WpImageDescriptionCreatorIccV1,
+        },
         wp_image_description_creator_params_v1::{
             self, Error as ParamsError, WpImageDescriptionCreatorParamsV1,
         },
@@ -25,9 +36,9 @@ use smithay::reexports::{
 use crate::state::KylverState;
 
 use super::types::{
-    BT2020_PRIMARIES, ChromaticityCoords, REC709_PRIMARIES, SurfaceColorDescription,
-    SurfaceColorRenderIntent, SurfacePrimaries, SurfaceTransferFunction, desc_id_v1, nits_to_u32,
-    nits_to_u32_10000, split_desc_id, xy_to_i32_million,
+    BT2020_PRIMARIES, ChromaticityCoords, IccSurfaceMeta, REC709_PRIMARIES,
+    SurfaceColorDescription, SurfaceColorRenderIntent, SurfacePrimaries, SurfaceTransferFunction,
+    desc_id_v1, nits_to_u32, nits_to_u32_10000, split_desc_id, xy_to_i32_million,
 };
 
 /// Lifecycle state stored inside each `wp_image_description_v1` object.
@@ -228,24 +239,7 @@ fn finalize_params(
     // Per color-management-v1.xml:1100-1106, mastering-range bounds on max_cll/max_fall are
     // enforced on v1 ONLY and relaxed on v2+.
     if b.version == 1 {
-        if let Some(cll) = b.max_cll {
-            let cll_10000 = u64::from(cll).saturating_mul(10_000);
-            if cll_10000 <= u64::from(m_min_10000) || cll > m_max {
-                return Err((
-                    ParamsError::InvalidLuminance,
-                    "v1 max_cll must be strictly above mastering min and <= mastering max",
-                ));
-            }
-        }
-        if let Some(fall) = b.max_fall {
-            let fall_10000 = u64::from(fall).saturating_mul(10_000);
-            if fall_10000 <= u64::from(m_min_10000) || fall > m_max {
-                return Err((
-                    ParamsError::InvalidLuminance,
-                    "v1 max_fall must be strictly above mastering min and <= mastering max",
-                ));
-            }
-        }
+        validate_v1_light_levels(b, m_min_10000, m_max)?;
     }
 
     let target_primaries = b
@@ -266,7 +260,34 @@ fn finalize_params(
         is_windows_scrgb: false,
         is_windows_bt2100: false,
         has_named_primaries: !matches!(primaries, SurfacePrimaries::Custom(_)),
+        icc: None,
     })
+}
+
+fn validate_v1_light_levels(
+    b: &ParamsBuilder,
+    m_min_10000: u32,
+    m_max: u32,
+) -> Result<(), (ParamsError, &'static str)> {
+    if let Some(cll) = b.max_cll {
+        let cll_10000 = u64::from(cll).saturating_mul(10_000);
+        if cll_10000 <= u64::from(m_min_10000) || cll > m_max {
+            return Err((
+                ParamsError::InvalidLuminance,
+                "v1 max_cll must be strictly above mastering min and <= mastering max",
+            ));
+        }
+    }
+    if let Some(fall) = b.max_fall {
+        let fall_10000 = u64::from(fall).saturating_mul(10_000);
+        if fall_10000 <= u64::from(m_min_10000) || fall > m_max {
+            return Err((
+                ParamsError::InvalidLuminance,
+                "v1 max_fall must be strictly above mastering min and <= mastering max",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn coords_from_million(raw: [[i32; 2]; 4]) -> ChromaticityCoords {
@@ -438,24 +459,219 @@ impl Dispatch<WpImageDescriptionCreatorParamsV1, ImageDescCreatorData> for Kylve
     }
 }
 
-impl Dispatch<WpImageDescriptionCreatorIccV1, ()> for KylverState {
-    fn request(
-        _state: &mut Self,
-        _client: &Client,
-        _resource: &WpImageDescriptionCreatorIccV1,
-        request: wp_image_description_creator_icc_v1::Request,
-        _data: &(),
-        _dhandle: &DisplayHandle,
-        data_init: &mut DataInit<'_, Self>,
-    ) {
-        if let wp_image_description_creator_icc_v1::Request::Create { image_description } = request
-        {
+#[derive(Debug, Default)]
+enum IccCreatorState {
+    #[default]
+    Empty,
+    Loaded(Vec<u8>),
+    Unsupported(String),
+    ReadFailed(String),
+    ProtocolErrored,
+}
+
+#[derive(Debug)]
+pub struct IccCreatorData {
+    state: Mutex<IccCreatorState>,
+}
+
+impl Default for IccCreatorData {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl IccCreatorData {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            state: Mutex::new(IccCreatorState::Empty),
+        }
+    }
+}
+
+fn validate_icc_fd(file: &mut File) -> Result<u64, &'static str> {
+    let flags = fcntl_getfl(&*file).map_err(|_| "ICC fd flags could not be queried")?;
+    if (flags & OFlags::ACCMODE) == OFlags::WRONLY {
+        return Err("ICC fd must be readable");
+    }
+    file.stream_position()
+        .map_err(|_| "ICC fd must be seekable")?;
+    let meta = file
+        .metadata()
+        .map_err(|_| "ICC fd metadata could not be queried")?;
+    Ok(meta.len())
+}
+
+fn ingest_icc_file(
+    fd: std::os::fd::OwnedFd,
+    offset: u32,
+    length: u32,
+) -> Result<IccCreatorState, (IccCreatorError, &'static str)> {
+    let mut file = File::from(fd);
+    let file_size = validate_icc_fd(&mut file).map_err(|msg| (IccCreatorError::BadFd, msg))?;
+    let len_usize = length as usize;
+    if length == 0 || len_usize > MAX_ICC_BAD_SIZE_BYTES {
+        return Err((
+            IccCreatorError::BadSize,
+            "ICC profile length must be in 1..=33554432 bytes",
+        ));
+    }
+    let end = u64::from(offset).checked_add(u64::from(length));
+    if end.is_none_or(|e| e > file_size) {
+        return Err((
+            IccCreatorError::OutOfFile,
+            "ICC offset + length exceeds file size",
+        ));
+    }
+    if len_usize > MAX_ICC_SUPPORTED_BYTES {
+        return Ok(IccCreatorState::Unsupported(
+            "ICC profile exceeds 4 MiB limit".to_owned(),
+        ));
+    }
+    let mut buf = vec![0_u8; len_usize];
+    match file.read_exact_at(&mut buf, u64::from(offset)) {
+        Ok(()) => Ok(IccCreatorState::Loaded(buf)),
+        Err(err) => Ok(IccCreatorState::ReadFailed(format!(
+            "failed to read ICC profile: {err}"
+        ))),
+    }
+}
+
+fn icc_surface_desc(compiled: &CompiledIccProfile) -> SurfaceColorDescription {
+    let (is_lut3d, rgb_to_bt2020) = match compiled.transform() {
+        IccTransform::MatrixTrc(mt) => (false, mt.rgb_to_bt2020()),
+        IccTransform::Lut3d(_) => (true, identity_mat3()),
+    };
+    SurfaceColorDescription {
+        icc: Some(IccSurfaceMeta {
+            digest: compiled.digest(),
+            is_lut3d,
+            rgb_to_bt2020,
+        }),
+        has_named_primaries: false,
+        ..SurfaceColorDescription::default_sdr(false)
+    }
+}
+
+struct IccCreateTarget<'a, 'b> {
+    resource: &'a WpImageDescriptionCreatorIccV1,
+    image_description: smithay::reexports::wayland_server::New<WpImageDescriptionV1>,
+    data_init: &'a mut DataInit<'b, KylverState>,
+}
+
+fn handle_icc_create(
+    state: &mut KylverState,
+    creator_state: IccCreatorState,
+    target: IccCreateTarget<'_, '_>,
+) {
+    let IccCreateTarget {
+        resource,
+        image_description,
+        data_init,
+    } = target;
+    match creator_state {
+        IccCreatorState::Empty => {
+            let _ = data_init.init(
+                image_description,
+                ImageDescData {
+                    state: ImageDescState::Failed,
+                },
+            );
+            resource.post_error(
+                IccCreatorError::IncompleteSet,
+                "ICC file must be set before create",
+            );
+        }
+        IccCreatorState::ProtocolErrored => {
+            let _ = data_init.init(
+                image_description,
+                ImageDescData {
+                    state: ImageDescState::Failed,
+                },
+            );
+        }
+        IccCreatorState::Unsupported(msg) => {
             let _ = init_failed_desc(
                 image_description,
                 data_init,
                 ImageDescCause::Unsupported,
-                "ICC profiles are not supported".to_owned(),
+                msg,
             );
+        }
+        IccCreatorState::ReadFailed(msg) => {
+            let _ = init_failed_desc(
+                image_description,
+                data_init,
+                ImageDescCause::OperatingSystem,
+                msg,
+            );
+        }
+        IccCreatorState::Loaded(bytes) => match parse_icc_profile(&bytes) {
+            Ok(compiled) => {
+                let desc = icc_surface_desc(&compiled);
+                state.color_management.store_icc_profile(Arc::new(compiled));
+                let id = state.color_management.alloc_desc_id();
+                // Client-created ICC descriptions never permit get_information.
+                let _ = init_ready_desc(image_description, data_init, id, desc, false);
+            }
+            Err(err) => {
+                let _ = init_failed_desc(
+                    image_description,
+                    data_init,
+                    ImageDescCause::Unsupported,
+                    err.to_string(),
+                );
+            }
+        },
+    }
+}
+
+impl Dispatch<WpImageDescriptionCreatorIccV1, IccCreatorData> for KylverState {
+    fn request(
+        state: &mut Self,
+        _client: &Client,
+        resource: &WpImageDescriptionCreatorIccV1,
+        request: wp_image_description_creator_icc_v1::Request,
+        data: &IccCreatorData,
+        _dhandle: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        let mut guard = data
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match request {
+            wp_image_description_creator_icc_v1::Request::SetIccFile {
+                icc_profile,
+                offset,
+                length,
+            } => {
+                if !matches!(*guard, IccCreatorState::Empty) {
+                    resource.post_error(IccCreatorError::AlreadySet, "ICC file already set");
+                    return;
+                }
+                match ingest_icc_file(icc_profile, offset, length) {
+                    Ok(next) => *guard = next,
+                    Err((err, msg)) => {
+                        *guard = IccCreatorState::ProtocolErrored;
+                        resource.post_error(err, msg);
+                    }
+                }
+            }
+            wp_image_description_creator_icc_v1::Request::Create { image_description } => {
+                let taken = std::mem::replace(&mut *guard, IccCreatorState::Empty);
+                drop(guard);
+                handle_icc_create(
+                    state,
+                    taken,
+                    IccCreateTarget {
+                        resource,
+                        image_description,
+                        data_init,
+                    },
+                );
+            }
+            _ => {}
         }
     }
 }
@@ -609,6 +825,7 @@ pub(super) const fn windows_scrgb_desc() -> SurfaceColorDescription {
         is_windows_scrgb: true,
         is_windows_bt2100: false,
         has_named_primaries: true,
+        icc: None,
     }
 }
 
@@ -629,5 +846,6 @@ pub(super) const fn windows_bt2100_desc() -> SurfaceColorDescription {
         is_windows_scrgb: false,
         is_windows_bt2100: true,
         has_named_primaries: true,
+        icc: None,
     }
 }

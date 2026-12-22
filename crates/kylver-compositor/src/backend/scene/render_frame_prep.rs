@@ -361,6 +361,18 @@ impl StageBSceneHost {
         })
     }
 
+    fn collect_prepared_windows_and_icc(
+        &mut self,
+        ctx: &VulkanHostContext,
+        state: &KylverState,
+        viewport: &OutputSceneViewport,
+        only_window: Option<WindowId>,
+    ) -> (u32, bool, Vec<OrderedVisibleWindow>) {
+        let collected = self.collect_prepared_windows(state, viewport, only_window);
+        self.sync_visible_icc_profiles(ctx, state, &collected.2);
+        collected
+    }
+
     fn collect_prepared_windows(
         &mut self,
         state: &KylverState,
@@ -391,6 +403,24 @@ impl StageBSceneHost {
             state.core.has_active_fullscreen()
         };
         (target_workspace, has_fullscreen, ordered_windows)
+    }
+
+    fn sync_visible_icc_profiles(
+        &mut self,
+        ctx: &VulkanHostContext,
+        state: &KylverState,
+        ordered_windows: &[OrderedVisibleWindow],
+    ) {
+        if !state.color_management.has_icc_profiles() {
+            return;
+        }
+        for digest in visible_icc_digests(state, ordered_windows) {
+            if !self.compositor.has_icc_profile(digest)
+                && let Some(compiled) = state.color_management.icc_profile_ref(digest)
+            {
+                upload_compiled_icc_profile(&mut self.compositor, ctx, digest, &compiled);
+            }
+        }
     }
 
     pub(super) fn prepare_frame_scene(
@@ -437,7 +467,7 @@ impl StageBSceneHost {
         )?;
 
         let (target_workspace, has_fullscreen, ordered_windows) =
-            self.collect_prepared_windows(state, &viewport, options.only_window);
+            self.collect_prepared_windows_and_icc(ctx, state, &viewport, options.only_window);
         let overview_active = state.core.is_overview_active()
             && viewport.scene_output_id == state.core.focused_output();
         let style = self.build_ssd_specs_and_panels(
@@ -497,5 +527,81 @@ impl StageBSceneHost {
         self.window_ssd_specs_scratch = prepared.window_ssd_specs;
         self.ssd_instance_scratch = prepared.ssd_instances;
         self.active_fades_scratch = prepared.active_fades;
+    }
+}
+
+fn visible_icc_digests(
+    state: &KylverState,
+    ordered_windows: &[OrderedVisibleWindow],
+) -> Vec<[u8; 32]> {
+    let mut digests = Vec::new();
+    for vis in ordered_windows {
+        if let Some(wl) = state.windows.get(&vis.id).and_then(|m| m.wl_surface()) {
+            collect_surface_tree_icc_digests(&wl, &mut digests);
+        }
+    }
+    digests
+}
+
+fn collect_surface_tree_icc_digests(
+    root: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
+    out: &mut Vec<[u8; 32]>,
+) {
+    use smithay::wayland::compositor::{TraversalAction, with_surface_tree_downward};
+    with_surface_tree_downward(
+        root,
+        (),
+        |_, _, ()| TraversalAction::DoChildren(()),
+        |_, states, ()| {
+            if let Some(meta) =
+                crate::color_management::surface_color_description_from_states(states)
+                    .and_then(|d| d.icc)
+                && !out.contains(&meta.digest)
+            {
+                out.push(meta.digest);
+            }
+        },
+        |_, _, ()| true,
+    );
+}
+
+fn upload_compiled_icc_profile(
+    compositor: &mut kylver_gpu::SceneCompositor,
+    ctx: &VulkanHostContext,
+    digest: [u8; 32],
+    compiled: &kylver_core::hdr::icc::CompiledIccProfile,
+) {
+    use kylver_core::hdr::icc::IccTransform;
+    use kylver_gpu::{IccProfilePayload, IccProfileUpload};
+    let result = match compiled.transform() {
+        IccTransform::MatrixTrc(mt) => {
+            let bytes = mt.pack_trc_rgba16f_bytes();
+            compositor.upload_icc_profile(
+                ctx,
+                IccProfileUpload {
+                    digest,
+                    payload: IccProfilePayload::MatrixTrc {
+                        trc_len: kylver_gpu::ICC_TRC_TABLE_LEN,
+                        trc_rgba16f_bytes: &bytes,
+                    },
+                },
+            )
+        }
+        IccTransform::Lut3d(lut) => {
+            let bytes = lut.pack_3d_rgba16f_bytes();
+            compositor.upload_icc_profile(
+                ctx,
+                IccProfileUpload {
+                    digest,
+                    payload: IccProfilePayload::Lut3d {
+                        lut_size: lut.size() as u32,
+                        lut_rgba16f_bytes: &bytes,
+                    },
+                },
+            )
+        }
+    };
+    if let Err(err) = result {
+        tracing::warn!(%err, "failed to upload client ICC profile to GPU cache");
     }
 }

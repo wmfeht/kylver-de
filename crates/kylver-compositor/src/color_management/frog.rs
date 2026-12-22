@@ -277,6 +277,7 @@ fn build_frog_desc(rec: &FrogSurfaceRecord) -> Option<SurfaceColorDescription> {
         is_windows_scrgb: transfer == SurfaceTransferFunction::ExtLinear,
         is_windows_bt2100: false,
         has_named_primaries: true,
+        icc: None,
     })
 }
 

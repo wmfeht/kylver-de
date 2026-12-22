@@ -47,7 +47,9 @@ mod window_layout;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
-pub(crate) use self::hdr_resolve::probe_calibration_frame_state;
+pub(crate) use self::hdr_resolve::{
+    IccProbeInputs, probe_calibration_frame_state, probe_icc_uniforms_and_hashes,
+};
 #[cfg(test)]
 pub(crate) use self::tests::scene_gpu_guard;
 

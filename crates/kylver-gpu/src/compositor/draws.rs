@@ -9,9 +9,11 @@ use tracing::trace;
 use super::geometry::{PassGeometry, PhysicalSize, drawable_rect};
 use super::gpu_state::{BindGroupKey, TextureBinding};
 use super::hdr_uniforms::{
-    ALPHA_MODE_PREMULTIPLIED_ELECTRICAL, ALPHA_MODE_STRAIGHT, HdrQuadUniforms, QuadColorUniforms,
-    ScenePipelineMode, resolve_color_uniforms, select_pipeline_mode,
+    ALPHA_MODE_PREMULTIPLIED_ELECTRICAL, ALPHA_MODE_STRAIGHT, HdrQuadUniforms,
+    INPUT_KIND_ICC_LUT_3D, INPUT_KIND_ICC_MATRIX_TRC, QuadColorUniforms, ScenePipelineMode,
+    resolve_color_uniforms, select_pipeline_mode,
 };
+use super::icc_cache::IccUniformKey;
 use super::{
     OutputNdcBasis, PhysicalRect, RoundedClipRect, SceneCompositor, SceneFrame, SceneItem,
     SceneLoadOp, SceneQuad, SceneQuadFlags, SceneResources, SceneTextureKey,
@@ -330,10 +332,13 @@ impl SceneCompositor {
             }
             index
         });
+        let icc_bind_group_index =
+            icc_uniform_key(color_uniforms).and_then(|key| self.gpu.touch_icc_uniform_key(key));
         self.push_uniform(&uniforms, color_uniforms);
         self.prepared_draws.push(PreparedDraw {
             slot_index: self.prepared_draws.len(),
             bind_group_index,
+            icc_bind_group_index,
             bounds,
             screen_clip,
             pipeline_mode,
@@ -355,9 +360,18 @@ impl SceneCompositor {
 pub(super) struct PreparedDraw {
     pub(super) slot_index: usize,
     pub(super) bind_group_index: Option<usize>,
+    pub(super) icc_bind_group_index: Option<usize>,
     pub(super) bounds: Option<PhysicalRect>,
     pub(super) screen_clip: Option<PhysicalRect>,
     pub(super) pipeline_mode: ScenePipelineMode,
+}
+
+fn icc_uniform_key(color: QuadColorUniforms) -> Option<IccUniformKey> {
+    matches!(
+        color.input_kind,
+        INPUT_KIND_ICC_MATRIX_TRC | INPUT_KIND_ICC_LUT_3D
+    )
+    .then(|| IccUniformKey::from_f32_params(color.black_params))
 }
 
 pub(super) struct DrawInputs<'a> {

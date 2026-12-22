@@ -486,29 +486,24 @@ impl OutputHdrFrameState {
             );
         }
 
-        let eotf = desc
-            .map(|d| surface_tf_to_sdr_eotf(d, SdrEotfMode::SrgbPiecewise))
-            .unwrap_or(SdrEotfMode::SrgbPiecewise);
-        let primaries = desc.map_or(SurfacePrimaries::Rec709, |d| d.primaries);
-        let neutral = SdrToHdrConfig {
-            sdr_white_nits: DEFAULT_SDR_WHITE_NITS,
-            eotf,
-            black_level_offset: 0.0,
-            contrast: 1.0,
-            saturation: 1.0,
-            inverse_tone_map: InverseToneMapMode::Off,
-            ..SdrToHdrConfig::default()
-        };
-        Some(
-            QuadColorUniforms::from_sdr_config(
-                &neutral,
-                primaries_matrix_for(primaries),
-                alpha_mode,
-            )
-            .with_relative_gamut_intent(is_relative_gamut_intent(desc))
-            .with_limited_range(limited, is_10bit_buffer)
-            .with_output_is_sdr(true, DEFAULT_SDR_WHITE_NITS),
-        )
+        if let Some(u) = resolve_icc_uniforms(IccUniformInput {
+            desc,
+            white_nits: DEFAULT_SDR_WHITE_NITS,
+            alpha_mode,
+            limited,
+            is_10bit_buffer,
+        }) {
+            return Some(u.with_output_is_sdr(true, DEFAULT_SDR_WHITE_NITS));
+        }
+
+        Some(neutral_sdr_output_uniforms(SurfaceUniformInput {
+            hdr_cfg,
+            desc,
+            repr,
+            alpha_mode,
+            limited,
+            is_10bit_buffer,
+        }))
     }
 
     fn resolve_hdr_scene_uniforms(
@@ -542,6 +537,16 @@ impl OutputHdrFrameState {
                 limited,
                 is_10bit_buffer,
             });
+        }
+
+        if let Some(u) = resolve_icc_uniforms(IccUniformInput {
+            desc,
+            white_nits: sdr_cfg.sdr_white_nits,
+            alpha_mode,
+            limited,
+            is_10bit_buffer,
+        }) {
+            return u;
         }
 
         let effective_eotf = desc
@@ -619,6 +624,115 @@ struct SurfaceUniformInput<'a> {
     alpha_mode: u32,
     limited: bool,
     is_10bit_buffer: bool,
+}
+
+fn neutral_sdr_output_uniforms(input: SurfaceUniformInput<'_>) -> QuadColorUniforms {
+    let eotf = input
+        .desc
+        .map(|d| surface_tf_to_sdr_eotf(d, SdrEotfMode::SrgbPiecewise))
+        .unwrap_or(SdrEotfMode::SrgbPiecewise);
+    let primaries = input.desc.map_or(SurfacePrimaries::Rec709, |d| d.primaries);
+    let neutral = SdrToHdrConfig {
+        sdr_white_nits: DEFAULT_SDR_WHITE_NITS,
+        eotf,
+        black_level_offset: 0.0,
+        contrast: 1.0,
+        saturation: 1.0,
+        inverse_tone_map: InverseToneMapMode::Off,
+        ..SdrToHdrConfig::default()
+    };
+    QuadColorUniforms::from_sdr_config(&neutral, primaries_matrix_for(primaries), input.alpha_mode)
+        .with_relative_gamut_intent(is_relative_gamut_intent(input.desc))
+        .with_limited_range(input.limited, input.is_10bit_buffer)
+        .with_output_is_sdr(true, DEFAULT_SDR_WHITE_NITS)
+}
+
+struct IccUniformInput {
+    desc: Option<SurfaceColorDescription>,
+    white_nits: f32,
+    alpha_mode: u32,
+    limited: bool,
+    is_10bit_buffer: bool,
+}
+
+fn resolve_icc_uniforms(input: IccUniformInput) -> Option<QuadColorUniforms> {
+    let meta = input.desc?.icc?;
+    let u = if meta.is_lut3d {
+        QuadColorUniforms::from_icc_lut_3d(input.white_nits, meta.digest, input.alpha_mode)
+    } else {
+        QuadColorUniforms::from_icc_matrix_trc(
+            meta.rgb_to_bt2020,
+            input.white_nits,
+            meta.digest,
+            input.alpha_mode,
+        )
+    };
+    Some(
+        u.with_relative_gamut_intent(is_relative_gamut_intent(input.desc))
+            .with_limited_range(input.limited, input.is_10bit_buffer),
+    )
+}
+
+#[cfg(test)]
+pub(crate) struct IccUniformProbe {
+    pub(crate) matrix_trc_input_kind: u32,
+    pub(crate) lut_3d_input_kind: u32,
+    pub(crate) quad_hashes_differ: bool,
+    pub(crate) backdrop_hashes_differ: bool,
+}
+
+#[cfg(test)]
+pub(crate) struct IccProbeInputs {
+    pub(crate) mt_desc: SurfaceColorDescription,
+    pub(crate) lut_desc: SurfaceColorDescription,
+    pub(crate) alt_mt_desc: SurfaceColorDescription,
+}
+
+#[cfg(test)]
+pub(crate) fn probe_icc_uniforms_and_hashes(
+    state: &KylverState,
+    output_id: OutputId,
+    inputs: IccProbeInputs,
+) -> IccUniformProbe {
+    let spec = OutputRenderTargetSpec {
+        output_id,
+        logical_rect: kylver_core::Rect::new(0.0, 0.0, 1920.0, 1080.0),
+        physical_size: (1920, 1080),
+        scale: 1.0,
+        transform: OutputTransform::Normal,
+        mirror_source: None,
+        color_matrix: None,
+        target_encoding: OutputTargetEncoding::HdrPqScanout,
+        hdr_swap_rb: false,
+    };
+    let hdr_ctx = OutputHdrFrameState::resolve(state, spec, false);
+    let repr = SurfaceColorRepresentation::default();
+    let u_mt = hdr_ctx
+        .resolve_color_uniforms_from_meta(None, Some(inputs.mt_desc), repr, false)
+        .expect("mt uniforms");
+    let u_lut = hdr_ctx
+        .resolve_color_uniforms_from_meta(None, Some(inputs.lut_desc), repr, false)
+        .expect("lut uniforms");
+    let u_alt = hdr_ctx
+        .resolve_color_uniforms_from_meta(None, Some(inputs.alt_mt_desc), repr, false)
+        .expect("alt mt uniforms");
+
+    let mut quad_hash_a = 0xcbf2_9ce4_8422_2325;
+    let mut quad_hash_b = 0xcbf2_9ce4_8422_2325;
+    hash_quad_color_uniforms(&mut quad_hash_a, Some(u_mt));
+    hash_quad_color_uniforms(&mut quad_hash_b, Some(u_alt));
+
+    let mut b1 = super::backdrop::BackdropFingerprintHasher::new();
+    let mut b2 = super::backdrop::BackdropFingerprintHasher::new();
+    mix_backdrop_color_uniforms(&mut b1, Some(u_mt));
+    mix_backdrop_color_uniforms(&mut b2, Some(u_alt));
+
+    IccUniformProbe {
+        matrix_trc_input_kind: u_mt.input_kind,
+        lut_3d_input_kind: u_lut.input_kind,
+        quad_hashes_differ: quad_hash_a != quad_hash_b,
+        backdrop_hashes_differ: b1.finish() != b2.finish(),
+    }
 }
 
 fn spec_is_hdr_output(state: &KylverState, spec: OutputRenderTargetSpec) -> bool {

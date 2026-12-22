@@ -22,6 +22,7 @@ use wayland_protocols::wp::{
         wp_color_management_surface_feedback_v1::{self, WpColorManagementSurfaceFeedbackV1},
         wp_color_management_surface_v1::WpColorManagementSurfaceV1,
         wp_color_manager_v1::{self, Feature, Primaries, TransferFunction, WpColorManagerV1},
+        wp_image_description_creator_icc_v1::WpImageDescriptionCreatorIccV1,
         wp_image_description_creator_params_v1::WpImageDescriptionCreatorParamsV1,
         wp_image_description_info_v1::{self, WpImageDescriptionInfoV1},
         wp_image_description_v1::{self, Cause as ImageDescCause, WpImageDescriptionV1},
@@ -41,21 +42,21 @@ use super::types::{
 use crate::state::{ClientState, KylverState};
 
 #[derive(Default)]
-struct ColorClient {
-    compositor: Option<WlCompositor>,
+pub(super) struct ColorClient {
+    pub(super) compositor: Option<WlCompositor>,
     shm: Option<WlShm>,
     output: Option<WlOutput>,
     cm_global: Option<(u32, u32)>,
-    cm_mgr: Option<WpColorManagerV1>,
+    pub(super) cm_mgr: Option<WpColorManagerV1>,
     cr_mgr: Option<WpColorRepresentationManagerV1>,
     frog_global: Option<(u32, u32)>,
-    features: Vec<u32>,
+    pub(super) features: Vec<u32>,
     tfs: Vec<u32>,
     primaries: Vec<u32>,
     output_changed_count: u32,
     wl_output_done_count: u32,
-    ready_ids: Vec<u64>,
-    failed_causes: Vec<u32>,
+    pub(super) ready_ids: Vec<u64>,
+    pub(super) failed_causes: Vec<u32>,
     info_events: Vec<&'static str>,
     repr_alpha_modes: Vec<u32>,
     repr_coeff_ranges: Vec<(u32, u32)>,
@@ -274,10 +275,11 @@ wayland_client::delegate_noop!(ColorClient: ignore WlShmPool);
 wayland_client::delegate_noop!(ColorClient: ignore WlBuffer);
 wayland_client::delegate_noop!(ColorClient: ignore ClientWlSurface);
 wayland_client::delegate_noop!(ColorClient: ignore WpColorManagementSurfaceV1);
+wayland_client::delegate_noop!(ColorClient: ignore WpImageDescriptionCreatorIccV1);
 wayland_client::delegate_noop!(ColorClient: ignore WpImageDescriptionCreatorParamsV1);
 wayland_client::delegate_noop!(ColorClient: ignore WpColorRepresentationSurfaceV1);
 
-fn setup_pair(
+pub(super) fn setup_pair(
     bind_cm_version: u32,
 ) -> (
     Display<KylverState>,
@@ -315,7 +317,7 @@ fn setup_pair(
     (display, state, conn, eq, client)
 }
 
-fn flush_round(
+pub(super) fn flush_round(
     display: &mut Display<KylverState>,
     state: &mut KylverState,
     eq: &mut EventQueue<ColorClient>,

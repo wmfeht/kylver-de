@@ -312,6 +312,9 @@ impl RenderCommands<'_> {
                 pass.set_pipeline(cp);
                 pass.set_bind_group(0, &self.gpu.uniform_bind_group, &[clear_off]);
                 pass.set_bind_group(1, &self.gpu.solid_bind_group, &[]);
+                if clear_info.is_some_and(|(_, mode)| mode.uses_hdr_shader()) {
+                    pass.set_bind_group(2, self.gpu.icc_cache.dummy_bind_group(), &[]);
+                }
                 pass.draw(0..4, 0..1);
             }
 
@@ -350,15 +353,20 @@ impl RenderCommands<'_> {
         &self,
         pass: &mut wgpu::RenderPass<'_>,
         draw: &PreparedDraw,
-        state: (&mut Option<ScenePipelineMode>, &mut Option<Option<usize>>),
+        state: (
+            &mut Option<ScenePipelineMode>,
+            &mut Option<Option<usize>>,
+            &mut Option<Option<usize>>,
+        ),
     ) -> bool {
-        let (active_mode, last_bound_tex) = state;
+        let (active_mode, last_bound_tex, last_bound_icc) = state;
         if *active_mode != Some(draw.pipeline_mode) {
             let Some(pipeline) = self.gpu.pipelines.get(&(self.format, draw.pipeline_mode)) else {
                 return false;
             };
             pass.set_pipeline(pipeline);
             *active_mode = Some(draw.pipeline_mode);
+            *last_bound_icc = None;
         }
         if *last_bound_tex != Some(draw.bind_group_index) {
             let bg = draw
@@ -367,6 +375,16 @@ impl RenderCommands<'_> {
                 .unwrap_or(&self.gpu.solid_bind_group);
             pass.set_bind_group(1, bg, &[]);
             *last_bound_tex = Some(draw.bind_group_index);
+        }
+        if draw.pipeline_mode.uses_hdr_shader()
+            && *last_bound_icc != Some(draw.icc_bind_group_index)
+        {
+            let icc_bg = draw
+                .icc_bind_group_index
+                .and_then(|idx| self.gpu.icc_cache.get_by_index(idx))
+                .unwrap_or_else(|| self.gpu.icc_cache.dummy_bind_group());
+            pass.set_bind_group(2, icc_bg, &[]);
+            *last_bound_icc = Some(draw.icc_bind_group_index);
         }
         true
     }
@@ -378,6 +396,7 @@ impl RenderCommands<'_> {
     ) -> Result<usize, GpuError> {
         let mut active_mode: Option<ScenePipelineMode> = None;
         let mut last_bound_tex = None;
+        let mut last_bound_icc = None;
         let mut current_scissor = scissor;
         let mut emitted = 0_usize;
         for draw in self.draws {
@@ -389,7 +408,11 @@ impl RenderCommands<'_> {
             if !self.apply_draw_scissor(pass, (scissor, draw.screen_clip), &mut current_scissor) {
                 continue;
             }
-            if !self.bind_draw_resources(pass, draw, (&mut active_mode, &mut last_bound_tex)) {
+            if !self.bind_draw_resources(
+                pass,
+                draw,
+                (&mut active_mode, &mut last_bound_tex, &mut last_bound_icc),
+            ) {
                 continue;
             }
             let offset = self.offset(draw.slot_index)?;

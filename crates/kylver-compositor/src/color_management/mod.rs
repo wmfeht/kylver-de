@@ -14,10 +14,14 @@ mod types;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_icc;
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use kylver_core::OutputId;
+use kylver_core::hdr::icc::CompiledIccProfile;
 use kylver_protocol::wayland::frog_color_management::frog_color_managed_surface::FrogColorManagedSurface;
 use smithay::{
     output::{Output, WeakOutput},
@@ -45,12 +49,12 @@ use smithay::{
 use crate::state::KylverState;
 
 pub use frog::FrogSurfaceData;
-pub use image_desc::{ImageDescCreatorData, ImageDescData, ImageDescState};
+pub use image_desc::{IccCreatorData, ImageDescCreatorData, ImageDescData, ImageDescState};
 pub use manager::{ColorFeedbackData, ColorOutputData, ColorSurfaceData};
 pub use representation::ColorReprSurfaceData;
 pub use types::{
     BT2020_PRIMARIES, ChromaticityCoords, ColorManagementSurfaceCachedState,
-    ColorRepresentationSurfaceCachedState, DISPLAY_P3_PRIMARIES, REC709_PRIMARIES,
+    ColorRepresentationSurfaceCachedState, DISPLAY_P3_PRIMARIES, IccSurfaceMeta, REC709_PRIMARIES,
     SurfaceAlphaMode, SurfaceColorDescription, SurfaceColorRange, SurfaceColorRenderIntent,
     SurfaceColorRepresentation, SurfacePrimaries, SurfaceTransferFunction,
 };
@@ -115,6 +119,8 @@ struct FrogSurfaceRecord {
 
 use types::DescCacheKey;
 
+const MAX_CACHED_CPU_ICC_PROFILES: usize = 64;
+
 /// Compositor-side state backing `wp_color_management_v1`, `wp_color_representation_v1`, and
 /// `frog_color_management_v1`.
 #[derive(Debug)]
@@ -130,6 +136,8 @@ pub struct ColorManagementState {
     feedbacks: HashMap<u64, ColorFeedbackRecord>,
     repr_by_wl: HashMap<ObjectId, ReprSurfaceRecord>,
     frog_by_wl: HashMap<ObjectId, FrogSurfaceRecord>,
+    icc_profiles: HashMap<[u8; 32], (Arc<CompiledIccProfile>, u64)>,
+    icc_tick: u64,
     /// Destructor `wp_image_description_info_v1::done` events deferred until after
     /// `Display::dispatch_clients` returns (`wayland-backend 0.3.17` panics if a `type="destructor"`
     /// event destroys a `new_id` child inside the `Dispatch::request` that created it).
@@ -158,6 +166,8 @@ impl ColorManagementState {
             feedbacks: HashMap::new(),
             repr_by_wl: HashMap::new(),
             frog_by_wl: HashMap::new(),
+            icc_profiles: HashMap::new(),
+            icc_tick: 0,
             pending_info_done: Vec::new(),
         }
     }
@@ -201,6 +211,33 @@ impl ColorManagementState {
         let rev = self.next_surface_rev;
         self.next_surface_rev = rev.wrapping_add(1).max(1);
         rev
+    }
+
+    pub(super) fn store_icc_profile(&mut self, profile: Arc<CompiledIccProfile>) {
+        let digest = profile.digest();
+        self.icc_tick = self.icc_tick.wrapping_add(1);
+        if let Some(entry) = self.icc_profiles.get_mut(&digest) {
+            entry.1 = self.icc_tick;
+            return;
+        }
+        if self.icc_profiles.len() >= MAX_CACHED_CPU_ICC_PROFILES
+            && let Some((&victim, _)) = self.icc_profiles.iter().min_by_key(|(_, (_, tick))| *tick)
+        {
+            self.icc_profiles.remove(&victim);
+        }
+        self.icc_profiles.insert(digest, (profile, self.icc_tick));
+    }
+
+    #[must_use]
+    pub(crate) fn has_icc_profiles(&self) -> bool {
+        !self.icc_profiles.is_empty()
+    }
+
+    #[must_use]
+    pub(crate) fn icc_profile_ref(&self, digest: [u8; 32]) -> Option<Arc<CompiledIccProfile>> {
+        self.icc_profiles
+            .get(&digest)
+            .map(|(profile, _)| Arc::clone(profile))
     }
 
     /// Marks all `wp_color_management_output_v1` objects bound to `output_id` permanently inert
