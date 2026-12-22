@@ -254,6 +254,7 @@ fn desktop_requests(win_id: WindowId) -> Vec<ControlRequest> {
             output: None,
         },
         ControlRequest::LayoutList,
+        ControlRequest::LayoutReload,
         ControlRequest::LayoutGet { output: None },
         ControlRequest::LayoutSet {
             id: "kylver.master".to_owned(),

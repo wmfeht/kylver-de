@@ -3,7 +3,8 @@
 //! Host contract and shared input validation for live settings and headless fixtures.
 
 use kylver_luau::{
-    LockscreenKeybindPolicy, UniversalCopyPastePolicy, format_key_chord, validate_chord,
+    LockscreenKeybindPolicy, UniversalCopyPastePolicy, WorkspaceLayoutConfig, format_key_chord,
+    validate_chord,
 };
 use kylver_protocol::ipc::{
     HdrPresetTarget, HdrSaveScope, MonitorCommand, OutputSummary, SyncPreviewReport,
@@ -31,9 +32,9 @@ use super::audio::{AudioTarget, DefaultDevice};
 use crate::host::{
     ConfigFileKind, ConfigHealth, DecorationPackSummary, DisplaysSnapshot,
     ExtensionSettingsDescriptor, HdrSettingsSnapshot, InputConfigSnapshot, KeybindEntry,
-    LuauConfigEntry, NetworkSettingsSnapshot, NightLightSettings, NotificationsRuntimeStatus,
-    PinnedItemSummary, PowerLockSnapshot, ReloadAllReport, ResetSelection, SettingsDiagnostics,
-    ThemeCatalogEntry,
+    LayoutPluginSummary, LuauConfigEntry, NetworkSettingsSnapshot, NightLightSettings,
+    NotificationsRuntimeStatus, PinnedItemSummary, PowerLockSnapshot, ReloadAllReport,
+    ResetSelection, SettingsDiagnostics, ThemeCatalogEntry,
 };
 
 // Rust requires a single impl per trait and type. Declare the contract once, grouped by
@@ -209,6 +210,22 @@ settings_host! {
         /// # Errors
         /// Returns a human-readable error string if IPC fails.
         fn set_layout(&self, id: &str) -> Result<(), String>;
+    }
+
+    layouts {
+        fn list_layouts(&self) -> Vec<LayoutPluginSummary>;
+
+        fn reload_layouts(&self) -> Result<(), String>;
+
+        fn workspace_layouts(&self) -> WorkspaceLayoutConfig;
+
+        fn set_workspace_layout_assignment(
+            &self,
+            workspace: u32,
+            layout_id: Option<&str>,
+        ) -> Result<(), String>;
+
+        fn update_layout_default(&self, id: &str, key: &str, value: Value) -> Result<(), String>;
     }
 
     keybinds {

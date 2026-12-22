@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use kylver_kit::{KylverLook, ScrollBar};
-use kylver_luau::{LockscreenKeybindPolicy, UniversalCopyPastePolicy};
+use kylver_luau::{LockscreenKeybindPolicy, UniversalCopyPastePolicy, WorkspaceLayoutConfig};
 use kylver_protocol::ipc::{OutputSummary, SyncPreviewReport, WindowRuleSummary};
 use kylver_protocol::shm_ring::PanelGlassSpec;
 use kylver_services::{
@@ -23,8 +23,9 @@ use crate::font_picker::{FontPickerState, FontSlot};
 use crate::host::{
     ConfigFileKind, ConfigHealth, DecorationPackSummary, DisplaysSnapshot,
     ExtensionSettingsDescriptor, HdrSettingsSnapshot, InputConfigSnapshot, KeybindEntry,
-    KylverSettingsHost, LuauConfigEntry, NetworkSettingsSnapshot, PinnedItemSummary,
-    PowerLockSnapshot, ReloadAllReport, ResetSelection, SettingsDiagnostics, ThemeCatalogEntry,
+    KylverSettingsHost, LayoutPluginSummary, LuauConfigEntry, NetworkSettingsSnapshot,
+    PinnedItemSummary, PowerLockSnapshot, ReloadAllReport, ResetSelection, SettingsDiagnostics,
+    ThemeCatalogEntry,
 };
 use crate::pages::bar::{ActiveBarWidgetDrag, BarWidgetDragState};
 use crate::pages::launcher::PinnedItemDragState;
@@ -114,6 +115,8 @@ pub struct SettingsState {
     pub pinned_items: Vec<PinnedItemSummary>,
     /// Cached window decoration packs.
     pub decorations: Vec<DecorationPackSummary>,
+    pub layouts: Vec<LayoutPluginSummary>,
+    pub workspace_layouts: WorkspaceLayoutConfig,
     /// Cached declarative keybind entries with conflict markers.
     pub keybinds: Vec<KeybindEntry>,
     /// Cached window resize step in logical pixels.
@@ -208,6 +211,8 @@ pub struct SettingsState {
     pub selected_extension_id: Option<String>,
     /// Search revision for which the user closed the automatic extension result.
     pub(crate) collapsed_extension_search: Option<u64>,
+    pub selected_layout_id: Option<String>,
+    pub(crate) collapsed_layout_search: Option<u64>,
     /// Expanded Luau traceback panels keyed by extension ID.
     pub expanded_tracebacks: BTreeSet<String>,
     /// Two-step reset-all confirmation state (used by Page 8).
@@ -351,6 +356,8 @@ impl SettingsState {
             theme_catalog: host.theme_catalog(),
             pinned_items: host.pinned_items(),
             decorations: host.list_decorations(),
+            layouts: host.list_layouts(),
+            workspace_layouts: host.workspace_layouts(),
             keybinds: Vec::new(),
             resize_step_px: kylver_luau::DEFAULT_RESIZE_STEP_PX,
             lockscreen_keybind_policy: LockscreenKeybindPolicy::default(),
@@ -401,6 +408,8 @@ impl SettingsState {
             pending_recording_cancel: None,
             selected_extension_id: None,
             collapsed_extension_search: None,
+            selected_layout_id: None,
+            collapsed_layout_search: None,
             expanded_tracebacks: BTreeSet::new(),
             confirm_reset_all: false,
             reset_selection: ResetSelection::default(),
@@ -637,6 +646,8 @@ impl SettingsState {
         self.shell_config = self.host.shell_config();
         self.pinned_items = self.host.pinned_items();
         self.decorations = self.host.list_decorations();
+        self.layouts = self.host.list_layouts();
+        self.workspace_layouts = self.host.workspace_layouts();
         self.refresh_keybinds();
         self.extensions = self.host.list_extensions();
         self.luau_configs = self.host.luau_configs();
@@ -653,6 +664,7 @@ impl SettingsState {
         self.config_health = self.host.config_health();
 
         self.reconcile_extension_selection();
+        self.reconcile_layout_selection();
         self.rebuild_look();
         if self.look.families != prev_families {
             self.pending_font_sync = true;

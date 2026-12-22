@@ -4,6 +4,8 @@
 //! 1-click editor handoff, installed shell extensions list with health badges & collapsible error
 //! tracebacks, and schema-driven native settings controls in each extension's drawer.
 
+mod layouts;
+
 use std::borrow::Cow;
 
 use kylver_kit::{IconName, KylverLook};
@@ -25,7 +27,7 @@ use crate::search::{SearchMeta, SearchQuery};
 use crate::state::SettingsState;
 
 /// Searchable keywords for global settings search across the Extensions & Scripts page.
-pub const SEARCH_KEYWORDS: &str = "extensions scripts luau plugins layouts decorations master dwindle scroll floating reload edit schema settings error traceback";
+pub const SEARCH_KEYWORDS: &str = "extensions scripts luau plugins layouts decorations master dwindle scroll floating reload edit schema settings error traceback bundled user override focus policy hover click workspace layouts.toml manifest.toml";
 
 const WINDOW_LAYOUTS_META: SearchMeta = SearchMeta::new(
     "extensions-window-layouts",
@@ -51,12 +53,18 @@ pub fn matches_search(state: &SettingsState, needle: &str) -> bool {
     matches_query(state, &SearchQuery::parse(needle))
 }
 
+fn any_layout_section_matches(state: &SettingsState, query: &SearchQuery) -> bool {
+    layout_matches(state, query)
+        || layouts::any_layout_matches(state, query)
+        || layouts::WORKSPACE_LAYOUTS_META.matches(query)
+}
+
 #[must_use]
 pub fn matches_query(state: &SettingsState, query: &SearchQuery) -> bool {
     if query.is_empty() {
         return true;
     }
-    if layout_matches(state, query) || decoration_matches(state, query) {
+    if any_layout_section_matches(state, query) || decoration_matches(state, query) {
         return true;
     }
     EXTENSIONS_LIST_META.matches(query)
@@ -139,6 +147,22 @@ pub fn build(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
     if let Some(card) = scripts_section(state, &query, menu_layer) {
         out.push(section_heading(look, "PROGRAMMATIC LUAU SCRIPTS", true).key("scripts-heading"));
         out.push(card.key("scripts-card"));
+    }
+
+    let layouts_list_matches = layouts::LAYOUTS_LIST_META.matches(&query);
+    if let Some(card) =
+        layouts::layouts_list_section(state, layouts_list_matches, &query, menu_layer)
+    {
+        out.push(section_heading(look, "INSTALLED LAYOUTS", out.is_empty()).key("layouts-heading"));
+        out.push(card.key("layouts-card"));
+    }
+
+    if let Some(card) = layouts::workspace_layouts_section(state, &query, menu_layer) {
+        out.push(
+            section_heading(look, "PER-WORKSPACE LAYOUTS", out.is_empty())
+                .key("workspace-layouts-heading"),
+        );
+        out.push(card.key("workspace-layouts-card"));
     }
 
     let ext_list_matches = EXTENSIONS_LIST_META.matches(&query);

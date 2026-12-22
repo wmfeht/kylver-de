@@ -64,6 +64,10 @@ impl PluginRow<'_> {
                 format!("app-sync-target-row-{id}"),
                 format!("app-sync-drawer-{id}"),
             ),
+            SchemaFormTarget::Layout(id) => (
+                format!("layouts-select-{id}"),
+                format!("layouts-drawer-{id}"),
+            ),
         };
         Disclosure::new(&key, expanded)
             .trigger_key(key.clone())
@@ -93,7 +97,9 @@ impl PluginRow<'_> {
     fn trigger(&self, look: &KylverLook, title: El) -> El {
         let c = &look.kit.c;
         let id = match &self.target {
-            SchemaFormTarget::Extension(id) | SchemaFormTarget::SyncTarget(id) => id,
+            SchemaFormTarget::Extension(id)
+            | SchemaFormTarget::SyncTarget(id)
+            | SchemaFormTarget::Layout(id) => id,
         };
         let description = match self.description.trim() {
             "" => id.clone(),
@@ -137,6 +143,7 @@ fn toggle(state: &mut SettingsState, target: &SchemaFormTarget, expanded: bool) 
     match (target, expanded) {
         (SchemaFormTarget::Extension(id), false) => state.select_extension(id),
         (SchemaFormTarget::SyncTarget(id), false) => state.select_sync_target(id),
+        (SchemaFormTarget::Layout(id), false) => state.select_layout_plugin(id),
         (SchemaFormTarget::Extension(_), true) => {
             state.selected_extension_id = None;
             state.collapsed_extension_search = Some(state.search_query.content_revision());
@@ -144,6 +151,10 @@ fn toggle(state: &mut SettingsState, target: &SchemaFormTarget, expanded: bool) 
         (SchemaFormTarget::SyncTarget(_), true) => {
             state.selected_sync_target = None;
             state.collapsed_sync_search = Some(state.search_query.content_revision());
+        }
+        (SchemaFormTarget::Layout(_), true) => {
+            state.selected_layout_id = None;
+            state.collapsed_layout_search = Some(state.search_query.content_revision());
         }
     }
 }

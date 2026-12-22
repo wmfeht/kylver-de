@@ -100,7 +100,7 @@ fn live_host_partial_reload_reports_unreachable_shell() {
     let listener = UnixListener::bind(&sock_path).expect("bind mock socket");
 
     let server = thread::spawn(move || {
-        for _ in 0..7 {
+        for _ in 0..8 {
             let Ok((mut stream, _)) = listener.accept() else {
                 break;
             };
@@ -109,7 +109,8 @@ fn live_host_partial_reload_reports_unreachable_shell() {
                 ControlRequest::ShellReload => {
                     ControlResponse::err("kylver-shell is not connected")
                 }
-                ControlRequest::Decoration { .. }
+                ControlRequest::LayoutReload
+                | ControlRequest::Decoration { .. }
                 | ControlRequest::Hdr { .. }
                 | ControlRequest::WorkflowReload
                 | ControlRequest::Input { .. }

@@ -2,7 +2,7 @@
 
 //! Settings page snapshots and catalog entries.
 
-use kylver_luau::{KeybindCategory, validate_chord};
+use kylver_luau::{DefaultValue, FocusPolicy, KeybindCategory, SettingFieldSchema, validate_chord};
 use kylver_protocol::ipc::{InputDeviceSummary, NightLightSnapshot, OutputSummary, WindowSummary};
 use kylver_services::{
     AppInhibitor, BacklightStatus, BarLayoutConfig, DEFAULT_CHARGE_LIMIT_PERCENT, EditorTarget,
@@ -98,6 +98,36 @@ pub struct DecorationPackSummary {
     pub is_custom: bool,
     /// Editor handoff target for opening this pack's `decoration.luau`.
     pub editor_target: EditorTarget,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LayoutPluginSummary {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub description: String,
+    pub icon: Option<String>,
+    pub focus_policy: FocusPolicy,
+    pub is_bundled: bool,
+    pub is_override: bool,
+    pub entry_file: String,
+    pub manifest_target: EditorTarget,
+    pub script_target: EditorTarget,
+    pub defaults: BTreeMap<String, DefaultValue>,
+    pub settings_schema: Vec<SettingFieldSchema>,
+}
+
+impl LayoutPluginSummary {
+    #[must_use]
+    pub fn default_json(&self, key: &str) -> Option<serde_json::Value> {
+        self.defaults.get(key).map(|value| match value {
+            DefaultValue::Bool(b) => serde_json::Value::Bool(*b),
+            DefaultValue::Int(i) => serde_json::Value::from(*i),
+            DefaultValue::Float(f) => serde_json::Number::from_f64(*f)
+                .map_or(serde_json::Value::Null, serde_json::Value::Number),
+            DefaultValue::String(s) => serde_json::Value::String(s.clone()),
+        })
+    }
 }
 
 /// Live `org.freedesktop.Notifications` daemon status returned by `kylver-shell`.

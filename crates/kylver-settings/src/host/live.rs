@@ -35,6 +35,7 @@ pub(super) mod extensions;
 pub(super) mod hdr;
 pub(super) mod input;
 pub(super) mod keybinds;
+pub(super) mod layouts;
 pub(super) mod maintenance;
 pub(super) mod network;
 pub(super) mod notifications;

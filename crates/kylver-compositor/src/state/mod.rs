@@ -228,7 +228,7 @@ pub struct KylverState {
     /// Live `notify` filesystem watcher for `~/.config/kylver/keybinds.toml` hot-reloads.
     pub keybinds_watcher: Option<ThemeWatcher>,
     /// Path to persisted per-workspace layout selections (`~/.config/kylver/layouts.toml`).
-    workspace_layouts_path: Option<PathBuf>,
+    pub(crate) workspace_layouts_path: Option<PathBuf>,
     /// Live `notify` filesystem watcher for `~/.config/kylver/layouts.toml` hot-reloads.
     layouts_config_watcher: Option<ThemeWatcher>,
     /// Live `notify` filesystem watcher for layered `theme.toml` and `themes/*.toml` reloads.
