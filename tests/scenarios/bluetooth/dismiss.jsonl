@@ -1,0 +1,5 @@
+{"version":1,"scenario":"dismiss-bluetooth","host":"offline","fixture":"rich","variants":[{"id":"compact","size":[800,600]},{"id":"narrow","size":[840,600]},{"id":"medium","size":[900,600]},{"id":"wide","size":[1440,600]}]}
+{"click":{"key":"luau-bar:kylver.bluetooth:bt_bar_btn","within":{"surface":"bar"}}}
+{"wait":{"visible":{"role":"button","name":"Dismiss panel","within":{"surface":"bluetooth"}}},"message":"Bluetooth opens"}
+{"click":{"role":"button","name":"Dismiss panel","within":{"surface":"bluetooth"}}}
+{"wait":{"visible":{"key":"luau-bar:kylver.bluetooth:bt_bar_btn","within":{"surface":"bar"}}},"message":"Bluetooth closes and the bar returns"}
