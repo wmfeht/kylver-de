@@ -76,7 +76,12 @@ impl Query {
         if matches.next().is_some() {
             return Err(Code::Ambiguous);
         }
-        Ok(json!({"source":"atspi","surface":self.window,"role":control.role,"name":control.name}))
+        let mut result =
+            json!({"source":"atspi","surface":self.window,"role":control.role,"name":control.name});
+        if let Some(bounds) = control.bounds_px {
+            result["bounds_px"] = json!(bounds);
+        }
+        Ok(result)
     }
 }
 
@@ -164,6 +169,32 @@ mod tests {
     }
 
     #[test]
+    fn isolated_atspi_find_and_inspect_report_only_available_bounds() {
+        let find = Query::decode(
+            Op::UiFind,
+            json!({"within":{"window":"w1"},"role":"button","name":"Save"}),
+        )
+        .expect("selector");
+        let inspect = Query::decode(Op::UiInspect, json!({"ref":"w1"})).expect("inspection");
+        for bounds_px in [None, Some([-4, 3, 50, 23])] {
+            let tree = || Tree {
+                controls: vec![Control {
+                    role: "button".into(),
+                    name: "Save".into(),
+                    parent: None,
+                    bounds_px,
+                }],
+                truncated: false,
+            };
+            let list = inspect.response(tree()).expect("controls");
+            let found = find.response(tree()).expect("match");
+            let expected = bounds_px.map(|bounds| json!(bounds));
+            assert_eq!(list["controls"][0].get("bounds_px"), expected.as_ref());
+            assert_eq!(found.get("bounds_px"), expected.as_ref());
+        }
+    }
+
+    #[test]
     fn isolated_atspi_never_picks_a_duplicate_or_partial_match() {
         let find = Query::decode(
             Op::UiFind,
@@ -174,6 +205,7 @@ mod tests {
             role: "button".into(),
             name: "Connect".into(),
             parent: None,
+            bounds_px: None,
         };
         let mut tree = Tree::default();
         assert_eq!(find.response(tree), Err(Code::NotFound));

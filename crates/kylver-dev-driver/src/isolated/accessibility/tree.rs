@@ -3,7 +3,7 @@
 use std::collections::{HashSet, VecDeque};
 use std::time::Duration;
 
-use atspi_common::Role;
+use atspi_common::{CoordType, Role};
 use serde::Serialize;
 use zbus::{Connection, Proxy, proxy::CacheProperties, zvariant::OwnedObjectPath};
 
@@ -20,6 +20,8 @@ pub(super) struct Control {
     pub(super) role: String,
     pub(super) name: String,
     pub(super) parent: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) bounds_px: Option<[i32; 4]>,
 }
 
 #[derive(Default)]
@@ -92,6 +94,28 @@ async fn root(conn: &Connection, registry: &str) -> Result<Object> {
     Ok(window)
 }
 
+async fn bounds(node: &Proxy<'_>) -> Option<[i32; 4]> {
+    let request = node.connection().call_method(
+        Some(node.destination().as_str()),
+        node.path().as_str(),
+        Some("org.a11y.atspi.Component"),
+        "GetExtents",
+        &CoordType::Window,
+    );
+    let reply = tokio::time::timeout(Duration::from_millis(100), request)
+        .await
+        .ok()?
+        .ok()?;
+    let (x, y, width, height) = reply.body().deserialize().ok()?;
+    valid_bounds([x, y, width, height])
+}
+
+fn valid_bounds(rect: [i32; 4]) -> Option<[i32; 4]> {
+    let [_, _, width, height] = rect;
+    (width > 0 && height > 0 && rect.iter().all(|n| n.unsigned_abs() <= u32::from(u16::MAX)))
+        .then_some(rect)
+}
+
 async fn describe(node: &Proxy<'_>, parent: Option<usize>) -> Result<Control> {
     let role_id: u32 = node
         .call("GetRole", &())
@@ -109,6 +133,7 @@ async fn describe(node: &Proxy<'_>, parent: Option<usize>) -> Result<Control> {
         role: role.to_owned(),
         name,
         parent,
+        bounds_px: bounds(node).await,
     })
 }
 
@@ -148,6 +173,21 @@ async fn walk(conn: &Connection, window: &Object, limit: usize) -> Result<Tree> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn isolated_atspi_keeps_partial_bounds_and_omits_invalid_extents() {
+        let partial = [-4, 10, 75, 19];
+        assert_eq!(valid_bounds(partial), Some(partial));
+        for invalid in [
+            [0, 0, 0, 10],
+            [0, 0, 10, -1],
+            [i32::MIN, i32::MIN, 10, 10],
+            [10, 10, i32::MAX, 10],
+            [10, i32::MAX, 10, 10],
+        ] {
+            assert_eq!(valid_bounds(invalid), None);
+        }
+    }
 
     #[test]
     fn isolated_atspi_requires_one_provider_and_one_window() {

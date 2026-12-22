@@ -278,7 +278,28 @@ fn zenity_discovers_private_atspi_controls() {
         .send(json!({"op":"ui.find","within":{"window":window},"role":"button","name":"OK"}));
     assert_eq!(found["name"], "OK", "{found}");
     assert_eq!(found["surface"], *window);
-    println!("Private AT-SPI discovered {}", found["name"]);
+    let bounds = found["bounds_px"].as_array().expect("window-local bounds");
+    assert_eq!(bounds.len(), 4);
+    assert!(
+        bounds[2..]
+            .iter()
+            .all(|n| n.as_u64().is_some_and(|v| v > 0))
+    );
+    assert!(
+        tree["controls"]
+            .as_array()
+            .expect("controls")
+            .iter()
+            .any(|node| {
+                node["name"] == "OK"
+                    && node["role"] == "button"
+                    && node["bounds_px"] == found["bounds_px"]
+            })
+    );
+    println!(
+        "Private AT-SPI discovered {} at {}",
+        found["name"], found["bounds_px"]
+    );
 }
 
 #[test]
