@@ -9,6 +9,7 @@ use kylver_protocol::automation::{ErrorCode, Limits, read_frame, write_frame};
 use kylver_protocol::ipc::{
     broker::{
         TrustedExecutable,
+        panel::{OBSERVATION_BYTES, ObservePanel, ObservedPanel, PanelTree},
         scene::{
             Event, FRAME_BYTES, HANDSHAKE, InspectPanel, PanelScene, ShowActivity, VERSION, path,
         },
@@ -16,6 +17,7 @@ use kylver_protocol::ipc::{
     default_socket_path,
 };
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use serde::de::DeserializeOwned;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 use tokio::time::timeout_at;
@@ -52,12 +54,13 @@ struct Channel {
 }
 
 impl Channel {
-    async fn open(
+    async fn open<T: DeserializeOwned>(
         socket: &Path,
         compositor: TrustedExecutable,
         request: &impl serde::Serialize,
         deadline: Instant,
-    ) -> Option<(Self, Event)> {
+        reply_limit: usize,
+    ) -> Option<(Self, T)> {
         if Instant::now() >= deadline {
             return None;
         }
@@ -70,13 +73,13 @@ impl Channel {
             let mut frame = Vec::new();
             write_frame(&mut frame, request, FRAME_BYTES).ok()?;
             peer.write_all(&frame).await.ok()?;
-            let event = receive(&mut peer).await?;
+            let reply = receive(&mut peer, reply_limit).await?;
             let channel = Self {
                 peer,
                 compositor,
                 deadline,
             };
-            (channel.current() && Instant::now() < handshake).then_some((channel, event))
+            (channel.current() && Instant::now() < handshake).then_some((channel, reply))
         };
         timeout_at(handshake.into(), connect).await.ok()?
     }
@@ -124,11 +127,26 @@ impl SceneWatch {
             return None;
         }
         let (channel, Event::Panel(scene)) =
-            Channel::open(socket, compositor, &scope, deadline).await?
+            Channel::open(socket, compositor, &scope, deadline, FRAME_BYTES).await?
         else {
             return None;
         };
         (scene.scope == scope).then_some(Self { scene, channel })
+    }
+
+    pub(crate) async fn observe(
+        socket: &Path,
+        compositor: TrustedExecutable,
+        scope: InspectPanel,
+        deadline: Instant,
+    ) -> Option<(Self, PanelTree)> {
+        if scope.version != VERSION {
+            return None;
+        }
+        let request = ObservePanel { observe: scope };
+        let (channel, ObservedPanel { scene, tree }) =
+            Channel::open(socket, compositor, &request, deadline, OBSERVATION_BYTES).await?;
+        (scene.scope == scope).then_some((Self { scene, channel }, tree))
     }
 
     pub fn current(&self) -> Option<&PanelScene> {
@@ -206,7 +224,7 @@ impl ActivityWatch {
             activity: NonZeroU64::new(NEXT.fetch_add(1, Ordering::Relaxed))?,
         };
         let (channel, Event::Presented { activity }) =
-            Channel::open(socket, compositor, &request, deadline).await?
+            Channel::open(socket, compositor, &request, deadline, FRAME_BYTES).await?
         else {
             return None;
         };
@@ -225,19 +243,20 @@ impl ActivityWatch {
     }
 }
 
-async fn receive(peer: &mut UnixStream) -> Option<Event> {
-    let mut bytes = [0; FRAME_BYTES];
+async fn receive<T: DeserializeOwned>(peer: &mut UnixStream, limit: usize) -> Option<T> {
+    let mut bytes = vec![0; limit];
     let mut len = 0;
     while len < bytes.len() {
         let count = peer.read(&mut bytes[len..]).await.ok()?;
         if count == 0 {
             return None;
         }
+        let start = len;
         len += count;
-        if bytes[..len].contains(&b'\n') {
+        if bytes[start..len].contains(&b'\n') {
             let mut input = &bytes[..len];
-            let event = read_frame(&mut input, FRAME_BYTES).ok()??;
-            return input.is_empty().then_some(event);
+            let reply = read_frame(&mut input, limit).ok()??;
+            return input.is_empty().then_some(reply);
         }
     }
     None
