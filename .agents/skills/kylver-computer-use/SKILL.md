@@ -20,6 +20,12 @@ For offline sliders, request `inspect` and `semantic_act` in the original handsh
 
 For isolated desktop navigation, request `inspect` and `desktop_manage`. Read window references from `desktop.snapshot`. While Overview is open, `overview_state` reports the filter, visible windows and selection. Use `desktop.manage` with `overview.set_filter` or `overview.move_selection` and verify the resulting references. The private compositor provides committed scene state and no screenshots.
 
+### Isolated Zenity dialog
+
+Only a driver started with `--isolated --app zenity` supports keyboard input to this dialog. Request `inspect`, `window_manage` and `foreground_input` in the original handshake. Use synthetic text only. Read `application.window` from `desktop.snapshot`, focus it with `window.manage` and wait for `ui.wait` with `{"until":{"settled":true}}`. Require the same reference in `focused_window`, `keyboard_owner.ref` and any `blocking_modal.ref`.
+
+Use the dialog reference for `input.perform` fields `ref` and `expect_focus`, and the settled `structural_revision` for `expected_revision`. Send at most 256 taps in a batch using printable US ASCII text and unmodified `Backspace`, `Enter` or `Escape`. Put `Enter` or `Escape` last. After `Enter`, poll `desktop.snapshot` for up to five seconds while `application.status` is `running`. Require `submitted` and the exact expected `application.text` before reporting success. An `accepted` reply alone does not confirm submission.
+
 ## Live broker
 
 Run `kylverctl doctor --automation --json` to check live broker readiness, window coverage and limits. The current live broker grants no desktop access. A passing readiness check grants no permissions.

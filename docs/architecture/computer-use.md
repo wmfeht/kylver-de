@@ -6,7 +6,7 @@ The CLI and both development hosts share the versioned JSONL protocol in `kylver
 | --- | --- | --- |
 | `kylver-broker` | The packaged user service starts with zero grants. It supports a handshake, readiness probes and an opt-in metadata journal. Requests for desktop content and actions are denied. | `kylverctl doctor --automation --json` reports broker and accessibility service readiness. An empty window list gives no evidence about application coverage. |
 | `kylver-dev-driver` | Production Rune bar, Audio and Bluetooth panels with fixture services. Session actions stay in the worker. | CPU pixels and control data up to `rendered_offline`. |
-| `kylver-dev-driver --isolated` | Private headless compositor, two to four disposable Wayland clients, one output and no shell. | Snapshots up to `committed`. Management requests return `accepted`. Check the resulting state separately. No screenshot support. |
+| `kylver-dev-driver --isolated` | Private headless compositor with two to four disposable Wayland clients, an optional Zenity dialog, one output and no shell. | Snapshots up to `committed`. Management requests return `accepted`. Check the resulting state separately. No screenshot support. |
 
 The driver runs from the checkout and is excluded from desktop installation. Both modes clear the ambient desktop environment. Use an explicit socket for the driver and stop on connection failure. The ordinary compositor control socket speaks a separate protocol.
 
@@ -112,9 +112,40 @@ To find the first fixture window, open Overview and filter the visible windows.
 {"id":6,"op":"ui.wait","until":{"settled":true},"timeout_ms":3000}
 ```
 
-Read `observation.overview_state` in the filter reply. It includes `filter`, `visible_windows` and `selected_window` using the same window references as the snapshot. While Overview is open, send an empty filter to clear it or use `overview.move_selection` with `direction` set to `left`, `right`, `up` or `down`. Closing cancels selection and returns `overview_state` to `null`. The driver does not confirm a selection or launch an application.
+Read `observation.overview_state` in the filter reply. It includes `filter`, `visible_windows` and `selected_window` using the same window references as the snapshot. While Overview is open, send an empty filter to clear it or use `overview.move_selection` with `direction` set to `left`, `right`, `up` or `down`. Closing cancels selection and returns `overview_state` to `null`. The isolated driver cannot confirm a selection or launch an application through Overview.
 
 Inspect `structural_revision`, `keyboard_owner`, `pointer_target` and `blocking_modal` separately. Compare each window’s `desired_bounds_logical` and `visual_bounds_logical` once the scene has settled.
+
+## Type into an isolated Zenity dialog
+
+The driver can launch one real GTK application alongside the fixture windows. It runs a fixed Zenity text entry dialog in Bubblewrap with access to the private Wayland display. You need `/usr/bin/zenity`, `/usr/bin/bwrap` and permission to create user namespaces. The only supported `--app` value is `zenity`. Use synthetic text only because the session can read the submitted value.
+
+Build the driver and its sibling `kylver-test-host` together. Run `mise run test-zenity` for the automated check or start an interactive session with the second command below.
+
+```sh
+mise exec -- cargo build --workspace --all-features
+target/debug/kylver-dev-driver --isolated --app zenity --stdio
+```
+
+Send each line separately. Confirm the environment is `isolated` and all three grants are present. Use the snapshot's `application.window` for every `WINDOW_REF` in this session.
+
+```jsonl
+{"id":1,"op":"hello","version":1,"request":["inspect","window_manage","foreground_input"]}
+{"id":2,"op":"desktop.snapshot"}
+{"id":3,"op":"window.manage","request_id":"focus-dialog","window":"WINDOW_REF","action":"focus"}
+{"id":4,"op":"ui.wait","until":{"settled":true},"timeout_ms":5000}
+```
+
+Before typing, check the settled reply. Both `focused_window` and `keyboard_owner.ref` must match the dialog. If `blocking_modal` is non-null, its `ref` must also match. Stop on a mismatch. Replace `12` in the optional `expected_revision` field with the settled `structural_revision`.
+
+```jsonl
+{"id":5,"op":"input.perform","request_id":"submit-dialog","ref":"WINDOW_REF","expect_focus":"WINDOW_REF","expected_revision":12,"events":[{"text":"Hello Kylver!"},{"key":"Enter"}]}
+{"id":6,"op":"desktop.snapshot"}
+```
+
+An `accepted` reply does not guarantee that Zenity submitted the text. While `application.status` is `running`, repeat only `desktop.snapshot` with fresh IDs every 100 ms for up to five seconds. Verify that the final status is `submitted` and `application.text` equals `Hello Kylver!`. Stop on timeout, `cancelled` or `exited`. Never resend the input to check the result.
+
+Each batch supports up to 256 key taps. Use printable ASCII text on the US layout and unmodified `Backspace`, `Enter` or `Escape` presses. Put `Enter` or `Escape` last. This mode provides no shortcuts, pointer actions, AT-SPI inspection or live desktop access.
 
 ## Optional adaptive annotations
 
