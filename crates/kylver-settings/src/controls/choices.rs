@@ -280,6 +280,8 @@ pub fn segmented_toggles_owned(
     let mut strip = row()
         .padding(2.0)
         .gap(2.0)
+        .flex_wrap()
+        .max_w_full()
         .items_center()
         .radius(look.round(8.0))
         .fill(look.fill.muted)

@@ -11,9 +11,10 @@ use crate::controls::{
     choice_menu, panel_border, readable_accent_ink, row_desc_font, row_title_font,
     small_medium_font,
 };
+use crate::search::SearchQuery;
 use crate::state::SettingsState;
 
-use super::{ActiveBarWidgetDrag, zone_visible_for_search};
+use super::{ActiveBarWidgetDrag, zone_visible_for_query};
 
 mod widget;
 
@@ -32,7 +33,7 @@ struct ZoneView<'a> {
 pub(super) fn zone_builder_sections(
     state: &SettingsState,
     look: &KylverLook,
-    needle: &str,
+    query: &SearchQuery,
     menu_layer: &mut Vec<El>,
 ) -> Vec<El> {
     let layout = state.effective_bar_layout();
@@ -52,7 +53,7 @@ pub(super) fn zone_builder_sections(
 
     for zone in BarZone::ALL {
         let entries = layout.zone(zone);
-        if !zone_visible_for_search(zone, entries, needle) {
+        if !zone_visible_for_query(zone, entries, query) {
             continue;
         }
 

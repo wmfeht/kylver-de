@@ -8,7 +8,33 @@ use rune::El;
 
 use crate::controls::{ChoiceOption, ChoiceSpec, RowSpec, choice_menu, group_card, option_row};
 
+use crate::search::{SearchMeta, SearchQuery};
 use crate::state::SettingsState;
+
+const LID_BATTERY_META: SearchMeta = SearchMeta::new(
+    "power-lid-close-battery",
+    "Lid close on battery",
+    "Action triggered when closing the laptop lid while running on battery.",
+    "power lid close battery clamshell suspend lock shutdown nothing",
+);
+const LID_AC_META: SearchMeta = SearchMeta::new(
+    "power-lid-close-ac",
+    "Lid close on AC",
+    "Action triggered when closing the laptop lid while connected to AC power.",
+    "power lid close ac plugged clamshell suspend lock shutdown nothing",
+);
+const POWER_BUTTON_META: SearchMeta = SearchMeta::new(
+    "power-button-action",
+    "Power button",
+    "Action triggered when pressing the hardware power button.",
+    "power button key hardware ask menu lock suspend shutdown nothing",
+);
+
+pub(super) fn matches_query(query: &SearchQuery) -> bool {
+    LID_BATTERY_META.matches(query)
+        || LID_AC_META.matches(query)
+        || POWER_BUTTON_META.matches(query)
+}
 
 const LID_CHOICES: [PowerTriggerAction; 4] = [
     PowerTriggerAction::Suspend,
@@ -97,20 +123,16 @@ impl TriggerMenu {
 pub(super) fn section(
     state: &SettingsState,
     look: &KylverLook,
-    matches: &impl Fn(&str) -> bool,
+    query: &SearchQuery,
     menu_layer: &mut Vec<El>,
 ) -> Option<El> {
     let power_cfg = &state.shell_config.power;
     let mut rows = Vec::new();
 
-    if matches("power lid close battery clamshell suspend lock shutdown nothing") {
+    if LID_BATTERY_META.matches(query) {
         rows.push(Some(
             TriggerMenu {
-                spec: RowSpec::new(
-                    "power-lid-close-battery",
-                    "Lid close on battery",
-                    "Action triggered when closing the laptop lid while running on battery.",
-                ),
+                spec: LID_BATTERY_META.row_spec(),
                 current: power_cfg.lid_close_battery,
                 choices: &LID_CHOICES,
                 apply: |s, action| {
@@ -123,14 +145,10 @@ pub(super) fn section(
             .row(state, menu_layer),
         ));
     }
-    if matches("power lid close ac plugged clamshell suspend lock shutdown nothing") {
+    if LID_AC_META.matches(query) {
         rows.push(Some(
             TriggerMenu {
-                spec: RowSpec::new(
-                    "power-lid-close-ac",
-                    "Lid close on AC",
-                    "Action triggered when closing the laptop lid while connected to AC power.",
-                ),
+                spec: LID_AC_META.row_spec(),
                 current: power_cfg.lid_close_ac,
                 choices: &LID_CHOICES,
                 apply: |s, action| {
@@ -142,14 +160,10 @@ pub(super) fn section(
             .row(state, menu_layer),
         ));
     }
-    if matches("power button key hardware ask menu lock suspend shutdown nothing") {
+    if POWER_BUTTON_META.matches(query) {
         rows.push(Some(
             TriggerMenu {
-                spec: RowSpec::new(
-                    "power-button-action",
-                    "Power button",
-                    "Action triggered when pressing the hardware power button.",
-                ),
+                spec: POWER_BUTTON_META.row_spec(),
                 current: power_cfg.power_button,
                 choices: &BUTTON_CHOICES,
                 apply: |s, action| {

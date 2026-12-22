@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use super::*;
+use crate::search::SearchMeta;
 
 /// Quick-pick fractional scale presets (`scale_120`, label) shown above the fine-grained scale
 /// slider.
@@ -122,78 +123,229 @@ pub fn factor_to_scale_120(factor: f64) -> u32 {
     ((factor.clamp(0.75, 3.0) * 120.0).round() as u32).clamp(SCALE_MIN_120, SCALE_MAX_120)
 }
 
-pub(super) fn selected_display_section(
+const HEADER_META: SearchMeta = SearchMeta::new(
+    "displays-selected-header",
+    "Selected Display",
+    "Connected display output",
+    "displays display monitor selected internal external connector description focused",
+);
+const ENABLE_META: SearchMeta = SearchMeta::new(
+    "displays-enable",
+    "Enable display",
+    "Enable or disable output signal on this display connector.",
+    "displays display monitor enable disable power active",
+);
+const MODE_META: SearchMeta = SearchMeta::new(
+    "displays-mode",
+    "Resolution & refresh rate",
+    "Physical pixel mode and vertical refresh rate advertised by this panel.",
+    "displays display monitor resolution refresh rate hz mode high refresh 120hz 144hz 240hz",
+);
+const REFRESH_META: SearchMeta = SearchMeta::new(
+    "displays-refresh-rate",
+    "Refresh rate",
+    "Native refresh rates available (highest refresh rate preferred by default).",
+    "displays display monitor refresh rate hz high refresh 120hz 144hz 240hz",
+);
+const VRR_META: SearchMeta = SearchMeta::new(
+    "displays-vrr",
+    "Adaptive Sync (VRR)",
+    "Synchronize panel refresh rate dynamically with frame delivery to eliminate judder without tearing.",
+    "displays display monitor vrr variable refresh rate adaptive sync freesync gsync",
+);
+const SCALE_PRESETS_META: SearchMeta = SearchMeta::new(
+    "displays-scale-presets",
+    "Display scale",
+    "Quick fractional UI scaling presets (100%–200%).",
+    "displays display monitor scale scaling hidpi dpi fractional percent",
+);
+const SCALE_FINE_META: SearchMeta = SearchMeta::new(
+    "displays-scale-fine",
+    "Fine scale",
+    "Fine-grained fractional scale factor (0.75\u{00D7}–3.00\u{00D7}, step 0.05\u{00D7}, 1.00\u{00D7} native).",
+    "displays display monitor scale scaling hidpi dpi fractional factor native",
+);
+const ROTATION_META: SearchMeta = SearchMeta::new(
+    "displays-rotation",
+    "Rotation",
+    "Rotate output orientation in 90\u{00B0} clockwise increments.",
+    "displays display monitor rotation transform orientation portrait landscape degrees",
+);
+const MIRROR_META: SearchMeta = SearchMeta::new(
+    "displays-mirror",
+    "Mirror display",
+    "Duplicate another active display onto this connector.",
+    "displays display monitor mirror duplicate clone output",
+);
+const TEARING_META: SearchMeta = SearchMeta::new(
+    "displays-tearing",
+    "Screen tearing",
+    "Allow immediate fullscreen Direct Scanout page flips to reduce latency (Off: VSync, Fullscreen: apps requesting tearing, Always: force fullscreen tearing).",
+    "displays display monitor tearing screen tearing async page flip vsync low latency gaming fullscreen always",
+);
+const HDR_TOGGLE_META: SearchMeta = SearchMeta::new(
+    "displays-hdr",
+    "High Dynamic Range (HDR)",
+    "Enable binary HDR mode (ST 2084 PQ, BT.2020). Confirmed via a 15-second safety countdown.",
+    "displays display monitor hdr high dynamic range pq st2084 bt2020 10-bit 12-bit edid nits override unverified",
+);
+
+fn row_metas(state: &SettingsState, selected: &OutputSummary) -> Vec<(SearchMeta, &'static str)> {
+    let outputs = &state.display_draft_outputs;
+    let constraints = MirrorConstraints::new(outputs, selected);
+    let is_mirrored = selected
+        .mirror_of
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    let mirror_targets: Vec<String> = outputs
+        .iter()
+        .filter(|o| o.name != selected.name && is_independent_output(o))
+        .map(|o| o.name.clone())
+        .collect();
+    let current_mirror = selected
+        .mirror_of
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let forced = state.hdr_output_config(&selected.name).force_hdr_capable;
+
+    let mut items = vec![
+        (HEADER_META, ""),
+        (
+            ENABLE_META,
+            enable_description(constraints.is_sole_independent),
+        ),
+        (MODE_META, MODE_META.description),
+        (VRR_META, vrr_description(selected)),
+        (SCALE_PRESETS_META, SCALE_PRESETS_META.description),
+        (SCALE_FINE_META, SCALE_FINE_META.description),
+        (ROTATION_META, ROTATION_META.description),
+        (
+            MIRROR_META,
+            constraints.description(&mirror_targets, current_mirror),
+        ),
+        (TEARING_META, tearing_description(selected, is_mirrored)),
+        (HDR_TOGGLE_META, hdr_toggle_description(selected, forced)),
+    ];
+    if !collect_refresh_rates_for_resolution(selected, selected.width, selected.height).is_empty() {
+        items.push((REFRESH_META, REFRESH_META.description));
+    }
+    items
+}
+
+pub(super) fn matches_query(
     state: &SettingsState,
     selected: &OutputSummary,
-    matches: &impl Fn(&str) -> bool,
+    query: &SearchQuery,
+) -> bool {
+    row_metas(state, selected)
+        .into_iter()
+        .any(|(meta, desc)| meta.matches_with(query, &[desc]))
+}
+
+pub(super) fn selected_display_section(
+    ctx: &SectionContext<'_>,
+    selected: &OutputSummary,
     menu_layer: &mut Vec<El>,
 ) -> Option<El> {
+    let state = ctx.state;
     let look = &state.look;
     let mut rows = Vec::new();
     let outputs = &state.display_draft_outputs;
     let constraints = MirrorConstraints::new(outputs, selected);
-    if matches("displays display monitor selected internal external connector description enable") {
-        rows.push(Some(header(look, selected, outputs)));
-    }
-    if matches("displays display monitor enable disable power active") {
-        rows.push(Some(enable_row(
-            look,
-            selected,
-            constraints.is_sole_independent,
-        )));
-    }
-    rows.extend(mode_and_geometry_rows(state, selected, matches, menu_layer));
-    if matches("displays display monitor mirror duplicate clone output") {
-        rows.push(Some(mirror_row(state, selected, constraints, menu_layer)));
-    }
-    if matches(
-        "displays display monitor tearing screen tearing async page flip vsync low latency gaming fullscreen always",
-    ) {
-        rows.push(Some(tearing_row(look, selected)));
-    }
-    if matches(
-        "displays display monitor hdr high dynamic range pq st2084 bt2020 10-bit 12-bit edid nits",
-    ) {
-        rows.push(Some(hdr_toggle_row(state, look, selected)));
-    }
-    if !rows.is_empty() {
-        rows.push(Some(draft_actions_footer(
-            look,
-            state.display_draft_has_changes(),
-        )));
-    }
+    let descs = dynamic_descriptions(state, selected, &constraints);
+
+    ctx.push_if(&mut rows, ctx.matches(HEADER_META), || {
+        header(look, selected, outputs)
+    });
+    ctx.push_if(
+        &mut rows,
+        ctx.matches_with(ENABLE_META, &[descs.enable]),
+        || enable_row(look, selected, constraints.is_sole_independent),
+    );
+    append_mode_and_geometry_rows(ctx, selected, menu_layer, &mut rows);
+    ctx.push_if(
+        &mut rows,
+        ctx.matches_with(MIRROR_META, &[descs.mirror]),
+        || mirror_row(state, selected, constraints, menu_layer),
+    );
+    ctx.push_if(
+        &mut rows,
+        ctx.matches_with(TEARING_META, &[descs.tearing]),
+        || tearing_row(look, selected),
+    );
+    ctx.push_if(
+        &mut rows,
+        ctx.matches_with(HDR_TOGGLE_META, &[descs.hdr]),
+        || hdr_toggle_row(state, look, selected),
+    );
+    let has_rows = !rows.is_empty();
+    ctx.push_if(&mut rows, has_rows, || {
+        draft_actions_footer(look, state.display_draft_has_changes())
+    });
 
     group_card(look, rows)
 }
 
-fn mode_and_geometry_rows(
+struct DynamicDescriptions {
+    enable: &'static str,
+    mirror: &'static str,
+    tearing: &'static str,
+    hdr: &'static str,
+}
+
+fn dynamic_descriptions(
     state: &SettingsState,
     selected: &OutputSummary,
-    matches: &impl Fn(&str) -> bool,
+    constraints: &MirrorConstraints,
+) -> DynamicDescriptions {
+    let outputs = &state.display_draft_outputs;
+    let current_mirror = selected
+        .mirror_of
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let mirror_targets: Vec<String> = outputs
+        .iter()
+        .filter(|o| o.name != selected.name && is_independent_output(o))
+        .map(|o| o.name.clone())
+        .collect();
+    let forced = state.hdr_output_config(&selected.name).force_hdr_capable;
+    DynamicDescriptions {
+        enable: enable_description(constraints.is_sole_independent),
+        mirror: constraints.description(&mirror_targets, current_mirror),
+        tearing: tearing_description(selected, current_mirror.is_some()),
+        hdr: hdr_toggle_description(selected, forced),
+    }
+}
+
+fn append_mode_and_geometry_rows(
+    ctx: &SectionContext<'_>,
+    selected: &OutputSummary,
     menu_layer: &mut Vec<El>,
-) -> Vec<Option<El>> {
-    let look = &state.look;
-    let mut rows = Vec::new();
-    if matches(
-        "displays display monitor resolution refresh rate hz mode high refresh 120hz 144hz 240hz",
-    ) {
-        rows.push(Some(mode_row(state, selected, menu_layer)));
-        if let Some(refresh) = refresh_row(state, selected, menu_layer) {
-            rows.push(Some(refresh));
-        }
+    rows: &mut Vec<Option<El>>,
+) {
+    let look = &ctx.state.look;
+    let mode_hit = ctx.matches(MODE_META);
+    let show_refresh = mode_hit || ctx.matches(REFRESH_META);
+    ctx.push_if(rows, mode_hit, || mode_row(ctx.state, selected, menu_layer));
+    if show_refresh {
+        rows.extend(refresh_row(ctx.state, selected, menu_layer).map(Some));
     }
-    if matches("displays display monitor vrr variable refresh rate adaptive sync freesync gsync") {
-        rows.push(Some(vrr_row(look, selected)));
-    }
-    if matches("displays display monitor scale scaling hidpi dpi fractional percent") {
-        rows.push(Some(scale_presets(look, selected)));
-        rows.push(Some(fine_scale(state, selected)));
-    }
-    if matches("displays display monitor rotation transform orientation portrait landscape degrees")
-    {
-        rows.push(Some(rotation_row(look, selected)));
-    }
-    rows
+    let vrr_desc = vrr_description(selected);
+    ctx.push_if(rows, ctx.matches_with(VRR_META, &[vrr_desc]), || {
+        vrr_row(look, selected)
+    });
+    ctx.push_if(rows, ctx.matches(SCALE_PRESETS_META), || {
+        scale_presets(look, selected)
+    });
+    ctx.push_if(rows, ctx.matches(SCALE_FINE_META), || {
+        fine_scale(ctx.state, selected)
+    });
+    ctx.push_if(rows, ctx.matches(ROTATION_META), || {
+        rotation_row(look, selected)
+    });
 }
 
 fn subtitle(selected: &OutputSummary) -> String {
@@ -335,16 +487,24 @@ fn output_status(look: &KylverLook, selected: &OutputSummary, mut badges: El) ->
     badges
 }
 
-fn enable_row(look: &KylverLook, selected: &OutputSummary, is_sole_independent: bool) -> El {
-    let conn = selected.name.clone();
-    let desc = if is_sole_independent {
+fn enable_description(is_sole_independent: bool) -> &'static str {
+    if is_sole_independent {
         "At least one independent display must remain enabled."
     } else {
-        "Enable or disable output signal on this display connector."
-    };
+        ENABLE_META.description
+    }
+}
+
+fn enable_row(look: &KylverLook, selected: &OutputSummary, is_sole_independent: bool) -> El {
+    let conn = selected.name.clone();
+    let desc = enable_description(is_sole_independent);
     switch_row(
         look,
-        RowSpec::new("displays-enable", "Enable display", desc).disabled(is_sole_independent),
+        RowSpec {
+            description: desc,
+            ..ENABLE_META.row_spec()
+        }
+        .disabled(is_sole_independent),
         selected.enabled,
         move |s, on, _| set_enabled(s, &conn, on),
     )
@@ -427,12 +587,7 @@ fn mode_row(state: &SettingsState, selected: &OutputSummary, menu_layer: &mut Ve
     );
     option_row(
         look,
-        RowSpec::new(
-            "displays-mode",
-            "Resolution & refresh rate",
-            "Physical pixel mode and vertical refresh rate advertised by this panel.",
-        )
-        .disabled(!selected.enabled),
+        MODE_META.row_spec().disabled(!selected.enabled),
         picker,
     )
 }
@@ -466,9 +621,12 @@ fn refresh_row(
     );
     Some(option_row(
         look,
-        RowSpec::new("displays-refresh-rate", "Refresh rate", &desc)
-            .indented()
-            .disabled(disabled_refresh),
+        RowSpec {
+            description: &desc,
+            ..REFRESH_META.row_spec()
+        }
+        .indented()
+        .disabled(disabled_refresh),
         refresh_control,
     ))
 }
@@ -545,6 +703,18 @@ fn refresh_menu(
     )
 }
 
+fn vrr_description(selected: &OutputSummary) -> &'static str {
+    if !selected.vrr_capable {
+        "This display or graphics driver does not report Variable Refresh Rate (VRR) capability."
+    } else if !selected.enabled {
+        "Enable this display to configure Adaptive Sync (VRR)."
+    } else if selected.vrr_active {
+        "Synchronize panel refresh rate dynamically with frame delivery (VRR currently active)."
+    } else {
+        VRR_META.description
+    }
+}
+
 fn vrr_row(look: &KylverLook, selected: &OutputSummary) -> El {
     let vrr_modes = [VrrMode::Off, VrrMode::FullscreenOnly, VrrMode::On];
     let vrr_labels = [
@@ -553,15 +723,7 @@ fn vrr_row(look: &KylverLook, selected: &OutputSummary) -> El {
         VrrMode::On.label(),
     ];
     let disabled = !selected.enabled || !selected.vrr_capable;
-    let desc = if !selected.vrr_capable {
-        "This display or graphics driver does not report Variable Refresh Rate (VRR) capability."
-    } else if !selected.enabled {
-        "Enable this display to configure Adaptive Sync (VRR)."
-    } else if selected.vrr_active {
-        "Synchronize panel refresh rate dynamically with frame delivery (VRR currently active)."
-    } else {
-        "Synchronize panel refresh rate dynamically with frame delivery to eliminate judder without tearing."
-    };
+    let desc = vrr_description(selected);
     let control = if !selected.vrr_capable {
         badge_pill(look, "Unsupported", BadgeTone::Muted)
     } else if disabled {
@@ -588,7 +750,11 @@ fn vrr_row(look: &KylverLook, selected: &OutputSummary) -> El {
 
     option_row(
         look,
-        RowSpec::new("displays-vrr", "Adaptive Sync (VRR)", desc).disabled(disabled),
+        RowSpec {
+            description: desc,
+            ..VRR_META.row_spec()
+        }
+        .disabled(disabled),
         control,
     )
 }
@@ -625,12 +791,7 @@ fn scale_presets(look: &KylverLook, selected: &OutputSummary) -> El {
 
     option_row(
         look,
-        RowSpec::new(
-            "displays-scale-presets",
-            "Display scale",
-            "Quick fractional UI scaling presets (100%–200%).",
-        )
-        .disabled(disabled),
+        SCALE_PRESETS_META.row_spec().disabled(disabled),
         preset_control,
     )
 }
@@ -660,16 +821,10 @@ fn fine_scale(state: &SettingsState, selected: &OutputSummary) -> El {
     };
 
     option_row(
-            look,
-            RowSpec::new(
-                "displays-scale-fine",
-                "Fine scale",
-                "Fine-grained fractional scale factor (0.75\u{00D7}–3.00\u{00D7}, step 0.05\u{00D7}, 1.00\u{00D7} native).",
-            )
-            .indented()
-            .disabled(disabled),
-            fine_slider,
-        )
+        look,
+        SCALE_FINE_META.row_spec().indented().disabled(disabled),
+        fine_slider,
+    )
 }
 
 fn rotation_row(look: &KylverLook, selected: &OutputSummary) -> El {
@@ -702,16 +857,7 @@ fn rotation_row(look: &KylverLook, selected: &OutputSummary) -> El {
         )
     };
 
-    option_row(
-        look,
-        RowSpec::new(
-            "displays-rotation",
-            "Rotation",
-            "Rotate output orientation in 90\u{00B0} clockwise increments.",
-        )
-        .disabled(disabled),
-        control,
-    )
+    option_row(look, ROTATION_META.row_spec().disabled(disabled), control)
 }
 
 struct MirrorConstraints {
@@ -763,7 +909,11 @@ fn mirror_row(
     );
     option_row(
         look,
-        RowSpec::new("displays-mirror", "Mirror display", desc).disabled(!can_mirror),
+        RowSpec {
+            description: desc,
+            ..MIRROR_META.row_spec()
+        }
+        .disabled(!can_mirror),
         picker,
     )
 }
@@ -866,7 +1016,11 @@ fn tearing_row(look: &KylverLook, selected: &OutputSummary) -> El {
 
     option_row(
         look,
-        RowSpec::new("displays-tearing", "Screen tearing", desc).disabled(disabled),
+        RowSpec {
+            description: desc,
+            ..TEARING_META.row_spec()
+        }
+        .disabled(disabled),
         control,
     )
 }
@@ -883,11 +1037,9 @@ fn tearing_description(selected: &OutputSummary, is_mirrored: bool) -> &'static 
     }
 }
 
-fn hdr_toggle_row(state: &SettingsState, look: &KylverLook, selected: &OutputSummary) -> El {
-    let forced = state.hdr_output_config(&selected.name).force_hdr_capable;
+fn hdr_toggle_description(selected: &OutputSummary, forced: bool) -> &'static str {
     let capable = selected.hdr_capable || forced;
-    let disabled = !selected.enabled || !capable;
-    let desc = if !capable {
+    if !capable {
         "No CTA-861 HDR metadata detected. Enable 'Allow unverified HDR' below to override."
     } else if !selected.enabled {
         "Enable this display to toggle High Dynamic Range (HDR)."
@@ -896,8 +1048,15 @@ fn hdr_toggle_row(state: &SettingsState, look: &KylverLook, selected: &OutputSum
     } else if selected.hdr_enabled {
         "HDR staged or pending confirmation via the compositor 15-second safety timer."
     } else {
-        "Enable binary HDR mode (ST 2084 PQ, BT.2020). Confirmed via a 15-second safety countdown."
-    };
+        HDR_TOGGLE_META.description
+    }
+}
+
+fn hdr_toggle_row(state: &SettingsState, look: &KylverLook, selected: &OutputSummary) -> El {
+    let forced = state.hdr_output_config(&selected.name).force_hdr_capable;
+    let capable = selected.hdr_capable || forced;
+    let disabled = !selected.enabled || !capable;
+    let desc = hdr_toggle_description(selected, forced);
 
     let mut pills = row().gap(6.0).items_center();
     if capable {
@@ -935,7 +1094,11 @@ fn hdr_toggle_row(state: &SettingsState, look: &KylverLook, selected: &OutputSum
 
     option_row(
         look,
-        RowSpec::new("displays-hdr", "High Dynamic Range (HDR)", desc).disabled(disabled),
+        RowSpec {
+            description: desc,
+            ..HDR_TOGGLE_META.row_spec()
+        }
+        .disabled(disabled),
         row().gap(10.0).items_center().child(pills).child(toggle),
     )
 }

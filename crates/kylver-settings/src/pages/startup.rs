@@ -12,6 +12,7 @@ use crate::controls::{
     panel_border, readable_accent_ink, row_desc_font, row_title_font, section_heading,
     small_medium_font, switch_control, switch_row,
 };
+use crate::search::{SearchMeta, SearchQuery};
 use crate::state::SettingsState;
 
 mod picker;
@@ -20,31 +21,95 @@ pub use picker::{StartupAppPickerState, app_matches_query};
 /// Searchable keywords for global settings search across the Startup Apps page.
 pub const SEARCH_KEYWORDS: &str = "startup autostart login xdg applications apps desktop session launch add terminal user system overridden";
 
+const TOOLBAR_META: SearchMeta = SearchMeta::new(
+    "startup-toolbar",
+    "Session Login Autostart",
+    "Manage XDG autostart .desktop applications launched when you sign in.",
+    "startup autostart login xdg applications apps desktop session launch terminal user system overridden",
+);
+const ADD_FORM_METAS: [SearchMeta; 5] = [
+    SearchMeta::new(
+        "startup-pick-installed-app",
+        "Installed application",
+        "Prefill name, command, and description from an installed .desktop application.",
+        "startup autostart app picker desktop",
+    ),
+    SearchMeta::new(
+        "startup-add-name",
+        "Name",
+        "Display name written to Name= in the autostart .desktop file.",
+        "startup autostart add application name",
+    ),
+    SearchMeta::new(
+        "startup-add-exec",
+        "Command",
+        "Executable path and arguments written to Exec=.",
+        "startup autostart add launch command exec",
+    ),
+    SearchMeta::new(
+        "startup-add-comment",
+        "Comment",
+        "Optional description written to Comment=.",
+        "startup autostart add comment description",
+    ),
+    SearchMeta::new(
+        "startup-add-terminal",
+        "Run in terminal",
+        "Set Terminal=true so the command launches inside your terminal emulator.",
+        "startup autostart add terminal",
+    ),
+];
+
 const DRAFT_KEY_NAME: &str = "startup-name";
 const DRAFT_KEY_EXEC: &str = "startup-exec";
 const DRAFT_KEY_COMMENT: &str = "startup-comment";
 
-/// Returns `true` if `needle` (already lowercased) matches any setting or autostart entry on this
-/// page.
 #[must_use]
 pub fn matches_search(state: &SettingsState, needle: &str) -> bool {
-    if needle.is_empty() || SEARCH_KEYWORDS.contains(needle) {
-        return true;
-    }
-    state.autostart_entries.iter().any(|entry| {
-        entry.name.to_ascii_lowercase().contains(needle)
-            || entry.exec.to_ascii_lowercase().contains(needle)
-            || entry.comment.to_ascii_lowercase().contains(needle)
-            || entry.id.to_ascii_lowercase().contains(needle)
-    })
+    matches_query(state, &SearchQuery::parse(needle))
 }
 
-/// Builds visible Startup Apps page sections filtered by `state.search_query`.
+fn toolbar_toggle_label(state: &SettingsState) -> &'static str {
+    if state.startup_add_open {
+        "Close Form"
+    } else {
+        "+ Add Startup App"
+    }
+}
+
+fn toolbar_matches(state: &SettingsState, query: &SearchQuery) -> bool {
+    TOOLBAR_META.matches_with(query, &[toolbar_toggle_label(state)])
+}
+
+#[must_use]
+pub fn matches_query(state: &SettingsState, query: &SearchQuery) -> bool {
+    if query.is_empty() || toolbar_matches(state, query) {
+        return true;
+    }
+    if state.startup_add_open && ADD_FORM_METAS.iter().any(|meta| meta.matches(query)) {
+        return true;
+    }
+    state
+        .autostart_entries
+        .iter()
+        .any(|entry| entry_matches_query(entry, query))
+}
+
+fn entry_matches_query(entry: &AutostartEntry, query: &SearchQuery) -> bool {
+    query.matches_fields(&[
+        &entry.name,
+        &entry.exec,
+        &entry.comment,
+        &entry.id,
+        source_pill_label(entry.source),
+    ])
+}
+
 #[must_use]
 pub fn build(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
     let look = &state.look;
-    let needle = state.search_query.text.trim().to_ascii_lowercase();
-    if !matches_search(state, &needle) {
+    let query = SearchQuery::parse(&state.search_query.text);
+    if !matches_query(state, &query) {
         return Vec::new();
     }
 
@@ -63,7 +128,7 @@ pub fn build(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
         out.push(add_card.key("startup-add-card"));
     }
 
-    if let Some(entries_card) = autostart_entries_card(state, look, &needle) {
+    if let Some(entries_card) = autostart_entries_card(state, look, &query) {
         out.push(
             section_heading(look, "AUTOSTART APPLICATIONS", first_section)
                 .key("startup-entries-heading"),
@@ -164,11 +229,7 @@ fn header_toolbar_row(state: &SettingsState, look: &KylverLook) -> El {
     let add_btn = action_button(
         look,
         "startup-add-toggle".to_owned(),
-        if state.startup_add_open {
-            "Close Form"
-        } else {
-            "+ Add Startup App"
-        },
+        toolbar_toggle_label(state),
         Some(if state.startup_add_open {
             IconName::Close
         } else {
@@ -185,16 +246,28 @@ fn header_toolbar_row(state: &SettingsState, look: &KylverLook) -> El {
         },
     );
 
+    let controls = row()
+        .gap(8.0)
+        .flex_wrap()
+        .min_w(0.0)
+        .max_w_full()
+        .items_center()
+        .child(badge_pill(look, summary, BadgeTone::Accent))
+        .child(add_btn);
+
     row()
         .key("startup-toolbar")
         .w_full()
+        .min_w(0.0)
         .pb(8.0)
-        .gap(10.0)
+        .flex_wrap()
+        .gaps(8.0, 10.0)
         .items_center()
         .child(
             col()
                 .grow(1.0)
-                .min_w(0.0)
+                .shrink()
+                .min_w(250.0)
                 .gap(2.0)
                 .child(
                     text("Session Login Autostart")
@@ -204,11 +277,11 @@ fn header_toolbar_row(state: &SettingsState, look: &KylverLook) -> El {
                 .child(
                     text("Manage XDG autostart .desktop applications launched when you sign in.")
                         .font(row_desc_font(look))
-                        .color(c.text_muted),
+                        .color(c.text_muted)
+                        .wrap(),
                 ),
         )
-        .child(badge_pill(look, summary, BadgeTone::Accent))
-        .child(add_btn)
+        .child(controls)
 }
 
 fn add_startup_app_card(
@@ -341,22 +414,25 @@ fn startup_form_actions(state: &SettingsState, look: &KylverLook) -> El {
         .child(submit_btn)
 }
 
-fn autostart_entries_card(state: &SettingsState, look: &KylverLook, needle: &str) -> Option<El> {
+fn autostart_entries_card(
+    state: &SettingsState,
+    look: &KylverLook,
+    query: &SearchQuery,
+) -> Option<El> {
     let c = &look.kit.c;
-    let generic_match = needle.is_empty() || SEARCH_KEYWORDS.contains(needle);
+    let generic_match = toolbar_matches(state, query);
+    let add_form_match =
+        state.startup_add_open && ADD_FORM_METAS.iter().any(|meta| meta.matches(query));
     let matching: Vec<&AutostartEntry> = state
         .autostart_entries
         .iter()
-        .filter(|entry| {
-            generic_match
-                || entry.name.to_ascii_lowercase().contains(needle)
-                || entry.exec.to_ascii_lowercase().contains(needle)
-                || entry.comment.to_ascii_lowercase().contains(needle)
-                || entry.id.to_ascii_lowercase().contains(needle)
-        })
+        .filter(|entry| generic_match || entry_matches_query(entry, query))
         .collect();
 
     if matching.is_empty() {
+        if add_form_match {
+            return None;
+        }
         let empty_msg = if state.autostart_entries.is_empty() {
             "No startup applications configured yet. Click \"+ Add Startup App\" to launch an app when you sign in."
         } else {
@@ -442,16 +518,25 @@ fn autostart_entry_row(look: &KylverLook, entry: &AutostartEntry) -> El {
         .child(look.icon_el(icon, 16.0, icon_color))
         .a11y_hidden();
 
+    let header = row()
+        .grow(1.0)
+        .shrink()
+        .min_w(210.0)
+        .gap(12.0)
+        .items_center()
+        .child(icon_tile)
+        .child(meta_col);
+
     row()
         .key(format!("startup-entry-{}", entry.id))
         .w_full()
         .min_w(0.0)
         .px(18.0)
         .py(12.0)
-        .gap(12.0)
+        .flex_wrap()
+        .gaps(8.0, 12.0)
         .items_center()
-        .child(icon_tile)
-        .child(meta_col)
+        .child(header)
         .child(actions)
 }
 
@@ -470,6 +555,9 @@ fn entry_actions(look: &KylverLook, entry: &AutostartEntry) -> El {
 
     let mut actions = row()
         .gap(10.0)
+        .flex_wrap()
+        .min_w(0.0)
+        .max_w_full()
         .items_center()
         .child(source_pill)
         .child(toggle);

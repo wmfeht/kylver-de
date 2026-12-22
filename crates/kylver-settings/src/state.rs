@@ -92,6 +92,12 @@ pub enum ThemeFilter {
     Dark,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RailState {
+    pub(crate) collapsed: bool,
+    pub(crate) pending_scroll: bool,
+}
+
 /// Complete application state owned by `CpuPanelRuntime<SettingsState>`.
 pub struct SettingsState {
     /// Decoupled host bridge (`LiveSettingsHost` in production, `InMemorySettingsHost` in tests).
@@ -283,6 +289,7 @@ pub struct SettingsState {
     /// Bar height scale (`0.50–2.00×`) slider + field.
     pub bar_height_scale: SliderFieldState,
 
+    pub(crate) rail: RailState,
     /// Left-rail navigation viewport scrollbar.
     pub rail_bar: ScrollBar,
     /// Main page viewport scrollbar.
@@ -319,7 +326,6 @@ impl SettingsState {
         let target: PageTarget = initial_target.into();
         let theme_snapshot = host.theme_snapshot();
         let shell_config = host.shell_config();
-        let displays = host.load_displays();
         let sync_status = host.sync_status();
         let t = &theme_snapshot.tokens;
 
@@ -342,9 +348,7 @@ impl SettingsState {
             menu_backdrop_dim: fields::percentage(f64::from(shell_config.launcher.backdrop_dim)),
             workspace_slide_gap: fields::slide_gap(t),
             bar_height_scale: fields::bar_scale(&shell_config),
-            theme_snapshot,
             theme_catalog: host.theme_catalog(),
-            shell_config,
             pinned_items: host.pinned_items(),
             decorations: host.list_decorations(),
             keybinds: Vec::new(),
@@ -356,7 +360,7 @@ impl SettingsState {
             diagnostics: host.diagnostics(),
             config_health: ConfigHealth::default(),
             input_config: host.load_input_config(),
-            displays,
+            displays: host.load_displays(),
             brightness_holds: BTreeMap::new(),
             hdr: host.load_hdr_settings(),
             hdr_windows_query: TextEdit::new(""),
@@ -421,6 +425,7 @@ impl SettingsState {
             startup_app_picker: StartupAppPickerState::new(),
             font_picker_sans: FontPickerState::new(FontSlot::Sans),
             font_picker_mono: FontPickerState::new(FontSlot::Mono),
+            rail: RailState::default(),
             rail_bar: settings_bar(),
             page_bar: settings_bar(),
             theme_bar: settings_bar(),
@@ -433,6 +438,8 @@ impl SettingsState {
             last_reload_report: None,
             should_close: false,
             pending_font_sync: false,
+            theme_snapshot,
+            shell_config,
             host,
         };
         state.finalize_init(&target);
@@ -510,6 +517,18 @@ impl SettingsState {
     pub fn close_font_pickers(&mut self) {
         self.font_picker_sans.close();
         self.font_picker_mono.close();
+    }
+
+    pub fn set_rail_collapsed(&mut self, collapsed: bool) {
+        if self.rail.collapsed == collapsed {
+            return;
+        }
+        self.rail.collapsed = collapsed;
+        self.rail.pending_scroll = true;
+    }
+
+    pub fn toggle_rail(&mut self) {
+        self.set_rail_collapsed(!self.rail.collapsed);
     }
 
     /// Starts a bar widget pointer drag session for `widget_id` originating at `(zone, index)`.

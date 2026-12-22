@@ -9,10 +9,11 @@ use kylver_services::MAX_RECENT_LIMIT;
 use rune::{Color, Cursor, Drag, El, Phase, Tx, col, el, row, text};
 
 use crate::controls::{
-    BadgeTone, Range, RowSpec, action_button, badge_pill, body_font, group_card, icon_button,
+    BadgeTone, Range, action_button, badge_pill, body_font, group_card, icon_button,
     keyed_number_stepper, option_row, row_desc_font, section_heading, switch_row,
 };
 use crate::host::PinnedItemSummary;
+use crate::search::{SearchMeta, SearchQuery};
 use crate::state::SettingsState;
 
 mod drag;
@@ -24,34 +25,109 @@ pub use drag::{
 /// Searchable keywords for global settings search across the Launcher page.
 pub const SEARCH_KEYWORDS: &str = "launcher open windows recent files max top inset auto custom pixels calculator math command runner prefix confirm power safety history clear pins.toml pin unpin reorder move drag reload providers apps desktop";
 
-/// Returns `true` if `needle` (already lowercased) matches any setting or pinned item on this page.
+const OPEN_WINDOWS_META: SearchMeta = SearchMeta::new(
+    "launcher-show-open-windows",
+    "Show open windows",
+    "Include live compositor windows in launcher search results for fast window switching.",
+    "launcher show open windows search switch",
+);
+const RECENT_FILES_META: SearchMeta = SearchMeta::new(
+    "launcher-max-recent",
+    "Max recent files",
+    "Maximum recently used files indexed from recently-used.xbel (0\u{2013}50).",
+    "launcher max recent files history count",
+);
+const AUTO_INSET_META: SearchMeta = SearchMeta::new(
+    "launcher-top-inset-auto",
+    "Automatic top inset from bar",
+    "Compute launcher top clearance automatically from the active status bar height.",
+    "launcher automatic top inset bar height",
+);
+const CUSTOM_INSET_META: SearchMeta = SearchMeta::new(
+    "launcher-top-inset-custom",
+    "Custom top inset",
+    "Manual vertical clearance below the top monitor edge when Auto inset is off (0\u{2013}120 px).",
+    "launcher custom top inset pixels offset margin",
+);
+const CALCULATOR_META: SearchMeta = SearchMeta::new(
+    "launcher-enable-calculator",
+    "Inline Calculator",
+    "Evaluate arithmetic expressions directly inside launcher search results.",
+    "launcher inline calculator math expression evaluate providers",
+);
+const COMMAND_RUNNER_META: SearchMeta = SearchMeta::new(
+    "launcher-enable-command-runner",
+    "Command Runner (> prefix)",
+    "Enable executing shell commands and PATH completions by prefixing queries with `>`.",
+    "launcher command runner prefix shell execute providers",
+);
+const CONFIRM_POWER_META: SearchMeta = SearchMeta::new(
+    "launcher-confirm-power-actions",
+    "Confirm Destructive Power Actions",
+    "Require confirmation before executing Logout, Reboot, or Shutdown from the launcher.",
+    "launcher confirm destructive power actions logout reboot shutdown safety",
+);
+const CLEAR_HISTORY_META: SearchMeta = SearchMeta::new(
+    "launcher-clear-command-history",
+    "Command runner history",
+    "Remove all saved `>` command runner history entries immediately.",
+    "launcher clear command runner history reset",
+);
+const PINNED_ITEMS_META: SearchMeta = SearchMeta::new(
+    "launcher-pinned-items",
+    "Pinned items",
+    "Manage pinned items in pins.toml: pin, unpin, reorder, move, drag shortcuts and apps.",
+    "pinned items pins.toml pin unpin reorder move drag shortcuts apps launcher",
+);
+const RELOAD_PROVIDERS_META: SearchMeta = SearchMeta::new(
+    "launcher-reload",
+    "Reload launcher providers",
+    "Re-scan .desktop applications, pins.toml, and recently-used.xbel immediately.",
+    "reload providers desktop apps pins recent xbel refresh",
+);
+
+const STATIC_METAS: &[SearchMeta] = &[
+    OPEN_WINDOWS_META,
+    RECENT_FILES_META,
+    AUTO_INSET_META,
+    CUSTOM_INSET_META,
+    CALCULATOR_META,
+    COMMAND_RUNNER_META,
+    CONFIRM_POWER_META,
+    CLEAR_HISTORY_META,
+    PINNED_ITEMS_META,
+    RELOAD_PROVIDERS_META,
+];
+
 #[must_use]
 pub fn matches_search(state: &SettingsState, needle: &str) -> bool {
-    if needle.is_empty() || SEARCH_KEYWORDS.contains(needle) {
+    matches_query(state, &SearchQuery::parse(needle))
+}
+
+#[must_use]
+pub fn matches_query(state: &SettingsState, query: &SearchQuery) -> bool {
+    if query.is_empty() || STATIC_METAS.iter().any(|meta| meta.matches(query)) {
         return true;
     }
     state
         .pinned_items
         .iter()
-        .any(|item| pinned_item_matches(item, needle))
+        .any(|item| pinned_item_matches(item, query))
 }
 
-fn pinned_item_matches(item: &PinnedItemSummary, needle: &str) -> bool {
-    item.id.to_ascii_lowercase().contains(needle)
-        || item.label.to_ascii_lowercase().contains(needle)
+fn pinned_item_matches(item: &PinnedItemSummary, query: &SearchQuery) -> bool {
+    query.matches_fields(&[&item.id, &item.label])
 }
 
-/// Builds all visible Launcher page sections filtered by `state.search_query`.
 #[must_use]
 pub fn build(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
     let look = &state.look;
-    let needle = state.search_query.text.trim().to_ascii_lowercase();
-    let matches = |keywords: &str| needle.is_empty() || keywords.contains(&needle);
+    let query = SearchQuery::parse(&state.search_query.text);
 
     let mut out = Vec::new();
     let mut first = true;
 
-    if let Some(card) = layout_section(state, look, &matches) {
+    if let Some(card) = layout_section(state, look, &query) {
         out.push(section_heading(
             look,
             "LAUNCHER LAYOUT & POSITIONING",
@@ -61,19 +137,19 @@ pub fn build(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
         out.push(card);
     }
 
-    if let Some(card) = providers_safety_section(state, look, &matches) {
+    if let Some(card) = providers_safety_section(state, look, &query) {
         out.push(section_heading(look, "ENHANCED PROVIDERS & SAFETY", first));
         first = false;
         out.push(card);
     }
 
-    if let Some(card) = pinned_items_section(state, look, &needle, menu_layer) {
+    if let Some(card) = pinned_items_section(state, look, &query, menu_layer) {
         out.push(section_heading(look, "PINNED ITEMS (pins.toml)", first));
         first = false;
         out.push(card);
     }
 
-    if let Some(card) = sources_section(look, &matches) {
+    if let Some(card) = sources_section(look, &query) {
         out.push(section_heading(look, "MENU SOURCES", first));
         out.push(card);
     }
@@ -81,24 +157,20 @@ pub fn build(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
     out
 }
 
-fn layout_section(
-    state: &SettingsState,
-    look: &KylverLook,
-    matches: &impl Fn(&str) -> bool,
-) -> Option<El> {
+fn layout_section(state: &SettingsState, look: &KylverLook, query: &SearchQuery) -> Option<El> {
     let mut rows = Vec::new();
     let cfg = &state.shell_config.launcher;
 
-    if matches("launcher show open windows search switch") {
+    if OPEN_WINDOWS_META.matches(query) {
         rows.push(Some(open_windows_row(look, cfg.show_open_windows)));
     }
-    if matches("launcher max recent files history count") {
+    if RECENT_FILES_META.matches(query) {
         rows.push(Some(recent_files_row(look, cfg.max_recent)));
     }
-    if matches("launcher automatic top inset bar height") {
+    if AUTO_INSET_META.matches(query) {
         rows.push(Some(auto_inset_row(look, cfg.top_inset_auto)));
     }
-    if matches("launcher custom top inset pixels offset margin") {
+    if CUSTOM_INSET_META.matches(query) {
         rows.push(Some(custom_inset_row(state)));
     }
     group_card(look, rows)
@@ -107,11 +179,7 @@ fn layout_section(
 fn open_windows_row(look: &KylverLook, show_open_windows: bool) -> El {
     switch_row(
         look,
-        RowSpec::new(
-            "launcher-show-open-windows",
-            "Show open windows",
-            "Include live compositor windows in launcher search results for fast window switching.",
-        ),
+        OPEN_WINDOWS_META.row_spec(),
         show_open_windows,
         |s, on, _| {
             s.update_shell_config(|shell| shell.launcher.show_open_windows = on);
@@ -133,25 +201,13 @@ fn recent_files_row(look: &KylverLook, max_recent: usize) -> El {
             s.update_shell_config(|shell| shell.launcher.max_recent = count);
         },
     );
-    option_row(
-        look,
-        RowSpec::new(
-            "launcher-max-recent",
-            "Max recent files",
-            "Maximum recently used files indexed from recently-used.xbel (0–50).",
-        ),
-        ctrl,
-    )
+    option_row(look, RECENT_FILES_META.row_spec(), ctrl)
 }
 
 fn auto_inset_row(look: &KylverLook, top_inset_auto: bool) -> El {
     switch_row(
         look,
-        RowSpec::new(
-            "launcher-top-inset-auto",
-            "Automatic top inset from bar",
-            "Compute launcher top clearance automatically from the active status bar height.",
-        ),
+        AUTO_INSET_META.row_spec(),
         top_inset_auto,
         |s, auto, _| {
             s.update_shell_config(|shell| shell.launcher.top_inset_auto = auto);
@@ -179,31 +235,24 @@ fn custom_inset_row(state: &SettingsState) -> El {
         },
     );
     option_row(
-            look,
-            RowSpec::new(
-                "launcher-top-inset-custom",
-                "Custom top inset",
-                "Manual vertical clearance below the top monitor edge when Auto inset is off (0–120 px).",
-            )
-            .indented()
-            .disabled(disabled),
-            control,
-        )
+        look,
+        CUSTOM_INSET_META.row_spec().indented().disabled(disabled),
+        control,
+    )
 }
 
 fn pinned_items_section(
     state: &SettingsState,
     look: &KylverLook,
-    needle: &str,
+    query: &SearchQuery,
     menu_layer: &mut Vec<El>,
 ) -> Option<El> {
-    let generic_match = needle.is_empty()
-        || "pinned items pins.toml pin unpin reorder move drag shortcuts apps".contains(needle);
+    let generic_match = PINNED_ITEMS_META.matches(query);
     let matching: Vec<(usize, &PinnedItemSummary)> = state
         .pinned_items
         .iter()
         .enumerate()
-        .filter(|(_, item)| generic_match || pinned_item_matches(item, needle))
+        .filter(|(_, item)| generic_match || pinned_item_matches(item, query))
         .collect();
 
     if !generic_match && matching.is_empty() {
@@ -518,19 +567,15 @@ fn pin_handle_caption(look: &KylverLook, item: &PinnedItemSummary) -> El {
 fn providers_safety_section(
     state: &SettingsState,
     look: &KylverLook,
-    matches: &impl Fn(&str) -> bool,
+    query: &SearchQuery,
 ) -> Option<El> {
     let cfg = &state.shell_config.launcher;
     let mut rows = Vec::new();
 
-    if matches("launcher inline calculator math expression evaluate providers") {
+    if CALCULATOR_META.matches(query) {
         rows.push(Some(switch_row(
             look,
-            RowSpec::new(
-                "launcher-enable-calculator",
-                "Inline Calculator",
-                "Evaluate arithmetic expressions directly inside launcher search results.",
-            ),
+            CALCULATOR_META.row_spec(),
             cfg.enable_calculator,
             |s, on, _| {
                 s.update_shell_config(|shell| shell.launcher.enable_calculator = on);
@@ -538,14 +583,10 @@ fn providers_safety_section(
         )));
     }
 
-    if matches("launcher command runner prefix shell execute providers") {
+    if COMMAND_RUNNER_META.matches(query) {
         rows.push(Some(switch_row(
             look,
-            RowSpec::new(
-                "launcher-enable-command-runner",
-                "Command Runner (> prefix)",
-                "Enable executing shell commands and PATH completions by prefixing queries with `>`.",
-            ),
+            COMMAND_RUNNER_META.row_spec(),
             cfg.enable_command_runner,
             |s, on, _| {
                 s.update_shell_config(|shell| shell.launcher.enable_command_runner = on);
@@ -553,14 +594,10 @@ fn providers_safety_section(
         )));
     }
 
-    if matches("launcher confirm destructive power actions logout reboot shutdown safety") {
+    if CONFIRM_POWER_META.matches(query) {
         rows.push(Some(switch_row(
             look,
-            RowSpec::new(
-                "launcher-confirm-power-actions",
-                "Confirm Destructive Power Actions",
-                "Require confirmation before executing Logout, Reboot, or Shutdown from the launcher.",
-            ),
+            CONFIRM_POWER_META.row_spec(),
             cfg.confirm_power_actions,
             |s, on, _| {
                 s.update_shell_config(|shell| shell.launcher.confirm_power_actions = on);
@@ -568,7 +605,7 @@ fn providers_safety_section(
         )));
     }
 
-    if matches("launcher clear command runner history reset") {
+    if CLEAR_HISTORY_META.matches(query) {
         rows.push(Some(clear_history_row(look)));
     }
     group_card(look, rows)
@@ -584,19 +621,11 @@ fn clear_history_row(look: &KylverLook) -> El {
         false,
         |s, _| s.clear_command_history(),
     );
-    option_row(
-        look,
-        RowSpec::new(
-            "launcher-clear-command-history",
-            "Command runner history",
-            "Remove all saved `>` command runner history entries immediately.",
-        ),
-        btn,
-    )
+    option_row(look, CLEAR_HISTORY_META.row_spec(), btn)
 }
 
-fn sources_section(look: &KylverLook, matches: &impl Fn(&str) -> bool) -> Option<El> {
-    if !matches("reload providers desktop apps pins recent xbel refresh") {
+fn sources_section(look: &KylverLook, query: &SearchQuery) -> Option<El> {
+    if !RELOAD_PROVIDERS_META.matches(query) {
         return None;
     }
     let btn = action_button(
@@ -612,11 +641,7 @@ fn sources_section(look: &KylverLook, matches: &impl Fn(&str) -> bool) -> Option
         look,
         vec![Some(option_row(
             look,
-            RowSpec::new(
-                "launcher-reload",
-                "Reload launcher providers",
-                "Re-scan .desktop applications, pins.toml, and recently-used.xbel immediately.",
-            ),
+            RELOAD_PROVIDERS_META.row_spec(),
             btn,
         ))],
     )

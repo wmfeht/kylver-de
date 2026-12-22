@@ -141,7 +141,7 @@ pub fn option_row(look: &KylverLook, spec: RowSpec<'_>, control: El) -> El {
     let mut copy = col()
         .grow(1.0)
         .shrink()
-        .min_w(0.0)
+        .min_w(220.0)
         .gap(3.0)
         .child(title_line);
     if !spec.description.is_empty() {
@@ -163,7 +163,8 @@ pub fn option_row(look: &KylverLook, spec: RowSpec<'_>, control: El) -> El {
         .pl(if spec.indented { 28.0 } else { 18.0 })
         .pr(18.0)
         .py(15.0)
-        .gap(look.space.xl)
+        .flex_wrap()
+        .gaps(10.0, look.space.xl)
         .items_center()
         .child(copy)
         .child(control)

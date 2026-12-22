@@ -21,6 +21,7 @@ use crate::controls::{
     snap_monitor_position, switch_row,
 };
 use crate::host::NightLightSettings;
+use crate::search::{SearchMeta, SearchQuery};
 use crate::state::{DisplayRevertPending, SettingsState};
 
 mod arrangement;
@@ -60,105 +61,184 @@ pub fn is_independent_output(output: &OutputSummary) -> bool {
             .is_empty()
 }
 
-/// Returns `true` if `needle` (already lowercased) matches any setting or connected display on
-/// this page.
 #[must_use]
 pub fn matches_search(state: &SettingsState, needle: &str) -> bool {
-    if needle.is_empty() || SEARCH_KEYWORDS.contains(needle) {
+    matches_query(state, &SearchQuery::parse(needle))
+}
+
+fn selected_display(state: &SettingsState) -> Option<&OutputSummary> {
+    state
+        .selected_display_draft()
+        .or_else(|| state.display_draft_outputs.first())
+}
+
+fn always_visible_matches(
+    state: &SettingsState,
+    selected: Option<&OutputSummary>,
+    query: &SearchQuery,
+) -> bool {
+    arrangement::matches_query(state, selected, query)
+        || lighting::brightness_matches_query(state, selected, query)
+        || lighting::night_light_matches_query(state, query)
+        || hdr::capture_matches_query(query)
+        || hdr_windows::matches_query(state, query)
+}
+
+fn selected_section_matches(
+    state: &SettingsState,
+    sel: &OutputSummary,
+    query: &SearchQuery,
+) -> bool {
+    selected::matches_query(state, sel, query)
+        || hdr::calibration_matches_query(state, sel, query)
+        || hdr::sdr_mapping_matches_query(state, sel, query)
+        || hdr::hdr_content_matches_query(state, sel, query)
+}
+
+fn matches_any_meta(state: &SettingsState, query: &SearchQuery) -> bool {
+    let selected = selected_display(state);
+    if always_visible_matches(state, selected, query) {
         return true;
     }
-    matches_output(state, needle)
+    selected.is_some_and(|sel| selected_section_matches(state, sel, query))
 }
 
-fn matches_output(state: &SettingsState, needle: &str) -> bool {
-    outputs_match_needle(&state.displays.outputs, needle)
-        || outputs_match_needle(&state.display_draft_outputs, needle)
+#[must_use]
+pub fn matches_query(state: &SettingsState, query: &SearchQuery) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+    matches_any_meta(state, query) || matches_output(state, query)
 }
 
-fn outputs_match_needle(outputs: &[OutputSummary], needle: &str) -> bool {
-    outputs.iter().any(|out| {
-        out.name.to_ascii_lowercase().contains(needle)
-            || out.make.to_ascii_lowercase().contains(needle)
-            || out.model.to_ascii_lowercase().contains(needle)
-            || out.description.to_ascii_lowercase().contains(needle)
-    })
+fn matches_output(state: &SettingsState, query: &SearchQuery) -> bool {
+    outputs_match_query(&state.displays.outputs, query)
+        || outputs_match_query(&state.display_draft_outputs, query)
 }
 
-/// Builds all visible Displays & Color page sections filtered by `state.search_query`.
+fn outputs_match_query(outputs: &[OutputSummary], query: &SearchQuery) -> bool {
+    outputs
+        .iter()
+        .any(|out| query.matches_fields(&[&out.name, &out.make, &out.model, &out.description]))
+}
+
 #[must_use]
 pub fn build(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
-    let needle = state.search_query.text.trim().to_ascii_lowercase();
+    let query = SearchQuery::parse(&state.search_query.text);
     let mut out = Vec::new();
 
-    if !matches_search(state, &needle) {
+    if !matches_query(state, &query) {
         return out;
     }
 
-    append_sections(state, menu_layer, &needle, &mut out);
+    append_sections(state, menu_layer, &query, &mut out);
     out
+}
+
+pub(super) struct SectionContext<'a> {
+    pub(super) state: &'a SettingsState,
+    pub(super) selected: Option<&'a OutputSummary>,
+    pub(super) query: &'a SearchQuery,
+    pub(super) output_hit: bool,
+}
+
+impl SectionContext<'_> {
+    pub(super) fn matches(&self, meta: SearchMeta) -> bool {
+        self.output_hit || meta.matches(self.query)
+    }
+
+    pub(super) fn matches_with(&self, meta: SearchMeta, extra: &[&str]) -> bool {
+        self.output_hit || meta.matches_with(self.query, extra)
+    }
+
+    pub(super) fn push_if(
+        &self,
+        rows: &mut Vec<Option<El>>,
+        show: bool,
+        build: impl FnOnce() -> El,
+    ) {
+        if show {
+            rows.push(Some(build()));
+        }
+    }
 }
 
 fn append_sections(
     state: &SettingsState,
     menu_layer: &mut Vec<El>,
-    needle: &str,
+    query: &SearchQuery,
     out: &mut Vec<El>,
 ) {
-    let look = &state.look;
-    let output_hit = !needle.is_empty() && matches_output(state, needle);
-    let matches = |keywords: &str| needle.is_empty() || keywords.contains(needle);
-    let matches_display = |keywords: &str| matches(keywords) || output_hit;
-
-    let selected = state
-        .selected_display_draft()
-        .or_else(|| state.display_draft_outputs.first());
-
+    let ctx = SectionContext {
+        state,
+        selected: selected_display(state),
+        query,
+        output_hit: !query.is_empty() && matches_output(state, query),
+    };
     let mut sections = DisplaySections {
         out,
-        look,
+        look: &state.look,
         first: true,
     };
-    sections.append(
-        "ARRANGEMENT",
-        arrangement_section(state, look, selected, &matches_display),
-    );
-    if let Some(sel) = selected
-        && let Some(card) = selected_display_section(state, sel, &matches_display, menu_layer)
-    {
-        sections.append(&format!("SELECTED DISPLAY ({})", sel.name), Some(card));
-    } else if state.display_draft_has_changes() {
-        sections.draft_actions();
-    }
-    sections.append(
-        "BRIGHTNESS",
-        brightness_section(state, look, selected, &matches_display),
-    );
+    append_core_sections(&ctx, menu_layer, &mut sections);
+    append_hdr_sections(&ctx, menu_layer, &mut sections);
+}
+
+fn append_core_sections(
+    ctx: &SectionContext<'_>,
+    menu_layer: &mut Vec<El>,
+    sections: &mut DisplaySections<'_>,
+) {
+    sections.append("ARRANGEMENT", arrangement_section(ctx));
+    append_selected_section(ctx, menu_layer, sections);
+    sections.append("BRIGHTNESS", brightness_section(ctx));
     sections.append(
         "NIGHT LIGHT & COLOR TEMPERATURE",
-        night_light_section(state, look, &matches),
+        night_light_section(ctx.state, &ctx.state.look, ctx.query),
     );
-    if let Some(sel) = selected {
+}
+
+fn append_selected_section(
+    ctx: &SectionContext<'_>,
+    menu_layer: &mut Vec<El>,
+    sections: &mut DisplaySections<'_>,
+) {
+    if let Some(sel) = ctx.selected
+        && let Some(card) = selected_display_section(ctx, sel, menu_layer)
+    {
+        sections.append(&format!("SELECTED DISPLAY ({})", sel.name), Some(card));
+    } else if ctx.state.display_draft_has_changes() {
+        sections.draft_actions();
+    }
+}
+
+fn append_hdr_sections(
+    ctx: &SectionContext<'_>,
+    menu_layer: &mut Vec<El>,
+    sections: &mut DisplaySections<'_>,
+) {
+    if let Some(sel) = ctx.selected {
         sections.append_keyed(
             "displays-hdr-section",
             "HDR OUTPUT & CALIBRATION",
-            hdr::calibration_section(state, sel, &matches_display, menu_layer),
+            hdr::calibration_section(ctx, sel, menu_layer),
         );
         sections.append(
             "DEFAULT SDR \u{2192} HDR MAPPING",
-            hdr::sdr_mapping_section(state, sel, &matches_display),
+            hdr::sdr_mapping_section(ctx, sel),
         );
         sections.append(
             "DEFAULT HDR CONTENT OUTPUT",
-            hdr::hdr_content_section(state, sel, &matches_display),
+            hdr::hdr_content_section(ctx, sel),
         );
     }
     sections.append(
         "HDR CAPTURE & STREAMING",
-        hdr::capture_section(state, &matches),
+        hdr::capture_section(ctx.state, ctx.query),
     );
     sections.append(
         "PER-WINDOW HDR PROFILES",
-        hdr_windows::windows_section(state, &matches, menu_layer),
+        hdr_windows::windows_section(ctx.state, ctx.query, menu_layer),
     );
 }
 
