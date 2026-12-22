@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: MIT
 
+mod queries;
+
 use super::*;
 use kylver_broker::scene::SceneWatch;
 use kylver_protocol::ipc::broker::{TrustedExecutable, panel::PanelTree};
 use kylver_shell_core::{BarEdge, PanelDriver, ShellDispatcher};
 use kylver_shell_harness::{HarnessConfig, HarnessMode, OfflinePanels, fixtures::FixtureProfile};
 
+const WATCH_TTL: Duration = Duration::from_secs(5);
 const BLUETOOTH: &str = "Bluetooth · Connected\nSony WH-1000XM5 · 85%";
 
 fn offline_bar() -> OfflinePanels {
@@ -67,7 +70,7 @@ impl Scene {
         let binary = env::current_exe().expect("test binary");
         let compositor = TrustedExecutable::sibling("kylver", Some(&binary)).expect("compositor");
         let socket = path(self.server.socket_path());
-        let open = SceneWatch::open(&socket, compositor, self.scope, Instant::now() + HANDSHAKE);
+        let open = SceneWatch::open(&socket, compositor, self.scope, Instant::now() + WATCH_TTL);
         tokio::pin!(open);
         loop {
             tokio::select! {
