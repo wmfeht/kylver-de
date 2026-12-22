@@ -35,7 +35,7 @@ use super::{
     },
     ghost_icons::fnv1a_mix_u64,
     hdr_resolve::{
-        OutputHdrFrameState, hash_quad_color_uniforms, is_10bit_resolved_buffer,
+        OutputHdrFrameState, hash_icc_digest, hash_quad_color_uniforms, is_10bit_resolved_buffer,
         resolve_ime_parent_window_id, window_is_native_hdr,
     },
     panels::PanelDrawSpec,
@@ -419,11 +419,11 @@ fn push_rune_window_damage_element(
         fnv1a_mix_u64(&mut rune_hash, 0x3D00_0001);
         hash_window_pose_transform(&mut rune_hash, &rune_pose);
     }
-    let color_uniforms =
-        input
-            .hdr_ctx
-            .surface_color_uniforms(input.state, Some(win_id), wl_surface, false);
-    hash_quad_color_uniforms(&mut rune_hash, color_uniforms);
+    let color = input
+        .hdr_ctx
+        .surface_color_and_icc(input.state, Some(win_id), wl_surface, false);
+    hash_quad_color_uniforms(&mut rune_hash, color.uniforms);
+    hash_icc_digest(&mut rune_hash, color.icc_digest);
     out.push(TrackedDamageElement {
         key: DamageElementKey::WindowSurface {
             window_id: win_id.0,
@@ -452,7 +452,7 @@ fn build_window_node_damage_element(
     } else {
         build_subsurface_quad(layout, resolved, sub_offset)
     }?;
-    let color_uniforms = input.hdr_ctx.surface_color_uniforms(
+    let color = input.hdr_ctx.surface_color_and_icc(
         input.state,
         Some(win_id),
         surf,
@@ -470,7 +470,8 @@ fn build_window_node_damage_element(
         uv_rect: quad.uv_rect,
         opacity: quad.effective_opacity(),
         corner_radius_px: quad.corner_radius_px,
-        color_uniforms,
+        color_uniforms: color.uniforms,
+        icc_digest: color.icc_digest,
     };
     build_surface_damage_element(input.tracker, &spec, input.projection())
 }
@@ -623,7 +624,7 @@ fn push_surface_tree_damage(
             resolved.surface_size.0.max(1) as f32,
             resolved.surface_size.1.max(1) as f32,
         );
-        let color_uniforms = input.hdr_ctx.surface_color_uniforms(
+        let color = input.hdr_ctx.surface_color_and_icc(
             input.state,
             owner_window_id,
             &surf,
@@ -638,7 +639,8 @@ fn push_surface_tree_damage(
             uv_rect: resolved.src_uv,
             opacity,
             corner_radius_px: 0.0,
-            color_uniforms,
+            color_uniforms: color.uniforms,
+            icc_digest: color.icc_digest,
         };
         if let Some(elem) = build_surface_damage_element(input.tracker, &spec, proj) {
             out.push(elem);
@@ -713,7 +715,7 @@ fn push_single_override_redirect_damage(
         };
         let (eff_w, eff_h, _, _) =
             resolve_surface_logical_draw_size(resolved, input.px_per_logical, true);
-        let color_uniforms = input.hdr_ctx.surface_color_uniforms(
+        let color = input.hdr_ctx.surface_color_and_icc(
             input.state,
             parent_win,
             &surf,
@@ -733,7 +735,8 @@ fn push_single_override_redirect_damage(
             uv_rect: resolved.src_uv,
             opacity: 1.0,
             corner_radius_px: 0.0,
-            color_uniforms,
+            color_uniforms: color.uniforms,
+            icc_digest: color.icc_digest,
         };
         if let Some(elem) = build_surface_damage_element(input.tracker, &spec, proj) {
             out.push(elem);

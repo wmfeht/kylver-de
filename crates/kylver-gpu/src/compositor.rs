@@ -72,7 +72,7 @@ pub use hdr_uniforms::{
 };
 pub use icc_cache::{
     ICC_CACHE_CAPACITY, ICC_LUT_3D_SIZE, ICC_TRC_TABLE_LEN, IccCacheStats, IccProfilePayload,
-    IccProfileUpload, IccUniformKey,
+    IccProfileUpload,
 };
 pub use readback::{
     f16_to_f32, readback_texture_rgb10a2, readback_texture_rgba, readback_texture_rgba_f32,

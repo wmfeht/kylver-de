@@ -530,8 +530,9 @@ pub(super) fn push_surface_tree_items_with_hdr(
         ));
         quad.uv_rect = resolved.src_uv;
         let is_10bit = super::hdr_resolve::is_10bit_resolved_buffer(resolved);
-        quad.color_uniforms =
-            hdr_ctx.surface_color_uniforms(state, owner_window_id, &surf, is_10bit);
+        let color = hdr_ctx.surface_color_and_icc(state, owner_window_id, &surf, is_10bit);
+        quad.color_uniforms = color.uniforms;
+        quad.icc_digest = color.icc_digest;
         let is_hdr = super::hdr_resolve::surface_desc_is_hdr(&surf);
         items.push(super::hdr_resolve::build_surface_scene_item(
             resolved, quad, is_hdr,

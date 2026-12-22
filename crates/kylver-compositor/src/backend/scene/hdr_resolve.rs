@@ -132,6 +132,38 @@ pub(super) struct ResolvedOutputLut {
     pub(super) output_is_encoded: bool,
 }
 
+pub(super) fn hash_icc_digest(hash: &mut u64, digest: Option<[u8; 32]>) {
+    use super::ghost_icons::fnv1a_mix_u64;
+    let Some(bytes) = digest else {
+        fnv1a_mix_u64(hash, 0);
+        return;
+    };
+    fnv1a_mix_u64(hash, 1);
+    for &word in bytes.as_chunks::<8>().0 {
+        fnv1a_mix_u64(hash, u64::from_le_bytes(word));
+    }
+}
+
+pub(super) fn mix_backdrop_icc_digest(
+    h: &mut super::backdrop::BackdropFingerprintHasher,
+    digest: Option<[u8; 32]>,
+) {
+    let Some(bytes) = digest else {
+        h.mix_u64(0);
+        return;
+    };
+    h.mix_u64(1);
+    for &word in bytes.as_chunks::<8>().0 {
+        h.mix_u64(u64::from_le_bytes(word));
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct ResolvedSurfaceColor {
+    pub(super) uniforms: Option<QuadColorUniforms>,
+    pub(super) icc_digest: Option<[u8; 32]>,
+}
+
 /// Resolved per-output HDR calibration, defaults, Night Light matrix, and scene chrome uniforms.
 #[derive(Debug, Clone)]
 pub(super) struct OutputHdrFrameState {
@@ -321,24 +353,21 @@ impl OutputHdrFrameState {
         }
     }
 
-    /// Resolves per-surface `QuadColorUniforms` for a Wayland surface belonging to optional
-    /// `owner_window_id` (returning `None` for the zero-overhead `SdrFast` path).
     #[must_use]
-    pub(super) fn surface_color_uniforms(
+    pub(super) fn surface_color_and_icc(
         &self,
         state: &KylverState,
         owner_window_id: Option<WindowId>,
         surface: &WlSurface,
         is_10bit_buffer: bool,
-    ) -> Option<QuadColorUniforms> {
+    ) -> ResolvedSurfaceColor {
         let desc = surface_color_description(surface);
         let repr = surface_color_representation(surface);
         let window_cfg = owner_window_id.map(|wid| self.window_configs(state, wid));
-        self.resolve_color_uniforms_from_meta(window_cfg, desc, repr, is_10bit_buffer)
+        self.resolve_color_and_icc_from_meta(window_cfg, desc, repr, is_10bit_buffer)
     }
 
-    /// Resolves per-surface `QuadColorUniforms` from snapshot metadata (used by resize crossfades
-    /// so snapshots stay output-independent across mixed HDR/SDR multi-monitor outputs).
+    #[cfg(test)]
     #[must_use]
     pub(super) fn resolve_color_uniforms_from_meta(
         &self,
@@ -347,12 +376,24 @@ impl OutputHdrFrameState {
         repr: SurfaceColorRepresentation,
         is_10bit_buffer: bool,
     ) -> Option<QuadColorUniforms> {
+        self.resolve_color_and_icc_from_meta(window_cfg, desc, repr, is_10bit_buffer)
+            .uniforms
+    }
+
+    #[must_use]
+    pub(super) fn resolve_color_and_icc_from_meta(
+        &self,
+        window_cfg: Option<(SdrToHdrConfig, HdrContentConfig)>,
+        desc: Option<SurfaceColorDescription>,
+        repr: SurfaceColorRepresentation,
+        is_10bit_buffer: bool,
+    ) -> ResolvedSurfaceColor {
         let (sdr_cfg, hdr_cfg) = window_cfg.unwrap_or((self.default_sdr, self.default_hdr));
         let alpha_mode = map_alpha_mode(repr.alpha_mode);
         let limited = matches!(repr.range, SurfaceColorRange::Limited);
 
         if !self.uses_hdr_scene {
-            return self.resolve_sdr_output_uniforms(
+            return self.resolve_sdr_output_color(
                 &hdr_cfg,
                 desc,
                 repr,
@@ -363,24 +404,32 @@ impl OutputHdrFrameState {
         }
 
         if self.calibrated_sdr_active {
-            return Some(self.resolve_calibrated_sdr_uniforms(SurfaceUniformInput {
+            let resolved = self.resolve_calibrated_sdr_color(SurfaceUniformInput {
                 hdr_cfg: &hdr_cfg,
                 desc,
                 repr,
                 alpha_mode,
                 limited,
                 is_10bit_buffer,
-            }));
+            });
+            return ResolvedSurfaceColor {
+                uniforms: Some(resolved.uniforms),
+                icc_digest: resolved.icc_digest,
+            };
         }
 
-        Some(self.resolve_hdr_scene_uniforms(
+        let (uniforms, icc_digest) = self.resolve_hdr_scene_color(
             &sdr_cfg,
             &hdr_cfg,
             desc,
             alpha_mode,
             limited,
             is_10bit_buffer,
-        ))
+        );
+        ResolvedSurfaceColor {
+            uniforms: Some(uniforms),
+            icc_digest,
+        }
     }
 
     /// Resolves Rune SSD decoration uniforms matching the owning window's resolved SDR EOTF and
@@ -444,7 +493,7 @@ impl OutputHdrFrameState {
             .with_limited_range(ctx.limited, ctx.is_10bit_buffer)
     }
 
-    fn resolve_sdr_output_uniforms(
+    fn resolve_sdr_output_color(
         &self,
         hdr_cfg: &HdrContentConfig,
         desc: Option<SurfaceColorDescription>,
@@ -452,7 +501,7 @@ impl OutputHdrFrameState {
         alpha_mode: u32,
         limited: bool,
         is_10bit_buffer: bool,
-    ) -> Option<QuadColorUniforms> {
+    ) -> ResolvedSurfaceColor {
         let desc_needs_hdr_shader = match hdr_cfg.color_override {
             SurfaceColorOverride::ForceSdr => false,
             SurfaceColorOverride::ForceHdrPqBt2020 | SurfaceColorOverride::ForceHdrScRgb => true,
@@ -461,52 +510,60 @@ impl OutputHdrFrameState {
             }
         };
         if !desc_needs_hdr_shader && !repr.requires_hdr_shader_on_sdr_output() {
-            return None;
+            return ResolvedSurfaceColor::default();
         }
 
         let sdr_ref_nits = self.desktop_sdr_white_nits.max(80.0);
         if let Some((input_kind, primaries, ext_max)) =
             classify_hdr_input(hdr_cfg.color_override, desc)
         {
-            return Some(
-                Self::build_path_b_uniforms(PathBContext {
-                    hdr_cfg,
-                    desc,
-                    input_kind,
-                    primaries,
-                    ext_max,
-                    target_peak: sdr_ref_nits,
-                    display_min_nits: 0.0,
-                    desktop_sdr_white_nits: self.desktop_sdr_white_nits,
-                    alpha_mode,
-                    limited,
-                    is_10bit_buffer,
-                })
-                .with_output_is_sdr(true, sdr_ref_nits),
-            );
+            let u = Self::build_path_b_uniforms(PathBContext {
+                hdr_cfg,
+                desc,
+                input_kind,
+                primaries,
+                ext_max,
+                target_peak: sdr_ref_nits,
+                display_min_nits: 0.0,
+                desktop_sdr_white_nits: self.desktop_sdr_white_nits,
+                alpha_mode,
+                limited,
+                is_10bit_buffer,
+            })
+            .with_output_is_sdr(true, sdr_ref_nits);
+            return ResolvedSurfaceColor {
+                uniforms: Some(u),
+                icc_digest: None,
+            };
         }
 
-        if let Some(u) = resolve_icc_uniforms(IccUniformInput {
+        if let Some((u, digest)) = resolve_icc_uniforms(IccUniformInput {
             desc,
             white_nits: DEFAULT_SDR_WHITE_NITS,
             alpha_mode,
             limited,
             is_10bit_buffer,
         }) {
-            return Some(u.with_output_is_sdr(true, DEFAULT_SDR_WHITE_NITS));
+            return ResolvedSurfaceColor {
+                uniforms: Some(u.with_output_is_sdr(true, DEFAULT_SDR_WHITE_NITS)),
+                icc_digest: Some(digest),
+            };
         }
 
-        Some(neutral_sdr_output_uniforms(SurfaceUniformInput {
-            hdr_cfg,
-            desc,
-            repr,
-            alpha_mode,
-            limited,
-            is_10bit_buffer,
-        }))
+        ResolvedSurfaceColor {
+            uniforms: Some(neutral_sdr_output_uniforms(SurfaceUniformInput {
+                hdr_cfg,
+                desc,
+                repr,
+                alpha_mode,
+                limited,
+                is_10bit_buffer,
+            })),
+            icc_digest: None,
+        }
     }
 
-    fn resolve_hdr_scene_uniforms(
+    fn resolve_hdr_scene_color(
         &self,
         sdr_cfg: &SdrToHdrConfig,
         hdr_cfg: &HdrContentConfig,
@@ -514,7 +571,7 @@ impl OutputHdrFrameState {
         alpha_mode: u32,
         limited: bool,
         is_10bit_buffer: bool,
-    ) -> QuadColorUniforms {
+    ) -> (QuadColorUniforms, Option<[u8; 32]>) {
         if let Some((input_kind, primaries, ext_max)) =
             classify_hdr_input(hdr_cfg.color_override, desc)
         {
@@ -524,7 +581,7 @@ impl OutputHdrFrameState {
                 .filter(|v| v.is_finite() && *v > 0.0)
                 .unwrap_or(self.effective_peak_nits)
                 .max(self.calibration.min_luminance_nits + 10.0);
-            return Self::build_path_b_uniforms(PathBContext {
+            let u = Self::build_path_b_uniforms(PathBContext {
                 hdr_cfg,
                 desc,
                 input_kind,
@@ -537,16 +594,17 @@ impl OutputHdrFrameState {
                 limited,
                 is_10bit_buffer,
             });
+            return (u, None);
         }
 
-        if let Some(u) = resolve_icc_uniforms(IccUniformInput {
+        if let Some((u, digest)) = resolve_icc_uniforms(IccUniformInput {
             desc,
             white_nits: sdr_cfg.sdr_white_nits,
             alpha_mode,
             limited,
             is_10bit_buffer,
         }) {
-            return u;
+            return (u, Some(digest));
         }
 
         let effective_eotf = desc
@@ -564,9 +622,10 @@ impl OutputHdrFrameState {
             ),
             Some(other) => primaries_matrix_for(other),
         };
-        QuadColorUniforms::from_sdr_config(&effective_sdr, primaries_mat, alpha_mode)
+        let u = QuadColorUniforms::from_sdr_config(&effective_sdr, primaries_mat, alpha_mode)
             .with_relative_gamut_intent(is_relative_gamut_intent(desc))
-            .with_limited_range(limited, is_10bit_buffer)
+            .with_limited_range(limited, is_10bit_buffer);
+        (u, None)
     }
 
     fn resolve_dither_scale(&self, encoding: OutputTargetEncoding) -> f32 {
@@ -580,16 +639,20 @@ impl OutputHdrFrameState {
         }
     }
 
-    fn resolve_calibrated_sdr_uniforms(&self, input: SurfaceUniformInput<'_>) -> QuadColorUniforms {
-        if let Some(u) = self.resolve_sdr_output_uniforms(
+    fn resolve_calibrated_sdr_color(&self, input: SurfaceUniformInput<'_>) -> CalibratedSdrColor {
+        let sdr = self.resolve_sdr_output_color(
             input.hdr_cfg,
             input.desc,
             input.repr,
             input.alpha_mode,
             input.limited,
             input.is_10bit_buffer,
-        ) {
-            return u.with_calibrated_sdr_linear_bt2020(true);
+        );
+        if let Some(u) = sdr.uniforms {
+            return CalibratedSdrColor {
+                uniforms: u.with_calibrated_sdr_linear_bt2020(true),
+                icc_digest: sdr.icc_digest,
+            };
         }
         let eotf = input
             .desc
@@ -605,16 +668,24 @@ impl OutputHdrFrameState {
             inverse_tone_map: InverseToneMapMode::Off,
             ..SdrToHdrConfig::default()
         };
-        QuadColorUniforms::from_sdr_config(
-            &neutral,
-            primaries_matrix_for(primaries),
-            input.alpha_mode,
-        )
-        .with_relative_gamut_intent(is_relative_gamut_intent(input.desc))
-        .with_limited_range(input.limited, input.is_10bit_buffer)
-        .with_output_is_sdr(true, self.desktop_sdr_white_nits)
-        .with_calibrated_sdr_linear_bt2020(true)
+        CalibratedSdrColor {
+            uniforms: QuadColorUniforms::from_sdr_config(
+                &neutral,
+                primaries_matrix_for(primaries),
+                input.alpha_mode,
+            )
+            .with_relative_gamut_intent(is_relative_gamut_intent(input.desc))
+            .with_limited_range(input.limited, input.is_10bit_buffer)
+            .with_output_is_sdr(true, self.desktop_sdr_white_nits)
+            .with_calibrated_sdr_linear_bt2020(true),
+            icc_digest: None,
+        }
     }
+}
+
+struct CalibratedSdrColor {
+    uniforms: QuadColorUniforms,
+    icc_digest: Option<[u8; 32]>,
 }
 
 struct SurfaceUniformInput<'a> {
@@ -655,22 +726,22 @@ struct IccUniformInput {
     is_10bit_buffer: bool,
 }
 
-fn resolve_icc_uniforms(input: IccUniformInput) -> Option<QuadColorUniforms> {
+fn resolve_icc_uniforms(input: IccUniformInput) -> Option<(QuadColorUniforms, [u8; 32])> {
     let meta = input.desc?.icc?;
     let u = if meta.is_lut3d {
-        QuadColorUniforms::from_icc_lut_3d(input.white_nits, meta.digest, input.alpha_mode)
+        QuadColorUniforms::from_icc_lut_3d(input.white_nits, input.alpha_mode)
     } else {
         QuadColorUniforms::from_icc_matrix_trc(
             meta.rgb_to_bt2020,
             input.white_nits,
-            meta.digest,
             input.alpha_mode,
         )
     };
-    Some(
+    Some((
         u.with_relative_gamut_intent(is_relative_gamut_intent(input.desc))
             .with_limited_range(input.limited, input.is_10bit_buffer),
-    )
+        meta.digest,
+    ))
 }
 
 #[cfg(test)]
@@ -707,29 +778,28 @@ pub(crate) fn probe_icc_uniforms_and_hashes(
     };
     let hdr_ctx = OutputHdrFrameState::resolve(state, spec, false);
     let repr = SurfaceColorRepresentation::default();
-    let u_mt = hdr_ctx
-        .resolve_color_uniforms_from_meta(None, Some(inputs.mt_desc), repr, false)
-        .expect("mt uniforms");
-    let u_lut = hdr_ctx
-        .resolve_color_uniforms_from_meta(None, Some(inputs.lut_desc), repr, false)
-        .expect("lut uniforms");
-    let u_alt = hdr_ctx
-        .resolve_color_uniforms_from_meta(None, Some(inputs.alt_mt_desc), repr, false)
-        .expect("alt mt uniforms");
+    let c_mt = hdr_ctx.resolve_color_and_icc_from_meta(None, Some(inputs.mt_desc), repr, false);
+    let c_lut = hdr_ctx.resolve_color_and_icc_from_meta(None, Some(inputs.lut_desc), repr, false);
+    let c_alt =
+        hdr_ctx.resolve_color_and_icc_from_meta(None, Some(inputs.alt_mt_desc), repr, false);
 
     let mut quad_hash_a = 0xcbf2_9ce4_8422_2325;
     let mut quad_hash_b = 0xcbf2_9ce4_8422_2325;
-    hash_quad_color_uniforms(&mut quad_hash_a, Some(u_mt));
-    hash_quad_color_uniforms(&mut quad_hash_b, Some(u_alt));
+    hash_quad_color_uniforms(&mut quad_hash_a, c_mt.uniforms);
+    hash_icc_digest(&mut quad_hash_a, c_mt.icc_digest);
+    hash_quad_color_uniforms(&mut quad_hash_b, c_alt.uniforms);
+    hash_icc_digest(&mut quad_hash_b, c_alt.icc_digest);
 
     let mut b1 = super::backdrop::BackdropFingerprintHasher::new();
     let mut b2 = super::backdrop::BackdropFingerprintHasher::new();
-    mix_backdrop_color_uniforms(&mut b1, Some(u_mt));
-    mix_backdrop_color_uniforms(&mut b2, Some(u_alt));
+    mix_backdrop_color_uniforms(&mut b1, c_mt.uniforms);
+    mix_backdrop_icc_digest(&mut b1, c_mt.icc_digest);
+    mix_backdrop_color_uniforms(&mut b2, c_alt.uniforms);
+    mix_backdrop_icc_digest(&mut b2, c_alt.icc_digest);
 
     IccUniformProbe {
-        matrix_trc_input_kind: u_mt.input_kind,
-        lut_3d_input_kind: u_lut.input_kind,
+        matrix_trc_input_kind: c_mt.uniforms.expect("mt uniforms").input_kind,
+        lut_3d_input_kind: c_lut.uniforms.expect("lut uniforms").input_kind,
         quad_hashes_differ: quad_hash_a != quad_hash_b,
         backdrop_hashes_differ: b1.finish() != b2.finish(),
     }

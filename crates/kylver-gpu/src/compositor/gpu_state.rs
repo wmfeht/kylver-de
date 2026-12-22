@@ -7,9 +7,7 @@ use std::collections::HashMap;
 use kylver_core::WindowId;
 
 use super::hdr_uniforms::ScenePipelineMode;
-use super::icc_cache::{
-    IccBindTarget, IccCacheStats, IccProfileUpload, IccTextureCache, IccUniformKey,
-};
+use super::icc_cache::{IccBindTarget, IccCacheStats, IccProfileUpload, IccTextureCache};
 use super::pipelines::{PipelineBindings, PipelineKind, SCENE};
 use super::{SCENE_HDR_WGSL, SceneTextureKey};
 use crate::{GpuError, VulkanHostContext};
@@ -187,8 +185,8 @@ impl GpuState {
         self.icc_cache.clear();
     }
 
-    pub(super) fn touch_icc_uniform_key(&mut self, key: IccUniformKey) -> Option<usize> {
-        self.icc_cache.touch_by_uniform_key(key)
+    pub(super) fn touch_icc_digest(&mut self, digest: [u8; 32]) -> Option<usize> {
+        self.icc_cache.touch_by_digest(digest)
     }
 
     pub(super) fn uniform_stride(&self) -> u64 {

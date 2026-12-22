@@ -2,7 +2,9 @@
 
 use std::fs::File;
 use std::os::fd::{AsFd, OwnedFd};
+use std::sync::Arc;
 
+use kylver_core::WindowId;
 use kylver_core::hdr::icc::{MAX_ICC_BAD_SIZE_BYTES, MAX_ICC_SUPPORTED_BYTES, parse_icc_profile};
 use kylver_core::hdr::mul_mat3_vec3;
 use kylver_gpu::{INPUT_KIND_ICC_LUT_3D, INPUT_KIND_ICC_MATRIX_TRC};
@@ -10,19 +12,27 @@ use moxcms::{
     ColorProfile, DataColorSpace, LutMultidimensionalType, LutStore, LutWarehouse, Matrix3d,
     RenderingIntent, ToneReprCurve, Vector3d, WHITE_POINT_D50,
 };
+use smithay::input::pointer::CursorImageStatus;
+use smithay::reexports::wayland_server::Display;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use wayland_client::Proxy;
 use wayland_protocols::wp::color_management::v1::client::{
     wp_color_manager_v1::{Feature, RenderIntent},
     wp_image_description_creator_icc_v1::Error as IccError,
     wp_image_description_v1::{Cause as ImageDescCause, Error as ImageDescError},
 };
 
+use super::ColorManagementState;
+use super::MAX_CACHED_CPU_ICC_PROFILES;
 use super::tests::{flush_round, setup_pair};
 use super::types::{IccSurfaceMeta, SurfaceColorDescription, surface_color_description};
-use crate::backend::scene::{IccProbeInputs, probe_icc_uniforms_and_hashes};
-use crate::state::KylverState;
+use crate::backend::scene::{
+    IccProbeInputs, collect_lock_icc_digests, probe_icc_uniforms_and_hashes,
+    visible_surface_icc_digests,
+};
+use crate::state::{DndIcon, KylverState};
 
-fn memfd_with_bytes(name: &str, bytes: &[u8]) -> OwnedFd {
+pub(super) fn memfd_with_bytes(name: &str, bytes: &[u8]) -> OwnedFd {
     let fd = rustix::fs::memfd_create(name, rustix::fs::MemfdFlags::CLOEXEC).expect("memfd");
     let mut file = File::from(fd);
     std::io::Write::write_all(&mut file, bytes).expect("write memfd");
@@ -39,7 +49,7 @@ fn encode_srgb_v4() -> Vec<u8> {
     ColorProfile::new_srgb().encode().expect("encode sRGB")
 }
 
-fn encode_display_p3_v4() -> Vec<u8> {
+pub(super) fn encode_display_p3_v4() -> Vec<u8> {
     ColorProfile::new_display_p3()
         .encode()
         .expect("encode Display-P3")
@@ -360,4 +370,154 @@ fn icc_creator_denies_get_information_on_client_profile() {
         conn.protocol_error().expect("no_information").code,
         ImageDescError::NoInformation as u32
     );
+}
+
+#[test]
+fn icc_full_digest_hashes_distinguish_matching_prefix_16_bytes() {
+    let (_d, s, _conn, _eq, _cl) = setup_pair(3);
+    let srgb_bytes = encode_srgb_v4();
+    let srgb_digest = parse_icc_profile(&srgb_bytes).expect("parse sRGB").digest();
+    let mut alt_digest = srgb_digest;
+    alt_digest[31] ^= 0x01;
+    assert_eq!(srgb_digest[..16], alt_digest[..16]);
+
+    let mt_desc = SurfaceColorDescription {
+        icc: Some(IccSurfaceMeta {
+            digest: srgb_digest,
+            is_lut3d: false,
+            rgb_to_bt2020: kylver_core::hdr::identity_mat3(),
+        }),
+        ..SurfaceColorDescription::default_sdr(false)
+    };
+    let alt_mt_desc = SurfaceColorDescription {
+        icc: Some(IccSurfaceMeta {
+            digest: alt_digest,
+            is_lut3d: false,
+            rgb_to_bt2020: kylver_core::hdr::identity_mat3(),
+        }),
+        ..SurfaceColorDescription::default_sdr(false)
+    };
+    let out_id = s.primary_output().expect("primary").id;
+    let probe = probe_icc_uniforms_and_hashes(
+        &s,
+        out_id,
+        IccProbeInputs {
+            mt_desc,
+            lut_desc: mt_desc,
+            alt_mt_desc,
+        },
+    );
+    assert!(probe.quad_hashes_differ);
+    assert!(probe.backdrop_hashes_differ);
+}
+
+#[test]
+fn cpu_icc_cache_lru_promotes_entry_on_read() {
+    let mut cm = ColorManagementState::new();
+    let base_bytes = encode_srgb_v4();
+    let mut digests = Vec::with_capacity(MAX_CACHED_CPU_ICC_PROFILES + 1);
+    for idx in 0..=MAX_CACHED_CPU_ICC_PROFILES {
+        // Patch the unused header reserved bytes (offset 84..88) so each profile has a unique digest.
+        let bytes = patch_header(base_bytes.clone(), 84, &(idx as u32).to_be_bytes());
+        let compiled = Arc::new(parse_icc_profile(&bytes).expect("parse variant ICC"));
+        digests.push(compiled.digest());
+        if idx < MAX_CACHED_CPU_ICC_PROFILES {
+            cm.store_icc_profile(compiled);
+        } else {
+            // Read entry 0 to promote it past entry 1 before triggering eviction.
+            assert!(cm.icc_profile_ref(digests[0]).is_some());
+            cm.store_icc_profile(compiled);
+        }
+    }
+    assert!(cm.icc_profile_ref(digests[0]).is_some());
+    assert!(cm.icc_profile_ref(digests[1]).is_none());
+    assert!(
+        cm.icc_profile_ref(digests[MAX_CACHED_CPU_ICC_PROFILES])
+            .is_some()
+    );
+}
+
+struct IccPair<'a> {
+    display: &'a mut Display<KylverState>,
+    state: &'a mut KylverState,
+    eq: &'a mut wayland_client::EventQueue<super::tests::ColorClient>,
+    cl: &'a mut super::tests::ColorClient,
+}
+
+fn commit_icc_surface(pair: &mut IccPair<'_>, bytes: &[u8]) -> WlSurface {
+    let qh = pair.eq.handle();
+    let cm = pair.cl.cm_mgr.clone().expect("cm");
+    let comp = pair.cl.compositor.clone().expect("compositor");
+    let surf = comp.create_surface(&qh, ());
+    let cm_surf = cm.get_surface(&surf, &qh, ());
+    let creator = cm.create_icc_creator(&qh, ());
+    let fd = memfd_with_bytes("icc-aux", bytes);
+    creator.set_icc_file(fd.as_fd(), 0, bytes.len() as u32);
+    let desc = creator.create(&qh, ());
+    flush_round(pair.display, pair.state, pair.eq, pair.cl);
+    cm_surf.set_image_description(&desc, RenderIntent::Perceptual);
+    desc.destroy();
+    surf.commit();
+    flush_round(pair.display, pair.state, pair.eq, pair.cl);
+
+    let key = pair
+        .state
+        .color_management
+        .surfaces_by_wl
+        .keys()
+        .find(|id| id.protocol_id() == surf.id().protocol_id())
+        .cloned()
+        .expect("server surface id");
+    let client = pair
+        .state
+        .display_handle
+        .get_client(key.clone())
+        .expect("client");
+    client
+        .object_from_protocol_id::<WlSurface>(&pair.state.display_handle, key.protocol_id())
+        .expect("server wl_surface")
+}
+
+#[test]
+fn visible_and_lock_icc_digests_include_cursor_dnd_and_lock_surfaces() {
+    let (mut d, mut s, conn, mut eq, mut cl) = setup_pair(3);
+    let srgb_bytes = encode_srgb_v4();
+    let p3_bytes = encode_display_p3_v4();
+    let lut_bytes = encode_a2b_lut_v4();
+    let srgb_digest = parse_icc_profile(&srgb_bytes).expect("sRGB").digest();
+    let p3_digest = parse_icc_profile(&p3_bytes).expect("P3").digest();
+    let lut_digest = parse_icc_profile(&lut_bytes).expect("LUT").digest();
+
+    let (cursor_srv, dnd_srv, lock_srv) = {
+        let mut pair = IccPair {
+            display: &mut d,
+            state: &mut s,
+            eq: &mut eq,
+            cl: &mut cl,
+        };
+        (
+            commit_icc_surface(&mut pair, &srgb_bytes),
+            commit_icc_surface(&mut pair, &p3_bytes),
+            commit_icc_surface(&mut pair, &lut_bytes),
+        )
+    };
+    assert!(conn.protocol_error().is_none());
+
+    s.cursor_status = CursorImageStatus::Surface(cursor_srv.clone());
+    s.dnd_icon = Some(DndIcon {
+        surface: dnd_srv,
+        offset: (0, 0).into(),
+    });
+    let out_id = s.primary_output().expect("primary").id;
+    let visible = visible_surface_icc_digests(&s, out_id, None);
+    assert!(visible.contains(&srgb_digest));
+    assert!(visible.contains(&p3_digest));
+
+    let isolated = visible_surface_icc_digests(&s, out_id, Some(WindowId(999)));
+    assert!(isolated.contains(&srgb_digest));
+    assert!(!isolated.contains(&p3_digest));
+
+    let lock_digests = collect_lock_icc_digests(Some(&lock_srv), Some(&cursor_srv));
+    assert!(lock_digests.contains(&lut_digest));
+    assert!(lock_digests.contains(&srgb_digest));
 }

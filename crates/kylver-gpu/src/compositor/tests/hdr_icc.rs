@@ -11,7 +11,7 @@ use super::hdr::{create_rgba16f_texture, encode_scene_to_f16};
 use super::*;
 use crate::compositor::{
     ALPHA_MODE_STRAIGHT, ICC_CACHE_CAPACITY, ICC_LUT_3D_SIZE, ICC_TRC_TABLE_LEN, IccProfilePayload,
-    IccProfileUpload, IccUniformKey, QuadColorUniforms, readback_texture_rgba_f32,
+    IccProfileUpload, QuadColorUniforms, readback_texture_rgba_f32,
 };
 
 const F16_ONE_BITS: u16 = 0x3c00;
@@ -21,6 +21,7 @@ struct TexRenderSpec {
     dst_size: (u32, u32),
     pixel: [f32; 4],
     uniforms: QuadColorUniforms,
+    icc_digest: Option<[u8; 32]>,
 }
 
 fn digest_from_u8(seed: u8) -> [u8; 32] {
@@ -63,24 +64,32 @@ fn pack_rgba16f_lut3d(size: u32, eval: impl Fn([f32; 3]) -> [f32; 3]) -> Vec<u8>
     bytes
 }
 
+fn upload_icc(
+    ctx: &VulkanHostContext,
+    compositor: &mut SceneCompositor,
+    digest: [u8; 32],
+    payload: IccProfilePayload<'_>,
+) -> bool {
+    compositor
+        .upload_icc_profile(ctx, IccProfileUpload { digest, payload })
+        .expect("upload ICC profile")
+}
+
 fn upload_trc(
     ctx: &VulkanHostContext,
     compositor: &mut SceneCompositor,
     digest: [u8; 32],
     bytes: &[u8],
 ) -> bool {
-    compositor
-        .upload_icc_profile(
-            ctx,
-            IccProfileUpload {
-                digest,
-                payload: IccProfilePayload::MatrixTrc {
-                    trc_len: ICC_TRC_TABLE_LEN,
-                    trc_rgba16f_bytes: bytes,
-                },
-            },
-        )
-        .expect("upload matrix+TRC")
+    upload_icc(
+        ctx,
+        compositor,
+        digest,
+        IccProfilePayload::MatrixTrc {
+            trc_len: ICC_TRC_TABLE_LEN,
+            trc_rgba16f_bytes: bytes,
+        },
+    )
 }
 
 fn render_tex_f16(
@@ -97,6 +106,7 @@ fn render_tex_f16(
         texture: SceneTextureKey::ExternalView(tex_id),
         quad: SceneQuad {
             color_uniforms: Some(spec.uniforms),
+            icc_digest: spec.icc_digest,
             ..SceneQuad::new(WindowPose {
                 rect: Rect::new(0.0, 0.0, spec.dst_size.0 as f32, spec.dst_size.1 as f32),
                 ..WindowPose::default()
@@ -118,17 +128,17 @@ fn render_tex_f16(
 fn render_tex_rgba8(
     ctx: &VulkanHostContext,
     compositor: &mut SceneCompositor,
-    pixel: [f32; 4],
-    uniforms: QuadColorUniforms,
+    spec: TexRenderSpec,
 ) -> [u8; 4] {
     static NEXT_TEX_ID: AtomicU64 = AtomicU64::new(19_000);
     let tex_id = NEXT_TEX_ID.fetch_add(1, Ordering::Relaxed);
-    let (_src_tex, src_view) = create_rgba16f_texture(ctx, (2, 2), &[pixel; 4]);
+    let (_src_tex, src_view) = create_rgba16f_texture(ctx, (2, 2), &[spec.pixel; 4]);
     let ext = [external(tex_id, &src_view)];
     let items = [SceneItem::TexturedQuad {
         texture: SceneTextureKey::ExternalView(tex_id),
         quad: SceneQuad {
-            color_uniforms: Some(uniforms),
+            color_uniforms: Some(spec.uniforms),
+            icc_digest: spec.icc_digest,
             ..SceneQuad::new(WindowPose {
                 rect: Rect::new(0.0, 0.0, 2.0, 2.0),
                 ..WindowPose::default()
@@ -174,14 +184,74 @@ fn is_pure_green_corner(rgb: [f32; 3]) -> bool {
 }
 
 #[test]
-fn icc_uniform_key_round_trips_as_finite_positive_f32() {
-    let key = IccUniformKey::from_digest(digest_from_u8(0xAA));
-    let params = key.to_f32_params();
-    for v in params {
-        assert!(v.is_normal() && v.is_sign_positive() && v.is_finite());
+fn icc_cache_distinguishes_digests_sharing_first_16_bytes() {
+    let ctx = VulkanHostContext::new_headless_fallback().expect("headless vulkan");
+    let mut compositor = SceneCompositor::new(&ctx).expect("compositor");
+    let digest_a = digest_from_u8(0x20);
+    let mut digest_b = digest_a;
+    digest_b[31] ^= 0x01;
+    assert_eq!(digest_a[..16], digest_b[..16]);
+
+    let trc_linear = pack_rgba16f_trc(1.0);
+    let trc_dark = pack_rgba16f_trc(3.0);
+    assert!(!upload_trc(&ctx, &mut compositor, digest_a, &trc_linear));
+    assert!(!upload_trc(&ctx, &mut compositor, digest_b, &trc_dark));
+    assert_eq!(compositor.icc_cache_stats().len, 2);
+
+    let p3_mat = display_p3_to_bt2020_matrix();
+    let uniforms =
+        QuadColorUniforms::from_icc_matrix_trc(p3_mat, DEFAULT_SDR_WHITE_NITS, ALPHA_MODE_STRAIGHT);
+    let out_a = render_tex_f16(
+        &ctx,
+        &mut compositor,
+        TexRenderSpec {
+            src_size: (2, 2),
+            dst_size: (2, 2),
+            pixel: [0.5, 0.5, 0.5, 1.0],
+            uniforms,
+            icc_digest: Some(digest_a),
+        },
+    );
+    let out_b = render_tex_f16(
+        &ctx,
+        &mut compositor,
+        TexRenderSpec {
+            src_size: (2, 2),
+            dst_size: (2, 2),
+            pixel: [0.5, 0.5, 0.5, 1.0],
+            uniforms,
+            icc_digest: Some(digest_b),
+        },
+    );
+    assert_rgb_close(out_a, [0.5 * DEFAULT_SDR_WHITE_NITS; 3], 1.5);
+    assert_rgb_close(out_b, [0.5_f32.powf(3.0) * DEFAULT_SDR_WHITE_NITS; 3], 1.5);
+    assert!(out_a[0] > out_b[0] + 50.0);
+
+    // Fill cache to capacity, touch digest_a via render, then evict once: digest_b must drop first.
+    for seed in 0..(ICC_CACHE_CAPACITY - 2) as u8 {
+        assert!(!upload_trc(
+            &ctx,
+            &mut compositor,
+            digest_from_u8(0x80 + seed),
+            &trc_linear
+        ));
     }
-    assert_eq!(IccUniformKey::from_f32_params(params), key);
-    assert_ne!(key, IccUniformKey::from_digest(digest_from_u8(0xBB)));
+    let _ = render_tex_f16(
+        &ctx,
+        &mut compositor,
+        TexRenderSpec {
+            src_size: (2, 2),
+            dst_size: (2, 2),
+            pixel: [0.5, 0.5, 0.5, 1.0],
+            uniforms,
+            icc_digest: Some(digest_a),
+        },
+    );
+    let extra = digest_from_u8(0xF0);
+    assert!(!upload_trc(&ctx, &mut compositor, extra, &trc_linear));
+    assert!(compositor.has_icc_profile(digest_a));
+    assert!(!compositor.has_icc_profile(digest_b));
+    assert!(compositor.has_icc_profile(extra));
 }
 
 #[test]
@@ -239,47 +309,31 @@ fn icc_matrix_trc_renders_accurately_on_hdr_and_sdr_targets() {
     upload_trc(&ctx, &mut compositor, digest, &trc_bytes);
 
     let p3_mat = display_p3_to_bt2020_matrix();
-    let uniforms = QuadColorUniforms::from_icc_matrix_trc(
-        p3_mat,
-        DEFAULT_SDR_WHITE_NITS,
-        digest,
-        ALPHA_MODE_STRAIGHT,
-    );
+    let uniforms =
+        QuadColorUniforms::from_icc_matrix_trc(p3_mat, DEFAULT_SDR_WHITE_NITS, ALPHA_MODE_STRAIGHT);
+    let spec_for = |src_size, pixel| TexRenderSpec {
+        src_size,
+        dst_size: (2, 2),
+        pixel,
+        uniforms,
+        icc_digest: Some(digest),
+    };
 
-    let white = render_tex_f16(
-        &ctx,
-        &mut compositor,
-        TexRenderSpec {
-            src_size: (2, 2),
-            dst_size: (2, 2),
-            pixel: [1.0; 4],
-            uniforms,
-        },
-    );
+    let white = render_tex_f16(&ctx, &mut compositor, spec_for((2, 2), [1.0; 4]));
     assert_rgb_close(white, [DEFAULT_SDR_WHITE_NITS; 3], 1.5);
 
     let mid_expected = 0.5_f32.powf(2.2) * DEFAULT_SDR_WHITE_NITS;
     let mid = render_tex_f16(
         &ctx,
         &mut compositor,
-        TexRenderSpec {
-            src_size: (2, 2),
-            dst_size: (2, 2),
-            pixel: [0.5, 0.5, 0.5, 1.0],
-            uniforms,
-        },
+        spec_for((2, 2), [0.5, 0.5, 0.5, 1.0]),
     );
     assert_rgb_close(mid, [mid_expected; 3], 1.5);
 
     let red = render_tex_f16(
         &ctx,
         &mut compositor,
-        TexRenderSpec {
-            src_size: (2, 2),
-            dst_size: (2, 2),
-            pixel: [1.0, 0.0, 0.0, 1.0],
-            uniforms,
-        },
+        spec_for((2, 2), [1.0, 0.0, 0.0, 1.0]),
     );
     let red_expected = mul_mat3_vec3(p3_mat, [1.0, 0.0, 0.0]).map(|c| c * DEFAULT_SDR_WHITE_NITS);
     assert_rgb_close(red, red_expected, 2.0);
@@ -287,16 +341,11 @@ fn icc_matrix_trc_renders_accurately_on_hdr_and_sdr_targets() {
     let downscaled = render_tex_f16(
         &ctx,
         &mut compositor,
-        TexRenderSpec {
-            src_size: (8, 8),
-            dst_size: (2, 2),
-            pixel: [0.5, 0.5, 0.5, 1.0],
-            uniforms,
-        },
+        spec_for((8, 8), [0.5, 0.5, 0.5, 1.0]),
     );
     assert_rgb_close(downscaled, [mid_expected; 3], 1.5);
 
-    let sdr_white = render_tex_rgba8(&ctx, &mut compositor, [1.0; 4], uniforms);
+    let sdr_white = render_tex_rgba8(&ctx, &mut compositor, spec_for((2, 2), [1.0; 4]));
     assert!(sdr_white[0] >= 253 && sdr_white[1] >= 253 && sdr_white[2] >= 253);
 }
 
@@ -313,61 +362,63 @@ fn icc_lut_3d_renders_accurately_and_handles_negative_wide_gamut() {
             mul_mat3_vec3(srgb_to_bt2020, rgb.map(|c| c.powf(2.2)))
         }
     });
-    compositor
-        .upload_icc_profile(
-            &ctx,
-            IccProfileUpload {
-                digest,
-                payload: IccProfilePayload::Lut3d {
-                    lut_size: ICC_LUT_3D_SIZE,
-                    lut_rgba16f_bytes: &lut_bytes,
-                },
-            },
-        )
-        .expect("upload 3D LUT");
+    upload_icc(
+        &ctx,
+        &mut compositor,
+        digest,
+        IccProfilePayload::Lut3d {
+            lut_size: ICC_LUT_3D_SIZE,
+            lut_rgba16f_bytes: &lut_bytes,
+        },
+    );
 
-    let uniforms =
-        QuadColorUniforms::from_icc_lut_3d(DEFAULT_SDR_WHITE_NITS, digest, ALPHA_MODE_STRAIGHT);
+    let uniforms = QuadColorUniforms::from_icc_lut_3d(DEFAULT_SDR_WHITE_NITS, ALPHA_MODE_STRAIGHT);
+    let spec_for = |src_size, pixel| TexRenderSpec {
+        src_size,
+        dst_size: (2, 2),
+        pixel,
+        uniforms,
+        icc_digest: Some(digest),
+    };
 
     let mid_expected = 0.5_f32.powf(2.2) * DEFAULT_SDR_WHITE_NITS;
     let mid = render_tex_f16(
         &ctx,
         &mut compositor,
-        TexRenderSpec {
-            src_size: (2, 2),
-            dst_size: (2, 2),
-            pixel: [0.5, 0.5, 0.5, 1.0],
-            uniforms,
-        },
+        spec_for((2, 2), [0.5, 0.5, 0.5, 1.0]),
     );
     assert_rgb_close(mid, [mid_expected; 3], 2.0);
 
     let neg = render_tex_f16(
         &ctx,
         &mut compositor,
-        TexRenderSpec {
-            src_size: (2, 2),
-            dst_size: (2, 2),
-            pixel: [0.0, 1.0, 0.0, 1.0],
-            uniforms,
-        },
+        spec_for((2, 2), [0.0, 1.0, 0.0, 1.0]),
     );
     assert!(neg.iter().all(|c| c.is_finite() && *c >= 0.0));
     assert!(neg[1] > 100.0);
 
+    let sdr_neg = render_tex_rgba8(
+        &ctx,
+        &mut compositor,
+        spec_for((2, 2), [0.0, 1.0, 0.0, 1.0]),
+    );
+    assert!(
+        sdr_neg[1] > sdr_neg[0] && sdr_neg[1] > sdr_neg[2],
+        "expected green-dominant chromaticity on SDR target, got {sdr_neg:?}"
+    );
+
     let downscaled = render_tex_f16(
         &ctx,
         &mut compositor,
-        TexRenderSpec {
-            src_size: (8, 8),
-            dst_size: (2, 2),
-            pixel: [0.5, 0.5, 0.5, 1.0],
-            uniforms,
-        },
+        spec_for((8, 8), [0.5, 0.5, 0.5, 1.0]),
     );
     assert_rgb_close(downscaled, [mid_expected; 3], 2.0);
 
-    let sdr_mid = render_tex_rgba8(&ctx, &mut compositor, [0.5, 0.5, 0.5, 1.0], uniforms);
+    let sdr_mid = render_tex_rgba8(
+        &ctx,
+        &mut compositor,
+        spec_for((2, 2), [0.5, 0.5, 0.5, 1.0]),
+    );
     assert!(sdr_mid[0] > 100 && sdr_mid[0] < 155);
 }
 

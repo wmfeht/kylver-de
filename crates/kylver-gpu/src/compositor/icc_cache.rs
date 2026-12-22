@@ -10,40 +10,6 @@ pub const ICC_LUT_3D_SIZE: u32 = 33;
 pub const ICC_TRC_TABLE_LEN: u32 = 1024;
 const DUMMY_TEXEL_RGBA16F: [u8; 8] = [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x3c];
 const RGBA16F_BYTES_PER_TEXEL: usize = 8;
-const NORMAL_F32_BASE: u32 = 0x1000_0000;
-const NORMAL_F32_MASK: u32 = 0x0FFF_FFFF;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct IccUniformKey(pub [u32; 4]);
-
-impl IccUniformKey {
-    #[must_use]
-    pub fn from_digest(digest: [u8; 32]) -> Self {
-        let mut words = [0_u32; 4];
-        for (i, slot) in words.iter_mut().enumerate() {
-            let chunk = u32::from_le_bytes([
-                digest[i * 4],
-                digest[i * 4 + 1],
-                digest[i * 4 + 2],
-                digest[i * 4 + 3],
-            ]);
-            // Encode 28 bits per lane in normal positive f32 range [2^-95, 2^-64)
-            // so bit patterns round-trip losslessly and never form NaN/Inf/subnormal/-0.0.
-            *slot = NORMAL_F32_BASE | (chunk & NORMAL_F32_MASK);
-        }
-        Self(words)
-    }
-
-    #[must_use]
-    pub fn to_f32_params(self) -> [f32; 4] {
-        self.0.map(f32::from_bits)
-    }
-
-    #[must_use]
-    pub fn from_f32_params(params: [f32; 4]) -> Self {
-        Self(params.map(f32::to_bits))
-    }
-}
 
 #[derive(Debug, Clone, Copy)]
 pub enum IccProfilePayload<'a> {
@@ -74,7 +40,6 @@ pub struct IccCacheStats {
 
 struct CachedIccEntry {
     digest: [u8; 32],
-    uniform_key: IccUniformKey,
     _lut_3d_tex: Option<wgpu::Texture>,
     _trc_1d_tex: Option<wgpu::Texture>,
     bind_group: wgpu::BindGroup,
@@ -104,7 +69,6 @@ pub(super) struct IccTextureCache {
     dummy_bind_group: wgpu::BindGroup,
     entries: Vec<CachedIccEntry>,
     index_by_digest: HashMap<[u8; 32], usize>,
-    digest_by_uniform_key: HashMap<IccUniformKey, [u8; 32]>,
     tick: u64,
     capacity: usize,
     hits: u64,
@@ -165,7 +129,6 @@ impl IccTextureCache {
             dummy_bind_group,
             entries: Vec::with_capacity(ICC_CACHE_CAPACITY),
             index_by_digest: HashMap::with_capacity(ICC_CACHE_CAPACITY),
-            digest_by_uniform_key: HashMap::with_capacity(ICC_CACHE_CAPACITY),
             tick: 0,
             capacity: ICC_CACHE_CAPACITY,
             hits: 0,
@@ -199,11 +162,9 @@ impl IccTextureCache {
     pub(super) fn clear(&mut self) {
         self.entries.clear();
         self.index_by_digest.clear();
-        self.digest_by_uniform_key.clear();
     }
 
-    pub(super) fn touch_by_uniform_key(&mut self, key: IccUniformKey) -> Option<usize> {
-        let digest = *self.digest_by_uniform_key.get(&key)?;
+    pub(super) fn touch_by_digest(&mut self, digest: [u8; 32]) -> Option<usize> {
         let idx = *self.index_by_digest.get(&digest)?;
         self.tick = self.tick.wrapping_add(1);
         self.entries[idx].last_used_tick = self.tick;
@@ -234,10 +195,8 @@ impl IccTextureCache {
         let entry = self.create_entry(ctx, target, upload);
         let idx = self.entries.len();
         let digest = entry.digest;
-        let uniform_key = entry.uniform_key;
         self.entries.push(entry);
         self.index_by_digest.insert(digest, idx);
-        self.digest_by_uniform_key.insert(uniform_key, digest);
         Ok(false)
     }
 
@@ -252,7 +211,6 @@ impl IccTextureCache {
         };
         let removed = self.entries.swap_remove(victim_idx);
         self.index_by_digest.remove(&removed.digest);
-        self.digest_by_uniform_key.remove(&removed.uniform_key);
         if let Some(moved) = self.entries.get(victim_idx) {
             self.index_by_digest.insert(moved.digest, victim_idx);
         }
@@ -310,7 +268,6 @@ impl IccTextureCache {
 
         CachedIccEntry {
             digest: upload.digest,
-            uniform_key: IccUniformKey::from_digest(upload.digest),
             _lut_3d_tex: lut_3d_tex,
             _trc_1d_tex: trc_1d_tex,
             bind_group,
