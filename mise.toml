@@ -381,3 +381,24 @@ if (( $# == 0 )); then
 fi
 cargo run --quiet -p kylver-dev-driver -- "$@"
 '''
+
+[tasks.test-zenity]
+description = "Verify private Wayland keyboard input with Zenity and Bubblewrap"
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+for tool in /usr/bin/zenity /usr/bin/bwrap; do
+  if [[ ! -x "$tool" ]]; then
+    echo "test-zenity requires $tool" >&2
+    exit 1
+  fi
+done
+cargo build --workspace --bin kylver-test-host --all-features
+exclude=()
+for crate in crates/*; do
+  if [[ "$crate" != crates/kylver-dev-driver ]]; then
+    exclude+=(--exclude "${crate##*/}")
+  fi
+done
+mise run test -- "${exclude[@]}" --test zenity -- --ignored --nocapture zenity_
+'''
