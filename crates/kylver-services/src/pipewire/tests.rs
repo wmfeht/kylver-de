@@ -499,3 +499,32 @@ sleep 30
         monitor::MonitorExit::Stopped
     );
 }
+
+#[cfg(debug_assertions)]
+#[test]
+fn agent_consent_requires_an_unambiguous_observed_default_sink() {
+    use serde_json::json;
+    let metadata = json!({"type":"PipeWire:Interface:Metadata","props":{"metadata.name":"default"},
+        "metadata":[{"key":"default.audio.sink","value":{"name":"sink"}}]});
+    let sink = json!({"type":"PipeWire:Interface:Node","id":2,
+        "info":{"props":{"node.name":"sink","media.class":"Audio/Sink"},
+        "params":{"Props":[{"mute":false,"volume":1.0}]}}});
+    let inspect = |sample: serde_json::Value| dump::inspect_default_output(&sample.to_string());
+    assert_eq!(inspect(json!([metadata, sink])), Some((false, 100)));
+    assert_eq!(inspect(json!([sink])), None);
+    assert_eq!(inspect(json!([metadata])), None);
+    assert_eq!(inspect(json!([metadata, metadata, sink])), None);
+    let mut duplicate = sink.clone();
+    duplicate["id"] = json!(3);
+    assert_eq!(inspect(json!([metadata, sink, duplicate])), None);
+    for props in [
+        json!([{"mute":true}]),
+        json!([{"volume":1.0}]),
+        json!([{"mute":false,"channelVolumes":[1.0,null]}]),
+        json!([{"mute":true,"volume":1.0},{"mute":false,"volume":0.0}]),
+    ] {
+        let mut invalid = sink.clone();
+        invalid["info"]["params"]["Props"] = props;
+        assert_eq!(inspect(json!([metadata, invalid])), None);
+    }
+}

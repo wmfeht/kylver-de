@@ -194,6 +194,13 @@ impl PipeWireService {
         Ok(self.publish_snapshot(next))
     }
 
+    #[cfg(debug_assertions)]
+    pub(crate) async fn inspect_default_output(&self) -> Option<(bool, u32)> {
+        // UI snapshots may hold optimistic slider values.
+        let raw = query_pw_dump(&self.inner.pw_dump_program).await.ok()?;
+        dump::inspect_default_output(&raw)
+    }
+
     pub async fn refresh_setting(
         &self,
         node_id: u32,

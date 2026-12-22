@@ -151,6 +151,56 @@ pub fn parse_pw_dump_audio(raw: &str) -> Result<ParsedPwDump, ServiceError> {
     Ok(parse_pw_dump_audio_entries(&entries))
 }
 
+#[cfg(debug_assertions)]
+pub(super) fn inspect_default_output(raw: &str) -> Option<(bool, u32)> {
+    let entries: Vec<Value> = serde_json::from_str(raw).ok()?;
+    let defaults = entries
+        .iter()
+        .filter(|entry| {
+            entry["type"] == "PipeWire:Interface:Metadata"
+                && entry["props"]["metadata.name"] == "default"
+        })
+        .flat_map(|entry| entry["metadata"].as_array().into_iter().flatten())
+        .filter(|item| item["key"] == "default.audio.sink");
+    let default = extract_metadata_name(unique(defaults)?.get("value"))?;
+    let sinks = entries.iter().filter(|entry| {
+        let props = &entry["info"]["props"];
+        entry["type"] == "PipeWire:Interface:Node"
+            && props["node.name"] == default
+            && props["media.class"].as_str().is_some_and(is_sink_class)
+    });
+    let sink = unique(sinks)?;
+    let id = entry_id(sink)?;
+    unique(entries.iter().filter(|entry| entry_id(entry) == Some(id)))?;
+    let [props] = sink["info"]["params"]["Props"].as_array()?.as_slice() else {
+        return None;
+    };
+    let muted = props["mute"].as_bool()?;
+    let volume = observed_volume(props)?;
+    Some((muted, u32::from(volume_to_percent(volume))))
+}
+
+#[cfg(debug_assertions)]
+fn unique<T>(mut items: impl Iterator<Item = T>) -> Option<T> {
+    let first = items.next()?;
+    items.next().is_none().then_some(first)
+}
+
+#[cfg(debug_assertions)]
+fn observed_volume(props: &Value) -> Option<f64> {
+    let Some(channels) = props.get("channelVolumes") else {
+        return scalar_volume(props);
+    };
+    let channels = channels.as_array()?;
+    if channels
+        .iter()
+        .any(|value| !value.as_f64().is_some_and(|v| v.is_finite() && v >= 0.0))
+    {
+        return None;
+    }
+    channel_volume(channels)
+}
+
 pub(super) fn parse_setting(
     raw: &str,
     node_id: u32,

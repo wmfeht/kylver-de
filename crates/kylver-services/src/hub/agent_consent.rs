@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 
+#[cfg(debug_assertions)]
+mod audio;
 mod peer;
 
 use std::os::fd::OwnedFd;
@@ -58,6 +60,8 @@ struct AgentConsentService {
     dismiss: Dismiss,
     active: AtomicU64,
     revocations: Arc<AtomicU64>,
+    #[cfg(debug_assertions)]
+    tickets: audio::Tickets,
 }
 
 fn blocked(snapshot: &ShellSnapshot) -> bool {
@@ -67,9 +71,47 @@ fn blocked(snapshot: &ShellSnapshot) -> bool {
         || snapshot.portal_picker.active.is_some()
 }
 
+struct Caller {
+    broker: Peer,
+    client: Peer,
+    socket: UnixStream,
+}
+
+impl Caller {
+    async fn authenticate(
+        conn: &Connection,
+        header: &Header<'_>,
+        client_socket: zbus::zvariant::OwnedFd,
+    ) -> fdo::Result<(String, Self)> {
+        let broker = Peer::broker(conn, header)
+            .await
+            .ok_or_else(|| fdo::Error::AccessDenied("trusted broker required".into()))?;
+        let socket = UnixStream::from(OwnedFd::from(client_socket));
+        let client = Peer::client(&socket)
+            .ok_or_else(|| fdo::Error::InvalidArgs("invalid client".into()))?;
+        let caller = client
+            .label()
+            .ok_or_else(|| fdo::Error::AccessDenied("unknown client".into()))?;
+        Ok((
+            caller,
+            Self {
+                broker,
+                client,
+                socket,
+            },
+        ))
+    }
+
+    fn current(&self) -> bool {
+        connected(&self.socket) && self.client.current() && self.broker.current()
+    }
+}
+
 struct Pending<'a> {
     service: &'a AgentConsentService,
     id: u64,
+    #[cfg(debug_assertions)]
+    epoch: u64,
 }
 
 impl Drop for Pending<'_> {
@@ -87,6 +129,15 @@ impl AgentConsentService {
     }
 
     async fn ask(&self, caller: String, valid: impl Fn() -> bool, ttl: Duration) -> bool {
+        self.prompt(caller, valid, ttl).await.is_some()
+    }
+
+    async fn prompt(
+        &self,
+        caller: String,
+        valid: impl Fn() -> bool,
+        ttl: Duration,
+    ) -> Option<Pending<'_>> {
         let initial = self.revocations.load(Ordering::Acquire);
         let safe =
             || self.ready() && valid() && self.revocations.load(Ordering::Acquire) == initial;
@@ -98,26 +149,35 @@ impl AgentConsentService {
                 .compare_exchange(0, id, Ordering::AcqRel, Ordering::Acquire)
                 .is_err()
         {
-            return false;
+            return None;
         }
-        let _guard = Pending { service: self, id };
+        let guard = Pending {
+            service: self,
+            id,
+            #[cfg(debug_assertions)]
+            epoch: initial,
+        };
+        #[cfg(debug_assertions)]
+        self.tickets.replace_prompt(id);
         let end = tokio::time::Instant::now() + ttl;
         if !(self.open)(prompt) {
-            return false;
+            return None;
         }
         while safe() && tokio::time::Instant::now() < end {
             tokio::select! {
                 result = &mut decision => {
-                    return result == Ok(true) && safe() && tokio::time::Instant::now() < end;
+                    return (result == Ok(true) && safe() && tokio::time::Instant::now() < end).then_some(guard);
                 },
                 () = tokio::time::sleep(Duration::from_millis(100)) => {},
                 () = tokio::time::sleep_until(end) => break,
             }
         }
-        false
+        None
     }
 }
 
+// zbus still advertises methods hidden individually with cfg.
+#[cfg(not(debug_assertions))]
 #[zbus::interface(name = "org.kylver.Shell.AgentConsent")]
 impl AgentConsentService {
     async fn request_audio_inspection(
@@ -126,22 +186,8 @@ impl AgentConsentService {
         #[zbus(header)] header: Header<'_>,
         client_socket: zbus::zvariant::OwnedFd,
     ) -> fdo::Result<bool> {
-        let broker = Peer::broker(conn, &header)
-            .await
-            .ok_or_else(|| fdo::Error::AccessDenied("trusted broker required".into()))?;
-        let socket = UnixStream::from(OwnedFd::from(client_socket));
-        let client = Peer::client(&socket)
-            .ok_or_else(|| fdo::Error::InvalidArgs("invalid client".into()))?;
-        let caller = client
-            .label()
-            .ok_or_else(|| fdo::Error::AccessDenied("unknown client".into()))?;
-        Ok(self
-            .ask(
-                caller,
-                || connected(&socket) && client.current() && broker.current(),
-                TTL,
-            )
-            .await)
+        let (label, caller) = Caller::authenticate(conn, &header, client_socket).await?;
+        Ok(self.ask(label, || caller.current(), TTL).await)
     }
 }
 
@@ -169,6 +215,8 @@ impl ServiceHub {
             open: Box::new(open),
             dismiss: Arc::clone(&dismiss),
             active: AtomicU64::new(0),
+            #[cfg(debug_assertions)]
+            tickets: audio::Tickets::default(),
         };
         let shutdown = Shutdown(Arc::clone(&dismiss));
         self.subscribe_slices(

@@ -3,7 +3,7 @@
 use super::*;
 use std::sync::Mutex;
 
-fn fixture(
+pub(super) fn fixture(
     open: impl Fn(ConsentPrompt) -> bool + Send + Sync + 'static,
 ) -> (ServiceHub, AgentConsentService) {
     let hub = ServiceHub::offline();
@@ -19,6 +19,8 @@ fn fixture(
         dismiss: Arc::new(|_| {}),
         active: AtomicU64::new(0),
         revocations: Arc::new(AtomicU64::new(0)),
+        #[cfg(debug_assertions)]
+        tickets: audio::Tickets::default(),
     };
     (hub, service)
 }
@@ -87,4 +89,15 @@ fn agent_consent_timeout_retires_the_exact_prompt_and_rejects_concurrent_request
     assert_eq!(prompt.caller(), "first");
     assert_eq!(dismissed.load(Ordering::Acquire), prompt.id());
     assert!(prompt.decision.send(true).is_err());
+}
+
+#[test]
+fn agent_consent_exports_ticket_methods_only_in_debug_builds() {
+    use zbus::object_server::Interface;
+    let (_hub, service) = fixture(|_| false);
+    let mut xml = String::new();
+    service.introspect_to_writer(&mut xml, 0);
+    assert!(xml.contains("RequestAudioInspection"));
+    assert_eq!(xml.contains("BeginAudioInspection"), cfg!(debug_assertions));
+    assert_eq!(xml.contains("ReadAudioInspection"), cfg!(debug_assertions));
 }
