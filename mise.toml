@@ -464,6 +464,12 @@ raw_args = true
 interactive = true
 run = "./scripts/demo-automation-audio.sh"
 
+[tasks.demo-automation-panel]
+description = "Rehearse inspection of one status bar in a private nested session (allow, deny, stop or expire)"
+raw_args = true
+interactive = true
+run = "./scripts/demo-automation-panel.sh"
+
 [tasks.demo-automation-stop]
 description = "Rehearse the STOP badge without granting desktop access (nested or drm)"
 raw_args = true
