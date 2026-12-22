@@ -18,6 +18,9 @@ struct Options {
     isolated: bool,
     #[arg(long, conflicts_with_all=["list","files","select"])]
     socket: Option<PathBuf>,
+    #[arg(long, conflicts_with_all=["isolated", "check_views", "list", "files", "select"],
+          help="Allow offline clients to request remote ranking through this private broker socket")]
+    decisions_socket: Option<PathBuf>,
     #[arg(
         long,
         conflicts_with_all = ["files", "list", "select", "stdio", "socket", "isolated"],
@@ -32,10 +35,14 @@ fn main() -> Result<()> {
     let options = Options::parse();
     isolation::run(|| {
         if options.stdio {
-            return kylver_dev_driver::session::stdio(options.isolated);
+            return kylver_dev_driver::session::stdio(options.isolated, options.decisions_socket);
         }
         if let Some(path) = &options.socket {
-            return kylver_dev_driver::session::socket(path, options.isolated);
+            return kylver_dev_driver::session::socket(
+                path,
+                options.isolated,
+                options.decisions_socket,
+            );
         }
         if options.check_views {
             println!("{}", kylver_dev_driver::views::check()?);

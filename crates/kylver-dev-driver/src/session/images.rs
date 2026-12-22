@@ -56,6 +56,8 @@ struct Options {
     max_width_px: Option<u32>,
     capture: Option<String>,
     annotate: Option<Annotation>,
+    #[serde(default)]
+    dry_run: bool,
 }
 
 #[derive(Default)]
@@ -208,7 +210,13 @@ impl Session {
         let mut rendered = capture.preview_image(opts.max_width_px);
         let scale = f64::from(scale_120) / 120.;
         let marks = if let Some(annotation) = opts.annotate {
-            Some(self.annotate(&mut capture, &mut rendered, &annotation, scale)?)
+            Some(self.annotate(
+                &mut capture,
+                &mut rendered,
+                &annotation,
+                scale,
+                opts.dry_run,
+            )?)
         } else {
             None
         };
