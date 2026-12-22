@@ -771,6 +771,29 @@ fn harness_replay_restores_recorded_gaps_and_bounds_the_complete_schedule() {
 }
 
 #[test]
+fn harness_replay_records_audio_control_changes_on_each_service_frame() {
+    let mut client = Client::open(&["harness.replay"], false);
+    let mut req = audio_replay();
+    let mut steps = vec![json!({"remember":{"device":"default_output"},"as":"device"})];
+    for muted in [true, false].into_iter().cycle().take(12) {
+        steps.push(json!({"activate":{"ref":"device","action":"set_muted","value":muted}}));
+    }
+    req["steps"] = json!(steps);
+    let reply = client.send(req.clone());
+    assert_eq!(reply["status"], "passed", "{reply}");
+    let trace = reply["trace"].as_array().expect("trace");
+    assert_eq!(trace.len(), steps.len());
+    for (index, frame) in trace.iter().enumerate().skip(1) {
+        assert_eq!(frame["changes"]["controls_changed"], true, "{frame}");
+        assert_eq!(frame["default_output"]["muted"], index % 2 == 1);
+        assert_eq!(frame["at_ms"], 96 + index * 16);
+    }
+    req["expected_trace"] = reply["trace"].clone();
+    req["preserve_timing"] = json!(true);
+    assert_eq!(client.send(req), reply);
+}
+
+#[test]
 fn harness_replay_delay_exposes_first_reply_timing_divergence() {
     let mut client = Client::open(&["harness.replay"], false);
     let mut req = audio_replay();
