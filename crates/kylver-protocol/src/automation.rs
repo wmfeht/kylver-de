@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+pub mod decisions;
 mod frame;
 pub mod geometry;
 mod observation;
