@@ -10,7 +10,11 @@ use smithay::reexports::wayland_server::Resource;
 use crate::{presentation::FrameContents, state::KylverState};
 
 #[derive(Default)]
-pub(in crate::backend) struct FrameReceipts(Vec<(Recipient, u32, u32)>);
+pub(in crate::backend) struct FrameReceipts {
+    recipients: Vec<(Recipient, u32, u32)>,
+    #[cfg(debug_assertions)]
+    pub(super) cleared_badge: Option<std::num::NonZeroU64>,
+}
 
 #[derive(Clone)]
 enum Recipient {
@@ -25,7 +29,11 @@ impl FrameReceipts {
         mirror_of: Option<OutputId>,
         source_active: impl FnOnce(OutputId) -> bool,
     ) -> Self {
-        let mut receipts = Self::default();
+        let mut receipts = Self {
+            recipients: Vec::new(),
+            #[cfg(debug_assertions)]
+            cleared_badge: state.drm_badge_clear_epoch(),
+        };
         if mirror_of.is_some_and(source_active) {
             return receipts;
         }
@@ -44,7 +52,7 @@ impl FrameReceipts {
                 continue;
             };
             take_batch(queue, id, seq, |slot, frame| {
-                receipts.0.push((recipient.clone(), slot, frame));
+                receipts.recipients.push((recipient.clone(), slot, frame));
             });
         }
 
@@ -52,7 +60,7 @@ impl FrameReceipts {
     }
 
     pub(in crate::backend) fn release(&mut self) {
-        for (recipient, slot, seq) in self.0.drain(..) {
+        for (recipient, slot, seq) in self.recipients.drain(..) {
             match recipient {
                 Recipient::Shell(panel) if panel.is_alive() => panel.frame_done(slot, seq),
                 Recipient::Rune(surface) if surface.is_alive() => surface.frame_done(slot, seq),

@@ -671,6 +671,14 @@ fn handle_drm_vblank(rt: &mut DrmRuntime, crtc: crtc::Handle, meta: Option<DrmEv
             session_lock_presented_output = Some(output_id);
         }
         if let Some(contents) = result.contents.take() {
+            #[cfg(debug_assertions)]
+            rt.state.record_drm_badge_clear(|id| {
+                rt.outputs
+                    .get(&id)?
+                    .active_frame(rt.session_active)?
+                    .receipts
+                    .cleared_badge
+            });
             rt.state.record_presented_frame();
             let sample = LastVBlankSample {
                 timestamp: result.vblank_ts,
