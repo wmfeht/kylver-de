@@ -122,6 +122,14 @@ fn inspect() -> Access {
     }
 }
 
+fn action(id: String) -> Access {
+    Access {
+        capability: Capability::SemanticAct,
+        target: Target::Reference(id),
+        generation: 2,
+    }
+}
+
 #[test]
 fn references_survive_unrelated_ticks_but_not_reused_device_ids() {
     let mut session = Session::new();
@@ -269,6 +277,8 @@ fn delivery_requires_the_authorized_scope_and_current_revision() {
         s.resolve(&inspect(), &id, Some(protected)),
         Err(ErrorCode::ProtectedSurface)
     );
+    assert!(s.refs.acquire(&s.caller, &inspect(), s.now).is_err());
+    s.approve(&inspect(), 1);
     assert_eq!(
         s.resolve(&inspect(), &id, Some(row("a"))),
         Err(ErrorCode::StaleTarget)
@@ -281,11 +291,7 @@ fn rebind_and_invalidation_cancel_pending_access_to_the_previous_item() {
     s.approve(&inspect(), 4);
     let mut id = s.bind(&inspect(), row("abc")).expect("first");
     for replacement in [true, false] {
-        let action = Access {
-            capability: Capability::SemanticAct,
-            target: Target::Reference(id.clone()),
-            generation: 2,
-        };
+        let action = action(id.clone());
         s.approve(&action, 1);
         let permit = s.permit(&action);
         if replacement {
@@ -344,11 +350,7 @@ fn protected_bind_retires_the_scope_and_all_pending_work() {
     let mut s = Session::new();
     s.approve(&inspect(), 3);
     let first = s.bind(&inspect(), row("a")).expect("first");
-    let action = Access {
-        capability: Capability::SemanticAct,
-        target: Target::Reference(first),
-        generation: 2,
-    };
+    let action = action(first);
     s.approve(&action, 1);
     let permit = s.permit(&action);
     assert_eq!(
@@ -363,4 +365,67 @@ fn protected_bind_retires_the_scope_and_all_pending_work() {
     );
     assert!(permit.cancellation().cancelled(s.now));
     assert!(s.refs.acquire(&s.caller, &inspect(), s.now).is_err());
+}
+
+fn surface_changes() -> [Snapshot; 3] {
+    let mut reconnected = row("a");
+    if let Identity::Visual { output, .. } = &mut reconnected.identity {
+        output.output_epoch += 1;
+    }
+    [
+        Snapshot {
+            protected: true,
+            ..row("a")
+        },
+        Snapshot {
+            owner_generation: 3,
+            ..row("a")
+        },
+        reconnected,
+    ]
+}
+
+#[test]
+fn surface_changes_cancel_sibling_permits_without_disturbing_other_surfaces() {
+    for changed in surface_changes() {
+        let mut s = Session::new();
+        let other = Access {
+            target: Target::Surface("s3".into()),
+            ..inspect()
+        };
+        let mut unrelated = row("a");
+        if let Identity::Visual { surface, .. } = &mut unrelated.identity {
+            *surface = "s3".into();
+        }
+        s.approve(&other, 2);
+        let unaffected = s.bind(&other, unrelated.clone()).expect("unrelated");
+        s.approve(&inspect(), 3);
+        let first = s.bind(&inspect(), row("a")).expect("first");
+        let second = visual(Item::Control {
+            node: 3,
+            item: "b".into(),
+        });
+        let sibling = s.bind(&inspect(), second.clone()).expect("sibling");
+        let pending = action(sibling.clone());
+        s.approve(&pending, 1);
+        let permit = s.permit(&pending);
+        let target = action(first.clone());
+        s.approve(&target, 1);
+        let expected = if changed.protected {
+            ErrorCode::ProtectedSurface
+        } else {
+            ErrorCode::StaleTarget
+        };
+        assert_eq!(s.resolve(&target, &first, Some(changed)), Err(expected));
+        assert!(permit.cancellation().cancelled(s.now));
+        assert_eq!(
+            s.resolve(&other, &unaffected, Some(unrelated.clone())),
+            Ok(unrelated)
+        );
+        s.approve(&inspect(), 1);
+        assert_eq!(
+            s.resolve(&inspect(), &sibling, Some(second)),
+            Err(ErrorCode::StaleTarget)
+        );
+    }
 }

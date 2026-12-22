@@ -112,6 +112,13 @@ impl Identity {
         }
     }
 
+    fn scope(&self) -> Target {
+        match self {
+            Self::DefaultOutput(_) => Target::DefaultAudio,
+            Self::Visual { surface, .. } => Target::Surface(surface.clone()),
+        }
+    }
+
     fn within(&self, target: &Target) -> bool {
         match (self, target) {
             (Self::DefaultOutput(_), Target::DefaultAudio) => true,
@@ -128,25 +135,27 @@ impl Snapshot {
             && self.revision == other.revision
     }
 
+    fn supersedes_surface(&self, bound: &Self) -> bool {
+        matches!(
+            (&self.identity, &bound.identity),
+            (
+                Identity::Visual { surface, output, .. },
+                Identity::Visual { surface: old, output: prior, .. },
+            ) if surface == old && (output != prior || self.owner_generation != bound.owner_generation)
+        )
+    }
+
     fn replaces(&self, bound: &Self) -> bool {
         match (&self.identity, &bound.identity) {
             (Identity::DefaultOutput(_), Identity::DefaultOutput(_)) => true,
             (
-                Identity::Visual {
-                    surface,
-                    output,
-                    item,
-                },
+                Identity::Visual { surface, item, .. },
                 Identity::Visual {
                     surface: old,
-                    output: prior,
                     item: other,
+                    ..
                 },
-            ) if surface == old => {
-                output != prior
-                    || self.owner_generation != bound.owner_generation
-                    || item.same_slot(other)
-            }
+            ) => self.supersedes_surface(bound) || (surface == old && item.same_slot(other)),
             _ => false,
         }
     }
@@ -317,18 +326,25 @@ impl References {
         if expected_revision.is_some_and(|rev| rev != entry.bound.revision) {
             return Err(ErrorCode::StaleTarget);
         }
-        let current = lookup(&entry.bound.identity);
-        if current.as_ref().is_some_and(|snapshot| snapshot.protected) {
+        let Some(current) = lookup(&entry.bound.identity) else {
             self.invalidate(&Target::Reference(id.to_owned()));
+            return Err(ErrorCode::StaleTarget);
+        };
+        if current.protected {
+            self.invalidate(&entry.bound.identity.scope());
             return Err(ErrorCode::ProtectedSurface);
         }
-        if let Some(current) = current
-            && current.matches(&entry.bound)
+        if current.matches(&entry.bound)
             && current.structural_revision >= entry.bound.structural_revision
         {
             return Ok(current);
         }
-        self.invalidate(&Target::Reference(id.to_owned()));
+        if current.supersedes_surface(&entry.bound) {
+            let scope = entry.bound.identity.scope();
+            self.retire(|entry| entry.bound.identity.within(&scope));
+        } else {
+            self.invalidate(&Target::Reference(id.to_owned()));
+        }
         Err(ErrorCode::StaleTarget)
     }
 }
