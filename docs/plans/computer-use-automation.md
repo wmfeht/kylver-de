@@ -2,7 +2,7 @@
 
 **Goal — full desktop control with the user's permission.** An agent should be able to find an application in the launcher or Overview, manage its windows across workspaces and outputs, inspect and capture an authorized surface, and interact with Wayland and XWayland applications. Bind accessibility objects to the granted window and guard keyboard and pointer delivery against focus changes, modals and physical takeover. Rune controls are the first test surfaces.
 
-**Next live broker milestone — one Audio inspection.** Confirm keyboard revocation in the [private Audio rehearsal](../architecture/computer-use.md#rehearse-one-audio-read) using Escape after approval. The operator reported successful denial, a single approved read of the synthetic output and cancellation by clicking STOP. The packaged broker still grants no access. Live use requires evidence of visible, immediately revocable access and fresh consent for each read.
+**Next checkpoint — one Audio inspection on DRM.** The operator reported that the nested rehearsal passed with synthetic Audio. Repeat the [private rehearsal](../architecture/computer-use.md#rehearse-one-audio-read) on physical displays to verify the badge and both stop controls after approval. Real Audio inspection remains unverified and production grants stay disabled.
 
 See the [operator guide](../architecture/computer-use.md) for the available hosts, the [verification record](#verification-record) for test coverage and the [automation proposal](../proposals/computer-use-and-desktop-automation.md) for the full contract.
 
@@ -77,9 +77,15 @@ The live inspection, semantic action, capture and foreground input checks below 
 
   Bind the reference table to current shell and compositor observations. Implement `desktop.snapshot`, `ui.inspect`, `ui.find` and `ui.wait` in the broker. Bound depth, item counts, waits and `changes_since` retention. Return `ambiguous` on duplicate matches and `cursor_expired` on a gap. Separate focus, selection, keyboard owner, pointer target and modal blocker. Exclude development keys and ungranted content before serialization.
 
-- [ ] **Consent integration**
+- [x] **Nested Audio rehearsal**
 
-  Run `mise run demo-automation-audio -- deny`, then repeat with `allow` and `stop`. Only the operator may answer the prompt. Check that STOP during the one-second wait prevents the read. Verify exactly one approved reply with only mute and volume data, then refusal of a second read, desktop snapshot, screenshot and mute change. Repeat on the required physical configurations before enabling live Audio access.
+  The operator reported successful denial, one approved read of the synthetic muted output at 50%, and cancellation after approval by both clicking STOP and pressing Escape.
+
+- [ ] **Audio rehearsal on physical displays**
+
+  From a dedicated Linux virtual console, run `mise run demo-automation-audio -- deny drm`, then repeat with `allow drm` and `stop drm`. Only the operator may answer the prompt. During the one-second wait after approval, press Super+Escape in one run and click STOP in another. With mirroring disabled, record whether the badge appeared and cleared on each enabled output. Verify the synthetic values appear only for the approved read. Check refusal of a second read, desktop snapshot, screenshot and mute change in every run.
+
+- [ ] **Consent integration**
 
   After scoped queries, add an explicit single-surface prompt with caller, isolation, scope, risk, duration and default Deny before allowing repeated inspection. Test consent replacement, expiry, disconnect and denial via Enter or Escape. Never reuse Audio consent for a surface grant.
 
@@ -296,7 +302,7 @@ The [operator guide](../architecture/computer-use.md) gives commands and example
 | Emergency stop | The operator reported success with the DRM no-access drill at `939c565d`. No per-trigger results or display configuration were supplied. | Confirm both triggers on each output with an active grant. Verify physical page flips separately from nested submission. |
 | Audio rehearsal | `mise run test` passed 484 service tests and 64 broker tests, including an approved read and cancellation with private mock peers. `mise run test-scenarios` passed all seven offline cases. | Validate real Audio separately. |
 | Nested Audio expiry | Under Xvfb the real CLI, debug broker, shell and compositor used synthetic Audio. `doctor --automation` reported the compositor ready before the protected prompt, unavailable during it and ready again after expiry. Both reads, the snapshot, screenshot and mute change were refused. The broker returned no Audio values and reported `delivered` as `false` for the mutation. | Verify expiry with an active physical session. |
-| Nested Audio operator report | At `ebba2786` the operator reported that denial, Allow once and clicking STOP worked with synthetic Audio. They could not use Super+Escape in the development session. The parent desktop can intercept that shortcut. | Confirm that pressing Escape while STOP is visible after approval prevents the read. Validate Super+Escape separately on DRM. |
+| Nested Audio operator report | The operator reported that denial, Allow once and clicking STOP worked with synthetic Audio at `ebba2786`. Super+Escape was unavailable in the nested session. At `87ff6dfa` the operator confirmed that Escape stopped the read after approval. | Verify both Super+Escape and clicking STOP on DRM with the same synthetic output. |
 | Live session | Broker startup, mutually authenticated readiness, private journal and zero-grant refusal. Protected panels suppress capture and inspection during sensitive transitions. Shell tests cover a native one-time Audio consent prompt, denial, expiry, pointer leave and prompt replacement. | End-to-end broker consent and scoped authorization, visible activity and emergency stop, revocation under real input, first-party dispatch and third-party binding. |
 
 Keep grants empty until the live inspection gate passes. Require fresh consent for every expansion of scope or capability.

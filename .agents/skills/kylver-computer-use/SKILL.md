@@ -62,13 +62,15 @@ Only `--app zenity` reports submitted text. After Enter, poll `desktop.snapshot`
 
 ## Manual Audio rehearsal
 
-The [private nested rehearsal](../../../docs/architecture/computer-use.md#rehearse-one-audio-read) uses a debug broker and a synthetic muted output at 50%. Only the human operator may answer the prompt. Never automate consent or retry against the user's desktop.
+The [private Audio rehearsal](../../../docs/architecture/computer-use.md#rehearse-one-audio-read) defaults to a nested window with a debug broker and a synthetic muted output at 50%. Only the human operator may answer the prompt within 15 seconds. Never automate consent or retry against the user's desktop.
 
 - `mise run demo-automation-audio -- deny` checks refusal. Only count explicit denial if the operator pressed Escape or clicked Deny at the prompt before expiry.
 - `mise run demo-automation-audio -- allow` expects one reply with only `id`, `ok`, `muted` and `volume_pct`.
 - `mise run demo-automation-audio -- stop` requires the operator to click **Allow once**, then press Escape or click STOP within one second of the red badge appearing. Super+Escape can lock the parent desktop.
 
-Every run must refuse the second read, snapshot, screenshot and mute change. This exercise grants no access to the user's desktop.
+For physical validation, have the operator log in on a dedicated Linux virtual console with mirroring disabled and append `drm` to each command. In separate runs of `mise run demo-automation-audio -- stop drm`, use **Super+Escape** or click STOP within one second of badge presentation. Record both results per display.
+
+Every run must refuse the second read, snapshot, screenshot and mute change. Both backends use synthetic Audio. Production grants remain disabled.
 
 ## Live broker
 
