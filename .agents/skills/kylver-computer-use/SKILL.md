@@ -20,6 +20,8 @@ For offline sliders, request `inspect` and `semantic_act` in the original handsh
 
 For isolated desktop navigation, request `inspect` and `desktop_manage`. Read window references from `desktop.snapshot`. While Overview is open, `overview_state` reports the filter, visible windows and selection. Use `desktop.manage` with `overview.set_filter` or `overview.move_selection` and verify the resulting references.
 
+Run `mise run demo-strata -- --rename` to verify a private file rename and preview. Only the combination `--demo-files --writable-demo` creates a writable sample at `/tmp/Workspace` inside the sandbox. The driver discards changes on exit. Use F2 to start renaming in Strata and check for the Rename entry before typing.
+
 ### Timing and stability
 
 Check `hello.timing`. Offline Rune fixtures use `virtual`. The isolated compositor defaults to `hybrid` with an application or `realtime` without one. Request `"timing":"virtual"` for a deterministic compositor fixture without an application. Use `realtime` for a live broker or an application test with real compositor timing.

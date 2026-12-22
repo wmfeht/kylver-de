@@ -25,11 +25,13 @@ def check(condition, message):
 
 
 @contextmanager
-def driver(strata, folder):
+def driver(strata, folder, writable=False):
     command = [
         TARGET / "debug/kylver-dev-driver", "--isolated", "--clients", "0",
         "--app-exec", strata, "--demo-files", f"--app-arg={folder}", "--stdio",
     ]
+    if writable:
+        command.append("--writable-demo")
     client, peer = socket.socketpair()
     with client, peer, subprocess.Popen(command, stdin=peer, stdout=peer) as child:
         peer.close()
@@ -198,6 +200,26 @@ class Demo:
         self.wait_for_brief()
         self.capture("04-brief.png")
 
+    def rename(self):
+        self.start()
+        self.wait("Projects", "list item", "Launch.txt")
+        self.capture("01-original.png")
+        self.press("F2")
+        self.wait("Projects", "entry", "Rename")
+        self.capture("02-editor.png")
+        reply = self.send("input.perform", request_id="rename-file", ref=self.window,
+                          expect_focus=self.window, expected_revision=self.revision,
+                          events=[{"key": "a", "mods": ["ctrl"]}, {"text": "Brief.txt"},
+                                  {"key": "Enter"}])
+        check(reply["status"] == "accepted" and reply["delivered"], "Rename input failed")
+        self.wait("Projects", "list item", "Brief.txt")
+        self.wait("Projects", "list item", "Launch.txt", present=False)
+        self.capture("03-renamed.png")
+        self.press("Home")
+        self.press("Space")
+        self.wait("Projects", "label", PREVIEW)
+        self.capture("04-preview.png")
+
     def run(self):
         self.start()
         self.wait("Demo", "list item", "Projects")
@@ -259,7 +281,9 @@ def main():
     parser.add_argument("--strata", default="strata", help="Strata executable name or path")
     parser.add_argument("--output-dir", type=Path, default=TARGET, help="Parent of the run folder")
     parser.add_argument("--show", action="store_true", help="Show each captured frame in FFplay")
-    parser.add_argument("--overlays", action="store_true", help="Compare full and filtered Strata overlays")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--rename", action="store_true", help="Rename a file in a disposable workspace")
+    mode.add_argument("--overlays", action="store_true", help="Compare full and filtered Strata overlays")
     options = parser.parse_args()
     strata = shutil.which(options.strata)
     if not strata:
@@ -270,12 +294,19 @@ def main():
     output = Path(tempfile.mkdtemp(prefix="strata-demo-", dir=options.output_dir)).resolve()
     trace = output / "trace.jsonl"
     print(trace, flush=True)
+    folder = "/tmp/Demo/Studio" if options.overlays else "/tmp/Demo"
+    if options.rename:
+        folder = "/tmp/Workspace/Projects"
     with (
         trace.open("x") as log,
         preview(options.show) as display,
-        driver(Path(strata).resolve(), "/tmp/Demo/Studio" if options.overlays else "/tmp/Demo") as stream,
+        driver(Path(strata).resolve(), folder, options.rename) as stream,
     ):
         demo = Demo(stream, log, output, display)
+        if options.rename:
+            demo.rename()
+            print("Strata renamed Launch.txt to Brief.txt and previewed the original text.")
+            return
         if options.overlays:
             demo.overlays()
             return
