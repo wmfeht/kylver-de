@@ -70,7 +70,7 @@ fn decisions_check_validates_keys_and_never_echoes_credentials_or_paths() {
         r#"
 enabled=true
 provider="gemini"
-model="gemini-3.1-flash-lite"
+model="gemini-decision-1"
 api_key_env="_TEST_KEY_1"
 send_crop=true
 timeout_ms=100
@@ -90,6 +90,26 @@ max_requests=128
         status(command.env("_TEST_KEY_1", invalid), "key_unavailable");
     }
     status(command.env("_TEST_KEY_1", "SECRET-CANARY_4"), "ready");
+}
+
+#[test]
+fn decisions_check_only_accepts_decision_models_without_exposing_the_key() {
+    let home = tempfile::tempdir().expect("home");
+    let path = home.path().join("decisions.toml");
+    let mut command = check();
+    command
+        .arg("--decisions-config")
+        .arg(&path)
+        .env("GEMINI_API_KEY", "SECRET-CANARY");
+    for (model, expected) in [
+        ("gemini-decision-1", "ready"),
+        ("gemini-decision-2", "ready"),
+        ("gemini-decision-3", "invalid_config"),
+        ("gemini-3.5-flash-lite", "invalid_config"),
+    ] {
+        fs::write(&path, format!("enabled=true\nmodel='{model}'")).expect("config");
+        status(&mut command, expected);
+    }
 }
 
 #[test]

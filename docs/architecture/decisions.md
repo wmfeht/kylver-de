@@ -1,14 +1,16 @@
 # Adaptive ranking with Gemini
 
-The Decisions API ranks candidates for numbered screenshot marks. The driver supplies the eligible controls, the provider picks IDs, and the driver draws the marks and binds them to the original controls. The model has no control over permissions, actions, geometry or target references. Deterministic ranking remains the default.
+The driver can use the [Google Decisions API](https://aistudio.google.com/docs/decisions-api) to score eligible controls for numbered screenshot marks. The broker ranks controls locally and the driver binds each mark to its original control. The model has no control over permissions, actions, geometry or target references. Deterministic ranking remains the default.
 
 ## Scope and data sharing
 
-Only the development driver's synthetic bar and Audio fixtures support remote ranking. The ordinary broker service keeps its Unix-only network restriction and zero live grants. A separate foreground broker process handles one driver connection. Its only network destination is Google's [Gemini generateContent endpoint](https://ai.google.dev/api/generate-content).
+Only the development driver's synthetic bar and Audio fixtures support remote ranking. The ordinary broker service keeps its Unix-only network restriction and zero live grants. A separate foreground broker process handles one driver connection. It sends one `POST https://generativelanguage.googleapis.com/v1beta/decisions` request per remote ranking.
 
-**Before opting in**, consider what the provider receives. The request includes the optional intent, frame and semantic revisions, image dimensions, mark budget, and candidate metadata such as numeric IDs, names, roles, states, actions and bounds. Keep secrets out of the intent. API calls may cost money. The key stays in the foreground broker's environment when you follow the example below.
+The request pairs a shared `input` with one yes/no relevance question per candidate. Each question has type `noul` and a key of the form `control_<id>`. The broker reads the probability of “yes” from each typed answer's `noul` field, sorts controls from highest to lowest probability, preserves input order on ties and takes up to `max_marks` controls. This provider supplies no `suggested_label`.
 
-Pixel sharing defaults to off. Both `send_crop = true` in the broker configuration and `"send_crop":true` in the individual annotation request are required to send pixels. In that case the driver masks areas outside the eligible control bounds in the requested preview. Visible material inside those bounds may still be shared. The image is sent before marks are drawn.
+**Before opting in**, consider what the provider receives. The shared input includes the optional intent, frame and semantic revisions, image dimensions, mark budget, and candidate metadata such as numeric IDs, names, roles, states, actions and bounds. Keep secrets out of the intent. API calls may cost money. The example below passes the API key only to the broker, which sends it to Google in the `x-goog-api-key` header.
+
+Pixel sharing defaults to off. Both `send_crop = true` in the broker configuration and `"send_crop":true` in the individual annotation request are required to send pixels. In that case the driver masks areas outside the eligible control bounds in the requested preview. Visible material inside those bounds may still be shared. The shared input includes this masked crop before marks are drawn.
 
 ## Configuration
 
@@ -25,7 +27,7 @@ By default the broker reads `$XDG_CONFIG_HOME/kylver/decisions.toml` or `$HOME/.
 | --- | --- |
 | `enabled` | Set to `true` to allow an explicit broker launch. Configuration alone sends nothing. |
 | `provider` | `gemini` is the supported provider. |
-| `model` | Defaults to [Gemini 3.5 Flash-Lite](https://ai.google.dev/gemini-api/docs/models/gemini-3.5-flash-lite). Use a model ID that supports structured JSON and, if requested, image input. |
+| `model` | Accepts `gemini-decision-2` (default) or `gemini-decision-1`. |
 | `api_key_env` | Name of the environment variable containing the [API key](https://ai.google.dev/gemini-api/docs/api-key). The default is `GEMINI_API_KEY`. Keep the key itself out of TOML and command arguments. |
 | `timeout_ms` | Per-request timeout from 100 to 8000 ms. Defaults to 5000. |
 | `max_requests` | Per-connection request budget from 1 to 128. Defaults to 16. |
@@ -70,14 +72,13 @@ JSONL
 )
 ```
 
-Check `control_map.strategy` on the reply. A deterministic fallback includes `fallback_reason`. Try the same requests without `--decisions-socket` for a local comparison. For interactive marks, request the relevant action grants separately. A model suggestion is tagged `source: "model"` and kept separate from the observed name.
+Check `control_map.strategy` on the reply. A deterministic fallback includes `fallback_reason`. Try the same requests without `--decisions-socket` for a local comparison. For interactive marks, request the relevant action grants separately.
 
 ## Failure and recovery
 
 The broker accepts one client through a private socket in an absolute, user-owned directory with mode `0700`. The socket is removed on connection. The broker waits up to 120 seconds for a connection and limits the session to 120 seconds. Start a fresh broker and driver after expiry or budget exhaustion.
 
-The driver falls back to local ordering if authorization, provider availability or result validation fails. Both sides reject unknown IDs, duplicates, excess marks and injected actions or coordinates. The model cannot replace an existing reference. Dry runs do not contact the provider. The driver never switches to a live desktop on failure.
-
+The driver falls back to local ordering if authorization, provider availability or result validation fails. The broker validates the answers against the requested controls. The driver checks the returned IDs and mark budget before drawing. The model cannot replace an existing reference. Dry runs do not contact the provider. The driver never switches to a live desktop on failure.
 
 ## Verify without a key
 
