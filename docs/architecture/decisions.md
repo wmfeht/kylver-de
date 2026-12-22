@@ -39,6 +39,7 @@ After enabling your configuration, run this example from the checkout in Bash. I
 
 ```bash
 (
+  set +x
   set -eu
   unset broker key GEMINI_API_KEY
   dir=$(mktemp -d)
