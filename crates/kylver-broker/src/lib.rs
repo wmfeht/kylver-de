@@ -1,3 +1,4 @@
 // SPDX-License-Identifier: MIT
 
+pub mod consent;
 pub mod gemini;
