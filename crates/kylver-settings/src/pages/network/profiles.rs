@@ -16,21 +16,41 @@ use kylver_services::network::{
 };
 use rune::{El, col, row, text};
 
+const SAVED_EMPTY_DESC: &str = "No saved network profiles. Joined Wi-Fi and Ethernet profiles stored by NetworkManager appear here.";
 const SAVED_META: SearchMeta = SearchMeta::new(
     "network-saved-empty",
     "Saved Networks",
-    "No saved network profiles. Joined Wi-Fi and Ethernet profiles stored by NetworkManager appear here.",
+    "",
     "saved networks profiles autoconnect auto-connect forget wifi ethernet",
 );
+const VPN_EMPTY_TITLE: &str = "No VPN profiles configured";
+const VPN_EMPTY_DESC: &str =
+    "Import a WireGuard or OpenVPN profile in NetworkManager to connect from Settings.";
 const VPN_META: SearchMeta = SearchMeta::new(
     "network-vpn-empty",
     "VPN Connections",
-    "Import a WireGuard or OpenVPN profile in NetworkManager to connect from Settings.",
+    "",
     "vpn connections wireguard openvpn tunnel shield security",
 );
 
+fn saved_meta_matches(state: &SettingsState, query: &SearchQuery) -> bool {
+    if state.network.saved_profiles.is_empty() {
+        SAVED_META.matches_with(query, &[SAVED_EMPTY_DESC])
+    } else {
+        SAVED_META.matches(query)
+    }
+}
+
+fn vpn_meta_matches(state: &SettingsState, query: &SearchQuery) -> bool {
+    if state.network.snapshot.vpns.is_empty() {
+        VPN_META.matches_with(query, &[VPN_EMPTY_TITLE, VPN_EMPTY_DESC])
+    } else {
+        VPN_META.matches(query)
+    }
+}
+
 pub(super) fn saved_matches_query(state: &SettingsState, query: &SearchQuery) -> bool {
-    SAVED_META.matches(query)
+    saved_meta_matches(state, query)
         || state
             .network
             .saved_profiles
@@ -39,7 +59,7 @@ pub(super) fn saved_matches_query(state: &SettingsState, query: &SearchQuery) ->
 }
 
 pub(super) fn vpn_matches_query(state: &SettingsState, query: &SearchQuery) -> bool {
-    VPN_META.matches(query)
+    vpn_meta_matches(state, query)
         || state.network.snapshot.vpns.iter().any(|vpn| {
             profile_matches(&vpn.name, &vpn.vpn_type, query, || {
                 format_vpn_protocol(&vpn.vpn_type)
@@ -87,7 +107,7 @@ pub(super) fn saved_networks_section(
 ) -> Option<El> {
     let profiles = &state.network.saved_profiles;
 
-    let static_match = SAVED_META.matches(query);
+    let static_match = saved_meta_matches(state, query);
     let rows = profile_rows(
         profiles,
         |p| {
@@ -111,7 +131,7 @@ fn empty_saved_profiles(look: &KylverLook) -> El {
         .px(18.0)
         .py(14.0)
         .child(
-            text("No saved network profiles. Joined Wi-Fi and Ethernet profiles stored by NetworkManager appear here.")
+            text(SAVED_EMPTY_DESC)
                 .font(row_desc_font(look))
                 .color(c.text_muted)
                 .wrap(),
@@ -272,7 +292,7 @@ pub(super) fn vpn_section(
     let snap = &state.network.snapshot;
     let vpns = &snap.vpns;
 
-    let static_match = VPN_META.matches(query);
+    let static_match = vpn_meta_matches(state, query);
     let rows = profile_rows(
         vpns,
         |vpn| {
@@ -306,12 +326,12 @@ fn empty_vpns(look: &KylverLook) -> El {
                 .min_w(0.0)
                 .gap(2.0)
                 .child(
-                    text("No VPN profiles configured")
+                    text(VPN_EMPTY_TITLE)
                         .font(row_title_font(look))
                         .color(c.text_muted),
                 )
                 .child(
-                    text("Import a WireGuard or OpenVPN profile in NetworkManager to connect from Settings.")
+                    text(VPN_EMPTY_DESC)
                         .font(row_desc_font(look))
                         .color(c.text_weak)
                         .wrap(),
@@ -617,5 +637,29 @@ mod tests {
             resolve_vpn_active_ip(&ovpn, &devices).as_deref(),
             Some("10.9.0.5")
         );
+    }
+
+    #[test]
+    fn empty_state_copy_only_matches_when_profile_lists_are_empty() {
+        let host = std::sync::Arc::new(crate::host::InMemorySettingsHost::new());
+        let mut state = SettingsState::new(host, crate::state::SettingsPage::Network);
+        assert!(!state.network.saved_profiles.is_empty());
+        assert!(!state.network.snapshot.vpns.is_empty());
+
+        let no_saved = SearchQuery::parse("No saved");
+        assert!(!saved_matches_query(&state, &no_saved));
+        assert!(saved_networks_section(&state, &state.look, &no_saved).is_none());
+
+        state.network.saved_profiles.clear();
+        assert!(saved_matches_query(&state, &no_saved));
+        assert!(saved_networks_section(&state, &state.look, &no_saved).is_some());
+
+        let import_vpn = SearchQuery::parse("Import WireGuard");
+        assert!(!vpn_matches_query(&state, &import_vpn));
+        assert!(vpn_section(&state, &state.look, &import_vpn).is_none());
+
+        state.network.snapshot.vpns.clear();
+        assert!(vpn_matches_query(&state, &import_vpn));
+        assert!(vpn_section(&state, &state.look, &import_vpn).is_some());
     }
 }

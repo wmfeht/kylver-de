@@ -31,14 +31,13 @@ fn matches_wifi_device(state: &SettingsState, query: &SearchQuery) -> bool {
 }
 
 pub(super) fn matches_query(state: &SettingsState, query: &SearchQuery) -> bool {
-    WIFI_META.matches(query)
-        || matches_wifi_device(state, query)
-        || state
-            .network
-            .snapshot
-            .access_points
-            .iter()
-            .any(|ap| access_point_matches(ap, query))
+    if WIFI_META.matches(query) || matches_wifi_device(state, query) {
+        return true;
+    }
+    let snap = &state.network.snapshot;
+    sort_and_dedup_access_points(&snap.access_points, snap.active_ssid.as_deref())
+        .iter()
+        .any(|ap| access_point_matches(ap, query))
 }
 
 pub(super) fn wifi_section(
@@ -711,5 +710,61 @@ mod tests {
         for unsaved in ["Studio-Guest", "Wired-Office", ""] {
             assert!(!is_saved_ssid(&profiles, unsaved), "{unsaved}");
         }
+    }
+
+    #[test]
+    fn matches_query_uses_deduped_non_empty_access_points() {
+        let host = std::sync::Arc::new(crate::host::InMemorySettingsHost::new());
+        let mut state = SettingsState::new(host, crate::state::SettingsPage::Network);
+        state.network.snapshot = NetworkSnapshot {
+            available: true,
+            wireless_enabled: true,
+            access_points: vec![
+                WifiAccessPoint {
+                    ssid: "   ".to_owned(),
+                    bssid: "00:00:00:00:00:01".to_owned(),
+                    strength: 95,
+                    frequency_mhz: 6115,
+                    band: "6ghz".to_owned(),
+                    secured: true,
+                    active: false,
+                },
+                WifiAccessPoint {
+                    ssid: "OfficeMesh".to_owned(),
+                    bssid: "AA:AA:AA:00:00:01".to_owned(),
+                    strength: 48,
+                    frequency_mhz: 2437,
+                    band: "2.4ghz".to_owned(),
+                    secured: true,
+                    active: false,
+                },
+                WifiAccessPoint {
+                    ssid: "OfficeMesh".to_owned(),
+                    bssid: "AA:AA:AA:00:00:02".to_owned(),
+                    strength: 88,
+                    frequency_mhz: 5200,
+                    band: "5ghz".to_owned(),
+                    secured: true,
+                    active: false,
+                },
+            ],
+            ..NetworkSnapshot::default()
+        };
+
+        for non_visible in ["2.4 GHz", "6 GHz"] {
+            let query = SearchQuery::parse(non_visible);
+            assert!(
+                !matches_query(&state, &query),
+                "deduped/hidden AP band `{non_visible}` must not match"
+            );
+            assert!(
+                wifi_section(&state, &state.look, &query).is_none(),
+                "deduped/hidden AP band `{non_visible}` must not render"
+            );
+        }
+
+        let winning_band = SearchQuery::parse("5 GHz");
+        assert!(matches_query(&state, &winning_band));
+        assert!(wifi_section(&state, &state.look, &winning_band).is_some());
     }
 }

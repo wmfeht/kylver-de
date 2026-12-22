@@ -106,15 +106,19 @@ pub fn matches_query(state: &SettingsState, query: &SearchQuery) -> bool {
     } else {
         ADAPTER_METAS.iter().any(|meta| meta.matches(query)) || POWERED_OFF_META.matches(query)
     };
-    static_match || adapter_or_device_matches(state, query)
+    static_match || adapter_or_device_matches(state, adapter, query)
 }
 
-fn adapter_or_device_matches(state: &SettingsState, query: &SearchQuery) -> bool {
-    state
-        .bluetooth
-        .adapters
-        .iter()
-        .any(|adapter| query.matches_fields(&[&adapter.alias, &adapter.path]))
+fn adapter_matches(adapter: &BluetoothAdapter, query: &SearchQuery) -> bool {
+    !query.is_empty() && query.matches_fields(&[&adapter.alias, &adapter.path])
+}
+
+fn adapter_or_device_matches(
+    state: &SettingsState,
+    adapter: &BluetoothAdapter,
+    query: &SearchQuery,
+) -> bool {
+    adapter_matches(adapter, query)
         || state
             .bluetooth
             .devices
@@ -332,11 +336,10 @@ fn adapter_section(
     query: &SearchQuery,
 ) -> Option<El> {
     let look = &state.look;
-    let adapter_matches =
-        !query.is_empty() && query.matches_fields(&[&adapter.alias, &adapter.path]);
+    let matches_adapter = adapter_matches(adapter, query);
     let rows = ADAPTER_METAS
         .iter()
-        .filter(|meta| adapter_matches || meta.matches(query))
+        .filter(|meta| matches_adapter || meta.matches(query))
         .map(|meta| Some(build_adapter_row(state, adapter, look, meta.id)))
         .collect();
     group_card(look, rows)
@@ -1319,6 +1322,44 @@ mod tests {
                 "no-adapter parity mismatch for `{q}`"
             );
         }
+    }
+
+    #[test]
+    fn search_parity_ignores_non_default_adapter_alias_and_path() {
+        let host: Arc<dyn KylverSettingsHost> = Arc::new(InMemorySettingsHost::new());
+        let mut state = SettingsState::new(host, SettingsPage::Bluetooth);
+        let default_alias = state
+            .bluetooth
+            .default_adapter()
+            .expect("default adapter present")
+            .alias
+            .clone();
+        state.bluetooth.adapters.push(BluetoothAdapter {
+            path: "/org/bluez/hci1".to_owned(),
+            alias: "USB-Dongle-Secondary".to_owned(),
+            powered: false,
+            discoverable: false,
+            discovering: false,
+        });
+        let mut menu_layer = Vec::new();
+
+        for q in ["USB-Dongle-Secondary", "/org/bluez/hci1"] {
+            let matched = matches_search(&state, q);
+            state.search_query.replace_text(q);
+            let rendered = build(&state, &mut menu_layer);
+            assert!(!matched, "non-default adapter query `{q}` must not match");
+            assert_eq!(
+                matched,
+                !rendered.is_empty(),
+                "multi-adapter parity mismatch for `{q}`"
+            );
+        }
+
+        let matched_default = matches_search(&state, &default_alias);
+        state.search_query.replace_text(&default_alias);
+        let rendered_default = build(&state, &mut menu_layer);
+        assert!(matched_default);
+        assert_eq!(matched_default, !rendered_default.is_empty());
     }
 
     #[test]

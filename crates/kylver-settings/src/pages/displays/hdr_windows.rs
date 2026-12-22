@@ -97,7 +97,7 @@ pub(super) fn windows_section(
         return None;
     }
     let look = &state.look;
-    let query = state.hdr_windows_query.text.trim().to_ascii_lowercase();
+    let window_filter = state.hdr_windows_query.text.trim().to_ascii_lowercase();
     let mut rows = vec![Some(toolbar_row(state, look))];
     if state.hdr_add_profile_open {
         rows.push(Some(add_profile_panel(
@@ -110,7 +110,7 @@ pub(super) fn windows_section(
 
     let mut matched_any = false;
     for rule in &state.hdr.window_rules {
-        if !rule_matches_query(rule, &query) {
+        if !rule_matches_query(rule, &window_filter) {
             continue;
         }
         matched_any = true;
@@ -121,7 +121,7 @@ pub(super) fn windows_section(
         if !win.has_hdr_override || win.hdr_override_source != "session-override" {
             continue;
         }
-        if !window_matches_query(win, &query) {
+        if !window_matches_query(win, &window_filter) {
             continue;
         }
         matched_any = true;
@@ -129,7 +129,7 @@ pub(super) fn windows_section(
     }
 
     if !matched_any {
-        rows.push(Some(empty_profiles_row(look, !query.is_empty())));
+        rows.push(Some(empty_profiles_row(look, !window_filter.is_empty())));
     }
     group_card(look, rows)
 }

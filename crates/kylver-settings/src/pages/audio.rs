@@ -66,10 +66,11 @@ const MIC_METER_META: SearchMeta = SearchMeta::new(
     "Live microphone peak meter (-45 to -15 dBFS) while an application captures audio.",
     "audio sound input microphone mic live meter level dbfs peak recording capture",
 );
+const MIXER_EMPTY_DESC: &str = "No applications are currently playing or recording audio.";
 const MIXER_META: SearchMeta = SearchMeta::new(
     "audio-mixer-empty",
     "Application Mixer",
-    "No applications are currently playing or recording audio.",
+    "",
     "audio sound volume mute unmute mixer application app stream streams playback recording pipewire wireplumber",
 );
 const NOTIFICATION_SOUND_META: SearchMeta = SearchMeta::new(
@@ -112,9 +113,16 @@ const AVAILABLE_METAS: &[SearchMeta] = &[
     DEFAULT_INPUT_META,
     INPUT_VOLUME_META,
     MIC_METER_META,
-    MIXER_META,
 ];
 const SYSTEM_METAS: &[SearchMeta] = &[NOTIFICATION_SOUND_META, SYSTEM_BELL_META];
+
+fn mixer_matches(state: &SettingsState, query: &SearchQuery) -> bool {
+    if state.audio.streams.is_empty() {
+        MIXER_META.matches_with(query, &[MIXER_EMPTY_DESC])
+    } else {
+        MIXER_META.matches(query)
+    }
+}
 
 #[must_use]
 pub fn matches_query(state: &SettingsState, query: &SearchQuery) -> bool {
@@ -124,7 +132,9 @@ pub fn matches_query(state: &SettingsState, query: &SearchQuery) -> bool {
     if !state.audio.available {
         return UNAVAILABLE_META.matches(query);
     }
-    AVAILABLE_METAS.iter().any(|meta| meta.matches(query)) || dynamic_matches(state, query)
+    AVAILABLE_METAS.iter().any(|meta| meta.matches(query))
+        || mixer_matches(state, query)
+        || dynamic_matches(state, query)
 }
 
 fn dynamic_matches(state: &SettingsState, query: &SearchQuery) -> bool {
@@ -495,7 +505,7 @@ fn application_mixer_section(
     let record = state.audio.record_streams();
     let all_streams: Vec<&AudioStream> = playback.into_iter().chain(record).collect();
 
-    let static_match = MIXER_META.matches(query);
+    let static_match = mixer_matches(state, query);
     let matching_streams: Vec<&AudioStream> = all_streams
         .iter()
         .copied()
@@ -516,7 +526,7 @@ fn application_mixer_section(
                     .px(18.0)
                     .py(14.0)
                     .child(
-                        text("No applications are currently playing or recording audio.")
+                        text(MIXER_EMPTY_DESC)
                             .font(row_desc_font(look))
                             .color(look.kit.c.text_muted),
                     ),
@@ -1289,6 +1299,22 @@ mod tests {
             assert!(!build(&state, &mut layer).is_empty());
         }
         assert!(!matches_search(&state, "spotify"));
+    }
+
+    #[test]
+    fn empty_mixer_copy_only_matches_when_streams_are_empty() {
+        let host: Arc<dyn KylverSettingsHost> = Arc::new(InMemorySettingsHost::new());
+        let mut state = SettingsState::new(host, SettingsPage::Audio);
+        assert!(!state.audio.streams.is_empty());
+
+        assert!(!matches_search(&state, "No applications"));
+        state.search_query.replace_text("No applications");
+        let mut menu_layer = Vec::new();
+        assert!(build(&state, &mut menu_layer).is_empty());
+
+        state.audio.streams.clear();
+        assert!(matches_search(&state, "No applications"));
+        assert!(!build(&state, &mut menu_layer).is_empty());
     }
 
     #[test]
