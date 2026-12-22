@@ -2,7 +2,7 @@
 
 **Goal — full desktop control with the user's permission.** An agent should be able to find an application in the launcher or Overview, manage its windows across workspaces and outputs, inspect and capture an authorized surface, and interact with Wayland and XWayland applications. Bind accessibility objects to the granted window and guard keyboard and pointer delivery against focus changes, modals and physical takeover. Rune controls are the first test surfaces.
 
-**Next checkpoint — inspection across processes.** Deliver a redacted tree from the running shell to the broker over an authenticated channel in a private session. Match it to the authorized compositor frame and discard it on revocation. The operator reported completing the synthetic Audio rehearsal on DRM. Per-display STOP evidence and verification against a personal audio session remain outstanding. Production grants stay disabled.
+**Next checkpoint — protected single-surface consent.** In a private session, bind the prompt and inspection lease to the authenticated caller, session and surface. Verify that denial, expiry, disconnect and STOP prevent further reads. The operator reported completing the synthetic Audio rehearsal on DRM. Per-display STOP evidence and verification against a personal audio session remain outstanding. Production grants stay disabled.
 
 See the [operator guide](../architecture/computer-use.md) for the available hosts, the [verification record](#verification-record) for test coverage and the [automation proposal](../proposals/computer-use-and-desktop-automation.md) for the full contract.
 
@@ -73,9 +73,13 @@ The live inspection, semantic action, capture and foreground input checks below 
 
   The shell driver captures a bounded, redacted Rune tree on request. The broker library checks the shell generation, Wayland surface, frame sequence, size and scale against the compositor watch. It binds control references under one permit per query. The [private checks](../architecture/computer-use.md#test-scoped-panel-inspection) cover replacement frames, mismatches and loss of access.
 
+- [x] **Inspect a separate offline shell process**
+
+  The [private process tests](../architecture/computer-use.md#test-scoped-panel-inspection) launch the real shell as a child. The compositor checks a fresh redacted tree against the panel lease, shell generation and acknowledged frame. Restarting the shell revokes the watch and requires a new lease.
+
 - [ ] **Shell observations**
 
-  Authenticate the shell process and bind each tree to its session, panel lease and owner generation. Reject late replies after shell restart or revocation. Extend observation to Settings and authoritative service state. Verify redaction across the process boundary.
+  Bind observations to authenticated broker sessions and verify redaction and revocation with live services. Extend observation to Settings and authoritative service state.
 
 - [ ] **Scoped queries**
 
@@ -95,7 +99,7 @@ The live inspection, semantic action, capture and foreground input checks below 
 
 - [ ] **Consent integration**
 
-  After scoped queries, add an explicit single-surface prompt with caller, isolation, scope, risk, duration and default Deny before allowing repeated inspection. Test consent replacement, expiry, disconnect and denial via Enter or Escape. Never reuse Audio consent for a surface grant.
+  In a private session, add a protected single-surface prompt with caller, isolation, scope, risk, duration and default Deny before allowing repeated inspection. Test consent replacement, expiry, disconnect and denial via Enter or Escape. Never reuse Audio consent for a surface grant.
 
 **Release evidence.** Use the real CLI, broker, shell and compositor in a private session. Show an allowed read and a refused out-of-scope read. Revoke while waiting, then try stale references and cached replies. Verify no reads after revocation, no writes and no screenshots. Keep inspection disabled until these checks pass.
 
@@ -313,7 +317,8 @@ The [operator guide](../architecture/computer-use.md) gives commands and example
 | Nested Audio expiry | Under Xvfb the real CLI, debug broker, shell and compositor used synthetic Audio. `doctor --automation` reported the compositor ready before the protected prompt, unavailable during it and ready again after expiry. Both reads, the snapshot, screenshot and mute change were refused. The broker returned no Audio values and reported `delivered` as `false` for the mutation. | Verify expiry with an active physical session. |
 | Nested Audio operator report | The operator reported that denial, Allow once and clicking STOP worked with synthetic Audio at `ebba2786`. Super+Escape was unavailable in the nested session. At `87ff6dfa` the operator confirmed that Escape stopped the read after approval. | Verify the added replay and unissued reference checks. |
 | DRM Audio operator report | The operator reported completing the synthetic rehearsal at `a49df0f9`. | Terminal logs, display layout and the outcome of each trigger on each display. |
-| Private panel inspection | `mise run test -- -- scoped_panel_` verified all four broker library queries against one Rune bar frame committed through headless Wayland in a single process. `ui.inspect` and `ui.find` returned the same opaque Bluetooth reference. Another scope was denied. Replacing the frame interrupted `ui.wait` and the retry was denied. `mise run test -- -- panel::tests` covered duplicate names, expired cursors and cancellation over a private socket. | Cross-process tree delivery, single-surface consent, live dispatch and physical presentation. |
+| Private panel inspection | `mise run test -- -- scoped_panel_` verified all four broker library queries against one Rune bar frame committed through headless Wayland in a single process. `ui.inspect` and `ui.find` returned the same opaque Bluetooth reference. Another scope was denied. Replacing the frame interrupted `ui.wait` and the retry was denied. `mise run test -- -- panel::tests` covered duplicate names, expired cursors and cancellation over a private socket. | Single-surface consent, live dispatch and physical presentation. |
+| Separate shell process | `mise run test-panel-inspection` passed three headless tests with a real `kylver-shell --no-watchers` child. They covered the bundled bar, exact button lookup alongside two redacted Luau fields, interruption and refusal of an old lease after restart. | The compositor and broker library still share a test process. Verify the protected prompt and authenticated caller lifecycle with the broker service. |
 | Live session | Broker startup, mutually authenticated readiness, private journal and zero-grant refusal. Protected panels suppress capture and inspection during sensitive transitions. Shell tests cover a native one-time Audio consent prompt, denial, expiry, pointer leave and prompt replacement. | End-to-end broker consent and scoped authorization, visible activity and emergency stop, revocation under real input, first-party dispatch and third-party binding. |
 
 Keep grants empty until the live inspection gate passes. Require fresh consent for every expansion of scope or capability.
