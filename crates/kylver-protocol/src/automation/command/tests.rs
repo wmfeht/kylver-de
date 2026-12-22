@@ -80,6 +80,7 @@ fn isolated_and_offline_requests_preserve_backend_boundaries() {
         json!({"id":2,"op":"window.manage","action":"focus","window":"w1","request_id":"f"}),
         json!({"id":3,"op":"ui.wait","until":{"settled":true},"require_strength":"committed"}),
         json!({"id":4,"op":"desktop.manage","action":"overview.open","request_id":"o","dry_run":true}),
+        json!({"id":5,"op":"ui.screenshot","window":"w1","annotate":{"mode":"accessibility","name_suffix":".md","role":"list item"}}),
     ] {
         roundtrip(input, isolated, committed);
     }
@@ -319,6 +320,20 @@ fn session_clock_modes_and_waits_respect_their_environment_and_budget() {
     ] {
         assert_eq!(
             decode(invalid, isolated, ceiling),
+            Err(ErrorCode::InvalidArgument)
+        );
+    }
+}
+
+#[test]
+fn application_overlay_rejects_invalid_suffixes() {
+    for suffix in [" ".to_owned(), "a\n".to_owned(), "b".repeat(257)] {
+        assert_eq!(
+            decode(
+                json!({"id":1,"op":"ui.screenshot","window":"w1","annotate":{"mode":"accessibility","name_suffix":suffix}}),
+                Environment::Isolated,
+                OutcomeStrength::Committed
+            ),
             Err(ErrorCode::InvalidArgument)
         );
     }

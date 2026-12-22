@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use image::{ImageFormat, RgbaImage, imageops};
 use kylver_protocol::automation::{
-    Delivery, Image, MAX_REPLY_BYTES, Reply,
+    Delivery, Image, MAX_REPLY_BYTES, Reply, command,
     geometry::{CoordinateMapper, Transform},
 };
 use serde::Deserialize;
@@ -17,6 +17,23 @@ use serde_json::{Value, json};
 use super::{Code, Op, Response, Session};
 use annotation::Annotation;
 pub(crate) use delivery::modes;
+
+#[derive(PartialEq, Eq, Hash)]
+pub(crate) struct ApplicationControl {
+    pub role: String,
+    pub name: String,
+    pub bounds_px: [i32; 4],
+}
+
+pub(crate) fn check_window_annotation(options: &command::Annotation) -> Result<(), Code> {
+    if options.mode != command::Mode::Accessibility
+        || options.strategy == command::Strategy::Adaptive
+        || options.action.is_some()
+    {
+        return Err(Code::Unsupported);
+    }
+    Ok(())
+}
 
 pub(crate) enum Failure {
     Code(Code),
@@ -275,12 +292,18 @@ impl Store {
         revision: u64,
         frame_id: u64,
         pixels: RgbaImage,
-        options: kylver_protocol::automation::command::Screenshot,
+        options: command::Screenshot,
+        controls: Vec<ApplicationControl>,
     ) -> Result<Value, Failure> {
         let (native, offset) = crop_native(pixels, options.region_px)?;
         let mut capture = self.next_capture(&surface, revision, frame_id, native, offset);
-        let rendered = capture.preview_image(options.max_width_px.map(Into::into));
-        self.deliver(
+        let mut rendered = capture.preview_image(options.max_width_px.map(Into::into));
+        let marks = options
+            .annotate
+            .as_ref()
+            .map(|opts| capture.application_overlay(&mut rendered, opts, &controls))
+            .transpose()?;
+        let result = self.deliver(
             &capture,
             rendered,
             DeliveryOptions {
@@ -290,9 +313,11 @@ impl Store {
                 scale_120: 120,
                 parent: None,
                 mode: options.delivery,
-                marks: None,
+                marks,
             },
-        )
+        )?;
+        self.current = Some(capture);
+        Ok(result)
     }
 
     fn deliver(

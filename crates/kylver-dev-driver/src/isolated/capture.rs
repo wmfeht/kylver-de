@@ -68,7 +68,7 @@ impl Isolated {
         let (frame_id, pixels) =
             input::exchange(&mut self.child, &query, receive)?.ok_or(Code::Unavailable)??;
         self.images
-            .window_image(surface, revision, frame_id, pixels, options)
+            .window_image(surface, revision, frame_id, pixels, options, Vec::new())
     }
 }
 
