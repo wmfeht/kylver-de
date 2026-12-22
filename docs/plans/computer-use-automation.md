@@ -144,9 +144,13 @@ These tasks belong to `kylver-dev-driver` and its private fixtures. Keep each be
 
   Extend the session inspector with control states, clipping, focus and scroll parents. Exercise `set_checked`, `select` and `reveal` through Rune. Reject stale, disabled and out-of-range targets without pointer fallback. Verify repeated desired mute returns `unchanged` without a second effect.
 
+- [x] **Keyboard input to an isolated Zenity dialog**
+
+  The [Zenity example](../architecture/computer-use.md#type-into-an-isolated-zenity-dialog) runs a sandboxed GTK entry dialog alongside disposable windows on the private Wayland display. The driver targets the dialog by session reference and checks focus, keyboard ownership, modal state and scene revision. Use `mise run test-zenity` to compare submitted text with the intended input. This covers a single application on the headless backend. Browser and XWayland clients, AT-SPI binding and live input remain open.
+
 - [ ] **Input delivery**
 
-  After private compositor hosts and scenario preflight, extend the click path with text, modifier chords, pointer movement, button transitions, drags and scrolling. Verify exact text and keysyms at the intended client. Test compositor routing only in isolation. Open a modal after typing and move a window mid-drag. Check the completed prefix, released inputs and absence of stray Enter.
+  After private compositor hosts and scenario preflight, extend input beyond the Zenity dialog to other clients and scenarios. Add broader text support, modifier chords, pointer movement, button transitions, drags and scrolling. Verify exact text and keysyms at the intended client. Test compositor routing only in isolation. Open a modal after typing and move a window mid-drag. Check the completed prefix, released inputs and absence of stray Enter.
 
 - [ ] **Interactive views**
 

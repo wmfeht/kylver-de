@@ -1,6 +1,6 @@
 # Workspace Architecture & Crate Layering
 
-The 20-crate Cargo workspace builds the desktop, two development tools (`kylver-shell-harness` and `kylver-dev-driver`), and the `xtask` installer.
+The 20-crate Cargo workspace builds the desktop, the development tools (`kylver-shell-harness`, `kylver-dev-driver` and `kylver-test-host`), and the `xtask` installer.
 
 - **`kylver`** — Smithay Wayland compositor, single-pass Vulkan/`wgpu` GPU host, Rune SSD, Luau layouts, Elm reducer/spring engine, `ShellSupervisor`, and `--session` login entrypoint.
 - **`kylver-shell`** — Out-of-process, GPU-free desktop shell daemon (bar, centered launcher, quick settings, dock, notifications/OSD, lock screen, Polkit & ScreenCast modals, Luau extensions) streaming Rune instances and incremental `R8` glyph atlas rows over `kylver_shell_v1` + `memfd`.
@@ -56,6 +56,8 @@ The 20-crate Cargo workspace builds the desktop, two development tools (`kylver-
 | `crates/kylver-dev-driver` | `kylver-dev-driver` | `kylver-core`, `kylver-luau`, `kylver-protocol`, `kylver-services`, `kylver-settings`, `kylver-shell-core`, `kylver-shell-harness`, `kylver-shell-ui` (dev only) |
 | `crates/kylverctl` | `kylverctl` | `kylver-protocol` (`default-features = false`), `kylver-tokens` |
 | `crates/xtask` | `xtask` | none |
+
+The `kylver-compositor` crate also builds the development binary `kylver-test-host`. For [isolated application input](computer-use.md#type-into-an-isolated-zenity-dialog), `kylver-dev-driver` starts this sibling process and exchanges keyboard batches and replies over private stdin and stdout pipes. The desktop installation excludes both binaries.
 
 ## Dependency Graph
 
