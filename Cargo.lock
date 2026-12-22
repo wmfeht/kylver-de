@@ -1762,7 +1762,9 @@ name = "kylver-core"
 version = "0.1.0"
 dependencies = [
  "kylver-tokens",
+ "moxcms",
  "serde",
+ "sha2",
 ]
 
 [[package]]

@@ -5,6 +5,8 @@
 //! SDR EOTF/OETF helpers). Re-exports all schema types from [`kylver_tokens::hdr`].
 
 mod color;
+#[cfg(feature = "icc")]
+pub mod icc;
 mod lut;
 mod matcher;
 mod resolver;
@@ -25,6 +27,12 @@ pub use self::color::{
     invert_mat3, kelvin_to_xy, linear_to_pq, linear_to_pq_unclamped, mul_mat3, mul_mat3_vec3,
     night_light_bt2020_matrix, pq_to_linear, primaries_to_bt2020_matrix, primaries_to_xyz_matrix,
     rec709_to_bt2020_matrix, sdr_gamut_to_bt2020_matrix,
+};
+#[cfg(feature = "icc")]
+pub use self::icc::{
+    CompiledIccProfile, ICC_D50_WHITE_XYZ, ICC_LUT_3D_SIZE, ICC_TRC_TABLE_LEN, IccLut3d,
+    IccMatrixTrc, IccParseError, IccProfileClass, IccTransform, IccVersion, MAX_ICC_BAD_SIZE_BYTES,
+    MAX_ICC_SUPPORTED_BYTES, parse_icc_profile,
 };
 pub use self::lut::{
     CubeLut, CubeOutputBounds, CubeParseError, MAX_CUBE_FILE_BYTES, MAX_LUT_1D_SIZE,

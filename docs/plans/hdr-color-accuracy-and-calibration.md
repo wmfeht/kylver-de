@@ -133,7 +133,7 @@ These items live strictly in Layer 0 (`kylver-tokens`, `kylver-protocol`, `kylve
     - Zero new crate dependencies added to `kylver-tokens` or `kylver-protocol`.
   - **Verification:** `mise run test -- hdr` and `mise run check`.
 
-- [ ] **Opt-in moxcms ICC profile parser and LUT compiler**
+- [x] **Opt-in moxcms ICC profile parser and LUT compiler**
   - **Branch:** `hdr/core-icc-moxcms`
   - **Depends on:** `hdr/cube-lut-and-delta-e`
   - **Parallelizable with:** `hdr/scene-shader-colorimetry`, `hdr/services-argyll-calibration`
