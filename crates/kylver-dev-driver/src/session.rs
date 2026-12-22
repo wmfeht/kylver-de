@@ -163,8 +163,13 @@ impl Session {
     }
 }
 
+#[derive(Clone, Copy, clap::ValueEnum)]
+pub enum App {
+    Zenity,
+}
+
 pub enum Host {
-    Isolated { clients: u8 },
+    Isolated { clients: u8, app: Option<App> },
     Offline { decisions_socket: Option<PathBuf> },
 }
 
@@ -208,8 +213,8 @@ impl Connection {
     fn open(host: &Host, args: Value) -> Result<(Self, Value), Code> {
         let request = HelloRequest::deserialize(args).map_err(|_| Code::InvalidArgument)?;
         match host {
-            Host::Isolated { clients } => {
-                let (session, welcome) = crate::isolated::Isolated::open(request, *clients)?;
+            Host::Isolated { clients, app } => {
+                let (session, welcome) = crate::isolated::Isolated::open(request, *clients, *app)?;
                 Ok((Self::Isolated(Box::new(session)), welcome))
             }
             Host::Offline { decisions_socket } => {

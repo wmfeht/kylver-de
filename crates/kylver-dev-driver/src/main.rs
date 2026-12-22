@@ -25,6 +25,13 @@ struct Options {
         help = "Number of disposable Wayland clients for --isolated (2 to 4)"
     )]
     clients: u8,
+    #[arg(
+        long,
+        requires = "isolated",
+        conflicts_with_all = ["check_views", "decisions_socket", "list", "select", "files"],
+        help = "Launch a sandboxed application on the private Wayland display"
+    )]
+    app: Option<session::App>,
     #[arg(long, conflicts_with_all=["list","files","select"])]
     socket: Option<PathBuf>,
     #[arg(long, conflicts_with_all=["isolated", "check_views", "list", "files", "select"],
@@ -46,6 +53,7 @@ fn main() -> Result<()> {
         let host = if options.isolated {
             session::Host::Isolated {
                 clients: options.clients,
+                app: options.app,
             }
         } else {
             session::Host::Offline {
@@ -72,4 +80,40 @@ fn main() -> Result<()> {
         }
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn isolated_app_requires_an_isolated_session_and_known_application() {
+        for args in [
+            &["--stdio", "--app", "zenity"][..],
+            &["--isolated", "--app", "/usr/bin/zenity", "--stdio"],
+            &["--check-views", "--app", "zenity"],
+            &[
+                "--stdio",
+                "--app",
+                "zenity",
+                "--decisions-socket",
+                "private",
+            ],
+            &["--list", "--app", "zenity", "file"],
+        ] {
+            assert!(Options::try_parse_from(["driver"].iter().chain(args)).is_err());
+        }
+        let args = Options::try_parse_from([
+            "driver",
+            "--isolated",
+            "--app",
+            "zenity",
+            "--clients",
+            "4",
+            "--stdio",
+        ])
+        .expect("supported fixture");
+        assert!(matches!(args.app, Some(session::App::Zenity)));
+        assert_eq!(args.clients, 4);
+    }
 }

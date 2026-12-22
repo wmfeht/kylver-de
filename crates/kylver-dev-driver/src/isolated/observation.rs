@@ -136,7 +136,7 @@ impl Isolated {
                 target: Some(t.target),
                 protected: false,
             });
-        Ok(json!({
+        let mut result = json!({
             "session":self.id,"environment":"isolated","max_outcome_strength":snapshot.max_outcome_strength,
             "outputs":outputs,"windows":windows,"focused_window":snapshot.focused_window_id.map(|id|self.window(id)),
             "keyboard_owner":self.refs.input(&self.id, snapshot.keyboard_owner.as_ref()),
@@ -144,7 +144,12 @@ impl Isolated {
             "blocking_modal":blocking_modal,"structural_revision":snapshot.structural_revision,
             "settling":snapshot.settling,"granted":self.grants,
             "overview":overview.is_some(),"overview_state":overview_state,"locked":false
-        }))
+        });
+        if let Some(app) = &mut self.app {
+            let window = self.refs.window(&self.id, app.window_id());
+            result["application"] = app.observation(window)?;
+        }
+        Ok(result)
     }
 
     pub(super) fn wait(&mut self, args: Value) -> Response {
@@ -157,7 +162,7 @@ impl Isolated {
         self.observation(&scene)
     }
 
-    fn poll_snapshot(&mut self, deadline: Instant) -> Result<CompositorSnapshot, Code> {
+    pub(super) fn poll_snapshot(&mut self, deadline: Instant) -> Result<CompositorSnapshot, Code> {
         if self
             .child
             .try_wait()
