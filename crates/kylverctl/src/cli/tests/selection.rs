@@ -24,6 +24,7 @@ fn layout_cycle_and_list() {
         ControlRequest::LayoutCycle { output: None },
     );
     assert_request(&["layout", "list"], ControlRequest::LayoutList);
+    assert_request(&["layout", "reload"], ControlRequest::LayoutReload);
 }
 
 #[test]

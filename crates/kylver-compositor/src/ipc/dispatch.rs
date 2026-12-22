@@ -39,7 +39,10 @@ pub(super) fn handle_request(state: &mut KylverState, request: ControlRequest) -
     if state.core.is_locked() && !allowed_while_locked(&request) {
         return DispatchOutcome::Immediate(ControlResponse::err("session is locked"));
     }
+    dispatch_unlocked(state, request)
+}
 
+fn dispatch_unlocked(state: &mut KylverState, request: ControlRequest) -> DispatchOutcome {
     use ControlRequest::*;
     let response = match request {
         Ping => ControlResponse::ok("pong"),
@@ -49,6 +52,7 @@ pub(super) fn handle_request(state: &mut KylverState, request: ControlRequest) -
         }
         SwitchWorkspace { id, output } => layout::switch_workspace(state, id, output.as_deref()),
         LayoutList => layout::list(state),
+        LayoutReload => layout::reload(state),
         LayoutGet { output } => layout::active(state, output.as_deref()),
         LayoutSet { id, output } => layout::set(state, &id, output.as_deref()),
         LayoutCycle { output } => layout::cycle(state, output.as_deref()),
@@ -72,19 +76,19 @@ pub(super) fn handle_request(state: &mut KylverState, request: ControlRequest) -
             action,
             route,
             item_id,
-        } => shell::dispatch_panel(
-            state,
-            format!("Dispatched launcher {}", action.as_str()),
-            |shell| {
-                let arg = route.as_deref().or(item_id.as_deref()).unwrap_or("");
-                shell.send_launcher_command(action.as_str(), arg);
-            },
-        ),
-        Bar { action } => shell::dispatch_panel(
-            state,
-            format!("Dispatched bar {}", action.as_str()),
-            |shell| shell.send_bar_command(action.as_str()),
-        ),
+        } => {
+            let msg = format!("Dispatched launcher {}", action.as_str());
+            shell::dispatch_panel(state, msg, |s| {
+                s.send_launcher_command(
+                    action.as_str(),
+                    route.as_deref().or(item_id.as_deref()).unwrap_or(""),
+                );
+            })
+        }
+        Bar { action } => {
+            let msg = format!("Dispatched bar {}", action.as_str());
+            shell::dispatch_panel(state, msg, |s| s.send_bar_command(action.as_str()))
+        }
         ShellList => query::panels(state),
         ShellShow { id } => return shell::relay(state, &id, "show", &[]),
         ShellHide { id } => return shell::relay(state, &id, "hide", &[]),

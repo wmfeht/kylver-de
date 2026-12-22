@@ -4,7 +4,7 @@ use crate::host::config_health::{ConfigFileKind, create_reset_backup};
 use crate::host::{
     HostResult, KylverSettingsHost, LiveSettingsHost, LuauConfigEntry, ReloadAllReport,
     ReloadStatus, ReloadSubsystem, ResetSelection, SettingsDiagnostics, SubsystemReloadOutcome,
-    copy_theme_file_on_edit, format_theme_display_name,
+    copy_theme_file_on_edit,
 };
 use kylver_luau::WorkspaceLayoutConfig;
 use kylver_protocol::ipc::{
@@ -38,20 +38,14 @@ pub(in crate::host) fn luau_configs(host: &LiveSettingsHost) -> Vec<LuauConfigEn
         },
     });
 
-    // Bundled layouts
-    for slug in ["master", "dwindle", "scroll", "floating"] {
-        let user_dir = cfg_root.join("layouts").join(slug);
-        let is_override = user_dir.join("layout.luau").is_file();
+    // Layouts (bundled + user plugins)
+    for layout in host.list_layouts() {
         entries.push(LuauConfigEntry {
-            id: format!("kylver.{slug}"),
-            name: format_theme_display_name(slug),
+            id: layout.id,
+            name: layout.name,
             kind: "layout".to_owned(),
-            is_user_override: is_override,
-            target: EditorTarget::BundledPlugin {
-                bundled_dir: LiveSettingsHost::find_bundled_subdir("layouts", slug),
-                user_dir,
-                entry_file: "layout.luau".to_owned(),
-            },
+            is_user_override: layout.is_override || !layout.is_bundled,
+            target: layout.script_target,
         });
     }
 
@@ -191,12 +185,15 @@ pub(in crate::host) fn diagnostics(host: &LiveSettingsHost) -> SettingsDiagnosti
 
 pub(in crate::host) fn reload_all_report(host: &LiveSettingsHost) -> ReloadAllReport {
     let compositor = combine_reload_statuses(
-        send_labeled_reload(
-            host,
-            &ControlRequest::Decoration {
-                command: DecorationCommand::Reload,
-            },
-            "decorations",
+        combine_reload_statuses(
+            send_labeled_reload(host, &ControlRequest::LayoutReload, "layouts"),
+            send_labeled_reload(
+                host,
+                &ControlRequest::Decoration {
+                    command: DecorationCommand::Reload,
+                },
+                "decorations",
+            ),
         ),
         send_labeled_reload(
             host,

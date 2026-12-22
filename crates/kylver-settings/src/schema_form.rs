@@ -34,6 +34,8 @@ pub enum SchemaFormTarget {
     Extension(String),
     /// External theme & settings sync plugin identified by its plugin ID (e.g. `"kylver.kitty"`).
     SyncTarget(String),
+    /// Compositor layout plugin identified by its plugin ID (e.g. `"kylver.master"`).
+    Layout(String),
 }
 
 impl SchemaFormTarget {
@@ -43,6 +45,7 @@ impl SchemaFormTarget {
         match self {
             Self::Extension(id) => format!("ext-{id}-{field_key}"),
             Self::SyncTarget(id) => format!("sync-{id}-{field_key}"),
+            Self::Layout(id) => format!("layout-{id}-{field_key}"),
         }
     }
 
@@ -52,6 +55,7 @@ impl SchemaFormTarget {
         match self {
             Self::Extension(_) => "Open extension in Editor",
             Self::SyncTarget(_) => "Edit reducer in Editor",
+            Self::Layout(_) => "Edit layout in Editor",
         }
     }
 
@@ -59,6 +63,7 @@ impl SchemaFormTarget {
         match self {
             Self::Extension(id) => state.update_extension_setting(id, key, value),
             Self::SyncTarget(id) => state.update_sync_target_setting(id, key, value),
+            Self::Layout(id) => state.update_layout_default(id, key, value),
         }
     }
 
@@ -66,6 +71,7 @@ impl SchemaFormTarget {
         match self {
             Self::Extension(id) => state.add_extension_string_list_item(id, key, raw_item),
             Self::SyncTarget(id) => state.add_sync_target_string_list_item(id, key, raw_item),
+            Self::Layout(id) => state.add_layout_string_list_item(id, key, raw_item),
         }
     }
 
@@ -73,6 +79,7 @@ impl SchemaFormTarget {
         match self {
             Self::Extension(id) => state.remove_extension_string_list_item(id, key, index),
             Self::SyncTarget(id) => state.remove_sync_target_string_list_item(id, key, index),
+            Self::Layout(id) => state.remove_layout_string_list_item(id, key, index),
         }
     }
 
@@ -87,7 +94,7 @@ impl SchemaFormTarget {
     ) {
         match self {
             Self::SyncTarget(id) => state.customize_sync_reducer(id),
-            Self::Extension(_) => {
+            Self::Extension(_) | Self::Layout(_) => {
                 if let Some(target) = editor_target {
                     state.open_in_editor(target);
                 }

@@ -96,6 +96,12 @@ impl LayoutPluginRegistry {
         out
     }
 
+    /// Returns the discovered plugin directory for `layout_id`, if present.
+    #[must_use]
+    pub fn dir_for(&self, layout_id: &str) -> Option<&Path> {
+        self.discovered.get(layout_id).map(PathBuf::as_path)
+    }
+
     /// Returns the registered manifest icon for `layout_id`, if declared in its `manifest.toml`.
     #[must_use]
     pub fn icon_for(&self, layout_id: &str) -> Option<&str> {

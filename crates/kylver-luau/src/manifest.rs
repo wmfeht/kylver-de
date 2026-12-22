@@ -9,7 +9,10 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::error::LuauError;
+use crate::{
+    error::LuauError,
+    ext_manifest::{SettingFieldSchema, validate_settings_schema},
+};
 
 /// Category of `.luau` plugin loaded by `kylver-de`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -123,6 +126,9 @@ pub struct PluginManifest {
     /// Optional default parameters passed to the plugin as `ctx.defaults`.
     #[serde(default)]
     pub defaults: BTreeMap<String, DefaultValue>,
+    /// Optional declarative settings schema for Settings UI forms.
+    #[serde(default)]
+    pub settings_schema: Vec<SettingFieldSchema>,
 }
 
 fn default_version() -> String {
@@ -179,6 +185,7 @@ impl PluginManifest {
                 ),
             });
         }
+        validate_settings_schema(&self.id, &self.settings_schema)?;
         Ok(())
     }
 

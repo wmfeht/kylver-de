@@ -168,6 +168,9 @@ impl KylverState {
 
     /// Rescans and reloads all `.luau` window decoration packs from disk.
     pub fn reload_decorations(&mut self) {
+        if let Some(watcher) = &mut self.plugin_watcher {
+            watcher.refresh_watches();
+        }
         self.decoration_registry.rescan_and_reload();
         self.decorations_dirty = true;
         self.needs_redraw = true;
@@ -898,6 +901,9 @@ impl KylverState {
 
     /// Reloads `.luau` keybind/workflow plugins and `keybinds.toml` overrides from disk.
     pub fn reload_workflows(&mut self) {
+        if let Some(watcher) = &mut self.plugin_watcher {
+            watcher.refresh_watches();
+        }
         self.workflow_registry.rescan_and_reload();
         if let Some(watcher) = &self.keybinds_watcher {
             watcher.drain();

@@ -14,6 +14,7 @@ fn workspace_and_layout_requests_round_trip() {
             output: None,
         },
         ControlRequest::LayoutList,
+        ControlRequest::LayoutReload,
         ControlRequest::LayoutGet { output: None },
         ControlRequest::LayoutSet {
             id: "dwindle".to_owned(),

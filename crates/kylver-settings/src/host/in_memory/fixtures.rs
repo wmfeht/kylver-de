@@ -2,7 +2,7 @@
 
 //! Assemble the initial desktop and device state for a headless session.
 
-use kylver_luau::KeybindOverrides;
+use kylver_luau::{KeybindOverrides, WorkspaceLayoutConfig};
 use kylver_services::ShellConfig;
 use kylver_tokens::{SemanticTokens, ThemeSnapshot, ThemeTone, ThemeWallpaperSelection};
 use std::collections::{BTreeMap, BTreeSet};
@@ -54,6 +54,8 @@ pub(super) fn initial_state() -> InMemoryInner {
         keybinds: KeybindOverrides::default(),
         extensions: desktop::extensions(),
         decorations: desktop::decorations(),
+        layouts: desktop::layouts(),
+        workspace_layouts: WorkspaceLayoutConfig::default(),
         active_layout: "kylver.master".to_owned(),
         bar_hidden: false,
         stay_awake: false,
@@ -80,6 +82,7 @@ pub(super) fn initial_state() -> InMemoryInner {
         launcher_reloads: 0,
         workflow_reloads: 0,
         decoration_reloads: 0,
+        layout_reloads: 0,
         reload_all_calls: 0,
         reload_all_report_override: None,
         network_scans: 0,

@@ -21,6 +21,7 @@ mod diagnostics;
 mod display;
 mod display_rollback;
 mod hardware;
+mod layouts;
 mod sync;
 
 #[test]
