@@ -121,12 +121,20 @@ impl Drop for HeadlessHandle {
 /// # Errors
 /// Returns an error if the compositor fails to bind its socket or initialize its state.
 pub fn spawn_headless(config: CompositorConfig) -> anyhow::Result<HeadlessHandle> {
+    spawn(config, None)
+}
+
+pub fn spawn_headless_virtual(config: CompositorConfig) -> anyhow::Result<HeadlessHandle> {
+    spawn(config, Some(0))
+}
+
+fn spawn(config: CompositorConfig, virtual_ms: Option<u64>) -> anyhow::Result<HeadlessHandle> {
     let (ready_tx, ready_rx) = mpsc::channel::<anyhow::Result<HeadlessReadyInfo>>();
     let (control_tx, control_rx) = channel::channel::<HeadlessControl>();
 
     let join = thread::Builder::new()
         .name("kylver-headless".to_owned())
-        .spawn(move || run_loop(config, Some(ready_tx), Some(control_rx)))
+        .spawn(move || run_loop(config, Some(ready_tx), Some(control_rx), virtual_ms))
         .context("failed to spawn headless compositor thread")?;
 
     let ready = ready_rx
@@ -147,13 +155,14 @@ pub fn spawn_headless(config: CompositorConfig) -> anyhow::Result<HeadlessHandle
 /// # Errors
 /// Returns an error if socket binding, state initialization, or the `calloop` loop fails.
 pub fn run(config: CompositorConfig) -> anyhow::Result<()> {
-    run_loop(config, None, None)
+    run_loop(config, None, None, None)
 }
 
 struct LoopData {
     display: Display<KylverState>,
     state: KylverState,
     ipc: Option<IpcServer>,
+    virtual_ms: Option<u64>,
 }
 
 pub(crate) fn bind_socket(
@@ -209,8 +218,9 @@ fn run_loop(
     config: CompositorConfig,
     ready_tx: Option<mpsc::Sender<anyhow::Result<HeadlessReadyInfo>>>,
     control_rx: Option<channel::Channel<HeadlessControl>>,
+    virtual_ms: Option<u64>,
 ) -> anyhow::Result<()> {
-    let setup = setup_headless(&config, ready_tx.is_none(), control_rx);
+    let setup = setup_headless(&config, ready_tx.is_none(), control_rx, virtual_ms);
     if let Some(tx) = ready_tx {
         let result = setup
             .as_ref()
@@ -228,6 +238,7 @@ fn setup_headless(
     config: &CompositorConfig,
     is_foreground_cli: bool,
     control_rx: Option<channel::Channel<HeadlessControl>>,
+    virtual_ms: Option<u64>,
 ) -> anyhow::Result<HeadlessSetup> {
     let event_loop: EventLoop<'static, LoopData> =
         EventLoop::try_new().context("failed to create calloop event loop")?;
@@ -284,6 +295,7 @@ fn setup_headless(
             display,
             state,
             ipc,
+            virtual_ms,
         },
         ready_info,
         signal_watcher,
@@ -469,7 +481,9 @@ fn register_frame_timer(event_loop: &EventLoop<'static, LoopData>) -> anyhow::Re
             Timer::from_duration(Duration::from_millis(8)),
             |_, _, data: &mut LoopData| {
                 data.state.poll_plugin_reloads();
-                let _ = data.state.tick_animations();
+                if data.virtual_ms.is_none() {
+                    let _ = data.state.tick_animations();
+                }
                 data.state.send_frame_callbacks();
                 if data.state.core.is_locked() {
                     let _ = data.state.mark_all_outputs_locked_frame_presented();

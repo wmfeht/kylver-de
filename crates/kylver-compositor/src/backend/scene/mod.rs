@@ -25,6 +25,8 @@ mod frozen_render;
 mod ghost_icons;
 mod hdr_helpers;
 mod hdr_resolve;
+mod headless_tree;
+pub(crate) use headless_tree::{headless_frame_id, headless_surface_tree};
 mod lock_render;
 mod output_viewport;
 mod output_wallpapers;

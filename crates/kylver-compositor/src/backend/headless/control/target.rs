@@ -101,6 +101,27 @@ fn keyboard_ready(state: &KylverState, window: WindowId) -> bool {
 }
 
 impl LoopData {
+    pub(super) fn sample_window(&self, window: WindowId) -> Option<u64> {
+        let state = &self.state;
+        let managed = state.core.window(window)?;
+        if state.capture_blocked()
+            || !state.core.is_dpms_on()
+            || !state.is_window_visible(window)
+            || state.core.is_overview_active()
+            || managed.committed_size.width <= 0
+            || managed.committed_size.height <= 0
+            || managed.stashed
+            || managed.desired_pose.hidden
+        {
+            return None;
+        }
+        let surface = state.windows.get(&window)?.as_wayland()?.wl_surface();
+        if !surface.is_alive() {
+            return None;
+        }
+        crate::backend::scene::headless_frame_id(surface)
+    }
+
     pub(super) fn capture_window(
         &self,
         window: WindowId,
@@ -115,7 +136,7 @@ impl LoopData {
         }
         let surface = self.state.windows.get(&window)?.as_wayland()?.wl_surface();
         let pixels = crate::backend::scene::headless_surface_pixels(surface)?;
-        Some((crate::state::surface_content_commit_seq(surface), pixels))
+        Some((crate::backend::scene::headless_frame_id(surface)?, pixels))
     }
 
     pub(super) fn target_keys(

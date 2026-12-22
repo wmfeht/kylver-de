@@ -7,7 +7,10 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use kylver_compositor::{BackendKind, CompositorConfig, HeadlessHandle, spawn_headless};
+use kylver_compositor::{
+    BackendKind, CompositorConfig, HeadlessHandle, backend::headless::spawn_headless_virtual,
+    spawn_headless,
+};
 use kylver_core::WindowId;
 use kylver_protocol::automation::{FrameError, read_frame, write_frame};
 use serde::Deserialize;
@@ -26,19 +29,27 @@ struct Batch {
 #[serde(untagged, deny_unknown_fields)]
 enum Request {
     Keys(Batch),
+    Advance { advance_ms: u64 },
+    Sample { sample: u64 },
     Capture { capture: u64, revision: u64 },
 }
 
-fn config() -> Result<CompositorConfig> {
-    let args = env::args_os()
+fn launch() -> Result<HeadlessHandle> {
+    let mut args = env::args_os()
         .skip(1)
         .map(PathBuf::from)
         .collect::<Vec<_>>();
+    let spawn = if args.len() == 5 && args[4].as_os_str() == "virtual" {
+        args.pop();
+        spawn_headless_virtual
+    } else {
+        spawn_headless
+    };
     ensure!(
         args.len() == 4 && args.iter().all(|a| a.is_absolute()),
         "expected absolute Wayland and control socket paths, layouts and workflows directories"
     );
-    Ok(CompositorConfig {
+    spawn(CompositorConfig {
         backend: BackendKind::Headless,
         socket_name: Some(
             args[0]
@@ -58,6 +69,24 @@ fn serve(host: &HeadlessHandle) -> Result<()> {
     let mut output = io::stdout().lock();
     loop {
         let accepted = match read_frame::<Request>(&mut input, 4096) {
+            Ok(Some(Request::Advance { advance_ms })) => {
+                if let Some(ms) = host.advance_animations(advance_ms)? {
+                    write_frame(
+                        &mut output,
+                        &json!({"status":"advanced","virtual_ms":ms}),
+                        128,
+                    )?;
+                    continue;
+                }
+                false
+            }
+            Ok(Some(Request::Sample { sample })) => {
+                if let Some(id) = host.sample_window(WindowId(sample))? {
+                    write_frame(&mut output, &json!({"status":"sampled","frame_id":id}), 128)?;
+                    continue;
+                }
+                false
+            }
             Ok(Some(Request::Capture { capture, revision })) => {
                 if let Some((frame_id, pixels)) =
                     host.capture_window(WindowId(capture), revision)?
@@ -89,7 +118,7 @@ fn serve(host: &HeadlessHandle) -> Result<()> {
 }
 
 fn main() -> Result<()> {
-    let host = spawn_headless(config()?)?;
+    let host = launch()?;
     serve(&host)?;
     host.stop()
 }
