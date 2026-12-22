@@ -16,7 +16,7 @@
     (`wl_output`), clipboard (`wl_data_device`), and IME (`text-input-v3`).
   </description>
 
-  <interface name="kylver_shell_manager_v1" version="11">
+  <interface name="kylver_shell_manager_v1" version="12">
     <description summary="privileged manager global for Kylver shell panels and control">
       Bound exclusively by the trusted `kylver-shell` process to register shell
       panels, issue compositor workspace/layout/window actions, receive live
@@ -533,6 +533,17 @@
       <arg name="action" type="string" summary="action to execute on the target"/>
       <arg name="memfd" type="fd" summary="sealed JSON argument array or object"/>
       <arg name="byte_size" type="uint" summary="exact argument length in bytes"/>
+    </event>
+
+    <event name="observe_panel" since="12">
+      <description summary="request one redacted panel tree on a private reply socket">
+        Observe the next frame committed by the named surface. Send one
+        newline-terminated PanelTree JSON object of at most 128 KiB as a
+        single datagram, then close the descriptor. If the surface is missing,
+        hidden or protected, or the observation fails, close without sending.
+      </description>
+      <arg name="wl_surface_id" type="uint" summary="protocol object ID of the shell's wl_surface"/>
+      <arg name="reply" type="fd" summary="one endpoint of an anonymous Unix datagram socket pair"/>
     </event>
   </interface>
 
