@@ -15,9 +15,9 @@ fn set_and_unclear<T: Copy, F: Copy + PartialEq>(
     dst: &mut Option<T>,
     src: Option<T>,
     clears: &mut Vec<F>,
-    field: F,
-    track_clears: bool,
+    entry: (F, bool),
 ) {
+    let (field, track_clears) = entry;
     if let Some(value) = src {
         *dst = Some(value);
         if track_clears {
@@ -103,8 +103,7 @@ macro_rules! impl_clearable_patch {
                         &mut self.$field,
                         incoming.$field,
                         &mut self.clear_fields,
-                        $field_enum::$variant,
-                        track_clears,
+                        ($field_enum::$variant, track_clears),
                     );
                 )+
             }
@@ -348,6 +347,16 @@ pub enum OutputPatchField {
     SdrDefaults,
     /// [`OutputHdrConfig::hdr_defaults`].
     HdrDefaults,
+    CalibrationEnabled,
+    CalibrationProfile,
+    CalibrationSdrProfile,
+    CalibrationCcss,
+    CalibrationTetrahedral,
+    CalibrationPeakNits,
+    CalibrationMinNits,
+    CalibrationAvgDe2000,
+    CalibrationMaxDe2000,
+    CalibrationUpdatedAt,
 }
 
 /// Sparse patch for [`OutputHdrConfig`].
@@ -406,6 +415,42 @@ pub struct OutputHdrPatch {
     /// Optional nested sparse patch for [`OutputHdrConfig::hdr_defaults`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hdr_defaults: Option<HdrContentPatch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calibration_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calibration_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calibration_sdr_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calibration_ccss: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calibration_tetrahedral: Option<bool>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_clearable_f32"
+    )]
+    pub calibration_peak_nits: Option<ClearableF32>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_clearable_f32"
+    )]
+    pub calibration_min_nits: Option<ClearableF32>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_clearable_f32"
+    )]
+    pub calibration_avg_de2000: Option<ClearableF32>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_clearable_f32"
+    )]
+    pub calibration_max_de2000: Option<ClearableF32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calibration_updated_at: Option<String>,
     /// Concrete output fields explicitly reset back to [`OutputHdrConfig::default()`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub clear_fields: Vec<OutputPatchField>,
@@ -423,6 +468,21 @@ macro_rules! for_output_scalar_fields {
         $apply!(desktop_sdr_white_nits, DesktopSdrWhiteNits);
         $apply!(link_desktop_to_sdr_default, LinkDesktopToSdrDefault);
         $apply!(force_hdr_capable, ForceHdrCapable);
+        $apply!(calibration_enabled, CalibrationEnabled);
+        $apply!(calibration_tetrahedral, CalibrationTetrahedral);
+        $apply!(calibration_peak_nits, CalibrationPeakNits);
+        $apply!(calibration_min_nits, CalibrationMinNits);
+        $apply!(calibration_avg_de2000, CalibrationAvgDe2000);
+        $apply!(calibration_max_de2000, CalibrationMaxDe2000);
+    };
+}
+
+macro_rules! for_output_string_fields {
+    ($apply:ident) => {
+        $apply!(calibration_profile, CalibrationProfile);
+        $apply!(calibration_sdr_profile, CalibrationSdrProfile);
+        $apply!(calibration_ccss, CalibrationCcss);
+        $apply!(calibration_updated_at, CalibrationUpdatedAt);
     };
 }
 
@@ -442,6 +502,14 @@ impl OutputHdrPatch {
             };
         }
         for_output_scalar_fields!(copy_some);
+        macro_rules! clone_some_str {
+            ($field:ident, $variant:ident) => {
+                if let Some(ref value) = self.$field {
+                    target.$field = Some(value.clone());
+                }
+            };
+        }
+        for_output_string_fields!(clone_some_str);
         if let Some(ref sdr_patch) = self.sdr_defaults {
             target.sdr_defaults.merge_stripping_clears(sdr_patch);
         }
@@ -465,6 +533,15 @@ fn reset_output_field(
         };
     }
     for_output_scalar_fields!(match_reset);
+    macro_rules! match_reset_str {
+        ($f:ident, $v:ident) => {
+            if field == OutputPatchField::$v {
+                target.$f = defaults.$f.clone();
+                return;
+            }
+        };
+    }
+    for_output_string_fields!(match_reset_str);
     match field {
         OutputPatchField::SdrDefaults => target.sdr_defaults = SdrToHdrPatch::default(),
         OutputPatchField::HdrDefaults => target.hdr_defaults = HdrContentPatch::default(),

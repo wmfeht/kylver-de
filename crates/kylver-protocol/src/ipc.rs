@@ -24,8 +24,8 @@ mod listener;
 mod rules;
 
 pub use self::hdr::{
-    HdrCommand, HdrPopoverAction, HdrPopoverStateSnapshot, HdrPresetTarget,
-    HdrRevertPendingSnapshot, HdrSaveScope,
+    CalibrationPatchEncoding, HdrCommand, HdrPopoverAction, HdrPopoverStateSnapshot,
+    HdrPresetTarget, HdrRevertPendingSnapshot, HdrSaveScope,
 };
 pub use self::rules::{RuleCommand, WindowRuleSummary};
 
