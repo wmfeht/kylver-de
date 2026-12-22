@@ -1073,3 +1073,76 @@ fn failed_apply_rollback_preserves_active_hdr_revert_countdown() {
     assert!(pending.compositor_hdr_outputs.contains("DP-1"));
     assert_eq!(host.load_displays().outputs[0].transform, 0);
 }
+
+#[test]
+fn search_matches_render_state_when_no_displays_connected() {
+    let mut state = display_state();
+    state.displays.outputs.clear();
+    state.display_draft_outputs.clear();
+    state.selected_display_connector = None;
+    state.displays.backlight.available = false;
+
+    for (query, expected) in [
+        ("resolution", false),
+        ("vrr", false),
+        ("autohdr", false),
+        ("bt2390", false),
+        ("calibration", false),
+        ("brightness", false),
+        ("night light", true),
+        ("arrangement", true),
+        ("discord", true),
+        ("per-window", true),
+    ] {
+        let matched = matches_search(&state, query);
+        state.search_query.replace_text(query);
+        let rendered = build(&state, &mut Vec::new());
+        assert_eq!(
+            matched, expected,
+            "no-display no-backlight matches_search(`{query}`) should be {expected}"
+        );
+        assert_eq!(
+            matched,
+            !rendered.is_empty(),
+            "no-display no-backlight divergence for `{query}`"
+        );
+    }
+
+    state.displays.backlight.available = true;
+    for (query, expected) in [
+        ("brightness", true),
+        ("resolution", false),
+        ("vrr", false),
+        ("autohdr", false),
+        ("bt2390", false),
+        ("calibration", false),
+    ] {
+        let matched = matches_search(&state, query);
+        state.search_query.replace_text(query);
+        let rendered = build(&state, &mut Vec::new());
+        assert_eq!(
+            matched, expected,
+            "no-display backlight matches_search(`{query}`) should be {expected}"
+        );
+        assert_eq!(
+            matched,
+            !rendered.is_empty(),
+            "no-display backlight divergence for `{query}`"
+        );
+    }
+
+    let mut dirty = display_state();
+    dirty.display_draft_outputs.clear();
+    dirty.selected_display_connector = None;
+    assert!(dirty.display_draft_has_changes());
+    for query in ["resolution", "vrr", "autohdr", "bt2390", "calibration"] {
+        let matched = matches_search(&dirty, query);
+        dirty.search_query.replace_text(query);
+        let rendered = build(&dirty, &mut Vec::new());
+        assert_eq!(
+            matched,
+            !rendered.is_empty(),
+            "dirty-draft no-selected divergence for `{query}`"
+        );
+    }
+}

@@ -310,3 +310,361 @@ fn cross_page_search_matches_and_renders_all_seven_new_pages() {
         );
     }
 }
+
+fn exact_label_cases() -> Vec<(&'static str, SettingsPage, SettingsPage, &'static str)> {
+    let mut cases = vec![
+        (
+            "Test Sound",
+            SettingsPage::Audio,
+            SettingsPage::Appearance,
+            "audio-test-sound-btn",
+        ),
+        (
+            "Saved Networks",
+            SettingsPage::Network,
+            SettingsPage::Appearance,
+            "network-card-saved",
+        ),
+        (
+            "Add Startup App",
+            SettingsPage::Startup,
+            SettingsPage::Appearance,
+            "startup-toolbar",
+        ),
+        (
+            "Desktop wallpaper",
+            SettingsPage::Appearance,
+            SettingsPage::Audio,
+            "settings-row-title-desktop-wallpaper",
+        ),
+        (
+            "Link workspaces across monitors",
+            SettingsPage::Bar,
+            SettingsPage::Appearance,
+            "settings-row-title-bar-workspace-switching",
+        ),
+        (
+            "vertical clearance 120 px",
+            SettingsPage::Launcher,
+            SettingsPage::Appearance,
+            "settings-row-title-launcher-top-inset-custom",
+        ),
+        (
+            "touchpad snapping 1.00",
+            SettingsPage::Input,
+            SettingsPage::Appearance,
+            "settings-row-title-input-touchpad-accel-speed",
+        ),
+    ];
+    cases.extend(about_and_displays_exact_label_cases());
+    cases
+}
+
+fn about_and_displays_exact_label_cases()
+-> Vec<(&'static str, SettingsPage, SettingsPage, &'static str)> {
+    vec![
+        (
+            "Reset settings to defaults",
+            SettingsPage::About,
+            SettingsPage::Appearance,
+            "settings-row-title-about-reset-defaults",
+        ),
+        (
+            "Desktop services",
+            SettingsPage::About,
+            SettingsPage::Appearance,
+            "settings-row-title-about-runtime-services",
+        ),
+        (
+            "Exposure trim",
+            SettingsPage::Displays,
+            SettingsPage::Appearance,
+            "settings-row-title-hdr-exposure-eDP-1",
+        ),
+        (
+            "Gamut expansion",
+            SettingsPage::Displays,
+            SettingsPage::Appearance,
+            "settings-row-title-hdr-gamut-eDP-1",
+        ),
+        (
+            "Logical X offset",
+            SettingsPage::Displays,
+            SettingsPage::Appearance,
+            "settings-row-title-displays-position-x",
+        ),
+        (
+            "Custom stream SDR white",
+            SettingsPage::Displays,
+            SettingsPage::Appearance,
+            "settings-row-title-hdr-capture-white",
+        ),
+        (
+            "Add Window Profile",
+            SettingsPage::Displays,
+            SettingsPage::Appearance,
+            "hdr-windows-add-btn",
+        ),
+    ]
+}
+
+fn issue_351_cases(active_layout_name: &str) -> Vec<(&str, SettingsPage, SettingsPage, &str)> {
+    let mut cases = exact_label_cases();
+    cases.extend([
+        (
+            "tiling",
+            SettingsPage::Extensions,
+            SettingsPage::Appearance,
+            "settings-row-title-extensions-window-layouts",
+        ),
+        (
+            "Window layout",
+            SettingsPage::Extensions,
+            SettingsPage::Appearance,
+            "settings-row-title-extensions-window-layouts",
+        ),
+        (
+            "layout window",
+            SettingsPage::Extensions,
+            SettingsPage::Audio,
+            "settings-row-title-extensions-window-layouts",
+        ),
+        (
+            active_layout_name,
+            SettingsPage::Extensions,
+            SettingsPage::Appearance,
+            "settings-row-title-extensions-window-layouts",
+        ),
+        (
+            "layouts",
+            SettingsPage::Extensions,
+            SettingsPage::Appearance,
+            "settings-row-title-extensions-window-layouts",
+        ),
+    ]);
+    cases
+}
+
+fn build_page_elements(probe: &SettingsState, page: SettingsPage) -> Vec<rune::El> {
+    let mut menu_layer = Vec::new();
+    match page {
+        SettingsPage::Appearance => pages::appearance::build(probe, &mut menu_layer),
+        SettingsPage::AppSync => pages::app_sync::build(probe, &mut menu_layer),
+        SettingsPage::Bar => pages::bar::build(probe, &mut menu_layer),
+        SettingsPage::Launcher => pages::launcher::build(probe, &mut menu_layer),
+        SettingsPage::Notifications => pages::notifications::build(probe, &mut menu_layer),
+        SettingsPage::Keybinds => pages::keybinds::build(probe),
+        SettingsPage::Extensions => pages::extensions::build(probe, &mut menu_layer),
+        SettingsPage::Displays => pages::displays::build(probe, &mut menu_layer),
+        SettingsPage::Input => pages::input::build(probe, &mut menu_layer),
+        SettingsPage::Audio => pages::audio::build(probe, &mut menu_layer),
+        SettingsPage::Network => pages::network::build(probe, &mut menu_layer),
+        SettingsPage::Bluetooth => pages::bluetooth::build(probe, &mut menu_layer),
+        SettingsPage::PowerLock => pages::power_lock::build(probe, &mut menu_layer),
+        SettingsPage::Startup => pages::startup::build(probe, &mut menu_layer),
+        SettingsPage::System => pages::system::build(probe),
+        SettingsPage::About => pages::about::build(probe),
+    }
+}
+
+fn assert_sidebar_matches_render_for_all_pages(query: &str) {
+    let (_probe_host, mut probe) = page_state(SettingsPage::Appearance);
+    for page in SettingsPage::ALL {
+        probe.navigate_to(page);
+        probe.search_query.replace_text(query);
+        let sidebar = probe.page_matches_search(page);
+        let rendered = build_page_elements(&probe, page);
+        assert_eq!(
+            sidebar,
+            !rendered.is_empty(),
+            "query `{query}` mismatch on {page:?}: sidebar={sidebar} rendered_empty={}",
+            rendered.is_empty()
+        );
+    }
+}
+
+#[test]
+fn issue_351_exact_labels_and_tiling_layout_match_in_page_and_sidebar() {
+    let (_host, mut rt) = open_page(SettingsPage::Appearance);
+
+    let active_layout_name = rt.inspect_state(|s| {
+        let id = s.diagnostics.active_layout.as_str();
+        id.strip_prefix("kylver.").unwrap_or(id).to_owned()
+    });
+    for (query, target_page, other_page, expected_key) in issue_351_cases(&active_layout_name) {
+        let _ = rt.update_state(|state, _| {
+            state.navigate_to(other_page);
+            state.search_query.replace_text(query);
+            true
+        });
+        let (matched_from_other, matching_pages) =
+            rt.inspect_state(|s| (s.page_matches_search(target_page), s.matching_pages()));
+        assert!(
+            matched_from_other && matching_pages.contains(&target_page),
+            "query `{query}` from {other_page:?} must highlight {target_page:?} in sidebar, got {matching_pages:?}"
+        );
+        let _ = step_expect_frame(&mut rt, &format!("sidebar `{query}` from {other_page:?}"));
+
+        let _ = rt.update_state(|state, _| {
+            state.navigate_to(target_page);
+            true
+        });
+        let _ = step_expect_frame(&mut rt, &format!("target `{query}` on {target_page:?}"));
+        assert!(
+            rt.runtime().find("settings-empty-search").is_none(),
+            "query `{query}` on {target_page:?} must not render empty search state"
+        );
+        assert!(
+            rt.runtime().find(expected_key).is_some(),
+            "query `{query}` on {target_page:?} must render `{expected_key}`"
+        );
+        assert_sidebar_matches_render_for_all_pages(query);
+    }
+}
+
+#[test]
+fn issue_351_power_and_startup_dynamic_search_gates() {
+    let (_host, mut rt) = open_page(SettingsPage::PowerLock);
+    let _ = rt.update_state(|state, _| {
+        state.power_lock.power.battery.is_present = false;
+        state
+            .search_query
+            .replace_text("Auto-suspend only on battery");
+        true
+    });
+    assert!(
+        rt.inspect_state(|s| !s.page_matches_search(SettingsPage::PowerLock)),
+        "battery-only suspend row must not match when no battery is present"
+    );
+    let _ = rt.update_state(|state, _| {
+        state.power_lock.power.battery.is_present = true;
+        true
+    });
+    assert!(
+        rt.inspect_state(|s| s.page_matches_search(SettingsPage::PowerLock)),
+        "battery-only suspend row must match when a battery is present"
+    );
+    let _ = step_expect_frame(&mut rt, "power battery-only suspend search");
+    assert!(
+        rt.runtime()
+            .find("settings-row-title-power-idle-suspend-battery-only")
+            .is_some()
+    );
+
+    let _ = rt.update_state(|state, _| {
+        state.navigate_to(SettingsPage::Startup);
+        state.search_query.replace_text("Close Form");
+        true
+    });
+    assert!(
+        rt.inspect_state(|s| !s.page_matches_search(SettingsPage::Startup)),
+        "Close Form must not match when the startup add form is closed"
+    );
+    let _ = rt.update_state(|state, _| {
+        state.open_startup_add_form();
+        true
+    });
+    assert!(
+        rt.inspect_state(|s| s.page_matches_search(SettingsPage::Startup)),
+        "Close Form must match when the startup add form is open"
+    );
+    let _ = rt.update_state(|state, _| {
+        state.search_query.replace_text("Prefill name, command");
+        true
+    });
+    let _ = step_expect_frame(&mut rt, "startup add form field search");
+    assert!(rt.runtime().find("startup-add-card").is_some());
+    assert!(rt.runtime().find("startup-entries-card").is_none());
+}
+
+#[test]
+fn issue_351_about_and_displays_dynamic_search_gates() {
+    let (_host, mut rt) = open_page(SettingsPage::About);
+    let _ = rt.update_state(|state, _| {
+        state.search_query.replace_text("Live health summary");
+        true
+    });
+    assert!(
+        rt.inspect_state(|s| s.page_matches_search(SettingsPage::About)),
+        "default extension health description must match when shell is active"
+    );
+    let _ = step_expect_frame(&mut rt, "about extension health default description");
+    assert!(
+        rt.runtime()
+            .find("settings-row-title-about-extension-health")
+            .is_some()
+    );
+
+    let _ = rt.update_state(|state, _| {
+        state.navigate_to(SettingsPage::Appearance);
+        state.select_display("eDP-1");
+        state.search_query.replace_text("Sustained luminance");
+        true
+    });
+    assert!(
+        rt.inspect_state(|s| !s.page_matches_search(SettingsPage::Displays)),
+        "Sustained luminance must not match when selected display lacks HDR capability"
+    );
+    let _ = rt.update_state(|state, _| {
+        state.select_display("DP-1");
+        true
+    });
+    assert!(
+        rt.inspect_state(|s| s.page_matches_search(SettingsPage::Displays)),
+        "Sustained luminance must match when selected display is HDR-capable"
+    );
+    let _ = rt.update_state(|state, _| {
+        state.navigate_to(SettingsPage::Displays);
+        true
+    });
+    let _ = step_expect_frame(&mut rt, "displays sustained luminance search on DP-1");
+    assert!(
+        rt.runtime()
+            .find("settings-row-title-hdr-maxfall-DP-1")
+            .is_some()
+    );
+}
+
+#[test]
+fn issue_351_backlight_dynamic_device_and_unavailable_search() {
+    let (_host, mut rt) = open_page(SettingsPage::Displays);
+    let _ = rt.update_state(|state, _| {
+        state.select_display("eDP-1");
+        state.displays.backlight.available = true;
+        state.displays.backlight.device = Some("intel_backlight".to_owned());
+        state.search_query.replace_text("intel_backlight");
+        true
+    });
+    assert!(rt.inspect_state(|s| s.page_matches_search(SettingsPage::Displays)));
+    let _ = step_expect_frame(&mut rt, "backlight live device search");
+    assert!(
+        rt.runtime()
+            .find("settings-row-title-displays-backlight-eDP-1")
+            .is_some()
+    );
+
+    let _ = rt.update_state(|state, _| {
+        state.search_query.replace_text("Backlight unavailable");
+        true
+    });
+    assert!(rt.inspect_state(|s| !s.page_matches_search(SettingsPage::Displays)));
+
+    let _ = rt.update_state(|state, _| {
+        state.displays.backlight.available = false;
+        state.displays.backlight.device = Some("stale_backlight".to_owned());
+        true
+    });
+    assert!(rt.inspect_state(|s| s.page_matches_search(SettingsPage::Displays)));
+    let _ = step_expect_frame(&mut rt, "backlight unavailable search");
+    assert!(
+        rt.runtime()
+            .find("settings-row-title-displays-backlight-eDP-1")
+            .is_some()
+    );
+
+    let _ = rt.update_state(|state, _| {
+        state.search_query.replace_text("stale_backlight");
+        true
+    });
+    assert!(rt.inspect_state(|s| !s.page_matches_search(SettingsPage::Displays)));
+}

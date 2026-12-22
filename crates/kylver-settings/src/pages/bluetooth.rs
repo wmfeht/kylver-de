@@ -15,29 +15,115 @@ use crate::controls::{
     readable_accent_ink, row_desc_font, row_title_font, section_heading, small_medium_font,
     switch_row,
 };
+use crate::search::{SearchMeta, SearchQuery};
 use crate::state::{BluetoothAdapterPendingOp, BluetoothDevicePendingOp, SettingsState};
 
 /// Searchable keywords for global settings search across the Bluetooth page.
 pub const SEARCH_KEYWORDS: &str = "bluetooth bt bluez adapter powered discoverable scan discovery paired nearby devices connect disconnect pair trust trusted remove headset headphones audio speaker keyboard mouse battery rssi signal";
 
-/// Returns `true` if `needle` (already lowercased) matches any Bluetooth setting, adapter, or
-/// discovered device on this page.
+const ADAPTER_SUMMARY_META: SearchMeta = SearchMeta::new(
+    "bluetooth-adapter-summary",
+    "Bluetooth Adapter",
+    "Local Bluetooth controller status and refresh.",
+    "bluetooth bt bluez adapter controller hci status refresh",
+);
+const ADAPTER_POWER_META: SearchMeta = SearchMeta::new(
+    "bluetooth-adapter-powered",
+    "Bluetooth",
+    "Enable or disable the local Bluetooth radio adapter.",
+    "bluetooth bt adapter power powered radio enable disable on off",
+);
+const DISCOVERABLE_META: SearchMeta = SearchMeta::new(
+    "bluetooth-adapter-discoverable",
+    "Discoverable",
+    "Allow nearby Bluetooth devices to find this computer.",
+    "bluetooth bt adapter discoverable visible broadcast nearby",
+);
+const DISCOVERY_META: SearchMeta = SearchMeta::new(
+    "bluetooth-adapter-discovery",
+    "Device discovery",
+    "Scan to discover nearby Bluetooth devices. Start Scan. Stop Scan.",
+    "bluetooth bt adapter scan discovery scanning search nearby devices find",
+);
+const PAIRED_META: SearchMeta = SearchMeta::new(
+    "bluetooth-paired-empty",
+    "Paired Devices",
+    "No paired Bluetooth devices yet. Start a scan below to pair nearby peripherals.",
+    "bluetooth bt paired devices trusted connected connect disconnect trust remove battery headset headphones audio speaker keyboard mouse",
+);
+const NEARBY_META: SearchMeta = SearchMeta::new(
+    "bluetooth-nearby-empty",
+    "Nearby Devices",
+    "No nearby Bluetooth devices found. Click Start Scan above to discover devices in pairing mode.",
+    "bluetooth bt nearby devices available scan discovery pair pairing rssi signal headset headphones audio speaker keyboard mouse",
+);
+const POWERED_OFF_META: SearchMeta = SearchMeta::new(
+    "bluetooth-powered-off",
+    "Bluetooth is turned off",
+    "Turn on Bluetooth to see paired and nearby devices.",
+    SEARCH_KEYWORDS,
+);
+const UNAVAILABLE_META: SearchMeta = SearchMeta::new(
+    "bluetooth-unavailable",
+    "BlueZ daemon unavailable",
+    "Could not reach org.bluez on the system D-Bus. Start the bluetooth service and retry.",
+    SEARCH_KEYWORDS,
+);
+const NO_ADAPTER_META: SearchMeta = SearchMeta::new(
+    "bluetooth-no-adapter",
+    "No Bluetooth adapter detected",
+    "BlueZ is running, but no local Bluetooth controller was found. Check hardware switches or USB dongles.",
+    SEARCH_KEYWORDS,
+);
+
+const ADAPTER_METAS: &[SearchMeta] = &[
+    ADAPTER_SUMMARY_META,
+    ADAPTER_POWER_META,
+    DISCOVERABLE_META,
+    DISCOVERY_META,
+];
+
 #[must_use]
 pub fn matches_search(state: &SettingsState, needle: &str) -> bool {
-    if needle.is_empty() || SEARCH_KEYWORDS.contains(needle) {
+    matches_query(state, &SearchQuery::parse(needle))
+}
+
+#[must_use]
+pub fn matches_query(state: &SettingsState, query: &SearchQuery) -> bool {
+    if query.is_empty() {
         return true;
     }
-    if state.bluetooth.adapters.iter().any(|adapter| {
-        adapter.alias.to_ascii_lowercase().contains(needle)
-            || adapter.path.to_ascii_lowercase().contains(needle)
-    }) {
-        return true;
+    if !state.bluetooth.available {
+        return UNAVAILABLE_META.matches(query);
     }
-    state
-        .bluetooth
-        .devices
-        .iter()
-        .any(|dev| device_matches_needle(dev, needle))
+    let Some(adapter) = state.bluetooth.default_adapter() else {
+        return NO_ADAPTER_META.matches(query);
+    };
+    let static_match = if adapter.powered {
+        ADAPTER_METAS.iter().any(|meta| meta.matches(query))
+            || PAIRED_META.matches(query)
+            || NEARBY_META.matches(query)
+    } else {
+        ADAPTER_METAS.iter().any(|meta| meta.matches(query)) || POWERED_OFF_META.matches(query)
+    };
+    static_match || adapter_or_device_matches(state, adapter, query)
+}
+
+fn adapter_matches(adapter: &BluetoothAdapter, query: &SearchQuery) -> bool {
+    !query.is_empty() && query.matches_fields(&[&adapter.alias, &adapter.path])
+}
+
+fn adapter_or_device_matches(
+    state: &SettingsState,
+    adapter: &BluetoothAdapter,
+    query: &SearchQuery,
+) -> bool {
+    adapter_matches(adapter, query)
+        || state
+            .bluetooth
+            .devices
+            .iter()
+            .any(|dev| device_matches_query(dev, query))
 }
 
 /// Resolves a BlueZ freedesktop device icon hint (e.g. `"audio-headphones"`, `"input-keyboard"`,
@@ -86,15 +172,14 @@ fn compare_device_names(a: &BluetoothDevice, b: &BluetoothDevice) -> Ordering {
         .then_with(|| a.path.cmp(&b.path))
 }
 
-fn device_matches_needle(dev: &BluetoothDevice, needle: &str) -> bool {
-    dev.display_name().to_ascii_lowercase().contains(needle)
-        || dev.name.to_ascii_lowercase().contains(needle)
-        || dev.alias.to_ascii_lowercase().contains(needle)
-        || dev.address.to_ascii_lowercase().contains(needle)
-        || dev
-            .icon
-            .as_deref()
-            .is_some_and(|icon| icon.to_ascii_lowercase().contains(needle))
+fn device_matches_query(dev: &BluetoothDevice, query: &SearchQuery) -> bool {
+    query.matches_fields(&[
+        dev.display_name(),
+        &dev.name,
+        &dev.alias,
+        &dev.address,
+        dev.icon.as_deref().unwrap_or(""),
+    ])
 }
 
 fn sanitize_key(raw: &str) -> String {
@@ -122,15 +207,13 @@ fn device_key_suffix(dev: &BluetoothDevice) -> String {
     sanitize_key(raw)
 }
 
-/// Builds visible Bluetooth page sections filtered by `state.search_query`.
 #[must_use]
 pub fn build(state: &SettingsState, _menu_layer: &mut Vec<El>) -> Vec<El> {
     let look = &state.look;
-    let needle = state.search_query.text.trim().to_ascii_lowercase();
-    if !matches_search(state, &needle) {
+    let query = SearchQuery::parse(&state.search_query.text);
+    if !matches_query(state, &query) {
         return Vec::new();
     }
-    let matches = |keywords: &str| needle.is_empty() || keywords.contains(&needle);
 
     let Some(adapter) = state
         .bluetooth
@@ -142,21 +225,21 @@ pub fn build(state: &SettingsState, _menu_layer: &mut Vec<El>) -> Vec<El> {
     };
 
     let mut out = Vec::new();
-    if let Some(card) = adapter_section(state, adapter, &needle, &matches) {
+    if let Some(card) = adapter_section(state, adapter, &query) {
         out.push(section_heading(look, "ADAPTER", true).key("bt-heading-adapter"));
         out.push(card.key("bt-card-adapter"));
     }
 
     if !adapter.powered {
-        append_powered_off(state, &needle, &matches, &mut out);
+        append_powered_off(state, &query, &mut out);
         return out;
     }
-    if let Some(card) = paired_section(state, look, &needle, &matches) {
+    if let Some(card) = paired_section(state, look, &query) {
         out.push(section_heading(look, "PAIRED DEVICES", out.is_empty()).key("bt-heading-paired"));
         out.push(card.key("bt-card-paired"));
     }
 
-    if let Some(card) = nearby_section(state, adapter, &needle, &matches) {
+    if let Some(card) = nearby_section(state, adapter, &query) {
         out.push(section_heading(look, "NEARBY DEVICES", out.is_empty()).key("bt-heading-nearby"));
         out.push(card.key("bt-card-nearby"));
     }
@@ -164,21 +247,15 @@ pub fn build(state: &SettingsState, _menu_layer: &mut Vec<El>) -> Vec<El> {
     out
 }
 
-fn append_powered_off(
-    state: &SettingsState,
-    needle: &str,
-    matches: &impl Fn(&str) -> bool,
-    out: &mut Vec<El>,
-) {
+fn append_powered_off(state: &SettingsState, query: &SearchQuery, out: &mut Vec<El>) {
     let look = &state.look;
-    let device_hit = !needle.is_empty()
+    let device_hit = !query.is_empty()
         && state
             .bluetooth
             .devices
             .iter()
-            .any(|dev| device_matches_needle(dev, needle));
-    let show_devices =
-        matches(SEARCH_KEYWORDS) || matches("turn on") || device_hit || out.is_empty();
+            .any(|dev| device_matches_query(dev, query));
+    let show_devices = POWERED_OFF_META.matches(query) || device_hit || out.is_empty();
     if show_devices && let Some(card) = powered_off_card(look) {
         out.push(section_heading(look, "DEVICES", out.is_empty()).key("bt-heading-powered-off"));
         out.push(card.key("bt-card-powered-off"));
@@ -187,17 +264,12 @@ fn append_powered_off(
 
 fn unavailable_view(service_available: bool, look: &KylverLook) -> Vec<El> {
     let c = &look.kit.c;
-    let (title, subtitle) = if !service_available {
-        (
-            "BlueZ daemon unavailable",
-            "Could not reach org.bluez on the system D-Bus. Start the bluetooth service and retry.",
-        )
+    let meta = if !service_available {
+        UNAVAILABLE_META
     } else {
-        (
-            "No Bluetooth adapter detected",
-            "BlueZ is running, but no local Bluetooth controller was found. Check hardware switches or USB dongles.",
-        )
+        NO_ADAPTER_META
     };
+    let (title, subtitle) = (meta.label, meta.description);
 
     let icon_tile = el()
         .key("bluetooth-unavailable-icon")
@@ -261,42 +333,38 @@ fn unavailable_view(service_available: bool, look: &KylverLook) -> Vec<El> {
 fn adapter_section(
     state: &SettingsState,
     adapter: &BluetoothAdapter,
-    needle: &str,
-    matches: &impl Fn(&str) -> bool,
+    query: &SearchQuery,
 ) -> Option<El> {
     let look = &state.look;
-    let mut rows = Vec::new();
-    let adapter_matches = !needle.is_empty()
-        && (adapter.alias.to_ascii_lowercase().contains(needle)
-            || adapter.path.to_ascii_lowercase().contains(needle));
-
-    let visible = |keywords: &str| matches(keywords) || adapter_matches;
-    if visible("bluetooth bt bluez adapter controller hci status refresh") {
-        rows.push(Some(adapter_summary_row(adapter, look)));
-    }
-
-    if visible("bluetooth bt adapter power powered radio enable disable on off") {
-        rows.push(Some(adapter_power_row(state, adapter, look)));
-    }
-    if visible("bluetooth bt adapter discoverable visible broadcast nearby") {
-        rows.push(Some(discoverable_row(state, adapter, look)));
-    }
-    if visible("bluetooth bt adapter scan discovery search nearby devices find") {
-        rows.push(Some(discovery_row(state, adapter, look)));
-    }
-
+    let matches_adapter = adapter_matches(adapter, query);
+    let rows = ADAPTER_METAS
+        .iter()
+        .filter(|meta| matches_adapter || meta.matches(query))
+        .map(|meta| Some(build_adapter_row(state, adapter, look, meta.id)))
+        .collect();
     group_card(look, rows)
+}
+
+fn build_adapter_row(
+    state: &SettingsState,
+    adapter: &BluetoothAdapter,
+    look: &KylverLook,
+    id: &str,
+) -> El {
+    match id {
+        "bluetooth-adapter-summary" => adapter_summary_row(adapter, look),
+        "bluetooth-adapter-powered" => adapter_power_row(state, adapter, look),
+        "bluetooth-adapter-discoverable" => discoverable_row(state, adapter, look),
+        _ => discovery_row(state, adapter, look),
+    }
 }
 
 fn adapter_power_row(state: &SettingsState, adapter: &BluetoothAdapter, look: &KylverLook) -> El {
     switch_row(
         look,
-        RowSpec::new(
-            "bluetooth-adapter-powered",
-            "Bluetooth",
-            "Enable or disable the local Bluetooth radio adapter.",
-        )
-        .disabled(state.bluetooth_adapter_pending(BluetoothAdapterPendingOp::Power)),
+        ADAPTER_POWER_META
+            .row_spec()
+            .disabled(state.bluetooth_adapter_pending(BluetoothAdapterPendingOp::Power)),
         adapter.powered,
         |s, _, _| {
             let Some(live) = s.bluetooth.default_adapter() else {
@@ -315,13 +383,10 @@ fn discoverable_row(state: &SettingsState, adapter: &BluetoothAdapter, look: &Ky
     let pending = state.bluetooth_adapter_pending(BluetoothAdapterPendingOp::Discoverable);
     switch_row(
         look,
-        RowSpec::new(
-            "bluetooth-adapter-discoverable",
-            "Discoverable",
-            "Allow nearby Bluetooth devices to find this computer.",
-        )
-        .indented()
-        .disabled(!adapter.powered || pending),
+        DISCOVERABLE_META
+            .row_spec()
+            .indented()
+            .disabled(!adapter.powered || pending),
         adapter.powered && adapter.discoverable,
         |s, _, _| {
             let Some(live) = s.bluetooth.default_adapter() else {
@@ -369,7 +434,7 @@ fn discovery_row(state: &SettingsState, adapter: &BluetoothAdapter, look: &Kylve
     );
     option_row(
         look,
-        RowSpec::new("bluetooth-adapter-discovery", "Device discovery", scan_desc)
+        RowSpec::new(DISCOVERY_META.id, DISCOVERY_META.label, scan_desc)
             .indented()
             .disabled(!adapter.powered || pending),
         scan_btn,
@@ -529,20 +594,13 @@ fn powered_off_card(look: &KylverLook) -> Option<El> {
     group_card(look, vec![Some(card_row)])
 }
 
-fn paired_section(
-    state: &SettingsState,
-    look: &KylverLook,
-    needle: &str,
-    matches: &impl Fn(&str) -> bool,
-) -> Option<El> {
-    let static_match = matches(
-        "bluetooth bt paired devices trusted connected connect disconnect trust remove battery headset headphones audio speaker keyboard mouse",
-    );
+fn paired_section(state: &SettingsState, look: &KylverLook, query: &SearchQuery) -> Option<El> {
+    let static_match = PAIRED_META.matches(query);
     let paired = paired_devices(&state.bluetooth.devices);
     let visible: Vec<&BluetoothDevice> = paired
         .iter()
         .copied()
-        .filter(|dev| static_match || device_matches_needle(dev, needle))
+        .filter(|dev| static_match || device_matches_query(dev, query))
         .collect();
 
     if !static_match && visible.is_empty() {
@@ -844,18 +902,15 @@ fn trust_toggle_pill(look: &KylverLook, key_suffix: &str, dev: &BluetoothDevice)
 fn nearby_section(
     state: &SettingsState,
     adapter: &BluetoothAdapter,
-    needle: &str,
-    matches: &impl Fn(&str) -> bool,
+    query: &SearchQuery,
 ) -> Option<El> {
     let look = &state.look;
-    let static_match = matches(
-        "bluetooth bt nearby devices available scan discovery pair pairing rssi signal headset headphones audio speaker keyboard mouse",
-    );
+    let static_match = NEARBY_META.matches(query);
     let nearby = nearby_devices(&state.bluetooth.devices);
     let visible: Vec<&BluetoothDevice> = nearby
         .iter()
         .copied()
-        .filter(|dev| static_match || device_matches_needle(dev, needle))
+        .filter(|dev| static_match || device_matches_query(dev, query))
         .collect();
 
     if !static_match && visible.is_empty() {
@@ -1203,6 +1258,108 @@ mod tests {
             ..BluetoothDevice::default()
         };
         assert_ne!(device_key_suffix(&hci0), device_key_suffix(&hci1));
+    }
+
+    #[test]
+    fn search_parity_for_powered_state_and_unavailable_variants() {
+        let host: Arc<dyn KylverSettingsHost> = Arc::new(InMemorySettingsHost::new());
+        let mut state = SettingsState::new(host, SettingsPage::Bluetooth);
+        let mut menu_layer = Vec::new();
+
+        for q in ["Bluetooth is turned off", "turned"] {
+            let matched = matches_search(&state, q);
+            state.search_query.replace_text(q);
+            let rendered = build(&state, &mut menu_layer);
+            assert!(!matched, "powered-on Bluetooth must not match `{q}`");
+            assert_eq!(matched, !rendered.is_empty(), "parity mismatch for `{q}`");
+        }
+
+        state.bluetooth_set_powered(false);
+        for q in ["Bluetooth is turned off", "turned"] {
+            let matched = matches_search(&state, q);
+            state.search_query.replace_text(q);
+            let rendered = build(&state, &mut menu_layer);
+            assert!(matched, "powered-off Bluetooth must match `{q}`");
+            assert_eq!(matched, !rendered.is_empty(), "parity mismatch for `{q}`");
+        }
+
+        state.bluetooth = BluetoothSnapshot::default();
+        for (q, expected) in [
+            ("BlueZ daemon unavailable", true),
+            ("org.bluez", true),
+            ("No Bluetooth adapter detected", false),
+            ("dongles", false),
+        ] {
+            let matched = matches_search(&state, q);
+            state.search_query.replace_text(q);
+            let rendered = build(&state, &mut menu_layer);
+            assert_eq!(matched, expected, "unavailable matches_search(`{q}`)");
+            assert_eq!(
+                matched,
+                !rendered.is_empty(),
+                "unavailable parity mismatch for `{q}`"
+            );
+        }
+
+        state.bluetooth = BluetoothSnapshot {
+            available: true,
+            adapters: Vec::new(),
+            devices: Vec::new(),
+        };
+        for (q, expected) in [
+            ("No Bluetooth adapter detected", true),
+            ("dongles", true),
+            ("BlueZ daemon unavailable", false),
+            ("org.bluez", false),
+        ] {
+            let matched = matches_search(&state, q);
+            state.search_query.replace_text(q);
+            let rendered = build(&state, &mut menu_layer);
+            assert_eq!(matched, expected, "no-adapter matches_search(`{q}`)");
+            assert_eq!(
+                matched,
+                !rendered.is_empty(),
+                "no-adapter parity mismatch for `{q}`"
+            );
+        }
+    }
+
+    #[test]
+    fn search_parity_ignores_non_default_adapter_alias_and_path() {
+        let host: Arc<dyn KylverSettingsHost> = Arc::new(InMemorySettingsHost::new());
+        let mut state = SettingsState::new(host, SettingsPage::Bluetooth);
+        let default_alias = state
+            .bluetooth
+            .default_adapter()
+            .expect("default adapter present")
+            .alias
+            .clone();
+        state.bluetooth.adapters.push(BluetoothAdapter {
+            path: "/org/bluez/hci1".to_owned(),
+            alias: "USB-Dongle-Secondary".to_owned(),
+            powered: false,
+            discoverable: false,
+            discovering: false,
+        });
+        let mut menu_layer = Vec::new();
+
+        for q in ["USB-Dongle-Secondary", "/org/bluez/hci1"] {
+            let matched = matches_search(&state, q);
+            state.search_query.replace_text(q);
+            let rendered = build(&state, &mut menu_layer);
+            assert!(!matched, "non-default adapter query `{q}` must not match");
+            assert_eq!(
+                matched,
+                !rendered.is_empty(),
+                "multi-adapter parity mismatch for `{q}`"
+            );
+        }
+
+        let matched_default = matches_search(&state, &default_alias);
+        state.search_query.replace_text(&default_alias);
+        let rendered_default = build(&state, &mut menu_layer);
+        assert!(matched_default);
+        assert_eq!(matched_default, !rendered_default.is_empty());
     }
 
     #[test]

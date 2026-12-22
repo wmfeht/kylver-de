@@ -15,7 +15,135 @@ use crate::controls::{
     BadgeTone, ChoiceOption, ChoiceSpec, PickHandler, Range, RowSpec, badge_pill, choice_menu,
     group_card, keyed_number_stepper, option_row, segmented_toggles, slider_field_el, switch_row,
 };
+use crate::search::{SearchMeta, SearchQuery};
 use crate::state::SettingsState;
+
+const BAR_POSITION_META: SearchMeta = SearchMeta::new(
+    "bar-position",
+    "Edge position",
+    "Screen edge where the status bar attaches and reserves exclusive space.",
+    "bar position edge top bottom left right dock",
+);
+const BAR_BACKGROUND_META: SearchMeta = SearchMeta::new(
+    "bar-background",
+    "Background style",
+    "Choose solid opaque fill, frosted glassy bar, or fully transparent chrome.",
+    "bar background style opaque glassy transparent chrome",
+);
+const BAR_HEIGHT_SCALE_META: SearchMeta = SearchMeta::new(
+    "bar-height-scale",
+    "Bar height scale",
+    "Multiplier applied to the theme's base status bar height (0.50\u{2013}2.00\u{00D7}).",
+    "bar height scale thickness size multiplier",
+);
+const BAR_FLOATING_META: SearchMeta = SearchMeta::new(
+    "bar-floating",
+    "Floating bar",
+    "Detach the bar from the screen edge as a floating island with outer margins.",
+    "bar floating island mode detached",
+);
+const BAR_MARGIN_X_META: SearchMeta = SearchMeta::new(
+    "bar-floating-mx",
+    "Floating horizontal margin",
+    "Horizontal inset applied on both ends when floating mode is active (0\u{2013}48 px).",
+    "bar floating horizontal margin x spacing",
+);
+const BAR_MARGIN_Y_META: SearchMeta = SearchMeta::new(
+    "bar-floating-my",
+    "Floating vertical margin",
+    "Outer edge offset applied when floating mode is active (0\u{2013}32 px).",
+    "bar floating vertical margin y spacing",
+);
+const BAR_BORDER_META: SearchMeta = SearchMeta::new(
+    "bar-border",
+    "Bar border",
+    "Draw a 1px border along the bar's inner edge when docked, or all sides when floating.",
+    "bar border chrome edge outline",
+);
+const BAR_DECO_EFFECTS_META: SearchMeta = SearchMeta::new(
+    "bar-decoration-effects",
+    "Inherit decoration shadow & glow",
+    "Apply drop shadow and glow effects from the active window decoration pack to docked and floating bars.",
+    "bar decoration drop shadow glow effects inherit window pack chrome",
+);
+const BAR_VISIBLE_META: SearchMeta = SearchMeta::new(
+    "bar-visible",
+    "Show status bar",
+    "Toggle status bar visibility and exclusive-zone reservation across outputs.",
+    "show status bar visibility hide toggle",
+);
+const BAR_DISPLAY_MODE_META: SearchMeta = SearchMeta::new(
+    "bar-display-mode",
+    "Display on monitors",
+    "Show the status bar on every connected monitor, only the primary monitor, or a single selected display.",
+    "bar display displays monitors monitor all single primary specific output target screen multi-monitor",
+);
+const BAR_TARGET_MONITOR_META: SearchMeta = SearchMeta::new(
+    "bar-target-monitor",
+    "Target monitor",
+    "Specific output display connector for the status bar.",
+    "bar target monitor specific output display connector screen single primary",
+);
+const WORKSPACE_COUNT_META: SearchMeta = SearchMeta::new(
+    "bar-workspace-count",
+    "Workspaces",
+    "Number of workspace slots shown in the status bar and compositor workspace list (1\u{2013}10). Windows on higher workspaces remain accessible.",
+    "workspaces workspace count slots number bar strip overview",
+);
+const WORKSPACE_SWITCH_META: SearchMeta = SearchMeta::new(
+    "bar-workspace-switching",
+    "Link workspaces across monitors",
+    "When enabled, switching workspaces moves all independent monitors to the same index together.",
+    "workspaces workspace switching linked independent monitor per-monitor sync",
+);
+const SHOW_CLOCK_META: SearchMeta = SearchMeta::new(
+    "bar-show-clock",
+    "Show center clock",
+    "Display the live time and date widget in the bar's center section.",
+    "show center clock time date",
+);
+const SHOW_TITLE_META: SearchMeta = SearchMeta::new(
+    "bar-show-window-title",
+    "Show focused window title",
+    "Display the active window's title beside workspaces in the status bar.",
+    "show focused window title app",
+);
+const FULLSCREEN_PASSTHROUGH_META: SearchMeta = SearchMeta::new(
+    "bar-fullscreen-passthrough",
+    "Fullscreen click passthrough",
+    "Forward pointer input through the bar region while a fullscreen window is active.",
+    "fullscreen click passthrough pointer input",
+);
+const DISPLAY_CUTOUTS_META: SearchMeta = SearchMeta::new(
+    "bar-display-cutouts",
+    "Adapt for display cutouts",
+    "Automatically adjust bar height and center alignment around display notches.",
+    "adapt display cutouts notch camera height",
+);
+
+const OPTION_METAS: &[SearchMeta] = &[
+    BAR_POSITION_META,
+    BAR_BACKGROUND_META,
+    BAR_HEIGHT_SCALE_META,
+    BAR_FLOATING_META,
+    BAR_MARGIN_X_META,
+    BAR_MARGIN_Y_META,
+    BAR_BORDER_META,
+    BAR_DECO_EFFECTS_META,
+    BAR_VISIBLE_META,
+    BAR_DISPLAY_MODE_META,
+    BAR_TARGET_MONITOR_META,
+    WORKSPACE_COUNT_META,
+    WORKSPACE_SWITCH_META,
+    SHOW_CLOCK_META,
+    SHOW_TITLE_META,
+    FULLSCREEN_PASSTHROUGH_META,
+    DISPLAY_CUTOUTS_META,
+];
+
+pub(super) fn matches_query(state: &SettingsState, query: &SearchQuery) -> bool {
+    OPTION_METAS.iter().any(|meta| meta.matches(query)) || output_matches(state, query)
+}
 
 use super::{apply_bar_height_scale, output_matches};
 
@@ -38,12 +166,12 @@ fn choices<T: Copy + PartialEq + 'static>(
 pub(super) fn placement_section(
     state: &SettingsState,
     look: &KylverLook,
-    matches: &impl Fn(&str) -> bool,
+    query: &SearchQuery,
 ) -> Option<El> {
     let mut rows = Vec::new();
     let bar = &state.shell_config.bar;
 
-    if matches("bar position edge top bottom left right dock") {
+    if BAR_POSITION_META.matches(query) {
         let pos = bar.position;
         let control = segmented_toggles(
             look,
@@ -61,16 +189,12 @@ pub(super) fn placement_section(
         );
         rows.push(Some(option_row(
             look,
-            RowSpec::new(
-                "bar-position",
-                "Edge position",
-                "Screen edge where the status bar attaches and reserves exclusive space.",
-            ),
+            BAR_POSITION_META.row_spec(),
             control,
         )));
     }
 
-    if matches("bar background style opaque glassy transparent chrome") {
+    if BAR_BACKGROUND_META.matches(query) {
         let bg = bar.background;
         let control = segmented_toggles(
             look,
@@ -87,25 +211,21 @@ pub(super) fn placement_section(
         );
         rows.push(Some(option_row(
             look,
-            RowSpec::new(
-                "bar-background",
-                "Background style",
-                "Choose solid opaque fill, frosted glassy bar, or fully transparent chrome.",
-            ),
+            BAR_BACKGROUND_META.row_spec(),
             control,
         )));
     }
 
-    size_rows(state, matches, &mut rows);
-    margin_rows(state, matches, &mut rows);
-    decoration_rows(state, matches, &mut rows);
+    size_rows(state, query, &mut rows);
+    margin_rows(state, query, &mut rows);
+    decoration_rows(state, query, &mut rows);
     group_card(look, rows)
 }
 
-fn size_rows(state: &SettingsState, matches: &impl Fn(&str) -> bool, rows: &mut Vec<Option<El>>) {
+fn size_rows(state: &SettingsState, query: &SearchQuery, rows: &mut Vec<Option<El>>) {
     let look = &state.look;
     let bar = &state.shell_config.bar;
-    if matches("bar height scale thickness size multiplier") {
+    if BAR_HEIGHT_SCALE_META.matches(query) {
         let slider = slider_field_el(
             state,
             look,
@@ -119,23 +239,15 @@ fn size_rows(state: &SettingsState, matches: &impl Fn(&str) -> bool, rows: &mut 
         );
         rows.push(Some(option_row(
             look,
-            RowSpec::new(
-                "bar-height-scale",
-                "Bar height scale",
-                "Multiplier applied to the theme's base status bar height (0.50–2.00×).",
-            ),
+            BAR_HEIGHT_SCALE_META.row_spec(),
             slider,
         )));
     }
 
-    if matches("bar floating island mode detached") {
+    if BAR_FLOATING_META.matches(query) {
         rows.push(Some(switch_row(
             look,
-            RowSpec::new(
-                "bar-floating",
-                "Floating bar",
-                "Detach the bar from the screen edge as a floating island with outer margins.",
-            ),
+            BAR_FLOATING_META.row_spec(),
             bar.floating,
             |s, on, _| {
                 s.update_shell_config(|cfg| cfg.bar.floating = on);
@@ -144,10 +256,10 @@ fn size_rows(state: &SettingsState, matches: &impl Fn(&str) -> bool, rows: &mut 
     }
 }
 
-fn margin_rows(state: &SettingsState, matches: &impl Fn(&str) -> bool, rows: &mut Vec<Option<El>>) {
+fn margin_rows(state: &SettingsState, query: &SearchQuery, rows: &mut Vec<Option<El>>) {
     let look = &state.look;
     let bar = &state.shell_config.bar;
-    if matches("bar floating horizontal margin x spacing") {
+    if BAR_MARGIN_X_META.matches(query) {
         let disabled = !bar.floating;
         let ctrl = keyed_number_stepper(
             look,
@@ -163,18 +275,12 @@ fn margin_rows(state: &SettingsState, matches: &impl Fn(&str) -> bool, rows: &mu
         );
         rows.push(Some(option_row(
             look,
-            RowSpec::new(
-                "bar-floating-mx",
-                "Floating horizontal margin",
-                "Horizontal inset applied on both ends when floating mode is active (0–48 px).",
-            )
-            .indented()
-            .disabled(disabled),
+            BAR_MARGIN_X_META.row_spec().indented().disabled(disabled),
             ctrl,
         )));
     }
 
-    if matches("bar floating vertical margin y spacing") {
+    if BAR_MARGIN_Y_META.matches(query) {
         let disabled = !bar.floating;
         let ctrl = keyed_number_stepper(
             look,
@@ -190,32 +296,18 @@ fn margin_rows(state: &SettingsState, matches: &impl Fn(&str) -> bool, rows: &mu
         );
         rows.push(Some(option_row(
             look,
-            RowSpec::new(
-                "bar-floating-my",
-                "Floating vertical margin",
-                "Outer edge offset applied when floating mode is active (0–32 px).",
-            )
-            .indented()
-            .disabled(disabled),
+            BAR_MARGIN_Y_META.row_spec().indented().disabled(disabled),
             ctrl,
         )));
     }
 }
 
-fn decoration_rows(
-    state: &SettingsState,
-    matches: &impl Fn(&str) -> bool,
-    rows: &mut Vec<Option<El>>,
-) {
+fn decoration_rows(state: &SettingsState, query: &SearchQuery, rows: &mut Vec<Option<El>>) {
     let look = &state.look;
-    if matches("bar border chrome edge outline") {
+    if BAR_BORDER_META.matches(query) {
         rows.push(Some(switch_row(
             look,
-            RowSpec::new(
-                "bar-border",
-                "Bar border",
-                "Draw a 1px border along the bar's inner edge when docked, or all sides when floating.",
-            ),
+            BAR_BORDER_META.row_spec(),
             state.theme_snapshot.tokens.effects.bar_border,
             |s, on, _| {
                 s.patch_effects(SurfaceEffectsOverride {
@@ -226,14 +318,10 @@ fn decoration_rows(
         )));
     }
 
-    if matches("bar decoration drop shadow glow effects inherit window pack chrome") {
+    if BAR_DECO_EFFECTS_META.matches(query) {
         rows.push(Some(switch_row(
             look,
-            RowSpec::new(
-                "bar-decoration-effects",
-                "Inherit decoration shadow & glow",
-                "Apply drop shadow and glow effects from the active window decoration pack to docked and floating bars.",
-            ),
+            BAR_DECO_EFFECTS_META.row_spec(),
             state.theme_snapshot.tokens.effects.bar_decoration_effects,
             |s, on, _| {
                 s.patch_effects(SurfaceEffectsOverride {
@@ -256,30 +344,23 @@ fn format_output_choice_label(connector: &str, is_primary: bool, enabled: bool) 
 
 pub(super) fn behavior_section(
     state: &SettingsState,
-    matches: &impl Fn(&str) -> bool,
-    needle: &str,
+    query: &SearchQuery,
     menu_layer: &mut Vec<El>,
 ) -> Option<El> {
     let mut rows = Vec::new();
     let look = &state.look;
     let bar = &state.shell_config.bar;
 
-    if matches("show status bar visibility hide toggle") {
+    if BAR_VISIBLE_META.matches(query) {
         rows.push(Some(switch_row(
             look,
-            RowSpec::new(
-                "bar-visible",
-                "Show status bar",
-                "Toggle status bar visibility and exclusive-zone reservation across outputs.",
-            ),
+            BAR_VISIBLE_META.row_spec(),
             !state.diagnostics.bar_hidden,
             |s, visible, _| s.set_bar_visible(visible),
         )));
     }
 
-    if matches(
-        "bar display displays monitors monitor all single primary specific output target screen multi-monitor",
-    ) {
+    if BAR_DISPLAY_MODE_META.matches(query) {
         let mode = bar.display_mode;
         let control = segmented_toggles(
             look,
@@ -296,46 +377,32 @@ pub(super) fn behavior_section(
         );
         rows.push(Some(option_row(
             look,
-            RowSpec::new(
-                "bar-display-mode",
-                "Display on monitors",
-                "Show the status bar on every connected monitor, only the primary monitor, or a single selected display.",
-            ),
+            BAR_DISPLAY_MODE_META.row_spec(),
             control,
         )));
     }
 
-    let output_matches_needle = !needle.is_empty() && output_matches(state, needle);
-    if output_matches_needle
-        || matches("bar target monitor specific output display connector screen single primary")
-    {
+    let output_matches_query = !query.is_empty() && output_matches(state, query);
+    if output_matches_query || BAR_TARGET_MONITOR_META.matches(query) {
         rows.push(Some(target_monitor(state, menu_layer)));
     }
-    if matches("workspaces workspace count slots number bar strip overview") {
+    if WORKSPACE_COUNT_META.matches(query) {
         rows.push(Some(workspace_count(state)));
     }
-    if matches("workspaces workspace switching linked independent monitor per-monitor sync") {
+    if WORKSPACE_SWITCH_META.matches(query) {
         rows.push(Some(workspace_switching(state)));
     }
-    behavior_toggles(state, matches, &mut rows);
+    behavior_toggles(state, query, &mut rows);
     group_card(look, rows)
 }
 
-fn behavior_toggles(
-    state: &SettingsState,
-    matches: &impl Fn(&str) -> bool,
-    rows: &mut Vec<Option<El>>,
-) {
+fn behavior_toggles(state: &SettingsState, query: &SearchQuery, rows: &mut Vec<Option<El>>) {
     let look = &state.look;
     let bar = &state.shell_config.bar;
-    if matches("show center clock time date") {
+    if SHOW_CLOCK_META.matches(query) {
         rows.push(Some(switch_row(
             look,
-            RowSpec::new(
-                "bar-show-clock",
-                "Show center clock",
-                "Display the live time and date widget in the bar's center section.",
-            ),
+            SHOW_CLOCK_META.row_spec(),
             bar.show_clock,
             |s, on, _| {
                 s.update_shell_config(|cfg| cfg.bar.show_clock = on);
@@ -343,14 +410,10 @@ fn behavior_toggles(
         )));
     }
 
-    if matches("show focused window title app") {
+    if SHOW_TITLE_META.matches(query) {
         rows.push(Some(switch_row(
             look,
-            RowSpec::new(
-                "bar-show-window-title",
-                "Show focused window title",
-                "Display the active window's title beside workspaces in the status bar.",
-            ),
+            SHOW_TITLE_META.row_spec(),
             bar.show_window_title,
             |s, on, _| {
                 s.update_shell_config(|cfg| cfg.bar.show_window_title = on);
@@ -358,14 +421,10 @@ fn behavior_toggles(
         )));
     }
 
-    if matches("fullscreen click passthrough pointer input") {
+    if FULLSCREEN_PASSTHROUGH_META.matches(query) {
         rows.push(Some(switch_row(
             look,
-            RowSpec::new(
-                "bar-fullscreen-passthrough",
-                "Fullscreen click passthrough",
-                "Forward pointer input through the bar region while a fullscreen window is active.",
-            ),
+            FULLSCREEN_PASSTHROUGH_META.row_spec(),
             bar.fullscreen_passthrough,
             |s, on, _| {
                 s.update_shell_config(|cfg| cfg.bar.fullscreen_passthrough = on);
@@ -373,14 +432,10 @@ fn behavior_toggles(
         )));
     }
 
-    if matches("adapt display cutouts notch camera height") {
+    if DISPLAY_CUTOUTS_META.matches(query) {
         rows.push(Some(switch_row(
             look,
-            RowSpec::new(
-                "bar-display-cutouts",
-                "Adapt for display cutouts",
-                "Automatically adjust bar height and center alignment around display notches.",
-            ),
+            DISPLAY_CUTOUTS_META.row_spec(),
             bar.display_cutouts_enabled,
             |s, on, _| {
                 s.update_shell_config(|cfg| cfg.bar.display_cutouts_enabled = on);
@@ -409,15 +464,12 @@ fn workspace_count(state: &SettingsState) -> El {
         },
     );
     option_row(
-            look,
-            RowSpec::new(
-                "bar-workspace-count",
-                "Workspaces",
-                "Number of workspace slots shown in the status bar and compositor workspace list (1–10). Windows on higher workspaces remain accessible.",
-            )
+        look,
+        WORKSPACE_COUNT_META
+            .row_spec()
             .overridden(count != DEFAULT_WORKSPACE_COUNT),
-            ctrl,
-        )
+        ctrl,
+    )
 }
 
 fn workspace_switching(state: &SettingsState) -> El {
@@ -426,12 +478,7 @@ fn workspace_switching(state: &SettingsState) -> El {
         state.shell_config.workspace_switching == kylver_services::WorkspaceSwitchingMode::Linked;
     switch_row(
         look,
-        RowSpec::new(
-            "bar-workspace-switching",
-            "Link workspaces across monitors",
-            "When enabled, switching workspaces moves all independent monitors to the same index together.",
-        )
-        .overridden(linked),
+        WORKSPACE_SWITCH_META.row_spec().overridden(linked),
         linked,
         |s, on, _| {
             let mode = if on {

@@ -24,6 +24,7 @@ use crate::controls::{
     panel_border, row_desc_font, row_title_font, section_heading_font, segmented_toggles_owned,
     small_medium_font, switch_row,
 };
+use crate::search::SearchQuery;
 use crate::state::SettingsState;
 
 /// Owner target receiving mutations dispatched from a shared RuneShell schema form.
@@ -95,32 +96,38 @@ impl SchemaFormTarget {
     }
 }
 
-/// Returns `true` if `needle` (already lowercased) matches any field key, label, description, or
-/// section title in `schema`.
+/// Returns `true` if `query` matches any field key, label, description, or section title in
+/// `schema`.
 #[must_use]
-pub fn schema_matches_search(schema: &[SettingFieldSchema], needle: &str) -> bool {
-    if needle.is_empty() {
+pub fn schema_matches_query(schema: &[SettingFieldSchema], query: &SearchQuery) -> bool {
+    if query.is_empty() {
         return true;
     }
-    schema
-        .iter()
-        .any(|field| field_matches_needle(field, needle))
+    schema.iter().any(|field| field_matches_query(field, query))
 }
 
-/// Returns `true` if `needle` (already lowercased) matches a single [`SettingFieldSchema`].
+/// Returns `true` if `query` matches a single [`SettingFieldSchema`].
+#[must_use]
+pub fn field_matches_query(field: &SettingFieldSchema, query: &SearchQuery) -> bool {
+    query.matches_fields(&[
+        &field.key,
+        &field.label,
+        field.description.as_deref().unwrap_or(""),
+        field.section.as_deref().unwrap_or(""),
+    ])
+}
+
+/// Returns `true` if `needle` matches any field key, label, description, or section title in
+/// `schema`.
+#[must_use]
+pub fn schema_matches_search(schema: &[SettingFieldSchema], needle: &str) -> bool {
+    schema_matches_query(schema, &SearchQuery::parse(needle))
+}
+
+/// Returns `true` if `needle` matches a single [`SettingFieldSchema`].
 #[must_use]
 pub fn field_matches_needle(field: &SettingFieldSchema, needle: &str) -> bool {
-    needle.is_empty()
-        || field.key.to_ascii_lowercase().contains(needle)
-        || field.label.to_ascii_lowercase().contains(needle)
-        || field
-            .description
-            .as_deref()
-            .is_some_and(|d| d.to_ascii_lowercase().contains(needle))
-        || field
-            .section
-            .as_deref()
-            .is_some_and(|s| s.to_ascii_lowercase().contains(needle))
+    field_matches_query(field, &SearchQuery::parse(needle))
 }
 
 /// Builds card-ready rows for `fields`, grouping named `section` fields in first-seen section

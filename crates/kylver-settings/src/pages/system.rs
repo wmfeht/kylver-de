@@ -14,32 +14,66 @@ use crate::controls::{
     keyed_apply_text_field, middle_truncate, mono_font, option_row, panel_border, section_heading,
     small_medium_font,
 };
+use crate::search::{SearchMeta, SearchQuery};
 use crate::state::{SettingsPage, SettingsState};
 
 /// Searchable keywords for global settings search across the System & Integrations page.
 pub const SEARCH_KEYWORDS: &str = "system integrations quick jump power button lock startup autostart battery idle screensaver dim brightness dpms suspend sleep lid vt media keys editor visual xdg-open compositor ipc socket connected offline portal xdg desktop dark light accent session wayland env";
 
-/// Returns `true` if `needle` (already lowercased) matches any setting or live diagnostic on this
-/// page.
+const JUMP_POWER_LOCK_META: SearchMeta = SearchMeta::new(
+    "system-quick-jump-power-lock",
+    "Power & Lock",
+    "Configure power profiles, battery health, lid and power button actions, idle timeouts, and lock screen.",
+    "system integrations quick jump power button lock battery idle screensaver dim brightness dpms suspend sleep lid vt media keys",
+);
+const JUMP_STARTUP_META: SearchMeta = SearchMeta::new(
+    "system-quick-jump-startup",
+    "Startup Apps",
+    "Manage XDG autostart applications launched automatically when you sign in.",
+    "system integrations quick jump startup autostart apps login xdg",
+);
+const PREFERRED_EDITOR_META: SearchMeta = SearchMeta::new(
+    "system-preferred-editor",
+    "Preferred text editor",
+    "Command used when opening .toml or .luau files from Settings. Leave blank for automatic detection.",
+    "system integrations preferred text editor visual xdg-open code nvim zed detected",
+);
+const IPC_META: SearchMeta = SearchMeta::new(
+    "system-compositor-ipc",
+    "Compositor IPC socket",
+    "Live control socket used for theme, layout, decoration, workflow, and shell synchronization.",
+    "compositor ipc socket path connected offline kylver",
+);
+const PORTAL_META: SearchMeta = SearchMeta::new(
+    "system-portal-sync",
+    "XDG Desktop Portal sync",
+    "Mirrors Kylver's active polarity and accent color to org.freedesktop.portal.Settings.",
+    "xdg desktop portal sync polarity dark light accent color scheme",
+);
+const SESSION_ENV_META: SearchMeta = SearchMeta::new(
+    "system-session-env",
+    "Session environment",
+    "Read-only desktop session variables exported to portals and Wayland clients.",
+    "system integrations session environment wayland desktop xdg env",
+);
+
 #[must_use]
 pub fn matches_search(state: &SettingsState, needle: &str) -> bool {
-    needle.is_empty()
-        || SEARCH_KEYWORDS.contains(needle)
-        || state
-            .diagnostics
-            .detected_editor
-            .to_ascii_lowercase()
-            .contains(needle)
-        || state
-            .diagnostics
-            .socket_path
-            .to_ascii_lowercase()
-            .contains(needle)
-        || state
-            .diagnostics
-            .portal_accent_hex
-            .to_ascii_lowercase()
-            .contains(needle)
+    matches_query(state, &SearchQuery::parse(needle))
+}
+
+#[must_use]
+pub fn matches_query(state: &SettingsState, query: &SearchQuery) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+    let diag = &state.diagnostics;
+    JUMP_POWER_LOCK_META.matches(query)
+        || JUMP_STARTUP_META.matches(query)
+        || PREFERRED_EDITOR_META.matches_with(query, &[&diag.detected_editor])
+        || IPC_META.matches_with(query, &[&diag.socket_path])
+        || PORTAL_META.matches_with(query, &[&diag.portal_accent_hex])
+        || SESSION_ENV_META.matches(query)
 }
 
 /// Formats an optional session environment variable value, returning `"Not set"` when absent or
@@ -64,23 +98,21 @@ pub fn read_session_environment() -> (String, String) {
     )
 }
 
-/// Builds all visible System & Integrations page sections filtered by `state.search_query`.
 #[must_use]
 pub fn build(state: &SettingsState) -> Vec<El> {
     let look = &state.look;
-    let needle = state.search_query.text.trim().to_ascii_lowercase();
-    let matches = |keywords: &str| needle.is_empty() || keywords.contains(&needle);
+    let query = SearchQuery::parse(&state.search_query.text);
 
     let mut out = Vec::new();
     let mut first = true;
 
-    if let Some(card) = quick_jump_section(look, &matches) {
+    if let Some(card) = quick_jump_section(look, &query) {
         out.push(section_heading(look, "QUICK JUMP", first));
         first = false;
         out.push(card);
     }
 
-    if let Some(card) = editor_integrations_section(state, look, &needle, &matches) {
+    if let Some(card) = editor_integrations_section(state, look, &query) {
         out.push(section_heading(look, "EDITOR & INTEGRATIONS", first));
         out.push(card);
     }
@@ -88,12 +120,10 @@ pub fn build(state: &SettingsState) -> Vec<El> {
     out
 }
 
-fn quick_jump_section(look: &KylverLook, matches: &impl Fn(&str) -> bool) -> Option<El> {
+fn quick_jump_section(look: &KylverLook, query: &SearchQuery) -> Option<El> {
     let mut rows = Vec::new();
 
-    if matches(
-        "system integrations quick jump power button lock battery idle screensaver dim brightness dpms suspend sleep lid vt media keys",
-    ) {
+    if JUMP_POWER_LOCK_META.matches(query) {
         let btn = action_button(
             look,
             "system-jump-power-lock".to_owned(),
@@ -103,18 +133,10 @@ fn quick_jump_section(look: &KylverLook, matches: &impl Fn(&str) -> bool) -> Opt
             false,
             |s, _| s.navigate_to(SettingsPage::PowerLock),
         );
-        rows.push(Some(option_row(
-            look,
-            RowSpec::new(
-                "system-quick-jump-power-lock",
-                "Power & Lock",
-                "Configure power profiles, battery health, lid and power button actions, idle timeouts, and lock screen.",
-            ),
-            btn,
-        )));
+        rows.push(Some(option_row(look, JUMP_POWER_LOCK_META.row_spec(), btn)));
     }
 
-    if matches("system integrations quick jump startup autostart apps login xdg") {
+    if JUMP_STARTUP_META.matches(query) {
         let btn = action_button(
             look,
             "system-jump-startup".to_owned(),
@@ -124,15 +146,7 @@ fn quick_jump_section(look: &KylverLook, matches: &impl Fn(&str) -> bool) -> Opt
             false,
             |s, _| s.navigate_to(SettingsPage::Startup),
         );
-        rows.push(Some(option_row(
-            look,
-            RowSpec::new(
-                "system-quick-jump-startup",
-                "Startup Apps",
-                "Manage XDG autostart applications launched automatically when you sign in.",
-            ),
-            btn,
-        )));
+        rows.push(Some(option_row(look, JUMP_STARTUP_META.row_spec(), btn)));
     }
 
     group_card(look, rows)
@@ -141,33 +155,20 @@ fn quick_jump_section(look: &KylverLook, matches: &impl Fn(&str) -> bool) -> Opt
 fn editor_integrations_section(
     state: &SettingsState,
     look: &KylverLook,
-    needle: &str,
-    matches: &impl Fn(&str) -> bool,
+    query: &SearchQuery,
 ) -> Option<El> {
     let mut rows = Vec::new();
     let diag = &state.diagnostics;
-    let matches_value = |keywords: &str, value: &str| {
-        matches(keywords) || (!needle.is_empty() && value.to_ascii_lowercase().contains(needle))
-    };
-    if matches_value(
-        "system integrations preferred text editor visual xdg-open code nvim zed detected",
-        &diag.detected_editor,
-    ) {
+    if PREFERRED_EDITOR_META.matches_with(query, &[&diag.detected_editor]) {
         rows.push(Some(preferred_editor_row(state)));
     }
-    if matches_value(
-        "compositor ipc socket path connected offline kylver",
-        &diag.socket_path,
-    ) {
+    if IPC_META.matches_with(query, &[&diag.socket_path]) {
         rows.push(Some(ipc_row(state)));
     }
-    if matches_value(
-        "xdg desktop portal sync polarity dark light accent color scheme",
-        &diag.portal_accent_hex,
-    ) {
+    if PORTAL_META.matches_with(query, &[&diag.portal_accent_hex]) {
         rows.push(Some(portal_row(state)));
     }
-    if matches("system integrations session environment wayland desktop xdg env") {
+    if SESSION_ENV_META.matches(query) {
         rows.push(Some(session_environment_row(look)));
     }
     group_card(look, rows)

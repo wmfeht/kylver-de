@@ -19,49 +19,78 @@ use crate::controls::{
 };
 use crate::host::{ExtensionHealth, ExtensionSettingsDescriptor, format_theme_display_name};
 use crate::schema_form::{
-    SchemaFormTarget, build_schema_rows, field_matches_needle, schema_matches_search,
+    SchemaFormTarget, build_schema_rows, field_matches_query, schema_matches_query,
 };
+use crate::search::{SearchMeta, SearchQuery};
 use crate::state::SettingsState;
 
 /// Searchable keywords for global settings search across the Extensions & Scripts page.
 pub const SEARCH_KEYWORDS: &str = "extensions scripts luau plugins layouts decorations master dwindle scroll floating reload edit schema settings error traceback";
 
-/// Returns `true` if `needle` (already lowercased) matches any script, layout, decoration,
-/// extension, or schema field on this page.
+const WINDOW_LAYOUTS_META: SearchMeta = SearchMeta::new(
+    "extensions-window-layouts",
+    "Window Layouts",
+    "Select the active workspace tiling algorithm or edit its layout.luau script.",
+    "programmatic luau scripts window layout layouts tiling master dwindle scroll floating folder edit active layout open layouts folder extensions scripts",
+);
+const WINDOW_DECORATIONS_META: SearchMeta = SearchMeta::new(
+    "extensions-window-decorations",
+    "Window Decorations",
+    "Switch native Rune SSD decoration packs or edit decoration.luau directly.",
+    "programmatic luau scripts window decorations pack chrome ssd reload edit active pack decoration.luau",
+);
+const EXTENSIONS_LIST_META: SearchMeta = SearchMeta::new(
+    "extensions-list",
+    "Installed Shell Extensions",
+    "No shell extensions found. Place Luau extensions in ~/.config/kylver/extensions/ to extend the desktop.",
+    "installed shell extensions plugins luau enable disable reload error traceback schema settings",
+);
+
 #[must_use]
 pub fn matches_search(state: &SettingsState, needle: &str) -> bool {
-    if needle.is_empty() || SEARCH_KEYWORDS.contains(needle) {
-        return true;
-    }
-    if layout_matches(state, needle) || decoration_matches(state, needle) {
-        return true;
-    }
-    state
-        .extensions
-        .iter()
-        .any(|ext| extension_matches(ext, needle))
+    matches_query(state, &SearchQuery::parse(needle))
 }
 
-fn layout_matches(state: &SettingsState, needle: &str) -> bool {
-    state
-        .diagnostics
-        .available_layouts
-        .iter()
-        .any(|l| l.to_ascii_lowercase().contains(needle))
+#[must_use]
+pub fn matches_query(state: &SettingsState, query: &SearchQuery) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+    if layout_matches(state, query) || decoration_matches(state, query) {
+        return true;
+    }
+    EXTENSIONS_LIST_META.matches(query)
+        || state
+            .extensions
+            .iter()
+            .any(|ext| extension_matches(ext, query))
 }
 
-fn decoration_matches(state: &SettingsState, needle: &str) -> bool {
-    state.decorations.iter().any(|d| {
-        d.id.to_ascii_lowercase().contains(needle) || d.name.to_ascii_lowercase().contains(needle)
+fn layout_matches(state: &SettingsState, query: &SearchQuery) -> bool {
+    let active_id = state.diagnostics.active_layout.as_str();
+    let active_label = format_layout_label(active_id);
+    if WINDOW_LAYOUTS_META.matches_with(query, &[active_id, &active_label]) {
+        return true;
+    }
+    state.diagnostics.available_layouts.iter().any(|id| {
+        let label = format_layout_label(id);
+        WINDOW_LAYOUTS_META.matches_with(query, &[id.as_str(), &label])
     })
 }
 
-fn extension_matches(ext: &ExtensionSettingsDescriptor, needle: &str) -> bool {
-    needle.is_empty()
-        || [&ext.id, &ext.name, &ext.description]
-            .into_iter()
-            .any(|field| field.to_ascii_lowercase().contains(needle))
-        || schema_matches_search(&ext.settings_schema, needle)
+fn decoration_matches(state: &SettingsState, query: &SearchQuery) -> bool {
+    if WINDOW_DECORATIONS_META.matches(query) {
+        return true;
+    }
+    state
+        .decorations
+        .iter()
+        .any(|d| WINDOW_DECORATIONS_META.matches_with(query, &[&d.id, &d.name]))
+}
+
+fn extension_matches(ext: &ExtensionSettingsDescriptor, query: &SearchQuery) -> bool {
+    query.matches_fields(&[&ext.id, &ext.name, &ext.description])
+        || schema_matches_query(&ext.settings_schema, query)
 }
 
 /// Resolves the safe copy-on-edit [`EditorTarget`] for a shell extension's entry `.luau` script.
@@ -101,23 +130,19 @@ pub fn extension_editor_target(
     EditorTarget::File(state.diagnostics.extensions_dir.join(&ext.id).join(entry))
 }
 
-/// Builds all visible Extensions & Scripts page sections filtered by `state.search_query`.
 #[must_use]
 pub fn build(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
     let look = &state.look;
-    let needle = state.search_query.text.trim().to_ascii_lowercase();
-    let matches = |keywords: &str| needle.is_empty() || keywords.contains(&needle);
+    let query = SearchQuery::parse(&state.search_query.text);
 
     let mut out = Vec::new();
-    if let Some(card) = scripts_section(state, &needle, &matches, menu_layer) {
+    if let Some(card) = scripts_section(state, &query, menu_layer) {
         out.push(section_heading(look, "PROGRAMMATIC LUAU SCRIPTS", true).key("scripts-heading"));
         out.push(card.key("scripts-card"));
     }
 
-    let ext_list_matches = matches(
-        "installed shell extensions plugins luau enable disable reload error traceback schema settings",
-    );
-    if let Some(card) = extensions_list_section(state, ext_list_matches, &needle, menu_layer) {
+    let ext_list_matches = EXTENSIONS_LIST_META.matches(&query);
+    if let Some(card) = extensions_list_section(state, ext_list_matches, &query, menu_layer) {
         out.push(
             section_heading(look, "INSTALLED SHELL EXTENSIONS", out.is_empty())
                 .key("extensions-heading"),
@@ -130,20 +155,15 @@ pub fn build(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
 
 fn scripts_section(
     state: &SettingsState,
-    needle: &str,
-    matches: &impl Fn(&str) -> bool,
+    query: &SearchQuery,
     menu_layer: &mut Vec<El>,
 ) -> Option<El> {
     let mut rows = Vec::new();
 
-    if matches("programmatic luau scripts window layouts master dwindle scroll floating folder")
-        || layout_matches(state, needle)
-    {
+    if layout_matches(state, query) {
         rows.push(Some(layout_row(state, menu_layer)));
     }
-    if matches("programmatic luau scripts window decorations pack chrome ssd reload")
-        || decoration_matches(state, needle)
-    {
+    if decoration_matches(state, query) {
         rows.push(Some(decoration_row(state, menu_layer)));
     }
     group_card(&state.look, rows)
@@ -238,15 +258,7 @@ fn layout_row(state: &SettingsState, menu_layer: &mut Vec<El>) -> El {
         .child(edit_btn)
         .child(folder_btn);
 
-    option_row(
-        look,
-        RowSpec::new(
-            "extensions-window-layouts",
-            "Window Layouts",
-            "Select the active workspace tiling algorithm or edit its layout.luau script.",
-        ),
-        controls,
-    )
+    option_row(look, WINDOW_LAYOUTS_META.row_spec(), controls)
 }
 
 fn decoration_picker(state: &SettingsState, menu_layer: &mut Vec<El>) -> (El, EditorTarget) {
@@ -332,28 +344,20 @@ fn decoration_row(state: &SettingsState, menu_layer: &mut Vec<El>) -> El {
         .child(edit_btn)
         .child(reload_btn);
 
-    option_row(
-        look,
-        RowSpec::new(
-            "extensions-window-decorations",
-            "Window Decorations",
-            "Switch native Rune SSD decoration packs or edit decoration.luau directly.",
-        ),
-        controls,
-    )
+    option_row(look, WINDOW_DECORATIONS_META.row_spec(), controls)
 }
 
 fn extensions_list_section(
     state: &SettingsState,
     list_matches: bool,
-    needle: &str,
+    query: &SearchQuery,
     menu_layer: &mut Vec<El>,
 ) -> Option<El> {
     let look = &state.look;
     let extensions: Vec<_> = state
         .extensions
         .iter()
-        .filter(|ext| list_matches || extension_matches(ext, needle))
+        .filter(|ext| list_matches || extension_matches(ext, query))
         .collect();
     if !list_matches && extensions.is_empty() {
         return None;
@@ -383,7 +387,8 @@ fn extensions_list_section(
         &state.search_query,
         state.collapsed_extension_search,
     );
-    let filter = if list_matches { "" } else { needle };
+    let empty_query = SearchQuery::default();
+    let filter = if list_matches { &empty_query } else { query };
     let rows = extensions
         .into_iter()
         .map(|ext| {
@@ -541,7 +546,7 @@ fn extension_row(
 fn settings_card(
     state: &SettingsState,
     ext: &ExtensionSettingsDescriptor,
-    needle: &str,
+    query: &SearchQuery,
     menu_layer: &mut Vec<El>,
 ) -> Option<El> {
     let look = &state.look;
@@ -570,14 +575,12 @@ fn settings_card(
         );
     }
 
-    let ext_matches = needle.is_empty()
-        || ext.name.to_ascii_lowercase().contains(needle)
-        || ext.id.to_ascii_lowercase().contains(needle)
-        || ext.description.to_ascii_lowercase().contains(needle);
+    let ext_matches =
+        query.is_empty() || query.matches_fields(&[&ext.name, &ext.id, &ext.description]);
     let visible_fields: Vec<&SettingFieldSchema> = ext
         .settings_schema
         .iter()
-        .filter(|field| ext_matches || field_matches_needle(field, needle))
+        .filter(|field| ext_matches || field_matches_query(field, query))
         .collect();
 
     let target = SchemaFormTarget::Extension(ext.id.clone());
