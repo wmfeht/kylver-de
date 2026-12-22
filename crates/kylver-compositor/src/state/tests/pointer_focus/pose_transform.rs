@@ -35,9 +35,14 @@ function TestPose.init_workspace(_ctx)
 		width = 400,
 		height = 300,
 		scale = 0.35,
+		scale_x = 1.0,
+		scale_y = 1.0,
 		anchor_x = 0.5,
 		anchor_y = 0.5,
 		rotation = 0.0,
+		rotate_x = 0.0,
+		rotate_y = 0.0,
+		perspective = 0.0,
 		decorations = "none",
 	}
 end
@@ -51,9 +56,14 @@ function TestPose.on_command(state, command, args, _ctx)
 	if type(args.width) == "number" then state.width = args.width end
 	if type(args.height) == "number" then state.height = args.height end
 	if type(args.scale) == "number" then state.scale = args.scale end
+	if type(args.scale_x) == "number" then state.scale_x = args.scale_x end
+	if type(args.scale_y) == "number" then state.scale_y = args.scale_y end
 	if type(args.anchor_x) == "number" then state.anchor_x = args.anchor_x end
 	if type(args.anchor_y) == "number" then state.anchor_y = args.anchor_y end
 	if type(args.rotation) == "number" then state.rotation = args.rotation end
+	if type(args.rotate_x) == "number" then state.rotate_x = args.rotate_x end
+	if type(args.rotate_y) == "number" then state.rotate_y = args.rotate_y end
+	if type(args.perspective) == "number" then state.perspective = args.perspective end
 	if type(args.decorations) == "string" then state.decorations = args.decorations end
 	return state, { handled = true }
 end
@@ -65,8 +75,13 @@ function TestPose.compute(ctx, state)
 		poses[win.id] = {
 			rect = { x = s.x, y = s.y, width = s.width, height = s.height },
 			scale = s.scale,
+			scale_x = s.scale_x,
+			scale_y = s.scale_y,
 			anchor = { x = s.anchor_x, y = s.anchor_y },
 			rotation = s.rotation,
+			rotate_x = s.rotate_x,
+			rotate_y = s.rotate_y,
+			perspective = s.perspective,
 			z_index = 10,
 			opacity = 1.0,
 			decorations = s.decorations,
@@ -479,5 +494,115 @@ fn scaled_window_with_geo_offset_and_ssd_insets_inverse_transforms_coords() {
         fix.client.data.pointer_local.expect("ssd+geo local"),
         (content_x + 10.0, content_y + 12.0),
         "scaled window with SSD insets and geo_offset",
+    );
+}
+
+fn attach_test_subsurface(
+    fix: &mut PoseFixture,
+    name: &std::ffi::CStr,
+    position: (i32, i32),
+    size: (i32, i32),
+) -> (wl_subsurface::WlSubsurface, wl_surface::WlSurface) {
+    let qh = fix.client.handle();
+    let sub_surface = fix
+        .client
+        .data
+        .globals
+        .compositor
+        .as_ref()
+        .expect("wl_compositor")
+        .create_surface(&qh, ());
+    let sub = fix
+        .client
+        .data
+        .subcompositor
+        .as_ref()
+        .expect("wl_subcompositor")
+        .get_subsurface(&sub_surface, &fix.window.surface, &qh, ());
+    sub.set_desync();
+    sub.set_position(position.0, position.1);
+    let (_sub_pool, sub_buf) = fix.client.data.globals.buffer(&qh, name, size);
+    sub_surface.attach(Some(&sub_buf), 0, 0);
+    sub_surface.commit();
+    fix.window.surface.commit();
+    fix.pump();
+    (sub, sub_surface)
+}
+
+#[test]
+fn perspective_3d_and_non_uniform_scale_inverse_project_pointer_and_subsurface() {
+    let mut fix = PoseFixture::new("kylver-pose-3d-test");
+    let (_sub, sub_surface) =
+        attach_test_subsurface(&mut fix, c"pose-3d-sub", (160, 90), (120, 80));
+
+    let mut args = BTreeMap::new();
+    args.insert("x".to_owned(), LayoutValue::Float(220.0));
+    args.insert("y".to_owned(), LayoutValue::Float(140.0));
+    args.insert("scale".to_owned(), LayoutValue::Float(1.0));
+    args.insert("scale_x".to_owned(), LayoutValue::Float(1.2));
+    args.insert("scale_y".to_owned(), LayoutValue::Float(0.8));
+    args.insert("anchor_x".to_owned(), LayoutValue::Float(0.5));
+    args.insert("anchor_y".to_owned(), LayoutValue::Float(0.5));
+    args.insert("rotation".to_owned(), LayoutValue::Float(0.12));
+    args.insert("rotate_x".to_owned(), LayoutValue::Float(-0.22));
+    args.insert("rotate_y".to_owned(), LayoutValue::Float(0.38));
+    args.insert("perspective".to_owned(), LayoutValue::Float(850.0));
+    fix.set_pose(args);
+    let pose = fix.pose();
+
+    let (rx, ry) = pose.project_point(50.0, 210.0).expect("projected root");
+    fix.state
+        .apply_pointer_motion((f64::from(rx), f64::from(ry)).into(), 10);
+    fix.pump();
+    assert_eq!(
+        fix.client.data.pointer_surface.as_ref(),
+        Some(&fix.window.surface.id())
+    );
+    assert_point_close(
+        fix.client.data.pointer_local.expect("3d root local"),
+        (50.0, 210.0),
+        "3D perspective root surface",
+    );
+
+    let (sx, sy) = pose.project_point(210.0, 125.0).expect("projected sub");
+    fix.state
+        .apply_pointer_motion((f64::from(sx), f64::from(sy)).into(), 20);
+    fix.pump();
+    assert_eq!(
+        fix.client.data.pointer_surface.as_ref(),
+        Some(&sub_surface.id()),
+        "3D ray-plane hit-test must hit the subsurface"
+    );
+    assert_point_close(
+        fix.client.data.pointer_local.expect("3d sub local"),
+        (50.0, 35.0),
+        "3D perspective subsurface local coord",
+    );
+
+    let (ox, oy) = pose.project_point(-15.0, 150.0).expect("projected outside");
+    assert!(
+        fix.state
+            .surface_under_point((f64::from(ox), f64::from(oy)).into())
+            .is_none(),
+        "point outside tilted quad must miss"
+    );
+}
+
+#[test]
+fn edge_on_3d_pose_rejects_pointer_hit_testing() {
+    let mut fix = PoseFixture::new("kylver-pose-edge-on-test");
+    let mut args = BTreeMap::new();
+    args.insert("scale".to_owned(), LayoutValue::Float(1.0));
+    args.insert(
+        "rotate_y".to_owned(),
+        LayoutValue::Float(std::f32::consts::FRAC_PI_2.into()),
+    );
+    args.insert("perspective".to_owned(), LayoutValue::Float(800.0));
+    fix.set_pose(args);
+
+    assert!(
+        fix.state
+            .surface_under_point((300.0, 250.0).into())
+            .is_none()
     );
 }

@@ -31,6 +31,17 @@ impl Motion {
     }
 }
 
+const MIN_INV_PERSPECTIVE: f32 = 1e-6;
+
+fn target_inv_perspective(pose: &WindowPose) -> f32 {
+    if pose.perspective.is_finite() && pose.perspective > 0.0 {
+        let inv = 1.0 / pose.perspective;
+        if inv.is_finite() { inv } else { 0.0 }
+    } else {
+        0.0
+    }
+}
+
 impl AnimatedWindow {
     /// Initializes a newly opened window at its target rect with a subtle pop-in spring
     /// (scale `0.94 -> target`, opacity `0.0 -> target`) so it never flies in from `(0, 0)`.
@@ -65,7 +76,12 @@ impl AnimatedWindow {
             width: SpringScalar::new(pose.rect.width),
             height: SpringScalar::new(pose.rect.height),
             scale: SpringScalar::new(pose.scale),
+            scale_x: SpringScalar::new(pose.scale_x),
+            scale_y: SpringScalar::new(pose.scale_y),
             rotation: SpringScalar::new(pose.rotation),
+            rotate_x: SpringScalar::new(pose.rotate_x),
+            rotate_y: SpringScalar::new(pose.rotate_y),
+            inv_perspective: SpringScalar::new(target_inv_perspective(&pose)),
             opacity: SpringScalar::new(pose.opacity),
             geometry_animating: false,
             pose,
@@ -78,7 +94,12 @@ impl AnimatedWindow {
         self.width.snap(target.rect.width);
         self.height.snap(target.rect.height);
         self.scale.snap(target.scale);
+        self.scale_x.snap(target.scale_x);
+        self.scale_y.snap(target.scale_y);
         self.rotation.snap(target.rotation);
+        self.rotate_x.snap(target.rotate_x);
+        self.rotate_y.snap(target.rotate_y);
+        self.inv_perspective.snap(target_inv_perspective(target));
         self.opacity.snap(target.opacity);
         self.geometry_animating = false;
         if self.pose != *target {
@@ -101,14 +122,20 @@ impl AnimatedWindow {
         } else {
             (cfg.geometry_omega, cfg.visual_omega)
         };
+        let target_inv_p = target_inv_perspective(target);
         // Every spring advances, even if an earlier one is still active.
         let mut geom_active = motion.pixels(&mut self.x, target.rect.x, pos_omega);
         geom_active |= motion.pixels(&mut self.y, target.rect.y, pos_omega);
         geom_active |= motion.pixels(&mut self.width, target.rect.width, cfg.geometry_omega);
         geom_active |= motion.pixels(&mut self.height, target.rect.height, cfg.geometry_omega);
-        let scale_active = motion.scalar(&mut self.scale, target.scale, scale_omega);
+        let mut scale_active = motion.scalar(&mut self.scale, target.scale, scale_omega);
+        scale_active |= motion.scalar(&mut self.scale_x, target.scale_x, scale_omega);
+        scale_active |= motion.scalar(&mut self.scale_y, target.scale_y, scale_omega);
         geom_active |= scale_active;
         geom_active |= motion.scalar(&mut self.rotation, target.rotation, cfg.visual_omega);
+        geom_active |= motion.scalar(&mut self.rotate_x, target.rotate_x, cfg.visual_omega);
+        geom_active |= motion.scalar(&mut self.rotate_y, target.rotate_y, cfg.visual_omega);
+        geom_active |= motion.scalar(&mut self.inv_perspective, target_inv_p, cfg.visual_omega);
         self.geometry_animating = geom_active;
         let opacity_active = motion.scalar(&mut self.opacity, target.opacity, cfg.visual_omega);
         StepStatus {
@@ -122,46 +149,50 @@ impl AnimatedWindow {
         self.pose.hidden || self.pose.opacity <= 0.01
     }
 
-    fn attributes_changed(&self, target: &WindowPose, opacity: f32) -> bool {
-        self.pose.z_index != target.z_index
-            || self.pose.opacity != opacity
-            || self.pose.decorations != target.decorations
-            || self.pose.hidden != target.hidden
-            || self.pose.hover_focusable != target.hover_focusable
+    fn resolve_perspective(&self, target: &WindowPose) -> f32 {
+        let inv = self.inv_perspective.value;
+        if inv == target_inv_perspective(target) {
+            return target.perspective;
+        }
+        if inv <= MIN_INV_PERSPECTIVE {
+            0.0
+        } else {
+            1.0 / inv
+        }
+    }
+
+    fn sample_pose(&self, target: &WindowPose) -> WindowPose {
+        WindowPose {
+            rect: Rect::new(
+                self.x.value,
+                self.y.value,
+                self.width.value.max(1.0),
+                self.height.value.max(1.0),
+            ),
+            scale: self.scale.value.max(0.05),
+            scale_x: self.scale_x.value.max(0.05),
+            scale_y: self.scale_y.value.max(0.05),
+            anchor: target.anchor,
+            rotation: self.rotation.value,
+            rotate_x: self.rotate_x.value,
+            rotate_y: self.rotate_y.value,
+            perspective: self.resolve_perspective(target),
+            z_index: target.z_index,
+            opacity: self.opacity.value.clamp(0.0, 1.0),
+            decorations: target.decorations,
+            hidden: target.hidden,
+            hover_focusable: target.hover_focusable,
+            tab_strip: target.tab_strip.clone(),
+        }
     }
 
     fn update_pose(&mut self, target: &WindowPose) -> bool {
-        let new_rect = Rect::new(
-            self.x.value,
-            self.y.value,
-            self.width.value.max(1.0),
-            self.height.value.max(1.0),
-        );
-        let new_scale = self.scale.value.max(0.05);
-        let new_rotation = self.rotation.value;
-        let new_opacity = self.opacity.value.clamp(0.0, 1.0);
-        let tab_strip_changed = self.pose.tab_strip != target.tab_strip;
-        let changed = self.pose.rect != new_rect
-            || self.pose.scale != new_scale
-            || self.pose.anchor != target.anchor
-            || self.pose.rotation != new_rotation
-            || self.attributes_changed(target, new_opacity)
-            || tab_strip_changed;
-
-        if changed {
-            self.pose.rect = new_rect;
-            self.pose.scale = new_scale;
-            self.pose.anchor = target.anchor;
-            self.pose.rotation = new_rotation;
-            self.pose.z_index = target.z_index;
-            self.pose.opacity = new_opacity;
-            self.pose.decorations = target.decorations;
-            self.pose.hidden = target.hidden;
-            self.pose.hover_focusable = target.hover_focusable;
-            if tab_strip_changed {
-                self.pose.tab_strip = target.tab_strip.clone();
-            }
+        let next = self.sample_pose(target);
+        if self.pose != next {
+            self.pose = next;
+            true
+        } else {
+            false
         }
-        changed
     }
 }

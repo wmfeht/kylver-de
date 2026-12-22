@@ -726,6 +726,7 @@ mod tests {
             rect: Rect::new(0.0, 0.0, 1920.0, 1080.0),
             scale: 1.0,
             rotation: 0.0,
+            has_non_uniform_or_3d_transform: false,
             opacity: 1.0,
             is_opaque: true,
             fourcc: DRM_FORMAT_XRGB8888,

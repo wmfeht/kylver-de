@@ -40,8 +40,13 @@ export type TabStripPose = {
 export type WindowPose = {
 	rect: Rect,
 	scale: number?,
+	scale_x: number?,
+	scale_y: number?,
 	anchor: Anchor?,
 	rotation: number?,
+	rotate_x: number?,
+	rotate_y: number?,
+	perspective: number?,
 	z_index: number?,
 	opacity: number?,
 	decorations: DecorationStyle?,

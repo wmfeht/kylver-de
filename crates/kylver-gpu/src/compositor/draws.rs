@@ -35,18 +35,20 @@ const FLAG_TEXTURE_IS_STRAIGHT_ALPHA: u32 = 8;
 /// Shader flag: clip fragments against `clip_rect` with corner radius `clip_corner_radius_px`.
 const FLAG_CLIP_RECT: u32 = 16;
 
+/// Shader flag: apply analytical edge anti-aliasing for rotated or perspective-tilted quads.
+const FLAG_EDGE_AA: u32 = 32;
+
 /// Uniform payload matching `QuadUniforms` in `crates/kylver-gpu/src/shaders/scene.wgsl`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub(super) struct QuadUniforms {
-    ndc_x_axis: [f32; 2],
-    ndc_y_axis: [f32; 2],
-    ndc_origin: [f32; 2],
-    rect_origin: [f32; 2],
+    /// Homogeneous clip X row in `xyz`; `w` holds horizontal AA pad in local pixels.
+    clip_row0: [f32; 4],
+    /// Homogeneous clip Y row in `xyz`; `w` holds vertical AA pad in local pixels.
+    clip_row1: [f32; 4],
+    /// Homogeneous clip W row in `xyz`; `w` holds fixed SDF scale (`0.0` = derivative AA).
+    clip_row2: [f32; 4],
     rect_size: [f32; 2],
-    anchor_px: [f32; 2],
-    scale: f32,
-    rotation: f32,
     corner_radius_px: f32,
     opacity: f32,
     uv_origin: [f32; 2],
@@ -81,40 +83,67 @@ impl SceneQuadFlags {
 }
 
 impl QuadUniforms {
-    fn logical(pose: &WindowPose, basis: &OutputNdcBasis) -> Self {
-        Self {
-            ndc_x_axis: basis.ndc_x_axis,
-            ndc_y_axis: basis.ndc_y_axis,
-            ndc_origin: basis.ndc_origin,
-            rect_origin: [pose.rect.x, pose.rect.y],
-            rect_size: [pose.rect.width, pose.rect.height],
-            anchor_px: [
-                pose.rect.width * pose.anchor.x,
-                pose.rect.height * pose.anchor.y,
+    fn logical(pose: &WindowPose, basis: &OutputNdcBasis) -> Option<Self> {
+        let [lx, ly, lw] = pose.projection_basis_rows()?;
+        let nx = basis.ndc_x_axis;
+        let ny = basis.ndc_y_axis;
+        let no = basis.ndc_origin;
+        let non_axis_aligned = (2.0 * pose.rotation).sin().abs() > 1e-4
+            || pose.rotate_x.abs() > 1e-4
+            || pose.rotate_y.abs() > 1e-4;
+        let (sx, sy) = pose.effective_scale();
+        let px_scale_x = (sx * basis.effective_output_scale).max(1e-4);
+        let px_scale_y = (sy * basis.effective_output_scale).max(1e-4);
+        let (pad_x, pad_y) = if non_axis_aligned {
+            ((1.0 / px_scale_x).min(4.0), (1.0 / px_scale_y).min(4.0))
+        } else {
+            (0.0, 0.0)
+        };
+        let uniform_axis_aligned =
+            !pose.has_non_uniform_or_3d_transform() && (2.0 * pose.rotation).sin().abs() <= 1e-4;
+        let aa_scale = if uniform_axis_aligned {
+            px_scale_x
+        } else {
+            0.0
+        };
+        let flags = if non_axis_aligned { FLAG_EDGE_AA } else { 0 };
+        Some(Self {
+            clip_row0: [
+                no[0] * lw[0] + lx[0] * nx[0] + ly[0] * ny[0],
+                no[0] * lw[1] + lx[1] * nx[0] + ly[1] * ny[0],
+                no[0] * lw[2] + lx[2] * nx[0] + ly[2] * ny[0],
+                pad_x,
             ],
-            scale: pose.scale,
-            rotation: pose.rotation,
+            clip_row1: [
+                no[1] * lw[0] + lx[0] * nx[1] + ly[0] * ny[1],
+                no[1] * lw[1] + lx[1] * nx[1] + ly[1] * ny[1],
+                no[1] * lw[2] + lx[2] * nx[1] + ly[2] * ny[1],
+                pad_y,
+            ],
+            clip_row2: [lw[0], lw[1], lw[2], aa_scale],
+            rect_size: [pose.rect.width, pose.rect.height],
             corner_radius_px: 0.0,
             opacity: clamp_opacity(pose.opacity),
             uv_origin: [0.0, 0.0],
             uv_size: [1.0, 1.0],
             solid_color: [0.0; 4],
             output_scale: basis.effective_output_scale,
-            flags: 0,
+            flags,
             clip_corner_radius_px: 0.0,
             _pad0: 0,
             clip_rect: [0.0; 4],
-        }
+        })
     }
 
     fn textured(quad: &SceneQuad, basis: &OutputNdcBasis) -> Option<Self> {
+        let base = Self::logical(&quad.pose, basis)?;
         let mut uniforms = Self {
             corner_radius_px: sanitize_radius(quad.corner_radius_px),
             opacity: quad.effective_opacity(),
             uv_origin: [quad.uv_rect.x, quad.uv_rect.y],
             uv_size: [quad.uv_rect.width, quad.uv_rect.height],
-            flags: quad.flags.to_bitmask(),
-            ..Self::logical(&quad.pose, basis)
+            flags: base.flags | quad.flags.to_bitmask(),
+            ..base
         };
         if let Some(clip) = quad.clip_rect
             && !uniforms.apply_clip_rect(&quad.pose, clip)
@@ -143,14 +172,10 @@ impl QuadUniforms {
         let phys_dx = 2.0 / (size.width.max(1) as f32);
         let phys_dy = 2.0 / (size.height.max(1) as f32);
         Self {
-            ndc_x_axis: [phys_dx, 0.0],
-            ndc_y_axis: [0.0, -phys_dy],
-            ndc_origin: [-1.0, 1.0],
-            rect_origin: [px as f32, py as f32],
+            clip_row0: [phys_dx, 0.0, -1.0 + (px as f32) * phys_dx, 0.0],
+            clip_row1: [0.0, -phys_dy, 1.0 - (py as f32) * phys_dy, 0.0],
+            clip_row2: [0.0, 0.0, 1.0, 1.0],
             rect_size: [pw as f32, ph as f32],
-            anchor_px: [0.0, 0.0],
-            scale: 1.0,
-            rotation: 0.0,
             corner_radius_px: 0.0,
             opacity: 1.0,
             uv_origin: [0.0, 0.0],
@@ -166,14 +191,20 @@ impl QuadUniforms {
 
     fn clear(frame: &SceneFrame<'_>, basis: &OutputNdcBasis) -> Self {
         Self {
-            ndc_x_axis: basis.ndc_x_axis,
-            ndc_y_axis: basis.ndc_y_axis,
-            ndc_origin: basis.ndc_origin,
-            rect_origin: [0.0, 0.0],
+            clip_row0: [
+                basis.ndc_x_axis[0],
+                basis.ndc_y_axis[0],
+                basis.ndc_origin[0],
+                0.0,
+            ],
+            clip_row1: [
+                basis.ndc_x_axis[1],
+                basis.ndc_y_axis[1],
+                basis.ndc_origin[1],
+                0.0,
+            ],
+            clip_row2: [0.0, 0.0, 1.0, basis.effective_output_scale],
             rect_size: basis.effective_logical_size,
-            anchor_px: [0.0, 0.0],
-            scale: 1.0,
-            rotation: 0.0,
             corner_radius_px: 0.0,
             opacity: 1.0,
             uv_origin: [0.0, 0.0],
@@ -287,6 +318,38 @@ pub(super) struct DrawInputs<'a> {
 }
 
 impl DrawInputs<'_> {
+    fn resolve_solid_rect(
+        &self,
+        pose: &WindowPose,
+        style: (f32, [f32; 4]),
+        extras: (Option<RoundedClipRect>, Option<QuadColorUniforms>),
+    ) -> Option<(QuadUniforms, QuadColorUniforms, ScenePipelineMode)> {
+        let (corner_radius_px, color) = style;
+        let (clip_rect, color_uniforms) = extras;
+        let base = QuadUniforms::logical(pose, &self.geometry.basis)?;
+        let mut uniforms = QuadUniforms {
+            corner_radius_px: sanitize_radius(corner_radius_px),
+            solid_color: color,
+            flags: base.flags | FLAG_SOLID_COLOR,
+            ..base
+        };
+        if let Some(clip) = clip_rect
+            && !uniforms.apply_clip_rect(pose, clip)
+        {
+            return None;
+        }
+        let mode = select_pipeline_mode(self.target_format, color_uniforms.as_ref());
+        let resolved_color = resolve_color_uniforms(
+            self.target_format,
+            mode,
+            self.frame.hdr_chrome,
+            color_uniforms,
+            ALPHA_MODE_STRAIGHT,
+            false,
+        );
+        Some((uniforms, resolved_color, mode))
+    }
+
     fn resolve<'a>(
         &'a self,
         item: &SceneItem<'_>,
@@ -306,27 +369,12 @@ impl DrawInputs<'_> {
                 clip_rect,
                 color_uniforms,
             } => {
-                let mut uniforms = QuadUniforms {
-                    corner_radius_px: sanitize_radius(*corner_radius_px),
-                    solid_color: *color,
-                    flags: FLAG_SOLID_COLOR,
-                    ..QuadUniforms::logical(pose, basis)
-                };
-                if let Some(clip) = clip_rect
-                    && !uniforms.apply_clip_rect(pose, *clip)
-                {
-                    return None;
-                }
-                let mode = select_pipeline_mode(self.target_format, color_uniforms.as_ref());
-                let resolved_color = resolve_color_uniforms(
-                    self.target_format,
-                    mode,
-                    self.frame.hdr_chrome,
-                    *color_uniforms,
-                    ALPHA_MODE_STRAIGHT,
-                    false,
-                );
-                Some((uniforms, resolved_color, mode, None))
+                let (u, c, m) = self.resolve_solid_rect(
+                    pose,
+                    (*corner_radius_px, *color),
+                    (*clip_rect, *color_uniforms),
+                )?;
+                Some((u, c, m, None))
             }
             SceneItem::TexturedQuad { texture, quad } => {
                 let mut uniforms = QuadUniforms::textured(quad, basis)?;
@@ -367,7 +415,7 @@ impl DrawInputs<'_> {
                     false,
                 );
                 Some((
-                    QuadUniforms::logical(&item.pose, basis),
+                    QuadUniforms::logical(&item.pose, basis)?,
                     resolved_color,
                     mode,
                     Some(binding),

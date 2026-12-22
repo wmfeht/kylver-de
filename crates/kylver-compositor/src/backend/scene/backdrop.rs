@@ -139,63 +139,17 @@ pub(super) fn panel_backdrop_logical_bounds(region: &BackdropBlurRegion) -> Rect
     }
 }
 
-fn is_valid_pose_rect(rect: Rect) -> bool {
-    rect_is_finite(rect) && rect_has_area(rect)
-}
-
-fn is_valid_pose_transform(pose: &WindowPose) -> bool {
-    let scale_ok = pose.scale.is_finite() && pose.scale > 0.0;
-    let anchor_ok = pose.anchor.x.is_finite() && pose.anchor.y.is_finite();
-    scale_ok && anchor_ok && pose.rotation.is_finite()
-}
-
-fn is_valid_pose_geometry(pose: &WindowPose) -> bool {
-    is_valid_pose_rect(pose.rect) && is_valid_pose_transform(pose)
-}
-
 pub(super) fn pose_logical_aabb(pose: &WindowPose, opacity_override: Option<f32>) -> Option<Rect> {
     let opacity = opacity_override.unwrap_or(pose.opacity);
     if !opacity.is_finite() || opacity <= 0.0 {
         return None;
     }
-    if !is_valid_pose_geometry(pose) {
-        return None;
-    }
-
-    if pose.rotation == 0.0 {
-        let w = pose.rect.width * pose.scale;
-        let h = pose.rect.height * pose.scale;
-        let x = pose.rect.x + (pose.rect.width - w) * pose.anchor.x;
-        let y = pose.rect.y + (pose.rect.height - h) * pose.anchor.y;
-        return Some(Rect::new(x - 1.0, y - 1.0, w + 2.0, h + 2.0));
-    }
-
-    let ax = pose.rect.width * pose.anchor.x;
-    let ay = pose.rect.height * pose.anchor.y;
-    let (sin_r, cos_r) = pose.rotation.sin_cos();
-    let corners = [
-        (0.0_f32, 0.0_f32),
-        (pose.rect.width, 0.0_f32),
-        (0.0_f32, pose.rect.height),
-        (pose.rect.width, pose.rect.height),
-    ];
-    let (mut min_x, mut min_y) = (f32::INFINITY, f32::INFINITY);
-    let (mut max_x, mut max_y) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
-    for (cx, cy) in corners {
-        let rel_x = (cx - ax) * pose.scale;
-        let rel_y = (cy - ay) * pose.scale;
-        let px = pose.rect.x + ax + rel_x * cos_r - rel_y * sin_r;
-        let py = pose.rect.y + ay + rel_x * sin_r + rel_y * cos_r;
-        min_x = min_x.min(px);
-        min_y = min_y.min(py);
-        max_x = max_x.max(px);
-        max_y = max_y.max(py);
-    }
+    let bounds = pose.projected_aabb()?;
     Some(Rect::new(
-        min_x - 1.0,
-        min_y - 1.0,
-        (max_x - min_x).max(0.0) + 2.0,
-        (max_y - min_y).max(0.0) + 2.0,
+        bounds.x - 1.0,
+        bounds.y - 1.0,
+        bounds.width + 2.0,
+        bounds.height + 2.0,
     ))
 }
 
@@ -288,9 +242,14 @@ impl BackdropFingerprintHasher {
     pub(super) fn mix_pose(&mut self, pose: &WindowPose) {
         self.mix_rect(pose.rect);
         self.mix_f32(pose.scale);
+        self.mix_f32(pose.scale_x);
+        self.mix_f32(pose.scale_y);
         self.mix_f32(pose.anchor.x);
         self.mix_f32(pose.anchor.y);
         self.mix_f32(pose.rotation);
+        self.mix_f32(pose.rotate_x);
+        self.mix_f32(pose.rotate_y);
+        self.mix_f32(pose.perspective);
         self.mix_f32(pose.opacity);
     }
 

@@ -709,6 +709,7 @@ fn preview_pose(rect: Rect, scale: f32, selected: bool, card_idx: usize) -> Wind
         hidden: false,
         hover_focusable: false,
         tab_strip: None,
+        ..WindowPose::default()
     }
 }
 

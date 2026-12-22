@@ -139,15 +139,18 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
             (item.pose.clone(), insets.content_rect(item.pose.rect))
         };
 
-        let vis_w = (pose.rect.width * pose.scale).max(1.0);
-        let vis_h = (pose.rect.height * pose.scale).max(1.0);
-        let vis_x = pose.rect.x + (pose.rect.width - vis_w) * pose.anchor.x;
-        let vis_y = pose.rect.y + (pose.rect.height - vis_h) * pose.anchor.y;
-        if vis_y + vis_h <= self.cull_top || vis_y >= self.viewport.src_logical_size[1] {
+        let bounds = pose.projected_aabb()?;
+        if bounds.y + bounds.height <= self.cull_top
+            || bounds.y >= self.viewport.src_logical_size[1]
+        {
             return None;
         }
-
-        let deco_radius_px = compute_deco_radius(deco_plan, pose.scale, item.fullscreen);
+        let (eff_sx, eff_sy) = pose.effective_scale();
+        let vis_w = (pose.rect.width * eff_sx).max(1.0);
+        let vis_h = (pose.rect.height * eff_sy).max(1.0);
+        let vis_x = pose.rect.x + (pose.rect.width - vis_w) * pose.anchor.x;
+        let vis_y = pose.rect.y + (pose.rect.height - vis_h) * pose.anchor.y;
+        let deco_radius_px = compute_deco_radius(deco_plan, eff_sx.min(eff_sy), item.fullscreen);
         Some(WindowGeometryPrep {
             pose,
             content_rect,
@@ -349,11 +352,19 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
         }
     }
 
+    fn deco_anchor_rect(&self, prep: &WindowGeometryPrep<'_>) -> Rect {
+        if prep.pose.has_non_uniform_or_3d_transform() || prep.pose.rotation.abs() > 1e-4 {
+            prep.pose.rect
+        } else {
+            prep.visual_rect
+        }
+    }
+
     fn push_window_deco_pass(
         &self,
         items: &mut Vec<SceneItem<'_>>,
         pass: Option<(DecorationSurfaceId, kylver_ssd::RenderMode, u32, u32)>,
-        rect_and_alpha: (Rect, f32),
+        placement: (Rect, f32, Option<&WindowPose>),
     ) {
         let Some((surf_id, mode, tw, th)) = pass else {
             return;
@@ -361,14 +372,16 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
         let Some(&(ext_id, _)) = self.deco_view_ids.get(&surf_id) else {
             return;
         };
+        let (window_rect, alpha, parent_pose) = placement;
         push_decoration_pass_items(
             items,
             DecorationPassDrawSpec {
                 external_view_id: ext_id,
                 mode,
                 target_size: (tw, th),
-                window_rect: rect_and_alpha.0,
-                alpha: rect_and_alpha.1,
+                window_rect,
+                alpha,
+                parent_pose,
                 viewport_clip: self.viewport_clip,
             },
         );
@@ -393,18 +406,20 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
         };
         let cw_f = cw.max(1) as f32;
         let ch_f = ch.max(1) as f32;
+        let anchor_rect = self.deco_anchor_rect(prep);
         push_decoration_subquad_item(
             items,
             DecorationSubquadSpec {
                 external_view_id: ext_id,
                 src_uv: Rect::new(0.0, 0.0, cw_f / tw.max(1) as f32, ch_f / th.max(1) as f32),
                 dst_rect: Rect::new(
-                    prep.visual_rect.x + off_x as f32,
-                    prep.visual_rect.y + off_y as f32,
+                    anchor_rect.x + off_x as f32,
+                    anchor_rect.y + off_y as f32,
                     cw_f,
                     ch_f,
                 ),
                 alpha: prep.pose.opacity,
+                parent_pose: Some(&prep.pose),
                 viewport_clip: self.viewport_clip,
             },
         );
@@ -454,7 +469,15 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
                 ),
             }));
         } else if let Some(plan) = prep.deco_plan {
-            self.push_window_deco_pass(items, plan.overlay, (prep.visual_rect, prep.pose.opacity));
+            self.push_window_deco_pass(
+                items,
+                plan.overlay,
+                (
+                    self.deco_anchor_rect(prep),
+                    prep.pose.opacity,
+                    Some(&prep.pose),
+                ),
+            );
         }
         self.push_window_tab_indicator(items, item.in_overview, prep);
         self.push_modal_parent_scrim(items, item, prep_and_clip);
@@ -533,8 +556,7 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
         prior_items: &[SceneItem<'_>],
         planned_backdrops: &mut Vec<PlannedPanelBackdrop>,
     ) {
-        let axis_aligned_unscaled =
-            prep.pose.rotation == 0.0 && (prep.pose.scale - 1.0).abs() <= 1e-3;
+        let axis_aligned_unscaled = prep.pose.is_identity_transform();
         let has_area = prep.content_rect.width > 0.0 && prep.content_rect.height > 0.0;
         let effective_opacity = item.transparency.combined_opacity(prep.pose.opacity);
         if !axis_aligned_unscaled || !has_area || effective_opacity <= 0.01 {
@@ -614,7 +636,15 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
         };
         self.maybe_emit_drop_preview(items, item, drop_preview_emitted);
         if let Some(plan) = prep.deco_plan {
-            self.push_window_deco_pass(items, plan.underlay, (prep.visual_rect, prep.pose.opacity));
+            self.push_window_deco_pass(
+                items,
+                plan.underlay,
+                (
+                    self.deco_anchor_rect(&prep),
+                    prep.pose.opacity,
+                    Some(&prep.pose),
+                ),
+            );
         }
         let content_viewport_clip = self
             .viewport_clip
@@ -701,8 +731,17 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
             let win_y = content_rect.y.round() as i32;
             for (popup, popup_loc) in PopupManager::popups_for_surface(toplevel.wl_surface()) {
                 let popup_geo_loc = popup.geometry().loc;
-                let px = win_x + popup_loc.x - popup_geo_loc.x;
-                let py = win_y + popup_loc.y - popup_geo_loc.y;
+                let (anchor_x, anchor_y) = item
+                    .pose
+                    .project_point(
+                        insets.left + popup_loc.x as f32,
+                        insets.top + popup_loc.y as f32,
+                    )
+                    .map_or((win_x + popup_loc.x, win_y + popup_loc.y), |(sx, sy)| {
+                        (sx.round() as i32, sy.round() as i32)
+                    });
+                let px = anchor_x - popup_geo_loc.x;
+                let py = anchor_y - popup_geo_loc.y;
                 push_surface_tree_items_with_hdr(
                     items,
                     popup.wl_surface(),

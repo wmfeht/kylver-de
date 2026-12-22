@@ -303,6 +303,10 @@ pub fn inverse_transform_point(
 ///
 /// Produces bit-for-bit identical results to cloning `pose`, adding `offset_y` to `pose.rect.y`,
 /// and calling [`inverse_transform_point`].
+fn pose_is_opaque(pose: &WindowPose) -> bool {
+    pose.opacity.is_finite() && pose.opacity > 0.0
+}
+
 #[must_use]
 pub fn inverse_transform_point_with_y_offset(
     pose: &WindowPose,
@@ -310,43 +314,11 @@ pub fn inverse_transform_point_with_y_offset(
     point_x: f32,
     point_y: f32,
 ) -> Option<(f32, f32)> {
-    let rect_y = pose.rect.y + offset_y;
-    let inputs = [
-        point_x,
-        point_y,
-        pose.scale,
-        pose.rotation,
-        pose.opacity,
-        pose.rect.x,
-        rect_y,
-        pose.rect.width,
-        pose.rect.height,
-        pose.anchor.x,
-        pose.anchor.y,
-    ];
-    if !inputs.into_iter().all(f32::is_finite) {
+    if !pose_is_opaque(pose) {
         return None;
     }
-
-    if !has_visible_extent(pose) {
-        return None;
-    }
-
-    let anchor_local_x = pose.rect.width * pose.anchor.x;
-    let anchor_local_y = pose.rect.height * pose.anchor.y;
-    let origin_x = pose.rect.x + anchor_local_x;
-    let origin_y = rect_y + anchor_local_y;
-
-    let dx = point_x - origin_x;
-    let dy = point_y - origin_y;
-
-    let (sin_r, cos_r) = (-pose.rotation).sin_cos();
-    let unrotated_x = dx * cos_r - dy * sin_r;
-    let unrotated_y = dx * sin_r + dy * cos_r;
-
-    let local_x = unrotated_x / pose.scale + anchor_local_x;
-    let local_y = unrotated_y / pose.scale + anchor_local_y;
-
+    let (local_x, local_y) =
+        pose.unproject_point_with_offset((0.0, offset_y), (point_x, point_y))?;
     let point = LocalPoint {
         x: local_x,
         y: local_y,
@@ -354,13 +326,6 @@ pub fn inverse_transform_point_with_y_offset(
     point
         .inside_local_bounds(pose.rect)
         .then_some((local_x, local_y))
-}
-
-fn has_visible_extent(pose: &WindowPose) -> bool {
-    pose.scale > f32::EPSILON
-        && pose.opacity > 0.0
-        && pose.rect.width > 0.0
-        && pose.rect.height > 0.0
 }
 
 #[derive(Clone, Copy)]
@@ -1235,5 +1200,52 @@ mod tests {
                 "offset transform mismatch at ({px}, {py})"
             );
         }
+    }
+
+    #[test]
+    fn hit_test_tilted_3d_perspective_titlebar_and_edge_on_rejection() {
+        let tokens = SemanticTokens::dark_default();
+        let metrics = SsdMetrics::from_tokens(&tokens);
+        let pose = WindowPose {
+            rect: Rect::new(200.0, 120.0, 480.0, 320.0),
+            scale: 1.0,
+            scale_x: 1.15,
+            scale_y: 0.9,
+            anchor: Anchor { x: 0.5, y: 0.5 },
+            rotation: 0.1,
+            rotate_x: -0.2,
+            rotate_y: 0.4,
+            perspective: 900.0,
+            z_index: 10,
+            opacity: 1.0,
+            decorations: DecorationStyle::FloatingTitlebar,
+            ..WindowPose::default()
+        };
+        let spec = sample_spec(DecorationStyle::FloatingTitlebar, pose.clone());
+        let layout = compute_titlebar_layout(pose.rect.width, spec.state, &metrics);
+        let close = layout.close_button.expect("close button fits");
+        let (lx, ly) = rect_center(close);
+        let (sx, sy) = pose.project_point(lx, ly).expect("projected close center");
+        assert_eq!(
+            hit_test_window(&spec, &tokens, sx, sy),
+            Some(SsdHitZone::ButtonClose)
+        );
+
+        let content = metrics
+            .insets(spec.style, spec.state)
+            .content_rect(Rect::new(0.0, 0.0, pose.rect.width, pose.rect.height));
+        let (cx, cy) = rect_center(content);
+        let (scx, scy) = pose.project_point(cx, cy).expect("projected content");
+        assert_eq!(
+            hit_test_window(&spec, &tokens, scx, scy),
+            Some(SsdHitZone::ClientArea)
+        );
+
+        let edge_on = WindowPose {
+            rotate_y: FRAC_PI_2,
+            ..pose
+        };
+        let edge_spec = sample_spec(DecorationStyle::FloatingTitlebar, edge_on);
+        assert_eq!(hit_test_window(&edge_spec, &tokens, 440.0, 280.0), None);
     }
 }

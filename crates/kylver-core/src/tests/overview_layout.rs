@@ -27,8 +27,13 @@ impl CustomOverviewLayout {
                     // set hover_focusable=true, and attach a tab_strip!
                     rect: Rect::new(100.0 + idx as f32 * 400.0, 200.0, 42.0, 42.0),
                     scale: 3.5,
+                    scale_x: 1.0,
+                    scale_y: 1.0,
                     anchor: Anchor { x: 0.5, y: 0.5 },
                     rotation: 0.0,
+                    rotate_x: 0.0,
+                    rotate_y: 0.0,
+                    perspective: 0.0,
                     z_index: 20,
                     opacity: 2.5,
                     decorations: DecorationStyle::TilingBorder,

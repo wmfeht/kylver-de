@@ -273,6 +273,26 @@ fn mix_deco_plan_chrome(
     }
 }
 
+fn hash_window_chrome_pose(hash: &mut u64, pose: &WindowPose, content_radius_px: f32) {
+    for bits in [
+        pose.rect.x.to_bits(),
+        pose.rect.y.to_bits(),
+        pose.rect.width.to_bits(),
+        pose.rect.height.to_bits(),
+        pose.scale.to_bits(),
+        pose.scale_x.to_bits(),
+        pose.scale_y.to_bits(),
+        pose.rotation.to_bits(),
+        pose.rotate_x.to_bits(),
+        pose.rotate_y.to_bits(),
+        pose.perspective.to_bits(),
+        pose.opacity.to_bits(),
+        content_radius_px.to_bits(),
+    ] {
+        fnv1a_mix_u64(hash, u64::from(bits));
+    }
+}
+
 fn build_window_chrome_element(
     input: &DamageSnapshotInput<'_>,
     item: &OrderedVisibleWindow,
@@ -283,18 +303,7 @@ fn build_window_chrome_element(
     let (pending_ssd, deco_plan) = chrome_extras;
     let mut chrome_logical = visual_rect;
     let mut chrome_hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for bits in [
-        pose.rect.x.to_bits(),
-        pose.rect.y.to_bits(),
-        pose.rect.width.to_bits(),
-        pose.rect.height.to_bits(),
-        pose.scale.to_bits(),
-        pose.rotation.to_bits(),
-        pose.opacity.to_bits(),
-        content_radius_px.to_bits(),
-    ] {
-        fnv1a_mix_u64(&mut chrome_hash, u64::from(bits));
-    }
+    hash_window_chrome_pose(&mut chrome_hash, pose, content_radius_px);
     fnv1a_mix_u64(
         &mut chrome_hash,
         u64::from(item.committed_size.width as u32),
@@ -516,19 +525,16 @@ fn push_single_managed_window_damage(
         (item.pose.clone(), insets.content_rect(item.pose.rect))
     };
 
-    let vis_w_f = (effective_pose.rect.width * effective_pose.scale).max(1.0);
-    let vis_h_f = (effective_pose.rect.height * effective_pose.scale).max(1.0);
-    let vis_x_f =
-        effective_pose.rect.x + (effective_pose.rect.width - vis_w_f) * effective_pose.anchor.x;
-    let vis_y_f =
-        effective_pose.rect.y + (effective_pose.rect.height - vis_h_f) * effective_pose.anchor.y;
-    if vis_y_f + vis_h_f <= 0.0 || vis_y_f >= input.src_logical_size[1] {
+    let Some(visual_rect) = effective_pose.projected_aabb() else {
+        return;
+    };
+    if visual_rect.y + visual_rect.height <= 0.0 || visual_rect.y >= input.src_logical_size[1] {
         return;
     }
-    let visual_rect = Rect::new(vis_x_f, vis_y_f, vis_w_f, vis_h_f);
+    let (eff_sx, eff_sy) = effective_pose.effective_scale();
     let content_radius_px = ssd_radius_px.max(compute_window_deco_radius(
         deco_plan,
-        effective_pose.scale,
+        eff_sx.min(eff_sy),
         item.fullscreen,
     ));
 
@@ -639,10 +645,16 @@ fn push_popup_elements(input: &DamageSnapshotInput<'_>, out: &mut Vec<TrackedDam
         let win_y = content_rect.y.round() as i32;
         for (popup, popup_loc) in PopupManager::popups_for_surface(toplevel.wl_surface()) {
             let popup_geo_loc = popup.geometry().loc;
-            let origin = (
-                win_x + popup_loc.x - popup_geo_loc.x,
-                win_y + popup_loc.y - popup_geo_loc.y,
-            );
+            let (anchor_x, anchor_y) = item
+                .pose
+                .project_point(
+                    insets.left + popup_loc.x as f32,
+                    insets.top + popup_loc.y as f32,
+                )
+                .map_or((win_x + popup_loc.x, win_y + popup_loc.y), |(sx, sy)| {
+                    (sx.round() as i32, sy.round() as i32)
+                });
+            let origin = (anchor_x - popup_geo_loc.x, anchor_y - popup_geo_loc.y);
             let _ = push_surface_tree_damage(
                 input,
                 (popup.wl_surface(), origin, item.pose.opacity, Some(item.id)),

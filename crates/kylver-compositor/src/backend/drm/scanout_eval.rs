@@ -450,6 +450,7 @@ fn build_window_scanout_candidate(
         rect: logical_to_physical_scanout_rect(local_rect, input.caps),
         scale: pose.scale,
         rotation: pose.rotation,
+        has_non_uniform_or_3d_transform: pose.has_non_uniform_or_3d_transform(),
         opacity,
         is_opaque,
         fourcc: info.fourcc,

@@ -32,6 +32,9 @@ pub(super) fn screen_pose(rect: Rect, opacity: f32) -> WindowPose {
 /// [`child_pose_sharing_pivot`] clip accurately to the exact same screen-space boundary when
 /// `pose.scale != 1.0`.
 pub(super) fn unscale_clip_for_pose(clip: Rect, pose: &WindowPose) -> Rect {
+    if pose.has_non_uniform_or_3d_transform() {
+        return clip;
+    }
     let scale = pose.scale;
     let trivial_scale = !scale.is_finite() || (scale - 1.0).abs() <= 1e-4;
     if trivial_scale || scale <= 1e-4 {
@@ -158,7 +161,7 @@ pub(super) fn should_snap_window_to_pixel_grid(pose: &WindowPose, flags: PixelSn
         && !flags.overview_active
         && !flags.is_workspace_sliding
         && !flags.window_geometry_animating;
-    static_scene && (pose.scale - 1.0).abs() <= 1e-4 && pose.rotation.abs() <= 1e-4
+    static_scene && pose.is_identity_transform()
 }
 
 /// Snaps a resting window's `content_rect` origin and size onto the output physical pixel grid
