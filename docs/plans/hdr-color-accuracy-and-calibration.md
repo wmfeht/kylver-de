@@ -153,7 +153,7 @@ These items live strictly in Layer 0 (`kylver-tokens`, `kylver-protocol`, `kylve
 
 ## GPU Shaders & Output Pipeline
 
-- [ ] **Scene shader colorimetry and Oklab gamut compression**
+- [x] **Scene shader colorimetry and Oklab gamut compression**
   - **Branch:** `hdr/scene-shader-colorimetry`
   - **Depends on:** `hdr/core-colorimetry-math`, `hdr/calibration-tokens-and-ipc`
   - **Parallelizable with:** `hdr/core-icc-moxcms`, `hdr/services-argyll-calibration`
