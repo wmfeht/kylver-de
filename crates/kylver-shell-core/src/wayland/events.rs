@@ -15,6 +15,12 @@ use crate::surface::OutputChangeEvent;
 /// Structured event emitted by the Wayland client dispatch callbacks for [`crate::ShellHost`].
 #[derive(Clone, Debug)]
 pub enum WaylandEvent {
+    PanelConsent {
+        surface_id: ObjectId,
+        client: std::sync::Arc<std::os::fd::OwnedFd>,
+        decision: std::sync::Arc<std::os::fd::OwnedFd>,
+        deadline: std::time::Instant,
+    },
     ObservePanel {
         surface_id: ObjectId,
         reply: std::sync::Arc<std::os::fd::OwnedFd>,

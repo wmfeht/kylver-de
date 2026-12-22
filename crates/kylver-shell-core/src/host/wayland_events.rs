@@ -24,6 +24,7 @@ impl<T: HostTransport> HostRuntime<T> {
     fn process_event(&mut self, event: WaylandEvent) {
         use WaylandEvent::*;
         match event {
+            PanelConsent { .. } => {}
             ObservePanel {
                 surface_id,
                 reply,

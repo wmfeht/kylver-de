@@ -16,7 +16,7 @@
     (`wl_output`), clipboard (`wl_data_device`), and IME (`text-input-v3`).
   </description>
 
-  <interface name="kylver_shell_manager_v1" version="12">
+  <interface name="kylver_shell_manager_v1" version="13">
     <description summary="privileged manager global for Kylver shell panels and control">
       Bound exclusively by the trusted `kylver-shell` process to register shell
       panels, issue compositor workspace/layout/window actions, receive live
@@ -544,6 +544,20 @@
       </description>
       <arg name="wl_surface_id" type="uint" summary="protocol object ID of the shell's wl_surface"/>
       <arg name="reply" type="fd" summary="one endpoint of an anonymous Unix datagram socket pair"/>
+    </event>
+
+    <event name="request_panel_consent" since="13">
+      <description summary="request protected consent to inspect one offline status bar">
+        Identify the caller from the accepted client socket without reading or
+        writing it. Ask only for the visible status bar on this surface. On
+        the private decision stream, send one byte (1 for allow, 0 for deny)
+        and close. Cancellation, expiry after 15 seconds, loss of the surface
+        or an invalid request must never produce an allow byte. Closing the
+        stream without a reply denies the request.
+      </description>
+      <arg name="wl_surface_id" type="uint" summary="protocol object ID of the shell's wl_surface"/>
+      <arg name="client" type="fd" summary="accepted local stream for caller identification only"/>
+      <arg name="decision" type="fd" summary="one endpoint of an anonymous Unix stream socket pair"/>
     </event>
   </interface>
 
