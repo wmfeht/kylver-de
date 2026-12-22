@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+mod answers;
 mod payload;
 #[cfg(test)]
 mod tests;
@@ -7,15 +8,15 @@ mod tests;
 use std::time::{Duration, Instant};
 
 use kylver_protocol::automation::decisions::{Ranking, Request};
-use serde::Deserialize;
 use ureq::http::{HeaderValue, StatusCode};
 
-const BASE: &str = "https://generativelanguage.googleapis.com/v1beta/models";
+const ENDPOINT: &str = "https://generativelanguage.googleapis.com/v1beta/decisions";
 const MAX_RESPONSE_BYTES: u64 = 128 * 1024;
 
 pub struct Gemini {
     agent: ureq::Agent,
     endpoint: String,
+    model: String,
     key: HeaderValue,
     timeout: Duration,
     send_crop: bool,
@@ -32,18 +33,14 @@ fn agent(timeout: Duration, https_only: bool) -> ureq::Agent {
         .into()
 }
 
-fn valid_model(model: &str) -> bool {
-    (1..=128).contains(&model.len())
-        && model.starts_with(|c: char| c.is_ascii_alphanumeric())
-        && model
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+fn question_key(id: u32) -> String {
+    format!("control_{id}")
 }
 
 impl Gemini {
     #[must_use]
     pub fn new(model: &str, api_key: String, timeout: Duration, send_crop: bool) -> Option<Self> {
-        if !valid_model(model)
+        if !matches!(model, "gemini-decision-2" | "gemini-decision-1")
             || !(Duration::from_millis(100)..=Duration::from_secs(8)).contains(&timeout)
             || !(1..=1024).contains(&api_key.len())
             || !api_key.bytes().all(|b| b.is_ascii_graphic())
@@ -54,7 +51,8 @@ impl Gemini {
         key.set_sensitive(true);
         Some(Self {
             agent: agent(timeout, true),
-            endpoint: format!("{BASE}/{model}:generateContent"),
+            endpoint: ENDPOINT.into(),
+            model: model.into(),
             key,
             timeout,
             send_crop,
@@ -64,7 +62,7 @@ impl Gemini {
     #[must_use]
     pub fn rank(&self, request: &Request) -> Option<Ranking> {
         let started = Instant::now();
-        let body = payload::build(request, self.send_crop)?;
+        let body = payload::build(request, &self.model, self.send_crop)?;
         let remaining = self.timeout.checked_sub(started.elapsed())?;
         let mut response = self
             .agent
@@ -84,49 +82,7 @@ impl Gemini {
             .limit(MAX_RESPONSE_BYTES)
             .read_to_vec()
             .ok()?;
-        let ranking = parse(&bytes)?;
+        let ranking = answers::rank(&bytes, request)?;
         (request.accepts(&ranking) && started.elapsed() < self.timeout).then_some(ranking)
     }
-}
-
-#[derive(Deserialize)]
-struct Generation {
-    candidates: Vec<Completion>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Completion {
-    finish_reason: String,
-    content: Content,
-}
-
-#[derive(Deserialize)]
-struct Content {
-    parts: Vec<TextPart>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct TextPart {
-    text: String,
-    #[serde(default)]
-    thought: bool,
-    #[serde(rename = "thoughtSignature")]
-    _signature: Option<String>,
-}
-
-fn parse(bytes: &[u8]) -> Option<Ranking> {
-    let generation: Generation = serde_json::from_slice(bytes).ok()?;
-    let [completion] = generation.candidates.as_slice() else {
-        return None;
-    };
-    let (answer, reasoning) = completion.content.parts.split_last()?;
-    if completion.finish_reason != "STOP"
-        || answer.thought
-        || !reasoning.iter().all(|part| part.thought)
-    {
-        return None;
-    }
-    serde_json::from_str(&answer.text).ok()
 }
