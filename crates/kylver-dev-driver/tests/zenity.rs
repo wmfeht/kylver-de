@@ -313,3 +313,79 @@ fn zenity_replaces_selection_and_navigates_text() {
     assert_eq!(session.send(edit)["status"], "accepted");
     assert_eq!(session.result()["text"], "A Y");
 }
+
+#[test]
+#[ignore = "requires Zenity and Bubblewrap, run mise run test-zenity"]
+fn zenity_surface_wait_tracks_real_time_and_checks_references() {
+    for timing in ["hybrid", "realtime"] {
+        let mut session = Session::start(
+            &["inspect", "window_manage"],
+            &["--app", "zenity"],
+            Some(timing),
+        );
+        let state = session.send(json!({"op":"desktop.snapshot"}));
+        let target = &state["application"]["window"];
+        let before = session.focus(target);
+        let wait =
+            json!({"op":"ui.wait","until":{"surface":target,"stable_ms":150},"timeout_ms":4000});
+        let start = Instant::now();
+        let stable = session.send(wait);
+        assert!(start.elapsed() >= Duration::from_millis(150));
+        assert_eq!(stable["focused_window"], *target, "{stable}");
+        assert_eq!(stable["application"]["window"], *target);
+        assert_eq!(stable["timing"], timing);
+        assert_eq!(stable["virtual_ms"], before["virtual_ms"]);
+        assert_eq!(stable["virtual_ms"].is_u64(), timing == "hybrid");
+        let stale = session.send(json!({"op":"ui.wait","until":{"surface":"w4","stable_ms":150}}));
+        assert_eq!(stale["error"]["code"], "stale_target");
+        let invalid = session.send(
+            json!({"op":"ui.wait","until":{"surface":target,"stable_ms":150},"timeout_ms":149}),
+        );
+        assert_eq!(invalid["error"]["code"], "invalid_argument");
+    }
+}
+
+#[test]
+#[ignore = "requires the private test host built by mise run test-zenity"]
+fn zenity_host_can_step_fixture_only_virtual_time() {
+    let mut session = Session::start(&["inspect"], &[], Some("virtual"));
+    let initial = session.send(json!({"op":"desktop.snapshot"}));
+    assert_eq!(initial["virtual_ms"], 0, "{initial}");
+    let advance = json!({"op":"ui.wait","until":{"virtual_ms":31}});
+    assert_eq!(session.send(advance.clone())["virtual_ms"], 31);
+    assert_eq!(session.send(advance)["virtual_ms"], 31);
+    let backwards = session.send(json!({"op":"ui.wait","until":{"virtual_ms":30}}));
+    assert_eq!(backwards["error"]["code"], "invalid_argument");
+    let too_far = session.send(json!({"op":"ui.wait","until":{"virtual_ms":100},"timeout_ms":50}));
+    assert_eq!(too_far["error"]["code"], "timeout");
+    let scene = session.send(json!({"op":"ui.wait","until":{"settled":true}}));
+    let now = scene["virtual_ms"].as_u64().expect("virtual clock");
+    let target = &scene["focused_window"];
+    let stable = session.send(json!({"op":"ui.wait","until":{"surface":target,"stable_ms":150}}));
+    assert_eq!(stable["virtual_ms"], now + 150, "{stable}");
+}
+
+#[test]
+#[ignore = "requires Zenity and Bubblewrap, run mise run test-zenity"]
+fn zenity_wait_timeout_preserves_the_host_and_virtual_clock() {
+    let mut session = Session::open(&["inspect"]);
+    let wait = json!({"op":"ui.wait","until":{"settled":true},"timeout_ms":1});
+    let first = session.send(wait);
+    assert!(
+        first["ok"] == true || first["error"]["code"] == "timeout",
+        "{first}"
+    );
+    let settled = session.send(json!({"op":"ui.wait","until":{"settled":true},"timeout_ms":5000}));
+    let now = settled["virtual_ms"]
+        .as_u64()
+        .expect("virtual clock after retry");
+    let window = &settled["application"]["window"];
+    let elapsed = session
+        .send(json!({"op":"ui.wait","until":{"surface":window,"stable_ms":50},"timeout_ms":50}));
+    assert_eq!(elapsed["error"]["code"], "timeout", "{elapsed}");
+    let retry = session
+        .send(json!({"op":"ui.wait","until":{"surface":window,"stable_ms":50},"timeout_ms":5000}));
+    assert_eq!(retry["application"]["window"], *window, "{retry}");
+    let advance = session.send(json!({"op":"ui.wait","until":{"virtual_ms":now+16}}));
+    assert_eq!(advance["virtual_ms"], now + 16, "{advance}");
+}

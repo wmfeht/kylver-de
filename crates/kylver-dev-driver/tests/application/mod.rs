@@ -41,6 +41,10 @@ impl Drop for Session {
 
 impl Session {
     pub(super) fn with_app(grants: &[&str], options: &[&str]) -> Self {
+        Self::start(grants, options, None)
+    }
+
+    pub(super) fn start(grants: &[&str], options: &[&str], timing: Option<&str>) -> Self {
         let (client, host) = UnixStream::pair().expect("driver channel");
         let timeout = Some(Duration::from_secs(12));
         client.set_read_timeout(timeout).expect("read timeout");
@@ -57,7 +61,14 @@ impl Session {
             stream: BufReader::new(client),
             id: 0,
         };
-        let hello = session.send(json!({"op":"hello","version":1,"request":grants}));
+        let mut request = json!({"op":"hello","version":1,"request":grants});
+        if let Some(mode) = timing {
+            request["timing"] = mode.into();
+        }
+        let hello = session.send(request);
+        if let Some(mode) = timing {
+            assert_eq!(hello["timing"], mode, "{hello}");
+        }
         assert_eq!(hello["environment"], "isolated", "{hello}");
         assert_eq!(hello["granted"], json!(grants));
         session
