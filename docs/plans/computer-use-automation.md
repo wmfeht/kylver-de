@@ -148,6 +148,12 @@ These tasks belong to `kylver-dev-driver` and its private fixtures. Keep each be
 
   The [Zenity example](../architecture/computer-use.md#type-into-an-isolated-zenity-dialog) runs a sandboxed GTK entry dialog alongside disposable windows on the private Wayland display. The driver targets the dialog by session reference and checks focus, keyboard ownership, modal state and scene revision. Use `mise run test-zenity` to compare submitted text with the intended input. This covers a single application on the headless backend. Browser and XWayland clients, AT-SPI binding and live input remain open.
 
+- [ ] **Clock selection and surface stability**
+
+  Report `timing` in the handshake and reject incompatible timing requests. Use `virtual` for deterministic Kylver and Rune fixture timers and animation steps, `hybrid` for a stepped compositor with real third-party processes and Wayland callbacks, and `realtime` for live automation. Never advance an external process clock. Keep permissions, deadlines and leases on monotonic real time.
+
+  Accept `{"op":"ui.wait","until":{"surface":"w4","stable_ms":150}}` with the session's actual surface reference. Require a settled visible target and a continuous interval of unchanged content and geometry. Reset on changes, bound timeouts, and reject stale or inaccessible surfaces. Exercise delayed redraws, continuous updates, stale references, hover timing and deterministic repeated fixtures. Prefer condition checks to fixed sleeps in application demos.
+
 - [ ] **Operator-selected Wayland applications**
 
   Accept an explicit executable and arguments at driver startup. Keep launch authority outside the request stream. Use a disposable home, private display and synthetic files. Bind input and observations to the mapped application window and retain Zenity submission checks. Reject missing, ambiguous and replaced targets. Keep the live broker gates below in place.
