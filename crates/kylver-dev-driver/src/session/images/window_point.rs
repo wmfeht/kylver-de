@@ -2,6 +2,18 @@
 
 use super::{Capture, Code, CoordinateMapper, Duration, Store, Transform};
 
+impl Capture {
+    pub(super) fn window_mapper(&self) -> Option<CoordinateMapper> {
+        CoordinateMapper::new(
+            self.offset.map(f64::from),
+            120,
+            Transform::Normal,
+            self.native.dimensions().into(),
+            self.preview,
+        )
+    }
+}
+
 impl Store {
     pub(super) fn capture(&self, id: &str) -> Result<&Capture, Code> {
         self.current
@@ -10,21 +22,36 @@ impl Store {
             .ok_or(Code::StaleCapture)
     }
 
+    pub(crate) fn mark_pixel(&self, id: &str, mark: u32) -> Result<[u32; 2], Code> {
+        self.capture(id)?
+            .window_marks
+            .points
+            .get(&(mark as usize))
+            .copied()
+            .ok_or(Code::NotFound)?
+    }
+
+    pub(crate) fn verify_controls(
+        &self,
+        id: &str,
+        controls: &[super::ApplicationControl],
+    ) -> Result<(), Code> {
+        if self.capture(id)?.window_marks.controls != controls {
+            return Err(Code::StaleTarget);
+        }
+        Ok(())
+    }
+
     pub(crate) fn window_point(
         &self,
         id: &str,
         pixel: [u32; 2],
     ) -> Result<(u64, u64, [u32; 2]), Code> {
         let capture = self.capture(id)?;
-        let point = CoordinateMapper::new(
-            capture.offset.map(f64::from),
-            120,
-            Transform::Normal,
-            capture.native.dimensions().into(),
-            capture.preview,
-        )
-        .and_then(|mapper| mapper.pixel_center_logical(pixel))
-        .ok_or(Code::InvalidArgument)?;
+        let point = capture
+            .window_mapper()
+            .and_then(|mapper| mapper.pixel_center_logical(pixel))
+            .ok_or(Code::InvalidArgument)?;
         Ok((
             capture.revision,
             capture.frame_id,

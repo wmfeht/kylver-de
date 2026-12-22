@@ -162,33 +162,37 @@ impl Isolated {
         input: Input,
         dry_run: bool,
     ) -> Result<(String, Batch), Code> {
-        let (target, capture_revision, payload) = match input.recipient {
+        let (target, capture_revision, payload) = match &input.recipient {
             Recipient::Control(TargetRef::Bound { target }) => {
-                if self.refs.resolve_window(&self.id, &target)? != window {
+                if self.refs.resolve_window(&self.id, target)? != window {
                     return Err(Code::Denied);
                 }
                 (
-                    target,
+                    target.clone(),
                     None,
                     Payload::Keys {
                         keys: taps(&input.events)?,
                     },
                 )
             }
-            Recipient::Image { capture } => {
+            Recipient::Image { capture } | Recipient::Control(TargetRef::Mark { capture, .. }) => {
                 self.require("inspect")?;
                 self.require("capture")?;
-                let [Event::ClickPx { click_px }] = input.events.as_slice() else {
-                    return Err(Code::Unsupported);
+                let pixel = match (&input.recipient, input.events.as_slice()) {
+                    (Recipient::Image { .. }, [Event::ClickPx { click_px }]) => *click_px,
+                    (
+                        Recipient::Control(TargetRef::Mark { mark, .. }),
+                        [Event::Click { click: true }],
+                    ) => self.images.mark_pixel(capture, mark.get())?,
+                    _ => return Err(Code::Unsupported),
                 };
-                let (revision, frame_id, point) = self.images.window_point(&capture, *click_px)?;
+                let (revision, frame_id, point) = self.images.window_point(capture, pixel)?;
                 (
                     self.window(window),
                     Some(revision),
                     Payload::Click { frame_id, point },
                 )
             }
-            _ => return Err(Code::Unsupported),
         };
         if input.expect_focus.is_some_and(|name| name != target) {
             return Err(Code::Blocked);
@@ -198,6 +202,10 @@ impl Isolated {
         let revision = scene.structural_revision;
         if capture_revision.is_some_and(|expected| expected != revision) {
             return Err(Code::StaleFrame);
+        }
+        if let Recipient::Control(TargetRef::Mark { capture, .. }) = &input.recipient {
+            let controls = self.window_controls(&scene, window)?;
+            self.images.verify_controls(capture, &controls)?;
         }
         Ok((
             target,

@@ -152,3 +152,79 @@ fn application_overlay_suffix_is_never_silently_ignored_offline() {
         .is_err()
     );
 }
+
+fn deliver(store: &mut Store, options: Value, controls: Vec<ApplicationControl>) -> String {
+    let request: Screenshot = serde_json::from_value(options).expect("valid screenshot");
+    let result = store
+        .window_image(
+            "w4".into(),
+            12,
+            84,
+            RgbaImage::new(100, 80),
+            request,
+            controls,
+        )
+        .ok()
+        .expect("deliver");
+    result["capture"].as_str().expect("capture").to_owned()
+}
+
+#[test]
+fn application_overlay_click_only_accepts_current_sparse_page_and_matching_controls() {
+    let mut store = Store::default();
+    let controls = || {
+        vec![
+            control("list item", "Overview.txt", [10, 0, 80, 10]),
+            control("list item", "One.md", [10, 10, 80, 20]),
+            control("list item", "Two.md", [10, 30, 80, 20]),
+            control("list item", "Three.md", [10, 50, 80, 20]),
+        ]
+    };
+    let id = deliver(
+        &mut store,
+        json!({"delivery":"inline","region_px":[10,0,80,70],"max_width_px":40,
+        "annotate":{"mode":"accessibility","strategy":"raw","name_suffix":".md","offset":1,"max_marks":1}}),
+        controls(),
+    );
+    for absent in [1, 2, 4, u32::MAX] {
+        assert_eq!(store.mark_pixel(&id, absent), Err(Code::NotFound));
+    }
+    let pixel = store.mark_pixel(&id, 3).expect("mark");
+    assert_eq!(pixel, [20, 20]);
+    assert_eq!(store.window_point(&id, pixel), Ok((12, 84, [51, 41])));
+    assert_eq!(store.verify_controls(&id, &controls()), Ok(()));
+    let mut changed = controls();
+    changed[2].name = "Replaced.md".into();
+    assert_eq!(store.verify_controls(&id, &changed), Err(Code::StaleTarget));
+    let next = deliver(&mut store, json!({"delivery":"inline"}), vec![]);
+    assert_eq!(store.mark_pixel(&id, 3), Err(Code::StaleCapture));
+    assert_eq!(store.mark_pixel(&next, 3), Err(Code::NotFound));
+}
+
+#[test]
+fn application_overlay_click_refuses_clipping_rounding_and_hidden_overlaps() {
+    let mut store = Store::default();
+    let id = deliver(
+        &mut store,
+        json!({"delivery":"inline","max_width_px":25,
+        "annotate":{"mode":"accessibility","role":"list item"}}),
+        vec![
+            control("list item", "Clipped", [-5, 0, 15, 20]),
+            control("list item", "One pixel", [10, 21, 1, 10]),
+            control("list item", "Covered", [0, 40, 80, 20]),
+            control("button", "Hidden", [20, 40, 40, 20]),
+            control("list item", "Duplicate", [0, 60, 80, 20]),
+            control("list item", "Duplicate", [0, 60, 80, 20]),
+        ],
+    );
+    for mark in [1, 2] {
+        assert_eq!(store.mark_pixel(&id, mark), Err(Code::Blocked));
+    }
+    for mark in [3, 5] {
+        assert_eq!(store.mark_pixel(&id, mark), Err(Code::Ambiguous));
+    }
+    assert_eq!(store.mark_pixel(&id, 4), Err(Code::NotFound));
+    assert_eq!(store.mark_pixel(&id, 6), Err(Code::NotFound));
+    store.current.as_mut().expect("capture").created -= std::time::Duration::from_secs(31);
+    assert_eq!(store.mark_pixel(&id, 3), Err(Code::StaleCapture));
+}

@@ -156,7 +156,7 @@ mise run demo-strata -- --rename
 
 The [demo](../../scripts/demo-strata.py) starts the installed file manager under Kylver, enters `Projects`, previews `Launch.txt`, closes the preview and returns to `Demo`. It checks the folder titles and accessible names. It verifies that the preview contains `Launch Strata on Wayland.` and saves five PNGs and a JSONL trace in a new `target/strata-demo-*` directory. Use `mise run demo-strata -- --strata /absolute/path/to/strata --output-dir /path/to/runs` to override the executable and output parent.
 
-Use `--overlays` to compare a populated directory before annotation, with every mapped control and with only Markdown files. The script checks all 57 file and folder rows and compares the three selected names, numbers and rectangles on the same frame. It clicks the project brief in the latest screenshot and verifies the preview text. This last check only needs positive evidence of the filename and document text because the preview can extend beyond the tree limit. Each run saves the screenshots and JSONL trace in its own directory. Add `--show` to see each step.
+Use `--overlays` to compare a populated directory before annotation, with every mapped control and with only Markdown files. The script checks all 57 file and folder rows and compares the three selected names, numbers and rectangles on the same frame. It checks refusal of a superseded capture and a filtered-out mark, clicks the project brief by its current mark number and verifies the preview text. This last check only needs positive evidence of the filename and document text because the preview can extend beyond the tree limit. Each run saves the screenshots and JSONL trace in its own directory. Add `--show` to see each step.
 
 Use `--rename` to open the writable sample project, invoke the Rename editor with F2, replace `Launch.txt` with `Brief.txt` and check the preview text. The script checks that the old row disappears and saves four screenshots. The [disposable workspace](#test-file-changes-in-a-disposable-workspace) is discarded when the session ends.
 
@@ -243,6 +243,14 @@ With `inspect`, `capture` and `foreground_input`, send one primary click against
 ```jsonl
 {"id":16,"op":"input.perform","capture":"CAPTURE_ID","expect_focus":"WINDOW_REF","expected_revision":12,"request_id":"select-file","events":[{"click_px":[930,551]}]}
 ```
+
+Alternatively, supply the `mark` number from the latest screenshot's `control_map.marks` and use one `click` event. Replace `75` with the number returned for the intended control. This sends a primary pointer click to the control's center. It does not invoke an AT-SPI action.
+
+```jsonl
+{"id":17,"op":"input.perform","capture":"CAPTURE_ID","mark":75,"expect_focus":"WINDOW_REF","expected_revision":12,"request_id":"select-brief","events":[{"click":true}]}
+```
+
+Only marks on the returned page are eligible. The driver rechecks the accessible names, roles and bounds. It refuses clipped or overlapping targets, including overlaps with filtered controls. If the center pixel covers content outside the target in a scaled preview, capture again at native resolution.
 
 An out-of-bounds point is invalid. A new capture supersedes the previous one. A frame change, moved window or failed hit check can also invalidate a click. Inspect again after refusal. Verify the result independently after an accepted click. This route does not support held buttons, dragging or scrolling.
 
