@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: MIT
 
+#[cfg(debug_assertions)]
+mod activity;
+
 use std::io::{self, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::time::Instant;
@@ -49,7 +52,27 @@ impl Lease {
     }
 }
 
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum Request {
+    Panel(InspectPanel),
+    #[cfg(debug_assertions)]
+    Activity(kylver_protocol::ipc::broker::scene::ShowActivity),
+}
+
+impl Request {
+    fn version(&self) -> u32 {
+        match self {
+            Self::Panel(request) => request.version,
+            #[cfg(debug_assertions)]
+            Self::Activity(request) => request.version,
+        }
+    }
+}
+
 struct Pending {
+    #[cfg(debug_assertions)]
+    eligible: Option<activity::Context>,
     peer: UnixStream,
     deadline: Instant,
     bytes: [u8; FRAME_BYTES],
@@ -57,7 +80,7 @@ struct Pending {
 }
 
 impl Pending {
-    fn read(&mut self) -> Result<Option<InspectPanel>, ()> {
+    fn read(&mut self) -> Result<Option<Request>, ()> {
         if Instant::now() >= self.deadline {
             return Err(());
         }
@@ -72,10 +95,10 @@ impl Pending {
             return Ok(None);
         }
         let mut input = bytes;
-        let request = read_frame::<InspectPanel>(&mut input, FRAME_BYTES)
+        let request = read_frame::<Request>(&mut input, FRAME_BYTES)
             .map_err(|_| ())?
             .ok_or(())?;
-        if !input.is_empty() || request.version != VERSION {
+        if !input.is_empty() || request.version() != VERSION {
             return Err(());
         }
         Ok(Some(request))
@@ -89,6 +112,11 @@ fn send(peer: &mut UnixStream, event: Event) -> bool {
         && peer.write(&frame).is_ok_and(|n| n == frame.len())
 }
 
+fn quiet(peer: &mut UnixStream, executable: &TrustedExecutable) -> bool {
+    matches!(peer.read(&mut [0]), Err(e) if e.kind() == io::ErrorKind::WouldBlock)
+        && executable.authenticates(peer)
+}
+
 struct Watch {
     peer: UnixStream,
     lease: Lease,
@@ -96,9 +124,7 @@ struct Watch {
 
 impl Watch {
     fn current(&mut self, state: &KylverState, executable: &TrustedExecutable) -> bool {
-        let idle =
-            matches!(self.peer.read(&mut [0]), Err(e) if e.kind() == io::ErrorKind::WouldBlock);
-        if idle && executable.authenticates(&self.peer) && self.lease.observe(state).is_some() {
+        if quiet(&mut self.peer, executable) && self.lease.observe(state).is_some() {
             return true;
         }
         send(&mut self.peer, Event::Revoked);
@@ -113,6 +139,10 @@ pub(super) struct Channel {
     watch: Option<Watch>,
     #[cfg(debug_assertions)]
     drill_deadline: Option<Instant>,
+    #[cfg(debug_assertions)]
+    activity: Option<activity::Activity>,
+    #[cfg(debug_assertions)]
+    block_queued_activity: bool,
 }
 
 impl Channel {
@@ -124,6 +154,18 @@ impl Channel {
         }
     }
 
+    pub(super) fn stop(&mut self, state: &KylverState, _executable: &TrustedExecutable) -> bool {
+        #[cfg(debug_assertions)]
+        if self
+            .activity
+            .as_mut()
+            .is_some_and(|a| a.presented(state, _executable))
+        {
+            tracing::info!("STOP badge stopped by user");
+        }
+        self.cancel(state)
+    }
+
     pub(super) fn cancel(&mut self, state: &KylverState) -> bool {
         let mut lease = self.lease.take();
         if let Some(mut watch) = self.watch.take() {
@@ -131,6 +173,15 @@ impl Channel {
             lease = Some(watch.lease);
         }
         self.pending.clear();
+        #[cfg(debug_assertions)]
+        {
+            self.block_queued_activity = true;
+        }
+        #[cfg(debug_assertions)]
+        if let Some(mut activity) = self.activity.take() {
+            activity.revoke();
+            return true;
+        }
         #[cfg(debug_assertions)]
         if self.drill_deadline.take().is_some() {
             tracing::info!("STOP badge drill cancelled");
@@ -154,13 +205,25 @@ impl Channel {
 
     pub(super) fn shows_badge(&self) -> bool {
         #[cfg(debug_assertions)]
-        if self.drill_deadline.is_some() {
+        if self.drill_deadline.is_some() || self.activity.is_some() {
             return true;
         }
         self.lease.is_some() || self.watch.is_some()
     }
 
+    pub(super) fn needs_poll(&self) -> bool {
+        #[cfg(debug_assertions)]
+        if self.block_queued_activity {
+            return true;
+        }
+        self.shows_badge()
+    }
+
     pub(super) fn active(&self) -> bool {
+        #[cfg(debug_assertions)]
+        if self.activity.is_some() {
+            return true;
+        }
         !self.pending.is_empty() || self.watch.is_some()
     }
 
@@ -168,39 +231,67 @@ impl Channel {
         &mut self,
         listener: &UnixListener,
         executable: &TrustedExecutable,
-        state: &KylverState,
+        state: &mut KylverState,
     ) {
+        #[cfg(debug_assertions)]
+        self.activity.take_if(|a| !a.poll(state, executable));
         #[cfg(debug_assertions)]
         self.drill_deadline
             .take_if(|deadline| Instant::now() >= *deadline || state.capture_blocked());
         self.watch
             .take_if(|watch| !watch.current(state, executable));
         self.lease.take_if(|lease| lease.observe(state).is_none());
-        self.accept(listener, executable);
+        #[cfg(debug_assertions)]
+        if state.broker_activity || self.shows_badge() || state.capture_blocked() {
+            self.block_queued_activity = true;
+            for pending in &mut self.pending {
+                pending.eligible = None;
+            }
+        }
+        self.accept(listener, executable, state);
         for index in (0..self.pending.len()).rev() {
             let result = self.pending[index].read();
             if matches!(result, Ok(None)) {
                 continue;
             }
             let pending = self.pending.swap_remove(index);
-            if let Ok(Some(scope)) = result
-                && executable.authenticates(&pending.peer)
-            {
-                self.inspect(state, pending.peer, scope);
+            let Ok(Some(request)) = result else { continue };
+            if !executable.authenticates(&pending.peer) {
+                continue;
+            }
+            match request {
+                Request::Panel(scope) => self.inspect(state, pending.peer, scope),
+                #[cfg(debug_assertions)]
+                Request::Activity(request) => self.show(state, pending, request),
             }
         }
     }
 
-    fn accept(&mut self, listener: &UnixListener, executable: &TrustedExecutable) {
+    fn accept(
+        &mut self,
+        listener: &UnixListener,
+        executable: &TrustedExecutable,
+        _state: &KylverState,
+    ) {
         for _ in 0..MAX_CLIENTS {
-            let Ok((peer, _)) = listener.accept() else {
-                break;
+            let peer = match listener.accept() {
+                Ok((peer, _)) => peer,
+                #[cfg(debug_assertions)]
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    // A stop also covers requests already queued in the kernel.
+                    self.block_queued_activity = false;
+                    break;
+                }
+                Err(_) => break,
             };
             if self.pending.len() < MAX_CLIENTS
                 && peer.set_nonblocking(true).is_ok()
                 && executable.authenticates(&peer)
             {
                 self.pending.push(Pending {
+                    #[cfg(debug_assertions)]
+                    eligible: activity::Context::current(_state)
+                        .filter(|_| !self.block_queued_activity),
                     peer,
                     deadline: Instant::now() + HANDSHAKE,
                     bytes: [0; FRAME_BYTES],
@@ -251,7 +342,7 @@ mod tests {
         let executable = TrustedExecutable::sibling("kylver-broker", Some(&exe)).expect("peer");
         assert!(!Channel::with_drill(false).shows_badge());
         let mut channel = Channel::with_drill(true);
-        channel.poll(&listener, &executable, &state);
+        channel.poll(&listener, &executable, &mut state);
         assert!(channel.shows_badge());
         let (client, server) = UnixStream::pair().expect("pair");
         let scope = InspectPanel {
@@ -265,18 +356,18 @@ mod tests {
             Ok(Some(Event::Revoked))
         ));
         assert!(channel.cancel(&state));
-        channel.poll(&listener, &executable, &state);
+        channel.poll(&listener, &executable, &mut state);
         assert!(!channel.shows_badge());
         assert!(!channel.cancel(&state));
 
         let mut expired = Channel::with_drill(true);
         expired.drill_deadline = Some(Instant::now());
-        expired.poll(&listener, &executable, &state);
+        expired.poll(&listener, &executable, &mut state);
         assert!(!expired.shows_badge());
 
         let mut locked = Channel::with_drill(true);
         state.dispatch(Action::LockSession);
-        locked.poll(&listener, &executable, &state);
+        locked.poll(&listener, &executable, &mut state);
         assert!(!locked.shows_badge());
     }
 }

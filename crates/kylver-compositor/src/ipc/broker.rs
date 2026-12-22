@@ -151,7 +151,7 @@ impl BrokerProbe {
             return false;
         }
         // The badge can stay visible until the next poll after revocation.
-        self.channel.cancel(state);
+        self.channel.stop(state, &self.executable);
         self.stopped_pointers.insert(id);
         true
     }
@@ -188,7 +188,9 @@ impl BrokerProbe {
         if transition == KeyState::Released {
             return !matches!(std::mem::take(escape), Escape::Up);
         }
-        if super_held && self.channel.cancel(state) || matches!(escape, Escape::Consumed) {
+        if super_held && self.channel.stop(state, &self.executable)
+            || matches!(escape, Escape::Consumed)
+        {
             *escape = Escape::Consumed;
             return true;
         }
@@ -198,6 +200,10 @@ impl BrokerProbe {
 
     pub(super) fn shows_badge(&self) -> bool {
         self.channel.shows_badge()
+    }
+
+    pub(super) fn needs_poll(&self) -> bool {
+        self.scene.is_some() && self.channel.needs_poll()
     }
 
     pub(super) fn has_active_io(&self) -> bool {
@@ -214,7 +220,7 @@ impl BrokerProbe {
         self.channel.grant(state, scope, deadline);
     }
 
-    pub(super) fn poll(&mut self, state: &KylverState) {
+    pub(super) fn poll(&mut self, state: &mut KylverState) {
         for _ in 0..4 {
             let Ok((mut peer, _)) = self.ready.listener.accept() else {
                 break;
