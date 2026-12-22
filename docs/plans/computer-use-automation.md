@@ -192,7 +192,7 @@ These items do not block the core release. Keep them outside capability promotio
 
 - **Adaptive annotation ranking**
 
-  Compare with raw and deterministic results on approved fixtures and browser observations. Measure recall at a fixed mark budget, redundant marks, bad labels, turns, latency and bytes. Require separate consent for remote inference. Reject forged candidates, revalidate identity, retain deterministic fallback and require zero unauthorized disclosures or wrong-target actions.
+  The [Gemini adapter](../architecture/decisions.md) supports opt-in ranking on synthetic offline controls. Live use still requires separate protected consent and frame-bound authorization. Compare with raw and deterministic results on approved fixtures and browser observations. Measure recall at a fixed mark budget, redundant marks, bad labels, turns, latency and bytes. Require separate consent for remote inference. Reject forged candidates, revalidate identity, retain deterministic fallback and require zero unauthorized disclosures or wrong-target actions.
 
 - **External portal support**
 
