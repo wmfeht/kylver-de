@@ -4,6 +4,7 @@ use std::fs::{self, Permissions};
 use std::io::{self, BufReader, Write};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -27,34 +28,42 @@ const GRANTS: &[&str] = &[
 ];
 
 struct Mock {
-    dir: tempfile::TempDir,
+    bin_dir: tempfile::TempDir,
+    socket_dir: tempfile::TempDir,
     listener: UnixListener,
 }
 
 impl Mock {
     fn new() -> Self {
-        let dir = tempfile::Builder::new()
-            .permissions(Permissions::from_mode(0o700))
-            .tempdir()
-            .expect("private dir");
-        fs::copy(DRIVER, dir.path().join("driver")).expect("copy driver");
+        let mut private = tempfile::Builder::new();
+        private.permissions(Permissions::from_mode(0o700));
+        let bin_dir = private
+            .tempdir_in(Path::new(DRIVER).parent().expect("driver directory"))
+            .expect("private executable directory");
+        // A concurrent fork can inherit a writable copy and make exec fail with ETXTBSY.
+        fs::hard_link(DRIVER, bin_dir.path().join("driver")).expect("link driver");
         symlink(
             std::env::current_exe().expect("mock"),
-            dir.path().join("kylver-broker"),
+            bin_dir.path().join("kylver-broker"),
         )
         .expect("trusted mock");
-        let socket = dir.path().join("rank.sock");
+        let socket_dir = private.tempdir().expect("private socket directory");
+        let socket = socket_dir.path().join("rank.sock");
         let listener = UnixListener::bind(&socket).expect("bind");
         fs::set_permissions(socket, Permissions::from_mode(0o600)).expect("socket mode");
         listener.set_nonblocking(true).expect("nonblocking");
-        Self { dir, listener }
+        Self {
+            bin_dir,
+            socket_dir,
+            listener,
+        }
     }
 
     fn open(&self, grants: &[&str], dry_run: bool) -> Client {
-        let mut command = Command::new(self.dir.path().join("driver"));
+        let mut command = Command::new(self.bin_dir.path().join("driver"));
         command
             .arg("--decisions-socket")
-            .arg(self.dir.path().join("rank.sock"));
+            .arg(self.socket_dir.path().join("rank.sock"));
         let (client, hello) = Client::launch(command, grants, dry_run);
         assert_eq!(hello["granted"], json!(grants));
         client
@@ -232,7 +241,7 @@ fn adaptive_needs_host_opt_in_explicit_grant_and_execution() {
 #[test]
 fn adaptive_rejects_untrusted_broker_before_writing() {
     let mock = Mock::new();
-    let path = mock.dir.path().join("kylver-broker");
+    let path = mock.bin_dir.path().join("kylver-broker");
     fs::remove_file(&path).expect("remove symlink");
     symlink(DRIVER, path).expect("wrong executable");
     let mut client = mock.open(GRANTS, false);
