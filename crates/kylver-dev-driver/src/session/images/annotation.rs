@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: MIT
 
+mod tags;
+
 use std::io::Cursor;
 
 use base64::prelude::*;
-use image::{ImageFormat, Rgba, RgbaImage, imageops};
+use image::{ImageFormat, RgbaImage, imageops};
 use kylver_protocol::automation::decisions::{
     Candidate, MAX_CANDIDATES, MAX_INTENT_BYTES, Ranking, Request,
 };
@@ -12,6 +14,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{Capture, Code, Session};
+use tags::{Layout, Tag};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -60,9 +63,7 @@ impl Annotation {
     }
 
     fn includes(&self, el: &ElementInfo) -> bool {
-        el.key.is_some()
-            && matches!(el.role, "button" | "slider" | "checkbox" | "switch")
-            && self.role.as_ref().is_none_or(|role| role == el.role)
+        el.key.is_some() && self.role.as_ref().is_none_or(|role| role == el.role)
     }
 }
 
@@ -73,6 +74,23 @@ struct Projection {
 }
 
 impl Capture {
+    fn project_controls(
+        &self,
+        elements: Vec<ElementInfo>,
+        scale: f64,
+        layout: &mut Layout,
+    ) -> Vec<(ElementInfo, Projection)> {
+        elements
+            .into_iter()
+            .filter(|el| matches!(el.role, "button" | "slider" | "checkbox" | "switch"))
+            .filter_map(|el| {
+                let bounds = self.project(el.visible, scale)?;
+                layout.reserve(bounds.preview, el.key.as_deref());
+                Some((el, bounds))
+            })
+            .collect()
+    }
+
     fn project(&self, rect: [f32; 4], scale: f64) -> Option<Projection> {
         let mut native = [0; 4];
         let mut preview = [0; 4];
@@ -131,11 +149,12 @@ impl Mark {
         }
     }
 
-    fn render(mut self, image: &mut RgbaImage, capture: &mut Capture) -> Value {
+    fn render(mut self, image: &mut RgbaImage, capture: &mut Capture, tag: Option<Tag>) -> Value {
         capture.targets.push(self.target);
         let index = capture.targets.len();
         self.control["mark"] = json!(index);
-        draw(image, self.bounds.preview, index);
+        tags::outline(image, self.bounds.preview);
+        self.control["tag_bounds_px"] = json!(tag.map(|t| t.draw(image)));
         self.control
     }
 }
@@ -189,7 +208,10 @@ impl Session {
         dry_run: bool,
     ) -> Result<Value, Code> {
         let limit = options.limit()?;
-        let (mut marks, next_offset) = self.collect_marks(capture, options, scale, limit)?;
+        let mut layout = Layout::new(capture.preview, self.desktop.bar_edge());
+        let elements = self.desktop.elements();
+        let controls = capture.project_controls(elements, scale, &mut layout);
+        let (mut marks, next_offset) = self.collect_marks(controls, options, limit)?;
         let mut map = json!({"capture":capture.id,"next_offset":next_offset});
         if options.strategy == Strategy::Adaptive {
             let result = if self.dry_run || dry_run {
@@ -208,11 +230,20 @@ impl Session {
                 }
             }
         }
+        marks.truncate(limit);
+        let tags: Vec<_> = marks
+            .iter()
+            .enumerate()
+            .map(|(i, mark)| layout.place(mark.bounds.preview, i + 1))
+            .collect();
+        if layout.extend(image) {
+            map["content_size_px"] = json!(capture.preview);
+        }
         map["marks"] = Value::Array(
             marks
                 .into_iter()
-                .take(limit)
-                .map(|mark| mark.render(image, capture))
+                .zip(tags)
+                .map(|(mark, tag)| mark.render(image, capture, tag))
                 .collect(),
         );
         Ok(map)
@@ -256,28 +287,23 @@ impl Session {
 
     fn collect_marks(
         &mut self,
-        capture: &Capture,
+        mut elements: Vec<(ElementInfo, Projection)>,
         options: &Annotation,
-        scale: f64,
         limit: usize,
     ) -> Result<(Vec<Mark>, Option<usize>), Code> {
         let offset = options.offset.unwrap_or(0);
         let mut skipped = 0;
         let mut next_offset = None;
-        let mut elements = self.desktop.elements();
-        elements.retain(|e| options.includes(e));
+        elements.retain(|(e, _)| options.includes(e));
         if options.strategy != Strategy::Raw {
-            elements.sort_by(|a, b| {
+            elements.sort_by(|(a, _), (b, _)| {
                 a.visible[1]
                     .total_cmp(&b.visible[1])
                     .then(a.visible[0].total_cmp(&b.visible[0]))
             });
         }
         let mut marks = Vec::<Mark>::new();
-        for element in elements {
-            let Some(bounds) = capture.project(element.visible, scale) else {
-                continue;
-            };
+        for (element, bounds) in elements {
             let mut control = self.control(&element)?;
             let target = control["ref"].as_str().ok_or(Code::Internal)?.to_owned();
             let actions = control["actions"].as_array().ok_or(Code::Internal)?;
@@ -337,64 +363,11 @@ fn name_status(name: Option<&str>) -> &'static str {
     if icon_only { "icon-only" } else { "ok" }
 }
 
-const ACCENT: Rgba<u8> = Rgba([255, 198, 28, 255]);
-const INK: Rgba<u8> = Rgba([17, 22, 37, 255]);
-const DIGITS: [u16; 10] = [
-    0b111_101_101_101_111,
-    0b010_110_010_010_111,
-    0b111_001_111_100_111,
-    0b111_001_111_001_111,
-    0b101_101_111_001_001,
-    0b111_100_111_001_111,
-    0b111_100_111_101_111,
-    0b111_001_001_001_001,
-    0b111_101_111_101_111,
-    0b111_101_111_001_111,
-];
-
-fn draw(image: &mut RgbaImage, [x, y, w, h]: [u32; 4], mark: usize) {
-    for px in x..x + w {
-        image.put_pixel(px, y, ACCENT);
-        image.put_pixel(px, y + h - 1, ACCENT);
-    }
-    for py in y..y + h {
-        image.put_pixel(x, py, ACCENT);
-        image.put_pixel(x + w - 1, py, ACCENT);
-    }
-    let text = mark.to_string();
-    let width = 8 * text.len() as u32 + 2;
-    let left = x.min(image.width().saturating_sub(width));
-    let top = if y >= 19 {
-        for py in y - 5..y {
-            image.put_pixel(x, py, ACCENT);
-        }
-        y - 19
-    } else {
-        y.min(image.height().saturating_sub(14))
-    };
-    for py in top..(top + 14).min(image.height()) {
-        for px in left..(left + width).min(image.width()) {
-            image.put_pixel(px, py, ACCENT);
-        }
-    }
-    for (i, digit) in text.bytes().enumerate() {
-        let bits = DIGITS[(digit - b'0') as usize];
-        for row in 0..10 {
-            for col in 0..6 {
-                if bits & (1 << (14 - (row / 2 * 3 + col / 2))) != 0
-                    && let Some(pixel) =
-                        image.get_pixel_mut_checked(left + 2 + i as u32 * 8 + col, top + 2 + row)
-                {
-                    *pixel = INK;
-                }
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::time::Instant;
+
+    use image::Rgba;
 
     use super::*;
 

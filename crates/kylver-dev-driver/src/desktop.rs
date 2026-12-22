@@ -19,6 +19,7 @@ pub(crate) const POINTER_SETTLE_MS: u64 = 16;
 
 pub struct Desktop {
     panels: OfflinePanels,
+    bar_edge: BarEdge,
     pub now_ms: u64,
     pub recipient: Option<String>,
     suppress: bool,
@@ -41,22 +42,24 @@ fn label(value: Option<&str>) -> Option<String> {
 impl Desktop {
     pub fn new(fixture: FixtureProfile, variant: &Variant) -> Result<Self> {
         let [width, height] = variant.size;
+        let bar_edge = match variant.edge {
+            Edge::Left => BarEdge::Left,
+            Edge::Right => BarEdge::Right,
+            Edge::Top => BarEdge::Top,
+            Edge::Bottom => BarEdge::Bottom,
+        };
         let panels = OfflinePanels::new(HarnessConfig {
             mode: HarnessMode::Offline(fixture),
             viewport_size: (width as f32, height as f32),
             scale: variant.scale,
             embedded_fonts: true,
-            edge: Some(match variant.edge {
-                Edge::Left => BarEdge::Left,
-                Edge::Right => BarEdge::Right,
-                Edge::Top => BarEdge::Top,
-                Edge::Bottom => BarEdge::Bottom,
-            }),
+            edge: Some(bar_edge),
             extensions_dir: Some(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../extensions")),
             ..HarnessConfig::default()
         })?;
         let mut desktop = Self {
             panels,
+            bar_edge,
             now_ms: 0,
             recipient: None,
             suppress: false,
@@ -86,6 +89,10 @@ impl Desktop {
             || "bar".into(),
             |owner| owner.trim_start_matches("kylver.").to_owned(),
         )
+    }
+
+    pub(crate) fn bar_edge(&self) -> Option<BarEdge> {
+        (!self.panels.popup.is_visible()).then_some(self.bar_edge)
     }
 
     fn panel(&self) -> &ComponentPanelDriver {

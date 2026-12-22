@@ -243,9 +243,9 @@ impl Session {
                         scale,
                         transform: Transform::Normal,
                         preview_scale: Some(
-                            f64::from(rendered.width()) / f64::from(capture.native.width()),
+                            f64::from(capture.preview[0]) / f64::from(capture.native.width()),
                         ),
-                        size_px: capture.preview,
+                        size_px: rendered.dimensions().into(),
                         image: descriptor,
                     };
                     let mut result = super::fields(image)?;
@@ -273,4 +273,46 @@ fn check_size(result: &Value) -> Result<(), Failure> {
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::desktop::Desktop;
+    use crate::scenario::{Edge, Variant};
+    use kylver_shell_harness::fixtures::FixtureProfile;
+
+    #[test]
+    fn vertical_bar_tag_strip_keeps_scaled_preview_mapping() {
+        let hello = serde_json::from_value(json!({"version":1,"request":["inspect","capture"]}))
+            .expect("hello");
+        let (mut session, _) = Session::open(hello, None).expect("open");
+        session.desktop = Desktop::new(
+            FixtureProfile::Rich,
+            &Variant {
+                id: "vertical".into(),
+                size: [900, 1440],
+                edge: Edge::Left,
+                scale: 1.5,
+            },
+        )
+        .expect("side bar");
+        let mut args = json!({"max_width_px":30});
+        let plain = session
+            .image(Op::UiScreenshot, args.clone())
+            .ok()
+            .expect("plain");
+        args["annotate"] = json!({"mode":"accessibility"});
+        let with_tags = session
+            .image(Op::UiScreenshot, args)
+            .ok()
+            .expect("annotated");
+        let map = &with_tags["control_map"];
+        assert_eq!(map["content_size_px"], plain["size_px"]);
+        assert_eq!(with_tags["preview_scale"], plain["preview_scale"]);
+        assert_eq!(with_tags["size_px"][1], plain["size_px"][1]);
+        let width = plain["size_px"][0].as_u64().expect("width");
+        assert!(with_tags["size_px"][0].as_u64().expect("strip") > width);
+        assert!(map["marks"][0]["tag_bounds_px"][0].as_u64().expect("x") >= width);
+    }
 }
