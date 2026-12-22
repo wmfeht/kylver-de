@@ -149,6 +149,7 @@ pub enum NestedEvent {
     RedrawRequested,
     /// Host window keyboard focus changed.
     FocusChanged(bool),
+    Occluded(bool),
     /// Translated input event ready for [`crate::state::KylverState::handle_input_event`].
     Input(InputEvent<NestedInputBackend>),
 }
@@ -256,6 +257,7 @@ impl NestedInputAdapter {
             }
             WindowEvent::RedrawRequested => Some(NestedEvent::RedrawRequested),
             WindowEvent::CloseRequested => Some(NestedEvent::CloseRequested),
+            WindowEvent::Occluded(hidden) => Some(NestedEvent::Occluded(*hidden)),
             WindowEvent::Focused(focused) => {
                 if !*focused {
                     self.end_pinch();

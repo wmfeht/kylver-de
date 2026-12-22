@@ -84,3 +84,30 @@ fn broker_badge_loses_visibility_on_power_off_and_lock() {
     assert!(!state.broker_badge_presented());
     assert!(state.broker_badge_epoch().is_none());
 }
+
+#[test]
+fn broker_badge_requires_full_size_on_each_logical_and_physical_output() {
+    let (_display, mut state) = test_state("badge-size", Size::new(800, 600));
+    state.set_broker_activity(true);
+    for (width, height, scale_120, transform, expected) in [
+        (100, 100, 60, 0, false),
+        (200, 100, 240, 0, false),
+        (112, 35, 120, 0, false),
+        (36, 112, 120, 1, true),
+        (112, 36, 120, 1, false),
+    ] {
+        let output = state.add_output(OutputSummary {
+            name: "HDMI-A-1".to_owned(),
+            x: 800,
+            width,
+            height,
+            scale_120,
+            transform,
+            ..state.primary_output_info().expect("summary").clone()
+        });
+        let epoch = state.broker_badge_epoch();
+        state.record_broker_badge_frames(|_| epoch);
+        assert_eq!(state.broker_badge_presented(), expected, "{width}x{height}");
+        state.remove_output(output).expect("unplug");
+    }
+}

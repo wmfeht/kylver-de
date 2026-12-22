@@ -736,9 +736,10 @@ impl<'a> StartupPaths<'a> {
 }
 
 pub(crate) fn broker_badge_rect([width, height]: [f32; 2]) -> kylver_core::Rect {
-    let scale = 1.0_f32.min(width / 112.0).min(height / 36.0);
-    let w = 112.0 * scale;
-    let h = 36.0 * scale;
+    let [badge_width, badge_height] = broker_badge::SIZE;
+    let scale = 1.0_f32.min(width / badge_width).min(height / badge_height);
+    let w = badge_width * scale;
+    let h = badge_height * scale;
     kylver_core::Rect::new(
         ((width - w) * 0.5).floor().max(0.0),
         (height - h).clamp(0.0, 8.0),

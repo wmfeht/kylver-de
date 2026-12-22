@@ -71,6 +71,10 @@ impl InputDispatch<'_> {
             NestedEvent::RedrawRequested => {
                 outcome.needs_redraw = true;
             }
+            NestedEvent::Occluded(hidden) => {
+                self.state.set_broker_badge_occluded(hidden);
+                outcome.needs_redraw = !hidden && self.state.broker_activity;
+            }
             NestedEvent::FocusChanged(false) => self.lose_focus(&mut outcome),
             NestedEvent::FocusChanged(true) => {}
             NestedEvent::Input(input) => self.route(input, now, &mut outcome),
@@ -79,6 +83,7 @@ impl InputDispatch<'_> {
     }
 
     fn lose_focus(&mut self, outcome: &mut NestedEventOutcome) {
+        self.state.invalidate_broker_badge();
         self.state.handle_pinch_end(true, self.state.elapsed_ms());
         self.state.clear_suppressed_keys();
         self.state.clear_suppressed_pointer_buttons();
