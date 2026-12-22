@@ -5,7 +5,6 @@
 
 use std::path::{Path, PathBuf};
 
-use image::{ImageBuffer, ImageFormat, Rgba};
 use kylver_core::hdr::{
     BT2020_PRIMARIES, D65_WHITE, bt2020_to_rec709_matrix, bt2390_eetf_nits, encode_sdr_oetf_rgb,
     linear_to_pq, mul_mat3_vec3,
@@ -84,18 +83,8 @@ pub(super) fn encode_hdr_screenshot_pair(
     }
 
     let clipboard_png = if want_sdr {
-        let sdr_bytes = match sdr_bypass_frame {
-            Some(bypass) => encode_rgba8_png(bypass.rgba, bypass.width, bypass.height)?,
-            None => {
-                let sdr_rgba = tonemap_f16_to_sdr_rgba8(
-                    f16_frame,
-                    params.sdr_white_nits,
-                    stats.p99_9_peak_nits,
-                    params.sdr_oetf,
-                );
-                encode_rgba8_png(sdr_rgba, f16_frame.width, f16_frame.height)?
-            }
-        };
+        let sdr_bytes =
+            encode_sdr_companion_bytes(f16_frame, sdr_bypass_frame, params, stats.p99_9_peak_nits)?;
         std::fs::write(&save_path, &sdr_bytes)
             .map_err(|err| format!("failed to write screenshot {}: {err}", save_path.display()))?;
         copy_to_clipboard.then_some(sdr_bytes)
@@ -120,6 +109,29 @@ pub(super) fn encode_hdr_screenshot_pair(
             clipboard_png: None,
         },
     })
+}
+
+fn encode_sdr_companion_bytes(
+    f16_frame: &CaptureReadbackF16Result,
+    sdr_bypass_frame: Option<CaptureReadbackResult>,
+    params: HdrScreenshotParams,
+    p99_9_peak_nits: f32,
+) -> Result<Vec<u8>, String> {
+    if let Some(bypass) = sdr_bypass_frame {
+        return encode_rgba8_png_with_oetf(
+            bypass.rgba,
+            bypass.width,
+            bypass.height,
+            SdrEotfMode::SrgbPiecewise,
+        );
+    }
+    let sdr_rgba = tonemap_f16_to_sdr_rgba8(
+        f16_frame,
+        params.sdr_white_nits,
+        p99_9_peak_nits,
+        params.sdr_oetf,
+    );
+    encode_rgba8_png_with_oetf(sdr_rgba, f16_frame.width, f16_frame.height, params.sdr_oetf)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -382,13 +394,58 @@ pub(super) fn tonemap_f16_to_sdr_rgba8(
 }
 
 pub(super) fn encode_rgba8_png(rgba: Vec<u8>, width: u32, height: u32) -> Result<Vec<u8>, String> {
-    let Some(img) = ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(width, height, rgba) else {
+    encode_rgba8_png_with_oetf(rgba, width, height, SdrEotfMode::SrgbPiecewise)
+}
+
+pub(super) fn encode_rgba8_png_with_oetf(
+    rgba: Vec<u8>,
+    width: u32,
+    height: u32,
+    oetf: SdrEotfMode,
+) -> Result<Vec<u8>, String> {
+    let expected_len = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4));
+    if expected_len != Some(rgba.len()) {
         return Err("screenshot buffer size mismatch".to_owned());
-    };
+    }
     let mut png_bytes = Vec::new();
-    img.write_to(&mut std::io::Cursor::new(&mut png_bytes), ImageFormat::Png)
-        .map_err(|err| format!("failed to encode PNG screenshot: {err}"))?;
+    {
+        let mut encoder = png::Encoder::new(&mut png_bytes, width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        apply_sdr_png_color_metadata(&mut encoder, oetf);
+        let mut writer = encoder
+            .write_header()
+            .map_err(|err| format!("failed to write PNG screenshot header: {err}"))?;
+        writer
+            .write_image_data(&rgba)
+            .map_err(|err| format!("failed to encode PNG screenshot: {err}"))?;
+    }
     Ok(png_bytes)
+}
+
+fn apply_sdr_png_color_metadata(encoder: &mut png::Encoder<'_, &mut Vec<u8>>, oetf: SdrEotfMode) {
+    match oetf {
+        SdrEotfMode::SrgbPiecewise => {
+            encoder.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
+        }
+        SdrEotfMode::Gamma22 => {
+            encoder.set_source_gamma(png::ScaledFloat::from_scaled(45_455));
+        }
+        SdrEotfMode::Gamma24 | SdrEotfMode::Bt1886 { .. } => {
+            encoder.set_source_gamma(png::ScaledFloat::from_scaled(41_667));
+        }
+        SdrEotfMode::Custom { gamma } => {
+            let g = if gamma.is_finite() {
+                gamma.clamp(1.0, 10.0)
+            } else {
+                2.2
+            };
+            let scaled = (100_000.0 / g).round().clamp(1.0, u32::MAX as f32) as u32;
+            encoder.set_source_gamma(png::ScaledFloat::from_scaled(scaled));
+        }
+    }
 }
 
 fn safe_f16_nits(bits: u16) -> f32 {

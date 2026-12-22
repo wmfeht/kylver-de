@@ -249,6 +249,24 @@ impl SurfaceColorDescription {
     /// Returns `true` when this description uses non-default primaries or TF requiring
     /// `scene_hdr.wgsl` even on an SDR output.
     #[must_use]
+    pub fn source_gamut_hint(&self) -> ChromaticityCoords {
+        let container = self.primaries.coordinates();
+        if !is_valid_primaries_triangle(self.target_primaries) {
+            return container;
+        }
+        if !is_valid_primaries_triangle(container) {
+            return container;
+        }
+        if primaries_triangle_area(self.target_primaries) + 1e-4
+            < primaries_triangle_area(container)
+        {
+            self.target_primaries
+        } else {
+            container
+        }
+    }
+
+    #[must_use]
     pub const fn requires_hdr_shader_on_sdr_output(&self) -> bool {
         self.is_hdr()
             || !matches!(self.primaries, SurfacePrimaries::Rec709)
@@ -442,6 +460,24 @@ pub(crate) fn has_pending_color_state_dirty(states: &SurfaceData) -> bool {
         .get::<ColorRepresentationSurfaceCachedState>();
     let cur_seq = cr.current().dirty_seq;
     cr.pending().dirty_seq != cur_seq
+}
+
+pub(crate) fn primaries_triangle_area(coords: ChromaticityCoords) -> f32 {
+    let [r, g, b, _w] = coords;
+    0.5 * ((g[0] - r[0]) * (b[1] - r[1]) - (b[0] - r[0]) * (g[1] - r[1]))
+}
+
+pub(crate) fn is_valid_primaries_triangle(coords: ChromaticityCoords) -> bool {
+    let all_in_bounds = coords.iter().all(|&[x, y]| {
+        x.is_finite()
+            && y.is_finite()
+            && x > 0.0
+            && y > 0.0
+            && x < 1.0
+            && y < 1.0
+            && x + y <= 1.0001
+    });
+    all_in_bounds && primaries_triangle_area(coords) > 1e-4
 }
 
 /// Converts a floating-point CIE coordinate into the protocol `int` unit (`xy * 1_000_000`).

@@ -30,8 +30,8 @@ use smithay::{
 
 use crate::{
     color_management::{
-        SurfaceAlphaMode, SurfaceColorDescription, SurfacePrimaries, SurfaceTransferFunction,
-        surface_color_description, surface_color_description_from_states,
+        SurfaceAlphaMode, SurfaceColorDescription, SurfaceColorRenderIntent, SurfacePrimaries,
+        SurfaceTransferFunction, surface_color_description, surface_color_description_from_states,
     },
     state::KylverState,
     xwayland::ManagedWindow,
@@ -307,6 +307,7 @@ pub(super) fn hash_quad_color_uniforms(hash: &mut u64, uniforms: Option<QuadColo
         c.primaries_row1,
         c.primaries_row2,
         c.params_c,
+        c.black_params,
     ] {
         for v in vec {
             fnv1a_mix_u64(hash, u64::from(v.to_bits()));
@@ -334,6 +335,7 @@ pub(super) fn mix_backdrop_color_uniforms(
     h.mix_f32_slice(&c.primaries_row1);
     h.mix_f32_slice(&c.primaries_row2);
     h.mix_f32_slice(&c.params_c);
+    h.mix_f32_slice(&c.black_params);
 }
 
 /// Builds a `SceneItem` for a resolved surface buffer, bypassing the 8-bit `SinglePixelTextureCache`
@@ -441,20 +443,83 @@ pub(super) const fn map_alpha_mode(mode: SurfaceAlphaMode) -> u32 {
     }
 }
 
-pub(super) const fn surface_tf_to_sdr_eotf(
-    tf: SurfaceTransferFunction,
+fn bt1886_eotf_for_desc(desc: SurfaceColorDescription) -> SdrEotfMode {
+    let min_lum = if desc.min_lum_nits.is_finite() {
+        desc.min_lum_nits.max(0.0)
+    } else {
+        0.0
+    };
+    let max_lum = if desc.max_lum_nits.is_finite() && desc.max_lum_nits > min_lum + 1e-4 {
+        desc.max_lum_nits
+    } else if desc.reference_lum_nits.is_finite() && desc.reference_lum_nits > min_lum + 1e-4 {
+        desc.reference_lum_nits
+    } else {
+        100.0
+    };
+    if max_lum <= min_lum + 1e-4 {
+        return SdrEotfMode::Gamma24;
+    }
+    SdrEotfMode::Bt1886 { min_lum, max_lum }
+}
+
+pub(super) fn surface_tf_to_sdr_eotf(
+    desc: SurfaceColorDescription,
     default_eotf: SdrEotfMode,
 ) -> SdrEotfMode {
-    match tf {
+    match desc.transfer {
+        SurfaceTransferFunction::SrgbPiecewise | SurfaceTransferFunction::CompoundPower24 => {
+            SdrEotfMode::SrgbPiecewise
+        }
         SurfaceTransferFunction::Gamma22 => SdrEotfMode::Gamma22,
-        SurfaceTransferFunction::Bt1886 => SdrEotfMode::Gamma24,
+        SurfaceTransferFunction::Bt1886 => bt1886_eotf_for_desc(desc),
         SurfaceTransferFunction::Power(g) => SdrEotfMode::Custom { gamma: g },
-        SurfaceTransferFunction::SrgbPiecewise
-        | SurfaceTransferFunction::CompoundPower24
-        | SurfaceTransferFunction::ExtLinear
+        SurfaceTransferFunction::ExtLinear
         | SurfaceTransferFunction::St2084Pq
         | SurfaceTransferFunction::Hlg => default_eotf,
     }
+}
+
+pub(super) fn surface_min_lum_nits(desc: Option<SurfaceColorDescription>) -> f32 {
+    let Some(d) = desc else {
+        return 0.0;
+    };
+    if d.target_min_lum_nits.is_finite() && d.target_min_lum_nits > 0.0 {
+        d.target_min_lum_nits
+    } else if d.min_lum_nits.is_finite() {
+        d.min_lum_nits.max(0.0)
+    } else {
+        0.0
+    }
+}
+
+pub(super) fn ext_linear_reference_scale(
+    desc: Option<SurfaceColorDescription>,
+    desktop_sdr_white_nits: f32,
+    intent: SurfaceColorRenderIntent,
+) -> f32 {
+    if intent != SurfaceColorRenderIntent::Perceptual {
+        return 1.0;
+    }
+    let Some(d) = desc else {
+        return 1.0;
+    };
+    let ref_lum = d.reference_lum_nits;
+    if !ref_lum.is_finite() || ref_lum <= 1.0 {
+        return 1.0;
+    }
+    if !desktop_sdr_white_nits.is_finite() || desktop_sdr_white_nits <= 0.0 {
+        return 1.0;
+    }
+    desktop_sdr_white_nits / ref_lum
+}
+
+pub(super) fn is_relative_gamut_intent(desc: Option<SurfaceColorDescription>) -> bool {
+    desc.is_some_and(|d| {
+        matches!(
+            d.render_intent,
+            SurfaceColorRenderIntent::Relative | SurfaceColorRenderIntent::RelativeBpc
+        )
+    })
 }
 
 pub(super) fn primaries_matrix_for(primaries: SurfacePrimaries) -> Mat3 {
