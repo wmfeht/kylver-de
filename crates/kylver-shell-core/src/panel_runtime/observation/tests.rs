@@ -228,3 +228,39 @@ fn panel_observation_redacts_secure_non_input_and_subtree() {
         && node.name_status == NameStatus::Redacted
         && node.actions.is_empty()));
 }
+
+#[test]
+fn panel_observation_redacts_keyed_text_and_search_wrappers() {
+    let mut panel =
+        RunePanelComponent::new(SurfaceSpec::bar("test", BarEdge::Top, 32.), (), |_, _| {
+            let input = |role| {
+                el().size(108., 24.)
+                    .key(role)
+                    .role(role)
+                    .label("sensitive-label")
+                    .child(button("sensitive-child"))
+            };
+            rune::row()
+                .child(input("textbox"))
+                .child(input("searchbox"))
+                .child(button("public"))
+        })
+        .expect("create panel");
+    panel.set_viewport((400., 32.), 1.);
+    panel.observe_next_frame(7);
+    let seq = step(&mut panel);
+    let tree = panel.panel_tree(7, seq).expect("observed frame");
+    for role in ["textinput", "searchinput"] {
+        assert!(tree.nodes.iter().any(|node| node.role == role
+            && node.name_status == NameStatus::Redacted
+            && node.name.is_none()
+            && node.actions.is_empty()));
+    }
+    assert_eq!(
+        tree.nodes
+            .iter()
+            .filter_map(|node| node.name.as_deref())
+            .collect::<Vec<_>>(),
+        ["public"]
+    );
+}

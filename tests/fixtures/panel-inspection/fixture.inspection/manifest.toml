@@ -1,0 +1,10 @@
+id = "fixture.inspection"
+name = "Inspection fixture"
+version = "1.0.0"
+entry = "init.luau"
+kinds = ["bar"]
+capabilities = []
+
+[defaults]
+section = "right"
+priority = 0
