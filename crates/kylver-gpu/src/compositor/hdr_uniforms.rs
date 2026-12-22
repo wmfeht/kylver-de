@@ -4,7 +4,10 @@
 //! pipeline mode selection, and clear-color linearization for [`super::SceneCompositor`].
 
 use bytemuck::{Pod, Zeroable};
-use kylver_core::hdr::{Mat3, decode_sdr_eotf_rgb, mul_mat3_vec3, rec709_to_bt2020_matrix};
+use kylver_core::hdr::{
+    HlgDisplayRange, LuminanceRange, Mat3, PQ_MAX_NITS, bt1886_k, decode_sdr_eotf_rgb,
+    hlg_black_lift_beta, linear_to_pq, mul_mat3_vec3, rec709_to_bt2020_matrix,
+};
 use kylver_tokens::hdr::{
     DEFAULT_SDR_WHITE_NITS, HdrContentConfig, InverseToneMapMode, SdrEotfMode, SdrToHdrConfig,
     ToneMapOperator,
@@ -33,6 +36,8 @@ pub const SDR_EOTF_GAMMA22: u32 = 1;
 pub const SDR_EOTF_GAMMA24: u32 = 2;
 /// SDR EOTF decode/encode mode: power curve `g` in `1.0..=10.0` with signed mirroring.
 pub const SDR_EOTF_POWER: u32 = 3;
+/// SDR EOTF decode mode: ITU-R BT.1886 with normalized black-lift parameter `k` in `params_c.w`.
+pub const SDR_EOTF_BT1886: u32 = 4;
 
 /// Alpha mode bits: premultiplied in electrical (encoded) space.
 pub const ALPHA_MODE_PREMULTIPLIED_ELECTRICAL: u32 = 0;
@@ -67,6 +72,12 @@ pub const COLOR_FLAG_OUTPUT_IS_SDR: u32 = 1 << 3;
 pub const COLOR_FLAG_TARGET_IS_SRGB_FORMAT: u32 = 1 << 4;
 /// Flag allowing values above `target_peak_nits` in Path B Step B4 (`Passthrough` unclipped).
 pub const COLOR_FLAG_HDR_PASSTHROUGH_UNCLIPPED: u32 = 1 << 5;
+/// Flag writing linear BT.2020 `[0.0, 1.0]` when `COLOR_FLAG_OUTPUT_IS_SDR` is set, skipping
+/// the Rec.709 gamut compression and SDR OETF tail for calibrated inter-pass output.
+pub const COLOR_FLAG_CALIBRATED_SDR_LINEAR_BT2020: u32 = 1 << 6;
+/// Flag selecting constant-lightness relative Oklab gamut boundary clipping instead of perceptual
+/// soft shoulder compression.
+pub const COLOR_FLAG_GAMUT_INTENT_RELATIVE: u32 = 1 << 7;
 
 /// 8-bit ITU-R BT.709/BT.2020 narrow-range black-level offset (`16 / 255`).
 pub const LIMITED_RANGE_8BIT_OFFSET: f32 = 16.0 / 255.0;
@@ -140,10 +151,10 @@ pub struct QuadColorUniforms {
     /// `.x` = `sdr_reference_nits` (for `output_is_sdr` down-tonemap, default `203.0`),
     /// `.y` = `range_offset`,
     /// `.z` = `range_scale`,
-    /// `.w` = reserved (`0.0`).
+    /// `.w` = `bt1886_k` (`[0.0, 1.0)`) when `sdr_eotf_mode == SDR_EOTF_BT1886`.
     pub params_c: [f32; 4],
-    /// Explicit 16-byte padding (`vec4<f32>`) aligning this struct to 128 bytes.
-    pub _pad_color: [f32; 4],
+    /// WGSL `vec4<f32>`: `[source_min_nits, target_min_nits, hlg_beta, 0.0]` for Path B black floor.
+    pub black_params: [f32; 4],
 }
 
 /// Combined 256-byte uniform slot matching the shared scene dynamic-offset slab and
@@ -185,7 +196,8 @@ impl QuadColorUniforms {
         match mode {
             SdrEotfMode::SrgbPiecewise => (SDR_EOTF_SRGB_PIECEWISE, 2.2),
             SdrEotfMode::Gamma22 => (SDR_EOTF_GAMMA22, 2.2),
-            SdrEotfMode::Gamma24 | SdrEotfMode::Bt1886 { .. } => (SDR_EOTF_GAMMA24, 2.4),
+            SdrEotfMode::Gamma24 => (SDR_EOTF_GAMMA24, 2.4),
+            SdrEotfMode::Bt1886 { .. } => (SDR_EOTF_BT1886, 2.4),
             SdrEotfMode::Custom { gamma } => {
                 let g = if gamma.is_finite() {
                     gamma.clamp(1.0, 10.0)
@@ -202,7 +214,7 @@ impl QuadColorUniforms {
     pub fn sdr_eotf_from_params(mode: u32, gamma: f32) -> SdrEotfMode {
         match mode {
             SDR_EOTF_SRGB_PIECEWISE => SdrEotfMode::SrgbPiecewise,
-            SDR_EOTF_GAMMA24 => SdrEotfMode::Gamma24,
+            SDR_EOTF_GAMMA24 | SDR_EOTF_BT1886 => SdrEotfMode::Gamma24,
             SDR_EOTF_POWER => {
                 let g = if gamma.is_finite() {
                     gamma.clamp(1.0, 10.0)
@@ -232,8 +244,8 @@ impl QuadColorUniforms {
             primaries_row0: r0,
             primaries_row1: r1,
             primaries_row2: r2,
-            params_c: [safe_white, 0.0, 1.0, 0.0],
-            _pad_color: [0.0; 4],
+            params_c: [safe_white, 0.0, 1.0, sdr_eotf_bt1886_k(eotf)],
+            black_params: [0.0; 4],
         }
     }
 
@@ -252,7 +264,7 @@ impl QuadColorUniforms {
             primaries_row1: [0.0, 1.0, 0.0, 0.0],
             primaries_row2: [0.0, 0.0, 1.0, 0.0],
             params_c: [DEFAULT_SDR_WHITE_NITS, 0.0, 1.0, 0.0],
-            _pad_color: [0.0; 4],
+            black_params: [0.0; 4],
         }
     }
 
@@ -288,8 +300,8 @@ impl QuadColorUniforms {
             primaries_row0: r0,
             primaries_row1: r1,
             primaries_row2: r2,
-            params_c: [white, 0.0, 1.0, 0.0],
-            _pad_color: [0.0; 4],
+            params_c: [white, 0.0, 1.0, sdr_eotf_bt1886_k(cfg.eotf)],
+            black_params: [0.0; 4],
         }
     }
 
@@ -318,7 +330,9 @@ impl QuadColorUniforms {
         let midtone_gamma = sanitize_positive(cfg.midtone_gamma, 1.0);
         let rolloff_knee = sanitize_finite(cfg.rolloff_knee, 0.75).clamp(0.50, 0.95);
         let saturation = sanitize_non_negative(cfg.saturation, 1.0);
-        let black_offset = sanitize_finite(cfg.black_level_offset, 0.0);
+        let target_peak_pq = linear_to_pq(target_peak / PQ_MAX_NITS);
+        let black_offset =
+            sanitize_finite(cfg.black_level_offset, 0.0).clamp(-0.5 * target_peak_pq, 0.05);
         let tone_map_mode = match cfg.tone_map {
             ToneMapOperator::Passthrough => HDR_TONE_MAP_PASSTHROUGH,
             ToneMapOperator::Bt2390Eetf => HDR_TONE_MAP_BT2390_EETF,
@@ -345,7 +359,7 @@ impl QuadColorUniforms {
             primaries_row1: r1,
             primaries_row2: r2,
             params_c: [DEFAULT_SDR_WHITE_NITS, 0.0, 1.0, 0.0],
-            _pad_color: [0.0; 4],
+            black_params: [0.0; 4],
         }
     }
 
@@ -407,14 +421,60 @@ impl QuadColorUniforms {
         self
     }
 
+    #[must_use]
+    pub fn with_black_floor(mut self, source_min_nits: f32, target_min_nits: f32) -> Self {
+        self.black_params[0] = sanitize_non_negative(source_min_nits, 0.0);
+        self.black_params[1] = sanitize_non_negative(target_min_nits, 0.0);
+        self
+    }
+
+    #[must_use]
+    pub fn with_hlg_display_black(mut self, min_lum_nits: f32) -> Self {
+        let peak_nits = sanitize_positive(self.params_b[2], 1000.0);
+        self.black_params[2] = hlg_black_lift_beta(HlgDisplayRange {
+            min_lum_nits: sanitize_non_negative(min_lum_nits, 0.0),
+            peak_nits,
+        });
+        self
+    }
+
+    #[must_use]
+    pub const fn with_relative_gamut_intent(mut self, relative: bool) -> Self {
+        if relative {
+            self.color_flags |= COLOR_FLAG_GAMUT_INTENT_RELATIVE;
+        } else {
+            self.color_flags &= !COLOR_FLAG_GAMUT_INTENT_RELATIVE;
+        }
+        self
+    }
+
+    #[must_use]
+    pub const fn with_calibrated_sdr_linear_bt2020(mut self, enabled: bool) -> Self {
+        if enabled {
+            self.color_flags |= COLOR_FLAG_CALIBRATED_SDR_LINEAR_BT2020;
+        } else {
+            self.color_flags &= !COLOR_FLAG_CALIBRATED_SDR_LINEAR_BT2020;
+        }
+        self
+    }
+
     /// Returns `(white_nits, eotf)` decoded from a desktop-chrome uniform block, falling back to
     /// `(203.0, Gamma22)` when `self` is `None`.
     pub(super) fn chrome_clear_params(chrome: Option<Self>) -> (f32, SdrEotfMode) {
         match chrome {
-            Some(c) => (
-                sanitize_positive(c.params_a[0], DEFAULT_SDR_WHITE_NITS),
-                Self::sdr_eotf_from_params(c.sdr_eotf_mode, c.params_a[1]),
-            ),
+            Some(c) => {
+                let white = sanitize_positive(c.params_a[0], DEFAULT_SDR_WHITE_NITS);
+                let eotf = if c.sdr_eotf_mode == SDR_EOTF_BT1886 {
+                    let k = sanitize_non_negative(c.params_c[3], 0.0).min(1.0 - f32::EPSILON);
+                    SdrEotfMode::Bt1886 {
+                        min_lum: k.powf(2.4) * white,
+                        max_lum: white,
+                    }
+                } else {
+                    Self::sdr_eotf_from_params(c.sdr_eotf_mode, c.params_a[1])
+                };
+                (white, eotf)
+            }
             None => (DEFAULT_SDR_WHITE_NITS, SdrEotfMode::Gamma22),
         }
     }
@@ -464,6 +524,16 @@ fn sanitize_non_negative(value: f32, fallback: f32) -> f32 {
 
 fn sanitize_finite(value: f32, fallback: f32) -> f32 {
     if value.is_finite() { value } else { fallback }
+}
+
+fn sdr_eotf_bt1886_k(mode: SdrEotfMode) -> f32 {
+    match mode {
+        SdrEotfMode::Bt1886 { min_lum, max_lum } => bt1886_k(LuminanceRange {
+            min_nits: min_lum,
+            max_nits: max_lum,
+        }),
+        _ => 0.0,
+    }
 }
 
 pub(super) fn select_pipeline_mode(
