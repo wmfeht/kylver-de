@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 
+mod pointer;
+
 use std::path::Path;
 use std::time::Instant;
 
@@ -10,7 +12,7 @@ use kylver_shell_core::{BarEdge, ComponentPanelDriver, PanelDriver};
 use kylver_shell_harness::{
     HarnessConfig, HarnessMode, OfflinePanels, fixtures::FixtureProfile, render_runtime,
 };
-use rune::{ElementInfo, Pick, PointerButton};
+use rune::ElementInfo;
 use serde_json::{Value, json};
 
 use crate::scenario::{Edge, Fault, Selector, Variant};
@@ -155,31 +157,6 @@ impl Desktop {
         json!({"in_scope":in_scope,"match_count":count,"controls":controls,"truncated":candidates.len()>LIMIT})
     }
 
-    fn validate_hit(&self, key: &str, path: &str, x: f32, y: f32) -> Result<()> {
-        let picked = self
-            .panel()
-            .cpu_runtime()
-            .runtime()
-            .element_at_with(x, y, Pick::new().interactive(true))
-            .context("no hit")?;
-        ensure!(
-            picked.key() == Some(key) && picked.path() == path,
-            "pointer target changed, hit {:?}",
-            picked.key()
-        );
-        Ok(())
-    }
-
-    pub(crate) fn check_hit(&self, element: &ElementInfo) -> Result<()> {
-        let [x, y, w, h] = element.visible;
-        self.validate_hit(
-            element.key.as_deref().context("unkeyed")?,
-            &element.path,
-            x + w * 0.5,
-            y + h * 0.5,
-        )
-    }
-
     pub(crate) fn activate(&mut self, element: &ElementInfo) -> Result<()> {
         let key = element.key.as_deref().context("unkeyed")?;
         let panel = if self.panels.popup.is_visible() {
@@ -196,45 +173,10 @@ impl Desktop {
         self.advance(96)
     }
 
-    fn pointer(&mut self, element: &ElementInfo, phase: Option<bool>) -> Result<()> {
-        ensure!(!element.disabled, "disabled");
-        self.check_hit(element)?;
-        let [left, top, w, h] = element.visible;
-        let (x, y) = (left + w * 0.5, top + h * 0.5);
-        let panel = if self.panels.popup.is_visible() {
-            &mut self.panels.popup
-        } else {
-            &mut self.panels.bar
-        };
-        if let Some(pressed) = phase {
-            panel.on_pointer_button(x, y, PointerButton::Primary, pressed);
-        } else {
-            panel.on_pointer_move(x, y);
-        }
-        Ok(())
-    }
-
-    pub(crate) fn hover(&mut self, element: &ElementInfo) -> Result<()> {
-        self.pointer(element, None)?;
-        self.advance(POINTER_SETTLE_MS)?;
-        #[cfg(test)]
-        {
-            self.now_ms += self.hover_lag_ms;
-        }
-        Ok(())
-    }
-
-    pub(crate) fn press_and_release(&mut self, element: &ElementInfo) -> Result<()> {
-        self.pointer(element, Some(true))?;
-        self.recipient.clone_from(&element.key);
-        self.pointer(element, Some(false))?;
-        self.advance(96)
-    }
-
     pub fn click(&mut self, element: &ElementInfo) -> Result<()> {
         let before = self.panels.hub().pipewire().snapshot();
-        self.hover(element)?;
-        self.press_and_release(element)?;
+        let hit = self.hover(element)?;
+        self.press_and_release(hit)?;
         if self.suppress {
             self.panels.hub().pipewire().set_snapshot(before);
             self.panels.hub().sync_service_snapshots();

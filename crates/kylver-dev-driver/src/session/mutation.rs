@@ -225,9 +225,9 @@ impl Session {
                 .map_err(|_| Code::StaleTarget)?,
             Action::Control(element, pointer) => {
                 if pointer {
-                    self.desktop.hover(&element).map_err(|_| Code::Blocked)?;
+                    let hit = self.desktop.hover(&element).map_err(|_| Code::Blocked)?;
                     before_press(self)?;
-                    self.desktop.press_and_release(&element)
+                    self.desktop.press_and_release(hit)
                 } else {
                     self.desktop.activate(&element)
                 }
