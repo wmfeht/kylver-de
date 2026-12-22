@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use kylver_protocol::automation::{read_frame, write_frame};
+use kylver_protocol::automation::{ErrorCode, Limits, read_frame, write_frame};
 use kylver_protocol::ipc::{
     broker::{
         TrustedExecutable,
@@ -19,6 +19,8 @@ use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 use tokio::time::timeout_at;
+
+use crate::grants::Cancellation;
 
 pub async fn readiness(
     socket: &Path,
@@ -96,6 +98,8 @@ impl Channel {
                 break;
             }
         }
+        // A consumed revocation byte must not leave a quiet, reusable watch.
+        self.deadline = Instant::now();
     }
 }
 
@@ -110,7 +114,7 @@ impl SceneWatch {
         Self::open(&path(&default_socket_path()), compositor, scope, deadline).await
     }
 
-    async fn open(
+    pub async fn open(
         socket: &Path,
         compositor: TrustedExecutable,
         scope: InspectPanel,
@@ -129,6 +133,44 @@ impl SceneWatch {
 
     pub fn current(&self) -> Option<&PanelScene> {
         self.channel.current().then_some(&self.scene)
+    }
+
+    fn check_live(&self, cancellation: &Cancellation) -> Result<(), ErrorCode> {
+        if self.current().is_none() || cancellation.cancelled(Instant::now()) {
+            return Err(ErrorCode::Revoked);
+        }
+        Ok(())
+    }
+
+    pub async fn wait_stable(
+        &mut self,
+        stable: Duration,
+        timeout: Duration,
+        cancellation: &Cancellation,
+    ) -> Result<(), ErrorCode> {
+        if stable.is_zero()
+            || stable > timeout
+            || timeout > Duration::from_millis(Limits::default().max_wait_ms)
+        {
+            return Err(ErrorCode::InvalidArgument);
+        }
+        let start = Instant::now();
+        self.check_live(cancellation)?;
+        if matches!(self.scene.last_frame_seq, None | Some(0)) {
+            return Err(ErrorCode::StaleFrame);
+        }
+        tokio::select! {
+            biased;
+            () = cancellation.wait() => return Err(ErrorCode::Revoked),
+            () = self.channel.revoked() => return Err(ErrorCode::Revoked),
+            () = tokio::time::sleep_until((start + stable).into()) => {}
+        }
+        self.check_live(cancellation)?;
+        // A shared timer deadline counts as stable if the watch is still live.
+        if stable < timeout && start.elapsed() >= timeout {
+            return Err(ErrorCode::Timeout);
+        }
+        Ok(())
     }
 
     pub async fn revoked(mut self) {
@@ -206,7 +248,7 @@ mod tests {
     use super::*;
     use tokio::net::UnixListener;
 
-    fn scene() -> PanelScene {
+    pub(super) fn scene() -> PanelScene {
         PanelScene {
             scope: InspectPanel {
                 version: VERSION,
@@ -225,7 +267,7 @@ mod tests {
         }
     }
 
-    async fn sample(expected: &Path, event: Event) -> (Option<SceneWatch>, UnixStream) {
+    pub(super) async fn sample(expected: &Path, event: Event) -> (Option<SceneWatch>, UnixStream) {
         let dir = tempfile::tempdir().expect("directory");
         let path = dir.path().join("scene");
         let socket = UnixListener::bind(&path).expect("listener");
@@ -267,3 +309,6 @@ mod tests {
 
 #[cfg(test)]
 mod activity_tests;
+
+#[cfg(test)]
+mod stability_tests;
