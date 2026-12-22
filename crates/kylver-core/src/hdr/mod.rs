@@ -9,6 +9,7 @@ mod color;
 pub mod icc;
 mod lut;
 mod matcher;
+mod oklab;
 mod resolver;
 
 #[cfg(test)]
