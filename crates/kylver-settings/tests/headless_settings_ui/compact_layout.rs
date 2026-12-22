@@ -368,6 +368,33 @@ fn issue_352_compact_sidebar_collapses_and_restores_with_active_nav_visible() {
     assert!(rt.runtime().find("settings-rail").is_some());
     assert_nav_visible_in_rail(&mut rt, SettingsPage::System, "widen restore on System");
 
+    // Shrink back to 760x520 while collapsed stays true (rail unmounts without toggling),
+    // switch to Appearance (top of rail), and widen again to verify pending_scroll re-armed.
+    rt.runtime_mut().set_viewport((MIN_WIDTH, MIN_HEIGHT), 1.0);
+    rt.mark_dirty();
+    step_expect_frame(&mut rt, "second shrink to 760x520");
+    assert!(rt.runtime().find("settings-rail").is_none());
+    navigate(&mut rt, SettingsPage::Appearance);
+    rt.runtime_mut()
+        .set_viewport((SETTINGS_WIDTH, SETTINGS_HEIGHT), 1.0);
+    rt.mark_dirty();
+    step_expect_frame(&mut rt, "widen on Appearance");
+    assert!(rt.runtime().find("settings-rail").is_some());
+    assert_nav_visible_in_rail(&mut rt, SettingsPage::Appearance, "widen on Appearance");
+
+    // Repeat the shrink -> switch to About (bottom of rail) -> widen cycle.
+    rt.runtime_mut().set_viewport((MIN_WIDTH, MIN_HEIGHT), 1.0);
+    rt.mark_dirty();
+    step_expect_frame(&mut rt, "third shrink to 760x520");
+    assert!(rt.runtime().find("settings-rail").is_none());
+    navigate(&mut rt, SettingsPage::About);
+    rt.runtime_mut()
+        .set_viewport((SETTINGS_WIDTH, SETTINGS_HEIGHT), 1.0);
+    rt.mark_dirty();
+    step_expect_frame(&mut rt, "third widen to 960x720");
+    assert!(rt.runtime().find("settings-rail").is_some());
+    assert_nav_visible_in_rail(&mut rt, SettingsPage::About, "third widen restore on About");
+
     assert!(
         rt.runtime().live_only_warnings().is_empty(),
         "unexpected live_only warnings: {:?}",

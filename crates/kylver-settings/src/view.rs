@@ -40,6 +40,7 @@ pub fn view(state: &SettingsState, cx: &mut Cx<SettingsState>) -> El {
 
     // Compositor owns frosted backdrop blur behind this surface via `PanelGlassSpec` on
     // `commit_frame`; avoid in-surface `El::backdrop_blur` on the root canvas.
+    let show_rail = chrome.show_rail;
     let mut root = row()
         .key("kylver-settings-root")
         .role("dialog")
@@ -49,6 +50,12 @@ pub fn view(state: &SettingsState, cx: &mut Cx<SettingsState>) -> El {
         .fill(kit.c.bg_base)
         .on_window_focus(|s: &mut SettingsState, active: bool, _tx: &mut Tx| {
             s.set_window_active(active);
+        })
+        .on_layout_tx(move |s: &mut SettingsState, _rect: [f32; 4], tx: &mut Tx| {
+            if !show_rail {
+                s.rail.pending_scroll = true;
+            }
+            tx.live_only();
         });
     if chrome.show_rail {
         root = root.child(build_rail(state, look));
