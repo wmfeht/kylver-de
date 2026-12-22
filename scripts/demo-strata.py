@@ -25,10 +25,10 @@ def check(condition, message):
 
 
 @contextmanager
-def driver(strata):
+def driver(strata, folder):
     command = [
         TARGET / "debug/kylver-dev-driver", "--isolated", "--clients", "0",
-        "--app-exec", strata, "--demo-files", "--app-arg=/tmp/Demo", "--stdio",
+        "--app-exec", strata, "--demo-files", f"--app-arg={folder}", "--stdio",
     ]
     client, peer = socket.socketpair()
     with client, peer, subprocess.Popen(command, stdin=peer, stdout=peer) as child:
@@ -108,6 +108,21 @@ class Demo:
               and (reply["role"], reply["name"]) == (role, name), "Unexpected AT-SPI match")
         return present
 
+    def wait_for_brief(self):
+        # A preview can exceed the tree limit. Only assert presence, never uniqueness.
+        deadline = time.monotonic() + 6
+        while time.monotonic() < deadline:
+            state = self.send("ui.wait", until={"surface": self.window, "stable_ms": 150},
+                              timeout_ms=5000)
+            check(state["focused_window"] == state["keyboard_owner"]["ref"] == self.window
+                  and not state["blocking_modal"], "Strata lost focus after the click")
+            if state["application"].get("title") == "Aurora — Strata":
+                tree = self.send("ui.inspect", ref=self.window, retry=("unavailable", "stale_target"))
+                labels = {c["name"] for c in tree.get("controls", []) if c["role"] == "label"}
+                if {"Project brief.md", "A field guide to the northern lights."} <= labels:
+                    return
+        raise TimeoutError("The project brief did not appear after the click")
+
     def wait(self, folder, role, name, present=True):
         deadline = time.monotonic() + 6
         title = f"{folder} — Strata"
@@ -132,8 +147,8 @@ class Demo:
                           expect_focus=self.window, expected_revision=self.revision, events=[event])
         check(reply["status"] == "accepted" and reply["delivered"], f"Failed to send {key}")
 
-    def capture(self, filename):
-        reply = self.send("ui.screenshot", window=self.window, delivery="handle")
+    def capture(self, filename, **options):
+        reply = self.send("ui.screenshot", window=self.window, delivery="handle", **options)
         image = reply["image"]
         check(reply["surface"] == self.window and image["type"] == "image/png",
               "Unexpected capture source")
@@ -155,6 +170,33 @@ class Demo:
                 self.display.write(pixels)
                 self.display.flush()
                 time.sleep(0.125)
+        return reply
+
+    def overlays(self):
+        self.start()
+        self.wait("Studio", "list item", "Design")
+        self.press("Home")
+        self.press("ArrowDown")
+        self.press("ArrowDown")
+        self.press("ArrowRight")
+        self.wait("Design", "list item", "Aurora")
+        self.press("ArrowDown")
+        self.wait("Design", "list item", "Project brief.md")
+        self.capture("01-aurora.png")
+        options = dict(mode="accessibility", strategy="raw", max_marks=128)
+        full = self.capture("02-full.png", annotate=options)
+        filtered = self.capture("03-markdown.png", annotate=dict(options, name_suffix=".md"))
+        check_overlays(full, filtered)
+        marks = filtered["control_map"]["marks"]
+        brief = next(m for m in marks if m["name"] == "Project brief.md")
+        x, y, width, height = brief["bounds_px"]
+        point = [x + width // 2, y + height // 2]
+        reply = self.send("input.perform", request_id="select-brief", capture=filtered["capture"],
+                          expect_focus=self.window, expected_revision=self.revision,
+                          events=[{"click_px": point}])
+        check(reply["status"] == "accepted" and reply["delivered"], "Click was not delivered")
+        self.wait_for_brief()
+        self.capture("04-brief.png")
 
     def run(self):
         self.start()
@@ -174,11 +216,50 @@ class Demo:
         self.capture("05-return.png")
 
 
+def overlaps(a, b):
+    x, y, w, h = a
+    u, v, width, height = b
+    return x < u + width and u < x + w and y < v + height and v < y + h
+
+
+def check_tags(reply, controls):
+    control_map = reply["control_map"]
+    check(control_map["capture"] == reply["capture"], "Wrong capture for overlay")
+    occupied = [m["bounds_px"] for m in controls]
+    width, height = reply["size_px"]
+    for mark in control_map["marks"]:
+        tag = mark["tag_bounds_px"]
+        if tag is None:
+            continue
+        x, y, w, h = tag
+        check(0 <= x < x + w <= width and 0 <= y < y + h <= height, "Tag outside screenshot")
+        check(not any(overlaps(tag, box) for box in occupied), f"Tag {mark['mark']} overlaps")
+        occupied.append(tag)
+    check(len(occupied) > len(controls), "No visible tags")
+
+
+def check_overlays(full, filtered):
+    check(full["frame_id"] == filtered["frame_id"], "Strata changed frame between overlays")
+    marks = full["control_map"]["marks"]
+    check_tags(full, marks)
+    check_tags(filtered, marks)
+    rows = [m for m in marks if m["role"] == "list item"]
+    check(len(rows) == 57, f"Expected 57 files and folders, got {len(rows)}")
+    expected = [(m["mark"], m["name"], m["bounds_px"]) for m in rows if m["name"].endswith(".md")]
+    matches = filtered["control_map"]["marks"]
+    check(sorted(m["name"] for m in matches) == ["Brand notes.md", "Launch plan.md", "Project brief.md"],
+          "Expected exactly three Markdown files")
+    check([(m["mark"], m["name"], m["bounds_px"]) for m in matches] == expected,
+          "Filtering changed the mark numbers or geometry")
+    print(f"Frame {full['frame_id']} · {len(marks)} controls · {len(matches)} Markdown files")
+
+
 def main():
     parser = argparse.ArgumentParser(description="Run Strata with a private demo directory.")
     parser.add_argument("--strata", default="strata", help="Strata executable name or path")
     parser.add_argument("--output-dir", type=Path, default=TARGET, help="Parent of the run folder")
     parser.add_argument("--show", action="store_true", help="Show each captured frame in FFplay")
+    parser.add_argument("--overlays", action="store_true", help="Compare full and filtered Strata overlays")
     options = parser.parse_args()
     strata = shutil.which(options.strata)
     if not strata:
@@ -192,9 +273,13 @@ def main():
     with (
         trace.open("x") as log,
         preview(options.show) as display,
-        driver(Path(strata).resolve()) as stream,
+        driver(Path(strata).resolve(), "/tmp/Demo/Studio" if options.overlays else "/tmp/Demo") as stream,
     ):
-        Demo(stream, log, output, display).run()
+        demo = Demo(stream, log, output, display)
+        if options.overlays:
+            demo.overlays()
+            return
+        demo.run()
     print("Strata opened Projects, previewed Launch.txt and returned to Demo.")
 
 

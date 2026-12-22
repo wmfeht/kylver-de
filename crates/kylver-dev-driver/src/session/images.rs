@@ -2,6 +2,7 @@
 
 mod annotation;
 mod delivery;
+mod window_point;
 
 use std::io::Cursor;
 use std::time::{Duration, Instant};
@@ -130,12 +131,7 @@ impl Capture {
 impl Session {
     fn capture(&self, id: &str) -> Result<&Capture, Code> {
         self.require("capture")?;
-        let capture = self
-            .images
-            .current
-            .as_ref()
-            .filter(|c| c.id == id && c.created.elapsed() < Duration::from_secs(30))
-            .ok_or(Code::StaleCapture)?;
+        let capture = self.images.capture(id)?;
         if capture.revision != self.revision || self.desktop.image_geometry().2 != capture.frame_id
         {
             return Err(Code::StaleFrame);

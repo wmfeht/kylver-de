@@ -152,13 +152,13 @@ fn journal_only_records_allowed_metadata_and_rehearsal_cannot_be_weakened() {
     assert_eq!(readiness["compositor_ready"], false);
     assert_eq!(readiness["foreground_input"], false);
     assert_eq!(readiness["physical_abort"], false);
-    let action = json!({"id":3,"op":"ui.act","request_id":"CANARY","ref":"CANARY","dry_run":false,"value":"CANARY"});
+    let action = json!({"id":3,"op":"ui.act","request_id":"CANARY","ref":"CANARY","dry_run":false,"action":"set_muted","value":true});
     let refused = client.request(action.clone());
     assert_eq!(refused["delivered"], false);
     assert_eq!(refused["error"]["code"], "denied");
     assert!(!refused.to_string().contains("CANARY"));
     assert_eq!(client.request(action), refused);
-    let conflict = client.request(json!({"id":5,"op":"input.perform","request_id":"CANARY"}));
+    let conflict = client.request(json!({"id":5,"op":"input.perform","request_id":"CANARY","ref":"CANARY","events":[{"text":"CANARY"}]}));
     assert_eq!(conflict["error"]["code"], "request_conflict");
     let path = broker.journal();
     assert_eq!(
@@ -343,7 +343,7 @@ with socket.socket(socket.AF_UNIX) as client:
         assert response['ok'] and response['isolation']=='sandboxed', response
         assert response['granted']==[]
     assert not doctor['foreground_input']
-    assert ask(id=3, op='input.perform',request_id='test')['error']['code']=='denied'
+    assert ask(id=3, op='input.perform',request_id='test',ref='w1',events=[{'click':True}])['error']['code']=='denied'
 "#;
     let result = Command::new(cli)
         .env_clear()
@@ -367,4 +367,52 @@ fn session_clock_live_broker_accepts_only_realtime_and_retains_zero_grants() {
     );
     assert_eq!(reply["timing"], "realtime");
     assert_eq!(reply["granted"], json!([]));
+}
+
+#[test]
+fn typed_broker_preflights_commands_before_authorization_and_history() {
+    let broker = Broker::start();
+    let mut client = broker.connect();
+    let bad =
+        client.request(json!({"op":"hello","id":1,"version":1,"require_strength":"accepted"}));
+    assert_eq!(bad["error"]["code"], "invalid_argument");
+    let hello = client.request(json!({"op":"hello","id":2,"version":1,"request":["inspect"]}));
+    assert_eq!(hello["granted"], json!([]));
+    assert_eq!(hello["max_outcome_strength"], "accepted");
+
+    for bad in [
+        json!({"op":"doctor.automation","id":3,"require_strength":"accepted"}),
+        json!({"op":"desktop.snapshot","id":4,"max_items":129}),
+        json!({"op":"ui.inspect","id":5,"ref":"w","scope":"audio.default_output"}),
+        json!({"op":"ui.wait","id":6,"until":{"settled":true},"timeout_ms":15001}),
+        json!({"op":"ui.act","id":7,"ref":"w","request_id":"reuse","action":"set_muted","value":1}),
+        json!({"op":"input.perform","id":8,"request_id":"reuse"}),
+        json!({"op":"ui.screenshot","id":9,"scope":"w","annotate":{"mode":"accessibility","max_marks":0}}),
+        json!({"op":"window.manage","id":10,"action":"focus","request_id":"reuse"}),
+        json!({"op":"desktop.manage","id":11,"action":"overview.open","request_id":"reuse","window":"w"}),
+        json!({"op":"image.read","id":12,"handle":"h","offset":0,"max_bytes":49153}),
+        json!({"op":"ui.inspect","id":13,"require_strength":"unknown"}),
+    ] {
+        let reply = client.request(bad.clone());
+        assert_eq!(reply["id"], bad["id"]);
+        assert_eq!(reply["error"]["code"], "invalid_argument", "{bad}");
+    }
+    for unsupported in [
+        json!({"op":"ui.find","id":14,"within":{"surface":"w"},"key":"offline-only"}),
+        json!({"op":"sequence","id":15,"request_id":"reuse","steps":[
+            {"op":"input.perform","route":"compositor","ref":"w","events":[{"click":true}]}
+        ]}),
+        json!({"op":"ui.act","id":16,"request_id":"reuse","ref":"w","action":"click","require_strength":"applied"}),
+    ] {
+        let reply = client.request(unsupported);
+        assert_eq!(reply["error"]["code"], "unsupported");
+    }
+    let mut action = json!({"op":"ui.act","id":17,"request_id":"reuse","ref":"w","action":"click"});
+    let first = client.request(action.clone());
+    assert_eq!(first["error"]["code"], "denied");
+    assert_eq!(first["delivered"], false);
+    action["id"] = json!(18);
+    assert_eq!(client.request(action.clone())["error"]["code"], "denied");
+    action["require_strength"] = json!("accepted");
+    assert_eq!(client.request(action)["error"]["code"], "request_conflict");
 }

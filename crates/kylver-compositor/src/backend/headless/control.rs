@@ -28,11 +28,20 @@ use crate::{
     state::ClientState,
 };
 
+mod click;
 mod target;
 
 pub(super) enum HeadlessControl {
     KeyChord(KeyChord),
     KeyEvent(u32, KeyState),
+    ClickWindowPixel {
+        window: WindowId,
+        revision: u64,
+        dry_run: bool,
+        frame_id: u64,
+        point: [u32; 2],
+        reply: mpsc::Sender<Option<bool>>,
+    },
     TargetKeys {
         window: WindowId,
         revision: u64,
@@ -378,6 +387,17 @@ impl LoopData {
             HeadlessControl::KeyEvent(evdev_code, key_state) => {
                 self.key_event(evdev_code, key_state);
             }
+            HeadlessControl::ClickWindowPixel {
+                window,
+                revision,
+                dry_run,
+                frame_id,
+                point,
+                reply,
+            } => {
+                let _ =
+                    reply.send(self.click_window_pixel(window, revision, dry_run, frame_id, point));
+            }
             HeadlessControl::TargetKeys {
                 window,
                 revision,
@@ -398,7 +418,10 @@ impl LoopData {
                 revision,
                 reply,
             } => {
-                let _ = reply.send(self.capture_window(window, revision));
+                let _ = reply.send(
+                    self.capture_window(window, revision)
+                        .map(|(frame, pixels)| (frame.id, pixels)),
+                );
             }
             HeadlessControl::QuerySnapshot { reply } => {
                 let _ = reply.send(self.state.compositor_snapshot());
