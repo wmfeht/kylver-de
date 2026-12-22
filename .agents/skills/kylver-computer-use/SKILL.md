@@ -16,9 +16,13 @@ For either the offline or isolated driver, start one `kylverctl drive --socket P
 
 A matching `kylverctl doctor --automation --socket PATH --json` can check that a driver is listening without starting its session. Only `hello` confirms fixture startup. Skip the diagnostic if the driver version is unknown.
 
+For offline sliders, request `inspect` and `semantic_act` in the original handshake. Check the slider's `actions`, `value` and `range`. Use `ui.act` with `ref`, `expected_revision` and a new `request_id`. Supply a numeric `value` for `set_value` and omit it for `increment` or `decrement`. Find the slider again after a change. Never substitute a pointer drag for a refused semantic action.
+
+For isolated desktop navigation, request `inspect` and `desktop_manage`. Read window references from `desktop.snapshot`. While Overview is open, `overview_state` reports the filter, visible windows and selection. Use `desktop.manage` with `overview.set_filter` or `overview.move_selection` and verify the resulting references. The private compositor provides committed scene state and no screenshots.
+
 ## Live broker
 
-Run `kylverctl doctor --automation --json` to check live broker readiness, window coverage and limits.
+Run `kylverctl doctor --automation --json` to check live broker readiness, window coverage and limits. The current live broker grants no desktop access. A passing readiness check grants no permissions.
 
 For a single observation, use `kylverctl drive --request inspect snapshot`. Each one-shot verb opens a new session. Keep a single `kylverctl drive --stdio --dry-run` process open for related operations. Use `--journal` only when the user wants a private metadata log. Send one line at a time and wait for the matching reply.
 

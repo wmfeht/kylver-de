@@ -1,48 +1,62 @@
 # Computer use implementation plan
 
-**Next outcome — inspect one authorized surface on a live desktop.** A user can approve a narrowly scoped read, see that access is active and stop it immediately. The first end-to-end test should read the default output’s mute and volume once, then prove that a second read requires fresh consent.
+**Goal — full desktop control with the user's permission.** An agent should be able to find an application in the launcher or Overview, manage its windows across workspaces and outputs, inspect and capture an authorized surface, and interact with Wayland and XWayland applications. Bind accessibility objects to the granted window and guard keyboard and pointer delivery against focus changes, modals and physical takeover. Rune controls are the first test surfaces.
 
-The [operator guide](../architecture/computer-use.md) describes what runs today. The [automation proposal](../proposals/computer-use-and-desktop-automation.md) defines the full contract. The broker currently returns zero grants. Its authenticated compositor probe returns a readiness marker. The shell has a protected one-time Audio prompt, but the broker does not invoke it. Offline actions, private Wayland tests and the verification record below establish the starting point.
+**Next live milestone — one Audio inspection.** The user approves a single read of the default output's mute state and volume. Access must stay visible and immediately revocable. A second read must require fresh consent. The broker still returns zero grants. Its live dispatcher does not invoke the protected prompt.
+
+See the [operator guide](../architecture/computer-use.md) for the available hosts, the [verification record](#verification-record) for test coverage and the [automation proposal](../proposals/computer-use-and-desktop-automation.md) for the full contract.
 
 ## How to schedule the work
 
-Each unchecked item is an independently reviewable change. Start **Wire contract**, **Grant lifecycle**, **Shell authentication** and **Sandbox verification** in separate worktrees. The first two agree on public scope and expiry types before integration. Keep the pure grant policy independent of the socket transport. Driver tasks that use existing interfaces can run alongside them. Serialize changes that touch the same dispatcher or protocol definition.
+Develop the compositor indicator and stop controls alongside authoritative shell observations and adoption of the typed protocol. Connect the broker to the grant and reference policies before enabling scoped queries. Wire the consent prompt only once access can be shown and stopped. In parallel, exercise desktop navigation and input on private compositor hosts. Serialize changes to each shared dispatcher or protocol definition.
 
 Implement new operations behind closed live gates. A reviewed implementation can merge while its capability remains unavailable. Check off a task when its tests pass and record the command, backend, result and any missing evidence. Promote only the named capability after its release criteria pass. Never fall back to another session or the ambient desktop after a refusal.
 
 ## Live inspection
 
-- [ ] **Wire contract**
+- [x] **Typed request decoder**
 
-  Extend `kylver-protocol::automation` with the remaining typed requests, scope, observations, cursor and outcome fields from the proposal. Share scenario types where appropriate without pulling fixtures into shipped binaries. Test round trips across `kylverctl`, broker and driver, old clients, unknown fields, byte limits and backend strength refusals. Preserve the CLI’s dependency boundary.
+  `Request::decode` adds strict typed command, scope, cursor and outcome handling to the v1 envelope. Tests cover malformed requests, unknown fields and backend strength limits. The existing envelope remains available.
 
-- [ ] **Grant lifecycle**
+- [ ] **Wire contract adoption**
 
-  In `kylver-broker`, bind independent capabilities to the authenticated caller, session, target generation, expiry and permitted use count. Consume a one-shot read atomically. Prove that denial, timeout, disconnect, lock, stop and process restart invalidate authority and cancel pending work. Reconnecting or reusing an ID must never restore it.
+  Use the typed decoder consistently across the CLI, broker and drivers. Complete response and round-trip coverage for the remaining operations, old clients and byte limits. Keep fixture types out of shipped binaries and preserve the CLI dependency boundary.
 
-- [ ] **Shell authentication**
+- [x] **Grant lifecycle policy**
 
-  In the broker, authenticate the unique D-Bus owner of `org.kylver.Shell.AgentConsent` before sending an accepted client socket. Use the existing `RequestAudioInspection` method in a private bus test. Reject forged peers, owner replacement, client exit and late approval. Verify that no descriptor reaches an unverified recipient.
+  The broker policy binds each capability to a caller, session, target generation, expiry and use count. It spends a one-shot use before work starts. Tests cover cancellation on denial, timeout, disconnect, lock, stop and restart, including attempts to reuse prior authority.
 
-- [ ] **Compositor channel**
+- [x] **Shell authentication**
 
-  After the wire contract, extend the authenticated broker connection with bounded requests and revocation notifications. Implement scoped scene reads in `kylver-compositor`. Keep raw control clients out. Test malformed frames, stalled peers, loss of the trusted shell, protected transitions and lock. Verify zero protected bytes leave the compositor.
+  The broker verifies the unique owner of `org.kylver.Shell.AgentConsent` before forwarding the accepted client socket. A mock shell on a private D-Bus exercises `RequestAudioInspection`, forged peers, owner replacement, client exit and late approval.
+
+- [x] **Single-panel compositor channel**
+
+  The authenticated `.broker.scene` socket carries a bounded one-shot panel observation and revocation. Only tests can issue its lease. Tests cover malformed frames, stalled peers, loss of the trusted shell, protection and lock.
+
+- [ ] **Live authorization and scene coverage**
+
+  Connect the policy to the authenticated session, its cancellation events and the compositor. Require a visible, revocable grant before issuing a production lease. Extend scene coverage to authorized windows and outputs. Verify zero protected bytes and no access via the ordinary control socket.
 
 - [ ] **Visible access and stop**
 
-  After the compositor channel and grant lifecycle, show a compositor-owned indicator throughout access. Handle a physical stop chord and indicator click before client shortcuts. Block delivery if the indicator cannot be shown. Test cancellation during a wait and restart with an active grant. No queued work may resume on unlock.
+  Use the panel channel and grant policy to show a compositor-owned indicator throughout access. Handle a physical stop chord and indicator click before client shortcuts. Block delivery if the indicator cannot be shown. Test cancellation during a wait and restart with an active grant. No queued work may resume on unlock.
 
-- [ ] **Surface identity**
+- [x] **Surface identity policy**
 
-  After the wire contract and grant lifecycle, add a bounded broker reference table. Bind stable item identity, owner generation, object revision and output epoch. Revalidate on every use. Test reused rows, device IDs, window replacement and output reconnect. An unrelated clock tick must leave an Audio reference valid.
+  The bounded broker table checks stable item identity, owner generation, object revision and output epoch. Tests cover reused rows and device IDs, window replacement, output reconnect, protection and unrelated clock ticks. Retiring a surface cancels pending permits for its controls.
+
+- [x] **Large shell commands**
+
+  Shell manager v11 accepts sealed JSON arguments up to 4 MiB via `shell_command_fd`. The compositor rejects oversized commands before delivery to older managers. Inline commands and v10 protection remain available.
 
 - [ ] **Shell observations**
 
-  After the wire contract, connect `kylver-shell-core`, `kylver-shell-ui` and Settings to authoritative Rune trees and service state. Carry large shell requests through `shell_command_fd` with version negotiation. Correlate semantic revisions, committed frame sequences and frame IDs. Test old peers, secure text redaction and mismatched frames.
+  Connect `kylver-shell-core`, `kylver-shell-ui` and Settings to authoritative Rune trees and service state. Correlate semantic revisions, committed frame sequences and frame IDs. Test secure text redaction and mismatched frames.
 
 - [ ] **Scoped queries**
 
-  After surface identity, shell observations and the compositor channel, implement `desktop.snapshot`, `ui.inspect`, `ui.find` and `ui.wait` in the broker. Bound depth, item counts, waits and `changes_since` retention. Return `ambiguous` on duplicate matches and `cursor_expired` on a gap. Separate focus, selection, keyboard owner, pointer target and modal blocker. Exclude development keys and ungranted content before serialization.
+  Bind the reference table to current shell and compositor observations. Implement `desktop.snapshot`, `ui.inspect`, `ui.find` and `ui.wait` in the broker. Bound depth, item counts, waits and `changes_since` retention. Return `ambiguous` on duplicate matches and `cursor_expired` on a gap. Separate focus, selection, keyboard owner, pointer target and modal blocker. Exclude development keys and ungranted content before serialization.
 
 - [ ] **Consent integration**
 
@@ -108,15 +122,27 @@ These tasks belong to `kylver-dev-driver` and its private fixtures. Keep each be
 
 - [ ] **Scenario preflight**
 
-  Extend `scenario.rs` beyond offline Audio with isolated backend selection, theme, outputs, launcher pins and typed aliases for controls, windows and outputs. Validate command support per host before opening any socket. Reject live hosts, isolated ticks, wrong alias types and malformed final steps with zero effects. Run each selected variant on a fresh fixture.
+  Extend `scenario.rs` beyond offline Audio and Bluetooth with isolated backend selection, theme, outputs, launcher pins and typed aliases for controls, windows and outputs. Validate command support per host before opening any socket. Reject live hosts, isolated ticks, wrong alias types and malformed final steps with zero effects. Run each selected variant on a fresh fixture.
+
+- [x] **Private headless windows and Overview**
+
+  `--isolated --clients N` maps two through four disposable Wayland clients on one output. A session can focus and stash windows, change layouts and workspaces, filter Overview and move its selection. Snapshots report visible and selected windows by session reference.
 
 - [ ] **Private compositor hosts**
 
-  Extend `isolated.rs` and the compositor test harness from two headless clients to two through four disposable clients, a private shell and broker, and one or two outputs on headless and nested backends. Confine the parent display connection to the embedding process. Kill a child and verify cleanup without ambient fallback. Reject composited evidence on headless and presented evidence on both.
+  Add a private shell and broker, one or two outputs and a nested backend. Confine the parent display connection to the embedding process. Kill a child and verify cleanup without ambient fallback. Reject composited evidence on headless and presented evidence on both.
+
+- [x] **Fixture startup and Bluetooth controls**
+
+  A matching `doctor --automation` probe leaves each private driver available for its one session. Bluetooth rows and action buttons have distinct accessible names. The driver tests exposed points for partially covered controls, checks the same target through release and cancels a stale press on the original panel.
+
+- [x] **Offline slider values**
+
+  Inspection exposes the value, numeric range, step, unit and available actions. The driver rechecks the Rune node and frame before dispatching `set_value`, `increment` or `decrement` by key without pointer input. Tests cover rehearsal, repeated settings, stale references and invalid values.
 
 - [ ] **Control observations and actions**
 
-  Extend the existing session inspector and mutation handlers with control states, ranges, clipping, focus, scroll parents and advertised actions. Exercise `set_value`, `set_checked`, increment, decrement, select and reveal through Rune. Reject stale, disabled and out-of-range targets without pointer fallback. Verify repeated desired mute returns `unchanged` without a second effect.
+  Extend the session inspector with control states, clipping, focus and scroll parents. Exercise `set_checked`, `select` and `reveal` through Rune. Reject stale, disabled and out-of-range targets without pointer fallback. Verify repeated desired mute returns `unchanged` without a second effect.
 
 - [ ] **Input delivery**
 
@@ -134,15 +160,15 @@ These tasks belong to `kylver-dev-driver` and its private fixtures. Keep each be
 
   After private compositor hosts and scenario preflight, connect `snap` to offline images and nested GPU readback. Reject headless placeholder pixels. Compare three Audio marks with the Rune tree at double and fractional scales and quarter turns. Activate once, check the original device and Unmute label, and reject unsupported actions, stale zoom parents and clicks after movement.
 
-- [ ] **Trace fidelity**
+- [x] **Offline trace fidelity**
 
-  Extend the existing `replay` module with fixture configuration, renderer and view mode, resolved targets, revisions, observed changes and intercepted effects. Replay with recorded timing on a fresh fixture. Inject delayed replies and verify the first divergent line. Include expected and actual state, last recipient and relevant rendered crop in file-run failure bundles. Keep inline replay bounded and free of file writes.
+  Replay records fixture configuration, renderer, view mode, resolved targets, revisions, changes and intercepted effects. A fresh fixture can replay recorded timing and identify the first divergence. File failures include expected and actual state, the last recipient and a rendered crop. Inline replay stays bounded and writes no files.
 
 ## Foreground input and application integration
 
-- [ ] **Sandbox verification**
+- [x] **Linux sandbox verification for a direct client**
 
-  Have the broker independently verify the connecting process’s confinement before reporting `sandboxed`. Classify unverifiable peers as `local-unconfined` and deny them `foreground_input` by default. Test both a verified `kylverctl drive --sandbox` child and an unconfined client that knows the reserved socket path. Verify the latter gains no additional rights. From inside the child, try opening the private test compositor, raw control and session bus sockets. Check inherited descriptors and mount visibility as well as environment variables.
+  The broker verifies the launcher, Bubblewrap process chain, namespaces, mount layout and reserved socket before reporting `sandboxed`. An unverifiable client remains `local-unconfined`. Neither classification grants foreground input.
 
 - [ ] **Native accessibility**
 
@@ -202,11 +228,13 @@ The [operator guide](../architecture/computer-use.md) gives commands and example
 
 | Boundary | Exercised | Remaining evidence |
 | --- | --- | --- |
-| Wire and CLI | Frame limits, malformed input, flush per reply, request conflicts, timeout and uncertain mutation results. The CLI connected to private broker and fixture sockets. Bubblewrap tests confirmed that the child could reach the reserved socket while host paths remained absent. | Independent verification of the sandbox. Recovery with an active live grant across a shell restart. |
-| Offline UI | Accessible control audit, Audio clicks at three layouts, suppressed service update, stable launcher selection, HDR draft and reset. Device rehearsal preserved 68% and fixture activation changed the mute state. Guarded sequences rejected invalid tails before the first click and stopped after an intervening panel change. Inline replay verified eight Audio steps on a fresh fixture and checked the trace on a second run. | Additional interactive surfaces, broader input events and replay of arbitrary recorded sessions. |
+| Wire and CLI | Frame limits, malformed input, flush per reply, request conflicts, timeout and uncertain mutation results. The real CLI exchanged typed requests with private fixture and broker sockets. On both drivers two `doctor --automation --socket PATH --json` probes left the session available for `hello` and `desktop.snapshot`. | Remaining typed operations and recovery with an active grant across a shell restart. |
+| Linux confinement | A private broker distinguished a direct `kylverctl drive --sandbox` child from an unconfined client using a reserved socket. Both received zero grants. The child could reach the broker but could not connect to private Wayland, raw control or session bus sockets. | Repeat the full isolation checks on the deployment configuration before foreground input. |
+| Offline UI | `mise run test-scenarios` passed three Audio variants and Bluetooth dismissal at 800, 840, 900 and 1440 pixels wide by 600 high. `ui.find` returned one Connect button for Keychron K3. Slider rehearsal preserved 68%, then semantic actions set 80%, stepped to 81% and back, returned `unchanged` on repeat and restored 68%. | Additional interactive surfaces and broader input events. |
+| Offline regression checks | Tests cover suppressed service updates, accessible controls, stable launcher selection, HDR draft and reset, invalid sequence tails and interruption on panel changes. An eight-step Audio replay with `preserve_timing` matched exactly. A deliberately mismatched `delay_reply` trace diverged on line 5. Invalid timing was refused. | Replay of arbitrary recorded sessions. |
 | Images | Matched PNG bytes for inline, file and handle delivery. Verified native zoom, bounded replies, lease cleanup on disconnect, stale marks and duplicate activation. | Live frame correlation, capture revocation in flight and recovery after a whole-process crash. |
 | Numbered tags | The protocol tests in `mise run test` verified the wire format for visible and omitted tags with and without a strip. | Reuse and verify placement on live captures. |
-| Wayland | Private headless compositor and two clients. Explicit focus, settling after four layout changes, workspace switching, stashed focus refusal, close and duplicate delivery. Scene tests cover modal changes, popup geometry and buffer transitions. | Nested rendering, multiple outputs, hotplug and physical presentation checks. |
+| Wayland | `mise run test -- -- isolated_` covers headless Overview filtering, directional selection with window references, explicit focus, settling after four layout changes, workspace switching, stashed focus refusal, close and duplicate delivery. Scene tests cover modal changes, popup geometry and buffer transitions. | Nested rendering, multiple outputs, hotplug and physical presentation checks. |
 | Presentation | Per-output DRM tests cover vblank correlation, sequence wrap, a frozen capture selector and an active mirror with a sleeping source. | Physical scanout on independent CRTCs, hardware timestamps and capture correlation. |
 | Live session | Broker startup, mutually authenticated readiness, private journal and zero-grant refusal. Protected panels suppress capture and inspection during sensitive transitions. Shell tests cover a native one-time Audio consent prompt, denial, expiry, pointer leave and prompt replacement. | End-to-end broker consent and scoped authorization, visible activity and emergency stop, revocation under real input, first-party dispatch and third-party binding. |
 

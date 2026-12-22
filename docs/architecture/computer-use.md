@@ -5,8 +5,8 @@ The CLI and both development hosts share the versioned JSONL protocol in `kylver
 | Host | Current behavior | Evidence |
 | --- | --- | --- |
 | `kylver-broker` | The packaged user service starts with zero grants. It supports a handshake, readiness probes and an opt-in metadata journal. Requests for desktop content and actions are denied. | `kylverctl doctor --automation --json` reports broker and accessibility service readiness. An empty window list gives no evidence about application coverage. |
-| `kylver-dev-driver` | Production Rune bar and Audio panel with fixture services. Session actions stay in the worker. | CPU pixels and control data up to `rendered_offline`. |
-| `kylver-dev-driver --isolated` | Private headless compositor, two disposable Wayland clients, one output and no shell. | Snapshots up to `committed`. Management requests return `accepted`. Check the resulting state separately. No screenshot support. |
+| `kylver-dev-driver` | Production Rune bar, Audio and Bluetooth panels with fixture services. Session actions stay in the worker. | CPU pixels and control data up to `rendered_offline`. |
+| `kylver-dev-driver --isolated` | Private headless compositor, two to four disposable Wayland clients, one output and no shell. | Snapshots up to `committed`. Management requests return `accepted`. Check the resulting state separately. No screenshot support. |
 
 The driver runs from the checkout and is excluded from desktop installation. Both modes clear the ambient desktop environment. Use an explicit socket for the driver and stop on connection failure. The ordinary compositor control socket speaks a separate protocol.
 
@@ -18,10 +18,14 @@ Run from the repository root. Build the compositor and driver together so the he
 mise exec -- cargo build --workspace --all-features
 mise run test-scenarios
 target/debug/kylver-dev-driver --check-views
-mise run test -- -- isolated_compositor_round_trip
+mise run test -- -- isolated_
 ```
 
-The [Audio scenario](../../tests/scenarios/audio/mute-preserves-volume.jsonl) clicks through the real bar and panel in three configurations. It checks that the originally bound speakers stay at 68% and the button changes to Unmute. The runner validates the scenario before executing it. On failure, inspect `failure.json` and `surface.png` under `target/scenario-failures/`. The view checks exercise launcher selection through result removal and pointer movement, then stage and reset HDR for a fixture display with an in-memory Settings host.
+The [Audio scenario](../../tests/scenarios/audio/mute-preserves-volume.jsonl) clicks through the real bar and panel in three configurations. It checks that the originally bound speakers stay at 68% and the button changes to Unmute.
+
+The [Bluetooth scenario](../../tests/scenarios/bluetooth/dismiss.jsonl) dismisses the panel at four widths. If a control's center is covered, the driver checks up to 49 points in its visible bounds. It refuses the click if it cannot verify a hit. The same key, path and point must still match at press and release.
+
+The runner validates each scenario before executing it. On failure, inspect `failure.json` under `target/scenario-failures/` for the expected and actual state, last recipient and crop coordinates. Compare `crop.png` with `surface.png` in the same directory. The view checks exercise launcher selection through result removal and pointer movement, then stage and reset HDR for a fixture display with an in-memory Settings host.
 
 ## Open a private session
 
@@ -50,7 +54,11 @@ wait "$driver"
 rmdir "$dir"
 ```
 
-The driver retires the listening socket after one connection. Reopen it for each session. Request `audio.inspect` and `audio.set_muted` in the initial handshake to rehearse a mute. Inspect `audio.default_output`, then use the returned device reference and revision in the following request. Replace the example values with the actual response.
+With matching binaries, you can run `target/debug/kylverctl doctor --automation --socket "$dir/broker.sock" --json` before `drive`. A passing `automation.fixture` check means the driver is listening. It leaves the socket available. Skip the probe if the driver version is unknown. Only a successful `hello` confirms fixture startup. Keep that connection open and start a new driver for each session.
+
+## Rehearse a mute offline
+
+Request `audio.inspect` and `audio.set_muted` in the initial handshake to rehearse a mute. Inspect `audio.default_output`, then use the returned device reference and revision in the following request. Replace the example values with the actual response.
 
 ```jsonl
 {"id":2,"op":"ui.inspect","scope":"audio.default_output"}
@@ -65,6 +73,22 @@ For a short offline sequence, request `audio.inspect` and `audio.set_muted`, the
 {"id":4,"op":"sequence","request_id":"toggle-pair","steps":[{"op":"ui.act","ref":"DEVICE_REF","action":"set_muted","value":true},{"op":"ui.act","ref":"DEVICE_REF","action":"set_muted","value":false}],"observe_after":"ui"}
 ```
 
+## Set a slider offline
+
+Start a fresh offline session. Send each line after checking the previous reply. Substitute the returned `ref` for each placeholder and the slider's `revision` for the sample revision.
+
+```jsonl
+{"id":1,"op":"hello","version":1,"request":["inspect","semantic_act"]}
+{"id":2,"op":"ui.find","within":{"surface":"bar"},"key":"luau-bar:kylver.audio:audio_bar_btn"}
+{"id":3,"op":"ui.act","request_id":"open","ref":"BUTTON_REF","action":"click"}
+{"id":4,"op":"ui.find","within":{"surface":"audio"},"role":"slider","name":"Output volume (%)"}
+{"id":5,"op":"ui.act","request_id":"volume","ref":"SLIDER_REF","expected_revision":2,"action":"set_value","value":80,"observe_after":"ui"}
+```
+
+Before the last request, check `actions`, `value` and `range`. The fixture output starts at 68% and accepts 0 to 150% in steps of 1%. Use a number for `set_value`. Omit `value` for `increment` and `decrement`. These operations dispatch by Rune key after rechecking the node and frame. They never move the pointer. Repeating the current value returns `unchanged`. After a change, find the slider again to verify the result and obtain a current reference and revision.
+
+## Inspect annotated images offline
+
 For annotated images, request `capture` and `inspect`. Add `"annotate":{"mode":"interactive","strategy":"deterministic"}` to a screenshot request. Use `image.read` with a handle and byte offset until `next_offset` is null. Read file exports before disconnecting. Use `ui.zoom` with the current capture and a region in preview pixels to see native detail. Marks expire on replacement or a change to the source frame. Delivering a mark action also requires the corresponding action grant.
 
 Each entry in `control_map.marks` identifies a control by `mark` and `ref`. Its `bounds_px` describes the control. Its `tag_bounds_px` describes the entire numbered tag, including padding. Both use `[x, y, width, height]` in the returned image. A line connects the tag to the control outline. If there is no clear position, `tag_bounds_px` is `null`. You can still use the mark with its capture.
@@ -73,11 +97,22 @@ The offline driver keeps tags clear of other tags and visible controls, includin
 
 When at least one tag fits, the driver adds a strip for numbers below a horizontal bar or to the right of a vertical bar. This also applies to annotated bar crops and zooms. The response’s `size_px` covers the full PNG. When the strip is present, use `control_map.content_size_px` for the width and height of the original preview. Control coordinates stay fixed. Keep `ui.zoom` regions within that preview because the strip contains no captured pixels.
 
-For the private compositor, use `--isolated --stdio` and request `inspect`, `window_manage` and `desktop_manage`. Read `desktop.snapshot` for the session's window and output references. Pass a window explicitly to focus, close, toggle floating, stash or unstash it. Select an output explicitly when setting a layout or switching workspaces. After a change, wait for a stable snapshot.
+## Navigate the private desktop
+
+Run `target/debug/kylver-dev-driver --isolated --clients 4 --stdio` for four disposable windows. The driver accepts two through four clients and defaults to two. Request `inspect`, `window_manage` and `desktop_manage`. Read `desktop.snapshot` for the session's window and output references. Pass a window explicitly to focus, close, toggle floating, stash or unstash it. Select an output explicitly when setting a layout or switching workspaces. After a layout or workspace change, wait for a stable snapshot with `ui.wait`.
+
+To find the first fixture window, open Overview and filter the visible windows.
 
 ```jsonl
-{"id":5,"op":"ui.wait","until":{"settled":true},"timeout_ms":3000}
+{"id":1,"op":"hello","version":1,"request":["inspect","window_manage","desktop_manage"]}
+{"id":2,"op":"desktop.snapshot"}
+{"id":3,"op":"desktop.manage","action":"overview.open","request_id":"open"}
+{"id":4,"op":"desktop.manage","action":"overview.set_filter","filter":"Fixture1","request_id":"filter","observe_after":"desktop"}
+{"id":5,"op":"desktop.manage","action":"overview.close","request_id":"close"}
+{"id":6,"op":"ui.wait","until":{"settled":true},"timeout_ms":3000}
 ```
+
+Read `observation.overview_state` in the filter reply. It includes `filter`, `visible_windows` and `selected_window` using the same window references as the snapshot. While Overview is open, send an empty filter to clear it or use `overview.move_selection` with `direction` set to `left`, `right`, `up` or `down`. Closing cancels selection and returns `overview_state` to `null`. The driver does not confirm a selection or launch an application.
 
 Inspect `structural_revision`, `keyboard_owner`, `pointer_target` and `blocking_modal` separately. Compare each window’s `desired_bounds_logical` and `visual_bounds_logical` once the scene has settled.
 
@@ -96,18 +131,22 @@ In a new offline session, request `harness.replay` explicitly. Send the scenario
 
 Each request creates a fresh fixture in memory. The interactive desktop and its references stay intact. Supply the returned `trace` as `expected_trace` to check another run. Check `status` for `passed` or `diverged`. A failed step or trace mismatch stops replay and sets `first_divergence` to the scenario line, counting the header as line 1.
 
-Replay accepts up to 16 steps, 16 KiB of compact scenario JSONL and 15 seconds of combined waits and ticks. A five-second wall-clock budget limits execution. File paths and dry runs are refused. Replay returns its evidence in the reply and writes no failure bundle.
+Set `"preserve_timing":true` with a complete `expected_trace` to reproduce the virtual gaps between steps. Each entry includes `start_ms`, `at_ms`, the resolved target, frame and semantic revision, observed changes and effects. If `effect_history_full` is true, repeated effects may be indistinguishable in the rolling history. To test timing, insert `{"fault":"delay_reply"}` before a click or activation to delay its reply by 160 virtual milliseconds.
+
+Replay accepts up to 16 steps, 16 KiB of compact scenario JSONL and 15 seconds of combined waits, ticks, injected delays and recorded gaps. Returned traces are limited to 32 KiB. A five-second wall-clock budget limits execution. File paths and dry runs are refused. Replay returns its evidence in the reply and writes no failure bundle.
 
 ## Launch a confined client
 
 With the broker running and Bubblewrap installed, `kylverctl drive --sandbox -- /usr/bin/COMMAND` starts a client from the installed system runtime. The launcher mounts a single private socket at `$KYLVER_BROKER_SOCKET` in the child, clears inherited environment variables and provides a temporary working directory. It leaves the user's home, session bus, Wayland display and ordinary control socket outside the mount namespace. The broker retires the endpoint on connection and stops serving it when the launcher disconnects.
 
-The broker cannot independently verify that a client connecting to a reserved endpoint runs inside the launcher’s namespaces. It therefore reports `local-unconfined` and makes no additional grants.
+On Linux the broker can verify the direct client launched by `kylverctl` through Bubblewrap. It checks process ancestry, privileges, namespaces, mount layout and the identity of the reserved socket before reporting `sandboxed`. An unverified peer that knows the socket path remains `local-unconfined`. Both receive zero grants today.
 
 ## Live release boundary
 
 The broker checks compositor readiness over a separate Unix socket beside the control socket with the suffix `.broker`. Both peers verify the UID, executable path and file identity. The compositor only sends a fixed readiness marker when it has a compatible trusted shell and capture is unblocked. The doctor field `compositor_ready` records this check. It carries no grant or scene data.
 
-The shell exports `org.kylver.Shell.AgentConsent` at `/org/kylver/Shell/AgentConsent`. Its `RequestAudioInspection(h) → b` method verifies the calling broker and identifies the client from an accepted Unix socket. The native protected dialog offers a one-time decision about reading mute and volume. It expires after 15 seconds. Enter and Escape deny the request. Approval requires a matching button press and release. The broker does not invoke the prompt or turn a response into a live grant. Before connecting these components, the broker must authenticate the shell before transferring a descriptor, enforce revocation and meet the visibility requirements.
+A separate authenticated `.broker.scene` channel can return one panel's geometry and frame metadata under a revocable lease. Only tests can issue a lease. Shell manager v11 also supports sealed JSON arguments up to 4 MiB via `shell_command_fd`. A v10 manager retains panel protection and accepts inline commands. Large commands fail immediately with that peer.
+
+The shell exports `org.kylver.Shell.AgentConsent` at `/org/kylver/Shell/AgentConsent`. Its `RequestAudioInspection(h) → b` method verifies the calling broker and identifies the client from an accepted Unix socket. The native protected dialog offers a one-time decision about reading mute and volume. It expires after 15 seconds. Enter and Escape deny the request. Approval requires a matching button press and release. The broker authenticates the shell's unique bus owner before forwarding a descriptor in private bus tests. The live dispatcher does not yet request consent or issue grants. The next live check requires one approved read followed by a refusal until fresh consent.
 
 The [plan](../plans/computer-use-automation.md) tracks the implementation against the [proposal](../proposals/computer-use-and-desktop-automation.md). Protected panel handling and successful fixture runs alone cannot authorize live access. Live inspection requires trusted consent, a verified broker channel, a visible grant indicator and immediate revocation. Live foreground input also requires physical interruption and release tests on nested and DRM backends, confinement evidence and verified application binding.
