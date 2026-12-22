@@ -72,7 +72,8 @@ impl KylverState {
                 .peekable();
             enabled.peek().is_some()
                 && enabled.all(|output| {
-                    output.pending_change.is_none()
+                    output.is_independent()
+                        && output.pending_change.is_none()
                         && fits(output)
                         && presented(output.id) == Some(epoch)
                 })

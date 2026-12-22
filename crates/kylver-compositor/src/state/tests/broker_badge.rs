@@ -111,3 +111,25 @@ fn broker_badge_requires_full_size_on_each_logical_and_physical_output() {
         state.remove_output(output).expect("unplug");
     }
 }
+
+#[test]
+fn broker_badge_rejects_enabled_mirrors_even_with_current_frames() {
+    let (_display, mut state) = test_state("badge-mirror", Size::new(3840, 2160));
+    let source = state.primary_output_info().expect("source").clone();
+    state.set_broker_activity(true);
+    for enabled in [true, false] {
+        let mirror = state.add_output(OutputSummary {
+            name: "HDMI-A-1".to_owned(),
+            width: 320,
+            height: 180,
+            scale_120: 120,
+            enabled,
+            mirror_of: Some(source.name.clone()),
+            ..source.clone()
+        });
+        let epoch = state.broker_badge_epoch();
+        state.record_broker_badge_frames(|_| epoch);
+        assert_eq!(state.broker_badge_presented(), !enabled);
+        state.remove_output(mirror).expect("unplug");
+    }
+}
