@@ -418,11 +418,11 @@ mise run test -- "${exclude[@]}" --test "$app" -- --ignored --nocapture "${app}_
 '''
 
 [tasks.test-panel-inspection]
-description = "Verify panel inspection with a private Wayland shell process"
+description = "Verify panel inspection with private shell, broker and CLI processes"
 run = '''
 #!/usr/bin/env bash
 set -euo pipefail
-cargo build --workspace --bin kylver-shell --bin kylverctl --all-features
+cargo build --workspace --bin kylver-shell --bin kylverctl --bin kylver-broker --all-features
 exclude=()
 for crate in crates/*; do
   if [[ "$crate" != crates/kylver-compositor ]]; then
@@ -434,7 +434,8 @@ tmp="$(mktemp -d /tmp/kylver-panel.XXXXXXXX)"
 trap 'rm -rf "$tmp"' EXIT
 KYLVERCTL_BIN="$tmp/kylverctl"
 install -m 700 "${CARGO_TARGET_DIR:-target}/debug/kylverctl" "$KYLVERCTL_BIN"
-export KYLVER_SHELL_BIN KYLVERCTL_BIN
+KYLVER_BROKER_BIN="$(realpath -e "${CARGO_TARGET_DIR:-target}/debug/kylver-broker")"
+export KYLVER_SHELL_BIN KYLVERCTL_BIN KYLVER_BROKER_BIN
 mise run test -- "${exclude[@]}" --lib -- --ignored panel_process_
 '''
 

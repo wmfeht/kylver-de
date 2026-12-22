@@ -4,12 +4,14 @@ use std::os::fd::AsFd;
 use std::os::unix::net::{UnixDatagram, UnixListener};
 
 use kylver_protocol::ipc::broker::{
-    panel::{OBSERVATION_BYTES, ObservedPanel},
+    panel::{OBSERVATION_BYTES, ObservedPanel, PanelNode},
     scene::{ConsentBar, send_consent},
 };
 use smithay::backend::input::KeyState;
 
 use super::*;
+
+mod process;
 
 struct Inspection {
     scene: Scene,
@@ -104,11 +106,22 @@ impl Inspection {
         UnixDatagram::from(reply)
     }
 
-    fn send_tree(&mut self, reply: &UnixDatagram) {
+    fn send_tree(&mut self, reply: &UnixDatagram, nodes: Vec<PanelNode>) {
         self.scene.commit_bar(3);
-        let tree = self.scene.tree(3);
+        let mut tree = self.scene.tree(3);
+        tree.nodes = nodes;
         reply.send(&observation::encode(&tree)).expect("tree");
         self.scene.poll();
+    }
+
+    fn stop(&mut self) {
+        self.scene.server.enable_nested_stop_escape();
+        assert!(self.scene.server.intercept_broker_key(
+            &self.scene.state,
+            9_u32.into(),
+            KeyState::Pressed,
+            || "fixture".into(),
+        ));
     }
 
     fn start(&mut self) -> (UnixStream, UnixStream) {
@@ -153,19 +166,13 @@ fn broker_scene_consent_observes_after_hide_and_all_receipts_then_revokes_on_sto
     assert!(demo.scene.shell.2.observations.is_empty());
     revoked(demo.scene.inspect(demo.scene.scope));
     let reply = demo.present();
-    demo.send_tree(&reply);
+    demo.send_tree(&reply, vec![]);
     let observation: ObservedPanel = read_frame(&mut BufReader::new(&peer), OBSERVATION_BYTES)
         .expect("response")
         .expect("tree");
     assert_eq!(observation.scene.scope, demo.scene.scope);
     assert_eq!(observation.tree, demo.scene.tree(3));
-    demo.scene.server.enable_nested_stop_escape();
-    assert!(demo.scene.server.intercept_broker_key(
-        &demo.scene.state,
-        9_u32.into(),
-        KeyState::Pressed,
-        || "fixture".into(),
-    ));
+    demo.stop();
     revoked(peer);
     demo.scene.poll();
     assert!(!demo.scene.state.broker_activity);
@@ -236,7 +243,7 @@ fn broker_scene_consent_lost_receipt_blocks_tree_and_revokes_watch() {
         demo.approve();
         let reply = demo.present();
         if delivered {
-            demo.send_tree(&reply);
+            demo.send_tree(&reply, vec![]);
             let _: ObservedPanel = read_frame(&mut BufReader::new(&peer), OBSERVATION_BYTES)
                 .expect("response")
                 .expect("tree");
