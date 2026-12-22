@@ -6,6 +6,8 @@ use super::*;
 
 mod capture;
 mod display;
+mod hdr_calibration;
+mod hdr_calibration_runner;
 mod input;
 mod rules;
 mod selection;

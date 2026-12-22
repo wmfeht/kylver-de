@@ -59,10 +59,14 @@ fn parse_clearable(
     allow_off: bool,
 ) -> Result<ClearableF32, String> {
     let lower = raw.trim().to_ascii_lowercase();
-    if lower == "auto" || (allow_off && lower == "off") {
+    if is_clearable_auto(&lower, allow_off) {
         return Ok(ClearableF32::Auto);
     }
     parse_bounded_f32(raw, name, range).map(ClearableF32::Value)
+}
+
+fn is_clearable_auto(lower: &str, allow_off: bool) -> bool {
+    lower == "auto" || (allow_off && lower == "off")
 }
 
 /// Parses `--sdr-white` (`50.0..=1000.0`).
@@ -355,4 +359,83 @@ pub(super) fn parse_output_clear_field(raw: &str) -> Result<OutputClearTarget, S
     Err(format!(
         "unknown clearable output HDR field `{raw}` (examples: `peak-nits`, `max-fall`, `min-nits`, `peak-cap`, `brightness-scale`, `bpc`, `sdr-white`, `exposure-ev`, `sdr-defaults`, `hdr-defaults`)"
     ))
+}
+
+pub(super) fn parse_rgb_triplet(raw: &str) -> Result<[f32; 3], String> {
+    let parts: Vec<&str> = raw.split(',').map(str::trim).collect();
+    if parts.len() != 3 {
+        return Err(format!(
+            "expected 3 comma-separated numbers `r,g,b`, got `{raw}`"
+        ));
+    }
+    let mut out = [0.0_f32; 3];
+    for (slot, part) in out.iter_mut().zip(parts) {
+        let value = part
+            .parse::<f32>()
+            .map_err(|_| format!("invalid color component `{part}` in `{raw}`"))?;
+        if !value.is_finite() {
+            return Err(format!("color component must be finite, got `{part}`"));
+        }
+        *slot = value;
+    }
+    Ok(out)
+}
+
+pub(super) fn parse_patch_area(raw: &str) -> Result<f32, String> {
+    parse_bounded_f32(
+        raw,
+        "area",
+        super::calibrate::MIN_PATCH_AREA_FRACTION..=super::calibrate::MAX_PATCH_AREA_FRACTION,
+    )
+}
+
+pub(super) fn parse_patch_ttl_secs(raw: &str) -> Result<u32, String> {
+    let value: u32 = raw.trim().parse().map_err(|_| {
+        format!(
+            "invalid ttl-secs `{raw}` (expected integer in {}..={})",
+            super::calibrate::MIN_PATCH_TTL_SECS,
+            super::calibrate::MAX_PATCH_TTL_SECS
+        )
+    })?;
+    if !(super::calibrate::MIN_PATCH_TTL_SECS..=super::calibrate::MAX_PATCH_TTL_SECS)
+        .contains(&value)
+    {
+        return Err(format!(
+            "ttl-secs must be in {}..={}, got `{raw}`",
+            super::calibrate::MIN_PATCH_TTL_SECS,
+            super::calibrate::MAX_PATCH_TTL_SECS
+        ));
+    }
+    Ok(value)
+}
+
+pub(super) fn parse_lut_size(raw: &str) -> Result<u32, String> {
+    match raw.trim().parse::<u32>() {
+        Ok(33) => Ok(33),
+        Ok(65) => Ok(65),
+        _ => Err(format!("lut-size must be 33 or 65, got `{raw}`")),
+    }
+}
+
+pub(super) fn parse_reading_timeout_secs(raw: &str) -> Result<u64, String> {
+    let value: u64 = raw.trim().parse().map_err(|_| {
+        format!("invalid reading-timeout-secs `{raw}` (expected integer in 1..=60)")
+    })?;
+    if value == 0 || value > 60 {
+        return Err(format!(
+            "reading-timeout-secs must be in 1..=60, got `{raw}`"
+        ));
+    }
+    Ok(value)
+}
+
+pub(super) fn parse_settle_ms(raw: &str) -> Result<u64, String> {
+    let value: u64 = raw
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid settle-ms `{raw}` (expected integer in 0..=5000)"))?;
+    if value > 5000 {
+        return Err(format!("settle-ms must be in 0..=5000, got `{raw}`"));
+    }
+    Ok(value)
 }
