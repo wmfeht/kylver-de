@@ -414,7 +414,7 @@ A separate [process test](../../crates/kylver-compositor/src/shell_protocol/test
 
 From a graphical session, run each command separately in the checkout. The [launcher](../../scripts/demo-automation-panel.sh) builds the debug binaries and starts a nested compositor, an offline shell with the [test bar](../../tests/fixtures/panel-inspection/fixture.inspection/init.luau), a private broker and the CLI. They use a temporary home, runtime directory and session bus. This requires executable storage under `/tmp` and `dbus-run-session`, `python3` and `timeout` in `/usr/bin`. No installation or switch to a physical console is needed.
 
-Only the debug panel rehearsal adds a readiness check for an eligible bar with a committed frame, no pending commit and a shell manager supporting v13 consent. Before requesting inspection, the verifier checks readiness and waits for the same visible bar in two consecutive shell listings.
+Only the debug panel rehearsal adds a readiness check for an eligible bar with a committed frame, no pending commit and a shell manager supporting v13 consent. The temporary configuration disables the unused performance widget so its one-second updates cannot redraw the test bar. Before requesting inspection, the verifier checks readiness and waits for the same visible bar in two consecutive shell listings.
 
 Keep the terminal visible beside the nested window. **Wait for “Readiness blocked” before responding** so the [verification script](../../scripts/demo-automation-panel.py) can detect the protected prompt. Keep the nested window focused throughout each run.
 
@@ -422,7 +422,7 @@ Keep the terminal visible beside the nested window. **Wait for “Readiness bloc
 | --- | --- | --- |
 | `mise run demo-automation-panel -- expire` | Leave the prompt untouched for 15 seconds. | Readiness returns. Both the initial read and a retry are denied without data. |
 | `mise run demo-automation-panel -- deny` | Press **Escape** while the prompt is visible. | The prompt closes before expiry. Neither request returns data and STOP never appears. |
-| `mise run demo-automation-panel -- allow` | Click **Allow for 10 seconds**. Watch for the red STOP badge. | Inspection, snapshot, lookup and a 150 ms wait agree on one bar frame. |
+| `mise run demo-automation-panel -- allow` | Click **Allow for 10 seconds**. Watch for the red STOP badge. | Inspection, snapshot, lookup and a 1.5-second wait agree on one bar frame. |
 | `mise run demo-automation-panel -- stop` | Click **Allow for 10 seconds**. When the terminal asks you to stop, press **Escape** or click **STOP** within five seconds. | STOP interrupts the wait. Replaying the snapshot, using a stale control reference and requesting a fresh read all fail. |
 
 Run `stop` once per trigger. Check that the badge clears. Loss of focus and expiry do not count as STOP. Both approved modes verify that inspection and lookup return the same reference for **Check panel** and refuse another surface, a screenshot and an action. The action must report `delivered: false`. All modes check that replaying the original request fails. Save the terminal output and record the commit, display configuration, decision and trigger. The launcher removes private files on exit. Nested presentation does not verify physical scanout.
