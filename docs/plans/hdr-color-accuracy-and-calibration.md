@@ -213,7 +213,7 @@ These items live strictly in Layer 0 (`kylver-tokens`, `kylver-protocol`, `kylve
     - SDR companion PNGs carry matching `sRGB`/`gAMA` metadata (or `SrgbPiecewise` encoding).
   - **Verification:** `mise run test -- backend::scene::tests::hdr` and `mise run check`.
 
-- [ ] **Compositor calibration LUT lifecycle, patch lease, and teardown**
+- [x] **Compositor calibration LUT lifecycle, patch lease, and teardown**
   - **Branch:** `hdr/compositor-lut-and-patch-lease`
   - **Depends on:** `hdr/gpu-output-lut-and-patch`, `hdr/compositor-color-accuracy`
   - **Parallelizable with:** `hdr/wayland-input-icc` *(after merging `hdr/compositor-color-accuracy`)*, `hdr/services-argyll-calibration`
