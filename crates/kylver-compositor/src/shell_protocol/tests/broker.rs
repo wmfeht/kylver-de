@@ -99,4 +99,5 @@ fn broker_readiness_withholds_signal_during_protection_and_lock() {
     assert!(probe(&mut server, &mut state).is_empty());
 }
 
+mod process;
 mod scene;
