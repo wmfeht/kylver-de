@@ -30,8 +30,9 @@ pub(super) struct Application {
     result: Option<Value>,
 }
 
-fn zenity(display: &Path) -> Result<Sandbox> {
-    let child = Command::new("/usr/bin/bwrap")
+fn zenity(display: &Path, bus: Option<&Path>) -> Result<Sandbox> {
+    let mut command = Command::new("/usr/bin/bwrap");
+    command
         .env_clear()
         .current_dir("/")
         .args([
@@ -59,12 +60,28 @@ fn zenity(display: &Path) -> Result<Sandbox> {
         .args(["--setenv", "XDG_RUNTIME_DIR", "/run/user"])
         .args(["--setenv", "GDK_BACKEND", "wayland"])
         .args(["--setenv", "GSK_RENDERER", "cairo"])
-        .args(["--setenv", "GTK_A11Y", "none"])
         .args(["--setenv", "GSETTINGS_BACKEND", "memory"])
         .args(["--setenv", "WAYLAND_DISPLAY", "wayland-0"])
         .arg("--ro-bind")
         .arg(display)
-        .arg("/run/user/wayland-0")
+        .arg("/run/user/wayland-0");
+    if let Some(bus) = bus {
+        command.arg("--ro-bind").arg(bus).arg("/run/user/atspi");
+        command.args([
+            "--setenv",
+            "GTK_A11Y",
+            "atspi",
+            "--setenv",
+            "DBUS_SESSION_BUS_ADDRESS",
+            "unix:path=/run/user/atspi",
+            "--setenv",
+            "AT_SPI_BUS_ADDRESS",
+            "unix:path=/run/user/atspi",
+        ]);
+    } else {
+        command.args(["--setenv", "GTK_A11Y", "none"]);
+    }
+    let child = command
         .args([
             "--",
             "/usr/bin/zenity",
@@ -131,7 +148,10 @@ impl Application {
             "unexpected client in fixture"
         );
         let mut sandbox = match app {
-            App::Zenity => zenity(display)?,
+            App::Zenity => zenity(
+                display,
+                session.accessibility.as_ref().map(|bus| bus.path()),
+            )?,
         };
         let output = sandbox
             .0

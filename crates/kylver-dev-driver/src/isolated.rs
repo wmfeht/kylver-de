@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+mod accessibility;
 mod app;
 mod client;
 mod command;
@@ -30,6 +31,7 @@ type Response = std::result::Result<Value, Code>;
 pub(crate) struct Isolated {
     child: Child,
     app: Option<app::Application>,
+    accessibility: Option<accessibility::Bus>,
     runtime: tempfile::TempDir,
     clients: Vec<client::Worker>,
     socket: PathBuf,
@@ -129,6 +131,7 @@ impl Isolated {
             refs: observation::References::default(),
             child,
             app: None,
+            accessibility: None,
             runtime,
             clients: Vec::new(),
             socket,
@@ -146,6 +149,10 @@ impl Isolated {
         }
         let before = session.map_clients(display.clone(), count, deadline)?;
         if let Some(app) = app {
+            if session.require("inspect").is_ok() {
+                session.accessibility =
+                    accessibility::Bus::start(session.runtime.path(), &before).ok();
+            }
             session.app = Some(app::Application::start(
                 &mut session,
                 app,
@@ -269,6 +276,7 @@ impl Isolated {
             Op::DesktopSnapshot | Op::UiWait => self.inspect(op, args),
             Op::DesktopManage | Op::WindowManage => self.manage(op, args),
             Op::InputPerform => self.input(args),
+            Op::UiInspect | Op::UiFind => self.discover(op, args),
             _ => Err(Code::Unsupported),
         }
     }

@@ -186,3 +186,60 @@ fn zenity_discards_cancelled_text() {
     assert_eq!(result["status"], "cancelled", "{result}");
     assert!(result.get("text").is_none());
 }
+
+#[test]
+#[ignore = "requires Zenity, Bubblewrap, dbus-daemon and at-spi2-registryd, run mise run test-zenity"]
+fn zenity_discovers_private_atspi_controls() {
+    let mut session = Session::open(&["inspect", "window_manage", "foreground_input"]);
+    let state = session.send(json!({"op":"desktop.snapshot"}));
+    let window = &state["application"]["window"];
+    let other = state["windows"]
+        .as_array()
+        .expect("windows")
+        .iter()
+        .find(|w| w["ref"] != *window)
+        .expect("fixture");
+    let denied = session.send(json!({"op":"ui.inspect","ref":other["ref"]}));
+    assert_eq!(denied["error"]["code"], "denied");
+    session.focus(window);
+    let typing = input("type", window, json!([{"text":"private draft"}]));
+    assert_eq!(session.send(typing)["status"], "accepted");
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let tree = loop {
+        let reply = session.send(json!({"op":"ui.inspect","ref":window}));
+        if reply["ok"] == true {
+            break reply;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "AT-SPI discovery failed: {reply}"
+        );
+        std::thread::sleep(POLL);
+    };
+    assert_eq!(tree["source"], "atspi");
+    assert_eq!(tree["truncated"], false);
+    assert!(!tree.to_string().contains("private draft"));
+    assert!(
+        tree["controls"]
+            .as_array()
+            .expect("controls")
+            .iter()
+            .any(|control| control["name"] == "Submit a message" && control["role"] == "text")
+    );
+    let limited = session.send(json!({"op":"ui.inspect","ref":window,"max_items":1}));
+    assert_eq!(limited["truncated"], true, "{limited}");
+    assert_eq!(limited["controls"].as_array().expect("controls").len(), 1);
+    let found = session
+        .send(json!({"op":"ui.find","within":{"window":window},"role":"button","name":"OK"}));
+    assert_eq!(found["name"], "OK", "{found}");
+    assert_eq!(found["surface"], *window);
+    println!("Private AT-SPI discovered {}", found["name"]);
+}
+
+#[test]
+#[ignore = "requires Zenity and Bubblewrap, run mise run test-zenity"]
+fn zenity_discovery_requires_inspection() {
+    let mut session = Session::open(&["window_manage"]);
+    let denied = session.send(json!({"op":"ui.inspect","ref":"w1"}));
+    assert_eq!(denied["error"]["code"], "denied");
+}
