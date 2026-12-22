@@ -120,6 +120,15 @@ impl Isolated {
             "desired_bounds_logical":w.desired_bounds_logical,"visual_bounds_logical":w.visual_bounds_logical,
             "settling":w.settling,"modal_parent":w.modal_parent.map(|id| self.window(id))
         })).collect();
+        let overview = snapshot.overview.as_ref().filter(|o| o.active);
+        let overview_state = overview.map(|o| {
+            let visible: Vec<_> = o.window_ids.iter().map(|&id| self.window(id)).collect();
+            json!({
+                "filter":o.filter_query,
+                "visible_windows":visible,
+                "selected_window":o.selected_window_id.map(|id| self.window(id)),
+            })
+        });
         let blocking_modal = self
             .refs
             .input(&self.id, snapshot.blocking_modal.as_ref())
@@ -134,7 +143,7 @@ impl Isolated {
             "pointer_target":self.refs.input(&self.id, snapshot.pointer_target.as_ref()),
             "blocking_modal":blocking_modal,"structural_revision":snapshot.structural_revision,
             "settling":snapshot.settling,"granted":self.grants,
-            "overview":snapshot.overview.as_ref().is_some_and(|o|o.active),"locked":false
+            "overview":overview.is_some(),"overview_state":overview_state,"locked":false
         }))
     }
 
