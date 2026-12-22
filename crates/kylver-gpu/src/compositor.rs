@@ -48,8 +48,11 @@ pub use color_matrix::{
 };
 pub use geometry::{OutputNdcBasis, PhysicalRect, hidpi_ssd_surface_size, sanitize_scissor_rects};
 pub use hdr_output::{
-    HDR_OUTPUT_WGSL, HdrOutputEncodeParams, HdrOutputEncodePass, HdrOutputUniforms,
-    OutputTargetEncoding,
+    CalibrationPatchParams, FLAG_CALIBRATION_LUT_ACTIVE, FLAG_LUT_OUTPUT_IS_ENCODED,
+    FLAG_LUT_TETRAHEDRAL, FLAG_RAW_PATCH_BYPASS, HDR_OUTPUT_WGSL, HdrOutputCalibration,
+    HdrOutputEncodeOptions, HdrOutputEncodeParams, HdrOutputEncodePass, HdrOutputEncodeTarget,
+    HdrOutputUniforms, LUT_SHAPER_MODE_MASK, LUT_SHAPER_MODE_SHIFT, LutShaperMode,
+    OutputLutDescriptor, OutputLutUpload, OutputTargetEncoding, compute_calibration_patch_rect,
 };
 pub(crate) use hdr_uniforms::sanitize_positive;
 pub use hdr_uniforms::{

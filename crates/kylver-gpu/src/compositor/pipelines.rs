@@ -17,6 +17,7 @@ pub(super) struct ShaderSpec {
     shader_label: &'static str,
     uniform_layout_label: &'static str,
     texture_layout_label: &'static str,
+    lut_layout_label: Option<&'static str>,
     pipeline_layout_label: &'static str,
     sampler_label: &'static str,
     slab_label: &'static str,
@@ -31,6 +32,7 @@ pub(super) const SCENE: ShaderSpec = ShaderSpec {
     shader_label: "kylver-scene-wgsl",
     uniform_layout_label: "kylver-scene-uniform-bgl",
     texture_layout_label: "kylver-scene-texture-bgl",
+    lut_layout_label: None,
     pipeline_layout_label: "kylver-scene-pipeline-layout",
     sampler_label: "kylver-scene-linear-sampler",
     slab_label: "kylver-scene-uniform-slab",
@@ -45,6 +47,7 @@ pub(super) const COLOR_MATRIX: ShaderSpec = ShaderSpec {
     shader_label: "kylver-color-matrix-wgsl",
     uniform_layout_label: "kylver-color-matrix-uniform-bgl",
     texture_layout_label: "kylver-color-matrix-texture-bgl",
+    lut_layout_label: None,
     pipeline_layout_label: "kylver-color-matrix-pipeline-layout",
     sampler_label: "kylver-color-matrix-nearest-sampler",
     slab_label: "kylver-color-matrix-uniform-slab",
@@ -59,6 +62,7 @@ pub(super) const HDR_OUTPUT: ShaderSpec = ShaderSpec {
     shader_label: "kylver-hdr-output-wgsl",
     uniform_layout_label: "kylver-hdr-output-uniform-bgl",
     texture_layout_label: "kylver-hdr-output-texture-bgl",
+    lut_layout_label: Some("kylver-hdr-output-lut-bgl"),
     pipeline_layout_label: "kylver-hdr-output-pipeline-layout",
     sampler_label: "kylver-hdr-output-linear-sampler",
     slab_label: "kylver-hdr-output-uniform-slab",
@@ -70,7 +74,9 @@ pub(super) struct PipelineBindings {
     shader: wgpu::ShaderModule,
     uniform_bind_layout: wgpu::BindGroupLayout,
     texture_bind_layout: wgpu::BindGroupLayout,
+    lut_bind_layout: Option<wgpu::BindGroupLayout>,
     sampler: wgpu::Sampler,
+    lut_sampler: Option<wgpu::Sampler>,
     spec: &'static ShaderSpec,
     pub(super) stride: u64,
 }
@@ -87,21 +93,32 @@ impl ShaderSpec {
 
         let uniform_bind_layout = self.uniform_layout(device);
         let texture_bind_layout = self.texture_layout(device);
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some(self.pipeline_layout_label),
-            bind_group_layouts: &[Some(&uniform_bind_layout), Some(&texture_bind_layout)],
-            immediate_size: 0,
-        });
+        let lut_bind_layout = self.lut_layout_label.map(|label| lut_layout(device, label));
+        let pipeline_layout = if let Some(lut_bgl) = lut_bind_layout.as_ref() {
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some(self.pipeline_layout_label),
+                bind_group_layouts: &[
+                    Some(&uniform_bind_layout),
+                    Some(&texture_bind_layout),
+                    Some(lut_bgl),
+                ],
+                immediate_size: 0,
+            })
+        } else {
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some(self.pipeline_layout_label),
+                bind_group_layouts: &[Some(&uniform_bind_layout), Some(&texture_bind_layout)],
+                immediate_size: 0,
+            })
+        };
 
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some(self.sampler_label),
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            address_mode_w: wgpu::AddressMode::ClampToEdge,
-            mag_filter: self.filter,
-            min_filter: self.filter,
-            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
-            ..Default::default()
+        let sampler = create_clamped_sampler(device, self.sampler_label, self.filter);
+        let lut_sampler = lut_bind_layout.as_ref().map(|_| {
+            create_clamped_sampler(
+                device,
+                "kylver-hdr-output-lut-linear-sampler",
+                wgpu::FilterMode::Linear,
+            )
         });
 
         PipelineBindings {
@@ -109,7 +126,9 @@ impl ShaderSpec {
             shader,
             uniform_bind_layout,
             texture_bind_layout,
+            lut_bind_layout,
             sampler,
+            lut_sampler,
             spec: self,
             stride: uniform_stride,
         }
@@ -284,6 +303,85 @@ impl PipelineBindings {
             ],
         })
     }
+
+    pub(super) fn lut_group(
+        &self,
+        device: &wgpu::Device,
+        lut_3d_view: &wgpu::TextureView,
+        shaper_1d_view: &wgpu::TextureView,
+    ) -> Option<wgpu::BindGroup> {
+        let layout = self.lut_bind_layout.as_ref()?;
+        let sampler = self.lut_sampler.as_ref()?;
+        Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("kylver-hdr-output-lut-bg"),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(lut_3d_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(shaper_1d_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(sampler),
+                },
+            ],
+        }))
+    }
+}
+
+fn create_clamped_sampler(
+    device: &wgpu::Device,
+    label: &'static str,
+    filter: wgpu::FilterMode,
+) -> wgpu::Sampler {
+    device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some(label),
+        address_mode_u: wgpu::AddressMode::ClampToEdge,
+        address_mode_v: wgpu::AddressMode::ClampToEdge,
+        address_mode_w: wgpu::AddressMode::ClampToEdge,
+        mag_filter: filter,
+        min_filter: filter,
+        mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+        ..Default::default()
+    })
+}
+
+fn lut_layout(device: &wgpu::Device, label: &'static str) -> wgpu::BindGroupLayout {
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some(label),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D3,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+        ],
+    })
 }
 
 const fn align_up(value: u64, alignment: u64) -> u64 {
