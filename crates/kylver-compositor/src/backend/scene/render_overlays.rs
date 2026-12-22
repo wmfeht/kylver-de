@@ -84,6 +84,7 @@ fn push_overview_deco_quad(
             src_uv: Rect::new(0.0, 0.0, cw_f / tw.max(1) as f32, ch_f / th.max(1) as f32),
             dst_rect: dst_and_clip.0,
             alpha: dst_and_clip.1,
+            parent_pose: None,
             viewport_clip: dst_and_clip.2,
         },
     );

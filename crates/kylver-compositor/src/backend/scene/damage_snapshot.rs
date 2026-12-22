@@ -31,7 +31,7 @@ use super::{
     cursor::scale_to_scale_120,
     damage::{
         DamageProjection, SurfaceDamageSpec, build_surface_damage_element,
-        expand_rect_by_render_mode_bleed, hash_object_id,
+        expand_rect_by_render_mode_bleed, hash_object_id, hash_window_pose_transform,
     },
     ghost_icons::fnv1a_mix_u64,
     hdr_resolve::{
@@ -41,9 +41,9 @@ use super::{
     panels::PanelDrawSpec,
     quads::{
         PixelSnapFlags, SurfaceQuadLayout, build_root_surface_quad, build_subsurface_quad,
-        collect_surface_tree_back_to_front, resolve_surface_logical_draw_size,
-        should_snap_window_to_pixel_grid, snap_coord_to_physical_grid,
-        snap_window_pose_and_content_rect,
+        child_pose_sharing_pivot, collect_surface_tree_back_to_front, pose_is_rotated_or_tilted,
+        resolve_surface_logical_draw_size, should_snap_window_to_pixel_grid,
+        snap_coord_to_physical_grid, snap_window_pose_and_content_rect,
     },
     types::{OutputRenderTargetSpec, PendingSsdDraw, SyncedSurfaceBuffers, WindowDecorationPlan},
     window_layout::OrderedVisibleWindow,
@@ -247,30 +247,80 @@ fn mix_deco_view_id(
 fn mix_deco_plan_chrome(
     deco_plan: WindowDecorationPlan,
     deco_view_ids: &HashMap<DecorationSurfaceId, (u64, u64)>,
-    visual_rect: Rect,
+    pose_and_visual: (&WindowPose, Rect),
     chrome_state: (&mut Rect, &mut u64),
 ) {
+    let (pose, visual_rect) = pose_and_visual;
     let (chrome_logical, chrome_hash) = chrome_state;
+    let transformed = pose_is_rotated_or_tilted(pose) || pose.has_non_uniform_or_3d_transform();
+    let anchor_rect = if transformed { pose.rect } else { visual_rect };
+    let project_deco = |r: Rect| -> Rect {
+        if transformed {
+            child_pose_sharing_pivot(pose, r)
+                .projected_aabb()
+                .unwrap_or(r)
+        } else {
+            r
+        }
+    };
     for (surf_id, mode, _, _) in [deco_plan.underlay, deco_plan.overlay]
         .into_iter()
         .flatten()
     {
         *chrome_logical = union_rect(
             *chrome_logical,
-            expand_rect_by_render_mode_bleed(visual_rect, mode),
+            project_deco(expand_rect_by_render_mode_bleed(anchor_rect, mode)),
         );
         mix_deco_view_id(deco_view_ids, surf_id, chrome_hash);
     }
     if let Some((tab_id, off_x, off_y, cw, ch, _, _)) = deco_plan.tab_indicator {
         let tab_rect = Rect::new(
-            visual_rect.x + off_x as f32,
-            visual_rect.y + off_y as f32,
+            anchor_rect.x + off_x as f32,
+            anchor_rect.y + off_y as f32,
             cw.max(1) as f32,
             ch.max(1) as f32,
         );
-        *chrome_logical = union_rect(*chrome_logical, tab_rect);
+        *chrome_logical = union_rect(*chrome_logical, project_deco(tab_rect));
         mix_deco_view_id(deco_view_ids, tab_id, chrome_hash);
     }
+}
+
+fn hash_window_chrome_pose(hash: &mut u64, pose: &WindowPose, content_radius_px: f32) {
+    hash_window_pose_transform(hash, pose);
+    fnv1a_mix_u64(hash, u64::from(pose.opacity.to_bits()));
+    fnv1a_mix_u64(hash, u64::from(content_radius_px.to_bits()));
+}
+
+fn project_chrome_content_and_halo(
+    proj: DamageProjection,
+    item: &OrderedVisibleWindow,
+    pose: &WindowPose,
+    content_rect: Rect,
+) -> (
+    Option<kylver_gpu::PhysicalRect>,
+    Option<kylver_gpu::PhysicalRect>,
+) {
+    let content_logical = if pose.is_identity_transform() {
+        Some(content_rect)
+    } else {
+        child_pose_sharing_pivot(pose, content_rect).projected_aabb()
+    };
+    let content_bounds = content_logical.and_then(|r| proj.project_rect(r));
+    let blur_halo_bounds = (item.floating
+        && !item.in_overview
+        && item.transparency.blur_enabled
+        && item.transparency.blur_px > 0)
+        .then(|| {
+            let pad = item.transparency.blur_px as f32 + 2.0;
+            Rect::new(
+                content_rect.x - pad,
+                content_rect.y - pad,
+                content_rect.width + pad * 2.0,
+                content_rect.height + pad * 2.0,
+            )
+        })
+        .and_then(|r| proj.project_rect(r));
+    (content_bounds, blur_halo_bounds)
 }
 
 fn build_window_chrome_element(
@@ -283,18 +333,7 @@ fn build_window_chrome_element(
     let (pending_ssd, deco_plan) = chrome_extras;
     let mut chrome_logical = visual_rect;
     let mut chrome_hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for bits in [
-        pose.rect.x.to_bits(),
-        pose.rect.y.to_bits(),
-        pose.rect.width.to_bits(),
-        pose.rect.height.to_bits(),
-        pose.scale.to_bits(),
-        pose.rotation.to_bits(),
-        pose.opacity.to_bits(),
-        content_radius_px.to_bits(),
-    ] {
-        fnv1a_mix_u64(&mut chrome_hash, u64::from(bits));
-    }
+    hash_window_chrome_pose(&mut chrome_hash, pose, content_radius_px);
     fnv1a_mix_u64(
         &mut chrome_hash,
         u64::from(item.committed_size.width as u32),
@@ -329,28 +368,15 @@ fn build_window_chrome_element(
         mix_deco_plan_chrome(
             plan,
             input.deco_view_ids,
-            visual_rect,
+            (pose, visual_rect),
             (&mut chrome_logical, &mut chrome_hash),
         );
     }
 
     let proj = input.projection();
     let chrome_bounds = proj.project_rect(chrome_logical)?;
-    let content_bounds = proj.project_rect(content_rect);
-    let blur_halo_bounds = (item.floating
-        && !item.in_overview
-        && item.transparency.blur_enabled
-        && item.transparency.blur_px > 0)
-        .then(|| {
-            let pad = item.transparency.blur_px as f32 + 2.0;
-            Rect::new(
-                content_rect.x - pad,
-                content_rect.y - pad,
-                content_rect.width + pad * 2.0,
-                content_rect.height + pad * 2.0,
-            )
-        })
-        .and_then(|r| proj.project_rect(r));
+    let (content_bounds, blur_halo_bounds) =
+        project_chrome_content_and_halo(proj, item, pose, content_rect);
     Some(TrackedDamageElement {
         key: DamageElementKey::WindowChrome(item.id.0),
         visual_bounds: chrome_bounds,
@@ -364,17 +390,21 @@ fn build_window_chrome_element(
 
 fn push_rune_window_damage_element(
     input: &DamageSnapshotInput<'_>,
-    win_and_surf: (WindowId, &WlSurface, Rect, f32),
+    win_and_surf: (WindowId, &WlSurface, &WindowPose, Rect),
     out: &mut Vec<TrackedDamageElement>,
 ) -> bool {
-    let (win_id, wl_surface, content_rect, opacity) = win_and_surf;
+    let (win_id, wl_surface, pose, content_rect) = win_and_surf;
     let Some(rune_surf) = input.state.rune_surfaces.surface(&wl_surface.id()) else {
         return false;
     };
     let Some(panel_surf) = input.panel_host.panel(rune_surf.id) else {
         return true;
     };
-    let Some(rune_bounds) = input.projection().project_rect(content_rect) else {
+    let rune_pose = child_pose_sharing_pivot(pose, content_rect);
+    let Some(rune_rect) = rune_pose.projected_aabb() else {
+        return true;
+    };
+    let Some(rune_bounds) = input.projection().project_rect(rune_rect) else {
         return true;
     };
     let mut rune_hash: u64 = 0xcbf2_9ce4_8422_2325;
@@ -384,7 +414,11 @@ fn push_rune_window_damage_element(
         &mut rune_hash,
         panel_surf.last_frame_seq().map_or(u64::MAX, u64::from),
     );
-    fnv1a_mix_u64(&mut rune_hash, u64::from(opacity.to_bits()));
+    fnv1a_mix_u64(&mut rune_hash, u64::from(pose.opacity.to_bits()));
+    if !rune_pose.is_identity_transform() {
+        fnv1a_mix_u64(&mut rune_hash, 0x3D00_0001);
+        hash_window_pose_transform(&mut rune_hash, &rune_pose);
+    }
     let color_uniforms =
         input
             .hdr_ctx
@@ -432,6 +466,7 @@ fn build_window_node_damage_element(
         surface: surf,
         resolved,
         draw_rect: quad.pose.rect,
+        pose: Some(&quad.pose),
         uv_rect: quad.uv_rect,
         opacity: quad.effective_opacity(),
         corner_radius_px: quad.corner_radius_px,
@@ -455,12 +490,7 @@ fn push_window_surface_elements(
     if matches!(window, ManagedWindow::Wayland(_))
         && push_rune_window_damage_element(
             input,
-            (
-                win_id,
-                &wl_surface,
-                layout.content_rect,
-                layout.pose.opacity,
-            ),
+            (win_id, &wl_surface, layout.pose, layout.content_rect),
             out,
         )
     {
@@ -516,19 +546,16 @@ fn push_single_managed_window_damage(
         (item.pose.clone(), insets.content_rect(item.pose.rect))
     };
 
-    let vis_w_f = (effective_pose.rect.width * effective_pose.scale).max(1.0);
-    let vis_h_f = (effective_pose.rect.height * effective_pose.scale).max(1.0);
-    let vis_x_f =
-        effective_pose.rect.x + (effective_pose.rect.width - vis_w_f) * effective_pose.anchor.x;
-    let vis_y_f =
-        effective_pose.rect.y + (effective_pose.rect.height - vis_h_f) * effective_pose.anchor.y;
-    if vis_y_f + vis_h_f <= 0.0 || vis_y_f >= input.src_logical_size[1] {
+    let Some(visual_rect) = effective_pose.projected_aabb() else {
+        return;
+    };
+    if visual_rect.y + visual_rect.height <= 0.0 || visual_rect.y >= input.src_logical_size[1] {
         return;
     }
-    let visual_rect = Rect::new(vis_x_f, vis_y_f, vis_w_f, vis_h_f);
+    let (eff_sx, eff_sy) = effective_pose.effective_scale();
     let content_radius_px = ssd_radius_px.max(compute_window_deco_radius(
         deco_plan,
-        effective_pose.scale,
+        eff_sx.min(eff_sy),
         item.fullscreen,
     ));
 
@@ -607,6 +634,7 @@ fn push_surface_tree_damage(
             surface: &surf,
             resolved,
             draw_rect: dst,
+            pose: None,
             uv_rect: resolved.src_uv,
             opacity,
             corner_radius_px: 0.0,
@@ -622,7 +650,7 @@ fn push_surface_tree_damage(
 
 fn push_popup_elements(input: &DamageSnapshotInput<'_>, out: &mut Vec<TrackedDamageElement>) {
     for item in input.ordered_windows {
-        if item.outgoing {
+        if item.outgoing || item.pose.projected_corners().is_none() {
             continue;
         }
         let Some(ManagedWindow::Wayland(toplevel)) = input.state.windows.get(&item.id) else {
@@ -634,15 +662,15 @@ fn push_popup_elements(input: &DamageSnapshotInput<'_>, out: &mut Vec<TrackedDam
             .filter(|(_, pending)| pending.is_some())
             .map(|(ssd_spec, _)| input.ssd_metrics.insets(ssd_spec.style, ssd_spec.state))
             .unwrap_or(SsdInsets::ZERO);
-        let content_rect = insets.content_rect(item.pose.rect);
-        let win_x = content_rect.x.round() as i32;
-        let win_y = content_rect.y.round() as i32;
         for (popup, popup_loc) in PopupManager::popups_for_surface(toplevel.wl_surface()) {
-            let popup_geo_loc = popup.geometry().loc;
-            let origin = (
-                win_x + popup_loc.x - popup_geo_loc.x,
-                win_y + popup_loc.y - popup_geo_loc.y,
-            );
+            let Some(origin) = super::render_windows::project_popup_origin(
+                &item.pose,
+                insets,
+                popup_loc,
+                popup.geometry().loc,
+            ) else {
+                continue;
+            };
             let _ = push_surface_tree_damage(
                 input,
                 (popup.wl_surface(), origin, item.pose.opacity, Some(item.id)),
@@ -701,6 +729,7 @@ fn push_single_override_redirect_damage(
                 eff_w,
                 eff_h,
             ),
+            pose: None,
             uv_rect: resolved.src_uv,
             opacity: 1.0,
             corner_radius_px: 0.0,

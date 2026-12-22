@@ -172,6 +172,8 @@ pub struct ScanoutCandidateSurface {
     pub scale: f32,
     /// Clockwise rotation in radians (`0.0` for unrotated).
     pub rotation: f32,
+    /// Whether non-uniform scale or 3D tilt (`scale_x`, `scale_y`, `rotate_x`, `rotate_y`) is active.
+    pub has_non_uniform_or_3d_transform: bool,
     /// Effective surface opacity in `[0.0, 1.0]`.
     pub opacity: f32,
     /// Whether the surface's opaque region covers the full output or uses an opaque `XRGB*`/`XBGR*`
@@ -221,6 +223,7 @@ pub(super) fn transform_matches(
         && (candidate.scale - 1.0).abs() < TRANSFORM_EPSILON
         && candidate.rotation.is_finite()
         && candidate.rotation.abs() < TRANSFORM_EPSILON
+        && !candidate.has_non_uniform_or_3d_transform
         && candidate.buffer_transform == caps.transform
 }
 

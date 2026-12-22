@@ -200,7 +200,12 @@ fn parse_window_pose(
     let height = read_finite_f32(&rect_tbl, "height", 1.0)?.max(1.0);
 
     let scale = read_opt_f32(pose_tbl, "scale", 1.0)?.clamp(0.05, 4.0);
+    let scale_x = read_opt_f32(pose_tbl, "scale_x", 1.0)?.clamp(0.05, 4.0);
+    let scale_y = read_opt_f32(pose_tbl, "scale_y", 1.0)?.clamp(0.05, 4.0);
     let rotation = read_opt_f32(pose_tbl, "rotation", 0.0)?;
+    let rotate_x = read_opt_f32(pose_tbl, "rotate_x", 0.0)?;
+    let rotate_y = read_opt_f32(pose_tbl, "rotate_y", 0.0)?;
+    let perspective = read_opt_f32(pose_tbl, "perspective", 0.0)?.max(0.0);
     let z_index: i32 = pose_tbl.get::<Option<i32>>("z_index")?.unwrap_or(0);
     let opacity = read_opt_f32(pose_tbl, "opacity", 1.0)?.clamp(0.0, 1.0);
     let hidden = pose_tbl.get::<Option<bool>>("hidden")?.unwrap_or(false);
@@ -236,8 +241,13 @@ fn parse_window_pose(
     Ok(WindowPose {
         rect: Rect::new(x, y, width, height),
         scale,
+        scale_x,
+        scale_y,
         anchor,
         rotation,
+        rotate_x,
+        rotate_y,
+        perspective,
         z_index,
         opacity,
         decorations,

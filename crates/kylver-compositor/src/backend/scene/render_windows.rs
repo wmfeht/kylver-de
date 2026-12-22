@@ -43,9 +43,10 @@ use super::{
         NativeCropParams, PixelSnapFlags, SurfaceQuadLayout, build_root_surface_quad,
         build_subsurface_quad, child_pose_sharing_pivot, clip_rect_with_uv,
         collect_surface_tree_back_to_front, compute_native_cropped_quad,
-        compute_native_cropped_quad_f32, push_surface_tree_items_with_hdr,
-        resolve_surface_logical_draw_size, screen_pose, should_snap_window_to_pixel_grid,
-        snap_coord_to_physical_grid, snap_window_pose_and_content_rect, unscale_clip_for_pose,
+        compute_native_cropped_quad_f32, pose_is_rotated_or_tilted,
+        push_surface_tree_items_with_hdr, resolve_surface_logical_draw_size, screen_pose,
+        should_snap_window_to_pixel_grid, snap_coord_to_physical_grid,
+        snap_window_pose_and_content_rect, unscale_clip_for_pose,
     },
     render_backdrop::PanelLayerPlanCtx,
     types::{
@@ -139,15 +140,18 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
             (item.pose.clone(), insets.content_rect(item.pose.rect))
         };
 
-        let vis_w = (pose.rect.width * pose.scale).max(1.0);
-        let vis_h = (pose.rect.height * pose.scale).max(1.0);
-        let vis_x = pose.rect.x + (pose.rect.width - vis_w) * pose.anchor.x;
-        let vis_y = pose.rect.y + (pose.rect.height - vis_h) * pose.anchor.y;
-        if vis_y + vis_h <= self.cull_top || vis_y >= self.viewport.src_logical_size[1] {
+        let bounds = pose.projected_aabb()?;
+        if bounds.y + bounds.height <= self.cull_top
+            || bounds.y >= self.viewport.src_logical_size[1]
+        {
             return None;
         }
-
-        let deco_radius_px = compute_deco_radius(deco_plan, pose.scale, item.fullscreen);
+        let (eff_sx, eff_sy) = pose.effective_scale();
+        let vis_w = (pose.rect.width * eff_sx).max(1.0);
+        let vis_h = (pose.rect.height * eff_sy).max(1.0);
+        let vis_x = pose.rect.x + (pose.rect.width - vis_w) * pose.anchor.x;
+        let vis_y = pose.rect.y + (pose.rect.height - vis_h) * pose.anchor.y;
+        let deco_radius_px = compute_deco_radius(deco_plan, eff_sx.min(eff_sy), item.fullscreen);
         Some(WindowGeometryPrep {
             pose,
             content_rect,
@@ -349,11 +353,19 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
         }
     }
 
+    fn deco_anchor_rect(&self, prep: &WindowGeometryPrep<'_>) -> Rect {
+        if prep.pose.has_non_uniform_or_3d_transform() || prep.pose.rotation.abs() > 1e-4 {
+            prep.pose.rect
+        } else {
+            prep.visual_rect
+        }
+    }
+
     fn push_window_deco_pass(
         &self,
         items: &mut Vec<SceneItem<'_>>,
         pass: Option<(DecorationSurfaceId, kylver_ssd::RenderMode, u32, u32)>,
-        rect_and_alpha: (Rect, f32),
+        placement: (Rect, f32, Option<&WindowPose>, Option<Rect>),
     ) {
         let Some((surf_id, mode, tw, th)) = pass else {
             return;
@@ -361,15 +373,17 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
         let Some(&(ext_id, _)) = self.deco_view_ids.get(&surf_id) else {
             return;
         };
+        let (window_rect, alpha, parent_pose, viewport_clip) = placement;
         push_decoration_pass_items(
             items,
             DecorationPassDrawSpec {
                 external_view_id: ext_id,
                 mode,
                 target_size: (tw, th),
-                window_rect: rect_and_alpha.0,
-                alpha: rect_and_alpha.1,
-                viewport_clip: self.viewport_clip,
+                window_rect,
+                alpha,
+                parent_pose,
+                viewport_clip,
             },
         );
     }
@@ -378,11 +392,12 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
         &self,
         items: &mut Vec<SceneItem<'_>>,
         in_overview: bool,
-        prep: &WindowGeometryPrep<'_>,
+        prep_and_clip: (&WindowGeometryPrep<'_>, Option<Rect>),
     ) {
         if in_overview {
             return;
         }
+        let (prep, viewport_clip) = prep_and_clip;
         let Some((tab_surf_id, off_x, off_y, cw, ch, tw, th)) =
             prep.deco_plan.and_then(|plan| plan.tab_indicator)
         else {
@@ -393,19 +408,21 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
         };
         let cw_f = cw.max(1) as f32;
         let ch_f = ch.max(1) as f32;
+        let anchor_rect = self.deco_anchor_rect(prep);
         push_decoration_subquad_item(
             items,
             DecorationSubquadSpec {
                 external_view_id: ext_id,
                 src_uv: Rect::new(0.0, 0.0, cw_f / tw.max(1) as f32, ch_f / th.max(1) as f32),
                 dst_rect: Rect::new(
-                    prep.visual_rect.x + off_x as f32,
-                    prep.visual_rect.y + off_y as f32,
+                    anchor_rect.x + off_x as f32,
+                    anchor_rect.y + off_y as f32,
                     cw_f,
                     ch_f,
                 ),
                 alpha: prep.pose.opacity,
-                viewport_clip: self.viewport_clip,
+                parent_pose: Some(&prep.pose),
+                viewport_clip,
             },
         );
     }
@@ -436,9 +453,9 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
         &self,
         items: &mut Vec<SceneItem<'a>>,
         item: &OrderedVisibleWindow,
-        prep_and_clip: (&WindowGeometryPrep<'s>, Option<Rect>),
+        prep_and_clips: (&WindowGeometryPrep<'s>, Option<Rect>, Option<Rect>),
     ) {
-        let (prep, _) = prep_and_clip;
+        let (prep, content_viewport_clip, deco_viewport_clip) = prep_and_clips;
         if let Some(ssd) = prep.pending_ssd {
             let win_is_hdr =
                 window_is_native_hdr(self.state, ssd.window_id, self.hdr_ctx.output_id);
@@ -454,10 +471,19 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
                 ),
             }));
         } else if let Some(plan) = prep.deco_plan {
-            self.push_window_deco_pass(items, plan.overlay, (prep.visual_rect, prep.pose.opacity));
+            self.push_window_deco_pass(
+                items,
+                plan.overlay,
+                (
+                    self.deco_anchor_rect(prep),
+                    prep.pose.opacity,
+                    Some(&prep.pose),
+                    deco_viewport_clip,
+                ),
+            );
         }
-        self.push_window_tab_indicator(items, item.in_overview, prep);
-        self.push_modal_parent_scrim(items, item, prep_and_clip);
+        self.push_window_tab_indicator(items, item.in_overview, (prep, deco_viewport_clip));
+        self.push_modal_parent_scrim(items, item, (prep, content_viewport_clip));
     }
 
     fn maybe_emit_drop_preview(
@@ -504,20 +530,27 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
         if self.wallpaper_blur_layers.is_empty() {
             return;
         }
-        let [out_w, out_h] = self.viewport.src_logical_size;
-        let inv_w = 1.0 / out_w.max(1.0);
-        let inv_h = 1.0 / out_h.max(1.0);
-        let uv_x = (clipped.x * inv_w).clamp(0.0, 1.0);
-        let uv_y = (clipped.y * inv_h).clamp(0.0, 1.0);
-        let uv_w = (clipped.width * inv_w).clamp(0.0, (1.0 - uv_x).max(0.0));
-        let uv_h = (clipped.height * inv_h).clamp(0.0, (1.0 - uv_y).max(0.0));
+        let use_screen_uv = !prep.pose.is_identity_transform();
+        let uv_rect = if use_screen_uv {
+            Rect::new(0.0, 0.0, 1.0, 1.0)
+        } else {
+            let [out_w, out_h] = self.viewport.src_logical_size;
+            let inv_w = 1.0 / out_w.max(1.0);
+            let inv_h = 1.0 / out_h.max(1.0);
+            let uv_x = (clipped.x * inv_w).clamp(0.0, 1.0);
+            let uv_y = (clipped.y * inv_h).clamp(0.0, 1.0);
+            let uv_w = (clipped.width * inv_w).clamp(0.0, (1.0 - uv_x).max(0.0));
+            let uv_h = (clipped.height * inv_h).clamp(0.0, (1.0 - uv_y).max(0.0));
+            Rect::new(uv_x, uv_y, uv_w, uv_h)
+        };
         for &(view_id, alpha) in self.wallpaper_blur_layers {
             let mut pose = child_pose_sharing_pivot(&prep.pose, clipped);
             pose.opacity = (pose.opacity * alpha).clamp(0.0, 1.0);
             let mut quad = SceneQuad::new(pose);
-            quad.uv_rect = Rect::new(uv_x, uv_y, uv_w, uv_h);
+            quad.uv_rect = uv_rect;
             quad.clip_rect = clip_rect;
             quad.flags.straight_alpha = true;
+            quad.flags.screen_space_uv = use_screen_uv;
             items.push(SceneItem::TexturedQuad {
                 texture: SceneTextureKey::ExternalView(view_id),
                 quad,
@@ -533,8 +566,7 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
         prior_items: &[SceneItem<'_>],
         planned_backdrops: &mut Vec<PlannedPanelBackdrop>,
     ) {
-        let axis_aligned_unscaled =
-            prep.pose.rotation == 0.0 && (prep.pose.scale - 1.0).abs() <= 1e-3;
+        let axis_aligned_unscaled = prep.pose.is_identity_transform();
         let has_area = prep.content_rect.width > 0.0 && prep.content_rect.height > 0.0;
         let effective_opacity = item.transparency.combined_opacity(prep.pose.opacity);
         if !axis_aligned_unscaled || !has_area || effective_opacity <= 0.01 {
@@ -601,6 +633,58 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
         });
     }
 
+    fn window_clip_for_pose(
+        &self,
+        pose: &WindowPose,
+    ) -> (Option<Rect>, Option<Rect>, Option<Rect>) {
+        let screen_clip = self
+            .viewport_clip
+            .filter(|_| pose_is_rotated_or_tilted(pose));
+        let deco_clip = if screen_clip.is_some() {
+            None
+        } else {
+            self.viewport_clip
+        };
+        let content_clip = deco_clip.map(|vp| unscale_clip_for_pose(vp, pose));
+        (screen_clip, deco_clip, content_clip)
+    }
+
+    fn emit_window_content_and_blur(
+        &self,
+        items: &mut Vec<SceneItem<'a>>,
+        item_and_prep: (&OrderedVisibleWindow, &WindowGeometryPrep<'s>, Rect),
+        backdrops: (&PanelLayerPlanCtx<'_>, &mut Vec<PlannedPanelBackdrop>),
+    ) {
+        let (item, prep, clipped) = item_and_prep;
+        let (backdrop_ctx, planned_backdrops) = backdrops;
+        let wants_blur = !item.in_overview
+            && !self.isolating_window
+            && item.transparency.blur_enabled
+            && item.transparency.blur_px > 0;
+        if wants_blur {
+            if item.floating {
+                self.push_floating_window_backdrop(
+                    backdrop_ctx,
+                    item,
+                    prep,
+                    items,
+                    planned_backdrops,
+                );
+            } else {
+                self.push_tiled_wallpaper_blur_quad(items, prep, clipped);
+            }
+        }
+        let mut surface_pose = prep.pose.clone();
+        surface_pose.opacity = item.transparency.combined_opacity(surface_pose.opacity);
+        self.push_window_client_surfaces(
+            items,
+            (item.id, item.committed_size),
+            &surface_pose,
+            (prep, clipped),
+        );
+        self.push_window_resize_crossfade(items, item.id, &surface_pose, (prep, clipped));
+    }
+
     fn emit_single_managed_window(
         &self,
         items: &mut Vec<SceneItem<'a>>,
@@ -613,46 +697,43 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
             return;
         };
         self.maybe_emit_drop_preview(items, item, drop_preview_emitted);
-        if let Some(plan) = prep.deco_plan {
-            self.push_window_deco_pass(items, plan.underlay, (prep.visual_rect, prep.pose.opacity));
+        let (screen_clip, deco_viewport_clip, content_viewport_clip) =
+            self.window_clip_for_pose(&prep.pose);
+        if let Some(vp) = screen_clip {
+            items.push(SceneItem::SetScreenClip(Some(vp)));
         }
-        let content_viewport_clip = self
-            .viewport_clip
-            .map(|vp| unscale_clip_for_pose(vp, &prep.pose));
+        if let Some(plan) = prep.deco_plan {
+            self.push_window_deco_pass(
+                items,
+                plan.underlay,
+                (
+                    self.deco_anchor_rect(&prep),
+                    prep.pose.opacity,
+                    Some(&prep.pose),
+                    deco_viewport_clip,
+                ),
+            );
+        }
         self.push_grow_pad_strips(
             items,
             (item.id, item.committed_size),
             (&prep, content_viewport_clip),
         );
         if let Some(clipped) = clip_rect_optional(prep.content_rect, content_viewport_clip) {
-            let wants_blur = !item.in_overview
-                && !self.isolating_window
-                && item.transparency.blur_enabled
-                && item.transparency.blur_px > 0;
-            if wants_blur {
-                if item.floating {
-                    self.push_floating_window_backdrop(
-                        backdrop_ctx,
-                        item,
-                        &prep,
-                        items,
-                        planned_backdrops,
-                    );
-                } else {
-                    self.push_tiled_wallpaper_blur_quad(items, &prep, clipped);
-                }
-            }
-            let mut surface_pose = prep.pose.clone();
-            surface_pose.opacity = item.transparency.combined_opacity(surface_pose.opacity);
-            self.push_window_client_surfaces(
+            self.emit_window_content_and_blur(
                 items,
-                (item.id, item.committed_size),
-                &surface_pose,
-                (&prep, clipped),
+                (item, &prep, clipped),
+                (backdrop_ctx, planned_backdrops),
             );
-            self.push_window_resize_crossfade(items, item.id, &surface_pose, (&prep, clipped));
         }
-        self.push_window_chrome_and_modal_scrim(items, item, (&prep, content_viewport_clip));
+        self.push_window_chrome_and_modal_scrim(
+            items,
+            item,
+            (&prep, content_viewport_clip, deco_viewport_clip),
+        );
+        if screen_clip.is_some() {
+            items.push(SceneItem::SetScreenClip(None));
+        }
     }
 
     pub(super) fn emit_managed_windows(
@@ -684,7 +765,7 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
             return;
         }
         for item in ordered_windows {
-            if item.outgoing {
+            if item.outgoing || item.pose.projected_corners().is_none() {
                 continue;
             }
             let Some(ManagedWindow::Wayland(toplevel)) = self.state.windows.get(&item.id) else {
@@ -696,17 +777,16 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
                 .filter(|(_, pending)| pending.is_some())
                 .map(|(spec, _)| self.ssd_metrics.insets(spec.style, spec.state))
                 .unwrap_or(SsdInsets::ZERO);
-            let content_rect = insets.content_rect(item.pose.rect);
-            let win_x = content_rect.x.round() as i32;
-            let win_y = content_rect.y.round() as i32;
             for (popup, popup_loc) in PopupManager::popups_for_surface(toplevel.wl_surface()) {
-                let popup_geo_loc = popup.geometry().loc;
-                let px = win_x + popup_loc.x - popup_geo_loc.x;
-                let py = win_y + popup_loc.y - popup_geo_loc.y;
+                let Some(origin) =
+                    project_popup_origin(&item.pose, insets, popup_loc, popup.geometry().loc)
+                else {
+                    continue;
+                };
                 push_surface_tree_items_with_hdr(
                     items,
                     popup.wl_surface(),
-                    ((px, py), item.pose.opacity),
+                    (origin, item.pose.opacity),
                     self.synced,
                     (self.hdr_ctx, self.state, Some(item.id)),
                 );
@@ -770,6 +850,22 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
             self.emit_single_override_redirect(items, or_win);
         }
     }
+}
+
+pub(super) fn project_popup_origin(
+    pose: &WindowPose,
+    insets: SsdInsets,
+    popup_loc: Point<i32, Logical>,
+    popup_geo_loc: Point<i32, Logical>,
+) -> Option<(i32, i32)> {
+    let (sx, sy) = pose.project_point(
+        insets.left + popup_loc.x as f32,
+        insets.top + popup_loc.y as f32,
+    )?;
+    Some((
+        sx.round() as i32 - popup_geo_loc.x,
+        sy.round() as i32 - popup_geo_loc.y,
+    ))
 }
 
 fn compute_deco_radius(

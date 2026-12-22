@@ -12,6 +12,8 @@ const FLAG_FORCE_OPAQUE: u32 = 2u;
 const FLAG_SWAP_RB: u32 = 4u;
 const FLAG_TEXTURE_IS_STRAIGHT_ALPHA: u32 = 8u;
 const FLAG_CLIP_RECT: u32 = 16u;
+const FLAG_EDGE_AA: u32 = 32u;
+const FLAG_SCREEN_SPACE_UV: u32 = 64u;
 
 const INPUT_KIND_SDR: u32 = 0u;
 const INPUT_KIND_PQ: u32 = 1u;
@@ -30,14 +32,10 @@ const HLG_B: f32 = 0.28466892;
 const HLG_C: f32 = 0.55991073;
 
 struct QuadUniforms {
-    ndc_x_axis: vec2<f32>,
-    ndc_y_axis: vec2<f32>,
-    ndc_origin: vec2<f32>,
-    rect_origin: vec2<f32>,
+    clip_row0: vec4<f32>,
+    clip_row1: vec4<f32>,
+    clip_row2: vec4<f32>,
     rect_size: vec2<f32>,
-    anchor_px: vec2<f32>,
-    scale: f32,
-    rotation: f32,
     corner_radius_px: f32,
     opacity: f32,
     uv_origin: vec2<f32>,
@@ -91,29 +89,22 @@ fn vs_main(@builtin(vertex_index) vertex_index: u32) -> VertexOut {
         f32((vertex_index >> 1u) & 1u),
     );
     let q = u.quad;
-    let non_axis_aligned = abs(sin(2.0 * q.rotation)) > 1e-4;
-    let px_scale = max(q.scale * q.output_scale, 0.0001);
-    let pad_local = select(0.0, 1.0 / px_scale, non_axis_aligned);
-    let local_pos = mix(
-        vec2<f32>(-pad_local, -pad_local),
-        q.rect_size + vec2<f32>(pad_local, pad_local),
-        unit,
-    );
-    let rel = (local_pos - q.anchor_px) * q.scale;
-    let cs = cos(q.rotation);
-    let sn = sin(q.rotation);
-    let rotated = vec2<f32>(rel.x * cs - rel.y * sn, rel.x * sn + rel.y * cs);
-    let logical_pos = q.rect_origin + q.anchor_px + rotated;
-    let ndc = q.ndc_origin + logical_pos.x * q.ndc_x_axis + logical_pos.y * q.ndc_y_axis;
+    let pad = vec2<f32>(q.clip_row0.w, q.clip_row1.w);
+    let has_pad = pad.x > 0.0 || pad.y > 0.0;
+    let local_pos = mix(-pad, q.rect_size + pad, unit);
+    let hp = vec3<f32>(local_pos, 1.0);
+    let cx = dot(q.clip_row0.xyz, hp);
+    let cy = dot(q.clip_row1.xyz, hp);
+    let cw = max(dot(q.clip_row2.xyz, hp), 0.01);
 
     let safe_size = max(q.rect_size, vec2<f32>(1e-4, 1e-4));
     var out: VertexOut;
-    out.clip_pos = vec4<f32>(ndc, 0.0, 1.0);
+    out.clip_pos = vec4<f32>(cx, cy, 0.0, cw);
     out.local_pos = local_pos;
     out.uv = select(
         q.uv_origin + unit * q.uv_size,
         q.uv_origin + (local_pos / safe_size) * q.uv_size,
-        non_axis_aligned,
+        has_pad,
     );
     return out;
 }
@@ -151,30 +142,64 @@ fn hlg_inverse_oetf_vec3(rgb: vec3<f32>) -> vec3<f32> {
     );
 }
 
-fn sd_rounded_box(p: vec2<f32>, half_size: vec2<f32>, radius: f32) -> f32 {
+fn sd_rounded_box_screen(
+    p: vec2<f32>,
+    half_size: vec2<f32>,
+    radius: f32,
+    dpos_dx: vec2<f32>,
+    dpos_dy: vec2<f32>,
+    fixed_scale: f32,
+) -> f32 {
     let q = abs(p) - half_size + vec2<f32>(radius, radius);
-    return length(max(q, vec2<f32>(0.0, 0.0))) + min(max(q.x, q.y), 0.0) - radius;
+    let d_local = length(max(q, vec2<f32>(0.0, 0.0))) + min(max(q.x, q.y), 0.0) - radius;
+    if (fixed_scale > 0.0) {
+        return d_local * fixed_scale;
+    }
+    let sx = vec2<f32>(
+        select(-1.0, 1.0, p.x >= 0.0),
+        select(-1.0, 1.0, p.y >= 0.0),
+    );
+    let corner = q.x > 0.0 && q.y > 0.0;
+    let corner_n = normalize(max(q, vec2<f32>(1e-5, 1e-5))) * sx;
+    let edge_n = select(vec2<f32>(0.0, sx.y), vec2<f32>(sx.x, 0.0), q.x > q.y);
+    let grad_local = select(edge_n, corner_n, corner);
+    let dd = vec2<f32>(dot(grad_local, dpos_dx), dot(grad_local, dpos_dy));
+    return d_local / max(length(dd), 1e-5);
 }
 
-fn compute_coverage(local_pos: vec2<f32>) -> f32 {
+fn compute_coverage(local_pos: vec2<f32>, dpos_dx: vec2<f32>, dpos_dy: vec2<f32>) -> f32 {
     let q = u.quad;
-    let px_scale = max(q.scale * q.output_scale, 0.0001);
+    let aa_scale = q.clip_row2.w;
     var coverage = 1.0;
     let max_r = 0.5 * min(q.rect_size.x, q.rect_size.y);
     let r = clamp(q.corner_radius_px, 0.0, max_r);
-    let needs_edge_aa = r > 0.0 || abs(sin(2.0 * q.rotation)) > 1e-4;
+    let needs_edge_aa = r > 0.0 || (q.flags & FLAG_EDGE_AA) != 0u;
     if (needs_edge_aa) {
         let half_size = 0.5 * q.rect_size;
-        let d_local = sd_rounded_box(local_pos - half_size, half_size, r);
-        coverage = 1.0 - smoothstep(-0.5, 0.5, d_local * px_scale);
+        let d_screen = sd_rounded_box_screen(
+            local_pos - half_size,
+            half_size,
+            r,
+            dpos_dx,
+            dpos_dy,
+            aa_scale,
+        );
+        coverage = 1.0 - smoothstep(-0.5, 0.5, d_screen);
     }
     if ((q.flags & FLAG_CLIP_RECT) != 0u) {
         let clip_size = max(q.clip_rect.zw, vec2<f32>(0.0, 0.0));
         let clip_half = 0.5 * clip_size;
         let clip_center = q.clip_rect.xy + clip_half;
         let clip_r = clamp(q.clip_corner_radius_px, 0.0, 0.5 * min(clip_size.x, clip_size.y));
-        let d_clip = sd_rounded_box(local_pos - clip_center, clip_half, clip_r);
-        let clip_coverage = 1.0 - smoothstep(-0.5, 0.5, d_clip * px_scale);
+        let d_clip_screen = sd_rounded_box_screen(
+            local_pos - clip_center,
+            clip_half,
+            clip_r,
+            dpos_dx,
+            dpos_dy,
+            aa_scale,
+        );
+        let clip_coverage = 1.0 - smoothstep(-0.5, 0.5, d_clip_screen);
         coverage = min(coverage, clip_coverage);
     }
     return coverage;
@@ -401,16 +426,36 @@ fn sample_hdr_filtered_linear_premul(
     return (s0 + s1 + s2 + s3) * 0.25;
 }
 
+fn screen_space_uv(clip_xy: vec2<f32>, inv_fb_size: vec2<f32>, transform_code: u32) -> vec2<f32> {
+    let f = clamp(clip_xy * inv_fb_size, vec2<f32>(0.0), vec2<f32>(1.0));
+    switch transform_code {
+        case 1u: { return vec2<f32>(1.0 - f.y, f.x); }
+        case 2u: { return vec2<f32>(1.0 - f.x, 1.0 - f.y); }
+        case 3u: { return vec2<f32>(f.y, 1.0 - f.x); }
+        case 4u: { return vec2<f32>(1.0 - f.x, f.y); }
+        case 5u: { return vec2<f32>(f.y, f.x); }
+        case 6u: { return vec2<f32>(f.x, 1.0 - f.y); }
+        case 7u: { return vec2<f32>(1.0 - f.y, 1.0 - f.x); }
+        default: { return f; }
+    }
+}
+
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     // Compute derivatives in uniform control flow before branching.
-    let tex_size = vec2<f32>(textureDimensions(src_tex));
-    let duv_dx = dpdx(in.uv);
-    let duv_dy = dpdy(in.uv);
-    let footprint = max(length(duv_dx * tex_size), length(duv_dy * tex_size));
-
     let q = u.quad;
     let c = u.color;
+    let tex_size = vec2<f32>(textureDimensions(src_tex));
+    let sample_uv = select(
+        in.uv,
+        screen_space_uv(in.clip_pos.xy, q.solid_color.xy, q._pad0),
+        (q.flags & FLAG_SCREEN_SPACE_UV) != 0u,
+    );
+    let duv_dx = dpdx(sample_uv);
+    let duv_dy = dpdy(sample_uv);
+    let dpos_dx = dpdx(in.local_pos);
+    let dpos_dy = dpdy(in.local_pos);
+    let footprint = max(length(duv_dx * tex_size), length(duv_dy * tex_size));
     let is_solid = (q.flags & FLAG_SOLID_COLOR) != 0u;
     let force_opaque = (q.flags & FLAG_FORCE_OPAQUE) != 0u;
     let alpha_mode = select(
@@ -427,7 +472,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let clamp_min = min(uv_min + tex_half, uv_mid);
     let clamp_max = max(uv_max - tex_half, uv_mid);
 
-    let coverage = compute_coverage(in.local_pos);
+    let coverage = compute_coverage(in.local_pos, dpos_dx, dpos_dy);
     let alpha_scale = clamp(q.opacity, 0.0, 1.0) * coverage;
 
     var rgb: vec3<f32>;
@@ -435,7 +480,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
 
     if (!is_solid && footprint > 1.25) {
         let filtered = sample_hdr_filtered_linear_premul(
-            in.uv, duv_dx, duv_dy, tex_size, uv_min, uv_max, footprint,
+            sample_uv, duv_dx, duv_dy, tex_size, uv_min, uv_max, footprint,
             q, c, alpha_mode, force_opaque, is_path_a,
         );
         if (c.input_kind == INPUT_KIND_LINEAR_BT2020_PASSTHROUGH) {
@@ -448,7 +493,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         rgb = select(vec3<f32>(0.0), filtered.rgb / max(safe_a, 1e-5), safe_a > 1e-5);
     } else {
         let raw_input = select(
-            textureSampleLevel(src_tex, src_sampler, clamp(in.uv, clamp_min, clamp_max), 0.0),
+            textureSampleLevel(src_tex, src_sampler, clamp(sample_uv, clamp_min, clamp_max), 0.0),
             q.solid_color,
             is_solid,
         );

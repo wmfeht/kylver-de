@@ -283,6 +283,7 @@ fn build_scanout_candidate(
         rect: phys_rect,
         scale: pose.scale,
         rotation: pose.rotation,
+        has_non_uniform_or_3d_transform: pose.has_non_uniform_or_3d_transform(),
         opacity: effective_opacity,
         is_opaque,
         fourcc: info.fourcc,
