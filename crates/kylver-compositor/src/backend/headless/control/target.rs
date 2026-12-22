@@ -11,7 +11,11 @@ use smithay::{
 };
 
 use super::{HeadlessControl, HeadlessHandle, LoopData};
-use crate::{focus::FocusTarget, state::KylverState};
+use crate::{
+    backend::scene::{HeadlessFrame, headless_frame},
+    focus::FocusTarget,
+    state::KylverState,
+};
 
 impl HeadlessHandle {
     pub fn capture_window(
@@ -124,14 +128,14 @@ impl LoopData {
         if !surface.is_alive() {
             return None;
         }
-        crate::backend::scene::headless_frame_id(surface)
+        Some(headless_frame(surface)?.id)
     }
 
     pub(super) fn capture_window(
         &self,
         window: WindowId,
         revision: u64,
-    ) -> Option<(u64, image::RgbaImage)> {
+    ) -> Option<(HeadlessFrame, image::RgbaImage)> {
         if self.state.capture_blocked()
             || self.state.track_renderer_buffers
             || !scene_ready(&self.state.compositor_snapshot(), window.0, revision)
@@ -141,7 +145,7 @@ impl LoopData {
         }
         let surface = self.state.windows.get(&window)?.as_wayland()?.wl_surface();
         let pixels = crate::backend::scene::headless_surface_pixels(surface)?;
-        Some((crate::backend::scene::headless_frame_id(surface)?, pixels))
+        Some((headless_frame(surface)?, pixels))
     }
 
     pub(super) fn target_keys(

@@ -145,10 +145,13 @@ impl LoopData {
         let Some((frame, pixels)) = self.capture_window(window, revision) else {
             return Some(false);
         };
-        if frame != frame_id {
+        if frame.id != frame_id {
             return None;
         }
-        if point[0] >= pixels.width() || point[1] >= pixels.height() {
+        if !frame.input_regions_complete
+            || point[0] >= pixels.width()
+            || point[1] >= pixels.height()
+        {
             return Some(false);
         }
         let Some(hit) = pixel_hit(&self.state, window, point) else {

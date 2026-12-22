@@ -418,7 +418,10 @@ impl LoopData {
                 revision,
                 reply,
             } => {
-                let _ = reply.send(self.capture_window(window, revision));
+                let _ = reply.send(
+                    self.capture_window(window, revision)
+                        .map(|(frame, pixels)| (frame.id, pixels)),
+                );
             }
             HeadlessControl::QuerySnapshot { reply } => {
                 let _ = reply.send(self.state.compositor_snapshot());

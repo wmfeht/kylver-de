@@ -11,8 +11,9 @@ use smithay::{
     utils::{Logical, Point, Rectangle, Size},
     wayland::{
         compositor::{
-            BufferAssignment, SubsurfaceCachedState, SurfaceAttributes, SurfaceData,
-            TraversalAction, get_parent, with_states, with_surface_tree_upward,
+            BufferAssignment, RectangleKind, RegionAttributes, SubsurfaceCachedState,
+            SurfaceAttributes, SurfaceData, TraversalAction, get_parent, with_states,
+            with_surface_tree_upward,
         },
         viewporter::ViewportCachedState,
     },
@@ -85,6 +86,31 @@ pub(crate) fn headless_surface_tree(root: &WlSurface) -> Option<Vec<(WlSurface, 
 }
 
 #[derive(PartialEq)]
+enum InputRegion {
+    Unrestricted,
+    Bounded(Vec<(bool, Rectangle<i32, Logical>)>),
+    Oversized,
+}
+
+impl InputRegion {
+    fn read(region: Option<&RegionAttributes>) -> Self {
+        let Some(region) = region else {
+            return Self::Unrestricted;
+        };
+        if region.rects.len() > 256 {
+            return Self::Oversized;
+        }
+        Self::Bounded(
+            region
+                .rects
+                .iter()
+                .map(|(kind, rect)| (matches!(kind, RectangleKind::Add), *rect))
+                .collect(),
+        )
+    }
+}
+
+#[derive(PartialEq)]
 struct Layer {
     id: ObjectId,
     parent: Option<ObjectId>,
@@ -92,38 +118,21 @@ struct Layer {
     commit: u64,
     scale: i32,
     transform: Transform,
-    input_region: Option<Vec<(bool, Rectangle<i32, Logical>)>>,
+    input_region: InputRegion,
     crop: Option<Rectangle<f64, Logical>>,
     destination: Option<Size<i32, Logical>>,
 }
 
 impl Layer {
-    fn read((surface, location): (WlSurface, Location)) -> Option<Self> {
+    fn read((surface, location): (WlSurface, Location)) -> Self {
         let parent = get_parent(&surface).map(|s| s.id());
         let commit = crate::state::surface_content_commit_seq(&surface);
         with_states(&surface, |states| {
             let mut attrs = states.cached_state.get::<SurfaceAttributes>();
             let attrs = attrs.current();
             let viewport = *states.cached_state.get::<ViewportCachedState>().current();
-            let input_region = if let Some(region) = &attrs.input_region {
-                if region.rects.len() > 256 {
-                    return None;
-                }
-                Some(
-                    region
-                        .rects
-                        .iter()
-                        .map(|(kind, rect)| {
-                            use smithay::wayland::compositor::RectangleKind;
-                            (matches!(kind, RectangleKind::Add), *rect)
-                        })
-                        .collect(),
-                )
-            } else {
-                None
-            };
-            Some(Self {
-                input_region,
+            Self {
+                input_region: InputRegion::read(attrs.input_region.as_ref()),
                 id: surface.id(),
                 parent,
                 location,
@@ -132,7 +141,7 @@ impl Layer {
                 transform: attrs.buffer_transform,
                 crop: viewport.src,
                 destination: viewport.dst,
-            })
+            }
         })
     }
 }
@@ -143,11 +152,16 @@ struct Frame {
     layers: Vec<Layer>,
 }
 
-pub(crate) fn headless_frame_id(root: &WlSurface) -> Option<u64> {
+pub(crate) struct HeadlessFrame {
+    pub(crate) id: u64,
+    pub(crate) input_regions_complete: bool,
+}
+
+pub(crate) fn headless_frame(root: &WlSurface) -> Option<HeadlessFrame> {
     let layers: Vec<_> = super::headless_surface_tree(root)?
         .into_iter()
         .map(Layer::read)
-        .collect::<Option<_>>()?;
+        .collect();
     let root_seq = crate::state::surface_content_commit_seq(root);
     with_states(root, |states| {
         let frame = states.data_map.get_or_insert(RefCell::<Frame>::default);
@@ -156,6 +170,12 @@ pub(crate) fn headless_frame_id(root: &WlSurface) -> Option<u64> {
             frame.id = frame.id.checked_add(1)?.max(root_seq);
             frame.layers = layers;
         }
-        Some(frame.id)
+        Some(HeadlessFrame {
+            id: frame.id,
+            input_regions_complete: frame
+                .layers
+                .iter()
+                .all(|layer| layer.input_region != InputRegion::Oversized),
+        })
     })
 }
