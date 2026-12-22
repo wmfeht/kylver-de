@@ -2,14 +2,13 @@
 
 use std::num::{NonZeroU32, NonZeroU64};
 
-use kylver_protocol::automation::{Isolation, NameStatus, write_frame};
+use kylver_protocol::automation::{Isolation, NameStatus, read_frame, write_frame};
 use kylver_protocol::ipc::broker::{
-    TrustedExecutable,
-    panel::PanelNode,
+    panel::{OBSERVATION_BYTES, ObservePanel, ObservedPanel, PanelNode},
     scene::{Event, FRAME_BYTES, VERSION},
 };
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 
 use super::*;
@@ -66,13 +65,59 @@ fn tree() -> PanelTree {
     }
 }
 
+fn trusted() -> TrustedExecutable {
+    let executable = std::env::current_exe().expect("test binary");
+    TrustedExecutable::sibling("kylver", Some(&executable)).expect("trusted")
+}
+
+fn observation(change: impl FnOnce(&mut ObservedPanel)) -> Vec<u8> {
+    let mut observation = ObservedPanel {
+        scene: scene(),
+        tree: tree(),
+    };
+    change(&mut observation);
+    let mut response = Vec::new();
+    write_frame(&mut response, &observation, OBSERVATION_BYTES).expect("observation");
+    assert!(response.len() > FRAME_BYTES);
+    response
+}
+
+async fn observe(response: &[u8], close: bool) -> (Option<PanelInspection>, UnixStream) {
+    let dir = tempfile::tempdir().expect("temp");
+    let path = dir.path().join("scene");
+    let listener = UnixListener::bind(&path).expect("socket");
+    let connect = PanelInspection::open(
+        &path,
+        trusted(),
+        scene().scope,
+        scene().shell_generation,
+        Instant::now() + TTL,
+    );
+    let serve = async {
+        let (mut peer, _) = listener.accept().await.expect("connection");
+        let mut bytes = Vec::new();
+        BufReader::new(&mut peer)
+            .read_until(b'\n', &mut bytes)
+            .await
+            .expect("request");
+        let request = read_frame::<ObservePanel>(&mut bytes.as_slice(), FRAME_BYTES)
+            .expect("valid request")
+            .expect("complete request");
+        assert_eq!(request.observe, scene().scope);
+        peer.write_all(response).await.expect("send");
+        if close {
+            peer.shutdown().await.expect("close");
+        }
+        peer
+    };
+    tokio::join!(connect, serve)
+}
+
 async fn watch() -> (SceneWatch, UnixStream) {
     let dir = tempfile::tempdir().expect("temp");
     let path = dir.path().join("scene");
     let listener = UnixListener::bind(&path).expect("socket");
-    let executable = std::env::current_exe().expect("test binary");
-    let trusted = TrustedExecutable::sibling("kylver", Some(&executable)).expect("trusted");
-    let connect = SceneWatch::open(&path, trusted, scene().scope, Instant::now() + TTL);
+    let connect = SceneWatch::open(&path, trusted(), scene().scope, Instant::now() + TTL);
     let serve = async {
         let (mut peer, _) = listener.accept().await.expect("connection");
         let mut request = Vec::new();
@@ -104,9 +149,8 @@ impl Session {
             session: "session".into(),
             isolation: Isolation::Sandboxed,
         };
-        let (watch, peer) = watch().await;
-        let panel = PanelInspection::new(scene().scope, scene().shell_generation, watch, tree())
-            .expect("panel");
+        let (panel, peer) = observe(&observation(|_| {}), false).await;
+        let panel = panel.expect("panel");
         let now = Instant::now();
         let mut refs = References::new(Grants::new(caller.clone(), now + TTL).expect("grants"));
         if uses > 0 {
@@ -301,4 +345,65 @@ async fn a_replacement_grant_or_reconnect_cannot_reuse_the_same_view() {
             .expect("approve");
         assert_eq!(s.read(request).await, Err(ErrorCode::Denied));
     }
+}
+
+#[tokio::test]
+async fn observation_rejects_wrong_identity_or_stale_frame() {
+    for change in [
+        |o: &mut ObservedPanel| o.scene.scope.grant = NonZeroU64::new(3).expect("lease"),
+        |o: &mut ObservedPanel| o.scene.scope.panel = NonZeroU64::new(3).expect("panel"),
+        |o: &mut ObservedPanel| o.scene.shell_generation += 1,
+        |o: &mut ObservedPanel| o.tree.frame_seq += 1,
+        |o: &mut ObservedPanel| o.tree.wl_surface_id += 1,
+        |o: &mut ObservedPanel| o.tree.nodes[0].name_status = NameStatus::Redacted,
+    ] {
+        assert!(observe(&observation(change), false).await.0.is_none());
+    }
+}
+
+#[tokio::test]
+async fn observation_requires_one_bounded_frame_and_a_live_connection() {
+    let valid = observation(|_| {});
+    let mut oversized = valid[..valid.len() - 1].to_vec();
+    oversized.resize(OBSERVATION_BYTES, b' ');
+    oversized.push(b'\n');
+    for response in [
+        b"bad\n".as_slice(),
+        b"{\"event\":\"revoked\"}\n",
+        &oversized,
+        &[&valid[..], &valid[..]].concat(),
+    ] {
+        assert!(observe(response, false).await.0.is_none());
+    }
+    assert!(observe(&valid[..valid.len() - 1], true).await.0.is_none());
+    assert!(observe(&valid, true).await.0.is_none());
+    let (mut session, peer) = Session::new(1).await;
+    drop(peer);
+    let request = json!({"op":"ui.inspect","scope":session.panel.surface()});
+    assert_eq!(session.read(request).await, Err(ErrorCode::Revoked));
+}
+
+#[tokio::test]
+async fn observation_checks_peer_before_sending_and_bounds_stalled_requests() {
+    let dir = tempfile::tempdir().expect("temp");
+    let path = dir.path().join("scene");
+    let listener = UnixListener::bind(&path).expect("socket");
+    let untrusted =
+        TrustedExecutable::sibling("kylver", Some(Path::new("/usr/bin/false"))).expect("binary");
+    let open = |peer, deadline| {
+        PanelInspection::open(
+            &path,
+            peer,
+            scene().scope,
+            scene().shell_generation,
+            deadline,
+        )
+    };
+    assert!(open(untrusted, Instant::now() + TTL).await.is_none());
+    let (mut peer, _) = listener.accept().await.expect("connection");
+    assert_eq!(peer.read(&mut [0; 1]).await.expect("closed"), 0);
+    let deadline = Instant::now() + Duration::from_millis(50);
+    assert!(open(trusted(), deadline).await.is_none());
+    assert!(Instant::now() >= deadline);
+    assert!(open(trusted(), deadline).await.is_none());
 }

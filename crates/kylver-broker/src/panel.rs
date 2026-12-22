@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use std::hash::{BuildHasher, RandomState};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -9,8 +10,9 @@ use kylver_protocol::automation::{
     command::{Command, Cursor, Inspect, Predicate, Scope, Selector, Subject, Wait, Within},
 };
 use kylver_protocol::ipc::broker::{
+    TrustedExecutable,
     panel::{MAX_DEPTH, PanelTree},
-    scene::{InspectPanel, PanelScene},
+    scene::{HANDSHAKE, InspectPanel, PanelScene},
 };
 
 use crate::grants::{Access, Caller, Cancellation, Target};
@@ -64,6 +66,22 @@ impl Selection {
 }
 
 impl PanelInspection {
+    pub async fn open(
+        socket: &Path,
+        compositor: TrustedExecutable,
+        scope: InspectPanel,
+        shell_generation: u64,
+        deadline: Instant,
+    ) -> Option<Self> {
+        if shell_generation == 0 {
+            return None;
+        }
+        let handshake = deadline.min(Instant::now() + HANDSHAKE);
+        let (watch, tree) = SceneWatch::observe(socket, compositor, scope, deadline).await?;
+        let panel = Self::new(scope, shell_generation, watch, tree).ok()?;
+        (panel.watch.current().is_some() && Instant::now() < handshake).then_some(panel)
+    }
+
     pub fn new(
         scope: InspectPanel,
         shell_generation: u64,
