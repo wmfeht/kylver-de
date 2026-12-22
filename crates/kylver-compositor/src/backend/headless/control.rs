@@ -11,6 +11,7 @@ use std::{
 
 use anyhow::Context;
 use kylver_core::{KeyChord, OutputId, WindowId};
+use kylver_protocol::automation::command::Modifier;
 use kylver_protocol::ipc::{CompositorSnapshot, OutputSummary};
 use smithay::{
     backend::input::{Axis, AxisSource, ButtonState, KeyState, Keycode},
@@ -36,7 +37,7 @@ pub(super) enum HeadlessControl {
         window: WindowId,
         revision: u64,
         dry_run: bool,
-        keys: Vec<(u32, bool)>,
+        keys: Vec<(u32, Option<Modifier>)>,
         reply: mpsc::Sender<bool>,
     },
     Advance {

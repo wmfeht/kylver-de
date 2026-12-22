@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use kylver_protocol::automation::{
     Environment, OutcomeStrength, Request, TargetRef,
-    command::{After, Command, Event, Input, KeyAction, Mutation, Recipient, Route},
+    command::{After, Command, Event, Input, KeyAction, Modifier, Mutation, Recipient, Route},
     read_frame, write_frame,
 };
 use kylver_protocol::ipc::{CompositorSnapshot, SceneTarget};
@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 
 use super::{Code, Isolated, Op, Response};
 
-type Tap = (u32, bool);
+type Tap = (u32, Option<Modifier>);
 const MAX_TAPS: usize = 256;
 
 fn printable(byte: u8) -> Result<Tap, Code> {
@@ -29,13 +29,37 @@ fn printable(byte: u8) -> Result<Tap, Code> {
         (57, b" ", b""),
     ];
     for (start, plain, shifted) in ROWS {
-        for (row, shift) in [(plain, false), (shifted, true)] {
+        for (row, modifier) in [(plain, None), (shifted, Some(Modifier::Shift))] {
             if let Some(index) = row.iter().position(|&ch| ch == byte) {
-                return Ok((start + index as u32, shift));
+                return Ok((start + index as u32, modifier));
             }
         }
     }
     Err(Code::Unsupported)
+}
+
+fn named_key(key: &str, mods: &[Modifier]) -> Result<Tap, Code> {
+    let code = match (key, mods) {
+        ("Escape", []) => 1,
+        ("Backspace", []) => 14,
+        ("Tab", [] | [Modifier::Shift]) => 15,
+        ("Enter", []) => 28,
+        ("a" | "A", [Modifier::Ctrl]) => 30,
+        ("f" | "F", [Modifier::Ctrl]) => 33,
+        ("l" | "L", [Modifier::Ctrl]) => 38,
+        ("Space", []) => 57,
+        ("Home", []) => 102,
+        ("ArrowUp", []) => 103,
+        ("PageUp", []) => 104,
+        ("ArrowLeft", []) => 105,
+        ("ArrowRight", []) => 106,
+        ("End", []) => 107,
+        ("ArrowDown", []) => 108,
+        ("PageDown", []) => 109,
+        ("Delete", []) => 111,
+        _ => return Err(Code::Unsupported),
+    };
+    Ok((code, mods.first().copied()))
 }
 
 fn taps(events: &[Event]) -> Result<Vec<Tap>, Code> {
@@ -54,17 +78,13 @@ fn taps(events: &[Event]) -> Result<Vec<Tap>, Code> {
                 key,
                 mods,
                 action: None | Some(KeyAction::Press),
-            } if mods.is_empty() => {
-                let code = match key.as_str() {
-                    "Backspace" => 14,
-                    "Enter" => 28,
-                    "Escape" => 1,
-                    _ => return Err(Code::Unsupported),
-                };
-                if keys.len() == MAX_TAPS || (code != 14 && index + 1 != events.len()) {
+            } => {
+                let tap = named_key(key, mods)?;
+                let terminal = matches!(key.as_str(), "Enter" | "Escape");
+                if keys.len() == MAX_TAPS || (terminal && index + 1 != events.len()) {
                     return Err(Code::InvalidArgument);
                 }
-                keys.push((code, false));
+                keys.push(tap);
             }
             _ => return Err(Code::Unsupported),
         }
@@ -262,26 +282,29 @@ mod tests {
     #[test]
     fn printable_us_keys_and_explicit_taps() {
         let all: std::collections::HashSet<_> = (32..=126)
-            .map(|byte| printable(byte).expect("printable ASCII"))
+            .map(|byte| {
+                let (key, modifier) = printable(byte).expect("printable ASCII");
+                (key, modifier == Some(Modifier::Shift))
+            })
             .collect();
         assert_eq!(all.len(), 95);
         assert_eq!(
             keys(json!([{"text":"Az 4!?"},{"key":"Backspace","action":"press"},{"key":"Enter"}]))
                 .expect("US text and editing keys"),
             [
-                (30, true),
-                (44, false),
-                (57, false),
-                (5, false),
-                (2, true),
-                (53, true),
-                (14, false),
-                (28, false)
+                (30, Some(Modifier::Shift)),
+                (44, None),
+                (57, None),
+                (5, None),
+                (2, Some(Modifier::Shift)),
+                (53, Some(Modifier::Shift)),
+                (14, None),
+                (28, None)
             ]
         );
         assert_eq!(
             keys(json!([{"key":"Escape"}])).expect("escape key"),
-            [(1, false)]
+            [(1, None)]
         );
         assert_eq!(
             keys(json!([{"text":"x".repeat(255)},{"key":"Enter"}]))
@@ -292,11 +315,48 @@ mod tests {
     }
 
     #[test]
+    fn navigation_taps_keep_modifiers_local_to_their_key() {
+        let events = json!([
+            {"key":"Tab"},{"key":"Tab","mods":["shift"]},{"key":"Space"},
+            {"key":"Home"},{"key":"ArrowUp"},{"key":"PageUp"},{"key":"ArrowLeft"},
+            {"key":"ArrowRight"},{"key":"End"},{"key":"ArrowDown"},{"key":"PageDown"},
+            {"key":"Delete"},{"key":"L","mods":["ctrl"]},{"key":"a","mods":["ctrl"]},
+            {"key":"F","mods":["ctrl"]},{"text":"a"}
+        ]);
+        let ctrl = Some(Modifier::Ctrl);
+        assert_eq!(
+            keys(events).expect("navigation"),
+            [
+                (15, None),
+                (15, Some(Modifier::Shift)),
+                (57, None),
+                (102, None),
+                (103, None),
+                (104, None),
+                (105, None),
+                (106, None),
+                (107, None),
+                (108, None),
+                (109, None),
+                (111, None),
+                (38, ctrl),
+                (30, ctrl),
+                (33, ctrl),
+                (30, None)
+            ]
+        );
+    }
+
+    #[test]
     fn reject_invalid_tails_before_submission() {
         for tail in [
             json!({"key":"Enter","mods":["ctrl"]}),
             json!({"key":"Escape","action":"down"}),
-            json!({"key":"Tab"}),
+            json!({"key":"Tab","mods":["ctrl"]}),
+            json!({"key":"L","mods":["super"]}),
+            json!({"key":"a","mods":["ctrl","shift"]}),
+            json!({"key":"w","mods":["ctrl"]}),
+            json!({"key":"ArrowRight","action":"up"}),
             json!({"text":"é"}),
             json!({"text":"\t"}),
             json!({"click":true}),
@@ -387,7 +447,7 @@ mod tests {
                 "-c",
                 r#"for status in accepted blocked invalid; do
                 read -r req || exit 1
-                [ "$req" = '{"window":7,"revision":2,"dry_run":true,"keys":[[30,true]]}' ] || exit 2
+                [ "$req" = '{"window":7,"revision":2,"dry_run":true,"keys":[[30,"shift"]]}' ] || exit 2
                 printf '{"status":"%s"}\n' "$status"
             done"#,
             ])
@@ -399,7 +459,7 @@ mod tests {
             window: 7,
             revision: 2,
             dry_run: true,
-            keys: vec![(30, true)],
+            keys: vec![(30, Some(Modifier::Shift))],
         };
         let results = (0..4)
             .map(|_| submit(&mut child, &batch))

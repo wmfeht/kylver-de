@@ -288,3 +288,28 @@ fn zenity_discovery_requires_inspection() {
     let denied = session.send(json!({"op":"ui.inspect","ref":"w1"}));
     assert_eq!(denied["error"]["code"], "denied");
 }
+
+#[test]
+#[ignore = "requires Zenity and Bubblewrap, run mise run test-zenity"]
+fn zenity_replaces_selection_and_navigates_text() {
+    let mut session = Session::open(&["inspect", "window_manage", "foreground_input"]);
+    let state = session.send(json!({"op":"desktop.snapshot"}));
+    let target = &state["application"]["window"];
+    session.focus(target);
+    let select = input(
+        "select",
+        target,
+        json!([{"text":"draft"},{"key":"a","mods":["ctrl"]}]),
+    );
+    assert_eq!(session.send(select)["status"], "accepted");
+    let edit = input(
+        "edit",
+        target,
+        json!([
+            {"text":"XY"},{"key":"Home"},{"key":"Delete"},{"text":"A"},
+            {"key":"End"},{"key":"ArrowLeft"},{"key":"Space"},{"key":"Enter"}
+        ]),
+    );
+    assert_eq!(session.send(edit)["status"], "accepted");
+    assert_eq!(session.result()["text"], "A Y");
+}
