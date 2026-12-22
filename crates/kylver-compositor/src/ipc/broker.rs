@@ -89,11 +89,19 @@ pub(super) struct BrokerProbe {
 
 impl BrokerProbe {
     pub(super) fn bind(control: &Path, binary: Option<&Path>) -> Option<Self> {
+        let executable = TrustedExecutable::sibling("kylver-broker", binary)?;
+        let ready = Endpoint::bind(readiness_path(control))?;
+        let scene = Endpoint::bind(path(control));
         Some(Self {
-            executable: TrustedExecutable::sibling("kylver-broker", binary)?,
-            ready: Endpoint::bind(readiness_path(control))?,
-            scene: Endpoint::bind(path(control)),
+            executable,
+            ready,
+            #[cfg(debug_assertions)]
+            channel: scene::Channel::with_drill(
+                scene.is_some() && crate::ipc::stop_drill_requested(),
+            ),
+            #[cfg(not(debug_assertions))]
             channel: scene::Channel::default(),
+            scene,
             keyboards: HashMap::new(),
             stopped_pointers: HashSet::new(),
         })
@@ -188,8 +196,8 @@ impl BrokerProbe {
         false
     }
 
-    pub(super) fn has_access(&self) -> bool {
-        self.channel.has_access()
+    pub(super) fn shows_badge(&self) -> bool {
+        self.channel.shows_badge()
     }
 
     pub(super) fn has_active_io(&self) -> bool {

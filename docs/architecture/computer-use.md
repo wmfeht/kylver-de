@@ -323,6 +323,17 @@ With the broker running and Bubblewrap installed, `kylverctl drive --sandbox -- 
 
 On Linux the broker can verify the direct client launched by `kylverctl` through Bubblewrap. It checks process ancestry, privileges, namespaces, mount layout and the identity of the reserved socket before reporting `sandboxed`. An unverified peer that knows the socket path remains `local-unconfined`. Both receive zero grants today.
 
+## Rehearse the emergency stop
+
+Run `mise run demo-automation-stop -- nested` from a graphical session. This builds a debug compositor and starts it in a window with private runtime files and a private session bus. The drill uses a simulated activity flag. It never issues a panel lease or grants desktop access. The compositor runs without the shell, so expect a blank background.
+
+1. Look for the red STOP badge at the top center of the display.
+2. Click the badge. It should disappear immediately and stay gone.
+3. Restart the drill and try Super+Escape instead. A parent compositor can intercept this chord before the nested window receives it. Losing window focus also ends the drill.
+4. For physical verification, log in on a dedicated Linux virtual console and run `mise run demo-automation-stop -- drm`. Repeat both checks and verify every physical output. Record the backend, output configuration and result for each trigger.
+
+The badge expires after 30 seconds. The launcher requests compositor shutdown after 35 seconds and allows five seconds for cleanup. Wait for the terminal to return before starting another drill. An expiry or lost focus does not count as a successful stop. Verify actual grant revocation separately when live access becomes available.
+
 ## Live release boundary
 
 The broker checks compositor readiness over a separate Unix socket beside the control socket with the suffix `.broker`. Both peers verify the UID, executable path and file identity. The compositor only sends a fixed readiness marker when it has a compatible trusted shell and capture is unblocked. The doctor field `compositor_ready` records this check. It carries no grant or scene data.
