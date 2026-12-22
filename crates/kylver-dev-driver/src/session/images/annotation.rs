@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+mod application;
 mod tags;
 
 use std::io::Cursor;
