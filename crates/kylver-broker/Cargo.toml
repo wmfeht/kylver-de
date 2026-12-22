@@ -12,12 +12,15 @@ workspace = true
 
 [dependencies]
 anyhow.workspace = true
+base64 = "0.23"
 kylver-protocol = { workspace = true, default-features = false }
+png = "0.18"
 rustix = { workspace = true, features = ["event"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tokio.workspace = true
 toml.workspace = true
+ureq.workspace = true
 zbus.workspace = true
 tempfile.workspace = true
