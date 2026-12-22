@@ -336,9 +336,13 @@ The [default Kylver shortcuts](../../workflows/keybinds/keybinds.luau) bind Supe
 
 The badge expires after 30 seconds. The launcher requests compositor shutdown after 35 seconds and allows five seconds for cleanup. Wait for the terminal to return before starting another drill. An expiry or lost focus does not count as a successful stop. Verify actual grant revocation separately when live access becomes available.
 
+## Test Audio inspection with private PipeWire
+
+Run `mise run test-audio-inspection` to exercise the service without a desktop or a human prompt. This opt-in test requires `pipewire`, `pw-metadata` and `pw-dump` in `/usr/bin`. It uses mock consent and a private PipeWire server with two virtual outputs. It checks that a read consumes its ticket, a new ticket observes a changed default output and a read fails when the server stops. The test does not access personal audio devices or validate the protected prompt.
+
 ## Rehearse one Audio read
 
-The [launcher](../../scripts/demo-automation-audio.sh) starts a debug compositor, shell, broker and CLI with a temporary home, runtime directory and private session bus. Both backends use a synthetic `pw-dump` with one muted output at 50%. Starting the debug broker alone does not provide that isolation. Real Audio inspection remains unverified and production grants stay disabled.
+The [launcher](../../scripts/demo-automation-audio.sh) starts a debug compositor, shell, broker and CLI with a temporary home, runtime directory and private session bus. Both backends use a synthetic `pw-dump` with one muted output at 50%. Starting the debug broker alone does not provide that isolation. Inspection of a personal audio session remains unverified and production grants stay disabled.
 
 From the repository root, run each command separately. **Only a person may answer the protected prompt.** Respond within 15 seconds. Escape at the prompt denies the request on either backend.
 
@@ -355,7 +359,7 @@ From the repository root, run each command separately. **Only a person may answe
 2. **Allow** by clicking **Allow once**. Watch the red STOP badge appear and clear on every output. The first read must return only `{"id":2,"ok":true,"muted":true,"volume_pct":50}`.
 3. **Stop** by clicking **Allow once**, then pressing the backend's stop key within one second of the red badge appearing. Repeat the run and click STOP within the same time limit. Each run must confirm an explicit emergency stop and return no Audio data.
 
-Every run checks that the second read, desktop snapshot, screenshot and mute change are refused. The mutation must report `delivered` as `false`. A new attempt requires a new session and fresh consent. Save the terminal output when the command returns. The launcher removes its private files on exit.
+After the decision, the launcher repeats the exact inspection request, tries a new request ID and queries a device reference the broker never issued. All three must be refused without returning Audio data. The desktop snapshot and screenshot must also be refused. Both the mute request and its retry with the same `request_id` must be refused with `delivered` set to `false`. A new attempt requires a new session and fresh consent. Save the terminal output when the command returns. The launcher removes its private files on exit.
 
 For DRM, record the commit, output layout, resolution, scale and rotation. Repeat the click test on each enabled display. For each trigger, record where the badge appeared and cleared and whether the read was prevented. Report any missing evidence separately.
 
