@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+mod decisions;
 mod decisions_config;
 mod journal;
 mod readiness;
@@ -26,8 +27,9 @@ use session::Session;
 const MAX_CLIENTS: usize = 16;
 const SESSION_LIFETIME: Duration = Duration::from_secs(120);
 
-const USAGE: &str =
-    "usage: kylver-broker [--clear-journal | --check-decisions [--decisions-config PATH]]";
+const USAGE: &str = "usage: kylver-broker [--clear-journal | \
+    --check-decisions [--decisions-config PATH] | \
+    --decisions-socket PATH --allow-remote-decisions [--decisions-config PATH]]";
 
 fn main() -> Result<()> {
     let args: Vec<_> = env::args_os().skip(1).collect();
@@ -37,6 +39,20 @@ fn main() -> Result<()> {
         [flag] if flag == "--check-decisions" => return decisions_config::check(None),
         [flag, option, path] if flag == "--check-decisions" && option == "--decisions-config" => {
             return decisions_config::check(Some(Path::new(path)));
+        }
+        [flag, socket, consent, rest @ ..]
+            if flag == "--decisions-socket" && consent == "--allow-remote-decisions" =>
+        {
+            let config = match rest {
+                [] => None,
+                [option, path] if option == "--decisions-config" => Some(Path::new(path)),
+                _ => anyhow::bail!(USAGE),
+            };
+            return decisions::run(Path::new(socket), config);
+        }
+        [flag] if flag == "--help" => {
+            println!("{USAGE}");
+            return Ok(());
         }
         _ => anyhow::bail!(USAGE),
     }
