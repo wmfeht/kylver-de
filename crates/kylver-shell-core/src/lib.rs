@@ -32,7 +32,7 @@ pub use idle_daemon::{
 pub use luau_host::{
     ActiveModal, ActiveModalState, EXTENSION_EVENT_SLICES, ExtensionEventGuard,
     ExtensionHotReloadGuard, LUAU_HUD_SURFACE_ID, LUAU_MODAL_SURFACE_ID, LUAU_PANEL_SURFACE_ID,
-    NOTIFICATION_TOAST_SURFACE_ID, RealHostBridge, WORKSPACES_EXTENSION_ID,
+    NOTIFICATION_TOAST_SURFACE_ID, OfflineExtensionEvents, RealHostBridge, WORKSPACES_EXTENSION_ID,
     discover_bundled_extensions_dir, discover_bundled_extensions_dir_with,
     discover_user_extensions_dir, discover_user_extensions_dir_with,
     dispatch_notification_invocation, extension_effective_config_json, service_event_topic,

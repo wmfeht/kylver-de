@@ -57,7 +57,31 @@ struct PendingEvent {
     target_ext_id: Option<&'static str>,
 }
 
+#[derive(Clone, Copy)]
+enum Delivery {
+    Workers,
+    Inline,
+}
+
+pub struct OfflineExtensionEvents(EventState);
+
+impl OfflineExtensionEvents {
+    pub fn new(snap: &ShellSnapshot) -> Self {
+        Self(EventState::new(snap, Delivery::Inline))
+    }
+
+    pub fn sync(
+        &mut self,
+        extensions: &Mutex<ExtensionManager>,
+        snap: &ShellSnapshot,
+        dispatcher: &ShellDispatcher,
+    ) {
+        self.0.forward(extensions, snap, dispatcher);
+    }
+}
+
 struct EventState {
+    delivery: Delivery,
     slices: SliceRevisions,
     wallpaper: Option<String>,
     keyboard: KeyboardLayoutSnapshot,
@@ -66,8 +90,9 @@ struct EventState {
 }
 
 impl EventState {
-    fn new(snap: &ShellSnapshot) -> Self {
+    fn new(snap: &ShellSnapshot, delivery: Delivery) -> Self {
         Self {
+            delivery,
             slices: snap.slices,
             wallpaper: snap.theme.tokens.wallpaper.clone(),
             keyboard: snap.compositor.raw().input.keyboard.clone(),
@@ -107,7 +132,7 @@ impl EventState {
                 mgr.extension_handles()
             };
             // Deliver config updates and slice events strictly outside the global manager lock.
-            dispatch_config_updates(config_updates, dispatcher);
+            dispatch_config_updates(config_updates, dispatcher, self.delivery);
             let mut events = Vec::new();
             for slice in changed {
                 self.collect_slice_events(snap, slice, &mut events);
@@ -117,6 +142,7 @@ impl EventState {
                 &events,
                 snap.config.bar.layout.as_ref(),
                 dispatcher,
+                self.delivery,
             );
         }));
         if let Err(err_payload) = outcome {
@@ -257,6 +283,7 @@ fn fan_out_events(
     events: &[PendingEvent],
     bar_layout: Option<&BarLayoutConfig>,
     dispatcher: &ShellDispatcher,
+    delivery: Delivery,
 ) {
     if events.is_empty() {
         return;
@@ -274,6 +301,16 @@ fn fan_out_events(
             continue;
         }
         let should_redraw = !is_unmounted_bar_only(handle, bar_layout);
+        if matches!(delivery, Delivery::Inline) {
+            let mut changed = false;
+            for (topic, payload) in batch {
+                changed |= handle.deliver_event(&topic, &payload);
+            }
+            if changed && should_redraw {
+                dispatcher.dispatch(ShellAction::RequestRedraw);
+            }
+            continue;
+        }
         let disp = dispatcher.clone();
         let _ = handle.spawn_events_if_idle(batch, move |changed| {
             if changed && should_redraw {
@@ -286,8 +323,15 @@ fn fan_out_events(
 fn dispatch_config_updates(
     updates: Vec<(ExtensionHandle, serde_json::Value)>,
     dispatcher: &ShellDispatcher,
+    delivery: Delivery,
 ) {
     for (handle, value) in updates {
+        if matches!(delivery, Delivery::Inline) {
+            if handle.on_config_changed(value).is_ok() {
+                dispatcher.dispatch(ShellAction::RequestRedraw);
+            }
+            continue;
+        }
         let disp = dispatcher.clone();
         let _ = handle.spawn_config_if_idle(value, move |changed| {
             if changed {
@@ -339,7 +383,7 @@ pub fn wire_service_events_to_extensions(
     let active_sub = Arc::clone(&active);
     let active_worker = Arc::clone(&active);
 
-    let mut state = EventState::new(&hub.snapshot_arc());
+    let mut state = EventState::new(&hub.snapshot_arc(), Delivery::Workers);
 
     let weak_ext = Arc::downgrade(&extensions);
     let (tx, rx) = mpsc::channel::<Option<Arc<ShellSnapshot>>>();
@@ -520,7 +564,7 @@ return M
         let hub = ServiceHub::offline();
         let (tx, rx) = mpsc::channel();
         let disp = ShellDispatcher::from_mpsc(tx);
-        let mut state = EventState::new(&hub.snapshot_arc());
+        let mut state = EventState::new(&hub.snapshot_arc(), Delivery::Workers);
 
         let mut cfg = hub.snapshot().config;
         let mut without_perf = BarLayoutConfig::default_bundled();

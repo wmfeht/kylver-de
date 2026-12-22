@@ -75,8 +75,8 @@ pub use overlays::{ActiveModal, ActiveModalState};
 use paths::resolve_host_xdg_paths;
 pub(crate) use service_events::fan_out_event as fan_out_bar_event;
 pub use service_events::{
-    ExtensionEventGuard, service_event_topic, slice_to_domain, slices_changed,
-    wire_service_events_to_extensions,
+    ExtensionEventGuard, OfflineExtensionEvents, service_event_topic, slice_to_domain,
+    slices_changed, wire_service_events_to_extensions,
 };
 pub use snapshots::snapshot_domain_to_json;
 use timers::{ActiveTimer, VirtualTimer};

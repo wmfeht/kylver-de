@@ -72,6 +72,9 @@ pub(super) fn build_host_with_hub(
     hub: ServiceHub,
 ) -> Result<(ComponentHost, LiveTreeState)> {
     let (setup, mut extensions, mut action_loop) = prepare(config, hub)?;
+    extensions.event_guard = extensions.manager.as_ref().map(|manager| {
+        wire_service_events_to_extensions(&setup.hub, Arc::clone(manager), setup.dispatcher.clone())
+    });
     let (output, status_bar) = setup.status_bar(extensions.right_indicators.take());
     setup.apply_startup_actions(&mut action_loop, &extensions);
     Ok(setup.mount(extensions, action_loop, (output, status_bar)))
@@ -178,8 +181,6 @@ impl HostSetup {
         real_bridge.attach_extensions(&ext_mgr);
 
         let (loaded, errors) = self.discover_extensions(&ext_mgr, &real_bridge);
-        let event_guard =
-            wire_service_events_to_extensions(hub, Arc::clone(&ext_mgr), dispatcher.clone());
         let composer = LuauBarExtensions::new(
             Arc::clone(&ext_mgr),
             Arc::clone(bar_anchors),
@@ -206,7 +207,7 @@ impl HostSetup {
         Extensions {
             manager: Some(ext_mgr),
             bridge: Some(real_bridge),
-            event_guard: Some(event_guard),
+            event_guard: None,
             loaded,
             errors,
             right_indicators,

@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: MIT
 
 use super::*;
-use kylver_shell_core::{ComponentPanelDriver, PanelDriver, ShellComponent};
+use kylver_shell_core::{
+    ComponentPanelDriver, OfflineExtensionEvents, PanelDriver, ShellComponent,
+};
 
 pub struct OfflinePanels {
     setup: HostSetup,
+    events: OfflineExtensionEvents,
     extensions: Extensions,
     actions: HarnessActionLoop,
     pub bar: ComponentPanelDriver,
@@ -47,6 +50,7 @@ impl OfflinePanels {
         ctx.visible = false;
         let popup = ComponentPanelDriver::new(Box::new(popup), ctx, setup.dispatcher.clone())?;
         Ok(Self {
+            events: OfflineExtensionEvents::new(&setup.hub.snapshot_arc()),
             setup,
             extensions,
             actions,
@@ -86,6 +90,11 @@ impl OfflinePanels {
             &setup.dispatcher,
         );
         setup.hub.sync_service_snapshots();
+        // Complete service callbacks before rendering the corresponding virtual frame.
+        if let Some(manager) = &self.extensions.manager {
+            self.events
+                .sync(manager, &setup.hub.snapshot_arc(), &setup.dispatcher);
+        }
         anyhow::ensure!(!setup.active_modal.is_open(), "modal blocks input");
         let owner = self.popup_owner();
         self.popup.set_visible(owner.is_some());
