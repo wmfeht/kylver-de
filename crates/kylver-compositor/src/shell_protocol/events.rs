@@ -9,7 +9,8 @@ use kylver_protocol::{
     wayland::{
         command::seal_args,
         server::kylver_shell_manager_v1::{
-            EVT_OBSERVE_PANEL_SINCE, EVT_SHELL_COMMAND_FD_SINCE, Event,
+            EVT_OBSERVE_PANEL_SINCE, EVT_REQUEST_PANEL_CONSENT_SINCE, EVT_SHELL_COMMAND_FD_SINCE,
+            Event, KylverShellManagerV1, PanelRole,
         },
     },
 };
@@ -48,15 +49,9 @@ impl ShellCommand<'_> {
 }
 
 impl ShellProtocolState {
-    pub fn request_panel_observation(
-        &self,
-        panel: &ShellPanelRecord,
-        reply: BorrowedFd<'_>,
-    ) -> bool {
-        let Some((client, manager)) = self.sole_live_manager() else {
-            return false;
-        };
-        if manager.version() < EVT_OBSERVE_PANEL_SINCE
+    fn panel_manager(&self, panel: &ShellPanelRecord, since: u32) -> Option<&KylverShellManagerV1> {
+        let (client, manager) = self.sole_live_manager()?;
+        if manager.version() < since
             || *client != panel.client_id
             || !panel.visible
             || panel.protection.blocked()
@@ -65,8 +60,38 @@ impl ShellProtocolState {
             || !manager.id().same_client_as(&panel.resource.id())
             || !manager.id().same_client_as(&panel.surface.id())
         {
-            return false;
+            return None;
         }
+        Some(manager)
+    }
+
+    pub fn request_panel_consent(
+        &self,
+        panel: &ShellPanelRecord,
+        client: BorrowedFd<'_>,
+        decision: BorrowedFd<'_>,
+    ) -> bool {
+        let Some(manager) = self.panel_manager(panel, EVT_REQUEST_PANEL_CONSENT_SINCE) else {
+            return false;
+        };
+        panel.role == PanelRole::Bar
+            && manager
+                .send_event(Event::RequestPanelConsent {
+                    wl_surface_id: panel.surface.id().protocol_id(),
+                    client,
+                    decision,
+                })
+                .is_ok()
+    }
+
+    pub fn request_panel_observation(
+        &self,
+        panel: &ShellPanelRecord,
+        reply: BorrowedFd<'_>,
+    ) -> bool {
+        let Some(manager) = self.panel_manager(panel, EVT_OBSERVE_PANEL_SINCE) else {
+            return false;
+        };
         manager
             .send_event(Event::ObservePanel {
                 wl_surface_id: panel.surface.id().protocol_id(),

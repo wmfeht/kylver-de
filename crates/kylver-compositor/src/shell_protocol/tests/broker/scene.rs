@@ -4,6 +4,7 @@
 mod activity;
 mod badge;
 mod bar;
+mod consent;
 mod observation;
 
 use std::io::{BufReader, ErrorKind, Read, Write};

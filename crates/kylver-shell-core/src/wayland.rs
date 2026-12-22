@@ -625,14 +625,25 @@ impl Dispatch<KylverShellManagerV1, ()> for WaylandShellState {
         conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
-        if let kylver_shell_manager_v1::Event::ObservePanel {
-            wl_surface_id,
-            reply,
-        } = event
-        {
-            state.observe_panel(manager, conn, wl_surface_id, reply);
-        } else if let Some(event) = manager::manager_event(manager, event) {
-            state.events.push_back(event);
+        match event {
+            kylver_shell_manager_v1::Event::ObservePanel {
+                wl_surface_id,
+                reply,
+            } => {
+                state.observe_panel(manager, conn, wl_surface_id, reply);
+            }
+            kylver_shell_manager_v1::Event::RequestPanelConsent {
+                wl_surface_id,
+                client,
+                decision,
+            } => {
+                state.panel_consent(manager, conn, wl_surface_id, client, decision);
+            }
+            event => {
+                if let Some(event) = manager::manager_event(manager, event) {
+                    state.events.push_back(event);
+                }
+            }
         }
     }
 }

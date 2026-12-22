@@ -9,6 +9,9 @@ use serde::{Deserialize, Serialize};
 pub const VERSION: u32 = 1;
 pub const FRAME_BYTES: usize = 512;
 pub const HANDSHAKE: Duration = Duration::from_secs(1);
+pub const PANEL_PROMPT_SECONDS: u64 = 15;
+pub const PANEL_READ_SECONDS: u64 = 10;
+pub const PANEL_READ_LIMIT: u16 = 8;
 
 #[must_use]
 pub fn path(control: &Path) -> PathBuf {

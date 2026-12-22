@@ -38,7 +38,7 @@ use smithay::{
             output_management::v1::server::zwlr_output_manager_v1::ZwlrOutputManagerV1,
             screencopy::v1::server::zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1,
         },
-        wayland_server::{DisplayHandle, backend::ClientId, protocol::wl_shm},
+        wayland_server::{DisplayHandle, Resource, backend::ClientId, protocol::wl_shm},
     },
     utils::{Logical, Point, Serial},
     wayland::{
@@ -397,7 +397,10 @@ fn init_protocol_globals(display_handle: &DisplayHandle) -> ProtocolGlobals {
     );
     crate::idle::register_idle_notify_global(display_handle);
     crate::session_lock::register_session_lock_global(display_handle);
-    let _ = display_handle.create_global::<KylverState, KylverShellManagerV1, ()>(12, ());
+    let _ = display_handle.create_global::<KylverState, KylverShellManagerV1, ()>(
+        KylverShellManagerV1::interface().version,
+        (),
+    );
     let _ = display_handle.create_global::<KylverState, KylverRuneSurfaceManagerV1, ()>(2, ());
     let _ = display_handle.create_global::<KylverState, ZwlrScreencopyManagerV1, ()>(3, ());
     crate::image_capture::register_image_capture_globals(display_handle);
