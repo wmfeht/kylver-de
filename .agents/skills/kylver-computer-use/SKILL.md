@@ -5,7 +5,20 @@ description: Inspect and operate authorized Kylver UI controls with kylverctl dr
 
 # Kylver computer use
 
-Run `kylverctl doctor --automation --json` to check broker readiness, window coverage and limits. For a private fixture, pass its explicit `--socket PATH` throughout. Never retry against the user's desktop if that socket fails.
+## Private development drivers
+
+For either the offline or isolated driver, start one `kylverctl drive --socket PATH --stdio` process against the supplied private socket. Send `hello` first, verify the returned environment and grants, and keep this connection open for all subsequent requests. The driver serves a single session. Never retry against the user's desktop if the socket fails.
+
+```jsonl
+{"id":1,"op":"hello","version":1,"request":["inspect"]}
+{"id":2,"op":"desktop.snapshot"}
+```
+
+A matching `kylverctl doctor --automation --socket PATH --json` can check that a driver is listening without starting its session. Only `hello` confirms fixture startup. Skip the diagnostic if the driver version is unknown.
+
+## Live broker
+
+Run `kylverctl doctor --automation --json` to check live broker readiness, window coverage and limits.
 
 For a single observation, use `kylverctl drive --request inspect snapshot`. Each one-shot verb opens a new session. Keep a single `kylverctl drive --stdio --dry-run` process open for related operations. Use `--journal` only when the user wants a private metadata log. Send one line at a time and wait for the matching reply.
 

@@ -245,7 +245,10 @@ fn rejected_before_transmission_has_no_uncertain_outcome() {
 #[test]
 fn doctor_reports_scoped_coverage_and_omits_free_form_extras() {
     let (dir, server) = broker(|socket| {
-        assert_eq!(line(socket), json!({"id":1,"op":"hello","version":1}));
+        assert_eq!(
+            line(socket),
+            json!({"id":1,"op":"hello","version":1,"client_name":"kylverctl doctor --automation"})
+        );
         reply(socket, hello());
         assert_eq!(line(socket), json!({"id":2,"op":"doctor.automation"}));
         let windows: Vec<_>=["complete","frame-only","ambiguous","unreachable"].into_iter().enumerate().map(|(i,coverage)|json!({
@@ -469,4 +472,38 @@ fn sandbox_launcher_refuses_ambient_descriptors_on_stdio() {
         .expect("run");
     assert!(!result.status.success());
     server.join().expect("server");
+}
+
+#[test]
+fn doctor_distinguishes_a_listening_fixture_from_live_coverage() {
+    for mode in ["offline", "isolated"] {
+        let (dir, server) = broker(move |socket| {
+            assert_eq!(
+                line(socket),
+                json!({"id":1,"op":"hello","version":1,"client_name":"kylverctl doctor --automation"})
+            );
+            let mut welcome = hello();
+            welcome["environment"] = json!(mode);
+            welcome["isolation"] = json!(mode);
+            welcome["session"] = json!("driver-probe");
+            reply(socket, welcome);
+            closed(socket);
+        });
+        let out = command(&dir.path().join("broker.sock"))
+            .args(["doctor", "--automation", "--json", "--strict"])
+            .output()
+            .expect("probe");
+        server.join().expect("no second message");
+        assert!(out.status.success(), "{out:?}");
+        let report: Value = serde_json::from_slice(&out.stdout).expect("report");
+        assert_eq!(report["overall"], "pass");
+        assert_eq!(report["checks"][0]["id"], "automation.fixture");
+        assert!(
+            report["checks"][0]["summary"]
+                .as_str()
+                .expect("summary")
+                .contains(mode)
+        );
+        assert!(report.get("automation").is_none());
+    }
 }
