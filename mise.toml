@@ -384,12 +384,26 @@ cargo run --quiet -p kylver-dev-driver -- "$@"
 
 [tasks.test-zenity]
 description = "Verify private Wayland keyboard input with Zenity and Bubblewrap"
+run = "mise run test-application -- zenity"
+
+[tasks.test-firefox]
+description = "Verify offline form input with Firefox and Bubblewrap"
+run = "mise run test-application -- firefox"
+
+[tasks.test-application]
+hide = true
+raw_args = true
 run = '''
 #!/usr/bin/env bash
 set -euo pipefail
-for tool in /usr/bin/zenity /usr/bin/bwrap; do
+app="$1"
+case "$app" in
+  zenity|firefox) ;;
+  *) exit 2 ;;
+esac
+for tool in "/usr/bin/$app" /usr/bin/bwrap; do
   if [[ ! -x "$tool" ]]; then
-    echo "test-zenity requires $tool" >&2
+    echo "test-$app requires $tool" >&2
     exit 1
   fi
 done
@@ -400,5 +414,5 @@ for crate in crates/*; do
     exclude+=(--exclude "${crate##*/}")
   fi
 done
-mise run test -- "${exclude[@]}" --test zenity -- --ignored --nocapture zenity_
+mise run test -- "${exclude[@]}" --test "$app" -- --ignored --nocapture "${app}_"
 '''

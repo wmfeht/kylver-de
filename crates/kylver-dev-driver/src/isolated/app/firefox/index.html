@@ -1,0 +1,73 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: MIT -->
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Quick note</title>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    display: grid;
+    place-items: center;
+    min-height: 100vh;
+    background: radial-gradient(ellipse at 50% 15%, #163447, #091521 80%);
+    color: #f3f8fc;
+    font: 1.2rem system-ui, sans-serif;
+  }
+  main {
+    width: min(92vw, 38rem);
+    padding: clamp(1.25rem, 5vw, 3rem);
+    border: 1px solid #385364;
+    border-radius: 1.5rem;
+    background: #122331;
+    box-shadow: 0 2rem 5rem #050e1755;
+  }
+  header { display: flex; gap: .75rem; align-items: center; color: #78efbf; font-weight: 600; }
+  h1 { font-size: clamp(2rem, 5vw, 3.25rem); letter-spacing: -.04em; margin: 1.5rem 0; }
+  input, button { width: 100%; padding: 1rem; border: 1px solid transparent; border-radius: .65rem; font: inherit; }
+  input { margin: .5rem 0 1.25rem; background: #091521; border-color: #618294; color: inherit; }
+  button { font-weight: bold; background: #78efbf; color: #091521; cursor: pointer; }
+  :focus-visible { outline: 3px solid #8ce6fc; outline-offset: 3px; }
+  output { display: block; margin-top: 1.25rem; overflow-wrap: anywhere; color: #a8c2ce; }
+  output.saved { color: #78efbf; }
+</style>
+<main>
+  <header>
+    <svg width="28" height="28" viewBox="0 0 28 28" aria-hidden="true" stroke="currentColor" stroke-width="3">
+      <path d="M2 24l10-18M10 24L20 6M18 24l8-14"/>
+    </svg>
+    Kylver
+  </header>
+  <h1>Quick note</h1>
+  <form>
+    <label for="note">Message</label>
+    <input id="note" autofocus required maxlength="120" autocomplete="off">
+    <button>Save note</button>
+    <output for="note">Notes stay on this page.</output>
+  </form>
+</main>
+<script>
+  const note = document.querySelector("input");
+  const result = document.querySelector("output");
+  function readiness() {
+    if (result.classList.contains("saved")) return;
+    document.title = document.hasFocus() && document.activeElement === note
+      ? "Ready to save" : "Quick note";
+  }
+  for (const event of ["focus", "blur"]) {
+    window.addEventListener(event, readiness, true);
+  }
+  note.addEventListener("input", () => {
+    result.classList.remove("saved");
+    result.value = "Notes stay on this page.";
+    readiness();
+  });
+  document.querySelector("form").addEventListener("submit", event => {
+    event.preventDefault();
+    result.classList.add("saved");
+    document.title = result.value = "Saved " + note.value;
+  });
+  readiness();
+</script>
+</html>
