@@ -16,7 +16,7 @@
     (`wl_output`), clipboard (`wl_data_device`), and IME (`text-input-v3`).
   </description>
 
-  <interface name="kylver_shell_manager_v1" version="10">
+  <interface name="kylver_shell_manager_v1" version="11">
     <description summary="privileged manager global for Kylver shell panels and control">
       Bound exclusively by the trusted `kylver-shell` process to register shell
       panels, issue compositor workspace/layout/window actions, receive live
@@ -519,6 +519,20 @@
       </description>
       <arg name="memfd" type="fd" summary="memfd containing UTF-8 JSON KeybindSummary array bytes at offset 0"/>
       <arg name="byte_size" type="uint" summary="exact byte length of the UTF-8 JSON payload"/>
+    </event>
+
+    <event name="shell_command_fd" since="11">
+      <description summary="dispatch a large shell command via a sealed memfd">
+        Same routing and reply semantics as shell_command. The file contains exactly
+        byte_size bytes of UTF-8 JSON starting at offset zero, up to 4 MiB. It must
+        have the write, shrink, grow and seal seals. Reject invalid payloads without
+        executing the command and return a failure for a nonzero sequence.
+      </description>
+      <arg name="seq" type="uint" summary="command correlation sequence"/>
+      <arg name="target" type="string" summary="target component or panel identifier"/>
+      <arg name="action" type="string" summary="action to execute on the target"/>
+      <arg name="memfd" type="fd" summary="sealed JSON argument array or object"/>
+      <arg name="byte_size" type="uint" summary="exact argument length in bytes"/>
     </event>
   </interface>
 

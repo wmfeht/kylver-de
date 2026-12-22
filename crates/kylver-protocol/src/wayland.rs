@@ -3,6 +3,9 @@
 //! `kylver_shell_v1` and `kylver_rune_surface_v1` Wayland protocol bindings (`client` and `server`
 //! features) and 64-bit ID packing helpers for Wayland's 32-bit `uint` wire arguments.
 
+#[cfg(any(feature = "server", feature = "client"))]
+pub mod command;
+
 // Track protocol XML files so Cargo automatically regenerates `wayland-scanner` bindings on edits.
 const _: &[u8] = include_bytes!("../../../protocols/kylver-shell-v1.xml");
 const _: &[u8] = include_bytes!("../../../protocols/kylver-rune-surface-v1.xml");
@@ -134,7 +137,7 @@ mod tests {
 
     #[cfg(any(feature = "client", feature = "server"))]
     fn assert_manager_interface(iface: &wayland_backend::protocol::Interface) {
-        assert_eq!(iface.version, 10);
+        assert_eq!(iface.version, 11);
         for (opcode, name, since) in [
             (12, "quit_session", 2),
             (13, "set_night_light", 3),
@@ -169,6 +172,7 @@ mod tests {
             (16, "hdr_revert_pending", 7),
             (17, "keybinds_snapshot", 8),
             (18, "keybinds_snapshot_fd", 8),
+            (19, "shell_command_fd", 11),
         ] {
             assert_eq!(iface.events[opcode].name, name);
             assert_eq!(iface.events[opcode].since, since);
@@ -303,6 +307,15 @@ mod tests {
                 args_json,
             } => {
                 let _ = (seq, target, action, args_json);
+            }
+            ManagerEvent::ShellCommandFd {
+                seq,
+                target,
+                action,
+                memfd,
+                byte_size,
+            } => {
+                let _ = (seq, target, action, memfd, byte_size);
             }
             ManagerEvent::GpuReset => {}
             ManagerEvent::CaptureCommand { action, args_json } => {

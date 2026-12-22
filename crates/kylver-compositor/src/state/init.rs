@@ -397,7 +397,7 @@ fn init_protocol_globals(display_handle: &DisplayHandle) -> ProtocolGlobals {
     );
     crate::idle::register_idle_notify_global(display_handle);
     crate::session_lock::register_session_lock_global(display_handle);
-    let _ = display_handle.create_global::<KylverState, KylverShellManagerV1, ()>(10, ());
+    let _ = display_handle.create_global::<KylverState, KylverShellManagerV1, ()>(11, ());
     let _ = display_handle.create_global::<KylverState, KylverRuneSurfaceManagerV1, ()>(2, ());
     let _ = display_handle.create_global::<KylverState, ZwlrScreencopyManagerV1, ()>(3, ());
     crate::image_capture::register_image_capture_globals(display_handle);
