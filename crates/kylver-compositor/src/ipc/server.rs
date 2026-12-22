@@ -16,7 +16,8 @@ use anyhow::Context;
 
 use kylver_protocol::ipc::{ControlRequest, ControlResponse, bind_listener};
 use smithay::backend::input::{
-    Device, DeviceCapability, Event, InputBackend, InputEvent, KeyState, KeyboardKeyEvent, Keycode,
+    ButtonState, Device, DeviceCapability, Event, InputBackend, InputEvent, KeyState,
+    KeyboardKeyEvent, Keycode, PointerButtonEvent,
 };
 use tracing::{debug, info, warn};
 
@@ -134,22 +135,38 @@ impl IpcServer {
         state: &KylverState,
         input: &InputEvent<B>,
     ) -> bool {
+        const BTN_LEFT: u32 = 0x110;
         match input {
             InputEvent::Keyboard { event } => {
                 self.intercept_broker_key(state, event.key_code(), event.state(), || {
                     event.device().id()
                 })
             }
+            InputEvent::PointerButton { event } if event.button_code() == BTN_LEFT => {
+                self.intercept_broker_primary(state, event.state(), || event.device().id())
+            }
             InputEvent::DeviceRemoved { device }
-                if device.has_capability(DeviceCapability::Keyboard) =>
+                if device.has_capability(DeviceCapability::Keyboard)
+                    || device.has_capability(DeviceCapability::Pointer) =>
             {
                 if let Some(broker) = &mut self.broker {
-                    broker.remove_keyboard(state, &device.id());
+                    broker.remove_device(state, &device.id());
                 }
                 false
             }
             _ => false,
         }
+    }
+
+    pub(crate) fn intercept_broker_primary(
+        &mut self,
+        state: &KylverState,
+        transition: ButtonState,
+        device: impl FnOnce() -> String,
+    ) -> bool {
+        self.broker
+            .as_mut()
+            .is_some_and(|broker| broker.primary_button(state, transition, device))
     }
 
     pub(crate) fn intercept_broker_key(

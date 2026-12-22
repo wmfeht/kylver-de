@@ -2,7 +2,7 @@
 
 mod scene;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::os::fd::{AsFd, OwnedFd};
@@ -13,9 +13,24 @@ use kylver_protocol::ipc::{
     bind_listener,
     broker::{READY, TrustedExecutable, readiness_path, scene::path},
 };
-use smithay::backend::input::{KeyState, Keycode};
+use smithay::backend::input::{ButtonState, KeyState, Keycode};
 
-use crate::state::KylverState;
+use crate::state::{KylverState, broker_badge_rect};
+
+fn over_badge(state: &KylverState) -> bool {
+    if !state.broker_activity || !state.core.is_dpms_on() || state.capture_blocked() {
+        return false;
+    }
+    let position = state.pointer_location;
+    let Some(output) = state.output_at_point(position) else {
+        return false;
+    };
+    let rect = output.logical_rect;
+    broker_badge_rect([rect.width, rect.height]).contains(
+        (position.x - f64::from(rect.x)) as f32,
+        (position.y - f64::from(rect.y)) as f32,
+    )
+}
 
 struct Endpoint {
     listener: UnixListener,
@@ -69,6 +84,7 @@ pub(super) struct BrokerProbe {
     executable: TrustedExecutable,
     channel: scene::Channel,
     keyboards: HashMap<String, Keyboard>,
+    stopped_pointers: HashSet<String>,
 }
 
 impl BrokerProbe {
@@ -79,6 +95,7 @@ impl BrokerProbe {
             scene: Endpoint::bind(path(control)),
             channel: scene::Channel::default(),
             keyboards: HashMap::new(),
+            stopped_pointers: HashSet::new(),
         })
     }
 
@@ -101,9 +118,34 @@ impl BrokerProbe {
         self.channel.cancel(state);
     }
 
-    pub(super) fn remove_keyboard(&mut self, state: &KylverState, id: &str) {
+    pub(super) fn remove_device(&mut self, state: &KylverState, id: &str) {
         self.keyboards.remove(id);
+        self.stopped_pointers.remove(id);
         self.channel.cancel(state);
+    }
+
+    pub(super) fn primary_button(
+        &mut self,
+        state: &KylverState,
+        transition: ButtonState,
+        device: impl FnOnce() -> String,
+    ) -> bool {
+        if !state.broker_activity && self.stopped_pointers.is_empty() {
+            return false;
+        }
+        let id = device();
+        // A missing release after focus loss must not suppress the next ordinary click.
+        let consumed = self.stopped_pointers.remove(&id);
+        if transition == ButtonState::Released {
+            return consumed;
+        }
+        if !over_badge(state) {
+            return false;
+        }
+        // The badge can stay visible until the next poll after revocation.
+        self.channel.cancel(state);
+        self.stopped_pointers.insert(id);
+        true
     }
 
     pub(super) fn physical_key(

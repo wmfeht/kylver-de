@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 
+mod badge;
+
 use std::io::{BufReader, ErrorKind, Read, Write};
 use std::time::Instant;
 
