@@ -4,8 +4,12 @@
 //! byte-exact self-write guarding, 250 ms debounced output edits, live external reload with
 //! `session_gen` preservation, Tier 3 in-memory session overrides, and shadow-safe save/reset.
 
+mod calibration;
+mod calibration_files;
 mod save;
 
+#[cfg(test)]
+mod calibration_tests;
 #[cfg(test)]
 mod tests;
 
@@ -36,6 +40,17 @@ use kylver_tokens::hdr::{
 };
 use tracing::warn;
 
+pub use calibration::{
+    CalibrationLutStatus, CalibrationPatchStatus, CalibrationReloadResult, CalibrationRuntimeState,
+    CalibrationStatusQuery, LutReloadRequest, MAX_PATCH_TTL_SECS, MAX_PATCH_WINDOW_AREA_FRACTION,
+    MIN_PATCH_TTL_SECS, MIN_PATCH_WINDOW_AREA_FRACTION, OutputCalibrationLutState,
+    OutputCalibrationPatchState, OutputCalibrationStatus, PatchSetRequest,
+};
+pub use calibration_files::{
+    CalibrationProfileMetadata, LoadedCubeProfile, PROFILES_DIR_REL, companion_meta_path,
+    default_profiles_dir, load_validated_cube_file, profiles_dir_for_config_path,
+    resolve_profile_path, write_profile_meta_atomic,
+};
 pub use save::{
     EffectiveWindowHdrResult, HdrLineageNode, HdrResetOutcome, HdrSaveOutcome,
     MAX_HDR_LINEAGE_DEPTH,
@@ -95,6 +110,7 @@ pub struct HdrConfigStore {
     hdr_mutation_gen: u64,
     session_overrides: HashMap<WindowId, SessionHdrOverride>,
     ab_compare_bypass: HashSet<WindowId>,
+    calibration: CalibrationRuntimeState,
 }
 
 impl Default for HdrConfigStore {
@@ -130,6 +146,7 @@ impl HdrConfigStore {
             hdr_mutation_gen: 0,
             session_overrides: HashMap::new(),
             ab_compare_bypass: HashSet::new(),
+            calibration: CalibrationRuntimeState::default(),
         }
     }
 
@@ -157,6 +174,7 @@ impl HdrConfigStore {
             hdr_mutation_gen: 0,
             session_overrides: HashMap::new(),
             ab_compare_bypass: HashSet::new(),
+            calibration: CalibrationRuntimeState::default(),
         }
     }
 
@@ -164,6 +182,56 @@ impl HdrConfigStore {
     #[must_use]
     pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
+    }
+
+    #[must_use]
+    pub fn profiles_dir(&self) -> Option<PathBuf> {
+        profiles_dir_for_config_path(self.path.as_deref())
+    }
+
+    #[must_use]
+    pub const fn calibration(&self) -> &CalibrationRuntimeState {
+        &self.calibration
+    }
+
+    pub const fn calibration_mut(&mut self) -> &mut CalibrationRuntimeState {
+        &mut self.calibration
+    }
+
+    pub fn reload_output_calibration_lut(
+        &mut self,
+        output_id: kylver_core::OutputId,
+        output: (&str, Option<&str>),
+        hdr_enabled: bool,
+    ) -> CalibrationReloadResult {
+        let (name, serial) = output;
+        let dir = self.profiles_dir();
+        let cfg = self.output_config_for(name, serial).cloned();
+        self.calibration.reload_output_lut(LutReloadRequest {
+            output_id,
+            hdr_enabled,
+            config: cfg.as_ref(),
+            profiles_dir: dir.as_deref(),
+        })
+    }
+
+    pub fn force_clear_calibration_patch(&mut self, output_id: kylver_core::OutputId) -> bool {
+        self.calibration.force_clear_patch(output_id)
+    }
+
+    pub fn force_clear_all_calibration_patches(&mut self) -> Vec<kylver_core::OutputId> {
+        self.calibration.force_clear_all_patches()
+    }
+
+    pub fn prune_expired_calibration_patches(
+        &mut self,
+        now: Instant,
+    ) -> Vec<kylver_core::OutputId> {
+        self.calibration.prune_expired_patches(now)
+    }
+
+    pub fn remove_calibration_output(&mut self, output_id: kylver_core::OutputId) -> bool {
+        self.calibration.remove_output(output_id)
     }
 
     /// Returns the complete in-memory [`HdrConfigFile`].
@@ -840,7 +908,11 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> anyhow::Result<Option<FileFingerpr
     }
     let dir = parent.unwrap_or_else(|| Path::new("."));
     let seq = NEXT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_name = format!(".hdr.toml.tmp.{}.{seq}", std::process::id());
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("config");
+    let tmp_name = format!(".{file_name}.tmp.{}.{seq}", std::process::id());
     let tmp_path = dir.join(tmp_name);
     if let Err(err) = fs::write(&tmp_path, bytes) {
         let _ = fs::remove_file(&tmp_path);

@@ -536,35 +536,69 @@ pub(super) fn primaries_matrix_for(primaries: SurfacePrimaries) -> Mat3 {
     }
 }
 
-pub(super) fn compute_hdr_global_hash(
-    uses_hdr_scene: bool,
-    spec: OutputRenderTargetSpec,
-    calibration: EffectiveOutputCalibration,
-    default_sdr_eotf: SdrEotfMode,
-    global_scale: f32,
-    night_light: Mat3,
-) -> u64 {
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct HdrCalibrationHashInput {
+    pub(super) lut_active: bool,
+    pub(super) lut_generation: u64,
+    pub(super) lut_tetrahedral: bool,
+    pub(super) lut_shaper_mode: u32,
+    pub(super) raw_patch_active: bool,
+    pub(super) patch_revision: u64,
+    pub(super) patch_rect_px: [f32; 4],
+    pub(super) patch_rgb: [f32; 4],
+    pub(super) patch_surround: [f32; 4],
+}
+
+pub(super) struct HdrGlobalHashInput {
+    pub(super) uses_hdr_scene: bool,
+    pub(super) spec: OutputRenderTargetSpec,
+    pub(super) calibration: EffectiveOutputCalibration,
+    pub(super) default_sdr_eotf: SdrEotfMode,
+    pub(super) global_scale: f32,
+    pub(super) night_light: Mat3,
+    pub(super) cal_hash: HdrCalibrationHashInput,
+}
+
+pub(super) fn compute_hdr_global_hash(input: HdrGlobalHashInput) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    fnv1a_mix_u64(&mut h, u64::from(uses_hdr_scene));
-    fnv1a_mix_u64(&mut h, spec.target_encoding as u64);
-    fnv1a_mix_u64(&mut h, u64::from(spec.hdr_swap_rb));
+    fnv1a_mix_u64(&mut h, u64::from(input.uses_hdr_scene));
+    fnv1a_mix_u64(&mut h, input.spec.target_encoding as u64);
+    fnv1a_mix_u64(&mut h, u64::from(input.spec.hdr_swap_rb));
     for v in [
-        calibration.peak_luminance_nits,
-        calibration.effective_peak_nits,
-        calibration.max_frame_avg_luminance_nits,
-        calibration.min_luminance_nits,
-        global_scale,
-        calibration.desktop_sdr_white_nits,
+        input.calibration.peak_luminance_nits,
+        input.calibration.effective_peak_nits,
+        input.calibration.max_frame_avg_luminance_nits,
+        input.calibration.min_luminance_nits,
+        input.global_scale,
+        input.calibration.desktop_sdr_white_nits,
     ] {
         fnv1a_mix_u64(&mut h, u64::from(v.to_bits()));
     }
-    let (eotf_tag, eotf_gamma) = QuadColorUniforms::sdr_eotf_params(default_sdr_eotf);
+    let (eotf_tag, eotf_gamma) = QuadColorUniforms::sdr_eotf_params(input.default_sdr_eotf);
     fnv1a_mix_u64(&mut h, u64::from(eotf_tag));
     fnv1a_mix_u64(&mut h, u64::from(eotf_gamma.to_bits()));
-    for row in night_light {
+    for row in input.night_light {
         for v in row {
             fnv1a_mix_u64(&mut h, u64::from(v.to_bits()));
         }
     }
+    mix_calibration_hash(&mut h, input.cal_hash);
     h
+}
+
+fn mix_calibration_hash(h: &mut u64, cal: HdrCalibrationHashInput) {
+    fnv1a_mix_u64(h, u64::from(cal.lut_active));
+    fnv1a_mix_u64(h, cal.lut_generation);
+    fnv1a_mix_u64(h, u64::from(cal.lut_tetrahedral));
+    fnv1a_mix_u64(h, u64::from(cal.lut_shaper_mode));
+    fnv1a_mix_u64(h, u64::from(cal.raw_patch_active));
+    fnv1a_mix_u64(h, cal.patch_revision);
+    for v in cal
+        .patch_rect_px
+        .into_iter()
+        .chain(cal.patch_rgb)
+        .chain(cal.patch_surround)
+    {
+        fnv1a_mix_u64(h, u64::from(v.to_bits()));
+    }
 }

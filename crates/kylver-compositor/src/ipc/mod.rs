@@ -8,6 +8,7 @@
 //! can never block the compositor event loop.
 
 mod appearance;
+mod calibration;
 mod dispatch;
 mod input_commands;
 #[cfg(test)]
@@ -40,5 +41,7 @@ pub fn resolve_control_socket_path(explicit: Option<&Path>, wayland_display: &st
     socket_path_for_display(runtime_dir.as_deref(), Some(wayland_display))
 }
 
+#[cfg(test)]
+mod calibration_tests;
 #[cfg(test)]
 mod tests;

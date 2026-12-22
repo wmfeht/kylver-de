@@ -681,6 +681,64 @@ pub(super) fn teardown_detached_slot_after_escape_failure(
     let _ = rt.state.remove_output(output_id);
 }
 
+fn reload_slot_calibration(rt: &mut DrmRuntime, output_id: OutputId) {
+    if let Some(info) = rt.state.outputs.get(output_id).map(|m| m.info.clone()) {
+        let _ = rt
+            .state
+            .reload_output_calibration_with_primaries(output_id, &info);
+    }
+}
+
+fn update_overflow_connector_summary(
+    rt: &mut DrmRuntime,
+    output_id: OutputId,
+    disc: &DiscoveredConnector,
+    hdr_capable: bool,
+) -> bool {
+    let Some(mut summary) = rt.state.outputs.get(output_id).map(|m| m.info.clone()) else {
+        return false;
+    };
+    let (max_lum, max_fall, min_lum_10000th) = edid_hdr_luminance_summary(&disc.edid_hdr_caps);
+    summary.available_modes = disc.mode_summaries();
+    summary.make = disc.make.clone();
+    summary.model = disc.model.clone();
+    summary.serial = disc.serial.clone();
+    summary.description = disc.description.clone();
+    summary.physical_width_mm = disc.physical_width_mm;
+    summary.physical_height_mm = disc.physical_height_mm;
+    summary.edid_max_luminance_nits = max_lum;
+    summary.edid_max_fall_nits = max_fall;
+    summary.edid_min_luminance_10000th_nits = min_lum_10000th;
+    summary.hdr_capable = hdr_capable;
+    let dropped_hdr_to_sdr = !hdr_capable && summary.hdr_enabled;
+    if dropped_hdr_to_sdr {
+        summary.hdr_enabled = false;
+        summary.hdr_active = false;
+        if rt
+            .state
+            .pending_display_confirmations
+            .remove(&output_id)
+            .is_some()
+        {
+            rt.state
+                .queue_hdr_revert_event(summary.name.clone(), 0, String::new());
+        }
+    }
+    let _ = rt.state.reconfigure_output(output_id, summary);
+    dropped_hdr_to_sdr
+}
+
+fn overflow_connector_changed(old_disc: &DiscoveredConnector, disc: &DiscoveredConnector) -> bool {
+    old_disc.edid_hdr_caps != disc.edid_hdr_caps
+        || old_disc.available_modes != disc.available_modes
+        || old_disc.make != disc.make
+        || old_disc.model != disc.model
+        || old_disc.serial != disc.serial
+        || old_disc.description != disc.description
+        || old_disc.physical_width_mm != disc.physical_width_mm
+        || old_disc.physical_height_mm != disc.physical_height_mm
+}
+
 fn refresh_existing_overflow_connectors(
     rt: &mut DrmRuntime,
     connected_by_handle: &HashMap<connector::Handle, &DiscoveredConnector>,
@@ -693,15 +751,7 @@ fn refresh_existing_overflow_connectors(
         let Some(&disc) = connected_by_handle.get(&old_disc.connector) else {
             continue;
         };
-        let changed = old_disc.edid_hdr_caps != disc.edid_hdr_caps
-            || old_disc.available_modes != disc.available_modes
-            || old_disc.make != disc.make
-            || old_disc.model != disc.model
-            || old_disc.serial != disc.serial
-            || old_disc.description != disc.description
-            || old_disc.physical_width_mm != disc.physical_width_mm
-            || old_disc.physical_height_mm != disc.physical_height_mm;
-        if !changed {
+        if !overflow_connector_changed(&old_disc, disc) {
             continue;
         }
         rt.overflow_connectors.insert(output_id, disc.clone());
@@ -711,34 +761,15 @@ fn refresh_existing_overflow_connectors(
             .output_config_for(&disc.name, non_empty_str(&disc.serial))
             .is_some_and(|c| c.force_hdr_capable);
         let hdr_capable = overflow_connector_is_hdr_capable(rt, disc, force_hdr_capable);
-        if let Some(mut summary) = rt.state.outputs.get(output_id).map(|m| m.info.clone()) {
-            let (max_lum, max_fall, min_lum_10000th) =
-                edid_hdr_luminance_summary(&disc.edid_hdr_caps);
-            summary.available_modes = disc.mode_summaries();
-            summary.make = disc.make.clone();
-            summary.model = disc.model.clone();
-            summary.serial = disc.serial.clone();
-            summary.description = disc.description.clone();
-            summary.physical_width_mm = disc.physical_width_mm;
-            summary.physical_height_mm = disc.physical_height_mm;
-            summary.edid_max_luminance_nits = max_lum;
-            summary.edid_max_fall_nits = max_fall;
-            summary.edid_min_luminance_10000th_nits = min_lum_10000th;
-            summary.hdr_capable = hdr_capable;
-            if !hdr_capable && summary.hdr_enabled {
-                summary.hdr_enabled = false;
-                summary.hdr_active = false;
-                if rt
-                    .state
-                    .pending_display_confirmations
-                    .remove(&output_id)
-                    .is_some()
-                {
-                    rt.state
-                        .queue_hdr_revert_event(summary.name.clone(), 0, String::new());
-                }
-            }
-            let _ = rt.state.reconfigure_output(output_id, summary);
+        let edid_changed = old_disc.edid_hdr_caps != disc.edid_hdr_caps;
+        let dropped_hdr_to_sdr =
+            update_overflow_connector_summary(rt, output_id, disc, hdr_capable);
+        if edid_changed || dropped_hdr_to_sdr {
+            rt.state.sync_output_calibration_edid(
+                output_id,
+                disc.edid_hdr_caps.chromaticity,
+                dropped_hdr_to_sdr,
+            );
         }
     }
 }
@@ -1125,17 +1156,20 @@ fn update_registry_after_slot_refresh(
             "failed to update OutputRegistry after connector mode/EDID refresh"
         );
     }
-    if outcome.dropped_hdr_to_sdr {
-        rt.state.set_output_hdr_active(output_id, false);
-        if rt
+    rt.state.sync_output_calibration_edid(
+        output_id,
+        disc.edid_hdr_caps.chromaticity,
+        outcome.dropped_hdr_to_sdr,
+    );
+    if outcome.dropped_hdr_to_sdr
+        && rt
             .state
             .pending_display_confirmations
             .remove(&output_id)
             .is_some()
-        {
-            rt.state
-                .queue_hdr_revert_event(disc.name.clone(), 0, String::new());
-        }
+    {
+        rt.state
+            .queue_hdr_revert_event(disc.name.clone(), 0, String::new());
     }
     if outcome.notify_cm_changed {
         rt.state.notify_color_management_output_changed(output_id);
@@ -1292,6 +1326,15 @@ fn rescue_disabled_slot_in_place(rt: &mut DrmRuntime, slot_id: OutputId) {
             "rescued previously disabled DRM output slot after last active display disconnected"
         );
     }
+    finalize_rescued_slot_registry(rt, slot_id, (gamma_size, rescued_can_hdr, rescued_hdr));
+}
+
+fn finalize_rescued_slot_registry(
+    rt: &mut DrmRuntime,
+    slot_id: OutputId,
+    state: (u32, bool, bool),
+) {
+    let (gamma_size, rescued_can_hdr, rescued_hdr) = state;
     if let Some(mut summary) = rt.state.outputs.get(slot_id).map(|m| m.info.clone()) {
         summary.enabled = true;
         summary.vrr_active = false;
@@ -1307,6 +1350,7 @@ fn rescue_disabled_slot_in_place(rt: &mut DrmRuntime, slot_id: OutputId) {
     }
     rt.state.set_output_gamma_size(slot_id, gamma_size);
     rt.state.set_output_hdr_active(slot_id, rescued_hdr);
+    reload_slot_calibration(rt, slot_id);
 }
 
 struct ResolvedConnectorDefaults {
@@ -1403,6 +1447,35 @@ fn promote_overflow_connectors(
     promoted_ids
 }
 
+fn apply_live_registry_defaults(
+    rt: &DrmRuntime,
+    output_id: OutputId,
+    disc: &DiscoveredConnector,
+    defs: &mut ResolvedConnectorDefaults,
+) {
+    let Some(live) = rt.state.outputs.get(output_id).map(|m| &m.info) else {
+        return;
+    };
+    if let Some(mode) = super::modes::find_matching_drm_mode(
+        &disc.available_modes,
+        super::modes::ModeMatchQuery {
+            width: live.width,
+            height: live.height,
+            refresh_mhz: Some(live.refresh_mhz),
+        },
+    ) {
+        defs.mode = mode;
+    }
+    defs.scale_120 = live.scale_120;
+    defs.transform = live.transform;
+    defs.x = live.x;
+    defs.y = live.y;
+    defs.mirror_name = live.mirror_of.clone();
+    defs.tearing_policy = live.tearing;
+    defs.vrr_mode = live.vrr;
+    defs.hdr_enabled = live.hdr_enabled;
+}
+
 fn promote_single_overflow_connector(
     rt: &mut DrmRuntime,
     output_id: OutputId,
@@ -1410,27 +1483,7 @@ fn promote_single_overflow_connector(
     disc: &DiscoveredConnector,
 ) -> bool {
     let mut defs = resolve_connector_defaults(rt, disc);
-    // Preserve live `OutputRegistry` fields (e.g. unconfirmed HDR enable or deferred mode change).
-    if let Some(live) = rt.state.outputs.get(output_id).map(|m| &m.info) {
-        if let Some(mode) = super::modes::find_matching_drm_mode(
-            &disc.available_modes,
-            super::modes::ModeMatchQuery {
-                width: live.width,
-                height: live.height,
-                refresh_mhz: Some(live.refresh_mhz),
-            },
-        ) {
-            defs.mode = mode;
-        }
-        defs.scale_120 = live.scale_120;
-        defs.transform = live.transform;
-        defs.x = live.x;
-        defs.y = live.y;
-        defs.mirror_name = live.mirror_of.clone();
-        defs.tearing_policy = live.tearing;
-        defs.vrr_mode = live.vrr;
-        defs.hdr_enabled = live.hdr_enabled;
-    }
+    apply_live_registry_defaults(rt, output_id, disc, &mut defs);
     let mut summary =
         build_output_summary_for_connector(disc, summary_spec_from_defaults(&defs, true, false));
     let slot_res = create_drm_output_slot(
@@ -1487,6 +1540,7 @@ fn promote_single_overflow_connector(
             );
             rt.crtc_to_output.insert(crtc_handle, output_id);
             rt.outputs.insert(output_id, slot);
+            reload_slot_calibration(rt, output_id);
             info!(
                 ?output_id,
                 connector = %disc.name,
@@ -1555,6 +1609,9 @@ fn attach_new_active_connector(
     let output_id = rt
         .state
         .add_output_with_identity(summary, disc.monitor_identity.clone());
+    rt.state
+        .color_management
+        .set_output_edid_primaries(output_id, disc.edid_hdr_caps.chromaticity);
     rt.state.reload_workspace_layouts();
     let mirror_of = rt.state.outputs.get(output_id).and_then(|m| m.mirror_of);
     let slot_res = create_drm_output_slot(
@@ -1645,6 +1702,7 @@ fn finish_hotplugged_slot(
     );
     rt.crtc_to_output.insert(crtc_handle, output_id);
     rt.outputs.insert(output_id, slot);
+    reload_slot_calibration(rt, output_id);
 }
 
 fn disable_failed_hotplug_output(
@@ -1684,6 +1742,9 @@ fn register_new_overflow_connector(
     let output_id = rt
         .state
         .add_output_with_identity(summary, disc.monitor_identity.clone());
+    rt.state
+        .color_management
+        .set_output_edid_primaries(output_id, disc.edid_hdr_caps.chromaticity);
     rt.state.set_output_gamma_size(output_id, 0);
     rt.state.set_output_hdr_active(output_id, false);
     rt.overflow_connectors.insert(output_id, disc.clone());

@@ -407,7 +407,11 @@ impl StageBSceneHost {
         let (encoder, spec, options, is_offscreen_capture) = encoder_and_req;
         let now = Instant::now();
         let theme_revision = self.refresh_cached_theme(state);
-        let hdr_ctx = OutputHdrFrameState::resolve(state, spec, is_offscreen_capture);
+        let hdr_ctx = OutputHdrFrameState::resolve(
+            state,
+            spec,
+            is_offscreen_capture || options.exclude_capture_ui,
+        );
         self.compositor.begin_frame();
         self.backdrop_blur.begin_frame();
         self.backdrop_blur

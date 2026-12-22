@@ -73,6 +73,7 @@ impl KylverState {
             self.shell.send_capture_event(&stop_event);
         }
         self.image_capture.abort_all_for_session_lock();
+        let _ = self.hdr_store.force_clear_all_calibration_patches();
         self.sync_x11_hidden_states();
 
         self.needs_redraw = true;

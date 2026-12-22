@@ -24,6 +24,7 @@ struct ReconfiguredOutputInfo {
     enabled: bool,
     is_independent: bool,
     name_changed: bool,
+    hdr_changed: bool,
     unmirrored: Vec<OutputId>,
 }
 
@@ -166,6 +167,8 @@ impl KylverState {
         let (removed, unmirrored) = self.outputs.remove_output(&self.display_handle, id)?;
         let _ = self.gamma_control.handle_output_removed(id);
         self.color_management.mark_output_inert(id);
+        self.color_management.clear_output_primaries(id);
+        let _ = self.hdr_store.remove_calibration_output(id);
         self.last_force_hdr_capable.remove(&id);
         self.prune_pending_confirmation_for(id, &removed.info.name);
         self.clear_output_vblank(id);
@@ -208,8 +211,10 @@ impl KylverState {
         info: OutputSummary,
         old_name: Option<&str>,
     ) -> Result<ReconfiguredOutputInfo, String> {
+        let old_hdr_enabled = self.outputs.get(id).is_some_and(|out| out.info.hdr_enabled);
         let (managed, unmirrored) = self.outputs.update_output(&self.display_handle, id, info)?;
         let name_changed = old_name != Some(managed.info.name.as_str());
+        let hdr_changed = old_hdr_enabled != managed.info.hdr_enabled;
         Ok(ReconfiguredOutputInfo {
             summary: managed.info.clone(),
             logical: managed.logical_size(),
@@ -217,6 +222,7 @@ impl KylverState {
             enabled: managed.enabled,
             is_independent: managed.is_independent(),
             name_changed,
+            hdr_changed,
             unmirrored,
         })
     }
@@ -229,6 +235,16 @@ impl KylverState {
         let invalidated = !reconf.is_independent || reconf.name_changed;
         if invalidated && let Some(prev_name) = old_name {
             self.image_capture.handle_output_removed(prev_name);
+        }
+    }
+
+    fn clear_reconfigured_color_state(&mut self, id: OutputId, reconf: &ReconfiguredOutputInfo) {
+        let topology_changed = !reconf.is_independent || reconf.name_changed;
+        if topology_changed {
+            self.color_management.mark_output_inert(id);
+        }
+        if topology_changed || reconf.hdr_changed {
+            let _ = self.hdr_store.force_clear_calibration_patch(id);
         }
     }
 
@@ -245,9 +261,7 @@ impl KylverState {
         if !reconf.is_independent {
             let _ = self.gamma_control.handle_output_disabled(id);
         }
-        if !reconf.is_independent || reconf.name_changed {
-            self.color_management.mark_output_inert(id);
-        }
+        self.clear_reconfigured_color_state(id, reconf);
         self.invalidate_capture_for_reconfigure(reconf, old_name);
         let gamma_active = reconf.is_independent && self.gamma_control.has_active_lut(id);
         if let Some(managed) = self.outputs.get_mut(id) {
@@ -450,6 +464,47 @@ impl KylverState {
                 });
         let core_spec = managed.to_core_state(active_ws, prev_ws, insets);
         self.dispatch(Action::OutputUpdated(core_spec));
+    }
+
+    pub(crate) fn reload_output_calibration_with_primaries(
+        &mut self,
+        output_id: OutputId,
+        info: &OutputSummary,
+    ) -> crate::hdr_store::CalibrationReloadResult {
+        let serial = (!info.serial.trim().is_empty()).then_some(info.serial.as_str());
+        let hdr_enabled = info.hdr_enabled
+            || (self.simulated_nested_hdr
+                && self.primary_output().is_none_or(|p| p.id == output_id));
+        let result = self.hdr_store.reload_output_calibration_lut(
+            output_id,
+            (&info.name, serial),
+            hdr_enabled,
+        );
+        if result.error.is_none() {
+            self.color_management
+                .set_output_measured_primaries(output_id, result.measured_primaries);
+        }
+        self.notify_color_management_output_changed(output_id);
+        self.hdr_state_dirty_for_popover = true;
+        self.needs_redraw = true;
+        result
+    }
+
+    pub(crate) fn sync_output_calibration_edid(
+        &mut self,
+        output_id: OutputId,
+        chrom: Option<crate::edid::EdidChromaticity>,
+        dropped_hdr_to_sdr: bool,
+    ) {
+        self.color_management
+            .set_output_edid_primaries(output_id, chrom);
+        if dropped_hdr_to_sdr {
+            let _ = self.hdr_store.force_clear_calibration_patch(output_id);
+            self.set_output_hdr_active(output_id, false);
+            if let Some(info) = self.outputs.get(output_id).map(|m| m.info.clone()) {
+                let _ = self.reload_output_calibration_with_primaries(output_id, &info);
+            }
+        }
     }
 
     pub(crate) fn reanchor_unpinned_panels_to(&mut self, target_id: OutputId) {

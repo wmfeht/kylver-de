@@ -2,17 +2,19 @@
 
 //! Per-output HDR scene context and per-surface/SSD `QuadColorUniforms` resolution for Stage B.
 
+use std::sync::Arc;
+
 use kylver_core::{
     OutputId, WindowId,
     hdr::{
-        Mat3, REC709_PRIMARIES, identity_mat3, night_light_bt2020_matrix, resolve_output_defaults,
-        sdr_gamut_to_bt2020_matrix,
+        CubeLut, Mat3, REC709_PRIMARIES, identity_mat3, night_light_bt2020_matrix,
+        resolve_output_defaults, sdr_gamut_to_bt2020_matrix,
     },
 };
 use kylver_gpu::{
-    ALPHA_MODE_PREMULTIPLIED_ELECTRICAL, BlurColorTarget, HdrOutputEncodeParams,
-    INPUT_KIND_EXT_LINEAR, INPUT_KIND_HLG, OutputTargetEncoding, OutputTransform,
-    QuadColorUniforms,
+    ALPHA_MODE_PREMULTIPLIED_ELECTRICAL, BlurColorTarget, CalibrationPatchParams,
+    HdrOutputCalibration, HdrOutputEncodeParams, INPUT_KIND_EXT_LINEAR, INPUT_KIND_HLG,
+    LutShaperMode, OutputTargetEncoding, OutputTransform, QuadColorUniforms,
 };
 use kylver_tokens::hdr::{
     DEFAULT_SDR_WHITE_NITS, EffectiveOutputCalibration, HdrContentConfig, InverseToneMapMode,
@@ -30,12 +32,12 @@ use crate::{
 };
 
 pub(super) use super::hdr_helpers::{
-    build_surface_scene_item, classify_hdr_input, compute_hdr_global_hash,
-    compute_output_capture_tonemap_params, compute_scene_hdr_peak_nits, ext_linear_reference_scale,
-    hash_quad_color_uniforms, is_10bit_resolved_buffer, is_relative_gamut_intent, map_alpha_mode,
-    mix_backdrop_color_uniforms, primaries_matrix_for, resolve_hdr_source_max_nits,
-    resolve_ime_parent_window_id, surface_desc_is_hdr, surface_min_lum_nits,
-    surface_tf_to_sdr_eotf, window_is_native_hdr,
+    HdrCalibrationHashInput, HdrGlobalHashInput, build_surface_scene_item, classify_hdr_input,
+    compute_hdr_global_hash, compute_output_capture_tonemap_params, compute_scene_hdr_peak_nits,
+    ext_linear_reference_scale, hash_quad_color_uniforms, is_10bit_resolved_buffer,
+    is_relative_gamut_intent, map_alpha_mode, mix_backdrop_color_uniforms, primaries_matrix_for,
+    resolve_hdr_source_max_nits, resolve_ime_parent_window_id, surface_desc_is_hdr,
+    surface_min_lum_nits, surface_tf_to_sdr_eotf, window_is_native_hdr,
 };
 use super::types::OutputRenderTargetSpec;
 
@@ -82,12 +84,31 @@ pub(crate) fn resolve_output_hdr_calibration(
 
 /// Returns `true` when rendering `spec` on `state` should route through the linear optical
 /// BT.2020 `Rgba16Float` scene pipeline (`hdr_scene_target`).
+#[cfg(test)]
 #[must_use]
 pub(super) fn output_uses_hdr_scene(state: &KylverState, spec: OutputRenderTargetSpec) -> bool {
+    output_uses_hdr_scene_for_mode(state, spec, false)
+}
+
+#[must_use]
+pub(super) fn output_uses_hdr_scene_for_mode(
+    state: &KylverState,
+    spec: OutputRenderTargetSpec,
+    is_offscreen_capture: bool,
+) -> bool {
     match spec.target_encoding {
         OutputTargetEncoding::SdrDirectBypass => false,
         OutputTargetEncoding::HdrPqScanout | OutputTargetEncoding::HdrLinearBt2020 => true,
-        OutputTargetEncoding::SdrSrgb => output_id_is_hdr(state, spec.output_id),
+        OutputTargetEncoding::SdrSrgb => {
+            if output_id_is_hdr(state, spec.output_id) {
+                return true;
+            }
+            if is_offscreen_capture {
+                return false;
+            }
+            let cal = state.hdr_store.calibration();
+            cal.has_active_lut(spec.output_id, false) || cal.has_active_patch(spec.output_id)
+        }
     }
 }
 
@@ -102,10 +123,20 @@ pub(crate) fn output_id_is_hdr(state: &KylverState, output_id: OutputId) -> bool
         || (state.simulated_nested_hdr && state.primary_output().is_none_or(|p| p.id == output_id))
 }
 
+#[derive(Debug, Clone)]
+pub(super) struct ResolvedOutputLut {
+    pub(super) generation: u64,
+    pub(super) lut: Arc<CubeLut>,
+    pub(super) shaper_mode: LutShaperMode,
+    pub(super) tetrahedral: bool,
+    pub(super) output_is_encoded: bool,
+}
+
 /// Resolved per-output HDR calibration, defaults, Night Light matrix, and scene chrome uniforms.
 #[derive(Debug, Clone)]
 pub(super) struct OutputHdrFrameState {
     pub(super) uses_hdr_scene: bool,
+    pub(super) calibrated_sdr_active: bool,
     pub(super) output_id: OutputId,
     pub(super) calibration: EffectiveOutputCalibration,
     pub(super) default_sdr: SdrToHdrConfig,
@@ -119,73 +150,102 @@ pub(super) struct OutputHdrFrameState {
     pub(super) chrome_premul: QuadColorUniforms,
     pub(super) hdr_global_hash: u64,
     pub(super) is_offscreen_capture: bool,
+    pub(super) calibration_lut: Option<ResolvedOutputLut>,
+    pub(super) calibration_patch: Option<CalibrationPatchParams>,
 }
 
 impl OutputHdrFrameState {
     /// Resolves HDR frame state for `spec` on `state`.
     ///
-    /// When `is_offscreen_capture` is `true`, forces `global_hdr_luminance_scale = 1.0` and
-    /// identity Night Light so screenshots, recordings, and screencopy streams exclude software
-    /// dimming and Night Light tint.
+    /// When `is_offscreen_capture` is `true`, forces `global_hdr_luminance_scale = 1.0`,
+    /// identity Night Light, and `None` calibration LUT/patch so screenshots, recordings, and
+    /// screencopy streams stay monitor-independent.
     #[must_use]
     pub(super) fn resolve(
         state: &KylverState,
         spec: OutputRenderTargetSpec,
         is_offscreen_capture: bool,
     ) -> Self {
-        let uses_hdr_scene = output_uses_hdr_scene(state, spec);
+        let is_hdr_output = spec_is_hdr_output(state, spec);
+        let uses_hdr_scene = output_uses_hdr_scene_for_mode(state, spec, is_offscreen_capture);
         let output_id = spec.output_id;
+        let is_linear_target = spec.target_encoding == OutputTargetEncoding::HdrLinearBt2020;
+        let bypass_output_cal = is_offscreen_capture || is_linear_target;
+        let (calibration_lut, calibration_patch, patch_revision) =
+            resolve_output_lut_and_patch(state, spec, is_hdr_output, bypass_output_cal);
+        let calibrated_sdr_active =
+            is_calibrated_sdr_active(is_hdr_output, uses_hdr_scene, calibration_lut.as_ref());
+
         let (calibration, default_sdr, default_hdr, capture_sdr_white_nits) =
             resolve_output_hdr_calibration(state, output_id);
-        let desktop_sdr_white_nits = calibration.desktop_sdr_white_nits;
-        let default_sdr_eotf = default_sdr.eotf;
-        let effective_peak_nits = calibration.effective_peak_nits;
-        let is_linear_target = spec.target_encoding == OutputTargetEncoding::HdrLinearBt2020;
-        let global_hdr_luminance_scale = if is_offscreen_capture || is_linear_target {
+        let global_hdr_luminance_scale = if bypass_output_cal {
             1.0
         } else {
             calibration.global_hdr_luminance_scale
         };
-        let night_light_kelvin = state.night_light.effective_kelvin();
-        let night_light_matrix = if !uses_hdr_scene
-            || is_offscreen_capture
-            || is_linear_target
-            || night_light_kelvin >= 6500
-        {
-            identity_mat3()
-        } else {
-            night_light_bt2020_matrix(night_light_kelvin)
-        };
-        let chrome_premul = QuadColorUniforms::desktop_chrome_sdr(
-            desktop_sdr_white_nits,
-            default_sdr_eotf,
-            ALPHA_MODE_PREMULTIPLIED_ELECTRICAL,
+        let night_light_matrix = resolve_night_light_matrix(
+            state.night_light.effective_kelvin(),
+            uses_hdr_scene,
+            bypass_output_cal,
         );
-        let hdr_global_hash = compute_hdr_global_hash(
+        let chrome_premul = build_chrome_premul(
+            calibration.desktop_sdr_white_nits,
+            default_sdr.eotf,
+            calibrated_sdr_active,
+        );
+        let cal_hash = build_calibration_hash_input(
+            calibration_lut.as_ref(),
+            calibration_patch.as_ref(),
+            patch_revision,
+        );
+        let hdr_global_hash = compute_hdr_global_hash(HdrGlobalHashInput {
             uses_hdr_scene,
             spec,
             calibration,
-            default_sdr_eotf,
-            global_hdr_luminance_scale,
-            night_light_matrix,
-        );
+            default_sdr_eotf: default_sdr.eotf,
+            global_scale: global_hdr_luminance_scale,
+            night_light: night_light_matrix,
+            cal_hash,
+        });
 
         Self {
             uses_hdr_scene,
+            calibrated_sdr_active,
             output_id,
             calibration,
             default_sdr,
             default_hdr,
-            desktop_sdr_white_nits,
-            default_sdr_eotf,
+            desktop_sdr_white_nits: calibration.desktop_sdr_white_nits,
+            default_sdr_eotf: default_sdr.eotf,
             capture_sdr_white_nits,
-            effective_peak_nits,
+            effective_peak_nits: calibration.effective_peak_nits,
             global_hdr_luminance_scale,
             night_light_matrix,
             chrome_premul,
             hdr_global_hash,
             is_offscreen_capture,
+            calibration_lut,
+            calibration_patch,
         }
+    }
+
+    #[must_use]
+    pub(super) fn hdr_output_calibration(&self) -> Option<HdrOutputCalibration> {
+        if self.is_offscreen_capture {
+            return None;
+        }
+        if let Some(patch) = self.calibration_patch {
+            return Some(HdrOutputCalibration {
+                output_id: self.output_id.0,
+                apply_lut: patch.apply_calibration_lut && self.calibration_lut.is_some(),
+                patch: Some(patch),
+            });
+        }
+        self.calibration_lut.as_ref().map(|_| HdrOutputCalibration {
+            output_id: self.output_id.0,
+            apply_lut: true,
+            patch: None,
+        })
     }
 
     /// Returns `Some(chrome_premul)` when rendering into an `Rgba16Float` HDR scene target.
@@ -221,13 +281,7 @@ impl OutputHdrFrameState {
         source_max_nits: f32,
     ) -> HdrOutputEncodeParams {
         let is_linear = spec.target_encoding == OutputTargetEncoding::HdrLinearBt2020;
-        let dither_scale = if spec.target_encoding == OutputTargetEncoding::HdrPqScanout
-            && !self.is_offscreen_capture
-        {
-            1.0 / 1023.0
-        } else {
-            0.0
-        };
+        let dither_scale = self.resolve_dither_scale(spec.target_encoding);
         let effective_peak_nits = if is_linear {
             self.effective_peak_nits.max(10_000.0)
         } else {
@@ -308,6 +362,17 @@ impl OutputHdrFrameState {
             );
         }
 
+        if self.calibrated_sdr_active {
+            return Some(self.resolve_calibrated_sdr_uniforms(SurfaceUniformInput {
+                hdr_cfg: &hdr_cfg,
+                desc,
+                repr,
+                alpha_mode,
+                limited,
+                is_10bit_buffer,
+            }));
+        }
+
         Some(self.resolve_hdr_scene_uniforms(
             &sdr_cfg,
             &hdr_cfg,
@@ -329,6 +394,9 @@ impl OutputHdrFrameState {
     ) -> Option<QuadColorUniforms> {
         if !self.uses_hdr_scene {
             return None;
+        }
+        if self.calibrated_sdr_active {
+            return Some(self.chrome_premul);
         }
         if window_is_hdr {
             return Some(self.chrome_premul);
@@ -494,6 +562,225 @@ impl OutputHdrFrameState {
         QuadColorUniforms::from_sdr_config(&effective_sdr, primaries_mat, alpha_mode)
             .with_relative_gamut_intent(is_relative_gamut_intent(desc))
             .with_limited_range(limited, is_10bit_buffer)
+    }
+
+    fn resolve_dither_scale(&self, encoding: OutputTargetEncoding) -> f32 {
+        if self.is_offscreen_capture {
+            return 0.0;
+        }
+        match encoding {
+            OutputTargetEncoding::HdrPqScanout => 1.0 / 1023.0,
+            OutputTargetEncoding::SdrSrgb if self.calibrated_sdr_active => 1.0 / 255.0,
+            _ => 0.0,
+        }
+    }
+
+    fn resolve_calibrated_sdr_uniforms(&self, input: SurfaceUniformInput<'_>) -> QuadColorUniforms {
+        if let Some(u) = self.resolve_sdr_output_uniforms(
+            input.hdr_cfg,
+            input.desc,
+            input.repr,
+            input.alpha_mode,
+            input.limited,
+            input.is_10bit_buffer,
+        ) {
+            return u.with_calibrated_sdr_linear_bt2020(true);
+        }
+        let eotf = input
+            .desc
+            .map(|d| surface_tf_to_sdr_eotf(d, self.default_sdr_eotf))
+            .unwrap_or(self.default_sdr_eotf);
+        let primaries = input.desc.map_or(SurfacePrimaries::Rec709, |d| d.primaries);
+        let neutral = SdrToHdrConfig {
+            sdr_white_nits: self.desktop_sdr_white_nits,
+            eotf,
+            black_level_offset: 0.0,
+            contrast: 1.0,
+            saturation: 1.0,
+            inverse_tone_map: InverseToneMapMode::Off,
+            ..SdrToHdrConfig::default()
+        };
+        QuadColorUniforms::from_sdr_config(
+            &neutral,
+            primaries_matrix_for(primaries),
+            input.alpha_mode,
+        )
+        .with_relative_gamut_intent(is_relative_gamut_intent(input.desc))
+        .with_limited_range(input.limited, input.is_10bit_buffer)
+        .with_output_is_sdr(true, self.desktop_sdr_white_nits)
+        .with_calibrated_sdr_linear_bt2020(true)
+    }
+}
+
+struct SurfaceUniformInput<'a> {
+    hdr_cfg: &'a HdrContentConfig,
+    desc: Option<SurfaceColorDescription>,
+    repr: SurfaceColorRepresentation,
+    alpha_mode: u32,
+    limited: bool,
+    is_10bit_buffer: bool,
+}
+
+fn spec_is_hdr_output(state: &KylverState, spec: OutputRenderTargetSpec) -> bool {
+    output_id_is_hdr(state, spec.output_id)
+        || matches!(
+            spec.target_encoding,
+            OutputTargetEncoding::HdrPqScanout | OutputTargetEncoding::HdrLinearBt2020
+        )
+}
+
+fn is_calibrated_sdr_active(
+    is_hdr_output: bool,
+    uses_hdr_scene: bool,
+    lut: Option<&ResolvedOutputLut>,
+) -> bool {
+    !is_hdr_output
+        && uses_hdr_scene
+        && lut.is_some_and(|l| l.shaper_mode == LutShaperMode::SdrElectrical)
+}
+
+fn resolve_night_light_matrix(kelvin: u32, uses_hdr_scene: bool, bypass_output_cal: bool) -> Mat3 {
+    if !uses_hdr_scene || bypass_output_cal {
+        return identity_mat3();
+    }
+    if kelvin >= 6500 {
+        return identity_mat3();
+    }
+    night_light_bt2020_matrix(kelvin)
+}
+
+fn build_chrome_premul(
+    desktop_sdr_white_nits: f32,
+    default_sdr_eotf: SdrEotfMode,
+    calibrated_sdr_active: bool,
+) -> QuadColorUniforms {
+    let chrome = QuadColorUniforms::desktop_chrome_sdr(
+        desktop_sdr_white_nits,
+        default_sdr_eotf,
+        ALPHA_MODE_PREMULTIPLIED_ELECTRICAL,
+    );
+    if calibrated_sdr_active {
+        chrome
+            .with_output_is_sdr(true, desktop_sdr_white_nits)
+            .with_calibrated_sdr_linear_bt2020(true)
+    } else {
+        chrome
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct CalibrationFrameProbe {
+    pub(crate) uses_hdr_scene: bool,
+    pub(crate) calibrated_sdr_active: bool,
+    pub(crate) shaper_mode: Option<LutShaperMode>,
+    pub(crate) has_calibration: bool,
+    pub(crate) hdr_global_hash: u64,
+    pub(crate) chrome_color_flags: u32,
+    pub(crate) surface_color_flags: u32,
+    pub(crate) dither_scale: f32,
+}
+
+#[cfg(test)]
+pub(crate) fn probe_calibration_frame_state(
+    state: &KylverState,
+    output_id: OutputId,
+    is_offscreen_capture: bool,
+) -> CalibrationFrameProbe {
+    let spec = OutputRenderTargetSpec {
+        output_id,
+        logical_rect: kylver_core::Rect::new(0.0, 0.0, 1920.0, 1080.0),
+        physical_size: (1920, 1080),
+        scale: 1.0,
+        transform: OutputTransform::Normal,
+        mirror_source: None,
+        color_matrix: None,
+        target_encoding: OutputTargetEncoding::SdrSrgb,
+        hdr_swap_rb: false,
+    };
+    let resolved = OutputHdrFrameState::resolve(state, spec, is_offscreen_capture);
+    let surface_color_flags = resolved
+        .resolve_color_uniforms_from_meta(None, None, SurfaceColorRepresentation::default(), false)
+        .map_or(0, |u| u.color_flags);
+    let enc = resolved.encode_params(spec, None, OutputTransform::Normal, 203.0);
+    CalibrationFrameProbe {
+        uses_hdr_scene: resolved.uses_hdr_scene,
+        calibrated_sdr_active: resolved.calibrated_sdr_active,
+        shaper_mode: resolved.calibration_lut.as_ref().map(|l| l.shaper_mode),
+        has_calibration: resolved.hdr_output_calibration().is_some(),
+        hdr_global_hash: resolved.hdr_global_hash,
+        chrome_color_flags: resolved.chrome_premul.color_flags,
+        surface_color_flags,
+        dither_scale: enc.dither_scale,
+    }
+}
+
+fn resolve_output_lut_and_patch(
+    state: &KylverState,
+    spec: OutputRenderTargetSpec,
+    is_hdr_output: bool,
+    bypass_output_cal: bool,
+) -> (
+    Option<ResolvedOutputLut>,
+    Option<CalibrationPatchParams>,
+    u64,
+) {
+    if bypass_output_cal {
+        return (None, None, 0);
+    }
+    let cal_state = state.hdr_store.calibration();
+    let lut = cal_state
+        .active_lut(spec.output_id, is_hdr_output)
+        .map(|entry| ResolvedOutputLut {
+            generation: entry.generation,
+            lut: Arc::clone(&entry.lut),
+            shaper_mode: entry.shaper_mode,
+            tetrahedral: entry.tetrahedral,
+            output_is_encoded: entry.output_is_encoded,
+        });
+    let (patch, patch_rev) = cal_state
+        .active_patch(spec.output_id)
+        .map_or((None, 0), |lease| {
+            (
+                Some(lease.to_gpu_params(spec.physical_size)),
+                lease.revision,
+            )
+        });
+    (lut, patch, patch_rev)
+}
+
+fn build_calibration_hash_input(
+    lut: Option<&ResolvedOutputLut>,
+    patch: Option<&CalibrationPatchParams>,
+    patch_revision: u64,
+) -> HdrCalibrationHashInput {
+    let (lut_active, lut_generation, lut_tetrahedral, lut_shaper_mode) = lut
+        .map_or((false, 0, false, 0), |l| {
+            (true, l.generation, l.tetrahedral, l.shaper_mode as u32)
+        });
+    let (raw_patch_active, patch_rect_px, patch_rgb, patch_surround) =
+        patch.map_or((false, [0.0; 4], [0.0; 4], [0.0; 4]), |p| {
+            let enc = match p.encoding {
+                kylver_protocol::ipc::CalibrationPatchEncoding::PqBt2020 => 0.0,
+                kylver_protocol::ipc::CalibrationPatchEncoding::LinearBt2020Nits => 1.0,
+                kylver_protocol::ipc::CalibrationPatchEncoding::SdrRgb => 2.0,
+            };
+            (
+                true,
+                p.rect_px,
+                [p.rgb[0], p.rgb[1], p.rgb[2], p.surround_rgb[0]],
+                [p.surround_rgb[1], p.surround_rgb[2], enc, 0.0],
+            )
+        });
+    HdrCalibrationHashInput {
+        lut_active,
+        lut_generation,
+        lut_tetrahedral,
+        lut_shaper_mode,
+        raw_patch_active,
+        patch_revision,
+        patch_rect_px,
+        patch_rgb,
+        patch_surround,
     }
 }
 

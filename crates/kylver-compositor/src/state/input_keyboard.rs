@@ -394,6 +394,26 @@ impl KylverState {
         }
     }
 
+    fn try_emergency_patch_cancel(
+        &mut self,
+        modifiers: &ModifiersState,
+        keysym_handle: &KeysymHandle<'_>,
+    ) -> Option<FilterResult<Vec<Action>>> {
+        let (raw_sym, mod_sym) = Self::first_raw_or_modified_sym(keysym_handle);
+        if !is_escape_key(mod_sym, raw_sym) {
+            return None;
+        }
+        let is_emergency_patch_cancel = self
+            .shortcut_modifiers(modifiers)
+            .is_some_and(|m| m.mod_key && m.shift && !m.ctrl);
+        if is_emergency_patch_cancel && self.hdr_store.calibration().has_any_active_patch() {
+            let _ = self.hdr_store.force_clear_all_calibration_patches();
+            self.needs_redraw = true;
+            return Some(FilterResult::Intercept(Vec::new()));
+        }
+        None
+    }
+
     fn evaluate_unlocked_escape(
         &mut self,
         keysym_handle: &KeysymHandle<'_>,
@@ -445,6 +465,9 @@ impl KylverState {
         if let Some(vt) = vt_switch_target(mod_sym.raw()) {
             self.pending_vt_switch = Some(vt);
             return FilterResult::Intercept(Vec::new());
+        }
+        if let Some(cancel) = self.try_emergency_patch_cancel(input.modifiers, keysym_handle) {
+            return cancel;
         }
         if self.core.is_overview_active() && !self.shell.is_capture_overlay_visible() {
             return self.evaluate_overview_key_press(input, keysym_handle, outcome);

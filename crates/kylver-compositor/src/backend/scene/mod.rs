@@ -47,6 +47,8 @@ mod window_layout;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+pub(crate) use self::hdr_resolve::probe_calibration_frame_state;
+#[cfg(test)]
 pub(crate) use self::tests::scene_gpu_guard;
 
 use std::collections::{HashMap, HashSet};
