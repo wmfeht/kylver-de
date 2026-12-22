@@ -11,7 +11,7 @@ use kylver_protocol::automation::{read_frame, write_frame};
 use kylver_protocol::ipc::broker::scene::{
     Event, FRAME_BYTES, HANDSHAKE, InspectPanel, VERSION, path,
 };
-use smithay::reexports::wayland_server::Display;
+use smithay::reexports::wayland_server::{Display, Resource};
 use wayland_client::{Connection, EventQueue};
 
 use super::super::hdr::HdrShellClient;
@@ -78,6 +78,13 @@ impl Scene {
         }
     }
 
+    fn panel_mut(&mut self) -> &mut crate::shell_protocol::ShellPanelRecord {
+        self.state
+            .shell
+            .panel_mut(kylver_gpu::PanelId(self.scope.panel.get()))
+            .expect("panel")
+    }
+
     fn grant(&mut self) {
         self.server.grant_panel_for_test(
             &self.state,
@@ -103,7 +110,21 @@ impl Scene {
         let Event::Panel(scene) = event(&peer) else {
             panic!("no scene");
         };
+        let panel = self
+            .state
+            .shell
+            .panel(kylver_gpu::PanelId(self.scope.panel.get()))
+            .expect("panel");
         assert_eq!(scene.scope, self.scope);
+        assert_eq!(scene.wl_surface_id, panel.surface.id().protocol_id());
+        assert_eq!(
+            scene.output_id,
+            u64::from(self.state.core.focused_output().0)
+        );
+        assert_eq!(
+            scene.output_epoch,
+            u64::from(self.state.output_management.serial())
+        );
         assert_eq!(scene.origin_logical, [12, 34]);
         assert_eq!(scene.size_logical, [320, 30]);
         assert_eq!(scene.structural_revision, self.state.structural_revision);
@@ -157,6 +178,62 @@ fn broker_scene_requires_an_exact_single_use_panel_lease() {
     scene
         .server
         .grant_panel_for_test(&scene.state, scene.scope, Instant::now());
+    revoked(scene.inspect(scene.scope));
+}
+
+#[test]
+fn broker_scene_revokes_on_frame_or_geometry_change_without_structural_change() {
+    let mut scene = Scene::new();
+    let revision = scene.state.structural_revision;
+    scene.panel_mut().last_frame_seq = Some(3);
+    let peer = scene.subscribe();
+    scene.panel_mut().last_frame_seq = Some(4);
+    scene.poll();
+    revoked(peer);
+
+    let peer = scene.subscribe();
+    scene.panel_mut().geometry.x += 1;
+    scene.poll();
+    revoked(peer);
+    assert_eq!(scene.state.structural_revision, revision);
+}
+
+#[test]
+fn broker_scene_revokes_on_output_reconfiguration_and_refuses_stale_panel_scale() {
+    let mut scene = Scene::new();
+    let peer = scene.subscribe();
+    let id = scene.state.core.focused_output();
+    scene
+        .state
+        .outputs
+        .get_mut(id)
+        .expect("output")
+        .info
+        .transform = 2;
+    scene.state.sync_output_management();
+    scene.poll();
+    revoked(peer);
+
+    scene
+        .state
+        .outputs
+        .get_mut(id)
+        .expect("output")
+        .info
+        .scale_120 += 30;
+    scene.grant();
+    revoked(scene.inspect(scene.scope));
+}
+
+#[test]
+fn broker_scene_refuses_panels_from_a_different_manager_client() {
+    let mut scene = Scene::new();
+    let original = scene.state.shell.managers[0].1.clone();
+    let _replacement = connect_client(&mut scene.display, &mut scene.state, 10);
+    scene.state.shell.remove_manager(&original);
+    assert!(scene.state.shell.supports_protection());
+    assert!(scene.panel_mut().surface.is_alive());
+    scene.grant();
     revoked(scene.inspect(scene.scope));
 }
 
