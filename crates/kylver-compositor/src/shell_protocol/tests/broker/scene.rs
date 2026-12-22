@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 
+#[cfg(debug_assertions)]
+mod activity;
 mod badge;
 
 use std::io::{BufReader, ErrorKind, Read, Write};

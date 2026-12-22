@@ -251,7 +251,7 @@ impl IpcServer {
         // Stop can revoke the last watch between polls, leaving only the badge to clear.
         state.broker_activity
             || self.has_active_io()
-            || self.broker.as_ref().is_some_and(BrokerProbe::shows_badge)
+            || self.broker.as_ref().is_some_and(BrokerProbe::needs_poll)
     }
 
     fn inflight_count(&self) -> usize {
@@ -274,11 +274,12 @@ impl IpcServer {
     pub(crate) fn poll_with_accept_limit(&mut self, state: &mut KylverState, limit: usize) -> bool {
         let now = Instant::now();
         let _ = state.poll_session_lock();
+        let was_active = state.broker_activity;
         let active = self.broker.as_mut().is_some_and(|broker| {
             broker.poll(state);
             broker.shows_badge()
         });
-        let mut handled_any = active != state.broker_activity;
+        let mut handled_any = active != was_active;
         state.set_broker_activity(active);
         handled_any |= self.complete_replies(state, now);
         handled_any |= self.expire_replies(state, now);
