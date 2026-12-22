@@ -86,10 +86,10 @@ fn validate(scene: &CompositorSnapshot, fixtures: &[u64], window: u64) -> Result
         .iter()
         .find(|w| w.id == window)
         .ok_or(Code::StaleTarget)?;
-    if scene.windows.len() != fixtures.len() + 1
-        || !fixtures
-            .iter()
-            .all(|id| scene.windows.iter().any(|w| w.id == *id))
+    if scene
+        .windows
+        .iter()
+        .any(|w| w.id != window && !fixtures.contains(&w.id))
     {
         return Err(Code::Ambiguous);
     }
@@ -187,6 +187,24 @@ mod tests {
             truncated: false,
         };
         assert_eq!(find.response(tree), Err(Code::Ambiguous));
+    }
+
+    #[test]
+    fn isolated_atspi_allows_fixture_closure_but_rejects_unrecognized_windows() {
+        let window = |id| WindowSummary {
+            id,
+            ..Default::default()
+        };
+        let mut scene = CompositorSnapshot {
+            windows: vec![window(1), window(2), window(3)],
+            ..Default::default()
+        };
+        scene.windows.remove(0);
+        assert_eq!(validate(&scene, &[1, 2], 3), Ok(()));
+        scene.windows.remove(0);
+        assert_eq!(validate(&scene, &[1, 2], 3), Ok(()));
+        scene.windows.push(window(4));
+        assert_eq!(validate(&scene, &[1, 2], 3), Err(Code::Ambiguous));
     }
 
     #[test]
