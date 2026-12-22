@@ -48,6 +48,11 @@ fn request(client: &mut BufReader<UnixStream>, data: Value) -> Value {
 }
 
 fn exercise(mode: &str) {
+    let timing = if mode == "isolated" {
+        "realtime"
+    } else {
+        "virtual"
+    };
     let dir = tempfile::Builder::new()
         .permissions(Permissions::from_mode(0o700))
         .tempdir()
@@ -68,6 +73,7 @@ fn exercise(mode: &str) {
         assert_eq!(hello.session, "driver-probe");
         assert!(hello.granted.is_empty());
         assert_eq!(reply["environment"], mode);
+        assert_eq!(reply["timing"], timing);
         assert!(
             read_frame::<Value>(&mut client, MAX_REPLY_BYTES)
                 .expect("probe close")
@@ -81,6 +87,7 @@ fn exercise(mode: &str) {
         json!({"id":1,"op":"hello","version":1,"request":["inspect"]}),
     );
     assert_eq!(welcome["environment"], mode);
+    assert_eq!(welcome["timing"], timing);
     assert_eq!(welcome["granted"], json!(["inspect"]));
     assert!(!path.exists());
     let state = request(&mut client, json!({"id":2,"op":"desktop.snapshot"}));

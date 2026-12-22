@@ -34,6 +34,8 @@ impl Default for Limits {
 #[serde(deny_unknown_fields)]
 pub struct HelloRequest {
     pub version: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timing: Option<Timing>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub request: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -48,6 +50,7 @@ pub struct HelloRequest {
 pub struct Hello {
     pub version: u32,
     pub session: String,
+    pub timing: Timing,
     pub environment: Environment,
     pub isolation: Isolation,
     pub max_outcome_strength: OutcomeStrength,
@@ -79,6 +82,24 @@ pub enum Environment {
     Live,
     Offline,
     Isolated,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Timing {
+    Virtual,
+    Hybrid,
+    Realtime,
+}
+
+impl Timing {
+    pub fn supports(self, environment: Environment) -> bool {
+        match environment {
+            Environment::Offline => self == Self::Virtual,
+            Environment::Isolated => true,
+            Environment::Live => self == Self::Realtime,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

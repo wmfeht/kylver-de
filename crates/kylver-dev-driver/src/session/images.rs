@@ -250,6 +250,7 @@ impl Session {
                     };
                     let mut result = super::fields(image)?;
                     result["surface"] = json!(self.desktop.surface());
+                    result["virtual_ms"] = json!(self.desktop.now_ms);
                     if let Some(marks) = marks {
                         result["control_map"] = marks;
                     }

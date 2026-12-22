@@ -277,3 +277,49 @@ fn audio_action_and_wait_preserve_the_driver_observation_shapes() {
         assert_eq!(serde_json::to_value(result).expect("write action"), action);
     }
 }
+
+#[test]
+fn session_clock_modes_and_waits_respect_their_environment_and_budget() {
+    let isolated = Environment::Isolated;
+    let ceiling = OutcomeStrength::Committed;
+    for mode in ["virtual", "hybrid", "realtime"] {
+        let hello = json!({"id":1,"op":"hello","version":1,"timing":mode});
+        roundtrip(hello.clone(), isolated, ceiling);
+        assert_eq!(
+            decode(hello.clone(), Environment::Offline, ceiling).is_ok(),
+            mode == "virtual"
+        );
+        assert_eq!(
+            decode(hello, Environment::Live, ceiling).is_ok(),
+            mode == "realtime"
+        );
+    }
+    roundtrip(
+        json!({"id":2,"op":"ui.wait","until":{"surface":"w4","stable_ms":150},"timeout_ms":150}),
+        isolated,
+        ceiling,
+    );
+    let virtual_wait = json!({"id":3,"op":"ui.wait","until":{"virtual_ms":200}});
+    roundtrip(
+        virtual_wait.clone(),
+        Environment::Offline,
+        OutcomeStrength::RenderedOffline,
+    );
+    assert_eq!(
+        decode(virtual_wait, Environment::Live, ceiling),
+        Err(ErrorCode::Unsupported)
+    );
+    for invalid in [
+        json!({"id":1,"op":"hello","version":1,"timing":"frozen"}),
+        json!({"id":2,"op":"ui.wait","until":{"surface":"w4","stable_ms":0}}),
+        json!({"id":2,"op":"ui.wait","until":{"surface":"w4","stable_ms":15001}}),
+        json!({"id":2,"op":"ui.wait","until":{"surface":"w4","stable_ms":150},"timeout_ms":149}),
+        json!({"id":2,"op":"ui.wait","until":{"surface":"","stable_ms":150}}),
+        json!({"id":2,"op":"ui.wait","until":{"surface":"w4","virtual_ms":150}}),
+    ] {
+        assert_eq!(
+            decode(invalid, isolated, ceiling),
+            Err(ErrorCode::InvalidArgument)
+        );
+    }
+}

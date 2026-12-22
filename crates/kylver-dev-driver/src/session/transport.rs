@@ -10,7 +10,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, ensure};
 use kylver_protocol::automation::{
     Environment, FrameError, Hello, Isolation, Limits, MAX_REPLY_BYTES, MAX_REQUEST_BYTES,
-    OutcomeStrength, VERSION, read_frame, write_frame,
+    OutcomeStrength, Timing, VERSION, read_frame, write_frame,
 };
 use serde_json::{Value, json};
 
@@ -36,19 +36,19 @@ pub fn socket(path: &Path, host: Host) -> Result<()> {
             && metadata.mode() & 0o777 == 0o700,
         "socket requires a private 0700 directory"
     );
-    let (mut reader, first) = accept_session(path, matches!(host, Host::Isolated { .. }))?;
+    let (mut reader, first) = accept_session(path, &host)?;
     let mut client = reader.get_ref().try_clone()?;
     serve(&mut reader, &mut client, Some(first), host)
 }
 
-fn accept_session(path: &Path, isolated: bool) -> io::Result<(BufReader<UnixStream>, Frame)> {
+fn accept_session(path: &Path, host: &Host) -> io::Result<(BufReader<UnixStream>, Frame)> {
     let listener = UnixListener::bind(path)?;
     let original = fs::symlink_metadata(path)?;
     if !original.file_type().is_socket() {
         return Err(io::Error::other("socket path replaced during bind"));
     }
     let accepted = fs::set_permissions(path, Permissions::from_mode(0o600))
-        .and_then(|()| wait_for_session(&listener, isolated));
+        .and_then(|()| wait_for_session(&listener, host));
     if let Ok(current) = fs::symlink_metadata(path)
         && current.dev() == original.dev()
         && current.ino() == original.ino()
@@ -60,7 +60,7 @@ fn accept_session(path: &Path, isolated: bool) -> io::Result<(BufReader<UnixStre
 
 fn wait_for_session(
     listener: &UnixListener,
-    isolated: bool,
+    host: &Host,
 ) -> io::Result<(BufReader<UnixStream>, Frame)> {
     let probe = json!({"id":1,"op":"hello","version":VERSION,"client_name":"kylverctl doctor --automation"});
     loop {
@@ -77,15 +77,18 @@ fn wait_for_session(
             return Ok((reader, first));
         }
         // A diagnostic disconnect must not consume the fixture's single session.
-        let _ = write_frame(reader.get_mut(), &probe_reply(isolated), MAX_REPLY_BYTES);
+        let _ = write_frame(reader.get_mut(), &probe_reply(host), MAX_REPLY_BYTES);
     }
 }
 
-fn probe_reply(isolated: bool) -> kylver_protocol::automation::Reply {
-    let (environment, isolation) = if isolated {
-        (Environment::Isolated, Isolation::Isolated)
-    } else {
-        (Environment::Offline, Isolation::Offline)
+fn probe_reply(host: &Host) -> kylver_protocol::automation::Reply {
+    let (environment, isolation, timing) = match host {
+        Host::Isolated { app, .. } => (
+            Environment::Isolated,
+            Isolation::Isolated,
+            crate::isolated::Isolated::default_timing(app.is_some()),
+        ),
+        Host::Offline { .. } => (Environment::Offline, Isolation::Offline, Timing::Virtual),
     };
     reply(
         1.into(),
@@ -93,6 +96,7 @@ fn probe_reply(isolated: bool) -> kylver_protocol::automation::Reply {
             version: VERSION,
             session: "driver-probe".into(),
             environment,
+            timing,
             isolation,
             max_outcome_strength: OutcomeStrength::Accepted,
             limits: Limits::default(),

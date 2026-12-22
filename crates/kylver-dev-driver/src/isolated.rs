@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, ensure};
 use kylver_protocol::automation::{
     Environment, ErrorCode as Code, Hello, HelloRequest, Isolation, Limits, Operation as Op,
-    OutcomeStrength, VERSION,
+    OutcomeStrength, Timing, VERSION,
 };
 use kylver_protocol::ipc::{CompositorSnapshot, ControlRequest, ControlResponse, send_request};
 use serde::Deserialize;
@@ -28,6 +28,7 @@ use crate::session::App;
 type Response = std::result::Result<Value, Code>;
 
 pub(crate) struct Isolated {
+    timing: Timing,
     child: Child,
     app: Option<app::Application>,
     runtime: tempfile::TempDir,
@@ -94,7 +95,20 @@ fn launch_host(runtime: &Path, socket: &Path, display: &Path, app_mode: bool) ->
 }
 
 impl Isolated {
-    fn spawn(request: HelloRequest, count: usize, app: Option<App>) -> Result<Self> {
+    pub(crate) fn default_timing(has_app: bool) -> Timing {
+        if has_app {
+            Timing::Hybrid
+        } else {
+            Timing::Realtime
+        }
+    }
+
+    fn spawn(
+        request: HelloRequest,
+        count: usize,
+        app: Option<App>,
+        timing: Timing,
+    ) -> Result<Self> {
         let worker = env::var_os("XDG_RUNTIME_DIR").context("missing worker runtime")?;
         let runtime = tempfile::Builder::new()
             .prefix("compositor-")
@@ -125,6 +139,7 @@ impl Isolated {
                 .collect()
         };
         let mut session = Self {
+            timing,
             id,
             refs: observation::References::default(),
             child,
@@ -209,7 +224,16 @@ impl Isolated {
         if clients > 4 || (clients < 2 && app.is_none()) {
             return Err(Code::InvalidArgument);
         }
-        let session = Self::spawn(request, usize::from(clients), app).map_err(|err| {
+        let timing = request
+            .timing
+            .unwrap_or_else(|| Self::default_timing(app.is_some()));
+        if matches!(
+            (timing, app.is_some()),
+            (Timing::Virtual, true) | (Timing::Hybrid, false)
+        ) {
+            return Err(Code::Unsupported);
+        }
+        let session = Self::spawn(request, usize::from(clients), app, timing).map_err(|err| {
             eprintln!("isolated compositor: {err:#}");
             Code::Unavailable
         })?;
@@ -217,6 +241,7 @@ impl Isolated {
             version: VERSION,
             session: session.id.clone(),
             environment: Environment::Isolated,
+            timing: session.timing,
             isolation: Isolation::Isolated,
             max_outcome_strength: OutcomeStrength::Committed,
             limits: Limits::default(),

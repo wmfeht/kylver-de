@@ -199,19 +199,23 @@ impl Connection {
             return Err(ErrorCode::MalformedFrame);
         }
         if request.op == Operation::Hello && reply.ok {
-            self.negotiate(&reply)?;
+            self.negotiate(request, &reply)?;
             self.dry_run = request.args.get("dry_run") == Some(&Value::Bool(true));
         }
         Ok(reply)
     }
 
-    fn negotiate(&mut self, reply: &Reply) -> Result<(), ErrorCode> {
+    fn negotiate(&mut self, request: &Request, reply: &Reply) -> Result<(), ErrorCode> {
         let hello: Hello = serde_json::from_value(Value::Object(reply.fields.clone()))
             .map_err(|_| ErrorCode::MalformedFrame)?;
         if hello.version != VERSION {
             return Err(ErrorCode::UnsupportedVersion);
         }
-        if hello.session.is_empty()
+        if !hello.timing.supports(hello.environment)
+            || request.args.get("timing").is_some_and(|timing| {
+                !timing.is_null() && reply.fields.get("timing") != Some(timing)
+            })
+            || hello.session.is_empty()
             || hello.limits.max_reply_bytes == 0
             || hello.limits.max_request_bytes == 0
         {

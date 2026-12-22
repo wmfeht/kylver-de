@@ -44,7 +44,7 @@ fn line(input: &mut impl BufRead) -> Value {
 }
 
 fn hello() -> Value {
-    json!({"id":1,"ok":true,"version":1,"session":"s1","limits": Limits::default(),"environment":"live","isolation":"local-unconfined","max_outcome_strength":"accepted","granted":[],"expires_in_s":120,"delivery_modes":[]})
+    json!({"id":1,"ok":true,"version":1,"session":"s1","limits": Limits::default(),"environment":"live","timing":"realtime","isolation":"local-unconfined","max_outcome_strength":"accepted","granted":[],"expires_in_s":120,"delivery_modes":[]})
 }
 
 fn reply(socket: &mut BufReader<UnixStream>, reply: Value) {
@@ -486,6 +486,9 @@ fn doctor_distinguishes_a_listening_fixture_from_live_coverage() {
             welcome["environment"] = json!(mode);
             welcome["isolation"] = json!(mode);
             welcome["session"] = json!("driver-probe");
+            if welcome["environment"] == "offline" {
+                welcome["timing"] = json!("virtual");
+            }
             reply(socket, welcome);
             closed(socket);
         });
@@ -506,4 +509,35 @@ fn doctor_distinguishes_a_listening_fixture_from_live_coverage() {
         );
         assert!(report.get("automation").is_none());
     }
+}
+
+#[test]
+fn session_clock_refuses_a_handshake_that_silently_changes_timing() {
+    let (dir, server) = broker(|socket| {
+        assert_eq!(line(socket)["timing"], "hybrid");
+        let mut response = hello();
+        response["environment"] = json!("isolated");
+        response["isolation"] = json!("isolated");
+        reply(socket, response);
+        closed(socket);
+    });
+    let mut child = command(&dir.path().join("broker.sock"))
+        .args(["drive", "--stdio"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn");
+    writeln!(
+        child.stdin.take().expect("stdin"),
+        "{}",
+        json!({"id":1,"op":"hello","version":1,"timing":"hybrid"})
+    )
+    .expect("write");
+    let out = child.wait_with_output().expect("wait");
+    assert!(!out.status.success());
+    assert_eq!(
+        line(&mut &out.stdout[..])["error"]["code"],
+        "malformed_frame"
+    );
+    server.join().expect("server");
 }

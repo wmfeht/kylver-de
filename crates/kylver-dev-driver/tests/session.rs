@@ -39,6 +39,7 @@ impl Client {
         let hello = client
             .send(json!({"id":1,"op":"hello","version":1,"request":grants,"dry_run":dry_run}));
         assert_eq!(hello["environment"], "offline", "{hello}");
+        assert_eq!(hello["timing"], "virtual");
         (client, hello)
     }
 
@@ -839,4 +840,47 @@ fn harness_replay_distinguishes_intercepted_actions_from_observed_changes() {
     assert_eq!(muted["changes"], json!({}));
     assert_eq!(muted["default_output"]["muted"], false);
     assert_eq!(reply["trace"][3]["effects"], json!([]));
+}
+
+#[test]
+fn session_clock_virtual_waits_are_repeatable_and_use_absolute_time() {
+    let mut samples = Vec::new();
+    for _ in 0..2 {
+        let mut client = Client::open(&["inspect", "capture"], false);
+        let start = client.send(json!({"id":2,"op":"desktop.snapshot"}));
+        let now = start["virtual_ms"].as_u64().expect("virtual time");
+        let advance = json!({"id":3,"op":"ui.wait","until":{"virtual_ms":now+33}});
+        let next = client.send(advance.clone());
+        assert_eq!(next["virtual_ms"], now + 33, "{next}");
+        assert_eq!(client.send(advance), next);
+        let stable=client.send(json!({"id":4,"op":"ui.wait","until":{"surface":"bar","stable_ms":150},"timeout_ms":500}));
+        assert_eq!(stable["ok"], true, "{stable}");
+        assert!(stable["virtual_ms"].as_u64().expect("time") >= now + 183);
+        let shot=client.send(json!({"id":5,"op":"ui.screenshot","surface":"bar","delivery":"inline","region_px":[0,0,150,20]}));
+        assert_eq!(shot["virtual_ms"], stable["virtual_ms"], "{shot}");
+        assert!(shot["image"]["data"].is_string());
+        samples.push((stable["virtual_ms"].clone(), shot["image"]["data"].clone()));
+    }
+    assert_eq!(samples[0], samples[1]);
+}
+
+#[test]
+fn session_clock_virtual_wait_rejects_unreachable_targets_without_advancing() {
+    let mut client = Client::open(&["inspect"], false);
+    let start = client.send(json!({"id":2,"op":"desktop.snapshot"}));
+    let now = start["virtual_ms"].as_u64().expect("virtual time");
+    for (until, code) in [
+        (json!({"virtual_ms":now-1}), "invalid_argument"),
+        (json!({"virtual_ms":u64::MAX}), "timeout"),
+        (json!({"virtual_ms":now+21}), "timeout"),
+        (json!({"surface":"missing","stable_ms":20}), "stale_target"),
+        (json!({"surface":"bar","stable_ms":21}), "invalid_argument"),
+    ] {
+        let result = client.send(json!({"id":3,"op":"ui.wait","until":until,"timeout_ms":20}));
+        assert_eq!(result["error"]["code"], code, "{result}");
+    }
+    assert_eq!(client.send(json!({"id":2,"op":"desktop.snapshot"})), start);
+    let mut denied = Client::open(&["capture"], false);
+    let result = denied.send(json!({"id":4,"op":"ui.wait","until":{"virtual_ms":now+1}}));
+    assert_eq!(result["error"]["code"], "denied");
 }

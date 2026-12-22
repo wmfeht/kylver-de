@@ -127,11 +127,14 @@ impl Command {
         let limits = Limits::default();
         match self {
             Self::Hello(hello) if hello.version != VERSION => Err(ErrorCode::UnsupportedVersion),
+            Self::Hello(hello) if hello.timing.is_some_and(|mode| !mode.supports(environment)) => {
+                Err(ErrorCode::Unsupported)
+            }
             Self::Hello(_) | Self::DoctorAutomation(_) => Ok(()),
             Self::DesktopSnapshot(cmd) => cmd.validate(),
             Self::UiInspect(cmd) => cmd.validate(),
             Self::UiFind(cmd) => cmd.validate(environment),
-            Self::UiWait(cmd) => cmd.validate(&limits),
+            Self::UiWait(cmd) => cmd.validate(&limits, environment),
             Self::UiAct(cmd) => cmd.validate(&limits, environment),
             Self::InputPerform(cmd) => cmd.validate(&limits, environment),
             Self::WindowManage(cmd) => cmd.validate(&limits, environment),

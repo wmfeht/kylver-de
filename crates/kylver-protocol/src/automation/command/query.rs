@@ -152,6 +152,13 @@ pub enum Predicate {
         target: String,
         muted: bool,
     },
+    Virtual {
+        virtual_ms: u64,
+    },
+    Surface {
+        surface: String,
+        stable_ms: u64,
+    },
     Scene {
         settled: bool,
     },
@@ -166,8 +173,12 @@ pub enum Predicate {
 }
 
 impl Predicate {
-    pub(super) fn is_valid(&self) -> bool {
+    pub(super) fn is_valid(&self, timeout_ms: u64) -> bool {
         match self {
+            Self::Virtual { .. } => true,
+            Self::Surface { surface, stable_ms } => {
+                valid_id(surface) && (1..=timeout_ms).contains(stable_ms)
+            }
             Self::Audio { target, .. } | Self::Revision { target, .. } => valid_id(target),
             Self::Scene { settled } => *settled,
             Self::Focus { focused_window } => valid_id(focused_window),
@@ -187,11 +198,16 @@ pub struct Wait {
 }
 
 impl Wait {
-    pub(super) fn validate(&self, limits: &Limits) -> Result<(), ErrorCode> {
+    pub fn validate(&self, limits: &Limits, environment: Environment) -> Result<(), ErrorCode> {
         check(self.until.is_some() || self.request_id.is_some())?;
+        if matches!(self.until, Some(Predicate::Virtual { .. })) && environment == Environment::Live
+        {
+            return Err(ErrorCode::Unsupported);
+        }
+        let timeout = self.timeout_ms.unwrap_or(limits.max_wait_ms);
         check(
             self.request_id.as_deref().is_none_or(valid_id)
-                && self.until.as_ref().is_none_or(Predicate::is_valid)
+                && self.until.as_ref().is_none_or(|p| p.is_valid(timeout))
                 && self.timeout_ms.is_none_or(|ms| ms <= limits.max_wait_ms),
         )
     }
