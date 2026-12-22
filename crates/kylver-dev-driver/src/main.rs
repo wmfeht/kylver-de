@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::Parser;
-use kylver_dev_driver::{isolation, scenario};
+use kylver_dev_driver::{isolation, scenario, session};
 
 #[derive(Parser)]
 struct Options {
@@ -14,8 +14,17 @@ struct Options {
     select: Option<String>,
     #[arg(long, conflicts_with_all=["list","files","select","socket"])]
     stdio: bool,
-    #[arg(long,conflicts_with_all=["list","select","files"],help="Start a private headless compositor with two disposable clients")]
+    #[arg(long,conflicts_with_all=["list","select","files"],help="Start a private headless compositor with disposable Wayland clients")]
     isolated: bool,
+    #[arg(
+        long,
+        requires = "isolated",
+        conflicts_with_all = ["check_views", "decisions_socket", "list", "select", "files"],
+        value_parser = clap::value_parser!(u8).range(2..=4),
+        default_value_t = 2,
+        help = "Number of disposable Wayland clients for --isolated (2 to 4)"
+    )]
+    clients: u8,
     #[arg(long, conflicts_with_all=["list","files","select"])]
     socket: Option<PathBuf>,
     #[arg(long, conflicts_with_all=["isolated", "check_views", "list", "files", "select"],
@@ -34,15 +43,20 @@ struct Options {
 fn main() -> Result<()> {
     let options = Options::parse();
     isolation::run(|| {
+        let host = if options.isolated {
+            session::Host::Isolated {
+                clients: options.clients,
+            }
+        } else {
+            session::Host::Offline {
+                decisions_socket: options.decisions_socket,
+            }
+        };
         if options.stdio {
-            return kylver_dev_driver::session::stdio(options.isolated, options.decisions_socket);
+            return session::stdio(host);
         }
         if let Some(path) = &options.socket {
-            return kylver_dev_driver::session::socket(
-                path,
-                options.isolated,
-                options.decisions_socket,
-            );
+            return session::socket(path, host);
         }
         if options.check_views {
             println!("{}", kylver_dev_driver::views::check()?);

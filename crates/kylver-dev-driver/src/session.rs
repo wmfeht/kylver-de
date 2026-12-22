@@ -163,11 +163,13 @@ impl Session {
     }
 }
 
+pub enum Host {
+    Isolated { clients: u8 },
+    Offline { decisions_socket: Option<PathBuf> },
+}
+
 enum Connection {
-    Waiting {
-        isolated: bool,
-        decisions_socket: Option<PathBuf>,
-    },
+    Waiting(Host),
     Offline(Box<Session>),
     Isolated(Box<crate::isolated::Isolated>),
 }
@@ -184,19 +186,13 @@ impl Connection {
         };
         let args = Value::Object(request.args);
         let result = match (&mut *self, request.op) {
-            (
-                Self::Waiting {
-                    isolated,
-                    decisions_socket,
-                },
-                Op::Hello,
-            ) => Self::open(*isolated, decisions_socket.as_deref(), args).map(
-                |(connection, welcome)| {
+            (Self::Waiting(host), Op::Hello) => {
+                Self::open(host, args).map(|(connection, welcome)| {
                     *self = connection;
                     welcome
-                },
-            ),
-            (Self::Waiting { .. }, _) | (_, Op::Hello) => Err(Code::Denied),
+                })
+            }
+            (Self::Waiting(_), _) | (_, Op::Hello) => Err(Code::Denied),
             (Self::Offline(session), op @ (Op::UiAct | Op::InputPerform | Op::Sequence)) => {
                 return session.mutate(id, op, args);
             }
@@ -209,14 +205,17 @@ impl Connection {
         reply(id, result)
     }
 
-    fn open(isolated: bool, socket: Option<&Path>, args: Value) -> Result<(Self, Value), Code> {
+    fn open(host: &Host, args: Value) -> Result<(Self, Value), Code> {
         let request = HelloRequest::deserialize(args).map_err(|_| Code::InvalidArgument)?;
-        if isolated {
-            let (session, welcome) = crate::isolated::Isolated::open(request)?;
-            Ok((Self::Isolated(Box::new(session)), welcome))
-        } else {
-            let (session, welcome) = Session::open(request, socket)?;
-            Ok((Self::Offline(Box::new(session)), welcome))
+        match host {
+            Host::Isolated { clients } => {
+                let (session, welcome) = crate::isolated::Isolated::open(request, *clients)?;
+                Ok((Self::Isolated(Box::new(session)), welcome))
+            }
+            Host::Offline { decisions_socket } => {
+                let (session, welcome) = Session::open(request, decisions_socket.as_deref())?;
+                Ok((Self::Offline(Box::new(session)), welcome))
+            }
         }
     }
 }
