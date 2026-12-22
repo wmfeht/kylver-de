@@ -7,7 +7,7 @@ pub(super) struct DispatchHarness {
     pub(super) registry: wl_registry::WlRegistry,
     pub(super) queue: EventQueue<WaylandShellState>,
     pub(super) conn: Connection,
-    _server: UnixStream,
+    server: UnixStream,
 }
 
 impl DispatchHarness {
@@ -22,8 +22,23 @@ impl DispatchHarness {
             registry,
             queue,
             conn,
-            _server: server,
+            server,
         }
+    }
+
+    pub(super) fn drain_requests(&mut self) -> Vec<u8> {
+        use std::io::{ErrorKind, Read};
+        self.conn.flush().expect("flush requests");
+        self.server
+            .set_nonblocking(true)
+            .expect("nonblocking reader");
+        let mut bytes = Vec::new();
+        let err = self
+            .server
+            .read_to_end(&mut bytes)
+            .expect_err("open connection");
+        assert_eq!(err.kind(), ErrorKind::WouldBlock);
+        bytes
     }
 
     pub(super) fn dispatch<P: Proxy>(&mut self, proxy: &P, event: P::Event)

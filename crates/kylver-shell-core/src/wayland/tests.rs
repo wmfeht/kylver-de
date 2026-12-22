@@ -855,3 +855,33 @@ fn shell_command_fd_dispatches_only_valid_arguments() {
         assert!(h.state.events.is_empty());
     }
 }
+
+#[test]
+fn shell_command_fd_replies_with_failure_for_unpaired_surrogate() {
+    use kylver_protocol::wayland::command::seal_args;
+
+    let mut h = DispatchHarness::new();
+    h.global(1, "kylver_shell_manager_v1", 11);
+    let manager = h.state.manager.clone().expect("bound shell manager");
+    h.drain_requests();
+    let (file, byte_size) = seal_args(r#"["\uD800"]"#).expect("seal malformed arguments");
+    h.dispatch(
+        &manager,
+        kylver_shell_manager_v1::Event::ShellCommandFd {
+            seq: 7,
+            target: "test".into(),
+            action: "send".into(),
+            memfd: file.into(),
+            byte_size,
+        },
+    );
+    assert!(h.state.events.is_empty());
+    let reply = h.drain_requests();
+    assert!(!reply.is_empty());
+    manager.shell_reply(
+        7,
+        0,
+        r#"{"error":"invalid shell_command_fd payload"}"#.into(),
+    );
+    assert_eq!(reply, h.drain_requests());
+}

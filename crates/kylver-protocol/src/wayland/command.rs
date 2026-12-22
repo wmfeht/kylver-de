@@ -48,14 +48,13 @@ pub fn read_args(memfd: OwnedFd, byte_size: u32) -> io::Result<String> {
     let mut bytes = vec![0; size];
     file.read_exact_at(&mut bytes, 0)?;
     let args = String::from_utf8(bytes).map_err(Error::other)?;
-    if !args.trim_start().starts_with(['[', '{']) {
-        return Err(Error::new(
+    match serde_json::from_str(&args).map_err(Error::other)? {
+        serde_json::Value::Array(_) | serde_json::Value::Object(_) => Ok(args),
+        _ => Err(Error::new(
             ErrorKind::InvalidData,
             "expected shell command array or object",
-        ));
+        )),
     }
-    serde_json::from_str::<serde::de::IgnoredAny>(&args).map_err(Error::other)?;
-    Ok(args)
 }
 
 #[cfg(test)]
@@ -87,7 +86,14 @@ mod tests {
 
     #[test]
     fn shell_command_fd_rejects_malformed_args() {
-        for args in ["[", "[]null", "true", r#""text""#] {
+        for args in [
+            "[",
+            "[]null",
+            "true",
+            r#""text""#,
+            r#"["\uD800"]"#,
+            "[1e999]",
+        ] {
             let (file, size) = seal_args(args).expect("seal malformed arguments");
             assert!(read_args(file.into(), size).is_err());
         }
