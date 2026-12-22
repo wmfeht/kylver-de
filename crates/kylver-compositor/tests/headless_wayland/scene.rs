@@ -235,3 +235,81 @@ fn scene_tracks_popup_buffer_transitions_after_geometry_commit() {
     w.destroy();
     harness.handle.stop().expect("shutdown");
 }
+
+#[test]
+fn targeted_input_revalidates_before_sending_complete_taps() {
+    use wl_keyboard::KeyState::{Pressed, Released};
+    let harness = TestHarness::start_with_control(Size::new(1200, 800));
+    let handle = &harness.handle;
+    let mut clients = [harness.connect(), harness.connect()];
+    for client in &mut clients {
+        client.bind_keyboard("bind keyboard");
+        client.sync("wl_keyboard bound");
+    }
+    let windows = [clients[0].map(1), clients[1].map(2)];
+    let mapped = settled(handle, &mut clients, &windows);
+    let id = mapped.focused_window_id.expect("focused window");
+    let other = mapped
+        .windows
+        .iter()
+        .find(|w| w.id != id)
+        .expect("second window")
+        .id;
+    let rev = mapped.structural_revision;
+    let deliver = |target, revision, dry_run, keys| {
+        handle
+            .send_window_keys(WindowId(target), revision, dry_run, keys)
+            .expect("targeted batch")
+    };
+    let batch = vec![(30, true), (57, false), (28, false)];
+    assert!(!deliver(other, rev, false, batch.clone()));
+    assert!(!deliver(id, rev + 1, false, batch.clone()));
+    assert!(!deliver(id, rev, false, vec![(30, false), (125, false)]));
+    assert!(deliver(id, rev, true, batch.clone()), "{mapped:?}");
+    for client in &mut clients {
+        client.sync("after refusals and rehearsal");
+        assert!(client.state.keyboard_events.is_empty());
+    }
+    assert!(deliver(id, rev, false, batch.clone()));
+    let mut recipients = 0;
+    for client in &mut clients {
+        client.sync("after targeted delivery");
+        if client.state.keyboard_entered {
+            recipients += 1;
+            assert_eq!(
+                client.state.keyboard_events,
+                [
+                    (42, Pressed),
+                    (30, Pressed),
+                    (30, Released),
+                    (42, Released),
+                    (57, Pressed),
+                    (57, Released),
+                    (28, Pressed),
+                    (28, Released)
+                ]
+            );
+            assert_eq!(client.state.keyboard_modifiers.last(), Some(&(0, 0, 0, 0)));
+        } else {
+            assert!(client.state.keyboard_events.is_empty());
+        }
+        client.state.keyboard_events.clear();
+    }
+    assert_eq!(recipients, 1);
+    request(
+        handle,
+        ControlRequest::Overview {
+            action: OverviewAction::Open,
+        },
+    );
+    let overview = settled(handle, &mut clients, &windows);
+    assert!(!deliver(id, overview.structural_revision, false, batch));
+    for client in &mut clients {
+        client.sync("after overview refusal");
+        assert!(client.state.keyboard_events.is_empty());
+    }
+    for window in windows {
+        window.destroy();
+    }
+    harness.handle.stop().expect("shutdown");
+}
