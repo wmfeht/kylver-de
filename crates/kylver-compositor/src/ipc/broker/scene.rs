@@ -22,6 +22,7 @@ const MAX_CLIENTS: usize = 4;
 fn inspectable_panel(state: &KylverState, id: PanelId) -> Option<&ShellPanelRecord> {
     let panel = state.shell.panel(id)?;
     if !panel.visible
+        || panel.pending_commit.is_some()
         || panel.protection.blocked()
         || !panel.surface.is_alive()
         || !panel.resource.is_alive()

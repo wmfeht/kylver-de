@@ -11,6 +11,7 @@ use kylver_protocol::automation::{read_frame, write_frame};
 use kylver_protocol::ipc::broker::scene::{
     Event, FRAME_BYTES, HANDSHAKE, InspectPanel, VERSION, path,
 };
+use kylver_protocol::wayland::client::kylver_shell_panel_v1::KylverShellPanelV1;
 use smithay::reexports::wayland_server::{Display, Resource};
 use wayland_client::{Connection, EventQueue};
 
@@ -23,6 +24,7 @@ struct Scene {
     state: KylverState,
     display: Display<KylverState>,
     shell: (Connection, EventQueue<HdrShellClient>, HdrShellClient),
+    bar: KylverShellPanelV1,
     scope: InspectPanel,
 }
 
@@ -44,15 +46,15 @@ impl Scene {
         let (dir, mut display, mut state, ..) = make_hdr_state("broker-scene");
         let server = trusted_server(dir.path());
         let (conn, mut queue, mut client) = connect_client(&mut display, &mut state, 10);
-        let panel = mount_panel(
+        let bar = mount_panel(
             &client,
             &queue.handle(),
             "bar",
             PanelRole::Bar,
             PanelLayer::Bar,
         );
-        panel.set_geometry(12, 34, 320, 30);
-        panel.set_visible(1);
+        bar.set_geometry(12, 34, 320, 30);
+        bar.set_visible(1);
         pump(
             (&mut display, &mut state),
             (&conn, &mut queue, &mut client),
@@ -74,8 +76,19 @@ impl Scene {
             state,
             display,
             shell: (conn, queue, client),
+            bar,
             scope,
         }
+    }
+
+    fn commit_bar(&mut self, seq: u32) {
+        self.bar.commit_frame(0, seq, 0, 0, 0, 2048, 128, 0, 255, 0);
+        let (conn, queue, client) = &mut self.shell;
+        pump(
+            (&mut self.display, &mut self.state),
+            (conn, queue, client),
+            4,
+        );
     }
 
     fn panel_mut(&mut self) -> &mut crate::shell_protocol::ShellPanelRecord {
@@ -185,9 +198,9 @@ fn broker_scene_requires_an_exact_single_use_panel_lease() {
 fn broker_scene_revokes_on_frame_or_geometry_change_without_structural_change() {
     let mut scene = Scene::new();
     let revision = scene.state.structural_revision;
-    scene.panel_mut().last_frame_seq = Some(3);
+    scene.commit_bar(3);
     let peer = scene.subscribe();
-    scene.panel_mut().last_frame_seq = Some(4);
+    scene.commit_bar(4);
     scene.poll();
     revoked(peer);
 
@@ -196,6 +209,32 @@ fn broker_scene_revokes_on_frame_or_geometry_change_without_structural_change() 
     scene.poll();
     revoked(peer);
     assert_eq!(scene.state.structural_revision, revision);
+}
+
+#[test]
+fn broker_scene_refuses_pending_replacements_before_renderer_ingestion() {
+    let mut scene = Scene::new();
+    scene.commit_bar(1);
+    let peer = scene.subscribe();
+    scene.state.track_renderer_buffers = true;
+    scene.commit_bar(2);
+    let panel = scene.panel_mut();
+    assert_eq!(panel.last_frame_seq, Some(1));
+    assert_eq!(panel.pending_commit.map(|meta| meta.frame_seq), Some(2));
+    scene.poll();
+    revoked(peer);
+
+    scene.grant();
+    revoked(scene.inspect(scene.scope));
+
+    scene.state.track_renderer_buffers = false;
+    scene.commit_bar(3);
+    scene.grant();
+    let peer = scene.inspect(scene.scope);
+    let Event::Panel(panel) = event(&peer) else {
+        panic!("no committed scene");
+    };
+    assert_eq!(panel.last_frame_seq, Some(3));
 }
 
 #[test]
