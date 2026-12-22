@@ -248,3 +248,49 @@ fn negative_and_zero_size_wl_region_does_not_panic_compositor() {
     session.try_roundtrip();
     harness.handle.stop().expect("clean shutdown");
 }
+
+#[test]
+fn oversized_input_region_only_blocks_targeted_clicks() {
+    let harness = TestHarness::start_virtual(Size::new(1000, 600));
+    let handle = &harness.handle;
+    let mut session = harness.connect();
+    let win = session.map(1);
+    session.sync("map");
+    handle.advance_animations(1500).expect("settle");
+    let id = handle.window_poses().expect("poses")[0].id;
+    let compositor = session.state.compositor.as_ref().expect("wl_compositor");
+    let region = compositor.create_region(&session.qh, ());
+    for x in 0..256 {
+        region.add(x, 0, 1, 600);
+    }
+    for allowed in [true, false] {
+        if !allowed {
+            region.add(256, 0, 1, 600);
+        }
+        win.surface.set_input_region(Some(&region));
+        win.surface.commit();
+        session.sync("commit input region");
+        let revision = handle
+            .compositor_snapshot()
+            .expect("scene")
+            .structural_revision;
+        let frame = handle.sample_window(id).expect("sample").expect("frame");
+        let (captured, pixels) = handle
+            .capture_window(id, revision)
+            .expect("capture")
+            .expect("image");
+        assert_eq!(frame, captured);
+        assert_eq!(pixels.dimensions(), (4, 4));
+        assert_eq!(handle.sample_window(id).expect("sample again"), Some(frame));
+        assert_eq!(
+            handle
+                .click_window_pixel(id, revision, true, frame, [2, 2])
+                .expect("rehearse click"),
+            Some(allowed)
+        );
+    }
+    region.destroy();
+    win.destroy();
+    session.try_roundtrip();
+    harness.handle.stop().expect("clean shutdown");
+}

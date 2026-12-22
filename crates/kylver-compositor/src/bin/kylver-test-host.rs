@@ -30,9 +30,23 @@ struct Batch {
 #[serde(untagged, deny_unknown_fields)]
 enum Request {
     Keys(Batch),
-    Advance { advance_ms: u64 },
-    Sample { sample: u64 },
-    Capture { capture: u64, revision: u64 },
+    Click {
+        window: u64,
+        revision: u64,
+        dry_run: bool,
+        frame_id: u64,
+        point: [u32; 2],
+    },
+    Advance {
+        advance_ms: u64,
+    },
+    Sample {
+        sample: u64,
+    },
+    Capture {
+        capture: u64,
+        revision: u64,
+    },
 }
 
 fn launch() -> Result<HeadlessHandle> {
@@ -102,6 +116,27 @@ fn serve(host: &HeadlessHandle) -> Result<()> {
                     continue;
                 }
                 false
+            }
+            Ok(Some(Request::Click {
+                window,
+                revision,
+                dry_run,
+                frame_id,
+                point,
+            })) => {
+                match host.click_window_pixel(
+                    WindowId(window),
+                    revision,
+                    dry_run,
+                    frame_id,
+                    point,
+                )? {
+                    Some(accepted) => accepted,
+                    None => {
+                        write_frame(&mut output, &json!({"status":"stale"}), 128)?;
+                        continue;
+                    }
+                }
             }
             Ok(Some(Request::Keys(batch))) => host.send_window_keys(
                 WindowId(batch.window),

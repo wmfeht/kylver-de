@@ -152,35 +152,72 @@ impl Isolated {
         let window = self.app.as_ref().ok_or(Code::Denied)?.window_id();
         self.with_history(Op::InputPerform, args, |session, args| {
             let cmd = decode(args)?;
-            session.type_input(window, cmd)
+            session.deliver_input(window, cmd)
         })
     }
 
-    fn type_input(&mut self, window: u64, cmd: Mutation<Input>) -> Response {
-        if cmd.observe_after == After::Desktop {
-            self.require("inspect")?;
-        }
-        let input = cmd.operation;
-        let Recipient::Control(TargetRef::Bound { target }) = input.recipient else {
-            return Err(Code::Unsupported);
+    fn prepare_input(
+        &mut self,
+        window: u64,
+        input: Input,
+        dry_run: bool,
+    ) -> Result<(String, Batch), Code> {
+        let (target, capture_revision, payload) = match input.recipient {
+            Recipient::Control(TargetRef::Bound { target }) => {
+                if self.refs.resolve_window(&self.id, &target)? != window {
+                    return Err(Code::Denied);
+                }
+                (
+                    target,
+                    None,
+                    Payload::Keys {
+                        keys: taps(&input.events)?,
+                    },
+                )
+            }
+            Recipient::Image { capture } => {
+                self.require("inspect")?;
+                self.require("capture")?;
+                let [Event::ClickPx { click_px }] = input.events.as_slice() else {
+                    return Err(Code::Unsupported);
+                };
+                let (revision, frame_id, point) = self.images.window_point(&capture, *click_px)?;
+                (
+                    self.window(window),
+                    Some(revision),
+                    Payload::Click { frame_id, point },
+                )
+            }
+            _ => return Err(Code::Unsupported),
         };
-        if self.refs.resolve_window(&self.id, &target)? != window {
-            return Err(Code::Denied);
-        }
         if input.expect_focus.is_some_and(|name| name != target) {
             return Err(Code::Blocked);
         }
-        let keys = taps(&input.events)?;
         let scene = self.snapshot()?;
         guard(&scene, window, input.expected_revision)?;
+        let revision = scene.structural_revision;
+        if capture_revision.is_some_and(|expected| expected != revision) {
+            return Err(Code::StaleFrame);
+        }
+        Ok((
+            target,
+            Batch {
+                window,
+                revision,
+                dry_run,
+                payload,
+            },
+        ))
+    }
+
+    fn deliver_input(&mut self, window: u64, cmd: Mutation<Input>) -> Response {
+        if cmd.observe_after == After::Desktop {
+            self.require("inspect")?;
+        }
         let dry_run = self.dry_run || cmd.dry_run;
-        let batch = Batch {
-            window,
-            revision: scene.structural_revision,
-            dry_run,
-            keys,
-        };
+        let (target, batch) = self.prepare_input(window, cmd.operation, dry_run)?;
         let status = match submit(&mut self.child, &batch)? {
+            Some(Answer::Stale {}) => return Err(Code::StaleFrame),
             Some(Answer::Blocked {}) => return Err(Code::Blocked),
             Some(Answer::Accepted {}) if dry_run => "rehearsed",
             Some(Answer::Accepted {}) => "accepted",
@@ -202,13 +239,22 @@ struct Batch {
     window: u64,
     revision: u64,
     dry_run: bool,
-    keys: Vec<Tap>,
+    #[serde(flatten)]
+    payload: Payload,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Payload {
+    Keys { keys: Vec<Tap> },
+    Click { frame_id: u64, point: [u32; 2] },
 }
 
 #[derive(Debug, PartialEq, Deserialize)]
 #[serde(tag = "status", rename_all = "lowercase", deny_unknown_fields)]
 enum Answer {
     Accepted {},
+    Stale {},
     Blocked {},
 }
 
@@ -479,7 +525,9 @@ mod tests {
             window: 7,
             revision: 2,
             dry_run: true,
-            keys: vec![(30, Some(Modifier::Shift))],
+            payload: Payload::Keys {
+                keys: vec![(30, Some(Modifier::Shift))],
+            },
         };
         let results = (0..4)
             .map(|_| submit(&mut child, &batch))
