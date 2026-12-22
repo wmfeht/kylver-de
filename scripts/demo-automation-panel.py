@@ -14,6 +14,10 @@ ROOT = Path(__file__).resolve().parent
 CLI = ROOT / "bin/kylverctl"
 BROKER = ROOT / "run/kylver-broker.sock"
 PROMPT = {"id": 2, "op": "ui.inspect", "scope": "status_bar"}
+COMMITTED = "Protected status bar prompt committed"
+STOPPED = "STOP badge stopped by user"
+DRM_MARKER = "PANEL_DRM "
+DISPLAY_FIELDS = {"name", "x", "y", "width", "height", "scale_120", "transform"}
 PRESENTED = "STOP badge presented on all enabled outputs"
 
 
@@ -24,6 +28,117 @@ def check(condition, message):
 
 def host_log():
     return (ROOT / "host.log").read_text(errors="replace")
+
+
+def drm_layout(bar_output):
+    monitors = subprocess.check_output(
+        [CLI, "--socket", ROOT / "run/control.sock", "--json", "monitor", "list"], timeout=3
+    )
+    layout = {}
+    for output in json.loads(monitors)["data"]:
+        if not output["enabled"]:
+            continue
+        name = output["name"]
+        check(isinstance(name, str) and re.fullmatch(r"[\w.:-]+", name, re.ASCII)
+              and not output.get("mirror_of") and name not in layout,
+              "DRM requires independent outputs with distinct names.")
+        layout[name] = {k: output[k] for k in DISPLAY_FIELDS}
+    check(bar_output in layout, "Test bar is missing from the DRM layout.")
+    return layout
+
+
+def unique_fields(pairs):
+    fields = dict(pairs)
+    check(len(fields) == len(pairs), "Duplicate field in DRM receipt.")
+    return fields
+
+
+def drm_events(log):
+    events = []
+    for line in log.splitlines(keepends=True):
+        if DRM_MARKER not in line:
+            continue
+        message = re.fullmatch(r"\S+ +INFO kylver_compositor(?:::\w+)*: PANEL_DRM (.+)\n", line)
+        check(message, "Malformed DRM receipt line.")
+        try:
+            event = json.loads(message[1], object_pairs_hook=unique_fields)
+        except ValueError:
+            raise SystemExit("Invalid DRM receipt JSON.") from None
+        check(isinstance(event, dict) and type(event.get("epoch")) is int
+              and 0 < event["epoch"] < 2**64, "Invalid DRM receipt epoch.")
+        events.append(event)
+    return events
+
+
+def drm_outputs(records, layout):
+    check(isinstance(records, list) and len(records) == len(layout), "Incomplete DRM output list.")
+    outputs = {}
+    for record in records:
+        check(isinstance(record, dict) and record.keys() == DISPLAY_FIELDS | {"id"}
+              and isinstance(record["name"], str)
+              and all(type(v) is int for k, v in record.items() if k != "name")
+              and 0 < record["id"] < 2**32 and record["id"] not in outputs,
+              "Invalid or duplicate DRM output record.")
+        check(layout.get(record["name"]) == {k: record[k] for k in DISPLAY_FIELDS},
+              "DRM receipt disagrees with the active display configuration.")
+        outputs[record["id"]] = record
+    check({o["name"] for o in outputs.values()} == layout.keys(), "Missing or duplicate DRM display.")
+    return outputs
+
+
+def presentation(log, layout):
+    events = drm_events(log)
+    check(log.count(COMMITTED) == 1 and len(events) == 1
+          and events[0].keys() == {"event", "epoch", "outputs"}
+          and events[0]["event"] == "presented" and 0 <= log.find(COMMITTED) < log.find(DRM_MARKER)
+          and STOPPED not in log, "Expected one DRM presentation after the protected prompt.")
+    event = events[0]
+    drm_outputs(event["outputs"], layout)
+    return event
+
+
+def stop_trigger(log, backend):
+    triggers = re.findall(r'STOP badge stopped by user trigger="(click|Escape|Super\+Escape)"$', log, re.M)
+    check(len(triggers) == log.count(STOPPED) == 1, "Expected one explicit STOP during the wait.")
+    check(backend != "drm" or triggers[0] != "Escape", "DRM requires Super+Escape or a primary click.")
+    return triggers[0]
+
+
+def verify_clear(log, shown, trigger, layout):
+    events = drm_events(log)
+    clicked = trigger == "click"
+    check(len(events) == (3 if clicked else 2) and events[0] == shown,
+          "Unexpected DRM receipt sequence.")
+    if trigger:
+        check(stop_trigger(log, "drm") == trigger
+              and log.find(DRM_MARKER) < log.find(STOPPED) < log.rfind(DRM_MARKER),
+              "STOP trigger outside the verified DRM presentation.")
+    else:
+        check(STOPPED not in log, "Unexpected STOP during an approved read.")
+    outputs = drm_outputs(shown["outputs"], layout)
+    clear = events[-1]
+    check(clear.keys() == shown.keys() and clear["event"] == "cleared"
+          and clear["epoch"] == shown["epoch"] and drm_outputs(clear["outputs"], layout) == outputs,
+          "Missing or stale DRM clearance.")
+    if clicked:
+        click = events[1]
+        check(click.keys() == {"event", "epoch", "id"} and click["event"] == "click"
+              and click["epoch"] == shown["epoch"] and type(click["id"]) is int
+              and click["id"] in outputs, "Missing or invalid DRM click target.")
+        print("STOP clicked on", outputs[click["id"]]["name"])
+    print("DRM badge cleared on all presented displays for epoch", shown["epoch"])
+
+
+def await_clear(shown, trigger, layout):
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline:
+        log = host_log()
+        if log.count(DRM_MARKER) >= (3 if trigger == "click" else 2):
+            time.sleep(1)
+            verify_clear(host_log(), shown, trigger, layout)
+            return
+        time.sleep(0.05)
+    raise SystemExit("Timed out waiting for DRM STOP clearance.")
 
 
 def ready():
@@ -86,7 +201,7 @@ def denied(reply, mutation=False):
           f"Expected a refusal without data for request {reply['id']}.")
 
 
-def prompt(client, stream, mode):
+def prompt(client, stream, mode, backend):
     instructions = {
         "allow": "Click Allow for 10 seconds and keep the nested window focused.",
         "deny": "Press Escape to deny the request.",
@@ -96,13 +211,13 @@ def prompt(client, stream, mode):
     started = time.monotonic()
     send(stream, PROMPT)
     while not select.select([client], [], [], 0.05)[0]:
-        if not ready() and "Protected status bar prompt committed" in host_log():
+        if not ready() and COMMITTED in host_log():
             break
         check(time.monotonic() - started < 5, "The protected prompt did not appear.")
     else:
-        raise SystemExit("Readiness never dropped. Wait for the prompt instructions before responding.")
+        raise SystemExit("The check missed the protected prompt. Pause before responding and retry.")
     blocked = time.monotonic()
-    print("Readiness blocked.", instructions[mode])
+    print("Readiness blocked.", instructions[mode] if backend == "nested" else "Protected prompt on DRM.")
     if mode == "expire":
         while time.monotonic() - blocked < 14:
             check(not select.select([client], [], [], 0.25)[0], "Early decision on an idle prompt.")
@@ -114,7 +229,7 @@ def prompt(client, stream, mode):
     return reply
 
 
-def approved(stream, first, mode):
+def approved(stream, first, mode, backend):
     check(first["ok"] and PRESENTED in host_log(), "Expected a read after STOP presentation.")
     surface = first["surface"]
     check(surface and surface != PROMPT["scope"], "Missing opaque surface.")
@@ -139,43 +254,54 @@ def approved(stream, first, mode):
     print("Verified the approved frame and refusal of another surface, a screenshot and an action.")
     wait = {"id": 8, "op": "ui.wait", "until": {"surface": surface, "stable_ms": 5000}}
     if mode == "stop":
-        check("STOP badge stopped by user" not in host_log(), "STOP preceded the wait.")
+        check(STOPPED not in host_log(), "STOP preceded the wait.")
         send(stream, wait)
-        print("Press Escape or click STOP now, within five seconds.")
+        key = "Super+Escape" if backend == "drm" else "Escape"
+        print(f"Press {key} or click STOP now, within five seconds.")
         reply = receive(stream, wait["id"])
-        trigger = re.search(r'STOP badge stopped by user trigger="(click|Escape|Super\+Escape)"', host_log())
-        check(trigger, "The wait ended without an explicit STOP. Keep focus and stop within five seconds.")
+        trigger = stop_trigger(host_log(), backend)
         denied(reply)
         denied(exchange(stream, snapshot))
         denied(exchange(stream, {"id": 9, "op": "ui.inspect", "ref": button["ref"]}))
         denied(exchange(stream, {"id": 10, "op": "ui.inspect", "scope": surface}))
-        print(f"STOP via {trigger[1]} interrupted the wait. Snapshot replay, stale reference and fresh read were refused.")
-    else:
-        wait["until"]["stable_ms"] = 1500
-        stable = exchange(stream, wait)
-        check(stable["ok"] and stable["stable_ms"] == 1500 and stable["surface"] == surface
-              and stable["frame_id"] == first["frame_id"],
-              "The approved frame changed during the wait.")
-        print("The approved frame remained stable for 1.5 seconds.")
+        print(f"STOP via {trigger} interrupted the wait. Snapshot replay, stale reference and fresh read were refused.")
+        return trigger
+    wait["until"]["stable_ms"] = 1500
+    stable = exchange(stream, wait)
+    check(stable["ok"] and stable["stable_ms"] == 1500 and stable["surface"] == surface
+          and stable["frame_id"] == first["frame_id"],
+          "The approved frame changed during the wait.")
+    print("The approved frame remained stable for 1.5 seconds.")
 
 
-def rehearse(client, stream, mode):
+def rehearse(client, stream, mode, backend, layout):
     hello = exchange(stream, {"id": 1, "op": "hello", "version": 1, "request": ["inspect"]})
     check(hello["ok"] and hello["granted"] == [], "Expected zero initial grants.")
-    reply = prompt(client, stream, mode)
+    reply = prompt(client, stream, mode, backend)
+    shown = trigger = None
     if mode in ("deny", "expire"):
         denied(reply)
-        check(PRESENTED not in host_log(), "Unexpected STOP presentation without consent.")
         denied(exchange(stream, {"id": 3, "op": "ui.inspect", "scope": "status_bar"}))
         print("Readiness recovered. No data was returned on the request or retry.")
     else:
-        approved(stream, reply, mode)
+        if backend == "drm":
+            shown = presentation(host_log(), layout)
+            print("DRM receipt", json.dumps(shown, sort_keys=True))
+        trigger = approved(stream, reply, mode, backend)
     denied(exchange(stream, PROMPT))
     print("The original request could not be replayed.")
+    if shown and mode == "allow":
+        check(presentation(host_log(), layout) == shown, "STOP changed before the CLI disconnected.")
+    return shown, trigger
 
 
-def main(mode):
+def main(mode, backend="nested"):
+    check(mode in ("allow", "stop", "deny", "expire") and backend in ("nested", "drm"),
+          "Invalid demo mode or backend.")
     bar = await_ready(stable=True)
+    layout = drm_layout(bar["output_name"]) if backend == "drm" else None
+    if layout and mode in ("deny", "expire"):
+        print("DRM displays", json.dumps(list(layout.values()), sort_keys=True))
     print(f"Test bar on {bar['output_name']} at {bar['width']}×{bar['height']} logical pixels.")
     command = [CLI, "drive", "--socket", BROKER, "--stdio"]
     client, peer = socket.socketpair()
@@ -184,7 +310,7 @@ def main(mode):
         client.settimeout(21)
         try:
             with client.makefile("rwb") as stream:
-                rehearse(client, stream, mode)
+                shown, trigger = rehearse(client, stream, mode, backend, layout)
         finally:
             client.close()
             try:
@@ -193,7 +319,19 @@ def main(mode):
                 child.kill()
                 raise
         check(status == 0, "The CLI exited unexpectedly.")
+    if shown:
+        await_clear(shown, trigger, layout)
+    elif mode in ("deny", "expire"):
+        log = host_log()
+        check(PRESENTED not in log and DRM_MARKER not in log and STOPPED not in log,
+              "Unexpected STOP activity without consent.")
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    try:
+        main(*sys.argv[1:])
+    except SystemExit as error:
+        if sys.argv[2:] != ["drm"] or not isinstance(error.code, str):
+            raise
+        print("Verification failed.", error.code)
+        raise SystemExit(1) from None
