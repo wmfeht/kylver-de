@@ -169,6 +169,13 @@ impl Session {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum DemoFiles {
+    None,
+    ReadOnly,
+    Workspace,
+}
+
 #[derive(Clone, clap::ValueEnum)]
 pub enum App {
     Zenity,
@@ -176,7 +183,7 @@ pub enum App {
     Executable {
         path: PathBuf,
         args: Vec<std::ffi::OsString>,
-        demo_files: bool,
+        demo_files: DemoFiles,
     },
 }
 

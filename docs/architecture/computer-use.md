@@ -170,6 +170,19 @@ target/debug/kylver-dev-driver --isolated --clients 0 --stdio \
 
 The application runs in Bubblewrap with a disposable home, private Wayland display, software rendering settings and no host network or session bus. It sees the system runtime under `/usr`. An executable outside `/usr` is mounted individually, so an application that needs adjacent files may fail to start. `--demo-files` mounts a read-only sample tree at `/tmp/Demo`. The request stream cannot choose another executable or attach to a personal session.
 
+### Test file changes in a disposable workspace
+
+For a file manager, add `--writable-demo` to `--demo-files` and open the writable copy of the samples.
+
+```sh
+target/debug/kylver-dev-driver --isolated --clients 0 --stdio \
+  --app-exec "$(command -v strata)" --demo-files --writable-demo --app-arg=/tmp/Workspace
+```
+
+Create, edit or rename files there and compare against the read-only originals under `/tmp/Demo`. Each session starts with a fresh copy. Bubblewrap uses `--tmp-overlay` to store changes on private tmpfs. If Bubblewrap lacks this option or the kernel disallows OverlayFS in user namespaces, startup fails. Omit `--writable-demo` for read-only scenarios. The Firefox form fixture rejects this flag.
+
+### Start an application session
+
 Send one line at a time. Check the environment, timing and grants, then substitute `application.window` for `WINDOW_REF` throughout the session. Confirm the expected app ID and `application.title` before typing.
 
 ```jsonl

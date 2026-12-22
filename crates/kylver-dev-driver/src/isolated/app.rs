@@ -196,7 +196,7 @@ mod tests {
         let app = App::Executable {
             path: "/opt/strata".into(),
             args: Vec::new(),
-            demo_files: false,
+            demo_files: crate::session::DemoFiles::None,
         };
         let windows = [
             window(1, "a"),
