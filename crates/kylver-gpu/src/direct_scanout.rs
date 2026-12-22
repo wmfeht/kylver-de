@@ -726,6 +726,7 @@ mod tests {
             rect: Rect::new(0.0, 0.0, 1920.0, 1080.0),
             scale: 1.0,
             rotation: 0.0,
+            has_non_uniform_or_3d_transform: false,
             opacity: 1.0,
             is_opaque: true,
             fourcc: DRM_FORMAT_XRGB8888,
@@ -934,6 +935,13 @@ mod tests {
         transform_diff.buffer_transform = OutputTransform::Rotate90;
         assert_eq!(
             evaluate_direct_scanout(&caps, &[transform_diff], &[]).fallback_reason(),
+            Some(DirectScanoutFallbackReason::TransformMismatch)
+        );
+
+        let mut non_uniform_or_3d = fullscreen_game_candidate();
+        non_uniform_or_3d.has_non_uniform_or_3d_transform = true;
+        assert_eq!(
+            evaluate_direct_scanout(&caps, &[non_uniform_or_3d], &[]).fallback_reason(),
             Some(DirectScanoutFallbackReason::TransformMismatch)
         );
 

@@ -147,6 +147,7 @@ pub(super) fn push_software_cursor_item(
         force_opaque: false,
         swap_rb: false,
         straight_alpha: false,
+        screen_space_uv: false,
     };
     items.push(SceneItem::TexturedQuad {
         texture: SceneTextureKey::ShmBuffer(SOFTWARE_CURSOR_BUFFER_ID),

@@ -286,3 +286,97 @@ fn maximum_gaps_on_tiny_output_preserve_positive_dimensions() {
         assert!(rect.width >= 1.0 && rect.height >= 1.0);
     }
 }
+
+#[test]
+fn window_pose_3d_perspective_and_non_uniform_scale_round_trip() {
+    let pose = WindowPose {
+        rect: Rect::new(200.0, 120.0, 400.0, 300.0),
+        scale: 0.9,
+        scale_x: 1.25,
+        scale_y: 0.75,
+        anchor: Anchor { x: 0.25, y: 0.6 },
+        rotation: 0.18,
+        rotate_x: -0.28,
+        rotate_y: 0.42,
+        perspective: 800.0,
+        ..WindowPose::default()
+    };
+    assert_eq!(pose.effective_scale(), (0.9 * 1.25, 0.9 * 0.75));
+    assert!(pose.has_non_uniform_or_3d_transform());
+    assert!(!pose.is_identity_transform());
+
+    let aabb = pose.projected_aabb().expect("valid tilted aabb");
+    assert!(aabb.width > 0.0 && aabb.height > 0.0);
+
+    for (lx, ly) in [(0.0, 0.0), (100.0, 180.0), (399.0, 299.0), (200.0, 40.0)] {
+        let (sx, sy) = pose.project_point(lx, ly).expect("projected interior");
+        assert!(sx >= aabb.x - 1e-3 && sx <= aabb.x + aabb.width + 1e-3);
+        assert!(sy >= aabb.y - 1e-3 && sy <= aabb.y + aabb.height + 1e-3);
+        let (rlx, rly) = pose.unproject_point(sx, sy).expect("unprojected point");
+        assert!((rlx - lx).abs() < 1e-3, "lx expected {lx}, got {rlx}");
+        assert!((rly - ly).abs() < 1e-3, "ly expected {ly}, got {rly}");
+        if lx >= 1.0 && ly >= 1.0 {
+            let (hlx, hly) = pose.hit_test_local(sx, sy).expect("hit test interior");
+            assert!((hlx - lx).abs() < 1e-3 && (hly - ly).abs() < 1e-3);
+        }
+    }
+
+    let (ox, oy) = pose.project_point(-10.0, 50.0).expect("projected outside");
+    assert_eq!(pose.hit_test_local(ox, oy), None);
+}
+
+#[test]
+fn window_pose_rejects_edge_on_and_near_plane_crossings() {
+    let edge_on = WindowPose {
+        rect: Rect::new(100.0, 100.0, 400.0, 300.0),
+        rotate_y: std::f32::consts::FRAC_PI_2,
+        perspective: 800.0,
+        ..WindowPose::default()
+    };
+    assert_eq!(edge_on.project_point(200.0, 150.0), None);
+    assert_eq!(edge_on.unproject_point(300.0, 250.0), None);
+    assert_eq!(edge_on.projected_aabb(), None);
+    assert_eq!(edge_on.hit_test_local(300.0, 250.0), None);
+
+    let near_plane = WindowPose {
+        rect: Rect::new(100.0, 100.0, 600.0, 300.0),
+        rotate_y: 1.1,
+        perspective: 200.0,
+        ..WindowPose::default()
+    };
+    assert_eq!(near_plane.projected_corners(), None);
+    assert_eq!(near_plane.projected_aabb(), None);
+    assert_eq!(near_plane.projection_basis_rows(), None);
+    // Anchor center (300, 150) projects to (400, 250) with w = 1.0, yet the window must not
+    // intercept hits while another corner crosses behind the near plane.
+    assert_eq!(near_plane.hit_test_local(400.0, 250.0), None);
+}
+
+#[test]
+fn window_pose_treats_non_finite_3d_and_scale_fields_as_non_identity() {
+    for nan_pose in [
+        WindowPose {
+            scale_x: f32::NAN,
+            ..WindowPose::default()
+        },
+        WindowPose {
+            scale_y: f32::NAN,
+            ..WindowPose::default()
+        },
+        WindowPose {
+            rotate_x: f32::NAN,
+            ..WindowPose::default()
+        },
+        WindowPose {
+            rotate_y: f32::INFINITY,
+            ..WindowPose::default()
+        },
+        WindowPose {
+            perspective: f32::NAN,
+            ..WindowPose::default()
+        },
+    ] {
+        assert!(nan_pose.has_non_uniform_or_3d_transform());
+        assert!(!nan_pose.is_identity_transform());
+    }
+}

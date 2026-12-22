@@ -302,6 +302,7 @@ impl ScanoutApp {
             rect,
             scale: 1.0,
             rotation: 0.0,
+            has_non_uniform_or_3d_transform: false,
             opacity: opacity.unwrap_or(f32::NAN),
             is_opaque: opaque,
             fourcc,

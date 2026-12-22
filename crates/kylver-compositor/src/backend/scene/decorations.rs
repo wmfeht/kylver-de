@@ -253,6 +253,20 @@ fn is_sync_entry_visible(
     active_card || entry.pose.opacity > 0.01
 }
 
+fn decoration_compile_size(pose: &WindowPose) -> (u32, u32) {
+    if pose.has_non_uniform_or_3d_transform() || pose.rotation.abs() > 1e-4 {
+        (
+            pose.rect.width.round().max(1.0) as u32,
+            pose.rect.height.round().max(1.0) as u32,
+        )
+    } else {
+        (
+            (pose.rect.width * pose.scale).round().max(1.0) as u32,
+            (pose.rect.height * pose.scale).round().max(1.0) as u32,
+        )
+    }
+}
+
 fn collect_primary_sync_entries(
     state: &KylverState,
     overview_active: bool,
@@ -267,8 +281,7 @@ fn collect_primary_sync_entries(
             continue;
         };
         seen_ids.insert(entry.id);
-        let vis_w = (entry.pose.rect.width * entry.pose.scale).round().max(1.0) as u32;
-        let vis_h = (entry.pose.rect.height * entry.pose.scale).round().max(1.0) as u32;
+        let (vis_w, vis_h) = decoration_compile_size(&entry.pose);
         let (app_id, title, badge) = build_window_entry_metadata(
             state,
             entry.id,
@@ -405,8 +418,7 @@ fn collect_entries_for_secondary_output(
             tokens_and_rev,
             (window_count, output_in_overview),
         );
-        let vis_w = (win.pose.rect.width * win.pose.scale).round().max(1.0) as u32;
-        let vis_h = (win.pose.rect.height * win.pose.scale).round().max(1.0) as u32;
+        let (vis_w, vis_h) = decoration_compile_size(&win.pose);
         let (app_id, title, badge) =
             build_window_entry_metadata(state, win.id, (win.app_id, win.title), output_in_overview);
         let tab_strip = (!output_in_overview)

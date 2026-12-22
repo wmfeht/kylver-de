@@ -317,3 +317,114 @@ fn select_partial_render_rects_suppresses_partial_damage_until_slot_contents_def
         None
     );
 }
+
+fn write_tilt_plugin(dir: &std::path::Path) {
+    const MANIFEST: &str = r#"
+id = "kylver.test_tilt_dmg"
+name = "Test Tilt Damage"
+version = "0.1.0"
+kind = "layout"
+entry = "layout.luau"
+"#;
+    const LUAU: &str = r#"--!strict
+-- SPDX-License-Identifier: MIT
+local M = {}
+function M.compute(ctx)
+	local poses = {}
+	for _, win in ipairs(ctx.windows) do
+		poses[win.id] = {
+			rect = { x = 40, y = 30, width = 120, height = 100 },
+			scale = 1.0, scale_x = 1.15, scale_y = 0.85,
+			anchor = { x = 0.5, y = 0.5 },
+			rotation = 0.12, rotate_x = -0.18, rotate_y = 0.42,
+			perspective = 280.0, z_index = 10, opacity = 1.0, decorations = "none",
+		}
+	end
+	return poses
+end
+return M
+"#;
+    let plugin_dir = dir.join("test_tilt_dmg");
+    std::fs::create_dir_all(&plugin_dir).expect("mkdir");
+    std::fs::write(plugin_dir.join("manifest.toml"), MANIFEST).expect("manifest");
+    std::fs::write(plugin_dir.join("layout.luau"), LUAU).expect("layout");
+}
+
+fn setup_tilted_damage_state(
+    out_w: u32,
+    out_h: u32,
+) -> (tempfile::TempDir, Display<KylverState>, KylverState) {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    write_tilt_plugin(tmp.path());
+    let theme_path = tmp.path().join("theme.toml");
+    std::fs::write(&theme_path, "[motion]\nanimations_enabled = false\n").expect("theme");
+    let theme_store = kylver_tokens::ThemeStore::load_from_paths(None, Some(theme_path));
+    let display: Display<KylverState> = Display::new().expect("display");
+    let mut state = KylverState::new_with_theme_store(
+        display.handle(),
+        "kylver-tilt-damage-test".to_owned(),
+        Size::new(out_w as i32, out_h as i32),
+        true,
+        Some(tmp.path()),
+        None,
+        Some("kylver.test_tilt_dmg"),
+        theme_store,
+    )
+    .expect("init state");
+    state.headless_mode = true;
+    (tmp, display, state)
+}
+
+#[test]
+fn stationary_tilted_window_partial_damage_projects_bounds_and_matches_full_frame() {
+    let _gpu = scene_gpu_guard();
+    let (out_w, out_h) = (220_u32, 180_u32);
+    let (_tmp, mut display, mut state) = setup_tilted_damage_state(out_w, out_h);
+    let mut client_surf = DamageTestSurface::setup(&mut display, &mut state, (120, 100));
+    settle_springs(&mut state, 240);
+    assert!(!state.reconciler.is_animating());
+
+    let mut panel_host =
+        MemfdPanelHost::new_internal_texture(VulkanHostContext::new().expect("ctx"));
+    let mut host = StageBSceneHost::new(panel_host.context()).expect("host");
+    let usage = wgpu::TextureUsages::RENDER_ATTACHMENT
+        | wgpu::TextureUsages::TEXTURE_BINDING
+        | wgpu::TextureUsages::COPY_SRC;
+    let (slot_tex, slot_view) = create_offscreen_target(panel_host.context(), out_w, out_h, usage);
+    let (ref_tex, ref_view) = create_offscreen_target(panel_host.context(), out_w, out_h, usage);
+    let spec = OutputRenderTargetSpec::unscaled(state.core.focused_output(), (out_w, out_h));
+    let mut tracker = OutputDamageTracker::new();
+
+    let (_, plan1) = render_damage_slot(
+        (&mut host, &mut state, &mut panel_host),
+        (&slot_tex, &slot_view, spec),
+        Some((&tracker, 1)),
+    );
+    tracker.commit(plan1.expect("plan1").pending_commit);
+    client_surf.paint_patch_and_commit(
+        (&mut display, &mut state),
+        (90, 10, 24, 24),
+        [10, 240, 40, 255],
+    );
+    let (_, plan2) = render_damage_slot(
+        (&mut host, &mut state, &mut panel_host),
+        (&slot_tex, &slot_view, spec),
+        Some((&tracker, 1)),
+    );
+    assert!(
+        plan2
+            .expect("plan2")
+            .render_damage_rects
+            .as_ref()
+            .is_some_and(|r| !r.is_empty())
+    );
+    let _ = render_damage_slot(
+        (&mut host, &mut state, &mut panel_host),
+        (&ref_tex, &ref_view, spec),
+        None,
+    );
+    let partial =
+        readback_texture_rgba(panel_host.context(), &slot_tex, out_w, out_h).expect("partial");
+    let full = readback_texture_rgba(panel_host.context(), &ref_tex, out_w, out_h).expect("full");
+    assert_eq!(partial, full);
+}

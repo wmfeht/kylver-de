@@ -310,3 +310,204 @@ fn rotated_sharp_quad_renders_analytical_aa_edges_in_sdr_and_hdr() {
         "expected smooth 1px AA pixels along rotated HDR quad edges, got {hdr_aa}"
     );
 }
+
+#[test]
+fn perspective_yaw_and_non_uniform_scale_render_with_foreshortening_in_sdr_and_hdr() {
+    let ctx = VulkanHostContext::new().expect("init VulkanHostContext");
+    let mut compositor = SceneCompositor::new(&ctx).expect("init SceneCompositor");
+    let pose = WindowPose {
+        rect: Rect::new(32.0, 32.0, 64.0, 64.0),
+        scale: 1.0,
+        scale_x: 1.2,
+        scale_y: 0.85,
+        anchor: Anchor { x: 0.5, y: 0.5 },
+        rotate_y: -0.55,
+        perspective: 180.0,
+        ..WindowPose::default()
+    };
+
+    let sdr_items = [SceneItem::SolidRect {
+        pose: pose.clone(),
+        corner_radius_px: 0.0,
+        color: [1.0, 1.0, 1.0, 1.0],
+        clip_rect: None,
+        color_uniforms: None,
+    }];
+    let mut resources = SceneResources::default();
+    let sdr_rgba = compositor
+        .render_offscreen_rgba(
+            &ctx,
+            &unscaled((128, 128), [0.0; 4], &sdr_items),
+            &mut resources,
+        )
+        .expect("render tilted sdr quad");
+    // For rotate_y = -0.55, u.z = -sin(-0.55) > 0, so the right side (x > anchor) is closer
+    // to the camera (taller vertical span) and the left side is farther (shorter span).
+    let col_height = |x: u32| -> usize {
+        (0..128_u32)
+            .filter(|&y| pixel_at(&sdr_rgba, 128, x, y)[3] > 128)
+            .count()
+    };
+    let left_h = col_height(46);
+    let right_h = col_height(82);
+    assert!(
+        right_h > left_h + 4,
+        "expected right edge closer/taller than left edge under yaw perspective: left={left_h}, right={right_h}"
+    );
+    assert!(count_aa_edge_pixels(&sdr_rgba, 128, 128) >= 40);
+
+    let chrome = QuadColorUniforms::desktop_chrome_sdr(
+        DEFAULT_SDR_WHITE_NITS,
+        SdrEotfMode::Gamma22,
+        ALPHA_MODE_STRAIGHT,
+    );
+    let hdr_items = [SceneItem::SolidRect {
+        pose,
+        corner_radius_px: 0.0,
+        color: [1.0, 1.0, 1.0, 1.0],
+        clip_rect: None,
+        color_uniforms: Some(chrome),
+    }];
+    let hdr_frame = SceneFrame {
+        output_width: 128,
+        output_height: 128,
+        clear_color: [0.0; 4],
+        hdr_chrome: Some(chrome),
+        items: &hdr_items,
+        ..SceneFrame::default()
+    };
+    let (hdr_tex, _) = encode_scene_to_f16(&ctx, &mut compositor, &hdr_frame, &mut resources);
+    let hdr_px = readback_texture_rgba_f32(&ctx, &hdr_tex, 128, 128).expect("readback tilted hdr");
+    let hdr_col_height = |x: usize| -> usize {
+        (0..128_usize)
+            .filter(|&y| hdr_px[y * 128 + x][3] > 0.5)
+            .count()
+    };
+    assert!(hdr_col_height(82) > hdr_col_height(46) + 4);
+}
+
+#[test]
+fn degenerate_and_near_plane_poses_are_safely_skipped() {
+    let ctx = VulkanHostContext::new().expect("init VulkanHostContext");
+    let mut compositor = SceneCompositor::new(&ctx).expect("init SceneCompositor");
+    let edge_on = WindowPose {
+        rect: Rect::new(32.0, 32.0, 64.0, 64.0),
+        rotate_y: std::f32::consts::FRAC_PI_2,
+        perspective: 200.0,
+        ..WindowPose::default()
+    };
+    let near_plane = WindowPose {
+        rect: Rect::new(32.0, 32.0, 200.0, 64.0),
+        rotate_y: 1.0,
+        perspective: 80.0,
+        ..WindowPose::default()
+    };
+    let items = [
+        SceneItem::SolidRect {
+            pose: edge_on,
+            corner_radius_px: 0.0,
+            color: [1.0, 0.0, 0.0, 1.0],
+            clip_rect: None,
+            color_uniforms: None,
+        },
+        SceneItem::SolidRect {
+            pose: near_plane,
+            corner_radius_px: 0.0,
+            color: [0.0, 1.0, 0.0, 1.0],
+            clip_rect: None,
+            color_uniforms: None,
+        },
+    ];
+    let mut resources = SceneResources::default();
+    let rgba = compositor
+        .render_offscreen_rgba(
+            &ctx,
+            &unscaled((128, 128), [0.0; 4], &items),
+            &mut resources,
+        )
+        .expect("render degenerate poses");
+    assert!(rgba.iter().all(|&b| b == 0));
+}
+
+#[test]
+fn tilted_quad_screen_space_uv_samples_backdrop_at_screen_position() {
+    let ctx = VulkanHostContext::new().expect("init VulkanHostContext");
+    let mut compositor = SceneCompositor::new(&ctx).expect("init SceneCompositor");
+    // Left half red, right half blue in screen space.
+    let backdrop = build_rgba8(128, 128, |x, _| {
+        if x < 64 {
+            [255, 0, 0, 255]
+        } else {
+            [0, 0, 255, 255]
+        }
+    });
+    let (view, _tex) = create_rgba_texture(&ctx, 128, 128, &backdrop);
+    let ext = [external(1, &view)];
+    let mut resources = SceneResources {
+        external_views: &ext,
+        ..SceneResources::default()
+    };
+    let pose = WindowPose {
+        rect: Rect::new(24.0, 24.0, 80.0, 80.0),
+        rotate_y: 0.45,
+        perspective: 240.0,
+        ..WindowPose::default()
+    };
+    let mut quad = SceneQuad::new(pose);
+    quad.flags.screen_space_uv = true;
+    let items = [SceneItem::TexturedQuad {
+        texture: SceneTextureKey::ExternalView(1),
+        quad,
+    }];
+    let rgba = compositor
+        .render_offscreen_rgba(
+            &ctx,
+            &unscaled((128, 128), [0.0; 4], &items),
+            &mut resources,
+        )
+        .expect("render screen_space_uv tilted quad");
+    // With screen-space UVs the midpoint split stays anchored at screen x = 64 regardless of tilt.
+    let left_of_split = pixel_at(&rgba, 128, 56, 64);
+    let right_of_split = pixel_at(&rgba, 128, 72, 64);
+    assert!(
+        left_of_split[0] > 200 && left_of_split[2] < 40,
+        "{left_of_split:?}"
+    );
+    assert!(
+        right_of_split[2] > 200 && right_of_split[0] < 40,
+        "{right_of_split:?}"
+    );
+}
+
+#[test]
+fn set_screen_clip_scissors_tilted_quad_in_screen_space() {
+    let ctx = VulkanHostContext::new().expect("init VulkanHostContext");
+    let mut compositor = SceneCompositor::new(&ctx).expect("init SceneCompositor");
+    let pose = WindowPose {
+        rect: Rect::new(16.0, 16.0, 96.0, 96.0),
+        rotate_y: 0.35,
+        perspective: 240.0,
+        ..WindowPose::default()
+    };
+    let items = [
+        SceneItem::SetScreenClip(Some(Rect::new(0.0, 48.0, 128.0, 80.0))),
+        SceneItem::SolidRect {
+            pose,
+            corner_radius_px: 0.0,
+            color: [0.0, 1.0, 0.0, 1.0],
+            clip_rect: None,
+            color_uniforms: None,
+        },
+        SceneItem::SetScreenClip(None),
+    ];
+    let mut resources = SceneResources::default();
+    let rgba = compositor
+        .render_offscreen_rgba(
+            &ctx,
+            &unscaled((128, 128), [0.0; 4], &items),
+            &mut resources,
+        )
+        .expect("render clipped tilted quad");
+    assert_eq!(pixel_at(&rgba, 128, 64, 32), [0, 0, 0, 0]);
+    assert_eq!(pixel_at(&rgba, 128, 64, 64), [0, 255, 0, 255]);
+}

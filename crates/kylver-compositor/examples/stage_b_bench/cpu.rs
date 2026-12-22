@@ -103,6 +103,7 @@ fn fullscreen_candidate() -> ScanoutCandidateSurface {
         rect: Rect::new(0.0, 0.0, 3840.0, 2160.0),
         scale: 1.0,
         rotation: 0.0,
+        has_non_uniform_or_3d_transform: false,
         opacity: 1.0,
         is_opaque: true,
         fourcc: DRM_FORMAT_XRGB8888,

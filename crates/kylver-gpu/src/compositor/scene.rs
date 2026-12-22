@@ -28,6 +28,9 @@ pub struct SceneQuadFlags {
     /// Premultiply `rgb` by `a` after sampling (set for straight-alpha textures; leave `false`
     /// for premultiplied Wayland surfaces and Rune panel/SSD textures).
     pub straight_alpha: bool,
+    /// Sample full-screen texture using screen-space UVs derived from fragment position
+    /// (used for tiled backdrop blur under non-identity window transforms).
+    pub screen_space_uv: bool,
 }
 
 impl SceneQuadFlags {
@@ -39,6 +42,7 @@ impl SceneQuadFlags {
             force_opaque: info.is_opaque,
             swap_rb: info.swaps_red_blue(),
             straight_alpha: false,
+            screen_space_uv: false,
         }
     }
 }
@@ -106,6 +110,7 @@ impl SceneQuad {
                 force_opaque: false,
                 swap_rb: false,
                 straight_alpha: false,
+                screen_space_uv: false,
             },
             color_uniforms: None,
         }
@@ -218,6 +223,9 @@ pub enum SceneItem<'a> {
         /// `Rgba16Float` targets).
         color_uniforms: Option<QuadColorUniforms>,
     },
+    /// Sets or clears an active output-local logical screen-space scissor clip for subsequent
+    /// scene items until replaced or cleared with `None`.
+    SetScreenClip(Option<Rect>),
 }
 
 /// Complete back-to-front scene description for one compositor render pass.

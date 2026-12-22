@@ -18,14 +18,6 @@ struct DecorationSyncPass<'a> {
     window_count: usize,
 }
 
-fn visual_pose_rect(pose: &WindowPose) -> kylver_core::Rect {
-    let vis_w = (pose.rect.width * pose.scale).max(1.0);
-    let vis_h = (pose.rect.height * pose.scale).max(1.0);
-    let vis_x = pose.rect.x + (pose.rect.width - vis_w) * pose.anchor.x;
-    let vis_y = pose.rect.y + (pose.rect.height - vis_h) * pose.anchor.y;
-    kylver_core::Rect::new(vis_x, vis_y, vis_w, vis_h)
-}
-
 struct ModalHit {
     key: (i32, WindowId),
     hit: (WindowId, f32, f32),
@@ -244,7 +236,7 @@ impl KylverState {
         if pose.hidden || pose.opacity <= 0.01 {
             return None;
         }
-        let rect = visual_pose_rect(&pose);
+        let rect = pose.projected_aabb()?;
         if !pt.in_rect(rect) {
             return None;
         }

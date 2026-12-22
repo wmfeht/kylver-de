@@ -18,24 +18,18 @@ const FLAG_FORCE_OPAQUE: u32 = 2u;
 const FLAG_SWAP_RB: u32 = 4u;
 const FLAG_TEXTURE_IS_STRAIGHT_ALPHA: u32 = 8u;
 const FLAG_CLIP_RECT: u32 = 16u;
+const FLAG_EDGE_AA: u32 = 32u;
+const FLAG_SCREEN_SPACE_UV: u32 = 64u;
 
 struct QuadUniforms {
-    // NDC basis vector along logical +X (`d_ndc / d_logical_x`).
-    ndc_x_axis: vec2<f32>,
-    // NDC basis vector along logical +Y (`d_ndc / d_logical_y`).
-    ndc_y_axis: vec2<f32>,
-    // NDC coordinate corresponding to logical origin `(0, 0)`.
-    ndc_origin: vec2<f32>,
-    // Top-left origin of the unscaled, unrotated logical window rect in output-local logical px.
-    rect_origin: vec2<f32>,
+    // Homogeneous clip X row in `xyz`; `w` holds horizontal AA pad in local pixels.
+    clip_row0: vec4<f32>,
+    // Homogeneous clip Y row in `xyz`; `w` holds vertical AA pad in local pixels.
+    clip_row1: vec4<f32>,
+    // Homogeneous clip W row in `xyz`; `w` holds fixed SDF scale (`0.0` = derivative AA).
+    clip_row2: vec4<f32>,
     // Unscaled logical window rect size in pixels `(width, height)`.
     rect_size: vec2<f32>,
-    // Transform anchor in window-local logical pixels `(rect_size * pose.anchor)`.
-    anchor_px: vec2<f32>,
-    // Uniform visual scale applied around `anchor_px`.
-    scale: f32,
-    // Clockwise rotation in radians in logical space (+X right, +Y down).
-    rotation: f32,
     // Rounded-rectangle corner radius in window-local logical pixels (`0.0` = sharp corners).
     corner_radius_px: f32,
     // Effective quad opacity in `[0.0, 1.0]`.
@@ -82,48 +76,50 @@ fn vs_main(@builtin(vertex_index) vertex_index: u32) -> VertexOut {
         f32((vertex_index >> 1u) & 1u),
     );
 
-    let non_axis_aligned = abs(sin(2.0 * u.rotation)) > 1e-4;
-    let px_scale = max(u.scale * u.output_scale, 0.0001);
-    let pad_local = select(0.0, 1.0 / px_scale, non_axis_aligned);
-    let local_pos = mix(
-        vec2<f32>(-pad_local, -pad_local),
-        u.rect_size + vec2<f32>(pad_local, pad_local),
-        unit,
-    );
+    let pad = vec2<f32>(u.clip_row0.w, u.clip_row1.w);
+    let has_pad = pad.x > 0.0 || pad.y > 0.0;
+    let local_pos = mix(-pad, u.rect_size + pad, unit);
 
-    // Full 2D WindowPose affine transform around `anchor_px`:
-    // Inverse matches `kylver_core::WindowPose::hit_test_local` and
-    // `kylver_ssd::inverse_transform_point`.
-    let rel = (local_pos - u.anchor_px) * u.scale;
-    let c = cos(u.rotation);
-    let s = sin(u.rotation);
-    let rotated = vec2<f32>(
-        rel.x * c - rel.y * s,
-        rel.x * s + rel.y * c,
-    );
-    let logical_pos = u.rect_origin + u.anchor_px + rotated;
-
-    // Project output-local logical coordinates directly into physical NDC across all 8
-    // `OutputTransform` orientations and arbitrary fractional `output_scale` in 2 FMAs.
-    let ndc = u.ndc_origin + logical_pos.x * u.ndc_x_axis + logical_pos.y * u.ndc_y_axis;
+    let hp = vec3<f32>(local_pos, 1.0);
+    let cx = dot(u.clip_row0.xyz, hp);
+    let cy = dot(u.clip_row1.xyz, hp);
+    let cw = max(dot(u.clip_row2.xyz, hp), 0.01);
 
     let safe_size = max(u.rect_size, vec2<f32>(1e-4, 1e-4));
     var out: VertexOut;
-    out.clip_pos = vec4<f32>(ndc, 0.0, 1.0);
+    out.clip_pos = vec4<f32>(cx, cy, 0.0, cw);
     out.local_pos = local_pos;
     out.uv = select(
         u.uv_origin + unit * u.uv_size,
         u.uv_origin + (local_pos / safe_size) * u.uv_size,
-        non_axis_aligned,
+        has_pad,
     );
     return out;
 }
 
-// Analytical signed distance function for an axis-aligned rounded box centered at the origin.
-// Negative inside, zero on boundary, positive outside (in window-local logical pixels).
-fn sd_rounded_box(p: vec2<f32>, half_size: vec2<f32>, radius: f32) -> f32 {
+fn sd_rounded_box_screen(
+    p: vec2<f32>,
+    half_size: vec2<f32>,
+    radius: f32,
+    dpos_dx: vec2<f32>,
+    dpos_dy: vec2<f32>,
+    fixed_scale: f32,
+) -> f32 {
     let q = abs(p) - half_size + vec2<f32>(radius, radius);
-    return length(max(q, vec2<f32>(0.0, 0.0))) + min(max(q.x, q.y), 0.0) - radius;
+    let d_local = length(max(q, vec2<f32>(0.0, 0.0))) + min(max(q.x, q.y), 0.0) - radius;
+    if (fixed_scale > 0.0) {
+        return d_local * fixed_scale;
+    }
+    let sx = vec2<f32>(
+        select(-1.0, 1.0, p.x >= 0.0),
+        select(-1.0, 1.0, p.y >= 0.0),
+    );
+    let corner = q.x > 0.0 && q.y > 0.0;
+    let corner_n = normalize(max(q, vec2<f32>(1e-5, 1e-5))) * sx;
+    let edge_n = select(vec2<f32>(0.0, sx.y), vec2<f32>(sx.x, 0.0), q.x > q.y);
+    let grad_local = select(edge_n, corner_n, corner);
+    let dd = vec2<f32>(dot(grad_local, dpos_dx), dot(grad_local, dpos_dy));
+    return d_local / max(length(dd), 1e-5);
 }
 
 fn decode_texture_tap(raw: vec4<f32>) -> vec4<f32> {
@@ -185,12 +181,33 @@ fn sample_filtered(
     return (s0 + s1 + s2 + s3) * 0.25;
 }
 
+fn screen_space_uv(clip_xy: vec2<f32>, inv_fb_size: vec2<f32>, transform_code: u32) -> vec2<f32> {
+    let f = clamp(clip_xy * inv_fb_size, vec2<f32>(0.0), vec2<f32>(1.0));
+    switch transform_code {
+        case 1u: { return vec2<f32>(1.0 - f.y, f.x); }
+        case 2u: { return vec2<f32>(1.0 - f.x, 1.0 - f.y); }
+        case 3u: { return vec2<f32>(f.y, 1.0 - f.x); }
+        case 4u: { return vec2<f32>(1.0 - f.x, f.y); }
+        case 5u: { return vec2<f32>(f.y, f.x); }
+        case 6u: { return vec2<f32>(f.x, 1.0 - f.y); }
+        case 7u: { return vec2<f32>(1.0 - f.y, 1.0 - f.x); }
+        default: { return f; }
+    }
+}
+
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     // Compute derivatives in uniform control flow before branching.
     let tex_size = vec2<f32>(textureDimensions(src_tex));
-    let duv_dx = dpdx(in.uv);
-    let duv_dy = dpdy(in.uv);
+    let sample_uv = select(
+        in.uv,
+        screen_space_uv(in.clip_pos.xy, u.solid_color.xy, u._pad0),
+        (u.flags & FLAG_SCREEN_SPACE_UV) != 0u,
+    );
+    let duv_dx = dpdx(sample_uv);
+    let duv_dy = dpdy(sample_uv);
+    let dpos_dx = dpdx(in.local_pos);
+    let dpos_dy = dpdy(in.local_pos);
     let footprint = max(length(duv_dx * tex_size), length(duv_dy * tex_size));
 
     var color: vec4<f32>;
@@ -198,22 +215,19 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         let a = clamp(u.solid_color.a, 0.0, 1.0);
         color = vec4<f32>(u.solid_color.rgb * a, a);
     } else {
-        color = sample_filtered(in.uv, duv_dx, duv_dy, tex_size, footprint);
+        color = sample_filtered(sample_uv, duv_dx, duv_dy, tex_size, footprint);
     }
 
-    let px_scale = max(u.scale * u.output_scale, 0.0001);
+    let aa_scale = u.clip_row2.w;
 
     var coverage = 1.0;
     let max_r = 0.5 * min(u.rect_size.x, u.rect_size.y);
     let r = clamp(u.corner_radius_px, 0.0, max_r);
-    let needs_edge_aa = r > 0.0 || abs(sin(2.0 * u.rotation)) > 1e-4;
+    let needs_edge_aa = r > 0.0 || (u.flags & FLAG_EDGE_AA) != 0u;
     if (needs_edge_aa) {
         let half_size = 0.5 * u.rect_size;
         let p = in.local_pos - half_size;
-        let d_local = sd_rounded_box(p, half_size, r);
-        // Scale SDF distance into physical output pixels so the 1px AA transition band stays
-        // razor-sharp across both window zoom (`u.scale`) and fractional HiDPI (`u.output_scale`).
-        let d_screen = d_local * px_scale;
+        let d_screen = sd_rounded_box_screen(p, half_size, r, dpos_dx, dpos_dy, aa_scale);
         coverage = 1.0 - smoothstep(-0.5, 0.5, d_screen);
     }
 
@@ -223,8 +237,14 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         let clip_center = u.clip_rect.xy + clip_half;
         let clip_max_r = 0.5 * min(clip_size.x, clip_size.y);
         let clip_r = clamp(u.clip_corner_radius_px, 0.0, clip_max_r);
-        let d_clip_local = sd_rounded_box(in.local_pos - clip_center, clip_half, clip_r);
-        let d_clip_screen = d_clip_local * px_scale;
+        let d_clip_screen = sd_rounded_box_screen(
+            in.local_pos - clip_center,
+            clip_half,
+            clip_r,
+            dpos_dx,
+            dpos_dy,
+            aa_scale,
+        );
         let clip_coverage = 1.0 - smoothstep(-0.5, 0.5, d_clip_screen);
         coverage = min(coverage, clip_coverage);
     }
