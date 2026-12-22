@@ -16,6 +16,8 @@ use wayland_client::{Connection, QueueHandle, delegate_dispatch, protocol::wl_re
 
 #[derive(Default)]
 struct MockSyncShell {
+    version: Option<u32>,
+    fd_sequences: Vec<u32>,
     manager: Option<KylverShellManagerV1>,
     received: Vec<(u32, String, String, String)>,
 }
@@ -36,8 +38,12 @@ impl HandleEvent<wl_registry::WlRegistry> for MockSyncShell {
         } = event
             && interface == "kylver_shell_manager_v1"
         {
-            self.manager =
-                Some(registry.bind::<KylverShellManagerV1, _, _>(name, version.min(4), qh, ()));
+            self.manager = Some(registry.bind::<KylverShellManagerV1, _, _>(
+                name,
+                version.min(self.version.unwrap_or(4)),
+                qh,
+                (),
+            ));
         }
     }
 }
@@ -51,14 +57,28 @@ impl HandleEvent<KylverShellManagerV1> for MockSyncShell {
         (): &(),
         _: (&KylverShellManagerV1, &QueueHandle<Self>),
     ) {
-        if let kylver_shell_manager_v1::Event::ShellCommand {
-            seq,
-            target,
-            action,
-            args_json,
-        } = event
-        {
-            self.received.push((seq, target, action, args_json));
+        match event {
+            kylver_shell_manager_v1::Event::ShellCommand {
+                seq,
+                target,
+                action,
+                args_json,
+            } => {
+                self.received.push((seq, target, action, args_json));
+            }
+            kylver_shell_manager_v1::Event::ShellCommandFd {
+                seq,
+                target,
+                action,
+                memfd,
+                byte_size,
+            } => {
+                let args = kylver_protocol::wayland::command::read_args(memfd, byte_size)
+                    .expect("sealed command payload");
+                self.fd_sequences.push(seq);
+                self.received.push((seq, target, action, args));
+            }
+            _ => {}
         }
     }
 }
@@ -259,6 +279,7 @@ fn sync_ipc_relays_command_to_connected_shell_and_returns_deferred_reply() {
 }
 
 fn connect_mock_shell(
+    version: u32,
     display: &mut smithay::reexports::wayland_server::Display<KylverState>,
     state: &mut KylverState,
 ) -> (
@@ -278,7 +299,10 @@ fn connect_mock_shell(
     let conn = Connection::from_socket(cli_sock).expect("wayland connection");
     let mut queue = conn.new_event_queue::<MockSyncShell>();
     let _reg = conn.display().get_registry(&queue.handle(), ());
-    let mut shell = MockSyncShell::default();
+    let mut shell = MockSyncShell {
+        version: Some(version),
+        ..Default::default()
+    };
     for _ in 0..10 {
         let _ = conn.flush();
         let _ = display.dispatch_clients(state);
@@ -330,7 +354,7 @@ fn shell_restart_deferred_ipc_waits_for_replacement_manager_bind() {
         0,
     );
 
-    let _old_shell = connect_mock_shell(&mut display, &mut state);
+    let _old_shell = connect_mock_shell(4, &mut display, &mut state);
     assert!(state.shell.is_connected());
     let seq_before = state.shell.manager_connect_seq();
     assert_eq!(seq_before, 1);
@@ -344,7 +368,7 @@ fn shell_restart_deferred_ipc_waits_for_replacement_manager_bind() {
     let _ = server.poll(&mut state);
     assert!(server.has_pending_restarts());
 
-    let _new_shell = connect_mock_shell(&mut display, &mut state);
+    let _new_shell = connect_mock_shell(4, &mut display, &mut state);
     assert_eq!(state.shell.manager_connect_seq(), 2);
 
     let _ = server.poll(&mut state);
@@ -559,4 +583,67 @@ fn check_bluetooth_relay_timeouts(state: &mut KylverState) {
     ));
     assert_eq!(BLUETOOTH_SHELL_REPLY_TIMEOUT, Duration::from_secs(12));
     assert_eq!(BLUETOOTH_SHELL_REPLY_TIMEOUT, SYNC_SHELL_REPLY_TIMEOUT);
+}
+
+#[test]
+fn shell_command_fd_negotiates_before_relay_and_preserves_inline_commands() {
+    for version in [10, 11] {
+        let mut display = smithay::reexports::wayland_server::Display::<KylverState>::new()
+            .expect("create display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "shell-command-fd".to_owned(),
+            kylver_core::Size::new(1280, 720),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init state");
+        state.headless_mode = true;
+        let (conn, mut queue, mut shell) = connect_mock_shell(version, &mut display, &mut state);
+        let mut expected = Vec::new();
+        let mut fd_sequences = Vec::new();
+        for size in [3072, 3073, 8192, 5] {
+            let arg = "x".repeat(size - 4);
+            let args_json = format!(r#"["{arg}"]"#);
+            let result = handle_request(
+                &mut state,
+                ControlRequest::ShellDispatch {
+                    target: "test".into(),
+                    action: "send".into(),
+                    args: vec![arg],
+                },
+            );
+            if size > 3072 && version == 10 {
+                assert!(
+                    matches!(result, DispatchOutcome::Immediate(ControlResponse::Err { message }) if message.contains("v11"))
+                );
+                continue;
+            }
+            let DispatchOutcome::Relayed { seq, .. } = result else {
+                panic!("expected an accepted command");
+            };
+            if size > 3072 {
+                fd_sequences.push(seq);
+            }
+            expected.push((seq, "test".to_owned(), "send".to_owned(), args_json));
+            display.flush_clients().expect("flush command");
+            dispatch_events(&conn, &mut queue, &mut shell);
+        }
+        assert_eq!(shell.received, expected);
+        assert_eq!(shell.fd_sequences, fd_sequences);
+        assert!(
+            state
+                .shell
+                .send_shell_command(100, &"x".repeat(4096), "act", "[]")
+                .is_err()
+        );
+        assert!(
+            state
+                .shell
+                .send_shell_command(101, "test", "bad\0action", "[]")
+                .is_err()
+        );
+    }
 }

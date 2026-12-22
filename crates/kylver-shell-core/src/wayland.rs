@@ -617,13 +617,13 @@ impl Dispatch<wl_output::WlOutput, u32> for WaylandShellState {
 impl Dispatch<KylverShellManagerV1, ()> for WaylandShellState {
     fn event(
         state: &mut Self,
-        _manager: &KylverShellManagerV1,
+        manager: &KylverShellManagerV1,
         event: kylver_shell_manager_v1::Event,
         _data: &(),
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
-        if let Some(event) = manager::translate_event(event) {
+        if let Some(event) = manager::manager_event(manager, event) {
             state.events.push_back(event);
         }
     }

@@ -10,7 +10,9 @@ use std::os::unix::fs::FileExt;
 use kylver_protocol::ipc::{
     CaptureEventPayload, CompositorSnapshot, HdrPopoverStateSnapshot, KeybindSummary,
 };
-use kylver_protocol::wayland::client::kylver_shell_manager_v1::Event;
+use kylver_protocol::wayland::client::kylver_shell_manager_v1::{
+    EVT_SHELL_COMMAND_FD_SINCE, Event,
+};
 use kylver_protocol::wayland::{pack_u64, unpack_u64};
 use rustix::fs::{MemfdFlags, memfd_create};
 use wayland_client::Proxy;
@@ -548,6 +550,41 @@ fn capture_event(json: &str) -> Option<WaylandEvent> {
         Ok(event) => Some(WaylandEvent::CaptureEvent(event)),
         Err(err) => {
             tracing::warn!(error = %err, "ignoring malformed capture_event payload");
+            None
+        }
+    }
+}
+
+pub(super) fn manager_event(manager: &KylverShellManagerV1, event: Event) -> Option<WaylandEvent> {
+    let Event::ShellCommandFd {
+        seq,
+        target,
+        action,
+        memfd,
+        byte_size,
+    } = event
+    else {
+        return translate_event(event);
+    };
+    if manager.version() < EVT_SHELL_COMMAND_FD_SINCE {
+        return None;
+    }
+    match kylver_protocol::wayland::command::read_args(memfd, byte_size) {
+        Ok(args_json) => Some(WaylandEvent::ShellCommand {
+            seq,
+            target,
+            action,
+            args_json,
+        }),
+        Err(error) => {
+            tracing::warn!(seq, %error, "invalid shell_command_fd payload");
+            if seq != 0 {
+                manager.shell_reply(
+                    seq,
+                    0,
+                    r#"{"error":"invalid shell_command_fd payload"}"#.to_owned(),
+                );
+            }
             None
         }
     }

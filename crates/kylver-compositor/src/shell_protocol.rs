@@ -278,13 +278,19 @@ impl ShellProtocolState {
 // pass the command, output configuration or identity as a single value.
 impl ShellProtocolState {
     /// Sends `shell_command(seq, target, action, args_json)` to all live shell managers.
-    pub fn send_shell_command(&mut self, seq: u32, target: &str, action: &str, args_json: &str) {
+    pub fn send_shell_command(
+        &mut self,
+        seq: u32,
+        target: &str,
+        action: &str,
+        args_json: &str,
+    ) -> Result<(), &'static str> {
         self.broadcast_command(events::ShellCommand {
             seq,
             target,
             action,
             args_json,
-        });
+        })
     }
 
     /// Sends a fire-and-forget hardware or shell-modal command (`seq = 0`) to all live shell
@@ -293,7 +299,9 @@ impl ShellProtocolState {
     /// Using `seq = 0` instructs `kylver-shell` to execute the action natively without emitting a
     /// `shell_reply` round-trip.
     pub fn send_hardware_command(&mut self, target: &str, action: &str, args_json: &str) {
-        self.send_shell_command(0, target, action, args_json);
+        if let Err(error) = self.send_shell_command(0, target, action, args_json) {
+            tracing::debug!(error, "shell hardware command not sent");
+        }
     }
 
     /// Sends updated `configure(width, height, scale_120, output_name)` events to all panels

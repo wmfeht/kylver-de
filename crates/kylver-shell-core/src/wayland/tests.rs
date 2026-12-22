@@ -188,7 +188,8 @@ fn registry_dispatch_negotiates_shell_manager_version_and_gates_quit_session() {
         (8, 8, true, true, true, true, true, true),
         (9, 9, true, true, true, true, true, true),
         (10, 10, true, true, true, true, true, true),
-        (11, 10, true, true, true, true, true, true),
+        (11, 11, true, true, true, true, true, true),
+        (12, 11, true, true, true, true, true, true),
     ] {
         let mut h = DispatchHarness::new();
         h.global(1, "kylver_shell_manager_v1", advertised_version);
@@ -817,4 +818,70 @@ fn protected_panel_requests_require_manager_v10() {
         assert_eq!(panel.set_protected(true), advertised >= 10);
         assert_eq!(panel.set_protected(false), advertised >= 10);
     }
+}
+
+#[test]
+fn shell_command_fd_dispatches_only_valid_arguments() {
+    use kylver_protocol::wayland::command::seal_args;
+    let args = format!(r#"["{}"]"#, "λ".repeat(4096));
+    let (file, byte_size) = seal_args(&args).expect("seal arguments");
+    for (version, seq, size, accepted) in [
+        (10, 1, byte_size, false),
+        (11, 5, byte_size - 1, false),
+        (11, 0, byte_size + 1, false),
+        (11, 6, byte_size, true),
+        (11, 0, byte_size, true),
+    ] {
+        let mut h = DispatchHarness::new();
+        h.global(1, "kylver_shell_manager_v1", version);
+        let manager = h.state.manager.clone().expect("bound shell manager");
+        h.dispatch(
+            &manager,
+            kylver_shell_manager_v1::Event::ShellCommandFd {
+                seq,
+                target: "test".into(),
+                action: "send".into(),
+                memfd: file.try_clone().expect("duplicate file").into(),
+                byte_size: size,
+            },
+        );
+        if accepted {
+            assert!(matches!(
+                h.state.events.pop_front(),
+                Some(WaylandEvent::ShellCommand {seq: actual, target, action, args_json})
+                    if actual == seq && target == "test" && action == "send" && args_json == args
+            ));
+        }
+        assert!(h.state.events.is_empty());
+    }
+}
+
+#[test]
+fn shell_command_fd_replies_with_failure_for_unpaired_surrogate() {
+    use kylver_protocol::wayland::command::seal_args;
+
+    let mut h = DispatchHarness::new();
+    h.global(1, "kylver_shell_manager_v1", 11);
+    let manager = h.state.manager.clone().expect("bound shell manager");
+    h.drain_requests();
+    let (file, byte_size) = seal_args(r#"["\uD800"]"#).expect("seal malformed arguments");
+    h.dispatch(
+        &manager,
+        kylver_shell_manager_v1::Event::ShellCommandFd {
+            seq: 7,
+            target: "test".into(),
+            action: "send".into(),
+            memfd: file.into(),
+            byte_size,
+        },
+    );
+    assert!(h.state.events.is_empty());
+    let reply = h.drain_requests();
+    assert!(!reply.is_empty());
+    manager.shell_reply(
+        7,
+        0,
+        r#"{"error":"invalid shell_command_fd payload"}"#.into(),
+    );
+    assert_eq!(reply, h.drain_requests());
 }

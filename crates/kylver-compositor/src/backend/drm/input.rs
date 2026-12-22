@@ -506,10 +506,14 @@ fn execute_drm_power_key_action(
         DrmPowerKeyAction::ShowPowerMenu => {
             if !rt.state.core.is_locked() && rt.state.shell.is_connected() {
                 let seq = rt.state.shell.next_command_seq();
-                rt.state
+                if rt
+                    .state
                     .shell
-                    .send_shell_command(seq, "kylver.power", "toggle", "[]");
-                rt.mark_all_enabled_outputs_dirty();
+                    .send_shell_command(seq, "kylver.power", "toggle", "[]")
+                    .is_ok()
+                {
+                    rt.mark_all_enabled_outputs_dirty();
+                }
             }
         }
     }

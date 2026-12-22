@@ -2,7 +2,12 @@
 
 //! Manager broadcasts and version-gated events.
 
-use kylver_protocol::ipc::CaptureEventPayload;
+use std::os::fd::AsFd;
+
+use kylver_protocol::{
+    ipc::CaptureEventPayload,
+    wayland::{command::seal_args, server::kylver_shell_manager_v1::EVT_SHELL_COMMAND_FD_SINCE},
+};
 use smithay::reexports::wayland_server::Resource;
 
 use super::{
@@ -20,6 +25,21 @@ pub(super) struct ShellCommand<'a> {
     pub target: &'a str,
     pub action: &'a str,
     pub args_json: &'a str,
+}
+
+impl ShellCommand<'_> {
+    fn needs_fd(&self) -> Result<bool, &'static str> {
+        // Reserve the header, sequence and three length-prefixed, padded strings.
+        const WIRE_STRING_BUDGET: usize = 4096 - 36;
+        let route_bytes = self.target.len() + self.action.len();
+        if route_bytes > WIRE_STRING_BUDGET
+            || self.target.contains('\0')
+            || self.action.contains('\0')
+        {
+            return Err("invalid shell command target or action");
+        }
+        Ok(self.args_json.len() > 3072 || self.args_json.len() > WIRE_STRING_BUDGET - route_bytes)
+    }
 }
 
 impl ShellProtocolState {
@@ -84,22 +104,54 @@ impl ShellProtocolState {
         }
     }
 
-    pub(super) fn broadcast_command(&mut self, command: ShellCommand<'_>) {
+    pub(super) fn broadcast_command(
+        &mut self,
+        command: ShellCommand<'_>,
+    ) -> Result<(), &'static str> {
+        self.managers.retain(|(_, mgr)| mgr.is_alive());
+        if self.managers.is_empty() {
+            return Err("kylver-shell is not connected");
+        }
+        let payload = if command.needs_fd()? {
+            if self
+                .managers
+                .iter()
+                .any(|(_, manager)| manager.version() < EVT_SHELL_COMMAND_FD_SINCE)
+            {
+                return Err("large shell commands require kylver-shell manager v11");
+            }
+            Some(
+                seal_args(command.args_json)
+                    .map_err(|_| "cannot seal large shell command payload")?,
+            )
+        } else {
+            None
+        };
         let ShellCommand {
             seq,
             target,
             action,
             args_json,
         } = command;
-        self.managers.retain(|(_, mgr)| mgr.is_alive());
         for (_, manager) in &self.managers {
-            manager.shell_command(
-                seq,
-                target.to_owned(),
-                action.to_owned(),
-                args_json.to_owned(),
-            );
+            if let Some((file, size)) = &payload {
+                manager.shell_command_fd(
+                    seq,
+                    target.to_owned(),
+                    action.to_owned(),
+                    file.as_fd(),
+                    *size,
+                );
+            } else {
+                manager.shell_command(
+                    seq,
+                    target.to_owned(),
+                    action.to_owned(),
+                    args_json.to_owned(),
+                );
+            }
         }
+        Ok(())
     }
 
     pub fn mark_atlas_resync_needed(&mut self) {
