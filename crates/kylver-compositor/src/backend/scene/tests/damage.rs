@@ -398,7 +398,12 @@ fn broker_badge_changes_output_pixels_and_damage_but_never_window_pixels() {
     assert_eq!(window(false), window(true));
     state.dispatch(Action::LockSession);
     let mut items = Vec::new();
-    broker_badge::emit(&mut items, &state, [200.0, 160.0]);
+    broker_badge::emit(
+        &mut items,
+        &state,
+        state.core.focused_output(),
+        [200.0, 160.0],
+    );
     assert!(items.is_empty());
 }
 

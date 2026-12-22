@@ -15,22 +15,7 @@ use kylver_protocol::ipc::{
 };
 use smithay::backend::input::{ButtonState, KeyState, Keycode};
 
-use crate::state::{KylverState, broker_badge_rect};
-
-fn over_badge(state: &KylverState) -> bool {
-    if !state.broker_activity || !state.core.is_dpms_on() || state.capture_blocked() {
-        return false;
-    }
-    let position = state.pointer_location;
-    let Some(output) = state.output_at_point(position) else {
-        return false;
-    };
-    let rect = output.logical_rect;
-    broker_badge_rect([rect.width, rect.height]).contains(
-        (position.x - f64::from(rect.x)) as f32,
-        (position.y - f64::from(rect.y)) as f32,
-    )
-}
+use crate::state::KylverState;
 
 struct Endpoint {
     listener: UnixListener,
@@ -151,7 +136,7 @@ impl BrokerProbe {
         if transition == ButtonState::Released {
             return consumed;
         }
-        if !over_badge(state) {
+        if !state.broker_badge_contains(state.pointer_location) {
             return false;
         }
         // The badge can stay visible until the next poll after revocation.

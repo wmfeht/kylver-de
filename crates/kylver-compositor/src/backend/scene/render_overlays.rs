@@ -466,7 +466,12 @@ pub(super) fn emit_dnd_and_cursor_layers(
         emit_dnd_icon_item(items, ctx, local_pointer);
     }
     if ctx.broker_badge {
-        super::broker_badge::emit(items, ctx.state, ctx.viewport.src_logical_size);
+        super::broker_badge::emit(
+            items,
+            ctx.state,
+            ctx.viewport.scene_output_id,
+            ctx.viewport.src_logical_size,
+        );
     }
     if !on_output {
         return;

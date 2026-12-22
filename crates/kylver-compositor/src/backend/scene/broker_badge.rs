@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT
 
-use kylver_core::Rect;
+use kylver_core::{OutputId, Rect};
 use kylver_gpu::SceneItem;
 
-use crate::state::{KylverState, broker_badge_rect};
+use crate::state::KylverState;
 
 use super::quads::screen_pose;
 
@@ -26,11 +26,16 @@ const STOP: [[u8; 4]; 15] = [
     [90, 17, 9, 3],
 ];
 
-pub(super) fn emit(items: &mut Vec<SceneItem<'_>>, state: &KylverState, size: [f32; 2]) {
+pub(super) fn emit(
+    items: &mut Vec<SceneItem<'_>>,
+    state: &KylverState,
+    output: OutputId,
+    size: [f32; 2],
+) {
     if !state.broker_activity || state.core.is_locked() {
         return;
     }
-    let rect = broker_badge_rect(size);
+    let rect = state.broker_badge_rect(output, size);
     let scale = rect.width / 112.0;
     let mut fill = |xywh: [u8; 4], radius: f32, color| {
         let [x, y, w, h] = xywh.map(|value| f32::from(value) * scale);

@@ -228,11 +228,13 @@ impl KylverState {
             return;
         }
 
-        let bar_or_overlay = self.shell_panel_under_pointer_in_layers(
-            panel_layer_rank(PanelLayer::Bar),
-            panel_layer_rank(PanelLayer::Overlay),
-        );
-        if let Some(panel_hit) = bar_or_overlay {
+        let over_badge = self.broker_badge_contains(next);
+        if !over_badge
+            && let Some(panel_hit) = self.shell_panel_under_pointer_in_layers(
+                panel_layer_rank(PanelLayer::Bar),
+                panel_layer_rank(PanelLayer::Overlay),
+            )
+        {
             self.forward_overview_motion_to_panel(panel_hit, next, time_msec);
             return;
         }
@@ -254,7 +256,11 @@ impl KylverState {
         }
         self.sync_cursor_output_membership();
 
-        let hovered = self.overview_item_at(next.x as f32, next.y as f32);
+        let hovered = if over_badge {
+            None
+        } else {
+            self.overview_item_at(next.x as f32, next.y as f32)
+        };
         if hovered != self.core.overview().hovered_item {
             self.dispatch(Action::OverviewHoverItem(hovered));
         }
