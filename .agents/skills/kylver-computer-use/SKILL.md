@@ -60,7 +60,11 @@ Before keyboard input, require `focused_window`, `keyboard_owner.ref` and any `b
 
 Only `--app zenity` reports submitted text. After Enter, poll `desktop.snapshot` for up to five seconds while `application.status` is `running`. Require `submitted` and the exact expected `application.text` before reporting success.
 
-## Manual Audio rehearsal
+## Audio inspection checks
+
+For automated service coverage, run `mise run test-audio-inspection`. It uses mock consent and a private PipeWire server with two virtual outputs. If a dependency is missing, report the gap and leave the user's audio session untouched.
+
+### Manual Audio rehearsal
 
 The [private Audio rehearsal](../../../docs/architecture/computer-use.md#rehearse-one-audio-read) defaults to a nested window with a debug broker and a synthetic muted output at 50%. Only the human operator may answer the prompt within 15 seconds. Never automate consent or retry against the user's desktop.
 
@@ -70,7 +74,7 @@ The [private Audio rehearsal](../../../docs/architecture/computer-use.md#rehears
 
 For physical validation, have the operator log in on a dedicated Linux virtual console with mirroring disabled and append `drm` to each command. In separate runs of `mise run demo-automation-audio -- stop drm`, use **Super+Escape** or click STOP within one second of badge presentation. Record both results per display.
 
-Every run must refuse the second read, snapshot, screenshot and mute change. Both backends use synthetic Audio. Production grants remain disabled.
+Every run must refuse repeated reads, an unissued device reference, a snapshot, a screenshot and both attempts at the same mute change. Both backends use synthetic Audio. Production grants remain disabled.
 
 ## Live broker
 
