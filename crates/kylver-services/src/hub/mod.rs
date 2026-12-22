@@ -16,7 +16,7 @@ use crate::{
 };
 
 mod agent_consent;
-pub use agent_consent::ConsentPrompt;
+pub use agent_consent::{ConsentPrompt, ConsentPurpose};
 mod brightness;
 mod capture;
 mod configuration;

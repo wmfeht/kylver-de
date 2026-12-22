@@ -254,12 +254,12 @@ impl ShellComponent for LuauModalSurface {
         let hit = self
             .rendered_consent
             .get()
-            .filter(|id| key == Some(format!("audio-consent-{id}-true").as_str()));
+            .filter(|id| key == Some(format!("agent-consent-{id}-true").as_str()));
         if pressed {
             self.pressed_consent = hit;
         } else if let Some(id) = self.pressed_consent.take()
             && hit == Some(id)
-            && self.active_modal.answer_audio_consent(id, true)
+            && self.active_modal.answer_agent_consent(id, true)
         {
             self.dispatcher
                 .dispatch(ShellAction::HidePanel(LUAU_MODAL_SURFACE_ID.to_owned()));
@@ -306,7 +306,7 @@ impl ShellComponent for LuauModalSurface {
 
     fn on_hide(&mut self) {
         if let Some(id) = self.rendered_consent.take() {
-            self.active_modal.answer_audio_consent(id, false);
+            self.active_modal.answer_agent_consent(id, false);
         }
         self.pressed_consent = None;
         self.rendered_protected.set(false);
@@ -351,7 +351,7 @@ impl ShellComponent for LuauModalSurface {
         self.sync_image_pool_for_modal(Some(&modal.ext_id));
 
         if modal.ext_id == "kylver.agent-consent" {
-            if matches!(key.key, Key::Escape | Key::Enter) && self.active_modal.deny_audio_consent()
+            if matches!(key.key, Key::Escape | Key::Enter) && self.active_modal.deny_agent_consent()
             {
                 dispatcher.dispatch(ShellAction::HidePanel(LUAU_MODAL_SURFACE_ID.to_owned()));
                 dispatcher.dispatch(ShellAction::RequestRedraw);
@@ -502,7 +502,7 @@ impl ShellComponent for LuauModalSurface {
 
 impl Drop for LuauModalSurface {
     fn drop(&mut self) {
-        self.active_modal.deny_audio_consent();
+        self.active_modal.deny_agent_consent();
         self.image_pool.clear();
     }
 }

@@ -8,7 +8,7 @@ use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 use zbus::{Connection, fdo, message::Header};
 
@@ -21,7 +21,28 @@ const TTL: Duration = Duration::from_secs(15);
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug)]
+struct PanelClient {
+    output: String,
+    socket: UnixStream,
+    peer: Peer,
+    deadline: Instant,
+}
+
+impl PanelClient {
+    fn current(&self) -> bool {
+        self.peer.current() && connected(&self.socket) && Instant::now() < self.deadline
+    }
+}
+
+#[derive(Debug)]
+pub enum ConsentPurpose {
+    Audio,
+    StatusBar { output: String },
+}
+
+#[derive(Debug)]
 pub struct ConsentPrompt {
+    panel: Option<Arc<PanelClient>>,
     id: u64,
     caller: String,
     decision: oneshot::Sender<bool>,
@@ -29,11 +50,41 @@ pub struct ConsentPrompt {
 
 impl ConsentPrompt {
     pub fn channel(caller: String) -> (Self, oneshot::Receiver<bool>) {
+        Self::new(caller, None)
+    }
+
+    pub fn panel_for_client(
+        socket: &UnixStream,
+        output: &str,
+    ) -> Option<(Self, oneshot::Receiver<bool>)> {
+        if !(1..=32).contains(&output.len())
+            || !output.as_bytes()[0].is_ascii_alphanumeric()
+            || !output
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+        {
+            return None;
+        }
+        socket.local_addr().ok()?.as_pathname()?;
+        let peer = Peer::client(socket)?;
+        let caller = peer.label()?;
+        let panel = PanelClient {
+            output: output.to_owned(),
+            socket: socket.try_clone().ok()?,
+            peer,
+            deadline: Instant::now() + TTL,
+        };
+        let (prompt, receiver) = Self::new(caller, Some(Arc::new(panel)));
+        prompt.current().then_some((prompt, receiver))
+    }
+
+    fn new(caller: String, panel: Option<Arc<PanelClient>>) -> (Self, oneshot::Receiver<bool>) {
         let (decision, receiver) = oneshot::channel();
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         (
             Self {
                 id,
+                panel,
                 caller,
                 decision,
             },
@@ -47,8 +98,27 @@ impl ConsentPrompt {
     pub fn caller(&self) -> &str {
         &self.caller
     }
+    pub fn purpose(&self) -> ConsentPurpose {
+        match &self.panel {
+            Some(panel) => ConsentPurpose::StatusBar {
+                output: panel.output.clone(),
+            },
+            None => ConsentPurpose::Audio,
+        }
+    }
+
+    pub fn current_check(&self) -> impl Fn() -> bool + use<> {
+        let panel = self.panel.clone();
+        move || panel.as_deref().is_none_or(PanelClient::current)
+    }
+
+    pub fn current(&self) -> bool {
+        self.panel.as_deref().is_none_or(PanelClient::current)
+    }
+
     pub fn answer(self, allow: bool) {
-        let _ = self.decision.send(allow);
+        let approved = allow && self.current();
+        let _ = self.decision.send(approved);
     }
 }
 

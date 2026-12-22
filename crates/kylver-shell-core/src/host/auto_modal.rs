@@ -22,7 +22,7 @@ impl ShellHost {
         let hide = dispatcher.clone();
         self.hub.start_agent_consent(
             move |prompt| {
-                if !active.open_audio_consent(prompt) {
+                if !active.open_agent_consent(prompt) {
                     return false;
                 }
                 dispatcher.dispatch(ShellAction::ShowPanel(LUAU_MODAL_SURFACE_ID.to_owned()));
@@ -31,8 +31,8 @@ impl ShellHost {
             },
             move |id| {
                 let dismissed = match id {
-                    Some(id) => dismiss.answer_audio_consent(id, false),
-                    None => dismiss.deny_audio_consent(),
+                    Some(id) => dismiss.answer_agent_consent(id, false),
+                    None => dismiss.deny_agent_consent(),
                 };
                 if dismissed {
                     hide.dispatch(ShellAction::HidePanel(LUAU_MODAL_SURFACE_ID.to_owned()));

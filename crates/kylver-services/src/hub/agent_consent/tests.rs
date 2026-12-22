@@ -101,3 +101,29 @@ fn agent_consent_exports_ticket_methods_only_in_debug_builds() {
     assert_eq!(xml.contains("BeginAudioInspection"), cfg!(debug_assertions));
     assert_eq!(xml.contains("ReadAudioInspection"), cfg!(debug_assertions));
 }
+
+#[test]
+fn agent_consent_panel_requires_a_named_connection_and_live_caller_before_approval() {
+    let (socket, client) = UnixStream::pair().expect("socket");
+    assert!(ConsentPrompt::panel_for_client(&socket, "DP-1").is_none());
+    let make_prompt = |deadline| {
+        let panel = PanelClient {
+            output: "DP-1".to_owned(),
+            peer: Peer::client(&socket).expect("peer"),
+            socket: socket.try_clone().expect("socket"),
+            deadline,
+        };
+        ConsentPrompt::new("test".to_owned(), Some(Arc::new(panel)))
+    };
+    let (expired, mut decision) = make_prompt(Instant::now());
+    assert!(!expired.current());
+    expired.answer(true);
+    assert_eq!(decision.try_recv(), Ok(false));
+
+    let (pending, mut decision) = make_prompt(Instant::now() + TTL);
+    assert!(pending.current());
+    drop(client);
+    assert!(!pending.current());
+    pending.answer(true);
+    assert_eq!(decision.try_recv(), Ok(false));
+}
