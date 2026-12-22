@@ -53,3 +53,5 @@ impl TrustedExecutable {
                 .is_ok_and(|m| m.dev() == self.device && m.ino() == self.inode)
     }
 }
+
+pub mod scene;

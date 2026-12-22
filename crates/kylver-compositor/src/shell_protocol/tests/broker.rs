@@ -34,7 +34,7 @@ fn trusted_server(dir: &Path) -> IpcServer {
     let binary = env::current_exe().expect("test binary");
     let control = dir.join("control");
     let server = IpcServer::bind_with_broker(control.clone(), Some(&binary)).expect("bind server");
-    assert_eq!(server.poll_fds().expect("wakeup sources").len(), 2);
+    assert_eq!(server.poll_fds().expect("wakeup sources").len(), 3);
     let meta = fs::metadata(readiness_path(&control)).expect("probe socket");
     assert_eq!(meta.permissions().mode() & 0o777, 0o600);
     server
@@ -98,3 +98,5 @@ fn broker_readiness_withholds_signal_during_protection_and_lock() {
     assert!(state.core.is_locked());
     assert!(probe(&mut server, &mut state).is_empty());
 }
+
+mod scene;

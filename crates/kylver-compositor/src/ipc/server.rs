@@ -126,6 +126,19 @@ impl IpcServer {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn grant_panel_for_test(
+        &mut self,
+        state: &KylverState,
+        scope: kylver_protocol::ipc::broker::scene::InspectPanel,
+        deadline: Instant,
+    ) {
+        self.broker
+            .as_mut()
+            .expect("broker")
+            .grant(state, scope, deadline);
+    }
+
     /// Returns the filesystem path of the bound control socket.
     #[must_use]
     pub fn socket_path(&self) -> &Path {
@@ -146,7 +159,7 @@ impl IpcServer {
     pub(crate) fn poll_fds(&self) -> anyhow::Result<Vec<OwnedFd>> {
         let mut fds = vec![self.poll_fd()?];
         if let Some(broker) = &self.broker {
-            fds.push(broker.poll_fd()?);
+            broker.poll_fds(&mut fds)?;
         }
         Ok(fds)
     }
@@ -166,7 +179,8 @@ impl IpcServer {
     /// waiting for a relayed `shell_reply` or shell restart, or draining a response).
     #[must_use]
     pub fn has_active_io(&self) -> bool {
-        !self.readers.is_empty()
+        self.broker.as_ref().is_some_and(BrokerProbe::has_active_io)
+            || !self.readers.is_empty()
             || !self.pending_replies.is_empty()
             || !self.pending_restarts.is_empty()
             || !self.writers.is_empty()
@@ -192,7 +206,7 @@ impl IpcServer {
     pub(crate) fn poll_with_accept_limit(&mut self, state: &mut KylverState, limit: usize) -> bool {
         let now = Instant::now();
         let _ = state.poll_session_lock();
-        if let Some(broker) = &self.broker {
+        if let Some(broker) = &mut self.broker {
             broker.poll(state);
         }
 
