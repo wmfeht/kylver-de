@@ -417,6 +417,23 @@ done
 mise run test -- "${exclude[@]}" --test "$app" -- --ignored --nocapture "${app}_"
 '''
 
+[tasks.test-panel-inspection]
+description = "Verify panel inspection with a private Wayland shell process"
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+cargo build --workspace --bin kylver-shell --all-features
+exclude=()
+for crate in crates/*; do
+  if [[ "$crate" != crates/kylver-compositor ]]; then
+    exclude+=(--exclude "${crate##*/}")
+  fi
+done
+KYLVER_SHELL_BIN="$(realpath -e "${CARGO_TARGET_DIR:-target}/debug/kylver-shell")"
+export KYLVER_SHELL_BIN
+mise run test -- "${exclude[@]}" --lib -- --ignored panel_process_
+'''
+
 [tasks.test-audio-inspection]
 description = "Verify single-use Audio observations against a private PipeWire server"
 run = '''
