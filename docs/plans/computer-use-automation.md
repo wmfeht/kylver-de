@@ -2,13 +2,13 @@
 
 **Goal — full desktop control with the user's permission.** An agent should be able to find an application in the launcher or Overview, manage its windows across workspaces and outputs, inspect and capture an authorized surface, and interact with Wayland and XWayland applications. Bind accessibility objects to the granted window and guard keyboard and pointer delivery against focus changes, modals and physical takeover. Rune controls are the first test surfaces.
 
-**Next live broker milestone — one Audio inspection.** The user approves a single read of the default output's mute state and volume. Access must stay visible and immediately revocable. A second read must require fresh consent. The broker still returns zero grants. Its live dispatcher does not invoke the protected prompt.
+**Next live broker milestone — one Audio inspection.** Validate the [private Audio rehearsal](../architecture/computer-use.md#rehearse-one-audio-read) with a human operator. The launcher supplies a synthetic default output. The debug broker can request a single read of its mute state and volume. The packaged broker still grants no access. Live use requires evidence of visible, immediately revocable access and fresh consent for each read.
 
 See the [operator guide](../architecture/computer-use.md) for the available hosts, the [verification record](#verification-record) for test coverage and the [automation proposal](../proposals/computer-use-and-desktop-automation.md) for the full contract.
 
 ## How to schedule the work
 
-Confirm that the activity indicator has been presented before authorizing access. Continue authoritative shell observations and adoption of the typed protocol in parallel. Connect the broker to the grant and reference policies before enabling scoped queries. Wire the consent prompt only once access can be shown and stopped. In parallel, exercise desktop navigation and input on private compositor hosts. Serialize changes to each shared dispatcher or protocol definition.
+Confirm that the activity indicator has been presented before authorizing access. Continue authoritative shell observations and adoption of the typed protocol in parallel. Connect the broker to the grant and reference policies before enabling scoped queries. Validate the protected prompt and emergency stop together before enabling production consent. In parallel, exercise desktop navigation and input on private compositor hosts. Serialize changes to each shared dispatcher or protocol definition.
 
 Implement new operations behind closed live gates. A reviewed implementation can merge while its capability remains unavailable. Check off a task when its tests pass and record the command, backend, result and any missing evidence. Promote only the named capability after its release criteria pass. Never fall back to another session or the ambient desktop after a refusal.
 
@@ -59,7 +59,7 @@ The live inspection, semantic action, capture and foreground input checks below 
 
 - [ ] **Visible access and stop**
 
-  Verify visibility on each required physical output with the no-access drill. Require a compositor presentation receipt before issuing production leases. Block delivery if the indicator cannot be shown. Test cancellation during a wait and restart with an active grant. No queued work may resume on unlock.
+  The debug broker requires a matching STOP presentation receipt on every enabled output. Verify physical visibility and revocation per output and trigger. Require the same checks before issuing production leases. Test cancellation during a wait and restart with an active grant. No queued work may resume on unlock.
 
 - [x] **Surface identity policy**
 
@@ -79,7 +79,9 @@ The live inspection, semantic action, capture and foreground input checks below 
 
 - [ ] **Consent integration**
 
-  After the shell authentication, indicator and scoped query tasks, connect the protected prompt to the broker. Exercise the one-shot Audio read first. Add an explicit single-surface prompt with caller, isolation, scope, risk, duration and default Deny before allowing repeated inspection. Test consent replacement, expiry, disconnect and denial via Enter or Escape. Never reuse Audio consent for a surface grant.
+  Run `mise run demo-automation-audio -- deny`, then repeat with `allow` and `stop`. Only the operator may answer the prompt. Check that STOP during the one-second wait prevents the read. Verify exactly one approved reply with only mute and volume data, then refusal of a second read, desktop snapshot, screenshot and mute change. Repeat on the required physical configurations before enabling live Audio access.
+
+  After scoped queries, add an explicit single-surface prompt with caller, isolation, scope, risk, duration and default Deny before allowing repeated inspection. Test consent replacement, expiry, disconnect and denial via Enter or Escape. Never reuse Audio consent for a surface grant.
 
 **Release evidence.** Use the real CLI, broker, shell and compositor in a private session. Show an allowed read and a refused out-of-scope read. Revoke while waiting, then try stale references and cached replies. Verify no reads after revocation, no writes and no screenshots. Keep inspection disabled until these checks pass.
 
@@ -291,6 +293,9 @@ The [operator guide](../architecture/computer-use.md) gives commands and example
 | Application overlays and clicks | `mise run demo-strata -- --overlays` compares full and filtered overlays on one committed frame, refuses a superseded capture and a filtered-out mark, then checks the preview text after a mark click. `mise run test-zenity` checks real AT-SPI bounds and annotations. `mise run test-firefox` verifies the submission result and stale capture refusals. | Semantic activation, more pointer events and live binding. |
 | File workflows | `mise run demo-strata -- --rename` opened the Rename editor with F2, replaced Launch.txt with Brief.txt and verified its text. The private child test verified read-only originals and reset between launches. | Verify on-disk results independently during the same Strata run. |
 | Presentation | Per-output DRM tests cover vblank correlation, sequence wrap, a frozen capture selector and an active mirror with a sleeping source. | Physical scanout on independent CRTCs, hardware timestamps and capture correlation. |
+| Emergency stop | The operator reported success with the DRM no-access drill at `939c565d`. No per-trigger results or display configuration were supplied. | Confirm both triggers on each output with an active grant. Verify physical page flips separately from nested submission. |
+| Audio rehearsal | `mise run test` passed 484 service tests and 64 broker tests, including an approved read and cancellation with private mock peers. `mise run test-scenarios` passed all seven offline cases. | Validate real Audio separately. |
+| Nested Audio expiry | Under Xvfb the real CLI, debug broker, shell and compositor used synthetic Audio. `doctor --automation` reported the compositor ready before the protected prompt, unavailable during it and ready again after expiry. Both reads, the snapshot, screenshot and mute change were refused. The broker returned no Audio values and reported `delivered` as `false` for the mutation. | Confirm Allow once, explicit denial and both STOP triggers with a human operator. |
 | Live session | Broker startup, mutually authenticated readiness, private journal and zero-grant refusal. Protected panels suppress capture and inspection during sensitive transitions. Shell tests cover a native one-time Audio consent prompt, denial, expiry, pointer leave and prompt replacement. | End-to-end broker consent and scoped authorization, visible activity and emergency stop, revocation under real input, first-party dispatch and third-party binding. |
 
 Keep grants empty until the live inspection gate passes. Require fresh consent for every expansion of scope or capability.

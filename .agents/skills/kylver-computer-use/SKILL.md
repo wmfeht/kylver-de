@@ -60,6 +60,16 @@ Before keyboard input, require `focused_window`, `keyboard_owner.ref` and any `b
 
 Only `--app zenity` reports submitted text. After Enter, poll `desktop.snapshot` for up to five seconds while `application.status` is `running`. Require `submitted` and the exact expected `application.text` before reporting success.
 
+## Manual Audio rehearsal
+
+The [private nested rehearsal](../../../docs/architecture/computer-use.md#rehearse-one-audio-read) uses a debug broker and a synthetic muted output at 50%. Only the human operator may answer the prompt. Never automate consent or retry against the user's desktop.
+
+- `mise run demo-automation-audio -- deny` checks refusal. Only count explicit denial if the operator dismissed the prompt before expiry.
+- `mise run demo-automation-audio -- allow` expects one reply with only `id`, `ok`, `muted` and `volume_pct`.
+- `mise run demo-automation-audio -- stop` requires the operator to click STOP or press Super+Escape within one second of badge presentation after approval.
+
+Every run must refuse the second read, snapshot, screenshot and mute change. This exercise grants no access to the user's desktop.
+
 ## Live broker
 
 Run `kylverctl doctor --automation --json` to check live broker readiness, window coverage and limits. The current live broker grants no desktop access. A passing readiness check grants no permissions.

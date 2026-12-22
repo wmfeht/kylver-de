@@ -334,16 +334,36 @@ Run `mise run demo-automation-stop -- nested` from a graphical session. This bui
 
 The badge expires after 30 seconds. The launcher requests compositor shutdown after 35 seconds and allows five seconds for cleanup. Wait for the terminal to return before starting another drill. An expiry or lost focus does not count as a successful stop. Verify actual grant revocation separately when live access becomes available.
 
+## Rehearse one Audio read
+
+From the repository root in a graphical session, run each command separately. The [launcher](../../scripts/demo-automation-audio.sh) starts a nested debug compositor, shell, broker and CLI with a temporary home, runtime directory and private session bus. It supplies a synthetic `pw-dump` with one muted output at 50%. Use the launcher for isolation. Starting the debug broker alone does not provide a synthetic output. The packaged broker still refuses desktop access.
+
+Keep the nested window focused and visible. A person must respond to the protected prompt within 15 seconds. Never automate the decision.
+
+| Command | Operator action | Expected result |
+| --- | --- | --- |
+| `mise run demo-automation-audio -- deny` | Press Escape while the prompt is visible. | No badge or Audio data. Count this as an explicit denial only if you dismissed the prompt before expiry. |
+| `mise run demo-automation-audio -- allow` | Click **Allow once** and wait for the red STOP badge to clear. | The first read returns only `{"id":2,"ok":true,"muted":true,"volume_pct":50}`. |
+| `mise run demo-automation-audio -- stop` | Click **Allow once**. As soon as STOP appears, press Super+Escape or click STOP within one second. | The launcher confirms an explicit emergency stop and no Audio data. Repeat with the other trigger. |
+
+Every run checks that the second read, desktop snapshot, screenshot and mute change are refused. The mutation must report `delivered` as `false`. A new attempt requires a new session and fresh consent. Save the terminal output before closing it. The launcher removes its private files on exit.
+
 ## Live release boundary
 
 The broker checks compositor readiness over a separate Unix socket beside the control socket with the suffix `.broker`. Both peers verify the UID, executable path and file identity. The compositor only sends a fixed readiness marker when it has a compatible trusted shell and capture is unblocked. The doctor field `compositor_ready` records this check. It carries no grant or scene data.
 
 A separate authenticated `.broker.scene` channel can return one panel's geometry and frame metadata under a revocable lease. Only tests can issue a lease. Shell manager v11 also supports sealed JSON arguments up to 4 MiB via `shell_command_fd`. A v10 manager retains panel protection and accepts inline commands. Large commands fail immediately with that peer.
 
-While a test panel lease is active, the nested and DRM input paths intercept physical Super+Escape before dispatching shortcuts. This closes pending scene requests and revokes any active watch. Without a lease, the chord follows normal keyboard routing. Session pause, keyboard or pointer removal on DRM and nested focus loss also cancel scene access.
+While a test panel lease or debug activity watch is active, the nested and DRM input paths intercept physical Super+Escape before dispatching shortcuts. This closes pending scene requests and revokes any active watch. When automation is inactive, the chord follows normal keyboard routing. Session pause, keyboard or pointer removal on DRM and nested focus loss also cancel scene access.
 
-The compositor draws a STOP badge near the top center of each display while a test lease or watch is active. Single-window captures omit it. Pressing the primary pointer button on the badge revokes access immediately. The compositor also consumes the matching release from that device even if the pointer moves away. Private socket tests cover both stop methods. Physical display and input validation are still pending, and production grants remain disabled.
+The compositor draws a STOP badge near the top center of each display while a test lease or watch is active. Single-window captures omit it. Pressing the primary pointer button on the badge revokes access immediately. The compositor also consumes the matching release from that device even if the pointer moves away. Private socket tests cover both stop methods. Physical validation with actual grants remains pending.
 
-The shell exports `org.kylver.Shell.AgentConsent` at `/org/kylver/Shell/AgentConsent`. Its `RequestAudioInspection(h) → b` method verifies the calling broker and identifies the client from an accepted Unix socket. The native protected dialog offers a one-time decision about reading mute and volume. It expires after 15 seconds. Enter and Escape deny the request. Approval requires a matching button press and release. The broker authenticates the shell's unique bus owner before forwarding a descriptor in private bus tests. The live dispatcher does not yet request consent or issue grants. The next live check requires one approved read followed by a refusal until fresh consent.
+The shell exports `org.kylver.Shell.AgentConsent` at `/org/kylver/Shell/AgentConsent`. Its `RequestAudioInspection(h) → b` method verifies the calling broker and identifies the client from an accepted Unix socket. The native protected dialog offers a one-time decision about reading mute and volume. It expires after 15 seconds. Enter and Escape deny the request. Approval requires a matching button press and release. The broker authenticates the shell's unique bus owner before forwarding a descriptor.
+
+Only the debug broker launched with `--demo-audio-inspection` offers the rehearsal. A direct client requests just `audio.inspect` in `hello` and receives zero standing grants. Its first bare `ui.inspect` for `audio.default_output` can prompt once. The broker checks that the compositor launched the shell. The debug shell issues a three-second ticket through `BeginAudioInspection` after approval. Only the same broker connection can redeem it for the original connected client.
+
+The broker sends `ShowActivity` over `.broker.scene` and requires a matching presentation receipt for the current activation on every enabled output. This watch carries no panel lease. The nested backend checks submission to a focused, visible window. DRM checks each current frame after a page flip. Enabled mirrors, outputs too small for the full badge, occlusion or loss of presentation block the read. Nested submission alone cannot verify physical scanout.
+
+After the receipt, the broker waits one second for STOP before spending its single use and calling `ReadAudioInspection`. The shell checks a fresh reading of the exact global default sink. The broker rechecks the watch and peers before returning data. Production grants remain disabled.
 
 The [plan](../plans/computer-use-automation.md) tracks the implementation against the [proposal](../proposals/computer-use-and-desktop-automation.md). Protected panel handling and successful fixture runs alone cannot authorize live access. Live inspection requires trusted consent, a verified broker channel, a visible grant indicator and immediate revocation. Live foreground input also requires physical interruption and release tests on nested and DRM backends, confinement evidence and verified application binding.
