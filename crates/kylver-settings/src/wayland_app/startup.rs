@@ -105,13 +105,22 @@ pub fn run_wayland_settings(initial_target: PageTarget) -> Result<()> {
         .run(None, &mut data, LoopData::dispatch_and_render)
         .context("kylver-settings calloop event loop failed")?;
 
+    shutdown_window(data, xdg_toplevel);
+    Ok(())
+}
+
+fn shutdown_window(data: LoopData, xdg_toplevel: xdg_toplevel::XdgToplevel) {
+    let mut runtime = data.runtime;
+    let _ = runtime.update_state(|state, _| {
+        state.notify_calibration_window_closed();
+        false
+    });
     // Cleanly tear down protocol proxies in reverse dependency order.
     data.rune_surface.destroy();
     xdg_toplevel.destroy();
     data.xdg_surface.destroy();
     data.wl_surface.destroy();
     let _ = data.conn.flush();
-    Ok(())
 }
 
 fn discover_globals(

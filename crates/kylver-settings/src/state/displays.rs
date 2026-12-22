@@ -167,6 +167,7 @@ impl SettingsState {
         self.displays = next;
         self.reconcile_display_draft(had_unsaved_draft);
         let _ = self.sync_compositor_hdr_revert_state(&prev_live);
+        let _ = self.reconcile_calibration_with_live_outputs();
     }
 
     pub(crate) fn poll_displays(&mut self) -> bool {
@@ -175,13 +176,48 @@ impl SettingsState {
         let had_error = self.drain_async_brightness_errors();
         self.apply_brightness_holds(&mut next, Instant::now());
         if !had_error && next == self.displays {
-            return self.sync_compositor_hdr_revert_state(&prev_live);
+            let revert_changed = self.sync_compositor_hdr_revert_state(&prev_live);
+            let cal_changed = self.reconcile_calibration_with_live_outputs();
+            return revert_changed || cal_changed;
         }
         let had_unsaved_draft = self.display_draft_has_changes();
         self.displays = next;
         self.reconcile_display_draft(had_unsaved_draft);
         let _ = self.sync_compositor_hdr_revert_state(&prev_live);
+        let _ = self.reconcile_calibration_with_live_outputs();
         true
+    }
+
+    fn reconcile_calibration_with_live_outputs(&mut self) -> bool {
+        let Some(output_name) = self
+            .hdr
+            .calibration_wizard
+            .is_active()
+            .then(|| {
+                self.hdr
+                    .calibration_wizard
+                    .active_output()
+                    .map(str::to_owned)
+            })
+            .flatten()
+        else {
+            return false;
+        };
+        let prev_step = self.hdr.calibration_wizard.step_kind();
+        let live_hdr = self
+            .displays
+            .outputs
+            .iter()
+            .find(|o| o.name == output_name)
+            .map(|o| o.hdr_enabled);
+        match live_hdr {
+            None => self.notify_calibration_output_disconnected(&output_name),
+            Some(hdr_enabled) if self.hdr.calibration_wizard.output_hdr_enabled != hdr_enabled => {
+                self.notify_calibration_output_mode_changed(&output_name, hdr_enabled);
+            }
+            Some(_) => return false,
+        }
+        self.hdr.calibration_wizard.step_kind() != prev_step
     }
 
     fn drain_async_brightness_errors(&mut self) -> bool {
@@ -448,63 +484,87 @@ impl SettingsState {
     /// Preserves the true confirmed SDR baseline when a prior countdown mirrored compositor-owned
     /// HDR confirmations without local non-HDR edits.
     pub fn apply_display_draft(&mut self) {
-        let previous_outputs = match self.display_revert_pending.as_ref() {
-            Some(pending) if !pending.has_local_non_hdr_changes => {
-                let mut baseline = self.displays.outputs.clone();
-                for out in &mut baseline {
-                    if pending.compositor_hdr_outputs.contains(&out.name) {
-                        out.hdr_enabled = false;
-                        out.hdr_active = false;
-                        out.hdr_revert_remaining_secs = None;
-                    }
-                }
-                baseline
-            }
-            Some(pending) => pending.previous_outputs.clone(),
-            None => self.displays.outputs.clone(),
-        };
+        let previous_outputs = self.resolve_apply_baseline();
         let pre_apply_live = self.displays.outputs.clone();
         let staged = self.display_draft_outputs.clone();
+        if let Some(locked_output) = self.locked_hdr_polarity_output(&staged) {
+            self.guard_calibration_unlocked(Some(&locked_output));
+            return;
+        }
         match self.host.save_display_layout(&staged) {
-            Ok(()) => {
-                self.save_error = None;
-                self.status_banner = None;
-                self.displays = self.host.load_displays();
-                self.display_draft_outputs = self.displays.outputs.clone();
-                let (compositor_hdr_outputs, _) = pending_hdr_outputs(&self.displays.outputs);
-                let pre_hdr_local_revert_outputs = compute_pre_hdr_local_outputs(
-                    &compositor_hdr_outputs,
-                    &staged,
-                    &previous_outputs,
-                );
-                let has_local_non_hdr_changes = !pre_hdr_local_revert_outputs.is_empty()
-                    || staged.iter().any(|out| {
-                        !compositor_hdr_outputs.contains(&out.name)
-                            && previous_outputs
-                                .iter()
-                                .find(|base| base.name == out.name)
-                                .is_some_and(|base| editable_differs(out, base))
-                    });
-                if compositor_hdr_outputs.is_empty() && !has_local_non_hdr_changes {
-                    self.display_revert_pending = None;
-                } else {
-                    self.open_choice = None;
-                    self.close_font_pickers();
-                    self.display_revert_pending = Some(DisplayRevertPending {
-                        previous_outputs,
-                        remaining_secs: DISPLAY_REVERT_TIMEOUT_SECS,
-                        last_tick: Instant::now(),
-                        compositor_hdr_outputs,
-                        pre_hdr_local_revert_outputs,
-                        has_local_non_hdr_changes,
-                    });
-                }
-            }
+            Ok(()) => self.finish_display_apply(previous_outputs, &staged),
             Err(err) => {
                 tracing::warn!(error = %err, "kylver-settings display layout apply failed");
                 self.reconcile_failed_display_apply(err, &previous_outputs, &pre_apply_live);
             }
         }
+    }
+
+    fn resolve_apply_baseline(&self) -> Vec<OutputSummary> {
+        let Some(pending) = self.display_revert_pending.as_ref() else {
+            return self.displays.outputs.clone();
+        };
+        if pending.has_local_non_hdr_changes {
+            return pending.previous_outputs.clone();
+        }
+        let mut baseline = self.displays.outputs.clone();
+        for out in &mut baseline {
+            if pending.compositor_hdr_outputs.contains(&out.name) {
+                out.hdr_enabled = false;
+                out.hdr_active = false;
+                out.hdr_revert_remaining_secs = None;
+            }
+        }
+        baseline
+    }
+
+    fn finish_display_apply(
+        &mut self,
+        previous_outputs: Vec<OutputSummary>,
+        staged: &[OutputSummary],
+    ) {
+        self.save_error = None;
+        self.status_banner = None;
+        self.displays = self.host.load_displays();
+        self.display_draft_outputs = self.displays.outputs.clone();
+        let (compositor_hdr_outputs, _) = pending_hdr_outputs(&self.displays.outputs);
+        let pre_hdr_local_revert_outputs =
+            compute_pre_hdr_local_outputs(&compositor_hdr_outputs, staged, &previous_outputs);
+        let has_local_non_hdr_changes = !pre_hdr_local_revert_outputs.is_empty()
+            || staged.iter().any(|out| {
+                !compositor_hdr_outputs.contains(&out.name)
+                    && previous_outputs
+                        .iter()
+                        .find(|base| base.name == out.name)
+                        .is_some_and(|base| editable_differs(out, base))
+            });
+        if compositor_hdr_outputs.is_empty() && !has_local_non_hdr_changes {
+            self.display_revert_pending = None;
+            return;
+        }
+        self.open_choice = None;
+        self.close_font_pickers();
+        self.display_revert_pending = Some(DisplayRevertPending {
+            previous_outputs,
+            remaining_secs: DISPLAY_REVERT_TIMEOUT_SECS,
+            last_tick: Instant::now(),
+            compositor_hdr_outputs,
+            pre_hdr_local_revert_outputs,
+            has_local_non_hdr_changes,
+        });
+    }
+
+    fn locked_hdr_polarity_output(&self, staged: &[OutputSummary]) -> Option<String> {
+        staged.iter().find_map(|draft| {
+            let locked = self.is_calibration_mutation_locked(Some(&draft.name));
+            let hdr_changed = self
+                .displays
+                .outputs
+                .iter()
+                .find(|live| live.name == draft.name)
+                .is_some_and(|live| live.hdr_enabled != draft.hdr_enabled);
+            (locked && hdr_changed).then(|| draft.name.clone())
+        })
     }
 
     pub(crate) fn reconcile_failed_display_apply(

@@ -173,6 +173,7 @@ struct SegmentRowSpec<'a, T> {
     meta: SearchMeta,
     options: &'a [(&'a str, T)],
     current: T,
+    locked: bool,
 }
 
 fn sdr_preset_matches(state: &SettingsState, query: &SearchQuery) -> bool {
@@ -229,6 +230,7 @@ struct MappingCtx<'a> {
     section: &'a SectionContext<'a>,
     name: &'a str,
     sdr: &'a SdrToHdrConfig,
+    locked: bool,
 }
 
 impl MappingCtx<'_> {
@@ -240,7 +242,7 @@ impl MappingCtx<'_> {
     ) {
         self.section
             .push_if(rows, self.section.matches(spec.meta), || {
-                sdr_slider(self.section.state, spec, make_patch)
+                sdr_slider(self.section.state, spec, self.locked, make_patch)
             });
     }
 }
@@ -259,6 +261,9 @@ pub(super) fn sdr_mapping_section(
         section: ctx,
         name: &selected.name,
         sdr: &sdr,
+        locked: ctx
+            .state
+            .is_calibration_mutation_locked(Some(&selected.name)),
     };
     let mut rows = Vec::new();
     ctx.push_if(&mut rows, !selected.hdr_enabled, || {
@@ -267,7 +272,7 @@ pub(super) fn sdr_mapping_section(
     ctx.push_if(
         &mut rows,
         ctx.output_hit || sdr_preset_matches(ctx.state, ctx.query),
-        || preset_pills_row(ctx.state, mctx.name),
+        || preset_pills_row(ctx.state, mctx.name, mctx.locked),
     );
     append_sdr_base_rows(&mctx, &mut rows);
     append_sdr_color_rows(&mctx, &mut rows);
@@ -294,34 +299,41 @@ fn hdr_off_hint(look: &KylverLook, name: &str) -> El {
         )
 }
 
-fn preset_pills_row(state: &SettingsState, connector: &str) -> El {
+fn preset_pills_row(state: &SettingsState, connector: &str, locked: bool) -> El {
     let look = &state.look;
-    let choices: Vec<OwnedSegmentChoice> = state
-        .hdr
-        .presets
-        .iter()
-        .map(|preset| {
-            let slug = preset.slug.clone();
-            let target = HdrPresetTarget::Output {
-                name: connector.to_owned(),
-            };
-            (
-                preset.label.clone(),
-                false,
-                Rc::new(move |s: &mut SettingsState, _: &mut Tx| {
-                    s.apply_hdr_preset(target.clone(), &slug);
-                }) as PickHandler,
-            )
-        })
-        .collect();
     let key = format!("{}-{connector}", SDR_PRESETS_META.id);
+    let control = if locked {
+        let labels: Vec<&str> = state.hdr.presets.iter().map(|p| p.label.as_str()).collect();
+        super::disabled_segmented_preview(look, &labels, None)
+    } else {
+        let choices: Vec<OwnedSegmentChoice> = state
+            .hdr
+            .presets
+            .iter()
+            .map(|preset| {
+                let slug = preset.slug.clone();
+                let target = HdrPresetTarget::Output {
+                    name: connector.to_owned(),
+                };
+                (
+                    preset.label.clone(),
+                    false,
+                    Rc::new(move |s: &mut SettingsState, _: &mut Tx| {
+                        s.apply_hdr_preset(target.clone(), &slug);
+                    }) as PickHandler,
+                )
+            })
+            .collect();
+        segmented_toggles_owned(look, &key, choices)
+    };
     option_row(
         look,
         RowSpec {
             key: &key,
             ..SDR_PRESETS_META.row_spec()
-        },
-        segmented_toggles_owned(look, &key, choices),
+        }
+        .disabled(locked),
+        control,
     )
 }
 
@@ -424,7 +436,7 @@ fn append_sdr_base_rows(mctx: &MappingCtx<'_>, rows: &mut Vec<Option<El>>) {
         sdr_white_patch,
     );
     ctx.push_if(rows, ctx.matches(SDR_EOTF_META), || {
-        sdr_eotf_row(&ctx.state.look, mctx.name, sdr.eotf)
+        sdr_eotf_row(&ctx.state.look, mctx.name, sdr.eotf, mctx.locked)
     });
     if let SdrEotfMode::Custom { gamma } = sdr.eotf {
         let range = Range::new(
@@ -510,6 +522,7 @@ fn append_sdr_color_rows(mctx: &MappingCtx<'_>, rows: &mut Vec<Option<El>>) {
                     ("Vivid", SdrGamutMapping::VividBt2020),
                 ],
                 current: sdr.gamut_mapping,
+                locked: mctx.locked,
             },
             |mode| SdrToHdrPatch {
                 gamut_mapping: Some(mode),
@@ -554,6 +567,7 @@ fn append_sdr_itm_rows(mctx: &MappingCtx<'_>, rows: &mut Vec<Option<El>>) {
                     ("AutoHDR", InverseToneMapMode::AutoHdr),
                 ],
                 current: sdr.inverse_tone_map,
+                locked: mctx.locked,
             },
             |mode| SdrToHdrPatch {
                 inverse_tone_map: Some(mode),
@@ -637,7 +651,7 @@ fn hdr_rolloff_patch(v: f64) -> HdrContentPatch {
     }
 }
 
-fn tonemap_row(look: &KylverLook, name: &str, current: ToneMapOperator) -> El {
+fn tonemap_row(look: &KylverLook, name: &str, current: ToneMapOperator, locked: bool) -> El {
     segment_row(
         look,
         SegmentRowSpec {
@@ -650,6 +664,7 @@ fn tonemap_row(look: &KylverLook, name: &str, current: ToneMapOperator) -> El {
                 ("Hard Clip", ToneMapOperator::HardClip),
             ],
             current,
+            locked,
         },
         |op| OutputHdrPatch {
             hdr_defaults: Some(HdrContentPatch {
@@ -732,13 +747,14 @@ pub(super) fn hdr_content_section(
     let cfg = ctx.state.hdr_output_config(&selected.name);
     let hdr = effective_output_hdr(ctx.state, &cfg);
     let name = &selected.name;
+    let locked = ctx.state.is_calibration_mutation_locked(Some(name));
     let mut rows = Vec::new();
     ctx.push_if(&mut rows, ctx.matches(HDR_TONEMAP_META), || {
-        tonemap_row(look, name, hdr.tone_map)
+        tonemap_row(look, name, hdr.tone_map, locked)
     });
     for (spec, patch) in hdr_content_sliders(name, &hdr) {
         ctx.push_if(&mut rows, ctx.matches(spec.meta), || {
-            hdr_slider(ctx.state, spec, patch)
+            hdr_slider(ctx.state, spec, locked, patch)
         });
     }
     if hdr.tone_map == ToneMapOperator::SplineRolloff {
@@ -757,6 +773,7 @@ pub(super) fn hdr_content_section(
                     (f64::from(hdr.rolloff_knee), range, ""),
                     true,
                 ),
+                locked,
                 hdr_rolloff_patch,
             )
         });
@@ -767,9 +784,10 @@ pub(super) fn hdr_content_section(
 fn sdr_slider(
     state: &SettingsState,
     spec: HdrSliderSpec<'_>,
+    locked: bool,
     make_patch: impl Fn(f64) -> SdrToHdrPatch + 'static,
 ) -> El {
-    output_slider_row(state, spec, move |v| OutputHdrPatch {
+    output_slider_row(state, spec, locked, move |v| OutputHdrPatch {
         sdr_defaults: Some(make_patch(v)),
         ..OutputHdrPatch::default()
     })
@@ -778,9 +796,10 @@ fn sdr_slider(
 fn hdr_slider(
     state: &SettingsState,
     spec: HdrSliderSpec<'_>,
+    locked: bool,
     make_patch: impl Fn(f64) -> HdrContentPatch + 'static,
 ) -> El {
-    output_slider_row(state, spec, move |v| OutputHdrPatch {
+    output_slider_row(state, spec, locked, move |v| OutputHdrPatch {
         hdr_defaults: Some(make_patch(v)),
         ..OutputHdrPatch::default()
     })
@@ -789,74 +808,91 @@ fn hdr_slider(
 fn output_slider_row(
     state: &SettingsState,
     spec: HdrSliderSpec<'_>,
+    locked: bool,
     make_patch: impl Fn(f64) -> OutputHdrPatch + 'static,
 ) -> El {
     let look = &state.look;
     let conn = spec.connector.to_owned();
     let key = format!("{}-{}", spec.meta.id, spec.connector);
-    let slider = keyed_slider_control(
-        state,
-        look,
-        key.clone(),
-        spec.meta.label.to_owned(),
-        spec.value,
-        spec.range,
-        spec.unit,
-        move |s, v, _| {
-            s.update_hdr_output(&conn, make_patch(v));
-        },
-    );
+    let slider = if locked {
+        super::disabled_slider_preview(look, spec.value, spec.range, spec.unit)
+    } else {
+        keyed_slider_control(
+            state,
+            look,
+            key.clone(),
+            spec.meta.label.to_owned(),
+            spec.value,
+            spec.range,
+            spec.unit,
+            move |s, v, _| {
+                s.update_hdr_output(&conn, make_patch(v));
+            },
+        )
+    };
     let mut row_spec = RowSpec {
         key: &key,
         ..spec.meta.row_spec()
-    };
+    }
+    .disabled(locked);
     if spec.indented {
         row_spec = row_spec.indented();
     }
     option_row(look, row_spec, slider)
 }
 
-fn sdr_eotf_row(look: &KylverLook, name: &str, current: SdrEotfMode) -> El {
+fn sdr_eotf_row(look: &KylverLook, name: &str, current: SdrEotfMode, locked: bool) -> El {
     let custom_g = match current {
         SdrEotfMode::Custom { gamma } => gamma,
         _ => 2.2,
     };
-    let choices: Vec<OwnedSegmentChoice> = [
+    let modes = [
         ("sRGB", SdrEotfMode::SrgbPiecewise),
         ("2.2", SdrEotfMode::Gamma22),
         ("2.4", SdrEotfMode::Gamma24),
         ("Custom", SdrEotfMode::Custom { gamma: custom_g }),
-    ]
-    .into_iter()
-    .map(|(label, mode)| {
-        let conn = name.to_owned();
-        let active = std::mem::discriminant(&current) == std::mem::discriminant(&mode);
-        (
-            label.to_owned(),
-            active,
-            Rc::new(move |s: &mut SettingsState, _: &mut Tx| {
-                s.update_hdr_output(
-                    &conn,
-                    OutputHdrPatch {
-                        sdr_defaults: Some(SdrToHdrPatch {
-                            eotf: Some(mode),
-                            ..SdrToHdrPatch::default()
-                        }),
-                        ..OutputHdrPatch::default()
-                    },
-                );
-            }) as PickHandler,
-        )
-    })
-    .collect();
+    ];
     let key = format!("{}-{name}", SDR_EOTF_META.id);
+    let control = if locked {
+        let labels = ["sRGB", "2.2", "2.4", "Custom"];
+        let active_idx = modes
+            .iter()
+            .position(|(_, m)| std::mem::discriminant(&current) == std::mem::discriminant(m));
+        super::disabled_segmented_preview(look, &labels, active_idx)
+    } else {
+        let choices: Vec<OwnedSegmentChoice> = modes
+            .into_iter()
+            .map(|(label, mode)| {
+                let conn = name.to_owned();
+                let active = std::mem::discriminant(&current) == std::mem::discriminant(&mode);
+                (
+                    label.to_owned(),
+                    active,
+                    Rc::new(move |s: &mut SettingsState, _: &mut Tx| {
+                        s.update_hdr_output(
+                            &conn,
+                            OutputHdrPatch {
+                                sdr_defaults: Some(SdrToHdrPatch {
+                                    eotf: Some(mode),
+                                    ..SdrToHdrPatch::default()
+                                }),
+                                ..OutputHdrPatch::default()
+                            },
+                        );
+                    }) as PickHandler,
+                )
+            })
+            .collect();
+        segmented_toggles_owned(look, &key, choices)
+    };
     option_row(
         look,
         RowSpec {
             key: &key,
             ..SDR_EOTF_META.row_spec()
-        },
-        segmented_toggles_owned(look, &key, choices),
+        }
+        .disabled(locked),
+        control,
     )
 }
 
@@ -866,26 +902,37 @@ fn segment_row<T: Copy + PartialEq + 'static>(
     make_patch: impl Fn(T) -> OutputHdrPatch + Copy + 'static,
 ) -> El {
     let key = format!("{}-{}", spec.meta.id, spec.connector);
-    let choices: Vec<OwnedSegmentChoice> = spec
-        .options
-        .iter()
-        .map(|&(label, mode)| {
-            let conn = spec.connector.to_owned();
-            (
-                label.to_owned(),
-                spec.current == mode,
-                Rc::new(move |s: &mut SettingsState, _: &mut Tx| {
-                    s.update_hdr_output(&conn, make_patch(mode));
-                }) as PickHandler,
-            )
-        })
-        .collect();
+    let control = if spec.locked {
+        let labels: Vec<&str> = spec.options.iter().map(|&(label, _)| label).collect();
+        let active_idx = spec
+            .options
+            .iter()
+            .position(|&(_, mode)| spec.current == mode);
+        super::disabled_segmented_preview(look, &labels, active_idx)
+    } else {
+        let choices: Vec<OwnedSegmentChoice> = spec
+            .options
+            .iter()
+            .map(|&(label, mode)| {
+                let conn = spec.connector.to_owned();
+                (
+                    label.to_owned(),
+                    spec.current == mode,
+                    Rc::new(move |s: &mut SettingsState, _: &mut Tx| {
+                        s.update_hdr_output(&conn, make_patch(mode));
+                    }) as PickHandler,
+                )
+            })
+            .collect();
+        segmented_toggles_owned(look, &key, choices)
+    };
     option_row(
         look,
         RowSpec {
             key: &key,
             ..spec.meta.row_spec()
-        },
-        segmented_toggles_owned(look, &key, choices),
+        }
+        .disabled(spec.locked),
+        control,
     )
 }

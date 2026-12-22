@@ -1052,34 +1052,43 @@ fn hdr_toggle_description(selected: &OutputSummary, forced: bool) -> &'static st
     }
 }
 
+fn hdr_toggle_pills(
+    look: &KylverLook,
+    selected: &OutputSummary,
+    capable: bool,
+    forced: bool,
+) -> El {
+    let mut pills = row().gap(6.0).items_center();
+    if !capable {
+        return pills.child(badge_pill(look, "Unsupported", BadgeTone::Muted));
+    }
+    pills = pills.child(badge_pill(look, "BT.2020", BadgeTone::Muted));
+    let bpc = selected.output_bpc.max(10);
+    pills = pills.child(badge_pill(look, format!("{bpc}-bit"), BadgeTone::Muted));
+    if let Some(peak) = selected.edid_max_luminance_nits {
+        pills.child(badge_pill(
+            look,
+            format!("EDID {peak} nit"),
+            BadgeTone::Accent,
+        ))
+    } else if forced {
+        pills.child(badge_pill(look, "EDID Override", BadgeTone::Warning))
+    } else {
+        pills
+    }
+}
+
 fn hdr_toggle_row(state: &SettingsState, look: &KylverLook, selected: &OutputSummary) -> El {
     let forced = state.hdr_output_config(&selected.name).force_hdr_capable;
     let capable = selected.hdr_capable || forced;
-    let disabled = !selected.enabled || !capable;
-    let desc = hdr_toggle_description(selected, forced);
-
-    let mut pills = row().gap(6.0).items_center();
-    if capable {
-        pills = pills.child(badge_pill(look, "BT.2020", BadgeTone::Muted));
-        let bpc = if selected.output_bpc >= 10 {
-            selected.output_bpc
-        } else {
-            10
-        };
-        pills = pills.child(badge_pill(look, format!("{bpc}-bit"), BadgeTone::Muted));
-        if let Some(peak) = selected.edid_max_luminance_nits {
-            pills = pills.child(badge_pill(
-                look,
-                format!("EDID {peak} nit"),
-                BadgeTone::Accent,
-            ));
-        } else if forced {
-            pills = pills.child(badge_pill(look, "EDID Override", BadgeTone::Warning));
-        }
+    let locked = state.is_calibration_mutation_locked(Some(&selected.name));
+    let disabled = !selected.enabled || !capable || locked;
+    let desc = if locked {
+        "Locked while calibration measurement or verification is active."
     } else {
-        pills = pills.child(badge_pill(look, "Unsupported", BadgeTone::Muted));
-    }
-
+        hdr_toggle_description(selected, forced)
+    };
+    let pills = hdr_toggle_pills(look, selected, capable, forced);
     let conn = selected.name.clone();
     let toggle = crate::controls::switch_control(
         look,
