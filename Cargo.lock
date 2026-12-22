@@ -1770,7 +1770,6 @@ dependencies = [
  "kylver-gpu",
  "kylver-luau",
  "kylver-protocol",
- "kylver-shell-core",
  "kylver-shell-harness",
  "kylver-ssd",
  "kylver-tokens",

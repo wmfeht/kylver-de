@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: MIT
 
+use std::os::fd::BorrowedFd;
+
 use super::*;
+use kylver_protocol::{
+    ipc::broker::panel::PanelTree,
+    shm_ring::{FrameCommitMeta, RingLayout},
+};
 use kylver_shell_core::{
     ComponentPanelDriver, OfflineExtensionEvents, PanelDriver, ShellComponent,
 };
@@ -75,6 +81,25 @@ impl OfflinePanels {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .active_popout_owner()
             .map(str::to_owned)
+    }
+
+    pub fn observe_bar_frame(
+        &mut self,
+        wl_surface_id: u32,
+        elapsed_ms: u64,
+        commit: impl FnOnce(FrameCommitMeta, &RingLayout, Option<BorrowedFd<'_>>),
+    ) -> Result<PanelTree> {
+        let bar = &mut self.bar;
+        bar.observe_next_frame(wl_surface_id);
+        let frame = bar
+            .step_frame(elapsed_ms as f64 / 1000., &self.setup.dispatcher)?
+            .context("missing requested bar frame")?;
+        let replacement = bar.take_ring_reattach().then(|| bar.ring_fd());
+        commit(frame, bar.cpu_runtime().ring_layout(), replacement);
+        bar.on_frame_done(frame.slot_idx, frame.frame_seq);
+        bar.panel_tree(wl_surface_id, frame.frame_seq)
+            .cloned()
+            .context("missing bar observation")
     }
 
     pub fn step(&mut self, now_ms: u64, elapsed_ms: u64) -> Result<()> {
