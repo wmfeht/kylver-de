@@ -194,6 +194,11 @@ impl IpcServer {
         }
     }
 
+    #[cfg(all(test, debug_assertions))]
+    pub(crate) fn enable_panel_consent_for_test(&mut self) {
+        self.broker.as_mut().expect("broker").enable_panel_consent();
+    }
+
     #[cfg(test)]
     pub(crate) fn grant_panel_for_test(
         &mut self,

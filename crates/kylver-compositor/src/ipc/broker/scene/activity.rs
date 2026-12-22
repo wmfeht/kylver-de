@@ -46,7 +46,11 @@ impl Channel {
             send(&mut pending.peer, Event::Revoked);
             return;
         };
-        if self.shows_badge() || state.broker_activity || Context::current(state) != Some(context) {
+        if self.consent.is_some()
+            || self.shows_badge()
+            || state.broker_activity
+            || Context::current(state) != Some(context)
+        {
             send(&mut pending.peer, Event::Revoked);
             return;
         }

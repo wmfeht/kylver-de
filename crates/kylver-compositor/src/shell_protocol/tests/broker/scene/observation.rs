@@ -29,7 +29,7 @@ impl Scene {
         (peer, UnixDatagram::from(fd))
     }
 
-    fn tree(&self, frame_seq: u32) -> PanelTree {
+    pub(super) fn tree(&self, frame_seq: u32) -> PanelTree {
         PanelTree {
             wl_surface_id: self.bar_surface_id,
             frame_seq,
@@ -41,7 +41,7 @@ impl Scene {
     }
 }
 
-fn encode(tree: &PanelTree) -> Vec<u8> {
+pub(super) fn encode(tree: &PanelTree) -> Vec<u8> {
     let mut bytes = Vec::new();
     write_frame(&mut bytes, tree, TREE_BYTES).expect("tree");
     bytes

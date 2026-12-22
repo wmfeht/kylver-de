@@ -2,6 +2,8 @@
 
 #[cfg(debug_assertions)]
 mod activity;
+#[cfg(debug_assertions)]
+mod consent;
 mod observation;
 
 use std::io::{self, Read, Write};
@@ -99,6 +101,8 @@ enum Request {
     Observe(ObservePanel),
     #[cfg(debug_assertions)]
     Activity(kylver_protocol::ipc::broker::scene::ShowActivity),
+    #[cfg(debug_assertions)]
+    Consent(kylver_protocol::ipc::broker::scene::ConsentBar),
 }
 
 impl Request {
@@ -108,11 +112,15 @@ impl Request {
             Self::Observe(request) => request.observe.version,
             #[cfg(debug_assertions)]
             Self::Activity(request) => request.version,
+            #[cfg(debug_assertions)]
+            Self::Consent(request) => request.version,
         }
     }
 }
 
 struct Pending {
+    #[cfg(debug_assertions)]
+    client: Option<std::os::fd::OwnedFd>,
     #[cfg(debug_assertions)]
     eligible: Option<activity::Context>,
     peer: UnixStream,
@@ -122,11 +130,35 @@ struct Pending {
 }
 
 impl Pending {
+    #[cfg(debug_assertions)]
+    fn chunk(&mut self) -> io::Result<usize> {
+        use kylver_protocol::ipc::broker::scene::receive_request;
+
+        // A stream recvmsg can coalesce a descriptor-bearing write with earlier plain bytes.
+        if self.len == 0 {
+            let (first, client) = receive_request(&self.peer, &mut self.bytes[..1])?;
+            if first == 0 {
+                return Ok(0);
+            }
+            self.client = client;
+            self.len = first;
+        }
+        let (size, extra) = receive_request(&self.peer, &mut self.bytes[self.len..])?;
+        if extra.is_some() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(size)
+    }
+
     fn read(&mut self) -> Result<Option<Request>, ()> {
         if Instant::now() >= self.deadline {
             return Err(());
         }
-        match self.peer.read(&mut self.bytes[self.len..]) {
+        #[cfg(debug_assertions)]
+        let chunk = self.chunk();
+        #[cfg(not(debug_assertions))]
+        let chunk = self.peer.read(&mut self.bytes[self.len..]);
+        match chunk {
             Ok(0) => return Err(()),
             Ok(n) => self.len += n,
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(None),
@@ -141,6 +173,10 @@ impl Pending {
             .map_err(|_| ())?
             .ok_or(())?;
         if !input.is_empty() || request.version() != VERSION {
+            return Err(());
+        }
+        #[cfg(debug_assertions)]
+        if self.client.is_some() != matches!(request, Request::Consent(_)) {
             return Err(());
         }
         Ok(Some(request))
@@ -160,6 +196,8 @@ fn quiet(peer: &mut UnixStream, executable: &TrustedExecutable) -> bool {
 }
 
 struct Watch {
+    #[cfg(debug_assertions)]
+    receipt: Option<consent::Receipt>,
     peer: UnixStream,
     lease: Lease,
     scene: PanelScene,
@@ -168,6 +206,11 @@ struct Watch {
 
 impl Watch {
     fn current(&mut self, state: &KylverState, executable: &TrustedExecutable) -> bool {
+        #[cfg(debug_assertions)]
+        if self.receipt.as_ref().is_some_and(|r| !r.current(state)) {
+            send(&mut self.peer, Event::Revoked);
+            return false;
+        }
         let current = quiet(&mut self.peer, executable)
             && if self.observation.is_some() {
                 self.poll_observation(state, executable).is_some()
@@ -192,12 +235,18 @@ pub(super) struct Channel {
     activity: Option<activity::Activity>,
     #[cfg(debug_assertions)]
     block_queued_activity: bool,
+    #[cfg(debug_assertions)]
+    pub(super) allow_consent: bool,
+    #[cfg(debug_assertions)]
+    consent: Option<consent::Consent>,
 }
 
 impl Channel {
     #[cfg(debug_assertions)]
     pub(super) fn with_drill(requested: bool) -> Self {
         Self {
+            allow_consent: !cfg!(test)
+                && std::env::var_os("KYLVER_TEST_PANEL_INSPECTION").is_some_and(|v| v == "1"),
             drill_deadline: requested.then(|| Instant::now() + std::time::Duration::from_secs(30)),
             ..Self::default()
         }
@@ -205,7 +254,8 @@ impl Channel {
 
     #[cfg(debug_assertions)]
     pub(super) fn demo_active(&self, state: &KylverState) -> bool {
-        self.activity.as_ref().is_some_and(|a| a.active(state))
+        self.bar_badge()
+            || self.activity.as_ref().is_some_and(|a| a.active(state))
             || (self.drill_deadline.is_some_and(|end| Instant::now() < end)
                 && state.broker_badge_epoch().is_some())
     }
@@ -225,6 +275,7 @@ impl Channel {
             .activity
             .as_mut()
             .is_some_and(|a| a.presented(state, _executable))
+            || (self.bar_badge() && state.broker_badge_presented())
         {
             tracing::info!(trigger = _trigger, "STOP badge stopped by user");
         }
@@ -241,6 +292,10 @@ impl Channel {
         #[cfg(debug_assertions)]
         {
             self.block_queued_activity = true;
+            if let Some(mut consent) = self.consent.take() {
+                consent.revoke();
+                return true;
+            }
         }
         #[cfg(debug_assertions)]
         if let Some(mut activity) = self.activity.take() {
@@ -270,7 +325,7 @@ impl Channel {
 
     pub(super) fn shows_badge(&self) -> bool {
         #[cfg(debug_assertions)]
-        if self.drill_deadline.is_some() || self.activity.is_some() {
+        if self.drill_deadline.is_some() || self.activity.is_some() || self.bar_badge() {
             return true;
         }
         self.lease.is_some() || self.watch.is_some()
@@ -286,7 +341,7 @@ impl Channel {
 
     pub(super) fn active(&self) -> bool {
         #[cfg(debug_assertions)]
-        if self.activity.is_some() {
+        if self.activity.is_some() || self.consent.is_some() {
             return true;
         }
         !self.pending.is_empty() || self.watch.is_some()
@@ -307,12 +362,18 @@ impl Channel {
             .take_if(|watch| !watch.current(state, executable));
         self.lease.take_if(|lease| lease.observe(state).is_none());
         #[cfg(debug_assertions)]
-        if state.broker_activity || self.shows_badge() || state.capture_blocked() {
+        if state.broker_activity
+            || self.shows_badge()
+            || self.consent.is_some()
+            || state.capture_blocked()
+        {
             self.block_queued_activity = true;
             for pending in &mut self.pending {
                 pending.eligible = None;
             }
         }
+        #[cfg(debug_assertions)]
+        self.poll_consent(state, executable);
         self.accept(listener, executable, state);
         for index in (0..self.pending.len()).rev() {
             let result = self.pending[index].read();
@@ -331,6 +392,8 @@ impl Channel {
                 }
                 #[cfg(debug_assertions)]
                 Request::Activity(request) => self.show(state, pending, request),
+                #[cfg(debug_assertions)]
+                Request::Consent(request) => self.prompt(state, pending, request, executable),
             }
         }
     }
@@ -357,6 +420,8 @@ impl Channel {
                 && executable.authenticates(&peer)
             {
                 self.pending.push(Pending {
+                    #[cfg(debug_assertions)]
+                    client: None,
                     #[cfg(debug_assertions)]
                     eligible: activity::Context::current(_state)
                         .filter(|_| !self.block_queued_activity),
@@ -397,6 +462,8 @@ impl Channel {
             None
         };
         self.watch = Some(Watch {
+            #[cfg(debug_assertions)]
+            receipt: None,
             peer,
             lease,
             scene,
