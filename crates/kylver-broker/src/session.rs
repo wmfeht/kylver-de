@@ -19,6 +19,7 @@ const HISTORY_LIMIT: usize = 256;
 
 pub struct Session {
     reserved: Option<String>,
+    proof: Option<crate::sandbox::Proof>,
     deadline: Instant,
     opened: bool,
     dry_run: bool,
@@ -30,6 +31,7 @@ impl Session {
     pub fn new(deadline: Instant) -> Self {
         Self {
             reserved: None,
+            proof: None,
             deadline,
             opened: false,
             dry_run: false,
@@ -38,10 +40,23 @@ impl Session {
         }
     }
 
-    pub fn reserved(deadline: Instant, id: String) -> Self {
+    pub fn reserved(deadline: Instant, id: String, proof: Option<crate::sandbox::Proof>) -> Self {
         Self {
             reserved: Some(id),
+            proof,
             ..Self::new(deadline)
+        }
+    }
+
+    fn isolation(&self) -> Isolation {
+        if self
+            .proof
+            .as_ref()
+            .is_some_and(crate::sandbox::Proof::current)
+        {
+            Isolation::Sandboxed
+        } else {
+            Isolation::LocalUnconfined
         }
     }
 
@@ -136,8 +151,7 @@ impl Session {
                     )
                 }),
                 environment: Environment::Live,
-                // A private endpoint alone cannot attest the peer's mount namespace.
-                isolation: Isolation::LocalUnconfined,
+                isolation: self.isolation(),
                 max_outcome_strength: OutcomeStrength::Accepted,
                 limits: Limits::default(),
                 granted: Vec::new(),
@@ -155,7 +169,7 @@ impl Session {
             if args.keys().any(|key| key != "dry_run") {
                 return Reply::failure(id, ErrorCode::InvalidArgument, "invalid doctor request");
             }
-            return success(id, readiness::report(self.remaining()));
+            return success(id, readiness::report(self.remaining(), self.isolation()));
         }
         if op == Operation::HarnessReplay
             || args.get("route").and_then(Value::as_str) == Some("compositor")

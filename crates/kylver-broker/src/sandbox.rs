@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: MIT
 
+mod confinement;
+pub(crate) use confinement::Proof;
+
 use std::fs::{DirBuilder, Permissions};
 use std::io;
 use std::os::fd::AsFd;
@@ -73,7 +76,9 @@ pub fn mint(mut owner: &UnixStream, deadline: Instant) -> Result<()> {
         .and_then(|s| s.to_str())
         .context("session id")?
         .to_owned();
-    let listener = bind_listener(&dir.path().join("broker.sock"))?;
+    let socket = dir.path().join("broker.sock");
+    let listener = bind_listener(&socket)?;
+    let launcher = confinement::Launcher::verify(owner, &socket);
     listener.set_nonblocking(true)?;
     let reply = json!({"id":1,"ok":true,"version":VERSION,"session":id});
     write_frame(&mut owner, &reply, MAX_REPLY_BYTES)?;
@@ -84,13 +89,14 @@ pub fn mint(mut owner: &UnixStream, deadline: Instant) -> Result<()> {
     )?;
     let (client, _) = listener.accept()?;
     drop(listener);
-    dir.close()?;
     verify_peer_uid(&client)?;
+    let proof = launcher.and_then(|trusted| trusted.identify(&client));
+    dir.close()?;
     ensure!(Instant::now() < deadline, "expired session");
     serve_session(
         &client,
         deadline,
-        Session::reserved(deadline, id),
+        Session::reserved(deadline, id, proof),
         Some(owner),
     )
 }
