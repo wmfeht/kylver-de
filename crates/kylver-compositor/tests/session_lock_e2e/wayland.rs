@@ -45,16 +45,15 @@ pub(super) struct Server {
 impl Server {
     pub fn new(name: &str, (width, height): (u32, u32), track_renderer_buffers: bool) -> Self {
         let display = Display::new().expect("create Wayland display");
-        let state = KylverState::new(
-            display.handle(),
-            name.to_owned(),
-            Size::new(width as i32, height as i32),
-            track_renderer_buffers,
-            None,
-            None,
-            None,
-        )
-        .expect("init KylverState");
+        let cfg = crate::common::TestConfig::new();
+        let state = cfg
+            .with_renderer_buffers(track_renderer_buffers)
+            .new_state(
+                display.handle(),
+                name.to_owned(),
+                Size::new(width as i32, height as i32),
+            )
+            .expect("init KylverState");
         Self { state, display }
     }
 

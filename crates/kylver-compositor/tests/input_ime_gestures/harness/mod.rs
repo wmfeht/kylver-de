@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MIT
 
 //! Isolated compositor and client connections shared by the input scenarios.
-use std::{fs, path::Path};
+use std::fs;
 
 use kylver_compositor::state::KylverState;
 use kylver_core::Size;
-use kylver_tokens::{InputConfigStore, ThemeStore};
+use kylver_tokens::InputConfigStore;
 use smithay::reexports::wayland_server::Display;
 use tempfile::TempDir;
 use wayland_client::{Connection, EventQueue};
@@ -64,31 +64,20 @@ impl Server {
         let display: Display<KylverState> = Display::new().expect("create Wayland display");
         let dh = display.handle();
 
-        let layouts_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../layouts");
-        let workflows_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../workflows");
-        let theme_path = tmp.path().join("theme.toml");
-        let keybinds_path = tmp.path().join("keybinds.toml");
-        let settings_sock = tmp.path().join("kylver-settings.sock");
         let input_path = tmp.path().join("input.toml");
-
         if let Some(content) = config.input_toml {
             fs::write(&input_path, content).expect("write isolated input.toml");
         }
 
-        let theme_store = ThemeStore::load_from_paths(None, Some(theme_path));
-        let mut state = KylverState::new_with_config_paths(
-            dh,
-            socket_name.to_owned(),
-            output_size,
-            true,
-            Some(&layouts_dir),
-            Some(&workflows_dir),
-            config.layout,
-            theme_store,
-            Some(keybinds_path),
-            Some(settings_sock),
-        )
-        .expect("initialize isolated KylverState");
+        let cfg = crate::common::TestConfig::in_dir(tmp.path());
+        let cfg = match config.layout {
+            Some(layout) => cfg.with_layout(layout),
+            None => cfg,
+        };
+        let mut state = cfg
+            .with_renderer_buffers(true)
+            .new_state(dh, socket_name.to_owned(), output_size)
+            .expect("initialize isolated KylverState");
         // Keep all tests 100% isolated from host D-Bus / systemd / ~/.config/kylver.
         state.headless_mode = true;
         state.set_input_store(InputConfigStore::load_from_paths(None, Some(input_path)));

@@ -6,6 +6,7 @@
 //! - `wp_linux_drm_syncobj_manager_v1` graceful fallback, live protocol dispatch, and commit
 //!   validation rules
 
+mod common;
 #[path = "syncobj_and_dmabuf/release.rs"]
 mod release;
 
@@ -77,16 +78,14 @@ struct InProcessServer {
 impl InProcessServer {
     fn new(track_renderer_buffers: bool) -> Self {
         let display: Display<KylverState> = Display::new().expect("create Wayland display");
-        let state = KylverState::new(
-            display.handle(),
-            "kylver-wp-b7-test".to_owned(),
-            Size::new(1280, 720),
-            track_renderer_buffers,
-            None,
-            None,
-            None,
-        )
-        .expect("init KylverState");
+        let state = common::TestConfig::new()
+            .with_renderer_buffers(track_renderer_buffers)
+            .new_state(
+                display.handle(),
+                "kylver-wp-b7-test".to_owned(),
+                Size::new(1280, 720),
+            )
+            .expect("init KylverState");
         Self { display, state }
     }
 

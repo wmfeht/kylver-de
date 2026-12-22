@@ -4,6 +4,8 @@
 //! `xdg_activation_v1` focus-stealing prevention & urgency semantics, and hardened `IpcServer`
 //! Unix domain socket permissions, symlink refusal, and `SO_PEERCRED` peer UID verification.
 
+mod common;
+
 use std::{
     collections::HashSet,
     fs::{self, File},
@@ -20,7 +22,7 @@ use std::{
 };
 
 use kylver_compositor::{
-    BackendKind, CompositorConfig, HeadlessHandle, ShellOwnershipMode,
+    HeadlessHandle,
     ipc::IpcServer,
     spawn_headless,
     state::{ClientState, KylverState, MAX_ACTIVATION_TOKEN_AGE},
@@ -193,14 +195,9 @@ fn wp_security_context_v1_sandboxed_client_sees_zero_restricted_globals_and_all_
     let sock = dir.path().join("kylver-sec-ctx.sock");
     let sandbox_sock = dir.path().join("flatpak-sandbox.sock");
 
-    let handle = spawn_headless(CompositorConfig {
-        backend: BackendKind::Headless,
-        socket_name: Some(sock.to_string_lossy().into_owned()),
-        initial_size: Size::new(1280, 720),
-        shell_ownership: ShellOwnershipMode::Disabled,
-        ..CompositorConfig::default()
-    })
-    .expect("spawn headless compositor");
+    let cfg = common::TestConfig::in_dir(dir.path()).with_socket_path(&sock);
+    let handle = spawn_headless(cfg.compositor_config(Size::new(1280, 720)))
+        .expect("spawn headless compositor");
 
     // 1. Verify trusted shell sees `kylver_shell_manager_v1`.
     let shell_conn =
@@ -274,15 +271,11 @@ fn xdg_activation_v1_rejects_unvalidated_sets_urgent_clears_on_focus_and_accepts
     let sock = dir.path().join("kylver-act-live.sock");
     let control_sock = dir.path().join("kylver-act-ctl.sock");
 
-    let handle = spawn_headless(CompositorConfig {
-        backend: BackendKind::Headless,
-        socket_name: Some(sock.to_string_lossy().into_owned()),
-        control_socket: Some(control_sock.clone()),
-        initial_size: Size::new(1280, 720),
-        shell_ownership: ShellOwnershipMode::Disabled,
-        ..CompositorConfig::default()
-    })
-    .expect("spawn headless compositor");
+    let cfg = common::TestConfig::in_dir(dir.path())
+        .with_socket_path(&sock)
+        .with_control_socket(control_sock.clone());
+    let handle = spawn_headless(cfg.compositor_config(Size::new(1280, 720)))
+        .expect("spawn headless compositor");
 
     // Connect Client A on workspace 1.
     let conn_a =
@@ -359,16 +352,14 @@ fn xdg_activation_v1_rejects_unvalidated_sets_urgent_clears_on_focus_and_accepts
 #[test]
 fn xdg_activation_v1_external_token_focuses_and_stale_token_over_10s_is_rejected() {
     let mut display: Display<KylverState> = Display::new().expect("display");
-    let mut state = KylverState::new(
-        display.handle(),
-        "wayland-act-stale".to_owned(),
-        Size::new(1280, 720),
-        false,
-        None,
-        None,
-        None,
-    )
-    .expect("KylverState");
+    let cfg = common::TestConfig::new();
+    let mut state = cfg
+        .new_state(
+            display.handle(),
+            "wayland-act-stale".to_owned(),
+            Size::new(1280, 720),
+        )
+        .expect("KylverState");
     state.headless_mode = true;
 
     let (srv_a, cli_a) = UnixStream::pair().expect("pair A");
@@ -529,20 +520,12 @@ fn ipc_server_enforces_0600_socket_0700_fallback_dir_refuses_symlinks_and_verifi
     assert_eq!(verified_uid, rustix::process::geteuid().as_raw());
 
     let live_sock = dir.path().join("live-ipc-ping.sock");
-    let handle = spawn_headless(CompositorConfig {
-        backend: BackendKind::Headless,
-        socket_name: Some(
-            dir.path()
-                .join("live-wl-ping.sock")
-                .to_string_lossy()
-                .into_owned(),
-        ),
-        control_socket: Some(live_sock.clone()),
-        initial_size: Size::new(1280, 720),
-        shell_ownership: ShellOwnershipMode::Disabled,
-        ..CompositorConfig::default()
-    })
-    .expect("spawn headless compositor with IPC");
+    let wl_sock = dir.path().join("live-wl-ping.sock");
+    let cfg = common::TestConfig::in_dir(dir.path())
+        .with_socket_path(&wl_sock)
+        .with_control_socket(live_sock.clone());
+    let handle = spawn_headless(cfg.compositor_config(Size::new(1280, 720)))
+        .expect("spawn headless compositor with IPC");
 
     let live_mode = fs::symlink_metadata(&live_sock)
         .expect("live socket metadata")

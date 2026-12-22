@@ -5,6 +5,7 @@
 //! connected via `WAYLAND_SOCKET` (`spawn_trusted_shell`) + control IPC (`kylver-protocol::ipc`)
 //! + concurrent untrusted Wayland client crash-isolation and recovery verification.
 
+mod common;
 #[path = "lifecycle/dispatch.rs"]
 mod dispatch;
 
@@ -20,8 +21,7 @@ use std::{
 };
 
 use kylver_compositor::{
-    BackendKind, CompositorConfig, HeadlessHandle, HeadlessPanelInfo,
-    shell_protocol::resolve_shell_binary, spawn_headless,
+    HeadlessHandle, HeadlessPanelInfo, shell_protocol::resolve_shell_binary, spawn_headless,
 };
 use kylver_core::Size;
 use kylver_protocol::ipc::{
@@ -473,20 +473,11 @@ fn two_process_kylver_shell_lifecycle_ipc_and_crash_recovery() {
     let tmp = TempDir::new().expect("create isolated TempDir");
     let wayland_sock = tmp.path().join("kylver-e2e-wayland.sock");
     let control_sock = tmp.path().join("kylver-e2e-control.sock");
-    let layouts_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../layouts");
-    let workflows_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../workflows");
-
-    let config = CompositorConfig {
-        backend: BackendKind::Headless,
-        socket_name: Some(wayland_sock.to_string_lossy().into_owned()),
-        initial_size: Size::new(1280, 720),
-        layouts_dir: Some(layouts_dir),
-        workflows_dir: Some(workflows_dir),
-        control_socket: Some(control_sock.clone()),
-        shell_ownership: kylver_compositor::ShellOwnershipMode::Disabled,
-        ..CompositorConfig::default()
-    };
-    let handle = spawn_headless(config).expect("spawn headless compositor");
+    let cfg = common::TestConfig::in_dir(tmp.path())
+        .with_socket_path(&wayland_sock)
+        .with_control_socket(control_sock.clone());
+    let handle = spawn_headless(cfg.compositor_config(Size::new(1280, 720)))
+        .expect("spawn headless compositor");
 
     // 1. Spawn real out-of-process GPU-free `kylver-shell --no-watchers` via `spawn_trusted_shell`.
     let child_1 = handle
@@ -540,19 +531,12 @@ fn kylver_shell_survives_oversized_state_snapshot_over_4kib() {
     let tmp = TempDir::new().expect("create isolated TempDir");
     let wayland_sock = tmp.path().join("kylver-large-snap-wayland.sock");
     let control_sock = tmp.path().join("kylver-large-snap-control.sock");
-    let layouts_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../layouts");
+    let cfg = common::TestConfig::in_dir(tmp.path())
+        .with_socket_path(&wayland_sock)
+        .with_control_socket(control_sock.clone());
 
-    let config = CompositorConfig {
-        backend: BackendKind::Headless,
-        socket_name: Some(wayland_sock.to_string_lossy().into_owned()),
-        initial_size: Size::new(2560, 1440),
-        layouts_dir: Some(layouts_dir),
-        control_socket: Some(control_sock.clone()),
-        shell_ownership: kylver_compositor::ShellOwnershipMode::Disabled,
-        ..CompositorConfig::default()
-    };
-
-    let handle = spawn_headless(config).expect("spawn headless compositor");
+    let handle = spawn_headless(cfg.compositor_config(Size::new(2560, 1440)))
+        .expect("spawn headless compositor");
     let child = handle
         .spawn_trusted_shell(Some(shell_bin), vec!["--no-watchers".to_owned()])
         .expect("spawn trusted kylver-shell");

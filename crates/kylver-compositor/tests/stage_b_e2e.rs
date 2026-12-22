@@ -21,6 +21,7 @@ use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
 mod capture;
 #[path = "stage_b_e2e/clients.rs"]
 mod clients;
+mod common;
 #[path = "stage_b_e2e/desktop.rs"]
 mod desktop;
 #[path = "stage_b_e2e/panels.rs"]

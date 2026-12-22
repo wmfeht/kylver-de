@@ -12,6 +12,7 @@
 //!   errors
 //! - Upgraded `zwlr_screencopy_v1` `wl_output` resolution & stale/invalid output failure
 
+mod common;
 #[path = "image_copy_capture/events.rs"]
 mod events;
 #[path = "image_copy_capture/inactive.rs"]
@@ -274,16 +275,14 @@ impl ConnectedPeer {
 
 fn init_compositor(width: i32, height: i32) -> (Display<KylverState>, KylverState) {
     let display: Display<KylverState> = Display::new().expect("display");
-    let mut state = KylverState::new(
-        display.handle(),
-        "wayland-img-cap-test".to_owned(),
-        Size::new(width, height),
-        false,
-        None,
-        None,
-        None,
-    )
-    .expect("KylverState");
+    let cfg = common::TestConfig::new();
+    let mut state = cfg
+        .new_state(
+            display.handle(),
+            "wayland-img-cap-test".to_owned(),
+            Size::new(width, height),
+        )
+        .expect("KylverState");
     state.headless_mode = true;
     (display, state)
 }

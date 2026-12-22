@@ -22,6 +22,8 @@
 //!
 //! Regression cases cover mirrored and retired globals, scroll overflow, and XWayland geometry.
 
+mod common;
+
 use std::{
     collections::{BTreeMap, HashMap},
     fs::File,
@@ -255,16 +257,10 @@ fn compositor_state(
     initial_size: Size,
     track_renderer_buffers: bool,
 ) -> KylverState {
-    KylverState::new(
-        display.handle(),
-        socket_name,
-        initial_size,
-        track_renderer_buffers,
-        None,
-        None,
-        None,
-    )
-    .expect("init KylverState")
+    common::TestConfig::new()
+        .with_renderer_buffers(track_renderer_buffers)
+        .new_state(display.handle(), socket_name, initial_size)
+        .expect("init KylverState")
 }
 
 fn create_headless_compositor(

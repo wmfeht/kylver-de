@@ -11,16 +11,10 @@ pub(super) struct Server {
 impl Server {
     pub(super) fn new(name: &str) -> Self {
         let display: Display<KylverState> = Display::new().expect("display");
-        let mut state = KylverState::new(
-            display.handle(),
-            name.to_owned(),
-            Size::new(1280, 720),
-            false,
-            None,
-            None,
-            None,
-        )
-        .expect("KylverState");
+        let cfg = common::TestConfig::new();
+        let mut state = cfg
+            .new_state(display.handle(), name.to_owned(), Size::new(1280, 720))
+            .expect("KylverState");
         state.headless_mode = true;
 
         Self { state, display }

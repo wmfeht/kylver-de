@@ -6,7 +6,6 @@ use std::{
     fs::File,
     io::Write,
     os::{fd::AsFd, unix::net::UnixStream},
-    path::Path,
     sync::Arc,
 };
 
@@ -196,21 +195,17 @@ impl Desktop {
         layout: Option<&str>,
     ) -> (Display<KylverState>, KylverState) {
         let display = Display::new().expect("display");
-        let layouts_root =
-            layout.map(|_| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../layouts"));
+        let cfg = crate::common::TestConfig::new();
+        let cfg = match layout {
+            Some(id) => cfg.with_layout(id),
+            None => cfg,
+        };
         // Keep workspace layout changes local to this desktop. Parallel scenarios
         // otherwise restore one another's layouts.toml from the shared test HOME.
-        let mut state = KylverState::new_with_theme_store(
-            display.handle(),
-            name.to_owned(),
-            size,
-            track_renderer_buffers,
-            layouts_root.as_deref(),
-            None,
-            layout,
-            kylver_tokens::ThemeStore::load_from_paths(None, None),
-        )
-        .expect("KylverState");
+        let mut state = cfg
+            .with_renderer_buffers(track_renderer_buffers)
+            .new_state(display.handle(), name.to_owned(), size)
+            .expect("KylverState");
         state.headless_mode = true;
         (display, state)
     }

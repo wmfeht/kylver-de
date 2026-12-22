@@ -6,6 +6,8 @@
 //! `ControlRequest::Settings`, `ControlRequest::WorkflowReload`, and clean `xdg_toplevel::close`
 //! shutdown without touching the host display, D-Bus, or `$HOME`.
 
+mod common;
+
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -15,7 +17,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use kylver_compositor::{BackendKind, CompositorConfig, spawn_headless};
+use kylver_compositor::spawn_headless;
 use kylver_core::Size;
 use kylver_protocol::ipc::{ControlRequest, ControlResponse, WindowSummary, send_request};
 use tempfile::TempDir;
@@ -197,23 +199,17 @@ impl SettingsSession {
         let control_sock = runtime_dir.join(control);
         let settings_sock = runtime_dir.join("kylver-settings.sock");
         let keybinds_path = config_dir.join("kylver/keybinds.toml");
-        let layouts_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../layouts");
-        let workflows_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../workflows");
-
-        let config = CompositorConfig {
-            backend: BackendKind::Headless,
-            socket_name: Some(wayland_sock.to_string_lossy().into_owned()),
-            initial_size: Size::new(1280, 800),
-            layouts_dir: Some(layouts_dir),
-            workflows_dir: Some(workflows_dir),
-            control_socket: Some(control_sock.clone()),
-            user_theme_path: Some(config_dir.join("kylver/theme.toml")),
-            keybinds_path: Some(keybinds_path.clone()),
-            settings_socket_path: Some(settings_sock),
-            shell_ownership: kylver_compositor::ShellOwnershipMode::Disabled,
-            ..CompositorConfig::default()
-        };
-        let handle = spawn_headless(config).expect("spawn headless compositor");
+        let cfg = common::TestConfig::in_dir(&config_dir)
+            .with_socket_path(&wayland_sock)
+            .with_control_socket(control_sock.clone())
+            .with_settings_socket(settings_sock)
+            .with_theme_path(
+                config_dir.join("kylver/theme.toml"),
+                common::TEST_THEME_TOML,
+            )
+            .with_keybinds_path(keybinds_path.clone(), common::TEST_KEYBINDS_TOML);
+        let handle = spawn_headless(cfg.compositor_config(Size::new(1280, 800)))
+            .expect("spawn headless compositor");
         Self {
             handle,
             settings_bin,

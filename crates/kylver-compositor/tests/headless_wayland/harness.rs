@@ -56,26 +56,16 @@ impl TestHarness {
     ) -> Self {
         let slot = HarnessSlot::acquire();
         let tmp = TempDir::new().expect("create temp dir for headless Wayland socket");
-        let keybinds_path = bindings.map(|toml| {
-            let path = tmp.path().join("keybinds.toml");
-            std::fs::write(&path, toml).expect("write test keybinds");
-            path
-        });
         let sock = tmp.path().join("kylver-test.sock");
-        let layouts_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../layouts");
-        let workflows_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../workflows");
-        let config = CompositorConfig {
-            backend: BackendKind::Headless,
-            socket_name: Some(sock.to_string_lossy().into_owned()),
-            initial_size: size,
-            layouts_dir: Some(layouts_dir),
-            workflows_dir: Some(workflows_dir),
-            keybinds_path,
-            active_layout: active_layout.map(ToOwned::to_owned),
-            user_theme_path: Some(tmp.path().join("theme.toml")),
-            ..CompositorConfig::default()
-        };
-        let handle = spawn_headless(config).expect("spawn headless compositor");
+        let mut cfg = common::TestConfig::in_dir(tmp.path()).with_socket_path(&sock);
+        if let Some(layout) = active_layout {
+            cfg = cfg.with_layout(layout);
+        }
+        if let Some(toml) = bindings {
+            cfg = cfg.with_keybinds_toml(toml);
+        }
+        let handle =
+            spawn_headless(cfg.compositor_config(size)).expect("spawn headless compositor");
         Self {
             tmp,
             handle,

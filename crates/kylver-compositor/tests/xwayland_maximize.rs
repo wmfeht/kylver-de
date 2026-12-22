@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 
 //! Exercise XWM requests against a private headless XWayland server.
+mod common;
+
 use std::time::{Duration, Instant};
 
 use kylver_compositor::{state::KylverState, xwayland::XWaylandHost};
@@ -77,14 +79,10 @@ fn request_maximize(conn: &impl Connection, root: u32, window: u32) -> anyhow::R
 
 fn private_xwayland() -> anyhow::Result<(Display<KylverState>, XWaylandHost, KylverState)> {
     let mut display = Display::new()?;
-    let mut state = KylverState::new(
+    let mut state = common::TestConfig::new().new_state(
         display.handle(),
         "x11-maximize".into(),
         Size::new(1280, 720),
-        false,
-        None,
-        None,
-        None,
     )?;
     state.headless_mode = true;
     let mut host = XWaylandHost::start(&mut state)?;

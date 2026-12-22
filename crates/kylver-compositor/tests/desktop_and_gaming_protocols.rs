@@ -11,6 +11,8 @@
 //!   `wp_content_type_v1` wire round-trips
 //! - XDG workspace placement, remapping, size hints, geometry and stale buffers
 
+mod common;
+
 #[path = "desktop_and_gaming_protocols/anchors.rs"]
 mod anchors;
 #[path = "desktop_and_gaming_protocols/children.rs"]
