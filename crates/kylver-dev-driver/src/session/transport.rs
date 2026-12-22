@@ -4,7 +4,7 @@ use std::fs::{self, Permissions};
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
@@ -15,11 +15,16 @@ use serde_json::Value;
 
 use super::{Code, Connection, reply};
 
-pub fn stdio(isolated: bool) -> Result<()> {
-    serve(&mut io::stdin().lock(), &mut io::stdout().lock(), isolated)
+pub fn stdio(isolated: bool, decisions_socket: Option<PathBuf>) -> Result<()> {
+    serve(
+        &mut io::stdin().lock(),
+        &mut io::stdout().lock(),
+        isolated,
+        decisions_socket,
+    )
 }
 
-pub fn socket(path: &Path, isolated: bool) -> Result<()> {
+pub fn socket(path: &Path, isolated: bool, decisions_socket: Option<PathBuf>) -> Result<()> {
     let parent = path.parent().context("socket needs private parent")?;
     let metadata = fs::symlink_metadata(parent)?;
     ensure!(
@@ -37,6 +42,7 @@ pub fn socket(path: &Path, isolated: bool) -> Result<()> {
         &mut BufReader::new(client.try_clone()?),
         &mut client,
         isolated,
+        decisions_socket,
     )
 }
 
@@ -57,8 +63,16 @@ fn accept_once(path: &Path) -> io::Result<UnixStream> {
     accepted.map(|(client, _)| client)
 }
 
-fn serve(reader: &mut impl BufRead, writer: &mut impl Write, isolated: bool) -> Result<()> {
-    let mut connection = Connection::Waiting { isolated };
+fn serve(
+    reader: &mut impl BufRead,
+    writer: &mut impl Write,
+    isolated: bool,
+    decisions_socket: Option<PathBuf>,
+) -> Result<()> {
+    let mut connection = Connection::Waiting {
+        isolated,
+        decisions_socket,
+    };
     loop {
         let response = match read_frame(reader, MAX_REQUEST_BYTES) {
             Ok(Some(value)) => connection.dispatch(value),

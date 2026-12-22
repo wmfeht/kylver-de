@@ -5,6 +5,9 @@ use std::process::{Child, ChildStdout, Command, Stdio};
 
 use serde_json::{Value, json};
 
+#[path = "session/adaptive.rs"]
+mod adaptive;
+
 struct Client {
     child: Child,
     replies: BufReader<ChildStdout>,
@@ -12,7 +15,16 @@ struct Client {
 
 impl Client {
     fn open(grants: &[&str], dry_run: bool) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_kylver-dev-driver"))
+        Self::launch(
+            Command::new(env!("CARGO_BIN_EXE_kylver-dev-driver")),
+            grants,
+            dry_run,
+        )
+        .0
+    }
+
+    fn launch(mut command: Command, grants: &[&str], dry_run: bool) -> (Self, Value) {
+        let mut child = command
             .arg("--stdio")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -23,12 +35,20 @@ impl Client {
         let hello = client
             .send(json!({"id":1,"op":"hello","version":1,"request":grants,"dry_run":dry_run}));
         assert_eq!(hello["environment"], "offline", "{hello}");
-        client
+        (client, hello)
     }
 
     fn send(&mut self, value: Value) -> Value {
+        self.write(&value);
+        self.receive(&value)
+    }
+
+    fn write(&mut self, value: &Value) {
         let stdin = self.child.stdin.as_mut().expect("stdin");
         writeln!(stdin, "{value}").expect("request");
+    }
+
+    fn receive(&mut self, value: &Value) -> Value {
         let mut line = String::new();
         self.replies.read_line(&mut line).expect("reply");
         let reply: Value = serde_json::from_str(&line).expect("valid JSON");

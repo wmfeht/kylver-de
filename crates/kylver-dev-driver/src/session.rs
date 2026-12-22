@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: MIT
 
+mod decisions;
 mod images;
 mod mutation;
 mod observe;
 mod transport;
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 use kylver_protocol::automation::{
     Environment, ErrorCode as Code, Hello, HelloRequest, Isolation, Limits, Operation as Op,
@@ -39,6 +41,7 @@ struct Session {
     controls: Vec<(String, String)>,
     history: HashMap<String, History>,
     images: images::Store,
+    decisions: decisions::Client,
 }
 
 fn fields<T: Serialize>(value: T) -> Response {
@@ -54,7 +57,7 @@ fn reply(id: Value, result: Response) -> Reply {
 }
 
 impl Session {
-    fn open(hello: HelloRequest) -> Result<(Self, Value), Code> {
+    fn open(hello: HelloRequest, socket: Option<&Path>) -> Result<(Self, Value), Code> {
         if hello.version != VERSION {
             return Err(Code::UnsupportedVersion);
         }
@@ -68,16 +71,17 @@ impl Session {
                 .request
                 .into_iter()
                 .filter(|s| {
-                    matches!(
-                        s.as_str(),
-                        "inspect"
-                            | "capture"
-                            | "semantic_act"
-                            | "foreground_input"
-                            | "harness.replay"
-                            | "audio.inspect"
-                            | "audio.set_muted"
-                    )
+                    (socket.is_some() && s == "remote_decisions_api")
+                        || matches!(
+                            s.as_str(),
+                            "inspect"
+                                | "capture"
+                                | "semantic_act"
+                                | "foreground_input"
+                                | "harness.replay"
+                                | "audio.inspect"
+                                | "audio.set_muted"
+                        )
                 })
                 .collect()
         };
@@ -116,6 +120,7 @@ impl Session {
                 controls: Vec::new(),
                 history: HashMap::new(),
                 images: images::Store::default(),
+                decisions: decisions::Client::new(socket),
             },
             welcome,
         ))
@@ -159,7 +164,10 @@ impl Session {
 }
 
 enum Connection {
-    Waiting { isolated: bool },
+    Waiting {
+        isolated: bool,
+        decisions_socket: Option<PathBuf>,
+    },
     Offline(Box<Session>),
     Isolated(Box<crate::isolated::Isolated>),
 }
@@ -176,12 +184,18 @@ impl Connection {
         };
         let args = Value::Object(request.args);
         let result = match (&mut *self, request.op) {
-            (Self::Waiting { isolated }, Op::Hello) => {
-                Self::open(*isolated, args).map(|(connection, welcome)| {
+            (
+                Self::Waiting {
+                    isolated,
+                    decisions_socket,
+                },
+                Op::Hello,
+            ) => Self::open(*isolated, decisions_socket.as_deref(), args).map(
+                |(connection, welcome)| {
                     *self = connection;
                     welcome
-                })
-            }
+                },
+            ),
             (Self::Waiting { .. }, _) | (_, Op::Hello) => Err(Code::Denied),
             (Self::Offline(session), op @ (Op::UiAct | Op::InputPerform | Op::Sequence)) => {
                 return session.mutate(id, op, args);
@@ -195,13 +209,13 @@ impl Connection {
         reply(id, result)
     }
 
-    fn open(isolated: bool, args: Value) -> Result<(Self, Value), Code> {
+    fn open(isolated: bool, socket: Option<&Path>, args: Value) -> Result<(Self, Value), Code> {
         let request = HelloRequest::deserialize(args).map_err(|_| Code::InvalidArgument)?;
         if isolated {
             let (session, welcome) = crate::isolated::Isolated::open(request)?;
             Ok((Self::Isolated(Box::new(session)), welcome))
         } else {
-            let (session, welcome) = Session::open(request)?;
+            let (session, welcome) = Session::open(request, socket)?;
             Ok((Self::Offline(Box::new(session)), welcome))
         }
     }
