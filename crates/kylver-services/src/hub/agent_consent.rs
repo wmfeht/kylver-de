@@ -4,6 +4,7 @@
 mod audio;
 mod peer;
 
+use kylver_protocol::ipc::broker::scene::PANEL_PROMPT_SECONDS;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -18,6 +19,7 @@ use peer::{Peer, connected};
 const NAME: &str = "org.kylver.Shell.AgentConsent";
 const PATH: &str = "/org/kylver/Shell/AgentConsent";
 const TTL: Duration = Duration::from_secs(15);
+const PANEL_TTL: Duration = Duration::from_secs(PANEL_PROMPT_SECONDS);
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug)]
@@ -38,6 +40,15 @@ impl PanelClient {
 pub enum ConsentPurpose {
     Audio,
     StatusBar { output: String },
+}
+
+impl ConsentPurpose {
+    pub const fn prompt_timeout(&self) -> Duration {
+        match self {
+            Self::Audio => TTL,
+            Self::StatusBar { .. } => PANEL_TTL,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -72,7 +83,7 @@ impl ConsentPrompt {
             output: output.to_owned(),
             socket: socket.try_clone().ok()?,
             peer,
-            deadline: Instant::now() + TTL,
+            deadline: Instant::now() + PANEL_TTL,
         };
         let (prompt, receiver) = Self::new(caller, Some(Arc::new(panel)));
         prompt.current().then_some((prompt, receiver))
