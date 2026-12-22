@@ -678,6 +678,19 @@ fn session_filtered_panel_tags_clear_even_unselected_controls() {
     assert!(buttons.len() < zones.len());
     let rect =
         |bounds: &Value| serde_json::from_value::<[u32; 4]>(bounds.clone()).expect("rectangle");
+    for name in ["Mute output", "Mute microphone"] {
+        let mute = zones
+            .iter()
+            .find(|m| m["name"] == name)
+            .expect("mute button");
+        let [x, y, w, h] = rect(&mute["bounds_px"]);
+        let [a, b, u, v] = rect(&mute["tag_bounds_px"]);
+        assert!(a + u <= x || x + w <= a, "{name} tag must sit to the side");
+        assert!(
+            b >= y && b + v <= y + h,
+            "{name} tag must clear the heading"
+        );
+    }
     let microphone = buttons
         .iter()
         .find(|m| m["name"] == "Rode NT-USB Microphone")

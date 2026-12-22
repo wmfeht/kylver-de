@@ -176,8 +176,13 @@ impl Layout {
     }
 
     fn search(&self, target: Rect, size: [u32; 2]) -> Option<(Rect, Rect)> {
+        let [_, _, w, h] = target;
         let sides: &[Side] = match &self.strip {
             Some(side) => std::slice::from_ref(side),
+            // Keep the space above icon buttons clear for section headings.
+            None if w.abs_diff(h) <= w.min(h) / 2 => {
+                &[Side::Left, Side::Right, Side::Above, Side::Below]
+            }
             None => &[Side::Above, Side::Below, Side::Left, Side::Right],
         };
         for gap in [4, 2] {
