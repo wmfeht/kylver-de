@@ -5,6 +5,7 @@ The CLI and both development hosts share the versioned JSONL protocol in `kylver
 | Host | Current behavior | Evidence |
 | --- | --- | --- |
 | `kylver-broker` | The packaged user service starts with zero grants. It supports a handshake, readiness probes and an opt-in metadata journal. Requests for desktop content and actions are denied. | `kylverctl doctor --automation --json` reports broker and accessibility service readiness. An empty window list gives no evidence about application coverage. |
+| [Private debug broker](#rehearse-status-bar-inspection) | An operator can approve read-only inspection of one status bar in a nested test session. | The verifier checks one committed frame and refusal after STOP. |
 | `kylver-dev-driver` | Production Rune bar, Audio and Bluetooth panels with fixture services. Session actions stay in the worker. | CPU pixels and control data up to `rendered_offline`. |
 | `kylver-dev-driver --isolated` | Private headless compositor with disposable clients and an optional Wayland application. | Snapshots up to `committed`. The selected application supports keyboard input, bounded AT-SPI discovery and window screenshots. Verify outcomes after `accepted`. |
 
@@ -332,7 +333,7 @@ Run `mise run demo-automation-stop -- nested` from a graphical session. This bui
 3. Restart the drill, keep the window focused and press **Escape** while the badge is visible. It should disappear immediately.
 4. For physical verification, log in on a dedicated Linux virtual console and run `mise run demo-automation-stop -- drm`. Test the badge click and **Super+Escape** in separate runs. Verify every physical output and record the backend, output configuration and result for each trigger.
 
-The [default Kylver shortcuts](../../workflows/keybinds/keybinds.luau) bind Super+Escape to session lock. The parent desktop can take that shortcut before the nested window receives it. Both nested debug launchers set `KYLVER_TEST_NESTED_STOP_ESCAPE=1` for the compositor to enable plain Escape while STOP is active. The DRM drill keeps Super+Escape.
+The [default Kylver shortcuts](../../workflows/keybinds/keybinds.luau) bind Super+Escape to session lock. The parent desktop can take that shortcut before the nested window receives it. The nested debug launchers set `KYLVER_TEST_NESTED_STOP_ESCAPE=1` for the compositor to enable plain Escape while STOP is active. The DRM drill keeps Super+Escape.
 
 The badge expires after 30 seconds. The launcher requests compositor shutdown after 35 seconds and allows five seconds for cleanup. Wait for the terminal to return before starting another drill. An expiry or lost focus does not count as a successful stop. Verify actual grant revocation separately when live access becomes available.
 
@@ -365,7 +366,7 @@ For DRM, record the commit, output layout, resolution, scale and rotation. Repea
 
 ## Test scoped panel inspection
 
-Run these checks headlessly. Only tests can issue a panel lease. The packaged broker still denies desktop reads.
+These headless checks use test leases. The packaged broker still denies desktop reads.
 
 ```sh
 mise run test -- -- scoped_panel_
@@ -402,26 +403,52 @@ The first command exercises the native dialog, the shell host and the debug brok
 
 The decision expires after 15 seconds. Approval permits at most eight queries against one committed frame within ten seconds, subject to the session deadline. Each query that acquires a permit spends a use, even for an empty result. Only the four [read-only queries](#test-scoped-panel-inspection) are available. Actions and screenshots remain denied. If the caller disconnects, the grant expires or the operator uses STOP, the broker interrupts any wait and refuses further reads.
 
-The process tests start a real `kylverctl drive --stdio` client on a private socket. The fixture checks its peer PID and its `hello` request for `inspect`. The CLI stays connected to establish caller identity but sends only this initial request. The fixture calls the broker library directly for subsequent queries.
+The headless shell fixture in `mise run test-panel-inspection` starts a real `kylverctl drive --stdio` client on a private socket. The fixture checks its peer PID and its `hello` request for `inspect`. The CLI stays connected to establish caller identity but sends only this initial request. The fixture calls the broker library directly for subsequent queries.
 
 - **Protected prompt.** Shell manager v13 sends `request_panel_consent` to the bar owner with its Wayland surface ID, the accepted client socket and a one-use decision stream. The offline shell checks that the inherited Wayland connection and decision stream belong to its direct parent under the same UID. It derives the caller from the client socket and the display from the mounted bar. Check that capture and readiness are blocked while the prompt is visible. On client exit or unattended expiry, expect the prompt to disappear without issuing a lease.
 - **Approved read.** The read and resize checks use mock decisions. Check that the library reads the bar on `DP-1` and refuses a different surface. Resizing the output while approval is pending must prevent a lease. The fixture sends Super+Escape to the compositor during `ui.wait`. Both the wait and a subsequent read must fail.
 
-An operator-approved read through the broker service remains unverified. The decision and the Wayland hide event travel separately. Before issuing a lease, the service must wait for the protected prompt to clear, revalidate the caller and exact target, and confirm that every enabled display presented the STOP indicator.
+## Rehearse status bar inspection
+
+From a graphical session, run each command separately in the checkout. The [launcher](../../scripts/demo-automation-panel.sh) builds the debug binaries and starts a nested compositor, an offline shell with the [test bar](../../tests/fixtures/panel-inspection/fixture.inspection/init.luau), a private broker and the CLI. They use a temporary home, runtime directory and session bus. This requires executable storage under `/tmp` and `dbus-run-session`, `python3` and `timeout` in `/usr/bin`. No installation or switch to a physical console is needed.
+
+Keep the terminal visible beside the nested window. **Wait for “Readiness blocked” before responding** so the [verification script](../../scripts/demo-automation-panel.py) can detect the protected prompt. Keep the nested window focused throughout each run.
+
+| Command | Operator action | Expected result |
+| --- | --- | --- |
+| `mise run demo-automation-panel -- expire` | Leave the prompt untouched for 15 seconds. | Readiness returns. Both the initial read and a retry are denied without data. |
+| `mise run demo-automation-panel -- deny` | Press **Escape** while the prompt is visible. | The prompt closes before expiry. Neither request returns data and STOP never appears. |
+| `mise run demo-automation-panel -- allow` | Click **Allow for 10 seconds**. Watch for the red STOP badge. | Inspection, snapshot, lookup and a 150 ms wait agree on one bar frame. |
+| `mise run demo-automation-panel -- stop` | Click **Allow for 10 seconds**. When the terminal asks you to stop, press **Escape** or click **STOP** within five seconds. | STOP interrupts the wait. Replaying the snapshot, using a stale control reference and requesting a fresh read all fail. |
+
+Run `stop` once per trigger. Check that the badge clears. Loss of focus and expiry do not count as STOP. Both approved modes verify that inspection and lookup return the same reference for **Check panel** and refuse another surface, a screenshot and an action. The action must report `delivered: false`. All modes check that replaying the original request fails. Save the terminal output and record the commit, display configuration, decision and trigger. The launcher removes private files on exit. Nested presentation does not verify physical scanout.
+
+### How the private broker request works
+
+The launcher sets `KYLVER_TEST_PANEL_INSPECTION=1` on the debug compositor and starts `kylver-broker --demo-panel-inspection`. The verifier runs `kylverctl drive --socket "$XDG_RUNTIME_DIR/kylver-broker.sock" --stdio` inside that private session. The verifier sends these opening requests automatically.
+
+```jsonl
+{"id":1,"op":"hello","version":1,"request":["inspect"]}
+{"id":2,"op":"ui.inspect","scope":"status_bar"}
+```
+
+The [broker](../../crates/kylver-broker/src/session/panel.rs) requires a direct client requesting exactly `inspect` without journaling or dry run. The handshake returns `granted: []`. Only a bare inspection of `status_bar` can prompt, once per session. Approval returns the first read and an opaque `surface`. Use this value in `scope` for further inspections and snapshots, `within.surface` for lookup and `until.surface` for a wait. Use a fresh request ID each time and keep the same connection open. The first read counts toward the limit of eight queries in ten seconds on one committed frame.
+
+The broker sends a `ConsentBar` request and one file descriptor for the accepted client socket over the authenticated `.broker.scene` connection. The compositor requires a single visible status bar and binds the prompt to its owner, shell generation, surface and output configuration. It must observe the protected prompt commit a frame. The decision and the Wayland hide event travel separately. After approval the compositor waits for the prompt to close and capture protection to clear, rechecks the target and requires a matching STOP presentation receipt on every enabled output. It then returns one redacted observation over that same revocable connection. The CLI receives no reusable lease. The default broker and installed desktop still deny live inspection.
 
 ## Live release boundary
 
 The broker checks compositor readiness over a separate Unix socket beside the control socket with the suffix `.broker`. Both peers verify the UID, executable path and file identity. The compositor only sends a fixed readiness marker when it has a compatible trusted shell and capture is unblocked. The doctor field `compositor_ready` records this check. It carries no grant or scene data.
 
-Only tests can issue the revocable `.broker.scene` lease for panel metadata or a redacted control tree. Shell manager v11 also supports sealed JSON arguments up to 4 MiB via `shell_command_fd`. A v10 manager retains panel protection and accepts inline commands. Large commands fail immediately with that peer.
+The private debug rehearsal and test fixtures can authorize a panel observation. Production has no panel lease issuer. Shell manager v11 also supports sealed JSON arguments up to 4 MiB via `shell_command_fd`. A v10 manager retains panel protection and accepts inline commands. Large commands fail immediately with that peer.
 
-While a test panel lease or debug activity watch is active, the nested and DRM input paths intercept physical Super+Escape before dispatching shortcuts. This closes pending scene requests and revokes any active watch. When automation is inactive, the chord follows normal keyboard routing. Session pause, keyboard or pointer removal on DRM and nested focus loss also cancel scene access.
+While a panel lease or debug activity watch is active, the nested and DRM input paths intercept physical Super+Escape before dispatching shortcuts. This closes pending scene requests and revokes any active watch. When automation is inactive, the chord follows normal keyboard routing. Session pause, keyboard or pointer removal on DRM and nested focus loss also cancel scene access.
 
-The compositor draws a STOP badge near the top center of each display while a test lease or watch is active. Single-window captures omit it. Pressing the primary pointer button on the badge revokes access immediately. The compositor also consumes the matching release from that device even if the pointer moves away. Private socket tests cover both stop methods. Physical validation with actual grants remains pending.
+The compositor draws a STOP badge near the top center of each display while a lease or watch is active. Single-window captures omit it. Pressing the primary pointer button on the badge revokes access immediately. The compositor also consumes the matching release from that device even if the pointer moves away. Private socket tests cover both stop methods. Physical validation with actual grants remains pending.
 
 The shell exports `org.kylver.Shell.AgentConsent` at `/org/kylver/Shell/AgentConsent`. Its `RequestAudioInspection(h) → b` method verifies the calling broker and identifies the client from an accepted Unix socket. The native protected dialog offers a one-time decision about reading mute and volume. It expires after 15 seconds. Enter and Escape deny the request. Approval requires a matching button press and release. The broker authenticates the shell's unique bus owner before forwarding a descriptor.
 
-Only the debug broker launched with `--demo-audio-inspection` offers the rehearsal. A direct client requests just `audio.inspect` in `hello` and receives zero standing grants. Its first bare `ui.inspect` for `audio.default_output` can prompt once. The broker checks that the compositor launched the shell. The debug shell issues a three-second ticket through `BeginAudioInspection` after approval. Only the same broker connection can redeem it for the original connected client.
+Only the debug broker launched with `--demo-audio-inspection` offers the Audio rehearsal. A direct client requests just `audio.inspect` in `hello` and receives zero standing grants. Its first bare `ui.inspect` for `audio.default_output` can prompt once. The broker checks that the compositor launched the shell. The debug shell issues a three-second ticket through `BeginAudioInspection` after approval. Only the same broker connection can redeem it for the original connected client.
 
 The broker sends `ShowActivity` over `.broker.scene` and requires a matching presentation receipt for the current activation on every enabled output. This watch carries no panel lease. The nested backend checks submission to a focused, visible window. DRM checks each current frame after a page flip. Enabled mirrors, outputs too small for the full badge, occlusion or loss of presentation block the read. Nested submission alone cannot verify physical scanout.
 
