@@ -57,7 +57,8 @@ mode=$1
 shift
 cd "$HOME"
 
-env "$@" kylver --backend nested --no-systemd --no-keyring --no-autostart \
+env "$@" KYLVER_TEST_NESTED_STOP_ESCAPE=1 \
+    kylver --backend nested --no-systemd --no-keyring --no-autostart \
     --control-socket "$KYLVER_SOCKET" --broker-bin "$HOME/bin/kylver-broker" >host.log 2>&1 &
 host=$!
 kylver-broker --demo-audio-inspection >broker.log 2>&1 &
@@ -84,8 +85,8 @@ done
 
 case $mode in
     allow) echo "Click Allow once and wait for the red STOP badge to disappear." ;;
-    deny) echo "Focus the prompt and press Escape within 15 seconds." ;;
-    stop) echo "Click Allow once, then immediately press Super+Escape or click STOP within one second." ;;
+    deny) echo "Press Escape at the prompt within 15 seconds to deny the request." ;;
+    stop) echo "Click Allow once. When the red STOP badge appears, press Escape or click STOP within one second." ;;
 esac
 kylverctl drive --socket "$socket" --stdio <<'REQUESTS' | tee replies.jsonl
 {"id":1,"op":"hello","version":1,"request":["audio.inspect"]}
