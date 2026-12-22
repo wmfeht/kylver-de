@@ -3,6 +3,7 @@
 #[cfg(debug_assertions)]
 mod activity;
 mod badge;
+mod bar;
 
 use std::io::{BufReader, ErrorKind, Read, Write};
 use std::time::Instant;
@@ -13,7 +14,7 @@ use kylver_protocol::ipc::broker::scene::{
 };
 use kylver_protocol::wayland::client::kylver_shell_panel_v1::KylverShellPanelV1;
 use smithay::reexports::wayland_server::{Display, Resource};
-use wayland_client::{Connection, EventQueue};
+use wayland_client::{Connection, EventQueue, Proxy};
 
 use super::super::hdr::HdrShellClient;
 use super::*;
@@ -25,6 +26,7 @@ struct Scene {
     display: Display<KylverState>,
     shell: (Connection, EventQueue<HdrShellClient>, HdrShellClient),
     bar: KylverShellPanelV1,
+    bar_surface_id: u32,
     scope: InspectPanel,
 }
 
@@ -46,12 +48,18 @@ impl Scene {
         let (dir, mut display, mut state, ..) = make_hdr_state("broker-scene");
         let server = trusted_server(dir.path());
         let (conn, mut queue, mut client) = connect_client(&mut display, &mut state, 10);
-        let bar = mount_panel(
-            &client,
-            &queue.handle(),
-            "bar",
+        let qh = queue.handle();
+        let compositor = client.compositor.as_ref().expect("compositor");
+        let manager = client.manager.as_ref().expect("manager");
+        let surface = compositor.create_surface(&qh, ());
+        let bar = manager.create_panel(
+            &surface,
+            None,
             PanelRole::Bar,
             PanelLayer::Bar,
+            "bar".to_owned(),
+            &qh,
+            (),
         );
         bar.set_geometry(12, 34, 320, 30);
         bar.set_visible(1);
@@ -77,12 +85,17 @@ impl Scene {
             display,
             shell: (conn, queue, client),
             bar,
+            bar_surface_id: surface.id().protocol_id(),
             scope,
         }
     }
 
     fn commit_bar(&mut self, seq: u32) {
         self.bar.commit_frame(0, seq, 0, 0, 0, 2048, 128, 0, 255, 0);
+        self.pump_bar();
+    }
+
+    fn pump_bar(&mut self) {
         let (conn, queue, client) = &mut self.shell;
         pump(
             (&mut self.display, &mut self.state),
