@@ -24,6 +24,8 @@ fn fits(output: &ManagedOutput) -> bool {
 
 #[derive(Default)]
 pub(super) struct Presentation {
+    #[cfg(debug_assertions)]
+    pub(super) panel_inspection: bool,
     epoch: u64,
     complete: bool,
     occluded: bool,
@@ -70,6 +72,12 @@ impl KylverState {
             )
     }
 
+    #[cfg(debug_assertions)]
+    pub(crate) fn show_panel_inspection_badge(&mut self) {
+        self.set_broker_activity(true);
+        self.broker_badge.panel_inspection = true;
+    }
+
     pub(crate) fn set_broker_activity(&mut self, active: bool) {
         if self.broker_activity != active {
             self.broker_activity = active;
@@ -87,6 +95,10 @@ impl KylverState {
     pub(crate) fn invalidate_broker_badge(&mut self) {
         self.broker_badge.epoch = self.broker_badge.epoch.wrapping_add(1);
         self.broker_badge.complete = false;
+        #[cfg(debug_assertions)]
+        {
+            self.broker_badge.panel_inspection = false;
+        }
     }
 
     pub(crate) fn broker_badge_epoch(&self) -> Option<NonZeroU64> {

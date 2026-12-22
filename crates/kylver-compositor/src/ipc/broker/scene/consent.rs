@@ -185,7 +185,7 @@ impl Consent {
             return Some(false);
         }
         if self.badge.is_none() {
-            state.set_broker_activity(true);
+            state.show_panel_inspection_badge();
             self.badge = Some(state.broker_badge_epoch()?);
         }
         if state.broker_badge_epoch() != self.badge {
