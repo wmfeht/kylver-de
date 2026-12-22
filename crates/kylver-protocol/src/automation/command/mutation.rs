@@ -106,7 +106,12 @@ impl<T> Mutation<T> {
             self.timeout_ms
                 .is_none_or(|ms| self.operation.timeout(limits).contains(&ms)),
         )?;
-        check(self.until.as_ref().is_none_or(Predicate::is_valid))?;
+        let timeout = self.timeout_ms.unwrap_or(limits.max_wait_ms);
+        check(
+            self.until
+                .as_ref()
+                .is_none_or(|p| !matches!(p, Predicate::Virtual { .. }) && p.is_valid(timeout)),
+        )?;
         if let Some(options) = &self.observation {
             options.validate(self.observe_after)?;
         }

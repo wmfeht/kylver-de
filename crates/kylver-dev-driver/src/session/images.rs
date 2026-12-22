@@ -208,6 +208,7 @@ impl Session {
             &capture,
             rendered,
             DeliveryOptions {
+                virtual_ms: Some(self.desktop.now_ms),
                 surface: self.desktop.surface(),
                 origin,
                 scale_120,
@@ -233,6 +234,7 @@ fn crop_native(image: RgbaImage, region: Option<[u32; 4]>) -> Result<(RgbaImage,
 }
 
 struct DeliveryOptions {
+    virtual_ms: Option<u64>,
     surface: String,
     origin: [f64; 2],
     scale_120: u32,
@@ -282,6 +284,7 @@ impl Store {
             &capture,
             rendered,
             DeliveryOptions {
+                virtual_ms: None,
                 surface,
                 origin: [0.; 2],
                 scale_120: 120,
@@ -299,6 +302,7 @@ impl Store {
         options: DeliveryOptions,
     ) -> Result<Value, Failure> {
         let DeliveryOptions {
+            virtual_ms,
             surface,
             origin,
             scale_120,
@@ -341,6 +345,9 @@ impl Store {
                 };
                 let mut result = super::fields(image)?;
                 result["surface"] = json!(surface);
+                if let Some(now) = virtual_ms {
+                    result["virtual_ms"] = json!(now);
+                }
                 if let Some(marks) = marks {
                     result["control_map"] = marks;
                 }

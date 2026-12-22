@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use kylver_protocol::automation::{
     Environment, ErrorCode, Hello, HelloRequest, Isolation, Limits, Operation, OutcomeStrength,
-    Reply, Request, VERSION,
+    Reply, Request, Timing, VERSION,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -133,6 +133,12 @@ impl Session {
         if hello.version != VERSION {
             return Reply::failure(id, ErrorCode::UnsupportedVersion, "unsupported version");
         }
+        if hello
+            .timing
+            .is_some_and(|mode| !mode.supports(Environment::Live))
+        {
+            return unsupported(id);
+        }
         if self.reserved.is_some() && hello.journal {
             return Reply::failure(id, ErrorCode::Denied, "journal unavailable");
         }
@@ -151,6 +157,7 @@ impl Session {
                     )
                 }),
                 environment: Environment::Live,
+                timing: Timing::Realtime,
                 isolation: self.isolation(),
                 max_outcome_strength: OutcomeStrength::Accepted,
                 limits: Limits::default(),

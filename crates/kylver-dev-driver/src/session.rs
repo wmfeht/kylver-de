@@ -5,13 +5,14 @@ pub(crate) mod images;
 mod mutation;
 mod observe;
 mod transport;
+mod wait;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use kylver_protocol::automation::{
     Environment, ErrorCode as Code, Hello, HelloRequest, Isolation, Limits, Operation as Op,
-    OutcomeStrength, Reply, Request, VERSION,
+    OutcomeStrength, Reply, Request, Timing, VERSION,
 };
 use kylver_shell_harness::fixtures::FixtureProfile;
 use serde::{Deserialize, Serialize};
@@ -61,7 +62,11 @@ impl Session {
         if hello.version != VERSION {
             return Err(Code::UnsupportedVersion);
         }
-        if hello.journal {
+        if hello.journal
+            || hello
+                .timing
+                .is_some_and(|mode| !mode.supports(Environment::Offline))
+        {
             return Err(Code::Unsupported);
         }
         let grants = if hello.request.is_empty() {
@@ -101,6 +106,7 @@ impl Session {
             version: VERSION,
             session: id.clone(),
             environment: Environment::Offline,
+            timing: Timing::Virtual,
             isolation: Isolation::Offline,
             max_outcome_strength: OutcomeStrength::RenderedOffline,
             limits: Limits::default(),
@@ -234,6 +240,30 @@ impl Connection {
                 let (session, welcome) = Session::open(request, decisions_socket.as_deref())?;
                 Ok((Self::Offline(Box::new(session)), welcome))
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_clock_rejects_incompatible_hello_before_launching_the_host() {
+        let offline = || Host::Offline {
+            decisions_socket: None,
+        };
+        let isolated = |app| Host::Isolated { clients: 2, app };
+        for (host, timing) in [
+            (offline(), "hybrid"),
+            (offline(), "realtime"),
+            (isolated(None), "hybrid"),
+            (isolated(Some(App::Zenity)), "virtual"),
+        ] {
+            let reply = Connection::Waiting(host).dispatch(json!({
+                "id":1,"op":"hello","version":1,"timing":timing
+            }));
+            assert_eq!(reply.error.expect("denied timing").code, Code::Unsupported);
         }
     }
 }

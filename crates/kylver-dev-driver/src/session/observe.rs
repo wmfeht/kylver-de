@@ -25,22 +25,6 @@ struct Inspect {
     max_items: Option<usize>,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Wait {
-    until: Until,
-    request_id: Option<String>,
-    timeout_ms: Option<u64>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Until {
-    #[serde(rename = "ref")]
-    target: String,
-    muted: bool,
-}
-
 impl Session {
     pub(super) fn observe(&mut self, op: Op, args: Value) -> Response {
         match op {
@@ -99,7 +83,7 @@ impl Session {
             .collect::<Result<Vec<_>, _>>()?;
         Ok(
             json!({"session":self.id,"environment":"offline","surface":surface,"structural_revision":self.revision,
-            "renderer":"production-panel-driver","view_mode":"interactive","controls":controls,
+            "virtual_ms": self.desktop.now_ms, "renderer":"production-panel-driver","view_mode":"interactive","controls":controls,
             "locked":false,"settling":false,"max_outcome_strength":"rendered_offline","granted":self.grants}),
         )
     }
@@ -210,26 +194,5 @@ impl Session {
             json!({"ref":name,"revision":self.audio_revision,"muted":device.muted,"volume_pct":device.volume_pct,
                 "actions":if self.has("audio.set_muted"){vec!["set_muted"]}else{vec![]}}),
         )
-    }
-
-    fn wait(&mut self, args: Value) -> Response {
-        let wait = Wait::deserialize(args).map_err(|_| Code::InvalidArgument)?;
-        if wait.timeout_ms.is_some_and(|ms| ms > 15000) {
-            return Err(Code::InvalidArgument);
-        }
-        let mut observation = self.audio(Some(&wait.until.target))?;
-        if let Some(key) = wait.request_id {
-            let record = self.history.get(&key).ok_or(Code::NotFound)?;
-            if let Some(error) = &record.result.error {
-                return Err(error.code);
-            }
-            observation["status"] = record.result.fields["status"].clone();
-            observation["request_id"] = Value::String(key);
-        }
-        // Offline device updates are synchronous. No pending update can change this predicate.
-        if observation["muted"] != wait.until.muted {
-            return Err(Code::Timeout);
-        }
-        Ok(observation)
     }
 }

@@ -353,3 +353,18 @@ with socket.socket(socket.AF_UNIX) as client:
         .expect("private launch");
     assert!(result.status.success(), "{result:?}");
 }
+
+#[test]
+fn session_clock_live_broker_accepts_only_realtime_and_retains_zero_grants() {
+    let broker = Broker::start();
+    let mut client = broker.connect();
+    for mode in ["virtual", "hybrid"] {
+        let request = json!({"id":1,"op":"hello","version":1,"timing":mode});
+        assert_eq!(client.request(request)["error"]["code"], "unsupported");
+    }
+    let reply = client.request(
+        json!({"id":2,"op":"hello","version":1,"timing":"realtime","request":["inspect"]}),
+    );
+    assert_eq!(reply["timing"], "realtime");
+    assert_eq!(reply["granted"], json!([]));
+}
