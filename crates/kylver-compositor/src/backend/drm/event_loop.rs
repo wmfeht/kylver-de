@@ -47,7 +47,6 @@ use crate::{
         FrameSchedulingConfig, MultiOutputSchedulePlan, RenderScheduleDecision,
         aggregate_output_schedule,
     },
-    ipc::IpcServer,
     poll_shell_supervisor,
     shell_protocol::classify_accepted_client,
     state::INACTIVE_WORKSPACE_FRAME_CALLBACK_INTERVAL,
@@ -209,7 +208,10 @@ fn sync_late_latch_deadline(
 fn has_client_wait(rt: &DrmRuntime) -> bool {
     rt.state.shell.any_wants_next_frame()
         || rt.state.rune_surfaces.any_wants_next_frame()
-        || rt.ipc_server.as_ref().is_some_and(IpcServer::has_active_io)
+        || rt
+            .ipc_server
+            .as_ref()
+            .is_some_and(|srv| srv.needs_poll(&rt.state))
 }
 
 fn has_async_background_wait(rt: &DrmRuntime, any_vblank_pending: bool) -> bool {
@@ -454,7 +456,7 @@ fn poll_ready_ipc(rt: &mut DrmRuntime, readiness: super::runtime::DrmLoopReadine
     let Some(ref mut srv) = rt.ipc_server else {
         return;
     };
-    if readiness.should_poll_ipc(srv.has_active_io()) && srv.poll(&mut rt.state) {
+    if readiness.should_poll_ipc(srv.needs_poll(&rt.state)) && srv.poll(&mut rt.state) {
         rt.mark_all_enabled_outputs_dirty();
     }
 }

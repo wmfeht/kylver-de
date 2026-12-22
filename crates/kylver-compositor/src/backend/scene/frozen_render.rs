@@ -418,6 +418,7 @@ impl StageBSceneHost {
             quad: backdrop_quad,
         });
         push_live_capture_panels(&mut pending_items, state, panel_host_ref, viewport);
+        super::broker_badge::emit(&mut pending_items, state, viewport.src_logical_size);
 
         let local_pointer = viewport.local_pointer(state.pointer_location);
         if viewport.pointer_on_output(local_pointer)

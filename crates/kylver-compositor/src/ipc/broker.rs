@@ -146,6 +146,10 @@ impl BrokerProbe {
         false
     }
 
+    pub(super) fn has_access(&self) -> bool {
+        self.channel.has_access()
+    }
+
     pub(super) fn has_active_io(&self) -> bool {
         self.channel.active()
     }

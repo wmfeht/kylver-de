@@ -10,8 +10,8 @@ use super::{
     map_ssd_cursor_icon, render::FrameResult,
 };
 use crate::{
-    LockerPollOutcome, ipc::IpcServer, poll_shell_supervisor,
-    shell_protocol::classify_accepted_client, state::INACTIVE_WORKSPACE_FRAME_CALLBACK_INTERVAL,
+    LockerPollOutcome, poll_shell_supervisor, shell_protocol::classify_accepted_client,
+    state::INACTIVE_WORKSPACE_FRAME_CALLBACK_INTERVAL,
 };
 use anyhow::Context;
 use schedule::{FramePace, FrameTarget, Scheduler};
@@ -373,7 +373,7 @@ impl NestedBackend {
             .session
             .ipc_server
             .as_ref()
-            .is_some_and(IpcServer::has_active_io)
+            .is_some_and(|srv| srv.needs_poll(&self.state))
             .then_some(Duration::from_millis(4));
         pace.timeout(
             now,

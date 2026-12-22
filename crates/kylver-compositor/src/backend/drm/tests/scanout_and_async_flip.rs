@@ -76,7 +76,8 @@ fn base_async_flip_args(fmt: ScanoutFormatModifier) -> DrmAsyncFlipAttemptArgs {
 }
 
 #[test]
-fn evaluate_drm_multi_plane_scanout_blocks_with_session_locked_when_locked() {
+fn evaluate_drm_multi_plane_scanout_blocks_for_broker_badge_and_session_lock() {
+    let _gpu = crate::backend::scene::scene_gpu_guard();
     use kylver_core::{Action, Rect, Size};
     use kylver_gpu::{
         DirectScanoutFallbackReason, MemfdPanelHost, MultiPlaneScanoutDecision, VulkanHostContext,
@@ -118,6 +119,32 @@ fn evaluate_drm_multi_plane_scanout_blocks_with_session_locked_when_locked() {
         logical_rect
     ));
 
+    state.broker_activity = true;
+    assert!(!has_potential_direct_scanout_candidate_for_output(
+        &state,
+        output_id,
+        logical_rect
+    ));
+    let caps = linear_xrgb_scanout_caps();
+    let blocked = evaluate_drm_multi_plane_scanout(MultiPlaneScanoutEvalInput {
+        state: &state,
+        scene: &scene,
+        panel_host: &panel_host,
+        output_id,
+        logical_rect,
+        pointer_on_this_output: false,
+        caps: &caps,
+        overlay_planes: &[],
+    });
+    assert_eq!(
+        blocked,
+        MultiPlaneScanoutDecision::Composite {
+            reason: DirectScanoutFallbackReason::ObstructedByOverlay(
+                kylver_gpu::OverlayBlockerKind::HudOrOsd
+            )
+        }
+    );
+    state.broker_activity = false;
     state.dispatch(Action::LockSession);
     state.dispatch(Action::SessionLockConfirmed);
     assert!(state.core.is_locked());
@@ -127,7 +154,6 @@ fn evaluate_drm_multi_plane_scanout_blocks_with_session_locked_when_locked() {
         logical_rect
     ));
 
-    let caps = linear_xrgb_scanout_caps();
     let decision = evaluate_drm_multi_plane_scanout(MultiPlaneScanoutEvalInput {
         state: &state,
         scene: &scene,
