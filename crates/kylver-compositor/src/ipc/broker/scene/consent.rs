@@ -93,17 +93,14 @@ impl Consent {
         request: ConsentBar,
         executable: &TrustedExecutable,
     ) -> Option<Self> {
-        let (target, modal) = Target::capture(state)?;
+        let (target, previous_frame) = Target::ready(state)?;
         let bar = state.shell.panel(target.bar)?;
         let client = pending.client.take()?;
         let caller = Caller {
             socket: client,
             target,
         };
-        if modal.visible
-            || bar.pending_commit.is_some()
-            || bar.last_frame_seq.is_none()
-            || !caller.connected()
+        if !caller.connected()
             || rustix::net::sockopt::socket_peercred(&caller.socket)
                 .ok()?
                 .uid
@@ -135,7 +132,7 @@ impl Consent {
                 affirmative: false,
             },
             deadline: Instant::now() + Duration::from_secs(PANEL_PROMPT_SECONDS),
-            modal: Modal::Waiting(modal.last_frame_seq),
+            modal: Modal::Waiting(previous_frame),
             approved: None,
             badge: None,
         })
@@ -155,6 +152,7 @@ impl Consent {
                 && modal.last_frame_seq != previous
             {
                 self.modal = Modal::Presented;
+                tracing::info!("Protected status bar prompt committed");
             }
         } else if self.modal == Modal::Presented {
             self.modal = Modal::Hidden;
@@ -227,6 +225,10 @@ impl Consent {
 }
 
 impl Channel {
+    pub(in crate::ipc::broker) fn panel_ready(&self, state: &KylverState) -> bool {
+        !self.allow_consent || Target::ready(state).is_some()
+    }
+
     pub(super) fn bar_badge(&self) -> bool {
         self.consent.as_ref().is_some_and(|c| c.badge.is_some())
             || self.watch.as_ref().is_some_and(|w| w.receipt.is_some())
