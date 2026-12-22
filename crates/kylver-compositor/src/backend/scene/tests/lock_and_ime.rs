@@ -16,7 +16,7 @@ use smithay::utils::{Logical, Rectangle};
 use super::*;
 use crate::{focus::FocusTarget, ime::sync_text_input_focus};
 
-fn unscaled_scanout_caps(size: (u32, u32)) -> OutputScanoutCaps {
+pub(super) fn unscaled_scanout_caps(size: (u32, u32)) -> OutputScanoutCaps {
     OutputScanoutCaps {
         output_size: Size::new(size.0 as i32, size.1 as i32),
         scale: 1.0,

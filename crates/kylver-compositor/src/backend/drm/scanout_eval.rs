@@ -83,7 +83,7 @@ pub(super) fn has_potential_direct_scanout_candidate_for_output(
     output_id: OutputId,
     logical_rect: Rect,
 ) -> bool {
-    if state.core.is_locked() || has_global_scanout_mode_blocker(state) {
+    if state.core.is_locked() || state.broker_activity || has_global_scanout_mode_blocker(state) {
         return false;
     }
     if state.core.has_fullscreen_on_output(output_id) {
@@ -102,8 +102,7 @@ pub(super) fn has_potential_direct_scanout_candidate_for_output(
 }
 
 fn has_global_scanout_mode_blocker(state: &KylverState) -> bool {
-    state.broker_activity
-        || state.core.is_overview_active()
+    state.core.is_overview_active()
         || state.reconciler.is_workspace_sliding()
         || state.core.active_grab().is_some()
 }
@@ -142,6 +141,12 @@ pub(super) fn evaluate_drm_multi_plane_scanout(
     if input.state.core.is_locked() {
         return MultiPlaneScanoutDecision::Composite {
             reason: DirectScanoutFallbackReason::SessionLocked,
+        };
+    }
+
+    if input.state.broker_activity {
+        return MultiPlaneScanoutDecision::Composite {
+            reason: DirectScanoutFallbackReason::ObstructedByOverlay(OverlayBlockerKind::HudOrOsd),
         };
     }
 
