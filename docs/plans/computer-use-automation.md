@@ -12,6 +12,18 @@ Develop the compositor indicator and stop controls alongside authoritative shell
 
 Implement new operations behind closed live gates. A reviewed implementation can merge while its capability remains unavailable. Check off a task when its tests pass and record the command, backend, result and any missing evidence. Promote only the named capability after its release criteria pass. Never fall back to another session or the ambient desktop after a refusal.
 
+## Development QA and daily desktop use
+
+Keep the private application work runnable on a checkout while live access stays closed. The first physical-session checkpoint is the compositor-owned activity indicator and emergency stop on DRM. Use the private nested session first, then arrange a dedicated Kylver login with a human operator to verify visibility and physical takeover. Repeat hardware checks for capture presentation, input interruption and display changes as those paths become available.
+
+- [ ] **Populated application overlays** — Run the installed Strata binary on a disposable archive. Verify an untruncated control tree and the same committed frame in both the full and filtered screenshots. Keep the original mark numbers and geometry for Markdown files. Check tags against every control including those hidden by the filter.
+- [ ] **Application pointer delivery** — Activate the project brief from a current capture. Prove a superseded capture, changed frame, missing permission or different keyboard owner cannot receive input. Test hover, secondary click, double-click, scroll and drag separately. Confirm outcomes through application state.
+- [ ] **Disposable file workflows** — Offer a writable, session-local working copy for create, rename, preview and context menu scenarios. Verify file contents and paths independently from the visible selection. Discard changes on teardown and keep the original sample read-only.
+- [ ] **Multi-application QA** — Run Strata, a temporary Firefox profile and Settings on the same private desktop. Distinguish each application and its dialogs. Exercise focus transfers and refusals after replacement. Cover GPU-backed content, mixed output scales, rotation and hotplug.
+- [ ] **Agent evidence** — Record the action trace, before and after observations, timing, screenshots, control maps and the first failed assertion in a private run directory. Support optional video recording and replay of the same setup. Exercise the bundled agent instructions on a fresh checkout.
+
+The live inspection, semantic action, capture and foreground input checks below apply independently. A successful private application test cannot grant access to a personal desktop.
+
 ## Live inspection
 
 - [x] **Typed request decoder**
