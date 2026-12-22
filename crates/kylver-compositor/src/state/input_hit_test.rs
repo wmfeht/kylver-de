@@ -369,6 +369,9 @@ impl KylverState {
                 .lock_surface_under_point(pos)
                 .map(|(target, origin)| (target, origin, None));
         }
+        if self.broker_badge_contains(pos) {
+            return None;
+        }
         if self.core.is_overview_active() {
             return self
                 .shell_panel_under_point_in_layers(

@@ -7,9 +7,8 @@ use winit::event::{
 };
 
 use super::{Scene, revoked};
-use crate::{
-    backend::nested::{NestedEvent, NestedInputAdapter, NestedInputBackend, NestedInputDevice},
-    state::broker_badge_rect,
+use crate::backend::nested::{
+    NestedEvent, NestedInputAdapter, NestedInputBackend, NestedInputDevice,
 };
 
 fn button(scene: &mut Scene, button: MouseButton, transition: ElementState) -> bool {
@@ -21,13 +20,11 @@ fn button(scene: &mut Scene, button: MouseButton, transition: ElementState) -> b
 }
 
 fn aim(scene: &mut Scene, name: &str) {
-    let rect = scene
+    let output = scene.state.outputs.output_by_name(name).expect("output");
+    let rect = output.logical_rect;
+    let badge = scene
         .state
-        .outputs
-        .output_by_name(name)
-        .expect("output")
-        .logical_rect;
-    let badge = broker_badge_rect([rect.width, rect.height]);
+        .broker_badge_rect(output.id, [rect.width, rect.height]);
     scene.state.pointer_location = (
         f64::from(rect.x + badge.x + badge.width * 0.5),
         f64::from(rect.y + badge.y + badge.height * 0.5),
@@ -143,4 +140,60 @@ fn broker_scene_badge_preserves_ordinary_click_after_missing_release() {
     assert!(!button(&mut scene, Left, Pressed));
     assert!(!button(&mut scene, Left, Released));
     revoked(scene.inspect(scene.scope));
+}
+
+#[test]
+fn broker_scene_badge_clears_the_visible_bar_only_on_its_own_output() {
+    let mut scene = Scene::new();
+    scene.bar.set_geometry(0, 0, 1920, 30);
+    scene.pump_bar();
+    let primary = scene.state.core.focused_output();
+    let other = scene
+        .state
+        .outputs
+        .iter()
+        .find(|out| out.id != primary)
+        .expect("other")
+        .id;
+    let badge = |scene: &Scene, id, height| scene.state.broker_badge_rect(id, [1920., height]);
+    assert_eq!(badge(&scene, primary, 1080.).y, 38.);
+    assert_eq!(badge(&scene, other, 1080.).y, 8.);
+    assert_eq!(badge(&scene, primary, 66.).y, 30.);
+    let short = badge(&scene, primary, 40.);
+    assert!(short.y + short.height <= 40.);
+    scene.bar.set_geometry(0, 4, 1920, 48);
+    scene.pump_bar();
+    assert_eq!(badge(&scene, primary, 1080.).y, 60.);
+    scene.bar.set_visible(0);
+    scene.pump_bar();
+    assert_eq!(badge(&scene, primary, 1080.).y, 8.);
+}
+
+#[test]
+fn broker_scene_badge_shields_hover_and_revokes_only_on_press() {
+    let mut scene = Scene::new();
+    scene.bar.set_geometry(0, 0, 1920, 1080);
+    scene.pump_bar();
+    let peer = {
+        scene.grant();
+        let peer = scene.inspect(scene.scope);
+        assert!(matches!(super::event(&peer), super::Event::Panel(_)));
+        peer
+    };
+    let output = scene
+        .state
+        .focused_output()
+        .expect("focused output")
+        .info
+        .name
+        .clone();
+    aim(&mut scene, &output);
+    assert!(scene.state.shell_panel_under_pointer().is_some());
+    assert!(scene.state.surface_under_pointer().is_none());
+    scene.poll();
+    assert!(scene.state.broker_activity);
+    assert!(button(&mut scene, Left, Pressed));
+    revoked(peer);
+    scene.poll();
+    assert!(scene.state.surface_under_pointer().is_some());
 }

@@ -2,12 +2,15 @@
 
 use std::num::NonZeroU64;
 
-use kylver_core::OutputId;
+use kylver_core::{OutputId, Rect};
+use kylver_protocol::wayland::server::kylver_shell_manager_v1::PanelRole;
+use smithay::utils::{Logical, Point};
 
-use super::KylverState;
+use super::{KylverState, surface_outputs::rects_overlap};
 use crate::output_registry::ManagedOutput;
 
-pub(super) const SIZE: [f32; 2] = [112.0, 36.0];
+const MARGIN: f32 = 8.0;
+const SIZE: [f32; 2] = [112.0, 36.0];
 
 fn fits(output: &ManagedOutput) -> bool {
     let info = &output.info;
@@ -27,6 +30,46 @@ pub(super) struct Presentation {
 }
 
 impl KylverState {
+    pub(crate) fn broker_badge_rect(&self, output: OutputId, [width, height]: [f32; 2]) -> Rect {
+        let scale = 1.0_f32.min(width / SIZE[0]).min(height / SIZE[1]);
+        let w = SIZE[0] * scale;
+        let h = SIZE[1] * scale;
+        let x = ((width - w) * 0.5).floor().max(0.0);
+        let max_y = (height - h).max(0.0);
+        let mut badge = Rect::new(x, MARGIN.min(max_y), w, h);
+        for panel in self
+            .shell
+            .panels()
+            .filter(|p| p.visible && p.role == PanelRole::Bar)
+        {
+            if self.panel_output(panel).is_none_or(|out| out.id != output) {
+                continue;
+            }
+            let g = panel.geometry;
+            let bar = Rect::new(g.x as f32, g.y as f32, g.width as f32, g.height as f32);
+            let bottom = bar.y + bar.height;
+            if rects_overlap(badge, bar) && bottom <= max_y {
+                badge.y = (bottom + MARGIN).min(max_y);
+            }
+        }
+        badge
+    }
+
+    pub(crate) fn broker_badge_contains(&self, position: Point<f64, Logical>) -> bool {
+        if !self.broker_activity || !self.core.is_dpms_on() || self.capture_blocked() {
+            return false;
+        }
+        let Some(output) = self.output_at_point(position) else {
+            return false;
+        };
+        let rect = output.logical_rect;
+        self.broker_badge_rect(output.id, [rect.width, rect.height])
+            .contains(
+                (position.x - f64::from(rect.x)) as f32,
+                (position.y - f64::from(rect.y)) as f32,
+            )
+    }
+
     pub(crate) fn set_broker_activity(&mut self, active: bool) {
         if self.broker_activity != active {
             self.broker_activity = active;
