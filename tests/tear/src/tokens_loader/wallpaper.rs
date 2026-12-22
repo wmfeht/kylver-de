@@ -21,10 +21,29 @@ impl TokensApp {
         fit: Option<FitChoice>,
     ) {
         let fit_val = fit.map(WallpaperFit::from);
-        if let Err(e) = self
+        let snapshot = || {
+            [&self.user_path, &self.wallpaper_state_path]
+                .map(|path| fs::read(path).map_err(|error| error.kind()))
+        };
+        let before = self.user_toml_corrupt.then(snapshot);
+        let result = self
             .store
-            .persist_user_wallpaper(&theme, img.as_deref(), fit_val)
-        {
+            .persist_user_wallpaper(&theme, img.as_deref(), fit_val);
+        if let Some(files) = before {
+            if files != snapshot()
+                || files[0].is_err()
+                || !matches!(files[1], Ok(_) | Err(std::io::ErrorKind::NotFound))
+            {
+                self.err = Some((
+                    "corrupt-wallpaper-files".to_owned(),
+                    "expected unchanged theme and wallpaper files after rejection".to_owned(),
+                ));
+                return;
+            }
+            self.check_corrupt_write(result);
+            return;
+        }
+        if let Err(e) = result {
             self.err = Some((
                 "persist-wallpaper".to_owned(),
                 format!("persist_user_wallpaper failed: {e}"),

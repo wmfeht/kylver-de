@@ -9,7 +9,7 @@ use std::fs;
 use tear_host::Choice;
 
 impl TokensApp {
-    fn check_corrupt_write(&mut self, res: Result<(), TokenError>) {
+    pub(super) fn check_corrupt_write(&mut self, res: Result<(), TokenError>) {
         if !matches!(res, Err(TokenError::InvalidToml(_))) {
             self.err = Some((
                 "corrupt-toml-persist-fails".to_owned(),
@@ -226,7 +226,10 @@ impl TokensApp {
         if self.user_toml_corrupt {
             return;
         }
-        let prev_preset = self.store.snapshot().active_preset.clone();
+        let expected = ThemeOverride::from_toml_file(&self.user_path)
+            .ok()
+            .and_then(|layer| layer.preset)
+            .unwrap_or_else(|| self.store.snapshot().active_preset.clone());
         if let Err(e) = self.store.reset_user_overrides() {
             self.err = Some((
                 "reset-overrides".to_owned(),
@@ -235,21 +238,25 @@ impl TokensApp {
             return;
         }
         let snap = self.store.reload();
-        if let Some((canonical, _)) = self.store.resolve_theme(&prev_preset) {
-            let changed = !self.system_path.exists() && snap.active_preset != canonical;
-            if changed
-                && !fs::read_to_string(&self.user_path)
-                    .unwrap_or_default()
-                    .contains(&snap.active_preset)
-            {
-                self.err = Some((
-                    "reset-preserves-preset".to_owned(),
-                    format!(
-                        "reset_user_overrides lost preset {canonical}, got {}",
-                        snap.active_preset
-                    ),
-                ));
-            }
+        let saved = ThemeOverride::from_toml_file(&self.user_path)
+            .ok()
+            .and_then(|layer| layer.preset);
+        let expected = kylver_tokens::normalize_theme_slug(&expected);
+        if saved.as_deref() != Some(&expected) {
+            self.err = Some((
+                "reset-preserves-preset".to_owned(),
+                format!("expected persisted preset {expected:?}, got {saved:?}"),
+            ));
+        } else if let Some((canonical, _)) = self.store.resolve_theme(&expected)
+            && snap.active_preset != canonical
+        {
+            self.err = Some((
+                "reset-reloads-preset".to_owned(),
+                format!(
+                    "expected reloaded preset {canonical:?}, got {:?}",
+                    snap.active_preset
+                ),
+            ));
         }
     }
 }
