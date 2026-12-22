@@ -170,6 +170,8 @@ fn broker_scene_consent_observes_after_hide_and_all_receipts_then_revokes_on_sto
     let observation: ObservedPanel = read_frame(&mut BufReader::new(&peer), OBSERVATION_BYTES)
         .expect("response")
         .expect("tree");
+    assert_eq!(probe(&mut demo.scene.server, &mut demo.scene.state), READY);
+    assert!(demo.scene.state.broker_activity);
     assert_eq!(observation.scene.scope, demo.scene.scope);
     assert_eq!(observation.tree, demo.scene.tree(3));
     demo.stop();

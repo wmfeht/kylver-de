@@ -235,6 +235,14 @@ impl BrokerProbe {
         self.channel.grant(state, scope, deadline);
     }
 
+    fn ready(&self, state: &KylverState) -> bool {
+        #[cfg(debug_assertions)]
+        if !self.channel.panel_ready(state) {
+            return false;
+        }
+        state.shell.supports_protection() && !state.capture_blocked()
+    }
+
     pub(super) fn poll(&mut self, state: &mut KylverState) {
         for _ in 0..4 {
             let Ok((mut peer, _)) = self.ready.listener.accept() else {
@@ -242,8 +250,7 @@ impl BrokerProbe {
             };
             if peer.set_nonblocking(true).is_ok()
                 && self.executable.authenticates(&peer)
-                && state.shell.supports_protection()
-                && !state.capture_blocked()
+                && self.ready(state)
             {
                 let _ = peer.write_all(READY);
             }

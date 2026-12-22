@@ -65,23 +65,30 @@ impl ShellProtocolState {
         Some(manager)
     }
 
+    pub(crate) fn panel_consent_manager(
+        &self,
+        panel: &ShellPanelRecord,
+    ) -> Option<&KylverShellManagerV1> {
+        self.panel_manager(panel, EVT_REQUEST_PANEL_CONSENT_SINCE)
+            .filter(|_| panel.role == PanelRole::Bar)
+    }
+
     pub fn request_panel_consent(
         &self,
         panel: &ShellPanelRecord,
         client: BorrowedFd<'_>,
         decision: BorrowedFd<'_>,
     ) -> bool {
-        let Some(manager) = self.panel_manager(panel, EVT_REQUEST_PANEL_CONSENT_SINCE) else {
+        let Some(manager) = self.panel_consent_manager(panel) else {
             return false;
         };
-        panel.role == PanelRole::Bar
-            && manager
-                .send_event(Event::RequestPanelConsent {
-                    wl_surface_id: panel.surface.id().protocol_id(),
-                    client,
-                    decision,
-                })
-                .is_ok()
+        manager
+            .send_event(Event::RequestPanelConsent {
+                wl_surface_id: panel.surface.id().protocol_id(),
+                client,
+                decision,
+            })
+            .is_ok()
     }
 
     pub fn request_panel_observation(

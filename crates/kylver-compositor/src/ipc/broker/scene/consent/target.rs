@@ -28,7 +28,17 @@ pub(super) struct Target {
 }
 
 impl Target {
-    pub(super) fn capture(state: &KylverState) -> Option<(Self, &ShellPanelRecord)> {
+    pub(super) fn ready(state: &KylverState) -> Option<(Self, Option<u32>)> {
+        let (target, modal) = Self::capture(state)?;
+        let bar = state.shell.panel(target.bar)?;
+        state.shell.panel_consent_manager(bar)?;
+        if modal.visible || bar.pending_commit.is_some() || bar.last_frame_seq.is_none() {
+            return None;
+        }
+        Some((target, modal.last_frame_seq))
+    }
+
+    fn capture(state: &KylverState) -> Option<(Self, &ShellPanelRecord)> {
         if state.core.is_locked() || !state.core.is_dpms_on() || !state.shell.supports_protection()
         {
             return None;

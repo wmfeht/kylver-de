@@ -195,6 +195,39 @@ fn revoked(mut peer: UnixStream) {
     assert_eq!(bytes, b"{\"event\":\"revoked\"}\n");
 }
 
+#[cfg(debug_assertions)]
+#[test]
+fn broker_scene_panel_readiness_requires_a_committed_idle_bar_and_consent_manager() {
+    for version in [12, 13] {
+        let mut scene = Scene::with_version(version);
+        scene.server.enable_panel_consent_for_test();
+        let _modal = mount_panel(
+            &scene.shell.2,
+            &scene.shell.1.handle(),
+            "luau-modal",
+            PanelRole::Modal,
+            PanelLayer::Overlay,
+        );
+        let output = scene.state.primary_output().expect("output").id;
+        let bar = scene.panel_mut();
+        bar.output_id = Some(output);
+        bar.output_name = Some("DP-1".into());
+        bar.panel_key = "bar:DP-1".into();
+        scene.pump_bar();
+        assert!(probe(&mut scene.server, &mut scene.state).is_empty());
+
+        scene.commit_bar(1);
+        let expected = if version == 13 { READY } else { &[] };
+        assert_eq!(probe(&mut scene.server, &mut scene.state), expected);
+        scene.state.track_renderer_buffers = true;
+        scene.commit_bar(2);
+        assert!(probe(&mut scene.server, &mut scene.state).is_empty());
+        scene.state.track_renderer_buffers = false;
+        scene.commit_bar(3);
+        assert_eq!(probe(&mut scene.server, &mut scene.state), expected);
+    }
+}
+
 #[test]
 fn broker_scene_requires_an_exact_single_use_panel_lease() {
     let mut scene = Scene::new();

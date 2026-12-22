@@ -35,20 +35,25 @@ def ready():
     return data["compositor_ready"]
 
 
-def mounted():
+def mounted_bar():
     panels = subprocess.check_output(
         [CLI, "--socket", ROOT / "run/control.sock", "--json", "shell", "list"], timeout=3
     )
-    return any(p["role"] == "bar" and p["visible"] and p["width"] and p["height"]
-               for p in json.loads(panels)["data"])
+    bars = [p for p in json.loads(panels)["data"]
+            if p["role"] == "bar" and p["visible"] and p["width"] and p["height"]]
+    return bars[0] if len(bars) == 1 else None
 
 
-def await_ready():
+def await_ready(*, stable=False):
     deadline = time.monotonic() + 10
+    previous = None
     while time.monotonic() < deadline:
-        if (BROKER.is_socket() and (ROOT / "run/control.sock.broker.scene").is_socket()
-                and ready() and mounted()):
+        bar = None
+        if BROKER.is_socket() and (ROOT / "run/control.sock.broker.scene").is_socket() and ready():
+            bar = mounted_bar()
+        if bar and (not stable or bar == previous):
             return
+        previous = bar
         time.sleep(0.1)
     raise SystemExit("Private broker and shell did not become ready.")
 
@@ -91,7 +96,7 @@ def prompt(client, stream, mode):
     started = time.monotonic()
     send(stream, PROMPT)
     while not select.select([client], [], [], 0.05)[0]:
-        if not ready():
+        if not ready() and "Protected status bar prompt committed" in host_log():
             break
         check(time.monotonic() - started < 5, "The protected prompt did not appear.")
     else:
@@ -168,7 +173,7 @@ def rehearse(client, stream, mode):
 
 
 def main(mode):
-    await_ready()
+    await_ready(stable=True)
     command = [CLI, "drive", "--socket", BROKER, "--stdio"]
     client, peer = socket.socketpair()
     with client, peer, subprocess.Popen(command, stdin=peer, stdout=peer) as child:
