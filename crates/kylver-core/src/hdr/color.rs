@@ -96,6 +96,91 @@ const PQ_C1: f64 = 3424.0 / 4096.0;
 const PQ_C2: f64 = 2413.0 / 4096.0 * 32.0;
 const PQ_C3: f64 = 2392.0 / 4096.0 * 32.0;
 
+const BT2390_BLACK_BYPASS_NITS: f32 = 0.0005;
+const BT2390_ZERO_INPUT_NITS: f32 = 1e-6;
+const BT2390_MAX_MIN_LUM: f32 = 0.25;
+const BT1886_GAMMA: f32 = 2.4;
+const BT1886_MIN_SPAN_NITS: f32 = 1e-4;
+
+const HLG_A: f32 = 0.178_832_77;
+const HLG_B: f32 = 0.284_668_92;
+const HLG_C: f32 = 0.559_910_7;
+const BT2020_LUMA: [f32; 3] = [0.2627, 0.6780, 0.0593];
+
+const OKLAB_M1: Mat3 = [
+    [0.818_933, 0.361_866_75, -0.128_859_72],
+    [0.032_984_544, 0.929_311_9, 0.036_145_64],
+    [0.048_200_3, 0.264_366_27, 0.633_851_7],
+];
+
+const OKLAB_M1_INV: Mat3 = [
+    [1.227_013_8, -0.557_8, 0.281_256_14],
+    [-0.040_580_18, 1.112_256_9, -0.071_676_68],
+    [-0.076_381_28, -0.421_481_97, 1.586_163_2],
+];
+
+const OKLAB_M2: Mat3 = [
+    [0.210_454_26, 0.793_617_8, -0.004_072_047],
+    [1.977_998_5, -2.428_592_2, 0.450_593_7],
+    [0.025_904_037, 0.782_771_77, -0.808_675_77],
+];
+
+const OKLAB_M2_INV: Mat3 = [
+    [0.999_999_99, 0.396_337_8, 0.215_803_76],
+    [1.000_000_0, -0.105_561_34, -0.063_854_17],
+    [1.000_000_0, -0.089_484_18, -1.291_485_5],
+];
+
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "re-exported from hdr module on integration")
+)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Oklab {
+    pub l: f32,
+    pub a: f32,
+    pub b: f32,
+}
+
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "re-exported from hdr module on integration")
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GamutMappingIntent {
+    Perceptual,
+    Relative,
+}
+
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "re-exported from hdr module on integration")
+)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GamutCompressionTarget {
+    pub bt2020_to_dst: Mat3,
+    pub intent: GamutMappingIntent,
+    pub unclipped_hdr_passthrough: bool,
+}
+
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "re-exported from hdr module on integration")
+)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HlgDisplayRange {
+    pub min_lum_nits: f32,
+    pub peak_nits: f32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Bt2390Range {
+    src_min: f32,
+    src_max: f32,
+    tgt_min: f32,
+    tgt_max: f32,
+}
+
 const BRADFORD_FWD: Mat3 = [
     [0.8951, 0.2664, -0.1614],
     [-0.7502, 1.7135, 0.0367],
@@ -367,22 +452,61 @@ pub fn pq_to_linear(pq: f32) -> f32 {
 /// Bypasses cleanly whenever `source_max_nits <= target_peak_nits`.
 #[must_use]
 pub fn bt2390_eetf_nits(l_nits: f32, source_max_nits: f32, target_peak_nits: f32) -> f32 {
-    if !l_nits.is_finite() || l_nits <= 0.0 {
+    bt2390_eetf_nits_with_black(l_nits, 0.0, source_max_nits, 0.0, target_peak_nits)
+}
+
+#[must_use]
+pub fn bt2390_eetf_nits_with_black(
+    l_nits: f32,
+    source_min_nits: f32,
+    source_max_nits: f32,
+    target_min_nits: f32,
+    target_max_nits: f32,
+) -> f32 {
+    let clamp_nonneg = |v: f32| if v.is_finite() { v.max(0.0) } else { 0.0 };
+    let range = Bt2390Range {
+        src_min: clamp_nonneg(source_min_nits),
+        src_max: clamp_nonneg(source_max_nits),
+        tgt_min: clamp_nonneg(target_min_nits),
+        tgt_max: clamp_nonneg(target_max_nits),
+    };
+    bt2390_eetf_nits_range(l_nits, range)
+}
+
+fn bt2390_eetf_nits_range(l_nits: f32, range: Bt2390Range) -> f32 {
+    if !l_nits.is_finite() {
         return 0.0;
     }
-    if source_max_nits <= target_peak_nits || target_peak_nits <= 0.0 {
+    let has_black_floor =
+        range.tgt_min > BT2390_BLACK_BYPASS_NITS || range.src_min > BT2390_BLACK_BYPASS_NITS;
+    if l_nits <= BT2390_ZERO_INPUT_NITS {
+        return if has_black_floor {
+            range.tgt_min.max(range.src_min)
+        } else {
+            0.0
+        };
+    }
+    let no_peak_rolloff = range.tgt_max <= 0.0 || range.src_max <= range.tgt_max;
+    if !has_black_floor && no_peak_rolloff {
         return l_nits;
     }
-    let lw = linear_to_pq_unclamped(source_max_nits / PQ_MAX_NITS).max(1e-5);
-    let lmax = linear_to_pq_unclamped(target_peak_nits / PQ_MAX_NITS);
-    let max_lum = (lmax / lw).clamp(0.05, 0.9999);
+    bt2390_curve_nits(l_nits, range)
+}
+
+fn bt2390_curve_nits(l_nits: f32, range: Bt2390Range) -> f32 {
+    let e_lb = linear_to_pq_unclamped(range.src_min / PQ_MAX_NITS);
+    let e_lw = linear_to_pq_unclamped(range.src_max / PQ_MAX_NITS).max(e_lb + 1e-5);
+    let span = e_lw - e_lb;
+    let e_min = linear_to_pq_unclamped(range.tgt_min / PQ_MAX_NITS);
+    let e_max = linear_to_pq_unclamped(range.tgt_max.max(range.tgt_min + 1e-3) / PQ_MAX_NITS);
+    let min_lum = ((e_min - e_lb) / span).clamp(0.0, BT2390_MAX_MIN_LUM);
+    let max_lum = ((e_max - e_lb) / span).clamp((min_lum + 0.05).max(0.05), 0.9999);
+    let e1 = ((linear_to_pq_unclamped(l_nits / PQ_MAX_NITS) - e_lb) / span).clamp(0.0, 1.0);
     let ks = (1.5 * max_lum - 0.5).max(0.0);
-    let m0 = (1.0 - ks).min(3.0 * (max_lum - ks));
-    let e = linear_to_pq_unclamped(l_nits / PQ_MAX_NITS);
-    let e1 = (e / lw).clamp(0.0, 1.0);
     let e2 = if e1 <= ks {
         e1
     } else {
+        let m0 = (1.0 - ks).min(3.0 * (max_lum - ks));
         let t = (e1 - ks) / (1.0 - ks).max(1e-5);
         let t2 = t * t;
         let t3 = t2 * t;
@@ -390,7 +514,194 @@ pub fn bt2390_eetf_nits(l_nits: f32, source_max_nits: f32, target_peak_nits: f32
             + (t3 - 2.0 * t2 + t) * m0
             + (-2.0 * t3 + 3.0 * t2) * max_lum
     };
-    pq_to_linear(e2 * lw) * PQ_MAX_NITS
+    let d = 1.0 - e2;
+    let d2 = d * d;
+    let e3 = (e2 + min_lum * d2 * d2).clamp(0.0, 1.0);
+    pq_to_linear(e3 * span + e_lb) * PQ_MAX_NITS
+}
+
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "re-exported from hdr module on integration")
+)]
+#[must_use]
+pub fn bt1886_k(min_lum_nits: f32, max_lum_nits: f32) -> f32 {
+    if !min_lum_nits.is_finite() || !max_lum_nits.is_finite() {
+        return 0.0;
+    }
+    let lb = min_lum_nits.max(0.0);
+    if lb <= 0.0 || max_lum_nits <= lb + BT1886_MIN_SPAN_NITS {
+        return 0.0;
+    }
+    (lb / max_lum_nits)
+        .powf(1.0 / BT1886_GAMMA)
+        .clamp(0.0, 1.0 - f32::EPSILON)
+}
+
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "re-exported from hdr module on integration")
+)]
+#[must_use]
+pub fn decode_bt1886_scalar(v: f32, min_lum_nits: f32, max_lum_nits: f32) -> f32 {
+    if !v.is_finite() {
+        return 0.0;
+    }
+    let k = bt1886_k(min_lum_nits, max_lum_nits);
+    ((1.0 - k) * v + k).max(0.0).powf(BT1886_GAMMA)
+}
+
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "re-exported from hdr module on integration")
+)]
+#[must_use]
+pub fn hlg_apply_black_lift_signal(e: f32, beta: f32) -> f32 {
+    if !e.is_finite() {
+        return 0.0;
+    }
+    let b = if beta.is_finite() {
+        beta.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    ((1.0 - b) * e + b).max(0.0)
+}
+
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "re-exported from hdr module on integration")
+)]
+#[must_use]
+pub fn hlg_black_lift_beta(display: HlgDisplayRange) -> f32 {
+    if !display.min_lum_nits.is_finite() || !display.peak_nits.is_finite() {
+        return 0.0;
+    }
+    let lb = display.min_lum_nits.max(0.0);
+    if lb <= 0.0 {
+        return 0.0;
+    }
+    let lw = display.peak_nits.max(50.0);
+    let gamma = 1.2 + 0.42 * (lw / 1000.0).log2() * core::f32::consts::LOG10_2;
+    (3.0 * (lb / lw).powf(1.0 / gamma)).sqrt().clamp(0.0, 1.0)
+}
+
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "re-exported from hdr module on integration")
+)]
+#[must_use]
+pub fn hlg_ootf_nits_rgb(e_prime_rgb: [f32; 3], display: HlgDisplayRange) -> [f32; 3] {
+    let lw = if display.peak_nits.is_finite() {
+        display.peak_nits.max(50.0)
+    } else {
+        1000.0
+    };
+    let beta = hlg_black_lift_beta(display);
+    let gamma = 1.2 + 0.42 * (lw / 1000.0).log2() * core::f32::consts::LOG10_2;
+    let linear = e_prime_rgb.map(|c| {
+        let lifted = hlg_apply_black_lift_signal(c, beta);
+        if !lifted.is_finite() || lifted <= 0.0 {
+            return 0.0;
+        }
+        let v = lifted.clamp(0.0, 1.0);
+        if v <= 0.5 {
+            (v * v) / 3.0
+        } else {
+            (((v - HLG_C) / HLG_A).exp() + HLG_B) / 12.0
+        }
+    });
+    let ys = linear[0] * BT2020_LUMA[0] + linear[1] * BT2020_LUMA[1] + linear[2] * BT2020_LUMA[2];
+    if ys <= 0.0 {
+        return [0.0; 3];
+    }
+    let scale = lw * ys.powf(gamma - 1.0);
+    linear.map(|c| c * scale)
+}
+
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "re-exported from hdr module on integration")
+)]
+#[must_use]
+pub fn bt2020_to_oklab(rgb_2020: [f32; 3]) -> Oklab {
+    let xyz = mul_mat3_vec3(primaries_to_xyz_matrix(BT2020_PRIMARIES), rgb_2020);
+    let lms = mul_mat3_vec3(OKLAB_M1, xyz);
+    let lms_cbrt = lms.map(|x| {
+        if x.is_finite() && x != 0.0 {
+            x.cbrt()
+        } else {
+            0.0
+        }
+    });
+    let lab = mul_mat3_vec3(OKLAB_M2, lms_cbrt);
+    Oklab {
+        l: lab[0],
+        a: lab[1],
+        b: lab[2],
+    }
+}
+
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "re-exported from hdr module on integration")
+)]
+#[must_use]
+pub fn compress_bt2020_to_gamut(rgb_2020: [f32; 3], target: GamutCompressionTarget) -> [f32; 3] {
+    let clean = rgb_2020.map(|c| if c.is_finite() { c } else { 0.0 });
+    let max_rgb = clean[0].max(clean[1]).max(clean[2]);
+    let scale = if target.unclipped_hdr_passthrough && max_rgb > 1.0 {
+        max_rgb
+    } else {
+        1.0
+    };
+    let norm = clean.map(|c| c / scale);
+    let dst = mul_mat3_vec3(target.bt2020_to_dst, norm);
+    if dst.iter().all(|&c| (-1e-5..=1.0 + 1e-5).contains(&c)) {
+        return dst.map(|c| c.clamp(0.0, 1.0) * scale);
+    }
+    let xyz_to_bt2020 =
+        invert_mat3(primaries_to_xyz_matrix(BT2020_PRIMARIES)).unwrap_or_else(identity_mat3);
+    let xyz_to_dst = mul_mat3(target.bt2020_to_dst, xyz_to_bt2020);
+    let lab = bt2020_to_oklab(norm);
+    let to_dst = |candidate: Oklab| {
+        let lms_cbrt = mul_mat3_vec3(OKLAB_M2_INV, [candidate.l, candidate.a, candidate.b]);
+        let lms = lms_cbrt.map(|c| c * c * c);
+        mul_mat3_vec3(xyz_to_dst, mul_mat3_vec3(OKLAB_M1_INV, lms))
+    };
+    let chroma = (lab.a * lab.a + lab.b * lab.b).sqrt();
+    let l0 = match target.intent {
+        GamutMappingIntent::Relative => lab.l.clamp(0.0, 1.0),
+        GamutMappingIntent::Perceptual => {
+            let weight = (chroma * 0.5).clamp(0.0, 0.35);
+            (lab.l + (0.5 - lab.l) * weight).clamp(0.0, 1.0)
+        }
+    };
+    if chroma <= 1e-6 {
+        let y = (l0 * l0 * l0).clamp(0.0, 1.0) * scale;
+        return [y, y, y];
+    }
+    let mut lo = 0.0_f32;
+    let mut hi = 1.0_f32;
+    for _ in 0..12 {
+        let mid = 0.5 * (lo + hi);
+        let candidate = Oklab {
+            l: l0 + (lab.l - l0) * mid,
+            a: lab.a * mid,
+            b: lab.b * mid,
+        };
+        if to_dst(candidate).iter().all(|&c| (0.0..=1.0).contains(&c)) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let mapped = Oklab {
+        l: l0 + (lab.l - l0) * lo,
+        a: lab.a * lo,
+        b: lab.b * lo,
+    };
+    to_dst(mapped).map(|c| c.clamp(0.0, 1.0) * scale)
 }
 
 /// Decodes a single electrical SDR value into linear light using [`SdrEotfMode`].
