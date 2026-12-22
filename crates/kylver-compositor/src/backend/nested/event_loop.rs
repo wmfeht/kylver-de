@@ -117,6 +117,15 @@ impl NestedBackend {
         let policy = self.graphics.scene.ssd_negotiation();
         let mut events = std::mem::take(&mut self.pending_events);
         for event in events.drain(..) {
+            if let Some(ipc) = &mut self.session.ipc_server {
+                match &event {
+                    NestedEvent::FocusChanged(false) => ipc.suspend_broker(&self.state),
+                    NestedEvent::Input(input) if ipc.intercept_broker_stop(&self.state, input) => {
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
             let is_expose = matches!(event, NestedEvent::RedrawRequested);
             let outcome = apply_nested_event_with_dpms(
                 event,

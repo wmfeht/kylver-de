@@ -12,6 +12,7 @@ use kylver_protocol::ipc::{
     bind_listener,
     broker::{READY, TrustedExecutable, readiness_path, scene::path},
 };
+use smithay::backend::input::{KeyState, Keycode};
 
 use crate::state::KylverState;
 
@@ -47,11 +48,21 @@ impl Drop for Endpoint {
     }
 }
 
+#[derive(Default)]
+enum Escape {
+    #[default]
+    Up,
+    Consumed,
+    Interrupted,
+}
+
 pub(super) struct BrokerProbe {
     ready: Endpoint,
     scene: Option<Endpoint>,
     executable: TrustedExecutable,
     channel: scene::Channel,
+    super_keys: [bool; 2],
+    escape: Escape,
 }
 
 impl BrokerProbe {
@@ -61,6 +72,8 @@ impl BrokerProbe {
             ready: Endpoint::bind(readiness_path(control))?,
             scene: Endpoint::bind(path(control)),
             channel: scene::Channel::default(),
+            super_keys: [false; 2],
+            escape: Escape::Up,
         })
     }
 
@@ -70,6 +83,41 @@ impl BrokerProbe {
             fds.push(scene.listener.as_fd().try_clone_to_owned()?);
         }
         Ok(())
+    }
+
+    pub(super) fn suspend(&mut self, state: &KylverState) {
+        self.super_keys = [false; 2];
+        // Focus loss may produce a synthetic release, or no release at all.
+        if matches!(self.escape, Escape::Consumed) {
+            self.escape = Escape::Interrupted;
+        }
+        self.channel.cancel(state);
+    }
+
+    pub(super) fn physical_key(
+        &mut self,
+        state: &KylverState,
+        key: Keycode,
+        transition: KeyState,
+    ) -> bool {
+        // Use physical evdev keys, independent of the client keymap and virtual modifiers.
+        const ESC: u32 = 1;
+        const LEFT_META: u32 = 125;
+        const RIGHT_META: u32 = 126;
+        let pressed = transition == KeyState::Pressed;
+        match key.raw().saturating_sub(8) {
+            LEFT_META => self.super_keys[0] = pressed,
+            RIGHT_META => self.super_keys[1] = pressed,
+            ESC if !pressed => return !matches!(std::mem::take(&mut self.escape), Escape::Up),
+            ESC if matches!(self.escape, Escape::Consumed) => return true,
+            ESC if self.super_keys.contains(&true) && self.channel.cancel(state) => {
+                self.escape = Escape::Consumed;
+                return true;
+            }
+            ESC => self.escape = Escape::Up,
+            _ => {}
+        }
+        false
     }
 
     pub(super) fn has_active_io(&self) -> bool {

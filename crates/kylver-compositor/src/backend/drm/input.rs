@@ -349,6 +349,15 @@ pub(super) fn reapply_drm_keyboard_leds_on_resume(rt: &mut DrmRuntime) {
 }
 
 pub(super) fn handle_drm_input(rt: &mut DrmRuntime, event: InputEvent<LibinputInputBackend>) {
+    if let Some(ipc) = &mut rt.ipc_server {
+        if matches!(&event, InputEvent::DeviceRemoved { device } if device.has_capability(LibinputDeviceCapability::Keyboard))
+        {
+            ipc.suspend_broker(&rt.state);
+        }
+        if ipc.intercept_broker_stop(&rt.state, &event) {
+            return;
+        }
+    }
     let Some(event) = intercept_device_hotplug_event(rt, event) else {
         return;
     };
