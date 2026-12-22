@@ -1,84 +1,12 @@
 // SPDX-License-Identifier: MIT
 
-use std::collections::HashSet;
-
 use kylver_protocol::automation::{
-    Control, ErrorCode, MAX_REPLY_BYTES, NameStatus, Output, Reply, command::Cursor, write_frame,
-};
-use kylver_protocol::ipc::broker::{
-    panel::{MAX_DEPTH, MAX_NAME_BYTES, MAX_NODES, PanelNode, PanelTree},
-    scene::PanelScene,
+    Control, ErrorCode, MAX_REPLY_BYTES, Output, Reply, command::Cursor, write_frame,
 };
 use serde_json::{Value, json};
 
 use super::{PanelInspection, Selection};
 use crate::references::{Identity, Item, Snapshot};
-
-pub(super) fn validate(scene: &PanelScene, tree: &PanelTree) -> Result<(), ErrorCode> {
-    if tree.wl_surface_id == 0
-        || scene.wl_surface_id != tree.wl_surface_id
-        || tree.frame_seq == 0
-        || scene.last_frame_seq != Some(tree.frame_seq)
-        || tree.semantic_revision == 0
-        || tree.scale_120 == 0
-        || scene.scale_120 != tree.scale_120
-        || scene.size_logical != tree.size_logical
-        || tree.size_logical.iter().any(|&n| {
-            n == 0 || u64::from(n) * u64::from(tree.scale_120) > 120 * u64::from(u32::MAX)
-        })
-    {
-        return Err(ErrorCode::StaleFrame);
-    }
-    let mut ids = HashSet::new();
-    if tree.nodes.len() > MAX_NODES
-        || !tree
-            .nodes
-            .iter()
-            .all(|node| ids.insert(node.node) && valid_node(node, tree.size_logical))
-    {
-        return Err(ErrorCode::InvalidArgument);
-    }
-    Ok(())
-}
-
-fn valid_node(node: &PanelNode, size: [u32; 2]) -> bool {
-    let [x, y, w, h] = node.bounds_logical;
-    let valid_name = match node.name_status {
-        NameStatus::Ok => node.name.as_ref().is_some_and(|name| {
-            !name.trim().is_empty()
-                && name.len() <= MAX_NAME_BYTES
-                && name
-                    .chars()
-                    .all(|c| !c.is_control() || matches!(c, '\n' | '\t' | '\r'))
-        }),
-        NameStatus::Redacted => node.name.is_none() && node.actions.is_empty(),
-        _ => node.name.is_none(),
-    };
-    let input = node.role.ends_with("input")
-        || matches!(node.role.as_str(), "editablecombobox" | "spinbutton");
-    valid_name
-        && (!input || node.name_status == NameStatus::Redacted)
-        && (1..=MAX_DEPTH).contains(&node.depth)
-        && (1..=64).contains(&node.role.len())
-        && node
-            .role
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-        && node.states.len() <= 6
-        && node.actions.len() <= 7
-        && node.actions.iter().all(|action| {
-            matches!(
-                action.as_str(),
-                "click" | "focus" | "increment" | "decrement" | "set_value" | "expand" | "collapse"
-            )
-        })
-        && x >= 0.
-        && y >= 0.
-        && w > 0.
-        && h > 0.
-        && x + w <= f64::from(size[0])
-        && y + h <= f64::from(size[1])
-}
 
 impl PanelInspection {
     pub(super) fn snapshots(&self, indices: &[usize]) -> Vec<Snapshot> {
