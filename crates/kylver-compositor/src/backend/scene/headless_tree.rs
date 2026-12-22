@@ -92,19 +92,38 @@ struct Layer {
     commit: u64,
     scale: i32,
     transform: Transform,
+    input_region: Option<Vec<(bool, Rectangle<i32, Logical>)>>,
     crop: Option<Rectangle<f64, Logical>>,
     destination: Option<Size<i32, Logical>>,
 }
 
 impl Layer {
-    fn read((surface, location): (WlSurface, Location)) -> Self {
+    fn read((surface, location): (WlSurface, Location)) -> Option<Self> {
         let parent = get_parent(&surface).map(|s| s.id());
         let commit = crate::state::surface_content_commit_seq(&surface);
         with_states(&surface, |states| {
             let mut attrs = states.cached_state.get::<SurfaceAttributes>();
             let attrs = attrs.current();
             let viewport = *states.cached_state.get::<ViewportCachedState>().current();
-            Self {
+            let input_region = if let Some(region) = &attrs.input_region {
+                if region.rects.len() > 256 {
+                    return None;
+                }
+                Some(
+                    region
+                        .rects
+                        .iter()
+                        .map(|(kind, rect)| {
+                            use smithay::wayland::compositor::RectangleKind;
+                            (matches!(kind, RectangleKind::Add), *rect)
+                        })
+                        .collect(),
+                )
+            } else {
+                None
+            };
+            Some(Self {
+                input_region,
                 id: surface.id(),
                 parent,
                 location,
@@ -113,7 +132,7 @@ impl Layer {
                 transform: attrs.buffer_transform,
                 crop: viewport.src,
                 destination: viewport.dst,
-            }
+            })
         })
     }
 }
@@ -128,7 +147,7 @@ pub(crate) fn headless_frame_id(root: &WlSurface) -> Option<u64> {
     let layers: Vec<_> = super::headless_surface_tree(root)?
         .into_iter()
         .map(Layer::read)
-        .collect();
+        .collect::<Option<_>>()?;
     let root_seq = crate::state::surface_content_commit_seq(root);
     with_states(root, |states| {
         let frame = states.data_map.get_or_insert(RefCell::<Frame>::default);
