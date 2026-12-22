@@ -6,7 +6,15 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::{Code, Op, Response, Session, json};
+use crate::desktop::slider::Slider;
 use crate::scenario::Selector;
+
+#[derive(PartialEq)]
+pub(super) struct Binding {
+    key: String,
+    path: String,
+    pub(super) slider: Option<Slider>,
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -96,47 +104,80 @@ impl Session {
         )
     }
 
-    pub(super) fn control(&mut self, el: &ElementInfo) -> Response {
+    fn control_binding(&self, el: &ElementInfo) -> Result<Binding, Code> {
         let key = el.key.clone().ok_or(Code::Unsupported)?;
-        let pair = (key, el.path.clone());
-        let index = if let Some(index) = self.controls.iter().position(|p| p == &pair) {
-            index
+        let slider = if el.role == "slider" {
+            self.desktop.slider(&key)
         } else {
-            if self.controls.len() >= 1024 {
-                return Err(Code::Unavailable);
-            }
-            self.controls.push(pair);
-            self.controls.len() - 1
+            None
         };
-        let mut actions = Vec::new();
-        if !el.disabled && el.role == "button" && self.has("semantic_act") {
-            actions.push("click");
-        }
-        if !el.disabled && self.has("foreground_input") && self.desktop.check_hit(el).is_ok() {
-            actions.push("pointer");
-        }
-        Ok(
-            json!({"ref":format!("b{}-{}-{index}",self.id,self.revision),"revision":self.revision,
-            "role":el.role,"name":el.accessible_name,"test_key":el.key,"bounds_logical":el.visible,
-            "surface":self.desktop.surface(),"disabled":el.disabled,
-            "actions":actions}),
-        )
+        Ok(Binding {
+            key,
+            path: el.path.clone(),
+            slider,
+        })
     }
 
-    pub(super) fn element(&self, target: &str) -> Result<ElementInfo, Code> {
+    fn bind_control(&mut self, el: &ElementInfo) -> Result<usize, Code> {
+        let binding = self.control_binding(el)?;
+        if let Some(index) = self.controls.iter().position(|old| old == &binding) {
+            return Ok(index);
+        }
+        if self.controls.len() >= 1024 {
+            return Err(Code::Unavailable);
+        }
+        self.controls.push(binding);
+        Ok(self.controls.len() - 1)
+    }
+
+    pub(super) fn control(&mut self, el: &ElementInfo) -> Response {
+        let index = self.bind_control(el)?;
+        let mut actions = Vec::new();
+        let slider = &self.controls[index].slider;
+        if !el.disabled && !el.inert && self.has("semantic_act") {
+            if el.role == "button" {
+                actions.push("click");
+            }
+            if let Some(slider) = slider {
+                actions.extend(slider.actions());
+            }
+        }
+        if !el.disabled
+            && !el.inert
+            && self.has("foreground_input")
+            && self.desktop.check_hit(el).is_ok()
+        {
+            actions.push("pointer");
+        }
+        let mut control = json!({"ref":format!("b{}-{}-{index}",self.id,self.revision),"revision":self.revision,
+            "role":el.role,"name":el.accessible_name,"test_key":el.key,"bounds_logical":el.visible,
+            "surface":self.desktop.surface(),"disabled":el.disabled,
+            "actions":actions});
+        if let Some(slider) = slider {
+            control["value"] = json!(slider.value);
+            control["range"] = json!(slider.range);
+        }
+        Ok(control)
+    }
+
+    pub(super) fn binding(&self, target: &str) -> Result<&Binding, Code> {
         let prefix = format!("b{}-{}-", self.id, self.revision);
         let index = target
             .strip_prefix(&prefix)
             .and_then(|s| s.parse::<usize>().ok())
             .ok_or(Code::StaleTarget)?;
-        let (key, path) = self.controls.get(index).ok_or(Code::StaleTarget)?;
+        self.controls.get(index).ok_or(Code::StaleTarget)
+    }
+
+    pub(super) fn element(&self, target: &str) -> Result<ElementInfo, Code> {
+        let binding = self.binding(target)?;
         let mut elements = self
             .desktop
             .elements()
             .into_iter()
-            .filter(|el| el.key.as_ref() == Some(key));
+            .filter(|el| el.key.as_ref() == Some(&binding.key));
         let element = elements.next().ok_or(Code::StaleTarget)?;
-        if element.path != *path || elements.next().is_some() {
+        if elements.next().is_some() || &self.control_binding(&element)? != binding {
             return Err(Code::StaleTarget);
         }
         Ok(element)

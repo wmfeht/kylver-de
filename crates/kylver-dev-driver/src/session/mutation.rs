@@ -3,6 +3,8 @@
 mod sequence;
 
 use super::{Code, History, Op, Reply, Response, Session, json, reply};
+use crate::desktop::slider::Adjustment;
+use kylver_protocol::automation::command::Desired;
 use rune::ElementInfo;
 use serde::Deserialize;
 use serde_json::Value;
@@ -17,7 +19,7 @@ struct Mutation {
     #[serde(default)]
     dry_run: bool,
     action: Option<String>,
-    value: Option<bool>,
+    value: Option<Desired>,
     events: Option<Vec<Click>>,
     preconditions: Option<Conditions>,
     #[serde(default)]
@@ -47,6 +49,7 @@ enum After {
 
 enum Action {
     Mute(u32, bool),
+    Slider(Adjustment),
     Control(Box<ElementInfo>, bool),
 }
 
@@ -101,7 +104,18 @@ impl Session {
         }
         let command =
             Mutation::deserialize(self.resolve_mark(args)?).map_err(|_| Code::InvalidArgument)?;
-        Ok(reply(Value::Null, self.deliver(op, &command)))
+        let mut result = reply(Value::Null, self.deliver(op, &command));
+        if let Some(error) = &mut result.error
+            && error.code == Code::InvalidArgument
+            && op == Op::UiAct
+            && command.action.as_deref() == Some("set_value")
+            && self.has("inspect")
+            && let Ok(binding) = self.binding(&command.target)
+            && let Some(slider) = &binding.slider
+        {
+            error.details.insert("range".into(), json!(slider.range));
+        }
+        Ok(result)
     }
 
     fn plan(&self, op: Op, cmd: &Mutation) -> Result<Action, Code> {
@@ -133,24 +147,23 @@ impl Session {
             {
                 return Err(Code::StaleTarget);
             }
-            return Ok(Action::Mute(
-                device.id,
-                cmd.value.ok_or(Code::InvalidArgument)?,
-            ));
+            let Some(Desired::Toggle(muted)) = cmd.value else {
+                return Err(Code::InvalidArgument);
+            };
+            return Ok(Action::Mute(device.id, muted));
         }
+        self.plan_control(op, cmd)
+    }
+
+    fn plan_control(&self, op: Op, cmd: &Mutation) -> Result<Action, Code> {
         let pointer = op == Op::InputPerform;
         self.require(if pointer {
             "foreground_input"
         } else {
             "semantic_act"
         })?;
-        if cmd.value.is_some() || cmd.preconditions.is_some() {
+        if cmd.preconditions.is_some() {
             return Err(Code::InvalidArgument);
-        }
-        match (pointer, cmd.action.as_deref(), cmd.events.as_deref()) {
-            (true, None, Some([Click { click: true }]))
-            | (false, Some("click" | "activate"), None) => {}
-            _ => return Err(Code::Unsupported),
         }
         let element = self.element(&cmd.target)?;
         if cmd.expected_revision.is_some_and(|n| n != self.revision) {
@@ -158,6 +171,25 @@ impl Session {
         }
         if element.disabled {
             return Err(Code::Disabled);
+        }
+        if element.inert {
+            return Err(Code::Blocked);
+        }
+        match (pointer, cmd.action.as_deref(), cmd.events.as_deref()) {
+            (false, Some(action @ ("set_value" | "increment" | "decrement")), None) => {
+                let key = element.key.as_deref().ok_or(Code::StaleTarget)?;
+                return self
+                    .binding(&cmd.target)?
+                    .slider
+                    .as_ref()
+                    .ok_or(Code::Unsupported)?
+                    .plan(key, action, cmd.value.as_ref())
+                    .map(Action::Slider);
+            }
+            _ if cmd.value.is_some() => return Err(Code::InvalidArgument),
+            (true, None, Some([Click { click: true }]))
+            | (false, Some("click" | "activate"), None) => {}
+            _ => return Err(Code::Unsupported),
         }
         if pointer {
             self.desktop
@@ -219,6 +251,7 @@ impl Session {
     ) -> Result<&'static str, Code> {
         let before = self.desktop.outputs();
         let status = match action {
+            Action::Slider(change) => self.desktop.adjust(change)?,
             Action::Mute(id, value) => self
                 .desktop
                 .set_muted(id, value)
