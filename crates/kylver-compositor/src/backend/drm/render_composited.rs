@@ -693,7 +693,7 @@ fn submit_and_finalize_dmabuf_slot(
         record_composited_dmabuf_submitted(
             rt,
             slot,
-            ctx.render_started_at,
+            ctx,
             SubmittedDmabufFrame {
                 gbm_slot: args.gbm_slot,
                 feedbacks,
@@ -780,7 +780,7 @@ fn submit_and_finalize_dmabuf_slot(
     record_composited_dmabuf_submitted(
         rt,
         slot,
-        ctx.render_started_at,
+        ctx,
         SubmittedDmabufFrame {
             gbm_slot: args.gbm_slot,
             feedbacks,
@@ -832,7 +832,7 @@ struct SubmittedDmabufFrame {
 fn record_composited_dmabuf_submitted(
     rt: &mut DrmRuntime,
     slot: &mut DrmOutputSlot,
-    render_started_at: Instant,
+    ctx: CompositedRenderContext,
     frame: SubmittedDmabufFrame,
 ) {
     slot.primary_plane_has_damage_clips = frame.damage_clips_blob.is_some();
@@ -844,7 +844,7 @@ fn record_composited_dmabuf_submitted(
     slot.active_overlay_planes.clear();
     slot.gbm_swapchain.submitted(&frame.gbm_slot);
     let receipts = slot.take_receipts(rt);
-    slot.pending_frame = Some(PresentedFrame::new_with_damage_clips(
+    slot.pending_frame = Some(PresentedFrame::composited(
         PresentedBuffer::CompositedGbm {
             _slot: frame.gbm_slot,
         },
@@ -852,13 +852,14 @@ fn record_composited_dmabuf_submitted(
         std::mem::take(&mut slot.rendered),
         receipts,
         frame.damage_clips_blob,
+        ctx.broker_badge,
     ));
     slot.vblank_pending = true;
     slot.clear_async_flip_state();
     let frame_interval = slot_frame_interval(slot);
     let sched_cfg = rt.effective_frame_scheduling_config();
     slot.scheduler.record_frame_submitted(
-        render_started_at,
+        ctx.render_started_at,
         Instant::now(),
         frame_interval,
         sched_cfg,

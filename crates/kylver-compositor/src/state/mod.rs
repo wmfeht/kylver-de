@@ -104,6 +104,7 @@ use smithay::wayland::selection::SelectionTarget;
 mod activation;
 mod animations;
 mod bell;
+mod broker_badge;
 mod capture_actions;
 mod config_input;
 mod config_reloads;
@@ -418,6 +419,7 @@ pub struct KylverState {
     /// Timestamp of the most recent visual bell pulse (for scene flash and shell hooks).
     pub last_visual_bell: Option<Instant>,
     pub(crate) broker_activity: bool,
+    broker_badge: broker_badge::Presentation,
     /// Cumulative number of accepted `xdg_system_bell_v1::ring` requests.
     system_bell_count: u64,
     /// Latest pending system bell notification `(Option<WindowId>)` awaiting shell/audio pickup.

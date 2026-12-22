@@ -413,7 +413,7 @@ fn record_cpu_fallback_submitted(
     slot.damage_tracker.invalidate_full();
     slot.active_overlay_planes.clear();
     let receipts = slot.take_receipts(rt);
-    slot.pending_frame = Some(PresentedFrame::new(
+    slot.pending_frame = Some(PresentedFrame::composited(
         PresentedBuffer::CompositedDumb {
             slot_index,
             _slot: dumb_slot,
@@ -421,6 +421,8 @@ fn record_cpu_fallback_submitted(
         feedbacks,
         std::mem::take(&mut slot.rendered),
         receipts,
+        None,
+        ctx.broker_badge,
     ));
     slot.vblank_pending = true;
     slot.clear_async_flip_state();

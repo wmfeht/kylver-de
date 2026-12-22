@@ -207,6 +207,7 @@ fn pause_output_slot(
 }
 
 fn handle_session_pause(rt: &mut DrmRuntime) {
+    rt.state.invalidate_broker_badge();
     info!(
         outputs = rt.outputs.len(),
         "libseat session paused; releasing cursors, resetting input/CTM/gamma, and suspending libinput + DRM"

@@ -119,7 +119,10 @@ impl NestedBackend {
         for event in events.drain(..) {
             if let Some(ipc) = &mut self.session.ipc_server {
                 match &event {
-                    NestedEvent::FocusChanged(false) => ipc.suspend_broker(&self.state),
+                    NestedEvent::FocusChanged(false) => {
+                        self.state.invalidate_broker_badge();
+                        ipc.suspend_broker(&self.state);
+                    }
                     NestedEvent::Input(input) if ipc.intercept_broker_stop(&self.state, input) => {
                         continue;
                     }

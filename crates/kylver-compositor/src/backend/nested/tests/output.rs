@@ -162,3 +162,23 @@ fn nested_scene_cursor_generation_sync_reloads_on_input_config_change() {
     );
     assert!(!scene.sync_cursor_generation(&state));
 }
+
+#[test]
+fn broker_badge_requires_a_visible_nested_surface_matching_the_output() {
+    let (_display, mut state) = create_test_state(Size::new(800, 600));
+    let spec = build_nested_output_render_spec(&state, (800, 600));
+    let resized = build_nested_output_render_spec(&state, (800, 700));
+    state.set_broker_activity(true);
+    let badge = state.broker_badge_epoch();
+    for (target, visible, expected) in [
+        (&spec, true, true),
+        (&spec, false, false),
+        (&resized, true, false),
+        (&spec, true, true),
+    ] {
+        render::record_badge_on_present(&mut state, target, badge, visible);
+        assert_eq!(state.broker_badge_presented(), expected);
+    }
+    render::record_badge_on_present(&mut state, &spec, None, true);
+    assert!(!state.broker_badge_presented());
+}
