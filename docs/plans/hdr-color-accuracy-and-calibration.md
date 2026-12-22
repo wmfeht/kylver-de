@@ -171,7 +171,7 @@ These items live strictly in Layer 0 (`kylver-tokens`, `kylver-protocol`, `kylve
     - All existing `capture_blit.wgsl` tests pass with the updated `bt2020_to_rec709_clamped`.
   - **Verification:** `mise run test -- compositor::tests::hdr` and `mise run check`.
 
-- [ ] **Output 3D LUT, 1D shaper, and raw patch pass**
+- [x] **Output 3D LUT, 1D shaper, and raw patch pass**
   - **Branch:** `hdr/gpu-output-lut-and-patch`
   - **Depends on:** `hdr/cube-lut-and-delta-e`, `hdr/scene-shader-colorimetry`
   - **Parallelizable with:** `hdr/compositor-color-accuracy`, `hdr/services-argyll-calibration`
