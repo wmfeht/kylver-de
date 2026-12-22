@@ -814,19 +814,22 @@ fn output_slider_row(
     let look = &state.look;
     let conn = spec.connector.to_owned();
     let key = format!("{}-{}", spec.meta.id, spec.connector);
-    let slider = keyed_slider_control(
-        state,
-        look,
-        key.clone(),
-        spec.meta.label.to_owned(),
-        spec.value,
-        spec.range,
-        spec.unit,
-        move |s, v, _| {
-            s.update_hdr_output(&conn, make_patch(v));
-        },
-    )
-    .disabled(locked);
+    let slider = if locked {
+        super::disabled_slider_preview(look, spec.value, spec.range, spec.unit)
+    } else {
+        keyed_slider_control(
+            state,
+            look,
+            key.clone(),
+            spec.meta.label.to_owned(),
+            spec.value,
+            spec.range,
+            spec.unit,
+            move |s, v, _| {
+                s.update_hdr_output(&conn, make_patch(v));
+            },
+        )
+    };
     let mut row_spec = RowSpec {
         key: &key,
         ..spec.meta.row_spec()

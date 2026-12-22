@@ -742,6 +742,46 @@ fn wizard_ui_smoke_preflight_and_adjust_ignore_search() {
                 .runtime()
                 .find("settings-row-hdr-cal-live-read")
                 .is_some()
+            && rt
+                .runtime()
+                .find("settings-row-hdr-cal-check-hgig")
+                .is_some()
+    );
+}
+
+#[test]
+fn wizard_ui_hides_hgig_checklist_in_sdr_mode() {
+    let (host, mut state) = new_host_and_state();
+    host.mutate_displays(|d| {
+        if let Some(dp) = d.outputs.iter_mut().find(|o| o.name == "DP-1") {
+            dp.hdr_capable = true;
+            dp.hdr_enabled = false;
+        }
+    });
+    state.refresh_displays();
+    state.select_display("DP-1");
+    let mut rt = CpuPanelRuntime::new(APP_ID, state, view, (SETTINGS_WIDTH, SETTINGS_HEIGHT), 1.0)
+        .expect("runtime");
+    let _ = rt.update_state(|s, _| {
+        s.hdr.calibration_wizard = CalibrationWizardState {
+            output: Some("DP-1".to_owned()),
+            session_id: 1,
+            output_hdr_enabled: false,
+            phase: CalibrationPhase::PreflightCheck { report: None },
+        };
+        s.dispatch_calibration_event(CalibrationEvent::PreflightComplete(ok_preflight(false)));
+        s.dispatch_calibration_event(CalibrationEvent::ContinueToHardwareAdjust);
+        true
+    });
+    let _ = rt
+        .step_frame(0.0, PanelGlassSpec::default())
+        .expect("sdr hardware adjust frame");
+    assert!(
+        rt.runtime().find("hdr-cal-start-sweep").is_some()
+            && rt
+                .runtime()
+                .find("settings-row-hdr-cal-check-hgig")
+                .is_none()
     );
 }
 

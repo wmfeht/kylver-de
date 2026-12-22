@@ -544,20 +544,22 @@ fn append_hardware_rows(
             true_black_enabled: None,
         },
     )));
-    rows.push(Some(checklist_row(
-        look,
-        RowSpec::new(
-            "hdr-cal-check-hgig",
-            "HGiG / static EOTF enabled",
-            "Lock HDR10 clipping to native panel knee for deterministic tracking.",
-        ),
-        adjust.hgig_confirmed,
-        |on| CalibrationEvent::ToggleChecklist {
-            dtm_disabled: None,
-            hgig_enabled: Some(on),
-            true_black_enabled: None,
-        },
-    )));
+    if selection.target_mode == CalibrationTargetMode::Hdr10Pq {
+        rows.push(Some(checklist_row(
+            look,
+            RowSpec::new(
+                "hdr-cal-check-hgig",
+                "HGiG / static EOTF enabled",
+                "Lock HDR10 clipping to native panel knee for deterministic tracking.",
+            ),
+            adjust.hgig_confirmed,
+            |on| CalibrationEvent::ToggleChecklist {
+                dtm_disabled: None,
+                hgig_enabled: Some(on),
+                true_black_enabled: None,
+            },
+        )));
+    }
     rows.push(Some(checklist_row(
         look,
         RowSpec::new(
