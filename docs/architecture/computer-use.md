@@ -338,17 +338,26 @@ The badge expires after 30 seconds. The launcher requests compositor shutdown af
 
 ## Rehearse one Audio read
 
-From the repository root in a graphical session, run each command separately. The [launcher](../../scripts/demo-automation-audio.sh) starts a nested debug compositor, shell, broker and CLI with a temporary home, runtime directory and private session bus. It supplies a synthetic `pw-dump` with one muted output at 50%. Use the launcher for isolation. Starting the debug broker alone does not provide a synthetic output. The packaged broker still refuses desktop access.
+The [launcher](../../scripts/demo-automation-audio.sh) starts a debug compositor, shell, broker and CLI with a temporary home, runtime directory and private session bus. Both backends use a synthetic `pw-dump` with one muted output at 50%. Starting the debug broker alone does not provide that isolation. Real Audio inspection remains unverified and production grants stay disabled.
 
-Keep the nested window focused and visible. A person must respond to the protected prompt within 15 seconds. Never automate the decision. **Escape denies the prompt.** After approval, Escape stops the pending read while the red STOP badge is visible.
+From the repository root, run each command separately. **Only a person may answer the protected prompt.** Respond within 15 seconds. Escape at the prompt denies the request on either backend.
 
-| Command | Operator action | Expected result |
+| Test | Nested window | Physical displays |
 | --- | --- | --- |
-| `mise run demo-automation-audio -- deny` | Press Escape while the prompt is visible. | No badge or Audio data. Count this as an explicit denial only if you dismissed the prompt before expiry. |
-| `mise run demo-automation-audio -- allow` | Click **Allow once** and wait for the red STOP badge to clear. | The first read returns only `{"id":2,"ok":true,"muted":true,"volume_pct":50}`. |
-| `mise run demo-automation-audio -- stop` | Click **Allow once**. When the red badge appears, press **Escape** or click STOP within one second. | The launcher confirms an explicit emergency stop and no Audio data. Repeat with the other trigger. |
+| Deny | `mise run demo-automation-audio -- deny` | `mise run demo-automation-audio -- deny drm` |
+| Allow once | `mise run demo-automation-audio -- allow` | `mise run demo-automation-audio -- allow drm` |
+| Stop after approval | `mise run demo-automation-audio -- stop` | `mise run demo-automation-audio -- stop drm` |
 
-Every run checks that the second read, desktop snapshot, screenshot and mute change are refused. The mutation must report `delivered` as `false`. A new attempt requires a new session and fresh consent. Save the terminal output before closing it. The launcher removes its private files on exit.
+- **Nested** is the default in a graphical session. Keep the window focused and visible. Use **Escape** to stop after approval. The parent desktop can intercept Super+Escape.
+- **DRM** requires logging in on a dedicated Linux virtual console. The compositor takes control of the physical displays and input devices for the run. Use independent outputs with mirroring disabled. Use **Super+Escape** to stop after approval.
+
+1. **Deny** by pressing Escape at the prompt. Expect no badge and no Audio data. Expiry does not count as an explicit denial.
+2. **Allow** by clicking **Allow once**. Watch the red STOP badge appear and clear on every output. The first read must return only `{"id":2,"ok":true,"muted":true,"volume_pct":50}`.
+3. **Stop** by clicking **Allow once**, then pressing the backend's stop key within one second of the red badge appearing. Repeat the run and click STOP within the same time limit. Each run must confirm an explicit emergency stop and return no Audio data.
+
+Every run checks that the second read, desktop snapshot, screenshot and mute change are refused. The mutation must report `delivered` as `false`. A new attempt requires a new session and fresh consent. Save the terminal output when the command returns. The launcher removes its private files on exit.
+
+For DRM, record the commit, output layout, resolution, scale and rotation. Repeat the click test on each enabled display. For each trigger, record where the badge appeared and cleared and whether the read was prevented. Report any missing evidence separately.
 
 ## Live release boundary
 
