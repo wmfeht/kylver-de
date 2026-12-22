@@ -14,14 +14,16 @@ use smithay::reexports::wayland_server::{Display, Resource};
 use super::*;
 use crate::shell_protocol::{ShellPanelRecord, spawn_trusted_shell_for_state};
 
+#[cfg(debug_assertions)]
+mod consent;
 mod queries;
 
 const BUNDLED: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../extensions");
 const TTL: Duration = Duration::from_secs(10);
 
-struct Shell(Child);
+struct Process(Child);
 
-impl Drop for Shell {
+impl Drop for Process {
     fn drop(&mut self) {
         let _ = self.0.kill();
         let _ = self.0.wait();
@@ -75,7 +77,7 @@ impl Fixture {
         .expect("shell condition timed out");
     }
 
-    async fn launch(&mut self, extensions: &str) -> Shell {
+    async fn launch(&mut self, extensions: &str) -> Process {
         let binary = PathBuf::from(
             env::var_os("KYLVER_SHELL_BIN").expect("run mise run test-panel-inspection"),
         );
@@ -87,7 +89,7 @@ impl Fixture {
             &[],
         )
         .expect("private shell");
-        let shell = Shell(child);
+        let shell = Process(child);
         self.wait_for_settled_bar().await;
         shell
     }
@@ -123,12 +125,16 @@ impl Fixture {
         .await;
     }
 
-    fn grant(&mut self, grant: u64) -> InspectPanel {
-        let scope = InspectPanel {
+    fn scope(&self, grant: u64) -> InspectPanel {
+        InspectPanel {
             version: VERSION,
             grant: grant.try_into().expect("grant"),
             panel: self.bar().expect("bar").id.0.try_into().expect("panel"),
-        };
+        }
+    }
+
+    fn grant(&mut self, grant: u64) -> InspectPanel {
+        let scope = self.scope(grant);
         self.server
             .grant_panel_for_test(&self.state, scope, Instant::now() + TTL);
         scope
