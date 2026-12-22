@@ -17,9 +17,7 @@ use smithay::reexports::wayland_server::Display;
 
 use super::super::{
     ActiveRecording, AsyncCaptureCompletion, CaptureManager,
-    hdr_png::{
-        HdrScreenshotParams, encode_hdr_screenshot_pair, encode_rgba8_png, hdr_companion_path,
-    },
+    hdr_png::{HdrScreenshotParams, encode_hdr_screenshot_pair, hdr_companion_path},
     recording::ffmpeg::{FfmpegArgsSpec, build_ffmpeg_args, select_hdr10_encoder_from_list},
     wgpu_readback::frames::is_screencopy_dmabuf_fourcc_allowed,
 };
@@ -164,9 +162,20 @@ fn hdr_png_near_black_round_trip_sustained_mixed_hdr_unpremul_and_stem_collision
             rgba_f16: f16,
         };
         let path = dir.path().join(format!("nb-{eotf:?}.png"));
-        let _ =
-            encode_hdr_screenshot_pair(path.clone(), &frame, None, sdr_only_params(eotf), false)
-                .expect("near black encode");
+        let _ = encode_hdr_screenshot_pair(
+            path.clone(),
+            &frame,
+            None,
+            HdrScreenshotParams {
+                mode: ScreenshotColorMode::SdrOnly,
+                sdr_white_nits: 203.0,
+                sdr_oetf: eotf,
+                display_peak_nits: 1000.0,
+                display_min_nits: 0.0,
+            },
+            false,
+        )
+        .expect("near black encode");
         let img = image::open(&path).expect("decode").to_rgba8();
         for (x, &exp) in codes.iter().enumerate() {
             let got = img.get_pixel(x as u32, 0)[0];
@@ -189,7 +198,13 @@ fn hdr_png_near_black_round_trip_sustained_mixed_hdr_unpremul_and_stem_collision
             rgba_f16: mixed,
         },
         None,
-        sdr_only_params(SdrEotfMode::Gamma22),
+        HdrScreenshotParams {
+            mode: ScreenshotColorMode::SdrOnly,
+            sdr_white_nits: 203.0,
+            sdr_oetf: SdrEotfMode::Gamma22,
+            display_peak_nits: 1000.0,
+            display_min_nits: 0.0,
+        },
         false,
     )
     .expect("mixed encode");
@@ -244,78 +259,6 @@ fn hdr_png_near_black_round_trip_sustained_mixed_hdr_unpremul_and_stem_collision
     );
 }
 
-fn sdr_only_params(sdr_oetf: SdrEotfMode) -> HdrScreenshotParams {
-    HdrScreenshotParams {
-        mode: ScreenshotColorMode::SdrOnly,
-        sdr_white_nits: 203.0,
-        sdr_oetf,
-        display_peak_nits: 1000.0,
-        display_min_nits: 0.0,
-    }
-}
-
-fn assert_sdr_png_color_tags(dir: &Path, frame: &CaptureReadbackF16Result) {
-    let read_tags = |bytes: &[u8]| {
-        let dec = png::Decoder::new(Cursor::new(bytes))
-            .read_info()
-            .expect("read info");
-        (
-            dec.info().srgb,
-            dec.info().gama_chunk.map(png::ScaledFloat::into_scaled),
-        )
-    };
-    for (name, oetf, exp_srgb, exp_gamma) in [
-        (
-            "meta_srgb.png",
-            SdrEotfMode::SrgbPiecewise,
-            Some(png::SrgbRenderingIntent::Perceptual),
-            None,
-        ),
-        ("meta_g22.png", SdrEotfMode::Gamma22, None, Some(45_455)),
-        ("meta_g24.png", SdrEotfMode::Gamma24, None, Some(41_667)),
-        (
-            "meta_custom.png",
-            SdrEotfMode::Custom { gamma: 2.0 },
-            None,
-            Some(50_000),
-        ),
-    ] {
-        let p = dir.join(name);
-        let _ = encode_hdr_screenshot_pair(p.clone(), frame, None, sdr_only_params(oetf), false)
-            .expect("encode sdr metadata");
-        assert_eq!(
-            read_tags(&std::fs::read(&p).expect("read png")),
-            (exp_srgb, exp_gamma),
-            "{name}"
-        );
-    }
-    let bp = dir.join("meta_bypass.png");
-    let bypass = CaptureReadbackResult {
-        width: 2,
-        height: 2,
-        rgba: vec![255; 16],
-        pixel_format: CapturePixelFormat::Rgba8Opaque,
-    };
-    let _ = encode_hdr_screenshot_pair(
-        bp.clone(),
-        frame,
-        Some(bypass),
-        sdr_only_params(SdrEotfMode::Gamma22),
-        false,
-    )
-    .expect("encode bypass");
-    assert_eq!(
-        read_tags(&std::fs::read(&bp).expect("read bypass")).0,
-        Some(png::SrgbRenderingIntent::Perceptual)
-    );
-    let raw_png = encode_rgba8_png(vec![128; 16], 2, 2).expect("raw encode");
-    assert_eq!(
-        read_tags(&raw_png).0,
-        Some(png::SrgbRenderingIntent::Perceptual)
-    );
-    assert!(encode_rgba8_png(vec![0; 4], 2, 2).is_err());
-}
-
 #[test]
 fn hdr_png_modes_sdr_only_and_hdr_only() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -334,7 +277,13 @@ fn hdr_png_modes_sdr_only_and_hdr_only() {
         dir.path().join("only_sdr.png"),
         &frame,
         None,
-        sdr_only_params(SdrEotfMode::Gamma22),
+        HdrScreenshotParams {
+            mode: ScreenshotColorMode::SdrOnly,
+            sdr_white_nits: 203.0,
+            sdr_oetf: SdrEotfMode::Gamma22,
+            display_peak_nits: 1000.0,
+            display_min_nits: 0.0,
+        },
         true,
     )
     .expect("sdr only");
@@ -362,7 +311,6 @@ fn hdr_png_modes_sdr_only_and_hdr_only() {
     assert!(hdr_only.clipboard_png.is_none());
     assert!(hdr_only.path.exists());
     assert!(!hdr_only_target.exists());
-    assert_sdr_png_color_tags(dir.path(), &frame);
 }
 
 #[test]

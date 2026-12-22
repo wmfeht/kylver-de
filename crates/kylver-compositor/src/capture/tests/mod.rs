@@ -40,6 +40,7 @@ macro_rules! delegate_probe {
 mod clipboard;
 mod duplicate;
 mod hdr;
+mod hdr_png_metadata;
 mod mirror;
 mod region;
 mod scaling;

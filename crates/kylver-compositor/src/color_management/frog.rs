@@ -243,8 +243,7 @@ fn map_frog_primaries(raw: WEnum<Primaries>) -> Option<SurfacePrimaries> {
 fn map_frog_render_intent(raw: WEnum<RenderIntent>) -> SurfaceColorRenderIntent {
     match raw {
         WEnum::Value(RenderIntent::Perceptual) => SurfaceColorRenderIntent::Perceptual,
-        WEnum::Unknown(1) => SurfaceColorRenderIntent::Relative,
-        WEnum::Unknown(2) => SurfaceColorRenderIntent::RelativeBpc,
+        // frog-color-management-v1 only defines perceptual = 0; treat unknown values safely.
         _ => SurfaceColorRenderIntent::Perceptual,
     }
 }
