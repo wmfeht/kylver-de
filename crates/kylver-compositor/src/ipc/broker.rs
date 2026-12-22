@@ -139,9 +139,11 @@ impl BrokerProbe {
         if transition == ButtonState::Released {
             return consumed;
         }
-        if !over_badge(state) || !self.channel.cancel(state) {
+        if !over_badge(state) {
             return false;
         }
+        // The badge can stay visible until the next poll after revocation.
+        self.channel.cancel(state);
         self.stopped_pointers.insert(id);
         true
     }

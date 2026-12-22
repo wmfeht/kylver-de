@@ -36,7 +36,7 @@ fn aim(scene: &mut Scene, name: &str) {
 }
 
 #[test]
-fn broker_scene_badge_consumes_only_a_live_primary_click_on_each_output() {
+fn broker_scene_badge_consumes_primary_clicks_only_when_visible_on_each_output() {
     for name in ["DP-1", "DP-2"] {
         let mut scene = Scene::new();
         aim(&mut scene, name);
@@ -107,6 +107,30 @@ fn broker_scene_badge_suppresses_release_per_pointer_until_disconnect() {
 }
 
 #[test]
+fn broker_scene_badge_consumes_both_pointers_until_poll_clears_it() {
+    let mut scene = Scene::new();
+    let peer = scene.subscribe();
+    aim(&mut scene, "DP-1");
+    assert!(button(&mut scene, Left, Pressed));
+    revoked(peer);
+    assert!(scene.state.broker_activity);
+    let other = |scene: &mut Scene, state| {
+        scene
+            .server
+            .intercept_broker_primary(&scene.state, state, || "other".to_owned())
+    };
+    assert!(other(&mut scene, ButtonState::Pressed));
+    scene.poll();
+    assert!(!scene.state.broker_activity);
+    assert!(button(&mut scene, Left, Released));
+    assert!(other(&mut scene, ButtonState::Released));
+    assert!(!button(&mut scene, Left, Pressed));
+    assert!(!button(&mut scene, Left, Released));
+    assert!(!other(&mut scene, ButtonState::Pressed));
+    assert!(!other(&mut scene, ButtonState::Released));
+}
+
+#[test]
 fn broker_scene_badge_preserves_ordinary_click_after_missing_release() {
     let mut scene = Scene::new();
     scene.grant();
@@ -114,6 +138,8 @@ fn broker_scene_badge_preserves_ordinary_click_after_missing_release() {
     aim(&mut scene, "DP-1");
     assert!(button(&mut scene, Left, Pressed));
     scene.server.suspend_broker(&scene.state);
+    scene.poll();
+    assert!(!scene.state.broker_activity);
     assert!(!button(&mut scene, Left, Pressed));
     assert!(!button(&mut scene, Left, Released));
     revoked(scene.inspect(scene.scope));
