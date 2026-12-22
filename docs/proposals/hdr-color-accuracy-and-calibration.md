@@ -2,7 +2,7 @@
 
 - **Status:** Proposed (Design Draft)
 - **Scope:** `kylver-tokens`, `kylver-protocol`, `kylver-core`, `kylver-gpu`, `kylver-compositor`, `kylver-services`, `kylver-settings`, `kylverctl`
-- **Related:** [Technical Specification: HDR Color Calibration](./hdr-color-calibration-spec.md), [Compositor, Elm Core & GPU Pipeline](../architecture/compositor-and-rendering.md#5-color-management-hdr--capture-kylver-corehdr-kylver-compositor), [Workspace & Crate Layering](../architecture/workspace.md), [Multi-Monitor Identity & Topology](./multi-monitor-identity-and-topology.md)
+- **Related:** [Implementation Plan](../plans/hdr-color-accuracy-and-calibration.md), [Technical Specification: HDR Color Calibration](./hdr-color-calibration-spec.md), [Compositor, Elm Core & GPU Pipeline](../architecture/compositor-and-rendering.md#5-color-management-hdr--capture-kylver-corehdr-kylver-compositor), [Workspace & Crate Layering](../architecture/workspace.md), [Multi-Monitor Identity & Topology](./multi-monitor-identity-and-topology.md)
 
 ---
 
