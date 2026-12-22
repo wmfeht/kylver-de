@@ -5,7 +5,7 @@ The CLI and both development hosts share the versioned JSONL protocol in `kylver
 | Host | Current behavior | Evidence |
 | --- | --- | --- |
 | `kylver-broker` | The packaged user service starts with zero grants. It supports a handshake, readiness probes and an opt-in metadata journal. Requests for desktop content and actions are denied. | `kylverctl doctor --automation --json` reports broker and accessibility service readiness. An empty window list gives no evidence about application coverage. |
-| [Private debug broker](#rehearse-status-bar-inspection) | An operator can approve read-only inspection of one status bar in a nested test session. | The verifier checks one committed frame and refusal after STOP. |
+| [Private debug broker](#rehearse-status-bar-inspection) | An operator can approve read-only inspection of one offline test bar in a nested window or a [private DRM session](#verify-status-bar-stop-on-physical-displays). | The verifier checks one committed frame and refusal after STOP. |
 | `kylver-dev-driver` | Production Rune bar, Audio and Bluetooth panels with fixture services. Session actions stay in the worker. | CPU pixels and control data up to `rendered_offline`. |
 | `kylver-dev-driver --isolated` | Private headless compositor with disposable clients and an optional Wayland application. | Snapshots up to `committed`. The selected application supports keyboard input, bounded AT-SPI discovery and window screenshots. Verify outcomes after `accepted`. |
 
@@ -412,11 +412,13 @@ A separate [process test](../../crates/kylver-compositor/src/shell_protocol/test
 
 ## Rehearse status bar inspection
 
-From a graphical session, run each command separately in the checkout. The [launcher](../../scripts/demo-automation-panel.sh) builds the debug binaries and starts a nested compositor, an offline shell with the [test bar](../../tests/fixtures/panel-inspection/fixture.inspection/init.luau), a private broker and the CLI. They use a temporary home, runtime directory and session bus. This requires executable storage under `/tmp` and `dbus-run-session`, `python3` and `timeout` in `/usr/bin`. No installation or switch to a physical console is needed.
+The [launcher](../../scripts/demo-automation-panel.sh) builds the debug binaries and starts a private compositor, offline shell, broker and CLI. The shell mounts one [test bar](../../tests/fixtures/panel-inspection/fixture.inspection/init.luau) on the primary display. Both backends use a temporary home, runtime directory and session bus. They require executable storage under `/tmp` and `dbus-run-session`, `python3` and `timeout` in `/usr/bin`. Run each command separately from the checkout. No installation is needed.
 
 Only the debug panel rehearsal adds a readiness check for an eligible bar with a committed frame, no pending commit and a shell manager supporting v13 consent. The temporary configuration disables the unused performance widget so its one-second updates cannot redraw the test bar. Before requesting inspection, the verifier checks readiness and waits for the same visible bar in two consecutive shell listings.
 
-Keep the terminal visible beside the nested window. **Wait for “Readiness blocked” before responding** so the [verification script](../../scripts/demo-automation-panel.py) can detect the protected prompt. Keep the nested window focused throughout each run.
+### Use a nested window
+
+From a graphical session, the launcher defaults to `nested`. Keep the terminal visible beside the nested window. **Wait for “Readiness blocked” before responding** so the [verification script](../../scripts/demo-automation-panel.py) can detect the protected prompt. Keep the nested window focused throughout each run.
 
 | Command | Operator action | Expected result |
 | --- | --- | --- |
@@ -426,6 +428,26 @@ Keep the terminal visible beside the nested window. **Wait for “Readiness bloc
 | `mise run demo-automation-panel -- stop` | Click **Allow for 10 seconds**. When the terminal asks you to stop, press **Escape** or click **STOP** within five seconds. | STOP interrupts the wait. Replaying the snapshot, using a stale control reference and requesting a fresh read all fail. |
 
 Run `stop` once per trigger. Check that the badge clears. Loss of focus and expiry do not count as STOP. Both approved modes verify that inspection and lookup return the same reference for **Check panel** and refuse another surface, a screenshot and an action. The action must report `delivered: false`. All modes check that replaying the original request fails. Save the terminal output and record the commit, display configuration, decision and trigger. The launcher removes private files on exit. Nested presentation does not verify physical scanout.
+
+### Verify status bar STOP on physical displays
+
+Log in on a dedicated, active Linux virtual console with mirroring disabled. Run the commands directly there with both input and output attached to the console. Only the compositor needs the system bus for logind. After the build, the launcher shows instructions and starts a five-second countdown. **The compositor then takes over the displays and input devices. The terminal will be hidden.** Stay on that console until it returns. The session has a 45-second limit plus up to four seconds for cleanup.
+
+Only a person should answer the prompt. Wait one second after it appears before responding. The prompt expires after 15 seconds. **Use Super+Escape only while STOP is visible.** Outside the rehearsal it normally locks the session.
+
+| Command | Operator action | Expected result |
+| --- | --- | --- |
+| `mise run demo-automation-panel -- expire drm` | Leave the prompt untouched. | No STOP badge or data. Readiness returns after expiry. |
+| `mise run demo-automation-panel -- deny drm` | Press **Escape** at the prompt. | The prompt closes before expiry. Both reads fail and no badge appears. |
+| `mise run demo-automation-panel -- allow drm` | Click **Allow for 10 seconds** and let the check finish. | The approved frame stays stable for 1.5 seconds. STOP clears when the CLI disconnects. |
+| `mise run demo-automation-panel -- stop drm` | Click **Allow for 10 seconds**. About one second after STOP appears, press **Super+Escape** within the five-second wait. | The wait is interrupted. Replay, stale references and fresh reads fail. |
+| `mise run demo-automation-panel -- stop drm` | Repeat with a primary click on **STOP** instead of the chord. Run once per enabled display. | The same refusals apply. Verify the reported click target matches the display you clicked. |
+
+On each approved run, **watch every display for the red badge to appear and clear** before the console returns. During the test grant, the pointer can travel to another display's badge without changing output focus on hover. Plain Escape after approval, session loss and expiry do not count as DRM STOP.
+
+After each run, check the printed transcript and save your observations per display alongside the owner-only log in `target/automation-panel/`. Look for the revision, working tree status, mode, display layout and `exit_status=0`. Approved runs require matching presentation and clearing receipts for the same activation and displays. The compositor records page flips at vertical blanking (VBlank) on every enabled output. The verifier checks the layout against `monitor list`. In a successful click run, look for `STOP clicked on` followed by the intended connector name and `DRM badge cleared` for the same epoch as the `DRM receipt`. A successful log still needs visual confirmation.
+
+Run `python3 -I -B scripts/test_demo_automation_panel.py` to test the verifier with [synthetic receipts](../../scripts/test_demo_automation_panel.py). These tests cover missing, stale and mismatched receipts without using physical displays or input. Production grants stay disabled.
 
 ### How the private broker request works
 
