@@ -136,3 +136,34 @@ fn decisions_check_rejects_invalid_argument_combinations() {
         assert!(output.stdout.is_empty());
     }
 }
+
+#[test]
+fn decisions_provider_requires_consent_enabled_config_and_key_before_binding() {
+    let dir = tempfile::tempdir().expect("private directory");
+    let path = dir.path().join("decisions.toml");
+    let socket = dir.path().join("decisions.sock");
+    for (consent, enabled, key) in [
+        (false, true, true),
+        (true, false, true),
+        (true, true, false),
+    ] {
+        fs::write(&path, format!("enabled={enabled}")).expect("write");
+        let mut command = Command::new(env!("CARGO_BIN_EXE_kylver-broker"));
+        command.env_clear().arg("--decisions-socket").arg(&socket);
+        if consent {
+            command.arg("--allow-remote-decisions");
+        }
+        if key {
+            command.env("GEMINI_API_KEY", "mock-key-canary");
+        }
+        let result = command
+            .arg("--decisions-config")
+            .arg(&path)
+            .output()
+            .expect("exec");
+        assert!(!result.status.success());
+        assert!(result.stdout.is_empty());
+        assert!(!String::from_utf8_lossy(&result.stderr).contains("mock-key-canary"));
+        assert!(!socket.exists());
+    }
+}
