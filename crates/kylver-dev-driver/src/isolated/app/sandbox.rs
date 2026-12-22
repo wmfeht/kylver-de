@@ -9,6 +9,7 @@ use anyhow::{Context, Result, ensure};
 use rustix::fs::{Mode, OFlags, open};
 
 use super::App;
+use crate::session::DemoFiles;
 
 pub(super) struct Sandbox {
     pub(super) child: Child,
@@ -107,12 +108,23 @@ fn executable(command: &mut Command, path: &Path) -> Result<PathBuf> {
     Ok(dest)
 }
 
-fn demo_tree(command: &mut Command, app: &Path) -> Result<tempfile::TempDir> {
+fn demo_tree(
+    command: &mut Command,
+    app: &Path,
+    mode: DemoFiles,
+) -> Result<Option<tempfile::TempDir>> {
+    if mode == DemoFiles::None {
+        return Ok(None);
+    }
     let root = tempfile::tempdir()?;
     let demo = root.path().join("Demo");
     fs::create_dir(&demo)?;
     command.arg("--ro-bind").arg(&demo).arg("/tmp/Demo");
     if app == Path::new("/usr/bin/firefox") {
+        ensure!(
+            mode == DemoFiles::ReadOnly,
+            "the Firefox form has no writable workspace"
+        );
         let prefs = root.path().join("user.js");
         fs::write(&prefs, include_str!("firefox/user.js"))?;
         fs::write(demo.join("index.html"), include_str!("firefox/index.html"))?;
@@ -120,7 +132,7 @@ fn demo_tree(command: &mut Command, app: &Path) -> Result<tempfile::TempDir> {
             .args(["--dir", "/tmp/profile", "--ro-bind"])
             .arg(prefs)
             .arg("/tmp/profile/user.js");
-        return Ok(root);
+        return Ok(Some(root));
     }
     let projects = demo.join("Projects");
     fs::create_dir(&projects)?;
@@ -130,7 +142,13 @@ fn demo_tree(command: &mut Command, app: &Path) -> Result<tempfile::TempDir> {
         projects.join("Notes.txt"),
         "Open this file in the preview pane.\n",
     )?;
-    Ok(root)
+    if mode == DemoFiles::Workspace {
+        command
+            .arg("--overlay-src")
+            .arg(&demo)
+            .args(["--tmp-overlay", "/tmp/Workspace"]);
+    }
+    Ok(Some(root))
 }
 
 pub(super) fn launch(app: &App, display: &Path, bus: Option<&Path>) -> Result<Sandbox> {
@@ -154,9 +172,7 @@ pub(super) fn launch(app: &App, display: &Path, bus: Option<&Path>) -> Result<Sa
             demo_files,
         } => {
             let program = executable(&mut command, path)?;
-            if *demo_files {
-                demo = Some(demo_tree(&mut command, path)?);
-            }
+            demo = demo_tree(&mut command, path, *demo_files)?;
             command.arg("--").arg(program).args(args);
         }
     }
@@ -172,7 +188,9 @@ mod tests {
     fn isolated_app_keeps_firefox_preferences_outside_demo_files() {
         for (app, browser) in [("/usr/bin/firefox", true), ("/app/strata", false)] {
             let mut command = Command::new("/usr/bin/bwrap");
-            let root = demo_tree(&mut command, Path::new(app)).expect("demo tree");
+            let root = demo_tree(&mut command, Path::new(app), DemoFiles::ReadOnly)
+                .expect("demo tree")
+                .expect("mounted");
             let demo = root.path().join("Demo");
             assert!(!demo.join("user.js").exists());
             assert_eq!(demo.join("index.html").is_file(), browser);
@@ -183,6 +201,26 @@ mod tests {
                 browser
             );
         }
+    }
+
+    #[test]
+    fn isolated_app_workspace_requires_regular_demo_files() {
+        let mut command = Command::new("/usr/bin/bwrap");
+        let path = Path::new("/app/strata");
+        assert!(
+            demo_tree(&mut command, path, DemoFiles::None)
+                .expect("no demo")
+                .is_none()
+        );
+        assert_eq!(command.get_args().count(), 0);
+        assert!(
+            demo_tree(
+                &mut command,
+                Path::new("/usr/bin/firefox"),
+                DemoFiles::Workspace
+            )
+            .is_err()
+        );
     }
 
     #[test]
