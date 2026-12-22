@@ -5,6 +5,7 @@
 //! SDR EOTF/OETF helpers). Re-exports all schema types from [`kylver_tokens::hdr`].
 
 mod color;
+mod lut;
 mod matcher;
 mod resolver;
 
@@ -21,6 +22,12 @@ pub use self::color::{
     linear_to_pq, linear_to_pq_unclamped, mul_mat3, mul_mat3_vec3, night_light_bt2020_matrix,
     pq_to_linear, primaries_to_bt2020_matrix, primaries_to_xyz_matrix, rec709_to_bt2020_matrix,
     sdr_gamut_to_bt2020_matrix,
+};
+pub use self::lut::{
+    CubeLut, CubeOutputBounds, CubeParseError, MAX_CUBE_FILE_BYTES, MAX_LUT_1D_SIZE,
+    MAX_LUT_3D_SIZE, MIN_DOMAIN_SPAN, MIN_LUT_1D_SIZE, MIN_LUT_3D_SIZE, ciede2000,
+    ciede2000_xyz_d65, d65_reference_white_xyz, delta_e_itp, f32_to_f16_bits, parse_cube,
+    parse_cube_with_bounds, xyz_to_itp, xyz_to_lab_d65,
 };
 pub use self::matcher::{
     RuleMatchRank, WindowMatchInput, find_winning_rule, glob_match_unicode, match_matcher,
