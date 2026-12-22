@@ -107,6 +107,81 @@ fn executable(command: &mut Command, path: &Path) -> Result<PathBuf> {
     Ok(dest)
 }
 
+fn studio(root: &Path) -> Result<()> {
+    let design = root.join("Design");
+    let aurora = design.join("Aurora");
+    fs::create_dir_all(&aurora)?;
+    for name in [
+        "Audio",
+        "Brand",
+        "Editorial",
+        "Exports",
+        "Fonts",
+        "Motion",
+        "Photography",
+        "Print",
+        "Research",
+        "Shared",
+        "Templates",
+        "Typography",
+        "Video",
+        "Workshops",
+        "Writing",
+    ] {
+        fs::create_dir(root.join(name))?;
+    }
+    for name in [
+        "Atlas",
+        "Beacon",
+        "Cascade",
+        "Cirrus",
+        "Dune",
+        "Echo",
+        "Fable",
+        "Fieldwork",
+        "Flux",
+        "Glacier",
+        "Horizon",
+        "Lighthouse",
+        "Monochrome",
+        "Nightfall",
+        "Orbit",
+        "Polaris",
+        "Prism",
+    ] {
+        fs::create_dir(design.join(name))?;
+    }
+    for name in ["Assets", "Drafts", "Print", "Renders", "Source"] {
+        fs::create_dir(aurora.join(name))?;
+    }
+    for name in [
+        "Accessibility.csv",
+        "Brand notes.md",
+        "Budget.csv",
+        "Colors.json",
+        "Concepts.txt",
+        "Copy deck.txt",
+        "Credits.txt",
+        "Dimensions.csv",
+        "Feedback.txt",
+        "Launch plan.md",
+        "Milestones.csv",
+        "Palette.css",
+        "Release.txt",
+        "Schedule.csv",
+        "Spec.json",
+        "Storyboards.txt",
+        "Type scale.css",
+    ] {
+        fs::write(aurora.join(name), "")?;
+    }
+    fs::write(
+        aurora.join("Project brief.md"),
+        "# Aurora\n\nA field guide to the northern lights.\n",
+    )?;
+    Ok(())
+}
+
 fn demo_tree(command: &mut Command, app: &Path) -> Result<tempfile::TempDir> {
     let root = tempfile::tempdir()?;
     let demo = root.path().join("Demo");
@@ -122,6 +197,7 @@ fn demo_tree(command: &mut Command, app: &Path) -> Result<tempfile::TempDir> {
             .arg("/tmp/profile/user.js");
         return Ok(root);
     }
+    studio(&demo.join("Studio"))?;
     let projects = demo.join("Projects");
     fs::create_dir(&projects)?;
     fs::write(demo.join("Welcome.txt"), "Welcome to Kylver!\n")?;
@@ -178,6 +254,8 @@ mod tests {
             assert_eq!(demo.join("index.html").is_file(), browser);
             assert_eq!(root.path().join("user.js").is_file(), browser);
             assert_eq!(demo.join("Projects/Notes.txt").is_file(), !browser);
+            let brief = demo.join("Studio/Design/Aurora/Project brief.md");
+            assert_eq!(brief.is_file(), !browser);
             assert_eq!(
                 command.get_args().any(|arg| arg == "/tmp/profile/user.js"),
                 browser
