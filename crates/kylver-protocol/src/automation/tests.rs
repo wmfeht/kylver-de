@@ -106,6 +106,37 @@ fn rejects_unknown_operations_and_unbound_marks() {
 }
 
 #[test]
+fn control_map_round_trips_visible_and_omitted_tag_bounds() {
+    let input = json!({
+        "capture":"c1","marks":[{
+            "mark":12,"ref":"button","revision":7,"role":"button","name":"Mute",
+            "name_status":"ok","states":[],"actions":["click"],"scroll_parent":null,
+            "bounds_logical":[8.0,0.0,24.0,30.0],"bounds_px":[8,0,24,30]
+        }]
+    });
+    let legacy: ControlMap = serde_json::from_value(input.clone()).expect("missing tag bounds");
+    assert_eq!(legacy.content_size_px, None);
+    assert_eq!(legacy.marks[0].tag_bounds_px, None);
+    let strip = Some([1440, 30]);
+    for (size, bounds) in [
+        (None, None),
+        (None, Some([38, 8, 18, 14])),
+        (strip, None),
+        (strip, Some([11, 35, 18, 14])),
+    ] {
+        let mut wire = input.clone();
+        if let Some(size) = size {
+            wire["content_size_px"] = json!(size);
+        }
+        wire["marks"][0]["tag_bounds_px"] = json!(bounds);
+        let map: ControlMap = serde_json::from_value(wire.clone()).expect("control map");
+        assert_eq!(map.content_size_px, size);
+        assert_eq!(map.marks[0].tag_bounds_px, bounds);
+        assert_eq!(serde_json::to_value(map).expect("serialize"), wire);
+    }
+}
+
+#[test]
 fn errors_and_readiness_keep_wire_spellings() {
     let reply = Reply::failure(json!(2), ErrorCode::StaleTarget, "target changed");
     assert_eq!(

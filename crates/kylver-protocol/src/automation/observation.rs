@@ -159,12 +159,15 @@ pub struct ControlRange {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ControlMap {
     pub capture: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_size_px: Option<[u32; 2]>,
     pub marks: Vec<Mark>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Mark {
     pub mark: std::num::NonZeroU32,
+    pub tag_bounds_px: Option<[u32; 4]>,
     #[serde(flatten)]
     pub control: Control,
 }

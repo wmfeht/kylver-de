@@ -65,7 +65,13 @@ For a short offline sequence, request `audio.inspect` and `audio.set_muted`, the
 {"id":4,"op":"sequence","request_id":"toggle-pair","steps":[{"op":"ui.act","ref":"DEVICE_REF","action":"set_muted","value":true},{"op":"ui.act","ref":"DEVICE_REF","action":"set_muted","value":false}],"observe_after":"ui"}
 ```
 
-For annotated images, request `capture` and `inspect`. Add `"annotate":{"mode":"interactive","strategy":"deterministic"}` to a screenshot request. Use `image.read` with a handle and byte offset until `next_offset` is null. Read file exports before disconnecting. Use `ui.zoom` with the current capture and a native pixel region for more detail. Marks expire on replacement or a change to the source frame. Delivering a mark action also requires the corresponding action grant.
+For annotated images, request `capture` and `inspect`. Add `"annotate":{"mode":"interactive","strategy":"deterministic"}` to a screenshot request. Use `image.read` with a handle and byte offset until `next_offset` is null. Read file exports before disconnecting. Use `ui.zoom` with the current capture and a region in preview pixels to see native detail. Marks expire on replacement or a change to the source frame. Delivering a mark action also requires the corresponding action grant.
+
+Each entry in `control_map.marks` identifies a control by `mark` and `ref`. Its `bounds_px` describes the control. Its `tag_bounds_px` describes the entire numbered tag, including padding. Both use `[x, y, width, height]` in the returned image. A line connects the tag to the control outline. If there is no clear position, `tag_bounds_px` is `null`. You can still use the mark with its capture.
+
+The offline driver keeps tags clear of other tags and visible controls, including those excluded by filters or the mark limit. Only the outline of the full-screen panel backdrop reserves space because the panel sits in front of it. The backdrop itself has no numbered tag.
+
+When at least one tag fits, the driver adds a strip for numbers below a horizontal bar or to the right of a vertical bar. This also applies to annotated bar crops and zooms. The response’s `size_px` covers the full PNG. When the strip is present, use `control_map.content_size_px` for the width and height of the original preview. Control coordinates stay fixed. Keep `ui.zoom` regions within that preview because the strip contains no captured pixels.
 
 For the private compositor, use `--isolated --stdio` and request `inspect`, `window_manage` and `desktop_manage`. Read `desktop.snapshot` for the session's window and output references. Pass a window explicitly to focus, close, toggle floating, stash or unstash it. Select an output explicitly when setting a layout or switching workspaces. After a change, wait for a stable snapshot.
 
