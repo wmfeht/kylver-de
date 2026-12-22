@@ -7,6 +7,8 @@ use serde_json::{Value, json};
 
 #[path = "session/adaptive.rs"]
 mod adaptive;
+#[path = "session/sliders.rs"]
+mod sliders;
 
 struct Client {
     child: Child,

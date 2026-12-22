@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 
+pub(crate) mod slider;
+
 use std::path::Path;
 use std::time::Instant;
 

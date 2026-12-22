@@ -38,7 +38,7 @@ struct Session {
     revision: u64,
     audio_revision: u64,
     outputs: HashMap<String, u32>,
-    controls: Vec<(String, String)>,
+    controls: Vec<observe::Binding>,
     history: HashMap<String, History>,
     images: images::Store,
     decisions: decisions::Client,
