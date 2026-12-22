@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
-use anyhow::{Context, Result, ensure};
-use kylver_shell_core::PanelDriver;
+use anyhow::{Context, Result, bail, ensure};
+use kylver_shell_core::{ComponentPanelDriver, PanelDriver};
 use rune::{ElementInfo, Pick, PointerButton};
 
 use super::{Desktop, POINTER_SETTLE_MS};
@@ -9,6 +9,7 @@ use super::{Desktop, POINTER_SETTLE_MS};
 pub(crate) struct PointerHit<'a> {
     element: &'a ElementInfo,
     point: [f32; 2],
+    popup: bool,
 }
 
 fn samples(start: f32, length: f32, limit: f32) -> Option<[f32; 7]> {
@@ -58,25 +59,29 @@ impl Desktop {
             .flat_map(|y| xs.map(|x| [x, y]))
             .find(|&point| self.hits(element, point))
             .context("no exposed hit on target")?;
-        Ok(PointerHit { element, point })
+        Ok(PointerHit {
+            element,
+            point,
+            popup: self.panels.popup.is_visible(),
+        })
     }
 
-    fn pointer(&mut self, [x, y]: [f32; 2], phase: Option<bool>) {
-        let panel = if self.panels.popup.is_visible() {
+    fn pointer_panel(&mut self, hit: &PointerHit<'_>) -> &mut ComponentPanelDriver {
+        if hit.popup {
             &mut self.panels.popup
         } else {
             &mut self.panels.bar
-        };
-        if let Some(pressed) = phase {
-            panel.on_pointer_button(x, y, PointerButton::Primary, pressed);
-        } else {
-            panel.on_pointer_move(x, y);
         }
+    }
+
+    fn still_hits(&self, hit: &PointerHit<'_>) -> bool {
+        hit.popup == self.panels.popup.is_visible() && self.hits(hit.element, hit.point)
     }
 
     pub(crate) fn hover<'a>(&mut self, element: &'a ElementInfo) -> Result<PointerHit<'a>> {
         let hit = self.check_hit(element)?;
-        self.pointer(hit.point, None);
+        let [x, y] = hit.point;
+        self.pointer_panel(&hit).on_pointer_move(x, y);
         self.advance(POINTER_SETTLE_MS)?;
         #[cfg(test)]
         {
@@ -85,15 +90,31 @@ impl Desktop {
         Ok(hit)
     }
 
-    pub(crate) fn press_and_release(&mut self, hit: PointerHit<'_>) -> Result<()> {
-        let PointerHit { element, point } = hit;
-        // A hover can move controls or open an overlay. Never retarget the gesture.
-        ensure!(self.hits(element, point), "target changed during hover");
-        self.pointer(point, Some(true));
-        self.recipient.clone_from(&element.key);
-        ensure!(self.hits(element, point), "target changed during press");
-        self.pointer(point, Some(false));
+    fn press(&mut self, hit: &PointerHit<'_>) -> Result<()> {
+        ensure!(self.still_hits(hit), "target changed during hover");
+        let [x, y] = hit.point;
+        self.pointer_panel(hit)
+            .on_pointer_button(x, y, PointerButton::Primary, true);
+        self.recipient.clone_from(&hit.element.key);
+        Ok(())
+    }
+
+    fn release(&mut self, hit: PointerHit<'_>) -> Result<()> {
+        if !self.still_hits(&hit) {
+            let panel = self.pointer_panel(&hit);
+            panel.cpu_runtime_mut().runtime_mut().cancel_pointer();
+            panel.on_pointer_leave();
+            bail!("target changed during press");
+        }
+        let [x, y] = hit.point;
+        self.pointer_panel(&hit)
+            .on_pointer_button(x, y, PointerButton::Primary, false);
         self.advance(96)
+    }
+
+    pub(crate) fn press_and_release(&mut self, hit: PointerHit<'_>) -> Result<()> {
+        self.press(&hit)?;
+        self.release(hit)
     }
 }
 
@@ -169,6 +190,47 @@ mod tests {
         hit.point = [400., 300.];
         assert!(desktop.press_and_release(hit).is_err());
         assert_eq!(desktop.recipient, recipient);
+        assert_eq!(desktop.surface(), "bluetooth");
+        desktop.click(&backdrop)?;
+        assert_eq!(desktop.surface(), "bar");
+        Ok(())
+    }
+
+    #[test]
+    fn panel_change_during_press_cancels_the_original_gesture() -> Result<()> {
+        let (mut desktop, backdrop) = bluetooth_panel()?;
+        let hit = desktop.hover(&backdrop)?;
+        desktop.press(&hit)?;
+        assert!(desktop.panels.popup.cpu_runtime().runtime().pressing());
+        let bar_pointer = desktop.panels.bar.cpu_runtime().runtime().pointer();
+        desktop.panels.popup.set_visible(false);
+        assert!(desktop.release(hit).is_err());
+        assert!(!desktop.panels.popup.cpu_runtime().runtime().pressing());
+        assert_eq!(
+            desktop.panels.bar.cpu_runtime().runtime().pointer(),
+            bar_pointer
+        );
+        desktop.panels.popup.set_visible(true);
+        desktop.advance(96)?;
+        assert_eq!(desktop.surface(), "bluetooth");
+        desktop.click(&backdrop)?;
+        assert_eq!(desktop.surface(), "bar");
+        Ok(())
+    }
+
+    #[test]
+    fn resize_during_press_cancels_when_point_leaves_popup() -> Result<()> {
+        let (mut desktop, backdrop) = bluetooth_panel()?;
+        let hit = desktop.hover(&backdrop)?;
+        desktop.press(&hit)?;
+        desktop.panels.popup.set_viewport((64., 64.), 1.);
+        desktop.advance(512)?;
+        assert!(desktop.panel().cpu_runtime().runtime().pressing());
+        assert!(!desktop.hits(&backdrop, hit.point));
+        assert!(desktop.release(hit).is_err());
+        assert!(!desktop.panel().cpu_runtime().runtime().pressing());
+        desktop.panels.popup.set_viewport((800., 600.), 1.);
+        desktop.advance(512)?;
         assert_eq!(desktop.surface(), "bluetooth");
         desktop.click(&backdrop)?;
         assert_eq!(desktop.surface(), "bar");
