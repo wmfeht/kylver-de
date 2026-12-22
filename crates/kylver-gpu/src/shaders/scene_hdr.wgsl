@@ -26,6 +26,8 @@ const COLOR_FLAG_LIMITED_RANGE: u32 = 4u;
 const COLOR_FLAG_OUTPUT_IS_SDR: u32 = 8u;
 const COLOR_FLAG_TARGET_IS_SRGB_FORMAT: u32 = 16u;
 const COLOR_FLAG_HDR_PASSTHROUGH_UNCLIPPED: u32 = 32u;
+const COLOR_FLAG_CALIBRATED_SDR_LINEAR_BT2020: u32 = 64u;
+const COLOR_FLAG_GAMUT_INTENT_RELATIVE: u32 = 128u;
 
 const HLG_A: f32 = 0.17883277;
 const HLG_B: f32 = 0.28466892;
@@ -59,7 +61,7 @@ struct QuadColorUniforms {
     primaries_row1: vec4<f32>,
     primaries_row2: vec4<f32>,
     params_c: vec4<f32>,
-    _pad_color: vec4<f32>,
+    black_params: vec4<f32>,
 };
 
 struct HdrQuadUniforms {
@@ -109,7 +111,7 @@ fn vs_main(@builtin(vertex_index) vertex_index: u32) -> VertexOut {
     return out;
 }
 
-fn decode_sdr_eotf(rgb: vec3<f32>, mode: u32, power_gamma: f32) -> vec3<f32> {
+fn decode_sdr_eotf(rgb: vec3<f32>, mode: u32, power_gamma: f32, bt1886_k: f32) -> vec3<f32> {
     if (mode == 0u) {
         return vec3<f32>(
             decode_srgb_piecewise_scalar(rgb.r),
@@ -122,6 +124,14 @@ fn decode_sdr_eotf(rgb: vec3<f32>, mode: u32, power_gamma: f32) -> vec3<f32> {
     }
     if (mode == 2u) {
         return safe_pow_vec3(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.4));
+    }
+    if (mode == 4u) {
+        let k = clamp(bt1886_k, 0.0, 0.999999);
+        let lifted = max(
+            (1.0 - k) * clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)) + vec3<f32>(k),
+            vec3<f32>(0.0),
+        );
+        return safe_pow_vec3(lifted, vec3<f32>(2.4));
     }
     let g = clamp(power_gamma, 1.0, 10.0);
     return sign(rgb) * safe_pow_vec3(abs(rgb), vec3<f32>(g));
@@ -205,11 +215,29 @@ fn compute_coverage(local_pos: vec2<f32>, dpos_dx: vec2<f32>, dpos_dy: vec2<f32>
     return coverage;
 }
 
-fn map_path_a_linear(rgb_in: vec3<f32>, c: QuadColorUniforms) -> vec3<f32> {
-    var rgb = max(
-        mul_row_mat3(c.primaries_row0.xyz, c.primaries_row1.xyz, c.primaries_row2.xyz, rgb_in),
-        vec3<f32>(0.0),
+fn compress_negative_to_bt2020(
+    rgb: vec3<f32>,
+    scale: f32,
+    is_relative: bool,
+    unclipped: bool,
+) -> vec3<f32> {
+    if (min(rgb.r, min(rgb.g, rgb.b)) >= 0.0) {
+        return rgb;
+    }
+    let safe_scale = max(scale, 1e-4);
+    let mapped = compress_bt2020_to_gamut(
+        rgb / safe_scale,
+        vec3<f32>(1.0, 0.0, 0.0),
+        vec3<f32>(0.0, 1.0, 0.0),
+        vec3<f32>(0.0, 0.0, 1.0),
+        is_relative,
+        unclipped,
     );
+    return mapped * safe_scale;
+}
+
+fn map_path_a_linear(rgb_in: vec3<f32>, c: QuadColorUniforms) -> vec3<f32> {
+    var rgb = mul_row_mat3(c.primaries_row0.xyz, c.primaries_row1.xyz, c.primaries_row2.xyz, rgb_in);
     var y_2020 = clamp(dot(rgb, BT2020_LUMA), 0.0, 1.0);
     let contrast = c.params_a.z;
     if (c.input_kind == INPUT_KIND_SDR && contrast != 1.0 && y_2020 > 1e-6) {
@@ -219,15 +247,22 @@ fn map_path_a_linear(rgb_in: vec3<f32>, c: QuadColorUniforms) -> vec3<f32> {
             p * safe_pow_f32(y_2020 / p, contrast),
             y_2020 <= p,
         );
-        rgb = clamp(rgb * (y_adj / y_2020), vec3<f32>(0.0), vec3<f32>(1.0));
+        rgb = rgb * (y_adj / y_2020);
         y_2020 = y_adj;
     }
     if (c.params_a.w != 1.0) {
-        rgb = max(mix(vec3<f32>(y_2020), rgb, c.params_a.w), vec3<f32>(0.0));
+        rgb = mix(vec3<f32>(y_2020), rgb, c.params_a.w);
     }
-    if ((c.color_flags & COLOR_FLAG_OUTPUT_IS_SDR) != 0u) {
+    let output_is_sdr = (c.color_flags & COLOR_FLAG_OUTPUT_IS_SDR) != 0u;
+    let calibrated_sdr_linear = (c.color_flags & COLOR_FLAG_CALIBRATED_SDR_LINEAR_BT2020) != 0u;
+    let is_relative = (c.color_flags & COLOR_FLAG_GAMUT_INTENT_RELATIVE) != 0u;
+    if (output_is_sdr) {
+        if (calibrated_sdr_linear) {
+            return compress_negative_to_bt2020(rgb, 1.0, is_relative, false);
+        }
         return rgb;
     }
+    rgb = compress_negative_to_bt2020(rgb, 1.0, is_relative, false);
     let sdr_white = max(c.params_a.x, 1e-4);
     if (c.input_kind == INPUT_KIND_DESKTOP_CHROME_SDR || c.tone_map_mode == 0u) {
         return rgb * sdr_white;
@@ -250,14 +285,12 @@ fn map_path_a_linear(rgb_in: vec3<f32>, c: QuadColorUniforms) -> vec3<f32> {
 }
 
 fn map_path_b_linear(rgb_in: vec3<f32>, c: QuadColorUniforms) -> vec3<f32> {
-    var rgb = max(
-        mul_row_mat3(c.primaries_row0.xyz, c.primaries_row1.xyz, c.primaries_row2.xyz, rgb_in),
-        vec3<f32>(0.0),
-    );
+    var rgb = mul_row_mat3(c.primaries_row0.xyz, c.primaries_row1.xyz, c.primaries_row2.xyz, rgb_in);
     let target_peak = max(c.params_b.z, 1e-4);
-    if (c.input_kind == INPUT_KIND_HLG) {
+    let is_hlg = c.input_kind == INPUT_KIND_HLG;
+    if (is_hlg) {
         let l_w = max(target_peak, 1.0);
-        let gamma_hlg = 1.2 * pow(1.111, log2(max(l_w, 50.0) / 1000.0));
+        let gamma_hlg = 1.2 + 0.42 * log2(max(l_w, 50.0) / 1000.0) * 0.3010299956639812;
         let y_s = dot(rgb, BT2020_LUMA);
         rgb = select(
             vec3<f32>(0.0),
@@ -268,9 +301,11 @@ fn map_path_b_linear(rgb_in: vec3<f32>, c: QuadColorUniforms) -> vec3<f32> {
     // Step B2: exposure trim before tone mapping.
     rgb = rgb * c.params_a.x;
 
-    // Step B3: tone mapping on maxRGB.
+    // Step B3: tone mapping on maxRGB (HLG bypasses E3 because pre-OETF^-1 lift anchors L_B).
     if (c.tone_map_mode == 1u) {
-        rgb = bt2390_eetf_rgb(rgb, c.params_b.y, target_peak);
+        let src_min = select(c.black_params.x, 0.0, is_hlg);
+        let tgt_min = select(c.black_params.y, 0.0, is_hlg);
+        rgb = bt2390_eetf_rgb_with_black(rgb, src_min, c.params_b.y, tgt_min, target_peak);
     } else if (c.tone_map_mode == 2u) {
         let l_metric = max(rgb.r, max(rgb.g, rgb.b));
         let knee = clamp(c.params_a.z, 0.50, 0.95) * target_peak;
@@ -284,22 +319,35 @@ fn map_path_b_linear(rgb_in: vec3<f32>, c: QuadColorUniforms) -> vec3<f32> {
         rgb = min(rgb, vec3<f32>(target_peak));
     }
 
-    // Step B4: perceptual PQ black-floor & midtone gamma trim.
+    let is_relative = (c.color_flags & COLOR_FLAG_GAMUT_INTENT_RELATIVE) != 0u;
+    let unclipped = (c.color_flags & COLOR_FLAG_HDR_PASSTHROUGH_UNCLIPPED) != 0u;
+    let output_is_sdr = (c.color_flags & COLOR_FLAG_OUTPUT_IS_SDR) != 0u;
+    let calibrated_sdr_linear = (c.color_flags & COLOR_FLAG_CALIBRATED_SDR_LINEAR_BT2020) != 0u;
+
+    // Step B4: perceptual PQ black-floor & uniform maxRGB midtone gamma trim.
     let black_off = c.params_b.x;
     let midtone_gamma = c.params_a.y;
-    if (black_off != 0.0 || midtone_gamma != 1.0) {
+    let has_b4 = black_off != 0.0 || midtone_gamma != 1.0;
+    let compress_scale = select(target_peak, max(c.params_c.x, 80.0), output_is_sdr && calibrated_sdr_linear);
+    if (has_b4 || !output_is_sdr || calibrated_sdr_linear) {
+        rgb = compress_negative_to_bt2020(rgb, compress_scale, is_relative, unclipped);
+    }
+    if (has_b4) {
         let target_peak_pq = max(linear_to_pq_scalar(target_peak / PQ_MAX_NITS), 1e-4);
-        let unclipped = (c.color_flags & COLOR_FLAG_HDR_PASSTHROUGH_UNCLIPPED) != 0u;
         let upper_pq = select(target_peak_pq, 1.0, unclipped);
+        let denom = max(1.0 + black_off / target_peak_pq, 1e-4);
         var pq_rgb = linear_to_pq_vec3(clamp(rgb, vec3<f32>(0.0), vec3<f32>(PQ_MAX_NITS)) / PQ_MAX_NITS);
         pq_rgb = clamp(
-            (pq_rgb + vec3<f32>(black_off)) / (1.0 + black_off / target_peak_pq),
+            (pq_rgb + vec3<f32>(black_off)) / denom,
             vec3<f32>(0.0),
             vec3<f32>(upper_pq),
         );
-        let norm_pq = clamp(pq_rgb / target_peak_pq, vec3<f32>(0.0), vec3<f32>(1.0));
-        let gamma_pq = target_peak_pq * safe_pow_vec3(norm_pq, vec3<f32>(midtone_gamma));
-        pq_rgb = select(pq_rgb, gamma_pq, pq_rgb <= vec3<f32>(target_peak_pq));
+        let max_pq = max(pq_rgb.r, max(pq_rgb.g, pq_rgb.b));
+        if (midtone_gamma != 1.0 && max_pq > 1e-6 && max_pq <= target_peak_pq) {
+            let norm_pq = clamp(max_pq / target_peak_pq, 0.0, 1.0);
+            let new_max_pq = target_peak_pq * safe_pow_f32(norm_pq, midtone_gamma);
+            pq_rgb = clamp(pq_rgb * (new_max_pq / max_pq), vec3<f32>(0.0), vec3<f32>(upper_pq));
+        }
         rgb = pq_to_linear_vec3(min(pq_rgb, vec3<f32>(1.0))) * PQ_MAX_NITS;
     }
 
@@ -337,13 +385,15 @@ fn decode_eotf_stage(
         if (c.input_kind == INPUT_KIND_SDR && alpha_mode != 1u && b != 0.0) {
             rgb = clamp((rgb + vec3<f32>(b)) / (1.0 + b), vec3<f32>(0.0), vec3<f32>(1.0));
         }
-        return decode_sdr_eotf(rgb, c.sdr_eotf_mode, c.params_a.y);
+        return decode_sdr_eotf(rgb, c.sdr_eotf_mode, c.params_a.y, c.params_c.w);
     }
     if (c.input_kind == INPUT_KIND_PQ) {
         return pq_to_linear_vec3(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0))) * PQ_MAX_NITS;
     }
     if (c.input_kind == INPUT_KIND_HLG) {
-        return hlg_inverse_oetf_vec3(rgb);
+        let hlg_beta = clamp(c.black_params.z, 0.0, 1.0);
+        let lifted = max((1.0 - hlg_beta) * rgb + vec3<f32>(hlg_beta), vec3<f32>(0.0));
+        return hlg_inverse_oetf_vec3(lifted);
     }
     return rgb * c.params_b.w;
 }
@@ -521,9 +571,13 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     // Deferred electrical black-floor trim for optically premultiplied SDR inputs.
     if (c.input_kind == INPUT_KIND_SDR && alpha_mode == 1u && c.params_b.x != 0.0) {
         let b = c.params_b.x;
+        let k = clamp(c.params_c.w, 0.0, 0.999999);
         var e = encode_sdr_oetf(rgb, c.sdr_eotf_mode, c.params_a.y);
+        if (c.sdr_eotf_mode == 4u && k > 0.0) {
+            e = clamp((e - vec3<f32>(k)) / (1.0 - k), vec3<f32>(0.0), vec3<f32>(1.0));
+        }
         e = clamp((e + vec3<f32>(b)) / (1.0 + b), vec3<f32>(0.0), vec3<f32>(1.0));
-        rgb = decode_sdr_eotf(e, c.sdr_eotf_mode, c.params_a.y);
+        rgb = decode_sdr_eotf(e, c.sdr_eotf_mode, c.params_a.y, c.params_c.w);
     }
 
     // Stage 6a: Linear-light mapping.
@@ -534,15 +588,25 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         out_rgb = map_path_b_linear(rgb, c);
     }
 
-    // Stage 6b: Shared SDR-output tail (exact SrgbPiecewise matching SdrFast).
+    // Stage 6b: Shared SDR-output tail (skipped in calibrated linear BT.2020 inter-pass mode).
     let output_is_sdr = (c.color_flags & COLOR_FLAG_OUTPUT_IS_SDR) != 0u;
     if (output_is_sdr) {
         if (!is_path_a) {
             out_rgb = out_rgb / max(c.params_c.x, 80.0);
         }
-        out_rgb = bt2020_to_rec709_clamped(out_rgb);
-        if ((c.color_flags & COLOR_FLAG_TARGET_IS_SRGB_FORMAT) == 0u) {
-            out_rgb = encode_sdr_oetf(out_rgb, 0u, 2.2);
+        if ((c.color_flags & COLOR_FLAG_CALIBRATED_SDR_LINEAR_BT2020) == 0u) {
+            let is_relative = (c.color_flags & COLOR_FLAG_GAMUT_INTENT_RELATIVE) != 0u;
+            out_rgb = compress_bt2020_to_gamut(
+                out_rgb,
+                BT2020_TO_REC709_R0,
+                BT2020_TO_REC709_R1,
+                BT2020_TO_REC709_R2,
+                is_relative,
+                false,
+            );
+            if ((c.color_flags & COLOR_FLAG_TARGET_IS_SRGB_FORMAT) == 0u) {
+                out_rgb = encode_sdr_oetf(out_rgb, 0u, 2.2);
+            }
         }
     }
 
