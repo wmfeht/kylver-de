@@ -27,9 +27,18 @@ use crate::{
     state::ClientState,
 };
 
+mod target;
+
 pub(super) enum HeadlessControl {
     KeyChord(KeyChord),
     KeyEvent(u32, KeyState),
+    TargetKeys {
+        window: WindowId,
+        revision: u64,
+        dry_run: bool,
+        keys: Vec<(u32, bool)>,
+        reply: mpsc::Sender<bool>,
+    },
     PointerMotion(f64, f64),
     PointerButton(u32, ButtonState),
     PointerAxis(f64, f64),
@@ -340,6 +349,15 @@ impl LoopData {
             }
             HeadlessControl::KeyEvent(evdev_code, key_state) => {
                 self.key_event(evdev_code, key_state);
+            }
+            HeadlessControl::TargetKeys {
+                window,
+                revision,
+                dry_run,
+                keys,
+                reply,
+            } => {
+                let _ = reply.send(self.target_keys(window, revision, dry_run, &keys));
             }
             HeadlessControl::QuerySnapshot { reply } => {
                 let _ = reply.send(self.state.compositor_snapshot());
