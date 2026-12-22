@@ -2,6 +2,7 @@
 
 mod client;
 mod command;
+mod input;
 mod observation;
 
 use std::collections::HashMap;
@@ -202,8 +203,34 @@ impl Isolated {
         match op {
             Op::DesktopSnapshot | Op::UiWait => self.inspect(op, args),
             Op::DesktopManage | Op::WindowManage => self.manage(op, args),
+            Op::InputPerform => self.input(args, None),
             _ => Err(Code::Unsupported),
         }
+    }
+
+    fn with_history(
+        &mut self,
+        op: Op,
+        args: Value,
+        run: impl FnOnce(&mut Self, &Value) -> Response,
+    ) -> Response {
+        let id = args["request_id"].as_str().ok_or(Code::InvalidArgument)?;
+        if id.is_empty() || id.len() > 128 {
+            return Err(Code::InvalidArgument);
+        }
+        if let Some((prior_op, prior_args, result)) = self.history.get(id) {
+            if *prior_op != op || *prior_args != args {
+                return Err(Code::RequestConflict);
+            }
+            return result.clone();
+        }
+        if self.history.len() >= 256 {
+            return Err(Code::Unavailable);
+        }
+        let result = run(self, &args);
+        self.history
+            .insert(id.to_owned(), (op, args, result.clone()));
+        result
     }
 
     fn inspect(&mut self, op: Op, mut args: Value) -> Response {

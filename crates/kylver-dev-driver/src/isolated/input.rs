@@ -1,0 +1,415 @@
+// SPDX-License-Identifier: MIT
+
+use std::io::{self, BufReader, Read};
+use std::os::fd::AsFd;
+use std::process::Child;
+use std::time::{Duration, Instant};
+
+use kylver_protocol::automation::{
+    Environment, OutcomeStrength, Request, TargetRef,
+    command::{After, Command, Event, Input, KeyAction, Mutation, Recipient, Route},
+    read_frame, write_frame,
+};
+use kylver_protocol::ipc::{CompositorSnapshot, SceneTarget};
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use super::{Code, Isolated, Op, Response};
+
+type Tap = (u32, bool);
+const MAX_TAPS: usize = 256;
+
+fn printable(byte: u8) -> Result<Tap, Code> {
+    const ROWS: [(u32, &[u8], &[u8]); 5] = [
+        (2, b"1234567890-=", b"!@#$%^&*()_+"),
+        (16, b"qwertyuiop[]", b"QWERTYUIOP{}"),
+        (30, b"asdfghjkl;'`", b"ASDFGHJKL:\"~"),
+        (43, b"\\zxcvbnm,./", b"|ZXCVBNM<>?"),
+        (57, b" ", b""),
+    ];
+    for (start, plain, shifted) in ROWS {
+        for (row, shift) in [(plain, false), (shifted, true)] {
+            if let Some(index) = row.iter().position(|&ch| ch == byte) {
+                return Ok((start + index as u32, shift));
+            }
+        }
+    }
+    Err(Code::Unsupported)
+}
+
+fn taps(events: &[Event]) -> Result<Vec<Tap>, Code> {
+    let mut keys = Vec::new();
+    for (index, event) in events.iter().enumerate() {
+        match event {
+            Event::Text { text } => {
+                if keys.len() + text.len() > MAX_TAPS {
+                    return Err(Code::InvalidArgument);
+                }
+                for byte in text.bytes() {
+                    keys.push(printable(byte)?);
+                }
+            }
+            Event::Key {
+                key,
+                mods,
+                action: None | Some(KeyAction::Press),
+            } if mods.is_empty() => {
+                let code = match key.as_str() {
+                    "Backspace" => 14,
+                    "Enter" => 28,
+                    "Escape" => 1,
+                    _ => return Err(Code::Unsupported),
+                };
+                if keys.len() == MAX_TAPS || (code != 14 && index + 1 != events.len()) {
+                    return Err(Code::InvalidArgument);
+                }
+                keys.push((code, false));
+            }
+            _ => return Err(Code::Unsupported),
+        }
+    }
+    Ok(keys)
+}
+
+fn decode(args: &Value) -> Result<Mutation<Input>, Code> {
+    let request = Request {
+        id: 0.into(),
+        op: Op::InputPerform,
+        args: args.as_object().ok_or(Code::InvalidArgument)?.clone(),
+    };
+    let typed = request.decode(Environment::Isolated, OutcomeStrength::Accepted)?;
+    let Command::InputPerform(cmd) = typed.command else {
+        return Err(Code::InvalidArgument);
+    };
+    if cmd.operation.route == Some(Route::Compositor)
+        || !matches!(cmd.observe_after, After::None | After::Desktop)
+        || cmd.until.is_some()
+        || cmd.observation.is_some()
+        || cmd.timeout_ms.is_some()
+    {
+        return Err(Code::Unsupported);
+    }
+    Ok(cmd)
+}
+
+fn guard(scene: &CompositorSnapshot, id: u64, revision: Option<u64>) -> Result<(), Code> {
+    if revision.is_some_and(|r| r != scene.structural_revision) {
+        return Err(Code::StaleTarget);
+    }
+    let window = scene
+        .windows
+        .iter()
+        .find(|w| w.id == id)
+        .ok_or(Code::StaleTarget)?;
+    let recipient = Some(SceneTarget::Window { window_id: id });
+    if scene.locked
+        || scene.overview.as_ref().is_some_and(|o| o.active)
+        || (scene.blocking_modal.is_some() && scene.blocking_modal != recipient)
+    {
+        return Err(Code::Blocked);
+    }
+    if scene.settling
+        || window.settling
+        || window.stashed
+        || !window.focused
+        || scene.focused_window_id != Some(id)
+        || scene.keyboard_owner != recipient
+    {
+        return Err(Code::Blocked);
+    }
+    Ok(())
+}
+
+impl Isolated {
+    pub(super) fn input(&mut self, args: Value, app: Option<u64>) -> Response {
+        self.require("foreground_input")?;
+        let window = app.ok_or(Code::Denied)?;
+        self.with_history(Op::InputPerform, args, |session, args| {
+            let cmd = decode(args)?;
+            session.type_input(window, cmd)
+        })
+    }
+
+    fn type_input(&mut self, window: u64, cmd: Mutation<Input>) -> Response {
+        if cmd.observe_after == After::Desktop {
+            self.require("inspect")?;
+        }
+        let input = cmd.operation;
+        let Recipient::Control(TargetRef::Bound { target }) = input.recipient else {
+            return Err(Code::Unsupported);
+        };
+        if self.refs.resolve_window(&self.id, &target)? != window {
+            return Err(Code::Denied);
+        }
+        if input.expect_focus.is_some_and(|name| name != target) {
+            return Err(Code::Blocked);
+        }
+        let keys = taps(&input.events)?;
+        let scene = self.snapshot()?;
+        guard(&scene, window, input.expected_revision)?;
+        let dry_run = self.dry_run || cmd.dry_run;
+        let batch = Batch {
+            window,
+            revision: scene.structural_revision,
+            dry_run,
+            keys,
+        };
+        let status = match submit(&mut self.child, &batch)? {
+            Some(Answer::Blocked {}) => return Err(Code::Blocked),
+            Some(Answer::Accepted {}) if dry_run => "rehearsed",
+            Some(Answer::Accepted {}) => "accepted",
+            None => return Ok(json!({"request_id":cmd.request_id,"status":"unknown"})),
+        };
+        let mut result = json!({"request_id":cmd.request_id, "ref":target, "status":status,"delivered":!dry_run});
+        if cmd.observe_after == After::Desktop {
+            match self.snapshot().and_then(|s| self.observation(&s)) {
+                Ok(observation) => result["observation"] = observation,
+                Err(code) => result["observation_error"] = json!({"code":code}),
+            }
+        }
+        Ok(result)
+    }
+}
+
+#[derive(Serialize)]
+struct Batch {
+    window: u64,
+    revision: u64,
+    dry_run: bool,
+    keys: Vec<Tap>,
+}
+
+#[derive(Debug, PartialEq, Deserialize)]
+#[serde(tag = "status", rename_all = "lowercase", deny_unknown_fields)]
+enum Answer {
+    Accepted {},
+    Blocked {},
+}
+
+fn ready(fd: &impl AsFd, event: PollFlags, deadline: Instant) -> io::Result<()> {
+    let remaining = deadline
+        .checked_duration_since(Instant::now())
+        .ok_or(io::ErrorKind::TimedOut)?;
+    let timeout = Timespec::try_from(remaining).map_err(|_| io::ErrorKind::TimedOut)?;
+    let mut fds = [PollFd::new(fd, event)];
+    if poll(&mut fds, Some(&timeout))? == 0 {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
+    if !fds[0].revents().contains(event) {
+        return Err(io::ErrorKind::BrokenPipe.into());
+    }
+    Ok(())
+}
+
+struct Timed<R>(R, Instant);
+
+impl<R: Read + AsFd> Read for Timed<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        ready(&self.0, PollFlags::IN, self.1)?;
+        self.0.read(buf)
+    }
+}
+
+fn submit(child: &mut Child, batch: &Batch) -> Result<Option<Answer>, Code> {
+    let mut tx = child.stdin.take().ok_or(Code::Unavailable)?;
+    let rx = child.stdout.take().ok_or(Code::Unavailable)?;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    ready(&tx, PollFlags::OUT, deadline).map_err(|_| Code::Unavailable)?;
+    // One writer, with a frame bounded to Linux PIPE_BUF. Retire both ends on any
+    // uncertain reply so a delayed response cannot acknowledge the next request.
+    if write_frame(&mut tx, batch, 4096).is_err() {
+        return Ok(None);
+    }
+    let mut reader = BufReader::new(Timed(rx, deadline));
+    let Ok(Some(answer)) = read_frame(&mut reader, 128) else {
+        return Ok(None);
+    };
+    if !reader.buffer().is_empty() || Instant::now() >= deadline {
+        return Ok(None);
+    }
+    child.stdin = Some(tx);
+    child.stdout = Some(reader.into_inner().0);
+    Ok(Some(answer))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kylver_protocol::ipc::{OverviewSnapshot, WindowSummary};
+    use std::os::unix::net::UnixStream;
+    use std::process::{Command as Process, Stdio};
+
+    fn keys(events: Value) -> Result<Vec<Tap>, Code> {
+        let cmd = decode(&json!({"ref":"w1","request_id":"input","events":events}))?;
+        taps(&cmd.operation.events)
+    }
+
+    #[test]
+    fn printable_us_keys_and_explicit_taps() {
+        let all: std::collections::HashSet<_> = (32..=126)
+            .map(|byte| printable(byte).expect("printable ASCII"))
+            .collect();
+        assert_eq!(all.len(), 95);
+        assert_eq!(
+            keys(json!([{"text":"Az 4!?"},{"key":"Backspace","action":"press"},{"key":"Enter"}]))
+                .expect("US text and editing keys"),
+            [
+                (30, true),
+                (44, false),
+                (57, false),
+                (5, false),
+                (2, true),
+                (53, true),
+                (14, false),
+                (28, false)
+            ]
+        );
+        assert_eq!(
+            keys(json!([{"key":"Escape"}])).expect("escape key"),
+            [(1, false)]
+        );
+        assert_eq!(
+            keys(json!([{"text":"x".repeat(255)},{"key":"Enter"}]))
+                .expect("maximum tap count")
+                .len(),
+            256
+        );
+    }
+
+    #[test]
+    fn reject_invalid_tails_before_submission() {
+        for tail in [
+            json!({"key":"Enter","mods":["ctrl"]}),
+            json!({"key":"Escape","action":"down"}),
+            json!({"key":"Tab"}),
+            json!({"text":"é"}),
+            json!({"text":"\t"}),
+            json!({"click":true}),
+            json!({"text":"x".repeat(256)}),
+            json!({"text":"ok","extra":true}),
+        ] {
+            assert!(keys(json!([{"text":"ok"},tail])).is_err(), "{tail}");
+        }
+        for key in ["Enter", "Escape"] {
+            assert_eq!(
+                keys(json!([{"key":key},{"text":"rest"}])),
+                Err(Code::InvalidArgument)
+            );
+        }
+        assert_eq!(
+            keys(json!([{"text":"x".repeat(256)},{"key":"Enter"}])),
+            Err(Code::InvalidArgument)
+        );
+    }
+
+    #[test]
+    fn input_options_are_strict_and_only_accept_delivery() {
+        let mut args = json!({"ref":"w1","request_id":"id", "expected_revision":1,"expect_focus":"w1",
+           "route":"target","observe_after":"desktop","events":[{"text":"hello"}],"require_strength":"accepted"});
+        assert!(decode(&args).is_ok());
+        for (option, value) in [
+            ("require_strength", json!("committed")),
+            ("unknown", Value::Null),
+            ("timeout_ms", json!(200)),
+            ("observation", json!({"depth":2})),
+            ("route", json!("compositor")),
+            ("observe_after", json!("ui")),
+            ("capture", json!("c1")),
+        ] {
+            let mut bad = args.clone();
+            bad[option] = value;
+            assert!(decode(&bad).is_err(), "{bad}");
+        }
+        args["events"] = json!([]);
+        assert!(decode(&args).is_err());
+    }
+
+    #[test]
+    fn guard_matches_a_settled_focused_window_and_keyboard_owner() {
+        let scene = CompositorSnapshot {
+            keyboard_owner: Some(SceneTarget::Window { window_id: 11 }),
+            windows: vec![WindowSummary {
+                id: 11,
+                focused: true,
+                ..Default::default()
+            }],
+            focused_window_id: Some(11),
+            structural_revision: 42,
+            ..Default::default()
+        };
+        assert_eq!(guard(&scene, 11, Some(42)), Ok(()));
+        assert_eq!(guard(&scene, 12, None), Err(Code::StaleTarget));
+        assert_eq!(guard(&scene, 11, Some(41)), Err(Code::StaleTarget));
+        let mut modal = scene.clone();
+        modal.blocking_modal = scene.keyboard_owner.clone();
+        assert_eq!(guard(&modal, 11, None), Ok(()));
+        let block = |change: fn(&mut CompositorSnapshot)| {
+            let mut altered = scene.clone();
+            change(&mut altered);
+            assert_eq!(guard(&altered, 11, None), Err(Code::Blocked));
+        };
+        block(|s| s.keyboard_owner = Some(SceneTarget::Window { window_id: 12 }));
+        block(|s| s.focused_window_id = None);
+        block(|s| s.blocking_modal = Some(SceneTarget::Protected));
+        block(|s| s.blocking_modal = Some(SceneTarget::Window { window_id: 12 }));
+        block(|s| s.windows[0].focused = false);
+        block(|s| s.windows[0].stashed = true);
+        block(|s| s.windows[0].settling = true);
+        block(|s| s.locked = true);
+        block(|s| s.settling = true);
+        block(|s| {
+            s.overview = Some(OverviewSnapshot {
+                active: true,
+                ..Default::default()
+            })
+        });
+    }
+
+    #[test]
+    fn input_pipe_reuses_only_complete_acknowledgements() {
+        let mut child = Process::new("/bin/sh")
+            .args([
+                "-c",
+                r#"for status in accepted blocked invalid; do
+                read -r req || exit 1
+                [ "$req" = '{"window":7,"revision":2,"dry_run":true,"keys":[[30,true]]}' ] || exit 2
+                printf '{"status":"%s"}\n' "$status"
+            done"#,
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("mock host");
+        let batch = Batch {
+            window: 7,
+            revision: 2,
+            dry_run: true,
+            keys: vec![(30, true)],
+        };
+        let results = (0..4)
+            .map(|_| submit(&mut child, &batch))
+            .collect::<Vec<_>>();
+        assert!(child.wait().expect("mock status").success());
+        assert_eq!(
+            results,
+            [
+                Ok(Some(Answer::Accepted {})),
+                Ok(Some(Answer::Blocked {})),
+                Ok(None),
+                Err(Code::Unavailable)
+            ]
+        );
+    }
+
+    #[test]
+    fn incomplete_reply_stops_at_the_deadline() {
+        let (rx, mut tx) = UnixStream::pair().expect("test socket pair");
+        std::io::Write::write_all(&mut tx, b"{").expect("partial response");
+        let mut reader = BufReader::new(Timed(rx, Instant::now() + Duration::from_millis(10)));
+        assert!(matches!(
+            read_frame::<Answer>(&mut reader,128),
+            Err(kylver_protocol::automation::FrameError::Io(err)) if err.kind()==io::ErrorKind::TimedOut
+        ));
+    }
+}
