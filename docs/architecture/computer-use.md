@@ -374,6 +374,10 @@ mise run test -- -- panel::tests
 
 The first check commits the offline Rune bar through Wayland and calls the broker library in the same process. All four queries report the same frame and semantic revision. Inspection and exact-name lookup return the same opaque Bluetooth button reference. The broker library denies another scope. A new frame revokes the compositor watch during a second wait, and the inspection retry is denied. The second check uses a private scene socket to verify that even an empty result spends one grant use and a replacement grant cannot reopen the view.
 
+`mise run test-panel-inspection` builds the matching shell and runs three opt-in tests. The headless compositor and broker library share the test process. They launch `kylver-shell --no-watchers` as a separate child. The tests exercise the bundled bar and a [privacy fixture](../../tests/fixtures/panel-inspection/fixture.inspection/init.luau). Exact lookup finds **Check panel** while both the plain and password fields stay redacted. Shell exit interrupts a wait and the replacement shell needs a new lease.
+
+The compositor sends the v12 `observe_panel` event over the inherited Wayland socket with the surface ID and a one-use Unix datagram socket. The offline shell checks that both sockets belong to its direct parent under the same UID. It sends one redacted tree of at most 128 KiB after `frame_done` acknowledges a fresh frame. The compositor checks the lease, shell generation, surface, frame, geometry and scale before forwarding the tree over the authenticated `.broker.scene` connection. The handshake allows at most one second. A busy panel, a v11 manager or a failed check yields no tree. There is no fallback to the ordinary control socket or the current desktop.
+
 | Query | Behavior for one committed frame |
 | --- | --- |
 | `desktop.snapshot` | Returns panel geometry, scale and a cursor. Only this snapshot cursor works with `changes_since`, which returns `unchanged`. Other cursors return `cursor_expired`. |
@@ -383,13 +387,13 @@ The first check commits the offline Rune bar through Wayland and calls the broke
 
 The driver caps a tree at 512 nodes, depth 32 and 512 bytes per name. It redacts input and secure element names and hides their descendants. The pinned Rune version reserves the low 16 accessibility ID bits for subnodes. The driver uses the remaining bits to check the owning element and redacts unknown owners. Replies omit values and test keys and advertise no actions.
 
-The driver tracks its own `semantic_revision` because Rune keeps its revision internal. Consecutive observations of the same surface retain the revision when the redacted tree, size and scale match. A change or skipped frame advances it. The broker assigns an opaque `frame_id` to the view. These checks establish a commit only. Physical presentation and delivery from a separate shell process remain unverified.
+The driver tracks its own `semantic_revision` because Rune keeps its revision internal. Consecutive observations of the same surface retain the revision when the redacted tree, size and scale match. A change or skipped frame advances it. The broker assigns an opaque `frame_id` to the view. These tests verify a compositor commit. Physical presentation remains unverified.
 
 ## Live release boundary
 
 The broker checks compositor readiness over a separate Unix socket beside the control socket with the suffix `.broker`. Both peers verify the UID, executable path and file identity. The compositor only sends a fixed readiness marker when it has a compatible trusted shell and capture is unblocked. The doctor field `compositor_ready` records this check. It carries no grant or scene data.
 
-A separate authenticated `.broker.scene` channel can return one panel's geometry and frame metadata under a revocable lease. Only tests can issue a lease. Shell manager v11 also supports sealed JSON arguments up to 4 MiB via `shell_command_fd`. A v10 manager retains panel protection and accepts inline commands. Large commands fail immediately with that peer.
+Only tests can issue the revocable `.broker.scene` lease for panel metadata or a redacted control tree. Shell manager v11 also supports sealed JSON arguments up to 4 MiB via `shell_command_fd`. A v10 manager retains panel protection and accepts inline commands. Large commands fail immediately with that peer.
 
 While a test panel lease or debug activity watch is active, the nested and DRM input paths intercept physical Super+Escape before dispatching shortcuts. This closes pending scene requests and revokes any active watch. When automation is inactive, the chord follows normal keyboard routing. Session pause, keyboard or pointer removal on DRM and nested focus loss also cancel scene access.
 
