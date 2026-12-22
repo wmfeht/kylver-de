@@ -4,6 +4,7 @@
 //! and two-stage `f32` sanitization shared across all workspace crates without pulling
 //! `kylver-core` into `kylver-protocol`, `kylver-shell-core`, `kylver-settings`, or `kylverctl`.
 
+mod calibration;
 mod patches;
 mod presets;
 mod rules;
@@ -15,6 +16,11 @@ mod tests;
 
 use serde::{Deserialize, Serialize};
 
+pub use self::calibration::{
+    CalibrationPatch, CalibrationPatchCategory, CalibrationPatchPreset, CalibrationPresetKind,
+    CalibrationTargetMode, DEFAULT_PATCH_WINDOW_AREA_FRACTION, builtin_calibration_presets,
+    calibration_preset_by_slug, calibration_presets_for, default_calibration_preset,
+};
 pub use self::patches::{
     CaptureHdrPatch, HdrContentPatch, HdrPatchField, OutputHdrPatch, OutputPatchField,
     SdrPatchField, SdrToHdrPatch, diff_hdr_config, diff_sdr_config,
@@ -28,15 +34,16 @@ pub use self::sanitize::{
     validate_window_rule,
 };
 pub use self::types::{
-    CaptureHdrConfig, ClearableF32, DEFAULT_CUSTOM_GAMMA, DEFAULT_DISPLAY_MAX_FALL_NITS,
+    BT1886_MIN_SPAN_NITS, CaptureHdrConfig, ClearableF32, DEFAULT_BT1886_MAX_LUM_NITS,
+    DEFAULT_BT1886_MIN_LUM_NITS, DEFAULT_CUSTOM_GAMMA, DEFAULT_DISPLAY_MAX_FALL_NITS,
     DEFAULT_DISPLAY_MIN_NITS, DEFAULT_DISPLAY_PEAK_NITS, DEFAULT_GAMUT_EXPANSION,
     DEFAULT_ITM_PEAK_NITS, DEFAULT_ITM_STRENGTH, DEFAULT_ROLLOFF_KNEE, DEFAULT_SDR_WHITE_NITS,
     HdrContentConfig, HdrMetadataMode, InverseToneMapMode, MAX_BLACK_LEVEL_OFFSET,
-    MAX_CUSTOM_GAMMA, MAX_DESKTOP_SDR_WHITE_NITS, MAX_DISPLAY_MIN_NITS, MAX_EXPOSURE_EV,
-    MAX_GLOBAL_HDR_SCALE, MAX_HDR_PEAK_NITS, MAX_MAX_FALL_NITS, MAX_MIDTONE_GAMMA,
+    MAX_CALIBRATION_DE2000, MAX_CUSTOM_GAMMA, MAX_DESKTOP_SDR_WHITE_NITS, MAX_DISPLAY_MIN_NITS,
+    MAX_EXPOSURE_EV, MAX_GLOBAL_HDR_SCALE, MAX_HDR_PEAK_NITS, MAX_MAX_FALL_NITS, MAX_MIDTONE_GAMMA,
     MAX_ROLLOFF_KNEE, MAX_SATURATION, MAX_SDR_CONTRAST, MAX_SDR_WHITE_NITS, MIN_BLACK_LEVEL_OFFSET,
-    MIN_CUSTOM_GAMMA, MIN_DESKTOP_SDR_WHITE_NITS, MIN_DISPLAY_MIN_NITS, MIN_EXPOSURE_EV,
-    MIN_GLOBAL_HDR_SCALE, MIN_HDR_PEAK_NITS, MIN_MAX_FALL_NITS, MIN_MIDTONE_GAMMA,
+    MIN_CALIBRATION_PEAK_NITS, MIN_CUSTOM_GAMMA, MIN_DESKTOP_SDR_WHITE_NITS, MIN_DISPLAY_MIN_NITS,
+    MIN_EXPOSURE_EV, MIN_GLOBAL_HDR_SCALE, MIN_HDR_PEAK_NITS, MIN_MAX_FALL_NITS, MIN_MIDTONE_GAMMA,
     MIN_ROLLOFF_KNEE, MIN_SATURATION, MIN_SDR_CONTRAST, MIN_SDR_WHITE_NITS, OutputBpc,
     OutputHdrConfig, RecordingColorMode, ScreenshotColorMode, SdrEotfMode, SdrGamutMapping,
     SdrToHdrConfig, SurfaceColorOverride, ToneMapOperator, deserialize_present_clearable_f32,

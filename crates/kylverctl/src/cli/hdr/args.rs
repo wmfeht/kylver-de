@@ -496,6 +496,7 @@ impl HdrOutputSetArgs {
             sdr_defaults: self.sdr.to_patch(),
             hdr_defaults: self.hdr.to_patch(),
             clear_fields: Vec::new(),
+            ..OutputHdrPatch::default()
         };
         for target in &self.clear {
             match *target {

@@ -85,6 +85,9 @@ impl CursorHdrEncoding {
             SdrEotfMode::SrgbPiecewise => (0, 0),
             SdrEotfMode::Gamma22 => (1, 0),
             SdrEotfMode::Gamma24 => (2, 0),
+            SdrEotfMode::Bt1886 { min_lum, max_lum } => {
+                (4, min_lum.to_bits() ^ max_lum.to_bits().rotate_left(16))
+            }
             SdrEotfMode::Custom { gamma } => (3, gamma.to_bits()),
         };
         CursorHdrUploadKey {

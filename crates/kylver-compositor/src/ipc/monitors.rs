@@ -218,18 +218,24 @@ pub(super) fn hdr(state: &mut KylverState, command: HdrCommand) -> ControlRespon
         },
         PresetList => snapshot("hdr-presets", "presets", &builtin_hdr_presets()),
         PresetApply { target, slug } => hdr_preset_apply(state, target, &slug),
-        SimulateNested { enabled } => {
-            state.simulated_nested_hdr = enabled;
-            state.notify_all_hdr_state_changed();
-            serialize_ok(
-                format!(
-                    "Nested simulated HDR {}",
-                    if enabled { "enabled" } else { "disabled" }
-                ),
-                &serde_json::json!({ "simulate_nested": enabled }),
-            )
+        SimulateNested { enabled } => hdr_simulate_nested(state, enabled),
+        CalibrationStatus { .. }
+        | CalibrationReload { .. }
+        | CalibrationPatchSet { .. }
+        | CalibrationPatchClear { .. } => {
+            ControlResponse::err("HDR calibration IPC is not implemented yet")
         }
     }
+}
+
+fn hdr_simulate_nested(state: &mut KylverState, enabled: bool) -> ControlResponse {
+    state.simulated_nested_hdr = enabled;
+    state.notify_all_hdr_state_changed();
+    let label = if enabled { "enabled" } else { "disabled" };
+    serialize_ok(
+        format!("Nested simulated HDR {label}"),
+        &serde_json::json!({ "simulate_nested": enabled }),
+    )
 }
 
 fn hdr_status(state: &KylverState) -> ControlResponse {

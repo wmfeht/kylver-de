@@ -332,3 +332,212 @@ fn strict_validators_reject_invalid_rules_and_non_finite_or_out_of_range_patches
         .is_ok()
     );
 }
+
+#[test]
+fn bt1886_eotf_serde_validate_and_sanitize() {
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    struct Wrapper {
+        eotf: SdrEotfMode,
+    }
+
+    let raw = r#"eotf = { kind = "bt1886", min_lum = 0.05, max_lum = 120.0 }"#;
+    let parsed: Wrapper = toml::from_str(raw).expect("bt1886 should parse");
+    let valid = SdrEotfMode::Bt1886 {
+        min_lum: 0.05,
+        max_lum: 120.0,
+    };
+    assert_eq!(parsed.eotf, valid);
+    assert!(
+        toml::to_string(&parsed)
+            .expect("ser")
+            .contains(r#"kind = "bt1886""#)
+    );
+    assert!(
+        validate_sdr_patch(&SdrToHdrPatch {
+            eotf: Some(valid),
+            ..Default::default()
+        })
+        .is_ok()
+    );
+
+    for (min_lum, max_lum) in [
+        (-0.1, 100.0),
+        (100.0, 100.0),
+        (0.0, 1e-4),
+        (f32::NAN, 100.0),
+    ] {
+        assert!(
+            validate_sdr_patch(&SdrToHdrPatch {
+                eotf: Some(SdrEotfMode::Bt1886 { min_lum, max_lum }),
+                ..Default::default()
+            })
+            .is_err()
+        );
+    }
+
+    let mut cfg = SdrToHdrConfig {
+        eotf: SdrEotfMode::Bt1886 {
+            min_lum: -0.5,
+            max_lum: 200.0,
+        },
+        ..Default::default()
+    };
+    let mut w = Vec::new();
+    sanitize_sdr_config(&mut cfg, "defaults.sdr", &mut w);
+    assert_eq!(
+        (cfg.eotf, w.len()),
+        (
+            SdrEotfMode::Bt1886 {
+                min_lum: 0.0,
+                max_lum: 200.0
+            },
+            1
+        )
+    );
+}
+
+#[test]
+fn bt1886_invalid_luminance_falls_back_to_gamma24() {
+    let cases = [
+        (5.0, 5.0),
+        (5.0, 5.000_05),
+        (f32::NAN, 100.0),
+        (0.0, f32::INFINITY),
+        (100.0, 5.0),
+    ];
+    for (min_lum, max_lum) in cases {
+        let mut bad = SdrToHdrConfig {
+            eotf: SdrEotfMode::Bt1886 { min_lum, max_lum },
+            ..Default::default()
+        };
+        let mut warnings = Vec::new();
+        sanitize_sdr_config(&mut bad, "defaults.sdr", &mut warnings);
+        assert_eq!(bad.eotf, SdrEotfMode::Gamma24);
+        assert!(!warnings.is_empty());
+    }
+}
+
+#[test]
+fn bt1886_min_lum_above_display_max_clamps_to_max_display_min_nits() {
+    let mut cfg = SdrToHdrConfig {
+        eotf: SdrEotfMode::Bt1886 {
+            min_lum: 100.0,
+            max_lum: 200.0,
+        },
+        ..Default::default()
+    };
+    let mut warnings = Vec::new();
+    sanitize_sdr_config(&mut cfg, "defaults.sdr", &mut warnings);
+    assert_eq!(
+        cfg.eotf,
+        SdrEotfMode::Bt1886 {
+            min_lum: MAX_DISPLAY_MIN_NITS,
+            max_lum: 200.0,
+        }
+    );
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(warnings[0].field, "defaults.sdr.eotf.min_lum");
+
+    let mut fallback = SdrToHdrConfig {
+        eotf: SdrEotfMode::Bt1886 {
+            min_lum: 100.0,
+            max_lum: MAX_DISPLAY_MIN_NITS,
+        },
+        ..Default::default()
+    };
+    let mut fallback_warnings = Vec::new();
+    sanitize_sdr_config(&mut fallback, "defaults.sdr", &mut fallback_warnings);
+    assert_eq!(fallback.eotf, SdrEotfMode::Gamma24);
+    assert_eq!(fallback_warnings.len(), 2);
+}
+
+#[test]
+fn output_calibration_defaults_and_sanitize() {
+    let absent: OutputHdrConfig = toml::from_str(r#"name = "DP-1""#).expect("minimal output");
+    assert_eq!(
+        absent,
+        OutputHdrConfig {
+            name: "DP-1".to_owned(),
+            ..Default::default()
+        }
+    );
+
+    let mut cfg: HdrConfigFile = toml::from_str(
+        r#"[[outputs]]
+name = "DP-1"
+serial = "ABC123"
+calibration_enabled = true
+calibration_profile = "  profiles/hdr.cube  "
+calibration_sdr_profile = "   "
+calibration_ccss = "OLED_QD.ccss"
+calibration_tetrahedral = true
+calibration_peak_nits = nan
+calibration_min_nits = -0.2
+calibration_avg_de2000 = 0.62
+calibration_max_de2000 = 150.0
+calibration_updated_at = "2026-12-22T15:00:00Z""#,
+    )
+    .expect("calibration TOML should parse");
+    assert!(!sanitize_config_file(&mut cfg).is_empty());
+    let expected = OutputHdrConfig {
+        name: "DP-1".to_owned(),
+        serial: "ABC123".to_owned(),
+        calibration_enabled: true,
+        calibration_profile: Some("profiles/hdr.cube".to_owned()),
+        calibration_ccss: Some("OLED_QD.ccss".to_owned()),
+        calibration_tetrahedral: true,
+        calibration_min_nits: ClearableF32::Value(0.0),
+        calibration_avg_de2000: ClearableF32::Value(0.62),
+        calibration_max_de2000: ClearableF32::Value(MAX_CALIBRATION_DE2000),
+        calibration_updated_at: Some("2026-12-22T15:00:00Z".to_owned()),
+        ..Default::default()
+    };
+    assert_eq!(cfg.outputs[0], expected);
+}
+
+#[test]
+fn output_calibration_patch_applies_and_validates() {
+    let mut target = OutputHdrConfig {
+        calibration_enabled: true,
+        calibration_profile: Some("profiles/hdr.cube".to_owned()),
+        calibration_ccss: Some("OLED.ccss".to_owned()),
+        calibration_max_de2000: ClearableF32::Value(2.0),
+        ..Default::default()
+    };
+    let patch = OutputHdrPatch {
+        calibration_enabled: Some(false),
+        calibration_sdr_profile: Some("profiles/sdr.cube".to_owned()),
+        calibration_peak_nits: Some(ClearableF32::Value(987.4)),
+        clear_fields: vec![
+            OutputPatchField::CalibrationProfile,
+            OutputPatchField::CalibrationCcss,
+            OutputPatchField::CalibrationMaxDe2000,
+        ],
+        ..Default::default()
+    };
+    validate_output_patch(&patch).expect("valid patch");
+    patch.apply_to(&mut target);
+    let patched = (
+        target.calibration_profile.as_deref(),
+        target.calibration_sdr_profile.as_deref(),
+        target.calibration_max_de2000,
+    );
+    assert_eq!(
+        patched,
+        (None, Some("profiles/sdr.cube"), ClearableF32::Auto)
+    );
+    assert!(
+        validate_output_patch(&OutputHdrPatch {
+            calibration_profile: Some("  ".to_owned()),
+            ..Default::default()
+        })
+        .is_err()
+    );
+    assert!(
+        validate_output_patch(&OutputHdrPatch {
+            calibration_avg_de2000: Some(ClearableF32::Value(-1.0)),
+            ..Default::default()
+        })
+        .is_err()
+    );
+}

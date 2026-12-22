@@ -79,9 +79,24 @@ pub(super) fn default_hdr_confirmation(command: &HdrCommand) -> String {
         HdrCommand::SimulateNested { enabled: true } => {
             "Nested simulated HDR preview enabled".to_owned()
         }
+        other => calibration_confirmation(other),
+    }
+}
+
+fn calibration_confirmation(command: &HdrCommand) -> String {
+    match command {
         HdrCommand::SimulateNested { enabled: false } => {
             "Nested simulated HDR preview disabled".to_owned()
         }
+        HdrCommand::CalibrationStatus { .. } => "HDR calibration status ok".to_owned(),
+        HdrCommand::CalibrationReload { .. } => "HDR calibration reloaded".to_owned(),
+        HdrCommand::CalibrationPatchSet { output, .. } => {
+            format!("Calibration patch set on output {output}")
+        }
+        HdrCommand::CalibrationPatchClear { output, .. } => {
+            format!("Calibration patch cleared on output {output}")
+        }
+        _ => "HDR command ok".to_owned(),
     }
 }
 

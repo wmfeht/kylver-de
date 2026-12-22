@@ -185,7 +185,7 @@ impl QuadColorUniforms {
         match mode {
             SdrEotfMode::SrgbPiecewise => (SDR_EOTF_SRGB_PIECEWISE, 2.2),
             SdrEotfMode::Gamma22 => (SDR_EOTF_GAMMA22, 2.2),
-            SdrEotfMode::Gamma24 => (SDR_EOTF_GAMMA24, 2.4),
+            SdrEotfMode::Gamma24 | SdrEotfMode::Bt1886 { .. } => (SDR_EOTF_GAMMA24, 2.4),
             SdrEotfMode::Custom { gamma } => {
                 let g = if gamma.is_finite() {
                     gamma.clamp(1.0, 10.0)

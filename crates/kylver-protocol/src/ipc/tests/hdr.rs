@@ -139,6 +139,75 @@ fn all_eighteen_hdr_commands_round_trip() {
 }
 
 #[test]
+fn calibration_hdr_commands_round_trip() {
+    let commands = [
+        HdrCommand::CalibrationStatus { output: None },
+        HdrCommand::CalibrationStatus {
+            output: Some("DP-1".to_owned()),
+        },
+        HdrCommand::CalibrationReload {
+            output: Some("DP-1".to_owned()),
+        },
+        HdrCommand::CalibrationPatchSet {
+            output: "DP-1".to_owned(),
+            session_id: 42,
+            encoding: CalibrationPatchEncoding::PqBt2020,
+            rgb: [0.5807, 0.5807, 0.5807],
+            surround_rgb: [0.0, 0.0, 0.0],
+            window_area_fraction: 0.10,
+            apply_calibration_lut: false,
+            ttl_secs: 15,
+        },
+        HdrCommand::CalibrationPatchClear {
+            output: "DP-1".to_owned(),
+            session_id: 42,
+        },
+    ];
+    for command in commands {
+        assert_round_trip(&ControlRequest::Hdr { command });
+    }
+}
+
+#[test]
+fn calibration_patch_encoding_and_defaults_round_trip() {
+    for (enc, expected) in [
+        (CalibrationPatchEncoding::PqBt2020, "\"pq-bt2020\""),
+        (
+            CalibrationPatchEncoding::LinearBt2020Nits,
+            "\"linear-bt2020-nits\"",
+        ),
+        (CalibrationPatchEncoding::SdrRgb, "\"sdr-rgb\""),
+    ] {
+        let json = serde_json::to_string(&enc).expect("encode");
+        assert_eq!(json, expected);
+        let decoded: CalibrationPatchEncoding = serde_json::from_str(&json).expect("decode");
+        assert_eq!(decoded, enc);
+    }
+
+    let raw = r#"{
+        "op": "calibration-patch-set",
+        "output": "DP-1",
+        "session_id": 7,
+        "encoding": "sdr-rgb",
+        "rgb": [0.5, 0.5, 0.5]
+    }"#;
+    let parsed: HdrCommand = serde_json::from_str(raw).expect("defaults should apply");
+    assert_eq!(
+        parsed,
+        HdrCommand::CalibrationPatchSet {
+            output: "DP-1".to_owned(),
+            session_id: 7,
+            encoding: CalibrationPatchEncoding::SdrRgb,
+            rgb: [0.5, 0.5, 0.5],
+            surround_rgb: [0.0, 0.0, 0.0],
+            window_area_fraction: 0.10,
+            apply_calibration_lut: false,
+            ttl_secs: 10,
+        }
+    );
+}
+
+#[test]
 fn hdr_popover_snapshot_and_screenshot_saved_hdr_path_round_trip() {
     let snap = HdrPopoverStateSnapshot {
         target_window_id: Some(99),

@@ -409,7 +409,7 @@ pub fn decode_sdr_eotf_scalar(value: f32, mode: SdrEotfMode) -> f32 {
             }
         }
         SdrEotfMode::Gamma22 => value.clamp(0.0, 1.0).powf(2.2),
-        SdrEotfMode::Gamma24 => value.clamp(0.0, 1.0).powf(2.4),
+        SdrEotfMode::Gamma24 | SdrEotfMode::Bt1886 { .. } => value.clamp(0.0, 1.0).powf(2.4),
         SdrEotfMode::Custom { gamma } => {
             let g = if gamma.is_finite() {
                 gamma.clamp(1.0, 10.0)
@@ -438,7 +438,7 @@ pub fn encode_sdr_oetf_scalar(value: f32, mode: SdrEotfMode) -> f32 {
             }
         }
         SdrEotfMode::Gamma22 => value.clamp(0.0, 1.0).powf(1.0 / 2.2),
-        SdrEotfMode::Gamma24 => value.clamp(0.0, 1.0).powf(1.0 / 2.4),
+        SdrEotfMode::Gamma24 | SdrEotfMode::Bt1886 { .. } => value.clamp(0.0, 1.0).powf(1.0 / 2.4),
         SdrEotfMode::Custom { gamma } => {
             let g = if gamma.is_finite() {
                 gamma.clamp(1.0, 10.0)
