@@ -161,8 +161,8 @@ pub(super) fn inspect_default_output(raw: &str) -> Option<(bool, u32)> {
                 && entry["props"]["metadata.name"] == "default"
         })
         .flat_map(|entry| entry["metadata"].as_array().into_iter().flatten())
-        .filter(|item| item["key"] == "default.audio.sink");
-    let default = extract_metadata_name(unique(defaults)?.get("value"))?;
+        .filter(|item| item["subject"] == 0 && item["key"] == "default.audio.sink");
+    let default = observed_sink_name(&unique(defaults)?["value"])?;
     let sinks = entries.iter().filter(|entry| {
         let props = &entry["info"]["props"];
         entry["type"] == "PipeWire:Interface:Node"
@@ -178,6 +178,18 @@ pub(super) fn inspect_default_output(raw: &str) -> Option<(bool, u32)> {
     let muted = props["mute"].as_bool()?;
     let volume = observed_volume(props)?;
     Some((muted, u32::from(volume_to_percent(volume))))
+}
+
+#[cfg(debug_assertions)]
+fn observed_sink_name(value: &Value) -> Option<String> {
+    let name = match value.as_str() {
+        Some(raw) => match serde_json::from_str::<Value>(raw) {
+            Ok(decoded) => decoded["name"].as_str()?.to_owned(),
+            Err(_) => raw.to_owned(),
+        },
+        None => value["name"].as_str()?.to_owned(),
+    };
+    (!name.trim().is_empty()).then_some(name)
 }
 
 #[cfg(debug_assertions)]

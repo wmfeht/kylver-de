@@ -505,12 +505,31 @@ sleep 30
 fn agent_consent_requires_an_unambiguous_observed_default_sink() {
     use serde_json::json;
     let metadata = json!({"type":"PipeWire:Interface:Metadata","props":{"metadata.name":"default"},
-        "metadata":[{"key":"default.audio.sink","value":{"name":"sink"}}]});
+        "metadata":[{"subject":0,"key":"default.audio.sink","value":{"name":"sink"}}]});
     let sink = json!({"type":"PipeWire:Interface:Node","id":2,
         "info":{"props":{"node.name":"sink","media.class":"Audio/Sink"},
         "params":{"Props":[{"mute":false,"volume":1.0}]}}});
     let inspect = |sample: serde_json::Value| dump::inspect_default_output(&sample.to_string());
     assert_eq!(inspect(json!([metadata, sink])), Some((false, 100)));
+    let mut other = metadata.clone();
+    other["metadata"][0]["subject"] = json!(7);
+    assert_eq!(inspect(json!([other, sink])), None);
+    other["metadata"][0] = json!({"key":"default.audio.sink","value":{"name":"sink"}});
+    assert_eq!(inspect(json!([other, sink])), None);
+    let mut spaced = metadata.clone();
+    let mut exact = sink.clone();
+    exact["id"] = json!(3);
+    exact["info"]["props"]["node.name"] = json!(" sink");
+    exact["info"]["params"]["Props"][0]["mute"] = json!(true);
+    for value in [
+        json!({"name":" sink"}),
+        json!(r#"{"name":" sink"}"#),
+        json!(" sink"),
+    ] {
+        spaced["metadata"][0]["value"] = value;
+        assert_eq!(inspect(json!([spaced, sink])), None);
+        assert_eq!(inspect(json!([spaced, sink, exact])), Some((true, 100)));
+    }
     assert_eq!(inspect(json!([sink])), None);
     assert_eq!(inspect(json!([metadata])), None);
     assert_eq!(inspect(json!([metadata, metadata, sink])), None);

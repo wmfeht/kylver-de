@@ -55,7 +55,7 @@ PREFIX
 cat <<'EOF_DUMP'
 [
     {"type":"PipeWire:Interface:Metadata","props":{"metadata.name":"default"},
-     "metadata":[{"key":"default.audio.sink","value":{"name":"speaker"}}]},
+     "metadata":[{"subject":0,"key":"default.audio.sink","value":{"name":"speaker"}}]},
     {"id":4,"type":"PipeWire:Interface:Node","info":{
      "props":{"node.name":"speaker","media.class":"Audio/Sink"},
      "params":{"Props":[{"mute":true,"channelVolumes":[0.125,0.125]}]}}}
