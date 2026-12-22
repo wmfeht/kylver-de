@@ -41,12 +41,17 @@ impl Drop for Session {
 
 impl Session {
     fn open(grants: &[&str]) -> Self {
+        Self::with_app(grants, &["--app", "zenity"])
+    }
+
+    fn with_app(grants: &[&str], options: &[&str]) -> Self {
         let (client, host) = UnixStream::pair().expect("driver channel");
         let timeout = Some(Duration::from_secs(12));
         client.set_read_timeout(timeout).expect("read timeout");
         client.set_write_timeout(timeout).expect("write timeout");
         let child = Command::new(DRIVER)
-            .args(["--isolated", "--app", "zenity", "--stdio"])
+            .args(["--isolated", "--stdio"])
+            .args(options)
             .stdin(OwnedFd::from(host.try_clone().expect("stdin")))
             .stdout(OwnedFd::from(host))
             .spawn()
@@ -184,5 +189,60 @@ fn zenity_discards_cancelled_text() {
     assert_eq!(session.send(cancel)["status"], "accepted");
     let result = session.result();
     assert_eq!(result["status"], "cancelled", "{result}");
+    assert!(result.get("text").is_none());
+}
+
+#[test]
+#[ignore = "requires Zenity and Bubblewrap, run mise run test-zenity"]
+fn zenity_via_operator_executable_keeps_arguments_and_output_private() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempfile::tempdir().expect("launcher directory");
+    let path = root.path().join("launcher");
+    fs::write(root.path().join("sibling"), "outside the sandbox").expect("sibling");
+    fs::write(
+        &path,
+        r#"#!/bin/sh
+# SPDX-License-Identifier: MIT
+set -eu
+test "$#" = 2
+test "$1" = "--entry"
+test "$2" = "a b"
+test "$HOME" = /tmp
+test ! -e /app/sibling
+test -f /tmp/Demo/Projects/Notes.txt
+test ! -w /tmp/Demo/Projects/Notes.txt
+exec /usr/bin/zenity "$1" --text "$2"
+"#,
+    )
+    .expect("launcher");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).expect("mode");
+    let mut session = Session::with_app(
+        &["inspect", "window_manage", "foreground_input"],
+        &[
+            "--clients",
+            "0",
+            "--app-exec",
+            path.to_str().expect("launcher path"),
+            "--app-arg=--entry",
+            "--app-arg",
+            "a b",
+            "--demo-files",
+        ],
+    );
+    let state = session.send(json!({"op":"desktop.snapshot"}));
+    assert_eq!(state["windows"].as_array().expect("windows").len(), 1);
+    assert!(state["application"]["title"].is_string());
+    let target = &state["application"]["window"];
+    session.focus(target);
+    let submit = input(
+        "submit",
+        target,
+        json!([{"text":"private"},{"key":"Enter"}]),
+    );
+    assert_eq!(session.send(submit)["status"], "accepted");
+    let result = session.result();
+    assert_eq!(result["status"], "exited", "{result}");
     assert!(result.get("text").is_none());
 }

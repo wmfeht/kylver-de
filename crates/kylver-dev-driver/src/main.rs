@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::Parser;
+use clap::builder::TypedValueParser;
 use kylver_dev_driver::{isolation, scenario, session};
 
 #[derive(Parser)]
@@ -20,18 +21,41 @@ struct Options {
         long,
         requires = "isolated",
         conflicts_with_all = ["check_views", "decisions_socket", "list", "select", "files"],
-        value_parser = clap::value_parser!(u8).range(2..=4),
+        value_parser = clap::value_parser!(u8).range(0..=4),
+        requires_if("0", "application"),
+        requires_if("1", "application"),
         default_value_t = 2,
-        help = "Number of disposable Wayland clients for --isolated (2 to 4)"
+        help = "Disposable clients for --isolated (2 to 4, or 0 to 4 with an application)"
     )]
     clients: u8,
     #[arg(
         long,
         requires = "isolated",
         conflicts_with_all = ["check_views", "decisions_socket", "list", "select", "files"],
+        group = "application",
         help = "Launch a sandboxed application on the private Wayland display"
     )]
     app: Option<session::App>,
+    #[arg(
+        long, requires = "isolated", group = "application",
+        value_parser = clap::builder::PathBufValueParser::new().try_map(|path: PathBuf| {
+            path.is_absolute().then_some(path).ok_or("expected an absolute path")
+        }),
+        help = "Launch a Wayland executable inside the disposable sandbox"
+    )]
+    app_exec: Option<PathBuf>,
+    #[arg(
+        long,
+        requires = "app_exec",
+        help = "Pass one literal argument (repeatable, use --app-arg=--flag for flags)"
+    )]
+    app_arg: Vec<std::ffi::OsString>,
+    #[arg(
+        long,
+        requires = "app_exec",
+        help = "Provide a sample directory tree in /tmp/Demo inside the sandbox"
+    )]
+    demo_files: bool,
     #[arg(long, conflicts_with_all=["list","files","select"])]
     socket: Option<PathBuf>,
     #[arg(long, conflicts_with_all=["isolated", "check_views", "list", "files", "select"],
@@ -53,7 +77,13 @@ fn main() -> Result<()> {
         let host = if options.isolated {
             session::Host::Isolated {
                 clients: options.clients,
-                app: options.app,
+                app: options.app.or_else(|| {
+                    options.app_exec.map(|path| session::App::Executable {
+                        path,
+                        args: options.app_arg,
+                        demo_files: options.demo_files,
+                    })
+                }),
             }
         } else {
             session::Host::Offline {
@@ -85,6 +115,52 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn isolated_app_alone_requires_explicit_application() {
+        for clients in ["0", "1"] {
+            let args = ["driver", "--stdio", "--isolated", "--clients", clients];
+            assert!(Options::try_parse_from(args).is_err());
+            assert!(Options::try_parse_from(args.into_iter().chain(["--app", "zenity"])).is_ok());
+            assert!(
+                Options::try_parse_from(args.into_iter().chain(["--app-exec", "/opt/strata"]))
+                    .is_ok()
+            );
+        }
+    }
+
+    #[test]
+    fn isolated_app_executable_arguments_require_operator_selection() {
+        for args in [
+            &["--app-exec", "/usr/bin/zenity"][..],
+            &["--isolated", "--app-exec", "zenity"],
+            &[
+                "--isolated",
+                "--app-exec",
+                "/usr/bin/zenity",
+                "--app",
+                "zenity",
+            ],
+            &["--isolated", "--app-arg", "hello"],
+            &["--isolated", "--demo-files"],
+        ] {
+            assert!(Options::try_parse_from(["driver", "--stdio"].iter().chain(args)).is_err());
+        }
+        let args = Options::try_parse_from([
+            "driver",
+            "--stdio",
+            "--isolated",
+            "--app-exec",
+            "/opt/strata",
+            "--app-arg=--open",
+            "--app-arg",
+            "/tmp/Demo/a b",
+            "--demo-files",
+        ])
+        .expect("sandboxed executable");
+        assert_eq!(args.app_arg, ["--open", "/tmp/Demo/a b"]);
+        assert!(args.demo_files);
+    }
 
     #[test]
     fn isolated_app_requires_an_isolated_session_and_known_application() {

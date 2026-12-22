@@ -1,85 +1,26 @@
 // SPDX-License-Identifier: MIT
 
+mod sandbox;
+
 use std::io::Read;
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use kylver_protocol::ipc::{CompositorSnapshot, WindowSummary};
 use serde_json::{Value, json};
 
 use super::{App, Code, Isolated, Response};
+use sandbox::Sandbox;
 
 const MAX_TEXT_BYTES: usize = 4096;
-
-struct Sandbox(Child);
-
-impl Drop for Sandbox {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
 
 pub(super) struct Application {
     sandbox: Sandbox,
     window: u64,
-    submission: Receiver<Option<String>>,
+    submission: Option<Receiver<Option<String>>>,
     result: Option<Value>,
-}
-
-fn zenity(display: &Path) -> Result<Sandbox> {
-    let child = Command::new("/usr/bin/bwrap")
-        .env_clear()
-        .current_dir("/")
-        .args([
-            "--unshare-all",
-            "--unshare-user",
-            "--disable-userns",
-            "--die-with-parent",
-            "--new-session",
-            "--clearenv",
-        ])
-        .args(["--ro-bind", "/usr", "/usr"])
-        .args([
-            "--symlink",
-            "usr/lib",
-            "/lib",
-            "--symlink",
-            "usr/lib64",
-            "/lib64",
-        ])
-        .args(["--symlink", "usr/bin", "/bin"])
-        .args(["--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"])
-        .args(["--chdir", "/tmp", "--perms", "0700", "--dir", "/run/user"])
-        .args(["--setenv", "HOME", "/tmp", "--setenv", "PATH", "/usr/bin"])
-        .args(["--setenv", "LANG", "C.UTF-8"])
-        .args(["--setenv", "XDG_RUNTIME_DIR", "/run/user"])
-        .args(["--setenv", "GDK_BACKEND", "wayland"])
-        .args(["--setenv", "GSK_RENDERER", "cairo"])
-        .args(["--setenv", "GTK_A11Y", "none"])
-        .args(["--setenv", "GSETTINGS_BACKEND", "memory"])
-        .args(["--setenv", "WAYLAND_DISPLAY", "wayland-0"])
-        .arg("--ro-bind")
-        .arg(display)
-        .arg("/run/user/wayland-0")
-        .args([
-            "--",
-            "/usr/bin/zenity",
-            "--entry",
-            "--title",
-            "Kylver text input",
-            "--text",
-            "Submit a message",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .context("could not launch /usr/bin/bwrap")?;
-    Ok(Sandbox(child))
 }
 
 fn submission(output: impl Read) -> Option<String> {
@@ -95,7 +36,11 @@ fn submission(output: impl Read) -> Option<String> {
     Some(text)
 }
 
-fn mapped_window(before: &[WindowSummary], after: &[WindowSummary]) -> Result<Option<u64>> {
+fn mapped_window(
+    app: &App,
+    before: &[WindowSummary],
+    after: &[WindowSummary],
+) -> Result<Option<u64>> {
     ensure!(
         before
             .iter()
@@ -109,10 +54,26 @@ fn mapped_window(before: &[WindowSummary], after: &[WindowSummary]) -> Result<Op
         return Ok(None);
     };
     ensure!(
-        new.next().is_none() && window.app_id == "zenity",
+        new.next().is_none() && (!matches!(app, App::Zenity) || window.app_id == "zenity"),
         "unexpected application window"
     );
     Ok(Some(window.id))
+}
+
+fn window_title(windows: &[WindowSummary], id: u64) -> Option<String> {
+    let mut matching = windows.iter().filter(|w| w.id == id);
+    let window = matching.next()?;
+    if matching.next().is_some() {
+        return None;
+    }
+    Some(
+        window
+            .title
+            .chars()
+            .filter(|ch| !ch.is_control())
+            .take(256)
+            .collect(),
+    )
 }
 
 impl Application {
@@ -130,28 +91,26 @@ impl Application {
             }),
             "unexpected client in fixture"
         );
-        let mut sandbox = match app {
-            App::Zenity => zenity(display)?,
+        let mut sandbox = sandbox::launch(&app, display, None)?;
+        let submission_rx = if let Some(output) = sandbox.child.stdout.take() {
+            let (tx, rx) = mpsc::sync_channel(1);
+            std::thread::Builder::new().spawn(move || {
+                let _ = tx.send(submission(output));
+            })?;
+            Some(rx)
+        } else {
+            None
         };
-        let output = sandbox
-            .0
-            .stdout
-            .take()
-            .context("missing application output")?;
-        let (tx, submission_rx) = mpsc::sync_channel(1);
-        std::thread::Builder::new().spawn(move || {
-            let _ = tx.send(submission(output));
-        })?;
         loop {
             ensure!(Instant::now() < deadline, "application startup timed out");
             ensure!(
-                sandbox.0.try_wait()?.is_none(),
-                "could not start /usr/bin/zenity in Bubblewrap"
+                sandbox.child.try_wait()?.is_none(),
+                "application exited before mapping in Bubblewrap"
             );
             let scene = session
                 .poll_snapshot(deadline)
                 .map_err(|_| anyhow::anyhow!("fixture unavailable"))?;
-            if let Some(window) = mapped_window(&before.windows, &scene.windows)? {
+            if let Some(window) = mapped_window(&app, &before.windows, &scene.windows)? {
                 return Ok(Self {
                     sandbox,
                     window,
@@ -167,21 +126,31 @@ impl Application {
         self.window
     }
 
-    pub(super) fn observation(&mut self, window: String) -> Response {
+    pub(super) fn observation(&mut self, window: String, windows: &[WindowSummary]) -> Response {
         if let Some(result) = &self.result {
             return Ok(result.clone());
         }
-        let running = json!({"window":window,"status":"running"});
-        let Some(exit) = self.sandbox.0.try_wait().map_err(|_| Code::Unavailable)? else {
+        let mut running = json!({"window":window,"status":"running"});
+        let Some(exit) = self
+            .sandbox
+            .child
+            .try_wait()
+            .map_err(|_| Code::Unavailable)?
+        else {
+            if self.submission.is_none()
+                && let Some(title) = window_title(windows, self.window)
+            {
+                running["title"] = title.into();
+            }
             return Ok(running);
         };
-        let result = match exit.code() {
-            Some(0) => match self.submission.try_recv() {
+        let result = match (&self.submission, exit.code()) {
+            (Some(receiver), Some(0)) => match receiver.try_recv() {
                 Ok(Some(text)) => json!({"window":window,"status":"submitted","text":text}),
                 Err(TryRecvError::Empty) => return Ok(running),
                 _ => json!({"window":window,"status":"exited"}),
             },
-            Some(1) => json!({"window":window,"status":"cancelled"}),
+            (Some(_), Some(1)) => json!({"window":window,"status":"cancelled"}),
             _ => json!({"window":window,"status":"exited"}),
         };
         self.result = Some(result.clone());
@@ -204,15 +173,54 @@ mod tests {
     #[test]
     fn isolated_app_binds_only_one_new_zenity_window() {
         let fixtures = [window(1, "a"), window(2, "b")];
-        assert_eq!(mapped_window(&fixtures, &fixtures).expect("mapped"), None);
+        assert_eq!(
+            mapped_window(&App::Zenity, &fixtures, &fixtures).expect("mapped"),
+            None
+        );
         let mut mapped = fixtures.to_vec();
         mapped.push(window(3, "wrong"));
-        assert!(mapped_window(&fixtures, &mapped).is_err());
+        assert!(mapped_window(&App::Zenity, &fixtures, &mapped).is_err());
         mapped[2] = window(3, "zenity");
-        assert_eq!(mapped_window(&fixtures, &mapped).expect("mapped"), Some(3));
-        assert!(mapped_window(&fixtures, &mapped[1..]).is_err());
+        assert_eq!(
+            mapped_window(&App::Zenity, &fixtures, &mapped).expect("mapped"),
+            Some(3)
+        );
+        assert!(mapped_window(&App::Zenity, &fixtures, &mapped[1..]).is_err());
         mapped.push(window(4, "zenity"));
-        assert!(mapped_window(&fixtures, &mapped).is_err());
+        assert!(mapped_window(&App::Zenity, &fixtures, &mapped).is_err());
+    }
+
+    #[test]
+    fn isolated_app_executable_binds_by_new_window_id_not_app_id() {
+        let app = App::Executable {
+            path: "/opt/strata".into(),
+            args: Vec::new(),
+            demo_files: false,
+        };
+        let windows = [
+            window(1, "a"),
+            window(2, "b"),
+            window(3, "strata"),
+            window(4, "strata"),
+        ];
+        let fixtures = &windows[..2];
+        assert_eq!(
+            mapped_window(&app, fixtures, &windows[..3]).expect("mapped"),
+            Some(3)
+        );
+        assert!(mapped_window(&app, fixtures, &windows).is_err());
+        assert!(mapped_window(&app, fixtures, &windows[1..3]).is_err());
+    }
+
+    #[test]
+    fn isolated_app_title_is_bounded_and_requires_a_unique_window() {
+        let mut target = window(2, "strata");
+        target.title = format!("A\nB\0{}", "é".repeat(512));
+        let windows = [window(1, "fixture"), target.clone(), target];
+        let title = window_title(&windows[..2], 2).expect("present");
+        assert_eq!(title, format!("AB{}", "é".repeat(254)));
+        assert!(window_title(&windows, 2).is_none());
+        assert!(window_title(&windows, 3).is_none());
     }
 
     #[test]
