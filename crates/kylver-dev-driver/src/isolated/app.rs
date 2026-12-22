@@ -91,7 +91,8 @@ impl Application {
             }),
             "unexpected client in fixture"
         );
-        let mut sandbox = sandbox::launch(&app, display, None)?;
+        let bus = session.accessibility.as_ref().map(|bus| bus.path());
+        let mut sandbox = sandbox::launch(&app, display, bus)?;
         let submission_rx = if let Some(output) = sandbox.child.stdout.take() {
             let (tx, rx) = mpsc::sync_channel(1);
             std::thread::Builder::new().spawn(move || {
