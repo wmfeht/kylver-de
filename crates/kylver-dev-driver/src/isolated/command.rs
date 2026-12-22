@@ -42,23 +42,10 @@ impl Isolated {
         } else {
             "desktop_manage"
         })?;
-        let cmd = Manage::deserialize(&args).map_err(|_| Code::InvalidArgument)?;
-        if cmd.request_id.is_empty() || cmd.request_id.len() > 128 {
-            return Err(Code::InvalidArgument);
-        }
-        if let Some((prior_op, prior_args, result)) = self.history.get(&cmd.request_id) {
-            if *prior_op != op || *prior_args != args {
-                return Err(Code::RequestConflict);
-            }
-            return result.clone();
-        }
-        if self.history.len() >= 256 {
-            return Err(Code::Unavailable);
-        }
-        let result = self.dispatch(op, &cmd);
-        self.history
-            .insert(cmd.request_id, (op, args, result.clone()));
-        result
+        self.with_history(op, args, |session, args| {
+            let cmd = Manage::deserialize(args).map_err(|_| Code::InvalidArgument)?;
+            session.dispatch(op, &cmd)
+        })
     }
 
     fn dispatch(&mut self, op: Op, cmd: &Manage) -> Response {
