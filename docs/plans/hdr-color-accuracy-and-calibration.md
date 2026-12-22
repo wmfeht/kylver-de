@@ -295,7 +295,7 @@ These items live strictly in Layer 0 (`kylver-tokens`, `kylver-protocol`, `kylve
     - CLI argument parsing, formatting, and JSON output tests pass, including polarity and TTL flag validation.
   - **Verification:** `mise run test -- cli::hdr` and `mise run check`.
 
-- [ ] **Settings Displays HDR calibration wizard**
+- [x] **Settings Displays HDR calibration wizard**
   - **Branch:** `hdr/settings-calibration-wizard`
   - **Depends on:** `hdr/services-argyll-calibration`, `hdr/compositor-lut-and-patch-lease`
   - **Parallelizable with:** `hdr/cli-calibration`, `hdr/wayland-input-icc`
