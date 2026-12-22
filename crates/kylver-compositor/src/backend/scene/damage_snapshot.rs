@@ -79,6 +79,7 @@ pub(super) struct DamageSnapshotInput<'a> {
     pub(super) software_cursor_metrics: Option<(u32, u32, i32, i32)>,
     pub(super) ssd_hover_cursor: SsdCursorIcon,
     pub(super) overview_active: bool,
+    pub(super) broker_badge: bool,
     pub(super) isolating_window: bool,
     pub(super) is_workspace_sliding: bool,
     pub(super) hdr_ctx: &'a OutputHdrFrameState,
@@ -876,8 +877,9 @@ fn push_cursor_damage_element(
     metrics: (u32, u32, i32, i32),
     out: &mut Vec<TrackedDamageElement>,
 ) {
-    let force_default =
-        input.state.shell.has_visible_overlay_or_launcher() || input.overview_active;
+    let force_default = input.broker_badge
+        || input.state.shell.has_visible_overlay_or_launcher()
+        || input.overview_active;
     if is_cursor_hidden_for_damage(input, force_default) {
         return;
     }
@@ -887,7 +889,7 @@ fn push_cursor_damage_element(
         }
         return;
     }
-    push_software_cursor_damage_element(input, (local_pointer, metrics, true), out);
+    push_software_cursor_damage_element(input, (local_pointer, metrics, !input.broker_badge), out);
 }
 
 fn push_pointer_and_dnd_elements(
@@ -919,7 +921,7 @@ pub(super) fn build_output_damage_snapshot(input: &DamageSnapshotInput<'_>) -> O
         wallpaper_generations: input.wallpaper_generations,
         active_workspace: input.target_workspace,
         has_fullscreen: input.has_fullscreen,
-        broker_activity: input.state.broker_activity,
+        broker_activity: input.broker_badge,
         shader_ctm_bits: input.active_color_matrix.map(|m| m.map(f32::to_bits)),
         force_full_frame: input.force_full_frame,
     };

@@ -189,6 +189,7 @@ fn compute_partial_damage_plan(
         software_cursor_metrics: prepared.software_cursor_metrics,
         ssd_hover_cursor: host.ssd_hover.cursor_icon(),
         overview_active: prepared.overview_active,
+        broker_badge: prepared.broker_badge,
         isolating_window,
         is_workspace_sliding: state.reconciler.is_workspace_sliding(),
         hdr_ctx: &prepared.hdr_ctx,
@@ -363,6 +364,7 @@ impl StageBSceneHost {
                 software_cursor_metrics: prepared.software_cursor_metrics,
                 ssd_hover_cursor: self.ssd_hover.cursor_icon(),
                 overview_active: prepared.overview_active,
+                broker_badge: prepared.broker_badge,
                 isolating_window,
             },
         );
@@ -476,13 +478,6 @@ impl StageBSceneHost {
             (prepared, state, isolating_window),
             (&mut pending_items, &mut planned_backdrops),
         );
-        if !isolating_window && !options.exclude_capture_ui {
-            super::broker_badge::emit(
-                &mut pending_items,
-                state,
-                prepared.viewport.src_logical_size,
-            );
-        }
         if let Some(contents) = contents {
             contents.record_draws(state, &pending_items);
         }

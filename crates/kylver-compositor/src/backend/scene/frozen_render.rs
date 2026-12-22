@@ -461,7 +461,7 @@ impl StageBSceneHost {
         let ctx = panel_host_ref.context();
         let software_cursor_metrics = if target.options.include_cursor {
             let icon = match state.cursor_status {
-                CursorImageStatus::Named(named) => named,
+                CursorImageStatus::Named(named) if !state.broker_activity => named,
                 _ => CursorIcon::Default,
             };
             let scale_120 = scale_to_scale_120(viewport.scene_scale);

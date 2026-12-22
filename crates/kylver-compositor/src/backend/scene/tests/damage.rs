@@ -401,3 +401,69 @@ fn broker_badge_changes_output_pixels_and_damage_but_never_window_pixels() {
     broker_badge::emit(&mut items, &state, [200.0, 160.0]);
     assert!(items.is_empty());
 }
+
+#[test]
+fn broker_badge_keeps_trusted_pointer_above_client_surfaces() {
+    use smithay::input::pointer::CursorImageStatus;
+
+    let _gpu = scene_gpu_guard();
+    let (w, h) = (200_u32, 160_u32);
+    let mut display = Display::new().expect("display");
+    let mut state = KylverState::new(
+        display.handle(),
+        "trusted-cursor".into(),
+        Size::new(w as i32, h as i32),
+        true,
+        None,
+        None,
+        None,
+    )
+    .expect("state");
+    state.headless_mode = true;
+    let _client = DamageTestSurface::setup(&mut display, &mut state, (w, h));
+    settle_springs(&mut state, 240);
+    let client_surface = state
+        .windows
+        .values()
+        .next()
+        .and_then(|win| win.wl_surface())
+        .expect("surface");
+    state.pointer_location = Point::from((80.0, 15.0));
+    let mut panels =
+        MemfdPanelHost::new_internal_texture(VulkanHostContext::new().expect("Vulkan"));
+    let mut host = StageBSceneHost::new(panels.context()).expect("scene");
+    let usage = wgpu::TextureUsages::RENDER_ATTACHMENT
+        | wgpu::TextureUsages::TEXTURE_BINDING
+        | wgpu::TextureUsages::COPY_SRC;
+    let (tex, view) = create_offscreen_target(panels.context(), w, h, usage);
+    let spec = OutputRenderTargetSpec::unscaled(state.core.focused_output(), (w, h));
+    let mut render = |active, status, include_cursor| {
+        state.broker_activity = active;
+        state.cursor_status = status;
+        host.render_output_frame_into_view(
+            &mut state,
+            &mut panels,
+            &view,
+            Some(&tex),
+            wgpu::TextureFormat::Rgba8Unorm,
+            spec,
+            StageBRenderOptions {
+                include_cursor,
+                ..StageBRenderOptions::display()
+            },
+        )
+        .expect("cursor render");
+        readback_texture_rgba(panels.context(), &tex, w, h).expect("readback")
+    };
+    let surface = CursorImageStatus::Surface(client_surface);
+    let before = render(false, surface.clone(), true);
+    let badge = render(true, CursorImageStatus::Hidden, false);
+    let trusted = render(true, CursorImageStatus::Hidden, true);
+    assert!((10..42).any(|y| {
+        let start = (y * w as usize + 50) * 4;
+        let row = start..start + 100 * 4;
+        trusted[row.clone()] != badge[row]
+    }));
+    assert!(trusted == render(true, surface.clone(), true));
+    assert!(before == render(false, surface, true));
+}
