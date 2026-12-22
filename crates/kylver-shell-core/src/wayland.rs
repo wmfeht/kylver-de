@@ -41,6 +41,7 @@ mod events;
 mod idle;
 mod keyboard;
 mod manager;
+mod observation;
 mod panel;
 mod pointer;
 mod registry;
@@ -255,6 +256,7 @@ pub struct WaylandShellState {
     compositor: Option<wl_compositor::WlCompositor>,
     manager: Option<KylverShellManagerV1>,
     manager_version: u32,
+    pub(crate) offline_observations: bool,
     seat: Option<wl_seat::WlSeat>,
     pointer: Option<wl_pointer::WlPointer>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
@@ -620,10 +622,16 @@ impl Dispatch<KylverShellManagerV1, ()> for WaylandShellState {
         manager: &KylverShellManagerV1,
         event: kylver_shell_manager_v1::Event,
         _data: &(),
-        _conn: &Connection,
+        conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
-        if let Some(event) = manager::manager_event(manager, event) {
+        if let kylver_shell_manager_v1::Event::ObservePanel {
+            wl_surface_id,
+            reply,
+        } = event
+        {
+            state.observe_panel(manager, conn, wl_surface_id, reply);
+        } else if let Some(event) = manager::manager_event(manager, event) {
             state.events.push_back(event);
         }
     }

@@ -94,6 +94,7 @@ impl<T: HostTransport> HostRuntime<T> {
         };
         let was_visible = panel.driver.is_visible();
         if was_visible != visible {
+            self.observation.take_if(|r| r.targets(&panel));
             // Clear any in-flight frame wait across visibility transitions so hiding while a frame
             // is pending cannot deadlock subsequent commits when re-shown.
             panel.in_flight_seq = None;

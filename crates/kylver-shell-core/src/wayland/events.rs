@@ -15,6 +15,11 @@ use crate::surface::OutputChangeEvent;
 /// Structured event emitted by the Wayland client dispatch callbacks for [`crate::ShellHost`].
 #[derive(Clone, Debug)]
 pub enum WaylandEvent {
+    ObservePanel {
+        surface_id: ObjectId,
+        reply: std::sync::Arc<std::os::fd::OwnedFd>,
+        deadline: std::time::Instant,
+    },
     /// Connected `wl_output` topology changed.
     OutputChanged(OutputChangeEvent),
     /// Compositor pushed an updated [`CompositorSnapshot`].

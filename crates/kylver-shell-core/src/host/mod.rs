@@ -50,6 +50,7 @@ mod launch;
 mod launcher;
 mod modal_commands;
 mod network;
+mod observation;
 mod outputs;
 mod overlays;
 mod panel_layout;
@@ -316,6 +317,7 @@ pub(super) struct ClipboardCopyResult {
 }
 
 struct HostRuntime<T: HostTransport> {
+    observation: Option<observation::Observation>,
     hub: ServiceHub,
     wayland: T,
     dispatcher: ShellDispatcher,

@@ -519,6 +519,7 @@ fn new_test_host_with_hub(
     let idle_daemon = IdleDaemon::new(&snap.config.idle, stay_awake_path);
     let (transport, records) = MockHostTransport::new();
     let runtime = HostRuntime {
+        observation: None,
         hub,
         wayland: transport,
         dispatcher: ShellDispatcher::noop(),
@@ -581,6 +582,7 @@ mod input;
 mod lifecycle;
 mod modals;
 mod monitors;
+mod observation;
 mod panic;
 mod regions;
 mod session;

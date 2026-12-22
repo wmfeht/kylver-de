@@ -583,8 +583,12 @@ fn main() -> Result<()> {
         ..
     } = bundle;
 
-    host.run()
-        .context("kylver-shell event loop exited with error")
+    if cli.no_watchers {
+        host.run_offline()
+    } else {
+        host.run()
+    }
+    .context("kylver-shell event loop exited with error")
 }
 
 #[cfg(test)]
