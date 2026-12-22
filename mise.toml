@@ -417,6 +417,12 @@ done
 mise run test -- "${exclude[@]}" --test "$app" -- --ignored --nocapture "${app}_"
 '''
 
+[tasks.demo-automation-audio]
+description = "Rehearse one protected Audio read on a private nested desktop (allow, deny or stop)"
+raw_args = true
+interactive = true
+run = "./scripts/demo-automation-audio.sh"
+
 [tasks.demo-automation-stop]
 description = "Rehearse the STOP badge without granting desktop access (nested or drm)"
 raw_args = true
