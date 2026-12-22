@@ -134,6 +134,42 @@ impl SceneWatch {
         (scene.scope == scope).then_some(Self { scene, channel })
     }
 
+    #[cfg(debug_assertions)]
+    pub(crate) async fn consent_bar(
+        socket: &Path,
+        compositor: TrustedExecutable,
+        client: &std::os::unix::net::UnixStream,
+        deadline: Instant,
+    ) -> Option<(Self, PanelTree)> {
+        use kylver_protocol::ipc::broker::scene::{ConsentBar, send_consent};
+        use std::hash::{BuildHasher, RandomState};
+        use std::os::fd::AsFd;
+
+        let mut peer = UnixStream::connect(socket).await.ok()?;
+        if !compositor.authenticates(&peer) || Instant::now() >= deadline {
+            return None;
+        }
+        let request = ConsentBar {
+            version: VERSION,
+            status_bar: NonZeroU64::new(RandomState::new().hash_one(0u8))?,
+        };
+        send_consent(&peer, request, client.as_fd()).ok()?;
+        let ObservedPanel { scene, tree } = receive(&mut peer, OBSERVATION_BYTES).await?;
+        let channel = Channel {
+            peer,
+            compositor,
+            deadline,
+        };
+        if scene.scope.version != VERSION
+            || scene.scope.grant != request.status_bar
+            || scene.shell_generation == 0
+            || !channel.current()
+        {
+            return None;
+        }
+        Some((Self { scene, channel }, tree))
+    }
+
     pub(crate) async fn observe(
         socket: &Path,
         compositor: TrustedExecutable,

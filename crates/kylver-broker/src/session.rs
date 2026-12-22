@@ -15,6 +15,9 @@ use sha2::{Digest, Sha256};
 
 use crate::{journal, readiness};
 
+#[cfg(debug_assertions)]
+mod panel;
+
 static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
 const HISTORY_LIMIT: usize = 256;
 const MAX_STRENGTH: OutcomeStrength = OutcomeStrength::Accepted;
@@ -24,6 +27,9 @@ enum Demo {
     Disabled,
     Offered,
     Requested(String),
+    PanelOffered,
+    PanelRequested(String),
+    PanelActive(Box<panel::Active>),
 }
 
 pub struct Session {
@@ -179,12 +185,16 @@ impl Session {
             )
         });
         #[cfg(debug_assertions)]
-        if matches!(self.demo, Demo::Offered)
-            && !hello.journal
-            && !hello.dry_run
-            && hello.request == ["audio.inspect"]
-        {
-            self.demo = Demo::Requested(session.clone());
+        if !hello.journal && !hello.dry_run && self.reserved.is_none() {
+            match self.demo {
+                Demo::Offered if hello.request == ["audio.inspect"] => {
+                    self.demo = Demo::Requested(session.clone());
+                }
+                Demo::PanelOffered if hello.request == ["inspect"] => {
+                    self.demo = Demo::PanelRequested(session.clone());
+                }
+                _ => {}
+            }
         }
         success(
             id,

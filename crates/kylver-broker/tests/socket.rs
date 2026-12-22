@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: MIT
 
+#[cfg(debug_assertions)]
+#[path = "socket/panel.rs"]
+mod panel;
+
 use std::fs::{self, Permissions};
 use std::io::{BufReader, Write};
 use std::net::Shutdown;

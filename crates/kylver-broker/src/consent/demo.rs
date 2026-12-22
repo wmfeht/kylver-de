@@ -8,7 +8,6 @@ use kylver_protocol::ipc::{
     broker::{TrustedExecutable, readiness_path, scene},
     default_socket_path,
 };
-use rustix::net::{SendFlags, send};
 use serde_json::Value;
 use std::io;
 use std::num::NonZeroU64;
@@ -211,14 +210,6 @@ impl Approval<'_> {
             .ok()?;
         Some(write_once(self.channel.socket, &frame))
     }
-}
-
-fn write_once(socket: &UnixStream, frame: &[u8]) -> io::Result<()> {
-    let sent = send(socket, frame, SendFlags::DONTWAIT | SendFlags::NOSIGNAL)?;
-    if sent != frame.len() {
-        return Err(io::ErrorKind::WriteZero.into());
-    }
-    Ok(())
 }
 
 #[cfg(test)]

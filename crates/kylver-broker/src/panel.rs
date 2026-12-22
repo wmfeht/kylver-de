@@ -122,6 +122,11 @@ impl PanelInspection {
         }
     }
 
+    #[cfg(debug_assertions)]
+    pub(crate) fn current(&self) -> bool {
+        self.watch.current().is_some()
+    }
+
     fn check_watch(&self, refs: &mut References) -> Result<(), ErrorCode> {
         if self.watch.current().is_none() {
             refs.invalidate(&self.access().target);
