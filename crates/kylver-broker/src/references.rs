@@ -273,44 +273,96 @@ impl References {
         if !matches!(
             access.capability,
             Capability::Inspect | Capability::AudioInspect
-        ) || !current.identity.within(&access.target)
+        ) {
+            return Err(ErrorCode::Denied);
+        }
+        self.publish(access, vec![current])?
+            .pop()
+            .ok_or(ErrorCode::Unavailable)
+    }
+
+    pub fn bind_batch(
+        &mut self,
+        delivery: Delivery<'_>,
+        current: Vec<Snapshot>,
+    ) -> Result<Vec<String>, ErrorCode> {
+        let access = delivery.access;
+        self.finish(delivery)?;
+        if access.capability != Capability::Inspect || !matches!(access.target, Target::Surface(_))
         {
             return Err(ErrorCode::Denied);
         }
-        if current.protected {
+        self.publish(access, current)
+    }
+
+    fn validate_scope(&mut self, access: &Access, current: &[Snapshot]) -> Result<(), ErrorCode> {
+        let in_scope = || current.iter().filter(|s| s.identity.within(&access.target));
+        if in_scope().any(|s| s.protected) {
             self.invalidate(&access.target);
             return Err(ErrorCode::ProtectedSurface);
         }
-        if access.generation != current.owner_generation {
+        if let Some(changed) = in_scope().find(|s| s.owner_generation != access.generation) {
             self.grants.invalidate(&access.target);
             self.retire(|entry| {
-                entry.bound.owner_generation != current.owner_generation
+                entry.bound.owner_generation != changed.owner_generation
                     && entry.bound.identity.within(&access.target)
             });
             return Err(ErrorCode::Denied);
         }
-        if !current.identity.valid() {
-            return Err(ErrorCode::InvalidArgument);
+        if in_scope().count() != current.len() {
+            return Err(ErrorCode::Denied);
         }
-        if let Some(entry) = self.entries.iter().find(|e| e.bound.matches(&current)) {
-            return Ok(entry.id.clone());
-        }
-        self.retire(|entry| current.replaces(&entry.bound));
-        if self.entries.len() >= MAX_BINDINGS {
+        Ok(())
+    }
+
+    fn validate_observation(current: &[Snapshot]) -> Result<(), ErrorCode> {
+        if current.len() > MAX_BINDINGS {
             return Err(ErrorCode::Unavailable);
         }
-        self.next = self.next.checked_add(1).ok_or(ErrorCode::Unavailable)?;
-        let id = format!(
-            "{}{:016x}-{}",
-            current.identity.prefix(),
-            self.namespace,
-            self.next
-        );
-        self.entries.push(Binding {
-            id: id.clone(),
-            bound: current,
-        });
-        Ok(id)
+        for (index, snapshot) in current.iter().enumerate() {
+            if !snapshot.identity.valid()
+                || snapshot.structural_revision != current[0].structural_revision
+                || current[..index]
+                    .iter()
+                    .any(|prior| snapshot.replaces(prior))
+            {
+                return Err(ErrorCode::InvalidArgument);
+            }
+        }
+        Ok(())
+    }
+
+    fn publish(
+        &mut self,
+        access: &Access,
+        current: Vec<Snapshot>,
+    ) -> Result<Vec<String>, ErrorCode> {
+        self.validate_scope(access, &current)?;
+        Self::validate_observation(&current)?;
+        let mut ids = Vec::with_capacity(current.len());
+        let mut additions = Vec::new();
+        let mut next = self.next;
+        for bound in current {
+            if let Some(entry) = self.entries.iter().find(|e| e.bound.matches(&bound)) {
+                ids.push(entry.id.clone());
+                continue;
+            }
+            next = next.checked_add(1).ok_or(ErrorCode::Unavailable)?;
+            let id = format!("{}{:016x}-{next}", bound.identity.prefix(), self.namespace);
+            ids.push(id.clone());
+            additions.push(Binding { id, bound });
+        }
+
+        let replaced =
+            |entry: &Binding| additions.iter().any(|new| new.bound.replaces(&entry.bound));
+        let retained = self.entries.iter().filter(|entry| !replaced(entry)).count();
+        if retained + additions.len() > MAX_BINDINGS {
+            return Err(ErrorCode::Unavailable);
+        }
+        self.retire(replaced);
+        self.entries.extend(additions);
+        self.next = next;
+        Ok(ids)
     }
 
     pub fn resolve(

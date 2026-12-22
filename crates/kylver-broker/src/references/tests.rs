@@ -7,6 +7,8 @@ use kylver_protocol::automation::Isolation;
 
 use super::*;
 
+mod batch;
+
 const TTL: Duration = Duration::from_secs(5);
 
 struct Session {
