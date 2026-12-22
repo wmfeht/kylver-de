@@ -24,6 +24,15 @@ impl<T: HostTransport> HostRuntime<T> {
     fn process_event(&mut self, event: WaylandEvent) {
         use WaylandEvent::*;
         match event {
+            ObservePanel {
+                surface_id,
+                reply,
+                deadline,
+            } => {
+                if let Ok(fd) = std::sync::Arc::try_unwrap(reply) {
+                    self.request_observation(SurfaceKey::Wayland(surface_id), fd, deadline);
+                }
+            }
             OutputChanged(change) => self.handle_output_change(change),
             StateSnapshot(snapshot) => self.compositor_snapshot(*snapshot),
             ThemeChanged(payload) => self.theme_changed(&payload),
@@ -266,6 +275,9 @@ impl<T: HostTransport> HostRuntime<T> {
         let next_dpms_on = snapshot.dpms_on;
         let overview_active = snapshot.overview.is_some();
         let locked = snapshot.locked;
+        if locked {
+            self.observation = None;
+        }
         let _ = self
             .idle_daemon
             .sync_from_compositor_snapshot(locked, next_dpms_on);
@@ -291,6 +303,7 @@ impl<T: HostTransport> HostRuntime<T> {
     }
 
     fn gpu_reset(&mut self) {
+        self.observation = None;
         tracing::info!(target: super::LOG_TARGET, "received compositor gpu_reset; resyncing all panel atlases");
         for panel in self.panels.values_mut() {
             panel.in_flight_seq = None;
@@ -322,6 +335,7 @@ impl<T: HostTransport> HostRuntime<T> {
         let _ = self.idle_daemon.on_lock_state_changed(locked, secure);
         self.idle_daemon.sync_to_service(self.hub.idle());
         if locked {
+            self.observation = None;
             self.dismiss_hdr_popover();
         }
     }
@@ -334,12 +348,20 @@ impl<T: HostTransport> HostRuntime<T> {
 
     fn frame_done(&mut self, panel_id: &str, slot_idx: u32, frame_seq: u32) {
         if let Some(panel) = self.panels.get_mut(panel_id) {
-            if panel.in_flight_seq == Some(frame_seq) {
+            let current = panel.in_flight_seq == Some(frame_seq);
+            if current {
                 panel.in_flight_seq = None;
             }
-            let _ = guard_panel_call(panel_id, "on_frame_done", || {
+            let acknowledged = guard_panel_call(panel_id, "on_frame_done", || {
                 panel.driver.on_frame_done(slot_idx, frame_seq);
             });
+            if current
+                && let Some(request) = self.observation.take_if(|r| r.targets(panel))
+                && acknowledged.is_some()
+                && !self.idle_daemon.lock_status().locked
+            {
+                request.deliver(panel, slot_idx, frame_seq);
+            }
         }
     }
 

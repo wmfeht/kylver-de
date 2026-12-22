@@ -15,10 +15,11 @@ impl<T: HostTransport> HostRuntime<T> {
         let now = Instant::now();
         let mut panicked_panels = Vec::new();
         for panel in self.panels.values_mut() {
-            if let Some(id) = step_panel(panel, now, &self.dispatcher) {
+            if let Some(id) = step_panel(panel, now, &self.dispatcher, self.observation.as_mut()) {
                 panicked_panels.push(id);
             }
         }
+        self.observation.take_if(|r| !r.submitted());
         for panel_id in panicked_panels {
             self.recover_from_panel_panic(&panel_id);
         }
@@ -30,6 +31,7 @@ fn step_panel(
     panel: &mut MountedPanel,
     now: Instant,
     dispatcher: &ShellDispatcher,
+    observation: Option<&mut super::observation::Observation>,
 ) -> Option<String> {
     let panel_id = panel.panel_id.clone();
     let visible =
@@ -69,6 +71,9 @@ fn step_panel(
             sync_panel_blur_rect(panel);
             panel.wayland.commit_frame(&meta);
             panel.in_flight_seq = Some(meta.frame_seq);
+            if let Some(request) = observation {
+                request.committed(panel, meta.slot_idx, meta.frame_seq);
+            }
         }
         Some(Ok(None)) => {}
         Some(Err(err)) => {

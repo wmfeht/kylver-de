@@ -135,6 +135,7 @@ fn settings_host(hub: &ServiceHub, ext_mgr: &Arc<Mutex<ExtensionManager>>) -> (T
     let idle_daemon = IdleDaemon::new(&snap.config.idle, PathBuf::from("/tmp/stay-awake"));
     let (transport, records) = MockHostTransport::new();
     let host = HostRuntime {
+        observation: None,
         hub: hub.clone(),
         wayland: transport,
         dispatcher: ShellDispatcher::noop(),

@@ -39,7 +39,14 @@ impl ShellHost {
     /// signal handlers, or running the event loop fails.
     pub fn run(self) -> Result<(), ShellHostError> {
         let client = WaylandShellClient::connect_to_env()?;
-        self.run_with_client(client)
+        self.run_with_client(client, false)
+    }
+
+    pub fn run_offline(self) -> Result<(), ShellHostError> {
+        let inherited = std::env::var("WAYLAND_SOCKET").is_ok();
+        let client = WaylandShellClient::connect_to_env()?;
+        let observe = inherited && self.hub.sync().is_offline();
+        self.run_with_client(client, observe)
     }
 
     /// Runs the shell event loop on an already-connected Wayland [`Connection`] (ideal for
@@ -50,11 +57,16 @@ impl ShellHost {
     /// dispatch fails.
     pub fn run_with_connection(self, connection: Connection) -> Result<(), ShellHostError> {
         let client = WaylandShellClient::from_connection(connection)?;
-        self.run_with_client(client)
+        self.run_with_client(client, false)
     }
 
-    fn run_with_client(mut self, client: WaylandShellClient) -> Result<(), ShellHostError> {
-        let (connection, event_queue, wayland_state) = client.into_parts();
+    fn run_with_client(
+        mut self,
+        client: WaylandShellClient,
+        observe: bool,
+    ) -> Result<(), ShellHostError> {
+        let (connection, event_queue, mut wayland_state) = client.into_parts();
+        wayland_state.offline_observations = observe;
         let mut event_loop: EventLoop<HostRuntime<WaylandShellState>> = EventLoop::try_new()?;
         let loop_handle = event_loop.handle();
 
@@ -175,6 +187,7 @@ impl ShellHost {
     fn assemble_runtime(mut self, args: RuntimeBuildArgs) -> HostRuntime<WaylandShellState> {
         let last_slices = args.latest_snapshot.slices;
         HostRuntime {
+            observation: None,
             hub: self.hub,
             wayland: args.wayland,
             dispatcher: args.dispatcher,
