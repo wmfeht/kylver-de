@@ -42,6 +42,8 @@ pub struct Annotation {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub name_suffix: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub action: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub intent: Option<String>,
@@ -59,6 +61,11 @@ impl Annotation {
             self.max_marks
                 .is_none_or(|limit| (1..=128).contains(&limit)),
         )?;
+        check(self.name_suffix.as_deref().is_none_or(|suffix| {
+            suffix.len() <= 256
+                && !suffix.trim().is_empty()
+                && !suffix.chars().any(char::is_control)
+        }))?;
         check(self.strategy == Strategy::Raw || self.offset.is_none())?;
         check(self.strategy == Strategy::Adaptive || self.intent.is_none() && !self.send_crop)?;
         check(self.intent.as_deref().is_none_or(|text| {
