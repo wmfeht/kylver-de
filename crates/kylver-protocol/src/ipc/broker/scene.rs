@@ -19,6 +19,13 @@ pub fn path(control: &Path) -> PathBuf {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct ShowActivity {
+    pub version: u32,
+    pub activity: NonZeroU64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct InspectPanel {
     pub version: u32,
     pub grant: NonZeroU64,
@@ -41,5 +48,37 @@ pub struct PanelScene {
 #[serde(tag = "event", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Event {
     Panel(PanelScene),
+    Presented { activity: NonZeroU64 },
     Revoked,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::automation::{read_frame, write_frame};
+
+    #[test]
+    fn scene_activity_is_distinct_from_panel_inspection() {
+        let request = ShowActivity {
+            version: VERSION,
+            activity: NonZeroU64::MIN,
+        };
+        let mut frame = Vec::new();
+        write_frame(&mut frame, &request, FRAME_BYTES).expect("activity");
+        assert_eq!(frame, b"{\"version\":1,\"activity\":1}\n");
+        assert!(read_frame::<InspectPanel>(&mut frame.as_slice(), FRAME_BYTES).is_err());
+        for bytes in [
+            "{\"version\":1,\"activity\":0}\n",
+            "{\"version\":1,\"activity\":2,\"grant\":1,\"panel\":2}\n",
+            "{\"version\":1,\"activity\":2,\"activity\":2}\n",
+        ] {
+            assert!(read_frame::<ShowActivity>(&mut bytes.as_bytes(), FRAME_BYTES).is_err());
+        }
+        frame.clear();
+        let receipt = Event::Presented {
+            activity: request.activity,
+        };
+        write_frame(&mut frame, &receipt, FRAME_BYTES).expect("receipt");
+        assert_eq!(frame, b"{\"event\":\"presented\",\"activity\":1}\n");
+    }
 }

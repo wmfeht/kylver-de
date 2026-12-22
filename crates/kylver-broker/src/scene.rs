@@ -1,13 +1,17 @@
 // SPDX-License-Identifier: MIT
 
+use std::num::NonZeroU64;
 use std::path::Path;
-use std::time::Instant;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use kylver_protocol::automation::{read_frame, write_frame};
 use kylver_protocol::ipc::{
     broker::{
         TrustedExecutable,
-        scene::{Event, FRAME_BYTES, HANDSHAKE, InspectPanel, PanelScene, VERSION, path},
+        scene::{
+            Event, FRAME_BYTES, HANDSHAKE, InspectPanel, PanelScene, ShowActivity, VERSION, path,
+        },
     },
     default_socket_path,
 };
@@ -16,11 +20,65 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 use tokio::time::timeout_at;
 
-pub struct SceneWatch {
-    scene: PanelScene,
+struct Channel {
     peer: UnixStream,
     compositor: TrustedExecutable,
     deadline: Instant,
+}
+
+impl Channel {
+    async fn open(
+        socket: &Path,
+        compositor: TrustedExecutable,
+        request: &impl serde::Serialize,
+        deadline: Instant,
+    ) -> Option<(Self, Event)> {
+        if Instant::now() >= deadline {
+            return None;
+        }
+        let handshake = deadline.min(Instant::now() + HANDSHAKE);
+        let connect = async {
+            let mut peer = UnixStream::connect(socket).await.ok()?;
+            if !compositor.authenticates(&peer) || Instant::now() >= handshake {
+                return None;
+            }
+            let mut frame = Vec::new();
+            write_frame(&mut frame, request, FRAME_BYTES).ok()?;
+            peer.write_all(&frame).await.ok()?;
+            let event = receive(&mut peer).await?;
+            let channel = Self {
+                peer,
+                compositor,
+                deadline,
+            };
+            (channel.current() && Instant::now() < handshake).then_some((channel, event))
+        };
+        timeout_at(handshake.into(), connect).await.ok()?
+    }
+
+    fn current(&self) -> bool {
+        let mut fds = [PollFd::new(&self.peer, PollFlags::IN | PollFlags::RDHUP)];
+        self.compositor.authenticates(&self.peer)
+            && matches!(poll(&mut fds, Some(&Timespec::default())), Ok(0))
+            && Instant::now() < self.deadline
+    }
+
+    async fn revoked(&mut self) {
+        // Any further bytes, EOF or transport error revoke the watch.
+        while self.current() {
+            let check = self
+                .deadline
+                .min(Instant::now() + Duration::from_millis(50));
+            if timeout_at(check.into(), self.peer.read_u8()).await.is_ok() {
+                break;
+            }
+        }
+    }
+}
+
+pub struct SceneWatch {
+    scene: PanelScene,
+    channel: Channel,
 }
 
 impl SceneWatch {
@@ -35,45 +93,61 @@ impl SceneWatch {
         scope: InspectPanel,
         deadline: Instant,
     ) -> Option<Self> {
-        if scope.version != VERSION || Instant::now() >= deadline {
+        if scope.version != VERSION {
             return None;
         }
-        let handshake = deadline.min(Instant::now() + HANDSHAKE);
-        let connect = async {
-            let mut peer = UnixStream::connect(socket).await.ok()?;
-            if !compositor.authenticates(&peer) || Instant::now() >= handshake {
-                return None;
-            }
-            let mut frame = Vec::new();
-            write_frame(&mut frame, &scope, FRAME_BYTES).ok()?;
-            peer.write_all(&frame).await.ok()?;
-            let scene = receive(&mut peer).await?;
-            let watch = Self {
-                scene,
-                peer,
-                compositor,
-                deadline,
-            };
-            (Instant::now() < handshake && watch.current()?.scope == scope).then_some(watch)
+        let (channel, Event::Panel(scene)) =
+            Channel::open(socket, compositor, &scope, deadline).await?
+        else {
+            return None;
         };
-        timeout_at(handshake.into(), connect).await.ok()?
+        (scene.scope == scope).then_some(Self { scene, channel })
     }
 
     pub fn current(&self) -> Option<&PanelScene> {
-        let mut fds = [PollFd::new(&self.peer, PollFlags::IN | PollFlags::RDHUP)];
-        (self.compositor.authenticates(&self.peer)
-            && matches!(poll(&mut fds, Some(&Timespec::default())), Ok(0))
-            && Instant::now() < self.deadline)
-            .then_some(&self.scene)
+        self.channel.current().then_some(&self.scene)
     }
 
     pub async fn revoked(mut self) {
-        // Any further bytes, EOF or transport error revoke the one-shot snapshot.
-        let _ = timeout_at(self.deadline.into(), self.peer.read_u8()).await;
+        self.channel.revoked().await;
     }
 }
 
-async fn receive(peer: &mut UnixStream) -> Option<PanelScene> {
+pub struct ActivityWatch(Option<Channel>);
+
+impl ActivityWatch {
+    pub async fn start(deadline: Instant) -> Option<Self> {
+        let compositor = TrustedExecutable::sibling("kylver", None)?;
+        Self::open(&path(&default_socket_path()), compositor, deadline).await
+    }
+
+    async fn open(socket: &Path, compositor: TrustedExecutable, deadline: Instant) -> Option<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let request = ShowActivity {
+            version: VERSION,
+            activity: NonZeroU64::new(NEXT.fetch_add(1, Ordering::Relaxed))?,
+        };
+        let (channel, Event::Presented { activity }) =
+            Channel::open(socket, compositor, &request, deadline).await?
+        else {
+            return None;
+        };
+        (activity == request.activity).then_some(Self(Some(channel)))
+    }
+
+    pub fn current(&self) -> bool {
+        self.0.as_ref().is_some_and(Channel::current)
+    }
+
+    pub async fn revoked(&mut self) {
+        if let Some(channel) = &mut self.0 {
+            channel.revoked().await;
+            self.0 = None;
+        }
+    }
+}
+
+async fn receive(peer: &mut UnixStream) -> Option<Event> {
     let mut bytes = [0; FRAME_BYTES];
     let mut len = 0;
     while len < bytes.len() {
@@ -84,10 +158,8 @@ async fn receive(peer: &mut UnixStream) -> Option<PanelScene> {
         len += count;
         if bytes[..len].contains(&b'\n') {
             let mut input = &bytes[..len];
-            let Event::Panel(scene) = read_frame(&mut input, FRAME_BYTES).ok()?? else {
-                return None;
-            };
-            return input.is_empty().then_some(scene);
+            let event = read_frame(&mut input, FRAME_BYTES).ok()??;
+            return input.is_empty().then_some(event);
         }
     }
     None
@@ -153,3 +225,6 @@ mod tests {
         assert!(bytes.is_empty());
     }
 }
+
+#[cfg(test)]
+mod activity_tests;
