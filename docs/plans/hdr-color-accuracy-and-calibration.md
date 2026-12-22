@@ -113,7 +113,7 @@ These items live strictly in Layer 0 (`kylver-tokens`, `kylver-protocol`, `kylve
     - Oklab compression keeps in-gamut colors within `< 1e-4`, preserves hue angle within `< 0.5°`, and handles negative LMS values without `NaN`.
   - **Verification:** `mise run test -- hdr::tests` and `mise run check`.
 
-- [ ] **Calibration tokens, patch presets, and IPC contract**
+- [x] **Calibration tokens, patch presets, and IPC contract**
   - **Branch:** `hdr/calibration-tokens-and-ipc`
   - **Depends on:** None
   - **Parallelizable with:** `hdr/cube-lut-and-delta-e`, `hdr/core-colorimetry-math`
