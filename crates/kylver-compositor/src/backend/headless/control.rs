@@ -39,6 +39,14 @@ pub(super) enum HeadlessControl {
         keys: Vec<(u32, bool)>,
         reply: mpsc::Sender<bool>,
     },
+    Advance {
+        ms: u64,
+        reply: mpsc::Sender<Option<u64>>,
+    },
+    Sample {
+        window: WindowId,
+        reply: mpsc::Sender<Option<u64>>,
+    },
     CaptureWindow {
         window: WindowId,
         revision: u64,
@@ -106,6 +114,20 @@ impl HeadlessHandle {
         let (reply, rx) = mpsc::channel();
         self.send_control(message(reply))?;
         rx.recv().context(context)
+    }
+
+    pub fn advance_animations(&self, ms: u64) -> anyhow::Result<Option<u64>> {
+        self.request(
+            |reply| HeadlessControl::Advance { ms, reply },
+            "headless compositor exited during animation step",
+        )
+    }
+
+    pub fn sample_window(&self, window: WindowId) -> anyhow::Result<Option<u64>> {
+        self.request(
+            |reply| HeadlessControl::Sample { window, reply },
+            "headless compositor exited during surface sample",
+        )
     }
 
     /// Returns the Wayland socket name (`WAYLAND_DISPLAY`) bound by this headless compositor.
@@ -364,6 +386,12 @@ impl LoopData {
             } => {
                 let _ = reply.send(self.target_keys(window, revision, dry_run, &keys));
             }
+            HeadlessControl::Advance { ms, reply } => {
+                let _ = reply.send(self.advance_animations(ms));
+            }
+            HeadlessControl::Sample { window, reply } => {
+                let _ = reply.send(self.sample_window(window));
+            }
             HeadlessControl::CaptureWindow {
                 window,
                 revision,
@@ -430,6 +458,25 @@ impl LoopData {
                 self.state.should_quit = true;
             }
         }
+    }
+
+    fn advance_animations(&mut self, mut ms: u64) -> Option<u64> {
+        use std::time::Duration;
+        if ms > kylver_protocol::automation::Limits::default().max_wait_ms {
+            return None;
+        }
+        let total = self.virtual_ms?.checked_add(ms)?;
+        self.state
+            .last_tick
+            .checked_add(Duration::from_millis(ms))?;
+        while ms > 0 {
+            let dt = ms.min(16);
+            self.state
+                .tick_animations_at(self.state.last_tick + Duration::from_millis(dt));
+            ms -= dt;
+        }
+        self.virtual_ms = Some(total);
+        self.virtual_ms
     }
 
     fn input_time_ms(&self) -> u32 {

@@ -54,11 +54,21 @@ impl TestHarness {
         active_layout: Option<&str>,
         bindings: Option<&str>,
     ) -> Self {
-        Self::start_inner(size, active_layout, bindings, false)
+        Self::start_inner(size, active_layout, bindings, false, spawn_headless)
     }
 
     pub(super) fn start_with_control(size: Size) -> Self {
-        Self::start_inner(size, Some("kylver.master"), None, true)
+        Self::start_inner(size, Some("kylver.master"), None, true, spawn_headless)
+    }
+
+    pub(super) fn start_virtual(size: Size) -> Self {
+        Self::start_inner(
+            size,
+            None,
+            None,
+            false,
+            kylver_compositor::backend::headless::spawn_headless_virtual,
+        )
     }
 
     fn start_inner(
@@ -66,6 +76,7 @@ impl TestHarness {
         active_layout: Option<&str>,
         bindings: Option<&str>,
         control: bool,
+        spawn: fn(CompositorConfig) -> anyhow::Result<HeadlessHandle>,
     ) -> Self {
         let slot = HarnessSlot::acquire();
         let tmp = TempDir::new().expect("create temp dir for headless Wayland socket");
@@ -89,7 +100,7 @@ impl TestHarness {
             user_theme_path: Some(tmp.path().join("theme.toml")),
             ..CompositorConfig::default()
         };
-        let handle = spawn_headless(config).expect("spawn headless compositor");
+        let handle = spawn(config).expect("spawn headless compositor");
         Self {
             tmp,
             handle,
