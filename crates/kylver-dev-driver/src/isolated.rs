@@ -7,6 +7,7 @@ mod client;
 mod command;
 mod input;
 mod observation;
+mod wait;
 
 use std::collections::HashMap;
 use std::env;
@@ -31,6 +32,7 @@ type Response = std::result::Result<Value, Code>;
 
 pub(crate) struct Isolated {
     timing: Timing,
+    virtual_ms: u64,
     child: Child,
     app: Option<app::Application>,
     accessibility: Option<accessibility::Bus>,
@@ -54,24 +56,33 @@ impl Drop for Isolated {
     }
 }
 
-fn launch_host(runtime: &Path, socket: &Path, display: &Path, app_mode: bool) -> Result<Child> {
+fn launch_host(
+    runtime: &Path,
+    socket: &Path,
+    display: &Path,
+    private_host: bool,
+    timing: Timing,
+) -> Result<Child> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let layouts = root.join("layouts");
     let workflows = root.join("workflows");
-    let name = if app_mode {
+    let name = if private_host {
         "kylver-test-host"
     } else {
         "kylver"
     };
     let mut host = Command::new(env::current_exe()?.with_file_name(name));
     host.env("XDG_RUNTIME_DIR", runtime);
-    if app_mode {
+    if private_host {
         host.arg(display)
             .arg(socket)
             .arg(layouts)
             .arg(workflows)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped());
+        if timing != Timing::Realtime {
+            host.arg("virtual");
+        }
     } else {
         host.args([
             "--backend",
@@ -129,7 +140,8 @@ impl Isolated {
                 .context("missing runtime name")?
                 .to_string_lossy()
         );
-        let child = launch_host(runtime.path(), &socket, &display, app.is_some())?;
+        let private_host = app.is_some() || timing == Timing::Virtual;
+        let child = launch_host(runtime.path(), &socket, &display, private_host, timing)?;
         let grants = if request.request.is_empty() {
             vec!["inspect".into()]
         } else {
@@ -144,6 +156,7 @@ impl Isolated {
         };
         let mut session = Self {
             timing,
+            virtual_ms: 0,
             id,
             refs: observation::References::default(),
             images: images::Store::default(),
@@ -158,7 +171,7 @@ impl Isolated {
             history: HashMap::new(),
         };
         let deadline = Instant::now() + Duration::from_secs(8);
-        while !session.ready(&display, app.is_some()) {
+        while !session.ready(&display, private_host) {
             ensure!(
                 session.child.try_wait()?.is_none() && Instant::now() < deadline,
                 "compositor startup failed"
@@ -182,8 +195,8 @@ impl Isolated {
         Ok(session)
     }
 
-    fn ready(&self, display: &Path, app_mode: bool) -> bool {
-        if !app_mode {
+    fn ready(&self, display: &Path, private_host: bool) -> bool {
+        if !private_host {
             return self.runtime.path().join("ready").is_file();
         }
         [display, self.socket.as_path()].iter().all(|p| {

@@ -226,10 +226,24 @@ pub(super) fn exchange<T>(
     request: &impl Serialize,
     receive: impl FnOnce(&mut dyn BufRead) -> Option<T>,
 ) -> Result<Option<T>, Code> {
+    exchange_until(
+        child,
+        request,
+        Instant::now() + Duration::from_secs(2),
+        receive,
+    )
+}
+
+pub(super) fn exchange_until<T>(
+    child: &mut Child,
+    request: &impl Serialize,
+    deadline: Instant,
+    receive: impl FnOnce(&mut dyn BufRead) -> Option<T>,
+) -> Result<Option<T>, Code> {
+    let tx = child.stdin.as_ref().ok_or(Code::Unavailable)?;
+    ready(tx, PollFlags::OUT, deadline).map_err(|_| Code::Unavailable)?;
     let mut tx = child.stdin.take().ok_or(Code::Unavailable)?;
     let rx = child.stdout.take().ok_or(Code::Unavailable)?;
-    let deadline = Instant::now() + Duration::from_secs(2);
-    ready(&tx, PollFlags::OUT, deadline).map_err(|_| Code::Unavailable)?;
     // One writer, with a frame bounded to Linux PIPE_BUF. Retire both ends on any
     // uncertain reply so a delayed response cannot acknowledge the next request.
     if write_frame(&mut tx, request, 4096).is_err() {

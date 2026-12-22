@@ -2,10 +2,10 @@
 
 use std::io::{BufReader, Read};
 use std::os::unix::net::UnixStream;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use kylver_protocol::automation::{
-    InputTarget, Limits, MAX_REPLY_BYTES, MAX_REQUEST_BYTES, Modal, OutcomeStrength, read_frame,
+    InputTarget, MAX_REPLY_BYTES, MAX_REQUEST_BYTES, Modal, OutcomeStrength, Timing, read_frame,
     write_frame,
 };
 use kylver_protocol::ipc::{CompositorSnapshot, ControlRequest, ControlResponse, SceneTarget};
@@ -65,24 +65,6 @@ impl References {
             target,
         })
     }
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Wait {
-    until: Until,
-    #[serde(default = "default_timeout")]
-    timeout_ms: u64,
-}
-
-fn default_timeout() -> u64 {
-    Limits::default().max_wait_ms
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Until {
-    settled: bool,
 }
 
 pub(super) fn snapshot(value: Value) -> Result<CompositorSnapshot, Code> {
@@ -146,21 +128,15 @@ impl Isolated {
             "settling":snapshot.settling,"granted":self.grants,
             "overview":overview.is_some(),"overview_state":overview_state,"locked":false
         });
+        result["timing"] = json!(self.timing);
+        if self.timing != Timing::Realtime {
+            result["virtual_ms"] = json!(self.virtual_ms);
+        }
         if let Some(app) = &mut self.app {
             let window = self.refs.window(&self.id, app.window_id());
             result["application"] = app.observation(window, &snapshot.windows)?;
         }
         Ok(result)
-    }
-
-    pub(super) fn wait(&mut self, args: Value) -> Response {
-        let wait = Wait::deserialize(args).map_err(|_| Code::InvalidArgument)?;
-        if !wait.until.settled || !(1..=default_timeout()).contains(&wait.timeout_ms) {
-            return Err(Code::InvalidArgument);
-        }
-        let deadline = Instant::now() + Duration::from_millis(wait.timeout_ms);
-        let scene = wait_for_scene(deadline, || self.poll_snapshot(deadline))?;
-        self.observation(&scene)
     }
 
     pub(super) fn poll_snapshot(&mut self, deadline: Instant) -> Result<CompositorSnapshot, Code> {
@@ -198,24 +174,6 @@ impl Isolated {
     }
 }
 
-fn wait_for_scene(
-    deadline: Instant,
-    mut sample: impl FnMut() -> Result<CompositorSnapshot, Code>,
-) -> Result<CompositorSnapshot, Code> {
-    while Instant::now() < deadline {
-        let result = sample();
-        let remaining = deadline
-            .checked_duration_since(Instant::now())
-            .ok_or(Code::Timeout)?;
-        let scene = result?;
-        if !scene.settling && scene.windows.iter().all(|w| !w.settling) {
-            return Ok(scene);
-        }
-        std::thread::sleep(remaining.min(Duration::from_millis(10)));
-    }
-    Err(Code::Timeout)
-}
-
 struct DeadlineReader {
     stream: UnixStream,
     deadline: Instant,
@@ -237,7 +195,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn isolated_scene_wait_rejects_late_settlement_and_untrusted_snapshots() {
+    fn isolated_scene_rejects_untrusted_snapshots() {
         let mut scene = CompositorSnapshot::default();
         assert_eq!(snapshot(json!(scene)), Err(Code::Unsupported));
         scene.max_outcome_strength = Some(OutcomeStrength::Committed);
@@ -249,22 +207,6 @@ mod tests {
         assert_eq!(snapshot(missing), Err(Code::Unsupported));
         scene.blocking_modal = Some(SceneTarget::Protected);
         assert_eq!(snapshot(json!(scene)), Err(Code::ProtectedSurface));
-        scene.blocking_modal = None;
-        scene.settling = true;
-        let deadline = Instant::now() + Duration::from_millis(5);
-        assert_eq!(
-            wait_for_scene(deadline, || Ok(scene.clone())),
-            Err(Code::Timeout)
-        );
-        scene.settling = false;
-        let deadline = Instant::now() + Duration::from_millis(5);
-        assert_eq!(
-            wait_for_scene(deadline, || {
-                std::thread::sleep(Duration::from_millis(10));
-                Ok(scene.clone())
-            }),
-            Err(Code::Timeout)
-        );
     }
 
     #[test]
