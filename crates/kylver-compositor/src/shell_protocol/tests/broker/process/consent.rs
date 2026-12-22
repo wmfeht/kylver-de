@@ -17,6 +17,8 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 
 use super::*;
 
+mod native;
+
 async fn cli(dir: &Path) -> (Process, UnixStream) {
     let dir = tempfile::tempdir_in(dir).expect("client directory");
     let socket = dir.path().join("client");
