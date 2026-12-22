@@ -63,7 +63,7 @@ fn valid_keys(keys: &[(u32, Option<Modifier>)]) -> bool {
             Some(Modifier::Alt | Modifier::Super) => false,
             None | Some(Modifier::Shift) => match key {
                 2..=13 | 15..=27 | 30..=41 | 43..=53 => true,
-                1 | 14 | 28 | 57 | 102..=109 | 111 => modifier.is_none(),
+                1 | 14 | 28 | 57 | 60 | 102..=109 | 111 => modifier.is_none(),
                 _ => false,
             },
         })
@@ -246,11 +246,27 @@ mod tests {
         assert!(valid_keys(&[(1, None), (14, None), (28, None), (57, None)]));
         assert!(valid_keys(&[
             (15, shift),
+            (60, None),
             (30, ctrl),
             (33, ctrl),
             (38, ctrl)
         ]));
-        for disallowed in [1, 14, 28, 29, 42, 54, 56, 57, 58, 102, 111, 125, u32::MAX] {
+        for disallowed in [
+            1,
+            14,
+            28,
+            29,
+            42,
+            54,
+            56,
+            57,
+            58,
+            60,
+            102,
+            111,
+            125,
+            u32::MAX,
+        ] {
             assert!(!valid_keys(&[(30, None), (disallowed, shift)]));
         }
         for modifier in [ctrl, Some(Modifier::Alt), Some(Modifier::Super)] {

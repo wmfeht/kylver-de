@@ -151,11 +151,14 @@ From the checkout, run one of these commands with Strata on `PATH`. The second c
 mise run demo-strata
 mise run demo-strata -- --show
 mise run demo-strata -- --overlays
+mise run demo-strata -- --rename
 ```
 
 The [demo](../../scripts/demo-strata.py) starts the installed file manager under Kylver, enters `Projects`, previews `Launch.txt`, closes the preview and returns to `Demo`. It checks the folder titles and accessible names. It verifies that the preview contains `Launch Strata on Wayland.` and saves five PNGs and a JSONL trace in a new `target/strata-demo-*` directory. Use `mise run demo-strata -- --strata /absolute/path/to/strata --output-dir /path/to/runs` to override the executable and output parent.
 
 Use `--overlays` to compare a populated directory before annotation, with every mapped control and with only Markdown files. The script checks all 57 file and folder rows and compares the three selected names, numbers and rectangles on the same frame. It clicks the project brief in the latest screenshot and verifies the preview text. This last check only needs positive evidence of the filename and document text because the preview can extend beyond the tree limit. Each run saves the screenshots and JSONL trace in its own directory. Add `--show` to see each step.
+
+Use `--rename` to open the writable sample project, invoke the Rename editor with F2, replace `Launch.txt` with `Brief.txt` and check the preview text. The script checks that the old row disappears and saves four screenshots. The [disposable workspace](#test-file-changes-in-a-disposable-workspace) is discarded when the session ends.
 
 The demo needs Python 3, Bubblewrap at `/usr/bin/bwrap`, user namespaces, `/usr/bin/dbus-daemon`, `/usr/lib/at-spi2-registryd` and a Strata build with AT-SPI support. The driver starts a private accessibility bus when inspection is granted. A missing provider can leave discovery unavailable while keyboard input and capture still work.
 
@@ -212,7 +215,7 @@ Confirm that `focused_window`, `keyboard_owner.ref` and any `blocking_modal.ref`
 {"id":13,"op":"image.read","handle":"IMAGE_HANDLE","offset":0}
 ```
 
-Send up to 256 taps in a batch. Use printable US ASCII text, `Backspace`, `Enter`, `Escape`, `Space`, `Tab`, arrow keys such as `ArrowDown`, `Home`, `End`, `PageUp`, `PageDown` or `Delete`. Put Enter or Escape last. Supported chords include Shift+Tab and Ctrl+L, Ctrl+A and Ctrl+F. For example, use `{"key":"L","mods":["ctrl"]}` for a location field. Held keys and global shortcuts are unavailable.
+Send up to 256 taps in a batch. Use printable US ASCII text, `Backspace`, `Enter`, `Escape`, `Space`, `Tab`, `F2`, arrow keys such as `ArrowDown`, `Home`, `End`, `PageUp`, `PageDown` or `Delete`. Put Enter or Escape last. Supported chords include Shift+Tab and Ctrl+L, Ctrl+A and Ctrl+F. For example, use `{"key":"L","mods":["ctrl"]}` for a location field. Held keys and global shortcuts are unavailable.
 
 ### Capture the window
 
