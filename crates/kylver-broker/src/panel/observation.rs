@@ -64,12 +64,12 @@ impl PanelInspection {
     pub(crate) fn delivery_frame(
         &mut self,
         refs: &mut crate::references::References,
-        reply: Reply,
+        reply: &mut Reply,
         snapshot: Option<Cursor>,
         client_current: impl FnOnce() -> bool,
     ) -> Result<(Vec<u8>, Option<Cursor>), ErrorCode> {
         let mut frame = Vec::new();
-        write_frame(&mut frame, &reply, MAX_REPLY_BYTES).map_err(|_| ErrorCode::FrameTooLarge)?;
+        write_frame(&mut frame, reply, MAX_REPLY_BYTES).map_err(|_| ErrorCode::FrameTooLarge)?;
         if !client_current() {
             return Err(ErrorCode::Revoked);
         }
@@ -78,13 +78,18 @@ impl PanelInspection {
             Err(ErrorCode::StaleFrame) => {
                 if reply
                     .error
+                    .as_ref()
                     .is_some_and(|error| error.code == ErrorCode::Timeout)
                 {
                     return Ok((frame, None));
                 }
                 frame.clear();
-                let stale = Reply::failure(reply.id, ErrorCode::StaleFrame, "panel frame changed");
-                write_frame(&mut frame, &stale, MAX_REPLY_BYTES)
+                *reply = Reply::failure(
+                    reply.id.take(),
+                    ErrorCode::StaleFrame,
+                    "panel frame changed",
+                );
+                write_frame(&mut frame, reply, MAX_REPLY_BYTES)
                     .map_err(|_| ErrorCode::FrameTooLarge)?;
                 Ok((frame, None))
             }
