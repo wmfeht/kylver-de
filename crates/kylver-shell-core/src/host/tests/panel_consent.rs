@@ -195,26 +195,59 @@ fn window_consent_cannot_reuse_a_bar_decision_or_change_output() {
         host.tick_timers(Instant::now());
         assert_eq!(answer(bar), [0]);
 
-        for replace in [false, true] {
-            let rx = request_target(host, client, window);
-            let id = prompt_id(host);
-            let (_, _, purpose) = host.active_modal.agent_consent().expect("window");
-            assert!(
-                matches!(purpose, ConsentPurpose::FocusedWindow { output } if output == "DP-1")
-            );
-            assert!(!host.active_modal.answer_agent_consent(stale, true));
-            assert!(answer(request(host, client)).is_empty());
-            assert!(host.active_modal.answer_agent_consent(id, true));
-            host.hide_retired_panel(LUAU_MODAL_SURFACE_ID);
-            if replace {
-                host.outputs.get_mut(&1).expect("output").connector_name = "DP-2".into();
-            }
-            host.tick_timers(Instant::now());
-            if replace {
-                assert!(answer(rx).is_empty());
-            } else {
-                assert_eq!(answer(rx), [1]);
-            }
-        }
+        let rx = request_target(host, client, window);
+        let id = prompt_id(host);
+        let (_, _, purpose) = host.active_modal.agent_consent().expect("window");
+        assert!(matches!(purpose, ConsentPurpose::FocusedWindow { output } if output == "DP-1"));
+        assert!(!host.active_modal.answer_agent_consent(stale, true));
+        assert!(answer(request(host, client)).is_empty());
+        assert!(host.active_modal.answer_agent_consent(id, true));
+        host.hide_retired_panel(LUAU_MODAL_SURFACE_ID);
+        host.tick_timers(Instant::now());
+        assert_eq!(answer(rx), [1]);
+        check_output_replacement(host, client, window);
+    });
+}
+
+#[cfg(debug_assertions)]
+fn check_output_replacement(host: &mut TestHost, client: &UnixStream, target: InspectionTarget) {
+    let rx = request_target(host, client, target);
+    let id = prompt_id(host);
+    assert!(host.active_modal.answer_agent_consent(id, true));
+    host.hide_retired_panel(LUAU_MODAL_SURFACE_ID);
+    host.outputs.get_mut(&1).expect("output").connector_name = "DP-2".into();
+    host.tick_timers(Instant::now());
+    assert!(answer(rx).is_empty());
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn window_updates_consent_needs_a_fresh_decision_on_the_same_output() {
+    use kylver_services::ConsentPurpose;
+
+    with_client(|host, client| {
+        let fixed = InspectionTarget::FocusedWindow;
+        let updates = InspectionTarget::FocusedWindowUpdates;
+        let first = request_target(host, client, fixed);
+        let stale = prompt_id(host);
+        assert!(answer(request_target(host, client, updates)).is_empty());
+        assert!(host.active_modal.answer_agent_consent(stale, true));
+        host.hide_retired_panel(LUAU_MODAL_SURFACE_ID);
+        host.tick_timers(Instant::now());
+        assert_eq!(answer(first), [1]);
+
+        let rx = request_target(host, client, updates);
+        let id = prompt_id(host);
+        let (_, _, purpose) = host.active_modal.agent_consent().expect("updates");
+        assert!(matches!(
+            purpose, ConsentPurpose::FocusedWindowUpdates { output } if output == "DP-1"
+        ));
+        assert!(!host.active_modal.answer_agent_consent(stale, true));
+        assert!(answer(request_target(host, client, fixed)).is_empty());
+        assert!(host.active_modal.answer_agent_consent(id, true));
+        host.hide_retired_panel(LUAU_MODAL_SURFACE_ID);
+        host.tick_timers(Instant::now());
+        assert_eq!(answer(rx), [1]);
+        check_output_replacement(host, client, updates);
     });
 }
