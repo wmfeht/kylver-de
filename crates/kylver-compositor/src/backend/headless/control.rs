@@ -31,6 +31,12 @@ use crate::{
 mod click;
 mod target;
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum WindowSample {
+    Pending,
+    Frame(u64),
+}
+
 pub enum RecordingFrame {
     Unbound,
     Blocked,
@@ -66,7 +72,7 @@ pub(super) enum HeadlessControl {
     },
     Sample {
         window: WindowId,
-        reply: mpsc::Sender<Option<u64>>,
+        reply: mpsc::Sender<Option<WindowSample>>,
     },
     CaptureWindow {
         window: WindowId,
@@ -149,6 +155,13 @@ impl HeadlessHandle {
     }
 
     pub fn sample_window(&self, window: WindowId) -> anyhow::Result<Option<u64>> {
+        Ok(match self.poll_window_frame(window)? {
+            Some(WindowSample::Frame(id)) => Some(id),
+            _ => None,
+        })
+    }
+
+    pub fn poll_window_frame(&self, window: WindowId) -> anyhow::Result<Option<WindowSample>> {
         self.request(
             |reply| HeadlessControl::Sample { window, reply },
             "headless compositor exited during surface sample",

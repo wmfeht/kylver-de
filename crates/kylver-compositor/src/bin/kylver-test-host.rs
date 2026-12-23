@@ -10,7 +10,8 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use kylver_compositor::{
-    BackendKind, CompositorConfig, HeadlessHandle, backend::headless::spawn_headless_virtual,
+    BackendKind, CompositorConfig, HeadlessHandle,
+    backend::headless::{WindowSample, spawn_headless_virtual},
     spawn_headless,
 };
 use kylver_core::WindowId;
@@ -177,11 +178,13 @@ fn serve<'a>(
                 Some(false)
             }
             Ok(Some(Request::Sample { sample })) => {
-                if let Some(id) = host.sample_window(WindowId(sample))? {
-                    write_frame(&mut output, &json!({"status":"sampled","frame_id":id}), 128)?;
-                    continue;
-                }
-                Some(false)
+                let result = match host.poll_window_frame(WindowId(sample))? {
+                    Some(WindowSample::Frame(id)) => json!({"status":"sampled","frame_id":id}),
+                    Some(WindowSample::Pending) => json!({"status":"pending"}),
+                    None => json!({"status":"blocked"}),
+                };
+                write_frame(&mut output, &result, 128)?;
+                continue;
             }
             Ok(Some(Request::Capture { capture, revision })) => {
                 if let Some((frame_id, pixels)) =

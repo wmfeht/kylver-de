@@ -59,7 +59,6 @@ fn open_dialog(session: &mut Session, parent: &Value, id: &str) -> Value {
     });
     let dialog = &scene["blocking_modal"]["ref"];
     assert_ne!(dialog, parent);
-    session.wait_for_first_frame(dialog);
     let settled = session.settle_window(dialog);
     assert_eq!(settled["application"]["title"], "Shared");
     assert_eq!(settled["blocking_modal"]["ref"], *dialog);
@@ -287,4 +286,38 @@ fn zenity_group_refuses_same_process_root_replacement_and_original_capture() {
         manage(new, "focus", "focus-replacement"),
         "ambiguous",
     );
+}
+
+#[test]
+#[ignore = "requires Bubblewrap and Python with GTK4, run mise run test-zenity"]
+fn zenity_wait_for_first_buffer_obeys_the_real_deadline_and_keeps_capture_blocked() {
+    let mut session = Session::start(
+        &["inspect", "window_manage", "capture"],
+        &[
+            "--clients",
+            "0",
+            "--app-exec",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/zenity/modal.py"),
+            "--app-arg",
+            "pending",
+        ],
+        Some("hybrid"),
+    );
+    let state = session.send(json!({"op":"desktop.snapshot"}));
+    let target = &state["application"]["window"];
+    let before = session.focus(target);
+    let start = Instant::now();
+    refused(
+        &mut session,
+        json!({"op":"ui.wait","until":{"surface":target,"stable_ms":50},"timeout_ms":200}),
+        "timeout",
+    );
+    assert!(start.elapsed() >= Duration::from_millis(200));
+    refused(
+        &mut session,
+        json!({"op":"ui.screenshot","window":target}),
+        "blocked",
+    );
+    let after = session.send(json!({"op":"desktop.snapshot"}));
+    assert_eq!(after["virtual_ms"], before["virtual_ms"], "{after}");
 }

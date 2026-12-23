@@ -148,6 +148,7 @@ mod theme;
 mod transparency;
 mod types;
 mod wayland_commit;
+pub(crate) use wayland_commit::awaiting_first_buffer;
 mod wayland_compositor;
 mod wayland_seat;
 mod wayland_xdg;
