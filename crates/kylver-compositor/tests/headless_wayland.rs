@@ -40,6 +40,7 @@ use wayland_protocols::{
             zwp_primary_selection_device_manager_v1, zwp_primary_selection_device_v1,
             zwp_primary_selection_offer_v1, zwp_primary_selection_source_v1,
         },
+        viewporter::client::{wp_viewport::WpViewport, wp_viewporter::WpViewporter},
     },
     xdg::{
         decoration::zv1::client::{zxdg_decoration_manager_v1, zxdg_toplevel_decoration_v1},
@@ -148,6 +149,7 @@ struct TestClient {
     compositor: Option<wl_compositor::WlCompositor>,
     subcompositor: Option<wl_subcompositor::WlSubcompositor>,
     shm: Option<wl_shm::WlShm>,
+    viewporter: Option<WpViewporter>,
     wm_base: Option<xdg_wm_base::XdgWmBase>,
     dialog_manager: Option<XdgWmDialogV1>,
     exporter: Option<ZxdgExporterV2>,

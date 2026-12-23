@@ -55,6 +55,35 @@ fn check_click(
     );
 }
 
+fn offset_child(
+    session: &Session,
+    parent: &wl_surface::WlSurface,
+) -> (wl_surface::WlSurface, wl_subsurface::WlSubsurface) {
+    let child = session
+        .state
+        .compositor
+        .as_ref()
+        .expect("compositor")
+        .create_surface(&session.qh, ());
+    let sub = session
+        .state
+        .subcompositor
+        .as_ref()
+        .expect("subcompositor")
+        .get_subsurface(&child, parent, &session.qh, ());
+    sub.set_position(1, 1);
+    (child, sub)
+}
+
+fn viewport(session: &Session, surface: &wl_surface::WlSurface) -> WpViewport {
+    session
+        .state
+        .viewporter
+        .as_ref()
+        .expect("wp_viewporter")
+        .get_viewport(surface, &session.qh, ())
+}
+
 #[test]
 fn buffer_scale_and_rotation_change_capture_and_invalidate_clicks() {
     mapped(|mut target, session, win| {
@@ -97,19 +126,7 @@ fn buffer_scale_and_rotation_change_capture_and_invalidate_clicks() {
 fn scaled_flipped_child_receives_clicks_only_inside_its_visible_pixels() {
     mapped(|mut target, session, win| {
         let buffer = pattern(session);
-        let child = session
-            .state
-            .compositor
-            .as_ref()
-            .expect("compositor")
-            .create_surface(&session.qh, ());
-        let sub = session
-            .state
-            .subcompositor
-            .as_ref()
-            .expect("subcompositor")
-            .get_subsurface(&child, &win.surface, &session.qh, ());
-        sub.set_position(1, 1);
+        let (child, sub) = offset_child(session, &win.surface);
         child.set_buffer_scale(2);
         child.set_buffer_transform(wl_output::Transform::Flipped90);
         child.attach(Some(&buffer), 0, 0);
@@ -123,6 +140,71 @@ fn scaled_flipped_child_receives_clicks_only_inside_its_visible_pixels() {
         check_click(&target, session, &child, [2, 1], (1.5, 0.5));
         target.refresh();
         check_click(&target, session, &win.surface, [3, 1], (3.5, 1.5));
+        sub.destroy();
+        child.destroy();
+        buffer.destroy();
+    });
+}
+
+#[test]
+fn fractional_viewport_crop_and_destination_only_resize_invalidate_old_clicks() {
+    mapped(|mut target, session, win| {
+        let buffer = pattern(session);
+        let view = viewport(session, &win.surface);
+        view.set_source(1.5, 1.0, 2.5, 2.0);
+        view.set_destination(5, 2);
+        win.surface.attach(Some(&buffer), 0, 0);
+        win.surface.commit();
+        let crop = capture(&mut target, session);
+        assert_eq!(crop.dimensions(), (5, 2));
+        let red: Vec<_> = crop.pixels().map(|p| p[0]).collect();
+        assert_eq!(red, [10, 20, 20, 20, 20, 40, 50, 50, 50, 50]);
+
+        let previous = target.frame;
+        view.set_destination(10, 6);
+        win.surface.commit();
+        let stretched = capture(&mut target, session);
+        assert_eq!(stretched.dimensions(), (10, 6));
+        assert_eq!(stretched.get_pixel(9, 5).0, [50, 0, 0, 255]);
+        assert_eq!(click(&target, previous, [1, 1]), None);
+        assert_eq!(click(&target, target.frame, [10, 5]), Some(false));
+        assert_untouched(session);
+        check_click(&target, session, &win.surface, [9, 5], (9.5, 5.5));
+        view.destroy();
+        buffer.destroy();
+    });
+}
+
+#[test]
+fn scaled_child_viewport_routes_visible_pixels_and_exposes_the_parent_beside_it() {
+    mapped(|mut target, session, win| {
+        let buffer = pattern(session);
+        let (child, sub) = offset_child(session, &win.surface);
+        let view = viewport(session, &child);
+        child.set_buffer_scale(2);
+        view.set_source(0.0, 0.0, 2.0, 2.0);
+        view.set_destination(2, 3);
+        child.attach(Some(&buffer), 0, 0);
+        child.commit();
+        win.surface.commit();
+        let initial = capture(&mut target, session);
+        assert_eq!(initial.get_pixel(1, 1).0, [10, 0, 0, 255]);
+
+        let previous = target.frame;
+        view.set_source(1.0, 0.0, 2.0, 2.0);
+        child.commit();
+        win.surface.commit();
+        let pixels = capture(&mut target, session);
+        assert_eq!(pixels.dimensions(), (4, 4));
+        assert_eq!(pixels.get_pixel(1, 1).0, [20, 0, 0, 255]);
+        assert_eq!(pixels.get_pixel(2, 3).0, [60, 0, 0, 255]);
+        assert_eq!(pixels.get_pixel(3, 1).0, [255; 4]);
+        assert_eq!(click(&target, previous, [2, 3]), None);
+        assert_untouched(session);
+        check_click(&target, session, &child, [2, 3], (1.5, 2.5));
+        target.refresh();
+        check_click(&target, session, &win.surface, [3, 1], (3.5, 1.5));
+        view.destroy();
         sub.destroy();
         child.destroy();
         buffer.destroy();

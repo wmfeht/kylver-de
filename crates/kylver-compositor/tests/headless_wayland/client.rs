@@ -27,6 +27,9 @@ fn on_wl_registry(
             "wl_shm" => {
                 state.shm = Some(registry.bind(name, version.min(1), qh, ()));
             }
+            "wp_viewporter" => {
+                state.viewporter = Some(registry.bind(name, version.min(1), qh, ()));
+            }
             "xdg_wm_base" => {
                 state.wm_base = Some(registry.bind(name, version.min(5), qh, ()));
             }
@@ -137,6 +140,8 @@ wayland_client::delegate_noop!(TestClient: ignore XdgDialogV1);
 wayland_client::delegate_noop!(TestClient: ignore wl_compositor::WlCompositor);
 wayland_client::delegate_noop!(TestClient: ignore wl_subcompositor::WlSubcompositor);
 wayland_client::delegate_noop!(TestClient: ignore wl_subsurface::WlSubsurface);
+wayland_client::delegate_noop!(TestClient: ignore WpViewporter);
+wayland_client::delegate_noop!(TestClient: ignore WpViewport);
 wayland_client::delegate_noop!(TestClient: ignore wl_region::WlRegion);
 wayland_client::delegate_noop!(TestClient: ignore wl_surface::WlSurface);
 wayland_client::delegate_noop!(TestClient: ignore wl_shm::WlShm);
