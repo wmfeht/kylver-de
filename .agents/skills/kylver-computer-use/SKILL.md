@@ -5,6 +5,12 @@ description: Inspect and operate authorized Kylver UI controls with kylverctl dr
 
 # Kylver computer use
 
+## Private regression scenarios
+
+From a checkout, run `mise run test-scenarios` for offline and headless tests. Use `mise run test-scenarios -- --list tests/scenarios/desktop/*.jsonl` to validate and list private desktop variants without launching a fixture. Run one with `mise run test-scenarios -- --select switch-workspace/virtual tests/scenarios/desktop/*.jsonl`. All supplied variants must pass preflight. Each selected run starts fresh.
+
+In [headless JSONL scenarios](../../../docs/architecture/computer-use.md#run-desktop-scenarios), remember a window or output alias before use, follow actions with `settle`, then verify the observed state with `expect`. The default is two disposable clients in virtual time. Only virtual scenarios can hotplug the second simulated display. Give a reconnected output a new alias. Read headless failures on stderr by variant and line. Offline failures include `failure.json` under `target/scenario-failures/`.
+
 ## Private development drivers
 
 For either the offline or isolated driver, start one `kylverctl drive --socket PATH --stdio` process against the supplied private socket. Send `hello` first, verify the returned environment, timing and grants, and keep this connection open for all subsequent requests. The driver serves a single session. Never retry against the user's desktop if the socket fails.
@@ -36,7 +42,7 @@ For a private application, first check for the expected title or accessible cont
 {"id":7,"op":"ui.wait","until":{"surface":"WINDOW_REF","stable_ms":150},"timeout_ms":5000}
 ```
 
-A window or frame change restarts the interval. Use a positive `stable_ms` below the timeout and allow for redraws. A quiet window alone cannot prove an action succeeded. Recheck the result. With only disposable clients on a realtime compositor, use `{"until":{"settled":true}}`.
+Send one bounded wait. For a visible application, the driver waits for the first buffer before measuring stability. A window or frame change restarts the interval. In hybrid mode the application uses real time. Stop on `blocked` and recheck the target. Use a positive `stable_ms` below the timeout and allow for redraws. Verify the expected application result separately. With only disposable clients on a realtime compositor, use `{"until":{"settled":true}}`.
 
 ### Isolated applications
 
@@ -54,7 +60,9 @@ Request `inspect`, `window_manage` and `foreground_input` in the initial handsha
 
 After a focus transfer, check the keyboard owner and take a fresh capture before pointer input. A screenshot supersedes the previous capture across all applications. Never retarget a capture or follow a replacement by title. Stop on an unbound window or unexpected dialog.
 
-An application group can have one verified direct modal. In a fresh snapshot, match `blocking_modal.ref` to a window whose `modal_parent` is the intended root. The application's `window` stays bound to that root. Parent operations and `desktop.manage` are blocked. Wait for the dialog to settle and check that it owns focus and the keyboard. Use the dialog reference for keys or a fresh plain screenshot for pixel input. Only `focus` and `close` are available through `window.manage` on the dialog. AT-SPI inspection and annotation are ambiguous for the dialog. Discard the reference and capture after dismissal, verify the outcome and recheck the parent. A reopened dialog needs a new reference.
+An application group supports one verified chain of up to eight nested modal dialogs. In a fresh snapshot, start at `blocking_modal.ref` and follow `modal_parent` through `windows` to the intended application's root `window`. Stop on sibling dialogs, a broken chain or a replaced root. Ancestor operations and `desktop.manage` are blocked.
+
+Wait for the innermost dialog to settle and verify that it owns focus and the keyboard. Use its reference for keys or a fresh plain screenshot for pixel input. On that dialog, `window.manage` allows only `focus` and `close`. AT-SPI inspection and annotation are ambiguous. Discard the reference and capture after dismissal, verify the outcome and recheck the parent. A reopened dialog needs a new reference.
 
 Run `mise run test-zenity` to check this with a real GTK4 fixture. Alongside Zenity and Bubblewrap, the suite requires `/usr/bin/python3` with `gi` and GTK 4.0 bindings.
 
@@ -68,7 +76,7 @@ For Strata, use the focused window reference to check the Projects row and save 
 {"id":6,"op":"ui.screenshot","window":"WINDOW_REF","delivery":"handle"}
 ```
 
-AT-SPI discovery is read-only. Check `truncated` and stop on ambiguity. A match proves presence only. Use a bounded retry if the provider is still starting. For a focused window, read `image.handle` with `image.read` from offset zero through the last chunk. PNGs include mapped 1× shared-memory subsurfaces. The application driver cannot capture the desktop or GPU buffers.
+AT-SPI discovery is read-only. Check `truncated` and stop on ambiguity. A match proves presence only. Use a bounded retry if the provider is still starting. For a focused window, read `image.handle` with `image.read` from offset zero through the last chunk. The driver normalizes integer scales and all Wayland buffer transforms for shared-memory surfaces, including mapped subsurfaces. Use coordinates in the delivered PNG without applying another transform. Recapture after a scale or rotation change. GPU buffers, cropped or stretched viewports and desktop-wide capture remain unavailable.
 
 Use `mise run demo-strata -- --overlays` to check full and filtered screenshots on a populated file tree. For a private window, add `"annotate":{"mode":"accessibility","strategy":"raw","max_marks":128}` to `ui.screenshot`. Filter with `"role":"list item"` or `"name_suffix":".md"` inside `annotate`. Use the new capture and its own `control_map.marks` each time. Numbers can have gaps. A null `tag_bounds_px` means the number could not be placed or was hidden. On a changed frame, wait for stability and inspect again.
 
