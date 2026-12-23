@@ -5,6 +5,8 @@ mod activity;
 #[cfg(debug_assertions)]
 mod consent;
 mod observation;
+#[cfg(debug_assertions)]
+mod window;
 
 use std::io::{self, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -102,6 +104,8 @@ impl Lease {
 #[serde(untagged)]
 enum Request {
     Panel(InspectPanel),
+    #[cfg(debug_assertions)]
+    Window(kylver_protocol::ipc::broker::scene::InspectWindow),
     Observe(ObservePanel),
     #[cfg(debug_assertions)]
     Activity(kylver_protocol::ipc::broker::scene::ShowActivity),
@@ -113,6 +117,8 @@ impl Request {
     fn version(&self) -> u32 {
         match self {
             Self::Panel(request) => request.version,
+            #[cfg(debug_assertions)]
+            Self::Window(request) => request.version,
             Self::Observe(request) => request.observe.version,
             #[cfg(debug_assertions)]
             Self::Activity(request) => request.version,
@@ -264,6 +270,8 @@ pub(super) struct Channel {
     lease: Option<Lease>,
     watch: Option<Watch>,
     #[cfg(debug_assertions)]
+    window: Option<window::Lease>,
+    #[cfg(debug_assertions)]
     drill_deadline: Option<Instant>,
     #[cfg(debug_assertions)]
     activity: Option<activity::Activity>,
@@ -288,6 +296,7 @@ impl Channel {
     #[cfg(debug_assertions)]
     pub(super) fn demo_active(&self, state: &KylverState) -> bool {
         self.bar_badge()
+            || self.window.is_some()
             || self.activity.as_ref().is_some_and(|a| a.active(state))
             || (self.drill_deadline.is_some_and(|end| Instant::now() < end)
                 && state.broker_badge_epoch().is_some())
@@ -328,6 +337,10 @@ impl Channel {
         #[cfg(debug_assertions)]
         {
             self.block_queued_activity = true;
+            if let Some(mut window) = self.window.take() {
+                window.revoke();
+                return true;
+            }
             if let Some(mut consent) = self.consent.take() {
                 consent.revoke();
                 return true;
@@ -361,7 +374,11 @@ impl Channel {
 
     pub(super) fn shows_badge(&self) -> bool {
         #[cfg(debug_assertions)]
-        if self.drill_deadline.is_some() || self.activity.is_some() || self.bar_badge() {
+        if self.window.is_some()
+            || self.drill_deadline.is_some()
+            || self.activity.is_some()
+            || self.bar_badge()
+        {
             return true;
         }
         self.lease.is_some() || self.watch.is_some()
@@ -377,7 +394,10 @@ impl Channel {
 
     pub(super) fn active(&self) -> bool {
         #[cfg(debug_assertions)]
-        if self.activity.is_some() || self.consent.is_some() {
+        if self.window.as_ref().is_some_and(window::Lease::watching)
+            || self.activity.is_some()
+            || self.consent.is_some()
+        {
             return true;
         }
         !self.pending.is_empty() || self.watch.is_some()
@@ -391,6 +411,8 @@ impl Channel {
     ) {
         #[cfg(debug_assertions)]
         self.activity.take_if(|a| !a.poll(state, executable));
+        #[cfg(debug_assertions)]
+        self.window.take_if(|lease| !lease.poll(state, executable));
         #[cfg(debug_assertions)]
         self.drill_deadline
             .take_if(|deadline| Instant::now() >= *deadline || state.capture_blocked());
@@ -423,6 +445,10 @@ impl Channel {
             }
             match request {
                 Request::Panel(scope) => self.inspect(state, pending.peer, scope, None),
+                #[cfg(debug_assertions)]
+                Request::Window(scope) => {
+                    self.inspect_window(state, pending.peer, scope, executable)
+                }
                 Request::Observe(request) => {
                     self.inspect(state, pending.peer, request.observe, Some(pending.deadline))
                 }
@@ -514,12 +540,11 @@ mod tests {
     use kylver_core::{Action, Size};
     use smithay::reexports::wayland_server::Display;
 
-    #[test]
-    fn broker_scene_stop_drill_is_one_shot_and_never_grants_a_lease() {
+    fn state_with_display(name: &str) -> (Display<KylverState>, KylverState) {
         let display: Display<KylverState> = Display::new().expect("display");
-        let mut state = KylverState::new(
+        let state = KylverState::new(
             display.handle(),
-            "stop-drill".into(),
+            name.into(),
             Size::new(800, 600),
             false,
             None,
@@ -527,6 +552,39 @@ mod tests {
             None,
         )
         .expect("state");
+        (display, state)
+    }
+
+    #[test]
+    fn broker_scene_window_needs_a_live_shell_and_managed_target() {
+        use crate::ipc::IpcServer;
+        use kylver_protocol::ipc::broker::scene::{InspectWindow, path};
+
+        let (_display, mut state) = state_with_display("missing-window");
+        let dir = tempfile::tempdir().expect("directory");
+        let exe = std::env::current_exe().expect("binary");
+        let mut server =
+            IpcServer::bind_with_broker(dir.path().join("control"), Some(&exe)).expect("bind");
+        let scope = InspectWindow {
+            version: VERSION,
+            grant: 1.try_into().expect("grant"),
+            window: 1,
+        };
+        server.grant_window_for_test(&state, scope, Instant::now() + HANDSHAKE);
+        let mut peer = UnixStream::connect(path(server.socket_path())).expect("channel");
+        peer.set_read_timeout(Some(HANDSHAKE)).expect("timeout");
+        write_frame(&mut peer, &scope, FRAME_BYTES).expect("send");
+        server.poll(&mut state);
+        assert!(!state.broker_activity);
+        assert!(matches!(
+            read_frame::<Event>(&mut io::BufReader::new(peer), FRAME_BYTES),
+            Ok(Some(Event::Revoked))
+        ));
+    }
+
+    #[test]
+    fn broker_scene_stop_drill_is_one_shot_and_never_grants_a_lease() {
+        let (_display, mut state) = state_with_display("stop-drill");
         let temp = tempfile::tempdir().expect("directory");
         let listener = UnixListener::bind(temp.path().join("listener")).expect("listener");
         listener.set_nonblocking(true).expect("nonblocking");

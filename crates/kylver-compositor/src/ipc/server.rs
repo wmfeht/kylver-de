@@ -212,6 +212,19 @@ impl IpcServer {
             .grant(state, scope, deadline);
     }
 
+    #[cfg(all(test, debug_assertions))]
+    pub(crate) fn grant_window_for_test(
+        &mut self,
+        state: &KylverState,
+        scope: kylver_protocol::ipc::broker::scene::InspectWindow,
+        deadline: Instant,
+    ) {
+        self.broker
+            .as_mut()
+            .expect("broker")
+            .grant_window(state, scope, deadline);
+    }
+
     /// Returns the filesystem path of the bound control socket.
     #[must_use]
     pub fn socket_path(&self) -> &Path {

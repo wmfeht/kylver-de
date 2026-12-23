@@ -220,6 +220,16 @@ impl BrokerProbe {
         self.channel.grant(state, scope, deadline);
     }
 
+    #[cfg(all(test, debug_assertions))]
+    pub(super) fn grant_window(
+        &mut self,
+        state: &KylverState,
+        scope: kylver_protocol::ipc::broker::scene::InspectWindow,
+        deadline: std::time::Instant,
+    ) {
+        self.channel.grant_window(state, scope, deadline);
+    }
+
     fn ready(&self, state: &KylverState) -> bool {
         #[cfg(debug_assertions)]
         if !self.channel.panel_ready(state) {
