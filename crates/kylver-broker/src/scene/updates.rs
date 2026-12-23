@@ -7,6 +7,7 @@ pub(super) struct Updates {
     // A shorter ui.wait timeout may interrupt either half of a refresh.
     bytes: Vec<u8>,
     refreshing: bool,
+    scanned: usize,
     until: Option<Instant>,
 }
 
@@ -25,20 +26,27 @@ impl Updates {
         (count > 0).then_some(())
     }
 
-    async fn receive<T: DeserializeOwned>(
-        &mut self,
-        peer: &mut UnixStream,
-        limit: usize,
-    ) -> Option<T> {
-        let mut scanned = 0;
-        while !self.bytes[scanned..].contains(&b'\n') {
-            scanned = self.bytes.len();
-            self.fill(peer, limit).await?;
+    fn decode<T: DeserializeOwned>(&mut self, limit: usize) -> Result<Option<T>, ErrorCode> {
+        if !self.bytes[self.scanned..].contains(&b'\n') {
+            self.scanned = self.bytes.len();
+            return (self.scanned < limit)
+                .then_some(None)
+                .ok_or(ErrorCode::Revoked);
         }
         let mut input = self.bytes.as_slice();
-        let value = read_frame(&mut input, limit).ok()??;
+        let value = read_frame(&mut input, limit).map_err(|_| ErrorCode::Revoked)?;
         self.bytes.drain(..self.bytes.len() - input.len());
-        Some(value)
+        self.scanned = 0;
+        Ok(value)
+    }
+
+    async fn initial(&mut self, peer: &mut UnixStream) -> Option<ObservedPanel> {
+        loop {
+            if let Some(value) = self.decode(OBSERVATION_BYTES).ok()? {
+                return Some(value);
+            }
+            self.fill(peer, OBSERVATION_BYTES).await?;
+        }
     }
 
     async fn wait_for_input(
@@ -67,31 +75,66 @@ impl Updates {
         Ok(true)
     }
 
-    async fn advance(
-        &mut self,
-        peer: &mut UnixStream,
-        before: PanelScene,
-    ) -> Option<ObservedPanel> {
-        if !self.refreshing {
-            let Event::Refreshing = self.receive(peer, FRAME_BYTES).await? else {
-                return None;
-            };
-            self.refreshing = true;
+    fn limit(&self) -> usize {
+        if self.refreshing {
+            OBSERVATION_BYTES
+        } else {
+            FRAME_BYTES
         }
-        let observation: ObservedPanel = self.receive(peer, OBSERVATION_BYTES).await?;
+    }
+
+    fn advance(&mut self, before: PanelScene) -> Result<Option<ObservedPanel>, ErrorCode> {
+        if !self.refreshing {
+            match self.decode(FRAME_BYTES)? {
+                Some(Event::Refreshing) => self.refreshing = true,
+                None => return Ok(None),
+                _ => return Err(ErrorCode::Revoked),
+            }
+        }
+        let Some(observation) = self.decode::<ObservedPanel>(OBSERVATION_BYTES)? else {
+            return Ok(None);
+        };
         let after = observation.scene;
-        let delta = after.last_frame_seq?.wrapping_sub(before.last_frame_seq?);
+        let current = after.last_frame_seq.ok_or(ErrorCode::Revoked)?;
+        let previous = before.last_frame_seq.ok_or(ErrorCode::Revoked)?;
         let expected = PanelScene {
             last_frame_seq: after.last_frame_seq,
             ..before
         };
-        if expected != after || !(1..=i32::MAX as u32).contains(&delta) {
-            return None;
+        if expected != after || !(1..=i32::MAX as u32).contains(&current.wrapping_sub(previous)) {
+            return Err(ErrorCode::Revoked);
         }
-        observation.tree.validate(&after).ok()?;
+        observation
+            .tree
+            .validate(&after)
+            .map_err(|_| ErrorCode::Revoked)?;
         self.refreshing = false;
         self.until = None;
-        Some(observation)
+        Ok(Some(observation))
+    }
+
+    fn start(&mut self, channel: &Channel) -> Result<Instant, ErrorCode> {
+        let until = *self
+            .until
+            .get_or_insert_with(|| channel.deadline.min(Instant::now() + HANDSHAKE));
+        if Instant::now() >= until || !channel.compositor.authenticates(&channel.peer) {
+            return Err(ErrorCode::Revoked);
+        }
+        Ok(until)
+    }
+
+    fn read_available(&mut self, peer: &UnixStream) -> Result<bool, ErrorCode> {
+        use rustix::net::{RecvFlags, recv};
+        let mut chunk = [0; 4096];
+        let size = chunk.len().min(self.limit() - self.bytes.len());
+        match recv(peer, &mut chunk[..size], RecvFlags::DONTWAIT) {
+            Err(rustix::io::Errno::AGAIN) => Ok(false),
+            Ok((_, n)) if n > 0 => {
+                self.bytes.extend_from_slice(&chunk[..n]);
+                Ok(true)
+            }
+            _ => Err(ErrorCode::Revoked),
+        }
     }
 }
 
@@ -116,8 +159,7 @@ impl SceneWatch {
         };
         send_consent(&peer, request, client.as_fd()).ok()?;
         let mut updates = Updates::default();
-        let ObservedPanel { scene, mut tree } =
-            updates.receive(&mut peer, OBSERVATION_BYTES).await?;
+        let ObservedPanel { scene, mut tree } = updates.initial(&mut peer).await?;
         let channel = Channel {
             peer,
             compositor,
@@ -146,13 +188,24 @@ impl SceneWatch {
         self.updates.is_some()
     }
 
-    pub(crate) fn can_report_timeout(&self) -> bool {
-        self.channel.current()
-            && self
-                .updates
-                .as_ref()
-                .and_then(|updates| updates.until)
-                .is_none_or(|until| Instant::now() < until)
+    pub(crate) fn queued_update(&mut self) -> Result<Option<ObservedPanel>, ErrorCode> {
+        if self.current().is_some() {
+            return Ok(None);
+        }
+        let updates = self.updates.as_mut().ok_or(ErrorCode::Revoked)?;
+        let until = updates.start(&self.channel)?;
+        loop {
+            if let Some(update) = updates.advance(self.scene)? {
+                if Instant::now() >= until {
+                    return Err(ErrorCode::Revoked);
+                }
+                self.scene = update.scene;
+                return Ok(Some(update));
+            }
+            if !updates.read_available(&self.channel.peer)? {
+                return Ok(None);
+            }
+        }
     }
 
     pub(crate) async fn next_update(
@@ -165,22 +218,24 @@ impl SceneWatch {
         if !updates.wait_for_input(channel, stable_at, deadline).await? {
             return Ok(None);
         }
-        let until = *updates
-            .until
-            .get_or_insert_with(|| channel.deadline.min(Instant::now() + HANDSHAKE));
-        if Instant::now() >= until || !channel.compositor.authenticates(&channel.peer) {
-            return Err(ErrorCode::Revoked);
+        let until = updates.start(channel)?;
+        loop {
+            if Instant::now() >= deadline {
+                return Err(ErrorCode::Timeout);
+            }
+            if let Some(update) = updates.advance(self.scene)? {
+                if Instant::now() >= until {
+                    return Err(ErrorCode::Revoked);
+                }
+                self.scene = update.scene;
+                return Ok(Some(update));
+            }
+            let read = updates.fill(&mut channel.peer, updates.limit());
+            match timeout_at(deadline.min(until).into(), read).await {
+                Ok(Some(())) if Instant::now() < until => {}
+                Err(_) if Instant::now() < until => return Err(ErrorCode::Timeout),
+                _ => return Err(ErrorCode::Revoked),
+            }
         }
-        if Instant::now() >= deadline {
-            return Err(ErrorCode::Timeout);
-        }
-        let read = updates.advance(&mut channel.peer, self.scene);
-        let update = match timeout_at(deadline.min(until).into(), read).await {
-            Ok(Some(update)) if Instant::now() < until => update,
-            Err(_) if Instant::now() < until => return Err(ErrorCode::Timeout),
-            _ => return Err(ErrorCode::Revoked),
-        };
-        self.scene = update.scene;
-        Ok(Some(update))
     }
 }

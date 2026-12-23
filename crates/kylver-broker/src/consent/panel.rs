@@ -7,7 +7,7 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use kylver_protocol::automation::{ErrorCode, MAX_REPLY_BYTES, Reply, Request, write_frame};
+use kylver_protocol::automation::{ErrorCode, Reply, Request, command::Cursor};
 use kylver_protocol::ipc::broker::{
     TrustedExecutable,
     scene::{InspectPanel, PANEL_PROMPT_SECONDS, PANEL_READ_LIMIT, PANEL_READ_SECONDS, VERSION},
@@ -236,19 +236,20 @@ impl PanelSession {
 
     pub async fn deliver(&mut self, request: Request) -> io::Result<bool> {
         let id = request.id.clone();
-        let result = self.query(request).await;
-        let timeout = matches!(result, Err(ErrorCode::Timeout));
-        let reply = match result {
-            Ok(reply) => reply,
+        let (reply, snapshot) = match self.pending_reply(request).await {
+            Ok(result) => result,
             Err(ErrorCode::Denied | ErrorCode::Revoked) => return Ok(false),
-            Err(code) => Reply::failure(id, code, "panel query failed"),
+            Err(code) => (Reply::failure(id, code, "panel query failed"), None),
         };
-        let mut frame = Vec::new();
-        write_frame(&mut frame, &reply, MAX_REPLY_BYTES).map_err(io::Error::other)?;
-        if self.client.check(self.deadline).is_err() || !self.panel.can_deliver(timeout) {
+        let Ok((frame, publish)) = self.panel.delivery_frame(&mut self.refs, reply, snapshot)
+        else {
+            return Ok(false);
+        };
+        if self.client.check(self.deadline).is_err() {
             return Ok(false);
         }
         super::write_once(&self.client.socket, &frame)?;
+        self.panel.publish(publish);
         Ok(true)
     }
 
@@ -257,9 +258,18 @@ impl PanelSession {
     }
 
     pub async fn query(&mut self, request: Request) -> Result<Reply, ErrorCode> {
+        let (reply, snapshot) = self.pending_reply(request).await?;
+        self.panel.publish(snapshot);
+        Ok(reply)
+    }
+
+    async fn pending_reply(
+        &mut self,
+        request: Request,
+    ) -> Result<(Reply, Option<Cursor>), ErrorCode> {
         let query = self
             .panel
-            .query(&mut self.refs, &self.client.caller, request);
+            .pending_reply(&mut self.refs, &self.client.caller, request);
         match self.client.run(self.deadline, query).await {
             Ok(result) => result,
             Err(reason) => {

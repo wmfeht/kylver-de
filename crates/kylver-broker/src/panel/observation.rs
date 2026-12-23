@@ -60,12 +60,40 @@ impl PanelInspection {
         }
     }
 
+    #[cfg(debug_assertions)]
+    pub(crate) fn delivery_frame(
+        &mut self,
+        refs: &mut crate::references::References,
+        reply: Reply,
+        snapshot: Option<Cursor>,
+    ) -> Result<(Vec<u8>, Option<Cursor>), ErrorCode> {
+        let mut frame = Vec::new();
+        write_frame(&mut frame, &reply, MAX_REPLY_BYTES).map_err(|_| ErrorCode::FrameTooLarge)?;
+        match self.check_watch(refs) {
+            Ok(()) => Ok((frame, snapshot)),
+            Err(ErrorCode::StaleFrame) => {
+                if reply
+                    .error
+                    .is_some_and(|error| error.code == ErrorCode::Timeout)
+                {
+                    return Ok((frame, None));
+                }
+                frame.clear();
+                let stale = Reply::failure(reply.id, ErrorCode::StaleFrame, "panel frame changed");
+                write_frame(&mut frame, &stale, MAX_REPLY_BYTES)
+                    .map_err(|_| ErrorCode::FrameTooLarge)?;
+                Ok((frame, None))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     pub(super) fn reply(
         &mut self,
         id: Value,
         selected: Selection,
         targets: Vec<String>,
-    ) -> Result<Reply, ErrorCode> {
+    ) -> Result<(Reply, Option<Cursor>), ErrorCode> {
         let [x, y] = self.scene.origin_logical;
         let [w, h] = self.scene.size_logical;
         let snapshot = self.snapshots[0].unwrap_or(Cursor(self.cursor.0 + 1));
@@ -112,11 +140,11 @@ impl PanelInspection {
                 }
             }
             Selection::Snapshot { .. } if self.snapshots[0].is_none() => {
-                self.snapshots[0] = Some(snapshot);
                 self.cursor = snapshot;
+                return Ok((reply, Some(snapshot)));
             }
             _ => {}
         }
-        Ok(reply)
+        Ok((reply, None))
     }
 }

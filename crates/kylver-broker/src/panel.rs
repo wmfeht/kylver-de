@@ -122,20 +122,47 @@ impl PanelInspection {
         }
     }
 
-    #[cfg(debug_assertions)]
-    pub(crate) fn can_deliver(&self, timeout: bool) -> bool {
-        if timeout {
-            return self.watch.can_report_timeout();
+    fn check_watch(&mut self, refs: &mut References) -> Result<(), ErrorCode> {
+        if self.watch.current().is_some() {
+            return Ok(());
         }
-        self.watch.current().is_some()
+        #[cfg(debug_assertions)]
+        if self.watch.follows_bar() {
+            refs.retire_surface(&self.surface);
+            self.continuation = None;
+            if self.drain_updates().is_ok() {
+                return Err(ErrorCode::StaleFrame);
+            }
+        }
+        refs.invalidate(&self.access().target);
+        Err(ErrorCode::Revoked)
     }
 
-    fn check_watch(&self, refs: &mut References) -> Result<(), ErrorCode> {
-        if self.watch.current().is_none() {
-            refs.invalidate(&self.access().target);
-            return Err(ErrorCode::Revoked);
+    #[cfg(debug_assertions)]
+    fn drain_updates(&mut self) -> Result<(), ErrorCode> {
+        // Bound synchronous work at delivery even if the peer keeps writing.
+        for _ in 0..16 {
+            let Some(update) = self.watch.queued_update()? else {
+                return Ok(());
+            };
+            self.replace_frame(update);
         }
-        Ok(())
+        Err(ErrorCode::Revoked)
+    }
+
+    #[cfg(debug_assertions)]
+    fn replace_frame(&mut self, update: kylver_protocol::ipc::broker::panel::ObservedPanel) {
+        self.snapshots.rotate_right(1);
+        self.snapshots[0] = None;
+        self.frame_id += 1;
+        self.tree = update.tree;
+        self.scene = update.scene;
+    }
+
+    pub(crate) fn publish(&mut self, snapshot: Option<Cursor>) {
+        if let Some(cursor) = snapshot {
+            self.snapshots[0] = Some(cursor);
+        }
     }
 
     pub async fn query(
@@ -144,6 +171,17 @@ impl PanelInspection {
         caller: &Caller,
         request: Request,
     ) -> Result<Reply, ErrorCode> {
+        let (reply, snapshot) = self.pending_reply(refs, caller, request).await?;
+        self.publish(snapshot);
+        Ok(reply)
+    }
+
+    pub(crate) async fn pending_reply(
+        &mut self,
+        refs: &mut References,
+        caller: &Caller,
+        request: Request,
+    ) -> Result<(Reply, Option<Cursor>), ErrorCode> {
         let request = request.decode(Environment::Live, OutcomeStrength::Accepted)?;
         let access = self.access();
         let permit = refs.acquire(caller, &access, Instant::now())?;
@@ -212,12 +250,12 @@ impl PanelInspection {
                 () = cancellation.wait() => Err(ErrorCode::Revoked),
                 result = self.follow(refs, stable, timeout) => result,
             };
-            if result == Err(ErrorCode::Timeout) && self.watch.current().is_none() {
-                refs.retire_surface(&self.surface);
-                self.continuation = None;
-                if stable.is_zero() || !self.watch.can_report_timeout() {
-                    return Err(ErrorCode::Revoked);
-                }
+            if result == Err(ErrorCode::Timeout) {
+                return match self.check_watch(refs) {
+                    Err(ErrorCode::Revoked) => Err(ErrorCode::Revoked),
+                    Err(ErrorCode::StaleFrame) if stable.is_zero() => Err(ErrorCode::StaleFrame),
+                    _ => Err(ErrorCode::Timeout),
+                };
             }
             result?;
             return self.check_watch(refs);
@@ -244,11 +282,7 @@ impl PanelInspection {
         while let Some(update) = self.watch.next_update(stable_at, deadline).await? {
             refs.retire_surface(&self.surface);
             self.continuation = None;
-            self.snapshots.rotate_right(1);
-            self.snapshots[0] = None;
-            self.frame_id += 1;
-            self.tree = update.tree;
-            self.scene = update.scene;
+            self.replace_frame(update);
             stable_at = Instant::now() + stable;
             tokio::task::yield_now().await;
         }

@@ -125,8 +125,7 @@ async fn fragmented_refresh_resets_stability_and_preserves_deadline() {
     let split = bytes.len() / 2;
     peer.write_all(&bytes[..split]).await.expect("partial");
     assert_eq!(s.read(short).await, Err(ErrorCode::Timeout));
-    assert!(s.panel.can_deliver(true));
-    assert!(!s.panel.can_deliver(false));
+    assert_eq!(s.panel.check_watch(&mut s.refs), Err(ErrorCode::StaleFrame));
     peer.write_all(&bytes[split..]).await.expect("finish");
     s.read(json!({"op":"desktop.snapshot","scope":s.panel.surface()}))
         .await
@@ -197,5 +196,85 @@ async fn complete_refresh_during_wait_cannot_extend_original_timeout() {
     sent.expect("refresh");
     assert_eq!(result, Err(ErrorCode::Timeout));
     assert_eq!(s.panel.tree.frame_seq, 72);
-    assert!(s.panel.can_deliver(false));
+    assert_eq!(s.panel.check_watch(&mut s.refs), Ok(()));
+}
+
+#[tokio::test]
+async fn refresh_at_delivery_withholds_the_reply_without_revoking_or_issuing_its_cursor() {
+    for fragmented in [false, true] {
+        let (mut s, mut peer, grant) = session(false).await;
+        let snapshot = json!({"id":1, "op":"desktop.snapshot","scope":s.panel.surface()});
+        let request = serde_json::from_value(snapshot.clone()).expect("request");
+        let (reply, pending) = s
+            .panel
+            .pending_reply(&mut s.refs, &s.caller, request)
+            .await
+            .expect("prepared");
+        assert_eq!(
+            reply.fields["cursor"],
+            json!(pending.expect("unpublished cursor"))
+        );
+        let bytes = update(grant, 72, |_| {});
+        let split = if fragmented { 4 } else { bytes.len() };
+        peer.write_all(&bytes[..split]).await.expect("marker");
+        let (frame, publish) = s
+            .panel
+            .delivery_frame(&mut s.refs, reply.clone(), pending)
+            .expect("data-free reply");
+        assert!(publish.is_none());
+        let refused: Reply = serde_json::from_slice(&frame).expect("reply");
+        assert_eq!(
+            refused.error.expect("stale frame").code,
+            ErrorCode::StaleFrame
+        );
+        assert!(refused.fields.is_empty());
+        peer.write_all(&bytes[split..]).await.expect("remainder");
+        let mut delta = snapshot.clone();
+        delta["changes_since"] = reply.fields["cursor"].clone();
+        assert_eq!(s.read(delta).await, Err(ErrorCode::CursorExpired));
+        let fresh = s.read(snapshot).await.expect("fresh snapshot");
+        assert_ne!(fresh["frame_id"], reply.fields["frame_id"]);
+        assert_ne!(fresh["cursor"], reply.fields["cursor"]);
+        assert_eq!(s.panel.tree.frame_seq, 72);
+    }
+}
+
+#[tokio::test]
+async fn delivery_rejects_stop_disconnect_and_invalid_updates_even_behind_a_valid_one() {
+    let mut revoked = Vec::new();
+    write_frame(&mut revoked, &Event::Revoked, FRAME_BYTES).expect("revoke");
+    for suffix in [revoked, b"{}\n".to_vec(), vec![]] {
+        let (mut s, mut peer, grant) = session(false).await;
+        let snapshot = json!({"op":"desktop.snapshot","scope":s.panel.surface()});
+        let mut bytes = update(grant, 72, |_| {});
+        bytes.extend_from_slice(&suffix);
+        peer.write_all(&bytes).await.expect("update");
+        if suffix.is_empty() {
+            peer.shutdown().await.expect("shutdown");
+        }
+        assert_eq!(s.panel.check_watch(&mut s.refs), Err(ErrorCode::Revoked));
+        assert_eq!(s.read(snapshot).await, Err(ErrorCode::Denied));
+    }
+}
+
+#[tokio::test]
+async fn refresh_at_delivery_preserves_a_data_free_timeout() {
+    let (mut s, mut peer, grant) = session(false).await;
+    let timeout = Reply::failure(json!(1), ErrorCode::Timeout, "timed out");
+    peer.write_all(&update(grant, 72, |_| {}))
+        .await
+        .expect("refresh");
+    let (frame, pending) = s
+        .panel
+        .delivery_frame(&mut s.refs, timeout.clone(), None)
+        .expect("timeout");
+    assert_eq!(
+        serde_json::from_slice::<Reply>(&frame).expect("reply"),
+        timeout
+    );
+    assert!(pending.is_none());
+    s.read(json!({"op":"desktop.snapshot","scope":s.panel.surface()}))
+        .await
+        .expect("next read");
+    assert_eq!(s.panel.tree.frame_seq, 72);
 }
