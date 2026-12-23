@@ -37,6 +37,13 @@ struct Scene {
     scope: InspectWindow,
 }
 
+fn settle(state: &mut KylverState) {
+    let now = state.last_tick;
+    for frame in 1..=120 {
+        state.tick_animations_at(now + Duration::from_millis(16 * frame));
+    }
+}
+
 impl Scene {
     fn new() -> (Self, MappedApp) {
         let (dir, mut display, mut state, ..) = make_hdr_state("broker-window");
@@ -44,10 +51,7 @@ impl Scene {
         let shell = connect_client(&mut display, &mut state, 14);
         let app = map_wayland_toplevel(&mut display, &mut state, "fixture.private", "Secret title");
         state.dispatch(Action::FocusWindow { id: app.window_id });
-        let now = Instant::now();
-        for frame in 1..=120 {
-            state.tick_animations_at(now + Duration::from_millis(16 * frame));
-        }
+        settle(&mut state);
         let scope = InspectWindow {
             version: VERSION,
             grant: 1_654_987_321_456_987_123_u64.try_into().expect("nonzero"),
@@ -232,6 +236,76 @@ async fn broker_window_redacts_launcher_keyboard_while_pointer_and_focus_stay_on
     }
     scene.pointer(launcher);
     scene.assert_revoked(&mut session).await;
+}
+
+async fn check_focused(session: &mut Session, modal: bool) {
+    let fields = session.snapshot().await.expect("focused snapshot");
+    let window = fields["window"].as_str().expect("window");
+    assert_eq!(fields["focused_window"], window);
+    assert_eq!(
+        fields["keyboard_owner"],
+        json!({"kind":"window", "ref":window, "surface":session.window.surface()})
+    );
+    let expected = if modal {
+        json!({"ref":window,"protected":false})
+    } else {
+        Value::Null
+    };
+    assert_eq!(fields.get("blocking_modal"), Some(&expected));
+    let text = fields.to_string();
+    for secret in ["Private dialog", "Secret title", "fixture.private"] {
+        assert!(!text.contains(secret));
+    }
+}
+
+#[tokio::test]
+async fn broker_window_parent_snapshot_redacts_the_focused_xdg_dialog() {
+    let (mut scene, mut app) = Scene::new();
+    let _modal = app.open_modal((&mut scene.display, &mut scene.state));
+    settle(&mut scene.state);
+    let child = scene
+        .state
+        .topmost_modal_descendant(app.window_id)
+        .expect("modal child");
+    assert_eq!(scene.state.core.focused_window(), Some(child));
+    let mut session = scene.authorize().await;
+    let fields = session.snapshot().await.expect("parent snapshot");
+    assert!(fields["window"].is_string());
+    for field in ["focused_window", "keyboard_owner", "blocking_modal"] {
+        assert_eq!(fields.get(field), Some(&Value::Null), "{field}");
+    }
+    assert!(!fields.to_string().contains("Private dialog"));
+}
+
+#[tokio::test]
+async fn broker_window_xdg_dialog_requires_separate_grants_on_open_and_close() {
+    let (mut scene, mut app) = Scene::new();
+    let mut parent = scene.authorize().await;
+    check_focused(&mut parent, false).await;
+
+    let modal = app.open_modal((&mut scene.display, &mut scene.state));
+    settle(&mut scene.state);
+    let child = scene
+        .state
+        .topmost_modal_descendant(app.window_id)
+        .expect("modal child");
+    assert_eq!(scene.state.core.focused_window(), Some(child));
+    scene.assert_revoked(&mut parent).await;
+    scene.scope.window = child.0;
+    assert!(scene.open().await.is_none());
+    let mut dialog = scene.authorize().await;
+    check_focused(&mut dialog, true).await;
+
+    app.close_modal((&mut scene.display, &mut scene.state), modal);
+    settle(&mut scene.state);
+    assert!(!scene.state.windows.contains_key(&child));
+    assert_eq!(scene.state.core.focused_window(), Some(app.window_id));
+    scene.assert_revoked(&mut dialog).await;
+    scene.scope.window = app.window_id.0;
+    assert!(scene.open().await.is_none());
+    assert_eq!(parent.snapshot().await, Err(ErrorCode::Denied));
+    let mut restored = scene.authorize().await;
+    check_focused(&mut restored, false).await;
 }
 
 #[tokio::test]
