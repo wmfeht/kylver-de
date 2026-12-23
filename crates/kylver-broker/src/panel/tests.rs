@@ -16,6 +16,8 @@ use crate::grants::Grants;
 
 #[cfg(debug_assertions)]
 mod consent;
+#[cfg(debug_assertions)]
+mod updates;
 
 const TTL: Duration = Duration::from_secs(5);
 
@@ -147,6 +149,11 @@ struct Session {
 
 impl Session {
     async fn new(uses: u16) -> (Self, UnixStream) {
+        let (panel, peer) = observe(&observation(|_| {}), false).await;
+        (Self::with_panel(uses, panel.expect("panel")), peer)
+    }
+
+    fn with_panel(uses: u16, panel: PanelInspection) -> Self {
         let caller = Caller {
             uid: 1000,
             pid: NonZeroU32::MIN,
@@ -154,8 +161,6 @@ impl Session {
             session: "session".into(),
             isolation: Isolation::Sandboxed,
         };
-        let (panel, peer) = observe(&observation(|_| {}), false).await;
-        let panel = panel.expect("panel");
         let now = Instant::now();
         let mut refs = References::new(Grants::new(caller.clone(), now + TTL).expect("grants"));
         if uses > 0 {
@@ -164,14 +169,11 @@ impl Session {
                 .expect("request");
             refs.decide(&caller, consent, true, now).expect("approve");
         }
-        (
-            Self {
-                panel,
-                caller,
-                refs,
-            },
-            peer,
-        )
+        Self {
+            panel,
+            caller,
+            refs,
+        }
     }
 
     async fn read(&mut self, mut args: Value) -> Result<Value, ErrorCode> {

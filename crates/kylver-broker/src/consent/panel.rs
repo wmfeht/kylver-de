@@ -236,14 +236,16 @@ impl PanelSession {
 
     pub async fn deliver(&mut self, request: Request) -> io::Result<bool> {
         let id = request.id.clone();
-        let reply = match self.query(request).await {
+        let result = self.query(request).await;
+        let timeout = matches!(result, Err(ErrorCode::Timeout));
+        let reply = match result {
             Ok(reply) => reply,
             Err(ErrorCode::Denied | ErrorCode::Revoked) => return Ok(false),
             Err(code) => Reply::failure(id, code, "panel query failed"),
         };
         let mut frame = Vec::new();
         write_frame(&mut frame, &reply, MAX_REPLY_BYTES).map_err(io::Error::other)?;
-        if self.client.check(self.deadline).is_err() || !self.panel.current() {
+        if self.client.check(self.deadline).is_err() || !self.panel.can_deliver(timeout) {
             return Ok(false);
         }
         super::write_once(&self.client.socket, &frame)?;

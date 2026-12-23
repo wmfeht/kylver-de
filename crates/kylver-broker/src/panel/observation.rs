@@ -68,7 +68,7 @@ impl PanelInspection {
     ) -> Result<Reply, ErrorCode> {
         let [x, y] = self.scene.origin_logical;
         let [w, h] = self.scene.size_logical;
-        let snapshot = self.snapshot.unwrap_or(Cursor(self.cursor.0 + 1));
+        let snapshot = self.snapshots[0].unwrap_or(Cursor(self.cursor.0 + 1));
         let mut fields = match &selected {
             Selection::Found(index) => {
                 let target = targets.into_iter().next().ok_or(ErrorCode::Internal)?;
@@ -111,8 +111,8 @@ impl PanelInspection {
                     self.cursor = page.cursor;
                 }
             }
-            Selection::Snapshot { .. } if self.snapshot.is_none() => {
-                self.snapshot = Some(snapshot);
+            Selection::Snapshot { .. } if self.snapshots[0].is_none() => {
+                self.snapshots[0] = Some(snapshot);
                 self.cursor = snapshot;
             }
             _ => {}

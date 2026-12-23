@@ -5,7 +5,7 @@ use crate::consent::panel::{PanelPrompt, PanelSession, PanelStop, PendingPanel};
 use std::io::Write;
 use std::os::unix::net::{UnixListener as Listener, UnixStream as Socket};
 
-fn pair() -> (Socket, Socket) {
+pub(super) fn pair() -> (Socket, Socket) {
     let dir = tempfile::tempdir().expect("temp");
     let path = dir.path().join("client");
     let listener = Listener::bind(&path).expect("listener");

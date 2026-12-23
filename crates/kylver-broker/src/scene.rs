@@ -24,6 +24,9 @@ use tokio::time::timeout_at;
 
 use crate::grants::Cancellation;
 
+#[cfg(debug_assertions)]
+mod updates;
+
 pub async fn readiness(
     socket: &Path,
     executable: &TrustedExecutable,
@@ -109,9 +112,20 @@ impl Channel {
 pub struct SceneWatch {
     scene: PanelScene,
     channel: Channel,
+    #[cfg(debug_assertions)]
+    updates: Option<updates::Updates>,
 }
 
 impl SceneWatch {
+    fn fixed(scene: PanelScene, channel: Channel) -> Self {
+        Self {
+            scene,
+            channel,
+            #[cfg(debug_assertions)]
+            updates: None,
+        }
+    }
+
     pub async fn inspect(scope: InspectPanel, deadline: Instant) -> Option<Self> {
         let compositor = TrustedExecutable::sibling("kylver", None)?;
         Self::open(&path(&default_socket_path()), compositor, scope, deadline).await
@@ -131,43 +145,7 @@ impl SceneWatch {
         else {
             return None;
         };
-        (scene.scope == scope).then_some(Self { scene, channel })
-    }
-
-    #[cfg(debug_assertions)]
-    pub(crate) async fn consent_bar(
-        socket: &Path,
-        compositor: TrustedExecutable,
-        client: &std::os::unix::net::UnixStream,
-        deadline: Instant,
-    ) -> Option<(Self, PanelTree)> {
-        use kylver_protocol::ipc::broker::scene::{ConsentBar, send_consent};
-        use std::hash::{BuildHasher, RandomState};
-        use std::os::fd::AsFd;
-
-        let mut peer = UnixStream::connect(socket).await.ok()?;
-        if !compositor.authenticates(&peer) || Instant::now() >= deadline {
-            return None;
-        }
-        let request = ConsentBar {
-            version: VERSION,
-            status_bar: NonZeroU64::new(RandomState::new().hash_one(0u8))?,
-        };
-        send_consent(&peer, request, client.as_fd()).ok()?;
-        let ObservedPanel { scene, tree } = receive(&mut peer, OBSERVATION_BYTES).await?;
-        let channel = Channel {
-            peer,
-            compositor,
-            deadline,
-        };
-        if scene.scope.version != VERSION
-            || scene.scope.grant != request.status_bar
-            || scene.shell_generation == 0
-            || !channel.current()
-        {
-            return None;
-        }
-        Some((Self { scene, channel }, tree))
+        (scene.scope == scope).then_some(Self::fixed(scene, channel))
     }
 
     pub(crate) async fn observe(
@@ -182,10 +160,14 @@ impl SceneWatch {
         let request = ObservePanel { observe: scope };
         let (channel, ObservedPanel { scene, tree }) =
             Channel::open(socket, compositor, &request, deadline, OBSERVATION_BYTES).await?;
-        (scene.scope == scope).then_some((Self { scene, channel }, tree))
+        (scene.scope == scope).then_some((Self::fixed(scene, channel), tree))
     }
 
     pub fn current(&self) -> Option<&PanelScene> {
+        #[cfg(debug_assertions)]
+        if self.updates.as_ref().is_some_and(updates::Updates::pending) {
+            return None;
+        }
         self.channel.current().then_some(&self.scene)
     }
 
