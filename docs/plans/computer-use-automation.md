@@ -121,7 +121,7 @@ The live inspection, semantic action, capture and foreground input checks below 
 
 - [ ] **Operator verification of the changing bar**
 
-  Run `mise run demo-automation-panel -- updates nested` and [`mise run demo-automation-panel -- updates drm`](../architecture/computer-use.md#verify-status-bar-stop-on-physical-displays). Record the increasing tick numbers, long wait timeout, short wait success and refreshed snapshot. Confirm STOP stays visible during updates and clears on disconnect. Save the DRM receipts and visual observations for each display.
+  Run `mise run demo-automation-panel -- updates nested` and [`mise run demo-automation-panel -- updates drm`](../architecture/computer-use.md#verify-status-bar-stop-on-physical-displays). Record the increasing tick numbers, long wait timeout, short wait success and refreshed snapshot. Confirm STOP stays visible during authorized updates and clears when the grant runs out or the CLI disconnects. Save the DRM receipts and visual observations for each display.
 
 **Release evidence.** The earlier nested and DP-3 results cover a static bar. Keep production inspection disabled pending operator verification of updates, multi-display checks and separate verification against live services.
 
