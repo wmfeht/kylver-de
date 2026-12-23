@@ -151,7 +151,7 @@ fn accepts(surface: &WlSurface, local: Position) -> Option<bool> {
     })
 }
 
-fn pointer_blocked(state: &KylverState) -> bool {
+pub(super) fn pointer_blocked(state: &KylverState) -> bool {
     state.pointer.is_grabbed()
         || state.dnd_active
         || state.core.active_grab().is_some()

@@ -31,6 +31,12 @@ use crate::{
 mod click;
 mod target;
 
+pub enum RecordingFrame {
+    Unbound,
+    Blocked,
+    Pixels(image::RgbaImage),
+}
+
 pub(super) enum HeadlessControl {
     KeyChord(KeyChord),
     KeyEvent(u32, KeyState),
@@ -66,6 +72,10 @@ pub(super) enum HeadlessControl {
         window: WindowId,
         revision: u64,
         reply: mpsc::Sender<Option<(u64, image::RgbaImage)>>,
+    },
+    Record {
+        roots: Vec<u64>,
+        reply: mpsc::Sender<RecordingFrame>,
     },
     PointerMotion(f64, f64),
     PointerButton(u32, ButtonState),
@@ -434,6 +444,9 @@ impl LoopData {
                     self.capture_window(window, revision)
                         .map(|(frame, pixels)| (frame.id, pixels)),
                 );
+            }
+            HeadlessControl::Record { roots, reply } => {
+                let _ = reply.send(self.recording_frame(&roots));
             }
             HeadlessControl::QuerySnapshot { reply } => {
                 let _ = reply.send(self.state.compositor_snapshot());
