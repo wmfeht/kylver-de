@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-use kylver_core::{Rect, WindowId};
+use kylver_core::{OutputId, Rect, WindowId};
 use kylver_protocol::ipc::{
     SceneTarget,
     broker::scene::{InspectWindow, WindowScene},
@@ -16,12 +16,27 @@ use super::{
 use crate::xwayland::ManagedWindow;
 
 #[derive(PartialEq)]
+pub(crate) struct FocusedWindow {
+    pub(crate) id: WindowId,
+    output: OutputId,
+    surface: ObjectId,
+    toplevel: ObjectId,
+    epoch: u64,
+}
+
+impl FocusedWindow {
+    pub(crate) fn current(&self, state: &KylverState) -> bool {
+        state.focused_native_window(self.output).as_ref() == Some(self)
+    }
+}
+
+#[derive(PartialEq)]
 pub(crate) struct WindowProjection {
     pub(crate) scene: WindowScene,
     surface: ObjectId,
     toplevel: ObjectId,
     content_sequence: u64,
-    shell_generation: u64,
+    pub(crate) shell_generation: u64,
 }
 
 impl KylverState {
@@ -47,6 +62,27 @@ impl KylverState {
         let bounds @ [x, y, width, height] = logical_bounds(&pose);
         let rect = Rect::new(x as f32, y as f32, width as f32, height as f32);
         (width > 0 && height > 0 && rects_overlap(rect, output)).then_some(bounds)
+    }
+
+    pub(crate) fn focused_native_window(&self, output: OutputId) -> Option<FocusedWindow> {
+        let id = self.core.focused_window()?;
+        if self.core.is_locked()
+            || self.core.is_overview_active()
+            || self.pending_dpms_apply.is_some()
+            || self.core.output_for_window(id)? != output
+            || !self.core.is_window_visible(id)
+        {
+            return None;
+        }
+        let toplevel = self.inspectable_toplevel(id)?;
+        self.visible_window_bounds(id, self.outputs.get(output)?.logical_rect)?;
+        Some(FocusedWindow {
+            id,
+            output,
+            surface: toplevel.wl_surface().id(),
+            toplevel: toplevel.xdg_toplevel().id(),
+            epoch: self.broker_badge.focus_epoch,
+        })
     }
 
     pub(crate) fn window_scene(&self, scope: InspectWindow) -> Option<WindowProjection> {

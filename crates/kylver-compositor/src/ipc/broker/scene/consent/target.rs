@@ -21,7 +21,7 @@ pub(super) struct Target {
     pub(super) generation: u64,
     surface: ObjectId,
     owner: ClientId,
-    output: OutputId,
+    pub(super) output: OutputId,
     epoch: u32,
     geometry: PanelGeometry,
     modal: ObjectId,

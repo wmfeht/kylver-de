@@ -110,7 +110,7 @@ enum Request {
     #[cfg(debug_assertions)]
     Activity(kylver_protocol::ipc::broker::scene::ShowActivity),
     #[cfg(debug_assertions)]
-    Consent(kylver_protocol::ipc::broker::scene::ConsentBar),
+    Consent(consent::Prompt),
 }
 
 impl Request {
@@ -123,7 +123,7 @@ impl Request {
             #[cfg(debug_assertions)]
             Self::Activity(request) => request.version,
             #[cfg(debug_assertions)]
-            Self::Consent(request) => request.version,
+            Self::Consent(request) => request.version(),
         }
     }
 }
@@ -272,6 +272,8 @@ pub(super) struct Channel {
     #[cfg(debug_assertions)]
     window: Option<window::Lease>,
     #[cfg(debug_assertions)]
+    stop_hover: Option<window::StopHover>,
+    #[cfg(debug_assertions)]
     drill_deadline: Option<Instant>,
     #[cfg(debug_assertions)]
     activity: Option<activity::Activity>,
@@ -279,6 +281,8 @@ pub(super) struct Channel {
     block_queued_activity: bool,
     #[cfg(debug_assertions)]
     pub(super) allow_consent: bool,
+    #[cfg(debug_assertions)]
+    pub(super) allow_window_consent: bool,
     #[cfg(debug_assertions)]
     consent: Option<consent::Consent>,
 }
@@ -288,6 +292,7 @@ impl Channel {
     pub(super) fn with_drill(requested: bool) -> Self {
         Self {
             allow_consent: !cfg!(test) && crate::ipc::panel_inspection_requested(),
+            allow_window_consent: !cfg!(test) && crate::ipc::window_inspection_requested(),
             drill_deadline: requested.then(|| Instant::now() + std::time::Duration::from_secs(30)),
             ..Self::default()
         }
@@ -295,7 +300,7 @@ impl Channel {
 
     #[cfg(debug_assertions)]
     pub(super) fn demo_active(&self, state: &KylverState) -> bool {
-        self.bar_badge()
+        self.consent_badge()
             || self.window.is_some()
             || self.activity.as_ref().is_some_and(|a| a.active(state))
             || (self.drill_deadline.is_some_and(|end| Instant::now() < end)
@@ -317,10 +322,10 @@ impl Channel {
             .activity
             .as_mut()
             .is_some_and(|a| a.presented(state, _executable))
-            || (self.bar_badge() && state.broker_badge_presented())
+            || (self.consent_badge() && state.broker_badge_presented())
         {
             tracing::info!(trigger = _trigger, "STOP badge stopped by user");
-            if _trigger == "click" && self.bar_badge() {
+            if _trigger == "click" && self.consent_badge() {
                 state.record_drm_badge_click();
             }
         }
@@ -337,6 +342,9 @@ impl Channel {
         #[cfg(debug_assertions)]
         {
             self.block_queued_activity = true;
+            if self.stop_hover.take().is_some() {
+                return true;
+            }
             if let Some(mut window) = self.window.take() {
                 window.revoke();
                 return true;
@@ -377,7 +385,7 @@ impl Channel {
         if self.window.is_some()
             || self.drill_deadline.is_some()
             || self.activity.is_some()
-            || self.bar_badge()
+            || self.consent_badge()
         {
             return true;
         }
@@ -412,7 +420,7 @@ impl Channel {
         #[cfg(debug_assertions)]
         self.activity.take_if(|a| !a.poll(state, executable));
         #[cfg(debug_assertions)]
-        self.window.take_if(|lease| !lease.poll(state, executable));
+        self.poll_window(state, executable);
         #[cfg(debug_assertions)]
         self.drill_deadline
             .take_if(|deadline| Instant::now() >= *deadline || state.capture_blocked());
@@ -574,6 +582,47 @@ mod tests {
         let mut peer = UnixStream::connect(path(server.socket_path())).expect("channel");
         peer.set_read_timeout(Some(HANDSHAKE)).expect("timeout");
         write_frame(&mut peer, &scope, FRAME_BYTES).expect("send");
+        server.poll(&mut state);
+        assert!(!state.broker_activity);
+        assert!(matches!(
+            read_frame::<Event>(&mut io::BufReader::new(peer), FRAME_BYTES),
+            Ok(Some(Event::Revoked))
+        ));
+    }
+
+    #[test]
+    fn broker_scene_window_consent_requires_caller_and_target() {
+        use crate::ipc::IpcServer;
+        use kylver_protocol::ipc::broker::scene::{ConsentWindow, path, send_window_consent};
+        use std::os::fd::AsFd;
+
+        let (_display, mut state) = state_with_display("no-focused-window");
+        let dir = tempfile::tempdir().expect("directory");
+        let exe = std::env::current_exe().expect("binary");
+        let mut server =
+            IpcServer::bind_with_broker(dir.path().join("control"), Some(&exe)).expect("bind");
+        server.enable_window_consent_for_test();
+        let request = ConsentWindow {
+            version: VERSION,
+            focused_window: 5.try_into().expect("grant"),
+        };
+        let socket = path(server.socket_path());
+        let open = || {
+            let peer = UnixStream::connect(&socket).expect("channel");
+            peer.set_read_timeout(Some(HANDSHAKE)).expect("timeout");
+            peer
+        };
+        let mut missing = open();
+        write_frame(&mut missing, &request, FRAME_BYTES).expect("send");
+        server.poll(&mut state);
+        assert_eq!(missing.read(&mut [0]).expect("closed"), 0);
+
+        let caller_path = dir.path().join("caller");
+        let listener = UnixListener::bind(&caller_path).expect("bind");
+        let _caller = UnixStream::connect(caller_path).expect("connect");
+        let client = listener.accept().expect("accepted").0;
+        let peer = open();
+        send_window_consent(&peer, request, client.as_fd()).expect("send");
         server.poll(&mut state);
         assert!(!state.broker_activity);
         assert!(matches!(
