@@ -1,0 +1,16 @@
+{"version":1,"scenario":"filter-overview","host":"isolated","backend":"headless"}
+{"remember":{"window":{"app_id":"org.kylver.Fixture1"}},"as":"first"}
+{"remember":{"window":{"app_id":"org.kylver.Fixture2"}},"as":"second"}
+{"window":{"ref":"first","action":"focus"}}
+{"settle":{"timeout_ms":5000}}
+{"expect":{"window":{"ref":"first","focused":true}},"message":"The first window has focus before Overview opens"}
+{"desktop":{"action":"overview.open"}}
+{"settle":{"timeout_ms":5000}}
+{"expect":{"overview":{"active":true,"selected":"first","filter":""}},"message":"Overview starts with the focused window selected"}
+{"desktop":{"action":"overview.set_filter","filter":"Fixture 2"}}
+{"settle":{"timeout_ms":5000}}
+{"expect":{"overview":{"active":true,"filter":"Fixture 2","visible":["second"],"selected":"second"}},"message":"The filter leaves only the second window and selects it"}
+{"desktop":{"action":"overview.close"}}
+{"settle":{"timeout_ms":5000}}
+{"expect":{"overview":{"active":false}},"message":"Overview closed"}
+{"expect":{"window":{"ref":"first","focused":true}},"message":"Closing without confirmation retained the original focus"}

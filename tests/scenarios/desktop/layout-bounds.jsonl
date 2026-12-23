@@ -1,0 +1,32 @@
+{"version":1,"scenario":"layout-bounds","host":"isolated","backend":"headless","variants":[{"id":"three-windows","clients":3}]}
+{"remember":{"output":0},"as":"screen"}
+{"remember":{"window":{"app_id":"org.kylver.Fixture1"}},"as":"one"}
+{"remember":{"window":{"app_id":"org.kylver.Fixture2"}},"as":"two"}
+{"remember":{"window":{"app_id":"org.kylver.Fixture3"}},"as":"three"}
+{"desktop":{"action":"set_layout","output":"screen","layout":"scroll"}}
+{"settle":{"timeout_ms":5000}}
+{"expect":{"output":{"ref":"screen","layout":"scroll"}},"message":"Scrolling layout is active"}
+{"expect":{"window":{"ref":"one","bounds_match":true}},"message":"The first scrolling window reached its target"}
+{"expect":{"window":{"ref":"two","bounds_match":true}},"message":"The second scrolling window reached its target"}
+{"expect":{"window":{"ref":"three","bounds_match":true}},"message":"The third scrolling window reached its target"}
+{"expect":{"tiled_nonoverlap":true},"message":"Scrolling tiles do not overlap"}
+{"desktop":{"action":"set_layout","output":"screen","layout":"dwindle"}}
+{"settle":{"timeout_ms":5000}}
+{"expect":{"output":{"ref":"screen","layout":"dwindle"}},"message":"Dwindle layout is active"}
+{"expect":{"window":{"ref":"one","bounds_match":true}},"message":"The first Dwindle window reached its target"}
+{"expect":{"window":{"ref":"two","bounds_match":true}},"message":"The second Dwindle window reached its target"}
+{"expect":{"window":{"ref":"three","bounds_match":true}},"message":"The third Dwindle window reached its target"}
+{"expect":{"tiled_nonoverlap":true},"message":"Dwindle tiles do not overlap"}
+{"desktop":{"action":"set_layout","output":"screen","layout":"floating"}}
+{"settle":{"timeout_ms":5000}}
+{"expect":{"output":{"ref":"screen","layout":"floating"}},"message":"Floating layout is active"}
+{"expect":{"window":{"ref":"one","bounds_match":true}},"message":"The first floating window reached its target"}
+{"expect":{"window":{"ref":"two","bounds_match":true}},"message":"The second floating window reached its target"}
+{"expect":{"window":{"ref":"three","bounds_match":true}},"message":"The third floating window reached its target"}
+{"desktop":{"action":"set_layout","output":"screen","layout":"master"}}
+{"settle":{"timeout_ms":5000}}
+{"expect":{"output":{"ref":"screen","layout":"master"}},"message":"Master layout is active"}
+{"expect":{"window":{"ref":"one","bounds_match":true}},"message":"The first Master window reached its target"}
+{"expect":{"window":{"ref":"two","bounds_match":true}},"message":"The second Master window reached its target"}
+{"expect":{"window":{"ref":"three","bounds_match":true}},"message":"The third Master window reached its target"}
+{"expect":{"tiled_nonoverlap":true},"message":"Master tiles do not overlap"}
