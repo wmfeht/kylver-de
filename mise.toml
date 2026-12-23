@@ -460,7 +460,7 @@ CARGO_PROFILE_TEST_DEBUG_ASSERTIONS=true mise run test -- "${exclude[@]}" --lib 
 '''
 
 [tasks.demo-automation-audio]
-description = "Rehearse one protected Audio read (allow, deny or stop) on nested or DRM"
+description = "Rehearse one protected Audio read (allow, deny, stop or expire) on nested or DRM"
 raw_args = true
 interactive = true
 run = "./scripts/demo-automation-audio.sh"
