@@ -203,8 +203,8 @@ impl Consent {
         {
             return None;
         }
-        if let Scope::Window(_, window) = &self.scope
-            && !window.current(state)
+        if let Scope::Window { target, .. } = &self.scope
+            && !target.current(state)
         {
             return None;
         }
@@ -250,9 +250,19 @@ impl Consent {
             refresh_deadline: None,
         };
         let scope = match self.scope {
-            Scope::Window(scope, _) => {
-                channel.window =
-                    window::Lease::approved(state, scope, receipt, deadline, self.peer);
+            Scope::Window {
+                scope,
+                target,
+                updates,
+            } => {
+                channel.window = window::Lease::approved(
+                    state,
+                    scope,
+                    receipt,
+                    deadline,
+                    self.peer,
+                    updates.then_some(target),
+                );
                 return Some(());
             }
             Scope::Bar(scope) => scope,
