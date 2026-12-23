@@ -159,11 +159,21 @@ impl Isolated {
     ) -> Result<(tree::Tree, CompositorSnapshot), Code> {
         let mut fixtures = self.fixtures.clone();
         fixtures.extend(self.apps.iter().map(|app| app.window_id()));
-        let bus = self
-            .application(before, window)?
-            .bus
-            .as_ref()
-            .ok_or(Code::Unavailable)?;
+        let group = self.apps.len() > 1;
+        let app = self.application(before, window)?;
+        if app.window_id() != window {
+            return Err(Code::Ambiguous);
+        }
+        if group {
+            fixtures.extend(
+                before
+                    .windows
+                    .iter()
+                    .filter(|w| w.modal_parent.is_some())
+                    .map(|w| w.id),
+            );
+        }
+        let bus = app.bus.as_ref().ok_or(Code::Unavailable)?;
         validate(before, &fixtures, window)?;
         let tree = bus.inspect(limit)?;
         let after = self.snapshot()?;

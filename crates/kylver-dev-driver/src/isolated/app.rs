@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+mod dialog;
 mod listener;
 mod sandbox;
 
@@ -13,6 +14,7 @@ use kylver_protocol::ipc::{CompositorSnapshot, WindowSummary};
 use serde_json::{Value, json};
 
 use super::{App, Code, Isolated, Response, accessibility::Bus};
+pub(super) use dialog::Dialog;
 use listener::Listener;
 use sandbox::Sandbox;
 
@@ -112,44 +114,98 @@ impl Isolated {
         scene: &CompositorSnapshot,
         window: u64,
     ) -> Result<&Application, Code> {
-        let index = self
-            .apps
-            .iter()
-            .position(|app| app.window == window)
-            .ok_or(Code::Denied)?;
+        self.application_before(scene, window, Instant::now() + Duration::from_secs(2))
+    }
+
+    pub(super) fn application_before(
+        &mut self,
+        scene: &CompositorSnapshot,
+        window: u64,
+        deadline: Instant,
+    ) -> Result<&Application, Code> {
+        if !self.apps.iter().any(|a| a.window == window)
+            && !scene
+                .windows
+                .iter()
+                .any(|w| w.id == window && w.modal_parent.is_some())
+        {
+            return Err(Code::Denied);
+        }
+        let dialog = self.check_group(scene, deadline)?;
+        self.bound_application(scene, window, dialog, deadline)
+    }
+
+    pub(super) fn bound_application(
+        &mut self,
+        scene: &CompositorSnapshot,
+        window: u64,
+        dialog: Option<Dialog>,
+        deadline: Instant,
+    ) -> Result<&Application, Code> {
+        if let Some(dialog) = dialog {
+            if window == dialog.parent {
+                return Err(Code::Blocked);
+            }
+            if window == dialog.window {
+                return self
+                    .apps
+                    .iter()
+                    .find(|a| a.window == dialog.parent)
+                    .ok_or(Code::Denied);
+            }
+        }
+        let index = self.app_index(window)?;
         if let Some(listener) = &self.apps[index].listener {
-            self.check_group(scene)?;
             if !scene.windows.iter().any(|w| w.id == window) {
                 return Err(Code::StaleTarget);
             }
-            let slot = listener.slot;
-            self.verify_slot(window, slot, Instant::now() + Duration::from_secs(2))?;
-            if self.apps[index]
-                .sandbox
-                .child
-                .try_wait()
-                .map_err(|_| Code::Unavailable)?
-                .is_some()
-            {
-                return Err(Code::StaleTarget);
-            }
+            self.verify_slot(window, listener.slot, deadline)?;
+            self.apps[index].require_running()?;
         }
         Ok(&self.apps[index])
     }
 
-    pub(super) fn check_group(&self, scene: &CompositorSnapshot) -> Result<(), Code> {
-        if self.apps.len() > 1
-            && scene.windows.iter().any(|w| {
-                !self.fixtures.contains(&w.id) && self.apps.iter().all(|a| a.window != w.id)
-            })
-        {
-            return Err(Code::Ambiguous);
+    fn app_index(&self, window: u64) -> Result<usize, Code> {
+        self.apps
+            .iter()
+            .position(|app| app.window == window)
+            .ok_or(Code::Denied)
+    }
+
+    pub(super) fn check_group(
+        &mut self,
+        scene: &CompositorSnapshot,
+        deadline: Instant,
+    ) -> Result<Option<Dialog>, Code> {
+        if self.apps.len() < 2 {
+            return Ok(None);
         }
-        Ok(())
+        let dialog = dialog::direct_dialog(&scene.windows, &self.fixtures, |id| {
+            self.apps.iter().any(|app| app.window == id)
+        })?;
+        if let Some(dialog) = dialog {
+            let index = self.app_index(dialog.parent)?;
+            let slot = self.apps[index].listener.as_ref().ok_or(Code::Denied)?.slot;
+            self.verify_dialog(dialog, slot, deadline)?;
+            self.apps[index].require_running()?;
+        }
+        Ok(dialog)
     }
 }
 
 impl Application {
+    fn require_running(&mut self) -> Result<(), Code> {
+        match self
+            .sandbox
+            .child
+            .try_wait()
+            .map_err(|_| Code::Unavailable)?
+        {
+            None => Ok(()),
+            Some(_) => Err(Code::StaleTarget),
+        }
+    }
+
     fn start(
         session: &mut Isolated,
         app: App,
