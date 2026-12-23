@@ -19,7 +19,7 @@ impl<T: HostTransport> HostRuntime<T> {
                 panicked_panels.push(id);
             }
         }
-        self.observation.take_if(|r| !r.submitted());
+        self.observation.take_if(|r| r.needs_commit());
         for panel_id in panicked_panels {
             self.recover_from_panel_panic(&panel_id);
         }
@@ -71,6 +71,7 @@ fn step_panel(
             sync_panel_blur_rect(panel);
             panel.wayland.commit_frame(&meta);
             panel.in_flight_seq = Some(meta.frame_seq);
+            panel.last_frame_slot = meta.slot_idx;
             if let Some(request) = observation {
                 request.committed(panel, meta.slot_idx, meta.frame_seq);
             }

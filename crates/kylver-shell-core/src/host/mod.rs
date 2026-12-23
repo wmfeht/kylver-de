@@ -153,6 +153,7 @@ struct MountedPanel {
     last_blur_rect: Option<PanelBlurRect>,
     last_frame_time: Instant,
     in_flight_seq: Option<u32>,
+    last_frame_slot: u32,
     wayland: Box<dyn PanelTransport>,
     driver: Box<dyn PanelDriver>,
 }

@@ -381,8 +381,10 @@ impl<T: HostTransport> HostRuntime<T> {
                 && let Some(request) = self.observation.take_if(|r| r.targets(panel))
                 && acknowledged.is_some()
                 && !self.idle_daemon.lock_status().locked
+                && !self.active_modal.is_protected()
+                && self.panel_consent.is_none()
             {
-                request.deliver(panel, slot_idx, frame_seq);
+                self.observation = request.acknowledged(panel, slot_idx, frame_seq);
             }
         }
     }
@@ -405,6 +407,7 @@ impl<T: HostTransport> HostRuntime<T> {
         let matched_tooltip_source =
             self.tooltip_source_panel_id.as_deref() == Some(panel_id.as_str());
         if let Some(panel) = self.panels.remove(&panel_id) {
+            self.observation.take_if(|r| r.targets(&panel));
             let surface_key = panel.wayland.surface_key();
             self.clear_held_repeat_for_surface(&surface_key);
             self.wayland.unregister_surface(&surface_key);

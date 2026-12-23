@@ -109,6 +109,7 @@ impl<T: HostTransport> HostRuntime<T> {
 
     fn insert_panel(&mut self, panel_id: String, mounted: MountedPanel) {
         if let Some(old) = self.panels.insert(panel_id, mounted) {
+            self.observation.take_if(|r| r.targets(&old));
             let old_key = old.wayland.surface_key();
             self.clear_held_repeat_for_surface(&old_key);
             self.wayland.unregister_surface(&old_key);
@@ -203,6 +204,7 @@ impl<T: HostTransport> HostRuntime<T> {
             last_blur_rect: None,
             last_frame_time: Instant::now(),
             in_flight_seq: None,
+            last_frame_slot: 0,
             wayland: wayland_panel,
             driver,
         };

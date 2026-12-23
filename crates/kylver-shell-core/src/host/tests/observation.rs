@@ -36,7 +36,11 @@ fn request(host: &mut Host) -> UnixDatagram {
 
 fn acknowledge(host: &mut Host, frame: FrameCommitMeta) {
     host.wayland.push_event(WaylandEvent::PanelFrameDone {
-        panel_id: "launcher".to_owned(),
+        panel_id: host
+            .wayland
+            .panel_id_for_surface(&SurfaceKey::Mock(1))
+            .expect("panel")
+            .to_owned(),
         slot_idx: frame.slot_idx,
         frame_seq: frame.frame_seq,
     });
@@ -125,5 +129,79 @@ fn panel_observation_drops_hidden_protected_locked_expired_and_wrong_slot_replie
         empty(&rx);
         assert!(host.observation.is_none());
         host.panels.get_mut("launcher").expect("panel").protected = false;
+    }
+}
+
+#[cfg(debug_assertions)]
+fn busy_bar() -> (Host, Arc<Mutex<MockRecords>>, FrameCommitMeta) {
+    let (mut host, records) = new_test_host(DisplayCutouts::empty());
+    host.handle_output_change(OutputChangeEvent::Added(OutputInfo::new(
+        1, "DP-1", 800.0, 600.0, 1.0, 60_000,
+    )));
+    host.commit_pending_frames();
+    let first = records.lock().expect("records").commits[0].1;
+    (host, records, first)
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn panel_observation_waits_for_busy_bar_then_observes_a_fresh_acknowledged_frame() {
+    let (mut host, records, first) = busy_bar();
+    let rx = request(&mut host);
+    let deadline = host.observation.as_ref().expect("deferred").deadline;
+    let duplicate = request(&mut host);
+    host.commit_pending_frames();
+    assert_eq!(records.lock().expect("records").commits.len(), 1);
+    let mut stale = first;
+    stale.frame_seq = first.frame_seq.wrapping_sub(1);
+    acknowledge(&mut host, stale);
+    host.commit_pending_frames();
+    assert_eq!(records.lock().expect("records").commits.len(), 1);
+    acknowledge(&mut host, first);
+    empty(&rx);
+    assert_eq!(
+        host.observation.as_ref().expect("requested").deadline,
+        deadline
+    );
+    host.commit_pending_frames();
+    let fresh = records.lock().expect("records").commits[1].1;
+    assert_ne!(first.frame_seq, fresh.frame_seq);
+    empty(&rx);
+    acknowledge(&mut host, fresh);
+    empty(&duplicate);
+    let mut buf = vec![0; TREE_BYTES + 1];
+    let len = rx.recv(&mut buf).expect("fresh tree");
+    let tree: PanelTree = read_frame(&mut &buf[..len], TREE_BYTES)
+        .expect("valid")
+        .expect("tree");
+    assert_eq!(tree.frame_seq, fresh.frame_seq);
+    assert!(host.observation.is_none());
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn panel_observation_discards_deferred_bar_after_revocation_or_invalid_ack() {
+    for reason in ["lock", "hidden", "protected", "expired", "slot", "reset"] {
+        let (mut host, _, mut first) = busy_bar();
+        let rx = request(&mut host);
+        assert!(host.observation.is_some());
+        match reason {
+            "lock" => {
+                for locked in [true, false] {
+                    host.wayland.push_event(WaylandEvent::LockStateChanged {
+                        locked,
+                        secure: locked,
+                    });
+                }
+            }
+            "hidden" => host.set_panel_visibility("bar:DP-1", false),
+            "protected" => host.panels.get_mut("bar:DP-1").expect("bar").protected = true,
+            "expired" => host.tick_timers_at(Instant::now() + HANDSHAKE),
+            "slot" => first.slot_idx += 1,
+            _ => host.wayland.push_event(WaylandEvent::GpuReset),
+        }
+        acknowledge(&mut host, first);
+        assert!(host.observation.is_none(), "{reason}");
+        empty(&rx);
     }
 }
