@@ -22,6 +22,13 @@ impl Store {
             .ok_or(Code::StaleCapture)
     }
 
+    pub(crate) fn window_source(&self, id: &str) -> Result<&str, Code> {
+        self.capture(id)?
+            .window
+            .as_deref()
+            .ok_or(Code::StaleCapture)
+    }
+
     pub(crate) fn mark_pixel(&self, id: &str, mark: u32) -> Result<[u32; 2], Code> {
         self.capture(id)?
             .window_marks

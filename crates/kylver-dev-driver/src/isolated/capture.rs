@@ -59,7 +59,6 @@ impl Isolated {
     pub(crate) fn image(&mut self, op: Op, args: Value) -> Result<Value, Failure> {
         self.require("inspect")?;
         self.require("capture")?;
-        let window = self.app.as_ref().ok_or(Code::Denied)?.window_id();
         let request = Request {
             id: 0.into(),
             op,
@@ -77,10 +76,9 @@ impl Isolated {
             .or(options.surface.as_ref())
             .ok_or(Code::InvalidArgument)?
             .clone();
-        if self.refs.resolve_window(&self.id, &surface)? != window {
-            return Err(Code::Denied.into());
-        }
+        let window = self.refs.resolve_window(&self.id, &surface)?;
         let scene = self.snapshot()?;
+        self.application(&scene, window)?;
         input::guard(&scene, window, None)?;
         let revision = scene.structural_revision;
         let overlay = if let Some(annotate) = &options.annotate {

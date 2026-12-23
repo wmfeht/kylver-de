@@ -47,6 +47,21 @@ struct Options {
     #[arg(
         long,
         requires = "app_exec",
+        conflicts_with = "app",
+        help = "Add Firefox with a private profile and offline form"
+    )]
+    with_firefox: bool,
+    #[arg(
+        long, requires = "app_exec", conflicts_with = "app",
+        value_parser = clap::builder::PathBufValueParser::new().try_map(|path: PathBuf| {
+            path.is_absolute().then_some(path).ok_or("expected an absolute path")
+        }),
+        help = "Add Kylver Settings from an absolute executable path"
+    )]
+    with_settings: Option<PathBuf>,
+    #[arg(
+        long,
+        requires = "app_exec",
         help = "Pass one literal argument (repeatable, use --app-arg=--flag for flags)"
     )]
     app_arg: Vec<std::ffi::OsString>,
@@ -83,26 +98,56 @@ struct Options {
     files: Vec<PathBuf>,
 }
 
+impl Options {
+    fn applications(&self) -> Vec<session::App> {
+        let Some(path) = &self.app_exec else {
+            return self.app.clone().into_iter().collect();
+        };
+        let demo_files = if self.writable_demo {
+            session::DemoFiles::Workspace(self.verify_demo)
+        } else if self.demo_files {
+            session::DemoFiles::ReadOnly
+        } else {
+            session::DemoFiles::None
+        };
+        let mut apps = vec![session::App::Executable {
+            path: path.clone(),
+            args: self.app_arg.clone(),
+            demo_files,
+        }];
+        if self.with_firefox {
+            apps.push(session::App::Executable {
+                path: "/usr/bin/firefox".into(),
+                args: [
+                    "--no-remote",
+                    "--profile",
+                    "/tmp/profile",
+                    "file:///tmp/Demo/index.html",
+                ]
+                .into_iter()
+                .map(Into::into)
+                .collect(),
+                demo_files: session::DemoFiles::ReadOnly,
+            });
+        }
+        if let Some(path) = &self.with_settings {
+            apps.push(session::App::Executable {
+                path: path.clone(),
+                args: Vec::new(),
+                demo_files: session::DemoFiles::None,
+            });
+        }
+        apps
+    }
+}
+
 fn main() -> Result<()> {
     let options = Options::parse();
     isolation::run(|| {
         let host = if options.isolated {
-            let demo_files = if options.writable_demo {
-                session::DemoFiles::Workspace(options.verify_demo)
-            } else if options.demo_files {
-                session::DemoFiles::ReadOnly
-            } else {
-                session::DemoFiles::None
-            };
             session::Host::Isolated {
                 clients: options.clients,
-                app: options.app.or_else(|| {
-                    options.app_exec.map(|path| session::App::Executable {
-                        path,
-                        args: options.app_arg,
-                        demo_files,
-                    })
-                }),
+                apps: options.applications(),
             }
         } else {
             session::Host::Offline {
@@ -181,6 +226,53 @@ mod tests {
         .expect("sandboxed executable");
         assert_eq!(args.app_arg, ["--open", "/tmp/Demo/a b"]);
         assert!(args.demo_files && args.writable_demo);
+    }
+
+    #[test]
+    fn isolated_app_companions_require_an_operator_executable() {
+        let args = ["driver", "--stdio", "--isolated"];
+        for extra in [
+            &["--with-firefox"][..],
+            &["--with-settings", "/app/settings"],
+            &["--app", "zenity", "--with-firefox"],
+            &["--app", "zenity", "--with-settings", "/app/settings"],
+            &["--app-exec", "/app/main", "--with-settings", "settings"],
+        ] {
+            assert!(Options::try_parse_from(args.iter().chain(extra)).is_err());
+        }
+        let options = Options::try_parse_from(args.into_iter().chain([
+            "--app-exec",
+            "/app/main",
+            "--with-settings",
+            "/app/settings",
+            "--with-firefox",
+            "--demo-files",
+            "--writable-demo",
+        ]))
+        .expect("application group");
+        let apps = options.applications();
+        let names = apps
+            .iter()
+            .map(|app| match app {
+                session::App::Executable { path, .. } => path.to_str().expect("path"),
+                _ => panic!("expected an executable"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(names, ["/app/main", "/usr/bin/firefox", "/app/settings"]);
+        assert!(matches!(
+            apps[1],
+            session::App::Executable {
+                demo_files: session::DemoFiles::ReadOnly,
+                ..
+            }
+        ));
+        assert!(matches!(
+            apps[2],
+            session::App::Executable {
+                demo_files: session::DemoFiles::None,
+                ..
+            }
+        ));
     }
 
     #[test]
