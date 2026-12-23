@@ -661,6 +661,21 @@ impl Dispatch<KylverShellManagerV1, ()> for WaylandShellState {
                     decision,
                 );
             }
+            #[cfg(debug_assertions)]
+            kylver_shell_manager_v1::Event::RequestWindowUpdatesConsent {
+                wl_surface_id,
+                client,
+                decision,
+            } => {
+                state.panel_consent(
+                    manager,
+                    conn,
+                    wl_surface_id,
+                    InspectionTarget::FocusedWindowUpdates,
+                    client,
+                    decision,
+                );
+            }
             event => {
                 if let Some(event) = manager::manager_event(manager, event) {
                     state.events.push_back(event);

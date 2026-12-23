@@ -90,6 +90,10 @@ impl WaylandShellState {
             InspectionTarget::FocusedWindow => {
                 kylver_shell_manager_v1::EVT_REQUEST_WINDOW_CONSENT_SINCE
             }
+            #[cfg(debug_assertions)]
+            InspectionTarget::FocusedWindowUpdates => {
+                kylver_shell_manager_v1::EVT_REQUEST_WINDOW_UPDATES_CONSENT_SINCE
+            }
         };
         let Some(surface_id) = self.inspection_surface(manager, since, id) else {
             return;
