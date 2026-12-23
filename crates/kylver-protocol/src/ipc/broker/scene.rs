@@ -59,7 +59,11 @@ pub struct PanelScene {
 #[serde(tag = "event", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Event {
     Panel(PanelScene),
-    Presented { activity: NonZeroU64 },
+    Presented {
+        activity: NonZeroU64,
+    },
+    #[cfg(debug_assertions)]
+    Refreshing,
     Revoked,
 }
 
