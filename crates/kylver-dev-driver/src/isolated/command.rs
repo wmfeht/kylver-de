@@ -65,7 +65,7 @@ impl Isolated {
         let dialog = self.check_group(&before, deadline)?;
         let request = match (op, &cmd.action) {
             (Op::WindowManage, Action::Window(window)) => {
-                self.window_command(&before, window, dialog, deadline)?
+                self.window_command(&before, window, dialog.as_ref(), deadline)?
             }
             (Op::DesktopManage, Action::Desktop(desktop)) => {
                 if dialog.is_some() {
@@ -99,13 +99,13 @@ impl Isolated {
         &mut self,
         s: &CompositorSnapshot,
         cmd: &Window,
-        dialog: Option<app::Dialog>,
+        dialog: Option<&app::DialogChain>,
         deadline: Instant,
     ) -> Result<ControlRequest, Code> {
         let id = self.refs.resolve_window(&self.id, &cmd.window)?;
         if self.apps.len() > 1 && !self.fixtures.contains(&id) {
             self.bound_application(s, id, dialog, deadline)?;
-            if dialog.is_some_and(|d| d.window == id)
+            if dialog.is_some_and(|d| d.leaf == id)
                 && !matches!(cmd.action.as_str(), "focus" | "close")
             {
                 return Err(Code::Blocked);
