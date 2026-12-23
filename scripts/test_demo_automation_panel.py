@@ -50,6 +50,28 @@ class DrmEvidenceTests(unittest.TestCase):
             demo.verify_clear(START + log + line(CLEAR), SHOWN, trigger, LAYOUT)
         report.assert_any_call("STOP clicked on", "HDMI-A-1")
 
+    @patch("builtins.print")
+    def test_vblank_clearance_in_smithay_drm_spans(self, _report):
+        for backend in ("drm_atomic", "drm_legacy"):
+            cleared = line(CLEAR).replace("INFO ", f"INFO {backend}: ")
+            for trigger, log in [(None, ""), ("Super+Escape", KEY), ("click", BUTTON + line(CLICK))]:
+                with self.subTest(backend=backend, trigger=trigger):
+                    demo.verify_clear(START + log + cleared, SHOWN, trigger, LAYOUT)
+
+    def test_drm_receipt_diagnostics_redact_untrusted_text(self):
+        cleared = line(CLEAR).replace("INFO ", "INFO drm_atomic: ")
+        for bad in [
+            cleared.replace("drm_atomic", "private"),
+            cleared.replace("drm_atomic:", "private: drm_atomic:"),
+            cleared.replace("kylver_compositor", "private"),
+            cleared.replace("INFO", "WARN"),
+            cleared.rstrip(),
+        ]:
+            with self.subTest(bad=bad), self.assertRaisesRegex(SystemExit, r"^Malformed DRM receipt line 3\.$"):
+                demo.verify_clear(START + bad, SHOWN, None, LAYOUT)
+        with self.assertRaisesRegex(SystemExit, r"^Invalid DRM receipt JSON at line 3\.$"):
+            demo.drm_events(START + PREFIX + "private\n")
+
     def test_no_plain_escape_on_drm(self):
         escape = KEY.replace("Super+", "")
         self.assertEqual(demo.stop_trigger(escape, "nested"), "Escape")

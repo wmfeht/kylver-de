@@ -47,27 +47,29 @@ def drm_layout(bar_output):
     return layout
 
 
-def unique_fields(pairs):
-    fields = dict(pairs)
-    check(len(fields) == len(pairs), "Duplicate field in DRM receipt.")
-    return fields
+def drm_event(line, number):
+    def unique_fields(pairs):
+        fields = dict(pairs)
+        check(len(fields) == len(pairs), f"Duplicate field in DRM receipt at line {number}.")
+        return fields
+
+    # Smithay enters a device span while dispatching the VBlank that confirms clearance.
+    message = re.fullmatch(
+        r"\S+ +INFO (?:drm_(?:atomic|legacy): )?kylver_compositor(?:::\w+)*: PANEL_DRM (.+)\n", line
+    )
+    check(message, f"Malformed DRM receipt line {number}.")
+    try:
+        event = json.loads(message[1], object_pairs_hook=unique_fields)
+    except ValueError:
+        raise SystemExit(f"Invalid DRM receipt JSON at line {number}.") from None
+    check(isinstance(event, dict) and type(event.get("epoch")) is int
+          and 0 < event["epoch"] < 2**64, f"Invalid DRM receipt epoch at line {number}.")
+    return event
 
 
 def drm_events(log):
-    events = []
-    for line in log.splitlines(keepends=True):
-        if DRM_MARKER not in line:
-            continue
-        message = re.fullmatch(r"\S+ +INFO kylver_compositor(?:::\w+)*: PANEL_DRM (.+)\n", line)
-        check(message, "Malformed DRM receipt line.")
-        try:
-            event = json.loads(message[1], object_pairs_hook=unique_fields)
-        except ValueError:
-            raise SystemExit("Invalid DRM receipt JSON.") from None
-        check(isinstance(event, dict) and type(event.get("epoch")) is int
-              and 0 < event["epoch"] < 2**64, "Invalid DRM receipt epoch.")
-        events.append(event)
-    return events
+    return [drm_event(line, number) for number, line in enumerate(log.splitlines(keepends=True), 1)
+            if DRM_MARKER in line]
 
 
 def drm_outputs(records, layout):
