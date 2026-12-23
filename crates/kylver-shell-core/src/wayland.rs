@@ -625,78 +625,78 @@ impl Dispatch<KylverShellManagerV1, ()> for WaylandShellState {
         conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
-        match event {
-            kylver_shell_manager_v1::Event::ObservePanel {
+        use kylver_shell_manager_v1::Event;
+        let (target, surface, client, decision) = match event {
+            Event::ObservePanel {
                 wl_surface_id,
                 reply,
             } => {
                 state.observe_panel(manager, conn, wl_surface_id, reply);
+                return;
             }
-            kylver_shell_manager_v1::Event::RequestPanelUpdatesConsent {
+            Event::RequestPanelUpdatesConsent {
                 wl_surface_id,
                 client,
                 decision,
-            } => {
-                state.panel_consent(
-                    manager,
-                    conn,
-                    wl_surface_id,
-                    InspectionTarget::StatusBar,
-                    client,
-                    decision,
-                );
-            }
+            } => (InspectionTarget::StatusBar, wl_surface_id, client, decision),
             #[cfg(debug_assertions)]
-            kylver_shell_manager_v1::Event::RequestWindowConsent {
+            Event::RequestWindowConsent {
                 wl_surface_id,
                 client,
                 decision,
-            } => {
-                state.panel_consent(
-                    manager,
-                    conn,
-                    wl_surface_id,
-                    InspectionTarget::FocusedWindow,
-                    client,
-                    decision,
-                );
-            }
+            } => (
+                InspectionTarget::FocusedWindow,
+                wl_surface_id,
+                client,
+                decision,
+            ),
             #[cfg(debug_assertions)]
-            kylver_shell_manager_v1::Event::RequestWindowUpdatesConsent {
+            Event::RequestWindowUpdatesConsent {
                 wl_surface_id,
                 client,
                 decision,
-            } => {
-                state.panel_consent(
-                    manager,
-                    conn,
-                    wl_surface_id,
-                    InspectionTarget::FocusedWindowUpdates,
-                    client,
-                    decision,
-                );
-            }
+            } => (
+                InspectionTarget::FocusedWindowUpdates,
+                wl_surface_id,
+                client,
+                decision,
+            ),
             #[cfg(debug_assertions)]
-            kylver_shell_manager_v1::Event::RequestLauncherConsent {
+            Event::RequestXwaylandWindowConsent {
                 wl_surface_id,
                 client,
                 decision,
-            } => {
-                state.panel_consent(
-                    manager,
-                    conn,
-                    wl_surface_id,
-                    InspectionTarget::Launcher,
-                    client,
-                    decision,
-                );
-            }
+            } => (
+                InspectionTarget::XWaylandWindow,
+                wl_surface_id,
+                client,
+                decision,
+            ),
+            #[cfg(debug_assertions)]
+            Event::RequestXwaylandWindowUpdatesConsent {
+                wl_surface_id,
+                client,
+                decision,
+            } => (
+                InspectionTarget::XWaylandWindowUpdates,
+                wl_surface_id,
+                client,
+                decision,
+            ),
+            #[cfg(debug_assertions)]
+            Event::RequestLauncherConsent {
+                wl_surface_id,
+                client,
+                decision,
+            } => (InspectionTarget::Launcher, wl_surface_id, client, decision),
             event => {
                 if let Some(event) = manager::manager_event(manager, event) {
                     state.events.push_back(event);
                 }
+                return;
             }
-        }
+        };
+        state.panel_consent(manager, conn, surface, target, client, decision);
     }
 }
 

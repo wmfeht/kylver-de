@@ -117,6 +117,16 @@ impl<T: HostTransport> HostRuntime<T> {
                 None,
             ),
             #[cfg(debug_assertions)]
+            InspectionTarget::XWaylandWindow => (
+                ConsentPrompt::xwayland_window_for_client(&client, name),
+                None,
+            ),
+            #[cfg(debug_assertions)]
+            InspectionTarget::XWaylandWindowUpdates => (
+                ConsentPrompt::xwayland_window_updates_for_client(&client, name),
+                None,
+            ),
+            #[cfg(debug_assertions)]
             InspectionTarget::Launcher => {
                 let Some(key) = self.launcher_surface(&output) else {
                     return;

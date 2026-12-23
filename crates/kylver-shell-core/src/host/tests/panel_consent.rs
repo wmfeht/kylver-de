@@ -254,6 +254,43 @@ fn window_updates_consent_needs_a_fresh_decision_on_the_same_output() {
 
 #[cfg(debug_assertions)]
 #[test]
+fn xwayland_window_consent_rejects_native_and_stale_snapshot_decisions() {
+    use kylver_services::ConsentPurpose;
+
+    with_client(|host, client| {
+        let native = InspectionTarget::FocusedWindow;
+        let fixed = InspectionTarget::XWaylandWindow;
+        let updates = InspectionTarget::XWaylandWindowUpdates;
+        let mut stale = None;
+        for target in [native, fixed, updates] {
+            let reply = request_target(host, client, target);
+            let id = prompt_id(host);
+            let (_, _, purpose) = host.active_modal.agent_consent().expect("window");
+            match (target, purpose) {
+                (InspectionTarget::FocusedWindow, ConsentPurpose::FocusedWindow { output })
+                | (InspectionTarget::XWaylandWindow, ConsentPurpose::XWaylandWindow { output })
+                | (
+                    InspectionTarget::XWaylandWindowUpdates,
+                    ConsentPurpose::XWaylandWindowUpdates { output },
+                ) => assert_eq!(output, "DP-1"),
+                other => panic!("wrong consent purpose: {other:?}"),
+            }
+            if let Some(previous) = stale {
+                assert!(!host.active_modal.answer_agent_consent(previous, true));
+            }
+            assert!(answer(request_target(host, client, updates)).is_empty());
+            assert!(host.active_modal.answer_agent_consent(id, true));
+            host.hide_retired_panel(LUAU_MODAL_SURFACE_ID);
+            host.tick_timers(Instant::now());
+            assert_eq!(answer(reply), [1]);
+            stale = Some(id);
+        }
+        check_output_replacement(host, client, updates);
+    });
+}
+
+#[cfg(debug_assertions)]
+#[test]
 fn launcher_consent_requires_the_same_visible_default_launcher_and_output() {
     use kylver_services::ConsentPurpose;
 

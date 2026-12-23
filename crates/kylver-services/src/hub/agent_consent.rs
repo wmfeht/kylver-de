@@ -51,6 +51,14 @@ pub enum ConsentPurpose {
         output: String,
     },
     #[cfg(debug_assertions)]
+    XWaylandWindow {
+        output: String,
+    },
+    #[cfg(debug_assertions)]
+    XWaylandWindowUpdates {
+        output: String,
+    },
+    #[cfg(debug_assertions)]
     Launcher {
         output: String,
     },
@@ -64,6 +72,8 @@ impl ConsentPurpose {
             #[cfg(debug_assertions)]
             Self::FocusedWindow { .. }
             | Self::FocusedWindowUpdates { .. }
+            | Self::XWaylandWindow { .. }
+            | Self::XWaylandWindowUpdates { .. }
             | Self::Launcher { .. } => PANEL_TTL,
         }
     }
@@ -108,6 +118,26 @@ impl ConsentPrompt {
     ) -> Option<(Self, oneshot::Receiver<bool>)> {
         Self::for_output(socket, output, |output| {
             ConsentPurpose::FocusedWindowUpdates { output }
+        })
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn xwayland_window_for_client(
+        socket: &UnixStream,
+        output: &str,
+    ) -> Option<(Self, oneshot::Receiver<bool>)> {
+        Self::for_output(socket, output, |output| ConsentPurpose::XWaylandWindow {
+            output,
+        })
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn xwayland_window_updates_for_client(
+        socket: &UnixStream,
+        output: &str,
+    ) -> Option<(Self, oneshot::Receiver<bool>)> {
+        Self::for_output(socket, output, |output| {
+            ConsentPurpose::XWaylandWindowUpdates { output }
         })
     }
 

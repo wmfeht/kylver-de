@@ -1354,17 +1354,33 @@ fn agent_consent_window_distinguishes_updates_and_denies_on_enter_or_escape() {
 
     with_panel_client(|socket, caller| {
         let active = ActiveModalState::new();
-        for updates in [false, true] {
-            let request = if updates {
-                ConsentPrompt::window_updates_for_client
-            } else {
-                ConsentPrompt::window_for_client
-            };
+        for (request, title, detail) in [
+            (
+                ConsentPrompt::window_for_client as fn(&_, &_) -> _,
+                "Share details of the focused window on DP-1?",
+                "one fixed snapshot of native window bounds",
+            ),
+            (
+                ConsentPrompt::window_updates_for_client,
+                "Share updates for the focused window on DP-1?",
+                "changes to the same native window’s bounds",
+            ),
+            (
+                ConsentPrompt::xwayland_window_for_client,
+                "Share details of the focused XWayland window on DP-1?",
+                "one fixed snapshot of window bounds",
+            ),
+            (
+                ConsentPrompt::xwayland_window_updates_for_client,
+                "Share updates for the focused XWayland window on DP-1?",
+                "changes to the same window’s bounds",
+            ),
+        ] {
             for key in [Key::Enter, Key::Escape] {
                 let (prompt, mut decision) = request(socket, "DP-1").expect("window");
                 assert!(active.open_agent_consent(prompt));
                 let mut driver = consent_driver(&active);
-                check_window_prompt(&consent_text(&driver), &caller, updates);
+                check_window_prompt(&consent_text(&driver), &caller, title, detail);
                 driver.on_keyboard_enter();
                 assert!(driver.on_key(KeyEvent::from(key), true, false, &ShellDispatcher::noop()));
                 driver
@@ -1411,13 +1427,15 @@ fn agent_consent_launcher_names_the_caller_and_scope_and_denies_on_enter_or_esca
 }
 
 #[cfg(debug_assertions)]
-fn check_window_prompt(copy: &str, caller: &str, updates: bool) {
+fn check_window_prompt(copy: &str, caller: &str, title: &str, detail: &str) {
     for phrase in [
         caller,
-        "focused window on DP-1",
+        title,
+        detail,
         "8 reads in 10 seconds",
         "bounds, focus and input routing",
-        "No titles, screenshots or input control",
+        "No titles,",
+        "screenshots or input control",
         "15 seconds",
         "Deny",
         "Allow for 10 seconds",
@@ -1425,13 +1443,15 @@ fn check_window_prompt(copy: &str, caller: &str, updates: bool) {
         assert!(copy.contains(phrase), "{copy}");
     }
     assert!(!copy.contains("status bar"));
-    assert_eq!(copy.contains("updates"), updates);
-    assert_eq!(copy.contains("one fixed snapshot"), !updates);
-    if updates {
-        assert!(copy.contains("changes to the same native window’s bounds"));
-    } else {
-        assert!(copy.contains("native window bounds"));
-    }
+    assert_eq!(copy.contains("updates"), title.contains("updates"));
+    assert_eq!(
+        copy.contains("one fixed snapshot"),
+        !title.contains("updates")
+    );
+    assert_eq!(
+        copy.contains("No titles, labels,"),
+        title.contains("XWayland")
+    );
 }
 
 #[test]
@@ -1440,17 +1460,14 @@ fn agent_consent_panel_names_the_caller_and_scope_and_denies_on_enter_or_escape(
         for output in ["", "../bad", "DP-1\nAllow", "DP‐1", &"x".repeat(33)] {
             assert!(kylver_services::ConsentPrompt::panel_for_client(socket, output).is_none());
             #[cfg(debug_assertions)]
-            {
-                assert!(
-                    kylver_services::ConsentPrompt::launcher_for_client(socket, output).is_none()
-                );
-                assert!(
-                    kylver_services::ConsentPrompt::window_for_client(socket, output).is_none()
-                );
-                assert!(
-                    kylver_services::ConsentPrompt::window_updates_for_client(socket, output)
-                        .is_none()
-                );
+            for request in [
+                kylver_services::ConsentPrompt::launcher_for_client,
+                kylver_services::ConsentPrompt::window_for_client,
+                kylver_services::ConsentPrompt::window_updates_for_client,
+                kylver_services::ConsentPrompt::xwayland_window_for_client,
+                kylver_services::ConsentPrompt::xwayland_window_updates_for_client,
+            ] {
+                assert!(request(socket, output).is_none());
             }
         }
         let active = ActiveModalState::new();
@@ -1497,6 +1514,10 @@ fn agent_consent_rejects_stale_audio_and_unmatched_pointer_approvals() {
             ConsentPrompt::window_for_client,
             #[cfg(debug_assertions)]
             ConsentPrompt::window_updates_for_client,
+            #[cfg(debug_assertions)]
+            ConsentPrompt::xwayland_window_for_client,
+            #[cfg(debug_assertions)]
+            ConsentPrompt::xwayland_window_updates_for_client,
             #[cfg(debug_assertions)]
             ConsentPrompt::launcher_for_client,
         ] {

@@ -95,6 +95,14 @@ impl WaylandShellState {
                 kylver_shell_manager_v1::EVT_REQUEST_WINDOW_UPDATES_CONSENT_SINCE
             }
             #[cfg(debug_assertions)]
+            InspectionTarget::XWaylandWindow => {
+                kylver_shell_manager_v1::EVT_REQUEST_XWAYLAND_WINDOW_CONSENT_SINCE
+            }
+            #[cfg(debug_assertions)]
+            InspectionTarget::XWaylandWindowUpdates => {
+                kylver_shell_manager_v1::EVT_REQUEST_XWAYLAND_WINDOW_UPDATES_CONSENT_SINCE
+            }
+            #[cfg(debug_assertions)]
             InspectionTarget::Launcher => {
                 kylver_shell_manager_v1::EVT_REQUEST_LAUNCHER_CONSENT_SINCE
             }
