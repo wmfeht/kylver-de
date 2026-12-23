@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: MIT
 
+use std::time::{Duration, Instant};
+
 use anyhow::{Context, Result, ensure};
 use kylver_protocol::automation::{HelloRequest, Operation, VERSION, command::DesktopAction};
 use serde_json::{Value, json};
 
-use super::headless::{Run, Step};
+use super::headless::{Run, Step, WindowAction};
 use super::scene::{Bindings, Scene};
 use crate::isolated::Isolated;
 
@@ -22,16 +24,26 @@ pub(super) fn headless(run: &Run) -> Result<()> {
     let (mut host, _) = Isolated::open(hello, run.clients, vec![], None).map_err(|code| {
         anyhow::anyhow!("{}:1 failed to start headless host ({code:?})", run.name())
     })?;
-    run_steps(run, |op, args| {
-        host.route(op, args)
-            .map_err(|code| anyhow::anyhow!("{op:?} refused ({code:?})"))
+    run_steps(run, |op, args, deadline| {
+        match (op, deadline) {
+            (Operation::DesktopSnapshot, Some(end)) => host.observation_before(end),
+            (Operation::UiWait, Some(end)) => {
+                host.settle_before(end, args["timeout_ms"].as_u64().context("missing timeout")?)
+            }
+            _ => host.route(op, args),
+        }
+        .map_err(|code| anyhow::anyhow!("{op:?} refused ({code:?})"))
     })
 }
 
-type Route<'a> = dyn FnMut(Operation, Value) -> Result<Value> + 'a;
+type Route<'a> = dyn FnMut(Operation, Value, Option<Instant>) -> Result<Value> + 'a;
 
-fn run_steps(run: &Run, mut route: impl FnMut(Operation, Value) -> Result<Value>) -> Result<()> {
+fn run_steps(
+    run: &Run,
+    mut route: impl FnMut(Operation, Value, Option<Instant>) -> Result<Value>,
+) -> Result<()> {
     let mut bindings = Bindings::default();
+    let mut closing = Vec::new();
     let mut failures = Vec::new();
     for (index, step) in run.steps.iter().enumerate() {
         let line = index + 2;
@@ -39,7 +51,7 @@ fn run_steps(run: &Run, mut route: impl FnMut(Operation, Value) -> Result<Value>
         if !failures.is_empty() && !assertion {
             break;
         }
-        if let Err(error) = dispatch(&mut route, &mut bindings, line, step) {
+        if let Err(error) = dispatch(&mut route, &mut bindings, &mut closing, line, step) {
             failures.push(format!("{}:{line} {error:#}", run.name()));
             if !assertion {
                 break;
@@ -50,25 +62,33 @@ fn run_steps(run: &Run, mut route: impl FnMut(Operation, Value) -> Result<Value>
     Ok(())
 }
 
-fn snapshot(route: &mut Route<'_>) -> Result<Scene> {
+fn snapshot(route: &mut Route<'_>, deadline: Option<Instant>) -> Result<Scene> {
     Ok(serde_json::from_value(route(
         Operation::DesktopSnapshot,
         json!({}),
+        deadline,
     )?)?)
 }
 
 fn dispatch(
     route: &mut Route<'_>,
     bindings: &mut Bindings,
+    closing: &mut Vec<String>,
     line: usize,
     step: &Step,
 ) -> Result<()> {
     match step {
-        Step::Remember { remember, alias } => bindings.remember(&snapshot(route)?, remember, alias),
+        Step::Remember { remember, alias } => {
+            bindings.remember(&snapshot(route, None)?, remember, alias)
+        }
         Step::Window { window } => {
             let target = bindings.get(&window.target)?;
             let args = json!({"window":target,"action":window.action});
-            manage(route, Operation::WindowManage, line, args)
+            manage(route, Operation::WindowManage, line, args)?;
+            if matches!(window.action, WindowAction::Close) {
+                closing.push(target.to_owned());
+            }
+            Ok(())
         }
         Step::Desktop { desktop } => {
             let mut args = serde_json::to_value(desktop)?;
@@ -81,13 +101,12 @@ fn dispatch(
             manage(route, Operation::DesktopManage, line, args)
         }
         Step::Settle { settle } => {
-            let args = json!({"until":{"settled":true},"timeout_ms":settle.timeout_ms});
-            let scene: Scene = serde_json::from_value(route(Operation::UiWait, args)?)?;
-            ensure!(scene.settled(), "desktop still moving");
+            settle_scene(route, closing, settle.timeout_ms)?;
+            closing.clear();
             Ok(())
         }
         Step::Expect { expect, message } => {
-            let result = snapshot(route).and_then(|scene| scene.matches(expect, bindings));
+            let result = snapshot(route, None).and_then(|scene| scene.matches(expect, bindings));
             ensure!(
                 result.with_context(|| message.clone())?,
                 "{message} (expected {})",
@@ -98,9 +117,34 @@ fn dispatch(
     }
 }
 
+fn settle_scene(route: &mut Route<'_>, closing: &[String], timeout_ms: u64) -> Result<()> {
+    // xdg_toplevel.close is asynchronous. A settled snapshot may still contain the closing window.
+    let deadline =
+        (!closing.is_empty()).then(|| Instant::now() + Duration::from_millis(timeout_ms));
+    if let Some(end) = deadline {
+        loop {
+            ensure!(Instant::now() < end, "timed out waiting for window removal");
+            if !snapshot(route, Some(end))?.contains_any(closing) {
+                break;
+            }
+            std::thread::sleep(
+                end.saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(5)),
+            );
+        }
+    }
+    let args = json!({"until":{"settled":true},"timeout_ms":timeout_ms});
+    let scene: Scene = serde_json::from_value(route(Operation::UiWait, args, deadline)?)?;
+    ensure!(
+        scene.settled() && !scene.contains_any(closing),
+        "desktop still moving"
+    );
+    Ok(())
+}
+
 fn manage(route: &mut Route<'_>, op: Operation, line: usize, mut args: Value) -> Result<()> {
     args["request_id"] = json!(format!("line-{line}"));
-    let result = route(op, args)?;
+    let result = route(op, args, None)?;
     ensure!(
         result["status"] == "accepted" && result["delivered"] == true,
         "{op:?} delivery unconfirmed"
@@ -142,7 +186,7 @@ mod tests {
 {"expect":{"settled":false},"message":"animation ended"}
 {"desktop":{"action":"overview.open"}}"#,
         );
-        let error = run_steps(&run, |op, _| {
+        let error = run_steps(&run, |op, _, _| {
             assert_eq!(op, Operation::DesktopSnapshot);
             Ok(scene())
         })
@@ -160,7 +204,7 @@ mod tests {
 {"desktop":{"action":"cycle_layout","output":"screen"}}"#,
         );
         let mut calls = 0;
-        let error = run_steps(&run, |op, args| {
+        let error = run_steps(&run, |op, args, _| {
             if op == Operation::DesktopSnapshot {
                 return Ok(scene());
             }
@@ -175,13 +219,79 @@ mod tests {
     }
 
     #[test]
+    fn delayed_close_shares_a_deadline_with_layout_settlement() {
+        let run = scenario(
+            r#"{"remember":{"window":{"app_id":"org.kylver.Fixture1"}},"as":"one"}
+{"window":{"ref":"one","action":"close"}}
+{"settle":{"timeout_ms":5000}}
+{"expect":{"window":{"ref":"one","absent":true}},"message":"still visible"}
+{"settle":{"timeout_ms":1500}}"#,
+        );
+        let mut closed = scene();
+        closed["windows"].as_array_mut().expect("windows").remove(0);
+        let mut moving = closed.clone();
+        moving["settling"] = json!(true);
+        let accepted = json!({"status":"accepted","delivered":true});
+        let mut replies = [
+            (Operation::DesktopSnapshot, false, scene()),
+            (Operation::WindowManage, false, accepted),
+            (Operation::DesktopSnapshot, true, scene()),
+            (Operation::DesktopSnapshot, true, moving),
+            (Operation::UiWait, true, closed.clone()),
+            (Operation::DesktopSnapshot, false, closed.clone()),
+            (Operation::UiWait, false, closed),
+        ]
+        .into_iter();
+        let mut end = None;
+        run_steps(&run, |op, args, deadline| {
+            let (expected, bounded, reply) = replies.next().expect("unexpected operation");
+            assert_eq!((op, deadline.is_some()), (expected, bounded));
+            if let Some(deadline) = deadline {
+                assert_eq!(*end.get_or_insert(deadline), deadline);
+            }
+            if op == Operation::WindowManage {
+                assert_eq!(args["window"], "w1");
+            }
+            Ok(reply)
+        })
+        .expect("settled after removal");
+        assert_eq!(replies.len(), 0);
+    }
+
+    #[test]
+    fn missing_close_times_out_without_replaying_or_continuing() {
+        let run = scenario(
+            r#"{"remember":{"window":{"app_id":"org.kylver.Fixture1"}},"as":"one"}
+{"window":{"ref":"one","action":"close"}}
+{"settle":{"timeout_ms":5}}
+{"desktop":{"action":"overview.open"}}"#,
+        );
+        let mut closes = 0;
+        let error = run_steps(&run, |op, _, _| match op {
+            Operation::DesktopSnapshot => Ok(scene()),
+            Operation::WindowManage => {
+                closes += 1;
+                Ok(json!({"status":"accepted","delivered":true}))
+            }
+            _ => panic!("unexpected operation {op:?}"),
+        })
+        .expect_err("window remained mapped");
+        assert_eq!(closes, 1);
+        assert!(
+            error
+                .to_string()
+                .contains("tiles/default:4 timed out waiting for window removal")
+        );
+    }
+
+    #[test]
     fn geometry_requires_concrete_nonempty_tiles_and_resolved_bounds() {
         let run = scenario(
             r#"{"remember":{"window":{"app_id":"org.kylver.Fixture1"}},"as":"one"}
 {"expect":{"window":{"ref":"one","bounds_match":true}},"message":"moved"}
 {"expect":{"tiled_nonoverlap":true},"message":"overlap"}"#,
         );
-        run_steps(&run, |_, _| Ok(scene())).expect("touching edges");
+        run_steps(&run, |_, _, _| Ok(scene())).expect("touching edges");
         for (window, key, value) in [
             (0, "desired_bounds_logical", Value::Null),
             (0, "visual_bounds_logical", json!([0, 0, 0, 20])),
@@ -194,7 +304,7 @@ mod tests {
             let mut invalid = scene();
             invalid["windows"][window][key] = value;
             assert!(
-                run_steps(&run, |_, _| Ok(invalid.clone())).is_err(),
+                run_steps(&run, |_, _, _| Ok(invalid.clone())).is_err(),
                 "{key}"
             );
         }

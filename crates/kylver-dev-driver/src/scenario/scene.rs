@@ -136,6 +136,12 @@ impl Scene {
         }
     }
 
+    pub fn contains_any(&self, targets: &[String]) -> bool {
+        self.windows
+            .iter()
+            .any(|window| targets.contains(&window.id))
+    }
+
     pub fn settled(&self) -> bool {
         !self.settling && !self.windows.iter().any(|w| w.settling)
     }
