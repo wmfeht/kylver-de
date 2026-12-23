@@ -8,7 +8,7 @@ use kylver_core::OutputId;
 use kylver_protocol::automation::{ErrorCode, Request, read_frame, write_frame};
 use kylver_protocol::ipc::broker::scene::PANEL_READ_SECONDS;
 use kylver_protocol::wayland::server::kylver_shell_manager_v1::{
-    EVT_REQUEST_PANEL_CONSENT_SINCE, PanelRole as ServerRole,
+    EVT_REQUEST_PANEL_UPDATES_CONSENT_SINCE, PanelRole as ServerRole,
 };
 use serde_json::{Value, json};
 use smithay::backend::input::KeyState;
@@ -86,7 +86,7 @@ impl Fixture {
         let shell = &self.state.shell;
         let (owner, manager) = shell.sole_live_manager()?;
         if self.state.capture_blocked()
-            || manager.version() < EVT_REQUEST_PANEL_CONSENT_SINCE
+            || manager.version() < EVT_REQUEST_PANEL_UPDATES_CONSENT_SINCE
             || *owner != bar.client_id
             || bar.client_id != bar.surface.client()?.id()
             || !bar.resource.is_alive()

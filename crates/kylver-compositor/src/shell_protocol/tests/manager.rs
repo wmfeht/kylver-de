@@ -97,7 +97,7 @@ fn manager_v2_quit_session_dispatches_action_quit_and_populates_snapshot_telemet
         4,
     );
 
-    assert_eq!(client.advertised_manager_version, Some(13));
+    assert_eq!(client.advertised_manager_version, Some(14));
     let manager = client
         .manager
         .clone()
@@ -389,7 +389,7 @@ fn v9_per_output_workspace_and_layout_requests_target_specific_output() {
         (&conn, &mut queue, &mut client),
         4,
     );
-    assert_eq!(client.advertised_version, Some(13));
+    assert_eq!(client.advertised_version, Some(14));
     let manager = client.manager.clone().expect("bound v9 manager");
     assert_eq!(wayland_client::Proxy::version(&manager), 9);
 

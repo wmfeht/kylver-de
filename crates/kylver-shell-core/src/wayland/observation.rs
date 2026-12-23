@@ -80,7 +80,7 @@ impl WaylandShellState {
     ) {
         let Some(surface_id) = self.inspection_surface(
             manager,
-            kylver_shell_manager_v1::EVT_REQUEST_PANEL_CONSENT_SINCE,
+            kylver_shell_manager_v1::EVT_REQUEST_PANEL_UPDATES_CONSENT_SINCE,
             id,
         ) else {
             return;
