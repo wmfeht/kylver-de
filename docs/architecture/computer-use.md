@@ -411,11 +411,15 @@ The driver tracks its own `semantic_revision` because Rune keeps its revision in
 
 Run `mise run test -- -- broker_window_` from the checkout. The [headless fixture](../../crates/kylver-compositor/src/shell_protocol/tests/broker/window.rs) maps a native Wayland toplevel. The [debug broker library](../../crates/kylver-broker/src/window.rs) and compositor run in one process and communicate over the authenticated `.broker.scene` socket. The fixture supplies a test grant and a mock decision.
 
-Only `desktop.snapshot` scoped to the granted `surface` is available. The full reply includes an opaque window reference, logical bounds, scale, structural revision and cursor. It omits titles, application IDs and native identifiers. Each routing field identifies only the granted window or returns `null`. For example, when a synthetic launcher owns the keyboard, the window can still appear in `focused_window` and `pointer_target` while `keyboard_owner` is `null`. A separate test sets modal state directly and checks `blocking_modal` without opening a dialog.
+Only `desktop.snapshot` scoped to the granted `surface` is available. The full reply includes an opaque window reference, logical bounds, scale, structural revision and cursor. It omits titles, application IDs and native identifiers. Each routing field identifies only the granted window or returns `null`. For example, when a synthetic launcher owns the keyboard, the window can still appear in `focused_window` and `pointer_target` while `keyboard_owner` is `null`. A separate test sets modal state directly to isolate the `blocking_modal` field.
+
+The [Wayland test client](../../crates/kylver-compositor/src/shell_protocol/tests/hdr.rs) also opens an `xdg_dialog_v1` child and destroys it. Opening the dialog revokes the parent's grant. A separate test grant for the parent while the child is active returns `null` for `focused_window`, `keyboard_owner` and `blocking_modal`. With its own grant, the dialog appears in all three fields. Closing it restores focus and keyboard ownership to the parent, which needs a fresh grant. This checks protocol behavior without rendering a dialog.
 
 This watch holds one fixed observation. A change to the window's content sequence, geometry or observed routing revokes access. The tests also check refusal after STOP, session lock or application exit. The grant cannot authorize launcher selection, accessibility discovery, screenshots or input.
 
 Run `mise run test-panel-inspection` for the [window process tests](../../crates/kylver-compositor/src/shell_protocol/tests/broker/scene/inspection/process/window.rs). The real CLI and broker run separately. A mock shell answers the request and the headless fixture simulates STOP presentation. The broker must withhold data until the protected prompt has closed and every enabled output has a matching STOP receipt. The tests cover denial, disconnect, a second caller, a replacement window with the same name and revocation by STOP.
+
+The mock shell also opens a Wayland launcher panel that takes exclusive keyboard focus. Opening and closing the panel each revoke the fixed observation. With fresh approval while the launcher is visible, the application remains the `focused_window` but `keyboard_owner` and `selected_item` are `null`. A new approval after the launcher closes shows that the application owns the keyboard again.
 
 ## Rehearse window inspection
 
@@ -430,7 +434,13 @@ Keep the terminal visible beside the focused nested desktop. **Wait for “Readi
 | `mise run demo-automation-window -- deny` | Press **Escape** at the prompt. | The request and retry return no data. STOP never appears. |
 | `mise run demo-automation-window -- expire` | Leave the prompt untouched for 15 seconds. | Readiness returns after expiry. The request and retry return no data. STOP never appears. |
 
-All modes check refusal of the original request on replay. Save the terminal output and record the decision and badge behavior. A focus change or timeout cannot count as an explicit stop. Hovering over STOP can revoke the read by changing pointer routing. The compositor can briefly retain the badge to consume the press and release so they never reach the window. This does not extend read access.
+All modes check refusal of the original request on replay. Save the [nested receipt](#check-a-nested-rehearsal-receipt) and record the decision and badge behavior. A focus change or timeout cannot count as an explicit stop. Hovering over STOP can revoke the read by changing pointer routing. The compositor can briefly retain the badge to consume the press and release so they never reach the window. This does not extend read access.
+
+### Check a nested rehearsal receipt
+
+For nested window and status bar runs, the launcher prints the path to an owner-only file in `target/automation-panel/` named `nested-<target>-<mode>.<suffix>.log`. Check that the target is `window` or `panel` as intended, the mode matches the command, the backend is `nested` and the last line reads `exit_status=0`. A missing exit status means the result is incomplete. The receipt also records the Git revision and whether the working tree was dirty. Either value can be `unknown` when Git metadata is unavailable.
+
+The receipt saves no terminal output or window content. Save any needed diagnostics separately and record what you saw on screen. Only the [physical status bar rehearsal](#verify-status-bar-stop-on-physical-displays) writes the DRM transcript with display details and presentation evidence.
 
 ### How the window request works
 
@@ -487,7 +497,7 @@ From a graphical session, the launcher defaults to `nested`. Keep the terminal v
 | `mise run demo-automation-panel -- updates nested` | Click **Allow for 10 seconds** and watch the counter. | STOP stays visible through the tick changes. The verifier reports timeout, stability and a fresh snapshot. |
 | `mise run demo-automation-panel -- stop` | Click **Allow for 10 seconds**. When the terminal asks you to stop, press **Escape** or click **STOP** within five seconds. | STOP interrupts the wait. Replaying the snapshot, using a stale control reference and requesting a fresh read all fail. |
 
-Run `stop` once per trigger. Check that the badge clears. Loss of focus and expiry do not count as STOP. The `allow` and `stop` modes verify that inspection and lookup return the same reference for **Check panel** and refuse another surface, a screenshot and an action. The action must report `delivered: false`. All modes check that replaying the original request fails. Save the terminal output and record the commit, display configuration, decision and trigger. The launcher removes private files on exit. Nested presentation does not verify physical scanout.
+Run `stop` once per trigger. Check that the badge clears. Loss of focus and expiry do not count as STOP. The `allow` and `stop` modes verify that inspection and lookup return the same reference for **Check panel** and refuse another surface, a screenshot and an action. The action must report `delivered: false`. All modes check that replaying the original request fails. Keep the [nested receipt](#check-a-nested-rehearsal-receipt) and record the display configuration, decision, trigger and badge behavior. The launcher removes its temporary session on exit. Nested presentation does not verify physical scanout.
 
 ### Verify status bar STOP on physical displays
 
