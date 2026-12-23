@@ -219,8 +219,8 @@ impl BrokerProbe {
     }
 
     #[cfg(all(test, debug_assertions))]
-    pub(super) fn enable_window_consent(&mut self) {
-        self.channel.allow_window_consent = true;
+    pub(super) fn enable_window_consent(&mut self, kind: crate::state::window_scene::WindowKind) {
+        self.channel.window_consent = Some(kind);
     }
 
     #[cfg(all(test, debug_assertions))]

@@ -24,6 +24,8 @@ mod session;
 mod shell;
 mod window_commands;
 
+#[cfg(debug_assertions)]
+use crate::state::window_scene::WindowKind;
 use kylver_protocol::ipc::socket_path_for_display;
 pub use server::IpcServer;
 use std::path::{Path, PathBuf};
@@ -39,8 +41,22 @@ pub(crate) fn panel_inspection_requested() -> bool {
 }
 
 #[cfg(debug_assertions)]
+fn window_kind(value: &str) -> Option<WindowKind> {
+    match value {
+        "1" => Some(WindowKind::Native),
+        "xwayland" => Some(WindowKind::Xwayland),
+        _ => None,
+    }
+}
+
+#[cfg(debug_assertions)]
+fn window_inspection_kind() -> Option<WindowKind> {
+    window_kind(&std::env::var("KYLVER_TEST_WINDOW_INSPECTION").ok()?)
+}
+
+#[cfg(debug_assertions)]
 pub(crate) fn window_inspection_requested() -> bool {
-    std::env::var_os("KYLVER_TEST_WINDOW_INSPECTION").is_some_and(|v| v == "1")
+    window_inspection_kind().is_some()
 }
 
 #[cfg(debug_assertions)]

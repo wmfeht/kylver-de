@@ -6,8 +6,8 @@ use kylver_protocol::ipc::{
     broker::scene::{InspectWindow, WindowScene},
 };
 use smithay::{
-    reexports::wayland_server::{Resource, backend::ObjectId},
-    wayland::shell::xdg::ToplevelSurface,
+    reexports::wayland_server::{Resource, backend::ObjectId, protocol::wl_surface::WlSurface},
+    xwayland::{X11Surface, xwm::XwmId},
 };
 
 use super::{
@@ -15,43 +15,110 @@ use super::{
 };
 use crate::xwayland::ManagedWindow;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WindowKind {
+    Native,
+    Xwayland,
+}
+
+#[derive(PartialEq)]
+enum Toplevel {
+    Native(ObjectId),
+    Xwayland {
+        xwm: XwmId,
+        xid: u32,
+        frame: u32,
+        serial: Option<u64>,
+    },
+}
+
+#[derive(PartialEq)]
+struct WindowBinding {
+    surface: ObjectId,
+    toplevel: Toplevel,
+    focus_epoch: u64,
+}
+
 #[derive(PartialEq)]
 pub(crate) struct FocusedWindow {
     pub(crate) id: WindowId,
     output: OutputId,
-    surface: ObjectId,
-    toplevel: ObjectId,
-    epoch: u64,
+    binding: WindowBinding,
 }
 
 impl FocusedWindow {
+    pub(crate) fn kind(&self) -> WindowKind {
+        match self.binding.toplevel {
+            Toplevel::Native(_) => WindowKind::Native,
+            Toplevel::Xwayland { .. } => WindowKind::Xwayland,
+        }
+    }
+
     pub(crate) fn current(&self, state: &KylverState) -> bool {
-        state.focused_native_window(self.output).as_ref() == Some(self)
+        state
+            .focused_inspection_window(self.output, self.kind())
+            .as_ref()
+            == Some(self)
     }
 }
 
 #[derive(PartialEq)]
 pub(crate) struct WindowProjection {
     pub(crate) scene: WindowScene,
-    surface: ObjectId,
-    toplevel: ObjectId,
+    binding: WindowBinding,
     content_sequence: u64,
     pub(crate) shell_generation: u64,
 }
 
 impl KylverState {
-    fn inspectable_toplevel(&self, id: WindowId) -> Option<&ToplevelSurface> {
-        let ManagedWindow::Wayland(toplevel) = self.windows.get(&id)? else {
+    fn xwayland_toplevel(
+        &self,
+        id: WindowId,
+        window: &X11Surface,
+        surface: &WlSurface,
+    ) -> Option<Toplevel> {
+        let xwm = self.xwm.as_ref()?.id();
+        let xid = window.window_id();
+        if !window.alive()
+            || window.is_override_redirect()
+            || window.xwm_id() != Some(xwm)
+            || self.x11_to_window.get(&xid) != Some(&id)
+            || self.xwayland_client.as_ref()?.id() != surface.client()?.id()
+            || self.core.focused_window() != Some(id)
+            || self.core.is_overview_active()
+        {
             return None;
-        };
-        let surface = toplevel.wl_surface();
-        if !toplevel.alive()
+        }
+        Some(Toplevel::Xwayland {
+            xwm,
+            xid,
+            frame: window.mapped_window_id()?,
+            serial: window.wl_surface_serial(),
+        })
+    }
+
+    fn window_binding(&self, id: WindowId) -> Option<(WindowBinding, WlSurface)> {
+        let managed = self.windows.get(&id)?;
+        let surface = managed.wl_surface()?;
+        if !surface.is_alive()
             || self.surface_to_window.get(&surface.id()) != Some(&id)
             || self.shell.is_shell_client(&surface.client()?)
         {
             return None;
         }
-        Some(toplevel)
+        let toplevel = match managed {
+            ManagedWindow::Wayland(window) if window.alive() => {
+                Toplevel::Native(window.xdg_toplevel().id())
+            }
+            ManagedWindow::Wayland(_) => return None,
+            ManagedWindow::X11(window) => self.xwayland_toplevel(id, window, &surface)?,
+        };
+        let binding = WindowBinding {
+            surface: surface.id(),
+            toplevel,
+            focus_epoch: self.broker_badge.focus_epoch,
+        };
+        Some((binding, surface))
     }
 
     fn visible_window_bounds(&self, id: WindowId, output: Rect) -> Option<[i32; 4]> {
@@ -64,7 +131,11 @@ impl KylverState {
         (width > 0 && height > 0 && rects_overlap(rect, output)).then_some(bounds)
     }
 
-    pub(crate) fn focused_native_window(&self, output: OutputId) -> Option<FocusedWindow> {
+    pub(crate) fn focused_inspection_window(
+        &self,
+        output: OutputId,
+        kind: WindowKind,
+    ) -> Option<FocusedWindow> {
         let id = self.core.focused_window()?;
         if self.core.is_locked()
             || self.core.is_overview_active()
@@ -74,15 +145,14 @@ impl KylverState {
         {
             return None;
         }
-        let toplevel = self.inspectable_toplevel(id)?;
+        let (binding, _) = self.window_binding(id)?;
         self.visible_window_bounds(id, self.outputs.get(output)?.logical_rect)?;
-        Some(FocusedWindow {
+        let target = FocusedWindow {
             id,
             output,
-            surface: toplevel.wl_surface().id(),
-            toplevel: toplevel.xdg_toplevel().id(),
-            epoch: self.broker_badge.focus_epoch,
-        })
+            binding,
+        };
+        (target.kind() == kind).then_some(target)
     }
 
     pub(crate) fn window_scene(&self, scope: InspectWindow) -> Option<WindowProjection> {
@@ -95,7 +165,7 @@ impl KylverState {
         {
             return None;
         }
-        let toplevel = self.inspectable_toplevel(id)?;
+        let (binding, surface) = self.window_binding(id)?;
         let output_id = self.core.output_for_window(id)?;
         let output = self.outputs.get(output_id)?;
         if !output.is_independent() || output.pending_change.is_some() || output.info.scale_120 == 0
@@ -117,9 +187,8 @@ impl KylverState {
         };
         Some(WindowProjection {
             scene,
-            surface: toplevel.wl_surface().id(),
-            toplevel: toplevel.xdg_toplevel().id(),
-            content_sequence: surface_content_commit_seq(toplevel.wl_surface()),
+            binding,
+            content_sequence: surface_content_commit_seq(&surface),
             shell_generation: self.shell.manager_connect_seq(),
         })
     }
