@@ -36,7 +36,7 @@ pub(crate) struct WindowProjection {
     surface: ObjectId,
     toplevel: ObjectId,
     content_sequence: u64,
-    shell_generation: u64,
+    pub(crate) shell_generation: u64,
 }
 
 impl KylverState {

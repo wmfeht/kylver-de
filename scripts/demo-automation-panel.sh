@@ -3,6 +3,17 @@
 
 set -euo pipefail
 
+target=panel
+if [[ ${1-} == --window ]]; then
+    shift
+    if [[ $# != 1 || ! $1 =~ ^(allow|deny|stop|expire)$ ]]; then
+        echo "Usage: mise run demo-automation-window -- allow|deny|stop|expire" >&2
+        exit 2
+    fi
+    [[ -x /usr/bin/foot ]] || { echo "Missing /usr/bin/foot" >&2; exit 2; }
+    target=window
+fi
+
 mode=${1-}
 backend=${2-nested}
 if [[ $# -gt 2 || ! $mode =~ ^(allow|updates|deny|stop|expire)$ || ! $backend =~ ^(nested|drm)$ ]]; then
@@ -64,7 +75,7 @@ cat >"$tmp/bin/demo-shell" <<'WRAPPER'
 # SPDX-License-Identifier: MIT
 set -eu
 : "${WAYLAND_SOCKET:?Missing private Wayland socket}"
-unset KYLVER_TEST_PANEL_INSPECTION KYLVER_TEST_NESTED_STOP_ESCAPE XAUTHORITY
+unset KYLVER_TEST_PANEL_INSPECTION KYLVER_TEST_WINDOW_INSPECTION KYLVER_TEST_NESTED_STOP_ESCAPE XAUTHORITY
 # Only the DRM compositor needs logind access.
 export DBUS_SYSTEM_BUS_ADDRESS="unix:path=$HOME/no-system-bus"
 exec "$HOME/bin/kylver-shell" --no-watchers --offline-primary-bar --extensions-dir "$HOME/extensions" "$@"
@@ -76,18 +87,19 @@ run_session() {
         XDG_RUNTIME_DIR="$tmp/run" DBUS_SYSTEM_BUS_ADDRESS="unix:path=$tmp/no-system-bus" \
         PIPEWIRE_RUNTIME_DIR="$tmp/run" PULSE_SERVER="unix:$tmp/no-pulse" \
         KYLVER_SOCKET="$tmp/run/control.sock" RUST_LOG=info NO_COLOR=1 \
-        dbus-run-session -- timeout --kill-after=4s 45s bash -s -- "$mode" "$backend" "${host_env[@]}" <<'SESSION'
+        dbus-run-session -- timeout --kill-after=4s 45s bash -s -- "$mode" "$backend" "$target" "${host_env[@]}" <<'SESSION'
 # SPDX-License-Identifier: MIT
 set -euo pipefail
 mode=$1
 backend=$2
-shift 2
+target=$3
+shift 3
 cd "$HOME"
-env "$@" KYLVER_TEST_PANEL_INSPECTION=1 KYLVER_SHELL_BIN="$HOME/bin/demo-shell" \
+env "$@" "KYLVER_TEST_${target^^}_INSPECTION=1" KYLVER_SHELL_BIN="$HOME/bin/demo-shell" \
     kylver --backend "$backend" --no-systemd --no-keyring --no-autostart \
     --control-socket "$KYLVER_SOCKET" --broker-bin "$HOME/bin/kylver-broker" >host.log 2>&1 &
 host=$!
-kylver-broker --demo-panel-inspection >broker.log 2>&1 &
+kylver-broker "--demo-$target-inspection" >broker.log 2>&1 &
 broker=$!
 cleanup() {
     # Keep timeout's monitored shell alive until all children exit or the group is killed.
@@ -97,7 +109,7 @@ cleanup() {
 }
 trap cleanup EXIT
 trap 'exit 143' TERM
-python3 -I -u verify.py "$mode" "$backend"
+python3 -I -u verify.py "$mode" "$backend" "$target"
 SESSION
 }
 

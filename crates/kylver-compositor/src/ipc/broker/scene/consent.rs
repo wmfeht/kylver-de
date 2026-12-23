@@ -295,7 +295,8 @@ impl Channel {
     }
 
     pub(super) fn consent_badge(&self) -> bool {
-        self.consent.as_ref().is_some_and(|c| c.badge.is_some())
+        self.stop_hover.is_some()
+            || self.consent.as_ref().is_some_and(|c| c.badge.is_some())
             || self.watch.as_ref().is_some_and(|w| w.receipt.is_some())
             || self.window.as_ref().is_some_and(|w| w.receipt.is_some())
     }

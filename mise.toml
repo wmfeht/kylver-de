@@ -471,6 +471,12 @@ raw_args = true
 interactive = true
 run = "./scripts/demo-automation-panel.sh"
 
+[tasks.demo-automation-window]
+description = "Rehearse private focused window inspection (allow, deny, stop or expire) on a nested desktop"
+raw_args = true
+interactive = true
+run = "./scripts/demo-automation-panel.sh --window"
+
 [tasks.demo-automation-stop]
 description = "Rehearse the STOP badge without granting desktop access (nested or drm)"
 raw_args = true

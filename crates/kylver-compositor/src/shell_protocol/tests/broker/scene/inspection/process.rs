@@ -14,6 +14,7 @@ use super::*;
 
 mod routing;
 mod updates;
+mod window;
 
 const TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -26,7 +27,12 @@ impl Drop for Process {
     }
 }
 
-fn start_broker(demo: &mut Inspection, dir: &Path) -> Process {
+enum Target {
+    Bar,
+    Window,
+}
+
+fn start_broker(demo: &mut Inspection, dir: &Path, target: Target) -> Process {
     let binary = dir.join("kylver-broker");
     let source = env::var_os("KYLVER_BROKER_BIN").expect("run mise run test-panel-inspection");
     fs::copy(source, &binary).expect("copy broker");
@@ -37,10 +43,19 @@ fn start_broker(demo: &mut Inspection, dir: &Path) -> Process {
     .expect("sibling");
     let control = dir.join("control");
     demo.scene.server = IpcServer::bind_with_broker(control.clone(), Some(&binary)).expect("IPC");
-    demo.scene.server.enable_panel_consent_for_test();
+    let mode = match target {
+        Target::Bar => {
+            demo.scene.server.enable_panel_consent_for_test();
+            "--demo-panel-inspection"
+        }
+        Target::Window => {
+            demo.scene.server.enable_window_consent_for_test();
+            "--demo-window-inspection"
+        }
+    };
     let mut broker = Process(
         Command::new(binary)
-            .arg("--demo-panel-inspection")
+            .arg(mode)
             .env("XDG_RUNTIME_DIR", dir)
             .env("KYLVER_SOCKET", control)
             .spawn()
@@ -178,7 +193,7 @@ fn with_approved_bar(test: impl FnOnce(&mut Cli, &mut Inspection, Value)) {
         .tempdir_in("/tmp")
         .expect("runtime");
     let mut demo = Inspection::new();
-    let _broker = start_broker(&mut demo, dir.path());
+    let _broker = start_broker(&mut demo, dir.path(), Target::Bar);
     let mut cli = Cli::connect(dir.path());
     let first = read_bar(&mut cli, &mut demo);
     test(&mut cli, &mut demo, first);
