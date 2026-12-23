@@ -1,17 +1,20 @@
 // SPDX-License-Identifier: MIT
 
-use image::{DynamicImage, RgbaImage, imageops::overlay, metadata::Orientation};
+use image::{RgbaImage, imageops::overlay};
 use kylver_gpu::ShmPixelFormat;
 use smithay::{
     reexports::wayland_server::{Resource, protocol::wl_surface::WlSurface},
-    utils::{Buffer, Logical, Point, Rectangle, Size, Transform},
+    utils::{Logical, Point, Transform},
     wayland::{
         compositor::{BufferAssignment, SurfaceAttributes, with_states},
         viewporter::ViewportCachedState,
     },
 };
 
-use super::surface_extract::{ValidatedShmCopy, with_wl_shm_buffer_bytes};
+use super::{
+    HeadlessViewport,
+    surface_extract::{ValidatedShmCopy, with_wl_shm_buffer_bytes},
+};
 
 pub(crate) fn headless_surface_pixels(surface: &WlSurface) -> Option<RgbaImage> {
     const MAX_TREE_PIXELS: u32 = 8 * 1024 * 1024;
@@ -64,35 +67,14 @@ fn surface_layer(surface: &WlSurface, remaining: &mut u32) -> Option<RgbaImage> 
             )
         })
     })?;
-    let (pixels, format) = with_wl_shm_buffer_bytes(&buffer, |layout, bytes| {
-        if !fits_surface(layout, scale, transform, viewport) {
-            return None;
-        }
-        *remaining = remaining.checked_sub(layout.width.checked_mul(layout.height)?)?;
-        Some((copy_buffer(layout, bytes)?, layout.format))
+    let (pixels, format, view) = with_wl_shm_buffer_bytes(&buffer, |layout, bytes| {
+        let size = (layout.width as i32, layout.height as i32).into();
+        let view = HeadlessViewport::new(size, scale, transform, viewport)?;
+        view.charge(remaining)?;
+        Some((copy_buffer(layout, bytes)?, layout.format, view))
     })
     .ok()??;
-    Some(logical_pixels(pixels, format, scale as u32, transform))
-}
-
-fn fits_surface(
-    layout: ValidatedShmCopy,
-    scale: i32,
-    transform: Transform,
-    viewport: ViewportCachedState,
-) -> bool {
-    if scale <= 0 || layout.width > 2048 || layout.height > 2048 {
-        return false;
-    }
-    let size = Size::<i32, Buffer>::from((layout.width as i32, layout.height as i32));
-    if size.w % scale != 0 || size.h % scale != 0 {
-        return false;
-    }
-    let logical = size.to_logical(scale, transform);
-    viewport
-        .src
-        .is_none_or(|src| src == Rectangle::from_size(logical.to_f64()))
-        && viewport.dst.is_none_or(|dst| dst == logical)
+    Some(logical_pixels(pixels, format, view))
 }
 
 fn copy_buffer(layout: ValidatedShmCopy, bytes: &[u8]) -> Option<RgbaImage> {
@@ -104,33 +86,8 @@ fn copy_buffer(layout: ValidatedShmCopy, bytes: &[u8]) -> Option<RgbaImage> {
     RgbaImage::from_raw(layout.width, layout.height, pixels)
 }
 
-fn orientation(transform: Transform) -> Orientation {
-    // Undo the client's counter-clockwise rotation before undoing its horizontal flip.
-    match transform {
-        Transform::Normal => Orientation::NoTransforms,
-        Transform::_90 => Orientation::Rotate90,
-        Transform::_180 => Orientation::Rotate180,
-        Transform::_270 => Orientation::Rotate270,
-        Transform::Flipped => Orientation::FlipHorizontal,
-        Transform::Flipped90 => Orientation::Rotate90FlipH,
-        Transform::Flipped180 => Orientation::FlipVertical,
-        Transform::Flipped270 => Orientation::Rotate270FlipH,
-    }
-}
-
-fn logical_pixels(
-    buffer: RgbaImage,
-    format: ShmPixelFormat,
-    scale: u32,
-    transform: Transform,
-) -> RgbaImage {
-    let mut image = DynamicImage::ImageRgba8(buffer);
-    if scale > 1 {
-        // Average each integer block while the channels are still premultiplied.
-        image = image.thumbnail_exact(image.width() / scale, image.height() / scale);
-    }
-    image.apply_orientation(orientation(transform));
-    let mut pixels = image.into_rgba8();
+fn logical_pixels(buffer: RgbaImage, format: ShmPixelFormat, view: HeadlessViewport) -> RgbaImage {
+    let mut pixels = view.map(buffer);
     let bgra = matches!(format, ShmPixelFormat::Argb8888 | ShmPixelFormat::Xrgb8888);
     let opaque = matches!(format, ShmPixelFormat::Xrgb8888 | ShmPixelFormat::Xbgr8888);
     for pixel in pixels.as_chunks_mut::<4>().0 {
@@ -155,6 +112,23 @@ fn logical_pixels(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn plain_pixels(
+        buffer: RgbaImage,
+        format: ShmPixelFormat,
+        scale: u32,
+        transform: Transform,
+    ) -> RgbaImage {
+        let size = (buffer.width() as i32, buffer.height() as i32).into();
+        let view = HeadlessViewport::new(
+            size,
+            scale as i32,
+            transform,
+            ViewportCachedState::default(),
+        )
+        .expect("valid viewport");
+        logical_pixels(buffer, format, view)
+    }
 
     #[test]
     fn headless_capture_clips_layers_in_painter_order() {
@@ -196,7 +170,7 @@ mod tests {
             (ShmPixelFormat::Xrgb8888, [64, 32, 0, 255, 3, 2, 1, 255]),
         ] {
             let buffer = copy_buffer(layout, &bytes).expect("valid frame");
-            let pixels = logical_pixels(buffer, format, 1, Transform::Normal);
+            let pixels = plain_pixels(buffer, format, 1, Transform::Normal);
             assert_eq!(pixels.into_raw(), expected);
         }
     }
@@ -215,7 +189,7 @@ mod tests {
             (Transform::Flipped180, (3, 2), [4, 5, 6, 1, 2, 3]),
             (Transform::Flipped270, (2, 3), [6, 3, 5, 2, 4, 1]),
         ] {
-            let pixels = logical_pixels(buffer.clone(), ShmPixelFormat::Abgr8888, 1, transform);
+            let pixels = plain_pixels(buffer.clone(), ShmPixelFormat::Abgr8888, 1, transform);
             assert_eq!(pixels.dimensions(), size, "{transform:?}");
             assert_eq!(
                 pixels.pixels().map(|p| p[0]).collect::<Vec<_>>(),
@@ -235,59 +209,8 @@ mod tests {
                 _ => [0, 255, 0, 255],
             })
         });
-        let pixels = logical_pixels(buffer, ShmPixelFormat::Argb8888, 2, Transform::_90);
+        let pixels = plain_pixels(buffer, ShmPixelFormat::Argb8888, 2, Transform::_90);
         assert_eq!(pixels.dimensions(), (1, 2));
         assert_eq!(pixels.into_raw(), [255, 0, 0, 64, 0, 191, 64, 255]);
-    }
-
-    #[test]
-    fn headless_capture_requires_integral_unstretched_logical_layers() {
-        let layout = ValidatedShmCopy {
-            width: 12,
-            height: 6,
-            stride: 48,
-            offset: 0,
-            byte_len: 288,
-            format: ShmPixelFormat::Xbgr8888,
-        };
-        let fits =
-            |layout, scale, viewport| fits_surface(layout, scale, Transform::Flipped90, viewport);
-        let size = Size::from((2, 4));
-        let full = ViewportCachedState {
-            src: Some(Rectangle::from_size(size.to_f64())),
-            dst: Some(size),
-        };
-        assert!(fits(layout, 3, full));
-        assert!(fits(layout, 3, ViewportCachedState::default()));
-        for scale in [-1, 0, 4, 13] {
-            assert!(!fits(layout, scale, ViewportCachedState::default()));
-        }
-        for (width, height) in [(11, 6), (12, 5), (2049, 6), (12, 2049)] {
-            assert!(!fits(
-                ValidatedShmCopy {
-                    width,
-                    height,
-                    ..layout
-                },
-                3,
-                ViewportCachedState::default()
-            ));
-        }
-        assert!(!fits(
-            layout,
-            3,
-            ViewportCachedState {
-                dst: Some((4, 2).into()),
-                ..full
-            }
-        ));
-        assert!(!fits(
-            layout,
-            3,
-            ViewportCachedState {
-                src: Some(Rectangle::new((0.5, 0.).into(), (1.5, 4.).into())),
-                ..full
-            }
-        ));
     }
 }
