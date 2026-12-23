@@ -17,6 +17,8 @@ use crate::{journal, readiness};
 
 #[cfg(debug_assertions)]
 mod panel;
+#[cfg(debug_assertions)]
+mod window;
 
 static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
 const HISTORY_LIMIT: usize = 256;
@@ -30,6 +32,9 @@ enum Demo {
     PanelOffered,
     PanelRequested(String),
     PanelActive(Box<panel::Active>),
+    WindowOffered,
+    WindowRequested(String),
+    WindowActive(Box<window::Active>),
 }
 
 pub struct Session {
@@ -192,6 +197,9 @@ impl Session {
                 }
                 Demo::PanelOffered if hello.request == ["inspect"] => {
                     self.demo = Demo::PanelRequested(session.clone());
+                }
+                Demo::WindowOffered if hello.request == ["inspect"] => {
+                    self.demo = Demo::WindowRequested(session.clone());
                 }
                 _ => {}
             }

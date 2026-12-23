@@ -2,43 +2,12 @@
 
 use std::os::unix::net::UnixListener;
 
-use kylver_protocol::ipc::broker::scene::{
-    ConsentBar, FRAME_BYTES, VERSION, path, receive_request,
-};
-use rustix::event::{PollFd, PollFlags, Timespec, poll};
-use rustix::net::sockopt::socket_peercred;
+use kylver_protocol::ipc::broker::scene::{ConsentBar, VERSION};
 
 use super::*;
 
 fn start() -> (Broker, UnixListener) {
-    let directory = tempfile::Builder::new()
-        .permissions(Permissions::from_mode(0o700))
-        .tempdir()
-        .expect("runtime");
-    let binary = directory.path().join("kylver-broker");
-    fs::copy(BIN, &binary).expect("broker copy");
-    symlink(
-        std::env::current_exe().expect("test executable"),
-        directory.path().join("kylver"),
-    )
-    .expect("mock compositor");
-    let control = directory.path().join("control.sock");
-    let scene = UnixListener::bind(path(&control)).expect("scene");
-    let child = Command::new(binary)
-        .arg("--demo-panel-inspection")
-        .env("XDG_RUNTIME_DIR", directory.path())
-        .env("KYLVER_SOCKET", control)
-        .spawn()
-        .expect("start broker");
-    (Broker { child, directory }, scene)
-}
-
-fn ready(fd: &impl std::os::fd::AsFd) {
-    let timeout = Timespec::try_from(Duration::from_secs(2)).expect("timeout");
-    assert_eq!(
-        poll(&mut [PollFd::new(fd, PollFlags::IN)], Some(&timeout)),
-        Ok(1)
-    );
+    scene::start("--demo-panel-inspection")
 }
 
 fn inspect() -> Value {
@@ -46,23 +15,8 @@ fn inspect() -> Value {
 }
 
 fn begin(broker: &Broker, scene: &UnixListener) -> (Client, UnixStream, Value) {
-    let mut client = broker.connect();
-    let hello = client.request(json!({"id":1,"op":"hello","version":1,"request":["inspect"]}));
-    assert_eq!(hello["granted"], json!([]));
-    write_frame(client.0.get_mut(), &inspect(), MAX_REQUEST_BYTES).expect("inspect");
-    ready(scene);
-    let (peer, _) = scene.accept().expect("broker connection");
-    let mut bytes = [0; FRAME_BYTES];
-    ready(&peer);
-    let (n, fd) = receive_request(&peer, &mut bytes).expect("consent");
-    let request = read_frame::<ConsentBar>(&mut &bytes[..n], FRAME_BYTES)
-        .expect("frame")
-        .expect("request");
+    let (client, peer, request) = scene::begin::<ConsentBar>(inspect(), broker, scene);
     assert_eq!(request.version, VERSION);
-    assert_eq!(
-        socket_peercred(fd.expect("client")).expect("identity").pid,
-        rustix::process::getpid()
-    );
     let observation = json!({
         "scene":{
             "scope":{"version":VERSION,"grant":request.status_bar,"panel":1},
