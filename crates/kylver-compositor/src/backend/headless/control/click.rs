@@ -10,7 +10,7 @@ use smithay::{
     desktop::PopupManager,
     input::pointer::{AxisFrame, ButtonEvent, MotionEvent},
     reexports::wayland_server::{Resource, protocol::wl_surface::WlSurface},
-    utils::{Logical, Point, SERIAL_COUNTER},
+    utils::{Buffer, Logical, Point, Rectangle, SERIAL_COUNTER, Size},
     wayland::compositor::{BufferAssignment, SurfaceAttributes, with_states},
 };
 
@@ -139,16 +139,18 @@ fn accepts(surface: &WlSurface, local: Position) -> Option<bool> {
         let BufferAssignment::NewBuffer(buf) = attrs.buffer.as_ref()? else {
             return None;
         };
-        let size = buffer_dimensions(buf)?;
-        Some(
-            (0.0..f64::from(size.w)).contains(&local.x)
-                && (0.0..f64::from(size.h)).contains(&local.y)
-                && attrs
-                    .input_region
-                    .as_ref()
-                    .is_none_or(|region| region.contains(local.to_i32_floor())),
-        )
+        Some(accepts_point(attrs, buffer_dimensions(buf)?, local))
     })
+}
+
+fn accepts_point(attrs: &SurfaceAttributes, size: Size<i32, Buffer>, local: Position) -> bool {
+    let logical = size.to_logical(attrs.buffer_scale, attrs.buffer_transform.into());
+    let point = local.to_i32_floor();
+    Rectangle::from_size(logical).contains(point)
+        && attrs
+            .input_region
+            .as_ref()
+            .is_none_or(|region| region.contains(point))
 }
 
 pub(super) fn pointer_blocked(state: &KylverState) -> bool {
@@ -354,5 +356,44 @@ impl LoopData {
         }
         pointer.axis(&mut self.state, frame);
         pointer.frame(&mut self.state);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use smithay::{
+        reexports::wayland_server::protocol::wl_output::Transform,
+        wayland::compositor::{RectangleKind, RegionAttributes},
+    };
+
+    #[test]
+    fn headless_capture_scaled_child_does_not_intercept_parent_pixels() {
+        let mut attrs = SurfaceAttributes::default();
+        attrs.buffer_scale = 2;
+        let hit = |x, y| accepts_point(&attrs, (200, 100).into(), (x, y).into());
+        assert!(hit(99.5, 49.5));
+        assert!(!hit(150.5, 25.5));
+        assert!(!hit(100., 0.5));
+        assert!(!hit(0.5, 50.));
+        assert!(!hit(-0.5, 0.5));
+    }
+
+    #[test]
+    fn headless_capture_rotated_layer_uses_surface_local_input_region() {
+        let mut attrs = SurfaceAttributes::default();
+        attrs.buffer_transform = Transform::_90;
+        attrs.input_region = Some(RegionAttributes {
+            rects: vec![(
+                RectangleKind::Add,
+                Rectangle::new((2, 150).into(), (140, 60).into()),
+            )],
+        });
+        let hit = |x, y| accepts_point(&attrs, (200, 100).into(), (x, y).into());
+        assert!(hit(99.5, 199.5));
+        assert!(!hit(100.5, 199.5));
+        assert!(!hit(99.5, 200.5));
+        assert!(!hit(1.5, 151.5));
+        assert!(!hit(2.5, 149.5));
     }
 }
