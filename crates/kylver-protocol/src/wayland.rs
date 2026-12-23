@@ -137,7 +137,7 @@ mod tests {
 
     #[cfg(any(feature = "client", feature = "server"))]
     fn assert_manager_interface(iface: &wayland_backend::protocol::Interface) {
-        assert_eq!(iface.version, 14);
+        assert_eq!(iface.version, 15);
         for (opcode, name, since) in [
             (12, "quit_session", 2),
             (13, "set_night_light", 3),
@@ -176,6 +176,7 @@ mod tests {
             (20, "observe_panel", 12),
             (21, "request_panel_consent", 13),
             (22, "request_panel_updates_consent", 14),
+            (23, "request_window_consent", 15),
         ] {
             assert_eq!(iface.events[opcode].name, name);
             assert_eq!(iface.events[opcode].since, since);
@@ -327,6 +328,11 @@ mod tests {
                 let _ = (wl_surface_id, reply);
             }
             ManagerEvent::RequestPanelConsent {
+                wl_surface_id,
+                client,
+                decision,
+            }
+            | ManagerEvent::RequestWindowConsent {
                 wl_surface_id,
                 client,
                 decision,
