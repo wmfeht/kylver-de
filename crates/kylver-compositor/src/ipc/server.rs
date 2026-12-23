@@ -204,7 +204,15 @@ impl IpcServer {
         self.broker
             .as_mut()
             .expect("broker")
-            .enable_window_consent();
+            .enable_window_consent(super::WindowKind::Native);
+    }
+
+    #[cfg(all(test, debug_assertions))]
+    pub(crate) fn enable_xwayland_window_consent_for_test(&mut self) {
+        self.broker
+            .as_mut()
+            .expect("broker")
+            .enable_window_consent(super::WindowKind::Xwayland);
     }
 
     #[cfg(all(test, debug_assertions))]

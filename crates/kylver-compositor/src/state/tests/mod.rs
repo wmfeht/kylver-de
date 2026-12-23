@@ -79,6 +79,8 @@ mod tablet_delivery;
 mod tablet_pressure;
 mod touch;
 mod wayland_toplevel;
+#[cfg(debug_assertions)]
+mod window_binding;
 
 fn test_state(name: &str, size: Size) -> (Display<KylverState>, KylverState) {
     let display = Display::new().expect("display");

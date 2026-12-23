@@ -138,6 +138,7 @@ impl Consent {
         state: &KylverState,
         pending: &mut Pending,
         request: Prompt,
+        window_kind: Option<crate::state::window_scene::WindowKind>,
         executable: &TrustedExecutable,
     ) -> Option<Self> {
         let (target, previous_frame) =
@@ -157,7 +158,7 @@ impl Consent {
         {
             return None;
         }
-        let scope = request.resolve(state, &caller.target)?;
+        let scope = request.resolve(state, &caller.target, window_kind)?;
         let peer = pending.peer.try_clone().ok()?;
         let (socket, reply) = UnixStream::pair().ok()?;
         socket.set_nonblocking(true).ok()?;
@@ -287,19 +288,22 @@ impl Consent {
 
 impl Channel {
     pub(in crate::ipc::broker) fn consent_ready(&self, state: &KylverState) -> bool {
-        if !self.allow_consent && !self.allow_window_consent && !self.allow_launcher_consent {
+        if !self.allow_consent && self.window_consent.is_none() && !self.allow_launcher_consent {
             return true;
         }
         let Some((target, _)) = Target::ready(state, self.allow_launcher_consent) else {
             return false;
         };
-        !self.allow_window_consent
-            || (state.focused_native_window(target.output).is_some()
+        self.window_consent.is_none_or(|kind| {
+            state
+                .focused_inspection_window(target.output, kind)
+                .is_some()
                 && state
                     .shell
                     .panel(target.bar)
-                    .and_then(|bar| state.shell.window_consent_manager(bar))
-                    .is_some())
+                    .and_then(|bar| state.shell.window_consent_manager(bar, kind))
+                    .is_some()
+        })
     }
 
     pub(super) fn consent_badge(&self) -> bool {
@@ -322,7 +326,13 @@ impl Channel {
             && !state.broker_activity
             && pending.eligible.is_some()
             && pending.eligible == activity::Context::current(state)
-            && let Some(prompt) = Consent::request(state, &mut pending, request, executable)
+            && let Some(prompt) = Consent::request(
+                state,
+                &mut pending,
+                request,
+                self.window_consent,
+                executable,
+            )
         {
             self.consent = Some(prompt);
         } else {
