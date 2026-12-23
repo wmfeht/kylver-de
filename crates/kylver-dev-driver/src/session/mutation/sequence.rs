@@ -154,7 +154,11 @@ impl Progress {
 }
 
 impl Session {
-    pub(super) fn sequence(&mut self, args: Value) -> Result<Reply, Code> {
+    pub(super) fn sequence(
+        &mut self,
+        args: Value,
+        validation: Result<(), Code>,
+    ) -> Result<Reply, Code> {
         let request = Sequence::deserialize(args).map_err(|_| Code::InvalidArgument)?;
         let limits = Limits::default();
         if !(1..=limits.max_sequence_steps).contains(&request.steps.len())
@@ -168,6 +172,7 @@ impl Session {
             .into_iter()
             .map(|value| Step::parse(value, &request.request_id))
             .collect::<Result<Vec<_>, _>>()?;
+        validation?;
         let last = steps.last_mut().ok_or(Code::InvalidArgument)?;
         last.command.observe_after = request.observe_after;
         for step in &steps {

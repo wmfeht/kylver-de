@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 use kylver_protocol::automation::{
     Environment, ErrorCode as Code, Hello, HelloRequest, Isolation, Limits, Operation as Op,
-    OutcomeStrength, Reply, Request, Timing, VERSION,
+    OutcomeStrength, Reply, Request, Timing, VERSION, command::Command,
 };
 use kylver_shell_harness::fixtures::FixtureProfile;
 use serde::{Deserialize, Serialize};
@@ -43,6 +43,21 @@ struct Session {
     history: HashMap<String, History>,
     images: images::Store,
     decisions: decisions::Client,
+}
+
+pub(crate) fn decode(environment: Environment, op: Op, args: &Value) -> Result<Command, Code> {
+    let ceiling = match (environment, op) {
+        (Environment::Offline, _) => OutcomeStrength::RenderedOffline,
+        (Environment::Isolated, Op::InputPerform) => OutcomeStrength::Accepted,
+        (Environment::Isolated, _) => OutcomeStrength::Committed,
+        (Environment::Live, _) => return Err(Code::Unsupported),
+    };
+    let request = Request {
+        id: 0.into(),
+        op,
+        args: args.as_object().ok_or(Code::InvalidArgument)?.clone(),
+    };
+    Ok(request.decode(environment, ceiling)?.command)
 }
 
 fn fields<T: Serialize>(value: T) -> Response {
@@ -140,29 +155,27 @@ impl Session {
         self.has(capability).then_some(()).ok_or(Code::Denied)
     }
 
-    fn check_strength(args: &mut Value) -> Result<(), Code> {
-        if let Some(value) = args.get_mut("require_strength") {
-            let strength =
-                OutcomeStrength::deserialize(&*value).map_err(|_| Code::InvalidArgument)?;
-            if !OutcomeStrength::RenderedOffline.supports(strength) {
-                return Err(Code::Unsupported);
-            }
-            args.as_object_mut()
-                .ok_or(Code::InvalidArgument)?
-                .remove("require_strength");
-        }
-        Ok(())
+    fn decode(op: Op, args: &mut Value) -> Result<Command, Code> {
+        let command = decode(Environment::Offline, op, args);
+        args.as_object_mut()
+            .ok_or(Code::InvalidArgument)?
+            .remove("require_strength");
+        command
     }
 
     fn route(&mut self, op: Op, mut args: Value) -> Result<Value, images::Failure> {
-        Self::check_strength(&mut args)?;
-        match op {
-            Op::HarnessReplay => {
+        if matches!(op, Op::UiScreenshot | Op::UiZoom | Op::ImageRead) {
+            return self.image(op, args);
+        }
+        match Self::decode(op, &mut args)? {
+            Command::HarnessReplay(request) => {
                 self.require("harness.replay")?;
-                crate::replay::execute_inline(args, self.dry_run)
+                crate::replay::execute_inline(request, self.dry_run)
             }
-            Op::UiScreenshot | Op::UiZoom | Op::ImageRead => return self.image(op, args),
-            Op::UiInspect | Op::UiFind | Op::DesktopSnapshot | Op::UiWait => self.observe(op, args),
+            Command::UiWait(wait) => self.wait(wait),
+            Command::UiInspect(_) | Command::UiFind(_) | Command::DesktopSnapshot(_) => {
+                self.observe(op, args)
+            }
             _ => Err(Code::Unsupported),
         }
         .map_err(Into::into)
@@ -241,7 +254,13 @@ impl Connection {
     }
 
     fn open(host: &Host, args: Value, record: Option<&Path>) -> Result<(Self, Value), Code> {
-        let request = HelloRequest::deserialize(args).map_err(|_| Code::InvalidArgument)?;
+        let environment = match host {
+            Host::Isolated { .. } => Environment::Isolated,
+            Host::Offline { .. } => Environment::Offline,
+        };
+        let Command::Hello(request) = decode(environment, Op::Hello, &args)? else {
+            return Err(Code::InvalidArgument);
+        };
         match host {
             Host::Isolated { clients, apps } => {
                 let (session, welcome) =

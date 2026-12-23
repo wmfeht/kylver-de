@@ -3,20 +3,17 @@
 use std::time::{Duration, Instant};
 
 use kylver_protocol::automation::{
-    Environment, Limits,
+    Limits,
     command::{Predicate, Wait},
 };
-use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{Code, Response, Session};
 use crate::desktop::Desktop;
 
 impl Session {
-    pub(super) fn wait(&mut self, args: Value) -> Response {
+    pub(super) fn wait(&mut self, wait: Wait) -> Response {
         let limits = Limits::default();
-        let wait = Wait::deserialize(args).map_err(|_| Code::InvalidArgument)?;
-        wait.validate(&limits, Environment::Offline)?;
         let until = wait.until.ok_or(Code::InvalidArgument)?;
         if let Predicate::Audio { target, muted } = until {
             return self.wait_audio(&target, muted, wait.request_id);

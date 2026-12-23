@@ -193,15 +193,16 @@ impl Session {
         crop_native(image, opts.region_px)
     }
 
-    pub(super) fn image(&mut self, op: Op, args: Value) -> Result<Value, Failure> {
+    pub(super) fn image(&mut self, op: Op, mut args: Value) -> Result<Value, Failure> {
         self.require("capture")?;
-        if op == Op::ImageRead {
-            return self.images.read(args).map_err(Into::into);
-        }
-        if let Some(mode) = args.get("delivery")
+        if op != Op::ImageRead
+            && let Some(mode) = args.get("delivery")
             && Delivery::deserialize(mode).is_err()
         {
             return Err(Code::Unsupported.into());
+        }
+        if let command::Command::ImageRead(request) = Self::decode(op, &mut args)? {
+            return self.images.read(request).map_err(Into::into);
         }
         let opts = Options::deserialize(args).map_err(|_| Code::InvalidArgument)?;
         if opts.annotate.is_some() {
@@ -288,8 +289,8 @@ impl Store {
         }
     }
 
-    pub(crate) fn read(&mut self, args: Value) -> Response {
-        self.delivery.read(args)
+    pub(crate) fn read(&mut self, request: command::ImageRead) -> Response {
+        self.delivery.read(request)
     }
 
     pub(crate) fn window_image(
