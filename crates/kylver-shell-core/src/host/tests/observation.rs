@@ -27,20 +27,22 @@ fn mounted() -> (Host, Arc<Mutex<MockRecords>>) {
     (host, records)
 }
 
+fn only_panel(host: &Host) -> &MountedPanel {
+    assert_eq!(host.panels.len(), 1);
+    host.panels.values().next().expect("panel")
+}
+
 fn request(host: &mut Host) -> UnixDatagram {
     let (rx, tx) = UnixDatagram::pair().expect("pair");
     rx.set_nonblocking(true).expect("nonblocking");
-    host.request_observation(SurfaceKey::Mock(1), tx.into(), Instant::now() + HANDSHAKE);
+    let key = only_panel(host).wayland.surface_key();
+    host.request_observation(key, tx.into(), Instant::now() + HANDSHAKE);
     rx
 }
 
 fn acknowledge(host: &mut Host, frame: FrameCommitMeta) {
     host.wayland.push_event(WaylandEvent::PanelFrameDone {
-        panel_id: host
-            .wayland
-            .panel_id_for_surface(&SurfaceKey::Mock(1))
-            .expect("panel")
-            .to_owned(),
+        panel_id: only_panel(host).panel_id.clone(),
         slot_idx: frame.slot_idx,
         frame_seq: frame.frame_seq,
     });
@@ -133,6 +135,15 @@ fn panel_observation_drops_hidden_protected_locked_expired_and_wrong_slot_replie
 }
 
 #[cfg(debug_assertions)]
+fn read_tree(rx: &UnixDatagram) -> PanelTree {
+    let mut buf = vec![0; TREE_BYTES + 1];
+    let len = rx.recv(&mut buf).expect("fresh tree");
+    read_frame(&mut &buf[..len], TREE_BYTES)
+        .expect("valid")
+        .expect("tree")
+}
+
+#[cfg(debug_assertions)]
 fn busy_bar() -> (Host, Arc<Mutex<MockRecords>>, FrameCommitMeta) {
     let (mut host, records) = new_test_host(DisplayCutouts::empty());
     host.handle_output_change(OutputChangeEvent::Added(OutputInfo::new(
@@ -169,11 +180,7 @@ fn panel_observation_waits_for_busy_bar_then_observes_a_fresh_acknowledged_frame
     empty(&rx);
     acknowledge(&mut host, fresh);
     empty(&duplicate);
-    let mut buf = vec![0; TREE_BYTES + 1];
-    let len = rx.recv(&mut buf).expect("fresh tree");
-    let tree: PanelTree = read_frame(&mut &buf[..len], TREE_BYTES)
-        .expect("valid")
-        .expect("tree");
+    let tree = read_tree(&rx);
     assert_eq!(tree.frame_seq, fresh.frame_seq);
     assert!(host.observation.is_none());
 }
@@ -203,5 +210,40 @@ fn panel_observation_discards_deferred_bar_after_revocation_or_invalid_ack() {
         acknowledge(&mut host, first);
         assert!(host.observation.is_none(), "{reason}");
         empty(&rx);
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn panel_observation_releases_deferred_request_when_bar_is_unmounted() {
+    for unplug in [false, true] {
+        let (mut host, records, _) = busy_bar();
+        let old = request(&mut host);
+        assert!(host.observation.is_some());
+        host.handle_output_change(OutputChangeEvent::Added(OutputInfo::new(
+            2, "DP-2", 800.0, 600.0, 1.0, 60_000,
+        )));
+        if unplug {
+            host.handle_output_change(OutputChangeEvent::Removed {
+                global_name: 1,
+                connector_name: "DP-1".into(),
+            });
+        } else {
+            let bar = &mut Arc::make_mut(&mut host.latest_snapshot).config.bar;
+            bar.display_mode = BarDisplayMode::Output;
+            bar.display_output = Some("DP-2".into());
+            host.reconcile_bar_outputs();
+        }
+        assert!(!host.panels.contains_key("bar:DP-1"));
+        assert!(host.observation.is_none(), "unplug={unplug}");
+
+        let rx = request(&mut host);
+        host.commit_pending_frames();
+        let fresh = records.lock().expect("records").commits[1].1;
+        acknowledge(&mut host, fresh);
+        let tree = read_tree(&rx);
+        assert_eq!(tree.wl_surface_id, 2);
+        assert_eq!(tree.frame_seq, fresh.frame_seq);
+        empty(&old);
     }
 }

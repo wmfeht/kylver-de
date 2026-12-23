@@ -138,6 +138,7 @@ impl<T: HostTransport> HostRuntime<T> {
             return;
         };
 
+        self.observation.take_if(|r| r.targets(&panel));
         self.notify_bar_unmounted(&panel);
         let dismissed_popup = self.clear_bar_targets(&panel);
         let surface_key = panel.wayland.surface_key();
