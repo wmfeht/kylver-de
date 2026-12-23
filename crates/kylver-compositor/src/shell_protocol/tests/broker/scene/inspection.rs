@@ -17,6 +17,7 @@ mod refresh;
 struct Inspection {
     scene: Scene,
     modal: KylverShellPanelV1,
+    modal_frame: u32,
 }
 
 impl Inspection {
@@ -39,7 +40,11 @@ impl Inspection {
         bar.output_name = Some("DP-1".into());
         bar.panel_key = "bar:DP-1".into();
         scene.commit_bar(1);
-        Self { scene, modal }
+        Self {
+            scene,
+            modal,
+            modal_frame: 1,
+        }
     }
 
     fn caller(&self) -> (UnixStream, UnixStream) {
@@ -73,7 +78,9 @@ impl Inspection {
     fn show(&mut self) {
         self.modal.set_protected(1);
         self.modal.set_visible(1);
-        self.modal.commit_frame(0, 2, 0, 0, 0, 2048, 128, 0, 255, 0);
+        self.modal_frame += 1;
+        self.modal
+            .commit_frame(0, self.modal_frame, 0, 0, 0, 2048, 128, 0, 255, 0);
         self.scene.pump_bar();
         self.scene.poll();
         assert!(self.scene.state.capture_blocked());
