@@ -64,10 +64,37 @@ pub struct PanelScene {
     pub routing: PanelRouting,
 }
 
+#[cfg(debug_assertions)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InspectWindow {
+    pub version: u32,
+    pub grant: NonZeroU64,
+    pub window: u64,
+}
+
+#[cfg(debug_assertions)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WindowScene {
+    pub scope: InspectWindow,
+    pub structural_revision: u64,
+    pub output_id: u64,
+    pub output_epoch: u64,
+    pub bounds_logical: [i32; 4],
+    pub scale_120: u32,
+    pub focused: bool,
+    pub keyboard_owner: bool,
+    pub pointer_target: bool,
+    pub blocking_modal: bool,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Event {
     Panel(PanelScene),
+    #[cfg(debug_assertions)]
+    Window(WindowScene),
     Presented {
         activity: NonZeroU64,
     },
