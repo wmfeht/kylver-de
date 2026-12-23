@@ -11,10 +11,16 @@ use application::{POLL, Session, input};
 use serde_json::{Value, json};
 
 impl Session {
-    fn settle_window(&mut self, window: &Value) {
+    fn stable_surface(&mut self, window: &Value) -> Value {
         let state = self.send(
             json!({"op":"ui.wait","until":{"surface":window,"stable_ms":150},"timeout_ms":5000}),
         );
+        assert_eq!(state["ok"], true, "{state}");
+        state
+    }
+
+    fn settle_window(&mut self, window: &Value) {
+        let state = self.stable_surface(window);
         assert_eq!(state["focused_window"], *window, "{state}");
         let state = self.send(json!({"op":"ui.wait","until":{"settled":true},"timeout_ms":5000}));
         assert_eq!(state["focused_window"], *window, "{state}");
@@ -359,11 +365,11 @@ fn zenity_surface_wait_tracks_real_time_and_checks_references() {
         );
         let state = session.send(json!({"op":"desktop.snapshot"}));
         let target = &state["application"]["window"];
-        let before = session.focus(target);
-        let wait =
-            json!({"op":"ui.wait","until":{"surface":target,"stable_ms":150},"timeout_ms":4000});
+        session.focus(target);
+        // Zenity can trigger another layout animation after the compositor first settles.
+        let before = session.stable_surface(target);
         let start = Instant::now();
-        let stable = session.send(wait);
+        let stable = session.stable_surface(target);
         assert!(start.elapsed() >= Duration::from_millis(150));
         assert_eq!(stable["focused_window"], *target, "{stable}");
         assert_eq!(stable["application"]["window"], *target);
@@ -410,10 +416,10 @@ fn zenity_wait_timeout_preserves_the_host_and_virtual_clock() {
         "{first}"
     );
     let settled = session.send(json!({"op":"ui.wait","until":{"settled":true},"timeout_ms":5000}));
-    let now = settled["virtual_ms"]
+    let window = &settled["application"]["window"];
+    let now = session.stable_surface(window)["virtual_ms"]
         .as_u64()
         .expect("virtual clock after retry");
-    let window = &settled["application"]["window"];
     let elapsed = session
         .send(json!({"op":"ui.wait","until":{"surface":window,"stable_ms":50},"timeout_ms":50}));
     assert_eq!(elapsed["error"]["code"], "timeout", "{elapsed}");
@@ -543,7 +549,8 @@ cd /tmp/Workspace/Projects
         target,
         json!([{"text":"private"},{"key":"Enter"}]),
     );
-    assert_eq!(session.send(submit)["status"], "accepted");
+    let reply = session.send(submit);
+    assert_eq!(reply["status"], "accepted", "{mode}: {action}: {reply}");
     let result = json!({"status":"exited","window":target,"workspace_verified":expected});
     assert_eq!(session.result(), result, "{mode}: {action}");
     assert_eq!(session.result(), result);
