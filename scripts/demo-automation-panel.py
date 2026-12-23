@@ -251,30 +251,68 @@ def counter(view):
     return int(ticks[0]["name"][5:]), ticks[0]["ref"]
 
 
-def verify_updates(stream, first):
+class UpdateReads:
+    def __init__(self, stream):
+        self.stream = stream
+        self.last_id = PROMPT["id"]
+        self.retries = 2
+
+    def retry_stale(self, reply):
+        error = reply.get("error") or {}
+        if error.get("code") != "stale_frame":
+            return False
+        check(reply.keys() == {"id", "ok", "error"} and reply["ok"] is False
+              and set(error) <= {"code", "message"}
+              and error.get("message", "") in ("", "panel frame changed", "panel query failed"),
+              "Expected a stale frame refusal without data.")
+        check(self.retries > 0, "No retries left for a superseded bar frame.")
+        self.retries -= 1
+        return True
+
+    def send(self, **request):
+        self.last_id += 1
+        return exchange(self.stream, dict(request, id=self.last_id))
+
+    def read(self, **request):
+        while True:
+            reply = self.send(**request)
+            if not self.retry_stale(reply):
+                return reply
+
+    def wait(self, surface, stable_ms, timeout_ms):
+        started = time.monotonic_ns()
+        deadline = started + timeout_ms * 1_000_000
+        until = {"surface": surface, "stable_ms": stable_ms}
+        while True:
+            remaining = (deadline - started) // 1_000_000
+            check(remaining >= stable_ms, "A fresh wait would exceed the original deadline.")
+            reply = self.send(op="ui.wait", until=until, timeout_ms=remaining)
+            if not self.retry_stale(reply):
+                minimum = stable_ms if reply["ok"] else remaining
+                check(time.monotonic_ns() - started >= minimum * 1_000_000,
+                      "The wait ended before its deadline.")
+                return reply
+            started = time.monotonic_ns()
+
+
+def verify_updates(reads, first):
     surface = first["surface"]
     initial, old_ref = counter(first)
     snapshot = {"op": "desktop.snapshot", "scope": surface}
-    before = exchange(stream, dict(snapshot, id=3))
+    before = reads.read(**snapshot)
     check(before["ok"] and before["surface"] == surface and type(before.get("cursor")) is int,
           "Expected a snapshot cursor for the approved bar.")
-    started = time.monotonic()
-    busy = exchange(stream, {"id": 4, "op": "ui.wait", "timeout_ms": 1600,
-                             "until": {"surface": surface, "stable_ms": 1300}})
-    check(time.monotonic() - started >= 1.6, "The longer wait ended before its deadline.")
+    busy = reads.wait(surface, 1300, 1600)
     check(busy.keys() == {"id", "ok", "error"} and busy["ok"] is False
           and busy["error"]["code"] == "timeout" and set(busy["error"]) <= {"code", "message"},
           "Expected the one-second counter to interrupt the longer stability wait.")
-    started = time.monotonic()
-    stable = exchange(stream, {"id": 5, "op": "ui.wait", "timeout_ms": 1500,
-                               "until": {"surface": surface, "stable_ms": 150}})
-    check(time.monotonic() - started >= 0.15 and stable["ok"] and stable["stable_ms"] == 150,
-          "The updated bar did not settle.")
-    changed = exchange(stream, dict(snapshot, id=6, changes_since=before["cursor"]))
+    stable = reads.wait(surface, 150, 1500)
+    check(stable["ok"] and stable["stable_ms"] == 150, "The updated bar did not settle.")
+    changed = reads.read(**snapshot, changes_since=before["cursor"])
     check(changed["ok"] and not changed.get("unchanged") and changed["cursor"] > before["cursor"]
           and changed["bounds_logical"] == before["bounds_logical"]
           and changed["scale_120"] == before["scale_120"], "Missing updated snapshot.")
-    view = exchange(stream, {"id": 7, "op": "ui.inspect", "scope": surface, "include_non_actionable": True})
+    view = reads.read(op="ui.inspect", scope=surface, include_non_actionable=True)
     for reply in [stable, changed, view]:
         check(reply["ok"] and reply["surface"] == surface and reply["frame_id"] != before["frame_id"]
               and reply["semantic_revision"] > before["semantic_revision"],
@@ -288,13 +326,18 @@ def verify_updates(stream, first):
     print(f"Tick {initial} advanced to Tick {latest}. Verified timeout, stability and a fresh snapshot.")
 
 
-def approved(stream, first, mode, backend):
-    check(first["ok"] and PRESENTED in host_log(), "Expected a read after STOP presentation.")
+def approved(stream, first, mode, backend, updates=None):
+    check(PRESENTED in host_log(), "Expected STOP presentation.")
+    if mode == "updates":
+        updates = updates or UpdateReads(stream)
+        if updates.retry_stale(first):
+            first = updates.read(op="ui.inspect", scope=PROMPT["scope"])
+    check(first["ok"], "Expected a read after STOP presentation.")
     surface = first["surface"]
     check(surface and surface != PROMPT["scope"], "Missing opaque surface.")
     button = inspect_controls(first)
     if mode == "updates":
-        return verify_updates(stream, first)
+        return verify_updates(updates, first)
     snapshot = {"id": 3, "op": "desktop.snapshot", "scope": surface}
     scene = exchange(stream, snapshot)
     found = exchange(stream, {"id": 4, "op": "ui.find", "within": {"surface": surface},
@@ -336,6 +379,7 @@ def rehearse(client, stream, mode, backend, layout):
     check(hello["ok"] and hello["granted"] == [], "Expected zero initial grants.")
     reply = prompt(client, stream, mode, backend)
     shown = trigger = None
+    updates = UpdateReads(stream) if mode == "updates" else None
     if mode in ("deny", "expire"):
         denied(reply)
         denied(exchange(stream, {"id": 3, "op": "ui.inspect", "scope": "status_bar"}))
@@ -344,10 +388,11 @@ def rehearse(client, stream, mode, backend, layout):
         if backend == "drm":
             shown = presentation(host_log(), layout)
             print("DRM receipt", json.dumps(shown, sort_keys=True))
-        trigger = approved(stream, reply, mode, backend)
+        trigger = approved(stream, reply, mode, backend, updates)
     denied(exchange(stream, PROMPT))
     print("The original request could not be replayed.")
-    if shown and mode in ("allow", "updates"):
+    # The broker can clear STOP immediately after the eighth read.
+    if shown and (mode == "allow" or (updates and updates.retries)):
         check(presentation(host_log(), layout) == shown, "STOP changed before the CLI disconnected.")
     return shown, trigger
 

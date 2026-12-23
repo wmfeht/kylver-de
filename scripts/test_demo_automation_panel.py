@@ -42,6 +42,7 @@ class UpdatingBarTests(unittest.TestCase):
         self.first = inspection(1, 8, "old")
         self.before = dict(id=3, ok=True, surface="s1", frame_id=1, semantic_revision=1,
                            cursor=42, bounds_logical=[0, 0, 800, 30], scale_120=120)
+        self.stale = dict(id=2, ok=False, error=dict(code="stale_frame", message="panel frame changed"))
         self.busy = dict(id=4, ok=False, error=dict(code="timeout"))
         self.stable = dict(id=5, ok=True, surface="s1", frame_id=3, semantic_revision=3, stable_ms=150)
         self.changed = dict(self.before, id=6, cursor=43, frame_id=3, semantic_revision=3)
@@ -49,12 +50,14 @@ class UpdatingBarTests(unittest.TestCase):
         self.view["controls"].extend(dict(role="textinput", name=None, name_status="redacted", actions=[])
                                      for _ in range(2))
 
-    def verify(self, times=(0, 1.61, 1.61, 1.77)):
-        replies = [self.before, self.busy, self.stable, self.changed, self.view]
-        with patch("time.monotonic", side_effect=times), \
+    def verify(self, times=(0, 1610, 1610, 1770), replies=None, first=None):
+        if replies is None:
+            replies = [self.before, self.busy, self.stable, self.changed, self.view]
+        responses = [dict(reply, id=i) for i, reply in enumerate(replies, 3)]
+        with patch("time.monotonic_ns", side_effect=[t * 1_000_000 for t in times]), \
                 patch.object(demo, "host_log", return_value=demo.PRESENTED), \
-                patch.object(demo, "exchange", side_effect=replies) as send:
-            demo.approved(None, self.first, "updates", "nested")
+                patch.object(demo, "exchange", side_effect=responses) as send:
+            demo.approved(None, first or self.first, "updates", "nested")
         return [call.args[1] for call in send.call_args_list]
 
     @patch("builtins.print")
@@ -67,8 +70,63 @@ class UpdatingBarTests(unittest.TestCase):
         self.assertTrue(requests[4]["include_non_actionable"])
         self.assertIn("Tick 8 advanced to Tick 10", report.call_args.args[0])
 
+    @patch("builtins.print")
+    def test_retries_opening_and_changed_snapshot_only_with_fresh_ids(self, _report):
+        requests = self.verify(first=self.stale, replies=[
+            self.first, self.before, self.busy, self.stable, self.stale, self.changed, self.view,
+        ])
+        self.assertEqual([r["id"] for r in requests], list(range(3, 10)))
+        self.assertEqual(requests[0], dict(demo.PROMPT, id=3))
+        self.assertEqual(requests[5], dict(requests[4], id=8))
+        self.assertEqual(requests[5]["changes_since"], self.before["cursor"])
+        self.assertTrue(requests[6]["include_non_actionable"])
+
+    @patch("builtins.print")
+    def test_retries_both_waits_with_the_remaining_time(self, _report):
+        requests = self.verify(times=(0, 200, 1600, 1600, 1900, 2050), replies=[
+            self.before, self.stale, self.busy, self.stale, self.stable, self.changed, self.view,
+        ])
+        waits = [r for r in requests if r["op"] == "ui.wait"]
+        self.assertEqual([r["timeout_ms"] for r in waits], [1600, 1400, 1500, 1200])
+        self.assertEqual([r["id"] for r in waits], [4, 5, 6, 7])
+
+    def test_retries_cannot_exceed_the_grant_or_wait_deadline(self):
+        with self.assertRaisesRegex(SystemExit, "No retries"):
+            self.verify(first=self.stale, replies=[self.first, self.stale, self.stale])
+        with self.assertRaisesRegex(SystemExit, "original deadline"):
+            self.verify(times=(0, 301), replies=[self.before, self.stale])
+        with self.assertRaisesRegex(SystemExit, "ended before"):
+            self.verify(times=(0, 1600, 1600, 1800, 1900),
+                        replies=[self.before, self.busy, self.stale, self.stable])
+
+    def test_rejects_stale_responses_with_payload_and_other_failures(self):
+        for reply in [
+            dict(self.stale, controls=[]), dict(self.stale, cursor=123),
+            dict(self.stale, error=dict(code="stale_frame", detail="data")),
+            dict(self.stale, error=dict(code="stale_frame", message="private")),
+            dict(self.stale, error=dict(code="denied")),
+        ]:
+            with self.subTest(reply=reply), self.assertRaises(SystemExit):
+                self.verify(replies=[reply])
+
+    @patch("builtins.print")
+    @patch("time.monotonic_ns", side_effect=[0, 1_600_000_000, 1_600_000_000, 1_750_000_000])
+    def test_drm_can_clear_after_last_permitted_read(self, _clock, _report):
+        hello = dict(id=1, ok=True, granted=[])
+        refused = dict(id=2, ok=False, error=dict(code="denied"))
+        replies = [self.before, self.busy, self.stable, self.stale, self.changed, self.stale, self.view]
+        responses = [dict(reply, id=i) for i, reply in enumerate(replies, 3)]
+        log = START + demo.PRESENTED + "\n"
+        with patch.object(demo, "host_log", side_effect=[log, log, log + line(CLEAR)]), \
+                patch.object(demo, "prompt", return_value=self.first), \
+                patch.object(demo, "exchange", side_effect=[hello, *responses, refused]) as send:
+            shown, trigger = demo.rehearse(None, None, "updates", "drm", LAYOUT)
+            self.assertEqual(send.call_args_list[-2].args[1]["id"], 9)
+            self.assertEqual(send.call_args_list[-1].args[1], demo.PROMPT)
+            demo.verify_clear(demo.host_log(), shown, trigger, LAYOUT)
+
     def test_wait_cannot_report_a_result_early(self):
-        for times in [(0, 1.2), (0, 1.61, 1.61, 1.62)]:
+        for times in [(0, 1200), (0, 1610, 1610, 1620)]:
             with self.subTest(times=times), self.assertRaises(SystemExit):
                 self.verify(times)
 
