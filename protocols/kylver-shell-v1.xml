@@ -16,7 +16,7 @@
     (`wl_output`), clipboard (`wl_data_device`), and IME (`text-input-v3`).
   </description>
 
-  <interface name="kylver_shell_manager_v1" version="17">
+  <interface name="kylver_shell_manager_v1" version="18">
     <description summary="privileged manager global for Kylver shell panels and control">
       Bound exclusively by the trusted `kylver-shell` process to register shell
       panels, issue compositor workspace/layout/window actions, receive live
@@ -605,6 +605,32 @@
         selection, visible option geometry and input routing for the same
         visible launcher in at most eight reads over ten seconds. Exclude
         names, search text, images and actions.
+      </description>
+      <arg name="wl_surface_id" type="uint" summary="protocol object ID of the output's status bar surface"/>
+      <arg name="client" type="fd" summary="accepted local stream for caller identification only"/>
+      <arg name="decision" type="fd" summary="one endpoint of an anonymous Unix stream socket pair"/>
+    </event>
+
+    <event name="request_xwayland_window_consent" since="18">
+      <description summary="request protected consent for one focused XWayland window">
+        Use the caller identification, decision stream and expiry rules of
+        request_panel_consent. The bar identifies the output only. Ask for
+        up to eight reads of one fixed snapshot of window geometry, focus
+        and input routing over ten seconds. A native window decision cannot
+        authorize an XWayland window.
+      </description>
+      <arg name="wl_surface_id" type="uint" summary="protocol object ID of the output's status bar surface"/>
+      <arg name="client" type="fd" summary="accepted local stream for caller identification only"/>
+      <arg name="decision" type="fd" summary="one endpoint of an anonymous Unix stream socket pair"/>
+    </event>
+
+    <event name="request_xwayland_window_updates_consent" since="18">
+      <description summary="request protected consent for updates to one focused XWayland window">
+        Use the caller identification, decision stream and expiry rules of
+        request_panel_consent. The bar identifies the output only. Explicitly
+        ask to include changes to bounds, focus and input routing for the
+        same focused XWayland window in at most eight reads over ten seconds.
+        A decision for a fixed snapshot cannot authorize updates.
       </description>
       <arg name="wl_surface_id" type="uint" summary="protocol object ID of the output's status bar surface"/>
       <arg name="client" type="fd" summary="accepted local stream for caller identification only"/>

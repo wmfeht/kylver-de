@@ -137,7 +137,7 @@ mod tests {
 
     #[cfg(any(feature = "client", feature = "server"))]
     fn assert_manager_interface(iface: &wayland_backend::protocol::Interface) {
-        assert_eq!(iface.version, 17);
+        assert_eq!(iface.version, 18);
         for (opcode, name, since) in [
             (12, "quit_session", 2),
             (13, "set_night_light", 3),
@@ -179,6 +179,8 @@ mod tests {
             (23, "request_window_consent", 15),
             (24, "request_window_updates_consent", 16),
             (25, "request_launcher_consent", 17),
+            (26, "request_xwayland_window_consent", 18),
+            (27, "request_xwayland_window_updates_consent", 18),
         ] {
             assert_eq!(iface.events[opcode].name, name);
             assert_eq!(iface.events[opcode].since, since);
@@ -345,6 +347,16 @@ mod tests {
                 decision,
             }
             | ManagerEvent::RequestWindowConsent {
+                wl_surface_id,
+                client,
+                decision,
+            }
+            | ManagerEvent::RequestXwaylandWindowUpdatesConsent {
+                wl_surface_id,
+                client,
+                decision,
+            }
+            | ManagerEvent::RequestXwaylandWindowConsent {
                 wl_surface_id,
                 client,
                 decision,

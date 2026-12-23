@@ -36,6 +36,22 @@ impl LuauModalSurface {
                 format!("Allow for {PANEL_READ_SECONDS} seconds"),
             ),
             #[cfg(debug_assertions)]
+            ConsentPurpose::XWaylandWindow { output } => (
+                format!("Share details of the focused XWayland window on {output}?"),
+                format!(
+                    "Share one fixed snapshot of window bounds, focus and input routing. Allow up to {PANEL_READ_LIMIT} reads in {PANEL_READ_SECONDS} seconds. No titles, labels, screenshots or input control."
+                ),
+                format!("Allow for {PANEL_READ_SECONDS} seconds"),
+            ),
+            #[cfg(debug_assertions)]
+            ConsentPurpose::XWaylandWindowUpdates { output } => (
+                format!("Share updates for the focused XWayland window on {output}?"),
+                format!(
+                    "Share changes to the same window’s bounds, focus and input routing. Allow up to {PANEL_READ_LIMIT} reads in {PANEL_READ_SECONDS} seconds. No titles, labels, screenshots or input control."
+                ),
+                format!("Allow for {PANEL_READ_SECONDS} seconds"),
+            ),
+            #[cfg(debug_assertions)]
             ConsentPurpose::Launcher { output } => (
                 format!("Share launcher selection updates on {output}?"),
                 format!(
