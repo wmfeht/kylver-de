@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 
-use super::headless::{OutputCheck, Predicate, Selector};
+use super::headless::{OutputCheck, Predicate, Selector, WindowCheck};
 
 #[derive(Default)]
 pub(super) struct Bindings(HashMap<String, String>);
@@ -48,6 +48,7 @@ struct Window {
     id: String,
     app_id: String,
     workspace: u32,
+    output: Option<String>,
     focused: bool,
     floating: bool,
     stashed: bool,
@@ -91,6 +92,21 @@ struct Overview {
 }
 
 impl Window {
+    fn matches(&self, check: &WindowCheck, aliases: &Bindings) -> Result<bool> {
+        let output = check
+            .output
+            .as_deref()
+            .map(|alias| aliases.get(alias))
+            .transpose()?;
+        Ok(self.bounds_match(check.bounds_match)?
+            && check.absent != Some(true)
+            && check.focused.is_none_or(|v| v == self.focused)
+            && check.floating.is_none_or(|v| v == self.floating)
+            && check.stashed.is_none_or(|v| v == self.stashed)
+            && check.workspace.is_none_or(|v| v == self.workspace)
+            && output.is_none_or(|id| self.output.as_deref() == Some(id)))
+    }
+
     fn bounds_match(&self, expected: Option<bool>) -> Result<bool> {
         let Some(expected) = expected else {
             return Ok(true);
@@ -104,23 +120,12 @@ impl Window {
 impl Scene {
     pub fn matches(&self, predicate: &Predicate, aliases: &Bindings) -> Result<bool> {
         match predicate {
-            Predicate::Window {
-                target,
-                focused,
-                floating,
-                stashed,
-                absent,
-                bounds_match,
-            } => {
-                let id = aliases.get(target)?;
-                let Some(w) = self.windows.iter().find(|w| w.id == id) else {
-                    return Ok(*absent == Some(true));
-                };
-                Ok(w.bounds_match(*bounds_match)?
-                    && *absent != Some(true)
-                    && focused.is_none_or(|v| v == w.focused)
-                    && floating.is_none_or(|v| v == w.floating)
-                    && stashed.is_none_or(|v| v == w.stashed))
+            Predicate::Window(check) => {
+                let id = aliases.get(&check.target)?;
+                match self.windows.iter().find(|w| w.id == id) {
+                    Some(window) => window.matches(check, aliases),
+                    None => Ok(check.absent == Some(true)),
+                }
             }
             Predicate::Output(check) => {
                 let id = aliases.get(&check.target)?;
@@ -193,7 +198,12 @@ impl Scene {
         let tiles = self
             .windows
             .iter()
-            .filter(|w| !w.stashed && !w.floating && w.workspace == output.active_workspace)
+            .filter(|w| {
+                !w.stashed
+                    && !w.floating
+                    && w.workspace == output.active_workspace
+                    && w.output.as_ref() == Some(&output.id)
+            })
             .map(|w| bounds(w.visual_bounds_logical))
             .collect::<Result<Vec<_>>>()?;
         ensure!(tiles.len() >= 2, "expected at least two tiles");

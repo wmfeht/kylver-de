@@ -6,7 +6,7 @@ use anyhow::{Result, ensure};
 use kylver_core::{MAX_OVERVIEW_FILTER_CHARS, WorkspaceKey};
 use kylver_protocol::automation::{Limits, command::DesktopAction};
 
-use super::{OutputCheck, Predicate, Selector, Step, valid_id};
+use super::{OutputCheck, Predicate, Selector, Step, Window, WindowAction, WindowCheck, valid_id};
 use crate::isolated::output::Topology;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -18,6 +18,7 @@ enum Binding {
 #[derive(Default)]
 pub(super) struct Preflight {
     aliases: HashMap<String, Binding>,
+    closed: std::collections::HashSet<u8>,
     mutations: usize,
     topology: Topology,
 }
@@ -27,7 +28,7 @@ impl Preflight {
         match step {
             Step::Remember { remember, alias } => self.bind(remember, alias, clients)?,
             Step::Window { window } => {
-                self.window(&window.target)?;
+                self.window_action(window, virtual_only)?;
                 self.mutations += 1;
             }
             Step::Desktop { desktop } => {
@@ -99,6 +100,29 @@ impl Preflight {
         }
     }
 
+    fn window_action(&mut self, window: &Window, virtual_only: bool) -> Result<()> {
+        let id = self.window(&window.target)?;
+        ensure!(!self.closed.contains(&id), "closed window alias");
+        match &window.action {
+            WindowAction::MoveWorkspace { workspace } => {
+                ensure!(virtual_only, "window moves require virtual timing");
+                check_workspace(*workspace)?;
+            }
+            WindowAction::MoveOutput { output } => {
+                ensure!(virtual_only, "window moves require virtual timing");
+                self.current_output(output)?;
+            }
+            WindowAction::Close {} => {
+                self.closed.insert(id);
+            }
+            WindowAction::Focus {}
+            | WindowAction::ToggleFloat {}
+            | WindowAction::Stash {}
+            | WindowAction::Unstash {} => {}
+        }
+        Ok(())
+    }
+
     fn desktop(&self, action: &DesktopAction) -> Result<()> {
         match action {
             DesktopAction::SwitchWorkspace { output, workspace } => {
@@ -125,27 +149,12 @@ impl Preflight {
 
     fn predicate(&self, predicate: &Predicate) -> Result<()> {
         match predicate {
-            Predicate::Window {
-                target,
-                focused,
-                floating,
-                stashed,
-                absent,
-                bounds_match,
-            } => {
-                self.window(target)?;
-                let checks = [focused, floating, stashed, bounds_match]
-                    .iter()
-                    .any(|v| v.is_some());
-                ensure!(checks || absent.is_some(), "empty window predicate");
-                ensure!(
-                    !checks || *absent != Some(true),
-                    "absent window has no properties"
-                );
-                ensure!(
-                    *focused != Some(true) || *stashed != Some(true),
-                    "stashed windows cannot be focused"
-                );
+            Predicate::Window(check) => {
+                self.window(&check.target)?;
+                if let Some(alias) = &check.output {
+                    self.current_output(alias)?;
+                }
+                check.validate()?;
             }
             Predicate::Output(check) => {
                 ensure!(
@@ -214,6 +223,33 @@ fn check_filter(filter: &str) -> Result<()> {
         "invalid overview filter"
     );
     Ok(())
+}
+
+impl WindowCheck {
+    fn validate(&self) -> Result<()> {
+        let properties = self.focused.is_some()
+            || self.floating.is_some()
+            || self.stashed.is_some()
+            || self.bounds_match.is_some()
+            || self.workspace.is_some()
+            || self.output.is_some();
+        ensure!(
+            properties || self.absent.is_some(),
+            "empty window predicate"
+        );
+        ensure!(
+            !properties || self.absent != Some(true),
+            "absent window has no properties"
+        );
+        ensure!(
+            self.focused != Some(true) || self.stashed != Some(true),
+            "stashed windows cannot be focused"
+        );
+        if let Some(workspace) = self.workspace {
+            check_workspace(workspace)?;
+        }
+        Ok(())
+    }
 }
 
 impl OutputCheck {
