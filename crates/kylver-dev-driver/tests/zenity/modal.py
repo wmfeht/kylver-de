@@ -1,41 +1,56 @@
 #!/usr/bin/python3 -I
 # SPDX-License-Identifier: MIT
 
+import sys
 import gi
 
 gi.require_version("Gtk", "4.0")
 from gi.repository import GLib, Gtk
 
 
-def open_dialog(_):
-    parent.set_title("Shared")
-    dialog = Gtk.Window(title="Shared", decorated=False)
-    dialog.set_transient_for(parent)
-    dialog.set_modal(True)
-    dialog.set_default_size(320, 160)
-    action = Gtk.Button(label="Select")
-    dialog.set_child(action)
+def present(owner, label, activate):
+    window = Gtk.Window(title="Shared", decorated=owner is None)
+    if owner is not None:
+        window.set_transient_for(owner)
+        window.set_modal(True)
+        window.set_default_size(320, 160)
+    action = Gtk.Button(label=label)
+    action.connect("clicked", lambda _: activate(window))
+    window.set_child(action)
+    window.present()
+    action.grab_focus()
+    return window
 
+
+def select(dialog):
     def confirm(entry):
-        parent.set_title("Confirmed " + entry.get_text())
+        root.set_title("Confirmed " + entry.get_text())
         dialog.destroy()
 
-    def select(_):
-        entry = Gtk.Entry()
-        entry.connect("activate", confirm)
-        dialog.set_child(entry)
-        entry.grab_focus()
-        parent.set_title("Selected")
-
-    action.connect("clicked", select)
-    dialog.present()
-    action.grab_focus()
+    entry = Gtk.Entry()
+    entry.connect("activate", confirm)
+    dialog.set_child(entry)
+    entry.grab_focus()
+    root.set_title("Selected")
 
 
-parent = Gtk.Window(title="Shared")
-opener = Gtk.Button(label="Open")
-opener.connect("clicked", open_dialog)
-parent.set_child(opener)
-parent.present()
-opener.grab_focus()
+def leaf(owner):
+    root.set_title("Shared")
+    present(owner, "Select", select)
+
+
+def open_window(owner):
+    if mode == "replace":
+        owner.destroy()
+        present(None, "Open", open_window)
+    elif mode == "nested":
+        present(owner, "Open", leaf)
+    else:
+        leaf(owner)
+        if mode == "siblings":
+            leaf(owner)
+
+
+mode = sys.argv[1] if len(sys.argv) > 1 else "direct"
+root = present(None, "Open", open_window)
 GLib.MainLoop().run()
