@@ -4,14 +4,24 @@
 set -euo pipefail
 
 target=panel
-if [[ ${1-} == --window ]]; then
+if [[ ${1-} == --launcher ]]; then
+    shift
+    if [[ $# != 1 || ! $1 =~ ^(allow|deny|stop|expire)$ ]]; then
+        echo "Usage: mise run demo-automation-launcher -- allow|deny|stop|expire" >&2
+        exit 2
+    fi
+    target=launcher
+elif [[ ${1-} == --window ]]; then
     shift
     if [[ $# != 1 || ! $1 =~ ^(allow|updates|updates-expire|deny|stop|expire)$ ]]; then
         echo "Usage: mise run demo-automation-window -- allow|updates|updates-expire|deny|stop|expire" >&2
         exit 2
     fi
-    [[ -x /usr/bin/foot ]] || { echo "Missing /usr/bin/foot" >&2; exit 2; }
     target=window
+fi
+if [[ $target != panel && ! -x /usr/bin/foot ]]; then
+    echo "Missing /usr/bin/foot" >&2
+    exit 2
 fi
 
 mode=${1-}
@@ -75,7 +85,7 @@ cat >"$tmp/bin/demo-shell" <<'WRAPPER'
 # SPDX-License-Identifier: MIT
 set -eu
 : "${WAYLAND_SOCKET:?Missing private Wayland socket}"
-unset KYLVER_TEST_PANEL_INSPECTION KYLVER_TEST_WINDOW_INSPECTION KYLVER_TEST_NESTED_STOP_ESCAPE XAUTHORITY
+unset KYLVER_TEST_LAUNCHER_INSPECTION KYLVER_TEST_PANEL_INSPECTION KYLVER_TEST_WINDOW_INSPECTION KYLVER_TEST_NESTED_STOP_ESCAPE XAUTHORITY
 # Only the DRM compositor needs logind access.
 export DBUS_SYSTEM_BUS_ADDRESS="unix:path=$HOME/no-system-bus"
 exec "$HOME/bin/kylver-shell" --no-watchers --offline-primary-bar --extensions-dir "$HOME/extensions" "$@"
