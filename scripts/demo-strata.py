@@ -26,13 +26,16 @@ def check(condition, message):
 
 
 @contextmanager
-def driver(strata, folder, verify=None, *, companions=()):
+def driver(strata, folder, verify=None, *, companions=(), record_dir=None):
     command = [
         TARGET / "debug/kylver-dev-driver", "--isolated", "--clients", "0",
         "--app-exec", strata, "--demo-files", f"--app-arg={folder}", "--stdio", *companions,
     ]
     if verify:
         command.extend(["--writable-demo", "--verify-demo", verify])
+    if record_dir:
+        recording = record_dir / "session.mp4"
+        command.extend(["--record", recording])
     client, peer = socket.socketpair()
     with client, peer, subprocess.Popen(command, stdin=peer, stdout=peer) as child:
         peer.close()
@@ -43,11 +46,14 @@ def driver(strata, folder, verify=None, *, companions=()):
         finally:
             client.close()
             try:
-                status = child.wait(6)
+                status = child.wait(12 if record_dir else 6)
             except subprocess.TimeoutExpired:
                 child.kill()
                 raise
         check(status == 0, f"Driver exited with {status}")
+        if record_dir:
+            check(recording.is_file() and recording.stat().st_size, "Missing or empty session recording")
+            print(recording, flush=True)
 
 
 @contextmanager
@@ -350,6 +356,7 @@ def check_overlays(full, filtered):
 
 def main():
     parser = argparse.ArgumentParser(description="Run Strata with a private demo directory.")
+    parser.add_argument("--record", action="store_true", help="Save continuous focused window video as session.mp4")
     parser.add_argument("--strata", default="strata", help="Strata executable name or path")
     parser.add_argument("--output-dir", type=Path, default=TARGET, help="Parent of the run folder")
     parser.add_argument("--show", action="store_true", help="Show each captured frame in FFplay")
@@ -375,7 +382,7 @@ def main():
     with (
         trace.open("x") as log,
         preview(options.show) as display,
-        driver(Path(strata).resolve(), folder, options.verify) as stream,
+        driver(Path(strata).resolve(), folder, options.verify, record_dir=output if options.record else None) as stream,
     ):
         demo = Demo(stream, log, output, display)
         if options.verify:

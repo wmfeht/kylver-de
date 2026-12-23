@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MIT
 
 import importlib.util
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -9,6 +10,32 @@ from unittest.mock import Mock, patch
 spec = importlib.util.spec_from_file_location("strata", Path(__file__).with_name("demo-strata.py"))
 strata = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(strata)
+
+
+class DriverRecording(unittest.TestCase):
+    def test_checks_recording_after_driver_finishes(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(strata.subprocess, "Popen") as launch:
+            output = Path(folder).resolve()
+            recording = output / "session.mp4"
+
+            def finish(timeout):
+                recording.write_bytes(b"video")
+                return 0
+
+            launch.return_value.__enter__.return_value.wait.side_effect = finish
+            with patch("builtins.print"), strata.driver("strata", "/tmp/Demo", record_dir=output):
+                self.assertFalse(recording.exists())
+            self.assertEqual(launch.call_args.args[0][-2:], ["--record", recording])
+            self.assertTrue(recording.is_file())
+
+    def test_requires_recording_only_when_requested(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(strata.subprocess, "Popen") as launch:
+            launch.return_value.__enter__.return_value.wait.return_value = 0
+            with strata.driver("strata", "/tmp/Demo"):
+                self.assertNotIn("--record", launch.call_args.args[0])
+            with self.assertRaisesRegex(RuntimeError, "Missing or empty session recording"):
+                with strata.driver("strata", "/tmp/Demo", record_dir=Path(folder).resolve()):
+                    pass
 
 
 class MenuTarget(unittest.TestCase):
