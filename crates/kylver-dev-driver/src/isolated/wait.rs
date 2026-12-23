@@ -120,7 +120,13 @@ impl Isolated {
         })
     }
 
-    fn observation_before(&mut self, deadline: Instant) -> Response {
+    pub(crate) fn settle_before(&mut self, deadline: Instant, budget_ms: u64) -> Response {
+        self.require("inspect")?;
+        self.wait_for_settlement(None, budget_ms, Instant::now(), deadline)
+    }
+
+    pub(crate) fn observation_before(&mut self, deadline: Instant) -> Response {
+        self.require("inspect")?;
         until_deadline(deadline, || {
             let scene = self.poll_snapshot(deadline)?;
             self.observation(&scene).map(Some)
