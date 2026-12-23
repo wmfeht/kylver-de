@@ -15,6 +15,7 @@ from pathlib import Path
 
 
 GRANTS = ["inspect", "capture", "window_manage", "foreground_input"]
+RAW_OVERLAY = dict(mode="accessibility", strategy="raw", max_marks=128)
 PREVIEW = "Launch Strata on Wayland."
 TARGET = Path(os.environ.get("CARGO_TARGET_DIR", "target"))
 
@@ -25,13 +26,13 @@ def check(condition, message):
 
 
 @contextmanager
-def driver(strata, folder, writable=False):
+def driver(strata, folder, verify=None):
     command = [
         TARGET / "debug/kylver-dev-driver", "--isolated", "--clients", "0",
         "--app-exec", strata, "--demo-files", f"--app-arg={folder}", "--stdio",
     ]
-    if writable:
-        command.append("--writable-demo")
+    if verify:
+        command.extend(["--writable-demo", "--verify-demo", verify])
     client, peer = socket.socketpair()
     with client, peer, subprocess.Popen(command, stdin=peer, stdout=peer) as child:
         peer.close()
@@ -185,9 +186,8 @@ class Demo:
         self.press("ArrowDown")
         self.wait("Design", "list item", "Project brief.md")
         self.capture("01-aurora.png")
-        options = dict(mode="accessibility", strategy="raw", max_marks=128)
-        full = self.capture("02-full.png", annotate=options)
-        filtered = self.capture("03-markdown.png", annotate=dict(options, name_suffix=".md"))
+        full = self.capture("02-full.png", annotate=RAW_OVERLAY)
+        filtered = self.capture("03-markdown.png", annotate=dict(RAW_OVERLAY, name_suffix=".md"))
         check_overlays(full, filtered)
         marks = filtered["control_map"]["marks"]
         brief = next(m for m in marks if m["name"] == "Project brief.md")
@@ -203,25 +203,67 @@ class Demo:
         self.wait_for_brief()
         self.capture("04-brief.png")
 
+    def edit_name(self, old, new, screenshot):
+        self.press("F2")
+        self.wait("Projects", "entry", "Rename")
+        self.capture(screenshot)
+        reply = self.send("input.perform", request_id="rename-file", ref=self.window,
+                          expect_focus=self.window, expected_revision=self.revision,
+                          events=[{"key": "a", "mods": ["ctrl"]}, {"text": new},
+                                  {"key": "Enter"}])
+        check(reply["status"] == "accepted" and reply["delivered"], "Rename input failed")
+        self.wait("Projects", "list item", new)
+        self.wait("Projects", "list item", old, present=False)
+
     def rename(self):
         self.start()
         self.wait("Projects", "list item", "Launch.txt")
+        self.wait("Projects", "list item", "Brief.txt", present=False)
         self.capture("01-original.png")
-        self.press("F2")
-        self.wait("Projects", "entry", "Rename")
-        self.capture("02-editor.png")
-        reply = self.send("input.perform", request_id="rename-file", ref=self.window,
-                          expect_focus=self.window, expected_revision=self.revision,
-                          events=[{"key": "a", "mods": ["ctrl"]}, {"text": "Brief.txt"},
-                                  {"key": "Enter"}])
-        check(reply["status"] == "accepted" and reply["delivered"], "Rename input failed")
-        self.wait("Projects", "list item", "Brief.txt")
-        self.wait("Projects", "list item", "Launch.txt", present=False)
+        self.edit_name("Launch.txt", "Brief.txt", "02-editor.png")
         self.capture("03-renamed.png")
         self.press("Home")
         self.press("Space")
         self.wait("Projects", "label", PREVIEW)
         self.capture("04-preview.png")
+
+    def click(self, shot, event, **target):
+        reply = self.send("input.perform", request_id=f"click-{self.sequence}", capture=shot["capture"],
+                          expect_focus=self.window, expected_revision=self.revision, events=[event],
+                          **target)
+        check(reply["status"] == "accepted" and reply["delivered"], "Click was not delivered")
+
+    def click_row(self, filename, name, event):
+        self.wait("Projects", "list item", name)
+        shot = self.capture(filename, annotate=RAW_OVERLAY)
+        row = unique_mark(shot, "list item", name)
+        self.click(shot, event, mark=row["mark"])
+
+    def create(self):
+        self.start()
+        self.wait("Projects", "list item", "Report.txt", present=False)
+        self.click_row("01-original.png", "Launch.txt", {"secondary_click": True})
+        self.wait("Projects", "menu item", "New File")
+        menu = self.capture("02-menu.png", annotate=RAW_OVERLAY)
+        self.click(menu, {"click_px": new_file_point(menu)})
+        self.click_row("03-created.png", "new file", {"click": True})
+        self.wait("Projects", "label", "new file")
+        self.edit_name("new file", "Report.txt", "04-editor.png")
+        self.capture("05-report.png")
+
+    def verify_workspace(self):
+        reply = self.send("window.manage", action="close", window=self.window, request_id="close")
+        check(reply["status"] == "accepted" and reply["delivered"], "Could not close Strata")
+        deadline = time.monotonic() + 6
+        while time.monotonic() < deadline:
+            app = self.send("desktop.snapshot")["application"]
+            check(app["window"] == self.window, "Application changed during verification")
+            if app["status"] == "exited":
+                check(app.get("workspace_verified") is True, "Workspace verification failed")
+                return
+            check(app["status"] == "running", "Unexpected Strata status")
+            time.sleep(0.05)
+        raise TimeoutError("The workspace check did not finish")
 
     def run(self):
         self.start()
@@ -245,6 +287,33 @@ def overlaps(a, b):
     x, y, w, h = a
     u, v, width, height = b
     return x < u + width and u < x + w and y < v + height and v < y + h
+
+
+def unique_mark(shot, role, name):
+    controls = shot["control_map"]
+    check(controls["source"] == "atspi" and controls["capture"] == shot["capture"]
+          and not controls["truncated"] and controls["next_offset"] is None,
+          "Expected a complete AT-SPI overlay for the current capture")
+    matches = [m for m in controls["marks"] if (m["role"], m["name"]) == (role, name)]
+    check(len(matches) == 1, f"Expected one {role} named {name}")
+    return matches[0]
+
+
+def new_file_point(shot):
+    # The parent menu covers every menu item, so the driver refuses a mark click.
+    menu = unique_mark(shot, "menu", "Launch.txt")
+    item = unique_mark(shot, "menu item", "New File")
+    check(all(mark["bounds_logical"] == mark["bounds_px"] for mark in (menu, item)),
+          "Expected the full menu and New File item at native size")
+    box = item["bounds_px"]
+    x, y, w, h = box
+    u, v, width, height = menu["bounds_px"]
+    sx, sy = shot["size_px"]
+    check(0 <= u <= x < x + w <= u + width <= sx and 0 <= v <= y < y + h <= v + height <= sy,
+          "New File is outside the menu or capture")
+    check(not any(overlaps(m["bounds_px"], box) for m in shot["control_map"]["marks"]
+                  if m is not menu and m is not item), "Another control overlaps New File")
+    return [x + w // 2, y + h // 2]
 
 
 def check_tags(reply, controls):
@@ -285,7 +354,10 @@ def main():
     parser.add_argument("--output-dir", type=Path, default=TARGET, help="Parent of the run folder")
     parser.add_argument("--show", action="store_true", help="Show each captured frame in FFplay")
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--rename", action="store_true", help="Rename a file in a disposable workspace")
+    mode.add_argument("--rename", dest="verify", action="store_const", const="rename",
+                      help="Rename a file in a disposable workspace")
+    mode.add_argument("--create", dest="verify", action="store_const", const="create",
+                      help="Create a file using the Strata context menu")
     mode.add_argument("--overlays", action="store_true", help="Compare full and filtered Strata overlays")
     options = parser.parse_args()
     strata = shutil.which(options.strata)
@@ -298,17 +370,23 @@ def main():
     trace = output / "trace.jsonl"
     print(trace, flush=True)
     folder = "/tmp/Demo/Studio" if options.overlays else "/tmp/Demo"
-    if options.rename:
+    if options.verify:
         folder = "/tmp/Workspace/Projects"
     with (
         trace.open("x") as log,
         preview(options.show) as display,
-        driver(Path(strata).resolve(), folder, options.rename) as stream,
+        driver(Path(strata).resolve(), folder, options.verify) as stream,
     ):
         demo = Demo(stream, log, output, display)
-        if options.rename:
-            demo.rename()
-            print("Strata renamed Launch.txt to Brief.txt and previewed the original text.")
+        if options.verify:
+            if options.verify == "create":
+                demo.create()
+                outcome = "created Report.txt from the context menu"
+            else:
+                demo.rename()
+                outcome = "renamed Launch.txt to Brief.txt and previewed the original text"
+            demo.verify_workspace()
+            print(f"Strata {outcome}. Independent workspace check passed.")
             return
         if options.overlays:
             demo.overlays()
