@@ -466,7 +466,7 @@ interactive = true
 run = "./scripts/demo-automation-audio.sh"
 
 [tasks.demo-automation-panel]
-description = "Rehearse private status bar inspection (allow, deny, stop or expire) on nested or DRM"
+description = "Rehearse private status bar inspection (allow, updates, deny, stop or expire) on nested or DRM"
 raw_args = true
 interactive = true
 run = "./scripts/demo-automation-panel.sh"

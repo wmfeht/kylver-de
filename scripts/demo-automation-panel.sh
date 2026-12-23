@@ -5,8 +5,8 @@ set -euo pipefail
 
 mode=${1-}
 backend=${2-nested}
-if [[ $# -gt 2 || ! $mode =~ ^(allow|deny|stop|expire)$ || ! $backend =~ ^(nested|drm)$ ]]; then
-    echo "Usage: mise run demo-automation-panel -- allow|deny|stop|expire [nested|drm]" >&2
+if [[ $# -gt 2 || ! $mode =~ ^(allow|updates|deny|stop|expire)$ || ! $backend =~ ^(nested|drm)$ ]]; then
+    echo "Usage: mise run demo-automation-panel -- allow|updates|deny|stop|expire [nested|drm]" >&2
     exit 2
 fi
 
@@ -51,10 +51,13 @@ umask 077
 tmp=$(mktemp -d /tmp/kylver-panel.XXXXXXXX)
 trap 'rm -rf -- "$tmp"' EXIT
 mkdir -m700 -p "$tmp/run" "$tmp/bin" "$tmp/.config/kylver"
-# Periodic performance snapshots redraw the static bar and revoke the inspected frame.
+# Keep unrelated performance updates out of both the static and ticking fixtures.
 printf '%s\n' '[extensions]' 'disabled = ["kylver.perf"]' >"$tmp/.config/kylver/shell.toml"
 cp --reflink=auto "${CARGO_TARGET_DIR:-$PWD/target}/debug/"{kylver,kylver-shell,kylver-broker,kylverctl} "$tmp/bin/"
 cp -r tests/fixtures/panel-inspection "$tmp/extensions"
+if [[ $mode == updates ]]; then
+    cp -r tests/fixtures/panel-updates/fixture.updates "$tmp/extensions/"
+fi
 cp scripts/demo-automation-panel.py "$tmp/verify.py"
 cat >"$tmp/bin/demo-shell" <<'WRAPPER'
 #!/bin/sh
@@ -118,7 +121,7 @@ echo "Check every display for STOP appearing and clearing. Record what you see."
 case $mode in
     expire) echo "Leave the prompt untouched for 15 seconds." ;;
     deny) echo "Wait one second after the prompt appears, then press Escape to deny." ;;
-    allow) echo "Wait one second after the prompt appears, then click Allow for 10 seconds." ;;
+    allow|updates) echo "Wait one second after the prompt appears, then click Allow for 10 seconds." ;;
     stop)
         echo "Wait one second after the prompt appears, then click Allow for 10 seconds."
         echo "One second after STOP appears, press Super+Escape or click STOP within five seconds."

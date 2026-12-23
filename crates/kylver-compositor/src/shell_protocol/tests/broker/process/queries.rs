@@ -124,3 +124,59 @@ async fn panel_process_reads_a_bundled_bar() {
     );
     assert!(fixture.inspect(scope).await.is_none());
 }
+
+async fn read_counter(fixture: &mut Fixture, grant: u64) -> u32 {
+    let scope = fixture.grant(grant);
+    let panel = fixture.inspect(scope).await.expect("updating panel");
+    let request = json!({"id":1,"op":"ui.inspect","scope":panel.surface()});
+    let mut session = Session::new(panel, TTL);
+    let inspect = session.query(request).await.expect("counter controls");
+    let full = session
+        .query(json!({
+            "id":2,"op":"ui.inspect","scope":inspect["surface"],"include_non_actionable":true
+        }))
+        .await
+        .expect("private fields");
+    redacted_controls(&full);
+    inspect["controls"]
+        .as_array()
+        .expect("controls")
+        .iter()
+        .filter(|c| c["role"] == "button")
+        .find_map(|c| c["name"].as_str()?.strip_prefix("Tick "))
+        .expect("counter button")
+        .parse()
+        .expect("numeric counter")
+}
+
+#[tokio::test]
+#[ignore = "run mise run test-panel-inspection to build the matching shell"]
+async fn panel_process_offline_counter_changes_between_observations() {
+    let mut fixture = Fixture::new();
+    let extensions = tempfile::tempdir().expect("extensions");
+    let updates = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/fixtures/panel-updates"
+    );
+    for (dir, id) in [
+        (PRIVATE_FIELDS, "fixture.inspection"),
+        (updates, "fixture.updates"),
+    ] {
+        let target = extensions.path().join(id);
+        std::fs::create_dir(&target).expect("extension");
+        for file in ["init.luau", "manifest.toml"] {
+            let source = PathBuf::from(dir).join(id).join(file);
+            std::fs::copy(source, target.join(file)).expect("fixture");
+        }
+    }
+    let _shell = fixture
+        .launch(extensions.path().to_str().expect("path"))
+        .await;
+    let first = read_counter(&mut fixture, 1).await;
+    let frame = fixture.bar().expect("bar").last_frame_seq;
+    fixture
+        .until(|f| f.bar().is_some_and(|bar| bar.last_frame_seq != frame))
+        .await;
+    fixture.wait_for_settled_bar().await;
+    assert!(read_counter(&mut fixture, 2).await > first);
+}

@@ -30,6 +30,63 @@ def line(event):
 START = PROMPT + line(SHOWN)
 
 
+def inspection(frame, tick, reference):
+    return dict(ok=True, surface="s1", frame_id=frame, semantic_revision=frame, controls=[
+        dict(role="button", actions=[], name="Check panel", ref=f"check{frame}"),
+        dict(role="button", actions=[], name=f"Tick {tick}", ref=reference),
+    ])
+
+
+class UpdatingBarTests(unittest.TestCase):
+    def setUp(self):
+        self.first = inspection(1, 8, "old")
+        self.before = dict(id=3, ok=True, surface="s1", frame_id=1, semantic_revision=1,
+                           cursor=42, bounds_logical=[0, 0, 800, 30], scale_120=120)
+        self.busy = dict(id=4, ok=False, error=dict(code="timeout"))
+        self.stable = dict(id=5, ok=True, surface="s1", frame_id=3, semantic_revision=3, stable_ms=150)
+        self.changed = dict(self.before, id=6, cursor=43, frame_id=3, semantic_revision=3)
+        self.view = inspection(3, 10, "new")
+        self.view["controls"].extend(dict(role="textinput", name=None, name_status="redacted", actions=[])
+                                     for _ in range(2))
+
+    def verify(self, times=(0, 1.61, 1.61, 1.77)):
+        replies = [self.before, self.busy, self.stable, self.changed, self.view]
+        with patch("time.monotonic", side_effect=times), \
+                patch.object(demo, "host_log", return_value=demo.PRESENTED), \
+                patch.object(demo, "exchange", side_effect=replies) as send:
+            demo.approved(None, self.first, "updates", "nested")
+        return [call.args[1] for call in send.call_args_list]
+
+    @patch("builtins.print")
+    def test_counter_advances_after_long_wait_times_out(self, report):
+        requests = self.verify()
+        self.assertEqual([r["id"] for r in requests], list(range(3, 8)))
+        self.assertEqual(requests[3]["changes_since"], self.before["cursor"])
+        self.assertEqual(requests[1]["until"]["stable_ms"], 1300)
+        self.assertEqual(requests[2]["until"]["stable_ms"], 150)
+        self.assertTrue(requests[4]["include_non_actionable"])
+        self.assertIn("Tick 8 advanced to Tick 10", report.call_args.args[0])
+
+    def test_wait_cannot_report_a_result_early(self):
+        for times in [(0, 1.2), (0, 1.61, 1.61, 1.62)]:
+            with self.subTest(times=times), self.assertRaises(SystemExit):
+                self.verify(times)
+
+    def test_missing_or_stale_evidence_fails(self):
+        for reply, key, bad in [
+            (self.before, "surface", "other"), (self.busy, "error", {"code": "denied"}),
+            (self.busy, "controls", []), (self.stable, "stable_ms", 1300),
+            (self.stable, "frame_id", 1), (self.changed, "unchanged", True),
+            (self.changed, "cursor", 42), (self.changed, "semantic_revision", 1),
+            (self.view, "surface", "other"), (self.view["controls"][1], "name", "Tick 8"),
+            (self.view["controls"][1], "ref", "old"), (self.view["controls"][0], "actions", ["click"]),
+            (self.view["controls"][2], "name", "leaked"), (self.view["controls"][3], "name_status", "ok"),
+            (self.view["controls"][1], "test_key", "tick"), (self.view, "extra", "fixture-secret"),
+        ]:
+            with self.subTest(key=key, bad=bad), patch.dict(reply, {key: bad}), self.assertRaises(SystemExit):
+                self.verify()
+
+
 class DrmEvidenceTests(unittest.TestCase):
     @patch("subprocess.check_output")
     def test_layout_excludes_private_metadata_and_disabled_outputs(self, query):

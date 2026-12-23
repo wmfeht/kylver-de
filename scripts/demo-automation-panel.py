@@ -206,6 +206,7 @@ def denied(reply, mutation=False):
 def prompt(client, stream, mode, backend):
     instructions = {
         "allow": "Click Allow for 10 seconds and keep the nested window focused.",
+        "updates": "Click Allow for 10 seconds and watch the counter change.",
         "deny": "Press Escape to deny the request.",
         "expire": "Leave the prompt untouched for 15 seconds.",
         "stop": "Click Allow for 10 seconds. Keep the nested window focused until told to stop.",
@@ -231,15 +232,69 @@ def prompt(client, stream, mode, backend):
     return reply
 
 
+def inspect_controls(view):
+    controls = view["controls"]
+    check(all(c["actions"] == [] and "test_key" not in c and "value" not in c for c in controls),
+          "Unexpected actions or private metadata.")
+    frame = json.dumps(view)
+    check(not any(value in frame for value in ("private-", "fixture-plain", "fixture-secret")),
+          "A private field was disclosed.")
+    buttons = [c for c in controls if c["role"] == "button" and c.get("name") == "Check panel"]
+    check(len(buttons) == 1, "Missing or ambiguous privacy fixture button.")
+    return buttons[0]
+
+
+def counter(view):
+    ticks = [c for c in view["controls"] if c["role"] == "button"
+             and re.fullmatch(r"Tick [0-9]+", c.get("name") or "")]
+    check(len(ticks) == 1 and ticks[0].get("ref"), "Expected one named counter button.")
+    return int(ticks[0]["name"][5:]), ticks[0]["ref"]
+
+
+def verify_updates(stream, first):
+    surface = first["surface"]
+    initial, old_ref = counter(first)
+    snapshot = {"op": "desktop.snapshot", "scope": surface}
+    before = exchange(stream, dict(snapshot, id=3))
+    check(before["ok"] and before["surface"] == surface and type(before.get("cursor")) is int,
+          "Expected a snapshot cursor for the approved bar.")
+    started = time.monotonic()
+    busy = exchange(stream, {"id": 4, "op": "ui.wait", "timeout_ms": 1600,
+                             "until": {"surface": surface, "stable_ms": 1300}})
+    check(time.monotonic() - started >= 1.6, "The longer wait ended before its deadline.")
+    check(busy.keys() == {"id", "ok", "error"} and busy["ok"] is False
+          and busy["error"]["code"] == "timeout" and set(busy["error"]) <= {"code", "message"},
+          "Expected the one-second counter to interrupt the longer stability wait.")
+    started = time.monotonic()
+    stable = exchange(stream, {"id": 5, "op": "ui.wait", "timeout_ms": 1500,
+                               "until": {"surface": surface, "stable_ms": 150}})
+    check(time.monotonic() - started >= 0.15 and stable["ok"] and stable["stable_ms"] == 150,
+          "The updated bar did not settle.")
+    changed = exchange(stream, dict(snapshot, id=6, changes_since=before["cursor"]))
+    check(changed["ok"] and not changed.get("unchanged") and changed["cursor"] > before["cursor"]
+          and changed["bounds_logical"] == before["bounds_logical"]
+          and changed["scale_120"] == before["scale_120"], "Missing updated snapshot.")
+    view = exchange(stream, {"id": 7, "op": "ui.inspect", "scope": surface, "include_non_actionable": True})
+    for reply in [stable, changed, view]:
+        check(reply["ok"] and reply["surface"] == surface and reply["frame_id"] != before["frame_id"]
+              and reply["semantic_revision"] > before["semantic_revision"],
+              "Expected a newer observation of the same bar.")
+    inspect_controls(view)
+    fields = [c for c in view["controls"] if c["role"] == "textinput"]
+    check(len(fields) == 2 and all(c["name"] is None and c["name_status"] == "redacted" for c in fields),
+          "Both text fields must remain redacted after an update.")
+    latest, new_ref = counter(view)
+    check(latest > initial and new_ref != old_ref, "Counter or control reference did not advance.")
+    print(f"Tick {initial} advanced to Tick {latest}. Verified timeout, stability and a fresh snapshot.")
+
+
 def approved(stream, first, mode, backend):
     check(first["ok"] and PRESENTED in host_log(), "Expected a read after STOP presentation.")
     surface = first["surface"]
     check(surface and surface != PROMPT["scope"], "Missing opaque surface.")
-    check(not any(control["actions"] for control in first["controls"]), "Unexpected actions.")
-    frame = json.dumps(first)
-    check(not any(value in frame for value in ("private-", "fixture-plain", "fixture-secret")),
-          "A private field was disclosed.")
-    button, = [c for c in first["controls"] if c.get("name") == "Check panel" and c["role"] == "button"]
+    button = inspect_controls(first)
+    if mode == "updates":
+        return verify_updates(stream, first)
     snapshot = {"id": 3, "op": "desktop.snapshot", "scope": surface}
     scene = exchange(stream, snapshot)
     found = exchange(stream, {"id": 4, "op": "ui.find", "within": {"surface": surface},
@@ -292,13 +347,13 @@ def rehearse(client, stream, mode, backend, layout):
         trigger = approved(stream, reply, mode, backend)
     denied(exchange(stream, PROMPT))
     print("The original request could not be replayed.")
-    if shown and mode == "allow":
+    if shown and mode in ("allow", "updates"):
         check(presentation(host_log(), layout) == shown, "STOP changed before the CLI disconnected.")
     return shown, trigger
 
 
 def main(mode, backend="nested"):
-    check(mode in ("allow", "stop", "deny", "expire") and backend in ("nested", "drm"),
+    check(mode in ("allow", "updates", "stop", "deny", "expire") and backend in ("nested", "drm"),
           "Invalid demo mode or backend.")
     bar = await_ready(stable=True)
     layout = drm_layout(bar["output_name"]) if backend == "drm" else None
