@@ -90,6 +90,28 @@ class Desktop(strata.Demo):
         self.browser_title("Saved Wayland 42!")
         self.capture("04-saved.png")
 
+    def settings_page(self, *labels):
+        deadline = time.monotonic() + 6
+        while time.monotonic() < deadline:
+            state = self.send("ui.wait", until={"surface": self.window, "stable_ms": 150},
+                              timeout_ms=5000)
+            self.revision = self.focused(state)
+            if all(self.find("label", name) for name in labels):
+                return
+            time.sleep(0.05)
+        raise TimeoutError(f"Expected Settings labels {labels}")
+
+    def open_bar_settings(self):
+        check(self.window == self.refs[2], "Expected Settings")
+        self.settings_page("Appearance")
+        overlay = dict(strata.RAW_OVERLAY, role="button", name_suffix="Bar")
+        shot = self.capture("05-settings.png", annotate=overlay)
+        bar = strata.unique_mark(shot, "button", "Bar")
+        self.click(shot, {"click": True}, mark=bar["mark"])
+        self.settings_page("Bar", "Edge position")
+        destination = self.capture("06-bar.png", annotate=overlay)
+        check(destination["frame_id"] != shot["frame_id"], "Settings did not present a new frame")
+
     def close_browser(self, browser):
         self.manage("close", browser)
         deadline = time.monotonic() + 6
@@ -125,11 +147,12 @@ class Desktop(strata.Demo):
         self.submit(capture)
         self.focus(settings)
         self.refuse(("blocked",), ref=browser, events=[{"key": "Tab"}])
+        self.open_bar_settings()
         self.focus(files)
         self.wait("Projects", "label", strata.PREVIEW)
         self.press("Escape")
         self.wait("Projects", "label", strata.PREVIEW, present=False)
-        self.capture("05-projects.png")
+        self.capture("07-projects.png")
         self.close_browser(browser)
 
 
@@ -153,7 +176,7 @@ def main():
                       record_dir=output if options.record else None) as stream,
     ):
         Desktop(stream, log, output, None).run()
-    print("Verified Strata preview, Firefox form submission, Settings focus and input refusals.")
+    print("Verified Strata preview, Firefox form submission, Settings navigation and input refusals.")
 
 
 if __name__ == "__main__":

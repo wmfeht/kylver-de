@@ -35,7 +35,7 @@ class EvidenceTests(unittest.TestCase):
             directory = parent / "desktop-demo-example"
             directory.mkdir(parents=True)
             with (directory / "trace.jsonl").open("w") as log:
-                for index in range(1, 6):
+                for index in range(1, 8):
                     (directory / f"{index:02}-frame.png").touch()
                     print(json.dumps(dict(request=dict(op="ui.screenshot"), reply=dict(ok=True))), file=log)
                 for op, code in (("input.perform", "blocked"), ("input.perform", "stale_capture"),
@@ -151,16 +151,16 @@ class EvidenceTests(unittest.TestCase):
         step = result["steps"][-2]
         self.assertEqual(step["name"], "desktop")
         self.assertEqual(step["trace"], "desktop/desktop-demo-example/trace.jsonl")
-        self.assertEqual(step["actions"], [6, 7, 8])
+        self.assertEqual(step["actions"], [8, 9, 10])
         self.assertEqual(step["refusals"], [
-            {"line": 6, "code": "blocked"}, {"line": 7, "code": "stale_capture"},
-            {"line": 8, "code": "stale_target"},
+            {"line": 8, "code": "blocked"}, {"line": 9, "code": "stale_capture"},
+            {"line": 10, "code": "stale_target"},
         ])
-        self.assertEqual(step["screenshots"], [f"desktop/desktop-demo-example/{i:02}-frame.png" for i in range(1, 6)])
+        self.assertEqual(step["screenshots"], [f"desktop/desktop-demo-example/{i:02}-frame.png" for i in range(1, 8)])
         root, = self.output.glob("strata-qa-*")
         frames = [arg for arg in self.calls[-1] if isinstance(arg, Path) and arg.suffix == ".png"]
-        self.assertEqual(frames[-5:], [root / image for image in step["screenshots"]])
-        self.assertIn("Refused at trace line 7 with stale_capture", (root / "summary.txt").read_text())
+        self.assertEqual(frames[-7:], [root / image for image in step["screenshots"]])
+        self.assertIn("Refused at trace line 9 with stale_capture", (root / "summary.txt").read_text())
 
     def test_desktop_failure_preserves_partial_trace_and_skips_video(self):
         def fail(command, **kwargs):

@@ -71,7 +71,7 @@ def index_case(root, step, record):
         raise ValueError("Missing file verification")
     if step["name"] == "desktop":
         codes = {refusal["code"] for refusal in step["refusals"]}
-        if len(images) != 5 or not {"blocked", "stale_target", "stale_capture"} <= codes:
+        if len(images) != 7 or not {"blocked", "stale_target", "stale_capture"} <= codes:
             raise ValueError("Incomplete desktop screenshots or refusal evidence")
     if len(images) < 2 or len(images) != len(step["captures"]) or not step["actions"]:
         raise ValueError("Incomplete screenshots or action trace")
@@ -164,7 +164,7 @@ def main(argv=None):
     parser.add_argument("--record", action="store_true", help="Save continuous focused window video as session.mp4")
     parser.add_argument("--strata", default="strata", help="Strata executable name or path")
     parser.add_argument("--output-dir", type=Path, default=Path(os.getenv("CARGO_TARGET_DIR", "target")))
-    parser.add_argument("--desktop", action="store_true", help="Also check focus across Strata, Firefox and Settings")
+    parser.add_argument("--desktop", action="store_true", help="Also exercise Strata, Firefox and Settings together")
     parser.add_argument("--video", action="store_true", help="Use FFmpeg to show two seconds per screenshot")
     options = parser.parse_args(argv)
     options.output_dir.mkdir(parents=True, exist_ok=True)
