@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 
 use super::*;
 
+mod routing;
 mod updates;
 
 const TIMEOUT: Duration = Duration::from_secs(3);
