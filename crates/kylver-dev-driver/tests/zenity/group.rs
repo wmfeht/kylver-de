@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 
 use super::application::{POLL, Session, input};
 
-fn session() -> Session {
+pub(super) fn with_companion(primary: &[&str]) -> Session {
     let root = tempfile::tempdir().expect("launcher directory");
     let path = root.path().join("second");
     fs::write(
@@ -22,20 +22,12 @@ exec /usr/bin/zenity --entry --title=Shared --text=Secondary
     )
     .expect("launcher");
     fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).expect("mode");
+    let mut args = vec!["--clients", "0"];
+    args.extend_from_slice(primary);
+    args.extend(["--with-settings", path.to_str().expect("launcher path")]);
     Session::with_app(
         &["inspect", "window_manage", "capture", "foreground_input"],
-        &[
-            "--clients",
-            "0",
-            "--app-exec",
-            "/usr/bin/sh",
-            "--app-arg=-c",
-            "--app-arg",
-            "/usr/bin/zenity --entry --title=Shared --text=Primary; exec /usr/bin/zenity --entry --title=Shared --text=Replacement",
-            "--demo-files",
-            "--with-settings",
-            path.to_str().expect("launcher path"),
-        ],
+        &args,
     )
 }
 
@@ -58,7 +50,14 @@ fn check_label(session: &mut Session, window: &Value, name: &str, other: &str) {
 #[test]
 #[ignore = "requires Zenity and Bubblewrap, run mise run test-zenity"]
 fn zenity_keeps_identical_windows_and_their_captures_separate() {
-    let mut session = session();
+    let mut session = with_companion(&[
+        "--app-exec",
+        "/usr/bin/sh",
+        "--app-arg=-c",
+        "--app-arg",
+        "/usr/bin/zenity --entry --title=Shared --text=Primary; exec /usr/bin/zenity --entry --title=Shared --text=Replacement",
+        "--demo-files",
+    ]);
     let state = session.send(json!({"op":"desktop.snapshot"}));
     let apps = state["applications"].as_array().expect("both apps");
     assert_eq!(apps.len(), 2);
