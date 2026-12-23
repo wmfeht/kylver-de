@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 
-use std::io::{BufReader, Read};
+use std::io::{self, BufReader, ErrorKind, Read};
 use std::os::unix::net::UnixStream;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use kylver_protocol::automation::{
     InputTarget, MAX_REPLY_BYTES, MAX_REQUEST_BYTES, Modal, OutcomeStrength, Timing, read_frame,
@@ -187,19 +187,68 @@ struct DeadlineReader {
 }
 
 impl Read for DeadlineReader {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let remaining = self
-            .deadline
-            .checked_duration_since(Instant::now())
-            .ok_or(std::io::ErrorKind::TimedOut)?;
-        self.stream.set_read_timeout(Some(remaining))?;
-        self.stream.read(buf)
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        read_until(self.deadline, |remaining| {
+            self.stream.set_read_timeout(Some(remaining))?;
+            self.stream.read(buf)
+        })
+    }
+}
+
+fn read_until(
+    deadline: Instant,
+    mut read: impl FnMut(Duration) -> io::Result<usize>,
+) -> io::Result<usize> {
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(ErrorKind::TimedOut.into());
+        }
+        // SO_RCVTIMEO can expire at a kernel tick before the request deadline.
+        match read(remaining) {
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => continue,
+            result => return result,
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn isolated_snapshot_retries_early_socket_timeouts_only() {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let mut attempts = [
+            Err(ErrorKind::WouldBlock.into()),
+            Err(ErrorKind::TimedOut.into()),
+            Ok(42),
+        ]
+        .into_iter();
+        let result = read_until(deadline, |remaining| {
+            assert!(!remaining.is_zero() && remaining <= Duration::from_secs(1));
+            attempts.next().expect("too many reads")
+        });
+        assert_eq!(result.expect("snapshot bytes"), 42);
+        let failure = read_until(deadline, |_| Err(ErrorKind::ConnectionReset.into()));
+        assert_eq!(
+            failure.expect_err("connection lost").kind(),
+            ErrorKind::ConnectionReset
+        );
+    }
+
+    #[test]
+    fn isolated_snapshot_stops_retrying_at_the_request_deadline() {
+        let deadline = Instant::now() + Duration::from_millis(5);
+        let result = read_until(deadline, |remaining| {
+            std::thread::sleep(remaining);
+            Err(ErrorKind::WouldBlock.into())
+        });
+        assert_eq!(
+            result.expect_err("wait expired").kind(),
+            ErrorKind::TimedOut
+        );
+    }
 
     #[test]
     fn isolated_scene_rejects_untrusted_snapshots() {
