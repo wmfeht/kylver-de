@@ -4,6 +4,8 @@ mod application;
 
 #[path = "zenity/group.rs"]
 mod group;
+#[path = "zenity/modal.rs"]
+mod modal;
 
 use std::time::{Duration, Instant};
 
