@@ -151,43 +151,38 @@ pub(super) fn guard(
 impl Isolated {
     pub(super) fn input(&mut self, args: Value) -> Response {
         self.require("foreground_input")?;
-        let window = self.app.as_ref().ok_or(Code::Denied)?.window_id();
         self.with_history(Op::InputPerform, args, |session, args| {
             let cmd = decode(args)?;
-            session.deliver_input(window, cmd)
+            session.deliver_input(cmd)
         })
     }
 
-    fn prepare_input(
-        &mut self,
-        window: u64,
-        input: Input,
-        dry_run: bool,
-    ) -> Result<(String, Batch), Code> {
+    fn prepare_input(&mut self, input: Input, dry_run: bool) -> Result<(String, Batch), Code> {
         let (target, capture_revision, payload) = match &input.recipient {
-            Recipient::Control(TargetRef::Bound { target }) => {
-                if self.refs.resolve_window(&self.id, target)? != window {
-                    return Err(Code::Denied);
-                }
-                (
-                    target.clone(),
-                    None,
-                    Payload::Keys {
-                        keys: taps(&input.events)?,
-                    },
-                )
-            }
+            Recipient::Control(TargetRef::Bound { target }) => (
+                target.clone(),
+                None,
+                Payload::Keys {
+                    keys: taps(&input.events)?,
+                },
+            ),
             Recipient::Image { capture } | Recipient::Control(TargetRef::Mark { capture, .. }) => {
                 self.require("inspect")?;
                 self.require("capture")?;
                 let (revision, payload) = pointer::prepare(&self.images, capture, &input)?;
-                (self.window(window), Some(revision), payload)
+                (
+                    self.images.window_source(capture)?.to_owned(),
+                    Some(revision),
+                    payload,
+                )
             }
         };
+        let window = self.refs.resolve_window(&self.id, &target)?;
+        let scene = self.snapshot()?;
+        self.application(&scene, window)?;
         if input.expect_focus.is_some_and(|name| name != target) {
             return Err(Code::Blocked);
         }
-        let scene = self.snapshot()?;
         guard(&scene, window, input.expected_revision)?;
         let revision = scene.structural_revision;
         if capture_revision.is_some_and(|expected| expected != revision) {
@@ -208,12 +203,12 @@ impl Isolated {
         ))
     }
 
-    fn deliver_input(&mut self, window: u64, cmd: Mutation<Input>) -> Response {
+    fn deliver_input(&mut self, cmd: Mutation<Input>) -> Response {
         if cmd.observe_after == After::Desktop {
             self.require("inspect")?;
         }
         let dry_run = self.dry_run || cmd.dry_run;
-        let (target, batch) = self.prepare_input(window, cmd.operation, dry_run)?;
+        let (target, batch) = self.prepare_input(cmd.operation, dry_run)?;
         let status = match submit(&mut self.child, &batch)? {
             Some(Answer::Stale {}) => return Err(Code::StaleFrame),
             Some(Answer::Blocked {}) => return Err(Code::Blocked),

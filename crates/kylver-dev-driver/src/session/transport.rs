@@ -83,10 +83,10 @@ fn wait_for_session(
 
 fn probe_reply(host: &Host) -> kylver_protocol::automation::Reply {
     let (environment, isolation, timing) = match host {
-        Host::Isolated { app, .. } => (
+        Host::Isolated { apps, .. } => (
             Environment::Isolated,
             Isolation::Isolated,
-            crate::isolated::Isolated::default_timing(app.is_some()),
+            crate::isolated::Isolated::default_timing(!apps.is_empty()),
         ),
         Host::Offline { .. } => (Environment::Offline, Isolation::Offline, Timing::Virtual),
     };

@@ -132,9 +132,16 @@ impl Isolated {
         if self.timing != Timing::Realtime {
             result["virtual_ms"] = json!(self.virtual_ms);
         }
-        if let Some(app) = &mut self.app {
+        let mut observations = Vec::with_capacity(self.apps.len());
+        for app in &mut self.apps {
             let window = self.refs.window(&self.id, app.window_id());
-            result["application"] = app.observation(window, &snapshot.windows)?;
+            observations.push(app.observation(window, &snapshot.windows)?);
+        }
+        if let Some(primary) = observations.first() {
+            result["application"] = primary.clone();
+        }
+        if observations.len() > 1 {
+            result["applications"] = Value::Array(observations);
         }
         Ok(result)
     }
