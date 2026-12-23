@@ -12,6 +12,7 @@ workspace = true
 
 [features]
 default = ["wayland"]
+private-qa = ["wayland", "rune/cpu-boot", "dep:rustix"]
 wayland = [
     "dep:anyhow",
     "dep:calloop-wayland-source",
@@ -42,6 +43,7 @@ kylver-tokens.workspace = true
 notify.workspace = true
 rune.workspace = true
 rune-kit.workspace = true
+rustix = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true
