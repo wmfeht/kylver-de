@@ -135,6 +135,7 @@ class Desktop(strata.Demo):
 
 def main():
     parser = argparse.ArgumentParser(description="Check three applications on a private desktop.")
+    parser.add_argument("--record", action="store_true", help="Save continuous focused window video as session.mp4")
     parser.add_argument("--strata", default="strata", help="Strata executable name or path")
     parser.add_argument("--output-dir", type=Path, default=strata.TARGET, help="Parent of the run folder")
     options = parser.parse_args()
@@ -148,7 +149,8 @@ def main():
     companions = ["--with-firefox", "--with-settings", (strata.TARGET / "debug/kylver-settings").resolve()]
     with (
         trace.open("x") as log,
-        strata.driver(Path(binary).resolve(), "/tmp/Demo/Projects", companions=companions) as stream,
+        strata.driver(Path(binary).resolve(), "/tmp/Demo/Projects", companions=companions,
+                      record_dir=output if options.record else None) as stream,
     ):
         Desktop(stream, log, output, None).run()
     print("Verified Strata preview, Firefox form submission, Settings focus and input refusals.")

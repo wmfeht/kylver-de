@@ -35,7 +35,7 @@ def video_command(root, steps):
                       "yuv420p", "-movflags", "+faststart", root / "checkpoints.mp4"]
 
 
-def index_case(root, step):
+def index_case(root, step, record):
     folder = root / step["name"]
     prefix = "desktop-demo-*" if step["name"] == "desktop" else "strata-demo-*"
     images = sorted(folder.glob(f"{prefix}/[0-9][0-9]-*.png"))
@@ -48,6 +48,10 @@ def index_case(root, step):
     step["actions"] = []
     step["refusals"] = []
     step["captures"] = []
+    if record:
+        recording = trace.with_name("session.mp4")
+        if recording.is_file() and recording.stat().st_size:
+            step["recording"] = str(recording.relative_to(root))
     with trace.open() as source:
         for line, raw in enumerate(source, 1):
             event = json.loads(raw)
@@ -61,6 +65,8 @@ def index_case(root, step):
                 step["captures"].append(dict(line=line, control_map="control_map" in reply))
             if op == "desktop.snapshot" and reply.get("application", {}).get("workspace_verified") is True:
                 step["workspace_verified_line"] = line
+    if record and "recording" not in step:
+        raise ValueError("Missing or empty session recording")
     if step["name"] in ("rename", "create") and "workspace_verified_line" not in step:
         raise ValueError("Missing file verification")
     if step["name"] == "desktop":
@@ -92,7 +98,7 @@ def run_step(root, steps, name, command, timeout):
         failure = execute(command, log, timeout)
         try:
             if name in CASES or name == "desktop":
-                index_case(root, step)
+                index_case(root, step, "--record" in command)
             if name == "video" and not failure:
                 if not (root / "checkpoints.mp4").stat().st_size:
                     raise ValueError("Empty checkpoint reel")
@@ -107,19 +113,21 @@ def run_step(root, steps, name, command, timeout):
     return step["passed"]
 
 
-def run(root, steps, strata, video, desktop):
-    build = BUILD + ["--bin", "kylver-settings"] if desktop else BUILD
+def run(root, steps, strata, options):
+    build = BUILD + ["--bin", "kylver-settings"] if options.desktop else BUILD
     if not run_step(root, steps, "build", build, 900):
         return False
     cases = {case: [DEMO, f"--{case}"] for case in CASES}
-    if desktop:
+    if options.desktop:
         cases["desktop"] = [DESKTOP]
     for case, script in cases.items():
+        if options.record:
+            script.append("--record")
         command = [sys.executable, "-I", "-B", *script, f"--strata={strata}",
                    f"--output-dir={root / case}"]
         if not run_step(root, steps, case, command, 120):
             return False
-    return not video or run_step(root, steps, "video", video_command(root, steps), 180)
+    return not options.video or run_step(root, steps, "video", video_command(root, steps), 180)
 
 
 def report(root, steps, passed, rerun):
@@ -141,6 +149,8 @@ def report(root, steps, passed, rerun):
                 lines.append(f"  {image} at trace line {capture['line']}{marks}")
             if "workspace_verified_line" in step:
                 lines.append(f"  Files verified at trace line {step['workspace_verified_line']}")
+        if "recording" in step:
+            lines.append(f"  {step['recording']}  Continuous focused window recording")
         if "video" in step:
             lines.append("  checkpoints.mp4  Two seconds per saved screenshot")
     lines.extend(["", "Rerun in fresh private sessions", result["rerun"]])
@@ -151,6 +161,7 @@ def report(root, steps, passed, rerun):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Run Strata QA in fresh private sessions.")
+    parser.add_argument("--record", action="store_true", help="Save continuous focused window video as session.mp4")
     parser.add_argument("--strata", default="strata", help="Strata executable name or path")
     parser.add_argument("--output-dir", type=Path, default=Path(os.getenv("CARGO_TARGET_DIR", "target")))
     parser.add_argument("--desktop", action="store_true", help="Also check focus across Strata, Firefox and Settings")
@@ -164,10 +175,12 @@ def main(argv=None):
     rerun = ["mise", "run", "qa-strata", "--", f"--strata={executable}", f"--output-dir={root.parent}"]
     if options.desktop:
         rerun.append("--desktop")
+    if options.record:
+        rerun.append("--record")
     if options.video:
         rerun.append("--video")
     steps = []
-    passed = run(root, steps, executable, options.video, options.desktop)
+    passed = run(root, steps, executable, options)
     report(root, steps, passed, rerun)
     return 0 if passed else 1
 

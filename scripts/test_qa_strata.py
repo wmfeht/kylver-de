@@ -54,12 +54,16 @@ class EvidenceTests(unittest.TestCase):
                 if parent.name != "overlays":
                     print(json.dumps(dict(request=dict(op="desktop.snapshot"),
                                           reply=dict(application=dict(workspace_verified=True)))), file=log)
+        if "--record" in command:
+            (directory / "session.mp4").write_bytes(b"session video")
         return subprocess.CompletedProcess(command, 0)
 
-    def run_qa(self, run, video=False, desktop=False):
+    def run_qa(self, run, video=False, desktop=False, record=False):
         args = ["--output-dir", str(self.output), "--strata", self.executable]
         if desktop:
             args.append("--desktop")
+        if record:
+            args.append("--record")
         if video:
             args.append("--video")
         output = io.StringIO()
@@ -74,6 +78,8 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(status, 0 if data["passed"] else 1)
         for step in data["steps"]:
             self.assertTrue((root / step["log"]).is_file())
+            if "recording" in step:
+                self.assertIn(step["recording"], summary)
             self.assertGreaterEqual(step["seconds"], 0)
         return data
 
@@ -90,12 +96,50 @@ class EvidenceTests(unittest.TestCase):
         for command, step in zip(self.calls[1:], result["steps"][1:], strict=True):
             self.assertIn("--" + step["name"], command)
             self.assertNotIn("--show", command)
+            self.assertNotIn("--record", command)
+            self.assertNotIn("recording", step)
             self.assertEqual(step["actions"], [2])
             self.assertEqual(step["captures"], [{"line": 1, "control_map": True}, {"line": 3, "control_map": True}])
             if step["name"] != "overlays":
                 self.assertEqual(step["workspace_verified_line"], 4)
             self.assertFalse(Path(step["trace"]).is_absolute())
             self.assertEqual([Path(p).name for p in step["screenshots"]], ["01-before.png", "02-after.png"])
+
+    def test_record_is_independent_of_checkpoint_reel(self):
+        for video in (False, True):
+            with self.subTest(video=video):
+                self.calls.clear()
+                result = self.run_qa(self.fake_run, video=video, desktop=True, record=True)
+                self.assertTrue(result["passed"])
+                self.assertIn("--record", shlex.split(result["rerun"]))
+                self.assertEqual(self.calls[-1][0] == "ffmpeg", video)
+                cases = [step for step in result["steps"] if "trace" in step]
+                self.assertEqual([step["name"] for step in cases], [*qa.CASES, "desktop"])
+                for command, case in zip(self.calls[1:5], cases, strict=True):
+                    self.assertIn("--record", command)
+                    self.assertEqual(case["recording"], str(Path(case["trace"]).with_name("session.mp4")))
+
+    def test_missing_or_empty_recording_fails_with_trace(self):
+        def incomplete(command, **kwargs):
+            result = self.fake_run(command, **kwargs)
+            if qa.DEMO in command:
+                parent = Path(command[-1].removeprefix("--output-dir="))
+                recording = parent / "strata-demo-example/session.mp4"
+                if missing:
+                    recording.unlink()
+                else:
+                    recording.write_bytes(b"")
+            return result
+
+        for missing in (True, False):
+            with self.subTest(missing=missing):
+                result = self.run_qa(incomplete, record=True)
+                self.assertFalse(result["passed"])
+                failure = result["steps"][-1]
+                self.assertIn("Missing or empty session recording", failure["failure"])
+                self.assertNotIn("recording", failure)
+                self.assertEqual(len(failure["captures"]), 2)
+                self.assertIn("--record", shlex.split(result["rerun"]))
 
     def test_desktop_adds_shared_session_evidence_and_video_frames(self):
         result = self.run_qa(self.fake_run, video=True, desktop=True)
@@ -128,12 +172,13 @@ class EvidenceTests(unittest.TestCase):
                 result.returncode = 1
             return result
 
-        result = self.run_qa(fail, video=True, desktop=True)
+        result = self.run_qa(fail, video=True, desktop=True, record=True)
         self.assertFalse(result["passed"])
         self.assertEqual(len(self.calls), 5)
         failure = result["steps"][-1]
         self.assertIn("lost keyboard focus", failure["failure"])
         self.assertEqual(failure["trace"], "desktop/desktop-demo-example/trace.jsonl")
+        self.assertEqual(failure["recording"], "desktop/desktop-demo-example/session.mp4")
         self.assertEqual(failure["captures"], [{"line": 1, "control_map": False}])
 
     def test_desktop_without_refusals_fails(self):
