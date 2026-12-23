@@ -9,17 +9,6 @@ mod updates;
 const FIXED: &str = "focused_window";
 const UPDATES: &str = "focused_window_updates";
 
-fn snapshot(id: u32, surface: &str) -> Value {
-    json!({"id":id,"op":"desktop.snapshot","scope":surface})
-}
-
-fn connect(dir: &Path) -> Cli {
-    let mut cli = Cli::connect(dir);
-    let hello = cli.request(json!({"id":1,"op":"hello","version":1,"request":["inspect"]}));
-    assert_eq!(hello["granted"], json!([]));
-    cli
-}
-
 fn settle(scene: &mut Scene) {
     let now = scene.state.last_tick;
     for frame in 1..=120 {
@@ -256,7 +245,7 @@ fn panel_process_window_refuses_same_named_replacement_during_approval() {
 
 #[test]
 fn broker_scene_window_readiness_requires_a_focused_window_and_capable_shell() {
-    for version in [14, 15, 16] {
+    for version in [14, 15, 16, 17] {
         let mut demo = Inspection::with_version(version);
         let scene = &mut demo.scene;
         scene.server.enable_window_consent_for_test();

@@ -2,24 +2,6 @@
 
 use super::*;
 
-fn receive(scene: &mut Scene, cli: &mut Cli, id: u32) -> Value {
-    let deadline = Instant::now() + TIMEOUT;
-    let timeout = Timespec::try_from(Duration::from_millis(2)).expect("poll interval");
-    loop {
-        scene.poll();
-        if poll(
-            &mut [PollFd::new(cli.stream.get_ref(), PollFlags::IN)],
-            Some(&timeout),
-        )
-        .expect("CLI poll")
-            != 0
-        {
-            return cli.receive(&json!(id));
-        }
-        assert!(Instant::now() < deadline, "no window reply for {id}");
-    }
-}
-
 impl Prompt {
     pub(super) fn since(&mut self, id: u32, previous: &Value) -> Value {
         let surface = previous["surface"].as_str().expect("surface");
