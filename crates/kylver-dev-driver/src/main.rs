@@ -177,15 +177,7 @@ fn main() -> Result<()> {
             println!("{}", kylver_dev_driver::views::check()?);
             return Ok(());
         }
-        for run in scenario::load(&options.files, options.select.as_deref())? {
-            if options.list {
-                println!("{}", run.name());
-            } else {
-                kylver_dev_driver::replay::execute(&run)?;
-                println!("{} passed", run.name());
-            }
-        }
-        Ok(())
+        scenario::run_files(&options.files, options.select.as_deref(), options.list)
     })
 }
 
