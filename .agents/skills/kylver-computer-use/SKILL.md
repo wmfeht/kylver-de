@@ -40,9 +40,15 @@ A window or frame change restarts the interval. Use a positive `stable_ms` below
 
 ### Isolated applications
 
-The operator selects one Wayland executable at startup using `--isolated --app-exec /absolute/path` with repeatable `--app-arg`, or the `--app zenity` preset. To run the self-checking examples from the checkout, use `mise run demo-strata` for a trace and five screenshots, `mise run demo-strata -- --show` for an FFplay preview, or `mise run test-firefox` for a local form and pointer gestures with a temporary browser profile.
+The operator selects the primary Wayland executable at startup using `--isolated --app-exec /absolute/path` with repeatable `--app-arg`, or the `--app zenity` preset. To run the self-checking examples from the checkout, use `mise run demo-strata` for a trace and five screenshots, `mise run demo-strata -- --show` for an FFplay preview, or `mise run test-firefox` for a local form and pointer gestures with a temporary browser profile.
 
-Request `inspect`, `window_manage` and `foreground_input` in the initial handshake. Add `capture` for images. Read `application.window` from `desktop.snapshot`, verify its app ID, focus it with `window.manage` and wait for scene settlement. Use that window reference for each placeholder below.
+Run `mise run demo-desktop` to check Strata, Firefox and Settings on one private display. Open `trace.jsonl` at the printed path to check focus transfers and dry-run refusals. Five PNGs beside the trace show the Strata preview and Firefox form workflow.
+
+Read `application.window` from `desktop.snapshot` for the primary application. With `--app-exec`, add either or both of `--with-firefox` and `--with-settings /absolute/path/to/kylver-settings`. In a group, each sandbox has its own Wayland listener and private accessibility bus when available. The snapshot also lists `applications` in launch order, with the primary first, then Firefox and Settings if requested.
+
+Request `inspect`, `window_manage` and `foreground_input` in the initial handshake. Add `capture` for images. Match the desired application's `window` to `windows[].ref`, verify its app ID and running status, focus it with `window.manage` and wait for scene settlement. Use that window reference for each placeholder below.
+
+After a focus transfer, check the keyboard owner and take a fresh capture before pointer input. A screenshot supersedes the previous capture across all applications. Never retarget a capture or follow a replacement by title. Stop on an unbound window or unexpected dialog. For Settings, check focus and keyboard ownership in the settled scene. AT-SPI may be unavailable. Requests targeting the Settings Rune surface can return `blocked` for surface waits, capture and keyboard input on this host.
 
 ```jsonl
 {"id":4,"op":"ui.inspect","ref":"WINDOW_REF"}
