@@ -1,6 +1,6 @@
 # Computer use
 
-The CLI and both development hosts share the versioned JSONL protocol in `kylver-protocol::automation`. The host chooses the environment. Inspect the `hello` reply before using any references.
+The CLI, broker and both development drivers share the typed request decoder in `kylver-protocol::automation`. Inspect the `hello` reply for the environment, timing and grants. After negotiation, `kylverctl drive` checks commands against the environment and maximum outcome strength before sending them. In `--stdio` mode, a local `invalid_argument` reply for a command after `hello` leaves the session open. The host checks requests independently.
 
 | Host | Current behavior | Evidence |
 | --- | --- | --- |
@@ -57,14 +57,31 @@ Omitting `variants` creates `default` with two clients and a virtual clock. Each
 
 | Command | How to use it |
 | --- | --- |
-| `remember` | Bind a unique alias with `as`. Choose a window by fixture app ID or the primary output with `{"remember":{"output":0},"as":"screen"}`. The target must exist in every variant. |
-| `window` | Pass a remembered window in `ref` and choose `focus`, `toggle_float`, `stash`, `unstash` or `close`. See [restore a floating window](../../tests/scenarios/desktop/restore-floating-window.jsonl). |
+| `remember` | Bind a unique alias with `as`. Choose a window by fixture app ID or an output by index. Bind the primary with `{"remember":{"output":0},"as":"screen"}`. The target must exist in every variant. |
+| `window` | Pass a remembered window in `ref` and choose `focus`, `toggle_float`, `stash`, `unstash` or `close`. Virtual fixtures also support `move_workspace` and `move_output`. See [restore a floating window](../../tests/scenarios/desktop/restore-floating-window.jsonl). |
 | `desktop` | Pass an output alias in `output` for `set_layout`, `cycle_layout` or `switch_workspace`. [Layout checks](../../tests/scenarios/desktop/layout-bounds.jsonl) cover `master`, `scroll`, `dwindle` and `floating`. [Overview](../../tests/scenarios/desktop/filter-overview.jsonl) supports `overview.open`, `overview.close`, `overview.toggle`, `overview.set_filter` and `overview.move_selection`. |
 | `fault` | Use `{"fault":{"hotplug_output":true}}` to connect a virtual display and `false` to unplug it. Every variant in the file must use virtual timing. Alternate connect and disconnect for at most 32 transitions. |
 | `settle` | Set `timeout_ms` from 1 to 15,000. After `close`, one deadline covers disappearance of the window and settlement of the remaining layout. |
-| `expect` | Supply a diagnostic `message`. Check a window, output, Overview, `settled` or `tiled_nonoverlap`. `bounds_match` compares desired and visual bounds. The overlap check requires at least two tiles. |
+| `expect` | Supply a diagnostic `message`. Check a window, output, Overview, `settled` or `tiled_nonoverlap`. `bounds_match` compares desired and visual bounds. The overlap check requires at least two tiles and checks only the primary output’s active workspace. |
 
-The [reconnect example](../../tests/scenarios/desktop/reconnect-output.jsonl) adds a 1920 × 1080 virtual output to the right of the primary. Its 1.5× scale (`scale_120` of 180) and quarter turn (`transform` of 1) yield `bounds_logical` of `[1440,0,720,1280]`. Remember output 1 after connection. After unplugging it, use `absent` to check the old alias. A reconnect on the same connector requires a fresh alias. Preflight rejects actions using the old alias. This fixture leaves physical displays untouched.
+The [reconnect example](../../tests/scenarios/desktop/reconnect-output.jsonl) adds a 1920 × 1080 virtual output to the right of the primary. Its 1.5× scale (`scale_120` of 180) and quarter turn (`transform` of 1) yield `bounds_logical` of `[1440,0,720,1280]`. Remember output 1 after connection. After unplugging it, use `absent` to check the old alias. A reconnect on the same connector requires a fresh alias. Preflight rejects the retired alias as a move destination or a window’s expected output. This fixture leaves physical displays untouched.
+
+The [window move scenario](../../tests/scenarios/desktop/move-window.jsonl) moves one window while a peer stays on the primary display. Moving a window requires virtual timing in every variant. This shorter example checks the result on each display.
+
+```jsonl
+{"version":1,"scenario":"move-one","host":"isolated","backend":"headless"}
+{"remember":{"window":{"app_id":"org.kylver.Fixture1"}},"as":"one"}
+{"remember":{"output":0},"as":"primary"}
+{"window":{"ref":"one","action":"move_workspace","workspace":2}}
+{"settle":{"timeout_ms":5000}}
+{"expect":{"window":{"ref":"one","workspace":2,"output":"primary"}},"message":"The window should be on the primary display’s second workspace"}
+{"fault":{"hotplug_output":true}}
+{"settle":{"timeout_ms":5000}}
+{"remember":{"output":1},"as":"aux"}
+{"window":{"ref":"one","action":"move_output","output":"aux"}}
+{"settle":{"timeout_ms":5000}}
+{"expect":{"window":{"ref":"one","workspace":1,"output":"aux","bounds_match":true}},"message":"The window should match its desired bounds on the rotated display"}
+```
 
 A headless file allows 1–64 variants, 1–4,096 steps, up to 256 window and desktop actions, 64 KiB per line and 1 MiB total. Use 1–80 ASCII letters, digits, hyphens or underscores for names and aliases. Headless scenarios reject `tick`. Use `settle` before checking transitions.
 
@@ -185,6 +202,23 @@ To find the first fixture window, open Overview and filter the visible windows.
 Read `observation.overview_state` in the filter reply. It includes `filter`, `visible_windows` and `selected_window` using the same window references as the snapshot. While Overview is open, send an empty filter to clear it or use `overview.move_selection` with `direction` set to `left`, `right`, `up` or `down`. Closing cancels selection and returns `overview_state` to `null`. The isolated driver cannot confirm a selection or launch an application through Overview.
 
 Inspect `structural_revision`, `keyboard_owner`, `pointer_target` and `blocking_modal` separately. Compare each window’s `desired_bounds_logical` and `visual_bounds_logical` once the scene has settled.
+
+### Move a fixture window
+
+Use `target/debug/kylver-dev-driver --isolated --clients 3 --stdio` with **virtual timing and no applications**. Choose an unstashed fixture by app ID in the snapshot. Replace `WINDOW_REF` with its `windows[].ref` and `OUTPUT_REF` with the matching `outputs[].ref` from the same session. The window’s `output` field holds that opaque reference. Connector names are invalid.
+
+```jsonl
+{"id":1,"op":"hello","version":1,"timing":"virtual","request":["inspect","window_manage"]}
+{"id":2,"op":"desktop.snapshot"}
+{"id":3,"op":"window.manage","request_id":"away","window":"WINDOW_REF","action":"move_workspace","workspace":2}
+{"id":4,"op":"ui.wait","until":{"settled":true},"timeout_ms":5000}
+{"id":5,"op":"window.manage","request_id":"back","window":"WINDOW_REF","action":"move_output","output":"OUTPUT_REF"}
+{"id":6,"op":"ui.wait","until":{"settled":true},"timeout_ms":5000}
+```
+
+`move_workspace` keeps the window on its output and takes a workspace number from 1 to 65,535. `move_output` places it on the destination’s active workspace. Here the original output stays on workspace 1, so the second move brings the window back. For a second display, use the [headless scenarios](#run-desktop-scenarios).
+
+Check for `accepted` after each move. Verify the same window’s `output` and `workspace` in each settled reply. Use `dry_run` to rehearse and a fresh `request_id` to perform the move. Repeating the original request returns the saved result. Read a fresh snapshot for current placement.
 
 ## Run Strata on a private display
 
@@ -341,9 +375,11 @@ Send up to 256 taps in a batch. Use printable US ASCII text, `Backspace`, `Enter
 
 Request both `inspect` and `capture` and keep the selected window focused, visible and settled. Substitute `image.handle` for `IMAGE_HANDLE`. Decode each base64 `data` chunk and concatenate the bytes, using `next_offset` with a new request ID until it is null. Check the total against `image.bytes`. Use `region_px` for a window-local crop, `max_width_px` for a preview or `"delivery":"inline"` for PNGs up to 49,152 bytes. Read any file export before disconnecting.
 
-The PNG includes mapped shared-memory subsurfaces in stacking order, clipped to the root window. The driver converts integer buffer scales and all eight Wayland buffer transforms to one pixel per logical surface unit before cropping or resizing the screenshot. Pointer hit testing uses the same logical layer bounds. For a full-size capture, use the PNG coordinates directly without rotating or multiplying them by the scale. Recapture after a scale or transform change.
+The PNG includes mapped shared-memory subsurfaces in stacking order, clipped to the root window. The driver converts integer buffer scales and all eight Wayland buffer transforms to one pixel per logical surface unit before cropping or resizing the screenshot. Pointer hit testing uses the same logical layer bounds. For a full-size capture, use the PNG coordinates directly without rotating or multiplying them by the scale. Recapture after a scale, transform or viewport change.
 
-Each buffer must fit within 2048 × 2048 physical pixels. All layers together may contain up to 8,388,608 physical pixels. Buffer dimensions must divide evenly by the scale. GPU buffers, viewport cropping or stretching, desktop-wide capture and adaptive ranking remain unsupported. A rotated client buffer exercises a different path from rotating a physical display.
+A committed `wp_viewporter` crop or resize maps each destination pixel center to the nearest pixel in the oriented source buffer. The source rectangle must fit the logical surface after transform and scale. Fractional widths or heights require a destination size. Without cropping or resizing, integer downscaling averages each block of pixels.
+
+Buffer dimensions must divide evenly by the scale. Each buffer and each viewport destination must fit within 2048 × 2048. The capture budget is 8,388,608 pixels across all layers, counting the larger of the buffer and destination areas for each layer. GPU buffers, desktop-wide capture and adaptive ranking remain unsupported. A rotated client buffer exercises a different path from rotating a physical display.
 
 ### Annotate a private application
 
