@@ -10,7 +10,7 @@ use smithay::{
     utils::SERIAL_COUNTER,
 };
 
-use super::{HeadlessControl, HeadlessHandle, LoopData, RecordingFrame, click};
+use super::{HeadlessControl, HeadlessHandle, LoopData, RecordingFrame, WindowSample, click};
 use crate::{
     backend::scene::{HeadlessFrame, headless_frame},
     focus::FocusTarget,
@@ -214,15 +214,13 @@ impl LoopData {
         }
     }
 
-    pub(super) fn sample_window(&self, window: WindowId) -> Option<u64> {
+    pub(super) fn sample_window(&self, window: WindowId) -> Option<WindowSample> {
         let state = &self.state;
         let managed = state.core.window(window)?;
         if state.capture_blocked()
             || !state.core.is_dpms_on()
             || !state.is_window_visible(window)
             || state.core.is_overview_active()
-            || managed.committed_size.width <= 0
-            || managed.committed_size.height <= 0
             || managed.stashed
             || managed.desired_pose.hidden
         {
@@ -232,7 +230,14 @@ impl LoopData {
         if !surface.is_alive() {
             return None;
         }
-        Some(headless_frame(surface)?.id)
+        let size = managed.committed_size;
+        if size.width <= 0 || size.height <= 0 {
+            return (size.width == 0
+                && size.height == 0
+                && crate::state::awaiting_first_buffer(surface))
+            .then_some(WindowSample::Pending);
+        }
+        Some(WindowSample::Frame(headless_frame(surface)?.id))
     }
 
     pub(super) fn capture_window(

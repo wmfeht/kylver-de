@@ -1,6 +1,7 @@
 #!/usr/bin/python3 -I
 # SPDX-License-Identifier: MIT
 
+import signal
 import sys
 import gi
 
@@ -53,4 +54,7 @@ def open_window(owner):
 
 mode = sys.argv[1] if len(sys.argv) > 1 else "direct"
 root = present(None, "Open", open_window)
+if mode == "pending":
+    root.get_display().flush()
+    signal.pause()
 GLib.MainLoop().run()
