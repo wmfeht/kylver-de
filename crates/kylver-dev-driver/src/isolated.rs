@@ -198,7 +198,7 @@ impl Isolated {
             std::thread::sleep(Duration::from_millis(10));
         }
         let before = session.map_clients(display.clone(), count, deadline)?;
-        if !apps.is_empty() {
+        if private_host {
             session.start_applications(apps, &display, before, deadline)?;
         }
         if record.is_some() {

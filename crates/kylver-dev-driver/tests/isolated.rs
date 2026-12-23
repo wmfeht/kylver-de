@@ -36,10 +36,10 @@ fn isolated_clients_reject_invalid_counts_and_offline_hosts() {
     }
 }
 
-fn ensure_compositor() {
-    if !Path::new(DRIVER).with_file_name("kylver").is_file() {
+fn ensure_host(name: &str, package: &str) {
+    if !Path::new(DRIVER).with_file_name(name).is_file() {
         let status = Command::new(env!("CARGO"))
-            .args(["build", "-p", "kylver"])
+            .args(["build", "-p", package, "--bin", name])
             .status()
             .expect("build compositor");
         assert!(status.success());
@@ -48,7 +48,7 @@ fn ensure_compositor() {
 
 #[test]
 fn isolated_clients_map_three_distinct_windows_on_stdio() {
-    ensure_compositor();
+    ensure_host("kylver", "kylver");
     let mut child = Command::new(DRIVER)
         .args(["--isolated", "--clients", "3", "--stdio"])
         .stdin(Stdio::piped())
@@ -75,9 +75,7 @@ fn isolated_clients_map_three_distinct_windows_on_stdio() {
     assert_eq!(refs.len(), 3);
 }
 
-#[test]
-fn isolated_compositor_round_trip() {
-    ensure_compositor();
+fn driver() -> (std::process::Child, impl FnMut(Value) -> Value) {
     let mut child = Command::new(DRIVER)
         .args(["--isolated", "--stdio"])
         .stdin(Stdio::piped())
@@ -86,7 +84,7 @@ fn isolated_compositor_round_trip() {
         .expect("driver");
     let mut input = child.stdin.take().expect("stdin");
     let mut output = BufReader::new(child.stdout.take().expect("stdout"));
-    let mut send = |value: Value| {
+    let send = move |value: Value| {
         writeln!(input, "{value}").expect("write");
         let mut line = String::new();
         output.read_line(&mut line).expect("read");
@@ -94,6 +92,13 @@ fn isolated_compositor_round_trip() {
         assert_eq!(data["id"], value["id"]);
         data
     };
+    (child, send)
+}
+
+#[test]
+fn isolated_compositor_round_trip() {
+    ensure_host("kylver", "kylver");
+    let (mut child, mut send) = driver();
     let hello = send(
         json!({"id":1,"op":"hello","version":1,"request":["inspect","window_manage","desktop_manage"]}),
     );
@@ -119,6 +124,11 @@ fn isolated_compositor_round_trip() {
     assert_eq!(
         focus["observation"]["keyboard_owner"]["ref"], *target,
         "{focus}"
+    );
+    let realtime_move = send(move_workspace(target, "realtime", 2));
+    assert_eq!(
+        realtime_move["error"]["code"], "unsupported",
+        "{realtime_move}"
     );
     assert_wait_refusals(&mut send);
     let revision = snapshot["structural_revision"].as_u64().expect("revision");
@@ -155,34 +165,120 @@ fn isolated_compositor_round_trip() {
             "{change}"
         );
     }
-    drop(input);
+    drop(send);
     assert!(child.wait().expect("driver exit").success());
     assert_wait_requires_inspect();
 }
 
 fn assert_wait_requires_inspect() {
-    let mut child = Command::new(DRIVER)
-        .args(["--isolated", "--stdio"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .expect("driver");
-    let mut input = child.stdin.take().expect("stdin");
-    let hello = json!({"id":1,"op":"hello","version":1,"request":["window_manage"]});
-    let wait = json!({"id":2,"op":"ui.wait","until":{"settled":true}});
-    writeln!(input, "{hello}\n{wait}").expect("write");
-    drop(input);
-    let output = child.wait_with_output().expect("driver exit");
-    assert!(output.status.success());
-    let response: Value = serde_json::from_str(
-        std::str::from_utf8(&output.stdout)
-            .expect("UTF-8")
-            .lines()
-            .nth(1)
-            .expect("wait reply"),
-    )
-    .expect("JSONL");
-    assert_eq!(response["error"]["code"], "denied", "{response}");
+    let (mut child, mut send) = driver();
+    send(json!({"id":1,"op":"hello","version":1,"request":["window_manage"]}));
+    let wait = send(json!({"id":2,"op":"ui.wait","until":{"settled":true}}));
+    assert_eq!(wait["error"]["code"], "denied", "{wait}");
+    let change = send(move_workspace(&json!("unknown"), "no-inspect", 2));
+    assert_eq!(change["error"]["code"], "denied", "{change}");
+    drop(send);
+    assert!(child.wait().expect("driver exit").success());
+}
+
+fn move_workspace(window: &Value, request_id: &str, workspace: u32) -> Value {
+    json!({"id":10,"op":"window.manage","window":window,"request_id":request_id,
+        "action":"move_workspace","workspace":workspace,"observe_after":"desktop"})
+}
+
+#[test]
+fn isolated_relocation_requires_window_grant() {
+    ensure_host("kylver-test-host", "kylver-compositor");
+    let (mut child, mut send) = driver();
+    send(
+        json!({"id":1,"op":"hello","version":1,"request":["inspect","desktop_manage"],"timing":"virtual"}),
+    );
+    let before = send(json!({"id":2,"op":"desktop.snapshot"}));
+    let denied = send(move_workspace(&before["windows"][0]["ref"], "no-grant", 2));
+    assert_eq!(denied["error"]["code"], "denied", "{denied}");
+    drop(send);
+    assert!(child.wait().expect("driver exit").success());
+}
+
+#[test]
+fn isolated_relocation_moves_only_the_explicit_fixture_and_caches_results() {
+    ensure_host("kylver-test-host", "kylver-compositor");
+    let (mut child, mut send) = driver();
+    let hello = send(
+        json!({"id":1,"op":"hello","version":1,"request":["inspect","window_manage"],"timing":"virtual"}),
+    );
+    assert_eq!(hello["timing"], "virtual", "{hello}");
+    let before = send(json!({"id":2,"op":"desktop.snapshot"}));
+    let output = &before["outputs"][0]["ref"];
+    let target = &before["windows"]
+        .as_array()
+        .expect("windows")
+        .iter()
+        .find(|w| w["ref"] != before["focused_window"])
+        .expect("unfocused")["ref"];
+    assert!(output.is_string());
+    assert_eq!(before["windows"][0]["output"], *output, "{before}");
+    assert_invalid_destinations(&mut send, target, output);
+    let mut rehearsal = move_workspace(target, "rehearse", 2);
+    rehearsal["dry_run"] = json!(true);
+    let preview = send(rehearsal);
+    assert_eq!(preview["status"], "rehearsed", "{preview}");
+    assert_eq!(preview["delivered"], false);
+    assert_eq!(
+        preview["observation"]["structural_revision"],
+        before["structural_revision"]
+    );
+    let request = move_workspace(target, "out", 2);
+    let result = send(request.clone());
+    assert_eq!(result["status"], "accepted", "{result}");
+    let scene = &result["observation"];
+    assert_eq!(scene["focused_window"], before["focused_window"]);
+    assert_eq!(scene["outputs"][0]["active_workspace"], 1);
+    for w in scene["windows"].as_array().expect("windows") {
+        assert_eq!(
+            w["workspace"],
+            if w["ref"] == *target { 2 } else { 1 },
+            "{w}"
+        );
+        assert_eq!(w["output"], *output, "{w}");
+    }
+    let back = send(move_workspace(target, "back", 1));
+    assert_eq!(back["status"], "accepted", "{back}");
+    assert_eq!(send(request), result);
+    let conflict = send(move_workspace(target, "out", 3));
+    assert_eq!(conflict["error"]["code"], "request_conflict");
+    let after = send(json!({"id":3,"op":"desktop.snapshot"}));
+    assert_eq!(
+        after["structural_revision"],
+        back["observation"]["structural_revision"]
+    );
+    drop(send);
+    assert!(child.wait().expect("driver exit").success());
+}
+
+fn assert_invalid_destinations(
+    send: &mut impl FnMut(Value) -> Value,
+    target: &Value,
+    output: &Value,
+) {
+    for workspace in [0, WorkspaceKey::MAX_INDEX + 1] {
+        let invalid = send(move_workspace(
+            target,
+            &format!("invalid-{workspace}"),
+            workspace,
+        ));
+        assert_eq!(invalid["error"]["code"], "invalid_argument", "{invalid}");
+    }
+    let wrong_type = send(move_workspace(output, "wrong-type", 2));
+    assert_eq!(wrong_type["error"]["code"], "stale_target", "{wrong_type}");
+    for (i, bad) in [target.clone(), json!("kylver-1"), json!("oexpired-1")]
+        .iter()
+        .enumerate()
+    {
+        let stale = send(json!({"id":11,"op":"window.manage","action":"move_output",
+            "request_id":format!("stale-{i}"),"window":target,"output":bad}));
+        assert_eq!(stale["error"]["code"], "stale_target", "{stale}");
+    }
 }
 
 fn assert_matching_refusals(send: &mut impl FnMut(Value) -> Value, output: &Value, target: &Value) {
