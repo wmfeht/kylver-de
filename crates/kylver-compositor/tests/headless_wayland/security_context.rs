@@ -109,8 +109,13 @@ fn security_context_isolates_sandboxed_client_from_privileged_globals() {
             .contains("wp_security_context_manager_v1")
     );
 
-    let (sbx_sock_path, close_write) =
-        sandbox_listener(&harness, &mut reg_queue, &mut reg_client, &reg_qh);
+    let sbx_sock_path = harness.tmp.path().join("sandbox-flatpak.sock");
+    let close_write = sandbox_listener(
+        &sbx_sock_path,
+        &mut reg_queue,
+        &mut reg_client,
+        ["flatpak", "org.example.SandboxedApp", "inst-1"],
+    );
 
     // 4. Sandboxed client connects through the security-context socket and enumerates globals.
     let sbx_stream = UnixStream::connect(&sbx_sock_path).expect("connect sandboxed client");
@@ -151,24 +156,27 @@ fn check_regular_globals(reg_client: &SecClient) {
 }
 
 fn sandbox_listener(
-    harness: &TestHarness,
+    path: &Path,
     reg_queue: &mut EventQueue<SecClient>,
     reg_client: &mut SecClient,
-    reg_qh: &QueueHandle<SecClient>,
-) -> (std::path::PathBuf, UnixStream) {
-    // 3. Regular client creates a wp_security_context_v1 listener socket for a sandboxed app.
-    let sbx_sock_path = harness.tmp.path().join("sandbox-flatpak.sock");
-    let sbx_listener = UnixListener::bind(&sbx_sock_path).expect("bind sandbox listener");
+    [engine, app, instance]: [&str; 3],
+) -> UnixStream {
+    let sbx_listener = UnixListener::bind(path).expect("bind sandbox listener");
     let (close_read, close_write) = UnixStream::pair().expect("close_fd pair");
 
     let mgr = reg_client
         .security_ctx_mgr
         .as_ref()
         .expect("wp_security_context_manager_v1 bound");
-    let sec_ctx = mgr.create_listener(sbx_listener.as_fd(), close_read.as_fd(), reg_qh, ());
-    sec_ctx.set_sandbox_engine("flatpak".to_owned());
-    sec_ctx.set_app_id("org.example.SandboxedApp".to_owned());
-    sec_ctx.set_instance_id("inst-1".to_owned());
+    let sec_ctx = mgr.create_listener(
+        sbx_listener.as_fd(),
+        close_read.as_fd(),
+        &reg_queue.handle(),
+        (),
+    );
+    sec_ctx.set_sandbox_engine(engine.to_owned());
+    sec_ctx.set_app_id(app.to_owned());
+    sec_ctx.set_instance_id(instance.to_owned());
     sec_ctx.commit();
     sec_ctx.destroy();
     reg_queue
@@ -177,7 +185,54 @@ fn sandbox_listener(
     // Drop our copy of the listener & read end; compositor now owns the duplicated fds.
     drop(sbx_listener);
     drop(close_read);
-    (sbx_sock_path, close_write)
+    close_write
+}
+
+#[test]
+fn application_slots_follow_the_window_client_context() {
+    let harness = TestHarness::start(Size::new(1280, 720));
+    let socket = harness.handle.socket_path();
+    let conn =
+        Connection::from_socket(UnixStream::connect(socket).expect("connect")).expect("Wayland");
+    let mut queue = conn.new_event_queue::<SecClient>();
+    let _registry = conn.display().get_registry(&queue.handle(), ());
+    let mut manager = SecClient::default();
+    queue.roundtrip(&mut manager).expect("registry");
+
+    let engine = "kylver-dev-driver";
+    let app = "org.kylver.DevelopmentApplication";
+    let mut windows = Vec::new();
+    for (context, expected) in [
+        (None, None),
+        (Some([engine, app, "3"]), Some(3)),
+        (Some(["other", app, "3"]), None),
+        (Some([engine, "other", "2"]), None),
+        (Some([engine, app, "02"]), None),
+        (Some([engine, app, "4"]), None),
+        (Some([engine, app, "2"]), Some(2)),
+        (Some([engine, app, "1"]), Some(1)),
+    ] {
+        let path = harness.tmp.path().join(format!("{}.sock", windows.len()));
+        let listener = context.map(|id| sandbox_listener(&path, &mut queue, &mut manager, id));
+        let mut session = Session::connect(if listener.is_some() { &path } else { socket });
+        let window = session.map(1);
+        window.toplevel.set_app_id(app.to_owned());
+        window.toplevel.set_title("1".to_owned());
+        session.sync("commit matching application labels");
+        let scene = harness.handle.compositor_snapshot().expect("snapshot");
+        assert_eq!(scene.windows.len(), windows.len() + 1);
+        let id = WindowId(scene.focused_window_id.expect("focus new window"));
+        windows.push((id, session, window, expected));
+    }
+    for (id, mut session, window, expected) in windows {
+        assert_eq!(
+            harness.handle.application_slot(id).expect("query"),
+            expected
+        );
+        window.destroy();
+        session.sync("destroy");
+        assert_eq!(harness.handle.application_slot(id).expect("removed"), None);
+    }
 }
 
 fn check_sandbox_globals(sbx_client: &SecClient) {
