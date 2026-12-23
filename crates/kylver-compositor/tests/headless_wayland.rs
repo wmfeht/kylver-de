@@ -108,6 +108,8 @@ mod scroll_layout;
 mod security_context;
 #[path = "headless_wayland/selection.rs"]
 mod selection;
+#[path = "headless_wayland/targeted_pointer.rs"]
+mod targeted_pointer;
 #[path = "headless_wayland/tiling.rs"]
 mod tiling;
 
@@ -135,6 +137,7 @@ struct PopupEvents {
 struct TestClient {
     globals: HashSet<String>,
     compositor: Option<wl_compositor::WlCompositor>,
+    subcompositor: Option<wl_subcompositor::WlSubcompositor>,
     shm: Option<wl_shm::WlShm>,
     wm_base: Option<xdg_wm_base::XdgWmBase>,
     decoration_manager: Option<zxdg_decoration_manager_v1::ZxdgDecorationManagerV1>,
@@ -143,6 +146,8 @@ struct TestClient {
     pointer_constraints: Option<zwp_pointer_constraints_v1::ZwpPointerConstraintsV1>,
     pointer: Option<wl_pointer::WlPointer>,
     pointer_buttons: Vec<(u32, wl_pointer::ButtonState)>,
+    pointer_press_local: Option<(f64, f64)>,
+    pointer_steps: Vec<(wl_pointer::Axis, i32)>,
     pointer_axis_events: Vec<(wl_pointer::Axis, f64)>,
     last_pointer_enter_serial: Option<u32>,
     lock: ConstraintEvents,

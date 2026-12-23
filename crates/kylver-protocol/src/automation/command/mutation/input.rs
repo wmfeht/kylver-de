@@ -28,6 +28,19 @@ pub enum Modifier {
     Super,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScrollPx {
+    pub point: [u32; 2],
+    pub steps: [i32; 2],
+}
+
+impl ScrollPx {
+    pub fn valid_steps(steps: [i32; 2]) -> bool {
+        steps != [0, 0] && steps.into_iter().all(|step| (-10..=10).contains(&step))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
 pub enum Event {
@@ -36,6 +49,30 @@ pub enum Event {
     },
     ClickPx {
         click_px: [u32; 2],
+    },
+    Hover {
+        hover: bool,
+    },
+    HoverPx {
+        hover_px: [u32; 2],
+    },
+    SecondaryClick {
+        secondary_click: bool,
+    },
+    SecondaryClickPx {
+        secondary_click_px: [u32; 2],
+    },
+    DoubleClick {
+        double_click: bool,
+    },
+    DoubleClickPx {
+        double_click_px: [u32; 2],
+    },
+    ScrollPx {
+        scroll_px: ScrollPx,
+    },
+    DragPx {
+        drag_px: [[u32; 2]; 2],
     },
     Move {
         #[serde(rename = "move")]
@@ -66,9 +103,39 @@ pub enum Event {
 }
 
 impl Event {
+    fn is_pixel(&self) -> bool {
+        matches!(
+            self,
+            Self::ClickPx { .. }
+                | Self::HoverPx { .. }
+                | Self::SecondaryClickPx { .. }
+                | Self::DoubleClickPx { .. }
+                | Self::ScrollPx { .. }
+                | Self::DragPx { .. }
+        )
+    }
+
+    fn is_mark_only(&self) -> bool {
+        matches!(
+            self,
+            Self::Hover { .. }
+                | Self::SecondaryClick { .. }
+                | Self::DoubleClick { .. }
+                | Self::Wheel { .. }
+        )
+    }
+
     fn is_valid(&self) -> bool {
         match self {
             Self::Click { click } => *click,
+            Self::Hover { hover } => *hover,
+            Self::SecondaryClick { secondary_click } => *secondary_click,
+            Self::DoubleClick { double_click } => *double_click,
+            Self::ScrollPx { scroll_px } => ScrollPx::valid_steps(scroll_px.steps),
+            Self::Wheel { wheel } => ScrollPx::valid_steps(*wheel),
+            Self::DragPx {
+                drag_px: [start, end],
+            } => start != end,
             Self::Key { key, mods, .. } => {
                 valid_id(key)
                     && mods.len() <= 4
@@ -109,10 +176,53 @@ impl Validate for Input {
         }
         check(self.expect_focus.as_deref().is_none_or(valid_id))?;
         check(!self.events.is_empty() && self.events.iter().all(Event::is_valid))?;
-        let pixel = |e: &Event| matches!(e, Event::ClickPx { .. });
+        if environment != Environment::Isolated {
+            return self.validate_non_isolated();
+        }
+        match &self.recipient {
+            Recipient::Control(target @ TargetRef::Bound { .. }) => check(
+                target.is_valid()
+                    && self
+                        .events
+                        .iter()
+                        .all(|e| !e.is_pixel() && !e.is_mark_only()),
+            ),
+            Recipient::Control(target @ TargetRef::Mark { .. }) => {
+                check(target.is_valid())?;
+                let event = self.single_gesture()?;
+                check(event.is_mark_only() || matches!(event, Event::Click { .. }))
+            }
+            Recipient::Image { capture } => {
+                check(valid_id(capture))?;
+                check(self.single_gesture()?.is_pixel())
+            }
+        }
+    }
+}
+
+impl Input {
+    fn validate_non_isolated(&self) -> Result<(), ErrorCode> {
+        if self
+            .events
+            .iter()
+            .any(|e| e.is_mark_only() || (e.is_pixel() && !matches!(e, Event::ClickPx { .. })))
+        {
+            return Err(ErrorCode::Unsupported);
+        }
         check(match &self.recipient {
-            Recipient::Control(target) => target.is_valid() && !self.events.iter().any(pixel),
-            Recipient::Image { capture } => valid_id(capture) && self.events.iter().all(pixel),
+            Recipient::Control(target) => {
+                target.is_valid() && !self.events.iter().any(Event::is_pixel)
+            }
+            Recipient::Image { capture } => {
+                valid_id(capture) && self.events.iter().all(Event::is_pixel)
+            }
         })
+    }
+
+    fn single_gesture(&self) -> Result<&Event, ErrorCode> {
+        match self.events.as_slice() {
+            [event] if self.route != Some(Route::Compositor) => Ok(event),
+            _ => Err(ErrorCode::Unsupported),
+        }
     }
 }
