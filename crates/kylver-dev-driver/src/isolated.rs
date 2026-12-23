@@ -7,6 +7,7 @@ mod client;
 mod command;
 mod input;
 mod observation;
+mod recording;
 mod wait;
 
 use std::collections::HashMap;
@@ -34,6 +35,7 @@ pub(crate) struct Isolated {
     timing: Timing,
     virtual_ms: u64,
     child: Child,
+    recording: bool,
     apps: Vec<app::Application>,
     fixtures: Vec<u64>,
     runtime: tempfile::TempDir,
@@ -49,6 +51,7 @@ pub(crate) struct Isolated {
 
 impl Drop for Isolated {
     fn drop(&mut self) {
+        let _ = self.finish_recording();
         self.apps.clear();
         self.clients.clear();
         let _ = self.child.kill();
@@ -62,6 +65,7 @@ fn launch_host(
     display: &Path,
     private_host: bool,
     timing: Timing,
+    record: Option<&Path>,
 ) -> Result<Child> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let layouts = root.join("layouts");
@@ -82,6 +86,9 @@ fn launch_host(
             .stdout(Stdio::piped());
         if timing != Timing::Realtime {
             host.arg("virtual");
+        }
+        if let Some(output) = record {
+            host.arg("--record").arg(output);
         }
     } else {
         host.args([
@@ -118,7 +125,13 @@ impl Isolated {
         }
     }
 
-    fn spawn(request: HelloRequest, count: usize, apps: Vec<App>, timing: Timing) -> Result<Self> {
+    fn spawn(
+        request: HelloRequest,
+        count: usize,
+        apps: Vec<App>,
+        timing: Timing,
+        record: Option<&Path>,
+    ) -> Result<Self> {
         let worker = env::var_os("XDG_RUNTIME_DIR").context("missing worker runtime")?;
         let runtime = tempfile::Builder::new()
             .prefix("compositor-")
@@ -136,7 +149,14 @@ impl Isolated {
                 .to_string_lossy()
         );
         let private_host = !apps.is_empty() || timing == Timing::Virtual;
-        let child = launch_host(runtime.path(), &socket, &display, private_host, timing)?;
+        let child = launch_host(
+            runtime.path(),
+            &socket,
+            &display,
+            private_host,
+            timing,
+            record,
+        )?;
         let grants = if request.request.is_empty() {
             vec!["inspect".into()]
         } else {
@@ -157,6 +177,7 @@ impl Isolated {
             refs: observation::References::default(),
             images: images::Store::default(),
             child,
+            recording: false,
             apps: Vec::new(),
             fixtures: Vec::new(),
             runtime,
@@ -177,6 +198,9 @@ impl Isolated {
         let before = session.map_clients(display.clone(), count, deadline)?;
         if !apps.is_empty() {
             session.start_applications(apps, &display, before, deadline)?;
+        }
+        if record.is_some() {
+            session.start_recording()?;
         }
         Ok(session)
     }
@@ -223,6 +247,7 @@ impl Isolated {
         request: HelloRequest,
         clients: u8,
         apps: Vec<App>,
+        record: Option<&Path>,
     ) -> Result<(Self, Value), Code> {
         if request.version != VERSION {
             return Err(Code::UnsupportedVersion);
@@ -233,6 +258,15 @@ impl Isolated {
         if clients > 4 || apps.len() > 3 || (clients < 2 && apps.is_empty()) {
             return Err(Code::InvalidArgument);
         }
+        if record.is_some()
+            && (clients != 0
+                || apps.is_empty()
+                || !["inspect", "capture"]
+                    .iter()
+                    .all(|grant| request.request.iter().any(|s| s == grant)))
+        {
+            return Err(Code::Denied);
+        }
         let timing = request
             .timing
             .unwrap_or_else(|| Self::default_timing(!apps.is_empty()));
@@ -242,10 +276,11 @@ impl Isolated {
         ) {
             return Err(Code::Unsupported);
         }
-        let session = Self::spawn(request, usize::from(clients), apps, timing).map_err(|err| {
-            eprintln!("isolated compositor: {err:#}");
-            Code::Unavailable
-        })?;
+        let session =
+            Self::spawn(request, usize::from(clients), apps, timing, record).map_err(|err| {
+                eprintln!("isolated compositor: {err:#}");
+                Code::Unavailable
+            })?;
         let hello = Hello {
             version: VERSION,
             session: session.id.clone(),

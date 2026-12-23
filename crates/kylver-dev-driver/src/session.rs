@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 use crate::desktop::Desktop;
 use crate::scenario::{Edge, Variant};
 
-pub use transport::{socket, stdio};
+pub use transport::{record_stdio, socket, stdio};
 
 type Response = Result<Value, Code>;
 
@@ -199,7 +199,7 @@ pub enum Host {
 }
 
 enum Connection {
-    Waiting(Host),
+    Waiting(Host, Option<PathBuf>),
     Offline(Box<Session>),
     Isolated(Box<crate::isolated::Isolated>),
 }
@@ -216,13 +216,12 @@ impl Connection {
         };
         let args = Value::Object(request.args);
         let result = match (&mut *self, request.op) {
-            (Self::Waiting(host), Op::Hello) => {
-                Self::open(host, args).map(|(connection, welcome)| {
+            (Self::Waiting(host, record), Op::Hello) => Self::open(host, args, record.as_deref())
+                .map(|(connection, welcome)| {
                     *self = connection;
                     welcome
-                })
-            }
-            (Self::Waiting(_), _) | (_, Op::Hello) => Err(Code::Denied),
+                }),
+            (Self::Waiting(..), _) | (_, Op::Hello) => Err(Code::Denied),
             (Self::Offline(session), op @ (Op::UiAct | Op::InputPerform | Op::Sequence)) => {
                 return session.mutate(id, op, args);
             }
@@ -241,12 +240,12 @@ impl Connection {
         reply(id, result)
     }
 
-    fn open(host: &Host, args: Value) -> Result<(Self, Value), Code> {
+    fn open(host: &Host, args: Value, record: Option<&Path>) -> Result<(Self, Value), Code> {
         let request = HelloRequest::deserialize(args).map_err(|_| Code::InvalidArgument)?;
         match host {
             Host::Isolated { clients, apps } => {
                 let (session, welcome) =
-                    crate::isolated::Isolated::open(request, *clients, apps.clone())?;
+                    crate::isolated::Isolated::open(request, *clients, apps.clone(), record)?;
                 Ok((Self::Isolated(Box::new(session)), welcome))
             }
             Host::Offline { decisions_socket } => {
@@ -273,7 +272,7 @@ mod tests {
             (isolated(vec![]), "hybrid"),
             (isolated(vec![App::Zenity]), "virtual"),
         ] {
-            let reply = Connection::Waiting(host).dispatch(json!({
+            let reply = Connection::Waiting(host, None).dispatch(json!({
                 "id":1,"op":"hello","version":1,"timing":timing
             }));
             assert_eq!(reply.error.expect("denied timing").code, Code::Unsupported);
