@@ -41,3 +41,38 @@ fn rejects_untrusted_or_ambiguous_scenarios() {
         assert!(parse(&AUDIO.replace(from, to)).is_err(), "accepted {to}");
     }
 }
+
+#[test]
+fn mixed_files_require_distinct_scenarios_and_preflight_unselected_hosts() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().expect("private suite");
+    let audio = dir.path().join("audio");
+    let tiles = dir.path().join("tiles");
+    let linked = dir.path().join("alias");
+    let source = r#"{"version":1,"host":"isolated","backend":"headless","scenario":"tiles"}
+{"settle":{"timeout_ms":500}}"#;
+    std::fs::write(&audio, AUDIO).expect("audio");
+    std::fs::write(&tiles, source).expect("tiles");
+    symlink(&tiles, &linked).expect("link");
+    let files = [audio, tiles];
+    let suite = |paths: &[PathBuf]| {
+        collect(
+            paths,
+            Some("mute-preserves-volume/left"),
+            FileRun::parse_file,
+            FileRun::key,
+        )
+    };
+    assert_eq!(suite(&files).expect("selection").len(), 1);
+    assert!(parse(source).is_err());
+    assert!(suite(&[files[0].clone(), linked]).is_err());
+    for invalid in [
+        source.replace("tiles", "mute-preserves-volume"),
+        source.replace("isolated", "live"),
+        format!("{source}\n{{}}"),
+    ] {
+        std::fs::write(&files[1], invalid).expect("bad file");
+        assert!(suite(&files).is_err());
+    }
+}
