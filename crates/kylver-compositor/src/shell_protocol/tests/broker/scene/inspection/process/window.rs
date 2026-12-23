@@ -4,6 +4,10 @@ use super::*;
 use crate::shell_protocol::tests::hdr::{MappedApp, map_wayland_toplevel};
 
 mod launcher;
+mod updates;
+
+const FIXED: &str = "focused_window";
+const UPDATES: &str = "focused_window_updates";
 
 fn snapshot(id: u32, surface: &str) -> Value {
     json!({"id":id,"op":"desktop.snapshot","scope":surface})
@@ -16,6 +20,15 @@ fn connect(dir: &Path) -> Cli {
     cli
 }
 
+fn settle(scene: &mut Scene) {
+    let now = scene.state.last_tick;
+    for frame in 1..=120 {
+        scene
+            .state
+            .tick_animations_at(now + Duration::from_millis(frame * 16));
+    }
+}
+
 fn focus_app(scene: &mut Scene) -> MappedApp {
     let app = map_wayland_toplevel(
         &mut scene.display,
@@ -26,12 +39,7 @@ fn focus_app(scene: &mut Scene) -> MappedApp {
     scene
         .state
         .dispatch(Action::FocusWindow { id: app.window_id });
-    let now = Instant::now();
-    for frame in 1..=120 {
-        scene
-            .state
-            .tick_animations_at(now + Duration::from_millis(frame * 16));
-    }
+    settle(scene);
     assert_eq!(scene.state.core.focused_window(), Some(app.window_id));
     app
 }
@@ -47,17 +55,21 @@ struct Prompt {
 
 impl Prompt {
     fn open() -> Self {
+        Self::open_for(15, FIXED)
+    }
+
+    fn open_for(version: u32, alias: &str) -> Self {
         let dir = tempfile::Builder::new()
             .permissions(fs::Permissions::from_mode(0o700))
             .tempdir_in("/tmp")
             .expect("runtime");
-        let mut demo = Inspection::with_version(15);
+        let mut demo = Inspection::with_version(version);
         let app = focus_app(&mut demo.scene);
         let broker = start_broker(&mut demo, dir.path(), Target::Window);
         let mut cli = connect(dir.path());
         cli.denied(json!({"id":11,"op":"ui.inspect","scope":"status_bar"}));
-        cli.send(&snapshot(2, "focused_window"));
-        let decision = wait_for_prompt(&mut demo.scene, &cli);
+        cli.send(&snapshot(2, alias));
+        let decision = wait_for_prompt(&mut demo.scene, &cli, alias);
         Self {
             demo,
             cli,
@@ -93,16 +105,30 @@ impl Prompt {
     }
 }
 
-fn wait_for_prompt(scene: &mut Scene, cli: &Cli) -> UnixStream {
+fn wait_for_prompt(scene: &mut Scene, cli: &Cli, alias: &str) -> UnixStream {
     let deadline = Instant::now() + TIMEOUT;
-    while scene.shell.2.window_consents.is_empty() {
+    while scene.shell.2.window_consents.is_empty()
+        && scene.shell.2.window_updates_consents.is_empty()
+    {
         assert!(Instant::now() < deadline, "window consent event");
         scene.poll();
         scene.pump_bar();
         thread::sleep(Duration::from_millis(2));
     }
     assert!(scene.shell.2.consents.is_empty());
-    let [(id, client, decision)] = std::mem::take(&mut scene.shell.2.window_consents)
+    let shell = &mut scene.shell.2;
+    let queue = match alias {
+        FIXED => {
+            assert!(shell.window_updates_consents.is_empty());
+            &mut shell.window_consents
+        }
+        UPDATES => {
+            assert!(shell.window_consents.is_empty());
+            &mut shell.window_updates_consents
+        }
+        _ => panic!("unknown alias"),
+    };
+    let [(id, client, decision)] = std::mem::take(queue)
         .try_into()
         .expect("one window consent");
     assert_eq!(id, scene.bar_surface_id);
@@ -230,13 +256,13 @@ fn panel_process_window_refuses_same_named_replacement_during_approval() {
 
 #[test]
 fn broker_scene_window_readiness_requires_a_focused_window_and_capable_shell() {
-    for version in [14, 15] {
+    for version in [14, 15, 16] {
         let mut demo = Inspection::with_version(version);
         let scene = &mut demo.scene;
         scene.server.enable_window_consent_for_test();
         assert!(probe(&mut scene.server, &mut scene.state).is_empty());
         let _app = focus_app(scene);
-        let expected = if version == 15 { READY } else { &[] };
+        let expected = if version >= 15 { READY } else { &[] };
         assert_eq!(probe(&mut scene.server, &mut scene.state), expected);
     }
 }
