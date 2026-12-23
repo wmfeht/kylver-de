@@ -15,6 +15,8 @@ class MenuTarget(unittest.TestCase):
     def setUp(self):
         self.item = dict(role="menu item", name="New File", bounds_px=[31, 40, 61, 20])
         self.menu = dict(role="menu", name="Launch.txt", bounds_px=[20, 25, 90, 85])
+        for mark in [self.item, self.menu]:
+            mark["bounds_logical"] = mark["bounds_px"]
         self.controls = dict(source="atspi", capture="c1", truncated=False, next_offset=None,
                              marks=[self.menu, self.item])
         self.shot = dict(capture="c1", size_px=[200, 120], control_map=self.controls)
@@ -38,7 +40,19 @@ class MenuTarget(unittest.TestCase):
     def test_refuses_wrong_menu_or_clipped_target(self):
         for change in [dict(name="Other"), dict(bounds_px=[50, 25, 30, 40]),
                        dict(bounds_px=[20, 25, 200, 85])]:
+            if "bounds_px" in change:
+                change["bounds_logical"] = change["bounds_px"]
             with self.subTest(change=change), patch.dict(self.menu, change):
+                with self.assertRaises(RuntimeError):
+                    strata.new_file_point(self.shot)
+
+    def test_refuses_clipped_menu_and_item_inside_capture(self):
+        self.menu.update(bounds_px=[0, 25, 110, 85], bounds_logical=[0, 25, 110, 85])
+        self.item.update(bounds_px=[0, 40, 92, 20], bounds_logical=[0, 40, 92, 20])
+        self.assertEqual(strata.new_file_point(self.shot), [46, 50])
+        for mark in [self.item, self.menu]:
+            _, y, w, h = mark["bounds_px"]
+            with self.subTest(role=mark["role"]), patch.dict(mark, bounds_logical=[-5, y, w + 5, h]):
                 with self.assertRaises(RuntimeError):
                     strata.new_file_point(self.shot)
 

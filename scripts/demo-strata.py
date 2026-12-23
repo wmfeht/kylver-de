@@ -303,6 +303,8 @@ def new_file_point(shot):
     # The parent menu covers every menu item, so the driver refuses a mark click.
     menu = unique_mark(shot, "menu", "Launch.txt")
     item = unique_mark(shot, "menu item", "New File")
+    check(all(mark["bounds_logical"] == mark["bounds_px"] for mark in (menu, item)),
+          "Expected the full menu and New File item at native size")
     box = item["bounds_px"]
     x, y, w, h = box
     u, v, width, height = menu["bounds_px"]
