@@ -5,6 +5,7 @@ use crate::shell_protocol::tests::hdr::{MappedApp, map_wayland_toplevel};
 
 mod launcher;
 mod updates;
+mod xwayland;
 
 const FIXED: &str = "focused_window";
 const UPDATES: &str = "focused_window_updates";
@@ -70,51 +71,66 @@ impl Prompt {
     }
 
     fn approve(&mut self) -> Value {
-        self.demo.show();
-        answer(&mut self.decision, true);
-        self.demo.scene.poll();
-        assert!(!self.demo.scene.state.broker_activity);
-        self.cli.pending();
-        self.demo.hide();
-        let scene = &mut self.demo.scene;
-        let epoch = scene.state.broker_badge_epoch().expect("STOP badge");
-        let first = scene.state.primary_output().expect("primary").id;
-        scene
-            .state
-            .record_broker_badge_frames(|id| (id == first).then_some(epoch));
-        scene.poll();
-        self.cli.pending();
-        scene.state.record_broker_badge_frames(|_| Some(epoch));
-        scene.poll();
-        assert!(scene.state.broker_badge_presented());
-        let reply = self.cli.receive(&json!(2));
-        assert_eq!(reply["ok"], true, "{reply}");
-        assert!(scene.shell.2.observations.is_empty());
-        reply
+        approve_window(&mut self.demo, &mut self.cli, &mut self.decision)
     }
 }
 
+fn approve_window(demo: &mut Inspection, cli: &mut Cli, decision: &mut UnixStream) -> Value {
+    demo.show();
+    answer(decision, true);
+    demo.scene.poll();
+    assert!(!demo.scene.state.broker_activity);
+    cli.pending();
+    demo.hide();
+    let scene = &mut demo.scene;
+    let epoch = scene.state.broker_badge_epoch().expect("STOP badge");
+    let first = scene.state.primary_output().expect("primary").id;
+    scene
+        .state
+        .record_broker_badge_frames(|id| (id == first).then_some(epoch));
+    scene.poll();
+    cli.pending();
+    scene.state.record_broker_badge_frames(|_| Some(epoch));
+    scene.poll();
+    assert!(scene.state.broker_badge_presented());
+    let reply = cli.receive(&json!(2));
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert!(scene.shell.2.observations.is_empty());
+    reply
+}
+
+enum Backend {
+    Native,
+    Xwayland,
+}
+
 fn wait_for_prompt(scene: &mut Scene, cli: &Cli, alias: &str) -> UnixStream {
+    wait_for_window(scene, cli, alias, Backend::Native)
+}
+
+fn wait_for_window(scene: &mut Scene, cli: &Cli, alias: &str, backend: Backend) -> UnixStream {
     let deadline = Instant::now() + TIMEOUT;
-    while scene.shell.2.window_consents.is_empty()
-        && scene.shell.2.window_updates_consents.is_empty()
-    {
+    let shell = loop {
+        let shell = &mut scene.shell.2;
+        let pending = shell.window_consents.len()
+            + shell.window_updates_consents.len()
+            + shell.xwayland_window_consents.len()
+            + shell.xwayland_window_updates_consents.len();
+        if pending > 0 {
+            assert_eq!(pending, 1);
+            assert!(shell.consents.is_empty() && shell.launcher_consents.is_empty());
+            break shell;
+        }
         assert!(Instant::now() < deadline, "window consent event");
         scene.poll();
         scene.pump_bar();
         thread::sleep(Duration::from_millis(2));
-    }
-    assert!(scene.shell.2.consents.is_empty());
-    let shell = &mut scene.shell.2;
-    let queue = match alias {
-        FIXED => {
-            assert!(shell.window_updates_consents.is_empty());
-            &mut shell.window_consents
-        }
-        UPDATES => {
-            assert!(shell.window_consents.is_empty());
-            &mut shell.window_updates_consents
-        }
+    };
+    let queue = match (backend, alias) {
+        (Backend::Native, FIXED) => &mut shell.window_consents,
+        (Backend::Native, UPDATES) => &mut shell.window_updates_consents,
+        (Backend::Xwayland, FIXED) => &mut shell.xwayland_window_consents,
+        (Backend::Xwayland, UPDATES) => &mut shell.xwayland_window_updates_consents,
         _ => panic!("unknown alias"),
     };
     let [(id, client, decision)] = std::mem::take(queue)
@@ -245,7 +261,7 @@ fn panel_process_window_refuses_same_named_replacement_during_approval() {
 
 #[test]
 fn broker_scene_window_readiness_requires_a_focused_window_and_capable_shell() {
-    for version in [14, 15, 16, 17] {
+    for version in [14, 15, 16, 17, 18] {
         let mut demo = Inspection::with_version(version);
         let scene = &mut demo.scene;
         scene.server.enable_window_consent_for_test();

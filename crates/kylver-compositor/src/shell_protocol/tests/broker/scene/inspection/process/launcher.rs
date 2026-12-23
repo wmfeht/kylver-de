@@ -254,7 +254,7 @@ fn panel_process_launcher_approval_is_private_and_ends_on_hide_even_if_reopened(
 
 #[test]
 fn broker_scene_launcher_readiness_requires_visible_launcher_and_v17() {
-    for version in [16, 17] {
+    for version in [16, 17, 18] {
         let mut demo = Inspection::with_version(version);
         let scene = &mut demo.scene;
         scene.server.enable_launcher_consent_for_test();

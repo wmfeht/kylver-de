@@ -32,6 +32,7 @@ enum Target {
     Bar,
     Launcher,
     Window,
+    Xwayland,
 }
 
 fn start_broker(demo: &mut Inspection, dir: &Path, target: Target) -> Process {
@@ -53,6 +54,10 @@ fn start_broker(demo: &mut Inspection, dir: &Path, target: Target) -> Process {
         Target::Launcher => {
             demo.scene.server.enable_launcher_consent_for_test();
             "--demo-launcher-inspection"
+        }
+        Target::Xwayland => {
+            demo.scene.server.enable_xwayland_window_consent_for_test();
+            "--demo-window-inspection"
         }
         Target::Window => {
             demo.scene.server.enable_window_consent_for_test();
