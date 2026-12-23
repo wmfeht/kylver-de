@@ -14,6 +14,7 @@ from pathlib import Path
 
 
 DEMO = Path(__file__).resolve().with_name("demo-strata.py")
+DESKTOP = DEMO.with_name("demo-desktop.py")
 CASES = ("overlays", "rename", "create")
 BUILD = ["cargo", "build", "--workspace", "--all-features",
          "--bin", "kylver-test-host", "--bin", "kylver-dev-driver"]
@@ -36,14 +37,16 @@ def video_command(root, steps):
 
 def index_case(root, step):
     folder = root / step["name"]
-    images = sorted(folder.glob("strata-demo-*/[0-9][0-9]-*.png"))
+    prefix = "desktop-demo-*" if step["name"] == "desktop" else "strata-demo-*"
+    images = sorted(folder.glob(f"{prefix}/[0-9][0-9]-*.png"))
     step["screenshots"] = [str(path.relative_to(root)) for path in images]
-    traces = list(folder.glob("strata-demo-*/trace.jsonl"))
+    traces = list(folder.glob(f"{prefix}/trace.jsonl"))
     if len(traces) != 1:
         raise ValueError("Expected one private session trace")
     trace = traces[0]
     step["trace"] = str(trace.relative_to(root))
     step["actions"] = []
+    step["refusals"] = []
     step["captures"] = []
     with trace.open() as source:
         for line, raw in enumerate(source, 1):
@@ -52,12 +55,18 @@ def index_case(root, step):
             reply = event["reply"]
             if op in ("input.perform", "window.manage"):
                 step["actions"].append(line)
+                if not reply["ok"]:
+                    step["refusals"].append(dict(line=line, code=reply["error"]["code"]))
             if op == "ui.screenshot" and reply["ok"]:
                 step["captures"].append(dict(line=line, control_map="control_map" in reply))
             if op == "desktop.snapshot" and reply.get("application", {}).get("workspace_verified") is True:
                 step["workspace_verified_line"] = line
     if step["name"] in ("rename", "create") and "workspace_verified_line" not in step:
         raise ValueError("Missing file verification")
+    if step["name"] == "desktop":
+        codes = {refusal["code"] for refusal in step["refusals"]}
+        if len(images) != 5 or not {"blocked", "stale_target", "stale_capture"} <= codes:
+            raise ValueError("Incomplete desktop screenshots or refusal evidence")
     if len(images) < 2 or len(images) != len(step["captures"]) or not step["actions"]:
         raise ValueError("Incomplete screenshots or action trace")
 
@@ -82,7 +91,7 @@ def run_step(root, steps, name, command, timeout):
     with (root / step["log"]).open("x") as log:
         failure = execute(command, log, timeout)
         try:
-            if name in CASES:
+            if name in CASES or name == "desktop":
                 index_case(root, step)
             if name == "video" and not failure:
                 if not (root / "checkpoints.mp4").stat().st_size:
@@ -98,11 +107,15 @@ def run_step(root, steps, name, command, timeout):
     return step["passed"]
 
 
-def run(root, steps, strata, video):
-    if not run_step(root, steps, "build", BUILD, 900):
+def run(root, steps, strata, video, desktop):
+    build = BUILD + ["--bin", "kylver-settings"] if desktop else BUILD
+    if not run_step(root, steps, "build", build, 900):
         return False
-    for case in CASES:
-        command = [sys.executable, "-I", "-B", DEMO, f"--{case}", f"--strata={strata}",
+    cases = {case: [DEMO, f"--{case}"] for case in CASES}
+    if desktop:
+        cases["desktop"] = [DESKTOP]
+    for case, script in cases.items():
+        command = [sys.executable, "-I", "-B", *script, f"--strata={strata}",
                    f"--output-dir={root / case}"]
         if not run_step(root, steps, case, command, 120):
             return False
@@ -121,6 +134,8 @@ def report(root, steps, passed, rerun):
         if "trace" in step:
             lines.append(f"  {step['trace']}")
             lines.append(f"  Action trace lines {step['actions']}")
+            for refusal in step["refusals"]:
+                lines.append(f"  Refused at trace line {refusal['line']} with {refusal['code']}")
             for image, capture in zip(step["screenshots"], step["captures"]):
                 marks = " with control map" if capture["control_map"] else ""
                 lines.append(f"  {image} at trace line {capture['line']}{marks}")
@@ -135,9 +150,10 @@ def report(root, steps, passed, rerun):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="Run Strata QA in three private sessions.")
+    parser = argparse.ArgumentParser(description="Run Strata QA in fresh private sessions.")
     parser.add_argument("--strata", default="strata", help="Strata executable name or path")
     parser.add_argument("--output-dir", type=Path, default=Path(os.getenv("CARGO_TARGET_DIR", "target")))
+    parser.add_argument("--desktop", action="store_true", help="Also check focus across Strata, Firefox and Settings")
     parser.add_argument("--video", action="store_true", help="Use FFmpeg to show two seconds per screenshot")
     options = parser.parse_args(argv)
     options.output_dir.mkdir(parents=True, exist_ok=True)
@@ -146,10 +162,12 @@ def main(argv=None):
     strata = shutil.which(options.strata)
     executable = Path(strata).resolve() if strata else options.strata
     rerun = ["mise", "run", "qa-strata", "--", f"--strata={executable}", f"--output-dir={root.parent}"]
+    if options.desktop:
+        rerun.append("--desktop")
     if options.video:
         rerun.append("--video")
     steps = []
-    passed = run(root, steps, executable, options.video)
+    passed = run(root, steps, executable, options.video, options.desktop)
     report(root, steps, passed, rerun)
     return 0 if passed else 1
 

@@ -176,10 +176,13 @@ Run the three checks together without opening a preview. Each case gets a fresh 
 
 ```sh
 mise run qa-strata
+mise run qa-strata -- --desktop --video
 mise run qa-strata -- --video --strata /absolute/path/to/strata --output-dir /path/to/runs
 ```
 
-The runner prints the owner-only `strata-qa-*` directory. Read `summary.txt` or parse `report.json`, then inspect the logs, JSONL traces and PNGs for the overlay, rename and creation cases. With `--video`, `checkpoints.mp4` shows each saved screenshot for two seconds. It omits activity between captures. Use trace timestamps for timing.
+Add `--desktop` to run the [shared desktop demo](#switch-between-private-applications) as a fourth case. This requires `/usr/bin/firefox` and builds Settings. Five more screenshots show Strata and Firefox. The trace records Settings focus and keyboard ownership.
+
+The runner prints the owner-only `strata-qa-*` directory. Read `summary.txt` or parse `report.json` for the case logs, PNGs, JSONL trace lines for actions and refusal codes, and a command to rerun the same cases in fresh sessions. The runner stops at the first failure and retains partial evidence. With `--video`, FFmpeg creates `checkpoints.mp4` showing each saved screenshot for two seconds. The reel omits activity between captures. Use trace timestamps for timing.
 
 ## Operate a Wayland application
 
