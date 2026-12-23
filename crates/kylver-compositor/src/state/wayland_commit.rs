@@ -68,6 +68,13 @@ fn popup_geometry_changed(surface: &WlSurface) -> bool {
 #[derive(Default)]
 struct XdgBufferAttached(Cell<bool>);
 
+pub(crate) fn awaiting_first_buffer(surface: &WlSurface) -> bool {
+    with_states(surface, |states| {
+        states.data_map.get::<XdgToplevelSurfaceData>().is_some()
+            && states.data_map.get::<XdgBufferAttached>().is_none()
+    })
+}
+
 fn xdg_mapping_changed(states: &SurfaceData, kind: PendingBufferCommitKind) -> bool {
     let attached = match kind {
         PendingBufferCommitKind::NewBuffer => true,

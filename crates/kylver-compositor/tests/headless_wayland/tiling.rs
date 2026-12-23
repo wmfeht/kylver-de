@@ -247,3 +247,31 @@ fn headless_clock_cannot_step_realtime_host() {
     let harness = TestHarness::start(Size::new(1000, 600));
     assert_eq!(harness.handle.advance_animations(16).expect("step"), None);
 }
+
+#[test]
+fn headless_clock_distinguishes_first_buffer_from_unmapped_windows() {
+    use kylver_compositor::backend::headless::WindowSample;
+
+    let harness = TestHarness::start_virtual(Size::new(1000, 600));
+    let handle = &harness.handle;
+    let mut session = harness.connect();
+    let window = session.create(1);
+    session.wait(|s| s.windows[&1].last_size.is_some());
+    let id = handle.window_poses().expect("poses")[0].id;
+    let sample = || handle.poll_window_frame(id).expect("sample");
+    assert_eq!(sample(), Some(WindowSample::Pending));
+    assert_eq!(handle.sample_window(id).expect("frame"), None);
+
+    window.ack_and_attach(&mut session.state);
+    session.sync("first frame");
+    let frame = handle.sample_window(id).expect("frame").expect("mapped");
+    assert_eq!(sample(), Some(WindowSample::Frame(frame)));
+
+    window.surface.attach(None, 0, 0);
+    window.surface.commit();
+    session.sync("unmap");
+    assert_eq!(sample(), None);
+    window.destroy();
+    session.sync("destroy");
+    assert_eq!(sample(), None);
+}
