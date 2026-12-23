@@ -1,0 +1,14 @@
+{"version":1,"scenario":"restore-floating-window","host":"isolated","backend":"headless"}
+{"remember":{"window":{"app_id":"org.kylver.Fixture1"}},"as":"editor"}
+{"window":{"ref":"editor","action":"focus"}}
+{"settle":{"timeout_ms":5000}}
+{"expect":{"window":{"ref":"editor","focused":true,"floating":false}},"message":"The tiled editor has focus"}
+{"window":{"ref":"editor","action":"toggle_float"}}
+{"settle":{"timeout_ms":5000}}
+{"expect":{"window":{"ref":"editor","floating":true,"bounds_match":true}},"message":"The editor reached its floating bounds"}
+{"window":{"ref":"editor","action":"stash"}}
+{"settle":{"timeout_ms":5000}}
+{"expect":{"window":{"ref":"editor","focused":false,"stashed":true}},"message":"The stashed editor lost focus"}
+{"window":{"ref":"editor","action":"unstash"}}
+{"settle":{"timeout_ms":5000}}
+{"expect":{"window":{"ref":"editor","focused":true,"stashed":false,"floating":true,"bounds_match":true}},"message":"The same floating editor returned with focus"}

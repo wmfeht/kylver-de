@@ -1,0 +1,8 @@
+{"version":1,"scenario":"switch-workspace","host":"isolated","backend":"headless","variants":[{"id":"virtual","clients":3,"timing":"virtual"},{"id":"realtime","clients":2,"timing":"realtime"}]}
+{"remember":{"output":0},"as":"screen"}
+{"settle":{"timeout_ms":5000}}
+{"expect":{"output":{"ref":"screen","workspace":1}},"message":"Each fresh desktop starts on workspace one"}
+{"desktop":{"action":"switch_workspace","output":"screen","workspace":2}}
+{"settle":{"timeout_ms":5000}}
+{"expect":{"settled":true},"message":"The workspace transition settled"}
+{"expect":{"output":{"ref":"screen","workspace":2}},"message":"The same output switched to workspace two"}
