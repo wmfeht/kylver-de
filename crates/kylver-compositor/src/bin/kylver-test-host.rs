@@ -135,7 +135,9 @@ fn serve<'a>(
             Ok(Some(Request::StopRecording { stop_recording })) => {
                 if stop_recording
                     && let Some(worker) = recording.take()
-                    && let Ok(frames) = worker.finish()
+                    && let Ok(frames) = worker
+                        .finish()
+                        .inspect_err(|reason| eprintln!("Recording failed: {reason}"))
                 {
                     write_frame(
                         &mut output,

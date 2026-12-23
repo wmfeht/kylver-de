@@ -9,11 +9,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, ensure};
-use image::{
-    RgbaImage,
-    imageops::{self, FilterType},
-};
+use anyhow::{Result, ensure};
+use image::RgbaImage;
 use kylver_compositor::{HeadlessHandle, backend::headless::RecordingFrame};
 
 use encoder::Encoder;
@@ -25,9 +22,11 @@ const FPS: u32 = 10;
 const PERIOD: Duration = Duration::from_millis(1000 / FPS as u64);
 const MAX_FRAMES: u32 = 300 * FPS;
 
+type RecordingResult = Result<u32, &'static str>;
+
 pub(super) struct Recording<'a> {
     stop: mpsc::Sender<()>,
-    worker: ScopedJoinHandle<'a, Result<u32>>,
+    worker: ScopedJoinHandle<'a, RecordingResult>,
 }
 
 impl<'a> Recording<'a> {
@@ -50,41 +49,51 @@ impl<'a> Recording<'a> {
         Ok(Self { stop, worker })
     }
 
-    pub(super) fn finish(self) -> Result<u32> {
+    pub(super) fn finish(self) -> RecordingResult {
         let _ = self.stop.send(());
-        self.worker
-            .join()
-            .map_err(|_| anyhow::anyhow!("recording worker failed"))?
+        self.worker.join().map_err(|_| "worker failed")?
     }
 }
 
-fn composite_over_black(pixels: &mut RgbaImage) {
-    for pixel in pixels.as_chunks_mut::<4>().0 {
-        let alpha = u16::from(pixel[3]);
-        if alpha != 255 {
-            for channel in &mut pixel[..3] {
-                *channel = ((u16::from(*channel) * alpha + 127) / 255) as u8;
-            }
-            pixel[3] = 255;
+fn over_black(mut pixel: [u8; 4]) -> [u8; 4] {
+    let alpha = u16::from(pixel[3]);
+    if alpha != 255 {
+        for channel in &mut pixel[..3] {
+            *channel = ((u16::from(*channel) * alpha + 127) / 255) as u8;
         }
+        pixel[3] = 255;
     }
+    pixel
+}
+
+fn nearest(index: usize, source: usize, target: usize) -> usize {
+    (index * 2 + 1) * source / (target * 2)
 }
 
 fn render(canvas: &mut RgbaImage, frame: RecordingFrame) {
-    canvas.as_chunks_mut::<4>().0.fill(BLACK);
-    if let RecordingFrame::Pixels(pixels) = frame {
-        let scale = (f64::from(WIDTH) / f64::from(pixels.width()))
-            .min(f64::from(HEIGHT) / f64::from(pixels.height()));
-        let width = (f64::from(pixels.width()) * scale).round().max(1.) as u32;
-        let height = (f64::from(pixels.height()) * scale).round().max(1.) as u32;
-        let mut resized = imageops::resize(&pixels, width, height, FilterType::Nearest);
-        composite_over_black(&mut resized);
-        imageops::replace(
-            canvas,
-            &resized,
-            i64::from((WIDTH - width) / 2),
-            i64::from((HEIGHT - height) / 2),
-        );
+    let destination = canvas.as_chunks_mut::<4>().0;
+    destination.fill(BLACK);
+    let RecordingFrame::Pixels(pixels) = frame else {
+        return;
+    };
+    if pixels.width() == 0 || pixels.height() == 0 {
+        return;
+    }
+    let scale = (f64::from(WIDTH) / f64::from(pixels.width()))
+        .min(f64::from(HEIGHT) / f64::from(pixels.height()));
+    let width = (f64::from(pixels.width()) * scale).round().max(1.) as usize;
+    let height = (f64::from(pixels.height()) * scale).round().max(1.) as usize;
+
+    let x = (WIDTH as usize - width) / 2;
+    let y = (HEIGHT as usize - height) / 2;
+    // Fuse nearest-neighbor scaling and alpha composition to stay within the debug frame budget.
+    let rows = destination.as_chunks_mut::<{ WIDTH as usize }>().0;
+    let source = pixels.as_chunks::<4>().0;
+    for (i, row) in rows[y..y + height].iter_mut().enumerate() {
+        let first = nearest(i, pixels.height() as usize, height) * pixels.width() as usize;
+        for (j, target) in row[x..x + width].iter_mut().enumerate() {
+            *target = over_black(source[first + nearest(j, pixels.width() as usize, width)]);
+        }
     }
 }
 
@@ -93,29 +102,32 @@ fn record(
     mut frame: RecordingFrame,
     stop: mpsc::Receiver<()>,
     sample: impl Fn() -> Result<RecordingFrame>,
-) -> Result<u32> {
+) -> RecordingResult {
     let start = Instant::now();
     let mut canvas = RgbaImage::new(WIDTH, HEIGHT);
     let mut count = 0;
     loop {
-        ensure!(count < MAX_FRAMES, "recording exceeded 300 seconds");
+        if count >= MAX_FRAMES {
+            return Err("exceeded 300 seconds");
+        }
         render(&mut canvas, frame);
-        encoder.write(canvas.as_raw())?;
+        encoder
+            .write(canvas.as_raw())
+            .map_err(|_| "encoder write failed")?;
         count += 1;
         let next = start + PERIOD * count;
         let remaining = next.saturating_duration_since(Instant::now());
-        match stop.recv_timeout(remaining) {
-            Err(RecvTimeoutError::Timeout) => {
-                ensure!(
-                    next.elapsed() < Duration::from_secs(1),
-                    "video capture fell behind"
-                );
-                frame = sample().context("sample window")?;
-            }
-            _ => break,
+        let Err(RecvTimeoutError::Timeout) = stop.recv_timeout(remaining) else {
+            break;
+        };
+        if next.elapsed() >= Duration::from_secs(1) {
+            return Err("video capture fell behind");
         }
+        frame = sample().map_err(|_| "window sampling failed")?;
     }
-    encoder.finish()?;
+    encoder
+        .finish()
+        .map_err(|_| "encoder finalization failed")?;
     Ok(count)
 }
 
@@ -138,6 +150,20 @@ mod tests {
             let x = (2 * i as u32 + 1) * WIDTH / 8;
             assert_eq!(canvas[(x, HEIGHT / 2)].0, [red, 0, 0, 255]);
         }
+    }
+
+    #[test]
+    fn recording_downsamples_at_pixel_centers_and_letterboxes() {
+        let mut canvas = RgbaImage::new(WIDTH, HEIGHT);
+        let mut pixels = RgbaImage::new(WIDTH * 2, HEIGHT);
+        pixels[(0, 0)] = image::Rgba([255; 4]);
+        pixels[(1, 1)] = image::Rgba([255, 0, 0, 128]);
+        pixels[(WIDTH * 2 - 1, HEIGHT - 1)] = image::Rgba([0, 255, 0, 255]);
+        render(&mut canvas, RecordingFrame::Pixels(pixels));
+        assert_eq!(canvas[(0, 134)].0, BLACK);
+        assert_eq!(canvas[(0, 135)].0, [128, 0, 0, 255]);
+        assert_eq!(canvas[(959, 404)].0, [0, 255, 0, 255]);
+        assert_eq!(canvas[(959, 405)].0, BLACK);
     }
 
     #[test]
