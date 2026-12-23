@@ -99,6 +99,7 @@ impl Isolated {
         }))).collect::<Result<Vec<_>, Code>>()?;
         let windows: Vec<_> = snapshot.windows.iter().map(|w|json!({
             "ref":self.window(w.id),"app_id":w.app_id,"workspace":w.workspace_id,"floating":w.floating,"stashed":w.stashed,
+            "output":snapshot.outputs.iter().position(|o|o.name == w.output_name).map(|index| &outputs[index]["ref"]),
             "bounds_logical":w.geometry,"focused":w.focused,
             "desired_bounds_logical":w.desired_bounds_logical,"visual_bounds_logical":w.visual_bounds_logical,
             "settling":w.settling,"modal_parent":w.modal_parent.map(|id| self.window(id))
