@@ -34,12 +34,12 @@ mod target;
 pub(super) enum HeadlessControl {
     KeyChord(KeyChord),
     KeyEvent(u32, KeyState),
-    ClickWindowPixel {
+    WindowPointer {
         window: WindowId,
         revision: u64,
         dry_run: bool,
         frame_id: u64,
-        point: [u32; 2],
+        gesture: click::Gesture,
         reply: mpsc::Sender<Option<bool>>,
     },
     TargetKeys {
@@ -387,16 +387,16 @@ impl LoopData {
             HeadlessControl::KeyEvent(evdev_code, key_state) => {
                 self.key_event(evdev_code, key_state);
             }
-            HeadlessControl::ClickWindowPixel {
+            HeadlessControl::WindowPointer {
                 window,
                 revision,
                 dry_run,
                 frame_id,
-                point,
+                gesture,
                 reply,
             } => {
                 let _ =
-                    reply.send(self.click_window_pixel(window, revision, dry_run, frame_id, point));
+                    reply.send(self.window_pointer(window, revision, dry_run, frame_id, gesture));
             }
             HeadlessControl::TargetKeys {
                 window,

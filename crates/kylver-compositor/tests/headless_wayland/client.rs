@@ -21,6 +21,9 @@ fn on_wl_registry(
             "wl_compositor" => {
                 state.compositor = Some(registry.bind(name, version.min(6), qh, ()));
             }
+            "wl_subcompositor" => {
+                state.subcompositor = Some(registry.bind(name, version.min(1), qh, ()));
+            }
             "wl_shm" => {
                 state.shm = Some(registry.bind(name, version.min(1), qh, ()));
             }
@@ -110,6 +113,8 @@ fn on_zxdg_toplevel_decoration_v1(
 }
 
 wayland_client::delegate_noop!(TestClient: ignore wl_compositor::WlCompositor);
+wayland_client::delegate_noop!(TestClient: ignore wl_subcompositor::WlSubcompositor);
+wayland_client::delegate_noop!(TestClient: ignore wl_subsurface::WlSubsurface);
 wayland_client::delegate_noop!(TestClient: ignore wl_region::WlRegion);
 wayland_client::delegate_noop!(TestClient: ignore wl_surface::WlSurface);
 wayland_client::delegate_noop!(TestClient: ignore wl_shm::WlShm);
@@ -170,6 +175,7 @@ fn on_wl_pointer(state: &mut TestClient, event: wl_pointer::Event) {
             state.pointer_buttons.push((button, btn_state));
             if btn_state == wl_pointer::ButtonState::Pressed {
                 state.last_button_press_serial = Some(serial);
+                state.pointer_press_local = state.last_pointer_local;
             }
         }
         wl_pointer::Event::Motion {
@@ -180,6 +186,10 @@ fn on_wl_pointer(state: &mut TestClient, event: wl_pointer::Event) {
             state.pointer_motion_count += 1;
             state.last_pointer_local = Some((surface_x, surface_y));
         }
+        wl_pointer::Event::AxisDiscrete {
+            axis: WEnum::Value(axis),
+            discrete,
+        } => state.pointer_steps.push((axis, discrete)),
         wl_pointer::Event::Axis {
             axis: WEnum::Value(axis),
             value,
