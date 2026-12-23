@@ -97,6 +97,7 @@ impl Isolated {
     ) -> Result<Delivery, Code> {
         use WindowAction::*;
         let deadline = Instant::now() + Duration::from_secs(2);
+        let dialog = self.check_group(s, deadline)?;
         let target = match cmd {
             Focus { window }
             | Close { window }
@@ -107,18 +108,17 @@ impl Isolated {
             | MoveOutput { window, .. } => window,
         };
         let id = self.refs.resolve_window(&self.id, target)?;
-        let window = s
-            .windows
-            .iter()
-            .find(|w| w.id == id)
-            .ok_or(Code::StaleTarget)?;
-        let dialog = self.check_group(s, deadline)?;
         if self.apps.len() > 1 && !self.fixtures.contains(&id) {
             self.bound_application(s, id, dialog.as_ref(), deadline)?;
             if dialog.is_some_and(|d| d.leaf == id) && !matches!(cmd, Focus { .. } | Close { .. }) {
                 return Err(Code::Blocked);
             }
         }
+        let window = s
+            .windows
+            .iter()
+            .find(|w| w.id == id)
+            .ok_or(Code::StaleTarget)?;
         let request = match cmd {
             Focus { .. } if window.stashed => return Err(Code::Blocked),
             Focus { .. } => ControlRequest::WindowFocus { id },

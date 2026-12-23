@@ -132,6 +132,9 @@ fn select(session: &mut Session, dialog: &Value) -> Value {
 
 fn verify_closed(session: &mut Session, dialog: &Value, capture: &Value) {
     refused(session, manage(dialog, "focus", "closed-focus"), "denied");
+    let mut relocation = manage(dialog, "move_workspace", "closed-move");
+    relocation["workspace"] = json!(2);
+    refused(session, relocation, "denied");
     refused(
         session,
         input("closed", dialog, json!([{"text":"old"}])),
