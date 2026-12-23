@@ -134,3 +134,31 @@ fn panel_validation_enforces_redaction_and_finite_bounds_before_transport() {
         assert_eq!(tree.validate(&panel.scene), Err(ErrorCode::InvalidArgument));
     }
 }
+
+#[cfg(debug_assertions)]
+#[test]
+fn launcher_projection_keeps_only_option_geometry_and_selection() {
+    let mut panel = sample();
+    let mut option = panel.tree.nodes[0].clone();
+    option.role = "option".into();
+    option.states.push(ControlState::Selected);
+    option.node = 23;
+    option.depth = 3;
+    panel.tree.nodes.push(option.clone());
+    option.node = 24;
+    option.role = "gridcell".into();
+    option.name = None;
+    option.name_status = NameStatus::Redacted;
+    option.actions.clear();
+    panel.tree.nodes.push(option);
+    panel.tree.restrict_to_launcher();
+    panel.tree.validate(&panel.scene).expect("valid");
+    assert_eq!(panel.tree.nodes.len(), 1);
+    let row = &panel.tree.nodes[0];
+    assert_eq!(row.states, [ControlState::Selected]);
+    assert_eq!(row.name_status, NameStatus::Missing);
+    assert!(row.actions.is_empty() && row.name.is_none());
+    assert_eq!(row.depth, 1);
+    let frame = serde_json::to_value(ObservedLauncher { launcher: panel }).expect("frame");
+    assert!(serde_json::from_value::<ObservedPanel>(frame).is_err());
+}
