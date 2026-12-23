@@ -16,7 +16,7 @@
     (`wl_output`), clipboard (`wl_data_device`), and IME (`text-input-v3`).
   </description>
 
-  <interface name="kylver_shell_manager_v1" version="16">
+  <interface name="kylver_shell_manager_v1" version="17">
     <description summary="privileged manager global for Kylver shell panels and control">
       Bound exclusively by the trusted `kylver-shell` process to register shell
       panels, issue compositor workspace/layout/window actions, receive live
@@ -592,6 +592,19 @@
         ask to include changes to bounds, focus and input routing for the
         same focused native window in at most eight reads over ten seconds.
         A decision for a fixed snapshot cannot authorize updates.
+      </description>
+      <arg name="wl_surface_id" type="uint" summary="protocol object ID of the output's status bar surface"/>
+      <arg name="client" type="fd" summary="accepted local stream for caller identification only"/>
+      <arg name="decision" type="fd" summary="one endpoint of an anonymous Unix stream socket pair"/>
+    </event>
+
+    <event name="request_launcher_consent" since="17">
+      <description summary="request protected consent for launcher selection updates">
+        Use the caller identification, decision stream and expiry rules of
+        request_panel_consent. The bar identifies the output only. Ask for
+        selection, visible option geometry and input routing for the same
+        visible launcher in at most eight reads over ten seconds. Exclude
+        names, search text, images and actions.
       </description>
       <arg name="wl_surface_id" type="uint" summary="protocol object ID of the output's status bar surface"/>
       <arg name="client" type="fd" summary="accepted local stream for caller identification only"/>

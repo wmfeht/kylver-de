@@ -35,6 +35,14 @@ impl LuauModalSurface {
                 ),
                 format!("Allow for {PANEL_READ_SECONDS} seconds"),
             ),
+            #[cfg(debug_assertions)]
+            ConsentPurpose::Launcher { output } => (
+                format!("Share launcher selection updates on {output}?"),
+                format!(
+                    "Share visible option positions, sizes, selection and input routing. Allow up to {PANEL_READ_LIMIT} reads in {PANEL_READ_SECONDS} seconds. No names, search text, images or actions."
+                ),
+                format!("Allow for {PANEL_READ_SECONDS} seconds"),
+            ),
             ConsentPurpose::StatusBar { output } => (
                 format!("Share the status bar on {output}?"),
                 format!(

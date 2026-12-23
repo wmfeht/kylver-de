@@ -50,6 +50,10 @@ pub enum ConsentPurpose {
     FocusedWindowUpdates {
         output: String,
     },
+    #[cfg(debug_assertions)]
+    Launcher {
+        output: String,
+    },
 }
 
 impl ConsentPurpose {
@@ -58,7 +62,9 @@ impl ConsentPurpose {
             Self::Audio => TTL,
             Self::StatusBar { .. } => PANEL_TTL,
             #[cfg(debug_assertions)]
-            Self::FocusedWindow { .. } | Self::FocusedWindowUpdates { .. } => PANEL_TTL,
+            Self::FocusedWindow { .. }
+            | Self::FocusedWindowUpdates { .. }
+            | Self::Launcher { .. } => PANEL_TTL,
         }
     }
 }
@@ -103,6 +109,14 @@ impl ConsentPrompt {
         Self::for_output(socket, output, |output| {
             ConsentPurpose::FocusedWindowUpdates { output }
         })
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn launcher_for_client(
+        socket: &UnixStream,
+        output: &str,
+    ) -> Option<(Self, oneshot::Receiver<bool>)> {
+        Self::for_output(socket, output, |output| ConsentPurpose::Launcher { output })
     }
 
     fn for_output(
