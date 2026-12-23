@@ -22,7 +22,7 @@ impl LuauModalSurface {
             ConsentPurpose::StatusBar { output } => (
                 format!("Share the status bar on {output}?"),
                 format!(
-                    "Allow up to {PANEL_READ_LIMIT} reads in {PANEL_READ_SECONDS} seconds from one frame. This includes potentially private labels, control states and geometry. No actions or screenshots."
+                    "Allow up to {PANEL_READ_LIMIT} reads in {PANEL_READ_SECONDS} seconds, including updates. Reads may reveal private labels, control states and geometry. No actions or screenshots."
                 ),
                 format!("Allow for {PANEL_READ_SECONDS} seconds"),
             ),

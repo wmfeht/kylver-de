@@ -9,8 +9,8 @@ use kylver_protocol::{
     wayland::{
         command::seal_args,
         server::kylver_shell_manager_v1::{
-            EVT_OBSERVE_PANEL_SINCE, EVT_REQUEST_PANEL_CONSENT_SINCE, EVT_SHELL_COMMAND_FD_SINCE,
-            Event, KylverShellManagerV1, PanelRole,
+            EVT_OBSERVE_PANEL_SINCE, EVT_REQUEST_PANEL_UPDATES_CONSENT_SINCE,
+            EVT_SHELL_COMMAND_FD_SINCE, Event, KylverShellManagerV1, PanelRole,
         },
     },
 };
@@ -69,7 +69,7 @@ impl ShellProtocolState {
         &self,
         panel: &ShellPanelRecord,
     ) -> Option<&KylverShellManagerV1> {
-        self.panel_manager(panel, EVT_REQUEST_PANEL_CONSENT_SINCE)
+        self.panel_manager(panel, EVT_REQUEST_PANEL_UPDATES_CONSENT_SINCE)
             .filter(|_| panel.role == PanelRole::Bar)
     }
 
@@ -83,7 +83,7 @@ impl ShellProtocolState {
             return false;
         };
         manager
-            .send_event(Event::RequestPanelConsent {
+            .send_event(Event::RequestPanelUpdatesConsent {
                 wl_surface_id: panel.surface.id().protocol_id(),
                 client,
                 decision,

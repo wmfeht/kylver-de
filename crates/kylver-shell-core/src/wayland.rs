@@ -632,7 +632,7 @@ impl Dispatch<KylverShellManagerV1, ()> for WaylandShellState {
             } => {
                 state.observe_panel(manager, conn, wl_surface_id, reply);
             }
-            kylver_shell_manager_v1::Event::RequestPanelConsent {
+            kylver_shell_manager_v1::Event::RequestPanelUpdatesConsent {
                 wl_surface_id,
                 client,
                 decision,

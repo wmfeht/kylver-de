@@ -9,11 +9,18 @@ use rustix::net::{SendFlags, send};
 
 use super::{HostRuntime, HostTransport, MountedPanel, SurfaceKey, panels::guard_panel_call};
 
+#[derive(PartialEq)]
+enum Frame {
+    WaitingForPrior { slot: u32, seq: u32 },
+    Requested,
+    Submitted { slot: u32, seq: u32 },
+}
+
 pub(super) struct Observation {
     surface: SurfaceKey,
     reply: OwnedFd,
     pub(super) deadline: Instant,
-    frame: Option<(u32, u32)>,
+    frame: Frame,
 }
 
 impl Observation {
@@ -30,19 +37,42 @@ impl Observation {
     }
 
     pub(super) fn committed(&mut self, panel: &MountedPanel, slot: u32, seq: u32) {
-        if self.targets(panel) && self.frame.is_none() {
-            self.frame = Some((slot, seq));
+        if self.targets(panel) && self.needs_commit() {
+            self.frame = Frame::Submitted { slot, seq };
         }
     }
 
-    pub(super) fn submitted(&self) -> bool {
-        self.frame.is_some()
+    pub(super) fn needs_commit(&self) -> bool {
+        self.frame == Frame::Requested
     }
 
-    pub(super) fn deliver(self, panel: &MountedPanel, slot: u32, seq: u32) {
-        if self.frame != Some((slot, seq)) || !eligible(panel) || Instant::now() >= self.deadline {
-            return;
+    fn start(mut self, panel: &mut MountedPanel) -> Option<Self> {
+        guard_panel_call(&panel.panel_id, "observe_next_frame", || {
+            panel.driver.observe_next_frame(self.surface_id());
+        })?;
+        self.frame = Frame::Requested;
+        Some(self)
+    }
+
+    pub(super) fn acknowledged(
+        self,
+        panel: &mut MountedPanel,
+        slot: u32,
+        seq: u32,
+    ) -> Option<Self> {
+        if !eligible(panel) || Instant::now() >= self.deadline {
+            return None;
         }
+        if self.frame == (Frame::WaitingForPrior { slot, seq }) {
+            return self.start(panel);
+        }
+        if self.frame == (Frame::Submitted { slot, seq }) {
+            self.deliver(panel, seq);
+        }
+        None
+    }
+
+    fn deliver(self, panel: &MountedPanel, seq: u32) {
         let _ = guard_panel_call(&panel.panel_id, "panel_tree", || {
             let tree = panel.driver.panel_tree(self.surface_id(), seq)?;
             if tree.wl_surface_id != self.surface_id() || tree.frame_seq != seq {
@@ -98,17 +128,26 @@ impl<T: HostTransport> HostRuntime<T> {
             surface,
             reply,
             deadline,
-            frame: None,
+            frame: Frame::Requested,
         };
-        if panel.in_flight_seq.is_some() || !observation.targets(panel) || !eligible(panel) {
+        if !observation.targets(panel) || !eligible(panel) {
             return;
         }
-        if guard_panel_call(&panel.panel_id, "observe_next_frame", || {
-            panel.driver.observe_next_frame(observation.surface_id());
-        })
-        .is_some()
-        {
-            self.observation = Some(observation);
+        if let Some(seq) = panel.in_flight_seq {
+            if cfg!(debug_assertions)
+                && self.hub.sync().is_offline()
+                && panel.driver.spec().role == crate::surface::PanelRole::Bar
+            {
+                self.observation = Some(Observation {
+                    frame: Frame::WaitingForPrior {
+                        slot: panel.last_frame_slot,
+                        seq,
+                    },
+                    ..observation
+                });
+            }
+            return;
         }
+        self.observation = observation.start(panel);
     }
 }

@@ -21,7 +21,7 @@ struct Inspection {
 
 impl Inspection {
     fn new() -> Self {
-        let mut scene = Scene::with_version(13);
+        let mut scene = Scene::with_version(14);
         let modal = mount_panel(
             &scene.shell.2,
             &scene.shell.1.handle(),

@@ -1363,7 +1363,7 @@ fn agent_consent_panel_names_the_caller_and_scope_and_denies_on_enter_or_escape(
                 "status bar on DP-1",
                 "Local, unconfined",
                 "8 reads in 10 seconds",
-                "one frame",
+                "including updates",
                 "private labels",
                 "No actions or screenshots",
                 "15 seconds",

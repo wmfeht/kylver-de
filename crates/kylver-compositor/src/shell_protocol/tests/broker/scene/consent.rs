@@ -14,14 +14,15 @@ fn send(scene: &Scene, client: &UnixStream, decision: &UnixStream) -> bool {
 }
 
 #[test]
-fn panel_consent_routes_identity_and_decision_to_the_same_v13_bar_owner() {
-    let mut scene = Scene::with_version(13);
+fn panel_consent_routes_identity_and_decision_to_the_same_v14_bar_owner() {
+    let mut scene = Scene::with_version(14);
     let path = scene._dir.path().join("client");
     let listener = UnixListener::bind(&path).expect("listener");
     let _caller = UnixStream::connect(&path).expect("connect");
     let (client, _) = listener.accept().expect("accept");
     let (mut reader, decision) = UnixStream::pair().expect("pair");
     assert!(!send(&Scene::with_version(12), &client, &decision));
+    assert!(!send(&Scene::with_version(13), &client, &decision));
     assert!(send(&scene, &client, &decision));
     scene.pump_bar();
     let [(id, identity, channel)] = std::mem::take(&mut scene.shell.2.consents)
@@ -37,7 +38,7 @@ fn panel_consent_routes_identity_and_decision_to_the_same_v13_bar_owner() {
     assert_eq!(byte, [0]);
 
     let original = scene.state.shell.managers[0].1.clone();
-    let _replacement = connect_client(&mut scene.display, &mut scene.state, 13);
+    let _replacement = connect_client(&mut scene.display, &mut scene.state, 14);
     assert!(!send(&scene, &client, &decision));
     scene.state.shell.remove_manager(&original);
     assert!(!send(&scene, &client, &decision));
@@ -45,7 +46,7 @@ fn panel_consent_routes_identity_and_decision_to_the_same_v13_bar_owner() {
 
 #[test]
 fn panel_consent_rejects_hidden_protected_and_non_bar_panels() {
-    let mut scene = Scene::with_version(13);
+    let mut scene = Scene::with_version(14);
     let (client, decision) = UnixStream::pair().expect("pair");
     scene.panel_mut().role = ServerRole::Launcher;
     assert!(!send(&scene, &client, &decision));

@@ -211,6 +211,7 @@ impl<T: HostTransport> HostRuntime<T> {
         self.clear_hover(id);
         self.clear_panel_focus(id);
         if let Some(panel) = self.panels.remove(id) {
+            self.observation.take_if(|r| r.targets(&panel));
             if panel.driver.spec().role == PanelRole::Bar {
                 self.notify_bar_unmounted(&panel);
             }

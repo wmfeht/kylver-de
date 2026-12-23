@@ -198,7 +198,7 @@ fn revoked(mut peer: UnixStream) {
 #[cfg(debug_assertions)]
 #[test]
 fn broker_scene_panel_readiness_requires_a_committed_idle_bar_and_consent_manager() {
-    for version in [12, 13] {
+    for version in [12, 13, 14] {
         let mut scene = Scene::with_version(version);
         scene.server.enable_panel_consent_for_test();
         let _modal = mount_panel(
@@ -217,7 +217,7 @@ fn broker_scene_panel_readiness_requires_a_committed_idle_bar_and_consent_manage
         assert!(probe(&mut scene.server, &mut scene.state).is_empty());
 
         scene.commit_bar(1);
-        let expected = if version == 13 { READY } else { &[] };
+        let expected = if version == 14 { READY } else { &[] };
         assert_eq!(probe(&mut scene.server, &mut scene.state), expected);
         scene.state.track_renderer_buffers = true;
         scene.commit_bar(2);
