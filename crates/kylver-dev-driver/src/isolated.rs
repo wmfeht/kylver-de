@@ -25,10 +25,9 @@ use kylver_protocol::automation::{
     OutcomeStrength, Timing, VERSION,
 };
 use kylver_protocol::ipc::{CompositorSnapshot, ControlRequest, ControlResponse, send_request};
-use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::session::{App, images};
+use crate::session::{App, decode, images};
 
 type Response = std::result::Result<Value, Code>;
 
@@ -199,7 +198,7 @@ impl Isolated {
             std::thread::sleep(Duration::from_millis(10));
         }
         let before = session.map_clients(display.clone(), count, deadline)?;
-        if !apps.is_empty() {
+        if private_host {
             session.start_applications(apps, &display, before, deadline)?;
         }
         if record.is_some() {
@@ -368,23 +367,16 @@ impl Isolated {
         result
     }
 
-    fn inspect(&mut self, op: Op, mut args: Value) -> Response {
-        if let Some(value) = args
-            .as_object_mut()
-            .and_then(|a| a.remove("require_strength"))
-        {
-            let strength =
-                OutcomeStrength::deserialize(value).map_err(|_| Code::InvalidArgument)?;
-            if !OutcomeStrength::Committed.supports(strength) {
-                return Err(Code::Unsupported);
-            }
-        }
+    fn inspect(&mut self, op: Op, args: Value) -> Response {
+        use kylver_protocol::automation::command::Command;
         self.require("inspect")?;
-        if op == Op::UiWait {
-            return self.wait(args);
-        }
-        if args != json!({}) {
-            return Err(Code::Unsupported);
+        match decode(Environment::Isolated, op, &args)? {
+            Command::UiWait(wait) => return self.wait(wait),
+            Command::DesktopSnapshot(snapshot)
+                if snapshot.scope.is_none()
+                    && snapshot.max_items.is_none()
+                    && snapshot.changes_since.is_none() => {}
+            _ => return Err(Code::Unsupported),
         }
         let snapshot = self.snapshot()?;
         self.observation(&snapshot)

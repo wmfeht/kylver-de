@@ -28,7 +28,6 @@ struct Inspect {
 impl Session {
     pub(super) fn observe(&mut self, op: Op, args: Value) -> Response {
         match op {
-            Op::UiWait => self.wait(args),
             Op::UiFind => self.find(args),
             Op::DesktopSnapshot | Op::UiInspect => self.inspect(args),
             _ => Err(Code::Unsupported),

@@ -441,6 +441,24 @@ fn session_sequence_invalid_final_step_rejects_before_first_click() {
 }
 
 #[test]
+fn session_sequence_rejects_positional_preconditions_before_changing_audio() {
+    let mut client = Client::open(&["audio.inspect", "audio.set_muted"], false);
+    let device = client.audio();
+    let mut tail = mute_step(&device, false);
+    tail["preconditions"] = json!([true]);
+    let mut request = json!({"id":3,"op":"sequence","request_id":"malformed",
+        "steps":[mute_step(&device,true),tail]});
+    let rejected = client.send(request.clone());
+    assert_eq!(rejected["error"]["code"], "invalid_argument", "{rejected}");
+    assert_eq!(rejected["completed"], json!([]));
+    assert_eq!(rejected["delivered"], false);
+    assert_eq!(client.send(request.clone()), rejected);
+    request["steps"][1]["preconditions"] = json!({"still_default":true});
+    assert_eq!(client.send(request)["error"]["code"], "request_conflict");
+    assert_eq!(client.audio(), device);
+}
+
+#[test]
 fn session_sequence_panel_change_stops_before_audio_and_replays_prefix() {
     let mut client = Client::open(&["inspect", "foreground_input", "audio.set_muted"], false);
     let device = client.audio();

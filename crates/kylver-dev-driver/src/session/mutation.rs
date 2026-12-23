@@ -98,13 +98,17 @@ impl Session {
     }
 
     fn run_mutation(&mut self, op: Op, mut args: Value) -> Result<Reply, Code> {
-        Self::check_strength(&mut args)?;
+        // Keep driver diagnostics for invalid steps and slider values before delivery.
+        let validation = Self::decode(op, &mut args).map(|_| ());
         if op == Op::Sequence {
-            return self.sequence(args);
+            return self.sequence(args, validation);
         }
         let command =
             Mutation::deserialize(self.resolve_mark(args)?).map_err(|_| Code::InvalidArgument)?;
-        let mut result = reply(Value::Null, self.deliver(op, &command));
+        let mut result = reply(
+            Value::Null,
+            validation.and_then(|()| self.deliver(op, &command)),
+        );
         if let Some(error) = &mut result.error
             && error.code == Code::InvalidArgument
             && op == Op::UiAct

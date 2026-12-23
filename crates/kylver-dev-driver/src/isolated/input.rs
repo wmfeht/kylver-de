@@ -8,7 +8,7 @@ use std::process::Child;
 use std::time::{Duration, Instant};
 
 use kylver_protocol::automation::{
-    Environment, OutcomeStrength, Request, TargetRef,
+    Environment, TargetRef,
     command::{After, Command, Event, Input, KeyAction, Modifier, Mutation, Recipient, Route},
     read_frame, write_frame,
 };
@@ -96,13 +96,9 @@ fn taps(events: &[Event]) -> Result<Vec<Tap>, Code> {
 }
 
 fn decode(args: &Value) -> Result<Mutation<Input>, Code> {
-    let request = Request {
-        id: 0.into(),
-        op: Op::InputPerform,
-        args: args.as_object().ok_or(Code::InvalidArgument)?.clone(),
-    };
-    let typed = request.decode(Environment::Isolated, OutcomeStrength::Accepted)?;
-    let Command::InputPerform(cmd) = typed.command else {
+    let Command::InputPerform(cmd) =
+        crate::session::decode(Environment::Isolated, Op::InputPerform, args)?
+    else {
         return Err(Code::InvalidArgument);
     };
     if cmd.operation.route == Some(Route::Compositor)

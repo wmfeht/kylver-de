@@ -4,9 +4,7 @@ use std::io::BufRead;
 use std::time::{Duration, Instant};
 
 use image::RgbaImage;
-use kylver_protocol::automation::{
-    Environment, OutcomeStrength, Request, command::Command, read_frame,
-};
+use kylver_protocol::automation::{Environment, command::Command, read_frame};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -59,14 +57,8 @@ impl Isolated {
     pub(crate) fn image(&mut self, op: Op, args: Value) -> Result<Value, Failure> {
         self.require("inspect")?;
         self.require("capture")?;
-        let request = Request {
-            id: 0.into(),
-            op,
-            args: args.as_object().ok_or(Code::InvalidArgument)?.clone(),
-        };
-        let typed = request.decode(Environment::Isolated, OutcomeStrength::Committed)?;
-        let options = match typed.command {
-            Command::ImageRead(_) => return self.images.read(args).map_err(Into::into),
+        let options = match crate::session::decode(Environment::Isolated, op, &args)? {
+            Command::ImageRead(request) => return self.images.read(request).map_err(Into::into),
             Command::UiScreenshot(opts) => opts,
             _ => return Err(Code::Unsupported.into()),
         };

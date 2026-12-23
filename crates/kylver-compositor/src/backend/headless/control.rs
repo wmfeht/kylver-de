@@ -29,7 +29,10 @@ use crate::{
 };
 
 mod click;
+mod relocate;
 mod target;
+
+pub use relocate::Relocation;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum WindowSample {
@@ -59,6 +62,13 @@ pub(super) enum HeadlessControl {
         revision: u64,
         dry_run: bool,
         keys: Vec<(u32, Option<Modifier>)>,
+        reply: mpsc::Sender<bool>,
+    },
+    Relocate {
+        window: WindowId,
+        revision: u64,
+        destination: Relocation,
+        dry_run: bool,
         reply: mpsc::Sender<bool>,
     },
     Advance {
@@ -434,6 +444,15 @@ impl LoopData {
                 reply,
             } => {
                 let _ = reply.send(self.target_keys(window, revision, dry_run, &keys));
+            }
+            HeadlessControl::Relocate {
+                window,
+                revision,
+                destination,
+                dry_run,
+                reply,
+            } => {
+                let _ = reply.send(self.relocate_window(window, revision, destination, dry_run));
             }
             HeadlessControl::Advance { ms, reply } => {
                 let _ = reply.send(self.advance_animations(ms));
