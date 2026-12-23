@@ -2,7 +2,7 @@
 
 mod sequence;
 
-use super::{Code, History, Op, Reply, Response, Session, json, reply};
+use super::{Code, History, Op, OutcomeStrength, Reply, Response, Session, json, reply};
 use crate::desktop::slider::Adjustment;
 use kylver_protocol::automation::command::Desired;
 use rune::ElementInfo;
@@ -98,8 +98,15 @@ impl Session {
     }
 
     fn run_mutation(&mut self, op: Op, mut args: Value) -> Result<Reply, Code> {
-        // Keep driver diagnostics for invalid steps and slider values before delivery.
-        let validation = Self::decode(op, &mut args).map(|_| ());
+        if let Some(strength) = args.get("require_strength") {
+            OutcomeStrength::deserialize(strength).map_err(|_| Code::InvalidArgument)?;
+        }
+        // Only defer argument errors for invalid step and slider diagnostics.
+        let validation = match Self::decode(op, &mut args) {
+            Ok(_) => Ok(()),
+            Err(Code::InvalidArgument) => Err(Code::InvalidArgument),
+            Err(code) => return Err(code),
+        };
         if op == Op::Sequence {
             return self.sequence(args, validation);
         }

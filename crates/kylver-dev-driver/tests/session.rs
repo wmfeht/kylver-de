@@ -319,6 +319,27 @@ fn session_image_grants_and_native_zoom() {
 }
 
 #[test]
+fn session_strength_errors_precede_mark_and_sequence_resolution() {
+    let mut client = Client::open(&["capture", "semantic_act"], false);
+    for (strength, code) in [
+        ("presented", "unsupported"),
+        ("unknown", "invalid_argument"),
+        ("rendered_offline", "stale_capture"),
+    ] {
+        let reply = client.send(json!({
+            "id":2,"op":"ui.act","request_id":strength,"require_strength":strength,
+            "capture":"stale","mark":1,"action":"click"
+        }));
+        assert_eq!(reply["error"]["code"], code, "{reply}");
+    }
+    let rejected = client.send(json!({
+        "id":3,"op":"sequence","request_id":"sequence","require_strength":"presented","steps":[]
+    }));
+    assert_eq!(rejected["error"]["code"], "unsupported", "{rejected}");
+    assert_eq!(rejected["delivered"], false);
+}
+
+#[test]
 fn session_image_marks_are_scoped_and_never_replayed() {
     let mut client = Client::open(
         &["inspect", "semantic_act", "capture", "foreground_input"],
