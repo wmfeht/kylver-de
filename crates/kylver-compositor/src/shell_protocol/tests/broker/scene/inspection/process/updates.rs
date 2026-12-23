@@ -11,20 +11,11 @@ fn begin_refresh(demo: &mut Inspection, seq: u32) -> UnixDatagram {
     demo.scene.commit_bar(seq);
     demo.scene.poll();
     demo.scene.pump_bar();
-    let [(id, reply)] = std::mem::take(&mut demo.scene.shell.2.observations)
-        .try_into()
-        .expect("one fresh observation");
-    assert_eq!(id, demo.scene.bar_surface_id);
-    UnixDatagram::from(reply)
+    demo.take_observation()
 }
 
 fn finish_refresh(demo: &mut Inspection, socket: &UnixDatagram, seq: u32) {
-    demo.scene.commit_bar(seq);
-    let mut tree = demo.scene.tree(seq);
-    tree.semantic_revision = u64::from(seq);
-    tree.nodes = vec![button("Updated panel")];
-    socket.send(&observation::encode(&tree)).expect("new tree");
-    demo.scene.poll();
+    demo.send_frame(socket, seq, vec![button("Updated panel")]);
 }
 
 fn wait_through_refresh(cli: &mut Cli, demo: &mut Inspection, surface: &str) -> Value {
@@ -75,11 +66,16 @@ fn panel_process_wait_restarts_on_bar_change_and_stop_blocks_refresh() {
             assert_eq!(reply["frame_id"], stable["frame_id"]);
             assert_eq!(reply["semantic_revision"], 5);
         }
+        let deadline = Instant::now() + HANDSHAKE;
         let _pending = begin_refresh(demo, 6);
         cli.send(&json!({"id":9,"op":"ui.inspect","scope":surface}));
         cli.pending();
         demo.stop();
         refused(&cli.receive(&json!(9)));
+        assert!(
+            Instant::now() < deadline,
+            "STOP must interrupt the refresh before it expires"
+        );
         demo.scene.poll();
         assert!(!demo.scene.state.broker_activity);
     });
