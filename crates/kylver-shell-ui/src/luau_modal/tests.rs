@@ -1377,6 +1377,40 @@ fn agent_consent_window_distinguishes_updates_and_denies_on_enter_or_escape() {
 }
 
 #[cfg(debug_assertions)]
+#[test]
+fn agent_consent_launcher_names_the_caller_and_scope_and_denies_on_enter_or_escape() {
+    with_panel_client(|socket, caller| {
+        let active = ActiveModalState::new();
+        for key in [Key::Enter, Key::Escape] {
+            let (prompt, mut decision) =
+                kylver_services::ConsentPrompt::launcher_for_client(socket, "DP-1")
+                    .expect("launcher");
+            assert!(active.open_agent_consent(prompt));
+            let mut driver = consent_driver(&active);
+            let copy = consent_text(&driver);
+            for phrase in [
+                &caller,
+                "Share launcher selection updates on DP-1?",
+                "visible option positions, sizes, selection and input routing",
+                "8 reads in 10 seconds",
+                "No names, search text, images or actions",
+                "15 seconds",
+                "Deny",
+                "Allow for 10 seconds",
+            ] {
+                assert!(copy.contains(phrase), "{copy}");
+            }
+            driver.on_keyboard_enter();
+            assert!(driver.on_key(KeyEvent::from(key), true, false, &ShellDispatcher::noop()));
+            driver
+                .step_frame(1. / 60., &ShellDispatcher::noop())
+                .expect("key frame");
+            assert_eq!(decision.try_recv(), Ok(false));
+        }
+    });
+}
+
+#[cfg(debug_assertions)]
 fn check_window_prompt(copy: &str, caller: &str, updates: bool) {
     for phrase in [
         caller,
@@ -1407,6 +1441,9 @@ fn agent_consent_panel_names_the_caller_and_scope_and_denies_on_enter_or_escape(
             assert!(kylver_services::ConsentPrompt::panel_for_client(socket, output).is_none());
             #[cfg(debug_assertions)]
             {
+                assert!(
+                    kylver_services::ConsentPrompt::launcher_for_client(socket, output).is_none()
+                );
                 assert!(
                     kylver_services::ConsentPrompt::window_for_client(socket, output).is_none()
                 );
@@ -1460,6 +1497,8 @@ fn agent_consent_rejects_stale_audio_and_unmatched_pointer_approvals() {
             ConsentPrompt::window_for_client,
             #[cfg(debug_assertions)]
             ConsentPrompt::window_updates_for_client,
+            #[cfg(debug_assertions)]
+            ConsentPrompt::launcher_for_client,
         ] {
             let active = ActiveModalState::new();
             let (audio, mut denied) =

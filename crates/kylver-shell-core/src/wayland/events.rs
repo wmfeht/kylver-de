@@ -19,6 +19,8 @@ pub enum InspectionTarget {
     FocusedWindow,
     #[cfg(debug_assertions)]
     FocusedWindowUpdates,
+    #[cfg(debug_assertions)]
+    Launcher,
 }
 
 /// Structured event emitted by the Wayland client dispatch callbacks for [`crate::ShellHost`].

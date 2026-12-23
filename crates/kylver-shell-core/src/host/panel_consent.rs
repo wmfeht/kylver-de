@@ -15,6 +15,7 @@ use crate::wayland::InspectionTarget;
 
 pub(super) struct PanelConsent {
     surface: SurfaceKey,
+    launcher: Option<SurfaceKey>,
     output: OutputInfo,
     id: u64,
     deadline: Instant,
@@ -40,13 +41,17 @@ impl PanelConsent {
     }
 
     pub(super) fn targets(&self, surface: &SurfaceKey) -> bool {
-        self.surface == *surface
+        self.surface == *surface || self.launcher.as_ref() == Some(surface)
     }
 
     fn current<T: HostTransport>(&self, host: &HostRuntime<T>, now: Instant) -> bool {
         now < self.deadline
             && listening(&self.decision)
             && host.bar_output(&self.surface) == Some(&self.output)
+            && self
+                .launcher
+                .as_ref()
+                .is_none_or(|surface| host.launcher_surface(&self.output).as_ref() == Some(surface))
     }
 }
 
@@ -66,6 +71,16 @@ impl<T: HostTransport> HostRuntime<T> {
             && panel.driver.spec().role == PanelRole::Bar
             && observation::eligible(panel))
         .then_some(output)
+    }
+
+    fn launcher_surface(&self, output: &OutputInfo) -> Option<SurfaceKey> {
+        let panel = self.panels.get(super::DEFAULT_LAUNCHER_PANEL_ID)?;
+        (cfg!(debug_assertions)
+            && self.hub.sync().is_offline()
+            && observation::default_launcher(panel, &self.launcher_panel_id)
+            && panel.output.as_ref().is_none_or(|bound| bound == output)
+            && observation::eligible(panel))
+        .then(|| panel.wayland.surface_key())
     }
 
     fn protected_prompt_visible(&self) -> bool {
@@ -88,19 +103,33 @@ impl<T: HostTransport> HostRuntime<T> {
         let Some(output) = self.bar_output(&surface).cloned() else {
             return;
         };
-        let request = match target {
-            InspectionTarget::StatusBar => ConsentPrompt::panel_for_client,
+        let client = UnixStream::from(client);
+        let name = &output.connector_name;
+        let (request, launcher) = match target {
+            InspectionTarget::StatusBar => (ConsentPrompt::panel_for_client(&client, name), None),
             #[cfg(debug_assertions)]
-            InspectionTarget::FocusedWindow => ConsentPrompt::window_for_client,
+            InspectionTarget::FocusedWindow => {
+                (ConsentPrompt::window_for_client(&client, name), None)
+            }
             #[cfg(debug_assertions)]
-            InspectionTarget::FocusedWindowUpdates => ConsentPrompt::window_updates_for_client,
+            InspectionTarget::FocusedWindowUpdates => (
+                ConsentPrompt::window_updates_for_client(&client, name),
+                None,
+            ),
+            #[cfg(debug_assertions)]
+            InspectionTarget::Launcher => {
+                let Some(key) = self.launcher_surface(&output) else {
+                    return;
+                };
+                (ConsentPrompt::launcher_for_client(&client, name), Some(key))
+            }
         };
-        let Some((prompt, answer)) = request(&UnixStream::from(client), &output.connector_name)
-        else {
+        let Some((prompt, answer)) = request else {
             return;
         };
         let pending = PanelConsent {
             surface,
+            launcher,
             output,
             id: prompt.id(),
             deadline,
