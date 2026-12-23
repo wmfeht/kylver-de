@@ -82,6 +82,33 @@ mod tests {
     use crate::automation::{read_frame, write_frame};
 
     #[test]
+    fn broker_scene_routing_fits_the_bounded_scene_frame() {
+        let event = Event::Panel(PanelScene {
+            scope: InspectPanel {
+                version: VERSION,
+                grant: NonZeroU64::MAX,
+                panel: NonZeroU64::MAX,
+            },
+            structural_revision: u64::MAX,
+            shell_generation: u64::MAX,
+            wl_surface_id: u32::MAX,
+            output_id: u64::MAX,
+            output_epoch: u64::MAX,
+            origin_logical: [i32::MIN; 2],
+            size_logical: [u32::MAX; 2],
+            scale_120: u32::MAX,
+            last_frame_seq: Some(u32::MAX),
+            routing: PanelRouting::default(),
+        });
+        let mut bytes = Vec::new();
+        write_frame(&mut bytes, &event, FRAME_BYTES).expect("bounded scene");
+        assert_eq!(
+            read_frame(&mut bytes.as_slice(), FRAME_BYTES).expect("decode"),
+            Some(event)
+        );
+    }
+
+    #[test]
     fn scene_activity_is_distinct_from_panel_inspection() {
         let request = ShowActivity {
             version: VERSION,
