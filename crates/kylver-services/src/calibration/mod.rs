@@ -29,6 +29,7 @@ pub const DEFAULT_PROCESS_TIMEOUT: Duration = Duration::from_secs(900);
 
 pub const SYSTEM_CCSS_DIRS: &[&str] = &[
     "/usr/share/color/argyll/ref",
+    "/usr/share/argyllcms/ref",
     "/usr/share/DisplayCAL/corrections",
 ];
 

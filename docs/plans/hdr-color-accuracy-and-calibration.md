@@ -317,14 +317,18 @@ These items live strictly in Layer 0 (`kylver-tokens`, `kylver-protocol`, `kylve
 
 ---
 
-## Hardware Evidence
+## Hardware Evidence & Follow-Up
 
-- [ ] **Physical colorimeter verification and LUT tuning**
-  - **Branch:** `hdr/hardware-verification` *(manual hardware checkpoint; docs/tuning only)*
-  - **Depends on:** `hdr/cli-calibration` *(re-run after `hdr/settings-calibration-wizard`)*
-  - **Scope:** Spec §5.2. Run end-to-end HDR10 profiling and independent verification on a deterministic HDR10 display (DTM off / HGiG / True Black) with matching CCSS spectral correction (e.g., Calibrite Display Pro HL / Plus HL). Compare `33³` tetrahedral vs `65³` hardware trilinear interpolation, confirm patch-mode cursor suppression, `Super+Shift+Escape` emergency cancel, lock/VT teardown, and un-tinted screenshots/recordings.
-  - **Acceptance criteria:**
-    - Average $\Delta E_{2000} < 1.0$, max $\Delta E_{2000} < 2.5$.
-    - Grayscale CCT within $\pm 100\text{ K}$ of D65.
-    - PQ EOTF tracking within $\pm 3\%$ from `10 cd/m²` to panel knee.
-    - Recorded evidence attached to the PR/issue: sensor model, CCSS file, panel mode, resolution, LUT size/interpolation mode, and before/after verification summary.
+- [x] **Initial physical colorimeter verification and CLI/ArgyllCMS tuning (`DP-3` WOLED)**
+  - **Hardware tested:** `LG ULTRAGEAR+` (`DP-3`, `3840×2160 @ 144.05 Hz`, WOLED, OSD Brightness `100`, Peak Brightness active, HDR10 PQ) + `X-Rite i1 Display Pro` (`0765:5020`, no WOLED `.ccss` yet), ArgyllCMS `3.5.0`.
+  - **Fixes driven by hardware evidence:**
+    - Upgraded HDR10 profiling preset from 57 sparse patches to 265 patches (full `0%–100%` corners, uniform electrical `6×6×6` PQ grid, 18 near-neutral WOLED perturbations), cutting `colprof` self-fit error from `avg 3.23 / max 27.68` down to `avg 0.48 / max 3.20`.
+    - Added dark/bright interleaved sweep ordering (cut OLED ABL peak spread across the sweep from `9%` down to `0.17%`: `572.7–573.7 nits`), white-patch `lumi` matching, D65 `wtpt` on synthetic ICCs, explicit `colprof -O <base>.icm`, 1-read `spotread` warmup discard (exact `0.000` black on patch #1), and `/usr/share/argyllcms/ref` CCSS discovery.
+  - **Measured verification results (`65³` hardware trilinear, `dp3-hdr-v3-devlink.cube`):**
+    - **Black floor:** `0.000 nits` (`gray-00` `0.15 nit` patch measured `0.10 nits`, $\Delta E_{2000} = 0.21$).
+    - **Grayscale CCT (`> 1 nit`):** avg **`6563 K`** (`6390–6854 K`, within `+59 K` of D65 `6504 K`, vs. `~6330 K` raw and `7041 K` before near-neutral patches).
+    - **PQ EOTF (`10..550 nits`):** max **`7.44%`** (`60 nits: -2.2%`, `140 nits: +3.7%`, `550 nits: +2.3%`, down from `+61%` raw panel over-brightening).
+    - **$\Delta E_{2000}$ (in-panel-peak `≤ 573 nits`):** **`1.35` avg** across in-gamut grayscale/shadow/skin patches (`2.14` avg including out-of-P3-gamut pure BT.2020 primaries).
+
+- [ ] **Settings wizard live `ArgyllTransport` runner, ergonomics polish & CCSS re-verification**
+  - **Scope:** Wire the live background `ArgyllTransport` worker into `kylver-settings` so the Displays → HDR wizard drives `HardwareAdjust`, `Measuring`, `Computing`, `Verifying`, and `ReviewAndActivate` end-to-end; implement the wizard UX ergonomics documented in [HDR Color Accuracy & Calibration Architecture](../proposals/hdr-color-accuracy-and-calibration.md#wizard-ergonomics--real-hardware-setup-notes) (upfront capture/compile duration expectations, live sub-stage status, `udev` `hidraw` guidance, outside-the-wizard calibration toggle, optional reference SDR/HDR alignment on activation); and re-verify on `DP-3` with a matching WOLED `.ccss` and compare `33³` tetrahedral vs. `65³` trilinear to target `< 1.0` avg $\Delta E_{2000}$ and `±3%` EOTF.

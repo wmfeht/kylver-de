@@ -71,7 +71,7 @@ struct PresetSpec<'a> {
     tag_scale: f32,
     skin: &'a [[f32; 3]],
     extra_triplets: &'a [[f32; 3]],
-    grid_levels: Option<[f32; 3]>,
+    grid_levels: &'a [f32],
 }
 
 struct PatchBuilder {
@@ -137,12 +137,16 @@ impl PatchBuilder {
         }
     }
 
-    fn mixed_grid(&mut self, levels: [f32; 3]) {
-        for idx in 0..27_usize {
-            let (ri, gi, bi) = (idx / 9, (idx / 3) % 3, idx % 3);
-            let (r, g, b) = (levels[ri], levels[gi], levels[bi]);
-            if is_mixed_triple(r, g, b) {
-                let rgb = [(self.encode)(r), (self.encode)(g), (self.encode)(b)];
+    fn mixed_grid(&mut self, levels: &[f32]) {
+        let n = levels.len();
+        if n == 0 {
+            return;
+        }
+        let plane = n * n;
+        for idx in 0..(plane * n) {
+            let (ri, gi, bi) = (idx / plane, (idx / n) % n, idx % n);
+            let rgb = [levels[ri], levels[gi], levels[bi]];
+            if is_mixed_triple(rgb) {
                 self.push(
                     format!("grid-{ri}{gi}{bi}"),
                     CalibrationPatchCategory::Grid,
@@ -153,7 +157,8 @@ impl PatchBuilder {
     }
 }
 
-fn is_mixed_triple(r: f32, g: f32, b: f32) -> bool {
+fn is_mixed_triple(rgb: [f32; 3]) -> bool {
+    let [r, g, b] = rgb;
     let all_equal = r == g && g == b;
     let zeros = usize::from(r == 0.0) + usize::from(g == 0.0) + usize::from(b == 0.0);
     let pure_primary = zeros == 2;
@@ -172,9 +177,7 @@ fn build_preset(spec: PresetSpec<'_>) -> CalibrationPatchPreset {
     builder.accents(spec.accent_levels, spec.tag_scale);
     builder.triplets("skin", CalibrationPatchCategory::SkinTone, spec.skin);
     builder.triplets("mid", CalibrationPatchCategory::Grid, spec.extra_triplets);
-    if let Some(grid) = spec.grid_levels {
-        builder.mixed_grid(grid);
-    }
+    builder.mixed_grid(spec.grid_levels);
     CalibrationPatchPreset {
         slug: spec.slug.to_owned(),
         label: spec.label.to_owned(),
@@ -208,14 +211,15 @@ fn identity(v: f32) -> f32 {
 const HDR10_PROFILE_SPEC: PresetSpec<'static> = PresetSpec {
     slug: "hdr10-profile-standard",
     label: "HDR10 Profile (Standard)",
-    description: "BT.2020 ST 2084 PQ profiling sweep with shadow, primary, secondary, skin, and grid patches.",
+    description: "BT.2020 ST 2084 PQ profiling sweep with full 0-100% corners, 6x6x6 PQ grid, shadow, primary, secondary, and skin patches.",
     mode: CalibrationTargetMode::Hdr10Pq,
     kind: CalibrationPresetKind::Profiling,
     gray: &[
-        0.0, 0.5, 2.0, 5.0, 10.0, 25.0, 50.0, 100.0, 203.0, 400.0, 700.0, 1000.0,
+        0.0, 0.5, 2.0, 5.0, 10.0, 25.0, 50.0, 100.0, 203.0, 350.0, 500.0, 700.0, 1000.0, 2000.0,
+        4000.0, 10_000.0,
     ],
     shadow: &[0.1, 0.25, 1.0, 3.0, 7.5],
-    accent_levels: &[100.0, 203.0, 400.0, 1000.0],
+    accent_levels: &[25.0, 100.0, 203.0, 400.0, 700.0, 1000.0, 10_000.0],
     tag_scale: 1.0,
     skin: &[
         [0.54, 0.45, 0.39],
@@ -223,8 +227,29 @@ const HDR10_PROFILE_SPEC: PresetSpec<'static> = PresetSpec {
         [0.43, 0.34, 0.28],
         [0.37, 0.29, 0.24],
     ],
-    extra_triplets: &[],
-    grid_levels: Some([0.0, 203.0, 1000.0]),
+    // Near-neutral +/-3% perturbations capture the local WRGB subpixel slope around R=G=B.
+    extra_triplets: &[
+        [0.29, 0.32, 0.32],
+        [0.35, 0.32, 0.32],
+        [0.32, 0.29, 0.32],
+        [0.32, 0.35, 0.32],
+        [0.32, 0.32, 0.29],
+        [0.32, 0.32, 0.35],
+        [0.45, 0.48, 0.48],
+        [0.51, 0.48, 0.48],
+        [0.48, 0.45, 0.48],
+        [0.48, 0.51, 0.48],
+        [0.48, 0.48, 0.45],
+        [0.48, 0.48, 0.51],
+        [0.59, 0.62, 0.62],
+        [0.65, 0.62, 0.62],
+        [0.62, 0.59, 0.62],
+        [0.62, 0.65, 0.62],
+        [0.62, 0.62, 0.59],
+        [0.62, 0.62, 0.65],
+    ],
+    // Uniform electrical PQ spacing avoids empty 3D cLUT regions and spline ringing in colprof.
+    grid_levels: &[0.0, 0.20, 0.40, 0.60, 0.80, 1.0],
 };
 
 const HDR10_VERIFY_SPEC: PresetSpec<'static> = PresetSpec {
@@ -251,13 +276,13 @@ const HDR10_VERIFY_SPEC: PresetSpec<'static> = PresetSpec {
         [0.26, 0.34, 0.58],
         [0.62, 0.56, 0.28],
     ],
-    grid_levels: None,
+    grid_levels: &[],
 };
 
 const SDR_PROFILE_SPEC: PresetSpec<'static> = PresetSpec {
     slug: "sdr-profile-standard",
     label: "SDR Profile (Standard)",
-    description: "SDR RGB profiling sweep with shadow, primary, secondary, skin, and grid patches.",
+    description: "SDR RGB profiling sweep with 5x5x5 grid, shadow, primary, secondary, and skin patches.",
     mode: CalibrationTargetMode::SdrRgb,
     kind: CalibrationPresetKind::Profiling,
     gray: &[0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0],
@@ -271,7 +296,7 @@ const SDR_PROFILE_SPEC: PresetSpec<'static> = PresetSpec {
         [0.39, 0.27, 0.20],
     ],
     extra_triplets: &[],
-    grid_levels: Some([0.0, 0.5, 1.0]),
+    grid_levels: &[0.0, 0.25, 0.5, 0.75, 1.0],
 };
 
 const SDR_VERIFY_SPEC: PresetSpec<'static> = PresetSpec {
@@ -293,7 +318,7 @@ const SDR_VERIFY_SPEC: PresetSpec<'static> = PresetSpec {
         [0.31, 0.21, 0.16],
     ],
     extra_triplets: &[[0.72, 0.44, 0.28], [0.28, 0.62, 0.46]],
-    grid_levels: None,
+    grid_levels: &[],
 };
 
 #[must_use]
@@ -405,6 +430,16 @@ mod tests {
             );
             assert!((24..=48).contains(&ver.patches.len()));
             assert!(!rgb_collides(&prof.patches, &ver.patches));
+            assert!(
+                prof.patches.iter().any(|p| p.rgb == [0.0, 0.0, 0.0]),
+                "{mode:?} profiling preset must include black patch"
+            );
+            assert!(
+                prof.patches
+                    .iter()
+                    .any(|p| p.rgb.iter().all(|&c| (c - 1.0).abs() <= 1e-5)),
+                "{mode:?} profiling preset must include 100% white patch for colprof"
+            );
         }
     }
 

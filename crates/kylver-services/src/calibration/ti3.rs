@@ -170,17 +170,20 @@ pub fn build_synthetic_icc(profile: SyntheticSourceProfile) -> Result<Vec<u8>, C
 
     let desc_tag = encode_desc_tag(spec.description);
     let cprt_tag = encode_text_tag("SPDX-License-Identifier: MIT");
-    let wtpt_tag = encode_xyz_tag(D50_WHITE_XYZ);
+    // Media white point is unadapted D65 so collink -ia targets 6504K rather than PCS D50.
+    let wtpt_tag = encode_xyz_tag(d65_white_xyz());
+    let bkpt_tag = encode_xyz_tag([0.0, 0.0, 0.0]);
     let lumi_tag = encode_xyz_tag([0.0, spec.lumi_nits, 0.0]);
     let r_tag = encode_xyz_tag(r_xyz);
     let g_tag = encode_xyz_tag(g_xyz);
     let b_tag = encode_xyz_tag(b_xyz);
     let trc_tag = encode_curv_tag(&spec.trc);
 
-    let unique_tags: [([u8; 4], &[u8]); 8] = [
+    let unique_tags: [([u8; 4], &[u8]); 9] = [
         (*b"desc", &desc_tag),
         (*b"cprt", &cprt_tag),
         (*b"wtpt", &wtpt_tag),
+        (*b"bkpt", &bkpt_tag),
         (*b"lumi", &lumi_tag),
         (*b"rXYZ", &r_tag),
         (*b"gXYZ", &g_tag),
@@ -189,8 +192,8 @@ pub fn build_synthetic_icc(profile: SyntheticSourceProfile) -> Result<Vec<u8>, C
     ];
 
     let mut body = Vec::new();
-    let mut table: Vec<([u8; 4], u32, u32)> = Vec::with_capacity(10);
-    let data_start = ICC_HEADER_BYTES + 4 + 10 * 12;
+    let mut table: Vec<([u8; 4], u32, u32)> = Vec::with_capacity(11);
+    let data_start = ICC_HEADER_BYTES + 4 + 11 * 12;
     let mut trc_entry = (0_u32, 0_u32);
 
     for (sig, payload) in unique_tags {
@@ -273,13 +276,16 @@ fn is_valid_pq_peak_nits(peak_nits: f32) -> bool {
     peak_nits > 0.0 && peak_nits <= PQ_MAX_NITS
 }
 
-fn primaries_to_d50_matrix(primaries: ColorPrimaries) -> [[f32; 3]; 3] {
-    let d65_xyz = [
+fn d65_white_xyz() -> [f32; 3] {
+    [
         D65_WHITE.x / D65_WHITE.y,
         1.0,
         (1.0 - D65_WHITE.x - D65_WHITE.y) / D65_WHITE.y,
-    ];
-    let adapt = bradford_adapt_xyz_matrix(d65_xyz, D50_WHITE_XYZ);
+    ]
+}
+
+fn primaries_to_d50_matrix(primaries: ColorPrimaries) -> [[f32; 3]; 3] {
+    let adapt = bradford_adapt_xyz_matrix(d65_white_xyz(), D50_WHITE_XYZ);
     mul_mat3(adapt, primaries_to_xyz_matrix(primaries))
 }
 

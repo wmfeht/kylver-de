@@ -127,6 +127,22 @@ Both `kylverctl` and `kylver-settings` share the same backend protocol and patch
 
 CLI-first workflow (`kylverctl`) unblocks real hardware $\Delta E_{2000}$ testing as soon as a colorimeter arrives, while the `kylver-settings` wizard wraps the same flow in a native Rune UI inside Displays → HDR.
 
+### Wizard Ergonomics & Real-Hardware Setup Notes
+
+Hardware bring-up with an X-Rite i1 Display Pro on an LG UltraGear+ 4K 144 Hz WOLED (`DP-3`) highlighted concrete UX requirements for the Settings wizard follow-up:
+
+- **Set clear duration expectations for both capture and compile:**
+  - **Capture (`Measuring`):** Display upfront time estimates before starting (~5–8 min for the 265-patch HDR10 sweep on OLED because sensors use adaptive low-light integration on dark patches), plus live `patch i / N`, elapsed time, and rolling ETA. Consider offering a fast vs. precision preset selector once baseline accuracy is validated.
+  - **Compile (`Computing`):** Show explicit sub-stage labels and expected durations (`Building ICC profile via colprof (~1 min)` → `Compiling 3D LUT via collink (~15–20 s for 33³ or ~2–3 min for 65³)`), and annotate the `33³` vs. `65³` selector with both VRAM and compile time so users never mistake a 2–3 minute `collink -r 65` run for a frozen window.
+- **Catch OSD brightness and pre-existing desktop boosts early:**
+  - On LG UltraGear OLED monitors, setting OSD **Brightness < 100** scales the entire HDR10 PQ EOTF down and caps peak luminance (e.g., `75` halved the EOTF and capped 10% peak at `301 nits` vs. `573 nits` at `100`). Streaming live white-patch luminance and CCT during `Hardware Adjust` lets users verify OSD Brightness = `100` and Peak Brightness mode before committing to a multi-minute sweep.
+  - On profile activation, offer a one-click option to align `peak_luminance_nits` / `min_luminance_nits` to the measured extents and reset SDR/HDR saturation/contrast/AutoHDR/gamut-expansion overrides (`accurate-rec709`, `saturation = 1.0`, `contrast = 1.0`, `inverse_tone_map = "off"`, `sdr_white_nits = 203 nits`) so pre-calibration desktop boosts do not stack on top of the calibrated 3D LUT.
+- **Actionable Linux USB / `hidraw` permission guidance:**
+  - Stock distro `55-Argyll.rules` on Arch only matches `SUBSYSTEM=="usb"` on `ACTION=="add"` and misses `SUBSYSTEM=="hidraw"` required by HID colorimeters such as the i1 Display Pro (`0765:5020`). When preflight detects a permission failure, display a copyable `udev` rule covering both `usb` and `hidraw` with `TAG+="uaccess"` plus `udevadm trigger --action=add`.
+- **Outside-the-wizard profile controls and honest verification breakdowns:**
+  - Provide a standalone Enable/Disable calibration LUT switch and tetrahedral toggle on the Displays HDR card for already-installed `.cube` profiles without requiring a full wizard run.
+  - In `ReviewAndActivate`, report in-gamut / in-peak $\Delta E_{2000}$ alongside full BT.2020 metrics so physical panel gamut walls (e.g., pure BT.2020 primaries on a Display-P3 OLED) and highlights clipped above panel peak are clearly distinguished from actual LUT tracking error.
+
 ---
 
 ## 5. Safety, Fail-Closed & Lifecycle Invariants

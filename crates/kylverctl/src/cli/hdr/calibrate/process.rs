@@ -103,6 +103,7 @@ struct RealSpotReadSession {
     rx: mpsc::Receiver<Result<SpotReading, String>>,
     stderr_buf: Arc<Mutex<String>>,
     stderr_thread: Option<thread::JoinHandle<()>>,
+    warmed_up: bool,
 }
 
 impl RealSpotReadSession {
@@ -132,6 +133,7 @@ impl RealSpotReadSession {
             rx,
             stderr_buf,
             stderr_thread,
+            warmed_up: false,
         })
     }
 
@@ -189,10 +191,7 @@ impl RealSpotReadSession {
             ))),
         }
     }
-}
-
-impl SpotReadSession for RealSpotReadSession {
-    fn read_next(&mut self, timeout: Duration) -> Result<SpotReading, String> {
+    fn read_single(&mut self, timeout: Duration) -> Result<SpotReading, String> {
         self.send_trigger()?;
         let deadline = Instant::now() + timeout;
         loop {
@@ -204,6 +203,17 @@ impl SpotReadSession for RealSpotReadSession {
                 return result;
             }
         }
+    }
+}
+
+impl SpotReadSession for RealSpotReadSession {
+    fn read_next(&mut self, timeout: Duration) -> Result<SpotReading, String> {
+        // Discard one initial reading so sensor startup/shutter transients never taint patch 1.
+        if !self.warmed_up {
+            self.warmed_up = true;
+            let _ = self.read_single(timeout)?;
+        }
+        self.read_single(timeout)
     }
 }
 

@@ -468,12 +468,17 @@ Verified CLI invocation contract:
    ```
    - `-qh`: high quality (`-qu` is explicitly discouraged by ArgyllCMS docs for negligible gain vs massive CPU time).
    - **Never** pass `-am` (linear gamma-1.0 matrix only, intended for RAW cameras) or `-bn` (omits the B2A table required by `collink` and standard ICC CMMs).
+   - Always pass `-O <out_base>.icm` explicitly (on Linux, `colprof` defaults to writing `.icc` instead of `.icm` when `-O` is omitted).
    - Produces `<out_base>.icm` (ICC display profile with both A2B and B2A tables).
+   - **Profiling sweep requirements for non-additive OLED/WRGB panels:**
+     - The `.ti3` dataset **MUST** include exact `[0, 0, 0]` black and `[100, 100, 100]` (`100%`) white plus the 8 RGB cube corners (`colprof` rejects datasets without a white patch).
+     - Use a uniform electrical PQ 3D grid (e.g. `6×6×6` at `[0.0, 0.20, 0.40, 0.60, 0.80, 1.0]`) plus near-neutral off-axis perturbations (`±3%` around `R = G = B`) to capture WOLED white-subpixel handoff slopes without spline ringing.
+     - Interleave dark and bright patches during capture (alternating low/high APL) so OLED thermal/ABL state stays uniform across the sweep, and discard 1 initial warmup `spotread` reading before recording patch 1 so startup/shutter transients never lift OLED black.
 
 3. **3D `.cube` LUT generation (`collink`):**
    Synthesize a clean ideal source ICC profile inside the calibration workspace (or bundle reference ICC profiles under `/usr/share/kylver/profiles/`):
-   - **`Rec2020_ST2084_PQ.icm` (HDR10):** D50-adapted BT.2020 `rXYZ/gXYZ/bXYZ`, `wtpt`, 4096-entry ST 2084 PQ `curv` (or matched-peak scaled curve targeting `measured_peak_nits`), and `lumi = 10000 cd/m²` (or matched peak).
-   - **`sRGB.icm` / `Rec709_Gamma22.icm` (SDR):** Standard Rec.709 primaries adapted to D50 PCS with IEC sRGB or pure gamma 2.2 TRC.
+   - **`Rec2020_ST2084_PQ.icm` (HDR10):** D50-adapted BT.2020 `rXYZ/gXYZ/bXYZ`, **unadapted D65 `wtpt`** (`0.950455, 1.0, 1.089050` — using D50 in `wtpt` shifts `collink -ia` white toward 5000 K), `bkpt = 0`, 4096-entry ST 2084 PQ `curv` scaled to the measured `(100%, 100%, 100%)` white patch luminance, and `lumi` matching that exact white-patch luminance (matching `colprof`'s normalized display `lumi`).
+   - **`sRGB.icm` / `Rec709_Gamma22.icm` (SDR):** Standard Rec.709 primaries adapted to D50 PCS with D65 `wtpt`, `bkpt = 0`, and IEC sRGB or pure gamma 2.2 TRC.
    Invoke:
    ```text
    # HDR10 PQ calibration (absolute colorimetric preserves PQ luminance scale; note `-G` before another flag, never directly before src.icm):
@@ -523,6 +528,11 @@ Invariants:
 - Transitions are pure functions over `(CalibrationWizardState, CalibrationEvent)` so every transition and cancel path is unit-testable with `InMemorySettingsHost` and `InMemoryCalibrationTransport`.
 - Any transition to `Idle`, `Error`, window close, or output disconnect unconditionally sends `CalibrationPatchClear`.
 - While `Measuring` / `Verifying` is active, disable sleep/idle DPMS and block conflicting HDR popover mutations for the target output (and show a clear warning banner if the output's HDR mode or resolution changes mid-run, aborting cleanly).
+- **Wizard UX & duration transparency:**
+  - Surface upfront duration estimates before capture and on the `33³` vs. `65³` LUT selector (265-patch OLED capture ~5–8 min; `colprof` ~1 min; `collink` `33³` ~15–20 s vs. `65³` ~2–3 min), with live patch progress/ETA during `Measuring` and explicit `colprof` / `collink` sub-stage status during `Computing`.
+  - When preflight detects a USB/HID permission error, present an actionable `udev` hint covering both `SUBSYSTEM=="usb"` and `SUBSYSTEM=="hidraw"` with `TAG+="uaccess"`, and scan `/usr/share/argyllcms/ref` alongside `/usr/share/color/argyll/ref` and DisplayCAL correction dirs.
+  - On `ReviewAndActivate`, display both in-gamut/in-peak and full-container $\Delta E_{2000}$, and offer to align `peak_luminance_nits`, `min_luminance_nits`, and neutral SDR/HDR defaults (`accurate-rec709`, `saturation = 1.0`, `contrast = 1.0`, `inverse_tone_map = "off"`) when activating the profile.
+  - Expose an outside-the-wizard Enable/Disable calibration LUT switch and tetrahedral toggle on the Displays HDR card whenever a `.cube` profile is configured.
 
 ### 5.2 Acceptance Criteria & Test Matrix
 

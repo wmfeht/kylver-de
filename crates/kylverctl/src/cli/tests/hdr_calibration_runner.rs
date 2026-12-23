@@ -205,7 +205,10 @@ fn spotread_args_and_dotted_stems_match_spec() {
 fn colprof_and_collink_builders_match_spec() {
     let colprof = build_colprof_args(ColprofMode::XyzClutFallbackMatrix, Path::new("/tmp/m.v2"))
         .expect("colprof args");
-    assert_eq!(colprof, vec!["-v", "-qh", "-aX", "/tmp/m.v2"]);
+    assert_eq!(
+        colprof,
+        vec!["-v", "-qh", "-aX", "-O", "/tmp/m.v2.icm", "/tmp/m.v2"]
+    );
     assert!(
         ["-am", "-bn", "-qu"]
             .iter()
@@ -416,6 +419,95 @@ fn mocked_calibrate_runs_probe_sweep_ti3_and_argyll() {
     assert!(!rec.session_args[0].contains(&"-O".to_owned()));
     assert_eq!(rec.tool_calls[0].0, "colprof");
     assert!(rec.tool_calls[1].1.contains(&expected_icm));
+    assert_eq!(report.cube_profile, Some(append_cube_extension(&out_base)));
+}
+
+#[test]
+fn mocked_calibrate_synthesizes_peak_matched_source_icc_when_omitted() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let out_base = dir.path().join("auto-panel");
+    let preset = default_calibration_preset(
+        CalibrationTargetMode::Hdr10Pq,
+        CalibrationPresetKind::Profiling,
+    );
+    let readings = (0..preset.patches.len())
+        .map(|i| Ok(synthetic_reading(if i == 0 { 0.01 } else { 560.0 })))
+        .collect();
+    let state = Arc::new(Mutex::new(MockState::default()));
+    let mut ipc = MockIpc::new(Arc::clone(&state), true);
+    let mut runner = MockRunner {
+        state: Arc::clone(&state),
+        probe_result: Ok(synthetic_reading(100.0)),
+        session_readings: readings,
+        panic_on_read: false,
+    };
+    let job = sample_job(out_base.clone(), None, false);
+    let report = run_calibrate(&job, &mut ipc, &mut runner).expect("calibrate auto icc");
+    let expected_src = append_source_icc_extension(&out_base);
+    assert!(expected_src.is_file());
+    let icc_bytes = std::fs::read(&expected_src).expect("read auto icc");
+    assert_eq!(&icc_bytes[36..40], b"acsp");
+    let rec = state.lock().expect("mock lock");
+    assert_eq!(rec.tool_calls.len(), 2);
+    assert_eq!(rec.tool_calls[1].0, "collink");
+    assert!(
+        rec.tool_calls[1]
+            .1
+            .contains(&expected_src.display().to_string())
+    );
+    assert_eq!(report.cube_profile, Some(append_cube_extension(&out_base)));
+}
+
+#[test]
+fn sweep_interleaves_dark_and_bright_and_uses_white_patch_lumi() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let out_base = dir.path().join("abl-panel");
+    let preset = default_calibration_preset(
+        CalibrationTargetMode::Hdr10Pq,
+        CalibrationPresetKind::Profiling,
+    );
+    // Interleaved order visits dark[0] first, then white (1,1,1) second; give white 570 nits
+    // and all subsequent patches 620 nits to confirm white patch controls source ICC lumi.
+    let readings = (0..preset.patches.len())
+        .map(|step| {
+            let y = match step {
+                0 => 0.001,
+                1 => 570.0,
+                _ => 620.0,
+            };
+            Ok(synthetic_reading(y))
+        })
+        .collect();
+    let state = Arc::new(Mutex::new(MockState::default()));
+    let mut ipc = MockIpc::new(Arc::clone(&state), true);
+    let mut runner = MockRunner {
+        state: Arc::clone(&state),
+        probe_result: Ok(synthetic_reading(100.0)),
+        session_readings: readings,
+        panic_on_read: false,
+    };
+    let job = sample_job(out_base.clone(), None, false);
+    let report = run_calibrate(&job, &mut ipc, &mut runner).expect("calibrate abl ok");
+    assert!((report.peak_nits - 570.0).abs() < 1e-2);
+    assert_eq!(report.samples.len(), preset.patches.len());
+    assert_eq!(report.samples[0].id, preset.patches[0].id);
+
+    let patch_rgbs: Vec<[f32; 3]> = state
+        .lock()
+        .expect("mock lock")
+        .requests
+        .iter()
+        .filter_map(|req| match req {
+            ControlRequest::Hdr {
+                command: HdrCommand::CalibrationPatchSet { rgb, .. },
+            } => Some(*rgb),
+            _ => None,
+        })
+        .collect();
+    // Pre-spawn black patch + step 0 black patch + step 1 white (1,1,1) patch.
+    assert_eq!(patch_rgbs[0], [0.0, 0.0, 0.0]);
+    assert_eq!(patch_rgbs[1], [0.0, 0.0, 0.0]);
+    assert!(patch_rgbs[2].iter().all(|&c| (c - 1.0).abs() <= 1e-4));
 }
 
 #[test]

@@ -15,8 +15,10 @@ use kylver_tokens::hdr::{
 use serde_json::{Value, json};
 
 mod argyll;
+mod icc;
 mod process;
 pub use argyll::*;
+pub use icc::{SyntheticIccKind, write_synthetic_source_icc};
 pub use process::{SocketPatchIpc, StdProcessRunner};
 
 pub const SPOTREAD_PROGRAM: &str = "spotread";
@@ -112,6 +114,7 @@ pub struct CalibrateReport {
     pub ti3_path: PathBuf,
     pub display_profile: Option<PathBuf>,
     pub devlink_profile: Option<PathBuf>,
+    pub cube_profile: Option<PathBuf>,
     pub probe: Option<SpotReading>,
     pub samples: Vec<MeasuredPatch>,
 }
@@ -206,7 +209,7 @@ pub fn run_calibrate(
     runner: &mut dyn ProcessRunner,
 ) -> Result<CalibrateReport, String> {
     validate_run_config(&job.run)?;
-    if job.source_profile.is_some() && !is_valid_lut_size(job.lut_size) {
+    if !job.skip_tools && !is_valid_lut_size(job.lut_size) {
         return Err(format!("lut-size must be 33 or 65, got {}", job.lut_size));
     }
     let preset = resolve_preset(
@@ -225,7 +228,7 @@ pub fn run_calibrate(
     let ti3_path = append_ti3_extension(&job.out_base);
     let ti3_text = format_ti3(peak_xyz, &samples)?;
     write_ti3_file(&ti3_path, &ti3_text)?;
-    let (display_profile, devlink_profile) = maybe_run_argyll_tools(job, runner)?;
+    let artifacts = maybe_run_argyll_tools(job, peak_nits, runner)?;
     Ok(CalibrateReport {
         output: job.run.output.clone(),
         mode: job.run.mode,
@@ -234,8 +237,9 @@ pub fn run_calibrate(
         peak_nits,
         min_nits,
         ti3_path,
-        display_profile,
-        devlink_profile,
+        display_profile: artifacts.display_profile,
+        devlink_profile: artifacts.devlink_profile,
+        cube_profile: artifacts.cube_profile,
         probe,
         samples,
     })
@@ -260,7 +264,7 @@ pub fn run_verify(
     };
     let (probe, samples) = sweep_patches(ipc, runner, &sweep)?;
     let (_, peak_nits, min_nits) = luminance_extents(&samples);
-    let eotf_max_error_pct = compute_eotf_max_error_pct(&samples, run.mode);
+    let eotf_max_error_pct = compute_eotf_max_error_pct(&samples, run.mode, peak_nits);
     Ok(VerifyReport {
         output: run.output.clone(),
         mode: run.mode,
@@ -355,24 +359,43 @@ fn sweep_patches(
     } else {
         None
     };
-    let mut session = runner.start_spotread(&build_spotread_persistent_args(&run.spotread)?)?;
-    let mut guard = PatchLeaseGuard::new(ipc, run.output.clone(), run.session_id);
     let encoding = encoding_for_mode(run.mode);
+    let order = interleave_patch_order(sweep.patches);
+    let mut guard = PatchLeaseGuard::new(ipc, run.output.clone(), run.session_id);
+    // Display the first patch before spawning spotread so the panel settles in darkness
+    // while the sensor runs its initial USB/shutter startup.
+    if let Some(&first_idx) = order.first() {
+        guard.set_patch(&PatchSetSpec {
+            encoding,
+            rgb: sweep.patches[first_idx].rgb,
+            surround_rgb: [0.0, 0.0, 0.0],
+            window_area_fraction: run.area_fraction,
+            apply_calibration_lut: sweep.apply_lut,
+            ttl_secs: run.ttl_secs.clamp(20, MAX_PATCH_TTL_SECS),
+        })?;
+    }
+    let mut session = runner.start_spotread(&build_spotread_persistent_args(&run.spotread)?)?;
     let settle = Duration::from_millis(run.settle_ms);
     let timeout = Duration::from_secs(run.reading_timeout_secs);
-    let mut samples = Vec::with_capacity(sweep.patches.len());
-    for patch in sweep.patches {
+    let mut ordered: Vec<Option<MeasuredPatch>> = vec![None; sweep.patches.len()];
+    for (step, &idx) in order.iter().enumerate() {
+        let patch = &sweep.patches[idx];
+        let ttl = if step == 0 {
+            run.ttl_secs.clamp(20, MAX_PATCH_TTL_SECS)
+        } else {
+            run.ttl_secs
+        };
         guard.set_patch(&PatchSetSpec {
             encoding,
             rgb: patch.rgb,
             surround_rgb: [0.0, 0.0, 0.0],
             window_area_fraction: run.area_fraction,
             apply_calibration_lut: sweep.apply_lut,
-            ttl_secs: run.ttl_secs,
+            ttl_secs: ttl,
         })?;
         runner.sleep(settle);
         let reading = session.read_next(timeout)?;
-        samples.push(MeasuredPatch {
+        ordered[idx] = Some(MeasuredPatch {
             id: patch.id.clone(),
             category: patch.category,
             rgb: patch.rgb,
@@ -382,7 +405,29 @@ fn sweep_patches(
     }
     drop(session);
     drop(guard);
+    let samples = ordered.into_iter().flatten().collect();
     Ok((probe, samples))
+}
+
+// Alternate dark and bright patches to prevent consecutive high-APL OLED ABL/thermal drift.
+fn interleave_patch_order(patches: &[CalibrationPatch]) -> Vec<usize> {
+    let mut by_level: Vec<usize> = (0..patches.len()).collect();
+    by_level.sort_by(|&a, &b| {
+        let sum_a = patches[a].rgb[0] + patches[a].rgb[1] + patches[a].rgb[2];
+        let sum_b = patches[b].rgb[0] + patches[b].rgb[1] + patches[b].rgb[2];
+        sum_a.total_cmp(&sum_b).then_with(|| a.cmp(&b))
+    });
+    let mut out = Vec::with_capacity(by_level.len());
+    let (mut lo, mut hi) = (0_usize, by_level.len());
+    while lo < hi {
+        out.push(by_level[lo]);
+        lo += 1;
+        if lo < hi {
+            hi -= 1;
+            out.push(by_level[hi]);
+        }
+    }
+    out
 }
 
 fn validate_run_config(run: &CalibrationRunConfig) -> Result<(), String> {
@@ -404,6 +449,10 @@ fn validate_run_config(run: &CalibrationRunConfig) -> Result<(), String> {
 }
 
 pub(crate) fn write_ti3_file(path: &Path, text: &str) -> Result<(), String> {
+    write_bytes_atomic(path, text.as_bytes())
+}
+
+pub(crate) fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -413,9 +462,7 @@ pub(crate) fn write_ti3_file(path: &Path, text: &str) -> Result<(), String> {
             .map_err(|err| format!("failed to create directory `{}`: {err}", parent.display()))?;
     }
     let (tmp_path, mut file) = create_temp_ti3_file(path, parent)?;
-    let write_result = file
-        .write_all(text.as_bytes())
-        .and_then(|()| file.sync_all());
+    let write_result = file.write_all(bytes).and_then(|()| file.sync_all());
     drop(file);
     if let Err(err) = write_result {
         let _ = fs::remove_file(&tmp_path);
@@ -462,21 +509,45 @@ fn create_temp_ti3_file(path: &Path, parent: &Path) -> Result<(PathBuf, fs::File
     ))
 }
 
+struct ArgyllArtifacts {
+    display_profile: Option<PathBuf>,
+    devlink_profile: Option<PathBuf>,
+    cube_profile: Option<PathBuf>,
+}
+
+fn resolve_source_profile(job: &CalibrateJob, peak_nits: f32) -> Result<PathBuf, String> {
+    if let Some(path) = &job.source_profile {
+        return Ok(path.clone());
+    }
+    let source_path = append_source_icc_extension(&job.out_base);
+    let kind = match job.run.mode {
+        CalibrationTargetMode::Hdr10Pq => SyntheticIccKind::Hdr10Pq {
+            peak_nits: peak_nits.clamp(10.0, LINEAR_BT2020_MAX_NITS),
+        },
+        CalibrationTargetMode::SdrRgb => SyntheticIccKind::SdrSrgb,
+    };
+    write_synthetic_source_icc(&source_path, kind)?;
+    Ok(source_path)
+}
+
 fn maybe_run_argyll_tools(
     job: &CalibrateJob,
+    peak_nits: f32,
     runner: &mut dyn ProcessRunner,
-) -> Result<(Option<PathBuf>, Option<PathBuf>), String> {
+) -> Result<ArgyllArtifacts, String> {
     if job.skip_tools {
-        return Ok((None, None));
+        return Ok(ArgyllArtifacts {
+            display_profile: None,
+            devlink_profile: None,
+            cube_profile: None,
+        });
     }
     runner.run_tool(
         COLPROF_PROGRAM,
         &build_colprof_args(job.colprof_mode, &job.out_base)?,
     )?;
     let display_profile = append_icm_extension(&job.out_base);
-    let Some(source_profile) = &job.source_profile else {
-        return Ok((Some(display_profile), None));
-    };
+    let source_profile = resolve_source_profile(job, peak_nits)?;
     let devlink_profile = append_devlink_extension(&job.out_base);
     let collink_mode = match job.run.mode {
         CalibrationTargetMode::Hdr10Pq => CollinkMode::Hdr10Pq,
@@ -487,32 +558,47 @@ fn maybe_run_argyll_tools(
     let collink_args = build_collink_args(&CollinkSpec {
         mode: collink_mode,
         lut_size: job.lut_size,
-        source_profile,
+        source_profile: &source_profile,
         display_profile: &display_profile,
         devlink_output: &devlink_profile,
     })?;
     runner.run_tool(COLLINK_PROGRAM, &collink_args)?;
-    Ok((Some(display_profile), Some(devlink_profile)))
+    let cube_profile = append_cube_extension(&job.out_base);
+    Ok(ArgyllArtifacts {
+        display_profile: Some(display_profile),
+        devlink_profile: Some(devlink_profile),
+        cube_profile: Some(cube_profile),
+    })
+}
+
+fn is_white_patch(rgb: [f32; 3]) -> bool {
+    rgb.iter().all(|&c| (c - 1.0).abs() <= 1e-4)
 }
 
 fn luminance_extents(samples: &[MeasuredPatch]) -> ([f32; 3], f32, f32) {
     let mut peak_xyz = [0.0_f32; 3];
+    let mut white_xyz: Option<[f32; 3]> = None;
     let mut min_y = f32::INFINITY;
     for sample in samples {
         if sample.xyz[1] > peak_xyz[1] {
             peak_xyz = sample.xyz;
         }
+        if is_white_patch(sample.rgb) && white_xyz.is_none_or(|w| sample.xyz[1] > w[1]) {
+            white_xyz = Some(sample.xyz);
+        }
         min_y = min_y.min(sample.xyz[1]);
     }
+    // Prefer the 100% white patch so source ICC lumi matches colprof's normalized display lumi.
+    let reference_xyz = white_xyz.filter(|w| w[1] > 0.0).unwrap_or(peak_xyz);
     let min_nits = if min_y.is_finite() {
         min_y.max(0.0)
     } else {
         0.0
     };
-    (peak_xyz, peak_xyz[1].max(0.0), min_nits)
+    (reference_xyz, reference_xyz[1].max(0.0), min_nits)
 }
 
-fn pq_to_nits(pq: f32) -> f32 {
+pub(crate) fn pq_to_nits(pq: f32) -> f32 {
     const M1_INV: f32 = 16384.0 / 2610.0;
     const M2_INV: f32 = 4096.0 / (2523.0 * 128.0);
     const C1: f32 = 3424.0 / 4096.0;
@@ -524,16 +610,23 @@ fn pq_to_nits(pq: f32) -> f32 {
     (num / den).powf(M1_INV) * LINEAR_BT2020_MAX_NITS
 }
 
-fn compute_eotf_max_error_pct(samples: &[MeasuredPatch], mode: CalibrationTargetMode) -> f32 {
+fn compute_eotf_max_error_pct(
+    samples: &[MeasuredPatch],
+    mode: CalibrationTargetMode,
+    peak_nits: f32,
+) -> f32 {
     if mode != CalibrationTargetMode::Hdr10Pq {
         return 0.0;
     }
+    // Evaluate PQ tracking up to the panel's physical knee (exclude highlights clipped by peak).
+    let upper_nits = (peak_nits * 0.98).max(10.0);
     samples
         .iter()
         .filter(|s| s.category == CalibrationPatchCategory::Grayscale)
         .filter_map(|s| {
             let target = pq_to_nits(s.rgb[1]);
-            (target >= 10.0).then(|| ((s.xyz[1] - target).abs() / target) * 100.0)
+            (target >= 10.0 && target <= upper_nits)
+                .then(|| ((s.xyz[1] - target).abs() / target) * 100.0)
         })
         .fold(0.0_f32, f32::max)
 }
@@ -550,6 +643,7 @@ pub fn format_calibrate_report(report: &CalibrateReport, as_json: bool) -> Resul
             "ti3_path": report.ti3_path.display().to_string(),
             "display_profile": report.display_profile.as_ref().map(|p| p.display().to_string()),
             "devlink_profile": report.devlink_profile.as_ref().map(|p| p.display().to_string()),
+            "cube_profile": report.cube_profile.as_ref().map(|p| p.display().to_string()),
             "probe_xyz": report.probe.map(|p| p.xyz),
             "samples": samples_to_json(&report.samples),
         });
@@ -570,6 +664,9 @@ pub fn format_calibrate_report(report: &CalibrateReport, as_json: bool) -> Resul
     }
     if let Some(devlink) = &report.devlink_profile {
         let _ = write!(out, "\n  devlink: {}", devlink.display());
+    }
+    if let Some(cube) = &report.cube_profile {
+        let _ = write!(out, "\n  cube: {}", cube.display());
     }
     Ok(out)
 }

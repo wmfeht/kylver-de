@@ -62,6 +62,16 @@ pub fn append_devlink_extension(out_base: &Path) -> PathBuf {
     append_suffix(out_base, "-devlink.icm")
 }
 
+#[must_use]
+pub fn append_source_icc_extension(out_base: &Path) -> PathBuf {
+    append_suffix(out_base, "-source.icm")
+}
+
+#[must_use]
+pub fn append_cube_extension(out_base: &Path) -> PathBuf {
+    append_suffix(out_base, "-devlink.cube")
+}
+
 fn append_suffix(base: &Path, suffix: &str) -> PathBuf {
     let mut path = base.as_os_str().to_owned();
     path.push(suffix);
@@ -105,6 +115,7 @@ fn build_spotread_args_inner(
 
 pub fn build_colprof_args(mode: ColprofMode, out_base: &Path) -> Result<Vec<String>, String> {
     let base = path_to_arg("out-base", out_base)?;
+    let out_icm = path_to_arg("out-base", &append_icm_extension(out_base))?;
     let mode_flag = match mode {
         ColprofMode::XyzClutFallbackMatrix => "-aX",
         ColprofMode::XyzClutDiagnostic => "-ax",
@@ -114,6 +125,8 @@ pub fn build_colprof_args(mode: ColprofMode, out_base: &Path) -> Result<Vec<Stri
         "-v".to_owned(),
         "-qh".to_owned(),
         mode_flag.to_owned(),
+        "-O".to_owned(),
+        out_icm,
         base,
     ])
 }

@@ -213,6 +213,10 @@ pub(crate) fn append_icm_extension(out_base: &Path) -> PathBuf {
 
 pub fn build_colprof_args(request: &ColprofRequest) -> Result<Vec<String>, CalibrationError> {
     let out_base = path_to_arg(CliArgKind::OutBase, &request.out_base)?;
+    let out_icm = path_to_arg(
+        CliArgKind::OutBase,
+        &append_icm_extension(&request.out_base),
+    )?;
     let mode_flag = match request.mode {
         ColprofMode::XyzClutFallbackMatrix => "-aX",
         ColprofMode::XyzClutDiagnostic => "-ax",
@@ -222,6 +226,8 @@ pub fn build_colprof_args(request: &ColprofRequest) -> Result<Vec<String>, Calib
         "-v".to_owned(),
         "-qh".to_owned(),
         mode_flag.to_owned(),
+        "-O".to_owned(),
+        out_icm,
         out_base,
     ])
 }

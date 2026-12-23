@@ -472,7 +472,17 @@ fn verify_spotread_and_colprof_args() {
             mode,
         })
         .expect("colprof args");
-        assert_eq!(args, vec!["-v", "-qh", expected_flag, "/tmp/out/display"]);
+        assert_eq!(
+            args,
+            vec![
+                "-v",
+                "-qh",
+                expected_flag,
+                "-O",
+                "/tmp/out/display.icm",
+                "/tmp/out/display"
+            ]
+        );
         assert!(
             !args
                 .iter()
@@ -628,8 +638,8 @@ fn verify_synthetic_icc_headers() {
             )
         );
         for sig in [
-            b"desc", b"cprt", b"wtpt", b"lumi", b"rXYZ", b"gXYZ", b"bXYZ", b"rTRC", b"gTRC",
-            b"bTRC",
+            b"desc", b"cprt", b"wtpt", b"bkpt", b"lumi", b"rXYZ", b"gXYZ", b"bXYZ", b"rTRC",
+            b"gTRC", b"bTRC",
         ] {
             assert!(icc_find_tag(&bytes, sig).is_some(), "missing tag {sig:?}");
         }
@@ -639,8 +649,11 @@ fn verify_synthetic_icc_headers() {
             icc_xyz_tag(&bytes, b"bXYZ"),
             icc_xyz_tag(&bytes, b"wtpt"),
         );
+        let d50 = [0.9642_f32, 1.0, 0.8249];
+        let d65 = d65_reference_white_xyz(1.0);
         for axis in 0..3 {
-            assert_close((r[axis] + g[axis] + b[axis], wtpt[axis]), 1e-3);
+            assert_close((r[axis] + g[axis] + b[axis], d50[axis]), 1e-3);
+            assert_close((wtpt[axis], d65[axis]), 1e-3);
         }
     }
 }
