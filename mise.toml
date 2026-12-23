@@ -504,3 +504,8 @@ set -euo pipefail
 cargo build --workspace --all-features --bin kylver-test-host --bin kylver-dev-driver
 exec python3 scripts/demo-strata.py "$@"
 '''
+
+[tasks.qa-strata]
+description = "Collect private Strata QA traces and screenshots (--video adds a checkpoint reel)"
+raw_args = true
+run = "python3 -I -B scripts/qa-strata.py"
