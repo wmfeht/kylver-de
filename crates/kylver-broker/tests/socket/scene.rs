@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use std::os::unix::net::UnixListener;
+use std::path::Path;
 
 use kylver_protocol::ipc::broker::scene::{FRAME_BYTES, path, receive_request};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
@@ -9,17 +10,20 @@ use rustix::net::sockopt::socket_peercred;
 use super::*;
 
 pub(super) fn start(flag: &str) -> (Broker, UnixListener) {
-    let directory = tempfile::Builder::new()
-        .permissions(Permissions::from_mode(0o700))
-        .tempdir()
-        .expect("runtime");
-    let binary = directory.path().join("kylver-broker");
-    fs::copy(BIN, &binary).expect("broker copy");
+    let mut private = tempfile::Builder::new();
+    private.permissions(Permissions::from_mode(0o700));
+    let bin_dir = private
+        .tempdir_in(Path::new(BIN).parent().expect("broker directory"))
+        .expect("private executable directory");
+    let binary = bin_dir.path().join("kylver-broker");
+    // Concurrent forks can inherit a writable copy and make exec fail with ETXTBSY.
+    fs::hard_link(BIN, &binary).expect("link broker");
     symlink(
         std::env::current_exe().expect("test executable"),
-        directory.path().join("kylver"),
+        bin_dir.path().join("kylver"),
     )
     .expect("mock compositor");
+    let directory = private.tempdir().expect("runtime");
     let control = directory.path().join("control.sock");
     let scene = UnixListener::bind(path(&control)).expect("scene");
     let child = Command::new(binary)
@@ -28,7 +32,12 @@ pub(super) fn start(flag: &str) -> (Broker, UnixListener) {
         .env("KYLVER_SOCKET", control)
         .spawn()
         .expect("start broker");
-    (Broker { child, directory }, scene)
+    let broker = Broker {
+        child,
+        directory,
+        _bin_dir: Some(bin_dir),
+    };
+    (broker, scene)
 }
 
 pub(super) fn ready(fd: &impl std::os::fd::AsFd) {
