@@ -5,6 +5,7 @@ The CLI and both development hosts share the versioned JSONL protocol in `kylver
 | Host | Current behavior | Evidence |
 | --- | --- | --- |
 | `kylver-broker` | The packaged user service starts with zero grants. It supports a handshake, readiness probes and an opt-in metadata journal. Requests for desktop content and actions are denied. | `kylverctl doctor --automation --json` reports broker and accessibility service readiness. An empty window list gives no evidence about application coverage. |
+| [Private Audio rehearsal](#rehearse-one-audio-read) | A protected decision can authorize one read of a synthetic output’s volume and mute state. | Nested and DRM runs check approval, denial, expiry and STOP. DRM also checks presentation and clearance per display. |
 | [Private window rehearsal](#rehearse-window-inspection) | The debug broker can share one fixed snapshot of a focused native Wayland window or request separate approval for updates to that window. | Separate CLI and broker tests use mock approval. The nested rehearsal uses a disposable Foot window. |
 | [Private XWayland rehearsal](#rehearse-xwayland-window-inspection) | Separate protected prompts authorize a fixed snapshot or updates for one focused, managed XWayland window. | A nested desktop runs Zenity using X11. Replacing the window invalidates approval even if the title stays the same. |
 | [Private launcher rehearsal](#rehearse-launcher-selection) | A separate debug grant shares visible result positions, selection and input routing without names, query text or actions. | A private nested desktop opens two disposable windows and removes one result after approval. |
@@ -348,24 +349,34 @@ Run `mise run test-audio-inspection` to exercise the service without a desktop o
 
 The [launcher](../../scripts/demo-automation-audio.sh) starts a debug compositor, shell, broker and CLI with a temporary home, runtime directory and private session bus. Both backends use a synthetic `pw-dump` with one muted output at 50%. Starting the debug broker alone does not provide that isolation. Inspection of a personal audio session remains unverified and production grants stay disabled.
 
-From the repository root, run each command separately. **Only a person may answer the protected prompt.** Respond within 15 seconds. Escape at the prompt denies the request on either backend.
+Run each command separately from the repository root. The rehearsal needs executable storage under `/tmp` and `busctl`, `dbus-run-session`, `jq`, `python3` and `timeout` in `/usr/bin`.
+
+**Only a person may answer the protected prompt.** Check that the prompt asks to read Audio settings once and gives you five seconds to stop the read after STOP appears. Respond within 15 seconds unless testing expiry.
+
+- **Nested** runs in a graphical session. Keep the window focused and visible. Use **Escape** to stop after approval. The parent desktop can intercept Super+Escape.
+- **DRM** takes control of the physical displays and input devices. Log in on a dedicated Linux virtual console with independent outputs and mirroring disabled. After a five-second countdown, the private session can run for up to 45 seconds plus four seconds for cleanup. Use **Super+Escape** only while STOP is visible. Outside the rehearsal it normally locks the session.
 
 | Test | Nested window | Physical displays |
 | --- | --- | --- |
 | Deny | `mise run demo-automation-audio -- deny` | `mise run demo-automation-audio -- deny drm` |
 | Allow once | `mise run demo-automation-audio -- allow` | `mise run demo-automation-audio -- allow drm` |
 | Stop after approval | `mise run demo-automation-audio -- stop` | `mise run demo-automation-audio -- stop drm` |
+| Expire | `mise run demo-automation-audio -- expire` | `mise run demo-automation-audio -- expire drm` |
 
-- **Nested** is the default in a graphical session. Keep the window focused and visible. Use **Escape** to stop after approval. The parent desktop can intercept Super+Escape.
-- **DRM** requires logging in on a dedicated Linux virtual console. The compositor takes control of the physical displays and input devices for the run. Use independent outputs with mirroring disabled. Use **Super+Escape** to stop after approval.
+1. **Deny** by pressing Escape at the prompt. The verifier requires an explicit decision. Expect no badge or Audio data.
+2. **Allow** by clicking **Allow once**. Watch the red STOP badge appear and clear on every enabled display. The first read must return only `{"id":2,"ok":true,"muted":true,"volume_pct":50}`.
+3. **Stop** by clicking **Allow once**, then pressing the backend’s stop key within **five seconds** of the red badge appearing. Repeat the command and click STOP with the primary button within the same time limit. On DRM, run a separate click test on each enabled display. Each run must confirm the intended trigger and return no Audio data.
+4. **Expire** by leaving the prompt untouched for 15 seconds. Readiness should return after expiry. Expect no badge or Audio data.
 
-1. **Deny** by pressing Escape at the prompt. Expect no badge and no Audio data. Expiry does not count as an explicit denial.
-2. **Allow** by clicking **Allow once**. Watch the red STOP badge appear and clear on every output. The first read must return only `{"id":2,"ok":true,"muted":true,"volume_pct":50}`.
-3. **Stop** by clicking **Allow once**, then pressing the backend's stop key within one second of the red badge appearing. Repeat the run and click STOP within the same time limit. Each run must confirm an explicit emergency stop and return no Audio data.
+The [verifier](../../scripts/demo-automation-audio.py) also requires refusal of the exact replay, a fresh read, an unissued device reference, a desktop snapshot and a screenshot. Both the mute request and its retry with the same `request_id` must be refused with `delivered` set to `false`. Another read requires a new session and fresh consent.
 
-After the decision, the launcher repeats the exact inspection request, tries a new request ID and queries a device reference the broker never issued. All three must be refused without returning Audio data. The desktop snapshot and screenshot must also be refused. Both the mute request and its retry with the same `request_id` must be refused with `delivered` set to `false`. A new attempt requires a new session and fresh consent. Save the terminal output when the command returns. The launcher removes its private files on exit.
+### Check an Audio receipt
 
-For DRM, record the commit, output layout, resolution, scale and rotation. Repeat the click test on each enabled display. For each trigger, record where the badge appeared and cleared and whether the read was prevented. Report any missing evidence separately.
+Check the owner-only log in `target/automation-audio/<backend>-audio-<mode>.<suffix>.log`. Confirm the revision, working tree status, `target=audio`, mode, backend and final `exit_status=0`. The launcher removes the private session files on exit.
+
+For DRM, check the recorded connector names, positions, resolution, scale and rotation. In approved runs, the verifier matches the presentation and clearance receipts to the same activation and display layout. Check that `STOP clicked on` names the intended connector for each click. Record where you saw STOP appear and clear alongside the log. A run on one display leaves multi-display behavior unverified.
+
+Run `python3 -I -B scripts/test_demo_automation_audio.py` to check the verifier with [synthetic replies and display receipts](../../scripts/test_demo_automation_audio.py). These checks exercise the verification logic without physical displays.
 
 ## Test scoped panel inspection
 
@@ -621,10 +632,12 @@ The compositor draws a STOP badge near the top center of each display while a le
 
 The shell exports `org.kylver.Shell.AgentConsent` at `/org/kylver/Shell/AgentConsent`. Its `RequestAudioInspection(h) → b` method verifies the calling broker and identifies the client from an accepted Unix socket. The native protected dialog offers a one-time decision about reading mute and volume. It expires after 15 seconds. Enter and Escape deny the request. Approval requires a matching button press and release. The broker authenticates the shell's unique bus owner before forwarding a descriptor.
 
-Only the debug broker launched with `--demo-audio-inspection` offers the Audio rehearsal. A direct client requests just `audio.inspect` in `hello` and receives zero standing grants. Its first bare `ui.inspect` for `audio.default_output` can prompt once. The broker checks that the compositor launched the shell. The debug shell issues a three-second ticket through `BeginAudioInspection` after approval. Only the same broker connection can redeem it for the original connected client.
+Only the debug broker launched with `--demo-audio-inspection` offers the Audio rehearsal. A direct client requests just `audio.inspect` in `hello` and receives zero standing grants. Its first bare `ui.inspect` for `audio.default_output` can prompt once. The broker checks that the compositor launched the shell. The debug shell issues a single-use ticket through `BeginAudioInspection` after approval. Only the same broker connection can redeem it for the original connected client.
 
 The broker sends `ShowActivity` over `.broker.scene` and requires a matching presentation receipt for the current activation on every enabled output. This watch carries no panel lease. The nested backend checks submission to a focused, visible window. DRM checks each current frame after a page flip. Enabled mirrors, outputs too small for the full badge, occlusion or loss of presentation block the read. Nested submission alone cannot verify physical scanout.
 
-After the receipt, the broker waits one second for STOP before spending its single use and calling `ReadAudioInspection`. The shell checks a fresh reading of the exact global default sink. The broker rechecks the watch and peers before returning data. Production grants remain disabled.
+The [private Audio launcher](#rehearse-one-audio-read) sets `KYLVER_TEST_AUDIO_INSPECTION=1` for the debug compositor, shell, broker and CLI. The ticket and activity watch each have an eight-second limit. The broker waits five seconds after presentation for STOP before spending the single use and calling `ReadAudioInspection`. The CLI allows 25 seconds for a bare `ui.inspect` of `audio.default_output` so that a late decision can still complete. Without this opt-in, the ticket and activity limits remain three seconds with a one-second STOP wait and a 20-second CLI exchange timeout.
+
+The shell checks a fresh reading of the exact global default sink. The broker rechecks the watch and peers before returning data. Production grants remain disabled.
 
 The [plan](../plans/computer-use-automation.md) tracks the implementation against the [proposal](../proposals/computer-use-and-desktop-automation.md). Protected panel handling and successful fixture runs alone cannot authorize live access. Live inspection requires trusted consent, a verified broker channel, a visible grant indicator and immediate revocation. Live foreground input also requires physical interruption and release tests on nested and DRM backends, confinement evidence and verified application binding.
