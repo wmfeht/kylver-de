@@ -294,9 +294,20 @@ The application runs in Bubblewrap with a disposable home, private Wayland displ
 
 Run `mise run demo-desktop` with the [Strata prerequisites](#run-strata-on-a-private-display) and `/usr/bin/firefox`. The task builds the driver, test host and Settings. It prints the path to `trace.jsonl` in a private `desktop-demo-*` directory. Pass `--strata PATH` or `--output-dir PATH` after `--` to change the executable or output parent.
 
-The demo previews `Launch.txt`, submits the Firefox form, opens the **Bar** page in Settings and returns to Strata. Seven PNGs sit beside the trace. Check the trace for focus and keyboard ownership changes and dry-run refusals for background input, incorrect expected focus, a capture from another window and the closed browser reference.
+By default, the demo previews `Launch.txt`, submits the Firefox form, opens the **Bar** page in Settings and returns to Strata. Seven PNGs sit beside the trace. Check the trace for focus and keyboard ownership changes and dry-run refusals for background input, incorrect expected focus, a capture from another window and the closed browser reference.
 
-In Settings, the **Bar** button stays in the sidebar across pages. The demo starts on **Appearance**, [clicks the button’s mark](#send-pointer-gestures-to-a-private-window) from a fresh capture and verifies both the **Bar** and **Edge position** labels. It requires a new `frame_id` and leaves configuration values unchanged. Compare `05-settings.png` with `06-bar.png` to see the page change.
+In Settings, the **Bar** button stays in the sidebar across pages. The demo starts on **Appearance**, [clicks the button’s mark](#send-pointer-gestures-to-a-private-window) from a fresh capture and verifies both the **Bar** and **Edge position** labels. It requires a new `frame_id` and leaves configuration values unchanged. Compare `05-settings.png` with `06-bar.png` in the default run.
+
+To check a file change across focus switches, choose one of these runs. Omit `--record` to skip the video.
+
+```sh
+mise run demo-desktop -- --rename --record
+mise run demo-desktop -- --create --record
+```
+
+Each run starts in a [disposable workspace](#test-file-changes-in-a-disposable-workspace) at `/tmp/Workspace/Projects`. The rename run changes `Launch.txt` to `Brief.txt` and saves nine screenshots. The creation run makes an empty `Report.txt` and saves ten. While Firefox has focus, the driver refuses a dry run of input to Strata. The demo submits the form, opens **Bar** in Settings and checks the new filename in the original Strata window. After Strata exits, look for `reply.application.workspace_verified` set to `true` in the trace. This confirms an independent check of filenames, file contents and the unchanged originals.
+
+`mise run qa-strata -- --desktop` runs the default desktop demo and checks file changes in separate sessions.
 
 Use the debug `kylver-settings` build with `private-qa` enabled by the [workspace build](#run-the-regression-checks). Inside Bubblewrap the driver sets `KYLVER_PRIVATE_APP_QA=1`. Settings publishes CPU-rendered Rune frames through `wl_shm` at 1×. The native Rune adapter requires both `AT_SPI_BUS_ADDRESS` and `DBUS_SESSION_BUS_ADDRESS` to point to the sandbox’s private AT-SPI socket. It exposes read-only controls, hides fully offscreen controls and limits names to 256 bytes. If discovery stays unavailable, stop before clicking.
 

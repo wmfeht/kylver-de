@@ -56,6 +56,8 @@ The operator selects the primary Wayland executable at startup using `--isolated
 
 Run `mise run demo-desktop` to check Strata, Firefox and Settings on one private display. Open `trace.jsonl` at the printed path to check focus transfers and dry-run refusals. Seven PNGs beside the trace show the Strata preview, Firefox form submission and Settings navigation.
 
+To check a file change across focus switches, run `mise run demo-desktop -- --rename --record` or `mise run demo-desktop -- --create --record`. After Firefox and Settings, confirm the same Strata window shows `Brief.txt` or `Report.txt` in the disposable project. Check the trace for refused background input and `reply.application.workspace_verified` set to `true` after Strata exits.
+
 For continuous recording, add `--record` after `--` to `mise run demo-strata`, `mise run demo-desktop` or `mise run qa-strata`. Each run directory gets a silent `session.mp4`. Use `mise run qa-strata -- --desktop --record --video` to keep the checkpoint reel too. Only focused private application roots are recorded. Expect black frames during modal dialogs or blocked capture. These recordings grant no access to a live session.
 
 For a direct driver run, add `--isolated --stdio --clients 0 --record /absolute/private/session.mp4` to the application launch command. Choose a new file in your own mode `0700` directory without symlinks. Request `inspect` and `capture` in `hello`. Close stdin within five minutes and check the driver's exit status. Encoding requires `/usr/bin/ffmpeg` with `libx264`.
