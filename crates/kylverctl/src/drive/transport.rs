@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: MIT
 
-use std::io::{self, BufReader, Read};
+use std::io::{self, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use kylver_protocol::automation::{
-    ErrorCode, FrameError, Hello, Limits, Operation, Reply, Request, VERSION, read_frame,
-    write_frame,
+    Environment, ErrorCode, FrameError, Hello, Limits, Operation, OutcomeStrength, Reply, Request,
+    VERSION, read_frame, write_frame,
 };
 use kylver_protocol::ipc::verify_peer_uid;
 use serde_json::Value;
@@ -32,7 +32,7 @@ fn exchange_timeout(request: &Request, audio_demo: bool) -> Duration {
 pub(crate) struct Connection {
     stream: BufReader<TimedStream>,
     limits: Limits,
-    ready: bool,
+    contract: Option<(Environment, OutcomeStrength)>,
     dry_run: bool,
 }
 
@@ -40,6 +40,14 @@ pub(crate) struct Connection {
 pub(super) struct ExchangeError {
     pub code: ErrorCode,
     uncertain: bool,
+}
+
+pub(super) fn reply_id(id: &Value) -> Value {
+    match id {
+        Value::Number(_) => id.clone(),
+        Value::String(s) if s.len() <= 128 => id.clone(),
+        _ => Value::Null,
+    }
 }
 
 impl ExchangeError {
@@ -51,10 +59,18 @@ impl ExchangeError {
     }
 
     pub fn reply(self, request: &Request) -> Reply {
-        let mut reply = Reply::failure(request.id.clone(), self.code, "automation exchange failed");
+        let mut reply = Reply::failure(
+            reply_id(&request.id),
+            self.code,
+            "automation exchange failed",
+        );
         if request.op.is_mutation() {
-            if let Some(id @ Value::String(_)) = request.args.get("request_id") {
-                reply.fields.insert("request_id".into(), id.clone());
+            if let Some(Value::String(id)) = request.args.get("request_id")
+                && id.len() <= 128
+                && !id.trim().is_empty()
+                && !id.chars().any(char::is_control)
+            {
+                reply.fields.insert("request_id".into(), id.clone().into());
             }
             if self.uncertain {
                 reply.fields.insert("status".into(), "unknown".into());
@@ -116,7 +132,7 @@ impl Connection {
                 deadline: Instant::now(),
             }),
             limits: Limits::default(),
-            ready: false,
+            contract: None,
             dry_run: false,
         })
     }
@@ -180,8 +196,20 @@ impl Connection {
         request: &Request,
         timeout: Duration,
     ) -> Result<Reply, ExchangeError> {
-        self.send(request, timeout)
-            .map_err(ExchangeError::before_send)?;
+        let frame = self.prepare(request).map_err(ExchangeError::before_send)?;
+        // Only hello precedes negotiation. The isolated decoder accepts every timing mode.
+        let (environment, ceiling) = self
+            .contract
+            .unwrap_or((Environment::Isolated, OutcomeStrength::Accepted));
+        if let Err(code) = request.clone().decode(environment, ceiling) {
+            return Ok(ExchangeError::before_send(code).reply(request));
+        }
+        let transport = self.stream.get_mut();
+        transport.deadline = Instant::now() + timeout;
+        transport
+            .socket
+            .write_all(&frame)
+            .map_err(|err| ExchangeError::before_send(transport_error(FrameError::Io(err))))?;
         self.receive(request).map_err(|code| ExchangeError {
             code,
             uncertain: request.op.is_mutation()
@@ -190,22 +218,17 @@ impl Connection {
         })
     }
 
-    fn send(&mut self, request: &Request, timeout: Duration) -> Result<(), ErrorCode> {
+    fn prepare(&self, request: &Request) -> Result<Vec<u8>, ErrorCode> {
         let hello = request.op == Operation::Hello;
-        if hello == self.ready {
+        if hello == self.contract.is_some() {
             return Err(ErrorCode::InvalidArgument);
         }
         if hello && request.args.get("version") != Some(&Value::from(VERSION)) {
             return Err(ErrorCode::UnsupportedVersion);
         }
-        let transport = self.stream.get_mut();
-        transport.deadline = Instant::now() + timeout;
-        write_frame(
-            &mut transport.socket,
-            request,
-            self.limits.max_request_bytes,
-        )
-        .map_err(transport_error)
+        let mut frame = Vec::new();
+        write_frame(&mut frame, request, self.limits.max_request_bytes).map_err(transport_error)?;
+        Ok(frame)
     }
 
     fn receive(&mut self, request: &Request) -> Result<Reply, ErrorCode> {
@@ -249,7 +272,7 @@ impl Connection {
             .limits
             .max_reply_bytes
             .min(hello.limits.max_reply_bytes);
-        self.ready = true;
+        self.contract = Some((hello.environment, hello.max_outcome_strength));
         Ok(())
     }
 
@@ -297,11 +320,11 @@ mod tests {
                 deadline: Instant::now(),
             }),
             limits: Limits::default(),
-            ready: true,
+            contract: Some((Environment::Live, OutcomeStrength::Accepted)),
             dry_run: false,
         };
         let request: Request = serde_json::from_value(serde_json::json!({
-            "id": 9, "op":"ui.act", "request_id":"mute-1"
+            "id": 9, "op":"ui.act", "request_id":"mute-1","ref":"d1","action":"set_muted","value":true
         }))
         .expect("request");
         let error = client
