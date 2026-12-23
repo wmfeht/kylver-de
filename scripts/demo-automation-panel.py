@@ -22,6 +22,9 @@ WINDOW_PROMPT = {"id": 2, "op": "desktop.snapshot", "scope": "focused_window"}
 WINDOW_COMMITTED = "Protected window prompt committed"
 WINDOW_UPDATES = dict(WINDOW_PROMPT, scope="focused_window_updates")
 UPDATES_COMMITTED = "Protected window updates prompt committed"
+XWAYLAND_COMMITTED = "Protected XWayland window prompt committed"
+XWAYLAND_UPDATES_COMMITTED = "Protected XWayland window updates prompt committed"
+XWAYLAND_TITLE = "XWayland test"
 COMMITTED = "Protected status bar prompt committed"
 STOPPED = "STOP badge stopped by user"
 DRM_MARKER = "PANEL_DRM "
@@ -193,7 +196,7 @@ def private_display():
     raise SystemExit("The private display and status bar did not appear.")
 
 
-def fixture_window(child, expected_id):
+def fixture_window(child, expected_id, xwayland):
     check(child.poll() is None, "The disposable window closed early.")
     report = subprocess.check_output(
         [CLI, "--socket", ROOT / "run/control.sock", "--json", "window", "list"], timeout=3
@@ -201,19 +204,25 @@ def fixture_window(child, expected_id):
     windows = json.loads(report)["data"]
     if expected_id is None and (not windows or not windows[0].get("app_id")):
         return None
-    check(len(windows) == 1 and windows[0]["app_id"] == "private.fixture",
-          "Expected only the disposable Foot window.")
+    check(len(windows) == 1, "Expected only one disposable window.")
     window = windows[0]
+    if xwayland:
+        if expected_id is None and not window.get("title"):
+            return None
+        check(window["app_id"] == "zenity" and window["title"] == XWAYLAND_TITLE,
+              "Expected the disposable XWayland window.")
+    else:
+        check(window["app_id"] == "private.fixture", "Expected the disposable Foot window.")
     check(type(window["id"]) is int and window["id"] >= 0
           and (expected_id is None or window["id"] == expected_id), "The fixture window changed.")
     return window
 
 
-def settled_window(child, expected_id=None, original_bounds=None):
+def settled_window(child, xwayland, expected_id=None, original_bounds=None):
     deadline = time.monotonic() + (10 if expected_id is None else 3)
     previous = None
     while time.monotonic() < deadline:
-        window = fixture_window(child, expected_id)
+        window = fixture_window(child, expected_id, xwayland)
         if window and window == previous and window["focused"] and not window["settling"]:
             bounds = window["visual_bounds_logical"]
             check(isinstance(bounds, list) and len(bounds) == 4 and all(type(v) is int for v in bounds)
@@ -222,18 +231,19 @@ def settled_window(child, expected_id=None, original_bounds=None):
                 return window
         previous = window
         time.sleep(0.1)
-    raise SystemExit("Expected one settled, focused Foot window.")
+    raise SystemExit("Expected one settled, focused fixture window.")
 
 
-class FootWindow:
-    def __init__(self, child):
+class FixtureWindow:
+    def __init__(self, child, xdisplay=None):
         self.child = child
-        window = settled_window(child)
+        self.xdisplay = xdisplay
+        window = settled_window(child, xdisplay is not None)
         self.identifier = window["id"]
         self.bounds = window["visual_bounds_logical"]
 
     def float_window(self):
-        window = fixture_window(self.child, self.identifier)
+        window = fixture_window(self.child, self.identifier, self.xdisplay is not None)
         check(window["focused"] and not window["settling"] and window["floating"] is False
               and window["visual_bounds_logical"] == self.bounds, "Expected the original tiled window.")
         # The isolated fixture changes the layout independently of the read-only broker session.
@@ -242,30 +252,35 @@ class FootWindow:
             timeout=3,
         )
         check(json.loads(result)["status"] == "ok", "Could not float the fixture window.")
-        changed = settled_window(self.child, self.identifier, self.bounds)
+        changed = settled_window(self.child, self.xdisplay is not None, self.identifier, self.bounds)
         return changed["visual_bounds_logical"]
 
 
 @contextmanager
-def foot_client(display, suffix=""):
-    command = ["/usr/bin/foot", "-o", "cursor.blink=no", f"--app-id=private.fixture{suffix}",
-               f"--title=Window fixture{suffix}", "/usr/bin/sleep", "35"]
-    with subprocess.Popen(command, env=dict(os.environ, WAYLAND_DISPLAY=display),
+def disposable_client(command, env):
+    with subprocess.Popen(command, env=env,
                           stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as child:
         try:
             yield child
         finally:
-            child.terminate()
-            try:
-                child.wait(2)
-            except subprocess.TimeoutExpired:
-                child.kill()
+            if child.poll() is None:
+                child.terminate()
+                try:
+                    child.wait(2)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+
+
+def foot_client(display, suffix=""):
+    command = ["/usr/bin/foot", "-o", "cursor.blink=no", f"--app-id=private.fixture{suffix}",
+               f"--title=Window fixture{suffix}", "/usr/bin/sleep", "35"]
+    return disposable_client(command, dict(os.environ, WAYLAND_DISPLAY=display))
 
 
 @contextmanager
 def window_fixture():
     with foot_client(private_display()) as child:
-        yield FootWindow(child)
+        yield FixtureWindow(child)
 
 
 def fixture_query(*args):
@@ -273,6 +288,33 @@ def fixture_query(*args):
     report = json.loads(result)
     check(report["status"] == "ok", "Private fixture command failed.")
     return report.get("data")
+
+
+def private_xdisplay():
+    private_display()
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        display = fixture_query("status").get("xwayland_display")
+        if display is not None:
+            check(isinstance(display, str) and re.fullmatch(r":[0-9]+", display),
+                  "Invalid private XWayland display.")
+            return display
+        time.sleep(0.1)
+    raise SystemExit("The private XWayland display did not appear.")
+
+
+@contextmanager
+def xwayland_fixture(expected_display=None):
+    display = private_xdisplay()
+    check(expected_display is None or display == expected_display, "The XWayland display changed.")
+    env = dict(os.environ, DISPLAY=display, GDK_BACKEND="x11", GSK_RENDERER="cairo", GTK_A11Y="none",
+               DBUS_SESSION_BUS_ADDRESS=f"unix:path={ROOT}/no-fixture-bus")
+    for key in ("WAYLAND_SOCKET", "WAYLAND_DISPLAY", "XAUTHORITY"):
+        env.pop(key, None)
+    command = ["/usr/bin/zenity", "--info", f"--title={XWAYLAND_TITLE}",
+               "--text=Disposable XWayland window", "--timeout=35"]
+    with disposable_client(command, env) as child:
+        yield FixtureWindow(child, display)
 
 
 def settled_results(children):
@@ -368,6 +410,9 @@ def prompt(client, stream, mode, backend, request=PROMPT, committed=COMMITTED):
                                  "change from two windows to one.")
     if request == WINDOW_PROMPT and mode in ("allow", "stop"):
         instructions[mode] = "Click Allow for 10 seconds, then keep the mouse still and the desktop focused."
+    if committed == XWAYLAND_COMMITTED:
+        instructions["allow"] = ("Click Allow for 10 seconds. Keep the mouse still and watch the "
+                                 "XWayland window close and reopen with the same title.")
     if request == WINDOW_UPDATES:
         instructions["updates"] = ("Click Allow for 10 seconds. Watch the test window switch to floating. "
                                    "Keep the mouse still and the desktop focused.")
@@ -386,9 +431,12 @@ def prompt(client, stream, mode, backend, request=PROMPT, committed=COMMITTED):
             check(not select.select([client], [], [], 0.25)[0], "Early decision on an idle prompt.")
             check(not ready(), "Readiness returned before expiry.")
     reply = receive(stream, request["id"])
+    received = time.monotonic()
     if mode == "deny":
         check(time.monotonic() - started < 15, "The prompt expired before manual denial.")
     await_ready()
+    if committed == XWAYLAND_COMMITTED and mode == "allow":
+        check(time.monotonic() - received < 1.5, "Readiness took too long for a replacement check.")
     return reply
 
 
@@ -566,7 +614,9 @@ def verify_window_stop(stream, snapshot):
 
 def fixture_presentation(marker):
     log = host_log()
-    prompts = sum(log.count(name) for name in (COMMITTED, WINDOW_COMMITTED, UPDATES_COMMITTED, LAUNCHER_COMMITTED))
+    markers = (COMMITTED, WINDOW_COMMITTED, UPDATES_COMMITTED, LAUNCHER_COMMITTED,
+               XWAYLAND_COMMITTED, XWAYLAND_UPDATES_COMMITTED)
+    prompts = sum(log.count(name) for name in markers)
     check(prompts == log.count(marker) == log.count(PRESENTED) == 1 and STOPPED not in log
           and log.index(marker) < log.index(PRESENTED), "Expected STOP after the protected prompt.")
 
@@ -657,8 +707,8 @@ def approved_launcher(stream, first, mode, fixture):
     print("Verified a fresh selected reference for the remaining result and no names or actions.")
 
 
-def approved_window_updates(stream, first, fixture):
-    fixture_presentation(UPDATES_COMMITTED)
+def approved_window_updates(stream, first, fixture, marker=UPDATES_COMMITTED):
+    fixture_presentation(marker)
     verify_window(first, fixture.bounds)
     bounds = fixture.float_window()
     snapshot = dict(op="desktop.snapshot", scope=first["surface"])
@@ -689,9 +739,26 @@ def approved_window_updates(stream, first, fixture):
     print(f"Window changed to {bounds[2]}×{bounds[3]}. Verified a fresh reference, compact read and cursor expiry.")
 
 
-def approved_window(stream, first, mode, bounds):
-    fixture_presentation(WINDOW_COMMITTED)
-    verify_window(first, bounds)
+def check_replacement(stream, snapshot, fixture, deadline):
+    check(fixture.child.poll() is None, "The fixture closed before replacement.")
+    fixture.child.terminate()
+    fixture.child.wait(2)
+    while fixture_query("window", "list"):
+        check(time.monotonic() < deadline, "The original XWayland window did not close.")
+        time.sleep(0.05)
+    with xwayland_fixture(fixture.xdisplay) as replacement:
+        check(replacement.identifier != fixture.identifier, "The window identifier did not change.")
+        denied(exchange(stream, dict(snapshot, id=8)))
+        check(time.monotonic() < deadline and replacement.child.poll() is None and STOPPED not in host_log(),
+              "Could not verify replacement before STOP or expiry.")
+        print("A fresh scoped read was refused while the same-title XWayland replacement was active.")
+        time.sleep(1)
+
+
+def approved_window(stream, first, mode, fixture, marker):
+    deadline = time.monotonic() + 6
+    fixture_presentation(marker)
+    verify_window(first, fixture.bounds)
     snapshot = dict(id=3, op="desktop.snapshot", scope=first["surface"])
     compact = exchange(stream, dict(snapshot, changes_since=first["cursor"]))
     expected = {k: first[k] for k in ("surface", "cursor", "structural_revision")}
@@ -707,6 +774,8 @@ def approved_window(stream, first, mode, bounds):
         time.sleep(1.5)
         check(exchange(stream, dict(snapshot, id=7, changes_since=first["cursor"])) == dict(compact, id=7),
               "The window snapshot did not remain stable.")
+        if marker == XWAYLAND_COMMITTED:
+            check_replacement(stream, snapshot, fixture, deadline)
 
 
 def rehearse(client, stream, mode, backend, layout, fixture=None):
@@ -716,9 +785,10 @@ def rehearse(client, stream, mode, backend, layout, fixture=None):
     if isinstance(fixture, LauncherWindows):
         request, marker = LAUNCHER_PROMPT, LAUNCHER_COMMITTED
     elif fixture is not None:
-        request, marker = WINDOW_PROMPT, WINDOW_COMMITTED
+        xwayland = isinstance(fixture, FixtureWindow) and fixture.xdisplay is not None
+        request, marker = WINDOW_PROMPT, XWAYLAND_COMMITTED if xwayland else WINDOW_COMMITTED
         if mode in ("updates", "updates-expire"):
-            request, marker = WINDOW_UPDATES, UPDATES_COMMITTED
+            request, marker = WINDOW_UPDATES, XWAYLAND_UPDATES_COMMITTED if xwayland else UPDATES_COMMITTED
             mode = "expire" if mode == "updates-expire" else "updates"
     reply = prompt(client, stream, mode, backend, request, marker)
     shown = trigger = None
@@ -730,9 +800,9 @@ def rehearse(client, stream, mode, backend, layout, fixture=None):
     elif request == LAUNCHER_PROMPT:
         approved_launcher(stream, reply, mode, fixture)
     elif request == WINDOW_UPDATES:
-        approved_window_updates(stream, reply, fixture)
+        approved_window_updates(stream, reply, fixture, marker)
     elif fixture is not None:
-        approved_window(stream, reply, mode, fixture.bounds)
+        approved_window(stream, reply, mode, fixture, marker)
     else:
         if backend == "drm":
             shown = presentation(host_log(), layout)
@@ -757,7 +827,8 @@ def run(mode, backend, fixture=None):
         print(f"Launcher with two disposable windows on {bar['output_name']}.")
     else:
         bounds = fixture.bounds
-        print(f"Disposable Foot window on {bar['output_name']} at {bounds[2]}×{bounds[3]} logical pixels.")
+        kind = "XWayland" if fixture.xdisplay is not None else "Foot"
+        print(f"Disposable {kind} window on {bar['output_name']} at {bounds[2]}×{bounds[3]} logical pixels.")
     command = [CLI, "drive", "--socket", BROKER, "--stdio"]
     client, peer = socket.socketpair()
     with client, peer, subprocess.Popen(command, stdin=peer, stdout=peer) as child:
@@ -784,16 +855,17 @@ def run(mode, backend, fixture=None):
 
 def main(mode, backend="nested", target="panel"):
     check((mode in ("allow", "updates", "stop", "deny", "expire")
-           or (mode == "updates-expire" and target == "window")) and backend in ("nested", "drm"),
+           or (mode == "updates-expire" and target in ("window", "xwayland"))) and backend in ("nested", "drm"),
           "Invalid demo mode or backend.")
     if target == "launcher":
         check(backend == "nested" and mode in ("allow", "stop", "deny", "expire"),
               "Invalid launcher rehearsal.")
         with launcher_fixture() as fixture:
             run(mode, backend, fixture)
-    elif target == "window":
+    elif target in ("window", "xwayland"):
         check(backend == "nested", "Invalid window rehearsal.")
-        with window_fixture() as fixture:
+        create = xwayland_fixture if target == "xwayland" else window_fixture
+        with create() as fixture:
             run(mode, backend, fixture)
     else:
         check(target == "panel", "Invalid inspection target.")

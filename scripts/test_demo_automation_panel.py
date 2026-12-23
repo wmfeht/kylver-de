@@ -85,6 +85,12 @@ class NestedReceiptTests(unittest.TestCase):
             self.check_receipt("window", 0, "b" * 40, "true", mode=mode)
         self.check_receipt("panel", 0, "b" * 40, "true", mode="updates")
 
+    @unittest.skipUnless(all(Path("/usr/bin", tool).is_file() for tool in ("Xwayland", "zenity")),
+                         "XWayland rehearsal requires Xwayland and Zenity")
+    def test_xwayland_logs_its_own_target(self):
+        for mode in ("allow", "updates", "updates-expire", "stop", "deny", "expire"):
+            self.check_receipt("xwayland", 0, "d" * 40, "true", mode=mode)
+
     @unittest.skipUnless(Path("/usr/bin/foot").is_file(), "launcher rehearsal requires Foot")
     def test_launcher_receipt(self):
         self.check_receipt("launcher", 0, "c" * 40, "true")
@@ -349,7 +355,7 @@ class WindowEvidenceTests(unittest.TestCase):
         with patch("builtins.print"), patch("time.sleep"), \
                 patch.object(demo, "host_log", side_effect=logs or [self.log]), \
                 patch.object(demo, "exchange", side_effect=replies) as send:
-            demo.approved_window(None, self.first, mode, self.bounds)
+            demo.approved_window(None, self.first, mode, Mock(bounds=self.bounds), demo.WINDOW_COMMITTED)
         return [call.args[1] for call in send.call_args_list]
 
     def test_compact_reads_and_independent_refusals(self):
@@ -416,9 +422,9 @@ class WindowEvidenceTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             demo.main("updates-expire")
 
-    def updates(self, changed=None, compact=None, stale=None, log=None, mode="updates"):
+    def updates(self, changed=None, compact=None, stale=None, log=None, mode="updates", xdisplay=None):
         new = "w123456789abcdef0-2"
-        fixture = Mock(bounds=self.bounds)
+        fixture = Mock(spec=demo.FixtureWindow, bounds=self.bounds, xdisplay=xdisplay)
         fixture.float_window.return_value = self.after
         changed = dict(self.first, id=3, bounds_logical=self.after, cursor=4, window=new,
                        focused_window=new, keyboard_owner=None) | (changed or {})
@@ -437,9 +443,19 @@ class WindowEvidenceTests(unittest.TestCase):
                 patch.object(demo, "exchange", side_effect=replies) as send:
             demo.rehearse(None, None, mode, "nested", None, fixture)
         action = "updates" if mode == "updates" else "expire"
-        ask.assert_called_once_with(None, None, action, "nested", demo.WINDOW_UPDATES, demo.UPDATES_COMMITTED)
+        marker = demo.XWAYLAND_UPDATES_COMMITTED if xdisplay else demo.UPDATES_COMMITTED
+        ask.assert_called_once_with(None, None, action, "nested", demo.WINDOW_UPDATES, marker)
         self.assertEqual(fixture.float_window.call_count, int(mode == "updates"))
         return [call.args[1] for call in send.call_args_list[1:]]
+
+    def test_xwayland_updates_require_their_own_consent(self):
+        log = demo.XWAYLAND_UPDATES_COMMITTED + demo.PRESENTED
+        self.assertEqual(self.updates(log=log, xdisplay=":3"), self.updates())
+        self.assertEqual(self.updates(xdisplay=":3", mode="updates-expire"), self.updates(mode="updates-expire"))
+        for change in [dict(log=log), dict(xdisplay=":3"), dict(xdisplay=":3", log=self.updates_log + log),
+                       dict(xdisplay=":3", log=demo.XWAYLAND_COMMITTED + demo.PRESENTED)]:
+            with self.subTest(change=change), self.assertRaises(SystemExit):
+                self.updates(**change)
 
     def test_update_checks_changed_then_compact_then_expired_then_replays(self):
         snapshot = dict(op="desktop.snapshot", scope=self.first["surface"])
@@ -489,7 +505,7 @@ class WindowEvidenceTests(unittest.TestCase):
         with patch("subprocess.check_output", side_effect=[
             tiled, tiled, tiled, '{"status":"ok"}', tiled, tiled, floating, floating,
         ]) as query:
-            fixture = demo.FootWindow(child)
+            fixture = demo.FixtureWindow(child)
             self.assertEqual(fixture.float_window(), self.after)
         self.assertEqual(query.call_args_list[3].args[0], [
             demo.CLI, "--socket", demo.ROOT / "run/control.sock", "--json", "window", "float", "42",
@@ -505,6 +521,98 @@ class WindowEvidenceTests(unittest.TestCase):
         with patch("subprocess.check_output", side_effect=[tiled, '{"status":"ok"}', replacement]):
             with self.assertRaisesRegex(SystemExit, "fixture window changed"):
                 fixture.float_window()
+
+    @patch("builtins.print")
+    @patch("time.sleep")
+    def test_xwayland_replacement_on_private_display(self, _sleep, _report):
+        log = demo.XWAYLAND_COMMITTED + demo.PRESENTED
+        replies = [dict(id=1, ok=True, granted=[]), self.compact, *[dict(self.refusal, id=i) for i in (4, 5, 2, 6)],
+                   dict(self.compact, id=7), dict(self.refusal, id=8), dict(self.refusal, id=2)]
+        display = {"xwayland_display": ":7"}
+        rows = [dict(self.tiled, app_id="zenity", title=demo.XWAYLAND_TITLE, id=i) for i in (10, 11)]
+        clients = [MagicMock(), MagicMock()]
+        for child in clients:
+            child.__enter__.return_value = child
+            child.poll.return_value = None
+            child.wait.side_effect = lambda *args, child=child: setattr(child.poll, "return_value", 0)
+        windows = [json.dumps(dict(data=[row])) for row in rows for _ in range(2)]
+        host = dict(DISPLAY=":9", WAYLAND_DISPLAY="host", WAYLAND_SOCKET="42", XAUTHORITY="host")
+        with (
+            patch.dict(demo.os.environ, host), patch.object(demo, "private_display"),
+            patch.object(demo, "host_log", return_value=log),
+            patch.object(demo, "fixture_query", side_effect=[{}, display, [], display]),
+            patch("subprocess.check_output", side_effect=windows),
+            patch("subprocess.Popen", side_effect=clients) as launch,
+            patch.object(demo, "prompt", return_value=self.first) as ask,
+            patch.object(demo, "exchange", side_effect=replies) as send,
+            demo.xwayland_fixture() as fixture,
+        ):
+            demo.rehearse(None, None, "allow", "nested", None, fixture)
+        ask.assert_called_once_with(None, None, "allow", "nested", demo.WINDOW_PROMPT, demo.XWAYLAND_COMMITTED)
+        self.assertEqual(send.call_args_list[-2].args[1],
+                         dict(id=8, op="desktop.snapshot", scope=self.first["surface"]))
+        for child, call in zip(clients, launch.call_args_list, strict=True):
+            env = call.kwargs["env"]
+            self.assertEqual((env["DISPLAY"], env["GDK_BACKEND"]), (":7", "x11"))
+            self.assertFalse(env.keys() & {"WAYLAND_SOCKET", "WAYLAND_DISPLAY", "XAUTHORITY"})
+            self.assertIn("--title=" + demo.XWAYLAND_TITLE, call.args[0])
+            child.terminate.assert_called_once()
+            child.wait.assert_called_once()
+
+    @patch("builtins.print")
+    @patch("time.sleep")
+    def test_xwayland_replacement_requires_timely_scoped_refusal(self, _sleep, _report):
+        snapshot = dict(op="desktop.snapshot", scope=self.first["surface"])
+        fixture = Mock(identifier=10, xdisplay=":2")
+        fixture.child.poll.return_value = None
+        for identifier, reply, elapsed, log in [(10, self.refusal, 1, ""), (11, self.first, 1, ""),
+                                                (11, self.refusal, 7, ""), (11, self.refusal, 1, demo.STOPPED)]:
+            with self.subTest(identifier=identifier, elapsed=elapsed, log=log), \
+                    patch.object(demo, "fixture_query", return_value=[]), \
+                    patch.object(demo, "xwayland_fixture") as new, patch("time.monotonic", return_value=elapsed), \
+                    patch.object(demo, "exchange", return_value=dict(reply, id=8)), \
+                    patch.object(demo, "host_log", return_value=log), self.assertRaises(SystemExit):
+                replacement = new.return_value.__enter__.return_value
+                replacement.identifier = identifier
+                replacement.child.poll.return_value = None
+                demo.check_replacement(None, snapshot, fixture, 6)
+
+    @patch.object(demo, "private_display")
+    @patch("subprocess.Popen")
+    def test_invalid_xwayland_displays_and_drm_never_launch(self, launch, _display):
+        for display in (":8", ":8.0", "other:7", ":1\n", ":a", 1, ""):
+            with self.subTest(display=display), \
+                    patch.object(demo, "fixture_query", return_value={"xwayland_display": display}), \
+                    self.assertRaises(SystemExit), demo.xwayland_fixture(":7" if display == ":8" else None):
+                self.fail("unexpected display accepted")
+        with self.assertRaises(SystemExit):
+            demo.main("allow", "drm", "xwayland")
+        launch.assert_not_called()
+
+    def test_xwayland_denial_and_expiry_do_not_replace_the_window(self):
+        replies = [dict(id=1, ok=True, granted=[]), dict(self.refusal, id=3), dict(self.refusal, id=2)]
+        fixture = Mock(spec=demo.FixtureWindow, xdisplay=":7", child=Mock())
+        for mode in ("deny", "expire"):
+            with (
+                self.subTest(mode=mode), patch("builtins.print"),
+                patch.object(demo, "prompt", return_value=replies[-1]) as ask,
+                patch.object(demo, "exchange", side_effect=replies),
+            ):
+                demo.rehearse(None, None, mode, "nested", None, fixture)
+                ask.assert_called_once_with(None, None, mode, "nested", demo.WINDOW_PROMPT, demo.XWAYLAND_COMMITTED)
+        fixture.child.terminate.assert_not_called()
+
+    def test_wrong_xwayland_window_aborts_and_reaps_child(self):
+        for window in [dict(self.tiled, title=demo.XWAYLAND_TITLE), dict(self.tiled, app_id="zenity", title="other")]:
+            with self.subTest(window=window), patch.object(demo, "private_xdisplay", return_value=":7"), \
+                    patch("subprocess.check_output", return_value=json.dumps(dict(data=[window]))), \
+                    patch("subprocess.Popen") as launch:
+                child = launch.return_value.__enter__.return_value
+                child.poll.return_value = None
+                with self.assertRaises(SystemExit), demo.xwayland_fixture():
+                    self.fail("unexpected window accepted")
+                child.terminate.assert_called_once()
+                child.wait.assert_called_once()
 
 
 class DrmEvidenceTests(unittest.TestCase):

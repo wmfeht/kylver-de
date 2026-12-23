@@ -11,15 +11,19 @@ if [[ ${1-} == --launcher ]]; then
         exit 2
     fi
     target=launcher
-elif [[ ${1-} == --window ]]; then
+elif [[ ${1-} == --window || ${1-} == --xwayland ]]; then
+    target=${1#--}
     shift
     if [[ $# != 1 || ! $1 =~ ^(allow|updates|updates-expire|deny|stop|expire)$ ]]; then
-        echo "Usage: mise run demo-automation-window -- allow|updates|updates-expire|deny|stop|expire" >&2
+        echo "Usage: mise run demo-automation-$target -- allow|updates|updates-expire|deny|stop|expire" >&2
         exit 2
     fi
-    target=window
 fi
-if [[ $target != panel && ! -x /usr/bin/foot ]]; then
+if [[ $target == xwayland ]]; then
+    for tool in Xwayland zenity; do
+        [[ -x /usr/bin/$tool ]] || { echo "Missing /usr/bin/$tool" >&2; exit 2; }
+    done
+elif [[ $target != panel && ! -x /usr/bin/foot ]]; then
     echo "Missing /usr/bin/foot" >&2
     exit 2
 fi
@@ -105,11 +109,17 @@ backend=$2
 target=$3
 shift 3
 cd "$HOME"
-env "$@" "KYLVER_TEST_${target^^}_INSPECTION=1" KYLVER_SHELL_BIN="$HOME/bin/demo-shell" \
+inspection=$target
+value=1
+if [[ $target == xwayland ]]; then
+    inspection=window
+    value=xwayland
+fi
+env "$@" "KYLVER_TEST_${inspection^^}_INSPECTION=$value" KYLVER_SHELL_BIN="$HOME/bin/demo-shell" \
     kylver --backend "$backend" --no-systemd --no-keyring --no-autostart \
     --control-socket "$KYLVER_SOCKET" --broker-bin "$HOME/bin/kylver-broker" >host.log 2>&1 &
 host=$!
-kylver-broker "--demo-$target-inspection" >broker.log 2>&1 &
+kylver-broker "--demo-$inspection-inspection" >broker.log 2>&1 &
 broker=$!
 cleanup() {
     # Keep timeout's monitored shell alive until all children exit or the group is killed.
