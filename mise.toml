@@ -370,7 +370,7 @@ output = "interleave"
 run = "./packaging/arch/qemu/launch-arch-vm.py --verify-login"
 
 [tasks.test-scenarios]
-description = "Run offline computer-use scenarios in a private driver environment"
+description = "Run offline and headless computer-use scenarios in a private driver environment"
 raw_args = true
 run = '''
 #!/usr/bin/env bash
@@ -379,7 +379,8 @@ if (( $# == 0 )); then
   shopt -s globstar nullglob
   set -- tests/scenarios/**/*.jsonl
 fi
-cargo run --quiet -p kylver-dev-driver -- "$@"
+cargo build --quiet --workspace --all-features --bin kylver --bin kylver-test-host --bin kylver-dev-driver
+"${CARGO_TARGET_DIR:-target}/debug/kylver-dev-driver" "$@"
 '''
 
 [tasks.test-zenity]
