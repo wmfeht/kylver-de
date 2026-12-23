@@ -11,7 +11,7 @@ The CLI and both development hosts share the versioned JSONL protocol in `kylver
 | [Private launcher rehearsal](#rehearse-launcher-selection) | A separate debug grant shares visible result positions, selection and input routing without names, query text or actions. | A private nested desktop opens two disposable windows and removes one result after approval. |
 | [Private bar rehearsal](#rehearse-status-bar-inspection) | An operator can approve read-only inspection of one offline test bar in a nested window or a [private DRM session](#verify-status-bar-stop-on-physical-displays). | Separate runs check a static bar, a changing counter and refusal after STOP. |
 | `kylver-dev-driver` | Production Rune bar, Audio and Bluetooth panels with fixture services. Session actions stay in the worker. | CPU pixels and control data up to `rendered_offline`. |
-| `kylver-dev-driver --isolated` | Private headless compositor with disposable clients and an optional Wayland application. | Snapshots up to `committed`. The selected application supports keyboard input, bounded AT-SPI discovery and window screenshots. Verify outcomes after `accepted`. |
+| `kylver-dev-driver --isolated` | Private headless compositor with disposable clients and an optional Wayland application. | Snapshots up to `committed`. The selected application supports keyboard input, bounded AT-SPI discovery, window screenshots and [pointer gestures](#send-pointer-gestures-to-a-private-window). Verify outcomes after `accepted`. |
 
 The driver runs from the checkout and is excluded from desktop installation. Both modes clear the ambient desktop environment. Use driver stdio or an explicit private socket and stop on connection failure. The ordinary compositor control socket speaks a separate protocol.
 
@@ -157,15 +157,29 @@ mise run demo-strata
 mise run demo-strata -- --show
 mise run demo-strata -- --overlays
 mise run demo-strata -- --rename
+mise run demo-strata -- --create
 ```
 
 The [demo](../../scripts/demo-strata.py) starts the installed file manager under Kylver, enters `Projects`, previews `Launch.txt`, closes the preview and returns to `Demo`. It checks the folder titles and accessible names. It verifies that the preview contains `Launch Strata on Wayland.` and saves five PNGs and a JSONL trace in a new `target/strata-demo-*` directory. Use `mise run demo-strata -- --strata /absolute/path/to/strata --output-dir /path/to/runs` to override the executable and output parent.
 
 Use `--overlays` to compare a populated directory before annotation, with every mapped control and with only Markdown files. The script checks all 57 file and folder rows and compares the three selected names, numbers and rectangles on the same frame. It checks refusal of a superseded capture and a filtered-out mark, clicks the project brief by its current mark number and verifies the preview text. This last check only needs positive evidence of the filename and document text because the preview can extend beyond the tree limit. Each run saves the screenshots and JSONL trace in its own directory. Add `--show` to see each step.
 
-Use `--rename` to open the writable sample project, invoke the Rename editor with F2, replace `Launch.txt` with `Brief.txt` and check the preview text. The script checks that the old row disappears and saves four screenshots. The [disposable workspace](#test-file-changes-in-a-disposable-workspace) is discarded when the session ends.
+Use `--rename` to open the writable sample project, invoke the Rename editor with F2, replace `Launch.txt` with `Brief.txt` and check the preview text. The script checks that the old row disappears and saves four screenshots.
+
+Use `--create` to open the context menu with a secondary click on the `Launch.txt` mark. The parent menu overlaps its items, so the demo uses the verified pixel bounds of **New File** in the new capture. It renames the resulting `new file` to `Report.txt` and saves five screenshots. Both file workflows close Strata and [check the files](#test-file-changes-in-a-disposable-workspace) inside the same sandbox before the workspace disappears.
 
 The demo needs Python 3, Bubblewrap at `/usr/bin/bwrap`, user namespaces, `/usr/bin/dbus-daemon`, `/usr/lib/at-spi2-registryd` and a Strata build with AT-SPI support. The driver starts a private accessibility bus when inspection is granted. A missing provider can leave discovery unavailable while keyboard input and capture still work.
+
+### Collect Strata QA evidence
+
+Run the three checks together without opening a preview. Each case gets a fresh private session. Pass `--strata` or `--output-dir` to override the executable or output parent.
+
+```sh
+mise run qa-strata
+mise run qa-strata -- --video --strata /absolute/path/to/strata --output-dir /path/to/runs
+```
+
+The runner prints the owner-only `strata-qa-*` directory. Read `summary.txt` or parse `report.json`, then inspect the logs, JSONL traces and PNGs for the overlay, rename and creation cases. With `--video`, `checkpoints.mp4` shows each saved screenshot for two seconds. It omits activity between captures. Use trace timestamps for timing.
 
 ## Operate a Wayland application
 
@@ -188,6 +202,8 @@ target/debug/kylver-dev-driver --isolated --clients 0 --stdio \
 ```
 
 Create, edit or rename files there and compare against the read-only originals under `/tmp/Demo`. Each session starts with a fresh copy. Bubblewrap uses `--tmp-overlay` to store changes on private tmpfs. If Bubblewrap lacks this option or the kernel disallows OverlayFS in user namespaces, startup fails. Omit `--writable-demo` for read-only scenarios. The Firefox form fixture rejects this flag.
+
+For an independent check, add `--verify-demo create` or `--verify-demo rename` at startup with `--demo-files --writable-demo`. Close the application with `window.manage` while the driver stays connected. After a successful application exit, `/usr/bin/python3` inside Bubblewrap checks the exact filenames and bytes under both copies of `Projects`. The read-only originals must stay intact. The writable directory must contain only the originals plus an empty `Report.txt` for creation, or the unchanged `Notes.txt` and a byte-for-byte rename of `Launch.txt` to `Brief.txt` for renaming. Poll `desktop.snapshot` with a deadline. Require the same `application.window`, `application.status` of `exited` and `application.workspace_verified` of `true`.
 
 ### Start an application session
 
@@ -241,23 +257,29 @@ Only supported control roles with usable bounds intersecting the screenshot rece
 
 Use `role` for an exact role match and `name_suffix` for a case-sensitive suffix. The default deterministic strategy removes exact duplicates and orders controls by position. Use `strategy: "raw"` and pass `next_offset` as `offset` to page through results. Compare only the same frame and crop. Each screenshot issues a new capture ID. A mark alone gives no permission to interact with the application.
 
-### Click a private window
+### Send pointer gestures to a private window
 
-With `inspect`, `capture` and `foreground_input`, send one primary click against the latest screenshot. Replace the capture ID, window reference, structural revision and pixel coordinates with values from the current session. Use the target in the delivered PNG, never the number label.
-
-```jsonl
-{"id":16,"op":"input.perform","capture":"CAPTURE_ID","expect_focus":"WINDOW_REF","expected_revision":12,"request_id":"select-file","events":[{"click_px":[930,551]}]}
-```
-
-Alternatively, supply the `mark` number from the latest screenshot's `control_map.marks` and use one `click` event. Replace `75` with the number returned for the intended control. This sends a primary pointer click to the control's center. It does not invoke an AT-SPI action.
+Request `inspect`, `capture` and `foreground_input` on the isolated driver. Confirm the application has focus and owns the keyboard. Choose **one event per request** against the latest screenshot. Replace the capture ID, window reference, settled structural revision and target in these alternatives. Use a fresh `request_id` for each new action.
 
 ```jsonl
-{"id":17,"op":"input.perform","capture":"CAPTURE_ID","mark":75,"expect_focus":"WINDOW_REF","expected_revision":12,"request_id":"select-brief","events":[{"click":true}]}
+{"id":16,"op":"input.perform","capture":"CAPTURE_ID","expect_focus":"WINDOW_REF","expected_revision":12,"request_id":"select-file","events":[{"click_px":[350,82]}]}
+{"id":17,"op":"input.perform","capture":"CAPTURE_ID","mark":75,"expect_focus":"WINDOW_REF","expected_revision":12,"request_id":"open-menu","events":[{"secondary_click":true}]}
 ```
 
-Only marks on the returned page are eligible. The driver rechecks the accessible names, roles and bounds. It refuses clipped or overlapping targets, including overlaps with filtered controls. If the center pixel covers content outside the target in a scaled preview, capture again at native resolution.
+| Gesture | Pixel event with `capture` | Control event with `capture` and `mark` |
+| --- | --- | --- |
+| Hover | `{"hover_px":[350,82]}` | `{"hover":true}` |
+| Primary click | `{"click_px":[350,82]}` | `{"click":true}` |
+| Secondary click | `{"secondary_click_px":[350,82]}` | `{"secondary_click":true}` |
+| Double-click | `{"double_click_px":[350,82]}` | `{"double_click":true}` |
+| Scroll | `{"scroll_px":{"point":[350,82],"steps":[0,1]}}` | `{"wheel":[0,1]}` |
+| Primary drag | `{"drag_px":[[350,82],[420,130]]}` | Pixel coordinates only |
 
-An out-of-bounds point is invalid. A new capture supersedes the previous one. A frame change, moved window or failed hit check can also invalidate a click. Inspect again after refusal. Verify the result independently after an accepted click. This route does not support held buttons, dragging or scrolling.
+Use `[x,y]` coordinates inside the delivered PNG, including any crop and preview scaling. Never target the number label. For a mark, use its number from the current page of `control_map.marks`. The driver rechecks accessible names, roles and bounds before sending pointer input at the control's center. This leaves AT-SPI read-only. Clipped or overlapping targets are refused, including overlaps with filtered controls. If the center pixel covers content outside the target in a scaled preview, capture again at native resolution.
+
+Scroll steps are integer `[horizontal,vertical]` pairs from −10 to 10 per axis. Positive values scroll right or down. At least one step must be nonzero. Drag endpoints must map to distinct native pixels at most 4096 pixels apart per axis. The compositor checks the whole path against one visible Wayland surface, including any subsurface boundaries, before pressing the primary button. It releases the button in the same compositor turn. Held buttons and compositor routing are unavailable.
+
+Use `"dry_run":true` for rehearsal and check for `"status":"rehearsed"` and `"delivered":false`. A new screenshot supersedes the old capture. Reinspect after any change to focus, frame, geometry or hit target. After `accepted`, check the expected title, control or pixels independently. If the outcome is `unknown`, inspect before deciding whether another action is safe.
 
 ## Submit a Firefox form
 
@@ -271,6 +293,8 @@ target/debug/kylver-dev-driver --isolated --clients 0 --stdio \
 ```
 
 For this executable, `--demo-files` supplies a local form and disposable profile preferences. Use the application handshake and focus checks above. Wait for the page title `Ready to save` before sending `[{"text":"Wayland 42!"},{"key":"Enter"}]` in `input.perform.events`. The [test](../../crates/kylver-dev-driver/tests/firefox.rs) verifies the title changes to `Saved Wayland 42!` and the saved message appears in a new frame. Firefox may append its name to the title. With AT-SPI, look for the `entry` named `Message` and the `button` named `Save note`.
+
+The [pointer test](../../crates/kylver-dev-driver/tests/firefox/pointer.rs) in `mise run test-firefox` opens `file:///tmp/Demo/pointer.html` with the same profile setup. It locates both targets in the screenshot, checks refusal for the wrong expected focus and rehearses each gesture. The page title confirms hover, context menu request, double-click, scrolling down and right, then release of the primary button over the destination.
 
 ## Type into an isolated Zenity dialog
 
