@@ -15,11 +15,36 @@ pub(super) fn requested() -> bool {
     std::env::var_os("KYLVER_PRIVATE_APP_QA").is_some_and(|value| value == "1")
 }
 
+#[derive(Default)]
+struct Slots {
+    pending: usize,
+    failed: bool,
+}
+
+impl Slots {
+    fn ready(&self) -> bool {
+        !self.failed && self.pending < 2
+    }
+
+    fn submit<T>(&mut self, buffer: Option<T>) -> Option<T> {
+        if buffer.is_some() {
+            self.pending += 1;
+        } else {
+            self.failed = true;
+        }
+        buffer
+    }
+
+    fn release(&mut self) {
+        self.pending = self.pending.saturating_sub(1);
+    }
+}
+
 pub(super) struct Frames {
     shm: wl_shm::WlShm,
     queue: QueueHandle<WaylandAppState>,
     scratch: Vec<u8>,
-    pending: usize,
+    slots: Slots,
 }
 
 impl Frames {
@@ -28,8 +53,20 @@ impl Frames {
             shm,
             queue,
             scratch: Vec::new(),
-            pending: 0,
+            slots: Slots::default(),
         }
+    }
+
+    pub(super) fn ready(&self) -> bool {
+        self.slots.ready()
+    }
+
+    pub(super) fn check(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.slots.failed,
+            "failed to publish private Settings frame"
+        );
+        Ok(())
     }
 
     pub(super) fn attach(
@@ -39,14 +76,14 @@ impl Frames {
         width: u32,
         height: u32,
         scale: f32,
-    ) {
+    ) -> bool {
         let buffer = self.buffer(runtime, width, height, scale);
-        // Withdraw an older image when the new frame cannot be published.
-        surface.attach(buffer.as_ref(), 0, 0);
-        if buffer.is_some() {
-            self.pending += 1;
-            surface.damage(0, 0, width as i32, height as i32);
-        }
+        let Some(buffer) = self.slots.submit(buffer) else {
+            return false;
+        };
+        surface.attach(Some(&buffer), 0, 0);
+        surface.damage(0, 0, width as i32, height as i32);
+        true
     }
 
     fn buffer(
@@ -56,7 +93,7 @@ impl Frames {
         height: u32,
         scale: f32,
     ) -> Option<wl_buffer::WlBuffer> {
-        let len = byte_count(width, height, scale, self.pending)?;
+        let len = byte_count(width, height, scale)?;
         self.scratch.resize(len, 0);
         let scene = Scene::new(
             &runtime.instances,
@@ -90,9 +127,8 @@ impl Frames {
     }
 }
 
-fn byte_count(width: u32, height: u32, scale: f32, pending: usize) -> Option<usize> {
-    if pending >= 2 || scale != 1.0 || !(1..=2048).contains(&width) || !(1..=2048).contains(&height)
-    {
+fn byte_count(width: u32, height: u32, scale: f32) -> Option<usize> {
+    if scale != 1.0 || !(1..=2048).contains(&width) || !(1..=2048).contains(&height) {
         return None;
     }
     Some((4 * width * height) as usize)
@@ -113,7 +149,7 @@ impl Dispatch<wl_buffer::WlBuffer, ()> for WaylandAppState {
         if let wl_buffer::Event::Release = event {
             buffer.destroy();
             if let Some(frames) = &mut state.pixels {
-                frames.pending = frames.pending.saturating_sub(1);
+                frames.slots.release();
             }
         }
     }
@@ -124,15 +160,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn private_frames_require_native_capture_dimensions_and_available_buffer() {
-        assert_eq!(byte_count(2048, 2048, 1.0, 1), Some(16 * 1024 * 1024));
-        assert_eq!(byte_count(640, 480, 1.0, 2), None);
+    fn private_frames_resume_after_buffer_release() {
+        let mut slots = Slots::default();
+        assert_eq!(slots.submit(Some(1)), Some(1));
+        assert!(slots.ready());
+        assert_eq!(slots.submit(Some(2)), Some(2));
+        assert!(!slots.ready());
+        slots.release();
+        assert!(slots.ready());
+        assert_eq!(slots.submit(Some(3)), Some(3));
+        assert!(!slots.ready());
+        slots.release();
+        assert!(slots.ready());
+        assert_eq!(slots.submit(None::<u8>), None);
+        slots.release();
+        assert!(!slots.ready());
+    }
+
+    #[test]
+    fn private_frames_require_native_capture_dimensions() {
+        assert_eq!(byte_count(2048, 2048, 1.0), Some(16 * 1024 * 1024));
         for invalid in [0, 2049, u32::MAX] {
-            assert_eq!(byte_count(800, invalid, 1.0, 0), None);
-            assert_eq!(byte_count(invalid, 800, 1.0, 0), None);
+            assert_eq!(byte_count(800, invalid, 1.0), None);
+            assert_eq!(byte_count(invalid, 800, 1.0), None);
         }
         for scale in [0.0, 0.5, 1.25, 2.0, f32::NAN] {
-            assert_eq!(byte_count(800, 600, scale, 0), None);
+            assert_eq!(byte_count(800, 600, scale), None);
         }
     }
 }

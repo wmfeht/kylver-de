@@ -101,6 +101,10 @@ pub fn run_wayland_settings(initial_target: PageTarget) -> Result<()> {
     // Process any events captured during initial roundtrip, render the opening frame, and arm
     // the adaptive hardware-polling timer only if the opening page requires it.
     data.dispatch_and_render();
+    #[cfg(all(feature = "private-qa", debug_assertions))]
+    if let Some(frames) = &data.wayland.pixels {
+        frames.check()?;
+    }
     event_loop
         .run(None, &mut data, LoopData::dispatch_and_render)
         .context("kylver-settings calloop event loop failed")?;
@@ -111,6 +115,10 @@ pub fn run_wayland_settings(initial_target: PageTarget) -> Result<()> {
     data.xdg_surface.destroy();
     data.wl_surface.destroy();
     let _ = data.conn.flush();
+    #[cfg(all(feature = "private-qa", debug_assertions))]
+    if let Some(frames) = &data.wayland.pixels {
+        frames.check()?;
+    }
     Ok(())
 }
 

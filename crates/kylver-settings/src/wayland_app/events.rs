@@ -315,6 +315,16 @@ impl LoopData {
             return;
         }
 
+        #[cfg(all(feature = "private-qa", debug_assertions))]
+        if self
+            .wayland
+            .pixels
+            .as_ref()
+            .is_some_and(|frames| !frames.ready())
+        {
+            return;
+        }
+
         let now = Instant::now();
         let dt = now.duration_since(self.last_frame_at).as_secs_f64();
         self.last_frame_at = now;
@@ -330,6 +340,13 @@ impl LoopData {
                 }
                 let w = self.logical_width.max(1);
                 let h = self.logical_height.max(1);
+                #[cfg(all(feature = "private-qa", debug_assertions))]
+                if let Some(frames) = &mut self.wayland.pixels
+                    && !frames.attach(&self.wl_surface, self.runtime.runtime(), w, h, self.scale)
+                {
+                    self.loop_signal.stop();
+                    return;
+                }
                 if wayland_client::Proxy::version(&self.rune_surface) >= 2 {
                     self.rune_surface
                         .set_render_scale((self.scale * 120.0).round().max(1.0) as u32);
@@ -350,10 +367,6 @@ impl LoopData {
                 );
                 self.xdg_surface
                     .set_window_geometry(0, 0, w as i32, h as i32);
-                #[cfg(all(feature = "private-qa", debug_assertions))]
-                if let Some(frames) = &mut self.wayland.pixels {
-                    frames.attach(&self.wl_surface, self.runtime.runtime(), w, h, self.scale);
-                }
                 self.wl_surface.commit();
                 let _ = self.conn.flush();
             }
