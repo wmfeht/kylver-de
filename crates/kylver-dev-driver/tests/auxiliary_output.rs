@@ -30,11 +30,25 @@ fn launch_probe() -> (tempfile::TempDir, Command) {
     (dir, command)
 }
 
-fn invalid_scenarios() -> [(String, &'static str); 4] {
+fn invalid_scenarios() -> [(String, &'static str); 7] {
     let mixed = r#"{"version":1,"scenario":"display","host":"isolated","backend":"headless","variants":[{"id":"virtual"},{"id":"wall","timing":"realtime"}]}"#;
     let stale = r#"{"desktop":{"action":"switch_workspace","output":"old","workspace":2}}"#;
     let malformed = r#"{"fault":{"hotplug_output":false,"output":0}}"#;
+    let window = r#"{"remember":{"window":{"app_id":"org.kylver.Fixture1"}},"as":"one"}"#;
+    let move_output = r#"{"window":{"ref":"one","action":"move_output","output":"old"}}"#;
+    let move_workspace = r#"{"window":{"ref":"one","action":"move_workspace","workspace":2}}"#;
+    let expect = r#"{"expect":{"window":{"ref":"one","output":"old"}},"message":"old display"}"#;
+    let reconnected = format!("{HEADER}\n{window}\n{PLUG}\n{BIND}\n{UNPLUG}\n{PLUG}");
     [
+        (
+            format!("{reconnected}\n{move_output}"),
+            "stale output alias",
+        ),
+        (format!("{reconnected}\n{expect}"), "stale output alias"),
+        (
+            format!("{mixed}\n{window}\n{move_workspace}"),
+            "window moves require virtual timing",
+        ),
         (
             format!("{HEADER}\n{PLUG}\n{BIND}\n{UNPLUG}\n{PLUG}\n{stale}"),
             "stale output alias",

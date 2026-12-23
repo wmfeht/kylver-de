@@ -312,6 +312,27 @@ mod tests {
     }
 
     #[test]
+    fn membership_checks_use_observed_output_and_workspace() {
+        let run = scenario(
+            r#"{"remember":{"output":0},"as":"screen"}
+{"remember":{"window":{"app_id":"org.kylver.Fixture1"}},"as":"one"}
+{"expect":{"window":{"ref":"one","workspace":1,"output":"screen"}},"message":"wrong place"}"#,
+        );
+        commands(&run, |_, _, _| Ok(scene())).expect("matching window");
+        for (field, value) in [
+            ("workspace", json!(2)),
+            ("output", json!("screen")),
+            ("output", json!("o2")),
+            ("output", Value::Null),
+        ] {
+            let mut observed = scene();
+            observed["windows"][0][field] = value;
+            let error = commands(&run, |_, _, _| Ok(observed.clone())).expect_err(field);
+            assert!(error.to_string().contains("tiles/default:4 wrong place"));
+        }
+    }
+
+    #[test]
     fn geometry_requires_concrete_nonempty_tiles_and_resolved_bounds() {
         let run = scenario(
             r#"{"remember":{"window":{"app_id":"org.kylver.Fixture1"}},"as":"one"}
