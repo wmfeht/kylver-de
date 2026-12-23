@@ -279,6 +279,7 @@ fn calculator_result_card_visual(
     row()
         .key(row_element_key(idx))
         .role("option")
+        .a11y_selected(active)
         .label(a11y_label)
         .w_full()
         .min_h(72.0)

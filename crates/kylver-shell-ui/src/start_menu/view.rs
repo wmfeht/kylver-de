@@ -481,7 +481,7 @@ fn apply_row_selection(mut row_el: El, selected: bool, look: &KylverLook) -> El 
             .fill(selected_fill)
             .outline(1.0, -1.0, kit.c.border_focus);
     }
-    row_el
+    row_el.a11y_selected(selected)
 }
 
 const fn short_badge_label(badge: AppBadge) -> Option<&'static str> {

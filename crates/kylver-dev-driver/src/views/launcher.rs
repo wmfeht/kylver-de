@@ -3,6 +3,9 @@
 use std::sync::{Arc, mpsc};
 
 use anyhow::{Context, Result, ensure};
+use kylver_protocol::automation::ControlState;
+#[cfg(debug_assertions)]
+use kylver_protocol::ipc::broker::panel::PanelTree;
 use kylver_services::{LauncherActionKind, LauncherLayout, PinnedLayout, ServiceHub};
 use kylver_shell_core::{
     KeyboardMode, PanelDriver, RunePanelComponent, ShellAction, ShellDispatcher, SurfaceContext,
@@ -15,6 +18,22 @@ use rune::{Key, KeyEvent, Mods};
 use serde_json::{Value, json};
 
 const SIZE: (f32, f32) = (1440., 900.);
+
+#[cfg(debug_assertions)]
+fn launcher_projection(tree: &PanelTree) -> Result<PanelTree> {
+    use kylver_protocol::automation::NameStatus;
+
+    let mut tree = tree.clone();
+    tree.restrict_to_launcher();
+    ensure!(
+        tree.nodes.iter().all(|row| row.role == "option"
+            && row.name.is_none()
+            && row.name_status == NameStatus::Missing
+            && row.actions.is_empty()),
+        "launcher exposed more than anonymous result rows"
+    );
+    Ok(tree)
+}
 
 struct Launcher {
     panel: RunePanelComponent<StartMenuState>,
@@ -54,6 +73,43 @@ impl Launcher {
         Ok(())
     }
 
+    fn check_rows(&mut self, count: usize, selected: usize) -> Result<()> {
+        const SURFACE: u32 = 1;
+        self.panel.observe_next_frame(SURFACE);
+        self.frame()?;
+        let runtime = self.panel.cpu_runtime();
+        let tree = self
+            .panel
+            .panel_tree(SURFACE, runtime.frame_seq())
+            .context("missing committed launcher observation")?;
+        #[cfg(debug_assertions)]
+        let tree = launcher_projection(tree)?;
+        let actual = tree
+            .nodes
+            .iter()
+            .filter(|node| node.role == "option")
+            .count();
+        ensure!(
+            actual == count,
+            "expected {count} launcher rows, found {actual}"
+        );
+        let mut selection = tree
+            .nodes
+            .iter()
+            .filter(|node| node.states.contains(&ControlState::Selected));
+        let row = selection.next().context("launcher has no selected row")?;
+        ensure!(selection.next().is_none(), "ambiguous launcher selection");
+        let (bounds, _) = runtime
+            .runtime()
+            .presented(&row_element_key(selected))
+            .context("selected row is missing")?;
+        ensure!(
+            row.bounds_logical == bounds.map(f64::from),
+            "launcher selection bounds differ from the displayed row"
+        );
+        Ok(())
+    }
+
     fn key(&mut self, key: Key) -> Result<()> {
         self.panel.on_key(
             KeyEvent {
@@ -83,7 +139,7 @@ impl Launcher {
         self.window(self.panel.cpu_runtime().runtime().state.search_selected)
     }
 
-    fn navigate(&mut self) -> Result<(u64, u64)> {
+    fn navigate(&mut self, windows: usize) -> Result<(u64, u64)> {
         for ch in "fjord".chars() {
             self.key(Key::Text(ch.to_string()))?;
         }
@@ -103,8 +159,9 @@ impl Launcher {
         );
         self.key(Key::Down)?;
         ensure!(self.selected()? == expected, "keyboard navigation failed");
+        self.check_rows(windows, 1)?;
         self.panel.on_pointer_move(x + 1., y);
-        self.frame()?;
+        self.check_rows(windows, 1)?;
         ensure!(
             self.selected()? == expected,
             "one pixel of pointer motion changed the selection"
@@ -112,7 +169,7 @@ impl Launcher {
         Ok((removed, expected))
     }
 
-    fn confirm(&mut self, hub: &ServiceHub, removed: u64, expected: u64) -> Result<Value> {
+    fn refresh(&mut self, hub: &ServiceHub, remaining: usize) -> Result<()> {
         let ctx = SurfaceContext::new(
             START_MENU_ID,
             Arc::new(hub.snapshot()),
@@ -122,7 +179,10 @@ impl Launcher {
             true,
         );
         self.panel.on_context(&ctx);
-        self.frame()?;
+        self.check_rows(remaining, 0)
+    }
+
+    fn confirm(&mut self, removed: u64, expected: u64) -> Result<Value> {
         ensure!(
             self.window(0)? == expected,
             "window removal did not move target to first row"
@@ -165,6 +225,21 @@ impl Launcher {
     }
 }
 
+fn check_windows(hub: &ServiceHub) -> Result<()> {
+    let mut compositor = build_compositor_snapshot(FixtureProfile::Rich, SIZE, 1.);
+    compositor.windows.truncate(2);
+    hub.update_compositor_snapshot(compositor.clone());
+    let mut browse = Launcher::new(hub)?;
+    browse
+        .panel
+        .on_command("show", &["windows".to_owned()], &browse.dispatcher)
+        .map_err(anyhow::Error::msg)?;
+    browse.check_rows(2, 0)?;
+    compositor.windows.truncate(1);
+    hub.update_compositor_snapshot(compositor);
+    browse.refresh(hub, 1)
+}
+
 pub(super) fn check() -> Result<Value> {
     let hub = ServiceHub::offline();
     apply_fixture(&hub, FixtureProfile::Rich, SIZE, 1.);
@@ -173,14 +248,17 @@ pub(super) fn check() -> Result<Value> {
     config.launcher.pinned_layout = PinnedLayout::List;
     config.launcher.show_open_windows = true;
     hub.set_config(config);
+    check_windows(&hub)?;
     let mut compositor = build_compositor_snapshot(FixtureProfile::Rich, SIZE, 1.);
     for window in &mut compositor.windows {
         window.title = format!("Fjord {}", window.id);
     }
     hub.update_compositor_snapshot(compositor.clone());
     let mut launcher = Launcher::new(&hub)?;
-    let (removed, expected) = launcher.navigate()?;
+    let (removed, expected) = launcher.navigate(compositor.windows.len())?;
     compositor.windows.retain(|w| w.id != removed);
+    let remaining = compositor.windows.len();
     hub.update_compositor_snapshot(compositor);
-    launcher.confirm(&hub, removed, expected)
+    launcher.refresh(&hub, remaining)?;
+    launcher.confirm(removed, expected)
 }
