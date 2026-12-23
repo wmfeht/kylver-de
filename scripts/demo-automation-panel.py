@@ -18,6 +18,8 @@ BROKER = ROOT / "run/kylver-broker.sock"
 PROMPT = {"id": 2, "op": "ui.inspect", "scope": "status_bar"}
 WINDOW_PROMPT = {"id": 2, "op": "desktop.snapshot", "scope": "focused_window"}
 WINDOW_COMMITTED = "Protected window prompt committed"
+WINDOW_UPDATES = dict(WINDOW_PROMPT, scope="focused_window_updates")
+UPDATES_COMMITTED = "Protected window updates prompt committed"
 COMMITTED = "Protected status bar prompt committed"
 STOPPED = "STOP badge stopped by user"
 DRM_MARKER = "PANEL_DRM "
@@ -189,25 +191,57 @@ def private_display():
     raise SystemExit("The private display and status bar did not appear.")
 
 
-def settled_window(child):
-    deadline = time.monotonic() + 10
+def fixture_window(child, expected_id):
+    check(child.poll() is None, "The disposable window closed early.")
+    report = subprocess.check_output(
+        [CLI, "--socket", ROOT / "run/control.sock", "--json", "window", "list"], timeout=3
+    )
+    windows = json.loads(report)["data"]
+    if expected_id is None and (not windows or not windows[0].get("app_id")):
+        return None
+    check(len(windows) == 1 and windows[0]["app_id"] == "private.fixture",
+          "Expected only the disposable Foot window.")
+    window = windows[0]
+    check(type(window["id"]) is int and window["id"] >= 0
+          and (expected_id is None or window["id"] == expected_id), "The fixture window changed.")
+    return window
+
+
+def settled_window(child, expected_id=None, original_bounds=None):
+    deadline = time.monotonic() + (10 if expected_id is None else 3)
     previous = None
     while time.monotonic() < deadline:
-        check(child.poll() is None, "The disposable window closed early.")
-        report = subprocess.check_output(
-            [CLI, "--socket", ROOT / "run/control.sock", "--json", "window", "list"], timeout=3
-        )
-        windows = json.loads(report)["data"]
-        window = windows[0] if len(windows) == 1 else None
-        if (window and window == previous and window["app_id"] == "private.fixture"
-                and window["focused"] and not window["settling"]):
+        window = fixture_window(child, expected_id)
+        if window and window == previous and window["focused"] and not window["settling"]:
             bounds = window["visual_bounds_logical"]
             check(isinstance(bounds, list) and len(bounds) == 4 and all(type(v) is int for v in bounds)
                   and min(bounds[2:]) > 0, "Invalid fixture window geometry.")
-            return bounds
+            if original_bounds is None or (window["floating"] is True and bounds != original_bounds):
+                return window
         previous = window
         time.sleep(0.1)
     raise SystemExit("Expected one settled, focused Foot window.")
+
+
+class FootWindow:
+    def __init__(self, child):
+        self.child = child
+        window = settled_window(child)
+        self.identifier = window["id"]
+        self.bounds = window["visual_bounds_logical"]
+
+    def float_window(self):
+        window = fixture_window(self.child, self.identifier)
+        check(window["focused"] and not window["settling"] and window["floating"] is False
+              and window["visual_bounds_logical"] == self.bounds, "Expected the original tiled window.")
+        # The isolated fixture changes the layout independently of the read-only broker session.
+        result = subprocess.check_output(
+            [CLI, "--socket", ROOT / "run/control.sock", "--json", "window", "float", str(self.identifier)],
+            timeout=3,
+        )
+        check(json.loads(result)["status"] == "ok", "Could not float the fixture window.")
+        changed = settled_window(self.child, self.identifier, self.bounds)
+        return changed["visual_bounds_logical"]
 
 
 @contextmanager
@@ -217,7 +251,7 @@ def window_fixture():
     with subprocess.Popen(command, env=dict(os.environ, WAYLAND_DISPLAY=private_display()),
                           stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as child:
         try:
-            yield settled_window(child)
+            yield FootWindow(child)
         finally:
             child.terminate()
             try:
@@ -264,6 +298,9 @@ def prompt(client, stream, mode, backend, request=PROMPT, committed=COMMITTED):
     }
     if request == WINDOW_PROMPT and mode in ("allow", "stop"):
         instructions[mode] = "Click Allow for 10 seconds, then keep the mouse still and the desktop focused."
+    if request == WINDOW_UPDATES:
+        instructions["updates"] = ("Click Allow for 10 seconds. Watch the test window switch to floating. "
+                                   "Keep the mouse still and the desktop focused.")
     started = time.monotonic()
     send(stream, request)
     while not select.select([client], [], [], 0.05)[0]:
@@ -456,10 +493,47 @@ def verify_window_stop(stream, snapshot):
     print("Escape stopped inspection. A fresh scoped snapshot was refused.")
 
 
-def approved_window(stream, first, mode, bounds):
+def window_presentation(marker):
     log = host_log()
-    check(log.count(WINDOW_COMMITTED) == log.count(PRESENTED) == 1
-          and log.index(WINDOW_COMMITTED) < log.index(PRESENTED), "Expected STOP after the window prompt.")
+    prompts = sum(log.count(name) for name in (COMMITTED, WINDOW_COMMITTED, UPDATES_COMMITTED))
+    check(prompts == log.count(marker) == log.count(PRESENTED) == 1 and STOPPED not in log
+          and log.index(marker) < log.index(PRESENTED), "Expected STOP after the window prompt.")
+
+
+def approved_window_updates(stream, first, fixture):
+    window_presentation(UPDATES_COMMITTED)
+    verify_window(first, fixture.bounds)
+    bounds = fixture.float_window()
+    snapshot = dict(op="desktop.snapshot", scope=first["surface"])
+    previous = first
+    # Allow trailing surface commits but reserve the eighth read for a stale cursor.
+    for number in range(3, 9):
+        reply = exchange(stream, dict(snapshot, id=number, changes_since=previous["cursor"]))
+        if reply.get("unchanged") is True:
+            expected = {k: previous[k] for k in ("surface", "cursor", "structural_revision")}
+            check(previous is not first and reply == dict(expected, id=number, ok=True, unchanged=True),
+                  "Expected a compact read only after the window changed.")
+            break
+        verify_window(reply, bounds)
+        check(reply["surface"] == first["surface"] and reply["cursor"] > previous["cursor"]
+              and reply["window"] != previous["window"], "Expected a fresh snapshot of the same surface.")
+        previous = reply
+        time.sleep(1 if number == 3 else 0.15)
+    else:
+        raise SystemExit("The updated window did not settle within the read limit.")
+    stale = exchange(stream, dict(snapshot, id=number + 1, changes_since=first["cursor"]))
+    check(stale.keys() == {"id", "ok", "error"} and stale["ok"] is False
+          and stale["error"].get("code") == "cursor_expired"
+          and stale["error"].keys() <= {"code", "message"}
+          and stale["error"].get("message", "") in ("", "window cursor expired"),
+          "Expected the old cursor to expire without returning data.")
+    denied(exchange(stream, dict(WINDOW_UPDATES, id=10)))
+    denied(exchange(stream, dict(WINDOW_PROMPT, id=11)))
+    print(f"Window changed to {bounds[2]}×{bounds[3]}. Verified a fresh reference, compact read and cursor expiry.")
+
+
+def approved_window(stream, first, mode, bounds):
+    window_presentation(WINDOW_COMMITTED)
     verify_window(first, bounds)
     snapshot = dict(id=3, op="desktop.snapshot", scope=first["surface"])
     compact = exchange(stream, dict(snapshot, changes_since=first["cursor"]))
@@ -478,19 +552,26 @@ def approved_window(stream, first, mode, bounds):
               "The window snapshot did not remain stable.")
 
 
-def rehearse(client, stream, mode, backend, layout, bounds=None):
+def rehearse(client, stream, mode, backend, layout, fixture=None):
     hello = exchange(stream, {"id": 1, "op": "hello", "version": 1, "request": ["inspect"]})
     check(hello["ok"] and hello["granted"] == [], "Expected zero initial grants.")
-    request, marker = (WINDOW_PROMPT, WINDOW_COMMITTED) if bounds is not None else (PROMPT, COMMITTED)
+    request, marker = PROMPT, COMMITTED
+    if fixture is not None:
+        request, marker = WINDOW_PROMPT, WINDOW_COMMITTED
+        if mode in ("updates", "updates-expire"):
+            request, marker = WINDOW_UPDATES, UPDATES_COMMITTED
+            mode = "expire" if mode == "updates-expire" else "updates"
     reply = prompt(client, stream, mode, backend, request, marker)
     shown = trigger = None
-    updates = UpdateReads(stream) if mode == "updates" else None
+    updates = UpdateReads(stream) if mode == "updates" and fixture is None else None
     if mode in ("deny", "expire"):
         denied(reply)
         denied(exchange(stream, dict(request, id=3)))
         print("Readiness recovered. No data was returned on the request or retry.")
-    elif bounds is not None:
-        approved_window(stream, reply, mode, bounds)
+    elif request == WINDOW_UPDATES:
+        approved_window_updates(stream, reply, fixture)
+    elif fixture is not None:
+        approved_window(stream, reply, mode, fixture.bounds)
     else:
         if backend == "drm":
             shown = presentation(host_log(), layout)
@@ -504,14 +585,15 @@ def rehearse(client, stream, mode, backend, layout, bounds=None):
     return shown, trigger
 
 
-def run(mode, backend, bounds=None):
+def run(mode, backend, fixture=None):
     bar = await_ready(stable=True)
     layout = drm_layout(bar["output_name"]) if backend == "drm" else None
     if layout and mode in ("deny", "expire"):
         print("DRM displays", json.dumps(list(layout.values()), sort_keys=True))
-    if bounds is None:
+    if fixture is None:
         print(f"Test bar on {bar['output_name']} at {bar['width']}×{bar['height']} logical pixels.")
     else:
+        bounds = fixture.bounds
         print(f"Disposable Foot window on {bar['output_name']} at {bounds[2]}×{bounds[3]} logical pixels.")
     command = [CLI, "drive", "--socket", BROKER, "--stdio"]
     client, peer = socket.socketpair()
@@ -520,7 +602,7 @@ def run(mode, backend, bounds=None):
         client.settimeout(21)
         try:
             with client.makefile("rwb") as stream:
-                shown, trigger = rehearse(client, stream, mode, backend, layout, bounds)
+                shown, trigger = rehearse(client, stream, mode, backend, layout, fixture)
         finally:
             client.close()
             try:
@@ -531,19 +613,20 @@ def run(mode, backend, bounds=None):
         check(status == 0, "The CLI exited unexpectedly.")
     if shown:
         await_clear(shown, trigger, layout)
-    elif mode in ("deny", "expire"):
+    elif mode in ("deny", "expire", "updates-expire"):
         log = host_log()
         check(PRESENTED not in log and DRM_MARKER not in log and STOPPED not in log,
               "Unexpected STOP activity without consent.")
 
 
 def main(mode, backend="nested", target="panel"):
-    check(mode in ("allow", "updates", "stop", "deny", "expire") and backend in ("nested", "drm"),
+    check((mode in ("allow", "updates", "stop", "deny", "expire")
+           or (mode == "updates-expire" and target == "window")) and backend in ("nested", "drm"),
           "Invalid demo mode or backend.")
     if target == "window":
-        check(backend == "nested" and mode != "updates", "Invalid window rehearsal.")
-        with window_fixture() as bounds:
-            run(mode, backend, bounds)
+        check(backend == "nested", "Invalid window rehearsal.")
+        with window_fixture() as fixture:
+            run(mode, backend, fixture)
     else:
         check(target == "panel", "Invalid inspection target.")
         run(mode, backend)
