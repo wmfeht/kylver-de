@@ -83,6 +83,16 @@ struct Options {
         help = "Verify a sample project change after the application exits"
     )]
     verify_demo: Option<session::DemoCheck>,
+    #[arg(
+        long, requires_all = ["isolated", "stdio", "application"],
+        conflicts_with_all = ["socket", "files", "check_views", "decisions_socket", "list", "select"],
+        value_parser = clap::builder::PathBufValueParser::new().try_map(|path: PathBuf| {
+            (path.is_absolute() && path.extension().is_some_and(|ext| ext == "mp4"))
+                .then_some(path).ok_or("expected an absolute .mp4 path")
+        }),
+        help = "Record bound application windows to a new MP4 in a private directory (--clients 0)"
+    )]
+    record: Option<PathBuf>,
     #[arg(long, conflicts_with_all=["list","files","select"])]
     socket: Option<PathBuf>,
     #[arg(long, conflicts_with_all=["isolated", "check_views", "list", "files", "select"],
@@ -154,6 +164,9 @@ fn main() -> Result<()> {
                 decisions_socket: options.decisions_socket,
             }
         };
+        if let Some(output) = options.record {
+            return session::record_stdio(host, output);
+        }
         if options.stdio {
             return session::stdio(host);
         }
@@ -179,6 +192,37 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recording_requires_an_isolated_stdio_app_and_an_absolute_mp4() {
+        let opts = ["driver", "--record", "/private/movie.mp4"];
+        for extra in [
+            &["--stdio"][..],
+            &["--stdio", "--isolated"],
+            &["--socket", "/path", "--isolated", "--app", "zenity"],
+        ] {
+            assert!(
+                Options::try_parse_from(opts.iter().chain(extra)).is_err(),
+                "{extra:?}"
+            );
+        }
+        let args = [
+            "driver",
+            "--isolated",
+            "--stdio",
+            "--clients",
+            "0",
+            "--app",
+            "zenity",
+            "--record",
+        ];
+        for path in ["movie.mp4", "/private/image.png", "/private/movie.mp4"] {
+            assert_eq!(
+                Options::try_parse_from(args.into_iter().chain([path])).is_ok(),
+                path == opts[2]
+            );
+        }
+    }
 
     #[test]
     fn isolated_app_alone_requires_explicit_application() {

@@ -16,7 +16,7 @@ const DIRECTORIES: [(&str, &str); 5] = [
     ("XDG_STATE_HOME", "state"),
 ];
 
-fn private_directory(path: &std::path::Path) -> Result<()> {
+pub(crate) fn private_directory(path: &std::path::Path) -> Result<()> {
     let metadata = path.symlink_metadata()?;
     ensure!(
         metadata.is_dir()
