@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+mod listener;
 mod sandbox;
 
 use std::io::Read;
@@ -11,7 +12,8 @@ use anyhow::{Result, ensure};
 use kylver_protocol::ipc::{CompositorSnapshot, WindowSummary};
 use serde_json::{Value, json};
 
-use super::{App, Code, Isolated, Response};
+use super::{App, Code, Isolated, Response, accessibility::Bus};
+use listener::Listener;
 use sandbox::Sandbox;
 
 const MAX_TEXT_BYTES: usize = 4096;
@@ -19,6 +21,8 @@ const MAX_TEXT_BYTES: usize = 4096;
 pub(super) struct Application {
     sandbox: Sandbox,
     window: u64,
+    listener: Option<Listener>,
+    pub(super) bus: Option<Bus>,
     submission: Option<Receiver<Option<String>>>,
     result: Option<Value>,
 }
@@ -76,23 +80,98 @@ fn window_title(windows: &[WindowSummary], id: u64) -> Option<String> {
     )
 }
 
+impl Isolated {
+    pub(super) fn start_applications(
+        &mut self,
+        apps: Vec<App>,
+        display: &Path,
+        mut scene: CompositorSnapshot,
+        deadline: Instant,
+    ) -> Result<()> {
+        ensure!(
+            (1..=scene.windows.len()).all(|index| {
+                let expected = format!("org.kylver.Fixture{index}");
+                scene.windows.iter().any(|w| w.app_id == expected)
+            }),
+            "unexpected client in fixture"
+        );
+        self.fixtures = scene.windows.iter().map(|w| w.id).collect();
+        let group = apps.len() > 1;
+        for (index, app) in apps.into_iter().enumerate() {
+            let slot = group.then_some(index + 1);
+            let (application, after) =
+                Application::start(self, app, display, &scene, slot, deadline)?;
+            self.apps.push(application);
+            scene = after;
+        }
+        Ok(())
+    }
+
+    pub(super) fn application(
+        &mut self,
+        scene: &CompositorSnapshot,
+        window: u64,
+    ) -> Result<&Application, Code> {
+        let index = self
+            .apps
+            .iter()
+            .position(|app| app.window == window)
+            .ok_or(Code::Denied)?;
+        if let Some(listener) = &self.apps[index].listener {
+            self.check_group(scene)?;
+            let slot = listener.slot;
+            self.verify_slot(window, slot, Instant::now() + Duration::from_secs(2))?;
+            if self.apps[index]
+                .sandbox
+                .child
+                .try_wait()
+                .map_err(|_| Code::Unavailable)?
+                .is_some()
+            {
+                return Err(Code::StaleTarget);
+            }
+        }
+        Ok(&self.apps[index])
+    }
+
+    pub(super) fn check_group(&self, scene: &CompositorSnapshot) -> Result<(), Code> {
+        if self.apps.len() > 1
+            && scene.windows.iter().any(|w| {
+                !self.fixtures.contains(&w.id) && self.apps.iter().all(|a| a.window != w.id)
+            })
+        {
+            return Err(Code::Ambiguous);
+        }
+        Ok(())
+    }
+}
+
 impl Application {
-    pub(super) fn start(
+    fn start(
         session: &mut Isolated,
         app: App,
         display: &Path,
         before: &CompositorSnapshot,
+        slot: Option<usize>,
         deadline: Instant,
-    ) -> Result<Self> {
-        ensure!(
-            (1..=before.windows.len()).all(|index| {
-                let expected = format!("org.kylver.Fixture{index}");
-                before.windows.iter().any(|w| w.app_id == expected)
-            }),
-            "unexpected client in fixture"
-        );
-        let bus = session.accessibility.as_ref().map(|bus| bus.path());
-        let mut sandbox = sandbox::launch(&app, display, bus)?;
+    ) -> Result<(Self, CompositorSnapshot)> {
+        let root = session.runtime.path();
+        let dir = if let Some(index) = slot {
+            let dir = root.join(index.to_string());
+            std::fs::create_dir(&dir)?;
+            dir
+        } else {
+            root.to_owned()
+        };
+        let listener = slot
+            .map(|n| Listener::start(display, &dir, n, deadline))
+            .transpose()?;
+        let display = listener.as_ref().map_or(display, |l| l.path.as_path());
+        let bus = session
+            .require("inspect")
+            .ok()
+            .and_then(|()| Bus::start(&dir).ok());
+        let mut sandbox = sandbox::launch(&app, display, bus.as_ref().map(Bus::path))?;
         let submission_rx = if let Some(output) = sandbox.child.stdout.take() {
             let (tx, rx) = mpsc::sync_channel(1);
             std::thread::Builder::new().spawn(move || {
@@ -112,12 +191,22 @@ impl Application {
                 .poll_snapshot(deadline)
                 .map_err(|_| anyhow::anyhow!("fixture unavailable"))?;
             if let Some(window) = mapped_window(&app, &before.windows, &scene.windows)? {
-                return Ok(Self {
-                    sandbox,
-                    window,
-                    submission: submission_rx,
-                    result: None,
-                });
+                if let Some(slot) = slot {
+                    session
+                        .verify_slot(window, slot, deadline)
+                        .map_err(|_| anyhow::anyhow!("unverified application window"))?;
+                }
+                return Ok((
+                    Self {
+                        sandbox,
+                        listener,
+                        bus,
+                        window,
+                        submission: submission_rx,
+                        result: None,
+                    },
+                    scene,
+                ));
             }
             std::thread::sleep(Duration::from_millis(10));
         }

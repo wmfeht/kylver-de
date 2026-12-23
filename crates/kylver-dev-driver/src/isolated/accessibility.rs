@@ -136,13 +136,6 @@ impl Isolated {
         self.require("inspect")?;
         let query = Query::decode(op, args)?;
         let window = self.refs.resolve_window(&self.id, &query.window)?;
-        if self
-            .app
-            .as_ref()
-            .is_none_or(|app| app.window_id() != window)
-        {
-            return Err(Code::Denied);
-        }
         let before = self.snapshot()?;
         let (tree, _) = self.inspect_window(&before, window, query.limit)?;
         query.response(tree)
@@ -164,11 +157,17 @@ impl Isolated {
         window: u64,
         limit: usize,
     ) -> Result<(tree::Tree, CompositorSnapshot), Code> {
-        let bus = self.accessibility.as_ref().ok_or(Code::Unavailable)?;
-        validate(before, &bus.fixtures, window)?;
-        let fixtures = bus.fixtures.clone();
+        let mut fixtures = self.fixtures.clone();
+        fixtures.extend(self.apps.iter().map(|app| app.window_id()));
+        let bus = self
+            .application(before, window)?
+            .bus
+            .as_ref()
+            .ok_or(Code::Unavailable)?;
+        validate(before, &fixtures, window)?;
         let tree = bus.inspect(limit)?;
         let after = self.snapshot()?;
+        self.application(&after, window)?;
         validate(&after, &fixtures, window)?;
         if before.structural_revision != after.structural_revision
             || before.windows.iter().find(|w| w.id == window)

@@ -6,7 +6,6 @@ use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use anyhow::{Result, ensure};
-use kylver_protocol::ipc::CompositorSnapshot;
 use tokio::runtime::{Builder, Runtime};
 use tokio::time::{sleep, timeout};
 use zbus::{Connection, fdo::DBusProxy, names::OwnedUniqueName};
@@ -123,7 +122,6 @@ fn service(dir: &Path, args: &[&str]) -> Result<Service> {
 
 pub(in crate::isolated) struct Bus {
     path: PathBuf,
-    pub(super) fixtures: Vec<u64>,
     pub(super) owner: OwnedUniqueName,
     _status: Connection,
     pub(super) runtime: Runtime,
@@ -136,7 +134,7 @@ impl Bus {
         &self.path
     }
 
-    pub(in crate::isolated) fn start(root: &Path, before: &CompositorSnapshot) -> Result<Self> {
+    pub(in crate::isolated) fn start(root: &Path) -> Result<Self> {
         let dir = root.join("accessibility");
         fs::create_dir(&dir)?;
         let uid = rustix::process::getuid().as_raw();
@@ -163,7 +161,6 @@ impl Bus {
         })??;
         Ok(Self {
             path,
-            fixtures: before.windows.iter().map(|w| w.id).collect(),
             owner,
             _status: status,
             runtime,

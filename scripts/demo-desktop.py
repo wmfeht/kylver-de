@@ -1,0 +1,158 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+
+import argparse
+import importlib.util
+import shutil
+import tempfile
+import time
+from pathlib import Path
+
+
+spec = importlib.util.spec_from_file_location("strata", Path(__file__).with_name("demo-strata.py"))
+strata = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(strata)
+check = strata.check
+APPS = ("io.github.lgse.Strata", "firefox", "org.kylver.Settings")
+
+
+def bindings(scene):
+    apps = scene["applications"]
+    windows = {w["ref"]: w["app_id"] for w in scene["windows"]}
+    refs = tuple(app["window"] for app in apps)
+    check(len(scene["windows"]) == len(set(refs)) == len(APPS)
+          and scene["application"] == apps[0]
+          and all(app["status"] == "running" for app in apps)
+          and tuple(windows.get(ref) for ref in refs) == APPS, "Unexpected application bindings")
+    return refs
+
+
+def check_focus(scene, window):
+    check(scene["focused_window"] == window and scene["keyboard_owner"]
+          and scene["keyboard_owner"]["ref"] == window and not scene["blocking_modal"],
+          f"Expected keyboard focus on {window}")
+
+
+class Desktop(strata.Demo):
+    def focused(self, scene):
+        check(bindings(scene) == self.refs, "Application binding changed")
+        check_focus(scene, self.window)
+        return scene["structural_revision"]
+
+    def manage(self, action, window):
+        result = self.send("window.manage", action=action, window=window,
+                           request_id=f"{action}-{self.sequence}")
+        check(result["status"] == "accepted" and result["delivered"], f"Failed to {action} {window}")
+
+    def focus(self, window):
+        self.manage("focus", window)
+        self.window = window
+        self.focused(self.send("ui.wait", until={"settled": True}, timeout_ms=5000))
+
+    def refuse(self, codes, **args):
+        result = self.send("input.perform", request_id=f"refuse-{self.sequence}", dry_run=True,
+                           retry=codes, **args)
+        check(not result["ok"] and not result.get("delivered"),
+              f"Unsafe input passed preflight for {args}")
+
+    def preview(self):
+        self.wait("Projects", "list item", "Launch.txt")
+        self.capture("01-projects.png", annotate=strata.RAW_OVERLAY)
+        self.press("Space")
+        self.wait("Projects", "label", strata.PREVIEW)
+        return self.capture("02-preview.png")["capture"]
+
+    def browser_title(self, expected):
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            scene = self.send("desktop.snapshot")
+            self.focused(scene)
+            title = scene["applications"][1].get("title", "")
+            if title.partition(" — ")[0] != expected:
+                time.sleep(0.05)
+                continue
+            state = self.send("ui.wait", until={"surface": self.window, "stable_ms": 150},
+                              timeout_ms=5000)
+            revision = self.focused(state)
+            if state["applications"][1].get("title") == title:
+                return revision
+        raise TimeoutError(f"Expected Firefox page {expected!r}, got {title!r}")
+
+    def submit(self, capture):
+        revision = self.browser_title("Ready to save")
+        self.capture("03-form.png")
+        self.refuse(("stale_capture",), capture=capture, events=[{"click_px": [20, 20]}])
+        result = self.send("input.perform", request_id="save", ref=self.window,
+                           expect_focus=self.window, expected_revision=revision,
+                           events=[{"text": "Wayland 42!"}, {"key": "Enter"}])
+        check(result["status"] == "accepted" and result["delivered"]
+              and result["ref"] == self.window, "Firefox input failed")
+        self.browser_title("Saved Wayland 42!")
+        self.capture("04-saved.png")
+
+    def close_browser(self, browser):
+        self.manage("close", browser)
+        deadline = time.monotonic() + 6
+        while time.monotonic() < deadline:
+            scene = self.send("desktop.snapshot")
+            if all(w["ref"] != browser for w in scene["windows"]):
+                check_focus(scene, self.window)
+                check({w["ref"] for w in scene["windows"]} == set(self.refs) - {browser},
+                      "Closing Firefox changed another window binding")
+                result = self.send("window.manage", action="focus", window=browser, dry_run=True,
+                                   request_id="closed-browser", retry=("stale_target",))
+                check(not result["ok"], "Closed browser could still receive focus")
+                self.refuse(("stale_target", "blocked", "denied"), ref=browser, events=[{"key": "Tab"}])
+                return
+            time.sleep(0.05)
+        raise TimeoutError("Firefox did not close")
+
+    def run(self):
+        self.start()
+        scene = self.send("desktop.snapshot")
+        self.refs = bindings(scene)
+        files, browser, settings = self.refs
+        self.focused(scene)
+        self.focus(browser)
+        self.browser_title("Ready to save")
+        self.focus(files)
+        capture = self.preview()
+        self.focus(browser)
+        self.refuse(("blocked",), ref=files, events=[{"key": "Tab"}])
+        self.refuse(("blocked",), ref=browser, expect_focus=files, events=[{"key": "Tab"}])
+        self.refuse(("blocked", "stale_frame", "stale_capture"), capture=capture,
+                    events=[{"click_px": [20, 20]}])
+        self.submit(capture)
+        self.focus(settings)
+        self.refuse(("blocked",), ref=browser, events=[{"key": "Tab"}])
+        self.focus(files)
+        self.wait("Projects", "label", strata.PREVIEW)
+        self.press("Escape")
+        self.wait("Projects", "label", strata.PREVIEW, present=False)
+        self.capture("05-projects.png")
+        self.close_browser(browser)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Check three applications on a private desktop.")
+    parser.add_argument("--strata", default="strata", help="Strata executable name or path")
+    parser.add_argument("--output-dir", type=Path, default=strata.TARGET, help="Parent of the run folder")
+    options = parser.parse_args()
+    binary = shutil.which(options.strata)
+    if not binary:
+        parser.error("Install Strata or supply its executable with --strata")
+    options.output_dir.mkdir(parents=True, exist_ok=True)
+    output = Path(tempfile.mkdtemp(prefix="desktop-demo-", dir=options.output_dir)).resolve()
+    trace = output / "trace.jsonl"
+    print(trace, flush=True)
+    companions = ["--with-firefox", "--with-settings", (strata.TARGET / "debug/kylver-settings").resolve()]
+    with (
+        trace.open("x") as log,
+        strata.driver(Path(binary).resolve(), "/tmp/Demo/Projects", companions=companions) as stream,
+    ):
+        Desktop(stream, log, output, None).run()
+    print("Verified Strata preview, Firefox form submission, Settings focus and input refusals.")
+
+
+if __name__ == "__main__":
+    main()
