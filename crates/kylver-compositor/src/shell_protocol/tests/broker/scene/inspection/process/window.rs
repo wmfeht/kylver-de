@@ -3,6 +3,8 @@
 use super::*;
 use crate::shell_protocol::tests::hdr::{MappedApp, map_wayland_toplevel};
 
+mod launcher;
+
 fn snapshot(id: u32, surface: &str) -> Value {
     json!({"id":id,"op":"desktop.snapshot","scope":surface})
 }
