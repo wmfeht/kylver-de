@@ -93,6 +93,12 @@ impl Observation {
     }
 }
 
+pub(super) fn default_launcher(panel: &MountedPanel, launcher_id: &str) -> bool {
+    launcher_id == super::DEFAULT_LAUNCHER_PANEL_ID
+        && panel.panel_id == launcher_id
+        && panel.driver.spec().role == crate::surface::PanelRole::Launcher
+}
+
 pub(super) fn eligible(panel: &MountedPanel) -> bool {
     panel.last_visible == Some(true)
         && !panel.protected
@@ -136,7 +142,8 @@ impl<T: HostTransport> HostRuntime<T> {
         if let Some(seq) = panel.in_flight_seq {
             if cfg!(debug_assertions)
                 && self.hub.sync().is_offline()
-                && panel.driver.spec().role == crate::surface::PanelRole::Bar
+                && (panel.driver.spec().role == crate::surface::PanelRole::Bar
+                    || default_launcher(panel, &self.launcher_panel_id))
             {
                 self.observation = Some(Observation {
                     frame: Frame::WaitingForPrior {

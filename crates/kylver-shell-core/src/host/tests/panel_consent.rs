@@ -251,3 +251,49 @@ fn window_updates_consent_needs_a_fresh_decision_on_the_same_output() {
         check_output_replacement(host, client, updates);
     });
 }
+
+#[cfg(debug_assertions)]
+#[test]
+fn launcher_consent_requires_the_same_visible_default_launcher_and_output() {
+    use kylver_services::ConsentPurpose;
+
+    with_client(|host, client| {
+        let target = InspectionTarget::Launcher;
+        let launcher = DEFAULT_LAUNCHER_PANEL_ID;
+        assert!(answer(request_target(host, client, target)).is_empty());
+        host.mount_panel(
+            build_mock_panel(SurfaceSpec::launcher(launcher), launcher),
+            None,
+        )
+        .expect("mount launcher");
+        assert!(answer(request_target(host, client, target)).is_empty());
+        host.set_panel_visibility(launcher, true);
+        host.launcher_panel_id = "other".into();
+        assert!(answer(request_target(host, client, target)).is_empty());
+        host.launcher_panel_id = launcher.into();
+        for change in ["hide", "protect", "none"] {
+            let rx = request_target(host, client, target);
+            let id = prompt_id(host);
+            let (_, _, purpose) = host.active_modal.agent_consent().expect("launcher");
+            assert!(matches!(
+                purpose, ConsentPurpose::Launcher { output } if output == "DP-1"
+            ));
+            assert!(host.panels[launcher].driver.is_visible());
+            assert!(host.active_modal.answer_agent_consent(id, true));
+            host.hide_retired_panel(LUAU_MODAL_SURFACE_ID);
+            match change {
+                "hide" => {
+                    host.set_panel_visibility(launcher, false);
+                    host.set_panel_visibility(launcher, true);
+                }
+                "protect" => host.panels.get_mut(launcher).expect("launcher").protected = true,
+                _ => {}
+            }
+            host.tick_timers(Instant::now());
+            assert!(host.panels[launcher].driver.is_visible());
+            assert_eq!(answer(rx), if change == "none" { vec![1] } else { vec![] });
+            host.panels.get_mut(launcher).expect("launcher").protected = false;
+        }
+        check_output_replacement(host, client, target);
+    });
+}

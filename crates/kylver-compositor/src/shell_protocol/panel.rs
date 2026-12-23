@@ -168,6 +168,8 @@ fn set_geometry(state: &mut KylverState, id: PanelId, next: PanelGeometry) {
     if panel.geometry == next {
         return;
     }
+    #[cfg(debug_assertions)]
+    panel.invalidate_inspection();
     panel.geometry = next;
     let blur_damage = if let Some(prev_blur) = panel.custom_blur_rect {
         let clamped = clamp_panel_blur_rect(next, prev_blur);
@@ -232,6 +234,8 @@ fn set_protected(state: &mut KylverState, id: PanelId, protected: bool) {
     let was_protected = panel.protection.blocked();
     panel.protection.request(protected);
     if protected && !was_protected && panel.visible {
+        #[cfg(debug_assertions)]
+        panel.invalidate_inspection();
         state.bump_structure();
         state.abort_protected_captures();
         state.needs_redraw = true;
@@ -259,6 +263,8 @@ fn set_visible(state: &mut KylverState, id: PanelId, visible: bool) {
         // hidden (Polkit/Portal rejection ACK bypasses client last_visible deduplication).
         panel.pinned_output_override = None;
         panel.pinned_open_deadline = None;
+        #[cfg(debug_assertions)]
+        panel.invalidate_inspection();
         panel.visible = false;
     }
 

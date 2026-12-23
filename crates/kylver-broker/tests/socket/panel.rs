@@ -6,6 +6,9 @@ use kylver_protocol::ipc::broker::scene::{ConsentBar, VERSION};
 
 use super::*;
 
+#[path = "panel/launcher.rs"]
+mod launcher;
+
 fn start() -> (Broker, UnixListener) {
     scene::start("--demo-panel-inspection")
 }

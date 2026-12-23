@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: MIT
 
 use super::*;
+use crate::consent::panel::PanelMode;
+use kylver_protocol::automation::{ControlState, NameStatus};
+use kylver_protocol::ipc::broker::panel::ObservedLauncher;
 
 #[derive(Default)]
 pub(super) struct Updates {
+    mode: PanelMode,
     // A shorter ui.wait timeout may interrupt either half of a refresh.
     bytes: Vec<u8>,
     refreshing: bool,
@@ -40,9 +44,29 @@ impl Updates {
         Ok(value)
     }
 
+    fn decode_panel(&mut self) -> Result<Option<ObservedPanel>, ErrorCode> {
+        if self.mode == PanelMode::Bar {
+            return self.decode(OBSERVATION_BYTES);
+        }
+        let Some(ObservedLauncher { launcher }) = self.decode(OBSERVATION_BYTES)? else {
+            return Ok(None);
+        };
+        let restricted = launcher.tree.nodes.iter().all(|node| {
+            matches!(node.role.as_str(), "option" | "gridcell")
+                && node.depth == 1
+                && node.name.is_none()
+                && node.name_status == NameStatus::Missing
+                && node.actions.is_empty()
+                && matches!(node.states.as_slice(), [] | [ControlState::Selected])
+        });
+        restricted
+            .then_some(Some(launcher))
+            .ok_or(ErrorCode::Revoked)
+    }
+
     async fn initial(&mut self, peer: &mut UnixStream) -> Option<ObservedPanel> {
         loop {
-            if let Some(value) = self.decode(OBSERVATION_BYTES).ok()? {
+            if let Some(value) = self.decode_panel().ok()? {
                 return Some(value);
             }
             self.fill(peer, OBSERVATION_BYTES).await?;
@@ -91,17 +115,22 @@ impl Updates {
                 _ => return Err(ErrorCode::Revoked),
             }
         }
-        let Some(observation) = self.decode::<ObservedPanel>(OBSERVATION_BYTES)? else {
+        let Some(observation) = self.decode_panel()? else {
             return Ok(None);
         };
         let after = observation.scene;
         let current = after.last_frame_seq.ok_or(ErrorCode::Revoked)?;
         let previous = before.last_frame_seq.ok_or(ErrorCode::Revoked)?;
-        let expected = PanelScene {
+        let mut expected = PanelScene {
             last_frame_seq: after.last_frame_seq,
             routing: after.routing,
             ..before
         };
+        if self.mode == PanelMode::Launcher
+            && after.structural_revision >= before.structural_revision
+        {
+            expected.structural_revision = after.structural_revision;
+        }
         if expected != after || !(1..=i32::MAX as u32).contains(&current.wrapping_sub(previous)) {
             return Err(ErrorCode::Revoked);
         }
@@ -140,13 +169,16 @@ impl Updates {
 }
 
 impl SceneWatch {
-    pub(crate) async fn consent_bar(
+    pub(crate) async fn consent_panel(
         socket: &Path,
         compositor: TrustedExecutable,
         client: &std::os::unix::net::UnixStream,
+        mode: PanelMode,
         deadline: Instant,
     ) -> Option<(Self, PanelTree)> {
-        use kylver_protocol::ipc::broker::scene::{ConsentBar, send_consent};
+        use kylver_protocol::ipc::broker::scene::{
+            ConsentBar, ConsentLauncher, send_consent, send_launcher_consent,
+        };
         use std::hash::{BuildHasher, RandomState};
         use std::os::fd::AsFd;
 
@@ -154,12 +186,30 @@ impl SceneWatch {
         if !compositor.authenticates(&peer) || Instant::now() >= deadline {
             return None;
         }
-        let request = ConsentBar {
-            version: VERSION,
-            status_bar: NonZeroU64::new(RandomState::new().hash_one(0u8))?,
+        let grant = NonZeroU64::new(RandomState::new().hash_one(0u8))?;
+        match mode {
+            PanelMode::Bar => send_consent(
+                &peer,
+                ConsentBar {
+                    version: VERSION,
+                    status_bar: grant,
+                },
+                client.as_fd(),
+            ),
+            PanelMode::Launcher => send_launcher_consent(
+                &peer,
+                ConsentLauncher {
+                    version: VERSION,
+                    launcher: grant,
+                },
+                client.as_fd(),
+            ),
+        }
+        .ok()?;
+        let mut updates = Updates {
+            mode,
+            ..Updates::default()
         };
-        send_consent(&peer, request, client.as_fd()).ok()?;
-        let mut updates = Updates::default();
         let ObservedPanel { scene, mut tree } = updates.initial(&mut peer).await?;
         let channel = Channel {
             peer,
@@ -167,7 +217,7 @@ impl SceneWatch {
             deadline,
         };
         if scene.scope.version != VERSION
-            || scene.scope.grant != request.status_bar
+            || scene.scope.grant != grant
             || scene.shell_generation == 0
         {
             return None;
@@ -185,8 +235,14 @@ impl SceneWatch {
         Some((watch, tree))
     }
 
-    pub(crate) fn follows_bar(&self) -> bool {
+    pub(crate) fn follows_panel(&self) -> bool {
         self.updates.is_some()
+    }
+
+    pub(crate) fn is_launcher(&self) -> bool {
+        self.updates
+            .as_ref()
+            .is_some_and(|updates| updates.mode == PanelMode::Launcher)
     }
 
     pub(crate) fn queued_update(&mut self) -> Result<Option<ObservedPanel>, ErrorCode> {

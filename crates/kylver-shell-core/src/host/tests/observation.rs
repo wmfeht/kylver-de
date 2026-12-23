@@ -61,6 +61,7 @@ fn panel_observation_delivers_only_the_fresh_acknowledged_tree() {
     let (mut host, records) = mounted();
     host.commit_pending_frames();
     let first = records.lock().expect("records").commits[0].1;
+    host.launcher_panel_id = "other".into();
     let busy = request(&mut host);
     acknowledge(&mut host, first);
     empty(&busy);
@@ -157,7 +158,21 @@ fn busy_bar() -> (Host, Arc<Mutex<MockRecords>>, FrameCommitMeta) {
 #[cfg(debug_assertions)]
 #[test]
 fn panel_observation_waits_for_busy_bar_then_observes_a_fresh_acknowledged_frame() {
-    let (mut host, records, first) = busy_bar();
+    let (host, records, first) = busy_bar();
+    check_busy_panel(host, &records, first);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn panel_observation_waits_for_busy_launcher_then_observes_a_fresh_acknowledged_frame() {
+    let (mut host, records) = mounted();
+    host.commit_pending_frames();
+    let first = records.lock().expect("records").commits[0].1;
+    check_busy_panel(host, &records, first);
+}
+
+#[cfg(debug_assertions)]
+fn check_busy_panel(mut host: Host, records: &Mutex<MockRecords>, first: FrameCommitMeta) {
     let rx = request(&mut host);
     let deadline = host.observation.as_ref().expect("deferred").deadline;
     let duplicate = request(&mut host);

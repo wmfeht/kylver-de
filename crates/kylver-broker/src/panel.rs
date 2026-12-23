@@ -128,7 +128,7 @@ impl PanelInspection {
             return Ok(());
         }
         #[cfg(debug_assertions)]
-        if self.watch.follows_bar() {
+        if self.watch.follows_panel() {
             refs.retire_surface(&self.surface);
             self.continuation = None;
             if self.drain_updates().is_ok() {
@@ -245,7 +245,7 @@ impl PanelInspection {
             _ => (Duration::ZERO, HANDSHAKE),
         };
         #[cfg(debug_assertions)]
-        if self.watch.follows_bar() {
+        if self.watch.follows_panel() {
             let result = tokio::select! {
                 biased;
                 () = cancellation.wait() => Err(ErrorCode::Revoked),
@@ -303,6 +303,8 @@ impl PanelInspection {
                 Ok(Selection::Snapshot(self.snapshot_controls()))
             }
             Command::UiInspect(query) => self.inspect(query),
+            #[cfg(debug_assertions)]
+            Command::UiFind(_) if self.watch.is_launcher() => Err(ErrorCode::Denied),
             Command::UiFind(query) => {
                 let Within::Surface { surface } = query.within else {
                     return Err(ErrorCode::Denied);
@@ -356,6 +358,8 @@ impl PanelInspection {
             return Err(ErrorCode::InvalidArgument);
         }
         let include_non_actionable = query.include_non_actionable;
+        #[cfg(debug_assertions)]
+        let include_non_actionable = include_non_actionable || self.watch.is_launcher();
         let offset = match query.cursor {
             None => 0,
             Some(cursor) => {

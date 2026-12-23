@@ -226,8 +226,14 @@ impl Watch {
 
     fn poll_frame(&mut self, state: &KylverState, executable: &TrustedExecutable) -> Option<()> {
         #[cfg(debug_assertions)]
-        if self.receipt.as_ref().is_some_and(|r| !r.current(state)) {
-            return None;
+        if let Some(receipt) = &self.receipt {
+            if !receipt.current(state) {
+                return None;
+            }
+            // Removing a window result advances the desktop revision independently of the launcher.
+            if receipt.launcher() && state.structural_revision >= self.lease.revision {
+                self.lease.revision = state.structural_revision;
+            }
         }
         if self.observation.is_some() {
             return self.poll_observation(state, executable);
@@ -244,8 +250,11 @@ impl Watch {
         let mut baseline = self.scene;
         baseline.last_frame_seq = scene.last_frame_seq;
         #[cfg(debug_assertions)]
-        if self.receipt.is_some() {
+        if let Some(receipt) = &self.receipt {
             baseline.routing = scene.routing;
+            if receipt.launcher() {
+                baseline.structural_revision = scene.structural_revision;
+            }
         }
         if baseline != scene {
             return None;
@@ -284,6 +293,8 @@ pub(super) struct Channel {
     #[cfg(debug_assertions)]
     pub(super) allow_window_consent: bool,
     #[cfg(debug_assertions)]
+    pub(super) allow_launcher_consent: bool,
+    #[cfg(debug_assertions)]
     consent: Option<consent::Consent>,
 }
 
@@ -293,6 +304,7 @@ impl Channel {
         Self {
             allow_consent: !cfg!(test) && crate::ipc::panel_inspection_requested(),
             allow_window_consent: !cfg!(test) && crate::ipc::window_inspection_requested(),
+            allow_launcher_consent: !cfg!(test) && crate::ipc::launcher_inspection_requested(),
             drill_deadline: requested.then(|| Instant::now() + std::time::Duration::from_secs(30)),
             ..Self::default()
         }
@@ -333,15 +345,27 @@ impl Channel {
     }
 
     pub(super) fn cancel(&mut self, state: &KylverState) -> bool {
-        let mut lease = self.lease.take();
-        if let Some(mut watch) = self.watch.take() {
-            send(&mut watch.peer, Event::Revoked);
-            lease = Some(watch.lease);
-        }
         self.pending.clear();
         #[cfg(debug_assertions)]
         {
             self.block_queued_activity = true;
+        }
+        let mut lease = self.lease.take();
+        if let Some(mut watch) = self.watch.take() {
+            send(&mut watch.peer, Event::Revoked);
+            #[cfg(debug_assertions)]
+            if watch
+                .receipt
+                .as_ref()
+                .is_some_and(consent::Receipt::launcher)
+            {
+                // Consume Escape even if a result disappeared before the next poll.
+                return true;
+            }
+            lease = Some(watch.lease);
+        }
+        #[cfg(debug_assertions)]
+        {
             if self.stop_hover.take().is_some() {
                 return true;
             }
@@ -590,22 +614,21 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn broker_scene_window_consent_requires_caller_and_target() {
+    fn require_caller_and_target<T: serde::Serialize>(
+        request: T,
+        enable: fn(&mut crate::ipc::IpcServer),
+        send_request: impl FnOnce(&UnixStream, T, std::os::fd::BorrowedFd<'_>) -> io::Result<()>,
+    ) {
         use crate::ipc::IpcServer;
-        use kylver_protocol::ipc::broker::scene::{ConsentWindow, path, send_window_consent};
+        use kylver_protocol::ipc::broker::scene::path;
         use std::os::fd::AsFd;
 
-        let (_display, mut state) = state_with_display("no-focused-window");
+        let (_display, mut state) = state_with_display("missing-target");
         let dir = tempfile::tempdir().expect("directory");
         let exe = std::env::current_exe().expect("binary");
         let mut server =
             IpcServer::bind_with_broker(dir.path().join("control"), Some(&exe)).expect("bind");
-        server.enable_window_consent_for_test();
-        let request = ConsentWindow {
-            version: VERSION,
-            focused_window: 5.try_into().expect("grant"),
-        };
+        enable(&mut server);
         let socket = path(server.socket_path());
         let open = || {
             let peer = UnixStream::connect(&socket).expect("channel");
@@ -622,13 +645,43 @@ mod tests {
         let _caller = UnixStream::connect(caller_path).expect("connect");
         let client = listener.accept().expect("accepted").0;
         let peer = open();
-        send_window_consent(&peer, request, client.as_fd()).expect("send");
+        send_request(&peer, request, client.as_fd()).expect("send");
         server.poll(&mut state);
         assert!(!state.broker_activity);
         assert!(matches!(
             read_frame::<Event>(&mut io::BufReader::new(peer), FRAME_BYTES),
             Ok(Some(Event::Revoked))
         ));
+    }
+
+    #[test]
+    fn broker_scene_window_consent_requires_caller_and_target() {
+        use crate::ipc::IpcServer;
+        use kylver_protocol::ipc::broker::scene::{ConsentWindow, send_window_consent};
+
+        require_caller_and_target(
+            ConsentWindow {
+                version: VERSION,
+                focused_window: 5.try_into().expect("grant"),
+            },
+            IpcServer::enable_window_consent_for_test,
+            |peer, request, client| send_window_consent(peer, request, client),
+        );
+    }
+
+    #[test]
+    fn broker_scene_launcher_consent_requires_caller_and_target() {
+        use crate::ipc::IpcServer;
+        use kylver_protocol::ipc::broker::scene::{ConsentLauncher, send_launcher_consent};
+
+        require_caller_and_target(
+            ConsentLauncher {
+                version: VERSION,
+                launcher: 5.try_into().expect("grant"),
+            },
+            IpcServer::enable_launcher_consent_for_test,
+            |peer, request, client| send_launcher_consent(peer, request, client),
+        );
     }
 
     #[test]

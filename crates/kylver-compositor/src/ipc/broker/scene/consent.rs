@@ -40,6 +40,10 @@ pub(super) struct Receipt {
 }
 
 impl Receipt {
+    pub(super) fn launcher(&self) -> bool {
+        self.caller.target.launcher.is_some()
+    }
+
     fn invalidate_frame(&mut self, peer: &mut UnixStream, end: Instant) -> Option<Instant> {
         let deadline = if let Some(deadline) = self.refresh_deadline {
             deadline
@@ -136,7 +140,8 @@ impl Consent {
         request: Prompt,
         executable: &TrustedExecutable,
     ) -> Option<Self> {
-        let (target, previous_frame) = Target::ready(state)?;
+        let (target, previous_frame) =
+            Target::ready(state, matches!(request, Prompt::Launcher(_)))?;
         let bar = state.shell.panel(target.bar)?;
         let client = pending.client.take()?;
         let caller = Caller {
@@ -232,14 +237,7 @@ impl Consent {
         if state.broker_badge_epoch() != self.badge {
             return None;
         }
-        Some(
-            state.broker_badge_presented()
-                && state
-                    .shell
-                    .panel(self.caller.target.bar)?
-                    .pending_commit
-                    .is_none(),
-        )
+        Some(state.broker_badge_presented() && self.caller.target.settled(state)?)
     }
 
     fn activate(self, channel: &mut Channel, state: &KylverState) -> Option<()> {
@@ -265,7 +263,7 @@ impl Consent {
                 );
                 return Some(());
             }
-            Scope::Bar(scope) => scope,
+            Scope::Bar(scope) | Scope::Launcher(scope) => scope,
         };
         let lease = Lease {
             scope,
@@ -289,10 +287,10 @@ impl Consent {
 
 impl Channel {
     pub(in crate::ipc::broker) fn consent_ready(&self, state: &KylverState) -> bool {
-        if !self.allow_consent && !self.allow_window_consent {
+        if !self.allow_consent && !self.allow_window_consent && !self.allow_launcher_consent {
             return true;
         }
-        let Some((target, _)) = Target::ready(state) else {
+        let Some((target, _)) = Target::ready(state, self.allow_launcher_consent) else {
             return false;
         };
         !self.allow_window_consent
