@@ -6,6 +6,7 @@ The CLI and both development hosts share the versioned JSONL protocol in `kylver
 | --- | --- | --- |
 | `kylver-broker` | The packaged user service starts with zero grants. It supports a handshake, readiness probes and an opt-in metadata journal. Requests for desktop content and actions are denied. | `kylverctl doctor --automation --json` reports broker and accessibility service readiness. An empty window list gives no evidence about application coverage. |
 | [Private window rehearsal](#rehearse-window-inspection) | The debug broker can share one fixed snapshot of a focused native Wayland window or request separate approval for updates to that window. | Separate CLI and broker tests use mock approval. The nested rehearsal uses a disposable Foot window. |
+| [Private launcher rehearsal](#rehearse-launcher-selection) | A separate debug grant shares visible result positions, selection and input routing without names, query text or actions. | A private nested desktop opens two disposable windows and removes one result after approval. |
 | [Private bar rehearsal](#rehearse-status-bar-inspection) | An operator can approve read-only inspection of one offline test bar in a nested window or a [private DRM session](#verify-status-bar-stop-on-physical-displays). | Separate runs check a static bar, a changing counter and refusal after STOP. |
 | `kylver-dev-driver` | Production Rune bar, Audio and Bluetooth panels with fixture services. Session actions stay in the worker. | CPU pixels and control data up to `rendered_offline`. |
 | `kylver-dev-driver --isolated` | Private headless compositor with disposable clients and an optional Wayland application. | Snapshots up to `committed`. The selected application supports keyboard input, bounded AT-SPI discovery and window screenshots. Verify outcomes after `accepted`. |
@@ -367,7 +368,7 @@ For DRM, record the commit, output layout, resolution, scale and rotation. Repea
 
 ## Test scoped panel inspection
 
-These headless checks include single-use test leases bound to one frame. Only the [private consent flow](#how-the-private-broker-request-works) permits updates. The packaged broker still denies desktop reads.
+These headless checks include single-use test leases bound to one frame. Updates require separate consent for the [status bar](#how-the-private-broker-request-works) or [launcher](#how-the-launcher-request-works). The packaged broker still denies desktop reads.
 
 ```sh
 mise run test -- -- scoped_panel_
@@ -378,7 +379,7 @@ The first check commits the offline Rune bar through Wayland and calls the broke
 
 `mise run test-panel-inspection` builds the matching shell, CLI and broker for the opt-in checks. It requires permission to execute temporary binaries under `/tmp`. In the shell fixture, the headless compositor and broker library share the test process. They launch `kylver-shell --no-watchers` as a separate child. The tests exercise the bundled bar and a [privacy fixture](../../tests/fixtures/panel-inspection/fixture.inspection/init.luau). Exact lookup finds **Check panel** while both the plain and password fields stay redacted. Shell exit interrupts a wait and the replacement shell needs a new lease.
 
-The compositor sends the v12 `observe_panel` event over the inherited Wayland socket with the surface ID and a one-use Unix datagram socket. The offline shell checks that both sockets belong to its direct parent under the same UID. It sends one redacted tree of at most 128 KiB after `frame_done` acknowledges a fresh frame. The compositor checks the lease, shell generation, surface, frame, geometry and scale before forwarding the tree over the authenticated `.broker.scene` connection. The handshake allows at most one second. A v11 manager or a failed check yields no tree. In debug builds, a busy offline bar can defer one request until the prior frame is acknowledged. It must then draw and acknowledge a fresh frame within the original deadline. Other busy panels refuse the request. There is no fallback to the ordinary control socket or the current desktop.
+The compositor sends the v12 `observe_panel` event over the inherited Wayland socket with the surface ID and a one-use Unix datagram socket. The offline shell checks that both sockets belong to its direct parent under the same UID. It sends one redacted tree of at most 128 KiB after `frame_done` acknowledges a fresh frame. The compositor checks the lease, shell generation, surface, frame, geometry and scale before forwarding the tree over the authenticated `.broker.scene` connection. The handshake allows at most one second. A v11 manager or a failed check yields no tree. In debug builds, a busy offline bar or default launcher can defer one request until the prior frame is acknowledged. It must then draw and acknowledge a fresh frame within the original deadline. Other busy panels refuse the request. There is no fallback to the ordinary control socket or the current desktop.
 
 | Query | Behavior within the approved surface |
 | --- | --- |
@@ -442,7 +443,7 @@ All modes check refusal of the original request on replay. Save the [nested rece
 
 ### Check a nested rehearsal receipt
 
-For nested window and status bar runs, the launcher prints the path to an owner-only file in `target/automation-panel/` named `nested-<target>-<mode>.<suffix>.log`. Check that the target is `window` or `panel` as intended, the mode matches the command, the backend is `nested` and the last line reads `exit_status=0`. A missing exit status means the result is incomplete. The receipt also records the Git revision and whether the working tree was dirty. Either value can be `unknown` when Git metadata is unavailable.
+For nested window, launcher and status bar runs, the script prints the path to an owner-only file in `target/automation-panel/` named `nested-<target>-<mode>.<suffix>.log`. Check that the target is `window`, `launcher` or `panel` as intended, the mode matches the command, the backend is `nested` and the last line reads `exit_status=0`. A missing exit status means the result is incomplete. The receipt also records the Git revision and whether the working tree was dirty. Either value can be `unknown` when Git metadata is unavailable.
 
 The receipt saves no terminal output or window content. Save any needed diagnostics separately and record what you saw on screen. Only the [physical status bar rehearsal](#verify-status-bar-stop-on-physical-displays) writes the DRM transcript with display details and presentation evidence.
 
@@ -471,6 +472,38 @@ Keep the original connection open. For each further `desktop.snapshot`, use a fr
 - An older cursor returns `cursor_expired` and spends a read. If the grant remains valid, omit `changes_since` to request a full snapshot.
 
 Each [refresh](../../crates/kylver-compositor/src/ipc/broker/scene/window.rs) requires the original client, focused native window, output and current STOP presentation. Even a temporary switch to another window revokes updates. STOP, lock, replacement, disconnect and expiry also end access. Neither mode grants launcher selection, window management, input, titles or screenshots. Production grants remain disabled.
+
+## Rehearse launcher selection
+
+Use the [window rehearsal prerequisites](#rehearse-window-inspection). Run the commands separately from a graphical session. The script starts two disposable Foot windows on a private nested desktop, runs `kylverctl launcher show windows` there and waits for the launcher to be ready. **Wait for “Readiness blocked” before responding.** Keep the nested window focused and the mouse still after approval.
+
+| Command | Operator action | Expected result |
+| --- | --- | --- |
+| `mise run demo-automation-launcher -- allow` | Confirm the prompt asks to share launcher selection updates. Click **Allow for 10 seconds**. | STOP stays visible while the fixture closes one of two windows. The remaining row has a fresh selected reference. STOP clears afterward. |
+| `mise run demo-automation-launcher -- stop` | Approve, then press **Escape** within five seconds when the terminal asks. | STOP clears, the wait ends and a fresh snapshot is refused. |
+| `mise run demo-automation-launcher -- deny` | Press **Escape** at the prompt. | The request and retry return no data. STOP stays hidden. |
+| `mise run demo-automation-launcher -- expire` | Leave the prompt untouched for 15 seconds. | Readiness returns, both reads are denied and STOP stays hidden. |
+
+The [verifier](../../scripts/demo-automation-panel.py) compares the selected row in each inspected list with `desktop.snapshot` on the same frame. The fixture closes the disposable window independently of the read-only agent. Save the [nested receipt](#check-a-nested-rehearsal-receipt) named `nested-launcher-<mode>.<suffix>.log` and record what you saw.
+
+### How the launcher request works
+
+The script sets `KYLVER_TEST_LAUNCHER_INSPECTION=1` and an explicit `--broker-bin` on the debug compositor and runs `kylver-broker --demo-launcher-inspection`. The [v17 shell manager](../../protocols/kylver-shell-v1.xml) uses `request_launcher_consent` for a separate protected decision. The default offline launcher must be visible on the same display as the single committed bar. A second visible launcher prevents approval. Neither a window grant nor a bar grant authorizes this read.
+
+The verifier runs `kylverctl drive --socket "$XDG_RUNTIME_DIR/kylver-broker.sock" --stdio` inside the private session and sends these requests.
+
+```jsonl
+{"id":1,"op":"hello","version":1,"request":["inspect"]}
+{"id":2,"op":"ui.inspect","scope":"launcher"}
+```
+
+The [broker](../../crates/kylver-broker/src/session/panel.rs) requires a direct client requesting only `inspect` with journaling and dry run disabled. The handshake grants nothing. Only the bare launcher inspection can open the prompt. After approval, STOP must be presented on every enabled display before the first read. Keep the same connection and use fresh request IDs for **up to eight reads within ten seconds**, including the opening inspection and retries. If the first reply is `stale_frame`, retry the bare inspection. After success, use the returned opaque `surface` in `scope` for `ui.inspect` and `desktop.snapshot`, or in `until.surface` for `ui.wait`.
+
+Inspection returns anonymous `option` and `gridcell` controls with bounds and selection state. The snapshot identifies only the launcher for keyboard or pointer routing. The `selected_item` field identifies the uniquely selected row or is `null` if selection is absent or ambiguous. Names, query text and window identities stay private. The broker denies `ui.find`, screenshots and actions.
+
+A result can disappear and advance the desktop revision while the same launcher remains visible. Discard previous control references on a new frame. Hiding or replacing the launcher, even briefly, ends the grant. Changes to the caller, shell, launcher geometry or output configuration, loss of STOP presentation, renewed protection, lock, STOP, disconnect and expiry also revoke access.
+
+The [Rune view check](#run-the-regression-checks) verifies keyboard selection after a one-pixel pointer move and removal of the preceding result. `mise run test-panel-inspection` exercises the CLI and broker with mock shell decisions and simulated STOP presentation. The nested commands above exercise the real protected prompt.
 
 ## Test status bar consent
 
@@ -556,7 +589,7 @@ A pending frame, a new frame or a change in the approved panel’s input routing
 
 The broker checks compositor readiness over a separate Unix socket beside the control socket with the suffix `.broker`. Both peers verify the UID, executable path and file identity. The compositor only sends a fixed readiness marker when it has a compatible trusted shell and capture is unblocked. The doctor field `compositor_ready` records this check. It carries no grant or scene data.
 
-The private debug rehearsals and test fixtures can authorize observations of one bar or [one focused native window](#rehearse-window-inspection). Production has no panel or window lease issuer. Shell manager v11 also supports sealed JSON arguments up to 4 MiB via `shell_command_fd`. A v10 manager retains panel protection and accepts inline commands. Large commands fail immediately with that peer.
+The private debug rehearsals and test fixtures can authorize observations of one bar, [one launcher](#rehearse-launcher-selection) or [one focused native window](#rehearse-window-inspection). Production has no panel or window lease issuer. Shell manager v11 also supports sealed JSON arguments up to 4 MiB via `shell_command_fd`. A v10 manager retains panel protection and accepts inline commands. Large commands fail immediately with that peer.
 
 While a panel lease, window lease or debug activity watch is active, the nested and DRM input paths intercept physical Super+Escape before dispatching shortcuts. This closes pending scene requests and revokes any active watch. When automation is inactive, the chord follows normal keyboard routing. Session pause, keyboard or pointer removal on DRM and nested focus loss also cancel scene access.
 
