@@ -64,7 +64,9 @@ impl KylverState {
     }
 
     pub(crate) fn record_drm_badge_presentation(&mut self) {
-        if let Some(event) = self.drm_badge_presentation() {
+        if self.broker_badge.inspection
+            && let Some(event) = self.drm_badge_presentation()
+        {
             tracing::info!("PANEL_DRM {event}");
         }
     }

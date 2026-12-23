@@ -195,6 +195,11 @@ impl IpcServer {
     }
 
     #[cfg(all(test, debug_assertions))]
+    pub(crate) fn enable_audio_demo_for_test(&mut self) {
+        self.broker.as_mut().expect("broker").enable_audio_demo();
+    }
+
+    #[cfg(all(test, debug_assertions))]
     pub(crate) fn enable_panel_consent_for_test(&mut self) {
         self.broker.as_mut().expect("broker").enable_panel_consent();
     }

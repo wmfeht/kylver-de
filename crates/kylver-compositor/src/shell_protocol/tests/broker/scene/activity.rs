@@ -111,6 +111,61 @@ fn broker_activity_stop_runs_before_or_after_receipt_and_blocks_epoch_reuse() {
 }
 
 #[test]
+fn broker_activity_audio_click_on_another_output_preserves_the_presented_epoch() {
+    let mut scene = Scene::new();
+    scene.server.enable_audio_demo_for_test();
+    let peer = start(&mut scene);
+    let epoch = scene.state.broker_badge_epoch().expect("epoch");
+    let first = scene.state.core.focused_output();
+    let second = scene.state.outputs.output_by_name("DP-2").expect("DP-2").id;
+    assert_ne!(first, second);
+    present(&mut scene, &peer);
+    scene.state.record_drm_badge_presentation();
+    let crossing = (2120., 500.).into();
+    let delta = crossing - scene.state.pointer_location;
+    scene
+        .state
+        .apply_relative_pointer_motion(delta, delta, 10, 10_000);
+    scene.poll();
+    assert_eq!(scene.state.core.focused_output(), first);
+    scene.state.apply_pointer_motion((3200., 26.).into(), 20);
+    scene.poll();
+    assert_eq!(scene.state.broker_badge_epoch(), Some(epoch));
+    assert!(scene.state.broker_badge_presented());
+    waiting(&peer);
+    assert!(
+        scene
+            .server
+            .intercept_broker_primary(&scene.state, ButtonState::Pressed, || "mouse".to_owned())
+    );
+    revoked(peer);
+    scene.poll();
+    assert!(!scene.state.broker_activity);
+    assert_eq!(scene.state.drm_badge_clear_epoch(), Some(epoch));
+    scene.state.apply_pointer_motion(crossing, 30);
+    assert_eq!(scene.state.core.focused_output(), second);
+}
+
+#[test]
+fn broker_activity_only_records_drm_proof_for_an_opted_in_demo() {
+    for (demo, presented) in [(false, true), (true, false)] {
+        let mut scene = Scene::new();
+        if demo {
+            scene.server.enable_audio_demo_for_test();
+        }
+        let peer = start(&mut scene);
+        if presented {
+            present(&mut scene, &peer);
+        }
+        scene.state.record_drm_badge_presentation();
+        drop(peer);
+        scene.poll();
+        assert!(!scene.state.broker_activity);
+        assert!(scene.state.drm_badge_clear_epoch().is_none());
+    }
+}
+
+#[test]
 fn broker_activity_loses_authority_on_display_or_trust_changes() {
     for case in 0..6 {
         let mut scene = Scene::new();

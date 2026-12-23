@@ -78,7 +78,8 @@ impl BrokerProbe {
     pub(super) fn bind(control: &Path, binary: Option<&Path>) -> Option<Self> {
         #[cfg(debug_assertions)]
         if !cfg!(test)
-            && (crate::ipc::window_inspection_requested()
+            && (crate::ipc::audio_demo_requested()
+                || crate::ipc::window_inspection_requested()
                 || crate::ipc::launcher_inspection_requested())
             && binary.is_none()
         {
@@ -211,6 +212,11 @@ impl BrokerProbe {
 
     pub(super) fn has_active_io(&self) -> bool {
         self.channel.active()
+    }
+
+    #[cfg(all(test, debug_assertions))]
+    pub(super) fn enable_audio_demo(&mut self) {
+        self.channel.audio_demo = true;
     }
 
     #[cfg(all(test, debug_assertions))]

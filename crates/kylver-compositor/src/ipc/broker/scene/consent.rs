@@ -232,7 +232,7 @@ impl Consent {
             return Some(false);
         }
         if self.badge.is_none() {
-            state.show_panel_inspection_badge();
+            state.show_inspection_badge();
             self.badge = Some(state.broker_badge_epoch()?);
         }
         if state.broker_badge_epoch() != self.badge {
