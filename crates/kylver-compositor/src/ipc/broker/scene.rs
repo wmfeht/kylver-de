@@ -272,6 +272,8 @@ pub(super) struct Channel {
     #[cfg(debug_assertions)]
     window: Option<window::Lease>,
     #[cfg(debug_assertions)]
+    stop_hover: Option<window::StopHover>,
+    #[cfg(debug_assertions)]
     drill_deadline: Option<Instant>,
     #[cfg(debug_assertions)]
     activity: Option<activity::Activity>,
@@ -340,6 +342,9 @@ impl Channel {
         #[cfg(debug_assertions)]
         {
             self.block_queued_activity = true;
+            if self.stop_hover.take().is_some() {
+                return true;
+            }
             if let Some(mut window) = self.window.take() {
                 window.revoke();
                 return true;
@@ -415,7 +420,7 @@ impl Channel {
         #[cfg(debug_assertions)]
         self.activity.take_if(|a| !a.poll(state, executable));
         #[cfg(debug_assertions)]
-        self.window.take_if(|lease| !lease.poll(state, executable));
+        self.poll_window(state, executable);
         #[cfg(debug_assertions)]
         self.drill_deadline
             .take_if(|deadline| Instant::now() >= *deadline || state.capture_blocked());

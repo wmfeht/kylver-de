@@ -309,3 +309,75 @@ async fn broker_window_disconnect_revokes_inspection() {
     assert!(!scene.state.windows.contains_key(&id));
     scene.assert_revoked(&mut session).await;
 }
+
+impl Scene {
+    async fn hover_stop(&mut self) -> Session {
+        self.pointer(self.target());
+        let mut session = self.authorize().await;
+        let fields = session.snapshot().await.expect("live");
+        assert_eq!(fields["pointer_target"]["ref"], fields["window"]);
+        let epoch = self.state.broker_badge_epoch().expect("badge");
+        self.state.record_broker_badge_frames(|_| Some(epoch));
+        assert!(self.state.broker_badge_presented());
+        let output = self.state.primary_output().expect("output");
+        let rect = output.logical_rect;
+        let badge = self
+            .state
+            .broker_badge_rect(output.id, [rect.width, rect.height]);
+        let center = (
+            f64::from(rect.x + badge.x + badge.width * 0.5),
+            f64::from(rect.y + badge.y + badge.height * 0.5),
+        );
+        self.state.apply_pointer_motion(center.into(), 20);
+        assert!(
+            self.state
+                .broker_badge_contains(self.state.pointer_location)
+        );
+        assert!(self.state.pointer.current_focus().is_none());
+        self.server.poll(&mut self.state);
+        session
+    }
+
+    fn primary(&mut self, button: smithay::backend::input::ButtonState) -> bool {
+        self.server
+            .intercept_broker_primary(&self.state, button, || "mouse".into())
+    }
+}
+
+#[tokio::test]
+async fn broker_window_hover_stop_revokes_data_but_consumes_the_full_click() {
+    use smithay::backend::input::ButtonState::{Pressed, Released};
+
+    let (mut scene, _app) = Scene::new();
+    let mut session = scene.hover_stop().await;
+    scene.assert_revoked(&mut session).await;
+    assert!(scene.state.broker_badge_presented());
+    assert!(scene.primary(Pressed));
+    scene.server.poll(&mut scene.state);
+    assert!(!scene.state.broker_activity);
+    assert!(scene.primary(Released));
+    assert!(!scene.primary(Pressed));
+    assert!(!scene.primary(Released));
+}
+
+#[tokio::test]
+async fn broker_window_hover_stop_clears_on_leave_lock_or_suspension() {
+    use smithay::backend::input::ButtonState::Pressed;
+
+    for event in ["leave", "lock", "presentation", "suspend"] {
+        let (mut scene, _app) = Scene::new();
+        let _session = scene.hover_stop().await;
+        assert!(scene.state.broker_badge_presented());
+        match event {
+            "leave" => scene.state.apply_pointer_motion((220., 340.).into(), 30),
+            "presentation" => scene.state.record_broker_badge_frames(|_| None),
+            "lock" => {
+                scene.state.dispatch(Action::LockSession);
+            }
+            _ => scene.server.suspend_broker(&scene.state),
+        }
+        scene.server.poll(&mut scene.state);
+        assert!(!scene.state.broker_activity);
+        assert!(!scene.primary(Pressed));
+    }
+}

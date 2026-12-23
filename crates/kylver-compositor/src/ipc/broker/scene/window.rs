@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 
+use std::{num::NonZeroU64, time::Duration};
+
 use kylver_protocol::ipc::broker::scene::InspectWindow;
 
 use super::{
@@ -7,6 +9,25 @@ use super::{
     send,
 };
 use crate::state::window_scene::WindowProjection;
+
+// Entering STOP can change the pointer target. Retire the watch immediately but
+// keep the presented button under the pointer so its click cannot reach the app.
+pub(super) struct StopHover {
+    epoch: NonZeroU64,
+    shell_generation: u64,
+    deadline: Instant,
+}
+
+impl StopHover {
+    fn current(&self, state: &KylverState) -> bool {
+        Instant::now() < self.deadline
+            && state.shell.manager_connect_seq() == self.shell_generation
+            && state.shell.supports_protection()
+            && state.broker_badge_epoch() == Some(self.epoch)
+            && state.broker_badge_presented()
+            && state.broker_badge_contains(state.pointer_location)
+    }
+}
 
 pub(super) struct Lease {
     projection: WindowProjection,
@@ -48,7 +69,17 @@ impl Lease {
             && state.window_scene(self.projection.scene.scope).as_ref() == Some(&self.projection)
     }
 
-    pub(super) fn poll(&mut self, state: &KylverState, executable: &TrustedExecutable) -> bool {
+    fn stop_hover(&self, state: &KylverState) -> Option<StopHover> {
+        let hover = StopHover {
+            epoch: state.broker_badge_epoch()?,
+            shell_generation: self.projection.shell_generation,
+            // Leave time for a press even when the watch expires during the motion.
+            deadline: self.deadline.max(Instant::now() + Duration::from_secs(1)),
+        };
+        hover.current(state).then_some(hover)
+    }
+
+    fn poll(&mut self, state: &KylverState, executable: &TrustedExecutable) -> bool {
         if self.current(state)
             && self
                 .peer
@@ -69,6 +100,13 @@ impl Lease {
 }
 
 impl Channel {
+    pub(super) fn poll_window(&mut self, state: &KylverState, executable: &TrustedExecutable) {
+        self.stop_hover.take_if(|hover| !hover.current(state));
+        if let Some(lease) = self.window.take_if(|lease| !lease.poll(state, executable)) {
+            self.stop_hover = lease.stop_hover(state);
+        }
+    }
+
     #[cfg(test)]
     pub(in crate::ipc::broker) fn grant_window(
         &mut self,
