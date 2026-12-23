@@ -12,10 +12,18 @@ use wayland_client::backend::ObjectId;
 use super::{KeyRepeatInfo, TextInputEvent};
 use crate::surface::OutputChangeEvent;
 
+#[derive(Clone, Copy, Debug)]
+pub enum InspectionTarget {
+    StatusBar,
+    #[cfg(debug_assertions)]
+    FocusedWindow,
+}
+
 /// Structured event emitted by the Wayland client dispatch callbacks for [`crate::ShellHost`].
 #[derive(Clone, Debug)]
 pub enum WaylandEvent {
     PanelConsent {
+        target: InspectionTarget,
         surface_id: ObjectId,
         client: std::sync::Arc<std::os::fd::OwnedFd>,
         decision: std::sync::Arc<std::os::fd::OwnedFd>,

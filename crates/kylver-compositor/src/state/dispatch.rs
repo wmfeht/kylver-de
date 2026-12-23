@@ -567,6 +567,10 @@ impl KylverState {
             action,
             Some(&mut self.layout_registry),
         );
+        #[cfg(debug_assertions)]
+        if ctx.prev_focus != self.core.focused_window() {
+            self.broker_badge.focus_epoch = self.broker_badge.focus_epoch.wrapping_add(1);
+        }
         if let Some(ref prev_layouts) = ctx.prev_workspace_layouts
             && self.core.all_workspace_layouts() != prev_layouts
         {

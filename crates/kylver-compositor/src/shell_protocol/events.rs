@@ -91,6 +91,36 @@ impl ShellProtocolState {
             .is_ok()
     }
 
+    #[cfg(debug_assertions)]
+    pub(crate) fn window_consent_manager(
+        &self,
+        panel: &ShellPanelRecord,
+    ) -> Option<&KylverShellManagerV1> {
+        use kylver_protocol::wayland::server::kylver_shell_manager_v1::EVT_REQUEST_WINDOW_CONSENT_SINCE;
+
+        self.panel_manager(panel, EVT_REQUEST_WINDOW_CONSENT_SINCE)
+            .filter(|_| panel.role == PanelRole::Bar)
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn request_window_consent(
+        &self,
+        panel: &ShellPanelRecord,
+        client: BorrowedFd<'_>,
+        decision: BorrowedFd<'_>,
+    ) -> bool {
+        let Some(manager) = self.window_consent_manager(panel) else {
+            return false;
+        };
+        manager
+            .send_event(Event::RequestWindowConsent {
+                wl_surface_id: panel.surface.id().protocol_id(),
+                client,
+                decision,
+            })
+            .is_ok()
+    }
+
     pub fn request_panel_observation(
         &self,
         panel: &ShellPanelRecord,

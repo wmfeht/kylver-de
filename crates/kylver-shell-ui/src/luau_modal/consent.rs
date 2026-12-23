@@ -19,6 +19,14 @@ impl LuauModalSurface {
                 "Allow one read of the default output’s volume and mute state.".to_owned(),
                 "Allow once".to_owned(),
             ),
+            #[cfg(debug_assertions)]
+            ConsentPurpose::FocusedWindow { output } => (
+                format!("Share details of the focused window on {output}?"),
+                format!(
+                    "Share one fixed snapshot of native window bounds, focus and input routing. Allow up to {PANEL_READ_LIMIT} reads in {PANEL_READ_SECONDS} seconds. No titles, screenshots or input control."
+                ),
+                format!("Allow for {PANEL_READ_SECONDS} seconds"),
+            ),
             ConsentPurpose::StatusBar { output } => (
                 format!("Share the status bar on {output}?"),
                 format!(

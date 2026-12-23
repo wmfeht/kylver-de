@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: MIT
 
 #[cfg(debug_assertions)]
+mod client;
+#[cfg(debug_assertions)]
 mod demo;
 #[cfg(debug_assertions)]
 pub mod panel;
+#[cfg(debug_assertions)]
+pub mod window;
 
 #[cfg(debug_assertions)]
 pub use demo::deliver_audio_demo;

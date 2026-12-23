@@ -87,6 +87,41 @@ impl Channel {
         timeout_at(handshake.into(), connect).await.ok()?
     }
 
+    #[cfg(debug_assertions)]
+    pub(crate) async fn consent_window(
+        socket: &Path,
+        compositor: TrustedExecutable,
+        client: &std::os::unix::net::UnixStream,
+        deadline: Instant,
+    ) -> Option<(Self, kylver_protocol::ipc::broker::scene::WindowScene)> {
+        use kylver_protocol::ipc::broker::scene::{ConsentWindow, send_window_consent};
+        use std::hash::{BuildHasher, RandomState};
+        use std::os::fd::AsFd;
+
+        let mut peer = UnixStream::connect(socket).await.ok()?;
+        if !compositor.authenticates(&peer) || Instant::now() >= deadline {
+            return None;
+        }
+        let request = ConsentWindow {
+            version: VERSION,
+            focused_window: NonZeroU64::new(RandomState::new().hash_one(0u8))?,
+        };
+        send_window_consent(&peer, request, client.as_fd()).ok()?;
+        let Event::Window(scene) = receive(&mut peer, FRAME_BYTES).await? else {
+            return None;
+        };
+        let channel = Self {
+            peer,
+            compositor,
+            deadline,
+        };
+        (scene.scope.version == VERSION
+            && scene.scope.grant == request.focused_window
+            && scene.focused
+            && channel.current())
+        .then_some((channel, scene))
+    }
+
     pub(crate) fn current(&self) -> bool {
         let mut fds = [PollFd::new(&self.peer, PollFlags::IN | PollFlags::RDHUP)];
         self.compositor.authenticates(&self.peer)

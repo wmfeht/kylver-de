@@ -76,6 +76,10 @@ pub(super) struct BrokerProbe {
 
 impl BrokerProbe {
     pub(super) fn bind(control: &Path, binary: Option<&Path>) -> Option<Self> {
+        #[cfg(debug_assertions)]
+        if !cfg!(test) && crate::ipc::window_inspection_requested() && binary.is_none() {
+            return None;
+        }
         let executable = TrustedExecutable::sibling("kylver-broker", binary)?;
         let ready = Endpoint::bind(readiness_path(control))?;
         let scene = Endpoint::bind(path(control));
@@ -210,6 +214,11 @@ impl BrokerProbe {
         self.channel.allow_consent = true;
     }
 
+    #[cfg(all(test, debug_assertions))]
+    pub(super) fn enable_window_consent(&mut self) {
+        self.channel.allow_window_consent = true;
+    }
+
     #[cfg(test)]
     pub(super) fn grant(
         &mut self,
@@ -232,7 +241,7 @@ impl BrokerProbe {
 
     fn ready(&self, state: &KylverState) -> bool {
         #[cfg(debug_assertions)]
-        if !self.channel.panel_ready(state) {
+        if !self.channel.consent_ready(state) {
             return false;
         }
         state.shell.supports_protection() && !state.capture_blocked()

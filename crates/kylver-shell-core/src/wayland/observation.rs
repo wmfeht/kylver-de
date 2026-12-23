@@ -10,7 +10,10 @@ use rustix::net::{AddressFamily, SocketType};
 use rustix::process::{Pid, geteuid, getppid};
 use wayland_client::{Connection, Proxy, backend::ObjectId};
 
-use super::{KylverShellManagerV1, WaylandEvent, WaylandShellState, kylver_shell_manager_v1};
+use super::{
+    InspectionTarget, KylverShellManagerV1, WaylandEvent, WaylandShellState,
+    kylver_shell_manager_v1,
+};
 
 fn trusted_pair(
     wayland: impl AsFd,
@@ -75,20 +78,27 @@ impl WaylandShellState {
         manager: &KylverShellManagerV1,
         connection: &Connection,
         id: u32,
+        target: InspectionTarget,
         client: OwnedFd,
         decision: OwnedFd,
     ) {
-        let Some(surface_id) = self.inspection_surface(
-            manager,
-            kylver_shell_manager_v1::EVT_REQUEST_PANEL_UPDATES_CONSENT_SINCE,
-            id,
-        ) else {
+        let since = match target {
+            InspectionTarget::StatusBar => {
+                kylver_shell_manager_v1::EVT_REQUEST_PANEL_UPDATES_CONSENT_SINCE
+            }
+            #[cfg(debug_assertions)]
+            InspectionTarget::FocusedWindow => {
+                kylver_shell_manager_v1::EVT_REQUEST_WINDOW_CONSENT_SINCE
+            }
+        };
+        let Some(surface_id) = self.inspection_surface(manager, since, id) else {
             return;
         };
         let client = UnixStream::from(client);
         let decision = UnixStream::from(decision);
         if consent_streams(connection, &client, &decision, getppid()) {
             self.events.push_back(WaylandEvent::PanelConsent {
+                target,
                 surface_id,
                 client: OwnedFd::from(client).into(),
                 decision: OwnedFd::from(decision).into(),
