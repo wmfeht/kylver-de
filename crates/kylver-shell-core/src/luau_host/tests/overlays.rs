@@ -230,7 +230,7 @@ fn close_from_callback(ext_mgr: &Mutex<ExtensionManager>, bridge: &RealHostBridg
 
 #[test]
 fn modal_open_and_close_from_luau_callback_do_not_deadlock() {
-    let (bridge, _hub, _rx) = make_bridge();
+    let (bridge, _hub, rx) = make_bridge();
     let bridge = Arc::new(bridge);
     let tmp = TempDir::new().expect("tempdir");
 
@@ -250,9 +250,6 @@ fn modal_open_and_close_from_luau_callback_do_not_deadlock() {
         bridge.refresh_modal_cache_from(&mgr);
     }
 
-    open_from_callback(&ext_mgr, &bridge);
-
-    // Wait for deferred on_modal_open to run.
     let modal_ctx = ModalCtx {
         monitor_name: "eDP-1".to_owned(),
         monitor_width: 1440,
@@ -266,39 +263,39 @@ fn modal_open_and_close_from_luau_callback_do_not_deadlock() {
         open_generation: 1,
         ..ModalCtx::default()
     };
-    let mut saw_open = false;
-    for _ in 0..40 {
-        let rendered = {
-            let mut mgr = ext_mgr.lock().expect("ext lock");
-            mgr.render_modal("test.picker", &modal_ctx)
+    let assert_hook = |panel, expected: &str| {
+        assert_eq!(rx.try_recv().expect("modal action"), panel);
+        assert_eq!(
+            rx.try_recv().expect("immediate redraw"),
+            ShellAction::RequestRedraw
+        );
+        // Rendering before the deferred redraw can hold the VM lock and skip on_close.
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(1))
+                .expect("deferred modal redraw"),
+            ShellAction::RequestRedraw
+        );
+        let rendered = ext_mgr
+            .lock()
+            .expect("ext lock")
+            .render_modal("test.picker", &modal_ctx);
+        let Some(kylver_luau::ViewNode::Text { text, .. }) = rendered else {
+            panic!("missing modal callback counts");
         };
-        if let Some(kylver_luau::ViewNode::Text { text, .. }) = rendered
-            && text.contains("o=1")
-        {
-            saw_open = true;
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(15));
-    }
-    assert!(saw_open, "deferred on_modal_open must run cleanly");
+        assert_eq!(text, expected);
+    };
+
+    open_from_callback(&ext_mgr, &bridge);
+    assert_hook(
+        ShellAction::ShowPanel(LUAU_MODAL_SURFACE_ID.to_owned()),
+        "o=1,c=0",
+    );
 
     close_from_callback(&ext_mgr, &bridge);
-
-    let mut saw_close = false;
-    for _ in 0..40 {
-        let rendered = {
-            let mut mgr = ext_mgr.lock().expect("ext lock");
-            mgr.render_modal("test.picker", &modal_ctx)
-        };
-        if let Some(kylver_luau::ViewNode::Text { text, .. }) = rendered
-            && text.contains("c=1")
-        {
-            saw_close = true;
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(15));
-    }
-    assert!(saw_close, "deferred on_modal_close must run cleanly");
+    assert_hook(
+        ShellAction::HidePanel(LUAU_MODAL_SURFACE_ID.to_owned()),
+        "o=1,c=1",
+    );
 }
 
 #[test]
