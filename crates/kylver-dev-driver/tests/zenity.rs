@@ -13,6 +13,25 @@ use application::{POLL, Session, input};
 use serde_json::{Value, json};
 
 impl Session {
+    fn wait_for_first_frame(&mut self, window: &Value) {
+        // Layout can settle before GTK commits its first buffer.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let remaining = deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis();
+            assert!(remaining > 0, "no first frame for {window}");
+            let state = self.send(
+                json!({"op":"ui.wait","until":{"surface":window,"stable_ms":1},"timeout_ms":remaining}),
+            );
+            if state["ok"] == true {
+                return;
+            }
+            assert_eq!(state["error"]["code"], "blocked", "{state}");
+            std::thread::sleep(POLL);
+        }
+    }
+
     fn stable_surface(&mut self, window: &Value) -> Value {
         let state = self.send(
             json!({"op":"ui.wait","until":{"surface":window,"stable_ms":150},"timeout_ms":5000}),
@@ -23,6 +42,7 @@ impl Session {
 
     fn focus_ready(&mut self, window: &Value) -> Value {
         self.focus(window);
+        self.wait_for_first_frame(window);
         self.settle_window(window)
     }
 
@@ -375,6 +395,7 @@ fn zenity_surface_wait_tracks_real_time_and_checks_references() {
         let state = session.send(json!({"op":"desktop.snapshot"}));
         let target = &state["application"]["window"];
         session.focus(target);
+        session.wait_for_first_frame(target);
         // Zenity can trigger another layout animation after the compositor first settles.
         let before = session.stable_surface(target);
         let start = Instant::now();
@@ -426,6 +447,7 @@ fn zenity_wait_timeout_preserves_the_host_and_virtual_clock() {
     );
     let settled = session.send(json!({"op":"ui.wait","until":{"settled":true},"timeout_ms":5000}));
     let window = &settled["application"]["window"];
+    session.wait_for_first_frame(window);
     let now = session.stable_surface(window)["virtual_ms"]
         .as_u64()
         .expect("virtual clock after retry");
