@@ -16,6 +16,7 @@ use crate::grants::Grants;
 
 #[cfg(debug_assertions)]
 mod consent;
+mod routing;
 #[cfg(debug_assertions)]
 mod updates;
 

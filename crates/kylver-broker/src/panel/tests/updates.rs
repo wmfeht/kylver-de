@@ -336,3 +336,40 @@ async fn timed_out_wait_can_resume_a_queued_refresh_after_the_caller_was_idle() 
         }
     }
 }
+
+#[tokio::test]
+async fn routing_changes_require_a_new_frame_and_retire_shared_control_references() {
+    use kylver_protocol::automation::ControlState::{Focused, Selected};
+    let (mut s, mut peer, grant) = session(false).await;
+    let snapshot = json!({"op":"desktop.snapshot","scope":s.panel.surface()});
+    let initial = s.read(snapshot.clone()).await.expect("snapshot");
+    let mut changes = snapshot.clone();
+    changes["changes_since"] = initial["cursor"].clone();
+    let same = s.read(changes.clone()).await.expect("unchanged");
+    assert_eq!(same["unchanged"], true);
+    assert!(same.get("keyboard_owner").is_none());
+    assert!(same.get("selected_item").is_none());
+
+    let route = |seq, keyboard| {
+        update(grant, seq, |o| {
+            o.scene.routing.keyboard_owner = keyboard;
+            o.scene.routing.pointer_target = !keyboard;
+            o.tree.nodes[1].states = vec![Focused, Selected];
+        })
+    };
+    peer.write_all(&route(72, true)).await.expect("focus");
+    let focused = s.read(changes.clone()).await.expect("changed");
+    assert!(focused["selected_item"].is_string());
+    assert_eq!(focused["keyboard_owner"]["ref"], focused["selected_item"]);
+    changes["changes_since"] = focused["cursor"].clone();
+    peer.write_all(&route(73, false)).await.expect("pointer");
+    let pointed = s.read(changes).await.expect("changed");
+    assert_eq!(pointed["pointer_target"]["ref"], pointed["surface"]);
+    assert_eq!(pointed.get("keyboard_owner"), Some(&Value::Null));
+    assert!(pointed["selected_item"].is_string());
+    assert_ne!(focused["selected_item"], pointed["selected_item"]);
+    peer.write_all(&route(73, true))
+        .await
+        .expect("invalid update");
+    assert_eq!(s.read(snapshot).await, Err(ErrorCode::Revoked));
+}
