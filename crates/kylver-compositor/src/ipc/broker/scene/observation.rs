@@ -60,22 +60,19 @@ impl Watch {
         state: &KylverState,
         executable: &TrustedExecutable,
     ) -> Option<()> {
+        let (scene, panel) = self.snapshot(state)?;
         let reply = self.observation.as_mut()?;
-        let (scene, panel) = self.lease.snapshot(state)?;
-        let baseline = PanelScene {
-            last_frame_seq: scene.last_frame_seq,
-            ..self.scene
-        };
-        if Instant::now() >= reply.deadline || baseline != scene {
+        if Instant::now() >= reply.deadline {
             return None;
         }
         let Some(tree) = reply.receive().ok()? else {
             return Some(());
         };
         if panel.pending_commit.is_some()
-            || self.scene.last_frame_seq.is_some_and(|seq| {
-                !(1..=i32::MAX as u32).contains(&tree.frame_seq.wrapping_sub(seq))
-            })
+            || self
+                .scene
+                .last_frame_seq
+                .is_some_and(|seq| !advances(seq, tree.frame_seq))
         {
             return None;
         }
@@ -87,6 +84,10 @@ impl Watch {
             OBSERVATION_BYTES,
         )
         .ok()?;
+        #[cfg(debug_assertions)]
+        if self.receipt.as_ref().is_some_and(|r| !r.current(state)) {
+            return None;
+        }
         if !quiet(&mut self.peer, executable)
             || self.lease.observe(state) != Some(scene)
             || Instant::now() >= reply.deadline

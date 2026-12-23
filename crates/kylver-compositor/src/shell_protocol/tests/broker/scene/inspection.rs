@@ -12,6 +12,7 @@ use smithay::backend::input::KeyState;
 use super::*;
 
 mod process;
+mod refresh;
 
 struct Inspection {
     scene: Scene,
@@ -99,6 +100,10 @@ impl Inspection {
         self.scene.state.record_broker_badge_frames(|_| Some(epoch));
         self.scene.poll();
         self.scene.pump_bar();
+        self.take_observation()
+    }
+
+    fn take_observation(&mut self) -> UnixDatagram {
         let [(id, reply)] = std::mem::take(&mut self.scene.shell.2.observations)
             .try_into()
             .expect("one observation");
@@ -107,8 +112,13 @@ impl Inspection {
     }
 
     fn send_tree(&mut self, reply: &UnixDatagram, nodes: Vec<PanelNode>) {
-        self.scene.commit_bar(3);
-        let mut tree = self.scene.tree(3);
+        self.send_frame(reply, 3, nodes);
+    }
+
+    fn send_frame(&mut self, reply: &UnixDatagram, seq: u32, nodes: Vec<PanelNode>) {
+        self.scene.commit_bar(seq);
+        let mut tree = self.scene.tree(seq);
+        tree.semantic_revision = u64::from(seq);
         tree.nodes = nodes;
         reply.send(&observation::encode(&tree)).expect("tree");
         self.scene.poll();
