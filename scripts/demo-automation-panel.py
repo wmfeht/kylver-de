@@ -2,18 +2,22 @@
 # SPDX-License-Identifier: MIT
 
 import json
+import os
 import re
 import select
 import socket
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 CLI = ROOT / "bin/kylverctl"
 BROKER = ROOT / "run/kylver-broker.sock"
 PROMPT = {"id": 2, "op": "ui.inspect", "scope": "status_bar"}
+WINDOW_PROMPT = {"id": 2, "op": "desktop.snapshot", "scope": "focused_window"}
+WINDOW_COMMITTED = "Protected window prompt committed"
 COMMITTED = "Protected status bar prompt committed"
 STOPPED = "STOP badge stopped by user"
 DRM_MARKER = "PANEL_DRM "
@@ -175,6 +179,53 @@ def await_ready(*, stable=False):
     raise SystemExit("Private broker and shell did not become ready.")
 
 
+def private_display():
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        displays = [p for p in (ROOT / "run").glob("wayland-*") if p.is_socket() and not p.is_symlink()]
+        if len(displays) == 1 and (ROOT / "run/control.sock").is_socket() and mounted_bar():
+            return str(displays[0])
+        time.sleep(0.1)
+    raise SystemExit("The private display and status bar did not appear.")
+
+
+def settled_window(child):
+    deadline = time.monotonic() + 10
+    previous = None
+    while time.monotonic() < deadline:
+        check(child.poll() is None, "The disposable window closed early.")
+        report = subprocess.check_output(
+            [CLI, "--socket", ROOT / "run/control.sock", "--json", "window", "list"], timeout=3
+        )
+        windows = json.loads(report)["data"]
+        window = windows[0] if len(windows) == 1 else None
+        if (window and window == previous and window["app_id"] == "private.fixture"
+                and window["focused"] and not window["settling"]):
+            bounds = window["visual_bounds_logical"]
+            check(isinstance(bounds, list) and len(bounds) == 4 and all(type(v) is int for v in bounds)
+                  and min(bounds[2:]) > 0, "Invalid fixture window geometry.")
+            return bounds
+        previous = window
+        time.sleep(0.1)
+    raise SystemExit("Expected one settled, focused Foot window.")
+
+
+@contextmanager
+def window_fixture():
+    command = ["/usr/bin/foot", "-o", "cursor.blink=no", "--app-id=private.fixture",
+               "--title=Window fixture", "/usr/bin/sleep", "35"]
+    with subprocess.Popen(command, env=dict(os.environ, WAYLAND_DISPLAY=private_display()),
+                          stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as child:
+        try:
+            yield settled_window(child)
+        finally:
+            child.terminate()
+            try:
+                child.wait(2)
+            except subprocess.TimeoutExpired:
+                child.kill()
+
+
 def send(stream, request):
     stream.write(json.dumps(request).encode() + b"\n")
     stream.flush()
@@ -203,7 +254,7 @@ def denied(reply, mutation=False):
           f"Expected a refusal without data for request {reply['id']}.")
 
 
-def prompt(client, stream, mode, backend):
+def prompt(client, stream, mode, backend, request=PROMPT, committed=COMMITTED):
     instructions = {
         "allow": "Click Allow for 10 seconds and keep the nested window focused.",
         "updates": "Click Allow for 10 seconds and watch the counter change.",
@@ -211,10 +262,12 @@ def prompt(client, stream, mode, backend):
         "expire": "Leave the prompt untouched for 15 seconds.",
         "stop": "Click Allow for 10 seconds. Keep the nested window focused until told to stop.",
     }
+    if request == WINDOW_PROMPT and mode in ("allow", "stop"):
+        instructions[mode] = "Click Allow for 10 seconds, then keep the mouse still and the desktop focused."
     started = time.monotonic()
-    send(stream, PROMPT)
+    send(stream, request)
     while not select.select([client], [], [], 0.05)[0]:
-        if not ready() and COMMITTED in host_log():
+        if not ready() and committed in host_log():
             break
         check(time.monotonic() - started < 5, "The protected prompt did not appear.")
     else:
@@ -225,7 +278,7 @@ def prompt(client, stream, mode, backend):
         while time.monotonic() - blocked < 14:
             check(not select.select([client], [], [], 0.25)[0], "Early decision on an idle prompt.")
             check(not ready(), "Readiness returned before expiry.")
-    reply = receive(stream, PROMPT["id"])
+    reply = receive(stream, request["id"])
     if mode == "deny":
         check(time.monotonic() - started < 15, "The prompt expired before manual denial.")
     await_ready()
@@ -374,22 +427,76 @@ def approved(stream, first, mode, backend, updates=None):
     print("The approved frame remained stable for 1.5 seconds.")
 
 
-def rehearse(client, stream, mode, backend, layout):
+def verify_window(first, bounds):
+    fields = {"id", "ok", "surface", "cursor", "structural_revision", "bounds_logical", "scale_120",
+              "window", "focused_window", "keyboard_owner", "pointer_target", "blocking_modal", "selected_item"}
+    check(first.keys() == fields and first["ok"] is True, "Expected only scoped window metadata.")
+    surface, window = first["surface"], first["window"]
+    check(isinstance(surface, str) and re.fullmatch(r"s[0-9a-f]{16}", surface)
+          and isinstance(window, str) and re.fullmatch(r"w[0-9a-f]{16}-[0-9]+", window)
+          and first["focused_window"] == window, "Expected opaque references to the focused window.")
+    check(first["bounds_logical"] == bounds and type(first["cursor"]) is int
+          and all(type(first[k]) is int and first[k] > 0 for k in ("scale_120", "structural_revision")),
+          "Missing cursor or incorrect window geometry.")
+    target = {"kind": "window", "ref": window, "surface": surface}
+    check(first["keyboard_owner"] in (None, target) and first["pointer_target"] in (None, target)
+          and first["blocking_modal"] is None and first["selected_item"] is None,
+          "Unexpected input routing or selection.")
+
+
+def verify_window_stop(stream, snapshot):
+    check(STOPPED not in host_log(), "STOP preceded the scoped read.")
+    print("Press Escape now within five seconds. Keep the mouse still.")
+    deadline = time.monotonic() + 5
+    while STOPPED not in host_log():
+        check(time.monotonic() < deadline, "No explicit STOP observed.")
+        time.sleep(0.05)
+    check(stop_trigger(host_log(), "nested") == "Escape", "Expected nested Escape.")
+    denied(exchange(stream, dict(snapshot, id=7)))
+    print("Escape stopped inspection. A fresh scoped snapshot was refused.")
+
+
+def approved_window(stream, first, mode, bounds):
+    log = host_log()
+    check(log.count(WINDOW_COMMITTED) == log.count(PRESENTED) == 1
+          and log.index(WINDOW_COMMITTED) < log.index(PRESENTED), "Expected STOP after the window prompt.")
+    verify_window(first, bounds)
+    snapshot = dict(id=3, op="desktop.snapshot", scope=first["surface"])
+    compact = exchange(stream, dict(snapshot, changes_since=first["cursor"]))
+    expected = {k: first[k] for k in ("surface", "cursor", "structural_revision")}
+    check(compact == dict(expected, id=3, ok=True, unchanged=True), "Expected an unchanged scoped snapshot.")
+    denied(exchange(stream, dict(PROMPT, id=4)))
+    denied(exchange(stream, dict(id=5, op="desktop.snapshot")))
+    denied(exchange(stream, dict(snapshot, id=2)))
+    denied(exchange(stream, dict(WINDOW_PROMPT, id=6)))
+    print("Verified opaque focus, bounds, routing, compact snapshot and scope refusals.")
+    if mode == "stop":
+        verify_window_stop(stream, snapshot)
+    else:
+        time.sleep(1.5)
+        check(exchange(stream, dict(snapshot, id=7, changes_since=first["cursor"])) == dict(compact, id=7),
+              "The window snapshot did not remain stable.")
+
+
+def rehearse(client, stream, mode, backend, layout, bounds=None):
     hello = exchange(stream, {"id": 1, "op": "hello", "version": 1, "request": ["inspect"]})
     check(hello["ok"] and hello["granted"] == [], "Expected zero initial grants.")
-    reply = prompt(client, stream, mode, backend)
+    request, marker = (WINDOW_PROMPT, WINDOW_COMMITTED) if bounds is not None else (PROMPT, COMMITTED)
+    reply = prompt(client, stream, mode, backend, request, marker)
     shown = trigger = None
     updates = UpdateReads(stream) if mode == "updates" else None
     if mode in ("deny", "expire"):
         denied(reply)
-        denied(exchange(stream, {"id": 3, "op": "ui.inspect", "scope": "status_bar"}))
+        denied(exchange(stream, dict(request, id=3)))
         print("Readiness recovered. No data was returned on the request or retry.")
+    elif bounds is not None:
+        approved_window(stream, reply, mode, bounds)
     else:
         if backend == "drm":
             shown = presentation(host_log(), layout)
             print("DRM receipt", json.dumps(shown, sort_keys=True))
         trigger = approved(stream, reply, mode, backend, updates)
-    denied(exchange(stream, PROMPT))
+    denied(exchange(stream, request))
     print("The original request could not be replayed.")
     # The broker can clear STOP immediately after the eighth read.
     if shown and (mode == "allow" or (updates and updates.retries)):
@@ -397,14 +504,15 @@ def rehearse(client, stream, mode, backend, layout):
     return shown, trigger
 
 
-def main(mode, backend="nested"):
-    check(mode in ("allow", "updates", "stop", "deny", "expire") and backend in ("nested", "drm"),
-          "Invalid demo mode or backend.")
+def run(mode, backend, bounds=None):
     bar = await_ready(stable=True)
     layout = drm_layout(bar["output_name"]) if backend == "drm" else None
     if layout and mode in ("deny", "expire"):
         print("DRM displays", json.dumps(list(layout.values()), sort_keys=True))
-    print(f"Test bar on {bar['output_name']} at {bar['width']}×{bar['height']} logical pixels.")
+    if bounds is None:
+        print(f"Test bar on {bar['output_name']} at {bar['width']}×{bar['height']} logical pixels.")
+    else:
+        print(f"Disposable Foot window on {bar['output_name']} at {bounds[2]}×{bounds[3]} logical pixels.")
     command = [CLI, "drive", "--socket", BROKER, "--stdio"]
     client, peer = socket.socketpair()
     with client, peer, subprocess.Popen(command, stdin=peer, stdout=peer) as child:
@@ -412,7 +520,7 @@ def main(mode, backend="nested"):
         client.settimeout(21)
         try:
             with client.makefile("rwb") as stream:
-                shown, trigger = rehearse(client, stream, mode, backend, layout)
+                shown, trigger = rehearse(client, stream, mode, backend, layout, bounds)
         finally:
             client.close()
             try:
@@ -429,11 +537,23 @@ def main(mode, backend="nested"):
               "Unexpected STOP activity without consent.")
 
 
+def main(mode, backend="nested", target="panel"):
+    check(mode in ("allow", "updates", "stop", "deny", "expire") and backend in ("nested", "drm"),
+          "Invalid demo mode or backend.")
+    if target == "window":
+        check(backend == "nested" and mode != "updates", "Invalid window rehearsal.")
+        with window_fixture() as bounds:
+            run(mode, backend, bounds)
+    else:
+        check(target == "panel", "Invalid inspection target.")
+        run(mode, backend)
+
+
 if __name__ == "__main__":
     try:
         main(*sys.argv[1:])
     except SystemExit as error:
-        if sys.argv[2:] != ["drm"] or not isinstance(error.code, str):
+        if sys.argv[2:3] != ["drm"] or not isinstance(error.code, str):
             raise
         print("Verification failed.", error.code)
         raise SystemExit(1) from None

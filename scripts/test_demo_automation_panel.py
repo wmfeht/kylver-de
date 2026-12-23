@@ -145,6 +145,102 @@ class UpdatingBarTests(unittest.TestCase):
                 self.verify()
 
 
+class WindowEvidenceTests(unittest.TestCase):
+    def setUp(self):
+        self.bounds = [12, 42, 1416, 846]
+        surface = "s0123456789abcdef"
+        window = "w123456789abcdef0-1"
+        self.first = dict(id=2, ok=True, surface=surface, cursor=3, structural_revision=42,
+                          bounds_logical=self.bounds, scale_120=120, window=window, focused_window=window,
+                          keyboard_owner=dict(kind="window", ref=window, surface=surface),
+                          pointer_target=None, blocking_modal=None, selected_item=None)
+        self.compact = dict(id=3, ok=True, surface=surface, cursor=3, structural_revision=42, unchanged=True)
+        self.refusal = dict(ok=False, error=dict(code="denied"))
+        self.log = demo.WINDOW_COMMITTED + "\n" + demo.PRESENTED + "\n"
+
+    def test_rejects_window_metadata_leaks_or_missing_focus(self):
+        demo.verify_window(self.first, self.bounds)
+        for change in [
+            dict(title="Window fixture"), dict(app_id="private.fixture"), dict(output_id=1),
+            dict(focused_window=None), dict(surface="focused_window"), dict(window="w1", focused_window="w1"),
+            dict(pointer_target=dict(self.first["keyboard_owner"], ref="other")),
+            dict(cursor=None), dict(bounds_logical=[0, 0, 40, 60]), dict(selected_item="other"),
+        ]:
+            with self.subTest(change=change), self.assertRaises(SystemExit):
+                demo.verify_window(dict(self.first, **change), self.bounds)
+
+    def run_approval(self, mode="allow", last=None, logs=None):
+        replies = [self.compact, *[dict(self.refusal, id=i) for i in (4, 5, 2, 6)],
+                   last or dict(self.compact, id=7)]
+        with patch("builtins.print"), patch("time.sleep"), \
+                patch.object(demo, "host_log", side_effect=logs or [self.log]), \
+                patch.object(demo, "exchange", side_effect=replies) as send:
+            demo.approved_window(None, self.first, mode, self.bounds)
+        return [call.args[1] for call in send.call_args_list]
+
+    def test_compact_reads_and_independent_refusals(self):
+        reads = self.run_approval()
+        scoped = dict(op="desktop.snapshot", scope=self.first["surface"])
+        self.assertEqual(reads, [
+            dict(scoped, id=3, changes_since=3), dict(demo.PROMPT, id=4),
+            dict(id=5, op="desktop.snapshot"), dict(scoped, id=2),
+            dict(demo.WINDOW_PROMPT, id=6), dict(scoped, id=7, changes_since=3),
+        ])
+
+    def test_missing_presentation_or_stale_cursor_fails(self):
+        for log in [demo.PRESENTED, PROMPT + demo.PRESENTED, demo.PRESENTED + demo.WINDOW_COMMITTED]:
+            with self.subTest(log=log), self.assertRaises(SystemExit):
+                self.run_approval(logs=[log])
+        for change in [dict(unchanged=False), dict(cursor=4), dict(title="private"), dict(surface="other")]:
+            with self.subTest(change=change), self.assertRaises(SystemExit):
+                self.run_approval(last=dict(self.compact, id=7, **change))
+
+    def test_escape_requires_a_fresh_scoped_denial(self):
+        stopped = self.log + 'STOP badge stopped by user trigger="Escape"\n'
+        logs = [self.log, self.log, stopped, stopped]
+        reads = self.run_approval("stop", dict(self.refusal, id=7), logs)
+        self.assertEqual(reads[-1], dict(id=7, op="desktop.snapshot", scope=self.first["surface"]))
+        with self.assertRaises(SystemExit):
+            self.run_approval("stop", logs=logs)
+        with self.assertRaises(SystemExit):
+            self.run_approval("stop", logs=[self.log, stopped])
+
+    @patch("builtins.print")
+    def test_expired_window_request_retries_only_the_window(self, _report):
+        replies = [dict(id=1, ok=True, granted=[]), dict(self.refusal, id=3), dict(self.refusal, id=2)]
+        with patch.object(demo, "prompt", return_value=replies[-1]) as ask, \
+                patch.object(demo, "exchange", side_effect=replies) as send:
+            demo.rehearse(None, None, "expire", "nested", None, self.bounds)
+        self.assertEqual(ask.call_args.args[-2:], (demo.WINDOW_PROMPT, demo.WINDOW_COMMITTED))
+        self.assertEqual([c.args[1] for c in send.call_args_list[1:]],
+                         [dict(demo.WINDOW_PROMPT, id=3), demo.WINDOW_PROMPT])
+
+    @patch("time.sleep")
+    @patch("subprocess.check_output")
+    @patch("subprocess.Popen")
+    @patch.object(demo, "private_display", return_value="/isolated/run/wayland-1")
+    def test_launches_only_the_disposable_client_and_stops_it_on_error(self, _display, launch, query, _sleep):
+        child = launch.return_value.__enter__.return_value
+        child.poll.return_value = None
+        settled = dict(app_id="private.fixture", focused=True, settling=False, visual_bounds_logical=self.bounds)
+        query.side_effect = [json.dumps(dict(data=rows)) for rows in (
+            [], [dict(settled, settling=True)], [dict(settled, focused=False)], [settled], [settled],
+        )]
+        with self.assertRaisesRegex(SystemExit, "cancel"), demo.window_fixture() as bounds:
+            self.assertEqual(bounds, self.bounds)
+            self.assertEqual(query.call_count, 5)
+            raise SystemExit("cancel")
+        self.assertEqual(launch.call_args.kwargs["env"]["WAYLAND_DISPLAY"], "/isolated/run/wayland-1")
+        self.assertEqual(launch.call_args.args[0][-2:], ["/usr/bin/sleep", "35"])
+        child.terminate.assert_called_once()
+        child.wait.assert_called_once()
+
+    def test_no_window_drm_or_update_modes(self):
+        for args in [("allow", "drm"), ("updates", "nested")]:
+            with self.subTest(args=args), self.assertRaises(SystemExit):
+                demo.main(*args, "window")
+
+
 class DrmEvidenceTests(unittest.TestCase):
     @patch("subprocess.check_output")
     def test_layout_excludes_private_metadata_and_disabled_outputs(self, query):
