@@ -5,7 +5,7 @@ The CLI and both development hosts share the versioned JSONL protocol in `kylver
 | Host | Current behavior | Evidence |
 | --- | --- | --- |
 | `kylver-broker` | The packaged user service starts with zero grants. It supports a handshake, readiness probes and an opt-in metadata journal. Requests for desktop content and actions are denied. | `kylverctl doctor --automation --json` reports broker and accessibility service readiness. An empty window list gives no evidence about application coverage. |
-| [Private window rehearsal](#rehearse-window-inspection) | The debug broker can share a fixed snapshot of one focused native Wayland window after approval. | Separate CLI and broker tests use mock approval. The nested rehearsal uses a disposable Foot window. |
+| [Private window rehearsal](#rehearse-window-inspection) | The debug broker can share one fixed snapshot of a focused native Wayland window or request separate approval for updates to that window. | Separate CLI and broker tests use mock approval. The nested rehearsal uses a disposable Foot window. |
 | [Private bar rehearsal](#rehearse-status-bar-inspection) | An operator can approve read-only inspection of one offline test bar in a nested window or a [private DRM session](#verify-status-bar-stop-on-physical-displays). | Separate runs check a static bar, a changing counter and refusal after STOP. |
 | `kylver-dev-driver` | Production Rune bar, Audio and Bluetooth panels with fixture services. Session actions stay in the worker. | CPU pixels and control data up to `rendered_offline`. |
 | `kylver-dev-driver --isolated` | Private headless compositor with disposable clients and an optional Wayland application. | Snapshots up to `committed`. The selected application supports keyboard input, bounded AT-SPI discovery and window screenshots. Verify outcomes after `accepted`. |
@@ -419,20 +419,24 @@ This watch holds one fixed observation. A change to the window's content sequenc
 
 Run `mise run test-panel-inspection` for the [window process tests](../../crates/kylver-compositor/src/shell_protocol/tests/broker/scene/inspection/process/window.rs). The real CLI and broker run separately. A mock shell answers the request and the headless fixture simulates STOP presentation. The broker must withhold data until the protected prompt has closed and every enabled output has a matching STOP receipt. The tests cover denial, disconnect, a second caller, a replacement window with the same name and revocation by STOP.
 
-The mock shell also opens a Wayland launcher panel that takes exclusive keyboard focus. Opening and closing the panel each revoke the fixed observation. With fresh approval while the launcher is visible, the application remains the `focused_window` but `keyboard_owner` and `selected_item` are `null`. A new approval after the launcher closes shows that the application owns the keyboard again.
+The mock shell also opens a Wayland launcher panel that takes exclusive keyboard focus. Opening and closing the panel each revoke the fixed observation. With fresh approval while the launcher is visible, the application remains the `focused_window` but `keyboard_owner` and `selected_item` are `null`. A new approval after the launcher closes shows that the application owns the keyboard again. With [updates approved](#how-the-window-request-works), the same routing changes refresh the snapshot while the application stays focused. The launcher remains anonymous and each read counts toward the original limit.
 
 ## Rehearse window inspection
 
 From a graphical session, run each command separately in the checkout. The [launcher](../../scripts/demo-automation-panel.sh) needs executable storage under `/tmp` and `foot`, `sleep`, `dbus-run-session`, `python3` and `timeout` in `/usr/bin`. It starts a private nested desktop with a temporary home, runtime directory and session bus. A disposable Foot window runs `sleep` on the private display. This rehearsal supports only the nested backend.
 
-Keep the terminal visible beside the focused nested desktop. **Wait for “Readiness blocked” before responding.** Check that the protected prompt identifies the CLI and asks about the focused window on the expected display. Only a person should approve. After clicking **Allow for 10 seconds**, keep the mouse still and the nested desktop focused. Changing the pointer target or losing focus can revoke the snapshot before the check finishes.
+Keep the terminal visible beside the focused nested desktop. **Wait for “Readiness blocked” before responding.** Check that the protected prompt identifies the CLI and asks about the focused window on the expected display. Only a person should approve. After clicking **Allow for 10 seconds**, keep the mouse still and the nested desktop focused. Losing window focus revokes access. In fixed mode, changing the pointer target can also revoke the snapshot.
 
 | Command | Operator action | Expected result |
 | --- | --- | --- |
 | `mise run demo-automation-window -- allow` | Approve and watch the red STOP badge appear and clear. | The [verifier](../../scripts/demo-automation-panel.py) checks focus, bounds and routing. A second cursor check still reports no change after 1.5 seconds. |
+| `mise run demo-automation-window -- updates` | Confirm that the prompt asks to **share updates**. Approve and watch STOP while Foot changes size. | The same surface reports new bounds, a new window reference and a higher cursor. The previous cursor expires. |
+| `mise run demo-automation-window -- updates-expire` | Leave the updates prompt untouched for 15 seconds. | Readiness recovers. The request and retry return no data and STOP stays hidden. |
 | `mise run demo-automation-window -- stop` | Approve. When the terminal asks you to stop, press **Escape** within five seconds. | STOP clears and a fresh scoped snapshot is denied. |
 | `mise run demo-automation-window -- deny` | Press **Escape** at the prompt. | The request and retry return no data. STOP never appears. |
 | `mise run demo-automation-window -- expire` | Leave the prompt untouched for 15 seconds. | Readiness returns after expiry. The request and retry return no data. STOP never appears. |
+
+In `updates`, the fixture switches only its disposable Foot window from tiled to floating using the private compositor control socket. The agent has read-only access. The verifier compares the refreshed bounds with the settled window. It waits for an unchanged read with the latest cursor and checks that reusing the initial cursor returns `cursor_expired` without any window data.
 
 All modes check refusal of the original request on replay. Save the [nested receipt](#check-a-nested-rehearsal-receipt) and record the decision and badge behavior. A focus change or timeout cannot count as an explicit stop. Hovering over STOP can revoke the read by changing pointer routing. The compositor can briefly retain the badge to consume the press and release so they never reach the window. This does not extend read access.
 
@@ -444,16 +448,29 @@ The receipt saves no terminal output or window content. Save any needed diagnost
 
 ### How the window request works
 
-The launcher sets `KYLVER_TEST_WINDOW_INSPECTION=1` and an explicit `--broker-bin` on the debug compositor and runs `kylver-broker --demo-window-inspection`. The focused native window must be visible on the display with the single committed offline bar. Shell manager v15 sends `request_window_consent` with the caller socket, a decision stream and the bar surface to identify the output. Window and bar consent are independent.
+The launcher sets `KYLVER_TEST_WINDOW_INSPECTION=1` and an explicit `--broker-bin` on the debug compositor and runs `kylver-broker --demo-window-inspection`. The focused native window must be visible on the display with the single committed offline bar. The [shell protocol](../../protocols/kylver-shell-v1.xml) passes the accepted caller socket, a decision stream and the bar surface identifying the output. Window and bar consent are independent.
 
-The [debug broker](../../crates/kylver-broker/src/session/window.rs) accepts the following opening requests from a direct CLI client without journaling or dry run. The verifier sends them automatically.
+| Opening scope | Minimum shell manager version | Protected request | On an observed change |
+| --- | --- | --- | --- |
+| `focused_window` | v15 | `request_window_consent` | Revoke the [fixed snapshot](#test-scoped-window-inspection). |
+| `focused_window_updates` | v16 | `request_window_updates_consent` | Recheck authorization and refresh the same window on the next read. |
+
+The [debug broker](../../crates/kylver-broker/src/session/window.rs) accepts one bare opening snapshot after a direct CLI handshake requesting only `inspect` with journaling and dry run disabled. The verifier sends these requests automatically. This example asks for updates.
 
 ```jsonl
 {"id":1,"op":"hello","version":1,"request":["inspect"]}
-{"id":2,"op":"desktop.snapshot","scope":"focused_window"}
+{"id":2,"op":"desktop.snapshot","scope":"focused_window_updates"}
 ```
 
-The handshake grants nothing. Only the bare `focused_window` snapshot can prompt, once per session. The compositor pins the focused window through the decision and STOP presentation. Even a temporary focus switch during approval invalidates the request. Approval allows up to eight reads of the [fixed snapshot](#test-scoped-window-inspection) within ten seconds, including the first read. Keep the original connection open. Use the returned opaque `surface` as `scope` with a fresh request ID for each further `desktop.snapshot`. Passing its cursor as `changes_since` returns a compact `unchanged` reply while the snapshot remains valid.
+The handshake grants nothing. Choose one scope per session. Fixed approval cannot be upgraded or reused for updates. The compositor pins the caller and focused window through the protected decision and waits for STOP presentation on every enabled output before releasing data. The client can make **up to eight reads within ten seconds of approval**, including the opening snapshot.
+
+Keep the original connection open. For each further `desktop.snapshot`, use a fresh request ID and the returned opaque `surface` as `scope`. To check for changes, pass the last numeric cursor as `changes_since`. The broker requests updates on demand.
+
+- If nothing changed, the broker returns a compact `unchanged` reply with the same cursor.
+- With updates approved, changes to bounds, surface content or input routing can produce a full metadata reply. Keep the same surface, replace the window reference and save the higher cursor. The broker retires the previous reference even if `structural_revision` stayed the same.
+- An older cursor returns `cursor_expired` and spends a read. If the grant remains valid, omit `changes_since` to request a full snapshot.
+
+Each [refresh](../../crates/kylver-compositor/src/ipc/broker/scene/window.rs) requires the original client, focused native window, output and current STOP presentation. Even a temporary switch to another window revokes updates. STOP, lock, replacement, disconnect and expiry also end access. Neither mode grants launcher selection, window management, input, titles or screenshots. Production grants remain disabled.
 
 ## Test status bar consent
 
