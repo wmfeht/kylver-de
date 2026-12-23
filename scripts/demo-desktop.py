@@ -34,6 +34,19 @@ def check_focus(scene, window):
 
 
 class Desktop(strata.Demo):
+    checkpoint = 0
+
+    def capture(self, filename, **options):
+        self.checkpoint += 1
+        label = filename.split("-", 1)[-1]
+        return super().capture(f"{self.checkpoint:02d}-{label}", **options)
+
+    def start(self):
+        super().start()
+        scene = self.send("desktop.snapshot")
+        self.refs = bindings(scene)
+        self.focused(scene)
+
     def focused(self, scene):
         check(bindings(scene) == self.refs, "Application binding changed")
         check_focus(scene, self.window)
@@ -129,16 +142,8 @@ class Desktop(strata.Demo):
             time.sleep(0.05)
         raise TimeoutError("Firefox did not close")
 
-    def run(self):
-        self.start()
-        scene = self.send("desktop.snapshot")
-        self.refs = bindings(scene)
+    def visit_companions(self, capture):
         files, browser, settings = self.refs
-        self.focused(scene)
-        self.focus(browser)
-        self.browser_title("Ready to save")
-        self.focus(files)
-        capture = self.preview()
         self.focus(browser)
         self.refuse(("blocked",), ref=files, events=[{"key": "Tab"}])
         self.refuse(("blocked",), ref=browser, expect_focus=files, events=[{"key": "Tab"}])
@@ -149,9 +154,32 @@ class Desktop(strata.Demo):
         self.refuse(("blocked",), ref=browser, events=[{"key": "Tab"}])
         self.open_bar_settings()
         self.focus(files)
+
+    def dismiss_preview(self):
         self.wait("Projects", "label", strata.PREVIEW)
         self.press("Escape")
         self.wait("Projects", "label", strata.PREVIEW, present=False)
+
+    def run_files(self, operation):
+        action, name = {"rename": (self.rename, "Brief.txt"), "create": (self.create, "Report.txt")}[operation]
+        capture = action()
+        self.focused(self.send("desktop.snapshot"))
+        self.visit_companions(capture)
+        if operation == "rename":
+            self.dismiss_preview()
+        self.wait("Projects", "list item", name)
+        self.capture("07-restored.png", annotate=strata.RAW_OVERLAY)
+        self.focused(self.send("desktop.snapshot"))
+        self.verify_workspace()
+
+    def run(self):
+        self.start()
+        files, browser, _ = self.refs
+        self.focus(browser)
+        self.browser_title("Ready to save")
+        self.focus(files)
+        self.visit_companions(self.preview())
+        self.dismiss_preview()
         self.capture("07-projects.png")
         self.close_browser(browser)
 
@@ -161,6 +189,11 @@ def main():
     parser.add_argument("--record", action="store_true", help="Save continuous focused window video as session.mp4")
     parser.add_argument("--strata", default="strata", help="Strata executable name or path")
     parser.add_argument("--output-dir", type=Path, default=strata.TARGET, help="Parent of the run folder")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--rename", action="store_const", const="rename", dest="verify",
+                      help="Rename Launch.txt to Brief.txt in a disposable workspace and verify it after switching apps")
+    mode.add_argument("--create", action="store_const", const="create", dest="verify",
+                      help="Create Report.txt in a disposable workspace and verify it after switching apps")
     options = parser.parse_args()
     binary = shutil.which(options.strata)
     if not binary:
@@ -170,13 +203,22 @@ def main():
     trace = output / "trace.jsonl"
     print(trace, flush=True)
     companions = ["--with-firefox", "--with-settings", (strata.TARGET / "debug/kylver-settings").resolve()]
+    folder = "/tmp/Workspace/Projects" if options.verify else "/tmp/Demo/Projects"
     with (
         trace.open("x") as log,
-        strata.driver(Path(binary).resolve(), "/tmp/Demo/Projects", companions=companions,
+        strata.driver(Path(binary).resolve(), folder, options.verify, companions=companions,
                       record_dir=output if options.record else None) as stream,
     ):
-        Desktop(stream, log, output, None).run()
-    print("Verified Strata preview, Firefox form submission, Settings navigation and input refusals.")
+        demo = Desktop(stream, log, output, None)
+        if options.verify:
+            demo.run_files(options.verify)
+        else:
+            demo.run()
+    if options.verify:
+        print(f"Verified Strata {options.verify} after Firefox submission and Settings navigation. "
+              "Independent workspace check passed.")
+    else:
+        print("Verified Strata preview, Firefox form submission, Settings navigation and input refusals.")
 
 
 if __name__ == "__main__":

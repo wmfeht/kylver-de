@@ -231,7 +231,7 @@ class Demo:
         self.press("Home")
         self.press("Space")
         self.wait("Projects", "label", PREVIEW)
-        self.capture("04-preview.png")
+        return self.capture("04-preview.png")["capture"]
 
     def click(self, shot, event, **target):
         reply = self.send("input.perform", request_id=f"click-{self.sequence}", capture=shot["capture"],
@@ -255,7 +255,7 @@ class Demo:
         self.click_row("03-created.png", "new file", {"click": True})
         self.wait("Projects", "label", "new file")
         self.edit_name("new file", "Report.txt", "04-editor.png")
-        self.capture("05-report.png")
+        return self.capture("05-report.png")["capture"]
 
     def verify_workspace(self):
         reply = self.send("window.manage", action="close", window=self.window, request_id="close")
