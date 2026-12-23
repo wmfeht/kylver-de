@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 
 mod application;
+#[path = "firefox/pointer.rs"]
+mod pointer;
 
 use std::time::{Duration, Instant};
 
@@ -91,6 +93,10 @@ fn wait_for_pixels(session: &mut Session, window: &Value, saved: bool) -> u64 {
 }
 
 fn ready_form() -> (Session, Value, Value) {
+    ready_page("index.html", "Ready to save")
+}
+
+fn ready_page(file: &str, title: &str) -> (Session, Value, Value) {
     let mut session = Session::with_app(
         &["inspect", "window_manage", "foreground_input", "capture"],
         &[
@@ -103,7 +109,7 @@ fn ready_form() -> (Session, Value, Value) {
             "--app-arg=--profile",
             "--app-arg=/tmp/profile",
             "--app-arg=--kiosk",
-            "--app-arg=file:///tmp/Demo/index.html",
+            &format!("--app-arg=file:///tmp/Demo/{file}"),
         ],
     );
     let initial = session.send(json!({"op":"desktop.snapshot"}));
@@ -111,7 +117,7 @@ fn ready_form() -> (Session, Value, Value) {
     assert_eq!(initial["windows"][0]["ref"], *window);
     assert_eq!(initial["windows"][0]["app_id"], "firefox");
     session.focus(window);
-    let ready = wait_for_title(&mut session, window, "Ready to save");
+    let ready = wait_for_title(&mut session, window, title);
     (
         session,
         window.clone(),

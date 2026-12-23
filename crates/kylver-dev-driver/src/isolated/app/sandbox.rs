@@ -198,11 +198,15 @@ fn demo_tree(
     if app == Path::new("/usr/bin/firefox") {
         ensure!(
             mode == DemoFiles::ReadOnly,
-            "the Firefox form has no writable workspace"
+            "the Firefox demo has no writable workspace"
         );
         let prefs = root.path().join("user.js");
         fs::write(&prefs, include_str!("firefox/user.js"))?;
         fs::write(demo.join("index.html"), include_str!("firefox/index.html"))?;
+        fs::write(
+            demo.join("pointer.html"),
+            include_str!("firefox/pointer.html"),
+        )?;
         command
             .args(["--dir", "/tmp/profile", "--ro-bind"])
             .arg(prefs)
@@ -270,6 +274,7 @@ mod tests {
             let demo = root.path().join("Demo");
             assert!(!demo.join("user.js").exists());
             assert_eq!(demo.join("index.html").is_file(), browser);
+            assert_eq!(demo.join("pointer.html").is_file(), browser);
             assert_eq!(root.path().join("user.js").is_file(), browser);
             assert_eq!(demo.join("Projects/Notes.txt").is_file(), !browser);
             let brief = demo.join("Studio/Design/Aurora/Project brief.md");
