@@ -69,6 +69,7 @@ pub enum Event {
         double_click_px: [u32; 2],
     },
     ScrollPx {
+        #[serde(deserialize_with = "super::super::object")]
         scroll_px: ScrollPx,
     },
     DragPx {
@@ -118,10 +119,7 @@ impl Event {
     fn is_mark_only(&self) -> bool {
         matches!(
             self,
-            Self::Hover { .. }
-                | Self::SecondaryClick { .. }
-                | Self::DoubleClick { .. }
-                | Self::Wheel { .. }
+            Self::Hover { .. } | Self::SecondaryClick { .. } | Self::DoubleClick { .. }
         )
     }
 
@@ -132,7 +130,6 @@ impl Event {
             Self::SecondaryClick { secondary_click } => *secondary_click,
             Self::DoubleClick { double_click } => *double_click,
             Self::ScrollPx { scroll_px } => ScrollPx::valid_steps(scroll_px.steps),
-            Self::Wheel { wheel } => ScrollPx::valid_steps(*wheel),
             Self::DragPx {
                 drag_px: [start, end],
             } => start != end,
@@ -182,15 +179,17 @@ impl Validate for Input {
         match &self.recipient {
             Recipient::Control(target @ TargetRef::Bound { .. }) => check(
                 target.is_valid()
-                    && self
-                        .events
-                        .iter()
-                        .all(|e| !e.is_pixel() && !e.is_mark_only()),
+                    && self.events.iter().all(|e| {
+                        !e.is_pixel() && !e.is_mark_only() && !matches!(e, Event::Wheel { .. })
+                    }),
             ),
             Recipient::Control(target @ TargetRef::Mark { .. }) => {
                 check(target.is_valid())?;
-                let event = self.single_gesture()?;
-                check(event.is_mark_only() || matches!(event, Event::Click { .. }))
+                check(match self.single_gesture()? {
+                    Event::Wheel { wheel } => ScrollPx::valid_steps(*wheel),
+                    Event::Click { .. } => true,
+                    event => event.is_mark_only(),
+                })
             }
             Recipient::Image { capture } => {
                 check(valid_id(capture))?;
