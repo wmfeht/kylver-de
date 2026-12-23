@@ -194,7 +194,7 @@ pub enum App {
 }
 
 pub enum Host {
-    Isolated { clients: u8, app: Option<App> },
+    Isolated { clients: u8, apps: Vec<App> },
     Offline { decisions_socket: Option<PathBuf> },
 }
 
@@ -244,9 +244,9 @@ impl Connection {
     fn open(host: &Host, args: Value) -> Result<(Self, Value), Code> {
         let request = HelloRequest::deserialize(args).map_err(|_| Code::InvalidArgument)?;
         match host {
-            Host::Isolated { clients, app } => {
+            Host::Isolated { clients, apps } => {
                 let (session, welcome) =
-                    crate::isolated::Isolated::open(request, *clients, app.clone())?;
+                    crate::isolated::Isolated::open(request, *clients, apps.clone())?;
                 Ok((Self::Isolated(Box::new(session)), welcome))
             }
             Host::Offline { decisions_socket } => {
@@ -266,12 +266,12 @@ mod tests {
         let offline = || Host::Offline {
             decisions_socket: None,
         };
-        let isolated = |app| Host::Isolated { clients: 2, app };
+        let isolated = |apps| Host::Isolated { clients: 2, apps };
         for (host, timing) in [
             (offline(), "hybrid"),
             (offline(), "realtime"),
-            (isolated(None), "hybrid"),
-            (isolated(Some(App::Zenity)), "virtual"),
+            (isolated(vec![]), "hybrid"),
+            (isolated(vec![App::Zenity]), "virtual"),
         ] {
             let reply = Connection::Waiting(host).dispatch(json!({
                 "id":1,"op":"hello","version":1,"timing":timing

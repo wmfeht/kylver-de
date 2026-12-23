@@ -20,6 +20,7 @@ const STEP_MS: u64 = 16;
 enum Reply {
     Advanced { virtual_ms: u64 },
     Sampled { frame_id: u64 },
+    Bound { slot: usize },
     Blocked {},
 }
 
@@ -65,7 +66,7 @@ impl Isolated {
             }
             Predicate::Scene { .. } => None,
             Predicate::Surface { surface, stable_ms } => {
-                if self.app.is_none() && self.timing == Timing::Realtime {
+                if self.apps.is_empty() && self.timing == Timing::Realtime {
                     return Err(Code::Unsupported);
                 }
                 Some(Surface {
@@ -134,6 +135,18 @@ impl Isolated {
             Some(Reply::Blocked {}) => Err(Code::Blocked),
             Some(reply) => Ok(reply),
             None => Err(Code::Unavailable),
+        }
+    }
+
+    pub(super) fn verify_slot(
+        &mut self,
+        window: u64,
+        expected: usize,
+        deadline: Instant,
+    ) -> Result<(), Code> {
+        match self.host_reply(json!({"application_slot":window}), deadline)? {
+            Reply::Bound { slot } if slot == expected => Ok(()),
+            _ => Err(Code::Denied),
         }
     }
 

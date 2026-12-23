@@ -61,6 +61,7 @@ impl Isolated {
             _ => return Err(Code::Unsupported),
         };
         let before = self.snapshot()?;
+        self.check_group(&before)?;
         let request = match (op, &cmd.action) {
             (Op::WindowManage, Action::Window(window)) => self.window_command(&before, window)?,
             (Op::DesktopManage, Action::Desktop(desktop)) => {

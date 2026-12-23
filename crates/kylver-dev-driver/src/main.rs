@@ -47,6 +47,20 @@ struct Options {
     #[arg(
         long,
         requires = "app_exec",
+        help = "Add Firefox with a private profile and offline form"
+    )]
+    with_firefox: bool,
+    #[arg(
+        long, requires = "app_exec",
+        value_parser = clap::builder::PathBufValueParser::new().try_map(|path: PathBuf| {
+            path.is_absolute().then_some(path).ok_or("expected an absolute path")
+        }),
+        help = "Add Kylver Settings from an absolute executable path"
+    )]
+    with_settings: Option<PathBuf>,
+    #[arg(
+        long,
+        requires = "app_exec",
         help = "Pass one literal argument (repeatable, use --app-arg=--flag for flags)"
     )]
     app_arg: Vec<std::ffi::OsString>,
@@ -83,26 +97,56 @@ struct Options {
     files: Vec<PathBuf>,
 }
 
+impl Options {
+    fn applications(&self) -> Vec<session::App> {
+        let Some(path) = &self.app_exec else {
+            return self.app.clone().into_iter().collect();
+        };
+        let demo_files = if self.writable_demo {
+            session::DemoFiles::Workspace(self.verify_demo)
+        } else if self.demo_files {
+            session::DemoFiles::ReadOnly
+        } else {
+            session::DemoFiles::None
+        };
+        let mut apps = vec![session::App::Executable {
+            path: path.clone(),
+            args: self.app_arg.clone(),
+            demo_files,
+        }];
+        if self.with_firefox {
+            apps.push(session::App::Executable {
+                path: "/usr/bin/firefox".into(),
+                args: [
+                    "--no-remote",
+                    "--profile",
+                    "/tmp/profile",
+                    "file:///tmp/Demo/index.html",
+                ]
+                .into_iter()
+                .map(Into::into)
+                .collect(),
+                demo_files: session::DemoFiles::ReadOnly,
+            });
+        }
+        if let Some(path) = &self.with_settings {
+            apps.push(session::App::Executable {
+                path: path.clone(),
+                args: Vec::new(),
+                demo_files: session::DemoFiles::None,
+            });
+        }
+        apps
+    }
+}
+
 fn main() -> Result<()> {
     let options = Options::parse();
     isolation::run(|| {
         let host = if options.isolated {
-            let demo_files = if options.writable_demo {
-                session::DemoFiles::Workspace(options.verify_demo)
-            } else if options.demo_files {
-                session::DemoFiles::ReadOnly
-            } else {
-                session::DemoFiles::None
-            };
             session::Host::Isolated {
                 clients: options.clients,
-                app: options.app.or_else(|| {
-                    options.app_exec.map(|path| session::App::Executable {
-                        path,
-                        args: options.app_arg,
-                        demo_files,
-                    })
-                }),
+                apps: options.applications(),
             }
         } else {
             session::Host::Offline {
