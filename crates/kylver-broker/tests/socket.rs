@@ -28,6 +28,7 @@ const BIN: &str = env!("CARGO_BIN_EXE_kylver-broker");
 struct Broker {
     child: Child,
     directory: tempfile::TempDir,
+    _bin_dir: Option<tempfile::TempDir>,
 }
 
 impl Drop for Broker {
@@ -53,7 +54,11 @@ impl Broker {
             )
             .spawn()
             .expect("start broker");
-        Self { child, directory }
+        Self {
+            child,
+            directory,
+            _bin_dir: None,
+        }
     }
 
     fn connect(&self) -> Client {
