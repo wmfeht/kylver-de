@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use futures_util::StreamExt;
+use kylver_protocol::ipc::broker::scene::{AUDIO_DEMO_TICKET_SECONDS, audio_demo_requested};
 use std::sync::Mutex;
 use tokio::time::{Instant, sleep, sleep_until};
 
@@ -43,7 +44,13 @@ impl AgentConsentService {
     }
 }
 
-const LIFETIME: Duration = Duration::from_secs(3);
+fn ticket_lifetime(rehearsal: bool) -> Duration {
+    Duration::from_secs(if rehearsal {
+        AUDIO_DEMO_TICKET_SECONDS
+    } else {
+        3
+    })
+}
 
 fn denied() -> fdo::Error {
     fdo::Error::AccessDenied("audio inspection unavailable".into())
@@ -161,7 +168,7 @@ impl AgentConsentService {
             id: approval.id,
             watch,
             epoch: approval.epoch,
-            until: Instant::now() + LIFETIME,
+            until: Instant::now() + ticket_lifetime(audio_demo_requested()),
             caller,
         };
         self.tickets.issue(ticket, Arc::clone(&self.revocations))

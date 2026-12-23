@@ -119,20 +119,31 @@ impl ActiveModalState {
         check.is_some_and(|current| current())
     }
 
-    pub fn answer_agent_consent(&self, id: u64, allow: bool) -> bool {
+    fn take_consent(&self, id: u64) -> Option<ConsentPrompt> {
         let mut slot = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(prompt) = slot.as_mut().and_then(|s| s.prompt.as_mut())
-            && prompt.id() == id
-            && let Some(prompt) = slot.take().and_then(|s| s.prompt)
-        {
-            drop(slot);
-            prompt.answer(allow);
-            return true;
+        if slot.as_ref()?.prompt.as_ref()?.id() != id {
+            return None;
         }
-        false
+        slot.take()?.prompt
+    }
+
+    pub fn answer_agent_consent(&self, id: u64, allow: bool) -> bool {
+        let Some(prompt) = self.take_consent(id) else {
+            return false;
+        };
+        prompt.answer(allow);
+        true
+    }
+
+    pub fn deny_agent_consent_by_user(&self, id: u64) -> bool {
+        let Some(prompt) = self.take_consent(id) else {
+            return false;
+        };
+        prompt.deny_by_user();
+        true
     }
 
     pub fn deny_agent_consent(&self) -> bool {

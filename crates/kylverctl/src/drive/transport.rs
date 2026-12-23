@@ -16,6 +16,19 @@ use serde_json::Value;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(20);
 
+#[cfg(debug_assertions)]
+fn exchange_timeout(request: &Request, audio_demo: bool) -> Duration {
+    if audio_demo
+        && request.op == Operation::UiInspect
+        && request.args.len() == 1
+        && request.args.get("scope").and_then(Value::as_str) == Some("audio.default_output")
+    {
+        Duration::from_secs(25)
+    } else {
+        EXCHANGE_TIMEOUT
+    }
+}
+
 pub(crate) struct Connection {
     stream: BufReader<TimedStream>,
     limits: Limits,
@@ -147,7 +160,14 @@ impl Connection {
     }
 
     pub(super) fn exchange(&mut self, request: &Request) -> Result<Reply, ExchangeError> {
-        self.exchange_with_timeout(request, EXCHANGE_TIMEOUT)
+        #[cfg(debug_assertions)]
+        let timeout = exchange_timeout(
+            request,
+            kylver_protocol::ipc::broker::scene::audio_demo_requested(),
+        );
+        #[cfg(not(debug_assertions))]
+        let timeout = EXCHANGE_TIMEOUT;
+        self.exchange_with_timeout(request, timeout)
     }
 
     pub(crate) fn probe(&mut self, request: &Request) -> Result<Reply, ErrorCode> {
@@ -248,6 +268,25 @@ impl Connection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn audio_demo_timeout_is_limited_to_the_explicit_inspection() {
+        let mut request: Request = serde_json::from_value(serde_json::json!({
+            "id": 2, "op": "ui.inspect", "scope": "audio.default_output"
+        }))
+        .expect("request");
+        assert_eq!(exchange_timeout(&request, false), Duration::from_secs(20));
+        assert_eq!(exchange_timeout(&request, true), Duration::from_secs(25));
+        request.op = Operation::UiAct;
+        assert_eq!(exchange_timeout(&request, true), EXCHANGE_TIMEOUT);
+        request.op = Operation::UiInspect;
+        request.args.insert("ref".into(), "speaker".into());
+        assert_eq!(exchange_timeout(&request, true), EXCHANGE_TIMEOUT);
+        request.args.remove("ref");
+        request.args.insert("scope".into(), "status_bar".into());
+        assert_eq!(exchange_timeout(&request, true), EXCHANGE_TIMEOUT);
+    }
 
     #[test]
     fn stalled_reply_times_out_and_releases_the_socket() {

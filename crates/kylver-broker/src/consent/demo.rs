@@ -12,9 +12,6 @@ use serde_json::Value;
 use std::io;
 use std::num::NonZeroU64;
 
-const TICKET_LIMIT: Duration = Duration::from_secs(3);
-const STOP_WINDOW: Duration = Duration::from_secs(1);
-
 pub fn deliver_audio_demo(
     socket: &UnixStream,
     session: String,
@@ -26,6 +23,7 @@ pub fn deliver_audio_demo(
         .build()?;
     let result = runtime.block_on(async {
         let host = Host {
+            rehearsal: scene::audio_demo_requested(),
             address: Address::session().ok()?,
             shell: std::env::current_exe().ok()?.with_file_name("kylver-shell"),
             control: default_socket_path(),
@@ -37,6 +35,7 @@ pub fn deliver_audio_demo(
 }
 
 struct Host {
+    rehearsal: bool,
     address: Address,
     shell: PathBuf,
     control: PathBuf,
@@ -52,7 +51,15 @@ impl Host {
         deadline: Instant,
     ) -> Option<io::Result<()>> {
         let prompt_deadline = deadline.min(Instant::now() + PROMPT_LIMIT);
-        let deadline = deadline.min(prompt_deadline + TICKET_LIMIT);
+        let (ticket_limit, stop_window) = if self.rehearsal {
+            (
+                Duration::from_secs(scene::AUDIO_DEMO_TICKET_SECONDS),
+                Duration::from_secs(scene::AUDIO_DEMO_STOP_SECONDS),
+            )
+        } else {
+            (Duration::from_secs(3), Duration::from_secs(1))
+        };
+        let deadline = deadline.min(prompt_deadline + ticket_limit);
         let request = authenticated(
             self.address,
             socket,
@@ -68,13 +75,19 @@ impl Host {
                 if Instant::now() >= prompt_deadline || !display.owns_shell(&channel.shell.peer) {
                     return None;
                 }
+                if self.rehearsal {
+                    eprintln!("Audio demo prompt requested");
+                }
                 let prompt = channel.prompt("BeginAudioInspection");
                 let ticket = timeout_at(prompt_deadline.into(), prompt).await.ok()??;
                 let Some(ticket) = NonZeroU64::new(ticket.body().deserialize().ok()?) else {
                     eprintln!("Audio inspection not approved");
                     return None;
                 };
-                let until = deadline.min(Instant::now() + TICKET_LIMIT);
+                let until = deadline.min(Instant::now() + ticket_limit);
+                if self.rehearsal {
+                    eprintln!("Audio demo approved");
+                }
                 let caller = channel.client.caller(channel.socket, session)?;
                 let approval = Approval {
                     channel,
@@ -82,7 +95,7 @@ impl Host {
                     ticket,
                     until,
                 };
-                timeout_at(until.into(), approval.inspect(display, id))
+                timeout_at(until.into(), approval.inspect(display, id, stop_window))
                     .await
                     .ok()?
             },
@@ -168,7 +181,12 @@ struct Approval<'a> {
 }
 
 impl Approval<'_> {
-    async fn inspect(self, display: Display, id: Value) -> Option<io::Result<()>> {
+    async fn inspect(
+        self,
+        display: Display,
+        id: Value,
+        stop_window: Duration,
+    ) -> Option<io::Result<()>> {
         let caller = &self.caller;
         let access = Access {
             capability: Capability::AudioInspect,
@@ -183,7 +201,7 @@ impl Approval<'_> {
         tokio::select! {
             biased;
             () = watch.revoked() => return None,
-            () = sleep(STOP_WINDOW) => {},
+            () = sleep(stop_window) => {},
         }
         if !self.channel.trusted().await || !watch.current() {
             return None;
