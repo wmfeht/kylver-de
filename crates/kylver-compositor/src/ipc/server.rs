@@ -207,6 +207,14 @@ impl IpcServer {
             .enable_window_consent();
     }
 
+    #[cfg(all(test, debug_assertions))]
+    pub(crate) fn enable_launcher_consent_for_test(&mut self) {
+        self.broker
+            .as_mut()
+            .expect("broker")
+            .enable_launcher_consent();
+    }
+
     #[cfg(test)]
     pub(crate) fn grant_panel_for_test(
         &mut self,

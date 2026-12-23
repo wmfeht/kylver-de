@@ -473,7 +473,8 @@ fn poll_ready_ipc(rt: &mut DrmRuntime, readiness: super::runtime::DrmLoopReadine
         if !already_presented
             && rt.state.broker_badge_presented()
             && (crate::ipc::panel_inspection_requested()
-                || crate::ipc::window_inspection_requested())
+                || crate::ipc::window_inspection_requested()
+                || crate::ipc::launcher_inspection_requested())
         {
             rt.state.record_drm_badge_presentation();
         }

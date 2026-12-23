@@ -16,10 +16,51 @@ use crate::{
 use super::super::{inspectable_panel, panel_output_id};
 
 #[derive(PartialEq, Eq)]
+pub(super) struct Launcher {
+    pub(super) id: PanelId,
+    surface: ObjectId,
+    resource: ObjectId,
+    epoch: u64,
+    geometry: PanelGeometry,
+    scale_120: u32,
+}
+
+impl Launcher {
+    fn capture(state: &KylverState, bar: &ShellPanelRecord, output: OutputId) -> Option<Self> {
+        let manager = state.shell.launcher_consent_manager(bar)?;
+        let mut launchers = state
+            .shell
+            .panels()
+            .filter(|p| p.visible && (p.role == PanelRole::Launcher || p.panel_key == "launcher"));
+        let panel = inspectable_panel(state, launchers.next()?.id)?;
+        if launchers.next().is_some()
+            || panel.role != PanelRole::Launcher
+            || panel.panel_key != "launcher"
+            || panel.client_id != bar.client_id
+            || !manager.id().same_client_as(&panel.resource.id())
+            || panel_output_id(state, panel)? != u64::from(output.0)
+            || panel.last_frame_seq.is_none()
+        {
+            return None;
+        }
+        Some(Self {
+            id: panel.id,
+            surface: panel.surface.id(),
+            resource: panel.resource.id(),
+            epoch: panel.inspection_epoch,
+            geometry: panel.geometry,
+            scale_120: panel.scale_120,
+        })
+    }
+}
+
+#[derive(PartialEq, Eq)]
 pub(super) struct Target {
+    pub(super) launcher: Option<Launcher>,
     pub(super) bar: PanelId,
     pub(super) generation: u64,
     surface: ObjectId,
+    bar_epoch: u64,
     owner: ClientId,
     pub(super) output: OutputId,
     epoch: u32,
@@ -28,17 +69,26 @@ pub(super) struct Target {
 }
 
 impl Target {
-    pub(super) fn ready(state: &KylverState) -> Option<(Self, Option<u32>)> {
-        let (target, modal) = Self::capture(state)?;
+    pub(super) fn ready(state: &KylverState, launcher: bool) -> Option<(Self, Option<u32>)> {
+        let (target, modal) = Self::capture(state, launcher)?;
         let bar = state.shell.panel(target.bar)?;
         state.shell.panel_consent_manager(bar)?;
-        if modal.visible || bar.pending_commit.is_some() || bar.last_frame_seq.is_none() {
+        if modal.visible || !target.settled(state)? || bar.last_frame_seq.is_none() {
             return None;
         }
         Some((target, modal.last_frame_seq))
     }
 
-    fn capture(state: &KylverState) -> Option<(Self, &ShellPanelRecord)> {
+    pub(super) fn settled(&self, state: &KylverState) -> Option<bool> {
+        if let Some(launcher) = &self.launcher
+            && state.shell.panel(launcher.id)?.pending_commit.is_some()
+        {
+            return Some(false);
+        }
+        Some(state.shell.panel(self.bar)?.pending_commit.is_none())
+    }
+
+    fn capture(state: &KylverState, launcher: bool) -> Option<(Self, &ShellPanelRecord)> {
         if state.core.is_locked() || !state.core.is_dpms_on() || !state.shell.supports_protection()
         {
             return None;
@@ -75,7 +125,13 @@ impl Target {
         }
         Some((
             Self {
+                launcher: if launcher {
+                    Some(Launcher::capture(state, bar, output)?)
+                } else {
+                    None
+                },
                 bar: bar.id,
+                bar_epoch: bar.inspection_epoch,
                 generation: state.shell.manager_connect_seq(),
                 surface: bar.surface.id(),
                 owner: bar.client_id.clone(),
@@ -89,7 +145,7 @@ impl Target {
     }
 
     pub(super) fn current<'a>(&self, state: &'a KylverState) -> Option<&'a ShellPanelRecord> {
-        let (target, modal) = Self::capture(state)?;
+        let (target, modal) = Self::capture(state, self.launcher.is_some())?;
         (*self == target).then_some(modal)
     }
 }

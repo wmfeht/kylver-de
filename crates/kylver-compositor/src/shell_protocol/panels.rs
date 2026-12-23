@@ -162,6 +162,8 @@ pub struct ShellPanelRecord {
     pub keyboard_interactivity: KeyboardInteractivity,
     /// Whether the panel is currently visible and eligible for compositing & input.
     pub visible: bool,
+    #[cfg(debug_assertions)]
+    pub(crate) inspection_epoch: u64,
     pub(crate) protection: Protection,
     /// Validated ring layout of the currently attached `memfd` ring, if any.
     pub ring_layout: Option<RingLayout>,
@@ -198,6 +200,12 @@ pub(crate) fn physical_panel_size(logical: (u32, u32), scale_120: u32) -> (u32, 
 }
 
 impl ShellPanelRecord {
+    #[cfg(debug_assertions)]
+    pub(super) fn invalidate_inspection(&mut self) {
+        // A panel can hide and reopen in a single Wayland dispatch.
+        self.inspection_epoch = self.inspection_epoch.wrapping_add(1);
+    }
+
     /// Returns the panel's render-target size in physical pixels: its logical geometry at the
     /// scale last configured, rounded up so no rendered row or column is cut off.
     #[must_use]
