@@ -146,6 +146,9 @@ impl Application {
             return Ok(running);
         };
         let result = match (&self.submission, exit.code()) {
+            (None, _) if self.sandbox.verifies_workspace => {
+                json!({"window":window,"status":"exited","workspace_verified":exit.success()})
+            }
             (Some(receiver), Some(0)) => match receiver.try_recv() {
                 Ok(Some(text)) => json!({"window":window,"status":"submitted","text":text}),
                 Err(TryRecvError::Empty) => return Ok(running),
