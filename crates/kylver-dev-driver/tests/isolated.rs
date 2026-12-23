@@ -208,7 +208,7 @@ fn isolated_relocation_moves_only_the_explicit_fixture_and_caches_results() {
         json!({"id":1,"op":"hello","version":1,"request":["inspect","window_manage"],"timing":"virtual"}),
     );
     assert_eq!(hello["timing"], "virtual", "{hello}");
-    let before = send(json!({"id":2,"op":"desktop.snapshot"}));
+    let before = settled(&mut send);
     let output = &before["outputs"][0]["ref"];
     let target = &before["windows"]
         .as_array()
@@ -219,15 +219,41 @@ fn isolated_relocation_moves_only_the_explicit_fixture_and_caches_results() {
     assert!(output.is_string());
     assert_eq!(before["windows"][0]["output"], *output, "{before}");
     assert_invalid_destinations(&mut send, target, output);
+    assert_relocation_round_trip(&mut send, &before, target, output);
+    assert_stashed_relocation_blocked(&mut send, target);
+    drop(send);
+    assert!(child.wait().expect("driver exit").success());
+}
+
+fn settled(send: &mut impl FnMut(Value) -> Value) -> Value {
+    let scene = send(json!({"id":2,"op":"ui.wait","until":{"settled":true},"timeout_ms":5000}));
+    assert_eq!(scene["settling"], false, "{scene}");
+    scene
+}
+
+fn assert_on_active_workspace(scene: &Value, output: &Value) {
+    let windows = scene["windows"].as_array().expect("windows");
+    assert_eq!(windows.len(), 2);
+    assert!(
+        windows
+            .iter()
+            .all(|w| w["workspace"] == 1 && w["output"] == *output),
+        "{scene}"
+    );
+}
+
+fn assert_relocation_round_trip(
+    send: &mut impl FnMut(Value) -> Value,
+    before: &Value,
+    target: &Value,
+    output: &Value,
+) {
     let mut rehearsal = move_workspace(target, "rehearse", 2);
     rehearsal["dry_run"] = json!(true);
     let preview = send(rehearsal);
     assert_eq!(preview["status"], "rehearsed", "{preview}");
     assert_eq!(preview["delivered"], false);
-    assert_eq!(
-        preview["observation"]["structural_revision"],
-        before["structural_revision"]
-    );
+    assert_on_active_workspace(&preview["observation"], output);
     let request = move_workspace(target, "out", 2);
     let result = send(request.clone());
     assert_eq!(result["status"], "accepted", "{result}");
@@ -242,18 +268,28 @@ fn isolated_relocation_moves_only_the_explicit_fixture_and_caches_results() {
         );
         assert_eq!(w["output"], *output, "{w}");
     }
-    let back = send(move_workspace(target, "back", 1));
+    settled(send);
+    let back = send(json!({"id":12,"op":"window.manage","action":"move_output",
+        "request_id":"back","window":target,"output":output,"observe_after":"desktop"}));
     assert_eq!(back["status"], "accepted", "{back}");
     assert_eq!(send(request), result);
     let conflict = send(move_workspace(target, "out", 3));
     assert_eq!(conflict["error"]["code"], "request_conflict");
-    let after = send(json!({"id":3,"op":"desktop.snapshot"}));
-    assert_eq!(
-        after["structural_revision"],
-        back["observation"]["structural_revision"]
+    assert_on_active_workspace(&back["observation"], output);
+    assert_on_active_workspace(&settled(send), output);
+}
+
+fn assert_stashed_relocation_blocked(send: &mut impl FnMut(Value) -> Value, target: &Value) {
+    let stash = send(
+        json!({"id":13,"op":"window.manage","action":"stash","request_id":"stash","window":target}),
     );
-    drop(send);
-    assert!(child.wait().expect("driver exit").success());
+    assert_eq!(stash["status"], "accepted", "{stash}");
+    for dry in [true, false] {
+        let mut request = move_workspace(target, &format!("blocked-{dry}"), 2);
+        request["dry_run"] = json!(dry);
+        let denied = send(request);
+        assert_eq!(denied["error"]["code"], "blocked", "{denied}");
+    }
 }
 
 fn assert_invalid_destinations(
