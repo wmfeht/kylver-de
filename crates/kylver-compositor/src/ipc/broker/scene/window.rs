@@ -2,22 +2,49 @@
 
 use kylver_protocol::ipc::broker::scene::InspectWindow;
 
-use super::{Channel, Event, Instant, KylverState, TrustedExecutable, UnixStream, quiet, send};
+use super::{
+    Channel, Event, Instant, KylverState, TrustedExecutable, UnixStream, consent::Receipt, quiet,
+    send,
+};
 use crate::state::window_scene::WindowProjection;
 
 pub(super) struct Lease {
     projection: WindowProjection,
     deadline: Instant,
     peer: Option<UnixStream>,
+    pub(super) receipt: Option<Receipt>,
 }
 
 impl Lease {
+    pub(super) fn approved(
+        state: &KylverState,
+        scope: InspectWindow,
+        receipt: Receipt,
+        deadline: Instant,
+        mut peer: UnixStream,
+    ) -> Option<Self> {
+        let projection = state.window_scene(scope)?;
+        if !projection.scene.focused || Instant::now() >= deadline || !receipt.current(state) {
+            return None;
+        }
+        send(&mut peer, Event::Window(projection.scene)).then_some(Self {
+            projection,
+            deadline,
+            peer: Some(peer),
+            receipt: Some(receipt),
+        })
+    }
+
     pub(super) fn watching(&self) -> bool {
         self.peer.is_some()
     }
 
     fn current(&self, state: &KylverState) -> bool {
         Instant::now() < self.deadline
+            && self
+                .receipt
+                .as_ref()
+                .is_none_or(|receipt| receipt.current(state))
             && state.window_scene(self.projection.scene.scope).as_ref() == Some(&self.projection)
     }
 
@@ -55,6 +82,7 @@ impl Channel {
                 projection,
                 deadline,
                 peer: None,
+                receipt: None,
             });
         }
     }

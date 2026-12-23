@@ -38,6 +38,11 @@ pub(crate) fn panel_inspection_requested() -> bool {
     std::env::var_os("KYLVER_TEST_PANEL_INSPECTION").is_some_and(|v| v == "1")
 }
 
+#[cfg(debug_assertions)]
+pub(crate) fn window_inspection_requested() -> bool {
+    std::env::var_os("KYLVER_TEST_WINDOW_INSPECTION").is_some_and(|v| v == "1")
+}
+
 /// Resolves the control socket path for a compositor instance, honoring an explicit path first
 /// and otherwise deriving `$XDG_RUNTIME_DIR/kylver-<WAYLAND_DISPLAY>.sock`.
 #[must_use]

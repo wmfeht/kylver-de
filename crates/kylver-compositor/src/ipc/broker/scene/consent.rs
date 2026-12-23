@@ -1,16 +1,19 @@
 // SPDX-License-Identifier: MIT
 
+mod prompt;
 mod target;
 
 use std::num::NonZeroU64;
 use std::os::fd::{AsFd, OwnedFd};
 use std::time::Duration;
 
-use kylver_protocol::ipc::broker::scene::{ConsentBar, PANEL_PROMPT_SECONDS, PANEL_READ_SECONDS};
+use kylver_protocol::ipc::broker::scene::{PANEL_PROMPT_SECONDS, PANEL_READ_SECONDS};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::process::geteuid;
 
 use super::*;
+pub(super) use prompt::Prompt;
+use prompt::Scope;
 use target::Target;
 
 struct Caller {
@@ -118,7 +121,7 @@ enum Modal {
 pub(super) struct Consent {
     peer: UnixStream,
     caller: Caller,
-    scope: InspectPanel,
+    scope: Scope,
     decision: Decision,
     deadline: Instant,
     modal: Modal,
@@ -130,7 +133,7 @@ impl Consent {
     fn request(
         state: &KylverState,
         pending: &mut Pending,
-        request: ConsentBar,
+        request: Prompt,
         executable: &TrustedExecutable,
     ) -> Option<Self> {
         let (target, previous_frame) = Target::ready(state)?;
@@ -149,18 +152,11 @@ impl Consent {
         {
             return None;
         }
-        let scope = InspectPanel {
-            version: VERSION,
-            panel: bar.id.0.try_into().ok()?,
-            grant: request.status_bar,
-        };
+        let scope = request.resolve(state, &caller.target)?;
         let peer = pending.peer.try_clone().ok()?;
         let (socket, reply) = UnixStream::pair().ok()?;
         socket.set_nonblocking(true).ok()?;
-        if !state
-            .shell
-            .request_panel_consent(bar, caller.socket.as_fd(), reply.as_fd())
-        {
+        if !scope.request(state, bar, caller.socket.as_fd(), reply.as_fd()) {
             return None;
         }
         Some(Self {
@@ -192,7 +188,7 @@ impl Consent {
                 && modal.last_frame_seq != previous
             {
                 self.modal = Modal::Presented;
-                tracing::info!("Protected status bar prompt committed");
+                self.scope.committed();
             }
         } else if self.modal == Modal::Presented {
             self.modal = Modal::Hidden;
@@ -204,6 +200,11 @@ impl Consent {
         if Instant::now() >= self.deadline
             || !self.caller.connected()
             || !quiet(&mut self.peer, executable)
+        {
+            return None;
+        }
+        if let Scope::Window(_, window) = &self.scope
+            && !window.current(state)
         {
             return None;
         }
@@ -241,48 +242,72 @@ impl Consent {
         )
     }
 
-    fn watch(self, state: &KylverState) -> Option<Watch> {
+    fn activate(self, channel: &mut Channel, state: &KylverState) -> Option<()> {
+        let deadline = self.approved? + Duration::from_secs(PANEL_READ_SECONDS);
+        let receipt = Receipt {
+            caller: self.caller,
+            epoch: self.badge?,
+            refresh_deadline: None,
+        };
+        let scope = match self.scope {
+            Scope::Window(scope, _) => {
+                channel.window =
+                    window::Lease::approved(state, scope, receipt, deadline, self.peer);
+                return Some(());
+            }
+            Scope::Bar(scope) => scope,
+        };
         let lease = Lease {
-            scope: self.scope,
+            scope,
             revision: state.structural_revision,
-            generation: self.caller.target.generation,
-            deadline: self.approved? + Duration::from_secs(PANEL_READ_SECONDS),
+            generation: receipt.caller.target.generation,
+            deadline,
         };
         let scene = lease.observe(state)?;
         let deadline = self.deadline.min(Instant::now() + HANDSHAKE);
-        let reply = observation::Reply::request(state, self.scope, deadline)?;
-        Some(Watch {
+        let reply = observation::Reply::request(state, scope, deadline)?;
+        channel.watch = Some(Watch {
             peer: self.peer,
             lease,
             scene,
             observation: Some(reply),
-            receipt: Some(Receipt {
-                caller: self.caller,
-                epoch: self.badge?,
-                refresh_deadline: None,
-            }),
-        })
+            receipt: Some(receipt),
+        });
+        Some(())
     }
 }
 
 impl Channel {
-    pub(in crate::ipc::broker) fn panel_ready(&self, state: &KylverState) -> bool {
-        !self.allow_consent || Target::ready(state).is_some()
+    pub(in crate::ipc::broker) fn consent_ready(&self, state: &KylverState) -> bool {
+        if !self.allow_consent && !self.allow_window_consent {
+            return true;
+        }
+        let Some((target, _)) = Target::ready(state) else {
+            return false;
+        };
+        !self.allow_window_consent
+            || (state.focused_native_window(target.output).is_some()
+                && state
+                    .shell
+                    .panel(target.bar)
+                    .and_then(|bar| state.shell.window_consent_manager(bar))
+                    .is_some())
     }
 
-    pub(super) fn bar_badge(&self) -> bool {
+    pub(super) fn consent_badge(&self) -> bool {
         self.consent.as_ref().is_some_and(|c| c.badge.is_some())
             || self.watch.as_ref().is_some_and(|w| w.receipt.is_some())
+            || self.window.as_ref().is_some_and(|w| w.receipt.is_some())
     }
 
     pub(super) fn prompt(
         &mut self,
         state: &KylverState,
         mut pending: Pending,
-        request: ConsentBar,
+        request: Prompt,
         executable: &TrustedExecutable,
     ) {
-        if self.allow_consent
+        if request.enabled(self)
             && self.consent.is_none()
             && !self.shows_badge()
             && !state.broker_activity
@@ -303,7 +328,9 @@ impl Channel {
         match consent.poll(state, executable) {
             None => consent.revoke(),
             Some(false) => self.consent = Some(consent),
-            Some(true) => self.watch = consent.watch(state),
+            Some(true) => {
+                consent.activate(self, state);
+            }
         }
     }
 }
