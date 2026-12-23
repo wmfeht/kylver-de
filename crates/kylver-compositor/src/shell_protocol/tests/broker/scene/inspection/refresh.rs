@@ -193,3 +193,27 @@ fn broker_scene_refresh_revokes_invalid_replies_even_after_a_redraw() {
         revoked(peer);
     }
 }
+
+#[test]
+fn broker_scene_refresh_observes_routing_changes_without_prior_redraw() {
+    use crate::focus::FocusTarget;
+    let (mut demo, _caller, peer) = approved();
+    let bar = FocusTarget::ShellPanel(demo.scene.panel_mut().surface.clone());
+    demo.scene.set_pointer(Some(bar));
+    demo.scene.poll();
+    assert_eq!(event(&peer), Event::Refreshing);
+    demo.scene.pump_bar();
+    let reply = demo.take_observation();
+    demo.send_frame(&reply, 4, vec![]);
+    let updated = observed(&peer);
+    assert!(updated.scene.routing.pointer_target);
+    assert!(!updated.scene.routing.keyboard_owner);
+    assert_eq!(updated.tree.frame_seq, 4);
+    demo.scene.set_pointer(None);
+    demo.scene.poll();
+    assert_eq!(event(&peer), Event::Refreshing);
+    demo.scene.pump_bar();
+    let reply = demo.take_observation();
+    demo.send_frame(&reply, 4, vec![]);
+    revoked(peer);
+}
