@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 
-use super::headless::{Predicate, Selector};
+use super::headless::{OutputCheck, Predicate, Selector};
 
 #[derive(Default)]
 pub(super) struct Bindings(HashMap<String, String>);
@@ -62,6 +62,25 @@ struct Output {
     id: String,
     active_workspace: u32,
     active_layout: String,
+    scale_120: u32,
+    transform: u8,
+    bounds_logical: [i32; 4],
+}
+
+impl Output {
+    fn matches(&self, check: &OutputCheck) -> bool {
+        check.absent != Some(true)
+            && check.workspace.is_none_or(|v| v == self.active_workspace)
+            && check
+                .layout
+                .as_ref()
+                .is_none_or(|v| self.active_layout.strip_prefix("kylver.") == Some(v.as_str()))
+            && check.scale_120.is_none_or(|v| v == self.scale_120)
+            && check.transform.is_none_or(|v| v == self.transform)
+            && check
+                .bounds_logical
+                .is_none_or(|v| v == self.bounds_logical)
+    }
 }
 
 #[derive(Deserialize)]
@@ -103,21 +122,12 @@ impl Scene {
                     && floating.is_none_or(|v| v == w.floating)
                     && stashed.is_none_or(|v| v == w.stashed))
             }
-            Predicate::Output {
-                target,
-                layout,
-                workspace,
-            } => {
-                let id = aliases.get(target)?;
-                let output = self
-                    .outputs
-                    .iter()
-                    .find(|o| o.id == id)
-                    .context("output absent")?;
-                Ok(workspace.is_none_or(|v| v == output.active_workspace)
-                    && layout.as_ref().is_none_or(|v| {
-                        output.active_layout.strip_prefix("kylver.") == Some(v.as_str())
-                    }))
+            Predicate::Output(check) => {
+                let id = aliases.get(&check.target)?;
+                Ok(match self.outputs.iter().find(|o| o.id == id) {
+                    Some(output) => output.matches(check),
+                    None => check.absent == Some(true),
+                })
             }
             Predicate::Overview {
                 active,

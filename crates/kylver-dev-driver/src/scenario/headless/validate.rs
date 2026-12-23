@@ -6,22 +6,24 @@ use anyhow::{Result, ensure};
 use kylver_core::{MAX_OVERVIEW_FILTER_CHARS, WorkspaceKey};
 use kylver_protocol::automation::{Limits, command::DesktopAction};
 
-use super::{Predicate, Selector, Step, valid_id};
+use super::{OutputCheck, Predicate, Selector, Step, valid_id};
+use crate::isolated::output::Topology;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Binding {
     Window(u8),
-    Output,
+    Output(u8),
 }
 
 #[derive(Default)]
 pub(super) struct Preflight {
     aliases: HashMap<String, Binding>,
     mutations: usize,
+    topology: Topology,
 }
 
 impl Preflight {
-    pub(super) fn step(&mut self, step: &Step, clients: u8) -> Result<()> {
+    pub(super) fn step(&mut self, step: &Step, clients: u8, virtual_only: bool) -> Result<()> {
         match step {
             Step::Remember { remember, alias } => self.bind(remember, alias, clients)?,
             Step::Window { window } => {
@@ -31,6 +33,13 @@ impl Preflight {
             Step::Desktop { desktop } => {
                 self.desktop(desktop)?;
                 self.mutations += 1;
+            }
+            Step::Fault { fault } => {
+                ensure!(virtual_only, "output hotplug requires virtual timing");
+                self.topology = self
+                    .topology
+                    .change(fault.hotplug_output)
+                    .ok_or_else(|| anyhow::anyhow!("invalid or excessive output transitions"))?;
             }
             Step::Settle { settle } => ensure!(
                 (1..=Limits::default().max_wait_ms).contains(&settle.timeout_ms),
@@ -56,8 +65,11 @@ impl Preflight {
                     index.ok_or_else(|| anyhow::anyhow!("window unavailable in a variant"))?,
                 )
             }
-            Selector::Output(0) => Binding::Output,
-            Selector::Output(_) => anyhow::bail!("only output 0 is available"),
+            Selector::Output(index) => Binding::Output(
+                self.topology
+                    .generation(*index)
+                    .ok_or_else(|| anyhow::anyhow!("output unavailable"))?,
+            ),
         };
         ensure!(
             valid_id(alias) && self.aliases.insert(alias.to_owned(), binding).is_none(),
@@ -73,25 +85,31 @@ impl Preflight {
         }
     }
 
-    fn output(&self, alias: &str) -> Result<()> {
-        ensure!(
-            self.aliases.get(alias) == Some(&Binding::Output),
-            "unresolved output alias"
-        );
-        Ok(())
+    fn current_output(&self, alias: &str) -> Result<()> {
+        match self.aliases.get(alias) {
+            Some(Binding::Output(0)) => Ok(()),
+            Some(Binding::Output(generation)) => {
+                ensure!(
+                    self.topology.generation(1) == Some(*generation),
+                    "stale output alias"
+                );
+                Ok(())
+            }
+            _ => anyhow::bail!("unresolved output alias"),
+        }
     }
 
     fn desktop(&self, action: &DesktopAction) -> Result<()> {
         match action {
             DesktopAction::SwitchWorkspace { output, workspace } => {
-                self.output(output)?;
+                self.current_output(output)?;
                 check_workspace(workspace.get())?;
             }
             DesktopAction::SetLayout { output, layout } => {
-                self.output(output)?;
+                self.current_output(output)?;
                 check_layout(layout)?;
             }
-            DesktopAction::CycleLayout { output } => self.output(output)?,
+            DesktopAction::CycleLayout { output } => self.current_output(output)?,
             DesktopAction::OverviewOpen {}
             | DesktopAction::OverviewClose {}
             | DesktopAction::OverviewToggle {} => {}
@@ -129,22 +147,12 @@ impl Preflight {
                     "stashed windows cannot be focused"
                 );
             }
-            Predicate::Output {
-                target,
-                layout,
-                workspace,
-            } => {
-                self.output(target)?;
+            Predicate::Output(check) => {
                 ensure!(
-                    layout.is_some() || workspace.is_some(),
-                    "empty output predicate"
+                    matches!(self.aliases.get(&check.target), Some(Binding::Output(_))),
+                    "unresolved output alias"
                 );
-                if let Some(layout) = layout {
-                    check_layout(layout)?;
-                }
-                if let Some(workspace) = workspace {
-                    check_workspace(*workspace)?;
-                }
+                check.validate()?;
             }
             Predicate::Overview {
                 active,
@@ -206,4 +214,38 @@ fn check_filter(filter: &str) -> Result<()> {
         "invalid overview filter"
     );
     Ok(())
+}
+
+impl OutputCheck {
+    fn validate(&self) -> Result<()> {
+        let properties = self.layout.is_some()
+            || self.workspace.is_some()
+            || self.scale_120.is_some()
+            || self.transform.is_some()
+            || self.bounds_logical.is_some();
+        ensure!(
+            properties || self.absent.is_some(),
+            "empty output predicate"
+        );
+        ensure!(
+            !properties || self.absent != Some(true),
+            "absent output has no properties"
+        );
+        if let Some(layout) = &self.layout {
+            check_layout(layout)?;
+        }
+        if let Some(workspace) = self.workspace {
+            check_workspace(workspace)?;
+        }
+        if let Some(scale) = self.scale_120 {
+            ensure!((60..=480).contains(&scale), "invalid output scale");
+        }
+        if let Some(transform) = self.transform {
+            ensure!(transform <= 3, "invalid output transform");
+        }
+        if let Some([_, _, width, height]) = self.bounds_logical {
+            ensure!(width > 0 && height > 0, "invalid output bounds");
+        }
+        Ok(())
+    }
 }

@@ -93,10 +93,10 @@ pub(super) fn snapshot(value: Value) -> Result<CompositorSnapshot, Code> {
 impl Isolated {
     pub(super) fn observation(&mut self, snapshot: &CompositorSnapshot) -> Response {
         self.require("inspect")?;
-        let outputs: Vec<_> = snapshot.outputs.iter().enumerate().map(|(index,o)|json!({
-            "ref":self.output(index),"active_layout":o.active_layout,"active_workspace":o.active_workspace,
-            "bounds_logical":[o.x,o.y,o.width,o.height],"scale_120":o.scale_120
-        })).collect();
+        let outputs = snapshot.outputs.iter().enumerate().map(|(index,o)| Ok(json!({
+            "ref":self.topology.reference(&self.id, index)?,"active_layout":o.active_layout,"active_workspace":o.active_workspace,
+            "bounds_logical":super::output::bounds(o),"scale_120":o.scale_120,"transform":o.transform
+        }))).collect::<Result<Vec<_>, Code>>()?;
         let windows: Vec<_> = snapshot.windows.iter().map(|w|json!({
             "ref":self.window(w.id),"app_id":w.app_id,"workspace":w.workspace_id,"floating":w.floating,"stashed":w.stashed,
             "bounds_logical":w.geometry,"focused":w.focused,

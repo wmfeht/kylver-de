@@ -167,3 +167,57 @@ fn observes_file_line_step_and_history_limits() {
         .is_err()
     );
 }
+
+#[test]
+fn headless_hotplug_retires_aliases_until_a_fresh_binding() {
+    let connect = r#"{"fault":{"hotplug_output":true}}"#;
+    let unplug = r#"{"fault":{"hotplug_output":false}}"#;
+    let bind = r#"{"remember":{"output":1},"as":"aux"}"#;
+    let action = r#"{"desktop":{"action":"cycle_layout","output":"aux"}}"#;
+    let absent = r#"{"expect":{"output":{"ref":"aux","absent":true}},"message":"old output"}"#;
+    let bound = format!("{connect}\n{bind}");
+    let cycle = format!("{bound}\n{unplug}\n{connect}");
+    let fresh = format!("{bind}\n{action}").replace("aux", "new");
+    let check = r#"{"expect":{"output":{"ref":"new","bounds_logical":[1440,0,720,1280],"transform":1,"scale_120":180}},"message":"geometry"}"#;
+    let source = format!("{cycle}\n{absent}\n{fresh}\n{check}");
+    suite(&source).expect("reconnected");
+    for rejected in [
+        format!("{connect}\n{connect}"),
+        format!("{bound}\n{unplug}\n{action}"),
+        format!("{cycle}\n{action}"),
+        format!("{bound}\n{unplug}\n{bind}"),
+    ] {
+        assert!(suite(&rejected).is_err(), "{rejected}");
+    }
+    let pair = format!("{connect}\n{unplug}\n");
+    assert!(suite(&pair.repeat(16)).is_ok());
+    assert!(suite(&pair.repeat(17)).is_err());
+    let mixed = r#"{"id":"virtual"},{"id":"real","timing":"realtime"}"#;
+    assert!(variants(mixed, connect).is_err());
+}
+
+#[test]
+fn headless_hotplug_rejects_invalid_faults_and_output_checks() {
+    for invalid in [
+        r#"{"fault":{"hotplug_output":false}}"#,
+        r#"{"fault":{"hotplug_output":1}}"#,
+        r#"{"fault":{"hotplug_output":true,"name":"DP-1"}}"#,
+        r#"{"fault":{"hotplug_output":true,"hotplug_output":false}}"#,
+        r#"{"fault":[true]}"#,
+    ] {
+        assert!(suite(invalid).is_err(), "{invalid}");
+    }
+    for field in [
+        r#""scale_120":481"#,
+        r#""transform":4"#,
+        r#""bounds_logical":[1,0,-1,0]"#,
+        r#""bounds_logical":[0,0,1280]"#,
+        r#""absent":true,"layout":"master""#,
+        r#""absent":true,"scale_120":120"#,
+    ] {
+        let source = format!(
+            r#"{{"expect":{{"output":{{"ref":"screen",{field}}}}},"message":"predicate"}}"#
+        );
+        assert!(suite(&source).is_err(), "{source}");
+    }
+}

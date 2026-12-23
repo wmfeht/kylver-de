@@ -80,6 +80,9 @@ pub enum Step {
     Desktop {
         desktop: DesktopAction,
     },
+    Fault {
+        fault: Fault,
+    },
     Settle {
         settle: Settle,
     },
@@ -116,6 +119,31 @@ pub enum WindowAction {
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+pub struct Fault {
+    pub hotplug_output: bool,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct OutputCheck {
+    #[serde(rename = "ref")]
+    pub target: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub layout: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub absent: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scale_120: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transform: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bounds_logical: Option<[i32; 4]>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Settle {
     pub timeout_ms: u64,
 }
@@ -137,14 +165,7 @@ pub enum Predicate {
         #[serde(skip_serializing_if = "Option::is_none")]
         bounds_match: Option<bool>,
     },
-    Output {
-        #[serde(rename = "ref")]
-        target: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        layout: Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        workspace: Option<u32>,
-    },
+    Output(OutputCheck),
     Overview {
         active: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -198,6 +219,9 @@ fn named_fields(value: &Value) -> bool {
             "variants" => field
                 .as_array()
                 .is_some_and(|list| list.iter().all(named_fields)),
+            "bounds_logical" => field
+                .as_array()
+                .is_some_and(|v| v.iter().all(Value::is_i64)),
             "visible" => field
                 .as_array()
                 .is_some_and(|list| list.iter().all(Value::is_string)),
@@ -224,13 +248,19 @@ pub fn parse(text: &str) -> Result<Vec<Run>> {
     let mut lines = text.lines();
     let header: Header = decode(lines.next().context("missing header")?).context("line 1")?;
     let clients = header.validate().context("line 1")?;
+    let virtual_only = header
+        .variants
+        .iter()
+        .all(|variant| variant.timing == Timing::Virtual);
     let mut validation = validate::Preflight::default();
     let mut steps = Vec::new();
     for (index, line) in lines.enumerate() {
         let context = || format!("{}:{}", header.scenario, index + 2);
         ensure!(index < 4096, "{} exceeds scenario limits", context());
         let step = decode(line).with_context(context)?;
-        validation.step(&step, clients).with_context(context)?;
+        validation
+            .step(&step, clients, virtual_only)
+            .with_context(context)?;
         steps.push(step);
     }
     ensure!(!steps.is_empty(), "missing commands");
