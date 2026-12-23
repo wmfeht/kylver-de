@@ -19,11 +19,18 @@ impl Session {
         state
     }
 
-    fn settle_window(&mut self, window: &Value) {
+    fn focus_ready(&mut self, window: &Value) -> Value {
+        self.focus(window);
+        self.settle_window(window)
+    }
+
+    fn settle_window(&mut self, window: &Value) -> Value {
         let state = self.stable_surface(window);
         assert_eq!(state["focused_window"], *window, "{state}");
         let state = self.send(json!({"op":"ui.wait","until":{"settled":true},"timeout_ms":5000}));
         assert_eq!(state["focused_window"], *window, "{state}");
+        assert_eq!(state["keyboard_owner"]["ref"], *window, "{state}");
+        state
     }
 
     fn open(grants: &[&str]) -> Self {
@@ -74,7 +81,7 @@ fn zenity_receives_exact_text_once() {
             .expect("mapped window")["ref"]
     };
     assert_eq!(target, find("zenity"));
-    let focused = session.focus(target);
+    let focused = session.focus_ready(target);
     verify_refusals(&mut session, target, find("org.kylver.Fixture1"));
 
     let mut typing = input(
@@ -108,7 +115,7 @@ fn zenity_requires_input_grant() {
     let mut session = Session::open(&["inspect", "window_manage"]);
     let state = session.send(json!({"op":"desktop.snapshot"}));
     let target = &state["application"]["window"];
-    session.focus(target);
+    session.focus_ready(target);
     assert_eq!(
         session.send(json!({"op":"ui.screenshot","window":target}))["error"]["code"],
         "denied"
@@ -125,7 +132,7 @@ fn zenity_discards_cancelled_text() {
     let mut session = Session::open(&["inspect", "window_manage", "foreground_input"]);
     let state = session.send(json!({"op":"desktop.snapshot"}));
     let target = &state["application"]["window"];
-    session.focus(target);
+    session.focus_ready(target);
     let cancel = input("cancel", target, json!([{"text":"draft"},{"key":"Escape"}]));
     assert_eq!(session.send(cancel)["status"], "accepted");
     let result = session.result();
@@ -177,7 +184,7 @@ exec /usr/bin/zenity "$1" --text "$2"
     assert_eq!(state["windows"].as_array().expect("windows").len(), 1);
     assert!(state["application"]["title"].is_string());
     let target = &state["application"]["window"];
-    session.focus(target);
+    session.focus_ready(target);
     let submit = input(
         "submit",
         target,
@@ -202,7 +209,7 @@ fn zenity_window_capture_is_bound_to_the_focused_application() {
         .iter()
         .find(|w| &w["ref"] != window)
         .expect("fixture");
-    session.focus(window);
+    session.focus_ready(window);
     for (target, code) in [
         (other["ref"].clone(), "denied"),
         (json!("missing"), "stale_target"),
@@ -265,7 +272,7 @@ fn zenity_discovers_private_atspi_controls() {
         .expect("fixture");
     let denied = session.send(json!({"op":"ui.inspect","ref":other["ref"]}));
     assert_eq!(denied["error"]["code"], "denied");
-    session.focus(window);
+    session.focus_ready(window);
     let typing = input("type", window, json!([{"text":"private draft"}]));
     assert_eq!(session.send(typing)["status"], "accepted");
     let deadline = Instant::now() + Duration::from_secs(4);
@@ -335,7 +342,7 @@ fn zenity_replaces_selection_and_navigates_text() {
     let mut session = Session::open(&["inspect", "window_manage", "foreground_input"]);
     let state = session.send(json!({"op":"desktop.snapshot"}));
     let target = &state["application"]["window"];
-    session.focus(target);
+    session.focus_ready(target);
     let select = input(
         "select",
         target,
@@ -436,7 +443,7 @@ fn zenity_captures_accessibility_marks_without_changing_application_pixels() {
     let mut session = Session::open(&["inspect", "capture", "window_manage"]);
     let scene = session.send(json!({"op":"desktop.snapshot"}));
     let window = &scene["application"]["window"];
-    session.focus(window);
+    session.focus_ready(window);
     let plain =
         json!({"op":"ui.screenshot","window":window,"delivery":"inline","max_width_px":160});
     let mut annotated = plain.clone();
@@ -542,8 +549,7 @@ cd /tmp/Workspace/Projects
     let target = &app["window"];
     assert_eq!(app["title"], "Sample project", "{state}");
     assert!(app.get("workspace_verified").is_none());
-    session.focus(target);
-    session.settle_window(target);
+    session.focus_ready(target);
     let submit = input(
         "finish",
         target,
