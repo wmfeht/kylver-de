@@ -11,6 +11,8 @@ use anyhow::{Context, Result, ensure};
 use kylver_shell_harness::fixtures::FixtureProfile;
 use serde::{Deserialize, Serialize};
 
+pub mod headless;
+
 #[cfg(test)]
 mod tests;
 
