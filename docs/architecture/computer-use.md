@@ -381,10 +381,22 @@ The compositor sends the v12 `observe_panel` event over the inherited Wayland so
 
 | Query | Behavior within the approved surface |
 | --- | --- |
-| `desktop.snapshot` | Returns geometry, scale and a cursor. With `changes_since`, the current cursor returns `unchanged: true`. An older retained cursor returns the latest scoped snapshot with its cursor. |
+| `desktop.snapshot` | Returns geometry, scale, input routing, selection and a cursor. With `changes_since`, the current cursor returns `unchanged: true` without repeating those fields. An older retained cursor returns the latest full snapshot with its cursor. |
 | `ui.inspect` | Defaults to 64 actionable controls per page. Set `max_items` up to 128. Pass `next_cursor` as `cursor` with the same depth and `include_non_actionable` setting to continue on the same frame. |
 | `ui.find` | Matches an exact role and accessible name, including line breaks. Duplicate matches return `ambiguous`. |
 | `ui.wait` | Requires the same surface to stay stable for 1 to 15,000 ms within the timeout. Each authorized update restarts the quiet interval without extending the original timeout. Losing the watch or grant interrupts the wait. |
+
+A full `desktop.snapshot` describes only the approved panel. Compare its references with `ui.inspect` on the **same frame**. A `null` field can mean the target is outside the grant.
+
+| Field | How to read it |
+| --- | --- |
+| `focused_window` | Always `null` under a panel grant. |
+| `keyboard_owner` | `null` unless the compositor routes the keyboard to the panel. When it does, `kind` is `panel` and `surface` identifies the panel. If exactly one control is focused and its name is unredacted, `ref` identifies that control. Otherwise it identifies the panel. |
+| `pointer_target` | When the pointer targets the panel, both `ref` and `surface` identify that panel. Otherwise `null`. |
+| `selected_item` | The reference of the single selected control, independent of keyboard and pointer routing. Missing, ambiguous or redacted selection gives `null`. |
+| `blocking_modal` | If the approved panel itself blocks input as a modal, `ref` identifies that panel. Otherwise `null`. A status bar snapshot never names a separate dialog. |
+
+For example, the pointer can enter the bar while another surface owns the keyboard. A control can retain its `focused` state and another can remain selected. In that case `pointer_target.ref` identifies the bar, `keyboard_owner` is `null` and `selected_item` identifies the selected control if it is unique and unredacted.
 
 The private broker retains snapshot cursors for the **last four authorized observations**, including the current one. An observation counts even if the client never requested its snapshot. A gap, an expired cursor or a cursor the session never issued for a snapshot returns `cursor_expired`. Request `desktop.snapshot` again with the same `scope` and omit `changes_since`.
 
@@ -422,7 +434,7 @@ The [launcher](../../scripts/demo-automation-panel.sh) builds the debug binaries
 
 Only the debug panel rehearsal adds a readiness check for an eligible bar with a committed frame, no pending commit and a shell manager supporting v14 consent. The temporary configuration disables the unused performance widget so its one-second updates cannot redraw the test bar. Before requesting inspection, the verifier checks readiness and waits for the same visible bar in two consecutive shell listings.
 
-The `updates` mode adds a synthetic **Tick** button that advances once a second. Expect the 1,300 ms stability wait to time out at 1,600 ms and a 150 ms wait to succeed. The verifier checks that `changes_since` returns a fresh snapshot of the same bar, the counter advances with a new reference and both text fields stay redacted. Look for two increasing tick numbers in the transcript. These checks use six reads. The verifier shares two spare reads across all requests, including the opening inspection. It retries only data-free `stale_frame` replies, using a fresh request ID each time. Watch for STOP throughout authorized updates. If both retries are used, STOP can clear after the eighth read, before the CLI disconnects. Otherwise it clears on disconnect. Operator verification is pending on both backends.
+The `updates` mode adds a synthetic **Tick** button that advances once a second. Expect the 1,300 ms stability wait to time out at 1,600 ms and a 150 ms wait to succeed. The verifier checks that `changes_since` returns a fresh snapshot of the same bar, the counter advances with a new reference and both text fields stay redacted. Look for two increasing tick numbers in the transcript. These checks use six reads. The verifier shares two spare reads across all requests, including the opening inspection. It retries only data-free `stale_frame` replies, using a fresh request ID each time. Watch for STOP throughout authorized updates. If both retries are used, STOP can clear after the eighth read, before the CLI disconnects. Otherwise it clears on disconnect. The operator confirmed the [nested counter run](../plans/computer-use-automation.md#verification-record). Physical verification of the counter remains open.
 
 ### Use a nested window
 
@@ -472,7 +484,7 @@ The [broker](../../crates/kylver-broker/src/session/panel.rs) requires a direct 
 
 The broker sends a `ConsentBar` request and one file descriptor for the accepted client socket over the authenticated `.broker.scene` connection. The compositor requires a single visible status bar and binds the prompt to its owner, shell generation, surface and output configuration. It must observe the protected prompt commit a frame. The decision and the Wayland hide event travel separately. After approval the compositor waits for the prompt to close and capture protection to clear, rechecks the target and requires a matching STOP presentation receipt on every enabled output. It then returns the first redacted observation over the same revocable connection.
 
-On a pending or new frame, the compositor invalidates the old view immediately. It requests a fresh tree and checks the acknowledged frame before forwarding it. During a burst of redraws it discards superseded trees and retries within the same one-second refresh deadline. Loss of the STOP receipt, a changed owner, shell generation, geometry, output configuration or structural revision, renewed protection, lock, expiry or disconnect revokes access. STOP interrupts even a read waiting for a replacement frame. The CLI receives no reusable lease. The default broker and installed desktop still deny live inspection.
+A pending frame, a new frame or a change in the approved panel’s input routing invalidates the old view immediately, even if the controls look the same. The compositor requests a fresh tree and checks the acknowledged frame before forwarding it. During a burst of redraws it discards superseded trees and retries within the same one-second refresh deadline. Loss of the STOP receipt, a changed owner, shell generation, geometry, output configuration or structural revision, renewed protection, lock, expiry or disconnect revokes access. STOP interrupts even a read waiting for a replacement frame. The CLI receives no reusable lease. The default broker and installed desktop still deny live inspection.
 
 ## Live release boundary
 
