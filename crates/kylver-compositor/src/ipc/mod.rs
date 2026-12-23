@@ -26,6 +26,8 @@ mod window_commands;
 
 #[cfg(debug_assertions)]
 use crate::state::window_scene::WindowKind;
+#[cfg(debug_assertions)]
+pub(crate) use kylver_protocol::ipc::broker::scene::audio_demo_requested;
 use kylver_protocol::ipc::socket_path_for_display;
 pub use server::IpcServer;
 use std::path::{Path, PathBuf};

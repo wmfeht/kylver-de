@@ -371,6 +371,7 @@ fn init_wayland_and_state(
     )?;
     #[cfg(debug_assertions)]
     if crate::ipc::stop_drill_requested()
+        || crate::ipc::audio_demo_requested()
         || crate::ipc::panel_inspection_requested()
         || crate::ipc::window_inspection_requested()
         || crate::ipc::launcher_inspection_requested()

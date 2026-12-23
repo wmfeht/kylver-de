@@ -287,6 +287,8 @@ pub(super) struct Channel {
     #[cfg(debug_assertions)]
     activity: Option<activity::Activity>,
     #[cfg(debug_assertions)]
+    pub(super) audio_demo: bool,
+    #[cfg(debug_assertions)]
     block_queued_activity: bool,
     #[cfg(debug_assertions)]
     pub(super) allow_consent: bool,
@@ -302,6 +304,7 @@ impl Channel {
     #[cfg(debug_assertions)]
     pub(super) fn with_drill(requested: bool) -> Self {
         Self {
+            audio_demo: !cfg!(test) && crate::ipc::audio_demo_requested(),
             allow_consent: !cfg!(test) && crate::ipc::panel_inspection_requested(),
             window_consent: if cfg!(test) {
                 None
@@ -341,7 +344,7 @@ impl Channel {
             || (self.consent_badge() && state.broker_badge_presented())
         {
             tracing::info!(trigger = _trigger, "STOP badge stopped by user");
-            if _trigger == "click" && self.consent_badge() {
+            if _trigger == "click" {
                 state.record_drm_badge_click();
             }
         }

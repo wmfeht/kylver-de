@@ -3,7 +3,7 @@
 use std::num::NonZeroU64;
 use std::time::Duration;
 
-use kylver_protocol::ipc::broker::scene::ShowActivity;
+use kylver_protocol::ipc::broker::scene::{AUDIO_DEMO_TICKET_SECONDS, ShowActivity};
 
 use super::{
     Channel, Event, Instant, KylverState, Pending, TrustedExecutable, UnixStream, quiet, send,
@@ -34,6 +34,14 @@ pub(super) struct Activity {
     sent: bool,
 }
 
+const fn activity_lifetime(audio_demo: bool) -> Duration {
+    Duration::from_secs(if audio_demo {
+        AUDIO_DEMO_TICKET_SECONDS
+    } else {
+        3
+    })
+}
+
 impl Channel {
     pub(super) fn show(
         &mut self,
@@ -54,7 +62,11 @@ impl Channel {
             send(&mut pending.peer, Event::Revoked);
             return;
         }
-        state.set_broker_activity(true);
+        if self.audio_demo {
+            state.show_inspection_badge();
+        } else {
+            state.set_broker_activity(true);
+        }
         let Some(epoch) = state.broker_badge_epoch() else {
             state.set_broker_activity(false);
             send(&mut pending.peer, Event::Revoked);
@@ -66,7 +78,7 @@ impl Channel {
             id: request.activity,
             epoch,
             handshake: pending.deadline,
-            until: Instant::now() + Duration::from_secs(3),
+            until: Instant::now() + activity_lifetime(self.audio_demo),
             sent: false,
         });
     }
@@ -112,4 +124,13 @@ impl Activity {
         }
         true
     }
+}
+
+#[test]
+fn broker_activity_extended_lifetime_is_limited_to_the_audio_rehearsal() {
+    use kylver_protocol::ipc::broker::scene::AUDIO_DEMO_STOP_SECONDS;
+
+    assert_eq!(activity_lifetime(false), Duration::from_secs(3));
+    assert_eq!(activity_lifetime(true), Duration::from_secs(8));
+    assert!(activity_lifetime(true) > Duration::from_secs(AUDIO_DEMO_STOP_SECONDS));
 }

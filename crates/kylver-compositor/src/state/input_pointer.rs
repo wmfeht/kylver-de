@@ -227,7 +227,7 @@ impl KylverState {
         self.pointer_location = next;
         // Hovering across outputs to reach STOP would revoke the inspected frame before the click.
         #[cfg(debug_assertions)]
-        if self.broker_badge.panel_inspection {
+        if self.broker_badge.inspection {
             return;
         }
         self.sync_pointer_output_focus(next);
