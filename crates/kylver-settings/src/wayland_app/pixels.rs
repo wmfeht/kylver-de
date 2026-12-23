@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 
+mod accessibility;
+
 use std::fs::File;
 use std::io::Write;
 use std::os::fd::AsFd;
@@ -10,6 +12,7 @@ use wayland_client::protocol::{wl_buffer, wl_shm, wl_shm_pool, wl_surface};
 use wayland_client::{Connection, Dispatch, QueueHandle, delegate_noop};
 
 use super::{SettingsState, WaylandAppState};
+use accessibility::Inspection;
 
 pub(super) fn requested() -> bool {
     std::env::var_os("KYLVER_PRIVATE_APP_QA").is_some_and(|value| value == "1")
@@ -45,6 +48,7 @@ pub(super) struct Frames {
     queue: QueueHandle<WaylandAppState>,
     scratch: Vec<u8>,
     slots: Slots,
+    inspection: Option<Inspection>,
 }
 
 impl Frames {
@@ -54,7 +58,12 @@ impl Frames {
             queue,
             scratch: Vec::new(),
             slots: Slots::default(),
+            inspection: Inspection::new(),
         }
+    }
+
+    pub(super) fn needs_inspection(&self) -> bool {
+        self.inspection.as_ref().is_some_and(Inspection::requested)
     }
 
     pub(super) fn ready(&self) -> bool {
@@ -83,6 +92,9 @@ impl Frames {
         };
         surface.attach(Some(&buffer), 0, 0);
         surface.damage(0, 0, width as i32, height as i32);
+        if let Some(inspection) = &mut self.inspection {
+            inspection.update(runtime, width, height);
+        }
         true
     }
 

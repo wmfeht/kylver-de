@@ -311,6 +311,16 @@ impl LoopData {
             return;
         }
 
+        #[cfg(all(feature = "private-qa", debug_assertions))]
+        if self
+            .wayland
+            .pixels
+            .as_ref()
+            .is_some_and(super::pixels::Frames::needs_inspection)
+        {
+            self.runtime.mark_dirty();
+        }
+
         if self.runtime.has_frame_in_flight() || !self.runtime.needs_frame() {
             return;
         }
