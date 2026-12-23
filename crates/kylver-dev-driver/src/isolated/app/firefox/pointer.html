@@ -1,0 +1,63 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: MIT -->
+<html lang="en">
+<meta charset="utf-8">
+<title>Pointer playground</title>
+<style>
+  body {
+    margin: 0;
+    background: #091521;
+    color: #f3f8fc;
+    font: 1.25rem system-ui, sans-serif;
+    text-align: center;
+    user-select: none;
+  }
+  main { display: flex; justify-content: space-evenly; margin: 12vh auto 6vh; }
+  section { width: 32vw; height: 40vh; border-radius: 1rem; }
+  #source { background: #36e4b8; overflow: auto; }
+  #source div { width: 200%; height: 200%; }
+  #destination { background: #ff9140; }
+</style>
+<main>
+  <section id="source" aria-label="Scroll and drag"><div></div></section>
+  <section id="destination" aria-label="Drop here"></section>
+</main>
+<output>Ready for pointer input</output>
+<script>
+  const source = document.querySelector("#source");
+  const destination = document.querySelector("#destination");
+  const result = document.querySelector("output");
+  function show(message) {
+    document.title = result.value = message;
+  }
+  source.addEventListener("mouseenter", event => {
+    if (event.buttons === 0) show("Hovered");
+  });
+  source.addEventListener("contextmenu", event => {
+    event.preventDefault();
+    if (event.button === 2) show("Context menu requested");
+  });
+  source.addEventListener("dblclick", event => {
+    if (event.button === 0 && event.detail === 2) show("Double clicked");
+  });
+  source.addEventListener("scroll", () => {
+    if (source.scrollTop > 0) show(source.scrollLeft > 0 ? "Scrolled right" : "Scrolled down");
+  });
+  let pressed = false;
+  let moved = false;
+  source.addEventListener("mousedown", event => {
+    pressed = event.button === 0 && event.buttons === 1;
+    if (pressed) show("Primary button pressed");
+  });
+  destination.addEventListener("mousemove", event => {
+    moved = pressed && event.buttons === 1;
+  });
+  document.addEventListener("mouseup", event => {
+    if (pressed && event.button === 0 && event.buttons === 0) {
+      show(moved && event.target === destination ? "Released over destination" : "Primary button released");
+    }
+    pressed = moved = false;
+  });
+  show(result.value);
+</script>
+</html>
