@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 spec = importlib.util.spec_from_file_location("demo", Path(__file__).with_name("demo-automation-panel.py"))
 demo = importlib.util.module_from_spec(spec)
@@ -42,7 +42,7 @@ def inspection(frame, tick, reference):
 class NestedReceiptTests(unittest.TestCase):
     def check_receipt(self, target, status, revision, dirty, *, git_output=None, mode="expire"):
         launcher = Path(__file__).resolve().with_name("demo-automation-panel.sh")
-        args = ["--window", mode] if target == "window" else [mode]
+        args = [mode] if target == "panel" else ["--" + target, mode]
         with tempfile.TemporaryDirectory() as root:
             script = """
                 cargo() { :; }
@@ -84,6 +84,126 @@ class NestedReceiptTests(unittest.TestCase):
         for mode in ("expire", "updates", "updates-expire"):
             self.check_receipt("window", 0, "b" * 40, "true", mode=mode)
         self.check_receipt("panel", 0, "b" * 40, "true", mode="updates")
+
+    @unittest.skipUnless(Path("/usr/bin/foot").is_file(), "launcher rehearsal requires Foot")
+    def test_launcher_receipt(self):
+        self.check_receipt("launcher", 0, "c" * 40, "true")
+
+
+class LauncherTests(unittest.TestCase):
+    def setUp(self):
+        self.surface = "s0123456789abcdef"
+        self.first, self.before = self.frame(1, 2)
+        self.last, self.after = self.frame(2, 1)
+        self.stable = dict(self.last, stable_ms=150)
+        del self.stable["controls"]
+        self.refusal = dict(id=2, ok=False, error=dict(code="denied"))
+        self.stale = dict(id=2, ok=False, error=dict(code="stale_frame"))
+        self.log = demo.LAUNCHER_COMMITTED + "\n" + demo.PRESENTED + "\n"
+        self.fixture = Mock(spec=demo.LauncherWindows)
+
+    def frame(self, number, count):
+        base = dict(id=2, ok=True, surface=self.surface, frame_id=number,
+                    semantic_revision=number, structural_revision=number)
+        rows = [dict(role="option", name=None, name_status="missing", revision=number,
+                     actions=[], scroll_parent=None, bounds_logical=[0, 40 * i, 200, 40],
+                     bounds_px=[0, 40 * i, 200, 40], ref=f"b123456789abcdef0-{number}{i}",
+                     states=["selected"] if i == 0 else []) for i in range(count)]
+        scene = dict(base, selected_item=rows[0]["ref"], cursor=number, bounds_logical=[0, 0, 1440, 900],
+                     scale_120=120, focused_window=None, pointer_target=None, blocking_modal=None,
+                     keyboard_owner=dict(kind="panel", surface=self.surface, ref=self.surface))
+        return dict(base, controls=rows), scene
+
+    def rehearse(self, replies, mode="allow", first=None, logs=None):
+        hello = dict(id=1, ok=True, granted=[])
+        with patch("builtins.print"), patch("time.sleep"), \
+                patch("time.monotonic_ns", side_effect=[0, 150_000_000]), \
+                patch.object(demo, "host_log", side_effect=logs or [self.log]), \
+                patch.object(demo, "prompt", return_value=first or self.first) as ask, \
+                patch.object(demo, "exchange", side_effect=[hello, *replies, self.refusal]) as exchange:
+            demo.rehearse(None, None, mode, "nested", None, self.fixture)
+        ask.assert_called_once_with(None, None, mode, "nested", demo.LAUNCHER_PROMPT, demo.LAUNCHER_COMMITTED)
+        self.assertEqual(exchange.call_args.args[1], demo.LAUNCHER_PROMPT)
+        return [call.args[1] for call in exchange.call_args_list[1:-1]]
+
+    def test_rechecks_anonymous_rows_on_the_same_surface_within_eight_reads(self):
+        updated, scene = self.frame(3, 1)
+        requests = self.rehearse([self.first, self.before, self.stable, self.stale,
+                                   self.last, scene, updated], first=self.stale)
+        self.assertEqual([q["id"] for q in requests], list(range(3, 10)))
+        self.assertEqual(requests[0], dict(demo.LAUNCHER_PROMPT, id=3))
+        self.assertEqual(requests[2]["until"], dict(surface=self.surface, stable_ms=150))
+        for i in (1, 3, 4, 5, 6):
+            op = "desktop.snapshot" if i in (1, 5) else "ui.inspect"
+            self.assertEqual(requests[i], dict(id=i + 3, op=op, scope=self.surface))
+        self.fixture.remove_result.assert_called_once()
+        second, before = self.frame(2, 2)
+        with self.assertRaisesRegex(SystemExit, "read limit"):
+            self.rehearse([self.first, before, second, self.stable, self.stale,
+                           self.last, scene], first=self.stale)
+
+    def test_rejects_private_fields_wrong_routing_and_stale_evidence(self):
+        for target, changes in [
+            (self.first, dict(query="secret")), (self.before, dict(focused_window="private")),
+            (self.first["controls"][1], dict(states=["selected"])),
+            (self.first["controls"][1], dict(name="title")),
+            (self.last["controls"][0], dict(actions=["click"])),
+            (self.last["controls"][0], dict(value="private")),
+            (self.last["controls"][0], dict(ref=self.before["selected_item"])),
+            (self.stable, dict(surface="other")), (self.after, dict(keyboard_owner=None)),
+            (self.after, dict(cursor=1)), (self.after, dict(selected_item=self.before["selected_item"])),
+            (self.after, dict(frame_id=1)), (self.after, dict(pointer_target=dict(kind="window"))),
+        ]:
+            with self.subTest(changes=changes), patch.dict(target, changes), self.assertRaises(SystemExit):
+                self.rehearse([self.before, self.stable, self.last, self.after])
+        with self.assertRaises(SystemExit):
+            self.rehearse([], logs=[self.log + demo.WINDOW_COMMITTED])
+
+    def test_denial_and_expiry_never_remove_a_result(self):
+        for mode in ("deny", "expire"):
+            requests = self.rehearse([self.refusal], mode, first=self.refusal)
+            self.assertEqual(requests, [dict(demo.LAUNCHER_PROMPT, id=3)])
+        self.fixture.remove_result.assert_not_called()
+
+    def test_escape_interrupts_wait_then_rejects_a_fresh_snapshot(self):
+        stopped = self.log + 'STOP badge stopped by user trigger="Escape"\n'
+        with patch.object(demo, "send") as send, patch.object(demo, "receive", return_value=self.refusal):
+            reads = self.rehearse([self.before, self.refusal], "stop", logs=[self.log, self.log, stopped])
+            send.assert_called_once_with(None, dict(id=4, op="ui.wait", until=dict(surface=self.surface, stable_ms=5000)))
+            self.assertEqual(reads[-1], dict(id=5, op="desktop.snapshot", scope=self.surface))
+            self.fixture.remove_result.assert_not_called()
+            with self.assertRaises(SystemExit):
+                self.rehearse([self.before, self.before], "stop", logs=[self.log, self.log, stopped])
+
+    def test_no_launcher_drm_or_update_modes(self):
+        for args in [("allow", "drm"), ("updates", "nested"), ("updates-expire", "nested")]:
+            with self.subTest(args=args), self.assertRaises(SystemExit):
+                demo.main(*args, "launcher")
+
+    @patch("time.sleep")
+    @patch.object(demo, "private_display", return_value="/isolated/run/wayland-1")
+    def test_launcher_uses_only_two_disposable_clients_and_reaps_both_on_failure(self, _display, _sleep):
+        first = dict(id=1, app_id="private.fixture1", focused=True, settling=False)
+        second = dict(id=2, app_id="private.fixture2", focused=False, settling=False)
+        both = [first, second]
+        shown = dict(panel_id="launcher", role="launcher", visible=True, width=1440, height=900)
+        replacement = [dict(second, id=3)]
+        results = [both, both, None, [], [shown], both, replacement, replacement]
+        with patch("subprocess.Popen") as launch, patch.object(demo, "fixture_query", side_effect=results) as query:
+            children = [MagicMock() for _ in range(2)]
+            for child in children:
+                child.__enter__.return_value = child
+                child.poll.return_value = None
+            launch.side_effect = children
+            with self.assertRaisesRegex(SystemExit, "replaced"), demo.launcher_fixture() as fixture:
+                self.assertEqual(query.call_args_list[2].args, ("launcher", "show", "windows"))
+                fixture.remove_result()
+            for i, child in enumerate(children, 1):
+                launch_args = launch.call_args_list[i - 1]
+                self.assertEqual(launch_args.kwargs["env"]["WAYLAND_DISPLAY"], "/isolated/run/wayland-1")
+                self.assertIn(f"--app-id=private.fixture{i}", launch_args.args[0])
+                child.terminate.assert_called()
+                child.wait.assert_called()
 
 
 class UpdatingBarTests(unittest.TestCase):

@@ -16,6 +16,8 @@ ROOT = Path(__file__).resolve().parent
 CLI = ROOT / "bin/kylverctl"
 BROKER = ROOT / "run/kylver-broker.sock"
 PROMPT = {"id": 2, "op": "ui.inspect", "scope": "status_bar"}
+LAUNCHER_PROMPT = {"id": 2, "op": "ui.inspect", "scope": "launcher"}
+LAUNCHER_COMMITTED = "Protected launcher prompt committed"
 WINDOW_PROMPT = {"id": 2, "op": "desktop.snapshot", "scope": "focused_window"}
 WINDOW_COMMITTED = "Protected window prompt committed"
 WINDOW_UPDATES = dict(WINDOW_PROMPT, scope="focused_window_updates")
@@ -245,19 +247,84 @@ class FootWindow:
 
 
 @contextmanager
-def window_fixture():
-    command = ["/usr/bin/foot", "-o", "cursor.blink=no", "--app-id=private.fixture",
-               "--title=Window fixture", "/usr/bin/sleep", "35"]
-    with subprocess.Popen(command, env=dict(os.environ, WAYLAND_DISPLAY=private_display()),
+def foot_client(display, suffix=""):
+    command = ["/usr/bin/foot", "-o", "cursor.blink=no", f"--app-id=private.fixture{suffix}",
+               f"--title=Window fixture{suffix}", "/usr/bin/sleep", "35"]
+    with subprocess.Popen(command, env=dict(os.environ, WAYLAND_DISPLAY=display),
                           stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as child:
         try:
-            yield FootWindow(child)
+            yield child
         finally:
             child.terminate()
             try:
                 child.wait(2)
             except subprocess.TimeoutExpired:
                 child.kill()
+
+
+@contextmanager
+def window_fixture():
+    with foot_client(private_display()) as child:
+        yield FootWindow(child)
+
+
+def fixture_query(*args):
+    result = subprocess.check_output([CLI, "--socket", ROOT / "run/control.sock", "--json", *args], timeout=3)
+    report = json.loads(result)
+    check(report["status"] == "ok", "Private fixture command failed.")
+    return report.get("data")
+
+
+def settled_results(children):
+    deadline = time.monotonic() + 4
+    previous = None
+    while time.monotonic() < deadline:
+        check(all(child.poll() is None for child in children.values()), "A launcher fixture closed early.")
+        windows = fixture_query("window", "list")
+        ids = {w.get("app_id"): w["id"] for w in windows}
+        if (len(windows) == len(children) and ids.keys() == children.keys()
+                and len(set(ids.values())) == len(children) and windows == previous
+                and all(not w["settling"] for w in windows)
+                and (len(children) == 1 or sum(w["focused"] for w in windows) == 1)):
+            return ids
+        previous = windows
+        time.sleep(0.1)
+    raise SystemExit("The disposable launcher windows did not settle.")
+
+
+def show_windows():
+    fixture_query("launcher", "show", "windows")
+    deadline = time.monotonic() + 4
+    while time.monotonic() < deadline:
+        launchers = [p for p in fixture_query("shell", "list") if p["role"] == "launcher" and p["visible"]]
+        if (len(launchers) == 1 and launchers[0]["panel_id"] == "launcher"
+                and launchers[0]["width"] and launchers[0]["height"]):
+            return
+        time.sleep(0.1)
+    raise SystemExit("The private launcher did not open.")
+
+
+class LauncherWindows:
+    def __init__(self, first, second):
+        self.first = first
+        self.remaining = {"private.fixture2": second}
+        ids = settled_results({"private.fixture1": first, **self.remaining})
+        self.survivor = ids["private.fixture2"]
+        show_windows()
+
+    def remove_result(self):
+        check(self.first.poll() is None, "The first window closed before the selection check.")
+        self.first.terminate()
+        self.first.wait(timeout=2)
+        check(settled_results(self.remaining)["private.fixture2"] == self.survivor,
+              "The remaining launcher window was replaced.")
+
+
+@contextmanager
+def launcher_fixture():
+    display = private_display()
+    with foot_client(display, "1") as first, foot_client(display, "2") as second:
+        yield LauncherWindows(first, second)
 
 
 def send(stream, request):
@@ -296,6 +363,9 @@ def prompt(client, stream, mode, backend, request=PROMPT, committed=COMMITTED):
         "expire": "Leave the prompt untouched for 15 seconds.",
         "stop": "Click Allow for 10 seconds. Keep the nested window focused until told to stop.",
     }
+    if request == LAUNCHER_PROMPT:
+        instructions["allow"] = ("Click Allow for 10 seconds. Keep the mouse still and watch the launcher "
+                                 "change from two windows to one.")
     if request == WINDOW_PROMPT and mode in ("allow", "stop"):
         instructions[mode] = "Click Allow for 10 seconds, then keep the mouse still and the desktop focused."
     if request == WINDOW_UPDATES:
@@ -355,11 +425,12 @@ class UpdateReads:
               and set(error) <= {"code", "message"}
               and error.get("message", "") in ("", "panel frame changed", "panel query failed"),
               "Expected a stale frame refusal without data.")
-        check(self.retries > 0, "No retries left for a superseded bar frame.")
+        check(self.retries > 0, "No retries left for a superseded panel frame.")
         self.retries -= 1
         return True
 
     def send(self, **request):
+        check(self.last_id < 9, "The panel read limit was reached.")
         self.last_id += 1
         return exchange(self.stream, dict(request, id=self.last_id))
 
@@ -493,15 +564,101 @@ def verify_window_stop(stream, snapshot):
     print("Escape stopped inspection. A fresh scoped snapshot was refused.")
 
 
-def window_presentation(marker):
+def fixture_presentation(marker):
     log = host_log()
-    prompts = sum(log.count(name) for name in (COMMITTED, WINDOW_COMMITTED, UPDATES_COMMITTED))
+    prompts = sum(log.count(name) for name in (COMMITTED, WINDOW_COMMITTED, UPDATES_COMMITTED, LAUNCHER_COMMITTED))
     check(prompts == log.count(marker) == log.count(PRESENTED) == 1 and STOPPED not in log
-          and log.index(marker) < log.index(PRESENTED), "Expected STOP after the window prompt.")
+          and log.index(marker) < log.index(PRESENTED), "Expected STOP after the protected prompt.")
+
+
+def check_launcher_frame(reply, surface, fields):
+    revisions = {"frame_id", "semantic_revision", "structural_revision"}
+    check(reply.keys() == {"id", "ok", "surface"} | revisions | fields
+          and reply["ok"] is True and reply["surface"] == surface
+          and all(type(reply[k]) is int and reply[k] >= 0 for k in revisions),
+          "Unexpected launcher metadata or surface.")
+
+
+def valid_rect(rect):
+    return (isinstance(rect, list) and len(rect) == 4
+            and all(type(v) in (int, float) for v in rect) and min(rect[2:]) > 0)
+
+
+def launcher_selection(view, surface, count):
+    check_launcher_frame(view, surface, {"controls"})
+    rows = view["controls"]
+    check(len(rows) == count, f"Expected {count} launcher results.")
+    fields = {"role", "revision", "ref", "name", "name_status", "states", "actions",
+              "scroll_parent", "bounds_logical", "bounds_px"}
+    for row in rows:
+        check(row.keys() == fields and row["role"] == "option" and row["name"] is None
+              and row["name_status"] == "missing" and row["scroll_parent"] is None and row["actions"] == []
+              and row["states"] in ([], ["selected"]) and row["revision"] == view["semantic_revision"]
+              and isinstance(row["ref"], str) and re.fullmatch(r"b[0-9a-f]{16}-[0-9]+", row["ref"])
+              and valid_rect(row["bounds_logical"]) and valid_rect(row["bounds_px"]),
+              "Expected anonymous, read-only launcher rows.")
+    selected = [row["ref"] for row in rows if row["states"]]
+    check(len(selected) == 1 and len({r["ref"] for r in rows}) == count, "Ambiguous launcher selection.")
+    return selected[0]
+
+
+def launcher_snapshot(reads, view, surface, count):
+    selected = launcher_selection(view, surface, count)
+    scene = reads.read(op="desktop.snapshot", scope=surface)
+    check_launcher_frame(scene, surface, {"cursor", "bounds_logical", "scale_120", "focused_window",
+                                         "keyboard_owner", "pointer_target", "blocking_modal", "selected_item"})
+    target = dict(kind="panel", surface=surface, ref=surface)
+    check(scene["keyboard_owner"] == target and scene["pointer_target"] in (None, target)
+          and scene["focused_window"] is None and scene["blocking_modal"] is None
+          and type(scene["cursor"]) is int and type(scene["scale_120"]) is int and valid_rect(scene["bounds_logical"]),
+          "Expected only launcher routing with keyboard ownership.")
+    if scene["frame_id"] > view["frame_id"]:
+        view = reads.read(op="ui.inspect", scope=surface)
+        selected = launcher_selection(view, surface, count)
+    check(all(view[k] == scene[k] for k in ("frame_id", "semantic_revision", "structural_revision"))
+          and scene["selected_item"] == selected, "Expected the selected reference from the same launcher frame.")
+    return scene
+
+
+def stop_launcher(reads, surface):
+    check(STOPPED not in host_log(), "STOP preceded the launcher wait.")
+    number = reads.last_id + 1
+    send(reads.stream, dict(id=number, op="ui.wait", until=dict(surface=surface, stable_ms=5000)))
+    print("Press Escape now within five seconds. Keep the mouse still.")
+    denied(receive(reads.stream, number))
+    check(stop_trigger(host_log(), "nested") == "Escape", "Expected nested Escape.")
+    denied(exchange(reads.stream, dict(id=number + 1, op="desktop.snapshot", scope=surface)))
+    print("Escape interrupted the launcher wait. A fresh scoped snapshot was refused.")
+
+
+def approved_launcher(stream, first, mode, fixture):
+    fixture_presentation(LAUNCHER_COMMITTED)
+    reads = UpdateReads(stream)
+    if reads.retry_stale(first):
+        first = reads.read(op="ui.inspect", scope="launcher")
+    surface = first.get("surface")
+    check(isinstance(surface, str) and re.fullmatch(r"s[0-9a-f]{16}", surface), "Expected an opaque launcher.")
+    before = launcher_snapshot(reads, first, surface, 2)
+    if mode == "stop":
+        return stop_launcher(reads, surface)
+    print("Verified two anonymous launcher results and one selection. Closing one test window.")
+    time.sleep(1)
+    fixture.remove_result()
+    stable = reads.wait(surface, 150, 1500)
+    check_launcher_frame(stable, surface, {"stable_ms"})
+    check(stable["stable_ms"] == 150, "The launcher did not settle after removal.")
+    view = reads.read(op="ui.inspect", scope=surface)
+    after = launcher_snapshot(reads, view, surface, 1)
+    check(all(after[k] > before[k] for k in ("frame_id", "semantic_revision", "cursor"))
+          and after["selected_item"] != before["selected_item"]
+          and after["selected_item"] not in {row["ref"] for row in first["controls"]},
+          "Expected a fresh launcher selection after removal.")
+    time.sleep(1)
+    print("Verified a fresh selected reference for the remaining result and no names or actions.")
 
 
 def approved_window_updates(stream, first, fixture):
-    window_presentation(UPDATES_COMMITTED)
+    fixture_presentation(UPDATES_COMMITTED)
     verify_window(first, fixture.bounds)
     bounds = fixture.float_window()
     snapshot = dict(op="desktop.snapshot", scope=first["surface"])
@@ -533,7 +690,7 @@ def approved_window_updates(stream, first, fixture):
 
 
 def approved_window(stream, first, mode, bounds):
-    window_presentation(WINDOW_COMMITTED)
+    fixture_presentation(WINDOW_COMMITTED)
     verify_window(first, bounds)
     snapshot = dict(id=3, op="desktop.snapshot", scope=first["surface"])
     compact = exchange(stream, dict(snapshot, changes_since=first["cursor"]))
@@ -556,7 +713,9 @@ def rehearse(client, stream, mode, backend, layout, fixture=None):
     hello = exchange(stream, {"id": 1, "op": "hello", "version": 1, "request": ["inspect"]})
     check(hello["ok"] and hello["granted"] == [], "Expected zero initial grants.")
     request, marker = PROMPT, COMMITTED
-    if fixture is not None:
+    if isinstance(fixture, LauncherWindows):
+        request, marker = LAUNCHER_PROMPT, LAUNCHER_COMMITTED
+    elif fixture is not None:
         request, marker = WINDOW_PROMPT, WINDOW_COMMITTED
         if mode in ("updates", "updates-expire"):
             request, marker = WINDOW_UPDATES, UPDATES_COMMITTED
@@ -568,6 +727,8 @@ def rehearse(client, stream, mode, backend, layout, fixture=None):
         denied(reply)
         denied(exchange(stream, dict(request, id=3)))
         print("Readiness recovered. No data was returned on the request or retry.")
+    elif request == LAUNCHER_PROMPT:
+        approved_launcher(stream, reply, mode, fixture)
     elif request == WINDOW_UPDATES:
         approved_window_updates(stream, reply, fixture)
     elif fixture is not None:
@@ -592,6 +753,8 @@ def run(mode, backend, fixture=None):
         print("DRM displays", json.dumps(list(layout.values()), sort_keys=True))
     if fixture is None:
         print(f"Test bar on {bar['output_name']} at {bar['width']}×{bar['height']} logical pixels.")
+    elif isinstance(fixture, LauncherWindows):
+        print(f"Launcher with two disposable windows on {bar['output_name']}.")
     else:
         bounds = fixture.bounds
         print(f"Disposable Foot window on {bar['output_name']} at {bounds[2]}×{bounds[3]} logical pixels.")
@@ -623,7 +786,12 @@ def main(mode, backend="nested", target="panel"):
     check((mode in ("allow", "updates", "stop", "deny", "expire")
            or (mode == "updates-expire" and target == "window")) and backend in ("nested", "drm"),
           "Invalid demo mode or backend.")
-    if target == "window":
+    if target == "launcher":
+        check(backend == "nested" and mode in ("allow", "stop", "deny", "expire"),
+              "Invalid launcher rehearsal.")
+        with launcher_fixture() as fixture:
+            run(mode, backend, fixture)
+    elif target == "window":
         check(backend == "nested", "Invalid window rehearsal.")
         with window_fixture() as fixture:
             run(mode, backend, fixture)

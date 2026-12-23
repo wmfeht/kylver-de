@@ -477,6 +477,12 @@ raw_args = true
 interactive = true
 run = "./scripts/demo-automation-panel.sh --window"
 
+[tasks.demo-automation-launcher]
+description = "Rehearse launcher selection updates (allow, deny, stop or expire) on a nested desktop"
+raw_args = true
+interactive = true
+run = "./scripts/demo-automation-panel.sh --launcher"
+
 [tasks.demo-automation-stop]
 description = "Rehearse the STOP badge without granting desktop access (nested or drm)"
 raw_args = true
