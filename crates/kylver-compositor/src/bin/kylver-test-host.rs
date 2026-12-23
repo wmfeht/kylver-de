@@ -12,7 +12,7 @@ use kylver_compositor::{
     spawn_headless,
 };
 use kylver_core::WindowId;
-use kylver_protocol::automation::command::Modifier;
+use kylver_protocol::automation::command::{Event, Modifier};
 use kylver_protocol::automation::{FrameError, read_frame, write_frame};
 use serde::Deserialize;
 use serde_json::json;
@@ -36,6 +36,13 @@ enum Request {
         dry_run: bool,
         frame_id: u64,
         point: [u32; 2],
+    },
+    Pointer {
+        window: u64,
+        revision: u64,
+        dry_run: bool,
+        frame_id: u64,
+        pointer: Event,
     },
     Advance {
         advance_ms: u64,
@@ -93,14 +100,14 @@ fn serve(host: &HeadlessHandle) -> Result<()> {
                     )?;
                     continue;
                 }
-                false
+                Some(false)
             }
             Ok(Some(Request::Sample { sample })) => {
                 if let Some(id) = host.sample_window(WindowId(sample))? {
                     write_frame(&mut output, &json!({"status":"sampled","frame_id":id}), 128)?;
                     continue;
                 }
-                false
+                Some(false)
             }
             Ok(Some(Request::Capture { capture, revision })) => {
                 if let Some((frame_id, pixels)) =
@@ -115,7 +122,7 @@ fn serve(host: &HeadlessHandle) -> Result<()> {
                     output.flush()?;
                     continue;
                 }
-                false
+                Some(false)
             }
             Ok(Some(Request::Click {
                 window,
@@ -123,32 +130,31 @@ fn serve(host: &HeadlessHandle) -> Result<()> {
                 dry_run,
                 frame_id,
                 point,
+            })) => host.click_window_pixel(WindowId(window), revision, dry_run, frame_id, point)?,
+            Ok(Some(Request::Pointer {
+                window,
+                revision,
+                dry_run,
+                frame_id,
+                pointer,
             })) => {
-                match host.click_window_pixel(
-                    WindowId(window),
-                    revision,
-                    dry_run,
-                    frame_id,
-                    point,
-                )? {
-                    Some(accepted) => accepted,
-                    None => {
-                        write_frame(&mut output, &json!({"status":"stale"}), 128)?;
-                        continue;
-                    }
-                }
+                host.send_window_pointer(WindowId(window), revision, dry_run, frame_id, pointer)?
             }
-            Ok(Some(Request::Keys(batch))) => host.send_window_keys(
+            Ok(Some(Request::Keys(batch))) => Some(host.send_window_keys(
                 WindowId(batch.window),
                 batch.revision,
                 batch.dry_run,
                 batch.keys,
-            )?,
+            )?),
             Ok(None) => return Ok(()),
-            Err(FrameError::Malformed) => false,
+            Err(FrameError::Malformed) => Some(false),
             Err(error) => return Err(error.into()),
         };
-        let status = if accepted { "accepted" } else { "blocked" };
+        let status = match accepted {
+            Some(true) => "accepted",
+            Some(false) => "blocked",
+            None => "stale",
+        };
         write_frame(&mut output, &json!({"status":status}), 128)?;
     }
 }
@@ -157,4 +163,32 @@ fn main() -> Result<()> {
     let host = launch()?;
     serve(&host)?;
     host.stop()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_click_and_pixel_gesture_packets_are_distinct_and_strict() {
+        let mut request =
+            json!({"window":1,"revision":2,"dry_run":true,"frame_id":3,"point":[4,5]});
+        let decode = |packet: &serde_json::Value| serde_json::from_value::<Request>(packet.clone());
+        assert!(matches!(
+            decode(&request),
+            Ok(Request::Click { point: [4, 5], .. })
+        ));
+        request["pointer"] = json!({"hover_px":[4,5]});
+        assert!(decode(&request).is_err());
+        request.as_object_mut().expect("packet").remove("point");
+        assert!(matches!(
+            decode(&request),
+            Ok(Request::Pointer {
+                pointer: Event::HoverPx { hover_px: [4, 5] },
+                ..
+            })
+        ));
+        request["pointer"]["down"] = json!(0x110);
+        assert!(decode(&request).is_err());
+    }
 }
