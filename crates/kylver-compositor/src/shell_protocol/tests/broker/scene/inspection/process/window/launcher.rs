@@ -10,7 +10,7 @@ impl Prompt {
     fn reapprove(&mut self, previous: &str) -> Value {
         self.cli = connect(self.dir.path());
         self.cli.send(&snapshot(2, "focused_window"));
-        self.decision = wait_for_prompt(&mut self.demo.scene, &self.cli);
+        self.decision = wait_for_prompt(&mut self.demo.scene, &self.cli, FIXED);
         let reply = self.approve();
         assert_ne!(reply["surface"], previous);
         self.cli.denied(snapshot(3, previous));
@@ -67,10 +67,7 @@ impl Prompt {
     }
 }
 
-#[test]
-#[ignore = "run mise run test-panel-inspection to build the matching CLI and broker"]
-fn panel_process_window_launcher_takes_and_restores_keyboard_with_fresh_consent() {
-    let mut prompt = Prompt::open();
+fn mount_launcher(prompt: &Prompt) -> KylverShellPanelV1 {
     let (_, queue, client) = &prompt.demo.scene.shell;
     let launcher = mount_panel(
         client,
@@ -84,6 +81,14 @@ fn panel_process_window_launcher_takes_and_restores_keyboard_with_fresh_consent(
         .demo
         .modal
         .set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
+    launcher
+}
+
+#[test]
+#[ignore = "run mise run test-panel-inspection to build the matching CLI and broker"]
+fn panel_process_window_launcher_takes_and_restores_keyboard_with_fresh_consent() {
+    let mut prompt = Prompt::open();
+    let launcher = mount_launcher(&prompt);
     let initial = prompt.approve();
     let first = prompt.check_routing(&initial, false);
 
@@ -96,4 +101,25 @@ fn panel_process_window_launcher_takes_and_restores_keyboard_with_fresh_consent(
     let restored = prompt.reapprove(second);
     prompt.check_routing(&restored, false);
     prompt.cli.denied(snapshot(7, first));
+}
+
+#[test]
+#[ignore = "run mise run test-panel-inspection to build the matching CLI and broker"]
+fn panel_process_window_updates_track_launcher_routing_within_one_budget() {
+    let mut prompt = Prompt::open_for(16, UPDATES);
+    let launcher = mount_launcher(&prompt);
+    let mut last = prompt.approve();
+    prompt.check_routing(&last, false);
+    for id in 3..=9 {
+        let visible = id % 2 == 1;
+        launcher.set_visible(u32::from(visible));
+        prompt.demo.scene.pump_bar();
+        let reply = prompt.since(id, &last);
+        updates::assert_fresh(&last, &reply);
+        prompt.check_routing(&reply, visible);
+        last = reply;
+    }
+    refused(&prompt.since(10, &last));
+    prompt.demo.scene.poll();
+    assert!(!prompt.demo.scene.state.broker_activity);
 }
