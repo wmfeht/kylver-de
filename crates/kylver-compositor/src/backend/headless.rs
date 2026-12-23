@@ -41,7 +41,7 @@ use crate::{
 
 mod control;
 use control::HeadlessControl;
-pub use control::RecordingFrame;
+pub use control::{RecordingFrame, WindowSample};
 
 /// Diagnostic snapshot of a mounted out-of-process `kylver-shell` panel in the headless
 /// compositor (used by two-process E2E integration tests).

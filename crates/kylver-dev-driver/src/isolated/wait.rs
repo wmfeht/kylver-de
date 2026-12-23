@@ -20,8 +20,14 @@ const STEP_MS: u64 = 16;
 enum Reply {
     Advanced { virtual_ms: u64 },
     Sampled { frame_id: u64 },
+    Pending {},
     Bound { slot: usize },
     Blocked {},
+}
+
+enum Progress {
+    Animating,
+    Sampling(Duration),
 }
 
 struct Surface {
@@ -94,20 +100,21 @@ impl Isolated {
         };
         until_deadline(deadline, || {
             let scene = self.poll_snapshot(deadline)?;
-            let delay = match &mut target {
+            let progress = match &mut target {
                 Some(surface) => self.sample(surface, &scene, started, deadline)?,
                 None if scene.settling || scene.windows.iter().any(|w| w.settling) => {
-                    Duration::from_millis(STEP_MS)
+                    Progress::Animating
                 }
-                None => Duration::ZERO,
+                None => return self.observation(&scene).map(Some),
             };
-            if delay.is_zero() {
-                return self.observation(&scene).map(Some);
-            }
-            let sampling = target.as_ref().is_some_and(|s| s.last.is_some());
-            let real_delay =
-                self.timing == Timing::Realtime || (self.timing == Timing::Hybrid && sampling);
-            if !real_delay {
+            let delay = match progress {
+                Progress::Animating => Duration::from_millis(STEP_MS),
+                Progress::Sampling(Duration::ZERO) => return self.observation(&scene).map(Some),
+                Progress::Sampling(delay) => delay,
+            };
+            if self.timing == Timing::Virtual
+                || (self.timing == Timing::Hybrid && matches!(progress, Progress::Animating))
+            {
                 self.step(delay.as_millis() as u64, &mut budget, deadline)?;
             } else {
                 if self.timing == Timing::Hybrid && scene.settling && budget > 0 {
@@ -191,8 +198,13 @@ impl Isolated {
     }
 
     pub(super) fn sample_frame(&mut self, window: u64, deadline: Instant) -> Result<u64, Code> {
+        self.poll_frame(window, deadline)?.ok_or(Code::Blocked)
+    }
+
+    fn poll_frame(&mut self, window: u64, deadline: Instant) -> Result<Option<u64>, Code> {
         match self.host_reply(json!({"sample":window}), deadline)? {
-            Reply::Sampled { frame_id } => Ok(frame_id),
+            Reply::Sampled { frame_id } => Ok(Some(frame_id)),
+            Reply::Pending {} => Ok(None),
             _ => Err(Code::Unavailable),
         }
     }
@@ -203,7 +215,7 @@ impl Isolated {
         scene: &CompositorSnapshot,
         started: Instant,
         deadline: Instant,
-    ) -> Result<Duration, Code> {
+    ) -> Result<Progress, Code> {
         let window = scene
             .windows
             .iter()
@@ -217,15 +229,18 @@ impl Isolated {
         }
         if window.settling {
             target.last = None;
-            return Ok(Duration::from_millis(STEP_MS));
+            return Ok(Progress::Animating);
         }
-        let frame_id = self.sample_frame(target.id, deadline)?;
+        let Some(frame_id) = self.poll_frame(target.id, deadline)? else {
+            target.last = None;
+            return Ok(Progress::Sampling(Duration::from_millis(STEP_MS)));
+        };
         let now = if self.timing == Timing::Virtual {
             Duration::from_millis(self.virtual_ms)
         } else {
             started.elapsed()
         };
-        Ok(target.remaining(window, frame_id, now))
+        Ok(Progress::Sampling(target.remaining(window, frame_id, now)))
     }
 
     fn step(&mut self, requested: u64, budget: &mut u64, deadline: Instant) -> Result<(), Code> {
