@@ -176,7 +176,7 @@ impl LoopData {
         }
     }
 
-    fn window_client(&self, window: WindowId) -> Option<Client> {
+    pub(super) fn window_client(&self, window: WindowId) -> Option<Client> {
         self.state.core.window(window)?;
         let toplevel = self.state.windows.get(&window)?.as_wayland()?;
         toplevel.alive().then_some(())?;
