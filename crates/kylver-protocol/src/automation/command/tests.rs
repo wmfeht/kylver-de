@@ -80,6 +80,8 @@ fn isolated_and_offline_requests_preserve_backend_boundaries() {
     for input in [
         json!({"id":1,"op":"desktop.manage","action":"switch_workspace","workspace":2,"output":"o1","request_id":"s"}),
         json!({"id":2,"op":"window.manage","action":"focus","window":"w1","request_id":"f"}),
+        json!({"id":"move","op":"window.manage","action":"move_workspace","window":"w1","workspace":2,"request_id":"out","observe_after":"desktop"}),
+        json!({"id":6,"op":"window.manage","action":"move_output","window":"w1","output":"o2","request_id":"back","dry_run":true}),
         json!({"id":3,"op":"ui.wait","until":{"settled":true},"require_strength":"committed"}),
         json!({"id":4,"op":"desktop.manage","action":"overview.open","request_id":"o","dry_run":true}),
         json!({"id":5,"op":"ui.screenshot","window":"w1","annotate":{"mode":"accessibility","name_suffix":".md","role":"list item"}}),
