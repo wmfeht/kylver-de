@@ -187,6 +187,43 @@ fn move_workspace(window: &Value, request_id: &str, workspace: u32) -> Value {
 }
 
 #[test]
+fn isolated_null_fields_do_not_expand_queries_or_allow_management() {
+    ensure_host("kylver-test-host", "kylver-compositor");
+    let (mut child, mut send) = driver();
+    send(json!({"id":1,"op":"hello","version":1,"timing":"virtual",
+        "request":["inspect","window_manage","desktop_manage"]}));
+    let before = settled(&mut send);
+    let output = &before["outputs"][0]["ref"];
+    let target = &before["windows"][0]["ref"];
+    for key in ["scope", "changes_since", "max_items"] {
+        let snapshot = send(json!({"id":3,"op":"desktop.snapshot",(key):null}));
+        assert_eq!(snapshot["error"]["code"], "unsupported", "{snapshot}");
+        assert!(snapshot.get("windows").is_none() && snapshot.get("outputs").is_none());
+    }
+    for key in ["until", "timeout_ms", "observation"] {
+        for request in [
+            json!({"id":4, "op":"window.manage", "action":"close", "window":target,
+                   "request_id":format!("close-{key}"), (key):null}),
+            json!({"id":5, "op":"desktop.manage", "action":"switch_workspace",
+                   "output":output, "workspace":2, "request_id":format!("switch-{key}"), (key):null}),
+        ] {
+            let rejected = send(request.clone());
+            assert_eq!(rejected["error"]["code"], "invalid_argument", "{rejected}");
+            assert_ne!(rejected["delivered"], true);
+            assert_eq!(send(request.clone()), rejected);
+            let mut retry = request;
+            retry.as_object_mut().expect("request").remove(key);
+            assert_eq!(send(retry)["error"]["code"], "request_conflict");
+        }
+    }
+    let after = settled(&mut send);
+    assert_eq!(after["outputs"][0]["active_workspace"], 1);
+    assert_on_active_workspace(&after, output);
+    drop(send);
+    assert!(child.wait().expect("driver exit").success());
+}
+
+#[test]
 fn isolated_relocation_requires_window_grant() {
     ensure_host("kylver-test-host", "kylver-compositor");
     let (mut child, mut send) = driver();

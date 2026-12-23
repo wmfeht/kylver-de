@@ -31,6 +31,11 @@ use crate::session::{App, decode, images};
 
 type Response = std::result::Result<Value, Code>;
 
+// Typed optional fields can collapse explicit nulls into omitted arguments.
+fn has_fields(args: &Value, fields: &[&str]) -> bool {
+    fields.iter().any(|key| args.get(key).is_some())
+}
+
 pub(crate) struct Isolated {
     timing: Timing,
     virtual_ms: u64,
@@ -372,10 +377,8 @@ impl Isolated {
         self.require("inspect")?;
         match decode(Environment::Isolated, op, &args)? {
             Command::UiWait(wait) => return self.wait(wait),
-            Command::DesktopSnapshot(snapshot)
-                if snapshot.scope.is_none()
-                    && snapshot.max_items.is_none()
-                    && snapshot.changes_since.is_none() => {}
+            Command::DesktopSnapshot(_)
+                if !has_fields(&args, &["scope", "max_items", "changes_since"]) => {}
             _ => return Err(Code::Unsupported),
         }
         let snapshot = self.snapshot()?;
