@@ -18,6 +18,7 @@ use kylver_compositor::{HeadlessHandle, backend::headless::RecordingFrame};
 
 use encoder::Encoder;
 
+const BLACK: [u8; 4] = [0, 0, 0, 255];
 const WIDTH: u32 = 960;
 const HEIGHT: u32 = 540;
 const FPS: u32 = 10;
@@ -57,14 +58,27 @@ impl<'a> Recording<'a> {
     }
 }
 
+fn composite_over_black(pixels: &mut RgbaImage) {
+    for pixel in pixels.as_chunks_mut::<4>().0 {
+        let alpha = u16::from(pixel[3]);
+        if alpha != 255 {
+            for channel in &mut pixel[..3] {
+                *channel = ((u16::from(*channel) * alpha + 127) / 255) as u8;
+            }
+            pixel[3] = 255;
+        }
+    }
+}
+
 fn render(canvas: &mut RgbaImage, frame: RecordingFrame) {
-    canvas.fill(0);
+    canvas.as_chunks_mut::<4>().0.fill(BLACK);
     if let RecordingFrame::Pixels(pixels) = frame {
         let scale = (f64::from(WIDTH) / f64::from(pixels.width()))
             .min(f64::from(HEIGHT) / f64::from(pixels.height()));
         let width = (f64::from(pixels.width()) * scale).round().max(1.) as u32;
         let height = (f64::from(pixels.height()) * scale).round().max(1.) as u32;
-        let resized = imageops::resize(&pixels, width, height, FilterType::Nearest);
+        let mut resized = imageops::resize(&pixels, width, height, FilterType::Nearest);
+        composite_over_black(&mut resized);
         imageops::replace(
             canvas,
             &resized,
@@ -114,16 +128,29 @@ mod tests {
     }
 
     #[test]
+    fn recording_composites_straight_alpha_over_black() {
+        let pixels = RgbaImage::from_fn(4, 1, |x, _| {
+            image::Rgba([255, 0, 0, [0, 1, 128, 255][x as usize]])
+        });
+        let mut canvas = RgbaImage::new(WIDTH, HEIGHT);
+        render(&mut canvas, RecordingFrame::Pixels(pixels));
+        for (i, red) in [0, 1, 128, 255].into_iter().enumerate() {
+            let x = (2 * i as u32 + 1) * WIDTH / 8;
+            assert_eq!(canvas[(x, HEIGHT / 2)].0, [red, 0, 0, 255]);
+        }
+    }
+
+    #[test]
     fn recording_blackens_ambiguous_frames_and_preserves_aspect() {
         let mut canvas = RgbaImage::new(WIDTH, HEIGHT);
         for invalid in [RecordingFrame::Blocked, RecordingFrame::Unbound] {
             render(&mut canvas, image());
-            assert_eq!(canvas[(209, 0)].0, [0; 4]);
+            assert_eq!(canvas[(209, 0)].0, BLACK);
             assert_eq!(canvas[(210, 0)].0, [255; 4]);
             assert_eq!(canvas[(749, 539)].0, [255; 4]);
-            assert_eq!(canvas[(750, 539)].0, [0; 4]);
+            assert_eq!(canvas[(750, 539)].0, BLACK);
             render(&mut canvas, invalid);
-            assert!(canvas.as_raw().iter().all(|&b| b == 0));
+            assert!(canvas.pixels().all(|p| p.0 == BLACK));
         }
     }
 
