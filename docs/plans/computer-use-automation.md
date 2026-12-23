@@ -2,11 +2,27 @@
 
 **Goal — full desktop control with the user's permission.** An agent should be able to find an application in the launcher or Overview, manage its windows across workspaces and outputs, inspect and capture an authorized surface, and interact with Wayland and XWayland applications. Bind accessibility objects to the granted window and guard keyboard and pointer delivery against focus changes, modals and physical takeover. Rune controls are the first test surfaces.
 
-**Next checkpoint — opt-in updates for one native window.** Ask explicitly before refreshing a [fixed window snapshot](../architecture/computer-use.md#test-scoped-window-inspection). Preserve the current single-snapshot consent path. Launcher selection requires separate authorization. Production grants stay disabled.
+**Next checkpoint — operator approval for window updates.** Run [the nested Foot rehearsal](../architecture/computer-use.md#rehearse-window-inspection) in `updates` mode. Verify the distinct prompt, STOP visibility and clearance, and the change in window bounds. Then cover launcher selection under separate authorization. Production grants stay disabled.
 
 **Hardware evidence.** The [static and changing bar rehearsals](../architecture/computer-use.md#verify-status-bar-stop-on-physical-displays) passed on DP-3 alone. Multi-display verification remains open. The operator reported completing the synthetic Audio rehearsal on DRM. Audio still needs per-display STOP evidence and verification against a personal audio session.
 
 See the [operator guide](../architecture/computer-use.md) for the available hosts, the [verification record](#verification-record) for test coverage and the [automation proposal](../proposals/computer-use-and-desktop-automation.md) for the full contract.
+
+## Remaining milestones
+
+The seven broad milestones cover six implementation areas and final release verification. Independent tasks can proceed in parallel.
+
+| Milestone | Remaining outcome |
+| --- | --- |
+| [Live inspection](#live-inspection) | Verify consent, launcher selection and revocation across displays and live services. |
+| [Development QA](#development-qa-and-daily-desktop-use) | Exercise file workflows and multiple applications together, with evidence an agent can replay. |
+| [Semantic actions and window management](#semantic-actions-and-window-management) | Deliver authorized changes once and report their observed outcomes. |
+| [Scoped capture](#scoped-capture) | Return only authorized frames, with annotations and post-action screenshots. |
+| [Driver and scenario tooling](#driver-and-scenario-tasks) | Validate scenarios before execution and check inputs, desktop transitions and visual results on private hosts. |
+| [Foreground input and application integration](#foreground-input-and-application-integration) | Bind accessible controls to windows and release input immediately on interruption. |
+| [Release verification](#integration-and-verification) | Prove isolation, STOP and physical takeover, correct targeting and protection of private content. Verify third-party bindings and the portal scope boundary. |
+
+The [MCP adapter, adaptive annotation ranking and external portal implementation](#separate-opt-ins) remain optional.
 
 ## How to schedule the work
 
@@ -107,9 +123,13 @@ The live inspection, semantic action, capture and foreground input checks below 
 
   The [headless checks](../architecture/computer-use.md#test-scoped-window-inspection) cover opening and closing a native Wayland modal dialog and a launcher panel. Each transition revokes the fixed observation. A fresh grant reveals only the authorized window’s role in routing.
 
-- [ ] **Window updates with explicit consent**
+- [x] **Window updates with explicit consent**
 
-  Limit updates to the same caller and window. Verify fresh cursors on changes, refusal of stale references and immediate revocation on replacement, lock or STOP. Check that approval for one fixed snapshot still revokes on change.
+  The private debug broker requires a [distinct updates prompt](../architecture/computer-use.md#how-the-window-request-works) for `focused_window_updates`. Each refresh checks the original caller, focused window, output and STOP presentation. Changes retire the old reference and advance the cursor. The `focused_window` grant still revokes on change.
+
+- [ ] **Nested operator verification of window updates**
+
+  Run `mise run demo-automation-window -- updates`. Confirm that the prompt asks to share updates and STOP stays visible as the disposable Foot window changes from tiled to floating. Verify that STOP clears and save the [receipt](../architecture/computer-use.md#check-a-nested-rehearsal-receipt).
 
 - [ ] **Launcher selection and other window types**
 
@@ -378,8 +398,10 @@ The [operator guide](../architecture/computer-use.md) gives commands and example
 | CLI and broker processes | The [process test](../../crates/kylver-compositor/src/shell_protocol/tests/broker/scene/inspection/process.rs) passed in `mise run test-panel-inspection`. The real CLI and broker queried a headless compositor fixture with mock Wayland approval and a simulated STOP badge receipt. The four queries agreed on one frame with a synthetic **Check panel** button. STOP interrupted a wait and the broker refused replay, a stale reference and a fresh read. | See DRM status bar STOP for physical revocation on DP-3. |
 | Changing private bar | `mise run test-panel-inspection` covered [mock approval and changing frames](../../crates/kylver-compositor/src/shell_protocol/tests/broker/scene/inspection/process/updates.rs) through the real CLI and broker. Tests checked wait restart, reference replacement, cursor expiry and recovery, and STOP during refresh. The separate offline shell test observed the counter advance and two text fields stay redacted across two test leases. | See DRM counter for the single-display result. |
 | Panel input routing | The `mise run test-panel-inspection` fixture uses mock approval and the real CLI and broker. With two distinct controls marked focused and selected, it moves the pointer onto the bar, gives the bar keyboard focus and moves the pointer away. It checks each snapshot against `ui.inspect` on the same frame. | Launcher selection under a separate grant. |
-| Private window inspection | All ten `broker_window_` tests passed. `mise run test -- -- broker_window_` exercises the broker library and a headless compositor over the authenticated scene socket with a test grant. A focused window retains the pointer while a synthetic launcher owns the keyboard. A Wayland client opens and closes an `xdg_dialog_v1` child. Each transition requires fresh authorization. A parent-only grant hides the focused child, and closing the child restores focus and keyboard ownership to the parent. The tests check scope refusal and revocation on pointer transfer, STOP, lock and client exit. Two hover regressions verify that moving onto STOP can revoke access immediately while the compositor still consumes the click and release. Leaving the badge, locking or suspending clears it. | Rendered dialogs in third-party applications. |
-| Window consent across processes | All 17 tests in `mise run test-panel-inspection` passed, including five [window cases](../../crates/kylver-compositor/src/shell_protocol/tests/broker/scene/inspection/process/window.rs). The real CLI and debug broker used mock shell decisions and simulated STOP receipts. Checks covered protected commit, approval, caller isolation, denial, disconnect, focus changes, same-name replacement and revocation by STOP. The launcher took keyboard ownership while the application stayed focused. After fresh approval the snapshot hid the launcher. Closing the launcher revoked that snapshot, and a new approval showed the application owned the keyboard again. | Launcher selection under separate authorization. |
+| Private window inspection | `mise run test -- -- broker_window_` exercises the broker library and a headless compositor over the authenticated scene socket with a test grant. A focused window retains the pointer while a synthetic launcher owns the keyboard. A Wayland client opens and closes an `xdg_dialog_v1` child. Each transition requires fresh authorization. A parent-only grant hides the focused child, and closing the child restores focus and keyboard ownership to the parent. The tests check scope refusal and revocation on pointer transfer, STOP, lock and client exit. Two hover regressions verify that moving onto STOP can revoke access immediately while the compositor still consumes the click and release. Leaving the badge, locking or suspending clears it. | Rendered dialogs in third-party applications. |
+| Window consent across processes | The [fixed window tests](../../crates/kylver-compositor/src/shell_protocol/tests/broker/scene/inspection/process/window.rs) passed in `mise run test-panel-inspection`. The real CLI and debug broker used mock shell decisions and simulated STOP receipts. Checks covered protected commit, approval, caller isolation, denial, disconnect, focus changes, same-name replacement and revocation by STOP. The launcher took keyboard ownership while the application stayed focused. After fresh approval the snapshot hid the launcher. Closing the launcher revoked that snapshot, and a new approval showed the application owned the keyboard again. | Launcher selection under separate authorization. |
+| Window updates | The [broker socket tests](../../crates/kylver-broker/tests/socket/window/updates.rs) checked separate approvals and invalid replies. In `mise run test-panel-inspection`, mock approval for updates let the CLI follow a tiled window into floating mode and observe launcher keyboard handoffs. The surface stayed the same while the cursor and reference changed. Tests rejected stale cursors and a ninth read. STOP, lock and a temporary focus switch revoked access. | Verify the change in bounds with a human decision. |
+| Nested window update expiry | At `cc9a806e`, `mise run demo-automation-window -- updates-expire` passed under Xvfb with a disposable 1416×846 Foot window. The updates prompt blocked readiness for 15 seconds. Readiness recovered and the request, retry and replay returned no data. | Approval of updates with a person watching STOP and the resize. |
 | Nested window expiry | The real offline shell, CLI and debug broker ran with a disposable Foot window under Xvfb. Readiness was blocked while the protected prompt was open and recovered after 15 seconds. The request, retry and replay returned no data. STOP never appeared. | See the nested operator checks below. |
 | Nested window decisions | Following `b428f7f0`, the operator reported that `mise run demo-automation-window` passed in `allow`, `stop` and `deny`. The red STOP badge appeared and cleared in both approved runs, including the explicit Escape stop. It stayed hidden on denial. No transcript, exact build revision or window dimensions were available for these runs. | Physical display verification of window inspection. |
 | Nested rehearsal receipts | At `f327dcd8`, both `mise run demo-automation-window -- expire` and `mise run demo-automation-panel -- expire nested` passed under Xvfb. The [owner-only receipts](../architecture/computer-use.md#check-a-nested-rehearsal-receipt) showed a clean tree and `exit_status=0` for each target. | Record visual observations separately. |
