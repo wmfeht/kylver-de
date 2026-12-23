@@ -12,7 +12,7 @@ workspace = true
 
 [features]
 default = ["wayland"]
-private-qa = ["wayland", "rune/cpu-boot", "dep:rustix"]
+private-qa = ["wayland", "rune/cpu-boot", "rune/accessibility", "dep:rustix"]
 wayland = [
     "dep:anyhow",
     "dep:calloop-wayland-source",
