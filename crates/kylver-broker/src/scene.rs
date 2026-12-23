@@ -50,14 +50,14 @@ pub async fn readiness(
     }
 }
 
-struct Channel {
+pub(crate) struct Channel {
     peer: UnixStream,
     compositor: TrustedExecutable,
     deadline: Instant,
 }
 
 impl Channel {
-    async fn open<T: DeserializeOwned>(
+    pub(crate) async fn open<T: DeserializeOwned>(
         socket: &Path,
         compositor: TrustedExecutable,
         request: &impl serde::Serialize,
@@ -87,7 +87,7 @@ impl Channel {
         timeout_at(handshake.into(), connect).await.ok()?
     }
 
-    fn current(&self) -> bool {
+    pub(crate) fn current(&self) -> bool {
         let mut fds = [PollFd::new(&self.peer, PollFlags::IN | PollFlags::RDHUP)];
         self.compositor.authenticates(&self.peer)
             && matches!(poll(&mut fds, Some(&Timespec::default())), Ok(0))

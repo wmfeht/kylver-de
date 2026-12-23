@@ -64,10 +64,37 @@ pub struct PanelScene {
     pub routing: PanelRouting,
 }
 
+#[cfg(debug_assertions)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InspectWindow {
+    pub version: u32,
+    pub grant: NonZeroU64,
+    pub window: u64,
+}
+
+#[cfg(debug_assertions)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WindowScene {
+    pub scope: InspectWindow,
+    pub structural_revision: u64,
+    pub output_id: u64,
+    pub output_epoch: u64,
+    pub bounds_logical: [i32; 4],
+    pub scale_120: u32,
+    pub focused: bool,
+    pub keyboard_owner: bool,
+    pub pointer_target: bool,
+    pub blocking_modal: bool,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Event {
     Panel(PanelScene),
+    #[cfg(debug_assertions)]
+    Window(WindowScene),
     Presented {
         activity: NonZeroU64,
     },
@@ -106,6 +133,42 @@ mod tests {
             read_frame(&mut bytes.as_slice(), FRAME_BYTES).expect("decode"),
             Some(event)
         );
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn broker_scene_window_is_bounded_and_distinct_from_panels() {
+        let scope = InspectWindow {
+            version: VERSION,
+            grant: NonZeroU64::MAX,
+            window: u64::MAX,
+        };
+        let event = Event::Window(WindowScene {
+            scope,
+            structural_revision: u64::MAX,
+            output_id: u64::MAX,
+            output_epoch: u64::MAX,
+            bounds_logical: [i32::MIN; 4],
+            scale_120: u32::MAX,
+            focused: false,
+            keyboard_owner: false,
+            pointer_target: false,
+            blocking_modal: false,
+        });
+        let mut bytes = Vec::new();
+        write_frame(&mut bytes, &event, FRAME_BYTES).expect("bounded scene");
+        assert_eq!(
+            read_frame(&mut bytes.as_slice(), FRAME_BYTES).expect("decode"),
+            Some(event)
+        );
+        let mut extra = serde_json::to_value(event).expect("event");
+        extra["title"] = "private".into();
+        assert!(serde_json::from_value::<Event>(extra).is_err());
+        bytes.clear();
+        write_frame(&mut bytes, &scope, FRAME_BYTES).expect("window");
+        assert!(read_frame::<InspectPanel>(&mut bytes.as_slice(), FRAME_BYTES).is_err());
+        let mixed = br#"{"version":1,"grant":1,"window":1,"panel":1}"#;
+        assert!(serde_json::from_slice::<InspectWindow>(mixed).is_err());
     }
 
     #[test]
