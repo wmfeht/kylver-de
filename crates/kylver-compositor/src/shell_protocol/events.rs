@@ -108,17 +108,31 @@ impl ShellProtocolState {
         panel: &ShellPanelRecord,
         client: BorrowedFd<'_>,
         decision: BorrowedFd<'_>,
+        updates: bool,
     ) -> bool {
+        use kylver_protocol::wayland::server::kylver_shell_manager_v1::EVT_REQUEST_WINDOW_UPDATES_CONSENT_SINCE;
+
         let Some(manager) = self.window_consent_manager(panel) else {
             return false;
         };
-        manager
-            .send_event(Event::RequestWindowConsent {
-                wl_surface_id: panel.surface.id().protocol_id(),
+        let wl_surface_id = panel.surface.id().protocol_id();
+        let event = if updates {
+            if manager.version() < EVT_REQUEST_WINDOW_UPDATES_CONSENT_SINCE {
+                return false;
+            }
+            Event::RequestWindowUpdatesConsent {
+                wl_surface_id,
                 client,
                 decision,
-            })
-            .is_ok()
+            }
+        } else {
+            Event::RequestWindowConsent {
+                wl_surface_id,
+                client,
+                decision,
+            }
+        };
+        manager.send_event(event).is_ok()
     }
 
     pub fn request_panel_observation(

@@ -92,6 +92,8 @@ impl<T: HostTransport> HostRuntime<T> {
             InspectionTarget::StatusBar => ConsentPrompt::panel_for_client,
             #[cfg(debug_assertions)]
             InspectionTarget::FocusedWindow => ConsentPrompt::window_for_client,
+            #[cfg(debug_assertions)]
+            InspectionTarget::FocusedWindowUpdates => ConsentPrompt::window_updates_for_client,
         };
         let Some((prompt, answer)) = request(&UnixStream::from(client), &output.connector_name)
         else {

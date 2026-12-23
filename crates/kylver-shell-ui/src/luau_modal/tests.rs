@@ -1349,37 +1349,55 @@ fn consent_text(driver: &ComponentPanelDriver) -> String {
 
 #[cfg(debug_assertions)]
 #[test]
-fn agent_consent_window_names_one_read_only_snapshot_and_denies_on_enter_or_escape() {
+fn agent_consent_window_distinguishes_updates_and_denies_on_enter_or_escape() {
+    use kylver_services::ConsentPrompt;
+
     with_panel_client(|socket, caller| {
         let active = ActiveModalState::new();
-        for key in [Key::Enter, Key::Escape] {
-            let (prompt, mut decision) =
-                kylver_services::ConsentPrompt::window_for_client(socket, "DP-1").expect("window");
-            assert!(active.open_agent_consent(prompt));
-            let mut driver = consent_driver(&active);
-            let copy = consent_text(&driver);
-            for phrase in [
-                &caller,
-                "focused window on DP-1",
-                "8 reads in 10 seconds",
-                "one fixed snapshot",
-                "native window bounds, focus and input routing",
-                "No titles, screenshots or input control",
-                "15 seconds",
-                "Deny",
-                "Allow for 10 seconds",
-            ] {
-                assert!(copy.contains(phrase), "{copy}");
+        for updates in [false, true] {
+            let request = if updates {
+                ConsentPrompt::window_updates_for_client
+            } else {
+                ConsentPrompt::window_for_client
+            };
+            for key in [Key::Enter, Key::Escape] {
+                let (prompt, mut decision) = request(socket, "DP-1").expect("window");
+                assert!(active.open_agent_consent(prompt));
+                let mut driver = consent_driver(&active);
+                check_window_prompt(&consent_text(&driver), &caller, updates);
+                driver.on_keyboard_enter();
+                assert!(driver.on_key(KeyEvent::from(key), true, false, &ShellDispatcher::noop()));
+                driver
+                    .step_frame(1. / 60., &ShellDispatcher::noop())
+                    .expect("key frame");
+                assert_eq!(decision.try_recv(), Ok(false));
             }
-            assert!(!copy.contains("status bar") && !copy.contains("updates"));
-            driver.on_keyboard_enter();
-            assert!(driver.on_key(KeyEvent::from(key), true, false, &ShellDispatcher::noop()));
-            driver
-                .step_frame(1. / 60., &ShellDispatcher::noop())
-                .expect("key frame");
-            assert_eq!(decision.try_recv(), Ok(false));
         }
     });
+}
+
+#[cfg(debug_assertions)]
+fn check_window_prompt(copy: &str, caller: &str, updates: bool) {
+    for phrase in [
+        caller,
+        "focused window on DP-1",
+        "8 reads in 10 seconds",
+        "bounds, focus and input routing",
+        "No titles, screenshots or input control",
+        "15 seconds",
+        "Deny",
+        "Allow for 10 seconds",
+    ] {
+        assert!(copy.contains(phrase), "{copy}");
+    }
+    assert!(!copy.contains("status bar"));
+    assert_eq!(copy.contains("updates"), updates);
+    assert_eq!(copy.contains("one fixed snapshot"), !updates);
+    if updates {
+        assert!(copy.contains("changes to the same native window’s bounds"));
+    } else {
+        assert!(copy.contains("native window bounds"));
+    }
 }
 
 #[test]
@@ -1388,7 +1406,15 @@ fn agent_consent_panel_names_the_caller_and_scope_and_denies_on_enter_or_escape(
         for output in ["", "../bad", "DP-1\nAllow", "DP‐1", &"x".repeat(33)] {
             assert!(kylver_services::ConsentPrompt::panel_for_client(socket, output).is_none());
             #[cfg(debug_assertions)]
-            assert!(kylver_services::ConsentPrompt::window_for_client(socket, output).is_none());
+            {
+                assert!(
+                    kylver_services::ConsentPrompt::window_for_client(socket, output).is_none()
+                );
+                assert!(
+                    kylver_services::ConsentPrompt::window_updates_for_client(socket, output)
+                        .is_none()
+                );
+            }
         }
         let active = ActiveModalState::new();
         for key in [Key::Enter, Key::Escape] {
@@ -1432,6 +1458,8 @@ fn agent_consent_rejects_stale_audio_and_unmatched_pointer_approvals() {
             ConsentPrompt::panel_for_client,
             #[cfg(debug_assertions)]
             ConsentPrompt::window_for_client,
+            #[cfg(debug_assertions)]
+            ConsentPrompt::window_updates_for_client,
         ] {
             let active = ActiveModalState::new();
             let (audio, mut denied) =

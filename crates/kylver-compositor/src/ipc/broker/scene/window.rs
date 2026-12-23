@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 
+mod updates;
+
 use std::{num::NonZeroU64, time::Duration};
 
 use kylver_protocol::ipc::broker::scene::InspectWindow;
@@ -8,7 +10,8 @@ use super::{
     Channel, Event, Instant, KylverState, TrustedExecutable, UnixStream, consent::Receipt, quiet,
     send,
 };
-use crate::state::window_scene::WindowProjection;
+use crate::state::window_scene::{FocusedWindow, WindowProjection};
+use updates::Updates;
 
 // Entering STOP can change the pointer target. Retire the watch immediately but
 // keep the presented button under the pointer so its click cannot reach the app.
@@ -34,6 +37,7 @@ pub(super) struct Lease {
     deadline: Instant,
     peer: Option<UnixStream>,
     pub(super) receipt: Option<Receipt>,
+    updates: Option<(FocusedWindow, Updates)>,
 }
 
 impl Lease {
@@ -43,12 +47,19 @@ impl Lease {
         receipt: Receipt,
         deadline: Instant,
         mut peer: UnixStream,
+        update_target: Option<FocusedWindow>,
     ) -> Option<Self> {
         let projection = state.window_scene(scope)?;
         if !projection.scene.focused || Instant::now() >= deadline || !receipt.current(state) {
             return None;
         }
-        send(&mut peer, Event::Window(projection.scene)).then_some(Self {
+        let mut updates = update_target.map(|target| (target, Updates::new()));
+        let event = match &mut updates {
+            Some((_, reads)) => reads.reply(projection.scene)?,
+            None => Event::Window(projection.scene),
+        };
+        send(&mut peer, event).then_some(Self {
+            updates,
             projection,
             deadline,
             peer: Some(peer),
@@ -60,13 +71,28 @@ impl Lease {
         self.peer.is_some()
     }
 
-    fn current(&self, state: &KylverState) -> bool {
-        Instant::now() < self.deadline
-            && self
+    fn validate(&mut self, state: &KylverState) -> Option<()> {
+        if Instant::now() >= self.deadline
+            || self
                 .receipt
                 .as_ref()
-                .is_none_or(|receipt| receipt.current(state))
-            && state.window_scene(self.projection.scene.scope).as_ref() == Some(&self.projection)
+                .is_some_and(|receipt| !receipt.current(state))
+        {
+            return None;
+        }
+        let fresh = state.window_scene(self.projection.scene.scope)?;
+        let Some((target, reads)) = &mut self.updates else {
+            return (fresh == self.projection).then_some(());
+        };
+        if !target.current(state) || fresh.scene.output_epoch != self.projection.scene.output_epoch
+        {
+            return None;
+        }
+        if fresh != self.projection {
+            reads.changed()?;
+            self.projection = fresh;
+        }
+        Some(())
     }
 
     fn stop_hover(&self, state: &KylverState) -> Option<StopHover> {
@@ -79,17 +105,18 @@ impl Lease {
         hover.current(state).then_some(hover)
     }
 
-    fn poll(&mut self, state: &KylverState, executable: &TrustedExecutable) -> bool {
-        if self.current(state)
-            && self
-                .peer
-                .as_mut()
-                .is_none_or(|peer| quiet(peer, executable))
-        {
-            return true;
+    fn observe(&mut self, state: &KylverState, executable: &TrustedExecutable) -> Option<()> {
+        self.validate(state)?;
+        let Some(peer) = &mut self.peer else {
+            return Some(());
+        };
+        match &mut self.updates {
+            None => quiet(peer, executable).then_some(()),
+            Some((_, reads)) => {
+                executable.authenticates(&*peer).then_some(())?;
+                reads.poll(peer, self.projection.scene)
+            }
         }
-        self.revoke();
-        false
     }
 
     pub(super) fn revoke(&mut self) {
@@ -102,7 +129,11 @@ impl Lease {
 impl Channel {
     pub(super) fn poll_window(&mut self, state: &KylverState, executable: &TrustedExecutable) {
         self.stop_hover.take_if(|hover| !hover.current(state));
-        if let Some(lease) = self.window.take_if(|lease| !lease.poll(state, executable)) {
+        if let Some(mut lease) = self
+            .window
+            .take_if(|lease| lease.observe(state, executable).is_none())
+        {
+            lease.revoke();
             self.stop_hover = lease.stop_hover(state);
         }
     }
@@ -121,6 +152,7 @@ impl Channel {
                 deadline,
                 peer: None,
                 receipt: None,
+                updates: None,
             });
         }
     }
@@ -139,7 +171,7 @@ impl Channel {
             send(&mut peer, Event::Revoked);
             return;
         };
-        if !quiet(&mut peer, executable) || !lease.current(state) {
+        if !quiet(&mut peer, executable) || lease.validate(state).is_none() {
             send(&mut peer, Event::Revoked);
             return;
         }
