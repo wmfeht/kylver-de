@@ -133,14 +133,7 @@ impl Isolated {
         s: &CompositorSnapshot,
         cmd: &DesktopAction,
     ) -> Result<ControlRequest, Code> {
-        let resolve = |target: &str| {
-            s.outputs
-                .iter()
-                .enumerate()
-                .find(|(index, _)| self.output(*index) == target)
-                .map(|(_, o)| o.name.clone())
-                .ok_or(Code::StaleTarget)
-        };
+        let resolve = |target: &str| self.topology.resolve(&self.id, target, &s.outputs);
         Ok(match cmd {
             DesktopAction::SetLayout { layout, output } => {
                 if !matches!(

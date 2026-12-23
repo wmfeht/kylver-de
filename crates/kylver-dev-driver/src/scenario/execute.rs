@@ -24,7 +24,16 @@ pub(super) fn headless(run: &Run) -> Result<()> {
     let (mut host, _) = Isolated::open(hello, run.clients, vec![], None).map_err(|code| {
         anyhow::anyhow!("{}:1 failed to start headless host ({code:?})", run.name())
     })?;
-    run_steps(run, |op, args, deadline| {
+    run_steps(run, |request| {
+        let (op, args, deadline) = match request {
+            Request::Command(op, args, deadline) => (op, args, deadline),
+            Request::Hotplug(connected) => {
+                return host
+                    .hotplug_output(connected)
+                    .map(|()| Value::Null)
+                    .map_err(|code| anyhow::anyhow!("output hotplug refused ({code:?})"));
+            }
+        };
         match (op, deadline) {
             (Operation::DesktopSnapshot, Some(end)) => host.observation_before(end),
             (Operation::UiWait, Some(end)) => {
@@ -36,12 +45,14 @@ pub(super) fn headless(run: &Run) -> Result<()> {
     })
 }
 
-type Route<'a> = dyn FnMut(Operation, Value, Option<Instant>) -> Result<Value> + 'a;
+enum Request {
+    Command(Operation, Value, Option<Instant>),
+    Hotplug(bool),
+}
 
-fn run_steps(
-    run: &Run,
-    mut route: impl FnMut(Operation, Value, Option<Instant>) -> Result<Value>,
-) -> Result<()> {
+type Route<'a> = dyn FnMut(Request) -> Result<Value> + 'a;
+
+fn run_steps(run: &Run, mut route: impl FnMut(Request) -> Result<Value>) -> Result<()> {
     let mut bindings = Bindings::default();
     let mut closing = Vec::new();
     let mut failures = Vec::new();
@@ -63,11 +74,11 @@ fn run_steps(
 }
 
 fn snapshot(route: &mut Route<'_>, deadline: Option<Instant>) -> Result<Scene> {
-    Ok(serde_json::from_value(route(
+    Ok(serde_json::from_value(route(Request::Command(
         Operation::DesktopSnapshot,
         json!({}),
         deadline,
-    )?)?)
+    ))?)?)
 }
 
 fn dispatch(
@@ -100,6 +111,7 @@ fn dispatch(
             }
             manage(route, Operation::DesktopManage, line, args)
         }
+        Step::Fault { fault } => route(Request::Hotplug(fault.hotplug_output)).map(|_| ()),
         Step::Settle { settle } => {
             settle_scene(route, closing, settle.timeout_ms)?;
             closing.clear();
@@ -134,7 +146,8 @@ fn settle_scene(route: &mut Route<'_>, closing: &[String], timeout_ms: u64) -> R
         }
     }
     let args = json!({"until":{"settled":true},"timeout_ms":timeout_ms});
-    let scene: Scene = serde_json::from_value(route(Operation::UiWait, args, deadline)?)?;
+    let scene: Scene =
+        serde_json::from_value(route(Request::Command(Operation::UiWait, args, deadline))?)?;
     ensure!(
         scene.settled() && !scene.contains_any(closing),
         "desktop still moving"
@@ -144,7 +157,7 @@ fn settle_scene(route: &mut Route<'_>, closing: &[String], timeout_ms: u64) -> R
 
 fn manage(route: &mut Route<'_>, op: Operation, line: usize, mut args: Value) -> Result<()> {
     args["request_id"] = json!(format!("line-{line}"));
-    let result = route(op, args, None)?;
+    let result = route(Request::Command(op, args, None))?;
     ensure!(
         result["status"] == "accepted" && result["delivered"] == true,
         "{op:?} delivery unconfirmed"
@@ -157,6 +170,16 @@ mod tests {
     use super::*;
     use crate::scenario::headless;
 
+    fn commands(
+        run: &Run,
+        mut route: impl FnMut(Operation, Value, Option<Instant>) -> Result<Value>,
+    ) -> Result<()> {
+        run_steps(run, |request| match request {
+            Request::Command(op, args, deadline) => route(op, args, deadline),
+            Request::Hotplug(_) => panic!("unexpected hotplug"),
+        })
+    }
+
     fn scenario(steps: &str) -> Run {
         let header = r#"{"version":1,"scenario":"tiles","host":"isolated","backend":"headless"}"#;
         headless::parse(&format!("{header}\n{steps}"))
@@ -166,7 +189,7 @@ mod tests {
 
     fn scene() -> Value {
         json!({
-            "outputs":[{"ref":"o1","active_workspace":1,"active_layout":"kylver.master"}],
+            "outputs":[{"ref":"o1","active_workspace":1,"active_layout":"kylver.master","bounds_logical":[0,0,1440,900],"scale_120":120,"transform":0}],
             "windows":[
                 {"ref":"w1","app_id":"org.kylver.Fixture1","workspace":1,"focused":true,
                 "stashed":false,"floating":false,"settling":false,
@@ -186,7 +209,7 @@ mod tests {
 {"expect":{"settled":false},"message":"animation ended"}
 {"desktop":{"action":"overview.open"}}"#,
         );
-        let error = run_steps(&run, |op, _, _| {
+        let error = commands(&run, |op, _, _| {
             assert_eq!(op, Operation::DesktopSnapshot);
             Ok(scene())
         })
@@ -204,7 +227,7 @@ mod tests {
 {"desktop":{"action":"cycle_layout","output":"screen"}}"#,
         );
         let mut calls = 0;
-        let error = run_steps(&run, |op, args, _| {
+        let error = commands(&run, |op, args, _| {
             if op == Operation::DesktopSnapshot {
                 return Ok(scene());
             }
@@ -243,7 +266,7 @@ mod tests {
         ]
         .into_iter();
         let mut end = None;
-        run_steps(&run, |op, args, deadline| {
+        commands(&run, |op, args, deadline| {
             let (expected, bounded, reply) = replies.next().expect("unexpected operation");
             assert_eq!((op, deadline.is_some()), (expected, bounded));
             if let Some(deadline) = deadline {
@@ -267,7 +290,7 @@ mod tests {
 {"desktop":{"action":"overview.open"}}"#,
         );
         let mut closes = 0;
-        let error = run_steps(&run, |op, _, _| match op {
+        let error = commands(&run, |op, _, _| match op {
             Operation::DesktopSnapshot => Ok(scene()),
             Operation::WindowManage => {
                 closes += 1;
@@ -291,7 +314,7 @@ mod tests {
 {"expect":{"window":{"ref":"one","bounds_match":true}},"message":"moved"}
 {"expect":{"tiled_nonoverlap":true},"message":"overlap"}"#,
         );
-        run_steps(&run, |_, _, _| Ok(scene())).expect("touching edges");
+        commands(&run, |_, _, _| Ok(scene())).expect("touching edges");
         for (window, key, value) in [
             (0, "desired_bounds_logical", Value::Null),
             (0, "visual_bounds_logical", json!([0, 0, 0, 20])),
@@ -304,7 +327,7 @@ mod tests {
             let mut invalid = scene();
             invalid["windows"][window][key] = value;
             assert!(
-                run_steps(&run, |_, _, _| Ok(invalid.clone())).is_err(),
+                commands(&run, |_, _, _| Ok(invalid.clone())).is_err(),
                 "{key}"
             );
         }

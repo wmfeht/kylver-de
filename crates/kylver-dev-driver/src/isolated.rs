@@ -7,6 +7,7 @@ mod client;
 mod command;
 mod input;
 mod observation;
+pub(crate) mod output;
 mod recording;
 mod wait;
 
@@ -43,6 +44,7 @@ pub(crate) struct Isolated {
     socket: PathBuf,
     id: String,
     refs: observation::References,
+    topology: output::Topology,
     images: images::Store,
     grants: Vec<String>,
     dry_run: bool,
@@ -175,6 +177,7 @@ impl Isolated {
             virtual_ms: 0,
             id,
             refs: observation::References::default(),
+            topology: output::Topology::default(),
             images: images::Store::default(),
             child,
             recording: false,
@@ -328,9 +331,6 @@ impl Isolated {
 
     fn window(&mut self, id: u64) -> String {
         self.refs.window(&self.id, id)
-    }
-    fn output(&self, index: usize) -> String {
-        format!("o{}-{index}", self.id)
     }
 
     pub(crate) fn route(&mut self, op: Op, args: Value) -> Response {
