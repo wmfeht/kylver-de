@@ -27,6 +27,13 @@ pub struct ConsentBar {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct ConsentLauncher {
+    pub version: u32,
+    pub launcher: NonZeroU64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ConsentWindow {
     pub version: u32,
     pub focused_window: NonZeroU64,
@@ -50,6 +57,14 @@ fn named_client(fd: BorrowedFd<'_>) -> bool {
 pub fn send_consent(
     peer: impl AsFd,
     request: ConsentBar,
+    client: BorrowedFd<'_>,
+) -> io::Result<()> {
+    send_request(peer, request.version, request, client)
+}
+
+pub fn send_launcher_consent(
+    peer: impl AsFd,
+    request: ConsentLauncher,
     client: BorrowedFd<'_>,
 ) -> io::Result<()> {
     send_request(peer, request.version, request, client)

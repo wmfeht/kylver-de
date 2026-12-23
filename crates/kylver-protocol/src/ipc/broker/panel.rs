@@ -30,6 +30,13 @@ pub struct ObservedPanel {
     pub tree: PanelTree,
 }
 
+#[cfg(debug_assertions)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObservedLauncher {
+    pub launcher: ObservedPanel,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PanelTree {
@@ -55,6 +62,24 @@ pub struct PanelNode {
 }
 
 impl PanelTree {
+    #[cfg(debug_assertions)]
+    pub fn restrict_to_launcher(&mut self) {
+        self.nodes.retain_mut(|node| {
+            if node.name_status == NameStatus::Redacted
+                || !matches!(node.role.as_str(), "option" | "gridcell")
+            {
+                return false;
+            }
+            node.depth = 1;
+            node.name = None;
+            node.name_status = NameStatus::Missing;
+            node.actions.clear();
+            node.states.retain(|state| *state == ControlState::Selected);
+            node.states.dedup();
+            true
+        });
+    }
+
     pub fn validate(&self, scene: &PanelScene) -> Result<(), ErrorCode> {
         if scene.wl_surface_id != self.wl_surface_id
             || scene.last_frame_seq != Some(self.frame_seq)

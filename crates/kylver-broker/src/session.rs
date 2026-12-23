@@ -18,6 +18,8 @@ use crate::{journal, readiness};
 #[cfg(debug_assertions)]
 mod panel;
 #[cfg(debug_assertions)]
+use kylver_broker::consent::panel::PanelMode;
+#[cfg(debug_assertions)]
 mod window;
 
 static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
@@ -29,8 +31,8 @@ enum Demo {
     Disabled,
     Offered,
     Requested(String),
-    PanelOffered,
-    PanelRequested(String),
+    PanelOffered(PanelMode),
+    PanelRequested(String, PanelMode),
     PanelActive(Box<panel::Active>),
     WindowOffered,
     WindowRequested(String),
@@ -195,8 +197,8 @@ impl Session {
                 Demo::Offered if hello.request == ["audio.inspect"] => {
                     self.demo = Demo::Requested(session.clone());
                 }
-                Demo::PanelOffered if hello.request == ["inspect"] => {
-                    self.demo = Demo::PanelRequested(session.clone());
+                Demo::PanelOffered(mode) if hello.request == ["inspect"] => {
+                    self.demo = Demo::PanelRequested(session.clone(), mode);
                 }
                 Demo::WindowOffered if hello.request == ["inspect"] => {
                     self.demo = Demo::WindowRequested(session.clone());

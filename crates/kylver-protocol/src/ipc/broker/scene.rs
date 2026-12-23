@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize};
 mod consent;
 #[cfg(debug_assertions)]
 pub use consent::{
-    ConsentBar, ConsentWindow, ConsentWindowUpdates, receive_request, send_consent,
-    send_window_consent, send_window_updates_consent,
+    ConsentBar, ConsentLauncher, ConsentWindow, ConsentWindowUpdates, receive_request,
+    send_consent, send_launcher_consent, send_window_consent, send_window_updates_consent,
 };
 
 #[cfg(debug_assertions)]

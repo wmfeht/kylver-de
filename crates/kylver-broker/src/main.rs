@@ -40,6 +40,8 @@ fn main() -> Result<()> {
         #[cfg(debug_assertions)]
         [flag] if flag == "--demo-panel-inspection" => listen(Session::panel_demo),
         #[cfg(debug_assertions)]
+        [flag] if flag == "--demo-launcher-inspection" => listen(Session::launcher_demo),
+        #[cfg(debug_assertions)]
         [flag] if flag == "--demo-window-inspection" => listen(Session::window_demo),
         [flag] if flag == "--clear-journal" => journal::clear(),
         [flag] if flag == "--check-decisions" => decisions_config::check(None),
@@ -60,7 +62,7 @@ fn main() -> Result<()> {
             println!("{USAGE}");
             #[cfg(debug_assertions)]
             println!(
-                "       kylver-broker --demo-audio-inspection | --demo-panel-inspection | --demo-window-inspection"
+                "       kylver-broker --demo-audio-inspection | --demo-panel-inspection | --demo-launcher-inspection | --demo-window-inspection"
             );
             Ok(())
         }

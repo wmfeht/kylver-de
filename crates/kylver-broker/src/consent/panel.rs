@@ -19,6 +19,13 @@ use super::client::{Client, PROMPT_LIMIT, READ_WINDOW};
 use crate::panel::PanelInspection;
 use crate::references::References;
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum PanelMode {
+    #[default]
+    Bar,
+    Launcher,
+}
+
 pub struct PanelPrompt {
     pub scope: InspectPanel,
     pub shell_generation: u64,
@@ -135,9 +142,10 @@ pub struct PanelSession {
 }
 
 impl PanelSession {
-    pub async fn request_bar(
+    pub async fn request_panel(
         socket: &UnixStream,
         session: String,
+        mode: PanelMode,
         deadline: Instant,
     ) -> Option<Self> {
         use kylver_protocol::ipc::{broker::scene::path, default_socket_path};
@@ -146,10 +154,11 @@ impl PanelSession {
         let scene_path = path(&default_socket_path());
         let client = Client::pin(socket.try_clone().ok()?, session)?;
         let until = deadline.min(Instant::now() + PROMPT_LIMIT + Duration::from_secs(3));
-        let request = crate::scene::SceneWatch::consent_bar(
+        let request = crate::scene::SceneWatch::consent_panel(
             &scene_path,
             compositor,
             &client.socket,
+            mode,
             deadline,
         );
         let (watch, tree) = client.run(until, request).await.ok()??;
