@@ -11,12 +11,15 @@ use smithay::{
     input::pointer::{AxisFrame, ButtonEvent, MotionEvent},
     reexports::wayland_server::{Resource, protocol::wl_surface::WlSurface},
     utils::{Buffer, Logical, Point, Rectangle, SERIAL_COUNTER, Size},
-    wayland::compositor::{BufferAssignment, SurfaceAttributes, with_states},
+    wayland::{
+        compositor::{BufferAssignment, SurfaceAttributes, with_states},
+        viewporter::ViewportCachedState,
+    },
 };
 
 use super::{HeadlessControl, HeadlessHandle, LoopData};
 use crate::{
-    backend::scene::headless_surface_tree,
+    backend::scene::{HeadlessViewport, headless_surface_tree},
     focus::FocusTarget,
     state::{KylverState, window_geometry_offset},
 };
@@ -139,18 +142,31 @@ fn accepts(surface: &WlSurface, local: Position) -> Option<bool> {
         let BufferAssignment::NewBuffer(buf) = attrs.buffer.as_ref()? else {
             return None;
         };
-        Some(accepts_point(attrs, buffer_dimensions(buf)?, local))
+        let viewport = *states.cached_state.get::<ViewportCachedState>().current();
+        accepts_point(attrs, buffer_dimensions(buf)?, viewport, local)
     })
 }
 
-fn accepts_point(attrs: &SurfaceAttributes, size: Size<i32, Buffer>, local: Position) -> bool {
-    let logical = size.to_logical(attrs.buffer_scale, attrs.buffer_transform.into());
+fn accepts_point(
+    attrs: &SurfaceAttributes,
+    size: Size<i32, Buffer>,
+    viewport: ViewportCachedState,
+    local: Position,
+) -> Option<bool> {
+    let view = HeadlessViewport::new(
+        size,
+        attrs.buffer_scale,
+        attrs.buffer_transform.into(),
+        viewport,
+    )?;
     let point = local.to_i32_floor();
-    Rectangle::from_size(logical).contains(point)
-        && attrs
-            .input_region
-            .as_ref()
-            .is_none_or(|region| region.contains(point))
+    Some(
+        Rectangle::from_size(view.destination).contains(point)
+            && attrs
+                .input_region
+                .as_ref()
+                .is_none_or(|region| region.contains(point)),
+    )
 }
 
 pub(super) fn pointer_blocked(state: &KylverState) -> bool {
@@ -371,7 +387,15 @@ mod tests {
     fn headless_capture_scaled_child_does_not_intercept_parent_pixels() {
         let mut attrs = SurfaceAttributes::default();
         attrs.buffer_scale = 2;
-        let hit = |x, y| accepts_point(&attrs, (200, 100).into(), (x, y).into());
+        let hit = |x, y| {
+            accepts_point(
+                &attrs,
+                (200, 100).into(),
+                ViewportCachedState::default(),
+                (x, y).into(),
+            )
+            .expect("valid viewport")
+        };
         assert!(hit(99.5, 49.5));
         assert!(!hit(150.5, 25.5));
         assert!(!hit(100., 0.5));
@@ -389,11 +413,36 @@ mod tests {
                 Rectangle::new((2, 150).into(), (140, 60).into()),
             )],
         });
-        let hit = |x, y| accepts_point(&attrs, (200, 100).into(), (x, y).into());
+        let hit = |x, y| {
+            accepts_point(
+                &attrs,
+                (200, 100).into(),
+                ViewportCachedState::default(),
+                (x, y).into(),
+            )
+            .expect("valid viewport")
+        };
         assert!(hit(99.5, 199.5));
         assert!(!hit(100.5, 199.5));
         assert!(!hit(99.5, 200.5));
         assert!(!hit(1.5, 151.5));
         assert!(!hit(2.5, 149.5));
+    }
+
+    #[test]
+    fn headless_capture_stretched_child_accepts_only_destination_pixels() {
+        let attrs = SurfaceAttributes::default();
+        let viewport = ViewportCachedState {
+            src: Some(Rectangle::new((3., 0.).into(), (2., 3.).into())),
+            dst: Some((20, 1).into()),
+        };
+        let hit = |x, y| accepts_point(&attrs, (6, 4).into(), viewport, (x, y).into());
+        assert_eq!(hit(19.5, 0.5), Some(true));
+        assert_eq!(hit(20., 0.5), Some(false));
+        assert_eq!(hit(0.5, 1.), Some(false));
+        assert_eq!(
+            accepts_point(&attrs, (4, 4).into(), viewport, (0.5, 0.5).into()),
+            None
+        );
     }
 }
