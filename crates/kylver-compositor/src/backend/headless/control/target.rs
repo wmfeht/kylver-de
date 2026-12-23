@@ -10,7 +10,7 @@ use smithay::{
     utils::SERIAL_COUNTER,
 };
 
-use super::{HeadlessControl, HeadlessHandle, LoopData};
+use super::{HeadlessControl, HeadlessHandle, LoopData, RecordingFrame, click};
 use crate::{
     backend::scene::{HeadlessFrame, headless_frame},
     focus::FocusTarget,
@@ -35,6 +35,15 @@ impl HeadlessHandle {
             },
             "headless compositor exited during application lookup",
         )
+    }
+
+    pub fn recording_frame(&self, roots: &[u64]) -> anyhow::Result<RecordingFrame> {
+        let (reply, rx) = std::sync::mpsc::channel();
+        self.send_control(HeadlessControl::Record {
+            roots: roots.to_vec(),
+            reply,
+        })?;
+        Ok(rx.recv_timeout(std::time::Duration::from_secs(1))?)
     }
 
     pub fn capture_window(
@@ -128,7 +137,45 @@ fn keyboard_ready(state: &KylverState, window: WindowId) -> bool {
         && keyboard.modifier_state() == ModifiersState::default()
 }
 
+fn bound_roots(
+    roots: &[u64],
+    scene: &CompositorSnapshot,
+    slot: impl Fn(WindowId) -> Option<u8>,
+) -> bool {
+    (1..=3).contains(&roots.len())
+        && roots.len() == scene.windows.len()
+        && roots.iter().enumerate().all(|(i, &id)| {
+            !roots[..i].contains(&id)
+                && scene
+                    .windows
+                    .iter()
+                    .any(|w| w.id == id && w.modal_parent.is_none())
+                && (roots.len() == 1 || slot(WindowId(id)) == Some(i as u8 + 1))
+        })
+}
+
 impl LoopData {
+    pub(super) fn recording_frame(&self, roots: &[u64]) -> RecordingFrame {
+        let scene = self.state.compositor_snapshot();
+        if !bound_roots(roots, &scene, |window| self.application_slot(window, None)) {
+            return RecordingFrame::Unbound;
+        }
+        let Some(id) = scene.focused_window_id else {
+            return RecordingFrame::Blocked;
+        };
+        if !roots.contains(&id)
+            || scene.blocking_modal.is_some()
+            || scene.pointer_target == Some(SceneTarget::Protected)
+            || click::pointer_blocked(&self.state)
+        {
+            return RecordingFrame::Blocked;
+        }
+        match self.capture_window(WindowId(id), scene.structural_revision) {
+            Some((_, pixels)) => RecordingFrame::Pixels(pixels),
+            None => RecordingFrame::Blocked,
+        }
+    }
+
     fn window_client(&self, window: WindowId) -> Option<Client> {
         self.state.core.window(window)?;
         let toplevel = self.state.windows.get(&window)?.as_wayland()?;
@@ -260,6 +307,33 @@ impl LoopData {
 mod tests {
     use super::*;
     use kylver_protocol::ipc::{WindowSummary, XkbLayoutEntry};
+
+    #[test]
+    fn recording_requires_the_exact_root_set_and_original_slots() {
+        let mut scene = CompositorSnapshot::default();
+        let slot = |WindowId(id)| match id {
+            7 => Some(1),
+            9 => Some(2),
+            _ => None,
+        };
+        assert!(!bound_roots(&[], &scene, slot));
+        scene.windows.push(WindowSummary {
+            id: 9,
+            ..WindowSummary::default()
+        });
+        assert!(bound_roots(&[9], &scene, |_| None));
+        scene.windows.push(WindowSummary {
+            id: 7,
+            ..WindowSummary::default()
+        });
+        assert!(bound_roots(&[7, 9], &scene, slot));
+        assert!(!bound_roots(&[7, 9], &scene, |_| None));
+        for invalid in [&[7][..], &[7, 7], &[7, 10], &[9, 7], &[7, 9, 10, 11]] {
+            assert!(!bound_roots(invalid, &scene, slot));
+        }
+        scene.windows[0].modal_parent = Some(7);
+        assert!(!bound_roots(&[7, 9], &scene, slot));
+    }
 
     #[test]
     fn targeted_input_accepts_the_focused_dialog_but_no_other_blocker() {

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 
+mod recording;
+
 use std::{
     env,
     io::{self, Write},
@@ -30,6 +32,12 @@ struct Batch {
 #[serde(untagged, deny_unknown_fields)]
 enum Request {
     Keys(Batch),
+    Record {
+        record_windows: Vec<u64>,
+    },
+    StopRecording {
+        stop_recording: bool,
+    },
     Click {
         window: u64,
         revision: u64,
@@ -63,11 +71,19 @@ enum Request {
     },
 }
 
-fn launch() -> Result<HeadlessHandle> {
+fn launch() -> Result<(HeadlessHandle, Option<PathBuf>)> {
     let mut args = env::args_os()
         .skip(1)
         .map(PathBuf::from)
         .collect::<Vec<_>>();
+    let path = if args.len() >= 2 && args[args.len() - 2].as_os_str() == "--record" {
+        let path = args.pop().context("missing recording path")?;
+        ensure!(path.is_absolute(), "expected an absolute recording path");
+        args.pop();
+        Some(path)
+    } else {
+        None
+    };
     let spawn = if args.len() == 5 && args[4].as_os_str() == "virtual" {
         args.pop();
         spawn_headless_virtual
@@ -78,7 +94,7 @@ fn launch() -> Result<HeadlessHandle> {
         args.len() == 4 && args.iter().all(|a| a.is_absolute()),
         "expected absolute Wayland and control socket paths, layouts and workflows directories"
     );
-    spawn(CompositorConfig {
+    let host = spawn(CompositorConfig {
         backend: BackendKind::Headless,
         socket_name: Some(
             args[0]
@@ -90,14 +106,46 @@ fn launch() -> Result<HeadlessHandle> {
         layouts_dir: Some(args[2].clone()),
         workflows_dir: Some(args[3].clone()),
         ..CompositorConfig::default()
-    })
+    })?;
+    Ok((host, path))
 }
 
-fn serve(host: &HeadlessHandle) -> Result<()> {
+fn serve<'a>(
+    scope: &'a std::thread::Scope<'a, '_>,
+    host: &'a HeadlessHandle,
+    mut path: Option<PathBuf>,
+) -> Result<()> {
+    let mut recording = None;
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
     loop {
         let accepted = match read_frame::<Request>(&mut input, 4096) {
+            Ok(Some(Request::Record { record_windows })) => {
+                if let Some(destination) = path.as_ref()
+                    && let Ok(worker) =
+                        recording::Recording::start(scope, host, destination, record_windows)
+                {
+                    path = None;
+                    recording = Some(worker);
+                    write_frame(&mut output, &json!({"status":"recording"}), 128)?;
+                    continue;
+                }
+                Some(false)
+            }
+            Ok(Some(Request::StopRecording { stop_recording })) => {
+                if stop_recording
+                    && let Some(worker) = recording.take()
+                    && let Ok(frames) = worker.finish()
+                {
+                    write_frame(
+                        &mut output,
+                        &json!({"status":"recorded","frames":frames}),
+                        128,
+                    )?;
+                    continue;
+                }
+                Some(false)
+            }
             Ok(Some(Request::Advance { advance_ms })) => {
                 if let Some(ms) = host.advance_animations(advance_ms)? {
                     write_frame(
@@ -184,14 +232,39 @@ fn serve(host: &HeadlessHandle) -> Result<()> {
 }
 
 fn main() -> Result<()> {
-    let host = launch()?;
-    serve(&host)?;
+    let (host, path) = launch()?;
+    std::thread::scope(|scope| serve(scope, &host, path))?;
     host.stop()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recordings_accept_ids_and_stop_only() {
+        let decode = serde_json::from_value::<Request>;
+        assert!(matches!(
+            decode(json!({"record_windows":[1,2]})),
+            Ok(Request::Record { .. })
+        ));
+        assert!(matches!(
+            decode(json!({"stop_recording":true})),
+            Ok(Request::StopRecording {
+                stop_recording: true
+            })
+        ));
+        for invalid in [
+            json!({"record_windows":[1],"path":"leak.mp4"}),
+            json!({"record_windows":["3"]}),
+            json!({"record_windows":[-1]}),
+            json!({"record_windows":[1],"stop_recording":true}),
+            json!({"stop_recording":1}),
+            json!({"stop_recording":true,"path":"video.mp4"}),
+        ] {
+            assert!(decode(invalid).is_err());
+        }
+    }
 
     #[test]
     fn application_slot_requires_a_window_id_only() {
