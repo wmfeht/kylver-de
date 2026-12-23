@@ -509,3 +509,13 @@ exec python3 scripts/demo-strata.py "$@"
 description = "Collect private Strata QA traces and screenshots (--video adds a checkpoint reel)"
 raw_args = true
 run = "python3 -I -B scripts/qa-strata.py"
+
+[tasks.demo-desktop]
+description = "Verify focus and input across Strata, Firefox and Settings on a private desktop"
+raw_args = true
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+cargo build --workspace --all-features --bin kylver-test-host --bin kylver-dev-driver --bin kylver-settings
+exec python3 -I -B scripts/demo-desktop.py "$@"
+'''
