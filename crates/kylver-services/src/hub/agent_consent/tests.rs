@@ -108,7 +108,9 @@ fn agent_consent_panel_requires_a_named_connection_and_live_caller_before_approv
     assert!(ConsentPrompt::panel_for_client(&socket, "DP-1").is_none());
     let make_prompt = |deadline| {
         let panel = PanelClient {
-            output: "DP-1".to_owned(),
+            purpose: ConsentPurpose::StatusBar {
+                output: "DP-1".to_owned(),
+            },
             peer: Peer::client(&socket).expect("peer"),
             socket: socket.try_clone().expect("socket"),
             deadline,

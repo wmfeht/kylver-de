@@ -11,6 +11,7 @@ use tokio::sync::oneshot::{Receiver, error::TryRecvError};
 use super::{HostRuntime, HostTransport, OutputInfo, ShellAction, SurfaceKey, observation};
 use crate::luau_host::LUAU_MODAL_SURFACE_ID;
 use crate::surface::PanelRole;
+use crate::wayland::InspectionTarget;
 
 pub(super) struct PanelConsent {
     surface: SurfaceKey,
@@ -75,6 +76,7 @@ impl<T: HostTransport> HostRuntime<T> {
 
     pub(super) fn request_panel_consent(
         &mut self,
+        target: InspectionTarget,
         surface: SurfaceKey,
         client: OwnedFd,
         decision: OwnedFd,
@@ -86,8 +88,12 @@ impl<T: HostTransport> HostRuntime<T> {
         let Some(output) = self.bar_output(&surface).cloned() else {
             return;
         };
-        let Some((prompt, answer)) =
-            ConsentPrompt::panel_for_client(&UnixStream::from(client), &output.connector_name)
+        let request = match target {
+            InspectionTarget::StatusBar => ConsentPrompt::panel_for_client,
+            #[cfg(debug_assertions)]
+            InspectionTarget::FocusedWindow => ConsentPrompt::window_for_client,
+        };
+        let Some((prompt, answer)) = request(&UnixStream::from(client), &output.connector_name)
         else {
             return;
         };

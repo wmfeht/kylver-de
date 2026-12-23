@@ -24,7 +24,7 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug)]
 struct PanelClient {
-    output: String,
+    purpose: ConsentPurpose,
     socket: UnixStream,
     peer: Peer,
     deadline: Instant,
@@ -36,10 +36,16 @@ impl PanelClient {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum ConsentPurpose {
     Audio,
-    StatusBar { output: String },
+    StatusBar {
+        output: String,
+    },
+    #[cfg(debug_assertions)]
+    FocusedWindow {
+        output: String,
+    },
 }
 
 impl ConsentPurpose {
@@ -47,6 +53,8 @@ impl ConsentPurpose {
         match self {
             Self::Audio => TTL,
             Self::StatusBar { .. } => PANEL_TTL,
+            #[cfg(debug_assertions)]
+            Self::FocusedWindow { .. } => PANEL_TTL,
         }
     }
 }
@@ -68,6 +76,26 @@ impl ConsentPrompt {
         socket: &UnixStream,
         output: &str,
     ) -> Option<(Self, oneshot::Receiver<bool>)> {
+        Self::for_output(socket, output, |output| ConsentPurpose::StatusBar {
+            output,
+        })
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn window_for_client(
+        socket: &UnixStream,
+        output: &str,
+    ) -> Option<(Self, oneshot::Receiver<bool>)> {
+        Self::for_output(socket, output, |output| ConsentPurpose::FocusedWindow {
+            output,
+        })
+    }
+
+    fn for_output(
+        socket: &UnixStream,
+        output: &str,
+        purpose: impl FnOnce(String) -> ConsentPurpose,
+    ) -> Option<(Self, oneshot::Receiver<bool>)> {
         if !(1..=32).contains(&output.len())
             || !output.as_bytes()[0].is_ascii_alphanumeric()
             || !output
@@ -80,7 +108,7 @@ impl ConsentPrompt {
         let peer = Peer::client(socket)?;
         let caller = peer.label()?;
         let panel = PanelClient {
-            output: output.to_owned(),
+            purpose: purpose(output.to_owned()),
             socket: socket.try_clone().ok()?,
             peer,
             deadline: Instant::now() + PANEL_TTL,
@@ -111,9 +139,7 @@ impl ConsentPrompt {
     }
     pub fn purpose(&self) -> ConsentPurpose {
         match &self.panel {
-            Some(panel) => ConsentPurpose::StatusBar {
-                output: panel.output.clone(),
-            },
+            Some(panel) => panel.purpose.clone(),
             None => ConsentPurpose::Audio,
         }
     }

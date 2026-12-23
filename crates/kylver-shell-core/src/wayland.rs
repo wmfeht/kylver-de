@@ -50,7 +50,7 @@ mod text_input;
 
 pub use axis::{PointerAxisState, WHEEL_DETENT_POINTS};
 pub use client::{WaylandClientError, WaylandShellClient};
-pub use events::{TrackedTouchEvent, WaylandEvent};
+pub use events::{InspectionTarget, TrackedTouchEvent, WaylandEvent};
 use keyboard::XkbState;
 pub use keyboard::{KeyRepeatInfo, translate_xkb_key};
 pub use pointer::translate_linux_button;
@@ -637,7 +637,29 @@ impl Dispatch<KylverShellManagerV1, ()> for WaylandShellState {
                 client,
                 decision,
             } => {
-                state.panel_consent(manager, conn, wl_surface_id, client, decision);
+                state.panel_consent(
+                    manager,
+                    conn,
+                    wl_surface_id,
+                    InspectionTarget::StatusBar,
+                    client,
+                    decision,
+                );
+            }
+            #[cfg(debug_assertions)]
+            kylver_shell_manager_v1::Event::RequestWindowConsent {
+                wl_surface_id,
+                client,
+                decision,
+            } => {
+                state.panel_consent(
+                    manager,
+                    conn,
+                    wl_surface_id,
+                    InspectionTarget::FocusedWindow,
+                    client,
+                    decision,
+                );
             }
             event => {
                 if let Some(event) = manager::manager_event(manager, event) {

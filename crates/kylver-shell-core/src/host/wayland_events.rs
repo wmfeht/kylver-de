@@ -25,6 +25,7 @@ impl<T: HostTransport> HostRuntime<T> {
         use WaylandEvent::*;
         match event {
             PanelConsent {
+                target,
                 surface_id,
                 client,
                 decision,
@@ -35,6 +36,7 @@ impl<T: HostTransport> HostRuntime<T> {
                     std::sync::Arc::try_unwrap(decision),
                 ) {
                     self.request_panel_consent(
+                        target,
                         SurfaceKey::Wayland(surface_id),
                         client,
                         decision,
