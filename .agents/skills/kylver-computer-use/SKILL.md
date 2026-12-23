@@ -42,7 +42,7 @@ A window or frame change restarts the interval. Use a positive `stable_ms` below
 
 The operator selects the primary Wayland executable at startup using `--isolated --app-exec /absolute/path` with repeatable `--app-arg`, or the `--app zenity` preset. To run the self-checking examples from the checkout, use `mise run demo-strata` for a trace and five screenshots, `mise run demo-strata -- --show` for an FFplay preview, or `mise run test-firefox` for a local form and pointer gestures with a temporary browser profile.
 
-Run `mise run demo-desktop` to check Strata, Firefox and Settings on one private display. Open `trace.jsonl` at the printed path to check focus transfers and dry-run refusals. Five PNGs beside the trace show the Strata preview and Firefox form workflow.
+Run `mise run demo-desktop` to check Strata, Firefox and Settings on one private display. Open `trace.jsonl` at the printed path to check focus transfers and dry-run refusals. Seven PNGs beside the trace show the Strata preview, Firefox form submission and Settings navigation.
 
 For continuous recording, add `--record` after `--` to `mise run demo-strata`, `mise run demo-desktop` or `mise run qa-strata`. Each run directory gets a silent `session.mp4`. Use `mise run qa-strata -- --desktop --record --video` to keep the checkpoint reel too. Only focused private application roots are recorded. Expect black frames during modal dialogs or blocked capture. These recordings grant no access to a live session.
 
@@ -58,7 +58,7 @@ An application group can have one verified direct modal. In a fresh snapshot, ma
 
 Run `mise run test-zenity` to check this with a real GTK4 fixture. Alongside Zenity and Bubblewrap, the suite requires `/usr/bin/python3` with `gi` and GTK 4.0 bindings.
 
-For Settings, use a debug build with `private-qa`. The isolated driver enables 1× CPU-rendered Rune frames via `wl_shm`. Check the visible page with a fresh screenshot after each click. AT-SPI discovery may be unavailable.
+For Settings, use a debug build with `private-qa`. The isolated driver enables 1× CPU-rendered Rune frames via `wl_shm` and read-only Rune discovery on the private AT-SPI bus. To check navigation from Appearance, click the unique **Bar** button mark from the current capture. Verify the **Edge position** label and a changed screenshot. The sidebar button remains visible across pages. Leave configuration values unchanged.
 
 For Strata, use the focused window reference to check the Projects row and save a capture.
 

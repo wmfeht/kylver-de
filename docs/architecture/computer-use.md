@@ -180,7 +180,7 @@ mise run qa-strata -- --desktop --video --record
 mise run qa-strata -- --video --strata /absolute/path/to/strata --output-dir /path/to/runs
 ```
 
-Add `--desktop` to run the [shared desktop demo](#switch-between-private-applications) as a fourth case. This requires `/usr/bin/firefox` and builds Settings. Five more screenshots show Strata and Firefox. The trace records Settings focus and keyboard ownership.
+Add `--desktop` to run the [shared desktop demo](#switch-between-private-applications) as a fourth case. This requires `/usr/bin/firefox` and builds Settings. The seven additional screenshots cover all three applications. With `--desktop --video`, the reel shows 20 checkpoints over 40 seconds.
 
 The runner prints the owner-only `strata-qa-*` directory. Read `summary.txt` or parse `report.json` for the case logs, PNGs, JSONL trace lines for actions and refusal codes, and a command to rerun the same cases in fresh sessions. The runner stops at the first failure and retains partial evidence. With `--video`, FFmpeg creates `checkpoints.mp4` showing each saved screenshot for two seconds. The reel omits activity between captures. Use trace timestamps for timing.
 
@@ -222,9 +222,11 @@ The application runs in Bubblewrap with a disposable home, private Wayland displ
 
 Run `mise run demo-desktop` with the [Strata prerequisites](#run-strata-on-a-private-display) and `/usr/bin/firefox`. The task builds the driver, test host and Settings. It prints the path to `trace.jsonl` in a private `desktop-demo-*` directory. Pass `--strata PATH` or `--output-dir PATH` after `--` to change the executable or output parent.
 
-The demo previews `Launch.txt`, submits the Firefox form, checks Settings focus and returns to Strata. Five PNGs show the Strata and Firefox results. The trace includes dry-run refusals for background input, incorrect expected focus, a capture from the other window and the closed browser reference. Check the trace for Settings focus and keyboard ownership.
+The demo previews `Launch.txt`, submits the Firefox form, opens the **Bar** page in Settings and returns to Strata. Seven PNGs sit beside the trace. Check the trace for focus and keyboard ownership changes and dry-run refusals for background input, incorrect expected focus, a capture from another window and the closed browser reference.
 
-For Settings screenshots and pointer input, use the debug `kylver-settings` build with `private-qa` enabled by the [workspace build](#run-the-regression-checks). Inside Bubblewrap the driver sets `KYLVER_PRIVATE_APP_QA=1`. This path publishes CPU-rendered Rune frames through `wl_shm` at 1×. A separate private run verified clicks from Displays through Appearance, Bar and Launcher and back to Displays. Verify each page with a fresh screenshot. AT-SPI discovery for Settings still needs verification.
+In Settings, the **Bar** button stays in the sidebar across pages. The demo starts on **Appearance**, [clicks the button’s mark](#send-pointer-gestures-to-a-private-window) from a fresh capture and verifies both the **Bar** and **Edge position** labels. It requires a new `frame_id` and leaves configuration values unchanged. Compare `05-settings.png` with `06-bar.png` to see the page change.
+
+Use the debug `kylver-settings` build with `private-qa` enabled by the [workspace build](#run-the-regression-checks). Inside Bubblewrap the driver sets `KYLVER_PRIVATE_APP_QA=1`. Settings publishes CPU-rendered Rune frames through `wl_shm` at 1×. The native Rune adapter requires both `AT_SPI_BUS_ADDRESS` and `DBUS_SESSION_BUS_ADDRESS` to point to the sandbox’s private AT-SPI socket. It exposes read-only controls, hides fully offscreen controls and limits names to 256 bytes. If discovery stays unavailable, stop before clicking.
 
 For an interactive session, add either or both companion flags to `--app-exec`. The preset `--app zenity` cannot take companion flags. The primary application keeps its arguments and sample files. `--with-firefox` opens a local form in `/usr/bin/firefox` with a fresh profile. `--with-settings` takes the absolute path to the Settings executable.
 
