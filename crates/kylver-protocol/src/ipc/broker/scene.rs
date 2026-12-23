@@ -9,8 +9,13 @@ use serde::{Deserialize, Serialize};
 #[cfg(debug_assertions)]
 mod consent;
 #[cfg(debug_assertions)]
-pub use consent::{ConsentBar, ConsentWindow, receive_request, send_consent, send_window_consent};
+pub use consent::{
+    ConsentBar, ConsentWindow, ConsentWindowUpdates, receive_request, send_consent,
+    send_window_consent, send_window_updates_consent,
+};
 
+#[cfg(debug_assertions)]
+pub const WINDOW_REFRESH: u8 = 1;
 pub const VERSION: u32 = 1;
 pub const FRAME_BYTES: usize = 512;
 pub const HANDSHAKE: Duration = Duration::from_secs(1);
@@ -95,6 +100,11 @@ pub enum Event {
     Panel(PanelScene),
     #[cfg(debug_assertions)]
     Window(WindowScene),
+    #[cfg(debug_assertions)]
+    WindowUpdate {
+        scene: WindowScene,
+        revision: u64,
+    },
     Presented {
         activity: NonZeroU64,
     },
@@ -143,7 +153,7 @@ mod tests {
             grant: NonZeroU64::MAX,
             window: u64::MAX,
         };
-        let event = Event::Window(WindowScene {
+        let scene = WindowScene {
             scope,
             structural_revision: u64::MAX,
             output_id: u64::MAX,
@@ -154,17 +164,25 @@ mod tests {
             keyboard_owner: false,
             pointer_target: false,
             blocking_modal: false,
-        });
+        };
+        for event in [
+            Event::Window(scene),
+            Event::WindowUpdate {
+                scene,
+                revision: u64::MAX,
+            },
+        ] {
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, &event, FRAME_BYTES).expect("bounded scene");
+            assert_eq!(
+                read_frame(&mut bytes.as_slice(), FRAME_BYTES).expect("decode"),
+                Some(event)
+            );
+            let mut extra = serde_json::to_value(event).expect("event");
+            extra["title"] = "private".into();
+            assert!(serde_json::from_value::<Event>(extra).is_err());
+        }
         let mut bytes = Vec::new();
-        write_frame(&mut bytes, &event, FRAME_BYTES).expect("bounded scene");
-        assert_eq!(
-            read_frame(&mut bytes.as_slice(), FRAME_BYTES).expect("decode"),
-            Some(event)
-        );
-        let mut extra = serde_json::to_value(event).expect("event");
-        extra["title"] = "private".into();
-        assert!(serde_json::from_value::<Event>(extra).is_err());
-        bytes.clear();
         write_frame(&mut bytes, &scope, FRAME_BYTES).expect("window");
         assert!(read_frame::<InspectPanel>(&mut bytes.as_slice(), FRAME_BYTES).is_err());
         let mixed = br#"{"version":1,"grant":1,"window":1,"panel":1}"#;
