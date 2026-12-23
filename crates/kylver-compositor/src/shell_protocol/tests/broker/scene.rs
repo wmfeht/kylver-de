@@ -8,6 +8,7 @@ mod consent;
 #[cfg(debug_assertions)]
 mod inspection;
 mod observation;
+mod routing;
 
 use std::io::{BufReader, ErrorKind, Read, Write};
 use std::time::Instant;

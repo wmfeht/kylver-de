@@ -99,6 +99,7 @@ impl Updates {
         let previous = before.last_frame_seq.ok_or(ErrorCode::Revoked)?;
         let expected = PanelScene {
             last_frame_seq: after.last_frame_seq,
+            routing: after.routing,
             ..before
         };
         if expected != after || !(1..=i32::MAX as u32).contains(&current.wrapping_sub(previous)) {

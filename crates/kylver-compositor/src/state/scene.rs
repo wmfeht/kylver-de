@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: MIT
 
 use kylver_core::{Action, WindowPose};
-use kylver_protocol::{ipc::SceneTarget, wayland::server::kylver_shell_manager_v1::PanelRole};
+use kylver_protocol::{
+    ipc::{SceneTarget, broker::scene::PanelRouting},
+    wayland::server::kylver_shell_manager_v1::PanelRole,
+};
 use smithay::wayland::seat::WaylandFocus;
 
 use super::KylverState;
-use crate::focus::FocusTarget;
+use crate::{focus::FocusTarget, shell_protocol::ShellPanelRecord};
 
 pub(super) fn logical_bounds(pose: &WindowPose) -> [i32; 4] {
     let width = (pose.rect.width * pose.scale).max(0.0);
@@ -59,11 +62,45 @@ impl KylverState {
         }
     }
 
+    fn overview_owns_keyboard(&self) -> bool {
+        self.core.is_overview_active() && !self.shell.is_capture_overlay_visible()
+    }
+
+    fn pointer_recipient(&self) -> Option<FocusTarget> {
+        if self.core.is_overview_active() {
+            self.surface_under_pointer().map(|(target, _)| target)
+        } else {
+            self.pointer.current_focus()
+        }
+    }
+
+    fn top_shell_modal(&self) -> Option<&ShellPanelRecord> {
+        self.shell
+            .visible_panels_front_to_back()
+            .into_iter()
+            .find(|p| p.role == PanelRole::Modal)
+    }
+
+    pub(crate) fn panel_routing(&self, panel: &ShellPanelRecord) -> Option<PanelRouting> {
+        if self.capture_blocked() || !panel.visible || panel.protection.blocked() {
+            return None;
+        }
+        let owns = |target| matches!(target, Some(FocusTarget::ShellPanel(surface)) if surface == panel.surface);
+        Some(PanelRouting {
+            keyboard_owner: !self.overview_owns_keyboard() && owns(self.keyboard.current_focus()),
+            pointer_target: owns(self.pointer_recipient()),
+            blocking_modal: panel.role == PanelRole::Modal
+                && self
+                    .top_shell_modal()
+                    .is_some_and(|modal| modal.id == panel.id),
+        })
+    }
+
     pub(super) fn keyboard_owner(&self) -> Option<SceneTarget> {
         if self.capture_blocked() {
             return None;
         }
-        if self.core.is_overview_active() && !self.shell.is_capture_overlay_visible() {
+        if self.overview_owns_keyboard() {
             return Some(SceneTarget::Overview);
         }
         self.seat_target(self.keyboard.current_focus()?)
@@ -73,26 +110,20 @@ impl KylverState {
         if self.capture_blocked() {
             return None;
         }
-        if self.core.is_overview_active() {
-            return Some(
-                self.surface_under_pointer()
-                    .and_then(|(target, _)| self.seat_target(target))
-                    .unwrap_or(SceneTarget::Overview),
-            );
-        }
-        self.seat_target(self.pointer.current_focus()?)
+        self.pointer_recipient()
+            .and_then(|target| self.seat_target(target))
+            .or_else(|| {
+                self.core
+                    .is_overview_active()
+                    .then_some(SceneTarget::Overview)
+            })
     }
 
     pub(super) fn blocking_modal(&self) -> Option<SceneTarget> {
         if self.capture_blocked() {
             return Some(SceneTarget::Protected);
         }
-        if let Some(panel) = self
-            .shell
-            .visible_panels_front_to_back()
-            .into_iter()
-            .find(|p| p.role == PanelRole::Modal)
-        {
+        if let Some(panel) = self.top_shell_modal() {
             return Some(SceneTarget::Panel {
                 panel_id: panel.panel_key.clone(),
             });

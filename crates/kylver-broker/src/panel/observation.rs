@@ -103,8 +103,6 @@ impl PanelInspection {
         selected: Selection,
         targets: Vec<String>,
     ) -> Result<(Reply, Option<Cursor>), ErrorCode> {
-        let [x, y] = self.scene.origin_logical;
-        let [w, h] = self.scene.size_logical;
         let snapshot = self.snapshots[0].unwrap_or(Cursor(self.cursor.0 + 1));
         let mut fields = match &selected {
             Selection::Found(index) => {
@@ -123,12 +121,8 @@ impl PanelInspection {
                 }
                 page
             }
-            Selection::Snapshot { unchanged: true } => {
-                json!({"cursor": snapshot, "unchanged": true})
-            }
-            Selection::Snapshot { unchanged: false } => json!({
-                "cursor": snapshot, "bounds_logical": [x,y,w,h], "scale_120": self.scene.scale_120,
-            }),
+            Selection::Unchanged => json!({"cursor": snapshot, "unchanged": true}),
+            Selection::Snapshot(controls) => self.snapshot_fields(snapshot, controls, &targets),
             Selection::Stable(ms) => json!({"stable_ms": ms}),
         };
         fields["surface"] = json!(self.surface);
@@ -148,7 +142,7 @@ impl PanelInspection {
                     self.cursor = page.cursor;
                 }
             }
-            Selection::Snapshot { .. } if self.snapshots[0].is_none() => {
+            Selection::Snapshot(_) if self.snapshots[0].is_none() => {
                 self.cursor = snapshot;
                 return Ok((reply, Some(snapshot)));
             }

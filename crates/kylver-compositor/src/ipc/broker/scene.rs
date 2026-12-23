@@ -29,6 +29,10 @@ fn inspectable_panel(state: &KylverState, id: PanelId) -> Option<&ShellPanelReco
         || panel.protection.blocked()
         || !panel.surface.is_alive()
         || !panel.resource.is_alive()
+        || state
+            .shell
+            .panels()
+            .any(|other| other.id != id && other.surface == panel.surface)
     {
         return None;
     }
@@ -68,8 +72,7 @@ impl Lease {
     }
 
     fn snapshot<'a>(&self, state: &'a KylverState) -> Option<(PanelScene, &'a ShellPanelRecord)> {
-        if state.capture_blocked()
-            || !state.shell.supports_protection()
+        if !state.shell.supports_protection()
             || state.shell.manager_connect_seq() != self.generation
             || state.structural_revision != self.revision
             || Instant::now() >= self.deadline
@@ -89,6 +92,7 @@ impl Lease {
             size_logical: [geometry.width, geometry.height],
             scale_120: panel.scale_120,
             last_frame_seq: panel.last_frame_seq,
+            routing: state.panel_routing(panel)?,
         };
         Some((scene, panel))
     }
@@ -231,10 +235,12 @@ impl Watch {
 
     fn snapshot<'a>(&self, state: &'a KylverState) -> Option<(PanelScene, &'a ShellPanelRecord)> {
         let (scene, panel) = self.lease.snapshot(state)?;
-        let baseline = PanelScene {
-            last_frame_seq: scene.last_frame_seq,
-            ..self.scene
-        };
+        let mut baseline = self.scene;
+        baseline.last_frame_seq = scene.last_frame_seq;
+        #[cfg(debug_assertions)]
+        if self.receipt.is_some() {
+            baseline.routing = scene.routing;
+        }
         if baseline != scene {
             return None;
         }
