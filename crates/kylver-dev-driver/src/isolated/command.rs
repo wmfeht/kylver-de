@@ -27,7 +27,11 @@ impl Isolated {
             "desktop_manage"
         })?;
         self.with_history(op, args, |session, args| {
-            match decode(Environment::Isolated, op, args)? {
+            let command = decode(Environment::Isolated, op, args)?;
+            if has_fields(args, &["observation", "until", "timeout_ms"]) {
+                return Err(Code::InvalidArgument);
+            }
+            match command {
                 Command::WindowManage(cmd) => session.dispatch(&cmd, Self::manage_window),
                 Command::DesktopManage(cmd) => session.dispatch(&cmd, Self::manage_desktop),
                 _ => Err(Code::InvalidArgument),
@@ -40,9 +44,6 @@ impl Isolated {
         cmd: &Mutation<T>,
         run: impl FnOnce(&mut Self, &CompositorSnapshot, &T, bool) -> Result<Delivery, Code>,
     ) -> Response {
-        if cmd.observation.is_some() || cmd.until.is_some() || cmd.timeout_ms.is_some() {
-            return Err(Code::InvalidArgument);
-        }
         match cmd.observe_after {
             After::None => {}
             After::Desktop => self.require("inspect")?,
