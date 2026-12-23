@@ -32,6 +32,13 @@ pub struct ConsentWindow {
     pub focused_window: NonZeroU64,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConsentWindowUpdates {
+    pub version: u32,
+    pub focused_window_updates: NonZeroU64,
+}
+
 fn named_client(fd: BorrowedFd<'_>) -> bool {
     sockopt::socket_type(fd) == Ok(SocketType::STREAM)
         && getsockname(fd)
@@ -51,6 +58,14 @@ pub fn send_consent(
 pub fn send_window_consent(
     peer: impl AsFd,
     request: ConsentWindow,
+    client: BorrowedFd<'_>,
+) -> io::Result<()> {
+    send_request(peer, request.version, request, client)
+}
+
+pub fn send_window_updates_consent(
+    peer: impl AsFd,
+    request: ConsentWindowUpdates,
     client: BorrowedFd<'_>,
 ) -> io::Result<()> {
     send_request(peer, request.version, request, client)
