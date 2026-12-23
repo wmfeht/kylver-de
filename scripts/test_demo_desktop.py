@@ -92,6 +92,42 @@ class DesktopTest(unittest.TestCase):
             self.demo.open_bar_settings()
         self.demo.capture.assert_not_called()
 
+    def test_checkpoint_numbers_follow_capture_order(self):
+        with patch.object(desktop.strata.Demo, "capture") as save:
+            for name in ["01-original.png", "02-editor.png", "03-renamed.png", "04-preview.png", "03-form.png"]:
+                self.demo.capture(name)
+        self.assertEqual([c.args[0] for c in save.call_args_list],
+                         ["01-original.png", "02-editor.png", "03-renamed.png", "04-preview.png", "05-form.png"])
+
+    def test_file_workflows_verify_the_restored_name_and_filesystem(self):
+        for op, name in [("rename", "Brief.txt"), ("create", "Report.txt")]:
+            with self.subTest(op=op):
+                steps = Mock()
+                self.demo.send = Mock(return_value=self.scene)
+                for method in [op, "visit_companions", "dismiss_preview", "wait", "capture", "verify_workspace"]:
+                    setattr(self.demo, method, getattr(steps, method))
+                getattr(steps, op).return_value = "files-capture"
+                self.demo.run_files(op)
+                preview = [call.dismiss_preview()] if op == "rename" else []
+                self.assertEqual(steps.mock_calls, [
+                    getattr(call, op)(), call.visit_companions("files-capture"), *preview,
+                    call.wait("Projects", "list item", name),
+                    call.capture("07-restored.png", annotate=desktop.strata.RAW_OVERLAY),
+                    call.verify_workspace(),
+                ])
+
+    def test_refuses_to_close_strata_if_keyboard_ownership_changed(self):
+        changed = dict(self.scene, keyboard_owner=dict(ref="browser"))
+        self.demo.send = Mock(side_effect=[self.scene, changed])
+        self.demo.create = Mock(return_value="files-capture")
+        self.demo.visit_companions = Mock()
+        self.demo.wait = Mock()
+        self.demo.capture = Mock()
+        self.demo.verify_workspace = Mock()
+        with self.assertRaisesRegex(RuntimeError, "Expected keyboard focus"):
+            self.demo.run_files("create")
+        self.demo.verify_workspace.assert_not_called()
+
     def test_successful_rehearsal_is_not_a_refusal(self):
         self.demo.send = Mock(return_value=dict(ok=True, status="rehearsed", delivered=False))
         with self.assertRaises(RuntimeError):
