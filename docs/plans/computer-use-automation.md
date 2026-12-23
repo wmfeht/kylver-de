@@ -2,7 +2,7 @@
 
 **Goal — full desktop control with the user's permission.** An agent should be able to find an application in the launcher or Overview, manage its windows across workspaces and outputs, inspect and capture an authorized surface, and interact with Wayland and XWayland applications. Bind accessibility objects to the granted window and guard keyboard and pointer delivery against focus changes, modals and physical takeover. Rune controls are the first test surfaces.
 
-**Next work — private desktop QA.** Extend window identity checks to nested dialogs, siblings and root replacements. Verify that old references and captures fail even when the new window looks identical. Expand capture and pointer tests across display scales and rotations. Production grants stay disabled.
+**Next work — private desktop QA.** Extend [headless scenarios](../architecture/computer-use.md#run-desktop-scenarios) to cover input and visual assertions. Exercise launcher navigation and explicit window moves between workspaces and outputs. Continue adopting the [typed request decoder](#live-inspection) in the CLI and development drivers. Production grants stay disabled.
 
 **Release evidence.** Group outstanding operator checks with release verification so development can continue unattended. The [static and changing bar rehearsals](../architecture/computer-use.md#verify-status-bar-stop-on-physical-displays) passed on DP-3 alone. The operator reported completing the synthetic Audio rehearsal on DRM. Multiple displays, per-display [Audio STOP receipts](../architecture/computer-use.md#check-an-audio-receipt) and a personal audio session still need verification.
 
@@ -14,12 +14,12 @@ The seven broad milestones cover six implementation areas and final release veri
 
 | Milestone | Working today | Remaining outcome |
 | --- | --- | --- |
-| [Development QA](#development-qa-and-daily-desktop-use) | Strata, Firefox and Settings share a private compositor. Private runs cover Settings discovery and navigation, a GTK dialog and optional recording. | Verify more window replacements, GPU-backed content and display changes. |
+| [Development QA](#development-qa-and-daily-desktop-use) | Strata, Firefox and Settings share a private compositor. Private tests cover nested GTK dialogs, transformed shared-memory buffers and virtual display reconnects. | Verify GPU-backed content, viewport changes and physical display transitions. |
 | [Live inspection](#live-inspection) | Private grants cover a bar, selected windows, launcher rows and synthetic Audio. | Complete broker integration and verify consent and revocation across physical displays and live services. |
 | [Semantic actions and window management](#semantic-actions-and-window-management) | Offline sliders and isolated window operations work. | Deliver authorized live changes once and report their observed outcomes. |
 | [Scoped capture](#scoped-capture) | Private windows support screenshots and numbered controls. | Authorize live frames, annotations and post-action screenshots. |
-| [Driver and scenario tooling](#driver-and-scenario-tasks) | Audio and Bluetooth scenarios run offline. | Validate private desktop scenarios before execution and check input, transitions and visual results. |
-| [Foreground input and application integration](#foreground-input-and-application-integration) | Groups bind one root per sandbox and allow one verified direct modal. Private Wayland clients support AT-SPI discovery, keyboard input and pointer gestures where available. | Bind controls to granted windows and release input immediately on interruption. |
+| [Driver and scenario tooling](#driver-and-scenario-tasks) | The runner preflights offline and isolated headless files. Headless checks cover window state, layout geometry, Overview, workspaces and virtual output replacement. | Extend scenarios to input, launcher navigation, visual assertions and nested rendering. |
+| [Foreground input and application integration](#foreground-input-and-application-integration) | Groups bind one root per sandbox and verify one chain of up to eight modal dialogs. Private Wayland clients support AT-SPI discovery, keyboard input and pointer gestures where available. | Bind controls to granted windows and release input immediately on interruption. |
 | [Release verification](#integration-and-verification) | The operator verified STOP in a nested session and on one physical display. | Verify isolation, physical takeover, targeting, privacy, third-party binding and the portal scope boundary across supported configurations. |
 
 The [MCP adapter, adaptive annotation ranking and external portal implementation](#separate-opt-ins) remain optional.
@@ -43,10 +43,12 @@ Run [`mise run test-zenity`](../architecture/computer-use.md#type-into-an-isolat
 - [x] **Strata evidence** — [Collect the three private runs](../architecture/computer-use.md#collect-strata-qa-evidence) with traces, timing, screenshots, control maps, the first failure and a rerun command. Optional video shows the saved checkpoints.
 - [x] **Shared application focus** — Run Strata, a temporary Firefox profile and Settings together. Bind one root per sandbox through dedicated Wayland listeners. Verify the Strata preview and Firefox submission, check Settings focus and reject dry runs targeting a background window or the closed browser.
 - [x] **Direct modal dialog** — [Bind one dialog](../architecture/computer-use.md#operate-a-private-modal-dialog) to its root in an application group. Block parent operations and reject stale references and captures when an identical dialog reopens.
-- [ ] **Additional windows** — Extend identity checks to nested dialogs, siblings and arbitrary root replacements. Keep ambiguous windows blocked and require fresh references and captures.
+- [x] **Nested dialogs and replacement refusal** — Verify each modal parent and allow input only to the innermost dialog in the chain. Block sibling dialogs and same-process root replacements. Require fresh references and captures after dismissal.
 - [x] **Private Settings frames** — Verify screenshots and pointer navigation on a 1× debug `private-qa` build with CPU-rendered Rune frames in `wl_shm`.
 - [x] **Settings controls** — In the [shared desktop demo](../architecture/computer-use.md#switch-between-private-applications), use the private Rune AT-SPI tree to identify the **Bar** button, click its mark and verify the **Edge position** label and a new frame in the second capture.
-- [ ] **Display coverage** — Cover GPU-backed content, mixed output scales, rotation and hotplug.
+- [x] **Shared-memory buffer transforms** — [Normalize capture and pointer bounds](../architecture/computer-use.md#capture-the-window) for integer scales and all eight Wayland buffer transforms. Verify stale frame refusal and input routing across a scaled child boundary.
+- [x] **Virtual display changes** — [Reconnect a simulated display](../../tests/scenarios/desktop/reconnect-output.jsonl) with independent workspaces, 1.5× scale and a quarter turn. Reject use of the old output alias for actions.
+- [ ] **Display coverage** — Exercise GPU-backed content, cropped and stretched viewports, and physical hotplug across mixed output scales and rotations.
 - [x] **Shared desktop evidence** — Include cross-application actions, refusal codes, seven desktop screenshots, the first failure and a rerun command with `mise run qa-strata -- --desktop`.
 - [x] **Fresh checkout** — An agent followed the [bundled instructions](../../.agents/skills/kylver-computer-use/SKILL.md) and verified all four private workflows without operator input.
 - [x] **Continuous video** — [Record focused private application roots](../architecture/computer-use.md#record-a-private-application-session) between checkpoints. Verify the encoded output and black frames when capture is blocked.
@@ -253,9 +255,13 @@ The live inspection, semantic action, capture and foreground input checks below 
 
 These tasks belong to `kylver-dev-driver` and its private fixtures. Keep each behavior in a separate file under `tests/scenarios/` and pair critical successes with a fault that makes the relevant assertion fail.
 
-- [ ] **Scenario preflight**
+- [x] **Offline and headless scenario preflight**
 
-  Extend `scenario.rs` beyond offline Audio and Bluetooth with isolated backend selection, theme, outputs, launcher pins and typed aliases for controls, windows and outputs. Validate command support per host before opening any socket. Reject live hosts, ticks on realtime clocks, wrong alias types and malformed final steps with zero effects. Run each selected variant on a fresh fixture.
+  [Validate all files](../architecture/computer-use.md#run-desktop-scenarios) before starting any fixture, including unselected variants. Reject live hosts, unsupported commands, malformed tails, invalid timing and mismatched window or output aliases. Give each selected variant its own fixture.
+
+- [ ] **Additional scenario options**
+
+  Add nested backend selection, themes, configurable output layouts, launcher pins and typed aliases for controls. Validate support for each option before starting a host.
 
 - [x] **Private headless windows and Overview**
 
@@ -263,7 +269,7 @@ These tasks belong to `kylver-dev-driver` and its private fixtures. Keep each be
 
 - [ ] **Private compositor hosts**
 
-  Add a private shell and broker, one or two outputs and a nested backend. Confine the parent display connection to the embedding process. Kill a child and verify cleanup without ambient fallback. Reject composited evidence on headless and presented evidence on both.
+  Add a private shell and broker and a nested backend. Extend the virtual dual-output checks to nested sessions. Confine the parent display connection to the embedding process. Kill a child and verify cleanup without ambient fallback. Reject composited evidence on headless and presented evidence on both.
 
 - [x] **Fixture startup and Bluetooth controls**
 
@@ -285,11 +291,11 @@ These tasks belong to `kylver-dev-driver` and its private fixtures. Keep each be
 
   The [clock guide](../architecture/computer-use.md#choose-the-clock) covers `hello.timing`, absolute virtual advances and bounded waits. `virtual` steps Kylver and Rune fixtures. `hybrid` steps compositor animation while external applications and their frame callbacks continue in real time. The live broker uses `realtime` and retains its zero-grant policy.
 
-  `{"op":"ui.wait","until":{"surface":"w4","stable_ms":150}}` uses the session's actual surface reference. A window or frame change restarts the quiet interval. Tests compare repeated virtual screenshots, reject stale targets and measure elapsed time for a real Zenity window under both supported clocks.
+  `{"op":"ui.wait","until":{"surface":"w4","stable_ms":150}}` uses the session's actual surface reference. For a visible application, wait for its first buffer within the same deadline before measuring stability. A window or frame change restarts the quiet interval. Tests cover virtual screenshots, stale targets, a withheld first buffer and elapsed time for Zenity under both supported clocks.
 
 - [x] **Operator-selected Wayland applications**
 
-  The [application launcher](../architecture/computer-use.md#operate-a-wayland-application) accepts an absolute executable and literal arguments at startup. Bubblewrap isolates the home directory, display, bus and network. The driver checks focus before input. In a group, it verifies each root against the security context of its own Wayland listener and checks that a direct modal shares the parent's Wayland connection. Tests cover file isolation, literal arguments and the separate Zenity submission path.
+  The [application launcher](../architecture/computer-use.md#operate-a-wayland-application) accepts an absolute executable and literal arguments at startup. Bubblewrap isolates the home directory, display, bus and network. The driver checks focus before input. In a group, it verifies each root against its Wayland listener's security context and checks that each modal shares its parent's Wayland connection. Tests cover file isolation, literal arguments and the separate Zenity submission path.
 
 - [x] **Application screenshots**
 
@@ -315,9 +321,13 @@ These tasks belong to `kylver-dev-driver` and its private fixtures. Keep each be
 
   After the input and control tasks, expose the existing `--check-views` launcher and Settings hosts to sessions and scenarios alongside ordinary Luau modals. Remove a preceding search result and inject pointer jitter. Verify search retains keyboard ownership and Enter focuses the selected window. Stage and reset HDR on a named display, checking focus, draft state and zero hardware writes.
 
-- [ ] **Desktop transitions**
+- [x] **Headless desktop transitions**
 
-  After private compositor hosts and scenario preflight, add `window`, `desktop` and `settle` commands for explicit workspace and output moves, layout cycling, Overview filtering and selection, and launcher navigation. Exercise all four layouts with bounded waits. Compare desired and visual bounds, decoration insets, exclusive zones, tiled overlap and hit targets. Hotplug an output, replace a surface and open a blocking dialog. Reject invalidated destinations and blocked actions.
+  Use `window`, `desktop`, `settle` and `expect` with typed aliases. Verify focus, floating, stash and restore, all four layouts, desired and visual bounds, tiled overlap, Overview filtering and selection, workspace switching and virtual display reconnects. After `close`, wait for disappearance and layout settlement under one deadline.
+
+- [ ] **Additional desktop transitions**
+
+  Move individual windows between workspaces and outputs, navigate the launcher and compare decoration insets, exclusive zones and hit targets. Exercise replacement surfaces and blocking dialogs in scenario files. Verify failures for invalidated destinations and blocked actions.
 
 - [ ] **Visual assertions**
 
@@ -407,7 +417,10 @@ The [operator guide](../architecture/computer-use.md) gives commands and example
 | Offline regression checks | Tests cover suppressed service updates, accessible controls, stable launcher selection, HDR draft and reset, invalid sequence tails and interruption on panel changes. An eight-step Audio replay with `preserve_timing` matched exactly. A deliberately mismatched `delay_reply` trace diverged on line 5. Invalid timing was refused. | Replay of arbitrary recorded sessions. |
 | Images | Matched PNG bytes for inline, file and handle delivery. Verified native zoom, bounded replies, lease cleanup on disconnect, stale marks and duplicate activation. | Live frame correlation, capture revocation in flight and recovery after a whole-process crash. |
 | Numbered tags | The protocol tests in `mise run test` verified the wire format for visible and omitted tags with and without a strip. | Reuse and verify placement on live captures. |
-| Wayland | `mise run test -- -- isolated_` covers headless Overview filtering, directional selection with window references, explicit focus, settling after four layout changes, workspace switching, stashed focus refusal, close and duplicate delivery. Scene tests cover modal changes, popup geometry and buffer transitions. | Nested rendering, multiple outputs, hotplug and physical presentation checks. |
+| Wayland | `mise run test -- -- isolated_` covers headless Overview filtering, directional selection with window references, explicit focus, settling after four layout changes, workspace switching, stashed focus refusal, close and duplicate delivery. Scene tests cover modal changes, popup geometry and buffer transitions. | Nested rendering and physical multi-output presentation checks. |
+| Desktop scenarios | `mise run test-scenarios` passed 13 variants including seven offline cases. The six headless runs verified layout bounds, Overview filtering, floating window restoration, workspace switching with virtual and realtime clocks, and output reconnects. | Interactive applications, pixel assertions and nested rendering in scenario files. |
+| Virtual display | The simulated 1920 × 1080 secondary output reported logical bounds `[1440,0,720,1280]`, `scale_120` of 180 and `transform` of 1. The primary stayed on workspace 1 when the secondary switched to 2. After reconnect, the old reference stayed absent and a new one selected the Dwindle layout. | Physical scanout, mixed-scale pointer routing and hardware hotplug. |
+| Buffer coordinates | All 55 `mise run test-compositor` tests passed. A rotated Wayland surface accepted a click along its long edge and a scaled child received clicks only inside its logical bounds. Stale captures failed after a transform change. | GPU buffers and viewport cropping or stretching. |
 | Timing | `mise run test -- -- session_clock` covers repeatable virtual steps and screenshots. `mise run test-zenity` covers virtual compositor stepping and 150 ms of window stability in hybrid and realtime sessions. | More hover and timing regressions across backends. |
 | Private Wayland applications | `mise run test-zenity` checked submission, discovery and capture. `mise run test-firefox` confirmed the saved title and visible result. `mise run demo-strata` entered Projects, previewed Launch.txt and returned to Demo. | GPU buffers, additional scale and transform combinations, independent windows in one application, input and capture on XWayland. |
 | Application overlays and clicks | `mise run demo-strata -- --overlays` compares full and filtered overlays on one committed frame, refuses a superseded capture and a filtered-out mark, then checks the preview text after a mark click. `mise run test-zenity` checks real AT-SPI bounds and annotations. `mise run test-firefox` verifies the submission result and stale capture refusals. | Semantic activation and live binding. |
@@ -416,8 +429,9 @@ The [operator guide](../architecture/computer-use.md) gives commands and example
 | Strata evidence | `mise run qa-strata -- --video` passed the overlay, rename and creation cases. The 26-second video showed 13 checkpoints. | Checkpoints omit activity between screenshots. |
 | Private recording | A direct driver run with Strata produced 30 H.264 frames at 960 × 540 and 10 fps. | Only focused bound roots are eligible. Modal dialogs and blocked frames appear black. |
 | Fresh checkout | At `eb0d90e0`, an agent ran `mise run qa-strata -- --desktop --video` with installed dependencies and a dedicated build cache. All 18 PNGs matched the traces. Both filesystem checks passed and Firefox saved `Wayland 42!`. The driver refused two overlay and seven shared desktop dry runs. The 36-second reel showed all 18 checkpoints. | Settings coverage was limited to focus and keyboard ownership. |
-| Matching window titles | `mise run test-zenity` distinguished two identically titled dialogs in separate sandboxes through AT-SPI. The driver blocked a click on the background window’s capture, rejected it after a new capture and refused input to a replacement window. | Arbitrary root replacements. |
-| Same-process modal | All 16 `mise run test-zenity` tests and 52 headless Wayland checks passed. The GTK4 fixture blocked parent requests, accepted a dialog click and text, reported `Confirmed 42` and rejected the old reference and capture after reopening. The compositor refused a cross-client parent in the same sandbox. | One direct modal in a group. Dialog accessibility and annotations remain ambiguous. |
+| Matching window titles | `mise run test-zenity` distinguished two identically titled dialogs in separate sandboxes through AT-SPI. The driver blocked a click on the background window’s capture, rejected it after a new capture and refused input to a replacement window. | Binding a newly authorized replacement root. |
+| Same-process modal | The initial 16 `mise run test-zenity` tests and 52 headless Wayland checks passed. The GTK4 fixture blocked parent requests, accepted a dialog click and text, reported `Confirmed 42` and rejected the old reference and capture after reopening. The compositor refused a cross-client parent in the same sandbox. | See the nested tests below. |
+| Nested dialogs and startup | All 20 `mise run test-zenity` tests passed. GTK4 exercised two nested dialogs, reopening with fresh references, parent recovery, sibling ambiguity and replacement of the original root. A withheld first buffer caused a timeout and capture stayed blocked. | Dialog AT-SPI inspection and annotation remain ambiguous. |
 | Shared desktop | `mise run demo-desktop` verified focus across three applications and rejected dry runs using a background window, the wrong expected focus, a stale capture or a closed browser reference. Five screenshots and a trace recorded the run, including the Strata preview and Firefox submission. | This run checked Settings focus and keyboard ownership only. |
 | Private Settings | A separate 1× debug run captured the 1416 × 876 Settings window and used four clicks to navigate from Displays through Appearance, Bar and Launcher and back to Displays. | CPU-rendered shared memory only. |
 | Shared Settings navigation | `mise run qa-strata -- --desktop --record --video` captured Settings before and after a click on the **Bar** mark. The private AT-SPI tree exposed **Edge position** on the destination page. All 20 PNGs matched the traces, including seven from the shared desktop. The driver refused seven desktop dry runs. All four session recordings decoded successfully. | Settings navigation used private pointer input. Live access and semantic actions for Settings remain closed. |

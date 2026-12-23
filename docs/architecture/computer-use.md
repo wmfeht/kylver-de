@@ -30,7 +30,45 @@ The [Audio scenario](../../tests/scenarios/audio/mute-preserves-volume.jsonl) cl
 
 The [Bluetooth scenario](../../tests/scenarios/bluetooth/dismiss.jsonl) dismisses the panel at four widths. If a control's center is covered, the driver checks up to 49 points in its visible bounds. It refuses the click if it cannot verify a hit. The same key, path and point must still match at press and release.
 
-The runner validates each scenario before executing it. On failure, inspect `failure.json` under `target/scenario-failures/` for the expected and actual state, last recipient and crop coordinates. Compare `crop.png` with `surface.png` in the same directory. The view checks exercise launcher selection through result removal and pointer movement, then stage and reset HDR for a fixture display with an in-memory Settings host.
+On an offline scenario failure, inspect `failure.json` under `target/scenario-failures/` for the expected and actual state, last recipient and crop coordinates. Compare `crop.png` with `surface.png` in the same directory. The separate `--check-views` checks exercise launcher selection through result removal and pointer movement, then stage and reset HDR for a fixture display with an in-memory Settings host.
+
+### Run desktop scenarios
+
+`mise run test-scenarios` builds the private binaries and runs every checked-in JSONL scenario. To list the headless desktop variants or run just one, pass the files after `--`.
+
+```sh
+mise run test-scenarios -- --list tests/scenarios/desktop/*.jsonl
+mise run test-scenarios -- --select switch-workspace/virtual tests/scenarios/desktop/*.jsonl
+```
+
+The runner validates all supplied files and variants before starting a fixture, including unselected variants. `--list` starts no fixture. Each selected variant gets a fresh desktop. Keep scenario names unique across files and variant names unique within a scenario. A live host, an unsupported command, an unresolved alias or a malformed last line fails preflight.
+
+This complete example focuses the second window and checks its final geometry.
+
+```jsonl
+{"version":1,"scenario":"focus-second","host":"isolated","backend":"headless"}
+{"remember":{"window":{"app_id":"org.kylver.Fixture2"}},"as":"editor"}
+{"window":{"ref":"editor","action":"focus"}}
+{"settle":{"timeout_ms":5000}}
+{"expect":{"window":{"ref":"editor","focused":true,"bounds_match":true}},"message":"The editor should have focus and match its desired bounds"}
+```
+
+Omitting `variants` creates `default` with two clients and a virtual clock. Each explicit variant requires an `id` and can set `clients` (2–4) and `timing` (`virtual` or `realtime`). The [workspace example](../../tests/scenarios/desktop/switch-workspace.jsonl) uses both clocks. Headless scenario files support disposable clients only. Use an [interactive session](#operate-a-wayland-application) for third-party applications.
+
+| Command | How to use it |
+| --- | --- |
+| `remember` | Bind a unique alias with `as`. Choose a window by fixture app ID or the primary output with `{"remember":{"output":0},"as":"screen"}`. The target must exist in every variant. |
+| `window` | Pass a remembered window in `ref` and choose `focus`, `toggle_float`, `stash`, `unstash` or `close`. See [restore a floating window](../../tests/scenarios/desktop/restore-floating-window.jsonl). |
+| `desktop` | Pass an output alias in `output` for `set_layout`, `cycle_layout` or `switch_workspace`. [Layout checks](../../tests/scenarios/desktop/layout-bounds.jsonl) cover `master`, `scroll`, `dwindle` and `floating`. [Overview](../../tests/scenarios/desktop/filter-overview.jsonl) supports `overview.open`, `overview.close`, `overview.toggle`, `overview.set_filter` and `overview.move_selection`. |
+| `fault` | Use `{"fault":{"hotplug_output":true}}` to connect a virtual display and `false` to unplug it. Every variant in the file must use virtual timing. Alternate connect and disconnect for at most 32 transitions. |
+| `settle` | Set `timeout_ms` from 1 to 15,000. After `close`, one deadline covers disappearance of the window and settlement of the remaining layout. |
+| `expect` | Supply a diagnostic `message`. Check a window, output, Overview, `settled` or `tiled_nonoverlap`. `bounds_match` compares desired and visual bounds. The overlap check requires at least two tiles. |
+
+The [reconnect example](../../tests/scenarios/desktop/reconnect-output.jsonl) adds a 1920 × 1080 virtual output to the right of the primary. Its 1.5× scale (`scale_120` of 180) and quarter turn (`transform` of 1) yield `bounds_logical` of `[1440,0,720,1280]`. Remember output 1 after connection. After unplugging it, use `absent` to check the old alias. A reconnect on the same connector requires a fresh alias. Preflight rejects actions using the old alias. This fixture leaves physical displays untouched.
+
+A headless file allows 1–64 variants, 1–4,096 steps, up to 256 window and desktop actions, 64 KiB per line and 1 MiB total. Use 1–80 ASCII letters, digits, hyphens or underscores for names and aliases. Headless scenarios reject `tick`. Use `settle` before checking transitions.
+
+On a headless failure, read the scenario name, variant, line and diagnostic on stderr. Consecutive `expect` steps can report multiple failures before the runner stops. Image bundles and [inline replay](#replay-an-inline-scenario) are available only for offline scenarios.
 
 ## Open a private session
 
@@ -84,7 +122,7 @@ For deterministic screenshots, use `virtual`. Read `virtual_ms` from the snapsho
 
 On the private compositor, `{"settled":true}` waits for the scene to settle. In `virtual` and `hybrid`, waits step Kylver animations in increments of at most 16 ms. An absolute `virtual_ms` target can only move forward or repeat the current time. In `hybrid`, the application and Wayland frame callbacks keep running on real time. In `realtime`, the compositor also runs on real time and rejects virtual advances.
 
-For third-party applications, wait for the expected title or accessible control, then request `stable_ms` on the actual window reference. The quiet interval starts over when the window state or a mapped layer changes. A quiet window may still be waiting for data. Check the result again after the wait. A blinking caret or continuous animation can cause a timeout.
+For third-party applications, use one `ui.wait` with `stable_ms` on the actual window reference. A visible window can settle before its first Wayland buffer arrives. The driver waits for that buffer within the deadline, then starts the quiet interval. A window change or a change to a mapped layer restarts the interval. In `hybrid`, waiting for the buffer and measuring stability use real time. Stop on `blocked` and recheck the target before acting. A quiet window may still be loading data, so verify the expected title or control separately. A blinking caret or continuous animation can cause a timeout.
 
 Set `stable_ms` between 1 and `timeout_ms`. Allow time for redraws within the 15,000 ms maximum. The quiet interval uses virtual time on virtual fixtures and elapsed real time for third-party applications. Virtual waits have a separate wall-clock deadline. The realtime compositor without an application supports scene settlement only.
 
@@ -244,14 +282,14 @@ Each application runs in a separate Bubblewrap sandbox. The driver gives each on
 
 ### Operate a private modal dialog
 
-A group binds one root window per sandbox and supports one direct modal dialog across the group. The host verifies the dialog's parent, Wayland connection and sandbox identity. Stop on an unexpected window, nested or sibling dialogs, a missing root or an ambiguous target. Never redirect input by title or app ID.
+An application group binds one root per sandbox. The group supports one chain of up to eight nested modal dialogs. The host verifies each parent link, Wayland connection and sandbox identity. Stop on sibling dialogs, an unexpected window, a missing or replaced root or an ambiguous target. Never redirect input by title or app ID.
 
-1. Read a fresh `desktop.snapshot`. The application's `window` remains the root. Find the entry in `windows` whose `ref` matches `blocking_modal.ref` and whose `modal_parent` matches that root.
-2. Wait for scene settlement and [surface stability](#choose-the-clock) on the dialog. Require `focused_window`, `keyboard_owner.ref` and `blocking_modal.ref` to match the dialog before input. The parent is blocked. Desktop management is also blocked, and `window.manage` on the dialog allows only `focus` and `close`.
+1. Read a fresh `desktop.snapshot`. The application's `window` remains the root. Locate `blocking_modal.ref` in `windows` and follow each `modal_parent` back to the intended root. Target the innermost dialog.
+2. Wait for scene settlement and [surface stability](#choose-the-clock) on the innermost dialog. Require `focused_window`, `keyboard_owner.ref` and `blocking_modal.ref` to match it before input. All ancestors and desktop management are blocked. On the dialog, `window.manage` allows only `focus` and `close`.
 3. Use the dialog reference for keyboard input or take a plain `ui.screenshot` of the dialog for a capture-bound pixel click. AT-SPI inspection and accessibility annotations return `ambiguous` for the dialog. Skip numbered marks.
 4. After dismissal, verify the application outcome and wait for the parent to regain focus and keyboard ownership. Discard the dialog reference and capture. A reopened dialog gets a new reference even if its title and app ID are unchanged.
 
-The [GTK4 test](#type-into-an-isolated-zenity-dialog) exercises this sequence with a parent and dialog in the same process.
+The [GTK4 tests](#type-into-an-isolated-zenity-dialog) exercise two nested levels, parent recovery, sibling ambiguity and same-process replacement with identical titles.
 
 ### Test file changes in a disposable workspace
 
@@ -303,7 +341,9 @@ Send up to 256 taps in a batch. Use printable US ASCII text, `Backspace`, `Enter
 
 Request both `inspect` and `capture` and keep the selected window focused, visible and settled. Substitute `image.handle` for `IMAGE_HANDLE`. Decode each base64 `data` chunk and concatenate the bytes, using `next_offset` with a new request ID until it is null. Check the total against `image.bytes`. Use `region_px` for a window-local crop, `max_width_px` for a preview or `"delivery":"inline"` for PNGs up to 49,152 bytes. Read any file export before disconnecting.
 
-The PNG includes mapped subsurfaces in stacking order, clipped to the root window. The driver accepts untransformed 1× shared-memory layers up to 2048 × 2048 each and 8,388,608 pixels in total. GPU buffers, viewport scaling or cropping, desktop-wide capture and adaptive ranking are outside this path.
+The PNG includes mapped shared-memory subsurfaces in stacking order, clipped to the root window. The driver converts integer buffer scales and all eight Wayland buffer transforms to one pixel per logical surface unit before cropping or resizing the screenshot. Pointer hit testing uses the same logical layer bounds. For a full-size capture, use the PNG coordinates directly without rotating or multiplying them by the scale. Recapture after a scale or transform change.
+
+Each buffer must fit within 2048 × 2048 physical pixels. All layers together may contain up to 8,388,608 physical pixels. Buffer dimensions must divide evenly by the scale. GPU buffers, viewport cropping or stretching, desktop-wide capture and adaptive ranking remain unsupported. A rotated client buffer exercises a different path from rotating a physical display.
 
 ### Annotate a private application
 
