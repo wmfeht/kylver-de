@@ -10,79 +10,14 @@ use std::time::{Duration, Instant};
 use kylver_protocol::automation::{ErrorCode, Reply, Request, command::Cursor};
 use kylver_protocol::ipc::broker::{
     TrustedExecutable,
-    scene::{InspectPanel, PANEL_PROMPT_SECONDS, PANEL_READ_LIMIT, PANEL_READ_SECONDS, VERSION},
+    scene::{InspectPanel, VERSION},
 };
-use rustix::event::PollFlags;
-use tokio::{io::AsyncReadExt, sync::watch, time::sleep};
+use tokio::io::AsyncReadExt;
 
-use super::{Peer, quiet};
-use crate::grants::{Caller, Grants, Revocation};
+pub use super::client::PanelStop;
+use super::client::{Client, PROMPT_LIMIT, READ_WINDOW};
 use crate::panel::PanelInspection;
 use crate::references::References;
-
-const PROMPT_LIMIT: Duration = Duration::from_secs(PANEL_PROMPT_SECONDS);
-const READ_WINDOW: Duration = Duration::from_secs(PANEL_READ_SECONDS);
-
-#[derive(Clone)]
-pub struct PanelStop(watch::Sender<bool>);
-
-impl PanelStop {
-    pub fn stop(&self) {
-        self.0.send_replace(true);
-    }
-}
-
-struct Client {
-    peer: Peer,
-    socket: UnixStream,
-    caller: Caller,
-    stop: PanelStop,
-}
-
-impl Client {
-    fn pin(socket: UnixStream, session: String) -> Option<Self> {
-        let peer = Peer::client(&socket)?;
-        let caller = peer.caller(&socket, session)?;
-        Some(Self {
-            peer,
-            socket,
-            caller,
-            stop: PanelStop(watch::channel(false).0),
-        })
-    }
-
-    fn check(&self, deadline: Instant) -> Result<(), Revocation> {
-        if !self.peer.current() || !quiet(&self.socket, PollFlags::RDHUP) {
-            return Err(Revocation::Disconnect);
-        }
-        if *self.stop.0.borrow() {
-            return Err(Revocation::Stop);
-        }
-        if Instant::now() >= deadline {
-            return Err(Revocation::Timeout);
-        }
-        Ok(())
-    }
-
-    async fn run<T>(
-        &self,
-        deadline: Instant,
-        work: impl Future<Output = T>,
-    ) -> Result<T, Revocation> {
-        let mut stop = self.stop.0.subscribe();
-        tokio::pin!(work);
-        loop {
-            self.check(deadline)?;
-            tokio::select! {
-                biased;
-                _ = stop.changed() => return Err(Revocation::Stop),
-                () = tokio::time::sleep_until(deadline.into()) => return Err(Revocation::Timeout),
-                result = &mut work => return self.check(deadline).map(|()| result),
-                () = sleep(Duration::from_millis(20)) => {}
-            }
-        }
-    }
-}
 
 pub struct PanelPrompt {
     pub scope: InspectPanel,
@@ -175,19 +110,7 @@ impl ApprovedPanel {
     }
 
     fn authorize(self, panel: PanelInspection) -> Option<PanelSession> {
-        let caller = &self.client.caller;
-        let mut refs = References::new(Grants::new(caller.clone(), self.deadline).ok()?);
-        let consent = refs
-            .request(
-                caller,
-                panel.access(),
-                PANEL_READ_LIMIT,
-                self.deadline,
-                Instant::now(),
-            )
-            .ok()?;
-        refs.decide(caller, consent, true, Instant::now()).ok()?;
-        self.client.check(self.deadline).ok()?;
+        let refs = self.client.authorize(panel.access(), self.deadline)?;
         Some(PanelSession {
             client: self.client,
             deadline: self.deadline,

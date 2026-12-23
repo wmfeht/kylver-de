@@ -47,13 +47,19 @@ impl WindowInspection {
         else {
             return None;
         };
+        if scene.scope != scope {
+            return None;
+        }
+        Self::new(watch, scene)
+    }
+
+    pub(crate) fn current(&self) -> bool {
+        self.watch.current()
+    }
+
+    pub(crate) fn new(watch: Channel, scene: WindowScene) -> Option<Self> {
         let [_, _, width, height] = scene.bounds_logical;
-        if scene.scope != scope
-            || scene.structural_revision == 0
-            || scene.scale_120 == 0
-            || width <= 0
-            || height <= 0
-        {
+        if scene.structural_revision == 0 || scene.scale_120 == 0 || width <= 0 || height <= 0 {
             return None;
         }
         Some(Self {
