@@ -11,7 +11,9 @@ use anyhow::{Context, Result, ensure};
 use kylver_shell_harness::fixtures::FixtureProfile;
 use serde::{Deserialize, Serialize};
 
+mod execute;
 pub mod headless;
+mod scene;
 
 #[cfg(test)]
 mod tests;
@@ -296,7 +298,7 @@ pub(crate) fn parse(text: &str) -> Result<Vec<Run>> {
     Ok(runs)
 }
 
-fn read(path: &Path) -> Result<Vec<Run>> {
+fn read(path: &Path) -> Result<String> {
     const LIMIT: u64 = 1 << 20;
     let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK;
     let file = OpenOptions::new()
@@ -310,20 +312,76 @@ fn read(path: &Path) -> Result<Vec<Run>> {
     let mut text = String::new();
     file.take(LIMIT + 1).read_to_string(&mut text)?;
     ensure!(text.len() as u64 <= LIMIT, "scenario exceeds 1 MiB");
-    parse(&text)
+    Ok(text)
 }
 
-pub fn load(paths: &[PathBuf], select: Option<&str>) -> Result<Vec<Run>> {
+fn collect<T>(
+    paths: &[PathBuf],
+    select: Option<&str>,
+    expand: impl Fn(&str) -> Result<Vec<T>>,
+    key: impl Fn(&T) -> (&str, &str),
+) -> Result<Vec<T>> {
     let mut names = HashSet::new();
     let mut selected = Vec::new();
     for path in paths {
-        let runs = read(path).with_context(|| path.display().to_string())?;
-        ensure!(names.insert(runs[0].scenario.clone()), "duplicate scenario");
-        selected.extend(
-            runs.into_iter()
-                .filter(|r| select.is_none_or(|s| s == r.name())),
-        );
+        let runs = read(path)
+            .and_then(|text| expand(&text))
+            .with_context(|| path.display().to_string())?;
+        let (scenario, _) = key(runs.first().context("missing variants")?);
+        ensure!(names.insert(scenario.to_owned()), "duplicate scenario");
+        selected.extend(runs.into_iter().filter(|run| {
+            let (name, id) = key(run);
+            select.is_none_or(|s| s.split_once('/') == Some((name, id)))
+        }));
     }
     ensure!(!selected.is_empty(), "empty scenario selection");
     Ok(selected)
+}
+
+pub fn load(paths: &[PathBuf], select: Option<&str>) -> Result<Vec<Run>> {
+    collect(paths, select, parse, |run| (&run.scenario, &run.variant.id))
+}
+
+enum FileRun {
+    Offline(Run),
+    Headless(headless::Run),
+}
+
+impl FileRun {
+    fn parse_file(text: &str) -> Result<Vec<Self>> {
+        let header: serde_json::Value =
+            serde_json::from_str(text.lines().next().context("missing header")?)
+                .context("line 1")?;
+        match header["host"].as_str() {
+            Some("offline") => Ok(parse(text)?.into_iter().map(Self::Offline).collect()),
+            Some("isolated") => Ok(headless::parse(text)?
+                .into_iter()
+                .map(Self::Headless)
+                .collect()),
+            _ => anyhow::bail!("line 1 expected offline or isolated host"),
+        }
+    }
+
+    fn key(&self) -> (&str, &str) {
+        match self {
+            Self::Offline(run) => (&run.scenario, &run.variant.id),
+            Self::Headless(run) => (&run.scenario, &run.id),
+        }
+    }
+}
+
+pub fn run_files(paths: &[PathBuf], select: Option<&str>, list: bool) -> Result<()> {
+    for run in collect(paths, select, FileRun::parse_file, FileRun::key)? {
+        let (scenario, id) = run.key();
+        if list {
+            println!("{scenario}/{id}");
+            continue;
+        }
+        match &run {
+            FileRun::Offline(run) => crate::replay::execute(run)?,
+            FileRun::Headless(run) => execute::headless(run)?,
+        }
+        println!("{scenario}/{id} passed");
+    }
+    Ok(())
 }
