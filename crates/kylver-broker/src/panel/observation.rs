@@ -60,15 +60,47 @@ impl PanelInspection {
         }
     }
 
+    #[cfg(debug_assertions)]
+    pub(crate) fn delivery_frame(
+        &mut self,
+        refs: &mut crate::references::References,
+        reply: Reply,
+        snapshot: Option<Cursor>,
+        client_current: impl FnOnce() -> bool,
+    ) -> Result<(Vec<u8>, Option<Cursor>), ErrorCode> {
+        let mut frame = Vec::new();
+        write_frame(&mut frame, &reply, MAX_REPLY_BYTES).map_err(|_| ErrorCode::FrameTooLarge)?;
+        if !client_current() {
+            return Err(ErrorCode::Revoked);
+        }
+        match self.check_watch(refs) {
+            Ok(()) => Ok((frame, snapshot)),
+            Err(ErrorCode::StaleFrame) => {
+                if reply
+                    .error
+                    .is_some_and(|error| error.code == ErrorCode::Timeout)
+                {
+                    return Ok((frame, None));
+                }
+                frame.clear();
+                let stale = Reply::failure(reply.id, ErrorCode::StaleFrame, "panel frame changed");
+                write_frame(&mut frame, &stale, MAX_REPLY_BYTES)
+                    .map_err(|_| ErrorCode::FrameTooLarge)?;
+                Ok((frame, None))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     pub(super) fn reply(
         &mut self,
         id: Value,
         selected: Selection,
         targets: Vec<String>,
-    ) -> Result<Reply, ErrorCode> {
+    ) -> Result<(Reply, Option<Cursor>), ErrorCode> {
         let [x, y] = self.scene.origin_logical;
         let [w, h] = self.scene.size_logical;
-        let snapshot = self.snapshot.unwrap_or(Cursor(self.cursor.0 + 1));
+        let snapshot = self.snapshots[0].unwrap_or(Cursor(self.cursor.0 + 1));
         let mut fields = match &selected {
             Selection::Found(index) => {
                 let target = targets.into_iter().next().ok_or(ErrorCode::Internal)?;
@@ -111,12 +143,12 @@ impl PanelInspection {
                     self.cursor = page.cursor;
                 }
             }
-            Selection::Snapshot { .. } if self.snapshot.is_none() => {
-                self.snapshot = Some(snapshot);
+            Selection::Snapshot { .. } if self.snapshots[0].is_none() => {
                 self.cursor = snapshot;
+                return Ok((reply, Some(snapshot)));
             }
             _ => {}
         }
-        Ok(reply)
+        Ok((reply, None))
     }
 }

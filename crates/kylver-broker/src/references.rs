@@ -248,6 +248,12 @@ impl References {
         });
     }
 
+    #[cfg(debug_assertions)]
+    pub(crate) fn retire_surface(&mut self, surface: &str) {
+        let target = Target::Surface(surface.to_owned());
+        self.retire(|entry| entry.bound.identity.within(&target));
+    }
+
     fn retire(&mut self, remove: impl Fn(&Binding) -> bool) {
         self.entries.retain(|entry| {
             if remove(entry) {

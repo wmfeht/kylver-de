@@ -30,7 +30,7 @@ pub struct PanelInspection {
     surface: String,
     frame_id: u64,
     cursor: Cursor,
-    snapshot: Option<Cursor>,
+    snapshots: [Option<Cursor>; 4],
     continuation: Option<Page>,
     grant: Option<Arc<()>>,
 }
@@ -102,9 +102,9 @@ impl PanelInspection {
             scene,
             tree,
             surface: format!("s{:016x}", namespace.hash_one(0u8)),
-            frame_id: namespace.hash_one(1u8) >> 11,
+            frame_id: namespace.hash_one(1u8) >> 12,
             cursor: Cursor(namespace.hash_one(2u8) >> 12),
-            snapshot: None,
+            snapshots: [None; 4],
             continuation: None,
             grant: None,
         })
@@ -122,17 +122,47 @@ impl PanelInspection {
         }
     }
 
-    #[cfg(debug_assertions)]
-    pub(crate) fn current(&self) -> bool {
-        self.watch.current().is_some()
+    fn check_watch(&mut self, refs: &mut References) -> Result<(), ErrorCode> {
+        if self.watch.current().is_some() {
+            return Ok(());
+        }
+        #[cfg(debug_assertions)]
+        if self.watch.follows_bar() {
+            refs.retire_surface(&self.surface);
+            self.continuation = None;
+            if self.drain_updates().is_ok() {
+                return Err(ErrorCode::StaleFrame);
+            }
+        }
+        refs.invalidate(&self.access().target);
+        Err(ErrorCode::Revoked)
     }
 
-    fn check_watch(&self, refs: &mut References) -> Result<(), ErrorCode> {
-        if self.watch.current().is_none() {
-            refs.invalidate(&self.access().target);
-            return Err(ErrorCode::Revoked);
+    #[cfg(debug_assertions)]
+    fn drain_updates(&mut self) -> Result<(), ErrorCode> {
+        // Bound synchronous work at delivery even if the peer keeps writing.
+        for _ in 0..16 {
+            let Some(update) = self.watch.queued_update()? else {
+                return Ok(());
+            };
+            self.replace_frame(update);
         }
-        Ok(())
+        Err(ErrorCode::Revoked)
+    }
+
+    #[cfg(debug_assertions)]
+    fn replace_frame(&mut self, update: kylver_protocol::ipc::broker::panel::ObservedPanel) {
+        self.snapshots.rotate_right(1);
+        self.snapshots[0] = None;
+        self.frame_id += 1;
+        self.tree = update.tree;
+        self.scene = update.scene;
+    }
+
+    pub(crate) fn publish(&mut self, snapshot: Option<Cursor>) {
+        if let Some(cursor) = snapshot {
+            self.snapshots[0] = Some(cursor);
+        }
     }
 
     pub async fn query(
@@ -141,10 +171,20 @@ impl PanelInspection {
         caller: &Caller,
         request: Request,
     ) -> Result<Reply, ErrorCode> {
+        let (reply, snapshot) = self.pending_reply(refs, caller, request).await?;
+        self.publish(snapshot);
+        Ok(reply)
+    }
+
+    pub(crate) async fn pending_reply(
+        &mut self,
+        refs: &mut References,
+        caller: &Caller,
+        request: Request,
+    ) -> Result<(Reply, Option<Cursor>), ErrorCode> {
         let request = request.decode(Environment::Live, OutcomeStrength::Accepted)?;
         let access = self.access();
         let permit = refs.acquire(caller, &access, Instant::now())?;
-        self.check_watch(refs)?;
         let grant = self
             .grant
             .get_or_insert_with(|| Arc::clone(permit.identity()));
@@ -153,7 +193,14 @@ impl PanelInspection {
             return Err(ErrorCode::Denied);
         }
         let cancellation = permit.cancellation().clone();
-        let selection = self.select(request.command, &cancellation).await;
+        if let Err(error) = self.prepare(&request.command, refs, &cancellation).await {
+            if error == ErrorCode::Revoked || cancellation.cancelled(Instant::now()) {
+                refs.invalidate(&access.target);
+                return Err(ErrorCode::Revoked);
+            }
+            return Err(error);
+        }
+        let selection = self.select(request.command);
         let snapshots = selection
             .as_ref()
             .map(|s| self.snapshots(s.indices()))
@@ -175,19 +222,83 @@ impl PanelInspection {
         result
     }
 
-    async fn select(
+    async fn prepare(
         &mut self,
-        command: Command,
+        command: &Command,
+        refs: &mut References,
         cancellation: &Cancellation,
-    ) -> Result<Selection, ErrorCode> {
+    ) -> Result<(), ErrorCode> {
+        let (stable, timeout) = match command {
+            Command::UiWait(Wait {
+                until: Some(Predicate::Surface { surface, stable_ms }),
+                timeout_ms,
+                request_id: None,
+            }) => {
+                self.require_surface(surface)?;
+                let timeout = timeout_ms.unwrap_or(Limits::default().max_wait_ms);
+                (
+                    Duration::from_millis(*stable_ms),
+                    Duration::from_millis(timeout),
+                )
+            }
+            _ => (Duration::ZERO, HANDSHAKE),
+        };
+        #[cfg(debug_assertions)]
+        if self.watch.follows_bar() {
+            let result = tokio::select! {
+                biased;
+                () = cancellation.wait() => Err(ErrorCode::Revoked),
+                result = self.follow(refs, stable, timeout) => result,
+            };
+            if result == Err(ErrorCode::Timeout) {
+                return match self.check_watch(refs) {
+                    Err(ErrorCode::Revoked) => Err(ErrorCode::Revoked),
+                    Err(ErrorCode::StaleFrame) if stable.is_zero() => Err(ErrorCode::StaleFrame),
+                    _ => Err(ErrorCode::Timeout),
+                };
+            }
+            result?;
+            return self.check_watch(refs);
+        }
+        self.check_watch(refs)?;
+        if !stable.is_zero() {
+            self.watch
+                .wait_stable(stable, timeout, cancellation)
+                .await?;
+        }
+        Ok(())
+    }
+
+    #[cfg(debug_assertions)]
+    async fn follow(
+        &mut self,
+        refs: &mut References,
+        stable: Duration,
+        timeout: Duration,
+    ) -> Result<(), ErrorCode> {
+        let start = Instant::now();
+        let deadline = start + timeout;
+        let mut stable_at = start + stable;
+        while let Some(update) = self.watch.next_update(stable_at, deadline).await? {
+            refs.retire_surface(&self.surface);
+            self.continuation = None;
+            self.replace_frame(update);
+            stable_at = Instant::now() + stable;
+            tokio::task::yield_now().await;
+        }
+        Ok(())
+    }
+
+    fn select(&self, command: Command) -> Result<Selection, ErrorCode> {
         match command {
             Command::DesktopSnapshot(query) => {
                 self.require_scope(query.scope.as_ref())?;
-                if query.changes_since.is_some() && query.changes_since != self.snapshot {
+                if query.changes_since.is_some() && !self.snapshots.contains(&query.changes_since) {
                     return Err(ErrorCode::CursorExpired);
                 }
                 Ok(Selection::Snapshot {
-                    unchanged: query.changes_since.is_some(),
+                    unchanged: query.changes_since.is_some()
+                        && query.changes_since == self.snapshots[0],
                 })
             }
             Command::UiInspect(query) => self.inspect(query),
@@ -212,21 +323,10 @@ impl PanelInspection {
                 Ok(Selection::Found(index))
             }
             Command::UiWait(Wait {
-                until: Some(Predicate::Surface { surface, stable_ms }),
-                timeout_ms,
+                until: Some(Predicate::Surface { stable_ms, .. }),
                 request_id: None,
-            }) => {
-                self.require_surface(&surface)?;
-                let timeout = timeout_ms.unwrap_or(Limits::default().max_wait_ms);
-                self.watch
-                    .wait_stable(
-                        Duration::from_millis(stable_ms),
-                        Duration::from_millis(timeout),
-                        cancellation,
-                    )
-                    .await?;
-                Ok(Selection::Stable(stable_ms))
-            }
+                ..
+            }) => Ok(Selection::Stable(stable_ms)),
             _ => Err(ErrorCode::Unsupported),
         }
     }
