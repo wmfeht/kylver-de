@@ -50,6 +50,10 @@ enum Request {
     ApplicationSlot {
         application_slot: u64,
     },
+    DialogOwner {
+        dialog_owner: u64,
+        parent: u64,
+    },
     Sample {
         sample: u64,
     },
@@ -107,6 +111,16 @@ fn serve(host: &HeadlessHandle) -> Result<()> {
             }
             Ok(Some(Request::ApplicationSlot { application_slot })) => {
                 if let Some(slot) = host.application_slot(WindowId(application_slot))? {
+                    write_frame(&mut output, &json!({"status":"bound","slot":slot}), 128)?;
+                    continue;
+                }
+                Some(false)
+            }
+            Ok(Some(Request::DialogOwner {
+                dialog_owner,
+                parent,
+            })) => {
+                if let Some(slot) = host.dialog_owner(WindowId(dialog_owner), WindowId(parent))? {
                     write_frame(&mut output, &json!({"status":"bound","slot":slot}), 128)?;
                     continue;
                 }
@@ -193,6 +207,29 @@ mod tests {
             json!({"application_slot":-1}),
             json!({"application_slot":33,"slot":2}),
             json!({"application_slot":33,"sample":33}),
+        ] {
+            assert!(decode(value).is_err());
+        }
+    }
+
+    #[test]
+    fn dialog_owner_requires_exactly_two_window_ids() {
+        let decode = serde_json::from_value::<Request>;
+        assert!(matches!(
+            decode(json!({"dialog_owner":42,"parent":41})),
+            Ok(Request::DialogOwner {
+                dialog_owner: 42,
+                parent: 41
+            })
+        ));
+        for value in [
+            json!({"dialog_owner":42}),
+            json!({"parent":41}),
+            json!({"dialog_owner":"42","parent":41}),
+            json!({"dialog_owner":42,"parent":-1}),
+            json!({"dialog_owner":42,"parent":41,"slot":2}),
+            json!({"dialog_owner":42,"parent":41,"application_slot":42}),
+            json!([42, 41]),
         ] {
             assert!(decode(value).is_err());
         }

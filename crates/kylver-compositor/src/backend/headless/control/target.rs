@@ -6,7 +6,7 @@ use kylver_protocol::ipc::{CompositorSnapshot, SceneTarget};
 use smithay::{
     backend::input::{KeyState, Keycode},
     input::keyboard::{FilterResult, ModifiersState},
-    reexports::wayland_server::Resource,
+    reexports::wayland_server::{Client, Resource},
     utils::SERIAL_COUNTER,
 };
 
@@ -19,8 +19,20 @@ use crate::{
 
 impl HeadlessHandle {
     pub fn application_slot(&self, window: WindowId) -> anyhow::Result<Option<u8>> {
+        self.query_slot(window, None)
+    }
+
+    pub fn dialog_owner(&self, dialog: WindowId, parent: WindowId) -> anyhow::Result<Option<u8>> {
+        self.query_slot(dialog, Some(parent))
+    }
+
+    fn query_slot(&self, window: WindowId, parent: Option<WindowId>) -> anyhow::Result<Option<u8>> {
         self.request(
-            |reply| HeadlessControl::ApplicationSlot { window, reply },
+            |reply| HeadlessControl::ApplicationSlot {
+                window,
+                parent,
+                reply,
+            },
             "headless compositor exited during application lookup",
         )
     }
@@ -117,9 +129,27 @@ fn keyboard_ready(state: &KylverState, window: WindowId) -> bool {
 }
 
 impl LoopData {
-    pub(super) fn application_slot(&self, window: WindowId) -> Option<u8> {
-        let surface = self.state.windows.get(&window)?.as_wayland()?.wl_surface();
-        let client = surface.client()?;
+    fn window_client(&self, window: WindowId) -> Option<Client> {
+        self.state.core.window(window)?;
+        let toplevel = self.state.windows.get(&window)?.as_wayland()?;
+        toplevel.alive().then_some(())?;
+        toplevel.wl_surface().client()
+    }
+
+    pub(super) fn application_slot(
+        &self,
+        window: WindowId,
+        parent: Option<WindowId>,
+    ) -> Option<u8> {
+        let client = self.window_client(window)?;
+        if let Some(parent) = parent
+            && (parent == window
+                || !self.state.modal_windows.contains(&window)
+                || self.state.modal_parent_window(window) != Some(parent)
+                || self.window_client(parent)?.id() != client.id())
+        {
+            return None;
+        }
         let context = client
             .get_data::<ClientState>()?
             .security_context
