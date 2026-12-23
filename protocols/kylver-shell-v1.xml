@@ -16,7 +16,7 @@
     (`wl_output`), clipboard (`wl_data_device`), and IME (`text-input-v3`).
   </description>
 
-  <interface name="kylver_shell_manager_v1" version="14">
+  <interface name="kylver_shell_manager_v1" version="15">
     <description summary="privileged manager global for Kylver shell panels and control">
       Bound exclusively by the trusted `kylver-shell` process to register shell
       panels, issue compositor workspace/layout/window actions, receive live
@@ -568,6 +568,19 @@
         single-frame request cannot authorize updates.
       </description>
       <arg name="wl_surface_id" type="uint" summary="protocol object ID of the shell's wl_surface"/>
+      <arg name="client" type="fd" summary="accepted local stream for caller identification only"/>
+      <arg name="decision" type="fd" summary="one endpoint of an anonymous Unix stream socket pair"/>
+    </event>
+
+    <event name="request_window_consent" since="15">
+      <description summary="request protected consent for one focused native window">
+        Use the caller identification, decision stream and expiry rules of
+        request_panel_consent. The bar identifies the output only. Ask for
+        up to eight reads of one fixed snapshot of window geometry, focus
+        and input routing over ten seconds. A bar decision cannot authorize
+        a window and a window decision cannot authorize the bar.
+      </description>
+      <arg name="wl_surface_id" type="uint" summary="protocol object ID of the output's status bar surface"/>
       <arg name="client" type="fd" summary="accepted local stream for caller identification only"/>
       <arg name="decision" type="fd" summary="one endpoint of an anonymous Unix stream socket pair"/>
     </event>
