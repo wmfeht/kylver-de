@@ -291,7 +291,7 @@ pub(super) struct Channel {
     #[cfg(debug_assertions)]
     pub(super) allow_consent: bool,
     #[cfg(debug_assertions)]
-    pub(super) allow_window_consent: bool,
+    pub(super) window_consent: Option<crate::state::window_scene::WindowKind>,
     #[cfg(debug_assertions)]
     pub(super) allow_launcher_consent: bool,
     #[cfg(debug_assertions)]
@@ -303,7 +303,11 @@ impl Channel {
     pub(super) fn with_drill(requested: bool) -> Self {
         Self {
             allow_consent: !cfg!(test) && crate::ipc::panel_inspection_requested(),
-            allow_window_consent: !cfg!(test) && crate::ipc::window_inspection_requested(),
+            window_consent: if cfg!(test) {
+                None
+            } else {
+                crate::ipc::window_inspection_kind()
+            },
             allow_launcher_consent: !cfg!(test) && crate::ipc::launcher_inspection_requested(),
             drill_deadline: requested.then(|| Instant::now() + std::time::Duration::from_secs(30)),
             ..Self::default()
@@ -659,14 +663,19 @@ mod tests {
         use crate::ipc::IpcServer;
         use kylver_protocol::ipc::broker::scene::{ConsentWindow, send_window_consent};
 
-        require_caller_and_target(
-            ConsentWindow {
-                version: VERSION,
-                focused_window: 5.try_into().expect("grant"),
-            },
+        for enable in [
             IpcServer::enable_window_consent_for_test,
-            |peer, request, client| send_window_consent(peer, request, client),
-        );
+            IpcServer::enable_xwayland_window_consent_for_test,
+        ] {
+            require_caller_and_target(
+                ConsentWindow {
+                    version: VERSION,
+                    focused_window: 5.try_into().expect("grant"),
+                },
+                enable,
+                |peer, request, client| send_window_consent(peer, request, client),
+            );
+        }
     }
 
     #[test]

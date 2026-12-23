@@ -20,6 +20,10 @@ pub enum InspectionTarget {
     #[cfg(debug_assertions)]
     FocusedWindowUpdates,
     #[cfg(debug_assertions)]
+    XWaylandWindow,
+    #[cfg(debug_assertions)]
+    XWaylandWindowUpdates,
+    #[cfg(debug_assertions)]
     Launcher,
 }
 

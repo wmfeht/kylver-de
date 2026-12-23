@@ -8,7 +8,7 @@ use kylver_protocol::ipc::broker::scene::{
 };
 
 use super::{Channel, KylverState, ShellPanelRecord, Target};
-use crate::state::window_scene::FocusedWindow;
+use crate::state::window_scene::{FocusedWindow, WindowKind};
 
 #[derive(serde::Deserialize)]
 #[serde(untagged)]
@@ -43,11 +43,16 @@ impl Prompt {
         match self {
             Self::Bar(_) => channel.allow_consent,
             Self::Launcher(_) => channel.allow_launcher_consent,
-            Self::Window(_) | Self::WindowUpdates(_) => channel.allow_window_consent,
+            Self::Window(_) | Self::WindowUpdates(_) => channel.window_consent.is_some(),
         }
     }
 
-    pub(super) fn resolve(&self, state: &KylverState, target: &Target) -> Option<Scope> {
+    pub(super) fn resolve(
+        &self,
+        state: &KylverState,
+        target: &Target,
+        window_kind: Option<WindowKind>,
+    ) -> Option<Scope> {
         let (grant, updates) = match self {
             Self::Bar(request) => {
                 return Some(Scope::Bar(InspectPanel {
@@ -66,7 +71,7 @@ impl Prompt {
             Self::Window(request) => (request.focused_window, false),
             Self::WindowUpdates(request) => (request.focused_window_updates, true),
         };
-        let window = state.focused_native_window(target.output)?;
+        let window = state.focused_inspection_window(target.output, window_kind?)?;
         Some(Scope::Window {
             scope: InspectWindow {
                 version: VERSION,
@@ -90,9 +95,11 @@ impl Scope {
         match self {
             Self::Bar(_) => state.shell.request_panel_consent(bar, client, decision),
             Self::Launcher(_) => state.shell.request_launcher_consent(bar, client, decision),
-            Self::Window { updates, .. } => state
+            Self::Window {
+                target, updates, ..
+            } => state
                 .shell
-                .request_window_consent(bar, client, decision, *updates),
+                .request_window_consent(bar, client, decision, target.kind(), *updates),
         }
     }
 
@@ -100,12 +107,20 @@ impl Scope {
         match self {
             Self::Bar(_) => tracing::info!("Protected status bar prompt committed"),
             Self::Launcher(_) => tracing::info!("Protected launcher prompt committed"),
-            Self::Window { updates: false, .. } => {
-                tracing::info!("Protected window prompt committed")
-            }
-            Self::Window { updates: true, .. } => {
-                tracing::info!("Protected window updates prompt committed")
-            }
+            Self::Window {
+                target, updates, ..
+            } => match (target.kind(), updates) {
+                (WindowKind::Native, false) => tracing::info!("Protected window prompt committed"),
+                (WindowKind::Native, true) => {
+                    tracing::info!("Protected window updates prompt committed")
+                }
+                (WindowKind::Xwayland, false) => {
+                    tracing::info!("Protected XWayland window prompt committed")
+                }
+                (WindowKind::Xwayland, true) => {
+                    tracing::info!("Protected XWayland window updates prompt committed")
+                }
+            },
         }
     }
 }
@@ -133,23 +148,24 @@ mod tests {
             version: VERSION,
             launcher: grant,
         });
-        for (allow_consent, allow_window_consent, allow_launcher_consent) in [
-            (false, false, false),
-            (true, false, false),
-            (false, true, false),
-            (false, false, true),
-            (true, true, true),
+        for (allow_consent, window_consent, allow_launcher_consent) in [
+            (false, None, false),
+            (true, None, false),
+            (false, Some(WindowKind::Native), false),
+            (false, Some(WindowKind::Xwayland), false),
+            (false, None, true),
+            (true, Some(WindowKind::Native), true),
         ] {
             let channel = Channel {
                 allow_consent,
-                allow_window_consent,
+                window_consent,
                 allow_launcher_consent,
                 ..Channel::default()
             };
             assert_eq!(bar.enabled(&channel), allow_consent);
             assert_eq!(launcher.enabled(&channel), allow_launcher_consent);
-            assert_eq!(window.enabled(&channel), allow_window_consent);
-            assert_eq!(updates.enabled(&channel), allow_window_consent);
+            assert_eq!(window.enabled(&channel), window_consent.is_some());
+            assert_eq!(updates.enabled(&channel), window_consent.is_some());
         }
     }
 }
