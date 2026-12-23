@@ -2,7 +2,7 @@
 
 **Goal — full desktop control with the user's permission.** An agent should be able to find an application in the launcher or Overview, manage its windows across workspaces and outputs, inspect and capture an authorized surface, and interact with Wayland and XWayland applications. Bind accessibility objects to the granted window and guard keyboard and pointer delivery against focus changes, modals and physical takeover. Rune controls are the first test surfaces.
 
-**Next work — private desktop QA.** Verify Settings control discovery on its private AT-SPI bus. Extend the [shared desktop demo](../architecture/computer-use.md#switch-between-private-applications) to navigate Settings and check the resulting page in the trace and screenshots. Automate rejection of stale targets across more window replacements. Production grants stay disabled.
+**Next work — private desktop QA.** Extend window identity checks to nested dialogs, siblings and root replacements. Verify that old references and captures fail even when the new window looks identical. Expand capture and pointer tests across display scales and rotations. Production grants stay disabled.
 
 **Release evidence.** Group outstanding operator checks with release verification so development can continue unattended. The [static and changing bar rehearsals](../architecture/computer-use.md#verify-status-bar-stop-on-physical-displays) passed on DP-3 alone. The operator reported completing the synthetic Audio rehearsal on DRM. Multiple displays, per-display [Audio STOP receipts](../architecture/computer-use.md#check-an-audio-receipt) and a personal audio session still need verification.
 
@@ -14,7 +14,7 @@ The seven broad milestones cover six implementation areas and final release veri
 
 | Milestone | Working today | Remaining outcome |
 | --- | --- | --- |
-| [Development QA](#development-qa-and-daily-desktop-use) | Strata, Firefox and Settings share a private compositor. Private runs cover Settings pixels and clicks, a GTK dialog and optional recording. | Verify Settings controls through AT-SPI and the shared demo. Expand replacement and display coverage. |
+| [Development QA](#development-qa-and-daily-desktop-use) | Strata, Firefox and Settings share a private compositor. Private runs cover Settings discovery and navigation, a GTK dialog and optional recording. | Verify more window replacements, GPU-backed content and display changes. |
 | [Live inspection](#live-inspection) | Private grants cover a bar, selected windows, launcher rows and synthetic Audio. | Complete broker integration and verify consent and revocation across physical displays and live services. |
 | [Semantic actions and window management](#semantic-actions-and-window-management) | Offline sliders and isolated window operations work. | Deliver authorized live changes once and report their observed outcomes. |
 | [Scoped capture](#scoped-capture) | Private windows support screenshots and numbered controls. | Authorize live frames, annotations and post-action screenshots. |
@@ -45,9 +45,9 @@ Run [`mise run test-zenity`](../architecture/computer-use.md#type-into-an-isolat
 - [x] **Direct modal dialog** — [Bind one dialog](../architecture/computer-use.md#operate-a-private-modal-dialog) to its root in an application group. Block parent operations and reject stale references and captures when an identical dialog reopens.
 - [ ] **Additional windows** — Extend identity checks to nested dialogs, siblings and arbitrary root replacements. Keep ambiguous windows blocked and require fresh references and captures.
 - [x] **Private Settings frames** — Verify screenshots and pointer navigation on a 1× debug `private-qa` build with CPU-rendered Rune frames in `wl_shm`.
-- [ ] **Settings controls** — Verify private AT-SPI discovery and automate navigation with evidence of the destination page in the shared desktop run.
+- [x] **Settings controls** — In the [shared desktop demo](../architecture/computer-use.md#switch-between-private-applications), use the private Rune AT-SPI tree to identify the **Bar** button, click its mark and verify the **Edge position** label and a new frame in the second capture.
 - [ ] **Display coverage** — Cover GPU-backed content, mixed output scales, rotation and hotplug.
-- [x] **Shared desktop evidence** — Include cross-application actions, refusal codes, five screenshots, the first failure and a rerun command with `mise run qa-strata -- --desktop`. Settings coverage is limited to focus and keyboard ownership.
+- [x] **Shared desktop evidence** — Include cross-application actions, refusal codes, seven desktop screenshots, the first failure and a rerun command with `mise run qa-strata -- --desktop`.
 - [x] **Fresh checkout** — An agent followed the [bundled instructions](../../.agents/skills/kylver-computer-use/SKILL.md) and verified all four private workflows without operator input.
 - [x] **Continuous video** — [Record focused private application roots](../architecture/computer-use.md#record-a-private-application-session) between checkpoints. Verify the encoded output and black frames when capture is blocked.
 
@@ -335,7 +335,7 @@ These tasks belong to `kylver-dev-driver` and its private fixtures. Keep each be
 
 - [ ] **Native accessibility**
 
-  Enable Rune Linux accessibility in the shell and Settings. Verify registration, named controls and slider actions on a private AT-SPI bus without an automation grant. Retain the existing scene audit and ensure unavailable accessibility services do not break first-party inspection or expose protected text.
+  The private Settings debug build publishes read-only Rune controls. Extend native accessibility to the shell and regular Settings builds. Verify registration, named controls and slider actions on a private AT-SPI bus without an automation grant. Retain the existing scene audit and ensure unavailable accessibility services do not break first-party inspection or expose protected text.
 
 - [ ] **Application binding**
 
@@ -419,7 +419,8 @@ The [operator guide](../architecture/computer-use.md) gives commands and example
 | Matching window titles | `mise run test-zenity` distinguished two identically titled dialogs in separate sandboxes through AT-SPI. The driver blocked a click on the background window’s capture, rejected it after a new capture and refused input to a replacement window. | Arbitrary root replacements. |
 | Same-process modal | All 16 `mise run test-zenity` tests and 52 headless Wayland checks passed. The GTK4 fixture blocked parent requests, accepted a dialog click and text, reported `Confirmed 42` and rejected the old reference and capture after reopening. The compositor refused a cross-client parent in the same sandbox. | One direct modal in a group. Dialog accessibility and annotations remain ambiguous. |
 | Shared desktop | `mise run demo-desktop` verified focus across three applications and rejected dry runs using a background window, the wrong expected focus, a stale capture or a closed browser reference. Five screenshots and a trace recorded the run, including the Strata preview and Firefox submission. | This run checked Settings focus and keyboard ownership only. |
-| Private Settings | A separate 1× debug run captured the 1416 × 876 Settings window and used four clicks to navigate from Displays through Appearance, Bar and Launcher and back to Displays. | CPU-rendered shared memory. AT-SPI and shared demo navigation still need verification. |
+| Private Settings | A separate 1× debug run captured the 1416 × 876 Settings window and used four clicks to navigate from Displays through Appearance, Bar and Launcher and back to Displays. | CPU-rendered shared memory only. |
+| Shared Settings navigation | `mise run qa-strata -- --desktop --record --video` captured Settings before and after a click on the **Bar** mark. The private AT-SPI tree exposed **Edge position** on the destination page. All 20 PNGs matched the traces, including seven from the shared desktop. The driver refused seven desktop dry runs. All four session recordings decoded successfully. | Settings navigation used private pointer input. Live access and semantic actions for Settings remain closed. |
 | Presentation | Per-output DRM tests cover vblank correlation, sequence wrap, a frozen capture selector and an active mirror with a sleeping source. | Physical scanout on independent CRTCs, hardware timestamps and capture correlation. |
 | Emergency stop | The operator reported success with the DRM no-access drill at `939c565d`. No per-trigger results or display configuration were supplied. | See DRM status bar STOP for both triggers with a private grant on DP-3. Multiple outputs remain unverified. |
 | Audio rehearsal | `mise run test` passed 484 service tests and 64 broker tests, including an approved read and cancellation with private mock peers. `mise run test-scenarios` passed all seven offline cases. | Validate real Audio separately. |
