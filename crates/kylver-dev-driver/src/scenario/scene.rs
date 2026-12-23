@@ -71,6 +71,17 @@ struct Overview {
     selected_window: Option<String>,
 }
 
+impl Window {
+    fn bounds_match(&self, expected: Option<bool>) -> Result<bool> {
+        let Some(expected) = expected else {
+            return Ok(true);
+        };
+        let desired = bounds(self.desired_bounds_logical)?;
+        let visual = bounds(self.visual_bounds_logical)?;
+        Ok((desired == visual) == expected)
+    }
+}
+
 impl Scene {
     pub fn matches(&self, predicate: &Predicate, aliases: &Bindings) -> Result<bool> {
         match predicate {
@@ -86,15 +97,7 @@ impl Scene {
                 let Some(w) = self.windows.iter().find(|w| w.id == id) else {
                     return Ok(*absent == Some(true));
                 };
-                let geometry = match bounds_match {
-                    None => true,
-                    Some(expected) => {
-                        let desired = bounds(w.desired_bounds_logical)?;
-                        let visual = bounds(w.visual_bounds_logical)?;
-                        (desired == visual) == *expected
-                    }
-                };
-                Ok(geometry
+                Ok(w.bounds_match(*bounds_match)?
                     && *absent != Some(true)
                     && focused.is_none_or(|v| v == w.focused)
                     && floating.is_none_or(|v| v == w.floating)
@@ -121,27 +124,13 @@ impl Scene {
                 filter,
                 visible,
                 selected,
-            } => {
-                if self.overview != *active {
-                    return Ok(false);
-                }
-                let Some(state) = &self.overview_state else {
-                    return Ok(!active);
-                };
-                let selection = selected.as_deref().map(|v| aliases.get(v)).transpose()?;
-                let windows = visible
-                    .as_ref()
-                    .map(|list| {
-                        list.iter()
-                            .map(|v| aliases.get(v))
-                            .collect::<Result<Vec<_>>>()
-                    })
-                    .transpose()?;
-                Ok(*active
-                    && filter.as_ref().is_none_or(|v| *v == state.filter)
-                    && windows.is_none_or(|v| v == state.visible_windows)
-                    && selection.is_none_or(|v| Some(v) == state.selected_window.as_deref()))
-            }
+            } => self.overview_matches(
+                *active,
+                filter.as_deref(),
+                visible.as_deref(),
+                selected.as_deref(),
+                aliases,
+            ),
             Predicate::TiledNonoverlap(expected) => Ok(self.tiles_separate()? == *expected),
             Predicate::Settled(expected) => Ok(self.settled() == *expected),
         }
@@ -149,6 +138,34 @@ impl Scene {
 
     pub fn settled(&self) -> bool {
         !self.settling && !self.windows.iter().any(|w| w.settling)
+    }
+
+    fn overview_matches(
+        &self,
+        active: bool,
+        filter: Option<&str>,
+        visible: Option<&[String]>,
+        selected: Option<&str>,
+        aliases: &Bindings,
+    ) -> Result<bool> {
+        if self.overview != active {
+            return Ok(false);
+        }
+        let Some(state) = &self.overview_state else {
+            return Ok(!active);
+        };
+        let selection = selected.map(|v| aliases.get(v)).transpose()?;
+        let windows = visible
+            .map(|list| {
+                list.iter()
+                    .map(|v| aliases.get(v))
+                    .collect::<Result<Vec<_>>>()
+            })
+            .transpose()?;
+        Ok(active
+            && filter.is_none_or(|v| v == state.filter)
+            && windows.is_none_or(|v| v == state.visible_windows)
+            && selection.is_none_or(|v| Some(v) == state.selected_window.as_deref()))
     }
 
     fn tiles_separate(&self) -> Result<bool> {
