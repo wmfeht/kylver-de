@@ -299,6 +299,16 @@ pub(super) fn exchange_until<T>(
     submit_by: Instant,
     receive: impl FnOnce(&mut dyn BufRead) -> Option<T>,
 ) -> Result<Option<T>, Code> {
+    exchange_for(child, request, submit_by, HOST_TIMEOUT, receive)
+}
+
+pub(super) fn exchange_for<T>(
+    child: &mut Child,
+    request: &impl Serialize,
+    submit_by: Instant,
+    reply_timeout: Duration,
+    receive: impl FnOnce(&mut dyn BufRead) -> Option<T>,
+) -> Result<Option<T>, Code> {
     let tx = child.stdin.as_ref().ok_or(Code::Unavailable)?;
     let writable = ready(tx, PollFlags::OUT, submit_by);
     if Instant::now() >= submit_by {
@@ -306,7 +316,7 @@ pub(super) fn exchange_until<T>(
     }
     writable.map_err(|_| Code::Unavailable)?;
     // Drain a submitted request even if the wait expires, so its reply and clock stay in sync.
-    let deadline = Instant::now() + HOST_TIMEOUT;
+    let deadline = Instant::now() + reply_timeout;
     let mut tx = child.stdin.take().ok_or(Code::Unavailable)?;
     let rx = child.stdout.take().ok_or(Code::Unavailable)?;
     // One writer, with a frame bounded to Linux PIPE_BUF. Retire both ends on any
