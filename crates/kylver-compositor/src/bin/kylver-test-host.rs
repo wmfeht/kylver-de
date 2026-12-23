@@ -47,6 +47,9 @@ enum Request {
     Advance {
         advance_ms: u64,
     },
+    ApplicationSlot {
+        application_slot: u64,
+    },
     Sample {
         sample: u64,
     },
@@ -98,6 +101,13 @@ fn serve(host: &HeadlessHandle) -> Result<()> {
                         &json!({"status":"advanced","virtual_ms":ms}),
                         128,
                     )?;
+                    continue;
+                }
+                Some(false)
+            }
+            Ok(Some(Request::ApplicationSlot { application_slot })) => {
+                if let Some(slot) = host.application_slot(WindowId(application_slot))? {
+                    write_frame(&mut output, &json!({"status":"bound","slot":slot}), 128)?;
                     continue;
                 }
                 Some(false)
@@ -168,6 +178,25 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn application_slot_requires_a_window_id_only() {
+        let decode = serde_json::from_value::<Request>;
+        assert!(matches!(
+            decode(json!({"application_slot":42})),
+            Ok(Request::ApplicationSlot {
+                application_slot: 42
+            })
+        ));
+        for value in [
+            json!({"application_slot":"1"}),
+            json!({"application_slot":-1}),
+            json!({"application_slot":33,"slot":2}),
+            json!({"application_slot":33,"sample":33}),
+        ] {
+            assert!(decode(value).is_err());
+        }
+    }
 
     #[test]
     fn legacy_click_and_pixel_gesture_packets_are_distinct_and_strict() {
