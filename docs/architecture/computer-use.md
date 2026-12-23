@@ -11,7 +11,7 @@ The CLI and both development hosts share the versioned JSONL protocol in `kylver
 | [Private launcher rehearsal](#rehearse-launcher-selection) | A separate debug grant shares visible result positions, selection and input routing without names, query text or actions. | A private nested desktop opens two disposable windows and removes one result after approval. |
 | [Private bar rehearsal](#rehearse-status-bar-inspection) | An operator can approve read-only inspection of one offline test bar in a nested window or a [private DRM session](#verify-status-bar-stop-on-physical-displays). | Separate runs check a static bar, a changing counter and refusal after STOP. |
 | `kylver-dev-driver` | Production Rune bar, Audio and Bluetooth panels with fixture services. Session actions stay in the worker. | CPU pixels and control data up to `rendered_offline`. |
-| `kylver-dev-driver --isolated` | Private headless compositor with disposable clients and an optional Wayland application. | Snapshots up to `committed`. The selected application supports keyboard input, bounded AT-SPI discovery, window screenshots and [pointer gestures](#send-pointer-gestures-to-a-private-window). Verify outcomes after `accepted`. |
+| `kylver-dev-driver --isolated` | Private headless compositor with disposable clients and up to [three applications](#switch-between-private-applications). | Snapshots up to `committed`. Supported windows offer keyboard input, bounded AT-SPI discovery, screenshots and [pointer gestures](#send-pointer-gestures-to-a-private-window). Verify outcomes after `accepted`. |
 
 The driver runs from the checkout and is excluded from desktop installation. Both modes clear the ambient desktop environment. Use driver stdio or an explicit private socket and stop on connection failure. The ordinary compositor control socket speaks a separate protocol.
 
@@ -183,7 +183,7 @@ The runner prints the owner-only `strata-qa-*` directory. Read `summary.txt` or 
 
 ## Operate a Wayland application
 
-Build the matching driver and `kylver-test-host` using the [workspace build](#run-the-regression-checks). Choose one executable when starting the driver. Pass an absolute path to `--app-exec` and repeat `--app-arg` for each literal argument. Use `--app-arg=--flag` for arguments beginning with a dash.
+Build the matching driver and `kylver-test-host` using the [workspace build](#run-the-regression-checks). Choose the primary executable when starting the driver. Pass an absolute path to `--app-exec` and repeat `--app-arg` for each literal argument. Use `--app-arg=--flag` for arguments beginning with a dash.
 
 ```sh
 target/debug/kylver-dev-driver --isolated --clients 0 --stdio \
@@ -191,6 +191,28 @@ target/debug/kylver-dev-driver --isolated --clients 0 --stdio \
 ```
 
 The application runs in Bubblewrap with a disposable home, private Wayland display, software rendering settings and no host network or session bus. It sees the system runtime under `/usr`. An executable outside `/usr` is mounted individually, so an application that needs adjacent files may fail to start. `--demo-files` mounts a read-only sample tree at `/tmp/Demo`. The request stream cannot choose another executable or attach to a personal session.
+
+### Switch between private applications
+
+Run `mise run demo-desktop` with the [Strata prerequisites](#run-strata-on-a-private-display) and `/usr/bin/firefox`. The task builds the driver, test host and Settings. It prints the path to `trace.jsonl` in a private `desktop-demo-*` directory. Pass `--strata PATH` or `--output-dir PATH` after `--` to change the executable or output parent.
+
+The demo previews `Launch.txt`, submits the Firefox form, checks Settings focus and returns to Strata. Five PNGs show the Strata and Firefox results. The trace includes dry-run refusals for background input, incorrect expected focus, a capture from the other window and the closed browser reference. Check the trace for Settings focus. Its Rune surface does not supply the pixel buffer required by this host. Surface waits, screenshots and keyboard requests can return `blocked`. AT-SPI discovery was unavailable for Settings in the private run.
+
+For an interactive session, add either or both companion flags to `--app-exec`. The preset `--app zenity` cannot take companion flags. The primary application keeps its arguments and sample files. `--with-firefox` opens a local form in `/usr/bin/firefox` with a fresh profile. `--with-settings` takes the absolute path to the Settings executable.
+
+```sh
+target/debug/kylver-dev-driver --isolated --clients 0 --stdio \
+  --app-exec "$(command -v strata)" --demo-files --app-arg=/tmp/Demo/Projects \
+  --with-firefox --with-settings "$PWD/target/debug/kylver-settings"
+```
+
+Each application runs in a separate Bubblewrap sandbox. The driver gives each one its own Wayland listener using `wp_security_context_v1` and tries to start a separate AT-SPI bus per application when inspection is granted. The test host checks window ownership against the listener's security context. Titles and app IDs are useful for checking the result but cannot establish ownership.
+
+1. Send the [handshake and snapshot](#start-an-application-session). In a group, `desktop.snapshot` returns `applications` in launch order, starting with the primary, followed by Firefox and Settings when requested. `application` always describes the primary, even after a focus change.
+2. Match the chosen entry's `window` to `windows[].ref`. Check the expected app ID and running status. Focus that reference with `window.manage`, wait for scene settlement and check `focused_window`, `keyboard_owner.ref` and any blocking modal before sending input.
+3. Wait for the expected title or accessible control before [waiting for a stable surface](#choose-the-clock). Take a fresh screenshot of the focused window and use the new revision and capture for pointer input. A capture stays bound to its source window. Capturing any application supersedes the previous capture across the session.
+
+The driver binds one window per sandbox. Stop on an unexpected dialog, a closed target or an ambiguous window. Never redirect input to a matching title.
 
 ### Test file changes in a disposable workspace
 
@@ -207,7 +229,7 @@ For an independent check, add `--verify-demo create` or `--verify-demo rename` a
 
 ### Start an application session
 
-Send one line at a time. Check the environment, timing and grants, then substitute `application.window` for `WINDOW_REF` throughout the session. Confirm the expected app ID and `application.title` before typing.
+Send one line at a time. Check the environment, timing and grants, then substitute `application.window` for `WINDOW_REF` in this single-application example. For a group, use the chosen `applications` entry instead. Confirm the expected app ID and title before typing.
 
 ```jsonl
 {"id":1,"op":"hello","version":1,"timing":"hybrid","request":["inspect","window_manage","foreground_input","capture"]}
