@@ -23,8 +23,9 @@ fn relocate_explicit_fixture_preserves_focused_neighbor_and_source_output() {
     let second = session.map(2);
     session.sync("map both");
     harness.add_dp2(120, "second output");
-    handle.advance_animations(1500).expect("settle");
     let read = || handle.compositor_snapshot().expect("snapshot");
+    assert!(read().windows.iter().all(|w| w.settling));
+    handle.advance_animations(1500).expect("settle");
     let before = read();
     let target = before
         .windows
@@ -61,10 +62,15 @@ fn relocate_explicit_fixture_preserves_focused_neighbor_and_source_output() {
     let output = || Output("DP-2".to_owned());
     assert!(relocate(id, hidden.structural_revision, output(), true));
     assert!(relocate(id, hidden.structural_revision, output(), false));
+    handle.advance_animations(1500).expect("settle transfer");
     let transferred = read();
     let moved = window(&transferred, id);
     assert_eq!(moved.output_name, "DP-2");
     assert_eq!(moved.workspace_id, 1);
+    assert_eq!(transferred.focused_window_id, Some(neighbor.id));
+    assert_eq!(moved.visual_bounds_logical, moved.desired_bounds_logical);
+    assert!(!moved.settling);
+    assert!(!transferred.settling);
     assert!(relocate(
         id,
         transferred.structural_revision,

@@ -249,11 +249,14 @@ impl KylverState {
                     .unwrap_or_else(|| win_state.desired_pose.clone());
                 let geometry = logical_bounds(&pose);
                 let desired = logical_bounds(&win_state.desired_pose);
+                // Only the focused workspace gets desktop springs. Other outputs draw the desired pose.
+                let awaiting_pose = win_state.workspace_key() == self.core.focused_workspace_key()
+                    && self.reconciler.visual_pose_ref(id).is_none();
                 let settling = self.reconciler.is_window_geometry_animating(id)
                     || (!self.core.is_overview_active()
                         && !win_state.stashed
                         && self.is_window_visible(id)
-                        && (self.reconciler.visual_pose_ref(id).is_none() || geometry != desired));
+                        && (awaiting_pose || geometry != desired));
                 let output_id = self
                     .core
                     .output_for_window(id)
