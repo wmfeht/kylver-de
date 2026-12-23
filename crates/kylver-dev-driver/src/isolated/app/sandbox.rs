@@ -57,6 +57,7 @@ fn base(display: &Path, bus: Option<&Path>) -> Command {
         .args(["--setenv", "MOZ_ENABLE_WAYLAND", "1"])
         .args(["--setenv", "GSK_RENDERER", "cairo"])
         .args(["--setenv", "RUNE_CPU_FIRST", "only"])
+        .args(["--setenv", "KYLVER_PRIVATE_APP_QA", "1"])
         .args(["--setenv", "LIBGL_ALWAYS_SOFTWARE", "1"])
         .args(["--setenv", "GSETTINGS_BACKEND", "memory"])
         .args(["--setenv", "WAYLAND_DISPLAY", "wayland-0"])

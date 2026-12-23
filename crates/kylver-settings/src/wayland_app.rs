@@ -44,6 +44,8 @@ use crate::{SETTINGS_HEIGHT, SETTINGS_WIDTH};
 mod events;
 mod input;
 mod keyboard;
+#[cfg(all(feature = "private-qa", debug_assertions))]
+mod pixels;
 mod polling;
 mod startup;
 use events::{KeyboardKey, WindowEvent};
@@ -113,6 +115,8 @@ pub(crate) const fn adaptive_poll_interval(
 }
 
 struct WaylandAppState {
+    #[cfg(all(feature = "private-qa", debug_assertions))]
+    pixels: Option<pixels::Frames>,
     compositor: Option<wl_compositor::WlCompositor>,
     wm_base: Option<xdg_wm_base::XdgWmBase>,
     rune_manager: Option<KylverRuneSurfaceManagerV1>,
@@ -165,6 +169,8 @@ impl Drop for WaylandAppState {
 impl WaylandAppState {
     fn new() -> Self {
         Self {
+            #[cfg(all(feature = "private-qa", debug_assertions))]
+            pixels: None,
             compositor: None,
             wm_base: None,
             rune_manager: None,
@@ -257,6 +263,13 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WaylandAppState {
                 interface,
                 version,
             } => match interface.as_str() {
+                #[cfg(all(feature = "private-qa", debug_assertions))]
+                "wl_shm" if state.pixels.is_none() && pixels::requested() => {
+                    state.pixels = Some(pixels::Frames::new(
+                        registry.bind(name, 1, qh, ()),
+                        qh.clone(),
+                    ));
+                }
                 "wl_compositor" => {
                     state
                         .compositor

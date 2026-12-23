@@ -350,6 +350,10 @@ impl LoopData {
                 );
                 self.xdg_surface
                     .set_window_geometry(0, 0, w as i32, h as i32);
+                #[cfg(all(feature = "private-qa", debug_assertions))]
+                if let Some(frames) = &mut self.wayland.pixels {
+                    frames.attach(&self.wl_surface, self.runtime.runtime(), w, h, self.scale);
+                }
                 self.wl_surface.commit();
                 let _ = self.conn.flush();
             }
