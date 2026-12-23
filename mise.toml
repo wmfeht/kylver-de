@@ -477,6 +477,12 @@ raw_args = true
 interactive = true
 run = "./scripts/demo-automation-panel.sh --window"
 
+[tasks.demo-automation-xwayland]
+description = "Rehearse XWayland window replacement and inspection (allow, updates, updates-expire, deny, stop or expire) on a nested desktop"
+raw_args = true
+interactive = true
+run = "./scripts/demo-automation-panel.sh --xwayland"
+
 [tasks.demo-automation-launcher]
 description = "Rehearse launcher selection updates (allow, deny, stop or expire) on a nested desktop"
 raw_args = true
