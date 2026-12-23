@@ -114,9 +114,25 @@ SESSION
 }
 
 if [[ $backend == nested ]]; then
+    if ! revision=$(git rev-parse --verify HEAD 2>/dev/null) ||
+            [[ ! $revision =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]]; then
+        revision=unknown
+    fi
+    dirty=unknown
+    if changes=$(git status --porcelain 2>/dev/null); then
+        dirty=false
+        if [[ -n $changes ]]; then dirty=true; fi
+    fi
+    mkdir -p target/automation-panel
+    log=$(mktemp "$PWD/target/automation-panel/nested-$target-$mode.XXXXXXXX.log")
+    printf 'revision=%s dirty=%s target=%s mode=%s backend=%s\n' \
+        "$revision" "$dirty" "$target" "$mode" "$backend" >"$log"
+    echo "Verification receipt at $log"
     echo "Opening a private nested desktop. Wait for the prompt instructions in this terminal."
-    run_session
-    exit 0
+    result=0
+    run_session || result=$?
+    printf 'exit_status=%s\n' "$result" >>"$log"
+    exit "$result"
 fi
 
 require_active_console
