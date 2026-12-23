@@ -188,17 +188,21 @@ fn sandbox_listener(
     close_write
 }
 
-#[test]
-fn application_slots_follow_the_window_client_context() {
-    let harness = TestHarness::start(Size::new(1280, 720));
-    let socket = harness.handle.socket_path();
+fn security_manager(socket: &Path) -> (EventQueue<SecClient>, SecClient) {
     let conn =
         Connection::from_socket(UnixStream::connect(socket).expect("connect")).expect("Wayland");
     let mut queue = conn.new_event_queue::<SecClient>();
     let _registry = conn.display().get_registry(&queue.handle(), ());
     let mut manager = SecClient::default();
     queue.roundtrip(&mut manager).expect("registry");
+    (queue, manager)
+}
 
+#[test]
+fn application_slots_follow_the_window_client_context() {
+    let harness = TestHarness::start(Size::new(1280, 720));
+    let socket = harness.handle.socket_path();
+    let (mut queue, mut manager) = security_manager(socket);
     let engine = "kylver-dev-driver";
     let app = "org.kylver.DevelopmentApplication";
     let mut windows = Vec::new();
@@ -233,6 +237,116 @@ fn application_slots_follow_the_window_client_context() {
         session.sync("destroy");
         assert_eq!(harness.handle.application_slot(id).expect("removed"), None);
     }
+}
+
+fn map_focused(
+    session: &mut Session,
+    host: &HeadlessHandle,
+    tag: u32,
+) -> (ManagedTestWindow, WindowId) {
+    let window = session.map(tag);
+    session.sync("map toplevel");
+    let scene = host.compositor_snapshot().expect("snapshot");
+    (
+        window,
+        WindowId(scene.focused_window_id.expect("focused window")),
+    )
+}
+
+fn dialog_clients(harness: &TestHarness) -> (Session, Session) {
+    let (mut queue, mut manager) = security_manager(harness.handle.socket_path());
+    let path = harness.tmp.path().join("dialogs.sock");
+    let _listener = sandbox_listener(
+        &path,
+        &mut queue,
+        &mut manager,
+        [
+            "kylver-dev-driver",
+            "org.kylver.DevelopmentApplication",
+            "2",
+        ],
+    );
+    (Session::connect(&path), Session::connect(&path))
+}
+
+fn role(session: &Session, child: &ManagedTestWindow) -> XdgDialogV1 {
+    session
+        .state
+        .dialog_manager
+        .as_ref()
+        .expect("xdg_wm_dialog_v1")
+        .get_xdg_dialog(&child.toplevel, &session.qh, ())
+}
+
+#[test]
+fn dialog_owner_rejects_a_foreign_parent_in_the_same_slot() {
+    let harness = TestHarness::start(Size::new(1280, 720));
+    let host = &harness.handle;
+    let (mut first, mut second) = dialog_clients(&harness);
+    let (parent, root) = map_focused(&mut first, host, 1);
+    let _exported = first
+        .state
+        .exporter
+        .as_ref()
+        .expect("exporter")
+        .export_toplevel(&parent.surface, &first.qh, ());
+    first.sync("export");
+    let handle = first.state.exported_handle.take().expect("handle");
+    let (child, dialog) = map_focused(&mut second, host, 1);
+    let imported = second
+        .state
+        .importer
+        .as_ref()
+        .expect("importer")
+        .import_toplevel(handle, &second.qh, ());
+    imported.set_parent_of(&child.surface);
+    role(&second, &child).set_modal();
+    second.sync("set foreign modal");
+    let scene = host.compositor_snapshot().expect("snapshot");
+    assert!(
+        scene
+            .windows
+            .iter()
+            .any(|w| w.id == dialog.0 && w.modal_parent == Some(root.0))
+    );
+    assert_eq!(host.application_slot(root).expect("parent"), Some(2));
+    assert_eq!(host.application_slot(dialog).expect("child"), Some(2));
+    assert_eq!(host.dialog_owner(dialog, root).expect("query"), None);
+}
+
+#[test]
+fn dialog_owner_tracks_the_live_modal_parent_only() {
+    let harness = TestHarness::start(Size::new(1280, 720));
+    let host = &harness.handle;
+    let (mut session, _other) = dialog_clients(&harness);
+    let (parent, root) = map_focused(&mut session, host, 1);
+    let (_sibling, sibling) = map_focused(&mut session, host, 2);
+    let (child, dialog) = map_focused(&mut session, host, 3);
+    let role = role(&session, &child);
+    child.toplevel.set_parent(Some(&parent.toplevel));
+    session.sync("set parent");
+    let owner = |dialog, root| host.dialog_owner(dialog, root).expect("dialog query");
+    assert_eq!(owner(dialog, root), None);
+    role.set_modal();
+    session.sync("set modal");
+    assert_eq!(owner(dialog, root), Some(2));
+    for wrong in [sibling, dialog, WindowId(u64::MAX)] {
+        assert_eq!(owner(dialog, wrong), None);
+    }
+    assert_eq!(owner(root, dialog), None);
+    role.unset_modal();
+    session.sync("unset modal");
+    assert_eq!(owner(dialog, root), None);
+    role.set_modal();
+    session.sync("restore modal");
+    assert_eq!(owner(dialog, root), Some(2));
+    parent.destroy();
+    session.sync("remove parent");
+    assert_eq!(owner(dialog, root), None);
+    role.destroy();
+    child.destroy();
+    session.sync("remove dialog");
+    assert_eq!(owner(dialog, root), None);
 }
 
 fn check_sandbox_globals(sbx_client: &SecClient) {

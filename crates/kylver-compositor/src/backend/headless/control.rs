@@ -55,6 +55,7 @@ pub(super) enum HeadlessControl {
     },
     ApplicationSlot {
         window: WindowId,
+        parent: Option<WindowId>,
         reply: mpsc::Sender<Option<u8>>,
     },
     Sample {
@@ -414,8 +415,12 @@ impl LoopData {
             HeadlessControl::Advance { ms, reply } => {
                 let _ = reply.send(self.advance_animations(ms));
             }
-            HeadlessControl::ApplicationSlot { window, reply } => {
-                let _ = reply.send(self.application_slot(window));
+            HeadlessControl::ApplicationSlot {
+                window,
+                parent,
+                reply,
+            } => {
+                let _ = reply.send(self.application_slot(window, parent));
             }
             HeadlessControl::Sample { window, reply } => {
                 let _ = reply.send(self.sample_window(window));

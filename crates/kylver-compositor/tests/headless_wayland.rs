@@ -43,6 +43,13 @@ use wayland_protocols::{
     },
     xdg::{
         decoration::zv1::client::{zxdg_decoration_manager_v1, zxdg_toplevel_decoration_v1},
+        dialog::v1::client::{xdg_dialog_v1::XdgDialogV1, xdg_wm_dialog_v1::XdgWmDialogV1},
+        foreign::zv2::client::{
+            zxdg_exported_v2::{self, ZxdgExportedV2},
+            zxdg_exporter_v2::ZxdgExporterV2,
+            zxdg_imported_v2::ZxdgImportedV2,
+            zxdg_importer_v2::ZxdgImporterV2,
+        },
         shell::client::{xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base},
     },
 };
@@ -140,6 +147,10 @@ struct TestClient {
     subcompositor: Option<wl_subcompositor::WlSubcompositor>,
     shm: Option<wl_shm::WlShm>,
     wm_base: Option<xdg_wm_base::XdgWmBase>,
+    dialog_manager: Option<XdgWmDialogV1>,
+    exporter: Option<ZxdgExporterV2>,
+    importer: Option<ZxdgImporterV2>,
+    exported_handle: Option<String>,
     decoration_manager: Option<zxdg_decoration_manager_v1::ZxdgDecorationManagerV1>,
     seat: Option<wl_seat::WlSeat>,
     data_device_manager: Option<wl_data_device_manager::WlDataDeviceManager>,
