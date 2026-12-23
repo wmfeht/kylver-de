@@ -1555,3 +1555,46 @@ fn agent_consent_rejects_stale_audio_and_unmatched_pointer_approvals() {
         }
     });
 }
+
+#[cfg(debug_assertions)]
+#[test]
+fn audio_demo_prompt_shows_stop_interval_and_checks_direct_denial() {
+    if !kylver_protocol::ipc::broker::scene::audio_demo_requested() {
+        let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "luau_modal::tests::audio_demo_prompt_shows_stop_interval_and_checks_direct_denial",
+            ])
+            .env("KYLVER_TEST_AUDIO_INSPECTION", "1")
+            .output()
+            .expect("run test with demo opt-in");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        return;
+    }
+    let active = ActiveModalState::new();
+    let (prompt, mut decision) =
+        kylver_services::ConsentPrompt::channel("/usr/bin/test (PID 100)".into());
+    assert!(active.open_agent_consent(prompt));
+    let mut driver = consent_driver(&active);
+    assert!(consent_text(&driver).contains("5 seconds to stop"));
+    let button = driver
+        .cpu_runtime()
+        .runtime()
+        .elements()
+        .into_iter()
+        .find(|e| e.accessible_name.as_deref() == Some("Deny") && e.role == "button")
+        .expect("Deny");
+    let [x, y, w, h] = button.visible;
+    let (x, y) = (x + w * 0.5, y + h * 0.5);
+    driver.on_pointer_move(x, y);
+    driver.on_pointer_button(x, y, rune::PointerButton::Primary, false);
+    assert!(active.is_open());
+    driver.on_pointer_button(x, y, rune::PointerButton::Primary, true);
+    driver.on_pointer_button(x, y, rune::PointerButton::Primary, false);
+    assert_eq!(decision.try_recv(), Ok(false));
+    assert!(!active.is_open());
+}

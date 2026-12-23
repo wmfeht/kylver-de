@@ -170,3 +170,9 @@ fn expired_ticket_closes_the_held_socket() {
         assert!(service.tickets.consume(OWNER, 9).is_err());
     });
 }
+
+#[test]
+fn audio_demo_only_extends_the_private_rehearsal_ticket() {
+    assert_eq!(ticket_lifetime(false), Duration::from_secs(3));
+    assert_eq!(ticket_lifetime(true), Duration::from_secs(8));
+}

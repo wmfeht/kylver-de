@@ -7,6 +7,8 @@ mod peer;
 use kylver_protocol::ipc::broker::scene::PANEL_PROMPT_SECONDS;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
+#[cfg(debug_assertions)]
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
@@ -85,11 +87,21 @@ pub struct ConsentPrompt {
     id: u64,
     caller: String,
     decision: oneshot::Sender<bool>,
+    #[cfg(debug_assertions)]
+    explicit_denial: Option<Arc<AtomicBool>>,
 }
 
 impl ConsentPrompt {
     pub fn channel(caller: String) -> (Self, oneshot::Receiver<bool>) {
         Self::new(caller, None)
+    }
+
+    #[cfg(debug_assertions)]
+    fn track_audio_denial(mut self) -> Self {
+        if kylver_protocol::ipc::broker::scene::audio_demo_requested() {
+            self.explicit_denial = Some(Arc::new(AtomicBool::new(false)));
+        }
+        self
     }
 
     pub fn panel_for_client(
@@ -184,6 +196,8 @@ impl ConsentPrompt {
                 panel,
                 caller,
                 decision,
+                #[cfg(debug_assertions)]
+                explicit_denial: None,
             },
             receiver,
         )
@@ -209,6 +223,14 @@ impl ConsentPrompt {
 
     pub fn current(&self) -> bool {
         self.panel.as_deref().is_none_or(PanelClient::current)
+    }
+
+    pub fn deny_by_user(self) {
+        #[cfg(debug_assertions)]
+        if let Some(denial) = &self.explicit_denial {
+            denial.store(true, Ordering::Release);
+        }
+        self.answer(false);
     }
 
     pub fn answer(self, allow: bool) {
@@ -307,6 +329,10 @@ impl AgentConsentService {
         let safe =
             || self.ready() && valid() && self.revocations.load(Ordering::Acquire) == initial;
         let (prompt, mut decision) = ConsentPrompt::channel(caller);
+        #[cfg(debug_assertions)]
+        let prompt = prompt.track_audio_denial();
+        #[cfg(debug_assertions)]
+        let explicit_denial = prompt.explicit_denial.clone();
         let id = prompt.id;
         if !safe()
             || self
@@ -331,7 +357,15 @@ impl AgentConsentService {
         while safe() && tokio::time::Instant::now() < end {
             tokio::select! {
                 result = &mut decision => {
-                    return (result == Ok(true) && safe() && tokio::time::Instant::now() < end).then_some(guard);
+                    let answer = result.ok()?;
+                    if !safe() || tokio::time::Instant::now() >= end {
+                        return None;
+                    }
+                    #[cfg(debug_assertions)]
+                    if !answer && explicit_denial.is_some_and(|d| d.load(Ordering::Acquire)) {
+                        eprintln!("Audio demo denied by user");
+                    }
+                    return answer.then_some(guard);
                 },
                 () = tokio::time::sleep(Duration::from_millis(100)) => {},
                 () = tokio::time::sleep_until(end) => break,

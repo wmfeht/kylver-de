@@ -173,10 +173,15 @@ async fn start_shell(
 }
 
 async fn run(case: Case) {
+    exercise(case, false).await;
+}
+
+async fn exercise(case: Case, rehearsal: bool) {
     let bus = Bus::new();
     let (mut link, child) = start_shell(&bus, case).await;
     let exe = std::env::current_exe().expect("binary");
     let host = Host {
+        rehearsal,
         address: bus.address.clone(),
         control: bus.dir.path().join("control"),
         compositor: TrustedExecutable::sibling("kylver", Some(&exe)).expect("binary"),
@@ -189,7 +194,7 @@ async fn run(case: Case) {
         &server,
         "demo".into(),
         json!(3),
-        Instant::now() + Duration::from_secs(5),
+        Instant::now() + Duration::from_secs(10),
     );
     let drive = async {
         let (mut peer, _) = ready.accept().await.expect("probe");
@@ -212,7 +217,8 @@ async fn run(case: Case) {
         let shown = Instant::now();
         match case {
             Case::Stop => {
-                sleep(Duration::from_millis(50)).await;
+                let delay_ms = if rehearsal { 3500 } else { 50 };
+                sleep(Duration::from_millis(delay_ms)).await;
                 watch.write_all(b"stop").await.expect("stop");
             }
             Case::ReplaceShell => {
@@ -223,7 +229,8 @@ async fn run(case: Case) {
                 .expect("disconnect"),
             _ => {
                 assert_eq!(link.read_u8().await.expect("read"), b'r');
-                assert!(shown.elapsed() >= Duration::from_millis(950));
+                let minimum_ms = if rehearsal { 4950 } else { 950 };
+                assert!(shown.elapsed() >= Duration::from_millis(minimum_ms));
                 if case == Case::StopDuringRead {
                     watch.write_all(b"stop").await.expect("stop");
                 }
@@ -234,7 +241,7 @@ async fn run(case: Case) {
         }
         assert!(watch.read_u8().await.is_err());
     };
-    let (result, ()) = timeout(Duration::from_secs(6), async {
+    let (result, ()) = timeout(Duration::from_secs(11), async {
         tokio::join!(deliver, drive)
     })
     .await
@@ -288,4 +295,10 @@ async fn audio_demo_denial_stop_and_peer_loss_prevent_read_and_disclosure() {
 #[tokio::test]
 async fn audio_demo_does_not_forward_socket_to_another_sessions_shell() {
     run(Case::OtherSession).await;
+}
+
+#[tokio::test]
+async fn audio_demo_rehearsal_waits_five_seconds_and_honors_late_stop() {
+    exercise(Case::Stop, true).await;
+    exercise(Case::Allow, true).await;
 }

@@ -129,3 +129,55 @@ fn agent_consent_panel_requires_a_named_connection_and_live_caller_before_approv
     pending.answer(true);
     assert_eq!(decision.try_recv(), Ok(false));
 }
+
+#[cfg(debug_assertions)]
+#[test]
+fn audio_demo_marks_only_an_explicit_current_user_denial() {
+    if let Ok(kind) = std::env::var("TEST_DENIAL_CHILD") {
+        let ttl = if kind == "expired" {
+            Duration::ZERO
+        } else {
+            TTL
+        };
+        let (hub, service) = fixture(move |prompt| {
+            if kind == "automatic" {
+                prompt.answer(false);
+            } else {
+                prompt.deny_by_user();
+            }
+            true
+        });
+        assert!(
+            !hub.runtime_handle()
+                .block_on(service.ask("fixture".into(), || true, ttl))
+        );
+        return;
+    }
+    for (enabled, kind, expected) in [
+        ("1", "manual", 1),
+        ("0", "manual", 0),
+        ("true", "manual", 0),
+        ("1", "automatic", 0),
+        ("1", "expired", 0),
+    ] {
+        let result = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "hub::agent_consent::tests::audio_demo_marks_only_an_explicit_current_user_denial",
+                "--nocapture",
+            ])
+            .env("TEST_DENIAL_CHILD", kind)
+            .env("KYLVER_TEST_AUDIO_INSPECTION", enabled)
+            .output()
+            .expect("child");
+        assert!(result.status.success());
+        let err = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(
+            err.lines()
+                .filter(|l| *l == "Audio demo denied by user")
+                .count(),
+            expected,
+            "{err}"
+        );
+    }
+}

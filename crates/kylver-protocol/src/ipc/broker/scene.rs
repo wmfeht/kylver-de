@@ -22,6 +22,16 @@ pub const HANDSHAKE: Duration = Duration::from_secs(1);
 pub const PANEL_PROMPT_SECONDS: u64 = 15;
 pub const PANEL_READ_SECONDS: u64 = 10;
 pub const PANEL_READ_LIMIT: u16 = 8;
+#[cfg(debug_assertions)]
+pub const AUDIO_DEMO_TICKET_SECONDS: u64 = 8;
+#[cfg(debug_assertions)]
+pub const AUDIO_DEMO_STOP_SECONDS: u64 = 5;
+
+#[cfg(debug_assertions)]
+#[must_use]
+pub fn audio_demo_requested() -> bool {
+    std::env::var_os("KYLVER_TEST_AUDIO_INSPECTION").is_some_and(|v| v == "1")
+}
 
 #[must_use]
 pub fn path(control: &Path) -> PathBuf {

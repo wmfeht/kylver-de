@@ -9,14 +9,45 @@ use rune::{Cursor, El, col, el, row, spacer, text};
 
 use super::LuauModalSurface;
 
+fn audio_scope() -> String {
+    #[cfg(debug_assertions)]
+    if kylver_protocol::ipc::broker::scene::audio_demo_requested() {
+        let seconds = kylver_protocol::ipc::broker::scene::AUDIO_DEMO_STOP_SECONDS;
+        return format!(
+            "Allow one read of the default output’s volume and mute state. You have {seconds} seconds to stop the read after STOP appears."
+        );
+    }
+    "Allow one read of the default output’s volume and mute state.".to_owned()
+}
+
 impl LuauModalSurface {
+    pub(super) fn audio_rehearsal(&self) -> bool {
+        #[cfg(debug_assertions)]
+        if kylver_protocol::ipc::broker::scene::audio_demo_requested() {
+            return matches!(
+                self.active_modal.agent_consent(),
+                Some((_, _, ConsentPurpose::Audio))
+            );
+        }
+        false
+    }
+
+    pub(super) fn deny_by_key(&self) -> bool {
+        if self.audio_rehearsal()
+            && let Some(id) = self.rendered_consent.get()
+        {
+            return self.active_modal.deny_agent_consent_by_user(id);
+        }
+        self.active_modal.deny_agent_consent()
+    }
+
     pub(super) fn consent_body(&self, look: &KylverLook, style: PanelStyle) -> Option<El> {
         let (id, caller, purpose) = self.active_modal.agent_consent()?;
         let seconds = purpose.prompt_timeout().as_secs();
         let (title, scope, allow) = match purpose {
             ConsentPurpose::Audio => (
                 "Share audio settings once?".to_owned(),
-                "Allow one read of the default output’s volume and mute state.".to_owned(),
+                audio_scope(),
                 "Allow once".to_owned(),
             ),
             #[cfg(debug_assertions)]
