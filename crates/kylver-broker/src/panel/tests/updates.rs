@@ -302,3 +302,33 @@ async fn stop_during_client_validation_withholds_the_snapshot_and_cursor() {
     assert!(!s.panel.snapshots.contains(&pending));
     assert_eq!(s.read(snapshot).await, Err(ErrorCode::Denied));
 }
+
+#[tokio::test]
+async fn timed_out_wait_can_resume_a_queued_refresh_after_the_caller_was_idle() {
+    let mut sessions = Vec::new();
+    for complete in [true, false] {
+        let (mut s, mut peer, grant) = session(false).await;
+        let wait = json!({"op":"ui.wait","until":{"surface":s.panel.surface(),"stable_ms":40},"timeout_ms":40});
+        let bytes = update(grant, 72, |_| {});
+        let split = bytes.len() / 2;
+        peer.write_all(&bytes[..split]).await.expect("partial");
+        assert_eq!(s.read(wait).await, Err(ErrorCode::Timeout));
+        if complete {
+            peer.write_all(&bytes[split..]).await.expect("finish");
+        }
+        sessions.push((s, peer, complete));
+    }
+    tokio::time::sleep(HANDSHAKE).await;
+    for (mut s, _peer, complete) in sessions {
+        let snapshot = json!({"op":"desktop.snapshot","scope":s.panel.surface()});
+        let result = tokio::time::timeout(Duration::from_millis(250), s.read(snapshot))
+            .await
+            .expect("no second handshake");
+        if complete {
+            result.expect("queued update");
+            assert_eq!(s.panel.tree.frame_seq, 72);
+        } else {
+            assert_eq!(result, Err(ErrorCode::Revoked));
+        }
+    }
+}
