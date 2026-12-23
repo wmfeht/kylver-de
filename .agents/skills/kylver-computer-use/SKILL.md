@@ -20,7 +20,9 @@ For offline sliders, request `inspect` and `semantic_act` in the original handsh
 
 For isolated desktop navigation, request `inspect` and `desktop_manage`. Read window references from `desktop.snapshot`. While Overview is open, `overview_state` reports the filter, visible windows and selection. Use `desktop.manage` with `overview.set_filter` or `overview.move_selection` and verify the resulting references.
 
-Run `mise run demo-strata -- --rename` to verify a private file rename and preview. Only the combination `--demo-files --writable-demo` creates a writable sample at `/tmp/Workspace` inside the sandbox. The driver discards changes on exit. Use F2 to start renaming in Strata and check for the Rename entry before typing.
+Run `mise run qa-strata` for separate private overlay, rename and creation sessions. In the printed owner-only `strata-qa-*` directory, read `summary.txt` or `report.json` and inspect the case logs, JSONL traces and PNGs. Use `mise run qa-strata -- --video` to add `checkpoints.mp4`. It shows each screenshot for two seconds and omits intervening activity. Use trace timestamps for timing. Pass `--strata PATH` or `--output-dir PATH` after `--` to override defaults.
+
+Run `mise run demo-strata -- --create` to create an empty `Report.txt` from the context menu, or `mise run demo-strata -- --rename` to rename `Launch.txt` to `Brief.txt` and preview it. Both use `--demo-files --writable-demo` for a disposable `/tmp/Workspace`. With `--verify-demo create` or `--verify-demo rename`, close the application and poll `desktop.snapshot` with a deadline. Require the same window reference, `application.status` of `exited` and `application.workspace_verified` of `true`. The independent check needs `/usr/bin/python3` inside Bubblewrap.
 
 ### Timing and stability
 
@@ -38,7 +40,7 @@ A window or frame change restarts the interval. Use a positive `stable_ms` below
 
 ### Isolated applications
 
-The operator selects one Wayland executable at startup using `--isolated --app-exec /absolute/path` with repeatable `--app-arg`, or the `--app zenity` preset. To run the self-checking examples from the checkout, use `mise run demo-strata` for a trace and five screenshots, `mise run demo-strata -- --show` for an FFplay preview, or `mise run test-firefox` for a local form with a temporary browser profile.
+The operator selects one Wayland executable at startup using `--isolated --app-exec /absolute/path` with repeatable `--app-arg`, or the `--app zenity` preset. To run the self-checking examples from the checkout, use `mise run demo-strata` for a trace and five screenshots, `mise run demo-strata -- --show` for an FFplay preview, or `mise run test-firefox` for a local form and pointer gestures with a temporary browser profile.
 
 Request `inspect`, `window_manage` and `foreground_input` in the initial handshake. Add `capture` for images. Read `application.window` from `desktop.snapshot`, verify its app ID, focus it with `window.manage` and wait for scene settlement. Use that window reference for each placeholder below.
 
@@ -52,9 +54,13 @@ AT-SPI discovery is read-only. Check `truncated` and stop on ambiguity. A match 
 
 Use `mise run demo-strata -- --overlays` to check full and filtered screenshots on a populated file tree. For a private window, add `"annotate":{"mode":"accessibility","strategy":"raw","max_marks":128}` to `ui.screenshot`. Filter with `"role":"list item"` or `"name_suffix":".md"` inside `annotate`. Use the new capture and its own `control_map.marks` each time. Numbers can have gaps. A null `tag_bounds_px` means the number could not be placed or was hidden. On a changed frame, wait for stability and inspect again.
 
-To send a single primary click in an isolated application, request `inspect`, `capture` and `foreground_input`. Use the latest screenshot ID as `capture` instead of `ref` on `input.perform` with one event such as `{"click_px":[350,82]}`. Use a visible point inside the control in the delivered PNG. Never click the number label. Verify the recipient and focus and provide the current `expected_revision` and `expect_focus`. Reobserve on a stale frame or capture.
+For isolated pointer input, request `inspect`, `capture` and `foreground_input`. Confirm focus and keyboard ownership. Send one event per `input.perform` using the latest `capture` and a new `request_id`. Set `expect_focus` to the window reference and `expected_revision` to the settled `structural_revision`. Omit `ref`. Use `dry_run` to rehearse. Choose the target in the delivered PNG, never the number label.
 
-For a numbered control, use `capture` and `mark` from the latest returned page with `"events":[{"click":true}]` on `input.perform`. Supply the same focus and revision checks as for a pixel click. This sends a pointer click and requires the same permissions. Refused marks may be clipped, overlapping, filtered out or stale. Reinspect before trying again. Verify application state after delivery.
+- Use pixel events such as `{"hover_px":[350,82]}`, `{"click_px":[350,82]}`, `{"secondary_click_px":[350,82]}`, `{"double_click_px":[350,82]}` or `{"scroll_px":{"point":[350,82],"steps":[0,1]}}`.
+- For `{"drag_px":[[350,82],[420,130]]}`, keep the whole path on one visible Wayland surface. Use distinct endpoints within 4096 native pixels per axis.
+- With `mark` from the current page of `control_map.marks`, use `{"hover":true}`, `{"click":true}`, `{"secondary_click":true}`, `{"double_click":true}` or `{"wheel":[0,1]}`. Clipped, overlapping, filtered-out or stale marks can be refused.
+
+Scroll by integer steps `[horizontal,vertical]` from −10 to 10 per axis with at least one nonzero value. Positive values scroll right or down. Reinspect after refusal. Verify application state after delivery. Never repeat an uncertain action blindly.
 
 Before keyboard input, require `focused_window`, `keyboard_owner.ref` and any `blocking_modal.ref` to match the application. Use that reference for `input.perform` fields `ref` and `expect_focus`, and the settled `structural_revision` for `expected_revision`. Use synthetic text and at most 256 taps per batch. The driver supports printable US ASCII, navigation keys, Shift+Tab and Ctrl+L, Ctrl+A and Ctrl+F. Put `Enter` or `Escape` last. Check the result separately after `accepted`.
 
