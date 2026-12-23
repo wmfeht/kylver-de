@@ -33,9 +33,24 @@ impl Caller {
 pub(super) struct Receipt {
     caller: Caller,
     epoch: NonZeroU64,
+    pub(super) refresh_deadline: Option<Instant>,
 }
 
 impl Receipt {
+    fn invalidate_frame(&mut self, peer: &mut UnixStream, end: Instant) -> Option<Instant> {
+        let deadline = if let Some(deadline) = self.refresh_deadline {
+            deadline
+        } else {
+            if !send(peer, Event::Refreshing) {
+                return None;
+            }
+            let deadline = end.min(Instant::now() + HANDSHAKE);
+            self.refresh_deadline = Some(deadline);
+            deadline
+        };
+        (Instant::now() < deadline).then_some(deadline)
+    }
+
     pub(super) fn current(&self, state: &KylverState) -> bool {
         state.broker_badge_epoch() == Some(self.epoch)
             && state.broker_badge_presented()
@@ -45,6 +60,31 @@ impl Receipt {
                 .target
                 .current(state)
                 .is_some_and(|modal| !modal.visible)
+    }
+}
+
+impl Watch {
+    pub(super) fn refresh(&mut self, state: &KylverState) -> Option<()> {
+        let (scene, panel) = self.snapshot(state)?;
+        let receipt = self.receipt.as_mut()?;
+        let pending = panel.pending_commit.is_some();
+        if !pending && scene == self.scene && receipt.refresh_deadline.is_none() {
+            return Some(());
+        }
+        let deadline = receipt.invalidate_frame(&mut self.peer, self.lease.deadline)?;
+        if pending
+            || state
+                .shell
+                .pending_frame_dones
+                .iter()
+                .any(|&(id, _, _)| id == panel.id)
+        {
+            return Some(());
+        }
+        self.observation = Some(observation::Reply::request(state, scene.scope, deadline)?);
+        self.scene = scene;
+        receipt.refresh_deadline = None;
+        Some(())
     }
 }
 
@@ -219,6 +259,7 @@ impl Consent {
             receipt: Some(Receipt {
                 caller: self.caller,
                 epoch: self.badge?,
+                refresh_deadline: None,
             }),
         })
     }

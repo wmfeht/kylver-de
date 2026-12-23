@@ -206,22 +206,50 @@ struct Watch {
 
 impl Watch {
     fn current(&mut self, state: &KylverState, executable: &TrustedExecutable) -> bool {
-        #[cfg(debug_assertions)]
-        if self.receipt.as_ref().is_some_and(|r| !r.current(state)) {
-            send(&mut self.peer, Event::Revoked);
-            return false;
-        }
-        let current = quiet(&mut self.peer, executable)
-            && if self.observation.is_some() {
-                self.poll_observation(state, executable).is_some()
-            } else {
-                self.lease.observe(state) == Some(self.scene)
-            };
+        let current =
+            quiet(&mut self.peer, executable) && self.poll_frame(state, executable).is_some();
         if !current {
             send(&mut self.peer, Event::Revoked);
         }
         current
     }
+
+    fn poll_frame(&mut self, state: &KylverState, executable: &TrustedExecutable) -> Option<()> {
+        #[cfg(debug_assertions)]
+        if self.receipt.as_ref().is_some_and(|r| !r.current(state)) {
+            return None;
+        }
+        if self.observation.is_some() {
+            return self.poll_observation(state, executable);
+        }
+        #[cfg(debug_assertions)]
+        if self.receipt.is_some() {
+            return self.refresh(state);
+        }
+        (self.lease.observe(state) == Some(self.scene)).then_some(())
+    }
+
+    fn snapshot<'a>(&self, state: &'a KylverState) -> Option<(PanelScene, &'a ShellPanelRecord)> {
+        let (scene, panel) = self.lease.snapshot(state)?;
+        let baseline = PanelScene {
+            last_frame_seq: scene.last_frame_seq,
+            ..self.scene
+        };
+        if baseline != scene {
+            return None;
+        }
+        if let Some(previous) = self.scene.last_frame_seq {
+            let seq = scene.last_frame_seq?;
+            if seq != previous && !advances(previous, seq) {
+                return None;
+            }
+        }
+        Some((scene, panel))
+    }
+}
+
+fn advances(previous: u32, seq: u32) -> bool {
+    seq != 0 && (1..=i32::MAX as u32).contains(&seq.wrapping_sub(previous))
 }
 
 #[derive(Default)]
