@@ -6,8 +6,8 @@ set -euo pipefail
 target=panel
 if [[ ${1-} == --window ]]; then
     shift
-    if [[ $# != 1 || ! $1 =~ ^(allow|deny|stop|expire)$ ]]; then
-        echo "Usage: mise run demo-automation-window -- allow|deny|stop|expire" >&2
+    if [[ $# != 1 || ! $1 =~ ^(allow|updates|updates-expire|deny|stop|expire)$ ]]; then
+        echo "Usage: mise run demo-automation-window -- allow|updates|updates-expire|deny|stop|expire" >&2
         exit 2
     fi
     [[ -x /usr/bin/foot ]] || { echo "Missing /usr/bin/foot" >&2; exit 2; }
@@ -16,7 +16,7 @@ fi
 
 mode=${1-}
 backend=${2-nested}
-if [[ $# -gt 2 || ! $mode =~ ^(allow|updates|deny|stop|expire)$ || ! $backend =~ ^(nested|drm)$ ]]; then
+if [[ $target == panel && ( $# -gt 2 || ! $mode =~ ^(allow|updates|deny|stop|expire)$ || ! $backend =~ ^(nested|drm)$ ) ]]; then
     echo "Usage: mise run demo-automation-panel -- allow|updates|deny|stop|expire [nested|drm]" >&2
     exit 2
 fi
@@ -66,7 +66,7 @@ mkdir -m700 -p "$tmp/run" "$tmp/bin" "$tmp/.config/kylver"
 printf '%s\n' '[extensions]' 'disabled = ["kylver.perf"]' >"$tmp/.config/kylver/shell.toml"
 cp --reflink=auto "${CARGO_TARGET_DIR:-$PWD/target}/debug/"{kylver,kylver-shell,kylver-broker,kylverctl} "$tmp/bin/"
 cp -r tests/fixtures/panel-inspection "$tmp/extensions"
-if [[ $mode == updates ]]; then
+if [[ $target == panel && $mode == updates ]]; then
     cp -r tests/fixtures/panel-updates/fixture.updates "$tmp/extensions/"
 fi
 cp scripts/demo-automation-panel.py "$tmp/verify.py"

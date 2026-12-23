@@ -472,7 +472,7 @@ interactive = true
 run = "./scripts/demo-automation-panel.sh"
 
 [tasks.demo-automation-window]
-description = "Rehearse private focused window inspection (allow, deny, stop or expire) on a nested desktop"
+description = "Rehearse private window inspection (allow, updates, updates-expire, deny, stop or expire) on a nested desktop"
 raw_args = true
 interactive = true
 run = "./scripts/demo-automation-panel.sh --window"

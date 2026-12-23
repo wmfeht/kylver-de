@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 spec = importlib.util.spec_from_file_location("demo", Path(__file__).with_name("demo-automation-panel.py"))
 demo = importlib.util.module_from_spec(spec)
@@ -40,13 +40,13 @@ def inspection(frame, tick, reference):
 
 
 class NestedReceiptTests(unittest.TestCase):
-    def check_receipt(self, target, status, revision, dirty, *, git_output=None):
+    def check_receipt(self, target, status, revision, dirty, *, git_output=None, mode="expire"):
         launcher = Path(__file__).resolve().with_name("demo-automation-panel.sh")
-        args = ["--window", "expire"] if target == "window" else ["expire"]
+        args = ["--window", mode] if target == "window" else [mode]
         with tempfile.TemporaryDirectory() as root:
             script = """
                 cargo() { :; }
-                cp() { :; }
+                cp() { if [[ $* == *fixture.updates* ]]; then echo ticker; fi; }
                 git() {
                     if [[ $REVISION == unknown ]]; then return 127; fi
                     if [[ $1 == rev-parse ]]; then echo "$REVISION"; else echo ' M private'; fi
@@ -62,11 +62,12 @@ class NestedReceiptTests(unittest.TestCase):
             )
             self.assertEqual(result.returncode, status, result.stderr)
             self.assertIn("private session output", result.stdout)
+            self.assertEqual("ticker" in result.stdout, target == "panel" and mode == "updates")
             receipt, = (Path(root) / "target/automation-panel").iterdir()
             self.assertIn(str(receipt), result.stdout)
             self.assertEqual(receipt.stat().st_mode & 0o777, 0o600)
             self.assertEqual(receipt.read_text(),
-                             f"revision={revision} dirty={dirty} target={target} mode=expire backend=nested\n"
+                             f"revision={revision} dirty={dirty} target={target} mode={mode} backend=nested\n"
                              f"exit_status={status}\n")
 
     def test_panel_logs_only_metadata_and_preserves_failure(self):
@@ -80,7 +81,9 @@ class NestedReceiptTests(unittest.TestCase):
 
     @unittest.skipUnless(Path("/usr/bin/foot").is_file(), "window launcher requires Foot")
     def test_window_logs_its_own_target(self):
-        self.check_receipt("window", 0, "b" * 40, "true")
+        for mode in ("expire", "updates", "updates-expire"):
+            self.check_receipt("window", 0, "b" * 40, "true", mode=mode)
+        self.check_receipt("panel", 0, "b" * 40, "true", mode="updates")
 
 
 class UpdatingBarTests(unittest.TestCase):
@@ -203,6 +206,11 @@ class WindowEvidenceTests(unittest.TestCase):
         self.compact = dict(id=3, ok=True, surface=surface, cursor=3, structural_revision=42, unchanged=True)
         self.refusal = dict(ok=False, error=dict(code="denied"))
         self.log = demo.WINDOW_COMMITTED + "\n" + demo.PRESENTED + "\n"
+        self.updates_log = demo.UPDATES_COMMITTED + "\n" + demo.PRESENTED + "\n"
+        self.after = [189, 148, 1060, 634]
+        self.tiled = dict(id=42, app_id="private.fixture", focused=True, floating=False,
+                          settling=False, visual_bounds_logical=self.bounds)
+        self.floating = dict(self.tiled, floating=True, visual_bounds_logical=self.after)
 
     def test_rejects_window_metadata_leaks_or_missing_focus(self):
         demo.verify_window(self.first, self.bounds)
@@ -268,12 +276,12 @@ class WindowEvidenceTests(unittest.TestCase):
     def test_launches_only_the_disposable_client_and_stops_it_on_error(self, _display, launch, query, _sleep):
         child = launch.return_value.__enter__.return_value
         child.poll.return_value = None
-        settled = dict(app_id="private.fixture", focused=True, settling=False, visual_bounds_logical=self.bounds)
+        settled = self.tiled
         query.side_effect = [json.dumps(dict(data=rows)) for rows in (
             [], [dict(settled, settling=True)], [dict(settled, focused=False)], [settled], [settled],
         )]
-        with self.assertRaisesRegex(SystemExit, "cancel"), demo.window_fixture() as bounds:
-            self.assertEqual(bounds, self.bounds)
+        with self.assertRaisesRegex(SystemExit, "cancel"), demo.window_fixture() as fixture:
+            self.assertEqual(fixture.bounds, self.bounds)
             self.assertEqual(query.call_count, 5)
             raise SystemExit("cancel")
         self.assertEqual(launch.call_args.kwargs["env"]["WAYLAND_DISPLAY"], "/isolated/run/wayland-1")
@@ -281,10 +289,102 @@ class WindowEvidenceTests(unittest.TestCase):
         child.terminate.assert_called_once()
         child.wait.assert_called_once()
 
-    def test_no_window_drm_or_update_modes(self):
-        for args in [("allow", "drm"), ("updates", "nested")]:
+    def test_no_window_drm_or_panel_update_expiry_modes(self):
+        for args in [("allow", "drm"), ("updates", "drm"), ("updates-expire", "drm")]:
             with self.subTest(args=args), self.assertRaises(SystemExit):
                 demo.main(*args, "window")
+        with self.assertRaises(SystemExit):
+            demo.main("updates-expire")
+
+    def updates(self, changed=None, compact=None, stale=None, log=None, mode="updates"):
+        new = "w123456789abcdef0-2"
+        fixture = Mock(bounds=self.bounds)
+        fixture.float_window.return_value = self.after
+        changed = dict(self.first, id=3, bounds_logical=self.after, cursor=4, window=new,
+                       focused_window=new, keyboard_owner=None) | (changed or {})
+        replies = [dict(id=1, ok=True, granted=[])]
+        if mode == "updates":
+            replies.extend([changed, dict(self.compact, id=4, cursor=4) | (compact or {}),
+                            dict(id=5, ok=False, error=dict(code="cursor_expired")) | (stale or {})])
+            retries = (10, 11, 2)
+        else:
+            retries = (3, 2)
+        replies.extend(dict(self.refusal, id=i) for i in retries)
+        first = self.first if mode == "updates" else dict(self.refusal, id=2)
+        with patch("builtins.print"), patch("time.sleep"), \
+                patch.object(demo, "host_log", return_value=log or self.updates_log), \
+                patch.object(demo, "prompt", return_value=first) as ask, \
+                patch.object(demo, "exchange", side_effect=replies) as send:
+            demo.rehearse(None, None, mode, "nested", None, fixture)
+        action = "updates" if mode == "updates" else "expire"
+        ask.assert_called_once_with(None, None, action, "nested", demo.WINDOW_UPDATES, demo.UPDATES_COMMITTED)
+        self.assertEqual(fixture.float_window.call_count, int(mode == "updates"))
+        return [call.args[1] for call in send.call_args_list[1:]]
+
+    def test_update_checks_changed_then_compact_then_expired_then_replays(self):
+        snapshot = dict(op="desktop.snapshot", scope=self.first["surface"])
+        self.assertEqual(self.updates(), [
+            dict(snapshot, id=3, changes_since=3), dict(snapshot, id=4, changes_since=4),
+            dict(snapshot, id=5, changes_since=3), dict(demo.WINDOW_UPDATES, id=10),
+            dict(demo.WINDOW_PROMPT, id=11), demo.WINDOW_UPDATES,
+        ])
+        self.assertEqual(self.updates(mode="updates-expire"),
+                         [dict(demo.WINDOW_UPDATES, id=3), demo.WINDOW_UPDATES])
+
+    def test_window_update_rejects_fixed_approval_stale_references_and_leaks(self):
+        for change in [
+            dict(log=self.log), dict(log=demo.WINDOW_COMMITTED + self.updates_log),
+            dict(changed=self.compact), dict(changed=dict(cursor=3)),
+            dict(changed=dict(window=self.first["window"], focused_window=self.first["window"])),
+            dict(changed=dict(surface="sffffffffffffffff")), dict(changed=dict(bounds_logical=self.bounds)),
+            dict(compact=dict(cursor=5)), dict(compact=dict(title="private")),
+            dict(stale=dict(error=dict(code="denied"))), dict(stale=dict(window="private")),
+        ]:
+            with self.subTest(change=change), self.assertRaises(SystemExit):
+                self.updates(**change)
+
+    @patch("time.sleep")
+    def test_update_reserves_the_last_read_for_expired_cursor(self, _sleep):
+        fixture = Mock(bounds=self.bounds)
+        fixture.float_window.return_value = self.after
+
+        def advancing(_stream, request):
+            number = request["id"]
+            ref = f"w123456789abcdef0-{number}"
+            return dict(self.first, id=number, cursor=number + 1, window=ref, focused_window=ref,
+                        keyboard_owner=None, bounds_logical=self.after)
+
+        with patch.object(demo, "host_log", return_value=self.updates_log), \
+                patch.object(demo, "exchange", side_effect=advancing) as send, \
+                self.assertRaisesRegex(SystemExit, "read limit"):
+            demo.approved_window_updates(None, self.first, fixture)
+        self.assertEqual([call.args[1]["id"] for call in send.call_args_list], list(range(3, 9)))
+
+    @patch("time.sleep")
+    def test_float_targets_only_the_original_private_window_and_waits_for_geometry(self, _sleep):
+        child = Mock()
+        child.poll.return_value = None
+        tiled = json.dumps(dict(data=[self.tiled]))
+        floating = json.dumps(dict(data=[self.floating]))
+        with patch("subprocess.check_output", side_effect=[
+            tiled, tiled, tiled, '{"status":"ok"}', tiled, tiled, floating, floating,
+        ]) as query:
+            fixture = demo.FootWindow(child)
+            self.assertEqual(fixture.float_window(), self.after)
+        self.assertEqual(query.call_args_list[3].args[0], [
+            demo.CLI, "--socket", demo.ROOT / "run/control.sock", "--json", "window", "float", "42",
+        ])
+        for rows in [[], [self.tiled, self.tiled], [dict(self.tiled, id=43)],
+                     [dict(self.tiled, app_id="other")], [dict(self.tiled, focused=False)]]:
+            with self.subTest(rows=rows), \
+                    patch("subprocess.check_output", return_value=json.dumps(dict(data=rows))) as query:
+                with self.assertRaises(SystemExit):
+                    fixture.float_window()
+                self.assertEqual(query.call_count, 1)
+        replacement = json.dumps(dict(data=[dict(self.floating, id=43)]))
+        with patch("subprocess.check_output", side_effect=[tiled, '{"status":"ok"}', replacement]):
+            with self.assertRaisesRegex(SystemExit, "fixture window changed"):
+                fixture.float_window()
 
 
 class DrmEvidenceTests(unittest.TestCase):
