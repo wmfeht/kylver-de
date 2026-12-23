@@ -1,29 +1,9 @@
 // SPDX-License-Identifier: MIT
 
 use kylver_protocol::automation::ControlState;
-use smithay::{input::pointer::MotionEvent, utils::SERIAL_COUNTER};
 
 use super::*;
 use crate::focus::FocusTarget;
-
-fn route_pointer(scene: &mut Scene, target: Option<FocusTarget>, time: u32) {
-    let pointer = scene.state.pointer.clone();
-    let location = if target.is_some() {
-        (24., 40.)
-    } else {
-        (0., 0.)
-    };
-    pointer.motion(
-        &mut scene.state,
-        target.map(|bar| (bar, (12., 34.).into())),
-        &MotionEvent {
-            location: location.into(),
-            serial: SERIAL_COUNTER.next_serial(),
-            time,
-        },
-    );
-    pointer.frame(&mut scene.state);
-}
 
 fn observe_routing_change(demo: &mut Inspection, seq: u32) {
     demo.scene.poll();
@@ -88,28 +68,31 @@ fn panel_process_snapshot_tracks_keyboard_and_pointer_independently_of_selection
     with_approved_bar(|cli, demo, first| {
         let surface = first["surface"].as_str().expect("opaque surface");
         let bar = FocusTarget::ShellPanel(demo.scene.panel_mut().surface.clone());
-        route_pointer(&mut demo.scene, Some(bar.clone()), 1);
+        demo.scene.set_pointer(Some(bar.clone()));
         observe_routing_change(demo, 4);
         let snapshot = json!({"id":3,"op":"desktop.snapshot","scope":surface});
         let hover = check_snapshot(cli, snapshot, surface, false, true);
+        let hover_cursor = hover["cursor"].as_u64().expect("hover cursor");
 
-        let state = &mut demo.scene.state;
-        state
-            .keyboard
-            .clone()
-            .set_focus(state, Some(bar), SERIAL_COUNTER.next_serial());
+        demo.scene.set_keyboard(Some(bar));
         observe_routing_change(demo, 5);
         let delta =
-            json!({"id":5,"op":"desktop.snapshot","scope":surface,"changes_since":hover["cursor"]});
+            json!({"id":5,"op":"desktop.snapshot","scope":surface,"changes_since":hover_cursor});
         let both = check_snapshot(cli, delta, surface, true, true);
+        let both_cursor = both["cursor"]
+            .as_u64()
+            .expect("keyboard and pointer cursor");
+        assert!(both_cursor > hover_cursor);
         assert_ne!(both["frame_id"], hover["frame_id"]);
         assert_ne!(both["selected_item"], hover["selected_item"]);
 
-        route_pointer(&mut demo.scene, None, 2);
+        demo.scene.set_pointer(None);
         observe_routing_change(demo, 6);
         let delta =
-            json!({"id":7,"op":"desktop.snapshot","scope":surface,"changes_since":both["cursor"]});
+            json!({"id":7,"op":"desktop.snapshot","scope":surface,"changes_since":both_cursor});
         let keyboard = check_snapshot(cli, delta, surface, true, false);
+        let keyboard_cursor = keyboard["cursor"].as_u64().expect("keyboard cursor");
+        assert!(keyboard_cursor > both_cursor);
         assert_ne!(keyboard["frame_id"], both["frame_id"]);
         demo.stop();
     });
