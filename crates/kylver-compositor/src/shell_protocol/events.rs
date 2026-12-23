@@ -135,6 +135,36 @@ impl ShellProtocolState {
         manager.send_event(event).is_ok()
     }
 
+    #[cfg(debug_assertions)]
+    pub(crate) fn launcher_consent_manager(
+        &self,
+        bar: &ShellPanelRecord,
+    ) -> Option<&KylverShellManagerV1> {
+        use kylver_protocol::wayland::server::kylver_shell_manager_v1::EVT_REQUEST_LAUNCHER_CONSENT_SINCE;
+
+        self.panel_manager(bar, EVT_REQUEST_LAUNCHER_CONSENT_SINCE)
+            .filter(|_| bar.role == PanelRole::Bar)
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn request_launcher_consent(
+        &self,
+        bar: &ShellPanelRecord,
+        client: BorrowedFd<'_>,
+        decision: BorrowedFd<'_>,
+    ) -> bool {
+        let Some(manager) = self.launcher_consent_manager(bar) else {
+            return false;
+        };
+        manager
+            .send_event(Event::RequestLauncherConsent {
+                wl_surface_id: bar.surface.id().protocol_id(),
+                client,
+                decision,
+            })
+            .is_ok()
+    }
+
     pub fn request_panel_observation(
         &self,
         panel: &ShellPanelRecord,

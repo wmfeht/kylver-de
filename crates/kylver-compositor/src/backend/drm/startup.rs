@@ -373,6 +373,7 @@ fn init_wayland_and_state(
     if crate::ipc::stop_drill_requested()
         || crate::ipc::panel_inspection_requested()
         || crate::ipc::window_inspection_requested()
+        || crate::ipc::launcher_inspection_requested()
     {
         state.suppress_activation_env = true;
     }

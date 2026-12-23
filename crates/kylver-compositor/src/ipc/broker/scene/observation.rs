@@ -54,6 +54,36 @@ impl Reply {
     }
 }
 
+fn encode(
+    scene: PanelScene,
+    tree: PanelTree,
+    #[cfg(debug_assertions)] launcher: bool,
+) -> Option<Vec<u8>> {
+    tree.validate(&scene).ok()?;
+    let mut frame = Vec::new();
+    #[cfg(debug_assertions)]
+    if launcher {
+        use kylver_protocol::ipc::broker::panel::ObservedLauncher;
+
+        let mut launcher = ObservedPanel { scene, tree };
+        launcher.tree.restrict_to_launcher();
+        write_frame(
+            &mut frame,
+            &ObservedLauncher { launcher },
+            OBSERVATION_BYTES,
+        )
+        .ok()?;
+        return Some(frame);
+    }
+    write_frame(
+        &mut frame,
+        &ObservedPanel { scene, tree },
+        OBSERVATION_BYTES,
+    )
+    .ok()?;
+    Some(frame)
+}
+
 impl Watch {
     #[cfg(debug_assertions)]
     fn retry_superseded(
@@ -110,14 +140,14 @@ impl Watch {
             #[cfg(not(debug_assertions))]
             return None;
         }
-        tree.validate(&scene).ok()?;
-        let mut frame = Vec::new();
-        write_frame(
-            &mut frame,
-            &ObservedPanel { scene, tree },
-            OBSERVATION_BYTES,
-        )
-        .ok()?;
+        let frame = encode(
+            scene,
+            tree,
+            #[cfg(debug_assertions)]
+            self.receipt
+                .as_ref()
+                .is_some_and(consent::Receipt::launcher),
+        )?;
         #[cfg(debug_assertions)]
         if self.receipt.as_ref().is_some_and(|r| !r.current(state)) {
             return None;
@@ -133,4 +163,59 @@ impl Watch {
         self.observation = None;
         Some(())
     }
+}
+
+#[cfg(all(test, debug_assertions))]
+#[test]
+fn broker_scene_launcher_validates_before_filtering_and_uses_a_distinct_frame() {
+    use kylver_protocol::{
+        automation::NameStatus,
+        ipc::broker::panel::{ObservedLauncher, PanelNode},
+    };
+
+    let scene = PanelScene {
+        scope: InspectPanel {
+            version: VERSION,
+            grant: 7.try_into().expect("grant"),
+            panel: 4.try_into().expect("panel"),
+        },
+        structural_revision: 2,
+        shell_generation: 1,
+        wl_surface_id: 3,
+        output_id: 1,
+        output_epoch: 2,
+        origin_logical: [0, 0],
+        size_logical: [800, 600],
+        scale_120: 120,
+        last_frame_seq: Some(9),
+        routing: Default::default(),
+    };
+    let mut tree = PanelTree {
+        wl_surface_id: scene.wl_surface_id,
+        frame_seq: 9,
+        semantic_revision: 7,
+        size_logical: scene.size_logical,
+        scale_120: scene.scale_120,
+        nodes: vec![PanelNode {
+            node: 1,
+            depth: 2,
+            role: "option".into(),
+            name: Some("private title".into()),
+            name_status: NameStatus::Ok,
+            bounds_logical: [1., 2., 3., 4.],
+            states: vec![],
+            actions: vec!["click".into()],
+        }],
+    };
+    let frame = encode(scene, tree.clone(), true).expect("launcher");
+    assert!(read_frame::<ObservedPanel>(&mut &frame[..], OBSERVATION_BYTES).is_err());
+    let observed = read_frame::<ObservedLauncher>(&mut &frame[..], OBSERVATION_BYTES)
+        .expect("valid")
+        .expect("frame");
+    let node = &observed.launcher.tree.nodes[0];
+    assert!(node.name.is_none() && node.actions.is_empty());
+    assert_eq!(node.name_status, NameStatus::Missing);
+
+    tree.nodes[0].role = "textinput".into();
+    assert!(encode(scene, tree, true).is_none());
 }

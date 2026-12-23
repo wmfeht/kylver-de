@@ -130,6 +130,8 @@ pub(super) fn create_panel(state: &mut KylverState, client: &Client, panel: NewP
         exclusive_size: 0,
         keyboard_interactivity: KeyboardInteractivity::None,
         visible: false,
+        #[cfg(debug_assertions)]
+        inspection_epoch: 0,
         protection: super::panels::Protection::initial(legacy_modal),
         ring_layout: None,
         ring_fd: None,
