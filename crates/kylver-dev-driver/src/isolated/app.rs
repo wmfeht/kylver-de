@@ -14,7 +14,7 @@ use kylver_protocol::ipc::{CompositorSnapshot, WindowSummary};
 use serde_json::{Value, json};
 
 use super::{App, Code, Isolated, Response, accessibility::Bus};
-pub(super) use dialog::Dialog;
+pub(super) use dialog::{Dialog, DialogChain};
 use listener::Listener;
 use sandbox::Sandbox;
 
@@ -132,25 +132,25 @@ impl Isolated {
             return Err(Code::Denied);
         }
         let dialog = self.check_group(scene, deadline)?;
-        self.bound_application(scene, window, dialog, deadline)
+        self.bound_application(scene, window, dialog.as_ref(), deadline)
     }
 
     pub(super) fn bound_application(
         &mut self,
         scene: &CompositorSnapshot,
         window: u64,
-        dialog: Option<Dialog>,
+        dialog: Option<&DialogChain>,
         deadline: Instant,
     ) -> Result<&Application, Code> {
         if let Some(dialog) = dialog {
-            if window == dialog.parent {
+            if dialog.blocks(window) {
                 return Err(Code::Blocked);
             }
-            if window == dialog.window {
+            if window == dialog.leaf {
                 return self
                     .apps
                     .iter()
-                    .find(|a| a.window == dialog.parent)
+                    .find(|a| a.window == dialog.root)
                     .ok_or(Code::Denied);
             }
         }
@@ -176,17 +176,19 @@ impl Isolated {
         &mut self,
         scene: &CompositorSnapshot,
         deadline: Instant,
-    ) -> Result<Option<Dialog>, Code> {
+    ) -> Result<Option<DialogChain>, Code> {
         if self.apps.len() < 2 {
             return Ok(None);
         }
-        let dialog = dialog::direct_dialog(&scene.windows, &self.fixtures, |id| {
+        let dialog = dialog::resolve(&scene.windows, &self.fixtures, |id| {
             self.apps.iter().any(|app| app.window == id)
         })?;
-        if let Some(dialog) = dialog {
-            let index = self.app_index(dialog.parent)?;
+        if let Some(dialog) = &dialog {
+            let index = self.app_index(dialog.root)?;
             let slot = self.apps[index].listener.as_ref().ok_or(Code::Denied)?.slot;
-            self.verify_dialog(dialog, slot, deadline)?;
+            for &edge in &dialog.edges {
+                self.verify_dialog(edge, slot, deadline)?;
+            }
             self.apps[index].require_running()?;
         }
         Ok(dialog)
