@@ -107,6 +107,8 @@ mod pointer_constraints;
 mod pointer_focus;
 #[path = "headless_wayland/protocols.rs"]
 mod protocols;
+#[path = "headless_wayland/relocate.rs"]
+mod relocate;
 #[path = "headless_wayland/scene.rs"]
 mod scene;
 #[path = "headless_wayland/scroll_layout.rs"]

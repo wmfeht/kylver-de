@@ -12,7 +12,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use kylver_compositor::{
     BackendKind, CompositorConfig, HeadlessHandle,
-    backend::headless::{WindowSample, spawn_headless_virtual},
+    backend::headless::{Relocation, WindowSample, spawn_headless_virtual},
     spawn_headless,
 };
 use kylver_core::WindowId;
@@ -53,6 +53,12 @@ enum Request {
         dry_run: bool,
         frame_id: u64,
         pointer: Event,
+    },
+    Relocate {
+        relocate: u64,
+        revision: u64,
+        destination: Relocation,
+        dry_run: bool,
     },
     Hotplug {
         hotplug_output: bool,
@@ -150,6 +156,18 @@ fn serve<'a>(
                         &json!({"status":"recorded","frames":frames}),
                         128,
                     )?;
+                    continue;
+                }
+                Some(false)
+            }
+            Ok(Some(Request::Relocate {
+                relocate,
+                revision,
+                destination,
+                dry_run,
+            })) => {
+                if host.relocate_window(WindowId(relocate), revision, destination, dry_run)? {
+                    write_frame(&mut output, &json!({"status":"moved"}), 128)?;
                     continue;
                 }
                 Some(false)
@@ -255,6 +273,34 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relocate_requires_one_explicit_destination() {
+        let decode = serde_json::from_value::<Request>;
+        let request = |destination| json!({"relocate":4,"revision":9,"destination":destination,"dry_run":false});
+        for valid in [json!({"workspace":2}), json!({"output":"kylver-1"})] {
+            assert!(matches!(
+                decode(request(valid)),
+                Ok(Request::Relocate { .. })
+            ));
+        }
+        for invalid in [
+            json!({}),
+            json!({"workspace":-1}),
+            json!({"workspace":1,"output":"kylver-1"}),
+            json!({"output":1}),
+        ] {
+            assert!(decode(request(invalid)).is_err());
+        }
+        for key in ["relocate", "revision", "dry_run"] {
+            let mut incomplete = request(json!({"workspace":2}));
+            incomplete
+                .as_object_mut()
+                .expect("request object")
+                .remove(key);
+            assert!(decode(incomplete).is_err());
+        }
+    }
 
     #[test]
     fn recordings_accept_ids_and_stop_only() {

@@ -4,6 +4,8 @@ use super::*;
 
 use std::os::unix::net::UnixListener;
 
+use kylver_compositor::backend::headless::Relocation;
+
 use wayland_protocols::wp::security_context::v1::client::{
     wp_security_context_manager_v1::WpSecurityContextManagerV1,
     wp_security_context_v1::WpSecurityContextV1,
@@ -269,6 +271,31 @@ fn dialog_clients(harness: &TestHarness) -> (Session, Session) {
     (Session::connect(&path), Session::connect(&path))
 }
 
+#[test]
+fn relocate_rejects_application_claiming_fixture_name() {
+    let harness = TestHarness::start_virtual(Size::new(1000, 600));
+    let (mut app, _other) = dialog_clients(&harness);
+    let (window, id) = map_focused(&mut app, &harness.handle, 1);
+    window.toplevel.set_app_id("org.kylver.Fixture1".to_owned());
+    window.surface.commit();
+    app.sync("set fixture label");
+    let scene = harness.handle.compositor_snapshot().expect("snapshot");
+    assert_eq!(scene.windows[0].app_id, "org.kylver.Fixture1");
+    assert!(
+        !harness
+            .handle
+            .relocate_window(
+                id,
+                scene.structural_revision,
+                Relocation::Workspace(2),
+                false
+            )
+            .expect("relocate")
+    );
+    window.destroy();
+    app.sync("destroy");
+}
+
 fn role(session: &Session, child: &ManagedTestWindow) -> XdgDialogV1 {
     session
         .state
@@ -276,6 +303,44 @@ fn role(session: &Session, child: &ManagedTestWindow) -> XdgDialogV1 {
         .as_ref()
         .expect("xdg_wm_dialog_v1")
         .get_xdg_dialog(&child.toplevel, &session.qh, ())
+}
+
+#[test]
+fn relocate_rechecks_modal_and_overview_blockers() {
+    let harness = TestHarness::start_virtual(Size::new(1000, 600));
+    let host = &harness.handle;
+    let mut session = harness.connect();
+    let (parent, id) = map_focused(&mut session, host, 1);
+    parent.toplevel.set_app_id("org.kylver.Fixture1".to_owned());
+    parent.surface.commit();
+    let child = session.map(2);
+    child.toplevel.set_parent(Some(&parent.toplevel));
+    let role = role(&session, &child);
+    let can_move = || {
+        let scene = host.compositor_snapshot().expect("snapshot");
+        host.relocate_window(
+            id,
+            scene.structural_revision,
+            Relocation::Workspace(2),
+            true,
+        )
+        .expect("validate relocation")
+    };
+    session.sync("map child");
+    assert!(can_move());
+    role.set_modal();
+    session.sync("set modal");
+    assert!(!can_move());
+    role.unset_modal();
+    session.sync("clear modal");
+    assert!(can_move());
+    host.send_key_chord(KeyChord::parse("Mod+O").expect("overview binding"))
+        .expect("enter overview");
+    assert!(!can_move());
+    role.destroy();
+    child.destroy();
+    parent.destroy();
+    session.try_roundtrip();
 }
 
 #[test]
