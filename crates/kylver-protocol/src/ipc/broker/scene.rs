@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 #[cfg(debug_assertions)]
 mod consent;
 #[cfg(debug_assertions)]
-pub use consent::{ConsentBar, receive_request, send_consent};
+pub use consent::{ConsentBar, ConsentWindow, receive_request, send_consent, send_window_consent};
 
 pub const VERSION: u32 = 1;
 pub const FRAME_BYTES: usize = 512;
