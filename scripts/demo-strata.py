@@ -26,10 +26,10 @@ def check(condition, message):
 
 
 @contextmanager
-def driver(strata, folder, verify=None):
+def driver(strata, folder, verify=None, *, companions=()):
     command = [
         TARGET / "debug/kylver-dev-driver", "--isolated", "--clients", "0",
-        "--app-exec", strata, "--demo-files", f"--app-arg={folder}", "--stdio",
+        "--app-exec", strata, "--demo-files", f"--app-arg={folder}", "--stdio", *companions,
     ]
     if verify:
         command.extend(["--writable-demo", "--verify-demo", verify])
