@@ -1,0 +1,10 @@
+id = "fixture.updates"
+name = "Updating status bar"
+version = "1.0.0"
+entry = "init.luau"
+kinds = ["bar"]
+capabilities = ["timer"]
+
+[defaults]
+section = "left"
+priority = 0

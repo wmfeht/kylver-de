@@ -206,6 +206,7 @@ def denied(reply, mutation=False):
 def prompt(client, stream, mode, backend):
     instructions = {
         "allow": "Click Allow for 10 seconds and keep the nested window focused.",
+        "updates": "Click Allow for 10 seconds and watch the counter change.",
         "deny": "Press Escape to deny the request.",
         "expire": "Leave the prompt untouched for 15 seconds.",
         "stop": "Click Allow for 10 seconds. Keep the nested window focused until told to stop.",
@@ -231,15 +232,112 @@ def prompt(client, stream, mode, backend):
     return reply
 
 
-def approved(stream, first, mode, backend):
-    check(first["ok"] and PRESENTED in host_log(), "Expected a read after STOP presentation.")
-    surface = first["surface"]
-    check(surface and surface != PROMPT["scope"], "Missing opaque surface.")
-    check(not any(control["actions"] for control in first["controls"]), "Unexpected actions.")
-    frame = json.dumps(first)
+def inspect_controls(view):
+    controls = view["controls"]
+    check(all(c["actions"] == [] and "test_key" not in c and "value" not in c for c in controls),
+          "Unexpected actions or private metadata.")
+    frame = json.dumps(view)
     check(not any(value in frame for value in ("private-", "fixture-plain", "fixture-secret")),
           "A private field was disclosed.")
-    button, = [c for c in first["controls"] if c.get("name") == "Check panel" and c["role"] == "button"]
+    buttons = [c for c in controls if c["role"] == "button" and c.get("name") == "Check panel"]
+    check(len(buttons) == 1, "Missing or ambiguous privacy fixture button.")
+    return buttons[0]
+
+
+def counter(view):
+    ticks = [c for c in view["controls"] if c["role"] == "button"
+             and re.fullmatch(r"Tick [0-9]+", c.get("name") or "")]
+    check(len(ticks) == 1 and ticks[0].get("ref"), "Expected one named counter button.")
+    return int(ticks[0]["name"][5:]), ticks[0]["ref"]
+
+
+class UpdateReads:
+    def __init__(self, stream):
+        self.stream = stream
+        self.last_id = PROMPT["id"]
+        self.retries = 2
+
+    def retry_stale(self, reply):
+        error = reply.get("error") or {}
+        if error.get("code") != "stale_frame":
+            return False
+        check(reply.keys() == {"id", "ok", "error"} and reply["ok"] is False
+              and set(error) <= {"code", "message"}
+              and error.get("message", "") in ("", "panel frame changed", "panel query failed"),
+              "Expected a stale frame refusal without data.")
+        check(self.retries > 0, "No retries left for a superseded bar frame.")
+        self.retries -= 1
+        return True
+
+    def send(self, **request):
+        self.last_id += 1
+        return exchange(self.stream, dict(request, id=self.last_id))
+
+    def read(self, **request):
+        while True:
+            reply = self.send(**request)
+            if not self.retry_stale(reply):
+                return reply
+
+    def wait(self, surface, stable_ms, timeout_ms):
+        started = time.monotonic_ns()
+        deadline = started + timeout_ms * 1_000_000
+        until = {"surface": surface, "stable_ms": stable_ms}
+        while True:
+            remaining = (deadline - started) // 1_000_000
+            check(remaining >= stable_ms, "A fresh wait would exceed the original deadline.")
+            reply = self.send(op="ui.wait", until=until, timeout_ms=remaining)
+            if not self.retry_stale(reply):
+                minimum = stable_ms if reply["ok"] else remaining
+                check(time.monotonic_ns() - started >= minimum * 1_000_000,
+                      "The wait ended before its deadline.")
+                return reply
+            started = time.monotonic_ns()
+
+
+def verify_updates(reads, first):
+    surface = first["surface"]
+    initial, old_ref = counter(first)
+    snapshot = {"op": "desktop.snapshot", "scope": surface}
+    before = reads.read(**snapshot)
+    check(before["ok"] and before["surface"] == surface and type(before.get("cursor")) is int,
+          "Expected a snapshot cursor for the approved bar.")
+    busy = reads.wait(surface, 1300, 1600)
+    check(busy.keys() == {"id", "ok", "error"} and busy["ok"] is False
+          and busy["error"]["code"] == "timeout" and set(busy["error"]) <= {"code", "message"},
+          "Expected the one-second counter to interrupt the longer stability wait.")
+    stable = reads.wait(surface, 150, 1500)
+    check(stable["ok"] and stable["stable_ms"] == 150, "The updated bar did not settle.")
+    changed = reads.read(**snapshot, changes_since=before["cursor"])
+    check(changed["ok"] and not changed.get("unchanged") and changed["cursor"] > before["cursor"]
+          and changed["bounds_logical"] == before["bounds_logical"]
+          and changed["scale_120"] == before["scale_120"], "Missing updated snapshot.")
+    view = reads.read(op="ui.inspect", scope=surface, include_non_actionable=True)
+    for reply in [stable, changed, view]:
+        check(reply["ok"] and reply["surface"] == surface and reply["frame_id"] != before["frame_id"]
+              and reply["semantic_revision"] > before["semantic_revision"],
+              "Expected a newer observation of the same bar.")
+    inspect_controls(view)
+    fields = [c for c in view["controls"] if c["role"] == "textinput"]
+    check(len(fields) == 2 and all(c["name"] is None and c["name_status"] == "redacted" for c in fields),
+          "Both text fields must remain redacted after an update.")
+    latest, new_ref = counter(view)
+    check(latest > initial and new_ref != old_ref, "Counter or control reference did not advance.")
+    print(f"Tick {initial} advanced to Tick {latest}. Verified timeout, stability and a fresh snapshot.")
+
+
+def approved(stream, first, mode, backend, updates=None):
+    check(PRESENTED in host_log(), "Expected STOP presentation.")
+    if mode == "updates":
+        updates = updates or UpdateReads(stream)
+        if updates.retry_stale(first):
+            first = updates.read(op="ui.inspect", scope=PROMPT["scope"])
+    check(first["ok"], "Expected a read after STOP presentation.")
+    surface = first["surface"]
+    check(surface and surface != PROMPT["scope"], "Missing opaque surface.")
+    button = inspect_controls(first)
+    if mode == "updates":
+        return verify_updates(updates, first)
     snapshot = {"id": 3, "op": "desktop.snapshot", "scope": surface}
     scene = exchange(stream, snapshot)
     found = exchange(stream, {"id": 4, "op": "ui.find", "within": {"surface": surface},
@@ -281,6 +379,7 @@ def rehearse(client, stream, mode, backend, layout):
     check(hello["ok"] and hello["granted"] == [], "Expected zero initial grants.")
     reply = prompt(client, stream, mode, backend)
     shown = trigger = None
+    updates = UpdateReads(stream) if mode == "updates" else None
     if mode in ("deny", "expire"):
         denied(reply)
         denied(exchange(stream, {"id": 3, "op": "ui.inspect", "scope": "status_bar"}))
@@ -289,16 +388,17 @@ def rehearse(client, stream, mode, backend, layout):
         if backend == "drm":
             shown = presentation(host_log(), layout)
             print("DRM receipt", json.dumps(shown, sort_keys=True))
-        trigger = approved(stream, reply, mode, backend)
+        trigger = approved(stream, reply, mode, backend, updates)
     denied(exchange(stream, PROMPT))
     print("The original request could not be replayed.")
-    if shown and mode == "allow":
+    # The broker can clear STOP immediately after the eighth read.
+    if shown and (mode == "allow" or (updates and updates.retries)):
         check(presentation(host_log(), layout) == shown, "STOP changed before the CLI disconnected.")
     return shown, trigger
 
 
 def main(mode, backend="nested"):
-    check(mode in ("allow", "stop", "deny", "expire") and backend in ("nested", "drm"),
+    check(mode in ("allow", "updates", "stop", "deny", "expire") and backend in ("nested", "drm"),
           "Invalid demo mode or backend.")
     bar = await_ready(stable=True)
     layout = drm_layout(bar["output_name"]) if backend == "drm" else None
