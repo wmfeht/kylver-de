@@ -173,7 +173,13 @@ impl Session {
 pub enum DemoFiles {
     None,
     ReadOnly,
-    Workspace,
+    Workspace(Option<DemoCheck>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum DemoCheck {
+    Create,
+    Rename,
 }
 
 #[derive(Clone, clap::ValueEnum)]

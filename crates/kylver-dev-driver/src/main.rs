@@ -62,6 +62,12 @@ struct Options {
         help = "Add a temporary writable copy of the demo files at /tmp/Workspace"
     )]
     writable_demo: bool,
+    #[arg(
+        long,
+        requires = "writable_demo",
+        help = "Verify a sample project change after the application exits"
+    )]
+    verify_demo: Option<session::DemoCheck>,
     #[arg(long, conflicts_with_all=["list","files","select"])]
     socket: Option<PathBuf>,
     #[arg(long, conflicts_with_all=["isolated", "check_views", "list", "files", "select"],
@@ -82,7 +88,7 @@ fn main() -> Result<()> {
     isolation::run(|| {
         let host = if options.isolated {
             let demo_files = if options.writable_demo {
-                session::DemoFiles::Workspace
+                session::DemoFiles::Workspace(options.verify_demo)
             } else if options.demo_files {
                 session::DemoFiles::ReadOnly
             } else {
@@ -175,6 +181,25 @@ mod tests {
         .expect("sandboxed executable");
         assert_eq!(args.app_arg, ["--open", "/tmp/Demo/a b"]);
         assert!(args.demo_files && args.writable_demo);
+    }
+
+    #[test]
+    fn isolated_app_verification_requires_a_writable_workspace() {
+        let args = [
+            "driver",
+            "--stdio",
+            "--isolated",
+            "--app-exec",
+            "/opt/strata",
+            "--demo-files",
+        ];
+        let verify = ["--verify-demo", "create"];
+        assert!(Options::try_parse_from(args.into_iter().chain(verify)).is_err());
+        let writable = args.into_iter().chain(["--writable-demo"]);
+        for mode in ["create", "rename", "unknown"] {
+            let options = Options::try_parse_from(writable.clone().chain(["--verify-demo", mode]));
+            assert_eq!(options.is_ok(), mode != "unknown");
+        }
     }
 
     #[test]

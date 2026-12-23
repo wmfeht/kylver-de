@@ -9,10 +9,11 @@ use anyhow::{Context, Result, ensure};
 use rustix::fs::{Mode, OFlags, open};
 
 use super::App;
-use crate::session::DemoFiles;
+use crate::session::{DemoCheck, DemoFiles};
 
 pub(super) struct Sandbox {
     pub(super) child: Child,
+    pub(super) verifies_workspace: bool,
     _demo: Option<tempfile::TempDir>,
 }
 
@@ -222,7 +223,7 @@ fn demo_tree(
         projects.join("Notes.txt"),
         "Open this file in the preview pane.\n",
     )?;
-    if mode == DemoFiles::Workspace {
+    if matches!(mode, DemoFiles::Workspace(_)) {
         command
             .arg("--overlay-src")
             .arg(&demo)
@@ -231,9 +232,24 @@ fn demo_tree(
     Ok(Some(root))
 }
 
+fn verify_after_exit(command: &mut Command, check: DemoCheck) {
+    let mode = match check {
+        DemoCheck::Create => "create",
+        DemoCheck::Rename => "rename",
+    };
+    command.args([
+        "/usr/bin/sh",
+        "-c",
+        r#"check=$1; shift; "$@" && exec /usr/bin/python3 -ISB -c "$check" "$0""#,
+        mode,
+        include_str!("verify_demo.py"),
+    ]);
+}
+
 pub(super) fn launch(app: &App, display: &Path, bus: Option<&Path>) -> Result<Sandbox> {
     let mut command = base(display, bus);
     let mut demo = None;
+    let mut verifies_workspace = false;
     match app {
         App::Zenity => {
             command.stdout(Stdio::piped()).args([
@@ -253,11 +269,20 @@ pub(super) fn launch(app: &App, display: &Path, bus: Option<&Path>) -> Result<Sa
         } => {
             let program = executable(&mut command, path)?;
             demo = demo_tree(&mut command, path, *demo_files)?;
-            command.arg("--").arg(program).args(args);
+            command.arg("--");
+            if let DemoFiles::Workspace(Some(check)) = demo_files {
+                verify_after_exit(&mut command, *check);
+                verifies_workspace = true;
+            }
+            command.arg(program).args(args);
         }
     }
     let child = command.spawn().context("could not launch /usr/bin/bwrap")?;
-    Ok(Sandbox { child, _demo: demo })
+    Ok(Sandbox {
+        child,
+        verifies_workspace,
+        _demo: demo,
+    })
 }
 
 #[cfg(test)]
@@ -300,7 +325,7 @@ mod tests {
             demo_tree(
                 &mut command,
                 Path::new("/usr/bin/firefox"),
-                DemoFiles::Workspace
+                DemoFiles::Workspace(Some(DemoCheck::Create))
             )
             .is_err()
         );
