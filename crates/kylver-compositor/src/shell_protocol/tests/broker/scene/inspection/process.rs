@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 
 use super::*;
 
+mod launcher;
 mod routing;
 mod updates;
 mod window;
@@ -29,6 +30,7 @@ impl Drop for Process {
 
 enum Target {
     Bar,
+    Launcher,
     Window,
 }
 
@@ -47,6 +49,10 @@ fn start_broker(demo: &mut Inspection, dir: &Path, target: Target) -> Process {
         Target::Bar => {
             demo.scene.server.enable_panel_consent_for_test();
             "--demo-panel-inspection"
+        }
+        Target::Launcher => {
+            demo.scene.server.enable_launcher_consent_for_test();
+            "--demo-launcher-inspection"
         }
         Target::Window => {
             demo.scene.server.enable_window_consent_for_test();
@@ -135,6 +141,35 @@ impl Cli {
     }
 }
 
+fn snapshot(id: u32, surface: &str) -> Value {
+    json!({"id":id,"op":"desktop.snapshot","scope":surface})
+}
+
+fn connect(dir: &Path) -> Cli {
+    let mut cli = Cli::connect(dir);
+    let hello = cli.request(json!({"id":1,"op":"hello","version":1,"request":["inspect"]}));
+    assert_eq!(hello["granted"], json!([]));
+    cli
+}
+
+fn receive(scene: &mut Scene, cli: &mut Cli, id: u32) -> Value {
+    let deadline = Instant::now() + TIMEOUT;
+    let timeout = Timespec::try_from(Duration::from_millis(2)).expect("poll interval");
+    loop {
+        scene.poll();
+        if poll(
+            &mut [PollFd::new(cli.stream.get_ref(), PollFlags::IN)],
+            Some(&timeout),
+        )
+        .expect("CLI poll")
+            != 0
+        {
+            return cli.receive(&json!(id));
+        }
+        assert!(Instant::now() < deadline, "no CLI reply for {id}");
+    }
+}
+
 fn refused(reply: &Value) {
     assert_eq!(reply["ok"], false, "{reply}");
     assert_eq!(reply["error"]["code"], "denied", "{reply}");
@@ -161,8 +196,6 @@ fn button(name: &str) -> PanelNode {
 }
 
 fn read_bar(cli: &mut Cli, demo: &mut Inspection) -> Value {
-    let hello = cli.request(json!({"id":1,"op":"hello","version":1,"request":["inspect"]}));
-    assert_eq!(hello["granted"], json!([]));
     cli.send(&json!({"id":2,"op":"ui.inspect","scope":"status_bar"}));
     let deadline = Instant::now() + TIMEOUT;
     while demo.scene.shell.2.consents.is_empty() {
@@ -194,7 +227,7 @@ fn with_approved_bar(test: impl FnOnce(&mut Cli, &mut Inspection, Value)) {
         .expect("runtime");
     let mut demo = Inspection::new();
     let _broker = start_broker(&mut demo, dir.path(), Target::Bar);
-    let mut cli = Cli::connect(dir.path());
+    let mut cli = connect(dir.path());
     let first = read_bar(&mut cli, &mut demo);
     test(&mut cli, &mut demo, first);
 }

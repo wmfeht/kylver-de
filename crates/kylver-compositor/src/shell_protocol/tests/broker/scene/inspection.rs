@@ -95,7 +95,11 @@ impl Inspection {
     }
 
     fn approve(&mut self) {
-        let mut decision = self.decision();
+        let decision = self.decision();
+        self.approve_decision(decision);
+    }
+
+    fn approve_decision(&mut self, mut decision: UnixStream) {
         self.show();
         decision.write_all(&[1]).expect("mock approval");
         drop(decision);
@@ -107,18 +111,26 @@ impl Inspection {
     }
 
     fn present(&mut self) -> UnixDatagram {
+        self.present_for(self.scene.bar_surface_id)
+    }
+
+    fn present_for(&mut self, surface: u32) -> UnixDatagram {
         let epoch = self.scene.state.broker_badge_epoch().expect("badge");
         self.scene.state.record_broker_badge_frames(|_| Some(epoch));
         self.scene.poll();
         self.scene.pump_bar();
-        self.take_observation()
+        self.take_observation_for(surface)
     }
 
     fn take_observation(&mut self) -> UnixDatagram {
+        self.take_observation_for(self.scene.bar_surface_id)
+    }
+
+    fn take_observation_for(&mut self, surface: u32) -> UnixDatagram {
         let [(id, reply)] = std::mem::take(&mut self.scene.shell.2.observations)
             .try_into()
             .expect("one observation");
-        assert_eq!(id, self.scene.bar_surface_id);
+        assert_eq!(id, surface);
         UnixDatagram::from(reply)
     }
 
