@@ -218,15 +218,17 @@ async fn refresh_at_delivery_withholds_the_reply_without_revoking_or_issuing_its
         );
         let bytes = update(grant, 72, |_| {});
         let split = if fragmented { 4 } else { bytes.len() };
+        let mut outgoing = reply.clone();
         let (frame, publish) = s
             .panel
-            .delivery_frame(&mut s.refs, reply.clone(), pending, || {
+            .delivery_frame(&mut s.refs, &mut outgoing, pending, || {
                 peer.write_all(&bytes[..split]).expect("marker");
                 true
             })
             .expect("data-free reply");
         assert!(publish.is_none());
         let refused: Reply = serde_json::from_slice(&frame).expect("reply");
+        assert_eq!(refused, outgoing);
         assert_eq!(
             refused.error.expect("stale frame").code,
             ErrorCode::StaleFrame
@@ -270,7 +272,7 @@ async fn refresh_at_delivery_preserves_a_data_free_timeout() {
         .expect("refresh");
     let (frame, pending) = s
         .panel
-        .delivery_frame(&mut s.refs, timeout.clone(), None, || true)
+        .delivery_frame(&mut s.refs, &mut timeout.clone(), None, || true)
         .expect("timeout");
     assert_eq!(
         serde_json::from_slice::<Reply>(&frame).expect("reply"),
@@ -288,17 +290,49 @@ async fn stop_during_client_validation_withholds_the_snapshot_and_cursor() {
     let (mut s, peer, _) = session(false).await;
     let snapshot = json!({"id":1, "op":"desktop.snapshot","scope":s.panel.surface()});
     let request = serde_json::from_value(snapshot.clone()).expect("request");
-    let (reply, pending) = s
+    let (mut reply, pending) = s
         .panel
         .pending_reply(&mut s.refs, &s.caller, request)
         .await
         .expect("prepared");
     let mut peer = peer.into_std().expect("scene socket");
-    let delivery = s.panel.delivery_frame(&mut s.refs, reply, pending, || {
-        write_frame(&mut peer, &Event::Revoked, FRAME_BYTES).expect("stop");
-        true
-    });
+    let delivery = s
+        .panel
+        .delivery_frame(&mut s.refs, &mut reply, pending, || {
+            write_frame(&mut peer, &Event::Revoked, FRAME_BYTES).expect("stop");
+            true
+        });
     assert_eq!(delivery, Err(ErrorCode::Revoked));
     assert!(!s.panel.snapshots.contains(&pending));
     assert_eq!(s.read(snapshot).await, Err(ErrorCode::Denied));
+}
+
+#[tokio::test]
+async fn timed_out_wait_can_resume_a_queued_refresh_after_the_caller_was_idle() {
+    let mut sessions = Vec::new();
+    for complete in [true, false] {
+        let (mut s, mut peer, grant) = session(false).await;
+        let wait = json!({"op":"ui.wait","until":{"surface":s.panel.surface(),"stable_ms":40},"timeout_ms":40});
+        let bytes = update(grant, 72, |_| {});
+        let split = bytes.len() / 2;
+        peer.write_all(&bytes[..split]).await.expect("partial");
+        assert_eq!(s.read(wait).await, Err(ErrorCode::Timeout));
+        if complete {
+            peer.write_all(&bytes[split..]).await.expect("finish");
+        }
+        sessions.push((s, peer, complete));
+    }
+    tokio::time::sleep(HANDSHAKE).await;
+    for (mut s, _peer, complete) in sessions {
+        let snapshot = json!({"op":"desktop.snapshot","scope":s.panel.surface()});
+        let result = tokio::time::timeout(Duration::from_millis(250), s.read(snapshot))
+            .await
+            .expect("no second handshake");
+        if complete {
+            result.expect("queued update");
+            assert_eq!(s.panel.tree.frame_seq, 72);
+        } else {
+            assert_eq!(result, Err(ErrorCode::Revoked));
+        }
+    }
 }

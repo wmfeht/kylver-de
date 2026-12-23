@@ -117,7 +117,7 @@ impl Updates {
         let until = *self
             .until
             .get_or_insert_with(|| channel.deadline.min(Instant::now() + HANDSHAKE));
-        if Instant::now() >= until || !channel.compositor.authenticates(&channel.peer) {
+        if Instant::now() >= channel.deadline || !channel.compositor.authenticates(&channel.peer) {
             return Err(ErrorCode::Revoked);
         }
         Ok(until)
@@ -196,14 +196,16 @@ impl SceneWatch {
         let until = updates.start(&self.channel)?;
         loop {
             if let Some(update) = updates.advance(self.scene)? {
-                if Instant::now() >= until {
+                if Instant::now() >= self.channel.deadline {
                     return Err(ErrorCode::Revoked);
                 }
                 self.scene = update.scene;
                 return Ok(Some(update));
             }
             if !updates.read_available(&self.channel.peer)? {
-                return Ok(None);
+                return (Instant::now() < until)
+                    .then_some(None)
+                    .ok_or(ErrorCode::Revoked);
             }
         }
     }
@@ -219,6 +221,10 @@ impl SceneWatch {
             return Ok(None);
         }
         let until = updates.start(channel)?;
+        // The broker can be idle between queries while the compositor finishes its timed refresh.
+        if Instant::now() >= until {
+            return self.queued_update();
+        }
         loop {
             if Instant::now() >= deadline {
                 return Err(ErrorCode::Timeout);

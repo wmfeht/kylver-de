@@ -197,6 +197,13 @@ impl ApprovedPanel {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PanelDelivery {
+    Denied,
+    Sent,
+    StaleFrame,
+}
+
 pub struct PanelSession {
     client: Client,
     deadline: Instant,
@@ -234,24 +241,27 @@ impl PanelSession {
         approval.authorize(panel)
     }
 
-    pub async fn deliver(&mut self, request: Request) -> io::Result<bool> {
+    pub async fn deliver(&mut self, request: Request) -> io::Result<PanelDelivery> {
         let id = request.id.clone();
-        let (reply, snapshot) = match self.pending_reply(request).await {
+        let (mut reply, snapshot) = match self.pending_reply(request).await {
             Ok(result) => result,
-            Err(ErrorCode::Denied | ErrorCode::Revoked) => return Ok(false),
+            Err(ErrorCode::Denied | ErrorCode::Revoked) => return Ok(PanelDelivery::Denied),
             Err(code) => (Reply::failure(id, code, "panel query failed"), None),
         };
         let Ok((frame, publish)) =
             self.panel
-                .delivery_frame(&mut self.refs, reply, snapshot, || {
+                .delivery_frame(&mut self.refs, &mut reply, snapshot, || {
                     self.client.check(self.deadline).is_ok()
                 })
         else {
-            return Ok(false);
+            return Ok(PanelDelivery::Denied);
         };
         super::write_once(&self.client.socket, &frame)?;
         self.panel.publish(publish);
-        Ok(true)
+        if reply.error.is_some_and(|e| e.code == ErrorCode::StaleFrame) && reply.fields.is_empty() {
+            return Ok(PanelDelivery::StaleFrame);
+        }
+        Ok(PanelDelivery::Sent)
     }
 
     pub fn surface(&self) -> &str {

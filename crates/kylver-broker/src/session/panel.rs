@@ -4,7 +4,7 @@ use std::io;
 use std::os::unix::net::UnixStream;
 use std::time::Instant;
 
-use kylver_broker::consent::panel::PanelSession;
+use kylver_broker::consent::panel::{PanelDelivery, PanelSession};
 use kylver_protocol::automation::{Environment, Operation, Request};
 use kylver_protocol::ipc::broker::scene::PANEL_READ_LIMIT;
 use serde::Deserialize;
@@ -16,7 +16,36 @@ use super::{Demo, MAX_STRENGTH, Session};
 pub(super) struct Active {
     panel: PanelSession,
     runtime: Runtime,
+    reads: Reads,
+}
+
+#[derive(Default)]
+struct Reads {
     ids: Vec<Value>,
+    opening: bool,
+}
+
+impl Reads {
+    fn begin(&mut self, request: &mut Request, surface: &str) -> bool {
+        if self.ids.contains(&request.id) || self.ids.len() >= usize::from(PANEL_READ_LIMIT) {
+            return false;
+        }
+        let alias = asks_for_bar(request);
+        if alias && !self.ids.is_empty() && !self.opening {
+            return false;
+        }
+        self.opening = alias;
+        if alias {
+            request.args.insert("scope".into(), surface.into());
+        }
+        self.ids.push(request.id.clone());
+        true
+    }
+
+    fn finish(&mut self, delivery: PanelDelivery) -> bool {
+        self.opening &= delivery == PanelDelivery::StaleFrame;
+        self.ids.len() >= usize::from(PANEL_READ_LIMIT)
+    }
 }
 
 fn read_request(value: &Value) -> Option<Request> {
@@ -73,25 +102,23 @@ impl Session {
             else {
                 return Ok(false);
             };
-            request.args.insert("scope".into(), panel.surface().into());
             self.demo = Demo::PanelActive(Box::new(Active {
                 panel,
                 runtime,
-                ids: Vec::new(),
+                reads: Reads::default(),
             }));
         }
         let Demo::PanelActive(active) = &mut self.demo else {
             return Ok(false);
         };
-        if active.ids.contains(&request.id) {
+        if !active.reads.begin(&mut request, active.panel.surface()) {
             return Ok(false);
         }
-        active.ids.push(request.id.clone());
-        let sent = active.runtime.block_on(active.panel.deliver(request))?;
-        if active.ids.len() >= usize::from(PANEL_READ_LIMIT) {
+        let delivery = active.runtime.block_on(active.panel.deliver(request))?;
+        if active.reads.finish(delivery) {
             self.demo = Demo::Disabled;
         }
-        Ok(sent)
+        Ok(delivery != PanelDelivery::Denied)
     }
 }
 
@@ -99,6 +126,40 @@ impl Session {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn stale_opening_read_allows_only_fresh_bare_retries_under_the_same_budget() {
+        let alias = |id| {
+            read_request(&json!({"id":id,"op":"ui.inspect","scope":"status_bar"})).expect("alias")
+        };
+        let mut reads = Reads::default();
+        for id in 1..=PANEL_READ_LIMIT {
+            let mut request = alias(id);
+            assert!(reads.begin(&mut request, "s1"));
+            assert_eq!(request.args["scope"], "s1");
+            assert_eq!(
+                reads.finish(PanelDelivery::StaleFrame),
+                id == PANEL_READ_LIMIT
+            );
+            assert!(!reads.begin(&mut alias(id), "s1"));
+        }
+        assert!(!reads.begin(&mut alias(PANEL_READ_LIMIT + 1), "s1"));
+        for outcome in [PanelDelivery::Sent, PanelDelivery::Denied] {
+            let mut reads = Reads::default();
+            assert!(reads.begin(&mut alias(1), "s1"));
+            assert!(!reads.finish(PanelDelivery::StaleFrame));
+            let mut retry = alias(2);
+            assert!(reads.begin(&mut retry, "s1"));
+            assert_eq!(retry.args["scope"], "s1");
+            assert!(!reads.finish(outcome));
+            assert!(!reads.begin(&mut alias(3), "s1"));
+            let mut scoped =
+                read_request(&json!({"id":4,"op":"ui.inspect","scope":"s1"})).expect("scoped");
+            assert!(reads.begin(&mut scoped, "s1"));
+            assert!(!reads.finish(PanelDelivery::StaleFrame));
+            assert!(!reads.begin(&mut alias(5), "s1"));
+        }
+    }
 
     #[test]
     fn only_a_direct_inspection_session_can_request_the_bar_once() {
