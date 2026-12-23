@@ -4,6 +4,7 @@ use super::*;
 use kylver_core::{MAX_OVERVIEW_FILTER_CHARS, WorkspaceKey};
 use kylver_protocol::automation::command::DesktopAction;
 use kylver_protocol::ipc::{Direction, OverviewAction};
+use serde::Deserialize;
 
 #[derive(Deserialize)]
 #[serde(untagged)]
@@ -27,12 +28,8 @@ struct Manage {
     #[serde(default)]
     dry_run: bool,
     observe_after: Option<String>,
-    #[serde(default = "default_strength")]
-    require_strength: OutcomeStrength,
-}
-
-fn default_strength() -> OutcomeStrength {
-    OutcomeStrength::Accepted
+    #[serde(rename = "require_strength")]
+    _strength: Option<OutcomeStrength>,
 }
 
 impl Isolated {
@@ -43,15 +40,13 @@ impl Isolated {
             "desktop_manage"
         })?;
         self.with_history(op, args, |session, args| {
+            decode(Environment::Isolated, op, args)?;
             let cmd = Manage::deserialize(args).map_err(|_| Code::InvalidArgument)?;
             session.dispatch(op, &cmd)
         })
     }
 
     fn dispatch(&mut self, op: Op, cmd: &Manage) -> Response {
-        if !OutcomeStrength::Accepted.supports(cmd.require_strength) {
-            return Err(Code::Unsupported);
-        }
         let observe = match cmd.observe_after.as_deref() {
             None | Some("none") => false,
             Some("desktop") => {

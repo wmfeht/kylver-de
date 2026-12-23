@@ -142,6 +142,7 @@ fn isolated_compositor_round_trip() {
     }
     assert_matching_refusals(&mut send, output, target);
     assert_strength_preflight(&mut send, output);
+    assert_invalid_id_preflight(&mut send, output);
     assert_stashed_focus_refused(&mut send, target);
     close_fixture(&mut send, target, &snapshot["windows"][1]["ref"]);
     for dry in [true, false] {
@@ -208,6 +209,20 @@ fn assert_strength_preflight(send: &mut impl FnMut(Value) -> Value, output: &Val
     switch["require_strength"] = json!("accepted");
     assert_eq!(send(switch)["error"]["code"], "request_conflict");
     let current = send(json!({"id":11,"op":"desktop.snapshot","require_strength":"committed"}));
+    assert_eq!(current["outputs"][0]["active_workspace"], 1, "{current}");
+}
+
+fn assert_invalid_id_preflight(send: &mut impl FnMut(Value) -> Value, output: &Value) {
+    let mut switch = json!({
+        "id":19, "op":"desktop.manage", "request_id":"   ",
+        "action":"switch_workspace", "output":output, "workspace":2
+    });
+    let rejected = send(switch.clone());
+    assert_eq!(rejected["error"]["code"], "invalid_argument");
+    assert_eq!(send(switch.clone()), rejected);
+    switch["workspace"] = json!(3);
+    assert_eq!(send(switch)["error"]["code"], "request_conflict");
+    let current = send(json!({"id":20,"op":"desktop.snapshot"}));
     assert_eq!(current["outputs"][0]["active_workspace"], 1, "{current}");
 }
 

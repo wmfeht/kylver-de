@@ -8,22 +8,15 @@ use std::sync::mpsc::{self, Sender};
 use std::time::{Duration, Instant};
 
 use base64::prelude::*;
-use kylver_protocol::automation::{Delivery, ImageDescriptor, ImageSource, MAX_INLINE_PNG_BYTES};
-use serde::Deserialize;
+use kylver_protocol::automation::{
+    Delivery, ImageDescriptor, ImageSource, MAX_INLINE_PNG_BYTES, command::ImageRead,
+};
 use serde_json::{Value, json};
 
 use super::{Code, Failure, Response};
 
 const LEASE: Duration = Duration::from_secs(30);
 const KEEP: usize = 4;
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Read {
-    handle: String,
-    offset: usize,
-    max_bytes: Option<usize>,
-}
 
 struct Handle {
     id: String,
@@ -148,8 +141,7 @@ impl DeliveryStore {
         Ok((source, export))
     }
 
-    pub(super) fn read(&mut self, args: Value) -> Response {
-        let request = Read::deserialize(args).map_err(|_| Code::InvalidArgument)?;
+    pub(super) fn read(&mut self, request: ImageRead) -> Response {
         self.handles.retain(|h| h.created.elapsed() < LEASE);
         let handle = self
             .handles
@@ -212,7 +204,15 @@ mod tests {
         assert!(!path.expect("staged file").exists());
         assert!(store.exports.is_empty());
         assert_eq!(store.handles.len(), KEEP);
-        assert!(store.read(json!({"handle":"p0","offset":0})).is_ok());
+        assert!(
+            store
+                .read(ImageRead {
+                    handle: "p0".into(),
+                    offset: 0,
+                    max_bytes: None
+                })
+                .is_ok()
+        );
     }
 
     #[test]

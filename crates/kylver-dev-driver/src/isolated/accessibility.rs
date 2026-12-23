@@ -4,7 +4,7 @@ mod bus;
 mod tree;
 
 use kylver_protocol::automation::{
-    Environment, OutcomeStrength, Request,
+    Environment,
     command::{Command, Selector, Subject, Within},
 };
 use kylver_protocol::ipc::{CompositorSnapshot, SceneTarget};
@@ -22,13 +22,7 @@ struct Query {
 
 impl Query {
     fn decode(op: Op, args: Value) -> Result<Self, Code> {
-        let request = Request {
-            id: 0.into(),
-            op,
-            args: args.as_object().ok_or(Code::InvalidArgument)?.clone(),
-        };
-        let typed = request.decode(Environment::Isolated, OutcomeStrength::Committed)?;
-        match typed.command {
+        match crate::session::decode(Environment::Isolated, op, &args)? {
             Command::UiInspect(inspect) => {
                 let Subject::Bound { target } = inspect.subject else {
                     return Err(Code::Unsupported);

@@ -3,7 +3,7 @@
 use std::time::{Duration, Instant};
 
 use kylver_protocol::automation::{
-    Environment, Limits, Timing,
+    Limits, Timing,
     command::{Predicate, Wait},
     read_frame,
 };
@@ -50,10 +50,8 @@ impl Surface {
 }
 
 impl Isolated {
-    pub(super) fn wait(&mut self, args: Value) -> Response {
+    pub(super) fn wait(&mut self, wait: Wait) -> Response {
         let limits = Limits::default();
-        let wait = Wait::deserialize(args).map_err(|_| Code::InvalidArgument)?;
-        wait.validate(&limits, Environment::Isolated)?;
         if wait.request_id.is_some() || wait.timeout_ms == Some(0) {
             return Err(Code::InvalidArgument);
         }

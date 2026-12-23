@@ -2,7 +2,7 @@
 
 mod sequence;
 
-use super::{Code, History, Op, Reply, Response, Session, json, reply};
+use super::{Code, History, Op, OutcomeStrength, Reply, Response, Session, json, reply};
 use crate::desktop::slider::Adjustment;
 use kylver_protocol::automation::command::Desired;
 use rune::ElementInfo;
@@ -98,13 +98,24 @@ impl Session {
     }
 
     fn run_mutation(&mut self, op: Op, mut args: Value) -> Result<Reply, Code> {
-        Self::check_strength(&mut args)?;
+        if let Some(strength) = args.get("require_strength") {
+            OutcomeStrength::deserialize(strength).map_err(|_| Code::InvalidArgument)?;
+        }
+        // Only defer argument errors for invalid step and slider diagnostics.
+        let validation = match Self::decode(op, &mut args) {
+            Ok(_) => Ok(()),
+            Err(Code::InvalidArgument) => Err(Code::InvalidArgument),
+            Err(code) => return Err(code),
+        };
         if op == Op::Sequence {
-            return self.sequence(args);
+            return self.sequence(args, validation);
         }
         let command =
             Mutation::deserialize(self.resolve_mark(args)?).map_err(|_| Code::InvalidArgument)?;
-        let mut result = reply(Value::Null, self.deliver(op, &command));
+        let mut result = reply(
+            Value::Null,
+            validation.and_then(|()| self.deliver(op, &command)),
+        );
         if let Some(error) = &mut result.error
             && error.code == Code::InvalidArgument
             && op == Op::UiAct
