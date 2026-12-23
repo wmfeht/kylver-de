@@ -4,7 +4,7 @@ use std::io;
 use std::os::unix::net::UnixStream;
 use std::time::Instant;
 
-use kylver_broker::consent::window::WindowSession;
+use kylver_broker::{consent::window::WindowSession, window::WindowMode};
 use kylver_protocol::automation::{Environment, Operation, Request};
 use kylver_protocol::ipc::broker::scene::PANEL_READ_LIMIT;
 use serde::Deserialize;
@@ -42,23 +42,32 @@ impl Session {
         }
     }
 
-    fn take_window_request(&mut self, value: &Value) -> Option<(String, Request)> {
+    fn take_window_request(&mut self, value: &Value) -> Option<(String, Request, WindowMode)> {
         if !matches!(self.demo, Demo::WindowRequested(_)) || self.expired() {
             return None;
         }
-        let request = snapshot(value, "focused_window", true)?;
+        let scope = value.get("scope")?.as_str()?;
+        let mode = match scope {
+            "focused_window" => WindowMode::Fixed,
+            "focused_window_updates" => WindowMode::Updates,
+            _ => return None,
+        };
+        let request = snapshot(value, scope, true)?;
         let Demo::WindowRequested(name) = std::mem::replace(&mut self.demo, Demo::Disabled) else {
             return None;
         };
-        Some((name, request))
+        Some((name, request, mode))
     }
 
     pub fn deliver_window(&mut self, socket: &UnixStream, value: &Value) -> io::Result<bool> {
-        let request = if let Some((name, mut request)) = self.take_window_request(value) {
+        let request = if let Some((name, mut request, mode)) = self.take_window_request(value) {
             let runtime = Builder::new_current_thread().enable_all().build()?;
-            let Some(window) =
-                runtime.block_on(WindowSession::request_focused(socket, name, self.deadline))
-            else {
+            let Some(window) = runtime.block_on(WindowSession::request_focused(
+                socket,
+                name,
+                self.deadline,
+                mode,
+            )) else {
                 return Ok(false);
             };
             request.args.insert("scope".into(), window.surface().into());
@@ -136,9 +145,10 @@ mod tests {
         ] {
             assert!(session.take_window_request(&invalid).is_none());
         }
-        let (name, request) = session.take_window_request(&open).expect("exact snapshot");
+        let (name, request, mode) = session.take_window_request(&open).expect("exact snapshot");
         assert_eq!(reply.fields["session"], name);
         assert_eq!(request.id, 2);
+        assert_eq!(mode, WindowMode::Fixed);
         assert!(session.take_window_request(&open).is_none());
     }
 }

@@ -6,6 +6,9 @@ use kylver_protocol::ipc::broker::scene::{ConsentWindow, FRAME_BYTES, PANEL_READ
 
 use super::*;
 
+#[path = "window/updates.rs"]
+mod updates;
+
 fn snapshot(id: u16, scope: &str) -> Value {
     json!({"id":id, "op":"desktop.snapshot","scope":scope})
 }
@@ -14,14 +17,18 @@ fn begin(broker: &Broker, listener: &UnixListener) -> (Client, UnixStream, Value
     let (client, peer, request) =
         scene::begin::<ConsentWindow>(snapshot(2, "focused_window"), broker, listener);
     assert_eq!(request.version, VERSION);
-    let response = json!({
-        "event":"window",
-        "scope":{"version":VERSION, "grant":request.focused_window,"window":41},
+    let mut response = observation(request.focused_window);
+    response["event"] = json!("window");
+    (client, peer, response)
+}
+
+fn observation(grant: std::num::NonZeroU64) -> Value {
+    json!({
+        "scope":{"version":VERSION, "grant":grant,"window":41},
         "structural_revision":3,"output_id":8,"output_epoch":1,
         "bounds_logical":[0,30,640,320],"scale_120":120,
         "focused":true,"keyboard_owner":false,"pointer_target":true,"blocking_modal":false
-    });
-    (client, peer, response)
+    })
 }
 
 fn refused(reply: Value) {

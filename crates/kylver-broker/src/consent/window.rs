@@ -14,7 +14,7 @@ use kylver_protocol::ipc::{
 use super::client::{Client, PROMPT_LIMIT, READ_WINDOW};
 use crate::references::References;
 use crate::scene::Channel;
-use crate::window::WindowInspection;
+use crate::window::{WindowInspection, WindowMode};
 
 pub struct WindowSession {
     client: Client,
@@ -28,16 +28,18 @@ impl WindowSession {
         socket: &UnixStream,
         session: String,
         deadline: Instant,
+        mode: WindowMode,
     ) -> Option<Self> {
         std::env::var_os("KYLVER_SOCKET").filter(|path| Path::new(path).is_absolute())?;
         let compositor = TrustedExecutable::sibling("kylver", None)?;
         let scene_path = path(&default_socket_path());
         let client = Client::pin(socket.try_clone().ok()?, session)?;
         let until = deadline.min(Instant::now() + PROMPT_LIMIT + Duration::from_secs(3));
-        let request = Channel::consent_window(&scene_path, compositor, &client.socket, deadline);
+        let request =
+            Channel::consent_window(&scene_path, compositor, &client.socket, deadline, mode);
         let (watch, scene) = client.run(until, request).await.ok()??;
         let deadline = deadline.min(Instant::now() + READ_WINDOW);
-        let window = WindowInspection::new(watch, scene)?;
+        let window = WindowInspection::new(watch, scene, mode)?;
         let refs = client.authorize(window.access(), deadline)?;
         Some(Self {
             client,
