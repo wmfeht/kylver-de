@@ -6,6 +6,7 @@ The CLI and both development hosts share the versioned JSONL protocol in `kylver
 | --- | --- | --- |
 | `kylver-broker` | The packaged user service starts with zero grants. It supports a handshake, readiness probes and an opt-in metadata journal. Requests for desktop content and actions are denied. | `kylverctl doctor --automation --json` reports broker and accessibility service readiness. An empty window list gives no evidence about application coverage. |
 | [Private window rehearsal](#rehearse-window-inspection) | The debug broker can share one fixed snapshot of a focused native Wayland window or request separate approval for updates to that window. | Separate CLI and broker tests use mock approval. The nested rehearsal uses a disposable Foot window. |
+| [Private XWayland rehearsal](#rehearse-xwayland-window-inspection) | Separate protected prompts authorize a fixed snapshot or updates for one focused, managed XWayland window. | A nested desktop runs Zenity using X11. Replacing the window invalidates approval even if the title stays the same. |
 | [Private launcher rehearsal](#rehearse-launcher-selection) | A separate debug grant shares visible result positions, selection and input routing without names, query text or actions. | A private nested desktop opens two disposable windows and removes one result after approval. |
 | [Private bar rehearsal](#rehearse-status-bar-inspection) | An operator can approve read-only inspection of one offline test bar in a nested window or a [private DRM session](#verify-status-bar-stop-on-physical-displays). | Separate runs check a static bar, a changing counter and refusal after STOP. |
 | `kylver-dev-driver` | Production Rune bar, Audio and Bluetooth panels with fixture services. Session actions stay in the worker. | CPU pixels and control data up to `rendered_offline`. |
@@ -377,7 +378,7 @@ mise run test -- -- panel::tests
 
 The first check commits the offline Rune bar through Wayland and calls the broker library in the same process. All four queries report the same frame and semantic revision. Inspection and exact-name lookup return the same opaque Bluetooth button reference. The broker library denies another scope. A new frame revokes the compositor watch during a second wait, and the inspection retry is denied. The second check uses a private scene socket to verify that even an empty result spends one grant use and a replacement grant cannot reopen the view.
 
-`mise run test-panel-inspection` builds the matching shell, CLI and broker for the opt-in checks. It requires permission to execute temporary binaries under `/tmp`. In the shell fixture, the headless compositor and broker library share the test process. They launch `kylver-shell --no-watchers` as a separate child. The tests exercise the bundled bar and a [privacy fixture](../../tests/fixtures/panel-inspection/fixture.inspection/init.luau). Exact lookup finds **Check panel** while both the plain and password fields stay redacted. Shell exit interrupts a wait and the replacement shell needs a new lease.
+`mise run test-panel-inspection` builds the matching shell, CLI and broker for the opt-in checks. It requires permission to execute temporary binaries under `/tmp`. Install `/usr/bin/Xwayland` for the X11 process checks. In the shell fixture, the headless compositor and broker library share the test process. They launch `kylver-shell --no-watchers` as a separate child. The tests exercise the bundled bar and a [privacy fixture](../../tests/fixtures/panel-inspection/fixture.inspection/init.luau). Exact lookup finds **Check panel** while both the plain and password fields stay redacted. Shell exit interrupts a wait and the replacement shell needs a new lease.
 
 The compositor sends the v12 `observe_panel` event over the inherited Wayland socket with the surface ID and a one-use Unix datagram socket. The offline shell checks that both sockets belong to its direct parent under the same UID. It sends one redacted tree of at most 128 KiB after `frame_done` acknowledges a fresh frame. The compositor checks the lease, shell generation, surface, frame, geometry and scale before forwarding the tree over the authenticated `.broker.scene` connection. The handshake allows at most one second. A v11 manager or a failed check yields no tree. In debug builds, a busy offline bar or default launcher can defer one request until the prior frame is acknowledged. It must then draw and acknowledge a fresh frame within the original deadline. Other busy panels refuse the request. There is no fallback to the ordinary control socket or the current desktop.
 
@@ -422,6 +423,8 @@ Run `mise run test-panel-inspection` for the [window process tests](../../crates
 
 The mock shell also opens a Wayland launcher panel that takes exclusive keyboard focus. Opening and closing the panel each revoke the fixed observation. With fresh approval while the launcher is visible, the application remains the `focused_window` but `keyboard_owner` and `selected_item` are `null`. A new approval after the launcher closes shows that the application owns the keyboard again. With [updates approved](#how-the-window-request-works), the same routing changes refresh the snapshot while the application stays focused. The launcher remains anonymous and each read counts toward the original limit.
 
+With `/usr/bin/Xwayland` installed, run `mise run test -- -- broker_window_xwayland_` to check [server and surface associations](../../crates/kylver-compositor/src/state/tests/window_binding.rs). This test returns early if the executable is absent. The [X11 process tests](../../crates/kylver-compositor/src/shell_protocol/tests/broker/scene/inspection/process/window/xwayland.rs) in `mise run test-panel-inspection` start a private XWayland server, real X11 windows, the CLI and the broker. A mock shell supplies the protected decision and the fixture simulates STOP presentation. Check that reusing an X11 ID and title cannot carry approval to a replacement. Use the [nested XWayland rehearsal](#rehearse-xwayland-window-inspection) to verify the prompt and badge yourself.
+
 ## Rehearse window inspection
 
 From a graphical session, run each command separately in the checkout. The [launcher](../../scripts/demo-automation-panel.sh) needs executable storage under `/tmp` and `foot`, `sleep`, `dbus-run-session`, `python3` and `timeout` in `/usr/bin`. It starts a private nested desktop with a temporary home, runtime directory and session bus. A disposable Foot window runs `sleep` on the private display. This rehearsal supports only the nested backend.
@@ -443,18 +446,20 @@ All modes check refusal of the original request on replay. Save the [nested rece
 
 ### Check a nested rehearsal receipt
 
-For nested window, launcher and status bar runs, the script prints the path to an owner-only file in `target/automation-panel/` named `nested-<target>-<mode>.<suffix>.log`. Check that the target is `window`, `launcher` or `panel` as intended, the mode matches the command, the backend is `nested` and the last line reads `exit_status=0`. A missing exit status means the result is incomplete. The receipt also records the Git revision and whether the working tree was dirty. Either value can be `unknown` when Git metadata is unavailable.
+The nested window, XWayland, launcher and status bar rehearsals print the path to an owner-only file in `target/automation-panel/` named `nested-<target>-<mode>.<suffix>.log`. Check that the target is `window`, `xwayland`, `launcher` or `panel` as intended, the mode matches the command, the backend is `nested` and the last line reads `exit_status=0`. A missing exit status means the result is incomplete. The receipt also records the Git revision and whether the working tree was dirty. Either value can be `unknown` when Git metadata is unavailable.
 
 The receipt saves no terminal output or window content. Save any needed diagnostics separately and record what you saw on screen. Only the [physical status bar rehearsal](#verify-status-bar-stop-on-physical-displays) writes the DRM transcript with display details and presentation evidence.
 
 ### How the window request works
 
-The launcher sets `KYLVER_TEST_WINDOW_INSPECTION=1` and an explicit `--broker-bin` on the debug compositor and runs `kylver-broker --demo-window-inspection`. The focused native window must be visible on the display with the single committed offline bar. The [shell protocol](../../protocols/kylver-shell-v1.xml) passes the accepted caller socket, a decision stream and the bar surface identifying the output. Window and bar consent are independent.
+Both window rehearsals start the debug compositor with an explicit `--broker-bin` and run `kylver-broker --demo-window-inspection`. The script sets `KYLVER_TEST_WINDOW_INSPECTION=1` for native Wayland or `KYLVER_TEST_WINDOW_INSPECTION=xwayland` for [XWayland](#rehearse-xwayland-window-inspection). Each setting accepts only its own window type. The focused window must be visible on the display with the single committed offline bar. The [shell protocol](../../protocols/kylver-shell-v1.xml) passes the accepted caller socket, a decision stream and the bar surface identifying the output. Window and bar consent are independent.
 
-| Opening scope | Minimum shell manager version | Protected request | On an observed change |
+| Opening scope | Native Wayland request | XWayland request | On an observed change |
 | --- | --- | --- | --- |
-| `focused_window` | v15 | `request_window_consent` | Revoke the [fixed snapshot](#test-scoped-window-inspection). |
-| `focused_window_updates` | v16 | `request_window_updates_consent` | Recheck authorization and refresh the same window on the next read. |
+| `focused_window` | `request_window_consent` (v15) | `request_xwayland_window_consent` (v18) | Revoke the [fixed snapshot](#test-scoped-window-inspection). |
+| `focused_window_updates` | `request_window_updates_consent` (v16) | `request_xwayland_window_updates_consent` (v18) | Recheck authorization and refresh the same window on the next read. |
+
+Each version is the minimum shell manager version for that request. A shell older than v18 cannot display an XWayland request. The compositor refuses it without a fallback prompt.
 
 The [debug broker](../../crates/kylver-broker/src/session/window.rs) accepts one bare opening snapshot after a direct CLI handshake requesting only `inspect` with journaling and dry run disabled. The verifier sends these requests automatically. This example asks for updates.
 
@@ -471,7 +476,26 @@ Keep the original connection open. For each further `desktop.snapshot`, use a fr
 - With updates approved, changes to bounds, surface content or input routing can produce a full metadata reply. Keep the same surface, replace the window reference and save the higher cursor. The broker retires the previous reference even if `structural_revision` stayed the same.
 - An older cursor returns `cursor_expired` and spends a read. If the grant remains valid, omit `changes_since` to request a full snapshot.
 
-Each [refresh](../../crates/kylver-compositor/src/ipc/broker/scene/window.rs) requires the original client, focused native window, output and current STOP presentation. Even a temporary switch to another window revokes updates. STOP, lock, replacement, disconnect and expiry also end access. Neither mode grants launcher selection, window management, input, titles or screenshots. Production grants remain disabled.
+Each [refresh](../../crates/kylver-compositor/src/ipc/broker/scene/window.rs) requires the original client, focused window, output and current STOP presentation. Even a temporary switch to another window revokes updates. STOP, lock, replacement, disconnect and expiry also end access. Neither mode grants launcher selection, window management, input, titles or screenshots. Production grants remain disabled.
+
+## Rehearse XWayland window inspection
+
+Run each command separately from the checkout in a graphical session. This nested rehearsal needs executable storage under `/tmp` and `Xwayland`, `zenity`, `dbus-run-session`, `python3` and `timeout` in `/usr/bin`. The [script](../../scripts/demo-automation-panel.py) starts a disposable Zenity information dialog using GTK’s X11 backend on the nested compositor’s XWayland display. The fixture controls its own windows independently of the read-only agent.
+
+**Wait for “Readiness blocked” before responding.** Check that the protected prompt names the CLI, the expected display and the **focused XWayland window**. Approve only the requested mode. After clicking **Allow for 10 seconds**, keep the nested desktop focused and the mouse still.
+
+| Command | Operator action | Expected result |
+| --- | --- | --- |
+| `mise run demo-automation-xwayland -- allow` | Approve the fixed snapshot. Watch the dialog close and a new **XWayland test** dialog appear. | STOP appears for the original window and clears on revocation. A fresh read using the original scope is refused while the replacement is open. |
+| `mise run demo-automation-xwayland -- updates` | Approve **updates**. Watch the tiled dialog switch to floating. | STOP stays visible during the change and clears afterward. The new bounds belong to the same surface. The old cursor expires. |
+| `mise run demo-automation-xwayland -- stop` | Approve, then press **Escape** within five seconds when the terminal asks. | STOP clears and the broker refuses a fresh scoped read. |
+| `mise run demo-automation-xwayland -- deny` | Press **Escape** at the prompt. | STOP stays hidden. The request and retry return no data. |
+| `mise run demo-automation-xwayland -- expire` | Leave the fixed prompt untouched for 15 seconds. | Readiness returns without data or STOP. |
+| `mise run demo-automation-xwayland -- updates-expire` | Leave the updates prompt untouched for 15 seconds. | Readiness returns without data or STOP. |
+
+The [window request rules](#how-the-window-request-works) apply to both modes. The [compositor](../../crates/kylver-compositor/src/state/window_scene.rs) checks the active X window manager, the managed X11 window and its frame, the XWayland client, the associated Wayland surface and the focus history. It rejects override-redirect windows and missing or stale associations. Reusing an X11 window ID cannot transfer consent to a replacement. The broker exposes opaque references and scoped metadata only. This rehearsal grants no application input, accessibility discovery or screenshots.
+
+Save the [nested receipt](#check-a-nested-rehearsal-receipt) for each mode and record the prompt and STOP behavior separately.
 
 ## Rehearse launcher selection
 
@@ -507,7 +531,7 @@ The [Rune view check](#run-the-regression-checks) verifies keyboard selection af
 
 ## Test status bar consent
 
-Run from the checkout with execution enabled under `/tmp`. The tests use short private paths there so the shell can display the full caller executable path. These headless checks require no operator input. The packaged broker still issues no grants.
+Run from the checkout with execution enabled under `/tmp`. Install `/usr/bin/Xwayland` for the full process suite. The tests use short private paths there so the shell can display the full caller executable path. These headless checks require no operator input. The packaged broker still issues no grants.
 
 ```sh
 mise run test -- -- consent
@@ -589,7 +613,7 @@ A pending frame, a new frame or a change in the approved panel’s input routing
 
 The broker checks compositor readiness over a separate Unix socket beside the control socket with the suffix `.broker`. Both peers verify the UID, executable path and file identity. The compositor only sends a fixed readiness marker when it has a compatible trusted shell and capture is unblocked. The doctor field `compositor_ready` records this check. It carries no grant or scene data.
 
-The private debug rehearsals and test fixtures can authorize observations of one bar, [one launcher](#rehearse-launcher-selection) or [one focused native window](#rehearse-window-inspection). Production has no panel or window lease issuer. Shell manager v11 also supports sealed JSON arguments up to 4 MiB via `shell_command_fd`. A v10 manager retains panel protection and accepts inline commands. Large commands fail immediately with that peer.
+The private debug rehearsals and test fixtures can authorize observations of one bar, [one launcher](#rehearse-launcher-selection), [one native Wayland window](#rehearse-window-inspection) or [one managed XWayland window](#rehearse-xwayland-window-inspection). Production has no panel or window lease issuer. Shell manager v11 also supports sealed JSON arguments up to 4 MiB via `shell_command_fd`. A v10 manager retains panel protection and accepts inline commands. Large commands fail immediately with that peer.
 
 While a panel lease, window lease or debug activity watch is active, the nested and DRM input paths intercept physical Super+Escape before dispatching shortcuts. This closes pending scene requests and revokes any active watch. When automation is inactive, the chord follows normal keyboard routing. Session pause, keyboard or pointer removal on DRM and nested focus loss also cancel scene access.
 
