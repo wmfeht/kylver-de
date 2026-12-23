@@ -2,12 +2,24 @@
 
 mod application;
 
+#[path = "zenity/group.rs"]
+mod group;
+
 use std::time::{Duration, Instant};
 
 use application::{POLL, Session, input};
 use serde_json::{Value, json};
 
 impl Session {
+    fn settle_window(&mut self, window: &Value) {
+        let state = self.send(
+            json!({"op":"ui.wait","until":{"surface":window,"stable_ms":150},"timeout_ms":5000}),
+        );
+        assert_eq!(state["focused_window"], *window, "{state}");
+        let state = self.send(json!({"op":"ui.wait","until":{"settled":true},"timeout_ms":5000}));
+        assert_eq!(state["focused_window"], *window, "{state}");
+    }
+
     fn open(grants: &[&str]) -> Self {
         Self::with_app(grants, &["--app", "zenity"])
     }
@@ -525,6 +537,7 @@ cd /tmp/Workspace/Projects
     assert_eq!(app["title"], "Sample project", "{state}");
     assert!(app.get("workspace_verified").is_none());
     session.focus(target);
+    session.settle_window(target);
     let submit = input(
         "finish",
         target,

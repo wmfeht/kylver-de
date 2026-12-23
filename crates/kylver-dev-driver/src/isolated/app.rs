@@ -119,6 +119,9 @@ impl Isolated {
             .ok_or(Code::Denied)?;
         if let Some(listener) = &self.apps[index].listener {
             self.check_group(scene)?;
+            if !scene.windows.iter().any(|w| w.id == window) {
+                return Err(Code::StaleTarget);
+            }
             let slot = listener.slot;
             self.verify_slot(window, slot, Instant::now() + Duration::from_secs(2))?;
             if self.apps[index]
