@@ -11,7 +11,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use tokio::runtime::{Builder, Runtime};
 
-use super::{Demo, MAX_STRENGTH, Session};
+use super::{Demo, MAX_STRENGTH, PanelMode, Session};
 
 pub(super) struct Active {
     panel: PanelSession,
@@ -21,6 +21,7 @@ pub(super) struct Active {
 
 #[derive(Default)]
 struct Reads {
+    mode: PanelMode,
     ids: Vec<Value>,
     opening: bool,
 }
@@ -30,7 +31,10 @@ impl Reads {
         if self.ids.contains(&request.id) || self.ids.len() >= usize::from(PANEL_READ_LIMIT) {
             return false;
         }
-        let alias = asks_for_bar(request);
+        if self.mode == PanelMode::Launcher && request.op == Operation::UiFind {
+            return false;
+        }
+        let alias = asks_for_panel(request, self.mode);
         if alias && !self.ids.is_empty() && !self.opening {
             return false;
         }
@@ -63,49 +67,69 @@ fn read_request(value: &Value) -> Option<Request> {
     Some(request)
 }
 
-fn asks_for_bar(request: &Request) -> bool {
+fn asks_for_panel(request: &Request, mode: PanelMode) -> bool {
+    let scope = match mode {
+        PanelMode::Bar => "status_bar",
+        PanelMode::Launcher => "launcher",
+    };
     request.op == Operation::UiInspect
         && request.args.len() == 1
-        && request.args.get("scope").and_then(Value::as_str) == Some("status_bar")
+        && request.args.get("scope").and_then(Value::as_str) == Some(scope)
 }
 
 impl Session {
     pub fn panel_demo(deadline: Instant) -> Self {
         Self {
-            demo: Demo::PanelOffered,
+            demo: Demo::PanelOffered(PanelMode::Bar),
             ..Self::new(deadline)
         }
     }
 
-    fn take_panel_request(&mut self, request: &Request) -> Option<String> {
-        if !matches!(self.demo, Demo::PanelRequested(_)) || self.expired() || !asks_for_bar(request)
-        {
-            return None;
+    pub fn launcher_demo(deadline: Instant) -> Self {
+        Self {
+            demo: Demo::PanelOffered(PanelMode::Launcher),
+            ..Self::new(deadline)
         }
-        let Demo::PanelRequested(name) = std::mem::replace(&mut self.demo, Demo::Disabled) else {
+    }
+
+    fn take_panel_request(&mut self, request: &Request) -> Option<(String, PanelMode)> {
+        let Demo::PanelRequested(_, mode) = self.demo else {
             return None;
         };
-        Some(name)
+        if self.expired() || !asks_for_panel(request, mode) {
+            return None;
+        }
+        let Demo::PanelRequested(name, mode) = std::mem::replace(&mut self.demo, Demo::Disabled)
+        else {
+            return None;
+        };
+        Some((name, mode))
     }
 
     pub fn deliver_panel(&mut self, socket: &UnixStream, value: &Value) -> io::Result<bool> {
-        if !matches!(self.demo, Demo::PanelRequested(_) | Demo::PanelActive(_)) || self.expired() {
+        if !matches!(self.demo, Demo::PanelRequested(..) | Demo::PanelActive(_)) || self.expired() {
             return Ok(false);
         }
         let Some(mut request) = read_request(value) else {
             return Ok(false);
         };
-        if let Some(name) = self.take_panel_request(&request) {
+        if let Some((name, mode)) = self.take_panel_request(&request) {
             let runtime = Builder::new_current_thread().enable_all().build()?;
-            let Some(panel) =
-                runtime.block_on(PanelSession::request_bar(socket, name, self.deadline))
-            else {
+            let Some(panel) = runtime.block_on(PanelSession::request_panel(
+                socket,
+                name,
+                mode,
+                self.deadline,
+            )) else {
                 return Ok(false);
             };
             self.demo = Demo::PanelActive(Box::new(Active {
                 panel,
                 runtime,
-                reads: Reads::default(),
+                reads: Reads {
+                    mode,
+                    ..Reads::default()
+                },
             }));
         }
         let Demo::PanelActive(active) = &mut self.demo else {
@@ -162,6 +186,36 @@ mod tests {
     }
 
     #[test]
+    fn only_the_exact_launcher_alias_can_start_a_launcher_request() {
+        let deadline = Instant::now() + crate::SESSION_LIFETIME;
+        let hello = json!({"id":1,"op":"hello","version":1,"request":["inspect"]});
+        let query =
+            read_request(&json!({"id":2,"op":"ui.inspect","scope":"launcher"})).expect("query");
+        let mut bar = Session::panel_demo(deadline);
+        assert!(bar.dispatch(hello.clone()).ok);
+        assert!(bar.take_panel_request(&query).is_none());
+
+        let mut session = Session::launcher_demo(deadline);
+        assert!(session.take_panel_request(&query).is_none());
+        assert!(session.dispatch(hello).ok);
+        for invalid in [
+            json!({"id":2,"op":"ui.inspect","scope":"status_bar"}),
+            json!({"id":2,"op":"ui.inspect","scope":"launcher","depth":1}),
+            json!({"id":2,"op":"desktop.snapshot","scope":"launcher"}),
+            json!({"id":2,"op":"ui.inspect","ref":"launcher"}),
+        ] {
+            assert!(
+                read_request(&invalid)
+                    .and_then(|request| session.take_panel_request(&request))
+                    .is_none()
+            );
+        }
+        let (_, mode) = session.take_panel_request(&query).expect("one attempt");
+        assert_eq!(mode, PanelMode::Launcher);
+        assert!(session.take_panel_request(&query).is_none());
+    }
+
+    #[test]
     fn only_a_direct_inspection_session_can_request_the_bar_once() {
         let deadline = Instant::now() + crate::SESSION_LIFETIME;
         let hello = json!({"id":1,"op":"hello","version":1,"request":["inspect"]});
@@ -206,7 +260,8 @@ mod tests {
                     .is_none()
             );
         }
-        let name = session.take_panel_request(&query).expect("one attempt");
+        let (name, mode) = session.take_panel_request(&query).expect("one attempt");
+        assert_eq!(mode, PanelMode::Bar);
         assert_eq!(name, reply.fields["session"]);
         assert!(session.take_panel_request(&query).is_none());
     }

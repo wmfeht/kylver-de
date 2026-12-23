@@ -25,7 +25,13 @@ async fn session(initial_update: bool) -> (Session, UnixStream, NonZeroU64) {
     let dir = tempfile::tempdir().expect("temp");
     let path = dir.path().join("scene");
     let listener = UnixListener::bind(&path).expect("socket");
-    let connect = SceneWatch::consent_bar(&path, trusted(), &accepted, Instant::now() + TTL);
+    let connect = SceneWatch::consent_panel(
+        &path,
+        trusted(),
+        &accepted,
+        crate::consent::panel::PanelMode::Bar,
+        Instant::now() + TTL,
+    );
     let serve = async {
         let (mut peer, _) = listener.accept().await.expect("accept");
         let mut request = Vec::new();
