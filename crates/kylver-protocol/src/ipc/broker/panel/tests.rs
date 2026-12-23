@@ -23,6 +23,7 @@ fn sample() -> ObservedPanel {
         size_logical: [400, 30],
         scale_120: 150,
         last_frame_seq: Some(8),
+        routing: Default::default(),
     };
     let tree = PanelTree {
         wl_surface_id: scene.wl_surface_id,

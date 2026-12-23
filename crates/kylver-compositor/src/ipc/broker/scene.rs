@@ -89,6 +89,7 @@ impl Lease {
             size_logical: [geometry.width, geometry.height],
             scale_120: panel.scale_120,
             last_frame_seq: panel.last_frame_seq,
+            routing: Default::default(),
         };
         Some((scene, panel))
     }

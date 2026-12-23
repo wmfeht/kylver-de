@@ -40,6 +40,14 @@ pub struct InspectPanel {
     pub panel: NonZeroU64,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PanelRouting {
+    pub keyboard_owner: bool,
+    pub pointer_target: bool,
+    pub blocking_modal: bool,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PanelScene {
@@ -53,6 +61,7 @@ pub struct PanelScene {
     pub size_logical: [u32; 2],
     pub scale_120: u32,
     pub last_frame_seq: Option<u32>,
+    pub routing: PanelRouting,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
