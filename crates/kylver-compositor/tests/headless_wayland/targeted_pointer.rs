@@ -7,6 +7,9 @@ use wl_pointer::{
     ButtonState::{Pressed, Released},
 };
 
+#[path = "scaled_pointer.rs"]
+mod scaled_pointer;
+
 const LEFT: u32 = 0x110;
 const RIGHT: u32 = 0x111;
 
