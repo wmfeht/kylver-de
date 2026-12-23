@@ -11,9 +11,11 @@ From a checkout, run `mise run test-scenarios` for offline and headless tests. U
 
 In [headless JSONL scenarios](../../../docs/architecture/computer-use.md#run-desktop-scenarios), remember a window or output alias before use, follow actions with `settle`, then verify the observed state with `expect`. The default is two disposable clients in virtual time. Only virtual scenarios can hotplug the second simulated display. Give a reconnected output a new alias. Read headless failures on stderr by variant and line. Offline failures include `failure.json` under `target/scenario-failures/`.
 
+Use [move-window.jsonl](../../../tests/scenarios/desktop/move-window.jsonl) to test `move_workspace` and `move_output`. Every variant must use virtual timing. Check the window’s `workspace` and output alias after settlement. `tiled_nonoverlap` checks the primary display’s active workspace only.
+
 ## Private development drivers
 
-For either the offline or isolated driver, start one `kylverctl drive --socket PATH --stdio` process against the supplied private socket. Send `hello` first, verify the returned environment, timing and grants, and keep this connection open for all subsequent requests. The driver serves a single session. Never retry against the user's desktop if the socket fails.
+For either the offline or isolated driver, start one `kylverctl drive --socket PATH --stdio` process against the supplied private socket. Send `hello` first, verify the returned environment, timing and grants, and keep this connection open for all subsequent requests. The CLI and both drivers validate typed requests. Correct local argument errors on the same connection. The driver serves a single session. Never retry against the user's desktop if the socket fails.
 
 ```jsonl
 {"id":1,"op":"hello","version":1,"request":["inspect"]}
@@ -43,6 +45,10 @@ For a private application, first check for the expected title or accessible cont
 ```
 
 Send one bounded wait. For a visible application, the driver waits for the first buffer before measuring stability. A window or frame change restarts the interval. In hybrid mode the application uses real time. Stop on `blocked` and recheck the target. Use a positive `stable_ms` below the timeout and allow for redraws. Verify the expected application result separately. With only disposable clients on a realtime compositor, use `{"until":{"settled":true}}`.
+
+### Move disposable windows
+
+[Window moves](../../../docs/architecture/computer-use.md#move-a-fixture-window) require an isolated virtual session without applications. Request `inspect` and `window_manage`. Pass the target’s `windows[].ref` as `window` in `window.manage`. Use `move_workspace` with a workspace number or `move_output` with a current `outputs[].ref`. After `accepted`, wait for `{"settled":true}`. Verify the same window’s `workspace` and `output` against the intended destination.
 
 ### Isolated applications
 
@@ -76,7 +82,7 @@ For Strata, use the focused window reference to check the Projects row and save 
 {"id":6,"op":"ui.screenshot","window":"WINDOW_REF","delivery":"handle"}
 ```
 
-AT-SPI discovery is read-only. Check `truncated` and stop on ambiguity. A match proves presence only. Use a bounded retry if the provider is still starting. For a focused window, read `image.handle` with `image.read` from offset zero through the last chunk. The driver normalizes integer scales and all Wayland buffer transforms for shared-memory surfaces, including mapped subsurfaces. Use coordinates in the delivered PNG without applying another transform. Recapture after a scale or rotation change. GPU buffers, cropped or stretched viewports and desktop-wide capture remain unavailable.
+AT-SPI discovery is read-only. Check `truncated` and stop on ambiguity. A match proves presence only. Use a bounded retry if the provider is still starting. For a focused window, read `image.handle` with `image.read` from offset zero through the last chunk. The driver applies integer scales, Wayland buffer transforms and [viewport crops and resizing](../../../docs/architecture/computer-use.md#capture-the-window) to shared-memory surfaces, including mapped subsurfaces. Use coordinates in the delivered PNG without applying another transform. Recapture after any scale, transform or viewport change. GPU buffers and desktop-wide capture remain unavailable.
 
 Use `mise run demo-strata -- --overlays` to check full and filtered screenshots on a populated file tree. For a private window, add `"annotate":{"mode":"accessibility","strategy":"raw","max_marks":128}` to `ui.screenshot`. Filter with `"role":"list item"` or `"name_suffix":".md"` inside `annotate`. Use the new capture and its own `control_map.marks` each time. Numbers can have gaps. A null `tag_bounds_px` means the number could not be placed or was hidden. On a changed frame, wait for stability and inspect again.
 
