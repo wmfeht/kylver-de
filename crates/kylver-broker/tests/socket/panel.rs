@@ -68,13 +68,14 @@ fn begin(broker: &Broker, scene: &UnixListener) -> (Client, UnixStream, Value) {
             "scope":{"version":VERSION,"grant":request.status_bar,"panel":1},
             "structural_revision":1,"shell_generation":2,"wl_surface_id":7,
             "output_id":1,"output_epoch":1,"origin_logical":[0,0],
-            "size_logical":[640,32],"scale_120":120,"last_frame_seq":8
+            "size_logical":[640,32],"scale_120":120,"last_frame_seq":8,
+            "routing":{"keyboard_owner":true,"pointer_target":false,"blocking_modal":false}
         },
         "tree":{
             "wl_surface_id":7,"frame_seq":8,"semantic_revision":1,
             "size_logical":[640,32],"scale_120":120,
             "nodes":[{"node":1,"depth":1,"role":"button","name":"Fixture button",
-                "name_status":"ok","bounds_logical":[1,1,10,10],"states":[],"actions":["click"]}]
+                "name_status":"ok","bounds_logical":[1,1,10,10],"states":["focused","selected"],"actions":["click"]}]
         }
     });
     (client, peer, observation)
@@ -89,7 +90,15 @@ fn refused(reply: Value) {
 #[test]
 fn panel_demo_rejects_mismatched_or_missing_approval_without_reprompting() {
     let (broker, scene) = start();
-    for case in ["eof", "nonce", "version", "generation", "extra"] {
+    for case in [
+        "eof",
+        "nonce",
+        "version",
+        "generation",
+        "routing",
+        "unknown",
+        "extra",
+    ] {
         let (mut client, mut peer, mut response) = begin(&broker, &scene);
         match case {
             "eof" => peer.shutdown(Shutdown::Write).expect("closed"),
@@ -103,6 +112,8 @@ fn panel_demo_rejects_mismatched_or_missing_approval_without_reprompting() {
             }
             "version" => response["scene"]["scope"]["version"] = json!(0),
             "generation" => response["scene"]["shell_generation"] = json!(0),
+            "routing" => response["scene"]["routing"]["keyboard_owner"] = json!("window"),
+            "unknown" => response["scene"]["routing"]["window"] = json!(31),
             _ => {}
         }
         if case != "eof" {
@@ -139,6 +150,13 @@ fn panel_demo_binds_the_initial_read_and_revocation_to_one_connection() {
     let snapshot = json!({"id":6,"op":"desktop.snapshot","scope":surface});
     let reply = client.request(snapshot.clone());
     assert_eq!(reply["frame_id"], first["frame_id"]);
+    assert_eq!(
+        reply["keyboard_owner"],
+        json!({"kind":"panel","surface":surface,"ref":first["controls"][0]["ref"]})
+    );
+    assert_eq!(reply["selected_item"], first["controls"][0]["ref"]);
+    assert_eq!(reply.get("pointer_target"), Some(&Value::Null));
+    assert!(!reply.to_string().contains("Fixture button"));
     refused(client.request(snapshot));
     let found = client.request(json!({"id":7,"op":"ui.find","within":{"surface":surface},"role":"button","name":"Fixture button"}));
     assert_eq!(found["ref"], first["controls"][0]["ref"]);

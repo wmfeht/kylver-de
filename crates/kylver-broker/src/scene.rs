@@ -301,6 +301,7 @@ mod tests {
             size_logical: [50, 60],
             scale_120: 120,
             last_frame_seq: Some(9),
+            routing: Default::default(),
         }
     }
 

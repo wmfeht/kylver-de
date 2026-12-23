@@ -16,6 +16,7 @@ use crate::grants::Grants;
 
 #[cfg(debug_assertions)]
 mod consent;
+mod routing;
 #[cfg(debug_assertions)]
 mod updates;
 
@@ -37,6 +38,7 @@ fn scene() -> PanelScene {
         size_logical: [640, 32],
         scale_120: 150,
         last_frame_seq: Some(71),
+        routing: Default::default(),
     }
 }
 

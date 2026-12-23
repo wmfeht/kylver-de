@@ -20,6 +20,7 @@ use crate::references::{Delivery, References};
 use crate::scene::SceneWatch;
 
 mod observation;
+mod routing;
 #[cfg(test)]
 mod tests;
 
@@ -44,9 +45,8 @@ struct Page {
 }
 
 enum Selection {
-    Snapshot {
-        unchanged: bool,
-    },
+    Snapshot(routing::SnapshotControls),
+    Unchanged,
     Controls {
         indices: Vec<usize>,
         next: Option<Page>,
@@ -58,6 +58,7 @@ enum Selection {
 impl Selection {
     fn indices(&self) -> &[usize] {
         match self {
+            Self::Snapshot(controls) => &controls.indices,
             Self::Controls { indices, .. } => indices,
             Self::Found(index) => std::slice::from_ref(index),
             _ => &[],
@@ -296,10 +297,10 @@ impl PanelInspection {
                 if query.changes_since.is_some() && !self.snapshots.contains(&query.changes_since) {
                     return Err(ErrorCode::CursorExpired);
                 }
-                Ok(Selection::Snapshot {
-                    unchanged: query.changes_since.is_some()
-                        && query.changes_since == self.snapshots[0],
-                })
+                if query.changes_since.is_some() && query.changes_since == self.snapshots[0] {
+                    return Ok(Selection::Unchanged);
+                }
+                Ok(Selection::Snapshot(self.snapshot_controls()))
             }
             Command::UiInspect(query) => self.inspect(query),
             Command::UiFind(query) => {
