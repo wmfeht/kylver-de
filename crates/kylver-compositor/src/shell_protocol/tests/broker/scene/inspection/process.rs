@@ -12,6 +12,8 @@ use serde_json::{Value, json};
 
 use super::*;
 
+mod updates;
+
 const TIMEOUT: Duration = Duration::from_secs(3);
 
 struct Process(Child);
@@ -129,6 +131,19 @@ fn refused(reply: &Value) {
     );
 }
 
+fn button(name: &str) -> PanelNode {
+    PanelNode {
+        node: 1,
+        depth: 1,
+        role: "button".into(),
+        name: Some(name.into()),
+        name_status: NameStatus::Ok,
+        bounds_logical: [2., 2., 80., 20.],
+        states: vec![],
+        actions: vec!["click".into()],
+    }
+}
+
 fn read_bar(cli: &mut Cli, demo: &mut Inspection) -> Value {
     let hello = cli.request(json!({"id":1,"op":"hello","version":1,"request":["inspect"]}));
     assert_eq!(hello["granted"], json!([]));
@@ -148,19 +163,7 @@ fn read_bar(cli: &mut Cli, demo: &mut Inspection) -> Value {
     demo.approve();
     cli.pending();
     let reply = demo.present();
-    demo.send_tree(
-        &reply,
-        vec![PanelNode {
-            node: 1,
-            depth: 1,
-            role: "button".into(),
-            name: Some("Check panel".into()),
-            name_status: NameStatus::Ok,
-            bounds_logical: [2., 2., 80., 20.],
-            states: vec![],
-            actions: vec!["click".into()],
-        }],
-    );
+    demo.send_tree(&reply, vec![button("Check panel")]);
     let first = cli.receive(&json!(2));
     assert_eq!(first["ok"], true, "{first}");
     assert_eq!(first["controls"][0]["name"], "Check panel");
@@ -168,9 +171,7 @@ fn read_bar(cli: &mut Cli, demo: &mut Inspection) -> Value {
     first
 }
 
-#[test]
-#[ignore = "run mise run test-panel-inspection to build the matching CLI and broker"]
-fn panel_process_cli_and_broker_observe_one_mock_approved_frame_until_stop() {
+fn with_approved_bar(test: impl FnOnce(&mut Cli, &mut Inspection, Value)) {
     let dir = tempfile::Builder::new()
         .permissions(fs::Permissions::from_mode(0o700))
         .tempdir_in("/tmp")
@@ -179,6 +180,16 @@ fn panel_process_cli_and_broker_observe_one_mock_approved_frame_until_stop() {
     let _broker = start_broker(&mut demo, dir.path());
     let mut cli = Cli::connect(dir.path());
     let first = read_bar(&mut cli, &mut demo);
+    test(&mut cli, &mut demo, first);
+}
+
+#[test]
+#[ignore = "run mise run test-panel-inspection to build the matching CLI and broker"]
+fn panel_process_cli_and_broker_observe_one_mock_approved_frame_until_stop() {
+    with_approved_bar(check_static_bar);
+}
+
+fn check_static_bar(cli: &mut Cli, demo: &mut Inspection, first: Value) {
     let surface = first["surface"].as_str().expect("opaque surface");
     assert_ne!(surface, "status_bar");
     let button = first["controls"][0]["ref"].as_str().expect("button");
