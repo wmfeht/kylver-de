@@ -92,6 +92,7 @@ struct WindowMarks {
 }
 
 struct Capture {
+    window: Option<String>,
     window_marks: WindowMarks,
     id: String,
     revision: u64,
@@ -274,6 +275,7 @@ impl Store {
     ) -> Capture {
         self.serial += 1;
         Capture {
+            window: None,
             id: format!("c{scope}-{}", self.serial),
             revision,
             frame_id,
@@ -301,6 +303,7 @@ impl Store {
     ) -> Result<Value, Failure> {
         let (native, offset) = crop_native(pixels, options.region_px)?;
         let mut capture = self.next_capture(&surface, revision, frame_id, native, offset);
+        capture.window = Some(surface.clone());
         let mut rendered = capture.preview_image(options.max_width_px.map(Into::into));
         let marks = options
             .annotate

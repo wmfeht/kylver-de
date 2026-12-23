@@ -34,8 +34,8 @@ pub(crate) struct Isolated {
     timing: Timing,
     virtual_ms: u64,
     child: Child,
-    app: Option<app::Application>,
-    accessibility: Option<accessibility::Bus>,
+    apps: Vec<app::Application>,
+    fixtures: Vec<u64>,
     runtime: tempfile::TempDir,
     clients: Vec<client::Worker>,
     socket: PathBuf,
@@ -49,7 +49,7 @@ pub(crate) struct Isolated {
 
 impl Drop for Isolated {
     fn drop(&mut self) {
-        self.app.take();
+        self.apps.clear();
         self.clients.clear();
         let _ = self.child.kill();
         let _ = self.child.wait();
@@ -118,12 +118,7 @@ impl Isolated {
         }
     }
 
-    fn spawn(
-        request: HelloRequest,
-        count: usize,
-        app: Option<App>,
-        timing: Timing,
-    ) -> Result<Self> {
+    fn spawn(request: HelloRequest, count: usize, apps: Vec<App>, timing: Timing) -> Result<Self> {
         let worker = env::var_os("XDG_RUNTIME_DIR").context("missing worker runtime")?;
         let runtime = tempfile::Builder::new()
             .prefix("compositor-")
@@ -140,7 +135,7 @@ impl Isolated {
                 .context("missing runtime name")?
                 .to_string_lossy()
         );
-        let private_host = app.is_some() || timing == Timing::Virtual;
+        let private_host = !apps.is_empty() || timing == Timing::Virtual;
         let child = launch_host(runtime.path(), &socket, &display, private_host, timing)?;
         let grants = if request.request.is_empty() {
             vec!["inspect".into()]
@@ -150,7 +145,8 @@ impl Isolated {
                 .into_iter()
                 .filter(|s| {
                     matches!(s.as_str(), "inspect" | "desktop_manage" | "window_manage")
-                        || (app.is_some() && matches!(s.as_str(), "foreground_input" | "capture"))
+                        || (!apps.is_empty()
+                            && matches!(s.as_str(), "foreground_input" | "capture"))
                 })
                 .collect()
         };
@@ -161,8 +157,8 @@ impl Isolated {
             refs: observation::References::default(),
             images: images::Store::default(),
             child,
-            app: None,
-            accessibility: None,
+            apps: Vec::new(),
+            fixtures: Vec::new(),
             runtime,
             clients: Vec::new(),
             socket,
@@ -179,18 +175,8 @@ impl Isolated {
             std::thread::sleep(Duration::from_millis(10));
         }
         let before = session.map_clients(display.clone(), count, deadline)?;
-        if let Some(app) = app {
-            if session.require("inspect").is_ok() {
-                session.accessibility =
-                    accessibility::Bus::start(session.runtime.path(), &before).ok();
-            }
-            session.app = Some(app::Application::start(
-                &mut session,
-                app,
-                &display,
-                &before,
-                deadline,
-            )?);
+        if !apps.is_empty() {
+            session.start_applications(apps, &display, before, deadline)?;
         }
         Ok(session)
     }
@@ -236,7 +222,7 @@ impl Isolated {
     pub(crate) fn open(
         request: HelloRequest,
         clients: u8,
-        app: Option<App>,
+        apps: Vec<App>,
     ) -> Result<(Self, Value), Code> {
         if request.version != VERSION {
             return Err(Code::UnsupportedVersion);
@@ -244,19 +230,19 @@ impl Isolated {
         if request.journal {
             return Err(Code::Unsupported);
         }
-        if clients > 4 || (clients < 2 && app.is_none()) {
+        if clients > 4 || apps.len() > 3 || (clients < 2 && apps.is_empty()) {
             return Err(Code::InvalidArgument);
         }
         let timing = request
             .timing
-            .unwrap_or_else(|| Self::default_timing(app.is_some()));
+            .unwrap_or_else(|| Self::default_timing(!apps.is_empty()));
         if matches!(
-            (timing, app.is_some()),
+            (timing, !apps.is_empty()),
             (Timing::Virtual, true) | (Timing::Hybrid, false)
         ) {
             return Err(Code::Unsupported);
         }
-        let session = Self::spawn(request, usize::from(clients), app, timing).map_err(|err| {
+        let session = Self::spawn(request, usize::from(clients), apps, timing).map_err(|err| {
             eprintln!("isolated compositor: {err:#}");
             Code::Unavailable
         })?;

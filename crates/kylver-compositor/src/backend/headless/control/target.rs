@@ -14,10 +14,17 @@ use super::{HeadlessControl, HeadlessHandle, LoopData};
 use crate::{
     backend::scene::{HeadlessFrame, headless_frame},
     focus::FocusTarget,
-    state::KylverState,
+    state::{ClientState, KylverState},
 };
 
 impl HeadlessHandle {
+    pub fn application_slot(&self, window: WindowId) -> anyhow::Result<Option<u8>> {
+        self.request(
+            |reply| HeadlessControl::ApplicationSlot { window, reply },
+            "headless compositor exited during application lookup",
+        )
+    }
+
     pub fn capture_window(
         &self,
         window: WindowId,
@@ -110,6 +117,26 @@ fn keyboard_ready(state: &KylverState, window: WindowId) -> bool {
 }
 
 impl LoopData {
+    pub(super) fn application_slot(&self, window: WindowId) -> Option<u8> {
+        let surface = self.state.windows.get(&window)?.as_wayland()?.wl_surface();
+        let client = surface.client()?;
+        let context = client
+            .get_data::<ClientState>()?
+            .security_context
+            .as_ref()?;
+        if context.sandbox_engine.as_deref() != Some("kylver-dev-driver")
+            || context.app_id.as_deref() != Some("org.kylver.DevelopmentApplication")
+        {
+            return None;
+        }
+        match context.instance_id.as_deref()? {
+            "1" => Some(1),
+            "2" => Some(2),
+            "3" => Some(3),
+            _ => None,
+        }
+    }
+
     pub(super) fn sample_window(&self, window: WindowId) -> Option<u64> {
         let state = &self.state;
         let managed = state.core.window(window)?;
