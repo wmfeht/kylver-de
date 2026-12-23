@@ -32,6 +32,9 @@ fn headless_defaults_and_round_trips() {
 {"desktop":{"action":"overview.set_filter","filter":"Fixture 1"}}
 {"expect":{"overview":{"active":true,"visible":["one"],"selected":"one","filter":"Fixture 1"}},"message":"found"}
 {"desktop":{"action":"overview.close"}}
+{"window":{"ref":"one","action":"move_workspace","workspace":2}}
+{"window":{"ref":"one","action":"move_output","output":"screen"}}
+{"expect":{"window":{"ref":"one","output":"screen","workspace":1}},"message":"moved"}
 {"window":{"ref":"one","action":"close"}}
 {"expect":{"window":{"ref":"one","absent":true}},"message":"closed"}"#;
     let runs = suite(commands).expect("fixture");
@@ -104,6 +107,19 @@ fn invalid_tails_fail_preflight_with_the_line_number() {
         r#"{"settle":{"timeout_ms":1,"extra":0}}"#,
         r#"{"window":{"ref":"screen","action":"close"}}"#,
         r#"{"window":{"ref":"one","action":"move_output"}}"#,
+        r#"{"window":{"ref":"one","action":"move_output","output":"one"}}"#,
+        r#"{"window":{"ref":"one","action":"move_output","output":"o123"}}"#,
+        r#"{"window":{"ref":"one","action":"move_output","output":"screen","workspace":1}}"#,
+        r#"{"window":{"ref":"one","action":"move_output","output":null}}"#,
+        r#"{"window":{"ref":"one","action":"move_output","output":"screen","output":"screen"}}"#,
+        r#"{"window":{"ref":"one","action":"move_workspace"}}"#,
+        r#"{"window":{"ref":"one","action":"move_workspace","workspace":0}}"#,
+        r#"{"window":{"ref":"one","action":"move_workspace","workspace":65536}}"#,
+        r#"{"window":{"ref":"one","action":"move_workspace","workspace":"2"}}"#,
+        r#"{"window":{"ref":"one","action":"move_workspace","workspace":2,"junk":2}}"#,
+        r#"{"window":{"ref":"one","action":"move_workspace","workspace":2,"output":"screen"}}"#,
+        r#"{"window":{"ref":"one","action":"focus","output":"screen"}}"#,
+        r#"{"window":{"ref":"one","action":"focus","action":"move_workspace","workspace":2}}"#,
         r#"{"window":{"ref":"one","ref":"one","action":"focus"}}"#,
         r#"{"window":{"ref":"one","action":{"focus":null}}}"#,
         r#"{"window":["one","focus"]}"#,
@@ -132,6 +148,12 @@ fn rejects_invalid_assertions() {
     for bad in [
         r#"{"window":{"ref":"unknown","focused":true}}"#,
         r#"{"window":{"ref":"one"}}"#,
+        r#"{"window":{"ref":"one","workspace":0}}"#,
+        r#"{"window":{"ref":"one","workspace":65536}}"#,
+        r#"{"window":{"ref":"one","output":"one"}}"#,
+        r#"{"window":{"ref":"one","output":"unknown"}}"#,
+        r#"{"window":{"ref":"one","output":"screen","absent":true}}"#,
+        r#"{"window":{"ref":"one","workspace":2,"absent":true}}"#,
         r#"{"window":{"ref":"one","floating":null,"stashed":true}}"#,
         r#"{"window":{"ref":"one","absent":true,"stashed":false}}"#,
         r#"{"window":{"ref":"one","focused":true,"stashed":true}}"#,
@@ -219,5 +241,21 @@ fn headless_hotplug_rejects_invalid_faults_and_output_checks() {
             r#"{{"expect":{{"output":{{"ref":"screen",{field}}}}},"message":"predicate"}}"#
         );
         assert!(suite(&source).is_err(), "{source}");
+    }
+}
+
+#[test]
+fn headless_moves_require_live_targets_and_virtual_variants() {
+    let mixed = r#"{"id":"virtual"},{"id":"real","timing":"realtime"}"#;
+    let close = r#"{"window":{"ref":"one","action":"close"}}"#;
+    let second_alias = r#"{"remember":{"window":{"app_id":"org.kylver.Fixture1"}},"as":"copy"}"#;
+    for step in [
+        r#"{"window":{"ref":"one","action":"move_workspace","workspace":2}}"#,
+        r#"{"window":{"ref":"one","action":"move_output","output":"screen"}}"#,
+    ] {
+        suite(step).expect("valid virtual move");
+        assert!(variants(mixed, &format!("{BINDINGS}\n{step}")).is_err());
+        let stale = step.replace("one", "copy");
+        assert!(suite(&format!("{second_alias}\n{close}\n{stale}")).is_err());
     }
 }

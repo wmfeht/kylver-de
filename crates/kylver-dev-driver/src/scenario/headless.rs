@@ -100,27 +100,50 @@ pub enum Selector {
 }
 
 #[derive(Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct Window {
     #[serde(rename = "ref")]
     pub target: String,
+    #[serde(flatten)]
     pub action: WindowAction,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(tag = "action", deny_unknown_fields, rename_all = "snake_case")]
 pub enum WindowAction {
-    Focus,
-    ToggleFloat,
-    Close,
-    Stash,
-    Unstash,
+    Focus {},
+    ToggleFloat {},
+    Close {},
+    Stash {},
+    Unstash {},
+    MoveWorkspace { workspace: u32 },
+    MoveOutput { output: String },
 }
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Fault {
     pub hotplug_output: bool,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WindowCheck {
+    #[serde(rename = "ref")]
+    pub target: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub focused: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub floating: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stashed: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub absent: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bounds_match: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -151,20 +174,7 @@ pub struct Settle {
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "snake_case")]
 pub enum Predicate {
-    Window {
-        #[serde(rename = "ref")]
-        target: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        focused: Option<bool>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        floating: Option<bool>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        stashed: Option<bool>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        absent: Option<bool>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        bounds_match: Option<bool>,
-    },
+    Window(WindowCheck),
     Output(OutputCheck),
     Overview {
         active: bool,

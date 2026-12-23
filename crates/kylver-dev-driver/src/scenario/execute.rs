@@ -94,9 +94,13 @@ fn dispatch(
         }
         Step::Window { window } => {
             let target = bindings.get(&window.target)?;
-            let args = json!({"window":target,"action":window.action});
+            let mut args = serde_json::to_value(&window.action)?;
+            args["window"] = json!(target);
+            if let WindowAction::MoveOutput { output } = &window.action {
+                args["output"] = json!(bindings.get(output)?);
+            }
             manage(route, Operation::WindowManage, line, args)?;
-            if matches!(window.action, WindowAction::Close) {
+            if matches!(window.action, WindowAction::Close {}) {
                 closing.push(target.to_owned());
             }
             Ok(())
@@ -191,10 +195,10 @@ mod tests {
         json!({
             "outputs":[{"ref":"o1","active_workspace":1,"active_layout":"kylver.master","bounds_logical":[0,0,1440,900],"scale_120":120,"transform":0}],
             "windows":[
-                {"ref":"w1","app_id":"org.kylver.Fixture1","workspace":1,"focused":true,
+                {"ref":"w1","app_id":"org.kylver.Fixture1","workspace":1,"output":"o1","focused":true,
                 "stashed":false,"floating":false,"settling":false,
                 "desired_bounds_logical":[0,0,100,60],"visual_bounds_logical":[0,0,100,60]},
-                {"ref":"w2","app_id":"org.kylver.Fixture2","workspace":1,"focused":false,
+                {"ref":"w2","app_id":"org.kylver.Fixture2","workspace":1,"output":"o1","focused":false,
                 "stashed":false,"floating":false,"settling":false,
                 "desired_bounds_logical":[100,0,50,60],"visual_bounds_logical":[100,0,50,60]}
             ],
@@ -308,6 +312,27 @@ mod tests {
     }
 
     #[test]
+    fn membership_checks_use_observed_output_and_workspace() {
+        let run = scenario(
+            r#"{"remember":{"output":0},"as":"screen"}
+{"remember":{"window":{"app_id":"org.kylver.Fixture1"}},"as":"one"}
+{"expect":{"window":{"ref":"one","workspace":1,"output":"screen"}},"message":"wrong place"}"#,
+        );
+        commands(&run, |_, _, _| Ok(scene())).expect("matching window");
+        for (field, value) in [
+            ("workspace", json!(2)),
+            ("output", json!("screen")),
+            ("output", json!("o2")),
+            ("output", Value::Null),
+        ] {
+            let mut observed = scene();
+            observed["windows"][0][field] = value;
+            let error = commands(&run, |_, _, _| Ok(observed.clone())).expect_err(field);
+            assert!(error.to_string().contains("tiles/default:4 wrong place"));
+        }
+    }
+
+    #[test]
     fn geometry_requires_concrete_nonempty_tiles_and_resolved_bounds() {
         let run = scenario(
             r#"{"remember":{"window":{"app_id":"org.kylver.Fixture1"}},"as":"one"}
@@ -321,6 +346,7 @@ mod tests {
             (0, "visual_bounds_logical", json!([-1, 0, 99, 60])),
             (1, "visual_bounds_logical", json!([99, 0, 25, 60])),
             (1, "workspace", json!(2)),
+            (1, "output", json!("o2")),
             (1, "stashed", json!(true)),
             (1, "floating", json!(true)),
         ] {
