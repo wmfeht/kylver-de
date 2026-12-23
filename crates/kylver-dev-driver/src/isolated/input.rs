@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 
+mod pointer;
+
 use std::io::{self, BufRead, BufReader, Read};
 use std::os::fd::AsFd;
 use std::process::Child;
@@ -178,20 +180,8 @@ impl Isolated {
             Recipient::Image { capture } | Recipient::Control(TargetRef::Mark { capture, .. }) => {
                 self.require("inspect")?;
                 self.require("capture")?;
-                let pixel = match (&input.recipient, input.events.as_slice()) {
-                    (Recipient::Image { .. }, [Event::ClickPx { click_px }]) => *click_px,
-                    (
-                        Recipient::Control(TargetRef::Mark { mark, .. }),
-                        [Event::Click { click: true }],
-                    ) => self.images.mark_pixel(capture, mark.get())?,
-                    _ => return Err(Code::Unsupported),
-                };
-                let (revision, frame_id, point) = self.images.window_point(capture, pixel)?;
-                (
-                    self.window(window),
-                    Some(revision),
-                    Payload::Click { frame_id, point },
-                )
+                let (revision, payload) = pointer::prepare(&self.images, capture, &input)?;
+                (self.window(window), Some(revision), payload)
             }
         };
         if input.expect_focus.is_some_and(|name| name != target) {
@@ -256,6 +246,7 @@ struct Batch {
 enum Payload {
     Keys { keys: Vec<Tap> },
     Click { frame_id: u64, point: [u32; 2] },
+    Pointer { frame_id: u64, pointer: Event },
 }
 
 #[derive(Debug, PartialEq, Deserialize)]

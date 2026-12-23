@@ -26,7 +26,6 @@ fn gestures_require_an_isolated_session_and_the_right_capture_recipient() {
         (json!({"hover":true}), &mark),
         (json!({"secondary_click":true}), &mark),
         (json!({"double_click":true}), &mark),
-        (json!({"wheel":[0,-1]}), &mark),
     ] {
         let input = request(recipient.clone(), json!([event]));
         roundtrip(
@@ -74,6 +73,7 @@ fn malformed_points_flags_and_scroll_steps_are_rejected() {
         json!({"drag_px":[[3,4],[3,4]]}),
         json!({"scroll_px":{"point":[1,1],"steps":[1,0],"extra":true}}),
         json!({"scroll_px":{"point":[1,1]}}),
+        json!({"scroll_px":[[1,2],[0,2]]}),
     ] {
         rejected(request(json!({"capture":"c"}), json!([event])));
     }
@@ -93,5 +93,28 @@ fn malformed_points_flags_and_scroll_steps_are_rejected() {
             json!({"capture":"c","mark":1}),
             json!([{"wheel":steps}]),
         ));
+    }
+}
+
+#[test]
+fn existing_wheel_events_are_bounded_and_mark_only_in_isolated_sessions() {
+    let mark = json!({"capture":"c","mark":1});
+    let wheel = json!([{"wheel":[0,-1]}]);
+    roundtrip(
+        request(mark.clone(), wheel.clone()),
+        Environment::Isolated,
+        OutcomeStrength::Accepted,
+    );
+    rejected(request(json!({"ref":"w1"}), wheel.clone()));
+    rejected(request(json!({"capture":"c"}), wheel));
+    rejected(request(
+        mark.clone(),
+        json!([{"wheel":[0,-1]},{"click":true}]),
+    ));
+    for recipient in [json!({"ref":"w1"}), mark] {
+        let input = request(recipient, json!([{"wheel":[0,0]},{"wheel":[120,-120]}]));
+        for env in [Environment::Offline, Environment::Live] {
+            roundtrip(input.clone(), env, OutcomeStrength::Accepted);
+        }
     }
 }

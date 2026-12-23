@@ -160,15 +160,21 @@ impl Command {
 }
 
 // Serde otherwise accepts positional arrays for a struct's named fields.
-fn optional_object<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+fn object<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
     D: serde::Deserializer<'de>,
     T: serde::de::DeserializeOwned,
 {
     let fields = Map::<String, Value>::deserialize(deserializer)?;
-    T::deserialize(Value::Object(fields))
-        .map(Some)
-        .map_err(serde::de::Error::custom)
+    T::deserialize(Value::Object(fields)).map_err(serde::de::Error::custom)
+}
+
+fn optional_object<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    object(deserializer).map(Some)
 }
 
 fn is_default<T: Default + PartialEq>(value: &T) -> bool {
