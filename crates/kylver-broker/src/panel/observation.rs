@@ -66,9 +66,13 @@ impl PanelInspection {
         refs: &mut crate::references::References,
         reply: Reply,
         snapshot: Option<Cursor>,
+        client_current: impl FnOnce() -> bool,
     ) -> Result<(Vec<u8>, Option<Cursor>), ErrorCode> {
         let mut frame = Vec::new();
         write_frame(&mut frame, &reply, MAX_REPLY_BYTES).map_err(|_| ErrorCode::FrameTooLarge)?;
+        if !client_current() {
+            return Err(ErrorCode::Revoked);
+        }
         match self.check_watch(refs) {
             Ok(()) => Ok((frame, snapshot)),
             Err(ErrorCode::StaleFrame) => {

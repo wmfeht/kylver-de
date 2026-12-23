@@ -241,13 +241,14 @@ impl PanelSession {
             Err(ErrorCode::Denied | ErrorCode::Revoked) => return Ok(false),
             Err(code) => (Reply::failure(id, code, "panel query failed"), None),
         };
-        let Ok((frame, publish)) = self.panel.delivery_frame(&mut self.refs, reply, snapshot)
+        let Ok((frame, publish)) =
+            self.panel
+                .delivery_frame(&mut self.refs, reply, snapshot, || {
+                    self.client.check(self.deadline).is_ok()
+                })
         else {
             return Ok(false);
         };
-        if self.client.check(self.deadline).is_err() {
-            return Ok(false);
-        }
         super::write_once(&self.client.socket, &frame)?;
         self.panel.publish(publish);
         Ok(true)

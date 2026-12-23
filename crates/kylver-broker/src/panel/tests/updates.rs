@@ -201,8 +201,10 @@ async fn complete_refresh_during_wait_cannot_extend_original_timeout() {
 
 #[tokio::test]
 async fn refresh_at_delivery_withholds_the_reply_without_revoking_or_issuing_its_cursor() {
+    use std::io::Write;
     for fragmented in [false, true] {
-        let (mut s, mut peer, grant) = session(false).await;
+        let (mut s, peer, grant) = session(false).await;
+        let mut peer = peer.into_std().expect("scene socket");
         let snapshot = json!({"id":1, "op":"desktop.snapshot","scope":s.panel.surface()});
         let request = serde_json::from_value(snapshot.clone()).expect("request");
         let (reply, pending) = s
@@ -216,10 +218,12 @@ async fn refresh_at_delivery_withholds_the_reply_without_revoking_or_issuing_its
         );
         let bytes = update(grant, 72, |_| {});
         let split = if fragmented { 4 } else { bytes.len() };
-        peer.write_all(&bytes[..split]).await.expect("marker");
         let (frame, publish) = s
             .panel
-            .delivery_frame(&mut s.refs, reply.clone(), pending)
+            .delivery_frame(&mut s.refs, reply.clone(), pending, || {
+                peer.write_all(&bytes[..split]).expect("marker");
+                true
+            })
             .expect("data-free reply");
         assert!(publish.is_none());
         let refused: Reply = serde_json::from_slice(&frame).expect("reply");
@@ -228,7 +232,7 @@ async fn refresh_at_delivery_withholds_the_reply_without_revoking_or_issuing_its
             ErrorCode::StaleFrame
         );
         assert!(refused.fields.is_empty());
-        peer.write_all(&bytes[split..]).await.expect("remainder");
+        peer.write_all(&bytes[split..]).expect("remainder");
         let mut delta = snapshot.clone();
         delta["changes_since"] = reply.fields["cursor"].clone();
         assert_eq!(s.read(delta).await, Err(ErrorCode::CursorExpired));
@@ -266,7 +270,7 @@ async fn refresh_at_delivery_preserves_a_data_free_timeout() {
         .expect("refresh");
     let (frame, pending) = s
         .panel
-        .delivery_frame(&mut s.refs, timeout.clone(), None)
+        .delivery_frame(&mut s.refs, timeout.clone(), None, || true)
         .expect("timeout");
     assert_eq!(
         serde_json::from_slice::<Reply>(&frame).expect("reply"),
@@ -277,4 +281,24 @@ async fn refresh_at_delivery_preserves_a_data_free_timeout() {
         .await
         .expect("next read");
     assert_eq!(s.panel.tree.frame_seq, 72);
+}
+
+#[tokio::test]
+async fn stop_during_client_validation_withholds_the_snapshot_and_cursor() {
+    let (mut s, peer, _) = session(false).await;
+    let snapshot = json!({"id":1, "op":"desktop.snapshot","scope":s.panel.surface()});
+    let request = serde_json::from_value(snapshot.clone()).expect("request");
+    let (reply, pending) = s
+        .panel
+        .pending_reply(&mut s.refs, &s.caller, request)
+        .await
+        .expect("prepared");
+    let mut peer = peer.into_std().expect("scene socket");
+    let delivery = s.panel.delivery_frame(&mut s.refs, reply, pending, || {
+        write_frame(&mut peer, &Event::Revoked, FRAME_BYTES).expect("stop");
+        true
+    });
+    assert_eq!(delivery, Err(ErrorCode::Revoked));
+    assert!(!s.panel.snapshots.contains(&pending));
+    assert_eq!(s.read(snapshot).await, Err(ErrorCode::Denied));
 }
