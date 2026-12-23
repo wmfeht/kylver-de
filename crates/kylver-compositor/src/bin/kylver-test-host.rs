@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+mod hotplug;
 mod recording;
 
 use std::{
@@ -52,6 +53,9 @@ enum Request {
         dry_run: bool,
         frame_id: u64,
         pointer: Event,
+    },
+    Hotplug {
+        hotplug_output: bool,
     },
     Advance {
         advance_ms: u64,
@@ -117,6 +121,7 @@ fn serve<'a>(
     mut path: Option<PathBuf>,
 ) -> Result<()> {
     let mut recording = None;
+    let mut auxiliary = hotplug::Auxiliary::default();
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
     loop {
@@ -148,6 +153,11 @@ fn serve<'a>(
                     continue;
                 }
                 Some(false)
+            }
+            Ok(Some(Request::Hotplug { hotplug_output })) => {
+                let result = auxiliary.update(host, hotplug_output)?;
+                write_frame(&mut output, &result, 128)?;
+                continue;
             }
             Ok(Some(Request::Advance { advance_ms })) => {
                 if let Some(ms) = host.advance_animations(advance_ms)? {
