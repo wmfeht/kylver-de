@@ -85,7 +85,12 @@ fn flushes_each_reply_preserves_refusal_and_discards_trailing_partial_line() {
     )
     .expect("hello");
     assert_eq!(line(&mut output), hello());
-    writeln!(input, "{}", json!({"id":2,"op":"ui.act","dry_run":false})).expect("action");
+    writeln!(
+        input,
+        "{}",
+        json!({"id":2,"op":"ui.act","request_id":"go","ref":"b1","action":"click","dry_run":false})
+    )
+    .expect("action");
     assert_eq!(line(&mut output)["error"]["code"], "denied");
     write!(input, "{}", json!({"id":3,"op":"ui.act"})).expect("partial");
     drop(input);
@@ -161,7 +166,11 @@ fn no_replay_or_reconnect_on_broker_loss() {
         assert_eq!(action["request_id"], "one-shot");
     });
     let out = command(&dir.path().join("broker.sock"))
-        .args(["drive", "act", r#"{"action":"set_muted","value":true}"#])
+        .args([
+            "drive",
+            "act",
+            r#"{"action":"set_muted","ref":"d1","value":true}"#,
+        ])
         .output()
         .expect("action");
     assert!(!out.status.success());
@@ -198,8 +207,8 @@ fn stdio_broker_loss_reports_unknown_and_stops_before_queued_action() {
         .expect("stdin")
         .write_all(
             br#"{"id":1,"op":"hello","version":1}
-{"id":7,"op":"ui.act","request_id":"mute-1","action":"set_muted","value":true}
-{"id":8,"op":"ui.act","request_id":"mute-2","action":"set_muted","value":false}
+{"id":7,"op":"ui.act","request_id":"mute-1","ref":"d1","action":"set_muted","value":true}
+{"id":8,"op":"ui.act","request_id":"mute-2","ref":"d1","action":"set_muted","value":false}
 "#,
         )
         .expect("send");
@@ -239,6 +248,112 @@ fn rejected_before_transmission_has_no_uncertain_outcome() {
     assert_eq!(failure["request_id"], "m1");
     assert_eq!(failure["delivered"], false);
     assert!(failure.get("status").is_none());
+    server.join().expect("server");
+}
+
+#[test]
+fn one_shot_rejects_an_unbound_mutation_before_delivery() {
+    let (dir, server) = broker(|socket| {
+        assert_eq!(line(socket)["op"], "hello");
+        reply(socket, hello());
+        closed(socket);
+    });
+    let out = command(&dir.path().join("broker.sock"))
+        .args(["drive", "act", r#"{"action":"set_muted","value":true}"#])
+        .output()
+        .expect("action");
+    assert!(!out.status.success());
+    let failure: Value = serde_json::from_slice(&out.stdout).expect("one reply");
+    assert_eq!(failure["error"]["code"], "invalid_argument");
+    assert_eq!(failure["request_id"], "one-shot");
+    assert_eq!(failure["delivered"], false);
+    assert!(failure.get("status").is_none());
+    server.join().expect("server");
+}
+
+#[test]
+fn stdio_validates_the_negotiated_contract_and_recovers() {
+    let (dir, server) = broker(|socket| {
+        assert_eq!(line(socket)["op"], "hello");
+        reply(socket, hello());
+        assert_eq!(
+            line(socket),
+            json!({"id":5,"op":"desktop.snapshot","require_strength":"accepted"})
+        );
+        reply(socket, json!({"id":5,"ok":true}));
+        closed(socket);
+    });
+    let mut child = command(&dir.path().join("broker.sock"))
+        .args(["drive", "--stdio"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("start");
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(
+            br#"{"id":1,"op":"hello","version":1}
+{"id":2,"op":"ui.act","action":"click","request_id":"missing-target"}
+{"id":3,"op":"ui.find","within":{"surface":"bar"},"key":"private-key"}
+{"id":4,"op":"desktop.snapshot","require_strength":"committed"}
+{"id":{"secret":"canary"},"op":"ui.act","request_id":"canary\n"}
+{"id":5,"op":"desktop.snapshot","require_strength":"accepted"}
+"#,
+        )
+        .expect("requests");
+    let out = child.wait_with_output().expect("wait");
+    assert!(out.status.success(), "{out:?}");
+    let mut frames = out.stdout.as_slice();
+    assert_eq!(line(&mut frames), hello());
+    let action = line(&mut frames);
+    assert_eq!(action["error"]["code"], "invalid_argument");
+    assert_eq!(action["request_id"], "missing-target");
+    assert_eq!(action["delivered"], false);
+    assert!(action.get("status").is_none());
+    for id in [3, 4] {
+        let failure = line(&mut frames);
+        assert_eq!(failure["id"], id);
+        assert_eq!(failure["error"]["code"], "unsupported");
+        assert!(!failure.to_string().contains("private-key"));
+    }
+    let rejected = line(&mut frames);
+    assert!(rejected["id"].is_null());
+    assert_eq!(rejected["error"]["code"], "invalid_argument");
+    assert!(!rejected.to_string().contains("canary"));
+    assert_eq!(line(&mut frames), json!({"id":5,"ok":true}));
+    assert!(frames.is_empty());
+    server.join().expect("server");
+}
+
+#[test]
+fn offline_session_accepts_fixture_selectors_and_rendered_strength() {
+    let (dir, server) = broker(|socket| {
+        assert_eq!(line(socket)["op"], "hello");
+        let mut welcome = hello();
+        welcome["environment"] = json!("offline");
+        welcome["isolation"] = json!("offline");
+        welcome["timing"] = json!("virtual");
+        welcome["max_outcome_strength"] = json!("rendered_offline");
+        reply(socket, welcome);
+        assert_eq!(
+            line(socket),
+            json!({"id":2,"op":"ui.find","within":{"surface":"bar"},"key":"button","require_strength":"rendered_offline"})
+        );
+        reply(socket, json!({"id":2,"ok":true,"ref":"b1"}));
+        closed(socket);
+    });
+    let out = command(&dir.path().join("broker.sock"))
+        .args([
+            "drive",
+            "find",
+            r#"{"within":{"surface":"bar"},"key":"button","require_strength":"rendered_offline"}"#,
+        ])
+        .output()
+        .expect("find");
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(line(&mut &out.stdout[..])["ref"], "b1");
     server.join().expect("server");
 }
 

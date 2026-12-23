@@ -104,7 +104,7 @@ pub(super) fn relay(options: &Options, mut connection: Connection) -> io::Result
 }
 
 fn process(frame: Value, options: &Options, connection: &mut Connection) -> (Reply, bool) {
-    let id = frame.get("id").cloned().unwrap_or_default();
+    let id = super::transport::reply_id(&frame["id"]);
     let Ok(mut request) = serde_json::from_value::<Request>(frame) else {
         return (
             Reply::failure(id, ErrorCode::Unsupported, "unknown request"),
