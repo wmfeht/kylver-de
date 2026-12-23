@@ -2,9 +2,9 @@
 
 **Goal — full desktop control with the user's permission.** An agent should be able to find an application in the launcher or Overview, manage its windows across workspaces and outputs, inspect and capture an authorized surface, and interact with Wayland and XWayland applications. Bind accessibility objects to the granted window and guard keyboard and pointer delivery against focus changes, modals and physical takeover. Rune controls are the first test surfaces.
 
-**Next checkpoint — scoped inspection of a changing status bar.** Extend the private broker beyond one approved frame. Test bounded `changes_since` history and `ui.wait` across authorized updates. Production grants stay disabled.
+**Next checkpoint — rehearse a changing status bar and distinguish focus from selection.** Verify the [offline counter](../architecture/computer-use.md#rehearse-status-bar-inspection) with an operator in nested and DRM sessions. Extend scoped queries to distinguish focus, selection, keyboard owner, pointer target and modal blocker. Production grants stay disabled.
 
-**Hardware evidence.** The [private status bar rehearsal](../architecture/computer-use.md#verify-status-bar-stop-on-physical-displays) passed on DP-3 alone. Multi-display verification remains open. The operator reported completing the synthetic Audio rehearsal on DRM. Audio still needs per-display STOP evidence and verification against a personal audio session.
+**Hardware evidence.** The [static status bar rehearsal](../architecture/computer-use.md#verify-status-bar-stop-on-physical-displays) passed on DP-3 alone. Multi-display verification remains open. The operator reported completing the synthetic Audio rehearsal on DRM. Audio still needs per-display STOP evidence and verification against a personal audio session.
 
 See the [operator guide](../architecture/computer-use.md) for the available hosts, the [verification record](#verification-record) for test coverage and the [automation proposal](../proposals/computer-use-and-desktop-automation.md) for the full contract.
 
@@ -49,7 +49,7 @@ The live inspection, semantic action, capture and foreground input checks below 
 
 - [x] **Single-panel compositor channel**
 
-  The authenticated `.broker.scene` socket carries a bounded one-shot panel observation and revocation. The private debug rehearsal keeps the observation on that same connection. Production cannot issue a lease. Tests cover malformed frames, stalled peers, loss of the trusted shell, protection and lock.
+  The authenticated `.broker.scene` socket carries bounded observations and revocation. Single-use test leases still revoke on a new frame. Only the private debug rehearsal with explicit consent can refresh the approved bar on the same connection. Production cannot issue a lease. Tests cover malformed frames, stalled peers, loss of the trusted shell, protection and lock.
 
 - [ ] **Live authorization and scene coverage**
 
@@ -83,9 +83,13 @@ The live inspection, semantic action, capture and foreground input checks below 
 
   Verify redaction and revocation when binding the status bar to live services. Extend observation to Settings and authoritative service state.
 
-- [ ] **Scoped queries**
+- [x] **Scoped queries on a changing private bar in headless tests**
 
-  Extend `desktop.snapshot`, `ui.inspect`, `ui.find` and `ui.wait` beyond the single authorized frame in the private broker rehearsal. Support bounded `changes_since` history and waits across authorized frame changes. Return `cursor_expired` on a gap. Separate focus, selection, keyboard owner, pointer target and modal blocker. Exclude development keys and ungranted content before serialization.
+  The [four read-only queries](../architecture/computer-use.md#test-scoped-panel-inspection) follow verified updates to one approved bar. The broker retires old references and pages and retains snapshot cursors for four authorized observations. `changes_since` returns `cursor_expired` on a gap. A refresh restarts the quiet interval for `ui.wait` within its original timeout.
+
+- [ ] **Scoped focus and selection**
+
+  Separate focus, selection, keyboard owner, pointer target and modal blocker. Exclude development keys and ungranted content before serialization.
 
 - [x] **Nested Audio rehearsal**
 
@@ -101,21 +105,25 @@ The live inspection, semantic action, capture and foreground input checks below 
 
 - [x] **Private status bar consent in the shell and broker library**
 
-  The protected prompt identifies the local, unconfined caller and the display, explains the risk of sharing private labels and defaults to Deny. It expires after 15 seconds. The debug broker library binds up to eight queries in ten seconds to one caller, session and bar frame. Audio consent cannot authorize a bar read. [Headless checks](../architecture/computer-use.md#test-status-bar-consent) cover replacement, denial, expiry, disconnect and STOP. The successful read uses a mock decision.
+  The protected prompt identifies the local, unconfined caller and the display, explains the risk of sharing private labels and defaults to Deny. It expires after 15 seconds. Shell manager v14 requires explicit consent for updates. The debug broker binds up to eight queries in ten seconds to one caller, session and bar. Audio consent cannot authorize a bar read. [Headless checks](../architecture/computer-use.md#test-status-bar-consent) cover replacement, denial, expiry, disconnect and STOP. The successful read uses a mock decision.
 
 - [x] **Private status bar transport in the debug broker**
 
   The broker forwards the accepted client socket on the authenticated scene connection. It checks the request nonce and serves scoped queries over the original CLI session. The [broker socket tests](../../crates/kylver-broker/tests/socket/panel.rs) exercise the real service with a mock compositor.
 
-- [x] **Nested operator verification through the CLI**
+- [x] **Nested operator verification of the static bar through the CLI**
 
   The [nested rehearsal](../architecture/computer-use.md#rehearse-status-bar-inspection) passed approval, denial, expiry and revocation by both Escape and a primary click on STOP. The [verification record](#verification-record) separates these results from mock decisions and physical display checks.
 
-- [x] **Physical status bar verification through the CLI on DP-3**
+- [x] **Physical verification of the static bar through the CLI on DP-3**
 
   Denial, expiry and approval passed. Super+Escape and a primary click on STOP each revoked access during a wait. The operator saw the red STOP badge appear and clear on DP-3 in all three approved reruns.
 
-**Release evidence.** The private rehearsal uses a static test bar. Its temporary configuration disables one-second performance updates that would replace the approved frame. A fresh frame still revokes access. Keep production inspection disabled pending multi-display verification and separate checks against a changing bar and live services.
+- [ ] **Operator verification of the changing bar**
+
+  Run `mise run demo-automation-panel -- updates nested` and [`mise run demo-automation-panel -- updates drm`](../architecture/computer-use.md#verify-status-bar-stop-on-physical-displays). Record the increasing tick numbers, long wait timeout, short wait success and refreshed snapshot. Confirm STOP stays visible during updates and clears on disconnect. Save the DRM receipts and visual observations for each display.
+
+**Release evidence.** The earlier nested and DP-3 results cover a static bar. Keep production inspection disabled pending operator verification of updates, multi-display checks and separate verification against live services.
 
 ## Semantic actions and window management
 
@@ -339,6 +347,7 @@ The [operator guide](../architecture/computer-use.md) gives commands and example
 | Private status bar session | In `mise run test-panel-inspection` the real CLI provided its socket identity and `hello`. With mock approval the broker library read one bar and denied another scope. Super+Escape in the headless fixture interrupted a wait and the retry failed. An output resize invalidated a pending approval. | Resize during a real pending decision. |
 | Debug broker socket | `mise run test -- -- panel_demo_` exercises the real broker with a mock compositor. The tests verified caller identity, refusal of mismatched replies and replayed reads, all four scoped queries and interruption of a wait on revocation. | Real broker restart during an active grant. |
 | CLI and broker processes | The [process test](../../crates/kylver-compositor/src/shell_protocol/tests/broker/scene/inspection/process.rs) passed in `mise run test-panel-inspection`. The real CLI and broker queried a headless compositor fixture with mock Wayland approval and a simulated STOP badge receipt. The four queries agreed on one frame with a synthetic **Check panel** button. STOP interrupted a wait and the broker refused replay, a stale reference and a fresh read. | See DRM status bar STOP for physical revocation on DP-3. |
+| Changing private bar | `mise run test-panel-inspection` covered [mock approval and changing frames](../../crates/kylver-compositor/src/shell_protocol/tests/broker/scene/inspection/process/updates.rs) through the real CLI and broker. Tests checked wait restart, reference replacement, cursor expiry and recovery, and STOP during refresh. The separate offline shell test observed the counter advance and two text fields stay redacted across two test leases. | Operator approval of updates in nested and DRM sessions. |
 | Nested status bar expiry | At `edf9271b` and `b4660bef`, `env -u WAYLAND_DISPLAY -u WAYLAND_SOCKET xvfb-run -a -s '-screen 0 1440x900x24' mise run demo-automation-panel -- expire` passed. Readiness was blocked during the protected prompt and returned after expiry. The request, retry and replay returned no data. | See DRM status bar decisions for the physical result. |
 | Nested status bar decisions | At `b4660bef` the real CLI, debug broker, compositor and offline shell ran under Wayland with a test bar measuring 1709×30 logical pixels on `kylver-0`. In `mise run demo-automation-panel -- deny`, Escape at the prompt denied the read and retry. In `allow`, the operator approved a read and all four queries agreed on one frame over 1.5 seconds. The broker refused another surface, a screenshot, an action and replay. | Changing bar content and personal services. |
 | Nested status bar STOP | In separate approved runs of `mise run demo-automation-panel -- stop` with the same bar, Escape at `b4660bef` and a primary click on STOP at `1c4ef180` each interrupted a five-second wait. Both runs refused snapshot replay, a stale reference and a fresh read. | See DRM status bar STOP for both triggers on DP-3. |
