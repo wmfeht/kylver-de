@@ -347,6 +347,7 @@ fn pinned_tile_visual(tile: &PinnedTile, selected: bool, look: &KylverLook) -> E
     let mut cell = col()
         .key(pinned_tile_key(&tile.item_id))
         .role("gridcell")
+        .a11y_selected(selected)
         .label(tooltip.clone())
         .help(tooltip)
         .w(PIN_TILE_WIDTH)
