@@ -491,3 +491,72 @@ exec /usr/bin/zenity --entry --title="Workspace verified"
         );
     }
 }
+
+fn verify_project(mode: &str, action: &str, expected: bool) {
+    let command = format!(
+        r#"
+test "$1" = 'separate $(false) argument'
+cd /tmp/Workspace/Projects
+/usr/bin/zenity --entry --title='Sample project'
+{action}
+"#
+    );
+    let mut session = Session::with_app(
+        &["inspect", "window_manage", "foreground_input"],
+        &[
+            "--clients",
+            "0",
+            "--app-exec",
+            "/usr/bin/sh",
+            "--app-arg=-euc",
+            "--app-arg",
+            &command,
+            "--app-arg=fixture",
+            "--app-arg=separate $(false) argument",
+            "--demo-files",
+            "--writable-demo",
+            "--verify-demo",
+            mode,
+        ],
+    );
+    let state = session.send(json!({"op":"desktop.snapshot"}));
+    let app = &state["application"];
+    let target = &app["window"];
+    assert_eq!(app["title"], "Sample project", "{state}");
+    assert!(app.get("workspace_verified").is_none());
+    session.focus(target);
+    let submit = input(
+        "finish",
+        target,
+        json!([{"text":"private"},{"key":"Enter"}]),
+    );
+    assert_eq!(session.send(submit)["status"], "accepted");
+    let result = json!({"status":"exited","window":target,"workspace_verified":expected});
+    assert_eq!(session.result(), result, "{mode}: {action}");
+    assert_eq!(session.result(), result);
+}
+
+#[test]
+#[ignore = "requires Zenity and Bubblewrap, run mise run test-zenity"]
+fn zenity_checks_workspace_paths_after_application_exit() {
+    verify_project("create", "touch Report.txt", true);
+    verify_project("rename", "mv Launch.txt Brief.txt", true);
+    for action in [
+        "touch Report.txt; exit 1",
+        "echo changed > Report.txt",
+        "touch Report.txt; echo changed > Notes.txt",
+        "ln -s /dev/null Report.txt",
+        "touch /tmp/empty; ln -s /tmp/empty Report.txt",
+        "mkfifo Report.txt",
+        "touch Report.txt; cd ..; cp -r Projects /tmp/links; rm -r Projects; ln -s /tmp/links Projects",
+    ] {
+        verify_project("create", action, false);
+    }
+    for action in [
+        "cp Launch.txt Brief.txt",
+        "mv Launch.txt Brief.txt; echo changed >> Brief.txt",
+        "mv Launch.txt Brief.txt; ln -s missing Launch.txt",
+    ] {
+        verify_project("rename", action, false);
+    }
+}
