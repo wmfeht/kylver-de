@@ -20,7 +20,7 @@ For offline sliders, request `inspect` and `semantic_act` in the original handsh
 
 For isolated desktop navigation, request `inspect` and `desktop_manage`. Read window references from `desktop.snapshot`. While Overview is open, `overview_state` reports the filter, visible windows and selection. Use `desktop.manage` with `overview.set_filter` or `overview.move_selection` and verify the resulting references.
 
-Run `mise run qa-strata` for separate private overlay, rename and creation sessions. In the printed owner-only `strata-qa-*` directory, read `summary.txt` or `report.json` and inspect the case logs, JSONL traces and PNGs. Add `--desktop` after `--` to include the shared desktop and check the refusal codes at the listed trace lines. Settings coverage is limited to focus and keyboard ownership. Use `mise run qa-strata -- --desktop --video` to include all four sessions in `checkpoints.mp4`. It shows each screenshot for two seconds and omits intervening activity. Use trace timestamps for timing. Pass `--strata PATH` or `--output-dir PATH` after `--` to override defaults.
+Run `mise run qa-strata` for separate private overlay, rename and creation sessions. In the printed owner-only `strata-qa-*` directory, read `summary.txt` or `report.json` and inspect the case logs, JSONL traces and PNGs. Add `--desktop` after `--` to include the shared desktop and check the refusal codes at the listed trace lines. Use `mise run qa-strata -- --desktop --video` to include all four sessions in `checkpoints.mp4`. It shows each screenshot for two seconds and omits intervening activity. Use trace timestamps for timing. Pass `--strata PATH` or `--output-dir PATH` after `--` to override defaults.
 
 Run `mise run demo-strata -- --create` to create an empty `Report.txt` from the context menu, or `mise run demo-strata -- --rename` to rename `Launch.txt` to `Brief.txt` and preview it. Both use `--demo-files --writable-demo` for a disposable `/tmp/Workspace`. With `--verify-demo create` or `--verify-demo rename`, close the application and poll `desktop.snapshot` with a deadline. Require the same window reference, `application.status` of `exited` and `application.workspace_verified` of `true`. The independent check needs `/usr/bin/python3` inside Bubblewrap.
 
@@ -44,11 +44,23 @@ The operator selects the primary Wayland executable at startup using `--isolated
 
 Run `mise run demo-desktop` to check Strata, Firefox and Settings on one private display. Open `trace.jsonl` at the printed path to check focus transfers and dry-run refusals. Five PNGs beside the trace show the Strata preview and Firefox form workflow.
 
+For continuous recording, add `--record` after `--` to `mise run demo-strata`, `mise run demo-desktop` or `mise run qa-strata`. Each run directory gets a silent `session.mp4`. Use `mise run qa-strata -- --desktop --record --video` to keep the checkpoint reel too. Only focused private application roots are recorded. Expect black frames during modal dialogs or blocked capture. These recordings grant no access to a live session.
+
+For a direct driver run, add `--isolated --stdio --clients 0 --record /absolute/private/session.mp4` to the application launch command. Choose a new file in your own mode `0700` directory without symlinks. Request `inspect` and `capture` in `hello`. Close stdin within five minutes and check the driver's exit status. Encoding requires `/usr/bin/ffmpeg` with `libx264`.
+
 Read `application.window` from `desktop.snapshot` for the primary application. With `--app-exec`, add either or both of `--with-firefox` and `--with-settings /absolute/path/to/kylver-settings`. In a group, each sandbox has its own Wayland listener and private accessibility bus when available. The snapshot also lists `applications` in launch order, with the primary first, then Firefox and Settings if requested.
 
 Request `inspect`, `window_manage` and `foreground_input` in the initial handshake. Add `capture` for images. Match the desired application's `window` to `windows[].ref`, verify its app ID and running status, focus it with `window.manage` and wait for scene settlement. Use that window reference for each placeholder below.
 
-After a focus transfer, check the keyboard owner and take a fresh capture before pointer input. A screenshot supersedes the previous capture across all applications. Never retarget a capture or follow a replacement by title. Stop on an unbound window or unexpected dialog. For Settings, check focus and keyboard ownership in the settled scene. AT-SPI may be unavailable. Requests targeting the Settings Rune surface can return `blocked` for surface waits, capture and keyboard input on this host.
+After a focus transfer, check the keyboard owner and take a fresh capture before pointer input. A screenshot supersedes the previous capture across all applications. Never retarget a capture or follow a replacement by title. Stop on an unbound window or unexpected dialog.
+
+An application group can have one verified direct modal. In a fresh snapshot, match `blocking_modal.ref` to a window whose `modal_parent` is the intended root. The application's `window` stays bound to that root. Parent operations and `desktop.manage` are blocked. Wait for the dialog to settle and check that it owns focus and the keyboard. Use the dialog reference for keys or a fresh plain screenshot for pixel input. Only `focus` and `close` are available through `window.manage` on the dialog. AT-SPI inspection and annotation are ambiguous for the dialog. Discard the reference and capture after dismissal, verify the outcome and recheck the parent. A reopened dialog needs a new reference.
+
+Run `mise run test-zenity` to check this with a real GTK4 fixture. Alongside Zenity and Bubblewrap, the suite requires `/usr/bin/python3` with `gi` and GTK 4.0 bindings.
+
+For Settings, use a debug build with `private-qa`. The isolated driver enables 1× CPU-rendered Rune frames via `wl_shm`. Check the visible page with a fresh screenshot after each click. AT-SPI discovery may be unavailable.
+
+For Strata, use the focused window reference to check the Projects row and save a capture.
 
 ```jsonl
 {"id":4,"op":"ui.inspect","ref":"WINDOW_REF"}
@@ -68,7 +80,7 @@ For isolated pointer input, request `inspect`, `capture` and `foreground_input`.
 
 Scroll by integer steps `[horizontal,vertical]` from −10 to 10 per axis with at least one nonzero value. Positive values scroll right or down. Reinspect after refusal. Verify application state after delivery. Never repeat an uncertain action blindly.
 
-Before keyboard input, require `focused_window`, `keyboard_owner.ref` and any `blocking_modal.ref` to match the application. Use that reference for `input.perform` fields `ref` and `expect_focus`, and the settled `structural_revision` for `expected_revision`. Use synthetic text and at most 256 taps per batch. The driver supports printable US ASCII, navigation keys, Shift+Tab and Ctrl+L, Ctrl+A and Ctrl+F. Put `Enter` or `Escape` last. Check the result separately after `accepted`.
+Before keyboard input, require `focused_window`, `keyboard_owner.ref` and any `blocking_modal.ref` to match the intended window. Use that reference for `input.perform` fields `ref` and `expect_focus`, and the settled `structural_revision` for `expected_revision`. Use synthetic text and at most 256 taps per batch. The driver supports printable US ASCII, navigation keys, Shift+Tab and Ctrl+L, Ctrl+A and Ctrl+F. Put `Enter` or `Escape` last. Check the result separately after `accepted`.
 
 Only `--app zenity` reports submitted text. After Enter, poll `desktop.snapshot` for up to five seconds while `application.status` is `running`. Require `submitted` and the exact expected `application.text` before reporting success.
 

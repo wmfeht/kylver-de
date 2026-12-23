@@ -176,13 +176,36 @@ Run the three checks together without opening a preview. Each case gets a fresh 
 
 ```sh
 mise run qa-strata
-mise run qa-strata -- --desktop --video
+mise run qa-strata -- --desktop --video --record
 mise run qa-strata -- --video --strata /absolute/path/to/strata --output-dir /path/to/runs
 ```
 
 Add `--desktop` to run the [shared desktop demo](#switch-between-private-applications) as a fourth case. This requires `/usr/bin/firefox` and builds Settings. Five more screenshots show Strata and Firefox. The trace records Settings focus and keyboard ownership.
 
 The runner prints the owner-only `strata-qa-*` directory. Read `summary.txt` or parse `report.json` for the case logs, PNGs, JSONL trace lines for actions and refusal codes, and a command to rerun the same cases in fresh sessions. The runner stops at the first failure and retains partial evidence. With `--video`, FFmpeg creates `checkpoints.mp4` showing each saved screenshot for two seconds. The reel omits activity between captures. Use trace timestamps for timing.
+
+### Record a private application session
+
+Use `--record` to keep a silent `session.mp4` in each run directory. For `qa-strata`, each case gets its own file. Combine it with `--video` to keep the checkpoint reel too.
+
+```sh
+mise run demo-strata -- --overlays --record
+mise run demo-desktop -- --record
+mise run qa-strata -- --record
+```
+
+The private test host samples the focused application root at 10 fps. It uses `/usr/bin/ffmpeg` with `libx264` to encode 960 × 540 video. Keep the session under five minutes. During recording, blocked frames, missing or additional windows, popups and modal dialogs produce black frames. Use the saved PNGs for numbered overlays and a separate screenshot for a supported dialog. Recording grants no access to a live desktop.
+
+To record an interactive session, build the [matching binaries](#run-the-regression-checks) and pass the driver an absolute path to a new `.mp4` at startup. The directory must already exist, belong to you and have mode `0700`. Symlinks and overwrites are refused. The file is created with mode `0600`.
+
+```sh
+dir=$(mktemp -d /tmp/kylver-record.XXXXXXXX)
+target/debug/kylver-dev-driver --isolated --clients 0 --stdio \
+  --app-exec "$(command -v strata)" --demo-files --app-arg=/tmp/Demo \
+  --record "$dir/session.mp4"
+```
+
+Recording requires an isolated stdio application session with zero disposable clients. Request both `inspect` and `capture` in the [initial handshake](#start-an-application-session). Close stdin with EOF to finalize the video. Check the reported frame count and successful driver exit before using the file.
 
 ## Operate a Wayland application
 
@@ -199,7 +222,9 @@ The application runs in Bubblewrap with a disposable home, private Wayland displ
 
 Run `mise run demo-desktop` with the [Strata prerequisites](#run-strata-on-a-private-display) and `/usr/bin/firefox`. The task builds the driver, test host and Settings. It prints the path to `trace.jsonl` in a private `desktop-demo-*` directory. Pass `--strata PATH` or `--output-dir PATH` after `--` to change the executable or output parent.
 
-The demo previews `Launch.txt`, submits the Firefox form, checks Settings focus and returns to Strata. Five PNGs show the Strata and Firefox results. The trace includes dry-run refusals for background input, incorrect expected focus, a capture from the other window and the closed browser reference. Check the trace for Settings focus. Its Rune surface does not supply the pixel buffer required by this host. Surface waits, screenshots and keyboard requests can return `blocked`. AT-SPI discovery was unavailable for Settings in the private run.
+The demo previews `Launch.txt`, submits the Firefox form, checks Settings focus and returns to Strata. Five PNGs show the Strata and Firefox results. The trace includes dry-run refusals for background input, incorrect expected focus, a capture from the other window and the closed browser reference. Check the trace for Settings focus and keyboard ownership.
+
+For Settings screenshots and pointer input, use the debug `kylver-settings` build with `private-qa` enabled by the [workspace build](#run-the-regression-checks). Inside Bubblewrap the driver sets `KYLVER_PRIVATE_APP_QA=1`. This path publishes CPU-rendered Rune frames through `wl_shm` at 1×. A separate private run verified clicks from Displays through Appearance, Bar and Launcher and back to Displays. Verify each page with a fresh screenshot. AT-SPI discovery for Settings still needs verification.
 
 For an interactive session, add either or both companion flags to `--app-exec`. The preset `--app zenity` cannot take companion flags. The primary application keeps its arguments and sample files. `--with-firefox` opens a local form in `/usr/bin/firefox` with a fresh profile. `--with-settings` takes the absolute path to the Settings executable.
 
@@ -215,7 +240,16 @@ Each application runs in a separate Bubblewrap sandbox. The driver gives each on
 2. Match the chosen entry's `window` to `windows[].ref`. Check the expected app ID and running status. Focus that reference with `window.manage`, wait for scene settlement and check `focused_window`, `keyboard_owner.ref` and any blocking modal before sending input.
 3. Wait for the expected title or accessible control before [waiting for a stable surface](#choose-the-clock). Take a fresh screenshot of the focused window and use the new revision and capture for pointer input. A capture stays bound to its source window. Capturing any application supersedes the previous capture across the session.
 
-The driver binds one window per sandbox. Stop on an unexpected dialog, a closed target or an ambiguous window. Never redirect input to a matching title.
+### Operate a private modal dialog
+
+A group binds one root window per sandbox and supports one direct modal dialog across the group. The host verifies the dialog's parent, Wayland connection and sandbox identity. Stop on an unexpected window, nested or sibling dialogs, a missing root or an ambiguous target. Never redirect input by title or app ID.
+
+1. Read a fresh `desktop.snapshot`. The application's `window` remains the root. Find the entry in `windows` whose `ref` matches `blocking_modal.ref` and whose `modal_parent` matches that root.
+2. Wait for scene settlement and [surface stability](#choose-the-clock) on the dialog. Require `focused_window`, `keyboard_owner.ref` and `blocking_modal.ref` to match the dialog before input. The parent is blocked. Desktop management is also blocked, and `window.manage` on the dialog allows only `focus` and `close`.
+3. Use the dialog reference for keyboard input or take a plain `ui.screenshot` of the dialog for a capture-bound pixel click. AT-SPI inspection and accessibility annotations return `ambiguous` for the dialog. Skip numbered marks.
+4. After dismissal, verify the application outcome and wait for the parent to regain focus and keyboard ownership. Discard the dialog reference and capture. A reopened dialog gets a new reference even if its title and app ID are unchanged.
+
+The [GTK4 test](#type-into-an-isolated-zenity-dialog) exercises this sequence with a parent and dialog in the same process.
 
 ### Test file changes in a disposable workspace
 
@@ -250,7 +284,7 @@ With `inspect`, AT-SPI returns roles, names and parent indices for up to 128 con
 
 ### Send keyboard input
 
-Confirm that `focused_window`, `keyboard_owner.ref` and any `blocking_modal.ref` match the application. For Strata, confirm that the initial selection is `Projects` using a [window screenshot](#capture-the-window). Replace `12` below with the settled `structural_revision`. After Enter, poll for `Projects — Strata` and `Launch.txt` with a deadline and fresh request IDs before capturing the result.
+Confirm that `focused_window`, `keyboard_owner.ref` and any `blocking_modal.ref` match the intended window. For Strata, confirm that the initial selection is `Projects` using a [window screenshot](#capture-the-window). Replace `12` below with the settled `structural_revision`. After Enter, poll for `Projects — Strata` and `Launch.txt` with a deadline and fresh request IDs before capturing the result.
 
 ```jsonl
 {"id":8,"op":"input.perform","request_id":"open-folder","ref":"WINDOW_REF","expect_focus":"WINDOW_REF","expected_revision":12,"events":[{"key":"Enter"}]}
@@ -325,7 +359,7 @@ The [pointer test](../../crates/kylver-dev-driver/tests/firefox/pointer.rs) in `
 
 The `--app zenity` preset runs a fixed GTK text entry dialog in Bubblewrap with access to the private Wayland display. You need `/usr/bin/zenity`, `/usr/bin/bwrap` and permission to create user namespaces. The only supported `--app` value is `zenity`. Use synthetic text only because the session can read the submitted value.
 
-Build the driver and its sibling `kylver-test-host` together. Run `mise run test-zenity` for the automated check or start an interactive session with the second command below.
+Build the driver and its sibling `kylver-test-host` together. Run `mise run test-zenity` for the automated suite or start an interactive session with the second command below. The suite also launches a [GTK4 modal fixture](../../crates/kylver-dev-driver/tests/zenity/modal.py) using `/usr/bin/python3 -I`. That interpreter must have system access to PyGObject (`gi`) and the GTK 4.0 introspection bindings.
 
 ```sh
 mise exec -- cargo build --workspace --all-features
