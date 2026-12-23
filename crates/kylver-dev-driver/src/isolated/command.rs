@@ -61,10 +61,16 @@ impl Isolated {
             _ => return Err(Code::Unsupported),
         };
         let before = self.snapshot()?;
-        self.check_group(&before)?;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let dialog = self.check_group(&before, deadline)?;
         let request = match (op, &cmd.action) {
-            (Op::WindowManage, Action::Window(window)) => self.window_command(&before, window)?,
+            (Op::WindowManage, Action::Window(window)) => {
+                self.window_command(&before, window, dialog, deadline)?
+            }
             (Op::DesktopManage, Action::Desktop(desktop)) => {
+                if dialog.is_some() {
+                    return Err(Code::Blocked);
+                }
                 self.desktop_command(&before, desktop)?
             }
             _ => return Err(Code::InvalidArgument),
@@ -93,10 +99,17 @@ impl Isolated {
         &mut self,
         s: &CompositorSnapshot,
         cmd: &Window,
+        dialog: Option<app::Dialog>,
+        deadline: Instant,
     ) -> Result<ControlRequest, Code> {
         let id = self.refs.resolve_window(&self.id, &cmd.window)?;
         if self.apps.len() > 1 && !self.fixtures.contains(&id) {
-            self.application(s, id)?;
+            self.bound_application(s, id, dialog, deadline)?;
+            if dialog.is_some_and(|d| d.window == id)
+                && !matches!(cmd.action.as_str(), "focus" | "close")
+            {
+                return Err(Code::Blocked);
+            }
         }
         let window = s
             .windows

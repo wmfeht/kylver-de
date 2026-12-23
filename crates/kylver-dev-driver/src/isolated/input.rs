@@ -132,6 +132,7 @@ pub(super) fn guard(
     let recipient = Some(SceneTarget::Window { window_id: id });
     if scene.locked
         || scene.overview.as_ref().is_some_and(|o| o.active)
+        || (window.modal_parent.is_some() && scene.blocking_modal.is_none())
         || (scene.blocking_modal.is_some() && scene.blocking_modal != recipient)
     {
         return Err(Code::Blocked);
@@ -476,6 +477,8 @@ mod tests {
         assert_eq!(guard(&scene, 12, None), Err(Code::StaleTarget));
         assert_eq!(guard(&scene, 11, Some(41)), Err(Code::StaleTarget));
         let mut modal = scene.clone();
+        modal.windows[0].modal_parent = Some(10);
+        assert_eq!(guard(&modal, 11, None), Err(Code::Blocked));
         modal.blocking_modal = scene.keyboard_owner.clone();
         assert_eq!(guard(&modal, 11, None), Ok(()));
         let block = |change: fn(&mut CompositorSnapshot)| {
