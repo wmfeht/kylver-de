@@ -5,6 +5,7 @@ use std::os::unix::net::{UnixDatagram, UnixListener, UnixStream};
 use std::process::{Command, Stdio};
 
 use super::*;
+use crate::wayland::InspectionTarget;
 
 #[test]
 #[ignore = "short executable path for authenticated status bar client"]
@@ -51,9 +52,18 @@ fn with_client(check: impl FnOnce(&mut TestHost, &UnixStream)) {
 }
 
 fn request(host: &mut TestHost, client: &UnixStream) -> UnixStream {
+    request_target(host, client, InspectionTarget::StatusBar)
+}
+
+fn request_target(
+    host: &mut TestHost,
+    client: &UnixStream,
+    target: InspectionTarget,
+) -> UnixStream {
     let (rx, tx) = UnixStream::pair().expect("decision");
     rx.set_nonblocking(true).expect("nonblocking");
     host.request_panel_consent(
+        target,
         SurfaceKey::Mock(1),
         client.try_clone().expect("caller").into(),
         tx.into(),
@@ -166,6 +176,45 @@ fn panel_consent_lock_round_trip_and_removed_surface_retire_queued_approval() {
             host.process_wayland_events();
             host.tick_timers(Instant::now());
             assert!(answer(rx).is_empty());
+        }
+    });
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn window_consent_cannot_reuse_a_bar_decision_or_change_output() {
+    use kylver_services::ConsentPurpose;
+
+    with_client(|host, client| {
+        let bar = request(host, client);
+        let stale = prompt_id(host);
+        let window = InspectionTarget::FocusedWindow;
+        assert!(answer(request_target(host, client, window)).is_empty());
+        assert!(host.active_modal.answer_agent_consent(stale, false));
+        host.hide_retired_panel(LUAU_MODAL_SURFACE_ID);
+        host.tick_timers(Instant::now());
+        assert_eq!(answer(bar), [0]);
+
+        for replace in [false, true] {
+            let rx = request_target(host, client, window);
+            let id = prompt_id(host);
+            let (_, _, purpose) = host.active_modal.agent_consent().expect("window");
+            assert!(
+                matches!(purpose, ConsentPurpose::FocusedWindow { output } if output == "DP-1")
+            );
+            assert!(!host.active_modal.answer_agent_consent(stale, true));
+            assert!(answer(request(host, client)).is_empty());
+            assert!(host.active_modal.answer_agent_consent(id, true));
+            host.hide_retired_panel(LUAU_MODAL_SURFACE_ID);
+            if replace {
+                host.outputs.get_mut(&1).expect("output").connector_name = "DP-2".into();
+            }
+            host.tick_timers(Instant::now());
+            if replace {
+                assert!(answer(rx).is_empty());
+            } else {
+                assert_eq!(answer(rx), [1]);
+            }
         }
     });
 }
