@@ -3,6 +3,8 @@
 
 import importlib.util
 import json
+import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -35,6 +37,50 @@ def inspection(frame, tick, reference):
         dict(role="button", actions=[], name="Check panel", ref=f"check{frame}"),
         dict(role="button", actions=[], name=f"Tick {tick}", ref=reference),
     ])
+
+
+class NestedReceiptTests(unittest.TestCase):
+    def check_receipt(self, target, status, revision, dirty, *, git_output=None):
+        launcher = Path(__file__).resolve().with_name("demo-automation-panel.sh")
+        args = ["--window", "expire"] if target == "window" else ["expire"]
+        with tempfile.TemporaryDirectory() as root:
+            script = """
+                cargo() { :; }
+                cp() { :; }
+                git() {
+                    if [[ $REVISION == unknown ]]; then return 127; fi
+                    if [[ $1 == rev-parse ]]; then echo "$REVISION"; else echo ' M private'; fi
+                }
+                env() { echo 'private session output'; return "$STATUS"; }
+                source "$0"
+            """
+            result = subprocess.run(
+                ["/usr/bin/bash", "-c", script, launcher, *args], cwd=root,
+                env=dict(HOME=root, PATH="/usr/bin", DISPLAY=":0", STATUS=str(status),
+                         REVISION=git_output or revision),
+                text=True, capture_output=True, timeout=5,
+            )
+            self.assertEqual(result.returncode, status, result.stderr)
+            self.assertIn("private session output", result.stdout)
+            receipt, = (Path(root) / "target/automation-panel").iterdir()
+            self.assertIn(str(receipt), result.stdout)
+            self.assertEqual(receipt.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(receipt.read_text(),
+                             f"revision={revision} dirty={dirty} target={target} mode=expire backend=nested\n"
+                             f"exit_status={status}\n")
+
+    def test_panel_logs_only_metadata_and_preserves_failure(self):
+        self.check_receipt("panel", 73, "a" * 40, "true")
+
+    def test_invalid_revision_cannot_add_fields(self):
+        self.check_receipt("panel", 0, "unknown", "true", git_output="a" * 40 + "\nprivate output")
+
+    def test_panel_runs_without_git(self):
+        self.check_receipt("panel", 0, "unknown", "unknown")
+
+    @unittest.skipUnless(Path("/usr/bin/foot").is_file(), "window launcher requires Foot")
+    def test_window_logs_its_own_target(self):
+        self.check_receipt("window", 0, "b" * 40, "true")
 
 
 class UpdatingBarTests(unittest.TestCase):
