@@ -88,7 +88,11 @@ fn dispatch(
         }
         Step::Expect { expect, message } => {
             let result = snapshot(route).and_then(|scene| scene.matches(expect, bindings));
-            ensure!(result.with_context(|| message.clone())?, "{message}");
+            ensure!(
+                result.with_context(|| message.clone())?,
+                "{message} (expected {})",
+                json!(expect)
+            );
             Ok(())
         }
     }
@@ -102,4 +106,97 @@ fn manage(route: &mut Route<'_>, op: Operation, line: usize, mut args: Value) ->
         "{op:?} delivery unconfirmed"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scenario::headless;
+
+    fn scenario(steps: &str) -> Run {
+        let header = r#"{"version":1,"scenario":"tiles","host":"isolated","backend":"headless"}"#;
+        headless::parse(&format!("{header}\n{steps}"))
+            .expect("valid scenario")
+            .remove(0)
+    }
+
+    fn scene() -> Value {
+        json!({
+            "outputs":[{"ref":"o1","active_workspace":1,"active_layout":"kylver.master"}],
+            "windows":[
+                {"ref":"w1","app_id":"org.kylver.Fixture1","workspace":1,"focused":true,
+                "stashed":false,"floating":false,"settling":false,
+                "desired_bounds_logical":[0,0,100,60],"visual_bounds_logical":[0,0,100,60]},
+                {"ref":"w2","app_id":"org.kylver.Fixture2","workspace":1,"focused":false,
+                "stashed":false,"floating":false,"settling":false,
+                "desired_bounds_logical":[100,0,50,60],"visual_bounds_logical":[100,0,50,60]}
+            ],
+            "overview":false,"settling":false
+        })
+    }
+
+    #[test]
+    fn gathers_adjacent_assertion_failures_then_stops_before_mutations() {
+        let run = scenario(
+            r#"{"expect":{"overview":{"active":true}},"message":"overview missing"}
+{"expect":{"settled":false},"message":"animation ended"}
+{"desktop":{"action":"overview.open"}}"#,
+        );
+        let error = run_steps(&run, |op, _| {
+            assert_eq!(op, Operation::DesktopSnapshot);
+            Ok(scene())
+        })
+        .expect_err("false assertions")
+        .to_string();
+        assert!(error.contains("tiles/default:2 overview missing"));
+        assert!(error.contains("tiles/default:3 animation ended"));
+    }
+
+    #[test]
+    fn no_retry_or_next_action_on_uncertain_delivery() {
+        let run = scenario(
+            r#"{"remember":{"output":0},"as":"screen"}
+{"desktop":{"action":"switch_workspace","output":"screen","workspace":2}}
+{"desktop":{"action":"cycle_layout","output":"screen"}}"#,
+        );
+        let mut calls = 0;
+        let error = run_steps(&run, |op, args| {
+            if op == Operation::DesktopSnapshot {
+                return Ok(scene());
+            }
+            calls += 1;
+            assert_eq!(op, Operation::DesktopManage);
+            assert_eq!(args["output"], "o1");
+            Ok(json!({"status":"unknown"}))
+        })
+        .expect_err("unknown result");
+        assert_eq!(calls, 1);
+        assert!(error.to_string().contains("tiles/default:3"));
+    }
+
+    #[test]
+    fn geometry_requires_concrete_nonempty_tiles_and_resolved_bounds() {
+        let run = scenario(
+            r#"{"remember":{"window":{"app_id":"org.kylver.Fixture1"}},"as":"one"}
+{"expect":{"window":{"ref":"one","bounds_match":true}},"message":"moved"}
+{"expect":{"tiled_nonoverlap":true},"message":"overlap"}"#,
+        );
+        run_steps(&run, |_, _| Ok(scene())).expect("touching edges");
+        for (window, key, value) in [
+            (0, "desired_bounds_logical", Value::Null),
+            (0, "visual_bounds_logical", json!([0, 0, 0, 20])),
+            (0, "visual_bounds_logical", json!([-1, 0, 99, 60])),
+            (1, "visual_bounds_logical", json!([99, 0, 25, 60])),
+            (1, "workspace", json!(2)),
+            (1, "stashed", json!(true)),
+            (1, "floating", json!(true)),
+        ] {
+            let mut invalid = scene();
+            invalid["windows"][window][key] = value;
+            assert!(
+                run_steps(&run, |_, _| Ok(invalid.clone())).is_err(),
+                "{key}"
+            );
+        }
+    }
 }
