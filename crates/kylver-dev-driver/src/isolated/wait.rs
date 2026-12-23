@@ -11,7 +11,7 @@ use kylver_protocol::ipc::{CompositorSnapshot, WindowSummary};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{Code, Isolated, Response, input};
+use super::{Code, Isolated, Response, app::Dialog, input};
 
 const STEP_MS: u64 = 16;
 
@@ -144,7 +144,29 @@ impl Isolated {
         expected: usize,
         deadline: Instant,
     ) -> Result<(), Code> {
-        match self.host_reply(json!({"application_slot":window}), deadline)? {
+        self.verify_owner(json!({"application_slot":window}), expected, deadline)
+    }
+
+    pub(super) fn verify_dialog(
+        &mut self,
+        dialog: Dialog,
+        expected: usize,
+        deadline: Instant,
+    ) -> Result<(), Code> {
+        self.verify_owner(
+            json!({"dialog_owner":dialog.window, "parent":dialog.parent}),
+            expected,
+            deadline,
+        )
+    }
+
+    fn verify_owner(
+        &mut self,
+        request: Value,
+        expected: usize,
+        deadline: Instant,
+    ) -> Result<(), Code> {
+        match self.host_reply(request, deadline)? {
             Reply::Bound { slot } if slot == expected => Ok(()),
             _ => Err(Code::Denied),
         }
@@ -187,6 +209,9 @@ impl Isolated {
             .iter()
             .find(|w| w.id == target.id)
             .ok_or(Code::StaleTarget)?;
+        if self.apps.len() > 1 && !self.fixtures.contains(&target.id) {
+            self.application_before(scene, target.id, deadline)?;
+        }
         if window.stashed || scene.overview.as_ref().is_some_and(|o| o.active) {
             return Err(Code::Blocked);
         }
