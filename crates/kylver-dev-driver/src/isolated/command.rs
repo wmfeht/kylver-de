@@ -61,6 +61,7 @@ impl Isolated {
             _ => return Err(Code::Unsupported),
         };
         let before = self.snapshot()?;
+        self.check_group(&before)?;
         let request = match (op, &cmd.action) {
             (Op::WindowManage, Action::Window(window)) => self.window_command(&before, window)?,
             (Op::DesktopManage, Action::Desktop(desktop)) => {
@@ -88,8 +89,15 @@ impl Isolated {
         Ok(result)
     }
 
-    fn window_command(&self, s: &CompositorSnapshot, cmd: &Window) -> Result<ControlRequest, Code> {
+    fn window_command(
+        &mut self,
+        s: &CompositorSnapshot,
+        cmd: &Window,
+    ) -> Result<ControlRequest, Code> {
         let id = self.refs.resolve_window(&self.id, &cmd.window)?;
+        if self.apps.len() > 1 && !self.fixtures.contains(&id) {
+            self.application(s, id)?;
+        }
         let window = s
             .windows
             .iter()

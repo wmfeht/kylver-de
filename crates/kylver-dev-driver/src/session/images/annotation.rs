@@ -374,6 +374,7 @@ mod tests {
 
     fn adaptive_preview(background: Rgba<u8>) -> String {
         let mut capture = Capture {
+            window: None,
             id: "test".into(),
             frame_id: 1,
             revision: 1,

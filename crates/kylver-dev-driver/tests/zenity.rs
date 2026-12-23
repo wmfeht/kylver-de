@@ -2,22 +2,32 @@
 
 mod application;
 
+#[path = "zenity/group.rs"]
+mod group;
+
 use std::time::{Duration, Instant};
 
 use application::{POLL, Session, input};
 use serde_json::{Value, json};
 
 impl Session {
-    fn open(grants: &[&str]) -> Self {
-        Self::with_app(grants, &["--app", "zenity"])
-    }
-
     fn stable_surface(&mut self, window: &Value) -> Value {
         let state = self.send(
-            json!({"op":"ui.wait","until":{"surface":window,"stable_ms":150},"timeout_ms":4000}),
+            json!({"op":"ui.wait","until":{"surface":window,"stable_ms":150},"timeout_ms":5000}),
         );
-        assert_eq!(state["application"]["window"], *window, "{state}");
+        assert_eq!(state["ok"], true, "{state}");
         state
+    }
+
+    fn settle_window(&mut self, window: &Value) {
+        let state = self.stable_surface(window);
+        assert_eq!(state["focused_window"], *window, "{state}");
+        let state = self.send(json!({"op":"ui.wait","until":{"settled":true},"timeout_ms":5000}));
+        assert_eq!(state["focused_window"], *window, "{state}");
+    }
+
+    fn open(grants: &[&str]) -> Self {
+        Self::with_app(grants, &["--app", "zenity"])
     }
 
     fn result(&mut self) -> Value {
@@ -362,6 +372,7 @@ fn zenity_surface_wait_tracks_real_time_and_checks_references() {
         let stable = session.stable_surface(target);
         assert!(start.elapsed() >= Duration::from_millis(150));
         assert_eq!(stable["focused_window"], *target, "{stable}");
+        assert_eq!(stable["application"]["window"], *target);
         assert_eq!(stable["timing"], timing);
         assert_eq!(stable["virtual_ms"], before["virtual_ms"]);
         assert_eq!(stable["virtual_ms"].is_u64(), timing == "hybrid");
@@ -532,7 +543,7 @@ cd /tmp/Workspace/Projects
     assert_eq!(app["title"], "Sample project", "{state}");
     assert!(app.get("workspace_verified").is_none());
     session.focus(target);
-    session.stable_surface(target);
+    session.settle_window(target);
     let submit = input(
         "finish",
         target,

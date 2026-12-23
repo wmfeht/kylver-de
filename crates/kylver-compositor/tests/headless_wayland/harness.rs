@@ -109,8 +109,13 @@ impl TestHarness {
     }
 
     pub(super) fn connect(&self) -> Session {
-        let stream =
-            UnixStream::connect(self.handle.socket_path()).expect("connect to headless socket");
+        Session::connect(self.handle.socket_path())
+    }
+}
+
+impl Session {
+    pub(super) fn connect(path: &Path) -> Self {
+        let stream = UnixStream::connect(path).expect("connect to headless socket");
         let conn = Connection::from_socket(stream).expect("create Wayland connection");
         let mut queue = conn.new_event_queue::<TestClient>();
         let qh = queue.handle();
