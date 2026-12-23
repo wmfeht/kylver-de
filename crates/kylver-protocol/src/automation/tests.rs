@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 
+mod replies;
+
 use std::io::BufWriter;
 
 use serde_json::json;
