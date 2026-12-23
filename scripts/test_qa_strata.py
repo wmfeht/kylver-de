@@ -30,6 +30,17 @@ class EvidenceTests(unittest.TestCase):
         self.calls.append(command)
         if command[0] == "ffmpeg":
             command[-1].write_bytes(b"checkpoint video")
+        elif qa.DESKTOP in command:
+            parent = Path(command[-1].removeprefix("--output-dir="))
+            directory = parent / "desktop-demo-example"
+            directory.mkdir(parents=True)
+            with (directory / "trace.jsonl").open("w") as log:
+                for index in range(1, 6):
+                    (directory / f"{index:02}-frame.png").touch()
+                    print(json.dumps(dict(request=dict(op="ui.screenshot"), reply=dict(ok=True))), file=log)
+                for op, code in (("input.perform", "blocked"), ("input.perform", "stale_capture"),
+                                 ("window.manage", "stale_target")):
+                    print(json.dumps(dict(request=dict(op=op), reply=dict(ok=False, error=dict(code=code)))), file=log)
         elif qa.DEMO in command:
             parent = Path(command[-1].removeprefix("--output-dir="))
             directory = parent / "strata-demo-example"
@@ -45,8 +56,10 @@ class EvidenceTests(unittest.TestCase):
                                           reply=dict(application=dict(workspace_verified=True)))), file=log)
         return subprocess.CompletedProcess(command, 0)
 
-    def run_qa(self, run, video=False):
+    def run_qa(self, run, video=False, desktop=False):
         args = ["--output-dir", str(self.output), "--strata", self.executable]
+        if desktop:
+            args.append("--desktop")
         if video:
             args.append("--video")
         output = io.StringIO()
@@ -72,6 +85,7 @@ class EvidenceTests(unittest.TestCase):
             "mise", "run", "qa-strata", "--", f"--strata={self.executable}", f"--output-dir={self.output}"
         ])
         self.assertEqual(self.calls[0], qa.BUILD)
+        self.assertNotIn("kylver-settings", self.calls[0])
         self.assertEqual(len(self.calls), 4)
         for command, step in zip(self.calls[1:], result["steps"][1:], strict=True):
             self.assertIn("--" + step["name"], command)
@@ -82,6 +96,57 @@ class EvidenceTests(unittest.TestCase):
                 self.assertEqual(step["workspace_verified_line"], 4)
             self.assertFalse(Path(step["trace"]).is_absolute())
             self.assertEqual([Path(p).name for p in step["screenshots"]], ["01-before.png", "02-after.png"])
+
+    def test_desktop_adds_shared_session_evidence_and_video_frames(self):
+        result = self.run_qa(self.fake_run, video=True, desktop=True)
+        self.assertTrue(result["passed"])
+        self.assertEqual(shlex.split(result["rerun"])[-2:], ["--desktop", "--video"])
+        self.assertEqual(self.calls[0], qa.BUILD + ["--bin", "kylver-settings"])
+        self.assertIn(qa.DESKTOP, self.calls[-2])
+        self.assertNotIn("--desktop", self.calls[-2])
+        step = result["steps"][-2]
+        self.assertEqual(step["name"], "desktop")
+        self.assertEqual(step["trace"], "desktop/desktop-demo-example/trace.jsonl")
+        self.assertEqual(step["actions"], [6, 7, 8])
+        self.assertEqual(step["refusals"], [
+            {"line": 6, "code": "blocked"}, {"line": 7, "code": "stale_capture"},
+            {"line": 8, "code": "stale_target"},
+        ])
+        self.assertEqual(step["screenshots"], [f"desktop/desktop-demo-example/{i:02}-frame.png" for i in range(1, 6)])
+        root, = self.output.glob("strata-qa-*")
+        frames = [arg for arg in self.calls[-1] if isinstance(arg, Path) and arg.suffix == ".png"]
+        self.assertEqual(frames[-5:], [root / image for image in step["screenshots"]])
+        self.assertIn("Refused at trace line 7 with stale_capture", (root / "summary.txt").read_text())
+
+    def test_desktop_failure_preserves_partial_trace_and_skips_video(self):
+        def fail(command, **kwargs):
+            result = self.fake_run(command, **kwargs)
+            if qa.DESKTOP in command:
+                trace, = self.output.glob("strata-qa-*/desktop/*/trace.jsonl")
+                trace.write_text(trace.read_text().splitlines()[0] + "\n")
+                print("RuntimeError: lost keyboard focus", file=kwargs["stdout"])
+                result.returncode = 1
+            return result
+
+        result = self.run_qa(fail, video=True, desktop=True)
+        self.assertFalse(result["passed"])
+        self.assertEqual(len(self.calls), 5)
+        failure = result["steps"][-1]
+        self.assertIn("lost keyboard focus", failure["failure"])
+        self.assertEqual(failure["trace"], "desktop/desktop-demo-example/trace.jsonl")
+        self.assertEqual(failure["captures"], [{"line": 1, "control_map": False}])
+
+    def test_desktop_without_refusals_fails(self):
+        def incomplete(command, **kwargs):
+            result = self.fake_run(command, **kwargs)
+            if qa.DESKTOP in command:
+                trace, = self.output.glob("strata-qa-*/desktop/*/trace.jsonl")
+                trace.write_text(trace.read_text().replace("stale_capture", "blocked"))
+            return result
+
+        result = self.run_qa(incomplete, desktop=True)
+        self.assertFalse(result["passed"])
+        self.assertIn("refusal evidence", result["steps"][-1]["failure"])
 
     def test_failure_preserves_partial_evidence_and_stops(self):
         def fail(command, **kwargs):
