@@ -33,7 +33,7 @@ impl Caller {
 pub(super) struct Receipt {
     caller: Caller,
     epoch: NonZeroU64,
-    refresh_deadline: Option<Instant>,
+    pub(super) refresh_deadline: Option<Instant>,
 }
 
 impl Receipt {

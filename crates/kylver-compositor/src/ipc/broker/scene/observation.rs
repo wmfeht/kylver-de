@@ -55,6 +55,35 @@ impl Reply {
 }
 
 impl Watch {
+    #[cfg(debug_assertions)]
+    fn retry_superseded(
+        &mut self,
+        state: &KylverState,
+        scene: PanelScene,
+        panel: &ShellPanelRecord,
+        tree: &PanelTree,
+    ) -> Option<()> {
+        let receipt = self.receipt.as_mut()?;
+        let acknowledged = scene.last_frame_seq?;
+        if (tree.frame_seq != acknowledged && !advances(tree.frame_seq, acknowledged))
+            || panel
+                .pending_commit
+                .as_ref()
+                .is_some_and(|next| !advances(acknowledged, next.frame_seq))
+        {
+            return None;
+        }
+        tree.validate(&PanelScene {
+            last_frame_seq: Some(tree.frame_seq),
+            ..scene
+        })
+        .ok()?;
+        // A new commit can overtake the reply to frame_done. Keep the original deadline and marker.
+        receipt.refresh_deadline = Some(self.observation.take()?.deadline);
+        self.scene = scene;
+        self.refresh(state)
+    }
+
     pub(super) fn poll_observation(
         &mut self,
         state: &KylverState,
@@ -68,12 +97,17 @@ impl Watch {
         let Some(tree) = reply.receive().ok()? else {
             return Some(());
         };
-        if panel.pending_commit.is_some()
-            || self
-                .scene
-                .last_frame_seq
-                .is_some_and(|seq| !advances(seq, tree.frame_seq))
+        if self
+            .scene
+            .last_frame_seq
+            .is_some_and(|seq| !advances(seq, tree.frame_seq))
         {
+            return None;
+        }
+        if panel.pending_commit.is_some() || scene.last_frame_seq != Some(tree.frame_seq) {
+            #[cfg(debug_assertions)]
+            return self.retry_superseded(state, scene, panel, &tree);
+            #[cfg(not(debug_assertions))]
             return None;
         }
         tree.validate(&scene).ok()?;

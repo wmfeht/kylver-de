@@ -132,3 +132,64 @@ fn broker_scene_refresh_drops_queued_reply_when_authorization_changes() {
         assert!(!demo.scene.state.broker_activity);
     }
 }
+
+#[test]
+fn broker_scene_refresh_retries_when_a_redraw_overtakes_the_reply() {
+    let (mut demo, _caller, peer) = approved();
+    let reply = refresh(&mut demo, &peer, 4);
+    demo.scene.commit_bar(5);
+    reply
+        .send(&observation::encode(&demo.scene.tree(5)))
+        .expect("tree");
+    demo.scene.state.track_renderer_buffers = true;
+    demo.scene.commit_bar(6);
+    demo.scene.poll();
+    demo.scene.pump_bar();
+    assert!(demo.scene.shell.2.observations.is_empty());
+
+    let panel = demo.scene.panel_mut();
+    panel.last_frame_seq = Some(panel.pending_commit.take().expect("pending").frame_seq);
+    demo.scene.state.track_renderer_buffers = false;
+    demo.scene.poll();
+    demo.scene.pump_bar();
+    let retry = demo.take_observation();
+    demo.send_frame(&retry, 7, vec![]);
+    assert_eq!(observed(&peer).tree.frame_seq, 7);
+    demo.stop();
+    revoked(peer);
+}
+
+#[test]
+fn broker_scene_refresh_retries_initial_tree_without_an_invalidation_marker() {
+    let mut demo = Inspection::new();
+    let (_caller, peer) = demo.start();
+    demo.approve();
+    let reply = demo.present();
+    demo.scene.commit_bar(3);
+    reply
+        .send(&observation::encode(&demo.scene.tree(3)))
+        .expect("tree");
+    demo.scene.commit_bar(4);
+    demo.scene.poll();
+    demo.scene.pump_bar();
+    let retry = demo.take_observation();
+    demo.send_frame(&retry, 5, vec![]);
+    assert_eq!(observed(&peer).tree.frame_seq, 5);
+}
+
+#[test]
+fn broker_scene_refresh_revokes_invalid_replies_even_after_a_redraw() {
+    for seq in [4, 5, 7] {
+        let (mut demo, _caller, peer) = approved();
+        let reply = refresh(&mut demo, &peer, 4);
+        demo.scene.commit_bar(5);
+        let mut tree = demo.scene.tree(seq);
+        if seq == 5 {
+            tree.semantic_revision = 0;
+        }
+        reply.send(&observation::encode(&tree)).expect("tree");
+        demo.scene.commit_bar(6);
+        demo.scene.poll();
+        revoked(peer);
+    }
+}
