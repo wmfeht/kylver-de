@@ -130,3 +130,30 @@ fn rejects_ambiguous_or_malformed_consent_frames() {
         assert!(read_frame::<ConsentBar>(&mut bytes.as_bytes(), FRAME_BYTES).is_err());
     }
 }
+
+#[test]
+fn focused_window_consent_is_distinct_from_bar_and_inspection_requests() {
+    let (tx, rx) = UnixStream::pair().expect("socketpair");
+    let (_caller, accepted) = client_pair();
+    let request = ConsentWindow {
+        version: VERSION,
+        focused_window: NonZeroU64::MIN,
+    };
+    send_window_consent(&tx, request, accepted.as_fd()).expect("request");
+    let mut bytes = [0; FRAME_BYTES];
+    let (n, client) = receive_request(&rx, &mut bytes).expect("read");
+    assert!(client.is_some());
+    assert_eq!(
+        read_frame(&mut &bytes[..n], FRAME_BYTES).expect("window"),
+        Some(request)
+    );
+    assert!(read_frame::<ConsentBar>(&mut &bytes[..n], FRAME_BYTES).is_err());
+    assert!(read_frame::<super::super::InspectWindow>(&mut &bytes[..n], FRAME_BYTES).is_err());
+    for frame in [
+        r#"{"version":1,"focused_window":0}"#,
+        r#"{"version":1,"focused_window":1,"window":1}"#,
+        r#"{"version":1,"focused_window":1,"status_bar":2}"#,
+    ] {
+        assert!(serde_json::from_str::<ConsentWindow>(frame).is_err());
+    }
+}
