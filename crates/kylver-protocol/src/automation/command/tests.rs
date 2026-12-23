@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 
+mod pointer;
+
 use serde_json::json;
 
 use super::super::{
