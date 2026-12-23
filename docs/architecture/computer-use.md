@@ -5,7 +5,8 @@ The CLI and both development hosts share the versioned JSONL protocol in `kylver
 | Host | Current behavior | Evidence |
 | --- | --- | --- |
 | `kylver-broker` | The packaged user service starts with zero grants. It supports a handshake, readiness probes and an opt-in metadata journal. Requests for desktop content and actions are denied. | `kylverctl doctor --automation --json` reports broker and accessibility service readiness. An empty window list gives no evidence about application coverage. |
-| [Private debug broker](#rehearse-status-bar-inspection) | An operator can approve read-only inspection of one offline test bar in a nested window or a [private DRM session](#verify-status-bar-stop-on-physical-displays). | Separate runs check a static bar, a changing counter and refusal after STOP. |
+| [Private window rehearsal](#rehearse-window-inspection) | The debug broker can share a fixed snapshot of one focused native Wayland window after approval. | Separate CLI and broker tests use mock approval. The nested rehearsal uses a disposable Foot window. |
+| [Private bar rehearsal](#rehearse-status-bar-inspection) | An operator can approve read-only inspection of one offline test bar in a nested window or a [private DRM session](#verify-status-bar-stop-on-physical-displays). | Separate runs check a static bar, a changing counter and refusal after STOP. |
 | `kylver-dev-driver` | Production Rune bar, Audio and Bluetooth panels with fixture services. Session actions stay in the worker. | CPU pixels and control data up to `rendered_offline`. |
 | `kylver-dev-driver --isolated` | Private headless compositor with disposable clients and an optional Wayland application. | Snapshots up to `committed`. The selected application supports keyboard input, bounded AT-SPI discovery and window screenshots. Verify outcomes after `accepted`. |
 
@@ -408,11 +409,41 @@ The driver tracks its own `semantic_revision` because Rune keeps its revision in
 
 ## Test scoped window inspection
 
-Run `mise run test -- -- broker_window_` from the checkout. The [headless fixture](../../crates/kylver-compositor/src/shell_protocol/tests/broker/window.rs) maps a native Wayland toplevel. The [debug broker library](../../crates/kylver-broker/src/window.rs) and compositor run in one process and communicate over the authenticated `.broker.scene` socket. The fixture supplies a test grant and a mock decision. No operator prompt or CLI can issue a window grant.
+Run `mise run test -- -- broker_window_` from the checkout. The [headless fixture](../../crates/kylver-compositor/src/shell_protocol/tests/broker/window.rs) maps a native Wayland toplevel. The [debug broker library](../../crates/kylver-broker/src/window.rs) and compositor run in one process and communicate over the authenticated `.broker.scene` socket. The fixture supplies a test grant and a mock decision.
 
 Only `desktop.snapshot` scoped to the granted `surface` is available. The full reply includes an opaque window reference, logical bounds, scale, structural revision and cursor. It omits titles, application IDs and native identifiers. Each routing field identifies only the granted window or returns `null`. For example, when a synthetic launcher owns the keyboard, the window can still appear in `focused_window` and `pointer_target` while `keyboard_owner` is `null`. A separate test sets modal state directly and checks `blocking_modal` without opening a dialog.
 
 This watch holds one fixed observation. A change to the window's content sequence, geometry or observed routing revokes access. The tests also check refusal after STOP, session lock or application exit. The grant cannot authorize launcher selection, accessibility discovery, screenshots or input.
+
+Run `mise run test-panel-inspection` for the [window process tests](../../crates/kylver-compositor/src/shell_protocol/tests/broker/scene/inspection/process/window.rs). The real CLI and broker run separately. A mock shell answers the request and the headless fixture simulates STOP presentation. The broker must withhold data until the protected prompt has closed and every enabled output has a matching STOP receipt. The tests cover denial, disconnect, a second caller, a replacement window with the same name and revocation by STOP.
+
+## Rehearse window inspection
+
+From a graphical session, run each command separately in the checkout. The [launcher](../../scripts/demo-automation-panel.sh) needs executable storage under `/tmp` and `foot`, `sleep`, `dbus-run-session`, `python3` and `timeout` in `/usr/bin`. It starts a private nested desktop with a temporary home, runtime directory and session bus. A disposable Foot window runs `sleep` on the private display. This rehearsal supports only the nested backend.
+
+Keep the terminal visible beside the focused nested desktop. **Wait for “Readiness blocked” before responding.** Check that the protected prompt identifies the CLI and asks about the focused window on the expected display. Only a person should approve. After clicking **Allow for 10 seconds**, keep the mouse still and the nested desktop focused. Changing the pointer target or losing focus can revoke the snapshot before the check finishes.
+
+| Command | Operator action | Expected result |
+| --- | --- | --- |
+| `mise run demo-automation-window -- allow` | Approve and watch the red STOP badge appear and clear. | The [verifier](../../scripts/demo-automation-panel.py) checks focus, bounds and routing. A second cursor check still reports no change after 1.5 seconds. |
+| `mise run demo-automation-window -- stop` | Approve. When the terminal asks you to stop, press **Escape** within five seconds. | STOP clears and a fresh scoped snapshot is denied. |
+| `mise run demo-automation-window -- deny` | Press **Escape** at the prompt. | The request and retry return no data. STOP never appears. |
+| `mise run demo-automation-window -- expire` | Leave the prompt untouched for 15 seconds. | Readiness returns after expiry. The request and retry return no data. STOP never appears. |
+
+All modes check refusal of the original request on replay. Save the terminal output and record the decision and badge behavior. A focus change or timeout cannot count as an explicit stop. Hovering over STOP can revoke the read by changing pointer routing. The compositor can briefly retain the badge to consume the press and release so they never reach the window. This does not extend read access.
+
+### How the window request works
+
+The launcher sets `KYLVER_TEST_WINDOW_INSPECTION=1` and an explicit `--broker-bin` on the debug compositor and runs `kylver-broker --demo-window-inspection`. The focused native window must be visible on the display with the single committed offline bar. Shell manager v15 sends `request_window_consent` with the caller socket, a decision stream and the bar surface to identify the output. Window and bar consent are independent.
+
+The [debug broker](../../crates/kylver-broker/src/session/window.rs) accepts the following opening requests from a direct CLI client without journaling or dry run. The verifier sends them automatically.
+
+```jsonl
+{"id":1,"op":"hello","version":1,"request":["inspect"]}
+{"id":2,"op":"desktop.snapshot","scope":"focused_window"}
+```
+
+The handshake grants nothing. Only the bare `focused_window` snapshot can prompt, once per session. The compositor pins the focused window through the decision and STOP presentation. Even a temporary focus switch during approval invalidates the request. Approval allows up to eight reads of the [fixed snapshot](#test-scoped-window-inspection) within ten seconds, including the first read. Keep the original connection open. Use the returned opaque `surface` as `scope` with a fresh request ID for each further `desktop.snapshot`. Passing its cursor as `changes_since` returns a compact `unchanged` reply while the snapshot remains valid.
 
 ## Test status bar consent
 
@@ -440,7 +471,7 @@ The [changing bar tests](../../crates/kylver-compositor/src/shell_protocol/tests
 
 The [launcher](../../scripts/demo-automation-panel.sh) builds the debug binaries and starts a private compositor, offline shell, broker and CLI. The shell mounts one [test bar](../../tests/fixtures/panel-inspection/fixture.inspection/init.luau) on the primary display. Both backends use a temporary home, runtime directory and session bus. They require executable storage under `/tmp` and `dbus-run-session`, `python3` and `timeout` in `/usr/bin`. Run each command separately from the checkout. No installation is needed.
 
-Only the debug panel rehearsal adds a readiness check for an eligible bar with a committed frame, no pending commit and a shell manager supporting v14 consent. The temporary configuration disables the unused performance widget so its one-second updates cannot redraw the test bar. Before requesting inspection, the verifier checks readiness and waits for the same visible bar in two consecutive shell listings.
+The debug panel rehearsal checks readiness for an eligible bar with a committed frame, no pending commit and a shell manager supporting v14 consent. The temporary configuration disables the unused performance widget so its one-second updates cannot redraw the test bar. Before requesting inspection, the verifier checks readiness and waits for the same visible bar in two consecutive shell listings.
 
 The `updates` mode adds a synthetic **Tick** button that advances once a second. Expect the 1,300 ms stability wait to time out at 1,600 ms and a 150 ms wait to succeed. The verifier checks that `changes_since` returns a fresh snapshot of the same bar, the counter advances with a new reference and both text fields stay redacted. Look for two increasing tick numbers in the transcript. These checks use six reads. The verifier shares two spare reads across all requests, including the opening inspection. It retries only data-free `stale_frame` replies, using a fresh request ID each time. Watch for STOP throughout authorized updates. If both retries are used, STOP can clear after the eighth read, before the CLI disconnects. Otherwise it clears on disconnect. The operator confirmed the [nested and DRM counter runs](../plans/computer-use-automation.md#verification-record). The physical run used DP-3 alone.
 
@@ -498,9 +529,9 @@ A pending frame, a new frame or a change in the approved panel’s input routing
 
 The broker checks compositor readiness over a separate Unix socket beside the control socket with the suffix `.broker`. Both peers verify the UID, executable path and file identity. The compositor only sends a fixed readiness marker when it has a compatible trusted shell and capture is unblocked. The doctor field `compositor_ready` records this check. It carries no grant or scene data.
 
-The private debug rehearsal and test fixtures can authorize a panel observation. Only the [headless window tests](#test-scoped-window-inspection) can issue a window lease. Production has no panel or window lease issuer. Shell manager v11 also supports sealed JSON arguments up to 4 MiB via `shell_command_fd`. A v10 manager retains panel protection and accepts inline commands. Large commands fail immediately with that peer.
+The private debug rehearsals and test fixtures can authorize observations of one bar or [one focused native window](#rehearse-window-inspection). Production has no panel or window lease issuer. Shell manager v11 also supports sealed JSON arguments up to 4 MiB via `shell_command_fd`. A v10 manager retains panel protection and accepts inline commands. Large commands fail immediately with that peer.
 
-While a panel lease or debug activity watch is active, the nested and DRM input paths intercept physical Super+Escape before dispatching shortcuts. This closes pending scene requests and revokes any active watch. When automation is inactive, the chord follows normal keyboard routing. Session pause, keyboard or pointer removal on DRM and nested focus loss also cancel scene access.
+While a panel lease, window lease or debug activity watch is active, the nested and DRM input paths intercept physical Super+Escape before dispatching shortcuts. This closes pending scene requests and revokes any active watch. When automation is inactive, the chord follows normal keyboard routing. Session pause, keyboard or pointer removal on DRM and nested focus loss also cancel scene access.
 
 The compositor draws a STOP badge near the top center of each display while a lease or watch is active. If the badge would overlap a status bar, the compositor places it below the bar when space permits. Hovering over STOP does not target the surface underneath. Single-window captures omit the badge. Pressing the primary pointer button on the badge revokes access immediately. The compositor also consumes the matching release from that device even if the pointer moves away. Private socket tests cover both stop methods. The [DRM rehearsal](../plans/computer-use-automation.md#verification-record) verified both methods with a static test bar on DP-3. Multiple displays remain unverified. Production grants stay disabled.
 
