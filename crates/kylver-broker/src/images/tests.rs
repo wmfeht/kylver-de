@@ -551,3 +551,83 @@ fn sweep_stale_exports_removes_orphans_without_following_symlinks() {
     assert_eq!(sweep_stale_exports(&bad_root), Err(ErrorCode::Unavailable));
     assert!(keep_in_bad.exists());
 }
+
+#[test]
+fn deliver_handle_replaces_existing_entry_for_same_capture_id() {
+    let mut store = ImageStore::new();
+    let now = Instant::now();
+    let window = (now, now + Duration::from_secs(60));
+    let first = vec![1, 2, 3, 4];
+    let second = vec![9, 8, 7, 6, 5];
+
+    for n in 0..MAX_HANDLES {
+        store
+            .deliver(
+                deliver_req(Delivery::Handle, &n.to_string(), first.clone(), window),
+                || Ok(()),
+                |image| Ok(json!({ "image": image })),
+            )
+            .expect("seed handle");
+    }
+    assert_eq!(store.handle_count(), MAX_HANDLES);
+
+    store
+        .deliver(
+            deliver_req(Delivery::Handle, "0", second.clone(), window),
+            || Ok(()),
+            |image| Ok(json!({ "image": image })),
+        )
+        .expect("replace handle");
+    assert_eq!(store.handle_count(), MAX_HANDLES);
+    assert_eq!(read_all_chunks(&mut store, "p0", None), second);
+    assert_eq!(read_all_chunks(&mut store, "p1", None), first);
+}
+
+#[test]
+fn sweep_stale_exports_rejects_bad_mode_nested_dir_and_enforces_depth_limit() {
+    let bad_mode_root = private_dir();
+    let bad_nested = bad_mode_root.path().join("bad-nested");
+    fs::create_dir(&bad_nested).expect("bad nested dir");
+    fs::set_permissions(&bad_nested, Permissions::from_mode(0o755)).expect("chmod nested");
+    let keep_file = bad_nested.join("keep.png");
+    fs::write(&keep_file, b"keep").expect("write keep");
+    assert_eq!(
+        sweep_stale_exports(bad_mode_root.path()),
+        Err(ErrorCode::Unavailable)
+    );
+    assert!(keep_file.exists());
+
+    let depth_ok_root = private_dir();
+    let mut cur = depth_ok_root.path().to_path_buf();
+    for level in 0..MAX_SWEEP_DEPTH {
+        cur = cur.join(format!("d{level}"));
+        fs::create_dir(&cur).expect("nested dir");
+        fs::set_permissions(&cur, Permissions::from_mode(0o700)).expect("chmod");
+    }
+    fs::write(cur.join("leaf.png"), b"ok").expect("write leaf");
+    assert_eq!(
+        sweep_stale_exports(depth_ok_root.path()),
+        Ok(MAX_SWEEP_DEPTH + 1)
+    );
+    assert!(
+        fs::read_dir(depth_ok_root.path())
+            .expect("dir")
+            .next()
+            .is_none()
+    );
+
+    let too_deep_root = private_dir();
+    let mut cur = too_deep_root.path().to_path_buf();
+    for level in 0..=MAX_SWEEP_DEPTH {
+        cur = cur.join(format!("d{level}"));
+        fs::create_dir(&cur).expect("nested dir");
+        fs::set_permissions(&cur, Permissions::from_mode(0o700)).expect("chmod");
+    }
+    let deep_file = cur.join("deep.png");
+    fs::write(&deep_file, b"deep").expect("write deep");
+    assert_eq!(
+        sweep_stale_exports(too_deep_root.path()),
+        Err(ErrorCode::Unavailable)
+    );
+    assert!(deep_file.exists());
+}

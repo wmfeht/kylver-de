@@ -503,6 +503,28 @@ mod tests {
         assert!(!session.dispatch(inspect).ok);
     }
 
+    fn stage_session_export(
+        session: &mut Session,
+        capture_id: &str,
+        png: Vec<u8>,
+    ) -> std::path::PathBuf {
+        let reply = session
+            .images
+            .deliver(
+                images::DeliveryRequest {
+                    mode: kylver_protocol::automation::Delivery::File,
+                    capture_id,
+                    png,
+                    now: Instant::now(),
+                    deadline: session.deadline,
+                },
+                || Ok(()),
+                |image| Ok(json!({ "image": image })),
+            )
+            .expect("staged export");
+        std::path::PathBuf::from(reply["image"]["path"].as_str().expect("path"))
+    }
+
     #[test]
     fn live_session_denies_image_read_and_purges_exports_on_expiry_and_drop() {
         use std::os::unix::fs::PermissionsExt;
@@ -519,47 +541,23 @@ mod tests {
         assert_eq!(hello.fields["granted"], json!([]));
         assert_eq!(hello.fields["delivery_modes"], json!([]));
 
-        let now = Instant::now();
-        let reply = session
-            .images
-            .deliver(
-                images::DeliveryRequest {
-                    mode: kylver_protocol::automation::Delivery::File,
-                    capture_id: "1",
-                    png: vec![1, 2, 3],
-                    now,
-                    deadline,
-                },
-                || Ok(()),
-                |image| Ok(json!({ "image": image })),
-            )
-            .expect("staged export");
-        let path = std::path::PathBuf::from(reply["image"]["path"].as_str().expect("path"));
+        let path = stage_session_export(&mut session, "1", vec![1, 2, 3]);
         assert!(path.exists());
-
         let denied = session.dispatch(json!({"id":2,"op":"image.read","handle":"p1","offset":0}));
         assert_eq!(denied.error.expect("denied").code, ErrorCode::Denied);
         assert!(!path.exists());
 
-        let reply = session
-            .images
-            .deliver(
-                images::DeliveryRequest {
-                    mode: kylver_protocol::automation::Delivery::File,
-                    capture_id: "2",
-                    png: vec![4, 5, 6],
-                    now,
-                    deadline,
-                },
-                || Ok(()),
-                |image| Ok(json!({ "image": image })),
-            )
-            .expect("second export");
-        let second = std::path::PathBuf::from(reply["image"]["path"].as_str().expect("path"));
+        let second = stage_session_export(&mut session, "2", vec![4, 5, 6]);
         assert!(second.exists());
         session.deadline = Instant::now();
         let expired = session.dispatch(json!({"id":3,"op":"image.read","handle":"p2","offset":0}));
         assert_eq!(expired.error.expect("revoked").code, ErrorCode::Revoked);
         assert!(!second.exists());
+
+        session.deadline = Instant::now() + crate::SESSION_LIFETIME;
+        let third = stage_session_export(&mut session, "3", vec![7, 8, 9]);
+        assert!(third.exists());
+        drop(session);
+        assert!(!third.exists());
     }
 }

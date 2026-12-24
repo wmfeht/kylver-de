@@ -256,6 +256,7 @@ impl ImageStore {
         let result = build_checked(request.png.len(), source, build_result)?;
         self.check_authority(&mut authorize)?;
         let (expires_at, _) = lease_expiry(request.now, request.deadline);
+        self.handles.retain(|h| h.id != id);
         if self.handles.len() >= MAX_HANDLES {
             self.handles.pop_front();
         }
@@ -279,6 +280,9 @@ impl ImageStore {
         let export_dir = self
             .export_dir
             .as_deref()
+            .ok_or(ImageError::Code(ErrorCode::Unavailable))?;
+        export_dir
+            .to_str()
             .ok_or(ImageError::Code(ErrorCode::Unavailable))?;
         let (expires_at, expires_in_s) = lease_expiry(request.now, request.deadline);
         let staged = stage_export(export_dir, &request.png)?;
@@ -354,13 +358,17 @@ fn sweep_entry(
         if stat.st_uid != my_uid {
             return Err(ErrorCode::Unavailable);
         }
-        let child = openat(
+        let child = match openat(
             dir_fd,
             name.as_c_str(),
             OFlags::DIRECTORY | OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
             Mode::empty(),
-        )
-        .map_err(|_| ErrorCode::Unavailable)?;
+        ) {
+            Ok(fd) => fd,
+            Err(Errno::NOENT) => return Ok(0),
+            Err(_) => return Err(ErrorCode::Unavailable),
+        };
+        verify_dir_fd(&child)?;
         let nested = sweep_dir(&child, depth + 1)?;
         drop(child);
         match unlinkat(dir_fd, name.as_c_str(), AtFlags::REMOVEDIR) {
