@@ -114,7 +114,24 @@ impl Replay {
     fn matches_launcher(&self, check: &LauncherCheck) -> Result<bool> {
         let state = self.desktop().launcher_snapshot()?;
         Ok(self.launcher_layout_matches(check, &state)
-            && self.launcher_selection_matches(check, &state))
+            && self.launcher_selection_matches(check, &state)
+            && self.launcher_geometry_matches(check, &state))
+    }
+
+    fn launcher_geometry_matches(
+        &self,
+        check: &LauncherCheck,
+        state: &crate::views::launcher::LauncherSnapshot,
+    ) -> bool {
+        check
+            .decoration_insets_consistent
+            .is_none_or(|expected| state.decoration_insets_consistent == Some(expected))
+            && check
+                .exclusive_zones_consistent
+                .is_none_or(|expected| state.exclusive_zones_consistent == Some(expected))
+            && check
+                .hit_targets_valid
+                .is_none_or(|expected| state.hit_targets_valid == expected)
     }
 
     fn launcher_layout_matches(

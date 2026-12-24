@@ -1,23 +1,23 @@
 // SPDX-License-Identifier: MIT
 
 mod pointer;
+pub(crate) mod sequence;
+mod transport;
 
-use std::io::{self, BufRead, BufReader, Read};
-use std::os::fd::AsFd;
 use std::process::Child;
-use std::time::{Duration, Instant};
 
 use kylver_protocol::automation::{
     Environment, TargetRef,
     command::{After, Command, Event, Input, KeyAction, Modifier, Mutation, Recipient, Route},
-    read_frame, write_frame,
+    read_frame,
 };
 use kylver_protocol::ipc::{CompositorSnapshot, SceneTarget};
-use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{Code, Isolated, Op, Response};
+pub(super) use transport::{ExchangeWindow, exchange, exchange_for, exchange_until};
+use transport::{encode_request, exchange_bounded};
 
 type Tap = (u32, Option<Modifier>);
 const MAX_TAPS: usize = 256;
@@ -65,8 +65,13 @@ fn named_key(key: &str, mods: &[Modifier]) -> Result<Tap, Code> {
     Ok((code, mods.first().copied()))
 }
 
-fn taps(events: &[Event]) -> Result<Vec<Tap>, Code> {
+fn invalid_key_position(count: usize, is_last: bool, key: &str) -> bool {
+    count == MAX_TAPS || (!is_last && is_terminal_key(key))
+}
+
+fn legacy_taps(events: &[Event]) -> Result<Vec<Tap>, Code> {
     let mut keys = Vec::new();
+    let last = events.len().saturating_sub(1);
     for (index, event) in events.iter().enumerate() {
         match event {
             Event::Text { text } => {
@@ -83,8 +88,7 @@ fn taps(events: &[Event]) -> Result<Vec<Tap>, Code> {
                 action: None | Some(KeyAction::Press),
             } => {
                 let tap = named_key(key, mods)?;
-                let terminal = matches!(key.as_str(), "Enter" | "Escape");
-                if keys.len() == MAX_TAPS || (terminal && index + 1 != events.len()) {
+                if invalid_key_position(keys.len(), index == last, key) {
                     return Err(Code::InvalidArgument);
                 }
                 keys.push(tap);
@@ -95,21 +99,73 @@ fn taps(events: &[Event]) -> Result<Vec<Tap>, Code> {
     Ok(keys)
 }
 
+fn is_terminal_key(key: &str) -> bool {
+    matches!(key, "Enter" | "Escape")
+}
+
+fn unsupported_options(cmd: &Mutation<Input>) -> bool {
+    let bad_after = !matches!(cmd.observe_after, After::None | After::Desktop);
+    bad_after || cmd.until.is_some() || cmd.observation.is_some() || cmd.timeout_ms.is_some()
+}
+
+fn bound_payload(
+    window: u64,
+    revision: u64,
+    dry_run: bool,
+    input: &Input,
+) -> Result<WireRequest, Code> {
+    if input.route != Some(Route::Compositor)
+        && let Ok(keys) = legacy_taps(&input.events)
+    {
+        return Ok(WireRequest::Batch(Batch {
+            window,
+            revision,
+            dry_run,
+            payload: Payload::Keys { keys },
+        }));
+    }
+    Ok(WireRequest::Sequence(sequence::build_request(
+        sequence::TargetSpec {
+            window,
+            revision,
+            dry_run,
+        },
+        input,
+    )?))
+}
+
 fn decode(args: &Value) -> Result<Mutation<Input>, Code> {
     let Command::InputPerform(cmd) =
         crate::session::decode(Environment::Isolated, Op::InputPerform, args)?
     else {
         return Err(Code::InvalidArgument);
     };
-    if cmd.operation.route == Some(Route::Compositor)
-        || !matches!(cmd.observe_after, After::None | After::Desktop)
-        || cmd.until.is_some()
-        || cmd.observation.is_some()
-        || cmd.timeout_ms.is_some()
-    {
+    if unsupported_options(&cmd) {
         return Err(Code::Unsupported);
     }
     Ok(cmd)
+}
+
+fn scene_blocks_target(
+    scene: &CompositorSnapshot,
+    window: &kylver_protocol::ipc::WindowSummary,
+    recipient: &Option<SceneTarget>,
+) -> bool {
+    let overview_active = scene.overview.as_ref().is_some_and(|o| o.active);
+    let unmanaged_modal = window.modal_parent.is_some() && scene.blocking_modal.is_none();
+    let other_modal = scene.blocking_modal.is_some() && scene.blocking_modal != *recipient;
+    scene.locked || overview_active || unmanaged_modal || other_modal
+}
+
+fn target_unfocused(
+    scene: &CompositorSnapshot,
+    window: &kylver_protocol::ipc::WindowSummary,
+    id: u64,
+    recipient: &Option<SceneTarget>,
+) -> bool {
+    let settling_or_stashed = scene.settling || window.settling || window.stashed;
+    let focus_mismatch = !window.focused || scene.focused_window_id != Some(id);
+    settling_or_stashed || focus_mismatch || scene.keyboard_owner != *recipient
 }
 
 pub(super) fn guard(
@@ -126,19 +182,8 @@ pub(super) fn guard(
         .find(|w| w.id == id)
         .ok_or(Code::StaleTarget)?;
     let recipient = Some(SceneTarget::Window { window_id: id });
-    if scene.locked
-        || scene.overview.as_ref().is_some_and(|o| o.active)
-        || (window.modal_parent.is_some() && scene.blocking_modal.is_none())
-        || (scene.blocking_modal.is_some() && scene.blocking_modal != recipient)
-    {
-        return Err(Code::Blocked);
-    }
-    if scene.settling
-        || window.settling
-        || window.stashed
-        || !window.focused
-        || scene.focused_window_id != Some(id)
-        || scene.keyboard_owner != recipient
+    if scene_blocks_target(scene, window, &recipient)
+        || target_unfocused(scene, window, id, &recipient)
     {
         return Err(Code::Blocked);
     }
@@ -154,15 +199,43 @@ impl Isolated {
         })
     }
 
-    fn prepare_input(&mut self, input: Input, dry_run: bool) -> Result<(String, Batch), Code> {
-        let (target, capture_revision, payload) = match &input.recipient {
-            Recipient::Control(TargetRef::Bound { target }) => (
-                target.clone(),
-                None,
-                Payload::Keys {
-                    keys: taps(&input.events)?,
-                },
-            ),
+    fn allows_virtual_fixture(&self) -> bool {
+        self.timing == kylver_protocol::automation::Timing::Virtual
+            && self.apps.is_empty()
+            && !self.dry_run
+    }
+
+    fn require_virtual_fixture(&self) -> Result<(), Code> {
+        self.require("desktop_manage")?;
+        if !self.allows_virtual_fixture() {
+            return Err(Code::Unsupported);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn set_window_modal(&mut self, dialog: u64, parent: u64) -> Result<(), Code> {
+        self.require_virtual_fixture()?;
+        sequence::set_window_modal(&mut self.child, sequence::ModalPair { dialog, parent })
+    }
+
+    pub(crate) fn set_window_modal_ref(&mut self, dialog: &str, parent: &str) -> Result<(), Code> {
+        let dialog_id = self.refs.resolve_window(&self.id, dialog)?;
+        let parent_id = self.refs.resolve_window(&self.id, parent)?;
+        self.set_window_modal(dialog_id, parent_id)
+    }
+
+    pub(crate) fn set_session_locked(&mut self, locked: bool) -> Result<(), Code> {
+        self.require_virtual_fixture()?;
+        sequence::set_session_locked(&mut self.child, locked)
+    }
+
+    fn prepare_input(
+        &mut self,
+        input: Input,
+        dry_run: bool,
+    ) -> Result<(String, WireRequest), Code> {
+        let (target, capture_revision, pointer_payload) = match &input.recipient {
+            Recipient::Control(TargetRef::Bound { target }) => (target.clone(), None, None),
             Recipient::Image { capture } | Recipient::Control(TargetRef::Mark { capture, .. }) => {
                 self.require("inspect")?;
                 self.require("capture")?;
@@ -170,14 +243,18 @@ impl Isolated {
                 (
                     self.images.window_source(capture)?.to_owned(),
                     Some(revision),
-                    payload,
+                    Some(payload),
                 )
             }
         };
         let window = self.refs.resolve_window(&self.id, &target)?;
         let scene = self.snapshot()?;
         self.application(&scene, window)?;
-        if input.expect_focus.is_some_and(|name| name != target) {
+        if input
+            .expect_focus
+            .as_deref()
+            .is_some_and(|name| name != target)
+        {
             return Err(Code::Blocked);
         }
         guard(&scene, window, input.expected_revision)?;
@@ -189,15 +266,55 @@ impl Isolated {
             let controls = self.window_controls(&scene, window)?;
             self.images.verify_controls(capture, &controls)?;
         }
-        Ok((
-            target,
-            Batch {
+        let wire = match pointer_payload {
+            Some(payload) => WireRequest::Batch(Batch {
                 window,
                 revision,
                 dry_run,
                 payload,
-            },
-        ))
+            }),
+            None => bound_payload(window, revision, dry_run, &input)?,
+        };
+        Ok((target, wire))
+    }
+
+    fn submit_batch(&mut self, batch: &Batch, dry_run: bool) -> Result<Option<Value>, Code> {
+        let status = match submit(&mut self.child, batch)? {
+            Some(Answer::Stale {}) => return Err(Code::StaleFrame),
+            Some(Answer::Blocked {}) => return Err(Code::Blocked),
+            Some(Answer::Accepted {}) if dry_run => "rehearsed",
+            Some(Answer::Accepted {}) => "accepted",
+            None => return Ok(None),
+        };
+        Ok(Some(json!({"status": status, "delivered": !dry_run})))
+    }
+
+    fn submit_sequence(
+        &mut self,
+        req: &sequence::SequenceRequest,
+        dry_run: bool,
+    ) -> Result<Option<Value>, Code> {
+        let Some(outcome) = sequence::submit(&mut self.child, req)? else {
+            return Ok(None);
+        };
+        match outcome.status {
+            sequence::SequenceStatus::Blocked => Err(Code::Blocked),
+            sequence::SequenceStatus::Interrupted => Err(Code::Interrupted),
+            sequence::SequenceStatus::Accepted => Ok(Some(json!({
+                "status": if dry_run { "rehearsed" } else { "accepted" },
+                "delivered": !dry_run,
+                "completed_steps": outcome.completed_steps,
+                "partial_events": outcome.partial_events,
+                "released": outcome.released,
+            }))),
+        }
+    }
+
+    fn submit_wire(&mut self, wire: &WireRequest, dry_run: bool) -> Result<Option<Value>, Code> {
+        match wire {
+            WireRequest::Batch(batch) => self.submit_batch(batch, dry_run),
+            WireRequest::Sequence(req) => self.submit_sequence(req, dry_run),
+        }
     }
 
     fn deliver_input(&mut self, cmd: Mutation<Input>) -> Response {
@@ -205,15 +322,12 @@ impl Isolated {
             self.require("inspect")?;
         }
         let dry_run = self.dry_run || cmd.dry_run;
-        let (target, batch) = self.prepare_input(cmd.operation, dry_run)?;
-        let status = match submit(&mut self.child, &batch)? {
-            Some(Answer::Stale {}) => return Err(Code::StaleFrame),
-            Some(Answer::Blocked {}) => return Err(Code::Blocked),
-            Some(Answer::Accepted {}) if dry_run => "rehearsed",
-            Some(Answer::Accepted {}) => "accepted",
-            None => return Ok(json!({"request_id":cmd.request_id,"status":"unknown"})),
+        let (target, wire) = self.prepare_input(cmd.operation, dry_run)?;
+        let Some(mut result) = self.submit_wire(&wire, dry_run)? else {
+            return Ok(json!({"request_id":cmd.request_id,"status":"unknown"}));
         };
-        let mut result = json!({"request_id":cmd.request_id, "ref":target, "status":status,"delivered":!dry_run});
+        result["request_id"] = json!(cmd.request_id);
+        result["ref"] = json!(target);
         if cmd.observe_after == After::Desktop {
             match self.snapshot().and_then(|s| self.observation(&s)) {
                 Ok(observation) => result["observation"] = observation,
@@ -222,6 +336,11 @@ impl Isolated {
         }
         Ok(result)
     }
+}
+
+enum WireRequest {
+    Batch(Batch),
+    Sequence(sequence::SequenceRequest),
 }
 
 #[derive(Serialize)]
@@ -249,99 +368,21 @@ enum Answer {
     Blocked {},
 }
 
-fn ready(fd: &impl AsFd, event: PollFlags, deadline: Instant) -> io::Result<()> {
-    let remaining = deadline
-        .checked_duration_since(Instant::now())
-        .ok_or(io::ErrorKind::TimedOut)?;
-    let timeout = Timespec::try_from(remaining).map_err(|_| io::ErrorKind::TimedOut)?;
-    let mut fds = [PollFd::new(fd, event)];
-    if poll(&mut fds, Some(&timeout))? == 0 {
-        return Err(io::ErrorKind::TimedOut.into());
-    }
-    if !fds[0].revents().contains(event) {
-        return Err(io::ErrorKind::BrokenPipe.into());
-    }
-    Ok(())
-}
-
-struct Timed<R>(R, Instant);
-
-impl<R: Read + AsFd> Read for Timed<R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        ready(&self.0, PollFlags::IN, self.1)?;
-        self.0.read(buf)
-    }
-}
-
 fn submit(child: &mut Child, batch: &Batch) -> Result<Option<Answer>, Code> {
     exchange(child, batch, |reader| {
         read_frame(reader, 128).ok().flatten()
     })
 }
 
-const HOST_TIMEOUT: Duration = Duration::from_secs(2);
-
-pub(super) fn exchange<T>(
-    child: &mut Child,
-    request: &impl Serialize,
-    receive: impl FnOnce(&mut dyn BufRead) -> Option<T>,
-) -> Result<Option<T>, Code> {
-    exchange_until(child, request, Instant::now() + HOST_TIMEOUT, receive)
-}
-
-pub(super) fn exchange_until<T>(
-    child: &mut Child,
-    request: &impl Serialize,
-    submit_by: Instant,
-    receive: impl FnOnce(&mut dyn BufRead) -> Option<T>,
-) -> Result<Option<T>, Code> {
-    exchange_for(child, request, submit_by, HOST_TIMEOUT, receive)
-}
-
-pub(super) fn exchange_for<T>(
-    child: &mut Child,
-    request: &impl Serialize,
-    submit_by: Instant,
-    reply_timeout: Duration,
-    receive: impl FnOnce(&mut dyn BufRead) -> Option<T>,
-) -> Result<Option<T>, Code> {
-    let tx = child.stdin.as_ref().ok_or(Code::Unavailable)?;
-    let writable = ready(tx, PollFlags::OUT, submit_by);
-    if Instant::now() >= submit_by {
-        return Err(Code::Timeout);
-    }
-    writable.map_err(|_| Code::Unavailable)?;
-    // Drain a submitted request even if the wait expires, so its reply and clock stay in sync.
-    let deadline = Instant::now() + reply_timeout;
-    let mut tx = child.stdin.take().ok_or(Code::Unavailable)?;
-    let rx = child.stdout.take().ok_or(Code::Unavailable)?;
-    // One writer, with a frame bounded to Linux PIPE_BUF. Retire both ends on any
-    // uncertain reply so a delayed response cannot acknowledge the next request.
-    if write_frame(&mut tx, request, 4096).is_err() {
-        return Ok(None);
-    }
-    let mut reader = BufReader::new(Timed(rx, deadline));
-    let Some(answer) = receive(&mut reader) else {
-        return Ok(None);
-    };
-    if !reader.buffer().is_empty() || Instant::now() >= deadline {
-        return Ok(None);
-    }
-    child.stdin = Some(tx);
-    child.stdout = Some(reader.into_inner().0);
-    Ok(Some(answer))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use kylver_protocol::ipc::{OverviewSnapshot, WindowSummary};
-    use std::os::unix::net::UnixStream;
     use std::process::{Command as Process, Stdio};
 
     fn keys(events: Value) -> Result<Vec<Tap>, Code> {
         let cmd = decode(&json!({"ref":"w1","request_id":"input","events":events}))?;
-        taps(&cmd.operation.events)
+        legacy_taps(&cmd.operation.events)
     }
 
     #[test]
@@ -454,7 +495,6 @@ mod tests {
             ("unknown", Value::Null),
             ("timeout_ms", json!(200)),
             ("observation", json!({"depth":2})),
-            ("route", json!("compositor")),
             ("observe_after", json!("ui")),
             ("capture", json!("c1")),
         ] {
@@ -462,6 +502,17 @@ mod tests {
             bad[option] = value;
             assert!(decode(&bad).is_err(), "{bad}");
         }
+        let mut comp = args.clone();
+        comp["route"] = json!("compositor");
+        assert!(decode(&comp).is_ok(), "isolated allows compositor route");
+        assert!(
+            crate::session::decode(Environment::Offline, Op::InputPerform, &comp).is_err(),
+            "offline must reject compositor route"
+        );
+        assert!(
+            crate::session::decode(Environment::Live, Op::InputPerform, &comp).is_err(),
+            "live must reject compositor route"
+        );
         args["events"] = json!([]);
         assert!(decode(&args).is_err());
     }
@@ -545,46 +596,5 @@ mod tests {
                 Err(Code::Unavailable)
             ]
         );
-    }
-
-    #[test]
-    fn isolated_wait_drains_late_host_acknowledgement_before_retry() {
-        let mut child = Process::new("/bin/sh")
-            .args([
-                "-c",
-                r#"read -r req || exit 1
-                /usr/bin/sleep 0.1
-                echo '{"status":"advanced","virtual_ms":16}'
-                read -r req || exit 2
-                echo '{"status":"sampled","frame_id":42}'"#,
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .expect("mock host");
-        let read = |reader: &mut dyn BufRead| read_frame::<Value>(reader, 128).ok().flatten();
-        let deadline = Instant::now() + Duration::from_millis(50);
-        let advance = exchange_until(&mut child, &json!({"advance_ms":16}), deadline, read);
-        assert!(Instant::now() >= deadline);
-        let sample = exchange(&mut child, &json!({"sample":7}), read);
-        drop(child.stdin.take());
-        let status = child.wait().expect("mock status");
-        assert_eq!(
-            advance,
-            Ok(Some(json!({"status":"advanced","virtual_ms":16})))
-        );
-        assert_eq!(sample, Ok(Some(json!({"status":"sampled","frame_id":42}))));
-        assert!(status.success());
-    }
-
-    #[test]
-    fn incomplete_reply_stops_at_the_deadline() {
-        let (rx, mut tx) = UnixStream::pair().expect("test socket pair");
-        std::io::Write::write_all(&mut tx, b"{").expect("partial response");
-        let mut reader = BufReader::new(Timed(rx, Instant::now() + Duration::from_millis(10)));
-        assert!(matches!(
-            read_frame::<Answer>(&mut reader,128),
-            Err(kylver_protocol::automation::FrameError::Io(err)) if err.kind()==io::ErrorKind::TimedOut
-        ));
     }
 }

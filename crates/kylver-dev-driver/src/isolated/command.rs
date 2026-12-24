@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+use super::app::DialogChain;
 use super::*;
 use kylver_core::{MAX_OVERVIEW_FILTER_CHARS, WorkspaceKey};
 use kylver_protocol::automation::command::{After, Command, DesktopAction, Mutation, WindowAction};
@@ -44,24 +45,33 @@ impl Isolated {
         cmd: &Mutation<T>,
         run: impl FnOnce(&mut Self, &CompositorSnapshot, &T, bool) -> Result<Delivery, Code>,
     ) -> Response {
-        match cmd.observe_after {
-            After::None => {}
-            After::Desktop => self.require("inspect")?,
-            _ => return Err(Code::Unsupported),
-        }
+        self.validate_observe_after(&cmd.observe_after)?;
         let before = self.snapshot()?;
         let dry_run = cmd.dry_run || self.dry_run;
         if let Delivery::Unknown = run(self, &before, &cmd.operation, dry_run)? {
             return Ok(json!({"request_id":cmd.request_id,"status":"unknown"}));
         }
-        let mut result = json!({"request_id":cmd.request_id,"status":if dry_run{"rehearsed"}else{"accepted"},"delivered":!dry_run});
+        let status = if dry_run { "rehearsed" } else { "accepted" };
+        let mut result = json!({"request_id":cmd.request_id,"status":status,"delivered":!dry_run});
         if cmd.observe_after == After::Desktop {
-            match self.snapshot().and_then(|s| self.observation(&s)) {
-                Ok(observation) => result["observation"] = observation,
-                Err(code) => result["observation_error"] = json!({"code":code}),
-            }
+            self.attach_observation(&mut result);
         }
         Ok(result)
+    }
+
+    fn validate_observe_after(&self, observe_after: &After) -> Result<(), Code> {
+        match observe_after {
+            After::None => Ok(()),
+            After::Desktop => self.require("inspect"),
+            _ => Err(Code::Unsupported),
+        }
+    }
+
+    fn attach_observation(&mut self, result: &mut Value) {
+        match self.snapshot().and_then(|s| self.observation(&s)) {
+            Ok(observation) => result["observation"] = observation,
+            Err(code) => result["observation_error"] = json!({"code":code}),
+        }
     }
 
     fn send_control(&mut self, request: &ControlRequest, dry_run: bool) -> Result<Delivery, Code> {
@@ -81,13 +91,127 @@ impl Isolated {
         cmd: &DesktopAction,
         dry_run: bool,
     ) -> Result<Delivery, Code> {
-        if self
-            .check_group(s, Instant::now() + Duration::from_secs(2))?
-            .is_some()
+        if s.locked {
+            return Err(Code::SessionLocked);
+        }
+        if s.blocking_modal.is_some()
+            || self
+                .check_group(s, Instant::now() + Duration::from_secs(2))?
+                .is_some()
         {
             return Err(Code::Blocked);
         }
         self.send_control(&self.desktop_command(s, cmd)?, dry_run)
+    }
+}
+
+fn target_window_ref(cmd: &WindowAction) -> &str {
+    use WindowAction::*;
+    match cmd {
+        Focus { window }
+        | Close { window }
+        | ToggleFloat { window }
+        | Stash { window }
+        | Unstash { window }
+        | MoveWorkspace { window, .. }
+        | MoveOutput { window, .. } => window,
+    }
+}
+
+fn is_modal_allowed_action(cmd: &WindowAction) -> bool {
+    matches!(cmd, WindowAction::Focus { .. } | WindowAction::Close { .. })
+}
+
+fn is_relocation(cmd: &WindowAction) -> bool {
+    matches!(
+        cmd,
+        WindowAction::MoveWorkspace { .. } | WindowAction::MoveOutput { .. }
+    )
+}
+
+fn check_blocking_modal(s: &CompositorSnapshot, id: u64, cmd: &WindowAction) -> Result<(), Code> {
+    let Some(modal) = &s.blocking_modal else {
+        return Ok(());
+    };
+    let is_modal = *modal == kylver_protocol::ipc::SceneTarget::Window { window_id: id };
+    if !is_modal || !is_modal_allowed_action(cmd) {
+        return Err(Code::Blocked);
+    }
+    Ok(())
+}
+
+fn require_stashed(stashed: bool, expected: bool) -> Result<(), Code> {
+    if stashed != expected {
+        return Err(Code::Blocked);
+    }
+    Ok(())
+}
+
+fn build_window_request(
+    window: &kylver_protocol::ipc::WindowSummary,
+    cmd: &WindowAction,
+) -> Result<ControlRequest, Code> {
+    use WindowAction::*;
+    let id = window.id;
+    Ok(match cmd {
+        Focus { .. } => {
+            require_stashed(window.stashed, false)?;
+            ControlRequest::WindowFocus { id }
+        }
+        ToggleFloat { .. } => ControlRequest::WindowToggleFloat { id: Some(id) },
+        Close { .. } => ControlRequest::WindowClose { id: Some(id) },
+        Stash { .. } => ControlRequest::StashWindow { id: Some(id) },
+        Unstash { .. } => {
+            require_stashed(window.stashed, true)?;
+            ControlRequest::UnstashWindow { id: Some(id) }
+        }
+        MoveWorkspace { .. } | MoveOutput { .. } => return Err(Code::Unsupported),
+    })
+}
+
+fn map_relocation_reply(reply: Option<Relocation>, dry_run: bool) -> Result<Delivery, Code> {
+    match reply {
+        Some(Relocation::Moved {}) => Ok(Delivery::Confirmed),
+        Some(Relocation::Blocked {}) => Err(Code::Blocked),
+        None if dry_run => Err(Code::Unavailable),
+        None => Ok(Delivery::Unknown),
+    }
+}
+
+struct RelocateArgs<'a> {
+    id: u64,
+    cmd: &'a WindowAction,
+    dry_run: bool,
+    deadline: Instant,
+}
+
+struct WindowAccess<'a> {
+    id: u64,
+    cmd: &'a WindowAction,
+    dialog: Option<&'a DialogChain>,
+    deadline: Instant,
+}
+
+impl Isolated {
+    fn can_relocate(&self, id: u64) -> bool {
+        self.timing == Timing::Virtual && self.apps.is_empty() && self.fixtures.contains(&id)
+    }
+
+    fn validate_app_window(
+        &mut self,
+        s: &CompositorSnapshot,
+        access: &WindowAccess<'_>,
+    ) -> Result<(), Code> {
+        if self.apps.len() <= 1 || self.fixtures.contains(&access.id) {
+            return Ok(());
+        }
+        self.bound_application(s, access.id, access.dialog, access.deadline)?;
+        if access.dialog.is_some_and(|d| d.leaf == access.id)
+            && !is_modal_allowed_action(access.cmd)
+        {
+            return Err(Code::Blocked);
+        }
+        Ok(())
     }
 
     fn manage_window(
@@ -96,77 +220,75 @@ impl Isolated {
         cmd: &WindowAction,
         dry_run: bool,
     ) -> Result<Delivery, Code> {
-        use WindowAction::*;
+        if s.locked {
+            return Err(Code::SessionLocked);
+        }
         let deadline = Instant::now() + Duration::from_secs(2);
         let dialog = self.check_group(s, deadline)?;
-        let target = match cmd {
-            Focus { window }
-            | Close { window }
-            | ToggleFloat { window }
-            | Stash { window }
-            | Unstash { window }
-            | MoveWorkspace { window, .. }
-            | MoveOutput { window, .. } => window,
+        let id = self.refs.resolve_window(&self.id, target_window_ref(cmd))?;
+        check_blocking_modal(s, id, cmd)?;
+        let access = WindowAccess {
+            id,
+            cmd,
+            dialog: dialog.as_ref(),
+            deadline,
         };
-        let id = self.refs.resolve_window(&self.id, target)?;
-        if self.apps.len() > 1 && !self.fixtures.contains(&id) {
-            self.bound_application(s, id, dialog.as_ref(), deadline)?;
-            if dialog.is_some_and(|d| d.leaf == id) && !matches!(cmd, Focus { .. } | Close { .. }) {
-                return Err(Code::Blocked);
-            }
-        }
+        self.validate_app_window(s, &access)?;
         let window = s
             .windows
             .iter()
             .find(|w| w.id == id)
             .ok_or(Code::StaleTarget)?;
-        let request = match cmd {
-            Focus { .. } if window.stashed => return Err(Code::Blocked),
-            Focus { .. } => ControlRequest::WindowFocus { id },
-            ToggleFloat { .. } => ControlRequest::WindowToggleFloat { id: Some(id) },
-            Close { .. } => ControlRequest::WindowClose { id: Some(id) },
-            Stash { .. } => ControlRequest::StashWindow { id: Some(id) },
-            Unstash { .. } if !window.stashed => return Err(Code::Blocked),
-            Unstash { .. } => ControlRequest::UnstashWindow { id: Some(id) },
-            MoveWorkspace { .. } | MoveOutput { .. } => {
-                return self.relocate(s, id, cmd, dry_run, deadline);
-            }
-        };
+        if is_relocation(cmd) {
+            return self.relocate(
+                s,
+                RelocateArgs {
+                    id,
+                    cmd,
+                    dry_run,
+                    deadline,
+                },
+            );
+        }
+        let request = build_window_request(window, cmd)?;
         self.send_control(&request, dry_run)
+    }
+
+    fn relocation_destination(
+        &self,
+        s: &CompositorSnapshot,
+        cmd: &WindowAction,
+    ) -> Result<Value, Code> {
+        match cmd {
+            WindowAction::MoveWorkspace { workspace, .. } => {
+                Ok(json!({"workspace": valid_workspace(workspace.get())?}))
+            }
+            WindowAction::MoveOutput { output, .. } => {
+                Ok(json!({"output": self.topology.resolve(&self.id, output, &s.outputs)?}))
+            }
+            _ => Err(Code::InvalidArgument),
+        }
     }
 
     fn relocate(
         &mut self,
         s: &CompositorSnapshot,
-        id: u64,
-        cmd: &WindowAction,
-        dry_run: bool,
-        deadline: Instant,
+        args: RelocateArgs<'_>,
     ) -> Result<Delivery, Code> {
-        if self.timing != Timing::Virtual || !self.apps.is_empty() || !self.fixtures.contains(&id) {
+        if !self.can_relocate(args.id) {
             return Err(Code::Unsupported);
         }
-        let destination = match cmd {
-            WindowAction::MoveWorkspace { workspace, .. }
-                if workspace.get() <= WorkspaceKey::MAX_INDEX =>
-            {
-                json!({"workspace":workspace})
-            }
-            WindowAction::MoveOutput { output, .. } => {
-                json!({"output":self.topology.resolve(&self.id, output, &s.outputs)?})
-            }
-            _ => return Err(Code::InvalidArgument),
-        };
-        let request = json!({"relocate":id,"revision":s.structural_revision,"destination":destination,"dry_run":dry_run});
-        let reply = input::exchange_until(&mut self.child, &request, deadline, |reader| {
+        let destination = self.relocation_destination(s, args.cmd)?;
+        let request = json!({
+            "relocate": args.id,
+            "revision": s.structural_revision,
+            "destination": destination,
+            "dry_run": args.dry_run
+        });
+        let reply = input::exchange_until(&mut self.child, &request, args.deadline, |reader| {
             read_frame::<Relocation>(reader, 128).ok().flatten()
         })?;
-        match reply {
-            Some(Relocation::Moved {}) => Ok(Delivery::Confirmed),
-            Some(Relocation::Blocked {}) => Err(Code::Blocked),
-            None if dry_run => Err(Code::Unavailable),
-            None => Ok(Delivery::Unknown),
-        }
+        map_relocation_reply(reply, args.dry_run)
     }
 
     fn desktop_command(
@@ -176,27 +298,16 @@ impl Isolated {
     ) -> Result<ControlRequest, Code> {
         let resolve = |target: &str| self.topology.resolve(&self.id, target, &s.outputs);
         Ok(match cmd {
-            DesktopAction::SetLayout { layout, output } => {
-                if !matches!(
-                    layout.as_str(),
-                    "master" | "scroll" | "dwindle" | "floating"
-                ) {
-                    return Err(Code::InvalidArgument);
-                }
-                ControlRequest::LayoutSet {
-                    id: layout.clone(),
-                    output: Some(resolve(output)?),
-                }
-            }
+            DesktopAction::SetLayout { layout, output } => ControlRequest::LayoutSet {
+                id: valid_layout(layout)?,
+                output: Some(resolve(output)?),
+            },
             DesktopAction::CycleLayout { output } => ControlRequest::LayoutCycle {
                 output: Some(resolve(output)?),
             },
             DesktopAction::SwitchWorkspace { workspace, output } => {
-                if workspace.get() > WorkspaceKey::MAX_INDEX {
-                    return Err(Code::InvalidArgument);
-                }
                 ControlRequest::SwitchWorkspace {
-                    id: workspace.get(),
+                    id: valid_workspace(workspace.get())?,
                     output: Some(resolve(output)?),
                 }
             }
@@ -207,35 +318,67 @@ impl Isolated {
     }
 }
 
+fn valid_layout(layout: &str) -> Result<String, Code> {
+    if !matches!(layout, "master" | "scroll" | "dwindle" | "floating") {
+        return Err(Code::InvalidArgument);
+    }
+    Ok(layout.to_owned())
+}
+
+fn valid_workspace(workspace: u32) -> Result<u32, Code> {
+    if workspace > WorkspaceKey::MAX_INDEX {
+        return Err(Code::InvalidArgument);
+    }
+    Ok(workspace)
+}
+
+fn valid_overview_filter(filter: &str) -> bool {
+    !filter.starts_with(char::is_whitespace)
+        && !filter.chars().any(char::is_control)
+        && filter.chars().count() <= MAX_OVERVIEW_FILTER_CHARS
+}
+
+fn parse_direction(direction: &str) -> Result<Direction, Code> {
+    const DIRECTIONS: [(&str, Direction); 4] = [
+        ("left", Direction::Left),
+        ("right", Direction::Right),
+        ("up", Direction::Up),
+        ("down", Direction::Down),
+    ];
+    DIRECTIONS
+        .iter()
+        .find(|(name, _)| *name == direction)
+        .map(|(_, dir)| *dir)
+        .ok_or(Code::InvalidArgument)
+}
+
+fn overview_filter_action(filter: &str) -> Result<OverviewAction, Code> {
+    if !valid_overview_filter(filter) {
+        return Err(Code::InvalidArgument);
+    }
+    Ok(OverviewAction::SetFilter {
+        query: filter.to_owned(),
+    })
+}
+
+fn require_overview_active(s: &CompositorSnapshot) -> Result<(), Code> {
+    if !s.overview.as_ref().is_some_and(|o| o.active) {
+        return Err(Code::Blocked);
+    }
+    Ok(())
+}
+
 fn overview_command(s: &CompositorSnapshot, cmd: &DesktopAction) -> Result<OverviewAction, Code> {
     let action = match cmd {
         DesktopAction::OverviewOpen {} => return Ok(OverviewAction::Open),
         DesktopAction::OverviewClose {} => return Ok(OverviewAction::Close { confirm: false }),
         DesktopAction::OverviewToggle {} => return Ok(OverviewAction::Toggle),
-        DesktopAction::OverviewFilter { filter } => {
-            if filter.starts_with(char::is_whitespace)
-                || filter.chars().any(char::is_control)
-                || filter.chars().count() > MAX_OVERVIEW_FILTER_CHARS
-            {
-                return Err(Code::InvalidArgument);
-            }
-            OverviewAction::SetFilter {
-                query: filter.clone(),
-            }
-        }
+        DesktopAction::OverviewFilter { filter } => overview_filter_action(filter)?,
         DesktopAction::OverviewMove { direction } => OverviewAction::MoveSelection {
-            direction: match direction.as_str() {
-                "left" => Direction::Left,
-                "right" => Direction::Right,
-                "up" => Direction::Up,
-                "down" => Direction::Down,
-                _ => return Err(Code::InvalidArgument),
-            },
+            direction: parse_direction(direction)?,
         },
         _ => return Err(Code::Unsupported),
     };
-    if !s.overview.as_ref().is_some_and(|o| o.active) {
-        return Err(Code::Blocked);
-    }
+    require_overview_active(s)?;
     Ok(action)
 }

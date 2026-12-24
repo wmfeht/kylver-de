@@ -389,3 +389,48 @@ fn nested_snap_rejects_nulls_duplicate_keys_and_unsupported_fields() {
         assert!(format!("{err:#}").contains("bad-snap:2"), "{bad}: {err:#}");
     }
 }
+
+#[test]
+fn expect_error_allows_stale_aliases_only_for_stale_target() {
+    let close = r#"{"window":{"ref":"one","action":"close"}}"#;
+    let connect = r#"{"fault":{"hotplug_output":true}}"#;
+    let bind_aux = r#"{"remember":{"output":1},"as":"aux"}"#;
+    let unplug = r#"{"fault":{"hotplug_output":false}}"#;
+
+    for code in ["blocked", "session_locked"] {
+        let closed_win = format!(
+            "{close}\n{{\"window\":{{\"ref\":\"one\",\"action\":\"focus\"}},\"expect_error\":\"{code}\"}}"
+        );
+        assert!(suite(&closed_win).is_err(), "accepted {closed_win}");
+
+        let stale_out_desktop = format!(
+            "{connect}\n{bind_aux}\n{unplug}\n{{\"desktop\":{{\"action\":\"switch_workspace\",\"output\":\"aux\",\"workspace\":2}},\"expect_error\":\"{code}\"}}"
+        );
+        assert!(
+            suite(&stale_out_desktop).is_err(),
+            "accepted {stale_out_desktop}"
+        );
+
+        let stale_out_move = format!(
+            "{connect}\n{bind_aux}\n{unplug}\n{{\"window\":{{\"ref\":\"one\",\"action\":\"move_output\",\"output\":\"aux\"}},\"expect_error\":\"{code}\"}}"
+        );
+        assert!(suite(&stale_out_move).is_err(), "accepted {stale_out_move}");
+    }
+
+    let ok_stale_win = format!(
+        "{close}\n{{\"window\":{{\"ref\":\"one\",\"action\":\"focus\"}},\"expect_error\":\"stale_target\"}}"
+    );
+    suite(&ok_stale_win).expect("stale_target allows closed window alias");
+
+    let ok_stale_out = format!(
+        "{connect}\n{bind_aux}\n{unplug}\n{{\"desktop\":{{\"action\":\"switch_workspace\",\"output\":\"aux\",\"workspace\":2}},\"expect_error\":\"stale_target\"}}\n{{\"window\":{{\"ref\":\"one\",\"action\":\"move_output\",\"output\":\"aux\"}},\"expect_error\":\"stale_target\"}}"
+    );
+    suite(&ok_stale_out).expect("stale_target allows disconnected output alias");
+
+    let blocked_close = concat!(
+        r#"{"window":{"ref":"one","action":"close"},"expect_error":"blocked"}"#,
+        "\n",
+        r#"{"window":{"ref":"one","action":"focus"}}"#
+    );
+    suite(blocked_close).expect("expected-error close must not retire live window alias");
+}

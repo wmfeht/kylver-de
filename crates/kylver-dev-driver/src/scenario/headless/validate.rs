@@ -7,7 +7,8 @@ use kylver_core::{MAX_OVERVIEW_FILTER_CHARS, WorkspaceKey};
 use kylver_protocol::automation::{Limits, command::DesktopAction};
 
 use super::{
-    Backend, OutputCheck, Predicate, Selector, Step, Window, WindowAction, WindowCheck, valid_id,
+    Backend, Fault, OutputCheck, Predicate, Selector, Step, Window, WindowAction, WindowCheck,
+    valid_id,
 };
 use crate::isolated::output::Topology;
 use crate::scenario::snap;
@@ -28,6 +29,13 @@ pub(super) struct Preflight {
     closed: HashSet<u8>,
     mutations: usize,
     topology: Topology,
+}
+
+struct OverviewSpec<'a> {
+    active: bool,
+    filter: Option<&'a str>,
+    visible: Option<&'a [String]>,
+    selected: Option<&'a str>,
 }
 
 impl Preflight {
@@ -51,29 +59,28 @@ impl Preflight {
     pub(super) fn step(&mut self, step: &Step, clients: u8, virtual_only: bool) -> Result<()> {
         match step {
             Step::Remember { remember, alias } => self.bind(remember, alias, clients)?,
-            Step::Window { window } => {
-                self.window_action(window, virtual_only)?;
+            Step::Window {
+                window,
+                expect_error,
+            } => {
+                if let Some(code) = expect_error {
+                    check_error_code(code)?;
+                }
+                self.window_action(window, virtual_only, expect_error.as_deref())?;
                 self.mutations += 1;
             }
-            Step::Desktop { desktop } => {
-                self.desktop(desktop)?;
+            Step::Desktop {
+                desktop,
+                expect_error,
+            } => {
+                if let Some(code) = expect_error {
+                    check_error_code(code)?;
+                }
+                let allow_stale = expect_error.as_deref() == Some("stale_target");
+                self.desktop(desktop, allow_stale)?;
                 self.mutations += 1;
             }
-            Step::Fault { fault } => {
-                ensure!(
-                    self.backend == Backend::Headless,
-                    "output hotplug requires headless backend"
-                );
-                ensure!(virtual_only, "output hotplug requires virtual timing");
-                ensure!(
-                    !self.multi_output_variant,
-                    "output hotplug is unsupported with multi-output variants"
-                );
-                self.topology = self
-                    .topology
-                    .change(fault.hotplug_output)
-                    .ok_or_else(|| anyhow::anyhow!("invalid or excessive output transitions"))?;
-            }
+            Step::Fault { fault } => self.fault(fault, virtual_only)?,
             Step::Settle { settle } => ensure!(
                 (1..=Limits::default().max_wait_ms).contains(&settle.timeout_ms),
                 "invalid settlement deadline"
@@ -148,9 +155,25 @@ impl Preflight {
         }
     }
 
-    fn window_action(&mut self, window: &Window, virtual_only: bool) -> Result<()> {
+    fn check_output_alias(&self, alias: &str, allow_stale: bool) -> Result<()> {
+        if allow_stale {
+            self.bound_output(alias)
+        } else {
+            self.current_output(alias)
+        }
+    }
+
+    fn window_action(
+        &mut self,
+        window: &Window,
+        virtual_only: bool,
+        expect_error: Option<&str>,
+    ) -> Result<()> {
+        let allow_stale = expect_error == Some("stale_target");
         let id = self.window(&window.target)?;
-        ensure!(!self.closed.contains(&id), "closed window alias");
+        if !allow_stale {
+            ensure!(!self.closed.contains(&id), "closed window alias");
+        }
         match &window.action {
             WindowAction::MoveWorkspace { workspace } => {
                 ensure!(virtual_only, "window moves require virtual timing");
@@ -158,12 +181,13 @@ impl Preflight {
             }
             WindowAction::MoveOutput { output } => {
                 ensure!(virtual_only, "window moves require virtual timing");
-                self.current_output(output)?;
+                self.check_output_alias(output, allow_stale)?;
             }
-            WindowAction::Close {} => {
+            WindowAction::Close {} if expect_error.is_none() => {
                 self.closed.insert(id);
             }
-            WindowAction::Focus {}
+            WindowAction::Close {}
+            | WindowAction::Focus {}
             | WindowAction::ToggleFloat {}
             | WindowAction::Stash {}
             | WindowAction::Unstash {} => {}
@@ -171,17 +195,19 @@ impl Preflight {
         Ok(())
     }
 
-    fn desktop(&self, action: &DesktopAction) -> Result<()> {
+    fn desktop(&self, action: &DesktopAction, allow_stale: bool) -> Result<()> {
         match action {
             DesktopAction::SwitchWorkspace { output, workspace } => {
-                self.current_output(output)?;
+                self.check_output_alias(output, allow_stale)?;
                 check_workspace(workspace.get())?;
             }
             DesktopAction::SetLayout { output, layout } => {
-                self.current_output(output)?;
+                self.check_output_alias(output, allow_stale)?;
                 check_layout(layout)?;
             }
-            DesktopAction::CycleLayout { output } => self.current_output(output)?,
+            DesktopAction::CycleLayout { output } => {
+                self.check_output_alias(output, allow_stale)?;
+            }
             DesktopAction::OverviewOpen {}
             | DesktopAction::OverviewClose {}
             | DesktopAction::OverviewToggle {} => {}
@@ -195,6 +221,76 @@ impl Preflight {
         Ok(())
     }
 
+    fn fault(&mut self, fault: &Fault, virtual_only: bool) -> Result<()> {
+        let label = if matches!(fault, Fault::Hotplug { .. }) {
+            "output hotplug"
+        } else {
+            "fault injection"
+        };
+        ensure!(
+            self.backend == Backend::Headless,
+            "{label} requires headless backend"
+        );
+        ensure!(virtual_only, "{label} requires virtual timing");
+        match fault {
+            Fault::Hotplug { hotplug_output } => {
+                ensure!(
+                    !self.multi_output_variant,
+                    "output hotplug is unsupported with multi-output variants"
+                );
+                self.topology = self
+                    .topology
+                    .change(*hotplug_output)
+                    .ok_or_else(|| anyhow::anyhow!("invalid or excessive output transitions"))?;
+            }
+            Fault::SetModal { set_modal, parent } => {
+                let dialog_id = self.window(set_modal)?;
+                let parent_id = self.window(parent)?;
+                ensure!(dialog_id != parent_id, "modal cannot parent itself");
+                ensure!(
+                    !self.closed.contains(&dialog_id) && !self.closed.contains(&parent_id),
+                    "closed window alias"
+                );
+            }
+            Fault::SetLocked { .. } => {}
+        }
+        Ok(())
+    }
+
+    fn bound_output(&self, alias: &str) -> Result<()> {
+        ensure!(
+            matches!(
+                self.aliases.get(alias),
+                Some(Binding::Output(_) | Binding::StaticOutput(_))
+            ),
+            "unresolved output alias"
+        );
+        Ok(())
+    }
+
+    fn check_overview(&self, spec: OverviewSpec<'_>) -> Result<()> {
+        if let Some(filter) = spec.filter {
+            check_filter(filter)?;
+        }
+        ensure!(
+            spec.active
+                || (spec.filter.is_none() && spec.visible.is_none() && spec.selected.is_none()),
+            "closed overview has no properties"
+        );
+        self.overview_windows(spec.visible, spec.selected)
+    }
+
+    fn check_blocking_modal(&self, active: bool, target: Option<&str>) -> Result<()> {
+        ensure!(
+            active || target.is_none(),
+            "inactive blocking modal has no target"
+        );
+        if let Some(alias) = target {
+            self.window(alias)?;
+        }
+        Ok(())
+    }
+
     fn predicate(&self, predicate: &Predicate) -> Result<()> {
         match predicate {
             Predicate::Window(check) => {
@@ -202,16 +298,13 @@ impl Preflight {
                 if let Some(alias) = &check.output {
                     self.current_output(alias)?;
                 }
+                if let Some(parent) = &check.modal_parent {
+                    self.window(parent)?;
+                }
                 check.validate()?;
             }
             Predicate::Output(check) => {
-                ensure!(
-                    matches!(
-                        self.aliases.get(&check.target),
-                        Some(Binding::Output(_) | Binding::StaticOutput(_))
-                    ),
-                    "unresolved output alias"
-                );
+                self.bound_output(&check.target)?;
                 check.validate()?;
             }
             Predicate::Overview {
@@ -219,15 +312,14 @@ impl Preflight {
                 filter,
                 visible,
                 selected,
-            } => {
-                if let Some(filter) = filter {
-                    check_filter(filter)?;
-                }
-                ensure!(
-                    *active || (filter.is_none() && visible.is_none() && selected.is_none()),
-                    "closed overview has no properties"
-                );
-                self.overview_windows(visible.as_deref(), selected.as_deref())?;
+            } => self.check_overview(OverviewSpec {
+                active: *active,
+                filter: filter.as_deref(),
+                visible: visible.as_deref(),
+                selected: selected.as_deref(),
+            })?,
+            Predicate::BlockingModal { active, target } => {
+                self.check_blocking_modal(*active, target.as_deref())?;
             }
             Predicate::TiledNonoverlap(_) | Predicate::Settled(_) => {}
         }
@@ -276,14 +368,55 @@ fn check_filter(filter: &str) -> Result<()> {
     Ok(())
 }
 
+fn check_error_code(code: &str) -> Result<()> {
+    ensure!(
+        matches!(
+            code,
+            "blocked"
+                | "stale_target"
+                | "stale_frame"
+                | "session_locked"
+                | "unsupported"
+                | "invalid_argument"
+                | "denied"
+                | "interrupted"
+                | "timeout"
+        ),
+        "unknown expected error code `{code}`"
+    );
+    Ok(())
+}
+
+fn check_insets(insets: [i32; 4], label: &str) -> Result<()> {
+    ensure!(insets.iter().all(|&v| v >= 0), "negative {label} insets");
+    Ok(())
+}
+
+fn check_rect(rect: [i32; 4], label: &str) -> Result<()> {
+    ensure!(rect[2] > 0 && rect[3] > 0, "invalid {label}");
+    Ok(())
+}
+
 impl WindowCheck {
-    fn has_properties(&self) -> bool {
+    fn has_state_properties(&self) -> bool {
         self.focused.is_some()
             || self.floating.is_some()
             || self.stashed.is_some()
-            || self.bounds_match.is_some()
             || self.workspace.is_some()
             || self.output.is_some()
+            || self.modal_parent.is_some()
+    }
+
+    fn has_geometry_properties(&self) -> bool {
+        self.bounds_match.is_some()
+            || self.decoration_insets.is_some()
+            || self.content_bounds_logical.is_some()
+            || self.content_insets_consistent.is_some()
+            || self.hit_target_in_content.is_some()
+    }
+
+    fn has_properties(&self) -> bool {
+        self.has_state_properties() || self.has_geometry_properties()
     }
 
     fn validate(&self) -> Result<()> {
@@ -300,6 +433,12 @@ impl WindowCheck {
             self.focused != Some(true) || self.stashed != Some(true),
             "stashed windows cannot be focused"
         );
+        if let Some(insets) = self.decoration_insets {
+            check_insets(insets, "decoration")?;
+        }
+        if let Some(rect) = self.content_bounds_logical {
+            check_rect(rect, "content bounds")?;
+        }
         self.workspace.map_or(Ok(()), check_workspace)
     }
 }
@@ -311,6 +450,9 @@ impl OutputCheck {
             || self.scale_120.is_some()
             || self.transform.is_some()
             || self.bounds_logical.is_some()
+            || self.exclusive_zones.is_some()
+            || self.usable_bounds_logical.is_some()
+            || self.usable_insets_consistent.is_some()
     }
 
     fn validate_geometry(&self) -> Result<()> {
@@ -320,8 +462,14 @@ impl OutputCheck {
         if let Some(transform) = self.transform {
             ensure!(transform <= 3, "invalid output transform");
         }
-        if let Some([_, _, width, height]) = self.bounds_logical {
-            ensure!(width > 0 && height > 0, "invalid output bounds");
+        if let Some(bounds) = self.bounds_logical {
+            check_rect(bounds, "output bounds")?;
+        }
+        if let Some(insets) = self.exclusive_zones {
+            check_insets(insets, "exclusive zone")?;
+        }
+        if let Some(usable) = self.usable_bounds_logical {
+            check_rect(usable, "usable bounds")?;
         }
         Ok(())
     }

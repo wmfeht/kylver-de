@@ -1,0 +1,30 @@
+{"version":1,"scenario":"replacement-surface-faults","host":"isolated","backend":"headless"}
+{"remember":{"output":0},"as":"primary"}
+{"remember":{"window":{"app_id":"org.kylver.Fixture1"}},"as":"one"}
+{"remember":{"window":{"app_id":"org.kylver.Fixture2"}},"as":"two"}
+{"fault":{"hotplug_output":true}}
+{"settle":{"timeout_ms":5000}}
+{"remember":{"output":1},"as":"original"}
+{"expect":{"output":{"ref":"original","workspace":1,"usable_insets_consistent":true}},"message":"Connected secondary output exposes consistent usable bounds"}
+{"fault":{"hotplug_output":false}}
+{"settle":{"timeout_ms":5000}}
+{"expect":{"output":{"ref":"original","absent":true}},"message":"Disconnected secondary output retires its reference"}
+{"desktop":{"action":"switch_workspace","output":"original","workspace":2},"expect_error":"stale_target"}
+{"window":{"ref":"one","action":"move_output","output":"original"},"expect_error":"stale_target"}
+{"fault":{"hotplug_output":true}}
+{"settle":{"timeout_ms":5000}}
+{"remember":{"output":1},"as":"replacement"}
+{"expect":{"output":{"ref":"original","absent":true}},"message":"Previous secondary reference stays retired after reconnect"}
+{"expect":{"output":{"ref":"replacement","layout":"master","usable_insets_consistent":true}},"message":"Replacement secondary output is active with consistent usable bounds"}
+{"desktop":{"action":"switch_workspace","output":"original","workspace":2},"expect_error":"stale_target"}
+{"window":{"ref":"one","action":"move_output","output":"original"},"expect_error":"stale_target"}
+{"window":{"ref":"one","action":"move_output","output":"replacement"}}
+{"settle":{"timeout_ms":5000}}
+{"expect":{"window":{"ref":"one","output":"replacement","bounds_match":true,"content_insets_consistent":true,"hit_target_in_content":true}},"message":"Window moves onto replacement output with valid content bounds and hit target"}
+{"window":{"ref":"two","action":"close"}}
+{"settle":{"timeout_ms":5000}}
+{"expect":{"window":{"ref":"two","absent":true}},"message":"Closed window is removed"}
+{"window":{"ref":"two","action":"focus"},"expect_error":"stale_target"}
+{"window":{"ref":"one","action":"move_output","output":"primary"}}
+{"settle":{"timeout_ms":5000}}
+{"expect":{"window":{"ref":"one","output":"primary","bounds_match":true,"content_insets_consistent":true,"hit_target_in_content":true}},"message":"Window returns to primary output with valid content bounds and hit target"}

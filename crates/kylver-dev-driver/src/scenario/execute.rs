@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, ensure};
 use image::RgbaImage;
 use kylver_protocol::automation::{
-    HelloRequest, Operation, VERSION, command::DesktopAction, geometry::Transform,
+    ErrorCode as Code, HelloRequest, Operation, VERSION, command::DesktopAction,
+    geometry::Transform,
 };
 use serde_json::{Value, json};
 
@@ -18,6 +19,24 @@ use crate::isolated::Isolated;
 use crate::isolated::private_host::{
     ParentDisplay, PrivateHost, PrivateHostConfig, backend_max_strength, check_require_strength,
 };
+
+#[derive(Debug)]
+struct Refused(Code);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "refused ({})", code_name(self.0))
+    }
+}
+
+impl std::error::Error for Refused {}
+
+fn code_name(code: Code) -> String {
+    serde_json::to_value(code)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_else(|| format!("{code:?}").to_lowercase())
+}
 
 fn ensure_backend_supported(run: &Run) -> Result<()> {
     if run.backend == Backend::Headless
@@ -73,11 +92,23 @@ fn run_headless(run: &Run) -> Result<()> {
                     return host
                         .hotplug_output(connected)
                         .map(|()| Value::Null)
-                        .map_err(|code| anyhow::anyhow!("output hotplug refused ({code:?})"));
+                        .map_err(|code| anyhow::Error::new(Refused(code)));
+                }
+                Request::SetModal { dialog, parent } => {
+                    return host
+                        .set_window_modal_ref(&dialog, &parent)
+                        .map(|()| Value::Null)
+                        .map_err(|code| anyhow::Error::new(Refused(code)));
+                }
+                Request::SetLocked(locked) => {
+                    return host
+                        .set_session_locked(locked)
+                        .map(|()| Value::Null)
+                        .map_err(|code| anyhow::Error::new(Refused(code)));
                 }
             };
             check_require_strength(&args, ceiling)
-                .map_err(|code| anyhow::anyhow!("{op:?} strength refused ({code:?})"))?;
+                .map_err(|code| anyhow::Error::new(Refused(code)))?;
             match (op, deadline) {
                 (Operation::DesktopSnapshot, Some(end)) => host.observation_before(end),
                 (Operation::UiWait, Some(end)) => {
@@ -85,7 +116,7 @@ fn run_headless(run: &Run) -> Result<()> {
                 }
                 _ => host.route(op, args),
             }
-            .map_err(|code| anyhow::anyhow!("{op:?} refused ({code:?})"))
+            .map_err(|code| anyhow::Error::new(Refused(code)))
         },
         capture: |_| anyhow::bail!("snap is rejected on backend \"headless\""),
     };
@@ -124,7 +155,9 @@ struct NestedBackend {
 impl StepHost for NestedBackend {
     fn request(&mut self, req: Request) -> Result<Value> {
         match req {
-            Request::Hotplug(_) => anyhow::bail!("output hotplug requires headless backend"),
+            Request::Hotplug(_) | Request::SetModal { .. } | Request::SetLocked(_) => {
+                anyhow::bail!("fault injection requires headless backend")
+            }
             Request::Command(op, args, _) => {
                 check_require_strength(&args, self.ceiling)
                     .map_err(|code| anyhow::anyhow!("{op:?} strength refused ({code:?})"))?;
@@ -191,6 +224,8 @@ fn quarter_turn_transform(turns: u8) -> Transform {
 pub(crate) enum Request {
     Command(Operation, Value, Option<Instant>),
     Hotplug(bool),
+    SetModal { dialog: String, parent: String },
+    SetLocked(bool),
 }
 
 struct ExecState {
@@ -264,45 +299,77 @@ fn snapshot(host: &mut dyn StepHost, deadline: Option<Instant>) -> Result<Scene>
     ))?)?)
 }
 
+fn dispatch_window(
+    host: &mut dyn StepHost,
+    state: &mut ExecState,
+    window: &super::headless::Window,
+    meta: ManageCtx<'_>,
+) -> Result<()> {
+    let target = state.bindings.get(&window.target)?;
+    let mut args = serde_json::to_value(&window.action)?;
+    args["window"] = json!(target);
+    if let WindowAction::MoveOutput { output } = &window.action {
+        args["output"] = json!(state.bindings.get(output)?);
+    }
+    let expect_error = meta.expect_error;
+    manage(host, meta, args)?;
+    if expect_error.is_none() && matches!(window.action, WindowAction::Close {}) {
+        state.closing.push(target.to_owned());
+    }
+    Ok(())
+}
+
+fn dispatch_desktop(
+    host: &mut dyn StepHost,
+    bindings: &Bindings,
+    desktop: &DesktopAction,
+    meta: ManageCtx<'_>,
+) -> Result<()> {
+    let mut args = serde_json::to_value(desktop)?;
+    if let DesktopAction::SwitchWorkspace { output, .. }
+    | DesktopAction::SetLayout { output, .. }
+    | DesktopAction::CycleLayout { output } = desktop
+    {
+        args["output"] = json!(bindings.get(output)?);
+    }
+    manage(host, meta, args)
+}
+
 fn dispatch(
     host: &mut dyn StepHost,
     state: &mut ExecState,
     ctx: &DispatchContext<'_>,
     step: &Step,
 ) -> Result<()> {
-    let line = ctx.line;
     match step {
         Step::Remember { remember, alias } => {
             state
                 .bindings
                 .remember(&snapshot(host, None)?, remember, alias)
         }
-        Step::Window { window } => {
-            let target = state.bindings.get(&window.target)?;
-            let mut args = serde_json::to_value(&window.action)?;
-            args["window"] = json!(target);
-            if let WindowAction::MoveOutput { output } = &window.action {
-                args["output"] = json!(state.bindings.get(output)?);
-            }
-            manage(host, Operation::WindowManage, line, args)?;
-            if matches!(window.action, WindowAction::Close {}) {
-                state.closing.push(target.to_owned());
-            }
-            Ok(())
+        Step::Window {
+            window,
+            expect_error,
+        } => {
+            let meta = ManageCtx {
+                op: Operation::WindowManage,
+                line: ctx.line,
+                expect_error: expect_error.as_deref(),
+            };
+            dispatch_window(host, state, window, meta)
         }
-        Step::Desktop { desktop } => {
-            let mut args = serde_json::to_value(desktop)?;
-            if let DesktopAction::SwitchWorkspace { output, .. }
-            | DesktopAction::SetLayout { output, .. }
-            | DesktopAction::CycleLayout { output } = desktop
-            {
-                args["output"] = json!(state.bindings.get(output)?);
-            }
-            manage(host, Operation::DesktopManage, line, args)
+        Step::Desktop {
+            desktop,
+            expect_error,
+        } => {
+            let meta = ManageCtx {
+                op: Operation::DesktopManage,
+                line: ctx.line,
+                expect_error: expect_error.as_deref(),
+            };
+            dispatch_desktop(host, &state.bindings, desktop, meta)
         }
-        Step::Fault { fault } => host
-            .request(Request::Hotplug(fault.hotplug_output))
-            .map(|_| ()),
+        Step::Fault { fault } => dispatch_fault(host, &state.bindings, fault),
         Step::Settle { settle } => {
             settle_scene(host, &state.closing, settle.timeout_ms)?;
             state.closing.clear();
@@ -461,14 +528,63 @@ fn settle_scene(host: &mut dyn StepHost, closing: &[String], timeout_ms: u64) ->
     Ok(())
 }
 
-fn manage(host: &mut dyn StepHost, op: Operation, line: usize, mut args: Value) -> Result<()> {
-    args["request_id"] = json!(format!("line-{line}"));
-    let result = host.request(Request::Command(op, args, None))?;
-    ensure!(
-        result["status"] == "accepted" && result["delivered"] == true,
-        "{op:?} delivery unconfirmed"
-    );
-    Ok(())
+fn dispatch_fault(
+    host: &mut dyn StepHost,
+    bindings: &Bindings,
+    fault: &super::headless::Fault,
+) -> Result<()> {
+    let req = match fault {
+        super::headless::Fault::Hotplug { hotplug_output } => Request::Hotplug(*hotplug_output),
+        super::headless::Fault::SetModal { set_modal, parent } => Request::SetModal {
+            dialog: bindings.get(set_modal)?.to_owned(),
+            parent: bindings.get(parent)?.to_owned(),
+        },
+        super::headless::Fault::SetLocked { set_locked } => Request::SetLocked(*set_locked),
+    };
+    host.request(req).map(|_| ())
+}
+
+struct ManageCtx<'a> {
+    op: Operation,
+    line: usize,
+    expect_error: Option<&'a str>,
+}
+
+fn manage(host: &mut dyn StepHost, meta: ManageCtx<'_>, mut args: Value) -> Result<()> {
+    args["request_id"] = json!(format!("line-{}", meta.line));
+    match host.request(Request::Command(meta.op, args, None)) {
+        Ok(result) => {
+            if let Some(expected) = meta.expect_error {
+                anyhow::bail!(
+                    "{:?} unexpectedly succeeded (expected error `{expected}`)",
+                    meta.op
+                );
+            }
+            ensure!(
+                result["status"] == "accepted" && result["delivered"] == true,
+                "{:?} delivery unconfirmed",
+                meta.op
+            );
+            Ok(())
+        }
+        Err(error) => {
+            let Some(expected) = meta.expect_error else {
+                return Err(error);
+            };
+            let actual = error
+                .downcast_ref::<Refused>()
+                .map(|r| code_name(r.0))
+                .with_context(|| {
+                    format!("{:?} failed with unexpected error: {error:#}", meta.op)
+                })?;
+            ensure!(
+                actual == expected,
+                "{:?} returned error `{actual}` (expected `{expected}`)",
+                meta.op
+            );
+            Ok(())
+        }
+    }
 }
 
 #[cfg(test)]
@@ -482,7 +598,9 @@ mod tests {
     ) -> Result<()> {
         run_steps(run, |request| match request {
             Request::Command(op, args, deadline) => route(op, args, deadline),
-            Request::Hotplug(_) => panic!("unexpected hotplug"),
+            Request::Hotplug(_) | Request::SetModal { .. } | Request::SetLocked(_) => {
+                panic!("unexpected fault")
+            }
         })
     }
 
@@ -659,5 +777,86 @@ mod tests {
                 "{key}"
             );
         }
+    }
+
+    #[test]
+    fn inset_usable_hit_target_and_modal_predicates_match_exact_geometry() {
+        let rich_scene = json!({
+            "outputs":[{
+                "ref":"o1","active_workspace":1,"active_layout":"kylver.master",
+                "bounds_logical":[0,0,1440,900],"scale_120":120,"transform":0,
+                "exclusive_zones":[32,0,0,0],"usable_bounds_logical":[0,32,1440,868]
+            }],
+            "windows":[
+                {
+                    "ref":"w1","app_id":"org.kylver.Fixture1","workspace":1,"output":"o1","focused":false,
+                    "stashed":false,"floating":false,"settling":false,
+                    "desired_bounds_logical":[0,32,720,868],"visual_bounds_logical":[0,32,720,868],
+                    "decoration_insets":[28,2,2,2],"content_bounds_logical":[2,60,716,838],
+                    "modal_parent":null
+                },
+                {
+                    "ref":"w2","app_id":"org.kylver.Fixture2","workspace":1,"output":"o1","focused":true,
+                    "stashed":false,"floating":true,"settling":false,
+                    "desired_bounds_logical":[200,150,400,300],"visual_bounds_logical":[200,150,400,300],
+                    "decoration_insets":[28,2,2,2],"content_bounds_logical":[202,178,396,270],
+                    "modal_parent":"w1"
+                }
+            ],
+            "blocking_modal":{"ref":"w2","protected":false},
+            "overview":false,"settling":false
+        });
+        let run = scenario(
+            r#"{"remember":{"output":0},"as":"screen"}
+{"remember":{"window":{"app_id":"org.kylver.Fixture1"}},"as":"parent"}
+{"remember":{"window":{"app_id":"org.kylver.Fixture2"}},"as":"dialog"}
+{"expect":{"output":{"ref":"screen","exclusive_zones":[32,0,0,0],"usable_bounds_logical":[0,32,1440,868],"usable_insets_consistent":true}},"message":"usable"}
+{"expect":{"window":{"ref":"parent","decoration_insets":[28,2,2,2],"content_bounds_logical":[2,60,716,838],"content_insets_consistent":true,"hit_target_in_content":true}},"message":"parent geometry"}
+{"expect":{"window":{"ref":"dialog","modal_parent":"parent","hit_target_in_content":true}},"message":"dialog parent"}
+{"expect":{"blocking_modal":{"active":true,"ref":"dialog"}},"message":"blocking modal"}"#,
+        );
+        commands(&run, |_, _, _| Ok(rich_scene.clone())).expect("geometry and modal predicates");
+
+        let mut bad_usable = rich_scene.clone();
+        bad_usable["outputs"][0]["usable_bounds_logical"] = json!([0, 0, 1440, 900]);
+        assert!(commands(&run, |_, _, _| Ok(bad_usable.clone())).is_err());
+
+        let mut bad_content = rich_scene.clone();
+        bad_content["windows"][0]["content_bounds_logical"] = json!([0, 32, 720, 868]);
+        assert!(commands(&run, |_, _, _| Ok(bad_content.clone())).is_err());
+
+        let mut outside_usable = rich_scene.clone();
+        outside_usable["windows"][0]["content_bounds_logical"] = json!([2, 0, 716, 20]);
+        assert!(commands(&run, |_, _, _| Ok(outside_usable.clone())).is_err());
+    }
+
+    #[test]
+    fn expect_error_verifies_refusal_code_and_fails_on_unexpected_success() {
+        let run = scenario(
+            r#"{"remember":{"window":{"app_id":"org.kylver.Fixture1"}},"as":"one"}
+{"window":{"ref":"one","action":"focus"},"expect_error":"blocked"}"#,
+        );
+        commands(&run, |op, _, _| match op {
+            Operation::DesktopSnapshot => Ok(scene()),
+            Operation::WindowManage => Err(anyhow::Error::new(Refused(Code::Blocked))),
+            _ => panic!("unexpected {op:?}"),
+        })
+        .expect("matching refusal");
+
+        let wrong = commands(&run, |op, _, _| match op {
+            Operation::DesktopSnapshot => Ok(scene()),
+            Operation::WindowManage => Err(anyhow::Error::new(Refused(Code::StaleTarget))),
+            _ => panic!("unexpected {op:?}"),
+        })
+        .expect_err("wrong error code");
+        assert!(wrong.to_string().contains("expected `blocked`"), "{wrong}");
+
+        let ok = commands(&run, |op, _, _| match op {
+            Operation::DesktopSnapshot => Ok(scene()),
+            Operation::WindowManage => Ok(json!({"status":"accepted","delivered":true})),
+            _ => panic!("unexpected {op:?}"),
+        })
+        .expect_err("unexpected success");
+        assert!(ok.to_string().contains("unexpectedly succeeded"), "{ok}");
     }
 }

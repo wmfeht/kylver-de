@@ -122,9 +122,13 @@ pub enum Step {
     },
     Window {
         window: Window,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expect_error: Option<String>,
     },
     Desktop {
         desktop: DesktopAction,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expect_error: Option<String>,
     },
     Fault {
         fault: Fault,
@@ -171,9 +175,11 @@ pub enum WindowAction {
 }
 
 #[derive(Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct Fault {
-    pub hotplug_output: bool,
+#[serde(untagged, deny_unknown_fields)]
+pub enum Fault {
+    Hotplug { hotplug_output: bool },
+    SetModal { set_modal: String, parent: String },
+    SetLocked { set_locked: bool },
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -195,6 +201,16 @@ pub struct WindowCheck {
     pub workspace: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decoration_insets: Option<[i32; 4]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_bounds_logical: Option<[i32; 4]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_insets_consistent: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hit_target_in_content: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub modal_parent: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -214,6 +230,12 @@ pub struct OutputCheck {
     pub transform: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bounds_logical: Option<[i32; 4]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exclusive_zones: Option<[i32; 4]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usable_bounds_logical: Option<[i32; 4]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usable_insets_consistent: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -235,6 +257,11 @@ pub enum Predicate {
         visible: Option<Vec<String>>,
         #[serde(skip_serializing_if = "Option::is_none")]
         selected: Option<String>,
+    },
+    BlockingModal {
+        active: bool,
+        #[serde(rename = "ref", skip_serializing_if = "Option::is_none")]
+        target: Option<String>,
     },
     TiledNonoverlap(bool),
     Settled(bool),
@@ -315,7 +342,11 @@ fn named_fields(value: &Value) -> bool {
             "variants" | "outputs" => field
                 .as_array()
                 .is_some_and(|list| list.iter().all(named_fields)),
-            "bounds_logical" => field
+            "bounds_logical"
+            | "decoration_insets"
+            | "content_bounds_logical"
+            | "exclusive_zones"
+            | "usable_bounds_logical" => field
                 .as_array()
                 .is_some_and(|v| v.iter().all(Value::is_i64)),
             "size" => field

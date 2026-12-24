@@ -65,8 +65,10 @@ fn stop(child: &mut Child) -> Result<()> {
     let reply = input::exchange_for(
         child,
         &json!({"stop_recording": true}),
-        Instant::now() + Duration::from_millis(250),
-        SHUTDOWN_TIMEOUT,
+        input::ExchangeWindow {
+            submit_by: Instant::now() + Duration::from_millis(250),
+            reply_timeout: SHUTDOWN_TIMEOUT,
+        },
         receive,
     );
     let Ok(Some(Reply::Recorded { frames })) = reply else {
