@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU32;
 
 use kylver_protocol::automation::command::{Mode, Strategy};
@@ -337,6 +337,9 @@ fn annotate_inner(
     let total_candidates = projected.len();
     let (selected_ids, next_cursor) = match explicit_order {
         Some(order) => {
+            if has_duplicate_id(order) {
+                return Err(ErrorCode::InvalidArgument);
+            }
             let limit = request.limit.clamp(1, MAX_MARKS_LIMIT);
             (order.iter().copied().take(limit).collect(), None)
         }
@@ -411,7 +414,13 @@ fn render_selected(
     };
     let placed = place_marks(&mut layout, &inputs)?;
 
-    layout.extend(&mut canvas);
+    if layout.rendered_size() != content_size_px && !layout.extend(&mut canvas) {
+        return Err(ErrorCode::Internal);
+    }
+    let rendered_size_px = canvas.size_px();
+    if rendered_size_px != layout.rendered_size() {
+        return Err(ErrorCode::Internal);
+    }
     for (target_bounds, tag) in placed.drawn_tags {
         outline(&mut canvas, target_bounds);
         tag.draw(&mut canvas);
@@ -420,7 +429,7 @@ fn render_selected(
     Ok(AnnotatedCapture {
         binding,
         content_size_px,
-        rendered_size_px: canvas.size_px(),
+        rendered_size_px,
         png,
         frame: canvas,
         marks: placed.marks,
@@ -430,14 +439,38 @@ fn render_selected(
     })
 }
 
+fn has_duplicate_id(ids: &[u32]) -> bool {
+    let mut seen = HashSet::with_capacity(ids.len());
+    ids.iter().any(|&id| !seen.insert(id))
+}
+
+fn place_tag(
+    layout: &mut Layout,
+    bounds_px: Rect,
+    mark_num: NonZeroU32,
+    draw_labels: bool,
+) -> (Option<Rect>, Option<Rect>, Option<(Rect, Tag)>) {
+    if !draw_labels {
+        return (None, None, None);
+    }
+    match layout.place(bounds_px, mark_num.get() as usize) {
+        Some(tag) => (Some(tag.bounds), Some(tag.leader), Some((bounds_px, tag))),
+        None => (None, None, None),
+    }
+}
+
 fn place_marks(
     layout: &mut Layout,
     inputs: &PlacementInputs<'_>,
 ) -> Result<PlacedMarks, ErrorCode> {
     let mut marks = Vec::with_capacity(inputs.selected_ids.len());
+    let mut seen = HashSet::with_capacity(inputs.selected_ids.len());
     let mut drawn_tags = Vec::new();
     let mut unplaced_count = 0usize;
     for (index, &candidate_id) in inputs.selected_ids.iter().enumerate() {
+        if !seen.insert(candidate_id) {
+            return Err(ErrorCode::InvalidArgument);
+        }
         let Some(&entry) = inputs.by_id.get(&candidate_id) else {
             return Err(ErrorCode::InvalidArgument);
         };
@@ -445,21 +478,13 @@ fn place_marks(
             .ok()
             .and_then(NonZeroU32::new)
             .ok_or(ErrorCode::Unavailable)?;
-        let (tag_bounds_px, leader_bounds_px) = if inputs.draw_labels {
-            match layout.place(entry.bounds_px, mark_num.get() as usize) {
-                Some(tag) => {
-                    let pair = (Some(tag.bounds), Some(tag.leader));
-                    drawn_tags.push((entry.bounds_px, tag));
-                    pair
-                }
-                None => {
-                    unplaced_count += 1;
-                    (None, None)
-                }
-            }
-        } else {
-            (None, None)
-        };
+        let (tag_bounds_px, leader_bounds_px, drawn) =
+            place_tag(layout, entry.bounds_px, mark_num, inputs.draw_labels);
+        if let Some(item) = drawn {
+            drawn_tags.push(item);
+        } else if inputs.draw_labels {
+            unplaced_count += 1;
+        }
         marks.push(EmittedMark {
             mark: mark_num,
             candidate_id,

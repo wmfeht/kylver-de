@@ -424,3 +424,99 @@ fn zoom_binds_parent_capture_and_supersedes_on_second_capture() {
         ErrorCode::StaleCapture
     );
 }
+
+#[test]
+fn readback_protection_blocks_even_when_before_and_after_are_clear() {
+    let base = sample_state(7, 1, 180, 0);
+    let bounds = [10, 10, 150, 90];
+    let cases = [
+        ProtectionState {
+            protected: true,
+            ..ProtectionState::default()
+        },
+        ProtectionState {
+            locked: true,
+            ..ProtectionState::default()
+        },
+        ProtectionState {
+            modal_replaced: true,
+            ..ProtectionState::default()
+        },
+    ];
+    for protection in cases {
+        let now = Instant::now();
+        let mut grants = Grants::new(caller(), now + TTL * 2).expect("grants");
+        let mut registry = CaptureRegistry::new();
+        approve(&mut grants, capture_access("surf-a", 7), 1, now);
+        let spec = CaptureSpec {
+            surface: "surf-a",
+            generation: 7,
+            region_px: None,
+            before: base,
+        };
+        let mut ctx = AuthContext {
+            grants: &mut grants,
+            caller: &caller(),
+            registry: &mut registry,
+            now,
+        };
+        let err = ctx
+            .execute_capture(
+                &spec,
+                || {
+                    Ok(Readback {
+                        frame: sample_output(200, 150, bounds),
+                        surface_bounds_px: bounds,
+                        state: SnapshotState { protection, ..base },
+                    })
+                },
+                || base,
+            )
+            .expect_err("blocked readback must fail");
+        assert_eq!(err, ErrorCode::Blocked);
+        assert!(registry.active_for_surface("surf-a").is_none());
+    }
+}
+
+#[test]
+fn zoom_of_zoom_is_rejected_without_consuming_grant_use() {
+    let now = Instant::now();
+    let mut grants = Grants::new(caller(), now + TTL * 2).expect("grants");
+    let mut registry = CaptureRegistry::new();
+    approve(&mut grants, capture_access("surf-a", 7), 3, now);
+    let mut ctx = AuthContext {
+        grants: &mut grants,
+        caller: &caller(),
+        registry: &mut registry,
+        now,
+    };
+
+    let state = sample_state(7, 1, 180, 0);
+    let bounds = [10, 20, 150, 90];
+    let parent = capture_frame(&mut ctx, state, bounds);
+    let zoom_spec = ZoomSpec {
+        parent_capture_id: &parent.capture_id,
+        surface: "surf-a",
+        generation: 7,
+        region_px: [20, 10, 40, 30],
+        before: state,
+    };
+    let zoomed = ctx.execute_zoom(&zoom_spec, || state).expect("first zoom");
+    let nested_spec = ZoomSpec {
+        parent_capture_id: &zoomed.capture_id,
+        region_px: [5, 5, 10, 10],
+        ..zoom_spec.clone()
+    };
+    assert_eq!(
+        ctx.execute_zoom(&nested_spec, || state)
+            .expect_err("zoom of zoom must fail"),
+        ErrorCode::InvalidArgument
+    );
+    let second_zoom = ctx
+        .execute_zoom(&zoom_spec, || state)
+        .expect("grant use preserved after rejected zoom of zoom");
+    assert_eq!(
+        second_zoom.parent.as_deref(),
+        Some(parent.capture_id.as_str())
+    );
+}

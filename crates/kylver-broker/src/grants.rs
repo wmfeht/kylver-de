@@ -257,6 +257,31 @@ impl Grants {
         Ok(())
     }
 
+    fn ensure_grant(
+        &mut self,
+        (caller, now): (&Caller, Instant),
+        missing: ErrorCode,
+        predicate: impl Fn(&Grant) -> bool,
+    ) -> Result<(), ErrorCode> {
+        self.check(caller, now)?;
+        self.active
+            .iter()
+            .any(predicate)
+            .then_some(())
+            .ok_or(missing)
+    }
+
+    pub fn has_active(
+        &mut self,
+        caller: &Caller,
+        access: &Access,
+        now: Instant,
+    ) -> Result<(), ErrorCode> {
+        self.ensure_grant((caller, now), ErrorCode::Denied, |grant| {
+            grant.access == *access && grant.remaining > 0
+        })
+    }
+
     pub fn acquire(
         &mut self,
         caller: &Caller,
@@ -280,15 +305,8 @@ impl Grants {
         permit: Permit,
         now: Instant,
     ) -> Result<(), ErrorCode> {
-        self.check(caller, now)?;
-        if self
-            .active
-            .iter()
-            .any(|grant| grant.access == *access && grant.owns(&permit.0))
-        {
-            Ok(())
-        } else {
-            Err(ErrorCode::Revoked)
-        }
+        self.ensure_grant((caller, now), ErrorCode::Revoked, |grant| {
+            grant.access == *access && grant.owns(&permit.0)
+        })
     }
 }

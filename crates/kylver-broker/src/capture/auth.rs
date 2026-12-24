@@ -255,6 +255,7 @@ impl AuthContext<'_> {
     ) -> Result<CapturedFrame, ErrorCode> {
         self.preflight_spec(access, &permit, spec)?;
         let shot = readback()?;
+        shot.state.protection.check()?;
         let expected_size = spec.before.geometry.displayed_pixel_size()?;
         if [shot.surface_bounds_px[2], shot.surface_bounds_px[3]] != expected_size
             || !spec.before.matches(&shot.state)
@@ -312,7 +313,7 @@ impl AuthContext<'_> {
         revalidate: impl FnOnce() -> SnapshotState,
     ) -> Result<CapturedFrame, ErrorCode> {
         let access = capture_access(spec.surface, spec.generation);
-        let permit = authorize_capture(self.grants, self.caller, &access, self.now)?;
+        self.grants.has_active(self.caller, &access, self.now)?;
         spec.before.protection.check()?;
         spec.before.geometry.validate()?;
         let parent = self
@@ -323,6 +324,9 @@ impl AuthContext<'_> {
         if parent.surface != spec.surface || parent.identity.generation != spec.generation {
             return Err(ErrorCode::StaleCapture);
         }
+        if parent.parent.is_some() {
+            return Err(ErrorCode::InvalidArgument);
+        }
         let parent_state = SnapshotState {
             identity: parent.identity,
             geometry: parent.geometry,
@@ -331,6 +335,7 @@ impl AuthContext<'_> {
         if !parent_state.matches(&spec.before) {
             return Err(ErrorCode::StaleFrame);
         }
+        let permit = authorize_capture(self.grants, self.caller, &access, self.now)?;
         let cropped = crop_rgba(&parent.native_frame, spec.region_px)?;
         let after = revalidate();
         revalidate_capture(&parent_state, &after, &permit, self.now)?;

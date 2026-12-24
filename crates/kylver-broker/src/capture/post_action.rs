@@ -56,6 +56,9 @@ pub fn execute_with_screenshot(
     deliver: impl FnOnce(&Plan, &mut Grants) -> Result<(Status, bool), DeliveryError>,
     capture_io: impl FnOnce(&ObservationPlan) -> Result<CaptureReadback, ErrorCode>,
 ) -> Result<Reply, ErrorCode> {
+    if !matches!(req.after, After::None | After::Screenshot) {
+        return Err(ErrorCode::Unsupported);
+    }
     let mut permit_slot: Option<Permit> = None;
     let obs_plan = mutations::preflight_observation(
         ObservationRequest {

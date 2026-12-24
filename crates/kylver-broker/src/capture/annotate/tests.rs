@@ -354,3 +354,60 @@ fn second_capture_supersedes_prior_marks() {
             .is_ok()
     );
 }
+
+#[test]
+fn annotate_with_order_rejects_duplicate_candidate_ids() {
+    let capture = simple_capture("c1", [320, 180], 10);
+    let candidates = vec![
+        button(1, "Save", [20.0, 24.0, 70.0, 28.0], true),
+        button(2, "Cancel", [110.0, 24.0, 70.0, 28.0], true),
+    ];
+    let err = annotate_with_order(
+        &capture,
+        &candidates,
+        &AnnotationRequest::default(),
+        &[1, 1],
+    )
+    .expect_err("duplicate ids must fail");
+    assert_eq!(err, ErrorCode::InvalidArgument);
+
+    let err_beyond_limit = annotate_with_order(
+        &capture,
+        &candidates,
+        &AnnotationRequest {
+            limit: 1,
+            ..AnnotationRequest::default()
+        },
+        &[1, 1],
+    )
+    .expect_err("duplicate ids beyond limit must fail");
+    assert_eq!(err_beyond_limit, ErrorCode::InvalidArgument);
+
+    let dup_candidates = vec![
+        button(1, "Save", [20.0, 24.0, 70.0, 28.0], true),
+        button(1, "Save Copy", [110.0, 24.0, 70.0, 28.0], true),
+    ];
+    let err_dup_cand = annotate_capture(&capture, &dup_candidates, &AnnotationRequest::default())
+        .expect_err("duplicate candidate ids must fail");
+    assert_eq!(err_dup_cand, ErrorCode::InvalidArgument);
+}
+
+#[test]
+fn bar_edge_extension_matches_rendered_size() {
+    let capture = simple_capture("c-bar", [240, 60], 1);
+    let candidates = vec![button(1, "Menu", [20.0, 16.0, 60.0, 28.0], true)];
+    let annotated = annotate_capture(
+        &capture,
+        &candidates,
+        &AnnotationRequest {
+            bar_edge: Some(BarEdge::Bottom),
+            ..AnnotationRequest::default()
+        },
+    )
+    .expect("bar edge annotation");
+    assert_eq!(annotated.rendered_size_px, annotated.frame.size_px());
+    assert!(annotated.rendered_size_px[1] > annotated.content_size_px[1]);
+    let tag_bounds = annotated.marks[0].tag_bounds_px.expect("tag bounds");
+    assert!(tag_bounds[0] + tag_bounds[2] <= annotated.rendered_size_px[0]);
+    assert!(tag_bounds[1] + tag_bounds[3] <= annotated.rendered_size_px[1]);
+}

@@ -427,3 +427,120 @@ fn compares_raw_deterministic_and_adaptive_on_synthetic_and_browser_fixtures() {
         (1.0, 0, 0)
     );
 }
+
+#[test]
+fn adaptive_rejects_mismatched_surface_and_generation() {
+    let now = Instant::now();
+    let capture = sample_capture();
+    let mut mismatched_capture = capture.clone();
+    mismatched_capture.identity.generation = 99;
+    let binding = MarkBinding::from_capture(&capture);
+    let candidates = vec![cand(1, Some("Submit"), NameStatus::Ok, (10.0, true))];
+    let projected = project_candidates(&capture, &candidates);
+    let config = enabled_config(false);
+    let (mut grants, cap_permit) = setup_grants(now, false);
+    approve(&mut grants, adaptive_access("surf-other", 4), 1, now);
+    approve(&mut grants, adaptive_access("surf-1", 99), 1, now);
+    let ranker = StubRanker::new(Some(Ranking {
+        choices: vec![Choice {
+            id: 1,
+            suggested_label: None,
+        }],
+    }));
+    let mut ctx = AdaptiveContext {
+        config: &config,
+        ranker: Some(&ranker),
+        grants: &mut grants,
+        caller: &caller(),
+        now,
+    };
+
+    let cases = [
+        ("surf-other", 4, &capture),
+        ("surf-1", 99, &capture),
+        ("surf-1", 99, &mismatched_capture),
+    ];
+    for (surface, generation, frame) in cases {
+        let req = AdaptiveRequest {
+            surface,
+            generation,
+            max_marks: 1,
+            intent: None,
+            send_crop: false,
+            capture_permit: &cap_permit,
+            expected_binding: &binding,
+            capture: frame,
+            projected: &projected,
+            ground_truth: &[1],
+        };
+        let outcome = rank_adaptive(&mut ctx, &req, || {
+            (ProtectionState::default(), binding.clone())
+        });
+        assert!(!outcome.used_adaptive && !outcome.disclosed);
+        assert_eq!(outcome.fallback, Some(FallbackReason::FrameInvalidated));
+        assert_eq!(ranker.calls.get(), 0);
+    }
+}
+
+#[test]
+fn adaptive_falls_back_when_ranker_exceeds_permit_ttl() {
+    let now = Instant::now();
+    let capture = sample_capture();
+    let binding = MarkBinding::from_capture(&capture);
+    let candidates = vec![cand(1, Some("Alpha"), NameStatus::Ok, (10.0, true))];
+    let projected = project_candidates(&capture, &candidates);
+    let config = enabled_config(false);
+    let mut grants = Grants::new(caller(), now + TTL).expect("grants");
+    approve(&mut grants, capture_access("surf-1", 4), 1, now);
+    let short_consent = grants
+        .request(
+            &caller(),
+            adaptive_access("surf-1", 4),
+            1,
+            now + Duration::from_millis(20),
+            now,
+        )
+        .expect("short consent");
+    grants
+        .resolve(&caller(), short_consent, true, now)
+        .expect("approve");
+    let cap_permit = grants
+        .acquire(&caller(), &capture_access("surf-1", 4), now)
+        .expect("cap permit");
+    let ranker = StubRanker {
+        calls: Cell::new(0),
+        last_request: RefCell::new(None),
+        response: Some(Ranking {
+            choices: vec![Choice {
+                id: 1,
+                suggested_label: None,
+            }],
+        }),
+        on_call: Some(Box::new(|| std::thread::sleep(Duration::from_millis(40)))),
+    };
+    let req = AdaptiveRequest {
+        surface: "surf-1",
+        generation: 4,
+        max_marks: 1,
+        intent: None,
+        send_crop: false,
+        capture_permit: &cap_permit,
+        expected_binding: &binding,
+        capture: &capture,
+        projected: &projected,
+        ground_truth: &[1],
+    };
+    let mut ctx = AdaptiveContext {
+        config: &config,
+        ranker: Some(&ranker),
+        grants: &mut grants,
+        caller: &caller(),
+        now,
+    };
+    let outcome = rank_adaptive(&mut ctx, &req, || {
+        (ProtectionState::default(), binding.clone())
+    });
+    assert!(!outcome.used_adaptive);
+    assert!(outcome.disclosed);
+    assert_eq!(outcome.fallback, Some(FallbackReason::PostRankInvalidated));
+}

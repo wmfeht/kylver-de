@@ -236,3 +236,63 @@ fn post_mutation_screenshot_succeeds_on_original_target() {
     assert_eq!(reply.fields["observation"]["image"]["delivery"], "handle");
     assert_eq!(images.handle_count(), 1);
 }
+
+#[test]
+fn non_screenshot_after_modes_are_rejected_before_preflight_and_delivery() {
+    let now = Instant::now();
+    let inspect = Access {
+        capability: Capability::Inspect,
+        target: Target::Surface("surf-orig".into()),
+        generation: 7,
+    };
+    let mut grants = Grants::new(caller(), now + TTL * 2).expect("grants");
+    approve(&mut grants, capture_access("surf-orig", 7), 1, now);
+    approve(&mut grants, inspect.clone(), 1, now);
+    let mut history = History::new();
+    let mut registry = CaptureRegistry::new();
+    let mut images = ImageStore::new();
+    let deliveries = Cell::new(0);
+
+    for (idx, after) in [After::Ui, After::Desktop].into_iter().enumerate() {
+        let req_id = format!("m-unsupported-{idx}");
+        let mut ctx = PostActionContext {
+            grants: &mut grants,
+            caller: &caller(),
+            history: &mut history,
+            registry: &mut registry,
+            images: &mut images,
+            now,
+            deadline: now + TTL,
+        };
+        let req = PostActionRequest {
+            mutation_key: key(&req_id),
+            mutation_capability: Capability::SemanticAct,
+            target: Target::Surface("surf-orig".into()),
+            generation: 7,
+            target_ref: Some("b1".into()),
+            dry_run: false,
+            after,
+            region_px: None,
+            delivery: Delivery::Handle,
+        };
+        let err = execute_with_screenshot(
+            &mut ctx,
+            &req,
+            |_, _| {
+                deliveries.set(deliveries.get() + 1);
+                Ok((Status::Applied, true))
+            },
+            |_| panic!("must not capture"),
+        )
+        .expect_err("non-screenshot after must be unsupported");
+        assert_eq!(err, ErrorCode::Unsupported);
+    }
+    assert_eq!(deliveries.get(), 0);
+    assert_eq!(images.handle_count(), 0);
+    assert!(
+        grants
+            .acquire(&caller(), &capture_access("surf-orig", 7), now)
+            .is_ok()
+    );
+    assert!(grants.acquire(&caller(), &inspect, now).is_ok());
+}

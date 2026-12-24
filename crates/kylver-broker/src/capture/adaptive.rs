@@ -227,7 +227,10 @@ fn capture_is_current(
     req: &AdaptiveRequest<'_>,
     current: &MarkBinding,
 ) -> bool {
-    !req.capture_permit.cancellation().cancelled(ctx.now)
+    req.capture.surface == req.surface
+        && req.capture.identity.generation == req.generation
+        && req.expected_binding.surface_generation == req.generation
+        && !req.capture_permit.cancellation().cancelled(ctx.now)
         && binding_matches_capture(req.expected_binding, req.capture)
         && binding_matches_state(req.expected_binding, current)
 }
@@ -259,15 +262,15 @@ fn preflight_adaptive<'a>(
 fn postflight_valid(
     ctx: &mut AdaptiveContext<'_>,
     req: &AdaptiveRequest<'_>,
-    (access, permit): (&Access, Permit),
+    (access, permit, post_now): (&Access, Permit, Instant),
     state: &(ProtectionState, MarkBinding),
 ) -> bool {
     let frame_ok = !state.0.is_blocked() && binding_matches_state(req.expected_binding, &state.1);
-    let permits_ok = !req.capture_permit.cancellation().cancelled(ctx.now)
-        && !permit.cancellation().cancelled(ctx.now)
+    let permits_ok = !req.capture_permit.cancellation().cancelled(post_now)
+        && !permit.cancellation().cancelled(post_now)
         && ctx
             .grants
-            .finish(ctx.caller, access, permit, ctx.now)
+            .finish(ctx.caller, access, permit, post_now)
             .is_ok();
     frame_ok && permits_ok
 }
@@ -295,13 +298,17 @@ pub fn rank_adaptive(
         .unwrap_or(0);
     let started = Instant::now();
     let returned = ranker.rank(&decisions_req);
+    let elapsed = started.elapsed();
     let meta = MetricsMeta {
         turns: 1,
-        latency_ms: started.elapsed().as_millis() as u64,
+        latency_ms: elapsed.as_millis() as u64,
         payload_bytes,
     };
     let post_state = check_state();
-    if !postflight_valid(ctx, req, (&access, decision_permit), &post_state) {
+    let Some(post_now) = ctx.now.checked_add(elapsed) else {
+        return fallback_outcome(req, FallbackReason::PostRankInvalidated, true, meta);
+    };
+    if !postflight_valid(ctx, req, (&access, decision_permit, post_now), &post_state) {
         return fallback_outcome(req, FallbackReason::PostRankInvalidated, true, meta);
     }
     let Some(ranking) = returned else {
