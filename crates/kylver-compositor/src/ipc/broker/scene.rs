@@ -5,7 +5,7 @@ mod activity;
 #[cfg(debug_assertions)]
 mod consent;
 mod observation;
-#[cfg(debug_assertions)]
+mod output;
 mod window;
 
 use std::io::{self, Read, Write};
@@ -104,8 +104,8 @@ impl Lease {
 #[serde(untagged)]
 enum Request {
     Panel(InspectPanel),
-    #[cfg(debug_assertions)]
     Window(kylver_protocol::ipc::broker::scene::InspectWindow),
+    Output(kylver_protocol::ipc::broker::scene::InspectOutput),
     Observe(ObservePanel),
     #[cfg(debug_assertions)]
     Activity(kylver_protocol::ipc::broker::scene::ShowActivity),
@@ -117,8 +117,8 @@ impl Request {
     fn version(&self) -> u32 {
         match self {
             Self::Panel(request) => request.version,
-            #[cfg(debug_assertions)]
             Self::Window(request) => request.version,
+            Self::Output(request) => request.version,
             Self::Observe(request) => request.observe.version,
             #[cfg(debug_assertions)]
             Self::Activity(request) => request.version,
@@ -278,10 +278,9 @@ pub(super) struct Channel {
     pending: Vec<Pending>,
     lease: Option<Lease>,
     watch: Option<Watch>,
-    #[cfg(debug_assertions)]
     window: Option<window::Lease>,
-    #[cfg(debug_assertions)]
     stop_hover: Option<window::StopHover>,
+    output: Option<output::Lease>,
     #[cfg(debug_assertions)]
     drill_deadline: Option<Instant>,
     #[cfg(debug_assertions)]
@@ -351,6 +350,38 @@ impl Channel {
         self.cancel(state)
     }
 
+    fn cancel_scene_targets(&mut self) -> bool {
+        if self.stop_hover.take().is_some() {
+            return true;
+        }
+        if let Some(mut window) = self.window.take() {
+            window.revoke();
+            return true;
+        }
+        if let Some(mut output) = self.output.take() {
+            output.revoke();
+            return true;
+        }
+        false
+    }
+
+    #[cfg(debug_assertions)]
+    fn cancel_demos(&mut self) -> bool {
+        if let Some(mut consent) = self.consent.take() {
+            consent.revoke();
+            return true;
+        }
+        if let Some(mut activity) = self.activity.take() {
+            activity.revoke();
+            return true;
+        }
+        if self.drill_deadline.take().is_some() {
+            tracing::info!("STOP badge drill cancelled");
+            return true;
+        }
+        false
+    }
+
     pub(super) fn cancel(&mut self, state: &KylverState) -> bool {
         self.pending.clear();
         #[cfg(debug_assertions)]
@@ -371,28 +402,11 @@ impl Channel {
             }
             lease = Some(watch.lease);
         }
-        #[cfg(debug_assertions)]
-        {
-            if self.stop_hover.take().is_some() {
-                return true;
-            }
-            if let Some(mut window) = self.window.take() {
-                window.revoke();
-                return true;
-            }
-            if let Some(mut consent) = self.consent.take() {
-                consent.revoke();
-                return true;
-            }
-        }
-        #[cfg(debug_assertions)]
-        if let Some(mut activity) = self.activity.take() {
-            activity.revoke();
+        if self.cancel_scene_targets() {
             return true;
         }
         #[cfg(debug_assertions)]
-        if self.drill_deadline.take().is_some() {
-            tracing::info!("STOP badge drill cancelled");
+        if self.cancel_demos() {
             return true;
         }
         lease.is_some_and(|lease| lease.snapshot(state).is_some())
@@ -413,14 +427,14 @@ impl Channel {
 
     pub(super) fn shows_badge(&self) -> bool {
         #[cfg(debug_assertions)]
-        if self.window.is_some()
-            || self.drill_deadline.is_some()
-            || self.activity.is_some()
-            || self.consent_badge()
-        {
+        if self.drill_deadline.is_some() || self.activity.is_some() || self.consent_badge() {
             return true;
         }
-        self.lease.is_some() || self.watch.is_some()
+        self.lease.is_some()
+            || self.watch.is_some()
+            || self.window.is_some()
+            || self.output.is_some()
+            || self.stop_hover.is_some()
     }
 
     pub(super) fn needs_poll(&self) -> bool {
@@ -433,13 +447,13 @@ impl Channel {
 
     pub(super) fn active(&self) -> bool {
         #[cfg(debug_assertions)]
-        if self.window.as_ref().is_some_and(window::Lease::watching)
-            || self.activity.is_some()
-            || self.consent.is_some()
-        {
+        if self.activity.is_some() || self.consent.is_some() {
             return true;
         }
-        !self.pending.is_empty() || self.watch.is_some()
+        !self.pending.is_empty()
+            || self.watch.is_some()
+            || self.window.as_ref().is_some_and(window::Lease::watching)
+            || self.output.as_ref().is_some_and(output::Lease::watching)
     }
 
     pub(super) fn poll(
@@ -450,8 +464,8 @@ impl Channel {
     ) {
         #[cfg(debug_assertions)]
         self.activity.take_if(|a| !a.poll(state, executable));
-        #[cfg(debug_assertions)]
         self.poll_window(state, executable);
+        self.poll_output(state, executable);
         #[cfg(debug_assertions)]
         self.drill_deadline
             .take_if(|deadline| Instant::now() >= *deadline || state.capture_blocked());
@@ -484,10 +498,17 @@ impl Channel {
             }
             match request {
                 Request::Panel(scope) => self.inspect(state, pending.peer, scope, None),
-                #[cfg(debug_assertions)]
                 Request::Window(scope) => {
                     self.inspect_window(state, pending.peer, scope, executable)
                 }
+                Request::Output(scope) => self.inspect_output(
+                    state,
+                    output::OutputPeer {
+                        stream: pending.peer,
+                        scope,
+                    },
+                    executable,
+                ),
                 Request::Observe(request) => {
                     self.inspect(state, pending.peer, request.observe, Some(pending.deadline))
                 }

@@ -50,6 +50,12 @@ impl Drop for Endpoint {
     }
 }
 
+#[cfg(test)]
+pub(crate) enum BadgeSceneGrant {
+    Window(kylver_protocol::ipc::broker::scene::InspectWindow),
+    Output(kylver_protocol::ipc::broker::scene::InspectOutput),
+}
+
 #[derive(Default)]
 enum Escape {
     #[default]
@@ -64,7 +70,7 @@ struct Keyboard {
     escape: Escape,
 }
 
-pub(super) struct BrokerProbe {
+pub(crate) struct BrokerProbe {
     ready: Endpoint,
     scene: Option<Endpoint>,
     executable: TrustedExecutable,
@@ -256,7 +262,7 @@ impl BrokerProbe {
         self.channel.grant(state, scope, deadline);
     }
 
-    #[cfg(all(test, debug_assertions))]
+    #[cfg(test)]
     pub(super) fn grant_window(
         &mut self,
         state: &KylverState,
@@ -264,6 +270,23 @@ impl BrokerProbe {
         deadline: std::time::Instant,
     ) {
         self.channel.grant_window(state, scope, deadline);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn grant_badge_scene(
+        &mut self,
+        state: &KylverState,
+        grant: BadgeSceneGrant,
+        deadline: std::time::Instant,
+    ) -> bool {
+        match grant {
+            BadgeSceneGrant::Window(scope) => {
+                self.channel.grant_window_with_badge(state, scope, deadline)
+            }
+            BadgeSceneGrant::Output(scope) => {
+                self.channel.grant_output_with_badge(state, scope, deadline)
+            }
+        }
     }
 
     fn ready(&self, state: &KylverState) -> bool {

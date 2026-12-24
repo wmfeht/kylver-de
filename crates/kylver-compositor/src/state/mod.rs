@@ -152,7 +152,6 @@ pub(crate) use wayland_commit::awaiting_first_buffer;
 mod wayland_compositor;
 mod wayland_seat;
 mod wayland_xdg;
-#[cfg(debug_assertions)]
 pub(crate) mod window_scene;
 mod windows;
 mod xdg_output;

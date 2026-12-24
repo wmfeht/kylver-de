@@ -247,7 +247,7 @@ impl IpcServer {
             .grant(state, scope, deadline);
     }
 
-    #[cfg(all(test, debug_assertions))]
+    #[cfg(test)]
     pub(crate) fn grant_window_for_test(
         &mut self,
         state: &KylverState,
@@ -258,6 +258,11 @@ impl IpcServer {
             .as_mut()
             .expect("broker")
             .grant_window(state, scope, deadline);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn broker_for_test(&mut self) -> &mut BrokerProbe {
+        self.broker.as_mut().expect("broker")
     }
 
     /// Returns the filesystem path of the bound control socket.

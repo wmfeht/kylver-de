@@ -29,7 +29,6 @@ fn fits(output: &ManagedOutput) -> bool {
 pub(super) struct Presentation {
     #[cfg(debug_assertions)]
     pub(super) inspection: bool,
-    #[cfg(debug_assertions)]
     pub(super) focus_epoch: u64,
     epoch: u64,
     complete: bool,

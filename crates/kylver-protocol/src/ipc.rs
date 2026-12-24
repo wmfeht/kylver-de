@@ -1780,6 +1780,10 @@ pub struct WindowSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub visual_bounds_logical: Option<[i32; 4]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decoration_insets: Option<[i32; 4]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_bounds_logical: Option<[i32; 4]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub modal_parent: Option<u64>,
     #[serde(default)]
     pub settling: bool,
@@ -1942,6 +1946,10 @@ pub struct OutputSummary {
     /// Remaining seconds on a pending compositor-authoritative HDR revert timer, if active.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hdr_revert_remaining_secs: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exclusive_zones: Option<[i32; 4]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usable_bounds_logical: Option<[i32; 4]>,
 }
 
 impl Default for OutputSummary {
@@ -1986,6 +1994,8 @@ impl Default for OutputSummary {
             effective_peak_nits: 0,
             output_bpc: 0,
             hdr_revert_remaining_secs: None,
+            exclusive_zones: None,
+            usable_bounds_logical: None,
         }
     }
 }

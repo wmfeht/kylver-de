@@ -62,11 +62,20 @@ impl FocusedWindow {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WindowGeometryDetail {
+    pub(crate) decoration_insets: [i32; 4],
+    pub(crate) content_bounds_logical: [i32; 4],
+    pub(crate) modal_parent: Option<u64>,
+    pub(crate) blocking_modal_id: Option<u64>,
+}
+
 #[derive(PartialEq)]
 pub(crate) struct WindowProjection {
     pub(crate) scene: WindowScene,
+    pub(crate) detail: WindowGeometryDetail,
     binding: WindowBinding,
-    content_sequence: u64,
+    pub(crate) content_sequence: u64,
     pub(crate) shell_generation: u64,
 }
 
@@ -155,6 +164,10 @@ impl KylverState {
         (target.kind() == kind).then_some(target)
     }
 
+    pub(crate) fn has_pending_dpms_apply(&self) -> bool {
+        self.pending_dpms_apply.is_some()
+    }
+
     pub(crate) fn window_scene(&self, scope: InspectWindow) -> Option<WindowProjection> {
         let id = WindowId(scope.window);
         if !self.shell.supports_protection()
@@ -172,13 +185,42 @@ impl KylverState {
         {
             return None;
         }
+        let bounds_logical = self.visible_window_bounds(id, output.logical_rect)?;
+        let pose = self.visual_pose(id)?;
+        let insets = crate::ssd_input::window_content_insets(
+            self,
+            id,
+            kylver_ssd::SsdNegotiationPolicy::default(),
+        );
+        let content = insets.content_rect(pose.rect);
+        let detail = WindowGeometryDetail {
+            decoration_insets: [
+                insets.top.max(0.0).round() as i32,
+                insets.right.max(0.0).round() as i32,
+                insets.bottom.max(0.0).round() as i32,
+                insets.left.max(0.0).round() as i32,
+            ],
+            content_bounds_logical: [
+                content.x.round() as i32,
+                content.y.round() as i32,
+                content.width.max(0.0).round() as i32,
+                content.height.max(0.0).round() as i32,
+            ],
+            modal_parent: self
+                .modal_windows
+                .contains(&id)
+                .then(|| self.modal_parent_window(id))
+                .flatten()
+                .map(|parent| parent.0),
+            blocking_modal_id: self.topmost_modal_descendant(id).map(|modal| modal.0),
+        };
         let target = Some(SceneTarget::Window { window_id: id.0 });
         let scene = WindowScene {
             scope,
             structural_revision: self.structural_revision,
             output_id: u64::from(output_id.0),
             output_epoch: u64::from(self.output_management.serial()),
-            bounds_logical: self.visible_window_bounds(id, output.logical_rect)?,
+            bounds_logical,
             scale_120: output.info.scale_120,
             focused: self.core.focused_window() == Some(id),
             keyboard_owner: self.keyboard_owner() == target,
@@ -187,6 +229,7 @@ impl KylverState {
         };
         Some(WindowProjection {
             scene,
+            detail,
             binding,
             content_sequence: surface_content_commit_seq(&surface),
             shell_generation: self.shell.manager_connect_seq(),
