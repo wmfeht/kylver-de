@@ -127,7 +127,10 @@ impl Output {
         let usable = self
             .usable_bounds_logical
             .context("missing usable_bounds_logical")?;
-        Ok((inset_rect(self.bounds_logical, insets) == Some(usable)) == expected)
+        let consistent = has_positive_size(self.bounds_logical)
+            && has_positive_size(usable)
+            && inset_rect(self.bounds_logical, insets) == Some(usable);
+        Ok(consistent == expected)
     }
 }
 
@@ -209,7 +212,10 @@ impl Window {
         let content = self
             .content_bounds_logical
             .context("missing content_bounds_logical")?;
-        Ok((inset_rect(outer, insets) == Some(content)) == expected)
+        let consistent = has_positive_size(outer)
+            && has_positive_size(content)
+            && inset_rect(outer, insets) == Some(content);
+        Ok(consistent == expected)
     }
 
     fn hit_target_valid(&self, expected: Option<bool>, outputs: &[Output]) -> Result<bool> {
@@ -358,16 +364,23 @@ fn bounds(rect: Option<[i32; 4]>) -> Result<[i64; 4]> {
     Ok([x, y, x + w, y + h])
 }
 
+fn has_positive_size(rect: [i32; 4]) -> bool {
+    rect[2] > 0 && rect[3] > 0
+}
+
 fn inset_rect(outer: [i32; 4], insets: [i32; 4]) -> Option<[i32; 4]> {
-    if insets.iter().any(|&v| v < 0) {
+    if !has_positive_size(outer) || insets.iter().any(|&v| v < 0) {
         return None;
     }
     let [x, y, w, h] = outer.map(i64::from);
     let [top, right, bottom, left] = insets.map(i64::from);
+    if w <= left + right || h <= top + bottom {
+        return None;
+    }
     let nx = i32::try_from(x + left).ok()?;
     let ny = i32::try_from(y + top).ok()?;
-    let nw = i32::try_from((w - left - right).max(0)).ok()?;
-    let nh = i32::try_from((h - top - bottom).max(0)).ok()?;
+    let nw = i32::try_from(w - left - right).ok()?;
+    let nh = i32::try_from(h - top - bottom).ok()?;
     Some([nx, ny, nw, nh])
 }
 
@@ -485,6 +498,71 @@ mod tests {
             !overflow_out
                 .usable_consistent(Some(true))
                 .expect("overflow returns false")
+        );
+    }
+
+    #[test]
+    fn inset_rect_rejects_zero_sized_and_over_inset_rects() {
+        assert_eq!(inset_rect([0, 0, 0, 10], [0, 0, 0, 0]), None);
+        assert_eq!(inset_rect([0, 0, 10, 0], [0, 0, 0, 0]), None);
+        assert_eq!(inset_rect([0, 0, -4, 10], [0, 0, 0, 0]), None);
+        assert_eq!(inset_rect([0, 0, 10, 10], [0, 5, 0, 5]), None);
+        assert_eq!(inset_rect([0, 0, 10, 10], [0, 6, 0, 5]), None);
+        assert_eq!(inset_rect([0, 0, 10, 10], [5, 0, 5, 0]), None);
+        assert_eq!(inset_rect([0, 0, 10, 10], [6, 0, 5, 0]), None);
+        assert_eq!(inset_rect([0, 0, 10, 10], [4, 4, 5, 5]), Some([5, 4, 1, 1]));
+
+        let over_inset_out = Output {
+            bounds_logical: [0, 0, 100, 100],
+            exclusive_zones: Some([60, 0, 60, 0]),
+            usable_bounds_logical: Some([0, 60, 100, 0]),
+            ..sample_output("out-1", None, None)
+        };
+        assert!(
+            !over_inset_out
+                .usable_consistent(Some(true))
+                .expect("over-inset output is inconsistent")
+        );
+        assert!(
+            over_inset_out
+                .usable_consistent(Some(false))
+                .expect("over-inset output matches expected false")
+        );
+
+        let zero_out = Output {
+            bounds_logical: [0, 0, 0, 0],
+            exclusive_zones: Some([0, 0, 0, 0]),
+            usable_bounds_logical: Some([0, 0, 0, 0]),
+            ..sample_output("out-1", None, None)
+        };
+        assert!(
+            !zero_out
+                .usable_consistent(Some(true))
+                .expect("zero-sized output is inconsistent")
+        );
+
+        let zero_win = Window {
+            visual_bounds_logical: Some([0, 0, 0, 0]),
+            decoration_insets: Some([0, 0, 0, 0]),
+            content_bounds_logical: Some([0, 0, 0, 0]),
+            ..sample_window(Some("out-1"), Some([0, 0, 0, 0]))
+        };
+        assert!(
+            !zero_win
+                .insets_consistent(Some(true))
+                .expect("zero-sized window is inconsistent")
+        );
+
+        let over_inset_win = Window {
+            visual_bounds_logical: Some([0, 0, 20, 20]),
+            decoration_insets: Some([12, 12, 12, 12]),
+            content_bounds_logical: Some([12, 12, 0, 0]),
+            ..sample_window(Some("out-1"), Some([12, 12, 12, 12]))
+        };
+        assert!(
+            !over_inset_win
+                .insets_consistent(Some(true))
+                .expect("over-inset window is inconsistent")
         );
     }
 }
