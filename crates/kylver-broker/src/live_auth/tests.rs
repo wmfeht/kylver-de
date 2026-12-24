@@ -551,6 +551,52 @@ async fn live_auth_denial_cleans_up_preexisting_leases() {
     );
 }
 
+#[tokio::test]
+async fn live_auth_denial_after_lease_ttl_times_out_and_cleans_up_preexisting_leases() {
+    let now = Instant::now();
+    let me = caller("live-deny-ttl");
+    let panel = panel_scene(1, 1, 2);
+    let mut controller = LiveAuthController::new(me.clone(), now + TTL * 2).expect("controller");
+    let (scene1, _sp1) = mock_scene(SceneScope::Panel(panel.scope), Event::Panel(panel)).await;
+    let (activity1, _ap1) = mock_activity().await;
+    let existing = controller
+        .open_lease(
+            &me,
+            lease_req(access("p-first", 8), now, scene1, activity1),
+            |_| PromptOutcome::Approved,
+        )
+        .expect("existing lease");
+    assert_eq!(controller.active_lease_count(), 1);
+
+    let (scene2, _sp2) = mock_scene(SceneScope::Panel(panel.scope), Event::Panel(panel)).await;
+    let (activity2, _ap2) = mock_activity().await;
+    let err = controller
+        .open_lease_with_clock(
+            &me,
+            lease_req(access("p-second", 8), now, scene2, activity2),
+            (|_| PromptOutcome::Denied, || now + TTL),
+        )
+        .expect_err("denied after lease ttl");
+    assert_eq!(
+        (
+            err,
+            controller.revocation(),
+            controller.active_lease_count(),
+            controller.revoked_leases.contains(&existing),
+            controller
+                .check_lease(&me, existing, now)
+                .expect_err("prior lease revoked"),
+        ),
+        (
+            ErrorCode::Revoked,
+            Some(Revocation::Timeout),
+            0,
+            true,
+            ErrorCode::Revoked,
+        )
+    );
+}
+
 #[test]
 fn validate_scene_endpoint_rejects_traversal_symlink_parent_and_non_private_parent() {
     let dir = tempfile::tempdir().expect("tempdir");

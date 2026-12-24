@@ -357,7 +357,7 @@ fn check_history(
     let epoch = ctx.grants.invalidation_epoch();
     match ctx.history.check(&req.mutation_key, alive, || {
         ctx.grants.check_caller(ctx.caller, ctx.now)?;
-        if recorded.is_some_and(|tag| tag != epoch) {
+        if recorded != Some(epoch) {
             return Err(ErrorCode::Denied);
         }
         Ok(())

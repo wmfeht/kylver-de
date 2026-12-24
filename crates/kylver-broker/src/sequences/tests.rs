@@ -847,6 +847,14 @@ fn assert_history_denied<'a>(
     );
 }
 
+fn single_key_mutation(request_id: &str, after: After) -> Mutation<Sequence> {
+    mutation(
+        request_id,
+        vec![key_step("a", Vec::new(), KeyAction::Press)],
+        after,
+    )
+}
+
 #[test]
 fn history_lookup_rejects_caller_mismatch_and_invalidated_grants() {
     let now = Instant::now();
@@ -861,11 +869,7 @@ fn history_lookup_rejects_caller_mismatch_and_invalidated_grants() {
     let mut history = History::new();
     let mut host = TestHost::new(now);
 
-    let seq = mutation(
-        "seq-replay-auth",
-        vec![key_step("a", Vec::new(), KeyAction::Press)],
-        After::Ui,
-    );
+    let seq = single_key_mutation("seq-replay-auth", After::Ui);
     let req = request(&seq, key("seq-replay-auth"), now, SequenceLimits::default());
     let mut ctx = SequenceContext {
         grants: &mut grants,
@@ -882,11 +886,7 @@ fn history_lookup_rejects_caller_mismatch_and_invalidated_grants() {
     assert_history_denied(&mut ctx, &req, &mut host, (&who, &other));
 
     let inflight_key = key("seq-inflight");
-    let inflight_seq = mutation(
-        "seq-inflight",
-        vec![key_step("a", Vec::new(), KeyAction::Press)],
-        After::None,
-    );
+    let inflight_seq = single_key_mutation("seq-inflight", After::None);
     let inflight_req = request(&inflight_seq, inflight_key, now, SequenceLimits::default());
     ctx.history
         .reserve(&inflight_key)
@@ -896,11 +896,7 @@ fn history_lookup_rejects_caller_mismatch_and_invalidated_grants() {
     assert_history_denied(&mut ctx, &inflight_req, &mut host, (&who, &other));
 
     let unknown_key = key("seq-unknown");
-    let unknown_seq = mutation(
-        "seq-unknown",
-        vec![key_step("a", Vec::new(), KeyAction::Press)],
-        After::None,
-    );
+    let unknown_seq = single_key_mutation("seq-unknown", After::None);
     let unknown_req = request(&unknown_seq, unknown_key, now, SequenceLimits::default());
     ctx.history.reserve(&unknown_key).expect("reserve unknown");
     ctx.history
@@ -909,6 +905,17 @@ fn history_lookup_rejects_caller_mismatch_and_invalidated_grants() {
         .mark_unknown(unknown_key.request_id, ErrorCode::Timeout)
         .expect("mark unknown");
     assert_history_denied(&mut ctx, &unknown_req, &mut host, (&who, &other));
+
+    let untagged_key = key("seq-untagged");
+    let untagged_seq = single_key_mutation("seq-untagged", After::None);
+    let untagged_req = request(&untagged_seq, untagged_key, now, SequenceLimits::default());
+    ctx.history
+        .reserve(&untagged_key)
+        .expect("reserve untagged");
+    assert_eq!(
+        execute_sequence(&mut ctx, &untagged_req, &mut host).expect_err("untagged entry denied"),
+        ErrorCode::Denied
+    );
 }
 
 #[test]

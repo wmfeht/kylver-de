@@ -392,10 +392,20 @@ impl LiveAuthController {
         let outcome = approve(&summary);
         let post_now = now_after().max(req.now);
         if outcome != PromptOutcome::Approved {
-            self.mark_all_revoked();
-            self.leases.clear();
-            self.grants.resolve(caller, consent, false, post_now)?;
-            return Err(ErrorCode::Denied);
+            let timed_out = post_now >= self.deadline || post_now >= req.until;
+            let result = self.grants.resolve(caller, consent, false, post_now);
+            let reason = if timed_out {
+                Revocation::Timeout
+            } else {
+                Revocation::Denied
+            };
+            self.revoke(reason);
+            let code = if timed_out {
+                ErrorCode::Revoked
+            } else {
+                result.err().unwrap_or(ErrorCode::Denied)
+            };
+            return Err(code);
         }
         if let Err(code) = self.revalidate_after_prompt(&req, baseline, post_now) {
             let reason = self.prompt_failure_reason(&req, post_now);
