@@ -3,6 +3,7 @@
 pub mod consent;
 pub mod gemini;
 pub mod grants;
+pub mod images;
 pub mod journal;
 pub mod mutations;
 pub mod panel;

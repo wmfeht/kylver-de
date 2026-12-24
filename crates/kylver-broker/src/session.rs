@@ -3,6 +3,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
+use kylver_broker::images;
 use kylver_broker::journal;
 use kylver_broker::mutations::{self, Lookup};
 use kylver_protocol::automation::{
@@ -49,6 +50,7 @@ pub struct Session {
     dry_run: bool,
     journal: bool,
     history: mutations::History,
+    images: images::ImageStore,
 }
 
 impl Session {
@@ -63,6 +65,7 @@ impl Session {
             dry_run: false,
             journal: false,
             history: mutations::History::new(),
+            images: images::ImageStore::new(),
         }
     }
 
@@ -162,6 +165,7 @@ impl Session {
     fn expire_if_due(&mut self) -> bool {
         if self.expired() {
             self.history.mark_all_in_flight_unknown(ErrorCode::Timeout);
+            self.images.purge();
             return true;
         }
         false
@@ -291,6 +295,18 @@ impl Session {
                     Err(ErrorCode::Revoked) => revoked(typed.id),
                     Err(ErrorCode::Denied) => denied(typed.id, false),
                     Err(code) => Reply::failure(typed.id, code, "wait query refused"),
+                }
+            }
+            Command::ImageRead(ref read) => {
+                let context = images::ReadContext {
+                    now: Instant::now(),
+                    alive: !self.expired(),
+                };
+                match self.images.read(read, context, || Err(ErrorCode::Denied)) {
+                    Ok(value) => success(typed.id, value),
+                    Err(ErrorCode::Revoked) => revoked(typed.id),
+                    Err(ErrorCode::Denied) => denied(typed.id, false),
+                    Err(code) => Reply::failure(typed.id, code, "image read refused"),
                 }
             }
             _ => self.refuse(typed),
@@ -485,5 +501,65 @@ mod tests {
         assert_eq!(reply.fields["session"], name);
         assert!(session.take_audio_request(&inspect).is_none());
         assert!(!session.dispatch(inspect).ok);
+    }
+
+    #[test]
+    fn live_session_denies_image_read_and_purges_exports_on_expiry_and_drop() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .expect("private dir");
+        let deadline = Instant::now() + crate::SESSION_LIFETIME;
+        let mut session = Session::new(deadline);
+        session.images = images::ImageStore::with_export_dir(dir.path().to_path_buf());
+        let hello =
+            session.dispatch(json!({"id":1,"op":"hello","version":1,"request":["capture"]}));
+        assert_eq!(hello.fields["granted"], json!([]));
+        assert_eq!(hello.fields["delivery_modes"], json!([]));
+
+        let now = Instant::now();
+        let reply = session
+            .images
+            .deliver(
+                images::DeliveryRequest {
+                    mode: kylver_protocol::automation::Delivery::File,
+                    capture_id: "1",
+                    png: vec![1, 2, 3],
+                    now,
+                    deadline,
+                },
+                || Ok(()),
+                |image| Ok(json!({ "image": image })),
+            )
+            .expect("staged export");
+        let path = std::path::PathBuf::from(reply["image"]["path"].as_str().expect("path"));
+        assert!(path.exists());
+
+        let denied = session.dispatch(json!({"id":2,"op":"image.read","handle":"p1","offset":0}));
+        assert_eq!(denied.error.expect("denied").code, ErrorCode::Denied);
+        assert!(!path.exists());
+
+        let reply = session
+            .images
+            .deliver(
+                images::DeliveryRequest {
+                    mode: kylver_protocol::automation::Delivery::File,
+                    capture_id: "2",
+                    png: vec![4, 5, 6],
+                    now,
+                    deadline,
+                },
+                || Ok(()),
+                |image| Ok(json!({ "image": image })),
+            )
+            .expect("second export");
+        let second = std::path::PathBuf::from(reply["image"]["path"].as_str().expect("path"));
+        assert!(second.exists());
+        session.deadline = Instant::now();
+        let expired = session.dispatch(json!({"id":3,"op":"image.read","handle":"p2","offset":0}));
+        assert_eq!(expired.error.expect("revoked").code, ErrorCode::Revoked);
+        assert!(!second.exists());
     }
 }
