@@ -94,14 +94,21 @@ impl Capture {
     }
 
     fn project(&self, rect: [f32; 4], scale: f64) -> Option<Projection> {
+        let raw = [
+            f64::from(rect[0]) * scale,
+            f64::from(rect[1]) * scale,
+            f64::from(rect[0] + rect[2]) * scale,
+            f64::from(rect[1] + rect[3]) * scale,
+        ];
+        let transformed = super::transform::forward_rect(raw, self.unrotated_size, self.transform);
         let mut native = [0; 4];
         let mut preview = [0; 4];
         for (i, size) in [self.native.width(), self.native.height()]
             .into_iter()
             .enumerate()
         {
-            let start = f64::from(rect[i]) * scale - f64::from(self.offset[i]);
-            let end = start + f64::from(rect[i + 2]) * scale;
+            let start = transformed[i] - f64::from(self.offset[i]);
+            let end = transformed[i + 2] - f64::from(self.offset[i]);
             let ratio = f64::from(self.preview[i]) / f64::from(size);
             let left = (start.max(0.) * ratio).floor() as u32;
             let right = ((end.min(f64::from(size)) * ratio).ceil() as u32).min(self.preview[i]);
@@ -210,7 +217,11 @@ impl Session {
         dry_run: bool,
     ) -> Result<Value, Code> {
         let limit = options.limit()?;
-        let mut layout = Layout::new(capture.preview, self.desktop.bar_edge());
+        let bar_edge = self
+            .desktop
+            .bar_edge()
+            .filter(|_| super::transform::is_normal(&capture.transform));
+        let mut layout = Layout::new(capture.preview, bar_edge);
         let elements = self.desktop.elements();
         let controls = capture.project_controls(elements, scale, &mut layout);
         let (mut marks, next_offset) = self.collect_marks(controls, options, limit)?;
@@ -368,6 +379,8 @@ mod tests {
             created: Instant::now(),
             native: RgbaImage::from_pixel(15, 11, background),
             offset: [3, 3],
+            unrotated_size: [18, 14],
+            transform: kylver_protocol::automation::geometry::Transform::Normal,
             preview: [0, 0],
             targets: Vec::new(),
             window_marks: Default::default(),

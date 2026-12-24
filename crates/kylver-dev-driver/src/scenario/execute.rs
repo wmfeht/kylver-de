@@ -152,6 +152,7 @@ fn dispatch(route: &mut Route<'_>, state: &mut ExecState, line: usize, step: &St
             );
             Ok(())
         }
+        Step::Snap { .. } => anyhow::bail!("snap is rejected on isolated backends"),
     }
 }
 

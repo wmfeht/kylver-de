@@ -49,6 +49,7 @@ impl OfflineOptions {
             theme: self.theme.clone(),
             launcher_pins: pins,
             view: (!self.view.is_bar()).then(|| self.view.clone()),
+            transform: kylver_protocol::automation::geometry::Transform::Normal,
         }
     }
 }
@@ -61,18 +62,18 @@ struct History {
     result: Reply,
 }
 
-struct Session {
+pub(crate) struct Session {
     id: String,
-    desktop: Desktop,
+    pub(crate) desktop: Desktop,
     dry_run: bool,
     grants: Vec<String>,
-    revision: u64,
+    pub(crate) revision: u64,
     audio_revision: u64,
     outputs: HashMap<String, u32>,
     controls: Vec<observe::Binding>,
     scroll_parents: Vec<String>,
     history: HashMap<String, History>,
-    images: images::Store,
+    pub(crate) images: images::Store,
     decisions: decisions::Client,
 }
 
@@ -126,6 +127,33 @@ fn allowed_grants(requested: Vec<String>, socket: Option<&Path>) -> Vec<String> 
 }
 
 impl Session {
+    pub(crate) fn for_replay(desktop: Desktop) -> Self {
+        Self {
+            id: format!("replay-{}", std::process::id()),
+            desktop,
+            dry_run: false,
+            grants: vec!["inspect".into(), "capture".into(), "semantic_act".into()],
+            revision: 1,
+            audio_revision: 1,
+            outputs: HashMap::new(),
+            controls: Vec::new(),
+            scroll_parents: Vec::new(),
+            history: HashMap::new(),
+            images: images::Store::default(),
+            decisions: decisions::Client::new(None),
+        }
+    }
+
+    pub(crate) fn resolve_mark_element(
+        &self,
+        capture_id: &str,
+        mark: usize,
+    ) -> Result<rune::ElementInfo, Code> {
+        let resolved = self.resolve_mark(json!({"capture": capture_id, "mark": mark}))?;
+        let target = resolved["ref"].as_str().ok_or(Code::Internal)?;
+        self.element(target)
+    }
+
     fn open(hello: HelloRequest, options: &OfflineOptions) -> Result<(Self, Value), Code> {
         if hello.version != VERSION {
             return Err(Code::UnsupportedVersion);

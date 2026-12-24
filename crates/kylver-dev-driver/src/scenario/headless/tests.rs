@@ -330,3 +330,26 @@ fn headless_moves_require_live_targets_and_virtual_variants() {
         assert!(suite(&format!("{second_alias}\n{close}\n{stale}")).is_err());
     }
 }
+
+#[test]
+fn snap_is_explicitly_rejected_on_headless_and_nested_backends() {
+    for (backend, expected) in [
+        (
+            "headless",
+            "placeholder pixels cannot satisfy visual assertions",
+        ),
+        (
+            "nested",
+            "offline visual assertions require host \"offline\"",
+        ),
+    ] {
+        let source = format!(
+            r#"{{"version":1,"host":"isolated","backend":"{backend}","scenario":"no-snap"}}
+{{"snap":{{"surface":"bar","region_px":[0,0,100,40],"annotate":{{"mode":"interactive"}}}},"as":"shot"}}"#
+        );
+        let err = parse(&source).expect_err("snap must be rejected at preflight");
+        let chain = format!("{err:#}");
+        assert!(chain.contains("no-snap:2"), "{chain}");
+        assert!(chain.contains(expected), "{chain}");
+    }
+}

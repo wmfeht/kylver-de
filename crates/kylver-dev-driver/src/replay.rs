@@ -10,18 +10,25 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
-use serde_json::Value;
+use kylver_protocol::automation::Operation as Op;
+use serde_json::{Value, json};
 
 use crate::desktop::Desktop;
+use crate::scenario::snap::{self, SavedCapture, Snap, SnapContext};
 use crate::scenario::{
     ControlTarget, FocusCheck, LauncherCheck, Predicate, RememberTarget, Run, Selector,
-    SettingsCheck, Step,
+    SettingsCheck, Step, Variant,
 };
+use crate::session::Session;
+use crate::session::images::Failure as ImageFailure;
 
 struct Replay {
-    desktop: Desktop,
+    session: Session,
+    variant: Variant,
     devices: HashMap<String, u32>,
     controls: HashMap<String, Selector>,
+    captures: HashMap<String, SavedCapture>,
+    last_snap_failure: Option<failure::SnapFailure>,
     trace: Vec<Value>,
     evidence: trace::Evidence,
 }
@@ -29,13 +36,25 @@ struct Replay {
 impl Replay {
     fn new(run: &Run) -> Result<Self> {
         let desktop = Desktop::new(run.fixture, &run.variant)?;
+        let evidence = trace::Evidence::new(run, &desktop);
         Ok(Self {
-            evidence: trace::Evidence::new(run, &desktop),
-            desktop,
+            session: Session::for_replay(desktop),
+            variant: run.variant.clone(),
             devices: HashMap::new(),
             controls: HashMap::new(),
+            captures: HashMap::new(),
+            last_snap_failure: None,
             trace: Vec::new(),
+            evidence,
         })
+    }
+
+    fn desktop(&self) -> &Desktop {
+        &self.session.desktop
+    }
+
+    fn desktop_mut(&mut self) -> &mut Desktop {
+        &mut self.session.desktop
     }
 
     fn resolve_target(&self, target: &ControlTarget) -> Result<Selector> {
@@ -46,15 +65,35 @@ impl Replay {
                 .get(target)
                 .cloned()
                 .with_context(|| format!("missing control binding `{target}`")),
+            ControlTarget::Mark { .. } => anyhow::bail!("mark target cannot resolve to selector"),
+        }
+    }
+
+    fn resolve_element(&self, target: &ControlTarget) -> Result<rune::ElementInfo> {
+        match target {
+            ControlTarget::Mark { capture, mark } => {
+                let saved = self
+                    .captures
+                    .get(capture)
+                    .with_context(|| format!("missing capture binding `{capture}`"))?;
+                self.session
+                    .resolve_mark_element(&saved.id, *mark)
+                    .map_err(|code| anyhow::anyhow!("mark resolution refused ({code:?})"))
+            }
+            other => {
+                let selector = self.resolve_target(other)?;
+                self.desktop().find(&selector)?.context("control not found")
+            }
         }
     }
 
     fn record(&mut self, line: usize, step: &Step) -> Result<()> {
-        self.evidence.begin(&self.desktop);
+        self.last_snap_failure = None;
+        self.evidence.begin(&self.session.desktop);
         let result = self.run(step);
         let entry = self
             .evidence
-            .record(&self.desktop, line, step, result.is_ok());
+            .record(&self.session.desktop, line, step, result.is_ok());
         self.trace.push(entry);
         result
     }
@@ -63,17 +102,17 @@ impl Replay {
         check
             .key
             .as_deref()
-            .is_none_or(|key| self.desktop.focus_key() == Some(key))
+            .is_none_or(|key| self.desktop().focus_key() == Some(key))
             && check
                 .window_focused
-                .is_none_or(|expected| self.desktop.window_focused() == expected)
+                .is_none_or(|expected| self.desktop().window_focused() == expected)
             && check
                 .exclusive
-                .is_none_or(|expected| self.desktop.keyboard_exclusive() == expected)
+                .is_none_or(|expected| self.desktop().keyboard_exclusive() == expected)
     }
 
     fn matches_launcher(&self, check: &LauncherCheck) -> Result<bool> {
-        let state = self.desktop.launcher_snapshot()?;
+        let state = self.desktop().launcher_snapshot()?;
         Ok(self.launcher_layout_matches(check, &state)
             && self.launcher_selection_matches(check, &state))
     }
@@ -116,7 +155,7 @@ impl Replay {
     }
 
     fn matches_settings(&self, check: &SettingsCheck) -> Result<bool> {
-        let state = self.desktop.settings_snapshot()?;
+        let state = self.desktop().settings_snapshot()?;
         Ok(check
             .display
             .as_deref()
@@ -130,21 +169,28 @@ impl Replay {
 
     fn matches(&mut self, predicate: &Predicate) -> Result<bool> {
         match predicate {
-            Predicate::Visible { visible } => {
-                let selector = self.resolve_target(visible)?;
-                let found = self.desktop.find(&selector)?;
-                if let Some(el) = &found {
-                    self.evidence.control(&self.desktop, el);
+            Predicate::Visible { visible } => match visible {
+                ControlTarget::Mark { .. } => {
+                    let el = self.resolve_element(visible)?;
+                    self.evidence.control(&self.session.desktop, &el);
+                    Ok(true)
                 }
-                Ok(found.is_some())
-            }
+                _ => {
+                    let selector = self.resolve_target(visible)?;
+                    let found = self.desktop().find(&selector)?;
+                    if let Some(el) = &found {
+                        self.evidence.control(&self.session.desktop, el);
+                    }
+                    Ok(found.is_some())
+                }
+            },
             Predicate::Device { device } => {
                 let id = self
                     .devices
                     .get(&device.target)
                     .context("missing binding")?;
                 self.evidence.device(*id);
-                let actual = self.desktop.device(*id)?;
+                let actual = self.desktop().device(*id)?;
                 Ok(device.muted.is_none_or(|v| v == actual.muted)
                     && device
                         .volume_pct
@@ -159,15 +205,124 @@ impl Replay {
     fn remember(&mut self, remember: &RememberTarget, alias: &str) -> Result<()> {
         match remember {
             RememberTarget::Device { .. } => {
-                let id = self.desktop.default_output()?.id;
+                let id = self.desktop().default_output()?.id;
                 self.evidence.device(id);
                 self.devices.insert(alias.to_owned(), id);
             }
             RememberTarget::Control { control } => {
-                let el = self.desktop.find(control)?.context("control not found")?;
-                self.evidence.control(&self.desktop, &el);
+                let el = self.desktop().find(control)?.context("control not found")?;
+                self.evidence.control(&self.session.desktop, &el);
                 self.controls.insert(alias.to_owned(), control.clone());
             }
+        }
+        Ok(())
+    }
+
+    fn snap_request(&self, snap: &Snap) -> Result<(Op, Value)> {
+        let mut args = json!({"delivery": "handle"});
+        let op = if let Some(parent) = &snap.parent {
+            let saved = self
+                .captures
+                .get(parent)
+                .with_context(|| format!("missing parent capture `{parent}`"))?;
+            args["capture"] = json!(saved.id);
+            Op::UiZoom
+        } else {
+            if let Some(surface) = &snap.surface {
+                args["surface"] = json!(surface);
+            }
+            if let Some(width) = snap.max_width_px {
+                args["max_width_px"] = json!(width);
+            }
+            Op::UiScreenshot
+        };
+        if let Some(region) = snap.region_px {
+            args["region_px"] = json!(region);
+        }
+        if let Some(annotate) = &snap.annotate {
+            args["annotate"] = serde_json::to_value(annotate)?;
+        }
+        Ok((op, args))
+    }
+
+    fn capture_snap(
+        &mut self,
+        snap: &Snap,
+    ) -> Result<(String, Value, image::RgbaImage, snap::CaptureMeta)> {
+        let (op, args) = self.snap_request(snap)?;
+        let response = self.session.image(op, args).map_err(|err| match err {
+            ImageFailure::Code(code) => anyhow::anyhow!("{op:?} refused ({code:?})"),
+            ImageFailure::Size { bytes, limit } => {
+                anyhow::anyhow!("{op:?} image too large ({bytes} > {limit})")
+            }
+        })?;
+        let capture_id = response["capture"]
+            .as_str()
+            .context("missing capture id")?
+            .to_owned();
+        let handle = response["image"]["handle"]
+            .as_str()
+            .context("missing image handle")?;
+        let png = self
+            .session
+            .images
+            .png_bytes(handle)
+            .context("missing captured PNG bytes")?;
+        let image = image::load_from_memory(png)
+            .context("invalid captured PNG")?
+            .to_rgba8();
+        let scale_120 = response["scale_120"]
+            .as_u64()
+            .context("missing scale_120")? as u32;
+        let meta = self
+            .session
+            .images
+            .capture_meta(&capture_id, scale_120)
+            .context("missing capture metadata")?;
+        Ok((capture_id, response, image, meta))
+    }
+
+    fn run_snap(&mut self, snap: &Snap, alias: Option<&str>) -> Result<()> {
+        let (capture_id, response, image, meta) = self.capture_snap(snap)?;
+        let mark_count = response["control_map"]["marks"].as_array().map(Vec::len);
+        self.evidence.snap(json!({
+            "capture": capture_id,
+            "size_px": [image.width(), image.height()],
+            "scale_120": meta.scale_120,
+            "transform": response["transform"],
+            "marks": mark_count,
+        }));
+        if let Some(expect) = &snap.expect {
+            let elements = self.desktop().elements();
+            let ctx = SnapContext {
+                response: &response,
+                image: &image,
+                meta: &meta,
+                variant: &self.variant,
+                elements: &elements,
+                previous: &self.captures,
+            };
+            let outcome = snap::check_snap(expect, &ctx);
+            if !outcome.errors.is_empty() {
+                let prefix = expect.message.as_deref().unwrap_or("snap assertion failed");
+                let summary = format!("{prefix}: {}", outcome.errors.join("; "));
+                self.last_snap_failure = Some(failure::SnapFailure {
+                    image,
+                    failed_mark_bounds_px: outcome.failed_mark_bounds_px,
+                    response,
+                    errors: outcome.errors,
+                });
+                anyhow::bail!("{summary}");
+            }
+        }
+        if let Some(name) = alias {
+            self.captures.insert(
+                name.to_owned(),
+                SavedCapture {
+                    id: capture_id,
+                    image,
+                },
+            );
         }
         Ok(())
     }
@@ -176,47 +331,62 @@ impl Replay {
         match step {
             Step::Remember { remember, alias } => self.remember(remember, alias)?,
             Step::Click { click } => {
-                let selector = self.resolve_target(click)?;
-                let el = self.desktop.find(&selector)?.context("control not found")?;
-                self.evidence.control(&self.desktop, &el);
-                self.desktop.click(&el)?;
-                self.desktop.finish_reply()?;
+                let el = self.resolve_element(click)?;
+                self.evidence.control(&self.session.desktop, &el);
+                self.desktop_mut().click(&el)?;
+                self.desktop_mut().finish_reply()?;
+                self.session.revision += 1;
             }
             Step::Hover { hover } => {
                 let selector = self.resolve_target(&hover.target)?;
-                self.desktop
+                self.desktop_mut()
                     .hover_offset(&selector, hover.offset.unwrap_or([0., 0.]))?;
+                self.session.revision += 1;
             }
             Step::Reveal { reveal } => {
                 let selector = self.resolve_target(reveal)?;
-                self.desktop.reveal(&selector)?;
+                self.desktop_mut().reveal(&selector)?;
+                self.session.revision += 1;
             }
-            Step::Key { key } => self.desktop.send_key(key)?,
+            Step::Key { key } => {
+                self.desktop_mut().send_key(key)?;
+                self.session.revision += 1;
+            }
             Step::Activate { activate } => {
-                let id = self
+                let id = *self
                     .devices
                     .get(&activate.target)
                     .context("missing binding")?;
-                self.evidence.device(*id);
-                let status = self.desktop.set_muted(*id, activate.value)?;
-                self.desktop.recipient = Some(format!("device:{id}"));
-                self.evidence.activation(*id, activate.value, status);
-                self.desktop.finish_reply()?;
+                self.evidence.device(id);
+                let status = self.desktop_mut().set_muted(id, activate.value)?;
+                self.desktop_mut().recipient = Some(format!("device:{id}"));
+                self.evidence.activation(id, activate.value, status);
+                self.desktop_mut().finish_reply()?;
+                self.session.revision += 1;
             }
-            Step::Fault { fault } => self.desktop.fault(fault)?,
-            Step::Tick { tick } => self.desktop.advance(tick.ms)?,
+            Step::Fault { fault } => {
+                self.desktop_mut().fault(fault)?;
+                self.session.revision += 1;
+            }
+            Step::Tick { tick } => {
+                self.desktop_mut().advance(tick.ms)?;
+                self.session.revision += 1;
+            }
             Step::Expect { expect, message } => ensure!(self.matches(expect)?, "{message}"),
             Step::Wait {
                 wait,
                 timeout_ms,
                 message,
             } => {
-                let end = self.desktop.now_ms + timeout_ms;
+                let end = self.desktop().now_ms + timeout_ms;
                 while !self.matches(wait)? {
-                    ensure!(self.desktop.now_ms < end, "{message}");
-                    self.desktop.advance((end - self.desktop.now_ms).min(32))?;
+                    ensure!(self.desktop().now_ms < end, "{message}");
+                    let delta = (end - self.desktop().now_ms).min(32);
+                    self.desktop_mut().advance(delta)?;
+                    self.session.revision += 1;
                 }
             }
+            Step::Snap { snap, alias } => self.run_snap(snap, alias.as_deref())?,
         }
         Ok(())
     }

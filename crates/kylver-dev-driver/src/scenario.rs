@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
+use kylver_protocol::automation::geometry::Transform;
 use kylver_shell_harness::fixtures::FixtureProfile;
 use serde::{Deserialize, Serialize};
 
@@ -15,12 +16,14 @@ mod execute;
 pub mod headless;
 pub mod options;
 mod scene;
+pub(crate) mod snap;
 
 pub use options::{
     DEFAULT_SETTINGS_TARGET, FocusCheck, KeyInput, LauncherCheck, LauncherPins, SettingsCheck,
     View, is_ordinary_modal_id, is_valid_theme, validate_settings_target, validate_theme,
     validate_view,
 };
+pub use snap::{MarkExpect, Snap, SnapAnnotation, SnapExpect};
 
 #[cfg(test)]
 mod tests;
@@ -51,6 +54,7 @@ fn default_variants() -> Vec<Variant> {
         theme: None,
         launcher_pins: None,
         view: None,
+        transform: Transform::Normal,
     }]
 }
 
@@ -70,6 +74,11 @@ pub struct Variant {
     pub launcher_pins: Option<LauncherPins>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub view: Option<View>,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::session::images::transform::is_normal"
+    )]
+    pub transform: Transform,
 }
 
 fn default_size() -> [u32; 2] {
@@ -128,6 +137,11 @@ pub enum Step {
     Fault {
         fault: Fault,
     },
+    Snap {
+        snap: Box<Snap>,
+        #[serde(rename = "as", default, skip_serializing_if = "Option::is_none")]
+        alias: Option<String>,
+    },
 }
 
 pub(crate) const REPLY_DELAY_MS: u64 = 160;
@@ -164,6 +178,10 @@ pub enum ControlTarget {
     Ref {
         #[serde(rename = "ref")]
         target: String,
+    },
+    Mark {
+        capture: String,
+        mark: usize,
     },
     Selector(Selector),
 }
@@ -274,9 +292,13 @@ fn require_alias(aliases: &HashMap<String, AliasKind>, name: &str, kind: AliasKi
 fn validate_control_target(
     target: &ControlTarget,
     aliases: &HashMap<String, AliasKind>,
+    captures: &HashSet<String>,
 ) -> Result<()> {
     match target {
         ControlTarget::Ref { target } => require_alias(aliases, target, AliasKind::Control),
+        ControlTarget::Mark { capture, mark } => {
+            snap::validate_mark_target(capture, *mark, captures)
+        }
         ControlTarget::Selector(selector) => validate_selector(selector),
     }
 }
@@ -285,9 +307,10 @@ fn validate_predicate(
     predicate: &Predicate,
     view: &View,
     aliases: &HashMap<String, AliasKind>,
+    captures: &HashSet<String>,
 ) -> Result<()> {
     match predicate {
-        Predicate::Visible { visible } => validate_control_target(visible, aliases),
+        Predicate::Visible { visible } => validate_control_target(visible, aliases, captures),
         Predicate::Device { device } => {
             ensure!(view.is_bar(), "device predicate requires bar view");
             require_alias(aliases, &device.target, AliasKind::Device)?;
@@ -327,14 +350,19 @@ fn validate_remember(
     Ok(())
 }
 
-fn validate(step: &Step, view: &View, aliases: &mut HashMap<String, AliasKind>) -> Result<()> {
+fn validate(
+    step: &Step,
+    view: &View,
+    aliases: &mut HashMap<String, AliasKind>,
+    captures: &mut HashSet<String>,
+) -> Result<()> {
     match step {
         Step::Remember { remember, alias } => validate_remember(remember, alias, view, aliases)?,
         Step::Click { click } | Step::Reveal { reveal: click } => {
-            validate_control_target(click, aliases)?;
+            validate_control_target(click, aliases, captures)?;
         }
         Step::Hover { hover } => {
-            validate_control_target(&hover.target, aliases)?;
+            validate_control_target(&hover.target, aliases, captures)?;
             if let Some(offset) = hover.offset {
                 ensure!(
                     offset
@@ -364,7 +392,7 @@ fn validate(step: &Step, view: &View, aliases: &mut HashMap<String, AliasKind>) 
         }
         | Step::Expect {
             expect: predicate, ..
-        } => validate_predicate(predicate, view, aliases)?,
+        } => validate_predicate(predicate, view, aliases, captures)?,
         Step::Tick { tick } => ensure!(tick.ms <= 15000, "tick exceeds 15000 ms"),
         Step::Fault {
             fault: Fault::RemovePrecedingResult,
@@ -373,6 +401,7 @@ fn validate(step: &Step, view: &View, aliases: &mut HashMap<String, AliasKind>) 
             "remove_preceding_result requires launcher view"
         ),
         Step::Fault { .. } => {}
+        Step::Snap { snap, alias } => snap::validate_snap(snap, alias.as_deref(), captures)?,
     }
     Ok(())
 }
@@ -381,7 +410,7 @@ fn check_object_options(
     obj: &serde_json::Map<String, serde_json::Value>,
     label: &str,
 ) -> Result<()> {
-    for key in ["theme", "launcher_pins", "view"] {
+    for key in ["theme", "launcher_pins", "view", "transform"] {
         ensure!(
             obj.get(key).is_none_or(|v| !v.is_null()),
             "null {label}`{key}` option"
@@ -405,6 +434,42 @@ fn reject_null_options(line: &str) -> Result<()> {
         for variant in variants.iter().filter_map(serde_json::Value::as_object) {
             check_object_options(variant, "variant ")?;
         }
+    }
+    Ok(())
+}
+
+fn reject_null_values(value: &serde_json::Value, path: &str) -> Result<()> {
+    match value {
+        serde_json::Value::Null => anyhow::bail!("null `{path}` option"),
+        serde_json::Value::Object(map) => {
+            for (key, val) in map {
+                let child = if path.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{path}.{key}")
+                };
+                reject_null_values(val, &child)?;
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for (idx, val) in items.iter().enumerate() {
+                reject_null_values(val, &format!("{path}[{idx}]"))?;
+            }
+        }
+        serde_json::Value::Bool(_)
+        | serde_json::Value::Number(_)
+        | serde_json::Value::String(_) => {}
+    }
+    Ok(())
+}
+
+fn reject_null_snap_step(line: &str) -> Result<()> {
+    let value: serde_json::Value = serde_json::from_str(line)?;
+    if value
+        .as_object()
+        .is_some_and(|obj| obj.contains_key("snap"))
+    {
+        reject_null_values(&value, "")?;
     }
     Ok(())
 }
@@ -437,6 +502,7 @@ fn parse_steps<'a>(scenario: &str, lines: impl Iterator<Item = &'a str>) -> Resu
             "{} exceeds scenario limits",
             context()
         );
+        reject_null_snap_step(line).with_context(context)?;
         steps.push(serde_json::from_str(line).with_context(context)?);
     }
     ensure!(!steps.is_empty(), "missing commands");
@@ -465,8 +531,9 @@ fn resolve_variant(header: &Header, mut variant: Variant) -> Result<Variant> {
 fn validate_steps_for_variant(scenario: &str, steps: &[Step], variant: &Variant) -> Result<()> {
     let view = variant.view.as_ref().unwrap_or(&View::Bar);
     let mut aliases = HashMap::new();
+    let mut captures = HashSet::new();
     for (index, step) in steps.iter().enumerate() {
-        validate(step, view, &mut aliases)
+        validate(step, view, &mut aliases, &mut captures)
             .with_context(|| format!("{}:{}", scenario, index + 2))?;
     }
     Ok(())

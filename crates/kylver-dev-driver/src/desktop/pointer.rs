@@ -134,6 +134,7 @@ mod tests {
             theme: None,
             launcher_pins: None,
             view: None,
+            transform: kylver_protocol::automation::geometry::Transform::Normal,
         };
         let mut desktop = Desktop::new(FixtureProfile::Rich, &variant)?;
         let button = desktop

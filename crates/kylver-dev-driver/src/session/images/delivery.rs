@@ -141,6 +141,13 @@ impl DeliveryStore {
         Ok((source, export))
     }
 
+    pub(super) fn png_bytes(&self, handle: &str) -> Option<&[u8]> {
+        self.handles
+            .iter()
+            .find(|h| h.id == handle && h.created.elapsed() < LEASE)
+            .map(|h| h.png.as_slice())
+    }
+
     pub(super) fn read(&mut self, request: ImageRead) -> Response {
         self.handles.retain(|h| h.created.elapsed() < LEASE);
         let handle = self

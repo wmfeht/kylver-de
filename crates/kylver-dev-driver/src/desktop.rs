@@ -9,6 +9,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, ensure};
 use image::RgbaImage;
+use kylver_protocol::automation::geometry::Transform;
 use kylver_services::AudioDevice;
 use kylver_shell_core::BarEdge;
 use kylver_shell_harness::fixtures::FixtureProfile;
@@ -27,6 +28,7 @@ pub(crate) const ACTION_SETTLE_MS: u64 = 96;
 pub struct Desktop {
     host: Host,
     bar_edge: BarEdge,
+    transform: Transform,
     pub now_ms: u64,
     pub recipient: Option<String>,
     suppress: bool,
@@ -59,6 +61,7 @@ impl Desktop {
         let mut desktop = Self {
             host,
             bar_edge,
+            transform: variant.transform,
             now_ms: 0,
             recipient: None,
             suppress: false,
@@ -293,6 +296,10 @@ impl Desktop {
 
     pub(crate) fn image_geometry(&self) -> ([f64; 2], u32, u64) {
         self.host.image_geometry()
+    }
+
+    pub(crate) fn transform(&self) -> Transform {
+        self.transform
     }
 
     pub fn pixels(&self) -> Result<RgbaImage> {

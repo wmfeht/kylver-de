@@ -2,6 +2,7 @@
 
 mod annotation;
 mod delivery;
+pub(crate) mod transform;
 mod window_point;
 
 use std::io::Cursor;
@@ -100,6 +101,8 @@ struct Capture {
     created: Instant,
     native: RgbaImage,
     offset: [u32; 2],
+    unrotated_size: [u32; 2],
+    transform: Transform,
     preview: [u32; 2],
     targets: Vec<String>,
 }
@@ -171,13 +174,19 @@ impl Session {
         Ok(args)
     }
 
-    fn source(&self, op: Op, opts: &Options) -> Result<(RgbaImage, [u32; 2]), Code> {
+    fn source(&self, op: Op, opts: &Options) -> Result<CaptureSource, Code> {
         if op == Op::UiZoom {
             if opts.surface.is_some() || opts.max_width_px.is_some() {
                 return Err(Code::InvalidArgument);
             }
             let parent = self.capture(opts.capture.as_deref().ok_or(Code::InvalidArgument)?)?;
-            return parent.crop(opts.region_px.ok_or(Code::InvalidArgument)?);
+            let (native, offset) = parent.crop(opts.region_px.ok_or(Code::InvalidArgument)?)?;
+            return Ok(CaptureSource {
+                native,
+                offset,
+                unrotated_size: parent.unrotated_size,
+                transform: parent.transform,
+            });
         }
         if opts.capture.is_some() || opts.max_width_px == Some(0) {
             return Err(Code::InvalidArgument);
@@ -189,11 +198,20 @@ impl Session {
         {
             return Err(Code::NotFound);
         }
-        let image = self.desktop.pixels().map_err(|_| Code::Unavailable)?;
-        crop_native(image, opts.region_px)
+        let raw = self.desktop.pixels().map_err(|_| Code::Unavailable)?;
+        let unrotated_size = raw.dimensions().into();
+        let transform = self.desktop.transform();
+        let transformed = transform::apply(raw, transform);
+        let (native, offset) = crop_native(transformed, opts.region_px)?;
+        Ok(CaptureSource {
+            native,
+            offset,
+            unrotated_size,
+            transform,
+        })
     }
 
-    pub(super) fn image(&mut self, op: Op, mut args: Value) -> Result<Value, Failure> {
+    pub(crate) fn image(&mut self, op: Op, mut args: Value) -> Result<Value, Failure> {
         self.require("capture")?;
         if op != Op::ImageRead
             && let Some(mode) = args.get("delivery")
@@ -208,11 +226,12 @@ impl Session {
         if opts.annotate.is_some() {
             self.require("inspect")?
         }
-        let (native, offset) = self.source(op, &opts)?;
+        let source = self.source(op, &opts)?;
         let (origin, scale_120, frame_id) = self.desktop.image_geometry();
-        let mut capture =
-            self.images
-                .next_capture(&self.id, self.revision, frame_id, native, offset);
+        let transform = source.transform;
+        let mut capture = self
+            .images
+            .next_capture(&self.id, self.revision, frame_id, source);
         let mut rendered = capture.preview_image(opts.max_width_px);
         let scale = f64::from(scale_120) / 120.;
         let marks = if let Some(annotation) = opts.annotate {
@@ -234,6 +253,7 @@ impl Session {
                 surface: self.desktop.surface(),
                 origin,
                 scale_120,
+                transform,
                 parent: opts.capture,
                 mode: opts.delivery,
                 marks,
@@ -242,6 +262,13 @@ impl Session {
         self.images.current = Some(capture);
         Ok(result)
     }
+}
+
+struct CaptureSource {
+    native: RgbaImage,
+    offset: [u32; 2],
+    unrotated_size: [u32; 2],
+    transform: Transform,
 }
 
 fn crop_native(image: RgbaImage, region: Option<[u32; 4]>) -> Result<(RgbaImage, [u32; 2]), Code> {
@@ -260,6 +287,7 @@ struct DeliveryOptions {
     surface: String,
     origin: [f64; 2],
     scale_120: u32,
+    transform: Transform,
     parent: Option<String>,
     mode: Delivery,
     marks: Option<Value>,
@@ -271,8 +299,7 @@ impl Store {
         scope: &str,
         revision: u64,
         frame_id: u64,
-        native: RgbaImage,
-        offset: [u32; 2],
+        source: CaptureSource,
     ) -> Capture {
         self.serial += 1;
         Capture {
@@ -281,12 +308,34 @@ impl Store {
             revision,
             frame_id,
             created: Instant::now(),
-            native,
-            offset,
+            native: source.native,
+            offset: source.offset,
+            unrotated_size: source.unrotated_size,
+            transform: source.transform,
             preview: [0; 2],
             targets: Vec::new(),
             window_marks: WindowMarks::default(),
         }
+    }
+
+    pub(crate) fn png_bytes(&self, handle: &str) -> Option<&[u8]> {
+        self.delivery.png_bytes(handle)
+    }
+
+    pub(crate) fn capture_meta(
+        &self,
+        id: &str,
+        scale_120: u32,
+    ) -> Option<crate::scenario::snap::CaptureMeta> {
+        let capture = self.current.as_ref().filter(|c| c.id == id)?;
+        Some(crate::scenario::snap::CaptureMeta {
+            unrotated_size: capture.unrotated_size,
+            native_size: capture.native.dimensions().into(),
+            preview_size: capture.preview,
+            offset_px: capture.offset,
+            scale_120,
+            transform: capture.transform,
+        })
     }
 
     pub(crate) fn read(&mut self, request: command::ImageRead) -> Response {
@@ -303,7 +352,14 @@ impl Store {
         controls: Vec<ApplicationControl>,
     ) -> Result<Value, Failure> {
         let (native, offset) = crop_native(pixels, options.region_px)?;
-        let mut capture = self.next_capture(&surface, revision, frame_id, native, offset);
+        let unrotated_size = native.dimensions().into();
+        let source = CaptureSource {
+            native,
+            offset,
+            unrotated_size,
+            transform: Transform::Normal,
+        };
+        let mut capture = self.next_capture(&surface, revision, frame_id, source);
         capture.window = Some(surface.clone());
         let mut rendered = capture.preview_image(options.max_width_px.map(Into::into));
         let marks = options
@@ -319,6 +375,7 @@ impl Store {
                 surface,
                 origin: [0.; 2],
                 scale_120: 120,
+                transform: Transform::Normal,
                 parent: None,
                 mode: options.delivery,
                 marks,
@@ -339,17 +396,14 @@ impl Store {
             surface,
             origin,
             scale_120,
+            transform,
             parent,
             mode,
             marks,
         } = options;
         let scale = f64::from(scale_120) / 120.;
-        let Capture {
-            id,
-            frame_id,
-            offset,
-            ..
-        } = capture;
+        let origin_logical = crop_origin_logical(capture, origin, scale_120, transform)?;
+        let Capture { id, frame_id, .. } = capture;
         let mut png = Cursor::new(Vec::new());
         rendered
             .write_to(&mut png, ImageFormat::Png)
@@ -364,12 +418,10 @@ impl Store {
                     parent,
                     frame_id: *frame_id,
                     source_semantic_revision: capture.revision,
-                    origin_logical: std::array::from_fn(|i| {
-                        origin[i] + f64::from(offset[i]) / scale
-                    }),
+                    origin_logical,
                     scale_120,
                     scale,
-                    transform: Transform::Normal,
+                    transform,
                     preview_scale: Some(
                         f64::from(capture.preview[0]) / f64::from(capture.native.width()),
                     ),
@@ -387,6 +439,34 @@ impl Store {
                 Ok(result)
             })
     }
+}
+
+fn crop_origin_logical(
+    capture: &Capture,
+    origin: [f64; 2],
+    scale_120: u32,
+    transform: Transform,
+) -> Result<[f64; 2], Code> {
+    let scale = f64::from(scale_120) / 120.;
+    let delta = if transform == Transform::Normal {
+        capture.offset.map(f64::from)
+    } else {
+        let disp = transform::displayed_size(capture.unrotated_size, transform);
+        let crop_size: [u32; 2] = capture.native.dimensions().into();
+        if capture.offset == [0, 0] && crop_size == disp {
+            return Ok(origin);
+        }
+        let full =
+            CoordinateMapper::new([0.; 2], 120, transform, disp, disp).ok_or(Code::Internal)?;
+        let crop = CoordinateMapper::new([0.; 2], 120, transform, crop_size, crop_size)
+            .ok_or(Code::Internal)?;
+        let full_px = full
+            .pixel_center_logical(capture.offset)
+            .ok_or(Code::Internal)?;
+        let crop_px = crop.pixel_center_logical([0, 0]).ok_or(Code::Internal)?;
+        std::array::from_fn(|i| full_px[i] - crop_px[i])
+    };
+    Ok(std::array::from_fn(|i| origin[i] + delta[i] / scale))
 }
 
 fn check_size(result: &Value) -> Result<(), Failure> {
@@ -427,6 +507,7 @@ mod tests {
                 theme: None,
                 launcher_pins: None,
                 view: None,
+                transform: Transform::Normal,
             },
         )
         .expect("side bar");
@@ -447,5 +528,82 @@ mod tests {
         let width = plain["size_px"][0].as_u64().expect("width");
         assert!(with_tags["size_px"][0].as_u64().expect("strip") > width);
         assert!(map["marks"][0]["tag_bounds_px"][0].as_u64().expect("x") >= width);
+    }
+
+    fn deliver_rotated_crop(transform: Transform, origin: [f64; 2], scale_120: u32) -> [f64; 2] {
+        let mut store = Store::default();
+        let mut capture = store.next_capture(
+            "rot",
+            1,
+            1,
+            CaptureSource {
+                native: RgbaImage::new(50, 40),
+                offset: [17, 29],
+                unrotated_size: [200, 120],
+                transform,
+            },
+        );
+        let rendered = capture.preview_image(None);
+        let reply = store
+            .deliver(
+                &capture,
+                rendered,
+                DeliveryOptions {
+                    virtual_ms: None,
+                    surface: "bar".into(),
+                    origin,
+                    scale_120,
+                    transform,
+                    parent: None,
+                    mode: Delivery::Inline,
+                    marks: None,
+                },
+            )
+            .ok()
+            .expect("delivered");
+        serde_json::from_value(reply["origin_logical"].clone()).expect("origin_logical")
+    }
+
+    #[test]
+    fn crop_origin_logical_inverts_rotated_offset() {
+        let origin = [12.5, 34.0];
+        let scale_120 = 180;
+        let scale = f64::from(scale_120) / 120.;
+        let unrotated = [200_u32, 120_u32];
+        let offset = [17_u32, 29_u32];
+        let crop_size = [50_u32, 40_u32];
+        let probe = [11_u32, 23_u32];
+
+        for (transform, expected_delta) in [
+            (Transform::Rotate90, [200. - 29. - 40., 17.]),
+            (Transform::Rotate180, [200. - 17. - 50., 120. - 29. - 40.]),
+            (Transform::Rotate270, [29., 120. - 17. - 50.]),
+        ] {
+            let origin_logical = deliver_rotated_crop(transform, origin, scale_120);
+            let expected = [
+                origin[0] + expected_delta[0] / scale,
+                origin[1] + expected_delta[1] / scale,
+            ];
+            let disp = transform::displayed_size(unrotated, transform);
+            let full =
+                CoordinateMapper::new(origin, scale_120, transform, disp, disp).expect("full");
+            let crop =
+                CoordinateMapper::new(origin_logical, scale_120, transform, crop_size, crop_size)
+                    .expect("crop");
+            let full_pt = full
+                .pixel_center_logical([offset[0] + probe[0], offset[1] + probe[1]])
+                .expect("full pt");
+            let crop_pt = crop.pixel_center_logical(probe).expect("crop pt");
+            for axis in 0..2 {
+                assert!(
+                    (origin_logical[axis] - expected[axis]).abs() < 1e-9,
+                    "{transform:?} axis {axis}: {origin_logical:?} != {expected:?}"
+                );
+                assert!(
+                    (full_pt[axis] - crop_pt[axis]).abs() < 1e-9,
+                    "{transform:?} probe axis {axis}: {full_pt:?} != {crop_pt:?}"
+                );
+            }
+        }
     }
 }

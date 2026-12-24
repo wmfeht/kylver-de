@@ -82,6 +82,17 @@ impl Preflight {
                 );
                 self.predicate(expect)?;
             }
+            Step::Snap { .. } => {
+                let reason = match self.backend {
+                    Backend::Headless => {
+                        "snap is rejected on backend \"headless\": placeholder pixels cannot satisfy visual assertions"
+                    }
+                    Backend::Nested => {
+                        "snap is not supported on backend \"nested\": offline visual assertions require host \"offline\""
+                    }
+                };
+                anyhow::bail!("{reason}");
+            }
         }
         ensure!(self.mutations <= 256, "exceeds isolated request history");
         Ok(())

@@ -13,6 +13,8 @@ mod bluetooth;
 mod controls;
 #[path = "session/sliders.rs"]
 mod sliders;
+#[path = "session/visual.rs"]
+mod visual;
 
 struct Client {
     child: Child,

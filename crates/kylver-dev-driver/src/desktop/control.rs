@@ -444,6 +444,7 @@ mod tests {
                 theme: None,
                 launcher_pins: None,
                 view: None,
+                transform: kylver_protocol::automation::geometry::Transform::Normal,
             },
         )
         .expect("desktop");
@@ -472,6 +473,7 @@ mod tests {
                 theme: None,
                 launcher_pins: None,
                 view: None,
+                transform: kylver_protocol::automation::geometry::Transform::Normal,
             },
         )
         .expect("desktop");

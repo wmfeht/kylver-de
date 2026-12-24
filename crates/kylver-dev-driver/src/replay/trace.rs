@@ -56,6 +56,7 @@ pub(super) struct Evidence {
     target: Value,
     history: Vec<Value>,
     activation: Option<Value>,
+    snap: Option<Value>,
 }
 
 impl Evidence {
@@ -71,12 +72,18 @@ impl Evidence {
             target: Value::Null,
             history: desktop.effects(),
             activation: None,
+            snap: None,
         }
     }
 
     pub(super) fn begin(&mut self, desktop: &Desktop) {
         self.start_ms = desktop.now_ms;
         self.target = Value::Null;
+        self.snap = None;
+    }
+
+    pub(super) fn snap(&mut self, summary: Value) {
+        self.snap = Some(summary);
     }
 
     pub(super) fn control(&mut self, desktop: &Desktop, el: &ElementInfo) {
@@ -118,7 +125,7 @@ impl Evidence {
             .default_output()
             .ok()
             .map(|d| json!({"id":d.id, "muted":d.muted, "volume_pct":d.volume_pct}));
-        json!({
+        let mut entry = json!({
             "line":line,"command":step,"start_ms":self.start_ms,"at_ms":desktop.now_ms,
             "recipient":desktop.recipient,"ok":ok,"surface":self.state.surface,
             "default_output":audio,"config":self.config,
@@ -126,7 +133,11 @@ impl Evidence {
             "resolved":self.target,"frame_id":desktop.image_geometry().2,
             "semantic_revision":self.revision,"changes":changes,"effects":intercepted,
             "effect_history_full":self.history.len() >= 256
-        })
+        });
+        if let Some(snap) = self.snap.take() {
+            entry["snap"] = snap;
+        }
+        entry
     }
 }
 

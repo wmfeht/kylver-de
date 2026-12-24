@@ -75,7 +75,13 @@ mod tests {
     #[test]
     fn isolated_click_uses_current_preview_centers_and_window_crop() {
         let mut store = Store::default();
-        let mut capture = store.next_capture("win", 42, 7, RgbaImage::new(25, 13), [20, 30]);
+        let source = super::super::CaptureSource {
+            native: RgbaImage::new(25, 13),
+            offset: [20, 30],
+            unrotated_size: [25, 13],
+            transform: Transform::Normal,
+        };
+        let mut capture = store.next_capture("win", 42, 7, source);
         capture.preview_image(Some(10));
         let id = capture.id.clone();
         store.current = Some(capture);
