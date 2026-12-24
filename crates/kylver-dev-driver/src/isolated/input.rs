@@ -3,7 +3,7 @@
 mod pointer;
 pub(crate) mod sequence;
 
-use std::io::{self, BufRead, BufReader, Read};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::fd::AsFd;
 use std::process::Child;
 use std::time::{Duration, Instant};
@@ -400,10 +400,22 @@ fn submit(child: &mut Child, batch: &Batch) -> Result<Option<Answer>, Code> {
 }
 
 const HOST_TIMEOUT: Duration = Duration::from_secs(2);
+const DEFAULT_FRAME_BYTES: usize = 4096;
 
 pub(super) struct ExchangeWindow {
     pub(super) submit_by: Instant,
     pub(super) reply_timeout: Duration,
+}
+
+struct FrameSpec<'a> {
+    window: &'a ExchangeWindow,
+    limit: usize,
+}
+
+pub(super) fn encode_request(request: &impl Serialize, limit: usize) -> Result<Vec<u8>, Code> {
+    let mut encoded = Vec::new();
+    write_frame(&mut encoded, request, limit).map_err(|_| Code::InvalidArgument)?;
+    Ok(encoded)
 }
 
 pub(super) fn exchange<T>(
@@ -412,6 +424,27 @@ pub(super) fn exchange<T>(
     receive: impl FnOnce(&mut dyn BufRead) -> Option<T>,
 ) -> Result<Option<T>, Code> {
     exchange_until(child, request, Instant::now() + HOST_TIMEOUT, receive)
+}
+
+pub(super) fn exchange_bounded<T>(
+    child: &mut Child,
+    request: &impl Serialize,
+    limit: usize,
+    receive: impl FnOnce(&mut dyn BufRead) -> Option<T>,
+) -> Result<Option<T>, Code> {
+    let window = ExchangeWindow {
+        submit_by: Instant::now() + HOST_TIMEOUT,
+        reply_timeout: HOST_TIMEOUT,
+    };
+    exchange_with_spec(
+        child,
+        request,
+        FrameSpec {
+            window: &window,
+            limit,
+        },
+        receive,
+    )
 }
 
 pub(super) fn exchange_until<T>(
@@ -437,19 +470,36 @@ pub(super) fn exchange_for<T>(
     window: ExchangeWindow,
     receive: impl FnOnce(&mut dyn BufRead) -> Option<T>,
 ) -> Result<Option<T>, Code> {
+    exchange_with_spec(
+        child,
+        request,
+        FrameSpec {
+            window: &window,
+            limit: DEFAULT_FRAME_BYTES,
+        },
+        receive,
+    )
+}
+
+fn exchange_with_spec<T>(
+    child: &mut Child,
+    request: &impl Serialize,
+    spec: FrameSpec<'_>,
+    receive: impl FnOnce(&mut dyn BufRead) -> Option<T>,
+) -> Result<Option<T>, Code> {
+    let encoded = encode_request(request, spec.limit)?;
     let tx = child.stdin.as_ref().ok_or(Code::Unavailable)?;
-    let writable = ready(tx, PollFlags::OUT, window.submit_by);
-    if Instant::now() >= window.submit_by {
+    let writable = ready(tx, PollFlags::OUT, spec.window.submit_by);
+    if Instant::now() >= spec.window.submit_by {
         return Err(Code::Timeout);
     }
     writable.map_err(|_| Code::Unavailable)?;
     // Drain a submitted request even if the wait expires, so its reply and clock stay in sync.
-    let deadline = Instant::now() + window.reply_timeout;
+    let deadline = Instant::now() + spec.window.reply_timeout;
     let mut tx = child.stdin.take().ok_or(Code::Unavailable)?;
     let rx = child.stdout.take().ok_or(Code::Unavailable)?;
-    // One writer, with a frame bounded to Linux PIPE_BUF. Retire both ends on any
-    // uncertain reply so a delayed response cannot acknowledge the next request.
-    if write_frame(&mut tx, request, 4096).is_err() {
+    // Retire both ends on any uncertain reply so a delayed response cannot acknowledge the next request.
+    if tx.write_all(&encoded).and_then(|()| tx.flush()).is_err() {
         return Ok(None);
     }
     let mut reader = BufReader::new(Timed(rx, deadline));

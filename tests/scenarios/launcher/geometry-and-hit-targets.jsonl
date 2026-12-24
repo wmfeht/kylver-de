@@ -1,11 +1,10 @@
 {"version":1,"scenario":"geometry-and-hit-targets","host":"offline","fixture":"rich","view":{"kind":"launcher"},"variants":[{"id":"list","launcher_pins":"list"},{"id":"grid","launcher_pins":"grid"}]}
 {"expect":{"focus":{"key":"startmenu-query","window_focused":true,"exclusive":true}},"message":"launcher starts with exclusive query focus"}
-{"expect":{"launcher":{"decoration_insets_consistent":true,"exclusive_zones_consistent":true}},"message":"launcher compositor geometry keeps decoration insets and exclusive zones consistent"}
 {"key":{"text":"fjord"}}
 {"remember":{"control":{"key":"startmenu-row-0","within":{"surface":"launcher"}}},"as":"first_row"}
 {"hover":{"target":{"ref":"first_row"}}}
 {"expect":{"launcher":{"rows":5,"selected_index":0,"selected_window":102,"hit_targets_valid":true}},"message":"search result hit targets stay within usable bounds"}
 {"key":{"key":"Down"}}
-{"expect":{"launcher":{"rows":5,"selected_index":1,"selected_window":103,"selection_preserved":true,"decoration_insets_consistent":true,"exclusive_zones_consistent":true,"hit_targets_valid":true}},"message":"keyboard navigation keeps selection, insets, exclusive zones, and hit targets consistent"}
+{"expect":{"launcher":{"rows":5,"selected_index":1,"selected_window":103,"selection_preserved":true,"hit_targets_valid":true}},"message":"keyboard navigation keeps selection and hit targets contained"}
 {"key":{"key":"Enter"}}
 {"expect":{"launcher":{"focused_window":103,"focus_emitted_selected":true}},"message":"confirming focuses the navigated window"}

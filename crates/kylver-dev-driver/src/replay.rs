@@ -125,10 +125,10 @@ impl Replay {
     ) -> bool {
         check
             .decoration_insets_consistent
-            .is_none_or(|expected| state.decoration_insets_consistent == expected)
+            .is_none_or(|expected| state.decoration_insets_consistent == Some(expected))
             && check
                 .exclusive_zones_consistent
-                .is_none_or(|expected| state.exclusive_zones_consistent == expected)
+                .is_none_or(|expected| state.exclusive_zones_consistent == Some(expected))
             && check
                 .hit_targets_valid
                 .is_none_or(|expected| state.hit_targets_valid == expected)

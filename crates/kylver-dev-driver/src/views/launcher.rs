@@ -39,14 +39,17 @@ fn launcher_projection(tree: &PanelTree) -> Result<PanelTree> {
     Ok(tree)
 }
 
-fn inset_rect(outer: [i32; 4], insets: [i32; 4]) -> [i32; 4] {
-    let [top, right, bottom, left] = insets;
-    [
-        outer[0] + left,
-        outer[1] + top,
-        (outer[2] - left - right).max(0),
-        (outer[3] - top - bottom).max(0),
-    ]
+fn inset_rect(outer: [i32; 4], insets: [i32; 4]) -> Option<[i32; 4]> {
+    if insets.iter().any(|&v| v < 0) {
+        return None;
+    }
+    let [x, y, w, h] = outer.map(i64::from);
+    let [top, right, bottom, left] = insets.map(i64::from);
+    let nx = i32::try_from(x + left).ok()?;
+    let ny = i32::try_from(y + top).ok()?;
+    let nw = i32::try_from((w - left - right).max(0)).ok()?;
+    let nh = i32::try_from((h - top - bottom).max(0)).ok()?;
+    Some([nx, ny, nw, nh])
 }
 
 fn output_logical_bounds(output: &kylver_protocol::ipc::OutputSummary) -> [i32; 4] {
@@ -60,69 +63,61 @@ fn output_logical_bounds(output: &kylver_protocol::ipc::OutputSummary) -> [i32; 
     }
 }
 
-fn populate_output_geometry(index: usize, output: &mut kylver_protocol::ipc::OutputSummary) {
-    let insets = if index == 0 {
-        [32, 0, 0, 0]
-    } else {
-        [0, 0, 0, 0]
-    };
-    if output.exclusive_zones.is_none() {
-        output.exclusive_zones = Some(insets);
-    }
-    if output.usable_bounds_logical.is_none() {
-        let outer = output_logical_bounds(output);
-        output.usable_bounds_logical = Some(inset_rect(outer, insets));
-    }
-}
-
-fn populate_window_geometry(window: &mut kylver_protocol::ipc::WindowSummary) {
-    let insets = [28, 2, 2, 2];
-    if window.decoration_insets.is_none() {
-        window.decoration_insets = Some(insets);
-    }
-    if window.content_bounds_logical.is_none() {
-        window.content_bounds_logical = Some(inset_rect(window.geometry, insets));
-    }
-}
-
-fn populate_geometry_metadata(compositor: &mut CompositorSnapshot) {
-    for (index, output) in compositor.outputs.iter_mut().enumerate() {
-        populate_output_geometry(index, output);
-    }
-    for window in &mut compositor.windows {
-        populate_window_geometry(window);
-    }
-}
-
-fn output_geometry_valid(output: &kylver_protocol::ipc::OutputSummary) -> bool {
-    let (Some(insets), Some(usable)) = (output.exclusive_zones, output.usable_bounds_logical)
-    else {
-        return false;
+fn output_geometry_valid(output: &kylver_protocol::ipc::OutputSummary) -> Option<bool> {
+    let (insets, usable) = match (output.exclusive_zones, output.usable_bounds_logical) {
+        (None, None) => return None,
+        (Some(insets), Some(usable)) => (insets, usable),
+        _ => return Some(false),
     };
     let outer = output_logical_bounds(output);
-    insets.iter().all(|&v| v >= 0)
-        && usable[2] > 0
-        && usable[3] > 0
-        && inset_rect(outer, insets) == usable
+    Some(usable[2] > 0 && usable[3] > 0 && inset_rect(outer, insets) == Some(usable))
 }
 
-fn window_geometry_valid(window: &kylver_protocol::ipc::WindowSummary) -> bool {
-    let (Some(insets), Some(content)) = (window.decoration_insets, window.content_bounds_logical)
-    else {
-        return false;
+fn window_geometry_valid(window: &kylver_protocol::ipc::WindowSummary) -> Option<bool> {
+    let (insets, content) = match (window.decoration_insets, window.content_bounds_logical) {
+        (None, None) => return None,
+        (Some(insets), Some(content)) => (insets, content),
+        _ => return Some(false),
     };
-    insets.iter().all(|&v| v >= 0)
-        && content[2] > 0
-        && content[3] > 0
-        && inset_rect(window.geometry, insets) == content
+    Some(content[2] > 0 && content[3] > 0 && inset_rect(window.geometry, insets) == Some(content))
 }
 
-fn geometry_consistency(compositor: &CompositorSnapshot) -> (bool, bool) {
-    let exclusive_ok =
-        !compositor.outputs.is_empty() && compositor.outputs.iter().all(output_geometry_valid);
-    let decoration_ok =
-        !compositor.windows.is_empty() && compositor.windows.iter().all(window_geometry_valid);
+fn fold_consistency(items: impl IntoIterator<Item = Option<bool>>) -> Option<bool> {
+    let mut saw_any = false;
+    let mut all_valid = true;
+    for valid in items.into_iter().flatten() {
+        saw_any = true;
+        all_valid &= valid;
+    }
+    saw_any.then_some(all_valid)
+}
+
+fn geometry_consistency(compositor: &CompositorSnapshot) -> (Option<bool>, Option<bool>) {
+    let exclusive_ok = fold_consistency(compositor.outputs.iter().map(output_geometry_valid));
+    let decoration_ok = fold_consistency(compositor.windows.iter().map(window_geometry_valid));
     (decoration_ok, exclusive_ok)
+}
+
+fn rect_contained_in(bounds: [f32; 4], container: [f32; 4]) -> bool {
+    let [x, y, w, h] = bounds;
+    let [ux, uy, uw, uh] = container;
+    w > 0.0
+        && h > 0.0
+        && uw > 0.0
+        && uh > 0.0
+        && x >= ux
+        && y >= uy
+        && x + w <= ux + uw
+        && y + h <= uy + uh
+}
+
+fn row_targets_contained(
+    bounds_list: impl IntoIterator<Item = Option<[f32; 4]>>,
+    container: [f32; 4],
+) -> bool {
+    bounds_list
+        .into_iter()
+        .all(|entry| entry.is_some_and(|bounds| rect_contained_in(bounds, container)))
 }
 
 pub(crate) struct LauncherSnapshot {
@@ -135,8 +130,8 @@ pub(crate) struct LauncherSnapshot {
     pub(crate) selection_preserved: bool,
     pub(crate) focus_emitted_selected: bool,
     pub(crate) removed_not_focused: bool,
-    pub(crate) decoration_insets_consistent: bool,
-    pub(crate) exclusive_zones_consistent: bool,
+    pub(crate) decoration_insets_consistent: Option<bool>,
+    pub(crate) exclusive_zones_consistent: Option<bool>,
     pub(crate) hit_targets_valid: bool,
 }
 
@@ -175,7 +170,6 @@ impl LauncherView {
         for window in &mut compositor.windows {
             window.title = format!("Fjord {}", window.id);
         }
-        populate_geometry_metadata(&mut compositor);
         hub.update_compositor_snapshot(compositor.clone());
         Self::from_hub(hub, compositor, pins, cfg)
     }
@@ -303,31 +297,26 @@ impl LauncherView {
         self.window(self.panel.cpu_runtime().runtime().state.search_selected)
     }
 
+    fn hit_target_container(&self) -> [f32; 4] {
+        self.compositor
+            .outputs
+            .first()
+            .and_then(|o| o.usable_bounds_logical)
+            .map_or([0.0, 0.0, self.size.0, self.size.1], |r| {
+                r.map(|v| v as f32)
+            })
+    }
+
     fn hit_targets_valid(&self, rows: usize) -> bool {
         if rows == 0 {
             return true;
         }
         let runtime = self.panel.cpu_runtime().runtime();
-        let usable = self
-            .compositor
-            .outputs
-            .first()
-            .and_then(|o| o.usable_bounds_logical)
-            .unwrap_or([0, 0, self.size.0.round() as i32, self.size.1.round() as i32]);
-        let [ux, uy, uw, uh] = usable.map(|v| v as f32);
-        (0..rows).all(|index| {
-            let key = row_element_key(index);
-            let Some((bounds, _)) = runtime.presented(&key) else {
-                return false;
-            };
-            let [x, y, w, h] = bounds;
-            if w <= 0.0 || h <= 0.0 {
-                return false;
-            }
-            let cx = x + w * 0.5;
-            let cy = y + h * 0.5;
-            cx >= ux && cx < ux + uw && cy >= uy && cy < uy + uh
-        })
+        let container = self.hit_target_container();
+        row_targets_contained(
+            (0..rows).map(|index| runtime.presented(&row_element_key(index)).map(|(b, _)| b)),
+            container,
+        )
     }
 
     pub(crate) fn state_snapshot(&self) -> LauncherSnapshot {
@@ -505,8 +494,10 @@ impl LauncherView {
         let hit_targets_valid =
             self.hit_targets_valid(self.panel.cpu_runtime().runtime().state.search_rows.len());
         ensure!(
-            decoration_insets_consistent && exclusive_zones_consistent && hit_targets_valid,
-            "launcher geometry or hit target mismatch (insets={decoration_insets_consistent}, exclusive={exclusive_zones_consistent}, hits={hit_targets_valid})"
+            decoration_insets_consistent != Some(false)
+                && exclusive_zones_consistent != Some(false)
+                && hit_targets_valid,
+            "launcher geometry or hit target mismatch (insets={decoration_insets_consistent:?}, exclusive={exclusive_zones_consistent:?}, hits={hit_targets_valid})"
         );
         self.key(Key::Enter)?;
         ensure!(
@@ -600,5 +591,93 @@ mod tests {
             .remove_preceding_result()
             .expect_err("drifted target must fail");
         assert!(err.to_string().contains("selection drifted"), "{err}");
+    }
+
+    #[test]
+    fn geometry_consistency_reports_absent_valid_and_corrupted_metadata() {
+        let mut comp = build_compositor_snapshot(FixtureProfile::Rich, SIZE, 1.);
+        assert_eq!(geometry_consistency(&comp), (None, None));
+
+        comp.outputs[0].exclusive_zones = Some([32, 0, 0, 0]);
+        assert_eq!(geometry_consistency(&comp), (None, Some(false)));
+
+        let outer = output_logical_bounds(&comp.outputs[0]);
+        comp.outputs[0].usable_bounds_logical = inset_rect(outer, [32, 0, 0, 0]);
+        let win_geom = comp.windows[0].geometry;
+        comp.windows[0].decoration_insets = Some([28, 2, 2, 2]);
+        comp.windows[0].content_bounds_logical = inset_rect(win_geom, [28, 2, 2, 2]);
+        assert_eq!(geometry_consistency(&comp), (Some(true), Some(true)));
+
+        let mut bad_usable = comp.clone();
+        bad_usable.outputs[0].usable_bounds_logical = Some([0, 0, 1440, 900]);
+        assert_eq!(geometry_consistency(&bad_usable), (Some(true), Some(false)));
+
+        let mut bad_content = comp.clone();
+        bad_content.windows[0].content_bounds_logical = Some(win_geom);
+        assert_eq!(
+            geometry_consistency(&bad_content),
+            (Some(false), Some(true))
+        );
+
+        let mut neg_insets = comp.clone();
+        neg_insets.outputs[0].exclusive_zones = Some([-1, 0, 0, 0]);
+        neg_insets.windows[0].decoration_insets = Some([0, -2, 0, 0]);
+        assert_eq!(
+            geometry_consistency(&neg_insets),
+            (Some(false), Some(false))
+        );
+
+        let mut half_window = comp.clone();
+        half_window.windows[0].content_bounds_logical = None;
+        assert_eq!(
+            geometry_consistency(&half_window),
+            (Some(false), Some(true))
+        );
+
+        assert_eq!(inset_rect([i32::MAX, 0, 10, 10], [0, 0, 0, 1]), None);
+    }
+
+    #[test]
+    fn offline_launcher_does_not_synthesize_geometry_metadata() {
+        let cfg = ViewConfig {
+            fixture: FixtureProfile::Rich,
+            theme: None,
+            size: SIZE,
+            scale: 1.,
+        };
+        let launcher = LauncherView::open(LauncherPins::List, cfg).expect("open launcher");
+        let snap = launcher.state_snapshot();
+        assert_eq!(snap.decoration_insets_consistent, None);
+        assert_eq!(snap.exclusive_zones_consistent, None);
+    }
+
+    #[test]
+    fn hit_target_containment_rejects_partially_overflowing_rows() {
+        let container = [0.0, 32.0, 1440.0, 868.0];
+        assert!(row_targets_contained(
+            [Some([100.0, 64.0, 400.0, 40.0])],
+            container
+        ));
+        assert!(!row_targets_contained(
+            [Some([1240.0, 64.0, 400.0, 40.0])],
+            container
+        ));
+        assert!(!row_targets_contained(
+            [Some([100.0, 20.0, 400.0, 40.0])],
+            container
+        ));
+        assert!(!row_targets_contained(
+            [Some([-10.0, 64.0, 400.0, 40.0])],
+            container
+        ));
+        assert!(!row_targets_contained(
+            [Some([100.0, 880.0, 400.0, 40.0])],
+            container
+        ));
+        assert!(!row_targets_contained(
+            [Some([100.0, 64.0, 0.0, 40.0])],
+            container
+        ));
+        assert!(!row_targets_contained([None], container));
     }
 }

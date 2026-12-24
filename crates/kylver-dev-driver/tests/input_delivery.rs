@@ -515,6 +515,7 @@ fn chords_down_up_and_held_buttons_reach_intended_client() {
 }
 
 fn assert_chords_delivered(state: &ClientState) {
+    let mod_mask = MOD_SHIFT | MOD_CTRL | MOD_ALT | MOD_SUPER;
     for (code, expected_mods) in [
         (46, MOD_CTRL),
         (47, MOD_CTRL),
@@ -529,7 +530,7 @@ fn assert_chords_delivered(state: &ClientState) {
             state
                 .keys
                 .iter()
-                .any(|&(k, s, m)| k == code && s == 1 && (m & expected_mods) == expected_mods),
+                .any(|&(k, s, m)| k == code && s == 1 && (m & mod_mask) == expected_mods),
             "missing chord key={code} mods={expected_mods:#x} in {:?}",
             state.keys
         );

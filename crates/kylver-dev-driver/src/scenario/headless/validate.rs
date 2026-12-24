@@ -66,7 +66,7 @@ impl Preflight {
                 if let Some(code) = expect_error {
                     check_error_code(code)?;
                 }
-                self.window_action(window, virtual_only, expect_error.is_some())?;
+                self.window_action(window, virtual_only, expect_error.as_deref())?;
                 self.mutations += 1;
             }
             Step::Desktop {
@@ -76,7 +76,8 @@ impl Preflight {
                 if let Some(code) = expect_error {
                     check_error_code(code)?;
                 }
-                self.desktop(desktop, expect_error.is_some())?;
+                let allow_stale = expect_error.as_deref() == Some("stale_target");
+                self.desktop(desktop, allow_stale)?;
                 self.mutations += 1;
             }
             Step::Fault { fault } => self.fault(fault, virtual_only)?,
@@ -166,8 +167,9 @@ impl Preflight {
         &mut self,
         window: &Window,
         virtual_only: bool,
-        allow_stale: bool,
+        expect_error: Option<&str>,
     ) -> Result<()> {
+        let allow_stale = expect_error == Some("stale_target");
         let id = self.window(&window.target)?;
         if !allow_stale {
             ensure!(!self.closed.contains(&id), "closed window alias");
@@ -181,7 +183,7 @@ impl Preflight {
                 ensure!(virtual_only, "window moves require virtual timing");
                 self.check_output_alias(output, allow_stale)?;
             }
-            WindowAction::Close {} if !allow_stale => {
+            WindowAction::Close {} if expect_error.is_none() => {
                 self.closed.insert(id);
             }
             WindowAction::Close {}

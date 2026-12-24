@@ -9,9 +9,11 @@ use kylver_protocol::automation::{
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use super::{Code, MAX_TAPS, exchange, printable};
+use super::{Code, MAX_TAPS, encode_request, exchange, exchange_bounded, printable};
 
 const MAX_REPLY_BYTES: usize = 512;
+// Matches kylver-test-host's read_frame limit.
+pub(super) const MAX_FRAME_BYTES: usize = 16_384;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -325,20 +327,22 @@ pub(super) fn build_request(target: TargetSpec, input: &Input) -> Result<Sequenc
         None | Some(Route::Target) => InputRoute::Window,
     };
     let steps = build_steps(&input.events, route)?;
-    Ok(SequenceRequest {
+    let req = SequenceRequest {
         window: target.window,
         revision: target.revision,
         dry_run: target.dry_run,
         route,
         steps,
-    })
+    };
+    encode_request(&req, MAX_FRAME_BYTES)?;
+    Ok(req)
 }
 
 pub(super) fn submit(
     child: &mut Child,
     req: &SequenceRequest,
 ) -> Result<Option<SequenceOutcome>, Code> {
-    exchange(child, req, |reader| {
+    exchange_bounded(child, req, MAX_FRAME_BYTES, |reader| {
         read_frame(reader, MAX_REPLY_BYTES).ok().flatten()
     })
 }
@@ -514,5 +518,72 @@ mod tests {
         assert_eq!(req.revision, 3);
         assert!(req.dry_run);
         assert_eq!(req.steps.len(), 1);
+    }
+
+    #[test]
+    fn oversized_sequence_rejects_without_breaking_session_pipe() {
+        let mut child = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                r#"read -r req || exit 1
+                printf '{"status":"accepted","completed_steps":1,"partial_events":0,"released":false}\n'"#,
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("mock host");
+
+        let oversized = SequenceRequest {
+            window: 7,
+            revision: 3,
+            dry_run: false,
+            route: InputRoute::Window,
+            steps: vec![
+                SequenceStep::Key {
+                    key: 46,
+                    modifiers: vec![
+                        Modifier::Ctrl,
+                        Modifier::Shift,
+                        Modifier::Alt,
+                        Modifier::Super,
+                    ],
+                    action: KeyStepAction::Tap,
+                    before: None,
+                };
+                MAX_TAPS
+            ],
+        };
+        assert_eq!(submit(&mut child, &oversized), Err(Code::InvalidArgument));
+
+        let mid_sized = SequenceRequest {
+            window: 7,
+            revision: 3,
+            dry_run: false,
+            route: InputRoute::Window,
+            steps: vec![
+                SequenceStep::Key {
+                    key: 30,
+                    modifiers: vec![],
+                    action: KeyStepAction::Tap,
+                    before: None,
+                };
+                120
+            ],
+        };
+        let mid_bytes = encode_request(&mid_sized, MAX_FRAME_BYTES).expect("fits host limit");
+        assert!(mid_bytes.len() > 4096 && mid_bytes.len() <= MAX_FRAME_BYTES);
+
+        let reply = submit(&mut child, &mid_sized).expect("pipe remains reusable");
+        assert_eq!(
+            reply,
+            Some(SequenceOutcome {
+                status: SequenceStatus::Accepted,
+                completed_steps: 1,
+                partial_events: 0,
+                released: false,
+                reason: None,
+            })
+        );
+        assert!(child.wait().expect("mock status").success());
     }
 }

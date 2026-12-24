@@ -120,10 +120,14 @@ impl Output {
             return Ok(true);
         };
         let insets = self.exclusive_zones.context("missing exclusive_zones")?;
+        ensure!(
+            insets.iter().all(|&v| v >= 0),
+            "negative exclusive_zones insets"
+        );
         let usable = self
             .usable_bounds_logical
             .context("missing usable_bounds_logical")?;
-        Ok((inset_rect(self.bounds_logical, insets) == usable) == expected)
+        Ok((inset_rect(self.bounds_logical, insets) == Some(usable)) == expected)
     }
 }
 
@@ -201,10 +205,11 @@ impl Window {
         let insets = self
             .decoration_insets
             .context("missing decoration_insets")?;
+        ensure!(insets.iter().all(|&v| v >= 0), "negative decoration_insets");
         let content = self
             .content_bounds_logical
             .context("missing content_bounds_logical")?;
-        Ok((inset_rect(outer, insets) == content) == expected)
+        Ok((inset_rect(outer, insets) == Some(content)) == expected)
     }
 
     fn hit_target_valid(&self, expected: Option<bool>, outputs: &[Output]) -> Result<bool> {
@@ -213,17 +218,20 @@ impl Window {
         };
         let visual = bounds(self.visual_bounds_logical)?;
         let content = bounds(self.content_bounds_logical)?;
-        let cx = (content[0] + content[2]) / 2;
-        let cy = (content[1] + content[3]) / 2;
+        let cx = content[0] + (content[2] - content[0]) / 2;
+        let cy = content[1] + (content[3] - content[1]) / 2;
         let inside_visual = contains_point(visual, cx, cy) && contains_rect(visual, content);
-        let inside_usable = self
-            .output
-            .as_deref()
-            .and_then(|id| outputs.iter().find(|o| o.id == id))
-            .and_then(|o| o.usable_bounds_logical)
-            .is_none_or(|usable| {
-                bounds(Some(usable)).is_ok_and(|rect| contains_point(rect, cx, cy))
-            });
+        let output_id = self.output.as_deref().context("missing window output")?;
+        let output = outputs
+            .iter()
+            .find(|o| o.id == output_id)
+            .context("window output missing from scene")?;
+        let usable = bounds(Some(
+            output
+                .usable_bounds_logical
+                .context("missing usable_bounds_logical")?,
+        ))?;
+        let inside_usable = contains_point(usable, cx, cy);
         Ok((inside_visual && inside_usable) == expected)
     }
 }
@@ -350,14 +358,17 @@ fn bounds(rect: Option<[i32; 4]>) -> Result<[i64; 4]> {
     Ok([x, y, x + w, y + h])
 }
 
-fn inset_rect(outer: [i32; 4], insets: [i32; 4]) -> [i32; 4] {
-    let [top, right, bottom, left] = insets;
-    [
-        outer[0] + left,
-        outer[1] + top,
-        (outer[2] - left - right).max(0),
-        (outer[3] - top - bottom).max(0),
-    ]
+fn inset_rect(outer: [i32; 4], insets: [i32; 4]) -> Option<[i32; 4]> {
+    if insets.iter().any(|&v| v < 0) {
+        return None;
+    }
+    let [x, y, w, h] = outer.map(i64::from);
+    let [top, right, bottom, left] = insets.map(i64::from);
+    let nx = i32::try_from(x + left).ok()?;
+    let ny = i32::try_from(y + top).ok()?;
+    let nw = i32::try_from((w - left - right).max(0)).ok()?;
+    let nh = i32::try_from((h - top - bottom).max(0)).ok()?;
+    Some([nx, ny, nw, nh])
 }
 
 fn contains_point(rect: [i64; 4], x: i64, y: i64) -> bool {
@@ -370,4 +381,110 @@ fn contains_rect(outer: [i64; 4], inner: [i64; 4]) -> bool {
 
 fn disjoint(a: [i64; 4], b: [i64; 4]) -> bool {
     a[2] <= b[0] || b[2] <= a[0] || a[3] <= b[1] || b[3] <= a[1]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_output(id: &str, usable: Option<[i32; 4]>, exclusive: Option<[i32; 4]>) -> Output {
+        Output {
+            id: id.to_owned(),
+            active_workspace: 1,
+            active_layout: "kylver.dwindle".to_owned(),
+            scale_120: 120,
+            transform: 0,
+            bounds_logical: [0, 0, 1440, 900],
+            exclusive_zones: exclusive,
+            usable_bounds_logical: usable,
+        }
+    }
+
+    fn sample_window(output: Option<&str>, insets: Option<[i32; 4]>) -> Window {
+        Window {
+            id: "w1".to_owned(),
+            app_id: "org.kylver.Fixture1".to_owned(),
+            workspace: 1,
+            output: output.map(str::to_owned),
+            focused: true,
+            floating: false,
+            stashed: false,
+            settling: false,
+            desired_bounds_logical: Some([0, 32, 720, 868]),
+            visual_bounds_logical: Some([0, 32, 720, 868]),
+            decoration_insets: insets,
+            content_bounds_logical: Some([2, 60, 716, 838]),
+            modal_parent: None,
+        }
+    }
+
+    #[test]
+    fn hit_target_valid_requires_window_output_and_usable_bounds() {
+        let win_no_output = sample_window(None, Some([28, 2, 2, 2]));
+        let err = win_no_output
+            .hit_target_valid(Some(true), &[])
+            .expect_err("missing window output must error");
+        assert!(err.to_string().contains("missing window output"), "{err}");
+
+        let win = sample_window(Some("out-1"), Some([28, 2, 2, 2]));
+        let err = win
+            .hit_target_valid(Some(true), &[])
+            .expect_err("output absent from scene must error");
+        assert!(err.to_string().contains("missing from scene"), "{err}");
+
+        let out_no_usable = sample_output("out-1", None, Some([32, 0, 0, 0]));
+        let err = win
+            .hit_target_valid(Some(true), &[out_no_usable])
+            .expect_err("missing usable_bounds_logical must error");
+        assert!(
+            err.to_string().contains("missing usable_bounds_logical"),
+            "{err}"
+        );
+
+        let out_ok = sample_output("out-1", Some([0, 32, 1440, 868]), Some([32, 0, 0, 0]));
+        assert!(
+            win.hit_target_valid(Some(true), &[out_ok])
+                .expect("valid hit target")
+        );
+    }
+
+    #[test]
+    fn insets_checks_reject_negative_insets_and_handle_i32_overflow() {
+        let neg_out = sample_output("out-1", Some([0, 32, 1440, 868]), Some([-1, 0, 0, 0]));
+        assert!(
+            neg_out
+                .usable_consistent(Some(true))
+                .expect_err("negative exclusive_zones must error")
+                .to_string()
+                .contains("negative")
+        );
+
+        let neg_win = sample_window(Some("out-1"), Some([28, -2, 2, 2]));
+        assert!(
+            neg_win
+                .insets_consistent(Some(true))
+                .expect_err("negative decoration_insets must error")
+                .to_string()
+                .contains("negative")
+        );
+
+        assert_eq!(inset_rect([i32::MAX, 0, 10, 10], [0, 0, 0, 1]), None);
+        assert_eq!(inset_rect([0, i32::MAX, 10, 10], [1, 0, 0, 0]), None);
+        assert_eq!(
+            inset_rect([0, 0, i32::MAX, 10], [0, 1, 0, 1]),
+            Some([1, 0, i32::MAX - 2, 10])
+        );
+        assert_eq!(inset_rect([0, 0, 10, 10], [-1, 0, 0, 0]), None);
+        let overflow_out = Output {
+            bounds_logical: [i32::MAX, 0, 10, 10],
+            exclusive_zones: Some([0, 0, 0, 1]),
+            usable_bounds_logical: Some([i32::MAX, 0, 9, 10]),
+            ..sample_output("out-1", None, None)
+        };
+        assert!(
+            !overflow_out
+                .usable_consistent(Some(true))
+                .expect("overflow returns false")
+        );
+    }
 }
