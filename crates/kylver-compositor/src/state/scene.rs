@@ -96,7 +96,7 @@ impl KylverState {
         })
     }
 
-    pub(super) fn keyboard_owner(&self) -> Option<SceneTarget> {
+    pub(crate) fn keyboard_owner(&self) -> Option<SceneTarget> {
         if self.capture_blocked() {
             return None;
         }
@@ -106,7 +106,7 @@ impl KylverState {
         self.seat_target(self.keyboard.current_focus()?)
     }
 
-    pub(super) fn pointer_target(&self) -> Option<SceneTarget> {
+    pub(crate) fn pointer_target(&self) -> Option<SceneTarget> {
         if self.capture_blocked() {
             return None;
         }
@@ -119,7 +119,7 @@ impl KylverState {
             })
     }
 
-    pub(super) fn blocking_modal(&self) -> Option<SceneTarget> {
+    pub(crate) fn blocking_modal(&self) -> Option<SceneTarget> {
         if self.capture_blocked() {
             return Some(SceneTarget::Protected);
         }

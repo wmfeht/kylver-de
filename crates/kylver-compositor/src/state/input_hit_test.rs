@@ -360,7 +360,7 @@ impl KylverState {
         })
     }
 
-    pub(super) fn surface_under_point_with_window(
+    pub(crate) fn surface_under_point_with_window(
         &self,
         pos: Point<f64, Logical>,
     ) -> Option<(FocusTarget, Point<f64, Logical>, Option<WindowId>)> {
