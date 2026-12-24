@@ -118,6 +118,12 @@ pub struct LauncherCheck {
     pub focus_emitted_selected: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub removed_not_focused: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decoration_insets_consistent: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exclusive_zones_consistent: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hit_targets_valid: Option<bool>,
 }
 
 impl LauncherCheck {
@@ -136,8 +142,14 @@ impl LauncherCheck {
             || self.removed_not_focused.is_some()
     }
 
+    fn has_geometry_check(&self) -> bool {
+        self.decoration_insets_consistent.is_some()
+            || self.exclusive_zones_consistent.is_some()
+            || self.hit_targets_valid.is_some()
+    }
+
     fn has_any(&self) -> bool {
-        self.has_layout_check() || self.has_selection_check()
+        self.has_layout_check() || self.has_selection_check() || self.has_geometry_check()
     }
 }
 

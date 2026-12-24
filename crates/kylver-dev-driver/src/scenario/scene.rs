@@ -40,6 +40,14 @@ pub(super) struct Scene {
     settling: bool,
     overview: bool,
     overview_state: Option<Overview>,
+    #[serde(default)]
+    blocking_modal: Option<ModalRef>,
+}
+
+#[derive(Deserialize)]
+struct ModalRef {
+    #[serde(rename = "ref")]
+    target: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -55,6 +63,12 @@ struct Window {
     settling: bool,
     desired_bounds_logical: Option<[i32; 4]>,
     visual_bounds_logical: Option<[i32; 4]>,
+    #[serde(default)]
+    decoration_insets: Option<[i32; 4]>,
+    #[serde(default)]
+    content_bounds_logical: Option<[i32; 4]>,
+    #[serde(default)]
+    modal_parent: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -66,10 +80,18 @@ struct Output {
     scale_120: u32,
     transform: u8,
     bounds_logical: [i32; 4],
+    #[serde(default)]
+    exclusive_zones: Option<[i32; 4]>,
+    #[serde(default)]
+    usable_bounds_logical: Option<[i32; 4]>,
 }
 
 impl Output {
-    fn matches(&self, check: &OutputCheck) -> bool {
+    fn matches(&self, check: &OutputCheck) -> Result<bool> {
+        Ok(self.metadata_matches(check) && self.geometry_matches(check)?)
+    }
+
+    fn metadata_matches(&self, check: &OutputCheck) -> bool {
         check.absent != Some(true)
             && check.workspace.is_none_or(|v| v == self.active_workspace)
             && check
@@ -78,12 +100,39 @@ impl Output {
                 .is_none_or(|v| self.active_layout.strip_prefix("kylver.") == Some(v.as_str()))
             && check.scale_120.is_none_or(|v| v == self.scale_120)
             && check.transform.is_none_or(|v| v == self.transform)
+    }
+
+    fn geometry_matches(&self, check: &OutputCheck) -> Result<bool> {
+        Ok(check
+            .bounds_logical
+            .is_none_or(|v| v == self.bounds_logical)
             && check
-                .bounds_logical
-                .is_none_or(|v| v == self.bounds_logical)
+                .exclusive_zones
+                .is_none_or(|v| self.exclusive_zones == Some(v))
+            && check
+                .usable_bounds_logical
+                .is_none_or(|v| self.usable_bounds_logical == Some(v))
+            && self.usable_consistent(check.usable_insets_consistent)?)
+    }
+
+    fn usable_consistent(&self, expected: Option<bool>) -> Result<bool> {
+        let Some(expected) = expected else {
+            return Ok(true);
+        };
+        let insets = self.exclusive_zones.context("missing exclusive_zones")?;
+        let usable = self
+            .usable_bounds_logical
+            .context("missing usable_bounds_logical")?;
+        Ok((inset_rect(self.bounds_logical, insets) == usable) == expected)
     }
 }
 
+struct OverviewCheck<'a> {
+    active: bool,
+    filter: Option<&'a str>,
+    visible: Option<&'a [String]>,
+    selected: Option<&'a str>,
+}
 #[derive(Deserialize)]
 struct Overview {
     filter: String,
@@ -92,19 +141,45 @@ struct Overview {
 }
 
 impl Window {
-    fn matches(&self, check: &WindowCheck, aliases: &Bindings) -> Result<bool> {
+    fn matches(&self, check: &WindowCheck, outputs: &[Output], aliases: &Bindings) -> Result<bool> {
+        Ok(self.state_matches(check)
+            && self.relations_match(check, aliases)?
+            && self.geometry_matches(check, outputs)?)
+    }
+
+    fn state_matches(&self, check: &WindowCheck) -> bool {
+        check.absent != Some(true)
+            && check.focused.is_none_or(|v| v == self.focused)
+            && check.floating.is_none_or(|v| v == self.floating)
+            && check.stashed.is_none_or(|v| v == self.stashed)
+            && check.workspace.is_none_or(|v| v == self.workspace)
+    }
+
+    fn relations_match(&self, check: &WindowCheck, aliases: &Bindings) -> Result<bool> {
         let output = check
             .output
             .as_deref()
             .map(|alias| aliases.get(alias))
             .transpose()?;
+        let parent = check
+            .modal_parent
+            .as_deref()
+            .map(|alias| aliases.get(alias))
+            .transpose()?;
+        Ok(output.is_none_or(|id| self.output.as_deref() == Some(id))
+            && parent.is_none_or(|id| self.modal_parent.as_deref() == Some(id)))
+    }
+
+    fn geometry_matches(&self, check: &WindowCheck, outputs: &[Output]) -> Result<bool> {
         Ok(self.bounds_match(check.bounds_match)?
-            && check.absent != Some(true)
-            && check.focused.is_none_or(|v| v == self.focused)
-            && check.floating.is_none_or(|v| v == self.floating)
-            && check.stashed.is_none_or(|v| v == self.stashed)
-            && check.workspace.is_none_or(|v| v == self.workspace)
-            && output.is_none_or(|id| self.output.as_deref() == Some(id)))
+            && self.insets_consistent(check.content_insets_consistent)?
+            && self.hit_target_valid(check.hit_target_in_content, outputs)?
+            && check
+                .decoration_insets
+                .is_none_or(|v| self.decoration_insets == Some(v))
+            && check
+                .content_bounds_logical
+                .is_none_or(|v| self.content_bounds_logical == Some(v)))
     }
 
     fn bounds_match(&self, expected: Option<bool>) -> Result<bool> {
@@ -115,6 +190,42 @@ impl Window {
         let visual = bounds(self.visual_bounds_logical)?;
         Ok((desired == visual) == expected)
     }
+
+    fn insets_consistent(&self, expected: Option<bool>) -> Result<bool> {
+        let Some(expected) = expected else {
+            return Ok(true);
+        };
+        let outer = self
+            .visual_bounds_logical
+            .context("missing visual_bounds_logical")?;
+        let insets = self
+            .decoration_insets
+            .context("missing decoration_insets")?;
+        let content = self
+            .content_bounds_logical
+            .context("missing content_bounds_logical")?;
+        Ok((inset_rect(outer, insets) == content) == expected)
+    }
+
+    fn hit_target_valid(&self, expected: Option<bool>, outputs: &[Output]) -> Result<bool> {
+        let Some(expected) = expected else {
+            return Ok(true);
+        };
+        let visual = bounds(self.visual_bounds_logical)?;
+        let content = bounds(self.content_bounds_logical)?;
+        let cx = (content[0] + content[2]) / 2;
+        let cy = (content[1] + content[3]) / 2;
+        let inside_visual = contains_point(visual, cx, cy) && contains_rect(visual, content);
+        let inside_usable = self
+            .output
+            .as_deref()
+            .and_then(|id| outputs.iter().find(|o| o.id == id))
+            .and_then(|o| o.usable_bounds_logical)
+            .is_none_or(|usable| {
+                bounds(Some(usable)).is_ok_and(|rect| contains_point(rect, cx, cy))
+            });
+        Ok((inside_visual && inside_usable) == expected)
+    }
 }
 
 impl Scene {
@@ -123,16 +234,16 @@ impl Scene {
             Predicate::Window(check) => {
                 let id = aliases.get(&check.target)?;
                 match self.windows.iter().find(|w| w.id == id) {
-                    Some(window) => window.matches(check, aliases),
+                    Some(window) => window.matches(check, &self.outputs, aliases),
                     None => Ok(check.absent == Some(true)),
                 }
             }
             Predicate::Output(check) => {
                 let id = aliases.get(&check.target)?;
-                Ok(match self.outputs.iter().find(|o| o.id == id) {
+                match self.outputs.iter().find(|o| o.id == id) {
                     Some(output) => output.matches(check),
-                    None => check.absent == Some(true),
-                })
+                    None => Ok(check.absent == Some(true)),
+                }
             }
             Predicate::Overview {
                 active,
@@ -140,15 +251,40 @@ impl Scene {
                 visible,
                 selected,
             } => self.overview_matches(
-                *active,
-                filter.as_deref(),
-                visible.as_deref(),
-                selected.as_deref(),
+                OverviewCheck {
+                    active: *active,
+                    filter: filter.as_deref(),
+                    visible: visible.as_deref(),
+                    selected: selected.as_deref(),
+                },
                 aliases,
             ),
+            Predicate::BlockingModal { active, target } => {
+                self.modal_matches(*active, target.as_deref(), aliases)
+            }
             Predicate::TiledNonoverlap(expected) => Ok(self.tiles_separate()? == *expected),
             Predicate::Settled(expected) => Ok(self.settled() == *expected),
         }
+    }
+
+    fn modal_matches(
+        &self,
+        active: bool,
+        target: Option<&str>,
+        aliases: &Bindings,
+    ) -> Result<bool> {
+        let current = self
+            .blocking_modal
+            .as_ref()
+            .and_then(|m| m.target.as_deref());
+        if active != current.is_some() {
+            return Ok(false);
+        }
+        let Some(alias) = target else {
+            return Ok(true);
+        };
+        let expected = aliases.get(alias)?;
+        Ok(current == Some(expected))
     }
 
     pub fn contains_any(&self, targets: &[String]) -> bool {
@@ -161,30 +297,24 @@ impl Scene {
         !self.settling && !self.windows.iter().any(|w| w.settling)
     }
 
-    fn overview_matches(
-        &self,
-        active: bool,
-        filter: Option<&str>,
-        visible: Option<&[String]>,
-        selected: Option<&str>,
-        aliases: &Bindings,
-    ) -> Result<bool> {
-        if self.overview != active {
+    fn overview_matches(&self, check: OverviewCheck<'_>, aliases: &Bindings) -> Result<bool> {
+        if self.overview != check.active {
             return Ok(false);
         }
         let Some(state) = &self.overview_state else {
-            return Ok(!active);
+            return Ok(!check.active);
         };
-        let selection = selected.map(|v| aliases.get(v)).transpose()?;
-        let windows = visible
+        let selection = check.selected.map(|v| aliases.get(v)).transpose()?;
+        let windows = check
+            .visible
             .map(|list| {
                 list.iter()
                     .map(|v| aliases.get(v))
                     .collect::<Result<Vec<_>>>()
             })
             .transpose()?;
-        Ok(active
-            && filter.is_none_or(|v| v == state.filter)
+        Ok(check.active
+            && check.filter.is_none_or(|v| v == state.filter)
             && windows.is_none_or(|v| v == state.visible_windows)
             && selection.is_none_or(|v| Some(v) == state.selected_window.as_deref()))
     }
@@ -218,6 +348,24 @@ fn bounds(rect: Option<[i32; 4]>) -> Result<[i64; 4]> {
     let [x, y, w, h] = rect.context("missing geometry")?.map(i64::from);
     ensure!(w > 0 && h > 0, "empty geometry");
     Ok([x, y, x + w, y + h])
+}
+
+fn inset_rect(outer: [i32; 4], insets: [i32; 4]) -> [i32; 4] {
+    let [top, right, bottom, left] = insets;
+    [
+        outer[0] + left,
+        outer[1] + top,
+        (outer[2] - left - right).max(0),
+        (outer[3] - top - bottom).max(0),
+    ]
+}
+
+fn contains_point(rect: [i64; 4], x: i64, y: i64) -> bool {
+    x >= rect[0] && x < rect[2] && y >= rect[1] && y < rect[3]
+}
+
+fn contains_rect(outer: [i64; 4], inner: [i64; 4]) -> bool {
+    inner[0] >= outer[0] && inner[1] >= outer[1] && inner[2] <= outer[2] && inner[3] <= outer[3]
 }
 
 fn disjoint(a: [i64; 4], b: [i64; 4]) -> bool {

@@ -102,13 +102,15 @@ impl Isolated {
         self.require("inspect")?;
         let outputs = snapshot.outputs.iter().enumerate().map(|(index,o)| Ok(json!({
             "ref":self.topology.reference(&self.id, index)?,"active_layout":o.active_layout,"active_workspace":o.active_workspace,
-            "bounds_logical":super::output::bounds(o),"scale_120":o.scale_120,"transform":o.transform
+            "bounds_logical":super::output::bounds(o),"scale_120":o.scale_120,"transform":o.transform,
+            "exclusive_zones":o.exclusive_zones,"usable_bounds_logical":o.usable_bounds_logical
         }))).collect::<Result<Vec<_>, Code>>()?;
         let windows: Vec<_> = snapshot.windows.iter().map(|w|json!({
             "ref":self.window(w.id),"app_id":w.app_id,"workspace":w.workspace_id,"floating":w.floating,"stashed":w.stashed,
             "output":snapshot.outputs.iter().position(|o|o.name == w.output_name).map(|index| &outputs[index]["ref"]),
             "bounds_logical":w.geometry,"focused":w.focused,
             "desired_bounds_logical":w.desired_bounds_logical,"visual_bounds_logical":w.visual_bounds_logical,
+            "decoration_insets":w.decoration_insets,"content_bounds_logical":w.content_bounds_logical,
             "settling":w.settling,"modal_parent":w.modal_parent.map(|id| self.window(id))
         })).collect();
         let overview = snapshot.overview.as_ref().filter(|o| o.active);
