@@ -15,6 +15,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{Capture, Code, Session};
+use crate::session::observe::is_listed_role;
 use tags::{Layout, Tag};
 
 #[derive(Deserialize)]
@@ -83,7 +84,7 @@ impl Capture {
     ) -> Vec<(ElementInfo, Projection)> {
         elements
             .into_iter()
-            .filter(|el| matches!(el.role, "button" | "slider" | "checkbox" | "switch"))
+            .filter(|el| is_listed_role(el.role))
             .filter_map(|el| {
                 let bounds = self.project(el.visible, scale)?;
                 layout.reserve(bounds.preview, el.key.as_deref());
@@ -332,12 +333,6 @@ impl Session {
                 break;
             }
             control["bounds_px"] = json!(bounds.preview);
-            control["states"] = if element.disabled {
-                json!(["disabled"])
-            } else {
-                json!([])
-            };
-            control["name_status"] = json!(name_status(element.accessible_name.as_deref()));
             control["action_gap"] = json!(control["actions"] == json!([]));
             marks.push(Mark {
                 target,
@@ -352,16 +347,8 @@ impl Session {
     }
 }
 
-fn name_status(name: Option<&str>) -> &'static str {
-    let name = name.unwrap_or_default().trim();
-    if name.is_empty() {
-        return "missing";
-    }
-    let icon_only = name.chars().all(|c| {
-        c.is_whitespace()
-            || matches!(c, '\u{e000}'..='\u{f8ff}' | '\u{f0000}'..='\u{ffffd}' | '\u{100000}'..='\u{10fffd}')
-    });
-    if icon_only { "icon-only" } else { "ok" }
+fn name_status(name: Option<&str>, redacted: bool) -> kylver_protocol::automation::NameStatus {
+    crate::desktop::control::classify_name(name, redacted)
 }
 
 #[cfg(test)]

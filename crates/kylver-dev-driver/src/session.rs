@@ -40,6 +40,7 @@ struct Session {
     audio_revision: u64,
     outputs: HashMap<String, u32>,
     controls: Vec<observe::Binding>,
+    scroll_parents: Vec<String>,
     history: HashMap<String, History>,
     images: images::Store,
     decisions: decisions::Client,
@@ -72,6 +73,28 @@ fn reply(id: Value, result: Response) -> Reply {
     }
 }
 
+fn allowed_grants(requested: Vec<String>, socket: Option<&Path>) -> Vec<String> {
+    if requested.is_empty() {
+        return vec!["inspect".into()];
+    }
+    requested
+        .into_iter()
+        .filter(|s| {
+            (socket.is_some() && s == "remote_decisions_api")
+                || matches!(
+                    s.as_str(),
+                    "inspect"
+                        | "capture"
+                        | "semantic_act"
+                        | "foreground_input"
+                        | "harness.replay"
+                        | "audio.inspect"
+                        | "audio.set_muted"
+                )
+        })
+        .collect()
+}
+
 impl Session {
     fn open(hello: HelloRequest, socket: Option<&Path>) -> Result<(Self, Value), Code> {
         if hello.version != VERSION {
@@ -84,27 +107,7 @@ impl Session {
         {
             return Err(Code::Unsupported);
         }
-        let grants = if hello.request.is_empty() {
-            vec!["inspect".into()]
-        } else {
-            hello
-                .request
-                .into_iter()
-                .filter(|s| {
-                    (socket.is_some() && s == "remote_decisions_api")
-                        || matches!(
-                            s.as_str(),
-                            "inspect"
-                                | "capture"
-                                | "semantic_act"
-                                | "foreground_input"
-                                | "harness.replay"
-                                | "audio.inspect"
-                                | "audio.set_muted"
-                        )
-                })
-                .collect()
-        };
+        let grants = allowed_grants(hello.request, socket);
         let desktop = Desktop::new(
             FixtureProfile::Rich,
             &Variant {
@@ -139,6 +142,7 @@ impl Session {
                 audio_revision: 1,
                 outputs: HashMap::new(),
                 controls: Vec::new(),
+                scroll_parents: Vec::new(),
                 history: HashMap::new(),
                 images: images::Store::default(),
                 decisions: decisions::Client::new(socket),

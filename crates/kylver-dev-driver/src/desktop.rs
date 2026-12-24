@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+pub(crate) mod control;
 mod pointer;
 pub(crate) mod slider;
 

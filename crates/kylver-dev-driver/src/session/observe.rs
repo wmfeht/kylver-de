@@ -6,6 +6,9 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::{Code, Op, Response, Session, json};
+use crate::desktop::control::{
+    ControlNode, classify_name, control_states, is_clipped, is_redacted,
+};
 use crate::desktop::slider::Slider;
 use crate::scenario::Selector;
 
@@ -14,6 +17,14 @@ pub(super) struct Binding {
     key: String,
     path: String,
     pub(super) slider: Option<Slider>,
+    pub(super) control: Option<ControlNode>,
+}
+
+pub(super) fn is_listed_role(role: &str) -> bool {
+    matches!(
+        role,
+        "button" | "slider" | "checkbox" | "switch" | "radio" | "tab" | "option"
+    )
 }
 
 #[derive(Deserialize)]
@@ -46,15 +57,19 @@ impl Session {
         self.control(&element)
     }
 
+    fn is_audio_query(query: &Inspect) -> bool {
+        let scoped = query.scope.as_deref() == Some("audio.default_output");
+        let targeted = query.target.as_deref().is_some_and(|s| s.starts_with('d'));
+        scoped || targeted
+    }
+
     fn inspect(&mut self, args: Value) -> Response {
         let args = self.resolve_mark(args)?;
         let query = Inspect::deserialize(args).map_err(|_| Code::InvalidArgument)?;
         if query.target.is_some() && query.scope.is_some() {
             return Err(Code::InvalidArgument);
         }
-        if query.scope.as_deref() == Some("audio.default_output")
-            || query.target.as_ref().is_some_and(|s| s.starts_with('d'))
-        {
+        if Self::is_audio_query(&query) {
             return self.audio(query.target.as_deref());
         }
         self.require("inspect")?;
@@ -62,11 +77,14 @@ impl Session {
             let element = self.element(&target)?;
             return self.control(&element);
         }
+        self.snapshot(query.scope.as_deref(), query.max_items.unwrap_or(64))
+    }
+
+    fn snapshot(&mut self, scope: Option<&str>, limit: usize) -> Response {
         let surface = self.desktop.surface();
-        if query.scope.is_some_and(|s| s != surface) {
+        if scope.is_some_and(|s| s != surface) {
             return Err(Code::NotFound);
         }
-        let limit = query.max_items.unwrap_or(64);
         if !(1..=128).contains(&limit) {
             return Err(Code::InvalidArgument);
         }
@@ -74,15 +92,14 @@ impl Session {
             .desktop
             .elements()
             .iter()
-            .filter(|e| {
-                e.key.is_some() && matches!(e.role, "button" | "slider" | "checkbox" | "switch")
-            })
+            .filter(|e| e.key.is_some() && is_listed_role(e.role))
             .take(limit)
             .map(|e| self.control(e))
             .collect::<Result<Vec<_>, _>>()?;
         Ok(
             json!({"session":self.id,"environment":"offline","surface":surface,"structural_revision":self.revision,
-            "virtual_ms": self.desktop.now_ms, "renderer":"production-panel-driver","view_mode":"interactive","controls":controls,
+            "virtual_ms": self.desktop.now_ms, "renderer":"production-panel-driver","view_mode":"interactive",
+            "focus_key": self.desktop.focus_key(), "controls":controls,
             "locked":false,"settling":false,"max_outcome_strength":"rendered_offline","granted":self.grants}),
         )
     }
@@ -94,11 +111,26 @@ impl Session {
         } else {
             None
         };
+        let control = self.desktop.control_node(&key);
         Ok(Binding {
             key,
             path: el.path.clone(),
             slider,
+            control,
         })
+    }
+
+    fn scroll_parent_ref(&mut self, el: &ElementInfo) -> Option<String> {
+        let id = self.desktop.scroll_parent_id(el)?;
+        if let Some(index) = self.scroll_parents.iter().position(|old| old == &id) {
+            return Some(format!("sp{}-{}-{index}", self.id, self.revision));
+        }
+        if self.scroll_parents.len() >= 1024 {
+            return None;
+        }
+        let index = self.scroll_parents.len();
+        self.scroll_parents.push(id);
+        Some(format!("sp{}-{}-{index}", self.id, self.revision))
     }
 
     fn bind_control(&mut self, el: &ElementInfo) -> Result<usize, Code> {
@@ -113,29 +145,82 @@ impl Session {
         Ok(self.controls.len() - 1)
     }
 
-    pub(super) fn control(&mut self, el: &ElementInfo) -> Response {
-        let index = self.bind_control(el)?;
+    fn semantic_actions(&self, el: &ElementInfo, binding: &Binding) -> Vec<&'static str> {
         let mut actions = Vec::new();
-        let slider = &self.controls[index].slider;
-        if !el.disabled && !el.inert && self.has("semantic_act") {
-            if el.role == "button" {
-                actions.push("click");
-            }
-            if let Some(slider) = slider {
-                actions.extend(slider.actions());
-            }
+        if el.role == "button" {
+            actions.push("click");
         }
-        if !el.disabled
-            && !el.inert
-            && self.has("foreground_input")
-            && self.desktop.check_hit(el).is_ok()
-        {
+        if let Some(slider) = &binding.slider {
+            actions.extend(slider.actions());
+        }
+        if let Some(node) = &binding.control {
+            node.push_actions(&mut actions);
+        }
+        actions
+    }
+
+    fn can_pointer_act(&self, el: &ElementInfo) -> bool {
+        self.has("foreground_input") && self.desktop.check_hit(el).is_ok()
+    }
+
+    fn control_actions(
+        &self,
+        el: &ElementInfo,
+        binding: &Binding,
+        disabled: bool,
+    ) -> Vec<&'static str> {
+        if disabled || el.inert {
+            return Vec::new();
+        }
+        let mut actions = if self.has("semantic_act") {
+            self.semantic_actions(el, binding)
+        } else {
+            Vec::new()
+        };
+        if self.can_pointer_act(el) {
             actions.push("pointer");
         }
-        let mut control = json!({"ref":format!("b{}-{}-{index}",self.id,self.revision),"revision":self.revision,
-            "role":el.role,"name":el.accessible_name,"test_key":el.key,"bounds_logical":el.visible,
-            "surface":self.desktop.surface(),"disabled":el.disabled,
-            "actions":actions});
+        actions
+    }
+
+    pub(super) fn control(&mut self, el: &ElementInfo) -> Response {
+        let index = self.bind_control(el)?;
+        let focus_key = self.desktop.focus_key();
+        let viewport = self.desktop.viewport_size();
+        let binding = &self.controls[index];
+        let node = binding.control.as_ref();
+        let states = control_states(el, node, focus_key, viewport);
+        let disabled = states.contains(&kylver_protocol::automation::ControlState::Disabled);
+        let focused = states.contains(&kylver_protocol::automation::ControlState::Focused);
+        let redacted = is_redacted(el, node);
+        let name_status = classify_name(el.accessible_name.as_deref(), redacted);
+        let name = if redacted {
+            None
+        } else {
+            el.accessible_name.as_deref()
+        };
+        let clipped = is_clipped(el.rect, el.visible);
+        let actions = self.control_actions(el, binding, disabled);
+        let slider = binding.slider.clone();
+        let scroll_parent = self.scroll_parent_ref(el);
+        let mut control = json!({
+            "ref": format!("b{}-{}-{index}", self.id, self.revision),
+            "revision": self.revision,
+            "role": el.role,
+            "name": name,
+            "name_status": name_status,
+            "test_key": el.key,
+            "bounds_logical": el.visible,
+            "full_bounds_logical": el.rect,
+            "clipped_bounds_logical": el.visible,
+            "clipped": clipped,
+            "focused": focused,
+            "states": states,
+            "scroll_parent": scroll_parent,
+            "surface": self.desktop.surface(),
+            "disabled": disabled,
+            "actions": actions,
+        });
         if let Some(slider) = slider {
             control["value"] = json!(slider.value);
             control["range"] = json!(slider.range);
@@ -193,5 +278,33 @@ impl Session {
             json!({"ref":name,"revision":self.audio_revision,"muted":device.muted,"volume_pct":device.volume_pct,
                 "actions":if self.has("audio.set_muted"){vec!["set_muted"]}else{vec![]}}),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kylver_protocol::automation::{HelloRequest, VERSION};
+
+    #[test]
+    fn redacted_control_emits_null_name() {
+        let (mut session, _) = Session::open(
+            HelloRequest {
+                version: VERSION,
+                client_name: None,
+                request: vec!["inspect".into()],
+                dry_run: false,
+                journal: false,
+                timing: None,
+            },
+            None,
+        )
+        .expect("session");
+        let mut el = session.desktop.elements().into_iter().next().expect("el");
+        el.role = "password";
+        el.accessible_name = Some("hunter2".into());
+        let control = session.control(&el).expect("control");
+        assert_eq!(control["name_status"], "redacted");
+        assert_eq!(control["name"], Value::Null);
     }
 }

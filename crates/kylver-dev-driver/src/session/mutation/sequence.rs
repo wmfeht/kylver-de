@@ -173,13 +173,14 @@ impl Session {
             .map(|value| Step::parse(value, &request.request_id))
             .collect::<Result<Vec<_>, _>>()?;
         validation?;
+        let dry_run = self.dry_run || request.dry_run;
         let last = steps.last_mut().ok_or(Code::InvalidArgument)?;
         last.command.observe_after = request.observe_after;
+        last.command.dry_run = dry_run;
         for step in &steps {
             self.plan(step.op, &step.command)?;
             guard.check(self, step.op)?;
         }
-        let dry_run = self.dry_run || request.dry_run;
         let progress = if dry_run {
             Progress::default()
         } else {
@@ -187,7 +188,7 @@ impl Session {
         };
         let mut result = progress.fields(&request.request_id, dry_run);
         let last = steps.last().ok_or(Code::Internal)?;
-        self.observe_after(&mut result, &last.command, &guard.surface, dry_run);
+        self.observe_after(&mut result, &last.command, &guard.surface);
         if progress.interruption.is_some() {
             let mut outcome =
                 Reply::failure(Value::Null, Code::Interrupted, "sequence interrupted");
