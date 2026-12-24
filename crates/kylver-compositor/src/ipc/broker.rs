@@ -222,6 +222,10 @@ impl BrokerProbe {
         self.channel.active() || self.actions.active()
     }
 
+    pub(super) fn flush_pending_release(&mut self, state: &mut KylverState) {
+        self.actions.flush_pending_release(state);
+    }
+
     #[cfg(all(test, debug_assertions))]
     pub(super) fn enable_audio_demo(&mut self) {
         self.channel.audio_demo = true;

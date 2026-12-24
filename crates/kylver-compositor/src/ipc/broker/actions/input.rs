@@ -7,7 +7,7 @@ use kylver_protocol::ipc::SceneTarget;
 use smithay::backend::input::{Axis, AxisSource, ButtonState, KeyState, Keycode};
 use smithay::input::keyboard::{FilterResult, Keysym, Layout, xkb};
 use smithay::input::pointer::{AxisFrame, ButtonEvent, MotionEvent};
-use smithay::reexports::wayland_server::Resource;
+use smithay::reexports::wayland_server::{Resource, backend::ObjectId};
 use smithay::utils::{Logical, Point, SERIAL_COUNTER};
 use smithay::wayland::seat::WaylandFocus;
 
@@ -67,11 +67,18 @@ fn update_held<T: Copy + PartialEq>(list: &mut Vec<T>, item: T, pressed: bool) {
     }
 }
 
+struct HeldSnapshot {
+    keys: Vec<Keycode>,
+    buttons: Vec<u32>,
+    target_surface: Option<ObjectId>,
+}
+
 #[derive(Default)]
 pub(in crate::ipc::broker) struct InputTracker {
     held_keys: Vec<Keycode>,
     held_buttons: Vec<u32>,
     last_pointer_pt: Option<Point<f64, Logical>>,
+    target_surface: Option<ObjectId>,
 }
 
 impl InputTracker {
@@ -83,29 +90,39 @@ impl InputTracker {
         (self.held_keys.len(), self.held_buttons.len())
     }
 
+    fn take_held(&mut self) -> HeldSnapshot {
+        self.last_pointer_pt = None;
+        HeldSnapshot {
+            keys: self.held_keys.drain(..).rev().collect(),
+            buttons: self.held_buttons.drain(..).rev().collect(),
+            target_surface: self.target_surface.take(),
+        }
+    }
+
     pub(super) fn release_all(&mut self, state: &mut KylverState) {
         let time_ms = state.elapsed_ms();
-        let keys: Vec<Keycode> = self.held_keys.drain(..).rev().collect();
-        let buttons: Vec<u32> = self.held_buttons.drain(..).rev().collect();
-        self.last_pointer_pt = None;
+        let held = self.take_held();
 
         if state.core.is_locked() {
-            if !keys.is_empty() {
+            if !held.keys.is_empty() {
                 state.reset_keyboard_modifiers();
             }
-        } else {
-            release_unlocked_inputs(state, &keys, &buttons, time_ms);
+            state.prepare_seat_for_locked_release(time_ms);
+            return;
         }
+        release_unlocked_inputs(state, &held, time_ms);
         state.prepare_seat_for_exclusive_overlay(time_ms);
     }
 }
 
-fn release_unlocked_inputs(
-    state: &mut KylverState,
-    keys: &[Keycode],
-    buttons: &[u32],
-    time_ms: u32,
-) {
+fn focus_matches_grant(target: Option<FocusTarget>, expected_surface: Option<&ObjectId>) -> bool {
+    let Some(expected) = expected_surface else {
+        return false;
+    };
+    target.and_then(|t| t.wl_surface().map(|s| s.id())).as_ref() == Some(expected)
+}
+
+fn release_unlocked_keys(state: &mut KylverState, keys: &[Keycode], time_ms: u32, forward: bool) {
     let keyboard = state.keyboard.clone();
     for &code in keys {
         let serial = SERIAL_COUNTER.next_serial();
@@ -115,21 +132,43 @@ fn release_unlocked_inputs(
             KeyState::Released,
             serial,
             time_ms,
-            |_, _, _| FilterResult::Forward,
+            |_, _, _| {
+                if forward {
+                    FilterResult::Forward
+                } else {
+                    FilterResult::Intercept(())
+                }
+            },
         );
     }
-    for &button in buttons {
-        dispatch_pointer_event(state, time_ms, |pointer, state, serial, time| {
-            pointer.button(
-                state,
-                &ButtonEvent {
-                    button,
-                    state: ButtonState::Released,
-                    serial,
-                    time,
-                },
-            );
-        });
+    state.modifiers = keyboard.modifier_state();
+}
+
+fn release_unlocked_inputs(state: &mut KylverState, held: &HeldSnapshot, time_ms: u32) {
+    let shell_safe =
+        !state.shell.protected_visible() && state.shell.exclusive_keyboard_surface().is_none();
+    let target = held.target_surface.as_ref();
+    let keyboard_matches =
+        shell_safe && focus_matches_grant(state.keyboard.current_focus(), target);
+    let pointer_matches = shell_safe && focus_matches_grant(state.pointer.current_focus(), target);
+
+    if !held.keys.is_empty() {
+        release_unlocked_keys(state, &held.keys, time_ms, keyboard_matches);
+    }
+    if pointer_matches {
+        for &button in &held.buttons {
+            dispatch_pointer_event(state, time_ms, |pointer, state, serial, time| {
+                pointer.button(
+                    state,
+                    &ButtonEvent {
+                        button,
+                        state: ButtonState::Released,
+                        serial,
+                        time,
+                    },
+                );
+            });
+        }
     }
 }
 
@@ -150,6 +189,10 @@ fn send_synthetic_key(ctx: &mut InputCtx<'_>, code: Keycode, transition: KeyStat
     let _ = keyboard.input::<(), _>(ctx.state, code, transition, serial, time_ms, |_, _, _| {
         FilterResult::Forward
     });
+    ctx.state.modifiers = keyboard.modifier_state();
+    if transition == KeyState::Pressed {
+        ctx.tracker.target_surface = Some(ctx.grant.surface_id.clone());
+    }
     update_held(
         &mut ctx.tracker.held_keys,
         code,
@@ -204,6 +247,9 @@ fn send_pointer_button(ctx: &mut InputCtx<'_>, button: u32, transition: ButtonSt
             },
         );
     });
+    if transition == ButtonState::Pressed {
+        ctx.tracker.target_surface = Some(ctx.grant.surface_id.clone());
+    }
     update_held(
         &mut ctx.tracker.held_buttons,
         button,
@@ -301,7 +347,8 @@ fn window_geometry(state: &KylverState, window: WindowId) -> Result<WindowGeomet
     let pose = state
         .visual_pose(window)
         .ok_or_else(|| ActionError::new(ErrorCode::Blocked, "window has no visual pose"))?;
-    if pose.hidden || pose.rotation != 0.0 {
+    let identity_transform = (pose.scale - 1.0).abs() <= 1e-4 && pose.rotation.abs() <= 1e-4;
+    if pose.hidden || !identity_transform {
         return Err(ActionError::new(
             ErrorCode::Blocked,
             "window is hidden or transformed",
@@ -544,14 +591,17 @@ fn deliver_key_event(
 ) -> Result<(), ActionError> {
     verify_keyboard_owner(ctx)?;
     let (code, needs_shift) = resolve_key(ctx.state, key)?;
-    let mod_codes = collect_mod_codes(mods, needs_shift);
+    let mut mod_codes = collect_mod_codes(mods, needs_shift);
+    mod_codes.retain(|&mod_code| mod_code != code);
     match action.unwrap_or(KeyAction::Press) {
         KeyAction::Down => {
             let _ = press_missing_modifiers(ctx, &mod_codes);
             send_synthetic_key(ctx, code, KeyState::Pressed);
         }
         KeyAction::Up => {
-            send_synthetic_key(ctx, code, KeyState::Released);
+            if ctx.tracker.held_keys.contains(&code) {
+                send_synthetic_key(ctx, code, KeyState::Released);
+            }
             release_held_modifiers(ctx, &mod_codes);
         }
         KeyAction::Press => {
@@ -571,18 +621,19 @@ fn deliver_text_event(ctx: &mut InputCtx<'_>, text: &str) -> Result<(), ActionEr
             "invalid text payload",
         ));
     }
+    let shift_code = [Keycode::new(KEY_LEFTSHIFT)];
     for ch in text.chars() {
         verify_common_precondition(ctx)?;
         verify_keyboard_owner(ctx)?;
         let (code, shift) = resolve_char(ctx.state, ch)?;
-        if shift {
-            send_synthetic_key(ctx, Keycode::new(KEY_LEFTSHIFT), KeyState::Pressed);
-        }
+        let pressed = if shift {
+            press_missing_modifiers(ctx, &shift_code)
+        } else {
+            Vec::new()
+        };
         send_synthetic_key(ctx, code, KeyState::Pressed);
         send_synthetic_key(ctx, code, KeyState::Released);
-        if shift {
-            send_synthetic_key(ctx, Keycode::new(KEY_LEFTSHIFT), KeyState::Released);
-        }
+        release_held_modifiers(ctx, &pressed);
     }
     Ok(())
 }

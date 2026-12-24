@@ -41,6 +41,7 @@ use crate::xwayland::ManagedWindow;
 pub(super) enum TargetWindowKind {
     Wayland,
     Xwayland {
+        xwm: smithay::xwayland::xwm::XwmId,
         xid: u32,
         frame: u32,
         serial: Option<u64>,
@@ -198,7 +199,7 @@ impl ActionChannel {
     }
 
     pub(super) fn flush_pending_release(&mut self, state: &mut KylverState) {
-        if self.pending_release || self.tracker.has_held() {
+        if self.pending_release {
             self.pending_release = false;
             self.tracker.release_all(state);
         }
@@ -225,6 +226,10 @@ impl ActionChannel {
     pub(super) fn poll(&mut self, state: &mut KylverState) {
         if self.pending_release {
             self.flush_pending_release(state);
+        }
+        if state.core.is_locked() {
+            self.window_manage = None;
+            self.desktop_manage = None;
         }
         if self.input_perform.is_some() && !self.input_grant_still_valid(state) {
             self.input_perform = None;
@@ -523,10 +528,18 @@ fn verify_xwayland_target(
             "xwayland window identity mismatch",
         ));
     }
+    let xwm = state
+        .xwm
+        .as_ref()
+        .map(smithay::xwayland::X11Wm::id)
+        .ok_or_else(|| {
+            ActionError::new(ErrorCode::StaleTarget, "xwayland window manager missing")
+        })?;
     let frame = xw
         .mapped_window_id()
         .ok_or_else(|| ActionError::new(ErrorCode::StaleTarget, "xwayland window unmapped"))?;
     Ok(TargetWindowKind::Xwayland {
+        xwm,
         xid: xw.window_id(),
         frame,
         serial: xw.wl_surface_serial(),

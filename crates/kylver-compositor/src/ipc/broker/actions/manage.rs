@@ -79,19 +79,17 @@ pub(in crate::ipc::broker) enum DesktopManageRequest {
 }
 
 pub(in crate::ipc::broker) fn is_session_power_action(raw: &str) -> bool {
-    let normalized = raw.trim().to_ascii_lowercase().replace(['-', '_', ' '], "");
+    let normalized = raw
+        .trim()
+        .to_ascii_lowercase()
+        .replace(['-', '_', '.', ' '], "");
+    let bare = normalized
+        .strip_prefix("session")
+        .or_else(|| normalized.strip_suffix("session"))
+        .unwrap_or(&normalized);
     matches!(
-        normalized.as_str(),
-        "quitsession"
-            | "quit"
-            | "suspend"
-            | "poweroff"
-            | "shutdown"
-            | "reboot"
-            | "hibernate"
-            | "lock"
-            | "locksession"
-            | "logout"
+        bare,
+        "quit" | "suspend" | "poweroff" | "shutdown" | "reboot" | "hibernate" | "lock" | "logout"
     )
 }
 

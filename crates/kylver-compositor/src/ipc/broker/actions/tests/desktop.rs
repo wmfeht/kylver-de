@@ -150,6 +150,11 @@ fn desktop_manage_rejects_all_session_power_requests_even_when_granted() {
         "hibernate",
         "shutdown",
         "logout",
+        "session.lock",
+        "session.suspend",
+        "session.poweroff",
+        "session.quit",
+        "power.off",
     ] {
         assert!(is_session_power_action(raw), "must classify `{raw}`");
     }

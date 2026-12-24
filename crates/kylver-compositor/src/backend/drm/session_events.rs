@@ -215,6 +215,7 @@ fn handle_session_pause(rt: &mut DrmRuntime) {
     rt.vt_switch_hdr_recovery_deadline = None;
     if let Some(ipc) = &mut rt.ipc_server {
         ipc.suspend_broker(&rt.state);
+        ipc.flush_broker_releases(&mut rt.state);
     }
     rt.state.reset_input_state_for_session_pause();
     rt.locked_frame_submitted = false;

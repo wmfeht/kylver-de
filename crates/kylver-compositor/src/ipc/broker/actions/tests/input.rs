@@ -28,22 +28,33 @@ fn text_req(text: &str) -> InputPerformRequest {
     }
 }
 
-fn key_down_req(key: &str, modifier: Modifier) -> InputPerformRequest {
+fn key_event_req(key: &str, modifier: Modifier, action: KeyAction) -> InputPerformRequest {
     InputPerformRequest {
         route: None,
         events: vec![Event::Key {
             key: key.into(),
             mods: vec![modifier],
-            action: Some(KeyAction::Down),
+            action: Some(action),
         }],
     }
 }
 
+fn key_down_req(key: &str, modifier: Modifier) -> InputPerformRequest {
+    key_event_req(key, modifier, KeyAction::Down)
+}
+
+fn focused_fixture(name: &str, app_id: &str) -> (Fixture, WindowHandle) {
+    let mut f = Fixture::new(name);
+    let win = f.map_window(app_id, 640, 480);
+    let _ = f.state.focus_window(win.id);
+    f.settle();
+    f.pump(4);
+    (f, win)
+}
+
 #[test]
 fn input_perform_refuses_compositor_route_in_live_mode() {
-    let mut f = Fixture::new("broker-actions-in-route");
-    let win = f.map_window("in.route", 640, 480);
-    let _ = f.state.focus_window(win.id);
+    let (mut f, win) = focused_fixture("broker-actions-in-route", "in.route");
     f.grant_input(win.id, false);
 
     assert_eq!(
@@ -64,11 +75,7 @@ fn input_perform_refuses_compositor_route_in_live_mode() {
 
 #[test]
 fn input_perform_delivers_text_keys_click_wheel_drag_and_ignores_pointer_jitter() {
-    let mut f = Fixture::new("broker-actions-in-deliver");
-    let win = f.map_window("in.deliver", 640, 480);
-    let _ = f.state.focus_window(win.id);
-    f.settle();
-    f.pump(4);
+    let (mut f, win) = focused_fixture("broker-actions-in-deliver", "in.deliver");
     f.grant_input(win.id, false);
 
     // Physical pointer jitter must not interrupt input.perform.
@@ -148,16 +155,65 @@ fn synthetic_super_chord_never_invokes_live_global_shortcuts() {
             .iter()
             .any(|&(dep, _, _, _)| dep & 0x40 != 0)
     );
+    assert!(
+        f.app
+            .modifiers
+            .last()
+            .is_some_and(|&(dep, _, _, _)| dep & 0x40 == 0)
+    );
     assert_eq!(f.channels.held_counts(), (0, 0));
 }
 
 #[test]
-fn input_perform_rejects_stale_frame_clipping_and_occlusion() {
-    let mut f = Fixture::new("broker-actions-in-geom");
-    let parent = f.map_window("in.parent", 640, 480);
-    let _ = f.state.focus_window(parent.id);
-    f.settle();
+fn shifted_text_with_shift_held_preserves_shift_state() {
+    let (mut f, win) = focused_fixture("broker-actions-in-shift-held", "in.shift");
+    f.grant_input(win.id, false);
+
+    f.channels
+        .handle_input_perform(
+            &mut f.state,
+            key_event_req("Shift_L", Modifier::Shift, KeyAction::Down),
+            || true,
+        )
+        .expect("hold shift");
+    assert_eq!(f.channels.held_counts(), (1, 0));
     f.pump(4);
+    let shift_code = f.app.keys[0].0;
+
+    f.channels
+        .handle_input_perform(&mut f.state, text_req("A"), || true)
+        .expect("shifted text while shift held");
+    assert_eq!(f.channels.held_counts(), (1, 0));
+    assert!(f.state.modifiers.shift);
+    f.pump(4);
+    assert!(
+        !f.app.keys.iter().any(|&(k, s)| k == shift_code && s == 0),
+        "shift must stay held while typing shifted text"
+    );
+
+    f.channels
+        .handle_input_perform(
+            &mut f.state,
+            key_event_req("Shift_L", Modifier::Shift, KeyAction::Up),
+            || true,
+        )
+        .expect("release shift");
+    assert_eq!(f.channels.held_counts(), (0, 0));
+    assert!(!f.state.modifiers.shift);
+    f.pump(4);
+    assert_eq!(
+        f.app
+            .keys
+            .iter()
+            .filter(|&&(k, s)| k == shift_code && s == 0)
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn input_perform_rejects_stale_frame_clipping_and_occlusion() {
+    let (mut f, parent) = focused_fixture("broker-actions-in-geom", "in.parent");
 
     f.grant_input(parent.id, true);
     parent._client_surface.damage_buffer(0, 0, 10, 10);
@@ -215,11 +271,7 @@ fn input_perform_rejects_stale_frame_clipping_and_occlusion() {
 
 #[test]
 fn input_perform_routes_only_to_innermost_modal() {
-    let mut f = Fixture::new("broker-actions-in-modal");
-    let parent = f.map_window("in.parent", 640, 480);
-    let _ = f.state.focus_window(parent.id);
-    f.settle();
-    f.pump(4);
+    let (mut f, parent) = focused_fixture("broker-actions-in-modal", "in.parent");
 
     let (modal, _dialog) = f.map_modal("in.modal", &parent);
     f.grant_input(parent.id, false);
@@ -244,11 +296,7 @@ fn input_perform_routes_only_to_innermost_modal() {
 
 #[test]
 fn atomic_release_unwinds_held_keys_on_stop_and_disconnect() {
-    let mut f = Fixture::new("broker-actions-in-release-stop");
-    let win = f.map_window("in.release", 640, 480);
-    let _ = f.state.focus_window(win.id);
-    f.settle();
-    f.pump(4);
+    let (mut f, win) = focused_fixture("broker-actions-in-release-stop", "in.release");
 
     f.grant_input(win.id, false);
     f.channels
@@ -299,12 +347,11 @@ fn atomic_release_unwinds_held_keys_on_stop_and_disconnect() {
 
 #[test]
 fn atomic_release_on_lock_does_not_leak_releases_to_pre_lock_client() {
-    let mut f = Fixture::new("broker-actions-in-release-lock");
-    let win = f.map_window("in.lock", 640, 480);
-    let _ = f.state.focus_window(win.id);
-    f.settle();
-    f.pump(4);
+    let (mut f, win) = focused_fixture("broker-actions-in-release-lock", "in.lock");
 
+    let primary = f.primary_output();
+    f.grant_window(win.id);
+    f.grant_desktop(vec![primary]);
     f.grant_input(win.id, false);
     f.channels
         .handle_input_perform(&mut f.state, key_down_req("d", Modifier::Alt), || true)
@@ -315,8 +362,40 @@ fn atomic_release_on_lock_does_not_leak_releases_to_pre_lock_client() {
     f.state.dispatch(Action::LockSession);
     f.channels.poll(&mut f.state);
     assert_eq!(f.channels.held_counts(), (0, 0));
+    assert!(!f.channels.has_grants());
+    assert!(!f.channels.shows_badge());
     f.pump(4);
     assert_eq!(f.app.keys.len(), keys_before_lock);
+}
+
+#[test]
+fn atomic_release_does_not_leak_when_protected_panel_visible_while_unlocked() {
+    let (mut f, win) = focused_fixture("broker-actions-in-release-protected", "in.protected");
+
+    f.grant_input(win.id, false);
+    f.channels
+        .handle_input_perform(&mut f.state, key_down_req("d", Modifier::Alt), || true)
+        .expect("hold alt+d");
+    assert_eq!(f.channels.held_counts(), (2, 0));
+    assert!(f.state.modifiers.alt);
+    f.pump(4);
+    let keys_before_panel = f.app.keys.len();
+
+    let _panel = f.mount_panel(PanelSpec {
+        key: "in-protected-overlay",
+        role: ClientRole::Modal,
+        layer: ClientLayer::Overlay,
+        protected: true,
+        rect: (0, 0, 1280, 720),
+    });
+    assert!(f.state.shell.protected_visible());
+    assert!(!f.state.core.is_locked());
+
+    assert!(f.channels.revoke_and_release(&mut f.state));
+    assert_eq!(f.channels.held_counts(), (0, 0));
+    assert!(!f.state.modifiers.alt);
+    f.pump(4);
+    assert_eq!(f.app.keys.len(), keys_before_panel);
 }
 
 fn wait_for_xwayland(
@@ -376,6 +455,68 @@ fn map_x11_test_window(f: &mut Fixture, host: &mut XWaylandHost) -> (u32, Window
     (xid, win_id)
 }
 
+fn allocate_distinct_xwm_id(name: &str) -> smithay::xwayland::xwm::XwmId {
+    let mut other_f = Fixture::new(name);
+    other_f.state.suppress_activation_env = true;
+    let mut other_host = XWaylandHost::start(&mut other_f.state).expect("start other XWayland");
+    wait_for_xwayland(&mut other_f, &mut other_host, |s| s.xwm.is_some());
+    let xwm = other_f.state.xwm.as_ref().expect("other xwm").id();
+    other_host.shutdown(&mut other_f.state);
+    xwm
+}
+
+fn assert_xwayland_mismatches_rejected(f: &mut Fixture, granted: TargetWindowKind) {
+    let TargetWindowKind::Xwayland {
+        xwm,
+        xid,
+        frame,
+        serial,
+    } = granted
+    else {
+        panic!("expected xwayland grant kind");
+    };
+    let other_xwm = allocate_distinct_xwm_id("broker-actions-in-xwayland-other");
+    assert_ne!(other_xwm, xwm);
+    let base_grant = f.channels.input_perform.clone().expect("grant");
+    for bad_kind in [
+        TargetWindowKind::Xwayland {
+            xwm: other_xwm,
+            xid,
+            frame,
+            serial,
+        },
+        TargetWindowKind::Xwayland {
+            xwm,
+            xid: xid.wrapping_add(1),
+            frame,
+            serial,
+        },
+        TargetWindowKind::Xwayland {
+            xwm,
+            xid,
+            frame: frame.wrapping_add(1),
+            serial,
+        },
+        TargetWindowKind::Xwayland {
+            xwm,
+            xid,
+            frame,
+            serial: Some(serial.unwrap_or(0).wrapping_add(1)),
+        },
+    ] {
+        let mut bad_grant = base_grant.clone();
+        bad_grant.kind = bad_kind;
+        f.channels.grant_input_perform(bad_grant);
+        assert_eq!(
+            f.channels
+                .handle_input_perform(&mut f.state, text_req("x"), || true)
+                .expect_err("xwayland identity mismatch")
+                .code,
+            ErrorCode::StaleTarget
+        );
+    }
+}
+
 #[test]
 fn input_perform_validates_xwayland_target_identity() {
     let mut f = Fixture::new("broker-actions-in-xwayland");
@@ -397,8 +538,9 @@ fn input_perform_validates_xwayland_target_identity() {
         },
     );
     f.grant_input(win_id, false);
+    let granted = f.channels.input_perform.as_ref().expect("grant").kind;
     assert!(matches!(
-        f.channels.input_perform.as_ref().expect("grant").kind,
+        granted,
         TargetWindowKind::Xwayland { xid: granted_xid, .. } if granted_xid == xid
     ));
     let reply = f
@@ -407,20 +549,6 @@ fn input_perform_validates_xwayland_target_identity() {
         .expect("xwayland text delivered");
     assert_eq!(reply.delivered_events, 1);
 
-    let mut bad_grant = f.channels.input_perform.clone().expect("grant");
-    bad_grant.kind = TargetWindowKind::Xwayland {
-        xid: xid.wrapping_add(1),
-        frame: 0,
-        serial: None,
-    };
-    f.channels.grant_input_perform(bad_grant);
-    assert_eq!(
-        f.channels
-            .handle_input_perform(&mut f.state, text_req("x"), || true)
-            .expect_err("wrong xid")
-            .code,
-        ErrorCode::StaleTarget
-    );
-
+    assert_xwayland_mismatches_rejected(&mut f, granted);
     host.shutdown(&mut f.state);
 }

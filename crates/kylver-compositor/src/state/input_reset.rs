@@ -340,4 +340,12 @@ impl KylverState {
         self.active_swipe = None;
         self.close_hdr_popover_if_active();
     }
+
+    pub(crate) fn prepare_seat_for_locked_release(&mut self, time_ms: u32) {
+        let serial = SERIAL_COUNTER.next_serial();
+        self.clear_lock_transient_input_state();
+        self.cancel_dnd_for_session_pause(serial, time_ms);
+        self.unset_remaining_seat_grabs(serial, time_ms);
+        self.deactivate_pointer_constraint();
+    }
 }
