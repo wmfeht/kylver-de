@@ -9,8 +9,11 @@ use super::{SettingsRequest, parse_bool_arg, parse_u32_arg, parse_volume_arg};
 #[cfg(test)]
 mod tests;
 
+pub(in crate::host) const UNKNOWN_DEVICE_ERROR: &str = "unknown audio device";
+pub(in crate::host) const NOT_DEFAULT_ERROR: &str = "audio device is no longer the default";
+
 #[derive(Clone, Copy)]
-pub(super) struct Edit {
+pub(in crate::host) struct Edit {
     id: u32,
     change: Change,
     stream: bool,
@@ -18,6 +21,15 @@ pub(super) struct Edit {
 }
 
 impl Edit {
+    pub(in crate::host) const fn for_mute(id: u32, muted: bool, require_default: bool) -> Self {
+        Self {
+            id,
+            change: Change::Muted(muted),
+            stream: false,
+            require_default,
+        }
+    }
+
     pub fn parse(request: SettingsRequest<'_>) -> Result<Self, String> {
         let SettingsRequest { action, args } = request;
         let id = parse_u32_arg(args.first(), &format!("{action} requires a node id"))?;
@@ -99,7 +111,7 @@ impl Edit {
         let device = devices
             .iter_mut()
             .find(|d| d.id == self.id)
-            .ok_or("unknown audio device")?;
+            .ok_or(UNKNOWN_DEVICE_ERROR)?;
         let current = *default == Some(self.id);
         self.check_default(current)?;
         if matches!(self.change, Change::Default { .. }) {
@@ -120,7 +132,7 @@ impl Edit {
 
     fn check_default(self, current: bool) -> Result<(), String> {
         if self.require_default && !current {
-            return Err("audio device is no longer the default".into());
+            return Err(NOT_DEFAULT_ERROR.into());
         }
         Ok(())
     }

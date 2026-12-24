@@ -35,7 +35,7 @@ mod surface_state;
 pub(crate) use frame::trim_process_heap;
 pub use frame::{COMPACT_ATLAS_HEIGHT, COMPACT_MAX_INSTANCES};
 use images::SentImagePageState;
-pub use observation::PanelObservation;
+pub use observation::{ControlActionDecider, ControlTarget, PanelObservation, VerifiedControl};
 use surface_state::{PanelSurface, Viewport};
 
 const _: () = assert!(std::mem::size_of::<Instance>() == INSTANCE_BYTE_SIZE);
@@ -606,6 +606,22 @@ impl<S: 'static> PanelDriver for RunePanelComponent<S> {
             .get(&self.runtime, wl_surface_id, frame_seq)
     }
 
+    fn dispatch_verified_control(
+        &mut self,
+        target: ControlTarget,
+        decide: &mut ControlActionDecider<'_>,
+    ) -> Result<bool, kylver_protocol::automation::ErrorCode> {
+        if !self.is_visible() {
+            return Err(kylver_protocol::automation::ErrorCode::StaleTarget);
+        }
+        if self.is_protected() {
+            return Err(kylver_protocol::automation::ErrorCode::ProtectedSurface);
+        }
+        self.surface
+            .observation
+            .verify_and_dispatch(&mut self.runtime, target, decide)
+    }
+
     fn revoke_observation(&mut self) {
         self.surface.observation.revoke();
     }
@@ -935,6 +951,22 @@ impl PanelDriver for ComponentPanelDriver {
         self.surface
             .observation
             .get(&self.runtime, wl_surface_id, frame_seq)
+    }
+
+    fn dispatch_verified_control(
+        &mut self,
+        target: ControlTarget,
+        decide: &mut ControlActionDecider<'_>,
+    ) -> Result<bool, kylver_protocol::automation::ErrorCode> {
+        if !self.is_visible() {
+            return Err(kylver_protocol::automation::ErrorCode::StaleTarget);
+        }
+        if self.is_protected() {
+            return Err(kylver_protocol::automation::ErrorCode::ProtectedSurface);
+        }
+        self.surface
+            .observation
+            .verify_and_dispatch(&mut self.runtime, target, decide)
     }
 
     fn revoke_observation(&mut self) {

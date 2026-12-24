@@ -244,6 +244,14 @@ pub trait PanelDriver: 'static {
         None
     }
 
+    fn dispatch_verified_control(
+        &mut self,
+        _target: crate::panel_runtime::ControlTarget,
+        _decide: &mut crate::panel_runtime::ControlActionDecider<'_>,
+    ) -> Result<bool, kylver_protocol::automation::ErrorCode> {
+        Err(kylver_protocol::automation::ErrorCode::Unsupported)
+    }
+
     fn revoke_observation(&mut self) {}
 
     fn is_protected(&self) -> bool {

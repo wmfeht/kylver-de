@@ -58,6 +58,7 @@ mod panel_consent;
 mod panel_layout;
 mod panels;
 mod power;
+mod semantic_actions;
 mod service_observation;
 mod service_sync;
 mod session;
@@ -75,6 +76,12 @@ mod tests;
 
 pub use activity::build_activity_snapshot;
 pub use catalog::build_app_catalog;
+pub use semantic_actions::{
+    ActionAuthority, AudioMuteOutcome, AudioMuteRequest, ControlAction, ControlActionOutcome,
+    PanelControlRequest, SemanticActionError, audio_status, authorize_action,
+    decide_control_action, deliver_audio_mute, is_session_power_action, map_observation_blocker,
+    reject_session_power_action,
+};
 pub use service_observation::{
     AudioSinkObservation, ObservationBlocker, ObservationGate, ServiceObservation,
     project_service_observation, project_service_observation_status,

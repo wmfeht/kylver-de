@@ -588,6 +588,7 @@ mod observation;
 mod panel_consent;
 mod panic;
 mod regions;
+mod semantic_actions;
 mod session;
 mod settings;
 mod sync;
