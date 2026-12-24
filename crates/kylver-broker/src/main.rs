@@ -2,7 +2,6 @@
 
 mod decisions;
 mod decisions_config;
-mod journal;
 mod readiness;
 mod sandbox;
 mod session;
@@ -22,6 +21,7 @@ use kylver_protocol::automation::{
 use kylver_protocol::ipc::{bind_listener, verify_peer_uid};
 use serde_json::Value;
 
+use kylver_broker::journal;
 use session::Session;
 
 const MAX_CLIENTS: usize = 16;

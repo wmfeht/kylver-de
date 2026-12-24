@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MIT
 
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
+use kylver_broker::journal;
+use kylver_broker::mutations::{self, Lookup};
 use kylver_protocol::automation::{
     Environment, ErrorCode, Hello, HelloRequest, Isolation, Limits, Operation, OutcomeStrength,
     Reply, Request, Timing, VERSION,
@@ -11,9 +12,8 @@ use kylver_protocol::automation::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 
-use crate::{journal, readiness};
+use crate::readiness;
 
 #[cfg(debug_assertions)]
 mod panel;
@@ -23,8 +23,8 @@ use kylver_broker::consent::panel::PanelMode;
 mod window;
 
 static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
-const HISTORY_LIMIT: usize = 256;
 const MAX_STRENGTH: OutcomeStrength = OutcomeStrength::Accepted;
+const HARNESS_KEYS: &[&str] = &["scenario", "fixture", "fault", "tick", "host"];
 
 #[cfg(debug_assertions)]
 enum Demo {
@@ -48,7 +48,7 @@ pub struct Session {
     opened: bool,
     dry_run: bool,
     journal: bool,
-    history: HashMap<String, [u8; 32]>,
+    history: mutations::History,
 }
 
 impl Session {
@@ -62,7 +62,7 @@ impl Session {
             opened: false,
             dry_run: false,
             journal: false,
-            history: HashMap::new(),
+            history: mutations::History::new(),
         }
     }
 
@@ -128,29 +128,18 @@ impl Session {
         let Ok(op) = Operation::deserialize(&value["op"]) else {
             return self.process(value);
         };
-        let dry_run = self.dry_run || value["dry_run"] == true;
+        let dry_run = mutations::effective_dry_run(self.dry_run, value["dry_run"] == true);
         let mut reply = self.process(value);
-        if journal::record(op, dry_run, &reply).is_err() {
-            reply
-                .fields
-                .insert("journal_error".into(), Value::Bool(true));
-        }
+        journal::record_or_flag(op, dry_run, &mut reply);
         reply
     }
 
     fn process(&mut self, value: Value) -> Reply {
-        let id = match &value["id"] {
-            v @ Value::Number(_) => v.clone(),
-            Value::String(s) if s.len() <= 128 => Value::String(s.clone()),
-            _ => Value::Null,
-        };
-        if self.expired() {
+        let id = request_envelope_id(&value);
+        if self.expire_if_due() {
             return revoked(id);
         }
-        if ["scenario", "fixture", "fault", "tick", "host"]
-            .iter()
-            .any(|key| value.get(key).is_some())
-        {
+        if HARNESS_KEYS.iter().any(|key| value.get(key).is_some()) {
             return unsupported(id);
         }
         if id.is_null() {
@@ -160,7 +149,7 @@ impl Session {
             return unsupported(id);
         };
         let reply = self.route(request, id);
-        if self.expired() {
+        if self.expire_if_due() {
             return revoked(reply.id);
         }
         reply
@@ -168,6 +157,14 @@ impl Session {
 
     fn expired(&self) -> bool {
         Instant::now() >= self.deadline
+    }
+
+    fn expire_if_due(&mut self) -> bool {
+        if self.expired() {
+            self.history.mark_all_in_flight_unknown(ErrorCode::Timeout);
+            return true;
+        }
+        false
     }
 
     fn remaining(&self) -> u64 {
@@ -184,28 +181,9 @@ impl Session {
         self.opened = true;
         self.dry_run = hello.dry_run;
         self.journal = hello.journal;
-        let session = self.reserved.clone().unwrap_or_else(|| {
-            format!(
-                "s{}-{}",
-                std::process::id(),
-                NEXT_SESSION.fetch_add(1, Ordering::Relaxed)
-            )
-        });
+        let session = self.next_session_id();
         #[cfg(debug_assertions)]
-        if !hello.journal && !hello.dry_run && self.reserved.is_none() {
-            match self.demo {
-                Demo::Offered if hello.request == ["audio.inspect"] => {
-                    self.demo = Demo::Requested(session.clone());
-                }
-                Demo::PanelOffered(mode) if hello.request == ["inspect"] => {
-                    self.demo = Demo::PanelRequested(session.clone(), mode);
-                }
-                Demo::WindowOffered if hello.request == ["inspect"] => {
-                    self.demo = Demo::WindowRequested(session.clone());
-                }
-                _ => {}
-            }
-        }
+        self.maybe_arm_demo(&hello, &session);
         success(
             id,
             Hello {
@@ -223,70 +201,137 @@ impl Session {
         )
     }
 
-    fn route(&mut self, request: Request, id: Value) -> Reply {
+    fn next_session_id(&self) -> String {
+        self.reserved.clone().unwrap_or_else(|| {
+            format!(
+                "s{}-{}",
+                std::process::id(),
+                NEXT_SESSION.fetch_add(1, Ordering::Relaxed)
+            )
+        })
+    }
+
+    #[cfg(debug_assertions)]
+    fn maybe_arm_demo(&mut self, hello: &HelloRequest, session: &str) {
+        if self.reserved.is_some() || hello.journal {
+            return;
+        }
+        if hello.dry_run {
+            return;
+        }
+        let requested = hello.request.as_slice();
+        match self.demo {
+            Demo::Offered if requested == ["audio.inspect"] => {
+                self.demo = Demo::Requested(session.to_owned());
+            }
+            Demo::PanelOffered(mode) if requested == ["inspect"] => {
+                self.demo = Demo::PanelRequested(session.to_owned(), mode);
+            }
+            Demo::WindowOffered if requested == ["inspect"] => {
+                self.demo = Demo::WindowRequested(session.to_owned());
+            }
+            _ => {}
+        }
+    }
+
+    fn check_route_guard(&self, request: &Request, id: &Value) -> Option<Reply> {
         let op = request.op;
         if !self.opened && op != Operation::Hello {
-            return Reply::failure(id, ErrorCode::Denied, "hello required");
+            return Some(Reply::failure(
+                id.clone(),
+                ErrorCode::Denied,
+                "hello required",
+            ));
         }
         if self.opened && op == Operation::Hello {
-            return Reply::failure(id, ErrorCode::Denied, "session already open");
+            return Some(Reply::failure(
+                id.clone(),
+                ErrorCode::Denied,
+                "session already open",
+            ));
         }
-        if op == Operation::HarnessReplay
-            || request.args.get("route").and_then(Value::as_str) == Some("compositor")
-        {
-            return unsupported(id);
+        if is_unsupported_live_route(request) {
+            return Some(unsupported(id.clone()));
         }
         if !matches!(op, Operation::Hello | Operation::DoctorAutomation)
             && request.args.contains_key("granted")
         {
-            return denied(id, op.is_mutation());
+            return Some(denied(id.clone(), op.is_mutation()));
+        }
+        None
+    }
+
+    fn route(&mut self, request: Request, id: Value) -> Reply {
+        if let Some(reply) = self.check_route_guard(&request, &id) {
+            return reply;
         }
         let typed = match request.decode(Environment::Live, MAX_STRENGTH) {
             Ok(typed) => typed,
             Err(code) => return Reply::failure(id, code, "invalid live request"),
         };
+        self.handle_command(typed)
+    }
+
+    fn handle_command(&mut self, typed: TypedRequest) -> Reply {
         match typed.command {
             Command::Hello(hello) => self.open(typed.id, hello),
             Command::DoctorAutomation(_) => success(
                 typed.id,
                 readiness::report(self.remaining(), self.isolation()),
             ),
+            Command::UiWait(ref wait) if wait.until.is_none() => {
+                let Some(request_id) = wait.request_id.as_deref() else {
+                    return denied(typed.id, false);
+                };
+                match self
+                    .history
+                    .query(request_id, !self.expired(), || Err(ErrorCode::Denied))
+                {
+                    Ok(reply) => mutations::with_id(reply, typed.id),
+                    Err(ErrorCode::Revoked) => revoked(typed.id),
+                    Err(ErrorCode::Denied) => denied(typed.id, false),
+                    Err(code) => Reply::failure(typed.id, code, "wait query refused"),
+                }
+            }
             _ => self.refuse(typed),
         }
     }
 
     fn refuse(&mut self, request: TypedRequest) -> Reply {
-        let key = match &request.command {
-            Command::UiAct(cmd) => &cmd.request_id,
-            Command::InputPerform(cmd) => &cmd.request_id,
-            Command::WindowManage(cmd) => &cmd.request_id,
-            Command::DesktopManage(cmd) => &cmd.request_id,
-            Command::Sequence(cmd) => &cmd.request_id,
-            _ => return denied(request.id, false),
+        let id = request.id.clone();
+        let key = match mutations::mutation_key(&request) {
+            Ok(Some((key, _))) => key,
+            Ok(None) => return denied(id, false),
+            Err(code) => return Reply::failure(id, code, "invalid mutation identity"),
         };
-        if let Err(code) = self.remember(key, &request) {
-            return Reply::failure(request.id, code, "invalid mutation identity");
+        let alive = !self.expired();
+        match self.history.check(&key, alive, || Err(ErrorCode::Denied)) {
+            Ok(Lookup::New) => {
+                let reply = denied(id, true);
+                let _ = self.history.record_refusal(&key, reply.clone());
+                reply
+            }
+            Ok(Lookup::Replay(cached)) => mutations::with_id(cached, id),
+            Ok(Lookup::InFlight) => mutations::in_flight_reply(id, key.request_id),
+            Ok(Lookup::Unknown(reason)) => mutations::unknown_reply(id, key.request_id, reason),
+            Err(ErrorCode::Denied) => denied(id, true),
+            Err(ErrorCode::Revoked) => revoked(id),
+            Err(code) => Reply::failure(id, code, "invalid mutation identity"),
         }
-        denied(request.id, true)
     }
+}
 
-    fn remember(&mut self, key: &str, request: &TypedRequest) -> Result<(), ErrorCode> {
-        let bytes = serde_json::to_vec(&(&request.command, request.require_strength))
-            .map_err(|_| ErrorCode::Internal)?;
-        let digest: [u8; 32] = Sha256::digest(bytes).into();
-        if let Some(prior) = self.history.get(key) {
-            return if *prior == digest {
-                Ok(())
-            } else {
-                Err(ErrorCode::RequestConflict)
-            };
-        }
-        if self.history.len() == HISTORY_LIMIT {
-            return Err(ErrorCode::Unavailable);
-        }
-        self.history.insert(key.to_owned(), digest);
-        Ok(())
+fn request_envelope_id(value: &Value) -> Value {
+    match &value["id"] {
+        v @ Value::Number(_) => v.clone(),
+        Value::String(s) if s.len() <= 128 => Value::String(s.clone()),
+        _ => Value::Null,
     }
+}
+
+fn is_unsupported_live_route(request: &Request) -> bool {
+    request.op == Operation::HarnessReplay
+        || request.args.get("route").and_then(Value::as_str) == Some("compositor")
 }
 
 fn success(id: Value, payload: impl Serialize) -> Reply {
@@ -328,6 +373,35 @@ mod tests {
         let reply = session.dispatch(json!({"id":2,"op":"doctor.automation"}));
         assert_eq!(reply.error.expect("expired").code, ErrorCode::Revoked);
         assert!(reply.fields.is_empty());
+    }
+
+    #[test]
+    fn wait_query_fails_closed_without_grant_and_expiry_marks_in_flight_unknown() {
+        let mut session = Session::new(Instant::now() + crate::SESSION_LIFETIME);
+        assert!(
+            session
+                .dispatch(json!({"id":1,"op":"hello","version":1,"dry_run":true}))
+                .ok
+        );
+        assert!(session.dry_run);
+        let wait = session.dispatch(json!({"id":2,"op":"ui.wait","request_id":"r1"}));
+        assert_eq!(wait.error.expect("denied").code, ErrorCode::Denied);
+
+        let key = mutations::MutationKey {
+            request_id: "in-flight",
+            op: Operation::UiAct,
+            digest: [7; 32],
+        };
+        session.history.reserve(&key).expect("reserve");
+        session.deadline = Instant::now();
+        let expired = session.dispatch(json!({"id":3,"op":"ui.wait","request_id":"in-flight"}));
+        assert_eq!(expired.error.expect("revoked").code, ErrorCode::Revoked);
+        let queried = session
+            .history
+            .query("in-flight", true, || Ok(()))
+            .expect("recorded unknown");
+        assert_eq!(queried.fields["status"], "unknown");
+        assert_eq!(queried.fields["reason"], "timeout");
     }
 
     #[cfg(debug_assertions)]
