@@ -3,14 +3,42 @@
 use std::cell::Cell;
 use std::collections::HashMap;
 
-use kylver_protocol::ipc::broker::panel::{MAX_NODES, PanelTree};
-use rune::rune_a11y::{NodeId, Role, TreeUpdate};
+use kylver_protocol::automation::{ControlState, ErrorCode, NameStatus};
+use kylver_protocol::ipc::broker::panel::{MAX_DEPTH, MAX_NODES, PanelNode, PanelTree};
+use rune::rune_a11y::{Action, ActionData, Node, NodeId, Role, Toggled, TreeUpdate};
 
 use super::{CpuPanelRuntime, FrameCommitMeta, PanelGlassSpec, PanelRuntimeError};
 
 mod projection;
 #[cfg(test)]
 mod tests;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ControlTarget {
+    pub wl_surface_id: u32,
+    pub frame_seq: u32,
+    pub semantic_revision: u64,
+    pub node_id: u64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct VerifiedControl {
+    pub key: String,
+    pub name: Option<String>,
+    pub role: Role,
+    pub toggled: Option<Toggled>,
+    pub selected: Option<bool>,
+    pub numeric_value: Option<f64>,
+    pub min_numeric_value: Option<f64>,
+    pub max_numeric_value: Option<f64>,
+    pub supports_click: bool,
+    pub supports_set_value: bool,
+    pub supports_increment: bool,
+    pub supports_decrement: bool,
+}
+
+pub type ControlActionDecider<'a> =
+    dyn FnMut(&VerifiedControl) -> Result<Option<(Action, Option<ActionData>)>, ErrorCode> + 'a;
 
 fn owner(id: NodeId) -> rune::NodeId {
     // Rune reserves the low 16 accessibility ID bits for element-owned subnodes.
@@ -134,6 +162,37 @@ impl PanelObservation {
         })
     }
 
+    pub fn verify_and_dispatch<S: 'static>(
+        &self,
+        runtime: &mut CpuPanelRuntime<S>,
+        target: ControlTarget,
+        decide: &mut ControlActionDecider<'_>,
+    ) -> Result<bool, ErrorCode> {
+        let observed = self
+            .get(runtime, target.wl_surface_id, target.frame_seq)
+            .ok_or(ErrorCode::StaleFrame)?;
+        if observed.semantic_revision != target.semantic_revision {
+            return Err(ErrorCode::StaleTarget);
+        }
+        let panel_node = observed
+            .nodes
+            .iter()
+            .find(|node| node.node == target.node_id)
+            .ok_or(ErrorCode::StaleTarget)?;
+        let verified = verify_live_control(runtime.runtime(), panel_node, NodeId(target.node_id))?;
+        let Some((action, data)) = decide(&verified)? else {
+            return Ok(false);
+        };
+        let handled = runtime
+            .runtime_mut()
+            .accessibility_action(&verified.key, action, data);
+        if !handled {
+            return Err(ErrorCode::Unsupported);
+        }
+        runtime.mark_dirty();
+        Ok(true)
+    }
+
     pub fn step<S>(
         &mut self,
         runtime: &mut CpuPanelRuntime<S>,
@@ -197,4 +256,143 @@ impl PanelObservation {
         self.revision = revision;
         Some(tree)
     }
+}
+
+fn is_secure_node<S: 'static>(rune: &rune::Runtime<S>, id: NodeId) -> bool {
+    rune.element_path(owner(id))
+        .is_none_or(|(path, _)| rune.element_is_secure(path))
+}
+
+fn is_sensitive_node<S: 'static>(rune: &rune::Runtime<S>, id: NodeId, node: &Node) -> bool {
+    projection::is_input(node.role()) || is_secure_node(rune, id)
+}
+
+struct TargetSearch<'a, S: 'static> {
+    rune: &'a rune::Runtime<S>,
+    nodes: &'a HashMap<NodeId, Node>,
+    target: NodeId,
+}
+
+#[derive(Clone, Copy)]
+struct VisitState {
+    node: NodeId,
+    depth: u8,
+    hidden: bool,
+    sensitive: bool,
+}
+
+impl<S: 'static> TargetSearch<'_, S> {
+    fn check_match(&self, state: VisitState) -> Result<(), ErrorCode> {
+        if state.hidden {
+            return Err(ErrorCode::StaleTarget);
+        }
+        if state.sensitive || self.has_sensitive_descendant(state.node, state.depth) {
+            return Err(ErrorCode::ProtectedSurface);
+        }
+        Ok(())
+    }
+
+    fn next_state(&self, state: VisitState, node: &Node) -> VisitState {
+        let node_sensitive = projection::is_input(node.role())
+            || (state.depth != 0 && is_secure_node(self.rune, state.node));
+        VisitState {
+            node: state.node,
+            depth: state.depth,
+            hidden: state.hidden || node.is_hidden(),
+            sensitive: state.sensitive || node_sensitive,
+        }
+    }
+
+    fn visit(&self, state: VisitState) -> Option<Result<(), ErrorCode>> {
+        if state.depth > MAX_DEPTH {
+            return Some(Err(ErrorCode::StaleTarget));
+        }
+        let node = self.nodes.get(&state.node)?;
+        let state = self.next_state(state, node);
+        if state.node == self.target {
+            return Some(self.check_match(state));
+        }
+        node.children().iter().find_map(|&child| {
+            self.visit(VisitState {
+                node: child,
+                depth: state.depth + 1,
+                ..state
+            })
+        })
+    }
+
+    fn has_sensitive_descendant(&self, current: NodeId, depth: u8) -> bool {
+        if depth > MAX_DEPTH {
+            return true;
+        }
+        let Some(node) = self.nodes.get(&current) else {
+            return true;
+        };
+        node.children().iter().any(|&child| {
+            self.nodes.get(&child).is_none_or(|child_node| {
+                is_sensitive_node(self.rune, child, child_node)
+                    || self.has_sensitive_descendant(child, depth + 1)
+            })
+        })
+    }
+}
+
+fn build_verified_control(node: &Node, key: &str, name: Option<&str>) -> VerifiedControl {
+    VerifiedControl {
+        key: key.to_owned(),
+        name: name.map(str::to_owned),
+        role: node.role(),
+        toggled: node.toggled(),
+        selected: node.is_selected(),
+        numeric_value: node.numeric_value(),
+        min_numeric_value: node.min_numeric_value(),
+        max_numeric_value: node.max_numeric_value(),
+        supports_click: node.supports_action(Action::Click),
+        supports_set_value: node.supports_action(Action::SetValue),
+        supports_increment: node.supports_action(Action::Increment),
+        supports_decrement: node.supports_action(Action::Decrement),
+    }
+}
+
+fn verify_live_control<S: 'static>(
+    rune: &rune::Runtime<S>,
+    panel_node: &PanelNode,
+    target: NodeId,
+) -> Result<VerifiedControl, ErrorCode> {
+    if panel_node.name_status == NameStatus::Redacted {
+        return Err(ErrorCode::ProtectedSurface);
+    }
+    let live_tree = observation_tree(rune).ok_or(ErrorCode::StaleFrame)?;
+    let root = live_tree.tree.as_ref().ok_or(ErrorCode::StaleFrame)?.root;
+    let nodes: HashMap<NodeId, Node> = live_tree.nodes.into_iter().collect();
+    let search = TargetSearch {
+        rune,
+        nodes: &nodes,
+        target,
+    };
+    search
+        .visit(VisitState {
+            node: root,
+            depth: 0,
+            hidden: false,
+            sensitive: false,
+        })
+        .unwrap_or(Err(ErrorCode::StaleTarget))?;
+    let live_node = nodes.get(&target).ok_or(ErrorCode::StaleTarget)?;
+    if projection::role_name(live_node.role()) != panel_node.role {
+        return Err(ErrorCode::StaleTarget);
+    }
+    if live_node.is_disabled() || panel_node.states.contains(&ControlState::Disabled) {
+        return Err(ErrorCode::Disabled);
+    }
+    let live_states = projection::node_states(live_node, live_tree.focus == target);
+    if !projection::stable_states_match(&panel_node.states, &live_states) {
+        return Err(ErrorCode::StaleTarget);
+    }
+    let key = live_node.author_id().ok_or(ErrorCode::Unsupported)?;
+    Ok(build_verified_control(
+        live_node,
+        key,
+        panel_node.name.as_deref(),
+    ))
 }

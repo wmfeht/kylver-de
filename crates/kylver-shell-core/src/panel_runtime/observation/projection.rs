@@ -25,11 +25,27 @@ pub(super) fn project(
         return None;
     }
     let clip = Rect::new(0., 0., f64::from(size[0]), f64::from(size[1]));
-    projection.visit(tree.tree?.root, 0, Affine::IDENTITY, clip, false)?;
+    let frame = VisitFrame {
+        id: tree.tree?.root,
+        depth: 0,
+        transform: Affine::IDENTITY,
+        clip,
+        hidden: false,
+    };
+    projection.visit(frame)?;
     projection
         .remaining
         .is_empty()
         .then_some(projection.controls)
+}
+
+#[derive(Clone, Copy)]
+struct VisitFrame {
+    id: NodeId,
+    depth: u8,
+    transform: Affine,
+    clip: Rect,
+    hidden: bool,
 }
 
 struct Projection<F> {
@@ -40,44 +56,82 @@ struct Projection<F> {
 }
 
 impl<F: Fn(NodeId) -> bool> Projection<F> {
-    fn visit(
-        &mut self,
-        id: NodeId,
-        depth: u8,
-        mut transform: Affine,
-        clip: Rect,
-        hidden: bool,
-    ) -> Option<bool> {
-        if depth > MAX_DEPTH {
+    fn next_transform(&self, frame: VisitFrame, node: &Node) -> Affine {
+        // Rune's root transform converts logical points to pixels.
+        if frame.depth == 0 {
+            return frame.transform;
+        }
+        node.transform()
+            .map_or(frame.transform, |local| frame.transform * *local)
+    }
+
+    fn push_control(&mut self, frame: VisitFrame, node: &Node, bounds: Option<Rect>) {
+        if frame.hidden || frame.depth == 0 {
+            return;
+        }
+        let Some(rect) = bounds.filter(visible) else {
+            return;
+        };
+        self.controls.push(PanelNode {
+            node: frame.id.0,
+            depth: frame.depth,
+            role: role_name(node.role()),
+            name: None,
+            name_status: NameStatus::Missing,
+            bounds_logical: [rect.x0, rect.y0, rect.width(), rect.height()],
+            states: node_states(node, self.focus == frame.id),
+            actions: actions(node),
+        });
+    }
+
+    fn visit_children(&mut self, node: &Node, base: VisitFrame) -> Option<bool> {
+        let mut redact = false;
+        for &child in node.children() {
+            let child_frame = VisitFrame {
+                id: child,
+                depth: base.depth + 1,
+                ..base
+            };
+            redact |= self.visit(child_frame)?;
+        }
+        Some(redact)
+    }
+
+    fn child_clip(node: &Node, bounds: Option<Rect>, fallback: Rect) -> Option<Rect> {
+        if node.clips_children() {
+            bounds
+        } else {
+            Some(fallback)
+        }
+    }
+
+    fn visit(&mut self, frame: VisitFrame) -> Option<bool> {
+        if frame.depth > MAX_DEPTH {
             return None;
         }
-        let node = self.remaining.remove(&id)?;
-        // Rune's root transform converts logical points to pixels.
-        if depth != 0
-            && let Some(local) = node.transform()
-        {
-            transform *= *local;
-        }
+        let node = self.remaining.remove(&frame.id)?;
+        let transform = self.next_transform(frame, &node);
         let bounds = node
             .bounds()
-            .map(|b| transform.transform_rect_bbox(b).intersect(clip));
-        let hidden = hidden || node.is_hidden();
+            .map(|b| transform.transform_rect_bbox(b).intersect(frame.clip));
+        let hidden = frame.hidden || node.is_hidden();
         let index = self.controls.len();
-        let sensitive = is_input(node.role()) || (depth != 0 && (self.secure)(id));
-        if !hidden
-            && depth != 0
-            && let Some(rect) = bounds.filter(visible)
-        {
-            self.controls
-                .push(control(id, &node, rect, depth, self.focus == id));
-        }
-        let child_clip = if node.clips_children() { bounds? } else { clip };
-        let mut redact = sensitive;
-        for &child in node.children() {
-            redact |= self.visit(child, depth + 1, transform, child_clip, hidden || sensitive)?;
-        }
+        let sensitive = is_input(node.role()) || (frame.depth != 0 && (self.secure)(frame.id));
+        self.push_control(VisitFrame { hidden, ..frame }, &node, bounds);
+        let clip = Self::child_clip(&node, bounds, frame.clip)?;
+        let child_base = VisitFrame {
+            transform,
+            clip,
+            hidden: hidden || sensitive,
+            ..frame
+        };
+        let redact = sensitive | self.visit_children(&node, child_base)?;
         // Accessible names can be computed from descendant content.
-        if let Some(control) = self.controls.get_mut(index).filter(|c| c.node == id.0) {
+        if let Some(control) = self
+            .controls
+            .get_mut(index)
+            .filter(|c| c.node == frame.id.0)
+        {
             set_name(control, &node, redact)?;
         }
         Some(redact)
@@ -88,7 +142,7 @@ fn visible(rect: &Rect) -> bool {
     rect.width() > 0.0 && rect.height() > 0.0
 }
 
-fn is_input(role: Role) -> bool {
+pub(super) fn is_input(role: Role) -> bool {
     matches!(
         role,
         Role::TextInput
@@ -123,7 +177,16 @@ fn set_name(control: &mut PanelNode, node: &Node, redact: bool) -> Option<()> {
     Some(())
 }
 
-fn control(id: NodeId, node: &Node, rect: Rect, depth: u8, focused: bool) -> PanelNode {
+pub(super) fn role_name(role: Role) -> String {
+    match role {
+        Role::DefaultButton => "button".to_owned(),
+        Role::ListBoxOption => "option".to_owned(),
+        Role::RadioButton => "radio".to_owned(),
+        role => format!("{role:?}").to_ascii_lowercase(),
+    }
+}
+
+pub(super) fn node_states(node: &Node, focused: bool) -> Vec<ControlState> {
     let states = [
         (node.is_disabled(), ControlState::Disabled),
         (node.is_selected() == Some(true), ControlState::Selected),
@@ -131,24 +194,22 @@ fn control(id: NodeId, node: &Node, rect: Rect, depth: u8, focused: bool) -> Pan
         (node.toggled() == Some(Toggled::True), ControlState::Checked),
         (focused, ControlState::Focused),
     ];
-    PanelNode {
-        node: id.0,
-        depth,
-        role: match node.role() {
-            Role::DefaultButton => "button".to_owned(),
-            Role::ListBoxOption => "option".to_owned(),
-            Role::RadioButton => "radio".to_owned(),
-            role => format!("{role:?}").to_ascii_lowercase(),
-        },
-        name: None,
-        name_status: NameStatus::Missing,
-        bounds_logical: [rect.x0, rect.y0, rect.width(), rect.height()],
-        states: states
-            .into_iter()
-            .filter_map(|(set, state)| set.then_some(state))
-            .collect(),
-        actions: actions(node),
-    }
+    states
+        .into_iter()
+        .filter_map(|(set, state)| set.then_some(state))
+        .collect()
+}
+
+pub(super) fn stable_states_match(observed: &[ControlState], live: &[ControlState]) -> bool {
+    const STABLE: [ControlState; 4] = [
+        ControlState::Disabled,
+        ControlState::Selected,
+        ControlState::Expanded,
+        ControlState::Checked,
+    ];
+    STABLE
+        .iter()
+        .all(|state| observed.contains(state) == live.contains(state))
 }
 
 fn actions(node: &Node) -> Vec<String> {

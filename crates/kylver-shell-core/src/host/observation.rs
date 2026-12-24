@@ -25,11 +25,7 @@ pub(super) struct Observation {
 
 impl Observation {
     fn surface_id(&self) -> u32 {
-        match &self.surface {
-            SurfaceKey::Wayland(id) => id.protocol_id(),
-            #[cfg(test)]
-            SurfaceKey::Mock(id) => u32::try_from(*id).expect("mock surface"),
-        }
+        self.surface.protocol_id()
     }
 
     pub(super) fn targets(&self, panel: &MountedPanel) -> bool {

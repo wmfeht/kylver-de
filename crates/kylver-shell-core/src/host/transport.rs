@@ -28,6 +28,16 @@ pub(super) enum SurfaceKey {
     Mock(u64),
 }
 
+impl SurfaceKey {
+    pub(super) fn protocol_id(&self) -> u32 {
+        match self {
+            Self::Wayland(id) => id.protocol_id(),
+            #[cfg(test)]
+            Self::Mock(id) => u32::try_from(*id).expect("mock surface"),
+        }
+    }
+}
+
 /// Internal abstraction over a per-panel protocol handle (`WaylandPanelHandle` in production,
 /// mock recorder in isolated unit tests).
 pub(super) trait PanelTransport {

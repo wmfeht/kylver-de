@@ -11,7 +11,7 @@ use calloop::channel::Sender;
 use kylver_services::ServiceHub;
 
 mod change;
-use change::Edit;
+pub(super) use change::{Edit, NOT_DEFAULT_ERROR, UNKNOWN_DEVICE_ERROR};
 
 use super::commands::encode_shell_command_reply;
 use super::settings::{SettingsRequest, parse_bool_arg, parse_u32_arg, parse_volume_arg};
