@@ -136,6 +136,11 @@ pub enum Step {
         expect: Predicate,
         message: String,
     },
+    Snap {
+        snap: Value,
+        #[serde(rename = "as", default, skip_serializing_if = "Option::is_none")]
+        alias: Option<String>,
+    },
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -320,6 +325,7 @@ fn named_fields(value: &Value) -> bool {
                 .as_array()
                 .is_some_and(|list| list.iter().all(Value::is_string)),
             "action" | "timing" | "backend" => field.is_string(),
+            "snap" => field.is_object(),
             _ => named_fields(field),
         }),
         _ => true,

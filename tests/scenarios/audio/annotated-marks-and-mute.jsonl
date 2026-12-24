@@ -1,0 +1,11 @@
+{"version":1,"scenario":"annotated-marks-and-mute","host":"offline","fixture":"rich","variants":[{"id":"double","size":[800,600],"scale":2.0},{"id":"fractional","size":[1024,768],"scale":1.5},{"id":"rot90","size":[1024,768],"scale":1.5,"transform":"90"},{"id":"rot180","size":[1024,768],"scale":1.5,"transform":"180"},{"id":"rot270","size":[1024,768],"scale":1.5,"transform":"270"}]}
+{"remember":{"device":"default_output"},"as":"speakers"}
+{"wait":{"device":{"ref":"speakers","muted":false,"volume_pct":68}},"message":"the fixture starts with audible speakers at 68%"}
+{"click":{"key":"luau-bar:kylver.audio:audio_bar_btn","within":{"surface":"bar"}}}
+{"wait":{"visible":{"role":"button","name":"Mute default output","within":{"surface":"audio"}}},"message":"Audio offers Mute default output"}
+{"snap":{"surface":"audio","annotate":{"mode":"interactive","strategy":"deterministic"},"expect":{"matches_viewport":true,"matches_variant":true,"min_marks":3,"match_tree":true,"non_overlapping_tags":true,"marks":[{"role":"button","name":"Mute default output","has_tag":true},{"role":"button","name":"Mute output","has_tag":true},{"role":"button","name":"Mute microphone","has_tag":true}],"message":"Audio panel marks must match Rune tree"}},"as":"before"}
+{"click":{"role":"button","name":"Mute default output","within":{"surface":"audio"}}}
+{"wait":{"device":{"ref":"speakers","muted":true}},"message":"the original speakers become muted"}
+{"wait":{"visible":{"role":"button","name":"Unmute default output","within":{"surface":"audio"}}},"message":"Audio reflects the Unmute label"}
+{"expect":{"device":{"ref":"speakers","volume_pct":68}},"message":"muting preserves the volume"}
+{"snap":{"surface":"audio","annotate":{"mode":"interactive","strategy":"deterministic"},"expect":{"matches_viewport":true,"matches_variant":true,"min_marks":3,"match_tree":true,"non_overlapping_tags":true,"changed_from":"before","marks":[{"role":"button","name":"Unmute default output","has_tag":true},{"role":"button","name":"Mute microphone","has_tag":true}],"message":"Audio visual output must reflect Unmute label"}},"as":"after"}

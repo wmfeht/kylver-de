@@ -83,7 +83,7 @@ pub(crate) fn execute(request: Request, dry_run: bool) -> Result<Value, Code> {
     let deadline = Instant::now() + Duration::from_millis(limits.max_sequence_ms);
     let (run, gaps) = preflight(&request, &limits)?;
     let mut replay = Replay::new(&run).map_err(|_| Code::Unavailable)?;
-    replay.desktop.deadline = Some(deadline);
+    replay.session.desktop.deadline = Some(deadline);
     let divergence = replay.compare(&run, request.expected_trace.as_deref(), &gaps, deadline)?;
     // Keep room to send the trace back alongside the scenario on the next request.
     if serde_json::to_vec(&replay.trace)
@@ -113,7 +113,7 @@ impl Replay {
             if Instant::now() >= deadline {
                 return Err(Code::Timeout);
             }
-            self.desktop.advance(gaps[index]).map_err(|_| {
+            self.session.desktop.advance(gaps[index]).map_err(|_| {
                 if Instant::now() >= deadline {
                     Code::Timeout
                 } else {
