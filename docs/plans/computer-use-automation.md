@@ -1,6 +1,6 @@
 # Computer use implementation plan
 
-**Goal — full desktop control with the user's permission.** An agent should be able to find an application in the launcher or Overview, manage its windows across workspaces and outputs, inspect and capture an authorized surface, and interact with Wayland and XWayland applications. Bind accessibility objects to the granted window and guard keyboard and pointer delivery against focus changes, modals and physical takeover. Rune controls are the first test surfaces.
+**Goal — full desktop control with the user's permission.** An agent should be able to find an application in the launcher or Overview, manage its windows across workspaces and outputs, inspect and capture an authorized surface, and interact with Wayland and XWayland applications. Bind accessibility objects to the granted window and guard keyboard and pointer delivery against focus changes, modals and explicit STOP revocation. Rune controls are the first test surfaces.
 
 **Next work — private desktop QA.** Extend [headless scenarios](../architecture/computer-use.md#run-desktop-scenarios) to cover input and visual assertions. Exercise launcher navigation and blocking dialogs. Complete [response and compatibility checks](#live-inspection) across the CLI, broker and development drivers. Production grants stay disabled.
 
@@ -17,12 +17,12 @@ The seven broad milestones cover six implementation areas and final release veri
 | [Development QA](#development-qa-and-daily-desktop-use) | Strata, Firefox and Settings share a private compositor. Private tests cover nested GTK dialogs, transformed and cropped shared-memory buffers and virtual display reconnects. | Verify GPU-backed content and physical display transitions. |
 | [Live inspection](#live-inspection) | Private grants cover a bar, selected windows, launcher rows and synthetic Audio. | Complete broker integration and verify consent and revocation across physical displays and live services. |
 | [Semantic actions and window management](#semantic-actions-and-window-management) | Offline sliders and isolated window operations work. | Deliver authorized live changes once and report their observed outcomes. |
-| [Scoped capture](#scoped-capture) | Private windows support screenshots and numbered controls. | Authorize live frames, annotations and post-action screenshots. |
+| [Scoped capture](#scoped-capture) | Private windows support screenshots and numbered controls. | Authorize live frames, annotations (including opt-in adaptive ranking with a Decisions API) and post-action screenshots. |
 | [Driver and scenario tooling](#driver-and-scenario-tasks) | The runner preflights offline and isolated headless files. Headless checks cover window state, layout geometry, Overview, window moves between workspaces and outputs, and virtual output replacement. | Extend scenarios to input, launcher navigation, visual assertions and nested rendering. |
 | [Foreground input and application integration](#foreground-input-and-application-integration) | Groups bind one root per sandbox and verify one chain of up to eight modal dialogs. Private Wayland clients support AT-SPI discovery, keyboard input and pointer gestures where available. | Bind controls to granted windows and release input immediately on interruption. |
-| [Release verification](#integration-and-verification) | The operator verified STOP in a nested session and on one physical display. | Verify isolation, physical takeover, targeting, privacy, third-party binding and the portal scope boundary across supported configurations. |
+| [Release verification](#integration-and-verification) | The operator verified STOP in a nested session and on one physical display. | Verify isolation, STOP revocation, targeting, privacy and third-party binding across supported configurations. |
 
-The [MCP adapter, adaptive annotation ranking and external portal implementation](#separate-opt-ins) remain optional.
+The [MCP adapter and external portal implementation](#separate-opt-ins) remain optional.
 
 ## How to schedule the work
 
@@ -85,7 +85,7 @@ The live inspection, semantic action, capture and foreground input checks below 
 
 - [ ] **Live authorization and scene coverage**
 
-  Connect the policy to the authenticated session, its cancellation events and the compositor. Require a visible, revocable grant before issuing a production lease. Extend scene coverage to authorized windows and outputs. Verify zero protected bytes and no access via the ordinary control socket.
+  Connect comprehensive grant policy end-to-end to the authenticated session, its cancellation events and the compositor. Keep the approval prompt UX coarse for now and revisit fine-grained UX later. Require a visible, revocable grant before issuing a production lease. Extend scene coverage to authorized windows and outputs. Verify zero protected bytes and no access via the ordinary control socket.
 
 - [x] **Test lease indicator and stop controls**
 
@@ -251,6 +251,10 @@ The live inspection, semantic action, capture and foreground input checks below 
 
   After capture authorization and surface identity, project interactive and accessibility marks on a private image copy. Reuse the offline tag placement algorithm. Verify zero intersections, stable placement and mark lookup on dense rows, edges, multi-digit tags, fractional scales, rotated outputs and tiny crops. Support raw pagination and deterministic ranking. Bind marks to the exact capture, generation and revision. Test transformed crops, native zoom, second-capture invalidation and a stale click after movement. Capture alone must never authorize activation.
 
+- [ ] **Adaptive annotation ranking**
+
+  Core opt-in capability when a Decisions API is configured. The [Gemini adapter](../architecture/decisions.md) already supports opt-in ranking on synthetic offline controls; extend live use behind separate protected consent and frame-bound authorization. Compare with raw and deterministic results on approved fixtures and browser observations. Measure recall at a fixed mark budget, redundant marks, bad labels, turns, latency and bytes. Reject forged candidates, revalidate identity, retain deterministic fallback and require zero unauthorized disclosures or wrong-target actions.
+
 - [ ] **Post-action pixels**
 
   After mutation outcomes, image delivery and live annotations, support `observe_after: "screenshot"` on the original target. Revoke capture immediately after a confirmed change. Expect `applied` plus an observation error, no image and one effect.
@@ -367,14 +371,14 @@ These tasks belong to `kylver-dev-driver` and its private fixtures. Keep each be
 
 - [ ] **Interruption and sequences**
 
-  After seat delivery and mutation outcomes, implement broker `sequence` with full preflight, negotiated limits and per-event guards for focus, topology and deadlines. Interrupt immediately on any physical key or button press. Apply the jitter threshold only to pointer motion. Also stop on lock, the stop chord, disconnect, process death or expiry. Test each trigger independently, including motion on both sides of the threshold. Every interruption must atomically release all held keys, modifiers and buttons. Verify zero events for an invalid tail, an exact completed prefix and partial event count on interruption, no automatic resume and at most one final authorized observation.
+  After seat delivery and mutation outcomes, implement broker `sequence` with full preflight, negotiated limits and per-event guards for focus, topology, modals and deadlines. Stop immediately on explicit STOP revocation (STOP badge click or stop chord), session lock, disconnect, process death or expiry. Do not interrupt on physical pointer jitter or unrelated user input so the model stays compatible with future hidden agent workspaces. Test each trigger independently. Every interruption must atomically release all held keys, modifiers and buttons. Verify zero events for an invalid tail, an exact completed prefix and partial event count on interruption, no automatic resume and at most one final authorized observation.
 
 **Release evidence.** Keep live foreground input and third-party automation closed until scoped capture passes and all four checks below have automated evidence. Exercise candidate implementations only in controlled test sessions while gathering evidence.
 
 - [ ] Prove sandbox isolation with actual connection attempts and no access to the user’s home or ambient desktop endpoints.
-- [ ] Prove indicator visibility, stop, physical takeover and complete input release on both nested and DRM backends. Kill the CLI mid-drag and interrupt a chord.
+- [ ] Prove indicator visibility, STOP revocation and complete input release on both nested and DRM backends. Kill the CLI mid-drag and interrupt a chord.
 - [ ] Record zero wrong-target deliveries and zero protected disclosures across modal, hotplug, fractional scale, rotation, replacement and stale-frame suites.
-- [ ] Verify third-party window binding and record approval of the `RemoteDesktop` and `libei` scope boundary for non-semantic clients. External portal implementation remains separate.
+- [ ] Verify third-party window binding. Keep `kylver-broker` as the sole live automation path (including non-semantic clients); external `RemoteDesktop` and `libei` portal support remains separate and does not gate foreground input.
 
 ## Integration and verification
 
@@ -401,19 +405,15 @@ Keep headless, nested and physical DRM evidence separate. If a required hardware
 
 ## Separate opt-ins
 
-These items do not block the core release. Keep them outside capability promotion decisions except for the portal scope review above.
+These items do not block the core release and stay outside capability promotion decisions.
 
 - **MCP adapter**
 
   Map calls to the same broker operations and session permissions. Test that the adapter cannot mint extra authority.
 
-- **Adaptive annotation ranking**
-
-  The [Gemini adapter](../architecture/decisions.md) supports opt-in ranking on synthetic offline controls. Live use still requires separate protected consent and frame-bound authorization. Compare with raw and deterministic results on approved fixtures and browser observations. Measure recall at a fixed mark budget, redundant marks, bad labels, turns, latency and bytes. Require separate consent for remote inference. Reject forged candidates, revalidate identity, retain deterministic fallback and require zero unauthorized disclosures or wrong-target actions.
-
 - **External portal support**
 
-  After the foreground gates, evaluate consented `RemoteDesktop` and `libei` for external consumers within the approved boundary.
+  Defer a default consented `RemoteDesktop` and `libei` implementation in `kylver-portal` for external XDG portal consumers; `kylver-broker` remains the only live path for Kylver automation.
 
 ## Verification record
 
@@ -438,7 +438,7 @@ The [operator guide](../architecture/computer-use.md) gives commands and example
 | Timing | `mise run test -- -- session_clock` covers repeatable virtual steps and screenshots. `mise run test-zenity` covers virtual compositor stepping and 150 ms of window stability in hybrid and realtime sessions. | More hover and timing regressions across backends. |
 | Private Wayland applications | `mise run test-zenity` checked submission, discovery and capture. `mise run test-firefox` confirmed the saved title and visible result. `mise run demo-strata` entered Projects, previewed Launch.txt and returned to Demo. | GPU buffers, additional scale and transform combinations, independent windows in one application, input and capture on XWayland. |
 | Application overlays and clicks | `mise run demo-strata -- --overlays` compares full and filtered overlays on one committed frame, refuses a superseded capture and a filtered-out mark, then checks the preview text after a mark click. `mise run test-zenity` checks real AT-SPI bounds and annotations. `mise run test-firefox` verifies the submission result and stale capture refusals. | Semantic activation and live binding. |
-| Private pointer gestures | `mise run test-firefox` confirmed hover, context menu request, double-click, vertical and horizontal scrolling, and release over the drag destination. Wrong expected focus was refused and rehearsal left the page title unchanged. The headless compositor tests checked stale frames and drag paths crossing input holes and child surfaces. | Interruptible sequences, physical takeover and live delivery. |
+| Private pointer gestures | `mise run test-firefox` confirmed hover, context menu request, double-click, vertical and horizontal scrolling, and release over the drag destination. Wrong expected focus was refused and rehearsal left the page title unchanged. The headless compositor tests checked stale frames and drag paths crossing input holes and child surfaces. | Interruptible sequences, STOP revocation and live delivery. |
 | File workflows | `mise run demo-strata -- --create` created an empty Report.txt through the context menu. `mise run demo-strata -- --rename` renamed Launch.txt to Brief.txt and verified its preview text. Both independent workspace checks passed, including unchanged originals. The private child test confirmed reset between launches. | See file changes across applications below. |
 | File changes across applications | Separate runs of `python3 -I -B scripts/demo-desktop.py` with `--rename --record` and `--create --record` passed. Both refused background input and stale captures. Firefox showed `Saved Wayland 42!` and Settings exposed **Edge position**. The same Strata window showed `Brief.txt` or `Report.txt` on return. Both independent workspace checks passed. All nine rename PNGs and ten creation PNGs matched their trace bytes. Both videos decoded. | These runs used disposable files and private applications. |
 | Strata evidence | `mise run qa-strata -- --video` passed the overlay, rename and creation cases. The 26-second video showed 13 checkpoints. | Checkpoints omit activity between screenshots. |
