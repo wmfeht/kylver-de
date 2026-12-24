@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+mod actions;
 mod scene;
 
 use std::collections::{HashMap, HashSet};
@@ -68,6 +69,7 @@ pub(super) struct BrokerProbe {
     scene: Option<Endpoint>,
     executable: TrustedExecutable,
     channel: scene::Channel,
+    actions: actions::ActionChannel,
     #[cfg(debug_assertions)]
     pub(super) nested_stop_escape: bool,
     keyboards: HashMap<String, Keyboard>,
@@ -97,6 +99,7 @@ impl BrokerProbe {
             ),
             #[cfg(not(debug_assertions))]
             channel: scene::Channel::default(),
+            actions: actions::ActionChannel::default(),
             #[cfg(debug_assertions)]
             nested_stop_escape: false,
             scene,
@@ -121,12 +124,14 @@ impl BrokerProbe {
                 keyboard.escape = Escape::Interrupted;
             }
         }
+        self.actions.revoke();
         self.channel.cancel(state);
     }
 
     pub(super) fn remove_device(&mut self, state: &KylverState, id: &str) {
         self.keyboards.remove(id);
         self.stopped_pointers.remove(id);
+        self.actions.revoke();
         self.channel.cancel(state);
     }
 
@@ -149,6 +154,7 @@ impl BrokerProbe {
             return false;
         }
         // The badge can stay visible until the next poll after revocation.
+        self.actions.revoke();
         self.channel.stop(state, &self.executable, "click");
         self.stopped_pointers.insert(id);
         true
@@ -192,8 +198,10 @@ impl BrokerProbe {
             false if self.nested_stop_escape && self.channel.demo_active(state) => Some("Escape"),
             false => None,
         };
-        if trigger.is_some_and(|key| self.channel.stop(state, &self.executable, key))
-            || matches!(escape, Escape::Consumed)
+        if trigger.is_some_and(|key| {
+            let stopped_actions = self.actions.revoke();
+            self.channel.stop(state, &self.executable, key) || stopped_actions
+        }) || matches!(escape, Escape::Consumed)
         {
             *escape = Escape::Consumed;
             return true;
@@ -203,15 +211,19 @@ impl BrokerProbe {
     }
 
     pub(super) fn shows_badge(&self) -> bool {
-        self.channel.shows_badge()
+        self.channel.shows_badge() || self.actions.shows_badge()
     }
 
     pub(super) fn needs_poll(&self) -> bool {
-        self.scene.is_some() && self.channel.needs_poll()
+        (self.scene.is_some() && self.channel.needs_poll()) || self.actions.needs_poll()
     }
 
     pub(super) fn has_active_io(&self) -> bool {
-        self.channel.active()
+        self.channel.active() || self.actions.active()
+    }
+
+    pub(super) fn flush_pending_release(&mut self, state: &mut KylverState) {
+        self.actions.flush_pending_release(state);
     }
 
     #[cfg(all(test, debug_assertions))]
@@ -274,6 +286,7 @@ impl BrokerProbe {
                 let _ = peer.write_all(READY);
             }
         }
+        self.actions.poll(state);
         if let Some(scene) = &self.scene {
             self.channel.poll(&scene.listener, &self.executable, state);
         }

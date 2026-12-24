@@ -127,9 +127,14 @@ impl NestedBackend {
                 match &event {
                     NestedEvent::FocusChanged(false) | NestedEvent::Occluded(true) => {
                         ipc.suspend_broker(&self.state);
+                        ipc.flush_broker_releases(&mut self.state);
                     }
-                    NestedEvent::Input(input) if ipc.intercept_broker_stop(&self.state, input) => {
-                        continue;
+                    NestedEvent::Input(input) => {
+                        let stopped = ipc.intercept_broker_stop(&self.state, input);
+                        ipc.flush_broker_releases(&mut self.state);
+                        if stopped {
+                            continue;
+                        }
                     }
                     _ => {}
                 }
@@ -265,6 +270,7 @@ impl NestedBackend {
             self.state.invalidate_broker_badge();
             if let Some(ipc) = &mut self.session.ipc_server {
                 ipc.suspend_broker(&self.state);
+                ipc.flush_broker_releases(&mut self.state);
             }
         }
         if let Some(ref mut srv) = self.session.ipc_server

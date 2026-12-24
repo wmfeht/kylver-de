@@ -194,6 +194,12 @@ impl IpcServer {
         }
     }
 
+    pub(crate) fn flush_broker_releases(&mut self, state: &mut KylverState) {
+        if let Some(broker) = &mut self.broker {
+            broker.flush_pending_release(state);
+        }
+    }
+
     #[cfg(all(test, debug_assertions))]
     pub(crate) fn enable_audio_demo_for_test(&mut self) {
         self.broker.as_mut().expect("broker").enable_audio_demo();
