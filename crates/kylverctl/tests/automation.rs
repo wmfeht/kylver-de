@@ -8,7 +8,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use kylver_protocol::automation::{Limits, MAX_REQUEST_BYTES};
+use kylver_protocol::automation::{Limits, MAX_REPLY_BYTES, MAX_REQUEST_BYTES};
 use serde_json::{Value, json};
 
 fn command(path: &Path) -> Command {
@@ -655,4 +655,268 @@ fn session_clock_refuses_a_handshake_that_silently_changes_timing() {
         "malformed_frame"
     );
     server.join().expect("server");
+}
+
+fn hello_with_extension() -> Value {
+    let mut welcome = hello();
+    welcome["server_extension"] = json!({"features":["future.flag"]});
+    welcome
+}
+
+fn padded_reply(id: Value, total_bytes: usize) -> Value {
+    let base = json!({"id":id,"ok":true,"pad":""});
+    let overhead = base.to_string().len() + 1;
+    let mut value = base;
+    value["pad"] = json!("x".repeat(total_bytes - overhead));
+    value
+}
+
+fn cargo_tree_packages(args: &[&str]) -> Vec<String> {
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let output = Command::new(cargo)
+        .args([
+            "tree",
+            "--offline",
+            "--locked",
+            "-e",
+            "normal",
+            "--prefix",
+            "none",
+        ])
+        .args(args)
+        .output()
+        .expect("run cargo tree");
+    assert!(
+        output.status.success(),
+        "cargo tree failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout)
+        .expect("utf8 output")
+        .lines()
+        .filter_map(|line| line.split_whitespace().next().map(str::to_owned))
+        .collect()
+}
+
+fn assert_stdio_compat_replies(stdout: &[u8]) {
+    let mut frames = stdout;
+    assert_eq!(line(&mut frames), hello_with_extension());
+    let null_err = line(&mut frames);
+    assert_eq!(
+        (null_err["error"]["code"].as_str(), null_err["id"].as_i64()),
+        (Some("invalid_argument"), Some(2))
+    );
+    let shot = line(&mut frames);
+    assert_eq!(shot["future_field"], json!({"version":2}));
+    assert!(shot["control_map"].get("content_size_px").is_none());
+    let act_err = line(&mut frames);
+    assert_eq!(
+        (
+            act_err["error"]["code"].as_str(),
+            act_err["error"]["details"]["revision"].as_i64(),
+            act_err["server_hint"].as_str(),
+        ),
+        (Some("stale_target"), Some(9), Some("refresh"))
+    );
+    assert_eq!(line(&mut frames)["extra"], true);
+    let fatal = line(&mut frames);
+    assert_eq!(fatal["error"]["code"], "revoked");
+    assert!(frames.is_empty());
+}
+
+#[test]
+fn stdio_preserves_additive_fields_error_envelopes_and_recovers_from_non_fatal_errors() {
+    let (dir, server) = broker(|socket| {
+        assert_eq!(line(socket)["op"], "hello");
+        reply(socket, hello_with_extension());
+        assert_eq!(line(socket)["op"], "ui.screenshot");
+        reply(
+            socket,
+            json!({
+                "id":2,"ok":true,"capture":"c1",
+                "control_map":{"capture":"c1","marks":[]},
+                "future_field":{"version":2}
+            }),
+        );
+        assert_eq!(line(socket)["op"], "ui.act");
+        reply(
+            socket,
+            json!({
+                "id":3,"ok":false,
+                "error":{"code":"stale_target","message":"changed","details":{"revision":9}},
+                "request_id":"a1","status":"rejected","server_hint":"refresh"
+            }),
+        );
+        assert_eq!(line(socket)["op"], "desktop.snapshot");
+        reply(socket, json!({"id":4,"ok":true,"cursor":1,"extra":true}));
+        assert_eq!(line(socket)["op"], "ui.wait");
+        reply(
+            socket,
+            json!({"id":5,"ok":false,"error":{"code":"revoked","message":"session ended"}}),
+        );
+        closed(socket);
+    });
+    let mut child = command(&dir.path().join("broker.sock"))
+        .args(["drive", "--stdio"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn");
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(
+            br#"{"id":1,"op":"hello","version":1}
+{"id":2,"op":"ui.screenshot","annotate":null}
+{"id":2,"op":"ui.screenshot"}
+{"id":3,"op":"ui.act","request_id":"a1","ref":"b1","action":"click"}
+{"id":4,"op":"desktop.snapshot"}
+{"id":5,"op":"ui.wait","until":{"settled":true}}
+"#,
+        )
+        .expect("send");
+    let out = child.wait_with_output().expect("wait");
+    assert!(!out.status.success());
+    assert_stdio_compat_replies(&out.stdout);
+    server.join().expect("server");
+}
+
+#[test]
+fn one_shot_preserves_additive_fields_and_detailed_error_envelopes() {
+    let (dir, server) = broker(|socket| {
+        assert_eq!(line(socket)["op"], "hello");
+        reply(socket, hello_with_extension());
+        assert_eq!(line(socket)["op"], "ui.inspect");
+        reply(
+            socket,
+            json!({
+                "id":2,"ok":false,
+                "error":{"code":"not_found","message":"missing","details":{"scope":"bar"}},
+                "additive_envelope":"kept"
+            }),
+        );
+        closed(socket);
+    });
+    let out = command(&dir.path().join("broker.sock"))
+        .args(["drive", "inspect", r#"{"scope":"bar"}"#])
+        .output()
+        .expect("inspect");
+    assert!(!out.status.success());
+    let reply = line(&mut &out.stdout[..]);
+    assert_eq!(
+        (
+            reply["error"]["code"].as_str(),
+            reply["error"]["message"].as_str(),
+            reply["error"]["details"]["scope"].as_str(),
+            reply["additive_envelope"].as_str(),
+        ),
+        (
+            Some("not_found"),
+            Some("missing"),
+            Some("bar"),
+            Some("kept"),
+        )
+    );
+    server.join().expect("server");
+}
+
+#[test]
+fn stdio_and_one_shot_enforce_exact_request_and_reply_frame_limits() {
+    let (dir, server) = broker(|socket| {
+        assert_eq!(line(socket)["op"], "hello");
+        reply(socket, hello());
+        let max_req = line(socket);
+        assert_eq!(max_req.to_string().len() + 1, MAX_REQUEST_BYTES);
+        reply(socket, padded_reply(json!(2), MAX_REPLY_BYTES));
+        assert_eq!(line(socket)["op"], "desktop.snapshot");
+        reply(socket, padded_reply(json!(3), MAX_REPLY_BYTES + 1));
+        closed(socket);
+    });
+    let base_req =
+        json!({"id":2,"op":"ui.find","within":{"surface":"bar"},"role":"button","name":""});
+    let req_cap = MAX_REQUEST_BYTES - (base_req.to_string().len() + 1);
+    let mut max_req = base_req;
+    max_req["name"] = json!("n".repeat(req_cap));
+
+    let mut child = command(&dir.path().join("broker.sock"))
+        .args(["drive", "--stdio"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn");
+    let mut stdin = child.stdin.take().expect("stdin");
+    writeln!(stdin, "{}", json!({"id":1,"op":"hello","version":1})).expect("hello");
+    writeln!(stdin, "{max_req}").expect("max request");
+    writeln!(stdin, "{}", json!({"id":3,"op":"desktop.snapshot"})).expect("oversized reply");
+    drop(stdin);
+    let out = child.wait_with_output().expect("wait");
+    assert!(!out.status.success());
+    let mut frames = out.stdout.as_slice();
+    assert_eq!(line(&mut frames), hello());
+    let exact = line(&mut frames);
+    assert_eq!(exact.to_string().len() + 1, MAX_REPLY_BYTES);
+    assert_eq!(line(&mut frames)["error"]["code"], "frame_too_large");
+    assert!(frames.is_empty());
+    server.join().expect("server");
+
+    let (dir, server) = broker(|socket| {
+        assert_eq!(line(socket)["op"], "hello");
+        reply(socket, hello());
+        assert_eq!(line(socket)["op"], "desktop.snapshot");
+        reply(socket, padded_reply(json!(2), MAX_REPLY_BYTES + 1));
+        closed(socket);
+    });
+    let out = command(&dir.path().join("broker.sock"))
+        .args(["drive", "snapshot"])
+        .output()
+        .expect("snapshot");
+    assert!(!out.status.success());
+    assert_eq!(
+        line(&mut &out.stdout[..])["error"]["code"],
+        "frame_too_large"
+    );
+    server.join().expect("server");
+}
+
+#[test]
+fn cli_and_default_protocol_preserve_dependency_and_fixture_boundaries() {
+    let manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))
+        .expect("read kylverctl Cargo.toml");
+    assert!(
+        manifest.contains("kylver-protocol = { workspace = true, default-features = false }"),
+        "kylverctl must disable default features on kylver-protocol"
+    );
+    let forbidden = [
+        "tokio",
+        "zbus",
+        "kylver-dev-driver",
+        "kylver-shell-harness",
+        "kylver-shell-ui",
+        "wayland-client",
+        "wayland-server",
+        "wayland-protocols",
+        "wayland-backend",
+        "wayland-scanner",
+        "wayland-sys",
+        "smithay",
+    ];
+    for (label, args) in [
+        ("kylverctl", &["-p", "kylverctl"][..]),
+        (
+            "kylver-protocol (no-default-features)",
+            &["-p", "kylver-protocol", "--no-default-features"][..],
+        ),
+    ] {
+        let deps = cargo_tree_packages(args);
+        let hits: Vec<_> = forbidden
+            .iter()
+            .copied()
+            .filter(|name| deps.iter().any(|dep| dep == name))
+            .collect();
+        assert!(
+            hits.is_empty(),
+            "{label} pulled forbidden dependencies: {hits:?}"
+        );
+    }
 }
