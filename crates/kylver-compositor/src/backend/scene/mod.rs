@@ -47,6 +47,14 @@ mod window_layout;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+pub(crate) use self::hdr_resolve::{
+    IccProbeInputs, probe_calibration_frame_state, probe_icc_uniforms_and_hashes,
+};
+#[cfg(test)]
+pub(crate) use self::lock_render::collect_lock_icc_digests;
+#[cfg(test)]
+pub(crate) use self::render_frame_prep::visible_surface_icc_digests;
+#[cfg(test)]
 pub(crate) use self::tests::scene_gpu_guard;
 
 use std::collections::{HashMap, HashSet};

@@ -85,6 +85,9 @@ impl CursorHdrEncoding {
             SdrEotfMode::SrgbPiecewise => (0, 0),
             SdrEotfMode::Gamma22 => (1, 0),
             SdrEotfMode::Gamma24 => (2, 0),
+            SdrEotfMode::Bt1886 { min_lum, max_lum } => {
+                (4, min_lum.to_bits() ^ max_lum.to_bits().rotate_left(16))
+            }
             SdrEotfMode::Custom { gamma } => (3, gamma.to_bits()),
         };
         CursorHdrUploadKey {
@@ -427,6 +430,14 @@ pub(super) fn current_cursor_owner_output(rt: &DrmRuntime) -> Option<OutputId> {
     )
 }
 
+pub(super) fn should_suppress_hw_cursor_for_calibration(
+    state: &KylverState,
+    output_id: OutputId,
+    hdr_enabled: bool,
+) -> bool {
+    super::runtime::has_calibration_shader_override(state, output_id, hdr_enabled)
+}
+
 /// Synchronizes hardware cursor planes across all DRM output slots so ONLY the single enabled,
 /// powered-on independent output containing `rt.state.pointer_location` activates its hardware
 /// cursor plane while every other output cleanly hides its cursor plane.
@@ -437,7 +448,13 @@ pub(super) fn sync_all_hw_cursors(rt: &mut DrmRuntime) -> Option<OutputId> {
     let owner_id = current_cursor_owner_output(rt);
 
     for slot in rt.outputs.values_mut() {
-        if !slot.is_active() {
+        let force_hide_hw_cursor = !slot.is_active()
+            || should_suppress_hw_cursor_for_calibration(
+                &rt.state,
+                slot.output_id,
+                slot.hdr_enabled,
+            );
+        if force_hide_hw_cursor {
             slot.hw_cursor.hide();
             continue;
         }

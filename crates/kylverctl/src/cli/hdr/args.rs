@@ -2,23 +2,30 @@
 
 //! Shared `clap` argument groups and value enums for `kylverctl hdr`.
 
+use std::path::PathBuf;
+
 use clap::{ArgAction, Args, ValueEnum};
-use kylver_protocol::ipc::{HdrPopoverAction, HdrSaveScope};
+use kylver_protocol::ipc::{CalibrationPatchEncoding, HdrPopoverAction, HdrSaveScope};
 use kylver_tokens::hdr::{
-    CaptureHdrPatch, ClearableF32, HdrContentPatch, HdrMetadataMode, InverseToneMapMode,
-    MatchPattern, OutputBpc, OutputHdrPatch, RecordingColorMode, ScreenshotColorMode, SdrEotfMode,
-    SdrGamutMapping, SdrToHdrPatch, SurfaceColorOverride, ToneMapOperator, WindowHdrMatcher,
-    WindowHdrRule,
+    CalibrationTargetMode, CaptureHdrPatch, ClearableF32, DEFAULT_PATCH_WINDOW_AREA_FRACTION,
+    HdrContentPatch, HdrMetadataMode, InverseToneMapMode, MatchPattern, OutputBpc, OutputHdrPatch,
+    RecordingColorMode, ScreenshotColorMode, SdrEotfMode, SdrGamutMapping, SdrToHdrPatch,
+    SurfaceColorOverride, ToneMapOperator, WindowHdrMatcher, WindowHdrRule,
 };
 
+use super::calibrate::{
+    CalibrateJob, CalibrationRunConfig, ColprofMode, DEFAULT_HDR_SETTLE_MS, DEFAULT_PATCH_TTL_SECS,
+    DEFAULT_READING_TIMEOUT_SECS, DEFAULT_SDR_SETTLE_MS, SpotSessionConfig,
+};
 use super::parsers::{
     OutputClearTarget, WindowClearTarget, parse_brightness_scale, parse_desktop_white_nits,
     parse_desktop_white_or_auto, parse_eotf, parse_exposure_ev, parse_hdr_black_level,
-    parse_hdr_peak_or_auto, parse_hdr_saturation, parse_itm_peak, parse_knee,
+    parse_hdr_peak_or_auto, parse_hdr_saturation, parse_itm_peak, parse_knee, parse_lut_size,
     parse_max_fall_or_auto, parse_midtone_gamma, parse_min_nits_or_auto, parse_output_bpc,
-    parse_output_clear_field, parse_peak_cap, parse_sdr_black_level, parse_sdr_contrast,
-    parse_sdr_saturation, parse_sdr_white, parse_unit_factor, parse_window_clear_field,
-    parse_window_rule_file, parse_window_rule_json,
+    parse_output_clear_field, parse_patch_area, parse_patch_ttl_secs, parse_peak_cap,
+    parse_reading_timeout_secs, parse_rgb_triplet, parse_sdr_black_level, parse_sdr_contrast,
+    parse_sdr_saturation, parse_sdr_white, parse_settle_ms, parse_unit_factor,
+    parse_window_clear_field, parse_window_rule_file, parse_window_rule_json,
 };
 use crate::cli::{input::parse_cli_bool, parse_non_empty};
 
@@ -496,6 +503,7 @@ impl HdrOutputSetArgs {
             sdr_defaults: self.sdr.to_patch(),
             hdr_defaults: self.hdr.to_patch(),
             clear_fields: Vec::new(),
+            ..OutputHdrPatch::default()
         };
         for target in &self.clear {
             match *target {
@@ -682,4 +690,199 @@ fn push_unique<T: PartialEq>(items: &mut Vec<T>, item: T) {
     if !items.contains(&item) {
         items.push(item);
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CalibrationEncodingArg {
+    #[value(name = "pq-bt2020")]
+    PqBt2020,
+    #[value(name = "linear-bt2020-nits")]
+    LinearBt2020Nits,
+    #[value(name = "sdr-rgb")]
+    SdrRgb,
+}
+
+impl From<CalibrationEncodingArg> for CalibrationPatchEncoding {
+    fn from(value: CalibrationEncodingArg) -> Self {
+        match value {
+            CalibrationEncodingArg::PqBt2020 => Self::PqBt2020,
+            CalibrationEncodingArg::LinearBt2020Nits => Self::LinearBt2020Nits,
+            CalibrationEncodingArg::SdrRgb => Self::SdrRgb,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CalibrationModeArg {
+    #[value(name = "hdr10-pq", alias = "hdr")]
+    Hdr10Pq,
+    #[value(name = "sdr-rgb", alias = "sdr")]
+    SdrRgb,
+}
+
+impl From<CalibrationModeArg> for CalibrationTargetMode {
+    fn from(value: CalibrationModeArg) -> Self {
+        match value {
+            CalibrationModeArg::Hdr10Pq => Self::Hdr10Pq,
+            CalibrationModeArg::SdrRgb => Self::SdrRgb,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ColprofModeArg {
+    #[value(name = "xyz-clut")]
+    XyzClut,
+    #[value(name = "xyz-clut-diagnostic")]
+    XyzClutDiagnostic,
+    #[value(name = "shaper-matrix")]
+    ShaperMatrix,
+}
+
+impl From<ColprofModeArg> for ColprofMode {
+    fn from(value: ColprofModeArg) -> Self {
+        match value {
+            ColprofModeArg::XyzClut => Self::XyzClutFallbackMatrix,
+            ColprofModeArg::XyzClutDiagnostic => Self::XyzClutDiagnostic,
+            ColprofModeArg::ShaperMatrix => Self::ShaperMatrixSdr,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Args)]
+pub struct HdrCalibrationPatchArgs {
+    #[arg(long = "output", value_name = "NAME", value_parser = parse_non_empty)]
+    pub output: String,
+
+    #[arg(long = "session-id", value_name = "ID")]
+    pub session_id: u64,
+
+    #[arg(long = "encoding", value_enum)]
+    pub encoding: CalibrationEncodingArg,
+
+    #[arg(long = "rgb", value_name = "R,G,B", allow_hyphen_values = true, value_parser = parse_rgb_triplet)]
+    pub rgb: [f32; 3],
+
+    #[arg(long = "surround", value_name = "R,G,B", allow_hyphen_values = true, default_value = "0,0,0", value_parser = parse_rgb_triplet)]
+    pub surround: [f32; 3],
+
+    #[arg(long = "area", value_name = "FRACTION", allow_hyphen_values = true, default_value_t = DEFAULT_PATCH_WINDOW_AREA_FRACTION, value_parser = parse_patch_area)]
+    pub area: f32,
+
+    #[arg(long = "ttl-secs", value_name = "SECS", allow_hyphen_values = true, default_value_t = DEFAULT_PATCH_TTL_SECS, value_parser = parse_patch_ttl_secs)]
+    pub ttl_secs: u32,
+
+    #[arg(long = "apply-lut")]
+    pub apply_lut: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Args)]
+pub struct HdrCalibrationRunArgs {
+    #[arg(long = "output", value_name = "NAME", value_parser = parse_non_empty)]
+    pub output: String,
+
+    #[arg(long = "mode", value_enum, default_value_t = CalibrationModeArg::Hdr10Pq)]
+    pub mode: CalibrationModeArg,
+
+    #[arg(long = "preset", value_name = "SLUG", value_parser = parse_non_empty)]
+    pub preset: Option<String>,
+
+    #[arg(long = "session-id", value_name = "ID", default_value_t = 1)]
+    pub session_id: u64,
+
+    #[arg(long = "area", value_name = "FRACTION", allow_hyphen_values = true, default_value_t = DEFAULT_PATCH_WINDOW_AREA_FRACTION, value_parser = parse_patch_area)]
+    pub area: f32,
+
+    #[arg(long = "ttl-secs", value_name = "SECS", allow_hyphen_values = true, default_value_t = DEFAULT_PATCH_TTL_SECS, value_parser = parse_patch_ttl_secs)]
+    pub ttl_secs: u32,
+
+    #[arg(long = "settle-ms", value_name = "MS", value_parser = parse_settle_ms)]
+    pub settle_ms: Option<u64>,
+
+    #[arg(long = "reading-timeout-secs", value_name = "SECS", default_value_t = DEFAULT_READING_TIMEOUT_SECS, value_parser = parse_reading_timeout_secs)]
+    pub reading_timeout_secs: u64,
+
+    #[arg(long = "display-type", value_name = "CODE", value_parser = parse_non_empty)]
+    pub display_type: Option<String>,
+
+    #[arg(long = "ccss", value_name = "PATH")]
+    pub ccss: Option<PathBuf>,
+
+    #[arg(long = "skip-initial-cal")]
+    pub skip_initial_cal: bool,
+
+    #[arg(long = "probe")]
+    pub probe: bool,
+}
+
+impl HdrCalibrationRunArgs {
+    #[must_use]
+    pub fn to_run_config(&self) -> CalibrationRunConfig {
+        let mode: CalibrationTargetMode = self.mode.into();
+        let default_settle = match mode {
+            CalibrationTargetMode::Hdr10Pq => DEFAULT_HDR_SETTLE_MS,
+            CalibrationTargetMode::SdrRgb => DEFAULT_SDR_SETTLE_MS,
+        };
+        CalibrationRunConfig {
+            output: self.output.clone(),
+            mode,
+            preset_slug: self.preset.clone(),
+            session_id: self.session_id,
+            area_fraction: self.area,
+            ttl_secs: self.ttl_secs,
+            settle_ms: self.settle_ms.unwrap_or(default_settle),
+            reading_timeout_secs: self.reading_timeout_secs,
+            probe_first: self.probe,
+            spotread: SpotSessionConfig {
+                display_type: self.display_type.clone(),
+                ccss_path: self.ccss.clone(),
+                skip_initial_calibration: self.skip_initial_cal,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Args)]
+pub struct HdrCalibrateArgs {
+    #[command(flatten)]
+    pub run: HdrCalibrationRunArgs,
+
+    #[arg(long = "out-base", value_name = "PATH")]
+    pub out_base: PathBuf,
+
+    #[arg(long = "colprof-mode", value_enum, default_value_t = ColprofModeArg::XyzClut)]
+    pub colprof_mode: ColprofModeArg,
+
+    #[arg(long = "source-profile", value_name = "ICM")]
+    pub source_profile: Option<PathBuf>,
+
+    #[arg(long = "lut-size", value_name = "33|65", default_value_t = 33, value_parser = parse_lut_size)]
+    pub lut_size: u32,
+
+    #[arg(long = "bt1886-black-point")]
+    pub bt1886_black_point: bool,
+
+    #[arg(long = "ti3-only")]
+    pub ti3_only: bool,
+}
+
+impl HdrCalibrateArgs {
+    #[must_use]
+    pub fn to_job(&self) -> CalibrateJob {
+        CalibrateJob {
+            run: self.run.to_run_config(),
+            out_base: self.out_base.clone(),
+            colprof_mode: self.colprof_mode.into(),
+            source_profile: self.source_profile.clone(),
+            lut_size: self.lut_size,
+            bt1886_black_point: self.bt1886_black_point,
+            skip_tools: self.ti3_only,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Args)]
+pub struct HdrVerifyArgs {
+    #[command(flatten)]
+    pub run: HdrCalibrationRunArgs,
 }

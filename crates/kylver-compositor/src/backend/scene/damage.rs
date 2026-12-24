@@ -53,6 +53,7 @@ pub(super) struct SurfaceDamageSpec<'a> {
     pub(super) opacity: f32,
     pub(super) corner_radius_px: f32,
     pub(super) color_uniforms: Option<QuadColorUniforms>,
+    pub(super) icc_digest: Option<[u8; 32]>,
 }
 
 pub(super) fn hash_window_pose_transform(hash: &mut u64, pose: &WindowPose) {
@@ -196,6 +197,7 @@ fn compute_surface_state_hash(spec: &SurfaceDamageSpec<'_>, surface_commit: Opti
         }
     }
     super::hdr_resolve::hash_quad_color_uniforms(&mut state_hash, spec.color_uniforms);
+    super::hdr_resolve::hash_icc_digest(&mut state_hash, spec.icc_digest);
     if let Some(pose) = spec.pose
         && !pose.is_identity_transform()
     {

@@ -43,7 +43,7 @@ use super::{
     render::CompositedRenderContext,
     runtime::{
         CompositedFrameError, DrmOutputSlot, DrmRuntime, PresentedBuffer, PresentedFrame,
-        slot_frame_interval,
+        has_calibration_shader_override, slot_frame_interval,
     },
     transforms::resolve_plane_transform_for_buffer,
     vrr::VrrCommitPlan,
@@ -146,7 +146,12 @@ pub(super) fn render_composited_dmabuf_frame_for_slot(
     let (acquire_waits, release_signal) =
         prepare_dmabuf_sync_handles(rt, &client_syncs, need_release_sync, had_capture_work)?;
 
-    let include_cursor = slot_include_software_cursor(slot, ctx.pointer_on_this_output);
+    let include_cursor = !rt
+        .state
+        .hdr_store
+        .calibration()
+        .has_active_patch(slot.output_id)
+        && slot_include_software_cursor(slot, ctx.pointer_on_this_output);
     let (mut sync_outcome, damage_plan) = render_scene_into_scanout_slot(
         rt,
         slot,
@@ -444,8 +449,11 @@ fn run_slot_wgpu_capture_pass(
     scanout_slot: &ScanoutSlot,
     args: &PostCaptureArgs,
 ) -> Option<wgpu::CommandBuffer> {
-    let used_scanout_target =
-        !slot.hdr_enabled && (scanout_slot.supports_copy_src() || scanout_slot.supports_sampling());
+    let sdr_has_cal_override = !slot.hdr_enabled
+        && has_calibration_shader_override(&rt.state, slot.output_id, slot.hdr_enabled);
+    let used_scanout_target = !slot.hdr_enabled
+        && !sdr_has_cal_override
+        && (scanout_slot.supports_copy_src() || scanout_slot.supports_sampling());
     let rendered_target = if slot.hdr_enabled {
         if slot.mirror_of.is_none() {
             slot.hdr_scene_target

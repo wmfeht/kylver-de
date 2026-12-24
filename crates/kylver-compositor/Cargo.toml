@@ -14,7 +14,7 @@ workspace = true
 anyhow.workspace = true
 chrono.workspace = true
 image.workspace = true
-kylver-core.workspace = true
+kylver-core = { workspace = true, features = ["icc"] }
 kylver-gpu.workspace = true
 kylver-luau.workspace = true
 kylver-protocol = { workspace = true, features = ["server"] }
@@ -39,6 +39,7 @@ zbus.workspace = true
 [dev-dependencies]
 bytemuck.workspace = true
 kylver-protocol = { workspace = true, features = ["client", "server"] }
+moxcms.workspace = true
 rustix.workspace = true
 tempfile.workspace = true
 wayland-client.workspace = true

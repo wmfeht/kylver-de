@@ -227,9 +227,11 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
                 ));
             }
             quad.uv_rect = final_uv;
-            quad.color_uniforms =
+            let color =
                 self.hdr_ctx
-                    .surface_color_uniforms(self.state, Some(win_id), wl_surface, false);
+                    .surface_color_and_icc(self.state, Some(win_id), wl_surface, false);
+            quad.color_uniforms = color.uniforms;
+            quad.icc_digest = color.icc_digest;
             items.push(SceneItem::TexturedQuad {
                 texture: SceneTextureKey::ShellPanel(rune_surf.id),
                 quad,
@@ -257,9 +259,11 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
             };
             if let Some(mut quad) = quad {
                 let is_10bit = is_10bit_resolved_buffer(resolved);
-                quad.color_uniforms =
+                let color =
                     self.hdr_ctx
-                        .surface_color_uniforms(self.state, Some(win_id), &surf, is_10bit);
+                        .surface_color_and_icc(self.state, Some(win_id), &surf, is_10bit);
+                quad.color_uniforms = color.uniforms;
+                quad.icc_digest = color.icc_digest;
                 let is_hdr = surface_desc_is_hdr(&surf);
                 items.push(build_surface_scene_item(resolved, quad, is_hdr));
             }
@@ -340,12 +344,14 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
             quad.uv_rect = final_uv;
             quad.opacity_override = Some(fade.alpha * surface_pose.opacity);
             let win_cfg = self.hdr_ctx.window_configs(self.state, win_id);
-            quad.color_uniforms = self.hdr_ctx.resolve_color_uniforms_from_meta(
+            let color = self.hdr_ctx.resolve_color_and_icc_from_meta(
                 Some(win_cfg),
                 fade.color_desc,
                 fade.color_repr,
                 fade.is_10bit_buffer,
             );
+            quad.color_uniforms = color.uniforms;
+            quad.icc_digest = color.icc_digest;
             items.push(SceneItem::TexturedQuad {
                 texture: fade.texture_key,
                 quad,
@@ -834,9 +840,11 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
             ));
             quad.uv_rect = resolved.src_uv;
             let is_10bit = is_10bit_resolved_buffer(resolved);
-            quad.color_uniforms = self
+            let color = self
                 .hdr_ctx
-                .surface_color_uniforms(self.state, parent_win, &surf, is_10bit);
+                .surface_color_and_icc(self.state, parent_win, &surf, is_10bit);
+            quad.color_uniforms = color.uniforms;
+            quad.icc_digest = color.icc_digest;
             let is_hdr = surface_desc_is_hdr(&surf);
             items.push(build_surface_scene_item(resolved, quad, is_hdr));
         }

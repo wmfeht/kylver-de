@@ -8,15 +8,16 @@ use super::HdrConfigFile;
 use super::patches::{CaptureHdrPatch, HdrContentPatch, OutputHdrPatch, SdrToHdrPatch};
 use super::rules::WindowHdrRule;
 use super::types::{
-    CaptureHdrConfig, ClearableF32, DEFAULT_CUSTOM_GAMMA, DEFAULT_GAMUT_EXPANSION,
-    DEFAULT_ITM_PEAK_NITS, DEFAULT_ITM_STRENGTH, DEFAULT_ROLLOFF_KNEE, DEFAULT_SDR_WHITE_NITS,
-    HdrContentConfig, MAX_BLACK_LEVEL_OFFSET, MAX_CUSTOM_GAMMA, MAX_DESKTOP_SDR_WHITE_NITS,
-    MAX_DISPLAY_MIN_NITS, MAX_EXPOSURE_EV, MAX_GLOBAL_HDR_SCALE, MAX_HDR_PEAK_NITS,
-    MAX_MAX_FALL_NITS, MAX_MIDTONE_GAMMA, MAX_ROLLOFF_KNEE, MAX_SATURATION, MAX_SDR_CONTRAST,
-    MAX_SDR_WHITE_NITS, MIN_BLACK_LEVEL_OFFSET, MIN_CUSTOM_GAMMA, MIN_DESKTOP_SDR_WHITE_NITS,
-    MIN_DISPLAY_MIN_NITS, MIN_EXPOSURE_EV, MIN_GLOBAL_HDR_SCALE, MIN_HDR_PEAK_NITS,
-    MIN_MAX_FALL_NITS, MIN_MIDTONE_GAMMA, MIN_ROLLOFF_KNEE, MIN_SATURATION, MIN_SDR_CONTRAST,
-    MIN_SDR_WHITE_NITS, OutputHdrConfig, SdrEotfMode, SdrToHdrConfig,
+    BT1886_MIN_SPAN_NITS, CaptureHdrConfig, ClearableF32, DEFAULT_CUSTOM_GAMMA,
+    DEFAULT_GAMUT_EXPANSION, DEFAULT_ITM_PEAK_NITS, DEFAULT_ITM_STRENGTH, DEFAULT_ROLLOFF_KNEE,
+    DEFAULT_SDR_WHITE_NITS, HdrContentConfig, MAX_BLACK_LEVEL_OFFSET, MAX_CALIBRATION_DE2000,
+    MAX_CUSTOM_GAMMA, MAX_DESKTOP_SDR_WHITE_NITS, MAX_DISPLAY_MIN_NITS, MAX_EXPOSURE_EV,
+    MAX_GLOBAL_HDR_SCALE, MAX_HDR_PEAK_NITS, MAX_MAX_FALL_NITS, MAX_MIDTONE_GAMMA,
+    MAX_ROLLOFF_KNEE, MAX_SATURATION, MAX_SDR_CONTRAST, MAX_SDR_WHITE_NITS, MIN_BLACK_LEVEL_OFFSET,
+    MIN_CALIBRATION_PEAK_NITS, MIN_CUSTOM_GAMMA, MIN_DESKTOP_SDR_WHITE_NITS, MIN_DISPLAY_MIN_NITS,
+    MIN_EXPOSURE_EV, MIN_GLOBAL_HDR_SCALE, MIN_HDR_PEAK_NITS, MIN_MAX_FALL_NITS, MIN_MIDTONE_GAMMA,
+    MIN_ROLLOFF_KNEE, MIN_SATURATION, MIN_SDR_CONTRAST, MIN_SDR_WHITE_NITS, OutputHdrConfig,
+    SdrEotfMode, SdrToHdrConfig,
 };
 
 /// Warning emitted by lenient disk sanitization when `hdr.toml` contains non-finite or
@@ -72,6 +73,19 @@ macro_rules! for_output_clearable_fields {
         $cb!($($args)*, max_frame_avg_luminance_nits, MIN_MAX_FALL_NITS, MAX_MAX_FALL_NITS);
         $cb!($($args)*, min_luminance_nits, MIN_DISPLAY_MIN_NITS, MAX_DISPLAY_MIN_NITS);
         $cb!($($args)*, output_max_nits_clamp, MIN_HDR_PEAK_NITS, MAX_HDR_PEAK_NITS);
+        $cb!($($args)*, calibration_peak_nits, MIN_CALIBRATION_PEAK_NITS, MAX_HDR_PEAK_NITS);
+        $cb!($($args)*, calibration_min_nits, MIN_DISPLAY_MIN_NITS, MAX_DISPLAY_MIN_NITS);
+        $cb!($($args)*, calibration_avg_de2000, 0.0, MAX_CALIBRATION_DE2000);
+        $cb!($($args)*, calibration_max_de2000, 0.0, MAX_CALIBRATION_DE2000);
+    };
+}
+
+macro_rules! for_output_string_fields {
+    ($cb:ident, $($args:tt)*) => {
+        $cb!($($args)*, calibration_profile);
+        $cb!($($args)*, calibration_sdr_profile);
+        $cb!($($args)*, calibration_ccss);
+        $cb!($($args)*, calibration_updated_at);
     };
 }
 
@@ -98,11 +112,15 @@ macro_rules! sanitize_f32_step {
     ($cfg:expr, $prefix:expr, $warnings:expr, $field:ident, $default:expr, $min:expr, $max:expr) => {
         sanitize_f32(
             &mut $cfg.$field,
-            $default,
-            $min,
-            $max,
-            $prefix,
-            stringify!($field),
+            FloatBounds {
+                default: $default,
+                min: $min,
+                max: $max,
+            },
+            FieldPath {
+                prefix: $prefix,
+                name: stringify!($field),
+            },
             $warnings,
         );
     };
@@ -112,11 +130,15 @@ macro_rules! sanitize_opt_f32_step {
     ($patch:expr, $prefix:expr, $warnings:expr, $field:ident, $default:expr, $min:expr, $max:expr) => {
         sanitize_opt_f32(
             &mut $patch.$field,
-            $default,
-            $min,
-            $max,
-            $prefix,
-            stringify!($field),
+            FloatBounds {
+                default: $default,
+                min: $min,
+                max: $max,
+            },
+            FieldPath {
+                prefix: $prefix,
+                name: stringify!($field),
+            },
             $warnings,
         );
     };
@@ -126,10 +148,11 @@ macro_rules! sanitize_clearable_step {
     ($cfg:expr, $prefix:expr, $warnings:expr, $field:ident, $min:expr, $max:expr) => {
         sanitize_clearable(
             &mut $cfg.$field,
-            $min,
-            $max,
-            $prefix,
-            stringify!($field),
+            ($min, $max),
+            FieldPath {
+                prefix: $prefix,
+                name: stringify!($field),
+            },
             $warnings,
         );
     };
@@ -139,10 +162,11 @@ macro_rules! sanitize_opt_clearable_step {
     ($patch:expr, $prefix:expr, $warnings:expr, $field:ident, $min:expr, $max:expr) => {
         sanitize_opt_clearable(
             &mut $patch.$field,
-            $min,
-            $max,
-            $prefix,
-            stringify!($field),
+            ($min, $max),
+            FieldPath {
+                prefix: $prefix,
+                name: stringify!($field),
+            },
             $warnings,
         );
     };
@@ -155,11 +179,40 @@ macro_rules! sanitize_opt_clearable_step {
 /// Returns a human-readable validation error string if any supplied float is `NaN`, `±Inf`, or
 /// outside its allowed range.
 pub fn validate_sdr_patch(patch: &SdrToHdrPatch) -> Result<(), String> {
-    if let Some(SdrEotfMode::Custom { gamma }) = patch.eotf {
-        check_f32("eotf.gamma", gamma, MIN_CUSTOM_GAMMA, MAX_CUSTOM_GAMMA)?;
+    if let Some(eotf) = patch.eotf {
+        validate_sdr_eotf(eotf)?;
     }
     for_sdr_f32_fields!(check_opt_f32_step, patch);
     Ok(())
+}
+
+fn validate_sdr_eotf(eotf: SdrEotfMode) -> Result<(), String> {
+    match eotf {
+        SdrEotfMode::Custom { gamma } => {
+            check_f32("eotf.gamma", gamma, MIN_CUSTOM_GAMMA, MAX_CUSTOM_GAMMA)
+        }
+        SdrEotfMode::Bt1886 { min_lum, max_lum } => {
+            check_f32(
+                "eotf.min_lum",
+                min_lum,
+                MIN_DISPLAY_MIN_NITS,
+                MAX_DISPLAY_MIN_NITS,
+            )?;
+            check_f32(
+                "eotf.max_lum",
+                max_lum,
+                BT1886_MIN_SPAN_NITS,
+                MAX_HDR_PEAK_NITS,
+            )?;
+            if max_lum <= min_lum + BT1886_MIN_SPAN_NITS {
+                return Err(format!(
+                    "`eotf.max_lum` ({max_lum}) must exceed `eotf.min_lum` ({min_lum}) + {BT1886_MIN_SPAN_NITS}"
+                ));
+            }
+            Ok(())
+        }
+        SdrEotfMode::SrgbPiecewise | SdrEotfMode::Gamma22 | SdrEotfMode::Gamma24 => Ok(()),
+    }
 }
 
 /// Validates an [`HdrContentPatch`] received over IPC or CLI.
@@ -181,6 +234,12 @@ pub fn validate_hdr_patch(patch: &HdrContentPatch) -> Result<(), String> {
 pub fn validate_output_patch(patch: &OutputHdrPatch) -> Result<(), String> {
     for_output_clearable_fields!(check_opt_clearable_step, patch);
     for_output_f32_fields!(check_opt_f32_step, patch);
+    macro_rules! check_opt_str_step {
+        ($p:expr, $field:ident) => {
+            check_opt_non_empty(stringify!($field), $p.$field.as_deref())?;
+        };
+    }
+    for_output_string_fields!(check_opt_str_step, patch);
     if let Some(ref sdr) = patch.sdr_defaults {
         validate_sdr_patch(sdr)?;
     }
@@ -260,17 +319,7 @@ pub fn sanitize_sdr_config(
     prefix: &str,
     warnings: &mut Vec<HdrSanitizeWarning>,
 ) {
-    if let SdrEotfMode::Custom { ref mut gamma } = cfg.eotf {
-        sanitize_f32(
-            gamma,
-            DEFAULT_CUSTOM_GAMMA,
-            MIN_CUSTOM_GAMMA,
-            MAX_CUSTOM_GAMMA,
-            prefix,
-            "eotf.gamma",
-            warnings,
-        );
-    }
+    sanitize_sdr_eotf(&mut cfg.eotf, prefix, warnings);
     for_sdr_f32_fields!(sanitize_f32_step, cfg, prefix, warnings);
 }
 
@@ -292,6 +341,12 @@ pub fn sanitize_output_config(
 ) {
     for_output_clearable_fields!(sanitize_clearable_step, cfg, prefix, warnings);
     for_output_f32_fields!(sanitize_f32_step, cfg, prefix, warnings);
+    macro_rules! sanitize_opt_str_step {
+        ($c:expr, $p:expr, $w:expr, $field:ident) => {
+            sanitize_opt_string(&mut $c.$field, $p, stringify!($field), $w);
+        };
+    }
+    for_output_string_fields!(sanitize_opt_str_step, cfg, prefix, warnings);
     let sdr_prefix = format!("{prefix}.sdr_defaults");
     let hdr_prefix = format!("{prefix}.hdr_defaults");
     sanitize_sdr_patch(&mut cfg.sdr_defaults, &sdr_prefix, warnings);
@@ -308,10 +363,11 @@ pub fn sanitize_capture_config(
 ) {
     sanitize_clearable(
         &mut cfg.sdr_tonemap_white_nits,
-        MIN_DESKTOP_SDR_WHITE_NITS,
-        MAX_DESKTOP_SDR_WHITE_NITS,
-        prefix,
-        "sdr_tonemap_white_nits",
+        (MIN_DESKTOP_SDR_WHITE_NITS, MAX_DESKTOP_SDR_WHITE_NITS),
+        FieldPath {
+            prefix,
+            name: "sdr_tonemap_white_nits",
+        },
         warnings,
     );
 }
@@ -322,18 +378,99 @@ pub fn sanitize_sdr_patch(
     prefix: &str,
     warnings: &mut Vec<HdrSanitizeWarning>,
 ) {
-    if let Some(SdrEotfMode::Custom { ref mut gamma }) = patch.eotf {
+    if let Some(ref mut eotf) = patch.eotf {
+        sanitize_sdr_eotf(eotf, prefix, warnings);
+    }
+    for_sdr_f32_fields!(sanitize_opt_f32_step, patch, prefix, warnings);
+}
+
+fn sanitize_sdr_eotf(eotf: &mut SdrEotfMode, prefix: &str, warnings: &mut Vec<HdrSanitizeWarning>) {
+    if let SdrEotfMode::Bt1886 { min_lum, max_lum } = *eotf {
+        sanitize_bt1886(eotf, (min_lum, max_lum), prefix, warnings);
+        return;
+    }
+    if let SdrEotfMode::Custom { ref mut gamma } = *eotf {
         sanitize_f32(
             gamma,
-            DEFAULT_CUSTOM_GAMMA,
-            MIN_CUSTOM_GAMMA,
-            MAX_CUSTOM_GAMMA,
-            prefix,
-            "eotf.gamma",
+            FloatBounds {
+                default: DEFAULT_CUSTOM_GAMMA,
+                min: MIN_CUSTOM_GAMMA,
+                max: MAX_CUSTOM_GAMMA,
+            },
+            FieldPath {
+                prefix,
+                name: "eotf.gamma",
+            },
             warnings,
         );
     }
-    for_sdr_f32_fields!(sanitize_opt_f32_step, patch, prefix, warnings);
+}
+
+fn sanitize_bt1886(
+    eotf: &mut SdrEotfMode,
+    bounds: (f32, f32),
+    prefix: &str,
+    warnings: &mut Vec<HdrSanitizeWarning>,
+) {
+    let (raw_min, raw_max) = bounds;
+    if !raw_min.is_finite() || !raw_max.is_finite() {
+        warnings.push(HdrSanitizeWarning {
+            field: format!("{prefix}.eotf"),
+            message: format!(
+                "non-finite BT.1886 luminance ({raw_min}, {raw_max}) replaced with gamma24"
+            ),
+        });
+        *eotf = SdrEotfMode::Gamma24;
+        return;
+    }
+    let min_lum = clamp_warn(
+        raw_min,
+        (MIN_DISPLAY_MIN_NITS, MAX_DISPLAY_MIN_NITS),
+        FieldPath {
+            prefix,
+            name: "eotf.min_lum",
+        },
+        warnings,
+    );
+    let max_lum = clamp_warn(
+        raw_max,
+        (0.0, MAX_HDR_PEAK_NITS),
+        FieldPath {
+            prefix,
+            name: "eotf.max_lum",
+        },
+        warnings,
+    );
+    if max_lum <= min_lum + BT1886_MIN_SPAN_NITS {
+        warnings.push(HdrSanitizeWarning {
+            field: format!("{prefix}.eotf"),
+            message: format!(
+                "BT.1886 max_lum ({max_lum}) <= min_lum ({min_lum}) + {BT1886_MIN_SPAN_NITS}; falling back to gamma24"
+            ),
+        });
+        *eotf = SdrEotfMode::Gamma24;
+    } else {
+        *eotf = SdrEotfMode::Bt1886 { min_lum, max_lum };
+    }
+}
+
+fn clamp_warn(
+    val: f32,
+    range: (f32, f32),
+    path: FieldPath<'_>,
+    warnings: &mut Vec<HdrSanitizeWarning>,
+) -> f32 {
+    let (min, max) = range;
+    if val < min || val > max {
+        let clamped = val.clamp(min, max);
+        warnings.push(HdrSanitizeWarning {
+            field: format!("{}.{}", path.prefix, path.name),
+            message: format!("value {val} clamped to {clamped} ({min}..={max})"),
+        });
+        clamped
+    } else {
+        val
+    }
 }
 
 /// Leniently sanitizes an [`HdrContentPatch`] in place.
@@ -375,66 +512,96 @@ fn check_opt_clearable(
     }
 }
 
-fn sanitize_f32(
-    slot: &mut f32,
-    default: f32,
-    min: f32,
-    max: f32,
+fn check_opt_non_empty(field: &str, value: Option<&str>) -> Result<(), String> {
+    if let Some(s) = value
+        && s.trim().is_empty()
+    {
+        return Err(format!("`{field}` must not be empty"));
+    }
+    Ok(())
+}
+
+fn sanitize_opt_string(
+    slot: &mut Option<String>,
     prefix: &str,
     name: &str,
     warnings: &mut Vec<HdrSanitizeWarning>,
 ) {
+    let Some(val) = slot.as_deref() else {
+        return;
+    };
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        warnings.push(HdrSanitizeWarning {
+            field: format!("{prefix}.{name}"),
+            message: "empty value cleared".to_owned(),
+        });
+        *slot = None;
+    } else if trimmed.len() != val.len() {
+        *slot = Some(trimmed.to_owned());
+    }
+}
+
+#[derive(Clone, Copy)]
+struct FloatBounds {
+    default: f32,
+    min: f32,
+    max: f32,
+}
+
+#[derive(Clone, Copy)]
+struct FieldPath<'a> {
+    prefix: &'a str,
+    name: &'a str,
+}
+
+fn sanitize_f32(
+    slot: &mut f32,
+    bounds: FloatBounds,
+    path: FieldPath<'_>,
+    warnings: &mut Vec<HdrSanitizeWarning>,
+) {
     if !slot.is_finite() {
         warnings.push(HdrSanitizeWarning {
-            field: format!("{prefix}.{name}"),
-            message: format!("non-finite value {} replaced with default {default}", *slot),
+            field: format!("{}.{}", path.prefix, path.name),
+            message: format!(
+                "non-finite value {} replaced with default {}",
+                *slot, bounds.default
+            ),
         });
-        *slot = default;
-    } else if *slot < min || *slot > max {
-        let clamped = slot.clamp(min, max);
-        warnings.push(HdrSanitizeWarning {
-            field: format!("{prefix}.{name}"),
-            message: format!("value {} clamped to {clamped} ({min}..={max})", *slot),
-        });
-        *slot = clamped;
+        *slot = bounds.default;
+    } else {
+        *slot = clamp_warn(*slot, (bounds.min, bounds.max), path, warnings);
     }
 }
 
 fn sanitize_opt_f32(
     slot: &mut Option<f32>,
-    default: f32,
-    min: f32,
-    max: f32,
-    prefix: &str,
-    name: &str,
+    bounds: FloatBounds,
+    path: FieldPath<'_>,
     warnings: &mut Vec<HdrSanitizeWarning>,
 ) {
     if let Some(val) = slot {
-        sanitize_f32(val, default, min, max, prefix, name, warnings);
+        sanitize_f32(val, bounds, path, warnings);
     }
 }
 
 fn sanitize_clearable(
     slot: &mut ClearableF32,
-    min: f32,
-    max: f32,
-    prefix: &str,
-    name: &str,
+    range: (f32, f32),
+    path: FieldPath<'_>,
     warnings: &mut Vec<HdrSanitizeWarning>,
 ) {
+    let (min, max) = range;
     if let ClearableF32::Value(val) = *slot {
         if !val.is_finite() {
             warnings.push(HdrSanitizeWarning {
-                field: format!("{prefix}.{name}"),
+                field: format!("{}.{}", path.prefix, path.name),
                 message: format!("non-finite value {val} reset to \"auto\""),
             });
             *slot = ClearableF32::Auto;
-        } else if val < min || val > max {
-            let clamped = val.clamp(min, max);
-            warnings.push(HdrSanitizeWarning {
-                field: format!("{prefix}.{name}"),
-                message: format!("value {val} clamped to {clamped} ({min}..={max})"),
-            });
+        } else {
+            let clamped = clamp_warn(val, (min, max), path, warnings);
             *slot = ClearableF32::Value(clamped);
         }
     }
@@ -442,13 +609,11 @@ fn sanitize_clearable(
 
 fn sanitize_opt_clearable(
     slot: &mut Option<ClearableF32>,
-    min: f32,
-    max: f32,
-    prefix: &str,
-    name: &str,
+    range: (f32, f32),
+    path: FieldPath<'_>,
     warnings: &mut Vec<HdrSanitizeWarning>,
 ) {
     if let Some(val) = slot {
-        sanitize_clearable(val, min, max, prefix, name, warnings);
+        sanitize_clearable(val, range, path, warnings);
     }
 }

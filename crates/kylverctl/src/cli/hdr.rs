@@ -8,9 +8,11 @@ use kylver_protocol::ipc::{ControlRequest, HdrCommand, HdrPopoverAction, HdrPres
 use super::parse_non_empty;
 
 mod args;
+mod calibrate;
 mod parsers;
 
 pub use args::*;
+pub use calibrate::*;
 
 /// Subcommands under `kylverctl hdr`.
 #[derive(Debug, Clone, PartialEq, Subcommand)]
@@ -80,6 +82,38 @@ pub enum HdrSubcommand {
         /// Preset operation.
         #[command(subcommand)]
         command: HdrPresetsSubcommand,
+    },
+
+    Calibration {
+        #[command(subcommand)]
+        command: HdrCalibrationSubcommand,
+    },
+
+    Calibrate(Box<HdrCalibrateArgs>),
+
+    Verify(Box<HdrVerifyArgs>),
+}
+
+#[derive(Debug, Clone, PartialEq, Subcommand)]
+pub enum HdrCalibrationSubcommand {
+    Status {
+        #[arg(long = "output", value_name = "NAME", value_parser = parse_non_empty)]
+        output: Option<String>,
+    },
+
+    Reload {
+        #[arg(long = "output", value_name = "NAME", value_parser = parse_non_empty)]
+        output: Option<String>,
+    },
+
+    Patch(HdrCalibrationPatchArgs),
+
+    Clear {
+        #[arg(long = "output", value_name = "NAME", value_parser = parse_non_empty)]
+        output: String,
+
+        #[arg(long = "session-id", value_name = "ID", default_value_t = 0)]
+        session_id: u64,
     },
 }
 
@@ -216,7 +250,7 @@ pub enum HdrPresetsSubcommand {
 impl HdrSubcommand {
     /// Converts this HDR subcommand into a [`ControlRequest`].
     #[must_use]
-    pub fn to_request(&self) -> ControlRequest {
+    pub fn to_request(&self) -> Option<ControlRequest> {
         let command = match self {
             Self::Status => HdrCommand::Status,
             Self::Reload => HdrCommand::Reload,
@@ -251,8 +285,37 @@ impl HdrSubcommand {
             Self::Window { command } => window_to_command(command),
             Self::Rules { command } => rules_to_command(command),
             Self::Presets { command } => presets_to_command(command),
+            Self::Calibration { command } => calibration_to_command(command),
+            Self::Calibrate(_) | Self::Verify(_) => return None,
         };
-        ControlRequest::Hdr { command }
+        Some(ControlRequest::Hdr { command })
+    }
+}
+
+fn calibration_to_command(command: &HdrCalibrationSubcommand) -> HdrCommand {
+    match command {
+        HdrCalibrationSubcommand::Status { output } => HdrCommand::CalibrationStatus {
+            output: output.clone(),
+        },
+        HdrCalibrationSubcommand::Reload { output } => HdrCommand::CalibrationReload {
+            output: output.clone(),
+        },
+        HdrCalibrationSubcommand::Patch(args) => HdrCommand::CalibrationPatchSet {
+            output: args.output.clone(),
+            session_id: args.session_id,
+            encoding: args.encoding.into(),
+            rgb: args.rgb,
+            surround_rgb: args.surround,
+            window_area_fraction: args.area,
+            apply_calibration_lut: args.apply_lut,
+            ttl_secs: args.ttl_secs,
+        },
+        HdrCalibrationSubcommand::Clear { output, session_id } => {
+            HdrCommand::CalibrationPatchClear {
+                output: output.clone(),
+                session_id: *session_id,
+            }
+        }
     }
 }
 

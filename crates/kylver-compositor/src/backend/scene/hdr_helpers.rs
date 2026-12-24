@@ -30,8 +30,8 @@ use smithay::{
 
 use crate::{
     color_management::{
-        SurfaceAlphaMode, SurfaceColorDescription, SurfacePrimaries, SurfaceTransferFunction,
-        surface_color_description, surface_color_description_from_states,
+        SurfaceAlphaMode, SurfaceColorDescription, SurfaceColorRenderIntent, SurfacePrimaries,
+        SurfaceTransferFunction, surface_color_description, surface_color_description_from_states,
     },
     state::KylverState,
     xwayland::ManagedWindow,
@@ -307,6 +307,7 @@ pub(super) fn hash_quad_color_uniforms(hash: &mut u64, uniforms: Option<QuadColo
         c.primaries_row1,
         c.primaries_row2,
         c.params_c,
+        c.black_params,
     ] {
         for v in vec {
             fnv1a_mix_u64(hash, u64::from(v.to_bits()));
@@ -334,6 +335,7 @@ pub(super) fn mix_backdrop_color_uniforms(
     h.mix_f32_slice(&c.primaries_row1);
     h.mix_f32_slice(&c.primaries_row2);
     h.mix_f32_slice(&c.params_c);
+    h.mix_f32_slice(&c.black_params);
 }
 
 /// Builds a `SceneItem` for a resolved surface buffer, bypassing the 8-bit `SinglePixelTextureCache`
@@ -441,20 +443,83 @@ pub(super) const fn map_alpha_mode(mode: SurfaceAlphaMode) -> u32 {
     }
 }
 
-pub(super) const fn surface_tf_to_sdr_eotf(
-    tf: SurfaceTransferFunction,
+fn bt1886_eotf_for_desc(desc: SurfaceColorDescription) -> SdrEotfMode {
+    let min_lum = if desc.min_lum_nits.is_finite() {
+        desc.min_lum_nits.max(0.0)
+    } else {
+        0.0
+    };
+    let max_lum = if desc.max_lum_nits.is_finite() && desc.max_lum_nits > min_lum + 1e-4 {
+        desc.max_lum_nits
+    } else if desc.reference_lum_nits.is_finite() && desc.reference_lum_nits > min_lum + 1e-4 {
+        desc.reference_lum_nits
+    } else {
+        100.0
+    };
+    if max_lum <= min_lum + 1e-4 {
+        return SdrEotfMode::Gamma24;
+    }
+    SdrEotfMode::Bt1886 { min_lum, max_lum }
+}
+
+pub(super) fn surface_tf_to_sdr_eotf(
+    desc: SurfaceColorDescription,
     default_eotf: SdrEotfMode,
 ) -> SdrEotfMode {
-    match tf {
+    match desc.transfer {
+        SurfaceTransferFunction::SrgbPiecewise | SurfaceTransferFunction::CompoundPower24 => {
+            SdrEotfMode::SrgbPiecewise
+        }
         SurfaceTransferFunction::Gamma22 => SdrEotfMode::Gamma22,
-        SurfaceTransferFunction::Bt1886 => SdrEotfMode::Gamma24,
+        SurfaceTransferFunction::Bt1886 => bt1886_eotf_for_desc(desc),
         SurfaceTransferFunction::Power(g) => SdrEotfMode::Custom { gamma: g },
-        SurfaceTransferFunction::SrgbPiecewise
-        | SurfaceTransferFunction::CompoundPower24
-        | SurfaceTransferFunction::ExtLinear
+        SurfaceTransferFunction::ExtLinear
         | SurfaceTransferFunction::St2084Pq
         | SurfaceTransferFunction::Hlg => default_eotf,
     }
+}
+
+pub(super) fn surface_min_lum_nits(desc: Option<SurfaceColorDescription>) -> f32 {
+    let Some(d) = desc else {
+        return 0.0;
+    };
+    if d.target_min_lum_nits.is_finite() && d.target_min_lum_nits > 0.0 {
+        d.target_min_lum_nits
+    } else if d.min_lum_nits.is_finite() {
+        d.min_lum_nits.max(0.0)
+    } else {
+        0.0
+    }
+}
+
+pub(super) fn ext_linear_reference_scale(
+    desc: Option<SurfaceColorDescription>,
+    desktop_sdr_white_nits: f32,
+    intent: SurfaceColorRenderIntent,
+) -> f32 {
+    if intent != SurfaceColorRenderIntent::Perceptual {
+        return 1.0;
+    }
+    let Some(d) = desc else {
+        return 1.0;
+    };
+    let ref_lum = d.reference_lum_nits;
+    if !ref_lum.is_finite() || ref_lum <= 1.0 {
+        return 1.0;
+    }
+    if !desktop_sdr_white_nits.is_finite() || desktop_sdr_white_nits <= 0.0 {
+        return 1.0;
+    }
+    desktop_sdr_white_nits / ref_lum
+}
+
+pub(super) fn is_relative_gamut_intent(desc: Option<SurfaceColorDescription>) -> bool {
+    desc.is_some_and(|d| {
+        matches!(
+            d.render_intent,
+            SurfaceColorRenderIntent::Relative | SurfaceColorRenderIntent::RelativeBpc
+        )
+    })
 }
 
 pub(super) fn primaries_matrix_for(primaries: SurfacePrimaries) -> Mat3 {
@@ -471,35 +536,69 @@ pub(super) fn primaries_matrix_for(primaries: SurfacePrimaries) -> Mat3 {
     }
 }
 
-pub(super) fn compute_hdr_global_hash(
-    uses_hdr_scene: bool,
-    spec: OutputRenderTargetSpec,
-    calibration: EffectiveOutputCalibration,
-    default_sdr_eotf: SdrEotfMode,
-    global_scale: f32,
-    night_light: Mat3,
-) -> u64 {
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct HdrCalibrationHashInput {
+    pub(super) lut_active: bool,
+    pub(super) lut_generation: u64,
+    pub(super) lut_tetrahedral: bool,
+    pub(super) lut_shaper_mode: u32,
+    pub(super) raw_patch_active: bool,
+    pub(super) patch_revision: u64,
+    pub(super) patch_rect_px: [f32; 4],
+    pub(super) patch_rgb: [f32; 4],
+    pub(super) patch_surround: [f32; 4],
+}
+
+pub(super) struct HdrGlobalHashInput {
+    pub(super) uses_hdr_scene: bool,
+    pub(super) spec: OutputRenderTargetSpec,
+    pub(super) calibration: EffectiveOutputCalibration,
+    pub(super) default_sdr_eotf: SdrEotfMode,
+    pub(super) global_scale: f32,
+    pub(super) night_light: Mat3,
+    pub(super) cal_hash: HdrCalibrationHashInput,
+}
+
+pub(super) fn compute_hdr_global_hash(input: HdrGlobalHashInput) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    fnv1a_mix_u64(&mut h, u64::from(uses_hdr_scene));
-    fnv1a_mix_u64(&mut h, spec.target_encoding as u64);
-    fnv1a_mix_u64(&mut h, u64::from(spec.hdr_swap_rb));
+    fnv1a_mix_u64(&mut h, u64::from(input.uses_hdr_scene));
+    fnv1a_mix_u64(&mut h, input.spec.target_encoding as u64);
+    fnv1a_mix_u64(&mut h, u64::from(input.spec.hdr_swap_rb));
     for v in [
-        calibration.peak_luminance_nits,
-        calibration.effective_peak_nits,
-        calibration.max_frame_avg_luminance_nits,
-        calibration.min_luminance_nits,
-        global_scale,
-        calibration.desktop_sdr_white_nits,
+        input.calibration.peak_luminance_nits,
+        input.calibration.effective_peak_nits,
+        input.calibration.max_frame_avg_luminance_nits,
+        input.calibration.min_luminance_nits,
+        input.global_scale,
+        input.calibration.desktop_sdr_white_nits,
     ] {
         fnv1a_mix_u64(&mut h, u64::from(v.to_bits()));
     }
-    let (eotf_tag, eotf_gamma) = QuadColorUniforms::sdr_eotf_params(default_sdr_eotf);
+    let (eotf_tag, eotf_gamma) = QuadColorUniforms::sdr_eotf_params(input.default_sdr_eotf);
     fnv1a_mix_u64(&mut h, u64::from(eotf_tag));
     fnv1a_mix_u64(&mut h, u64::from(eotf_gamma.to_bits()));
-    for row in night_light {
+    for row in input.night_light {
         for v in row {
             fnv1a_mix_u64(&mut h, u64::from(v.to_bits()));
         }
     }
+    mix_calibration_hash(&mut h, input.cal_hash);
     h
+}
+
+fn mix_calibration_hash(h: &mut u64, cal: HdrCalibrationHashInput) {
+    fnv1a_mix_u64(h, u64::from(cal.lut_active));
+    fnv1a_mix_u64(h, cal.lut_generation);
+    fnv1a_mix_u64(h, u64::from(cal.lut_tetrahedral));
+    fnv1a_mix_u64(h, u64::from(cal.lut_shaper_mode));
+    fnv1a_mix_u64(h, u64::from(cal.raw_patch_active));
+    fnv1a_mix_u64(h, cal.patch_revision);
+    for v in cal
+        .patch_rect_px
+        .into_iter()
+        .chain(cal.patch_rgb)
+        .chain(cal.patch_surround)
+    {
+        fnv1a_mix_u64(h, u64::from(v.to_bits()));
+    }
 }

@@ -36,14 +36,17 @@ seeked = "seeked"
 shure = "shure"
 # Terminal emulator app_id.
 tilda = "tilda"
-# HDR Content Light Level (MaxCLL) and GPU texture Level of Detail (LOD).
+# HDR Content Light Level (MaxCLL), OLED Automatic Brightness Limiter (ABL), ArgyllCMS .gam extension, and GPU texture Level of Detail (LOD).
 cll = "cll"
 Cll = "Cll"
 CLL = "CLL"
+ABL = "ABL"
+gam = "gam"
 LOD = "LOD"
 
 [default.extend-identifiers]
 PNGs = "PNGs"
+WRONLY = "WRONLY"
 # FFmpeg audio output label, PipeWire buffer fields, Vulkan semaphores.
 aout = "aout"
 datas = "datas"

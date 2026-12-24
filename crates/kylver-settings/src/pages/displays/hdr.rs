@@ -16,9 +16,9 @@ use rune::{El, Tx, row};
 
 use super::SectionContext;
 use crate::controls::{
-    BadgeTone, ChoiceOption, ChoiceSpec, OwnedSegmentChoice, PickHandler, Range, RowSpec,
-    action_button, badge_pill, choice_menu, group_card, keyed_slider_control, option_row,
-    segmented_toggles_owned, switch_control, switch_row,
+    BadgeTone, ChoiceOption, ChoiceSpec, DISABLED_OPACITY, OwnedSegmentChoice, PickHandler, Range,
+    RowSpec, action_button, badge_pill, choice_menu, group_card, keyed_slider_control, option_row,
+    segmented_toggles_owned, switch_control,
 };
 use crate::search::{SearchMeta, SearchQuery};
 use crate::state::SettingsState;
@@ -131,6 +131,13 @@ pub(super) fn effective_output_hdr(
     resolved
 }
 
+#[derive(Clone, Copy)]
+struct OutputRowTarget<'a> {
+    selected: &'a OutputSummary,
+    cfg: &'a OutputHdrConfig,
+    locked: bool,
+}
+
 pub(super) fn calibration_section(
     ctx: &SectionContext<'_>,
     selected: &OutputSummary,
@@ -139,42 +146,62 @@ pub(super) fn calibration_section(
     let state = ctx.state;
     let look = &state.look;
     let cfg = state.hdr_output_config(&selected.name);
+    let target = OutputRowTarget {
+        selected,
+        cfg: &cfg,
+        locked: state.is_calibration_mutation_locked(Some(&selected.name)),
+    };
     let show_full = selected.hdr_capable || cfg.force_hdr_capable;
     let mut rows = Vec::new();
+    if target.locked {
+        rows.push(Some(calibration_lock_banner_row(look, &selected.name)));
+    }
     if show_full {
-        append_full_calibration_rows(ctx, selected, menu_layer, &mut rows);
+        append_full_calibration_rows(ctx, target, menu_layer, &mut rows);
     }
     ctx.push_if(&mut rows, ctx.matches(FORCE_CAPABLE_META), || {
-        force_capable_row(look, selected, &cfg)
+        force_capable_row(look, target)
     });
     group_card(look, rows)
 }
 
+fn calibration_lock_banner_row(look: &KylverLook, output_name: &str) -> El {
+    let key = format!("hdr-calibration-lock-{output_name}");
+    option_row(
+        look,
+        RowSpec::new(
+            &key,
+            "Calibration in progress",
+            "HDR output settings are temporarily locked while patches are being measured or verified.",
+        ),
+        badge_pill(look, "Locked", BadgeTone::Accent),
+    )
+}
+
 fn append_full_calibration_rows(
     ctx: &SectionContext<'_>,
-    selected: &OutputSummary,
+    target: OutputRowTarget<'_>,
     menu_layer: &mut Vec<El>,
     rows: &mut Vec<Option<El>>,
 ) {
     let state = ctx.state;
     let look = &state.look;
-    let cfg = state.hdr_output_config(&selected.name);
-    let sdr = effective_output_sdr(state, &cfg);
-    append_luminance_rows(ctx, selected, &cfg, rows);
+    let sdr = effective_output_sdr(state, target.cfg);
+    append_luminance_rows(ctx, target, rows);
     ctx.push_if(rows, ctx.matches(DIMMER_META), || {
-        dimmer_row(state, selected, &cfg, sdr.sdr_white_nits)
+        dimmer_row(state, target, sdr.sdr_white_nits)
     });
     ctx.push_if(rows, ctx.matches(PEAK_CAP_META), || {
-        peak_cap_row(state, selected, &cfg)
+        peak_cap_row(state, target)
     });
     ctx.push_if(rows, ctx.matches(DESKTOP_WHITE_META), || {
-        desktop_white_row(state, selected, &cfg, sdr.sdr_white_nits)
+        desktop_white_row(state, target, sdr.sdr_white_nits)
     });
     ctx.push_if(rows, ctx.matches(METADATA_MODE_META), || {
-        metadata_mode_row(state, selected, &cfg, menu_layer)
+        metadata_mode_row(state, target, menu_layer)
     });
     ctx.push_if(rows, ctx.matches(OUTPUT_BPC_META), || {
-        output_bpc_row(look, selected, &cfg)
+        output_bpc_row(look, target)
     });
 }
 
@@ -209,10 +236,11 @@ fn min_lum_patch(val: ClearableF32) -> OutputHdrPatch {
 
 fn append_luminance_rows(
     ctx: &SectionContext<'_>,
-    selected: &OutputSummary,
-    cfg: &OutputHdrConfig,
+    target: OutputRowTarget<'_>,
     rows: &mut Vec<Option<El>>,
 ) {
+    let selected = target.selected;
+    let cfg = target.cfg;
     let edid_peak = f64::from(
         selected
             .edid_max_luminance_nits
@@ -262,12 +290,17 @@ fn append_luminance_rows(
     ];
     for spec in specs {
         ctx.push_if(rows, ctx.matches(spec.meta), || {
-            luminance_row(ctx.state, selected, spec)
+            luminance_row(ctx.state, target, spec)
         });
     }
 }
 
-fn luminance_row(state: &SettingsState, selected: &OutputSummary, input: LuminanceRowInput) -> El {
+fn luminance_row(
+    state: &SettingsState,
+    target: OutputRowTarget<'_>,
+    input: LuminanceRowInput,
+) -> El {
+    let selected = target.selected;
     let out_set = selected.name.clone();
     let out_reset = selected.name.clone();
     let key = format!("{}-{}", input.meta.id, selected.name);
@@ -282,6 +315,7 @@ fn luminance_row(state: &SettingsState, selected: &OutputSummary, input: Luminan
             range: input.range,
             unit: " nit",
             is_manual: input.is_manual,
+            locked: target.locked,
         },
         move |s, v| {
             s.update_hdr_output(&out_set, make_patch(ClearableF32::Value(v as f32)));
@@ -300,6 +334,7 @@ struct ClearableNitsSpec<'a> {
     range: Range,
     unit: &'a str,
     is_manual: bool,
+    locked: bool,
 }
 
 fn clearable_nits_row(
@@ -318,20 +353,28 @@ fn clearable_nits_row(
         spec.range,
         spec.unit,
         move |s, v, _| on_set(s, v),
-    );
+    )
+    .disabled(spec.locked);
     let reset = action_button(
         look,
         format!("{}-reset-edid", spec.key),
         "Reset EDID",
         Some(IconName::Refresh),
         false,
-        !spec.is_manual,
+        spec.locked || !spec.is_manual,
         move |s, _| on_reset(s),
     );
     option_row(
         look,
-        RowSpec::new(spec.key, spec.title, spec.desc).overridden(spec.is_manual),
-        row().gap(8.0).items_center().child(slider).child(reset),
+        RowSpec::new(spec.key, spec.title, spec.desc)
+            .overridden(spec.is_manual)
+            .disabled(spec.locked),
+        row()
+            .gap(8.0)
+            .items_center()
+            .layer_opacity(if spec.locked { DISABLED_OPACITY } else { 1.0 })
+            .child(slider)
+            .child(reset),
     )
 }
 
@@ -348,13 +391,11 @@ pub(super) fn dimmer_description(sdr_white_nits: f32, scale: f32) -> String {
     }
 }
 
-fn dimmer_row(
-    state: &SettingsState,
-    selected: &OutputSummary,
-    cfg: &OutputHdrConfig,
-    sdr_white_nits: f32,
-) -> El {
+fn dimmer_row(state: &SettingsState, target: OutputRowTarget<'_>, sdr_white_nits: f32) -> El {
     let look = &state.look;
+    let selected = target.selected;
+    let cfg = target.cfg;
+    let locked = target.locked;
     let pct = (f64::from(cfg.global_hdr_luminance_scale.clamp(0.25, 1.0)) * 100.0).round();
     let desc = dimmer_description(sdr_white_nits, cfg.global_hdr_luminance_scale);
     let conn = selected.name.clone();
@@ -375,7 +416,8 @@ fn dimmer_row(
                 },
             );
         },
-    );
+    )
+    .disabled(locked);
     let key = format!("{}-{}", DIMMER_META.id, selected.name);
     option_row(
         look,
@@ -383,33 +425,47 @@ fn dimmer_row(
             key: &key,
             description: &desc,
             ..DIMMER_META.row_spec()
-        },
+        }
+        .disabled(locked),
         slider,
     )
 }
 
-fn peak_cap_row(state: &SettingsState, selected: &OutputSummary, cfg: &OutputHdrConfig) -> El {
+fn peak_cap_row(state: &SettingsState, target: OutputRowTarget<'_>) -> El {
     let look = &state.look;
     let panel_peak = f64::from(
-        cfg.peak_luminance_nits
+        target
+            .cfg
+            .peak_luminance_nits
             .as_option()
-            .or_else(|| selected.edid_max_luminance_nits.map(|v| v as f32))
+            .or_else(|| target.selected.edid_max_luminance_nits.map(|v| v as f32))
             .unwrap_or(DEFAULT_DISPLAY_PEAK_NITS)
             .max(150.0),
     );
-    let enabled = matches!(cfg.output_max_nits_clamp, ClearableF32::Value(_));
-    let current = cfg
-        .output_max_nits_clamp
-        .as_option()
-        .map_or(panel_peak, |v| f64::from(v).clamp(150.0, panel_peak));
-    let conn_t = selected.name.clone();
-    let conn_s = selected.name.clone();
+    let control = peak_cap_control(state, target, panel_peak);
+    let key = format!("{}-{}", PEAK_CAP_META.id, target.selected.name);
+    option_row(
+        look,
+        RowSpec {
+            key: &key,
+            ..PEAK_CAP_META.row_spec()
+        }
+        .disabled(target.locked),
+        control,
+    )
+}
+
+fn peak_cap_control(state: &SettingsState, target: OutputRowTarget<'_>, panel_peak: f64) -> El {
+    let look = &state.look;
+    let name = &target.selected.name;
+    let enabled = matches!(target.cfg.output_max_nits_clamp, ClearableF32::Value(_));
+    let conn_t = name.clone();
     let toggle = switch_control(
         look,
-        format!("hdr-peak-cap-toggle-{}", selected.name),
+        format!("hdr-peak-cap-toggle-{name}"),
         "Enable HDR peak cap",
         enabled,
-        false,
+        target.locked,
         move |s, on, _| {
             let val = if on {
                 ClearableF32::Value(panel_peak.min(600.0) as f32)
@@ -425,66 +481,82 @@ fn peak_cap_row(state: &SettingsState, selected: &OutputSummary, cfg: &OutputHdr
             );
         },
     );
-    let control = if enabled {
-        let slider = keyed_slider_control(
-            state,
-            look,
-            format!("hdr-peak-cap-{}", selected.name),
-            "Peak cap ceiling".to_owned(),
-            current,
-            Range::new(150.0, panel_peak.max(150.0), 10.0).page(50.0),
-            " nit",
-            move |s, val, _| {
-                s.update_hdr_output(
-                    &conn_s,
-                    OutputHdrPatch {
-                        output_max_nits_clamp: Some(ClearableF32::Value(val as f32)),
-                        ..OutputHdrPatch::default()
-                    },
-                );
-            },
-        );
-        row().gap(10.0).items_center().child(slider).child(toggle)
-    } else {
-        row()
+    if !enabled {
+        return row()
             .gap(10.0)
             .items_center()
             .child(badge_pill(look, "Off", BadgeTone::Muted))
-            .child(toggle)
-    };
-    let key = format!("{}-{}", PEAK_CAP_META.id, selected.name);
-    option_row(
+            .child(toggle);
+    }
+    let current = target
+        .cfg
+        .output_max_nits_clamp
+        .as_option()
+        .map_or(panel_peak, |v| f64::from(v).clamp(150.0, panel_peak));
+    let conn_s = name.clone();
+    let slider = keyed_slider_control(
+        state,
         look,
-        RowSpec {
-            key: &key,
-            ..PEAK_CAP_META.row_spec()
+        format!("hdr-peak-cap-{name}"),
+        "Peak cap ceiling".to_owned(),
+        current,
+        Range::new(150.0, panel_peak.max(150.0), 10.0).page(50.0),
+        " nit",
+        move |s, val, _| {
+            s.update_hdr_output(
+                &conn_s,
+                OutputHdrPatch {
+                    output_max_nits_clamp: Some(ClearableF32::Value(val as f32)),
+                    ..OutputHdrPatch::default()
+                },
+            );
         },
-        control,
     )
+    .disabled(target.locked);
+    row().gap(10.0).items_center().child(slider).child(toggle)
 }
 
 fn desktop_white_row(
     state: &SettingsState,
-    selected: &OutputSummary,
-    cfg: &OutputHdrConfig,
+    target: OutputRowTarget<'_>,
     sdr_default_white: f32,
 ) -> El {
     let look = &state.look;
-    let linked = cfg.link_desktop_to_sdr_default;
+    let linked = target.cfg.link_desktop_to_sdr_default;
     let shown = if linked {
         sdr_default_white
     } else {
-        cfg.desktop_sdr_white_nits
+        target.cfg.desktop_sdr_white_nits
     }
     .clamp(MIN_DESKTOP_SDR_WHITE_NITS, MAX_DESKTOP_SDR_WHITE_NITS);
-    let conn_s = selected.name.clone();
-    let conn_l = selected.name.clone();
+    let control = desktop_white_control(state, target, linked, shown);
+    let key = format!("{}-{}", DESKTOP_WHITE_META.id, target.selected.name);
+    option_row(
+        look,
+        RowSpec {
+            key: &key,
+            ..DESKTOP_WHITE_META.row_spec()
+        }
+        .disabled(linked || target.locked),
+        control,
+    )
+}
+
+fn desktop_white_control(
+    state: &SettingsState,
+    target: OutputRowTarget<'_>,
+    linked: bool,
+    shown: f32,
+) -> El {
+    let look = &state.look;
+    let name = &target.selected.name;
+    let conn_l = name.clone();
     let link_switch = switch_control(
         look,
-        format!("hdr-link-desktop-{}", selected.name),
+        format!("hdr-link-desktop-{name}"),
         "Link to SDR Default",
         linked,
-        false,
+        target.locked,
         move |s, on, _| {
             s.update_hdr_output(
                 &conn_l,
@@ -495,8 +567,8 @@ fn desktop_white_row(
             );
         },
     );
-    let control = if linked {
-        row()
+    if linked {
+        return row()
             .gap(10.0)
             .items_center()
             .child(badge_pill(
@@ -504,56 +576,49 @@ fn desktop_white_row(
                 format!("Linked \u{00B7} {shown:.0} nit"),
                 BadgeTone::Muted,
             ))
-            .child(link_switch)
-    } else {
-        let slider = keyed_slider_control(
-            state,
-            look,
-            format!("hdr-desktop-white-{}", selected.name),
-            "Desktop & shell SDR white".to_owned(),
-            f64::from(shown),
-            Range::new(
-                f64::from(MIN_DESKTOP_SDR_WHITE_NITS),
-                f64::from(MAX_DESKTOP_SDR_WHITE_NITS),
-                1.0,
-            )
-            .page(20.0),
-            " nit",
-            move |s, val, _| {
-                s.update_hdr_output(
-                    &conn_s,
-                    OutputHdrPatch {
-                        desktop_sdr_white_nits: Some(val as f32),
-                        ..OutputHdrPatch::default()
-                    },
-                );
-            },
-        );
-        row()
-            .gap(10.0)
-            .items_center()
-            .child(slider)
-            .child(link_switch)
-    };
-    let key = format!("{}-{}", DESKTOP_WHITE_META.id, selected.name);
-    option_row(
+            .child(link_switch);
+    }
+    let conn_s = name.clone();
+    let slider = keyed_slider_control(
+        state,
         look,
-        RowSpec {
-            key: &key,
-            ..DESKTOP_WHITE_META.row_spec()
-        }
-        .disabled(linked),
-        control,
+        format!("hdr-desktop-white-{name}"),
+        "Desktop & shell SDR white".to_owned(),
+        f64::from(shown),
+        Range::new(
+            f64::from(MIN_DESKTOP_SDR_WHITE_NITS),
+            f64::from(MAX_DESKTOP_SDR_WHITE_NITS),
+            1.0,
+        )
+        .page(20.0),
+        " nit",
+        move |s, val, _| {
+            s.update_hdr_output(
+                &conn_s,
+                OutputHdrPatch {
+                    desktop_sdr_white_nits: Some(val as f32),
+                    ..OutputHdrPatch::default()
+                },
+            );
+        },
     )
+    .disabled(target.locked);
+    row()
+        .gap(10.0)
+        .items_center()
+        .child(slider)
+        .child(link_switch)
 }
 
 fn metadata_mode_row(
     state: &SettingsState,
-    selected: &OutputSummary,
-    cfg: &OutputHdrConfig,
+    target: OutputRowTarget<'_>,
     menu_layer: &mut Vec<El>,
 ) -> El {
     let look = &state.look;
+    let selected = target.selected;
+    let cfg = target.cfg;
+    let locked = target.locked;
     let label = match cfg.hdr_metadata_mode {
         HdrMetadataMode::AutoEdid => "Auto EDID",
         HdrMetadataMode::Manual => "Manual",
@@ -567,7 +632,7 @@ fn metadata_mode_row(
             id: Cow::Owned(format!("hdr-metadata-mode-{}", selected.name)),
             title: Cow::Borrowed("HDR metadata"),
             current: label.to_owned(),
-            disabled: false,
+            disabled: locked,
             options: vec![
                 ChoiceOption::new(
                     "Auto EDID",
@@ -605,65 +670,86 @@ fn metadata_mode_row(
         RowSpec {
             key: &key,
             ..METADATA_MODE_META.row_spec()
-        },
+        }
+        .disabled(locked),
         menu,
     )
 }
 
-fn output_bpc_row(look: &KylverLook, selected: &OutputSummary, cfg: &OutputHdrConfig) -> El {
+fn output_bpc_row(look: &KylverLook, target: OutputRowTarget<'_>) -> El {
+    let selected = target.selected;
+    let cfg = target.cfg;
+    let locked = target.locked;
     let modes = [
         (OutputBpc::Auto, "Auto"),
         (OutputBpc::Bpc10, "10-bit"),
         (OutputBpc::Bpc12, "12-bit"),
     ];
-    let choices: Vec<OwnedSegmentChoice> = modes
-        .into_iter()
-        .map(|(mode, label)| {
-            let conn = selected.name.clone();
-            (
-                label.to_owned(),
-                cfg.output_bpc == mode,
-                Rc::new(move |s: &mut SettingsState, _: &mut Tx| {
-                    s.update_hdr_output(
-                        &conn,
-                        OutputHdrPatch {
-                            output_bpc: Some(mode),
-                            ..OutputHdrPatch::default()
-                        },
-                    );
-                }) as PickHandler,
-            )
-        })
-        .collect();
     let key = format!("{}-{}", OUTPUT_BPC_META.id, selected.name);
+    let control = if locked {
+        let active_idx = modes.iter().position(|(m, _)| *m == cfg.output_bpc);
+        super::disabled_segmented_preview(look, &["Auto", "10-bit", "12-bit"], active_idx)
+    } else {
+        let choices: Vec<OwnedSegmentChoice> = modes
+            .into_iter()
+            .map(|(mode, label)| {
+                let conn = selected.name.clone();
+                (
+                    label.to_owned(),
+                    cfg.output_bpc == mode,
+                    Rc::new(move |s: &mut SettingsState, _: &mut Tx| {
+                        s.update_hdr_output(
+                            &conn,
+                            OutputHdrPatch {
+                                output_bpc: Some(mode),
+                                ..OutputHdrPatch::default()
+                            },
+                        );
+                    }) as PickHandler,
+                )
+            })
+            .collect();
+        segmented_toggles_owned(look, &key, choices)
+    };
     option_row(
         look,
         RowSpec {
             key: &key,
             ..OUTPUT_BPC_META.row_spec()
-        },
-        segmented_toggles_owned(look, &key, choices),
+        }
+        .disabled(locked),
+        control,
     )
 }
 
-fn force_capable_row(look: &KylverLook, selected: &OutputSummary, cfg: &OutputHdrConfig) -> El {
+fn force_capable_row(look: &KylverLook, target: OutputRowTarget<'_>) -> El {
+    let selected = target.selected;
+    let cfg = target.cfg;
+    let locked = target.locked;
     let conn = selected.name.clone();
     let key = format!("{}-{}", FORCE_CAPABLE_META.id, selected.name);
-    switch_row(
+    option_row(
         look,
         RowSpec {
             key: &key,
             ..FORCE_CAPABLE_META.row_spec()
-        },
-        cfg.force_hdr_capable,
-        move |s, on, _| {
-            s.update_hdr_output(
-                &conn,
-                OutputHdrPatch {
-                    force_hdr_capable: Some(on),
-                    ..OutputHdrPatch::default()
-                },
-            );
-        },
+        }
+        .disabled(locked),
+        switch_control(
+            look,
+            key.clone(),
+            FORCE_CAPABLE_META.label,
+            cfg.force_hdr_capable,
+            locked,
+            move |s, on, _| {
+                s.update_hdr_output(
+                    &conn,
+                    OutputHdrPatch {
+                        force_hdr_capable: Some(on),
+                        ..OutputHdrPatch::default()
+                    },
+                );
+            },
+        ),
     )
 }

@@ -27,7 +27,7 @@ use crate::color_management::{
     SurfacePrimaries, SurfaceTransferFunction,
 };
 
-fn pq_test_desc(max_cll: u32) -> SurfaceColorDescription {
+pub(super) fn pq_test_desc(max_cll: u32) -> SurfaceColorDescription {
     SurfaceColorDescription {
         transfer: SurfaceTransferFunction::St2084Pq,
         primaries: SurfacePrimaries::Bt2020,
@@ -38,7 +38,7 @@ fn pq_test_desc(max_cll: u32) -> SurfaceColorDescription {
     }
 }
 
-fn make_output_spec(
+pub(super) fn make_output_spec(
     output_id: kylver_core::OutputId,
     encoding: OutputTargetEncoding,
 ) -> OutputRenderTargetSpec {
@@ -55,7 +55,7 @@ fn make_output_spec(
     }
 }
 
-fn make_hdr_test_state(width: i32, height: i32) -> (Display<KylverState>, KylverState) {
+pub(super) fn make_hdr_test_state(width: i32, height: i32) -> (Display<KylverState>, KylverState) {
     let display: Display<KylverState> = Display::new().expect("create Display");
     let mut state = KylverState::new(
         display.handle(),

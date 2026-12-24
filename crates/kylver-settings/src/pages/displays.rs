@@ -26,6 +26,8 @@ use crate::state::{DisplayRevertPending, SettingsState};
 
 mod arrangement;
 mod hdr;
+pub(crate) mod hdr_calibration;
+mod hdr_calibration_view;
 mod hdr_capture;
 mod hdr_mapping;
 mod hdr_window_drawers;
@@ -84,13 +86,20 @@ fn always_visible_matches(
         || hdr_windows::matches_query(state, query)
 }
 
+fn wizard_active_on(state: &SettingsState, sel: &OutputSummary) -> bool {
+    let wizard = &state.hdr.calibration_wizard;
+    wizard.is_active() && wizard.active_output() == Some(sel.name.as_str())
+}
+
 fn selected_section_matches(
     state: &SettingsState,
     sel: &OutputSummary,
     query: &SearchQuery,
 ) -> bool {
-    selected::matches_query(state, sel, query)
+    wizard_active_on(state, sel)
+        || selected::matches_query(state, sel, query)
         || hdr::calibration_matches_query(state, sel, query)
+        || hdr_calibration_view::wizard_matches_query(query)
         || hdr::sdr_mapping_matches_query(state, sel, query)
         || hdr::hdr_content_matches_query(state, sel, query)
 }
@@ -212,6 +221,10 @@ fn append_selected_section(
     }
 }
 
+fn should_render_wizard(ctx: &SectionContext<'_>, sel: &OutputSummary) -> bool {
+    wizard_active_on(ctx.state, sel) || ctx.matches(hdr_calibration_view::WIZARD_META)
+}
+
 fn append_hdr_sections(
     ctx: &SectionContext<'_>,
     menu_layer: &mut Vec<El>,
@@ -223,6 +236,13 @@ fn append_hdr_sections(
             "HDR OUTPUT & CALIBRATION",
             hdr::calibration_section(ctx, sel, menu_layer),
         );
+        if should_render_wizard(ctx, sel)
+            && let Some(card) =
+                hdr_calibration_view::calibration_wizard_section(ctx.state, sel, menu_layer)
+        {
+            sections.out.push(el().h(10.0));
+            sections.out.push(card);
+        }
         sections.append(
             "DEFAULT SDR \u{2192} HDR MAPPING",
             hdr::sdr_mapping_section(ctx, sel),
@@ -515,6 +535,8 @@ fn disabled_slider_preview(look: &KylverLook, value: f64, range: Range, unit: &s
         )
 }
 
+#[cfg(test)]
+mod hdr_calibration_tests;
 #[cfg(test)]
 mod hdr_tests;
 #[cfg(test)]

@@ -12,12 +12,18 @@ use kylver_core::{DecorationStyle, WindowId};
 use kylver_gpu::{BackdropCacheKey, ClientBufferId, GpuError, MemfdPanelHost, VulkanHostContext};
 use kylver_ssd::{SsdMetrics, SsdWindowSpec};
 use rune::render::Instance;
-use smithay::input::pointer::{CursorIcon, CursorImageStatus};
+use smithay::{
+    desktop::PopupManager,
+    input::pointer::{CursorIcon, CursorImageStatus},
+    reexports::wayland_server::protocol::wl_surface::WlSurface,
+    utils::IsAlive,
+};
 
 use crate::{
     cursor_theme::ssd_cursor_to_cursor_icon,
     ssd_input::{SsdCursorIcon, build_ssd_window_spec_with_policy},
     state::KylverState,
+    xwayland::ManagedWindow,
 };
 
 use super::{
@@ -393,6 +399,94 @@ impl StageBSceneHost {
         (target_workspace, has_fullscreen, ordered_windows)
     }
 
+    fn sync_frame_icc(
+        &mut self,
+        ctx: &VulkanHostContext,
+        state: &KylverState,
+        frame_ctx: (
+            &[OrderedVisibleWindow],
+            &OutputSceneViewport,
+            Option<WindowId>,
+        ),
+    ) {
+        if !state.color_management.has_icc_profiles() {
+            return;
+        }
+        let (ordered_windows, viewport, only_window) = frame_ctx;
+        let query = VisibleIccQuery {
+            ordered_windows,
+            output_id: viewport.scene_output_id,
+            multi_output: viewport.multi_output,
+            src_origin: viewport.src_origin,
+            src_logical_size: viewport.src_logical_size,
+            only_window,
+        };
+        sync_icc_digests(
+            &mut self.compositor,
+            ctx,
+            state,
+            visible_icc_digests(state, query),
+        );
+    }
+
+    fn build_prepared_scene_tail(
+        &mut self,
+        ctx_and_state: (&VulkanHostContext, &KylverState),
+        panel_host_ref: &MemfdPanelHost,
+        meta: (
+            OutputRenderTargetSpec,
+            &OutputSceneViewport,
+            u64,
+            StageBRenderOptions,
+            Instant,
+        ),
+    ) -> (
+        u32,
+        bool,
+        bool,
+        Vec<OrderedVisibleWindow>,
+        SyncedFrameStyle,
+        HashMap<WindowId, ActiveCrossfadeDraw>,
+    ) {
+        let (ctx, state) = ctx_and_state;
+        let (spec, viewport, theme_revision, options, now) = meta;
+        let (target_workspace, has_fullscreen, ordered_windows) =
+            self.collect_prepared_windows(state, viewport, options.only_window);
+        self.sync_frame_icc(
+            ctx,
+            state,
+            (&ordered_windows, viewport, options.only_window),
+        );
+        let overview_active = state.core.is_overview_active()
+            && viewport.scene_output_id == state.core.focused_output();
+        let style = self.build_ssd_specs_and_panels(
+            state,
+            panel_host_ref,
+            (
+                &ordered_windows,
+                viewport,
+                theme_revision,
+                has_fullscreen,
+                options,
+            ),
+        );
+        self.prune_stale_output_backdrops(
+            spec.output_id.0,
+            &style.panel_specs,
+            &ordered_windows,
+            options,
+        );
+        let active_fades = self.collect_active_fades(&ordered_windows, now);
+        (
+            target_workspace,
+            has_fullscreen,
+            overview_active,
+            ordered_windows,
+            style,
+            active_fades,
+        )
+    }
+
     pub(super) fn prepare_frame_scene(
         &mut self,
         state: &mut KylverState,
@@ -407,7 +501,11 @@ impl StageBSceneHost {
         let (encoder, spec, options, is_offscreen_capture) = encoder_and_req;
         let now = Instant::now();
         let theme_revision = self.refresh_cached_theme(state);
-        let hdr_ctx = OutputHdrFrameState::resolve(state, spec, is_offscreen_capture);
+        let hdr_ctx = OutputHdrFrameState::resolve(
+            state,
+            spec,
+            is_offscreen_capture || options.exclude_capture_ui,
+        );
         self.compositor.begin_frame();
         self.backdrop_blur.begin_frame();
         self.backdrop_blur
@@ -432,28 +530,18 @@ impl StageBSceneHost {
             ),
         )?;
 
-        let (target_workspace, has_fullscreen, ordered_windows) =
-            self.collect_prepared_windows(state, &viewport, options.only_window);
-        let overview_active = state.core.is_overview_active()
-            && viewport.scene_output_id == state.core.focused_output();
-        let style = self.build_ssd_specs_and_panels(
-            state,
+        let (
+            target_workspace,
+            has_fullscreen,
+            overview_active,
+            ordered_windows,
+            style,
+            active_fades,
+        ) = self.build_prepared_scene_tail(
+            (ctx, state),
             panel_host_ref,
-            (
-                &ordered_windows,
-                &viewport,
-                theme_revision,
-                has_fullscreen,
-                options,
-            ),
+            (spec, &viewport, theme_revision, options, now),
         );
-        self.prune_stale_output_backdrops(
-            spec.output_id.0,
-            &style.panel_specs,
-            &ordered_windows,
-            options,
-        );
-        let active_fades = self.collect_active_fades(&ordered_windows, now);
         let scene_hdr_peak_nits = if hdr_ctx.uses_hdr_scene {
             compute_scene_hdr_peak_nits(state, &hdr_ctx, options.only_window)
         } else {
@@ -493,5 +581,231 @@ impl StageBSceneHost {
         self.window_ssd_specs_scratch = prepared.window_ssd_specs;
         self.ssd_instance_scratch = prepared.ssd_instances;
         self.active_fades_scratch = prepared.active_fades;
+    }
+}
+
+#[derive(Clone, Copy)]
+struct VisibleIccQuery<'a> {
+    ordered_windows: &'a [OrderedVisibleWindow],
+    output_id: kylver_core::OutputId,
+    multi_output: bool,
+    src_origin: (f32, f32),
+    src_logical_size: [f32; 2],
+    only_window: Option<WindowId>,
+}
+
+fn or_rect_outside_output(rect: kylver_core::Rect, logical_size: [f32; 2]) -> bool {
+    rect.x >= logical_size[0]
+        || rect.x + rect.width <= 0.0
+        || rect.y >= logical_size[1]
+        || rect.y + rect.height <= 0.0
+}
+
+fn collect_window_and_popup_icc_digests(
+    state: &KylverState,
+    ordered_windows: &[OrderedVisibleWindow],
+    out: &mut Vec<[u8; 32]>,
+) {
+    for vis in ordered_windows {
+        let Some(managed) = state.windows.get(&vis.id) else {
+            continue;
+        };
+        if let Some(wl) = managed.wl_surface() {
+            collect_surface_tree_icc_digests(&wl, out);
+        }
+        if let ManagedWindow::Wayland(toplevel) = managed {
+            for (popup, _) in PopupManager::popups_for_surface(toplevel.wl_surface()) {
+                collect_surface_tree_icc_digests(popup.wl_surface(), out);
+            }
+        }
+    }
+}
+
+fn collect_or_icc_digests(
+    state: &KylverState,
+    query: VisibleIccQuery<'_>,
+    out: &mut Vec<[u8; 32]>,
+) {
+    for or_win in &state.override_redirect_windows {
+        if !or_win.alive() {
+            continue;
+        }
+        let geo = state.x11_surface_logical_rect(or_win);
+        let local_rect = kylver_core::Rect::new(
+            geo.x - query.src_origin.0,
+            geo.y - query.src_origin.1,
+            geo.width.max(1.0),
+            geo.height.max(1.0),
+        );
+        if query.multi_output && or_rect_outside_output(local_rect, query.src_logical_size) {
+            continue;
+        }
+        if let Some(wl) = or_win.wl_surface() {
+            collect_surface_tree_icc_digests(&wl, out);
+        }
+    }
+}
+
+fn collect_ime_icc_digests(
+    state: &KylverState,
+    query: VisibleIccQuery<'_>,
+    out: &mut Vec<[u8; 32]>,
+) {
+    if state.core.is_locked() {
+        return;
+    }
+    let ime_popups = if query.multi_output {
+        state.ime.visible_popups_for_output(query.output_id)
+    } else {
+        state.ime.visible_popups()
+    };
+    for popup in ime_popups {
+        collect_surface_tree_icc_digests(popup.surface.wl_surface(), out);
+    }
+}
+
+fn collect_auxiliary_icc_digests(
+    state: &KylverState,
+    query: VisibleIccQuery<'_>,
+    out: &mut Vec<[u8; 32]>,
+) {
+    if query.only_window.is_none() {
+        collect_or_icc_digests(state, query, out);
+        collect_ime_icc_digests(state, query, out);
+        if let Some(ref dnd_icon) = state.dnd_icon
+            && dnd_icon.surface.alive()
+        {
+            collect_surface_tree_icc_digests(&dnd_icon.surface, out);
+        }
+    }
+    if let CursorImageStatus::Surface(ref cursor_surface) = state.cursor_status
+        && cursor_surface.alive()
+    {
+        collect_surface_tree_icc_digests(cursor_surface, out);
+    }
+}
+
+fn visible_icc_digests(state: &KylverState, query: VisibleIccQuery<'_>) -> Vec<[u8; 32]> {
+    let mut digests = Vec::new();
+    collect_window_and_popup_icc_digests(state, query.ordered_windows, &mut digests);
+    collect_auxiliary_icc_digests(state, query, &mut digests);
+    digests
+}
+
+pub(super) fn sync_icc_digests(
+    compositor: &mut kylver_gpu::SceneCompositor,
+    ctx: &VulkanHostContext,
+    state: &KylverState,
+    digests: impl IntoIterator<Item = [u8; 32]>,
+) {
+    for digest in digests {
+        if !compositor.has_icc_profile(digest)
+            && let Some(compiled) = state.color_management.icc_profile_ref(digest)
+        {
+            upload_compiled_icc_profile(compositor, ctx, digest, &compiled);
+        }
+    }
+}
+
+pub(super) fn collect_surface_tree_icc_digests(root: &WlSurface, out: &mut Vec<[u8; 32]>) {
+    use smithay::wayland::compositor::{TraversalAction, with_surface_tree_downward};
+    with_surface_tree_downward(
+        root,
+        (),
+        |_, _, ()| TraversalAction::DoChildren(()),
+        |_, states, ()| {
+            if let Some(meta) =
+                crate::color_management::surface_color_description_from_states(states)
+                    .and_then(|d| d.icc)
+                && !out.contains(&meta.digest)
+            {
+                out.push(meta.digest);
+            }
+        },
+        |_, _, ()| true,
+    );
+}
+
+#[cfg(test)]
+pub(crate) fn visible_surface_icc_digests(
+    state: &KylverState,
+    output_id: kylver_core::OutputId,
+    only_window: Option<WindowId>,
+) -> Vec<[u8; 32]> {
+    let mut ordered_windows = Vec::new();
+    let mut seen = HashSet::new();
+    let logical = state.outputs.get(output_id).map_or_else(
+        || {
+            let sz = state.core.output_size();
+            kylver_core::Rect::new(0.0, 0.0, sz.width.max(1) as f32, sz.height.max(1) as f32)
+        },
+        |o| o.logical_rect,
+    );
+    let target_workspace = state
+        .core
+        .output(output_id)
+        .map_or_else(|| state.core.active_workspace(), |o| o.active_workspace);
+    collect_visible_windows_for_output_into(
+        state,
+        VisibleWindowQuery {
+            output_id,
+            target_workspace,
+            logical_origin: (logical.x, logical.y),
+            only_window,
+        },
+        &mut ordered_windows,
+        &mut seen,
+    );
+    visible_icc_digests(
+        state,
+        VisibleIccQuery {
+            ordered_windows: &ordered_windows,
+            output_id,
+            multi_output: state.outputs.len() > 1,
+            src_origin: (logical.x, logical.y),
+            src_logical_size: [logical.width, logical.height],
+            only_window,
+        },
+    )
+}
+
+fn upload_compiled_icc_profile(
+    compositor: &mut kylver_gpu::SceneCompositor,
+    ctx: &VulkanHostContext,
+    digest: [u8; 32],
+    compiled: &kylver_core::hdr::icc::CompiledIccProfile,
+) {
+    use kylver_core::hdr::icc::IccTransform;
+    use kylver_gpu::{IccProfilePayload, IccProfileUpload};
+    let result = match compiled.transform() {
+        IccTransform::MatrixTrc(mt) => {
+            let bytes = mt.pack_trc_rgba16f_bytes();
+            compositor.upload_icc_profile(
+                ctx,
+                IccProfileUpload {
+                    digest,
+                    payload: IccProfilePayload::MatrixTrc {
+                        trc_len: kylver_gpu::ICC_TRC_TABLE_LEN,
+                        trc_rgba16f_bytes: &bytes,
+                    },
+                },
+            )
+        }
+        IccTransform::Lut3d(lut) => {
+            let bytes = lut.pack_3d_rgba16f_bytes();
+            compositor.upload_icc_profile(
+                ctx,
+                IccProfileUpload {
+                    digest,
+                    payload: IccProfilePayload::Lut3d {
+                        lut_size: lut.size() as u32,
+                        lut_rgba16f_bytes: &bytes,
+                    },
+                },
+            )
+        }
+    };
+    if let Err(err) = result {
+        tracing::warn!(%err, "failed to upload client ICC profile to GPU cache");
     }
 }

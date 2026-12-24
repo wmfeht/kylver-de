@@ -389,7 +389,7 @@ pub(super) const fn eotf_index(eotf: SdrEotfMode) -> usize {
     match eotf {
         SdrEotfMode::SrgbPiecewise => 0,
         SdrEotfMode::Gamma22 => 1,
-        SdrEotfMode::Gamma24 => 2,
+        SdrEotfMode::Gamma24 | SdrEotfMode::Bt1886 { .. } => 2,
         SdrEotfMode::Custom { .. } => 3,
     }
 }

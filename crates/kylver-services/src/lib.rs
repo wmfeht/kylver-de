@@ -15,6 +15,7 @@
 
 pub mod autostart;
 pub mod bluetooth;
+pub mod calibration;
 pub mod clipboard_history;
 pub mod clock;
 pub mod compositor;

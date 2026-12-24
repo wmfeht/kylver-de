@@ -9,14 +9,20 @@ use crate::backdrop_blur::{
     BlurColorTarget,
 };
 use crate::capture_readback::CAPTURE_BLIT_WGSL;
+use crate::compositor::hdr_uniforms::{COLOR_FLAG_CALIBRATED_SDR_LINEAR_BT2020, SDR_EOTF_BT1886};
 use crate::compositor::{
     ALPHA_MODE_PREMULTIPLIED_ELECTRICAL, ALPHA_MODE_STRAIGHT, COLOR_FLAG_OUTPUT_IS_SDR,
     HDR_OUTPUT_WGSL, HdrOutputEncodeParams, HdrOutputEncodePass, HdrOutputUniforms,
-    HdrQuadUniforms, OutputTargetEncoding, PhysicalRect, QuadColorUniforms, SCENE_HDR_WGSL,
-    ScenePipelineMode, readback_texture_rgb10a2, readback_texture_rgba_f32,
+    HdrQuadUniforms, INPUT_KIND_PQ, OutputTargetEncoding, PhysicalRect, QuadColorUniforms,
+    SCENE_HDR_WGSL, ScenePipelineMode, readback_texture_rgb10a2, readback_texture_rgba_f32,
 };
-use kylver_core::hdr::{bt2020_to_rec709_matrix, rec709_to_bt2020_matrix};
-use kylver_tokens::hdr::{DEFAULT_SDR_WHITE_NITS, SdrEotfMode, SdrToHdrConfig};
+use kylver_core::hdr::{
+    LuminanceRange, PQ_MAX_NITS, bt1886_k, bt2020_to_rec709_matrix, decode_bt1886_scalar,
+    identity_mat3, linear_to_pq, rec709_to_bt2020_matrix,
+};
+use kylver_tokens::hdr::{
+    DEFAULT_SDR_WHITE_NITS, HdrContentConfig, SdrEotfMode, SdrToHdrConfig, ToneMapOperator,
+};
 
 const BLUR_WGSL: &str = include_str!("../../shaders/blur.wgsl");
 const HDR_COMMON_WGSL: &str = include_str!("../../shaders/hdr_common.wgsl");
@@ -156,7 +162,7 @@ fn uniform_sizes_and_wgsl_uniform_layout_have_no_array_f32_4() {
     const {
         assert!(size_of::<QuadColorUniforms>() == 128);
         assert!(size_of::<HdrQuadUniforms>() == 256);
-        assert!(size_of::<HdrOutputUniforms>() == 112);
+        assert!(size_of::<HdrOutputUniforms>() == 192);
     }
     for (name, wgsl) in [
         ("hdr_common.wgsl", HDR_COMMON_WGSL),
@@ -655,4 +661,196 @@ fn hdr_scissored_transparent_clear_overwrites_damaged_pixels_to_zero() {
         [0.0, 0.0, 0.0, 0.0],
         "transparent scissored clear must overwrite damaged pixel to 0"
     );
+}
+
+pub(super) fn render_solid_f16_pixel(
+    ctx: &VulkanHostContext,
+    compositor: &mut SceneCompositor,
+    color: [f32; 4],
+    uniforms: QuadColorUniforms,
+) -> [f32; 4] {
+    let items = [SceneItem::SolidRect {
+        pose: WindowPose {
+            rect: Rect::new(0.0, 0.0, 2.0, 2.0),
+            ..WindowPose::default()
+        },
+        corner_radius_px: 0.0,
+        color,
+        clip_rect: None,
+        color_uniforms: Some(uniforms),
+    }];
+    let (out, _) = encode_scene_to_f16(
+        ctx,
+        compositor,
+        &unscaled((2, 2), [0.0; 4], &items),
+        &mut SceneResources::default(),
+    );
+    readback_texture_rgba_f32(ctx, &out, 2, 2).expect("f32")[0]
+}
+
+pub(super) fn sdr_u(eotf: SdrEotfMode) -> QuadColorUniforms {
+    let cfg = SdrToHdrConfig {
+        sdr_white_nits: DEFAULT_SDR_WHITE_NITS,
+        eotf,
+        ..SdrToHdrConfig::default()
+    };
+    QuadColorUniforms::from_sdr_config(&cfg, rec709_to_bt2020_matrix(), ALPHA_MODE_STRAIGHT)
+}
+
+#[test]
+fn explicit_srgb_and_bt1886_decode_differ_from_untagged_gamma22() {
+    let ctx = VulkanHostContext::new().expect("init VulkanHostContext");
+    let mut compositor = SceneCompositor::new(&ctx).expect("init SceneCompositor");
+    let v10 = 10.0 / 255.0;
+    let srgb_px = render_solid_f16_pixel(
+        &ctx,
+        &mut compositor,
+        [v10, v10, v10, 1.0],
+        sdr_u(SdrEotfMode::SrgbPiecewise),
+    );
+    let g22_px = render_solid_f16_pixel(
+        &ctx,
+        &mut compositor,
+        [v10, v10, v10, 1.0],
+        sdr_u(SdrEotfMode::Gamma22),
+    );
+    assert!(
+        srgb_px[0] > g22_px[0] * 3.0,
+        "srgb={srgb_px:?} g22={g22_px:?}"
+    );
+
+    let range = LuminanceRange {
+        min_nits: 0.5,
+        max_nits: 100.0,
+    };
+    let bt_u = sdr_u(SdrEotfMode::Bt1886 {
+        min_lum: range.min_nits,
+        max_lum: range.max_nits,
+    });
+    assert_eq!(bt_u.sdr_eotf_mode, SDR_EOTF_BT1886);
+    assert!((bt_u.params_c[3] - bt1886_k(range)).abs() < 1e-6);
+
+    let bt_black = render_solid_f16_pixel(&ctx, &mut compositor, [0.0, 0.0, 0.0, 1.0], bt_u);
+    let want_black = decode_bt1886_scalar(0.0, range) * DEFAULT_SDR_WHITE_NITS;
+    assert!(
+        (bt_black[0] - want_black).abs() < 0.05,
+        "bt1886 black={bt_black:?} want={want_black}"
+    );
+    let bt_mid = render_solid_f16_pixel(&ctx, &mut compositor, [0.5, 0.5, 0.5, 1.0], bt_u);
+    let want_mid = decode_bt1886_scalar(0.5, range) * DEFAULT_SDR_WHITE_NITS;
+    assert!(
+        (bt_mid[0] - want_mid).abs() < 0.5,
+        "bt1886 mid={bt_mid:?} want={want_mid}"
+    );
+
+    let bt_zero_u = sdr_u(SdrEotfMode::Bt1886 {
+        min_lum: 0.0,
+        max_lum: 100.0,
+    });
+    let g24_mid = render_solid_f16_pixel(
+        &ctx,
+        &mut compositor,
+        [0.5, 0.5, 0.5, 1.0],
+        sdr_u(SdrEotfMode::Gamma24),
+    );
+    let bt_zero_mid =
+        render_solid_f16_pixel(&ctx, &mut compositor, [0.5, 0.5, 0.5, 1.0], bt_zero_u);
+    assert!((bt_zero_mid[0] - g24_mid[0]).abs() < 1e-2);
+}
+
+#[test]
+fn step_b4_denominator_guard_and_maxrgb_midtone_gamma_preserve_hue() {
+    let ctx = VulkanHostContext::new().expect("init VulkanHostContext");
+    let mut compositor = SceneCompositor::new(&ctx).expect("init SceneCompositor");
+    let target_peak = 1000.0;
+    let target_peak_pq = linear_to_pq(target_peak / PQ_MAX_NITS);
+
+    let clamped_cfg = HdrContentConfig {
+        tone_map: ToneMapOperator::Passthrough,
+        black_level_offset: -5.0,
+        ..HdrContentConfig::default()
+    };
+    let clamped_u = QuadColorUniforms::from_hdr_config(
+        INPUT_KIND_PQ,
+        &clamped_cfg,
+        identity_mat3(),
+        target_peak,
+        target_peak,
+        ALPHA_MODE_STRAIGHT,
+    );
+    assert!((clamped_u.params_b[0] - (-0.5 * target_peak_pq)).abs() < 1e-5);
+
+    let mut raw_u = clamped_u;
+    raw_u.params_b[0] = -target_peak_pq;
+    let pq_500 = linear_to_pq(500.0 / PQ_MAX_NITS);
+    let guarded_px =
+        render_solid_f16_pixel(&ctx, &mut compositor, [pq_500, pq_500, pq_500, 1.0], raw_u);
+    assert!(guarded_px.iter().all(|c| c.is_finite() && *c >= 0.0));
+
+    let gamma_cfg = HdrContentConfig {
+        tone_map: ToneMapOperator::Passthrough,
+        midtone_gamma: 1.6,
+        ..HdrContentConfig::default()
+    };
+    let gamma_u = QuadColorUniforms::from_hdr_config(
+        INPUT_KIND_PQ,
+        &gamma_cfg,
+        identity_mat3(),
+        4000.0,
+        target_peak,
+        ALPHA_MODE_STRAIGHT,
+    );
+    let straddle = [
+        linear_to_pq(2000.0 / PQ_MAX_NITS),
+        linear_to_pq(600.0 / PQ_MAX_NITS),
+        linear_to_pq(200.0 / PQ_MAX_NITS),
+        1.0,
+    ];
+    let px = render_solid_f16_pixel(&ctx, &mut compositor, straddle, gamma_u);
+    assert!((px[0] - 2000.0).abs() < 20.0);
+    assert!((px[1] - 600.0).abs() < 10.0);
+    assert!((px[2] - 200.0).abs() < 5.0);
+}
+
+#[test]
+fn calibrated_sdr_linear_bt2020_skips_rec709_and_oetf_tail() {
+    let ctx = VulkanHostContext::new().expect("init VulkanHostContext");
+    let mut compositor = SceneCompositor::new(&ctx).expect("init SceneCompositor");
+    let [r0, r1, r2] = QuadColorUniforms::mat3_to_rows(identity_mat3());
+
+    let mut path_a = sdr_u(SdrEotfMode::Gamma22)
+        .with_output_is_sdr(true, DEFAULT_SDR_WHITE_NITS)
+        .with_calibrated_sdr_linear_bt2020(true);
+    assert_eq!(
+        path_a.color_flags & COLOR_FLAG_CALIBRATED_SDR_LINEAR_BT2020,
+        COLOR_FLAG_CALIBRATED_SDR_LINEAR_BT2020
+    );
+    path_a.primaries_row0 = r0;
+    path_a.primaries_row1 = r1;
+    path_a.primaries_row2 = r2;
+    let red_a = render_solid_f16_pixel(&ctx, &mut compositor, [1.0, 0.0, 0.0, 1.0], path_a);
+    assert!((red_a[0] - 1.0).abs() < 1e-3 && red_a[1].abs() < 1e-3 && red_a[2].abs() < 1e-3);
+    let mid_a = render_solid_f16_pixel(&ctx, &mut compositor, [0.5, 0.5, 0.5, 1.0], path_a);
+    assert!(
+        (mid_a[0] - 0.5_f32.powf(2.2)).abs() < 1e-2,
+        "must remain linear, got {mid_a:?}"
+    );
+
+    let pq_cfg = HdrContentConfig {
+        tone_map: ToneMapOperator::Passthrough,
+        ..HdrContentConfig::default()
+    };
+    let path_b = QuadColorUniforms::from_hdr_config(
+        INPUT_KIND_PQ,
+        &pq_cfg,
+        identity_mat3(),
+        203.0,
+        203.0,
+        ALPHA_MODE_STRAIGHT,
+    )
+    .with_output_is_sdr(true, DEFAULT_SDR_WHITE_NITS)
+    .with_calibrated_sdr_linear_bt2020(true);
+    let pq_white = linear_to_pq(DEFAULT_SDR_WHITE_NITS / PQ_MAX_NITS);
+    let red_b = render_solid_f16_pixel(&ctx, &mut compositor, [pq_white, 0.0, 0.0, 1.0], path_b);
+    assert!((red_b[0] - 1.0).abs() < 1e-2 && red_b[1].abs() < 1e-3 && red_b[2].abs() < 1e-3);
 }

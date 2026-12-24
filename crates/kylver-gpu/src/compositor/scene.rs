@@ -93,6 +93,7 @@ pub struct SceneQuad {
     /// Optional per-quad HDR/color-management uniforms (selects `scene_hdr.wgsl` when `Some` on
     /// SDR outputs or overrides default desktop-chrome parameters on `Rgba16Float` targets).
     pub color_uniforms: Option<QuadColorUniforms>,
+    pub icc_digest: Option<[u8; 32]>,
 }
 
 impl SceneQuad {
@@ -113,6 +114,7 @@ impl SceneQuad {
                 screen_space_uv: false,
             },
             color_uniforms: None,
+            icc_digest: None,
         }
     }
 
