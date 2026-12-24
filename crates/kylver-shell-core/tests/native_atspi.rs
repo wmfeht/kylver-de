@@ -13,7 +13,7 @@ use kylver_shell_core::a11y::NativeA11yBridge;
 use rune::{Cx, El, el};
 use tempfile::TempDir;
 use tokio::time::{sleep, timeout};
-use zbus::fdo::DBusProxy;
+use zbus::fdo::{DBusProxy, Error as FdoError};
 use zbus::proxy::{Builder as ProxyBuilder, CacheProperties};
 use zbus::zvariant::OwnedObjectPath;
 use zbus::{Connection, Proxy};
@@ -333,6 +333,29 @@ async fn proxy_for<'a>(
         .await
 }
 
+fn is_missing_property_error(err: &zbus::Error) -> bool {
+    match err {
+        zbus::Error::InterfaceNotFound => true,
+        zbus::Error::FDO(fdo) => matches!(
+            fdo.as_ref(),
+            FdoError::UnknownProperty(_) | FdoError::UnknownInterface(_)
+        ),
+        _ => false,
+    }
+}
+
+async fn get_optional_property<T>(proxy: &Proxy<'_>, name: &str) -> zbus::Result<Option<T>>
+where
+    T: TryFrom<zbus::zvariant::OwnedValue>,
+    T::Error: Into<zbus::Error>,
+{
+    match proxy.get_property(name).await {
+        Ok(value) => Ok(Some(value)),
+        Err(err) if is_missing_property_error(&err) => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
 async fn assert_password_redacted(conn: &Connection, password: &NodeInfo) -> zbus::Result<()> {
     let accessible = proxy_for(conn, password, ACCESSIBLE_IFACE).await?;
     let name: String = accessible.get_property("Name").await?;
@@ -351,16 +374,15 @@ async fn assert_password_redacted(conn: &Connection, password: &NodeInfo) -> zbu
     }
     if interfaces.iter().any(|i| i == VALUE_IFACE) {
         let value_proxy = proxy_for(conn, password, VALUE_IFACE).await?;
-        let text: String = value_proxy.get_property("Text").await.unwrap_or_default();
-        let current: f64 = value_proxy
-            .get_property("CurrentValue")
-            .await
-            .unwrap_or_default();
-        assert!(!text.contains(SECRET_TOKEN), "secret leaked in Value.Text");
-        assert!(
-            current.is_nan() || current == 0.0,
-            "unexpected password value: {current}"
-        );
+        if let Some(text) = get_optional_property::<String>(&value_proxy, "Text").await? {
+            assert!(!text.contains(SECRET_TOKEN), "secret leaked in Value.Text");
+        }
+        if let Some(current) = get_optional_property::<f64>(&value_proxy, "CurrentValue").await? {
+            assert!(
+                current.is_nan() || current == 0.0,
+                "unexpected password value: {current}"
+            );
+        }
     }
     assert!(
         !interfaces.iter().any(|i| i == ACTION_IFACE),
@@ -468,12 +490,14 @@ fn native_atspi_handles_unavailable_bus_without_blocking_or_panicking() {
     if std::env::var(CHILD_ENV).is_ok() {
         return;
     }
+    let tmp = TempDir::new().expect("tempdir");
     let exe = std::env::current_exe().expect("current_exe");
     let mut child = Guard(
         Command::new(exe)
             .args(["--exact", TEST_NAME, "--nocapture"])
             .env_remove("WAYLAND_DISPLAY")
             .env_remove("WAYLAND_SOCKET")
+            .env("XDG_RUNTIME_DIR", tmp.path())
             .env(CHILD_ENV, "unavailable")
             .env(
                 "DBUS_SESSION_BUS_ADDRESS",
