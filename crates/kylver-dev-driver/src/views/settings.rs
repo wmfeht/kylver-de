@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
 use kylver_settings::{
-    APP_ID, InMemorySettingsHost, SettingsState, dispatch_pointer_button, parse_page_target,
-    reconcile_post_frame_recording, view,
+    APP_ID, InMemorySettingsHost, KylverSettingsHost, SettingsState, dispatch_pointer_button,
+    parse_page_target, reconcile_post_frame_recording, view,
 };
 use kylver_shell_core::CpuPanelRuntime;
 use rune::{Pick, PointerButton};
@@ -25,7 +25,6 @@ pub(crate) struct SettingsSnapshot {
 pub(crate) struct SettingsView {
     host: Arc<InMemorySettingsHost>,
     runtime: SettingsRuntime,
-    theme: String,
     size: (f32, f32),
     scale: f32,
 }
@@ -41,13 +40,16 @@ impl SettingsView {
         let parsed = parse_page_target(target_str)
             .with_context(|| format!("invalid display target `{target_str}`"))?;
         let host = Arc::new(InMemorySettingsHost::new());
+        if let Some(preset) = theme {
+            host.set_theme_preset(preset)
+                .map_err(|err| anyhow::anyhow!("failed to apply theme `{preset}`: {err}"))?;
+        }
         let state = SettingsState::new(host.clone(), parsed);
         let mut runtime = CpuPanelRuntime::new(APP_ID, state, view, size, scale)?;
         runtime.set_keyboard_focus(true);
         let mut view = Self {
             host,
             runtime,
-            theme: theme.unwrap_or("kylver").to_owned(),
             size,
             scale,
         };
@@ -134,7 +136,12 @@ impl SettingsView {
     }
 
     pub(crate) fn theme_preset(&self) -> String {
-        self.theme.clone()
+        self.runtime
+            .runtime()
+            .state
+            .theme_snapshot
+            .active_preset
+            .clone()
     }
 
     pub(crate) fn viewport_size(&self) -> (f32, f32) {
@@ -205,4 +212,21 @@ pub(super) fn check() -> Result<Value> {
         "monitor_commands": monitor,
         "hdr_commands": hdr,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_applies_requested_theme_preset_and_rejects_unknown_theme() {
+        let view = SettingsView::open(None, Some("nord"), (1440., 900.), 1.)
+            .expect("settings view with nord preset");
+        assert_eq!(view.theme_preset(), "nord");
+        assert_eq!(
+            view.runtime().runtime().state.theme_snapshot.tokens.name,
+            "nord"
+        );
+        assert!(SettingsView::open(None, Some("nonexistent-theme"), (1440., 900.), 1.).is_err());
+    }
 }

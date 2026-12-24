@@ -70,9 +70,16 @@ enum Request {
 
 type Route<'a> = dyn FnMut(Request) -> Result<Value> + 'a;
 
+struct ExecState {
+    bindings: Bindings,
+    closing: Vec<String>,
+}
+
 fn run_steps(run: &Run, mut route: impl FnMut(Request) -> Result<Value>) -> Result<()> {
-    let mut bindings = Bindings::default();
-    let mut closing = Vec::new();
+    let mut state = ExecState {
+        bindings: Bindings::default(),
+        closing: Vec::new(),
+    };
     let mut failures = Vec::new();
     for (index, step) in run.steps.iter().enumerate() {
         let line = index + 2;
@@ -80,7 +87,7 @@ fn run_steps(run: &Run, mut route: impl FnMut(Request) -> Result<Value>) -> Resu
         if !failures.is_empty() && !assertion {
             break;
         }
-        if let Err(error) = dispatch(&mut route, &mut bindings, &mut closing, line, step) {
+        if let Err(error) = dispatch(&mut route, &mut state, line, step) {
             failures.push(format!("{}:{line} {error:#}", run.name()));
             if !assertion {
                 break;
@@ -99,27 +106,23 @@ fn snapshot(route: &mut Route<'_>, deadline: Option<Instant>) -> Result<Scene> {
     ))?)?)
 }
 
-fn dispatch(
-    route: &mut Route<'_>,
-    bindings: &mut Bindings,
-    closing: &mut Vec<String>,
-    line: usize,
-    step: &Step,
-) -> Result<()> {
+fn dispatch(route: &mut Route<'_>, state: &mut ExecState, line: usize, step: &Step) -> Result<()> {
     match step {
         Step::Remember { remember, alias } => {
-            bindings.remember(&snapshot(route, None)?, remember, alias)
+            state
+                .bindings
+                .remember(&snapshot(route, None)?, remember, alias)
         }
         Step::Window { window } => {
-            let target = bindings.get(&window.target)?;
+            let target = state.bindings.get(&window.target)?;
             let mut args = serde_json::to_value(&window.action)?;
             args["window"] = json!(target);
             if let WindowAction::MoveOutput { output } = &window.action {
-                args["output"] = json!(bindings.get(output)?);
+                args["output"] = json!(state.bindings.get(output)?);
             }
             manage(route, Operation::WindowManage, line, args)?;
             if matches!(window.action, WindowAction::Close {}) {
-                closing.push(target.to_owned());
+                state.closing.push(target.to_owned());
             }
             Ok(())
         }
@@ -129,18 +132,19 @@ fn dispatch(
             | DesktopAction::SetLayout { output, .. }
             | DesktopAction::CycleLayout { output } = desktop
             {
-                args["output"] = json!(bindings.get(output)?);
+                args["output"] = json!(state.bindings.get(output)?);
             }
             manage(route, Operation::DesktopManage, line, args)
         }
         Step::Fault { fault } => route(Request::Hotplug(fault.hotplug_output)).map(|_| ()),
         Step::Settle { settle } => {
-            settle_scene(route, closing, settle.timeout_ms)?;
-            closing.clear();
+            settle_scene(route, &state.closing, settle.timeout_ms)?;
+            state.closing.clear();
             Ok(())
         }
         Step::Expect { expect, message } => {
-            let result = snapshot(route, None).and_then(|scene| scene.matches(expect, bindings));
+            let result =
+                snapshot(route, None).and_then(|scene| scene.matches(expect, &state.bindings));
             ensure!(
                 result.with_context(|| message.clone())?,
                 "{message} (expected {})",

@@ -264,13 +264,17 @@ fn check_filter(filter: &str) -> Result<()> {
 }
 
 impl WindowCheck {
-    fn validate(&self) -> Result<()> {
-        let properties = self.focused.is_some()
+    fn has_properties(&self) -> bool {
+        self.focused.is_some()
             || self.floating.is_some()
             || self.stashed.is_some()
             || self.bounds_match.is_some()
             || self.workspace.is_some()
-            || self.output.is_some();
+            || self.output.is_some()
+    }
+
+    fn validate(&self) -> Result<()> {
+        let properties = self.has_properties();
         ensure!(
             properties || self.absent.is_some(),
             "empty window predicate"
@@ -283,34 +287,20 @@ impl WindowCheck {
             self.focused != Some(true) || self.stashed != Some(true),
             "stashed windows cannot be focused"
         );
-        if let Some(workspace) = self.workspace {
-            check_workspace(workspace)?;
-        }
-        Ok(())
+        self.workspace.map_or(Ok(()), check_workspace)
     }
 }
 
 impl OutputCheck {
-    fn validate(&self) -> Result<()> {
-        let properties = self.layout.is_some()
+    fn has_properties(&self) -> bool {
+        self.layout.is_some()
             || self.workspace.is_some()
             || self.scale_120.is_some()
             || self.transform.is_some()
-            || self.bounds_logical.is_some();
-        ensure!(
-            properties || self.absent.is_some(),
-            "empty output predicate"
-        );
-        ensure!(
-            !properties || self.absent != Some(true),
-            "absent output has no properties"
-        );
-        if let Some(layout) = &self.layout {
-            check_layout(layout)?;
-        }
-        if let Some(workspace) = self.workspace {
-            check_workspace(workspace)?;
-        }
+            || self.bounds_logical.is_some()
+    }
+
+    fn validate_geometry(&self) -> Result<()> {
         if let Some(scale) = self.scale_120 {
             ensure!((60..=480).contains(&scale), "invalid output scale");
         }
@@ -321,5 +311,20 @@ impl OutputCheck {
             ensure!(width > 0 && height > 0, "invalid output bounds");
         }
         Ok(())
+    }
+
+    fn validate(&self) -> Result<()> {
+        let properties = self.has_properties();
+        ensure!(
+            properties || self.absent.is_some(),
+            "empty output predicate"
+        );
+        ensure!(
+            !properties || self.absent != Some(true),
+            "absent output has no properties"
+        );
+        self.layout.as_deref().map_or(Ok(()), check_layout)?;
+        self.workspace.map_or(Ok(()), check_workspace)?;
+        self.validate_geometry()
     }
 }

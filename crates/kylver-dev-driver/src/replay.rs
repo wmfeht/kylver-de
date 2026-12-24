@@ -74,11 +74,36 @@ impl Replay {
 
     fn matches_launcher(&self, check: &LauncherCheck) -> Result<bool> {
         let state = self.desktop.launcher_snapshot()?;
-        Ok(check.pins.is_none_or(|p| state.pins == p)
+        Ok(self.launcher_layout_matches(check, &state)
+            && self.launcher_selection_matches(check, &state))
+    }
+
+    fn launcher_layout_matches(
+        &self,
+        check: &LauncherCheck,
+        state: &crate::views::launcher::LauncherSnapshot,
+    ) -> bool {
+        check.pins.is_none_or(|p| state.pins == p)
             && check.rows.is_none_or(|r| state.rows == r)
             && check
                 .selected_index
                 .is_none_or(|i| state.selected_index == i)
+            && check
+                .selected_window
+                .is_none_or(|w| state.selected_window == Some(w))
+            && check
+                .removed_window
+                .is_none_or(|w| state.removed_window == Some(w))
+    }
+
+    fn launcher_selection_matches(
+        &self,
+        check: &LauncherCheck,
+        state: &crate::views::launcher::LauncherSnapshot,
+    ) -> bool {
+        check
+            .focused_window
+            .is_none_or(|w| state.focused_windows == [w])
             && check
                 .selection_preserved
                 .is_none_or(|v| state.selection_preserved == v)
@@ -87,7 +112,7 @@ impl Replay {
                 .is_none_or(|v| state.focus_emitted_selected == v)
             && check
                 .removed_not_focused
-                .is_none_or(|v| state.removed_not_focused == v))
+                .is_none_or(|v| state.removed_not_focused == v)
     }
 
     fn matches_settings(&self, check: &SettingsCheck) -> Result<bool> {
@@ -212,7 +237,12 @@ fn execute_in(run: &Run, root: &Path) -> Result<()> {
             if !failures.is_empty() {
                 dir.push(format!("line-{line}"));
             }
-            if let Err(bundle) = replay.failure(&dir, run, line, &reason) {
+            let ctx = failure::FailureContext {
+                run,
+                line,
+                reason: &reason,
+            };
+            if let Err(bundle) = replay.failure(&dir, &ctx) {
                 anyhow::bail!("{reason} (failure bundle: {bundle:#})");
             }
             failures.push(reason);

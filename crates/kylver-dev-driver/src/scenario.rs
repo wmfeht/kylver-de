@@ -344,7 +344,13 @@ fn validate(step: &Step, view: &View, aliases: &mut HashMap<String, AliasKind>) 
                 );
             }
         }
-        Step::Key { key } => options::validate_key(key)?,
+        Step::Key { key } => {
+            ensure!(
+                matches!(view, View::Launcher { .. } | View::Modal { .. }),
+                "key input requires launcher or modal view"
+            );
+            options::validate_key(key)?;
+        }
         Step::Activate { activate } => {
             ensure!(view.is_bar(), "device activation requires bar view");
             ensure!(activate.action == "set_muted", "unsupported action");
@@ -380,6 +386,11 @@ fn check_object_options(
             obj.get(key).is_none_or(|v| !v.is_null()),
             "null {label}`{key}` option"
         );
+    }
+    if let Some(view) = obj.get("view").and_then(serde_json::Value::as_object) {
+        for (field, val) in view {
+            ensure!(!val.is_null(), "null {label}`view.{field}` option");
+        }
     }
     Ok(())
 }

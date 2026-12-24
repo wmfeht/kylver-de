@@ -96,15 +96,80 @@ fn validates_theme_launcher_pins_and_view_options_before_launch() {
         r#"{"version":1,"scenario":"t","host":"offline","fixture":"rich","view":{"kind":"launcher","pins":"grid"},"launcher_pins":"list"}"#,
         r#"{"version":1,"scenario":"t","host":"offline","fixture":"rich","view":{"kind":"settings","target":"not-a-page"}}"#,
         r#"{"version":1,"scenario":"t","host":"offline","fixture":"rich","view":{"kind":"modal","id":"kylver.polkit"}}"#,
+        r#"{"version":1,"scenario":"t","host":"offline","fixture":"rich","view":{"kind":"modal","id":"KYLVER.POLKIT"}}"#,
+        r#"{"version":1,"scenario":"t","host":"offline","fixture":"rich","view":{"kind":"modal","id":" kylver.polkit "}}"#,
         r#"{"version":1,"scenario":"t","host":"offline","fixture":"rich","view":{"kind":"modal","id":"kylver.portal-picker"}}"#,
+        r#"{"version":1,"scenario":"t","host":"offline","fixture":"rich","view":{"kind":"modal","id":"Kylver.Portal-Picker"}}"#,
         r#"{"version":1,"scenario":"t","host":"offline","fixture":"rich","view":{"kind":"modal","id":"kylver.agent-consent"}}"#,
+        r#"{"version":1,"scenario":"t","host":"offline","fixture":"rich","view":{"kind":"modal","id":"KYLVER.AGENT-CONSENT"}}"#,
         r#"{"version":1,"scenario":"t","host":"offline","fixture":"rich","view":{"kind":"modal","id":"../bad"}}"#,
+        r#"{"version":1,"scenario":"t","host":"offline","fixture":"rich","view":{"kind":"launcher","pins":null}}"#,
+        r#"{"version":1,"scenario":"t","host":"offline","fixture":"rich","view":{"kind":"settings","target":null}}"#,
+        r#"{"version":1,"scenario":"t","host":"offline","fixture":"rich","view":{"kind":"modal","id":null}}"#,
+        r#"{"version":1,"scenario":"t","host":"offline","fixture":"rich","variants":[{"id":"v","view":{"kind":"launcher","pins":null}}]}"#,
+        r#"{"version":1,"scenario":"t","host":"offline","fixture":"rich","launcher_pins":"grid"}"#,
+        r#"{"version":1,"scenario":"t","host":"offline","fixture":"rich","view":{"kind":"bar"},"launcher_pins":"list"}"#,
+        r#"{"version":1,"scenario":"t","host":"offline","fixture":"rich","view":{"kind":"settings"},"launcher_pins":"grid"}"#,
+        r#"{"version":1,"scenario":"t","host":"offline","fixture":"rich","view":{"kind":"modal","id":"kylver.emojis"},"launcher_pins":"list"}"#,
         r#"{"version":1,"scenario":"t","host":"offline","fixture":"rich","view":null}"#,
         r#"{"version":1,"scenario":"t","host":"offline","fixture":"rich","variants":[{"id":"v","theme":"nope"}]}"#,
     ] {
         let doc = format!("{bad_header}\n{{\"tick\":{{\"ms\":16}}}}");
         assert!(parse(&doc).is_err(), "accepted {bad_header}");
     }
+
+    for protected in [
+        "kylver.polkit",
+        "KYLVER.POLKIT",
+        "Kylver.Portal-Picker",
+        "KYLVER.AGENT-CONSENT",
+        " kylver.polkit ",
+    ] {
+        assert!(!is_ordinary_modal_id(protected), "accepted {protected}");
+        let err = validate_view(
+            &View::Modal {
+                id: protected.into(),
+            },
+            None,
+        )
+        .expect_err("protected modal");
+        assert!(err.to_string().contains("protected modal"), "{err}");
+    }
+}
+
+#[test]
+fn restricts_key_steps_to_launcher_and_modal_views() {
+    for view_json in [
+        r#""view":{"kind":"launcher"}"#,
+        r#""view":{"kind":"modal","id":"kylver.emojis"}"#,
+    ] {
+        let doc = format!(
+            r#"{{"version":1,"scenario":"keys","host":"offline","fixture":"rich",{view_json}}}
+{{"key":{{"key":"Enter"}}}}"#
+        );
+        parse(&doc).expect("key allowed on interactive view");
+    }
+
+    for view_json in [r#""view":{"kind":"bar"}"#, r#""view":{"kind":"settings"}"#] {
+        let doc = format!(
+            r#"{{"version":1,"scenario":"keys","host":"offline","fixture":"rich",{view_json}}}
+{{"key":{{"key":"Enter"}}}}"#
+        );
+        assert!(parse(&doc).is_err(), "accepted key on {view_json}");
+    }
+    let default_bar = r#"{"version":1,"scenario":"keys","host":"offline","fixture":"rich"}
+{"key":{"key":"Enter"}}"#;
+    assert!(parse(default_bar).is_err(), "accepted key on default bar");
+}
+
+#[test]
+fn validates_concrete_launcher_window_checks() {
+    let ok = r#"{"version":1,"scenario":"lw","host":"offline","fixture":"rich","view":{"kind":"launcher"}}
+{"expect":{"launcher":{"selected_window":103,"removed_window":102,"focused_window":103}},"message":"window ids"}"#;
+    parse(ok).expect("valid launcher window checks");
+    let empty = r#"{"version":1,"scenario":"lw","host":"offline","fixture":"rich","view":{"kind":"launcher"}}
+{"expect":{"launcher":{}},"message":"empty"}"#;
+    assert!(parse(empty).is_err(), "accepted empty launcher check");
 }
 
 #[test]

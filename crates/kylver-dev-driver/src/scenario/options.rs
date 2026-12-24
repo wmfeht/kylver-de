@@ -107,11 +107,38 @@ pub struct LauncherCheck {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub selected_index: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub selected_window: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub removed_window: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub focused_window: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub selection_preserved: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub focus_emitted_selected: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub removed_not_focused: Option<bool>,
+}
+
+impl LauncherCheck {
+    fn has_layout_check(&self) -> bool {
+        self.pins.is_some()
+            || self.rows.is_some()
+            || self.selected_index.is_some()
+            || self.selected_window.is_some()
+            || self.removed_window.is_some()
+    }
+
+    fn has_selection_check(&self) -> bool {
+        self.focused_window.is_some()
+            || self.selection_preserved.is_some()
+            || self.focus_emitted_selected.is_some()
+            || self.removed_not_focused.is_some()
+    }
+
+    fn has_any(&self) -> bool {
+        self.has_layout_check() || self.has_selection_check()
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -140,10 +167,17 @@ pub fn validate_theme(name: &str) -> Result<()> {
     Ok(())
 }
 
+fn is_protected_modal_id(id: &str) -> bool {
+    let trimmed = id.trim();
+    PROTECTED_MODALS
+        .iter()
+        .any(|protected| trimmed.eq_ignore_ascii_case(protected))
+}
+
 pub fn is_ordinary_modal_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 80
-        && !PROTECTED_MODALS.contains(&id)
+        && !is_protected_modal_id(id)
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
@@ -161,6 +195,10 @@ pub fn validate_settings_target(target: &str) -> Result<()> {
 }
 
 pub fn validate_view(view: &View, launcher_pins: Option<LauncherPins>) -> Result<()> {
+    ensure!(
+        launcher_pins.is_none() || view.is_launcher(),
+        "launcher_pins requires launcher view"
+    );
     match view {
         View::Bar => Ok(()),
         View::Launcher { pins } => {
@@ -178,7 +216,7 @@ pub fn validate_view(view: &View, launcher_pins: Option<LauncherPins>) -> Result
         }
         View::Modal { id } => {
             ensure!(
-                !PROTECTED_MODALS.contains(&id.as_str()),
+                !is_protected_modal_id(id),
                 "protected modal `{id}` cannot be opened in driver views"
             );
             ensure!(is_ordinary_modal_id(id), "invalid modal id `{id}`");
@@ -218,15 +256,7 @@ pub fn validate_launcher_check(view: &View, check: &LauncherCheck) -> Result<()>
         view.is_launcher(),
         "launcher predicate requires launcher view"
     );
-    ensure!(
-        check.pins.is_some()
-            || check.rows.is_some()
-            || check.selected_index.is_some()
-            || check.selection_preserved.is_some()
-            || check.focus_emitted_selected.is_some()
-            || check.removed_not_focused.is_some(),
-        "empty launcher predicate"
-    );
+    ensure!(check.has_any(), "empty launcher predicate");
     Ok(())
 }
 

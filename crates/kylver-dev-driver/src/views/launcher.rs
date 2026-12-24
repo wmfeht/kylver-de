@@ -43,6 +43,9 @@ pub(crate) struct LauncherSnapshot {
     pub(crate) pins: LauncherPins,
     pub(crate) rows: usize,
     pub(crate) selected_index: usize,
+    pub(crate) selected_window: Option<u64>,
+    pub(crate) removed_window: Option<u64>,
+    pub(crate) focused_windows: Vec<u64>,
     pub(crate) selection_preserved: bool,
     pub(crate) focus_emitted_selected: bool,
     pub(crate) removed_not_focused: bool,
@@ -179,8 +182,15 @@ impl LauncherView {
         let selected_idx = self.panel.cpu_runtime().runtime().state.search_selected;
         ensure!(selected_idx > 0, "no preceding search result to remove");
         let selected = self.window(selected_idx)?;
+        if let Some(old) = self.target_window {
+            ensure!(
+                old == selected,
+                "selection drifted from window {old} to {selected} before removal"
+            );
+        } else {
+            self.target_window = Some(selected);
+        }
         let removed = self.window(selected_idx - 1)?;
-        self.target_window = Some(selected);
         self.removed_window = Some(removed);
         self.compositor.windows.retain(|w| w.id != removed);
         self.hub.update_compositor_snapshot(self.compositor.clone());
@@ -217,6 +227,9 @@ impl LauncherView {
             pins: self.pins,
             rows: state.search_rows.len(),
             selected_index: state.search_selected,
+            selected_window: current,
+            removed_window: self.removed_window,
+            focused_windows: self.focused_windows.clone(),
             selection_preserved,
             focus_emitted_selected,
             removed_not_focused,
@@ -425,4 +438,30 @@ pub(super) fn check() -> Result<Value> {
     launcher.refresh()?;
     launcher.check_rows(remaining, 0)?;
     launcher.confirm(removed, expected)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remove_preceding_result_rejects_drifted_target_window() {
+        let cfg = ViewConfig {
+            fixture: FixtureProfile::Rich,
+            theme: None,
+            size: SIZE,
+            scale: 1.,
+        };
+        let mut launcher = LauncherView::open(LauncherPins::List, cfg).expect("open launcher");
+        for ch in "fjord".chars() {
+            launcher.key(Key::Text(ch.to_string())).expect("type query");
+        }
+        launcher.key(Key::Down).expect("move to second row");
+        let selected = launcher.selected_window().expect("selected window");
+        launcher.target_window = Some(selected + 999);
+        let err = launcher
+            .remove_preceding_result()
+            .expect_err("drifted target must fail");
+        assert!(err.to_string().contains("selection drifted"), "{err}");
+    }
 }

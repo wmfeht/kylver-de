@@ -30,6 +30,7 @@ pub(crate) struct ModalView {
     panel: ComponentPanelDriver,
     size: (f32, f32),
     scale: f32,
+    now_ms: u64,
 }
 
 fn find_modal(mgr: &ExtensionManager, requested: &str) -> Result<(String, kylver_luau::ModalSpec)> {
@@ -157,6 +158,7 @@ impl ModalView {
             panel,
             size: cfg.size,
             scale: cfg.scale,
+            now_ms: 0,
         };
         view.step(0, 16)?;
         Ok(view)
@@ -172,7 +174,8 @@ impl ModalView {
     }
 
     pub(crate) fn step(&mut self, now_ms: u64, elapsed_ms: u64) -> Result<()> {
-        self.bridge.advance_virtual_timers(now_ms);
+        self.now_ms = self.now_ms.max(now_ms);
+        self.bridge.advance_virtual_timers(self.now_ms);
         self.drain_effects();
         let open = self.active_modal.is_open();
         self.panel.set_visible(open);
@@ -196,7 +199,8 @@ impl ModalView {
 
     pub(crate) fn send_key(&mut self, event: KeyEvent) -> Result<()> {
         self.panel.on_key(event, true, false, &self.dispatcher);
-        self.step(0, 16)
+        let next = self.now_ms.saturating_add(16);
+        self.step(next, 16)
     }
 
     pub(crate) fn surface(&self) -> String {
@@ -233,5 +237,33 @@ impl ModalView {
             "open": self.is_open(),
             "exclusive": self.keyboard_exclusive(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kylver_shell_harness::fixtures::FixtureProfile;
+    use rune::{Key, Mods};
+
+    #[test]
+    fn send_key_advances_clock_from_current_now_ms() {
+        let cfg = ViewConfig {
+            fixture: FixtureProfile::Rich,
+            theme: None,
+            size: (1440., 900.),
+            scale: 1.,
+        };
+        let mut view = ModalView::open("kylver.emojis", cfg).expect("open emojis modal");
+        view.step(500, 16).expect("advance to 500ms");
+        assert_eq!(view.now_ms, 500);
+        view.send_key(KeyEvent {
+            key: Key::Down,
+            mods: Mods::default(),
+        })
+        .expect("send key");
+        assert_eq!(view.now_ms, 516);
+        view.step(100, 16).expect("older now_ms does not regress");
+        assert_eq!(view.now_ms, 516);
     }
 }

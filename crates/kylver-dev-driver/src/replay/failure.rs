@@ -16,6 +16,12 @@ fn save_png(dir: &Path, name: &str, pixels: &RgbaImage) -> Result<()> {
     Ok(())
 }
 
+pub(super) struct FailureContext<'a> {
+    pub(super) run: &'a Run,
+    pub(super) line: usize,
+    pub(super) reason: &'a str,
+}
+
 impl Replay {
     fn crop(&self, pixels: &RgbaImage, target: Option<ElementInfo>) -> [u32; 4] {
         let elements = match target {
@@ -50,7 +56,8 @@ impl Replay {
         [left, top, right - left, bottom - top]
     }
 
-    pub(super) fn failure(&self, dir: &Path, run: &Run, line: usize, reason: &str) -> Result<()> {
+    pub(super) fn failure(&self, dir: &Path, ctx: &FailureContext<'_>) -> Result<()> {
+        let FailureContext { run, line, reason } = *ctx;
         std::fs::create_dir_all(dir)?;
         let mut actual = self.desktop.observation();
         let step = &run.steps[line - 2];

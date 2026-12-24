@@ -447,7 +447,7 @@ impl Host {
             Self::Launcher(view) => view.send_key(event),
             Self::Modal(view) => view.send_key(event),
             Self::Panels(_) => {
-                bail!("key input is only supported on launcher, settings, and modal views")
+                bail!("key input is only supported on launcher and modal views")
             }
             Self::Settings(_) => bail!("key input is not yet wired for settings view"),
         }

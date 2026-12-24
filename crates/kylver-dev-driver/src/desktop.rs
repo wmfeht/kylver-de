@@ -174,17 +174,10 @@ impl Desktop {
     }
 
     pub(crate) fn hover_offset(&mut self, selector: &Selector, offset: [f32; 2]) -> Result<()> {
-        ensure!(
-            self.surface() == selector.within.surface,
-            "control surface mismatch"
-        );
-        let key = match &selector.key {
-            Some(key) => key.clone(),
-            None => self
-                .find(selector)?
-                .and_then(|el| el.key)
-                .context("control not found for hover")?,
-        };
+        let el = self
+            .find(selector)?
+            .context("control not found for hover")?;
+        let key = el.key.context("unkeyed control for hover")?;
         let (x, y) = self.host.find_position(&key)?;
         let target = self.host.hit_target();
         self.host.pointer_move(target, x + offset[0], y + offset[1]);
