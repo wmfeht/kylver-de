@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 
 mod decisions;
-mod decisions_config;
 mod readiness;
 mod sandbox;
 mod session;
@@ -21,7 +20,7 @@ use kylver_protocol::automation::{
 use kylver_protocol::ipc::{bind_listener, verify_peer_uid};
 use serde_json::Value;
 
-use kylver_broker::journal;
+use kylver_broker::{decisions_config, journal};
 use session::Session;
 
 const MAX_CLIENTS: usize = 16;
