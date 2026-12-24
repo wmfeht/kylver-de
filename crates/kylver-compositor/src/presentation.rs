@@ -10,6 +10,13 @@ mod async_flip;
 mod content_type;
 mod contents;
 pub use contents::FrameContents;
+mod evidence;
+pub use evidence::{
+    CorrelationError, DrmVBlankSample, EvidenceContentRef, EvidenceTarget,
+    MAX_OUTPUT_EVIDENCE_HISTORY, OutcomeStrengthRejection, OutputPresentationEvidence,
+    PixelEvidenceOrigin, PresentationEvidenceTracker, PresentationKind, drm_vblank_seq_after,
+    drm_vblank_seq_at_least, validate_outcome_strength, validate_pixel_evidence,
+};
 mod tearing;
 mod timing;
 mod visibility;
@@ -371,6 +378,7 @@ pub fn submit_drm_async_page_flip(
 #[cfg(test)]
 mod tests {
     mod drm;
+    mod evidence;
     mod wayland;
 
     use smithay::reexports::drm::{

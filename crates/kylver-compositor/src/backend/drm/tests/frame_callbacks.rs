@@ -513,3 +513,70 @@ fn drm_frame_receipts_keep_output_content_and_vblank_together() {
     assert!(state.last_output_frame(slow).is_none());
     assert_eq!(state.last_output_vblank(fast), Some(sample(11)));
 }
+
+#[test]
+fn drm_presentation_evidence_tracks_outputs_independently_across_wraparound() {
+    use crate::presentation::{CorrelationError, DrmVBlankSample, EvidenceTarget, FrameContents};
+    use kylver_core::WindowId;
+    use kylver_gpu::PanelId;
+    use kylver_protocol::automation::OutcomeStrength;
+    use std::time::Duration;
+
+    let (_display, mut state, slow, fast) = create_two_output_capture_state();
+    state.max_outcome_strength = Some(OutcomeStrength::Presented);
+    let max_u32 = u64::from(u32::MAX);
+    let hw = |seq, ms| DrmVBlankSample::hardware(seq, Duration::from_millis(ms));
+    let make = |p, p_seq, w, w_seq| {
+        let mut c = FrameContents::default();
+        c.record_panel_seq(PanelId(p), p_seq);
+        c.record_window_commit(WindowId(w), w_seq);
+        c
+    };
+    let (mut pending, mut current) = (None, None);
+    let empty = super::super::session_events::take_pending_vblank_frame(
+        &mut pending,
+        &mut current,
+        fast,
+        hw(42, 16),
+    );
+    assert!(
+        empty.feedbacks.is_none() && empty.contents.is_none() && empty.evidence.is_none(),
+        "empty pending_frame must produce no evidence"
+    );
+    assert!(current.is_none());
+    let recorded = [
+        (fast, max_u32, 16, (1, 10, 100, 4)),
+        (slow, 2, 33, (2, 3, 200, 8)),
+        (fast, 0, 32, (1, 11, 100, 5)),
+    ];
+    for (out, seq, ms, (p, ps, w, ws)) in recorded {
+        assert!(
+            state
+                .record_drm_presentation(out, hw(seq, ms), make(p, ps, w, ws))
+                .is_some()
+        );
+    }
+    let ceiling = state.max_outcome_strength;
+    let ev = state.presentation_evidence();
+    let panel = EvidenceTarget::panel(fast, PanelId(1), 11);
+    let win = EvidenceTarget::window(slow, WindowId(200), 9);
+    let wrapped_ok = ev.correlate_since_vblank(ceiling, max_u32, panel).is_ok();
+    let slow_miss = ev
+        .correlate_latest(ceiling, OutcomeStrength::Presented, win)
+        .err();
+    state.clear_output_vblank(slow);
+    let miss = Some(CorrelationError::MissingWindow {
+        window_id: WindowId(200),
+        surface_commit: 9,
+    });
+    let ev = state.presentation_evidence();
+    assert_eq!(
+        (
+            wrapped_ok,
+            slow_miss,
+            ev.latest(slow).is_none(),
+            ev.latest(fast).is_some()
+        ),
+        (true, miss, true, true)
+    );
+}

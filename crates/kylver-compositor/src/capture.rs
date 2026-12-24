@@ -59,7 +59,9 @@ mod status;
 mod wgpu_readback;
 
 pub use frozen::FrozenCapturePhase;
-pub(crate) use headless::synthetic_rgba_frame;
+#[cfg(test)]
+pub(crate) use headless::{is_headless_placeholder_rgba, synthetic_capture_origin};
+pub(crate) use headless::{reject_headless_placeholder_evidence, synthetic_rgba_frame};
 use recording::{CaptureEnvironment, RecordingRequest};
 pub use region::resolve_target_region;
 pub(crate) use region::{
