@@ -14,25 +14,31 @@ use super::audio::{Edit, NOT_DEFAULT_ERROR, UNKNOWN_DEVICE_ERROR};
 use super::panels::guard_panel_call;
 use super::service_observation::ObservationBlocker;
 #[cfg(test)]
+use super::settings::SettingsFutureError;
+#[cfg(test)]
 use super::transport::HostTransport;
 #[cfg(test)]
 use super::{HostRuntime, MountedPanel};
 
-const SESSION_POWER_ACTIONS: &[&str] = &[
+const SESSION_POWER_TOKENS: &[&str] = &[
     "quit",
     "logout",
-    "log-out",
-    "log_out",
     "suspend",
+    "hibernate",
     "poweroff",
-    "power-off",
-    "power_off",
     "shutdown",
-    "shut-down",
-    "shut_down",
     "reboot",
-    "lock",
+    "lockscreen",
 ];
+
+const SESSION_POWER_PAIRS: &[(&str, &str)] = &[
+    ("log", "out"),
+    ("power", "off"),
+    ("shut", "down"),
+    ("lock", "screen"),
+];
+
+const BENIGN_LOCK_PREFIXES: &[&str] = &["caps", "num", "scroll"];
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SemanticActionError {
@@ -101,7 +107,7 @@ pub struct AudioMuteRequest {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AudioMuteOutcome {
     pub device_id: u32,
-    pub muted: bool,
+    pub muted: Option<bool>,
     pub status: Status,
     pub volume_pct: Option<u16>,
 }
@@ -172,13 +178,28 @@ pub struct ControlActionOutcome {
     pub status: Status,
 }
 
+fn is_lock_power_token(prev: Option<&str>, token: &str) -> bool {
+    token == "lock" && !prev.is_some_and(|prefix| BENIGN_LOCK_PREFIXES.contains(&prefix))
+}
+
 #[must_use]
 pub fn is_session_power_action(action: &str) -> bool {
     let normalized = action.trim().to_ascii_lowercase();
-    let tail = normalized
-        .rsplit_once(['.', ':', '/'])
-        .map_or(normalized.as_str(), |(_, part)| part);
-    SESSION_POWER_ACTIONS.contains(&tail) || SESSION_POWER_ACTIONS.contains(&normalized.as_str())
+    let tokens: Vec<&str> = normalized
+        .split(|ch: char| matches!(ch, '.' | ':' | '/' | '-' | '_') || ch.is_whitespace())
+        .filter(|part| !part.is_empty())
+        .collect();
+    tokens.iter().enumerate().any(|(idx, &token)| {
+        let prev = idx.checked_sub(1).map(|i| tokens[i]);
+        SESSION_POWER_TOKENS.contains(&token)
+            || is_lock_power_token(prev, token)
+            || prev.is_some_and(|p| SESSION_POWER_PAIRS.contains(&(p, token)))
+    })
+}
+
+fn is_blocked_control(control: &VerifiedControl) -> bool {
+    is_session_power_action(&control.key)
+        || control.name.as_deref().is_some_and(is_session_power_action)
 }
 
 pub fn reject_session_power_action(action: &str) -> Result<(), SemanticActionError> {
@@ -250,13 +271,15 @@ fn map_audio_error(err: String) -> SemanticActionError {
     SemanticActionError::new(code, err)
 }
 
-fn device_volume_pct(snapshot: &PipeWireSnapshot, device_id: u32) -> Option<u16> {
+fn device_state(snapshot: &PipeWireSnapshot, device_id: u32) -> (Option<bool>, Option<u16>) {
     snapshot
         .sinks
         .iter()
         .chain(snapshot.sources.iter())
         .find(|device| device.id == device_id)
-        .map(|device| device.volume_pct)
+        .map_or((None, None), |device| {
+            (Some(device.muted), Some(device.volume_pct))
+        })
 }
 
 #[cfg(test)]
@@ -277,16 +300,13 @@ pub async fn deliver_audio_mute(
     let edit = Edit::for_mute(request.device_id, request.muted, request.still_default);
     let raw_status = edit.deliver(service).await.map_err(map_audio_error)?;
     let snapshot = service.snapshot();
+    let (muted, volume_pct) = device_state(&snapshot, request.device_id);
     Ok(AudioMuteOutcome {
         device_id: request.device_id,
-        muted: request.muted,
+        muted,
         status: audio_status(raw_status),
-        volume_pct: device_volume_pct(&snapshot, request.device_id),
+        volume_pct,
     })
-}
-
-fn is_checkable(control: &VerifiedControl) -> bool {
-    control.toggled.is_some() || matches!(control.role, Role::CheckBox | Role::Switch)
 }
 
 fn is_selectable(control: &VerifiedControl) -> bool {
@@ -301,6 +321,28 @@ fn is_selectable(control: &VerifiedControl) -> bool {
         )
 }
 
+fn validate_range_metadata(control: &VerifiedControl) -> Result<(), ErrorCode> {
+    if [
+        control.numeric_value,
+        control.min_numeric_value,
+        control.max_numeric_value,
+    ]
+    .into_iter()
+    .flatten()
+    .any(|value| !value.is_finite())
+    {
+        return Err(ErrorCode::InvalidArgument);
+    }
+    if control
+        .min_numeric_value
+        .zip(control.max_numeric_value)
+        .is_some_and(|(min, max)| min > max)
+    {
+        return Err(ErrorCode::InvalidArgument);
+    }
+    Ok(())
+}
+
 fn decide_set_value(
     control: &VerifiedControl,
     value: f64,
@@ -311,6 +353,7 @@ fn decide_set_value(
     if !control.supports_set_value {
         return Err(ErrorCode::Unsupported);
     }
+    validate_range_metadata(control)?;
     if control.min_numeric_value.is_some_and(|min| value < min)
         || control.max_numeric_value.is_some_and(|max| value > max)
     {
@@ -334,6 +377,7 @@ fn decide_step(
     if !supported {
         return Err(ErrorCode::Unsupported);
     }
+    validate_range_metadata(control)?;
     let at_bound = if increment {
         control
             .numeric_value
@@ -360,7 +404,7 @@ pub fn decide_control_action(
     control: &VerifiedControl,
     action: &ControlAction,
 ) -> Result<Option<(Action, Option<ActionData>)>, ErrorCode> {
-    if is_session_power_action(&control.key) {
+    if is_blocked_control(control) {
         return Err(ErrorCode::Denied);
     }
     match *action {
@@ -370,15 +414,12 @@ pub fn decide_control_action(
             .ok_or(ErrorCode::Unsupported),
         ControlAction::Reveal => Ok(Some((Action::ScrollIntoView, None))),
         ControlAction::SetChecked(desired) => {
-            if !is_checkable(control) {
-                return Err(ErrorCode::Unsupported);
-            }
-            let already = match control.toggled {
-                Some(Toggled::True) => desired,
-                Some(Toggled::False) => !desired,
-                _ => false,
+            let current = match control.toggled {
+                Some(Toggled::True) => true,
+                Some(Toggled::False) => false,
+                Some(Toggled::Mixed) | None => return Err(ErrorCode::Unsupported),
             };
-            if already {
+            if current == desired {
                 return Ok(None);
             }
             control
@@ -473,8 +514,15 @@ impl<T: HostTransport> HostRuntime<T> {
         service: &PipeWireService,
         request: AudioMuteRequest,
     ) -> Result<AudioMuteOutcome, SemanticActionError> {
-        self.block_on_settings_future("audio-set-muted", deliver_audio_mute(service, request))
-            .map_err(|err| SemanticActionError::new(ErrorCode::Timeout, err))?
+        self.block_on_settings_future_typed("audio-set-muted", deliver_audio_mute(service, request))
+            .map_err(|err| match err {
+                SettingsFutureError::Timeout(msg) => {
+                    SemanticActionError::new(ErrorCode::Timeout, msg)
+                }
+                SettingsFutureError::Panic(msg) => {
+                    SemanticActionError::new(ErrorCode::Internal, msg)
+                }
+            })?
     }
 
     fn finish_audio_outcome(
@@ -495,21 +543,23 @@ impl<T: HostTransport> HostRuntime<T> {
         let edit = Edit::for_mute(request.device_id, request.muted, request.still_default);
         let mut snapshot = service.snapshot();
         if !edit.apply(&mut snapshot).map_err(map_audio_error)? {
+            let (muted, volume_pct) = device_state(&snapshot, request.device_id);
             return Ok(AudioMuteOutcome {
                 device_id: request.device_id,
-                muted: request.muted,
+                muted,
                 status: Status::Unchanged,
-                volume_pct: device_volume_pct(&snapshot, request.device_id),
+                volume_pct,
             });
         }
         service.set_snapshot(snapshot);
         let verified = service.snapshot();
         let status = confirm_offline_mute(&verified, request);
+        let (muted, volume_pct) = device_state(&verified, request.device_id);
         Ok(AudioMuteOutcome {
             device_id: request.device_id,
-            muted: request.muted,
+            muted,
             status,
-            volume_pct: device_volume_pct(&verified, request.device_id),
+            volume_pct,
         })
     }
 

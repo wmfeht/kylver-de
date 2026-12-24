@@ -6,14 +6,15 @@ use std::rc::Rc;
 use kylver_protocol::automation::command::Desired;
 use kylver_protocol::automation::{Capability, ErrorCode, Status};
 use kylver_protocol::ipc::broker::panel::PanelTree;
-use rune::rune_a11y::NodeId;
+use rune::rune_a11y::{NodeId, Role, Toggled};
 
 use super::super::*;
 use crate::host::semantic_actions::{
-    ActionAuthority, ControlAction, PanelControlRequest, is_session_power_action,
+    ActionAuthority, ControlAction, PanelControlRequest, decide_control_action,
+    is_session_power_action,
 };
 use crate::panel_runtime::{
-    ComponentPanelDriver, ControlTarget, CpuPanelRuntime, PanelObservation,
+    ComponentPanelDriver, ControlTarget, CpuPanelRuntime, PanelObservation, VerifiedControl,
 };
 use crate::surface::{ComponentHost, ShellComponent, SurfaceContext};
 
@@ -374,6 +375,23 @@ fn rune_control_actions_reject_stale_revision_frame_surface_and_node() {
     assert_eq!(model.borrow().clicks, 0);
 }
 
+fn sample_verified_control(key: &str, name: &str, role: Role) -> VerifiedControl {
+    VerifiedControl {
+        key: key.to_owned(),
+        name: Some(name.to_owned()),
+        role,
+        toggled: None,
+        selected: None,
+        numeric_value: None,
+        min_numeric_value: None,
+        max_numeric_value: None,
+        supports_click: true,
+        supports_set_value: false,
+        supports_increment: false,
+        supports_decrement: false,
+    }
+}
+
 #[test]
 fn rune_control_actions_reject_every_session_power_action() {
     let model = Rc::new(RefCell::new(ControlsModel::default()));
@@ -391,22 +409,170 @@ fn rune_control_actions_reject_every_session_power_action() {
     for name in [
         "quit",
         "logout",
+        "logout-btn",
+        "log-out",
+        "log_out",
         "suspend",
+        "hibernate",
         "poweroff",
+        "power-off",
+        "power_off",
+        "power-off-button",
         "reboot",
+        "desktop_reboot",
         "lock",
+        "lock-screen",
+        "lock_screen",
+        "lockscreen",
         "QUIT",
         "session.logout",
+        "session.shutdown.confirm",
         "power.reboot",
         "desktop.lock",
         "shutdown",
         "shut-down",
+        "shut_down",
     ] {
         assert!(is_session_power_action(name), "must match {name}");
         assert_eq!(
             ControlAction::parse(name, None).expect_err("refused").code,
             ErrorCode::Denied
         );
+    }
+}
+
+#[test]
+fn session_power_filter_allows_benign_labels_and_blocks_power_label_on_generic_key() {
+    for benign in [
+        "Clock",
+        "clock",
+        "Caps Lock",
+        "caps-lock",
+        "caps_lock",
+        "num-lock",
+        "num_lock",
+        "scroll-lock",
+        "scroll_lock",
+        "Unlock",
+        "block",
+        "padlock",
+    ] {
+        assert!(!is_session_power_action(benign), "must not match {benign}");
+        let control = sample_verified_control(benign, benign, Role::Button);
+        assert!(
+            decide_control_action(&control, &ControlAction::Click).is_ok(),
+            "benign control {benign} must be allowed"
+        );
+    }
+
+    let disguised_power = sample_verified_control("menu-item-3", "Log Out", Role::Button);
+    assert_eq!(
+        decide_control_action(&disguised_power, &ControlAction::Click),
+        Err(ErrorCode::Denied)
+    );
+
+    let (mut host, records) = new_test_host(DisplayCutouts::empty());
+    let clicks = Rc::new(RefCell::new(0u32));
+    let mut spec = SurfaceSpec::launcher("launcher");
+    spec.initially_visible = true;
+    let panel = RunePanelComponent::new(spec, Rc::clone(&clicks), |state, _| {
+        let cb = Rc::clone(state);
+        el().w(120.0).h(40.0).child(
+            el().key("menu-item-3")
+                .role("button")
+                .label("Log Out")
+                .w(80.0)
+                .h(28.0)
+                .on_press(move |_: &mut Rc<RefCell<u32>>| *cb.borrow_mut() += 1),
+        )
+    })
+    .expect("disguised panel");
+    host.mount_panel(Box::new(panel), None).expect("mount");
+    let tree = observe_panel(&mut host, &records);
+    let req = control_request(target_for(&tree, "Log Out"), ControlAction::Click);
+    assert_eq!(
+        host.dispatch_panel_control_action(CONTROL_AUTH, &req)
+            .expect_err("label power denied")
+            .code,
+        ErrorCode::Denied
+    );
+    assert_eq!(*clicks.borrow(), 0);
+}
+
+#[test]
+fn set_checked_rejects_unknown_or_mixed_toggle_state() {
+    for role in [Role::CheckBox, Role::Switch] {
+        for toggled in [None, Some(Toggled::Mixed)] {
+            let control = VerifiedControl {
+                toggled,
+                ..sample_verified_control("setting-toggle", "Setting", role)
+            };
+            for desired in [true, false] {
+                assert_eq!(
+                    decide_control_action(&control, &ControlAction::SetChecked(desired)),
+                    Err(ErrorCode::Unsupported),
+                    "role={role:?} toggled={toggled:?} desired={desired}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn range_actions_fail_closed_on_non_finite_or_inverted_bounds() {
+    let base = VerifiedControl {
+        numeric_value: Some(50.0),
+        min_numeric_value: Some(0.0),
+        max_numeric_value: Some(100.0),
+        supports_click: false,
+        supports_set_value: true,
+        supports_increment: true,
+        supports_decrement: true,
+        ..sample_verified_control("level-slider", "Level", Role::Slider)
+    };
+    let bad_controls = [
+        VerifiedControl {
+            numeric_value: Some(f64::NAN),
+            ..base.clone()
+        },
+        VerifiedControl {
+            numeric_value: Some(f64::INFINITY),
+            ..base.clone()
+        },
+        VerifiedControl {
+            min_numeric_value: Some(f64::NEG_INFINITY),
+            ..base.clone()
+        },
+        VerifiedControl {
+            min_numeric_value: Some(f64::NAN),
+            ..base.clone()
+        },
+        VerifiedControl {
+            max_numeric_value: Some(f64::INFINITY),
+            ..base.clone()
+        },
+        VerifiedControl {
+            max_numeric_value: Some(f64::NAN),
+            ..base.clone()
+        },
+        VerifiedControl {
+            min_numeric_value: Some(100.0),
+            max_numeric_value: Some(0.0),
+            ..base
+        },
+    ];
+    for control in &bad_controls {
+        for action in [
+            ControlAction::SetValue(50.0),
+            ControlAction::Increment,
+            ControlAction::Decrement,
+        ] {
+            assert_eq!(
+                decide_control_action(control, &action),
+                Err(ErrorCode::InvalidArgument),
+                "action={action:?} control={control:?}"
+            );
+        }
     }
 }
 

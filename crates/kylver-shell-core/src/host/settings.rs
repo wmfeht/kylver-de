@@ -10,6 +10,19 @@ use kylver_services::pipewire::{VOLUME_MAX, VOLUME_MIN};
 use super::transport::HostTransport;
 use super::{CommandResult, HostRuntime, SETTINGS_IPC_TIMEOUT};
 
+pub(super) enum SettingsFutureError {
+    Timeout(String),
+    Panic(String),
+}
+
+impl SettingsFutureError {
+    fn into_message(self) -> String {
+        match self {
+            Self::Timeout(msg) | Self::Panic(msg) => msg,
+        }
+    }
+}
+
 pub(super) fn parse_bool_arg(raw: Option<&str>) -> Option<bool> {
     match raw?.trim().to_ascii_lowercase().as_str() {
         "true" | "1" | "yes" | "on" => Some(true),
@@ -198,6 +211,19 @@ impl<T: HostTransport> HostRuntime<T> {
         F: Future<Output = R> + Send,
         R: Send,
     {
+        self.block_on_settings_future_typed(op_name, fut)
+            .map_err(SettingsFutureError::into_message)
+    }
+
+    pub(super) fn block_on_settings_future_typed<F, R>(
+        &self,
+        op_name: &str,
+        fut: F,
+    ) -> Result<R, SettingsFutureError>
+    where
+        F: Future<Output = R> + Send,
+        R: Send,
+    {
         let handle = self.hub.runtime_handle();
         let timeout = SETTINGS_IPC_TIMEOUT;
         let outcome = if tokio::runtime::Handle::try_current().is_ok() {
@@ -218,11 +244,13 @@ impl<T: HostTransport> HostRuntime<T> {
         };
         match outcome {
             Ok(Ok(val)) => Ok(val),
-            Ok(Err(_elapsed)) => Err(format!(
+            Ok(Err(_elapsed)) => Err(SettingsFutureError::Timeout(format!(
                 "{op_name} timed out after {}ms",
                 timeout.as_millis()
-            )),
-            Err(_) => Err(format!("{op_name} panicked while executing")),
+            ))),
+            Err(_) => Err(SettingsFutureError::Panic(format!(
+                "{op_name} panicked while executing"
+            ))),
         }
     }
 }

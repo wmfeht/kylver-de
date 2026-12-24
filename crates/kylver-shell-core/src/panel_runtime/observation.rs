@@ -24,6 +24,7 @@ pub struct ControlTarget {
 #[derive(Clone, Debug, PartialEq)]
 pub struct VerifiedControl {
     pub key: String,
+    pub name: Option<String>,
     pub role: Role,
     pub toggled: Option<Toggled>,
     pub selected: Option<bool>,
@@ -257,11 +258,13 @@ impl PanelObservation {
     }
 }
 
+fn is_secure_node<S: 'static>(rune: &rune::Runtime<S>, id: NodeId) -> bool {
+    rune.element_path(owner(id))
+        .is_none_or(|(path, _)| rune.element_is_secure(path))
+}
+
 fn is_sensitive_node<S: 'static>(rune: &rune::Runtime<S>, id: NodeId, node: &Node) -> bool {
-    projection::is_input(node.role())
-        || rune
-            .element_path(owner(id))
-            .is_none_or(|(path, _)| rune.element_is_secure(path))
+    projection::is_input(node.role()) || is_secure_node(rune, id)
 }
 
 struct TargetSearch<'a, S: 'static> {
@@ -290,13 +293,13 @@ impl<S: 'static> TargetSearch<'_, S> {
     }
 
     fn next_state(&self, state: VisitState, node: &Node) -> VisitState {
-        let sensitive =
-            state.sensitive || (state.depth != 0 && is_sensitive_node(self.rune, state.node, node));
+        let node_sensitive = projection::is_input(node.role())
+            || (state.depth != 0 && is_secure_node(self.rune, state.node));
         VisitState {
             node: state.node,
             depth: state.depth,
             hidden: state.hidden || node.is_hidden(),
-            sensitive,
+            sensitive: state.sensitive || node_sensitive,
         }
     }
 
@@ -334,9 +337,10 @@ impl<S: 'static> TargetSearch<'_, S> {
     }
 }
 
-fn build_verified_control(node: &Node, key: &str) -> VerifiedControl {
+fn build_verified_control(node: &Node, key: &str, name: Option<&str>) -> VerifiedControl {
     VerifiedControl {
         key: key.to_owned(),
+        name: name.map(str::to_owned),
         role: node.role(),
         toggled: node.toggled(),
         selected: node.is_selected(),
@@ -386,5 +390,9 @@ fn verify_live_control<S: 'static>(
         return Err(ErrorCode::StaleTarget);
     }
     let key = live_node.author_id().ok_or(ErrorCode::Unsupported)?;
-    Ok(build_verified_control(live_node, key))
+    Ok(build_verified_control(
+        live_node,
+        key,
+        panel_node.name.as_deref(),
+    ))
 }

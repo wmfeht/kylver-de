@@ -4,13 +4,13 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use kylver_protocol::automation::NameStatus;
+use kylver_protocol::automation::{ControlState, NameStatus};
 use kylver_protocol::ipc::broker::panel::{MAX_DEPTH, MAX_NAME_BYTES, MAX_NODES};
 use kylver_services::ServiceHub;
 use rune::rune_a11y::{Action, Affine, Node, NodeId, Rect, Role, TreeInfo, TreeUpdate};
 use rune::{Cx, El, el};
 
-use super::projection::project;
+use super::projection::{project, stable_states_match};
 use crate::{
     BarEdge, ComponentHost, ComponentPanelDriver, PanelDriver, RunePanelComponent, ShellComponent,
     ShellDispatcher, SurfaceContext, SurfaceSpec,
@@ -271,5 +271,56 @@ fn panel_observation_redacts_keyed_text_and_search_wrappers() {
             .filter_map(|node| node.name.as_deref())
             .collect::<Vec<_>>(),
         ["public"]
+    );
+}
+
+#[test]
+fn stable_states_match_rejects_state_transitions() {
+    for state in [
+        ControlState::Disabled,
+        ControlState::Checked,
+        ControlState::Selected,
+        ControlState::Expanded,
+    ] {
+        assert!(stable_states_match(&[], &[]));
+        assert!(stable_states_match(&[state], &[state]));
+        assert!(!stable_states_match(&[], &[state]), "added {state:?}");
+        assert!(!stable_states_match(&[state], &[]), "removed {state:?}");
+    }
+}
+
+#[test]
+fn verify_rejects_root_input_role_at_depth_zero() {
+    let runtime = crate::panel_runtime::CpuPanelRuntime::new(
+        "root-input",
+        (),
+        |_, _| el().w(160.0).h(28.0),
+        (160.0, 28.0),
+        1.0,
+    )
+    .expect("runtime");
+    let root = NodeId(1);
+    let child = NodeId(2);
+    let mut root_node = Node::new(Role::TextInput);
+    root_node.set_children(vec![child]);
+    let nodes = [(root, root_node), (child, Node::new(Role::Button))]
+        .into_iter()
+        .collect();
+    let search = super::TargetSearch {
+        rune: runtime.runtime(),
+        nodes: &nodes,
+        target: child,
+    };
+    let result = search.visit(super::VisitState {
+        node: root,
+        depth: 0,
+        hidden: false,
+        sensitive: false,
+    });
+    assert_eq!(
+        result,
+        Some(Err(
+            kylver_protocol::automation::ErrorCode::ProtectedSurface
+        ))
     );
 }

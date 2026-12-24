@@ -107,15 +107,15 @@ fn audio_set_muted_preserves_68_percent_and_repeat_is_unchanged() {
         .expect("mute applied");
     assert_eq!(
         (mute.status, mute.muted, mute.volume_pct),
-        (Status::Applied, true, Some(68))
+        (Status::Applied, Some(true), Some(68))
     );
 
     let repeat = host
         .dispatch_audio_set_muted_with_service(&service, AUDIO_AUTH, mute_req(42, true, true))
         .expect("repeat unchanged");
     assert_eq!(
-        (repeat.status, repeat.volume_pct),
-        (Status::Unchanged, Some(68))
+        (repeat.status, repeat.muted, repeat.volume_pct),
+        (Status::Unchanged, Some(true), Some(68))
     );
     let log = std::fs::read_to_string(dir.path().join("writes")).expect("write log");
     assert_eq!(log.lines().count(), 1);
@@ -126,7 +126,7 @@ fn audio_set_muted_preserves_68_percent_and_repeat_is_unchanged() {
         .expect("unmute applied");
     assert_eq!(
         (unmute.status, unmute.muted, unmute.volume_pct),
-        (Status::Applied, false, Some(68))
+        (Status::Applied, Some(false), Some(68))
     );
     let log = std::fs::read_to_string(dir.path().join("writes")).expect("write log");
     assert_eq!(log.lines().count(), 2);
@@ -182,8 +182,8 @@ fn audio_set_muted_never_reports_applied_when_service_update_is_suppressed() {
         .dispatch_audio_set_muted_with_service(&service, AUDIO_AUTH, mute_req(42, true, true))
         .expect("suppressed update accepted");
     assert_eq!(
-        (outcome.status, outcome.volume_pct),
-        (Status::Accepted, Some(68))
+        (outcome.status, outcome.muted, outcome.volume_pct),
+        (Status::Accepted, Some(false), Some(68))
     );
 }
 
