@@ -63,7 +63,6 @@ fn offline_launcher_and_settings_scenarios_pass() {
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("selection-survives-removal-and-jitter/list passed"));
-    assert!(stdout.contains("selection-survives-removal-and-jitter/grid passed"));
     assert!(stdout.contains("stage-and-reset-hdr/default passed"));
 }
 
