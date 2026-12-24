@@ -228,8 +228,17 @@ mod tests {
             &[],
             &AtSpiSnapshot::unavailable(),
         );
-        assert!(empty.windows.is_empty());
-        assert!(empty.compositor_ready && !empty.atspi_bus && !empty.atspi_registry);
+        assert_eq!(
+            (
+                empty.windows.is_empty(),
+                empty.granted.is_empty(),
+                empty.delivery_modes.is_empty(),
+                empty.compositor_ready,
+                empty.atspi_bus,
+                empty.atspi_registry,
+            ),
+            (true, true, true, true, false, false)
+        );
 
         let (granted, snapshot) = coverage_fixture();
         let report = report_with_windows(
@@ -241,7 +250,18 @@ mod tests {
             &granted,
             &snapshot,
         );
-        assert!(report.atspi_bus && report.atspi_registry && report.granted.is_empty());
+        assert_eq!(
+            (
+                report.atspi_bus,
+                report.atspi_registry,
+                report.granted.is_empty(),
+                report.delivery_modes.is_empty(),
+                report.private_exports,
+                report.foreground_input,
+                report.physical_abort,
+            ),
+            (true, true, true, true, false, false, false)
+        );
         let summary: Vec<_> = report
             .windows
             .iter()

@@ -464,3 +464,205 @@ fn unsafe_app_id_and_sensitive_fields_are_never_emitted() {
         assert!(!json.contains(forbidden), "leaked {forbidden}");
     }
 }
+
+#[test]
+fn mismatched_app_id_reports_no_matching_window() {
+    let bounds = [0.0, 0.0, 400.0, 300.0];
+    let win = with_app(granted("w-app", 1100, bounds), "org.example.Expected");
+    let tree = with_atspi_app(
+        atspi_window(
+            (":1.110", "/win/other"),
+            1100,
+            Some(bounds),
+            vec![btn("/win/other/btn", [10.0, 10.0, 50.0, 20.0])],
+        ),
+        "org.example.Other",
+    );
+
+    let results = classify_windows(&[win], &AtSpiSnapshot::available(vec![tree]));
+    assert_unmarkable(
+        &results[0],
+        Coverage::Unreachable,
+        BindingReason::NoMatchingWindow,
+    );
+}
+
+#[test]
+fn non_finite_floats_in_frame_offset_and_control_bounds_fail_closed() {
+    let bounds = [0.0, 0.0, 400.0, 300.0];
+    let nan_frame = granted("w-nan-frame", 1200, [f64::NAN, 0.0, 400.0, 300.0]);
+    let inf_frame = granted("w-inf-frame", 1201, [0.0, f64::INFINITY, 400.0, 300.0]);
+    let nan_offset = with_offset(granted("w-nan-off", 1202, bounds), [f64::NAN, 0.0]);
+    let inf_offset = with_offset(granted("w-inf-off", 1203, bounds), [0.0, f64::INFINITY]);
+    let nan_ctrl = granted("w-nan-ctrl", 1204, bounds);
+    let inf_ctrl = granted("w-inf-ctrl", 1205, bounds);
+    let snapshot = AtSpiSnapshot::available(vec![
+        atspi_window(
+            (":1.124", "/win/nan-ctrl"),
+            1204,
+            Some(bounds),
+            vec![btn("/win/nan-ctrl/btn", [f64::NAN, 10.0, 40.0, 20.0])],
+        ),
+        atspi_window(
+            (":1.125", "/win/inf-ctrl"),
+            1205,
+            Some(bounds),
+            vec![btn("/win/inf-ctrl/btn", [10.0, f64::INFINITY, 40.0, 20.0])],
+        ),
+    ]);
+
+    let results = classify_windows(
+        &[
+            nan_frame, inf_frame, nan_offset, inf_offset, nan_ctrl, inf_ctrl,
+        ],
+        &snapshot,
+    );
+    for item in &results {
+        assert_unmarkable(item, Coverage::Ambiguous, BindingReason::InvalidGeometry);
+    }
+}
+
+#[test]
+fn actionable_controls_all_filtered_by_invalid_or_out_of_bounds_geometry_are_ambiguous() {
+    let bounds = [0.0, 0.0, 400.0, 300.0];
+    let win = granted("w-filtered", 1300, bounds);
+    let tree = atspi_window(
+        (":1.130", "/win/filtered"),
+        1300,
+        Some(bounds),
+        vec![
+            control("/win/filtered/none", "push button", true, None),
+            btn("/win/filtered/oob", [500.0, 10.0, 50.0, 20.0]),
+            btn("/win/filtered/zero", [10.0, 10.0, 0.0, 20.0]),
+        ],
+    );
+
+    let results = classify_windows(&[win], &AtSpiSnapshot::available(vec![tree]));
+    assert_unmarkable(
+        &results[0],
+        Coverage::Ambiguous,
+        BindingReason::InvalidGeometry,
+    );
+}
+
+#[test]
+fn geometry_tolerance_boundary_and_negative_monitor_coordinates() {
+    let within = with_offset(
+        granted("w-within", 1400, [-1920.0, -240.0, 1280.0, 720.0]),
+        [10.0, 20.0],
+    );
+    let beyond = with_offset(
+        granted("w-beyond", 1401, [-1920.0, -240.0, 1280.0, 720.0]),
+        [10.0, 20.0],
+    );
+    let snapshot = AtSpiSnapshot::available(vec![
+        atspi_window(
+            (":1.140", "/win/within"),
+            1400,
+            Some([12.0, 18.0, 1278.0, 722.0]),
+            vec![btn("/win/within/btn", [20.0, 30.0, 100.0, 32.0])],
+        ),
+        atspi_window(
+            (":1.141", "/win/beyond"),
+            1401,
+            Some([12.01, 20.0, 1280.0, 720.0]),
+            vec![btn("/win/beyond/btn", [20.0, 30.0, 100.0, 32.0])],
+        ),
+    ]);
+
+    let results = classify_windows(&[within, beyond], &snapshot);
+    assert_complete_at(&results[0], "/win/within");
+    assert_eq!(
+        results[0].controls[0].bounds_logical,
+        [-1910.0, -230.0, 100.0, 32.0]
+    );
+    assert_unmarkable(
+        &results[1],
+        Coverage::Ambiguous,
+        BindingReason::InvalidGeometry,
+    );
+}
+
+#[test]
+fn unmeasured_same_pid_sibling_prevents_complete_binding() {
+    let bounds = [0.0, 0.0, 800.0, 600.0];
+    let missing_sibling = granted("w-missing-sib", 1500, bounds);
+    let nan_sibling = granted("w-nan-sib", 1501, bounds);
+    let snapshot = AtSpiSnapshot::available(vec![
+        atspi_window(
+            (":1.150", "/win/measured"),
+            1500,
+            Some(bounds),
+            vec![btn("/win/measured/btn", [10.0, 10.0, 60.0, 24.0])],
+        ),
+        atspi_window((":1.150", "/win/unmeasured"), 1500, None, Vec::new()),
+        atspi_window(
+            (":1.151", "/win/measured"),
+            1501,
+            Some(bounds),
+            vec![btn("/win/measured/btn", [10.0, 10.0, 60.0, 24.0])],
+        ),
+        atspi_window(
+            (":1.151", "/win/invalid"),
+            1501,
+            Some([f64::NAN, 0.0, 800.0, 600.0]),
+            Vec::new(),
+        ),
+    ]);
+
+    let results = classify_windows(&[missing_sibling, nan_sibling], &snapshot);
+    for item in &results {
+        assert_unmarkable(item, Coverage::Ambiguous, BindingReason::MultipleCandidates);
+    }
+}
+
+#[test]
+fn empty_identifiers_fail_closed() {
+    let bounds = [0.0, 0.0, 400.0, 300.0];
+    let empty_target = granted("", 1600, bounds);
+    let empty_bus = granted("w-empty-bus", 1601, bounds);
+    let empty_path = granted("w-empty-path", 1602, bounds);
+    let empty_ctrl = granted("w-empty-ctrl", 1603, bounds);
+    let empty_frame_only = granted("w-empty-frame", 1604, bounds);
+    let snapshot = AtSpiSnapshot::available(vec![
+        atspi_window(
+            (":1.160", "/win/1600"),
+            1600,
+            Some(bounds),
+            vec![btn("/win/1600/btn", [10.0, 10.0, 50.0, 20.0])],
+        ),
+        atspi_window(
+            ("", "/win/1601"),
+            1601,
+            Some(bounds),
+            vec![btn("/win/1601/btn", [10.0, 10.0, 50.0, 20.0])],
+        ),
+        atspi_window(
+            (":1.162", ""),
+            1602,
+            Some(bounds),
+            vec![btn("/win/1602/btn", [10.0, 10.0, 50.0, 20.0])],
+        ),
+        atspi_window(
+            (":1.163", "/win/1603"),
+            1603,
+            Some(bounds),
+            vec![btn("", [10.0, 10.0, 50.0, 20.0])],
+        ),
+        atspi_window(("   ", "/win/1604"), 1604, Some(bounds), Vec::new()),
+    ]);
+
+    let results = classify_windows(
+        &[
+            empty_target,
+            empty_bus,
+            empty_path,
+            empty_ctrl,
+            empty_frame_only,
+        ],
+        &snapshot,
+    );
+    for item in &results {
+        assert_unmarkable(item, Coverage::Ambiguous, BindingReason::ReusedIdentifier);
+    }
+}

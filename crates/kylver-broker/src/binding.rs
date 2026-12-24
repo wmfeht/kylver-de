@@ -183,6 +183,9 @@ fn classify_one(
     reused_targets: &HashMap<&str, usize>,
     reused_atspi: &HashMap<AtSpiKey<'_>, usize>,
 ) -> WindowBinding {
+    if is_blank(&window.target) {
+        return ambiguous(window, BindingReason::ReusedIdentifier);
+    }
     if reused_targets
         .get(window.target.as_str())
         .copied()
@@ -222,16 +225,31 @@ fn classify_one(
     select_by_geometry(window, compatible, reused_atspi)
 }
 
+fn partition_by_geometry<'a>(
+    window: &GrantedWindow,
+    compatible: &[&'a AtSpiWindow],
+) -> (Vec<&'a AtSpiWindow>, bool) {
+    let mut matched = Vec::new();
+    let mut has_unverified = false;
+    for &cand in compatible {
+        match measured_window_bounds(cand, window) {
+            Some(bounds) if same_rect(bounds, window.bounds_logical) => matched.push(cand),
+            Some(_) => {}
+            None => has_unverified = true,
+        }
+    }
+    (matched, has_unverified)
+}
+
 fn select_by_geometry(
     window: &GrantedWindow,
     compatible: Vec<&AtSpiWindow>,
     reused_atspi: &HashMap<AtSpiKey<'_>, usize>,
 ) -> WindowBinding {
-    let matched: Vec<_> = compatible
-        .iter()
-        .copied()
-        .filter(|cand| window_bounds_match(cand, window))
-        .collect();
+    let (matched, has_unverified) = partition_by_geometry(window, &compatible);
+    if compatible.len() > 1 && has_unverified {
+        return ambiguous(window, BindingReason::MultipleCandidates);
+    }
     if matched
         .iter()
         .any(|cand| is_reused_atspi(cand, reused_atspi))
@@ -252,6 +270,9 @@ fn is_reused_atspi(cand: &AtSpiWindow, reused_atspi: &HashMap<AtSpiKey<'_>, usiz
 }
 
 fn bind_candidate(window: &GrantedWindow, cand: &AtSpiWindow) -> WindowBinding {
+    if is_blank(&cand.bus_name) || is_blank(&cand.object_path) {
+        return ambiguous(window, BindingReason::ReusedIdentifier);
+    }
     if cand.ambiguous_subtree {
         return ambiguous(window, BindingReason::AmbiguousSubtree);
     }
@@ -276,11 +297,15 @@ fn bind_candidate(window: &GrantedWindow, cand: &AtSpiWindow) -> WindowBinding {
     complete(window, cand, controls)
 }
 
+fn is_blank(value: &str) -> bool {
+    value.trim().is_empty()
+}
+
 fn has_duplicate_control_paths(controls: &[AtSpiControl]) -> bool {
     let mut seen = HashSet::new();
     controls
         .iter()
-        .any(|control| !seen.insert(control.object_path.as_str()))
+        .any(|control| is_blank(&control.object_path) || !seen.insert(control.object_path.as_str()))
 }
 
 fn transform_control(control: &AtSpiControl, window: &GrantedWindow) -> Option<BoundControl> {
@@ -297,15 +322,10 @@ fn transform_control(control: &AtSpiControl, window: &GrantedWindow) -> Option<B
     })
 }
 
-fn window_bounds_match(cand: &AtSpiWindow, window: &GrantedWindow) -> bool {
-    let Some(rel) = cand.bounds_window_relative else {
-        return false;
-    };
+fn measured_window_bounds(cand: &AtSpiWindow, window: &GrantedWindow) -> Option<[f64; 4]> {
+    let rel = cand.bounds_window_relative?;
     let origin = [window.bounds_logical[0], window.bounds_logical[1]];
-    let Some(transformed) = transform_rect(rel, origin, window.window_geometry_offset) else {
-        return false;
-    };
-    same_rect(transformed, window.bounds_logical)
+    transform_rect(rel, origin, window.window_geometry_offset)
 }
 
 fn valid_window_frame(window: &GrantedWindow) -> bool {
