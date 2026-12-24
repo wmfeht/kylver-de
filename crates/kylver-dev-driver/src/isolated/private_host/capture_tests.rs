@@ -209,6 +209,52 @@ fn nested_readback_snap_matches_and_preserves_parent_metadata() {
     .expect("matching nested snap");
 }
 
+fn assert_placeholder_rules(dir: &Path) {
+    let full_src = r#"{"version":1,"host":"isolated","backend":"nested","scenario":"gpu-full"}
+{"snap":{"expect":{"size_px":[16,12]}}}"#;
+    let full_run = headless::parse(full_src)
+        .expect("parse full capture")
+        .remove(0);
+    let ph_err = run_steps_with_capture(
+        &full_run,
+        dir,
+        |_| anyhow::bail!("unexpected control request"),
+        |_| {
+            Ok((
+                solid_image(16, 12, HEADLESS_BG_RGBA),
+                120,
+                Transform::Normal,
+            ))
+        },
+    )
+    .expect_err("full placeholder capture must be rejected");
+    assert!(
+        ph_err
+            .to_string()
+            .contains("placeholder pixels cannot satisfy visual assertions"),
+        "{ph_err}"
+    );
+
+    let region_src = r#"{"version":1,"host":"isolated","backend":"nested","scenario":"gpu-region-bg"}
+{"snap":{"region_px":[0,0,16,12],"expect":{"size_px":[16,12]}}}"#;
+    let region_run = headless::parse(region_src)
+        .expect("parse region capture")
+        .remove(0);
+    run_steps_with_capture(
+        &region_run,
+        dir,
+        |_| anyhow::bail!("unexpected control request"),
+        |_| {
+            Ok((
+                solid_image(16, 12, HEADLESS_BG_RGBA),
+                120,
+                Transform::Normal,
+            ))
+        },
+    )
+    .expect("direct region_px filled with HEADLESS_BG_RGBA must not be rejected as placeholder");
+}
+
 #[test]
 fn nested_readback_snap_writes_mismatch_bundle_and_rejects_placeholders() {
     let dir = tempfile::tempdir().expect("failure bundle dir");
@@ -243,25 +289,7 @@ fn nested_readback_snap_writes_mismatch_bundle_and_rejects_placeholders() {
         assert_eq!(actual, expected, "{report}");
     }
 
-    let ph_err = run_steps_with_capture(
-        &fail_run,
-        dir.path(),
-        |_| anyhow::bail!("unexpected control request"),
-        |_| {
-            Ok((
-                solid_image(16, 12, HEADLESS_BG_RGBA),
-                120,
-                Transform::Normal,
-            ))
-        },
-    )
-    .expect_err("placeholder pixels must be rejected");
-    assert!(
-        ph_err
-            .to_string()
-            .contains("placeholder pixels cannot satisfy visual assertions"),
-        "{ph_err}"
-    );
+    assert_placeholder_rules(dir.path());
 }
 
 fn check_zoom_failure_bundle(dir: &Path, parent: &RgbaImage) {

@@ -157,11 +157,10 @@ fn child_kill_tears_down_group_cleans_sockets_and_refuses_requests() {
     }
 }
 
-#[test]
-fn teardown_kills_grandchildren_in_child_process_group() {
-    let root = tempfile::tempdir().expect("temp root");
-    let pidfile = root.path().join("grandchild.pid");
-    let script = format!("sleep 30 & echo $! > '{}' ; wait", pidfile.display());
+fn spawn_leader_with_grandchild(root: &Path, wait_for_grandchild: bool) -> (Child, Pid) {
+    let pidfile = root.join("grandchild.pid");
+    let suffix = if wait_for_grandchild { " ; wait" } else { "" };
+    let script = format!("sleep 30 & echo $! > '{}'{suffix}", pidfile.display());
     let leader = Command::new("/usr/bin/sh")
         .args(["-c", &script])
         .process_group(0)
@@ -184,6 +183,25 @@ fn teardown_kills_grandchildren_in_child_process_group() {
         std::thread::sleep(Duration::from_millis(10));
     };
     let grandchild = Pid::from_raw(grandchild_pid).expect("valid grandchild pid");
+    (leader, grandchild)
+}
+
+fn assert_grandchild_killed(grandchild: Pid) {
+    let kill_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while rustix::process::test_kill_process(grandchild).is_ok() {
+        assert!(
+            std::time::Instant::now() < kill_deadline,
+            "grandchild {:?} survived teardown",
+            grandchild
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn teardown_kills_grandchildren_in_child_process_group() {
+    let root = tempfile::tempdir().expect("temp root");
+    let (leader, grandchild) = spawn_leader_with_grandchild(root.path(), true);
     let dirs = PrivateDirs::create_in(root.path()).expect("private dirs");
     let mut host = PrivateHost::from_children(
         dirs,
@@ -195,14 +213,39 @@ fn teardown_kills_grandchildren_in_child_process_group() {
         },
     );
     host.teardown();
-    let kill_deadline = std::time::Instant::now() + Duration::from_secs(2);
-    while rustix::process::test_kill_process(grandchild).is_ok() {
+    assert_grandchild_killed(grandchild);
+}
+
+#[test]
+fn ensure_alive_keeps_exited_leader_unreaped_until_grandchild_is_killed() {
+    let root = tempfile::tempdir().expect("temp root");
+    let (leader, grandchild) = spawn_leader_with_grandchild(root.path(), false);
+    let leader_pid = leader.id();
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while !child_exited_nowait(leader_pid) {
         assert!(
-            std::time::Instant::now() < kill_deadline,
-            "grandchild {grandchild_pid} survived teardown"
+            std::time::Instant::now() < deadline,
+            "timed out waiting for leader to exit"
         );
         std::thread::sleep(Duration::from_millis(10));
     }
+    assert!(
+        rustix::process::test_kill_process(grandchild).is_ok(),
+        "grandchild should still be running after leader exits"
+    );
+    let dirs = PrivateDirs::create_in(root.path()).expect("private dirs");
+    let mut host = PrivateHost::from_children(
+        dirs,
+        Backend::Nested,
+        HostChildren {
+            compositor: Some(leader),
+            shell: None,
+            broker: None,
+        },
+    );
+    assert_eq!(host.ensure_alive(), Err(Code::Revoked));
+    assert!(host.is_dead());
+    assert_grandchild_killed(grandchild);
 }
 
 #[test]

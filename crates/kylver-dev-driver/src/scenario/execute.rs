@@ -364,7 +364,9 @@ fn acquire_readback_image(
         });
     }
     let (image, scale_120, transform) = host.capture(spec.region_px)?;
-    snap::reject_placeholder_pixels(&image)?;
+    if spec.region_px.is_none() {
+        snap::reject_placeholder_pixels(&image)?;
+    }
     let crop = [0, 0, image.width(), image.height()];
     Ok(AcquiredReadback {
         surface: None,

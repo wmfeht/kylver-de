@@ -263,20 +263,21 @@ fn signal_own_process_group(raw_pid: u32, signal: Signal) {
     }
 }
 
+fn poll_child_nowait(raw_pid: u32) -> Option<bool> {
+    let pid_i32 = i32::try_from(raw_pid).ok()?;
+    let pid = Pid::from_raw(pid_i32)?;
+    match waitid(
+        WaitId::Pid(pid),
+        WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
+    ) {
+        Ok(Some(_)) => Some(true),
+        Ok(None) => Some(false),
+        Err(_) => None,
+    }
+}
+
 fn child_exited_nowait(raw_pid: u32) -> bool {
-    let Ok(pid_i32) = i32::try_from(raw_pid) else {
-        return true;
-    };
-    let Some(pid) = Pid::from_raw(pid_i32) else {
-        return true;
-    };
-    matches!(
-        waitid(
-            WaitId::Pid(pid),
-            WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
-        ),
-        Ok(Some(_))
-    )
+    !matches!(poll_child_nowait(raw_pid), Some(false))
 }
 
 fn kill_child(slot: &mut Option<Child>) {
@@ -284,13 +285,19 @@ fn kill_child(slot: &mut Option<Child>) {
         return;
     };
     let pid = child.id();
+    if poll_child_nowait(pid).is_none() {
+        let _ = child.wait();
+        return;
+    }
     signal_own_process_group(pid, Signal::TERM);
     let deadline = Instant::now() + TERM_GRACE;
     while Instant::now() < deadline && !child_exited_nowait(pid) {
         std::thread::sleep(POLL_INTERVAL);
     }
-    signal_own_process_group(pid, Signal::KILL);
-    let _ = child.kill();
+    if poll_child_nowait(pid).is_some() {
+        signal_own_process_group(pid, Signal::KILL);
+        let _ = child.kill();
+    }
     let _ = child.wait();
 }
 
@@ -363,11 +370,11 @@ impl PrivateHost {
         if self.dead {
             return Err(Code::Revoked);
         }
-        let exited = [&mut self.compositor, &mut self.shell, &mut self.broker]
+        let exited = [&self.compositor, &self.shell, &self.broker]
             .into_iter()
-            .any(|slot| match slot {
-                Some(child) => !matches!(child.try_wait(), Ok(None)),
-                None => false,
+            .any(|slot| {
+                slot.as_ref()
+                    .is_some_and(|child| child_exited_nowait(child.id()))
             });
         if exited {
             self.teardown();
