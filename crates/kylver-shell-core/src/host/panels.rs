@@ -57,6 +57,9 @@ impl MountedPanel {
         self.protected = required;
         if required {
             self.a11y = None;
+            let _ = guard_panel_call(&self.panel_id, "revoke_observation", || {
+                self.driver.revoke_observation();
+            });
         }
         true
     }

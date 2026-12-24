@@ -67,7 +67,7 @@ fn observation_tree<S: 'static>(runtime: &rune::Runtime<S>) -> Option<TreeUpdate
     if tree.nodes.len() > MAX_NODES {
         return None;
     }
-    // Rune presents keyed textbox and searchbox wrappers as groups.
+    // Rune presents keyed textbox, searchbox, and password wrappers as groups.
     let mut groups = collect_keyed_groups(runtime, &mut tree)?;
     apply_group_roles(runtime, &mut groups);
     groups.is_empty().then_some(tree)

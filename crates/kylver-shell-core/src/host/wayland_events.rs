@@ -375,21 +375,22 @@ impl<T: HostTransport> HostRuntime<T> {
         if !allowed {
             self.revoke_observation();
         }
-        if let Some(panel) = self.panels.get_mut(panel_id) {
+        let Some((current, acknowledged)) = self.panels.get_mut(panel_id).map(|panel| {
             let current = panel.in_flight_seq == Some(frame_seq);
             if current {
                 panel.in_flight_seq = None;
             }
             let acknowledged = guard_panel_call(panel_id, "on_frame_done", || {
                 panel.driver.on_frame_done(slot_idx, frame_seq);
-            });
-            if current
-                && let Some(request) = self.observation.take_if(|r| r.targets(panel))
-                && acknowledged.is_some()
-                && allowed
-            {
-                self.observation = request.acknowledged(panel, slot_idx, frame_seq);
-            }
+            })
+            .is_some();
+            (current, acknowledged)
+        }) else {
+            return;
+        };
+        if current && allowed {
+            let frame = acknowledged.then_some((slot_idx, frame_seq));
+            self.complete_observation_frame(panel_id, frame);
         }
     }
 

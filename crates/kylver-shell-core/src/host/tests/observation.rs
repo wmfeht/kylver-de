@@ -115,6 +115,13 @@ fn panel_observation_drops_hidden_protected_locked_expired_and_wrong_slot_replie
             .last()
             .expect("frame")
             .1;
+        assert!(
+            only_panel(&host)
+                .driver
+                .panel_tree(1, frame.frame_seq)
+                .is_some(),
+            "{reason}"
+        );
         match reason {
             "protection" => host.panels.get_mut("launcher").expect("panel").protected = true,
             "lock" => {
@@ -132,6 +139,13 @@ fn panel_observation_drops_hidden_protected_locked_expired_and_wrong_slot_replie
         empty(&rx);
         assert!(host.observation.is_none());
         host.panels.get_mut("launcher").expect("panel").protected = false;
+        assert!(
+            only_panel(&host)
+                .driver
+                .panel_tree(1, frame.frame_seq)
+                .is_none(),
+            "{reason}"
+        );
     }
 }
 
@@ -482,6 +496,65 @@ fn assert_service_blocked(
     assert_eq!(status.blocker, Some(expected));
     assert!(!status.audio_available);
     assert!(status.default_sink.is_none());
+}
+
+#[test]
+fn bar_observation_rejected_while_standalone_protected_panel_visible() {
+    let (mut host, records) = live_bar_host();
+    assert!(!host.active_modal.is_protected());
+    host.set_panel_visibility(LUAU_MODAL_SURFACE_ID, true);
+    assert_eq!(
+        host.observation_blocker(),
+        Some(crate::host::service_observation::ObservationBlocker::PanelProtected)
+    );
+    let rx = request_bar(&mut host);
+    assert!(host.observation.is_none());
+    host.commit_pending_frames();
+    let frame = records
+        .lock()
+        .expect("records")
+        .commits
+        .iter()
+        .rev()
+        .find(|(id, _)| id == "bar:DP-1")
+        .expect("bar commit")
+        .1;
+    assert!(
+        host.panels["bar:DP-1"]
+            .driver
+            .panel_tree(1, frame.frame_seq)
+            .is_none()
+    );
+    host.wayland.push_event(WaylandEvent::PanelFrameDone {
+        panel_id: "bar:DP-1".into(),
+        slot_idx: frame.slot_idx,
+        frame_seq: frame.frame_seq,
+    });
+    host.process_wayland_events();
+    empty(&rx);
+
+    host.set_panel_visibility(LUAU_MODAL_SURFACE_ID, false);
+    assert_eq!(host.observation_blocker(), None);
+    let rx = request_bar(&mut host);
+    assert!(host.observation.is_some());
+    host.commit_pending_frames();
+    let frame = records
+        .lock()
+        .expect("records")
+        .commits
+        .iter()
+        .rev()
+        .find(|(id, _)| id == "bar:DP-1")
+        .expect("bar commit")
+        .1;
+    host.wayland.push_event(WaylandEvent::PanelFrameDone {
+        panel_id: "bar:DP-1".into(),
+        slot_idx: frame.slot_idx,
+        frame_seq: frame.frame_seq,
+    });
+    host.process_wayland_events();
+    let mut buf = vec![0; TREE_BYTES + 1];
+    assert!(rx.recv(&mut buf).is_ok());
 }
 
 #[test]

@@ -3,7 +3,6 @@
 use kylver_services::{PipeWireSnapshot, ShellSnapshot};
 use serde::{Deserialize, Serialize};
 
-#[cfg(test)]
 use super::panels::guard_panel_call;
 use super::{HostRuntime, HostTransport};
 
@@ -120,7 +119,6 @@ pub fn project_service_observation_status(
 }
 
 impl<T: HostTransport> HostRuntime<T> {
-    #[cfg(test)]
     pub(super) fn visible_protected_panel(&self) -> bool {
         self.panels.values().any(|panel| {
             panel.last_visible == Some(true)
@@ -143,7 +141,8 @@ impl<T: HostTransport> HostRuntime<T> {
     }
 
     pub(super) fn observation_blocker(&self) -> Option<ObservationBlocker> {
-        self.observation_gate(false, true).blocker()
+        self.observation_gate(self.visible_protected_panel(), true)
+            .blocker()
     }
 
     pub(super) fn observation_allowed(&self) -> bool {

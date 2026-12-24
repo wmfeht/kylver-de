@@ -81,8 +81,12 @@ impl<T: HostTransport> HostRuntime<T> {
         self.apply_panel_visibility(panel_id, false);
     }
 
+    fn hides_mounted_modal(&self, panel_id: &str, visible: bool) -> bool {
+        !visible && panel_id == LUAU_MODAL_SURFACE_ID && self.panels.contains_key(panel_id)
+    }
+
     pub(super) fn set_panel_visibility(&mut self, panel_id: &str, visible: bool) {
-        if !visible && panel_id == LUAU_MODAL_SURFACE_ID && self.panels.contains_key(panel_id) {
+        if self.hides_mounted_modal(panel_id, visible) {
             self.active_modal.clear();
         }
         self.apply_panel_visibility(panel_id, visible);

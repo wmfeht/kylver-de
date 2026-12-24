@@ -65,11 +65,16 @@ impl Observation {
             return None;
         }
         if self.frame == (Frame::WaitingForPrior { slot, seq }) {
-            return self.start(panel);
+            let next = self.start(panel);
+            if next.is_none() {
+                revoke_panel_driver(panel);
+            }
+            return next;
         }
         if self.frame == (Frame::Submitted { slot, seq }) {
             self.deliver(panel, seq);
         }
+        revoke_panel_driver(panel);
         None
     }
 
@@ -133,6 +138,20 @@ impl<T: HostTransport> HostRuntime<T> {
         if self.observation.take_if(|r| r.targets(panel)).is_some() {
             revoke_panel_driver(panel);
         }
+    }
+
+    pub(super) fn complete_observation_frame(&mut self, panel_id: &str, frame: Option<(u32, u32)>) {
+        let Some(panel) = self.panels.get_mut(panel_id) else {
+            return;
+        };
+        let Some(request) = self.observation.take_if(|r| r.targets(panel)) else {
+            return;
+        };
+        let Some((slot_idx, frame_seq)) = frame else {
+            revoke_panel_driver(panel);
+            return;
+        };
+        self.observation = request.acknowledged(panel, slot_idx, frame_seq);
     }
 
     pub(super) fn prune_observation(&mut self, now: Instant) {
