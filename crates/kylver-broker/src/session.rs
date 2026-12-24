@@ -316,7 +316,13 @@ impl Session {
             Ok(Lookup::Unknown(reason)) => mutations::unknown_reply(id, key.request_id, reason),
             Err(ErrorCode::Denied) => denied(id, true),
             Err(ErrorCode::Revoked) => revoked(id),
-            Err(code) => Reply::failure(id, code, "invalid mutation identity"),
+            Err(ErrorCode::Unavailable) => {
+                Reply::failure(id, ErrorCode::Unavailable, "mutation history full")
+            }
+            Err(ErrorCode::RequestConflict) => {
+                Reply::failure(id, ErrorCode::RequestConflict, "mutation request conflict")
+            }
+            Err(code) => Reply::failure(id, code, "mutation refused"),
         }
     }
 }
@@ -402,6 +408,38 @@ mod tests {
             .expect("recorded unknown");
         assert_eq!(queried.fields["status"], "unknown");
         assert_eq!(queried.fields["reason"], "timeout");
+    }
+
+    #[test]
+    fn refuse_labels_history_full_and_conflict_accurately() {
+        let mut session = Session::new(Instant::now() + crate::SESSION_LIFETIME);
+        assert!(
+            session
+                .dispatch(json!({"id":0,"op":"hello","version":1}))
+                .ok
+        );
+        for i in 0..mutations::HISTORY_LIMIT {
+            let reply = session.dispatch(json!({
+                "id": i + 1, "op": "ui.act", "request_id": format!("r{i}"),
+                "ref": "w1", "action": "click"
+            }));
+            assert_eq!(reply.error.expect("denied").code, ErrorCode::Denied);
+        }
+        let full = session.dispatch(json!({
+            "id": 999, "op": "ui.act", "request_id": "overflow",
+            "ref": "w1", "action": "click"
+        }));
+        let full_err = full.error.expect("unavailable");
+        assert_eq!(full_err.code, ErrorCode::Unavailable);
+        assert_eq!(full_err.message, "mutation history full");
+
+        let conflict = session.dispatch(json!({
+            "id": 1000, "op": "ui.act", "request_id": "r0",
+            "ref": "w2", "action": "click"
+        }));
+        let conflict_err = conflict.error.expect("conflict");
+        assert_eq!(conflict_err.code, ErrorCode::RequestConflict);
+        assert_eq!(conflict_err.message, "mutation request conflict");
     }
 
     #[cfg(debug_assertions)]

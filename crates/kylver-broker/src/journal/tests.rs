@@ -170,6 +170,10 @@ fn non_contiguous_or_oversized_completed_steps_are_rejected() {
     for bad in [
         json!([1, 2]),
         json!([0, 2]),
+        json!([-1]),
+        json!([0, 0]),
+        json!([0.0]),
+        json!([u64::MAX]),
         json!((0..=Limits::default().max_sequence_steps).collect::<Vec<_>>()),
     ] {
         let reply = Reply::success(

@@ -358,7 +358,14 @@ pub fn settle(
     plan: &Plan,
     deliver: impl FnOnce(&Plan) -> Result<(Status, bool), DeliveryError>,
     observe: impl FnOnce(&ObservationPlan) -> Result<Value, ErrorCode>,
-) -> Reply {
+) -> Result<Reply, ErrorCode> {
+    match history.entries.get(&plan.request_id).map(|e| &e.state) {
+        None => return Err(ErrorCode::NotFound),
+        Some(EntryState::InFlight) => {}
+        Some(EntryState::Completed(_) | EntryState::Unknown { .. }) => {
+            return Err(ErrorCode::RequestConflict);
+        }
+    }
     let reply = if plan.dry_run {
         let mut reply = rehearsed_reply(Value::Null, plan);
         attach_optional_observation(&mut reply, plan, ObservationPhase::Current, observe);
@@ -376,11 +383,11 @@ pub fn settle(
                 reply
             }
             Err(DeliveryError::Unknown(code)) => {
-                let _ = history.mark_unknown(&plan.request_id, code);
-                return unknown_reply(Value::Null, &plan.request_id, code);
+                history.mark_unknown(&plan.request_id, code)?;
+                return Ok(unknown_reply(Value::Null, &plan.request_id, code));
             }
         }
     };
-    let _ = history.finish(&plan.request_id, reply.clone());
-    reply
+    history.finish(&plan.request_id, reply.clone())?;
+    Ok(reply)
 }

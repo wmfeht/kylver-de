@@ -94,7 +94,12 @@ fn append(dir: &File, line: &[u8]) -> Result<()> {
         "expected a regular journal file"
     );
     check_metadata(&meta, 0o600)?;
-    ensure!(meta.len() + line.len() as u64 <= LIMIT, "journal full");
+    ensure!(
+        meta.len()
+            .checked_add(line.len() as u64)
+            .is_some_and(|total| total <= LIMIT),
+        "journal full"
+    );
     file.write_all(line)?;
     file.flush()?;
     Ok(())

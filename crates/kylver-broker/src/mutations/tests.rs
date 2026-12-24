@@ -152,7 +152,8 @@ fn replay_rechecks_session_liveness_and_grant_authority_without_mutating_entry()
         &plan,
         |_| Ok((Status::Applied, true)),
         |_| unreachable!(),
-    );
+    )
+    .expect("settle");
     assert_eq!(applied.fields["status"], "applied");
 
     let authorize = |grants: &mut Grants| grants.acquire(&caller(), &access, now).map(|_| ());
@@ -199,7 +200,8 @@ fn unknown_outcome_is_preserved_and_never_retried_or_overwritten() {
             Err(DeliveryError::Unknown(ErrorCode::Timeout))
         },
         |_| unreachable!(),
-    );
+    )
+    .expect("settle");
     let expected = json!({"request_id":"uncertain","status":"unknown","reason":"timeout"});
     assert_eq!(calls.get(), 1);
     assert_eq!(Value::Object(reply.fields), expected);
@@ -342,7 +344,8 @@ fn observe_after_binds_original_target_and_preserves_applied_on_failure() {
                 .acquire(&caller(), &bound.access, now)
                 .map(|_| json!({"surface": "surface-original"}))
         },
-    );
+    )
+    .expect("settle");
     assert_eq!(deliveries.get(), 1);
     assert_eq!(observed_target.into_inner(), Some(original));
     assert!(reply.ok && reply.error.is_none());
@@ -403,7 +406,8 @@ fn rehearsal_shares_validation_reports_pending_checks_and_cannot_be_weakened() {
         &plan,
         |_| panic!("dry_run must never deliver"),
         |_| Ok(json!({"scope": "s1", "items": []})),
-    );
+    )
+    .expect("settle");
     assert!(reply.ok);
     assert_eq!(
         Value::Object(reply.fields),
@@ -415,6 +419,78 @@ fn rehearsal_shares_validation_reports_pending_checks_and_cannot_be_weakened() {
             "pending_dependent_checks": [1, 2],
             "observation": {"scope": "s1", "items": [], "phase": "current"}
         })
+    );
+}
+
+#[test]
+fn settle_errors_for_unreserved_finished_or_unknown_entries_without_delivering() {
+    let mut history = History::new();
+    let unreserved = sample_plan(Operation::UiAct, "missing", false);
+    assert_eq!(
+        settle(
+            &mut history,
+            &unreserved,
+            |_| panic!("unreserved entry must not deliver"),
+            |_| panic!("unreserved entry must not observe"),
+        ),
+        Err(ErrorCode::NotFound)
+    );
+    assert_eq!(
+        settle(
+            &mut history,
+            &sample_plan(Operation::UiAct, "missing", true),
+            |_| panic!("unreserved dry_run must not deliver"),
+            |_| panic!("unreserved dry_run must not observe"),
+        ),
+        Err(ErrorCode::NotFound)
+    );
+
+    let (op1, id1, d1) = key_of(json!({
+        "id": 1, "op": "ui.act", "request_id": "finished", "ref": "w1", "action": "click"
+    }));
+    let finished = sample_plan(Operation::UiAct, "finished", false);
+    history.reserve(&as_key(&id1, op1, d1)).expect("reserve");
+    assert!(
+        settle(
+            &mut history,
+            &finished,
+            |_| Ok((Status::Applied, true)),
+            |_| unreachable!(),
+        )
+        .is_ok()
+    );
+    assert_eq!(
+        settle(
+            &mut history,
+            &finished,
+            |_| panic!("finished entry must not redeliver"),
+            |_| panic!("finished entry must not reobserve"),
+        ),
+        Err(ErrorCode::RequestConflict)
+    );
+
+    let (op2, id2, d2) = key_of(json!({
+        "id": 2, "op": "ui.act", "request_id": "unknown", "ref": "w1", "action": "click"
+    }));
+    let unknown = sample_plan(Operation::UiAct, "unknown", false);
+    history.reserve(&as_key(&id2, op2, d2)).expect("reserve");
+    assert!(
+        settle(
+            &mut history,
+            &unknown,
+            |_| Err(DeliveryError::Unknown(ErrorCode::Timeout)),
+            |_| unreachable!(),
+        )
+        .is_ok()
+    );
+    assert_eq!(
+        settle(
+            &mut history,
+            &unknown,
+            |_| panic!("unknown entry must not redeliver"),
+            |_| panic!("unknown entry must not reobserve"),
+        ),
+        Err(ErrorCode::RequestConflict)
     );
 }
 
