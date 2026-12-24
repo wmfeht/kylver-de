@@ -12,7 +12,7 @@ use kylver_protocol::automation::{MAX_REQUEST_BYTES, Timing, VERSION, command::D
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::valid_id;
+use super::{Snap, valid_id};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -137,7 +137,7 @@ pub enum Step {
         message: String,
     },
     Snap {
-        snap: Value,
+        snap: Box<Snap>,
         #[serde(rename = "as", default, skip_serializing_if = "Option::is_none")]
         alias: Option<String>,
     },
@@ -339,6 +339,7 @@ fn decode<T: serde::de::DeserializeOwned>(line: &str) -> Result<T> {
         value.is_object() && named_fields(&value),
         "expected named fields"
     );
+    super::reject_null_snap_value(&value)?;
     // Deserialize from the original line so duplicate fields remain visible.
     Ok(serde_json::from_str(line)?)
 }

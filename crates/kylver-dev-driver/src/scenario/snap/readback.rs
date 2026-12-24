@@ -6,7 +6,7 @@ use std::path::Path;
 use anyhow::{Result, ensure};
 use image::{ImageFormat, RgbaImage, imageops};
 use kylver_protocol::automation::geometry::Transform;
-use serde_json::{Value, json};
+use serde_json::json;
 
 use super::{SavedCapture, Snap, SnapExpect, SnapOutcome, push_mismatch, validate_snap};
 
@@ -31,21 +31,42 @@ pub(crate) fn reject_placeholder_pixels(image: &RgbaImage) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn ensure_supported_readback_snap(snap: &Snap) -> Result<()> {
+    ensure!(
+        snap.surface.is_none(),
+        "nested GPU readback snap does not support surface"
+    );
+    ensure!(
+        snap.max_width_px.is_none(),
+        "nested GPU readback snap does not support max_width_px"
+    );
+    ensure!(
+        snap.annotate.is_none(),
+        "nested GPU readback snap does not support annotate overlays"
+    );
+    if let Some(expect) = &snap.expect {
+        ensure!(
+            !expect.needs_marks(),
+            "nested GPU readback snap does not support mark assertions"
+        );
+        ensure!(
+            expect.matches_viewport.is_none(),
+            "nested GPU readback snap does not support matches_viewport"
+        );
+        ensure!(
+            expect.matches_variant.is_none(),
+            "nested GPU readback snap does not support matches_variant"
+        );
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_nested_snap(
     snap: &Snap,
     alias: Option<&str>,
     captures: &mut HashSet<String>,
 ) -> Result<()> {
-    ensure!(
-        snap.annotate.is_none(),
-        "nested GPU readback snap does not support annotate overlays"
-    );
-    ensure!(
-        snap.expect
-            .as_ref()
-            .is_none_or(|expect| !expect.needs_marks()),
-        "nested GPU readback snap does not support mark assertions"
-    );
+    ensure_supported_readback_snap(snap)?;
     validate_snap(snap, alias, captures)
 }
 
@@ -95,14 +116,17 @@ pub(crate) fn check_readback_snap(
     previous: &HashMap<String, SavedCapture>,
 ) -> SnapOutcome {
     let mut out = SnapOutcome::default();
-    if is_headless_placeholder(frame.image) {
-        out.errors
-            .push("headless placeholder pixels cannot satisfy visual assertions".into());
-        return out;
-    }
     if expect.needs_marks() {
         out.errors
             .push("nested GPU readback snap does not support mark assertions".into());
+    }
+    if expect.matches_viewport.is_some() {
+        out.errors
+            .push("nested GPU readback snap does not support matches_viewport".into());
+    }
+    if expect.matches_variant.is_some() {
+        out.errors
+            .push("nested GPU readback snap does not support matches_variant".into());
     }
     push_mismatch(
         &mut out,
@@ -146,8 +170,10 @@ pub(crate) struct ReadbackFailure<'a> {
     pub(crate) line: usize,
     pub(crate) reason: &'a str,
     pub(crate) expected: &'a SnapExpect,
+    pub(crate) surface: &'a RgbaImage,
     pub(crate) image: &'a RgbaImage,
     pub(crate) crop: [u32; 4],
+    pub(crate) requested_region: Option<[u32; 4]>,
     pub(crate) scale_120: u32,
     pub(crate) transform: Transform,
     pub(crate) errors: &'a [String],
@@ -164,23 +190,14 @@ pub(crate) fn write_readback_failure_bundle(
     failure: &ReadbackFailure<'_>,
 ) -> Result<()> {
     std::fs::create_dir_all(dir)?;
-    let max_w = failure.image.width();
-    let max_h = failure.image.height();
-    let safe_crop = clamp_crop(failure.crop, max_w, max_h);
-    save_png(dir, "surface.png", failure.image)?;
-    save_png(
-        dir,
-        "crop.png",
-        &imageops::crop_imm(
-            failure.image,
-            safe_crop[0],
-            safe_crop[1],
-            safe_crop[2],
-            safe_crop[3],
-        )
-        .to_image(),
-    )?;
-    let bundle = json!({
+    let safe_crop = clamp_crop(
+        failure.crop,
+        failure.surface.width(),
+        failure.surface.height(),
+    );
+    save_png(dir, "surface.png", failure.surface)?;
+    save_png(dir, "crop.png", failure.image)?;
+    let mut bundle = json!({
         "scenario": failure.scenario,
         "variant": failure.variant,
         "backend": "nested",
@@ -188,19 +205,18 @@ pub(crate) fn write_readback_failure_bundle(
         "reason": failure.reason,
         "expected": failure.expected,
         "actual": {
-            "size_px": [max_w, max_h],
+            "size_px": [failure.image.width(), failure.image.height()],
             "scale_120": failure.scale_120,
             "transform": failure.transform,
             "snap_errors": failure.errors,
         },
         "crop_px": safe_crop,
     });
+    if let Some(region) = failure.requested_region {
+        bundle["region_px"] = json!(region);
+    }
     let mut file = tempfile::NamedTempFile::new_in(dir)?;
     serde_json::to_writer_pretty(&mut file, &bundle)?;
     file.persist(dir.join("failure.json"))?;
     Ok(())
-}
-
-pub(crate) fn parse_snap_step(value: &Value) -> Result<Snap> {
-    Ok(serde_json::from_value(value.clone())?)
 }

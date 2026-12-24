@@ -365,3 +365,27 @@ fn snap_refused_on_headless_and_validated_for_nested_readback() {
             .contains("no-annot:2")
     );
 }
+
+#[test]
+fn nested_snap_rejects_nulls_duplicate_keys_and_unsupported_fields() {
+    for bad in [
+        r#"{"snap":{"region_px":null}}"#,
+        r#"{"snap":{"parent":null}}"#,
+        r#"{"snap":{"expect":null}}"#,
+        r#"{"snap":{"region_px":[0,null,10,10]}}"#,
+        r#"{"snap":{"expect":{"size_px":null,"scale_120":null,"transform":null}}}"#,
+        r#"{"snap":{"region_px":[0,0,10,10],"region_px":[1,1,10,10]}}"#,
+        r#"{"snap":{"expect":{"size_px":[10,10],"size_px":[20,20]}}}"#,
+        r#"{"snap":{"surface":"bar"}}"#,
+        r#"{"snap":{"max_width_px":640}}"#,
+        r#"{"snap":{"expect":{"matches_viewport":true}}}"#,
+        r#"{"snap":{"expect":{"matches_variant":true}}}"#,
+    ] {
+        let src = format!(
+            r#"{{"version":1,"host":"isolated","backend":"nested","scenario":"bad-snap"}}
+{bad}"#
+        );
+        let err = parse(&src).expect_err(bad);
+        assert!(format!("{err:#}").contains("bad-snap:2"), "{bad}: {err:#}");
+    }
+}

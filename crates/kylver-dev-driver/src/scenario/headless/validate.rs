@@ -92,8 +92,7 @@ impl Preflight {
                     );
                 }
                 Backend::Nested => {
-                    let parsed = snap::parse_snap_step(snap)?;
-                    snap::validate_nested_snap(&parsed, alias.as_deref(), &mut self.captures)?;
+                    snap::validate_nested_snap(snap, alias.as_deref(), &mut self.captures)?;
                 }
             },
         }

@@ -466,15 +466,19 @@ fn reject_null_values(value: &serde_json::Value, path: &str) -> Result<()> {
     Ok(())
 }
 
-fn reject_null_snap_step(line: &str) -> Result<()> {
-    let value: serde_json::Value = serde_json::from_str(line)?;
+pub(super) fn reject_null_snap_value(value: &serde_json::Value) -> Result<()> {
     if value
         .as_object()
         .is_some_and(|obj| obj.contains_key("snap"))
     {
-        reject_null_values(&value, "")?;
+        reject_null_values(value, "")?;
     }
     Ok(())
+}
+
+fn reject_null_snap_step(line: &str) -> Result<()> {
+    let value: serde_json::Value = serde_json::from_str(line)?;
+    reject_null_snap_value(&value)
 }
 
 fn validate_header(header: &Header) -> Result<FixtureProfile> {

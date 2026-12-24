@@ -328,11 +328,20 @@ fn dispatch(
     }
 }
 
+struct AcquiredReadback {
+    surface: Option<RgbaImage>,
+    image: RgbaImage,
+    scale_120: u32,
+    transform: Transform,
+    crop: [u32; 4],
+    requested_region: Option<[u32; 4]>,
+}
+
 fn acquire_readback_image(
     spec: &snap::Snap,
     host: &mut dyn StepHost,
     state: &ExecState,
-) -> Result<(RgbaImage, u32, Transform, [u32; 4])> {
+) -> Result<AcquiredReadback> {
     if let Some(parent_alias) = &spec.parent {
         let saved = state
             .captures
@@ -345,51 +354,61 @@ fn acquire_readback_image(
             .unwrap_or((120, Transform::Normal));
         let region = spec.region_px.context("zoom snap requires region_px")?;
         let cropped = snap::crop_image(&saved.image, region)?;
-        snap::reject_placeholder_pixels(&cropped)?;
-        return Ok((cropped, scale_120, transform, region));
+        return Ok(AcquiredReadback {
+            surface: Some(saved.image.clone()),
+            image: cropped,
+            scale_120,
+            transform,
+            crop: region,
+            requested_region: Some(region),
+        });
     }
     let (image, scale_120, transform) = host.capture(spec.region_px)?;
     snap::reject_placeholder_pixels(&image)?;
-    let crop = spec
-        .region_px
-        .unwrap_or([0, 0, image.width(), image.height()]);
-    Ok((image, scale_120, transform, crop))
+    let crop = [0, 0, image.width(), image.height()];
+    Ok(AcquiredReadback {
+        surface: None,
+        image,
+        scale_120,
+        transform,
+        crop,
+        requested_region: spec.region_px,
+    })
 }
 
 fn run_readback_snap(
     ctx: &DispatchContext<'_>,
-    step: (&Value, Option<&str>),
+    step: (&snap::Snap, Option<&str>),
     host: &mut dyn StepHost,
     state: &mut ExecState,
 ) -> Result<()> {
-    let (raw_snap, alias) = step;
-    let spec = snap::parse_snap_step(raw_snap)?;
-    ensure!(
-        spec.annotate.is_none(),
-        "nested GPU readback snap does not support annotate overlays"
-    );
-    let (image, scale_120, transform, crop) = acquire_readback_image(&spec, host, state)?;
+    let (spec, alias) = step;
+    snap::ensure_supported_readback_snap(spec)?;
+    let acquired = acquire_readback_image(spec, host, state)?;
     if let Some(expect) = &spec.expect {
         let frame = snap::ReadbackFrame {
-            image: &image,
-            scale_120,
-            transform,
+            image: &acquired.image,
+            scale_120: acquired.scale_120,
+            transform: acquired.transform,
         };
         let outcome = snap::check_readback_snap(expect, &frame, &state.captures);
         if !outcome.errors.is_empty() {
             let prefix = expect.message.as_deref().unwrap_or("snap assertion failed");
             let reason = format!("{prefix}: {}", outcome.errors.join("; "));
             let dir = ctx.failure_root.join(ctx.run.name());
+            let surface = acquired.surface.as_ref().unwrap_or(&acquired.image);
             let failure = snap::ReadbackFailure {
                 scenario: &ctx.run.scenario,
                 variant: &ctx.run.id,
                 line: ctx.line,
                 reason: &reason,
                 expected: expect,
-                image: &image,
-                crop,
-                scale_120,
-                transform,
+                surface,
+                image: &acquired.image,
+                crop: acquired.crop,
+                requested_region: acquired.requested_region,
+                scale_120: acquired.scale_120,
+                transform: acquired.transform,
                 errors: &outcome.errors,
             };
             snap::write_readback_failure_bundle(&dir, &failure)?;
@@ -399,12 +418,12 @@ fn run_readback_snap(
     if let Some(name) = alias {
         state
             .capture_meta
-            .insert(name.to_owned(), (scale_120, transform));
+            .insert(name.to_owned(), (acquired.scale_120, acquired.transform));
         state.captures.insert(
             name.to_owned(),
             SavedCapture {
                 id: format!("nested-line-{}", ctx.line),
-                image,
+                image: acquired.image,
             },
         );
     }

@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: MIT
 
+#[cfg(test)]
+mod capture_tests;
 mod env;
 #[cfg(test)]
 mod tests;
 
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -17,6 +20,7 @@ use kylver_protocol::ipc::{
     CaptureAction, CaptureStatusSnapshot, CaptureTarget, CompositorSnapshot, ControlRequest,
     ControlResponse, send_request,
 };
+use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, getpgid, kill_process_group, waitid};
 use serde_json::Value;
 
 #[cfg(test)]
@@ -33,6 +37,7 @@ pub(crate) use env::{
 };
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
+const TERM_GRACE: Duration = Duration::from_millis(250);
 const POLL_INTERVAL: Duration = Duration::from_millis(15);
 
 #[cfg(test)]
@@ -168,6 +173,14 @@ impl Drop for PrivateHost {
     }
 }
 
+fn spawn_in_group(cmd: &mut Command) -> std::io::Result<Child> {
+    cmd.process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+}
+
 fn spawn_compositor(dirs: &PrivateDirs, config: &PrivateHostConfig<'_>) -> Result<Child> {
     let bin = match config.compositor_bin {
         Some(path) => path.to_path_buf(),
@@ -198,18 +211,15 @@ fn spawn_compositor(dirs: &PrivateDirs, config: &PrivateHostConfig<'_>) -> Resul
     .arg("--layouts-dir")
     .arg(root.join("layouts"))
     .arg("--workflows-dir")
-    .arg(root.join("workflows"))
-    .arg("--width")
-    .arg(config.size[0].to_string())
-    .arg("--height")
-    .arg(config.size[1].to_string())
-    .stdin(Stdio::null())
-    .stdout(Stdio::null())
-    .stderr(Stdio::null());
+    .arg(root.join("workflows"));
+    cmd.arg("--width")
+        .arg(config.size[0].to_string())
+        .arg("--height")
+        .arg(config.size[1].to_string());
     if let Some(broker) = broker_bin {
         cmd.arg("--broker-bin").arg(broker);
     }
-    cmd.spawn().context("failed to start private nested kylver")
+    spawn_in_group(&mut cmd).context("failed to start private nested kylver")
 }
 
 fn spawn_shell(dirs: &PrivateDirs, shell_bin: Option<&Path>) -> Result<Child> {
@@ -219,12 +229,8 @@ fn spawn_shell(dirs: &PrivateDirs, shell_bin: Option<&Path>) -> Result<Child> {
     };
     let mut cmd = Command::new(bin);
     apply_clean_env(&mut cmd, &shell_env(dirs, PRIVATE_DISPLAY_NAME));
-    cmd.arg("--no-watchers")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    cmd.spawn()
-        .context("failed to start private kylver-shell --no-watchers")
+    cmd.arg("--no-watchers");
+    spawn_in_group(&mut cmd).context("failed to start private kylver-shell --no-watchers")
 }
 
 fn spawn_broker(dirs: &PrivateDirs, broker_bin: Option<&Path>) -> Result<Child> {
@@ -234,10 +240,7 @@ fn spawn_broker(dirs: &PrivateDirs, broker_bin: Option<&Path>) -> Result<Child> 
     };
     let mut cmd = Command::new(bin);
     apply_clean_env(&mut cmd, &broker_env(dirs));
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    cmd.spawn().context("failed to start private kylver-broker")
+    spawn_in_group(&mut cmd).context("failed to start private kylver-broker")
 }
 
 fn wait_until(deadline: Instant, mut check: impl FnMut() -> Result<bool>, msg: &str) -> Result<()> {
@@ -248,11 +251,47 @@ fn wait_until(deadline: Instant, mut check: impl FnMut() -> Result<bool>, msg: &
     Ok(())
 }
 
-fn kill_child(slot: &mut Option<Child>) {
-    if let Some(mut child) = slot.take() {
-        let _ = child.kill();
-        let _ = child.wait();
+fn signal_own_process_group(raw_pid: u32, signal: Signal) {
+    let Ok(pid_i32) = i32::try_from(raw_pid) else {
+        return;
+    };
+    let Some(pid) = Pid::from_raw(pid_i32) else {
+        return;
+    };
+    if getpgid(Some(pid)) == Ok(pid) {
+        let _ = kill_process_group(pid, signal);
     }
+}
+
+fn child_exited_nowait(raw_pid: u32) -> bool {
+    let Ok(pid_i32) = i32::try_from(raw_pid) else {
+        return true;
+    };
+    let Some(pid) = Pid::from_raw(pid_i32) else {
+        return true;
+    };
+    matches!(
+        waitid(
+            WaitId::Pid(pid),
+            WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
+        ),
+        Ok(Some(_))
+    )
+}
+
+fn kill_child(slot: &mut Option<Child>) {
+    let Some(mut child) = slot.take() else {
+        return;
+    };
+    let pid = child.id();
+    signal_own_process_group(pid, Signal::TERM);
+    let deadline = Instant::now() + TERM_GRACE;
+    while Instant::now() < deadline && !child_exited_nowait(pid) {
+        std::thread::sleep(POLL_INTERVAL);
+    }
+    signal_own_process_group(pid, Signal::KILL);
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 #[cfg(test)]
@@ -376,21 +415,13 @@ impl PrivateHost {
     ) -> Result<RgbaImage, Code> {
         check_outcome_strength(self.max_outcome_strength, OutcomeStrength::Composited)?;
         self.ensure_alive()?;
+        let target = capture_target(region)?;
         self.capture_seq += 1;
         let path = self
             .dirs
             .runtime
             .join(format!("snap-{}.png", self.capture_seq));
         let path_str = path.to_string_lossy().into_owned();
-        let target = match region {
-            Some([x, y, w, h]) => CaptureTarget::Region {
-                x: x as i32,
-                y: y as i32,
-                width: w,
-                height: h,
-            },
-            None => CaptureTarget::FullScreen,
-        };
         let req = ControlRequest::Capture {
             action: CaptureAction::Screenshot {
                 target,
@@ -404,7 +435,11 @@ impl PrivateHost {
         let deadline = Instant::now() + timeout;
         let result = self.await_screenshot_png(&path, &path_str, deadline);
         let _ = std::fs::remove_file(&path);
-        result
+        let image = result?;
+        if region.is_none() && snap::is_headless_placeholder(&image) {
+            return Err(Code::Unsupported);
+        }
+        Ok(image)
     }
 
     fn await_screenshot_png(
@@ -433,6 +468,28 @@ impl PrivateHost {
     }
 }
 
+fn capture_target(region: Option<[u32; 4]>) -> Result<CaptureTarget, Code> {
+    let Some([x, y, w, h]) = region else {
+        return Ok(CaptureTarget::FullScreen);
+    };
+    if w == 0 || h == 0 {
+        return Err(Code::InvalidArgument);
+    }
+    let right = x.checked_add(w).ok_or(Code::InvalidArgument)?;
+    let bottom = y.checked_add(h).ok_or(Code::InvalidArgument)?;
+    if i32::try_from(right).is_err() || i32::try_from(bottom).is_err() {
+        return Err(Code::InvalidArgument);
+    }
+    let x = i32::try_from(x).map_err(|_| Code::InvalidArgument)?;
+    let y = i32::try_from(y).map_err(|_| Code::InvalidArgument)?;
+    Ok(CaptureTarget::Region {
+        x,
+        y,
+        width: w,
+        height: h,
+    })
+}
+
 fn try_load_ready_screenshot(
     path: &Path,
     expected_path: &str,
@@ -441,11 +498,13 @@ fn try_load_ready_screenshot(
     if status.last_screenshot_path.as_deref() != Some(expected_path) {
         return None;
     }
-    let bytes = std::fs::read(path).ok()?;
-    let decoded = image::load_from_memory(&bytes).ok()?;
-    let image = decoded.to_rgba8();
-    if snap::is_headless_placeholder(&image) {
-        return Some(Err(Code::Unsupported));
-    }
-    Some(Ok(image))
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(_) => return Some(Err(Code::Unavailable)),
+    };
+    let decoded = match image::load_from_memory(&bytes) {
+        Ok(decoded) => decoded,
+        Err(_) => return Some(Err(Code::Internal)),
+    };
+    Some(Ok(decoded.to_rgba8()))
 }

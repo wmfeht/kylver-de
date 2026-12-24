@@ -3,7 +3,7 @@
 use std::env;
 use std::ffi::OsString;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result, ensure};
@@ -42,7 +42,7 @@ impl ParentDisplay {
         let parent_runtime = env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
         let wayland_display = env::var_os("WAYLAND_DISPLAY")
             .filter(|v| !v.is_empty())
-            .map(|raw| resolve_wayland_display(raw, parent_runtime.as_deref()))
+            .and_then(|raw| resolve_wayland_display(raw, parent_runtime.as_deref()))
             .filter(|resolved| is_unix_socket(Path::new(resolved)));
         let display = env::var_os("DISPLAY").filter(|v| !v.is_empty());
         let xauthority = display
@@ -59,7 +59,10 @@ impl ParentDisplay {
     }
 
     #[cfg(test)]
-    pub(crate) fn resolve_wayland(raw: OsString, parent_runtime: Option<&Path>) -> OsString {
+    pub(crate) fn resolve_wayland(
+        raw: OsString,
+        parent_runtime: Option<&Path>,
+    ) -> Option<OsString> {
         resolve_wayland_display(raw, parent_runtime)
     }
 }
@@ -69,15 +72,30 @@ pub(crate) fn is_unix_socket(path: &Path) -> bool {
         .is_ok_and(|meta| meta.file_type().is_socket())
 }
 
-fn resolve_wayland_display(raw: OsString, parent_runtime: Option<&Path>) -> OsString {
+fn resolve_wayland_display(raw: OsString, parent_runtime: Option<&Path>) -> Option<OsString> {
+    if raw.is_empty() {
+        return None;
+    }
     let candidate = Path::new(&raw);
     if candidate.is_absolute() {
-        return raw;
+        return Some(raw);
+    }
+    let mut components = candidate.components();
+    let single_normal =
+        matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none();
+    if !single_normal {
+        return None;
     }
     match parent_runtime {
-        Some(runtime) if runtime.is_absolute() => runtime.join(candidate).into_os_string(),
-        _ => raw,
+        Some(runtime) if runtime.is_absolute() => Some(runtime.join(candidate).into_os_string()),
+        _ => None,
     }
+}
+
+pub(crate) fn resolve_private_parent(xdg_runtime_dir: Option<&Path>) -> PathBuf {
+    xdg_runtime_dir
+        .filter(|p| p.is_absolute() && p.is_dir())
+        .map_or_else(env::temp_dir, Path::to_path_buf)
 }
 
 pub(crate) struct PrivateDirs {
@@ -92,14 +110,16 @@ pub(crate) struct PrivateDirs {
 
 impl PrivateDirs {
     pub(crate) fn create() -> Result<Self> {
-        let parent = env::var_os("XDG_RUNTIME_DIR")
-            .map(PathBuf::from)
-            .filter(|p| p.is_dir())
-            .unwrap_or_else(env::temp_dir);
+        let xdg = env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+        let parent = resolve_private_parent(xdg.as_deref());
         Self::create_in(&parent)
     }
 
     pub(crate) fn create_in(parent: &Path) -> Result<Self> {
+        ensure!(
+            parent.is_absolute(),
+            "private host runtime parent must be absolute"
+        );
         let root = tempfile::Builder::new()
             .prefix("private-host-")
             .permissions(std::fs::Permissions::from_mode(0o700))
