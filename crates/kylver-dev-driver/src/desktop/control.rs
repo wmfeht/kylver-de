@@ -74,7 +74,7 @@ impl ControlNode {
     pub(crate) fn is_selected(&self, el: &ElementInfo) -> bool {
         self.selected == Some(true)
             || el.item_selected
-            || (self.role == Role::RadioButton && self.toggled == Some(Toggled::True))
+            || (self.is_radio() && self.toggled == Some(Toggled::True))
     }
 
     pub(crate) fn push_actions(&self, actions: &mut Vec<&'static str>) {
@@ -548,9 +548,8 @@ mod tests {
             let mut radio = Node::new(role);
             radio.set_toggled(Toggled::True);
             let radio_node = ControlNode::from_node(NodeId(9), &radio, 1);
-            let mut radio_el = focus_only_el.clone();
-            radio_el.item_selected = role == Role::MenuItemRadio;
-            let radio_states = control_states(&radio_el, Some(&radio_node), None, (1440.0, 900.0));
+            let radio_states =
+                control_states(&focus_only_el, Some(&radio_node), None, (1440.0, 900.0));
             assert_eq!(radio_states, vec![ControlState::Selected]);
         }
     }
