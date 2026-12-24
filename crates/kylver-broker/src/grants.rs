@@ -136,6 +136,7 @@ pub struct Grants {
     caller: Caller,
     deadline: Instant,
     ended: Option<Revocation>,
+    invalidation_epoch: u64,
     pending: Option<Grant>,
     active: Vec<Grant>,
 }
@@ -154,6 +155,7 @@ impl Grants {
             caller,
             deadline,
             ended: None,
+            invalidation_epoch: 0,
             pending: None,
             active: Vec::new(),
         })
@@ -167,6 +169,14 @@ impl Grants {
 
     pub fn revocation(&self) -> Option<Revocation> {
         self.ended
+    }
+
+    pub fn invalidation_epoch(&self) -> u64 {
+        self.invalidation_epoch
+    }
+
+    pub fn check_caller(&mut self, caller: &Caller, now: Instant) -> Result<(), ErrorCode> {
+        self.check(caller, now)
     }
 
     fn check(&mut self, caller: &Caller, now: Instant) -> Result<(), ErrorCode> {
@@ -193,6 +203,7 @@ impl Grants {
     }
 
     pub fn invalidate(&mut self, target: &Target) {
+        self.invalidation_epoch = self.invalidation_epoch.wrapping_add(1);
         self.active.retain(|grant| grant.access.target != *target);
         if self
             .pending

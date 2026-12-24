@@ -11,7 +11,8 @@ use kylver_protocol::ipc::{
         TrustedExecutable,
         panel::{OBSERVATION_BYTES, ObservePanel, ObservedPanel, PanelTree},
         scene::{
-            Event, FRAME_BYTES, HANDSHAKE, InspectPanel, PanelScene, ShowActivity, VERSION, path,
+            Event, FRAME_BYTES, HANDSHAKE, InspectOutput, InspectPanel, InspectWindow, OutputScene,
+            PanelScene, ShowActivity, VERSION, WindowScene, path,
         },
     },
     default_socket_path,
@@ -23,6 +24,9 @@ use tokio::net::UnixStream;
 use tokio::time::timeout_at;
 
 use crate::grants::Cancellation;
+
+pub mod output;
+pub use output::OutputWatch;
 
 #[cfg(debug_assertions)]
 mod updates;
@@ -213,6 +217,170 @@ impl SceneWatch {
 
     pub async fn revoked(mut self) {
         self.channel.revoked().await;
+    }
+}
+
+pub fn valid_window_scene(scene: &WindowScene) -> bool {
+    let [_, _, width, height] = scene.bounds_logical;
+    scene.structural_revision != 0
+        && scene.output_id != 0
+        && scene.output_epoch != 0
+        && scene.scale_120 != 0
+        && width > 0
+        && height > 0
+}
+
+pub struct WindowWatch {
+    scene: WindowScene,
+    channel: Channel,
+}
+
+impl WindowWatch {
+    pub async fn inspect(scope: InspectWindow, deadline: Instant) -> Option<Self> {
+        let compositor = TrustedExecutable::sibling("kylver", None)?;
+        Self::open(&path(&default_socket_path()), compositor, scope, deadline).await
+    }
+
+    pub async fn open(
+        socket: &Path,
+        compositor: TrustedExecutable,
+        scope: InspectWindow,
+        deadline: Instant,
+    ) -> Option<Self> {
+        if scope.version != VERSION {
+            return None;
+        }
+        let (channel, Event::Window(scene)) =
+            Channel::open(socket, compositor, &scope, deadline, FRAME_BYTES).await?
+        else {
+            return None;
+        };
+        (scene.scope == scope && valid_window_scene(&scene)).then_some(Self { scene, channel })
+    }
+
+    pub fn current(&self) -> Option<&WindowScene> {
+        self.channel.current().then_some(&self.scene)
+    }
+
+    pub async fn revoked(mut self) {
+        self.channel.revoked().await;
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SceneKind {
+    Panel,
+    Window,
+    Output,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SceneSnapshot {
+    Panel(PanelScene),
+    Window(WindowScene),
+    Output(OutputScene),
+}
+
+impl SceneSnapshot {
+    pub fn kind(self) -> SceneKind {
+        match self {
+            Self::Panel(_) => SceneKind::Panel,
+            Self::Window(_) => SceneKind::Window,
+            Self::Output(_) => SceneKind::Output,
+        }
+    }
+
+    pub fn output_id(self) -> u64 {
+        match self {
+            Self::Panel(s) => s.output_id,
+            Self::Window(s) => s.output_id,
+            Self::Output(s) => s.output_id,
+        }
+    }
+
+    pub fn output_epoch(self) -> u64 {
+        match self {
+            Self::Panel(s) => s.output_epoch,
+            Self::Window(s) => s.output_epoch,
+            Self::Output(s) => s.output_epoch,
+        }
+    }
+
+    pub fn structural_revision(self) -> u64 {
+        match self {
+            Self::Panel(s) => s.structural_revision,
+            Self::Window(s) => s.structural_revision,
+            Self::Output(s) => s.structural_revision,
+        }
+    }
+
+    pub fn grant_id(self) -> u64 {
+        match self {
+            Self::Panel(s) => s.scope.grant.get(),
+            Self::Window(s) => s.scope.grant.get(),
+            Self::Output(s) => s.scope.grant.get(),
+        }
+    }
+
+    pub fn blocking_modal(self) -> bool {
+        match self {
+            Self::Panel(s) => s.routing.blocking_modal,
+            Self::Window(s) => s.blocking_modal,
+            Self::Output(_) => false,
+        }
+    }
+}
+
+pub enum SceneScope {
+    Panel(InspectPanel),
+    Window(InspectWindow),
+    Output(InspectOutput),
+}
+
+pub enum WatchedScene {
+    Panel(SceneWatch),
+    Window(WindowWatch),
+    Output(OutputWatch),
+}
+
+impl WatchedScene {
+    pub async fn open(
+        socket: &Path,
+        compositor: TrustedExecutable,
+        scope: SceneScope,
+        deadline: Instant,
+    ) -> Option<Self> {
+        match scope {
+            SceneScope::Panel(scope) => SceneWatch::open(socket, compositor, scope, deadline)
+                .await
+                .map(Self::Panel),
+            SceneScope::Window(scope) => WindowWatch::open(socket, compositor, scope, deadline)
+                .await
+                .map(Self::Window),
+            SceneScope::Output(scope) => OutputWatch::open(socket, compositor, scope, deadline)
+                .await
+                .map(Self::Output),
+        }
+    }
+
+    pub fn current(&self) -> Option<SceneSnapshot> {
+        match self {
+            Self::Panel(watch) => watch.current().copied().map(SceneSnapshot::Panel),
+            Self::Window(watch) => watch.current().copied().map(SceneSnapshot::Window),
+            Self::Output(watch) => watch.current().copied().map(SceneSnapshot::Output),
+        }
+    }
+
+    pub fn is_live(&self) -> bool {
+        self.current().is_some()
+    }
+
+    pub async fn revoked(self) {
+        match self {
+            Self::Panel(watch) => watch.revoked().await,
+            Self::Window(watch) => watch.revoked().await,
+            Self::Output(watch) => watch.revoked().await,
+        }
     }
 }
 

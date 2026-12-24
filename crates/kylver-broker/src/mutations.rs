@@ -51,6 +51,7 @@ struct Entry {
     op: Operation,
     digest: [u8; 32],
     state: EntryState,
+    auth_tag: Option<u64>,
 }
 
 #[derive(Default)]
@@ -179,6 +180,18 @@ impl History {
         self.entries.get(request_id).map(|entry| entry.op)
     }
 
+    pub fn auth_tag(&self, request_id: &str) -> Option<u64> {
+        self.entries
+            .get(request_id)
+            .and_then(|entry| entry.auth_tag)
+    }
+
+    pub fn set_auth_tag(&mut self, request_id: &str, tag: u64) {
+        if let Some(entry) = self.entries.get_mut(request_id) {
+            entry.auth_tag = Some(tag);
+        }
+    }
+
     pub fn check(
         &self,
         key: &MutationKey<'_>,
@@ -219,6 +232,7 @@ impl History {
                 op: key.op,
                 digest: key.digest,
                 state: EntryState::InFlight,
+                auth_tag: None,
             },
         );
         Ok(())
