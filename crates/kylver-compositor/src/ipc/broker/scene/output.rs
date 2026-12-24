@@ -111,6 +111,32 @@ impl Lease {
             send(peer, Event::Revoked);
         }
     }
+
+    #[cfg(test)]
+    pub(super) fn dummy_for_test(
+        scope: InspectOutput,
+        peer: UnixStream,
+        deadline: Instant,
+    ) -> Self {
+        Self {
+            scene: OutputScene {
+                scope,
+                structural_revision: 0,
+                output_id: scope.output.get(),
+                output_epoch: 0,
+                bounds_logical: [0, 0, 800, 600],
+                usable_bounds_logical: [0, 0, 800, 600],
+                exclusive_zones: [0; 4],
+                scale_120: 120,
+                transform: 0,
+                active_workspace: 1,
+            },
+            shell_generation: 0,
+            deadline,
+            peer: Some(peer),
+            badge_epoch: NonZeroU64::MIN,
+        }
+    }
 }
 
 pub(super) struct OutputPeer {

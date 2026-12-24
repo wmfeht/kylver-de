@@ -458,3 +458,68 @@ fn custom_output_geometry_and_compositor_lock_guard() {
             .expect("self modal")
     );
 }
+
+#[test]
+fn set_window_modal_wires_modal_parent_and_blocking_modal() {
+    use kylver_protocol::ipc::SceneTarget;
+
+    let host = spawn_host();
+    let mut parent_client = map_client(host.socket_path(), (480, 360));
+    let (parent, _) = wait_for_focus(&host);
+    parent_client
+        .queue
+        .roundtrip(&mut parent_client.state)
+        .expect("parent sync");
+
+    let mut dialog_client = map_client(host.socket_path(), (320, 240));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let dialog = loop {
+        let snap = host.compositor_snapshot().expect("snapshot");
+        if let Some(win) = snap
+            .windows
+            .iter()
+            .find(|w| w.id != parent && w.content_bounds_logical.is_some())
+        {
+            break win.id;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for dialog window"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    dialog_client
+        .queue
+        .roundtrip(&mut dialog_client.state)
+        .expect("dialog sync");
+
+    assert!(
+        host.set_window_modal(WindowId(dialog), WindowId(parent))
+            .expect("set_window_modal")
+    );
+
+    let snap = host
+        .compositor_snapshot()
+        .expect("snapshot after set_modal");
+    let dialog_summary = snap
+        .windows
+        .iter()
+        .find(|w| w.id == dialog)
+        .expect("dialog summary");
+    assert_eq!(dialog_summary.modal_parent, Some(parent));
+    assert_eq!(
+        snap.blocking_modal,
+        Some(SceneTarget::Window { window_id: dialog })
+    );
+
+    let blocked = host
+        .send_input_sequence(SequenceRequest {
+            window: parent,
+            revision: snap.structural_revision,
+            dry_run: false,
+            route: InputRoute::Window,
+            steps: vec![key_step(30, vec![], KeyStepAction::Tap, None)],
+        })
+        .expect("blocked sequence");
+    assert_eq!(blocked.status, SequenceStatus::Blocked);
+}

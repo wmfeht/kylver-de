@@ -11,7 +11,10 @@ use smithay::{
 };
 
 use super::{
-    KylverState, scene::logical_bounds, surface_content_commit_seq, surface_outputs::rects_overlap,
+    KylverState,
+    scene::{logical_bounds, scaled_outer_rect},
+    surface_content_commit_seq,
+    surface_outputs::rects_overlap,
 };
 use crate::xwayland::ManagedWindow;
 
@@ -168,6 +171,33 @@ impl KylverState {
         self.pending_dpms_apply.is_some()
     }
 
+    pub(super) fn window_content_geometry(
+        &self,
+        id: WindowId,
+        pose: &kylver_core::WindowPose,
+    ) -> ([i32; 4], [i32; 4]) {
+        let insets = crate::ssd_input::window_content_insets(
+            self,
+            id,
+            kylver_ssd::SsdNegotiationPolicy::default(),
+        );
+        let content = insets.content_rect(scaled_outer_rect(pose));
+        (
+            [
+                insets.top.max(0.0).round() as i32,
+                insets.right.max(0.0).round() as i32,
+                insets.bottom.max(0.0).round() as i32,
+                insets.left.max(0.0).round() as i32,
+            ],
+            [
+                content.x.round() as i32,
+                content.y.round() as i32,
+                content.width.max(0.0).round() as i32,
+                content.height.max(0.0).round() as i32,
+            ],
+        )
+    }
+
     pub(crate) fn window_scene(&self, scope: InspectWindow) -> Option<WindowProjection> {
         let id = WindowId(scope.window);
         if !self.shell.supports_protection()
@@ -187,25 +217,10 @@ impl KylverState {
         }
         let bounds_logical = self.visible_window_bounds(id, output.logical_rect)?;
         let pose = self.visual_pose(id)?;
-        let insets = crate::ssd_input::window_content_insets(
-            self,
-            id,
-            kylver_ssd::SsdNegotiationPolicy::default(),
-        );
-        let content = insets.content_rect(pose.rect);
+        let (decoration_insets, content_bounds_logical) = self.window_content_geometry(id, &pose);
         let detail = WindowGeometryDetail {
-            decoration_insets: [
-                insets.top.max(0.0).round() as i32,
-                insets.right.max(0.0).round() as i32,
-                insets.bottom.max(0.0).round() as i32,
-                insets.left.max(0.0).round() as i32,
-            ],
-            content_bounds_logical: [
-                content.x.round() as i32,
-                content.y.round() as i32,
-                content.width.max(0.0).round() as i32,
-                content.height.max(0.0).round() as i32,
-            ],
+            decoration_insets,
+            content_bounds_logical,
             modal_parent: self
                 .modal_windows
                 .contains(&id)
@@ -234,5 +249,38 @@ impl KylverState {
             content_sequence: surface_content_commit_seq(&surface),
             shell_generation: self.shell.manager_connect_seq(),
         })
+    }
+}
+
+#[cfg(test)]
+impl WindowProjection {
+    pub(crate) fn dummy_for_test(scope: InspectWindow) -> Self {
+        Self {
+            scene: WindowScene {
+                scope,
+                structural_revision: 0,
+                output_id: 1,
+                output_epoch: 0,
+                bounds_logical: [0, 0, 100, 100],
+                scale_120: 120,
+                focused: true,
+                keyboard_owner: false,
+                pointer_target: false,
+                blocking_modal: false,
+            },
+            detail: WindowGeometryDetail {
+                decoration_insets: [0; 4],
+                content_bounds_logical: [0, 0, 100, 100],
+                modal_parent: None,
+                blocking_modal_id: None,
+            },
+            binding: WindowBinding {
+                surface: ObjectId::null(),
+                toplevel: Toplevel::Native(ObjectId::null()),
+                focus_epoch: 0,
+            },
+            content_sequence: 0,
+            shell_generation: 0,
+        }
     }
 }

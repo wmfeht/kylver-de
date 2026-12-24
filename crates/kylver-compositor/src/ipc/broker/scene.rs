@@ -351,35 +351,34 @@ impl Channel {
     }
 
     fn cancel_scene_targets(&mut self) -> bool {
-        if self.stop_hover.take().is_some() {
-            return true;
-        }
+        let mut cancelled = self.stop_hover.take().is_some();
         if let Some(mut window) = self.window.take() {
             window.revoke();
-            return true;
+            cancelled = true;
         }
         if let Some(mut output) = self.output.take() {
             output.revoke();
-            return true;
+            cancelled = true;
         }
-        false
+        cancelled
     }
 
     #[cfg(debug_assertions)]
     fn cancel_demos(&mut self) -> bool {
+        let mut cancelled = false;
         if let Some(mut consent) = self.consent.take() {
             consent.revoke();
-            return true;
+            cancelled = true;
         }
         if let Some(mut activity) = self.activity.take() {
             activity.revoke();
-            return true;
+            cancelled = true;
         }
         if self.drill_deadline.take().is_some() {
             tracing::info!("STOP badge drill cancelled");
-            return true;
+            cancelled = true;
         }
-        false
+        cancelled
     }
 
     pub(super) fn cancel(&mut self, state: &KylverState) -> bool {
@@ -388,6 +387,7 @@ impl Channel {
         {
             self.block_queued_activity = true;
         }
+        let mut cancelled = false;
         let mut lease = self.lease.take();
         if let Some(mut watch) = self.watch.take() {
             send(&mut watch.peer, Event::Revoked);
@@ -398,18 +398,16 @@ impl Channel {
                 .is_some_and(consent::Receipt::launcher)
             {
                 // Consume Escape even if a result disappeared before the next poll.
-                return true;
+                cancelled = true;
             }
             lease = Some(watch.lease);
         }
-        if self.cancel_scene_targets() {
-            return true;
-        }
+        cancelled |= self.cancel_scene_targets();
         #[cfg(debug_assertions)]
-        if self.cancel_demos() {
-            return true;
+        {
+            cancelled |= self.cancel_demos();
         }
-        lease.is_some_and(|lease| lease.snapshot(state).is_some())
+        cancelled || lease.is_some_and(|lease| lease.snapshot(state).is_some())
     }
 
     // No production issuer until consent and a compositor-owned indicator are both available.
@@ -759,5 +757,67 @@ mod tests {
         state.dispatch(Action::LockSession);
         locked.poll(&listener, &executable, &mut state);
         assert!(!locked.shows_badge());
+    }
+
+    #[test]
+    fn broker_scene_stop_revokes_all_active_targets_without_short_circuiting() {
+        use kylver_protocol::ipc::broker::scene::{InspectOutput, InspectWindow};
+
+        let (_display, state) = state_with_display("stop-all-targets");
+        let exe = std::env::current_exe().expect("binary");
+        let executable = TrustedExecutable::sibling("kylver-broker", Some(&exe)).expect("peer");
+        let deadline = Instant::now() + HANDSHAKE;
+
+        let (win_client, win_server) = UnixStream::pair().expect("window pair");
+        win_client
+            .set_read_timeout(Some(HANDSHAKE))
+            .expect("win timeout");
+        let (out_client, out_server) = UnixStream::pair().expect("output pair");
+        out_client
+            .set_read_timeout(Some(HANDSHAKE))
+            .expect("out timeout");
+
+        let mut channel = Channel {
+            stop_hover: Some(window::StopHover::dummy_for_test(deadline)),
+            window: Some(window::Lease::dummy_for_test(
+                InspectWindow {
+                    version: VERSION,
+                    grant: 1.try_into().expect("grant"),
+                    window: 1,
+                },
+                win_server,
+                deadline,
+            )),
+            output: Some(output::Lease::dummy_for_test(
+                InspectOutput {
+                    version: VERSION,
+                    grant: 2.try_into().expect("grant"),
+                    output: 1.try_into().expect("output"),
+                },
+                out_server,
+                deadline,
+            )),
+            ..Channel::default()
+        };
+        #[cfg(debug_assertions)]
+        {
+            channel.drill_deadline = Some(deadline);
+        }
+
+        assert!(channel.stop(&state, &executable, "Escape"));
+        assert!(channel.stop_hover.is_none());
+        assert!(channel.window.is_none());
+        assert!(channel.output.is_none());
+        #[cfg(debug_assertions)]
+        assert!(channel.drill_deadline.is_none());
+        assert!(!channel.shows_badge());
+        assert!(matches!(
+            read_frame::<Event>(&mut io::BufReader::new(win_client), FRAME_BYTES),
+            Ok(Some(Event::Revoked))
+        ));
+        assert!(matches!(
+            read_frame::<Event>(&mut io::BufReader::new(out_client), FRAME_BYTES),
+            Ok(Some(Event::Revoked))
+        ));
     }
 }

@@ -137,6 +137,34 @@ impl Lease {
             send(peer, Event::Revoked);
         }
     }
+
+    #[cfg(test)]
+    pub(super) fn dummy_for_test(
+        scope: InspectWindow,
+        peer: UnixStream,
+        deadline: Instant,
+    ) -> Self {
+        Self {
+            projection: WindowProjection::dummy_for_test(scope),
+            deadline,
+            peer: Some(peer),
+            #[cfg(debug_assertions)]
+            receipt: None,
+            badge_epoch: None,
+            updates: None,
+        }
+    }
+}
+
+#[cfg(test)]
+impl StopHover {
+    pub(super) fn dummy_for_test(deadline: Instant) -> Self {
+        Self {
+            epoch: NonZeroU64::MIN,
+            shell_generation: 0,
+            deadline,
+        }
+    }
 }
 
 impl Channel {

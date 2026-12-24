@@ -74,7 +74,11 @@ impl KylverState {
                     out.wallpaper = resolved.path;
                     out.wallpaper_fit = Some(resolved.fit);
                 }
-                if let Some(core_out) = self.core.output(managed.id) {
+                out.exclusive_zones = None;
+                out.usable_bounds_logical = None;
+                if managed.is_independent()
+                    && let Some(core_out) = self.core.output(managed.id)
+                {
                     let insets = core_out.insets.clamped();
                     let usable = core_out.usable_global_rect();
                     out.exclusive_zones =
@@ -240,33 +244,6 @@ impl KylverState {
         self.perf.record_frame();
     }
 
-    fn window_content_geometry(
-        &self,
-        id: kylver_core::WindowId,
-        pose_rect: kylver_core::Rect,
-    ) -> ([i32; 4], [i32; 4]) {
-        let insets = crate::ssd_input::window_content_insets(
-            self,
-            id,
-            kylver_ssd::SsdNegotiationPolicy::default(),
-        );
-        let content = insets.content_rect(pose_rect);
-        (
-            [
-                insets.top.max(0.0).round() as i32,
-                insets.right.max(0.0).round() as i32,
-                insets.bottom.max(0.0).round() as i32,
-                insets.left.max(0.0).round() as i32,
-            ],
-            [
-                content.x.round() as i32,
-                content.y.round() as i32,
-                content.width.max(0.0).round() as i32,
-                content.height.max(0.0).round() as i32,
-            ],
-        )
-    }
-
     fn window_output_info(
         &self,
         id: kylver_core::WindowId,
@@ -310,8 +287,7 @@ impl KylverState {
             self.window_content_color_telemetry(id);
         let (hdr_override_source, has_hdr_override) =
             self.window_hdr_override_summary(id, output_id);
-        let (decoration_insets, content_bounds_logical) =
-            self.window_content_geometry(id, pose.rect);
+        let (decoration_insets, content_bounds_logical) = self.window_content_geometry(id, &pose);
         let modal_parent = self
             .modal_windows
             .contains(&id)

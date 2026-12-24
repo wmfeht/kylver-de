@@ -408,6 +408,9 @@ impl XdgShellHandler for KylverState {
             .surface_to_window
             .get(&surface.wl_surface().id())
             .copied();
+        if let Some(id) = win_id {
+            self.headless_modal_parents.remove(&id);
+        }
         if self.has_elevated_dialogs() || win_id.is_some_and(|id| self.is_elevated_dialog(id)) {
             self.sync_core_modal_parents();
         }
@@ -442,6 +445,7 @@ impl XdgDialogHandler for KylverState {
         } else {
             let was_focused = self.core.focused_window() == Some(id);
             let parent_id = self.modal_parent_window(id);
+            self.headless_modal_parents.remove(&id);
             if self.modal_windows.remove(&id) {
                 self.sync_core_modal_parents();
                 self.restore_focus_after_modal(parent_id, was_focused);

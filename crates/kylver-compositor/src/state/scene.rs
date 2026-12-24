@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-use kylver_core::{Action, WindowPose};
+use kylver_core::{Action, Rect, WindowPose};
 use kylver_protocol::{
     ipc::{SceneTarget, broker::scene::PanelRouting},
     wayland::server::kylver_shell_manager_v1::PanelRole,
@@ -10,16 +10,21 @@ use smithay::wayland::seat::WaylandFocus;
 use super::KylverState;
 use crate::{focus::FocusTarget, shell_protocol::ShellPanelRecord};
 
-pub(super) fn logical_bounds(pose: &WindowPose) -> [i32; 4] {
+pub(super) fn scaled_outer_rect(pose: &WindowPose) -> Rect {
     let width = (pose.rect.width * pose.scale).max(0.0);
     let height = (pose.rect.height * pose.scale).max(0.0);
     let x = pose.rect.x + (pose.rect.width - width) * pose.anchor.x;
     let y = pose.rect.y + (pose.rect.height - height) * pose.anchor.y;
+    Rect::new(x, y, width, height)
+}
+
+pub(super) fn logical_bounds(pose: &WindowPose) -> [i32; 4] {
+    let rect = scaled_outer_rect(pose);
     [
-        x.round() as i32,
-        y.round() as i32,
-        width.round() as i32,
-        height.round() as i32,
+        rect.x.round() as i32,
+        rect.y.round() as i32,
+        rect.width.round() as i32,
+        rect.height.round() as i32,
     ]
 }
 

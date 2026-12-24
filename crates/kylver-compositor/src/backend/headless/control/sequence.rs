@@ -551,7 +551,8 @@ impl LoopData {
             return false;
         }
         self.state.modal_windows.insert(dialog);
-        self.state.core.set_modal_parent(dialog, Some(parent));
+        self.state.headless_modal_parents.insert(dialog, parent);
+        self.state.sync_core_modal_parents();
         self.state.bump_structure();
         true
     }

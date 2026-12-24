@@ -329,3 +329,134 @@ fn snapshot_geometry_fields_populate_and_round_trip_optionally() {
     assert!(win_json.get("decoration_insets").is_none());
     assert!(win_json.get("content_bounds_logical").is_none());
 }
+
+#[test]
+fn content_bounds_follow_scaled_pose_in_scene_and_snapshot() {
+    use kylver_core::{
+        Anchor, LayoutEngine, LayoutInput, LayoutOutput, Rect, WindowPose, reduce_with_layout,
+    };
+
+    struct ScaledPoseLayout;
+
+    impl LayoutEngine for ScaledPoseLayout {
+        fn compute(&mut self, input: &LayoutInput) -> Result<LayoutOutput, String> {
+            let mut poses = LayoutOutput::new();
+            for win in &input.windows {
+                poses.insert(
+                    win.id,
+                    WindowPose {
+                        rect: Rect::new(100.0, 80.0, 400.0, 300.0),
+                        scale: 0.5,
+                        anchor: Anchor { x: 0.25, y: 0.5 },
+                        ..WindowPose::default()
+                    },
+                );
+            }
+            Ok(poses)
+        }
+    }
+
+    let mut scene = Scene::new();
+    let app = map_wayland_toplevel(&mut scene.display, &mut scene.state, "app.scale", "Scaled");
+    scene
+        .state
+        .dispatch(Action::FocusWindow { id: app.window_id });
+    settle_frames(&mut scene);
+
+    let mut layout = ScaledPoseLayout;
+    let _ = reduce_with_layout(&mut scene.state.core, Action::Relayout, Some(&mut layout));
+    scene
+        .state
+        .reconciler
+        .reconcile_with_animations(&scene.state.core, 1.0 / 60.0, false);
+
+    let projection = scene
+        .state
+        .window_scene(window_scope(app.window_id.0))
+        .expect("window projection");
+    let snap = scene.state.compositor_snapshot();
+    let win = snap
+        .windows
+        .iter()
+        .find(|w| w.id == app.window_id.0)
+        .expect("window summary");
+
+    assert_eq!(projection.scene.bounds_logical, [150, 155, 200, 150]);
+    assert_eq!(win.geometry, [150, 155, 200, 150]);
+    let insets = projection.detail.decoration_insets;
+    assert_eq!(win.decoration_insets, Some(insets));
+    let expected = [
+        150 + insets[3],
+        155 + insets[0],
+        (200 - insets[1] - insets[3]).max(0),
+        (150 - insets[0] - insets[2]).max(0),
+    ];
+    assert_eq!(projection.detail.content_bounds_logical, expected);
+    assert_eq!(win.content_bounds_logical, Some(expected));
+}
+
+#[test]
+fn disabled_and_mirrored_outputs_omit_exclusive_zones_and_usable_bounds() {
+    use kylver_protocol::ipc::OutputSummary;
+
+    let mut scene = Scene::new();
+    let primary_id = scene.state.core.focused_output();
+    let primary_name = scene
+        .state
+        .outputs
+        .get(primary_id)
+        .expect("primary")
+        .info
+        .name
+        .clone();
+
+    let disabled_id = scene.state.add_output(OutputSummary {
+        name: "HDMI-DISABLED".into(),
+        width: 1280,
+        height: 720,
+        refresh_mhz: 60_000,
+        scale_120: 120,
+        enabled: false,
+        x: 1280,
+        y: 0,
+        ..OutputSummary::default()
+    });
+    let mirror_id = scene.state.add_output(OutputSummary {
+        name: "DP-MIRROR".into(),
+        width: 1280,
+        height: 720,
+        refresh_mhz: 60_000,
+        scale_120: 120,
+        enabled: true,
+        mirror_of: Some(primary_name.clone()),
+        x: 0,
+        y: 0,
+        ..OutputSummary::default()
+    });
+    for id in [disabled_id, mirror_id] {
+        scene.state.dispatch(Action::SetOutputInsets {
+            output: id,
+            insets: OutputInsets::new(24, 4, 8, 6),
+        });
+    }
+
+    let summaries = scene.state.enriched_output_summaries();
+    let primary = summaries
+        .iter()
+        .find(|o| o.name == primary_name)
+        .expect("primary summary");
+    assert!(primary.exclusive_zones.is_some());
+    assert!(primary.usable_bounds_logical.is_some());
+
+    for name in ["HDMI-DISABLED", "DP-MIRROR"] {
+        let out = summaries.iter().find(|o| o.name == name).expect(name);
+        assert_eq!(
+            out.exclusive_zones, None,
+            "{name} should omit exclusive_zones"
+        );
+        assert_eq!(
+            out.usable_bounds_logical, None,
+            "{name} should omit usable_bounds_logical"
+        );
+    }
+}

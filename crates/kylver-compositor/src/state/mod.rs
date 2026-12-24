@@ -395,6 +395,7 @@ pub struct KylverState {
     pub foreign_toplevels: ForeignToplevelRegistry,
     /// Set of currently modal `xdg_dialog_v1` managed windows.
     pub modal_windows: HashSet<WindowId>,
+    pub(crate) headless_modal_parents: HashMap<WindowId, WindowId>,
     /// Surfaces with a live `xdg_dialog_v1` role object (modal or non-modal).
     pub(crate) xdg_dialog_surfaces: HashSet<ObjectId>,
     /// Layered `rules/*.toml` store for placement, transparency, and HDR rules.

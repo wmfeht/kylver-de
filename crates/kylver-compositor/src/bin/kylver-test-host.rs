@@ -43,6 +43,8 @@ struct VirtualOutputSpec {
     y: Option<i32>,
 }
 
+const MAX_OUTPUT_COORD: i32 = 1_000_000;
+
 impl VirtualOutputSpec {
     fn validate(&self) -> Result<()> {
         ensure!(
@@ -54,6 +56,18 @@ impl VirtualOutputSpec {
             "output scale_120 out of bounds"
         );
         ensure!(self.transform <= 3, "output transform out of bounds");
+        if let Some(x) = self.x {
+            ensure!(
+                (-MAX_OUTPUT_COORD..=MAX_OUTPUT_COORD).contains(&x),
+                "output x coordinate out of bounds"
+            );
+        }
+        if let Some(y) = self.y {
+            ensure!(
+                (-MAX_OUTPUT_COORD..=MAX_OUTPUT_COORD).contains(&y),
+                "output y coordinate out of bounds"
+            );
+        }
         Ok(())
     }
 
@@ -93,14 +107,18 @@ fn apply_output_layout(host: &HeadlessHandle, specs: &[VirtualOutputSpec]) -> Re
         .map_or_else(|| "kylver-0".to_owned(), |o| o.name.clone());
     let primary = first.summary(first.name.clone().unwrap_or(primary_name), 0, 0);
     let configured = host.reconfigure_output(OutputId(1), primary)?;
-    let mut cursor_x = configured.x
-        + logical_output_size(
-            configured.width,
-            configured.height,
-            configured.scale_120,
-            configured.transform,
+    let mut cursor_x = configured
+        .x
+        .checked_add(
+            logical_output_size(
+                configured.width,
+                configured.height,
+                configured.scale_120,
+                configured.transform,
+            )
+            .width,
         )
-        .width;
+        .context("output layout x coordinate overflow")?;
     for (idx, spec) in rest.iter().enumerate() {
         let name = spec
             .name
@@ -113,7 +131,10 @@ fn apply_output_layout(host: &HeadlessHandle, specs: &[VirtualOutputSpec]) -> Re
             summary.scale_120,
             summary.transform,
         );
-        cursor_x = summary.x + size.width;
+        cursor_x = summary
+            .x
+            .checked_add(size.width)
+            .context("output layout x coordinate overflow")?;
         host.add_virtual_output(summary)?;
     }
     Ok(())
@@ -612,5 +633,8 @@ mod tests {
         assert!(parse_output_layout(r#"[{"size":[0,720]}]"#).is_err());
         assert!(parse_output_layout(r#"[{"size":[800,600],"transform":4}]"#).is_err());
         assert!(parse_output_layout(r#"[{"size":[800,600],"scale_120":10}]"#).is_err());
+        assert!(parse_output_layout(r#"[{"size":[800,600],"x":2147483647}]"#).is_err());
+        assert!(parse_output_layout(r#"[{"size":[800,600],"y":-2147483648}]"#).is_err());
+        assert!(parse_output_layout(r#"[{"size":[800,600],"x":-1280,"y":0}]"#).is_ok());
     }
 }

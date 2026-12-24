@@ -85,13 +85,25 @@ impl KylverState {
             .is_some_and(|w| w.output == key.output && w.workspace == key.index)
     }
 
+    fn live_modal_parent(&self, window_id: WindowId, parent_id: WindowId) -> Option<WindowId> {
+        (parent_id != window_id && self.core.window(parent_id).is_some()).then_some(parent_id)
+    }
+
+    fn headless_modal_parent(&self, window_id: WindowId) -> Option<WindowId> {
+        self.headless_mode
+            .then(|| self.headless_modal_parents.get(&window_id).copied())
+            .flatten()
+    }
+
     fn raw_modal_parent_window(&self, window_id: WindowId) -> Option<WindowId> {
         let ManagedWindow::Wayland(toplevel) = self.windows.get(&window_id)? else {
             return None;
         };
-        let parent_surface = toplevel.parent()?;
-        let parent_id = *self.surface_to_window.get(&parent_surface.id())?;
-        (parent_id != window_id && self.core.window(parent_id).is_some()).then_some(parent_id)
+        let parent_id = match toplevel.parent() {
+            Some(parent_surface) => *self.surface_to_window.get(&parent_surface.id())?,
+            None => self.headless_modal_parent(window_id)?,
+        };
+        self.live_modal_parent(window_id, parent_id)
     }
 
     /// Returns the immediate managed parent [`WindowId`] of a Wayland `xdg_toplevel` window, if
@@ -244,7 +256,7 @@ impl KylverState {
     /// Mirrors the current acyclic modal and non-modal dialog parent graphs into
     /// `kylver_core::CompositorState` so fullscreen focus rules preserve a fullscreen ancestor
     /// while its dialog child is focused, without enabling modal scrim or focus trapping.
-    pub(super) fn sync_core_modal_parents(&mut self) {
+    pub(crate) fn sync_core_modal_parents(&mut self) {
         let mut modal_links = Vec::new();
         let mut dialog_links = Vec::new();
         for &win_id in self.windows.keys() {
