@@ -1,30 +1,31 @@
 // SPDX-License-Identifier: MIT
 
 pub(crate) mod control;
+mod host;
 mod pointer;
 pub(crate) mod slider;
 
-use std::path::Path;
 use std::time::Instant;
 
 use anyhow::{Context, Result, ensure};
 use image::RgbaImage;
 use kylver_services::AudioDevice;
-use kylver_shell_core::{BarEdge, ComponentPanelDriver, PanelDriver};
-use kylver_shell_harness::{
-    HarnessConfig, HarnessMode, OfflinePanels, fixtures::FixtureProfile, render_runtime,
-};
+use kylver_shell_core::BarEdge;
+use kylver_shell_harness::fixtures::FixtureProfile;
 use rune::ElementInfo;
 use serde_json::{Value, json};
 
-use crate::scenario::{Edge, Fault, Selector, Variant};
+use self::host::Host;
+use crate::scenario::{Edge, Fault, KeyInput, Selector, Variant};
+use crate::views::launcher::LauncherSnapshot;
+use crate::views::settings::SettingsSnapshot;
 
 pub(crate) const POINTER_SETTLE_MS: u64 = 16;
 pub(crate) const FIXTURE_START_MS: u64 = 96;
 pub(crate) const ACTION_SETTLE_MS: u64 = 96;
 
 pub struct Desktop {
-    panels: OfflinePanels,
+    host: Host,
     bar_edge: BarEdge,
     pub now_ms: u64,
     pub recipient: Option<String>,
@@ -48,24 +49,15 @@ fn label(value: Option<&str>) -> Option<String> {
 
 impl Desktop {
     pub fn new(fixture: FixtureProfile, variant: &Variant) -> Result<Self> {
-        let [width, height] = variant.size;
         let bar_edge = match variant.edge {
             Edge::Left => BarEdge::Left,
             Edge::Right => BarEdge::Right,
             Edge::Top => BarEdge::Top,
             Edge::Bottom => BarEdge::Bottom,
         };
-        let panels = OfflinePanels::new(HarnessConfig {
-            mode: HarnessMode::Offline(fixture),
-            viewport_size: (width as f32, height as f32),
-            scale: variant.scale,
-            embedded_fonts: true,
-            edge: Some(bar_edge),
-            extensions_dir: Some(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../extensions")),
-            ..HarnessConfig::default()
-        })?;
+        let host = Host::open(fixture, variant, bar_edge)?;
         let mut desktop = Self {
-            panels,
+            host,
             bar_edge,
             now_ms: 0,
             recipient: None,
@@ -86,40 +78,35 @@ impl Desktop {
             }
             let delta = ms.min(16);
             self.now_ms += delta;
-            self.panels.step(self.now_ms, delta)?;
+            self.host.step(self.now_ms, delta)?;
             ms -= delta;
         }
         Ok(())
     }
 
     pub fn surface(&self) -> String {
-        self.panels.popup_owner().map_or_else(
-            || "bar".into(),
-            |owner| owner.trim_start_matches("kylver.").to_owned(),
-        )
+        self.host.surface()
     }
 
     pub(crate) fn bar_edge(&self) -> Option<BarEdge> {
-        (!self.panels.popup.is_visible()).then_some(self.bar_edge)
-    }
-
-    fn panel(&self) -> &ComponentPanelDriver {
-        if self.panels.popup.is_visible() {
-            &self.panels.popup
-        } else {
-            &self.panels.bar
-        }
+        self.host.bar_edge(self.bar_edge)
     }
 
     pub(crate) fn focus_key(&self) -> Option<&str> {
-        self.panel().cpu_runtime().runtime().presented_focus_key()
+        self.host.focus_key()
+    }
+
+    pub(crate) fn window_focused(&self) -> bool {
+        self.host.window_focused()
+    }
+
+    pub(crate) fn keyboard_exclusive(&self) -> bool {
+        self.host.keyboard_exclusive()
     }
 
     pub fn elements(&self) -> Vec<ElementInfo> {
-        self.panel()
-            .cpu_runtime()
-            .runtime()
-            .elements()
+        self.host
+            .raw_elements()
             .into_iter()
             .filter(|e| !e.exiting && e.visible[2] > 0. && e.visible[3] > 0. && e.opacity > 0.)
             .collect()
@@ -165,33 +152,75 @@ impl Desktop {
 
     pub(crate) fn activate(&mut self, element: &ElementInfo) -> Result<()> {
         let key = element.key.as_deref().context("unkeyed")?;
-        let panel = if self.panels.popup.is_visible() {
-            &mut self.panels.popup
-        } else {
-            &mut self.panels.bar
-        };
-        let runtime = panel.cpu_runtime_mut().runtime_mut();
         ensure!(
-            runtime.accessibility_action(key, rune::rune_a11y::Action::Click, None),
+            self.host
+                .accessibility_action(key, rune::rune_a11y::Action::Click, None),
             "unavailable action"
         );
         self.recipient = Some(key.into());
         self.advance(ACTION_SETTLE_MS)
     }
 
+    pub(crate) fn reveal(&mut self, selector: &Selector) -> Result<()> {
+        let key = match &selector.key {
+            Some(key) => key.clone(),
+            None => self
+                .find(selector)?
+                .and_then(|el| el.key)
+                .context("control not found for reveal")?,
+        };
+        self.host.reveal_key(&key)?;
+        self.advance(16)
+    }
+
+    pub(crate) fn hover_offset(&mut self, selector: &Selector, offset: [f32; 2]) -> Result<()> {
+        ensure!(
+            self.surface() == selector.within.surface,
+            "control surface mismatch"
+        );
+        let key = match &selector.key {
+            Some(key) => key.clone(),
+            None => self
+                .find(selector)?
+                .and_then(|el| el.key)
+                .context("control not found for hover")?,
+        };
+        let (x, y) = self.host.find_position(&key)?;
+        let target = self.host.hit_target();
+        self.host.pointer_move(target, x + offset[0], y + offset[1]);
+        self.recipient = Some(key);
+        self.advance(POINTER_SETTLE_MS)
+    }
+
+    pub(crate) fn send_key(&mut self, input: &KeyInput) -> Result<()> {
+        self.host.send_key(input)
+    }
+
+    pub(crate) fn launcher_snapshot(&self) -> Result<LauncherSnapshot> {
+        self.host.launcher_snapshot()
+    }
+
+    pub(crate) fn settings_snapshot(&self) -> Result<SettingsSnapshot> {
+        self.host.settings_snapshot()
+    }
+
     pub fn click(&mut self, element: &ElementInfo) -> Result<()> {
-        let before = self.panels.hub().pipewire().snapshot();
+        let before = self.host.panels().map(|p| p.hub().pipewire().snapshot());
         let hit = self.hover(element)?;
         self.press_and_release(hit)?;
-        if self.suppress {
-            self.panels.hub().pipewire().set_snapshot(before);
-            self.panels.hub().sync_service_snapshots();
+        if self.suppress
+            && let (Some(panels), Some(before)) = (self.host.panels(), before)
+        {
+            panels.hub().pipewire().set_snapshot(before);
+            panels.hub().sync_service_snapshots();
         }
         Ok(())
     }
 
     pub fn default_output(&self) -> Result<AudioDevice> {
-        self.panels
+        self.host
+            .panels()
+            .context("audio requires bar view")?
             .hub()
             .pipewire()
             .snapshot()
@@ -201,7 +230,10 @@ impl Desktop {
     }
 
     pub(crate) fn outputs(&self) -> Vec<AudioDevice> {
-        self.panels.hub().pipewire().snapshot().sinks
+        self.host
+            .panels()
+            .map(|p| p.hub().pipewire().snapshot().sinks)
+            .unwrap_or_default()
     }
 
     pub fn device(&self, id: u32) -> Result<AudioDevice> {
@@ -212,7 +244,12 @@ impl Desktop {
     }
 
     pub fn set_muted(&mut self, id: u32, muted: bool) -> Result<&'static str> {
-        let service = self.panels.hub().pipewire();
+        let service = self
+            .host
+            .panels()
+            .context("audio requires bar view")?
+            .hub()
+            .pipewire();
         let mut snapshot = service.snapshot();
         let device = snapshot
             .sinks
@@ -236,7 +273,12 @@ impl Desktop {
             Fault::SuppressServiceUpdate => self.suppress = true,
             Fault::DelayReply => self.delayed = true,
             Fault::ChangeDefaultDevice => {
-                let service = self.panels.hub().pipewire();
+                let service = self
+                    .host
+                    .panels()
+                    .context("audio requires bar view")?
+                    .hub()
+                    .pipewire();
                 let mut snapshot = service.snapshot();
                 let other = snapshot
                     .sinks
@@ -251,28 +293,17 @@ impl Desktop {
                 service.set_snapshot(snapshot);
                 self.advance(16)?;
             }
+            Fault::RemovePrecedingResult => self.host.remove_preceding_result()?,
         }
         Ok(())
     }
 
     pub(crate) fn image_geometry(&self) -> ([f64; 2], u32, u64) {
-        let panel = self.panel().cpu_runtime();
-        let origin = if self.panels.popup.is_visible() {
-            [0., 0.]
-        } else {
-            self.panels.bar_origin.map(f64::from)
-        };
-        (
-            origin,
-            (panel.runtime().state.ctx.scale * 120.).round() as u32,
-            u64::from(panel.frame_seq()),
-        )
+        self.host.image_geometry()
     }
 
     pub fn pixels(&self) -> Result<RgbaImage> {
-        let rt = self.panel().cpu_runtime().runtime();
-        let ctx = &rt.state.ctx;
-        Ok(render_runtime(rt, ctx.logical_size, ctx.scale)?.0)
+        self.host.pixels()
     }
 
     pub(crate) fn finish_reply(&mut self) -> Result<()> {
@@ -283,17 +314,34 @@ impl Desktop {
     }
 
     pub(crate) fn effects(&self) -> Vec<Value> {
-        self.panels.effects()
+        self.host.effects()
     }
 
     pub(crate) fn theme_preset(&self) -> String {
-        self.panels.hub().snapshot_arc().theme.active_preset.clone()
+        self.host.theme_preset()
     }
 
     pub fn observation(&self) -> Value {
-        let rt = self.panel().cpu_runtime();
-        json!({"renderer":"production-panel-driver","view_mode":"interactive","surface":self.surface(),
-            "frame_id":rt.frame_seq(),"at_ms":self.now_ms,"recipient":self.recipient,"effects":self.panels.effects(),
-            "devices":self.panels.hub().pipewire().snapshot().sinks})
+        let mut obs = json!({
+            "renderer":"production-panel-driver",
+            "view_mode":"interactive",
+            "surface":self.surface(),
+            "frame_id":self.host.frame_seq(),
+            "at_ms":self.now_ms,
+            "focus_key":self.focus_key(),
+            "window_focused":self.window_focused(),
+            "exclusive":self.keyboard_exclusive(),
+            "recipient":self.recipient,
+            "effects":self.host.effects(),
+        });
+        if let (Some(dst), Some(extra)) = (
+            obs.as_object_mut(),
+            self.host.extra_observation().as_object(),
+        ) {
+            for (k, v) in extra {
+                dst.insert(k.clone(), v.clone());
+            }
+        }
+        obs
     }
 }

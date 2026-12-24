@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 
 use kylver_protocol::automation::{ControlRange, ErrorCode as Code, command::Desired};
-use kylver_shell_core::PanelDriver;
 use kylver_shell_ui::luau_renderer::snap_slider_value;
 use rune::rune_a11y::{Action, ActionData, Node, NodeId, Role};
 
@@ -31,7 +30,10 @@ pub(crate) struct Adjustment {
 }
 
 impl Slider {
-    fn from_node(id: NodeId, node: &Node, frame: u64) -> Option<Self> {
+    pub(super) fn from_node(id: NodeId, node: &Node, frame: u64) -> Option<Self> {
+        if node.role() != Role::Slider {
+            return None;
+        }
         let unit = if node.label().is_some_and(|s| s.ends_with("(%)")) {
             "%"
         } else {
@@ -101,17 +103,7 @@ impl Slider {
 
 impl Desktop {
     pub(crate) fn slider(&self, key: &str) -> Option<Slider> {
-        let panel = self.panel().cpu_runtime();
-        let tree = panel.runtime().accessibility_tree();
-        let mut matches = tree
-            .nodes
-            .iter()
-            .filter(|(_, node)| node.author_id() == Some(key));
-        let (id, node) = matches.next()?;
-        if matches.next().is_some() || node.role() != Role::Slider {
-            return None;
-        }
-        Slider::from_node(*id, node, panel.frame_seq().into())
+        self.host.slider(key)
     }
 
     pub(crate) fn adjust(&mut self, change: Adjustment) -> Result<&'static str, Code> {
@@ -128,17 +120,8 @@ impl Desktop {
         if original.value == expected {
             return Ok("unchanged");
         }
-        let panel = if self.panels.popup.is_visible() {
-            &mut self.panels.popup
-        } else {
-            &mut self.panels.bar
-        };
         let data = (action == Action::SetValue).then_some(ActionData::NumericValue(expected));
-        if !panel
-            .cpu_runtime_mut()
-            .runtime_mut()
-            .accessibility_action(&key, action, data)
-        {
+        if !self.host.accessibility_action(&key, action, data) {
             return Err(Code::Blocked);
         }
         self.recipient = Some(key.clone());

@@ -188,9 +188,7 @@ mod tests {
     #[test]
     fn recording_requires_explicit_apps_without_fixture_clients() {
         for host in [
-            Host::Offline {
-                decisions_socket: None,
-            },
+            Host::Offline(crate::session::OfflineOptions::default()),
             Host::Isolated {
                 clients: 0,
                 apps: vec![],

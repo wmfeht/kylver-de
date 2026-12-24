@@ -19,9 +19,39 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::desktop::Desktop;
-use crate::scenario::{Edge, Variant};
+use crate::scenario::{Edge, LauncherPins, Variant, View};
 
 pub use transport::{record_stdio, socket, stdio};
+
+#[derive(Clone, Debug, Default)]
+pub struct OfflineOptions {
+    pub decisions_socket: Option<PathBuf>,
+    pub view: View,
+    pub theme: Option<String>,
+    pub launcher_pins: Option<LauncherPins>,
+}
+
+impl OfflineOptions {
+    pub fn validate(&self) -> Result<(), anyhow::Error> {
+        if let Some(theme) = &self.theme {
+            crate::scenario::validate_theme(theme)?;
+        }
+        crate::scenario::validate_view(&self.view, self.launcher_pins)
+    }
+
+    fn variant(&self) -> Variant {
+        let pins = self.launcher_pins.or_else(|| self.view.launcher_pins());
+        Variant {
+            id: "wide".into(),
+            size: [1440, 900],
+            scale: 1.,
+            edge: Edge::Top,
+            theme: self.theme.clone(),
+            launcher_pins: pins,
+            view: (!self.view.is_bar()).then(|| self.view.clone()),
+        }
+    }
+}
 
 type Response = Result<Value, Code>;
 
@@ -96,7 +126,7 @@ fn allowed_grants(requested: Vec<String>, socket: Option<&Path>) -> Vec<String> 
 }
 
 impl Session {
-    fn open(hello: HelloRequest, socket: Option<&Path>) -> Result<(Self, Value), Code> {
+    fn open(hello: HelloRequest, options: &OfflineOptions) -> Result<(Self, Value), Code> {
         if hello.version != VERSION {
             return Err(Code::UnsupportedVersion);
         }
@@ -107,17 +137,11 @@ impl Session {
         {
             return Err(Code::Unsupported);
         }
+        options.validate().map_err(|_| Code::InvalidArgument)?;
+        let socket = options.decisions_socket.as_deref();
         let grants = allowed_grants(hello.request, socket);
-        let desktop = Desktop::new(
-            FixtureProfile::Rich,
-            &Variant {
-                id: "wide".into(),
-                size: [1440, 900],
-                scale: 1.,
-                edge: Edge::Top,
-            },
-        )
-        .map_err(|_| Code::Unavailable)?;
+        let desktop = Desktop::new(FixtureProfile::Rich, &options.variant())
+            .map_err(|_| Code::Unavailable)?;
         let id = format!("offline-{}", std::process::id());
         let delivery_modes = images::modes(&grants);
         let welcome = fields(Hello {
@@ -212,7 +236,7 @@ pub enum App {
 
 pub enum Host {
     Isolated { clients: u8, apps: Vec<App> },
-    Offline { decisions_socket: Option<PathBuf> },
+    Offline(OfflineOptions),
 }
 
 enum Connection {
@@ -271,8 +295,8 @@ impl Connection {
                     crate::isolated::Isolated::open(request, *clients, apps.clone(), record)?;
                 Ok((Self::Isolated(Box::new(session)), welcome))
             }
-            Host::Offline { decisions_socket } => {
-                let (session, welcome) = Session::open(request, decisions_socket.as_deref())?;
+            Host::Offline(options) => {
+                let (session, welcome) = Session::open(request, options)?;
                 Ok((Self::Offline(Box::new(session)), welcome))
             }
         }
@@ -285,9 +309,7 @@ mod tests {
 
     #[test]
     fn session_clock_rejects_incompatible_hello_before_launching_the_host() {
-        let offline = || Host::Offline {
-            decisions_socket: None,
-        };
+        let offline = || Host::Offline(OfflineOptions::default());
         let isolated = |apps| Host::Isolated { clients: 2, apps };
         for (host, timing) in [
             (offline(), "hybrid"),

@@ -6,11 +6,29 @@ use anyhow::{Context, Result, ensure};
 use kylver_protocol::automation::{HelloRequest, Operation, VERSION, command::DesktopAction};
 use serde_json::{Value, json};
 
-use super::headless::{Run, Step, WindowAction};
+use super::headless::{Backend, Run, Step, WindowAction};
 use super::scene::{Bindings, Scene};
 use crate::isolated::Isolated;
 
+fn ensure_backend_supported(run: &Run) -> Result<()> {
+    ensure!(
+        run.backend == Backend::Headless,
+        "{}:1 nested backend is recognized and preflighted, but the private nested host runtime is not implemented",
+        run.name()
+    );
+    if let Some(outputs) = &run.outputs {
+        let default_only = outputs.len() == 1 && outputs[0].is_default_headless();
+        ensure!(
+            default_only,
+            "{}:1 custom headless output layouts are preflighted, but kylver-test-host currently only launches a single 1440x900@120 output",
+            run.name()
+        );
+    }
+    Ok(())
+}
+
 pub(super) fn headless(run: &Run) -> Result<()> {
+    ensure_backend_supported(run)?;
     let hello = HelloRequest {
         version: VERSION,
         timing: Some(run.timing),

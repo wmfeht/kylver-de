@@ -13,11 +13,15 @@ use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 
 use crate::desktop::Desktop;
-use crate::scenario::{Predicate, Run, Step};
+use crate::scenario::{
+    ControlTarget, FocusCheck, LauncherCheck, Predicate, RememberTarget, Run, Selector,
+    SettingsCheck, Step,
+};
 
 struct Replay {
     desktop: Desktop,
     devices: HashMap<String, u32>,
+    controls: HashMap<String, Selector>,
     trace: Vec<Value>,
     evidence: trace::Evidence,
 }
@@ -29,8 +33,20 @@ impl Replay {
             evidence: trace::Evidence::new(run, &desktop),
             desktop,
             devices: HashMap::new(),
+            controls: HashMap::new(),
             trace: Vec::new(),
         })
+    }
+
+    fn resolve_target(&self, target: &ControlTarget) -> Result<Selector> {
+        match target {
+            ControlTarget::Selector(selector) => Ok(selector.clone()),
+            ControlTarget::Ref { target } => self
+                .controls
+                .get(target)
+                .cloned()
+                .with_context(|| format!("missing control binding `{target}`")),
+        }
     }
 
     fn record(&mut self, line: usize, step: &Step) -> Result<()> {
@@ -43,10 +59,55 @@ impl Replay {
         result
     }
 
+    fn matches_focus(&self, check: &FocusCheck) -> bool {
+        check
+            .key
+            .as_deref()
+            .is_none_or(|key| self.desktop.focus_key() == Some(key))
+            && check
+                .window_focused
+                .is_none_or(|expected| self.desktop.window_focused() == expected)
+            && check
+                .exclusive
+                .is_none_or(|expected| self.desktop.keyboard_exclusive() == expected)
+    }
+
+    fn matches_launcher(&self, check: &LauncherCheck) -> Result<bool> {
+        let state = self.desktop.launcher_snapshot()?;
+        Ok(check.pins.is_none_or(|p| state.pins == p)
+            && check.rows.is_none_or(|r| state.rows == r)
+            && check
+                .selected_index
+                .is_none_or(|i| state.selected_index == i)
+            && check
+                .selection_preserved
+                .is_none_or(|v| state.selection_preserved == v)
+            && check
+                .focus_emitted_selected
+                .is_none_or(|v| state.focus_emitted_selected == v)
+            && check
+                .removed_not_focused
+                .is_none_or(|v| state.removed_not_focused == v))
+    }
+
+    fn matches_settings(&self, check: &SettingsCheck) -> Result<bool> {
+        let state = self.desktop.settings_snapshot()?;
+        Ok(check
+            .display
+            .as_deref()
+            .is_none_or(|d| state.display.as_deref() == Some(d))
+            && check.hdr.is_none_or(|h| state.hdr == Some(h))
+            && check.pending.is_none_or(|p| state.pending == p)
+            && check
+                .hardware_writes
+                .is_none_or(|w| state.hardware_writes == w))
+    }
+
     fn matches(&mut self, predicate: &Predicate) -> Result<bool> {
         match predicate {
             Predicate::Visible { visible } => {
-                let found = self.desktop.find(visible)?;
+                let selector = self.resolve_target(visible)?;
+                let found = self.desktop.find(&selector)?;
                 if let Some(el) = &found {
                     self.evidence.control(&self.desktop, el);
                 }
@@ -64,22 +125,48 @@ impl Replay {
                         .volume_pct
                         .is_none_or(|v| v == u32::from(actual.volume_pct)))
             }
+            Predicate::Focus { focus } => Ok(self.matches_focus(focus)),
+            Predicate::Launcher { launcher } => self.matches_launcher(launcher),
+            Predicate::Settings { settings } => self.matches_settings(settings),
         }
+    }
+
+    fn remember(&mut self, remember: &RememberTarget, alias: &str) -> Result<()> {
+        match remember {
+            RememberTarget::Device { .. } => {
+                let id = self.desktop.default_output()?.id;
+                self.evidence.device(id);
+                self.devices.insert(alias.to_owned(), id);
+            }
+            RememberTarget::Control { control } => {
+                let el = self.desktop.find(control)?.context("control not found")?;
+                self.evidence.control(&self.desktop, &el);
+                self.controls.insert(alias.to_owned(), control.clone());
+            }
+        }
+        Ok(())
     }
 
     fn run(&mut self, step: &Step) -> Result<()> {
         match step {
-            Step::Remember { alias, .. } => {
-                let id = self.desktop.default_output()?.id;
-                self.evidence.device(id);
-                self.devices.insert(alias.clone(), id);
-            }
+            Step::Remember { remember, alias } => self.remember(remember, alias)?,
             Step::Click { click } => {
-                let el = self.desktop.find(click)?.context("control not found")?;
+                let selector = self.resolve_target(click)?;
+                let el = self.desktop.find(&selector)?.context("control not found")?;
                 self.evidence.control(&self.desktop, &el);
                 self.desktop.click(&el)?;
                 self.desktop.finish_reply()?;
             }
+            Step::Hover { hover } => {
+                let selector = self.resolve_target(&hover.target)?;
+                self.desktop
+                    .hover_offset(&selector, hover.offset.unwrap_or([0., 0.]))?;
+            }
+            Step::Reveal { reveal } => {
+                let selector = self.resolve_target(reveal)?;
+                self.desktop.reveal(&selector)?;
+            }
+            Step::Key { key } => self.desktop.send_key(key)?,
             Step::Activate { activate } => {
                 let id = self
                     .devices

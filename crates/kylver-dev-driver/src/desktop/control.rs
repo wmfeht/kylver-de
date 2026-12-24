@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 
 use kylver_protocol::automation::{ControlState, ErrorCode as Code, NameStatus, command::Desired};
-use kylver_shell_core::PanelDriver;
 use rune::ElementInfo;
 use rune::rune_a11y::{Action, Node, NodeId, Role, Toggled};
 
@@ -211,51 +210,17 @@ pub(crate) fn control_states(
     .collect()
 }
 
-fn scroll_parent_token(ancestor: &ElementInfo) -> String {
-    match &ancestor.key {
-        Some(key) => format!("k:{key}"),
-        None => format!("p:{}", ancestor.path),
-    }
-}
-
 impl Desktop {
     pub(crate) fn viewport_size(&self) -> (f32, f32) {
-        self.panel().cpu_runtime().runtime().state.ctx.logical_size
+        self.host.viewport_size()
     }
 
     pub(crate) fn control_node(&self, key: &str) -> Option<ControlNode> {
-        let panel = self.panel().cpu_runtime();
-        let tree = panel.runtime().accessibility_tree();
-        let mut matches = tree
-            .nodes
-            .iter()
-            .filter(|(_, node)| node.author_id() == Some(key));
-        let (id, node) = matches.next()?;
-        if matches.next().is_some() {
-            return None;
-        }
-        Some(ControlNode::from_node(*id, node, panel.frame_seq().into()))
+        self.host.control_node(key)
     }
 
     pub(crate) fn scroll_parent_id(&self, el: &ElementInfo) -> Option<String> {
-        let all = self.panel().cpu_runtime().runtime().elements();
-        let start = all
-            .iter()
-            .find(|candidate| candidate.path == el.path && candidate.key == el.key)?;
-        let mut parent_idx = start.parent;
-        let mut steps = 0;
-        while let Some(idx) = parent_idx {
-            if steps >= all.len() {
-                return None;
-            }
-            steps += 1;
-            let ancestor = all.get(idx)?;
-            if ancestor.scroll_axes[0] || ancestor.scroll_axes[1] {
-                return Some(scroll_parent_token(ancestor));
-            }
-            parent_idx = ancestor.parent;
-        }
-        None
+        self.host.scroll_parent_id(el)
     }
 
     fn live_keyed_element(&self, key: &str) -> Option<ElementInfo> {
@@ -329,16 +294,9 @@ impl Desktop {
             ControlAction::SetChecked(_) | ControlAction::Select => Action::Click,
             ControlAction::Reveal => Action::ScrollIntoView,
         };
-        let panel = if self.panels.popup.is_visible() {
-            &mut self.panels.popup
-        } else {
-            &mut self.panels.bar
-        };
-        let queued = panel.cpu_runtime_mut().runtime_mut().accessibility_action(
-            &change.key,
-            rune_action,
-            None,
-        );
+        let queued = self
+            .host
+            .accessibility_action(&change.key, rune_action, None);
         if !queued {
             return Err(Code::Blocked);
         }
@@ -483,6 +441,9 @@ mod tests {
                 size: [1440, 900],
                 scale: 1.,
                 edge: crate::scenario::Edge::Top,
+                theme: None,
+                launcher_pins: None,
+                view: None,
             },
         )
         .expect("desktop");
@@ -508,6 +469,9 @@ mod tests {
                 size: [1440, 900],
                 scale: 1.,
                 edge: crate::scenario::Edge::Top,
+                theme: None,
+                launcher_pins: None,
+                view: None,
             },
         )
         .expect("desktop");

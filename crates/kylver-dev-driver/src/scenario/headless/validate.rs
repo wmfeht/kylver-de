@@ -6,17 +6,22 @@ use anyhow::{Result, ensure};
 use kylver_core::{MAX_OVERVIEW_FILTER_CHARS, WorkspaceKey};
 use kylver_protocol::automation::{Limits, command::DesktopAction};
 
-use super::{OutputCheck, Predicate, Selector, Step, Window, WindowAction, WindowCheck, valid_id};
+use super::{
+    Backend, OutputCheck, Predicate, Selector, Step, Window, WindowAction, WindowCheck, valid_id,
+};
 use crate::isolated::output::Topology;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Binding {
     Window(u8),
     Output(u8),
+    StaticOutput(usize),
 }
 
-#[derive(Default)]
 pub(super) struct Preflight {
+    backend: Backend,
+    initial_outputs: usize,
+    multi_output_variant: bool,
     aliases: HashMap<String, Binding>,
     closed: std::collections::HashSet<u8>,
     mutations: usize,
@@ -24,6 +29,22 @@ pub(super) struct Preflight {
 }
 
 impl Preflight {
+    pub(super) fn new(
+        backend: Backend,
+        initial_outputs: usize,
+        multi_output_variant: bool,
+    ) -> Self {
+        Self {
+            backend,
+            initial_outputs,
+            multi_output_variant,
+            aliases: HashMap::new(),
+            closed: std::collections::HashSet::new(),
+            mutations: 0,
+            topology: Topology::default(),
+        }
+    }
+
     pub(super) fn step(&mut self, step: &Step, clients: u8, virtual_only: bool) -> Result<()> {
         match step {
             Step::Remember { remember, alias } => self.bind(remember, alias, clients)?,
@@ -36,7 +57,15 @@ impl Preflight {
                 self.mutations += 1;
             }
             Step::Fault { fault } => {
+                ensure!(
+                    self.backend == Backend::Headless,
+                    "output hotplug requires headless backend"
+                );
                 ensure!(virtual_only, "output hotplug requires virtual timing");
+                ensure!(
+                    !self.multi_output_variant,
+                    "output hotplug is unsupported with multi-output variants"
+                );
                 self.topology = self
                     .topology
                     .change(fault.hotplug_output)
@@ -66,11 +95,17 @@ impl Preflight {
                     index.ok_or_else(|| anyhow::anyhow!("window unavailable in a variant"))?,
                 )
             }
-            Selector::Output(index) => Binding::Output(
-                self.topology
-                    .generation(*index)
-                    .ok_or_else(|| anyhow::anyhow!("output unavailable"))?,
-            ),
+            Selector::Output(index) => {
+                if *index < self.initial_outputs && self.multi_output_variant {
+                    Binding::StaticOutput(*index)
+                } else {
+                    Binding::Output(
+                        self.topology
+                            .generation(*index)
+                            .ok_or_else(|| anyhow::anyhow!("output unavailable"))?,
+                    )
+                }
+            }
         };
         ensure!(
             valid_id(alias) && self.aliases.insert(alias.to_owned(), binding).is_none(),
@@ -88,7 +123,7 @@ impl Preflight {
 
     fn current_output(&self, alias: &str) -> Result<()> {
         match self.aliases.get(alias) {
-            Some(Binding::Output(0)) => Ok(()),
+            Some(Binding::Output(0) | Binding::StaticOutput(_)) => Ok(()),
             Some(Binding::Output(generation)) => {
                 ensure!(
                     self.topology.generation(1) == Some(*generation),
@@ -158,7 +193,10 @@ impl Preflight {
             }
             Predicate::Output(check) => {
                 ensure!(
-                    matches!(self.aliases.get(&check.target), Some(Binding::Output(_))),
+                    matches!(
+                        self.aliases.get(&check.target),
+                        Some(Binding::Output(_) | Binding::StaticOutput(_))
+                    ),
                     "unresolved output alias"
                 );
                 check.validate()?;

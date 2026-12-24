@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::OpenOptions;
 use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
@@ -13,7 +13,14 @@ use serde::{Deserialize, Serialize};
 
 mod execute;
 pub mod headless;
+pub mod options;
 mod scene;
+
+pub use options::{
+    DEFAULT_SETTINGS_TARGET, FocusCheck, KeyInput, LauncherCheck, LauncherPins, SettingsCheck,
+    View, is_ordinary_modal_id, is_valid_theme, validate_settings_target, validate_theme,
+    validate_view,
+};
 
 #[cfg(test)]
 mod tests;
@@ -25,6 +32,12 @@ struct Header {
     scenario: String,
     host: String,
     fixture: String,
+    #[serde(default)]
+    theme: Option<String>,
+    #[serde(default)]
+    launcher_pins: Option<LauncherPins>,
+    #[serde(default)]
+    view: Option<View>,
     #[serde(default = "default_variants")]
     variants: Vec<Variant>,
 }
@@ -35,6 +48,9 @@ fn default_variants() -> Vec<Variant> {
         size: default_size(),
         scale: default_scale(),
         edge: Edge::Top,
+        theme: None,
+        launcher_pins: None,
+        view: None,
     }]
 }
 
@@ -48,6 +64,12 @@ pub struct Variant {
     pub scale: f32,
     #[serde(default)]
     pub edge: Edge,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launcher_pins: Option<LauncherPins>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<View>,
 }
 
 fn default_size() -> [u32; 2] {
@@ -71,12 +93,21 @@ pub enum Edge {
 #[serde(deny_unknown_fields, untagged)]
 pub enum Step {
     Remember {
-        remember: Device,
+        remember: RememberTarget,
         #[serde(rename = "as")]
         alias: String,
     },
     Click {
-        click: Selector,
+        click: ControlTarget,
+    },
+    Hover {
+        hover: HoverTarget,
+    },
+    Reveal {
+        reveal: ControlTarget,
+    },
+    Key {
+        key: KeyInput,
     },
     Activate {
         activate: Activation,
@@ -117,12 +148,32 @@ pub enum Fault {
     SuppressServiceUpdate,
     DelayReply,
     ChangeDefaultDevice,
+    RemovePrecedingResult,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, untagged)]
+pub enum RememberTarget {
+    Device { device: String },
+    Control { control: Selector },
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, untagged)]
+pub enum ControlTarget {
+    Ref {
+        #[serde(rename = "ref")]
+        target: String,
+    },
+    Selector(Selector),
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct Device {
-    pub device: String,
+pub struct HoverTarget {
+    pub target: ControlTarget,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<[f32; 2]>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -134,13 +185,13 @@ pub struct Activation {
     pub value: bool,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Scope {
     pub surface: String,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Selector {
     pub within: Scope,
@@ -152,8 +203,11 @@ pub struct Selector {
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, untagged)]
 pub enum Predicate {
-    Visible { visible: Selector },
+    Visible { visible: ControlTarget },
     Device { device: DeviceState },
+    Focus { focus: FocusCheck },
+    Launcher { launcher: LauncherCheck },
+    Settings { settings: SettingsCheck },
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -200,25 +254,101 @@ pub(crate) fn validate_selector(selector: &Selector) -> Result<()> {
     Ok(())
 }
 
-fn validate(step: &Step, aliases: &mut HashSet<String>) -> Result<()> {
-    match step {
-        Step::Remember { remember, alias } => {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AliasKind {
+    Device,
+    Control,
+}
+
+fn require_alias(aliases: &HashMap<String, AliasKind>, name: &str, kind: AliasKind) -> Result<()> {
+    match aliases.get(name) {
+        Some(actual) if *actual == kind => Ok(()),
+        Some(_) => anyhow::bail!("alias `{name}` has incompatible kind"),
+        None => match kind {
+            AliasKind::Device => anyhow::bail!("unresolved device alias"),
+            AliasKind::Control => anyhow::bail!("unresolved control alias"),
+        },
+    }
+}
+
+fn validate_control_target(
+    target: &ControlTarget,
+    aliases: &HashMap<String, AliasKind>,
+) -> Result<()> {
+    match target {
+        ControlTarget::Ref { target } => require_alias(aliases, target, AliasKind::Control),
+        ControlTarget::Selector(selector) => validate_selector(selector),
+    }
+}
+
+fn validate_predicate(
+    predicate: &Predicate,
+    view: &View,
+    aliases: &HashMap<String, AliasKind>,
+) -> Result<()> {
+    match predicate {
+        Predicate::Visible { visible } => validate_control_target(visible, aliases),
+        Predicate::Device { device } => {
+            ensure!(view.is_bar(), "device predicate requires bar view");
+            require_alias(aliases, &device.target, AliasKind::Device)?;
             ensure!(
-                remember.device == "default_output",
-                "unknown device selector"
+                device.muted.is_some() || device.volume_pct.is_some(),
+                "empty predicate"
             );
-            ensure!(
-                valid_id(alias) && aliases.insert(alias.clone()),
-                "invalid or duplicate alias"
-            );
+            Ok(())
         }
-        Step::Click { click } => validate_selector(click)?,
+        Predicate::Focus { focus } => options::validate_focus_check(focus),
+        Predicate::Launcher { launcher } => options::validate_launcher_check(view, launcher),
+        Predicate::Settings { settings } => options::validate_settings_check(view, settings),
+    }
+}
+
+fn validate_remember(
+    remember: &RememberTarget,
+    alias: &str,
+    view: &View,
+    aliases: &mut HashMap<String, AliasKind>,
+) -> Result<()> {
+    let kind = match remember {
+        RememberTarget::Device { device } => {
+            ensure!(view.is_bar(), "device alias requires bar view");
+            ensure!(device == "default_output", "unknown device selector");
+            AliasKind::Device
+        }
+        RememberTarget::Control { control } => {
+            validate_selector(control)?;
+            AliasKind::Control
+        }
+    };
+    ensure!(
+        valid_id(alias) && aliases.insert(alias.to_owned(), kind).is_none(),
+        "invalid or duplicate alias"
+    );
+    Ok(())
+}
+
+fn validate(step: &Step, view: &View, aliases: &mut HashMap<String, AliasKind>) -> Result<()> {
+    match step {
+        Step::Remember { remember, alias } => validate_remember(remember, alias, view, aliases)?,
+        Step::Click { click } | Step::Reveal { reveal: click } => {
+            validate_control_target(click, aliases)?;
+        }
+        Step::Hover { hover } => {
+            validate_control_target(&hover.target, aliases)?;
+            if let Some(offset) = hover.offset {
+                ensure!(
+                    offset
+                        .iter()
+                        .all(|v| v.is_finite() && (-512.0..=512.0).contains(v)),
+                    "invalid hover offset"
+                );
+            }
+        }
+        Step::Key { key } => options::validate_key(key)?,
         Step::Activate { activate } => {
+            ensure!(view.is_bar(), "device activation requires bar view");
             ensure!(activate.action == "set_muted", "unsupported action");
-            ensure!(
-                aliases.contains(&activate.target),
-                "unresolved device alias"
-            );
+            require_alias(aliases, &activate.target, AliasKind::Device)?;
         }
         Step::Wait { timeout_ms, .. } if *timeout_ms > 15000 => {
             anyhow::bail!("wait exceeds 15000 ms")
@@ -228,26 +358,47 @@ fn validate(step: &Step, aliases: &mut HashSet<String>) -> Result<()> {
         }
         | Step::Expect {
             expect: predicate, ..
-        } => match predicate {
-            Predicate::Visible { visible } => validate_selector(visible)?,
-            Predicate::Device { device } => {
-                ensure!(aliases.contains(&device.target), "unresolved device alias");
-                ensure!(
-                    device.muted.is_some() || device.volume_pct.is_some(),
-                    "empty predicate"
-                );
-            }
-        },
+        } => validate_predicate(predicate, view, aliases)?,
         Step::Tick { tick } => ensure!(tick.ms <= 15000, "tick exceeds 15000 ms"),
+        Step::Fault {
+            fault: Fault::RemovePrecedingResult,
+        } => ensure!(
+            view.is_launcher(),
+            "remove_preceding_result requires launcher view"
+        ),
         Step::Fault { .. } => {}
     }
     Ok(())
 }
 
-pub(crate) fn parse(text: &str) -> Result<Vec<Run>> {
-    let mut lines = text.lines();
-    let header: Header =
-        serde_json::from_str(lines.next().context("missing header")?).context("line 1")?;
+fn check_object_options(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    label: &str,
+) -> Result<()> {
+    for key in ["theme", "launcher_pins", "view"] {
+        ensure!(
+            obj.get(key).is_none_or(|v| !v.is_null()),
+            "null {label}`{key}` option"
+        );
+    }
+    Ok(())
+}
+
+fn reject_null_options(line: &str) -> Result<()> {
+    let value: serde_json::Value = serde_json::from_str(line)?;
+    let Some(obj) = value.as_object() else {
+        return Ok(());
+    };
+    check_object_options(obj, "")?;
+    if let Some(variants) = obj.get("variants").and_then(serde_json::Value::as_array) {
+        for variant in variants.iter().filter_map(serde_json::Value::as_object) {
+            check_object_options(variant, "variant ")?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_header(header: &Header) -> Result<FixtureProfile> {
     ensure!(
         header.host == "offline" && header.version == 1,
         "expected offline scenario version 1"
@@ -257,25 +408,70 @@ pub(crate) fn parse(text: &str) -> Result<Vec<Run>> {
         (1..=64).contains(&header.variants.len()),
         "expected 1 to 64 variants"
     );
-    let fixture = header.fixture.parse().map_err(anyhow::Error::msg)?;
-    let mut aliases = HashSet::new();
+    if let Some(theme) = &header.theme {
+        options::validate_theme(theme)?;
+    }
+    if let Some(view) = &header.view {
+        options::validate_view(view, header.launcher_pins)?;
+    }
+    header.fixture.parse().map_err(anyhow::Error::msg)
+}
+
+fn parse_steps<'a>(scenario: &str, lines: impl Iterator<Item = &'a str>) -> Result<Arc<[Step]>> {
     let mut steps = Vec::new();
     for (index, line) in lines.enumerate() {
-        let context = || format!("{}:{}", header.scenario, index + 2);
+        let context = || format!("{scenario}:{}", index + 2);
         ensure!(
             line.len() <= 65536 && index < 4096,
             "{} exceeds scenario limits",
             context()
         );
-        let step = serde_json::from_str(line).with_context(context)?;
-        validate(&step, &mut aliases).with_context(context)?;
-        steps.push(step);
+        steps.push(serde_json::from_str(line).with_context(context)?);
     }
     ensure!(!steps.is_empty(), "missing commands");
-    let steps: Arc<[Step]> = steps.into();
+    Ok(steps.into())
+}
+
+fn resolve_variant(header: &Header, mut variant: Variant) -> Result<Variant> {
+    if variant.theme.is_none() {
+        variant.theme.clone_from(&header.theme);
+    }
+    if let Some(theme) = &variant.theme {
+        options::validate_theme(theme)?;
+    }
+    if variant.view.is_none() {
+        variant.view.clone_from(&header.view);
+    }
+    let effective_pins = variant.launcher_pins.or(header.launcher_pins);
+    let view = variant.view.as_ref().unwrap_or(&View::Bar);
+    options::validate_view(view, effective_pins)?;
+    if variant.launcher_pins.is_none() {
+        variant.launcher_pins = effective_pins.or_else(|| view.launcher_pins());
+    }
+    Ok(variant)
+}
+
+fn validate_steps_for_variant(scenario: &str, steps: &[Step], variant: &Variant) -> Result<()> {
+    let view = variant.view.as_ref().unwrap_or(&View::Bar);
+    let mut aliases = HashMap::new();
+    for (index, step) in steps.iter().enumerate() {
+        validate(step, view, &mut aliases)
+            .with_context(|| format!("{}:{}", scenario, index + 2))?;
+    }
+    Ok(())
+}
+
+pub(crate) fn parse(text: &str) -> Result<Vec<Run>> {
+    let mut lines = text.lines();
+    let header_line = lines.next().context("missing header")?;
+    reject_null_options(header_line).context("line 1")?;
+    let header: Header = serde_json::from_str(header_line).context("line 1")?;
+    let fixture = validate_header(&header).context("line 1")?;
+    let steps = parse_steps(&header.scenario, lines)?;
     let mut seen = HashSet::new();
     let mut runs = Vec::new();
-    for variant in header.variants {
+    for raw_variant in header.variants.iter().cloned() {
+        let variant = resolve_variant(&header, raw_variant).context("line 1")?;
         ensure!(
             valid_id(&variant.id) && seen.insert(variant.id.clone()),
             "invalid or duplicate variant"
@@ -288,6 +484,7 @@ pub(crate) fn parse(text: &str) -> Result<Vec<Run>> {
                     .all(|&s| s > 0 && s <= 8192 && s as f32 * variant.scale <= 4096.),
             "invalid variant dimensions"
         );
+        validate_steps_for_variant(&header.scenario, &steps, &variant)?;
         runs.push(Run {
             scenario: header.scenario.clone(),
             fixture,

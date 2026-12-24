@@ -96,12 +96,28 @@ impl Session {
             .take(limit)
             .map(|e| self.control(e))
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(
-            json!({"session":self.id,"environment":"offline","surface":surface,"structural_revision":self.revision,
+        let mut payload = json!({"session":self.id,"environment":"offline","surface":surface,"structural_revision":self.revision,
             "virtual_ms": self.desktop.now_ms, "renderer":"production-panel-driver","view_mode":"interactive",
-            "focus_key": self.desktop.focus_key(), "controls":controls,
-            "locked":false,"settling":false,"max_outcome_strength":"rendered_offline","granted":self.grants}),
-        )
+            "focus_key": self.desktop.focus_key(), "window_focused": self.desktop.window_focused(),
+            "exclusive": self.desktop.keyboard_exclusive(), "controls":controls,
+            "locked":false,"settling":false,"max_outcome_strength":"rendered_offline","granted":self.grants});
+        if let Ok(state) = self.desktop.launcher_snapshot() {
+            payload["launcher"] = json!({
+                "pins": state.pins,
+                "rows": state.rows,
+                "selected_index": state.selected_index,
+                "selection_preserved": state.selection_preserved,
+            });
+        }
+        if let Ok(state) = self.desktop.settings_snapshot() {
+            payload["settings"] = json!({
+                "display": state.display,
+                "hdr": state.hdr,
+                "pending": state.pending,
+                "hardware_writes": state.hardware_writes,
+            });
+        }
+        Ok(payload)
     }
 
     fn control_binding(&self, el: &ElementInfo) -> Result<Binding, Code> {
@@ -297,7 +313,7 @@ mod tests {
                 journal: false,
                 timing: None,
             },
-            None,
+            &crate::session::OfflineOptions::default(),
         )
         .expect("session");
         let mut el = session.desktop.elements().into_iter().next().expect("el");
