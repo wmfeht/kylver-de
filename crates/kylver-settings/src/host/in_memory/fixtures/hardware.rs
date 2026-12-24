@@ -215,6 +215,7 @@ fn external_display() -> OutputSummary {
         effective_peak_nits: 1000,
         output_bpc: 10,
         hdr_revert_remaining_secs: None,
+        ..OutputSummary::default()
     }
 }
 pub(super) fn power_lock() -> PowerLockSnapshot {
