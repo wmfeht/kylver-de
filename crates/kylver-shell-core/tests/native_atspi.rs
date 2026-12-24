@@ -22,7 +22,9 @@ const REGISTRY_DEST: &str = "org.a11y.atspi.Registry";
 const ROOT_PATH: &str = "/org/a11y/atspi/accessible/root";
 const ACCESSIBLE_IFACE: &str = "org.a11y.atspi.Accessible";
 const ACTION_IFACE: &str = "org.a11y.atspi.Action";
+const TEXT_IFACE: &str = "org.a11y.atspi.Text";
 const VALUE_IFACE: &str = "org.a11y.atspi.Value";
+const SECRET_TOKEN: &str = "super-secret-token";
 
 const CHILD_ENV: &str = "KYLVER_NATIVE_A11Y_CHILD";
 const RESULT_ENV: &str = "KYLVER_NATIVE_A11Y_RESULT";
@@ -128,7 +130,7 @@ fn run_child(mode: &str) {
     let state = AppState {
         clicks: Rc::clone(&clicks),
         slider: Rc::clone(&slider),
-        secret: "super-secret-token".to_owned(),
+        secret: SECRET_TOKEN.to_owned(),
     };
     let mut runtime = CpuPanelRuntime::new("native-a11y-it", state, app_view, (320.0, 200.0), 1.0)
         .expect("runtime");
@@ -293,6 +295,12 @@ async fn setup_private_bus(
     Ok((conn, address, daemon, registry))
 }
 
+fn all_controls_present(nodes: &[NodeInfo]) -> bool {
+    ["Apply Settings", "Brightness", "Passphrase"]
+        .iter()
+        .all(|expected| nodes.iter().any(|n| n.name == *expected))
+}
+
 async fn wait_for_controls(conn: &Connection, child: &mut Guard) -> Vec<NodeInfo> {
     loop {
         let mut walker = TreeWalker {
@@ -300,9 +308,7 @@ async fn wait_for_controls(conn: &Connection, child: &mut Guard) -> Vec<NodeInfo
             nodes: Vec::new(),
         };
         let _ = walker.visit(REGISTRY_DEST, ROOT_PATH, 0).await;
-        let has_btn = walker.nodes.iter().any(|n| n.name == "Apply Settings");
-        let has_slider = walker.nodes.iter().any(|n| n.name == "Brightness");
-        if has_btn && has_slider {
+        if all_controls_present(&walker.nodes) {
             return walker.nodes;
         }
         assert!(
@@ -313,11 +319,67 @@ async fn wait_for_controls(conn: &Connection, child: &mut Guard) -> Vec<NodeInfo
     }
 }
 
+async fn proxy_for<'a>(
+    conn: &'a Connection,
+    node: &'a NodeInfo,
+    iface: &'static str,
+) -> zbus::Result<Proxy<'a>> {
+    ProxyBuilder::<Proxy<'a>>::new(conn)
+        .destination(node.dest.as_str())?
+        .path(node.path.as_str())?
+        .interface(iface)?
+        .cache_properties(CacheProperties::No)
+        .build()
+        .await
+}
+
+async fn assert_password_redacted(conn: &Connection, password: &NodeInfo) -> zbus::Result<()> {
+    let accessible = proxy_for(conn, password, ACCESSIBLE_IFACE).await?;
+    let name: String = accessible.get_property("Name").await?;
+    let description: String = accessible.get_property("Description").await?;
+    assert!(!name.contains(SECRET_TOKEN), "secret leaked in Name");
+    assert!(
+        !description.contains(SECRET_TOKEN),
+        "secret leaked in Description"
+    );
+
+    let interfaces: Vec<String> = accessible.call("GetInterfaces", &()).await?;
+    if interfaces.iter().any(|i| i == TEXT_IFACE) {
+        let text_proxy = proxy_for(conn, password, TEXT_IFACE).await?;
+        let text: String = text_proxy.call("GetText", &(0_i32, -1_i32)).await?;
+        assert!(!text.contains(SECRET_TOKEN), "secret leaked in Text");
+    }
+    if interfaces.iter().any(|i| i == VALUE_IFACE) {
+        let value_proxy = proxy_for(conn, password, VALUE_IFACE).await?;
+        let text: String = value_proxy.get_property("Text").await.unwrap_or_default();
+        let current: f64 = value_proxy
+            .get_property("CurrentValue")
+            .await
+            .unwrap_or_default();
+        assert!(!text.contains(SECRET_TOKEN), "secret leaked in Value.Text");
+        assert!(
+            current.is_nan() || current == 0.0,
+            "unexpected password value: {current}"
+        );
+    }
+    assert!(
+        !interfaces.iter().any(|i| i == ACTION_IFACE),
+        "password node must not expose AT-SPI Action interface: {interfaces:?}"
+    );
+    Ok(())
+}
+
 async fn exercise_controls(conn: &Connection, nodes: &[NodeInfo]) -> zbus::Result<()> {
     assert!(
-        nodes.iter().all(|n| !n.name.contains("super-secret-token")),
+        nodes.iter().all(|n| !n.name.contains(SECRET_TOKEN)),
         "password secret leaked over AT-SPI: {nodes:?}"
     );
+    let password = nodes
+        .iter()
+        .find(|n| n.name == "Passphrase")
+        .expect("password node");
+    assert_password_redacted(conn, password).await?;
+
     let button = nodes
         .iter()
         .find(|n| n.name == "Apply Settings")
@@ -327,23 +389,11 @@ async fn exercise_controls(conn: &Connection, nodes: &[NodeInfo]) -> zbus::Resul
         .find(|n| n.name == "Brightness")
         .expect("slider node");
 
-    let action_proxy = ProxyBuilder::<Proxy<'_>>::new(conn)
-        .destination(button.dest.as_str())?
-        .path(button.path.as_str())?
-        .interface(ACTION_IFACE)?
-        .cache_properties(CacheProperties::No)
-        .build()
-        .await?;
+    let action_proxy = proxy_for(conn, button, ACTION_IFACE).await?;
     let acted: bool = action_proxy.call("DoAction", &(0_i32,)).await?;
     assert!(acted, "button DoAction(0) should succeed");
 
-    let value_proxy = ProxyBuilder::<Proxy<'_>>::new(conn)
-        .destination(slider.dest.as_str())?
-        .path(slider.path.as_str())?
-        .interface(VALUE_IFACE)?
-        .cache_properties(CacheProperties::No)
-        .build()
-        .await?;
+    let value_proxy = proxy_for(conn, slider, VALUE_IFACE).await?;
     value_proxy.set_property("CurrentValue", 77.0_f64).await?;
     Ok(())
 }
@@ -360,6 +410,9 @@ async fn run_private_bus_scenario(
     let mut child = Guard(
         Command::new(exe)
             .args(["--exact", TEST_NAME, "--nocapture"])
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("WAYLAND_SOCKET")
+            .env("XDG_RUNTIME_DIR", tmp)
             .env(CHILD_ENV, "private-bus")
             .env(RESULT_ENV, &result_path)
             .env("DBUS_SESSION_BUS_ADDRESS", &address)
@@ -416,19 +469,34 @@ fn native_atspi_handles_unavailable_bus_without_blocking_or_panicking() {
         return;
     }
     let exe = std::env::current_exe().expect("current_exe");
-    let status = Command::new(exe)
-        .args(["--exact", TEST_NAME, "--nocapture"])
-        .env(CHILD_ENV, "unavailable")
-        .env(
-            "DBUS_SESSION_BUS_ADDRESS",
-            "unix:path=/nonexistent/kylver-no-bus",
-        )
-        .env(
-            "AT_SPI_BUS_ADDRESS",
-            "unix:path=/nonexistent/kylver-no-atspi",
-        )
-        .env("NO_AT_BRIDGE", "0")
-        .status()
-        .expect("spawn unavailable-bus child");
+    let mut child = Guard(
+        Command::new(exe)
+            .args(["--exact", TEST_NAME, "--nocapture"])
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("WAYLAND_SOCKET")
+            .env(CHILD_ENV, "unavailable")
+            .env(
+                "DBUS_SESSION_BUS_ADDRESS",
+                "unix:path=/nonexistent/kylver-no-bus",
+            )
+            .env(
+                "AT_SPI_BUS_ADDRESS",
+                "unix:path=/nonexistent/kylver-no-atspi",
+            )
+            .env("NO_AT_BRIDGE", "0")
+            .spawn()
+            .expect("spawn unavailable-bus child"),
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = child.0.try_wait().expect("poll unavailable-bus child") {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "unavailable bus child did not exit within 10s"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
     assert!(status.success(), "unavailable bus child failed: {status}");
 }

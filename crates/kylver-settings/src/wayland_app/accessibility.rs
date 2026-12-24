@@ -13,6 +13,10 @@ fn private_qa_enabled(value: Option<&std::ffi::OsStr>) -> bool {
     value == Some(std::ffi::OsStr::new("1"))
 }
 
+pub(super) fn native_a11y_enabled() -> bool {
+    !private_qa_requested() && kylver_shell_core::a11y::at_bridge_enabled()
+}
+
 pub(super) struct NativeAccessibility {
     bridge: Option<NativeA11yBridge>,
 }
@@ -20,6 +24,10 @@ pub(super) struct NativeAccessibility {
 impl NativeAccessibility {
     pub(super) fn new(wake: WakeCallback) -> Self {
         Self::with_mode(private_qa_requested(), Some(wake))
+    }
+
+    pub(super) fn disabled() -> Self {
+        Self { bridge: None }
     }
 
     fn with_mode(private_qa: bool, wake: Option<WakeCallback>) -> Self {

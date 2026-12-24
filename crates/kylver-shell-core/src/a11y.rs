@@ -41,13 +41,10 @@ pub const fn is_safe_action(action: Action) -> bool {
 
 #[must_use]
 pub fn is_safe_request(request: &ActionRequest) -> bool {
-    if !is_safe_action(request.action) {
-        return false;
-    }
-    match &request.data {
-        Some(ActionData::NumericValue(value)) => value.is_finite(),
-        Some(ActionData::Value(_)) | None => true,
-        Some(_) => false,
+    match (request.action, &request.data) {
+        (Action::Click | Action::Increment | Action::Decrement, None) => true,
+        (Action::SetValue, Some(ActionData::NumericValue(value))) => value.is_finite(),
+        _ => false,
     }
 }
 
@@ -94,12 +91,6 @@ mod bridge {
                 pending_activation: Arc::new(AtomicBool::new(false)),
                 pending_actions: Arc::new(Mutex::new(VecDeque::new())),
                 wake,
-            }
-        }
-
-        fn notify(&self) {
-            if let Some(wake) = &self.wake {
-                wake();
             }
         }
     }
@@ -156,9 +147,10 @@ mod bridge {
     impl NativeA11yBridge {
         #[must_use]
         pub fn new(wake: Option<WakeCallback>) -> Option<Self> {
-            if !at_bridge_enabled() {
-                return None;
-            }
+            at_bridge_enabled().then(|| Self::build(wake))
+        }
+
+        pub(super) fn build(wake: Option<WakeCallback>) -> Self {
             let shared = Shared::new(wake);
             let adapter = Adapter::new(
                 Activate(Arc::clone(&shared.pending_activation), shared.wake.clone()),
@@ -168,12 +160,12 @@ mod bridge {
                     Arc::clone(&shared.pending_actions),
                 ),
             );
-            Some(Self {
+            Self {
                 adapter,
                 shared,
                 keys: HashMap::new(),
                 blanked: false,
-            })
+            }
         }
 
         #[must_use]
@@ -227,7 +219,6 @@ mod bridge {
                 *blanked = true;
                 blank_tree()
             });
-            self.shared.notify();
         }
 
         pub fn dispatch_pending<S: 'static>(&mut self, runtime: &mut CpuPanelRuntime<S>) -> bool {
@@ -416,10 +407,20 @@ mod tests {
             assert!(is_safe_request(&safe), "expected safe: {safe:?}");
         }
         for unsafe_req in [
+            req(Action::Click, Some(ActionData::NumericValue(1.0))),
+            req(Action::Click, Some(ActionData::Value("x".into()))),
+            req(Action::Increment, Some(ActionData::NumericValue(1.0))),
+            req(Action::Decrement, Some(ActionData::NumericValue(1.0))),
+            req(Action::SetValue, None),
+            req(Action::SetValue, Some(ActionData::Value("42".into()))),
             req(Action::SetValue, Some(ActionData::NumericValue(f64::NAN))),
             req(
                 Action::SetValue,
                 Some(ActionData::NumericValue(f64::INFINITY)),
+            ),
+            req(
+                Action::SetValue,
+                Some(ActionData::NumericValue(f64::NEG_INFINITY)),
             ),
             req(Action::Focus, None),
             req(Action::CustomAction, None),
@@ -429,6 +430,26 @@ mod tests {
                 "expected rejected: {unsafe_req:?}"
             );
         }
+    }
+
+    #[cfg(all(
+        unix,
+        not(target_os = "macos"),
+        not(target_os = "ios"),
+        not(target_os = "android")
+    ))]
+    #[test]
+    fn blank_does_not_wake_when_adapter_is_inactive() {
+        use std::sync::atomic::AtomicUsize;
+
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&wakes);
+        let mut bridge = NativeA11yBridge::build(Some(Arc::new(move || {
+            counter.fetch_add(1, Ordering::Relaxed);
+        })));
+        bridge.blank();
+        bridge.blank();
+        assert_eq!(wakes.load(Ordering::Relaxed), 0);
     }
 
     struct ControlsState {

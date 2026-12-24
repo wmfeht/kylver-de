@@ -129,7 +129,9 @@ impl ShellHost {
 
         register_replies(&loop_handle, reply_channels.sync_rx, connection.clone())?;
         register_clipboard_replies(&loop_handle, reply_channels.clipboard_rx)?;
-        register_a11y_source(&loop_handle, a11y_rx)?;
+        if let Some(a11y_rx) = a11y_rx {
+            register_a11y_source(&loop_handle, a11y_rx)?;
+        }
         register_signal_source(&loop_handle, signal_watcher)?;
 
         run_event_loop(&mut event_loop, &mut runtime, || connection.flush())
@@ -389,10 +391,13 @@ fn register_replies(
     Ok(())
 }
 
-fn install_a11y_channel<T: HostTransport>(runtime: &mut HostRuntime<T>) -> Channel<()> {
+fn install_a11y_channel<T: HostTransport>(runtime: &mut HostRuntime<T>) -> Option<Channel<()>> {
+    if !crate::a11y::at_bridge_enabled() {
+        return None;
+    }
     let (tx, rx) = channel::channel::<()>();
-    runtime.a11y_wake = crate::a11y::at_bridge_enabled().then_some(tx);
-    rx
+    runtime.a11y_wake = Some(tx);
+    Some(rx)
 }
 
 fn register_a11y_source(

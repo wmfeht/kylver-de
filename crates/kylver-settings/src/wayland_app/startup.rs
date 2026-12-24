@@ -275,6 +275,9 @@ fn register_channel<T: 'static>(
 fn create_a11y_channel(
     loop_handle: &LoopHandle<'static, LoopData>,
 ) -> Result<super::accessibility::NativeAccessibility> {
+    if !super::accessibility::native_a11y_enabled() {
+        return Ok(super::accessibility::NativeAccessibility::disabled());
+    }
     let (a11y_tx, a11y_rx) = channel::channel::<()>();
     let wake = Arc::new(move || {
         let _ = a11y_tx.send(());

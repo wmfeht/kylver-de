@@ -21,11 +21,31 @@ pub fn blank_tree() -> TreeUpdate {
     }
 }
 
+fn owner(id: NodeId) -> rune::NodeId {
+    // Rune reserves the low 16 accessibility ID bits for element-owned subnodes.
+    rune::NodeId(id.0 >> 16)
+}
+
+fn is_secure_or_unmapped(
+    id: NodeId,
+    root_id: Option<NodeId>,
+    lookup: impl Fn(rune::NodeId) -> Option<bool>,
+) -> bool {
+    if Some(id) == root_id {
+        return false;
+    }
+    lookup(owner(id)).unwrap_or(true)
+}
+
 pub fn sanitize_runtime_tree<S: 'static>(runtime: &rune::Runtime<S>) -> SanitizedTree {
-    let mut sanitized = sanitize_tree(runtime.accessibility_tree(), |id| {
-        runtime
-            .element_path(rune::NodeId(id.0 >> 16))
-            .is_some_and(|(path, _)| runtime.element_is_secure(path))
+    let tree = runtime.accessibility_tree();
+    let root_id = tree.tree.as_ref().map(|info| info.root);
+    let mut sanitized = sanitize_tree(tree, |id| {
+        is_secure_or_unmapped(id, root_id, |el_id| {
+            runtime
+                .element_path(el_id)
+                .map(|(path, _)| runtime.element_is_secure(path))
+        })
     });
     sanitized.focused = runtime.window_focused();
     sanitized
@@ -169,4 +189,109 @@ fn redact_node(source: &Node, preserve_label: bool) -> Node {
         node.set_label(label);
     }
     node
+}
+
+#[cfg(test)]
+mod tests {
+    use rune::rune_a11y::Action;
+
+    use super::*;
+
+    fn node_with_label(role: Role, label: &str) -> Node {
+        let mut node = Node::new(role);
+        node.set_label(label);
+        node
+    }
+
+    fn value_node(role: Role, value: &str) -> Node {
+        let mut node = Node::new(role);
+        node.set_value(value);
+        node
+    }
+
+    fn unmapped_tree_fixture() -> TreeUpdate {
+        let root_id = NodeId(1);
+        let unmapped_id = NodeId(99 << 16);
+        let unmapped_child_id = NodeId((99 << 16) | 1);
+        let text_id = NodeId(5 << 16);
+        let text_run_id = NodeId((5 << 16) | 1);
+        let secure_id = NodeId(6 << 16);
+        let secure_run_id = NodeId((6 << 16) | 1);
+
+        let mut root = Node::new(Role::Window);
+        root.set_children(vec![unmapped_id, NodeId(2), text_id, secure_id]);
+
+        let mut unmapped = node_with_label(Role::Button, "Unknown Element");
+        unmapped.set_value("secret-ish");
+        unmapped.set_author_id("unknown-btn");
+        unmapped.add_action(Action::Click);
+        unmapped.set_children(vec![unmapped_child_id]);
+
+        let mut text = node_with_label(Role::Label, "Greeting");
+        text.set_author_id("greeting");
+        text.set_children(vec![text_run_id]);
+
+        let mut secure = node_with_label(Role::TextInput, "API Key");
+        secure.set_value("sk-live");
+        secure.set_children(vec![secure_run_id]);
+
+        TreeUpdate {
+            nodes: vec![
+                (root_id, root),
+                (unmapped_id, unmapped),
+                (unmapped_child_id, value_node(Role::TextRun, "hidden child")),
+                (NodeId(2), node_with_label(Role::Tooltip, "Tooltip text")),
+                (text_id, text),
+                (text_run_id, value_node(Role::TextRun, "Hello world")),
+                (secure_id, secure),
+                (secure_run_id, value_node(Role::TextRun, "sk-live")),
+            ],
+            tree: Some(TreeInfo::new(root_id)),
+            tree_id: TreeId::ROOT,
+            focus: unmapped_child_id,
+            kind: UpdateKind::Full,
+        }
+    }
+
+    #[test]
+    fn unmapped_non_root_nodes_fail_closed_while_non_secure_text_runs_survive() {
+        let root_id = NodeId(1);
+        let unmapped_id = NodeId(99 << 16);
+        let text_id = NodeId(5 << 16);
+        let secure_id = NodeId(6 << 16);
+        let sanitized = sanitize_tree(unmapped_tree_fixture(), |id| {
+            is_secure_or_unmapped(id, Some(root_id), |el_id| match el_id.0 {
+                5 => Some(false),
+                6 => Some(true),
+                _ => None,
+            })
+        });
+        let by_id: HashMap<NodeId, &Node> = sanitized
+            .tree
+            .nodes
+            .iter()
+            .map(|(id, n)| (*id, n))
+            .collect();
+
+        assert!(by_id.contains_key(&root_id));
+        assert_eq!(sanitized.tree.focus, unmapped_id);
+        let unknown = by_id[&unmapped_id];
+        assert_eq!((unknown.label(), unknown.value()), (None, None));
+        assert!(!unknown.supports_action(Action::Click));
+        assert!(!by_id.contains_key(&NodeId((99 << 16) | 1)));
+        assert!(!sanitized.keys.contains_key(&unmapped_id));
+        assert_eq!(by_id[&NodeId(2)].label(), None);
+
+        assert_eq!(by_id[&text_id].label(), Some("Greeting"));
+        assert_eq!(by_id[&NodeId((5 << 16) | 1)].value(), Some("Hello world"));
+        assert_eq!(
+            sanitized.keys.get(&text_id).map(String::as_str),
+            Some("greeting")
+        );
+        assert_eq!(
+            (by_id[&secure_id].label(), by_id[&secure_id].value()),
+            (None, None)
+        );
+        assert!(!by_id.contains_key(&NodeId((6 << 16) | 1)));
+    }
 }
