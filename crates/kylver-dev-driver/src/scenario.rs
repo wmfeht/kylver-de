@@ -438,6 +438,42 @@ fn reject_null_options(line: &str) -> Result<()> {
     Ok(())
 }
 
+fn reject_null_values(value: &serde_json::Value, path: &str) -> Result<()> {
+    match value {
+        serde_json::Value::Null => anyhow::bail!("null `{path}` option"),
+        serde_json::Value::Object(map) => {
+            for (key, val) in map {
+                let child = if path.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{path}.{key}")
+                };
+                reject_null_values(val, &child)?;
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for (idx, val) in items.iter().enumerate() {
+                reject_null_values(val, &format!("{path}[{idx}]"))?;
+            }
+        }
+        serde_json::Value::Bool(_)
+        | serde_json::Value::Number(_)
+        | serde_json::Value::String(_) => {}
+    }
+    Ok(())
+}
+
+fn reject_null_snap_step(line: &str) -> Result<()> {
+    let value: serde_json::Value = serde_json::from_str(line)?;
+    if value
+        .as_object()
+        .is_some_and(|obj| obj.contains_key("snap"))
+    {
+        reject_null_values(&value, "")?;
+    }
+    Ok(())
+}
+
 fn validate_header(header: &Header) -> Result<FixtureProfile> {
     ensure!(
         header.host == "offline" && header.version == 1,
@@ -466,6 +502,7 @@ fn parse_steps<'a>(scenario: &str, lines: impl Iterator<Item = &'a str>) -> Resu
             "{} exceeds scenario limits",
             context()
         );
+        reject_null_snap_step(line).with_context(context)?;
         steps.push(serde_json::from_str(line).with_context(context)?);
     }
     ensure!(!steps.is_empty(), "missing commands");

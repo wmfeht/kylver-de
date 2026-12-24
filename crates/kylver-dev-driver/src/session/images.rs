@@ -402,12 +402,8 @@ impl Store {
             marks,
         } = options;
         let scale = f64::from(scale_120) / 120.;
-        let Capture {
-            id,
-            frame_id,
-            offset,
-            ..
-        } = capture;
+        let origin_logical = crop_origin_logical(capture, origin, scale_120, transform)?;
+        let Capture { id, frame_id, .. } = capture;
         let mut png = Cursor::new(Vec::new());
         rendered
             .write_to(&mut png, ImageFormat::Png)
@@ -422,9 +418,7 @@ impl Store {
                     parent,
                     frame_id: *frame_id,
                     source_semantic_revision: capture.revision,
-                    origin_logical: std::array::from_fn(|i| {
-                        origin[i] + f64::from(offset[i]) / scale
-                    }),
+                    origin_logical,
                     scale_120,
                     scale,
                     transform,
@@ -445,6 +439,34 @@ impl Store {
                 Ok(result)
             })
     }
+}
+
+fn crop_origin_logical(
+    capture: &Capture,
+    origin: [f64; 2],
+    scale_120: u32,
+    transform: Transform,
+) -> Result<[f64; 2], Code> {
+    let scale = f64::from(scale_120) / 120.;
+    let delta = if transform == Transform::Normal {
+        capture.offset.map(f64::from)
+    } else {
+        let disp = transform::displayed_size(capture.unrotated_size, transform);
+        let crop_size: [u32; 2] = capture.native.dimensions().into();
+        if capture.offset == [0, 0] && crop_size == disp {
+            return Ok(origin);
+        }
+        let full =
+            CoordinateMapper::new([0.; 2], 120, transform, disp, disp).ok_or(Code::Internal)?;
+        let crop = CoordinateMapper::new([0.; 2], 120, transform, crop_size, crop_size)
+            .ok_or(Code::Internal)?;
+        let full_px = full
+            .pixel_center_logical(capture.offset)
+            .ok_or(Code::Internal)?;
+        let crop_px = crop.pixel_center_logical([0, 0]).ok_or(Code::Internal)?;
+        std::array::from_fn(|i| full_px[i] - crop_px[i])
+    };
+    Ok(std::array::from_fn(|i| origin[i] + delta[i] / scale))
 }
 
 fn check_size(result: &Value) -> Result<(), Failure> {
@@ -506,5 +528,82 @@ mod tests {
         let width = plain["size_px"][0].as_u64().expect("width");
         assert!(with_tags["size_px"][0].as_u64().expect("strip") > width);
         assert!(map["marks"][0]["tag_bounds_px"][0].as_u64().expect("x") >= width);
+    }
+
+    fn deliver_rotated_crop(transform: Transform, origin: [f64; 2], scale_120: u32) -> [f64; 2] {
+        let mut store = Store::default();
+        let mut capture = store.next_capture(
+            "rot",
+            1,
+            1,
+            CaptureSource {
+                native: RgbaImage::new(50, 40),
+                offset: [17, 29],
+                unrotated_size: [200, 120],
+                transform,
+            },
+        );
+        let rendered = capture.preview_image(None);
+        let reply = store
+            .deliver(
+                &capture,
+                rendered,
+                DeliveryOptions {
+                    virtual_ms: None,
+                    surface: "bar".into(),
+                    origin,
+                    scale_120,
+                    transform,
+                    parent: None,
+                    mode: Delivery::Inline,
+                    marks: None,
+                },
+            )
+            .ok()
+            .expect("delivered");
+        serde_json::from_value(reply["origin_logical"].clone()).expect("origin_logical")
+    }
+
+    #[test]
+    fn crop_origin_logical_inverts_rotated_offset() {
+        let origin = [12.5, 34.0];
+        let scale_120 = 180;
+        let scale = f64::from(scale_120) / 120.;
+        let unrotated = [200_u32, 120_u32];
+        let offset = [17_u32, 29_u32];
+        let crop_size = [50_u32, 40_u32];
+        let probe = [11_u32, 23_u32];
+
+        for (transform, expected_delta) in [
+            (Transform::Rotate90, [200. - 29. - 40., 17.]),
+            (Transform::Rotate180, [200. - 17. - 50., 120. - 29. - 40.]),
+            (Transform::Rotate270, [29., 120. - 17. - 50.]),
+        ] {
+            let origin_logical = deliver_rotated_crop(transform, origin, scale_120);
+            let expected = [
+                origin[0] + expected_delta[0] / scale,
+                origin[1] + expected_delta[1] / scale,
+            ];
+            let disp = transform::displayed_size(unrotated, transform);
+            let full =
+                CoordinateMapper::new(origin, scale_120, transform, disp, disp).expect("full");
+            let crop =
+                CoordinateMapper::new(origin_logical, scale_120, transform, crop_size, crop_size)
+                    .expect("crop");
+            let full_pt = full
+                .pixel_center_logical([offset[0] + probe[0], offset[1] + probe[1]])
+                .expect("full pt");
+            let crop_pt = crop.pixel_center_logical(probe).expect("crop pt");
+            for axis in 0..2 {
+                assert!(
+                    (origin_logical[axis] - expected[axis]).abs() < 1e-9,
+                    "{transform:?} axis {axis}: {origin_logical:?} != {expected:?}"
+                );
+                assert!(
+                    (full_pt[axis] - crop_pt[axis]).abs() < 1e-9,
+                    "{transform:?} probe axis {axis}: {full_pt:?} != {crop_pt:?}"
+                );
+            }
+        }
     }
 }

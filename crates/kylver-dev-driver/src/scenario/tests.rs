@@ -254,4 +254,107 @@ fn validates_snap_options_aliases_and_variant_transforms() {
     let null_transform = r#"{"version":1,"scenario":"nt","host":"offline","fixture":"rich","variants":[{"id":"v","transform":null}]}
 {"tick":{"ms":16}}"#;
     assert!(parse(null_transform).is_err());
+
+    for null_snap in [
+        r#"{"snap":null}"#,
+        r#"{"snap":{"surface":null}}"#,
+        r#"{"snap":{"parent":null,"region_px":[0,0,10,10]}}"#,
+        r#"{"snap":{"surface":"bar"},"as":null}"#,
+        r#"{"snap":{"region_px":null,"surface":"bar"}}"#,
+        r#"{"snap":{"surface":"bar","max_width_px":null}}"#,
+        r#"{"snap":{"surface":"bar","annotate":null}}"#,
+        r#"{"snap":{"surface":"bar","annotate":{"mode":"interactive","strategy":null}}}"#,
+        r#"{"snap":{"surface":"bar","annotate":{"mode":"interactive","role":null}}}"#,
+        r#"{"snap":{"surface":"bar","annotate":{"mode":"interactive","action":null}}}"#,
+        r#"{"snap":{"surface":"bar","expect":null}}"#,
+        r#"{"snap":{"surface":"bar","expect":{"size_px":null}}}"#,
+        r#"{"snap":{"surface":"bar","annotate":{"mode":"interactive"},"expect":{"marks":null}}}"#,
+        r#"{"snap":{"surface":"bar","annotate":{"mode":"interactive"},"expect":{"marks":[null]}}}"#,
+        r#"{"snap":{"surface":"bar","annotate":{"mode":"interactive"},"expect":{"marks":[{"role":null,"has_tag":true}]}}}"#,
+        r#"{"snap":{"surface":"bar","annotate":{"mode":"interactive"},"expect":{"marks":[{"role":"button","name":null}]}}}"#,
+        r#"{"snap":{"surface":"bar","annotate":{"mode":"interactive"},"expect":{"marks":[{"role":"button","key":null}]}}}"#,
+    ] {
+        let header = r#"{"version":1,"scenario":"null-snap","host":"offline","fixture":"rich"}"#;
+        let doc = format!("{header}\n{null_snap}");
+        assert!(parse(&doc).is_err(), "accepted {null_snap}");
+    }
+}
+
+#[test]
+fn rejects_blank_snap_annotation_and_mark_fields() {
+    let header = r#"{"version":1,"scenario":"blank-snap","host":"offline","fixture":"rich"}"#;
+    for bad in ["", " ", "\\t\\n"] {
+        for step in [
+            format!(
+                r#"{{"snap":{{"surface":"bar","annotate":{{"mode":"interactive","role":"{bad}"}}}}}}"#
+            ),
+            format!(
+                r#"{{"snap":{{"surface":"bar","annotate":{{"mode":"interactive","action":"{bad}"}}}}}}"#
+            ),
+            format!(
+                r#"{{"snap":{{"surface":"bar","annotate":{{"mode":"interactive"}},"expect":{{"marks":[{{"role":"{bad}"}}]}}}}}}"#
+            ),
+            format!(
+                r#"{{"snap":{{"surface":"bar","annotate":{{"mode":"interactive"}},"expect":{{"marks":[{{"name":"{bad}"}}]}}}}}}"#
+            ),
+            format!(
+                r#"{{"snap":{{"surface":"bar","annotate":{{"mode":"interactive"}},"expect":{{"marks":[{{"key":"{bad}"}}]}}}}}}"#
+            ),
+        ] {
+            let doc = format!("{header}\n{step}");
+            assert!(parse(&doc).is_err(), "accepted {step}");
+        }
+    }
+}
+
+#[test]
+fn non_overlapping_tags_fails_when_size_px_is_missing() {
+    let response = serde_json::json!({
+        "control_map": {
+            "marks": [
+                {"mark": 1, "tag_bounds_px": [0, 0, 10, 10]}
+            ]
+        }
+    });
+    let image = image::RgbaImage::new(10, 10);
+    let meta = snap::CaptureMeta {
+        unrotated_size: [10, 10],
+        native_size: [10, 10],
+        preview_size: [10, 10],
+        offset_px: [0, 0],
+        scale_120: 120,
+        transform: Transform::Normal,
+    };
+    let variant = Variant {
+        id: "v".into(),
+        size: [10, 10],
+        scale: 1.0,
+        edge: Edge::Top,
+        theme: None,
+        launcher_pins: None,
+        view: None,
+        transform: Transform::Normal,
+    };
+    let previous = HashMap::new();
+    let ctx = snap::SnapContext {
+        response: &response,
+        image: &image,
+        meta: &meta,
+        variant: &variant,
+        elements: &[],
+        previous: &previous,
+    };
+    let expect = SnapExpect {
+        non_overlapping_tags: Some(true),
+        ..SnapExpect::default()
+    };
+    let outcome = snap::check_snap(&expect, &ctx);
+    assert!(
+        outcome
+            .errors
+            .iter()
+            .any(|e| e.contains("missing size_px for tag bounds check")),
+        "unexpected errors: {:?}",
+        outcome.errors
+    );
 }

@@ -105,6 +105,13 @@ pub struct MarkExpect {
     pub has_tag: Option<bool>,
 }
 
+fn reject_blank_field(value: Option<&str>, field: &str) -> Result<()> {
+    if let Some(text) = value {
+        ensure!(!text.trim().is_empty(), "empty or blank {field}");
+    }
+    Ok(())
+}
+
 impl SnapAnnotation {
     fn validate(&self) -> Result<()> {
         ensure!(
@@ -126,6 +133,8 @@ impl SnapAnnotation {
                 "snap max_marks must be in 1..=128"
             );
         }
+        reject_blank_field(self.role.as_deref(), "snap annotation role")?;
+        reject_blank_field(self.action.as_deref(), "snap annotation action")?;
         Ok(())
     }
 }
@@ -138,6 +147,9 @@ impl MarkExpect {
             || self.has_tag.is_some();
         ensure!(has_field, "empty mark expectation");
         ensure!(self.mark != Some(0), "mark numbers are 1-based");
+        reject_blank_field(self.role.as_deref(), "mark role")?;
+        reject_blank_field(self.name.as_deref(), "mark name")?;
+        reject_blank_field(self.key.as_deref(), "mark key")?;
         Ok(())
     }
 
@@ -586,6 +598,23 @@ fn check_expected_marks(expected: &[MarkExpect], marks: &[Value], out: &mut Snap
     }
 }
 
+fn check_mark_tags(
+    expect: &SnapExpect,
+    marks: &[Value],
+    ctx: &SnapContext<'_>,
+    out: &mut SnapOutcome,
+) {
+    if expect.non_overlapping_tags != Some(true) {
+        return;
+    }
+    match read_size(&ctx.response["size_px"]) {
+        Some(canvas) => check_non_overlapping_tags(marks, canvas, out),
+        None => out
+            .errors
+            .push("missing size_px for tag bounds check".into()),
+    }
+}
+
 fn check_marks(expect: &SnapExpect, ctx: &SnapContext<'_>, out: &mut SnapOutcome) {
     let Some(marks) = ctx.response["control_map"]["marks"].as_array() else {
         if expect.needs_marks() {
@@ -594,11 +623,7 @@ fn check_marks(expect: &SnapExpect, ctx: &SnapContext<'_>, out: &mut SnapOutcome
         return;
     };
     check_mark_counts(expect, marks.len(), out);
-    if expect.non_overlapping_tags == Some(true)
-        && let Some(canvas) = read_size(&ctx.response["size_px"])
-    {
-        check_non_overlapping_tags(marks, canvas, out);
-    }
+    check_mark_tags(expect, marks, ctx, out);
     if expect.match_tree == Some(true) {
         for (idx, entry) in marks.iter().enumerate() {
             verify_single_mark(idx + 1, entry, ctx, out);
