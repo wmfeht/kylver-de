@@ -1,0 +1,15 @@
+{"version":1,"scenario":"selection-survives-removal-and-jitter","host":"offline","fixture":"rich","view":{"kind":"launcher"},"variants":[{"id":"list","launcher_pins":"list"},{"id":"grid","launcher_pins":"grid"}]}
+{"expect":{"focus":{"key":"startmenu-query","window_focused":true,"exclusive":true}},"message":"launcher starts with exclusive search focus"}
+{"key":{"text":"fjord"}}
+{"remember":{"control":{"key":"startmenu-row-0","within":{"surface":"launcher"}}},"as":"first_row"}
+{"hover":{"target":{"ref":"first_row"}}}
+{"expect":{"launcher":{"rows":5,"selected_index":0,"selected_window":102}},"message":"hovering the first row selects window 102"}
+{"key":{"key":"Down"}}
+{"expect":{"launcher":{"rows":5,"selected_index":1,"selected_window":103,"selection_preserved":true}},"message":"keyboard Down selects the second window"}
+{"hover":{"target":{"ref":"first_row"},"offset":[1,0]}}
+{"expect":{"launcher":{"rows":5,"selected_index":1,"selected_window":103,"selection_preserved":true}},"message":"one pixel of pointer jitter preserves the selection"}
+{"fault":"remove_preceding_result"}
+{"expect":{"launcher":{"rows":4,"selected_index":0,"selected_window":103,"removed_window":102,"selection_preserved":true}},"message":"removing the preceding result keeps window 103 selected"}
+{"expect":{"focus":{"key":"startmenu-query","window_focused":true,"exclusive":true}},"message":"search retains exclusive keyboard ownership after removal and jitter"}
+{"key":{"key":"Enter"}}
+{"expect":{"launcher":{"focused_window":103,"focus_emitted_selected":true,"removed_not_focused":true}},"message":"Enter focuses window 103 and never the removed window"}

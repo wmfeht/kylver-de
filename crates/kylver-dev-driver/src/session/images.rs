@@ -415,7 +415,8 @@ mod tests {
     fn vertical_bar_tag_strip_keeps_scaled_preview_mapping() {
         let hello = serde_json::from_value(json!({"version":1,"request":["inspect","capture"]}))
             .expect("hello");
-        let (mut session, _) = Session::open(hello, None).expect("open");
+        let (mut session, _) =
+            Session::open(hello, &crate::session::OfflineOptions::default()).expect("open");
         session.desktop = Desktop::new(
             FixtureProfile::Rich,
             &Variant {
@@ -423,6 +424,9 @@ mod tests {
                 size: [900, 1440],
                 edge: Edge::Left,
                 scale: 1.5,
+                theme: None,
+                launcher_pins: None,
+                view: None,
             },
         )
         .expect("side bar");

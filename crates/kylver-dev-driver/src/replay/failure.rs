@@ -16,6 +16,12 @@ fn save_png(dir: &Path, name: &str, pixels: &RgbaImage) -> Result<()> {
     Ok(())
 }
 
+pub(super) struct FailureContext<'a> {
+    pub(super) run: &'a Run,
+    pub(super) line: usize,
+    pub(super) reason: &'a str,
+}
+
 impl Replay {
     fn crop(&self, pixels: &RgbaImage, target: Option<ElementInfo>) -> [u32; 4] {
         let elements = match target {
@@ -50,23 +56,25 @@ impl Replay {
         [left, top, right - left, bottom - top]
     }
 
-    pub(super) fn failure(&self, dir: &Path, run: &Run, line: usize, reason: &str) -> Result<()> {
+    pub(super) fn failure(&self, dir: &Path, ctx: &FailureContext<'_>) -> Result<()> {
+        let FailureContext { run, line, reason } = *ctx;
         std::fs::create_dir_all(dir)?;
         let mut actual = self.desktop.observation();
         let step = &run.steps[line - 2];
         let target = match step {
-            Step::Click { click: selector }
+            Step::Click { click: target }
+            | Step::Reveal { reveal: target }
             | Step::Wait {
-                wait: Predicate::Visible { visible: selector },
+                wait: Predicate::Visible { visible: target },
                 ..
             }
             | Step::Expect {
-                expect: Predicate::Visible { visible: selector },
+                expect: Predicate::Visible { visible: target },
                 ..
-            } => {
-                actual["resolution"] = self.desktop.selector_evidence(selector);
-                self.desktop.find(selector).ok().flatten()
-            }
+            } => self.resolve_target(target).ok().and_then(|selector| {
+                actual["resolution"] = self.desktop.selector_evidence(&selector);
+                self.desktop.find(&selector).ok().flatten()
+            }),
             _ => None,
         };
         let expected = match step {
@@ -85,6 +93,7 @@ impl Replay {
             "scenario":run.scenario, "fixture":run.fixture.as_str(),"variant":run.variant,
             "line":line, "reason":reason,"trace":self.trace,"aliases":self.devices,
             "expected":expected,"actual":actual,"last_recipient":self.desktop.recipient,
+            "control_aliases":self.controls,
             "crop_px":crop
         });
         let mut file = tempfile::NamedTempFile::new_in(dir)?;

@@ -81,7 +81,7 @@ fn rejects_other_hosts_and_malformed_headers() {
         ("1", "2"),
         ("isolated", "live"),
         ("isolated", "offline"),
-        ("headless", "nested"),
+        ("headless", "drm"),
         ("tiles", "../x"),
         ("}", r#","app_exec":"test"}"#),
         ("}", r#","host":"isolated"}"#),
@@ -95,6 +95,77 @@ fn rejects_other_hosts_and_malformed_headers() {
     }
     assert!(parse("").is_err());
     assert!(parse(HEADER).is_err());
+}
+
+#[test]
+fn nested_backend_preflights_options_and_refuses_execution_without_launching() {
+    let header = r#"{"version":1,"host":"isolated","backend":"nested","scenario":"nested-tiles"}"#;
+    let runs = parse(&format!("{header}\n{BINDINGS}\n{SETTLE}")).expect("valid nested preflight");
+    assert_eq!(runs[0].backend, Backend::Nested);
+    assert_eq!(runs[0].timing, Timing::Realtime);
+    let err =
+        crate::scenario::execute::headless(&runs[0]).expect_err("nested runtime not implemented");
+    assert!(
+        err.to_string().contains("nested backend is recognized"),
+        "{err}"
+    );
+    for invalid in [
+        format!(
+            r#"{{"version":1,"host":"isolated","backend":"nested","scenario":"n","variants":[{{"id":"v","timing":"virtual"}}]}}\n{SETTLE}"#
+        ),
+        format!(r#"{header}\n{{"fault":{{"hotplug_output":true}}}}"#),
+        format!(
+            r#"{{"version":1,"host":"isolated","backend":"nested","scenario":"n","variants":[{{"id":"v","outputs":[{{"size":[0,900]}}]}}]}}\n{SETTLE}"#
+        ),
+    ] {
+        let invalid = invalid.replace("\\n", "\n");
+        assert!(parse(&invalid).is_err(), "accepted {invalid}");
+    }
+}
+
+#[test]
+fn headless_outputs_validate_layout_scale_and_transform_before_launch() {
+    let valid = r#"{"version":1,"host":"isolated","backend":"headless","scenario":"multi","variants":[{"id":"dual","outputs":[{"size":[1920,1080],"scale_120":120,"transform":0},{"size":[1280,720],"scale_120":180,"transform":1}]}]}"#;
+    let bind = r#"{"remember":{"output":1},"as":"second"}"#;
+    let runs = parse(&format!("{valid}\n{bind}\n{SETTLE}")).expect("valid dual outputs");
+    assert_eq!(runs[0].outputs.as_ref().expect("outputs").len(), 2);
+    let err = crate::scenario::execute::headless(&runs[0])
+        .expect_err("custom outputs rejected before host launch");
+    assert!(
+        err.to_string().contains("custom headless output layouts"),
+        "{err}"
+    );
+    assert!(
+        parse(&format!(
+            "{valid}\n{{\"remember\":{{\"output\":2}},\"as\":\"third\"}}"
+        ))
+        .is_err()
+    );
+    assert!(
+        parse(&format!(
+            "{valid}\n{{\"fault\":{{\"hotplug_output\":true}}}}"
+        ))
+        .is_err()
+    );
+    for bad_outputs in [
+        r#"[]"#,
+        r#"[{"size":[1440,900]},{"size":[1440,900]},{"size":[1440,900]},{"size":[1440,900]},{"size":[1440,900]}]"#,
+        r#"[{"size":[0,900]}]"#,
+        r#"[{"size":[1440,9000]}]"#,
+        r#"[{"size":[1440,900],"scale_120":59}]"#,
+        r#"[{"size":[1440,900],"scale_120":481}]"#,
+        r#"[{"size":[1440,900],"transform":4}]"#,
+        r#"[{"size":[4096,4096],"scale_120":300}]"#,
+        r#"[{"size":[1440]}]"#,
+        r#"[{"size":[1440,900],"extra":1}]"#,
+        r#"null"#,
+    ] {
+        let source = format!(
+            r#"{{"version":1,"host":"isolated","backend":"headless","scenario":"bad","variants":[{{"id":"v","outputs":{bad_outputs}}}]}}
+{SETTLE}"#
+        );
+        assert!(parse(&source).is_err(), "accepted {bad_outputs}");
+    }
 }
 
 #[test]

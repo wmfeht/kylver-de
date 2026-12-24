@@ -211,7 +211,8 @@ mod tests {
             "version":1,"request":["inspect","foreground_input","audio.set_muted"]
         }))
         .expect("hello");
-        let (mut session, _) = Session::open(hello, None).expect("session");
+        let (mut session, _) =
+            Session::open(hello, &crate::session::OfflineOptions::default()).expect("session");
         let button = session
             .observe(
                 Op::UiFind,

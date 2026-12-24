@@ -6,17 +6,22 @@ use anyhow::{Result, ensure};
 use kylver_core::{MAX_OVERVIEW_FILTER_CHARS, WorkspaceKey};
 use kylver_protocol::automation::{Limits, command::DesktopAction};
 
-use super::{OutputCheck, Predicate, Selector, Step, Window, WindowAction, WindowCheck, valid_id};
+use super::{
+    Backend, OutputCheck, Predicate, Selector, Step, Window, WindowAction, WindowCheck, valid_id,
+};
 use crate::isolated::output::Topology;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Binding {
     Window(u8),
     Output(u8),
+    StaticOutput(usize),
 }
 
-#[derive(Default)]
 pub(super) struct Preflight {
+    backend: Backend,
+    initial_outputs: usize,
+    multi_output_variant: bool,
     aliases: HashMap<String, Binding>,
     closed: std::collections::HashSet<u8>,
     mutations: usize,
@@ -24,6 +29,22 @@ pub(super) struct Preflight {
 }
 
 impl Preflight {
+    pub(super) fn new(
+        backend: Backend,
+        initial_outputs: usize,
+        multi_output_variant: bool,
+    ) -> Self {
+        Self {
+            backend,
+            initial_outputs,
+            multi_output_variant,
+            aliases: HashMap::new(),
+            closed: std::collections::HashSet::new(),
+            mutations: 0,
+            topology: Topology::default(),
+        }
+    }
+
     pub(super) fn step(&mut self, step: &Step, clients: u8, virtual_only: bool) -> Result<()> {
         match step {
             Step::Remember { remember, alias } => self.bind(remember, alias, clients)?,
@@ -36,7 +57,15 @@ impl Preflight {
                 self.mutations += 1;
             }
             Step::Fault { fault } => {
+                ensure!(
+                    self.backend == Backend::Headless,
+                    "output hotplug requires headless backend"
+                );
                 ensure!(virtual_only, "output hotplug requires virtual timing");
+                ensure!(
+                    !self.multi_output_variant,
+                    "output hotplug is unsupported with multi-output variants"
+                );
                 self.topology = self
                     .topology
                     .change(fault.hotplug_output)
@@ -66,11 +95,17 @@ impl Preflight {
                     index.ok_or_else(|| anyhow::anyhow!("window unavailable in a variant"))?,
                 )
             }
-            Selector::Output(index) => Binding::Output(
-                self.topology
-                    .generation(*index)
-                    .ok_or_else(|| anyhow::anyhow!("output unavailable"))?,
-            ),
+            Selector::Output(index) => {
+                if *index < self.initial_outputs && self.multi_output_variant {
+                    Binding::StaticOutput(*index)
+                } else {
+                    Binding::Output(
+                        self.topology
+                            .generation(*index)
+                            .ok_or_else(|| anyhow::anyhow!("output unavailable"))?,
+                    )
+                }
+            }
         };
         ensure!(
             valid_id(alias) && self.aliases.insert(alias.to_owned(), binding).is_none(),
@@ -88,7 +123,7 @@ impl Preflight {
 
     fn current_output(&self, alias: &str) -> Result<()> {
         match self.aliases.get(alias) {
-            Some(Binding::Output(0)) => Ok(()),
+            Some(Binding::Output(0) | Binding::StaticOutput(_)) => Ok(()),
             Some(Binding::Output(generation)) => {
                 ensure!(
                     self.topology.generation(1) == Some(*generation),
@@ -158,7 +193,10 @@ impl Preflight {
             }
             Predicate::Output(check) => {
                 ensure!(
-                    matches!(self.aliases.get(&check.target), Some(Binding::Output(_))),
+                    matches!(
+                        self.aliases.get(&check.target),
+                        Some(Binding::Output(_) | Binding::StaticOutput(_))
+                    ),
                     "unresolved output alias"
                 );
                 check.validate()?;
@@ -226,13 +264,17 @@ fn check_filter(filter: &str) -> Result<()> {
 }
 
 impl WindowCheck {
-    fn validate(&self) -> Result<()> {
-        let properties = self.focused.is_some()
+    fn has_properties(&self) -> bool {
+        self.focused.is_some()
             || self.floating.is_some()
             || self.stashed.is_some()
             || self.bounds_match.is_some()
             || self.workspace.is_some()
-            || self.output.is_some();
+            || self.output.is_some()
+    }
+
+    fn validate(&self) -> Result<()> {
+        let properties = self.has_properties();
         ensure!(
             properties || self.absent.is_some(),
             "empty window predicate"
@@ -245,34 +287,20 @@ impl WindowCheck {
             self.focused != Some(true) || self.stashed != Some(true),
             "stashed windows cannot be focused"
         );
-        if let Some(workspace) = self.workspace {
-            check_workspace(workspace)?;
-        }
-        Ok(())
+        self.workspace.map_or(Ok(()), check_workspace)
     }
 }
 
 impl OutputCheck {
-    fn validate(&self) -> Result<()> {
-        let properties = self.layout.is_some()
+    fn has_properties(&self) -> bool {
+        self.layout.is_some()
             || self.workspace.is_some()
             || self.scale_120.is_some()
             || self.transform.is_some()
-            || self.bounds_logical.is_some();
-        ensure!(
-            properties || self.absent.is_some(),
-            "empty output predicate"
-        );
-        ensure!(
-            !properties || self.absent != Some(true),
-            "absent output has no properties"
-        );
-        if let Some(layout) = &self.layout {
-            check_layout(layout)?;
-        }
-        if let Some(workspace) = self.workspace {
-            check_workspace(workspace)?;
-        }
+            || self.bounds_logical.is_some()
+    }
+
+    fn validate_geometry(&self) -> Result<()> {
         if let Some(scale) = self.scale_120 {
             ensure!((60..=480).contains(&scale), "invalid output scale");
         }
@@ -283,5 +311,20 @@ impl OutputCheck {
             ensure!(width > 0 && height > 0, "invalid output bounds");
         }
         Ok(())
+    }
+
+    fn validate(&self) -> Result<()> {
+        let properties = self.has_properties();
+        ensure!(
+            properties || self.absent.is_some(),
+            "empty output predicate"
+        );
+        ensure!(
+            !properties || self.absent != Some(true),
+            "absent output has no properties"
+        );
+        self.layout.as_deref().map_or(Ok(()), check_layout)?;
+        self.workspace.map_or(Ok(()), check_workspace)?;
+        self.validate_geometry()
     }
 }

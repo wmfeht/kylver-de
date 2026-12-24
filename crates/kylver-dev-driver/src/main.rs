@@ -100,12 +100,59 @@ struct Options {
     decisions_socket: Option<PathBuf>,
     #[arg(
         long,
+        value_enum,
+        default_value_t = ViewArg::Bar,
+        conflicts_with_all = ["isolated", "check_views", "list", "files", "select"],
+        help = "Interactive offline view to host for --stdio or --socket"
+    )]
+    view: ViewArg,
+    #[arg(
+        long,
+        conflicts_with_all = ["isolated", "check_views", "list", "files", "select"],
+        help = "Theme preset slug for offline interactive sessions"
+    )]
+    theme: Option<String>,
+    #[arg(
+        long,
+        value_enum,
+        conflicts_with_all = ["isolated", "check_views", "list", "files", "select"],
+        help = "Pinned launcher layout (list or grid) for --view launcher"
+    )]
+    launcher_pins: Option<PinsArg>,
+    #[arg(
+        long,
+        conflicts_with_all = ["isolated", "check_views", "list", "files", "select"],
+        help = "Settings page target (e.g. displays#hdr:DP-1) for --view settings"
+    )]
+    settings_target: Option<String>,
+    #[arg(
+        long,
+        conflicts_with_all = ["isolated", "check_views", "list", "files", "select"],
+        help = "Ordinary Luau modal extension id or command alias for --view modal"
+    )]
+    modal_id: Option<String>,
+    #[arg(
+        long,
         conflicts_with_all = ["files", "list", "select", "stdio", "socket", "isolated"],
         help = "Check production launcher selection and Settings HDR drafts"
     )]
     check_views: bool,
     #[arg(required_unless_present_any = ["check_views", "stdio", "socket"])]
     files: Vec<PathBuf>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum ViewArg {
+    Bar,
+    Launcher,
+    Settings,
+    Modal,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum PinsArg {
+    List,
+    Grid,
 }
 
 impl Options {
@@ -149,6 +196,49 @@ impl Options {
         }
         apps
     }
+    fn offline_options(&self) -> Result<session::OfflineOptions> {
+        anyhow::ensure!(
+            self.modal_id.is_none() || self.view == ViewArg::Modal,
+            "--modal-id requires --view modal"
+        );
+        anyhow::ensure!(
+            self.settings_target.is_none() || self.view == ViewArg::Settings,
+            "--settings-target requires --view settings"
+        );
+        anyhow::ensure!(
+            self.launcher_pins.is_none() || self.view == ViewArg::Launcher,
+            "--launcher-pins requires --view launcher"
+        );
+        let launcher_pins = self.launcher_pins.map(|p| match p {
+            PinsArg::List => scenario::LauncherPins::List,
+            PinsArg::Grid => scenario::LauncherPins::Grid,
+        });
+        let view = match self.view {
+            ViewArg::Bar => scenario::View::Bar,
+            ViewArg::Launcher => scenario::View::Launcher {
+                pins: launcher_pins,
+            },
+            ViewArg::Settings => scenario::View::Settings {
+                target: self.settings_target.clone(),
+            },
+            ViewArg::Modal => scenario::View::Modal {
+                id: self
+                    .modal_id
+                    .clone()
+                    .ok_or_else(|| anyhow::anyhow!("--view modal requires --modal-id"))?,
+            },
+        };
+        let offline = session::OfflineOptions {
+            decisions_socket: self.decisions_socket.clone(),
+            view,
+            theme: self.theme.clone(),
+            launcher_pins,
+        };
+        if self.stdio || self.socket.is_some() {
+            offline.validate()?;
+        }
+        Ok(offline)
+    }
 }
 
 fn main() -> Result<()> {
@@ -160,9 +250,7 @@ fn main() -> Result<()> {
                 apps: options.applications(),
             }
         } else {
-            session::Host::Offline {
-                decisions_socket: options.decisions_socket,
-            }
+            session::Host::Offline(options.offline_options()?)
         };
         if let Some(output) = options.record {
             return session::record_stdio(host, output);

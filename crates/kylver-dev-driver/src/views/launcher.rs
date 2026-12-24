@@ -4,6 +4,7 @@ use std::sync::{Arc, mpsc};
 
 use anyhow::{Context, Result, ensure};
 use kylver_protocol::automation::ControlState;
+use kylver_protocol::ipc::CompositorSnapshot;
 #[cfg(debug_assertions)]
 use kylver_protocol::ipc::broker::panel::PanelTree;
 use kylver_services::{LauncherActionKind, LauncherLayout, PinnedLayout, ServiceHub};
@@ -16,6 +17,9 @@ use kylver_shell_ui::start_menu::{
 };
 use rune::{Key, KeyEvent, Mods};
 use serde_json::{Value, json};
+
+use crate::scenario::LauncherPins;
+use crate::views::ViewConfig;
 
 const SIZE: (f32, f32) = (1440., 900.);
 
@@ -35,48 +39,256 @@ fn launcher_projection(tree: &PanelTree) -> Result<PanelTree> {
     Ok(tree)
 }
 
-struct Launcher {
-    panel: RunePanelComponent<StartMenuState>,
-    dispatcher: ShellDispatcher,
-    effects: mpsc::Receiver<ShellAction>,
+pub(crate) struct LauncherSnapshot {
+    pub(crate) pins: LauncherPins,
+    pub(crate) rows: usize,
+    pub(crate) selected_index: usize,
+    pub(crate) selected_window: Option<u64>,
+    pub(crate) removed_window: Option<u64>,
+    pub(crate) focused_windows: Vec<u64>,
+    pub(crate) selection_preserved: bool,
+    pub(crate) focus_emitted_selected: bool,
+    pub(crate) removed_not_focused: bool,
 }
 
-impl Launcher {
-    fn new(hub: &ServiceHub) -> Result<Self> {
-        let (tx, effects) = mpsc::channel();
-        let mut panel = StartMenu::from_snapshot(&hub.snapshot()).into_rune_panel()?;
-        panel.set_viewport(SIZE, 1.);
-        panel.set_visible(true);
-        panel.on_keyboard_enter();
-        let mut launcher = Self {
-            panel,
-            dispatcher: ShellDispatcher::from_mpsc(tx),
-            effects,
+pub(crate) struct LauncherView {
+    hub: ServiceHub,
+    compositor: CompositorSnapshot,
+    pins: LauncherPins,
+    size: (f32, f32),
+    scale: f32,
+    panel: RunePanelComponent<StartMenuState>,
+    dispatcher: ShellDispatcher,
+    effects_rx: mpsc::Receiver<ShellAction>,
+    effects: Vec<Value>,
+    focused_windows: Vec<u64>,
+    target_window: Option<u64>,
+    removed_window: Option<u64>,
+}
+
+impl LauncherView {
+    pub(crate) fn open(pins: LauncherPins, cfg: ViewConfig<'_>) -> Result<Self> {
+        let hub = ServiceHub::offline();
+        apply_fixture(&hub, cfg.fixture, cfg.size, cfg.scale);
+        if let Some(preset) = cfg.theme {
+            hub.apply_theme_preset(preset)
+                .map_err(|err| anyhow::anyhow!("failed to apply theme `{preset}`: {err}"))?;
+        }
+        let mut config = hub.snapshot().config;
+        config.launcher.layout = LauncherLayout::Omacast;
+        config.launcher.pinned_layout = match pins {
+            LauncherPins::List => PinnedLayout::List,
+            LauncherPins::Grid => PinnedLayout::Tiles,
         };
-        launcher.frame()?;
-        ensure!(
-            launcher
-                .panel
-                .cpu_runtime()
-                .runtime()
-                .find("startmenu-pinned-list")
-                .is_some(),
-            "List pins are missing"
-        );
-        Ok(launcher)
+        config.launcher.show_open_windows = true;
+        hub.set_config(config);
+        let mut compositor = build_compositor_snapshot(cfg.fixture, cfg.size, cfg.scale);
+        for window in &mut compositor.windows {
+            window.title = format!("Fjord {}", window.id);
+        }
+        hub.update_compositor_snapshot(compositor.clone());
+        Self::from_hub(hub, compositor, pins, cfg)
     }
 
-    fn frame(&mut self) -> Result<()> {
-        if let Some(commit) = self.panel.step_frame(1. / 60., &self.dispatcher)? {
+    fn from_hub(
+        hub: ServiceHub,
+        compositor: CompositorSnapshot,
+        pins: LauncherPins,
+        cfg: ViewConfig<'_>,
+    ) -> Result<Self> {
+        let (tx, effects_rx) = mpsc::channel();
+        let mut panel = StartMenu::from_snapshot(&hub.snapshot()).into_rune_panel()?;
+        panel.set_viewport(cfg.size, cfg.scale);
+        panel.set_visible(true);
+        panel.on_keyboard_enter();
+        let mut view = Self {
+            hub,
+            compositor,
+            pins,
+            size: cfg.size,
+            scale: cfg.scale,
+            panel,
+            dispatcher: ShellDispatcher::from_mpsc(tx),
+            effects_rx,
+            effects: Vec::new(),
+            focused_windows: Vec::new(),
+            target_window: None,
+            removed_window: None,
+        };
+        view.step(16)?;
+        let expected_key = match pins {
+            LauncherPins::List => "startmenu-pinned-list",
+            LauncherPins::Grid => "startmenu-pinned-rows",
+        };
+        ensure!(
+            view.panel
+                .cpu_runtime()
+                .runtime()
+                .find(expected_key)
+                .is_some(),
+            "{pins:?} pins container `{expected_key}` is missing"
+        );
+        Ok(view)
+    }
+
+    fn drain_effects(&mut self) {
+        while let Ok(action) = self.effects_rx.try_recv() {
+            if let ShellAction::FocusWindow(id) = action {
+                self.focused_windows.push(id);
+            }
+            if self.effects.len() >= 256 {
+                self.effects.remove(0);
+            }
+            self.effects.push(json!(format!("{action:?}")));
+        }
+    }
+
+    pub(crate) fn step(&mut self, elapsed_ms: u64) -> Result<()> {
+        self.drain_effects();
+        if let Some(commit) = self
+            .panel
+            .step_frame(elapsed_ms as f64 / 1000., &self.dispatcher)?
+        {
             self.panel.on_frame_done(commit.slot_idx, commit.frame_seq);
         }
+        self.drain_effects();
         Ok(())
+    }
+
+    pub(crate) fn send_key(&mut self, event: KeyEvent) -> Result<()> {
+        let moving = matches!(event.key, Key::Down | Key::Up);
+        self.panel.on_key(event, true, false, &self.dispatcher);
+        self.step(16)?;
+        if moving {
+            self.target_window = self.selected_window().ok();
+        }
+        Ok(())
+    }
+
+    pub(crate) fn refresh(&mut self) -> Result<()> {
+        let ctx = SurfaceContext::new(
+            START_MENU_ID,
+            Arc::new(self.hub.snapshot()),
+            None,
+            self.size,
+            self.scale,
+            true,
+        );
+        self.panel.on_context(&ctx);
+        self.step(16)
+    }
+
+    pub(crate) fn remove_preceding_result(&mut self) -> Result<()> {
+        let selected_idx = self.panel.cpu_runtime().runtime().state.search_selected;
+        ensure!(selected_idx > 0, "no preceding search result to remove");
+        let selected = self.window(selected_idx)?;
+        if let Some(old) = self.target_window {
+            ensure!(
+                old == selected,
+                "selection drifted from window {old} to {selected} before removal"
+            );
+        } else {
+            self.target_window = Some(selected);
+        }
+        let removed = self.window(selected_idx - 1)?;
+        self.removed_window = Some(removed);
+        self.compositor.windows.retain(|w| w.id != removed);
+        self.hub.update_compositor_snapshot(self.compositor.clone());
+        self.refresh()
+    }
+
+    fn window(&self, index: usize) -> Result<u64> {
+        let state = &self.panel.cpu_runtime().runtime().state;
+        let row = state
+            .search_rows
+            .get(index)
+            .context("missing window result")?;
+        let LauncherActionKind::FocusWindow { window_id } = row.row.action_kind else {
+            anyhow::bail!("search did not resolve a window")
+        };
+        Ok(window_id)
+    }
+
+    fn selected_window(&self) -> Result<u64> {
+        self.window(self.panel.cpu_runtime().runtime().state.search_selected)
+    }
+
+    pub(crate) fn state_snapshot(&self) -> LauncherSnapshot {
+        let state = &self.panel.cpu_runtime().runtime().state;
+        let current = self.selected_window().ok();
+        let selection_preserved = self.target_window.is_some() && current == self.target_window;
+        let focus_emitted_selected = self
+            .target_window
+            .is_some_and(|target| self.focused_windows == [target]);
+        let removed_not_focused = self
+            .removed_window
+            .is_none_or(|removed| !self.focused_windows.contains(&removed));
+        LauncherSnapshot {
+            pins: self.pins,
+            rows: state.search_rows.len(),
+            selected_index: state.search_selected,
+            selected_window: current,
+            removed_window: self.removed_window,
+            focused_windows: self.focused_windows.clone(),
+            selection_preserved,
+            focus_emitted_selected,
+            removed_not_focused,
+        }
+    }
+
+    pub(crate) fn observation(&self) -> Value {
+        let snap = self.state_snapshot();
+        json!({
+            "pins": snap.pins,
+            "rows": snap.rows,
+            "selected_index": snap.selected_index,
+            "selected_window": self.selected_window().ok(),
+            "target_window": self.target_window,
+            "removed_window": self.removed_window,
+            "focused_windows": self.focused_windows,
+            "exclusive": self.keyboard_exclusive(),
+        })
+    }
+
+    pub(crate) fn panel(&self) -> &RunePanelComponent<StartMenuState> {
+        &self.panel
+    }
+
+    pub(crate) fn panel_mut(&mut self) -> &mut RunePanelComponent<StartMenuState> {
+        &mut self.panel
+    }
+
+    pub(crate) fn keyboard_exclusive(&self) -> bool {
+        self.panel.keyboard_mode() == KeyboardMode::Exclusive
+    }
+
+    pub(crate) fn effects(&self) -> Vec<Value> {
+        self.effects.clone()
+    }
+
+    pub(crate) fn viewport_size(&self) -> (f32, f32) {
+        self.size
+    }
+
+    pub(crate) fn scale(&self) -> f32 {
+        self.scale
+    }
+
+    pub(crate) fn theme_preset(&self) -> String {
+        self.hub.snapshot_arc().theme.active_preset.clone()
+    }
+
+    fn key(&mut self, key: Key) -> Result<()> {
+        self.send_key(KeyEvent {
+            key,
+            mods: Mods::default(),
+        })
     }
 
     fn check_rows(&mut self, count: usize, selected: usize) -> Result<()> {
         const SURFACE: u32 = 1;
         self.panel.observe_next_frame(SURFACE);
-        self.frame()?;
+        self.step(16)?;
         let runtime = self.panel.cpu_runtime();
         let tree = self
             .panel
@@ -110,35 +322,6 @@ impl Launcher {
         Ok(())
     }
 
-    fn key(&mut self, key: Key) -> Result<()> {
-        self.panel.on_key(
-            KeyEvent {
-                key,
-                mods: Mods::default(),
-            },
-            true,
-            false,
-            &self.dispatcher,
-        );
-        self.frame()
-    }
-
-    fn window(&self, index: usize) -> Result<u64> {
-        let state = &self.panel.cpu_runtime().runtime().state;
-        let row = state
-            .search_rows
-            .get(index)
-            .context("missing window result")?;
-        let LauncherActionKind::FocusWindow { window_id } = row.row.action_kind else {
-            anyhow::bail!("search did not resolve a window")
-        };
-        Ok(window_id)
-    }
-
-    fn selected(&self) -> Result<u64> {
-        self.window(self.panel.cpu_runtime().runtime().state.search_selected)
-    }
-
     fn navigate(&mut self, windows: usize) -> Result<(u64, u64)> {
         for ch in "fjord".chars() {
             self.key(Key::Text(ch.to_string()))?;
@@ -152,34 +335,24 @@ impl Launcher {
             .find(&row_element_key(0))
             .context("first search row")?;
         self.panel.on_pointer_move(x, y);
-        self.frame()?;
+        self.step(16)?;
         ensure!(
-            self.selected()? == removed,
+            self.selected_window()? == removed,
             "pointer did not land on the first window"
         );
         self.key(Key::Down)?;
-        ensure!(self.selected()? == expected, "keyboard navigation failed");
+        ensure!(
+            self.selected_window()? == expected,
+            "keyboard navigation failed"
+        );
         self.check_rows(windows, 1)?;
         self.panel.on_pointer_move(x + 1., y);
         self.check_rows(windows, 1)?;
         ensure!(
-            self.selected()? == expected,
+            self.selected_window()? == expected,
             "one pixel of pointer motion changed the selection"
         );
         Ok((removed, expected))
-    }
-
-    fn refresh(&mut self, hub: &ServiceHub, remaining: usize) -> Result<()> {
-        let ctx = SurfaceContext::new(
-            START_MENU_ID,
-            Arc::new(hub.snapshot()),
-            None,
-            SIZE,
-            1.,
-            true,
-        );
-        self.panel.on_context(&ctx);
-        self.check_rows(remaining, 0)
     }
 
     fn confirm(&mut self, removed: u64, expected: u64) -> Result<Value> {
@@ -187,7 +360,7 @@ impl Launcher {
             self.window(0)? == expected,
             "window removal did not move target to first row"
         );
-        let selected = self.selected()?;
+        let selected = self.selected_window()?;
         ensure!(
             selected == expected,
             "window removal changed selection to {selected}"
@@ -198,29 +371,20 @@ impl Launcher {
             .context("launcher missing keyboard focus")?
             .to_owned();
         ensure!(
-            rt.window_focused()
-                && self.panel.keyboard_mode() == KeyboardMode::Exclusive
-                && owner == QUERY_FIELD_KEY,
+            rt.window_focused() && self.keyboard_exclusive() && owner == QUERY_FIELD_KEY,
             "launcher lost keyboard ownership to {owner}"
         );
         self.key(Key::Enter)?;
-        let focused: Vec<_> = self
-            .effects
-            .try_iter()
-            .filter_map(|action| match action {
-                ShellAction::FocusWindow(id) => Some(id),
-                _ => None,
-            })
-            .collect();
         ensure!(
-            focused == [expected],
-            "unexpected focus actions: {focused:?}"
+            self.focused_windows == [expected],
+            "unexpected focus actions: {:?}",
+            self.focused_windows
         );
         Ok(json!({
             "keyboard_owner": owner,
             "removed_window": removed,
             "selected_item": selected,
-            "focus_window": focused[0],
+            "focus_window": self.focused_windows[0],
         }))
     }
 }
@@ -229,7 +393,14 @@ fn check_windows(hub: &ServiceHub) -> Result<()> {
     let mut compositor = build_compositor_snapshot(FixtureProfile::Rich, SIZE, 1.);
     compositor.windows.truncate(2);
     hub.update_compositor_snapshot(compositor.clone());
-    let mut browse = Launcher::new(hub)?;
+    let cfg = ViewConfig {
+        fixture: FixtureProfile::Rich,
+        theme: None,
+        size: SIZE,
+        scale: 1.,
+    };
+    let mut browse =
+        LauncherView::from_hub(hub.clone(), compositor.clone(), LauncherPins::List, cfg)?;
     browse
         .panel
         .on_command("show", &["windows".to_owned()], &browse.dispatcher)
@@ -237,7 +408,8 @@ fn check_windows(hub: &ServiceHub) -> Result<()> {
     browse.check_rows(2, 0)?;
     compositor.windows.truncate(1);
     hub.update_compositor_snapshot(compositor);
-    browse.refresh(hub, 1)
+    browse.refresh()?;
+    browse.check_rows(1, 0)
 }
 
 pub(super) fn check() -> Result<Value> {
@@ -249,16 +421,47 @@ pub(super) fn check() -> Result<Value> {
     config.launcher.show_open_windows = true;
     hub.set_config(config);
     check_windows(&hub)?;
-    let mut compositor = build_compositor_snapshot(FixtureProfile::Rich, SIZE, 1.);
-    for window in &mut compositor.windows {
-        window.title = format!("Fjord {}", window.id);
-    }
-    hub.update_compositor_snapshot(compositor.clone());
-    let mut launcher = Launcher::new(&hub)?;
-    let (removed, expected) = launcher.navigate(compositor.windows.len())?;
-    compositor.windows.retain(|w| w.id != removed);
-    let remaining = compositor.windows.len();
-    hub.update_compositor_snapshot(compositor);
-    launcher.refresh(&hub, remaining)?;
+    let cfg = ViewConfig {
+        fixture: FixtureProfile::Rich,
+        theme: None,
+        size: SIZE,
+        scale: 1.,
+    };
+    let mut launcher = LauncherView::open(LauncherPins::List, cfg)?;
+    let windows = launcher.compositor.windows.len();
+    let (removed, expected) = launcher.navigate(windows)?;
+    launcher.compositor.windows.retain(|w| w.id != removed);
+    let remaining = launcher.compositor.windows.len();
+    launcher
+        .hub
+        .update_compositor_snapshot(launcher.compositor.clone());
+    launcher.refresh()?;
+    launcher.check_rows(remaining, 0)?;
     launcher.confirm(removed, expected)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remove_preceding_result_rejects_drifted_target_window() {
+        let cfg = ViewConfig {
+            fixture: FixtureProfile::Rich,
+            theme: None,
+            size: SIZE,
+            scale: 1.,
+        };
+        let mut launcher = LauncherView::open(LauncherPins::List, cfg).expect("open launcher");
+        for ch in "fjord".chars() {
+            launcher.key(Key::Text(ch.to_string())).expect("type query");
+        }
+        launcher.key(Key::Down).expect("move to second row");
+        let selected = launcher.selected_window().expect("selected window");
+        launcher.target_window = Some(selected + 999);
+        let err = launcher
+            .remove_preceding_result()
+            .expect_err("drifted target must fail");
+        assert!(err.to_string().contains("selection drifted"), "{err}");
+    }
 }
