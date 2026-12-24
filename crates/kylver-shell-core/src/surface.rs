@@ -248,6 +248,18 @@ pub trait PanelDriver: 'static {
         false
     }
 
+    fn sanitized_a11y_tree(&self) -> Option<crate::a11y::SanitizedTree> {
+        None
+    }
+
+    fn apply_a11y_action(
+        &mut self,
+        _request: rune::rune_a11y::ActionRequest,
+        _keys: &std::collections::HashMap<rune::rune_a11y::NodeId, String>,
+    ) -> bool {
+        false
+    }
+
     /// Returns this panel's declarative [`SurfaceSpec`].
     fn spec(&self) -> &SurfaceSpec;
 

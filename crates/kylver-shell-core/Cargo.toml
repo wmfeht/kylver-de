@@ -21,7 +21,7 @@ kylver-protocol = { workspace = true, features = ["client"] }
 kylver-services.workspace = true
 kylver-tokens.workspace = true
 libc.workspace = true
-rune.workspace = true
+rune = { workspace = true, features = ["accessibility"] }
 rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true

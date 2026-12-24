@@ -298,6 +298,22 @@ impl LoopData {
         let _ = self.runtime.key_event(ev, true, true);
     }
 
+    fn prepare_a11y_frame(&mut self) {
+        let _ = self.a11y.dispatch_pending(&mut self.runtime);
+        if self.a11y.needs_update() {
+            self.runtime.mark_dirty();
+        }
+        #[cfg(all(feature = "private-qa", debug_assertions))]
+        if self
+            .wayland
+            .pixels
+            .as_ref()
+            .is_some_and(super::pixels::Frames::needs_inspection)
+        {
+            self.runtime.mark_dirty();
+        }
+    }
+
     pub(super) fn poll_and_render(&mut self) {
         let _ = self.runtime.update_state(SettingsState::poll);
 
@@ -311,15 +327,7 @@ impl LoopData {
             return;
         }
 
-        #[cfg(all(feature = "private-qa", debug_assertions))]
-        if self
-            .wayland
-            .pixels
-            .as_ref()
-            .is_some_and(super::pixels::Frames::needs_inspection)
-        {
-            self.runtime.mark_dirty();
-        }
+        self.prepare_a11y_frame();
 
         if self.runtime.has_frame_in_flight() || !self.runtime.needs_frame() {
             return;
@@ -379,6 +387,7 @@ impl LoopData {
                     .set_window_geometry(0, 0, w as i32, h as i32);
                 self.wl_surface.commit();
                 let _ = self.conn.flush();
+                self.a11y.update(self.runtime.runtime(), w, h);
             }
             Ok(None) => {}
             Err(err) => {

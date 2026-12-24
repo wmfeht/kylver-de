@@ -70,6 +70,7 @@ pub fn run_wayland_settings(initial_target: PageTarget) -> Result<()> {
     let loop_handle = event_loop.handle();
     let loop_signal = event_loop.get_signal();
 
+    let a11y = create_a11y_channel(&loop_handle)?;
     register_sources(
         &loop_handle,
         WaylandSource::new(conn.clone(), event_queue),
@@ -83,6 +84,7 @@ pub fn run_wayland_settings(initial_target: PageTarget) -> Result<()> {
         xdg_surface,
         rune_surface,
         runtime,
+        a11y,
         logical_width: initial_w,
         logical_height: initial_h,
         scale: 1.0,
@@ -110,6 +112,10 @@ pub fn run_wayland_settings(initial_target: PageTarget) -> Result<()> {
         .context("kylver-settings calloop event loop failed")?;
 
     // Cleanly tear down protocol proxies in reverse dependency order.
+    teardown_window(data, xdg_toplevel)
+}
+
+fn teardown_window(data: LoopData, xdg_toplevel: xdg_toplevel::XdgToplevel) -> Result<()> {
     data.rune_surface.destroy();
     xdg_toplevel.destroy();
     data.xdg_surface.destroy();
@@ -264,6 +270,19 @@ fn register_channel<T: 'static>(
         })
         .map_err(|err| anyhow::anyhow!("failed to insert {name} channel: {err}"))?;
     Ok(())
+}
+
+fn create_a11y_channel(
+    loop_handle: &LoopHandle<'static, LoopData>,
+) -> Result<super::accessibility::NativeAccessibility> {
+    let (a11y_tx, a11y_rx) = channel::channel::<()>();
+    let wake = Arc::new(move || {
+        let _ = a11y_tx.send(());
+    });
+    register_channel(loop_handle, a11y_rx, "accessibility", |data, ()| {
+        data.poll_and_render();
+    })?;
+    Ok(super::accessibility::NativeAccessibility::new(wake))
 }
 
 fn register_sources(
