@@ -50,10 +50,12 @@ impl ControlNode {
         }
     }
 
+    fn is_radio(&self) -> bool {
+        matches!(self.role, Role::RadioButton | Role::MenuItemRadio)
+    }
+
     pub(crate) fn supports_set_checked(&self) -> bool {
-        self.toggled.is_some()
-            && self.supports_click
-            && !matches!(self.role, Role::RadioButton | Role::MenuItemRadio)
+        self.toggled.is_some() && self.supports_click && !self.is_radio()
     }
 
     pub(crate) fn supports_select(&self) -> bool {
@@ -191,7 +193,7 @@ pub(crate) fn control_states(
     viewport: (f32, f32),
 ) -> Vec<ControlState> {
     let disabled = el.disabled || node.is_some_and(|n| !n.enabled);
-    let checked = node.is_some_and(|n| n.toggled == Some(Toggled::True));
+    let checked = node.is_some_and(|n| n.toggled == Some(Toggled::True) && !n.is_radio());
     let selected = el.item_selected || node.is_some_and(|n| n.is_selected(el));
     let expanded = node.and_then(|n| n.expanded).or(el.expanded) == Some(true);
     let focused = is_focused(el, focus_key);
@@ -207,6 +209,13 @@ pub(crate) fn control_states(
     .into_iter()
     .filter_map(|(active, state)| active.then_some(state))
     .collect()
+}
+
+fn scroll_parent_token(ancestor: &ElementInfo) -> String {
+    match &ancestor.key {
+        Some(key) => format!("k:{key}"),
+        None => format!("p:{}", ancestor.path),
+    }
 }
 
 impl Desktop {
@@ -242,7 +251,7 @@ impl Desktop {
             steps += 1;
             let ancestor = all.get(idx)?;
             if ancestor.scroll_axes[0] || ancestor.scroll_axes[1] {
-                return ancestor.key.clone().or_else(|| Some(ancestor.path.clone()));
+                return Some(scroll_parent_token(ancestor));
             }
             parent_idx = ancestor.parent;
         }
@@ -374,9 +383,18 @@ mod tests {
     #[test]
     fn name_status_classifies_ok_missing_icon_only_and_redacted() {
         assert_eq!(classify_name(Some("Save"), false), NameStatus::Ok);
+        assert_eq!(classify_name(Some(""), false), NameStatus::Missing);
         assert_eq!(classify_name(Some("   "), false), NameStatus::Missing);
         assert_eq!(classify_name(None, false), NameStatus::Missing);
         assert_eq!(classify_name(Some("\u{f028}"), false), NameStatus::IconOnly);
+        assert_eq!(
+            classify_name(Some("\u{f028} \u{e001}\t"), false),
+            NameStatus::IconOnly
+        );
+        assert_eq!(
+            classify_name(Some("\u{f028} Volume"), false),
+            NameStatus::Ok
+        );
         assert_eq!(classify_name(Some("Password"), true), NameStatus::Redacted);
         assert_eq!(classify_name(None, true), NameStatus::Redacted);
     }
@@ -483,7 +501,7 @@ mod tests {
 
     #[test]
     fn control_states_report_disabled_checked_selected_expanded_focused_and_offscreen() {
-        let mut desktop = Desktop::new(
+        let desktop = Desktop::new(
             kylver_shell_harness::fixtures::FixtureProfile::Rich,
             &crate::scenario::Variant {
                 id: "wide".into(),
@@ -512,6 +530,28 @@ mod tests {
                 ControlState::Offscreen,
             ]
         );
-        let _ = &mut desktop;
+
+        let mut focus_only_el = el.clone();
+        focus_only_el.disabled = false;
+        focus_only_el.focused = false;
+        focus_only_el.item_selected = false;
+        focus_only_el.expanded = None;
+        focus_only_el.visible = [10.0, 10.0, 20.0, 20.0];
+        focus_only_el.key = Some("focus-target".into());
+        assert_eq!(
+            control_states(&focus_only_el, None, Some("focus-target"), (1440.0, 900.0)),
+            vec![ControlState::Focused]
+        );
+        assert!(control_states(&focus_only_el, None, Some("other"), (1440.0, 900.0)).is_empty());
+
+        for role in [Role::RadioButton, Role::MenuItemRadio] {
+            let mut radio = Node::new(role);
+            radio.set_toggled(Toggled::True);
+            let radio_node = ControlNode::from_node(NodeId(9), &radio, 1);
+            let mut radio_el = focus_only_el.clone();
+            radio_el.item_selected = role == Role::MenuItemRadio;
+            let radio_states = control_states(&radio_el, Some(&radio_node), None, (1440.0, 900.0));
+            assert_eq!(radio_states, vec![ControlState::Selected]);
+        }
     }
 }

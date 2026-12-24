@@ -20,7 +20,7 @@ pub(super) struct Binding {
     pub(super) control: Option<ControlNode>,
 }
 
-fn is_listed_role(role: &str) -> bool {
+pub(super) fn is_listed_role(role: &str) -> bool {
     matches!(
         role,
         "button" | "slider" | "checkbox" | "switch" | "radio" | "tab" | "option"
@@ -192,7 +192,13 @@ impl Session {
         let states = control_states(el, node, focus_key, viewport);
         let disabled = states.contains(&kylver_protocol::automation::ControlState::Disabled);
         let focused = states.contains(&kylver_protocol::automation::ControlState::Focused);
-        let name_status = classify_name(el.accessible_name.as_deref(), is_redacted(el, node));
+        let redacted = is_redacted(el, node);
+        let name_status = classify_name(el.accessible_name.as_deref(), redacted);
+        let name = if redacted {
+            None
+        } else {
+            el.accessible_name.as_deref()
+        };
         let clipped = is_clipped(el.rect, el.visible);
         let actions = self.control_actions(el, binding, disabled);
         let slider = binding.slider.clone();
@@ -201,7 +207,7 @@ impl Session {
             "ref": format!("b{}-{}-{index}", self.id, self.revision),
             "revision": self.revision,
             "role": el.role,
-            "name": el.accessible_name,
+            "name": name,
             "name_status": name_status,
             "test_key": el.key,
             "bounds_logical": el.visible,
@@ -272,5 +278,33 @@ impl Session {
             json!({"ref":name,"revision":self.audio_revision,"muted":device.muted,"volume_pct":device.volume_pct,
                 "actions":if self.has("audio.set_muted"){vec!["set_muted"]}else{vec![]}}),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kylver_protocol::automation::{HelloRequest, VERSION};
+
+    #[test]
+    fn redacted_control_emits_null_name() {
+        let (mut session, _) = Session::open(
+            HelloRequest {
+                version: VERSION,
+                client_name: None,
+                request: vec!["inspect".into()],
+                dry_run: false,
+                journal: false,
+                timing: None,
+            },
+            None,
+        )
+        .expect("session");
+        let mut el = session.desktop.elements().into_iter().next().expect("el");
+        el.role = "password";
+        el.accessible_name = Some("hunter2".into());
+        let control = session.control(&el).expect("control");
+        assert_eq!(control["name_status"], "redacted");
+        assert_eq!(control["name"], Value::Null);
     }
 }

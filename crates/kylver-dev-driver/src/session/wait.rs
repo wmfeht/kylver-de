@@ -68,6 +68,7 @@ impl Session {
         let advanced = self.desktop.advance(delta);
         self.desktop.deadline = None;
         self.controls.clear();
+        self.scroll_parents.clear();
         self.revision += 1;
         if self.desktop.outputs() != outputs {
             self.audio_revision += 1;

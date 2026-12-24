@@ -112,7 +112,7 @@ fn assert_metadata_shape(control: &Value) {
 fn control_metadata_reports_states_name_status_clipping_focus_and_scroll_parent() {
     let mut client = Client::open(&["inspect", "semantic_act"], false);
     let bar_snapshot = client.send(json!({"id": 2, "op": "desktop.snapshot"}));
-    assert!(bar_snapshot.get("focus_key").is_some(), "{bar_snapshot}");
+    assert_eq!(bar_snapshot["focus_key"], Value::Null, "{bar_snapshot}");
     let bar_btn = find_key(&mut client, Surface::Bar, Surface::Audio.bar_key());
     assert_metadata_shape(&bar_btn);
     assert_eq!(bar_btn["scroll_parent"], Value::Null, "{bar_btn}");
@@ -128,10 +128,7 @@ fn control_metadata_reports_states_name_status_clipping_focus_and_scroll_parent(
     }));
     assert_eq!(open["ok"], true, "{open}");
     let audio_snapshot = client.send(json!({"id": 4, "op": "desktop.snapshot"}));
-    assert!(
-        audio_snapshot.get("focus_key").is_some(),
-        "{audio_snapshot}"
-    );
+    assert_eq!(audio_snapshot["focus_key"], Value::Null, "{audio_snapshot}");
 
     let output_slider = find_slider(&mut client, "Output volume (%)");
     let input_slider = find_slider(&mut client, "Input volume (%)");
@@ -206,7 +203,7 @@ fn semantic_set_checked_and_repeated_desired_state_have_zero_second_effect() {
 }
 
 #[test]
-fn semantic_select_and_disabled_refusal_without_pointer_fallback() {
+fn semantic_select_updates_radio_and_repeats_unchanged() {
     let mut client = open_panel(&["inspect", "semantic_act"], Surface::Notifications);
     let snapshot = client.send(json!({"id": 4, "op": "desktop.snapshot"}));
     let controls = snapshot["controls"].as_array().expect("controls");
@@ -229,13 +226,17 @@ fn semantic_select_and_disabled_refusal_without_pointer_fallback() {
     assert_eq!(selected["delivered"], true, "{selected}");
     let after = find_key(&mut client, Surface::Notifications, &unselected_key);
     assert!(has_state(&after, "selected"), "{after}");
+    assert!(!has_state(&after, "checked"), "{after}");
 
     let repeat_select = client.send(json!({
         "id": 6, "op": "ui.act", "request_id": "select-repeat",
         "ref": after["ref"], "action": "select"
     }));
     assert_unchanged(&repeat_select, &after["revision"]);
+}
 
+#[test]
+fn disabled_control_refuses_semantic_and_pointer_without_fallback() {
     let mut media = open_panel(
         &["inspect", "semantic_act", "foreground_input"],
         Surface::Media,
@@ -267,6 +268,14 @@ fn semantic_select_and_disabled_refusal_without_pointer_fallback() {
         "ref": disabled["ref"], "action": "click"
     }));
     assert_eq!(refused["error"]["code"], "disabled", "{refused}");
+    let pointer_refused = media.send(json!({
+        "id": 9, "op": "input.perform", "request_id": "try-disabled-pointer",
+        "ref": disabled["ref"], "events": [{"click": true}]
+    }));
+    assert_eq!(
+        pointer_refused["error"]["code"], "disabled",
+        "{pointer_refused}"
+    );
     let unchanged = find_key(
         &mut media,
         Surface::Media,
@@ -369,4 +378,20 @@ fn reveal_on_unscrolled_bar_button_is_unsupported_without_pointer_fallback() {
     let snapshot = client.send(json!({"id": 6, "op": "desktop.snapshot"}));
     assert_eq!(snapshot["surface"], "bar");
     assert_eq!(snapshot["structural_revision"], 1);
+}
+
+#[test]
+fn screenshot_annotations_include_selectable_radio_roles() {
+    let mut client = open_panel(
+        &["inspect", "capture", "semantic_act"],
+        Surface::Notifications,
+    );
+    let shot = client.send(json!({
+        "id": 5, "op": "ui.screenshot",
+        "annotate": {"mode": "interactive", "role": "radio"}
+    }));
+    assert_eq!(shot["ok"], true, "{shot}");
+    let marks = shot["control_map"]["marks"].as_array().expect("marks");
+    assert!(!marks.is_empty(), "{shot}");
+    assert!(marks.iter().all(|m| m["role"] == "radio"), "{marks:?}");
 }

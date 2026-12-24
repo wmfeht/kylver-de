@@ -15,6 +15,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{Capture, Code, Session};
+use crate::session::observe::is_listed_role;
 use tags::{Layout, Tag};
 
 #[derive(Deserialize)]
@@ -83,7 +84,7 @@ impl Capture {
     ) -> Vec<(ElementInfo, Projection)> {
         elements
             .into_iter()
-            .filter(|el| matches!(el.role, "button" | "slider" | "checkbox" | "switch"))
+            .filter(|el| is_listed_role(el.role))
             .filter_map(|el| {
                 let bounds = self.project(el.visible, scale)?;
                 layout.reserve(bounds.preview, el.key.as_deref());
@@ -346,8 +347,8 @@ impl Session {
     }
 }
 
-fn name_status(name: Option<&str>) -> kylver_protocol::automation::NameStatus {
-    crate::desktop::control::classify_name(name, false)
+fn name_status(name: Option<&str>, redacted: bool) -> kylver_protocol::automation::NameStatus {
+    crate::desktop::control::classify_name(name, redacted)
 }
 
 #[cfg(test)]

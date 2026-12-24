@@ -221,6 +221,21 @@ impl Session {
         }
     }
 
+    fn check_control_state(&self, target: &str, element: &ElementInfo) -> Result<(), Code> {
+        let node_disabled = self
+            .binding(target)?
+            .control
+            .as_ref()
+            .is_some_and(|n| !n.enabled);
+        if element.disabled || node_disabled {
+            return Err(Code::Disabled);
+        }
+        if element.inert {
+            return Err(Code::Blocked);
+        }
+        Ok(())
+    }
+
     fn plan_control(&self, op: Op, cmd: &Mutation) -> Result<Action, Code> {
         let pointer = op == Op::InputPerform;
         self.require(if pointer {
@@ -235,13 +250,19 @@ impl Session {
         if cmd.expected_revision.is_some_and(|n| n != self.revision) {
             return Err(Code::StaleTarget);
         }
-        if element.disabled {
-            return Err(Code::Disabled);
-        }
-        if element.inert {
-            return Err(Code::Blocked);
-        }
+        self.check_control_state(&cmd.target, &element)?;
         self.plan_control_kind(pointer, cmd, element)
+    }
+
+    fn finish_control_plan(&self, pointer: bool, element: ElementInfo) -> Result<Action, Code> {
+        if pointer {
+            self.desktop
+                .check_hit(&element)
+                .map_err(|_| Code::Blocked)?;
+        } else if element.role != "button" {
+            return Err(Code::Unsupported);
+        }
+        Ok(Action::Control(Box::new(element), pointer))
     }
 
     fn plan_control_kind(
@@ -258,20 +279,14 @@ impl Session {
                     | "reveal"),
                 ),
                 None,
-            ) => return self.plan_keyed_action(cmd, &element, action),
-            _ if cmd.value.is_some() => return Err(Code::InvalidArgument),
+            ) => self.plan_keyed_action(cmd, &element, action),
+            _ if cmd.value.is_some() => Err(Code::InvalidArgument),
             (true, None, Some([Click { click: true }]))
-            | (false, Some("click" | "activate"), None) => {}
-            _ => return Err(Code::Unsupported),
+            | (false, Some("click" | "activate"), None) => {
+                self.finish_control_plan(pointer, element)
+            }
+            _ => Err(Code::Unsupported),
         }
-        if pointer {
-            self.desktop
-                .check_hit(&element)
-                .map_err(|_| Code::Blocked)?;
-        } else if element.role != "button" {
-            return Err(Code::Unsupported);
-        }
-        Ok(Action::Control(Box::new(element), pointer))
     }
 
     fn deliver(&mut self, op: Op, command: &Mutation) -> Response {

@@ -111,10 +111,12 @@ impl Candidate<'_> {
         } else {
             None
         };
+        let redacted = self.control.role == "password text";
+        let name = (!redacted).then_some(self.control.name.as_str());
         json!({
             "mark": self.number, "ref": format!("a{}-{}",capture.id, self.number),
-            "role": self.control.role, "name": self.control.name,
-            "name_status": name_status(Some(&self.control.name)),
+            "role": self.control.role, "name": name,
+            "name_status": name_status(Some(&self.control.name), redacted),
             "bounds_px": self.bounds, "bounds_logical": self.control.bounds_px, "tag_bounds_px": tag,
             "revision": capture.revision, "actions": [], "states": [], "scroll_parent": null,
             "action_gap": true,
