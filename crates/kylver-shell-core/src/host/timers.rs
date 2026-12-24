@@ -34,7 +34,7 @@ impl<T: HostTransport> HostRuntime<T> {
     }
 
     pub(super) fn tick_timers_at(&mut self, now: Instant) {
-        self.observation.take_if(|r| now >= r.deadline);
+        self.prune_observation(now);
         self.tick_panel_consent(now);
         self.repeat_key(now);
         self.tick_tooltip(now);

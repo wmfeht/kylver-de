@@ -17,50 +17,91 @@ fn owner(id: NodeId) -> rune::NodeId {
     rune::NodeId(id.0 >> 16)
 }
 
+fn input_role_override(role: &str) -> Option<Role> {
+    match role {
+        "textbox" => Some(Role::TextInput),
+        "searchbox" => Some(Role::SearchInput),
+        "password" | "passwordbox" => Some(Role::PasswordInput),
+        _ => None,
+    }
+}
+
+fn collect_keyed_groups<'a, S: 'static>(
+    runtime: &rune::Runtime<S>,
+    tree: &'a mut TreeUpdate,
+) -> Option<HashMap<String, &'a mut rune::rune_a11y::Node>> {
+    let mut groups = HashMap::new();
+    for (id, node) in &mut tree.nodes {
+        if node.role() != Role::Group {
+            continue;
+        }
+        let Some((path, Some(_))) = runtime.element_path(owner(*id)) else {
+            continue;
+        };
+        if groups.insert(path.to_owned(), node).is_some() {
+            return None;
+        }
+    }
+    Some(groups)
+}
+
+fn apply_group_roles<S: 'static>(
+    runtime: &rune::Runtime<S>,
+    groups: &mut HashMap<String, &mut rune::rune_a11y::Node>,
+) {
+    if groups.is_empty() {
+        return;
+    }
+    for el in runtime.elements() {
+        let Some(node) = groups.remove(el.path.as_str()) else {
+            continue;
+        };
+        if let Some(role) = input_role_override(el.role) {
+            node.set_role(role);
+        }
+    }
+}
+
 fn observation_tree<S: 'static>(runtime: &rune::Runtime<S>) -> Option<TreeUpdate> {
     let mut tree = runtime.accessibility_tree();
     if tree.nodes.len() > MAX_NODES {
         return None;
     }
-    // Rune presents keyed textbox and searchbox wrappers as groups.
-    let mut groups = HashMap::new();
-    for (id, node) in &mut tree.nodes {
-        if node.role() == Role::Group
-            && let Some((path, Some(_))) = runtime.element_path(owner(*id))
-            && groups.insert(path, node).is_some()
-        {
-            return None;
-        }
-    }
-    if !groups.is_empty() {
-        for el in runtime.elements() {
-            if let Some(node) = groups.remove(el.path.as_str()) {
-                match el.role {
-                    "textbox" => node.set_role(Role::TextInput),
-                    "searchbox" => node.set_role(Role::SearchInput),
-                    _ => {}
-                }
-            }
-        }
-    }
+    // Rune presents keyed textbox, searchbox, and password wrappers as groups.
+    let mut groups = collect_keyed_groups(runtime, &mut tree)?;
+    apply_group_roles(runtime, &mut groups);
     groups.is_empty().then_some(tree)
 }
 
 #[derive(Default)]
-pub(super) struct Observation {
+pub struct PanelObservation {
     requested: Option<u32>,
     revoked: Cell<bool>,
     last: Option<PanelTree>,
     revision: u64,
 }
 
-impl Observation {
-    pub(super) fn clear(&mut self) {
+impl PanelObservation {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn clear(&mut self) {
         self.requested = None;
         self.last = None;
     }
 
-    pub(super) fn request<S>(
+    pub fn revoke(&mut self) {
+        self.revoked.set(true);
+        self.clear();
+    }
+
+    pub fn revoke_read(&self) {
+        self.revoked.set(true);
+    }
+
+    pub fn request<S>(
         &mut self,
         runtime: &mut CpuPanelRuntime<S>,
         wl_surface_id: u32,
@@ -73,20 +114,17 @@ impl Observation {
             self.requested = Some(wl_surface_id);
             runtime.mark_dirty();
         } else {
-            self.clear();
+            self.revoke();
         }
     }
 
-    pub(super) fn get<S>(
+    #[must_use]
+    pub fn get<S>(
         &self,
         runtime: &CpuPanelRuntime<S>,
         wl_surface_id: u32,
         frame_seq: u32,
-        allowed: bool,
     ) -> Option<&PanelTree> {
-        if !allowed {
-            self.revoked.set(true);
-        }
         self.last.as_ref().filter(|tree| {
             !self.revoked.get()
                 && runtime.frame_seq() == frame_seq
@@ -96,21 +134,24 @@ impl Observation {
         })
     }
 
-    pub(super) fn step<S>(
+    pub fn step<S>(
         &mut self,
         runtime: &mut CpuPanelRuntime<S>,
         dt: f64,
         glass: PanelGlassSpec,
-        protected: impl Fn(&S) -> bool,
     ) -> Result<Option<FrameCommitMeta>, PanelRuntimeError> {
-        let requested = self
-            .requested
-            .take()
-            .filter(|_| !self.revoked.get() && !protected(&runtime.runtime().state));
+        if self.revoked.get() {
+            self.clear();
+        }
+        let requested = self.requested.take().filter(|_| !self.revoked.get());
         let frame = runtime.step_frame(dt, glass);
+        if self.revoked.get() {
+            self.clear();
+            return frame;
+        }
         if !matches!(frame, Ok(None)) {
             self.last = requested
-                .filter(|_| frame.is_ok() && !protected(&runtime.runtime().state))
+                .filter(|_| frame.is_ok())
                 .and_then(|id| self.capture(runtime, id));
         }
         frame
@@ -132,22 +173,28 @@ impl Observation {
             rune.element_path(owner(id))
                 .is_none_or(|(path, _)| rune.element_is_secure(path))
         })?;
-        if !self.last.as_ref().is_some_and(|old| {
+        let unchanged = self.last.as_ref().is_some_and(|old| {
             old.frame_seq.checked_add(1) == Some(runtime.frame_seq())
                 && old.wl_surface_id == wl_surface_id
                 && old.size_logical == size_logical
                 && old.scale_120 == scale_120
                 && old.nodes == nodes
-        }) {
-            self.revision = self.revision.checked_add(1)?;
-        }
-        Some(PanelTree {
+        });
+        let revision = if unchanged {
+            self.revision
+        } else {
+            self.revision.checked_add(1)?
+        };
+        let tree = PanelTree {
             wl_surface_id,
             frame_seq: runtime.frame_seq(),
-            semantic_revision: self.revision,
+            semantic_revision: revision,
             size_logical,
             scale_120,
             nodes,
-        })
+        };
+        tree.validate_tree().ok()?;
+        self.revision = revision;
+        Some(tree)
     }
 }

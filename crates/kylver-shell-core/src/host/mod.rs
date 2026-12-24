@@ -58,6 +58,7 @@ mod panel_consent;
 mod panel_layout;
 mod panels;
 mod power;
+mod service_observation;
 mod service_sync;
 mod session;
 mod settings;
@@ -74,6 +75,10 @@ mod tests;
 
 pub use activity::build_activity_snapshot;
 pub use catalog::build_app_catalog;
+pub use service_observation::{
+    AudioSinkObservation, ObservationBlocker, ObservationGate, ServiceObservation,
+    project_service_observation, project_service_observation_status,
+};
 
 // Keep existing tracing filters stable across host submodules.
 const LOG_TARGET: &str = module_path!();

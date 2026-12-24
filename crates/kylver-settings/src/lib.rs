@@ -10,6 +10,7 @@ pub mod controls;
 pub mod font_picker;
 pub mod host;
 pub mod instance;
+pub mod observation;
 pub mod pages;
 mod pointer;
 pub mod schema_form;
@@ -49,6 +50,7 @@ pub use instance::{
     FocusRequest, SOCKET_NAME, SingleInstanceServer, default_socket_path, try_focus_existing,
     try_focus_existing_at,
 };
+pub use observation::SettingsObservation;
 pub use pages::bar::{
     ActiveBarWidgetDrag, BAR_DRAG_ACTIVATE_THRESHOLD_PX, BarDropTarget, BarWidgetDragState,
 };

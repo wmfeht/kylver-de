@@ -243,18 +243,27 @@ fn panel_observation_redacts_keyed_text_and_search_wrappers() {
             rune::row()
                 .child(input("textbox"))
                 .child(input("searchbox"))
+                .child(input("password"))
+                .child(input("passwordbox"))
                 .child(button("public"))
         })
         .expect("create panel");
-    panel.set_viewport((400., 32.), 1.);
+    panel.set_viewport((600., 32.), 1.);
     panel.observe_next_frame(7);
     let seq = step(&mut panel);
     let tree = panel.panel_tree(7, seq).expect("observed frame");
-    for role in ["textinput", "searchinput"] {
-        assert!(tree.nodes.iter().any(|node| node.role == role
-            && node.name_status == NameStatus::Redacted
-            && node.name.is_none()
-            && node.actions.is_empty()));
+    for (role, expected_count) in [("textinput", 1), ("searchinput", 1), ("passwordinput", 2)] {
+        let count = tree
+            .nodes
+            .iter()
+            .filter(|node| {
+                node.role == role
+                    && node.name_status == NameStatus::Redacted
+                    && node.name.is_none()
+                    && node.actions.is_empty()
+            })
+            .count();
+        assert_eq!(count, expected_count, "role={role}");
     }
     assert_eq!(
         tree.nodes

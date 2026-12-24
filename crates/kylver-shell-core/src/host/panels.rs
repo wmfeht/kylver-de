@@ -57,6 +57,9 @@ impl MountedPanel {
         self.protected = required;
         if required {
             self.a11y = None;
+            let _ = guard_panel_call(&self.panel_id, "revoke_observation", || {
+                self.driver.revoke_observation();
+            });
         }
         true
     }
@@ -111,8 +114,8 @@ impl<T: HostTransport> HostRuntime<T> {
     }
 
     fn insert_panel(&mut self, panel_id: String, mounted: MountedPanel) {
-        if let Some(old) = self.panels.insert(panel_id, mounted) {
-            self.observation.take_if(|r| r.targets(&old));
+        if let Some(mut old) = self.panels.insert(panel_id, mounted) {
+            self.revoke_observation_if_targeting(&mut old);
             let old_key = old.wayland.surface_key();
             self.clear_held_repeat_for_surface(&old_key);
             self.wayland.unregister_surface(&old_key);
