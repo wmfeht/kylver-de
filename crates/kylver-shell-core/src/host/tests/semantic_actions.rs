@@ -7,7 +7,8 @@ use kylver_protocol::automation::{Capability, ErrorCode, Status};
 use kylver_services::{AudioDevice, PipeWireService, PipeWireSnapshot};
 
 use super::*;
-use crate::host::semantic_actions::{ActionAuthority, AudioMuteRequest};
+use crate::host::semantic_actions::{ActionAuthority, AudioMuteRequest, map_settings_future_error};
+use crate::host::settings::SettingsFutureError;
 
 mod controls;
 
@@ -262,4 +263,29 @@ fn mount_protected_flag_bar(host: &mut TestHost) {
         .get_mut("protected-bar")
         .expect("panel")
         .protected = true;
+}
+
+#[test]
+fn settings_future_error_maps_timeout_and_panic_to_distinct_codes() {
+    let timeout = map_settings_future_error(SettingsFutureError::Timeout("timed out".to_owned()));
+    assert_eq!(timeout.code, ErrorCode::Timeout);
+    assert_eq!(timeout.message, "timed out");
+
+    let panic = map_settings_future_error(SettingsFutureError::Panic("boom".to_owned()));
+    assert_eq!(panic.code, ErrorCode::Internal);
+    assert_eq!(panic.message, "boom");
+}
+
+#[test]
+fn block_on_settings_future_typed_maps_panic_to_internal() {
+    let (host, _) = new_test_host(DisplayCutouts::empty());
+    let err = host
+        .block_on_settings_future_typed("panic-op", async {
+            panic!("synthetic panic");
+        })
+        .expect_err("panicking future must fail");
+    assert!(matches!(err, SettingsFutureError::Panic(ref msg) if msg.contains("panic-op")));
+    let mapped = map_settings_future_error(err);
+    assert_eq!(mapped.code, ErrorCode::Internal);
+    assert!(mapped.message.contains("panic-op"));
 }

@@ -469,6 +469,14 @@ fn check_panel_target(panel: &MountedPanel, surface_id: u32) -> Result<(), Seman
 }
 
 #[cfg(test)]
+pub(super) fn map_settings_future_error(err: SettingsFutureError) -> SemanticActionError {
+    match err {
+        SettingsFutureError::Timeout(msg) => SemanticActionError::new(ErrorCode::Timeout, msg),
+        SettingsFutureError::Panic(msg) => SemanticActionError::new(ErrorCode::Internal, msg),
+    }
+}
+
+#[cfg(test)]
 impl<T: HostTransport> HostRuntime<T> {
     fn action_blocker(&self, allowed: bool) -> Option<ObservationBlocker> {
         self.observation_blocker()
@@ -515,14 +523,7 @@ impl<T: HostTransport> HostRuntime<T> {
         request: AudioMuteRequest,
     ) -> Result<AudioMuteOutcome, SemanticActionError> {
         self.block_on_settings_future_typed("audio-set-muted", deliver_audio_mute(service, request))
-            .map_err(|err| match err {
-                SettingsFutureError::Timeout(msg) => {
-                    SemanticActionError::new(ErrorCode::Timeout, msg)
-                }
-                SettingsFutureError::Panic(msg) => {
-                    SemanticActionError::new(ErrorCode::Internal, msg)
-                }
-            })?
+            .map_err(map_settings_future_error)?
     }
 
     fn finish_audio_outcome(
