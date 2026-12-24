@@ -358,13 +358,13 @@ fn same_rect(left: [f64; 4], right: [f64; 4]) -> bool {
 }
 
 fn rect_within(inner: [f64; 4], outer: [f64; 4]) -> bool {
-    let [ix, iy, iw, ih] = inner;
+    let [inner_x, inner_y, inner_w, inner_h] = inner;
     let [ox, oy, ow, oh] = outer;
-    let (ir, ib) = (ix + iw, iy + ih);
+    let (ir, ib) = (inner_x + inner_w, inner_y + inner_h);
     let (or, ob) = (ox + ow, oy + oh);
     [ir, ib, or, ob].into_iter().all(f64::is_finite)
-        && ix >= ox - GEOMETRY_TOLERANCE
-        && iy >= oy - GEOMETRY_TOLERANCE
+        && inner_x >= ox - GEOMETRY_TOLERANCE
+        && inner_y >= oy - GEOMETRY_TOLERANCE
         && ir <= or + GEOMETRY_TOLERANCE
         && ib <= ob + GEOMETRY_TOLERANCE
 }
