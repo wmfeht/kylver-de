@@ -358,38 +358,46 @@ fn second_capture_supersedes_prior_marks() {
 #[test]
 fn annotate_with_order_rejects_duplicate_candidate_ids() {
     let capture = simple_capture("c1", [320, 180], 10);
-    let candidates = vec![
+    let default_req = AnnotationRequest::default();
+    let limit_one = AnnotationRequest {
+        limit: 1,
+        ..AnnotationRequest::default()
+    };
+    let candidates = [
         button(1, "Save", [20.0, 24.0, 70.0, 28.0], true),
         button(2, "Cancel", [110.0, 24.0, 70.0, 28.0], true),
     ];
-    let err = annotate_with_order(
-        &capture,
-        &candidates,
-        &AnnotationRequest::default(),
-        &[1, 1],
-    )
-    .expect_err("duplicate ids must fail");
-    assert_eq!(err, ErrorCode::InvalidArgument);
+    for req in [&default_req, &limit_one] {
+        let err = annotate_with_order(&capture, &candidates, req, &[1, 1])
+            .expect_err("duplicate ids must fail");
+        assert_eq!(err, ErrorCode::InvalidArgument);
+    }
 
-    let err_beyond_limit = annotate_with_order(
-        &capture,
-        &candidates,
-        &AnnotationRequest {
-            limit: 1,
-            ..AnnotationRequest::default()
-        },
-        &[1, 1],
-    )
-    .expect_err("duplicate ids beyond limit must fail");
-    assert_eq!(err_beyond_limit, ErrorCode::InvalidArgument);
-
-    let dup_candidates = vec![
-        button(1, "Save", [20.0, 24.0, 70.0, 28.0], true),
+    let first = button(1, "Save", [20.0, 24.0, 70.0, 28.0], true);
+    let dup = [
+        first.clone(),
         button(1, "Save Copy", [110.0, 24.0, 70.0, 28.0], true),
     ];
-    let err_dup_cand = annotate_capture(&capture, &dup_candidates, &AnnotationRequest::default())
-        .expect_err("duplicate candidate ids must fail");
-    assert_eq!(err_dup_cand, ErrorCode::InvalidArgument);
+    let mut hidden_dup = button(1, "Hidden Copy", [110.0, 24.0, 70.0, 28.0], true);
+    hidden_dup.visible = false;
+    let filtered = [first.clone(), hidden_dup];
+    let clipped = [
+        first,
+        button(1, "Clipped Copy", [500.0, 500.0, 40.0, 20.0], true),
+    ];
+    for (label, list, req, order) in [
+        ("default", &dup[..], &default_req, None),
+        ("limit 1", &dup[..], &limit_one, None),
+        ("ordered subset", &dup[..], &default_req, Some(&[1][..])),
+        ("filtered dup", &filtered[..], &default_req, None),
+        ("clipped dup", &clipped[..], &default_req, None),
+    ] {
+        let res = match order {
+            Some(ids) => annotate_with_order(&capture, list, req, ids),
+            None => annotate_capture(&capture, list, req),
+        };
+        assert_eq!(res.expect_err(label), ErrorCode::InvalidArgument, "{label}");
+    }
 }
 
 #[test]

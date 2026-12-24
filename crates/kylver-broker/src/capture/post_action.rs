@@ -59,6 +59,9 @@ pub fn execute_with_screenshot(
     if !matches!(req.after, After::None | After::Screenshot) {
         return Err(ErrorCode::Unsupported);
     }
+    if req.after == After::Screenshot && !matches!(req.target, Target::Surface(_)) {
+        return Err(ErrorCode::Denied);
+    }
     let mut permit_slot: Option<Permit> = None;
     let obs_plan = mutations::preflight_observation(
         ObservationRequest {

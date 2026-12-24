@@ -328,6 +328,9 @@ fn annotate_inner(
     explicit_order: Option<&[u32]>,
 ) -> Result<AnnotatedCapture, ErrorCode> {
     validate_request(request)?;
+    if has_duplicate_id(candidates.iter().map(|c| c.id)) {
+        return Err(ErrorCode::InvalidArgument);
+    }
     let all_projected = project_candidates(capture, candidates);
     let projected: Vec<_> = all_projected
         .iter()
@@ -337,7 +340,7 @@ fn annotate_inner(
     let total_candidates = projected.len();
     let (selected_ids, next_cursor) = match explicit_order {
         Some(order) => {
-            if has_duplicate_id(order) {
+            if has_duplicate_id(order.iter().copied()) {
                 return Err(ErrorCode::InvalidArgument);
             }
             let limit = request.limit.clamp(1, MAX_MARKS_LIMIT);
@@ -439,9 +442,10 @@ fn render_selected(
     })
 }
 
-fn has_duplicate_id(ids: &[u32]) -> bool {
-    let mut seen = HashSet::with_capacity(ids.len());
-    ids.iter().any(|&id| !seen.insert(id))
+fn has_duplicate_id(ids: impl IntoIterator<Item = u32>) -> bool {
+    let mut iter = ids.into_iter();
+    let mut seen = HashSet::with_capacity(iter.size_hint().0);
+    iter.any(|id| !seen.insert(id))
 }
 
 fn place_tag(

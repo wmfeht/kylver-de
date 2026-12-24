@@ -72,17 +72,18 @@ fn key(request_id: &str) -> MutationKey<'_> {
     }
 }
 
-#[test]
-fn observe_after_screenshot_preflights_capture_before_mutating() {
-    let now = Instant::now();
-    let mut grants = Grants::new(caller(), now + TTL * 2).expect("grants");
+fn assert_screenshot_denied(
+    grants: &mut Grants,
+    (request_id, target_ref): (&str, &str),
+    target: Target,
+    now: Instant,
+) {
     let mut history = History::new();
     let mut registry = CaptureRegistry::new();
     let mut images = ImageStore::new();
     let deliveries = Cell::new(0);
-
     let mut ctx = PostActionContext {
-        grants: &mut grants,
+        grants,
         caller: &caller(),
         history: &mut history,
         registry: &mut registry,
@@ -91,11 +92,11 @@ fn observe_after_screenshot_preflights_capture_before_mutating() {
         deadline: now + TTL,
     };
     let req = PostActionRequest {
-        mutation_key: key("m1"),
+        mutation_key: key(request_id),
         mutation_capability: Capability::SemanticAct,
-        target: Target::Surface("surf-orig".into()),
+        target,
         generation: 7,
-        target_ref: Some("b1".into()),
+        target_ref: Some(target_ref.to_owned()),
         dry_run: false,
         after: After::Screenshot,
         region_px: None,
@@ -111,9 +112,22 @@ fn observe_after_screenshot_preflights_capture_before_mutating() {
         |_| panic!("must not capture"),
     )
     .expect_err("denied");
-    assert_eq!(err, ErrorCode::Denied);
-    assert_eq!(deliveries.get(), 0);
-    assert_eq!(images.handle_count(), 0);
+    assert_eq!(
+        (err, deliveries.get(), images.handle_count()),
+        (ErrorCode::Denied, 0, 0)
+    );
+}
+
+#[test]
+fn observe_after_screenshot_preflights_capture_before_mutating() {
+    let now = Instant::now();
+    let mut grants = Grants::new(caller(), now + TTL * 2).expect("grants");
+    assert_screenshot_denied(
+        &mut grants,
+        ("m1", "b1"),
+        Target::Surface("surf-orig".into()),
+        now,
+    );
 }
 
 #[test]
@@ -295,4 +309,23 @@ fn non_screenshot_after_modes_are_rejected_before_preflight_and_delivery() {
             .is_ok()
     );
     assert!(grants.acquire(&caller(), &inspect, now).is_ok());
+}
+
+#[test]
+fn screenshot_on_non_surface_target_is_rejected_before_preflight_and_delivery() {
+    let now = Instant::now();
+    let ref_capture = Access {
+        capability: Capability::Capture,
+        target: Target::Reference("ref-1".into()),
+        generation: 7,
+    };
+    let mut grants = Grants::new(caller(), now + TTL * 2).expect("grants");
+    approve(&mut grants, ref_capture.clone(), 1, now);
+    assert_screenshot_denied(
+        &mut grants,
+        ("m-non-surface", "ref-1"),
+        Target::Reference("ref-1".into()),
+        now,
+    );
+    assert!(grants.acquire(&caller(), &ref_capture, now).is_ok());
 }
