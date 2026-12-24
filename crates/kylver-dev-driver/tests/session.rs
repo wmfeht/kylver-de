@@ -9,6 +9,8 @@ use serde_json::{Value, json};
 mod adaptive;
 #[path = "session/bluetooth.rs"]
 mod bluetooth;
+#[path = "session/controls.rs"]
+mod controls;
 #[path = "session/sliders.rs"]
 mod sliders;
 

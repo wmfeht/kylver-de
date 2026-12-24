@@ -46,7 +46,7 @@ fn slider_metadata_and_mark_action_follow_the_rendered_volume() {
     assert_eq!(slider["value"], 68.0);
     assert_eq!(
         slider["actions"],
-        json!(["set_value", "increment", "decrement"])
+        json!(["set_value", "increment", "decrement", "reveal"])
     );
     assert_eq!(
         slider["range"],
