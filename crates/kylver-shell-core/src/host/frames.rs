@@ -20,6 +20,7 @@ impl<T: HostTransport> HostRuntime<T> {
     pub(super) fn commit_pending_frames(&mut self) {
         self.flush_a11y();
         let now = Instant::now();
+        self.prune_observation(now);
         let session_locked = self.idle_daemon.lock_status().locked;
         let a11y_wake = self.a11y_wake.clone();
         let mut ctx = FrameCtx {
@@ -33,7 +34,10 @@ impl<T: HostTransport> HostRuntime<T> {
                 panicked_panels.push(id);
             }
         }
-        self.observation.take_if(|r| r.needs_commit());
+        if self.observation.as_ref().is_some_and(|r| r.needs_commit()) {
+            self.revoke_observation();
+        }
+        self.prune_observation(now);
         for panel_id in panicked_panels {
             self.recover_from_panel_panic(&panel_id);
         }

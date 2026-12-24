@@ -296,7 +296,7 @@ impl<T: HostTransport> HostRuntime<T> {
         let overview_active = snapshot.overview.is_some();
         let locked = snapshot.locked;
         if locked {
-            self.observation = None;
+            self.revoke_observation();
             self.cancel_panel_consent();
         }
         let _ = self
@@ -324,7 +324,7 @@ impl<T: HostTransport> HostRuntime<T> {
     }
 
     fn gpu_reset(&mut self) {
-        self.observation = None;
+        self.revoke_observation();
         self.cancel_panel_consent();
         tracing::info!(target: super::LOG_TARGET, "received compositor gpu_reset; resyncing all panel atlases");
         for panel in self.panels.values_mut() {
@@ -358,7 +358,7 @@ impl<T: HostTransport> HostRuntime<T> {
         let _ = self.idle_daemon.on_lock_state_changed(locked, secure);
         self.idle_daemon.sync_to_service(self.hub.idle());
         if locked {
-            self.observation = None;
+            self.revoke_observation();
             self.cancel_panel_consent();
             self.dismiss_hdr_popover();
         }
@@ -371,6 +371,10 @@ impl<T: HostTransport> HostRuntime<T> {
     }
 
     fn frame_done(&mut self, panel_id: &str, slot_idx: u32, frame_seq: u32) {
+        let allowed = self.observation_allowed();
+        if !allowed {
+            self.revoke_observation();
+        }
         if let Some(panel) = self.panels.get_mut(panel_id) {
             let current = panel.in_flight_seq == Some(frame_seq);
             if current {
@@ -382,9 +386,7 @@ impl<T: HostTransport> HostRuntime<T> {
             if current
                 && let Some(request) = self.observation.take_if(|r| r.targets(panel))
                 && acknowledged.is_some()
-                && !self.idle_daemon.lock_status().locked
-                && !self.active_modal.is_protected()
-                && self.panel_consent.is_none()
+                && allowed
             {
                 self.observation = request.acknowledged(panel, slot_idx, frame_seq);
             }
@@ -408,8 +410,8 @@ impl<T: HostTransport> HostRuntime<T> {
         let cleared_hover = self.clear_hover(&panel_id);
         let matched_tooltip_source =
             self.tooltip_source_panel_id.as_deref() == Some(panel_id.as_str());
-        if let Some(panel) = self.panels.remove(&panel_id) {
-            self.observation.take_if(|r| r.targets(&panel));
+        if let Some(mut panel) = self.panels.remove(&panel_id) {
+            self.revoke_observation_if_targeting(&mut panel);
             let surface_key = panel.wayland.surface_key();
             self.clear_held_repeat_for_surface(&surface_key);
             self.wayland.unregister_surface(&surface_key);

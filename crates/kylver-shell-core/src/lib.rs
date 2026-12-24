@@ -58,7 +58,7 @@ pub use overlay_host::{
     translate_bar_rect_to_monitor_with_bleed,
 };
 pub use panel_runtime::{
-    ComponentPanelDriver, CpuPanelRuntime, PanelRuntimeError, RunePanelComponent,
+    ComponentPanelDriver, CpuPanelRuntime, PanelObservation, PanelRuntimeError, RunePanelComponent,
 };
 pub use session_lock::{
     DEFAULT_RUNE_FRAME_ACK_TIMEOUT, LockAuthOutcome, LockFontSetupFn, LockMediaInfo,

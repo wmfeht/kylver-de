@@ -88,26 +88,45 @@ impl<T: HostTransport> HostRuntime<T> {
         self.apply_panel_visibility(panel_id, visible);
     }
 
+    fn reset_panel_transition(&mut self, panel: &mut MountedPanel) {
+        self.revoke_observation_if_targeting(panel);
+        let key = panel.wayland.surface_key();
+        if self.panel_consent.as_ref().is_some_and(|r| r.targets(&key)) {
+            self.cancel_panel_consent();
+        }
+        // Clear any in-flight frame wait across visibility transitions so hiding while a frame
+        // is pending cannot deadlock subsequent commits when re-shown.
+        panel.in_flight_seq = None;
+    }
+
+    fn revoke_if_now_protected(&mut self, visible: bool, panel_protected: bool) {
+        let modal_protected = self.active_modal.is_protected();
+        let shown_protected = visible && panel_protected;
+        if modal_protected || shown_protected {
+            self.revoke_observation();
+        }
+    }
+
+    fn finish_visibility_side_effects(&mut self, compacted: bool, dismiss_tooltip: bool) {
+        if compacted {
+            crate::panel_runtime::trim_process_heap();
+        }
+        if dismiss_tooltip {
+            self.dismiss_tooltip_at(Instant::now(), false);
+        }
+        self.refresh_bar_popout_owners();
+    }
+
     fn apply_panel_visibility(&mut self, panel_id: &str, visible: bool) {
         let Some(mut panel) = self.panels.remove(panel_id) else {
             return;
         };
         let was_visible = panel.driver.is_visible();
         if was_visible != visible {
-            self.observation.take_if(|r| r.targets(&panel));
-            if self
-                .panel_consent
-                .as_ref()
-                .is_some_and(|r| r.targets(&panel.wayland.surface_key()))
-            {
-                self.cancel_panel_consent();
-            }
-            // Clear any in-flight frame wait across visibility transitions so hiding while a frame
-            // is pending cannot deadlock subsequent commits when re-shown.
-            panel.in_flight_seq = None;
+            self.reset_panel_transition(&mut panel);
         }
 
-        let should_dismiss_tooltip = !visible && self.prepare_hide(panel_id, &panel);
+        let dismiss_tooltip = !visible && self.prepare_hide(panel_id, &panel);
         panel.driver.set_visible(visible);
         let compacted = !visible && self.finish_hide_transition(panel_id, &mut panel, was_visible);
         let rect = self.visibility_rect(&panel, visible);
@@ -116,14 +135,10 @@ impl<T: HostTransport> HostRuntime<T> {
             panel.driver.on_context(&ctx);
         });
         self.sync_panel_properties(&mut panel, rect);
+        let panel_protected = panel.protected;
         self.panels.insert(panel_id.to_owned(), panel);
-        if compacted {
-            crate::panel_runtime::trim_process_heap();
-        }
-        if should_dismiss_tooltip {
-            self.dismiss_tooltip_at(Instant::now(), false);
-        }
-        self.refresh_bar_popout_owners();
+        self.revoke_if_now_protected(visible, panel_protected);
+        self.finish_visibility_side_effects(compacted, dismiss_tooltip);
     }
 
     fn finish_hide_transition(

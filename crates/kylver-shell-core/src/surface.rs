@@ -244,6 +244,8 @@ pub trait PanelDriver: 'static {
         None
     }
 
+    fn revoke_observation(&mut self) {}
+
     fn is_protected(&self) -> bool {
         false
     }

@@ -111,8 +111,8 @@ impl<T: HostTransport> HostRuntime<T> {
     }
 
     fn insert_panel(&mut self, panel_id: String, mounted: MountedPanel) {
-        if let Some(old) = self.panels.insert(panel_id, mounted) {
-            self.observation.take_if(|r| r.targets(&old));
+        if let Some(mut old) = self.panels.insert(panel_id, mounted) {
+            self.revoke_observation_if_targeting(&mut old);
             let old_key = old.wayland.surface_key();
             self.clear_held_repeat_for_surface(&old_key);
             self.wayland.unregister_surface(&old_key);

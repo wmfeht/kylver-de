@@ -35,6 +35,7 @@ mod surface_state;
 pub(crate) use frame::trim_process_heap;
 pub use frame::{COMPACT_ATLAS_HEIGHT, COMPACT_MAX_INSTANCES};
 use images::SentImagePageState;
+pub use observation::PanelObservation;
 use surface_state::{PanelSurface, Viewport};
 
 const _: () = assert!(std::mem::size_of::<Instance>() == INSTANCE_BYTE_SIZE);
@@ -596,10 +597,17 @@ impl<S: 'static> PanelDriver for RunePanelComponent<S> {
     }
 
     fn panel_tree(&self, wl_surface_id: u32, frame_seq: u32) -> Option<&PanelTree> {
-        let allowed = self.is_visible() && !self.is_protected();
+        if !self.is_visible() || self.is_protected() {
+            self.surface.observation.revoke_read();
+            return None;
+        }
         self.surface
             .observation
-            .get(&self.runtime, wl_surface_id, frame_seq, allowed)
+            .get(&self.runtime, wl_surface_id, frame_seq)
+    }
+
+    fn revoke_observation(&mut self) {
+        self.surface.observation.revoke();
     }
 
     fn spec(&self) -> &SurfaceSpec {
@@ -772,7 +780,7 @@ impl<S: 'static> PanelDriver for RunePanelComponent<S> {
         let meta = self
             .surface
             .observation
-            .step(&mut self.runtime, dt, glass, |_| false)?;
+            .step(&mut self.runtime, dt, glass)?;
         self.drain_actions(dispatcher);
         Ok(meta)
     }
@@ -920,10 +928,17 @@ impl PanelDriver for ComponentPanelDriver {
     }
 
     fn panel_tree(&self, wl_surface_id: u32, frame_seq: u32) -> Option<&PanelTree> {
-        let allowed = self.is_visible() && !self.is_protected();
+        if !self.is_visible() || self.is_protected() {
+            self.surface.observation.revoke_read();
+            return None;
+        }
         self.surface
             .observation
-            .get(&self.runtime, wl_surface_id, frame_seq, allowed)
+            .get(&self.runtime, wl_surface_id, frame_seq)
+    }
+
+    fn revoke_observation(&mut self) {
+        self.surface.observation.revoke();
     }
 
     fn spec(&self) -> &SurfaceSpec {
@@ -1104,11 +1119,14 @@ impl PanelDriver for ComponentPanelDriver {
         _dispatcher: &ShellDispatcher,
     ) -> Result<Option<FrameCommitMeta>, PanelRuntimeError> {
         let glass = self.glass_spec();
-        self.surface
-            .observation
-            .step(&mut self.runtime, dt, glass, |host| {
-                host.component.is_protected()
-            })
+        if self.is_protected() {
+            self.surface.observation.revoke();
+        }
+        let frame = self.surface.observation.step(&mut self.runtime, dt, glass);
+        if self.is_protected() {
+            self.surface.observation.revoke();
+        }
+        frame
     }
 
     fn glass_spec(&self) -> PanelGlassSpec {

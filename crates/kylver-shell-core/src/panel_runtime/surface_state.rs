@@ -4,13 +4,13 @@
 
 use kylver_services::ServiceSlice;
 
-use super::observation::Observation;
+use super::observation::PanelObservation;
 use super::{CpuPanelRuntime, SurfaceSpec};
 
 pub(super) struct PanelSurface {
     pub spec: SurfaceSpec,
     pub visible: bool,
-    pub observation: Observation,
+    pub observation: PanelObservation,
     pub interested_slices: &'static [ServiceSlice],
 }
 
@@ -18,7 +18,7 @@ impl PanelSurface {
     pub(super) fn new(spec: SurfaceSpec, interested_slices: &'static [ServiceSlice]) -> Self {
         Self {
             visible: spec.initially_visible,
-            observation: Observation::default(),
+            observation: PanelObservation::default(),
             spec,
             interested_slices,
         }
