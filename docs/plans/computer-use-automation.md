@@ -67,7 +67,7 @@ The live inspection, semantic action, capture and foreground input checks below 
 
   The live broker decodes commands before checking authorization or recording mutation history. The CLI now checks requests before transmission. Both development drivers use the same decoder with their own environment and outcome limits.
 
-- [ ] **Wire responses and compatibility**
+- [x] **Wire responses and compatibility**
 
   Complete response and round-trip coverage for the remaining operations, old clients and byte limits. Keep fixture types out of shipped binaries and preserve the CLI dependency boundary.
 
@@ -207,11 +207,11 @@ The live inspection, semantic action, capture and foreground input checks below 
 
 ## Semantic actions and window management
 
-- [ ] **Mutation outcomes**
+- [x] **Mutation outcomes**
 
   After scoped queries, implement bounded `request_id` history in the broker. Recheck authority on cached replies. Reject changed arguments, preserve `unknown` after an uncertain disconnect and support waiting on an earlier request. Preflight `observe_after` grants, bind the original target and return `observation_error` without retrying a successful effect if the read later fails.
 
-- [ ] **Rehearsal and journal**
+- [x] **Rehearsal and journal**
 
   After mutation outcomes, use the same validation at planning and delivery for `--dry-run` and execution. Report predicted effects and deferred checks. A request cannot weaken session rehearsal. Extend journal tests to successful observations and actions, partial completion and write failure. Verify private permissions, retention, deletion and absence of seeded secrets.
 
@@ -289,7 +289,7 @@ These tasks belong to `kylver-dev-driver` and its private fixtures. Keep each be
 
   Inspection exposes the value, numeric range, step, unit and available actions. The driver rechecks the Rune node and frame before dispatching `set_value`, `increment` or `decrement` by key without pointer input. Tests cover rehearsal, repeated settings, stale references and invalid values.
 
-- [ ] **Control observations and actions**
+- [x] **Control observations and actions**
 
   Extend the session inspector with control states, clipping, focus and scroll parents. Exercise `set_checked`, `select` and `reveal` through Rune. Reject stale, disabled and out-of-range targets without pointer fallback. Verify repeated desired mute returns `unchanged` without a second effect.
 
@@ -357,7 +357,7 @@ These tasks belong to `kylver-dev-driver` and its private fixtures. Keep each be
 
   The broker verifies the launcher, Bubblewrap process chain, namespaces, mount layout and reserved socket before reporting `sandboxed`. An unverifiable client remains `local-unconfined`. Neither classification grants foreground input.
 
-- [ ] **Native accessibility**
+- [x] **Native accessibility**
 
   The private Settings debug build publishes read-only Rune controls. Extend native accessibility to the shell and regular Settings builds. Verify registration, named controls and slider actions on a private AT-SPI bus without an automation grant. Retain the existing scene audit and ensure unavailable accessibility services do not break first-party inspection or expose protected text.
 
@@ -422,7 +422,10 @@ The [operator guide](../architecture/computer-use.md) gives commands and example
 | Boundary | Exercised | Remaining evidence |
 | --- | --- | --- |
 | Wire and CLI | Frame limits, malformed input, flush per reply, request conflicts, timeout and uncertain mutation results. The real CLI exchanged typed requests with private fixture and broker sockets. For each driver, two `doctor --automation --socket PATH --json` probes left the session available for `hello`. After a malformed action was refused, `desktop.snapshot` succeeded. | Response coverage, compatibility with older clients and recovery with an active grant across a shell restart. |
-| v1 replies | At `13386577`, all 136 protocol tests passed. The [reply tests](../../crates/kylver-protocol/src/automation/tests/replies.rs) preserved string and numeric IDs, extra fields, action outcomes and image handles. The reader and writer accepted exactly 262,144 bytes including multibyte UTF-8 and the newline. Both rejected one extra byte, and the writer emitted no partial reply. | Remaining operations and older client binaries. |
+| v1 replies and compatibility | `mise run test` passed 141 `kylver-protocol` tests, 135 `kylverctl` unit tests and 22 `kylverctl` automation tests. [replies.rs](../../crates/kylver-protocol/src/automation/tests/replies.rs) round-tripped all 15 operations, all 23 `ErrorCode` variants, `MAX_REQUEST_BYTES` (65,536/65,537), `MAX_REPLY_BYTES` (262,144/262,145), `MAX_INLINE_PNG_BYTES` (49,152/49,153), additive fields, omitted optionals and strict explicit nulls including `observation.annotate: null`. [automation.rs](../../crates/kylverctl/tests/automation.rs) checked stdio and one-shot compatibility plus `cargo metadata`/`cargo tree` dependency boundaries confirming `kylverctl` disables default/optional features on `kylver-protocol` and omits `tokio`, `zbus`, Wayland, Smithay and fixture crates. | Recovery with an active grant across a shell restart. |
+| Broker mutations and journal | `mise run test` passed 104 `kylver-broker` lib tests (1 ignored), 16 bin tests, 6 `decisions_config` and 23 `socket` tests. [mutations.rs](../../crates/kylver-broker/src/mutations.rs) implements the 256-entry `request_id` history, canonical conflict checks, liveness/grant recheck on replay and `ui.wait`, `unknown` preservation, `observe_after` preflight/binding/`applied` preservation, non-weakening `dry_run` rehearsal and `settle()` error propagation while keeping live production grants empty. [journal.rs](../../crates/kylver-broker/src/journal.rs) allowlists `outcome` and contiguous `completed_steps`, uses overflow-safe `LIMIT` checks and passed tests for permissions, symlinks, hardlinks, retention, deletion, `journal_error` and absence of canary secrets. | Live execution wiring once production grants open. |
+| Offline control observations and actions | `mise run test` passed 98 `kylver-dev-driver` lib tests, 47 `session` integration tests and `mise run test-scenarios` passed all 14 offline/headless variants. [control.rs](../../crates/kylver-dev-driver/src/desktop/control.rs) and [controls.rs](../../crates/kylver-dev-driver/tests/session/controls.rs) cover `states`, `name_status` (redacting names to `null`), clipping, `focused`/`focus_key`, collision-free `scroll_parent` tokens cleared on clock/revision bumps, semantic `set_checked`/`select`/`reveal` without pointer fallback, consistent disabled checks across `ui.act` and `input.perform`, radio selection without `checked`, selectable roles in screenshot annotations and repeated `set_muted`/`set_checked` returning `unchanged`. | Pinned Rune keeps `SemanticActionFence` private, so `apply_semantic` re-verifies node ID, state and frame before `accessibility_action`. |
+| Native accessibility | `mise run test` passed 188 `kylver-settings` lib tests, 62 `headless_settings_ui` tests, 9 `kylver-shell` tests, 270 `kylver-shell-core` lib tests (1 ignored), 4 `text_input_v3` and 2 `native_atspi` tests; `cargo check -p kylver-settings --no-default-features` passed. [native_atspi.rs](../../crates/kylver-shell-core/tests/native_atspi.rs) verified registration of named controls, password redaction across `Name`/`Description`/`Text`/`Value`/absent `Action`, button `DoAction(0)`, slider `CurrentValue = 77.0` and bounded unavailable-bus resilience on an isolated temp `dbus-daemon` + `at-spi2-registryd`. Protected panels drop their adapter, `blank()` triggers zero inactive wakes, unmapped non-root nodes fail closed, `is_safe_request` validates action payloads and `NO_AT_BRIDGE=1`/`KYLVER_PRIVATE_APP_QA=1` skip dead `calloop` wake channels. | Screen-reader verification in a live graphical session. |
 | Explicit nulls | At `1845988d`, `kylverctl drive` used an isolated driver socket. The driver refused `desktop.snapshot` with a null `scope`, `max_items` or `changes_since` without returning scene data. It rejected window closure and workspace switching with a null `until`, `observation` or `timeout_ms`. All three windows stayed on workspace 1. | Other hosts and operations. |
 | Linux confinement | A private broker distinguished a direct `kylverctl drive --sandbox` child from an unconfined client using a reserved socket. Both received zero grants. The child could reach the broker but could not connect to private Wayland, raw control or session bus sockets. | Repeat the full isolation checks on the deployment configuration before foreground input. |
 | Offline UI | `mise run test-scenarios` passed three Audio variants and Bluetooth dismissal at 800, 840, 900 and 1440 pixels wide by 600 high. `ui.find` returned one Connect button for Keychron K3. Slider rehearsal preserved 68%, then semantic actions set 80%, stepped to 81% and back, returned `unchanged` on repeat and restored 68%. | Additional interactive surfaces and broader input events. |
