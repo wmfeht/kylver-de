@@ -93,6 +93,16 @@ async fn output_watch_rejects_invalid_geometry_wrong_scope_and_extra_fields() {
         assert!(serve_event(&exe, Event::Output(invalid)).await.0.is_none());
     }
 
+    let mut mismatched = sample_output();
+    mismatched.output_id = mismatched.scope.output.get() + 1;
+    assert!(!valid_output_scene(&mismatched));
+    assert!(
+        serve_event(&exe, Event::Output(mismatched))
+            .await
+            .0
+            .is_none()
+    );
+
     let mut outside = sample_output();
     outside.usable_bounds_logical = [0, 0, 1921, 1080];
     assert!(serve_event(&exe, Event::Output(outside)).await.0.is_none());

@@ -169,12 +169,18 @@ impl HeldInputs {
         }
     }
 
-    pub fn release_all(&mut self, release: &mut impl FnMut(&HeldInput)) -> Vec<HeldInput> {
+    pub fn release_all(&mut self, release: &mut impl FnMut(&HeldInput) -> bool) -> Vec<HeldInput> {
         let mut released = Vec::with_capacity(self.stack.len());
+        let mut stuck = Vec::new();
         while let Some(item) = self.stack.pop() {
-            release(&item);
-            released.push(item);
+            if release(&item) {
+                released.push(item);
+            } else {
+                stuck.push(item);
+            }
         }
+        stuck.reverse();
+        self.stack = stuck;
         released
     }
 }
@@ -232,7 +238,7 @@ pub trait SequenceHost {
     fn resolve_step(&mut self, index: usize, step: &Step) -> Result<StepBinding, ErrorCode>;
     fn sample_guard(&mut self) -> GuardState;
     fn dispatch_event(&mut self, item: DispatchItem<'_>) -> Result<(), InterruptionTrigger>;
-    fn release_input(&mut self, input: &HeldInput);
+    fn release_input(&mut self, input: &HeldInput) -> bool;
     fn observe(&mut self, plan: &ObservationPlan) -> Result<Value, ErrorCode>;
 }
 
@@ -343,11 +349,19 @@ pub fn execute_sequence(
 }
 
 fn check_history(
-    ctx: &SequenceContext<'_>,
+    ctx: &mut SequenceContext<'_>,
     req: &SequenceRequest<'_>,
 ) -> Result<Option<Reply>, ErrorCode> {
     let alive = ctx.now < req.session_deadline && ctx.grants.revocation().is_none();
-    match ctx.history.check(&req.mutation_key, alive, || Ok(()))? {
+    let recorded = ctx.history.auth_tag(req.mutation_key.request_id);
+    let epoch = ctx.grants.invalidation_epoch();
+    match ctx.history.check(&req.mutation_key, alive, || {
+        ctx.grants.check_caller(ctx.caller, ctx.now)?;
+        if recorded.is_some_and(|tag| tag != epoch) {
+            return Err(ErrorCode::Denied);
+        }
+        Ok(())
+    })? {
         Lookup::Replay(reply) => Ok(Some(reply)),
         Lookup::InFlight => Ok(Some(mutations::in_flight_reply(
             Value::Null,
@@ -373,13 +387,20 @@ fn build_plan(req: &SequenceRequest<'_>, preflight: &Preflight) -> Plan {
     }
 }
 
+fn reserve_history(ctx: &mut SequenceContext<'_>, key: &MutationKey<'_>) -> Result<(), ErrorCode> {
+    ctx.history.reserve(key)?;
+    ctx.history
+        .set_auth_tag(key.request_id, ctx.grants.invalidation_epoch());
+    Ok(())
+}
+
 fn run_dry(
     ctx: &mut SequenceContext<'_>,
     req: &SequenceRequest<'_>,
     plan: &Plan,
     host: &mut impl SequenceHost,
 ) -> Result<Reply, ErrorCode> {
-    ctx.history.reserve(&req.mutation_key)?;
+    reserve_history(ctx, &req.mutation_key)?;
     let mut reply = mutations::rehearsed_reply(Value::Null, plan);
     if let Some(obs_plan) = &plan.observation {
         mutations::attach_observation(
@@ -400,7 +421,7 @@ fn run_live(
 ) -> Result<Reply, ErrorCode> {
     let step_permits = acquire_step_permits(ctx, &preflight.distinct_access)?;
     let obs_permit = acquire_obs_permit(ctx, preflight.observation.as_ref())?;
-    ctx.history.reserve(&req.mutation_key)?;
+    reserve_history(ctx, &req.mutation_key)?;
 
     let baseline = host.sample_guard();
     let mut progress = ExecutionProgress::new();
@@ -426,8 +447,11 @@ fn run_live(
         stop,
     };
     let mut reply = build_reply(plan, &outcome);
-    attach_final_observation(ctx, (plan, obs_permit), host, &mut reply);
-    finish_step_permits(ctx, step_permits, stop);
+    let obs_now = attach_final_observation(ctx, (plan, obs_permit), host, &mut reply);
+    if stop.is_none() && ctx.grants.revocation().is_none() {
+        let finish_now = obs_now.unwrap_or_else(|| host.sample_guard().now);
+        finish_step_permits(ctx, step_permits, finish_now);
+    }
     ctx.history.finish(&plan.request_id, reply.clone())?;
     Ok(reply)
 }
@@ -441,13 +465,10 @@ fn apply_stop_revocation(grants: &mut Grants, stop: Option<StopReason>) {
 fn finish_step_permits(
     ctx: &mut SequenceContext<'_>,
     step_permits: Vec<(Access, Permit)>,
-    stop: Option<StopReason>,
+    finish_now: Instant,
 ) {
-    if stop.is_some() {
-        return;
-    }
     for (access, permit) in step_permits {
-        let _ = ctx.grants.finish(ctx.caller, &access, permit, ctx.now);
+        let _ = ctx.grants.finish(ctx.caller, &access, permit, finish_now);
     }
 }
 
@@ -456,17 +477,22 @@ fn attach_final_observation(
     (plan, obs_permit): (&Plan, Option<Permit>),
     host: &mut impl SequenceHost,
     reply: &mut Reply,
-) {
-    let Some(obs_plan) = &plan.observation else {
-        return;
-    };
+) -> Option<Instant> {
+    let obs_plan = plan.observation.as_ref()?;
+    let sample = host.sample_guard();
+    if let Some(trigger) = sample.activities.iter().find_map(|e| e.interruption()) {
+        apply_stop_revocation(ctx.grants, Some(StopReason::Trigger(trigger)));
+        mutations::attach_observation(reply, ObservationPhase::After, Err(ErrorCode::Revoked));
+        return Some(sample.now);
+    }
     let pending = PendingObservation {
         plan: obs_plan,
         permit: obs_permit,
-        now: host.sample_guard().now,
+        now: sample.now,
     };
     let result = finish_observation(ctx, pending, host);
     mutations::attach_observation(reply, ObservationPhase::After, result);
+    Some(sample.now)
 }
 
 fn preflight_sequence(
@@ -483,9 +509,11 @@ fn preflight_sequence(
     let timeout_ms = mutation
         .timeout_ms
         .unwrap_or(req.limits.base.max_sequence_ms);
-    let sequence_deadline = req
-        .session_deadline
-        .min(ctx.now + Duration::from_millis(timeout_ms));
+    let sequence_deadline = req.session_deadline.min(
+        ctx.now
+            .checked_add(Duration::from_millis(timeout_ms))
+            .ok_or(ErrorCode::InvalidArgument)?,
+    );
 
     let (steps, distinct_access) = validate_all_steps(ctx, &mutation.operation.steps, host)?;
     let observation = preflight_obs(ctx, mutation, &steps, req.observe_target.as_ref())?;
@@ -524,12 +552,9 @@ fn validate_all_steps(
 }
 
 fn limits_positive(limits: SequenceLimits) -> bool {
-    ![
-        limits.base.max_sequence_steps,
-        limits.base.max_sequence_ms as usize,
-        limits.max_events,
-    ]
-    .contains(&0)
+    limits.base.max_sequence_steps != 0
+        && limits.base.max_sequence_ms != 0
+        && limits.max_events != 0
 }
 
 fn count_sequence_events(sequence: &Sequence, max_events: usize) -> Result<usize, ErrorCode> {

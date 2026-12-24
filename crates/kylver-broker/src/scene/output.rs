@@ -25,6 +25,7 @@ fn has_valid_output_ids(scene: &OutputScene) -> bool {
         scene.output_epoch,
     ]
     .contains(&0)
+        && scene.output_id == scene.scope.output.get()
 }
 
 fn has_valid_scale_and_zones(scene: &OutputScene) -> bool {
@@ -78,7 +79,10 @@ impl OutputWatch {
         else {
             return None;
         };
-        (scene.scope == scope && valid_output_scene(&scene)).then_some(Self { scene, channel })
+        (scene.scope == scope
+            && scene.output_id == scope.output.get()
+            && valid_output_scene(&scene))
+        .then_some(Self { scene, channel })
     }
 
     pub fn current(&self) -> Option<&OutputScene> {

@@ -25,6 +25,7 @@ struct TestHost {
     dispatched: usize,
     observed: usize,
     released: Vec<HeldInput>,
+    fail_release: Vec<HeldInput>,
     activities_after: Option<(usize, Vec<ActivityEvent>)>,
     guard_mutate: Option<(usize, GuardMutator)>,
     forbid_execution: bool,
@@ -38,6 +39,7 @@ impl TestHost {
             dispatched: 0,
             observed: 0,
             released: Vec::new(),
+            fail_release: Vec::new(),
             activities_after: None,
             guard_mutate: None,
             forbid_execution: false,
@@ -83,8 +85,12 @@ impl SequenceHost for TestHost {
         Ok(())
     }
 
-    fn release_input(&mut self, input: &HeldInput) {
+    fn release_input(&mut self, input: &HeldInput) -> bool {
+        if self.fail_release.contains(input) {
+            return false;
+        }
         self.released.push(input.clone());
+        true
     }
 
     fn observe(&mut self, _: &ObservationPlan) -> Result<Value, ErrorCode> {
@@ -698,7 +704,10 @@ fn held_inputs_release_is_lifo_and_idempotent() {
         action: Some(KeyAction::Down),
     });
     let mut out = Vec::new();
-    let first = held.release_all(&mut |item| out.push(item.clone()));
+    let first = held.release_all(&mut |item| {
+        out.push(item.clone());
+        true
+    });
     assert_eq!(
         first,
         vec![
@@ -713,4 +722,246 @@ fn held_inputs_release_is_lifo_and_idempotent() {
         held.release_all(&mut |_| panic!("second release must be no-op"))
             .is_empty()
     );
+}
+
+#[test]
+fn failed_release_tracks_stuck_inputs_and_retries_cleanly() {
+    let mut held = HeldInputs::new();
+    held.record_before(&InputEvent::Down { down: 1 });
+    held.record_before(&InputEvent::Key {
+        key: "a".into(),
+        mods: vec![Modifier::Ctrl, Modifier::Shift],
+        action: Some(KeyAction::Down),
+    });
+    let released = held.release_all(&mut |item| {
+        !matches!(
+            item,
+            HeldInput::Modifier(Modifier::Shift) | HeldInput::Button(1)
+        )
+    });
+    assert_eq!(
+        released,
+        vec![
+            HeldInput::Key("a".into()),
+            HeldInput::Modifier(Modifier::Ctrl)
+        ]
+    );
+    assert_eq!(
+        held.as_slice(),
+        &[HeldInput::Button(1), HeldInput::Modifier(Modifier::Shift)]
+    );
+    let retried = held.release_all(&mut |_| true);
+    assert_eq!(
+        retried,
+        vec![HeldInput::Modifier(Modifier::Shift), HeldInput::Button(1)]
+    );
+    assert!(held.is_empty());
+
+    let now = Instant::now();
+    let who = caller();
+    let mut grants = Grants::new(who.clone(), now + TTL).expect("grants");
+    approve(&mut grants, &who, access(Capability::ForegroundInput), now);
+    approve(&mut grants, &who, access(Capability::Inspect), now);
+    let mut history = History::new();
+    let mut host = TestHost::new(now);
+    host.activities_after = Some((
+        3,
+        vec![ActivityEvent::Interruption(
+            InterruptionTrigger::StopBadgeClick,
+        )],
+    ));
+    host.fail_release = vec![HeldInput::Modifier(Modifier::Ctrl)];
+    let seq = held_input_sequence("seq-stuck");
+    let req = request(&seq, key("seq-stuck"), now, SequenceLimits::default());
+    let mut ctx = SequenceContext {
+        grants: &mut grants,
+        caller: &who,
+        history: &mut history,
+        now,
+    };
+    let reply = execute_sequence(&mut ctx, &req, &mut host).expect("stuck reply");
+    assert_eq!(
+        (
+            reply.fields["released_inputs"].as_u64(),
+            reply.fields["stuck_inputs"].as_u64(),
+        ),
+        (Some(3), Some(1))
+    );
+}
+
+#[test]
+fn interruption_in_final_observation_sample_revokes_and_omits_observation() {
+    let now = Instant::now();
+    let who = caller();
+    let mut grants = Grants::new(who.clone(), now + TTL).expect("grants");
+    approve(&mut grants, &who, access(Capability::ForegroundInput), now);
+    approve(&mut grants, &who, access(Capability::Inspect), now);
+    let mut history = History::new();
+    let mut host = TestHost::new(now);
+    host.activities_after = Some((
+        2,
+        vec![ActivityEvent::Interruption(InterruptionTrigger::StopChord)],
+    ));
+
+    let seq = mutation(
+        "seq-final-stop",
+        vec![key_step("a", Vec::new(), KeyAction::Press)],
+        After::Ui,
+    );
+    let req = request(&seq, key("seq-final-stop"), now, SequenceLimits::default());
+    let mut ctx = SequenceContext {
+        grants: &mut grants,
+        caller: &who,
+        history: &mut history,
+        now,
+    };
+    let reply = execute_sequence(&mut ctx, &req, &mut host).expect("reply");
+    assert_eq!(
+        (
+            host.dispatched,
+            host.observed,
+            ctx.grants.revocation(),
+            reply.fields["observation_error"]["code"].as_str(),
+            reply.fields.get("observation").is_none(),
+        ),
+        (1, 0, Some(Revocation::Stop), Some("revoked"), true)
+    );
+}
+
+fn assert_history_denied<'a>(
+    ctx: &mut SequenceContext<'a>,
+    req: &SequenceRequest<'_>,
+    host: &mut TestHost,
+    (who, other): (&'a Caller, &'a Caller),
+) {
+    ctx.caller = other;
+    assert_eq!(
+        execute_sequence(ctx, req, host).expect_err("caller mismatch"),
+        ErrorCode::Denied
+    );
+    ctx.caller = who;
+    ctx.grants.invalidate(&Target::Surface("s1".into()));
+    assert_eq!(
+        execute_sequence(ctx, req, host).expect_err("invalidated grant"),
+        ErrorCode::Denied
+    );
+}
+
+#[test]
+fn history_lookup_rejects_caller_mismatch_and_invalidated_grants() {
+    let now = Instant::now();
+    let who = caller();
+    let other = Caller {
+        session: "seq-other".into(),
+        ..who.clone()
+    };
+    let mut grants = Grants::new(who.clone(), now + TTL).expect("grants");
+    approve(&mut grants, &who, access(Capability::ForegroundInput), now);
+    approve(&mut grants, &who, access(Capability::Inspect), now);
+    let mut history = History::new();
+    let mut host = TestHost::new(now);
+
+    let seq = mutation(
+        "seq-replay-auth",
+        vec![key_step("a", Vec::new(), KeyAction::Press)],
+        After::Ui,
+    );
+    let req = request(&seq, key("seq-replay-auth"), now, SequenceLimits::default());
+    let mut ctx = SequenceContext {
+        grants: &mut grants,
+        caller: &who,
+        history: &mut history,
+        now,
+    };
+    let first = execute_sequence(&mut ctx, &req, &mut host).expect("first ok");
+    host.forbid_execution = true;
+    assert_eq!(
+        execute_sequence(&mut ctx, &req, &mut host).expect("replay ok"),
+        first
+    );
+    assert_history_denied(&mut ctx, &req, &mut host, (&who, &other));
+
+    let inflight_key = key("seq-inflight");
+    let inflight_seq = mutation(
+        "seq-inflight",
+        vec![key_step("a", Vec::new(), KeyAction::Press)],
+        After::None,
+    );
+    let inflight_req = request(&inflight_seq, inflight_key, now, SequenceLimits::default());
+    ctx.history
+        .reserve(&inflight_key)
+        .expect("reserve inflight");
+    ctx.history
+        .set_auth_tag(inflight_key.request_id, ctx.grants.invalidation_epoch());
+    assert_history_denied(&mut ctx, &inflight_req, &mut host, (&who, &other));
+
+    let unknown_key = key("seq-unknown");
+    let unknown_seq = mutation(
+        "seq-unknown",
+        vec![key_step("a", Vec::new(), KeyAction::Press)],
+        After::None,
+    );
+    let unknown_req = request(&unknown_seq, unknown_key, now, SequenceLimits::default());
+    ctx.history.reserve(&unknown_key).expect("reserve unknown");
+    ctx.history
+        .set_auth_tag(unknown_key.request_id, ctx.grants.invalidation_epoch());
+    ctx.history
+        .mark_unknown(unknown_key.request_id, ErrorCode::Timeout)
+        .expect("mark unknown");
+    assert_history_denied(&mut ctx, &unknown_req, &mut host, (&who, &other));
+}
+
+#[test]
+fn timeout_overflow_and_zero_max_sequence_ms_fail_preflight() {
+    let now = Instant::now();
+    let who = caller();
+    let mut grants = Grants::new(who.clone(), now + TTL).expect("grants");
+    approve(&mut grants, &who, access(Capability::ForegroundInput), now);
+    let mut history = History::new();
+    let mut host = TestHost::new(now);
+
+    let mut zero_ms = SequenceLimits::default();
+    zero_ms.base.max_sequence_ms = 0;
+    let seq = mutation(
+        "seq-zero-ms",
+        vec![key_step("a", Vec::new(), KeyAction::Press)],
+        After::None,
+    );
+    let mut ctx = SequenceContext {
+        grants: &mut grants,
+        caller: &who,
+        history: &mut history,
+        now,
+    };
+    assert_eq!(
+        execute_sequence(
+            &mut ctx,
+            &request(&seq, key("seq-zero-ms"), now, zero_ms),
+            &mut host
+        )
+        .expect_err("zero max_sequence_ms"),
+        ErrorCode::InvalidArgument
+    );
+
+    let mut huge_ms = SequenceLimits::default();
+    huge_ms.base.max_sequence_ms = u64::MAX;
+    let mut overflow_seq = mutation(
+        "seq-overflow-ms",
+        vec![key_step("a", Vec::new(), KeyAction::Press)],
+        After::None,
+    );
+    overflow_seq.timeout_ms = Some(u64::MAX);
+    let result = execute_sequence(
+        &mut ctx,
+        &request(&overflow_seq, key("seq-overflow-ms"), now, huge_ms),
+        &mut host,
+    );
+    if now.checked_add(Duration::from_millis(u64::MAX)).is_none() {
+        assert_eq!(
+            result.expect_err("overflow timeout"),
+            ErrorCode::InvalidArgument
+        );
+    } else {
+        assert!(result.expect("large timeout without overflow").ok);
+    }
 }

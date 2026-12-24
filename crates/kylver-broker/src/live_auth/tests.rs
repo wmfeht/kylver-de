@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use std::num::{NonZeroU32, NonZeroU64};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener as StdUnixListener;
 use std::time::Duration;
 
@@ -86,6 +87,7 @@ fn output_scene(grant: u64, output_id: u64, output_epoch: u64) -> OutputScene {
 
 async fn mock_scene(scope: SceneScope, event: Event) -> (WatchedScene, UnixStream) {
     let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).expect("chmod");
     let control = dir.path().join("control.sock");
     let candidate = scene_path(&control);
     let listener = UnixListener::bind(&candidate).expect("listener");
@@ -354,38 +356,31 @@ async fn live_auth_revokes_immediately_on_output_epoch_change() {
     );
 }
 
+fn assert_endpoint_denied(control: &Path, candidate: &Path) {
+    assert_eq!(
+        validate_scene_endpoint(SceneEndpoint {
+            control_socket: control,
+            candidate,
+        }),
+        Err(ErrorCode::Denied)
+    );
+}
+
 #[tokio::test]
 async fn live_auth_rejects_ordinary_control_socket_symlinks_and_spoofed_endpoints() {
     let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).expect("chmod");
     let control = dir.path().join("control.sock");
     let _control_listener = StdUnixListener::bind(&control).expect("control sock");
     let exe = std::env::current_exe().expect("binary");
     let trusted = TrustedExecutable::sibling("kylver", Some(&exe)).expect("trusted");
     let panel = panel_scene(1, 1, 2);
 
-    assert_eq!(
-        validate_scene_endpoint(SceneEndpoint {
-            control_socket: &control,
-            candidate: &control,
-        }),
-        Err(ErrorCode::Denied)
-    );
+    assert_endpoint_denied(&control, &control);
     let scene_sock = scene_path(&control);
-    assert_eq!(
-        validate_scene_endpoint(SceneEndpoint {
-            control_socket: Path::new("relative.sock"),
-            candidate: &scene_sock,
-        }),
-        Err(ErrorCode::Denied)
-    );
+    assert_endpoint_denied(Path::new("relative.sock"), &scene_sock);
     std::os::unix::fs::symlink(&control, &scene_sock).expect("symlink");
-    assert_eq!(
-        validate_scene_endpoint(SceneEndpoint {
-            control_socket: &control,
-            candidate: &scene_sock,
-        }),
-        Err(ErrorCode::Denied)
-    );
+    assert_endpoint_denied(&control, &scene_sock);
     std::fs::remove_file(&scene_sock).expect("remove symlink");
 
     let listener = UnixListener::bind(&scene_sock).expect("spoofed listener");
@@ -478,4 +473,147 @@ fn ensure_no_protected_keys_rejects_nested_protected_fields() {
     );
     let good = json!({"kind": "output", "output_id": 1, "output_epoch": 2});
     assert_eq!(ensure_no_protected_keys(&good), Ok(()));
+}
+
+async fn assert_prompt_expiry(surface: &str, advance: Duration) {
+    let now = Instant::now();
+    let me = caller("live-expiry");
+    let panel = panel_scene(1, 1, 2);
+    let mut controller = LiveAuthController::new(me.clone(), now + TTL * 2).expect("controller");
+    let (scene, _sp) = mock_scene(SceneScope::Panel(panel.scope), Event::Panel(panel)).await;
+    let (activity, _ap) = mock_activity().await;
+    let err = controller
+        .open_lease_with_clock(
+            &me,
+            lease_req(access(surface, 8), now, scene, activity),
+            (|_| PromptOutcome::Approved, || now + advance),
+        )
+        .expect_err("expired during prompt");
+    assert_eq!(
+        (
+            err,
+            controller.revocation(),
+            controller.active_lease_count()
+        ),
+        (ErrorCode::Revoked, Some(Revocation::Timeout), 0)
+    );
+}
+
+#[tokio::test]
+async fn live_auth_prompt_expiry_times_out_cleanly() {
+    assert_prompt_expiry("p-expire-until", TTL).await;
+    assert_prompt_expiry("p-expire-deadline", TTL * 2).await;
+}
+
+#[tokio::test]
+async fn live_auth_denial_cleans_up_preexisting_leases() {
+    let now = Instant::now();
+    let me = caller("live-expiry");
+    let panel = panel_scene(1, 1, 2);
+    let mut controller = LiveAuthController::new(me.clone(), now + TTL * 2).expect("controller");
+    let (scene1, _sp1) = mock_scene(SceneScope::Panel(panel.scope), Event::Panel(panel)).await;
+    let (activity1, _ap1) = mock_activity().await;
+    let existing = controller
+        .open_lease(
+            &me,
+            lease_req(access("p-first", 8), now, scene1, activity1),
+            |_| PromptOutcome::Approved,
+        )
+        .expect("existing lease");
+    assert_eq!(controller.active_lease_count(), 1);
+
+    let (scene2, _sp2) = mock_scene(SceneScope::Panel(panel.scope), Event::Panel(panel)).await;
+    let (activity2, _ap2) = mock_activity().await;
+    let err = controller
+        .open_lease(
+            &me,
+            lease_req(access("p-second", 8), now, scene2, activity2),
+            |_| PromptOutcome::Denied,
+        )
+        .expect_err("denied");
+    assert_eq!(
+        (
+            err,
+            controller.revocation(),
+            controller.active_lease_count(),
+            controller.revoked_leases.contains(&existing),
+            controller
+                .check_lease(&me, existing, now)
+                .expect_err("prior lease revoked"),
+        ),
+        (
+            ErrorCode::Denied,
+            Some(Revocation::Denied),
+            0,
+            true,
+            ErrorCode::Revoked,
+        )
+    );
+}
+
+#[test]
+fn validate_scene_endpoint_rejects_traversal_symlink_parent_and_non_private_parent() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let real_dir = dir.path().join("real");
+    std::fs::create_dir(&real_dir).expect("create real dir");
+    std::fs::set_permissions(&real_dir, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+    let control = real_dir.join("control.sock");
+    let scene_sock = scene_path(&control);
+    let _scene_listener = StdUnixListener::bind(&scene_sock).expect("scene sock");
+    assert_eq!(
+        validate_scene_endpoint(SceneEndpoint {
+            control_socket: &control,
+            candidate: &scene_sock,
+        }),
+        Ok(scene_sock.clone())
+    );
+
+    let dot_control = real_dir.join(".").join("control.sock");
+    let dot_scene = scene_path(&dot_control);
+    let parent_control = real_dir.join("..").join("real").join("control.sock");
+    let parent_scene = scene_path(&parent_control);
+    for (ctrl, cand) in [
+        (dot_control.as_path(), scene_sock.as_path()),
+        (control.as_path(), dot_scene.as_path()),
+        (parent_control.as_path(), scene_sock.as_path()),
+        (control.as_path(), parent_scene.as_path()),
+    ] {
+        assert_endpoint_denied(ctrl, cand);
+    }
+
+    let link_dir = dir.path().join("link");
+    std::os::unix::fs::symlink(&real_dir, &link_dir).expect("symlink dir");
+    let link_control = link_dir.join("control.sock");
+    let link_scene = scene_path(&link_control);
+    assert_endpoint_denied(&link_control, &link_scene);
+
+    std::fs::set_permissions(&real_dir, std::fs::Permissions::from_mode(0o755)).expect("chmod 755");
+    assert_endpoint_denied(&control, &scene_sock);
+    std::fs::set_permissions(&real_dir, std::fs::Permissions::from_mode(0o750)).expect("chmod 750");
+    assert_endpoint_denied(&control, &scene_sock);
+}
+
+#[test]
+fn scene_baseline_checks_structural_revision_and_revoked_ids_evict_fifo() {
+    let mut panel = panel_scene(1, 2, 3);
+    let baseline = SceneBaseline::from_snapshot(SceneSnapshot::Panel(panel)).expect("baseline");
+    assert!(baseline.matches(SceneSnapshot::Panel(panel)));
+    panel.structural_revision += 1;
+    assert!(!baseline.matches(SceneSnapshot::Panel(panel)));
+
+    let now = Instant::now();
+    let me = caller("live-fifo");
+    let mut controller = LiveAuthController::new(me, now + TTL).expect("controller");
+    for i in 1..=(MAX_REVOKED_IDS as u64 + 5) {
+        controller.remember_revoked(LeaseId(i));
+    }
+    assert_eq!(controller.revoked_leases.len(), MAX_REVOKED_IDS);
+    for old in 1..=5 {
+        assert!(!controller.revoked_leases.contains(&LeaseId(old)));
+    }
+    for recent in 6..=(MAX_REVOKED_IDS as u64 + 5) {
+        assert!(controller.revoked_leases.contains(&LeaseId(recent)));
+    }
+    controller.remember_revoked(LeaseId(MAX_REVOKED_IDS as u64 + 5));
+    assert!(controller.revoked_leases.contains(&LeaseId(6)));
 }

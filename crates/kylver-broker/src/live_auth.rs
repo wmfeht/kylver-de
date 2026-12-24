@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
 
 use kylver_protocol::automation::{ErrorCode, Isolation};
@@ -121,6 +122,7 @@ impl SceneBaseline {
         self.kind == snapshot.kind()
             && self.output_id == snapshot.output_id()
             && self.output_epoch == snapshot.output_epoch()
+            && self.structural_revision == snapshot.structural_revision()
             && self.grant_id == snapshot.grant_id()
     }
 }
@@ -150,10 +152,43 @@ impl LiveLease {
     }
 }
 
+fn has_clean_absolute_components(path: &Path) -> bool {
+    path.is_absolute()
+        && path
+            .components()
+            .all(|component| matches!(component, Component::RootDir | Component::Normal(_)))
+        && path
+            .as_os_str()
+            .as_bytes()
+            .split(|&byte| byte == b'/')
+            .all(|segment| segment != b"." && segment != b"..")
+}
+
+fn is_private_dir(meta: &std::fs::Metadata) -> bool {
+    meta.file_type().is_dir() && meta.uid() == geteuid().as_raw() && meta.mode() & 0o077 == 0
+}
+
+fn verify_private_parent(path: &Path) -> Result<(), ErrorCode> {
+    let parent = path.parent().ok_or(ErrorCode::Denied)?;
+    let mut current = PathBuf::new();
+    for component in parent.components() {
+        current.push(component);
+        let meta = std::fs::symlink_metadata(&current).map_err(|_| ErrorCode::Denied)?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return Err(ErrorCode::Denied);
+        }
+    }
+    let meta = std::fs::symlink_metadata(parent).map_err(|_| ErrorCode::Denied)?;
+    if !is_private_dir(&meta) {
+        return Err(ErrorCode::Denied);
+    }
+    Ok(())
+}
+
 pub fn validate_scene_endpoint(endpoint: SceneEndpoint<'_>) -> Result<PathBuf, ErrorCode> {
     let control = endpoint.control_socket;
     let candidate = endpoint.candidate;
-    if !control.is_absolute() || !candidate.is_absolute() {
+    if !has_clean_absolute_components(control) || !has_clean_absolute_components(candidate) {
         return Err(ErrorCode::Denied);
     }
     if candidate == control {
@@ -163,6 +198,7 @@ pub fn validate_scene_endpoint(endpoint: SceneEndpoint<'_>) -> Result<PathBuf, E
     if candidate != expected {
         return Err(ErrorCode::Denied);
     }
+    verify_private_parent(candidate)?;
     let meta = std::fs::symlink_metadata(candidate).map_err(|_| ErrorCode::Denied)?;
     if !meta.file_type().is_socket() || meta.uid() != geteuid().as_raw() {
         return Err(ErrorCode::Denied);
@@ -258,6 +294,7 @@ pub struct LiveAuthController {
     next_lease: u64,
     leases: HashMap<LeaseId, LiveLease>,
     revoked_leases: HashSet<LeaseId>,
+    revoked_order: VecDeque<LeaseId>,
 }
 
 impl LiveAuthController {
@@ -270,6 +307,7 @@ impl LiveAuthController {
             next_lease: 1,
             leases: HashMap::new(),
             revoked_leases: HashSet::new(),
+            revoked_order: VecDeque::new(),
         })
     }
 
@@ -325,6 +363,18 @@ impl LiveAuthController {
         req: LeaseRequest,
         approve: impl FnOnce(&PromptSummary) -> PromptOutcome,
     ) -> Result<LeaseId, ErrorCode> {
+        self.open_lease_with_clock(caller, req, (approve, Instant::now))
+    }
+
+    fn open_lease_with_clock(
+        &mut self,
+        caller: &Caller,
+        req: LeaseRequest,
+        (approve, now_after): (
+            impl FnOnce(&PromptSummary) -> PromptOutcome,
+            impl FnOnce() -> Instant,
+        ),
+    ) -> Result<LeaseId, ErrorCode> {
         self.preflight_lease(caller, &req)?;
         let initial = req.scene.current().ok_or(ErrorCode::Revoked)?;
         let baseline = SceneBaseline::from_snapshot(initial)?;
@@ -339,16 +389,20 @@ impl LiveAuthController {
             until: req.until,
             scene_kind: baseline.kind,
         };
-        if approve(&summary) != PromptOutcome::Approved {
-            self.grants.resolve(caller, consent, false, req.now)?;
+        let outcome = approve(&summary);
+        let post_now = now_after().max(req.now);
+        if outcome != PromptOutcome::Approved {
+            self.mark_all_revoked();
+            self.leases.clear();
+            self.grants.resolve(caller, consent, false, post_now)?;
             return Err(ErrorCode::Denied);
         }
-        if let Err(code) = self.revalidate_after_prompt(&req, baseline) {
-            let reason = self.prompt_failure_reason(&req);
+        if let Err(code) = self.revalidate_after_prompt(&req, baseline, post_now) {
+            let reason = self.prompt_failure_reason(&req, post_now);
             self.revoke(reason);
             return Err(code);
         }
-        self.grants.resolve(caller, consent, true, req.now)?;
+        self.grants.resolve(caller, consent, true, post_now)?;
         self.store_lease(req, baseline)
     }
 
@@ -436,8 +490,8 @@ impl LiveAuthController {
         Ok(())
     }
 
-    fn prompt_failure_reason(&self, req: &LeaseRequest) -> Revocation {
-        if req.now >= self.deadline || req.now >= req.until {
+    fn prompt_failure_reason(&self, req: &LeaseRequest, now: Instant) -> Revocation {
+        if now >= self.deadline || now >= req.until {
             Revocation::Timeout
         } else {
             Revocation::Stop
@@ -448,11 +502,12 @@ impl LiveAuthController {
         &self,
         req: &LeaseRequest,
         baseline: SceneBaseline,
+        now: Instant,
     ) -> Result<(), ErrorCode> {
         if req.protected {
             return Err(ErrorCode::ProtectedSurface);
         }
-        let within_bounds = req.now < self.deadline && req.now < req.until;
+        let within_bounds = now < self.deadline && now < req.until;
         if !within_bounds || !req.activity.current() {
             return Err(ErrorCode::Revoked);
         }
@@ -540,10 +595,15 @@ impl LiveAuthController {
     }
 
     fn remember_revoked(&mut self, id: LeaseId) {
-        if self.revoked_leases.len() >= MAX_REVOKED_IDS {
-            self.revoked_leases.clear();
+        if !self.revoked_leases.insert(id) {
+            return;
         }
-        self.revoked_leases.insert(id);
+        if self.revoked_order.len() >= MAX_REVOKED_IDS
+            && let Some(oldest) = self.revoked_order.pop_front()
+        {
+            self.revoked_leases.remove(&oldest);
+        }
+        self.revoked_order.push_back(id);
     }
 
     fn alloc_lease_id(&mut self) -> Result<LeaseId, ErrorCode> {
