@@ -1344,4 +1344,47 @@ mod tests {
         verify_migration(&handle, &client, &shell_client);
         handle.stop().expect("stop headless");
     }
+
+    #[test]
+    fn headless_caps_outcome_strength_and_refuses_placeholder_pixel_evidence() {
+        use crate::presentation::OutcomeStrengthRejection;
+        use kylver_protocol::automation::{ErrorCode, OutcomeStrength};
+
+        let display = smithay::reexports::wayland_server::Display::<KylverState>::new()
+            .expect("create display");
+        let config = CompositorConfig::default();
+        let state =
+            headless_state(&config, display.handle(), "headless-evidence-test").expect("state");
+
+        assert!(state.headless_mode);
+        assert_eq!(state.max_outcome_strength, Some(OutcomeStrength::Committed));
+        assert_eq!(
+            state.validate_outcome_strength(OutcomeStrength::Committed),
+            Ok(())
+        );
+        for requested in [OutcomeStrength::Composited, OutcomeStrength::Presented] {
+            assert_eq!(
+                state.validate_outcome_strength(requested),
+                Err(OutcomeStrengthRejection {
+                    code: ErrorCode::Unsupported,
+                    requested,
+                    max_outcome_strength: OutcomeStrength::Committed,
+                })
+            );
+        }
+        for requested in [
+            OutcomeStrength::Committed,
+            OutcomeStrength::Composited,
+            OutcomeStrength::Presented,
+        ] {
+            assert_eq!(
+                state.validate_pixel_evidence(requested),
+                Err(OutcomeStrengthRejection {
+                    code: ErrorCode::Unsupported,
+                    requested,
+                    max_outcome_strength: OutcomeStrength::Committed,
+                })
+            );
+        }
+    }
 }

@@ -539,11 +539,28 @@ struct VBlankPromotionResult {
     session_lock_presented: bool,
     pending_feedbacks: Option<PendingPresentationFeedbacks>,
     contents: Option<crate::presentation::FrameContents>,
+    evidence: Option<crate::presentation::OutputPresentationEvidence>,
     overlay_dones: Vec<(kylver_gpu::PanelId, u32, u32)>,
     vblank_ts: std::time::Duration,
     vblank_seq: u64,
     has_hw_metadata: bool,
     refresh: smithay::wayland::presentation::Refresh,
+}
+
+fn take_pending_vblank_frame(
+    slot: &mut DrmOutputSlot,
+) -> (
+    Option<PendingPresentationFeedbacks>,
+    Option<crate::presentation::FrameContents>,
+) {
+    let Some(mut promoted) = slot.pending_frame.take() else {
+        return (None, None);
+    };
+    promoted.receipts.release();
+    let contents = std::mem::take(&mut promoted.contents);
+    let feedbacks = std::mem::take(&mut promoted.feedbacks);
+    slot.current_frame = Some(promoted);
+    (Some(feedbacks), Some(contents))
 }
 
 fn promote_vblank_slot_frame(
@@ -555,16 +572,7 @@ fn promote_vblank_slot_frame(
     // Promote ONLY this output's queued framebuffer to active scanout, releasing its previous
     // on-screen buffer back to its `Swapchain` (or releasing its direct-scanout client
     // `wl_buffer`) strictly after VBlank swap.
-    let mut contents = None;
-    let pending_feedbacks = if let Some(mut promoted) = slot.pending_frame.take() {
-        promoted.receipts.release();
-        contents = Some(std::mem::take(&mut promoted.contents));
-        let feedbacks = std::mem::take(&mut promoted.feedbacks);
-        slot.current_frame = Some(promoted);
-        Some(feedbacks)
-    } else {
-        None
-    };
+    let (pending_feedbacks, contents) = take_pending_vblank_frame(slot);
     slot.vblank_pending = false;
     slot.busy_retry_at = None;
     slot.kms_error_escalation.reset();
@@ -580,6 +588,17 @@ fn promote_vblank_slot_frame(
         .on_vblank(slot.last_frame_direct_scanout, slot.last_frame_async_flip);
 
     let (vblank_ts, vblank_seq, has_hw_metadata) = drm_event_metadata_to_timestamp(meta, clk_id);
+    let evidence = contents.as_ref().map(|frame_contents| {
+        crate::presentation::OutputPresentationEvidence::drm_vblank(
+            slot.output_id,
+            crate::presentation::DrmVBlankSample {
+                vblank_seq,
+                vblank_ts,
+                has_hw_metadata,
+            },
+            frame_contents.clone(),
+        )
+    });
     slot.last_vblank = Some(LastVBlankSample {
         timestamp: vblank_ts,
         sequence: vblank_seq,
@@ -609,6 +628,7 @@ fn promote_vblank_slot_frame(
         session_lock_presented,
         pending_feedbacks,
         contents,
+        evidence,
         overlay_dones: std::mem::take(&mut slot.pending_overlay_frame_dones),
         vblank_ts,
         vblank_seq,
@@ -688,6 +708,9 @@ fn handle_drm_vblank(rt: &mut DrmRuntime, crtc: crtc::Handle, meta: Option<DrmEv
             if let Some(slot) = rt.outputs.get_mut(&output_id) {
                 slot.rendered = previous;
             }
+        }
+        if let Some(evidence) = result.evidence.take() {
+            let _ = rt.state.record_presentation_evidence(evidence);
         }
         let overlay_dones = result.overlay_dones;
         deliver_vblank_presentation_feedback(

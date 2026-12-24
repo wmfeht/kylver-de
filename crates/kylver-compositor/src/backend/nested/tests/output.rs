@@ -231,3 +231,73 @@ fn broker_badge_rejects_a_matching_tiny_nested_surface() {
     render::record_badge_on_present(&mut state, &spec, badge, true);
     assert!(!state.broker_badge_presented());
 }
+
+#[test]
+fn nested_presentation_evidence_correlates_frame_id_and_rejects_presented() {
+    use crate::presentation::{
+        CorrelationError, EvidenceTarget, FrameContents, OutcomeStrengthRejection,
+    };
+    use kylver_gpu::PanelId;
+    use kylver_protocol::automation::{ErrorCode, OutcomeStrength};
+
+    let (_display, mut state) = create_test_state(Size::new(800, 600));
+    state.max_outcome_strength = Some(OutcomeStrength::Composited);
+    let output_id = state.core.focused_output();
+
+    let mut contents = FrameContents::default();
+    contents.record_panel_seq(PanelId(4), 2);
+    contents.record_window_commit(WindowId(77), 12);
+
+    let ev = state.record_nested_presentation(output_id, contents);
+    let presented_rejection = OutcomeStrengthRejection {
+        code: ErrorCode::Unsupported,
+        requested: OutcomeStrength::Presented,
+        max_outcome_strength: OutcomeStrength::Composited,
+    };
+    assert_eq!(
+        (
+            ev.composited_frame_id(),
+            ev.strength,
+            state.validate_outcome_strength(OutcomeStrength::Composited),
+            state.validate_outcome_strength(OutcomeStrength::Presented),
+        ),
+        (
+            Some(1),
+            OutcomeStrength::Composited,
+            Ok(()),
+            Err(presented_rejection),
+        )
+    );
+    assert_eq!(
+        (
+            state.validate_pixel_evidence(OutcomeStrength::Composited),
+            state.validate_pixel_evidence(OutcomeStrength::Presented),
+        ),
+        (Ok(()), Err(presented_rejection))
+    );
+
+    let tracker = state.presentation_evidence();
+    let panel_target = EvidenceTarget::panel(output_id, PanelId(4), 2);
+    assert!(
+        tracker
+            .correlate_nested_frame(state.max_outcome_strength, 1, panel_target)
+            .is_ok()
+    );
+    assert!(
+        tracker
+            .correlate_nested_frame(
+                state.max_outcome_strength,
+                1,
+                EvidenceTarget::window(output_id, WindowId(77), 12),
+            )
+            .is_ok()
+    );
+    assert_eq!(
+        tracker.correlate_latest(
+            state.max_outcome_strength,
+            OutcomeStrength::Presented,
+            panel_target,
+        ),
+        Err(CorrelationError::StrengthUnsupported(presented_rejection))
+    );
+}

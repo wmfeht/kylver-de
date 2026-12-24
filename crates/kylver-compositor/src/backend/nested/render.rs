@@ -7,11 +7,13 @@ use super::{
     build_nested_output_render_spec,
 };
 use crate::{
-    backend::scene::{FrameRenderTarget, OutputRenderTargetSpec, StageBRenderOptions},
+    backend::scene::{
+        FrameRenderTarget, OutputRenderTargetSpec, StageBRenderOptions, StageBScanoutSubmission,
+    },
     logind::SleepInhibitState,
     presentation::{
-        PendingPresentationFeedbacks, compute_presentation_refresh, current_clock_duration,
-        mode_frame_interval,
+        FrameContents, LastVBlankSample, PendingPresentationFeedbacks,
+        compute_presentation_refresh, current_clock_duration, mode_frame_interval,
     },
     state::KylverState,
 };
@@ -32,6 +34,15 @@ pub(super) enum FrameResult {
 struct AcquiredFrame {
     frame: wgpu::SurfaceTexture,
     suboptimal: bool,
+}
+
+struct ScenePresentMeta {
+    target_spec: OutputRenderTargetSpec,
+    is_hdr: bool,
+    rendered_locked_frame: bool,
+    badge: Option<std::num::NonZeroU64>,
+    suboptimal: bool,
+    contents: FrameContents,
 }
 
 impl NestedBackend {
@@ -292,13 +303,19 @@ impl NestedBackend {
             self.graphics.surface_host.format(),
         );
         let is_hdr = crate::backend::scene::output_id_is_hdr(&self.state, target_spec.output_id);
-        let mut request = target.output(
-            target_spec,
-            StageBRenderOptions {
-                include_cursor: false,
-                ..StageBRenderOptions::display()
-            },
-        );
+        let mut frame_contents = FrameContents::default();
+        let mut request = target
+            .output(
+                target_spec,
+                StageBRenderOptions {
+                    include_cursor: false,
+                    ..StageBRenderOptions::display()
+                },
+            )
+            .with_scanout(StageBScanoutSubmission {
+                contents: Some(&mut frame_contents),
+                ..Default::default()
+            });
         if is_hdr {
             request = request.with_hdr_scene_target(&mut self.graphics.hdr_scene_target);
         } else {
@@ -312,50 +329,18 @@ impl NestedBackend {
         drop(frame_view);
 
         match render_res {
-            Ok(_report) => {
-                // Reuse the linear BT.2020 `Rgba16Float` scene target in HDR mode (or the
-                // rendered swapchain texture directly in SDR mode) before `present()` consumes
-                // `frame`.
-                let capture_src = if is_hdr {
-                    self.graphics
-                        .hdr_scene_target
-                        .as_ref()
-                        .map(|t| (&t.texture, t.format, (t.width, t.height)))
-                } else {
-                    Some((
-                        &frame.texture,
-                        self.graphics.surface_host.format(),
-                        self.graphics.surface_host.size(),
-                    ))
-                };
-                self.state.process_wgpu_captures(
-                    &mut self.graphics.scene,
-                    &mut self.graphics.panel_host,
-                    capture_src,
-                    false,
-                );
-
-                if self.graphics.panel_host.gpu_lost() {
-                    drop(frame);
-                    drop(presentation_feedbacks);
-                    return FrameResult::GpuLost;
-                }
-                let swap = self.present(frame);
-                if self.state.broker_activity {
-                    record_badge_on_present(
-                        &mut self.state,
-                        &target_spec,
-                        badge,
-                        !suboptimal
-                            && self.window.has_focus()
-                            && self.window.is_minimized() != Some(true),
-                    );
-                }
-                let confirmed =
-                    self.deliver_feedback(presentation_feedbacks, rendered_locked_frame);
-                self.finish_scene(confirmed, suboptimal);
-                FrameResult::PresentedScene(swap)
-            }
+            Ok(_report) => self.complete_scene_present(
+                frame,
+                presentation_feedbacks,
+                ScenePresentMeta {
+                    target_spec,
+                    is_hdr,
+                    rendered_locked_frame,
+                    badge,
+                    suboptimal,
+                    contents: frame_contents,
+                },
+            ),
             Err(GpuError::DeviceLost) => {
                 drop(frame);
                 warn!(target: super::LOG_TARGET, "Stage B nested render returned GpuError::DeviceLost");
@@ -375,10 +360,63 @@ impl NestedBackend {
         }
     }
 
+    fn complete_scene_present(
+        &mut self,
+        frame: wgpu::SurfaceTexture,
+        presentation_feedbacks: PendingPresentationFeedbacks,
+        meta: ScenePresentMeta,
+    ) -> FrameResult {
+        // Reuse the linear BT.2020 `Rgba16Float` scene target in HDR mode (or the rendered
+        // swapchain texture directly in SDR mode) before `present()` consumes `frame`.
+        let capture_src = if meta.is_hdr {
+            self.graphics
+                .hdr_scene_target
+                .as_ref()
+                .map(|t| (&t.texture, t.format, (t.width, t.height)))
+        } else {
+            Some((
+                &frame.texture,
+                self.graphics.surface_host.format(),
+                self.graphics.surface_host.size(),
+            ))
+        };
+        self.state.process_wgpu_captures(
+            &mut self.graphics.scene,
+            &mut self.graphics.panel_host,
+            capture_src,
+            false,
+        );
+
+        if self.graphics.panel_host.gpu_lost() {
+            drop(frame);
+            drop(presentation_feedbacks);
+            return FrameResult::GpuLost;
+        }
+        let swap = self.present(frame);
+        if self.state.broker_activity {
+            record_badge_on_present(
+                &mut self.state,
+                &meta.target_spec,
+                meta.badge,
+                !meta.suboptimal
+                    && self.window.has_focus()
+                    && self.window.is_minimized() != Some(true),
+            );
+        }
+        let confirmed = self.deliver_feedback(
+            presentation_feedbacks,
+            meta.rendered_locked_frame,
+            meta.contents,
+        );
+        self.finish_scene(confirmed, meta.suboptimal);
+        FrameResult::PresentedScene(swap)
+    }
+
     fn deliver_feedback(
         &mut self,
         presentation_feedbacks: PendingPresentationFeedbacks,
         rendered_locked_frame: bool,
+        frame_contents: FrameContents,
     ) -> bool {
         let present_time = current_clock_duration(self.state.presentation_clock_id());
         let refresh_mhz =
@@ -395,7 +433,17 @@ impl NestedBackend {
                 0,
                 wp_presentation_feedback::Kind::empty(),
             );
-            self.state.record_output_vblank(output_id, present_time, 0);
+            let _ = self.state.record_output_frame(
+                output_id,
+                LastVBlankSample {
+                    timestamp: present_time,
+                    sequence: 0,
+                },
+                frame_contents.clone(),
+            );
+            let _ = self
+                .state
+                .record_nested_presentation(output_id, frame_contents);
             if rendered_locked_frame {
                 confirmed_session_lock = self.state.mark_output_locked_frame_presented(output_id);
             }

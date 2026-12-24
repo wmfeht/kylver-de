@@ -513,3 +513,73 @@ fn drm_frame_receipts_keep_output_content_and_vblank_together() {
     assert!(state.last_output_frame(slow).is_none());
     assert_eq!(state.last_output_vblank(fast), Some(sample(11)));
 }
+
+#[test]
+fn drm_presentation_evidence_tracks_outputs_independently_across_wraparound() {
+    use crate::presentation::{CorrelationError, DrmVBlankSample, EvidenceTarget, FrameContents};
+    use kylver_core::WindowId;
+    use kylver_gpu::PanelId;
+    use kylver_protocol::automation::OutcomeStrength;
+    use std::time::Duration;
+
+    let (_display, mut state, slow, fast) = create_two_output_capture_state();
+    state.max_outcome_strength = Some(OutcomeStrength::Presented);
+    let max_u32 = u64::from(u32::MAX);
+    let make = |p, p_seq, w, w_seq| {
+        let mut c = FrameContents::default();
+        c.record_panel_seq(PanelId(p), p_seq);
+        c.record_window_commit(WindowId(w), w_seq);
+        c
+    };
+    let hw = |seq, ms| DrmVBlankSample::hardware(seq, Duration::from_millis(ms));
+
+    assert!(
+        state
+            .record_drm_presentation(fast, hw(max_u32, 16), make(1, 10, 100, 4))
+            .is_some()
+    );
+    assert!(
+        state
+            .record_drm_presentation(slow, hw(2, 33), make(2, 3, 200, 8))
+            .is_some()
+    );
+    assert!(
+        state
+            .record_drm_presentation(fast, hw(0, 32), make(1, 11, 100, 5))
+            .is_some()
+    );
+
+    let tracker = state.presentation_evidence();
+    let wrapped_match = tracker
+        .correlate_since_vblank(
+            state.max_outcome_strength,
+            max_u32,
+            EvidenceTarget::panel(fast, PanelId(1), 11),
+        )
+        .is_ok();
+    let slow_miss = tracker
+        .correlate_latest(
+            state.max_outcome_strength,
+            OutcomeStrength::Presented,
+            EvidenceTarget::window(slow, WindowId(200), 9),
+        )
+        .err();
+    state.clear_output_vblank(slow);
+    assert_eq!(
+        (
+            wrapped_match,
+            slow_miss,
+            state.presentation_evidence().latest(slow).is_none(),
+            state.presentation_evidence().latest(fast).is_some(),
+        ),
+        (
+            true,
+            Some(CorrelationError::MissingWindow {
+                window_id: WindowId(200),
+                surface_commit: 9,
+            }),
+            true,
+            true,
+        )
+    );
+}

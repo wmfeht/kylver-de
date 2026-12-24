@@ -816,10 +816,10 @@ fn finalize_direct_scanout_slot(
     // swapchain buffer ages for a clean full redraw whenever returning to compositing.
     slot.damage_tracker.invalidate_full();
     slot.rendered.clear();
-    slot.rendered.windows.push((
+    slot.rendered.record_window_commit(
         req.window_id,
         crate::state::surface_content_commit_seq(&done.wl_surface),
-    ));
+    );
     for overlay in req.overlays {
         slot.rendered
             .record_panel(&rt.state, PanelId(overlay.panel_id));

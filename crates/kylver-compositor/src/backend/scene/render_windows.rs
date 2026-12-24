@@ -256,9 +256,10 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
                 if surf.id() == root_id
                     && let Some(contents) = contents.take()
                 {
-                    contents
-                        .windows
-                        .push((win_id, crate::state::surface_content_commit_seq(&surf)));
+                    contents.record_window_commit(
+                        win_id,
+                        crate::state::surface_content_commit_seq(&surf),
+                    );
                 }
                 let is_10bit = is_10bit_resolved_buffer(resolved);
                 quad.color_uniforms =
@@ -312,10 +313,10 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
             if items.len() > before
                 && let Some(contents) = contents
             {
-                contents.windows.push((
+                contents.record_window_commit(
                     win_id,
                     crate::state::surface_content_commit_seq(&wl_surface),
-                ));
+                );
             }
             return;
         }
