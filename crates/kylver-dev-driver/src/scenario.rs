@@ -12,6 +12,9 @@ use kylver_protocol::automation::geometry::Transform;
 use kylver_shell_harness::fixtures::FixtureProfile;
 use serde::{Deserialize, Serialize};
 
+#[cfg(test)]
+pub(crate) mod execute;
+#[cfg(not(test))]
 mod execute;
 pub mod headless;
 pub mod options;

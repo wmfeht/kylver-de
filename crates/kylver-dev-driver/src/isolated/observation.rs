@@ -68,6 +68,13 @@ impl References {
 }
 
 pub(super) fn snapshot(value: Value) -> Result<CompositorSnapshot, Code> {
+    snapshot_for(value, OutcomeStrength::Committed)
+}
+
+pub(super) fn snapshot_for(
+    value: Value,
+    expected: OutcomeStrength,
+) -> Result<CompositorSnapshot, Code> {
     if !value["settling"].is_boolean() || !value["structural_revision"].is_u64() {
         return Err(Code::Unsupported);
     }
@@ -84,7 +91,7 @@ pub(super) fn snapshot(value: Value) -> Result<CompositorSnapshot, Code> {
     {
         return Err(Code::ProtectedSurface);
     }
-    if state.max_outcome_strength != Some(OutcomeStrength::Committed) {
+    if state.max_outcome_strength != Some(expected) {
         return Err(Code::Unsupported);
     }
     Ok(state)

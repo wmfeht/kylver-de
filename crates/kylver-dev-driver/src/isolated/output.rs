@@ -7,7 +7,7 @@ use serde_json::json;
 
 use super::{Code, Isolated, input};
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Topology {
     transitions: u8,
 }
