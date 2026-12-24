@@ -19,8 +19,62 @@ use crate::controls::{
     danger_action_button, group_card, keyed_draft_text_field, option_row, row_desc_font,
     row_title_font, search_field, switch_control, switch_row,
 };
-use crate::pages::startup::cached_installed_apps;
+use crate::search::{SearchMeta, SearchQuery};
 use crate::state::SettingsState;
+
+const WINDOWS_TOOLBAR_META: SearchMeta = SearchMeta::new(
+    "hdr-windows-toolbar",
+    "Per-Window HDR Profiles",
+    "Filter window profiles. + Add Window Profile. Open hdr.toml in Editor. Live Popover: Mod+H.",
+    "hdr per-window profiles rules overrides session app title editor mod+h",
+);
+const ADD_INSTALLED_APP_META: SearchMeta = SearchMeta::new(
+    "hdr-pick-installed-app",
+    "Installed application",
+    "Prefill app ID and label from an installed .desktop application.",
+    "hdr window profile pick installed app",
+);
+const ADD_OUTPUT_SCOPED_META: SearchMeta = SearchMeta::new(
+    "hdr-draft-scope-output",
+    "Output-scoped rule",
+    "Scope this rule to the currently selected display.",
+    "hdr window profile app id glob optional title matcher optional display label create profile cancel quick-add open windows",
+);
+
+fn add_profile_matches(state: &SettingsState, query: &SearchQuery) -> bool {
+    state.hdr_add_profile_open
+        && ((!state.hdr_installed_apps.is_empty() && ADD_INSTALLED_APP_META.matches(query))
+            || ADD_OUTPUT_SCOPED_META.matches(query))
+}
+
+fn any_rule_matches(state: &SettingsState, query: &SearchQuery) -> bool {
+    state.hdr.window_rules.iter().any(|rule| {
+        let title = rule.matcher.title.as_ref().map_or("", |t| t.as_str());
+        let output = rule.matcher.output_name.as_deref().unwrap_or("");
+        query.matches_fields(&[
+            &rule.id,
+            &rule.label,
+            rule.matcher.app_id.as_str(),
+            title,
+            output,
+        ])
+    })
+}
+
+fn any_session_window_matches(state: &SettingsState, query: &SearchQuery) -> bool {
+    state.hdr.open_windows.iter().any(|win| {
+        win.has_hdr_override
+            && win.hdr_override_source == "session-override"
+            && query.matches_fields(&[&win.app_id, &win.title, &win.output_name])
+    })
+}
+
+pub(super) fn matches_query(state: &SettingsState, query: &SearchQuery) -> bool {
+    WINDOWS_TOOLBAR_META.matches(query)
+        || add_profile_matches(state, query)
+        || any_rule_matches(state, query)
+        || any_session_window_matches(state, query)
+}
 
 const MAX_INSTALLED_APP_PICKER_ITEMS: usize = 60;
 
@@ -36,27 +90,27 @@ struct AccordionShellSpec<'a> {
 
 pub(super) fn windows_section(
     state: &SettingsState,
-    matches: &impl Fn(&str) -> bool,
+    query: &SearchQuery,
     menu_layer: &mut Vec<El>,
 ) -> Option<El> {
-    if !matches("hdr per-window profiles rules overrides session app title editor mod+h") {
+    if !matches_query(state, query) {
         return None;
     }
     let look = &state.look;
-    let query = state.hdr_windows_query.text.trim().to_ascii_lowercase();
+    let window_filter = state.hdr_windows_query.text.trim().to_ascii_lowercase();
     let mut rows = vec![Some(toolbar_row(state, look))];
     if state.hdr_add_profile_open {
         rows.push(Some(add_profile_panel(
             state,
             look,
-            cached_installed_apps(),
+            &state.hdr_installed_apps,
             menu_layer,
         )));
     }
 
     let mut matched_any = false;
     for rule in &state.hdr.window_rules {
-        if !rule_matches_query(rule, &query) {
+        if !rule_matches_query(rule, &window_filter) {
             continue;
         }
         matched_any = true;
@@ -67,7 +121,7 @@ pub(super) fn windows_section(
         if !win.has_hdr_override || win.hdr_override_source != "session-override" {
             continue;
         }
-        if !window_matches_query(win, &query) {
+        if !window_matches_query(win, &window_filter) {
             continue;
         }
         matched_any = true;
@@ -75,7 +129,7 @@ pub(super) fn windows_section(
     }
 
     if !matched_any {
-        rows.push(Some(empty_profiles_row(look, !query.is_empty())));
+        rows.push(Some(empty_profiles_row(look, !window_filter.is_empty())));
     }
     group_card(look, rows)
 }
@@ -98,7 +152,7 @@ fn toolbar_row(state: &SettingsState, look: &KylverLook) -> El {
         true,
         false,
         |s, _| {
-            s.hdr_add_profile_open = !s.hdr_add_profile_open;
+            s.toggle_hdr_add_profile();
         },
     );
     let edit_btn = action_button(
@@ -235,34 +289,39 @@ fn add_profile_panel(
         .child(label_field)
         .child(switch_row(
             look,
-            RowSpec::new("hdr-draft-scope-output", "Output-scoped rule", &scope_desc),
+            RowSpec {
+                description: &scope_desc,
+                ..ADD_OUTPUT_SCOPED_META.row_spec()
+            },
             state.hdr_draft_output_scoped,
             |s, on, _| s.hdr_draft_output_scoped = on,
         ))
-        .child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .items_center()
-                .child(action_button(
-                    look,
-                    "hdr-draft-create".to_owned(),
-                    "Create Profile",
-                    Some(IconName::Check),
-                    true,
-                    false,
-                    |s, _| s.add_custom_hdr_profile(),
-                ))
-                .child(action_button(
-                    look,
-                    "hdr-draft-cancel".to_owned(),
-                    "Cancel",
-                    Some(IconName::Close),
-                    false,
-                    false,
-                    |s, _| s.hdr_add_profile_open = false,
-                )),
-        )
+        .child(add_profile_actions(look))
+}
+
+fn add_profile_actions(look: &KylverLook) -> El {
+    row()
+        .w_full()
+        .gap(8.0)
+        .items_center()
+        .child(action_button(
+            look,
+            "hdr-draft-create".to_owned(),
+            "Create Profile",
+            Some(IconName::Check),
+            true,
+            false,
+            |s, _| s.add_custom_hdr_profile(),
+        ))
+        .child(action_button(
+            look,
+            "hdr-draft-cancel".to_owned(),
+            "Cancel",
+            Some(IconName::Close),
+            false,
+            false,
+            |s, _| s.hdr_add_profile_open = false,
+        ))
 }
 
 fn installed_app_picker_row(
@@ -295,15 +354,7 @@ fn installed_app_picker_row(
         },
         menu_layer,
     );
-    option_row(
-        look,
-        RowSpec::new(
-            "hdr-pick-installed-app",
-            "Installed application",
-            "Prefill app ID and label from an installed .desktop application.",
-        ),
-        picker,
-    )
+    option_row(look, ADD_INSTALLED_APP_META.row_spec(), picker)
 }
 
 fn desktop_app_matcher_id(app: &DesktopApp) -> String {

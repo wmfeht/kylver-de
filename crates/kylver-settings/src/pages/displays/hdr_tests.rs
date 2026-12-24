@@ -1087,3 +1087,31 @@ fn dimmer_readout_connector_search_and_installed_app_prefill_work() {
         }) && !s.draft_edits.contains_key("hdr-draft-app-id")
     }));
 }
+
+#[test]
+fn add_profile_search_gates_installed_app_picker_on_non_empty_apps() {
+    let (_host, mut state) = new_host_and_state();
+    state.hdr_add_profile_open = true;
+    state.hdr_installed_apps.clear();
+    let query = crate::search::SearchQuery::parse("Installed application");
+    assert!(!hdr_windows::matches_query(&state, &query));
+
+    state.hdr_installed_apps.push(kylver_services::DesktopApp {
+        id: "apps.vlc".to_owned(),
+        desktop_id: "vlc".to_owned(),
+        name: "VLC".to_owned(),
+        generic_name: String::new(),
+        comment: String::new(),
+        exec: "vlc".to_owned(),
+        raw_exec: "vlc".to_owned(),
+        icon_name: "vlc".to_owned(),
+        icon_path: None,
+        keywords: Vec::new(),
+        categories: Vec::new(),
+        terminal: false,
+        startup_wm_class: None,
+        badge: kylver_services::AppBadge::None,
+        desktop_file: std::path::PathBuf::from("/usr/share/applications/vlc.desktop"),
+    });
+    assert!(hdr_windows::matches_query(&state, &query));
+}

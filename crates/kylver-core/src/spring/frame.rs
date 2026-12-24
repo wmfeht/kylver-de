@@ -314,14 +314,18 @@ impl SpringReconciler {
     fn is_zooming(&self, frame: &Frame<'_>, visible_order: &[WindowId]) -> bool {
         let state = frame.state;
         let active_ws = frame.active_ws;
+        let is_scaled = |pose: &WindowPose| {
+            let (sx, sy) = pose.effective_scale();
+            (sx - 1.0).abs() > 0.005 || (sy - 1.0).abs() > 0.005
+        };
         visible_order.iter().any(|id| {
             state
                 .window(*id)
-                .is_some_and(|w| (w.desired_pose.scale - 1.0).abs() > 0.005)
+                .is_some_and(|w| is_scaled(&w.desired_pose))
         }) || self
             .windows
             .values()
-            .any(|w| w.workspace == active_ws && (w.pose.scale - 1.0).abs() > 0.005)
+            .any(|w| w.workspace == active_ws && is_scaled(&w.pose))
     }
 }
 

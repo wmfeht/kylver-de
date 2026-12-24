@@ -2,15 +2,15 @@
 
 //! Project the launcher tree, inline Recent folder, and pinned entries onto Home.
 
+use kylver_services::ThemePaletteSummary;
 use kylver_services::launcher::{
     AppBadge, BuiltInMenuRoute, LauncherActionKind, MenuItem, MenuKind, MenuTree, PinEntry,
     RecentFile,
 };
-use kylver_services::{LauncherLayout, PinnedLayout, ThemePaletteSummary};
 
 use super::{
-    HomeFocus, OMACAST_PIN_GRID_COLS, PIN_GRID_COLS, PinnedTile, RECENT_FOLDER_ID,
-    RELOAD_THEME_ITEM_ID, StartMenuState, TreeRow, TreeRowKind, ViewMode,
+    HomeFocus, PinnedTile, RECENT_FOLDER_ID, RELOAD_THEME_ITEM_ID, StartMenuState, TreeRow,
+    TreeRowKind, ViewMode,
 };
 
 const PIN_SLOT_LABELS: [&str; 9] = ["1", "2", "3", "4", "5", "6", "7", "8", "9"];
@@ -28,18 +28,10 @@ impl StartMenuState {
         preset == self.active_theme_name || preset == self.look.name
     }
 
-    /// Returns the number of columns in the right-column pinned area (`1` in
-    /// [`PinnedLayout::List`], `3` for [`LauncherLayout::StartMenu`] tiles, `4` for
-    /// [`LauncherLayout::Omacast`] tiles).
+    /// Returns the number of columns in the right-column pinned list (`1`).
     #[must_use]
     pub const fn pinned_cols(&self) -> usize {
-        if matches!(self.config.pinned_layout, PinnedLayout::List) {
-            return 1;
-        }
-        match self.config.layout {
-            LauncherLayout::StartMenu => PIN_GRID_COLS,
-            LauncherLayout::Omacast => OMACAST_PIN_GRID_COLS,
-        }
+        1
     }
 
     /// Returns `true` when the Home left column is currently drilled into a submenu folder.

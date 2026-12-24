@@ -11,6 +11,7 @@ mod explicit_sync;
 mod geometry_transforms;
 mod glassy_bar;
 mod hdr;
+mod hdr_color_accuracy;
 mod lock_and_ime;
 mod overlay_blur;
 mod overview;

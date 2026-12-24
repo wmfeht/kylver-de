@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
-//! Built-in Kylver launcher menu tree (`root`, `apps`, `windows`, `recent`, `appearance.themes`,
-//! `session` / `power`) and pure-Rust route resolution.
+//! Built-in Kylver launcher menu tree (`root`, `apps`, `windows`, `recent`, `appearance`,
+//! `utilities`, `session` / `power`) and pure-Rust route resolution.
 
 use serde_json::Value;
 
@@ -74,7 +74,7 @@ impl ResolvedRoute {
 /// Builds the canonical Kylver launcher [`MenuTree`] populated with installed `apps` and available
 /// theme `preset_names` (built-in presets plus user custom themes).
 #[must_use]
-pub fn build_kylver_menu_tree<S: AsRef<str>>(apps: &[DesktopApp], preset_names: &[S]) -> MenuTree {
+pub fn build_kylver_menu_tree<S: AsRef<str>>(apps: &[DesktopApp], _preset_names: &[S]) -> MenuTree {
     let mut tree = MenuTree::new();
     let mut order = 0usize;
     let mut next_order = || {
@@ -85,7 +85,6 @@ pub fn build_kylver_menu_tree<S: AsRef<str>>(apps: &[DesktopApp], preset_names: 
 
     add_navigation(&mut tree, &mut next_order);
     add_appearance(&mut tree, &mut next_order);
-    add_themes(&mut tree, &mut next_order, preset_names);
     add_utilities(&mut tree, &mut next_order);
     add_system_menus(&mut tree, &mut next_order);
     add_power_actions(&mut tree, &mut next_order);
@@ -213,6 +212,8 @@ fn add_appearance(tree: &mut MenuTree, next_order: &mut impl FnMut() -> usize) {
             modal_id: "kylver.theme-picker".to_owned(),
         },
         aliases: vec![
+            "theme".to_owned(),
+            "themes".to_owned(),
             "theme-picker".to_owned(),
             "themes-carousel".to_owned(),
             "kylver.theme-picker".to_owned(),
@@ -220,47 +221,6 @@ fn add_appearance(tree: &mut MenuTree, next_order: &mut impl FnMut() -> usize) {
         order: next_order(),
         ..MenuItem::default()
     });
-}
-
-fn add_themes<S: AsRef<str>>(
-    tree: &mut MenuTree,
-    next_order: &mut impl FnMut() -> usize,
-    preset_names: &[S],
-) {
-    tree.insert(MenuItem {
-        id: "appearance.themes".to_owned(),
-        parent: "appearance".to_owned(),
-        kind: MenuKind::Menu,
-        icon: "palette".to_owned(),
-        label: "Themes".to_owned(),
-        title: "Themes".to_owned(),
-        description: "Switch bundled Kylver color presets".to_owned(),
-        action_kind: LauncherActionKind::Submenu {
-            target: "appearance.themes".to_owned(),
-        },
-        aliases: vec!["theme".to_owned(), "themes".to_owned()],
-        order: next_order(),
-        ..MenuItem::default()
-    });
-
-    for preset in preset_names {
-        let preset = preset.as_ref();
-        let display = format_preset_label(preset);
-        tree.insert(MenuItem {
-            id: format!("appearance.themes.{preset}"),
-            parent: "appearance.themes".to_owned(),
-            kind: MenuKind::Action,
-            icon: "swatch-book".to_owned(),
-            label: display,
-            description: format!("Apply the {preset} theme preset"),
-            action_kind: LauncherActionKind::SwitchTheme {
-                preset: preset.to_owned(),
-            },
-            aliases: vec![preset.to_owned(), "theme".to_owned()],
-            order: next_order(),
-            ..MenuItem::default()
-        });
-    }
 }
 
 fn add_utilities(tree: &mut MenuTree, next_order: &mut impl FnMut() -> usize) {
@@ -435,21 +395,7 @@ fn add_power_actions(tree: &mut MenuTree, next_order: &mut impl FnMut() -> usize
     }
 }
 
-fn format_preset_label(slug: &str) -> String {
-    slug.split(['-', '_'])
-        .filter(|part| !part.is_empty())
-        .map(|part| {
-            let mut chars = part.chars();
-            match chars.next() {
-                Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
-                None => String::new(),
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-/// Extracts a route token from a plain route string (`"apps"`, `"appearance.themes"`), quoted
+/// Extracts a route token from a plain route string (`"apps"`, `"utilities"`), quoted
 /// string, or JSON payload (`{"route":"apps"}`, `{"menu":"power"}`, `{"mode":"recent"}`).
 #[must_use]
 pub fn parse_route_input(raw: &str) -> Option<String> {
@@ -541,7 +487,9 @@ fn modal_redirect_for_token(token: &str) -> Option<&'static str> {
     match token {
         "clipboard" | "clipboard-history" | "kylver.clipboard" => Some("kylver.clipboard"),
         "emoji" | "emojis" | "kylver.emojis" => Some("kylver.emojis"),
-        "theme-picker" | "kylver.theme-picker" => Some("kylver.theme-picker"),
+        "theme" | "themes" | "appearance.themes" | "theme-picker" | "kylver.theme-picker" => {
+            Some("kylver.theme-picker")
+        }
         "wallpaper" | "wallpapers" | "kylver.wallpaper-picker" => Some("kylver.wallpaper-picker"),
         _ => None,
     }
@@ -576,7 +524,6 @@ fn builtin_route_for_token(token: &str) -> Option<BuiltInMenuRoute> {
         "apps" | "app" | "applications" => Some(BuiltInMenuRoute::Apps),
         "windows" | "window" | "open-windows" => Some(BuiltInMenuRoute::Windows),
         "recent" | "recents" | "recent-files" => Some(BuiltInMenuRoute::Recent),
-        "themes" | "theme" => Some(BuiltInMenuRoute::Themes),
         "power" | "power-menu" => Some(BuiltInMenuRoute::Power),
         _ => None,
     }
@@ -733,7 +680,10 @@ mod tests {
         );
         assert_eq!(
             resolve_route(&tree, "themes"),
-            ResolvedRoute::BuiltInRoute(BuiltInMenuRoute::Themes)
+            ResolvedRoute::ModalRedirect {
+                modal_id: "kylver.theme-picker".to_owned(),
+                args: serde_json::json!({}),
+            }
         );
         assert_eq!(
             resolve_route(&tree, "power"),
@@ -741,20 +691,17 @@ mod tests {
         );
         assert_eq!(
             resolve_route(&tree, r#"{"route":"appearance.themes"}"#),
-            ResolvedRoute::Submenu(vec![
-                "appearance".to_owned(),
-                "appearance.themes".to_owned(),
-            ])
-        );
-        assert_eq!(
-            resolve_route(&tree, "style.themes.tokyo-night"),
-            ResolvedRoute::Action {
-                item_id: "appearance.themes.tokyo-night".to_owned(),
-                parent_path: vec!["appearance".to_owned(), "appearance.themes".to_owned()],
-                action_kind: LauncherActionKind::SwitchTheme {
-                    preset: "tokyo-night".to_owned(),
-                },
+            ResolvedRoute::ModalRedirect {
+                modal_id: "kylver.theme-picker".to_owned(),
+                args: serde_json::json!({}),
             }
+        );
+        assert!(tree.get("appearance.themes").is_none());
+        assert!(
+            !tree
+                .order
+                .iter()
+                .any(|id| id.starts_with("appearance.themes."))
         );
         assert_eq!(
             resolve_route(&tree, "power.reboot"),
@@ -825,17 +772,19 @@ mod tests {
             }
         );
 
-        // Inline themes submenu & power submenu stay 100% backwards-compatible.
         assert_eq!(
             resolve_route(&tree, "themes"),
-            ResolvedRoute::BuiltInRoute(BuiltInMenuRoute::Themes)
+            ResolvedRoute::ModalRedirect {
+                modal_id: "kylver.theme-picker".to_owned(),
+                args: serde_json::json!({}),
+            }
         );
         assert_eq!(
             resolve_route(&tree, "appearance.themes"),
-            ResolvedRoute::Submenu(vec![
-                "appearance".to_owned(),
-                "appearance.themes".to_owned(),
-            ])
+            ResolvedRoute::ModalRedirect {
+                modal_id: "kylver.theme-picker".to_owned(),
+                args: serde_json::json!({}),
+            }
         );
         assert_eq!(
             resolve_route(&tree, "power"),

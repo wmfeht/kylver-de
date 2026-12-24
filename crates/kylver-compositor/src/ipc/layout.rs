@@ -52,16 +52,66 @@ pub(super) fn switch_workspace(
     ControlResponse::ok(format!("Switched to workspace {target}"))
 }
 
-pub(super) fn list(state: &KylverState) -> ControlResponse {
+fn layout_entries(state: &KylverState) -> Vec<serde_json::Value> {
+    let user_root = state
+        .workspace_layouts_path
+        .as_deref()
+        .and_then(std::path::Path::parent)
+        .map(|d| d.join("layouts"))
+        .map(|p| std::fs::canonicalize(&p).unwrap_or(p));
+    state
+        .core
+        .available_layouts()
+        .iter()
+        .map(|id| {
+            let manifest = state.layout_registry.manifest_for(id);
+            let dir = state.layout_registry.dir_for(id);
+            let is_user_dir = dir
+                .zip(user_root.as_deref())
+                .is_some_and(|(plugin_dir, root)| {
+                    let canon_dir =
+                        std::fs::canonicalize(plugin_dir).unwrap_or_else(|_| plugin_dir.to_owned());
+                    canon_dir.starts_with(root)
+                });
+            json!({
+                "id": id,
+                "name": manifest.map_or_else(|| id.clone(), |m| m.name.clone()),
+                "version": manifest.map_or("", |m| m.version.as_str()),
+                "description": manifest.map_or("", |m| m.description.as_str()),
+                "icon": manifest.and_then(|m| m.icon.as_deref()),
+                "focus_policy": state.layout_registry.focus_policy_for(id),
+                "entry": manifest.map_or("layout.luau", |m| m.entry.as_str()),
+                "dir": dir,
+                "is_user_dir": is_user_dir,
+                "defaults": manifest.map(|m| &m.defaults),
+                "settings_schema": manifest.map(|m| &m.settings_schema),
+            })
+        })
+        .collect()
+}
+
+fn layout_list_response(state: &KylverState, message: String) -> ControlResponse {
     let layouts = state.core.available_layouts().to_vec();
     let active = state.core.active_layout_id().to_owned();
+    let entries = layout_entries(state);
     ControlResponse::ok_data(
-        "layouts",
+        message,
         json!({
             "layouts": layouts,
             "active": active,
+            "entries": entries,
         }),
     )
+}
+
+pub(super) fn list(state: &KylverState) -> ControlResponse {
+    layout_list_response(state, "layouts".to_owned())
+}
+
+pub(super) fn reload(state: &mut KylverState) -> ControlResponse {
+    state.reload_layouts();
+    let active = state.core.active_layout_id().to_owned();
+    layout_list_response(state, format!("Layouts reloaded ({active})"))
 }
 
 pub(super) fn active(state: &KylverState, output_name: Option<&str>) -> ControlResponse {

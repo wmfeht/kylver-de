@@ -98,14 +98,13 @@ fn render_component(
 
 fn render_panel_with_tokens(
     tokens: kylver_tokens::SemanticTokens,
-    layout: LauncherLayout,
 ) -> (
     RunePanelComponent<StartMenuState>,
     kylver_protocol::shm_ring::FrameCommitMeta,
     KylverLook,
 ) {
     let look = KylverLook::from_tokens(&tokens);
-    let state = StartMenuState::new(look.clone(), fixture_launcher(), layout_config(layout));
+    let state = StartMenuState::new(look.clone(), fixture_launcher(), default_test_config());
     let mut panel = StartMenu::from_state(state)
         .with_shell_fonts(crate::bar::status_bar::embedded_shell_fonts())
         .into_rune_panel()

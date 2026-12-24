@@ -494,3 +494,64 @@ function M.init_workspace(ctx)"#,
     reg.rescan_and_reload();
     assert!(reg.is_plugin_loaded());
 }
+
+#[test]
+fn window_pose_parses_non_uniform_scale_and_3d_perspective_fields() {
+    let tmp = TempDir::new().expect("tempdir");
+    let dir = tmp.path().join("tilt");
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    std::fs::write(
+        dir.join("manifest.toml"),
+        r#"
+id = "test.tilt"
+name = "Tilt"
+kind = "layout"
+entry = "layout.luau"
+"#,
+    )
+    .expect("write manifest");
+    std::fs::write(
+        dir.join("layout.luau"),
+        r#"
+return {
+    compute = function(ctx)
+        return {
+            [1] = {
+                rect = { x = 10, y = 20, width = 400, height = 300 },
+                scale_x = 1.25,
+                scale_y = 0.01,
+                rotate_x = 0.3,
+                rotate_y = -0.45,
+                perspective = 900,
+            },
+            [2] = {
+                rect = { x = 50, y = 60, width = 300, height = 200 },
+                perspective = -200,
+                rotate_x = 0 / 0,
+            },
+        }
+    end
+}
+"#,
+    )
+    .expect("write script");
+
+    let mut plugin = LuauLayoutPlugin::load_dir(&dir).expect("load tilt plugin");
+    let poses = plugin
+        .compute_poses(&sample_input(2, 0.5))
+        .expect("compute tilt poses");
+
+    let p1 = &poses[&WindowId(1)];
+    assert_eq!(p1.scale_x, 1.25);
+    assert_eq!(p1.scale_y, 0.05);
+    assert!((p1.rotate_x - 0.3).abs() < 1e-6);
+    assert!((p1.rotate_y + 0.45).abs() < 1e-6);
+    assert_eq!(p1.perspective, 900.0);
+
+    let p2 = &poses[&WindowId(2)];
+    assert_eq!(p2.scale_x, 1.0);
+    assert_eq!(p2.scale_y, 1.0);
+    assert_eq!(p2.rotate_x, 0.0);
+    assert_eq!(p2.rotate_y, 0.0);
+    assert_eq!(p2.perspective, 0.0);
+}

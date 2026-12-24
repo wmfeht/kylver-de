@@ -19,7 +19,7 @@ use super::{
     FrameRenderTarget, StageBSceneHost,
     cursor::{push_software_cursor_item, scale_to_scale_120},
     hdr_resolve::{
-        OutputHdrFrameState, compute_output_capture_tonemap_params, output_uses_hdr_scene,
+        OutputHdrFrameState, compute_output_capture_tonemap_params, output_uses_hdr_scene_for_mode,
     },
     lock_render::SpecialFrameTarget,
     output_viewport::{
@@ -568,7 +568,7 @@ impl StageBSceneHost {
         let mut captured_hdr: HashMap<OutputId, FrozenOutputFrame> = HashMap::new();
 
         for mut target_spec in specs {
-            let is_hdr = output_uses_hdr_scene(state, target_spec);
+            let is_hdr = output_uses_hdr_scene_for_mode(state, target_spec, true);
             let want_cursor =
                 pointer_near_spec(pointer_loc, target_spec.logical_rect, multi_output);
             if is_hdr {

@@ -16,6 +16,16 @@ impl SettingsState {
         }
     }
 
+    pub(super) fn reconcile_layout_selection(&mut self) {
+        if self
+            .selected_layout_id
+            .as_deref()
+            .is_some_and(|id| !self.layouts.iter().any(|l| l.id == id))
+        {
+            self.selected_layout_id = None;
+        }
+    }
+
     /// Updates a single extension setting value via the host.
     pub fn update_extension_setting(&mut self, id: &str, key: &str, value: Value) {
         if !self.guard_config_write(ConfigFileKind::Shell) {
@@ -28,6 +38,40 @@ impl SettingsState {
     /// Activates workspace layout plugin `id` on the compositor.
     pub fn set_layout(&mut self, id: &str) {
         self.record_host_result(self.host.set_layout(id), None);
+        self.refresh_from_host();
+    }
+
+    pub fn reload_layouts(&mut self) {
+        self.record_host_result(
+            self.host.reload_layouts(),
+            Some("Reloaded layout plugins".to_owned()),
+        );
+        self.refresh_from_host();
+    }
+
+    pub fn select_layout_plugin(&mut self, id: &str) {
+        self.collapsed_layout_search = None;
+        self.selected_layout_id = Some(id.to_owned());
+    }
+
+    pub fn set_workspace_layout_assignment(&mut self, workspace: u32, layout_id: Option<&str>) {
+        let banner = match layout_id {
+            Some(id) => format!("Assigned workspace {workspace} to {id}"),
+            None => format!("Cleared layout override for workspace {workspace}"),
+        };
+        self.record_host_result(
+            self.host
+                .set_workspace_layout_assignment(workspace, layout_id),
+            Some(banner),
+        );
+        self.refresh_from_host();
+    }
+
+    pub fn update_layout_default(&mut self, id: &str, key: &str, value: Value) {
+        self.record_host_result(
+            self.host.update_layout_default(id, key, value),
+            Some(format!("Updated `{key}` for `{id}`")),
+        );
         self.refresh_from_host();
     }
 

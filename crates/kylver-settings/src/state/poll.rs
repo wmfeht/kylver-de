@@ -51,6 +51,7 @@ impl SettingsState {
             || self.hdr_windows_query.focused
             || self.font_picker_sans.query_focused()
             || self.font_picker_mono.query_focused()
+            || self.startup_app_picker.query_focused()
     }
 
     fn shell_controls_focused(&self) -> bool {

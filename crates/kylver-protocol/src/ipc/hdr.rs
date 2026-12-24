@@ -4,11 +4,29 @@
 //! [`crate::ipc`].
 
 use kylver_tokens::hdr::{
-    CaptureHdrPatch, EffectiveOutputCalibration, HdrContentPatch, HdrPreset, OutputHdrConfig,
-    OutputHdrPatch, OverriddenFieldMask, ResolvedWindowHdr, SaveScopeAvailability, SdrToHdrPatch,
-    WindowHdrRule,
+    CaptureHdrPatch, DEFAULT_PATCH_WINDOW_AREA_FRACTION, EffectiveOutputCalibration,
+    HdrContentPatch, HdrPreset, OutputHdrConfig, OutputHdrPatch, OverriddenFieldMask,
+    ResolvedWindowHdr, SaveScopeAvailability, SdrToHdrPatch, WindowHdrRule,
 };
 use serde::{Deserialize, Serialize};
+
+const DEFAULT_PATCH_TTL_SECS: u32 = 10;
+
+const fn default_patch_window_area_fraction() -> f32 {
+    DEFAULT_PATCH_WINDOW_AREA_FRACTION
+}
+
+const fn default_patch_ttl_secs() -> u32 {
+    DEFAULT_PATCH_TTL_SECS
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CalibrationPatchEncoding {
+    PqBt2020,
+    LinearBt2020Nits,
+    SdrRgb,
+}
 
 /// Action sent to the live HDR overlay popover (`HdrPopoverSurface`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -184,6 +202,32 @@ pub enum HdrCommand {
     SimulateNested {
         /// Enable or disable simulated HDR mode.
         enabled: bool,
+    },
+    CalibrationStatus {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output: Option<String>,
+    },
+    CalibrationReload {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output: Option<String>,
+    },
+    CalibrationPatchSet {
+        output: String,
+        session_id: u64,
+        encoding: CalibrationPatchEncoding,
+        rgb: [f32; 3],
+        #[serde(default)]
+        surround_rgb: [f32; 3],
+        #[serde(default = "default_patch_window_area_fraction")]
+        window_area_fraction: f32,
+        #[serde(default)]
+        apply_calibration_lut: bool,
+        #[serde(default = "default_patch_ttl_secs")]
+        ttl_secs: u32,
+    },
+    CalibrationPatchClear {
+        output: String,
+        session_id: u64,
     },
 }
 

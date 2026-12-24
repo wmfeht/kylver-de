@@ -69,10 +69,14 @@ fn create_rgba_texture(
 mod clipping;
 mod damage;
 mod hdr;
+mod hdr_colorimetry;
 mod hdr_coverage;
+mod hdr_icc;
+mod hdr_output_lut;
 mod hdr_paths;
 mod output;
 mod panels;
+mod scaled_pose;
 mod ssd;
 mod textures;
 mod uniforms;

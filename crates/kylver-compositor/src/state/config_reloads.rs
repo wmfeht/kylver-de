@@ -9,7 +9,6 @@ use std::{
 };
 
 use kylver_core::Action;
-use kylver_luau::PluginWatcher;
 use tracing::{info, warn};
 
 use crate::{
@@ -134,11 +133,39 @@ impl KylverState {
             crate::stash::PerfTelemetryConfig::load_layered(paths).enabled;
     }
 
+    /// Rescans and reloads all `.luau` layout plugins from disk, preserving per-workspace state
+    /// snapshots and synchronizing available layouts with `kylver_core`.
+    pub fn reload_layouts(&mut self) {
+        if let Some(watcher) = &mut self.plugin_watcher {
+            watcher.refresh_watches();
+        }
+        self.sync_reloaded_layouts();
+        info!(
+            active_layout = %self.layout_registry.active_id(),
+            layouts = ?self.core.available_layouts(),
+            "reloaded Luau layout plugins"
+        );
+    }
+
+    fn sync_reloaded_layouts(&mut self) {
+        self.layout_registry.rescan_and_reload();
+        let available_layouts = self.layout_registry.ordered_layout_ids();
+        let default_layout = self.layout_registry.active_id().to_owned();
+        self.dispatch(Action::SetAvailableLayouts {
+            layouts: available_layouts,
+            default_layout,
+        });
+        self.dispatch(Action::Relayout);
+        self.metadata_revision = self.metadata_revision.wrapping_add(1);
+        self.needs_redraw = true;
+        self.push_shell_state_snapshot();
+    }
+
     fn poll_luau_plugin_watcher(&mut self) {
-        let changed = self
-            .plugin_watcher
-            .as_ref()
-            .is_some_and(PluginWatcher::poll_changed);
+        let changed = self.plugin_watcher.as_mut().is_some_and(|watcher| {
+            let attached = watcher.refresh_watches();
+            watcher.poll_changed() || attached
+        });
         if !changed {
             return;
         }
@@ -147,19 +174,11 @@ impl KylverState {
             active_decoration = %self.decoration_registry.active_id(),
             "detected Luau plugin change; reloading layouts, decorations, and workflows"
         );
-        self.layout_registry.rescan_and_reload();
         self.workflow_registry.rescan_and_reload();
         self.decoration_registry.rescan_and_reload();
         self.push_shell_keybinds_snapshot();
         self.decorations_dirty = true;
-        self.needs_redraw = true;
-        let available_layouts = self.layout_registry.ordered_layout_ids();
-        let default_layout = self.layout_registry.active_id().to_owned();
-        self.dispatch(Action::SetAvailableLayouts {
-            layouts: available_layouts,
-            default_layout,
-        });
-        self.dispatch(Action::Relayout);
+        self.sync_reloaded_layouts();
     }
 
     fn poll_theme_watcher(&mut self) {
@@ -221,6 +240,14 @@ impl KylverState {
                 crate::hdr_store::HdrReloadOutcome::Reloaded => {
                     info!("detected external hdr.toml change; reloaded HDR configuration");
                     self.recompute_all_output_hdr_capabilities(Some(&prev_force));
+                    let outputs: Vec<_> = self
+                        .outputs
+                        .iter()
+                        .map(|m| (m.id, m.info.clone()))
+                        .collect();
+                    for (oid, info) in outputs {
+                        let _ = self.reload_output_calibration_with_primaries(oid, &info);
+                    }
                     self.notify_all_hdr_state_changed();
                 }
                 crate::hdr_store::HdrReloadOutcome::IgnoredSelfWrite
@@ -230,6 +257,13 @@ impl KylverState {
         }
         let now = Instant::now();
         let _ = self.hdr_store.poll_debounced_write(now);
+        if !self
+            .hdr_store
+            .prune_expired_calibration_patches(now)
+            .is_empty()
+        {
+            self.needs_redraw = true;
+        }
         let _ = self.tick_display_confirmations(now);
     }
 

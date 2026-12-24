@@ -6,8 +6,7 @@ use super::{
     EVDEV_KEY_SLASH,
 };
 use kylver_compositor::{
-    BackendKind, CompositorConfig, HeadlessHandle, HeadlessPanelInfo, ShellOwnershipMode,
-    shell_protocol::resolve_shell_binary, spawn_headless,
+    HeadlessHandle, HeadlessPanelInfo, shell_protocol::resolve_shell_binary, spawn_headless,
 };
 use kylver_core::Size;
 use std::{
@@ -240,23 +239,16 @@ pub(super) fn run_shell_scenarios() {
 
 fn start_compositor(dirs: &IsolatedEnvDirs) -> HeadlessHandle {
     let wayland_sock = dirs.runtime.join("kylver-wp078-wayland.sock");
-    let layouts_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../layouts");
-    let workflows_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../workflows");
-
-    let config = CompositorConfig {
-        backend: BackendKind::Headless,
-        socket_name: Some(wayland_sock.to_string_lossy().into_owned()),
-        initial_size: Size::new(1280, 720),
-        layouts_dir: Some(layouts_dir),
-        workflows_dir: Some(workflows_dir),
-        control_socket: Some(dirs.control_sock.clone()),
-        user_theme_path: Some(dirs.config.join("kylver/theme.toml")),
-        keybinds_path: Some(dirs.config.join("kylver/keybinds.toml")),
-        settings_socket_path: Some(dirs.runtime.join("kylver-settings.sock")),
-        shell_ownership: ShellOwnershipMode::Disabled,
-        ..CompositorConfig::default()
-    };
-    spawn_headless(config).expect("spawn headless compositor")
+    let kylver_config_dir = dirs.config.join("kylver");
+    let cfg = crate::common::TestConfig::in_dir(&kylver_config_dir)
+        .with_socket_path(&wayland_sock)
+        .with_control_socket(dirs.control_sock.clone())
+        .with_settings_socket(dirs.runtime.join("kylver-settings.sock"));
+    assert!(!dirs.config.join("theme.toml").exists());
+    assert!(!dirs.config.join("keybinds.toml").exists());
+    assert!(kylver_config_dir.join("theme.toml").is_file());
+    assert!(kylver_config_dir.join("keybinds.toml").is_file());
+    spawn_headless(cfg.compositor_config(Size::new(1280, 720))).expect("spawn headless compositor")
 }
 
 fn send_mod_combo(handle: &HeadlessHandle, shift: bool, key: u32) {

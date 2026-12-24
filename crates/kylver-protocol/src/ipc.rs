@@ -25,8 +25,8 @@ mod listener;
 mod rules;
 
 pub use self::hdr::{
-    HdrCommand, HdrPopoverAction, HdrPopoverStateSnapshot, HdrPresetTarget,
-    HdrRevertPendingSnapshot, HdrSaveScope,
+    CalibrationPatchEncoding, HdrCommand, HdrPopoverAction, HdrPopoverStateSnapshot,
+    HdrPresetTarget, HdrRevertPendingSnapshot, HdrSaveScope,
 };
 pub use self::rules::{RuleCommand, WindowRuleSummary};
 
@@ -1490,6 +1490,8 @@ pub enum ControlRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         output: Option<String>,
     },
+    /// Rescan and reload `.luau` layout plugins from disk, preserving workspace state snapshots.
+    LayoutReload,
     /// Open, close, or toggle the global horizontal window overview.
     Overview {
         /// Overview operation to execute.

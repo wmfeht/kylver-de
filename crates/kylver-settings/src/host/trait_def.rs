@@ -2,7 +2,10 @@
 
 //! Host contract and shared input validation for live settings and headless fixtures.
 
-use kylver_luau::{LockscreenKeybindPolicy, format_key_chord, validate_chord};
+use kylver_luau::{
+    LockscreenKeybindPolicy, UniversalCopyPastePolicy, WorkspaceLayoutConfig, format_key_chord,
+    validate_chord,
+};
 use kylver_protocol::ipc::{
     HdrPresetTarget, HdrSaveScope, MonitorCommand, OutputSummary, SyncPreviewReport,
     SyncRevertMode, SyncRunReport, SyncStatusSnapshot, SyncTargetMode, SyncTargetRunOutcome,
@@ -10,9 +13,9 @@ use kylver_protocol::ipc::{
 };
 use kylver_services::bluetooth::validate_bluetooth_address;
 use kylver_services::{
-    AutostartEntry, BacklightStatus, BluetoothSnapshot, EditorTarget, MAX_CHARGE_LIMIT_PERCENT,
-    MIN_CHARGE_LIMIT_PERCENT, NewAutostartSpec, PipeWireSnapshot, ShellConfig,
-    SyncPluginDescriptor,
+    AutostartEntry, BacklightStatus, BluetoothSnapshot, DesktopApp, EditorTarget,
+    MAX_CHARGE_LIMIT_PERCENT, MIN_CHARGE_LIMIT_PERCENT, NewAutostartSpec, PipeWireSnapshot,
+    ShellConfig, SyncPluginDescriptor,
 };
 use kylver_tokens::hdr::{
     CaptureHdrConfig, CaptureHdrPatch, HdrContentPatch, OutputHdrConfig, OutputHdrPatch,
@@ -27,11 +30,12 @@ use std::path::{Path, PathBuf};
 
 use super::audio::{AudioTarget, DefaultDevice};
 use crate::host::{
-    ConfigFileKind, ConfigHealth, DecorationPackSummary, DisplaysSnapshot,
-    ExtensionSettingsDescriptor, HdrSettingsSnapshot, InputConfigSnapshot, KeybindEntry,
-    LuauConfigEntry, NetworkSettingsSnapshot, NightLightSettings, NotificationsRuntimeStatus,
-    PinnedItemSummary, PowerLockSnapshot, ReloadAllReport, ResetSelection, SettingsDiagnostics,
-    ThemeCatalogEntry,
+    CalibrationPatchSetRequest, CalibrationPreflightReport, ConfigFileKind, ConfigHealth,
+    DecorationPackSummary, DisplaysSnapshot, ExtensionSettingsDescriptor, HdrSettingsSnapshot,
+    InputConfigSnapshot, KeybindEntry, LayoutPluginSummary, LuauConfigEntry,
+    NetworkSettingsSnapshot, NightLightSettings, NotificationsRuntimeStatus,
+    OutputCalibrationStatusSnapshot, PinnedItemSummary, PowerLockSnapshot, ReloadAllReport,
+    ResetSelection, SettingsDiagnostics, ThemeCatalogEntry,
 };
 
 // Rust requires a single impl per trait and type. Declare the contract once, grouped by
@@ -159,6 +163,20 @@ settings_host! {
         /// Returns a human-readable error string if updating `pins.toml` fails.
         fn unpin_item(&self, id: &str) -> Result<(), String>;
 
+        /// Moves `id` by `delta` slots within its container (top-level or enclosing folder)
+        /// in `pins.toml`, preserving custom labels and folder membership.
+        ///
+        /// # Errors
+        /// Returns a human-readable error string if updating `pins.toml` fails.
+        fn move_pin(&self, id: &str, delta: isize) -> Result<(), String>;
+
+        /// Reorders `id` before or after `target_id` in `pins.toml`, preserving custom labels
+        /// and folder membership.
+        ///
+        /// # Errors
+        /// Returns a human-readable error string if updating `pins.toml` fails.
+        fn reorder_pin(&self, id: &str, target_id: &str, after: bool) -> Result<(), String>;
+
         /// Requests `kylver-shell` to refresh launcher `.desktop` apps, pins, and recent files.
         ///
         /// # Errors
@@ -195,6 +213,22 @@ settings_host! {
         fn set_layout(&self, id: &str) -> Result<(), String>;
     }
 
+    layouts {
+        fn list_layouts(&self) -> Vec<LayoutPluginSummary>;
+
+        fn reload_layouts(&self) -> Result<(), String>;
+
+        fn workspace_layouts(&self) -> WorkspaceLayoutConfig;
+
+        fn set_workspace_layout_assignment(
+            &self,
+            workspace: u32,
+            layout_id: Option<&str>,
+        ) -> Result<(), String>;
+
+        fn update_layout_default(&self, id: &str, key: &str, value: Value) -> Result<(), String>;
+    }
+
     keybinds {
         /// Lists all declarative built-in keybinds resolved against `keybinds.toml` with conflicts.
         fn keybinds(&self) -> Vec<KeybindEntry>;
@@ -204,6 +238,8 @@ settings_host! {
 
         /// Returns the active lock-screen hardware keybind allowlist policy (`[lockscreen]`).
         fn lockscreen_keybind_policy(&self) -> LockscreenKeybindPolicy;
+
+        fn universal_copy_paste_policy(&self) -> UniversalCopyPastePolicy;
 
         /// Validates and persists a chord override for `id` in `keybinds.toml`.
         ///
@@ -228,6 +264,8 @@ settings_host! {
         /// # Errors
         /// Returns a human-readable error string if persistence fails.
         fn set_lockscreen_keybind_policy(&self, policy: LockscreenKeybindPolicy) -> Result<(), String>;
+
+        fn set_universal_copy_paste_policy(&self, policy: UniversalCopyPastePolicy) -> Result<(), String>;
 
         /// Clears all overrides in `keybinds.toml`.
         ///
@@ -521,6 +559,25 @@ settings_host! {
         /// # Errors
         /// Returns a human-readable error string if IPC fails.
         fn hdr_reload(&self) -> Result<(), String>;
+
+        fn hdr_calibration_status(
+            &self,
+            output: Option<&str>,
+        ) -> Result<Vec<OutputCalibrationStatusSnapshot>, String>;
+
+        fn hdr_calibration_reload(&self, output: Option<&str>) -> Result<(), String>;
+
+        fn hdr_calibration_patch_set(
+            &self,
+            request: &CalibrationPatchSetRequest,
+        ) -> Result<(), String>;
+
+        fn hdr_calibration_patch_clear(&self, output: &str, session_id: u64) -> Result<(), String>;
+
+        fn hdr_calibration_preflight(
+            &self,
+            output: &str,
+        ) -> Result<CalibrationPreflightReport, String>;
     }
 
     network {
@@ -727,6 +784,9 @@ settings_host! {
     autostart {
         /// Lists all XDG autostart `.desktop` entries applicable to Kylver.
         fn list_autostart(&self) -> Vec<AutostartEntry>;
+
+        /// Lists installed `.desktop` applications available for prefilling startup entries.
+        fn list_installed_apps(&self) -> Vec<DesktopApp>;
 
         /// Enables or disables XDG autostart entry `id`.
         ///

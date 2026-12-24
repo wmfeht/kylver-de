@@ -110,12 +110,12 @@ fn offline_sessions_expose_launcher_settings_and_ordinary_modals() {
         "--view",
         "launcher",
         "--launcher-pins",
-        "grid",
+        "list",
         "--theme",
         "tokyo-night",
     ]);
     assert_eq!(launcher["surface"], "launcher", "{launcher}");
-    assert_eq!(launcher["launcher"]["pins"], "grid", "{launcher}");
+    assert_eq!(launcher["launcher"]["pins"], "list", "{launcher}");
     assert_eq!(launcher["focus_key"], "startmenu-query", "{launcher}");
     assert_eq!(launcher["exclusive"], true, "{launcher}");
 

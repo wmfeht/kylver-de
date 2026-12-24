@@ -218,6 +218,11 @@ pub fn validate_view(view: &View, launcher_pins: Option<LauncherPins>) -> Result
                 pins.is_none() || launcher_pins.is_none() || *pins == launcher_pins,
                 "conflicting launcher_pins settings"
             );
+            ensure!(
+                !matches!(pins, Some(LauncherPins::Grid))
+                    && launcher_pins != Some(LauncherPins::Grid),
+                "launcher_pins \"grid\" is unsupported after list layout consolidation"
+            );
             Ok(())
         }
         View::Settings { target } => {

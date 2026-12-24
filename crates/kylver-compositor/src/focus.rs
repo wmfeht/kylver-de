@@ -7,7 +7,7 @@
 use std::borrow::Cow;
 
 use smithay::{
-    backend::input::KeyState,
+    backend::input::{KeyState, Keycode},
     desktop::PopupKind,
     input::{
         Seat,
@@ -23,8 +23,12 @@ use smithay::{
             UpEvent,
         },
     },
-    reexports::wayland_server::{Resource, backend::ObjectId, protocol::wl_surface::WlSurface},
-    utils::{IsAlive, Logical, Point, Serial},
+    reexports::wayland_server::{
+        Resource,
+        backend::{ClientId, ObjectId},
+        protocol::{wl_keyboard::KeyState as WlKeyState, wl_surface::WlSurface},
+    },
+    utils::{IsAlive, Logical, Point, SERIAL_COUNTER, Serial},
     wayland::seat::WaylandFocus,
     xwayland::X11Surface,
 };
@@ -131,7 +135,53 @@ impl SeatInput<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct SynthesizedKey {
+    pub(crate) keycode: Keycode,
+    pub(crate) synth_mods: ModifiersState,
+    pub(crate) restore_mods: ModifiersState,
+    pub(crate) time: u32,
+}
+
 impl FocusTarget {
+    pub(crate) fn send_synthesized_copy_paste(
+        &self,
+        seat: &Seat<KylverState>,
+        state: &mut KylverState,
+        key: SynthesizedKey,
+    ) -> Option<(Serial, ClientId)> {
+        let surface = self.wl_surface()?;
+        let client = surface.client()?;
+        let kbds: Vec<_> = state.keyboard.client_keyboards(&client).collect();
+        if kbds.is_empty() {
+            return None;
+        }
+        let evdev = key.keycode.raw().saturating_sub(8);
+        KeyboardTarget::modifiers(
+            self,
+            seat,
+            state,
+            key.synth_mods,
+            SERIAL_COUNTER.next_serial(),
+        );
+        let press_serial = SERIAL_COUNTER.next_serial();
+        for kbd in &kbds {
+            kbd.key(press_serial.into(), key.time, evdev, WlKeyState::Pressed);
+        }
+        let release_serial = SERIAL_COUNTER.next_serial();
+        for kbd in &kbds {
+            kbd.key(release_serial.into(), key.time, evdev, WlKeyState::Released);
+        }
+        KeyboardTarget::modifiers(
+            self,
+            seat,
+            state,
+            key.restore_mods,
+            SERIAL_COUNTER.next_serial(),
+        );
+        Some((press_serial, client.id()))
+    }
+
     fn input<'a>(
         &'a self,
         seat: &'a Seat<KylverState>,

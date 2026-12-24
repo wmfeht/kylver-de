@@ -27,23 +27,42 @@ pub(super) fn screen_pose(rect: Rect, opacity: f32) -> WindowPose {
     }
 }
 
+/// Returns `true` when `pose` has non-zero 2D rotation or 3D tilt (or non-finite angles).
+pub(super) fn pose_is_rotated_or_tilted(pose: &WindowPose) -> bool {
+    !pose.rotation.is_finite()
+        || !pose.rotate_x.is_finite()
+        || !pose.rotate_y.is_finite()
+        || pose.rotation.abs() > 1e-4
+        || pose.rotate_x.abs() > 1e-4
+        || pose.rotate_y.abs() > 1e-4
+}
+
+fn non_trivial_axis_scale(pose: &WindowPose) -> Option<(f32, f32)> {
+    if pose_is_rotated_or_tilted(pose) {
+        return None;
+    }
+    let (sx, sy) = pose.effective_scale();
+    let valid = sx.is_finite() && sy.is_finite() && sx > 1e-4 && sy > 1e-4;
+    let unit = (sx - 1.0).abs() <= 1e-4 && (sy - 1.0).abs() <= 1e-4;
+    (valid && !unit).then_some((sx, sy))
+}
+
 /// Transforms a screen-space clip rectangle into `pose`'s unscaled coordinate space around
 /// `pose`'s scaling pivot so unscaled child quads (client content, grow pads) rendered with
-/// [`child_pose_sharing_pivot`] clip accurately to the exact same screen-space boundary when
-/// `pose.scale != 1.0`.
+/// [`child_pose_sharing_pivot`] clip accurately to the exact same screen-space boundary for
+/// axis-aligned uniform or non-uniform scaling. Returns `clip` unchanged for rotated/tilted poses.
 pub(super) fn unscale_clip_for_pose(clip: Rect, pose: &WindowPose) -> Rect {
-    let scale = pose.scale;
-    let trivial_scale = !scale.is_finite() || (scale - 1.0).abs() <= 1e-4;
-    if trivial_scale || scale <= 1e-4 {
+    let Some((sx, sy)) = non_trivial_axis_scale(pose) else {
         return clip;
-    }
+    };
     let pivot_x = pose.rect.x + pose.rect.width * pose.anchor.x;
     let pivot_y = pose.rect.y + pose.rect.height * pose.anchor.y;
-    let inv_scale = 1.0 / scale;
-    let x0 = pivot_x + (clip.x - pivot_x) * inv_scale;
-    let y0 = pivot_y + (clip.y - pivot_y) * inv_scale;
-    let x1 = pivot_x + (clip.x + clip.width - pivot_x) * inv_scale;
-    let y1 = pivot_y + (clip.y + clip.height - pivot_y) * inv_scale;
+    let inv_sx = 1.0 / sx;
+    let inv_sy = 1.0 / sy;
+    let x0 = pivot_x + (clip.x - pivot_x) * inv_sx;
+    let y0 = pivot_y + (clip.y - pivot_y) * inv_sy;
+    let x1 = pivot_x + (clip.x + clip.width - pivot_x) * inv_sx;
+    let y1 = pivot_y + (clip.y + clip.height - pivot_y) * inv_sy;
     Rect::new(x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0))
 }
 
@@ -158,7 +177,7 @@ pub(super) fn should_snap_window_to_pixel_grid(pose: &WindowPose, flags: PixelSn
         && !flags.overview_active
         && !flags.is_workspace_sliding
         && !flags.window_geometry_animating;
-    static_scene && (pose.scale - 1.0).abs() <= 1e-4 && pose.rotation.abs() <= 1e-4
+    static_scene && pose.is_identity_transform()
 }
 
 /// Snaps a resting window's `content_rect` origin and size onto the output physical pixel grid
@@ -511,8 +530,9 @@ pub(super) fn push_surface_tree_items_with_hdr(
         ));
         quad.uv_rect = resolved.src_uv;
         let is_10bit = super::hdr_resolve::is_10bit_resolved_buffer(resolved);
-        quad.color_uniforms =
-            hdr_ctx.surface_color_uniforms(state, owner_window_id, &surf, is_10bit);
+        let color = hdr_ctx.surface_color_and_icc(state, owner_window_id, &surf, is_10bit);
+        quad.color_uniforms = color.uniforms;
+        quad.icc_digest = color.icc_digest;
         let is_hdr = super::hdr_resolve::surface_desc_is_hdr(&surf);
         items.push(super::hdr_resolve::build_surface_scene_item(
             resolved, quad, is_hdr,

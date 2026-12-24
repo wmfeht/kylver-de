@@ -24,6 +24,7 @@ use crate::controls::{
     panel_border, row_desc_font, row_title_font, section_heading_font, segmented_toggles_owned,
     small_medium_font, switch_row,
 };
+use crate::search::SearchQuery;
 use crate::state::SettingsState;
 
 /// Owner target receiving mutations dispatched from a shared RuneShell schema form.
@@ -33,6 +34,8 @@ pub enum SchemaFormTarget {
     Extension(String),
     /// External theme & settings sync plugin identified by its plugin ID (e.g. `"kylver.kitty"`).
     SyncTarget(String),
+    /// Compositor layout plugin identified by its plugin ID (e.g. `"kylver.master"`).
+    Layout(String),
 }
 
 impl SchemaFormTarget {
@@ -42,6 +45,7 @@ impl SchemaFormTarget {
         match self {
             Self::Extension(id) => format!("ext-{id}-{field_key}"),
             Self::SyncTarget(id) => format!("sync-{id}-{field_key}"),
+            Self::Layout(id) => format!("layout-{id}-{field_key}"),
         }
     }
 
@@ -51,6 +55,7 @@ impl SchemaFormTarget {
         match self {
             Self::Extension(_) => "Open extension in Editor",
             Self::SyncTarget(_) => "Edit reducer in Editor",
+            Self::Layout(_) => "Edit layout in Editor",
         }
     }
 
@@ -58,6 +63,7 @@ impl SchemaFormTarget {
         match self {
             Self::Extension(id) => state.update_extension_setting(id, key, value),
             Self::SyncTarget(id) => state.update_sync_target_setting(id, key, value),
+            Self::Layout(id) => state.update_layout_default(id, key, value),
         }
     }
 
@@ -65,6 +71,7 @@ impl SchemaFormTarget {
         match self {
             Self::Extension(id) => state.add_extension_string_list_item(id, key, raw_item),
             Self::SyncTarget(id) => state.add_sync_target_string_list_item(id, key, raw_item),
+            Self::Layout(_) => {}
         }
     }
 
@@ -72,6 +79,7 @@ impl SchemaFormTarget {
         match self {
             Self::Extension(id) => state.remove_extension_string_list_item(id, key, index),
             Self::SyncTarget(id) => state.remove_sync_target_string_list_item(id, key, index),
+            Self::Layout(_) => {}
         }
     }
 
@@ -86,7 +94,7 @@ impl SchemaFormTarget {
     ) {
         match self {
             Self::SyncTarget(id) => state.customize_sync_reducer(id),
-            Self::Extension(_) => {
+            Self::Extension(_) | Self::Layout(_) => {
                 if let Some(target) = editor_target {
                     state.open_in_editor(target);
                 }
@@ -95,32 +103,38 @@ impl SchemaFormTarget {
     }
 }
 
-/// Returns `true` if `needle` (already lowercased) matches any field key, label, description, or
-/// section title in `schema`.
+/// Returns `true` if `query` matches any field key, label, description, or section title in
+/// `schema`.
 #[must_use]
-pub fn schema_matches_search(schema: &[SettingFieldSchema], needle: &str) -> bool {
-    if needle.is_empty() {
+pub fn schema_matches_query(schema: &[SettingFieldSchema], query: &SearchQuery) -> bool {
+    if query.is_empty() {
         return true;
     }
-    schema
-        .iter()
-        .any(|field| field_matches_needle(field, needle))
+    schema.iter().any(|field| field_matches_query(field, query))
 }
 
-/// Returns `true` if `needle` (already lowercased) matches a single [`SettingFieldSchema`].
+/// Returns `true` if `query` matches a single [`SettingFieldSchema`].
+#[must_use]
+pub fn field_matches_query(field: &SettingFieldSchema, query: &SearchQuery) -> bool {
+    query.matches_fields(&[
+        &field.key,
+        &field.label,
+        field.description.as_deref().unwrap_or(""),
+        field.section.as_deref().unwrap_or(""),
+    ])
+}
+
+/// Returns `true` if `needle` matches any field key, label, description, or section title in
+/// `schema`.
+#[must_use]
+pub fn schema_matches_search(schema: &[SettingFieldSchema], needle: &str) -> bool {
+    schema_matches_query(schema, &SearchQuery::parse(needle))
+}
+
+/// Returns `true` if `needle` matches a single [`SettingFieldSchema`].
 #[must_use]
 pub fn field_matches_needle(field: &SettingFieldSchema, needle: &str) -> bool {
-    needle.is_empty()
-        || field.key.to_ascii_lowercase().contains(needle)
-        || field.label.to_ascii_lowercase().contains(needle)
-        || field
-            .description
-            .as_deref()
-            .is_some_and(|d| d.to_ascii_lowercase().contains(needle))
-        || field
-            .section
-            .as_deref()
-            .is_some_and(|s| s.to_ascii_lowercase().contains(needle))
+    field_matches_query(field, &SearchQuery::parse(needle))
 }
 
 /// Builds card-ready rows for `fields`, grouping named `section` fields in first-seen section

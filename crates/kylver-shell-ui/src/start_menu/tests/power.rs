@@ -100,7 +100,7 @@ fn assert_request(menu: &MenuPanel, action: SessionPowerAction, skip_confirm: bo
 
 #[test]
 fn power_route_shift_enter_bypasses_confirmation_and_plain_enter_confirms() {
-    let mut menu = MenuPanel::with_layout(LauncherLayout::StartMenu);
+    let mut menu = MenuPanel::default_visible();
     menu.panel.on_keyboard_enter();
 
     show_power(&mut menu);

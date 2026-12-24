@@ -26,6 +26,11 @@ pub const DEFAULT_DISPLAY_MAX_FALL_NITS: f32 = 400.0;
 pub const DEFAULT_DISPLAY_MIN_NITS: f32 = 0.0001;
 /// Default custom SDR EOTF power exponent.
 pub const DEFAULT_CUSTOM_GAMMA: f32 = 2.2;
+pub const DEFAULT_BT1886_MIN_LUM_NITS: f32 = 0.0;
+pub const DEFAULT_BT1886_MAX_LUM_NITS: f32 = 100.0;
+pub const BT1886_MIN_SPAN_NITS: f32 = 1e-4;
+pub const MIN_CALIBRATION_PEAK_NITS: f32 = MIN_SDR_WHITE_NITS;
+pub const MAX_CALIBRATION_DE2000: f32 = 100.0;
 
 /// Minimum allowed SDR diffuse white luminance (cd/m²).
 pub const MIN_SDR_WHITE_NITS: f32 = 50.0;
@@ -199,6 +204,10 @@ pub enum SdrEotfMode {
     Custom {
         /// Custom power exponent (`1.8..=2.8`).
         gamma: f32,
+    },
+    Bt1886 {
+        min_lum: f32,
+        max_lum: f32,
     },
 }
 
@@ -439,6 +448,20 @@ pub struct OutputHdrConfig {
     pub sdr_defaults: super::patches::SdrToHdrPatch,
     /// Output-level sparse overrides overlaid onto global `[defaults.hdr]`.
     pub hdr_defaults: super::patches::HdrContentPatch,
+    pub calibration_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calibration_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calibration_sdr_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calibration_ccss: Option<String>,
+    pub calibration_tetrahedral: bool,
+    pub calibration_peak_nits: ClearableF32,
+    pub calibration_min_nits: ClearableF32,
+    pub calibration_avg_de2000: ClearableF32,
+    pub calibration_max_de2000: ClearableF32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calibration_updated_at: Option<String>,
 }
 
 impl Default for OutputHdrConfig {
@@ -458,6 +481,16 @@ impl Default for OutputHdrConfig {
             force_hdr_capable: false,
             sdr_defaults: super::patches::SdrToHdrPatch::default(),
             hdr_defaults: super::patches::HdrContentPatch::default(),
+            calibration_enabled: false,
+            calibration_profile: None,
+            calibration_sdr_profile: None,
+            calibration_ccss: None,
+            calibration_tetrahedral: false,
+            calibration_peak_nits: ClearableF32::Auto,
+            calibration_min_nits: ClearableF32::Auto,
+            calibration_avg_de2000: ClearableF32::Auto,
+            calibration_max_de2000: ClearableF32::Auto,
+            calibration_updated_at: None,
         }
     }
 }

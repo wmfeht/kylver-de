@@ -2,6 +2,8 @@
 
 //! Headless end-to-end Wayland integration tests against the real Smithay compositor.
 
+mod common;
+
 use std::{
     collections::{HashMap, HashSet},
     fs::File,
@@ -12,9 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use kylver_compositor::{
-    BackendKind, CompositorConfig, HeadlessHandle, HeadlessWindowPose, spawn_headless,
-};
+use kylver_compositor::{HeadlessHandle, HeadlessWindowPose, spawn_headless};
 use kylver_core::{DEFAULT_OVERVIEW_LABEL_GAP, KeyChord, OutputId, Size, WindowId};
 use kylver_protocol::ipc::OutputSummary;
 use kylver_ssd::{DEFAULT_LABEL_HEIGHT, SsdEngine};

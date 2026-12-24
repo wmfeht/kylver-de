@@ -2,8 +2,11 @@
 
 //! Settings page snapshots and catalog entries.
 
-use kylver_luau::{KeybindCategory, validate_chord};
-use kylver_protocol::ipc::{InputDeviceSummary, NightLightSnapshot, OutputSummary, WindowSummary};
+use kylver_luau::{DefaultValue, FocusPolicy, KeybindCategory, SettingFieldSchema, validate_chord};
+use kylver_protocol::ipc::{
+    CalibrationPatchEncoding, InputDeviceSummary, NightLightSnapshot, OutputSummary, WindowSummary,
+};
+use kylver_services::calibration::{ArgyllToolStatus, CcssEntry, SensorProbeResult};
 use kylver_services::{
     AppInhibitor, BacklightStatus, BarLayoutConfig, DEFAULT_CHARGE_LIMIT_PERCENT, EditorTarget,
     IdleMonitorStatus, NetworkSnapshot, PowerSnapshot,
@@ -79,6 +82,12 @@ pub struct PinnedItemSummary {
     pub id: String,
     /// Human-readable label shown in Settings.
     pub label: String,
+    /// Enclosing folder ID when this item belongs to a pinned folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder_id: Option<String>,
+    /// Enclosing folder display name when this item belongs to a pinned folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder_name: Option<String>,
 }
 
 /// Summary of a discovered `.luau` window decoration pack.
@@ -92,6 +101,36 @@ pub struct DecorationPackSummary {
     pub is_custom: bool,
     /// Editor handoff target for opening this pack's `decoration.luau`.
     pub editor_target: EditorTarget,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LayoutPluginSummary {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub description: String,
+    pub icon: Option<String>,
+    pub focus_policy: FocusPolicy,
+    pub is_bundled: bool,
+    pub is_override: bool,
+    pub entry_file: String,
+    pub manifest_target: EditorTarget,
+    pub script_target: EditorTarget,
+    pub defaults: BTreeMap<String, DefaultValue>,
+    pub settings_schema: Vec<SettingFieldSchema>,
+}
+
+impl LayoutPluginSummary {
+    #[must_use]
+    pub fn default_json(&self, key: &str) -> Option<serde_json::Value> {
+        self.defaults.get(key).map(|value| match value {
+            DefaultValue::Bool(b) => serde_json::Value::Bool(*b),
+            DefaultValue::Int(i) => serde_json::Value::from(*i),
+            DefaultValue::Float(f) => serde_json::Number::from_f64(*f)
+                .map_or(serde_json::Value::Null, serde_json::Value::Number),
+            DefaultValue::String(s) => serde_json::Value::String(s.clone()),
+        })
+    }
 }
 
 /// Live `org.freedesktop.Notifications` daemon status returned by `kylver-shell`.
@@ -513,6 +552,82 @@ pub struct DisplaysSnapshot {
     pub ddc_brightness: BTreeMap<String, u32>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CalibrationProfileMetaSnapshot {
+    pub primaries_xy: Option<[[f32; 2]; 4]>,
+    pub white_point_xy: Option<[f32; 2]>,
+    pub peak_nits: Option<f32>,
+    pub min_nits: Option<f32>,
+    pub avg_de2000: Option<f32>,
+    pub max_de2000: Option<f32>,
+    pub ccss: Option<String>,
+    pub argyll_version: Option<String>,
+    pub patch_count: Option<u32>,
+    pub timestamp: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CalibrationLutSummarySnapshot {
+    pub profile: String,
+    pub path: String,
+    pub generation: u64,
+    pub lut_3d_size: usize,
+    pub shaper_1d_size: usize,
+    pub shaper_mode: String,
+    pub tetrahedral: bool,
+    pub output_is_encoded: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<CalibrationProfileMetaSnapshot>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CalibrationPatchSummarySnapshot {
+    pub session_id: u64,
+    pub revision: u64,
+    pub encoding: CalibrationPatchEncoding,
+    pub rgb: [f32; 3],
+    pub apply_calibration_lut: bool,
+    pub remaining_ms: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct OutputCalibrationStatusSnapshot {
+    pub output: String,
+    #[serde(default)]
+    pub hdr_enabled: bool,
+    #[serde(default)]
+    pub calibration_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_lut: Option<CalibrationLutSummarySnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_patch: Option<CalibrationPatchSummarySnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CalibrationPatchSetRequest {
+    pub output: String,
+    pub session_id: u64,
+    pub encoding: CalibrationPatchEncoding,
+    pub rgb: [f32; 3],
+    pub surround_rgb: [f32; 3],
+    pub window_area_fraction: f32,
+    pub apply_calibration_lut: bool,
+    pub ttl_secs: u32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CalibrationPreflightReport {
+    pub tools: ArgyllToolStatus,
+    pub sensor: SensorProbeResult,
+    #[serde(default)]
+    pub ccss_entries: Vec<CcssEntry>,
+    #[serde(default)]
+    pub hdr_enabled: bool,
+}
+
 /// Complete HDR defaults, per-output calibration, capture policy, saved rules, open windows,
 /// and built-in presets surfaced on the Displays & Color page.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -544,6 +659,10 @@ pub struct HdrSettingsSnapshot {
     /// Whether the live compositor answered `HdrCommand::Status`.
     #[serde(default)]
     pub loaded: bool,
+    #[serde(default)]
+    pub calibration_status: BTreeMap<String, OutputCalibrationStatusSnapshot>,
+    #[serde(skip)]
+    pub calibration_wizard: crate::pages::displays::hdr_calibration::CalibrationWizardState,
 }
 
 impl Default for HdrSettingsSnapshot {
@@ -558,6 +677,8 @@ impl Default for HdrSettingsSnapshot {
             window_profiles: BTreeMap::new(),
             presets: builtin_hdr_presets(),
             loaded: false,
+            calibration_status: BTreeMap::new(),
+            calibration_wizard: Default::default(),
         }
     }
 }

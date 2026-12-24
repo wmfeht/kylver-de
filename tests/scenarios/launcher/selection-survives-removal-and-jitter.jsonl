@@ -1,4 +1,4 @@
-{"version":1,"scenario":"selection-survives-removal-and-jitter","host":"offline","fixture":"rich","view":{"kind":"launcher"},"variants":[{"id":"list","launcher_pins":"list"},{"id":"grid","launcher_pins":"grid"}]}
+{"version":1,"scenario":"selection-survives-removal-and-jitter","host":"offline","fixture":"rich","view":{"kind":"launcher"},"variants":[{"id":"list","launcher_pins":"list"}]}
 {"expect":{"focus":{"key":"startmenu-query","window_focused":true,"exclusive":true}},"message":"launcher starts with exclusive search focus"}
 {"key":{"text":"fjord"}}
 {"remember":{"control":{"key":"startmenu-row-0","within":{"surface":"launcher"}}},"as":"first_row"}

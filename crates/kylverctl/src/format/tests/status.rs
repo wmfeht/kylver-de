@@ -318,6 +318,10 @@ fn check_layout_and_settings(empty_ok: &ControlResponse) {
 
 fn check_shell_actions(empty_ok: &ControlResponse) {
     assert_eq!(
+        format_response(&ControlRequest::LayoutReload, empty_ok, false).expect("layout reload"),
+        "Layouts reloaded"
+    );
+    assert_eq!(
         format_response(&ControlRequest::WorkflowReload, empty_ok, false).expect("workflow reload"),
         "Workflows reloaded"
     );

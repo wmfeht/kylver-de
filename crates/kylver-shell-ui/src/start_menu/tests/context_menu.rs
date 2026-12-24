@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 
 use super::*;
-use kylver_services::PinnedLayout;
 
 fn open_btop(state: &mut StartMenuState, at: PointerPress) {
     state.open_context_menu(
@@ -30,7 +29,7 @@ fn assert_pin_change(reply: &serde_json::Value, pinned: bool) {
 
 #[test]
 fn context_menu_and_commands_dispatch_pin_and_unpin_actions() {
-    let mut menu = MenuPanel::with_layout(LauncherLayout::StartMenu);
+    let mut menu = MenuPanel::default_visible();
 
     // Right-click opens context menu on an unpinned app in Browse Apps, then pinning emits PinItem.
     menu.update(|s| {
@@ -72,7 +71,7 @@ fn context_menu_and_commands_dispatch_pin_and_unpin_actions() {
 
 #[test]
 fn context_menu_click_dispatches_pin_and_unpin_via_rune_pointer_events() {
-    let mut menu = MenuPanel::with_layout(LauncherLayout::StartMenu);
+    let mut menu = MenuPanel::default_visible();
 
     // Open context menu on unpinned `apps.btop` in Browse Apps, render it, locate `ctx-pin`,
     // and click it.
@@ -104,7 +103,7 @@ fn context_menu_click_dispatches_pin_and_unpin_via_rune_pointer_events() {
 
 #[test]
 fn pinned_tile_context_menu_closes_on_pin_and_unpin_mutations() {
-    let mut menu = MenuPanel::with_layout(LauncherLayout::StartMenu);
+    let mut menu = MenuPanel::default_visible();
 
     // Open context menu on pinned tile 0 ("apps.foot") and confirm it lays out `ctx-unpin`.
     menu.update(open_pinned_foot);
@@ -323,17 +322,8 @@ fn check_pin_changes(state: &mut StartMenuState, snap: &mut ShellSnapshot) {
 }
 
 fn check_layout_and_visibility(state: &mut StartMenuState, snap: &mut ShellSnapshot) {
-    // Switching pinned layout or hiding via `apply_context` closes the context menu.
+    // Hiding via `apply_context` closes an open context menu.
     state.return_home(None);
-    open_pinned_foot(state);
-    snap.config.launcher.pinned_layout = PinnedLayout::Tiles;
-    snap.slices.bump(ServiceSlice::Config);
-    assert!(state.apply_context(&context(snap.clone(), true)));
-    assert!(
-        state.context_menu.is_none(),
-        "changing pinned_layout must close a positioned context menu"
-    );
-
     open_pinned_foot(state);
     assert!(state.apply_context(&context(snap.clone(), false)));
     assert!(

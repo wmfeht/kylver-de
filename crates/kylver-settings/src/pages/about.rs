@@ -17,53 +17,132 @@ use crate::controls::{
     section_heading,
 };
 use crate::host::{ExtensionHealth, ReloadAllReport, ReloadStatus, ResetGroup};
+use crate::search::{SearchMeta, SearchQuery};
 use crate::state::SettingsState;
 
 /// Searchable keywords for global settings search across the About & Diagnostics page.
 pub const SEARCH_KEYWORDS: &str = "about diagnostics version kylver smithay vulkan wgpu rune memfd luau extensions active configured unavailable disabled errors paths theme.toml themes shell.toml input.toml keybinds.toml layouts.toml pins.toml hdr.toml workflows layouts decorations shortcut kylverctl reload all retry reset defaults maintenance";
 
-/// Returns `true` if `needle` (already lowercased) matches any entry on this page.
-#[must_use]
-pub fn matches_search(state: &SettingsState, needle: &str) -> bool {
-    if needle.is_empty() || SEARCH_KEYWORDS.contains(needle) {
-        return true;
-    }
-    let version = env!("CARGO_PKG_VERSION");
-    if version.contains(needle) {
-        return true;
-    }
-    config_paths(state)
-        .any(|(_, _, _, path, _)| path.to_string_lossy().to_ascii_lowercase().contains(needle))
+const IDENTITY_META: SearchMeta = SearchMeta::new(
+    "about-identity-card",
+    "Kylver \u{00B7} Desktop Settings",
+    "kylver-de \u{00B7} Smithay \u{00B7} Vulkan/wgpu \u{00B7} Rune memfd Bridge \u{00B7} Luau VM",
+    concat!(
+        "about kylver desktop settings version ",
+        env!("CARGO_PKG_VERSION"),
+        " smithay vulkan wgpu rune memfd bridge luau vm"
+    ),
+);
+const EXT_DIAG_DEFAULT_DESC: &str =
+    "Live health summary across all discovered bundled and user shell extensions.";
+const EXT_DIAG_UNAVAILABLE_DESC: &str = "Shell IPC is unavailable; showing widgets from bar configuration instead of running extensions.";
+const EXT_DIAG_META: SearchMeta = SearchMeta::new(
+    "about-extension-health",
+    "Installed Luau extensions",
+    EXT_DIAG_DEFAULT_DESC,
+    "extension diagnostics active configured unavailable disabled errors health",
+);
+const RUNTIME_DIAG_META: SearchMeta = SearchMeta::new(
+    "about-runtime-services",
+    "Desktop services",
+    "Connection state for the kylver compositor IPC and org.freedesktop.Notifications daemon.",
+    "runtime diagnostics compositor ipc notification daemon dbus status active offline standby dnd",
+);
+const CONFIG_PATHS_META: SearchMeta = SearchMeta::new(
+    "about-config-paths",
+    "Configuration paths",
+    "Config files and directories with editor handoff.",
+    "configuration paths config files directories open editor",
+);
+const SHORTCUTS_META: SearchMeta = SearchMeta::new(
+    "about-open-shortcuts",
+    "Open Settings shortcut",
+    "Press Ctrl+, in the Start Menu, Mod+, anywhere on the desktop, or run `kylverctl settings [page]`.",
+    "shortcuts open settings ctrl comma mod comma kylverctl cli",
+);
+const RELOAD_ALL_META: SearchMeta = SearchMeta::new(
+    "about-reload-all",
+    "Reload desktop configuration",
+    "Reload compositor, shell, workflows, input.toml, and theme.toml.",
+    "maintenance reload all retry theme shell input.toml keybinds extensions decorations workflows unreachable failed",
+);
+const RESET_DEFAULTS_META: SearchMeta = SearchMeta::new(
+    "about-reset-defaults",
+    "Reset settings to defaults",
+    "Choose which setting groups to restore (theme overrides, shell.toml, keybinds.toml, or layouts.toml). Existing files are backed up first.",
+    "maintenance reset defaults factory restore confirm cancel backup",
+);
+
+fn ext_diag_meta(counts: &ExtensionHealthCounts) -> SearchMeta {
+    let description = if counts.configured > 0 {
+        EXT_DIAG_UNAVAILABLE_DESC
+    } else {
+        EXT_DIAG_DEFAULT_DESC
+    };
+    SearchMeta::new(
+        EXT_DIAG_META.id,
+        EXT_DIAG_META.label,
+        description,
+        EXT_DIAG_META.aliases,
+    )
 }
 
-/// Builds all visible About & Diagnostics page sections filtered by `state.search_query`.
+#[must_use]
+pub fn matches_search(state: &SettingsState, needle: &str) -> bool {
+    matches_query(state, &SearchQuery::parse(needle))
+}
+
+#[must_use]
+pub fn matches_query(state: &SettingsState, query: &SearchQuery) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+    let ext_meta = ext_diag_meta(&ExtensionHealthCounts::from_extensions(&state.extensions));
+    if [
+        IDENTITY_META,
+        ext_meta,
+        RUNTIME_DIAG_META,
+        SHORTCUTS_META,
+        RELOAD_ALL_META,
+        RESET_DEFAULTS_META,
+    ]
+    .iter()
+    .any(|meta| meta.matches(query))
+    {
+        return true;
+    }
+    config_paths(state).any(|(_, label, desc, path, _)| {
+        let path_str = path.to_string_lossy();
+        CONFIG_PATHS_META.matches_with(query, &[label, desc, path_str.as_ref()])
+    })
+}
+
 #[must_use]
 pub fn build(state: &SettingsState) -> Vec<El> {
     let look = &state.look;
-    let needle = state.search_query.text.trim().to_ascii_lowercase();
-    let matches = |keywords: &str| needle.is_empty() || keywords.contains(&needle);
+    let query = SearchQuery::parse(&state.search_query.text);
 
     let mut out = Vec::new();
     let mut first = true;
 
-    if let Some(card) = identity_card(look, &matches) {
+    if let Some(card) = identity_card(look, &query) {
         out.push(card);
         first = false;
     }
 
-    if let Some(card) = diagnostics_section(state, look, &matches) {
+    if let Some(card) = diagnostics_section(state, look, &query) {
         out.push(section_heading(look, "EXTENSION DIAGNOSTICS", first));
         first = false;
         out.push(card);
     }
 
-    if let Some(card) = config_paths_section(state, look, &needle, &matches) {
+    if let Some(card) = config_paths_section(state, look, &query) {
         out.push(section_heading(look, "CONFIGURATION PATHS", first));
         first = false;
         out.push(card);
     }
 
-    if let Some(card) = maintenance_section(state, look, &matches) {
+    if let Some(card) = maintenance_section(state, look, &query) {
         out.push(section_heading(look, "MAINTENANCE", first));
         out.push(card);
     }
@@ -71,14 +150,11 @@ pub fn build(state: &SettingsState) -> Vec<El> {
     out
 }
 
-fn identity_card(look: &KylverLook, matches: &impl Fn(&str) -> bool) -> Option<El> {
-    let version = env!("CARGO_PKG_VERSION");
-    let keywords = format!(
-        "about kylver desktop settings version {version} smithay vulkan wgpu rune memfd bridge luau vm"
-    );
-    if !matches(&keywords) {
+fn identity_card(look: &KylverLook, query: &SearchQuery) -> Option<El> {
+    if !IDENTITY_META.matches(query) {
         return None;
     }
+    let version = env!("CARGO_PKG_VERSION");
 
     let kit = &look.kit;
     let c = &kit.c;
@@ -136,18 +212,16 @@ fn identity_card(look: &KylverLook, matches: &impl Fn(&str) -> bool) -> Option<E
 fn diagnostics_section(
     state: &SettingsState,
     look: &KylverLook,
-    matches: &impl Fn(&str) -> bool,
+    query: &SearchQuery,
 ) -> Option<El> {
     let mut rows = Vec::new();
+    let counts = ExtensionHealthCounts::from_extensions(&state.extensions);
+    let ext_meta = ext_diag_meta(&counts);
 
-    if matches(
-        "extension diagnostics installed luau active configured unavailable disabled errors health",
-    ) {
-        rows.push(Some(extension_health_row(state)));
+    if ext_meta.matches(query) {
+        rows.push(Some(extension_health_row(look, &counts, ext_meta)));
     }
-    if matches(
-        "runtime diagnostics compositor ipc notification daemon dbus status active offline standby dnd",
-    ) {
+    if RUNTIME_DIAG_META.matches(query) {
         rows.push(Some(runtime_services_row(state)));
     }
     group_card(look, rows)
@@ -176,24 +250,8 @@ impl ExtensionHealthCounts {
     }
 }
 
-fn extension_health_row(state: &SettingsState) -> El {
-    let look = &state.look;
-    let counts = ExtensionHealthCounts::from_extensions(&state.extensions);
-    let description = if counts.configured > 0 {
-        "Shell IPC is unavailable; showing widgets from bar configuration instead of running extensions."
-    } else {
-        "Live health summary across all discovered bundled and user shell extensions."
-    };
-
-    option_row(
-        look,
-        RowSpec::new(
-            "about-extension-health",
-            "Installed Luau extensions",
-            description,
-        ),
-        extension_health_pills(look, &counts),
-    )
+fn extension_health_row(look: &KylverLook, counts: &ExtensionHealthCounts, meta: SearchMeta) -> El {
+    option_row(look, meta.row_spec(), extension_health_pills(look, counts))
 }
 
 fn extension_health_pills(look: &KylverLook, counts: &ExtensionHealthCounts) -> El {
@@ -273,15 +331,7 @@ fn runtime_services_row(state: &SettingsState) -> El {
     }
     pills = pills.child(badge_pill(look, notif_label, notif_tone));
 
-    option_row(
-        look,
-        RowSpec::new(
-            "about-runtime-services",
-            "Desktop services",
-            "Connection state for the kylver compositor IPC and org.freedesktop.Notifications daemon.",
-        ),
-        pills,
-    )
+    option_row(look, RUNTIME_DIAG_META.row_spec(), pills)
 }
 
 type ConfigPath<'a> = (&'static str, &'static str, &'static str, &'a Path, bool);
@@ -379,23 +429,18 @@ fn luau_paths(state: &SettingsState) -> [ConfigPath<'_>; 4] {
 fn config_paths_section(
     state: &SettingsState,
     look: &KylverLook,
-    needle: &str,
-    matches: &impl Fn(&str) -> bool,
+    query: &SearchQuery,
 ) -> Option<El> {
     let mut rows = Vec::new();
     for entry @ (_, label, desc, path, _) in config_paths(state) {
         let path_str = path.display().to_string();
-        let row_matches = matches("configuration paths config files directories open editor")
-            || [label, desc, &path_str]
-                .into_iter()
-                .any(|value| value.to_ascii_lowercase().contains(needle));
-        if !row_matches {
+        if !CONFIG_PATHS_META.matches_with(query, &[label, desc, &path_str]) {
             continue;
         }
 
         rows.push(Some(config_path_row(look, entry, &path_str)));
     }
-    if matches("shortcuts open settings ctrl comma mod comma kylverctl cli") {
+    if SHORTCUTS_META.matches(query) {
         rows.push(Some(shortcuts_row(look)));
     }
     group_card(look, rows)
@@ -438,27 +483,17 @@ fn shortcuts_row(look: &KylverLook) -> El {
         .child(keycap_pill(look, "Ctrl ,"))
         .child(keycap_pill(look, "Mod ,"));
 
-    option_row(
-        look,
-        RowSpec::new(
-            "about-open-shortcuts",
-            "Open Settings shortcut",
-            "Press Ctrl+, in the Start Menu, Mod+, anywhere on the desktop, or run `kylverctl settings [page]`.",
-        ),
-        pills,
-    )
+    option_row(look, SHORTCUTS_META.row_spec(), pills)
 }
 
 fn maintenance_section(
     state: &SettingsState,
     look: &KylverLook,
-    matches: &impl Fn(&str) -> bool,
+    query: &SearchQuery,
 ) -> Option<El> {
     let mut rows = Vec::new();
 
-    if matches(
-        "maintenance reload all retry theme shell input.toml keybinds extensions decorations workflows unreachable failed",
-    ) {
+    if RELOAD_ALL_META.matches(query) {
         rows.push(Some(reload_row(look)));
         if let Some(report) = &state.last_reload_report
             && report.has_failures()
@@ -466,7 +501,7 @@ fn maintenance_section(
             rows.push(Some(reload_status_row(look, report)));
         }
     }
-    if matches("maintenance reset defaults factory restore confirm cancel layouts backup") {
+    if RESET_DEFAULTS_META.matches(query) {
         rows.push(Some(reset_row(look)));
     }
     group_card(look, rows)
@@ -482,15 +517,7 @@ fn reload_row(look: &KylverLook) -> El {
         false,
         |s, _| s.reload_all(),
     );
-    option_row(
-        look,
-        RowSpec::new(
-            "about-reload-all",
-            "Reload desktop configuration",
-            "Reload compositor, shell, workflows, input.toml, and theme.toml.",
-        ),
-        reload_btn,
-    )
+    option_row(look, RELOAD_ALL_META.row_spec(), reload_btn)
 }
 
 fn reload_status_row(look: &KylverLook, report: &ReloadAllReport) -> El {
@@ -557,15 +584,7 @@ fn reset_row(look: &KylverLook) -> El {
         false,
         |s, _| s.arm_reset_all(),
     );
-    option_row(
-        look,
-        RowSpec::new(
-            "about-reset-defaults",
-            "Reset settings to defaults",
-            "Choose which setting groups to restore (theme overrides, shell.toml, keybinds.toml, or layouts.toml). Existing files are backed up first.",
-        ),
-        trigger,
-    )
+    option_row(look, RESET_DEFAULTS_META.row_spec(), trigger)
 }
 
 pub(crate) fn reset_confirmation_modal(state: &SettingsState, look: &KylverLook) -> El {

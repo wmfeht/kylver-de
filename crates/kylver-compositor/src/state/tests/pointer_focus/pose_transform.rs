@@ -12,7 +12,9 @@ use wayland_client::{
         wl_subcompositor, wl_subsurface, wl_surface, wl_touch,
     },
 };
-use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+use wayland_protocols::xdg::shell::client::{
+    xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base,
+};
 
 const POSE_TEST_MANIFEST: &str = r#"
 id = "kylver.test_pose"
@@ -35,9 +37,14 @@ function TestPose.init_workspace(_ctx)
 		width = 400,
 		height = 300,
 		scale = 0.35,
+		scale_x = 1.0,
+		scale_y = 1.0,
 		anchor_x = 0.5,
 		anchor_y = 0.5,
 		rotation = 0.0,
+		rotate_x = 0.0,
+		rotate_y = 0.0,
+		perspective = 0.0,
 		decorations = "none",
 	}
 end
@@ -51,9 +58,14 @@ function TestPose.on_command(state, command, args, _ctx)
 	if type(args.width) == "number" then state.width = args.width end
 	if type(args.height) == "number" then state.height = args.height end
 	if type(args.scale) == "number" then state.scale = args.scale end
+	if type(args.scale_x) == "number" then state.scale_x = args.scale_x end
+	if type(args.scale_y) == "number" then state.scale_y = args.scale_y end
 	if type(args.anchor_x) == "number" then state.anchor_x = args.anchor_x end
 	if type(args.anchor_y) == "number" then state.anchor_y = args.anchor_y end
 	if type(args.rotation) == "number" then state.rotation = args.rotation end
+	if type(args.rotate_x) == "number" then state.rotate_x = args.rotate_x end
+	if type(args.rotate_y) == "number" then state.rotate_y = args.rotate_y end
+	if type(args.perspective) == "number" then state.perspective = args.perspective end
 	if type(args.decorations) == "string" then state.decorations = args.decorations end
 	return state, { handled = true }
 end
@@ -65,8 +77,13 @@ function TestPose.compute(ctx, state)
 		poses[win.id] = {
 			rect = { x = s.x, y = s.y, width = s.width, height = s.height },
 			scale = s.scale,
+			scale_x = s.scale_x,
+			scale_y = s.scale_y,
 			anchor = { x = s.anchor_x, y = s.anchor_y },
 			rotation = s.rotation,
+			rotate_x = s.rotate_x,
+			rotate_y = s.rotate_y,
+			perspective = s.perspective,
 			z_index = 10,
 			opacity = 1.0,
 			decorations = s.decorations,
@@ -161,6 +178,8 @@ wayland_client::delegate_noop!(PoseClient: ignore wl_surface::WlSurface);
 wayland_client::delegate_noop!(PoseClient: ignore wl_subcompositor::WlSubcompositor);
 wayland_client::delegate_noop!(PoseClient: ignore wl_subsurface::WlSubsurface);
 wayland_client::delegate_noop!(PoseClient: ignore xdg_toplevel::XdgToplevel);
+wayland_client::delegate_noop!(PoseClient: ignore xdg_popup::XdgPopup);
+wayland_client::delegate_noop!(PoseClient: ignore xdg_positioner::XdgPositioner);
 wayland_client::delegate_noop!(PoseClient: ignore wl_seat::WlSeat);
 dispatch_event!(PoseClient, xdg_wm_base::XdgWmBase, |_, wm, event, _| pong(
     wm, event
@@ -480,4 +499,222 @@ fn scaled_window_with_geo_offset_and_ssd_insets_inverse_transforms_coords() {
         (content_x + 10.0, content_y + 12.0),
         "scaled window with SSD insets and geo_offset",
     );
+}
+
+fn attach_test_subsurface(
+    fix: &mut PoseFixture,
+    name: &std::ffi::CStr,
+    position: (i32, i32),
+    size: (i32, i32),
+) -> (wl_subsurface::WlSubsurface, wl_surface::WlSurface) {
+    let qh = fix.client.handle();
+    let sub_surface = fix
+        .client
+        .data
+        .globals
+        .compositor
+        .as_ref()
+        .expect("wl_compositor")
+        .create_surface(&qh, ());
+    let sub = fix
+        .client
+        .data
+        .subcompositor
+        .as_ref()
+        .expect("wl_subcompositor")
+        .get_subsurface(&sub_surface, &fix.window.surface, &qh, ());
+    sub.set_desync();
+    sub.set_position(position.0, position.1);
+    let (_sub_pool, sub_buf) = fix.client.data.globals.buffer(&qh, name, size);
+    sub_surface.attach(Some(&sub_buf), 0, 0);
+    sub_surface.commit();
+    fix.window.surface.commit();
+    fix.pump();
+    (sub, sub_surface)
+}
+
+#[test]
+fn perspective_3d_and_non_uniform_scale_inverse_project_pointer_and_subsurface() {
+    let mut fix = PoseFixture::new("kylver-pose-3d-test");
+    let (_sub, sub_surface) =
+        attach_test_subsurface(&mut fix, c"pose-3d-sub", (160, 90), (120, 80));
+
+    let mut args = BTreeMap::new();
+    args.insert("x".to_owned(), LayoutValue::Float(220.0));
+    args.insert("y".to_owned(), LayoutValue::Float(140.0));
+    args.insert("scale".to_owned(), LayoutValue::Float(1.0));
+    args.insert("scale_x".to_owned(), LayoutValue::Float(1.2));
+    args.insert("scale_y".to_owned(), LayoutValue::Float(0.8));
+    args.insert("anchor_x".to_owned(), LayoutValue::Float(0.5));
+    args.insert("anchor_y".to_owned(), LayoutValue::Float(0.5));
+    args.insert("rotation".to_owned(), LayoutValue::Float(0.12));
+    args.insert("rotate_x".to_owned(), LayoutValue::Float(-0.22));
+    args.insert("rotate_y".to_owned(), LayoutValue::Float(0.38));
+    args.insert("perspective".to_owned(), LayoutValue::Float(850.0));
+    fix.set_pose(args);
+    let pose = fix.pose();
+
+    let (rx, ry) = pose.project_point(50.0, 210.0).expect("projected root");
+    fix.state
+        .apply_pointer_motion((f64::from(rx), f64::from(ry)).into(), 10);
+    fix.pump();
+    assert_eq!(
+        fix.client.data.pointer_surface.as_ref(),
+        Some(&fix.window.surface.id())
+    );
+    assert_point_close(
+        fix.client.data.pointer_local.expect("3d root local"),
+        (50.0, 210.0),
+        "3D perspective root surface",
+    );
+
+    let (sx, sy) = pose.project_point(210.0, 125.0).expect("projected sub");
+    fix.state
+        .apply_pointer_motion((f64::from(sx), f64::from(sy)).into(), 20);
+    fix.pump();
+    assert_eq!(
+        fix.client.data.pointer_surface.as_ref(),
+        Some(&sub_surface.id()),
+        "3D ray-plane hit-test must hit the subsurface"
+    );
+    assert_point_close(
+        fix.client.data.pointer_local.expect("3d sub local"),
+        (50.0, 35.0),
+        "3D perspective subsurface local coord",
+    );
+
+    let (ox, oy) = pose.project_point(-15.0, 150.0).expect("projected outside");
+    assert!(
+        fix.state
+            .surface_under_point((f64::from(ox), f64::from(oy)).into())
+            .is_none(),
+        "point outside tilted quad must miss"
+    );
+}
+
+#[test]
+fn edge_on_3d_pose_rejects_pointer_hit_testing() {
+    let mut fix = PoseFixture::new("kylver-pose-edge-on-test");
+    let mut args = BTreeMap::new();
+    args.insert("scale".to_owned(), LayoutValue::Float(1.0));
+    args.insert(
+        "rotate_y".to_owned(),
+        LayoutValue::Float(std::f32::consts::FRAC_PI_2.into()),
+    );
+    args.insert("perspective".to_owned(), LayoutValue::Float(800.0));
+    fix.set_pose(args);
+
+    assert!(
+        fix.state
+            .surface_under_point((300.0, 250.0).into())
+            .is_none()
+    );
+}
+
+#[test]
+fn near_plane_crossing_3d_pose_rejects_pointer_hit_testing() {
+    let mut fix = PoseFixture::new("kylver-pose-near-plane-test");
+    let mut args = BTreeMap::new();
+    args.insert("x".to_owned(), LayoutValue::Float(100.0));
+    args.insert("y".to_owned(), LayoutValue::Float(100.0));
+    args.insert("width".to_owned(), LayoutValue::Float(600.0));
+    args.insert("height".to_owned(), LayoutValue::Float(300.0));
+    args.insert("scale".to_owned(), LayoutValue::Float(1.0));
+    args.insert("rotate_y".to_owned(), LayoutValue::Float(1.1));
+    args.insert("perspective".to_owned(), LayoutValue::Float(200.0));
+    fix.set_pose(args);
+    let pose = fix.pose();
+    assert_eq!(pose.projected_corners(), None);
+    // Anchor center (400, 250) has w = 1.0, yet rendering skips the whole window.
+    assert!(
+        fix.state
+            .surface_under_point((400.0, 250.0).into())
+            .is_none()
+    );
+}
+
+fn attach_test_popup(
+    fix: &mut PoseFixture,
+    size: (i32, i32),
+) -> (
+    wl_surface::WlSurface,
+    xdg_surface::XdgSurface,
+    xdg_positioner::XdgPositioner,
+    xdg_popup::XdgPopup,
+    wl_shm_pool::WlShmPool,
+    wl_buffer::WlBuffer,
+) {
+    let qh = fix.client.handle();
+    let popup_surface = fix
+        .client
+        .data
+        .globals
+        .compositor
+        .as_ref()
+        .expect("wl_compositor")
+        .create_surface(&qh, ());
+    let wm_base = fix.client.data.globals.wm_base();
+    let popup_xdg = wm_base.get_xdg_surface(&popup_surface, &qh, ());
+    let positioner = wm_base.create_positioner(&qh, ());
+    positioner.set_size(size.0, size.1);
+    positioner.set_anchor_rect(0, 0, 10, 10);
+    let popup = popup_xdg.get_popup(Some(&fix.window.xdg), &positioner, &qh, ());
+    popup_surface.commit();
+    fix.pump();
+    let (pool, buffer) = fix.client.data.globals.buffer(&qh, c"pose-popup", size);
+    popup_surface.attach(Some(&buffer), 0, 0);
+    popup_surface.damage_buffer(0, 0, size.0, size.1);
+    popup_surface.commit();
+    fix.pump();
+    (popup_surface, popup_xdg, positioner, popup, pool, buffer)
+}
+
+#[test]
+fn degenerate_and_near_plane_3d_poses_reject_popup_hit_testing() {
+    let mut fix = PoseFixture::new("kylver-pose-popup-reject-test");
+    let (popup_surface, _popup_xdg, _positioner, _popup, _pool, _buffer) =
+        attach_test_popup(&mut fix, (120, 80));
+
+    let mut tilted = BTreeMap::new();
+    tilted.insert("x".to_owned(), LayoutValue::Float(100.0));
+    tilted.insert("y".to_owned(), LayoutValue::Float(100.0));
+    tilted.insert("width".to_owned(), LayoutValue::Float(600.0));
+    tilted.insert("height".to_owned(), LayoutValue::Float(300.0));
+    tilted.insert("scale".to_owned(), LayoutValue::Float(1.0));
+    tilted.insert("rotate_y".to_owned(), LayoutValue::Float(0.25));
+    tilted.insert("perspective".to_owned(), LayoutValue::Float(800.0));
+    fix.set_pose(tilted);
+    let (px, py) = fix
+        .pose()
+        .project_point(0.0, 0.0)
+        .expect("valid popup anchor");
+    fix.state
+        .apply_pointer_motion((f64::from(px) + 10.0, f64::from(py) + 10.0).into(), 10);
+    fix.pump();
+    assert_eq!(
+        fix.client.data.pointer_surface.as_ref(),
+        Some(&popup_surface.id()),
+        "popup on valid 3D pose must be hittable"
+    );
+
+    let rejected = [
+        ("near-plane", 1.1_f32, 200.0_f32),
+        ("edge-on", std::f32::consts::FRAC_PI_2, 800.0_f32),
+    ];
+    for (label, rotate_y, perspective) in rejected {
+        let mut pose_args = BTreeMap::new();
+        pose_args.insert("rotate_y".to_owned(), LayoutValue::Float(rotate_y.into()));
+        pose_args.insert(
+            "perspective".to_owned(),
+            LayoutValue::Float(perspective.into()),
+        );
+        fix.set_pose(pose_args);
+        assert_eq!(fix.pose().projected_corners(), None);
+        for pt in [(110.0, 110.0), (410.0, 260.0)] {
+            assert!(
+                fix.state.surface_under_point(pt.into()).is_none(),
+                "popup hit-test must reject {label} parent pose at {pt:?}"
+            );
+        }
+    }
 }

@@ -219,6 +219,16 @@ impl PhysicalRect {
         self.inflate(0, max_width, max_height)
     }
 
+    /// Returns the intersection of `self` and `other`, or `None` when empty.
+    #[must_use]
+    pub(super) fn intersect(self, other: Self) -> Option<Self> {
+        let x0 = self.x.max(other.x);
+        let y0 = self.y.max(other.y);
+        let x1 = self.right().min(other.right());
+        let y1 = self.bottom().min(other.bottom());
+        (x1 > x0 && y1 > y0).then(|| Self::from_edges([x0, y0], [x1, y1]))
+    }
+
     /// Returns `true` when `self` and `other` share at least one physical pixel.
     #[must_use]
     pub const fn intersects(self, other: Self) -> bool {
@@ -424,12 +434,10 @@ pub(super) fn drawable_rect(rect: &Rect) -> bool {
 
 fn pose_is_drawable(pose: &WindowPose, opacity_override: Option<f32>) -> bool {
     let opacity = opacity_override.unwrap_or(pose.opacity);
-    let transform = [pose.anchor.x, pose.anchor.y, pose.scale, pose.rotation];
     drawable_rect(&pose.rect)
-        && transform.iter().all(|v| v.is_finite())
         && opacity.is_finite()
-        && pose.scale > f32::EPSILON
         && opacity > 0.0
+        && pose.projected_corners().is_some()
 }
 
 impl SsdDrawItem<'_> {
@@ -448,6 +456,7 @@ impl SceneItem<'_> {
                 phys_rect: [_, _, width, height],
                 ..
             } => *width != 0 && *height != 0,
+            Self::SetScreenClip(_) => false,
         }
     }
 }
@@ -456,6 +465,7 @@ impl SceneItem<'_> {
 pub(super) struct PassGeometry {
     pub(super) basis: OutputNdcBasis,
     pub(super) size: PhysicalSize,
+    pub(super) transform: OutputTransform,
     pub(super) scissors: Option<Vec<PhysicalRect>>,
 }
 
@@ -472,8 +482,31 @@ impl PassGeometry {
         Self {
             basis,
             size,
+            transform: frame.output_transform,
             scissors,
         }
+    }
+
+    pub(super) fn logical_rect_to_physical(&self, rect: Rect) -> Option<PhysicalRect> {
+        if self.size.is_empty() || !drawable_rect(&rect) {
+            return None;
+        }
+        let pw = self.size.width as f32;
+        let ph = self.size.height as f32;
+        let p0 = self.basis.project_logical_point(rect.x, rect.y);
+        let p1 = self
+            .basis
+            .project_logical_point(rect.x + rect.width, rect.y + rect.height);
+        let to_px =
+            |ndc: [f32; 2]| -> [f32; 2] { [(ndc[0] + 1.0) * 0.5 * pw, (1.0 - ndc[1]) * 0.5 * ph] };
+        let a = to_px(p0);
+        let b = to_px(p1);
+        let x0 = a[0].min(b[0]).round().clamp(0.0, pw) as u32;
+        let y0 = a[1].min(b[1]).round().clamp(0.0, ph) as u32;
+        let x1 = a[0].max(b[0]).round().clamp(0.0, pw) as u32;
+        let y1 = a[1].max(b[1]).round().clamp(0.0, ph) as u32;
+        let phys = PhysicalRect::from_edges([x0, y0], [x1, y1]);
+        (!phys.is_empty()).then_some(phys)
     }
 
     pub(super) fn clear_scissors(&self, op: SceneLoadOp) -> bool {
@@ -489,6 +522,7 @@ impl PassGeometry {
                 let [x, y, width, height] = *phys_rect;
                 return self.size.clamp(PhysicalRect::new(x, y, width, height));
             }
+            SceneItem::SetScreenClip(_) => return None,
         };
         self.pose_bounds(pose)
     }
@@ -497,17 +531,9 @@ impl PassGeometry {
         if self.size.is_empty() {
             return None;
         }
-        let anchor_x = pose.rect.width * pose.anchor.x;
-        let anchor_y = pose.rect.height * pose.anchor.y;
-        let (sin_r, cos_r) = pose.rotation.sin_cos();
+        let corners = pose.projected_corners()?;
         let mut bounds = ProjectedBounds::empty();
-        for (ux, uy) in [(0.0_f32, 0.0_f32), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
-            let rel_x = (ux * pose.rect.width - anchor_x) * pose.scale;
-            let rel_y = (uy * pose.rect.height - anchor_y) * pose.scale;
-            let rot_x = rel_x * cos_r - rel_y * sin_r;
-            let rot_y = rel_x * sin_r + rel_y * cos_r;
-            let logical_x = pose.rect.x + anchor_x + rot_x;
-            let logical_y = pose.rect.y + anchor_y + rot_y;
+        for (logical_x, logical_y) in corners {
             let ndc = self.basis.project_logical_point(logical_x, logical_y);
             let px = (ndc[0] + 1.0) * 0.5 * self.size.width as f32;
             let py = (1.0 - ndc[1]) * 0.5 * self.size.height as f32;

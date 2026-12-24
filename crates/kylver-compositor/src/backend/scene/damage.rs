@@ -4,7 +4,7 @@
 
 use std::hash::{Hash as _, Hasher as _};
 
-use kylver_core::Rect;
+use kylver_core::{Rect, WindowPose};
 use kylver_gpu::{OutputTransform, PhysicalRect, QuadColorUniforms, SceneTextureKey};
 use kylver_ssd::RenderMode;
 use smithay::{
@@ -48,10 +48,32 @@ pub(super) struct SurfaceDamageSpec<'a> {
     pub(super) surface: &'a WlSurface,
     pub(super) resolved: &'a ResolvedSurfaceBuffer,
     pub(super) draw_rect: Rect,
+    pub(super) pose: Option<&'a WindowPose>,
     pub(super) uv_rect: Rect,
     pub(super) opacity: f32,
     pub(super) corner_radius_px: f32,
     pub(super) color_uniforms: Option<QuadColorUniforms>,
+    pub(super) icc_digest: Option<[u8; 32]>,
+}
+
+pub(super) fn hash_window_pose_transform(hash: &mut u64, pose: &WindowPose) {
+    for bits in [
+        pose.rect.x.to_bits(),
+        pose.rect.y.to_bits(),
+        pose.rect.width.to_bits(),
+        pose.rect.height.to_bits(),
+        pose.anchor.x.to_bits(),
+        pose.anchor.y.to_bits(),
+        pose.scale.to_bits(),
+        pose.scale_x.to_bits(),
+        pose.scale_y.to_bits(),
+        pose.rotation.to_bits(),
+        pose.rotate_x.to_bits(),
+        pose.rotate_y.to_bits(),
+        pose.perspective.to_bits(),
+    ] {
+        fnv1a_mix_u64(hash, u64::from(bits));
+    }
 }
 
 pub(super) fn collect_surface_damage_since(
@@ -175,6 +197,13 @@ fn compute_surface_state_hash(spec: &SurfaceDamageSpec<'_>, surface_commit: Opti
         }
     }
     super::hdr_resolve::hash_quad_color_uniforms(&mut state_hash, spec.color_uniforms);
+    super::hdr_resolve::hash_icc_digest(&mut state_hash, spec.icc_digest);
+    if let Some(pose) = spec.pose
+        && !pose.is_identity_transform()
+    {
+        fnv1a_mix_u64(&mut state_hash, 0x3D00_0001);
+        hash_window_pose_transform(&mut state_hash, pose);
+    }
 
     // Double/triple-buffered Wayland DMA-BUF and `wl_shm` clients cycle `wl_buffer` IDs on every
     // frame while posting incremental sub-surface damage; only include `texture_key` in the
@@ -198,6 +227,35 @@ fn clamp_physical_rect(rect: PhysicalRect, bounds: PhysicalRect) -> Option<Physi
     (x1 > x0 && y1 > y0).then(|| PhysicalRect::new(x0, y0, x1 - x0, y1 - y0))
 }
 
+fn project_damage_rect_through_pose(
+    logical_dmg: Rect,
+    draw_rect: Rect,
+    pose: Option<&WindowPose>,
+) -> Option<Rect> {
+    let Some(pose) = pose.filter(|p| !p.is_identity_transform()) else {
+        return Some(logical_dmg);
+    };
+    let x0 = logical_dmg.x - draw_rect.x;
+    let y0 = logical_dmg.y - draw_rect.y;
+    let x1 = x0 + logical_dmg.width;
+    let y1 = y0 + logical_dmg.height;
+    let (mut min_x, mut min_y) = (f32::INFINITY, f32::INFINITY);
+    let (mut max_x, mut max_y) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+    for (lx, ly) in [(x0, y0), (x1, y0), (x0, y1), (x1, y1)] {
+        let (sx, sy) = pose.project_point(lx, ly)?;
+        min_x = min_x.min(sx);
+        min_y = min_y.min(sy);
+        max_x = max_x.max(sx);
+        max_y = max_y.max(sy);
+    }
+    Some(Rect::new(
+        min_x,
+        min_y,
+        (max_x - min_x).max(0.0),
+        (max_y - min_y).max(0.0),
+    ))
+}
+
 fn project_committed_surface_damage(
     spec: &SurfaceDamageSpec<'_>,
     projection: DamageProjection,
@@ -216,7 +274,12 @@ fn project_committed_surface_damage(
         ) else {
             continue;
         };
-        let Some(phys_dmg) = projection.project_rect(logical_dmg) else {
+        let Some(projected_dmg) =
+            project_damage_rect_through_pose(logical_dmg, spec.draw_rect, spec.pose)
+        else {
+            return vec![visual_bounds];
+        };
+        let Some(phys_dmg) = projection.project_rect(projected_dmg) else {
             continue;
         };
         if let Some(clamped) = clamp_physical_rect(phys_dmg, visual_bounds) {
@@ -231,7 +294,11 @@ pub(super) fn build_surface_damage_element(
     spec: &SurfaceDamageSpec<'_>,
     projection: DamageProjection,
 ) -> Option<TrackedDamageElement> {
-    let visual_bounds = projection.project_rect(spec.draw_rect)?;
+    let bounds_rect = match spec.pose {
+        Some(pose) if !pose.is_identity_transform() => pose.projected_aabb()?,
+        _ => spec.draw_rect,
+    };
+    let visual_bounds = projection.project_rect(bounds_rect)?;
     let surface_commit = spec.resolved.commit.and_then(commit_counter_to_u64);
     let state_hash = compute_surface_state_hash(spec, surface_commit);
 

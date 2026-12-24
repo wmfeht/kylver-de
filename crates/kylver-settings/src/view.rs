@@ -16,19 +16,31 @@ use crate::pages;
 use crate::state::{NAV_GROUPS, NavEntry, SettingsPage, SettingsState};
 
 const RAIL_WIDTH: f32 = 250.0;
+const COMPACT_WINDOW_BREAKPOINT: f32 = 880.0;
+
+#[derive(Clone, Copy)]
+struct ChromeMode {
+    compact: bool,
+    show_rail: bool,
+}
 
 /// Renders the complete Kylver Desktop Settings window view.
 #[must_use]
-pub fn view(state: &SettingsState, _cx: &mut Cx<SettingsState>) -> El {
+pub fn view(state: &SettingsState, cx: &mut Cx<SettingsState>) -> El {
     let look = &state.look;
     let kit = &look.kit;
+    let compact = cx.window_width() < COMPACT_WINDOW_BREAKPOINT;
+    let chrome = ChromeMode {
+        compact,
+        show_rail: !compact || !state.rail.collapsed,
+    };
     let mut menu_layer = Vec::new();
 
-    let rail = build_rail(state, look);
-    let main_col = build_main_column(state, look, &mut menu_layer);
+    let main_col = build_main_column(state, look, chrome, &mut menu_layer);
 
     // Compositor owns frosted backdrop blur behind this surface via `PanelGlassSpec` on
     // `commit_frame`; avoid in-surface `El::backdrop_blur` on the root canvas.
+    let show_rail = chrome.show_rail;
     let mut root = row()
         .key("kylver-settings-root")
         .role("dialog")
@@ -39,12 +51,20 @@ pub fn view(state: &SettingsState, _cx: &mut Cx<SettingsState>) -> El {
         .on_window_focus(|s: &mut SettingsState, active: bool, _tx: &mut Tx| {
             s.set_window_active(active);
         })
-        .child(rail)
-        .child(main_col);
+        .on_layout_tx(move |s: &mut SettingsState, _rect: [f32; 4], tx: &mut Tx| {
+            if !show_rail {
+                s.rail.pending_scroll = true;
+            }
+            tx.live_only();
+        });
+    if chrome.show_rail {
+        root = root.child(build_rail(state, look));
+    }
+    root = root.child(main_col);
 
-    if state.bar_widget_drag.is_active() {
+    if state.has_active_drag() {
         root = root.on_secondary_press(|s: &mut SettingsState, _, _| {
-            let _ = s.cancel_bar_widget_drag();
+            let _ = s.cancel_active_drag();
         });
     }
 
@@ -114,7 +134,18 @@ fn navigation_items(state: &SettingsState, look: &KylverLook) -> El {
 }
 
 fn build_rail(state: &SettingsState, look: &KylverLook) -> El {
-    let nav_items = navigation_items(state, look);
+    let nav_items = navigation_items(state, look).on_layout_tx(
+        |s: &mut SettingsState, _rect: [f32; 4], tx: &mut Tx| {
+            if s.rail.pending_scroll {
+                s.rail.pending_scroll = false;
+                tx.scroll_into_view_in(
+                    "settings-rail-scroll",
+                    format!("settings-nav-{}", s.page.key()),
+                );
+            }
+            tx.live_only();
+        },
+    );
     let nav_viewport = col()
         .key("settings-rail-scroll")
         .w_full()
@@ -244,7 +275,7 @@ fn nav_labels(look: &KylverLook, entry: &NavEntry, title_color: Color, sub_color
         )
 }
 
-fn page_header(state: &SettingsState, look: &KylverLook) -> El {
+fn page_header(state: &SettingsState, look: &KylverLook, is_compact: bool) -> El {
     let kit = &look.kit;
     let c = &kit.c;
 
@@ -265,19 +296,51 @@ fn page_header(state: &SettingsState, look: &KylverLook) -> El {
         .on_press(|s: &mut SettingsState, tx: &mut Tx| s.close(tx))
         .child(look.icon_el(IconName::Close, 18.0, kit.alpha(c.icon_accent, 0.65)));
 
-    row()
+    let mut header = row()
         .w_full()
-        .pl(24.0)
+        .min_w(0.0)
+        .pl(if is_compact { 12.0 } else { 24.0 })
         .pr(12.0)
         .py(12.0)
         .gap(look.space.md)
         .items_center()
-        .border_sides([0.0, 0.0, 1.0, 0.0], panel_border(look))
+        .border_sides([0.0, 0.0, 1.0, 0.0], panel_border(look));
+
+    if is_compact {
+        let (icon, label) = if state.rail.collapsed {
+            (IconName::Menu, "Show sidebar")
+        } else {
+            (IconName::ChevronLeft, "Hide sidebar")
+        };
+        let toggle_btn = el()
+            .key("settings-rail-toggle")
+            .role("button")
+            .label(label)
+            .checked(!state.rail.collapsed)
+            .size(28.0, 28.0)
+            .center()
+            .radius(kit.radius.sm)
+            .fill(Color::TRANSPARENT)
+            .hover(c.hover)
+            .press(c.pressed)
+            .focusable(true)
+            .focus_ring(2.0, -2.0, c.border_focus)
+            .cursor(Cursor::Pointer)
+            .press_on_return()
+            .on_press(|s: &mut SettingsState| s.toggle_rail())
+            .child(look.icon_el(icon, 18.0, kit.alpha(c.icon_accent, 0.85)));
+        header = header.child(toggle_btn);
+    }
+
+    header
         .child(
             text(state.page.title().to_owned())
                 .font(page_title_font(look))
                 .color(c.text_base)
-                .grow(1.0),
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .truncate(),
         )
         .child(close_btn)
 }
@@ -287,7 +350,7 @@ fn page_content(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
         SettingsPage::Appearance => pages::appearance::build(state, menu_layer),
         SettingsPage::AppSync => pages::app_sync::build(state, menu_layer),
         SettingsPage::Bar => pages::bar::build(state, menu_layer),
-        SettingsPage::Launcher => pages::launcher::build(state),
+        SettingsPage::Launcher => pages::launcher::build(state, menu_layer),
         SettingsPage::Notifications => pages::notifications::build(state, menu_layer),
         SettingsPage::Keybinds => pages::keybinds::build(state),
         SettingsPage::Extensions => pages::extensions::build(state, menu_layer),
@@ -311,6 +374,7 @@ fn prepend_banners(state: &SettingsState, look: &KylverLook, content: &mut Vec<E
             0,
             row()
                 .key("settings-status-banner")
+                .role("status")
                 .w_full()
                 .mb(12.0)
                 .px(14.0)
@@ -413,6 +477,7 @@ fn config_error_actions(
     let mut actions = row()
         .gap(8.0)
         .pt(4.0)
+        .flex_wrap()
         .items_center()
         .child(action_button(
             look,
@@ -445,7 +510,7 @@ fn config_error_actions(
     actions
 }
 
-fn page_body(state: &SettingsState, look: &KylverLook, content: Vec<El>) -> El {
+fn page_body(state: &SettingsState, look: &KylverLook, content: Vec<El>, compact_pad: bool) -> El {
     let c = &look.kit.c;
     if content.is_empty() {
         let other_matches: Vec<SettingsPage> = state
@@ -474,18 +539,23 @@ fn page_body(state: &SettingsState, look: &KylverLook, content: Vec<El>) -> El {
             .key(format!("settings-page-body-{}", state.page.key()))
             .w_full()
             .min_w(0.0)
-            .px(32.0)
+            .px(if compact_pad { 20.0 } else { 32.0 })
             .pt(24.0)
             .pb(40.0)
             .children(content)
     }
 }
 
-fn build_main_column(state: &SettingsState, look: &KylverLook, menu_layer: &mut Vec<El>) -> El {
-    let topbar = page_header(state, look);
+fn build_main_column(
+    state: &SettingsState,
+    look: &KylverLook,
+    chrome: ChromeMode,
+    menu_layer: &mut Vec<El>,
+) -> El {
+    let topbar = page_header(state, look, chrome.compact);
     let mut content = page_content(state, menu_layer);
     prepend_banners(state, look, &mut content);
-    let body_inner = page_body(state, look, content);
+    let body_inner = page_body(state, look, content, chrome.compact && chrome.show_rail);
     let mut viewport = col()
         .key("settings-page-scroll")
         .w_full()
@@ -498,7 +568,7 @@ fn build_main_column(state: &SettingsState, look: &KylverLook, menu_layer: &mut 
         .on_scroll_offset(state.page_bar.watch())
         .child(body_inner);
 
-    if state.page == SettingsPage::Bar && state.bar_widget_drag.is_dragging() {
+    if state.is_drag_auto_scrolling() {
         viewport =
             viewport.scroll_drag_auto_scroll(DragAutoScroll::default().on_pointer_drag(true));
     }

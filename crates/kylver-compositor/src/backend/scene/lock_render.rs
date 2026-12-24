@@ -29,6 +29,7 @@ use super::{
     },
     panels::{should_skip_rune_surface, sync_single_memfd_target},
     quads::{push_surface_tree_items_with_hdr, screen_pose},
+    render_frame_prep::{collect_surface_tree_icc_digests, sync_icc_digests},
     targets::{
         PooledRenderTarget, encode_hdr_resolve_pass_inner, return_stage2_hdr_target,
         select_stage2_hdr_target, submit_stage_b_commands,
@@ -61,6 +62,20 @@ impl SpecialFrameTarget<'_> {
             contents.record_draws(state, items);
         }
     }
+}
+
+pub(crate) fn collect_lock_icc_digests(
+    lock_surface: Option<&WlSurface>,
+    lock_cursor_surface: Option<&WlSurface>,
+) -> Vec<[u8; 32]> {
+    let mut digests = Vec::new();
+    if let Some(lock_wl) = lock_surface {
+        collect_surface_tree_icc_digests(lock_wl, &mut digests);
+    }
+    if let Some(cursor_wl) = lock_cursor_surface {
+        collect_surface_tree_icc_digests(cursor_wl, &mut digests);
+    }
+    digests
 }
 
 fn active_lock_cursor_surface(
@@ -578,6 +593,10 @@ impl StageBSceneHost {
             state,
             (non_rune_lock, lock_cursor_surface.as_ref()),
         );
+        if state.color_management.has_icc_profiles() {
+            let digests = collect_lock_icc_digests(non_rune_lock, lock_cursor_surface.as_ref());
+            sync_icc_digests(&mut self.compositor, ctx, state, digests);
+        }
         let pending_items = Self::build_locked_scene_items(
             state,
             panel_host_ref,

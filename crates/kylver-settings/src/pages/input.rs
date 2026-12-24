@@ -19,97 +19,206 @@ use crate::controls::{
     keyed_slider_control, option_row, row_desc_font, row_title_font, section_heading,
     segmented_toggles, segmented_toggles_owned, switch_row,
 };
+use crate::search::{SearchMeta, SearchQuery};
 use crate::state::SettingsState;
 
 mod keyboard;
-use keyboard::{keyboard_dynamic_matches, keyboard_section};
+use keyboard::keyboard_section;
 /// Searchable keywords for global settings search across the Input page.
 pub const SEARCH_KEYWORDS: &str = "input keyboard layouts xkb variant caps lock escape ctrl swap layout switch shortcut compose repeat delay rate ms hz mouse pointer acceleration speed flat adaptive natural scroll natural scrolling left handed middle click emulation touchpad tap drag clickfinger button areas scroll two-finger edge dwt disable while typing cursor theme size px reset input.toml";
 
 const CURSOR_SIZE_STOPS: &[u32] = &[16, 20, 24, 32, 48];
 
-/// Returns `true` if `needle` (already lowercased) matches any setting, active layout, cursor
-/// theme, or connected input device on this page.
+const MOUSE_SPEED_META: SearchMeta = SearchMeta::new(
+    "input-mouse-accel-speed",
+    "Pointer Acceleration Speed",
+    "Adjust external mouse pointer speed from -1.00 (slowest) to +1.00 (fastest), snapping at 0.00.",
+    "input mouse pointer acceleration speed sensitivity",
+);
+const MOUSE_PROFILE_META: SearchMeta = SearchMeta::new(
+    "input-mouse-accel-profile",
+    "Pointer Acceleration Profile",
+    "Adaptive or flat raw linear acceleration profile.",
+    "input mouse pointer acceleration profile adaptive flat raw linear",
+);
+const MOUSE_NATURAL_META: SearchMeta = SearchMeta::new(
+    "input-mouse-natural-scroll",
+    "Natural Scrolling",
+    "Invert mouse wheel scrolling so content moves in the same direction as the wheel.",
+    "input mouse natural scroll natural scrolling invert wheel",
+);
+const MOUSE_LEFT_HANDED_META: SearchMeta = SearchMeta::new(
+    "input-mouse-left-handed",
+    "Left-Handed Mode",
+    "Swap primary left and secondary right mouse buttons.",
+    "input mouse left handed mode swap primary buttons",
+);
+const MOUSE_MIDDLE_META: SearchMeta = SearchMeta::new(
+    "input-mouse-middle-emulation",
+    "Middle Click Emulation",
+    "Press left and right buttons simultaneously to trigger a middle click.",
+    "input mouse middle click emulation button",
+);
+const TOUCHPAD_TAP_META: SearchMeta = SearchMeta::new(
+    "input-touchpad-tap",
+    "Tap-to-Click",
+    "Tap the touchpad with one, two, or three fingers to click.",
+    "input touchpad tap to click",
+);
+const TOUCHPAD_DRAG_META: SearchMeta = SearchMeta::new(
+    "input-touchpad-drag",
+    "Tap-and-Drag",
+    "Double-tap and hold to drag windows or select text.",
+    "input touchpad tap and drag gesture",
+);
+const TOUCHPAD_NATURAL_META: SearchMeta = SearchMeta::new(
+    "input-touchpad-natural-scroll",
+    "Natural Scrolling",
+    "Scroll content in the same direction as finger movement.",
+    "input touchpad natural scroll natural scrolling invert",
+);
+const TOUCHPAD_CLICK_META: SearchMeta = SearchMeta::new(
+    "input-touchpad-click-method",
+    "Click Method",
+    "Choose clickfinger or button areas for clickpad clicks.",
+    "input touchpad click method clickfinger button areas clickpad",
+);
+const TOUCHPAD_SCROLL_META: SearchMeta = SearchMeta::new(
+    "input-touchpad-scroll-method",
+    "Scroll Method",
+    "Choose between two-finger drag scrolling or single-finger right-edge scrolling.",
+    "input touchpad scroll method two-finger edge",
+);
+const TOUCHPAD_DWT_META: SearchMeta = SearchMeta::new(
+    "input-touchpad-dwt",
+    "Disable While Typing",
+    "Temporarily ignore accidental touchpad input while typing on the keyboard.",
+    "input touchpad dwt disable while typing palm rejection",
+);
+const TOUCHPAD_SPEED_META: SearchMeta = SearchMeta::new(
+    "input-touchpad-accel-speed",
+    "Touchpad Speed",
+    "Adjust touchpad pointer speed from -1.00 to +1.00, snapping at 0.00.",
+    "input touchpad speed pointer acceleration sensitivity",
+);
+const CURSOR_THEME_META: SearchMeta = SearchMeta::new(
+    "input-cursor-theme",
+    "Cursor Theme",
+    "Xcursor pointer theme and icon style.",
+    "input cursor theme xcursor pointer icon",
+);
+const CURSOR_SIZE_META: SearchMeta = SearchMeta::new(
+    "input-cursor-size",
+    "Cursor Size",
+    "Cursor pointer scale in pixels.",
+    "input cursor size px pixels pointer scale",
+);
+const INPUT_FOOTER_META: SearchMeta = SearchMeta::new(
+    "input-footer",
+    "Reset input defaults",
+    "Reset input.toml defaults or open input.toml in editor.",
+    "input reset defaults restore edit input.toml config file editor",
+);
+
+const STATIC_METAS: &[SearchMeta] = &[
+    MOUSE_SPEED_META,
+    MOUSE_PROFILE_META,
+    MOUSE_NATURAL_META,
+    MOUSE_LEFT_HANDED_META,
+    MOUSE_MIDDLE_META,
+    TOUCHPAD_TAP_META,
+    TOUCHPAD_DRAG_META,
+    TOUCHPAD_NATURAL_META,
+    TOUCHPAD_CLICK_META,
+    TOUCHPAD_SCROLL_META,
+    TOUCHPAD_DWT_META,
+    TOUCHPAD_SPEED_META,
+    CURSOR_THEME_META,
+    CURSOR_SIZE_META,
+    INPUT_FOOTER_META,
+];
+
 #[must_use]
 pub fn matches_search(state: &SettingsState, needle: &str) -> bool {
-    if needle.is_empty() || SEARCH_KEYWORDS.contains(needle) {
-        return true;
-    }
-    let cfg = &state.input_config.config;
-    if keyboard_dynamic_matches(state, needle) {
-        return true;
-    }
-    if cursor_dynamic_matches(state, needle) {
-        return true;
-    }
-    if cfg.keyboard.options.to_ascii_lowercase().contains(needle) {
-        return true;
-    }
-    state.input_config.connected_devices.iter().any(|d| {
-        d.name.to_ascii_lowercase().contains(needle) || d.kind.to_ascii_lowercase().contains(needle)
-    })
+    matches_query(state, &SearchQuery::parse(needle))
 }
 
-fn mouse_dynamic_matches(state: &SettingsState, needle: &str) -> bool {
+#[must_use]
+pub fn matches_query(state: &SettingsState, query: &SearchQuery) -> bool {
+    if query.is_empty() || keyboard::matches_query(state, query) {
+        return true;
+    }
+    if STATIC_METAS.iter().any(|meta| meta.matches(query)) {
+        return true;
+    }
+    dynamic_matches(state, query)
+}
+
+fn dynamic_matches(state: &SettingsState, query: &SearchQuery) -> bool {
+    mouse_dynamic_matches(state, query)
+        || touchpad_dynamic_matches(state, query)
+        || keyboard::keyboard_dynamic_matches(state, query)
+        || cursor_dynamic_matches(state, query)
+}
+
+fn mouse_dynamic_matches(state: &SettingsState, query: &SearchQuery) -> bool {
     state.input_config.connected_devices.iter().any(|d| {
         (d.kind.eq_ignore_ascii_case("pointer") || d.kind.eq_ignore_ascii_case("mouse"))
-            && d.name.to_ascii_lowercase().contains(needle)
+            && query.matches_fields(&[&d.name, &d.kind])
     })
 }
 
-fn touchpad_dynamic_matches(state: &SettingsState, needle: &str) -> bool {
+fn touchpad_dynamic_matches(state: &SettingsState, query: &SearchQuery) -> bool {
     state.input_config.connected_devices.iter().any(|d| {
-        d.kind.eq_ignore_ascii_case("touchpad") && d.name.to_ascii_lowercase().contains(needle)
+        d.kind.eq_ignore_ascii_case("touchpad") && query.matches_fields(&[&d.name, &d.kind])
     })
 }
 
-fn cursor_dynamic_matches(state: &SettingsState, needle: &str) -> bool {
+fn cursor_dynamic_matches(state: &SettingsState, query: &SearchQuery) -> bool {
     let cfg = &state.input_config.config;
     cfg.cursor
         .theme
         .as_deref()
-        .is_some_and(|t| t.to_ascii_lowercase().contains(needle))
+        .is_some_and(|t| query.matches_text(t))
         || state
             .input_config
             .available_cursor_themes
             .iter()
-            .any(|t| t.to_ascii_lowercase().contains(needle))
+            .any(|t| query.matches_text(t))
 }
 
-/// Builds all visible Input page sections filtered by `state.search_query`.
 #[must_use]
 pub fn build(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
     let look = &state.look;
-    let needle = state.search_query.text.trim().to_ascii_lowercase();
-    let matches = |keywords: &str| needle.is_empty() || keywords.contains(&needle);
+    let query = SearchQuery::parse(&state.search_query.text);
 
     let mut out = Vec::new();
     let mut first = true;
 
-    let keyboard_cards = keyboard_section(state, &needle, menu_layer);
+    let keyboard_cards = keyboard_section(state, &query, menu_layer);
     if !keyboard_cards.is_empty() {
         out.push(section_heading(look, "KEYBOARD LAYOUTS & REPEAT", first));
         first = false;
         append_keyboard_cards(&mut out, look, keyboard_cards);
     }
-    if let Some(card) = mouse_section(state, &needle, &matches) {
+    if let Some(card) = mouse_section(state, &query) {
         out.push(section_heading(look, "MOUSE", first));
         first = false;
         out.push(card);
     }
 
-    if let Some(card) = touchpad_section(state, &needle, &matches) {
+    if let Some(card) = touchpad_section(state, &query) {
         out.push(section_heading(look, "TOUCHPAD", first));
         first = false;
         out.push(card);
     }
 
-    if let Some(card) = cursor_section(state, &needle, &matches, menu_layer) {
+    if let Some(card) = cursor_section(state, &query, menu_layer) {
         out.push(section_heading(look, "CURSOR", first));
         out.push(card);
     }
 
-    if matches("input reset defaults restore edit input.toml config file editor") {
+    if INPUT_FOOTER_META.matches(&query) {
         out.push(footer(state));
     }
     out
@@ -206,47 +315,38 @@ fn input_choice<T: Copy + Eq + 'static>(
     )
 }
 
-fn mouse_section(
-    state: &SettingsState,
-    needle: &str,
-    matches: &impl Fn(&str) -> bool,
-) -> Option<El> {
-    let device_match = !needle.is_empty() && mouse_dynamic_matches(state, needle);
+fn mouse_section(state: &SettingsState, query: &SearchQuery) -> Option<El> {
+    let device_match = !query.is_empty() && mouse_dynamic_matches(state, query);
     let look = &state.look;
-    let visible = |keywords: &str| device_match || matches(keywords);
     let rows = vec![
-        visible("input mouse pointer acceleration speed sensitivity").then(|| mouse_speed(state)),
-        visible("input mouse pointer acceleration profile adaptive flat raw linear")
-            .then(|| mouse_profile(state)),
-        visible("input mouse natural scroll natural scrolling invert wheel").then(|| {
+        (device_match || MOUSE_SPEED_META.matches(query)).then(|| mouse_speed(state)),
+        (device_match || MOUSE_PROFILE_META.matches(query)).then(|| mouse_profile(state)),
+        (device_match || MOUSE_NATURAL_META.matches(query)).then(|| {
             let value = state.input_config.config.pointer.natural_scroll;
-            let spec = RowSpec::new(
-                "input-mouse-natural-scroll",
-                "Natural Scrolling",
-                "Invert mouse wheel scrolling so content moves in the same direction as the wheel.",
+            input_switch(
+                look,
+                MOUSE_NATURAL_META.row_spec().overridden(value),
+                value,
+                |cfg, v| cfg.pointer.natural_scroll = v,
             )
-            .overridden(value);
-            input_switch(look, spec, value, |cfg, v| cfg.pointer.natural_scroll = v)
         }),
-        visible("input mouse left handed mode swap primary buttons").then(|| {
+        (device_match || MOUSE_LEFT_HANDED_META.matches(query)).then(|| {
             let value = state.input_config.config.pointer.left_handed;
-            let spec = RowSpec::new(
-                "input-mouse-left-handed",
-                "Left-Handed Mode",
-                "Swap primary left and secondary right mouse buttons.",
+            input_switch(
+                look,
+                MOUSE_LEFT_HANDED_META.row_spec().overridden(value),
+                value,
+                |cfg, v| cfg.pointer.left_handed = v,
             )
-            .overridden(value);
-            input_switch(look, spec, value, |cfg, v| cfg.pointer.left_handed = v)
         }),
-        visible("input mouse middle click emulation button").then(|| {
+        (device_match || MOUSE_MIDDLE_META.matches(query)).then(|| {
             let value = state.input_config.config.pointer.middle_emulation;
-            let spec = RowSpec::new(
-                "input-mouse-middle-emulation",
-                "Middle Click Emulation",
-                "Press left and right buttons simultaneously to trigger a middle click.",
+            input_switch(
+                look,
+                MOUSE_MIDDLE_META.row_spec().overridden(value),
+                value,
+                |cfg, v| cfg.pointer.middle_emulation = v,
             )
-            .overridden(value);
-            input_switch(look, spec, value, |cfg, v| cfg.pointer.middle_emulation = v)
         }),
     ];
     group_card(look, rows)
@@ -291,71 +391,64 @@ fn mouse_profile(state: &SettingsState) -> El {
     )
 }
 
-fn touchpad_section(
-    state: &SettingsState,
-    needle: &str,
-    matches: &impl Fn(&str) -> bool,
-) -> Option<El> {
-    let device_match = !needle.is_empty() && touchpad_dynamic_matches(state, needle);
+const TOUCHPAD_METAS: &[SearchMeta] = &[
+    TOUCHPAD_TAP_META,
+    TOUCHPAD_DRAG_META,
+    TOUCHPAD_NATURAL_META,
+    TOUCHPAD_CLICK_META,
+    TOUCHPAD_SCROLL_META,
+    TOUCHPAD_DWT_META,
+    TOUCHPAD_SPEED_META,
+];
+
+fn touchpad_section(state: &SettingsState, query: &SearchQuery) -> Option<El> {
+    let device_match = !query.is_empty() && touchpad_dynamic_matches(state, query);
+    let rows = TOUCHPAD_METAS
+        .iter()
+        .filter(|meta| device_match || meta.matches(query))
+        .map(|meta| Some(build_touchpad_row(state, meta.id)))
+        .collect();
+    group_card(&state.look, rows)
+}
+
+fn build_touchpad_row(state: &SettingsState, id: &str) -> El {
     let look = &state.look;
-    let visible = |keywords: &str| device_match || matches(keywords);
-    let rows = vec![
-        visible("input touchpad tap to click").then(|| {
-            let value = state.input_config.config.touchpad.tap;
-            input_switch(
-                look,
-                RowSpec::new(
-                    "input-touchpad-tap",
-                    "Tap-to-Click",
-                    "Tap the touchpad with one, two, or three fingers to click.",
-                )
-                .overridden(!value),
-                value,
-                |cfg, v| cfg.touchpad.tap = v,
-            )
-        }),
-        visible("input touchpad tap and drag gesture").then(|| tap_drag(state)),
-        visible("input touchpad natural scroll natural scrolling invert").then(|| {
-            let value = state.input_config.config.touchpad.natural_scroll;
-            input_switch(
-                look,
-                RowSpec::new(
-                    "input-touchpad-natural-scroll",
-                    "Natural Scrolling",
-                    "Scroll content in the same direction as finger movement.",
-                )
-                .overridden(!value),
-                value,
-                |cfg, v| cfg.touchpad.natural_scroll = v,
-            )
-        }),
-        visible("input touchpad click method clickfinger button areas clickpad")
-            .then(|| click_method(state)),
-        visible("input touchpad scroll method two-finger edge").then(|| scroll_method(state)),
-        visible("input touchpad dwt disable while typing palm rejection").then(|| {
-            let value = state.input_config.config.touchpad.dwt;
-            let spec = RowSpec::new(
-                "input-touchpad-dwt",
-                "Disable While Typing",
-                "Temporarily ignore accidental touchpad input while typing on the keyboard.",
-            )
-            .overridden(!value);
-            input_switch(look, spec, value, |cfg, v| cfg.touchpad.dwt = v)
-        }),
-        visible("input touchpad speed pointer acceleration sensitivity").then(|| {
-            speed_row(
-                state,
-                RowSpec::new(
-                    "input-touchpad-accel-speed",
-                    "Touchpad Speed",
-                    "Adjust touchpad pointer speed from -1.00 to +1.00, snapping at 0.00.",
-                ),
-                state.input_config.config.touchpad.accel_speed,
-                |cfg, v| cfg.touchpad.accel_speed = v,
-            )
-        }),
-    ];
-    group_card(look, rows)
+    let tp = &state.input_config.config.touchpad;
+    match id {
+        "input-touchpad-tap" => input_switch(
+            look,
+            TOUCHPAD_TAP_META.row_spec().overridden(!tp.tap),
+            tp.tap,
+            |cfg, v| cfg.touchpad.tap = v,
+        ),
+        "input-touchpad-drag" => tap_drag(state),
+        "input-touchpad-natural-scroll" => input_switch(
+            look,
+            TOUCHPAD_NATURAL_META
+                .row_spec()
+                .overridden(!tp.natural_scroll),
+            tp.natural_scroll,
+            |cfg, v| cfg.touchpad.natural_scroll = v,
+        ),
+        "input-touchpad-click-method" => click_method(state),
+        "input-touchpad-scroll-method" => scroll_method(state),
+        "input-touchpad-dwt" => input_switch(
+            look,
+            TOUCHPAD_DWT_META.row_spec().overridden(!tp.dwt),
+            tp.dwt,
+            |cfg, v| cfg.touchpad.dwt = v,
+        ),
+        _ => touchpad_speed_row(state),
+    }
+}
+
+fn touchpad_speed_row(state: &SettingsState) -> El {
+    speed_row(
+        state,
+        TOUCHPAD_SPEED_META.row_spec(),
+        state.input_config.config.touchpad.accel_speed,
+        |cfg, v| cfg.touchpad.accel_speed = v,
+    )
 }
 
 fn tap_drag(state: &SettingsState) -> El {
@@ -431,17 +524,16 @@ fn scroll_method(state: &SettingsState) -> El {
 
 fn cursor_section(
     state: &SettingsState,
-    needle: &str,
-    matches: &impl Fn(&str) -> bool,
+    query: &SearchQuery,
     menu_layer: &mut Vec<El>,
 ) -> Option<El> {
-    let theme_dynamic = !needle.is_empty() && cursor_dynamic_matches(state, needle);
+    let theme_dynamic = !query.is_empty() && cursor_dynamic_matches(state, query);
     let mut rows: Vec<Option<El>> = Vec::new();
     let look = &state.look;
-    if theme_dynamic || matches("input cursor theme xcursor pointer icon") {
+    if theme_dynamic || CURSOR_THEME_META.matches(query) {
         rows.push(Some(cursor_theme(state, menu_layer)));
     }
-    if matches("input cursor size px pixels pointer scale") {
+    if CURSOR_SIZE_META.matches(query) {
         rows.push(Some(cursor_size(state)));
     }
     group_card(look, rows)
@@ -691,6 +783,52 @@ mod tests {
             .replace_text("zzzz-no-such-setting-999".to_owned());
         let mut menu_layer = Vec::new();
         assert!(build(&state, &mut menu_layer).is_empty());
+    }
+
+    fn test_device(name: &str, kind: &str) -> kylver_protocol::ipc::InputDeviceSummary {
+        kylver_protocol::ipc::InputDeviceSummary {
+            sysname: String::new(),
+            name: name.to_owned(),
+            kind: kind.to_owned(),
+            vendor_id: 0,
+            product_id: 0,
+            tap_supported: false,
+            natural_scroll_supported: false,
+            mapped_output: None,
+        }
+    }
+
+    #[test]
+    fn search_matches_device_kind_and_name_consistently() {
+        let host: Arc<dyn KylverSettingsHost> = Arc::new(InMemorySettingsHost::new());
+        let mut state = SettingsState::new(host, SettingsPage::Input);
+        state.input_config.connected_devices = vec![
+            test_device("Synaptics TM3276", "touchpad"),
+            test_device("Logitech MX Master", "mouse"),
+            test_device("Keychron Q1", "keyboard"),
+            test_device("Wacom Intuos", "tablet"),
+        ];
+
+        for (needle, expected) in [
+            ("touchpad Synaptics", true),
+            ("mouse Logitech", true),
+            ("keyboard Keychron", true),
+            ("touchpad snapping 1.00", true),
+            ("tablet Wacom", false),
+        ] {
+            let matched = matches_search(&state, needle);
+            state.search_query.replace_text(needle.to_owned());
+            let rendered = build(&state, &mut Vec::new());
+            assert_eq!(
+                matched, expected,
+                "expected matches_search(`{needle}`) == {expected}"
+            );
+            assert_eq!(
+                matched,
+                !rendered.is_empty(),
+                "sidebar match and build() diverged for `{needle}`"
+            );
+        }
     }
 
     #[test]

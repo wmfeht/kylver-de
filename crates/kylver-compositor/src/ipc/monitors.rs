@@ -218,18 +218,20 @@ pub(super) fn hdr(state: &mut KylverState, command: HdrCommand) -> ControlRespon
         },
         PresetList => snapshot("hdr-presets", "presets", &builtin_hdr_presets()),
         PresetApply { target, slug } => hdr_preset_apply(state, target, &slug),
-        SimulateNested { enabled } => {
-            state.simulated_nested_hdr = enabled;
-            state.notify_all_hdr_state_changed();
-            serialize_ok(
-                format!(
-                    "Nested simulated HDR {}",
-                    if enabled { "enabled" } else { "disabled" }
-                ),
-                &serde_json::json!({ "simulate_nested": enabled }),
-            )
-        }
+        SimulateNested { enabled } => hdr_simulate_nested(state, enabled),
+        other => super::calibration::handle_command(state, other)
+            .unwrap_or_else(|| ControlResponse::err("unsupported HDR command")),
     }
+}
+
+fn hdr_simulate_nested(state: &mut KylverState, enabled: bool) -> ControlResponse {
+    state.simulated_nested_hdr = enabled;
+    state.notify_all_hdr_state_changed();
+    let label = if enabled { "enabled" } else { "disabled" };
+    serialize_ok(
+        format!("Nested simulated HDR {label}"),
+        &serde_json::json!({ "simulate_nested": enabled }),
+    )
 }
 
 fn hdr_status(state: &KylverState) -> ControlResponse {
@@ -249,6 +251,7 @@ fn hdr_reload(state: &mut KylverState) -> ControlResponse {
     match state.hdr_store.reload_force() {
         Ok(_) => {
             state.recompute_all_output_hdr_capabilities(Some(&prev_force));
+            let _ = super::calibration::reload_all_calibration_luts(state);
             state.notify_all_hdr_state_changed();
             ControlResponse::ok("Reloaded hdr.toml")
         }
@@ -285,7 +288,7 @@ fn hdr_popover(
     )
 }
 
-fn resolve_target_output(
+pub(super) fn resolve_target_output(
     state: &KylverState,
     output: &str,
 ) -> Result<(kylver_core::OutputId, OutputSummary), String> {
@@ -353,6 +356,9 @@ fn hdr_output_set(
     };
     if prev_force != updated.force_hdr_capable {
         let _ = state.recompute_output_hdr_capability(oid, Some(prev_force));
+    }
+    if super::calibration::patch_touches_calibration_lut(patch) {
+        let _ = super::calibration::reload_output_calibration_with_primaries(state, oid, &info);
     }
     state.notify_color_management_output_changed(oid);
     state.hdr_state_dirty_for_popover = true;
@@ -519,7 +525,10 @@ fn hdr_preset_apply(
     }
 }
 
-fn serialize_ok<T: serde::Serialize>(message: impl Into<String>, value: &T) -> ControlResponse {
+pub(super) fn serialize_ok<T: serde::Serialize>(
+    message: impl Into<String>,
+    value: &T,
+) -> ControlResponse {
     match serde_json::to_value(value) {
         Ok(data) => ControlResponse::ok_data(message, data),
         Err(err) => ControlResponse::err(format!("failed to serialize response: {err}")),

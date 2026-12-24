@@ -18,10 +18,73 @@ use crate::controls::{
     badge_pill, choice_menu, group_card, icon_button, keyed_slider_control, level_meter_bar,
     option_row, row_desc_font, section_heading, segmented_toggles, switch_row,
 };
+use crate::search::{SearchMeta, SearchQuery};
 use crate::state::SettingsState;
 
 /// Searchable keywords for global settings search across the Audio page.
 pub const SEARCH_KEYWORDS: &str = "audio sound volume mute unmute speaker headphones output sink microphone mic input source gain meter level dbfs pipewire wireplumber mixer stream streams playback recording test chime notification notifications system bell visual both off";
+
+const UNAVAILABLE_META: SearchMeta = SearchMeta::new(
+    "audio-pipewire-unavailable",
+    "PipeWire / WirePlumber service is unavailable",
+    "Start PipeWire and WirePlumber to manage output devices, microphone levels, and per-application streams.",
+    "audio sound volume mute unmute speaker headphones output sink microphone mic input source gain meter level dbfs pipewire wireplumber mixer stream streams playback recording test unavailable retry service",
+);
+const DEFAULT_OUTPUT_META: SearchMeta = SearchMeta::new(
+    "audio-default-output",
+    "Default Output",
+    "Select the default output device for system audio.",
+    "audio sound output sink default speaker headphones device port profile pipewire wireplumber",
+);
+const OUTPUT_VOLUME_META: SearchMeta = SearchMeta::new(
+    "audio-output-volume",
+    "Master Volume",
+    "Adjust master output level (0\u{2013}150%, 100% nominal).",
+    "audio sound output sink master volume mute unmute speaker headphones level percent overdrive amplified",
+);
+const TEST_SOUND_META: SearchMeta = SearchMeta::new(
+    "audio-test-sound",
+    "Test Output",
+    "Play a brief test sound on the active output device.",
+    "audio sound output test sound chime tone speaker headphones play",
+);
+const DEFAULT_INPUT_META: SearchMeta = SearchMeta::new(
+    "audio-default-input",
+    "Default Input",
+    "Select the default microphone for capture and calls.",
+    "audio sound input source default microphone mic device port profile pipewire wireplumber",
+);
+const INPUT_VOLUME_META: SearchMeta = SearchMeta::new(
+    "audio-input-volume",
+    "Input Volume",
+    "Adjust microphone input gain (0\u{2013}150%, 100% nominal).",
+    "audio sound input source microphone mic volume gain mute unmute level percent overdrive boosted",
+);
+const MIC_METER_META: SearchMeta = SearchMeta::new(
+    "audio-mic-meter-row",
+    "Input Level",
+    "Live microphone peak meter (-45 to -15 dBFS) while an application captures audio.",
+    "audio sound input microphone mic live meter level dbfs peak recording capture",
+);
+const MIXER_EMPTY_DESC: &str = "No applications are currently playing or recording audio.";
+const MIXER_META: SearchMeta = SearchMeta::new(
+    "audio-mixer-empty",
+    "Application Mixer",
+    "",
+    "audio sound volume mute unmute mixer application app stream streams playback recording pipewire wireplumber",
+);
+const NOTIFICATION_SOUND_META: SearchMeta = SearchMeta::new(
+    "audio-notification-sound",
+    "Notification Chime Sound",
+    "Play a subtle system alert chime when audible notifications arrive.",
+    "audio sound chime notification notifications alert playback system",
+);
+const SYSTEM_BELL_META: SearchMeta = SearchMeta::new(
+    "audio-system-bell-mode",
+    "System Bell",
+    "Choose audible, visual, or combined feedback for terminal and compositor bell events.",
+    "audio sound system bell visual both off terminal alert feedback",
+);
 
 const VOLUME_PERCENT_MIN: f64 = 0.0;
 const VOLUME_PERCENT_MAX: f64 = VOLUME_MAX * 100.0;
@@ -40,44 +103,67 @@ const SYSTEM_BELL_OPTIONS: &[(&str, SystemBellMode)] = &[
 /// active microphone recorder on this page.
 #[must_use]
 pub fn matches_search(state: &SettingsState, needle: &str) -> bool {
-    if needle.is_empty() || SEARCH_KEYWORDS.contains(needle) {
+    matches_query(state, &SearchQuery::parse(needle))
+}
+
+const AVAILABLE_METAS: &[SearchMeta] = &[
+    DEFAULT_OUTPUT_META,
+    OUTPUT_VOLUME_META,
+    TEST_SOUND_META,
+    DEFAULT_INPUT_META,
+    INPUT_VOLUME_META,
+    MIC_METER_META,
+];
+const SYSTEM_METAS: &[SearchMeta] = &[NOTIFICATION_SOUND_META, SYSTEM_BELL_META];
+
+fn mixer_matches(state: &SettingsState, query: &SearchQuery) -> bool {
+    if state.audio.streams.is_empty() {
+        MIXER_META.matches_with(query, &[MIXER_EMPTY_DESC])
+    } else {
+        MIXER_META.matches(query)
+    }
+}
+
+#[must_use]
+pub fn matches_query(state: &SettingsState, query: &SearchQuery) -> bool {
+    if query.is_empty() || SYSTEM_METAS.iter().any(|meta| meta.matches(query)) {
         return true;
     }
     if !state.audio.available {
-        return false;
+        return UNAVAILABLE_META.matches(query);
     }
+    AVAILABLE_METAS.iter().any(|meta| meta.matches(query))
+        || mixer_matches(state, query)
+        || dynamic_matches(state, query)
+}
+
+fn dynamic_matches(state: &SettingsState, query: &SearchQuery) -> bool {
     state
         .audio
         .sinks
         .iter()
         .chain(state.audio.sources.iter())
-        .any(|d| device_matches(d, needle))
-        || state
-            .audio
-            .streams
-            .iter()
-            .any(|s| stream_matches(s, needle))
-        || mic_recorder_matches(state, needle)
+        .any(|d| device_matches(d, query))
+        || state.audio.streams.iter().any(|s| stream_matches(s, query))
+        || mic_recorder_matches(state, query)
 }
 
-/// Builds visible Audio page sections filtered by `state.search_query`.
 #[must_use]
 pub fn build(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
     let look = &state.look;
-    let needle = state.search_query.text.trim().to_ascii_lowercase();
-    let matches = |keywords: &str| needle.is_empty() || keywords.contains(&needle);
+    let query = SearchQuery::parse(&state.search_query.text);
 
     let mut out = Vec::new();
     let mut first = true;
 
     if state.audio.available {
-        if let Some(card) = DeviceKind::Output.section(state, &needle, menu_layer) {
+        if let Some(card) = DeviceKind::Output.section(state, &query, menu_layer) {
             out.push(section_heading(look, "OUTPUT DEVICE", first).key("audio-heading-output"));
             first = false;
             out.push(card.key("audio-card-output"));
         }
 
-        if let Some(card) = DeviceKind::Input.section(state, &needle, menu_layer) {
+        if let Some(card) = DeviceKind::Input.section(state, &query, menu_layer) {
             out.push(
                 section_heading(look, "INPUT DEVICE & LIVE METER", first)
                     .key("audio-heading-input"),
@@ -86,18 +172,18 @@ pub fn build(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
             out.push(card.key("audio-card-input"));
         }
 
-        if let Some(card) = application_mixer_section(state, look, &needle, &matches) {
+        if let Some(card) = application_mixer_section(state, look, &query) {
             out.push(section_heading(look, "APPLICATION MIXER", first).key("audio-heading-mixer"));
             first = false;
             out.push(card.key("audio-card-mixer"));
         }
-    } else if let Some(card) = unavailable_section(look, &matches) {
+    } else if let Some(card) = unavailable_section(look, &query) {
         out.push(section_heading(look, "AUDIO SERVICE", first).key("audio-heading-service"));
         first = false;
         out.push(card.key("audio-card-service"));
     }
 
-    if let Some(card) = system_sounds_section(state, look, &matches) {
+    if let Some(card) = system_sounds_section(state, look, &query) {
         out.push(
             section_heading(look, "SYSTEM & NOTIFICATION SOUNDS", first)
                 .key("audio-heading-system"),
@@ -108,10 +194,8 @@ pub fn build(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
     out
 }
 
-fn unavailable_section(look: &KylverLook, matches: &impl Fn(&str) -> bool) -> Option<El> {
-    if !matches(
-        "audio sound volume mute unmute speaker headphones output sink microphone mic input source gain meter level dbfs pipewire wireplumber mixer stream streams playback recording test unavailable retry service",
-    ) {
+fn unavailable_section(look: &KylverLook, query: &SearchQuery) -> Option<El> {
+    if !UNAVAILABLE_META.matches(query) {
         return None;
     }
 
@@ -133,15 +217,7 @@ fn unavailable_section(look: &KylverLook, matches: &impl Fn(&str) -> bool) -> Op
 
     group_card(
         look,
-        vec![Some(option_row(
-            look,
-            RowSpec::new(
-                "audio-pipewire-unavailable",
-                "PipeWire / WirePlumber service is unavailable",
-                "Start PipeWire and WirePlumber to manage output devices, microphone levels, and per-application streams.",
-            ),
-            control,
-        ))],
+        vec![Some(option_row(look, UNAVAILABLE_META.row_spec(), control))],
     )
 }
 
@@ -159,31 +235,34 @@ impl DeviceKind {
         }
     }
 
-    fn search_hits(self, state: &SettingsState, needle: &str) -> (bool, bool) {
+    fn search_hits(self, state: &SettingsState, query: &SearchQuery) -> (bool, bool) {
         let devices = self.devices(state);
         let device_match =
-            !needle.is_empty() && devices.iter().any(|dev| device_matches(dev, needle));
+            !query.is_empty() && devices.iter().any(|dev| device_matches(dev, query));
         let recorder_match = match self {
-            Self::Input => !needle.is_empty() && mic_recorder_matches(state, needle),
+            Self::Input => !query.is_empty() && mic_recorder_matches(state, query),
             Self::Output => false,
         };
         (device_match, recorder_match)
     }
 
-    fn section(self, state: &SettingsState, needle: &str, menu_layer: &mut Vec<El>) -> Option<El> {
-        let (device_match, recorder_match) = self.search_hits(state, needle);
+    fn section(
+        self,
+        state: &SettingsState,
+        query: &SearchQuery,
+        menu_layer: &mut Vec<El>,
+    ) -> Option<El> {
+        let (device_match, recorder_match) = self.search_hits(state, query);
         let active = self.active_device(state);
-        let matches =
-            |keywords: &str| device_match || needle.is_empty() || keywords.contains(needle);
-        let (default_keywords, volume_keywords) = self.keywords();
+        let (default_meta, volume_meta) = self.metas();
         let mut rows = Vec::new();
-        if matches(default_keywords) {
+        if device_match || default_meta.matches(query) {
             rows.push(Some(self.default_row(state, active, menu_layer)));
         }
-        if matches(volume_keywords) {
+        if device_match || volume_meta.matches(query) {
             rows.push(Some(self.volume_row(state, active)));
         }
-        if let Some(row) = self.monitor_row(state, recorder_match, matches) {
+        if let Some(row) = self.monitor_row(state, query, recorder_match) {
             rows.push(Some(row));
         }
         group_card(&state.look, rows)
@@ -197,37 +276,22 @@ impl DeviceKind {
         .or_else(|| self.devices(state).first())
     }
 
-    fn keywords(self) -> (&'static str, &'static str) {
+    const fn metas(self) -> (SearchMeta, SearchMeta) {
         match self {
-            Self::Output => (
-                "audio sound output sink default speaker headphones device port profile pipewire wireplumber",
-                "audio sound output sink master volume mute unmute speaker headphones level percent overdrive",
-            ),
-            Self::Input => (
-                "audio sound input source default microphone mic device port profile pipewire wireplumber",
-                "audio sound input source microphone mic volume gain mute unmute level percent overdrive",
-            ),
+            Self::Output => (DEFAULT_OUTPUT_META, OUTPUT_VOLUME_META),
+            Self::Input => (DEFAULT_INPUT_META, INPUT_VOLUME_META),
         }
     }
 
     fn monitor_row(
         self,
         state: &SettingsState,
+        query: &SearchQuery,
         recorder_match: bool,
-        matches: impl Fn(&str) -> bool,
     ) -> Option<El> {
         match self {
-            Self::Output
-                if matches("audio sound output test chime tone speaker headphones play") =>
-            {
-                Some(test_sound_row(state))
-            }
-            Self::Input
-                if recorder_match
-                    || matches(
-                        "audio sound input microphone mic live meter level dbfs peak recording capture",
-                    ) =>
-            {
+            Self::Output if TEST_SOUND_META.matches(query) => Some(test_sound_row(state)),
+            Self::Input if recorder_match || MIC_METER_META.matches(query) => {
                 Some(mic_meter_row(state))
             }
             _ => None,
@@ -410,12 +474,7 @@ fn test_sound_row(state: &SettingsState) -> El {
     );
     option_row(
         look,
-        RowSpec::new(
-            "audio-test-sound",
-            "Test Output",
-            "Play a brief test sound on the active output device.",
-        )
-        .disabled(disabled),
+        TEST_SOUND_META.row_spec().disabled(disabled),
         test_btn,
     )
 }
@@ -434,34 +493,23 @@ fn mic_meter_row(state: &SettingsState) -> El {
         .child(level_meter_bar(look, "audio-mic-meter", normalized, active))
         .child(badge_pill(look, badge_text, badge_tone));
 
-    option_row(
-        look,
-        RowSpec::new(
-            "audio-mic-meter-row",
-            "Input Level",
-            "Live microphone peak meter (-45 to -15 dBFS) while an application captures audio.",
-        ),
-        meter_control,
-    )
+    option_row(look, MIC_METER_META.row_spec(), meter_control)
 }
 
 fn application_mixer_section(
     state: &SettingsState,
     look: &KylverLook,
-    needle: &str,
-    matches: &impl Fn(&str) -> bool,
+    query: &SearchQuery,
 ) -> Option<El> {
     let playback = state.audio.playback_streams();
     let record = state.audio.record_streams();
     let all_streams: Vec<&AudioStream> = playback.into_iter().chain(record).collect();
 
-    let static_match = matches(
-        "audio sound volume mute unmute mixer application app stream streams playback recording pipewire wireplumber",
-    );
+    let static_match = mixer_matches(state, query);
     let matching_streams: Vec<&AudioStream> = all_streams
         .iter()
         .copied()
-        .filter(|stream| static_match || stream_matches(stream, needle))
+        .filter(|stream| static_match || stream_matches(stream, query))
         .collect();
 
     if !static_match && matching_streams.is_empty() {
@@ -478,7 +526,7 @@ fn application_mixer_section(
                     .px(18.0)
                     .py(14.0)
                     .child(
-                        text("No applications are currently playing or recording audio.")
+                        text(MIXER_EMPTY_DESC)
                             .font(row_desc_font(look))
                             .color(look.kit.c.text_muted),
                     ),
@@ -573,20 +621,15 @@ fn build_stream_row(state: &SettingsState, look: &KylverLook, stream: &AudioStre
 fn system_sounds_section(
     state: &SettingsState,
     look: &KylverLook,
-    matches: &impl Fn(&str) -> bool,
+    query: &SearchQuery,
 ) -> Option<El> {
     let mut rows: Vec<Option<El>> = Vec::new();
 
-    if matches("audio sound chime notification notifications alert playback system") {
+    if NOTIFICATION_SOUND_META.matches(query) {
         let sound_enabled = state.shell_config.notifications.sound_enabled;
         rows.push(Some(switch_row(
             look,
-            RowSpec::new(
-                "audio-notification-sound",
-                "Notification Chime Sound",
-                "Play a subtle system alert chime when audible notifications arrive.",
-            )
-            .overridden(sound_enabled),
+            NOTIFICATION_SOUND_META.row_spec().overridden(sound_enabled),
             sound_enabled,
             |s, on, _| {
                 let mut next = s.shell_config.notifications.clone();
@@ -596,7 +639,7 @@ fn system_sounds_section(
         )));
     }
 
-    if matches("audio sound system bell visual both off terminal alert feedback") {
+    if SYSTEM_BELL_META.matches(query) {
         let current_mode = state.shell_config.audio.system_bell_mode;
         let choices: Vec<SegmentChoice> = SYSTEM_BELL_OPTIONS
             .iter()
@@ -610,12 +653,9 @@ fn system_sounds_section(
 
         rows.push(Some(option_row(
             look,
-            RowSpec::new(
-                "audio-system-bell-mode",
-                "System Bell",
-                "Choose audible, visual, or combined feedback for terminal and compositor bell events.",
-            )
-            .overridden(current_mode != SystemBellMode::default()),
+            SYSTEM_BELL_META
+                .row_spec()
+                .overridden(current_mode != SystemBellMode::default()),
             segmented_toggles(look, "audio-system-bell-mode", choices),
         )));
     }
@@ -848,35 +888,30 @@ fn format_stream_labels(stream: &AudioStream) -> (String, String) {
     (title, subtitle)
 }
 
-fn device_matches(device: &AudioDevice, needle: &str) -> bool {
-    device.description.to_ascii_lowercase().contains(needle)
-        || device.name.to_ascii_lowercase().contains(needle)
-        || device
-            .active_port
-            .as_deref()
-            .is_some_and(|p| p.to_ascii_lowercase().contains(needle))
-        || device
-            .profile
-            .as_deref()
-            .is_some_and(|p| p.to_ascii_lowercase().contains(needle))
+fn device_matches(device: &AudioDevice, query: &SearchQuery) -> bool {
+    query.matches_fields(&[
+        &device.description,
+        &device.name,
+        device.active_port.as_deref().unwrap_or(""),
+        device.profile.as_deref().unwrap_or(""),
+    ])
 }
 
-fn stream_matches(stream: &AudioStream, needle: &str) -> bool {
-    stream
-        .app_name
-        .as_deref()
-        .is_some_and(|a| a.to_ascii_lowercase().contains(needle))
-        || stream.description.to_ascii_lowercase().contains(needle)
-        || stream.name.to_ascii_lowercase().contains(needle)
+fn stream_matches(stream: &AudioStream, query: &SearchQuery) -> bool {
+    query.matches_fields(&[
+        stream.app_name.as_deref().unwrap_or(""),
+        &stream.description,
+        &stream.name,
+    ])
 }
 
-fn mic_recorder_matches(state: &SettingsState, needle: &str) -> bool {
+fn mic_recorder_matches(state: &SettingsState, query: &SearchQuery) -> bool {
     state
         .audio
         .mic_peak
         .recorder_app
         .as_deref()
-        .is_some_and(|app| app.to_ascii_lowercase().contains(needle))
+        .is_some_and(|app| query.matches_text(app))
 }
 
 #[cfg(test)]
@@ -1264,6 +1299,22 @@ mod tests {
             assert!(!build(&state, &mut layer).is_empty());
         }
         assert!(!matches_search(&state, "spotify"));
+    }
+
+    #[test]
+    fn empty_mixer_copy_only_matches_when_streams_are_empty() {
+        let host: Arc<dyn KylverSettingsHost> = Arc::new(InMemorySettingsHost::new());
+        let mut state = SettingsState::new(host, SettingsPage::Audio);
+        assert!(!state.audio.streams.is_empty());
+
+        assert!(!matches_search(&state, "No applications"));
+        state.search_query.replace_text("No applications");
+        let mut menu_layer = Vec::new();
+        assert!(build(&state, &mut menu_layer).is_empty());
+
+        state.audio.streams.clear();
+        assert!(matches_search(&state, "No applications"));
+        assert!(!build(&state, &mut menu_layer).is_empty());
     }
 
     #[test]

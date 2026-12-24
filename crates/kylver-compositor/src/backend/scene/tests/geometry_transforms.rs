@@ -73,6 +73,35 @@ fn unscale_clip_for_pose_aligns_scaled_content_with_screen_viewport_clip() {
 }
 
 #[test]
+fn unscale_clip_for_pose_handles_non_uniform_scale_and_passes_through_3d_tilt() {
+    let non_uniform = WindowPose {
+        rect: Rect::new(100.0, 100.0, 400.0, 200.0),
+        scale: 1.0,
+        scale_x: 0.5,
+        scale_y: 2.0,
+        anchor: Anchor { x: 0.5, y: 0.5 },
+        ..WindowPose::default()
+    };
+    let screen_clip = Rect::new(250.0, 100.0, 150.0, 200.0);
+    let local_clip = unscale_clip_for_pose(screen_clip, &non_uniform);
+    // Pivot is (300, 200); x0: 300 + (250-300)/0.5 = 200, x1: 300 + (400-300)/0.5 = 500
+    // y0: 200 + (100-200)/2 = 150, y1: 200 + (300-200)/2 = 250
+    assert_rect_approx(
+        local_clip,
+        Rect::new(200.0, 150.0, 300.0, 100.0),
+        1e-3,
+        "non-uniform unscaled clip",
+    );
+
+    let tilted = WindowPose {
+        rotate_y: 0.35,
+        perspective: 600.0,
+        ..non_uniform
+    };
+    assert_eq!(unscale_clip_for_pose(screen_clip, &tilted), screen_clip);
+}
+
+#[test]
 fn mirror_letterbox_viewport_preserves_aspect_ratio_across_letterbox_pillarbox_and_equal() {
     // 1. Identical aspect ratio (16:9 -> 16:9 scaled up): zero bars.
     assert_mirror_case(

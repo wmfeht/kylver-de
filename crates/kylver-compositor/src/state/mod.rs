@@ -217,6 +217,7 @@ pub struct KylverState {
     pub ssd_engine: SsdEngine,
     /// Set to `true` whenever decoration-relevant window, layout, theme, or plugin state changes.
     pub(crate) decorations_dirty: bool,
+    preferred_scale_sync_pending: bool,
     /// Monotonic revision bumped whenever managed window membership, metadata (`app_id`/`title`),
     /// or floating state changes (used by the O(1) `sync_window_decorations` fast-path skip key).
     metadata_revision: u64,
@@ -231,7 +232,7 @@ pub struct KylverState {
     /// Live `notify` filesystem watcher for `~/.config/kylver/keybinds.toml` hot-reloads.
     pub keybinds_watcher: Option<ThemeWatcher>,
     /// Path to persisted per-workspace layout selections (`~/.config/kylver/layouts.toml`).
-    workspace_layouts_path: Option<PathBuf>,
+    pub(crate) workspace_layouts_path: Option<PathBuf>,
     /// Live `notify` filesystem watcher for `~/.config/kylver/layouts.toml` hot-reloads.
     layouts_config_watcher: Option<ThemeWatcher>,
     /// Live `notify` filesystem watcher for layered `theme.toml` and `themes/*.toml` reloads.

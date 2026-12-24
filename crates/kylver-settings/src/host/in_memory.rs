@@ -2,12 +2,12 @@
 
 //! Deterministic settings state and observation of recorded host calls.
 
-use kylver_luau::KeybindOverrides;
+use kylver_luau::{KeybindOverrides, WorkspaceLayoutConfig};
 use kylver_protocol::ipc::{
     HdrCommand, MonitorCommand, OutputSummary, WindowRuleSummary, WindowSummary,
 };
 use kylver_services::{
-    AutostartEntry, BluetoothSnapshot, EditorTarget, PipeWireSnapshot, ShellConfig,
+    AutostartEntry, BluetoothSnapshot, DesktopApp, EditorTarget, PipeWireSnapshot, ShellConfig,
     SyncPluginDescriptor,
 };
 use kylver_tokens::hdr::{HdrContentPatch, SdrToHdrPatch};
@@ -17,9 +17,9 @@ use std::sync::Mutex;
 
 use crate::host::{
     ConfigFileKind, ConfigFileStatus, ConfigHealth, DecorationPackSummary, DisplaysSnapshot,
-    ExtensionSettingsDescriptor, HdrSettingsSnapshot, InputConfigSnapshot, NetworkSettingsSnapshot,
-    NotificationsRuntimeStatus, PinnedItemSummary, PowerLockSnapshot, ReloadAllReport,
-    ResetSelection, ThemeCatalogEntry,
+    ExtensionSettingsDescriptor, HdrSettingsSnapshot, InputConfigSnapshot, LayoutPluginSummary,
+    NetworkSettingsSnapshot, NotificationsRuntimeStatus, PinnedItemSummary, PowerLockSnapshot,
+    ReloadAllReport, ResetSelection, ThemeCatalogEntry,
 };
 
 pub(super) mod audio;
@@ -33,6 +33,7 @@ mod fixtures;
 pub(super) mod hdr;
 pub(super) mod input;
 pub(super) mod keybinds;
+pub(super) mod layouts;
 pub(super) mod maintenance;
 pub(super) mod network;
 pub(super) mod notifications;
@@ -51,6 +52,8 @@ struct InMemoryInner {
     keybinds: KeybindOverrides,
     extensions: Vec<ExtensionSettingsDescriptor>,
     decorations: Vec<DecorationPackSummary>,
+    layouts: Vec<LayoutPluginSummary>,
+    workspace_layouts: WorkspaceLayoutConfig,
     active_layout: String,
     bar_hidden: bool,
     stay_awake: bool,
@@ -64,6 +67,7 @@ struct InMemoryInner {
     audio: PipeWireSnapshot,
     power_lock: PowerLockSnapshot,
     autostart: Vec<AutostartEntry>,
+    installed_apps: Vec<DesktopApp>,
     sync_enabled: bool,
     sync_auto: bool,
     sync_global_tone: ThemeTone,
@@ -73,6 +77,7 @@ struct InMemoryInner {
     launcher_reloads: u32,
     workflow_reloads: u32,
     decoration_reloads: u32,
+    layout_reloads: u32,
     reload_all_calls: u32,
     reload_all_report_override: Option<ReloadAllReport>,
     network_scans: u32,
@@ -98,6 +103,7 @@ struct InMemoryInner {
     fail_confirm_monitors: BTreeMap<String, String>,
     fail_revert_monitors: BTreeMap<String, String>,
     fail_ddc_set: Option<String>,
+    fail_pin_write: Option<String>,
     async_brightness_errors: Vec<(Option<String>, String)>,
     held_brightness_targets: BTreeSet<Option<String>>,
     bluetooth_cancel_pairing_calls: Vec<String>,
@@ -163,6 +169,10 @@ impl InMemorySettingsHost {
         self.lock().decoration_reloads
     }
 
+    pub fn layout_reloads(&self) -> u32 {
+        self.lock().layout_reloads
+    }
+
     /// Returns how many times `reload_all` was called in tests.
     #[must_use]
     pub fn reload_all_calls(&self) -> u32 {
@@ -171,6 +181,14 @@ impl InMemorySettingsHost {
 
     pub fn set_reload_all_report(&self, report: Option<ReloadAllReport>) {
         self.lock().reload_all_report_override = report;
+    }
+
+    pub fn set_pinned_items(&self, items: Vec<PinnedItemSummary>) {
+        self.lock().pinned_items = items;
+    }
+
+    pub fn set_pin_write_error(&self, message: Option<String>) {
+        self.lock().fail_pin_write = message;
     }
 
     /// Returns how many times `network_scan` was called in tests.
@@ -358,6 +376,10 @@ impl InMemorySettingsHost {
     /// Replaces the in-memory `rules/*.toml` fixture list for headless tests.
     pub fn set_window_rules(&self, rules: Vec<WindowRuleSummary>) {
         self.lock().window_rules = rules;
+    }
+
+    pub fn set_installed_apps(&self, apps: Vec<DesktopApp>) {
+        self.lock().installed_apps = apps;
     }
 
     /// Overrides whether the host reports an active optimistic brightness hold for `target`

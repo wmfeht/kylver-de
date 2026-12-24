@@ -313,3 +313,58 @@ fn check_transformed_hits(
         }
     }
 }
+
+#[test]
+fn spring_reconciler_smoothly_interpolates_non_uniform_scale_and_3d_pose() {
+    let mut state = CompositorState::new(Size::new(1280, 720));
+    let w1 = state.allocate_window_id();
+    let mut poses = BTreeMap::new();
+    poses.insert(
+        w1,
+        WindowPose {
+            rect: Rect::new(200.0, 120.0, 400.0, 300.0),
+            ..WindowPose::default()
+        },
+    );
+    let mut engine = CustomPoseLayout { poses };
+    let _ = crate::reduce_with_layout(
+        &mut state,
+        Action::WindowAdded { id: w1 },
+        Some(&mut engine),
+    );
+    let mut reconciler = SpringReconciler::new(SpringConfig::default());
+    settle_with_limit(&mut reconciler, &state, 180);
+
+    let target = WindowPose {
+        rect: Rect::new(200.0, 120.0, 400.0, 300.0),
+        scale_x: 1.3,
+        scale_y: 0.7,
+        rotate_x: 0.25,
+        rotate_y: -0.45,
+        perspective: 800.0,
+        ..WindowPose::default()
+    };
+    engine.poses.insert(w1, target.clone());
+    let _ = crate::reduce_with_layout(&mut state, Action::Relayout, Some(&mut engine));
+
+    reconciler.reconcile(&state, 1.0 / 60.0);
+    let mid = reconciler.visual_pose(w1).expect("mid pose");
+    assert!(mid.scale_x > 1.0 && mid.scale_x < target.scale_x);
+    assert!(mid.scale_y < 1.0 && mid.scale_y > target.scale_y);
+    assert!(mid.rotate_x > 0.0 && mid.rotate_x < target.rotate_x);
+    assert!(mid.rotate_y < 0.0 && mid.rotate_y > target.rotate_y);
+    assert!(
+        mid.perspective > target.perspective,
+        "interpolating inv_perspective must start farther than target (never crossing near plane): {}",
+        mid.perspective
+    );
+    assert!(mid.projected_aabb().is_some());
+
+    settle_with_limit(&mut reconciler, &state, 240);
+    let settled = reconciler.visual_pose(w1).expect("settled pose");
+    assert_eq!(settled.scale_x, target.scale_x);
+    assert_eq!(settled.scale_y, target.scale_y);
+    assert_eq!(settled.rotate_x, target.rotate_x);
+    assert_eq!(settled.rotate_y, target.rotate_y);
+    assert_eq!(settled.perspective, target.perspective);
+}

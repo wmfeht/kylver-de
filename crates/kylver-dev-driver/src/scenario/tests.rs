@@ -79,11 +79,11 @@ fn mixed_files_require_distinct_scenarios_and_preflight_unselected_hosts() {
 
 #[test]
 fn validates_theme_launcher_pins_and_view_options_before_launch() {
-    let ok = r#"{"version":1,"scenario":"theme-launcher","host":"offline","fixture":"rich","theme":"tokyo-night","view":{"kind":"launcher"},"launcher_pins":"grid","variants":[{"id":"a"},{"id":"b","theme":"nord","launcher_pins":"list"}]}
+    let ok = r#"{"version":1,"scenario":"theme-launcher","host":"offline","fixture":"rich","theme":"tokyo-night","view":{"kind":"launcher"},"launcher_pins":"list","variants":[{"id":"a"},{"id":"b","theme":"nord","launcher_pins":"list"}]}
 {"expect":{"focus":{"window_focused":true}},"message":"focused"}"#;
     let runs = parse(ok).expect("valid options");
     assert_eq!(runs[0].variant.theme.as_deref(), Some("tokyo-night"));
-    assert_eq!(runs[0].variant.launcher_pins, Some(LauncherPins::Grid));
+    assert_eq!(runs[0].variant.launcher_pins, Some(LauncherPins::List));
     assert_eq!(runs[1].variant.theme.as_deref(), Some("nord"));
     assert_eq!(runs[1].variant.launcher_pins, Some(LauncherPins::List));
 
@@ -92,6 +92,8 @@ fn validates_theme_launcher_pins_and_view_options_before_launch() {
         r#"{"version":1,"scenario":"t","host":"offline","fixture":"rich","theme":"nord "}"#,
         r#"{"version":1,"scenario":"t","host":"offline","fixture":"rich","theme":null}"#,
         r#"{"version":1,"scenario":"t","host":"offline","fixture":"rich","launcher_pins":"stack"}"#,
+        r#"{"version":1,"scenario":"t","host":"offline","fixture":"rich","view":{"kind":"launcher"},"launcher_pins":"grid"}"#,
+        r#"{"version":1,"scenario":"t","host":"offline","fixture":"rich","view":{"kind":"launcher","pins":"grid"}}"#,
         r#"{"version":1,"scenario":"t","host":"offline","fixture":"rich","launcher_pins":null}"#,
         r#"{"version":1,"scenario":"t","host":"offline","fixture":"rich","view":{"kind":"launcher","pins":"grid"},"launcher_pins":"list"}"#,
         r#"{"version":1,"scenario":"t","host":"offline","fixture":"rich","view":{"kind":"settings","target":"not-a-page"}}"#,

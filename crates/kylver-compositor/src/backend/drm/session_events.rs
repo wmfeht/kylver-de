@@ -217,6 +217,7 @@ fn handle_session_pause(rt: &mut DrmRuntime) {
         ipc.suspend_broker(&rt.state);
         ipc.flush_broker_releases(&mut rt.state);
     }
+    let _ = rt.state.hdr_store.force_clear_all_calibration_patches();
     rt.state.reset_input_state_for_session_pause();
     rt.locked_frame_submitted = false;
     let mut pending_overlay_dones = Vec::new();
@@ -501,6 +502,7 @@ fn handle_session_activate(rt: &mut DrmRuntime) {
         "libseat session activated; resuming DRM, reapplying libinput settings, reconciling outputs, and restoring color state"
     );
     rt.vt_switch_hdr_recovery_deadline = None;
+    let _ = rt.state.hdr_store.force_clear_all_calibration_patches();
     rt.locked_frame_submitted = false;
     for slot in rt.outputs.values_mut() {
         slot.locked_frame_pending = false;

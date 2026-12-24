@@ -2,7 +2,7 @@
 
 //! Observe the same foreign handle through creation, metadata changes and destruction.
 use super::{ForeignListObserver, ObservedForeignHandle, fixture::App};
-use kylver_compositor::{BackendKind, CompositorConfig, ShellOwnershipMode, spawn_headless};
+use kylver_compositor::spawn_headless;
 use kylver_core::Size;
 use std::{
     os::unix::net::UnixStream,
@@ -69,14 +69,9 @@ impl ForeignListObserver {
 pub(super) fn track_editor() {
     let dir = tempfile::tempdir().expect("tempdir");
     let sock = dir.path().join("kylver-foreign-tl.sock");
-    let handle = spawn_headless(CompositorConfig {
-        backend: BackendKind::Headless,
-        socket_name: Some(sock.to_string_lossy().into_owned()),
-        initial_size: Size::new(1280, 720),
-        shell_ownership: ShellOwnershipMode::Disabled,
-        ..CompositorConfig::default()
-    })
-    .expect("spawn headless compositor");
+    let cfg = crate::common::TestConfig::in_dir(dir.path()).with_socket_path(&sock);
+    let handle = spawn_headless(cfg.compositor_config(Size::new(1280, 720)))
+        .expect("spawn headless compositor");
 
     // 1. Connect observer binding `ext_foreign_toplevel_list_v1`.
     let obs_conn = Connection::from_socket(

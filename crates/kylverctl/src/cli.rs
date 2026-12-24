@@ -283,7 +283,7 @@ impl Command {
             ),
             Self::Monitor { command } => command.to_request(),
             Self::NightLight { command } => command.to_request(),
-            Self::Hdr { command } => command.to_request(),
+            Self::Hdr { command } => return command.to_request(),
             Self::Rules { command } => command.to_request(),
             Self::Shell { command } => command.to_request(),
             Self::Settings { page } => ControlRequest::Settings { page: page.clone() },
@@ -392,6 +392,9 @@ pub enum LayoutSubcommand {
     /// List all registered layout plugins.
     List,
 
+    /// Rescan and reload `.luau` layout plugins from disk.
+    Reload,
+
     /// Dispatch a named layout command with optional `key=value` arguments to the active layout.
     Cmd {
         /// Layout command name (for example: `set_column_width`, `maximize_column`).
@@ -424,6 +427,7 @@ impl LayoutSubcommand {
                 output: output.clone(),
             },
             Self::List => ControlRequest::LayoutList,
+            Self::Reload => ControlRequest::LayoutReload,
             Self::Cmd {
                 command,
                 output,

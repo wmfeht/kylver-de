@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: MIT
 
-use super::{access_point_matches, format_band_label, keyed_group_card};
+use super::{access_point_matches, device_matches, format_band_label, keyed_group_card};
 use crate::controls::{
     BadgeTone, RowSpec, action_button, badge_pill, compact_font, control_border, icon_button,
     option_row, row_desc_font, row_title_font, signal_badge, small_medium_font, switch_row,
 };
 use crate::host::SavedNetworkProfile;
+use crate::search::{SearchMeta, SearchQuery};
 use crate::state::SettingsState;
 use kylver_kit::{IconName, KylverLook};
 use kylver_services::NetworkKind;
@@ -13,40 +14,79 @@ use kylver_services::{NetworkSnapshot, WifiAccessPoint};
 use rune::{El, Key, KeyEvent, TextEdit, Tx, col, row, text, text_input};
 use std::collections::HashMap;
 
+const WIFI_META: SearchMeta = SearchMeta::new(
+    "network-wifi-radio",
+    "Wi-Fi",
+    "Turn the wireless radio on or off. Available networks scan.",
+    "wifi wi-fi wireless radio scan ssid passphrase password signal band frequency",
+);
+
+fn matches_wifi_device(state: &SettingsState, query: &SearchQuery) -> bool {
+    state
+        .network
+        .snapshot
+        .devices
+        .iter()
+        .any(|d| d.kind == NetworkKind::Wifi && device_matches(d, query))
+}
+
+pub(super) fn matches_query(state: &SettingsState, query: &SearchQuery) -> bool {
+    if WIFI_META.matches(query) || matches_wifi_device(state, query) {
+        return true;
+    }
+    let snap = &state.network.snapshot;
+    sort_and_dedup_access_points(&snap.access_points, snap.active_ssid.as_deref())
+        .iter()
+        .any(|ap| access_point_matches(ap, query))
+}
+
 pub(super) fn wifi_section(
     state: &SettingsState,
     look: &KylverLook,
-    needle: &str,
-    matches: &impl Fn(&str) -> bool,
+    query: &SearchQuery,
 ) -> Option<El> {
-    let net = &state.network;
-    let snap = &net.snapshot;
-
+    let snap = &state.network.snapshot;
     let sorted_aps = sort_and_dedup_access_points(&snap.access_points, snap.active_ssid.as_deref());
-    let static_wifi_match = matches("wifi wi-fi wireless radio scan ssid passphrase signal band");
-    let matching_aps: Vec<&WifiAccessPoint> = sorted_aps
-        .iter()
-        .filter(|ap| static_wifi_match || access_point_matches(ap, needle))
-        .collect();
+    let static_wifi_match = WIFI_META.matches(query) || matches_wifi_device(state, query);
+    let matching_aps = filtered_access_points(&sorted_aps, static_wifi_match, query);
 
     if !static_wifi_match && matching_aps.is_empty() {
         return None;
     }
 
-    let mut rows: Vec<(String, El)> = Vec::new();
-
+    let mut rows = Vec::new();
     if static_wifi_match {
         rows.push(("radio".to_owned(), radio_row(look, snap)));
         rows.push(("scan".to_owned(), scan_row(look, snap, &sorted_aps)));
     }
-    if !snap.wireless_enabled || matching_aps.is_empty() {
-        rows.push(empty_wifi_row(look, snap.wireless_enabled));
-    } else {
-        for ap in matching_aps {
-            append_access_point(state, ap, &mut rows);
-        }
-    }
+    append_wifi_rows(state, &matching_aps, &mut rows);
     keyed_group_card(look, "network-card-wifi", rows)
+}
+
+fn filtered_access_points<'a>(
+    sorted_aps: &'a [WifiAccessPoint],
+    static_wifi_match: bool,
+    query: &SearchQuery,
+) -> Vec<&'a WifiAccessPoint> {
+    sorted_aps
+        .iter()
+        .filter(|ap| static_wifi_match || access_point_matches(ap, query))
+        .collect()
+}
+
+fn append_wifi_rows(
+    state: &SettingsState,
+    matching_aps: &[&WifiAccessPoint],
+    rows: &mut Vec<(String, El)>,
+) {
+    let wireless_enabled = state.network.snapshot.wireless_enabled;
+    if !wireless_enabled || matching_aps.is_empty() {
+        rows.push(empty_wifi_row(&state.look, wireless_enabled));
+        return;
+    }
+    for ap in matching_aps {
+        append_access_point(state, ap, rows);
+    }
 }
 
 fn radio_row(look: &KylverLook, snap: &NetworkSnapshot) -> El {
@@ -670,5 +710,61 @@ mod tests {
         for unsaved in ["Studio-Guest", "Wired-Office", ""] {
             assert!(!is_saved_ssid(&profiles, unsaved), "{unsaved}");
         }
+    }
+
+    #[test]
+    fn matches_query_uses_deduped_non_empty_access_points() {
+        let host = std::sync::Arc::new(crate::host::InMemorySettingsHost::new());
+        let mut state = SettingsState::new(host, crate::state::SettingsPage::Network);
+        state.network.snapshot = NetworkSnapshot {
+            available: true,
+            wireless_enabled: true,
+            access_points: vec![
+                WifiAccessPoint {
+                    ssid: "   ".to_owned(),
+                    bssid: "00:00:00:00:00:01".to_owned(),
+                    strength: 95,
+                    frequency_mhz: 6115,
+                    band: "6ghz".to_owned(),
+                    secured: true,
+                    active: false,
+                },
+                WifiAccessPoint {
+                    ssid: "OfficeMesh".to_owned(),
+                    bssid: "AA:AA:AA:00:00:01".to_owned(),
+                    strength: 48,
+                    frequency_mhz: 2437,
+                    band: "2.4ghz".to_owned(),
+                    secured: true,
+                    active: false,
+                },
+                WifiAccessPoint {
+                    ssid: "OfficeMesh".to_owned(),
+                    bssid: "AA:AA:AA:00:00:02".to_owned(),
+                    strength: 88,
+                    frequency_mhz: 5200,
+                    band: "5ghz".to_owned(),
+                    secured: true,
+                    active: false,
+                },
+            ],
+            ..NetworkSnapshot::default()
+        };
+
+        for non_visible in ["2.4 GHz", "6 GHz"] {
+            let query = SearchQuery::parse(non_visible);
+            assert!(
+                !matches_query(&state, &query),
+                "deduped/hidden AP band `{non_visible}` must not match"
+            );
+            assert!(
+                wifi_section(&state, &state.look, &query).is_none(),
+                "deduped/hidden AP band `{non_visible}` must not render"
+            );
+        }
+
+        let winning_band = SearchQuery::parse("5 GHz");
+        assert!(matches_query(&state, &winning_band));
+        assert!(wifi_section(&state, &state.look, &winning_band).is_some());
     }
 }

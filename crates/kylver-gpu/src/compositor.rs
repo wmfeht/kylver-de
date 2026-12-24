@@ -21,6 +21,7 @@ mod geometry;
 mod gpu_state;
 mod hdr_output;
 mod hdr_uniforms;
+mod icc_cache;
 mod pass_encoder;
 mod pipelines;
 mod readback;
@@ -48,22 +49,30 @@ pub use color_matrix::{
 };
 pub use geometry::{OutputNdcBasis, PhysicalRect, hidpi_ssd_surface_size, sanitize_scissor_rects};
 pub use hdr_output::{
-    HDR_OUTPUT_WGSL, HdrOutputEncodeParams, HdrOutputEncodePass, HdrOutputUniforms,
-    OutputTargetEncoding,
+    CalibrationPatchParams, FLAG_CALIBRATION_LUT_ACTIVE, FLAG_LUT_OUTPUT_IS_ENCODED,
+    FLAG_LUT_TETRAHEDRAL, FLAG_RAW_PATCH_BYPASS, HDR_OUTPUT_WGSL, HdrOutputCalibration,
+    HdrOutputEncodeOptions, HdrOutputEncodeParams, HdrOutputEncodePass, HdrOutputEncodeTarget,
+    HdrOutputUniforms, LUT_SHAPER_MODE_MASK, LUT_SHAPER_MODE_SHIFT, LutShaperMode,
+    OutputLutDescriptor, OutputLutUpload, OutputTargetEncoding, compute_calibration_patch_rect,
 };
 pub(crate) use hdr_uniforms::sanitize_positive;
 pub use hdr_uniforms::{
     ALPHA_MODE_PREMULTIPLIED_ELECTRICAL, ALPHA_MODE_PREMULTIPLIED_OPTICAL, ALPHA_MODE_STRAIGHT,
-    COLOR_FLAG_ALPHA_MODE_MASK, COLOR_FLAG_HDR_PASSTHROUGH_UNCLIPPED, COLOR_FLAG_LIMITED_RANGE,
-    COLOR_FLAG_OUTPUT_IS_SDR, COLOR_FLAG_TARGET_IS_SRGB_FORMAT,
+    COLOR_FLAG_ALPHA_MODE_MASK, COLOR_FLAG_CALIBRATED_SDR_LINEAR_BT2020,
+    COLOR_FLAG_GAMUT_INTENT_RELATIVE, COLOR_FLAG_HDR_PASSTHROUGH_UNCLIPPED,
+    COLOR_FLAG_LIMITED_RANGE, COLOR_FLAG_OUTPUT_IS_SDR, COLOR_FLAG_TARGET_IS_SRGB_FORMAT,
     DEFAULT_EXT_LINEAR_PRIMARY_MAX_NITS, HDR_TONE_MAP_BT2390_EETF, HDR_TONE_MAP_HARD_CLIP,
     HDR_TONE_MAP_PASSTHROUGH, HDR_TONE_MAP_SPLINE_ROLLOFF, HdrQuadUniforms,
-    INPUT_KIND_DESKTOP_CHROME_SDR, INPUT_KIND_EXT_LINEAR, INPUT_KIND_HLG,
-    INPUT_KIND_LINEAR_BT2020_PASSTHROUGH, INPUT_KIND_PQ, INPUT_KIND_SDR, ITM_MODE_AUTO_HDR,
-    ITM_MODE_HIGHLIGHT_ROLLOUT, ITM_MODE_OFF, LIMITED_RANGE_8BIT_OFFSET, LIMITED_RANGE_8BIT_SCALE,
-    LIMITED_RANGE_10BIT_OFFSET, LIMITED_RANGE_10BIT_SCALE, QuadColorUniforms, SDR_EOTF_GAMMA22,
-    SDR_EOTF_GAMMA24, SDR_EOTF_POWER, SDR_EOTF_SRGB_PIECEWISE, ScenePipelineMode,
-    linearize_clear_color,
+    INPUT_KIND_DESKTOP_CHROME_SDR, INPUT_KIND_EXT_LINEAR, INPUT_KIND_HLG, INPUT_KIND_ICC_LUT_3D,
+    INPUT_KIND_ICC_MATRIX_TRC, INPUT_KIND_LINEAR_BT2020_PASSTHROUGH, INPUT_KIND_PQ, INPUT_KIND_SDR,
+    ITM_MODE_AUTO_HDR, ITM_MODE_HIGHLIGHT_ROLLOUT, ITM_MODE_OFF, LIMITED_RANGE_8BIT_OFFSET,
+    LIMITED_RANGE_8BIT_SCALE, LIMITED_RANGE_10BIT_OFFSET, LIMITED_RANGE_10BIT_SCALE,
+    QuadColorUniforms, SDR_EOTF_BT1886, SDR_EOTF_GAMMA22, SDR_EOTF_GAMMA24, SDR_EOTF_POWER,
+    SDR_EOTF_SRGB_PIECEWISE, ScenePipelineMode, linearize_clear_color,
+};
+pub use icc_cache::{
+    ICC_CACHE_CAPACITY, ICC_LUT_3D_SIZE, ICC_TRC_TABLE_LEN, IccCacheStats, IccProfilePayload,
+    IccProfileUpload,
 };
 pub use readback::{
     f16_to_f32, readback_texture_rgb10a2, readback_texture_rgba, readback_texture_rgba_f32,
@@ -469,6 +478,28 @@ impl SceneCompositor {
             BindGroupKey::SceneTexture(_) => true,
         });
         self.stats.cached_bind_groups = self.gpu.cached_bind_groups.len();
+    }
+
+    pub fn clear_icc_cache(&mut self) {
+        self.gpu.clear_icc_cache();
+    }
+
+    pub fn upload_icc_profile(
+        &mut self,
+        ctx: &VulkanHostContext,
+        upload: IccProfileUpload<'_>,
+    ) -> Result<bool, GpuError> {
+        self.gpu.upload_icc_profile(ctx, upload)
+    }
+
+    #[must_use]
+    pub fn has_icc_profile(&self, digest: [u8; 32]) -> bool {
+        self.gpu.has_icc_profile(digest)
+    }
+
+    #[must_use]
+    pub fn icc_cache_stats(&self) -> IccCacheStats {
+        self.gpu.icc_cache_stats()
     }
 
     /// Drops all cached texture bind groups (for example when external textures are recreated).

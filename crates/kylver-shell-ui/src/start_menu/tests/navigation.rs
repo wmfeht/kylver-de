@@ -4,7 +4,7 @@ use super::*;
 
 #[test]
 fn typing_filters_apps_and_windows_and_return_dispatches_launch_or_focus() {
-    let mut menu = MenuPanel::with_layout(LauncherLayout::StartMenu);
+    let mut menu = MenuPanel::default_visible();
     menu.panel.on_keyboard_enter();
 
     // Type "btop" -> filters to TUI app Btop Monitor.
@@ -52,11 +52,10 @@ fn typing_filters_apps_and_windows_and_return_dispatches_launch_or_focus() {
 }
 
 #[test]
-fn ctrl_1_through_9_launches_pinned_slots_and_omacast_uses_4_columns() {
-    let mut menu = MenuPanel::with_layout(LauncherLayout::Omacast);
-    assert_eq!(menu.state().pinned_cols(), 4);
-    assert_eq!(panel_size(LauncherLayout::Omacast), (960.0, 600.0));
-    assert_eq!(panel_size(LauncherLayout::StartMenu), (780.0, 760.0));
+fn ctrl_1_through_9_launches_pinned_slots_in_list_layout() {
+    let mut menu = MenuPanel::default_visible();
+    assert_eq!(menu.state().pinned_cols(), 1);
+    assert_eq!(panel_size(), (960.0, 600.0));
 
     menu.panel.on_keyboard_enter();
     let alt = Mods {
@@ -102,7 +101,7 @@ fn ctrl_1_through_9_launches_pinned_slots_and_omacast_uses_4_columns() {
 
 #[test]
 fn escape_clears_query_first_then_dismisses_and_scrim_click_dismisses() {
-    let mut menu = MenuPanel::with_layout(LauncherLayout::StartMenu);
+    let mut menu = MenuPanel::default_visible();
     menu.panel.on_keyboard_enter();
 
     // Type query "fire".
@@ -149,31 +148,25 @@ fn assert_selected(menu: &mut MenuPanel, key: &str, role: &str) {
 
 #[test]
 fn launcher_selection_tracks_the_active_pane_and_calculator() {
-    for (layout, role) in [
-        (PinnedLayout::List, "option"),
-        (PinnedLayout::Tiles, "gridcell"),
-    ] {
-        let mut state = fixture_state();
-        state.config.pinned_layout = layout;
-        let mut menu = MenuPanel::visible(state);
-        menu.panel.on_keyboard_enter();
-        let first = tree_row_key(&menu.state().tree_rows[0].item_id);
-        assert_selected(&mut menu, &first, "option");
-        menu.press(Key::Tab);
-        let pin = pinned_tile_key(&menu.state().pinned_tiles[0].item_id);
-        assert_selected(&mut menu, &pin, role);
-        menu.type_text("6 * 7");
-        assert_eq!(
-            menu.state().search_rows[0].section,
-            SearchSection::Calculator
-        );
-        assert_selected(&mut menu, &row_element_key(0), "option");
-    }
+    let state = fixture_state();
+    let mut menu = MenuPanel::visible(state);
+    menu.panel.on_keyboard_enter();
+    let first = tree_row_key(&menu.state().tree_rows[0].item_id);
+    assert_selected(&mut menu, &first, "option");
+    menu.press(Key::Tab);
+    let pin = pinned_tile_key(&menu.state().pinned_tiles[0].item_id);
+    assert_selected(&mut menu, &pin, "option");
+    menu.type_text("6 * 7");
+    assert_eq!(
+        menu.state().search_rows[0].section,
+        SearchSection::Calculator
+    );
+    assert_selected(&mut menu, &row_element_key(0), "option");
 }
 
 #[test]
 fn keyboard_navigation_ctrl_shortcuts_and_collapsible_recent_folder() {
-    let mut menu = MenuPanel::with_layout(LauncherLayout::StartMenu);
+    let mut menu = MenuPanel::default_visible();
     menu.panel.on_keyboard_enter();
 
     // Tab switches Home focus from Menu to Pinned and back.
@@ -228,22 +221,22 @@ fn keyboard_navigation_ctrl_shortcuts_and_collapsible_recent_folder() {
 
 #[test]
 fn page_navigation_shift_tab_breadcrumb_back_and_context_sync() {
-    let mut menu = MenuPanel::with_layout(LauncherLayout::StartMenu);
+    let mut menu = MenuPanel::default_visible();
     menu.panel.on_keyboard_enter();
 
-    // Navigate via dotted path `appearance.themes`, verify breadcrumbs, then Backspace back.
-    let _ = menu.command("show", "appearance.themes");
+    // Navigate via dotted path `appearance`, verify breadcrumbs, then Backspace back.
+    let _ = menu.command("show", "appearance");
     menu.frame(0.0);
     assert!(matches!(
         &menu.state().mode,
         ViewMode::Browse { route, breadcrumbs }
-            if route == "appearance.themes"
-                && breadcrumbs == &["Appearance".to_owned(), "Themes".to_owned()]
+            if route == "appearance"
+                && breadcrumbs == &["Appearance".to_owned()]
     ));
 
-    // PageDown / PageUp and Tab / Shift+Tab navigate the theme list.
+    // PageDown / PageUp and Tab / Shift+Tab navigate the submenu list.
     let count = menu.state().browse_rows.len();
-    assert!(count >= 4);
+    assert!(count >= 2);
     menu.press(Key::PageDown);
     assert_eq!(menu.state().browse_selected, count - 1);
     menu.press(Key::PageUp);
@@ -258,13 +251,8 @@ fn page_navigation_shift_tab_breadcrumb_back_and_context_sync() {
     menu.key(Key::Tab, shift);
     assert_eq!(menu.state().browse_selected, 0);
 
-    // Backspace steps back from `appearance.themes` -> `appearance` -> `Home`.
+    // Backspace steps back from `appearance` -> `Home`.
     menu.press(Key::Backspace);
-    assert!(matches!(
-        &menu.state().mode,
-        ViewMode::Browse { route, .. } if route == "appearance"
-    ));
-    menu.press(Key::Left);
     assert_eq!(menu.state().mode, ViewMode::Home);
 
     // Context sync applies live theme preset from ServiceHub without touching disk.
@@ -278,7 +266,7 @@ fn page_navigation_shift_tab_breadcrumb_back_and_context_sync() {
 
 #[test]
 fn ctrl_comma_and_settings_menu_item_emit_open_settings_and_hide_launcher() {
-    let mut menu = MenuPanel::with_layout(LauncherLayout::StartMenu);
+    let mut menu = MenuPanel::default_visible();
     menu.panel.on_keyboard_enter();
 
     // 1. Ctrl+, emits OpenSettings(None) followed by HideLauncher.

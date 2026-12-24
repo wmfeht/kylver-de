@@ -42,6 +42,7 @@ fn default_action_confirmation(request: &ControlRequest) -> String {
         ControlRequest::LayoutCommand { command, .. } => {
             format!("Dispatched layout command {command}")
         }
+        ControlRequest::LayoutReload => "Layouts reloaded".to_owned(),
         ControlRequest::Overview { action } => overview_confirmation(action),
         ControlRequest::WindowList => "No open windows.".to_owned(),
         ControlRequest::WindowFocus { id } => format!("Focused window {id}"),

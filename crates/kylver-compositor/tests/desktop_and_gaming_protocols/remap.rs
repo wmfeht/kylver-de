@@ -197,14 +197,14 @@ fn assert_metadata(state: &KylverState, w2_remapped_id: WindowId) {
 }
 
 pub(super) fn modal_with_renderer_buffers() {
-    let (display, state) = Desktop::start(
+    let (display, state, _tmp) = Desktop::start(
         "wayland-unmap-renderer-buffers",
         Size::new(1600, 900),
         true,
         None,
     );
 
-    let mut desktop = Desktop::connect(display, state);
+    let mut desktop = Desktop::connect(display, state, _tmp);
 
     // 1. Initial empty commit before buffer attach must NOT trigger spurious unmap.
     let p_window = desktop.app.titled("parent-win");

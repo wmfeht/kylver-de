@@ -15,6 +15,7 @@
 //!    toggle, and `Mod+Shift+P` / `Mod+Slash` opening `kylver.menu-dialog` in `power` and
 //!    `keybindings` modes.
 
+mod common;
 #[path = "hardware_keys_and_tooltips_e2e/two_process.rs"]
 mod two_process;
 
@@ -22,7 +23,7 @@ use std::fs::File;
 use std::io::Write;
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
@@ -38,7 +39,6 @@ use kylver_protocol::wayland::client::{
     },
     kylver_shell_panel_v1::KylverShellPanelV1,
 };
-use kylver_tokens::ThemeStore;
 use smithay::{
     backend::input::{KeyState, Keycode},
     reexports::wayland_server::{Client, Display},
@@ -95,28 +95,11 @@ fn create_isolated_state(
     output_size: Size,
 ) -> (Display<KylverState>, KylverState) {
     let display: Display<KylverState> = Display::new().expect("create Wayland display");
-    let dh = display.handle();
-
-    let layouts_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../layouts");
-    let workflows_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../workflows");
-    let theme_path = tmp.path().join("theme.toml");
-    let keybinds_path = tmp.path().join("keybinds.toml");
-    let settings_sock = tmp.path().join("kylver-settings.sock");
-
-    let theme_store = ThemeStore::load_from_paths(None, Some(theme_path));
-    let mut state = KylverState::new_with_config_paths(
-        dh,
-        socket_name.to_owned(),
-        output_size,
-        true,
-        Some(&layouts_dir),
-        Some(&workflows_dir),
-        None,
-        theme_store,
-        Some(keybinds_path),
-        Some(settings_sock),
-    )
-    .expect("initialize isolated KylverState");
+    let cfg = common::TestConfig::in_dir(tmp.path());
+    let (mut state, _tmp) = cfg
+        .with_renderer_buffers(true)
+        .new_state(display.handle(), socket_name.to_owned(), output_size)
+        .expect("initialize isolated KylverState");
     state.headless_mode = true;
     (display, state)
 }

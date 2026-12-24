@@ -78,6 +78,7 @@ mod stash;
 mod tablet_delivery;
 mod tablet_pressure;
 mod touch;
+mod universal_copy_paste;
 mod wayland_toplevel;
 #[cfg(debug_assertions)]
 mod window_binding;

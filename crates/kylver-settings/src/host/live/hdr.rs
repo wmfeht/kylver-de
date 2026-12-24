@@ -3,9 +3,15 @@
 //! Live compositor IPC bridge for HDR calibration, defaults, capture, rules, and presets.
 
 use std::fs;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use kylver_protocol::ipc::{
     ControlRequest, ControlResponse, HdrCommand, HdrPresetTarget, HdrSaveScope,
+};
+use kylver_services::calibration::{
+    DEFAULT_SENSOR_PROBE_TIMEOUT, SensorProbeResult, default_ccss_dirs, discover_tools,
+    list_ccss_in_dirs, parse_sensor_probe_output,
 };
 use kylver_tokens::hdr::{
     CaptureHdrConfig, CaptureHdrPatch, HdrConfigFile, HdrContentPatch, HdrDefaultsConfig,
@@ -14,7 +20,10 @@ use kylver_tokens::hdr::{
 };
 use serde_json::Value;
 
-use crate::host::{HdrSettingsSnapshot, HostResult, LiveSettingsHost};
+use crate::host::{
+    CalibrationPatchSetRequest, CalibrationPreflightReport, HdrSettingsSnapshot, HostResult,
+    LiveSettingsHost, OutputCalibrationStatusSnapshot,
+};
 
 pub(in crate::host) fn load_hdr_settings(host: &LiveSettingsHost) -> HdrSettingsSnapshot {
     let mut snap = HdrSettingsSnapshot::default();
@@ -211,6 +220,150 @@ pub(in crate::host) fn hdr_preset_apply(
 
 pub(in crate::host) fn hdr_reload(host: &LiveSettingsHost) -> HostResult {
     send_hdr(host, HdrCommand::Reload).map(|_| ())
+}
+
+pub(in crate::host) fn hdr_calibration_status(
+    host: &LiveSettingsHost,
+    output: Option<&str>,
+) -> HostResult<Vec<OutputCalibrationStatusSnapshot>> {
+    let val = send_hdr(
+        host,
+        HdrCommand::CalibrationStatus {
+            output: output.map(str::to_owned),
+        },
+    )?
+    .ok_or_else(|| "Compositor returned no calibration status payload".to_owned())?;
+    parse_calibration_status_payload(&val)
+}
+
+pub(in crate::host) fn hdr_calibration_reload(
+    host: &LiveSettingsHost,
+    output: Option<&str>,
+) -> HostResult {
+    send_hdr_ok(
+        host,
+        HdrCommand::CalibrationReload {
+            output: output.map(str::to_owned),
+        },
+    )
+}
+
+pub(in crate::host) fn hdr_calibration_patch_set(
+    host: &LiveSettingsHost,
+    request: &CalibrationPatchSetRequest,
+) -> HostResult {
+    send_hdr_ok(
+        host,
+        HdrCommand::CalibrationPatchSet {
+            output: request.output.clone(),
+            session_id: request.session_id,
+            encoding: request.encoding,
+            rgb: request.rgb,
+            surround_rgb: request.surround_rgb,
+            window_area_fraction: request.window_area_fraction,
+            apply_calibration_lut: request.apply_calibration_lut,
+            ttl_secs: request.ttl_secs,
+        },
+    )
+}
+
+pub(in crate::host) fn hdr_calibration_patch_clear(
+    host: &LiveSettingsHost,
+    output: &str,
+    session_id: u64,
+) -> HostResult {
+    send_hdr_ok(
+        host,
+        HdrCommand::CalibrationPatchClear {
+            output: output.to_owned(),
+            session_id,
+        },
+    )
+}
+
+fn send_hdr_ok(host: &LiveSettingsHost, command: HdrCommand) -> HostResult {
+    send_hdr(host, command).map(|_| ())
+}
+
+pub(in crate::host) fn hdr_calibration_preflight(
+    host: &LiveSettingsHost,
+    output: &str,
+) -> HostResult<CalibrationPreflightReport> {
+    let tools = discover_tools();
+    let ccss_entries = list_ccss_in_dirs(&default_ccss_dirs());
+    let sensor = tools.spotread.as_deref().map_or_else(
+        || SensorProbeResult {
+            connected: false,
+            instrument_name: None,
+            detail: "spotread not found on PATH".to_owned(),
+        },
+        probe_sensor_blocking,
+    );
+    let hdr_enabled = hdr_calibration_status(host, Some(output))?
+        .into_iter()
+        .next()
+        .ok_or_else(|| format!("Compositor returned no calibration status for `{output}`"))?
+        .hdr_enabled;
+    Ok(CalibrationPreflightReport {
+        tools,
+        sensor,
+        ccss_entries,
+        hdr_enabled,
+    })
+}
+
+fn parse_calibration_status_payload(
+    val: &Value,
+) -> HostResult<Vec<OutputCalibrationStatusSnapshot>> {
+    if let Some(arr) = val.get("outputs") {
+        return serde_json::from_value::<Vec<OutputCalibrationStatusSnapshot>>(arr.clone())
+            .map_err(|err| format!("Invalid calibration status array: {err}"));
+    }
+    let single = serde_json::from_value::<OutputCalibrationStatusSnapshot>(val.clone())
+        .map_err(|err| format!("Invalid calibration status payload: {err}"))?;
+    Ok(vec![single])
+}
+
+fn probe_sensor_blocking(spotread_path: &std::path::Path) -> SensorProbeResult {
+    let Ok(mut child) = Command::new(spotread_path)
+        .args(["-e", "-O"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    else {
+        return SensorProbeResult {
+            connected: false,
+            instrument_name: None,
+            detail: format!("failed to launch '{}'", spotread_path.display()),
+        };
+    };
+    let deadline = Instant::now() + DEFAULT_SENSOR_PROBE_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break;
+            }
+        }
+    }
+    match child.wait_with_output() {
+        Ok(out) => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            parse_sensor_probe_output(&stdout, &stderr)
+        }
+        Err(err) => SensorProbeResult {
+            connected: false,
+            instrument_name: None,
+            detail: format!("sensor probe failed: {err}"),
+        },
+    }
 }
 
 fn send_hdr(host: &LiveSettingsHost, command: HdrCommand) -> HostResult<Option<Value>> {
@@ -612,5 +765,148 @@ mod tests {
         assert!(offline.defaults.sdr.sdr_white_nits <= 1000.0);
         assert!(offline.defaults.hdr.exposure_ev.is_finite());
         assert_eq!(offline.defaults.hdr.exposure_ev, 0.0);
+    }
+
+    fn compositor_calibration_status_json(name: &str) -> Value {
+        serde_json::json!({
+            "output": name,
+            "hdr_enabled": true,
+            "calibration_enabled": true,
+            "active_lut": {
+                "profile": "profiles/dp1-hdr.cube",
+                "path": "/home/user/.config/kylver/profiles/dp1-hdr.cube",
+                "generation": 4,
+                "lut_3d_size": 33,
+                "shaper_1d_size": 1024,
+                "shaper_mode": "pq",
+                "tetrahedral": true,
+                "output_is_encoded": true,
+                "meta": {
+                    "primaries_xy": [[0.68, 0.32], [0.265, 0.69], [0.15, 0.06], [0.3127, 0.329]],
+                    "white_point_xy": [0.3127, 0.329],
+                    "peak_nits": 992.5,
+                    "min_nits": 0.0002,
+                    "avg_de2000": 0.61,
+                    "max_de2000": 1.84,
+                    "ccss": "QD_OLED.ccss",
+                    "argyll_version": "3.2.0",
+                    "patch_count": 120,
+                    "timestamp": "2026-12-22T20:00:00Z"
+                }
+            },
+            "active_patch": null
+        })
+    }
+
+    #[test]
+    fn hdr_calibration_status_round_trips_single_active_lut() {
+        let (_tmp, host, _seen) = spawn_mock_compositor(|req| match req {
+            ControlRequest::Hdr {
+                command: HdrCommand::CalibrationStatus { output: Some(name) },
+            } => ControlResponse::Ok {
+                message: None,
+                data: Some(compositor_calibration_status_json(name)),
+            },
+            _ => ControlResponse::Err {
+                message: "unexpected".to_owned(),
+            },
+        });
+
+        let single = hdr_calibration_status(&host, Some("DP-1")).expect("single status");
+        let lut = single[0].active_lut.as_ref().expect("active_lut present");
+        let meta = lut.meta.as_ref().expect("meta present");
+        assert_eq!(
+            (
+                single.len(),
+                single[0].hdr_enabled,
+                lut.profile.as_str(),
+                lut.generation,
+                lut.lut_3d_size,
+                lut.shaper_1d_size,
+                lut.shaper_mode.as_str(),
+                lut.tetrahedral,
+                lut.output_is_encoded,
+                meta.ccss.as_deref(),
+                meta.patch_count,
+            ),
+            (
+                1,
+                true,
+                "profiles/dp1-hdr.cube",
+                4,
+                33,
+                1024,
+                "pq",
+                true,
+                true,
+                Some("QD_OLED.ccss"),
+                Some(120),
+            )
+        );
+    }
+
+    #[test]
+    fn hdr_calibration_status_round_trips_outputs_list() {
+        let (_tmp, host, _seen) = spawn_mock_compositor(|req| match req {
+            ControlRequest::Hdr {
+                command: HdrCommand::CalibrationStatus { output: None },
+            } => ControlResponse::Ok {
+                message: None,
+                data: Some(serde_json::json!({
+                    "outputs": [{
+                        "output": "DP-1",
+                        "hdr_enabled": false,
+                        "calibration_enabled": false,
+                        "active_lut": {
+                            "profile": "profiles/dp1-sdr.cube",
+                            "path": "/home/user/.config/kylver/profiles/dp1-sdr.cube",
+                            "generation": 2,
+                            "lut_3d_size": 65,
+                            "shaper_1d_size": 0,
+                            "shaper_mode": "sdr-electrical",
+                            "tetrahedral": false,
+                            "output_is_encoded": false
+                        }
+                    }]
+                })),
+            },
+            _ => ControlResponse::Err {
+                message: "unexpected".to_owned(),
+            },
+        });
+
+        let list = hdr_calibration_status(&host, None).expect("outputs status");
+        let sdr_lut = list[0].active_lut.as_ref().expect("sdr active_lut");
+        assert_eq!(
+            (
+                list.len(),
+                sdr_lut.lut_3d_size,
+                sdr_lut.shaper_1d_size,
+                sdr_lut.shaper_mode.as_str(),
+                sdr_lut.meta.is_none(),
+            ),
+            (1, 65, 0, "sdr-electrical", true)
+        );
+    }
+
+    #[test]
+    fn hdr_calibration_preflight_propagates_status_errors() {
+        let (_tmp, host, _seen) = spawn_mock_compositor(|req| match req {
+            ControlRequest::Hdr {
+                command: HdrCommand::CalibrationStatus { .. },
+            } => ControlResponse::Err {
+                message: "compositor rejected calibration status".to_owned(),
+            },
+            _ => ControlResponse::Err {
+                message: "unexpected".to_owned(),
+            },
+        });
+
+        let err = hdr_calibration_preflight(&host, "DP-1")
+            .expect_err("IPC status error must propagate out of preflight");
+        assert!(
+            err.contains("compositor rejected calibration status"),
+            "unexpected err: {err}"
+        );
     }
 }

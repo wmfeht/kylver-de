@@ -379,6 +379,15 @@ pub(super) struct DrmOutputSlot {
     pub(super) kms_error_escalation: KmsErrorEscalationState,
 }
 
+pub(super) fn has_calibration_shader_override(
+    state: &KylverState,
+    output_id: OutputId,
+    hdr_enabled: bool,
+) -> bool {
+    let cal_state = state.hdr_store.calibration();
+    cal_state.has_active_lut(output_id, hdr_enabled) || cal_state.has_active_patch(output_id)
+}
+
 impl DrmOutputSlot {
     pub(super) fn active_frame(&self, session_active: bool) -> Option<&PresentedFrame> {
         if !session_active || !self.is_active() || !self.surface_is_active() {
@@ -465,9 +474,13 @@ impl DrmOutputSlot {
             .effective_calibration(&self.name, serial.as_deref(), edid_cal)
     }
 
-    /// Returns `true` when output-level HDR shader processing is active (global dimmer != `1.0`,
-    /// explicit output peak clamp, or Night Light below `6500 K`).
+    /// Returns `true` when output-level HDR shader processing or calibration override is active
+    /// (calibration LUT, active calibration patch, global dimmer != `1.0`, explicit output peak
+    /// clamp, or Night Light below `6500 K`).
     pub(super) fn output_hdr_shader_override_active(&self, state: &KylverState) -> bool {
+        if has_calibration_shader_override(state, self.output_id, self.hdr_enabled) {
+            return true;
+        }
         if !self.hdr_enabled {
             return false;
         }

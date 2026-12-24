@@ -1,15 +1,42 @@
 // SPDX-License-Identifier: MIT
 
-use super::{format_band_label, keyed_group_card, mono_pill};
+use super::{device_matches, format_band_label, keyed_group_card, mono_pill};
 use crate::controls::{
     BadgeTone, action_button, badge_pill, card_surface, mono_font, panel_border,
     readable_accent_ink, row_desc_font, row_title_font, small_medium_font,
 };
+use crate::search::{SearchMeta, SearchQuery};
 use crate::state::SettingsState;
 use kylver_kit::{IconName, KylverLook};
 use kylver_services::ConnectivityState;
 use kylver_services::{NetworkDeviceInfo, NetworkKind, NetworkSnapshot};
 use rune::{El, col, el, row, text};
+
+const HERO_META: SearchMeta = SearchMeta::new(
+    "network-active-hero",
+    "Active Connection & Link Details",
+    "Network connectivity, throughput, IPv4, gateway, DNS, MAC address, link speed, and band.",
+    "active connection link details network connectivity connected limited captive portal offline throughput rx tx ipv4 ip gateway dns mac speed band",
+);
+const ETHERNET_META: SearchMeta = SearchMeta::new(
+    "network-ethernet",
+    "Ethernet",
+    "Wired cable LAN interface link speed connect disconnect.",
+    "ethernet wired cable lan interface link speed connect disconnect",
+);
+
+pub(super) fn matches_query(state: &SettingsState, query: &SearchQuery) -> bool {
+    if HERO_META.matches(query) || matches_link_details(state, query) {
+        return true;
+    }
+    state
+        .network
+        .snapshot
+        .devices
+        .iter()
+        .filter(|d| d.kind == NetworkKind::Ethernet)
+        .any(|d| ETHERNET_META.matches(query) || device_matches(d, query))
+}
 
 fn detail_cell(look: &KylverLook, key: &str, label: &str, value: String) -> El {
     let c = &look.kit.c;
@@ -28,37 +55,25 @@ fn detail_cell(look: &KylverLook, key: &str, label: &str, value: String) -> El {
 pub(super) fn active_connection_section(
     state: &SettingsState,
     look: &KylverLook,
-    needle: &str,
-    matches: &impl Fn(&str) -> bool,
+    query: &SearchQuery,
 ) -> Option<El> {
     let net = &state.network;
     let snap = &net.snapshot;
     let mut rows: Vec<(String, El)> = Vec::new();
 
-    let hero_dynamic_match = !needle.is_empty() && matches_link_details(state, needle);
-    if matches(
-        "active connection link details network connectivity connected limited captive portal offline throughput rx tx ipv4 ip gateway dns mac speed band",
-    ) || hero_dynamic_match
-    {
+    if HERO_META.matches(query) || matches_link_details(state, query) {
         rows.push(("hero".to_owned(), hero_row(snap, look)));
         rows.push(("details".to_owned(), link_details(state, look)));
     }
 
-    let eth_section_match =
-        matches("ethernet wired cable lan interface link speed connect disconnect");
+    let eth_section_match = ETHERNET_META.matches(query);
     for (idx, dev) in snap
         .devices
         .iter()
         .filter(|d| d.kind == NetworkKind::Ethernet)
         .enumerate()
     {
-        let dev_matches = eth_section_match
-            || dev.iface.to_ascii_lowercase().contains(needle)
-            || dev
-                .ipv4_address
-                .as_deref()
-                .is_some_and(|ip| ip.to_ascii_lowercase().contains(needle));
-        if !dev_matches {
+        if !eth_section_match && !device_matches(dev, query) {
             continue;
         }
 
@@ -69,12 +84,13 @@ pub(super) fn active_connection_section(
     keyed_group_card(look, "network-card-active", rows)
 }
 
-fn matches_link_details(state: &SettingsState, needle: &str) -> bool {
+fn matches_link_details(state: &SettingsState, query: &SearchQuery) -> bool {
     let net = &state.network;
     let snap = &net.snapshot;
-    [
+    let fields: Vec<&str> = [
         &snap.active_iface,
         &snap.active_ssid,
+        &snap.active_vpn,
         &snap.ipv4_address,
         &snap.gateway,
         &net.mac_address,
@@ -82,7 +98,9 @@ fn matches_link_details(state: &SettingsState, needle: &str) -> bool {
     .into_iter()
     .flatten()
     .chain(&net.dns_servers)
-    .any(|s| s.to_ascii_lowercase().contains(needle))
+    .map(String::as_str)
+    .collect();
+    query.matches_fields(&fields)
 }
 
 fn hero_row(snap: &NetworkSnapshot, look: &KylverLook) -> El {
@@ -96,12 +114,10 @@ fn hero_row(snap: &NetworkSnapshot, look: &KylverLook) -> El {
     let (hero_title, hero_subtitle) = connection_labels(snap);
     let icon_tile = transport_tile(look, transport_icon, connected);
     let right_cluster = connection_badges(snap, look, connected);
-    row()
-        .key("network-active-hero")
-        .w_full()
-        .min_w(0.0)
-        .px(18.0)
-        .py(15.0)
+    let header = row()
+        .grow(1.0)
+        .shrink()
+        .min_w(200.0)
         .gap(14.0)
         .items_center()
         .child(icon_tile)
@@ -123,7 +139,17 @@ fn hero_row(snap: &NetworkSnapshot, look: &KylverLook) -> El {
                         .color(c.text_muted)
                         .truncate(),
                 ),
-        )
+        );
+    row()
+        .key("network-active-hero")
+        .w_full()
+        .min_w(0.0)
+        .px(18.0)
+        .py(15.0)
+        .flex_wrap()
+        .gaps(8.0, 14.0)
+        .items_center()
+        .child(header)
         .child(right_cluster)
 }
 
@@ -177,7 +203,12 @@ fn transport_tile(look: &KylverLook, transport_icon: IconName, connected: bool) 
 fn connection_badges(snap: &NetworkSnapshot, look: &KylverLook, connected: bool) -> El {
     let kit = &look.kit;
     let c = &kit.c;
-    let mut right_cluster = row().gap(8.0).items_center();
+    let mut right_cluster = row()
+        .gaps(6.0, 8.0)
+        .flex_wrap()
+        .min_w(0.0)
+        .max_w_full()
+        .items_center();
 
     if let Some(vpn_name) = snap.active_vpn.as_deref().filter(|s| !s.trim().is_empty()) {
         let vpn_fill = kit.alpha(c.bg_accent, 0.14);
@@ -280,12 +311,10 @@ fn ethernet_row(look: &KylverLook, idx: usize, dev: &NetworkDeviceInfo) -> El {
         "Wired Ethernet interface (disconnected)"
     };
 
-    row()
-        .key(format!("network-eth-row-{idx}-{}", dev.iface))
-        .w_full()
-        .min_w(0.0)
-        .px(18.0)
-        .py(12.0)
+    let header = row()
+        .grow(1.0)
+        .shrink()
+        .min_w(210.0)
         .gap(12.0)
         .items_center()
         .child(look.icon_el(
@@ -315,14 +344,28 @@ fn ethernet_row(look: &KylverLook, idx: usize, dev: &NetworkDeviceInfo) -> El {
                         .color(c.text_muted)
                         .truncate(),
                 ),
-        )
+        );
+
+    row()
+        .key(format!("network-eth-row-{idx}-{}", dev.iface))
+        .w_full()
+        .min_w(0.0)
+        .px(18.0)
+        .py(12.0)
+        .flex_wrap()
+        .gaps(8.0, 12.0)
+        .items_center()
+        .child(header)
         .child(controls)
 }
 
 fn ethernet_controls(look: &KylverLook, idx: usize, dev: &NetworkDeviceInfo) -> El {
     let mut controls = row()
         .key(format!("network-eth-controls-{idx}-{}", dev.iface))
-        .gap(8.0)
+        .gaps(6.0, 8.0)
+        .flex_wrap()
+        .min_w(0.0)
+        .max_w_full()
         .items_center();
 
     if let Some(mbps) = dev.speed_mbps.filter(|&speed| speed > 0) {

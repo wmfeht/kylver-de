@@ -7,6 +7,7 @@ use rune::{El, Tx};
 use crate::controls::{
     RowSpec, SliderFieldState, group_card, option_row, slider_field_el, switch_row,
 };
+use crate::search::{SearchMeta, SearchQuery};
 use crate::state::SettingsState;
 
 use super::{
@@ -17,6 +18,140 @@ use super::{
 
 const UNFOCUSED_SNAPS: &[f64] = &[1.0];
 const ZERO_SNAP: &[f64] = &[0.0];
+
+const TRANSPARENCY_ENABLED_META: SearchMeta = SearchMeta::new(
+    "transparency-enabled",
+    "Transparency effects",
+    "Enable translucent surfaces and compositor backdrop blur across panels and dialogs.",
+    "transparency effects opacity translucent glass",
+);
+const BG_TRANSPARENCY_META: SearchMeta = SearchMeta::new(
+    "bg-transparency",
+    "Background transparency",
+    "Transparency percentage for primary window and panel surfaces (0% = fully opaque).",
+    "transparency background opacity surface percent",
+);
+const RAISED_TRANSPARENCY_META: SearchMeta = SearchMeta::new(
+    "raised-transparency",
+    "Raised surface transparency",
+    "Transparency percentage for navigation rails, grouped cards, and elevated chrome.",
+    "transparency raised surface opacity percent",
+);
+const FROSTED_GLASS_META: SearchMeta = SearchMeta::new(
+    "frosted-glass",
+    "Frosted glass",
+    "Apply compositor Kawase backdrop blur and subtle rim highlight behind translucent chrome.",
+    "transparency frosted glass blur rim",
+);
+const BACKDROP_BLUR_META: SearchMeta = SearchMeta::new(
+    "backdrop-blur",
+    "Backdrop blur",
+    "Frosted glass blur radius in logical pixels (0\u{2013}64 px).",
+    "transparency backdrop blur radius pixels",
+);
+const UNFOCUSED_MULT_META: SearchMeta = SearchMeta::new(
+    "unfocused-multiplier",
+    "Unfocused window multiplier",
+    "Scale surface transparency while a window is inactive (1.00\u{00D7} = unchanged).",
+    "transparency unfocused window multiplier dim",
+);
+const GLOW_META: SearchMeta = SearchMeta::new(
+    "element-glow",
+    "Element glow",
+    "Emit a subtle accent-tinted ambient glow behind floating panels and popovers.",
+    "effects element glow accent aura",
+);
+const BAR_GLOW_META: SearchMeta = SearchMeta::new(
+    "bar-glow",
+    "Apply glow to bar",
+    "Extend accent glow to the docked or floating status bar.",
+    "effects glow apply bar",
+);
+const GLOW_BLUR_META: SearchMeta = SearchMeta::new(
+    "glow-blur",
+    "Glow blur",
+    "Blur radius of the ambient accent glow (0\u{2013}48 px).",
+    "effects glow blur radius pixels",
+);
+const GLOW_SPREAD_META: SearchMeta = SearchMeta::new(
+    "glow-spread",
+    "Glow spread",
+    "Outward or inward glow expansion (-12 to 24 px).",
+    "effects glow spread pixels",
+);
+const SHADOW_META: SearchMeta = SearchMeta::new(
+    "drop-shadow",
+    "Drop shadow",
+    "Cast soft elevation shadows beneath floating menus, modals, and notification cards.",
+    "effects drop shadow elevation",
+);
+const BAR_SHADOW_META: SearchMeta = SearchMeta::new(
+    "bar-shadow",
+    "Apply shadow to bar",
+    "Cast a soft drop shadow beneath the status bar.",
+    "effects drop shadow apply bar",
+);
+const SHADOW_BLUR_META: SearchMeta = SearchMeta::new(
+    "shadow-blur",
+    "Shadow blur",
+    "Softness radius of drop shadows (0\u{2013}48 px).",
+    "effects drop shadow blur pixels",
+);
+const SHADOW_SPREAD_META: SearchMeta = SearchMeta::new(
+    "shadow-spread",
+    "Shadow spread",
+    "Shadow expansion or contraction (-12 to 24 px).",
+    "effects drop shadow spread pixels",
+);
+const SHADOW_OFFSET_Y_META: SearchMeta = SearchMeta::new(
+    "shadow-offset-y",
+    "Shadow offset Y",
+    "Vertical displacement of elevation shadows (-24 to 24 px).",
+    "effects drop shadow offset y vertical pixels",
+);
+const MENU_DIM_META: SearchMeta = SearchMeta::new(
+    "menu-backdrop-dim",
+    "Menu backdrop dimming",
+    "Dimming scrim intensity behind the launcher overlay (0\u{2013}100%).",
+    "effects menu backdrop dimming scrim darken launcher",
+);
+const ANIMATIONS_META: SearchMeta = SearchMeta::new(
+    "animations",
+    "Animations",
+    "Enable spring-driven window poses, workspace slides, and UI control transitions.",
+    "motion animations springs reduce motion transitions",
+);
+const SLIDE_GAP_META: SearchMeta = SearchMeta::new(
+    "workspace-slide-gap",
+    "Workspace slide gap",
+    "Visual gap between adjacent workspaces during vertical slide transitions (0\u{2013}128 px).",
+    "motion workspace slide gap pixels transition",
+);
+
+const EFFECT_METAS: &[SearchMeta] = &[
+    TRANSPARENCY_ENABLED_META,
+    BG_TRANSPARENCY_META,
+    RAISED_TRANSPARENCY_META,
+    FROSTED_GLASS_META,
+    BACKDROP_BLUR_META,
+    UNFOCUSED_MULT_META,
+    GLOW_META,
+    BAR_GLOW_META,
+    GLOW_BLUR_META,
+    GLOW_SPREAD_META,
+    SHADOW_META,
+    BAR_SHADOW_META,
+    SHADOW_BLUR_META,
+    SHADOW_SPREAD_META,
+    SHADOW_OFFSET_Y_META,
+    MENU_DIM_META,
+    ANIMATIONS_META,
+    SLIDE_GAP_META,
+];
+
+pub(super) fn matches_query(query: &SearchQuery) -> bool {
+    EFFECT_METAS.iter().any(|meta| meta.matches(query))
+}
 
 struct EffectSlider {
     key: &'static str,
@@ -44,47 +179,40 @@ fn slider_row(state: &SettingsState, spec: RowSpec<'static>, field: EffectSlider
 pub(super) fn transparency_section(
     state: &SettingsState,
     look: &KylverLook,
-    matches: &impl Fn(&str) -> bool,
+    query: &SearchQuery,
 ) -> Option<El> {
     let mut rows = Vec::new();
     let t = &state.theme_snapshot.tokens.transparency;
     let enabled = t.surface_opacity < 0.999 || t.raised_opacity < 0.999 || t.frosted_glass;
 
-    opacity_rows(state, matches, &mut rows, enabled);
-    glass_rows(state, matches, &mut rows, enabled);
+    opacity_rows(state, query, &mut rows, enabled);
+    glass_rows(state, query, &mut rows, enabled);
     group_card(look, rows)
 }
 
 fn opacity_rows(
     state: &SettingsState,
-    matches: &impl Fn(&str) -> bool,
+    query: &SearchQuery,
     rows: &mut Vec<Option<El>>,
     enabled: bool,
 ) {
     let look = &state.look;
-    if matches("transparency effects opacity translucent glass") {
+    if TRANSPARENCY_ENABLED_META.matches(query) {
         rows.push(Some(switch_row(
             look,
-            RowSpec::new(
-                "transparency-enabled",
-                "Transparency effects",
-                "Enable translucent surfaces and compositor backdrop blur across panels and dialogs.",
-            ),
+            TRANSPARENCY_ENABLED_META.row_spec(),
             enabled,
             |s, on, _| s.set_transparency_enabled(on),
         )));
     }
 
-    if matches("transparency background opacity surface percent") {
+    if BG_TRANSPARENCY_META.matches(query) {
         rows.push(Some(slider_row(
             state,
-            RowSpec::new(
-                "bg-transparency",
-                "Background transparency",
-                "Transparency percentage for primary window and panel surfaces (0% = fully opaque).",
-            )
-            .indented()
-            .disabled(!enabled),
+            BG_TRANSPARENCY_META
+                .row_spec()
+                .indented()
+                .disabled(!enabled),
             EffectSlider {
                 key: "appearance-bg-transparency",
                 get: |s| &s.bg_transparency,
@@ -95,16 +223,13 @@ fn opacity_rows(
         )));
     }
 
-    if matches("transparency raised surface opacity percent") {
+    if RAISED_TRANSPARENCY_META.matches(query) {
         rows.push(Some(slider_row(
             state,
-            RowSpec::new(
-                "raised-transparency",
-                "Raised surface transparency",
-                "Transparency percentage for navigation rails, grouped cards, and elevated chrome.",
-            )
-            .indented()
-            .disabled(!enabled),
+            RAISED_TRANSPARENCY_META
+                .row_spec()
+                .indented()
+                .disabled(!enabled),
             EffectSlider {
                 key: "appearance-raised-transparency",
                 get: |s| &s.raised_transparency,
@@ -118,22 +243,16 @@ fn opacity_rows(
 
 fn glass_rows(
     state: &SettingsState,
-    matches: &impl Fn(&str) -> bool,
+    query: &SearchQuery,
     rows: &mut Vec<Option<El>>,
     enabled: bool,
 ) {
     let look = &state.look;
     let t = &state.theme_snapshot.tokens.transparency;
-    if matches("transparency frosted glass blur rim") {
+    if FROSTED_GLASS_META.matches(query) {
         rows.push(Some(switch_row(
             look,
-            RowSpec::new(
-                "frosted-glass",
-                "Frosted glass",
-                "Apply compositor Kawase backdrop blur and subtle rim highlight behind translucent chrome.",
-            )
-            .indented()
-            .disabled(!enabled),
+            FROSTED_GLASS_META.row_spec().indented().disabled(!enabled),
             t.frosted_glass,
             |s, on, _| {
                 s.patch_transparency(TransparencyOverride {
@@ -144,17 +263,14 @@ fn glass_rows(
         )));
     }
 
-    if matches("transparency backdrop blur radius pixels") {
+    if BACKDROP_BLUR_META.matches(query) {
         let blur_disabled = !enabled || !t.frosted_glass;
         rows.push(Some(slider_row(
             state,
-            RowSpec::new(
-                "backdrop-blur",
-                "Backdrop blur",
-                "Frosted glass blur radius in logical pixels (0–64 px).",
-            )
-            .indented()
-            .disabled(blur_disabled),
+            BACKDROP_BLUR_META
+                .row_spec()
+                .indented()
+                .disabled(blur_disabled),
             EffectSlider {
                 key: "appearance-backdrop-blur",
                 get: |s| &s.backdrop_blur,
@@ -165,16 +281,10 @@ fn glass_rows(
         )));
     }
 
-    if matches("transparency unfocused window multiplier dim") {
+    if UNFOCUSED_MULT_META.matches(query) {
         rows.push(Some(slider_row(
             state,
-            RowSpec::new(
-                "unfocused-multiplier",
-                "Unfocused window multiplier",
-                "Scale surface transparency while a window is inactive (1.00× = unchanged).",
-            )
-            .indented()
-            .disabled(!enabled),
+            UNFOCUSED_MULT_META.row_spec().indented().disabled(!enabled),
             EffectSlider {
                 key: "appearance-unfocused-mult",
                 get: |s| &s.unfocused_multiplier,
@@ -189,15 +299,15 @@ fn glass_rows(
 pub(super) fn effects_motion_section(
     state: &SettingsState,
     look: &KylverLook,
-    matches: &impl Fn(&str) -> bool,
+    query: &SearchQuery,
 ) -> Option<El> {
     let mut rows = Vec::new();
-    glow_rows(state, matches, &mut rows);
-    shadow_rows(state, matches, &mut rows);
-    if matches("effects menu backdrop dimming scrim darken launcher") {
+    glow_rows(state, query, &mut rows);
+    shadow_rows(state, query, &mut rows);
+    if MENU_DIM_META.matches(query) {
         rows.push(Some(menu_dimming(state)));
     }
-    motion_rows(state, matches, &mut rows);
+    motion_rows(state, query, &mut rows);
     group_card(look, rows)
 }
 
@@ -223,41 +333,21 @@ impl EffectSwitch {
     fn row(self, look: &KylverLook) -> El {
         let fx = &look.effects;
         match self {
-            Self::Glow => effect_switch(
-                look,
-                RowSpec::new(
-                    "element-glow",
-                    "Element glow",
-                    "Emit a subtle accent-tinted ambient glow behind floating panels and popovers.",
-                ),
-                fx.glow_on,
-                |on| SurfaceEffectsOverride {
+            Self::Glow => effect_switch(look, GLOW_META.row_spec(), fx.glow_on, |on| {
+                SurfaceEffectsOverride {
                     glow_enabled: Some(on),
                     ..SurfaceEffectsOverride::default()
-                },
-            ),
-            Self::Shadow => effect_switch(
-                look,
-                RowSpec::new(
-                    "drop-shadow",
-                    "Drop shadow",
-                    "Cast soft elevation shadows beneath floating menus, modals, and notification cards.",
-                ),
-                fx.shadow_on,
-                |on| SurfaceEffectsOverride {
+                }
+            }),
+            Self::Shadow => effect_switch(look, SHADOW_META.row_spec(), fx.shadow_on, |on| {
+                SurfaceEffectsOverride {
                     shadow_enabled: Some(on),
                     ..SurfaceEffectsOverride::default()
-                },
-            ),
+                }
+            }),
             Self::BarGlow => effect_switch(
                 look,
-                RowSpec::new(
-                    "bar-glow",
-                    "Apply glow to bar",
-                    "Extend accent glow to the docked or floating status bar.",
-                )
-                .indented()
-                .disabled(!fx.glow_on),
+                BAR_GLOW_META.row_spec().indented().disabled(!fx.glow_on),
                 fx.bar_glow,
                 |on| SurfaceEffectsOverride {
                     bar_glow: Some(on),
@@ -266,13 +356,10 @@ impl EffectSwitch {
             ),
             Self::BarShadow => effect_switch(
                 look,
-                RowSpec::new(
-                    "bar-shadow",
-                    "Apply shadow to bar",
-                    "Cast a soft drop shadow beneath the status bar.",
-                )
-                .indented()
-                .disabled(!fx.shadow_on),
+                BAR_SHADOW_META
+                    .row_spec()
+                    .indented()
+                    .disabled(!fx.shadow_on),
                 fx.bar_shadow,
                 |on| SurfaceEffectsOverride {
                     bar_shadow: Some(on),
@@ -283,25 +370,19 @@ impl EffectSwitch {
     }
 }
 
-fn glow_rows(state: &SettingsState, matches: &impl Fn(&str) -> bool, rows: &mut Vec<Option<El>>) {
+fn glow_rows(state: &SettingsState, query: &SearchQuery, rows: &mut Vec<Option<El>>) {
     let look = &state.look;
     let fx = &look.effects;
-    if matches("effects element glow accent aura") {
+    if GLOW_META.matches(query) {
         rows.push(Some(EffectSwitch::Glow.row(look)));
     }
-    if matches("effects glow apply bar") {
+    if BAR_GLOW_META.matches(query) {
         rows.push(Some(EffectSwitch::BarGlow.row(look)));
     }
-    if matches("effects glow blur radius pixels") {
+    if GLOW_BLUR_META.matches(query) {
         rows.push(Some(slider_row(
             state,
-            RowSpec::new(
-                "glow-blur",
-                "Glow blur",
-                "Blur radius of the ambient accent glow (0–48 px).",
-            )
-            .indented()
-            .disabled(!fx.glow_on),
+            GLOW_BLUR_META.row_spec().indented().disabled(!fx.glow_on),
             EffectSlider {
                 key: "appearance-glow-blur",
                 get: |s| &s.glow_blur,
@@ -312,16 +393,10 @@ fn glow_rows(state: &SettingsState, matches: &impl Fn(&str) -> bool, rows: &mut 
         )));
     }
 
-    if matches("effects glow spread pixels") {
+    if GLOW_SPREAD_META.matches(query) {
         rows.push(Some(slider_row(
             state,
-            RowSpec::new(
-                "glow-spread",
-                "Glow spread",
-                "Outward or inward glow expansion (-12 to 24 px).",
-            )
-            .indented()
-            .disabled(!fx.glow_on),
+            GLOW_SPREAD_META.row_spec().indented().disabled(!fx.glow_on),
             EffectSlider {
                 key: "appearance-glow-spread",
                 get: |s| &s.glow_spread,
@@ -333,25 +408,22 @@ fn glow_rows(state: &SettingsState, matches: &impl Fn(&str) -> bool, rows: &mut 
     }
 }
 
-fn shadow_rows(state: &SettingsState, matches: &impl Fn(&str) -> bool, rows: &mut Vec<Option<El>>) {
+fn shadow_rows(state: &SettingsState, query: &SearchQuery, rows: &mut Vec<Option<El>>) {
     let look = &state.look;
     let fx = &look.effects;
-    if matches("effects drop shadow elevation") {
+    if SHADOW_META.matches(query) {
         rows.push(Some(EffectSwitch::Shadow.row(look)));
     }
-    if matches("effects drop shadow apply bar") {
+    if BAR_SHADOW_META.matches(query) {
         rows.push(Some(EffectSwitch::BarShadow.row(look)));
     }
-    if matches("effects drop shadow blur pixels") {
+    if SHADOW_BLUR_META.matches(query) {
         rows.push(Some(slider_row(
             state,
-            RowSpec::new(
-                "shadow-blur",
-                "Shadow blur",
-                "Softness radius of drop shadows (0–48 px).",
-            )
-            .indented()
-            .disabled(!fx.shadow_on),
+            SHADOW_BLUR_META
+                .row_spec()
+                .indented()
+                .disabled(!fx.shadow_on),
             EffectSlider {
                 key: "appearance-shadow-blur",
                 get: |s| &s.shadow_blur,
@@ -362,16 +434,13 @@ fn shadow_rows(state: &SettingsState, matches: &impl Fn(&str) -> bool, rows: &mu
         )));
     }
 
-    if matches("effects drop shadow spread pixels") {
+    if SHADOW_SPREAD_META.matches(query) {
         rows.push(Some(slider_row(
             state,
-            RowSpec::new(
-                "shadow-spread",
-                "Shadow spread",
-                "Shadow expansion or contraction (-12 to 24 px).",
-            )
-            .indented()
-            .disabled(!fx.shadow_on),
+            SHADOW_SPREAD_META
+                .row_spec()
+                .indented()
+                .disabled(!fx.shadow_on),
             EffectSlider {
                 key: "appearance-shadow-spread",
                 get: |s| &s.shadow_spread,
@@ -382,16 +451,13 @@ fn shadow_rows(state: &SettingsState, matches: &impl Fn(&str) -> bool, rows: &mu
         )));
     }
 
-    if matches("effects drop shadow offset y vertical pixels") {
+    if SHADOW_OFFSET_Y_META.matches(query) {
         rows.push(Some(slider_row(
             state,
-            RowSpec::new(
-                "shadow-offset-y",
-                "Shadow offset Y",
-                "Vertical displacement of elevation shadows (-24 to 24 px).",
-            )
-            .indented()
-            .disabled(!fx.shadow_on),
+            SHADOW_OFFSET_Y_META
+                .row_spec()
+                .indented()
+                .disabled(!fx.shadow_on),
             EffectSlider {
                 key: "appearance-shadow-offset-y",
                 get: |s| &s.shadow_offset_y,
@@ -406,11 +472,7 @@ fn shadow_rows(state: &SettingsState, matches: &impl Fn(&str) -> bool, rows: &mu
 fn menu_dimming(state: &SettingsState) -> El {
     slider_row(
         state,
-        RowSpec::new(
-            "menu-backdrop-dim",
-            "Menu backdrop dimming",
-            "Dimming scrim intensity behind the launcher overlay (0–100%).",
-        ),
+        MENU_DIM_META.row_spec(),
         EffectSlider {
             key: "appearance-menu-backdrop-dim",
             get: |s| &s.menu_backdrop_dim,
@@ -421,17 +483,13 @@ fn menu_dimming(state: &SettingsState) -> El {
     )
 }
 
-fn motion_rows(state: &SettingsState, matches: &impl Fn(&str) -> bool, rows: &mut Vec<Option<El>>) {
+fn motion_rows(state: &SettingsState, query: &SearchQuery, rows: &mut Vec<Option<El>>) {
     let look = &state.look;
     let motion = &state.theme_snapshot.tokens.motion;
-    if matches("motion animations springs reduce motion transitions") {
+    if ANIMATIONS_META.matches(query) {
         rows.push(Some(switch_row(
             look,
-            RowSpec::new(
-                "animations",
-                "Animations",
-                "Enable spring-driven window poses, workspace slides, and UI control transitions.",
-            ),
+            ANIMATIONS_META.row_spec(),
             motion.animations_enabled,
             |s, on, _| {
                 s.patch_motion(MotionOverride {
@@ -442,16 +500,13 @@ fn motion_rows(state: &SettingsState, matches: &impl Fn(&str) -> bool, rows: &mu
         )));
     }
 
-    if matches("motion workspace slide gap pixels transition") {
+    if SLIDE_GAP_META.matches(query) {
         rows.push(Some(slider_row(
             state,
-            RowSpec::new(
-                "workspace-slide-gap",
-                "Workspace slide gap",
-                "Visual gap between adjacent workspaces during vertical slide transitions (0–128 px).",
-            )
-            .indented()
-            .disabled(!motion.animations_enabled),
+            SLIDE_GAP_META
+                .row_spec()
+                .indented()
+                .disabled(!motion.animations_enabled),
             EffectSlider {
                 key: "appearance-workspace-slide-gap",
                 get: |s| &s.workspace_slide_gap,

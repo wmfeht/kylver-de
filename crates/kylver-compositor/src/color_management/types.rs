@@ -132,6 +132,13 @@ pub enum SurfaceColorRenderIntent {
     RelativeBpc,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct IccSurfaceMeta {
+    pub digest: [u8; 32],
+    pub is_lut3d: bool,
+    pub rgb_to_bt2020: [[f32; 3]; 3],
+}
+
 /// Complete immutable color description associated with a surface or output.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SurfaceColorDescription {
@@ -163,6 +170,8 @@ pub struct SurfaceColorDescription {
     pub is_windows_bt2100: bool,
     /// True when this description carries a named `primaries` code (vs custom CIE xy only).
     pub has_named_primaries: bool,
+    /// Optional compiled ICC v2/v4 RGB profile metadata attached by a client.
+    pub icc: Option<IccSurfaceMeta>,
 }
 
 impl Default for SurfaceColorDescription {
@@ -194,6 +203,7 @@ impl SurfaceColorDescription {
             is_windows_scrgb: false,
             is_windows_bt2100: false,
             has_named_primaries: true,
+            icc: None,
         }
     }
 
@@ -224,6 +234,7 @@ impl SurfaceColorDescription {
             is_windows_scrgb: false,
             is_windows_bt2100: false,
             has_named_primaries: true,
+            icc: None,
         }
     }
 
@@ -249,8 +260,27 @@ impl SurfaceColorDescription {
     /// Returns `true` when this description uses non-default primaries or TF requiring
     /// `scene_hdr.wgsl` even on an SDR output.
     #[must_use]
+    pub fn source_gamut_hint(&self) -> ChromaticityCoords {
+        let container = self.primaries.coordinates();
+        if !is_valid_primaries_triangle(self.target_primaries) {
+            return container;
+        }
+        if !is_valid_primaries_triangle(container) {
+            return container;
+        }
+        if primaries_triangle_area(self.target_primaries) + 1e-4
+            < primaries_triangle_area(container)
+        {
+            self.target_primaries
+        } else {
+            container
+        }
+    }
+
+    #[must_use]
     pub const fn requires_hdr_shader_on_sdr_output(&self) -> bool {
         self.is_hdr()
+            || self.icc.is_some()
             || !matches!(self.primaries, SurfacePrimaries::Rec709)
             || matches!(
                 self.transfer,
@@ -292,6 +322,7 @@ impl SurfaceColorDescription {
             target_primaries_million: self.target_primaries.map(|[x, y]| [q_xy(x), q_xy(y)]),
             max_cll: self.max_cll_nits,
             max_fall: self.max_fall_nits,
+            icc_digest: self.icc.map(|m| m.digest),
         }
     }
 }
@@ -310,6 +341,7 @@ pub struct DescCacheKey {
     target_primaries_million: [[i32; 2]; 4],
     max_cll: Option<u32>,
     max_fall: Option<u32>,
+    icc_digest: Option<[u8; 32]>,
 }
 
 /// Alpha multiplication mode declared via `wp_color_representation_surface_v1`.
@@ -442,6 +474,24 @@ pub(crate) fn has_pending_color_state_dirty(states: &SurfaceData) -> bool {
         .get::<ColorRepresentationSurfaceCachedState>();
     let cur_seq = cr.current().dirty_seq;
     cr.pending().dirty_seq != cur_seq
+}
+
+pub(crate) fn primaries_triangle_area(coords: ChromaticityCoords) -> f32 {
+    let [r, g, b, _w] = coords;
+    0.5 * ((g[0] - r[0]) * (b[1] - r[1]) - (b[0] - r[0]) * (g[1] - r[1]))
+}
+
+pub(crate) fn is_valid_primaries_triangle(coords: ChromaticityCoords) -> bool {
+    let all_in_bounds = coords.iter().all(|&[x, y]| {
+        x.is_finite()
+            && y.is_finite()
+            && x > 0.0
+            && y > 0.0
+            && x < 1.0
+            && y < 1.0
+            && x + y <= 1.0001
+    });
+    all_in_bounds && primaries_triangle_area(coords) > 1e-4
 }
 
 /// Converts a floating-point CIE coordinate into the protocol `int` unit (`xy * 1_000_000`).

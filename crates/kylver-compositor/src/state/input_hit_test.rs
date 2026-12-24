@@ -33,71 +33,32 @@ struct HitWindowCandidate {
     is_transformed: bool,
 }
 
-fn is_identity_pose_transform(scale: f32, rotation: f32) -> bool {
-    (scale - 1.0).abs() <= 1e-4 && rotation.abs() <= 1e-4
-}
-
-fn has_hittable_extent(pose: &WindowPose) -> bool {
-    pose.scale > f32::EPSILON && pose.rect.width > 0.0 && pose.rect.height > 0.0
-}
-
-fn inverse_pose_local_point_unbounded(
-    pose: &WindowPose,
-    offset_x: f32,
-    offset_y: f32,
-    pos: Point<f64, Logical>,
-) -> Option<(f64, f64)> {
-    let inputs = [
-        pos.x,
-        pos.y,
-        f64::from(pose.scale),
-        f64::from(pose.rotation),
-        f64::from(pose.rect.x),
-        f64::from(pose.rect.y),
-        f64::from(offset_x),
-        f64::from(offset_y),
-        f64::from(pose.rect.width),
-        f64::from(pose.rect.height),
-        f64::from(pose.anchor.x),
-        f64::from(pose.anchor.y),
-    ];
-    if !inputs.into_iter().all(f64::is_finite) {
-        return None;
-    }
-    if !has_hittable_extent(pose) {
-        return None;
-    }
-    let width = f64::from(pose.rect.width);
-    let height = f64::from(pose.rect.height);
-    let anchor_local_x = width * f64::from(pose.anchor.x);
-    let anchor_local_y = height * f64::from(pose.anchor.y);
-    let origin_x = f64::from(pose.rect.x) + f64::from(offset_x) + anchor_local_x;
-    let origin_y = f64::from(pose.rect.y) + f64::from(offset_y) + anchor_local_y;
-
-    let dx = pos.x - origin_x;
-    let dy = pos.y - origin_y;
-
-    let (sin_r, cos_r) = (-f64::from(pose.rotation)).sin_cos();
-    let unrotated_x = dx * cos_r - dy * sin_r;
-    let unrotated_y = dx * sin_r + dy * cos_r;
-
-    let scale = f64::from(pose.scale);
-    Some((
-        unrotated_x / scale + anchor_local_x,
-        unrotated_y / scale + anchor_local_y,
-    ))
-}
-
 fn inverse_pose_local_point(
     pose: &WindowPose,
     offset_x: f32,
     offset_y: f32,
     pos: Point<f64, Logical>,
 ) -> Option<(f64, f64)> {
-    let (local_x, local_y) = inverse_pose_local_point_unbounded(pose, offset_x, offset_y, pos)?;
+    pose.projected_corners()?;
+    let (local_x, local_y) = pose.unproject_point_f64((offset_x, offset_y), (pos.x, pos.y))?;
     let in_x = (0.0..f64::from(pose.rect.width)).contains(&local_x);
     let in_y = (0.0..f64::from(pose.rect.height)).contains(&local_y);
     (in_x && in_y).then_some((local_x, local_y))
+}
+
+fn projected_popup_anchor_origin(
+    pose: &WindowPose,
+    offset: (f32, f32),
+    local: (f32, f32),
+) -> (i32, i32) {
+    if let Some((sx, sy)) = pose.project_point_with_offset(offset, local) {
+        (sx.round() as i32, sy.round() as i32)
+    } else {
+        (
+            (pose.rect.x + offset.0 + local.0).round() as i32,
+            (pose.rect.y + offset.1 + local.1).round() as i32,
+        )
+    }
 }
 
 fn subsurface_root_and_offset(surface: &WlSurface) -> Option<(WlSurface, Point<i32, Logical>)> {
@@ -150,10 +111,10 @@ impl KylverState {
         let win = self.core.window(win_id)?;
         let (pose, offset_x, offset_y) =
             self.active_window_visual_pose_ref(win, self.reconciler.is_workspace_sliding())?;
-        if is_identity_pose_transform(pose.scale, pose.rotation) {
+        if pose.is_identity_transform() || pose.projected_corners().is_none() {
             return None;
         }
-        let local = inverse_pose_local_point_unbounded(pose, offset_x, offset_y, pos)?;
+        let local = pose.unproject_point_f64((offset_x, offset_y), (pos.x, pos.y))?;
         let root_local = self.root_surface_local(win_id, pose.rect, local)?;
         Some(
             (
@@ -275,7 +236,7 @@ impl KylverState {
             pose_rect: pose.rect,
             local_x,
             local_y,
-            is_transformed: !is_identity_pose_transform(pose.scale, pose.rotation),
+            is_transformed: !pose.is_identity_transform(),
         })
     }
 
@@ -481,14 +442,37 @@ impl KylverState {
             win_id,
             kylver_ssd::SsdNegotiationPolicy::default(),
         );
-        let win_origin_x = (win_origin.0 + insets.left).round() as i32;
-        let win_origin_y = (win_origin.1 + insets.top).round() as i32;
+        let sliding = self.reconciler.is_workspace_sliding();
+        let visual_pose = self
+            .core
+            .window(win_id)
+            .and_then(|w| self.active_window_visual_pose_ref(w, sliding));
+        if visual_pose.is_some_and(|(pose, _, _)| pose.projected_corners().is_none()) {
+            return None;
+        }
         let popups: Vec<_> = PopupManager::popups_for_surface(toplevel.wl_surface()).collect();
         for (popup, popup_loc) in popups.into_iter().rev() {
             let popup_geo_loc = popup.geometry().loc;
+            let (anchor_x, anchor_y) = if let Some((pose, ox, oy)) = visual_pose {
+                let Some((sx, sy)) = pose.project_point_with_offset(
+                    (ox, oy),
+                    (
+                        insets.left + popup_loc.x as f32,
+                        insets.top + popup_loc.y as f32,
+                    ),
+                ) else {
+                    continue;
+                };
+                (sx.round() as i32, sy.round() as i32)
+            } else {
+                (
+                    (win_origin.0 + insets.left).round() as i32 + popup_loc.x,
+                    (win_origin.1 + insets.top).round() as i32 + popup_loc.y,
+                )
+            };
             let popup_origin: Point<f64, Logical> = (
-                f64::from(win_origin_x + popup_loc.x - popup_geo_loc.x),
-                f64::from(win_origin_y + popup_loc.y - popup_geo_loc.y),
+                f64::from(anchor_x - popup_geo_loc.x),
+                f64::from(anchor_y - popup_geo_loc.y),
             )
                 .into();
             let rel: Point<f64, Logical> = (pos.x - popup_origin.x, pos.y - popup_origin.y).into();
@@ -539,8 +523,8 @@ impl KylverState {
             win_id,
             kylver_ssd::SsdNegotiationPolicy::default(),
         );
-        let content_rect = insets.content_rect(pose.rect);
-        (content_rect.x.round() as i32, content_rect.y.round() as i32).into()
+        let (ax, ay) = projected_popup_anchor_origin(&pose, (0.0, 0.0), (insets.left, insets.top));
+        (ax, ay).into()
     }
 
     pub(super) fn unconstrain_popup(&self, surface: &PopupSurface, positioner: PositionerState) {

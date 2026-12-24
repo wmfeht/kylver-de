@@ -260,6 +260,7 @@ fn current_filtered(state: &SettingsState, slot: FontSlot) -> Vec<Option<String>
 
 fn open_popover(state: &mut SettingsState, slot: FontSlot, tx: &mut Tx) {
     state.open_choice = None;
+    state.startup_app_picker.close();
     match slot {
         FontSlot::Sans => state.font_picker_mono.close(),
         FontSlot::Mono => state.font_picker_sans.close(),

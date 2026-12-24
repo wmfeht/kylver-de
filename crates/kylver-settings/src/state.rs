@@ -8,12 +8,12 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use kylver_kit::{KylverLook, ScrollBar};
-use kylver_luau::LockscreenKeybindPolicy;
+use kylver_luau::{LockscreenKeybindPolicy, UniversalCopyPastePolicy, WorkspaceLayoutConfig};
 use kylver_protocol::ipc::{OutputSummary, SyncPreviewReport, WindowRuleSummary};
 use kylver_protocol::shm_ring::PanelGlassSpec;
 use kylver_services::{
-    AutostartEntry, BarZone, BluetoothSnapshot, LauncherLayout, NotificationsConfig, PinnedLayout,
-    PipeWireSnapshot, ShellConfig, SyncPluginDescriptor,
+    AutostartEntry, BarZone, BluetoothSnapshot, DesktopApp, NotificationsConfig, PipeWireSnapshot,
+    ShellConfig, SyncPluginDescriptor,
 };
 use kylver_tokens::{ThemeSnapshot, ThemeTone};
 use rune::{TextEdit, Tx};
@@ -23,10 +23,13 @@ use crate::font_picker::{FontPickerState, FontSlot};
 use crate::host::{
     ConfigFileKind, ConfigHealth, DecorationPackSummary, DisplaysSnapshot,
     ExtensionSettingsDescriptor, HdrSettingsSnapshot, InputConfigSnapshot, KeybindEntry,
-    KylverSettingsHost, LuauConfigEntry, NetworkSettingsSnapshot, PinnedItemSummary,
-    PowerLockSnapshot, ReloadAllReport, ResetSelection, SettingsDiagnostics, ThemeCatalogEntry,
+    KylverSettingsHost, LayoutPluginSummary, LuauConfigEntry, NetworkSettingsSnapshot,
+    PinnedItemSummary, PowerLockSnapshot, ReloadAllReport, ResetSelection, SettingsDiagnostics,
+    ThemeCatalogEntry,
 };
 use crate::pages::bar::{ActiveBarWidgetDrag, BarWidgetDragState};
+use crate::pages::launcher::PinnedItemDragState;
+use crate::pages::startup::StartupAppPickerState;
 use crate::watcher::ConfigChange;
 
 mod appearance;
@@ -38,6 +41,7 @@ mod extensions;
 mod fields;
 mod hdr;
 mod keyboard;
+mod launcher;
 mod navigation;
 mod poll;
 mod rules;
@@ -89,6 +93,12 @@ pub enum ThemeFilter {
     Dark,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RailState {
+    pub(crate) collapsed: bool,
+    pub(crate) pending_scroll: bool,
+}
+
 /// Complete application state owned by `CpuPanelRuntime<SettingsState>`.
 pub struct SettingsState {
     /// Decoupled host bridge (`LiveSettingsHost` in production, `InMemorySettingsHost` in tests).
@@ -105,12 +115,15 @@ pub struct SettingsState {
     pub pinned_items: Vec<PinnedItemSummary>,
     /// Cached window decoration packs.
     pub decorations: Vec<DecorationPackSummary>,
+    pub layouts: Vec<LayoutPluginSummary>,
+    pub workspace_layouts: WorkspaceLayoutConfig,
     /// Cached declarative keybind entries with conflict markers.
     pub keybinds: Vec<KeybindEntry>,
     /// Cached window resize step in logical pixels.
     pub resize_step_px: i32,
     /// Cached lock-screen hardware keybind allowlist policy (`[lockscreen]` in `keybinds.toml`).
     pub lockscreen_keybind_policy: LockscreenKeybindPolicy,
+    pub universal_copy_paste_policy: UniversalCopyPastePolicy,
     /// Cached shell extension descriptors.
     pub extensions: Vec<ExtensionSettingsDescriptor>,
     /// Cached programmatic `.luau` config entries.
@@ -126,12 +139,14 @@ pub struct SettingsState {
     pub(crate) brightness_holds: BTreeMap<displays::BrightnessHoldKey, displays::BrightnessHold>,
     /// Cached HDR defaults, calibration, capture settings, window rules, and presets.
     pub hdr: HdrSettingsSnapshot,
+    pub(crate) calibration_owns_stay_awake: bool,
     /// Search filter input for the Per-Window HDR Profiles accordion.
     pub hdr_windows_query: TextEdit,
     /// Currently expanded row key in the Per-Window HDR Profiles accordion (`rule:<id>` or `win:<id>`).
     pub selected_hdr_rule_id: Option<String>,
     /// Whether the inline `"+ Add Window Profile"` creator form is expanded.
     pub hdr_add_profile_open: bool,
+    pub hdr_installed_apps: Vec<DesktopApp>,
     /// Whether a newly created custom HDR profile scopes to the selected output.
     pub hdr_draft_output_scoped: bool,
     pub window_rules: Vec<WindowRuleSummary>,
@@ -147,6 +162,8 @@ pub struct SettingsState {
     pub audio: PipeWireSnapshot,
     /// Cached UPower battery, power profiles, charge-limit, stay-awake, and idle monitor state.
     pub power_lock: PowerLockSnapshot,
+    /// Whether the Power & Lock active sleep-inhibitor list is expanded beyond its preview limit.
+    pub power_inhibitors_expanded: bool,
     /// Cached XDG autostart `.desktop` applications.
     pub autostart_entries: Vec<AutostartEntry>,
     /// Master toggle controlling whether external theme/settings sync is enabled.
@@ -195,6 +212,8 @@ pub struct SettingsState {
     pub selected_extension_id: Option<String>,
     /// Search revision for which the user closed the automatic extension result.
     pub(crate) collapsed_extension_search: Option<u64>,
+    pub selected_layout_id: Option<String>,
+    pub(crate) collapsed_layout_search: Option<u64>,
     /// Expanded Luau traceback panels keyed by extension ID.
     pub expanded_tracebacks: BTreeSet<String>,
     /// Two-step reset-all confirmation state (used by Page 8).
@@ -212,6 +231,8 @@ pub struct SettingsState {
     pub display_canvas_state: MonitorCanvasState,
     /// Transient layout geometry and active drag session for the Bar 5-zone widget builder.
     pub bar_widget_drag: BarWidgetDragState,
+    /// Transient layout geometry and active drag session for Launcher pinned-item reordering.
+    pub pinned_item_drag: PinnedItemDragState,
     /// Selected XKB layout code staged in the Input page's layout-picker menu.
     pub selected_xkb_layout_add: Option<String>,
     /// Secured Wi-Fi SSID whose inline passphrase prompt is currently expanded.
@@ -232,6 +253,7 @@ pub struct SettingsState {
     pub startup_draft_comment: String,
     /// Draft `Terminal=` flag for the Startup Apps creation form.
     pub startup_draft_terminal: bool,
+    pub startup_app_picker: StartupAppPickerState,
 
     /// Searchable Interface (`sans`) font picker state.
     pub font_picker_sans: FontPickerState,
@@ -273,6 +295,7 @@ pub struct SettingsState {
     /// Bar height scale (`0.50–2.00×`) slider + field.
     pub bar_height_scale: SliderFieldState,
 
+    pub(crate) rail: RailState,
     /// Left-rail navigation viewport scrollbar.
     pub rail_bar: ScrollBar,
     /// Main page viewport scrollbar.
@@ -306,19 +329,13 @@ impl SettingsState {
     /// Creates a new [`SettingsState`] populated from `host` and opened on `initial_target`.
     #[must_use]
     pub fn new(host: Arc<dyn KylverSettingsHost>, initial_target: impl Into<PageTarget>) -> Self {
-        let target: PageTarget = initial_target.into();
         let theme_snapshot = host.theme_snapshot();
         let shell_config = host.shell_config();
-        let displays = host.load_displays();
         let sync_status = host.sync_status();
-        let selected_display_connector = default_selected_display(&displays.outputs);
-        let display_draft_outputs = displays.outputs.clone();
-
-        let look = build_look(&theme_snapshot, &shell_config, true);
         let t = &theme_snapshot.tokens;
 
         let mut state = Self {
-            look,
+            look: build_look(&theme_snapshot, &shell_config, true),
             window_inner_gap: fields::window_gap(f64::from(t.space.inner_gap)),
             window_outer_gap: fields::window_gap(f64::from(t.space.outer_gap)),
             roundness_field: fields::roundness(t),
@@ -336,25 +353,28 @@ impl SettingsState {
             menu_backdrop_dim: fields::percentage(f64::from(shell_config.launcher.backdrop_dim)),
             workspace_slide_gap: fields::slide_gap(t),
             bar_height_scale: fields::bar_scale(&shell_config),
-            theme_snapshot,
             theme_catalog: host.theme_catalog(),
-            shell_config,
             pinned_items: host.pinned_items(),
             decorations: host.list_decorations(),
-            keybinds: host.keybinds(),
-            resize_step_px: host.resize_step_px(),
-            lockscreen_keybind_policy: host.lockscreen_keybind_policy(),
+            layouts: host.list_layouts(),
+            workspace_layouts: host.workspace_layouts(),
+            keybinds: Vec::new(),
+            resize_step_px: kylver_luau::DEFAULT_RESIZE_STEP_PX,
+            lockscreen_keybind_policy: LockscreenKeybindPolicy::default(),
+            universal_copy_paste_policy: UniversalCopyPastePolicy::default(),
             extensions: host.list_extensions(),
             luau_configs: host.luau_configs(),
             diagnostics: host.diagnostics(),
             config_health: ConfigHealth::default(),
             input_config: host.load_input_config(),
-            displays,
+            displays: host.load_displays(),
             brightness_holds: BTreeMap::new(),
             hdr: host.load_hdr_settings(),
+            calibration_owns_stay_awake: false,
             hdr_windows_query: TextEdit::new(""),
             selected_hdr_rule_id: None,
             hdr_add_profile_open: false,
+            hdr_installed_apps: Vec::new(),
             hdr_draft_output_scoped: false,
             window_rules: host.load_window_rules(),
             transparency_add_open: false,
@@ -364,6 +384,7 @@ impl SettingsState {
             bluetooth: host.load_bluetooth(),
             audio: host.load_audio(),
             power_lock: host.load_power_lock(),
+            power_inhibitors_expanded: false,
             autostart_entries: host.list_autostart(),
             sync_enabled: sync_status.enabled,
             sync_auto: sync_status.auto_sync_on_change,
@@ -377,7 +398,7 @@ impl SettingsState {
             sync_feedback: None,
             sync_revert_conflict: None,
             window_active: true,
-            page: target.page,
+            page: SettingsPage::default(),
             search_query: TextEdit::new(""),
             theme_query: TextEdit::new(""),
             theme_filter: ThemeFilter::All,
@@ -388,15 +409,18 @@ impl SettingsState {
             pending_recording_cancel: None,
             selected_extension_id: None,
             collapsed_extension_search: None,
+            selected_layout_id: None,
+            collapsed_layout_search: None,
             expanded_tracebacks: BTreeSet::new(),
             confirm_reset_all: false,
             reset_selection: ResetSelection::default(),
             confirm_reset_bar: false,
-            selected_display_connector,
-            display_draft_outputs,
+            selected_display_connector: None,
+            display_draft_outputs: Vec::new(),
             display_revert_pending: None,
             display_canvas_state: MonitorCanvasState::default(),
             bar_widget_drag: BarWidgetDragState::default(),
+            pinned_item_drag: PinnedItemDragState::default(),
             selected_xkb_layout_add: None,
             wifi_passphrase_target_ssid: None,
             wifi_passphrase_draft: String::new(),
@@ -408,8 +432,10 @@ impl SettingsState {
             startup_draft_exec: String::new(),
             startup_draft_comment: String::new(),
             startup_draft_terminal: false,
+            startup_app_picker: StartupAppPickerState::new(),
             font_picker_sans: FontPickerState::new(FontSlot::Sans),
             font_picker_mono: FontPickerState::new(FontSlot::Mono),
+            rail: RailState::default(),
             rail_bar: settings_bar(),
             page_bar: settings_bar(),
             theme_bar: settings_bar(),
@@ -422,13 +448,26 @@ impl SettingsState {
             last_reload_report: None,
             should_close: false,
             pending_font_sync: false,
+            theme_snapshot,
+            shell_config,
             host,
         };
-        state.finalize_init(&target);
+        state.finalize_init(&initial_target.into());
         state
     }
 
+    fn refresh_keybinds(&mut self) {
+        self.keybinds = self.host.keybinds();
+        self.resize_step_px = self.host.resize_step_px();
+        self.lockscreen_keybind_policy = self.host.lockscreen_keybind_policy();
+        self.universal_copy_paste_policy = self.host.universal_copy_paste_policy();
+    }
+
     fn finalize_init(&mut self, target: &PageTarget) {
+        self.refresh_keybinds();
+        self.selected_display_connector = default_selected_display(&self.displays.outputs);
+        self.display_draft_outputs
+            .clone_from(&self.displays.outputs);
         self.config_health = self.host.config_health();
         let _ = self.sync_compositor_hdr_revert_state(&[]);
         self.apply_page_target(target);
@@ -490,6 +529,18 @@ impl SettingsState {
         self.font_picker_mono.close();
     }
 
+    pub fn set_rail_collapsed(&mut self, collapsed: bool) {
+        if self.rail.collapsed == collapsed {
+            return;
+        }
+        self.rail.collapsed = collapsed;
+        self.rail.pending_scroll = true;
+    }
+
+    pub fn toggle_rail(&mut self) {
+        self.set_rail_collapsed(!self.rail.collapsed);
+    }
+
     /// Starts a bar widget pointer drag session for `widget_id` originating at `(zone, index)`.
     #[expect(
         clippy::too_many_arguments,
@@ -507,6 +558,7 @@ impl SettingsState {
     ) {
         self.open_choice = None;
         self.close_font_pickers();
+        self.startup_app_picker.close();
         self.bar_widget_drag.active = Some(ActiveBarWidgetDrag {
             widget_id,
             widget_label,
@@ -538,11 +590,13 @@ impl SettingsState {
         self.network_forget_confirm_uuid = None;
         self.display_canvas_state.dragging_name = None;
         self.display_canvas_state.drag_preview_logical = None;
-        self.bar_widget_drag.cancel();
+        let _ = self.cancel_active_drag();
         if page_changed {
             self.bar_widget_drag.clear_geometry();
+            self.pinned_item_drag.clear_geometry();
         }
         self.close_font_pickers();
+        self.startup_app_picker.close();
         self.page_bar.release();
         self.theme_bar.release();
         self.sync_preview_bar.release();
@@ -563,7 +617,7 @@ impl SettingsState {
         }
         self.window_active = active;
         if !active {
-            self.bar_widget_drag.cancel();
+            let _ = self.cancel_active_drag();
             self.display_canvas_state.dragging_name = None;
             self.display_canvas_state.drag_preview_logical = None;
         }
@@ -593,9 +647,9 @@ impl SettingsState {
         self.shell_config = self.host.shell_config();
         self.pinned_items = self.host.pinned_items();
         self.decorations = self.host.list_decorations();
-        self.keybinds = self.host.keybinds();
-        self.resize_step_px = self.host.resize_step_px();
-        self.lockscreen_keybind_policy = self.host.lockscreen_keybind_policy();
+        self.layouts = self.host.list_layouts();
+        self.workspace_layouts = self.host.workspace_layouts();
+        self.refresh_keybinds();
         self.extensions = self.host.list_extensions();
         self.luau_configs = self.host.luau_configs();
         self.diagnostics = self.host.diagnostics();
@@ -611,6 +665,7 @@ impl SettingsState {
         self.config_health = self.host.config_health();
 
         self.reconcile_extension_selection();
+        self.reconcile_layout_selection();
         self.rebuild_look();
         if self.look.families != prev_families {
             self.pending_font_sync = true;
@@ -697,8 +752,10 @@ impl SettingsState {
     pub fn close(&mut self, tx: &mut Tx) {
         self.open_choice = None;
         self.recording_keybind = None;
-        self.bar_widget_drag.cancel();
+        let _ = self.cancel_active_drag();
         self.close_font_pickers();
+        self.startup_app_picker.close();
+        self.notify_calibration_window_closed();
         self.should_close = true;
         tx.quit();
     }
@@ -778,16 +835,6 @@ impl SettingsState {
         let mut next = self.shell_config.clone();
         mutate(&mut next);
         self.commit_shell_config(next);
-    }
-
-    /// Updates `[launcher] layout`.
-    pub fn set_launcher_layout(&mut self, layout: LauncherLayout) {
-        self.update_shell_config(|cfg| cfg.launcher.layout = layout);
-    }
-
-    /// Updates `[launcher] pinned_layout`.
-    pub fn set_pinned_layout(&mut self, layout: PinnedLayout) {
-        self.update_shell_config(|cfg| cfg.launcher.pinned_layout = layout);
     }
 
     /// Removes a pinned item from `pins.toml`.

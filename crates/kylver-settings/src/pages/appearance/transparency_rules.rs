@@ -8,12 +8,24 @@ use kylver_tokens::{RuleSourceLayer, TransparencyMode, hdr::MatchPattern};
 use rune::{El, Tx, col, row, text};
 
 use crate::controls::{
-    BadgeTone, OwnedSegmentChoice, PickHandler, Range, RowSpec, action_button, badge_pill,
+    BadgeTone, OwnedSegmentChoice, PickHandler, Range, action_button, badge_pill,
     danger_action_button, group_card, keyed_draft_text_field, keyed_slider_commit_control,
     keyed_slider_control, option_row, row_desc_font, row_title_font, segmented_toggles_owned,
     switch_control,
 };
+use crate::search::{SearchMeta, SearchQuery};
 use crate::state::SettingsState;
+
+const PER_APP_RULES_META: SearchMeta = SearchMeta::new(
+    "transparency-app-rules-header",
+    "Per-application transparency rules",
+    "Unruled windows stay 100% opaque with zero blur. Rules live in ~/.config/kylver/rules/*.toml and preserve sibling [placement] and [hdr] sections.",
+    "transparency per-application window rules app_id opacity blur native compositor fullscreen exempt rules/*.toml",
+);
+
+pub(super) fn matches_query(query: &SearchQuery) -> bool {
+    PER_APP_RULES_META.matches(query)
+}
 
 const MIN_OPACITY_PERCENT: f64 = 0.0;
 const MAX_OPACITY_PERCENT: f64 = 100.0;
@@ -42,11 +54,9 @@ fn match_summary(rule: &WindowRuleSummary) -> String {
 pub(super) fn per_app_rules_section(
     state: &SettingsState,
     look: &KylverLook,
-    matches: &impl Fn(&str) -> bool,
+    query: &SearchQuery,
 ) -> Option<El> {
-    if !matches(
-        "transparency per-application window rules app_id opacity blur native compositor fullscreen exempt rules/*.toml",
-    ) {
+    if !matches_query(query) {
         return None;
     }
 
@@ -82,15 +92,7 @@ fn toolbar_row(state: &SettingsState, look: &KylverLook) -> El {
             s.transparency_add_open = !s.transparency_add_open;
         },
     );
-    option_row(
-        look,
-        RowSpec::new(
-            "transparency-app-rules-header",
-            "Per-application transparency rules",
-            "Unruled windows stay 100% opaque with zero blur. Rules live in ~/.config/kylver/rules/*.toml and preserve sibling [placement] and [hdr] sections.",
-        ),
-        btn,
-    )
+    option_row(look, PER_APP_RULES_META.row_spec(), btn)
 }
 
 fn add_rule_form(state: &SettingsState, look: &KylverLook) -> El {

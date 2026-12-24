@@ -537,6 +537,9 @@ fn init_allocated_startup_output(
             .add_output_with_identity(summary, plan.disc.monitor_identity.clone())
     };
 
+    ctx.state
+        .color_management
+        .set_output_edid_primaries(output_id, plan.disc.edid_hdr_caps.chromaticity);
     let build_spec = OutputSlotBuildSpec {
         output_id,
         disc: plan.disc,
@@ -558,33 +561,46 @@ fn init_allocated_startup_output(
     };
     match create_drm_output_slot(devices, build_spec, true) {
         Ok(slot) => {
-            let slot_async_capable = slot.async_flip_capable(ctx.hw.dev.async_flip_caps);
-            let can_hdr = slot_is_hdr_capable(
-                &slot,
-                ctx.hw.dev.drm.is_atomic(),
-                ctx.hw.panel_host.context().supports_dmabuf_export(),
-                ctx.hw.panel_host.context().drm_format_modifiers(),
-                build_force_hdr,
-            );
-            if let Some(managed) = ctx.state.outputs.get_mut(output_id) {
-                managed.info.async_flip_capable = slot_async_capable;
-                managed.info.hdr_capable = can_hdr;
-                managed.info.hdr_enabled = slot.hdr_enabled;
-            }
-            ctx.state
-                .set_output_gamma_size(output_id, slot.gamma.gamma_size());
-            ctx.state.set_output_hdr_active(output_id, slot.hdr_enabled);
-            let _ = ctx.state.set_output_vrr_state(
-                output_id,
-                slot.vrr.is_capable(),
-                slot.vrr.is_active(),
-            );
-            log_initialized_slot(plan.disc, &slot, slot_async_capable);
+            finalize_startup_slot_state(ctx, output_id, &slot, (plan.disc, build_force_hdr));
             ctx.out.crtc_to_output.insert(crtc_handle, output_id);
             ctx.out.outputs.insert(output_id, slot);
         }
         Err(err) => disable_failed_startup_slot(ctx, (output_id, crtc_handle), plan.disc, &err),
     }
+}
+
+fn finalize_startup_slot_state(
+    ctx: &mut StartupOutputInitCtx<'_>,
+    output_id: OutputId,
+    slot: &DrmOutputSlot,
+    disc_and_force: (&DiscoveredConnector, bool),
+) {
+    let (disc, build_force_hdr) = disc_and_force;
+    let slot_async_capable = slot.async_flip_capable(ctx.hw.dev.async_flip_caps);
+    let can_hdr = slot_is_hdr_capable(
+        slot,
+        ctx.hw.dev.drm.is_atomic(),
+        ctx.hw.panel_host.context().supports_dmabuf_export(),
+        ctx.hw.panel_host.context().drm_format_modifiers(),
+        build_force_hdr,
+    );
+    if let Some(managed) = ctx.state.outputs.get_mut(output_id) {
+        managed.info.async_flip_capable = slot_async_capable;
+        managed.info.hdr_capable = can_hdr;
+        managed.info.hdr_enabled = slot.hdr_enabled;
+    }
+    ctx.state
+        .set_output_gamma_size(output_id, slot.gamma.gamma_size());
+    ctx.state.set_output_hdr_active(output_id, slot.hdr_enabled);
+    if let Some(info) = ctx.state.outputs.get(output_id).map(|m| m.info.clone()) {
+        let _ = ctx
+            .state
+            .reload_output_calibration_with_primaries(output_id, &info);
+    }
+    let _ = ctx
+        .state
+        .set_output_vrr_state(output_id, slot.vrr.is_capable(), slot.vrr.is_active());
+    log_initialized_slot(disc, slot, slot_async_capable);
 }
 
 fn init_overflow_startup_output(
@@ -618,6 +634,9 @@ fn init_overflow_startup_output(
     let output_id = ctx
         .state
         .add_output_with_identity(summary, plan.disc.monitor_identity.clone());
+    ctx.state
+        .color_management
+        .set_output_edid_primaries(output_id, plan.disc.edid_hdr_caps.chromaticity);
     ctx.state.set_output_gamma_size(output_id, 0);
     ctx.state.set_output_hdr_active(output_id, false);
     ctx.out

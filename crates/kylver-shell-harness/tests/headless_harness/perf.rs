@@ -22,8 +22,11 @@ fn placed_perf(edge: BarEdge, scale: f32, text_size: f32) -> HeadlessHarness {
     harness.hub().set_text_size(text_size).expect("text size");
     let mut config = harness.hub().snapshot().config;
     config.bar.layout = Some(BarLayoutConfig {
+        left: Vec::new(),
+        center_begin: Vec::new(),
+        center: Vec::new(),
+        center_end: Vec::new(),
         right: vec!["kylver.perf".to_owned()],
-        ..BarLayoutConfig::default()
     });
     harness.hub().set_config(config);
     harness.settle();

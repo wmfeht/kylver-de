@@ -11,10 +11,18 @@ use kylver_tokens::hdr::{
 
 use super::SettingsState;
 
+#[path = "hdr_calibration.rs"]
+mod calibration;
+
 impl SettingsState {
     /// Refreshes [`Self::hdr`] from [`Self::host`] while preserving any open drawer selection.
     pub fn refresh_hdr(&mut self) {
+        let wizard = self.hdr.calibration_wizard.clone();
+        let mut calibration_status = std::mem::take(&mut self.hdr.calibration_status);
         self.hdr = self.host.load_hdr_settings();
+        self.hdr.calibration_wizard = wizard;
+        calibration_status.extend(std::mem::take(&mut self.hdr.calibration_status));
+        self.hdr.calibration_status = calibration_status;
         if let Some(key) = self.selected_hdr_rule_id.as_deref()
             && let Some(win_id) = key.strip_prefix("win:").and_then(|s| s.parse::<u64>().ok())
             && let Ok(profile) = self.host.hdr_window_get(Some(win_id))
@@ -46,6 +54,9 @@ impl SettingsState {
 
     /// Applies a sparse [`OutputHdrPatch`] on `output` and refreshes HDR/display snapshots.
     pub fn update_hdr_output(&mut self, output: &str, patch: OutputHdrPatch) {
+        if !self.guard_calibration_unlocked(Some(output)) {
+            return;
+        }
         let force_changed = patch.force_hdr_capable.is_some();
         let result = self.host.hdr_output_set(output, &patch);
         self.record_host_result(result, None);
@@ -57,12 +68,18 @@ impl SettingsState {
 
     /// Updates global `[defaults.sdr]` via compositor IPC.
     pub fn update_hdr_defaults_sdr(&mut self, patch: SdrToHdrPatch) {
+        if !self.guard_calibration_unlocked(None) {
+            return;
+        }
         self.record_host_result(self.host.hdr_defaults_set(Some(&patch), None), None);
         self.refresh_hdr();
     }
 
     /// Updates global `[defaults.hdr]` via compositor IPC.
     pub fn update_hdr_defaults_hdr(&mut self, patch: HdrContentPatch) {
+        if !self.guard_calibration_unlocked(None) {
+            return;
+        }
         self.record_host_result(self.host.hdr_defaults_set(None, Some(&patch)), None);
         self.refresh_hdr();
     }
@@ -75,6 +92,15 @@ impl SettingsState {
 
     /// Applies built-in HDR preset `slug` onto `target`.
     pub fn apply_hdr_preset(&mut self, target: HdrPresetTarget, slug: &str) {
+        let lock_output = match &target {
+            HdrPresetTarget::Output { name } => Some(name.as_str()),
+            HdrPresetTarget::Defaults | HdrPresetTarget::Window { .. } => None,
+        };
+        if !matches!(target, HdrPresetTarget::Window { .. })
+            && !self.guard_calibration_unlocked(lock_output)
+        {
+            return;
+        }
         self.record_host_result(self.host.hdr_preset_apply(&target, slug), None);
         self.refresh_hdr();
     }
@@ -269,6 +295,13 @@ impl SettingsState {
         self.upsert_hdr_rule(rule);
     }
 
+    pub fn toggle_hdr_add_profile(&mut self) {
+        self.hdr_add_profile_open = !self.hdr_add_profile_open;
+        if self.hdr_add_profile_open {
+            self.hdr_installed_apps = self.host.list_installed_apps();
+        }
+    }
+
     /// Creates a new persisted HDR profile from the inline custom-matcher draft fields.
     pub fn add_custom_hdr_profile(&mut self) {
         let raw_app = self
@@ -369,6 +402,9 @@ impl SettingsState {
 
     /// Reloads `hdr.toml` on the compositor and refreshes local HDR state.
     pub fn reload_hdr_config(&mut self) {
+        if !self.guard_calibration_unlocked(None) {
+            return;
+        }
         self.record_host_result(
             self.host.hdr_reload(),
             Some("Reloaded HDR configuration".to_owned()),

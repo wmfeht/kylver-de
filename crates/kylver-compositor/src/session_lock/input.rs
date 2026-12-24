@@ -70,6 +70,7 @@ impl KylverState {
         //    screenshots, and stop any active screen recording immediately so locked credentials
         //    can never be captured.
         self.abort_protected_captures();
+        let _ = self.hdr_store.force_clear_all_calibration_patches();
 
         self.needs_redraw = true;
     }

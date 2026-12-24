@@ -113,6 +113,7 @@ impl Menu<'_> {
                 .press_on_return()
                 .on_press(move |s: &mut SettingsState| {
                     s.close_font_pickers();
+                    s.startup_app_picker.close();
                     s.open_choice = if s.open_choice.as_deref() == Some(id_toggle.as_str()) {
                         None
                     } else {
@@ -279,6 +280,8 @@ pub fn segmented_toggles_owned(
     let mut strip = row()
         .padding(2.0)
         .gap(2.0)
+        .flex_wrap()
+        .max_w_full()
         .items_center()
         .radius(look.round(8.0))
         .fill(look.fill.muted)

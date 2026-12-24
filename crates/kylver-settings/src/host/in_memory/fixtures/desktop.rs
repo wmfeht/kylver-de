@@ -2,15 +2,15 @@
 
 //! Theme, extension and decoration catalogs for the virtual desktop.
 
-use kylver_luau::{EnumOption, SettingFieldKind, SettingFieldSchema};
+use kylver_luau::{DefaultValue, EnumOption, FocusPolicy, SettingFieldKind, SettingFieldSchema};
 use kylver_services::EditorTarget;
 use kylver_tokens::{DEFAULT_DECORATION_ID, SemanticTokens, bundled_presets};
 use serde_json::Value;
 use std::path::PathBuf;
 
 use crate::host::{
-    DecorationPackSummary, ExtensionHealth, ExtensionSettingsDescriptor, PinnedItemSummary,
-    ThemeCatalogEntry, format_theme_display_name,
+    DecorationPackSummary, ExtensionHealth, ExtensionSettingsDescriptor, LayoutPluginSummary,
+    PinnedItemSummary, ThemeCatalogEntry, format_theme_display_name,
 };
 
 pub(super) fn catalog() -> Vec<ThemeCatalogEntry> {
@@ -199,12 +199,135 @@ pub(super) fn pinned_items() -> Vec<PinnedItemSummary> {
         PinnedItemSummary {
             id: "apps.foot".to_owned(),
             label: "Foot Terminal".to_owned(),
+            folder_id: None,
+            folder_name: None,
         },
         PinnedItemSummary {
             id: "apps.firefox".to_owned(),
             label: "Firefox".to_owned(),
+            folder_id: None,
+            folder_name: None,
         },
     ]
+}
+
+pub(super) fn layouts() -> Vec<LayoutPluginSummary> {
+    vec![
+        master_layout(),
+        dwindle_layout(),
+        scroll_layout(),
+        floating_layout(),
+    ]
+}
+
+fn master_layout() -> LayoutPluginSummary {
+    let mut layout = bundled_layout(
+        "kylver.master",
+        "Master Stack",
+        "Default master-stack tiling layout.",
+        FocusPolicy::Hover,
+    );
+    layout.icon = Some("layout-master".to_owned());
+    layout
+        .defaults
+        .insert("min_master_ratio".to_owned(), DefaultValue::Float(0.20));
+    layout
+        .defaults
+        .insert("max_master_ratio".to_owned(), DefaultValue::Float(0.80));
+    layout.settings_schema = vec![SettingFieldSchema {
+        key: "min_master_ratio".to_owned(),
+        label: "Minimum master ratio".to_owned(),
+        description: Some("Smallest allowed width fraction for the master window.".to_owned()),
+        section: None,
+        kind: SettingFieldKind::Float {
+            min: Some(0.1),
+            max: Some(0.5),
+            step: Some(0.05),
+            unit: None,
+        },
+    }];
+    layout
+}
+
+fn dwindle_layout() -> LayoutPluginSummary {
+    let mut layout = bundled_layout(
+        "kylver.dwindle",
+        "Dwindle",
+        "Binary space partitioning Fibonacci dwindle layout.",
+        FocusPolicy::Hover,
+    );
+    layout.icon = Some("layout-dwindle".to_owned());
+    layout
+        .defaults
+        .insert("subsplit_ratio".to_owned(), DefaultValue::Float(0.50));
+    layout
+}
+
+fn scroll_layout() -> LayoutPluginSummary {
+    let mut layout = bundled_layout(
+        "kylver.scroll",
+        "Scroll",
+        "Horizontal scrolling column layout with vertical stacks.",
+        FocusPolicy::Hover,
+    );
+    layout.icon = Some("layout-scroll".to_owned());
+    layout.defaults.insert(
+        "default_column_width".to_owned(),
+        DefaultValue::String("0.5".to_owned()),
+    );
+    layout.defaults.insert(
+        "always_center_single_column".to_owned(),
+        DefaultValue::Bool(true),
+    );
+    layout
+}
+
+fn floating_layout() -> LayoutPluginSummary {
+    let mut layout = bundled_layout(
+        "kylver.floating",
+        "Floating",
+        "Free-floating cascaded window layout with click focus.",
+        FocusPolicy::Click,
+    );
+    layout.icon = Some("layout-floating".to_owned());
+    layout
+        .defaults
+        .insert("cascade_step_px".to_owned(), DefaultValue::Int(36));
+    layout
+}
+
+fn bundled_layout(
+    id: &str,
+    name: &str,
+    description: &str,
+    focus_policy: FocusPolicy,
+) -> LayoutPluginSummary {
+    let slug = id.strip_prefix("kylver.").unwrap_or(id);
+    let user_dir = PathBuf::from(format!("/virtual/config/kylver/layouts/{slug}"));
+    let bundled_dir = PathBuf::from(format!("/usr/share/kylver/layouts/{slug}"));
+    LayoutPluginSummary {
+        id: id.to_owned(),
+        name: name.to_owned(),
+        version: "0.1.0".to_owned(),
+        description: description.to_owned(),
+        icon: None,
+        focus_policy,
+        is_bundled: true,
+        is_override: false,
+        entry_file: "layout.luau".to_owned(),
+        manifest_target: EditorTarget::BundledPlugin {
+            bundled_dir: bundled_dir.clone(),
+            user_dir: user_dir.clone(),
+            entry_file: "manifest.toml".to_owned(),
+        },
+        script_target: EditorTarget::BundledPlugin {
+            bundled_dir,
+            user_dir,
+            entry_file: "layout.luau".to_owned(),
+        },
+        defaults: std::collections::BTreeMap::new(),
+        settings_schema: Vec::new(),
+    }
 }
 
 pub(super) fn decorations() -> Vec<DecorationPackSummary> {

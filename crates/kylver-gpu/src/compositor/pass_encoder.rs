@@ -6,7 +6,7 @@ use tracing::trace;
 
 use super::color_matrix::ColorMatrixScratch;
 use super::draws::{DrawInputs, PreparedDraw, clamp_opacity};
-use super::geometry::PassGeometry;
+use super::geometry::{PassGeometry, PhysicalSize};
 use super::gpu_state::GpuState;
 use super::hdr_uniforms::{QuadColorUniforms, ScenePipelineMode, linearize_clear_color};
 use super::ssd_host::SsdPass;
@@ -98,6 +98,7 @@ impl EncodePassCtx<'_, '_> {
             draws: &scene.prepared_draws,
             base_slot,
             format,
+            output_size: geometry.size,
         };
         let load = self.attachment_load(&geometry);
         let mut pass = begin_pass(self.target.encoder, target_view, load);
@@ -279,6 +280,7 @@ struct RenderCommands<'a> {
     draws: &'a [PreparedDraw],
     base_slot: usize,
     format: wgpu::TextureFormat,
+    output_size: PhysicalSize,
 }
 
 impl RenderCommands<'_> {
@@ -310,6 +312,9 @@ impl RenderCommands<'_> {
                 pass.set_pipeline(cp);
                 pass.set_bind_group(0, &self.gpu.uniform_bind_group, &[clear_off]);
                 pass.set_bind_group(1, &self.gpu.solid_bind_group, &[]);
+                if clear_info.is_some_and(|(_, mode)| mode.uses_hdr_shader()) {
+                    pass.set_bind_group(2, self.gpu.icc_cache.dummy_bind_group(), &[]);
+                }
                 pass.draw(0..4, 0..1);
             }
 
@@ -318,16 +323,81 @@ impl RenderCommands<'_> {
         Ok(emitted)
     }
 
+    fn apply_draw_scissor(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        scissors: (Option<PhysicalRect>, Option<PhysicalRect>),
+        current_scissor: &mut Option<PhysicalRect>,
+    ) -> bool {
+        let (damage_scissor, draw_clip) = scissors;
+        let effective = match (damage_scissor, draw_clip) {
+            (Some(damage), Some(clip)) => {
+                let Some(inter) = damage.intersect(clip) else {
+                    return false;
+                };
+                Some(inter)
+            }
+            (damage, clip) => damage.or(clip),
+        };
+        if effective != *current_scissor {
+            let target = effective.unwrap_or_else(|| {
+                PhysicalRect::full(self.output_size.width, self.output_size.height)
+            });
+            pass.set_scissor_rect(target.x, target.y, target.width, target.height);
+            *current_scissor = effective;
+        }
+        true
+    }
+
+    fn bind_draw_resources(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        draw: &PreparedDraw,
+        state: (
+            &mut Option<ScenePipelineMode>,
+            &mut Option<Option<usize>>,
+            &mut Option<Option<usize>>,
+        ),
+    ) -> bool {
+        let (active_mode, last_bound_tex, last_bound_icc) = state;
+        if *active_mode != Some(draw.pipeline_mode) {
+            let Some(pipeline) = self.gpu.pipelines.get(&(self.format, draw.pipeline_mode)) else {
+                return false;
+            };
+            pass.set_pipeline(pipeline);
+            *active_mode = Some(draw.pipeline_mode);
+            *last_bound_icc = None;
+        }
+        if *last_bound_tex != Some(draw.bind_group_index) {
+            let bg = draw
+                .bind_group_index
+                .and_then(|idx| self.gpu.cached_bind_groups.get_by_index(idx))
+                .unwrap_or(&self.gpu.solid_bind_group);
+            pass.set_bind_group(1, bg, &[]);
+            *last_bound_tex = Some(draw.bind_group_index);
+        }
+        if draw.pipeline_mode.uses_hdr_shader()
+            && *last_bound_icc != Some(draw.icc_bind_group_index)
+        {
+            let icc_bg = draw
+                .icc_bind_group_index
+                .and_then(|idx| self.gpu.icc_cache.get_by_index(idx))
+                .unwrap_or_else(|| self.gpu.icc_cache.dummy_bind_group());
+            pass.set_bind_group(2, icc_bg, &[]);
+            *last_bound_icc = Some(draw.icc_bind_group_index);
+        }
+        true
+    }
+
     fn draw_region(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
         scissor: Option<PhysicalRect>,
     ) -> Result<usize, GpuError> {
-        if self.draws.is_empty() {
-            return Ok(0);
-        }
         let mut active_mode: Option<ScenePipelineMode> = None;
         let mut last_bound_tex = None;
+        let mut last_bound_icc = None;
+        let mut current_scissor = scissor;
         let mut emitted = 0_usize;
         for draw in self.draws {
             if let (Some(bounds), Some(rect)) = (draw.bounds, scissor)
@@ -335,24 +405,18 @@ impl RenderCommands<'_> {
             {
                 continue;
             }
-            if active_mode != Some(draw.pipeline_mode) {
-                let Some(pipeline) = self.gpu.pipelines.get(&(self.format, draw.pipeline_mode))
-                else {
-                    continue;
-                };
-                pass.set_pipeline(pipeline);
-                active_mode = Some(draw.pipeline_mode);
+            if !self.apply_draw_scissor(pass, (scissor, draw.screen_clip), &mut current_scissor) {
+                continue;
+            }
+            if !self.bind_draw_resources(
+                pass,
+                draw,
+                (&mut active_mode, &mut last_bound_tex, &mut last_bound_icc),
+            ) {
+                continue;
             }
             let offset = self.offset(draw.slot_index)?;
             pass.set_bind_group(0, &self.gpu.uniform_bind_group, &[offset]);
-            if last_bound_tex != Some(draw.bind_group_index) {
-                let bg = draw
-                    .bind_group_index
-                    .and_then(|idx| self.gpu.cached_bind_groups.get_by_index(idx))
-                    .unwrap_or(&self.gpu.solid_bind_group);
-                pass.set_bind_group(1, bg, &[]);
-                last_bound_tex = Some(draw.bind_group_index);
-            }
             pass.draw(0..4, 0..1);
             emitted = emitted.saturating_add(1);
         }

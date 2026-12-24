@@ -5,6 +5,7 @@ use kylver_kit::IconName;
 use super::SettingsState;
 use crate::host::ConfigFileKind;
 use crate::pages;
+use crate::search::SearchQuery;
 
 /// Logical left-rail navigation section grouping related [`SettingsPage`]s.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -55,7 +56,7 @@ pub enum SettingsPage {
     AppSync,
     /// Bar edge, background, scale, floating margins, behavior toggles, and 5-zone builder.
     Bar,
-    /// StartMenu vs Omacast, pinned layout, open windows, recents, top inset, and `pins.toml`.
+    /// Open windows, recents, top inset, providers, and `pins.toml` management.
     Launcher,
     /// Live D-Bus notification daemon status, DND, test toast, anchor, decks, timeouts, muted apps.
     Notifications,
@@ -333,7 +334,7 @@ const PERSONALIZATION_ENTRIES: [NavEntry; 5] = [
     NavEntry {
         page: SettingsPage::Launcher,
         label: "Launcher",
-        subtitle: "StartMenu, Omacast, pins",
+        subtitle: "Windows, recents, pins",
         icon: IconName::Launcher,
     },
     NavEntry {
@@ -467,27 +468,27 @@ impl SettingsState {
     /// Returns `true` if `page` contains any setting matching [`Self::search_query`].
     #[must_use]
     pub fn page_matches_search(&self, page: SettingsPage) -> bool {
-        let needle = self.search_query.text.trim().to_ascii_lowercase();
-        if needle.is_empty() {
+        let query = SearchQuery::parse(&self.search_query.text);
+        if query.is_empty() {
             return true;
         }
         match page {
-            SettingsPage::Appearance => pages::appearance::matches_search(self, &needle),
-            SettingsPage::AppSync => pages::app_sync::matches_search(self, &needle),
-            SettingsPage::Bar => pages::bar::matches_search(self, &needle),
-            SettingsPage::Launcher => pages::launcher::matches_search(self, &needle),
-            SettingsPage::Notifications => pages::notifications::matches_search(self, &needle),
-            SettingsPage::Keybinds => pages::keybinds::matches_search(self, &needle),
-            SettingsPage::Extensions => pages::extensions::matches_search(self, &needle),
-            SettingsPage::Displays => pages::displays::matches_search(self, &needle),
-            SettingsPage::Input => pages::input::matches_search(self, &needle),
-            SettingsPage::Audio => pages::audio::matches_search(self, &needle),
-            SettingsPage::Network => pages::network::matches_search(self, &needle),
-            SettingsPage::Bluetooth => pages::bluetooth::matches_search(self, &needle),
-            SettingsPage::PowerLock => pages::power_lock::matches_search(self, &needle),
-            SettingsPage::Startup => pages::startup::matches_search(self, &needle),
-            SettingsPage::System => pages::system::matches_search(self, &needle),
-            SettingsPage::About => pages::about::matches_search(self, &needle),
+            SettingsPage::Appearance => pages::appearance::matches_query(self, &query),
+            SettingsPage::AppSync => pages::app_sync::matches_query(self, &query),
+            SettingsPage::Bar => pages::bar::matches_query(self, &query),
+            SettingsPage::Launcher => pages::launcher::matches_query(self, &query),
+            SettingsPage::Notifications => pages::notifications::matches_query(self, &query),
+            SettingsPage::Keybinds => pages::keybinds::matches_query(self, &query),
+            SettingsPage::Extensions => pages::extensions::matches_query(self, &query),
+            SettingsPage::Displays => pages::displays::matches_query(self, &query),
+            SettingsPage::Input => pages::input::matches_query(self, &query),
+            SettingsPage::Audio => pages::audio::matches_query(self, &query),
+            SettingsPage::Network => pages::network::matches_query(self, &query),
+            SettingsPage::Bluetooth => pages::bluetooth::matches_query(self, &query),
+            SettingsPage::PowerLock => pages::power_lock::matches_query(self, &query),
+            SettingsPage::Startup => pages::startup::matches_query(self, &query),
+            SettingsPage::System => pages::system::matches_query(self, &query),
+            SettingsPage::About => pages::about::matches_query(self, &query),
         }
     }
 

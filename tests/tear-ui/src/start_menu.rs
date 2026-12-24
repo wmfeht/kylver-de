@@ -9,7 +9,7 @@ use kylver_services::launcher::{
     build_kylver_menu_tree,
 };
 use kylver_services::{
-    BarPosition, ClockSnapshot, LauncherConfig, LauncherLayout, PinnedLayout, ServiceSlice,
+    BarPosition, ClockSnapshot, LauncherConfig, ServiceSlice,
     ShellSnapshot, SliceRevisions, ThemeSnapshot,
 };
 use kylver_shell_core::{ShellAction, ShellDispatcher, SurfaceContext};
@@ -62,8 +62,6 @@ pub enum StartMenuAction {
     HoverPinnedTile(usize),
     HoverBrowseRow(usize),
     HoverSearchRow(usize),
-    SwitchLayout(bool),
-    SwitchPinnedLayout(bool),
     ToggleShowOpenWindows,
     SetMaxRecent(usize),
     ApplySnapshot {
@@ -466,20 +464,6 @@ impl StartMenuApp {
     fn change_snapshot(&mut self, action: StartMenuAction) {
         use StartMenuAction::*;
         match action {
-            SwitchLayout(omacast) => self.update_config(|cfg| {
-                cfg.layout = if omacast {
-                    LauncherLayout::Omacast
-                } else {
-                    LauncherLayout::StartMenu
-                };
-            }),
-            SwitchPinnedLayout(list) => self.update_config(|cfg| {
-                cfg.pinned_layout = if list {
-                    PinnedLayout::List
-                } else {
-                    PinnedLayout::Tiles
-                };
-            }),
             ToggleShowOpenWindows => {
                 self.update_config(|cfg| cfg.show_open_windows = !cfg.show_open_windows)
             }
@@ -554,9 +538,7 @@ impl StartMenuApp {
             HoverPinnedTile(idx) => self.hover(idx, 60.0, StartMenuState::hover_pinned_tile),
             HoverBrowseRow(idx) => self.hover(idx, 80.0, StartMenuState::hover_browse_row),
             HoverSearchRow(idx) => self.hover(idx, 100.0, StartMenuState::hover_search_row),
-            SwitchLayout(..)
-            | SwitchPinnedLayout(..)
-            | ToggleShowOpenWindows
+            ToggleShowOpenWindows
             | SetMaxRecent(..)
             | ApplySnapshot { .. } => self.change_snapshot(action),
             Command { action, arg } => {
@@ -579,8 +561,6 @@ impl Host for StartMenuHost {
             let dispatcher = ShellDispatcher::from_mpsc(tx);
             let launcher = build_launcher(LauncherChanges::default());
             let cfg = LauncherConfig {
-                layout: LauncherLayout::StartMenu,
-                pinned_layout: PinnedLayout::Tiles,
                 max_recent: 8,
                 show_open_windows: true,
                 ..LauncherConfig::default()

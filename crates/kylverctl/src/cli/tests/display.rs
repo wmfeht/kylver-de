@@ -520,13 +520,43 @@ fn hdr_status_reload_simulate_popover_and_presets() {
     );
 }
 
+fn expected_output_set_patch() -> kylver_tokens::hdr::OutputHdrPatch {
+    use kylver_tokens::hdr::{
+        ClearableF32, HdrContentPatch, HdrMetadataMode, HdrPatchField, OutputBpc, OutputHdrPatch,
+        OutputPatchField, SdrPatchField, SdrToHdrPatch,
+    };
+    OutputHdrPatch {
+        peak_luminance_nits: Some(ClearableF32::Auto),
+        max_frame_avg_luminance_nits: Some(ClearableF32::Value(320.0)),
+        min_luminance_nits: Some(ClearableF32::Value(0.0001)),
+        output_max_nits_clamp: Some(ClearableF32::Auto),
+        hdr_metadata_mode: Some(HdrMetadataMode::Manual),
+        output_bpc: Some(OutputBpc::Bpc10),
+        global_hdr_luminance_scale: Some(0.65),
+        desktop_sdr_white_nits: Some(180.0),
+        link_desktop_to_sdr_default: Some(false),
+        force_hdr_capable: Some(true),
+        sdr_defaults: Some(SdrToHdrPatch {
+            black_level_offset: Some(-0.01),
+            clear_fields: vec![SdrPatchField::SdrWhiteNits],
+            ..SdrToHdrPatch::default()
+        }),
+        hdr_defaults: Some(HdrContentPatch {
+            exposure_ev: Some(-0.5),
+            clear_fields: vec![HdrPatchField::ToneMap],
+            ..HdrContentPatch::default()
+        }),
+        clear_fields: vec![OutputPatchField::PeakLuminanceNits],
+        ..OutputHdrPatch::default()
+    }
+}
+
 #[test]
 fn hdr_output_capture_and_defaults_flags() {
     use kylver_protocol::ipc::HdrCommand;
     use kylver_tokens::hdr::{
-        CaptureHdrPatch, ClearableF32, HdrContentPatch, HdrMetadataMode, HdrPatchField, OutputBpc,
-        OutputHdrPatch, OutputPatchField, RecordingColorMode, ScreenshotColorMode, SdrEotfMode,
-        SdrPatchField, SdrToHdrPatch,
+        CaptureHdrPatch, ClearableF32, HdrContentPatch, HdrPatchField, RecordingColorMode,
+        ScreenshotColorMode, SdrEotfMode, SdrToHdrPatch,
     };
 
     assert_request(
@@ -575,29 +605,7 @@ fn hdr_output_capture_and_defaults_flags() {
         ControlRequest::Hdr {
             command: HdrCommand::OutputSet {
                 output: "DP-1".to_owned(),
-                patch: OutputHdrPatch {
-                    peak_luminance_nits: Some(ClearableF32::Auto),
-                    max_frame_avg_luminance_nits: Some(ClearableF32::Value(320.0)),
-                    min_luminance_nits: Some(ClearableF32::Value(0.0001)),
-                    output_max_nits_clamp: Some(ClearableF32::Auto),
-                    hdr_metadata_mode: Some(HdrMetadataMode::Manual),
-                    output_bpc: Some(OutputBpc::Bpc10),
-                    global_hdr_luminance_scale: Some(0.65),
-                    desktop_sdr_white_nits: Some(180.0),
-                    link_desktop_to_sdr_default: Some(false),
-                    force_hdr_capable: Some(true),
-                    sdr_defaults: Some(SdrToHdrPatch {
-                        black_level_offset: Some(-0.01),
-                        clear_fields: vec![SdrPatchField::SdrWhiteNits],
-                        ..SdrToHdrPatch::default()
-                    }),
-                    hdr_defaults: Some(HdrContentPatch {
-                        exposure_ev: Some(-0.5),
-                        clear_fields: vec![HdrPatchField::ToneMap],
-                        ..HdrContentPatch::default()
-                    }),
-                    clear_fields: vec![OutputPatchField::PeakLuminanceNits],
-                },
+                patch: expected_output_set_patch(),
             },
         },
     );

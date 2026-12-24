@@ -10,8 +10,8 @@ use kylver_kit::scrollbar::ScrollBarLook;
 use kylver_services::ThemePaletteSummary;
 use kylver_services::launcher::AppBadge;
 use kylver_shell_core::{ComponentHost, ShellAction, SurfaceContext};
-use rune::{Color, Cx, El, ScrollSpec, TextStyle, Tx, col, el, row, text};
-use rune_kit::{TableStyle, root};
+use rune::{Color, Cx, El, HelpLook, ScrollSpec, TextStyle, Tx, col, el, row, text};
+use rune_kit::{TableStyle, TooltipAppearance, TooltipStyle, root};
 
 use crate::luau_renderer::parse_hex_color;
 use crate::start_menu::state::{
@@ -79,17 +79,34 @@ pub(crate) fn muted_pill_fill(look: &KylverLook) -> Color {
 }
 
 #[must_use]
+pub(crate) fn startmenu_help_look(look: &KylverLook) -> HelpLook {
+    let kit = &look.kit;
+    let fill = look.transparency.panel_fill(look.bg_elevated);
+    let border = look.transparency.frosted_border(look.border_base);
+    TooltipStyle::from_kit(kit, TooltipAppearance::Compact)
+        .fill(fill)
+        .ink(look.text_strong)
+        .border(1.0, border)
+        .radius(radius_px(look, 5.0))
+        .font(scaled_font(look, kit.ty.small_medium))
+        .help_look()
+        .delay(0.4)
+        .fade(0.10, 0.08, 0.96)
+}
+
+#[must_use]
 pub(crate) fn omacast_footer_fill(look: &KylverLook) -> Color {
     surface_fill(look, look.bg_raised, look.bg_raised, 0.32)
 }
 
 /// Renders the interactive Kylver Start Menu view for a [`StartMenuState`] Rune runtime.
-pub fn view(state: &StartMenuState, _cx: &mut Cx<StartMenuState>) -> El {
+pub fn view(state: &StartMenuState, cx: &mut Cx<StartMenuState>) -> El {
     state.mark_frame_rendered();
     let look = &state.look;
+    cx.help_look(startmenu_help_look(look));
     let body = menu_body(state, look, RenderMode::Interactive);
 
-    let frame = PanelFrame::new(state, look);
+    let frame = PanelFrame::new(look);
     let panel = frame
         .panel()
         .child(header_bar(state, look, RenderMode::Interactive))
@@ -120,7 +137,7 @@ pub fn view(state: &StartMenuState, _cx: &mut Cx<StartMenuState>) -> El {
 pub fn component_view(
     state: &StartMenuState,
     ctx: &SurfaceContext,
-    _cx: &mut Cx<ComponentHost>,
+    cx: &mut Cx<ComponentHost>,
 ) -> El {
     state.mark_frame_rendered();
     let dynamic_look = crate::look_from_snapshot(&ctx.snapshot);
@@ -129,7 +146,8 @@ pub fn component_view(
     } else {
         &state.look
     };
-    let frame = PanelFrame::new(state, look);
+    cx.help_look(startmenu_help_look(look));
+    let frame = PanelFrame::new(look);
     let header = header_bar(state, look, RenderMode::Component);
     let body = menu_body(state, look, RenderMode::Component);
     let footer = component_footer_bar(state, look);
@@ -183,9 +201,9 @@ struct PanelFrame {
 }
 
 impl PanelFrame {
-    fn new(state: &StartMenuState, look: &KylverLook) -> Self {
+    fn new(look: &KylverLook) -> Self {
         let kit = &look.kit;
-        let (panel_w, panel_h) = panel_size(state.config.layout);
+        let (panel_w, panel_h) = panel_size();
         let panel_radius = look.panel_corner_radius(radius_px(look, PANEL_RADIUS_BASE));
         let card_fill = look.transparency.panel_fill(look.bg_overlay);
         let border_color = look

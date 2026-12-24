@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use kylver_core::WindowId;
 
 use super::hdr_uniforms::ScenePipelineMode;
+use super::icc_cache::{IccBindTarget, IccCacheStats, IccProfileUpload, IccTextureCache};
 use super::pipelines::{PipelineBindings, PipelineKind, SCENE};
 use super::{SCENE_HDR_WGSL, SceneTextureKey};
 use crate::{GpuError, VulkanHostContext};
@@ -99,6 +100,9 @@ pub(super) struct GpuState {
         HashMap<(wgpu::TextureFormat, ScenePipelineMode), wgpu::RenderPipeline>,
 
     bindings: PipelineBindings,
+    hdr_pipeline_layout: wgpu::PipelineLayout,
+    icc_bind_layout: wgpu::BindGroupLayout,
+    icc_sampler: wgpu::Sampler,
     hdr_shader: Option<wgpu::ShaderModule>,
     pub(super) uniform_bind_group: wgpu::BindGroup,
     pub(super) uniform_buffer: wgpu::Buffer,
@@ -106,6 +110,7 @@ pub(super) struct GpuState {
     pub(super) solid_bind_group: wgpu::BindGroup,
     _dummy_view: wgpu::TextureView,
     _dummy_texture: wgpu::Texture,
+    pub(super) icc_cache: IccTextureCache,
     pub(super) cached_bind_groups: BindGroupCache,
 }
 
@@ -119,15 +124,28 @@ impl GpuState {
 
         let uniform_capacity = INITIAL_UNIFORM_SLAB_CAPACITY;
         let bindings = SCENE.bindings(device);
+        let (hdr_pipeline_layout, icc_bind_layout, icc_sampler) =
+            bindings.create_icc_resources(device);
         let (uniform_buffer, uniform_bind_group) = bindings.uniform_slab(device, uniform_capacity);
         let dummy_texture = white_texture(device, queue);
         let dummy_view = dummy_texture.create_view(&wgpu::TextureViewDescriptor::default());
 
         let solid_bind_group = bindings.texture_group(device, &dummy_view);
+        let icc_cache = IccTextureCache::new(
+            device,
+            queue,
+            IccBindTarget {
+                layout: &icc_bind_layout,
+                sampler: &icc_sampler,
+            },
+        );
         Ok(Self {
             pipelines: HashMap::new(),
             clear_pipelines: HashMap::new(),
             bindings,
+            hdr_pipeline_layout,
+            icc_bind_layout,
+            icc_sampler,
             hdr_shader: None,
             uniform_bind_group,
             uniform_buffer,
@@ -135,8 +153,40 @@ impl GpuState {
             solid_bind_group,
             _dummy_view: dummy_view,
             _dummy_texture: dummy_texture,
+            icc_cache,
             cached_bind_groups: BindGroupCache::new(),
         })
+    }
+
+    pub(super) fn upload_icc_profile(
+        &mut self,
+        ctx: &VulkanHostContext,
+        upload: IccProfileUpload<'_>,
+    ) -> Result<bool, GpuError> {
+        self.icc_cache.upload(
+            ctx,
+            IccBindTarget {
+                layout: &self.icc_bind_layout,
+                sampler: &self.icc_sampler,
+            },
+            upload,
+        )
+    }
+
+    pub(super) fn has_icc_profile(&self, digest: [u8; 32]) -> bool {
+        self.icc_cache.contains(digest)
+    }
+
+    pub(super) fn icc_cache_stats(&self) -> IccCacheStats {
+        self.icc_cache.stats()
+    }
+
+    pub(super) fn clear_icc_cache(&mut self) {
+        self.icc_cache.clear();
+    }
+
+    pub(super) fn touch_icc_digest(&mut self, digest: [u8; 32]) -> Option<usize> {
+        self.icc_cache.touch_by_digest(digest)
     }
 
     pub(super) fn uniform_stride(&self) -> u64 {
@@ -166,18 +216,20 @@ impl GpuState {
                 })
             });
             if needs_scene {
-                let pipeline = self.bindings.create_pipeline_with_shader(
+                let pipeline = self.bindings.create_pipeline_with_layout(
                     device,
                     shader,
+                    &self.hdr_pipeline_layout,
                     format,
                     PipelineKind::Scene,
                 );
                 self.pipelines.insert(key, pipeline);
             }
             if needs_clear {
-                let pipeline = self.bindings.create_pipeline_with_shader(
+                let pipeline = self.bindings.create_pipeline_with_layout(
                     device,
                     shader,
+                    &self.hdr_pipeline_layout,
                     format,
                     PipelineKind::Clear,
                 );

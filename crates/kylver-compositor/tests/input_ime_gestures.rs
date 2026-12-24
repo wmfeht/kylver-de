@@ -10,6 +10,8 @@
 //! guards (`TempDir`) with `headless_mode = true`, never touching host `XDG_RUNTIME_DIR`,
 //! `XDG_CONFIG_HOME`, or `DBUS_SESSION_BUS_ADDRESS`.
 
+mod common;
+
 use harness::{InputSetup, Server};
 use kylver_core::Size;
 use tempfile::TempDir;

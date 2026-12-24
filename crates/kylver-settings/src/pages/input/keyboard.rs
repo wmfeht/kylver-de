@@ -73,62 +73,80 @@ struct XkbLayoutSlot {
     variant: String,
 }
 
-pub(super) fn keyboard_dynamic_matches(state: &SettingsState, needle: &str) -> bool {
+const LAYOUTS_META: SearchMeta = SearchMeta::new(
+    "input-keyboard-layouts",
+    "Keyboard Layouts",
+    "Configure ordered XKB layouts, variants, and add/remove/reorder.",
+    "input keyboard layouts xkb variant add reorder remove",
+);
+const REPEAT_DELAY_META: SearchMeta = SearchMeta::new(
+    "input-keyboard-repeat-delay",
+    "Repeat Delay",
+    "Key repeat hold delay in milliseconds.",
+    "input keyboard repeat delay ms hold timing",
+);
+const REPEAT_RATE_META: SearchMeta = SearchMeta::new(
+    "input-keyboard-repeat-rate",
+    "Repeat Rate",
+    "Key repeat rate in Hz (characters per second).",
+    "input keyboard repeat rate hz speed characters per second",
+);
+
+pub(super) fn matches_query(state: &SettingsState, query: &SearchQuery) -> bool {
+    layout_matches(query, false)
+        || GROUPS
+            .iter()
+            .any(|g| query.matches_fields(&[g.title, g.description, g.keywords]))
+        || REPEAT_DELAY_META.matches(query)
+        || REPEAT_RATE_META.matches(query)
+        || keyboard_dynamic_matches(state, query)
+}
+
+pub(super) fn keyboard_dynamic_matches(state: &SettingsState, query: &SearchQuery) -> bool {
     let kb = &state.input_config.config.keyboard;
-    if [&kb.layout, &kb.variant, &kb.options]
-        .into_iter()
-        .any(|value| value.to_ascii_lowercase().contains(needle))
-    {
+    if query.matches_fields(&[&kb.layout, &kb.variant, &kb.options]) {
         return true;
     }
     for slot in parse_xkb_layouts(&kb.layout, &kb.variant) {
-        if format_xkb_layout_label(&slot.code)
-            .to_ascii_lowercase()
-            .contains(needle)
-            || variant_display_label(&slot.code, &slot.variant)
-                .to_ascii_lowercase()
-                .contains(needle)
-        {
+        let layout_label = format_xkb_layout_label(&slot.code);
+        let variant_label = variant_display_label(&slot.code, &slot.variant);
+        if query.matches_fields(&[&slot.code, &slot.variant, &layout_label, &variant_label]) {
             return true;
         }
     }
     state.input_config.connected_devices.iter().any(|d| {
-        d.kind.eq_ignore_ascii_case("keyboard") && d.name.to_ascii_lowercase().contains(needle)
+        d.kind.eq_ignore_ascii_case("keyboard") && query.matches_fields(&[&d.name, &d.kind])
     })
 }
 
 pub(super) fn keyboard_section(
     state: &SettingsState,
-    needle: &str,
+    query: &SearchQuery,
     menu_layer: &mut Vec<El>,
 ) -> Vec<El> {
     let mut cards = Vec::new();
-    let kb_device_match = !needle.is_empty() && keyboard_dynamic_matches(state, needle);
+    let kb_device_match = !query.is_empty() && keyboard_dynamic_matches(state, query);
 
-    let matches =
-        |keywords: &str| kb_device_match || needle.is_empty() || keywords.contains(needle);
-    let show_layouts = layout_matches(needle, kb_device_match);
-    if show_layouts && let Some(card) = xkb_layouts_card(state, menu_layer) {
+    if layout_matches(query, kb_device_match)
+        && let Some(card) = xkb_layouts_card(state, menu_layer)
+    {
         cards.push(card);
     }
-    if let Some(card) = xkb_options_and_repeat_card(state, &matches, menu_layer) {
+    if let Some(card) = xkb_options_and_repeat_card(state, query, kb_device_match, menu_layer) {
         cards.push(card);
     }
     cards
 }
 
-fn layout_matches(needle: &str, kb_device_match: bool) -> bool {
-    needle.is_empty()
-        || "input keyboard layouts xkb variant add reorder remove".contains(needle)
-        || kb_device_match
-        || common_layout_matches(needle)
+fn layout_matches(query: &SearchQuery, kb_device_match: bool) -> bool {
+    LAYOUTS_META.matches(query) || kb_device_match || common_layout_matches(query)
 }
 
-fn common_layout_matches(needle: &str) -> bool {
-    !needle.is_empty()
+fn common_layout_matches(query: &SearchQuery) -> bool {
+    !query.is_empty()
         && COMMON_XKB_LAYOUTS
             .iter()
-            .any(|(code, name)| code.contains(needle) || name.to_ascii_lowercase().contains(needle))
+            .any(|(code, name)| query.matches_fields(&[code, name]))
 }
 
 fn xkb_layouts_card(state: &SettingsState, menu_layer: &mut Vec<El>) -> Option<El> {
@@ -195,18 +213,22 @@ fn layout_header(look: &KylverLook, total: usize, add_control: El) -> El {
     row()
         .key("input-xkb-layouts-header")
         .w_full()
+        .min_w(0.0)
         .px(18.0)
         .py(12.0)
-        .gap(look.space.md)
+        .flex_wrap()
+        .gaps(8.0, look.space.md)
         .items_center()
         .child(
             col()
                 .grow(1.0)
-                .min_w(0.0)
+                .shrink()
+                .min_w(250.0)
                 .gap(2.0)
                 .child(
                     row()
                         .gap(look.space.sm)
+                        .flex_wrap()
                         .items_center()
                         .child(
                             text("Keyboard Layouts")
@@ -218,7 +240,8 @@ fn layout_header(look: &KylverLook, total: usize, add_control: El) -> El {
                 .child(
                     text("Ordered XKB layouts applied to the compositor seat.")
                         .font(row_desc_font(look))
-                        .color(c.text_muted),
+                        .color(c.text_muted)
+                        .wrap(),
                 ),
         )
         .child(add_control)
@@ -257,26 +280,13 @@ fn layout_row(
     } else {
         c.icon_muted
     };
-
-    let mut label_cluster = row()
-        .grow(1.0)
-        .min_w(0.0)
-        .gap(look.space.sm)
-        .items_center()
-        .child(look.icon_el(IconName::Keyboard, 15.0, icon_color))
-        .child(
-            text(layout_label)
-                .font(body_font(look))
-                .color(c.text_base)
-                .truncate(),
-        );
-
-    if !slot.variant.is_empty() {
-        label_cluster = label_cluster.child(badge_pill(look, &slot.variant, BadgeTone::Accent));
-    }
+    let label_cluster = layout_row_label(look, icon_color, layout_label, &slot.variant);
 
     let controls = row()
         .gap(6.0)
+        .flex_wrap()
+        .min_w(0.0)
+        .max_w_full()
         .items_center()
         .child(variant_menu)
         .child(up_btn)
@@ -286,12 +296,42 @@ fn layout_row(
     row()
         .key(format!("input-xkb-layout-{idx}-{}", slot.code))
         .w_full()
+        .min_w(0.0)
         .px(18.0)
         .py(10.0)
-        .gap(look.space.md)
+        .flex_wrap()
+        .gaps(8.0, look.space.md)
         .items_center()
         .child(label_cluster)
         .child(controls)
+}
+
+fn layout_row_label(
+    look: &KylverLook,
+    icon_color: rune::Color,
+    label: String,
+    variant: &str,
+) -> El {
+    let mut cluster = row()
+        .grow(1.0)
+        .shrink()
+        .min_w(180.0)
+        .gap(look.space.sm)
+        .items_center()
+        .child(look.icon_el(IconName::Keyboard, 15.0, icon_color))
+        .child(
+            text(label)
+                .font(body_font(look))
+                .color(look.kit.c.text_base)
+                .shrink()
+                .min_w(0.0)
+                .truncate(),
+        );
+
+    if !variant.is_empty() {
+        cluster = cluster.child(badge_pill(look, variant, BadgeTone::Accent));
+    }
+    cluster
 }
 
 fn layout_actions(look: &KylverLook, layout_label: &str, idx: usize, total: usize) -> [El; 3] {
@@ -373,17 +413,20 @@ const GROUPS: &[OptionGroup] = &[
 ];
 fn xkb_options_and_repeat_card(
     state: &SettingsState,
-    matches: &impl Fn(&str) -> bool,
+    query: &SearchQuery,
+    kb_device_match: bool,
     menu_layer: &mut Vec<El>,
 ) -> Option<El> {
     let mut rows = Vec::new();
-    for group in GROUPS.iter().filter(|group| matches(group.keywords)) {
+    for group in GROUPS.iter().filter(|group| {
+        kb_device_match || query.matches_fields(&[group.title, group.description, group.keywords])
+    }) {
         rows.push(Some(option_picker(state, group, menu_layer)));
     }
-    if matches("input keyboard repeat delay ms hold timing") {
+    if kb_device_match || REPEAT_DELAY_META.matches(query) {
         rows.push(Some(repeat_delay(state)));
     }
-    if matches("input keyboard repeat rate hz speed characters per second") {
+    if kb_device_match || REPEAT_RATE_META.matches(query) {
         rows.push(Some(repeat_rate(state)));
     }
     group_card(&state.look, rows)

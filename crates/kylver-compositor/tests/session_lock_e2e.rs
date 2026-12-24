@@ -3,16 +3,14 @@
 //! End-to-end tests for `ext-session-lock-v1`, scene censoring, input isolation,
 //! control and screencopy lockdown, crash recovery, and the built-in shell locker.
 
+mod common;
+
 use std::{
     collections::BTreeMap,
-    path::Path,
     time::{Duration, Instant},
 };
 
-use kylver_compositor::{
-    BackendKind, CompositorConfig, LockerPollOutcome, LockerSupervisor, ShellOwnershipMode,
-    spawn_headless, state::KylverState,
-};
+use kylver_compositor::{LockerPollOutcome, LockerSupervisor, spawn_headless, state::KylverState};
 use kylver_core::{Action, SessionLockPhase, Size};
 use kylver_gpu::PanelId;
 use kylver_protocol::ipc::OutputSummary;
@@ -157,20 +155,11 @@ fn keybind_ipc_and_screencopy_lockdown_while_locked() {
     let tmp = TempDir::new().expect("tempdir");
     let wayland_sock = tmp.path().join("kylver-lockdown-e2e.sock");
     let control_sock = tmp.path().join("kylver-lockdown-ctl.sock");
-    let layouts_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../layouts");
-    let workflows_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../workflows");
-    let handle = spawn_headless(CompositorConfig {
-        backend: BackendKind::Headless,
-        socket_name: Some(wayland_sock.to_string_lossy().into_owned()),
-        initial_size: Size::new(1280, 720),
-        layouts_dir: Some(layouts_dir),
-        workflows_dir: Some(workflows_dir),
-        control_socket: Some(control_sock.clone()),
-        user_theme_path: Some(tmp.path().join("theme.toml")),
-        shell_ownership: ShellOwnershipMode::Disabled,
-        ..CompositorConfig::default()
-    })
-    .expect("spawn headless compositor");
+    let cfg = common::TestConfig::in_dir(tmp.path())
+        .with_socket_path(&wayland_sock)
+        .with_control_socket(control_sock.clone());
+    let handle = spawn_headless(cfg.compositor_config(Size::new(1280, 720)))
+        .expect("spawn headless compositor");
 
     let mut app = Client::headless(&handle, Role::App);
     let window = app.open_window();
@@ -477,14 +466,9 @@ fn ext_session_lock_defers_locked_until_every_active_output_presents_locked_fram
 fn check_headless_multi_output_lock() {
     let tmp = TempDir::new().expect("tempdir");
     let sock_path = tmp.path().join("kylver-issue-74-headless.sock");
-    let handle = spawn_headless(CompositorConfig {
-        backend: BackendKind::Headless,
-        socket_name: Some(sock_path.to_string_lossy().into_owned()),
-        initial_size: Size::new(1280, 720),
-        shell_ownership: ShellOwnershipMode::Disabled,
-        ..CompositorConfig::default()
-    })
-    .expect("spawn headless compositor");
+    let cfg = common::TestConfig::in_dir(tmp.path()).with_socket_path(&sock_path);
+    let handle = spawn_headless(cfg.compositor_config(Size::new(1280, 720)))
+        .expect("spawn headless compositor");
     let _virtual_out2 = handle
         .add_virtual_output(second_output("HEADLESS-2", (1280, 720)))
         .expect("add second virtual output");

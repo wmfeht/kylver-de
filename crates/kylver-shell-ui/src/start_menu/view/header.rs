@@ -2,7 +2,6 @@
 
 use kylver_kit::icons::IconName;
 use kylver_kit::look::KylverLook;
-use kylver_services::LauncherLayout;
 use rune::{Cursor, El, KeyEvent, TextStyle, Tx, row, text, text_input};
 
 use super::{RenderMode, control_surface_fill, muted_pill_fill, radius_px, scaled_font};
@@ -101,7 +100,6 @@ fn query_controls(state: &StartMenuState, look: &KylverLook, command_mode: bool)
 
 pub(super) fn header_bar(state: &StartMenuState, look: &KylverLook, mode: RenderMode) -> El {
     let kit = &look.kit;
-    let is_omacast = state.config.layout == LauncherLayout::Omacast;
     let command_mode = state.is_command_mode();
 
     let placeholder = match &state.mode {
@@ -115,21 +113,17 @@ pub(super) fn header_bar(state: &StartMenuState, look: &KylverLook, mode: Render
         } else {
             IconName::Search
         },
-        if is_omacast { 17.0 } else { 15.0 },
+        17.0,
         kit.c.icon_accent,
     );
 
     let input_font = scaled_font(
         look,
-        if is_omacast {
-            TextStyle {
-                size: 15.0,
-                ..kit.ty.ui
-            }
-            .lh(22.0)
-        } else {
-            kit.ty.ui
-        },
+        TextStyle {
+            size: 15.0,
+            ..kit.ty.ui
+        }
+        .lh(22.0),
     );
 
     let (field, right_adornment) = match mode {
@@ -146,7 +140,7 @@ pub(super) fn header_bar(state: &StartMenuState, look: &KylverLook, mode: Render
             },
         ),
     };
-    header_layout(look, is_omacast, search_icon, (field, right_adornment))
+    header_layout(look, search_icon, (field, right_adornment))
 }
 
 fn query_input(
@@ -196,47 +190,20 @@ fn query_display(
 
 fn header_layout(
     look: &KylverLook,
-    is_omacast: bool,
     search_icon: El,
     (field, right_adornment): (El, Option<El>),
 ) -> El {
-    let kit = &look.kit;
-    if is_omacast {
-        let mut bar = row()
-            .key("startmenu-header")
-            .w_full()
-            .min_h((56.0 * look.font_scale().max(1.0)).round())
-            .px(20.0)
-            .gap(12.0)
-            .items_center()
-            .child(search_icon)
-            .child(field);
-        if let Some(adornment) = right_adornment {
-            bar = bar.child(adornment);
-        }
-        return bar;
-    }
-
-    let mut search_box = row()
-        .key("startmenu-search-box")
+    let mut bar = row()
+        .key("startmenu-header")
         .w_full()
-        .min_h((42.0 * look.font_scale().max(1.0)).round())
-        .px(12.0)
-        .gap(10.0)
+        .min_h((56.0 * look.font_scale().max(1.0)).round())
+        .px(20.0)
+        .gap(12.0)
         .items_center()
-        .radius(radius_px(look, 6.0))
-        .fill(control_surface_fill(look))
-        .border(1.0, kit.c.border_base)
         .child(search_icon)
         .child(field);
     if let Some(adornment) = right_adornment {
-        search_box = search_box.child(adornment);
+        bar = bar.child(adornment);
     }
-
-    row()
-        .key("startmenu-header")
-        .w_full()
-        .px(16.0)
-        .py(14.0)
-        .child(search_box)
+    bar
 }

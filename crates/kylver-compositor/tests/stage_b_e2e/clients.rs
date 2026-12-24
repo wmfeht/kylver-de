@@ -51,6 +51,7 @@ pub(super) struct Server {
     pub state: KylverState,
     display: Display<KylverState>,
     pub size: (u32, u32),
+    _tmp: Option<tempfile::TempDir>,
 }
 
 impl Server {
@@ -65,20 +66,28 @@ impl Server {
         active: Option<&str>,
     ) -> Self {
         let display = Display::new().expect("Wayland display");
-        let state = KylverState::new(
-            display.handle(),
-            name.to_owned(),
-            Size::new(size.0 as i32, size.1 as i32),
-            true,
-            layouts,
-            None,
-            active,
-        )
-        .expect("init KylverState");
+        let cfg = crate::common::TestConfig::new();
+        let cfg = match layouts {
+            Some(dir) => cfg.with_layouts_dir(dir.to_path_buf()),
+            None => cfg,
+        };
+        let cfg = match active {
+            Some(id) => cfg.with_layout(id),
+            None => cfg,
+        };
+        let (state, _tmp) = cfg
+            .with_renderer_buffers(true)
+            .new_state(
+                display.handle(),
+                name.to_owned(),
+                Size::new(size.0 as i32, size.1 as i32),
+            )
+            .expect("init KylverState");
         Self {
             state,
             display,
             size,
+            _tmp,
         }
     }
 

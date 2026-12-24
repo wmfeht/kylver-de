@@ -2,7 +2,7 @@
 
 //! Assemble the initial desktop and device state for a headless session.
 
-use kylver_luau::KeybindOverrides;
+use kylver_luau::{KeybindOverrides, WorkspaceLayoutConfig};
 use kylver_services::ShellConfig;
 use kylver_tokens::{SemanticTokens, ThemeSnapshot, ThemeTone, ThemeWallpaperSelection};
 use std::collections::{BTreeMap, BTreeSet};
@@ -54,6 +54,8 @@ pub(super) fn initial_state() -> InMemoryInner {
         keybinds: KeybindOverrides::default(),
         extensions: desktop::extensions(),
         decorations: desktop::decorations(),
+        layouts: desktop::layouts(),
+        workspace_layouts: WorkspaceLayoutConfig::default(),
         active_layout: "kylver.master".to_owned(),
         bar_hidden: false,
         stay_awake: false,
@@ -70,6 +72,7 @@ pub(super) fn initial_state() -> InMemoryInner {
         audio: audio::audio(),
         power_lock: hardware::power_lock(),
         autostart: hardware::autostart(),
+        installed_apps: Vec::new(),
         sync_enabled: true,
         sync_auto: true,
         sync_global_tone: ThemeTone::Default,
@@ -79,6 +82,7 @@ pub(super) fn initial_state() -> InMemoryInner {
         launcher_reloads: 0,
         workflow_reloads: 0,
         decoration_reloads: 0,
+        layout_reloads: 0,
         reload_all_calls: 0,
         reload_all_report_override: None,
         network_scans: 0,
@@ -104,6 +108,7 @@ pub(super) fn initial_state() -> InMemoryInner {
         fail_confirm_monitors: BTreeMap::new(),
         fail_revert_monitors: BTreeMap::new(),
         fail_ddc_set: None,
+        fail_pin_write: None,
         async_brightness_errors: Vec::new(),
         held_brightness_targets: BTreeSet::new(),
         bluetooth_cancel_pairing_calls: Vec::new(),

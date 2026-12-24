@@ -7,7 +7,7 @@ use kylver_protocol::automation::ControlState;
 use kylver_protocol::ipc::CompositorSnapshot;
 #[cfg(debug_assertions)]
 use kylver_protocol::ipc::broker::panel::PanelTree;
-use kylver_services::{LauncherActionKind, LauncherLayout, PinnedLayout, ServiceHub};
+use kylver_services::{LauncherActionKind, ServiceHub};
 use kylver_shell_core::{
     KeyboardMode, PanelDriver, RunePanelComponent, ShellAction, ShellDispatcher, SurfaceContext,
 };
@@ -152,6 +152,10 @@ pub(crate) struct LauncherView {
 
 impl LauncherView {
     pub(crate) fn open(pins: LauncherPins, cfg: ViewConfig<'_>) -> Result<Self> {
+        ensure!(
+            pins != LauncherPins::Grid,
+            "launcher_pins \"grid\" is unsupported after list layout consolidation"
+        );
         let hub = ServiceHub::offline();
         apply_fixture(&hub, cfg.fixture, cfg.size, cfg.scale);
         if let Some(preset) = cfg.theme {
@@ -159,11 +163,6 @@ impl LauncherView {
                 .map_err(|err| anyhow::anyhow!("failed to apply theme `{preset}`: {err}"))?;
         }
         let mut config = hub.snapshot().config;
-        config.launcher.layout = LauncherLayout::Omacast;
-        config.launcher.pinned_layout = match pins {
-            LauncherPins::List => PinnedLayout::List,
-            LauncherPins::Grid => PinnedLayout::Tiles,
-        };
         config.launcher.show_open_windows = true;
         hub.set_config(config);
         let mut compositor = build_compositor_snapshot(cfg.fixture, cfg.size, cfg.scale);
@@ -180,6 +179,10 @@ impl LauncherView {
         pins: LauncherPins,
         cfg: ViewConfig<'_>,
     ) -> Result<Self> {
+        ensure!(
+            pins != LauncherPins::Grid,
+            "launcher_pins \"grid\" is unsupported after list layout consolidation"
+        );
         let (tx, effects_rx) = mpsc::channel();
         let mut panel = StartMenu::from_snapshot(&hub.snapshot()).into_rune_panel()?;
         panel.set_viewport(cfg.size, cfg.scale);
@@ -200,10 +203,7 @@ impl LauncherView {
             removed_window: None,
         };
         view.step(16)?;
-        let expected_key = match pins {
-            LauncherPins::List => "startmenu-pinned-list",
-            LauncherPins::Grid => "startmenu-pinned-rows",
-        };
+        let expected_key = "startmenu-pinned-list";
         ensure!(
             view.panel
                 .cpu_runtime()
@@ -544,8 +544,6 @@ pub(super) fn check() -> Result<Value> {
     let hub = ServiceHub::offline();
     apply_fixture(&hub, FixtureProfile::Rich, SIZE, 1.);
     let mut config = hub.snapshot().config;
-    config.launcher.layout = LauncherLayout::Omacast;
-    config.launcher.pinned_layout = PinnedLayout::List;
     config.launcher.show_open_windows = true;
     hub.set_config(config);
     check_windows(&hub)?;

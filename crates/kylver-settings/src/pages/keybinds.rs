@@ -18,61 +18,109 @@ use crate::controls::{
     switch_row,
 };
 use crate::host::KeybindEntry;
+use crate::search::{SearchMeta, SearchQuery};
 use crate::state::SettingsState;
 
 /// Searchable keywords for global settings search across the Keybinds page.
-pub const SEARCH_KEYWORDS: &str = "keybinds shortcuts hotkeys chords rebind resize step pixels keybinds.toml keybinds.luau workflow shell apps windows layout workspaces session conflict reset reload hardware media audio volume mute mic brightness keyboard backlight system overlays lock lockscreen clipboard emoji theme power menu bar toggle notifications dnd cheatsheet";
+pub const SEARCH_KEYWORDS: &str = "keybinds shortcuts hotkeys chords rebind resize step pixels keybinds.toml keybinds.luau workflow shell apps windows layout workspaces session conflict reset reload hardware media audio volume mute mic brightness keyboard backlight system overlays lock lockscreen clipboard emoji theme power menu bar toggle notifications dnd cheatsheet universal copy paste cut super terminal";
 
 const PAGE_WIDE_KEYWORDS: &str = "keybinds shortcuts hotkeys chords rebind conflict";
 
-/// Returns `true` if `needle` (already lowercased) matches any keybind or section on this page.
+const RESIZE_STEP_META: SearchMeta = SearchMeta::new(
+    "keybinds-resize-step",
+    "Window resize step",
+    "Logical pixel increment applied per keyboard resize step (16\u{2013}160 px).",
+    "windows layout resize step pixels incremental width height keybinds.toml",
+);
+const NUMBERED_WORKSPACES_META: SearchMeta = SearchMeta::new(
+    "keybinds-numbered-workspaces",
+    "Numbered workspaces (1\u{2013}10)",
+    "Mod+1\u{2013}0 switches workspace. Add Shift to move a window or, on scroll, Ctrl to move a column.",
+    "workspaces numbered switch move mod+1 mod+9 mod+0 mod+10 mod+shift+1 mod+shift+0 session",
+);
+const LOCKSCREEN_KEYS_META: SearchMeta = SearchMeta::new(
+    "keybinds-lockscreen-hardware-keys",
+    "Allow media & brightness keys on lock screen",
+    "Permit volume, mute, media transport, and backlight keys while the session is locked.",
+    "hardware media audio volume mute mic brightness keyboard backlight lock screen lockscreen allow keys keybinds.toml",
+);
+const UNIVERSAL_COPY_PASTE_META: SearchMeta = SearchMeta::new(
+    "keybinds-universal-copy-paste",
+    "Universal Super+C / Super+V copy & paste",
+    "Translate Super+C/V/X to Ctrl+Shift+C/V in terminals and Ctrl+C/V/X in other apps. Excluded VMs and remote viewers receive raw Super chords.",
+    "system overlays universal copy paste cut super clipboard terminal exclusions keybinds.toml",
+);
+const WORKFLOWS_META: SearchMeta = SearchMeta::new(
+    "keybinds-workflow-script",
+    "workflows/keybinds/keybinds.luau",
+    "Programmatic keybind handlers, conditional macros, and custom Luau workflow logic.",
+    "advanced luau workflows keybinds.luau custom script editor reload override bundled",
+);
+const RESET_ALL_META: SearchMeta = SearchMeta::new(
+    "keybinds-reset-all",
+    "Reset all keybinds",
+    "Restore all keybind defaults in keybinds.toml.",
+    "reset all keybinds defaults restore keybinds.toml",
+);
+
+const STATIC_METAS: &[SearchMeta] = &[
+    RESIZE_STEP_META,
+    NUMBERED_WORKSPACES_META,
+    LOCKSCREEN_KEYS_META,
+    UNIVERSAL_COPY_PASTE_META,
+    WORKFLOWS_META,
+    RESET_ALL_META,
+];
+
 #[must_use]
 pub fn matches_search(state: &SettingsState, needle: &str) -> bool {
-    if needle.is_empty() || SEARCH_KEYWORDS.contains(needle) {
+    matches_query(state, &SearchQuery::parse(needle))
+}
+
+#[must_use]
+pub fn matches_query(state: &SettingsState, query: &SearchQuery) -> bool {
+    if query.is_empty() || STATIC_METAS.iter().any(|meta| meta.matches(query)) {
         return true;
     }
     let any_conflicts = state.keybinds.iter().any(|kb| !kb.conflict_with.is_empty());
     state
         .keybinds
         .iter()
-        .any(|kb| keybind_matches(kb, needle, any_conflicts))
+        .any(|kb| keybind_matches(kb, query, any_conflicts))
 }
 
-fn keybind_matches(kb: &KeybindEntry, needle: &str, any_conflicts: bool) -> bool {
-    if needle.is_empty() {
+fn keybind_matches(kb: &KeybindEntry, query: &SearchQuery, any_conflicts: bool) -> bool {
+    if query.is_empty() {
         return true;
     }
-    if needle == "conflict" && any_conflicts {
+    if query.tokens() == ["conflict"] && any_conflicts {
         return !kb.conflict_with.is_empty();
     }
-    if PAGE_WIDE_KEYWORDS.contains(needle) {
+    if query.matches_text(PAGE_WIDE_KEYWORDS) {
         return true;
     }
-    [
+    let mut fields: Vec<&str> = vec![
         &kb.label,
         &kb.id,
         &kb.description,
         &kb.current_chord,
         &kb.default_chord,
-    ]
-    .into_iter()
-    .chain(kb.active_aliases.iter())
-    .chain(kb.default_aliases.iter())
-    .any(|field| field.to_ascii_lowercase().contains(needle))
-        || kb.category.label().to_ascii_lowercase().contains(needle)
+        kb.category.label(),
+    ];
+    fields.extend(kb.active_aliases.iter().map(String::as_str));
+    fields.extend(kb.default_aliases.iter().map(String::as_str));
+    query.matches_fields(&fields)
 }
 
-/// Builds all visible Keybinds page sections filtered by `state.search_query`.
 #[must_use]
 pub fn build(state: &SettingsState) -> Vec<El> {
     let look = &state.look;
-    let needle = state.search_query.text.trim().to_ascii_lowercase();
-    let matches = |keywords: &str| needle.is_empty() || keywords.contains(&needle);
+    let query = SearchQuery::parse(&state.search_query.text);
 
     let mut out = Vec::new();
 
     for category in KeybindCategory::ALL {
-        if let Some(card) = category_section(state, category, &needle, &matches) {
+        if let Some(card) = category_section(state, category, &query) {
             out.push(section_heading(
                 look,
                 &category.label().to_ascii_uppercase(),
@@ -82,7 +130,7 @@ pub fn build(state: &SettingsState) -> Vec<El> {
         }
     }
 
-    if let Some(card) = workflows_section(state, look, &matches) {
+    if let Some(card) = workflows_section(state, look, &query) {
         out.push(section_heading(
             look,
             "ADVANCED LUAU WORKFLOWS",
@@ -91,7 +139,7 @@ pub fn build(state: &SettingsState) -> Vec<El> {
         out.push(card);
     }
 
-    if matches("reset all keybinds defaults restore keybinds.toml") {
+    if RESET_ALL_META.matches(&query) {
         out.push(reset_all_row(state));
     }
     out
@@ -101,7 +149,8 @@ fn reset_all_row(state: &SettingsState) -> El {
     let look = &state.look;
     let has_overrides = state.keybinds.iter().any(|kb| kb.overridden)
         || state.resize_step_px != DEFAULT_RESIZE_STEP_PX
-        || !state.lockscreen_keybind_policy.is_default();
+        || !state.lockscreen_keybind_policy.is_default()
+        || !state.universal_copy_paste_policy.is_default();
     row()
         .w_full()
         .pt(look.space.md)
@@ -120,8 +169,7 @@ fn reset_all_row(state: &SettingsState) -> El {
 fn category_section(
     state: &SettingsState,
     category: KeybindCategory,
-    needle: &str,
-    matches: &impl Fn(&str) -> bool,
+    query: &SearchQuery,
 ) -> Option<El> {
     let look = &state.look;
     let any_conflicts = state.keybinds.iter().any(|kb| !kb.conflict_with.is_empty());
@@ -129,18 +177,22 @@ fn category_section(
         .keybinds
         .iter()
         .filter(|kb| kb.category == category)
-        .filter(|kb| keybind_matches(kb, needle, any_conflicts))
+        .filter(|kb| keybind_matches(kb, query, any_conflicts))
         .map(|entry| Some(keybind_row(state, look, entry)))
         .collect();
     let extra = match category {
-        KeybindCategory::WindowsLayout => matches("windows layout resize step pixels incremental width height keybinds.toml")
+        KeybindCategory::WindowsLayout => RESIZE_STEP_META
+            .matches(query)
             .then(|| resize_step_row(state)),
-        KeybindCategory::WorkspacesSession => matches(
-            "workspaces numbered switch move mod+1 mod+9 mod+0 mod+10 mod+shift+1 mod+shift+0",
-        ).then(|| numbered_workspaces_row(look)),
-        KeybindCategory::HardwareMedia => matches(
-            "hardware media audio volume mute mic brightness keyboard backlight lock screen lockscreen allow keys keybinds.toml",
-        ).then(|| lockscreen_keys_row(state)),
+        KeybindCategory::WorkspacesSession => NUMBERED_WORKSPACES_META
+            .matches(query)
+            .then(|| numbered_workspaces_row(look)),
+        KeybindCategory::HardwareMedia => LOCKSCREEN_KEYS_META
+            .matches(query)
+            .then(|| lockscreen_keys_row(state)),
+        KeybindCategory::SystemOverlays => UNIVERSAL_COPY_PASTE_META
+            .matches(query)
+            .then(|| universal_copy_paste_row(state)),
         _ => None,
     };
     if extra.is_some() {
@@ -171,12 +223,7 @@ fn resize_step_row(state: &SettingsState) -> El {
     );
     option_row(
         look,
-        RowSpec::new(
-            "keybinds-resize-step",
-            "Window resize step",
-            "Logical pixel increment applied per keyboard resize step (16–160 px).",
-        )
-        .overridden(overridden),
+        RESIZE_STEP_META.row_spec().overridden(overridden),
         stepper,
     )
 }
@@ -187,15 +234,7 @@ fn numbered_workspaces_row(look: &KylverLook) -> El {
         .items_center()
         .child(keycap_pill(look, "Mod + 1..9, 0"))
         .child(keycap_pill(look, "Mod + Shift + 1..9, 0"));
-    option_row(
-        look,
-        RowSpec::new(
-            "keybinds-numbered-workspaces",
-            "Numbered workspaces (1–10)",
-            "Mod+1–0 switches workspace. Add Shift to move a window or, on scroll, Ctrl to move a column.",
-        ),
-        summary,
-    )
+    option_row(look, NUMBERED_WORKSPACES_META.row_spec(), summary)
 }
 
 fn lockscreen_keys_row(state: &SettingsState) -> El {
@@ -205,16 +244,29 @@ fn lockscreen_keys_row(state: &SettingsState) -> El {
         policy.allow_audio_keys || policy.allow_media_keys || policy.allow_brightness_keys;
     switch_row(
         look,
-        RowSpec::new(
-            "keybinds-lockscreen-hardware-keys",
-            "Allow media & brightness keys on lock screen",
-            "Permit volume, mute, media transport, and backlight keys while the session is locked.",
-        )
-        .overridden(!policy.is_default()),
+        LOCKSCREEN_KEYS_META
+            .row_spec()
+            .overridden(!policy.is_default()),
         checked,
         |s, enabled, _| {
             s.cancel_recording_keybind();
             s.set_lockscreen_hardware_keys_allowed(enabled);
+        },
+    )
+}
+
+fn universal_copy_paste_row(state: &SettingsState) -> El {
+    let look = &state.look;
+    let policy = &state.universal_copy_paste_policy;
+    switch_row(
+        look,
+        UNIVERSAL_COPY_PASTE_META
+            .row_spec()
+            .overridden(!policy.is_default()),
+        policy.enabled,
+        |s, enabled, _| {
+            s.cancel_recording_keybind();
+            s.set_universal_copy_paste_enabled(enabled);
         },
     )
 }
@@ -360,14 +412,8 @@ fn keybind_row(state: &SettingsState, look: &KylverLook, entry: &KeybindEntry) -
     )
 }
 
-fn workflows_section(
-    state: &SettingsState,
-    look: &KylverLook,
-    matches: &impl Fn(&str) -> bool,
-) -> Option<El> {
-    if !matches(
-        "advanced luau workflows keybinds.luau custom script editor reload override bundled",
-    ) {
+fn workflows_section(state: &SettingsState, look: &KylverLook, query: &SearchQuery) -> Option<El> {
+    if !WORKFLOWS_META.matches(query) {
         return None;
     }
 
@@ -377,12 +423,7 @@ fn workflows_section(
         look,
         vec![Some(option_row(
             look,
-            RowSpec::new(
-                "keybinds-workflow-script",
-                "workflows/keybinds/keybinds.luau",
-                "Programmatic keybind handlers, conditional macros, and custom Luau workflow logic.",
-            )
-            .overridden(is_override),
+            WORKFLOWS_META.row_spec().overridden(is_override),
             controls,
         ))],
     )

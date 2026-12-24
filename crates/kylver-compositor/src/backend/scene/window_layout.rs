@@ -36,7 +36,7 @@ pub(super) fn translate_pose_by_origin(mut pose: WindowPose, origin: (f32, f32))
 
 fn is_usable_visual_pose(vis: &WindowPose) -> bool {
     let visible = !vis.hidden && vis.opacity > 0.01;
-    let unscaled = (vis.scale - 1.0).abs() <= 1e-3;
+    let unscaled = (vis.scale - 1.0).abs() <= 1e-3 && !vis.has_non_uniform_or_3d_transform();
     let positive_size = vis.rect.width > 0.0 && vis.rect.height > 0.0;
     visible && unscaled && positive_size
 }
@@ -58,6 +58,11 @@ fn fallback_isolated_pose(
     pose.hidden = false;
     pose.opacity = 1.0;
     pose.scale = 1.0;
+    pose.scale_x = 1.0;
+    pose.scale_y = 1.0;
+    pose.rotate_x = 0.0;
+    pose.rotate_y = 0.0;
+    pose.perspective = 0.0;
     let missing_extent = pose.rect.width <= 0.0 || pose.rect.height <= 0.0;
     if missing_extent
         && let Some(managed) = state

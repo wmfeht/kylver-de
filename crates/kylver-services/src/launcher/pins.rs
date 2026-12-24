@@ -450,6 +450,67 @@ impl PinStore {
         self.move_target_down(target).is_some()
     }
 
+    /// Moves `id` by `delta` slots within its own container (top-level or enclosing folder),
+    /// preserving custom display names and folder membership.
+    pub fn move_within_container(&mut self, id: &str, delta: isize) -> bool {
+        let Some(target) = self.find_item(id) else {
+            return false;
+        };
+        if delta == 0 {
+            return false;
+        }
+        match target {
+            PinTarget::TopLevel(idx) => move_slice_item(&mut self.entries, idx, delta),
+            PinTarget::FolderChild {
+                folder_idx,
+                child_idx,
+            } => {
+                let Some(PinEntry::Folder { items, .. }) = self.entries.get_mut(folder_idx) else {
+                    return false;
+                };
+                move_slice_item(items, child_idx, delta)
+            }
+        }
+    }
+
+    /// Reorders `id` before or after `target_id` while preserving custom names and folder
+    /// membership. Top-level items dropped onto a folder child snap outside that folder;
+    /// folder children reorder strictly within their enclosing folder.
+    pub fn place_relative_to_item(&mut self, id: &str, target_id: &str, after: bool) -> bool {
+        if id == target_id {
+            return false;
+        }
+        let (Some(src), Some(dst)) = (self.find_item(id), self.find_item(target_id)) else {
+            return false;
+        };
+        match (src, dst) {
+            (PinTarget::TopLevel(src_idx), PinTarget::TopLevel(dst_idx))
+            | (
+                PinTarget::TopLevel(src_idx),
+                PinTarget::FolderChild {
+                    folder_idx: dst_idx,
+                    ..
+                },
+            ) => relocate_slice_item(&mut self.entries, src_idx, dst_idx, after),
+            (
+                PinTarget::FolderChild {
+                    folder_idx: src_folder,
+                    child_idx: src_idx,
+                },
+                PinTarget::FolderChild {
+                    folder_idx: dst_folder,
+                    child_idx: dst_idx,
+                },
+            ) if src_folder == dst_folder => {
+                let Some(PinEntry::Folder { items, .. }) = self.entries.get_mut(src_folder) else {
+                    return false;
+                };
+                relocate_slice_item(items, src_idx, dst_idx, after)
+            }
+            _ => false,
+        }
+    }
+
     /// Moves `target` one slot earlier. Returns its new [`PinTarget`] if moved.
     pub fn move_target_up(&mut self, target: PinTarget) -> Option<PinTarget> {
         match target {
@@ -689,6 +750,45 @@ fn rename_item(label: &mut Option<String>, trimmed: &str) -> bool {
     true
 }
 
+fn move_slice_item<T>(items: &mut [T], idx: usize, delta: isize) -> bool {
+    let Some(max_idx) = items.len().checked_sub(1) else {
+        return false;
+    };
+    let dest = (idx as isize)
+        .saturating_add(delta)
+        .clamp(0, max_idx as isize) as usize;
+    if dest == idx {
+        return false;
+    }
+    if dest < idx {
+        items[dest..=idx].rotate_right(1);
+    } else {
+        items[idx..=dest].rotate_left(1);
+    }
+    true
+}
+
+fn relocate_slice_item<T>(items: &mut [T], src: usize, dst: usize, after: bool) -> bool {
+    if src >= items.len() || dst >= items.len() {
+        return false;
+    }
+    let raw_insert = dst + usize::from(after);
+    let insert = if src < raw_insert {
+        raw_insert - 1
+    } else {
+        raw_insert
+    };
+    if insert == src || insert >= items.len() {
+        return false;
+    }
+    if insert < src {
+        items[insert..=src].rotate_right(1);
+    } else {
+        items[src..=insert].rotate_left(1);
+    }
+    true
+}
+
 fn normalize_optional_label(label: Option<String>) -> Option<String> {
     label.and_then(|raw| {
         let trimmed = raw.trim();
@@ -746,5 +846,67 @@ mod tests {
         let store = PinStore::load(&path).expect("load v1");
         assert!(store.was_loaded_from_disk());
         assert_eq!(store.ids(), vec!["apps.foot", "apps.firefox"]);
+    }
+
+    #[test]
+    fn move_and_place_preserve_custom_names_and_folder_membership_across_slot_9_and_10() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("pins.toml");
+
+        let mut entries: Vec<PinEntry> = (1..=8)
+            .map(|n| PinEntry::Item {
+                id: format!("apps.item-{n}"),
+                label: Some(format!("Custom {n}")),
+            })
+            .collect();
+        entries.push(PinEntry::Folder {
+            id: "folder.work".to_owned(),
+            name: "Work".to_owned(),
+            expanded: true,
+            items: vec![
+                PinnedChild {
+                    id: "apps.item-9".to_owned(),
+                    label: Some("Ninth".to_owned()),
+                },
+                PinnedChild {
+                    id: "apps.item-10".to_owned(),
+                    label: Some("Tenth".to_owned()),
+                },
+            ],
+        });
+        entries.push(PinEntry::Item {
+            id: "apps.item-11".to_owned(),
+            label: Some("Eleventh".to_owned()),
+        });
+
+        let mut store = PinStore::from_entries(entries);
+        // Folder child swaps strictly inside folder (slot 9 <-> slot 10).
+        assert!(store.move_within_container("apps.item-9", 1));
+        assert!(!store.move_within_container("apps.item-9", 1));
+        assert!(store.place_relative_to_item("apps.item-9", "apps.item-10", false));
+        // Top-level item cannot break folder membership when moved past the folder.
+        assert!(store.move_within_container("apps.item-11", -1));
+        assert!(store.place_relative_to_item("apps.item-11", "apps.item-1", false));
+        assert_eq!(
+            store.ids().first().map(String::as_str),
+            Some("apps.item-11")
+        );
+
+        // Folder child cannot move outside its folder.
+        assert!(!store.place_relative_to_item("apps.item-9", "apps.item-1", false));
+
+        store.save(&path).expect("save");
+        let reloaded = PinStore::load(&path).expect("reload");
+        assert_eq!(reloaded.entries(), store.entries());
+        match &reloaded.entries()[9] {
+            PinEntry::Folder { name, items, .. } => {
+                assert_eq!(name, "Work");
+                assert_eq!(items[0].id, "apps.item-9");
+                assert_eq!(items[0].label.as_deref(), Some("Ninth"));
+                assert_eq!(items[1].id, "apps.item-10");
+                assert_eq!(items[1].label.as_deref(), Some("Tenth"));
+            }
+            other => panic!("expected folder preserved, got {other:?}"),
+        }
     }
 }

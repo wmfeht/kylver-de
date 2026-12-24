@@ -130,7 +130,13 @@ impl LoopData {
                 activated,
             } => self.configure(width, height, activated),
             ScaleChanged(scale) => self.change_scale(scale),
-            CloseRequested => self.loop_signal.stop(),
+            CloseRequested => {
+                let _ = self.runtime.update_state(|state, _| {
+                    state.notify_calibration_window_closed();
+                    false
+                });
+                self.loop_signal.stop();
+            }
             FrameDone {
                 slot_idx,
                 frame_seq,

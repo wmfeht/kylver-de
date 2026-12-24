@@ -14,6 +14,7 @@ pub mod observation;
 pub mod pages;
 mod pointer;
 pub mod schema_form;
+pub mod search;
 pub mod state;
 pub mod view;
 pub mod watcher;
@@ -39,9 +40,9 @@ pub use controls::{
 pub use host::{
     BASE_FONT_SIZE_STOPS, DecorationPackSummary, DisplaysSnapshot, ExtensionHealth,
     ExtensionSettingsDescriptor, HdrSettingsSnapshot, InMemorySettingsHost, InputConfigSnapshot,
-    KeybindEntry, KylverSettingsHost, LiveSettingsHost, LuauConfigEntry, NetworkSettingsSnapshot,
-    NightLightSettings, NotificationsRuntimeStatus, PinnedItemSummary, PowerLockSnapshot,
-    ReloadAllReport, ReloadStatus, ReloadSubsystem, ResetGroup, ResetSelection,
+    KeybindEntry, KylverSettingsHost, LayoutPluginSummary, LiveSettingsHost, LuauConfigEntry,
+    NetworkSettingsSnapshot, NightLightSettings, NotificationsRuntimeStatus, PinnedItemSummary,
+    PowerLockSnapshot, ReloadAllReport, ReloadStatus, ReloadSubsystem, ResetGroup, ResetSelection,
     SavedNetworkProfile, SettingsDiagnostics, SubsystemReloadOutcome, ThemeCatalogEntry,
     copy_theme_file_on_edit, default_bar_layout, discover_cursor_themes, discover_cursor_themes_in,
     format_theme_display_name, parse_shell_extensions_payload, resolve_keybind_entries,

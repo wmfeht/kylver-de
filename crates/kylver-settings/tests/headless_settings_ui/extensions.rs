@@ -383,3 +383,72 @@ fn remove_last_world_clock(last: &str) {
         );
     });
 }
+
+#[test]
+fn layout_management_cards_reload_defaults_and_workspace_assignments() {
+    let (host, mut rt) = open_page_at_size(SettingsPage::Extensions, (SETTINGS_WIDTH, 1600.0));
+    step_expect_frame(&mut rt, "extensions layouts initial");
+
+    let els = rt.runtime().elements();
+    assert!(els.iter().any(|e| e.key.as_deref() == Some("layouts-card")));
+    assert!(
+        els.iter()
+            .any(|e| e.key.as_deref() == Some("workspace-layouts-card"))
+    );
+
+    click_control(
+        &mut rt,
+        "layouts-reload-button",
+        "reload layouts card button",
+    );
+    assert_eq!(host.layout_reloads(), 1);
+
+    let _ = rt.update_state(|s, _| {
+        s.select_layout_plugin("kylver.master");
+        s.update_layout_default("kylver.master", "min_master_ratio", json!(0.3));
+        s.set_workspace_layout_assignment(2, Some("kylver.scroll"));
+        true
+    });
+    step_expect_frame(&mut rt, "extensions layouts expanded");
+
+    rt.inspect_state(|s| {
+        let master = s
+            .layouts
+            .iter()
+            .find(|l| l.id == "kylver.master")
+            .expect("master layout");
+        assert!(master.is_override);
+        assert_eq!(master.default_json("min_master_ratio"), Some(json!(0.3)));
+        assert_eq!(
+            s.workspace_layouts.workspaces.get(&2).map(String::as_str),
+            Some("kylver.scroll")
+        );
+    });
+    assert_eq!(host.layout_reloads(), 2);
+}
+
+#[test]
+fn layout_empty_state_keeps_reload_button_visible() {
+    let (host, mut rt) = open_page_at_size(SettingsPage::Extensions, (SETTINGS_WIDTH, 1600.0));
+    let _ = rt.update_state(|s, _| {
+        s.layouts.clear();
+        true
+    });
+    step_expect_frame(&mut rt, "extensions layouts empty state");
+
+    let els = rt.runtime().elements();
+    assert!(
+        els.iter()
+            .any(|e| e.key.as_deref() == Some("layouts-empty-state"))
+    );
+    assert!(
+        els.iter()
+            .any(|e| e.key.as_deref() == Some("layouts-reload-button"))
+    );
+    click_control(
+        &mut rt,
+        "layouts-reload-button",
+        "empty state reload layouts button",
+    );
+    assert_eq!(host.layout_reloads(), 1);
+}

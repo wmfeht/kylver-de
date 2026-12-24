@@ -17,9 +17,7 @@ use kylver_services::launcher::{
     AppBadge, DesktopApp, LauncherSnapshot, OpenWindowEntry, PinStore, PowerActionKind, RecentFile,
     build_kylver_menu_tree,
 };
-use kylver_services::{
-    LauncherConfig, LauncherLayout, PinnedLayout, ServiceHub, SessionPowerAction,
-};
+use kylver_services::{LauncherConfig, ServiceHub, SessionPowerAction};
 use kylver_shell_core::{CpuPanelRuntime, ShellAction};
 use rune::{FontSmoothing, Key, Mods, PointerButton, PointerPress};
 
@@ -141,10 +139,8 @@ fn fixture_state() -> StartMenuState {
     )
 }
 
-fn layout_config(layout: LauncherLayout) -> LauncherConfig {
+fn default_test_config() -> LauncherConfig {
     LauncherConfig {
-        layout,
-        pinned_layout: PinnedLayout::Tiles,
         max_recent: 8,
         show_open_windows: true,
         ..LauncherConfig::default()
@@ -177,11 +173,11 @@ impl MenuPanel {
         menu
     }
 
-    fn with_layout(layout: LauncherLayout) -> Self {
+    fn default_visible() -> Self {
         Self::visible(StartMenuState::new(
             KylverLook::default(),
             fixture_launcher(),
-            layout_config(layout),
+            default_test_config(),
         ))
     }
 

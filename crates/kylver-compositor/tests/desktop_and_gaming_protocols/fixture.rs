@@ -6,7 +6,6 @@ use std::{
     fs::File,
     io::Write,
     os::{fd::AsFd, unix::net::UnixStream},
-    path::Path,
     sync::Arc,
 };
 
@@ -186,6 +185,7 @@ pub(super) struct Desktop {
     pub app: App,
     pub state: KylverState,
     display: Display<KylverState>,
+    _tmp: Option<tempfile::TempDir>,
 }
 
 impl Desktop {
@@ -194,41 +194,42 @@ impl Desktop {
         size: Size,
         track_renderer_buffers: bool,
         layout: Option<&str>,
-    ) -> (Display<KylverState>, KylverState) {
+    ) -> (Display<KylverState>, KylverState, Option<tempfile::TempDir>) {
         let display = Display::new().expect("display");
-        let layouts_root =
-            layout.map(|_| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../layouts"));
+        let cfg = crate::common::TestConfig::new();
+        let cfg = match layout {
+            Some(id) => cfg.with_layout(id),
+            None => cfg,
+        };
         // Keep workspace layout changes local to this desktop. Parallel scenarios
         // otherwise restore one another's layouts.toml from the shared test HOME.
-        let mut state = KylverState::new_with_theme_store(
-            display.handle(),
-            name.to_owned(),
-            size,
-            track_renderer_buffers,
-            layouts_root.as_deref(),
-            None,
-            layout,
-            kylver_tokens::ThemeStore::load_from_paths(None, None),
-        )
-        .expect("KylverState");
+        let (mut state, _tmp) = cfg
+            .with_renderer_buffers(track_renderer_buffers)
+            .new_state(display.handle(), name.to_owned(), size)
+            .expect("KylverState");
         state.headless_mode = true;
-        (display, state)
+        (display, state, _tmp)
     }
 
-    pub fn connect(display: Display<KylverState>, state: KylverState) -> Self {
+    pub fn connect(
+        display: Display<KylverState>,
+        state: KylverState,
+        _tmp: Option<tempfile::TempDir>,
+    ) -> Self {
         let app = App::inproc(&display);
         let mut desktop = Self {
             app,
             state,
             display,
+            _tmp,
         };
         desktop.pump();
         desktop
     }
 
     pub fn new(size: Size) -> Self {
-        let (display, state) = Self::start("wayland-desktop-gaming", size, false, None);
-        Self::connect(display, state)
+        let (display, state, _tmp) = Self::start("wayland-desktop-gaming", size, false, None);
+        Self::connect(display, state, _tmp)
     }
 
     pub fn with_layout(layout: &str) -> Self {

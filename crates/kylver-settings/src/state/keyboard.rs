@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 
 use kylver_luau::{
-    LockscreenKeybindPolicy, MAX_RESIZE_STEP_PX, MIN_RESIZE_STEP_PX, format_key_chord,
-    validate_chord,
+    LockscreenKeybindPolicy, MAX_RESIZE_STEP_PX, MIN_RESIZE_STEP_PX, UniversalCopyPastePolicy,
+    format_key_chord, validate_chord,
 };
 use rune::{Key, KeyEvent, Tx};
 
@@ -54,7 +54,7 @@ impl SettingsState {
     }
 
     fn dismiss_topmost(&mut self, tx: &mut Tx) {
-        if self.bar_widget_drag.cancel() || self.dismiss_font_popover(tx) {
+        if self.cancel_active_drag() || self.dismiss_popover(tx) {
             return;
         }
         if self.display_revert_pending.is_some() {
@@ -111,15 +111,17 @@ impl SettingsState {
         self.close(tx);
     }
 
-    fn dismiss_font_popover(&mut self, tx: &mut Tx) -> bool {
+    fn dismiss_popover(&mut self, tx: &mut Tx) -> bool {
         self.font_picker_sans.close_open_popover(true, tx)
             || self.font_picker_mono.close_open_popover(true, tx)
+            || self.startup_app_picker.close_open_popover(true, tx)
     }
 
     /// Begins or toggles interactive key chord capture for action `id`.
     pub fn start_recording_keybind(&mut self, id: &str) {
         self.open_choice = None;
         self.close_font_pickers();
+        self.startup_app_picker.close();
         self.save_error = None;
         self.recording_generation = self.recording_generation.wrapping_add(1);
         self.pending_recording_cancel = None;
@@ -221,6 +223,20 @@ impl SettingsState {
             allow_media_keys: allowed,
             allow_brightness_keys: allowed,
         });
+    }
+
+    pub fn set_universal_copy_paste_policy(&mut self, policy: UniversalCopyPastePolicy) {
+        if !self.guard_config_write(ConfigFileKind::Keybinds) {
+            return;
+        }
+        self.record_host_result(self.host.set_universal_copy_paste_policy(policy), None);
+        self.refresh_from_host();
+    }
+
+    pub fn set_universal_copy_paste_enabled(&mut self, enabled: bool) {
+        let mut policy = self.universal_copy_paste_policy.clone();
+        policy.enabled = enabled;
+        self.set_universal_copy_paste_policy(policy);
     }
 
     /// Resets all keybinds and resize step back to built-in defaults.
