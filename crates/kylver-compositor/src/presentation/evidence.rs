@@ -24,6 +24,7 @@ pub struct OutcomeStrengthRejection {
 pub enum CorrelationError {
     StrengthUnsupported(OutcomeStrengthRejection),
     NoEvidenceForOutput,
+    MissingHwMetadata,
     FrameNotAdvanced {
         observed_seq: u64,
         since_seq: u64,
@@ -265,7 +266,12 @@ pub const fn validate_pixel_evidence(
     if !ceiling.supports(OutcomeStrength::Composited) {
         return Err(unsupported(requested, ceiling));
     }
-    validate_outcome_strength(Some(ceiling), requested)
+    let effective_ceiling = if matches!(origin, PixelEvidenceOrigin::CompositedFrame) {
+        OutcomeStrength::Composited
+    } else {
+        ceiling
+    };
+    validate_outcome_strength(Some(effective_ceiling), requested)
 }
 
 fn is_stale_hw_vblank(
@@ -276,6 +282,20 @@ fn is_stale_hw_vblank(
         return false;
     };
     prev.has_hw_metadata() && next.has_hw_metadata() && !drm_vblank_seq_after(prev_seq, next_seq)
+}
+
+fn is_stale_hw_entry(
+    entries: &VecDeque<OutputPresentationEvidence>,
+    evidence: &OutputPresentationEvidence,
+) -> bool {
+    if !evidence.has_hw_metadata() {
+        return false;
+    }
+    entries
+        .iter()
+        .rev()
+        .find(|entry| entry.has_hw_metadata())
+        .is_some_and(|prev| is_stale_hw_vblank(prev, evidence))
 }
 
 fn verify_content(
@@ -340,9 +360,7 @@ impl PresentationEvidenceTracker {
 
     pub fn record(&mut self, evidence: OutputPresentationEvidence) -> bool {
         let entries = self.by_output.entry(evidence.output_id).or_default();
-        if let Some(prev) = entries.back()
-            && is_stale_hw_vblank(prev, &evidence)
-        {
+        if is_stale_hw_entry(entries, &evidence) {
             return false;
         }
         if entries.len() >= MAX_OUTPUT_EVIDENCE_HISTORY {
@@ -432,6 +450,9 @@ impl PresentationEvidenceTracker {
         let observed_seq = evidence
             .vblank_seq()
             .ok_or(CorrelationError::NoEvidenceForOutput)?;
+        if !evidence.has_hw_metadata() {
+            return Err(CorrelationError::MissingHwMetadata);
+        }
         if !drm_vblank_seq_after(since_seq, observed_seq) {
             return Err(CorrelationError::FrameNotAdvanced {
                 observed_seq,

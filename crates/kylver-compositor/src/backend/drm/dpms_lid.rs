@@ -543,6 +543,7 @@ fn finalize_powered_off_slots(
         if let Some(capable) = rt.outputs.get(&output_id).map(|s| s.vrr.is_capable()) {
             let _ = rt.state.set_output_vrr_state(output_id, capable, false);
         }
+        rt.state.clear_output_vblank(output_id);
         if rt.state.set_output_powered_for_lock(output_id, false) {
             confirmed_lock = true;
         }

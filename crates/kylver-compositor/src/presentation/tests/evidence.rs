@@ -92,6 +92,19 @@ fn drm_vblank_seq_wraparound_ordering() {
     );
     assert_eq!(
         (
+            drm_vblank_seq_after(0, 0x7fff_ffff),
+            drm_vblank_seq_after(0, 0x8000_0000),
+            drm_vblank_seq_after(0x8000_0000, 0),
+            drm_vblank_seq_after(0x8000_0001, 0),
+            drm_vblank_seq_after(max_u32, max_u32 + 1),
+            drm_vblank_seq_after(max_u32 + 1, max_u32),
+            drm_vblank_seq_after(max_u32 + 1, max_u32 + 2),
+            drm_vblank_seq_after(max_u32 + 1, 0),
+        ),
+        (true, false, false, true, true, false, true, false)
+    );
+    assert_eq!(
+        (
             drm_vblank_seq_at_least(max_u32, max_u32),
             drm_vblank_seq_at_least(0, max_u32),
             drm_vblank_seq_at_least(max_u32, 0),
@@ -241,6 +254,46 @@ fn drm_fallback_without_hw_metadata_still_records_each_flip() {
             .latest(out)
             .is_some_and(|e| e.includes_panel(PanelId(1), 2) && e.includes_window(WindowId(2), 2))
     );
+    assert_eq!(
+        tracker.correlate_since_vblank(
+            Some(OutcomeStrength::Presented),
+            0,
+            EvidenceTarget::panel(out, PanelId(1), 2),
+        ),
+        Err(CorrelationError::MissingHwMetadata)
+    );
+}
+
+#[test]
+fn stale_hw_vblank_is_rejected_after_interleaved_fallback_entry() {
+    let mut tracker = PresentationEvidenceTracker::new();
+    let out = OutputId(4);
+    let fallback = DrmVBlankSample {
+        vblank_seq: 0,
+        vblank_ts: Duration::from_millis(20),
+        has_hw_metadata: false,
+    };
+
+    assert!(
+        tracker
+            .record_drm_vblank(out, hw_sample(100, 16), sample_contents((1, 1), (2, 1)))
+            .is_some()
+    );
+    assert!(
+        tracker
+            .record_drm_vblank(out, fallback, sample_contents((1, 2), (2, 2)))
+            .is_some()
+    );
+    let stale = tracker.record_drm_vblank(out, hw_sample(99, 15), sample_contents((1, 3), (2, 3)));
+    let fresh = tracker.record_drm_vblank(out, hw_sample(101, 32), sample_contents((1, 4), (2, 4)));
+    assert_eq!(
+        (
+            stale.is_none(),
+            fresh.and_then(|e| e.vblank_seq()),
+            tracker.latest(out).and_then(|e| e.vblank_seq()),
+        ),
+        (true, Some(101), Some(101))
+    );
 }
 
 #[test]
@@ -376,6 +429,11 @@ fn headless_placeholder_pixels_are_refused_for_evidence() {
             Some(OutcomeStrength::Composited),
             OutcomeStrength::Presented,
         ),
+        validate_pixel_evidence(
+            PixelEvidenceOrigin::CompositedFrame,
+            Some(OutcomeStrength::Presented),
+            OutcomeStrength::Presented,
+        ),
     );
     assert_eq!(
         (origin_check, placeholder_rejected, composited_check),
@@ -393,6 +451,10 @@ fn headless_placeholder_pixels_are_refused_for_evidence() {
             ),
             (
                 Ok(()),
+                Err(unsupported(
+                    OutcomeStrength::Presented,
+                    OutcomeStrength::Composited
+                )),
                 Err(unsupported(
                     OutcomeStrength::Presented,
                     OutcomeStrength::Composited

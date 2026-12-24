@@ -301,3 +301,43 @@ fn nested_presentation_evidence_correlates_frame_id_and_rejects_presented() {
         Err(CorrelationError::StrengthUnsupported(presented_rejection))
     );
 }
+
+#[test]
+fn failed_or_gpu_lost_nested_render_records_no_presentation_evidence() {
+    use crate::presentation::FrameContents;
+    use kylver_gpu::PanelId;
+
+    let (_display, mut state) = create_test_state(Size::new(800, 600));
+    let output_id = state.core.focused_output();
+    let mut contents = FrameContents::default();
+    contents.record_panel_seq(PanelId(4), 1);
+
+    let err_cases = [
+        (GpuError::DeviceLost, false, render::FrameResult::GpuLost),
+        (
+            GpuError::InvalidDimensions {
+                width: 0,
+                height: 0,
+            },
+            true,
+            render::FrameResult::GpuLost,
+        ),
+        (
+            GpuError::InvalidDimensions {
+                width: 0,
+                height: 0,
+            },
+            false,
+            render::FrameResult::Offscreen,
+        ),
+    ];
+    for (err, gpu_lost, expected) in err_cases {
+        let outcome = render::finalize_nested_render_result(Err::<(), _>(err), gpu_lost, |()| {
+            let _ = state.record_nested_presentation(output_id, contents.clone());
+            render::FrameResult::PresentedScene(Duration::ZERO)
+        });
+        assert_eq!(outcome, expected);
+    }
+    assert!(state.presentation_evidence().latest(output_id).is_none());
+    assert!(state.last_output_frame(output_id).is_none());
+}

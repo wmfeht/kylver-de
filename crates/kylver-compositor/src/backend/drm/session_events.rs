@@ -226,6 +226,7 @@ fn handle_session_pause(rt: &mut DrmRuntime) {
     }
     for (output_id, capable) in paused_vrr_ids {
         let _ = rt.state.set_output_vrr_state(output_id, capable, false);
+        rt.state.clear_output_vblank(output_id);
     }
     rt.late_latch_timer.disarm(&rt.loop_handle);
     flush_overlay_frame_dones(&rt.state, pending_overlay_dones);
@@ -547,20 +548,39 @@ struct VBlankPromotionResult {
     refresh: smithay::wayland::presentation::Refresh,
 }
 
-fn take_pending_vblank_frame(
-    slot: &mut DrmOutputSlot,
-) -> (
-    Option<PendingPresentationFeedbacks>,
-    Option<crate::presentation::FrameContents>,
-) {
-    let Some(mut promoted) = slot.pending_frame.take() else {
-        return (None, None);
+pub(super) struct TakenVBlankFrame {
+    pub(super) feedbacks: Option<PendingPresentationFeedbacks>,
+    pub(super) contents: Option<crate::presentation::FrameContents>,
+    pub(super) evidence: Option<crate::presentation::OutputPresentationEvidence>,
+}
+
+pub(super) fn take_pending_vblank_frame(
+    pending_frame: &mut Option<super::runtime::PresentedFrame>,
+    current_frame: &mut Option<super::runtime::PresentedFrame>,
+    output_id: OutputId,
+    sample: crate::presentation::DrmVBlankSample,
+) -> TakenVBlankFrame {
+    let Some(mut promoted) = pending_frame.take() else {
+        return TakenVBlankFrame {
+            feedbacks: None,
+            contents: None,
+            evidence: None,
+        };
     };
     promoted.receipts.release();
     let contents = std::mem::take(&mut promoted.contents);
     let feedbacks = std::mem::take(&mut promoted.feedbacks);
-    slot.current_frame = Some(promoted);
-    (Some(feedbacks), Some(contents))
+    *current_frame = Some(promoted);
+    let evidence = Some(crate::presentation::OutputPresentationEvidence::drm_vblank(
+        output_id,
+        sample,
+        contents.clone(),
+    ));
+    TakenVBlankFrame {
+        feedbacks: Some(feedbacks),
+        contents: Some(contents),
+        evidence,
+    }
 }
 
 fn promote_vblank_slot_frame(
@@ -572,7 +592,18 @@ fn promote_vblank_slot_frame(
     // Promote ONLY this output's queued framebuffer to active scanout, releasing its previous
     // on-screen buffer back to its `Swapchain` (or releasing its direct-scanout client
     // `wl_buffer`) strictly after VBlank swap.
-    let (pending_feedbacks, contents) = take_pending_vblank_frame(slot);
+    let (vblank_ts, vblank_seq, has_hw_metadata) = drm_event_metadata_to_timestamp(meta, clk_id);
+    let sample = crate::presentation::DrmVBlankSample {
+        vblank_seq,
+        vblank_ts,
+        has_hw_metadata,
+    };
+    let taken = take_pending_vblank_frame(
+        &mut slot.pending_frame,
+        &mut slot.current_frame,
+        slot.output_id,
+        sample,
+    );
     slot.vblank_pending = false;
     slot.busy_retry_at = None;
     slot.kms_error_escalation.reset();
@@ -587,18 +618,6 @@ fn promote_vblank_slot_frame(
     slot.async_flip_idle_cb
         .on_vblank(slot.last_frame_direct_scanout, slot.last_frame_async_flip);
 
-    let (vblank_ts, vblank_seq, has_hw_metadata) = drm_event_metadata_to_timestamp(meta, clk_id);
-    let evidence = contents.as_ref().map(|frame_contents| {
-        crate::presentation::OutputPresentationEvidence::drm_vblank(
-            slot.output_id,
-            crate::presentation::DrmVBlankSample {
-                vblank_seq,
-                vblank_ts,
-                has_hw_metadata,
-            },
-            frame_contents.clone(),
-        )
-    });
     slot.last_vblank = Some(LastVBlankSample {
         timestamp: vblank_ts,
         sequence: vblank_seq,
@@ -626,9 +645,9 @@ fn promote_vblank_slot_frame(
         output_id: slot.output_id,
         mirror_source: slot.mirror_of,
         session_lock_presented,
-        pending_feedbacks,
-        contents,
-        evidence,
+        pending_feedbacks: taken.feedbacks,
+        contents: taken.contents,
+        evidence: taken.evidence,
         overlay_dones: std::mem::take(&mut slot.pending_overlay_frame_dones),
         vblank_ts,
         vblank_seq,
@@ -700,17 +719,20 @@ fn handle_drm_vblank(rt: &mut DrmRuntime, crtc: crtc::Handle, meta: Option<DrmEv
                     .cleared_badge
             });
             rt.state.record_presented_frame();
-            let sample = LastVBlankSample {
-                timestamp: result.vblank_ts,
-                sequence: result.vblank_seq,
-            };
-            let previous = rt.state.record_output_frame(output_id, sample, contents);
-            if let Some(slot) = rt.outputs.get_mut(&output_id) {
-                slot.rendered = previous;
+            if result
+                .evidence
+                .take()
+                .is_some_and(|ev| rt.state.record_presentation_evidence(ev))
+            {
+                let sample = LastVBlankSample {
+                    timestamp: result.vblank_ts,
+                    sequence: result.vblank_seq,
+                };
+                let previous = rt.state.record_output_frame(output_id, sample, contents);
+                if let Some(slot) = rt.outputs.get_mut(&output_id) {
+                    slot.rendered = previous;
+                }
             }
-        }
-        if let Some(evidence) = result.evidence.take() {
-            let _ = rt.state.record_presentation_evidence(evidence);
         }
         let overlay_dones = result.overlay_dones;
         deliver_vblank_presentation_feedback(

@@ -22,7 +22,7 @@ use smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_pre
 use std::time::{Duration, Instant};
 use tracing::{debug, warn};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum FrameResult {
     /// Swapchain captures and visible callbacks were both serviced.
     PresentedScene(Duration),
@@ -285,16 +285,50 @@ impl NestedBackend {
         before_swap.elapsed()
     }
 
+    fn render_scene_frame(
+        &mut self,
+        target: FrameRenderTarget<'_>,
+        meta: &mut ScenePresentMeta,
+    ) -> Result<crate::backend::scene::StageBFrameReport, GpuError> {
+        let mut request = target
+            .output(
+                meta.target_spec,
+                StageBRenderOptions {
+                    include_cursor: false,
+                    ..StageBRenderOptions::display()
+                },
+            )
+            .with_scanout(StageBScanoutSubmission {
+                contents: Some(&mut meta.contents),
+                ..Default::default()
+            });
+        if meta.is_hdr {
+            request = request.with_hdr_scene_target(&mut self.graphics.hdr_scene_target);
+        } else {
+            self.graphics.hdr_scene_target = None;
+        }
+        self.graphics
+            .scene
+            .render_frame(&mut self.state, &mut self.graphics.panel_host, request)
+    }
+
     fn render_scene(
         &mut self,
         acquired: AcquiredFrame,
         frame_view: wgpu::TextureView,
     ) -> FrameResult {
         let AcquiredFrame { frame, suboptimal } = acquired;
-        let rendered_locked_frame = self.state.core.is_locked();
-        let badge = self.state.broker_badge_epoch();
         let target_spec =
             build_nested_output_render_spec(&self.state, self.graphics.surface_host.size());
+        let is_hdr = crate::backend::scene::output_id_is_hdr(&self.state, target_spec.output_id);
+        let mut meta = ScenePresentMeta {
+            target_spec,
+            is_hdr,
+            rendered_locked_frame: self.state.core.is_locked(),
+            badge: self.state.broker_badge_epoch(),
+            suboptimal,
+            contents: FrameContents::default(),
+        };
         let presentation_feedbacks =
             PendingPresentationFeedbacks::collect_visible(&self.state, false, false);
         let target = FrameRenderTarget::new(
@@ -302,62 +336,12 @@ impl NestedBackend {
             Some(&frame.texture),
             self.graphics.surface_host.format(),
         );
-        let is_hdr = crate::backend::scene::output_id_is_hdr(&self.state, target_spec.output_id);
-        let mut frame_contents = FrameContents::default();
-        let mut request = target
-            .output(
-                target_spec,
-                StageBRenderOptions {
-                    include_cursor: false,
-                    ..StageBRenderOptions::display()
-                },
-            )
-            .with_scanout(StageBScanoutSubmission {
-                contents: Some(&mut frame_contents),
-                ..Default::default()
-            });
-        if is_hdr {
-            request = request.with_hdr_scene_target(&mut self.graphics.hdr_scene_target);
-        } else {
-            self.graphics.hdr_scene_target = None;
-        }
-        let render_res = self.graphics.scene.render_frame(
-            &mut self.state,
-            &mut self.graphics.panel_host,
-            request,
-        );
+        let render_res = self.render_scene_frame(target, &mut meta);
         drop(frame_view);
 
-        match render_res {
-            Ok(_report) => self.complete_scene_present(
-                frame,
-                presentation_feedbacks,
-                ScenePresentMeta {
-                    target_spec,
-                    is_hdr,
-                    rendered_locked_frame,
-                    badge,
-                    suboptimal,
-                    contents: frame_contents,
-                },
-            ),
-            Err(GpuError::DeviceLost) => {
-                drop(frame);
-                warn!(target: super::LOG_TARGET, "Stage B nested render returned GpuError::DeviceLost");
-
-                FrameResult::GpuLost
-            }
-            Err(err) => {
-                drop(frame);
-                warn!(target: super::LOG_TARGET, error = %err, "Stage B nested frame render failed");
-
-                if self.graphics.panel_host.gpu_lost() {
-                    FrameResult::GpuLost
-                } else {
-                    FrameResult::Offscreen
-                }
-            }
-        }
+        finalize_nested_render_result(render_res, self.graphics.panel_host.gpu_lost(), |_report| {
+            self.complete_scene_present(frame, presentation_feedbacks, meta)
+        })
     }
 
     fn complete_scene_present(
@@ -479,6 +463,30 @@ impl NestedBackend {
         } else {
             self.needs_redraw = confirmed_session_lock;
         }
+    }
+}
+
+pub(super) fn finalize_nested_render_result<T>(
+    render_res: Result<T, GpuError>,
+    gpu_lost: bool,
+    on_success: impl FnOnce(T) -> FrameResult,
+) -> FrameResult {
+    match render_res {
+        Ok(report) => on_success(report),
+        Err(err) => classify_nested_render_error(&err, gpu_lost),
+    }
+}
+
+fn classify_nested_render_error(err: &GpuError, gpu_lost: bool) -> FrameResult {
+    if matches!(err, GpuError::DeviceLost) {
+        warn!(target: super::LOG_TARGET, "Stage B nested render returned GpuError::DeviceLost");
+        return FrameResult::GpuLost;
+    }
+    warn!(target: super::LOG_TARGET, error = %err, "Stage B nested frame render failed");
+    if gpu_lost {
+        FrameResult::GpuLost
+    } else {
+        FrameResult::Offscreen
     }
 }
 
