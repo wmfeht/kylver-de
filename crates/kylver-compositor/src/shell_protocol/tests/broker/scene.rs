@@ -5,6 +5,7 @@ mod activity;
 mod badge;
 mod bar;
 mod consent;
+mod coverage;
 #[cfg(debug_assertions)]
 mod inspection;
 mod observation;

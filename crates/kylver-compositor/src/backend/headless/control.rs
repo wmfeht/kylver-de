@@ -30,9 +30,14 @@ use crate::{
 
 mod click;
 mod relocate;
+mod sequence;
 mod target;
 
 pub use relocate::Relocation;
+pub use sequence::{
+    InputRoute, KeyStepAction, SequenceHook, SequenceOutcome, SequenceRequest, SequenceStatus,
+    SequenceStep,
+};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum WindowSample {
@@ -136,6 +141,19 @@ pub(super) enum HeadlessControl {
         id: OutputId,
         info: OutputSummary,
         reply: mpsc::Sender<anyhow::Result<OutputSummary>>,
+    },
+    Sequence {
+        request: SequenceRequest,
+        reply: mpsc::Sender<SequenceOutcome>,
+    },
+    SetWindowModal {
+        dialog: WindowId,
+        parent: WindowId,
+        reply: mpsc::Sender<bool>,
+    },
+    SetSessionLocked {
+        locked: bool,
+        reply: mpsc::Sender<bool>,
     },
     Stop,
 }
@@ -425,6 +443,39 @@ impl LoopData {
             HeadlessControl::KeyEvent(evdev_code, key_state) => {
                 self.key_event(evdev_code, key_state);
             }
+            HeadlessControl::PointerMotion(x, y) => {
+                let time_ms = self.input_time_ms();
+                self.state.apply_pointer_motion((x, y).into(), time_ms);
+            }
+            HeadlessControl::PointerButton(button, state) => {
+                let time_ms = self.input_time_ms();
+                self.state.apply_pointer_button(button, state, time_ms);
+            }
+            HeadlessControl::PointerAxis(horizontal, vertical) => {
+                self.pointer_axis(horizontal, vertical);
+            }
+            HeadlessControl::Sequence { request, reply } => {
+                let _ = reply.send(self.run_sequence(request));
+            }
+            HeadlessControl::SetWindowModal {
+                dialog,
+                parent,
+                reply,
+            } => {
+                let _ = reply.send(self.set_window_modal(dialog, parent));
+            }
+            HeadlessControl::SetSessionLocked { locked, reply } => {
+                let _ = reply.send(self.set_session_locked(locked));
+            }
+            HeadlessControl::Stop => {
+                self.state.should_quit = true;
+            }
+            other => self.handle_query_or_target_control(other),
+        }
+    }
+
+    fn handle_query_or_target_control(&mut self, message: HeadlessControl) {
+        match message {
             HeadlessControl::WindowPointer {
                 window,
                 revision,
@@ -480,6 +531,12 @@ impl LoopData {
             HeadlessControl::Record { roots, reply } => {
                 let _ = reply.send(self.recording_frame(&roots));
             }
+            other => self.handle_output_or_shell_control(other),
+        }
+    }
+
+    fn handle_output_or_shell_control(&mut self, message: HeadlessControl) {
+        match message {
             HeadlessControl::QuerySnapshot { reply } => {
                 let _ = reply.send(self.state.compositor_snapshot());
             }
@@ -488,17 +545,6 @@ impl LoopData {
             }
             HeadlessControl::QueryPointerTargetWindow { reply } => {
                 let _ = reply.send(self.pointer_target());
-            }
-            HeadlessControl::PointerMotion(x, y) => {
-                let time_ms = self.input_time_ms();
-                self.state.apply_pointer_motion((x, y).into(), time_ms);
-            }
-            HeadlessControl::PointerButton(button, state) => {
-                let time_ms = self.input_time_ms();
-                self.state.apply_pointer_button(button, state, time_ms);
-            }
-            HeadlessControl::PointerAxis(horizontal, vertical) => {
-                self.pointer_axis(horizontal, vertical);
             }
             HeadlessControl::InsertTrustedShell { stream, reply } => {
                 let _ = reply.send(self.insert_shell(stream));
@@ -535,9 +581,7 @@ impl LoopData {
                     .map_err(|err| anyhow::anyhow!(err));
                 let _ = reply.send(res);
             }
-            HeadlessControl::Stop => {
-                self.state.should_quit = true;
-            }
+            _ => unreachable!("handled by handle_control"),
         }
     }
 

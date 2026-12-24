@@ -2,9 +2,7 @@
 
 use std::io::ErrorKind;
 
-use kylver_protocol::ipc::broker::scene::{
-    PANEL_READ_LIMIT, WINDOW_REFRESH, WindowScene, receive_request,
-};
+use kylver_protocol::ipc::broker::scene::{PANEL_READ_LIMIT, WINDOW_REFRESH, WindowScene};
 
 use super::{Event, UnixStream, send};
 
@@ -14,6 +12,10 @@ pub(super) struct Updates {
 }
 
 impl Updates {
+    #[cfg_attr(
+        not(debug_assertions),
+        expect(dead_code, reason = "updates constructor used by consent flow")
+    )]
     pub(super) fn new() -> Self {
         Self {
             revision: 1,
@@ -36,9 +38,14 @@ impl Updates {
 
     pub(super) fn poll(&mut self, peer: &mut UnixStream, scene: WindowScene) -> Option<()> {
         let mut bytes = [0; 2];
-        match receive_request(&*peer, &mut bytes) {
+        #[cfg(debug_assertions)]
+        let read = kylver_protocol::ipc::broker::scene::receive_request(&*peer, &mut bytes)
+            .map(|(n, fd)| (n, fd.is_some()));
+        #[cfg(not(debug_assertions))]
+        let read = std::io::Read::read(&mut *peer, &mut bytes).map(|n| (n, false));
+        match read {
             Err(err) if err.kind() == ErrorKind::WouldBlock => Some(()),
-            Ok((1, None)) if bytes[0] == WINDOW_REFRESH => {
+            Ok((1, false)) if bytes[0] == WINDOW_REFRESH => {
                 send(peer, self.reply(scene)?).then_some(())
             }
             _ => None,

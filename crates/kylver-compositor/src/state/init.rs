@@ -261,7 +261,7 @@ state_parts! {
         modifiers, nested_alt_mod, keyboard_locks, pending_led_state, active_key_repeat,
         suppressed_keys, suppressed_pointer_buttons, suppressed_tablet_buttons,
         suppressed_tablet_tip,
-        modal_windows, xdg_dialog_surfaces, pending_toplevel_placement, unmapped_wayland_toplevels,
+        modal_windows, headless_modal_parents, xdg_dialog_surfaces, pending_toplevel_placement, unmapped_wayland_toplevels,
         pending_compositor_resize_serial, suppress_compositor_resize_serial_for,
         pending_resize_anchors, broker_activity, broker_badge, last_visual_bell, system_bell_count, pending_bell_event,
         bell_last_ring_by_client, bell_last_unattributed_ring,

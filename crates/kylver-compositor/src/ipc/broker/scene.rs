@@ -5,7 +5,7 @@ mod activity;
 #[cfg(debug_assertions)]
 mod consent;
 mod observation;
-#[cfg(debug_assertions)]
+mod output;
 mod window;
 
 use std::io::{self, Read, Write};
@@ -104,8 +104,8 @@ impl Lease {
 #[serde(untagged)]
 enum Request {
     Panel(InspectPanel),
-    #[cfg(debug_assertions)]
     Window(kylver_protocol::ipc::broker::scene::InspectWindow),
+    Output(kylver_protocol::ipc::broker::scene::InspectOutput),
     Observe(ObservePanel),
     #[cfg(debug_assertions)]
     Activity(kylver_protocol::ipc::broker::scene::ShowActivity),
@@ -117,8 +117,8 @@ impl Request {
     fn version(&self) -> u32 {
         match self {
             Self::Panel(request) => request.version,
-            #[cfg(debug_assertions)]
             Self::Window(request) => request.version,
+            Self::Output(request) => request.version,
             Self::Observe(request) => request.observe.version,
             #[cfg(debug_assertions)]
             Self::Activity(request) => request.version,
@@ -278,10 +278,9 @@ pub(super) struct Channel {
     pending: Vec<Pending>,
     lease: Option<Lease>,
     watch: Option<Watch>,
-    #[cfg(debug_assertions)]
     window: Option<window::Lease>,
-    #[cfg(debug_assertions)]
     stop_hover: Option<window::StopHover>,
+    output: Option<output::Lease>,
     #[cfg(debug_assertions)]
     drill_deadline: Option<Instant>,
     #[cfg(debug_assertions)]
@@ -351,12 +350,44 @@ impl Channel {
         self.cancel(state)
     }
 
+    fn cancel_scene_targets(&mut self) -> bool {
+        let mut cancelled = self.stop_hover.take().is_some();
+        if let Some(mut window) = self.window.take() {
+            window.revoke();
+            cancelled = true;
+        }
+        if let Some(mut output) = self.output.take() {
+            output.revoke();
+            cancelled = true;
+        }
+        cancelled
+    }
+
+    #[cfg(debug_assertions)]
+    fn cancel_demos(&mut self) -> bool {
+        let mut cancelled = false;
+        if let Some(mut consent) = self.consent.take() {
+            consent.revoke();
+            cancelled = true;
+        }
+        if let Some(mut activity) = self.activity.take() {
+            activity.revoke();
+            cancelled = true;
+        }
+        if self.drill_deadline.take().is_some() {
+            tracing::info!("STOP badge drill cancelled");
+            cancelled = true;
+        }
+        cancelled
+    }
+
     pub(super) fn cancel(&mut self, state: &KylverState) -> bool {
         self.pending.clear();
         #[cfg(debug_assertions)]
         {
             self.block_queued_activity = true;
         }
+        let mut cancelled = false;
         let mut lease = self.lease.take();
         if let Some(mut watch) = self.watch.take() {
             send(&mut watch.peer, Event::Revoked);
@@ -367,35 +398,16 @@ impl Channel {
                 .is_some_and(consent::Receipt::launcher)
             {
                 // Consume Escape even if a result disappeared before the next poll.
-                return true;
+                cancelled = true;
             }
             lease = Some(watch.lease);
         }
+        cancelled |= self.cancel_scene_targets();
         #[cfg(debug_assertions)]
         {
-            if self.stop_hover.take().is_some() {
-                return true;
-            }
-            if let Some(mut window) = self.window.take() {
-                window.revoke();
-                return true;
-            }
-            if let Some(mut consent) = self.consent.take() {
-                consent.revoke();
-                return true;
-            }
+            cancelled |= self.cancel_demos();
         }
-        #[cfg(debug_assertions)]
-        if let Some(mut activity) = self.activity.take() {
-            activity.revoke();
-            return true;
-        }
-        #[cfg(debug_assertions)]
-        if self.drill_deadline.take().is_some() {
-            tracing::info!("STOP badge drill cancelled");
-            return true;
-        }
-        lease.is_some_and(|lease| lease.snapshot(state).is_some())
+        cancelled || lease.is_some_and(|lease| lease.snapshot(state).is_some())
     }
 
     // No production issuer until consent and a compositor-owned indicator are both available.
@@ -413,14 +425,14 @@ impl Channel {
 
     pub(super) fn shows_badge(&self) -> bool {
         #[cfg(debug_assertions)]
-        if self.window.is_some()
-            || self.drill_deadline.is_some()
-            || self.activity.is_some()
-            || self.consent_badge()
-        {
+        if self.drill_deadline.is_some() || self.activity.is_some() || self.consent_badge() {
             return true;
         }
-        self.lease.is_some() || self.watch.is_some()
+        self.lease.is_some()
+            || self.watch.is_some()
+            || self.window.is_some()
+            || self.output.is_some()
+            || self.stop_hover.is_some()
     }
 
     pub(super) fn needs_poll(&self) -> bool {
@@ -433,13 +445,13 @@ impl Channel {
 
     pub(super) fn active(&self) -> bool {
         #[cfg(debug_assertions)]
-        if self.window.as_ref().is_some_and(window::Lease::watching)
-            || self.activity.is_some()
-            || self.consent.is_some()
-        {
+        if self.activity.is_some() || self.consent.is_some() {
             return true;
         }
-        !self.pending.is_empty() || self.watch.is_some()
+        !self.pending.is_empty()
+            || self.watch.is_some()
+            || self.window.as_ref().is_some_and(window::Lease::watching)
+            || self.output.as_ref().is_some_and(output::Lease::watching)
     }
 
     pub(super) fn poll(
@@ -450,8 +462,8 @@ impl Channel {
     ) {
         #[cfg(debug_assertions)]
         self.activity.take_if(|a| !a.poll(state, executable));
-        #[cfg(debug_assertions)]
         self.poll_window(state, executable);
+        self.poll_output(state, executable);
         #[cfg(debug_assertions)]
         self.drill_deadline
             .take_if(|deadline| Instant::now() >= *deadline || state.capture_blocked());
@@ -484,10 +496,17 @@ impl Channel {
             }
             match request {
                 Request::Panel(scope) => self.inspect(state, pending.peer, scope, None),
-                #[cfg(debug_assertions)]
                 Request::Window(scope) => {
                     self.inspect_window(state, pending.peer, scope, executable)
                 }
+                Request::Output(scope) => self.inspect_output(
+                    state,
+                    output::OutputPeer {
+                        stream: pending.peer,
+                        scope,
+                    },
+                    executable,
+                ),
                 Request::Observe(request) => {
                     self.inspect(state, pending.peer, request.observe, Some(pending.deadline))
                 }
@@ -738,5 +757,67 @@ mod tests {
         state.dispatch(Action::LockSession);
         locked.poll(&listener, &executable, &mut state);
         assert!(!locked.shows_badge());
+    }
+
+    #[test]
+    fn broker_scene_stop_revokes_all_active_targets_without_short_circuiting() {
+        use kylver_protocol::ipc::broker::scene::{InspectOutput, InspectWindow};
+
+        let (_display, state) = state_with_display("stop-all-targets");
+        let exe = std::env::current_exe().expect("binary");
+        let executable = TrustedExecutable::sibling("kylver-broker", Some(&exe)).expect("peer");
+        let deadline = Instant::now() + HANDSHAKE;
+
+        let (win_client, win_server) = UnixStream::pair().expect("window pair");
+        win_client
+            .set_read_timeout(Some(HANDSHAKE))
+            .expect("win timeout");
+        let (out_client, out_server) = UnixStream::pair().expect("output pair");
+        out_client
+            .set_read_timeout(Some(HANDSHAKE))
+            .expect("out timeout");
+
+        let mut channel = Channel {
+            stop_hover: Some(window::StopHover::dummy_for_test(deadline)),
+            window: Some(window::Lease::dummy_for_test(
+                InspectWindow {
+                    version: VERSION,
+                    grant: 1.try_into().expect("grant"),
+                    window: 1,
+                },
+                win_server,
+                deadline,
+            )),
+            output: Some(output::Lease::dummy_for_test(
+                InspectOutput {
+                    version: VERSION,
+                    grant: 2.try_into().expect("grant"),
+                    output: 1.try_into().expect("output"),
+                },
+                out_server,
+                deadline,
+            )),
+            ..Channel::default()
+        };
+        #[cfg(debug_assertions)]
+        {
+            channel.drill_deadline = Some(deadline);
+        }
+
+        assert!(channel.stop(&state, &executable, "Escape"));
+        assert!(channel.stop_hover.is_none());
+        assert!(channel.window.is_none());
+        assert!(channel.output.is_none());
+        #[cfg(debug_assertions)]
+        assert!(channel.drill_deadline.is_none());
+        assert!(!channel.shows_badge());
+        assert!(matches!(
+            read_frame::<Event>(&mut io::BufReader::new(win_client), FRAME_BYTES),
+            Ok(Some(Event::Revoked))
+        ));
+        assert!(matches!(
+            read_frame::<Event>(&mut io::BufReader::new(out_client), FRAME_BYTES),
+            Ok(Some(Event::Revoked))
+        ));
     }
 }

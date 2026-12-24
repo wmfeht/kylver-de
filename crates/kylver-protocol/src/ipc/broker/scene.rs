@@ -14,7 +14,6 @@ pub use consent::{
     send_consent, send_launcher_consent, send_window_consent, send_window_updates_consent,
 };
 
-#[cfg(debug_assertions)]
 pub const WINDOW_REFRESH: u8 = 1;
 pub const VERSION: u32 = 1;
 pub const FRAME_BYTES: usize = 512;
@@ -79,7 +78,6 @@ pub struct PanelScene {
     pub routing: PanelRouting,
 }
 
-#[cfg(debug_assertions)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InspectWindow {
@@ -88,7 +86,6 @@ pub struct InspectWindow {
     pub window: u64,
 }
 
-#[cfg(debug_assertions)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WindowScene {
@@ -105,20 +102,36 @@ pub struct WindowScene {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InspectOutput {
+    pub version: u32,
+    pub grant: NonZeroU64,
+    pub output: NonZeroU64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OutputScene {
+    pub scope: InspectOutput,
+    pub structural_revision: u64,
+    pub output_id: u64,
+    pub output_epoch: u64,
+    pub bounds_logical: [i32; 4],
+    pub usable_bounds_logical: [i32; 4],
+    pub exclusive_zones: [i32; 4],
+    pub scale_120: u32,
+    pub transform: u8,
+    pub active_workspace: u32,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Event {
     Panel(PanelScene),
-    #[cfg(debug_assertions)]
     Window(WindowScene),
-    #[cfg(debug_assertions)]
-    WindowUpdate {
-        scene: WindowScene,
-        revision: u64,
-    },
-    Presented {
-        activity: NonZeroU64,
-    },
-    #[cfg(debug_assertions)]
+    WindowUpdate { scene: WindowScene, revision: u64 },
+    Output(OutputScene),
+    Presented { activity: NonZeroU64 },
     Refreshing,
     Revoked,
 }
@@ -155,7 +168,6 @@ mod tests {
         );
     }
 
-    #[cfg(debug_assertions)]
     #[test]
     fn broker_scene_window_is_bounded_and_distinct_from_panels() {
         let scope = InspectWindow {
@@ -195,8 +207,48 @@ mod tests {
         let mut bytes = Vec::new();
         write_frame(&mut bytes, &scope, FRAME_BYTES).expect("window");
         assert!(read_frame::<InspectPanel>(&mut bytes.as_slice(), FRAME_BYTES).is_err());
+        assert!(read_frame::<InspectOutput>(&mut bytes.as_slice(), FRAME_BYTES).is_err());
         let mixed = br#"{"version":1,"grant":1,"window":1,"panel":1}"#;
         assert!(serde_json::from_slice::<InspectWindow>(mixed).is_err());
+    }
+
+    #[test]
+    fn broker_scene_output_is_bounded_and_distinct_from_panels_and_windows() {
+        let scope = InspectOutput {
+            version: VERSION,
+            grant: NonZeroU64::MAX,
+            output: NonZeroU64::MAX,
+        };
+        let event = Event::Output(OutputScene {
+            scope,
+            structural_revision: u64::MAX,
+            output_id: u64::MAX,
+            output_epoch: u64::MAX,
+            bounds_logical: [i32::MIN; 4],
+            usable_bounds_logical: [i32::MIN; 4],
+            exclusive_zones: [i32::MAX; 4],
+            scale_120: u32::MAX,
+            transform: u8::MAX,
+            active_workspace: u32::MAX,
+        });
+        let mut bytes = Vec::new();
+        write_frame(&mut bytes, &event, FRAME_BYTES).expect("bounded output scene");
+        assert_eq!(
+            read_frame(&mut bytes.as_slice(), FRAME_BYTES).expect("decode"),
+            Some(event)
+        );
+        let mut extra = serde_json::to_value(event).expect("event");
+        extra["name"] = "DP-1".into();
+        assert!(serde_json::from_value::<Event>(extra).is_err());
+
+        bytes.clear();
+        write_frame(&mut bytes, &scope, FRAME_BYTES).expect("output scope");
+        assert!(read_frame::<InspectPanel>(&mut bytes.as_slice(), FRAME_BYTES).is_err());
+        assert!(read_frame::<InspectWindow>(&mut bytes.as_slice(), FRAME_BYTES).is_err());
+        let mixed = br#"{"version":1,"grant":1,"output":1,"panel":1}"#;
+        assert!(serde_json::from_slice::<InspectOutput>(mixed).is_err());
+        let zero = br#"{"version":1,"grant":1,"output":0}"#;
+        assert!(serde_json::from_slice::<InspectOutput>(zero).is_err());
     }
 
     #[test]
