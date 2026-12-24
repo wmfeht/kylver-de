@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-mod accessibility;
-
 use std::fs::File;
 use std::io::Write;
 use std::os::fd::AsFd;
@@ -11,11 +9,11 @@ use rustix::fs::{MemfdFlags, memfd_create};
 use wayland_client::protocol::{wl_buffer, wl_shm, wl_shm_pool, wl_surface};
 use wayland_client::{Connection, Dispatch, QueueHandle, delegate_noop};
 
+use super::accessibility::{Inspection, private_qa_requested};
 use super::{SettingsState, WaylandAppState};
-use accessibility::Inspection;
 
 pub(super) fn requested() -> bool {
-    std::env::var_os("KYLVER_PRIVATE_APP_QA").is_some_and(|value| value == "1")
+    private_qa_requested()
 }
 
 #[derive(Default)]

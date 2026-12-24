@@ -32,6 +32,7 @@ use crate::wayland::WaylandClientError;
 #[cfg(test)]
 use std::path::PathBuf;
 
+mod a11y;
 mod actions;
 mod activity;
 mod audio;
@@ -149,6 +150,7 @@ struct MountedPanel {
     last_keyboard_mode: Option<KeyboardMode>,
     last_visible: Option<bool>,
     protected: bool,
+    a11y: Option<crate::a11y::NativeA11yBridge>,
     last_input_region: Option<Vec<(i32, i32, i32, i32)>>,
     last_blur_rect: Option<PanelBlurRect>,
     last_frame_time: Instant,
@@ -321,6 +323,7 @@ pub(super) struct ClipboardCopyResult {
 struct HostRuntime<T: HostTransport> {
     observation: Option<observation::Observation>,
     panel_consent: Option<panel_consent::PanelConsent>,
+    a11y_wake: Option<Sender<()>>,
     hub: ServiceHub,
     wayland: T,
     dispatcher: ShellDispatcher,

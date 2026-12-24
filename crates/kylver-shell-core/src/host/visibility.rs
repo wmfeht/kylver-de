@@ -109,17 +109,7 @@ impl<T: HostTransport> HostRuntime<T> {
 
         let should_dismiss_tooltip = !visible && self.prepare_hide(panel_id, &panel);
         panel.driver.set_visible(visible);
-        let compacted = !visible
-            && was_visible
-            && guard_panel_call(panel_id, "compact_when_hidden", || {
-                panel.driver.compact_when_hidden()
-            })
-            .unwrap_or(false);
-        if compacted && panel.driver.take_ring_reattach() {
-            panel
-                .wayland
-                .attach_ring(panel.driver.ring_fd(), panel.driver.ring_byte_size());
-        }
+        let compacted = !visible && self.finish_hide_transition(panel_id, &mut panel, was_visible);
         let rect = self.visibility_rect(&panel, visible);
         let ctx = self.build_context(&panel, visible);
         let _ = guard_panel_call(panel_id, "on_context", || {
@@ -134,6 +124,28 @@ impl<T: HostTransport> HostRuntime<T> {
             self.dismiss_tooltip_at(Instant::now(), false);
         }
         self.refresh_bar_popout_owners();
+    }
+
+    fn finish_hide_transition(
+        &self,
+        panel_id: &str,
+        panel: &mut MountedPanel,
+        was_visible: bool,
+    ) -> bool {
+        if let Some(bridge) = &mut panel.a11y {
+            bridge.blank();
+        }
+        let compacted = was_visible
+            && guard_panel_call(panel_id, "compact_when_hidden", || {
+                panel.driver.compact_when_hidden()
+            })
+            .unwrap_or(false);
+        if compacted && panel.driver.take_ring_reattach() {
+            panel
+                .wayland
+                .attach_ring(panel.driver.ring_fd(), panel.driver.ring_byte_size());
+        }
+        compacted
     }
 
     fn prepare_hide(&mut self, panel_id: &str, panel: &MountedPanel) -> bool {

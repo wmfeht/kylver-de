@@ -55,6 +55,9 @@ impl MountedPanel {
             return false;
         }
         self.protected = required;
+        if required {
+            self.a11y = None;
+        }
         true
     }
 }
@@ -171,22 +174,10 @@ impl<T: HostTransport> HostRuntime<T> {
         );
         driver.set_viewport((rect.width, rect.height), scale);
 
-        let initial_visible = if spec.role == PanelRole::Bar && self.bar_hidden {
-            false
-        } else {
-            driver.is_visible()
-        };
+        let initial_visible = self.initial_panel_visible(&spec, &*driver);
         driver.set_visible(initial_visible);
-
-        let mut ctx = SurfaceContext::new(
-            panel_id.clone(),
-            Arc::clone(&self.latest_snapshot),
-            output.clone(),
-            (rect.width, rect.height),
-            scale,
-            initial_visible,
-        );
-        ctx.active_popout_owner = self.effective_active_popout_owner();
+        let mut ctx = self.initial_panel_context(&panel_id, &output, rect);
+        ctx.visible = initial_visible;
         let _ = guard_panel_call(&panel_id, "on_context", || driver.on_context(&ctx));
 
         let mut mounted = MountedPanel {
@@ -200,6 +191,7 @@ impl<T: HostTransport> HostRuntime<T> {
             last_keyboard_mode: None,
             last_visible: None,
             protected: false,
+            a11y: None,
             last_input_region: None,
             last_blur_rect: None,
             last_frame_time: Instant::now(),
@@ -211,5 +203,36 @@ impl<T: HostTransport> HostRuntime<T> {
         self.sync_panel_properties(&mut mounted, rect);
         self.insert_panel(panel_id, mounted);
         Ok(())
+    }
+
+    fn initial_panel_visible(
+        &self,
+        spec: &crate::surface::SurfaceSpec,
+        driver: &dyn PanelDriver,
+    ) -> bool {
+        if spec.role == PanelRole::Bar && self.bar_hidden {
+            false
+        } else {
+            driver.is_visible()
+        }
+    }
+
+    fn initial_panel_context(
+        &self,
+        panel_id: &str,
+        output: &Option<OutputInfo>,
+        rect: LogicalRect,
+    ) -> SurfaceContext {
+        let scale = output.as_ref().map_or(1.0, |o| o.scale);
+        let mut ctx = SurfaceContext::new(
+            panel_id.to_owned(),
+            Arc::clone(&self.latest_snapshot),
+            output.clone(),
+            (rect.width, rect.height),
+            scale,
+            false,
+        );
+        ctx.active_popout_owner = self.effective_active_popout_owner();
+        ctx
     }
 }

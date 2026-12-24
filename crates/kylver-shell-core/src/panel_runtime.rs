@@ -580,6 +580,21 @@ impl<S: 'static> PanelDriver for RunePanelComponent<S> {
             .request(&mut self.runtime, wl_surface_id, allowed);
     }
 
+    fn sanitized_a11y_tree(&self) -> Option<crate::a11y::SanitizedTree> {
+        let allowed = self.is_visible() && !self.is_protected();
+        allowed.then(|| crate::a11y::sanitize_runtime_tree(self.runtime.runtime()))
+    }
+
+    fn apply_a11y_action(
+        &mut self,
+        request: rune::rune_a11y::ActionRequest,
+        keys: &std::collections::HashMap<rune::rune_a11y::NodeId, String>,
+    ) -> bool {
+        self.is_visible()
+            && !self.is_protected()
+            && crate::a11y::dispatch_action(&mut self.runtime, request, keys)
+    }
+
     fn panel_tree(&self, wl_surface_id: u32, frame_seq: u32) -> Option<&PanelTree> {
         let allowed = self.is_visible() && !self.is_protected();
         self.surface
@@ -880,6 +895,21 @@ impl ComponentPanelDriver {
 impl PanelDriver for ComponentPanelDriver {
     fn is_protected(&self) -> bool {
         self.runtime.runtime().state.component.is_protected()
+    }
+
+    fn sanitized_a11y_tree(&self) -> Option<crate::a11y::SanitizedTree> {
+        let allowed = self.is_visible() && !self.is_protected();
+        allowed.then(|| crate::a11y::sanitize_runtime_tree(self.runtime.runtime()))
+    }
+
+    fn apply_a11y_action(
+        &mut self,
+        request: rune::rune_a11y::ActionRequest,
+        keys: &std::collections::HashMap<rune::rune_a11y::NodeId, String>,
+    ) -> bool {
+        self.is_visible()
+            && !self.is_protected()
+            && crate::a11y::dispatch_action(&mut self.runtime, request, keys)
     }
 
     fn observe_next_frame(&mut self, wl_surface_id: u32) {

@@ -41,6 +41,7 @@ pub use crate::pointer::{dispatch_pointer_button, reconcile_post_frame_recording
 use crate::state::{SettingsPage, SettingsState};
 use crate::{SETTINGS_HEIGHT, SETTINGS_WIDTH};
 
+mod accessibility;
 mod events;
 mod input;
 mod keyboard;
@@ -220,6 +221,7 @@ struct LoopData {
     xdg_surface: xdg_surface::XdgSurface,
     rune_surface: KylverRuneSurfaceV1,
     runtime: CpuPanelRuntime<SettingsState>,
+    a11y: accessibility::NativeAccessibility,
     logical_width: u32,
     logical_height: u32,
     scale: f32,

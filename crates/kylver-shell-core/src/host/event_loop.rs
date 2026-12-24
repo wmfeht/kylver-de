@@ -89,6 +89,7 @@ impl ShellHost {
         let _keep_alive = (self.hub.clone(), self.action_tx.clone());
         let mut panels = std::mem::take(&mut self.global_panels);
         let (mut runtime, reply_channels) = self.build_runtime(wayland_state, dispatcher, true);
+        let a11y_rx = install_a11y_channel(&mut runtime);
         runtime.mount_initial_panels(&mut panels);
         // Arm initial ext-idle-notify-v1 timeout stages and process any events captured during the
         // initial roundtrip (e.g. initial state_snapshot or theme_changed) before entering the
@@ -128,6 +129,9 @@ impl ShellHost {
 
         register_replies(&loop_handle, reply_channels.sync_rx, connection.clone())?;
         register_clipboard_replies(&loop_handle, reply_channels.clipboard_rx)?;
+        if let Some(a11y_rx) = a11y_rx {
+            register_a11y_source(&loop_handle, a11y_rx)?;
+        }
         register_signal_source(&loop_handle, signal_watcher)?;
 
         run_event_loop(&mut event_loop, &mut runtime, || connection.flush())
@@ -189,6 +193,7 @@ impl ShellHost {
         HostRuntime {
             observation: None,
             panel_consent: None,
+            a11y_wake: None,
             hub: self.hub,
             wayland: args.wayland,
             dispatcher: args.dispatcher,
@@ -308,7 +313,8 @@ impl<T: HostTransport> HostRuntime<T> {
         self.focused_ime_panel = None;
         self.hub.stop();
         let panels: Vec<MountedPanel> = std::mem::take(&mut self.panels).into_values().collect();
-        for panel in panels {
+        for mut panel in panels {
+            panel.a11y = None;
             let key = panel.wayland.surface_key();
             self.wayland.unregister_surface(&key);
             drop(panel.wayland);
@@ -378,6 +384,32 @@ fn register_replies(
                             "Wayland flush after deferred sync shell_reply failed"
                         );
                     }
+                }
+            },
+        )
+        .map_err(|err| err.error)?;
+    Ok(())
+}
+
+fn install_a11y_channel<T: HostTransport>(runtime: &mut HostRuntime<T>) -> Option<Channel<()>> {
+    if !crate::a11y::at_bridge_enabled() {
+        return None;
+    }
+    let (tx, rx) = channel::channel::<()>();
+    runtime.a11y_wake = Some(tx);
+    Some(rx)
+}
+
+fn register_a11y_source(
+    loop_handle: &LoopHandle<'_, HostRuntime<WaylandShellState>>,
+    a11y_rx: Channel<()>,
+) -> Result<(), ShellHostError> {
+    loop_handle
+        .insert_source(
+            a11y_rx,
+            |event, _, rt: &mut HostRuntime<WaylandShellState>| {
+                if let ChannelEvent::Msg(()) = event {
+                    rt.flush_a11y();
                 }
             },
         )

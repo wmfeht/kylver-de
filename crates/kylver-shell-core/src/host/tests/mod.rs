@@ -521,6 +521,7 @@ fn new_test_host_with_hub(
     let runtime = HostRuntime {
         observation: None,
         panel_consent: None,
+        a11y_wake: None,
         hub,
         wayland: transport,
         dispatcher: ShellDispatcher::noop(),
