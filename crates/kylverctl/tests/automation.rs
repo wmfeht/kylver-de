@@ -717,28 +717,25 @@ fn assert_kylverctl_protocol_dependency_minimal() {
         .as_array()
         .and_then(|pkgs| pkgs.iter().find(|pkg| pkg["name"] == "kylverctl"))
         .expect("kylverctl package in metadata");
-    let dep = pkg["dependencies"]
+    let deps: Vec<_> = pkg["dependencies"]
         .as_array()
-        .and_then(|deps| {
-            deps.iter()
-                .find(|dep| dep["name"] == "kylver-protocol" && dep["kind"].is_null())
-        })
-        .expect("kylver-protocol normal dependency");
-    assert_eq!(
-        dep["uses_default_features"].as_bool(),
-        Some(false),
-        "kylverctl must disable default features on kylver-protocol"
-    );
-    let enabled = dep["features"].as_array().expect("dependency features");
-    let forbidden_features: Vec<_> = enabled
+        .expect("package dependencies")
         .iter()
-        .filter_map(Value::as_str)
-        .filter(|feature| matches!(*feature, "client" | "wayland"))
+        .filter(|dep| dep["name"] == "kylver-protocol" && dep["kind"].is_null())
         .collect();
-    assert!(
-        forbidden_features.is_empty(),
-        "kylverctl must not enable protocol features: {forbidden_features:?}"
-    );
+    assert!(!deps.is_empty(), "kylver-protocol normal dependency");
+    for dep in deps {
+        assert_eq!(
+            dep["uses_default_features"].as_bool(),
+            Some(false),
+            "kylverctl must disable default features on kylver-protocol"
+        );
+        let enabled = dep["features"].as_array().expect("dependency features");
+        assert!(
+            enabled.is_empty(),
+            "kylverctl must not enable protocol features: {enabled:?}"
+        );
+    }
 }
 
 fn assert_stdio_compat_replies(stdout: &[u8]) {
@@ -942,8 +939,8 @@ fn cli_and_default_protocol_preserve_dependency_boundaries() {
     for (label, args) in [
         ("kylverctl", &["-p", "kylverctl"][..]),
         (
-            "kylver-protocol (no-default-features)",
-            &["-p", "kylver-protocol", "--no-default-features"][..],
+            "kylver-protocol (default features)",
+            &["-p", "kylver-protocol"][..],
         ),
     ] {
         let deps = cargo_tree_packages(args);
