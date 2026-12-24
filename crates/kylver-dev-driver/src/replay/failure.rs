@@ -3,24 +3,18 @@
 use std::path::Path;
 
 use anyhow::Result;
-use image::{ImageFormat, RgbaImage, imageops};
+use image::{RgbaImage, imageops};
 use rune::ElementInfo;
 use serde_json::{Value, json};
 
 use super::{Predicate, Replay, Run, Step};
+use crate::scenario::snap::save_png;
 
 pub(super) struct SnapFailure {
     pub(super) image: RgbaImage,
     pub(super) failed_mark_bounds_px: Option<[u32; 4]>,
     pub(super) response: Value,
     pub(super) errors: Vec<String>,
-}
-
-fn save_png(dir: &Path, name: &str, pixels: &RgbaImage) -> Result<()> {
-    let mut image = tempfile::NamedTempFile::new_in(dir)?;
-    pixels.write_to(&mut image, ImageFormat::Png)?;
-    image.persist(dir.join(name))?;
-    Ok(())
 }
 
 fn pad_rect([x, y, w, h]: [u32; 4], canvas: [u32; 2], pad: u32) -> [u32; 4] {

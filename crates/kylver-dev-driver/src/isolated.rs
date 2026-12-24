@@ -8,6 +8,7 @@ mod command;
 mod input;
 mod observation;
 pub(crate) mod output;
+pub(crate) mod private_host;
 mod recording;
 mod wait;
 
@@ -338,6 +339,7 @@ impl Isolated {
     }
 
     pub(crate) fn route(&mut self, op: Op, args: Value) -> Response {
+        private_host::check_require_strength(&args, OutcomeStrength::Committed)?;
         match op {
             Op::DesktopSnapshot | Op::UiWait => self.inspect(op, args),
             Op::DesktopManage | Op::WindowManage => self.manage(op, args),

@@ -1,5 +1,15 @@
 // SPDX-License-Identifier: MIT
 
+mod readback;
+
+#[cfg(test)]
+pub(crate) use readback::HEADLESS_BG_RGBA;
+pub(crate) use readback::{
+    ReadbackFailure, ReadbackFrame, check_readback_snap, crop_image,
+    ensure_supported_readback_snap, is_headless_placeholder, reject_placeholder_pixels, save_png,
+    validate_nested_snap, write_readback_failure_bundle,
+};
+
 use std::collections::{HashMap, HashSet};
 
 use anyhow::{Result, ensure};

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::{Result, ensure};
 use kylver_core::{MAX_OVERVIEW_FILTER_CHARS, WorkspaceKey};
@@ -10,6 +10,7 @@ use super::{
     Backend, OutputCheck, Predicate, Selector, Step, Window, WindowAction, WindowCheck, valid_id,
 };
 use crate::isolated::output::Topology;
+use crate::scenario::snap;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Binding {
@@ -23,7 +24,8 @@ pub(super) struct Preflight {
     initial_outputs: usize,
     multi_output_variant: bool,
     aliases: HashMap<String, Binding>,
-    closed: std::collections::HashSet<u8>,
+    captures: HashSet<String>,
+    closed: HashSet<u8>,
     mutations: usize,
     topology: Topology,
 }
@@ -39,7 +41,8 @@ impl Preflight {
             initial_outputs,
             multi_output_variant,
             aliases: HashMap::new(),
-            closed: std::collections::HashSet::new(),
+            captures: HashSet::new(),
+            closed: HashSet::new(),
             mutations: 0,
             topology: Topology::default(),
         }
@@ -82,17 +85,16 @@ impl Preflight {
                 );
                 self.predicate(expect)?;
             }
-            Step::Snap { .. } => {
-                let reason = match self.backend {
-                    Backend::Headless => {
+            Step::Snap { snap, alias } => match self.backend {
+                Backend::Headless => {
+                    anyhow::bail!(
                         "snap is rejected on backend \"headless\": placeholder pixels cannot satisfy visual assertions"
-                    }
-                    Backend::Nested => {
-                        "snap is not supported on backend \"nested\": offline visual assertions require host \"offline\""
-                    }
-                };
-                anyhow::bail!("{reason}");
-            }
+                    );
+                }
+                Backend::Nested => {
+                    snap::validate_nested_snap(snap, alias.as_deref(), &mut self.captures)?;
+                }
+            },
         }
         ensure!(self.mutations <= 256, "exceeds isolated request history");
         Ok(())

@@ -98,16 +98,24 @@ fn rejects_other_hosts_and_malformed_headers() {
 }
 
 #[test]
-fn nested_backend_preflights_options_and_refuses_execution_without_launching() {
+fn nested_backend_preflights_options_and_guards_missing_parent_display() {
     let header = r#"{"version":1,"host":"isolated","backend":"nested","scenario":"nested-tiles"}"#;
     let runs = parse(&format!("{header}\n{BINDINGS}\n{SETTLE}")).expect("valid nested preflight");
     assert_eq!(runs[0].backend, Backend::Nested);
     assert_eq!(runs[0].timing, Timing::Realtime);
-    let err =
-        crate::scenario::execute::headless(&runs[0]).expect_err("nested runtime not implemented");
+    let err = crate::scenario::execute::headless(&runs[0])
+        .expect_err("nested execution requires a parent display in headless CI");
     assert!(
-        err.to_string().contains("nested backend is recognized"),
+        err.to_string().contains("parent graphical display"),
         "{err}"
+    );
+    let multi = r#"{"version":1,"host":"isolated","backend":"nested","scenario":"multi","variants":[{"id":"dual","outputs":[{"size":[1440,900]},{"size":[1280,720]}]}]}"#;
+    let multi_runs = parse(&format!("{multi}\n{SETTLE}")).expect("dual nested preflight");
+    let multi_err = crate::scenario::execute::headless(&multi_runs[0])
+        .expect_err("live multi-output nested requires compositor IPC");
+    assert!(
+        multi_err.to_string().contains("dynamic virtual output IPC"),
+        "{multi_err}"
     );
     for invalid in [
         format!(
@@ -332,24 +340,52 @@ fn headless_moves_require_live_targets_and_virtual_variants() {
 }
 
 #[test]
-fn snap_is_explicitly_rejected_on_headless_and_nested_backends() {
-    for (backend, expected) in [
-        (
-            "headless",
-            "placeholder pixels cannot satisfy visual assertions",
-        ),
-        (
-            "nested",
-            "offline visual assertions require host \"offline\"",
-        ),
+fn snap_refused_on_headless_and_validated_for_nested_readback() {
+    let headless_src = r#"{"version":1,"host":"isolated","backend":"headless","scenario":"no-snap"}
+{"snap":{"surface":"bar","region_px":[0,0,100,40],"annotate":{"mode":"interactive"}},"as":"shot"}"#;
+    let err = parse(headless_src).expect_err("headless snap must be rejected");
+    let chain = format!("{err:#}");
+    assert!(chain.contains("no-snap:2"), "{chain}");
+    assert!(
+        chain.contains("placeholder pixels cannot satisfy visual assertions"),
+        "{chain}"
+    );
+
+    let nested_ok = r#"{"version":1,"host":"isolated","backend":"nested","scenario":"gpu-snap"}
+{"snap":{"region_px":[0,0,100,40],"expect":{"size_px":[100,40],"scale_120":120}},"as":"shot"}
+{"snap":{"parent":"shot","region_px":[0,0,40,20],"expect":{"unchanged_from":"shot"}}}"#;
+    parse(nested_ok).expect("nested readback snap allowed");
+
+    let nested_annotate = r#"{"version":1,"host":"isolated","backend":"nested","scenario":"no-annot"}
+{"snap":{"annotate":{"mode":"interactive"}}}"#;
+    assert!(
+        parse(nested_annotate)
+            .expect_err("nested annotate rejected")
+            .to_string()
+            .contains("no-annot:2")
+    );
+}
+
+#[test]
+fn nested_snap_rejects_nulls_duplicate_keys_and_unsupported_fields() {
+    for bad in [
+        r#"{"snap":{"region_px":null}}"#,
+        r#"{"snap":{"parent":null}}"#,
+        r#"{"snap":{"expect":null}}"#,
+        r#"{"snap":{"region_px":[0,null,10,10]}}"#,
+        r#"{"snap":{"expect":{"size_px":null,"scale_120":null,"transform":null}}}"#,
+        r#"{"snap":{"region_px":[0,0,10,10],"region_px":[1,1,10,10]}}"#,
+        r#"{"snap":{"expect":{"size_px":[10,10],"size_px":[20,20]}}}"#,
+        r#"{"snap":{"surface":"bar"}}"#,
+        r#"{"snap":{"max_width_px":640}}"#,
+        r#"{"snap":{"expect":{"matches_viewport":true}}}"#,
+        r#"{"snap":{"expect":{"matches_variant":true}}}"#,
     ] {
-        let source = format!(
-            r#"{{"version":1,"host":"isolated","backend":"{backend}","scenario":"no-snap"}}
-{{"snap":{{"surface":"bar","region_px":[0,0,100,40],"annotate":{{"mode":"interactive"}}}},"as":"shot"}}"#
+        let src = format!(
+            r#"{{"version":1,"host":"isolated","backend":"nested","scenario":"bad-snap"}}
+{bad}"#
         );
-        let err = parse(&source).expect_err("snap must be rejected at preflight");
-        let chain = format!("{err:#}");
-        assert!(chain.contains("no-snap:2"), "{chain}");
-        assert!(chain.contains(expected), "{chain}");
+        let err = parse(&src).expect_err(bad);
+        assert!(format!("{err:#}").contains("bad-snap:2"), "{bad}: {err:#}");
     }
 }

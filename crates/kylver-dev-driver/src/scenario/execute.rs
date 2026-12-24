@@ -1,26 +1,41 @@
 // SPDX-License-Identifier: MIT
 
+use std::collections::HashMap;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
-use kylver_protocol::automation::{HelloRequest, Operation, VERSION, command::DesktopAction};
+use image::RgbaImage;
+use kylver_protocol::automation::{
+    HelloRequest, Operation, VERSION, command::DesktopAction, geometry::Transform,
+};
 use serde_json::{Value, json};
 
 use super::headless::{Backend, Run, Step, WindowAction};
 use super::scene::{Bindings, Scene};
+use super::snap::{self, SavedCapture};
 use crate::isolated::Isolated;
+use crate::isolated::private_host::{
+    ParentDisplay, PrivateHost, PrivateHostConfig, backend_max_strength, check_require_strength,
+};
 
 fn ensure_backend_supported(run: &Run) -> Result<()> {
-    ensure!(
-        run.backend == Backend::Headless,
-        "{}:1 nested backend is recognized and preflighted, but the private nested host runtime is not implemented",
-        run.name()
-    );
-    if let Some(outputs) = &run.outputs {
+    if run.backend == Backend::Headless
+        && let Some(outputs) = &run.outputs
+    {
         let default_only = outputs.len() == 1 && outputs[0].is_default_headless();
         ensure!(
             default_only,
             "{}:1 custom headless output layouts are preflighted, but kylver-test-host currently only launches a single 1440x900@120 output",
+            run.name()
+        );
+    }
+    if run.backend == Backend::Nested
+        && let Some(outputs) = &run.outputs
+    {
+        ensure!(
+            outputs.len() == 1,
+            "{}:1 multi-output nested topology requires compositor dynamic virtual output IPC (currently single nested window output)",
             run.name()
         );
     }
@@ -29,6 +44,14 @@ fn ensure_backend_supported(run: &Run) -> Result<()> {
 
 pub(super) fn headless(run: &Run) -> Result<()> {
     ensure_backend_supported(run)?;
+    match run.backend {
+        Backend::Headless => run_headless(run),
+        Backend::Nested => run_nested(run),
+    }
+}
+
+fn run_headless(run: &Run) -> Result<()> {
+    let ceiling = backend_max_strength(Backend::Headless);
     let hello = HelloRequest {
         version: VERSION,
         timing: Some(run.timing),
@@ -42,43 +65,167 @@ pub(super) fn headless(run: &Run) -> Result<()> {
     let (mut host, _) = Isolated::open(hello, run.clients, vec![], None).map_err(|code| {
         anyhow::anyhow!("{}:1 failed to start headless host ({code:?})", run.name())
     })?;
-    run_steps(run, |request| {
-        let (op, args, deadline) = match request {
-            Request::Command(op, args, deadline) => (op, args, deadline),
-            Request::Hotplug(connected) => {
-                return host
-                    .hotplug_output(connected)
-                    .map(|()| Value::Null)
-                    .map_err(|code| anyhow::anyhow!("output hotplug refused ({code:?})"));
+    let mut bridge = ClosureHost {
+        route: |request| {
+            let (op, args, deadline) = match request {
+                Request::Command(op, args, deadline) => (op, args, deadline),
+                Request::Hotplug(connected) => {
+                    return host
+                        .hotplug_output(connected)
+                        .map(|()| Value::Null)
+                        .map_err(|code| anyhow::anyhow!("output hotplug refused ({code:?})"));
+                }
+            };
+            check_require_strength(&args, ceiling)
+                .map_err(|code| anyhow::anyhow!("{op:?} strength refused ({code:?})"))?;
+            match (op, deadline) {
+                (Operation::DesktopSnapshot, Some(end)) => host.observation_before(end),
+                (Operation::UiWait, Some(end)) => {
+                    host.settle_before(end, args["timeout_ms"].as_u64().context("missing timeout")?)
+                }
+                _ => host.route(op, args),
             }
-        };
-        match (op, deadline) {
-            (Operation::DesktopSnapshot, Some(end)) => host.observation_before(end),
-            (Operation::UiWait, Some(end)) => {
-                host.settle_before(end, args["timeout_ms"].as_u64().context("missing timeout")?)
-            }
-            _ => host.route(op, args),
-        }
-        .map_err(|code| anyhow::anyhow!("{op:?} refused ({code:?})"))
-    })
+            .map_err(|code| anyhow::anyhow!("{op:?} refused ({code:?})"))
+        },
+        capture: |_| anyhow::bail!("snap is rejected on backend \"headless\""),
+    };
+    run_steps_with_host(run, Path::new("target/scenario-failures"), &mut bridge)
 }
 
-enum Request {
+fn run_nested(run: &Run) -> Result<()> {
+    let parent = ParentDisplay::from_env().ok_or_else(|| {
+        anyhow::anyhow!(
+            "{}:1 nested backend requires a parent graphical display (WAYLAND_DISPLAY or DISPLAY)",
+            run.name()
+        )
+    })?;
+    let size = run
+        .outputs
+        .as_ref()
+        .and_then(|o| o.first())
+        .map_or([1440, 900], |spec| spec.size);
+    let host = PrivateHost::spawn_nested(PrivateHostConfig {
+        size,
+        parent: &parent,
+        compositor_bin: None,
+        shell_bin: None,
+        broker_bin: None,
+    })?;
+    let ceiling = host.max_outcome_strength();
+    let mut backend = NestedBackend { host, ceiling };
+    run_steps_with_host(run, Path::new("target/scenario-failures"), &mut backend)
+}
+
+struct NestedBackend {
+    host: PrivateHost,
+    ceiling: kylver_protocol::automation::OutcomeStrength,
+}
+
+impl StepHost for NestedBackend {
+    fn request(&mut self, req: Request) -> Result<Value> {
+        match req {
+            Request::Hotplug(_) => anyhow::bail!("output hotplug requires headless backend"),
+            Request::Command(op, args, _) => {
+                check_require_strength(&args, self.ceiling)
+                    .map_err(|code| anyhow::anyhow!("{op:?} strength refused ({code:?})"))?;
+                self.host
+                    .ensure_alive()
+                    .map_err(|code| anyhow::anyhow!("private host unavailable ({code:?})"))?;
+                anyhow::bail!("{op:?} is not yet bridged over nested control IPC")
+            }
+        }
+    }
+
+    fn capture(&mut self, region: Option<[u32; 4]>) -> Result<(RgbaImage, u32, Transform)> {
+        let image = self
+            .host
+            .capture_gpu_frame(region, Duration::from_secs(5))
+            .map_err(|code| anyhow::anyhow!("nested GPU readback refused ({code:?})"))?;
+        let snap = self
+            .host
+            .snapshot()
+            .map_err(|code| anyhow::anyhow!("nested snapshot refused ({code:?})"))?;
+        let output = snap.outputs.first();
+        let scale_120 = output.map_or(120, |o| o.scale_120);
+        let transform = output.map_or(Transform::Normal, |o| quarter_turn_transform(o.transform));
+        Ok((image, scale_120, transform))
+    }
+}
+
+trait StepHost {
+    fn request(&mut self, req: Request) -> Result<Value>;
+    fn capture(&mut self, region: Option<[u32; 4]>) -> Result<(RgbaImage, u32, Transform)> {
+        let _ = region;
+        anyhow::bail!("nested GPU readback source is unavailable for snap")
+    }
+}
+
+struct ClosureHost<R, C> {
+    route: R,
+    capture: C,
+}
+
+impl<R, C> StepHost for ClosureHost<R, C>
+where
+    R: FnMut(Request) -> Result<Value>,
+    C: FnMut(Option<[u32; 4]>) -> Result<(RgbaImage, u32, Transform)>,
+{
+    fn request(&mut self, req: Request) -> Result<Value> {
+        (self.route)(req)
+    }
+
+    fn capture(&mut self, region: Option<[u32; 4]>) -> Result<(RgbaImage, u32, Transform)> {
+        (self.capture)(region)
+    }
+}
+
+fn quarter_turn_transform(turns: u8) -> Transform {
+    match turns % 4 {
+        1 => Transform::Rotate90,
+        2 => Transform::Rotate180,
+        3 => Transform::Rotate270,
+        _ => Transform::Normal,
+    }
+}
+
+pub(crate) enum Request {
     Command(Operation, Value, Option<Instant>),
     Hotplug(bool),
 }
 
-type Route<'a> = dyn FnMut(Request) -> Result<Value> + 'a;
-
 struct ExecState {
     bindings: Bindings,
     closing: Vec<String>,
+    captures: HashMap<String, SavedCapture>,
+    capture_meta: HashMap<String, (u32, Transform)>,
 }
 
-fn run_steps(run: &Run, mut route: impl FnMut(Request) -> Result<Value>) -> Result<()> {
+#[cfg(test)]
+fn run_steps(run: &Run, route: impl FnMut(Request) -> Result<Value>) -> Result<()> {
+    let mut bridge = ClosureHost {
+        route,
+        capture: |_| anyhow::bail!("capture unavailable"),
+    };
+    run_steps_with_host(run, Path::new("target/scenario-failures"), &mut bridge)
+}
+
+#[cfg(test)]
+pub(crate) fn run_steps_with_capture(
+    run: &Run,
+    failure_root: &Path,
+    route: impl FnMut(Request) -> Result<Value>,
+    capture: impl FnMut(Option<[u32; 4]>) -> Result<(RgbaImage, u32, Transform)>,
+) -> Result<()> {
+    let mut bridge = ClosureHost { route, capture };
+    run_steps_with_host(run, failure_root, &mut bridge)
+}
+
+fn run_steps_with_host(run: &Run, failure_root: &Path, host: &mut dyn StepHost) -> Result<()> {
     let mut state = ExecState {
         bindings: Bindings::default(),
         closing: Vec::new(),
+        captures: HashMap::new(),
+        capture_meta: HashMap::new(),
     };
     let mut failures = Vec::new();
     for (index, step) in run.steps.iter().enumerate() {
@@ -87,7 +234,12 @@ fn run_steps(run: &Run, mut route: impl FnMut(Request) -> Result<Value>) -> Resu
         if !failures.is_empty() && !assertion {
             break;
         }
-        if let Err(error) = dispatch(&mut route, &mut state, line, step) {
+        let ctx = DispatchContext {
+            run,
+            failure_root,
+            line,
+        };
+        if let Err(error) = dispatch(host, &mut state, &ctx, step) {
             failures.push(format!("{}:{line} {error:#}", run.name()));
             if !assertion {
                 break;
@@ -98,20 +250,32 @@ fn run_steps(run: &Run, mut route: impl FnMut(Request) -> Result<Value>) -> Resu
     Ok(())
 }
 
-fn snapshot(route: &mut Route<'_>, deadline: Option<Instant>) -> Result<Scene> {
-    Ok(serde_json::from_value(route(Request::Command(
+struct DispatchContext<'a> {
+    run: &'a Run,
+    failure_root: &'a Path,
+    line: usize,
+}
+
+fn snapshot(host: &mut dyn StepHost, deadline: Option<Instant>) -> Result<Scene> {
+    Ok(serde_json::from_value(host.request(Request::Command(
         Operation::DesktopSnapshot,
         json!({}),
         deadline,
     ))?)?)
 }
 
-fn dispatch(route: &mut Route<'_>, state: &mut ExecState, line: usize, step: &Step) -> Result<()> {
+fn dispatch(
+    host: &mut dyn StepHost,
+    state: &mut ExecState,
+    ctx: &DispatchContext<'_>,
+    step: &Step,
+) -> Result<()> {
+    let line = ctx.line;
     match step {
         Step::Remember { remember, alias } => {
             state
                 .bindings
-                .remember(&snapshot(route, None)?, remember, alias)
+                .remember(&snapshot(host, None)?, remember, alias)
         }
         Step::Window { window } => {
             let target = state.bindings.get(&window.target)?;
@@ -120,7 +284,7 @@ fn dispatch(route: &mut Route<'_>, state: &mut ExecState, line: usize, step: &St
             if let WindowAction::MoveOutput { output } = &window.action {
                 args["output"] = json!(state.bindings.get(output)?);
             }
-            manage(route, Operation::WindowManage, line, args)?;
+            manage(host, Operation::WindowManage, line, args)?;
             if matches!(window.action, WindowAction::Close {}) {
                 state.closing.push(target.to_owned());
             }
@@ -134,17 +298,19 @@ fn dispatch(route: &mut Route<'_>, state: &mut ExecState, line: usize, step: &St
             {
                 args["output"] = json!(state.bindings.get(output)?);
             }
-            manage(route, Operation::DesktopManage, line, args)
+            manage(host, Operation::DesktopManage, line, args)
         }
-        Step::Fault { fault } => route(Request::Hotplug(fault.hotplug_output)).map(|_| ()),
+        Step::Fault { fault } => host
+            .request(Request::Hotplug(fault.hotplug_output))
+            .map(|_| ()),
         Step::Settle { settle } => {
-            settle_scene(route, &state.closing, settle.timeout_ms)?;
+            settle_scene(host, &state.closing, settle.timeout_ms)?;
             state.closing.clear();
             Ok(())
         }
         Step::Expect { expect, message } => {
             let result =
-                snapshot(route, None).and_then(|scene| scene.matches(expect, &state.bindings));
+                snapshot(host, None).and_then(|scene| scene.matches(expect, &state.bindings));
             ensure!(
                 result.with_context(|| message.clone())?,
                 "{message} (expected {})",
@@ -152,18 +318,128 @@ fn dispatch(route: &mut Route<'_>, state: &mut ExecState, line: usize, step: &St
             );
             Ok(())
         }
-        Step::Snap { .. } => anyhow::bail!("snap is rejected on isolated backends"),
+        Step::Snap { snap, alias } => {
+            ensure!(
+                ctx.run.backend == Backend::Nested,
+                "snap is rejected on backend \"headless\": placeholder pixels cannot satisfy visual assertions"
+            );
+            run_readback_snap(ctx, (snap, alias.as_deref()), host, state)
+        }
     }
 }
 
-fn settle_scene(route: &mut Route<'_>, closing: &[String], timeout_ms: u64) -> Result<()> {
+struct AcquiredReadback {
+    surface: Option<RgbaImage>,
+    image: RgbaImage,
+    scale_120: u32,
+    transform: Transform,
+    crop: [u32; 4],
+    requested_region: Option<[u32; 4]>,
+}
+
+fn acquire_readback_image(
+    spec: &snap::Snap,
+    host: &mut dyn StepHost,
+    state: &ExecState,
+) -> Result<AcquiredReadback> {
+    if let Some(parent_alias) = &spec.parent {
+        let saved = state
+            .captures
+            .get(parent_alias)
+            .with_context(|| format!("missing parent capture `{parent_alias}`"))?;
+        let (scale_120, transform) = state
+            .capture_meta
+            .get(parent_alias)
+            .copied()
+            .unwrap_or((120, Transform::Normal));
+        let region = spec.region_px.context("zoom snap requires region_px")?;
+        let cropped = snap::crop_image(&saved.image, region)?;
+        return Ok(AcquiredReadback {
+            surface: Some(saved.image.clone()),
+            image: cropped,
+            scale_120,
+            transform,
+            crop: region,
+            requested_region: Some(region),
+        });
+    }
+    let (image, scale_120, transform) = host.capture(spec.region_px)?;
+    if spec.region_px.is_none() {
+        snap::reject_placeholder_pixels(&image)?;
+    }
+    let crop = [0, 0, image.width(), image.height()];
+    Ok(AcquiredReadback {
+        surface: None,
+        image,
+        scale_120,
+        transform,
+        crop,
+        requested_region: spec.region_px,
+    })
+}
+
+fn run_readback_snap(
+    ctx: &DispatchContext<'_>,
+    step: (&snap::Snap, Option<&str>),
+    host: &mut dyn StepHost,
+    state: &mut ExecState,
+) -> Result<()> {
+    let (spec, alias) = step;
+    snap::ensure_supported_readback_snap(spec)?;
+    let acquired = acquire_readback_image(spec, host, state)?;
+    if let Some(expect) = &spec.expect {
+        let frame = snap::ReadbackFrame {
+            image: &acquired.image,
+            scale_120: acquired.scale_120,
+            transform: acquired.transform,
+        };
+        let outcome = snap::check_readback_snap(expect, &frame, &state.captures);
+        if !outcome.errors.is_empty() {
+            let prefix = expect.message.as_deref().unwrap_or("snap assertion failed");
+            let reason = format!("{prefix}: {}", outcome.errors.join("; "));
+            let dir = ctx.failure_root.join(ctx.run.name());
+            let surface = acquired.surface.as_ref().unwrap_or(&acquired.image);
+            let failure = snap::ReadbackFailure {
+                scenario: &ctx.run.scenario,
+                variant: &ctx.run.id,
+                line: ctx.line,
+                reason: &reason,
+                expected: expect,
+                surface,
+                image: &acquired.image,
+                crop: acquired.crop,
+                requested_region: acquired.requested_region,
+                scale_120: acquired.scale_120,
+                transform: acquired.transform,
+                errors: &outcome.errors,
+            };
+            snap::write_readback_failure_bundle(&dir, &failure)?;
+            anyhow::bail!("{reason}");
+        }
+    }
+    if let Some(name) = alias {
+        state
+            .capture_meta
+            .insert(name.to_owned(), (acquired.scale_120, acquired.transform));
+        state.captures.insert(
+            name.to_owned(),
+            SavedCapture {
+                id: format!("nested-line-{}", ctx.line),
+                image: acquired.image,
+            },
+        );
+    }
+    Ok(())
+}
+
+fn settle_scene(host: &mut dyn StepHost, closing: &[String], timeout_ms: u64) -> Result<()> {
     // xdg_toplevel.close is asynchronous. A settled snapshot may still contain the closing window.
     let deadline =
         (!closing.is_empty()).then(|| Instant::now() + Duration::from_millis(timeout_ms));
     if let Some(end) = deadline {
         loop {
             ensure!(Instant::now() < end, "timed out waiting for window removal");
-            if !snapshot(route, Some(end))?.contains_any(closing) {
+            if !snapshot(host, Some(end))?.contains_any(closing) {
                 break;
             }
             std::thread::sleep(
@@ -173,8 +449,11 @@ fn settle_scene(route: &mut Route<'_>, closing: &[String], timeout_ms: u64) -> R
         }
     }
     let args = json!({"until":{"settled":true},"timeout_ms":timeout_ms});
-    let scene: Scene =
-        serde_json::from_value(route(Request::Command(Operation::UiWait, args, deadline))?)?;
+    let scene: Scene = serde_json::from_value(host.request(Request::Command(
+        Operation::UiWait,
+        args,
+        deadline,
+    ))?)?;
     ensure!(
         scene.settled() && !scene.contains_any(closing),
         "desktop still moving"
@@ -182,9 +461,9 @@ fn settle_scene(route: &mut Route<'_>, closing: &[String], timeout_ms: u64) -> R
     Ok(())
 }
 
-fn manage(route: &mut Route<'_>, op: Operation, line: usize, mut args: Value) -> Result<()> {
+fn manage(host: &mut dyn StepHost, op: Operation, line: usize, mut args: Value) -> Result<()> {
     args["request_id"] = json!(format!("line-{line}"));
-    let result = route(Request::Command(op, args, None))?;
+    let result = host.request(Request::Command(op, args, None))?;
     ensure!(
         result["status"] == "accepted" && result["delivered"] == true,
         "{op:?} delivery unconfirmed"
