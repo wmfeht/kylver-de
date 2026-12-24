@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
 
 pub mod binding;
+pub mod capture;
 pub mod consent;
+pub mod decisions_config;
 pub mod gemini;
 pub mod grants;
 pub mod images;

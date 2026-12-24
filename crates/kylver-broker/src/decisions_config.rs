@@ -15,7 +15,7 @@ const INVALID: &str = "invalid decisions configuration";
 
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub(crate) struct Config {
+pub struct Config {
     pub enabled: bool,
     pub provider: String,
     pub model: String,
@@ -59,7 +59,7 @@ fn valid_api_key_env(value: &str) -> bool {
 }
 
 impl Config {
-    pub(crate) fn load(path: Option<&Path>) -> Result<Self> {
+    pub fn load(path: Option<&Path>) -> Result<Self> {
         let Some(file_path) = path.map(Path::to_owned).or_else(config_path) else {
             return Ok(Self::default());
         };
@@ -95,7 +95,7 @@ impl Config {
         Ok(config)
     }
 
-    pub(crate) fn api_key(&self) -> Option<String> {
+    pub fn api_key(&self) -> Option<String> {
         if !self.enabled {
             return None;
         }
@@ -105,7 +105,7 @@ impl Config {
     }
 }
 
-pub(crate) fn check(path: Option<&Path>) -> Result<()> {
+pub fn check(path: Option<&Path>) -> Result<()> {
     let status = match Config::load(path) {
         Err(_) => "invalid_config",
         Ok(config) if !config.enabled => "disabled",
