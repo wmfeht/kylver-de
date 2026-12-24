@@ -671,31 +671,74 @@ fn padded_reply(id: Value, total_bytes: usize) -> Value {
     value
 }
 
-fn cargo_tree_packages(args: &[&str]) -> Vec<String> {
+fn cargo_stdout(args: &[&str]) -> String {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let output = Command::new(cargo)
-        .args([
-            "tree",
-            "--offline",
-            "--locked",
-            "-e",
-            "normal",
-            "--prefix",
-            "none",
-        ])
-        .args(args)
-        .output()
-        .expect("run cargo tree");
+    let output = Command::new(cargo).args(args).output().expect("run cargo");
     assert!(
         output.status.success(),
-        "cargo tree failed: {}",
+        "cargo {args:?} failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    String::from_utf8(output.stdout)
-        .expect("utf8 output")
+    String::from_utf8(output.stdout).expect("utf8 output")
+}
+
+fn cargo_tree_packages(args: &[&str]) -> Vec<String> {
+    let mut cmd_args = vec![
+        "tree",
+        "--offline",
+        "--locked",
+        "--manifest-path",
+        concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"),
+        "-e",
+        "normal",
+        "--prefix",
+        "none",
+    ];
+    cmd_args.extend_from_slice(args);
+    cargo_stdout(&cmd_args)
         .lines()
         .filter_map(|line| line.split_whitespace().next().map(str::to_owned))
         .collect()
+}
+
+fn assert_kylverctl_protocol_dependency_minimal() {
+    let metadata: Value = serde_json::from_str(&cargo_stdout(&[
+        "metadata",
+        "--offline",
+        "--locked",
+        "--no-deps",
+        "--format-version",
+        "1",
+        "--manifest-path",
+        concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"),
+    ]))
+    .expect("parse cargo metadata");
+    let pkg = metadata["packages"]
+        .as_array()
+        .and_then(|pkgs| pkgs.iter().find(|pkg| pkg["name"] == "kylverctl"))
+        .expect("kylverctl package in metadata");
+    let dep = pkg["dependencies"]
+        .as_array()
+        .and_then(|deps| {
+            deps.iter()
+                .find(|dep| dep["name"] == "kylver-protocol" && dep["kind"].is_null())
+        })
+        .expect("kylver-protocol normal dependency");
+    assert_eq!(
+        dep["uses_default_features"].as_bool(),
+        Some(false),
+        "kylverctl must disable default features on kylver-protocol"
+    );
+    let enabled = dep["features"].as_array().expect("dependency features");
+    let forbidden_features: Vec<_> = enabled
+        .iter()
+        .filter_map(Value::as_str)
+        .filter(|feature| matches!(*feature, "client" | "wayland"))
+        .collect();
+    assert!(
+        forbidden_features.is_empty(),
+        "kylverctl must not enable protocol features: {forbidden_features:?}"
+    );
 }
 
 fn assert_stdio_compat_replies(stdout: &[u8]) {
@@ -880,13 +923,8 @@ fn stdio_and_one_shot_enforce_exact_request_and_reply_frame_limits() {
 }
 
 #[test]
-fn cli_and_default_protocol_preserve_dependency_and_fixture_boundaries() {
-    let manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))
-        .expect("read kylverctl Cargo.toml");
-    assert!(
-        manifest.contains("kylver-protocol = { workspace = true, default-features = false }"),
-        "kylverctl must disable default features on kylver-protocol"
-    );
+fn cli_and_default_protocol_preserve_dependency_boundaries() {
+    assert_kylverctl_protocol_dependency_minimal();
     let forbidden = [
         "tokio",
         "zbus",

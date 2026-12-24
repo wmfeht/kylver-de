@@ -398,7 +398,9 @@ fn protocol_byte_limits_match_exact_v1_boundaries() {
     inline_reply["id"] = json!("max-png");
     inline_reply["ok"] = json!(true);
     let reply = roundtrip(inline_reply);
-    assert_eq!(reply.fields["image"]["bytes"], 49_152);
+    let image: Image = serde_json::from_value(Value::Object(reply.fields)).expect("inline image");
+    assert_eq!(image.image.bytes, MAX_INLINE_PNG_BYTES);
+    assert!(matches!(image.image.source, ImageSource::Inline { .. }));
 }
 
 #[test]
@@ -415,6 +417,7 @@ fn explicit_nulls_are_rejected_on_strict_typed_request_fields() {
         json!({"id":1,"op":"ui.act","request_id":null,"ref":"d1","action":"click"}),
         json!({"id":1,"op":"ui.act","request_id":"a1","ref":"d1","action":"set_muted","value":true,"preconditions":null}),
         json!({"id":1,"op":"ui.act","request_id":"a1","ref":"d1","action":"click","observation":null}),
+        json!({"id":1,"op":"ui.act","request_id":"a1","ref":"d1","action":"click","observe_after":"screenshot","observation":{"annotate":null}}),
         json!({"id":1,"op":"input.perform","request_id":"i1","capture":"c1","events":[{"scroll_px":null}]}),
         json!({"id":1,"op":"harness.replay","header":{"host":"offline"},"variant":"default","steps":[{"tick":{"ms":10}}],"preserve_timing":null}),
     ] {
