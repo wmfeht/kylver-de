@@ -15,7 +15,14 @@ pub(in crate::host) fn save_shell_config(host: &LiveSettingsHost, cfg: &ShellCon
         return Err("Could not determine shell.toml path".to_owned());
     };
     host.guard_config_write(ConfigFileKind::Shell)?;
-    let write_res = match host.last_good_shell_config() {
+    let base = host.last_good_shell_config().or_else(|| {
+        let layers = host.service_paths.shell_config_layers();
+        if layers.is_empty() {
+            return None;
+        }
+        ShellConfig::load_layered(&layers).ok()
+    });
+    let write_res = match base {
         Some(base) => ShellConfig::save_diff_atomic(path, &base, cfg),
         None => cfg.save_atomic(path),
     };

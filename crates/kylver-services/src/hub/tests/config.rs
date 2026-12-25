@@ -241,6 +241,40 @@ fn update_config_preserves_stash_overview_and_system_inheritance() {
 }
 
 #[test]
+fn update_config_reloads_prior_external_edits_into_snapshot() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = ServicePaths::in_dir(dir.path());
+    let user_cfg = dir.path().join("config/shell.toml");
+    fs::create_dir_all(user_cfg.parent().expect("user parent")).expect("mkdir user");
+    fs::write(&user_cfg, "[launcher]\nbackdrop_dim = 36\n").expect("seed shell.toml");
+
+    let hub = ServiceHub::with_paths(paths);
+    assert_eq!(hub.snapshot().config.launcher.backdrop_dim, 36);
+    assert!(!hub.snapshot().config.bar.floating);
+
+    // Simulate an external writer updating a different key before update_config runs.
+    fs::write(
+        &user_cfg,
+        "[launcher]\nbackdrop_dim = 36\n[bar]\nfloating = true\n",
+    )
+    .expect("external edit");
+
+    let updated = hub
+        .update_config(|cfg| cfg.launcher.backdrop_dim = 55)
+        .expect("update_config");
+    let snap_cfg = hub.snapshot().config;
+    assert_eq!(
+        (
+            updated.launcher.backdrop_dim,
+            updated.bar.floating,
+            snap_cfg.launcher.backdrop_dim,
+            snap_cfg.bar.floating,
+        ),
+        (55, true, 55, true)
+    );
+}
+
+#[test]
 fn service_hub_command_history_records_and_clears_offline_and_persisted() {
     // 1. Offline mode updates in-memory only and survives refresh_launcher().
     let offline = ServiceHub::offline();

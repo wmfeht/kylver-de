@@ -67,6 +67,43 @@ fn malformed_shell_toml_blocks_writes_keeps_last_good_and_preserves_after_repair
 }
 
 #[test]
+fn cold_save_shell_config_keeps_system_layer_values_inherited() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let sys_dir = tmp.path().join("system");
+    let cfg_dir = tmp.path().join("config");
+    fs::create_dir_all(&sys_dir).expect("mkdir system");
+    fs::create_dir_all(&cfg_dir).expect("mkdir config");
+
+    let sys_shell = sys_dir.join("shell.toml");
+    let user_shell = cfg_dir.join("shell.toml");
+    fs::write(
+        &sys_shell,
+        "[bar]\nfloating = true\n\n[idle]\nlock_secs = 600\n",
+    )
+    .expect("write system shell.toml");
+    fs::write(&user_shell, "[launcher]\nbackdrop_dim = 36\n").expect("write user shell.toml");
+
+    let (host, paths, _) = make_live_host(tmp.path());
+    let mut edited = ShellConfig::load_layered(&paths.shell_config_layers()).expect("load layered");
+    assert!(edited.bar.floating);
+    assert_eq!(edited.idle.lock_secs, 600);
+    edited.launcher.backdrop_dim = 45;
+
+    // Invoke save_shell_config before host.shell_config() populates last_good_shell_config().
+    host.save_shell_config(&edited)
+        .expect("cold save_shell_config");
+
+    let user_written = fs::read_to_string(&user_shell).expect("read user shell.toml");
+    assert!(user_written.contains("backdrop_dim = 45"), "{user_written}");
+    for omitted in ["floating", "lock_secs", "[bar]", "[idle]"] {
+        assert!(
+            !user_written.contains(omitted),
+            "unexpected `{omitted}`:\n{user_written}"
+        );
+    }
+}
+
+#[test]
 fn malformed_keybinds_toml_blocks_writes_keeps_last_good_and_preserves_after_repair() {
     let tmp = tempfile::TempDir::new().expect("tempdir");
     let (host, _, kb_path) = make_live_host(tmp.path());

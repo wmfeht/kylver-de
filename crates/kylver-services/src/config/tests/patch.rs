@@ -240,8 +240,133 @@ nord = "contrast"
     cfg.save_atomic(&path).expect("save_atomic");
 
     let written = fs::read_to_string(&path).expect("read");
-    assert_contains_all(&written, &["backdrop_dim = 42", "future_key = 7"]);
+    assert_contains_all(
+        &written,
+        &["backdrop_dim = 42", "future_key = 7", "# editor note"],
+    );
     assert_omits_all(&written, &["editor =", "[bar.layout]", "[theme_variants]"]);
+}
+
+#[test]
+fn remove_commented_root_key_before_implicit_subtable_and_dotted_key_preserves_comments() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("shell.toml");
+    fs::write(
+        &path,
+        r#"# theme note
+theme_variants = { nord = "contrast" }
+
+# layout note
+[bar.layout]
+left = ["kylver.workspaces"]
+"#,
+    )
+    .expect("write shell.toml");
+
+    let mut cfg = ShellConfig::load_from_path(&path).expect("load");
+    cfg.theme_variants.clear();
+    cfg.save_atomic(&path).expect("save_atomic");
+
+    let written = fs::read_to_string(&path).expect("read");
+    assert_contains_all(
+        &written,
+        &[
+            "# theme note",
+            "# layout note",
+            "[bar.layout]",
+            "left = [\"kylver.workspaces\"]",
+        ],
+    );
+    assert_omits_all(&written, &["theme_variants"]);
+    let theme_note = written.find("# theme note").expect("# theme note");
+    let layout_note = written.find("# layout note").expect("# layout note");
+    let layout_header = written.find("[bar.layout]").expect("[bar.layout]");
+    assert!(
+        theme_note < layout_note && layout_note < layout_header,
+        "unexpected comment order in:\n{written}"
+    );
+    let reloaded = ShellConfig::load_from_path(&path).expect("reload");
+    assert!(reloaded.theme_variants.is_empty());
+    assert!(reloaded.bar.layout.is_some());
+
+    fs::write(
+        &path,
+        r#"# theme note
+theme_variants = { nord = "contrast" }
+bar.position = "bottom"
+"#,
+    )
+    .expect("write dotted shell.toml");
+    let mut cfg = ShellConfig::load_from_path(&path).expect("load dotted");
+    cfg.theme_variants.clear();
+    cfg.save_atomic(&path).expect("save dotted");
+    let written = fs::read_to_string(&path).expect("read dotted");
+    assert_contains_all(&written, &["# theme note", "bar.position = \"bottom\""]);
+    assert_omits_all(&written, &["theme_variants"]);
+    assert!(
+        written.find("# theme note").expect("note")
+            < written.find("bar.position").expect("bar.position")
+    );
+}
+
+#[test]
+fn remove_last_commented_key_preserves_comment_in_root_and_subtable() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("shell.toml");
+
+    fs::write(
+        &path,
+        "# root note\ntheme_variants = { nord = \"contrast\" }\n# trailing footer\n",
+    )
+    .expect("write root-only shell.toml");
+    let mut cfg = ShellConfig::load_from_path(&path).expect("load root-only");
+    cfg.theme_variants.clear();
+    cfg.save_atomic(&path).expect("save root-only");
+    let written = fs::read_to_string(&path).expect("read root-only");
+    assert_contains_all(&written, &["# root note", "# trailing footer"]);
+    assert_omits_all(&written, &["theme_variants"]);
+    assert!(
+        written.find("# root note").expect("root note")
+            < written.find("# trailing footer").expect("footer")
+    );
+
+    fs::write(
+        &path,
+        r#"[general] # header note
+# editor note
+editor = "nvim"
+"#,
+    )
+    .expect("write subtable shell.toml");
+    let mut cfg = ShellConfig::load_from_path(&path).expect("load subtable");
+    cfg.general.editor = None;
+    cfg.save_atomic(&path).expect("save subtable");
+    let written = fs::read_to_string(&path).expect("read subtable");
+    assert_contains_all(&written, &["[general] # header note", "# editor note"]);
+    assert_omits_all(&written, &["editor ="]);
+
+    fs::write(
+        &path,
+        r#"[general]
+terminal = "foot" # terminal note
+# editor note
+editor = "nvim"
+"#,
+    )
+    .expect("write multi-key subtable");
+    let mut cfg = ShellConfig::load_from_path(&path).expect("load multi-key");
+    cfg.general.editor = None;
+    cfg.save_atomic(&path).expect("save multi-key");
+    let written = fs::read_to_string(&path).expect("read multi-key");
+    assert_contains_all(
+        &written,
+        &["terminal = \"foot\" # terminal note", "# editor note"],
+    );
+    assert_omits_all(&written, &["editor ="]);
+    assert!(
+        written.find("terminal = \"foot\"").expect("terminal")
+            < written.find("# editor note").expect("editor note")
+    );
 }
 
 #[test]

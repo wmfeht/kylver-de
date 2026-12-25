@@ -21,14 +21,7 @@ pub(super) fn save_shell_atomic(cfg: &ShellConfig, path: &Path) -> Result<(), Se
             None => ShellConfig::default(),
         };
         let base_table = config_to_toml_table(&base_cfg)?;
-        Ok(apply_table_diff(
-            TableTarget::Standard(doc.as_table_mut()),
-            &TableDiff {
-                base: &base_table,
-                next: &next_table,
-                prefix: "",
-            },
-        ))
+        Ok(apply_document_diff(doc, &base_table, &next_table))
     })
 }
 
@@ -43,15 +36,24 @@ pub(super) fn save_shell_diff_atomic(
         if let Some(raw) = existing {
             let _ = parse_canonical_shell_config(raw)?;
         }
-        Ok(apply_table_diff(
-            TableTarget::Standard(doc.as_table_mut()),
-            &TableDiff {
-                base: &base_table,
-                next: &next_table,
-                prefix: "",
-            },
-        ))
+        Ok(apply_document_diff(doc, &base_table, &next_table))
     })
+}
+
+fn apply_document_diff(doc: &mut DocumentMut, base: &toml::Table, next: &toml::Table) -> bool {
+    let outcome = apply_table_diff(
+        TableTarget::Root(doc.as_table_mut()),
+        &TableDiff {
+            base,
+            next,
+            prefix: "",
+        },
+    );
+    if !outcome.orphan.is_empty() {
+        let existing = doc.trailing().as_str().unwrap_or("");
+        doc.set_trailing(format!("{}{existing}", outcome.orphan));
+    }
+    outcome.changed
 }
 
 pub(super) fn update_shell_toml_atomic<F>(path: &Path, mut edit: F) -> Result<(), ServiceError>
@@ -139,14 +141,22 @@ fn parse_document(raw: Option<&str>) -> Result<DocumentMut, ServiceError> {
 }
 
 enum TableTarget<'a> {
+    Root(&'a mut Table),
     Standard(&'a mut Table),
     Inline(&'a mut InlineTable),
 }
 
 impl TableTarget<'_> {
+    fn as_table(&self) -> Option<&Table> {
+        match self {
+            Self::Root(table) | Self::Standard(table) => Some(table),
+            Self::Inline(_) => None,
+        }
+    }
+
     fn contains_key(&self, key: &str) -> bool {
         match self {
-            Self::Standard(table) => table.contains_key(key),
+            Self::Root(table) | Self::Standard(table) => table.contains_key(key),
             Self::Inline(table) => table.contains_key(key),
         }
     }
@@ -164,7 +174,7 @@ impl TableTarget<'_> {
 
     fn child_table(&mut self, key: &str) -> Option<TableTarget<'_>> {
         match self {
-            Self::Standard(table) => match table.get_mut(key)? {
+            Self::Root(table) | Self::Standard(table) => match table.get_mut(key)? {
                 Item::Table(child) => Some(TableTarget::Standard(child)),
                 Item::Value(EditValue::InlineTable(child)) => Some(TableTarget::Inline(child)),
                 _ => None,
@@ -178,7 +188,7 @@ impl TableTarget<'_> {
 
     fn child_is_empty_and_uncommented(&self, key: &str) -> bool {
         match self {
-            Self::Standard(table) => match table.get(key) {
+            Self::Root(table) | Self::Standard(table) => match table.get(key) {
                 Some(Item::Table(child)) => {
                     child.is_empty()
                         && !table
@@ -209,7 +219,7 @@ impl TableTarget<'_> {
 
     fn set_value(&mut self, key: &str, mut value: EditValue) {
         match self {
-            Self::Standard(table) => {
+            Self::Root(table) | Self::Standard(table) => {
                 if let Some(existing) = table.get_mut(key).and_then(Item::as_value_mut) {
                     *value.decor_mut() = existing.decor().clone();
                     *existing = value;
@@ -230,9 +240,9 @@ impl TableTarget<'_> {
 
     fn insert_new_table(&mut self, key: &str, diff: &TableDiff<'_>) -> bool {
         match self {
-            Self::Standard(table) => {
+            Self::Root(table) | Self::Standard(table) => {
                 let mut child = Table::new();
-                if !apply_table_diff(TableTarget::Standard(&mut child), diff) {
+                if !apply_table_diff(TableTarget::Standard(&mut child), diff).changed {
                     return false;
                 }
                 table.insert(key, Item::Table(child));
@@ -240,7 +250,7 @@ impl TableTarget<'_> {
             }
             Self::Inline(table) => {
                 let mut child = InlineTable::new();
-                if !apply_table_diff(TableTarget::Inline(&mut child), diff) {
+                if !apply_table_diff(TableTarget::Inline(&mut child), diff).changed {
                     return false;
                 }
                 table.insert(key, EditValue::InlineTable(child));
@@ -249,17 +259,54 @@ impl TableTarget<'_> {
         }
     }
 
-    fn remove_key(&mut self, key: &str) -> bool {
+    fn remove_key(&mut self, key: &str) -> DiffOutcome {
         if !self.contains_key(key) {
-            return false;
+            return DiffOutcome::default();
         }
-        match self {
-            Self::Standard(table) => remove_key_preserving_header(table, key),
+        let orphan = match self {
+            Self::Root(table) => remove_key_preserving_header(table, key, true),
+            Self::Standard(table) => remove_key_preserving_header(table, key, false),
             Self::Inline(table) => {
                 table.remove(key);
+                None
             }
+        };
+        DiffOutcome {
+            changed: true,
+            orphan: orphan.unwrap_or_default(),
         }
-        true
+    }
+
+    fn place_orphan_near(&mut self, key: &str, comment: &str) -> String {
+        if comment.is_empty() {
+            return String::new();
+        }
+        let is_root = matches!(self, Self::Root(_));
+        let Some(table) = self.as_table_mut() else {
+            return comment.to_owned();
+        };
+        let neighbors = collect_key_neighbors(table, key);
+        place_removed_comment(table, &neighbors, comment, is_root).unwrap_or_default()
+    }
+
+    fn as_table_mut(&mut self) -> Option<&mut Table> {
+        match self {
+            Self::Root(table) | Self::Standard(table) => Some(table),
+            Self::Inline(_) => None,
+        }
+    }
+}
+
+#[derive(Default)]
+struct DiffOutcome {
+    changed: bool,
+    orphan: String,
+}
+
+impl DiffOutcome {
+    fn merge(&mut self, other: Self) {
+        self.changed |= other.changed;
+        self.orphan.push_str(&other.orphan);
     }
 }
 
@@ -269,15 +316,15 @@ struct TableDiff<'a> {
     prefix: &'a str,
 }
 
-fn apply_table_diff(mut target: TableTarget<'_>, diff: &TableDiff<'_>) -> bool {
-    let mut changed = false;
+fn apply_table_diff(mut target: TableTarget<'_>, diff: &TableDiff<'_>) -> DiffOutcome {
+    let mut outcome = DiffOutcome::default();
 
     for (key, base_val) in diff
         .base
         .iter()
         .filter(|(key, _)| !diff.next.contains_key(*key))
     {
-        changed |= remove_missing_key(&mut target, diff.prefix, key, base_val);
+        outcome.merge(remove_missing_key(&mut target, diff.prefix, key, base_val));
     }
 
     for (key, next_val) in diff
@@ -286,10 +333,15 @@ fn apply_table_diff(mut target: TableTarget<'_>, diff: &TableDiff<'_>) -> bool {
         .filter(|(key, val)| diff.base.get(*key) != Some(*val))
     {
         let base_val = diff.base.get(key);
-        changed |= apply_updated_key(&mut target, diff.prefix, key, (base_val, next_val));
+        outcome.merge(apply_updated_key(
+            &mut target,
+            diff.prefix,
+            key,
+            (base_val, next_val),
+        ));
     }
 
-    changed
+    outcome
 }
 
 fn remove_missing_key(
@@ -297,7 +349,7 @@ fn remove_missing_key(
     prefix: &str,
     key: &str,
     base_val: &toml::Value,
-) -> bool {
+) -> DiffOutcome {
     let doc_key = target.resolve_key(prefix, key).to_owned();
     let toml::Value::Table(base_sub) = base_val else {
         return target.remove_key(&doc_key);
@@ -307,7 +359,7 @@ fn remove_missing_key(
     };
     let child_path = join_path(prefix, key);
     let empty_next = toml::Table::new();
-    let mut changed = apply_table_diff(
+    let child_outcome = apply_table_diff(
         child,
         &TableDiff {
             base: base_sub,
@@ -315,10 +367,36 @@ fn remove_missing_key(
             prefix: &child_path,
         },
     );
-    if target.child_is_empty_and_uncommented(&doc_key) {
-        changed |= target.remove_key(&doc_key);
+    finish_child_removal(target, &doc_key, child_outcome)
+}
+
+fn finish_child_removal(
+    target: &mut TableTarget<'_>,
+    doc_key: &str,
+    child_outcome: DiffOutcome,
+) -> DiffOutcome {
+    let mut outcome = DiffOutcome {
+        changed: child_outcome.changed,
+        orphan: String::new(),
+    };
+    if target.child_is_empty_and_uncommented(doc_key) {
+        outcome.orphan = target.place_orphan_near(doc_key, &child_outcome.orphan);
+        outcome.merge(target.remove_key(doc_key));
+        return outcome;
     }
-    changed
+    if child_outcome.orphan.is_empty() {
+        return outcome;
+    }
+    let is_table_item = target
+        .as_table()
+        .and_then(|t| t.get(doc_key))
+        .is_some_and(Item::is_table);
+    outcome.orphan = if is_table_item {
+        target.place_orphan_near(doc_key, &child_outcome.orphan)
+    } else {
+        child_outcome.orphan
+    };
+    outcome
 }
 
 fn apply_updated_key(
@@ -326,12 +404,15 @@ fn apply_updated_key(
     prefix: &str,
     key: &str,
     pair: (Option<&toml::Value>, &toml::Value),
-) -> bool {
+) -> DiffOutcome {
     let doc_key = target.resolve_key(prefix, key).to_owned();
     let (base_val, next_val) = pair;
     let toml::Value::Table(next_sub) = next_val else {
         target.set_value(&doc_key, toml_value_to_edit(next_val));
-        return true;
+        return DiffOutcome {
+            changed: true,
+            orphan: String::new(),
+        };
     };
     let empty_base = toml::Table::new();
     let base_sub = match base_val {
@@ -346,7 +427,10 @@ fn apply_updated_key(
     };
     match target.child_table(&doc_key) {
         Some(child) => apply_table_diff(child, &child_diff),
-        None => target.insert_new_table(&doc_key, &child_diff),
+        None => DiffOutcome {
+            changed: target.insert_new_table(&doc_key, &child_diff),
+            orphan: String::new(),
+        },
     }
 }
 
@@ -374,7 +458,31 @@ fn toml_value_to_edit(value: &toml::Value) -> EditValue {
     }
 }
 
-fn remove_key_preserving_header(table: &mut Table, key: &str) {
+struct KeyNeighbors {
+    preceding: Vec<String>,
+    following: Vec<String>,
+}
+
+fn collect_key_neighbors(table: &Table, key: &str) -> KeyNeighbors {
+    let mut preceding = Vec::new();
+    let mut following = Vec::new();
+    let mut seen = false;
+    for (k, _) in table.iter() {
+        if k == key {
+            seen = true;
+        } else if seen {
+            following.push(k.to_owned());
+        } else {
+            preceding.push(k.to_owned());
+        }
+    }
+    KeyNeighbors {
+        preceding,
+        following,
+    }
+}
+
+fn remove_key_preserving_header(table: &mut Table, key: &str, is_root: bool) -> Option<String> {
     let saved_prefix = table
         .key(key)
         .and_then(|k| k.leaf_decor().prefix())
@@ -382,28 +490,107 @@ fn remove_key_preserving_header(table: &mut Table, key: &str) {
         .filter(|prefix| prefix.contains('#'))
         .map(str::to_owned);
 
-    let next_key = saved_prefix.as_ref().and_then(|_| {
-        let mut iter = table.iter().map(|(k, _)| k.to_owned());
-        iter.find(|k| k == key).and_then(|_| iter.next())
-    });
+    let neighbors = saved_prefix
+        .as_ref()
+        .map(|_| collect_key_neighbors(table, key));
 
     table.remove(key);
 
-    let (Some(prefix), Some(successor)) = (saved_prefix, next_key) else {
-        return;
+    let (Some(prefix), Some(neighbors)) = (saved_prefix, neighbors) else {
+        return None;
     };
+    place_removed_comment(table, &neighbors, &prefix, is_root)
+}
 
-    let is_standard_table = matches!(
-        table.get(&successor),
-        Some(Item::Table(child)) if !child.is_dotted() && !child.is_implicit()
-    );
-    if is_standard_table {
-        if let Some(Item::Table(child)) = table.get_mut(&successor) {
-            prepend_decor_prefix(child.decor_mut(), &prefix);
+fn place_removed_comment(
+    table: &mut Table,
+    neighbors: &KeyNeighbors,
+    prefix: &str,
+    is_root: bool,
+) -> Option<String> {
+    for candidate in &neighbors.following {
+        if prepend_prefix_to_item(table, candidate, prefix) {
+            return None;
         }
-    } else if let Some(mut succ_key) = table.key_mut(&successor) {
-        prepend_decor_prefix(succ_key.leaf_decor_mut(), &prefix);
     }
+    if append_comment_to_prev_value(table, &neighbors.preceding, prefix) {
+        return None;
+    }
+    if accepts_trailing_comment(table, is_root) {
+        append_comment_to_decor_suffix(table.decor_mut(), prefix);
+        return None;
+    }
+    Some(prefix.to_owned())
+}
+
+fn accepts_trailing_comment(table: &Table, is_root: bool) -> bool {
+    !is_root && !table.is_implicit() && !table.is_dotted()
+}
+
+fn prepend_prefix_to_item(table: &mut Table, key: &str, prefix: &str) -> bool {
+    if matches!(table.get(key), Some(Item::Value(_))) {
+        return table
+            .key_mut(key)
+            .map(|mut k| prepend_decor_prefix(k.leaf_decor_mut(), prefix))
+            .is_some();
+    }
+    table
+        .get_mut(key)
+        .is_some_and(|item| prepend_prefix_to_non_value(item, prefix))
+}
+
+fn prepend_prefix_to_non_value(item: &mut Item, prefix: &str) -> bool {
+    match item {
+        Item::Table(child) if child.is_dotted() || child.is_implicit() => {
+            prepend_prefix_to_first_rendered_child(child, prefix)
+        }
+        Item::Table(child) => {
+            prepend_decor_prefix(child.decor_mut(), prefix);
+            true
+        }
+        Item::ArrayOfTables(arr) => arr
+            .get_mut(0)
+            .map(|first| prepend_decor_prefix(first.decor_mut(), prefix))
+            .is_some(),
+        Item::Value(_) | Item::None => false,
+    }
+}
+
+fn prepend_prefix_to_first_rendered_child(table: &mut Table, prefix: &str) -> bool {
+    let keys: Vec<String> = table.iter().map(|(k, _)| k.to_owned()).collect();
+    keys.iter()
+        .any(|child_key| prepend_prefix_to_item(table, child_key, prefix))
+}
+
+fn append_comment_to_prev_value(table: &mut Table, preceding: &[String], prefix: &str) -> bool {
+    preceding.iter().rev().any(|key| {
+        table
+            .get_mut(key)
+            .is_some_and(|item| append_comment_to_item_suffix(item, prefix))
+    })
+}
+
+fn append_comment_to_item_suffix(item: &mut Item, prefix: &str) -> bool {
+    match item {
+        Item::Value(value) => {
+            append_comment_to_decor_suffix(value.decor_mut(), prefix);
+            true
+        }
+        Item::Table(child) if child.is_dotted() => {
+            let child_keys: Vec<String> = child.iter().map(|(k, _)| k.to_owned()).collect();
+            append_comment_to_prev_value(child, &child_keys, prefix)
+        }
+        _ => false,
+    }
+}
+
+fn append_comment_to_decor_suffix(decor: &mut Decor, prefix: &str) {
+    let existing = decor.suffix().and_then(|raw| raw.as_str()).unwrap_or("");
+    let trimmed = prefix
+        .strip_suffix("\r\n")
+        .or_else(|| prefix.strip_suffix('\n'))
+        .unwrap_or(prefix);
+    decor.set_suffix(format!("{existing}\n{trimmed}"));
 }
 
 fn prepend_decor_prefix(decor: &mut Decor, prefix: &str) {
