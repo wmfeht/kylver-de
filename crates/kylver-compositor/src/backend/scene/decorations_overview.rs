@@ -282,10 +282,11 @@ impl StageBSceneHost {
         hud_args: (OverviewFilterBarSpec, bool, &mut bool),
     ) {
         let (filter_spec, show_empty, updated) = hud_args;
-        let compiled =
-            state
-                .ssd_engine
-                .compile_overview_filter_bar(&filter_spec, ov.tokens, ov.theme_rev);
+        let compiled = state.ssd_engine.compile_overview_hud(
+            kylver_ssd::OverviewHudSpec::FilterBar(&filter_spec),
+            ov.tokens,
+            ov.theme_rev,
+        );
         let res = self.decoration_host.render_overview_filter_bar(
             ov.ctx,
             compiled.cache_key,
@@ -307,10 +308,11 @@ impl StageBSceneHost {
             workspace: filter_spec.workspace,
             max_width: filter_spec.max_width,
         };
-        let compiled_empty =
-            state
-                .ssd_engine
-                .compile_overview_empty_state(&empty_spec, ov.tokens, ov.theme_rev);
+        let compiled_empty = state.ssd_engine.compile_overview_hud(
+            kylver_ssd::OverviewHudSpec::EmptyState(&empty_spec),
+            ov.tokens,
+            ov.theme_rev,
+        );
         let res_empty = self.decoration_host.render_overview_empty_state(
             ov.ctx,
             compiled_empty.cache_key,
@@ -398,10 +400,11 @@ impl StageBSceneHost {
             revealing: overview.reveal_action,
             max_width: ov.viewport.out_w.saturating_sub(48).max(1),
         };
-        let compiled =
-            state
-                .ssd_engine
-                .compile_overview_target_strip(&spec, ov.tokens, ov.theme_rev);
+        let compiled = state.ssd_engine.compile_overview_hud(
+            kylver_ssd::OverviewHudSpec::TargetStrip(&spec),
+            ov.tokens,
+            ov.theme_rev,
+        );
         let res = self.decoration_host.render_overview_target_strip(
             ov.ctx,
             kylver_gpu::OverviewTextSurface {

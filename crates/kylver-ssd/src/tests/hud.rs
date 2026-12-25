@@ -20,7 +20,7 @@ fn overview_filter_bar_compiles_buckets_width_tints_zero_matches_and_shares_atla
         max_width: 405, // quantizes to 400
     };
 
-    let first = engine.compile_overview_filter_bar(&base_spec, &tokens, 1);
+    let first = engine.compile_overview_hud(OverviewHudSpec::FilterBar(&base_spec), &tokens, 1);
     assert!(
         !first.instances.is_empty(),
         "filter bar must emit Rune instances"
@@ -44,14 +44,15 @@ fn overview_filter_bar_compiles_buckets_width_tints_zero_matches_and_shares_atla
     // Minor width jitter inside the same 16px bucket hits cache cleanly.
     let mut jittered = base_spec.clone();
     jittered.max_width = 415; // still quantizes to 400
-    let second = engine.compile_overview_filter_bar(&jittered, &tokens, 1);
+    let second = engine.compile_overview_hud(OverviewHudSpec::FilterBar(&jittered), &tokens, 1);
     assert_filter_hit(&second, &first);
     assert_eq!(engine.label_compiler.hud_cache_len(), 1);
 
     // Zero matches tints the counter badge with `look.text_danger`.
     let mut zero_match = base_spec.clone();
     zero_match.matched_count = 0;
-    let zero_compiled = engine.compile_overview_filter_bar(&zero_match, &tokens, 1);
+    let zero_compiled =
+        engine.compile_overview_hud(OverviewHudSpec::FilterBar(&zero_match), &tokens, 1);
     assert_ne!(zero_compiled.cache_key, first.cache_key);
     assert_danger_tint(&look, &zero_compiled, &first);
     assert_filter_invalidation(&mut engine, &tokens, &base_spec, &first);
@@ -101,7 +102,7 @@ fn assert_filter_invalidation(
     other_query.query = "firefox".to_owned();
     assert_ne!(
         engine
-            .compile_overview_filter_bar(&other_query, tokens, 1)
+            .compile_overview_hud(OverviewHudSpec::FilterBar(&other_query), tokens, 1)
             .cache_key,
         first.cache_key
     );
@@ -110,7 +111,7 @@ fn assert_filter_invalidation(
     other_total.total_count = 9;
     assert_ne!(
         engine
-            .compile_overview_filter_bar(&other_total, tokens, 1)
+            .compile_overview_hud(OverviewHudSpec::FilterBar(&other_total), tokens, 1)
             .cache_key,
         first.cache_key
     );
@@ -119,12 +120,12 @@ fn assert_filter_invalidation(
     other_ws.workspace = 3;
     assert_ne!(
         engine
-            .compile_overview_filter_bar(&other_ws, tokens, 1)
+            .compile_overview_hud(OverviewHudSpec::FilterBar(&other_ws), tokens, 1)
             .cache_key,
         first.cache_key
     );
 
-    let rev2 = engine.compile_overview_filter_bar(base_spec, tokens, 2);
+    let rev2 = engine.compile_overview_hud(OverviewHudSpec::FilterBar(base_spec), tokens, 2);
     assert_ne!(rev2.cache_key, first.cache_key);
 }
 
@@ -140,7 +141,8 @@ fn assert_long_query(engine: &mut SsdEngine, tokens: &SemanticTokens) {
             workspace: 1,
             max_width: OVERVIEW_FILTER_BAR_MIN_WIDTH,
         };
-    let long_compiled = engine.compile_overview_filter_bar(&long_spec, tokens, 2);
+    let long_compiled =
+        engine.compile_overview_hud(OverviewHudSpec::FilterBar(&long_spec), tokens, 2);
     assert_eq!(long_compiled.width, OVERVIEW_FILTER_BAR_MIN_WIDTH);
     assert_clipped(
         &long_compiled.instances,
@@ -180,15 +182,15 @@ fn assert_filter_bounds() {
 fn assert_hud_eviction(engine: &mut SsdEngine, tokens: &SemanticTokens) {
     // Bounded HUD cache eviction (> 32 distinct HUD entries).
     for i in 0..40_u32 {
-        let _ = engine.compile_overview_filter_bar(
-            &OverviewFilterBarSpec {
+        let _ = engine.compile_overview_hud(
+            OverviewHudSpec::FilterBar(&OverviewFilterBarSpec {
                 query: format!("q{i}"),
                 matched_count: 1,
                 total_count: 5,
                 ghost_count: 0,
                 workspace: 1,
                 max_width: 400,
-            },
+            }),
             tokens,
             2,
         );
@@ -225,7 +227,8 @@ fn overview_empty_state_handles_empty_workspace_vs_no_matches_bounds_and_shared_
         workspace: 3,
         max_width: 350, // quantizes to 344 (280 + 4 * 16)
     };
-    let empty_ws = engine.compile_overview_empty_state(&empty_ws_spec, &tokens, 1);
+    let empty_ws =
+        engine.compile_overview_hud(OverviewHudSpec::EmptyState(&empty_ws_spec), &tokens, 1);
     assert!(!empty_ws.instances.is_empty());
     assert_empty_dimensions(&empty_ws);
     assert_eq!(
@@ -243,7 +246,8 @@ fn overview_empty_state_handles_empty_workspace_vs_no_matches_bounds_and_shared_
         workspace: 3,
         max_width: OVERVIEW_EMPTY_STATE_MIN_WIDTH,
     };
-    let no_match = engine.compile_overview_empty_state(&no_match_spec, &tokens, 1);
+    let no_match =
+        engine.compile_overview_hud(OverviewHudSpec::EmptyState(&no_match_spec), &tokens, 1);
     assert!(!no_match.instances.is_empty());
     assert_eq!(no_match.width, OVERVIEW_EMPTY_STATE_MIN_WIDTH);
     assert_ne!(no_match.cache_key, empty_ws.cache_key);
@@ -294,7 +298,7 @@ fn assert_empty_cache(
     same_bucket.max_width = 359; // still quantizes to 344
     assert_eq!(
         engine
-            .compile_overview_empty_state(&same_bucket, tokens, 1)
+            .compile_overview_hud(OverviewHudSpec::EmptyState(&same_bucket), tokens, 1)
             .cache_key,
         empty_ws.cache_key
     );
@@ -303,14 +307,14 @@ fn assert_empty_cache(
     other_ws.workspace = 4;
     assert_ne!(
         engine
-            .compile_overview_empty_state(&other_ws, tokens, 1)
+            .compile_overview_hud(OverviewHudSpec::EmptyState(&other_ws), tokens, 1)
             .cache_key,
         empty_ws.cache_key
     );
 
     assert_ne!(
         engine
-            .compile_overview_empty_state(empty_ws_spec, tokens, 2)
+            .compile_overview_hud(OverviewHudSpec::EmptyState(empty_ws_spec), tokens, 2)
             .cache_key,
         empty_ws.cache_key
     );
@@ -329,7 +333,7 @@ fn overview_target_strip_compiles_distinct_states_and_quantizes_width() {
         revealing: None,
         max_width: 450,
     };
-    let idle_c = engine.compile_overview_target_strip(&idle, &tokens, 1);
+    let idle_c = engine.compile_overview_hud(OverviewHudSpec::TargetStrip(&idle), &tokens, 1);
     assert!(!idle_c.instances.is_empty());
     assert_eq!(idle_c.height, OVERVIEW_TARGET_STRIP_HEIGHT);
     assert_eq!(idle_c.width, quantize_target_strip_width(450));
@@ -348,8 +352,10 @@ fn overview_target_strip_compiles_distinct_states_and_quantizes_width() {
         revealing: Some(kylver_core::OverviewTargetAction::Stash),
         ..idle.clone()
     };
-    let close_c = engine.compile_overview_target_strip(&reveal_close, &tokens, 1);
-    let stash_c = engine.compile_overview_target_strip(&reveal_stash, &tokens, 1);
+    let close_c =
+        engine.compile_overview_hud(OverviewHudSpec::TargetStrip(&reveal_close), &tokens, 1);
+    let stash_c =
+        engine.compile_overview_hud(OverviewHudSpec::TargetStrip(&reveal_stash), &tokens, 1);
     assert_ne!(idle_c.cache_key, close_c.cache_key);
     assert_ne!(close_c.cache_key, stash_c.cache_key);
     assert_eq!(

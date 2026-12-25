@@ -102,6 +102,12 @@ pub use tab_strip::{
     TAB_TOTAL_PROPORTION, compile_tab_indicator, hit_test_tab_segment,
 };
 
+pub enum OverviewHudSpec<'a> {
+    FilterBar(&'a OverviewFilterBarSpec),
+    EmptyState(&'a OverviewEmptyStateSpec),
+    TargetStrip(&'a OverviewTargetStripSpec),
+}
+
 /// Stateful compositor-side SSD engine coordinating token look caching, per-window decoration
 /// interpolation, Rune decoration compilation, overview label pills, and Niri-style tab strip
 /// indicators.
@@ -276,49 +282,25 @@ impl SsdEngine {
         )
     }
 
-    /// Compiles the in-compositor overview live-filter bar pill into Rune GPU instances backed by
-    /// this engine's shared CPU-rasterized glyph [`Atlas`].
     #[must_use]
-    pub fn compile_overview_filter_bar(
+    pub fn compile_overview_hud(
         &mut self,
-        spec: &OverviewFilterBarSpec,
+        spec: OverviewHudSpec<'_>,
         tokens: &SemanticTokens,
         theme_revision: u64,
     ) -> CompiledOverviewHud {
         self.compile_themed(
             spec,
             (tokens, theme_revision),
-            label::LabelCompiler::compile_overview_filter_bar,
-        )
-    }
-
-    /// Compiles the centered in-compositor overview empty-state pill into Rune GPU instances
-    /// backed by this engine's shared CPU-rasterized glyph [`Atlas`].
-    #[must_use]
-    pub fn compile_overview_empty_state(
-        &mut self,
-        spec: &OverviewEmptyStateSpec,
-        tokens: &SemanticTokens,
-        theme_revision: u64,
-    ) -> CompiledOverviewHud {
-        self.compile_themed(
-            spec,
-            (tokens, theme_revision),
-            label::LabelCompiler::compile_overview_empty_state,
-        )
-    }
-
-    #[must_use]
-    pub fn compile_overview_target_strip(
-        &mut self,
-        spec: &OverviewTargetStripSpec,
-        tokens: &SemanticTokens,
-        theme_revision: u64,
-    ) -> CompiledOverviewHud {
-        self.compile_themed(
-            spec,
-            (tokens, theme_revision),
-            label::LabelCompiler::compile_overview_target_strip,
+            |compiler, hud, look, rev| match hud {
+                OverviewHudSpec::FilterBar(s) => compiler.compile_overview_filter_bar(s, look, rev),
+                OverviewHudSpec::EmptyState(s) => {
+                    compiler.compile_overview_empty_state(s, look, rev)
+                }
+                OverviewHudSpec::TargetStrip(s) => {
+                    compiler.compile_overview_target_strip(s, look, rev)
+                }
+            },
         )
     }
 
