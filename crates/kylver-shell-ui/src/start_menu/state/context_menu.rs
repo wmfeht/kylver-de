@@ -25,6 +25,13 @@ impl ContextMenuState {
 }
 
 impl StartMenuState {
+    #[must_use]
+    pub fn has_valid_context_menu(&self) -> bool {
+        self.context_menu
+            .as_ref()
+            .is_some_and(|ctx| self.is_context_menu_valid(ctx))
+    }
+
     /// Returns `true` when `ctx` still refers to a valid, matching item in the current state.
     #[must_use]
     pub fn is_context_menu_valid(&self, ctx: &ContextMenuState) -> bool {
@@ -97,7 +104,7 @@ impl StartMenuState {
         if let Some(ctx) = &self.context_menu
             && !self.is_context_menu_valid(ctx)
         {
-            self.context_menu = None;
+            self.clear_context_menu_raw();
         }
     }
 
@@ -115,7 +122,7 @@ impl StartMenuState {
 
     fn finish_pin_change(&mut self, changed: bool, action: ShellAction) -> bool {
         if changed {
-            self.context_menu = None;
+            self.clear_context_menu_raw();
             let saved = self.capture_selections();
             self.rebuild_and_restore(saved);
             self.queue_action(action);

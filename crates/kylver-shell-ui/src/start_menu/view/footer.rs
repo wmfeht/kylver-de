@@ -19,6 +19,9 @@ const OMACAST_FOOTER_ACTION_SIZE: f32 = 28.0;
 fn default_footer_legend(state: &StartMenuState) -> String {
     let verb = state.selected_footer_verb();
     let verb = verb.as_deref().unwrap_or("Open");
+    if state.is_nested_view() {
+        return format!("↑↓ Navigate · ↵ {verb} · Bksp Back · Alt+Home Home · Esc Close");
+    }
     match state.pinned_shortcut_range() {
         Some(range) => {
             let noun = if range.count == 1 { "Pin" } else { "Pins" };
@@ -78,7 +81,7 @@ fn search_legend(state: &StartMenuState) -> String {
     }
     match state.selected_footer_verb() {
         Some(verb) => format!("↵ {verb} · Esc Clear"),
-        None => default_footer_legend(state),
+        None => "↑↓ Navigate · Esc Clear".to_owned(),
     }
 }
 
@@ -91,6 +94,9 @@ fn calculator_legend(action_kind: &LauncherActionKind) -> String {
 }
 
 fn footer_legend(state: &StartMenuState) -> String {
+    if state.has_valid_context_menu() {
+        return "↑↓ Navigate · ↵ Select · Esc Close menu".to_owned();
+    }
     if let Some(hint) = &state.status_hint {
         return hint.clone();
     }
@@ -109,6 +115,9 @@ fn footer_legend(state: &StartMenuState) -> String {
     }
     if state.is_searching() {
         return search_legend(state);
+    }
+    if !state.query.text.is_empty() {
+        return "Esc Clear".to_owned();
     }
     default_footer_legend(state)
 }

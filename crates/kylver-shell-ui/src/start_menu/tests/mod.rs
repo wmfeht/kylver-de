@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 mod action_verbs;
+mod back_and_hints;
 mod calculator;
 mod clipboard_copy;
 mod context_menu;

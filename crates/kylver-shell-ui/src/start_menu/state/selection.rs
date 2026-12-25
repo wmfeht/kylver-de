@@ -19,13 +19,27 @@ pub(super) enum Pane {
     Search,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PaneScrollRestore {
+    pub(super) pane: Pane,
+    pub(super) scroll_y: f32,
+    pub(super) item_moved: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct SelectionKey {
-    provider_id: String,
-    item_id: String,
+pub(super) struct SelectionKey {
+    pub(super) provider_id: String,
+    pub(super) item_id: String,
 }
 
 impl SelectionKey {
+    pub(super) fn menu_tree(item_id: &str) -> Self {
+        Self {
+            provider_id: MENU_TREE_PROVIDER_ID.to_owned(),
+            item_id: item_id.to_owned(),
+        }
+    }
+
     fn from_display_row(row: &DisplayRow) -> Self {
         Self {
             provider_id: row.provider_id.clone(),
@@ -148,6 +162,10 @@ impl StartMenuState {
         }
     }
 
+    pub(super) fn pane_selection_ref(&self, pane: Pane) -> usize {
+        self.selection_ref(pane)
+    }
+
     fn selection_ref(&self, pane: Pane) -> usize {
         match pane {
             Pane::Menu => self.tree_selected,
@@ -157,7 +175,7 @@ impl StartMenuState {
         }
     }
 
-    fn selection(&mut self, pane: Pane) -> &mut usize {
+    pub(super) fn selection(&mut self, pane: Pane) -> &mut usize {
         match pane {
             Pane::Menu => &mut self.tree_selected,
             Pane::Pinned => &mut self.pinned_selected,
@@ -242,7 +260,11 @@ impl StartMenuState {
         self.search_selected = idx;
     }
 
-    fn pane_entry_identity(&self, pane: Pane, idx: usize) -> Option<(SelectionKey, String)> {
+    pub(super) fn pane_entry_identity(
+        &self,
+        pane: Pane,
+        idx: usize,
+    ) -> Option<(SelectionKey, String)> {
         match pane {
             Pane::Menu => self
                 .tree_rows
@@ -265,7 +287,7 @@ impl StartMenuState {
         }
     }
 
-    fn find_pane_key(&self, pane: Pane, key: &SelectionKey) -> Option<usize> {
+    pub(super) fn find_pane_key(&self, pane: Pane, key: &SelectionKey) -> Option<usize> {
         match pane {
             Pane::Menu => self
                 .tree_rows
@@ -514,7 +536,45 @@ impl StartMenuState {
         }
     }
 
-    fn scroll_pane_selection(&self, pane: Pane, tx: &mut Tx) {
+    pub(super) fn find_pane_item_id(&self, pane: Pane, item_id: &str) -> Option<usize> {
+        match pane {
+            Pane::Menu => self.tree_rows.iter().position(|row| row.item_id == item_id),
+            Pane::Pinned => self
+                .pinned_tiles
+                .iter()
+                .position(|tile| tile.item_id == item_id),
+            Pane::Browse => self
+                .browse_rows
+                .iter()
+                .position(|row| row.item_id == item_id),
+            Pane::Search => self
+                .search_rows
+                .iter()
+                .position(|entry| entry.row.item_id == item_id),
+        }
+    }
+
+    pub(super) fn pane_scroll_offset(&self, pane: Pane) -> f32 {
+        let raw = match pane {
+            Pane::Menu => self.menu_bar.pos().offset[1],
+            Pane::Pinned => self.pinned_bar.pos().offset[1],
+            Pane::Browse | Pane::Search => self.list_bar.pos().offset[1],
+        };
+        finite_scroll_offset(raw)
+    }
+
+    pub(super) fn restore_pane_scroll(&self, target: PaneScrollRestore, tx: &mut Tx) {
+        if target.item_moved {
+            self.scroll_pane_selection(target.pane, tx);
+        } else {
+            tx.scroll_to_y(
+                viewport_key_for_pane(target.pane),
+                finite_scroll_offset(target.scroll_y),
+            );
+        }
+    }
+
+    pub(super) fn scroll_pane_selection(&self, pane: Pane, tx: &mut Tx) {
         match pane {
             Pane::Menu => self.scroll_menu_selection(tx),
             Pane::Pinned => self.scroll_pin_selection(tx),
@@ -538,6 +598,18 @@ impl StartMenuState {
             tx.scroll_into_view_in(PINNED_VIEWPORT_KEY, pinned_tile_key(&tile.item_id));
         }
     }
+}
+
+pub(super) const fn viewport_key_for_pane(pane: Pane) -> &'static str {
+    match pane {
+        Pane::Menu => MENU_VIEWPORT_KEY,
+        Pane::Pinned => PINNED_VIEWPORT_KEY,
+        Pane::Browse | Pane::Search => LIST_VIEWPORT_KEY,
+    }
+}
+
+pub(super) const fn finite_scroll_offset(y: f32) -> f32 {
+    if y.is_finite() && y > 0.0 { y } else { 0.0 }
 }
 
 fn wrap_step(current: usize, len: usize, delta: isize) -> usize {

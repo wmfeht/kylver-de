@@ -5,7 +5,7 @@ use kylver_kit::look::KylverLook;
 use rune::{Cursor, El, KeyEvent, TextStyle, Tx, row, text, text_input};
 
 use super::{RenderMode, control_surface_fill, muted_pill_fill, radius_px, scaled_font};
-use crate::start_menu::state::{QUERY_FIELD_KEY, StartMenuState, ViewMode};
+use crate::start_menu::state::{QUERY_FIELD_KEY, StartMenuState};
 
 fn command_mode_pill(look: &KylverLook) -> El {
     let kit = &look.kit;
@@ -91,6 +91,7 @@ fn home_button(look: &KylverLook) -> El {
         .key("startmenu-home-btn")
         .role("button")
         .label("Back to Home")
+        .help("Back to Home (Alt+Home)")
         .px(8.0)
         .py(3.0)
         .gap(4.0)
@@ -111,9 +112,9 @@ fn home_button(look: &KylverLook) -> El {
 
 fn query_controls(state: &StartMenuState, look: &KylverLook, command_mode: bool) -> Option<El> {
     let has_query = !state.query.text.is_empty();
-    let is_browse = !matches!(state.mode, ViewMode::Home);
+    let show_home = state.is_nested_view();
 
-    match (has_query, is_browse) {
+    match (has_query, show_home) {
         (true, _) if command_mode => Some(
             row()
                 .gap(6.0)
