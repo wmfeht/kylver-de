@@ -64,21 +64,35 @@ fn start_broker(demo: &mut Inspection, dir: &Path, target: Target) -> Process {
             "--demo-window-inspection"
         }
     };
-    let mut broker = Process(
-        Command::new(binary)
-            .arg(mode)
-            .env("XDG_RUNTIME_DIR", dir)
-            .env("KYLVER_SOCKET", control)
-            .spawn()
-            .expect("broker"),
-    );
+    let mut command = Command::new(binary);
+    command
+        .arg(mode)
+        .env("XDG_RUNTIME_DIR", dir)
+        .env("KYLVER_SOCKET", control);
     let deadline = Instant::now() + TIMEOUT;
+    let mut broker = Process(spawn_retrying_busy(&mut command, deadline));
     while !dir.join("kylver-broker.sock").exists() {
         assert!(broker.0.try_wait().expect("broker status").is_none());
         assert!(Instant::now() < deadline, "broker startup");
         thread::sleep(Duration::from_millis(5));
     }
     broker
+}
+
+// Parallel tests may fork while fs::copy still holds the writable fd, causing transient ETXTBSY.
+fn spawn_retrying_busy(command: &mut Command, deadline: Instant) -> Child {
+    loop {
+        match command.spawn() {
+            Ok(child) => return child,
+            Err(err)
+                if err.kind() == std::io::ErrorKind::ExecutableFileBusy
+                    && Instant::now() < deadline =>
+            {
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(err) => panic!("broker: {err:?}"),
+        }
+    }
 }
 
 struct Cli {

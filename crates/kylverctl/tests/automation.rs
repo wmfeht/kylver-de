@@ -51,6 +51,22 @@ fn reply(socket: &mut BufReader<UnixStream>, reply: Value) {
     writeln!(socket.get_mut(), "{reply}").expect("reply");
 }
 
+fn run_stdio(socket: &Path, input: &[u8]) -> std::process::Output {
+    let mut child = command(socket)
+        .args(["drive", "--stdio"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("start");
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(input)
+        .expect("send");
+    child.wait_with_output().expect("wait")
+}
+
 fn closed(socket: &mut BufReader<UnixStream>) {
     assert_eq!(socket.read(&mut [0; 1]).expect("EOF"), 0);
 }
@@ -108,19 +124,7 @@ fn rejects_incompatible_versions_and_overflow_before_delivery() {
         ),
     ] {
         let (dir, server) = broker(closed);
-        let mut child = command(&dir.path().join("broker.sock"))
-            .args(["drive", "--stdio"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .expect("start");
-        child
-            .stdin
-            .take()
-            .expect("stdin")
-            .write_all(&frame)
-            .expect("send");
-        let out = child.wait_with_output().expect("wait");
+        let out = run_stdio(&dir.path().join("broker.sock"), &frame);
         assert!(!out.status.success());
         assert_eq!(line(&mut &out.stdout[..])["error"]["code"], code);
         server.join().expect("server");
@@ -175,11 +179,22 @@ fn no_replay_or_reconnect_on_broker_loss() {
         .expect("action");
     assert!(!out.status.success());
     let failure: Value = serde_json::from_slice(&out.stdout).expect("one reply");
-    assert_eq!(failure["error"]["code"], "unavailable");
-    assert_eq!(failure["status"], "unknown");
-    assert_eq!(failure["id"], 2);
-    assert_eq!(failure["request_id"], "one-shot");
-    assert!(failure.get("delivered").is_none());
+    assert_eq!(
+        (
+            failure["error"]["code"].as_str(),
+            failure["status"].as_str(),
+            failure["id"].as_i64(),
+            failure["request_id"].as_str(),
+            failure.get("delivered").is_none(),
+        ),
+        (
+            Some("unavailable"),
+            Some("unknown"),
+            Some(2),
+            Some("one-shot"),
+            true
+        )
+    );
     server.join().expect("server");
 }
 
@@ -195,33 +210,33 @@ fn stdio_broker_loss_reports_unknown_and_stops_before_queued_action() {
             .expect("disconnect");
         closed(socket);
     });
-    let mut child = command(&dir.path().join("broker.sock"))
-        .args(["drive", "--stdio"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .expect("start");
-    child
-        .stdin
-        .take()
-        .expect("stdin")
-        .write_all(
-            br#"{"id":1,"op":"hello","version":1}
+    let out = run_stdio(
+        &dir.path().join("broker.sock"),
+        br#"{"id":1,"op":"hello","version":1}
 {"id":7,"op":"ui.act","request_id":"mute-1","ref":"d1","action":"set_muted","value":true}
 {"id":8,"op":"ui.act","request_id":"mute-2","ref":"d1","action":"set_muted","value":false}
 "#,
-        )
-        .expect("send");
-    let out = child.wait_with_output().expect("wait");
+    );
     assert!(!out.status.success());
     let mut frames = out.stdout.as_slice();
     assert_eq!(line(&mut frames), hello());
     let failure = line(&mut frames);
-    assert_eq!(failure["error"]["code"], "unavailable");
-    assert_eq!(failure["status"], "unknown");
-    assert_eq!(failure["id"], 7);
-    assert_eq!(failure["request_id"], "mute-1");
-    assert!(frames.is_empty());
+    assert_eq!(
+        (
+            failure["error"]["code"].as_str(),
+            failure["status"].as_str(),
+            failure["id"].as_i64(),
+            failure["request_id"].as_str(),
+            frames.is_empty(),
+        ),
+        (
+            Some("unavailable"),
+            Some("unknown"),
+            Some(7),
+            Some("mute-1"),
+            true
+        )
+    );
     server.join().expect("server");
 }
 
@@ -244,10 +259,15 @@ fn rejected_before_transmission_has_no_uncertain_outcome() {
         .expect("action");
     assert!(!out.status.success());
     let failure: Value = serde_json::from_slice(&out.stdout).expect("one reply");
-    assert_eq!(failure["error"]["code"], "frame_too_large");
-    assert_eq!(failure["request_id"], "m1");
-    assert_eq!(failure["delivered"], false);
-    assert!(failure.get("status").is_none());
+    assert_eq!(
+        (
+            failure["error"]["code"].as_str(),
+            failure["request_id"].as_str(),
+            failure["delivered"].as_bool(),
+            failure.get("status").is_none(),
+        ),
+        (Some("frame_too_large"), Some("m1"), Some(false), true)
+    );
     server.join().expect("server");
 }
 
@@ -264,10 +284,20 @@ fn one_shot_rejects_an_unbound_mutation_before_delivery() {
         .expect("action");
     assert!(!out.status.success());
     let failure: Value = serde_json::from_slice(&out.stdout).expect("one reply");
-    assert_eq!(failure["error"]["code"], "invalid_argument");
-    assert_eq!(failure["request_id"], "one-shot");
-    assert_eq!(failure["delivered"], false);
-    assert!(failure.get("status").is_none());
+    assert_eq!(
+        (
+            failure["error"]["code"].as_str(),
+            failure["request_id"].as_str(),
+            failure["delivered"].as_bool(),
+            failure.get("status").is_none(),
+        ),
+        (
+            Some("invalid_argument"),
+            Some("one-shot"),
+            Some(false),
+            true
+        )
+    );
     server.join().expect("server");
 }
 
@@ -283,45 +313,54 @@ fn stdio_validates_the_negotiated_contract_and_recovers() {
         reply(socket, json!({"id":5,"ok":true}));
         closed(socket);
     });
-    let mut child = command(&dir.path().join("broker.sock"))
-        .args(["drive", "--stdio"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .expect("start");
-    child
-        .stdin
-        .take()
-        .expect("stdin")
-        .write_all(
-            br#"{"id":1,"op":"hello","version":1}
+    let out = run_stdio(
+        &dir.path().join("broker.sock"),
+        br#"{"id":1,"op":"hello","version":1}
 {"id":2,"op":"ui.act","action":"click","request_id":"missing-target"}
 {"id":3,"op":"ui.find","within":{"surface":"bar"},"key":"private-key"}
 {"id":4,"op":"desktop.snapshot","require_strength":"committed"}
 {"id":{"secret":"canary"},"op":"ui.act","request_id":"canary\n"}
 {"id":5,"op":"desktop.snapshot","require_strength":"accepted"}
 "#,
-        )
-        .expect("requests");
-    let out = child.wait_with_output().expect("wait");
+    );
     assert!(out.status.success(), "{out:?}");
     let mut frames = out.stdout.as_slice();
     assert_eq!(line(&mut frames), hello());
     let action = line(&mut frames);
-    assert_eq!(action["error"]["code"], "invalid_argument");
-    assert_eq!(action["request_id"], "missing-target");
-    assert_eq!(action["delivered"], false);
-    assert!(action.get("status").is_none());
+    assert_eq!(
+        (
+            action["error"]["code"].as_str(),
+            action["request_id"].as_str(),
+            action["delivered"].as_bool(),
+            action.get("status").is_none()
+        ),
+        (
+            Some("invalid_argument"),
+            Some("missing-target"),
+            Some(false),
+            true
+        )
+    );
     for id in [3, 4] {
         let failure = line(&mut frames);
-        assert_eq!(failure["id"], id);
-        assert_eq!(failure["error"]["code"], "unsupported");
-        assert!(!failure.to_string().contains("private-key"));
+        assert_eq!(
+            (
+                failure["id"].as_i64(),
+                failure["error"]["code"].as_str(),
+                failure.to_string().contains("private-key")
+            ),
+            (Some(id), Some("unsupported"), false)
+        );
     }
     let rejected = line(&mut frames);
-    assert!(rejected["id"].is_null());
-    assert_eq!(rejected["error"]["code"], "invalid_argument");
-    assert!(!rejected.to_string().contains("canary"));
+    assert_eq!(
+        (
+            rejected["id"].is_null(),
+            rejected["error"]["code"].as_str(),
+            rejected.to_string().contains("canary")
+        ),
+        (true, Some("invalid_argument"), false)
+    );
     assert_eq!(line(&mut frames), json!({"id":5,"ok":true}));
     assert!(frames.is_empty());
     server.join().expect("server");
@@ -380,15 +419,17 @@ fn doctor_reports_scoped_coverage_and_omits_free_form_extras() {
         .expect("doctor");
     assert!(!out.status.success());
     let report: Value = serde_json::from_slice(&out.stdout).expect("report");
-    assert_eq!(report["overall"], "warn");
-    assert_eq!(report["checks"].as_array().expect("checks").len(), 6);
-    assert_eq!(report["automation"]["compositor_ready"], false);
-    assert_eq!(report["automation"]["windows"][2]["coverage"], "ambiguous");
-    assert!(!report.to_string().contains("canary"));
-    assert!(
-        report
-            .to_string()
-            .contains("--force-renderer-accessibility")
+    let rendered = report.to_string();
+    assert_eq!(
+        (
+            report["overall"].as_str(),
+            report["checks"].as_array().expect("checks").len(),
+            report["automation"]["compositor_ready"].as_bool(),
+            report["automation"]["windows"][2]["coverage"].as_str(),
+            rendered.contains("canary"),
+            rendered.contains("--force-renderer-accessibility"),
+        ),
+        (Some("warn"), 6, Some(false), Some("ambiguous"), false, true,)
     );
     server.join().expect("server");
 }
@@ -469,23 +510,16 @@ fn mismatched_reply_id_is_fatal() {
     server.join().expect("server");
 }
 
-#[test]
-fn sandbox_launcher_mounts_only_the_reserved_endpoint() {
-    if !Path::new("/usr/bin/bwrap").exists() || !Path::new("/usr/bin/python3").exists() {
-        return;
-    }
-    let (dir, server) = broker(|owner| {
-        assert_eq!(line(owner), json!({"op":"sandbox.open","version":1,"id":1}));
-        let session = "agent01234567890123456789";
-        reply(
-            owner,
-            json!({"version":1,"ok":true,"id":1,"session":session}),
-        );
-        closed(owner);
-    });
-    let runtime = dir.path();
-    let endpoint = runtime.join("kylver-agent/agent01234567890123456789");
+struct SandboxFixture {
+    _wayland: UnixListener,
+    _bus: UnixListener,
+    _control: UnixListener,
+    session: UnixListener,
+}
+
+fn setup_sandbox_fixture(runtime: &Path) -> SandboxFixture {
     use std::os::unix::fs::DirBuilderExt;
+    let endpoint = runtime.join("kylver-agent/agent01234567890123456789");
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -495,11 +529,15 @@ fn sandbox_launcher_mounts_only_the_reserved_endpoint() {
     let session = UnixListener::bind(&path).expect("reserved endpoint");
     set_permissions(&path, Permissions::from_mode(0o600)).expect("private socket");
     std::fs::write(runtime.join("canary"), "private").expect("home canary");
-    let _wayland = UnixListener::bind(runtime.join("wayland")).expect("wayland");
-    let _bus = UnixListener::bind(runtime.join("bus")).expect("bus");
-    let _control = UnixListener::bind(runtime.join("control")).expect("control");
+    SandboxFixture {
+        _wayland: UnixListener::bind(runtime.join("wayland")).expect("wayland"),
+        _bus: UnixListener::bind(runtime.join("bus")).expect("bus"),
+        _control: UnixListener::bind(runtime.join("control")).expect("control"),
+        session,
+    }
+}
 
-    let script = r#"
+const SANDBOX_PROBE_SCRIPT: &str = r#"
 import os, socket, sys
 for key in ['HOME','KYLVER_SOCKET','WAYLAND_DISPLAY','DBUS_SESSION_BUS_ADDRESS','XDG_RUNTIME_DIR','DISPLAY']:
     assert key not in os.environ, key
@@ -526,6 +564,23 @@ client = socket.socket(socket.AF_UNIX)
 client.connect(os.environ['KYLVER_BROKER_SOCKET'])
 client.sendall(b'private channel')
 "#;
+
+#[test]
+fn sandbox_launcher_mounts_only_the_reserved_endpoint() {
+    if !Path::new("/usr/bin/bwrap").exists() || !Path::new("/usr/bin/python3").exists() {
+        return;
+    }
+    let (dir, server) = broker(|owner| {
+        assert_eq!(line(owner), json!({"op":"sandbox.open","version":1,"id":1}));
+        let session = "agent01234567890123456789";
+        reply(
+            owner,
+            json!({"version":1,"ok":true,"id":1,"session":session}),
+        );
+        closed(owner);
+    });
+    let runtime = dir.path();
+    let fixture = setup_sandbox_fixture(runtime);
     let inherit = r#"
 import os, sys
 canary = os.open(os.path.join(os.environ['HOME'], 'canary'), os.O_RDONLY)
@@ -544,18 +599,108 @@ os.execv(sys.argv[1], sys.argv[1:])
         )
         .env("KYLVER_SOCKET", runtime.join("control"))
         .env("DISPLAY", ":42")
-        .args(["drive", "--sandbox", "--", "/usr/bin/python3", "-c", script])
+        .args([
+            "drive",
+            "--sandbox",
+            "--",
+            "/usr/bin/python3",
+            "-c",
+            SANDBOX_PROBE_SCRIPT,
+        ])
         .arg(runtime)
         .arg("--socket")
         .output()
         .expect("launch");
     assert!(result.status.success(), "{result:?}");
     server.join().expect("server");
-    session.set_nonblocking(true).expect("nonblocking");
-    let (mut peer, _) = session.accept().expect("client");
+    fixture.session.set_nonblocking(true).expect("nonblocking");
+    let (mut peer, _) = fixture.session.accept().expect("client");
     let mut bytes = String::new();
     peer.read_to_string(&mut bytes).expect("message");
     assert_eq!(bytes, "private channel");
+}
+
+fn bwrap_kylverctl_stdio(socket: &Path) -> std::process::Child {
+    let args = [
+        "--unshare-all",
+        "--unshare-user",
+        "--disable-userns",
+        "--die-with-parent",
+        "--new-session",
+        "--clearenv",
+        "--ro-bind",
+        "/usr",
+        "/usr",
+        "--symlink",
+        "usr/lib",
+        "/lib",
+        "--symlink",
+        "usr/lib64",
+        "/lib64",
+        "--symlink",
+        "usr/bin",
+        "/bin",
+        "--dev",
+        "/dev",
+        "--proc",
+        "/proc",
+        "--tmpfs",
+        "/tmp",
+        "--perms",
+        "0700",
+        "--dir",
+        "/run/kylver",
+        "--ro-bind",
+    ];
+    Command::new("/usr/bin/bwrap")
+        .env_clear()
+        .args(args)
+        .arg(socket)
+        .arg("/run/kylver/broker.sock")
+        .arg("--ro-bind")
+        .arg(env!("CARGO_BIN_EXE_kylverctl"))
+        .arg("/usr/bin/kylverctl")
+        .args([
+            "--setenv",
+            "KYLVER_BROKER_SOCKET",
+            "/run/kylver/broker.sock",
+        ])
+        .args(["--", "/usr/bin/kylverctl", "drive", "--stdio"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn sandboxed kylverctl")
+}
+
+#[test]
+fn nested_kylverctl_stdio_succeeds_across_pid_namespace() {
+    if !Path::new("/usr/bin/bwrap").exists() {
+        return;
+    }
+    let (dir, server) = broker(|socket| {
+        assert_eq!(line(socket), json!({"id":1,"op":"hello","version":1}));
+        let mut welcome = hello();
+        welcome["isolation"] = json!("sandboxed");
+        welcome["granted"] = json!([]);
+        reply(socket, welcome);
+        closed(socket);
+    });
+    let mut child = bwrap_kylverctl_stdio(&dir.path().join("broker.sock"));
+    let req = json!({"id":1,"op":"hello","version":1});
+    writeln!(child.stdin.take().expect("stdin"), "{req}").expect("write hello");
+    let out = child.wait_with_output().expect("wait");
+    assert!(out.status.success(), "{out:?}");
+    let welcome = line(&mut &out.stdout[..]);
+    assert_eq!(
+        (
+            welcome["ok"].as_bool(),
+            welcome["isolation"].as_str(),
+            &welcome["granted"]
+        ),
+        (Some(true), Some("sandboxed"), &json!([]))
+    );
+    server.join().expect("server");
 }
 
 #[test]
@@ -614,15 +759,16 @@ fn doctor_distinguishes_a_listening_fixture_from_live_coverage() {
         server.join().expect("no second message");
         assert!(out.status.success(), "{out:?}");
         let report: Value = serde_json::from_slice(&out.stdout).expect("report");
-        assert_eq!(report["overall"], "pass");
-        assert_eq!(report["checks"][0]["id"], "automation.fixture");
-        assert!(
-            report["checks"][0]["summary"]
-                .as_str()
-                .expect("summary")
-                .contains(mode)
+        let summary = report["checks"][0]["summary"].as_str().expect("summary");
+        assert_eq!(
+            (
+                report["overall"].as_str(),
+                report["checks"][0]["id"].as_str(),
+                summary.contains(mode),
+                report.get("automation").is_none(),
+            ),
+            (Some("pass"), Some("automation.fixture"), true, true)
         );
-        assert!(report.get("automation").is_none());
     }
 }
 
@@ -796,27 +942,16 @@ fn stdio_preserves_additive_fields_error_envelopes_and_recovers_from_non_fatal_e
         );
         closed(socket);
     });
-    let mut child = command(&dir.path().join("broker.sock"))
-        .args(["drive", "--stdio"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .expect("spawn");
-    child
-        .stdin
-        .take()
-        .expect("stdin")
-        .write_all(
-            br#"{"id":1,"op":"hello","version":1}
+    let out = run_stdio(
+        &dir.path().join("broker.sock"),
+        br#"{"id":1,"op":"hello","version":1}
 {"id":2,"op":"ui.screenshot","annotate":null}
 {"id":2,"op":"ui.screenshot"}
 {"id":3,"op":"ui.act","request_id":"a1","ref":"b1","action":"click"}
 {"id":4,"op":"desktop.snapshot"}
 {"id":5,"op":"ui.wait","until":{"settled":true}}
 "#,
-        )
-        .expect("send");
-    let out = child.wait_with_output().expect("wait");
+    );
     assert!(!out.status.success());
     assert_stdio_compat_replies(&out.stdout);
     server.join().expect("server");
@@ -879,18 +1014,12 @@ fn stdio_and_one_shot_enforce_exact_request_and_reply_frame_limits() {
     let mut max_req = base_req;
     max_req["name"] = json!("n".repeat(req_cap));
 
-    let mut child = command(&dir.path().join("broker.sock"))
-        .args(["drive", "--stdio"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .expect("spawn");
-    let mut stdin = child.stdin.take().expect("stdin");
-    writeln!(stdin, "{}", json!({"id":1,"op":"hello","version":1})).expect("hello");
-    writeln!(stdin, "{max_req}").expect("max request");
-    writeln!(stdin, "{}", json!({"id":3,"op":"desktop.snapshot"})).expect("oversized reply");
-    drop(stdin);
-    let out = child.wait_with_output().expect("wait");
+    let payload = format!(
+        "{}\n{max_req}\n{}\n",
+        json!({"id":1,"op":"hello","version":1}),
+        json!({"id":3,"op":"desktop.snapshot"})
+    );
+    let out = run_stdio(&dir.path().join("broker.sock"), payload.as_bytes());
     assert!(!out.status.success());
     let mut frames = out.stdout.as_slice();
     assert_eq!(line(&mut frames), hello());

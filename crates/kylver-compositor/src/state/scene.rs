@@ -18,7 +18,7 @@ pub(super) fn scaled_outer_rect(pose: &WindowPose) -> Rect {
     Rect::new(x, y, width, height)
 }
 
-pub(super) fn logical_bounds(pose: &WindowPose) -> [i32; 4] {
+pub(crate) fn logical_bounds(pose: &WindowPose) -> [i32; 4] {
     let rect = scaled_outer_rect(pose);
     [
         rect.x.round() as i32,

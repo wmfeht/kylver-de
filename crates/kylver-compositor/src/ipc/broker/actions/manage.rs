@@ -39,6 +39,7 @@ pub(in crate::ipc::broker) enum WindowManageRequest {
     },
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::ipc::broker) enum SessionPowerAction {
     QuitSession,
@@ -71,13 +72,16 @@ pub(in crate::ipc::broker) enum DesktopManageRequest {
     OverviewMoveSelection {
         direction: Direction,
     },
+    #[cfg(test)]
     OverviewConfirmPull,
     LauncherOpen,
     LauncherClose,
     LauncherToggle,
+    #[cfg(test)]
     SessionPower(SessionPowerAction),
 }
 
+#[cfg(test)]
 pub(in crate::ipc::broker) fn is_session_power_action(raw: &str) -> bool {
     let normalized = raw
         .trim()
@@ -403,6 +407,7 @@ fn execute_overview(state: &mut KylverState, request: DesktopManageRequest) -> A
             state.dispatch(Action::OverviewMoveSelection(overview_direction(direction)));
             Ok(overview_reply(state))
         }
+        #[cfg(test)]
         DesktopManageRequest::OverviewConfirmPull => {
             require_overview_active(state)?;
             state.dispatch(Action::CloseOverview {
@@ -497,6 +502,7 @@ pub(in crate::ipc::broker) fn execute_desktop_manage(
     grant: &DesktopManageGrant,
     request: DesktopManageRequest,
 ) -> ActionResult {
+    #[cfg(test)]
     if let DesktopManageRequest::SessionPower(action) = request {
         return Err(ActionError::new(
             ErrorCode::Denied,
@@ -520,9 +526,10 @@ pub(in crate::ipc::broker) fn execute_desktop_manage(
             dm_set_layout(state, grant, output, layout)
         }
         DesktopManageRequest::CycleLayout { output } => dm_cycle_layout(state, grant, output),
-        DesktopManageRequest::LauncherOpen => execute_launcher(state, "open"),
+        DesktopManageRequest::LauncherOpen => execute_launcher(state, "show"),
         DesktopManageRequest::LauncherClose => execute_launcher(state, "close"),
         DesktopManageRequest::LauncherToggle => execute_launcher(state, "toggle"),
+        #[cfg(test)]
         DesktopManageRequest::SessionPower(action) => Err(ActionError::new(
             ErrorCode::Denied,
             format!("session power action {action:?} is forbidden"),

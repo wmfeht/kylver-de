@@ -48,6 +48,7 @@ mod completions;
 mod frozen;
 mod hdr_png;
 mod headless;
+mod live;
 mod lock_abort;
 mod paths;
 mod recording;
@@ -62,6 +63,7 @@ pub use frozen::FrozenCapturePhase;
 #[cfg(test)]
 pub(crate) use headless::{is_headless_placeholder_rgba, synthetic_capture_origin};
 pub(crate) use headless::{reject_headless_placeholder_evidence, synthetic_rgba_frame};
+pub(crate) use live::{LiveCaptureOutcome, PendingLiveCapture, validate_live_capture_crop};
 use recording::{CaptureEnvironment, RecordingRequest};
 pub use region::resolve_target_region;
 pub(crate) use region::{
@@ -183,6 +185,7 @@ pub struct CaptureManager {
     next_recording_session_id: u64,
     screencopy_frames: HashMap<ScreencopyFrameId, ScreencopyFrameSpec>,
     pending_screenshots: Vec<PendingScreenshot>,
+    pending_live_captures: Vec<PendingLiveCapture>,
     active_recording: Option<ActiveRecording>,
     pending_async_recording_sessions: VecDeque<u64>,
     async_tx: mpsc::Sender<AsyncCaptureCompletion>,
@@ -217,6 +220,7 @@ impl CaptureManager {
             next_recording_session_id: 1,
             screencopy_frames: HashMap::new(),
             pending_screenshots: Vec::new(),
+            pending_live_captures: Vec::new(),
             active_recording: None,
             pending_async_recording_sessions: VecDeque::new(),
             async_tx,
@@ -233,6 +237,20 @@ impl CaptureManager {
             recording_output_is_hdr: false,
             recording_target_output_id: None,
             recording_mastering_nits: (1000.0, 0.0, 400.0),
+        }
+    }
+
+    pub(crate) fn queue_live_capture(&mut self, request: PendingLiveCapture) {
+        self.pending_live_captures.push(request);
+    }
+
+    pub(crate) fn fail_pending_live_captures(
+        &mut self,
+        code: kylver_protocol::automation::ErrorCode,
+        message: &str,
+    ) {
+        for req in std::mem::take(&mut self.pending_live_captures) {
+            req.fail(code, message);
         }
     }
 

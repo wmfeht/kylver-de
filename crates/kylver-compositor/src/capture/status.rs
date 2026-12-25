@@ -40,6 +40,7 @@ impl CaptureManager {
     #[must_use]
     pub fn has_pending_one_shot(&self) -> bool {
         !self.pending_screenshots.is_empty()
+            || !self.pending_live_captures.is_empty()
             || self.has_pending_freeze()
             || self.frozen_release_requested
             || self

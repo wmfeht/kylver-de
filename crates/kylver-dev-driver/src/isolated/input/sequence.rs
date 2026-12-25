@@ -310,6 +310,7 @@ pub(super) fn build_steps(events: &[Event], route: InputRoute) -> Result<Vec<Seq
     Ok(builder.steps)
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct TargetSpec {
     pub(super) window: u64,
     pub(super) revision: u64,

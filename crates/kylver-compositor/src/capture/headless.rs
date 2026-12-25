@@ -81,6 +81,10 @@ impl CaptureManager {
             let frame = synthetic_capture(req.region);
             req.encode(frame, self.async_tx.clone());
         }
+        self.fail_pending_live_captures(
+            kylver_protocol::automation::ErrorCode::Blocked,
+            "headless backend has no real pixel readback",
+        );
         self.for_each_ready_frame(
             |_| true,
             |spec, buffer| spec.fulfill_headless(buffer, outputs),

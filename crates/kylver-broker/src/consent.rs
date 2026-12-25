@@ -4,6 +4,7 @@
 mod client;
 #[cfg(debug_assertions)]
 mod demo;
+pub mod live;
 #[cfg(debug_assertions)]
 pub mod panel;
 #[cfg(debug_assertions)]
@@ -192,30 +193,34 @@ impl Channel<'_> {
     }
 }
 
-async fn authenticated<T>(
+struct AuthTarget<'a> {
     address: Address,
-    socket: &UnixStream,
-    expected: &Path,
+    socket: &'a UnixStream,
+    expected: &'a Path,
     deadline: Instant,
+}
+
+async fn authenticated<T>(
+    target: AuthTarget<'_>,
     request: impl AsyncFnOnce(&Channel<'_>) -> Option<T>,
 ) -> Option<T> {
-    if !matches!(address.transport(), Transport::Unix(_)) {
+    if !matches!(target.address.transport(), Transport::Unix(_)) {
         return None;
     }
-    let client = Peer::client(socket)?;
-    let connection = Builder::address(address).ok()?.build().await.ok()?;
+    let client = Peer::client(target.socket)?;
+    let connection = Builder::address(target.address).ok()?.build().await.ok()?;
     let bus = DBusProxy::new(&connection).await.ok()?;
     let mut changes = bus
         .receive_name_owner_changed_with_args(&[(0, NAME)])
         .await
         .ok()?;
-    let shell = Shell::resolve(&bus, expected).await?;
+    let shell = Shell::resolve(&bus, target.expected).await?;
     let channel = Channel {
-        socket,
+        socket: target.socket,
         client,
         shell,
         bus,
-        deadline,
+        deadline: target.deadline,
     };
     tokio::select! {
         biased;
@@ -232,7 +237,13 @@ async fn bounded(
     deadline: Instant,
 ) -> bool {
     let deadline = deadline.min(Instant::now() + PROMPT_LIMIT);
-    let request = authenticated(address, socket, expected, deadline, async |channel| {
+    let target = AuthTarget {
+        address,
+        socket,
+        expected,
+        deadline,
+    };
+    let request = authenticated(target, async |channel| {
         channel
             .prompt("RequestAudioInspection")
             .await?

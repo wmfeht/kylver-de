@@ -19,6 +19,7 @@ pub(super) fn fixture(
         dismiss: Arc::new(|_| {}),
         active: AtomicU64::new(0),
         revocations: Arc::new(AtomicU64::new(0)),
+        live_tickets: Arc::default(),
         #[cfg(debug_assertions)]
         tickets: audio::Tickets::default(),
     };
@@ -98,6 +99,10 @@ fn agent_consent_exports_ticket_methods_only_in_debug_builds() {
     let mut xml = String::new();
     service.introspect_to_writer(&mut xml, 0);
     assert!(xml.contains("RequestAudioInspection"));
+    assert!(xml.contains("RequestLiveSession"));
+    assert!(xml.contains("InspectDefaultAudio"));
+    assert!(xml.contains("SetDefaultAudioMuted"));
+    assert!(xml.contains("RevokeLiveSession"));
     assert_eq!(xml.contains("BeginAudioInspection"), cfg!(debug_assertions));
     assert_eq!(xml.contains("ReadAudioInspection"), cfg!(debug_assertions));
 }
@@ -115,7 +120,13 @@ fn agent_consent_panel_requires_a_named_connection_and_live_caller_before_approv
             socket: socket.try_clone().expect("socket"),
             deadline,
         };
-        ConsentPrompt::new("test".to_owned(), Some(Arc::new(panel)))
+        ConsentPrompt::new(
+            "test".to_owned(),
+            ConsentPurpose::StatusBar {
+                output: "DP-1".to_owned(),
+            },
+            Some(Arc::new(panel)),
+        )
     };
     let (expired, mut decision) = make_prompt(Instant::now());
     assert!(!expired.current());

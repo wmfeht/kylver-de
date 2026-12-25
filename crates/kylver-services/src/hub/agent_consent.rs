@@ -2,6 +2,7 @@
 
 #[cfg(debug_assertions)]
 mod audio;
+mod live;
 mod peer;
 
 use kylver_protocol::ipc::broker::scene::PANEL_PROMPT_SECONDS;
@@ -41,6 +42,11 @@ impl PanelClient {
 #[derive(Clone, Debug)]
 pub enum ConsentPurpose {
     Audio,
+    LiveSession {
+        isolation: String,
+        capabilities: Vec<String>,
+        duration_s: u64,
+    },
     StatusBar {
         output: String,
     },
@@ -69,7 +75,7 @@ pub enum ConsentPurpose {
 impl ConsentPurpose {
     pub const fn prompt_timeout(&self) -> Duration {
         match self {
-            Self::Audio => TTL,
+            Self::Audio | Self::LiveSession { .. } => TTL,
             Self::StatusBar { .. } => PANEL_TTL,
             #[cfg(debug_assertions)]
             Self::FocusedWindow { .. }
@@ -84,6 +90,7 @@ impl ConsentPurpose {
 #[derive(Debug)]
 pub struct ConsentPrompt {
     panel: Option<Arc<PanelClient>>,
+    purpose: ConsentPurpose,
     id: u64,
     caller: String,
     decision: oneshot::Sender<bool>,
@@ -93,7 +100,14 @@ pub struct ConsentPrompt {
 
 impl ConsentPrompt {
     pub fn channel(caller: String) -> (Self, oneshot::Receiver<bool>) {
-        Self::new(caller, None)
+        Self::with_purpose(caller, ConsentPurpose::Audio)
+    }
+
+    pub fn with_purpose(
+        caller: String,
+        purpose: ConsentPurpose,
+    ) -> (Self, oneshot::Receiver<bool>) {
+        Self::new(caller, purpose, None)
     }
 
     #[cfg(debug_assertions)]
@@ -166,34 +180,35 @@ impl ConsentPrompt {
         output: &str,
         purpose: impl FnOnce(String) -> ConsentPurpose,
     ) -> Option<(Self, oneshot::Receiver<bool>)> {
-        if !(1..=32).contains(&output.len())
-            || !output.as_bytes()[0].is_ascii_alphanumeric()
-            || !output
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
-        {
+        if !is_valid_output(output) {
             return None;
         }
         socket.local_addr().ok()?.as_pathname()?;
         let peer = Peer::client(socket)?;
         let caller = peer.label()?;
+        let purpose_value = purpose(output.to_owned());
         let panel = PanelClient {
-            purpose: purpose(output.to_owned()),
+            purpose: purpose_value.clone(),
             socket: socket.try_clone().ok()?,
             peer,
             deadline: Instant::now() + PANEL_TTL,
         };
-        let (prompt, receiver) = Self::new(caller, Some(Arc::new(panel)));
+        let (prompt, receiver) = Self::new(caller, purpose_value, Some(Arc::new(panel)));
         prompt.current().then_some((prompt, receiver))
     }
 
-    fn new(caller: String, panel: Option<Arc<PanelClient>>) -> (Self, oneshot::Receiver<bool>) {
+    fn new(
+        caller: String,
+        purpose: ConsentPurpose,
+        panel: Option<Arc<PanelClient>>,
+    ) -> (Self, oneshot::Receiver<bool>) {
         let (decision, receiver) = oneshot::channel();
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         (
             Self {
                 id,
                 panel,
+                purpose,
                 caller,
                 decision,
                 #[cfg(debug_assertions)]
@@ -212,7 +227,7 @@ impl ConsentPrompt {
     pub fn purpose(&self) -> ConsentPurpose {
         match &self.panel {
             Some(panel) => panel.purpose.clone(),
-            None => ConsentPurpose::Audio,
+            None => self.purpose.clone(),
         }
     }
 
@@ -247,8 +262,17 @@ struct AgentConsentService {
     dismiss: Dismiss,
     active: AtomicU64,
     revocations: Arc<AtomicU64>,
+    live_tickets: Arc<live::LiveTickets>,
     #[cfg(debug_assertions)]
     tickets: audio::Tickets,
+}
+
+fn is_valid_output(output: &str) -> bool {
+    (1..=32).contains(&output.len())
+        && output.as_bytes()[0].is_ascii_alphanumeric()
+        && output
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
 }
 
 fn blocked(snapshot: &ShellSnapshot) -> bool {
@@ -297,7 +321,6 @@ impl Caller {
 struct Pending<'a> {
     service: &'a AgentConsentService,
     id: u64,
-    #[cfg(debug_assertions)]
     epoch: u64,
 }
 
@@ -308,6 +331,12 @@ impl Drop for Pending<'_> {
     }
 }
 
+struct PromptRequest {
+    caller: String,
+    purpose: ConsentPurpose,
+    ttl: Duration,
+}
+
 impl AgentConsentService {
     fn ready(&self) -> bool {
         self.hub.upgrade().is_some_and(|hub| {
@@ -315,22 +344,46 @@ impl AgentConsentService {
         })
     }
 
-    async fn ask(&self, caller: String, valid: impl Fn() -> bool, ttl: Duration) -> bool {
-        self.prompt(caller, valid, ttl).await.is_some()
-    }
-
+    #[cfg(debug_assertions)]
     async fn prompt(
         &self,
         caller: String,
         valid: impl Fn() -> bool,
         ttl: Duration,
     ) -> Option<Pending<'_>> {
+        self.prompt_with_purpose(
+            PromptRequest {
+                caller,
+                purpose: ConsentPurpose::Audio,
+                ttl,
+            },
+            valid,
+        )
+        .await
+    }
+
+    async fn ask(&self, caller: String, valid: impl Fn() -> bool, ttl: Duration) -> bool {
+        self.prompt_with_purpose(
+            PromptRequest {
+                caller,
+                purpose: ConsentPurpose::Audio,
+                ttl,
+            },
+            valid,
+        )
+        .await
+        .is_some()
+    }
+
+    async fn prompt_with_purpose(
+        &self,
+        request: PromptRequest,
+        valid: impl Fn() -> bool,
+    ) -> Option<Pending<'_>> {
         let initial = self.revocations.load(Ordering::Acquire);
         let safe =
             || self.ready() && valid() && self.revocations.load(Ordering::Acquire) == initial;
-        let (prompt, mut decision) = ConsentPrompt::channel(caller);
-        #[cfg(debug_assertions)]
-        let prompt = prompt.track_audio_denial();
+        let (prompt, decision) = build_prompt(request.caller, request.purpose);
         #[cfg(debug_assertions)]
         let explicit_denial = prompt.explicit_denial.clone();
         let id = prompt.id;
@@ -345,34 +398,55 @@ impl AgentConsentService {
         let guard = Pending {
             service: self,
             id,
-            #[cfg(debug_assertions)]
             epoch: initial,
         };
         #[cfg(debug_assertions)]
         self.tickets.replace_prompt(id);
-        let end = tokio::time::Instant::now() + ttl;
+        let end = tokio::time::Instant::now() + request.ttl;
         if !(self.open)(prompt) {
             return None;
         }
-        while safe() && tokio::time::Instant::now() < end {
-            tokio::select! {
-                result = &mut decision => {
-                    let answer = result.ok()?;
-                    if !safe() || tokio::time::Instant::now() >= end {
-                        return None;
-                    }
-                    #[cfg(debug_assertions)]
-                    if !answer && explicit_denial.is_some_and(|d| d.load(Ordering::Acquire)) {
-                        eprintln!("Audio demo denied by user");
-                    }
-                    return answer.then_some(guard);
-                },
-                () = tokio::time::sleep(Duration::from_millis(100)) => {},
-                () = tokio::time::sleep_until(end) => break,
-            }
+        let answer = await_decision(decision, &safe, end).await?;
+        #[cfg(debug_assertions)]
+        if !answer && explicit_denial.is_some_and(|d| d.load(Ordering::Acquire)) {
+            eprintln!("Audio demo denied by user");
         }
-        None
+        answer.then_some(guard)
     }
+}
+
+fn build_prompt(
+    caller: String,
+    purpose: ConsentPurpose,
+) -> (ConsentPrompt, oneshot::Receiver<bool>) {
+    #[cfg(debug_assertions)]
+    let is_audio = matches!(purpose, ConsentPurpose::Audio);
+    let (prompt, decision) = ConsentPrompt::with_purpose(caller, purpose);
+    #[cfg(debug_assertions)]
+    let prompt = if is_audio {
+        prompt.track_audio_denial()
+    } else {
+        prompt
+    };
+    (prompt, decision)
+}
+
+async fn await_decision(
+    mut decision: oneshot::Receiver<bool>,
+    safe: &impl Fn() -> bool,
+    end: tokio::time::Instant,
+) -> Option<bool> {
+    while safe() && tokio::time::Instant::now() < end {
+        tokio::select! {
+            result = &mut decision => {
+                let answer = result.ok()?;
+                return (safe() && tokio::time::Instant::now() < end).then_some(answer);
+            },
+            () = tokio::time::sleep(Duration::from_millis(100)) => {},
+            () = tokio::time::sleep_until(end) => break,
+        }
+    }
+    None
 }
 
 // zbus still advertises methods hidden individually with cfg.
@@ -387,6 +461,64 @@ impl AgentConsentService {
     ) -> fdo::Result<bool> {
         let (label, caller) = Caller::authenticate(conn, &header, client_socket).await?;
         Ok(self.ask(label, || caller.current(), TTL).await)
+    }
+
+    async fn request_live_session(
+        &self,
+        #[zbus(connection)] conn: &Connection,
+        #[zbus(header)] header: Header<'_>,
+        request: (zbus::zvariant::OwnedFd, String, Vec<String>, u64),
+    ) -> fdo::Result<(bool, String)> {
+        let (client_socket, isolation, capabilities, duration_s) = request;
+        self.request_live_session_impl(
+            conn,
+            &header,
+            live::LiveSessionArgs {
+                client_socket,
+                isolation,
+                capabilities,
+                duration_s,
+            },
+        )
+        .await
+    }
+
+    async fn inspect_default_audio(
+        &self,
+        #[zbus(connection)] conn: &Connection,
+        #[zbus(header)] header: Header<'_>,
+        ticket: String,
+    ) -> fdo::Result<(bool, bool, u32, String, String)> {
+        self.inspect_default_audio_impl(conn, &header, ticket).await
+    }
+
+    async fn set_default_audio_muted(
+        &self,
+        #[zbus(connection)] conn: &Connection,
+        #[zbus(header)] header: Header<'_>,
+        request: (String, String, bool, bool),
+    ) -> fdo::Result<(bool, bool, u32, String)> {
+        let (ticket, device_id, muted, still_default) = request;
+        self.set_default_audio_muted_impl(
+            conn,
+            &header,
+            live::MuteAudioArgs {
+                ticket,
+                device_id,
+                muted,
+                still_default,
+            },
+        )
+        .await
+    }
+
+    async fn revoke_live_session(
+        &self,
+        #[zbus(connection)] conn: &Connection,
+        #[zbus(header)] header: Header<'_>,
+        ticket: String,
+    ) -> fdo::Result<()> {
+        self.revoke_live_session_impl(conn, &header, ticket).await
     }
 }
 
@@ -408,12 +540,15 @@ impl ServiceHub {
         }
         let dismiss: Dismiss = Arc::new(dismiss);
         let revocations = Arc::new(AtomicU64::new(0));
+        let live_tickets = Arc::new(live::LiveTickets::default());
+        let tickets_for_lock = Arc::clone(&live_tickets);
         let service = AgentConsentService {
             revocations: Arc::clone(&revocations),
             hub: Arc::downgrade(&self.inner),
             open: Box::new(open),
             dismiss: Arc::clone(&dismiss),
             active: AtomicU64::new(0),
+            live_tickets,
             #[cfg(debug_assertions)]
             tickets: audio::Tickets::default(),
         };
@@ -427,6 +562,7 @@ impl ServiceHub {
             move |snap| {
                 if blocked(snap) {
                     revocations.fetch_add(1, Ordering::Release);
+                    tickets_for_lock.revoke_all();
                     dismiss(None);
                 }
             },
