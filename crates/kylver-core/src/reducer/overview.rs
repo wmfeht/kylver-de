@@ -73,6 +73,7 @@ fn reset_overview_state_fields(state: &mut CompositorState) {
     state.overview.cards.clear();
     state.overview.manual_pan = false;
     state.overview.manual_scroll = false;
+    state.overview.reveal_action = None;
     state.overview.preferred_col = None;
     state.overview.camera_x = 0.0;
     state.overview.camera_y = 0.0;
@@ -136,6 +137,7 @@ fn open_overview_internal(ctx: &mut ReduceCtx<'_, '_>) {
     ctx.state.overview.hovered_item = None;
     ctx.state.overview.manual_pan = false;
     ctx.state.overview.manual_scroll = false;
+    ctx.state.overview.reveal_action = None;
     ctx.state.overview.preferred_col = None;
     ctx.state.overview.camera_x = 0.0;
     ctx.state.overview.camera_y = 0.0;
@@ -553,6 +555,9 @@ fn apply_overview_filter_for_sections(
         .filter(|item| ranked.contains(item))
         .cloned();
 
+    if state.overview.selected_item != next_selected {
+        state.overview.reveal_action = None;
+    }
     state.overview.filtered_items = ranked;
     state.overview.selected_item = next_selected;
     state.overview.hovered_item = next_hovered;

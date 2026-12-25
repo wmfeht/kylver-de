@@ -127,7 +127,10 @@ pub const fn quantize_empty_state_width(max_width: u32) -> u32 {
     )
 }
 
-const fn quantize_width_in_range(max_width: u32, bounds: std::ops::RangeInclusive<u32>) -> u32 {
+pub(crate) const fn quantize_width_in_range(
+    max_width: u32,
+    bounds: std::ops::RangeInclusive<u32>,
+) -> u32 {
     let min_width = *bounds.start();
     let max_bound = *bounds.end();
     let clamped = if max_width < min_width {
@@ -380,12 +383,12 @@ fn empty_state_line(label: String, style: TextStyle, color: rune::Color) -> El {
     )
 }
 
-struct Fnv1a {
+pub(crate) struct Fnv1a {
     state: u64,
 }
 
 impl Fnv1a {
-    fn new(domain: &[u8]) -> Self {
+    pub(crate) fn new(domain: &[u8]) -> Self {
         let mut h = Self {
             state: 0xcbf2_9ce4_8422_2325,
         };
@@ -393,27 +396,27 @@ impl Fnv1a {
         h
     }
 
-    fn mix_bytes(&mut self, bytes: &[u8]) {
+    pub(crate) fn mix_bytes(&mut self, bytes: &[u8]) {
         for &b in bytes {
             self.state ^= u64::from(b);
             self.state = self.state.wrapping_mul(0x0100_0000_01b3);
         }
     }
 
-    fn mix_u32(&mut self, v: u32) {
+    pub(crate) fn mix_u32(&mut self, v: u32) {
         self.mix_bytes(&v.to_le_bytes());
     }
 
-    fn mix_u64(&mut self, v: u64) {
+    pub(crate) fn mix_u64(&mut self, v: u64) {
         self.mix_bytes(&v.to_le_bytes());
     }
 
-    fn mix_str(&mut self, s: &str) {
+    pub(crate) fn mix_str(&mut self, s: &str) {
         self.mix_u64(s.len() as u64);
         self.mix_bytes(s.as_bytes());
     }
 
-    const fn finish(self) -> u64 {
+    pub(crate) const fn finish(self) -> u64 {
         self.state
     }
 }

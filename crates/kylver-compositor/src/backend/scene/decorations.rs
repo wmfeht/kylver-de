@@ -209,6 +209,11 @@ fn build_decoration_sync_key(
         overview_active: viewport.active,
         overview_selected_hash: hash_overview_item(overview.selected_item.as_ref()),
         overview_hovered_hash: hash_overview_item(overview.hovered_item.as_ref()),
+        overview_reveal_action: match overview.reveal_action {
+            None => 0,
+            Some(kylver_core::OverviewTargetAction::Close) => 1,
+            Some(kylver_core::OverviewTargetAction::Stash) => 2,
+        },
         overview_workspace: overview.workspace,
         overview_origin_workspace: overview.origin_workspace.max(1),
         overview_filter_hash: fnv1a_hash_str(&overview.filter_query),
@@ -507,6 +512,9 @@ fn is_stale_decoration_surface(
             .is_some_and(|(id, _, _, _, _)| id == surf_id),
         DecorationSurfaceId::OverviewEmptyState => !host
             .overview_empty_state
+            .is_some_and(|(id, _, _, _, _)| id == surf_id),
+        DecorationSurfaceId::OverviewTargetStrip => !host
+            .overview_target_strip
             .is_some_and(|(id, _, _, _, _)| id == surf_id),
         DecorationSurfaceId::OverviewSectionHeader(key) => {
             !overview_active || !keep.sections.contains(&key)

@@ -17,17 +17,16 @@ fn assert_launch_badges(engine: &mut SsdEngine, tokens: &SemanticTokens, look: &
     // Filter bar with > 0 ghost apps uses accent styling ("Launch · N") both when 0 windows
     // matched AND when weak window matches coexist (matched_count > 0 && ghost_count > 0).
     let mut filter = |matched_count, ghost_count| {
-        engine.compile_overview_filter_bar(
-            &OverviewFilterBarSpec {
+        engine.compile_overview_hud(
+            OverviewHudSpec::FilterBar(&OverviewFilterBarSpec {
                 query: "gimp".to_owned(),
                 matched_count,
                 total_count: 5,
                 ghost_count,
                 workspace: 1,
                 max_width: 400,
-            },
-            tokens,
-            1,
+            }),
+            ThemeRef::new(tokens, 1),
         )
     };
     let ghost_only_bar = filter(0, 2);

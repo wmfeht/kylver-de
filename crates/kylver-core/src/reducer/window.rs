@@ -152,6 +152,7 @@ fn remove_window_from_overview(ctx: &mut ReduceCtx<'_, '_>, id: WindowId) {
             let len = ctx.state.overview.filtered_items.len();
             ctx.state.overview.selected_item =
                 (len > 0).then(|| ctx.state.overview.filtered_items[pos.min(len - 1)].clone());
+            ctx.state.overview.reveal_action = None;
         }
     }
     if ctx.state.overview.hovered_item.as_ref() == Some(&removed_item) {

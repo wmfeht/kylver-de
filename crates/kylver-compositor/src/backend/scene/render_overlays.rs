@@ -22,8 +22,9 @@ use super::{
     output_viewport::OutputSceneViewport,
     quads::{clip_rect_with_uv, push_surface_tree_items_with_hdr, screen_pose},
     types::{
-        OVERVIEW_FILTER_BAR_TOP_MARGIN, OVERVIEW_SCRIM_COLOR, OverviewCardRenderPlan,
-        OverviewSectionRenderPlan, SyncedSurfaceBuffers, VISUAL_BELL_FLASH_MAX_ALPHA,
+        OVERVIEW_FILTER_BAR_TOP_MARGIN, OVERVIEW_SCRIM_COLOR, OVERVIEW_TARGET_STRIP_BOTTOM_MARGIN,
+        OverviewCardRenderPlan, OverviewSectionRenderPlan, SyncedSurfaceBuffers,
+        VISUAL_BELL_FLASH_MAX_ALPHA,
     },
     window_layout::OrderedVisibleWindow,
 };
@@ -37,6 +38,7 @@ pub(super) struct OverviewEmitCtx<'a> {
     pub(super) card_plans: &'a [OverviewCardRenderPlan],
     pub(super) filter_bar: Option<(DecorationSurfaceId, u32, u32, u32, u32)>,
     pub(super) empty_state: Option<(DecorationSurfaceId, u32, u32, u32, u32)>,
+    pub(super) target_strip: Option<(DecorationSurfaceId, u32, u32, u32, u32)>,
     pub(super) overview_active: bool,
     pub(super) isolating_window: bool,
     pub(super) has_filter_bar: bool,
@@ -329,6 +331,22 @@ fn emit_overview_empty_state_hud(items: &mut Vec<SceneItem<'_>>, ctx: &OverviewE
     push_overview_deco_quad(items, ctx, ctx.empty_state, (empty_rect, 1.0, None));
 }
 
+fn emit_overview_target_strip_hud(items: &mut Vec<SceneItem<'_>>, ctx: &OverviewEmitCtx<'_>) {
+    let Some((_, strip_w, strip_h, _, _)) = ctx.target_strip else {
+        return;
+    };
+    let sw = strip_w.max(1) as f32;
+    let sh = strip_h.max(1) as f32;
+    let [src_logical_w, src_logical_h] = ctx.viewport.src_logical_size;
+    let strip_rect = Rect::new(
+        (src_logical_w - sw) * 0.5,
+        (src_logical_h - sh - OVERVIEW_TARGET_STRIP_BOTTOM_MARGIN as f32).max(ctx.avail_top),
+        sw,
+        sh,
+    );
+    push_overview_deco_quad(items, ctx, ctx.target_strip, (strip_rect, 1.0, None));
+}
+
 /// Emits Layer 3e-3 visual bell pulse flash and Layer 3f top-layer overview HUD pills.
 pub(super) fn emit_bell_and_overview_huds(
     items: &mut Vec<SceneItem<'_>>,
@@ -336,12 +354,14 @@ pub(super) fn emit_bell_and_overview_huds(
 ) {
     emit_visual_bell_flash(items, ctx);
 
-    let show_huds = ctx.overview_active && !ctx.isolating_window && ctx.has_filter_bar;
-    if !show_huds {
+    if !ctx.overview_active || ctx.isolating_window {
         return;
     }
-    emit_overview_filter_bar_hud(items, ctx);
-    emit_overview_empty_state_hud(items, ctx);
+    if ctx.has_filter_bar {
+        emit_overview_filter_bar_hud(items, ctx);
+        emit_overview_empty_state_hud(items, ctx);
+    }
+    emit_overview_target_strip_hud(items, ctx);
 }
 
 /// Emits Layer 8.5 IME candidate popups above Overlay panels.

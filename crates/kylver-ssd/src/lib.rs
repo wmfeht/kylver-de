@@ -29,6 +29,7 @@ pub mod overview_card;
 pub mod overview_filter;
 pub mod overview_ghost;
 pub mod overview_section;
+pub mod overview_target;
 pub mod policy;
 pub mod renderer;
 pub mod resolve;
@@ -87,6 +88,11 @@ pub use overview_section::{
     overview_empty_workspace_hint_cache_key, overview_section_header_cache_key,
     quantize_section_header_width,
 };
+pub use overview_target::{
+    OVERVIEW_TARGET_STRIP_HEIGHT, OVERVIEW_TARGET_STRIP_MAX_WIDTH, OVERVIEW_TARGET_STRIP_MIN_WIDTH,
+    OverviewTargetStripSpec, overview_target_strip_cache_key, quantize_target_strip_width,
+    target_strip_action_label, target_strip_display_title,
+};
 pub use resolve::{
     BleedInsets, ResolvedBorderLayer, ResolvedBorderPaint, ResolvedDecoration, ResolvedGlowLayer,
     ResolvedGradientStop, ResolvedShadowLayer, resolve_color, resolve_spec,
@@ -95,6 +101,25 @@ pub use tab_strip::{
     CompiledTabIndicator, TAB_BAR_THICKNESS_PX, TAB_EDGE_OFFSET_PX, TAB_SEGMENT_GAP_PX,
     TAB_TOTAL_PROPORTION, compile_tab_indicator, hit_test_tab_segment,
 };
+
+#[derive(Clone, Copy)]
+pub struct ThemeRef<'a> {
+    pub tokens: &'a SemanticTokens,
+    pub revision: u64,
+}
+
+impl<'a> ThemeRef<'a> {
+    #[must_use]
+    pub const fn new(tokens: &'a SemanticTokens, revision: u64) -> Self {
+        Self { tokens, revision }
+    }
+}
+
+pub enum OverviewHudSpec<'a> {
+    FilterBar(&'a OverviewFilterBarSpec),
+    EmptyState(&'a OverviewEmptyStateSpec),
+    TargetStrip(&'a OverviewTargetStripSpec),
+}
 
 /// Stateful compositor-side SSD engine coordinating token look caching, per-window decoration
 /// interpolation, Rune decoration compilation, overview label pills, and Niri-style tab strip
@@ -247,11 +272,11 @@ impl SsdEngine {
     fn compile_themed<S, T>(
         &mut self,
         spec: S,
-        (tokens, revision): (&SemanticTokens, u64),
+        theme: ThemeRef<'_>,
         compile: impl FnOnce(&mut label::LabelCompiler, S, &KylverLook, u64) -> T,
     ) -> T {
-        self.sync_theme(tokens, revision);
-        compile(&mut self.label_compiler, spec, &self.look, revision)
+        self.sync_theme(theme.tokens, theme.revision);
+        compile(&mut self.label_compiler, spec, &self.look, theme.revision)
     }
 
     /// Compiles an overview window label pill into Rune GPU instances backed by this engine's
@@ -265,41 +290,22 @@ impl SsdEngine {
     ) -> CompiledWindowLabel {
         self.compile_themed(
             spec,
-            (tokens, theme_revision),
+            ThemeRef::new(tokens, theme_revision),
             label::LabelCompiler::compile,
         )
     }
 
-    /// Compiles the in-compositor overview live-filter bar pill into Rune GPU instances backed by
-    /// this engine's shared CPU-rasterized glyph [`Atlas`].
     #[must_use]
-    pub fn compile_overview_filter_bar(
+    pub fn compile_overview_hud(
         &mut self,
-        spec: &OverviewFilterBarSpec,
-        tokens: &SemanticTokens,
-        theme_revision: u64,
+        spec: OverviewHudSpec<'_>,
+        theme: ThemeRef<'_>,
     ) -> CompiledOverviewHud {
-        self.compile_themed(
-            spec,
-            (tokens, theme_revision),
-            label::LabelCompiler::compile_overview_filter_bar,
-        )
-    }
-
-    /// Compiles the centered in-compositor overview empty-state pill into Rune GPU instances
-    /// backed by this engine's shared CPU-rasterized glyph [`Atlas`].
-    #[must_use]
-    pub fn compile_overview_empty_state(
-        &mut self,
-        spec: &OverviewEmptyStateSpec,
-        tokens: &SemanticTokens,
-        theme_revision: u64,
-    ) -> CompiledOverviewHud {
-        self.compile_themed(
-            spec,
-            (tokens, theme_revision),
-            label::LabelCompiler::compile_overview_empty_state,
-        )
+        self.compile_themed(spec, theme, |compiler, hud, look, rev| match hud {
+            OverviewHudSpec::FilterBar(s) => compiler.compile_overview_filter_bar(s, look, rev),
+            OverviewHudSpec::EmptyState(s) => compiler.compile_overview_empty_state(s, look, rev),
+            OverviewHudSpec::TargetStrip(s) => compiler.compile_overview_target_strip(s, look, rev),
+        })
     }
 
     /// Compiles an overview section divider header (`WORKSPACE 1`, `WORKSPACE 2 · DP-2`, `STASH`)
@@ -308,12 +314,11 @@ impl SsdEngine {
     pub fn compile_overview_section_header(
         &mut self,
         spec: &OverviewSectionHeaderSpec,
-        tokens: &SemanticTokens,
-        theme_revision: u64,
+        theme: ThemeRef<'_>,
     ) -> CompiledOverviewSectionHeader {
         self.compile_themed(
             spec,
-            (tokens, theme_revision),
+            theme,
             label::LabelCompiler::compile_overview_section_header,
         )
     }
@@ -324,12 +329,11 @@ impl SsdEngine {
     pub fn compile_overview_empty_workspace_hint(
         &mut self,
         width: u32,
-        tokens: &SemanticTokens,
-        theme_revision: u64,
+        theme: ThemeRef<'_>,
     ) -> CompiledOverviewSectionHeader {
         self.compile_themed(
             width,
-            (tokens, theme_revision),
+            theme,
             label::LabelCompiler::compile_overview_empty_workspace_hint,
         )
     }
@@ -340,12 +344,11 @@ impl SsdEngine {
     pub fn compile_overview_card_frame(
         &mut self,
         spec: &OverviewCardFrameSpec,
-        tokens: &SemanticTokens,
-        theme_revision: u64,
+        theme: ThemeRef<'_>,
     ) -> CompiledOverviewCardFrame {
         self.compile_themed(
             spec,
-            (tokens, theme_revision),
+            theme,
             label::LabelCompiler::compile_overview_card_frame,
         )
     }
@@ -356,12 +359,11 @@ impl SsdEngine {
     pub fn compile_overview_ghost_card(
         &mut self,
         spec: &OverviewGhostCardSpec,
-        tokens: &SemanticTokens,
-        theme_revision: u64,
+        theme: ThemeRef<'_>,
     ) -> CompiledOverviewGhostCard {
         self.compile_themed(
             spec,
-            (tokens, theme_revision),
+            theme,
             label::LabelCompiler::compile_overview_ghost_card,
         )
     }

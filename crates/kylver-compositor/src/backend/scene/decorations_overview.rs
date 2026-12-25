@@ -14,7 +14,7 @@ use kylver_gpu::{
 };
 use kylver_ssd::{
     DEFAULT_LABEL_HEIGHT, OverviewEmptyStateSpec, OverviewFilterBarSpec, OverviewGhostCardSpec,
-    OverviewSectionHeaderSpec, SsdEngine, WindowLabelSpec,
+    OverviewSectionHeaderSpec, OverviewTargetStripSpec, SsdEngine, ThemeRef, WindowLabelSpec,
 };
 use kylver_tokens::SemanticTokens;
 use tracing::warn;
@@ -106,8 +106,8 @@ impl StageBSceneHost {
                 accent,
                 is_empty_placeholder: sec.is_empty_placeholder,
             };
-            let compiled =
-                ssd_engine.compile_overview_section_header(&spec, ov.tokens, ov.theme_rev);
+            let compiled = ssd_engine
+                .compile_overview_section_header(&spec, ThemeRef::new(ov.tokens, ov.theme_rev));
             keep_section_keys.insert(compiled.cache_key);
             let res = self.decoration_host.render_overview_section_header(
                 ov.ctx,
@@ -127,8 +127,10 @@ impl StageBSceneHost {
         let show_hint = sec.is_empty_placeholder
             && is_y_span_visible(hint_y, EMPTY_SECTION_PLACEHOLDER_HEIGHT, ov.viewport);
         let empty_hint = if show_hint {
-            let compiled =
-                ssd_engine.compile_overview_empty_workspace_hint(width_px, ov.tokens, ov.theme_rev);
+            let compiled = ssd_engine.compile_overview_empty_workspace_hint(
+                width_px,
+                ThemeRef::new(ov.tokens, ov.theme_rev),
+            );
             keep_section_keys.insert(compiled.cache_key);
             let res = self.decoration_host.render_overview_section_header(
                 ov.ctx,
@@ -244,10 +246,9 @@ impl StageBSceneHost {
             hovered: card.hovered,
             has_external_icon_texture: ghost_icon_view.is_some(),
         };
-        let compiled =
-            state
-                .ssd_engine
-                .compile_overview_ghost_card(&ghost_spec, ov.tokens, ov.theme_rev);
+        let compiled = state
+            .ssd_engine
+            .compile_overview_ghost_card(&ghost_spec, ThemeRef::new(ov.tokens, ov.theme_rev));
         keep_ghost_keys.insert(compiled.cache_key);
         let res = self.decoration_host.render_overview_ghost_card(
             ov.ctx,
@@ -282,10 +283,10 @@ impl StageBSceneHost {
         hud_args: (OverviewFilterBarSpec, bool, &mut bool),
     ) {
         let (filter_spec, show_empty, updated) = hud_args;
-        let compiled =
-            state
-                .ssd_engine
-                .compile_overview_filter_bar(&filter_spec, ov.tokens, ov.theme_rev);
+        let compiled = state.ssd_engine.compile_overview_hud(
+            kylver_ssd::OverviewHudSpec::FilterBar(&filter_spec),
+            ThemeRef::new(ov.tokens, ov.theme_rev),
+        );
         let res = self.decoration_host.render_overview_filter_bar(
             ov.ctx,
             compiled.cache_key,
@@ -307,10 +308,10 @@ impl StageBSceneHost {
             workspace: filter_spec.workspace,
             max_width: filter_spec.max_width,
         };
-        let compiled_empty =
-            state
-                .ssd_engine
-                .compile_overview_empty_state(&empty_spec, ov.tokens, ov.theme_rev);
+        let compiled_empty = state.ssd_engine.compile_overview_hud(
+            kylver_ssd::OverviewHudSpec::EmptyState(&empty_spec),
+            ThemeRef::new(ov.tokens, ov.theme_rev),
+        );
         let res_empty = self.decoration_host.render_overview_empty_state(
             ov.ctx,
             compiled_empty.cache_key,
@@ -352,6 +353,68 @@ impl StageBSceneHost {
             max_width: max_hud_width,
         };
         self.finish_overview_hud_bar(state, ov, (filter_spec, filtered_total == 0, updated));
+    }
+
+    fn sync_overview_target_strip(
+        &mut self,
+        state: &mut KylverState,
+        ov: &OverviewSyncContext<'_>,
+        updated: &mut bool,
+    ) {
+        let scroll = (ov.viewport.scroll_x, ov.viewport.scroll_y);
+        let Some(win_id) = state.core.overview_offscreen_selected_window(scroll) else {
+            self.overview_target_strip = None;
+            return;
+        };
+        let (app_id, title) = state.windows.get(&win_id).map_or_else(
+            || {
+                state.core.window(win_id).map_or_else(
+                    || (String::new(), String::new()),
+                    |w| (w.app_id.clone(), w.title.clone()),
+                )
+            },
+            crate::state::managed_window_metadata,
+        );
+        let overview = state.core.overview();
+        let card = overview
+            .cards
+            .iter()
+            .find(|c| c.item == OverviewItemId::Window(win_id));
+        let stashed = card.map_or_else(|| state.core.is_window_stashed(win_id), |c| c.stashed);
+        let origin_badge = card.and_then(|c| c.origin_badge.clone()).or_else(|| {
+            if stashed {
+                Some("STASH".to_owned())
+            } else {
+                state
+                    .core
+                    .window(win_id)
+                    .map(|w| format!("WS {}", w.workspace))
+            }
+        });
+        let spec = OverviewTargetStripSpec {
+            title,
+            app_id,
+            origin_badge,
+            stashed,
+            revealing: overview.reveal_action,
+            max_width: ov.viewport.out_w.saturating_sub(48).max(1),
+        };
+        let compiled = state.ssd_engine.compile_overview_hud(
+            kylver_ssd::OverviewHudSpec::TargetStrip(&spec),
+            ThemeRef::new(ov.tokens, ov.theme_rev),
+        );
+        let res = self.decoration_host.render_overview_target_strip(
+            ov.ctx,
+            kylver_gpu::OverviewTextSurface {
+                cache_key: compiled.cache_key,
+                size: (compiled.width, compiled.height),
+                instances: &compiled.instances,
+                atlas: state.ssd_engine.glyph_atlas(),
+            },
+        );
+        self.overview_target_strip = self
+            .finish_overview_deco_pass(res, "overview target strip", updated)
+            .map(|m| plan_tuple(m, compiled.width, compiled.height));
     }
 
     fn sync_overview_cards_list(
@@ -405,6 +468,7 @@ impl StageBSceneHost {
             self.overview_card_plans.clear();
             self.overview_filter_bar = None;
             self.overview_empty_state = None;
+            self.overview_target_strip = None;
             return keep;
         }
 
@@ -431,6 +495,7 @@ impl StageBSceneHost {
         }
 
         self.sync_overview_hud_bars(state, ov, updated);
+        self.sync_overview_target_strip(state, ov, updated);
         keep
     }
 }

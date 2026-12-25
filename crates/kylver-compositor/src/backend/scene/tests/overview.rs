@@ -49,6 +49,7 @@ fn assert_no_overview_gpu_surfaces(host: &StageBSceneHost) {
                 | DecorationSurfaceId::OverviewSectionHeader(_)
                 | DecorationSurfaceId::OverviewFilterBar
                 | DecorationSurfaceId::OverviewEmptyState
+                | DecorationSurfaceId::OverviewTargetStrip
         )),
         "all overview GPU surfaces must be evicted when overview closes"
     );
@@ -486,5 +487,114 @@ fn decode_png_icon_file_rejects_oversized_ihdr_png_bomb_before_pixel_allocation(
     assert!(
         decode_png_icon_file(&bomb_path).is_none(),
         "decode_png_icon_file must reject 4096x4096 PNG via image::Limits before pixel allocation"
+    );
+}
+
+fn sync_snapped_decos(
+    host: &mut StageBSceneHost,
+    panel_host: &MemfdPanelHost,
+    state: &mut KylverState,
+) {
+    let _ = state
+        .reconciler
+        .reconcile_with_animations(&state.core, 0.016, false);
+    sync_decos(host, panel_host, state);
+}
+
+fn strip_test_state(name: &str) -> (Display<KylverState>, KylverState) {
+    let display = Display::<KylverState>::new().expect("display");
+    let mut state = KylverState::new(
+        display.handle(),
+        name.to_owned(),
+        Size::new(1280, 720),
+        false,
+        None,
+        None,
+        None,
+    )
+    .expect("state");
+    state.dispatch(Action::SetTopInset(32));
+    (display, state)
+}
+
+fn add_titled_window(state: &mut KylverState, app: &str, title: &str) -> WindowId {
+    let id = state.core.allocate_window_id();
+    state.dispatch(Action::WindowAdded { id });
+    state.dispatch(Action::WindowMetadataChanged {
+        id,
+        app_id: app.to_owned(),
+        title: title.to_owned(),
+    });
+    id
+}
+
+fn assert_strip_toggles_across_scroll(
+    scene: (&mut StageBSceneHost, &MemfdPanelHost, &mut KylverState),
+    step: (Action, WindowId, kylver_core::OverviewTargetAction),
+) {
+    let (host, panel_host, state) = scene;
+    let (scroll_action, hovered, reveal) = step;
+    sync_snapped_decos(host, panel_host, state);
+    assert!(host.overview_target_strip.is_none());
+
+    state.dispatch(scroll_action);
+    state.dispatch(Action::OverviewHoverWindow(Some(hovered)));
+    sync_snapped_decos(host, panel_host, state);
+    assert!(matches!(
+        host.overview_target_strip,
+        Some((DecorationSurfaceId::OverviewTargetStrip, ..))
+    ));
+
+    state.dispatch(Action::OverviewRevealSelected(reveal));
+    sync_snapped_decos(host, panel_host, state);
+    assert!(host.overview_target_strip.is_none());
+    assert_overview_closed_cleanly(host, panel_host, state);
+}
+
+#[test]
+fn overview_target_strip_syncs_only_when_selected_window_leaves_viewport() {
+    let _gpu = scene_gpu_guard();
+    let Some((panel_host, mut host)) = init_overview_host_pair() else {
+        return;
+    };
+    let (_display, mut state) = strip_test_state("kylver-overview-strip-test");
+    let browser = add_titled_window(&mut state, "firefox", "Browser");
+    state.dispatch(Action::SwitchWorkspace(2));
+    let _ws2 = add_titled_window(&mut state, "foot", "Notes");
+    state.dispatch(Action::SwitchWorkspace(1));
+    let music = add_titled_window(&mut state, "music", "Music queue");
+    state.dispatch(Action::StashWindow(music));
+    state.dispatch(Action::OpenOverview);
+    state.dispatch(Action::OverviewSelectWindow(browser));
+    assert_strip_toggles_across_scroll(
+        (&mut host, &panel_host, &mut state),
+        (
+            Action::OverviewScrollY(1200.0),
+            music,
+            kylver_core::OverviewTargetAction::Stash,
+        ),
+    );
+}
+
+#[test]
+fn overview_target_strip_syncs_when_filtered_selection_is_panned_out_of_view() {
+    let _gpu = scene_gpu_guard();
+    let Some((panel_host, mut host)) = init_overview_host_pair() else {
+        return;
+    };
+    let (_display, mut state) = strip_test_state("kylver-overview-strip-filt");
+    let terms: Vec<WindowId> = (1..=12)
+        .map(|i| add_titled_window(&mut state, "foot", &format!("Project {i}")))
+        .collect();
+    state.dispatch(Action::OpenOverview);
+    state.dispatch(Action::OverviewSetFilter("foot".to_owned()));
+    state.dispatch(Action::OverviewSelectWindow(terms[0]));
+    assert_strip_toggles_across_scroll(
+        (&mut host, &panel_host, &mut state),
+        (
+            Action::OverviewPanCamera(4000.0),
+            terms[11],
+            kylver_core::OverviewTargetAction::Close,
+        ),
     );
 }

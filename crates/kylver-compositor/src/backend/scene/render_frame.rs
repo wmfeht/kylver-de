@@ -264,6 +264,7 @@ fn build_overview_emit_ctx<'a>(
         card_plans: &host.overview_card_plans,
         filter_bar: host.overview_filter_bar,
         empty_state: host.overview_empty_state,
+        target_strip: host.overview_target_strip,
         overview_active: prepared.overview_active,
         isolating_window,
         has_filter_bar,

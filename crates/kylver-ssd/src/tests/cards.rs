@@ -18,7 +18,7 @@ fn overview_section_header_and_empty_hint_compile_cache_quantize_and_invalidate(
         is_empty_placeholder: false,
     };
 
-    let first = engine.compile_overview_section_header(&base_spec, &tokens, 1);
+    let first = engine.compile_overview_section_header(&base_spec, ThemeRef::new(&tokens, 1));
     assert!(!first.instances.is_empty());
     assert_header_dimensions(&first);
     assert_eq!(
@@ -33,7 +33,7 @@ fn overview_section_header_and_empty_hint_compile_cache_quantize_and_invalidate(
     // Width jitter within the same 16px bucket hits the compiled cache with 0 extra entries.
     let mut jittered = base_spec.clone();
     jittered.width = 815; // still quantizes to 800
-    let second = engine.compile_overview_section_header(&jittered, &tokens, 1);
+    let second = engine.compile_overview_section_header(&jittered, ThemeRef::new(&tokens, 1));
     assert_eq!(second.cache_key, first.cache_key);
     assert_eq!(second.width, first.width);
     assert_eq!(engine.label_compiler.section_cache_len(), 1);
@@ -42,7 +42,7 @@ fn overview_section_header_and_empty_hint_compile_cache_quantize_and_invalidate(
     let mut muted_spec = base_spec.clone();
     muted_spec.accent = false;
     muted_spec.badge = None;
-    let muted = engine.compile_overview_section_header(&muted_spec, &tokens, 1);
+    let muted = engine.compile_overview_section_header(&muted_spec, ThemeRef::new(&tokens, 1));
     assert_ne!(muted.cache_key, first.cache_key);
     let accent_rgba = look.text_accent.premul_srgb(1.0);
     let has_accent = |instances: &[rune::render::Instance]| {
@@ -56,11 +56,11 @@ fn overview_section_header_and_empty_hint_compile_cache_quantize_and_invalidate(
     assert!(!has_accent(&muted.instances));
 
     // Theme revision bump invalidates cache key and clears stale cache entries.
-    let rev2 = engine.compile_overview_section_header(&base_spec, &tokens, 2);
+    let rev2 = engine.compile_overview_section_header(&base_spec, ThemeRef::new(&tokens, 2));
     assert_ne!(rev2.cache_key, first.cache_key);
 
     // Inline empty-workspace hint compiles cleanly on the shared atlas with distinct domain key.
-    let hint = engine.compile_overview_empty_workspace_hint(811, &tokens, 2);
+    let hint = engine.compile_overview_empty_workspace_hint(811, ThemeRef::new(&tokens, 2));
     assert!(!hint.instances.is_empty());
     assert_hint_dimensions(&hint);
     assert_eq!(
@@ -117,7 +117,7 @@ fn overview_card_frame_shares_cache_key_across_cards_and_renders_stash_badges() 
         stashed: false,
         suspend_state: StashSuspendState::Active,
     };
-    let c1 = engine.compile_overview_card_frame(&normal, &tokens, 1);
+    let c1 = engine.compile_overview_card_frame(&normal, ThemeRef::new(&tokens, 1));
     assert_frame_size(&c1);
     assert_eq!(c1.cache_key, overview_card_frame_cache_key(&normal, 1));
 
@@ -127,7 +127,7 @@ fn overview_card_frame_shares_cache_key_across_cards_and_renders_stash_badges() 
         suspend_state: StashSuspendState::ProcessFrozen,
         ..normal
     };
-    let c1_dup = engine.compile_overview_card_frame(&normal_dup, &tokens, 1);
+    let c1_dup = engine.compile_overview_card_frame(&normal_dup, ThemeRef::new(&tokens, 1));
     assert_eq!(c1_dup.cache_key, c1.cache_key);
     assert_eq!(engine.label_compiler.card_frame_cache_len(), 1);
 
@@ -140,8 +140,8 @@ fn overview_card_frame_shares_cache_key_across_cards_and_renders_stash_badges() 
         hovered: true,
         ..normal
     };
-    let c_sel = engine.compile_overview_card_frame(&selected, &tokens, 1);
-    let c_hov = engine.compile_overview_card_frame(&hovered, &tokens, 1);
+    let c_sel = engine.compile_overview_card_frame(&selected, ThemeRef::new(&tokens, 1));
+    let c_hov = engine.compile_overview_card_frame(&hovered, ThemeRef::new(&tokens, 1));
     assert_variant_keys(c1.cache_key, c_sel.cache_key, c_hov.cache_key);
 
     // Stashed variants emit subtle bottom accent bars with distinct cache keys for Frozen vs
@@ -161,9 +161,9 @@ fn overview_card_frame_shares_cache_key_across_cards_and_renders_stash_badges() 
         suspend_state: StashSuspendState::StashedExempt,
         ..normal
     };
-    let c_frozen = engine.compile_overview_card_frame(&frozen, &tokens, 1);
-    let c_suspended = engine.compile_overview_card_frame(&suspended, &tokens, 1);
-    let c_exempt = engine.compile_overview_card_frame(&exempt, &tokens, 1);
+    let c_frozen = engine.compile_overview_card_frame(&frozen, ThemeRef::new(&tokens, 1));
+    let c_suspended = engine.compile_overview_card_frame(&suspended, ThemeRef::new(&tokens, 1));
+    let c_exempt = engine.compile_overview_card_frame(&exempt, ThemeRef::new(&tokens, 1));
 
     assert_stash_bars(&c1, &c_frozen, &c_suspended, &c_exempt);
     assert_ne!(c_frozen.cache_key, c_suspended.cache_key);
@@ -171,7 +171,7 @@ fn overview_card_frame_shares_cache_key_across_cards_and_renders_stash_badges() 
     assert_ne!(c_suspended.cache_key, c_exempt.cache_key);
 
     // Theme revision invalidates cache key.
-    let rev2 = engine.compile_overview_card_frame(&normal, &tokens, 2);
+    let rev2 = engine.compile_overview_card_frame(&normal, ThemeRef::new(&tokens, 2));
     assert_ne!(rev2.cache_key, c1.cache_key);
 
     assert_card_bounds();
@@ -221,7 +221,7 @@ fn overview_ghost_card_compiles_caches_invalidates_and_toggles_external_icon() {
         hovered: false,
         has_external_icon_texture: false,
     };
-    let c1 = engine.compile_overview_ghost_card(&fallback_spec, &tokens, 1);
+    let c1 = engine.compile_overview_ghost_card(&fallback_spec, ThemeRef::new(&tokens, 1));
     assert_ghost_size(&c1);
     assert_eq!(
         c1.cache_key,
@@ -234,7 +234,7 @@ fn overview_ghost_card_compiles_caches_invalidates_and_toggles_external_icon() {
     assert_eq!(engine.label_compiler.ghost_card_cache_len(), 1);
 
     // Exact repeat hits CPU instance cache without growing cache size.
-    let c1_hit = engine.compile_overview_ghost_card(&fallback_spec, &tokens, 1);
+    let c1_hit = engine.compile_overview_ghost_card(&fallback_spec, ThemeRef::new(&tokens, 1));
     assert_eq!(c1_hit.cache_key, c1.cache_key);
     assert_eq!(c1_hit.instances.len(), c1.instances.len());
     assert_eq!(engine.label_compiler.ghost_card_cache_len(), 1);
@@ -248,8 +248,8 @@ fn overview_ghost_card_compiles_caches_invalidates_and_toggles_external_icon() {
         hovered: true,
         ..fallback_spec.clone()
     };
-    let c_sel = engine.compile_overview_ghost_card(&selected_spec, &tokens, 1);
-    let c_hov = engine.compile_overview_ghost_card(&hovered_spec, &tokens, 1);
+    let c_sel = engine.compile_overview_ghost_card(&selected_spec, ThemeRef::new(&tokens, 1));
+    let c_hov = engine.compile_overview_ghost_card(&hovered_spec, ThemeRef::new(&tokens, 1));
     assert_variant_keys(c1.cache_key, c_sel.cache_key, c_hov.cache_key);
 
     // External PNG icon toggle omits the fallback icon tile -> distinct cache key & fewer instances.
@@ -257,7 +257,7 @@ fn overview_ghost_card_compiles_caches_invalidates_and_toggles_external_icon() {
         has_external_icon_texture: true,
         ..fallback_spec.clone()
     };
-    let c_ext = engine.compile_overview_ghost_card(&external_spec, &tokens, 1);
+    let c_ext = engine.compile_overview_ghost_card(&external_spec, ThemeRef::new(&tokens, 1));
     assert_ne!(c_ext.cache_key, c1.cache_key);
     assert!(
         c_ext.instances.len() < c1.instances.len(),
@@ -273,11 +273,12 @@ fn overview_ghost_card_compiles_caches_invalidates_and_toggles_external_icon() {
         name: "GIMP".to_owned(),
         ..external_spec.clone()
     };
-    let c_ext_other = engine.compile_overview_ghost_card(&other_external, &tokens, 1);
+    let c_ext_other =
+        engine.compile_overview_ghost_card(&other_external, ThemeRef::new(&tokens, 1));
     assert_eq!(c_ext_other.cache_key, c_ext.cache_key);
 
     // Theme revision bump invalidates cache key and clears stale entries.
-    let rev2 = engine.compile_overview_ghost_card(&fallback_spec, &tokens, 2);
+    let rev2 = engine.compile_overview_ghost_card(&fallback_spec, ThemeRef::new(&tokens, 2));
     assert_ne!(rev2.cache_key, c1.cache_key);
     assert_eq!(engine.label_compiler.ghost_card_cache_len(), 1);
 }

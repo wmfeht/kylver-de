@@ -2,6 +2,7 @@
 
 use super::*;
 
+mod guarded_keys;
 mod keys;
 
 fn add_plain_window(state: &mut KylverState) -> WindowId {
