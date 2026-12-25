@@ -86,7 +86,10 @@ pub use overview::{
     score_overview_window_fuzzy,
 };
 pub use reducer::{reduce, reduce_with_layout};
-pub use session_lock::{DpmsMode, LidCloseAction, PowerButtonAction, SessionLockPhase};
+pub use session_lock::{
+    DpmsMode, LidCloseAction, LidCloseOutcome, PowerButtonAction, SessionLockPhase,
+    evaluate_lid_close_policy,
+};
 pub use spring::{ReconciledWindow, SpringConfig, SpringReconciler, SpringScalar};
 pub use state::{
     ActiveGrab, CloseOverviewMode, CompositorState, DEFAULT_INNER_GAP, DEFAULT_LAYOUT_ID,
