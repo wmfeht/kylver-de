@@ -142,6 +142,69 @@ fn scoped_placeholder_reflects_scope_and_disabled_sources() {
     assert_eq!(state.search_placeholder(), "Search open windows...");
 }
 
+fn assert_expanded_recent_notice(
+    status: RecentFilesStatus,
+    max_recent: usize,
+    expected_heading: &str,
+    opens_settings: bool,
+) {
+    let config = LauncherConfig {
+        max_recent,
+        ..default_test_config()
+    };
+    let launcher = if max_recent == 0 {
+        fixture_launcher()
+    } else {
+        empty_launcher(status)
+    };
+    let mut menu = menu_with(launcher, config);
+    let recent_idx = menu
+        .state()
+        .tree_rows
+        .iter()
+        .position(|row| row.item_id == RECENT_FOLDER_ID)
+        .expect("Recent Files row");
+    menu.update(|s| s.select_tree_row(recent_idx));
+    menu.press(Key::Enter);
+
+    let notice_idx = menu
+        .state()
+        .tree_rows
+        .iter()
+        .position(|row| matches!(row.row_kind, TreeRowKind::RecentNotice(_)))
+        .expect("notice row when expanded recent is empty");
+    assert_eq!(menu.state().tree_rows[notice_idx].label, expected_heading);
+    assert!(all_texts(&menu).iter().any(|t| t == expected_heading));
+
+    menu.update(|s| s.select_tree_row(notice_idx));
+    menu.frame(FRAME);
+    let hint = footer_hint(&menu).expect("footer hint on notice row");
+    if opens_settings {
+        assert!(
+            hint.contains("↵ Open Launcher Settings"),
+            "expected launcher settings hint for {expected_heading}, got: {hint}"
+        );
+    } else {
+        assert!(
+            !hint.contains("↵ Open"),
+            "expected no Enter Open hint for {expected_heading}, got: {hint}"
+        );
+    }
+
+    menu.press(Key::Enter);
+    if opens_settings {
+        assert_eq!(
+            menu.actions(),
+            vec![
+                ShellAction::OpenSettings(Some("launcher".to_owned())),
+                ShellAction::HideLauncher,
+            ]
+        );
+    } else {
+        assert!(menu.actions().is_empty());
+    }
+}
+
 #[test]
 fn expanded_recent_explains_empty_disabled_and_unavailable_states() {
     for (status, max_recent, expected_heading, opens_settings) in [
@@ -159,47 +222,7 @@ fn expanded_recent_explains_empty_disabled_and_unavailable_states() {
             true,
         ),
     ] {
-        let config = LauncherConfig {
-            max_recent,
-            ..default_test_config()
-        };
-        let launcher = if max_recent == 0 {
-            fixture_launcher()
-        } else {
-            empty_launcher(status)
-        };
-        let mut menu = menu_with(launcher, config);
-        let recent_idx = menu
-            .state()
-            .tree_rows
-            .iter()
-            .position(|row| row.item_id == RECENT_FOLDER_ID)
-            .expect("Recent Files row");
-        menu.update(|s| s.select_tree_row(recent_idx));
-        menu.press(Key::Enter);
-
-        let notice_idx = menu
-            .state()
-            .tree_rows
-            .iter()
-            .position(|row| matches!(row.row_kind, TreeRowKind::RecentNotice(_)))
-            .expect("notice row when expanded recent is empty");
-        assert_eq!(menu.state().tree_rows[notice_idx].label, expected_heading);
-        assert!(all_texts(&menu).iter().any(|t| t == expected_heading));
-
-        menu.update(|s| s.select_tree_row(notice_idx));
-        menu.press(Key::Enter);
-        if opens_settings {
-            assert_eq!(
-                menu.actions(),
-                vec![
-                    ShellAction::OpenSettings(Some("launcher".to_owned())),
-                    ShellAction::HideLauncher,
-                ]
-            );
-        } else {
-            assert!(menu.actions().is_empty());
-        }
+        assert_expanded_recent_notice(status, max_recent, expected_heading, opens_settings);
     }
 }
 

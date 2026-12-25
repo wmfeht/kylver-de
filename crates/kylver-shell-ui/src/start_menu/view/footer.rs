@@ -21,21 +21,19 @@ const OMACAST_FOOTER_HEIGHT: f32 = 46.0;
 const OMACAST_FOOTER_ACTION_SIZE: f32 = 28.0;
 
 fn default_footer_legend(state: &StartMenuState) -> String {
-    let verb = state.selected_footer_verb();
-    let verb = verb.as_deref().unwrap_or("Open");
+    let mut parts = vec!["↑↓ Navigate".to_owned()];
+    if let Some(verb) = state.selected_footer_verb() {
+        parts.push(format!("↵ {verb}"));
+    }
     if state.is_nested_view() {
-        return format!("↑↓ Navigate · ↵ {verb} · Bksp Back · Alt+Home Home · Esc Close");
+        parts.push("Bksp Back".to_owned());
+        parts.push("Alt+Home Home".to_owned());
+    } else if let Some(range) = state.pinned_shortcut_range() {
+        let noun = if range.count == 1 { "Pin" } else { "Pins" };
+        parts.push(format!("{} {noun}", range.label));
     }
-    match state.pinned_shortcut_range() {
-        Some(range) => {
-            let noun = if range.count == 1 { "Pin" } else { "Pins" };
-            format!(
-                "↑↓ Navigate · ↵ {verb} · {} {noun} · Esc Close",
-                range.label
-            )
-        }
-        None => format!("↑↓ Navigate · ↵ {verb} · Esc Close"),
-    }
+    parts.push("Esc Close".to_owned());
+    parts.join(" · ")
 }
 
 fn footer_hint_row(
