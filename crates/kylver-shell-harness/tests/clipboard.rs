@@ -88,6 +88,18 @@ fn outside_remove_click_dismisses_without_deleting() {
     }
 }
 
+fn element(h: &HeadlessHarness, name: &str) -> ElementInfo {
+    let target = key(name);
+    h.elements()
+        .into_iter()
+        .find(|el| !el.exiting && el.key.as_deref() == Some(target.as_str()))
+        .unwrap_or_else(|| panic!("missing {name}"))
+}
+
+fn fill_of(h: &HeadlessHarness, name: &str) -> rune::Color {
+    element(h, name).fill
+}
+
 #[test]
 fn clear_confirmation_leaves_room_for_search_and_count() {
     for scale in [1.0, 2.0] {
@@ -95,17 +107,29 @@ fn clear_confirmation_leaves_room_for_search_and_count() {
         assert!(h.click_key(&key("clear-btn")));
         check_buttons(
             &h,
-            "header",
+            "clear-confirm-bar",
             &[
                 ("clear-cancel-btn", "Cancel"),
-                ("clear-btn", "Confirm Clear?"),
-                ("clear-all-btn", "Clear All"),
+                ("clear-btn", "Clear 2 unpinned"),
+                ("clear-all-btn", "Delete all 3, including 1 pin"),
             ],
         );
+        let safe_fill = fill_of(&h, "clear-btn");
+        let danger_fill = fill_of(&h, "clear-all-btn");
+        assert_ne!(safe_fill, danger_fill);
+        assert!(
+            danger_fill.r > danger_fill.g && danger_fill.r > danger_fill.b,
+            "expected red danger fill on clear-all-btn, got {danger_fill:?}"
+        );
         let search = rect(&h, "search-bar");
-        assert!(search[0] + search[2] < rect(&h, "clear-cancel-btn")[0]);
         assert!(inside(rect(&h, "match-count"), search));
         assert!(rect(&h, "search-query")[2] > 180.0);
+        assert!(inside(rect(&h, "footer-hint"), rect(&h, "footer")));
+        let footer_text = label_in(&h, rect(&h, "footer-hint")).text.expect("hint");
+        assert_eq!(
+            footer_text,
+            "Enter: Clear 2 unpinned · Red deletes all 3 (1 pin) · Esc: Cancel"
+        );
         let count = h.hub().clipboard().list().len();
         assert!(h.click_key(&key("clear-cancel-btn")));
         assert!(h.element_rect(&key("clear-cancel-btn")).is_none());
@@ -118,6 +142,83 @@ fn clear_confirmation_leaves_room_for_search_and_count() {
 }
 
 #[test]
+fn clear_confirmation_scope_actions_for_zero_one_and_several_pins() {
+    // One pin + two unpinned (exact #387 reproduction case).
+    let mut h = clipboard(FixtureProfile::Minimal, 1.0, (1440.0, 900.0));
+    let _ = h.hub().clipboard().record_text("pinned", &["text/plain"]);
+    let pinned_id = h.hub().clipboard().list()[0].id.clone();
+    let _ = h.hub().clipboard().set_pinned(&pinned_id, true);
+    let _ = h.hub().clipboard().record_text("alpha", &["text/plain"]);
+    let _ = h.hub().clipboard().record_text("beta", &["text/plain"]);
+    h.trigger_event("clipboard.changed", serde_json::Value::Null);
+    assert!(h.click_key(&key("clear-btn")));
+    check_buttons(
+        &h,
+        "clear-confirm-bar",
+        &[
+            ("clear-cancel-btn", "Cancel"),
+            ("clear-btn", "Clear 2 unpinned"),
+            ("clear-all-btn", "Delete all 3, including 1 pin"),
+        ],
+    );
+    // Escape preserves everything and keeps the modal open.
+    h.press_key(Key::Escape);
+    assert!(h.element_rect(CARD).is_some());
+    assert_eq!(h.hub().clipboard().list().len(), 3);
+    // Enter executes the narrower scope (preserves the pinned item).
+    assert!(h.click_key(&key("clear-btn")));
+    h.press_key(Key::Enter);
+    let remaining = h.hub().clipboard().list();
+    assert_eq!(remaining.len(), 1);
+    assert!(remaining[0].pinned);
+
+    // Zero pins: single danger confirmation deletes all.
+    let _ = h.hub().clipboard().clear_with_options(true);
+    let _ = h.hub().clipboard().record_text("a", &["text/plain"]);
+    let _ = h.hub().clipboard().record_text("b", &["text/plain"]);
+    h.trigger_event("clipboard.changed", serde_json::Value::Null);
+    assert!(h.click_key(&key("clear-btn")));
+    check_buttons(
+        &h,
+        "clear-confirm-bar",
+        &[
+            ("clear-cancel-btn", "Cancel"),
+            ("clear-btn", "Delete all 2"),
+        ],
+    );
+    let danger_only = fill_of(&h, "clear-btn");
+    assert!(danger_only.r > danger_only.g && danger_only.r > danger_only.b);
+    assert!(h.click_key(&key("clear-btn")));
+    assert!(h.hub().clipboard().list().is_empty());
+
+    // Several pins: pointer click on danger button deletes all including pins.
+    for (text, pinned) in [("p1", true), ("p2", true), ("u1", false), ("u2", false)] {
+        let entry = h
+            .hub()
+            .clipboard()
+            .record_text(text, &["text/plain"])
+            .expect("record fixture text")
+            .expect("fixture entry");
+        if pinned {
+            let _ = h.hub().clipboard().set_pinned(&entry.id, true);
+        }
+    }
+    h.trigger_event("clipboard.changed", serde_json::Value::Null);
+    assert!(h.click_key(&key("clear-btn")));
+    check_buttons(
+        &h,
+        "clear-confirm-bar",
+        &[
+            ("clear-cancel-btn", "Cancel"),
+            ("clear-btn", "Clear 2 unpinned"),
+            ("clear-all-btn", "Delete all 4, including 2 pins"),
+        ],
+    );
+    assert!(h.click_key(&key("clear-all-btn")));
+    assert!(h.hub().clipboard().list().is_empty());
+}
+
+#[test]
 fn constrained_cards_keep_destructive_actions_inside() {
     for viewport in [(640.0, 360.0), (320.0, 720.0)] {
         let mut h = clipboard(FixtureProfile::Rich, 2.0, viewport);
@@ -127,6 +228,21 @@ fn constrained_cards_keep_destructive_actions_inside() {
         for name in ["clear-btn", "clear-all-btn", "preview-delete-btn"] {
             assert!(inside(rect(&h, name), card), "{name} outside {card:?}");
         }
+        assert_eq!(
+            label_in(&h, rect(&h, "clear-btn")).text.as_deref(),
+            Some("Clear 2 unpinned")
+        );
+        assert_eq!(
+            label_in(&h, rect(&h, "clear-all-btn")).text.as_deref(),
+            Some("Delete all 3, including 1 pin")
+        );
+        let safe = rect(&h, "clear-btn");
+        let danger = rect(&h, "clear-all-btn");
+        let separate = safe[0] + safe[2] <= danger[0] + 0.5
+            || danger[0] + danger[2] <= safe[0] + 0.5
+            || safe[1] + safe[3] <= danger[1] + 0.5
+            || danger[1] + danger[3] <= safe[1] + 0.5;
+        assert!(separate, "clear buttons overlap: {safe:?} vs {danger:?}");
         let before = h.hub().clipboard().list();
         let [_, y, _, height] = rect(&h, "clear-all-btn");
         h.click_point(card[0] + card[2] + 2.0, y + height / 2.0);
