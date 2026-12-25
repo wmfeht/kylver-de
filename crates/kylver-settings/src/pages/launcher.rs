@@ -25,7 +25,7 @@ pub use drag::{
 };
 
 /// Searchable keywords for global settings search across the Launcher page.
-pub const SEARCH_KEYWORDS: &str = "launcher open windows recent files max top inset auto custom pixels backdrop dim dimming scrim darken calculator math command runner prefix confirm power safety history clear pins.toml pin unpin reorder move drag reload providers apps desktop";
+pub const SEARCH_KEYWORDS: &str = "launcher open windows recent files max top inset auto custom pixels backdrop dim dimming scrim darken calculator math run program direct arguments command runner prefix confirm power safety history clear command-history.json pins.toml pin unpin reorder move drag reload providers apps desktop";
 
 const OPEN_WINDOWS_META: SearchMeta = SearchMeta::new(
     "launcher-show-open-windows",
@@ -65,9 +65,9 @@ const CALCULATOR_META: SearchMeta = SearchMeta::new(
 );
 const COMMAND_RUNNER_META: SearchMeta = SearchMeta::new(
     "launcher-enable-command-runner",
-    "Command Runner (> prefix)",
-    "Enable executing shell commands and PATH completions by prefixing queries with `>`.",
-    "launcher command runner prefix shell execute providers",
+    "Run a program (> prefix)",
+    "Directly launch a program with parsed arguments by prefixing queries with `>`. No shell is used, so pipes, redirection, and shell expansion are not applied automatically.",
+    "launcher run program command runner prefix execute arguments direct path completions providers",
 );
 const CONFIRM_POWER_META: SearchMeta = SearchMeta::new(
     "launcher-confirm-power-actions",
@@ -77,9 +77,9 @@ const CONFIRM_POWER_META: SearchMeta = SearchMeta::new(
 );
 const CLEAR_HISTORY_META: SearchMeta = SearchMeta::new(
     "launcher-clear-command-history",
-    "Command runner history",
-    "Remove all saved `>` command runner history entries immediately.",
-    "launcher clear command runner history reset",
+    "Saved run history",
+    "Stores up to 100 recently run program lines (arguments, terminal mode, run count, and last-run time) in command-history.json. Clearing removes all entries immediately.",
+    "launcher clear saved run command runner history reset command-history.json",
 );
 const PINNED_ITEMS_META: SearchMeta = SearchMeta::new(
     "launcher-pinned-items",
@@ -788,12 +788,12 @@ fn providers_safety_section(
         )));
     }
 
-    if CONFIRM_POWER_META.matches(query) {
-        rows.push(Some(confirm_power_row(state, look)));
-    }
-
     if CLEAR_HISTORY_META.matches(query) {
         rows.push(Some(clear_history_row(look)));
+    }
+
+    if CONFIRM_POWER_META.matches(query) {
+        rows.push(Some(confirm_power_row(state, look)));
     }
     group_card(look, rows)
 }
@@ -835,13 +835,13 @@ fn clear_history_row(look: &KylverLook) -> El {
     let btn = action_button(
         look,
         "launcher-clear-command-history-btn".to_owned(),
-        "Clear Command History",
+        "Clear Run History",
         Some(IconName::Trash),
         false,
         false,
         |s, _| s.clear_command_history(),
     );
-    option_row(look, CLEAR_HISTORY_META.row_spec(), btn)
+    option_row(look, CLEAR_HISTORY_META.row_spec().indented(), btn)
 }
 
 fn sources_section(look: &KylverLook, query: &SearchQuery) -> Option<El> {
@@ -1043,5 +1043,57 @@ mod tests {
             .expect("missing max custom inset hit");
         assert_eq!(recent_max.focus_key, "launcher-max-recent-dec");
         assert_eq!(inset_max.focus_key, "launcher-top-inset-px-dec");
+    }
+
+    #[test]
+    fn run_a_program_description_explains_direct_exec_and_keeps_history_adjacent() {
+        let host: Arc<dyn KylverSettingsHost> = Arc::new(InMemorySettingsHost::new());
+        let mut state = SettingsState::new(host, SettingsPage::Launcher);
+        state.shell_config.launcher.enable_command_runner = false;
+
+        assert_eq!(COMMAND_RUNNER_META.label, "Run a program (> prefix)");
+        assert!(
+            COMMAND_RUNNER_META
+                .description
+                .contains("Directly launch a program with parsed arguments")
+        );
+        assert!(COMMAND_RUNNER_META.description.contains("No shell"));
+        assert!(COMMAND_RUNNER_META.description.contains("pipes"));
+        assert!(COMMAND_RUNNER_META.description.contains("redirection"));
+        assert!(COMMAND_RUNNER_META.description.contains("shell expansion"));
+
+        assert!(CLEAR_HISTORY_META.description.contains("100"));
+        assert!(
+            CLEAR_HISTORY_META
+                .description
+                .contains("command-history.json")
+        );
+        assert!(CLEAR_HISTORY_META.description.contains("arguments"));
+        assert!(CLEAR_HISTORY_META.description.contains("terminal mode"));
+        assert!(CLEAR_HISTORY_META.description.contains("run count"));
+        assert!(CLEAR_HISTORY_META.description.contains("last-run time"));
+
+        let mut rt =
+            CpuPanelRuntime::new(APP_ID, state, view, (SETTINGS_WIDTH, SETTINGS_HEIGHT), 1.0)
+                .expect("create CpuPanelRuntime for Launcher");
+        let commit = rt
+            .step_frame(0.0, PanelGlassSpec::default())
+            .expect("step Launcher page frame")
+            .expect("Launcher page frame commit");
+        let layout = rt.runtime();
+        let runner_pos = layout
+            .find("settings-row-launcher-enable-command-runner")
+            .expect("run a program row");
+        let history_pos = layout
+            .find("settings-row-launcher-clear-command-history")
+            .expect("saved run history row must stay visible when disabled");
+        let confirm_pos = layout
+            .find("settings-row-launcher-confirm-power-actions")
+            .expect("confirm power row");
+        assert!(
+            runner_pos.1 < history_pos.1 && history_pos.1 < confirm_pos.1,
+            "history row ({history_pos:?}) must sit directly below Run a program ({runner_pos:?}) and above confirm power ({confirm_pos:?})"
+        );
+        rt.on_frame_done(commit.slot_idx, commit.frame_seq);
     }
 }

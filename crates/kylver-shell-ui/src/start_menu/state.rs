@@ -242,7 +242,7 @@ impl SearchSection {
     pub const fn title(self) -> &'static str {
         match self {
             Self::Calculator => "CALCULATOR",
-            Self::Command => "RUN COMMAND",
+            Self::Command => "RUN A PROGRAM",
             Self::BestMatches => "BEST MATCHES",
             Self::Pinned => "PINNED",
             Self::Windows => "OPEN WINDOWS",

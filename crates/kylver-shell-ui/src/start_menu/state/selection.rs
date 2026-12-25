@@ -434,7 +434,7 @@ impl StartMenuState {
 
     pub(crate) fn query_a11y_description(&self) -> String {
         if self.is_command_mode() {
-            return "Command mode. Tab completes command name; Shift+Tab steps back".to_owned();
+            return "Run a program mode. Enter launches directly with arguments; Shift+Enter runs in terminal; Tab inserts a completion without running; Shift+Tab steps back".to_owned();
         }
         if let Some(scope) = self.search_scope_label().filter(|_| self.is_searching()) {
             return format!("Search results in {scope}. Tab and Shift+Tab step through results");

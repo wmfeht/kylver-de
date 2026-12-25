@@ -120,15 +120,23 @@ impl Lists<'_> {
         let total = self.state.search_rows.len();
         let mut list_col = Self::rows("startmenu-search-rows").py(8.0);
         let mut last_section: Option<SearchSection> = None;
+        let mut last_command_group: Option<&'static str> = None;
         for (idx, SearchRow { section, row }) in self
             .visible_rows(&self.state.search_rows)
             .iter()
             .enumerate()
         {
-            if last_section != Some(*section) {
+            if *section == SearchSection::Command {
+                let group = command_group_label(row, last_section == Some(SearchSection::Command));
+                if last_section != Some(*section) || last_command_group != Some(group) {
+                    list_col = list_col.child(section_label(group, self.look));
+                    last_command_group = Some(group);
+                }
+            } else if last_section != Some(*section) {
                 list_col = list_col.child(section_label(section.title(), self.look));
-                last_section = Some(*section);
+                last_command_group = None;
             }
+            last_section = Some(*section);
             list_col = list_col.child(self.display_row(row, (idx, total), ListRowTarget::Search));
         }
         list_col
@@ -874,22 +882,42 @@ fn row_a11y_label<'a>(item: &'a DisplayRow, verb: &'a RowActionVerb) -> &'a str 
     }
 }
 
-fn with_badge(mut row_el: El, item: &DisplayRow, look: &KylverLook) -> El {
-    if item.kind == MenuKind::Window {
-        row_el = row_el.child(badge_pill("WIN", look, true));
-    } else if item.kind == MenuKind::Command {
-        if matches!(
-            item.action_kind,
-            LauncherActionKind::RunCommand { terminal: true, .. }
-        ) {
-            row_el = row_el.child(badge_pill("TUI", look, true));
-        } else if item.item_id == "cmd.run" {
-            row_el = row_el.child(badge_pill("RUN", look, true));
-        } else if item.item_id.starts_with("cmd.path.") {
-            row_el = row_el.child(badge_pill("TAB", look, false));
-        }
-    } else if let Some(badge_text) = short_badge_label(item.badge) {
-        row_el = row_el.child(badge_pill(badge_text, look, false));
+fn command_group_label(row: &DisplayRow, saw_command_row: bool) -> &'static str {
+    if row.item_id == "cmd.run" {
+        SearchSection::Command.title()
+    } else if saw_command_row {
+        "COMPLETIONS"
+    } else {
+        "HISTORY COMPLETIONS"
+    }
+}
+
+fn with_command_badges(mut row_el: El, item: &DisplayRow, look: &KylverLook) -> El {
+    let is_terminal = matches!(
+        item.action_kind,
+        LauncherActionKind::RunCommand { terminal: true, .. }
+    );
+    let is_completion =
+        item.item_id.starts_with("cmd.path.") || item.item_id.starts_with("cmd.history.");
+    if is_terminal {
+        row_el = row_el.child(badge_pill("TUI", look, true));
+    } else if item.item_id == "cmd.run" {
+        row_el = row_el.child(badge_pill("RUN", look, true));
+    }
+    if is_completion {
+        row_el = row_el.child(badge_pill("TAB", look, false));
     }
     row_el
+}
+
+fn with_badge(row_el: El, item: &DisplayRow, look: &KylverLook) -> El {
+    if item.kind == MenuKind::Window {
+        row_el.child(badge_pill("WIN", look, true))
+    } else if item.kind == MenuKind::Command {
+        with_command_badges(row_el, item, look)
+    } else if let Some(badge_text) = short_badge_label(item.badge) {
+        row_el.child(badge_pill(badge_text, look, false))
+    } else {
+        row_el
+    }
 }

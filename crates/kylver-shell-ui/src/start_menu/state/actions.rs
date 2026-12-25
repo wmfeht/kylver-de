@@ -136,7 +136,9 @@ impl StartMenuState {
             LauncherActionKind::SwitchTheme { .. } => format!("Apply {label}"),
             LauncherActionKind::PowerAction { .. } => label.to_owned(),
             LauncherActionKind::CopyText { .. } => "Copy & Close".to_owned(),
-            LauncherActionKind::RunCommand { .. } => format!("Run {label}"),
+            LauncherActionKind::RunCommand { command, terminal } => {
+                format_run_command_verb(command, label, *terminal)
+            }
             LauncherActionKind::None => String::new(),
         }
     }
@@ -355,6 +357,16 @@ impl StartMenuState {
         self.set_status_hint(format!("Applied theme {preset}"));
         self.rebuild_tree_rows();
         self.queue_action(ShellAction::ApplyThemePreset(preset));
+    }
+}
+
+fn format_run_command_verb(command: &str, label: &str, terminal: bool) -> String {
+    let trimmed = command.trim();
+    let target = if trimmed.is_empty() { label } else { trimmed };
+    if terminal {
+        format!("Run `{target}` in terminal")
+    } else {
+        format!("Run `{target}`")
     }
 }
 

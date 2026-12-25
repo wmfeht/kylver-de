@@ -272,7 +272,9 @@ fn empty_results_command_mode_and_empty_pins_expose_polite_status_and_tab_help()
     let cmd = A11ySnapshot::capture(&mut menu);
     assert_eq!(
         cmd.by_key(QUERY_FIELD_KEY).description(),
-        Some("Command mode. Tab completes command name; Shift+Tab steps back")
+        Some(
+            "Run a program mode. Enter launches directly with arguments; Shift+Enter runs in terminal; Tab inserts a completion without running; Shift+Tab steps back"
+        )
     );
     assert_active_matches(&cmd, &row_element_key(0), LIST_VIEWPORT_KEY);
 

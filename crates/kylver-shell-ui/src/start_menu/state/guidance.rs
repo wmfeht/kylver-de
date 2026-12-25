@@ -13,7 +13,7 @@ impl DisabledProvider {
     pub(crate) const fn heading(self) -> &'static str {
         match self {
             Self::Calculator => "Inline Calculator is disabled",
-            Self::CommandRunner => "Command Runner is disabled",
+            Self::CommandRunner => "Run a program is disabled",
         }
     }
 
@@ -23,7 +23,7 @@ impl DisabledProvider {
                 "Enable Inline Calculator in Launcher Settings to evaluate math expressions."
             }
             Self::CommandRunner => {
-                "Enable Command Runner (> prefix) in Launcher Settings to run commands and complete $PATH."
+                "Enable Run a program (> prefix) in Launcher Settings to directly launch a program with arguments and show $PATH completions."
             }
         }
     }
@@ -164,7 +164,7 @@ pub(crate) fn search_placeholder(
         parts.push("math");
     }
     if config.enable_command_runner {
-        parts.push("> command");
+        parts.push("> program");
     }
     if parts.len() == 1 {
         return "Search apps or actions...".to_owned();

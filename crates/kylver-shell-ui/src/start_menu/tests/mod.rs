@@ -5,6 +5,7 @@ mod action_verbs;
 mod back_and_hints;
 mod calculator;
 mod clipboard_copy;
+mod command_runner;
 mod context_menu;
 mod guidance;
 mod navigation;
