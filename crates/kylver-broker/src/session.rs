@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: MIT
 
+use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use kylver_broker::images;
 use kylver_broker::journal;
+use kylver_broker::live_session::{LiveEndpoints, LiveSession};
 use kylver_broker::mutations::{self, Lookup};
 use kylver_protocol::automation::{
     Environment, ErrorCode, Hello, HelloRequest, Isolation, Limits, Operation, OutcomeStrength,
@@ -16,6 +18,7 @@ use serde_json::{Value, json};
 
 use crate::readiness;
 
+mod live;
 #[cfg(debug_assertions)]
 mod panel;
 #[cfg(debug_assertions)]
@@ -45,6 +48,9 @@ pub struct Session {
     demo: Demo,
     reserved: Option<String>,
     proof: Option<crate::sandbox::Proof>,
+    client: Option<UnixStream>,
+    live_endpoints: Option<LiveEndpoints>,
+    live: Option<LiveSession>,
     deadline: Instant,
     opened: bool,
     dry_run: bool,
@@ -60,6 +66,9 @@ impl Session {
             demo: Demo::Disabled,
             reserved: None,
             proof: None,
+            client: None,
+            live_endpoints: None,
+            live: None,
             deadline,
             opened: false,
             dry_run: false,
@@ -67,6 +76,15 @@ impl Session {
             history: mutations::History::new(),
             images: images::ImageStore::new(),
         }
+    }
+
+    pub fn set_client(&mut self, client: Option<UnixStream>) {
+        self.client = client;
+    }
+
+    #[cfg(debug_assertions)]
+    fn is_demo_active(&self) -> bool {
+        !matches!(self.demo, Demo::Disabled)
     }
 
     #[cfg(debug_assertions)]
@@ -164,6 +182,7 @@ impl Session {
 
     fn expire_if_due(&mut self) -> bool {
         if self.expired() {
+            self.revoke_live(ErrorCode::Timeout);
             self.history.mark_all_in_flight_unknown(ErrorCode::Timeout);
             self.images.purge();
             return true;
@@ -188,6 +207,7 @@ impl Session {
         let session = self.next_session_id();
         #[cfg(debug_assertions)]
         self.maybe_arm_demo(&hello, &session);
+        let (granted, delivery_modes) = self.try_open_live(&hello, &session);
         success(
             id,
             Hello {
@@ -198,9 +218,9 @@ impl Session {
                 isolation: self.isolation(),
                 max_outcome_strength: MAX_STRENGTH,
                 limits: Limits::default(),
-                granted: Vec::new(),
+                granted,
                 expires_in_s: self.remaining(),
-                delivery_modes: Vec::new(),
+                delivery_modes,
             },
         )
     }
@@ -277,8 +297,17 @@ impl Session {
     }
 
     fn handle_command(&mut self, typed: TypedRequest) -> Reply {
+        if let Command::Hello(hello) = typed.command {
+            return self.open(typed.id, hello);
+        }
+        if self.live.is_some() {
+            return self.dispatch_live(typed);
+        }
+        self.dispatch_ungranted(typed)
+    }
+
+    fn dispatch_ungranted(&mut self, typed: TypedRequest) -> Reply {
         match typed.command {
-            Command::Hello(hello) => self.open(typed.id, hello),
             Command::DoctorAutomation(_) => success(
                 typed.id,
                 readiness::report(self.remaining(), self.isolation()),

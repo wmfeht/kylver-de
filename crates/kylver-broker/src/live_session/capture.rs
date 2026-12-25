@@ -1,0 +1,175 @@
+// SPDX-License-Identifier: MIT
+
+use kylver_protocol::automation::command::{Annotation, Mode};
+use kylver_protocol::automation::{ErrorCode, NameStatus};
+
+use crate::binding::BoundControl;
+use crate::capture::annotate::{AnnotationRequest, MarkCandidate, annotate_capture};
+use crate::capture::auth::CapturedFrame;
+use crate::capture::{FrameIdentity, Rect, RgbaFrame, SurfaceGeometry};
+
+use super::refs::StoredMark;
+
+pub struct AnnotateOutcome {
+    pub png: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub marks: Vec<StoredMark>,
+}
+
+pub fn decode_png(bytes: &[u8]) -> Result<RgbaFrame, ErrorCode> {
+    let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    let mut reader = decoder.read_info().map_err(|_| ErrorCode::Internal)?;
+    let info = reader.info();
+    let (width, height) = (info.width, info.height);
+    let mut buf = vec![0u8; reader.output_buffer_size().ok_or(ErrorCode::Internal)?];
+    let frame_info = reader
+        .next_frame(&mut buf)
+        .map_err(|_| ErrorCode::Internal)?;
+    let raw = &buf[..frame_info.buffer_size()];
+    let rgba = match frame_info.color_type {
+        png::ColorType::Rgba => raw.to_vec(),
+        png::ColorType::Rgb => rgb_to_rgba(raw),
+        _ => return Err(ErrorCode::Unsupported),
+    };
+    RgbaFrame::new(width, height, rgba)
+}
+
+fn crop_bounds(region: Rect, size: [u32; 2]) -> Result<(u32, u32), ErrorCode> {
+    let [x, y, w, h] = region;
+    if w == 0 || h == 0 {
+        return Err(ErrorCode::InvalidArgument);
+    }
+    let right = x.checked_add(w).ok_or(ErrorCode::InvalidArgument)?;
+    let bottom = y.checked_add(h).ok_or(ErrorCode::InvalidArgument)?;
+    if right > size[0] || bottom > size[1] {
+        return Err(ErrorCode::InvalidArgument);
+    }
+    Ok((right, bottom))
+}
+
+pub fn crop_png(png_bytes: &[u8], region: Rect) -> Result<(Vec<u8>, u32, u32), ErrorCode> {
+    let frame = decode_png(png_bytes)?;
+    let [x, y, w, h] = region;
+    let (right, bottom) = crop_bounds(region, frame.size_px())?;
+    let mut pixels = Vec::with_capacity((w as usize) * (h as usize) * 4);
+    for row in y..bottom {
+        for col in x..right {
+            pixels.extend_from_slice(&frame.get_pixel(col, row));
+        }
+    }
+    let cropped = RgbaFrame::new(w, h, pixels)?;
+    Ok((cropped.encode_png()?, w, h))
+}
+
+pub struct AnnotateInput<'a> {
+    pub capture_id: &'a str,
+    pub frame_seq: u64,
+    pub structural_revision: u64,
+    pub png_bytes: Vec<u8>,
+    pub size: [u32; 2],
+    pub annotation: Option<&'a Annotation>,
+    pub controls: &'a [BoundControl],
+}
+
+pub fn maybe_annotate(input: AnnotateInput<'_>) -> Result<AnnotateOutcome, ErrorCode> {
+    let Some(annotation) = input.annotation else {
+        return Ok(AnnotateOutcome {
+            png: input.png_bytes,
+            width: input.size[0],
+            height: input.size[1],
+            marks: Vec::new(),
+        });
+    };
+    if !matches!(annotation.mode, Mode::Interactive | Mode::Accessibility) {
+        return Err(ErrorCode::Unsupported);
+    }
+    let captured = build_captured_frame(&input)?;
+    let candidates = build_mark_candidates(input.controls);
+    let req = annotation_request(annotation);
+    let annotated = annotate_capture(&captured, &candidates, &req)?;
+    let marks = annotated
+        .marks
+        .into_iter()
+        .map(|mark| StoredMark {
+            mark: mark.mark,
+            bounds_px: mark.bounds_px,
+            role: mark.role,
+            name: mark.name,
+        })
+        .collect();
+    Ok(AnnotateOutcome {
+        png: annotated.png,
+        width: annotated.rendered_size_px[0],
+        height: annotated.rendered_size_px[1],
+        marks,
+    })
+}
+
+fn build_captured_frame(input: &AnnotateInput<'_>) -> Result<CapturedFrame, ErrorCode> {
+    let frame = decode_png(&input.png_bytes)?;
+    Ok(CapturedFrame {
+        capture_id: input.capture_id.to_owned(),
+        surface: String::new(),
+        parent: None,
+        identity: FrameIdentity {
+            wl_surface_id: 1,
+            generation: 1,
+            frame_seq: input.frame_seq,
+            structural_revision: input.structural_revision,
+            semantic_revision: input.structural_revision,
+        },
+        geometry: SurfaceGeometry {
+            origin_logical: [0.0, 0.0],
+            size_logical: [frame.width(), frame.height()],
+            scale_120: 120,
+            transform: 0,
+        },
+        surface_origin_px: [0, 0],
+        crop_offset_px: [0, 0],
+        native_frame: frame,
+        png: input.png_bytes.clone(),
+    })
+}
+
+fn build_mark_candidates(controls: &[BoundControl]) -> Vec<MarkCandidate> {
+    controls
+        .iter()
+        .enumerate()
+        .map(|(idx, control)| MarkCandidate {
+            id: (idx + 1) as u32,
+            role: control.role.clone(),
+            name: None,
+            name_status: NameStatus::Missing,
+            states: Vec::new(),
+            actions: Vec::new(),
+            bounds_logical: control.bounds_logical,
+            visible: true,
+            enabled: true,
+            interactive: true,
+            key: Some(control.object_path.clone()),
+            parent: None,
+        })
+        .collect()
+}
+
+fn annotation_request(annotation: &Annotation) -> AnnotationRequest {
+    AnnotationRequest {
+        mode: annotation.mode,
+        strategy: annotation.strategy,
+        cursor: annotation.offset.unwrap_or(0),
+        limit: annotation.max_marks.unwrap_or(32),
+        bar_edge: None,
+        draw_labels: annotation.labels.unwrap_or(true),
+        role_filter: annotation.role.clone(),
+        action_filter: annotation.action.clone(),
+    }
+}
+
+fn rgb_to_rgba(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity((raw.len() / 3) * 4);
+    for chunk in raw.as_chunks::<3>().0 {
+        out.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
+    }
+    out
+}
