@@ -233,3 +233,38 @@ fn bluetooth_discovery_search_hit_targets_nearby_heading() {
     assert_eq!(discovery.scroll_key, "bt-heading-nearby");
     assert_eq!(discovery.focus_key, "bluetooth-discovery-toggle");
 }
+
+#[test]
+fn bluetooth_nearby_empty_scan_transfers_focus_to_heading_toggle() {
+    let (host, mut rt) = open_page_at_size(SettingsPage::Bluetooth, (760.0, 520.0));
+    let _ = rt.update_state(|state, _| {
+        state.search_query.replace_text("pair");
+        true
+    });
+    clear_all_devices(&mut rt, &host);
+    step_expect_frame(&mut rt, "bt empty lists before inline scan");
+    settle_frames(&mut rt);
+    assert!(has_key(&rt, "bluetooth-nearby-empty-scan"));
+
+    let _ = rt.update_state(|_state, tx| {
+        tx.focus_when_shown("bluetooth-nearby-empty-scan", true);
+        true
+    });
+    step_expect_frame(&mut rt, "bt inline scan focused");
+    settle_frames(&mut rt);
+    assert_eq!(
+        focused_key(&rt).as_deref(),
+        Some("bluetooth-nearby-empty-scan")
+    );
+
+    let _ = rt.key_event(KeyEvent::from(Key::Enter), true, false);
+    let _ = rt.key_event(KeyEvent::from(Key::Enter), false, false);
+    step_expect_frame(&mut rt, "bt scanning after keyboard inline scan");
+    settle_frames(&mut rt);
+    assert!(host.load_bluetooth().adapters[0].discovering);
+    assert!(!has_key(&rt, "bluetooth-nearby-empty-scan"));
+    assert_eq!(
+        focused_key(&rt).as_deref(),
+        Some("bluetooth-discovery-toggle")
+    );
+}

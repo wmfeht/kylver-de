@@ -15,6 +15,17 @@ use crate::controls::{
 use crate::search::SearchQuery;
 use crate::state::{BluetoothAdapterPendingOp, BluetoothDiscoveryFailure, SettingsState};
 
+fn toggle_adapter_discovery(s: &mut SettingsState) -> bool {
+    let Some(live) = s.bluetooth.default_adapter() else {
+        return false;
+    };
+    if !live.powered {
+        return false;
+    }
+    s.bluetooth_set_discovery(!live.discovering);
+    true
+}
+
 pub(super) fn discovery_toggle_button(
     look: &KylverLook,
     key: String,
@@ -34,11 +45,22 @@ pub(super) fn discovery_toggle_button(
         discovering,
         disabled,
         |s, _| {
-            let Some(live) = s.bluetooth.default_adapter() else {
-                return;
-            };
-            if live.powered {
-                s.bluetooth_set_discovery(!live.discovering);
+            toggle_adapter_discovery(s);
+        },
+    )
+}
+
+fn nearby_empty_scan_button(look: &KylverLook, disabled: bool) -> El {
+    action_button(
+        look,
+        "bluetooth-nearby-empty-scan".to_owned(),
+        "Start Scan",
+        Some(IconName::Search),
+        false,
+        disabled,
+        |s, _| {
+            if toggle_adapter_discovery(s) && !s.has_focused_text_input() {
+                s.set_bluetooth_pending_focus("bluetooth-discovery-toggle");
             }
         },
     )
@@ -174,12 +196,7 @@ fn nearby_empty_row(
         );
     }
     let pending = state.bluetooth_adapter_pending(BluetoothAdapterPendingOp::Discovery);
-    let action = discovery_toggle_button(
-        look,
-        "bluetooth-nearby-empty-scan".to_owned(),
-        false,
-        !adapter.powered || pending,
-    );
+    let action = nearby_empty_scan_button(look, !adapter.powered || pending);
     empty_row_with_action(
         look,
         "bluetooth-nearby-empty",

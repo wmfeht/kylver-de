@@ -342,8 +342,12 @@ impl SettingsState {
         });
     }
 
+    fn bluetooth_adapter_powered(&self) -> bool {
+        self.bluetooth.default_adapter().is_some_and(|a| a.powered)
+    }
+
     pub(crate) fn retry_bluetooth_discovery(&mut self, retry_focus: bool) -> bool {
-        if !self.bluetooth.default_adapter().is_some_and(|a| a.powered) {
+        if !self.bluetooth_adapter_powered() {
             return false;
         }
         let target = self
@@ -508,9 +512,13 @@ impl SettingsState {
     }
 
     fn restore_discovery_retry_focus(&mut self) {
-        if !std::mem::take(&mut self.hardware_ops.bluetooth.pending_discovery_retry_focus)
-            || self.has_focused_text_input()
-        {
+        if !std::mem::take(&mut self.hardware_ops.bluetooth.pending_discovery_retry_focus) {
+            return;
+        }
+        if self.has_focused_text_input() {
+            return;
+        }
+        if !self.bluetooth_adapter_powered() {
             return;
         }
         let target = if self.bluetooth_discovery_failure().is_none() {
@@ -1070,6 +1078,40 @@ mod tests {
             state.nav.pending_focus_target.as_deref(),
             Some("bluetooth-discovery-retry")
         );
+        assert!(!state.hardware_ops.bluetooth.pending_discovery_retry_focus);
+    }
+
+    #[test]
+    fn async_discovery_retry_skips_focus_when_adapter_powers_off_or_disappears() {
+        let host = Arc::new(InMemorySettingsHost::new());
+        let mut state = SettingsState::new(host.clone(), SettingsPage::Bluetooth);
+        state.set_force_bluetooth_async(true);
+
+        host.set_bluetooth_discovery_error(Some("adapter busy".to_owned()));
+        state.bluetooth_set_discovery(true);
+        wait_for_completion(&mut state);
+        assert!(state.bluetooth_discovery_failure().is_some());
+
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        state.hardware_ops.bluetooth.discovery_failure = None;
+        state.hardware_ops.bluetooth.pending_discovery_retry_focus = true;
+        state.hardware_ops.bluetooth.pending_discovery_target = Some(true);
+        state.run_bluetooth_adapter_op(BluetoothAdapterPendingOp::Discovery, move |_h| {
+            let _ = release_rx.recv();
+            Err("adapter powered off mid-retry".to_owned())
+        });
+        host.bluetooth_set_powered(false)
+            .expect("power off adapter");
+        release_tx.send(()).expect("release retry");
+        wait_for_completion(&mut state);
+        assert_eq!(state.bluetooth_discovery_failure(), None);
+        assert_eq!(state.nav.pending_focus_target, None);
+        assert!(!state.hardware_ops.bluetooth.pending_discovery_retry_focus);
+
+        state.bluetooth.adapters.clear();
+        state.hardware_ops.bluetooth.pending_discovery_retry_focus = true;
+        state.restore_discovery_retry_focus();
+        assert_eq!(state.nav.pending_focus_target, None);
         assert!(!state.hardware_ops.bluetooth.pending_discovery_retry_focus);
     }
 }
