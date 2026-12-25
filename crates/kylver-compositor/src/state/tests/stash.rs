@@ -241,7 +241,7 @@ struct ShellSession {
 impl ShellSession {
     fn connect(display: &mut Display<KylverState>, state: &mut KylverState) -> Self {
         let mut client = DesktopClient::connect(display, state, ClientState::trusted_shell());
-        assert_eq!(client.events.globals["kylver_shell_manager_v1"].1, 18);
+        assert_eq!(client.events.globals["kylver_shell_manager_v1"].1, 19);
         let manager = client.bind(6);
         client.pump(display, state);
         Self { client, manager }

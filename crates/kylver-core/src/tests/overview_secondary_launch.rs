@@ -84,6 +84,7 @@ fn assert_single_gimp_launch(effects: &[Effect]) {
     assert_eq!(
         launches,
         vec![&Effect::LaunchDesktopApp {
+            request_id: 1,
             desktop_id: "org.gimp.GIMP".to_owned(),
             target_workspace: 1,
             target_output: OutputId::DEFAULT,

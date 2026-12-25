@@ -109,12 +109,17 @@ fn strong_match_suppresses_ghost_until_filter_clears() {
     assert_eq!(state.overview().sections.len(), 2); // WS 1 + STASH
 }
 
-fn assert_ghost_launch(state: &mut CompositorState, mode: CloseOverviewMode) {
+fn assert_ghost_launch(
+    state: &mut CompositorState,
+    mode: CloseOverviewMode,
+    expected_request_id: u64,
+) {
     let _ = reduce(state, Action::OverviewSetFilter("gimp".to_owned()));
     assert_ghost_selected(state);
     let launch_fx = reduce(state, Action::CloseOverview { mode });
     assert!(!state.is_overview_active());
     assert!(launch_fx.contains(&Effect::LaunchDesktopApp {
+        request_id: expected_request_id,
         desktop_id: "org.gimp.GIMP".to_owned(),
         target_workspace: 1,
         target_output: OutputId::DEFAULT,
@@ -124,9 +129,9 @@ fn assert_ghost_launch(state: &mut CompositorState, mode: CloseOverviewMode) {
 #[test]
 fn confirming_then_pulling_ghost_after_reopening_launches_twice_on_origin() {
     let (mut state, _) = search_overview();
-    assert_ghost_launch(&mut state, CloseOverviewMode::Confirm);
+    assert_ghost_launch(&mut state, CloseOverviewMode::Confirm, 1);
     let _ = reduce(&mut state, Action::OpenOverview);
-    assert_ghost_launch(&mut state, CloseOverviewMode::PullToCurrent);
+    assert_ghost_launch(&mut state, CloseOverviewMode::PullToCurrent, 2);
 }
 
 #[test]
@@ -244,6 +249,7 @@ fn removing_selected_window_clears_launch_activation_and_requires_fresh_choice()
     assert_eq!(
         launches[0],
         &Effect::LaunchDesktopApp {
+            request_id: 1,
             desktop_id: "org.gimp.GIMP".to_owned(),
             target_workspace: 1,
             target_output: OutputId::DEFAULT,
@@ -344,6 +350,7 @@ fn removing_unrelated_window_retains_selection_and_typing_stays_fast() {
         },
     );
     assert!(fx.contains(&Effect::LaunchDesktopApp {
+        request_id: 1,
         desktop_id: "org.gimp.GIMP".to_owned(),
         target_workspace: 1,
         target_output: OutputId::DEFAULT,

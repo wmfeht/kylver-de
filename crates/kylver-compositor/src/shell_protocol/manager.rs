@@ -92,7 +92,7 @@ pub(super) fn destroyed(
     client_id: ClientId,
     resource: &KylverShellManagerV1,
 ) {
-    disconnect(state, resource);
+    disconnect(state, &client_id, resource);
     let pruned = state.shell.remove_panels_for_client(&client_id);
     if !pruned.is_empty() {
         let removed_hdr_popover = pruned.iter().any(|p| p.panel_key == HDR_POPOVER_PANEL_KEY);
@@ -117,8 +117,13 @@ pub(super) fn destroyed(
     state.needs_redraw = true;
 }
 
-pub(super) fn disconnect(state: &mut KylverState, resource: &KylverShellManagerV1) {
+pub(super) fn disconnect(
+    state: &mut KylverState,
+    client_id: &ClientId,
+    resource: &KylverShellManagerV1,
+) {
     state.shell.remove_manager(resource);
+    state.on_shell_launch_client_disconnected(client_id);
     if !state.shell.is_connected() {
         state.on_shell_activity_disconnected();
     }
@@ -241,6 +246,17 @@ fn handle_command(
         SyncActivitySnapshot { json_payload } => {
             payloads::sync_activity(state, client, &json_payload)
         }
+        other => handle_hdr_or_launch_command(state, client, other),
+    }
+}
+
+fn handle_hdr_or_launch_command(
+    state: &mut KylverState,
+    client: &Client,
+    request: kylver_shell_manager_v1::Request,
+) {
+    use kylver_shell_manager_v1::Request::*;
+    match request {
         SetWindowHdr {
             window_id_lo,
             window_id_hi,
@@ -285,6 +301,19 @@ fn handle_command(
             window_id_hi,
             bypass,
         } => hdr::set_hdr_ab_compare(state, (window_id_lo, window_id_hi), bypass != 0),
+        LaunchDesktopAppResult {
+            request_id_lo,
+            request_id_hi,
+            ok,
+            error_message,
+        } => state.on_shell_launch_desktop_app_result(
+            &client.id(),
+            crate::state::ShellLaunchResult {
+                request_id: unpack_u64(request_id_lo, request_id_hi),
+                ok: ok != 0,
+                error_message: &error_message,
+            },
+        ),
         _ => {}
     }
 }

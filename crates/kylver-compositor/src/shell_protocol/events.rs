@@ -20,7 +20,7 @@ use smithay::reexports::wayland_server::Resource;
 use crate::state::window_scene::WindowKind;
 
 use super::{
-    ShellPanelRecord, ShellProtocolState,
+    LaunchDesktopAppDispatch, ShellPanelRecord, ShellProtocolState,
     payloads::{
         send_hdr_state_snapshot, send_keybinds_snapshot, send_state_snapshot, send_theme_changed,
     },
@@ -401,6 +401,28 @@ impl ShellProtocolState {
             }
         }
         sent
+    }
+
+    pub fn send_launch_desktop_app_tracked(
+        &mut self,
+        request_id: u64,
+        desktop_id: &str,
+        target_workspace: u32,
+    ) -> LaunchDesktopAppDispatch {
+        self.managers.retain(|(_, mgr)| mgr.is_alive());
+        let ws = target_workspace.max(1);
+        let (lo, hi) = kylver_protocol::wayland::pack_u64(request_id);
+        if let Some((client_id, manager)) =
+            self.managers.iter().find(|(_, mgr)| mgr.version() >= 19)
+        {
+            manager.launch_desktop_app_tracked(lo, hi, desktop_id.to_owned(), ws);
+            return LaunchDesktopAppDispatch::Tracked(client_id.clone());
+        }
+        if self.send_launch_desktop_app(desktop_id, ws) {
+            LaunchDesktopAppDispatch::Legacy
+        } else {
+            LaunchDesktopAppDispatch::Disconnected
+        }
     }
 
     /// Broadcasts `kylver_shell_manager_v1.hdr_popover_command` to live v7+ shell managers.

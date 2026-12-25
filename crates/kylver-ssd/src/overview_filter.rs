@@ -127,6 +127,8 @@ pub struct CompiledOverviewHud {
     /// [`rune::text::Atlas`].
     pub instances: Vec<Instance>,
     pub stash_button_rect: Option<Rect>,
+    pub retry_button_rect: Option<Rect>,
+    pub edit_search_button_rect: Option<Rect>,
 }
 
 /// Quantizes `max_width` into `[OVERVIEW_FILTER_BAR_MIN_WIDTH, OVERVIEW_FILTER_BAR_MAX_WIDTH]`

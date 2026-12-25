@@ -61,7 +61,7 @@ pub(crate) fn close_overview_abruptly(state: &mut CompositorState) {
     state.overview.all_items.clear();
 }
 
-fn reset_overview_state_fields(state: &mut CompositorState) {
+pub(super) fn reset_overview_state_fields(state: &mut CompositorState) {
     state.overview.active = false;
     state.overview.selected = None;
     state.overview.hovered = None;
@@ -77,12 +77,13 @@ fn reset_overview_state_fields(state: &mut CompositorState) {
     state.overview.manual_scroll = false;
     state.overview.reveal_action = None;
     state.overview.selection_notice = None;
+    state.overview.launch_failure = None;
     state.overview.preferred_col = None;
     state.overview.camera_x = 0.0;
     state.overview.camera_y = 0.0;
 }
 
-fn cancel_active_grab_for_overview(ctx: &mut ReduceCtx<'_, '_>, ws: u32) {
+pub(super) fn cancel_active_grab_for_overview(ctx: &mut ReduceCtx<'_, '_>, ws: u32) {
     let grab = ctx.state.active_grab.take();
     let was_plugin = ctx.state.drag_plugin_handled;
     ctx.state.drag_plugin_handled = false;
@@ -142,6 +143,7 @@ fn open_overview_internal(ctx: &mut ReduceCtx<'_, '_>) {
     ctx.state.overview.manual_scroll = false;
     ctx.state.overview.reveal_action = None;
     ctx.state.overview.selection_notice = None;
+    ctx.state.overview.launch_failure = None;
     ctx.state.overview.preferred_col = None;
     ctx.state.overview.camera_x = 0.0;
     ctx.state.overview.camera_y = 0.0;
@@ -168,7 +170,7 @@ fn open_overview_internal(ctx: &mut ReduceCtx<'_, '_>) {
     ctx.layout_dirty = true;
 }
 
-fn restore_overview_saved_decorations(state: &mut CompositorState) {
+pub(super) fn restore_overview_saved_decorations(state: &mut CompositorState) {
     let saved_poses = std::mem::take(&mut state.overview_saved_poses);
     for (id, saved_pose) in saved_poses {
         state
@@ -186,14 +188,14 @@ fn restore_overview_saved_decorations(state: &mut CompositorState) {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct OverviewOrigin {
-    output: OutputId,
-    workspace: u32,
-    window: Option<WindowId>,
-    preview_workspace: u32,
+pub(super) struct OverviewOrigin {
+    pub(super) output: OutputId,
+    pub(super) workspace: u32,
+    pub(super) window: Option<WindowId>,
+    pub(super) preview_workspace: u32,
 }
 
-fn restore_overview_origin_context(ctx: &mut ReduceCtx<'_, '_>, origin: OverviewOrigin) {
+pub(super) fn restore_overview_origin_context(ctx: &mut ReduceCtx<'_, '_>, origin: OverviewOrigin) {
     if let Some(target_output) = ctx.state.resolve_live_independent_output(origin.output)
         && ctx.state.focused_output != target_output
     {
@@ -222,6 +224,8 @@ pub(crate) fn close_overview_internal(ctx: &mut ReduceCtx<'_, '_>, mode: CloseOv
         preview_workspace: ctx.state.overview.workspace,
     };
     let selected_item = ctx.state.overview.selected_item.clone();
+    let filter_query = ctx.state.overview.filter_query.clone();
+    let stash_only = ctx.state.overview.stash_only;
     let stash_plan = selected_stash_plan(ctx.state, selected_item.as_ref());
 
     if mode != CloseOverviewMode::Cancel
@@ -244,7 +248,7 @@ pub(crate) fn close_overview_internal(ctx: &mut ReduceCtx<'_, '_>, mode: CloseOv
         close_overview_stashed_window(ctx, origin, mode, (win_id, &plan));
         return;
     }
-    close_overview_commit(ctx, mode, origin, selected_item);
+    close_overview_commit(ctx, mode, origin, (selected_item, filter_query, stash_only));
 }
 
 fn close_overview_cancel(ctx: &mut ReduceCtx<'_, '_>, origin: OverviewOrigin) {
@@ -265,16 +269,19 @@ fn close_overview_commit(
     ctx: &mut ReduceCtx<'_, '_>,
     mode: CloseOverviewMode,
     origin: OverviewOrigin,
-    selected_item: Option<OverviewItemId>,
+    selection: (Option<OverviewItemId>, String, bool),
 ) {
+    let (selected_item, filter_query, stash_only) = selection;
     if let Some(OverviewItemId::GhostApp(desktop_id)) = selected_item {
-        restore_overview_origin_context(ctx, origin);
-        ctx.effects.push(crate::effect::Effect::LaunchDesktopApp {
-            desktop_id,
-            target_workspace: origin.workspace,
-            target_output: origin.output,
-        });
-        ctx.layout_dirty = true;
+        super::overview_launch::emit_ghost_launch(
+            ctx,
+            origin,
+            super::overview_launch::GhostLaunchSpec {
+                desktop_id,
+                filter_query,
+                stash_only,
+            },
+        );
         return;
     }
 
@@ -692,6 +699,9 @@ pub(crate) fn apply_overview_filter_for_query_edit(
     state.overview.manual_scroll = false;
     state.overview.reveal_action = None;
     state.overview.selection_notice = None;
+    if !query_unchanged {
+        state.overview.launch_failure = None;
+    }
     apply_ranked_overview_items(state, ranked, true, OverviewWindowChange::None);
     true
 }

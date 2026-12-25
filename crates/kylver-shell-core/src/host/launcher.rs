@@ -370,6 +370,14 @@ impl<T: HostTransport> HostRuntime<T> {
         match outcome {
             LaunchOutcome::Launch(result) => self.handle_launch_result(result),
             LaunchOutcome::RemoveRecent(result) => self.handle_remove_recent_result(result),
+            LaunchOutcome::DesktopApp(result) => {
+                let error = result.error.as_deref().unwrap_or("");
+                let _ = self.wayland.launch_desktop_app_result(
+                    result.request_id,
+                    result.error.is_none(),
+                    error,
+                );
+            }
         }
     }
 

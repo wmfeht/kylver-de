@@ -200,6 +200,9 @@ fn overview_confirm_outcome(
     modifiers: KeyModifiers,
     overview: &OverviewState,
 ) -> OverviewKeyOutcome {
+    if !modifiers.shift && overview.launch_failure.is_some() {
+        return OverviewKeyOutcome::Actions(vec![Action::OverviewRetryFailedLaunch]);
+    }
     if overview.selected_item.is_none() {
         if !modifiers.shift && overview_can_confirm_empty_preview(overview) {
             return OverviewKeyOutcome::Actions(vec![Action::CloseOverview {
@@ -217,7 +220,9 @@ fn overview_confirm_outcome(
 }
 
 fn overview_escape_outcome(overview: &OverviewState) -> OverviewKeyOutcome {
-    let action = if !overview.filter_query.is_empty() {
+    let action = if overview.launch_failure.is_some() {
+        Action::OverviewDismissLaunchFailure
+    } else if !overview.filter_query.is_empty() {
         Action::OverviewFilterClear
     } else if overview.stash_only {
         Action::OverviewSetStashFilter(false)

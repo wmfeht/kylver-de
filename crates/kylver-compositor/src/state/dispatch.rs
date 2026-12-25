@@ -643,6 +643,7 @@ impl KylverState {
         } else {
             self.overview_pan_drag = false;
             self.overview_stash_hovered = false;
+            self.overview_launch_button_hovered = None;
             if !ctx.skip_tab_badge_refresh {
                 self.refresh_tab_badge_cache();
             }

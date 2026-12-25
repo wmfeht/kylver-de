@@ -29,6 +29,7 @@ mod overview_decorations;
 mod overview_filter;
 mod overview_global;
 mod overview_guards;
+mod overview_launch_recovery;
 mod overview_layout;
 mod overview_navigation;
 mod overview_secondary_launch;

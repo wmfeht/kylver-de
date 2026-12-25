@@ -233,6 +233,34 @@ impl KylverState {
         self.deliver_touch_down_to_target(target, origin, delivery);
     }
 
+    fn try_handle_overview_hud_touch(
+        &mut self,
+        pt: smithay::utils::Point<f32, Logical>,
+        time_msec: u32,
+    ) -> bool {
+        match self.overview_filter_bar_hit(pt) {
+            super::overview::OverviewFilterBarHit::StashToggle => {
+                self.dispatch(Action::OverviewToggleStashFilter);
+                return true;
+            }
+            super::overview::OverviewFilterBarHit::Bar => return true,
+            super::overview::OverviewFilterBarHit::None => {}
+        }
+        match self.overview_launch_failure_hit(pt) {
+            super::overview::OverviewTargetStripHit::Retry => {
+                self.dispatch(Action::OverviewRetryFailedLaunch);
+                self.sync_pointer_focus_if_changed(time_msec);
+                true
+            }
+            super::overview::OverviewTargetStripHit::EditSearch => {
+                self.dispatch(Action::OverviewDismissLaunchFailure);
+                true
+            }
+            super::overview::OverviewTargetStripHit::Strip => true,
+            super::overview::OverviewTargetStripHit::None => false,
+        }
+    }
+
     fn handle_overview_touch_down(&mut self, delivery: TouchDownDelivery) {
         if let Some(grab_data) = self.touch.grab_start_data() {
             if let Some((target @ FocusTarget::ShellPanel(_), origin)) = grab_data.focus {
@@ -255,15 +283,9 @@ impl KylverState {
             return;
         }
         let pt = (delivery.pos.x as f32, delivery.pos.y as f32).into();
-        match self.overview_filter_bar_hit(pt) {
-            super::overview::OverviewFilterBarHit::StashToggle => {
-                self.dispatch(Action::OverviewToggleStashFilter);
-                return;
-            }
-            super::overview::OverviewFilterBarHit::Bar => return,
-            super::overview::OverviewFilterBarHit::None => {}
-        }
-        if self.overview_empty_state_contains(pt) {
+        if self.try_handle_overview_hud_touch(pt, delivery.time_msec)
+            || self.overview_empty_state_contains(pt)
+        {
             return;
         }
         if let Some(item) = self.overview_item_at(pt.x, pt.y) {

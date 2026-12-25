@@ -533,6 +533,13 @@ pub enum Action {
     },
     /// Replace the synced Start Menu application catalog used for ghost launcher cards in `Mod+O`.
     SyncAppCatalog(Vec<AppCatalogEntry>),
+    OverviewLaunchFinished {
+        request_id: u64,
+        ok: bool,
+        error: Option<String>,
+    },
+    OverviewRetryFailedLaunch,
+    OverviewDismissLaunchFailure,
     /// Move overview selection horizontally by `delta` (wrapping around visible items).
     OverviewSelectDelta(i32),
     /// Move overview selection spatially in 2D grid mode (or horizontally in filtered row mode).

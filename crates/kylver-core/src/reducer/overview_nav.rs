@@ -30,6 +30,7 @@ pub(crate) fn select_overview_item(
     state.overview.manual_scroll = false;
     state.overview.reveal_action = None;
     state.overview.selection_notice = None;
+    state.overview.launch_failure = None;
     state.overview.sync_window_mirrors();
 }
 

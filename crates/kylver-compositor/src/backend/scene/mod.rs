@@ -63,7 +63,6 @@ pub(crate) use self::hdr_resolve::{
 pub(crate) use self::lock_render::collect_lock_icc_digests;
 #[cfg(test)]
 pub(crate) use self::render_frame_prep::visible_surface_icc_digests;
-#[cfg(test)]
 pub(crate) use self::render_overlays::{OverviewStripPlacement, overview_target_strip_rect};
 #[cfg(test)]
 pub(crate) use self::tests::scene_gpu_guard;

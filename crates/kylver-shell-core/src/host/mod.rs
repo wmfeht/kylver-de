@@ -336,6 +336,12 @@ pub(super) struct ClipboardCopyResult {
 pub(super) enum LaunchOutcome {
     Launch(LaunchResult),
     RemoveRecent(RemoveRecentResult),
+    DesktopApp(DesktopAppLaunchResult),
+}
+
+pub(super) struct DesktopAppLaunchResult {
+    request_id: u64,
+    error: Option<String>,
 }
 
 pub(super) struct LaunchResult {

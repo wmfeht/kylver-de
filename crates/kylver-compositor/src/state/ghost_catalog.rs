@@ -7,7 +7,8 @@ use std::{collections::HashMap, time::Instant};
 
 use kylver_core::{Action, OutputId, WindowId};
 use kylver_protocol::ipc::AppCatalogWireEntry;
-use tracing::info;
+use smithay::reexports::wayland_server::backend::ClientId;
+use tracing::{info, warn};
 
 use super::{
     CachedGhostAppMeta, GHOST_LAUNCH_AFFINITY_TTL, KylverState,
@@ -22,13 +23,20 @@ fn non_empty_or(value: &str, fallback: &str) -> String {
     }
 }
 
+pub(crate) struct ShellLaunchResult<'a> {
+    pub(crate) request_id: u64,
+    pub(crate) ok: bool,
+    pub(crate) error_message: &'a str,
+}
+
 impl KylverState {
     pub(super) fn record_ghost_launch_affinity(
         &mut self,
-        desktop_id: &str,
+        request: (u64, &str),
         target: (u32, OutputId),
         now: Instant,
     ) {
+        let (request_id, desktop_id) = request;
         let (target_workspace, target_output) = target;
         self.pending_ghost_launches
             .retain(|entry| entry.expires_at > now);
@@ -44,6 +52,7 @@ impl KylverState {
             .map_or_else(String::new, |m| m.exec_basename.clone());
         self.pending_ghost_launches
             .push(PendingGhostLaunchAffinity {
+                request_id,
                 desktop_id: desktop_id.to_owned(),
                 app_id,
                 exec_basename,
@@ -51,6 +60,83 @@ impl KylverState {
                 target_output,
                 expires_at: now + GHOST_LAUNCH_AFFINITY_TTL,
             });
+    }
+
+    pub(super) fn discard_ghost_launch_affinity(&mut self, request_id: u64) -> bool {
+        let before = self.pending_ghost_launches.len();
+        self.pending_ghost_launches
+            .retain(|entry| entry.request_id != request_id);
+        self.pending_ghost_launches.len() != before
+    }
+
+    pub(super) fn record_ghost_shell_request(&mut self, request_id: u64, client_id: ClientId) {
+        let pending_launches = &self.core.overview().pending_launches;
+        self.pending_ghost_shell_requests.retain(|id, _| {
+            pending_launches
+                .iter()
+                .any(|attempt| attempt.request_id == *id)
+        });
+        self.pending_ghost_shell_requests
+            .insert(request_id, client_id);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_ghost_shell_request_ids(&self) -> Vec<u64> {
+        let mut ids: Vec<u64> = self.pending_ghost_shell_requests.keys().copied().collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    pub(crate) fn on_shell_launch_desktop_app_result(
+        &mut self,
+        client_id: &ClientId,
+        result: ShellLaunchResult<'_>,
+    ) {
+        if self.pending_ghost_shell_requests.get(&result.request_id) != Some(client_id) {
+            return;
+        }
+        self.pending_ghost_shell_requests.remove(&result.request_id);
+        let error = if result.ok {
+            None
+        } else {
+            let discarded = self.discard_ghost_launch_affinity(result.request_id);
+            let msg = result.error_message.trim();
+            warn!(
+                request_id = result.request_id,
+                discarded_affinity = discarded,
+                error = msg,
+                "shell reported failed overview ghost launch"
+            );
+            Some(if msg.is_empty() {
+                "Launch failed".to_owned()
+            } else {
+                msg.to_owned()
+            })
+        };
+        self.dispatch(Action::OverviewLaunchFinished {
+            request_id: result.request_id,
+            ok: result.ok,
+            error,
+        });
+    }
+
+    pub(crate) fn on_shell_launch_client_disconnected(&mut self, client_id: &ClientId) {
+        let mut orphaned: Vec<u64> = self
+            .pending_ghost_shell_requests
+            .iter()
+            .filter_map(|(&req_id, owner)| (owner == client_id).then_some(req_id))
+            .collect();
+        orphaned.sort_unstable();
+        for request_id in orphaned {
+            self.on_shell_launch_desktop_app_result(
+                client_id,
+                ShellLaunchResult {
+                    request_id,
+                    ok: false,
+                    error_message: "Shell disconnected before launch completed",
+                },
+            );
+        }
     }
 
     pub(super) fn take_matching_ghost_launch_affinity(

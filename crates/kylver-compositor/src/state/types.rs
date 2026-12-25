@@ -524,6 +524,7 @@ pub(super) const MAX_PENDING_GHOST_LAUNCH_AFFINITIES: usize = 16;
 /// user switches workspaces during startup.
 #[derive(Debug, Clone)]
 pub(super) struct PendingGhostLaunchAffinity {
+    pub(super) request_id: u64,
     pub(super) desktop_id: String,
     pub(super) app_id: String,
     pub(super) exec_basename: String,

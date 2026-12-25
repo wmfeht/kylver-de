@@ -161,6 +161,7 @@ mod xdg_output;
 
 pub use crate::syncobj::{SurfaceSyncPoints, vulkan_dmabuf_formats};
 use config_input::build_input_watcher;
+pub(crate) use ghost_catalog::ShellLaunchResult;
 use init::build_kylver_state;
 #[cfg(test)]
 use modals::resolve_acyclic_modal_parent;
@@ -481,6 +482,7 @@ pub struct KylverState {
     app_catalog_cache: HashMap<String, CachedGhostAppMeta>,
     /// Short-lived workspace affinities for recently launched overview ghost apps (`15 s` TTL).
     pending_ghost_launches: Vec<PendingGhostLaunchAffinity>,
+    pending_ghost_shell_requests: HashMap<u64, ClientId>,
     /// Newly mapped windows that have not yet received their first non-empty `app_id` (or an
     /// explicit `xdg_activation_v1` routing), eligible once for ghost-launch workspace affinity.
     unrouted_new_windows: HashSet<WindowId>,
@@ -702,6 +704,7 @@ pub struct KylverState {
     /// Whether a right-button drag pan is currently active inside overview mode.
     overview_pan_drag: bool,
     pub(crate) overview_stash_hovered: bool,
+    pub(crate) overview_launch_button_hovered: Option<kylver_ssd::OverviewLaunchFailureAction>,
     /// Active libinput multi-finger touchpad swipe gesture state.
     active_swipe: Option<ActiveSwipeGesture>,
     /// Cached `(1-based tab index, total tabs)` per `(workspace, window_id)` snapshotted before

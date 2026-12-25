@@ -367,6 +367,7 @@ fn overview_target_strip_compiles_distinct_states_and_quantizes_width() {
         stashed: false,
         revealing: None,
         notice: None,
+        launch_failure: None,
         stash_restore: None,
         shortcuts: OverviewTargetShortcuts::default(),
         max_width: 450,
@@ -412,21 +413,24 @@ fn overview_target_strip_compiles_distinct_states_and_quantizes_width() {
         "Revealing · Press again to unstash"
     );
 
+    assert_untitled_and_quantized_target_strip();
+}
+
+fn assert_untitled_and_quantized_target_strip() {
     let untitled = OverviewTargetStripSpec {
         title: "  ".to_owned(),
         app_id: "foot".to_owned(),
         ..OverviewTargetStripSpec::default()
     };
-    assert_eq!(target_strip_display_title(&untitled), "foot");
     assert_eq!(
-        target_strip_display_title(&OverviewTargetStripSpec::default()),
-        "Untitled"
+        (
+            target_strip_display_title(&untitled),
+            target_strip_display_title(&OverviewTargetStripSpec::default()),
+            quantize_target_strip_width(100),
+            quantize_target_strip_width(1200) <= OVERVIEW_TARGET_STRIP_MAX_WIDTH,
+        ),
+        ("foot", "Untitled", OVERVIEW_TARGET_STRIP_MIN_WIDTH, true)
     );
-    assert_eq!(
-        quantize_target_strip_width(100),
-        OVERVIEW_TARGET_STRIP_MIN_WIDTH
-    );
-    assert!(quantize_target_strip_width(1200) <= OVERVIEW_TARGET_STRIP_MAX_WIDTH);
 }
 
 #[test]
@@ -441,6 +445,7 @@ fn overview_target_strip_compiles_selection_notices_with_distinct_keys() {
         stashed: false,
         revealing: None,
         notice: None,
+        launch_failure: None,
         stash_restore: None,
         shortcuts: OverviewTargetShortcuts::default(),
         max_width: 450,
@@ -483,4 +488,56 @@ fn overview_target_strip_compiles_selection_notices_with_distinct_keys() {
             "Match changed · Choose again",
         )
     );
+}
+
+fn assert_failure_buttons(compiled: &CompiledOverviewHud) {
+    assert_eq!(compiled.height, OVERVIEW_STASH_TARGET_STRIP_HEIGHT);
+    let retry = compiled.retry_button_rect.expect("retry button rect");
+    let edit = compiled
+        .edit_search_button_rect
+        .expect("edit search button rect");
+    assert!(
+        retry.width > 0.0
+            && retry.height > 0.0
+            && edit.width > 0.0
+            && edit.height > 0.0
+            && retry.x + retry.width <= edit.x + 0.5
+            && edit.x + edit.width <= compiled.width as f32 + 0.5
+    );
+}
+
+#[test]
+fn overview_target_strip_compiles_launch_failure_buttons_and_hover_keys() {
+    let tokens = SemanticTokens::dark_default();
+    let mut engine = SsdEngine::new(&tokens, 1);
+
+    let spec = OverviewTargetStripSpec {
+        title: "Failed to launch GIMP".to_owned(),
+        app_id: "org.gimp.GIMP".to_owned(),
+        origin_badge: Some("FAILED".to_owned()),
+        launch_failure: Some(OverviewLaunchFailureInfo {
+            error: "executable `/nonexistent/gimp` was not found".to_owned(),
+            hovered_action: None,
+        }),
+        max_width: 640,
+        ..OverviewTargetStripSpec::default()
+    };
+    let compiled = engine.compile_overview_hud(
+        OverviewHudSpec::TargetStrip(&spec),
+        ThemeRef::new(&tokens, 1),
+    );
+    assert_failure_buttons(&compiled);
+
+    let retry_hover = OverviewTargetStripSpec {
+        launch_failure: Some(OverviewLaunchFailureInfo {
+            error: "executable `/nonexistent/gimp` was not found".to_owned(),
+            hovered_action: Some(OverviewLaunchFailureAction::Retry),
+        }),
+        ..spec
+    };
+    let retry_hover_c = engine.compile_overview_hud(
+        OverviewHudSpec::TargetStrip(&retry_hover),
+        ThemeRef::new(&tokens, 1),
+    );
+    assert_ne!(compiled.cache_key, retry_hover_c.cache_key);
 }

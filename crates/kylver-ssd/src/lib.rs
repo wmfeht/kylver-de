@@ -92,11 +92,12 @@ pub use overview_section::{
     overview_section_header_cache_key, quantize_section_header_width,
 };
 pub use overview_target::{
-    OVERVIEW_STASH_TARGET_STRIP_HEIGHT, OVERVIEW_STASH_TARGET_STRIP_MAX_WIDTH,
-    OVERVIEW_TARGET_STRIP_HEIGHT, OVERVIEW_TARGET_STRIP_MAX_WIDTH, OVERVIEW_TARGET_STRIP_MIN_WIDTH,
-    OverviewStashRestoreInfo, OverviewTargetShortcuts, OverviewTargetStripSpec,
-    overview_target_strip_cache_key, quantize_target_strip_width, target_strip_action_label,
-    target_strip_display_title, target_strip_height, target_strip_width,
+    OVERVIEW_LAUNCH_EDIT_KEY, OVERVIEW_LAUNCH_RETRY_KEY, OVERVIEW_STASH_TARGET_STRIP_HEIGHT,
+    OVERVIEW_STASH_TARGET_STRIP_MAX_WIDTH, OVERVIEW_TARGET_STRIP_HEIGHT,
+    OVERVIEW_TARGET_STRIP_MAX_WIDTH, OVERVIEW_TARGET_STRIP_MIN_WIDTH, OverviewLaunchFailureAction,
+    OverviewLaunchFailureInfo, OverviewStashRestoreInfo, OverviewTargetShortcuts,
+    OverviewTargetStripSpec, overview_target_strip_cache_key, quantize_target_strip_width,
+    target_strip_action_label, target_strip_display_title, target_strip_height, target_strip_width,
 };
 pub use resolve::{
     BleedInsets, ResolvedBorderLayer, ResolvedBorderPaint, ResolvedDecoration, ResolvedGlowLayer,
