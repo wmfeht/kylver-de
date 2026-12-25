@@ -130,14 +130,22 @@ fn assert_transparent_bar_suppressed(rt: &mut Panel) {
         );
     }
 
-    let trans_hits =
-        rt.inspect_state(|s| pages::bar::search_hits(s, &SearchQuery::parse("bar glow")));
-    let glow_hit = trans_hits
-        .iter()
-        .find(|h| h.id == "bar-glow")
-        .expect("bar-glow hit when transparent");
-    assert_eq!(glow_hit.current_value, "Hidden (Transparent)");
-    assert_eq!(glow_hit.focus_key, "settings-bar-background-0");
+    for (query, id) in [
+        ("bar border", "bar-border"),
+        ("bar decoration", "bar-decoration-effects"),
+        ("bar glow", "bar-glow"),
+        ("bar shadow", "bar-shadow"),
+    ] {
+        let trans_hits =
+            rt.inspect_state(|s| pages::bar::search_hits(s, &SearchQuery::parse(query)));
+        let hit = trans_hits
+            .iter()
+            .find(|h| h.id == id)
+            .unwrap_or_else(|| panic!("{id} hit when transparent"));
+        assert_eq!(hit.current_value, "Hidden (Transparent)");
+        assert_eq!(hit.scroll_key, "settings-row-bar-background");
+        assert_eq!(hit.focus_key, "settings-bar-background-0");
+    }
 
     let _ = rt.update_state(|s, _| {
         s.navigate_to(SettingsPage::Appearance);
@@ -163,7 +171,11 @@ fn bar_owns_bar_effects_reports_floating_inheritance_and_suppresses_transparent_
     ] {
         assert!(rt.runtime().find(key).is_some(), "expected `{key}` on Bar");
     }
-    assert!(rt.runtime().find("bar-shell-inherit-notice").is_none());
+    assert!(
+        rt.runtime()
+            .find("settings-row-bar-shell-inherit-notice")
+            .is_none()
+    );
 
     let _ = rt.update_state(|s, _| {
         s.update_shell_config(|cfg| cfg.bar.floating = true);
@@ -202,6 +214,37 @@ fn bar_owns_bar_effects_reports_floating_inheritance_and_suppresses_transparent_
     );
 
     assert_transparent_bar_suppressed(&mut rt);
+}
+
+#[test]
+fn bar_effect_override_precedence_matches_linked_summary_when_parent_effect_is_off() {
+    let (_host, mut rt) = open_page_at_size(SettingsPage::Bar, (SETTINGS_WIDTH, 1800.0));
+    let _ = rt.update_state(|s, _| {
+        s.patch_effects(SurfaceEffectsOverride {
+            bar_decoration_effects: Some(true),
+            glow_enabled: Some(false),
+            shadow_enabled: Some(false),
+            ..SurfaceEffectsOverride::default()
+        });
+        true
+    });
+    step_expect_frame(&mut rt, "bar overridden while parent glow and shadow off");
+    let expected_desc = "Overridden while decoration shadow & glow are active on the bar.";
+    for row_key in ["settings-row-bar-glow", "settings-row-bar-shadow"] {
+        let texts = el_texts_inside(&rt, row_key);
+        assert!(
+            texts.iter().any(|t| t == expected_desc),
+            "expected override description in `{row_key}`, got {texts:?}"
+        );
+    }
+    for (query, id) in [("bar glow", "bar-glow"), ("bar shadow", "bar-shadow")] {
+        let hits = rt.inspect_state(|s| pages::bar::search_hits(s, &SearchQuery::parse(query)));
+        let hit = hits
+            .iter()
+            .find(|h| h.id == id)
+            .unwrap_or_else(|| panic!("missing `{id}` search hit"));
+        assert_eq!(hit.current_value, "Overridden by decoration");
+    }
 }
 
 #[test]

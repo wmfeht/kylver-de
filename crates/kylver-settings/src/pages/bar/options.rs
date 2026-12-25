@@ -264,6 +264,7 @@ fn push_chrome_hits(state: &SettingsState, query: &SearchQuery, hits: &mut Vec<S
         }
         let mut hit = bar_hit(meta, "Bar \u{00B7} Placement", value, focus);
         if transparent {
+            hit.scroll_key = "settings-row-bar-background".to_owned();
             hit = hit.with_parent(transparent_parent_dep());
         }
         hits.push(hit);
@@ -660,10 +661,10 @@ fn push_theme_effect_row(
         return;
     }
     let mut spec = row_spec.meta.row_spec().disabled(!row_spec.parent_on);
-    if !row_spec.parent_on {
-        spec.description = row_spec.parent_off_desc;
-    } else if row_spec.overridden {
+    if row_spec.overridden {
         spec.description = "Overridden while decoration shadow & glow are active on the bar.";
+    } else if !row_spec.parent_on {
+        spec.description = row_spec.parent_off_desc;
     }
     let patch = row_spec.patch;
     rows.push(Some(switch_row(
