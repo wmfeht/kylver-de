@@ -32,6 +32,27 @@ impl DisplayIdentity {
             format!("{} ({})", self.full_label, tags.join(", "))
         }
     }
+
+    fn matches_connector(&self, lower_tok: &str) -> bool {
+        if lower_tok.is_empty() {
+            return true;
+        }
+        let haystack = self.connector.to_lowercase();
+        let mut start = 0;
+        while let Some(offset) = haystack[start..].find(lower_tok) {
+            let idx = start + offset;
+            let at_boundary = haystack[..idx]
+                .chars()
+                .next_back()
+                .is_none_or(|ch| !ch.is_alphanumeric());
+            if at_boundary {
+                return true;
+            }
+            let step = haystack[idx..].chars().next().map_or(1, char::len_utf8);
+            start = idx + step;
+        }
+        false
+    }
 }
 
 fn normalized_base_name(output: &OutputSummary) -> String {
@@ -201,16 +222,21 @@ pub fn output_matches_query(
     identity: &DisplayIdentity,
     query: &crate::search::SearchQuery,
 ) -> bool {
-    query.matches_fields(&[
-        &output.name,
-        &output.make,
-        &output.model,
-        &output.serial,
-        &output.description,
-        &identity.name,
-        &identity.numbered_name,
-        &identity.full_label,
-    ])
+    let description = strip_connector_suffix(output.description.trim(), output.name.trim());
+    let text_fields = [
+        output.make.as_str(),
+        output.model.as_str(),
+        output.serial.as_str(),
+        description,
+        identity.name.as_str(),
+        identity.numbered_name.as_str(),
+    ];
+    query.matches_any(|tok| {
+        identity.matches_connector(tok)
+            || text_fields
+                .iter()
+                .any(|field| crate::search::contains_icase(field, tok))
+    })
 }
 
 #[cfg(test)]
@@ -304,5 +330,28 @@ mod tests {
             ids[1].disambiguator.as_deref(),
             Some("S/N CCCC-BBBB-0000-1234")
         );
+    }
+
+    #[test]
+    fn connector_query_does_not_match_substring_inside_other_connector() {
+        let mut edp = out("eDP-1", true, ("BOE", "NE140QDM-NX1"), "EDP-0001");
+        edp.description = "BOE Built-in 14\" Display (eDP-1)".to_owned();
+        let dp = out("DP-1", false, ("LG Electronics", "27GN950"), "LG-950-0042");
+        let outputs = vec![edp, dp];
+        let ids = display_identities(&outputs);
+
+        let dp1_query = crate::search::SearchQuery::parse("DP-1");
+        assert!(!output_matches_query(&outputs[0], &ids[0], &dp1_query));
+        assert!(output_matches_query(&outputs[1], &ids[1], &dp1_query));
+
+        let edp_query = crate::search::SearchQuery::parse("edp");
+        assert!(output_matches_query(&outputs[0], &ids[0], &edp_query));
+        assert!(!output_matches_query(&outputs[1], &ids[1], &edp_query));
+
+        let model_suffix = crate::search::SearchQuery::parse("950");
+        assert!(output_matches_query(&outputs[1], &ids[1], &model_suffix));
+
+        let full_query = crate::search::SearchQuery::parse("2 \u{00B7} LG 27GN950 \u{00B7} DP-1");
+        assert!(output_matches_query(&outputs[1], &ids[1], &full_query));
     }
 }

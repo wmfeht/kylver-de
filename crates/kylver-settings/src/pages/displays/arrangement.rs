@@ -270,15 +270,10 @@ pub(super) fn matches_query(
     if !has_multi_indep || !is_independent_output(sel) {
         return false;
     }
-    if let Some(anchor) = reference_output(&state.display_draft_outputs, &sel.name) {
-        let anchor_label = crate::display_identity::format_display_label(
-            &state.display_draft_outputs,
-            &anchor.name,
-        );
-        let align_desc = format!("Align relative to {anchor_label} without overlap.");
-        if QUICK_ALIGN_META.matches_with(query, &[align_desc.as_str()]) {
-            return true;
-        }
+    if reference_output(&state.display_draft_outputs, &sel.name).is_some()
+        && QUICK_ALIGN_META.matches(query)
+    {
+        return true;
     }
     POSITION_X_META.matches(query) || POSITION_Y_META.matches(query)
 }
@@ -293,13 +288,13 @@ fn append_arrangement_controls(
         return;
     }
     if let Some(anchor) = reference_output(&ctx.state.display_draft_outputs, &sel.name) {
-        let anchor_label = crate::display_identity::format_display_label(
-            &ctx.state.display_draft_outputs,
-            &anchor.name,
-        );
-        let align_desc = format!("Align relative to {anchor_label} without overlap.");
-        let show_align = ctx.matches_with(QUICK_ALIGN_META, &[align_desc.as_str()]);
+        let show_align = ctx.matches(QUICK_ALIGN_META);
         ctx.push_if(rows, show_align, || {
+            let anchor_label = crate::display_identity::format_display_label(
+                &ctx.state.display_draft_outputs,
+                &anchor.name,
+            );
+            let align_desc = format!("Align relative to {anchor_label} without overlap.");
             quick_align_toolbar(look, sel, &align_desc)
         });
     }

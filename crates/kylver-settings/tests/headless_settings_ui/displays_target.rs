@@ -89,14 +89,31 @@ fn assert_no_map_or_align(rt: &Panel) {
     assert!(!has_key(rt, "settings-row-displays-position-x"));
 }
 
+fn assert_no_selected_display_controls(rt: &Panel) {
+    for key in [
+        "settings-row-displays-scale-presets",
+        "settings-row-displays-mode",
+        "displays-quick-align-row",
+        "displays-arrangement-canvas",
+        "settings-row-displays-position-x",
+    ] {
+        assert!(
+            !has_key(rt, key),
+            "monitor search leaked unselected-target control `{key}`"
+        );
+    }
+}
+
 fn assert_explicit_dp1_hit_only(rt: &mut Panel) {
     assert_selected_connector(rt, "eDP-1");
-    let has_hit = has_key(rt, "settings-search-result-display-output-DP-1");
-    let leaks_wrong_controls = has_key(rt, "settings-row-displays-scale-presets");
-    let shows_empty = has_key(rt, "settings-empty-search");
     assert!(
-        has_hit && !leaks_wrong_controls && !shows_empty,
-        "hit={has_hit} leaks={leaks_wrong_controls} empty={shows_empty}"
+        has_key(rt, "settings-search-result-display-output-DP-1"),
+        "monitor search missing explicit DP-1 hit"
+    );
+    assert_no_selected_display_controls(rt);
+    assert!(
+        !has_key(rt, "settings-empty-search"),
+        "monitor search unexpectedly showed empty state"
     );
 }
 
@@ -117,13 +134,15 @@ fn model_search_offers_explicit_selection_and_edits_only_selected_monitor() {
     let edp_before = host.load_displays().outputs[0].scale_120;
     let dp_before = host.load_displays().outputs[1].scale_120;
 
-    let _ = rt.update_state(|s, _| {
-        s.select_display("eDP-1");
-        s.search_query.replace_text("27GN950");
-        true
-    });
-    let _ = step_expect_frame(&mut rt, "search 27GN950 with eDP-1 selected");
-    assert_explicit_dp1_hit_only(&mut rt);
+    for query in ["DP-1", "LG-950-0042", "27GN950"] {
+        let _ = rt.update_state(|s, _| {
+            s.select_display("eDP-1");
+            s.search_query.replace_text(query);
+            true
+        });
+        let _ = step_expect_frame(&mut rt, &format!("search {query} with eDP-1 selected"));
+        assert_explicit_dp1_hit_only(&mut rt);
+    }
 
     click_key(&mut rt, "settings-search-result-display-output-DP-1");
     assert_dp1_selected_after_click(&mut rt);
@@ -231,6 +250,10 @@ fn single_disabled_and_mirrored_layouts_hide_map_and_keep_other_outputs_selectab
         true
     });
     assert_secondary_output_layout(&mut rt_mir, "mirrored pair");
+    assert!(
+        has_text_containing(&rt_mir, "Mirrors 1 \u{00B7} eDP-1"),
+        "mirrored pill must name target display identity with mirror prefix"
+    );
 }
 
 #[test]

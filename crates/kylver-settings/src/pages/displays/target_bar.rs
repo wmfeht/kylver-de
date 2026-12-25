@@ -226,7 +226,7 @@ fn selector_groups(
     }
 
     if !other.is_empty() {
-        strip = strip.child(other_output_pills(look, selected, &other));
+        strip = strip.child(other_output_pills(look, selected, &other, identities));
     }
 
     strip
@@ -239,10 +239,25 @@ struct OtherPill<'a> {
     active: bool,
 }
 
+fn format_other_status(out: &OutputSummary, identities: &[DisplayIdentity]) -> String {
+    if !out.enabled {
+        return "Off".to_owned();
+    }
+    let Some(target) = mirror_target_name(out) else {
+        return "Inactive".to_owned();
+    };
+    let target_label = identities
+        .iter()
+        .find(|id| id.connector == target)
+        .map_or(target, |id| id.short_label.as_str());
+    format!("Mirrors {target_label}")
+}
+
 fn other_output_pills(
     look: &KylverLook,
     selected: &OutputSummary,
     other: &[(&OutputSummary, &DisplayIdentity)],
+    identities: &[DisplayIdentity],
 ) -> El {
     let mut group = row()
         .key("displays-other-selector-group")
@@ -257,11 +272,7 @@ fn other_output_pills(
 
     for &(out, id) in other {
         let active = out.name == selected.name;
-        let status = if !out.enabled {
-            "Off"
-        } else {
-            mirror_target_name(out).unwrap_or("Inactive")
-        };
+        let status = format_other_status(out, identities);
         let label = format!("{} \u{00B7} {status}", id.short_label);
         group = group.child(other_output_pill(
             look,
