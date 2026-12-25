@@ -266,11 +266,25 @@ fn filter_out_selected_ghost(state: &mut KylverState) {
     assert_eq!(overview.selected_item, None);
 }
 
+fn assert_chord_actions(state: &KylverState, cases: &[(&str, KeyModifiers, Action)]) {
+    for &(key, modifiers, ref expected) in cases {
+        let OverviewKeyOutcome::Actions(actions) = chord_outcome(state, modifiers, key) else {
+            panic!("expected {expected:?} for {modifiers:?} + {key}");
+        };
+        assert_eq!(
+            actions,
+            std::slice::from_ref(expected),
+            "{modifiers:?} + {key}"
+        );
+    }
+}
+
 #[test]
 fn overview_commands_confirm_windows_and_ghosts_but_cannot_close_ghosts() {
     let (_display, mut state, _, _) = keymap_scene();
     assert_confirm_keys(&state);
-    assert_actions(
+    assert_swallowed(&state, &[("o", MOD), ("s", MOD)]);
+    assert_chord_actions(
         &state,
         &[
             (
@@ -281,14 +295,17 @@ fn overview_commands_confirm_windows_and_ghosts_but_cannot_close_ghosts() {
                 },
             ),
             ("s", MOD, Action::ToggleStashSelectedInOverview),
-            (
-                "KP_Enter",
-                SHIFT,
-                Action::CloseOverview {
-                    mode: CloseOverviewMode::PullToCurrent,
-                },
-            ),
         ],
+    );
+    assert_actions(
+        &state,
+        &[(
+            "KP_Enter",
+            SHIFT,
+            Action::CloseOverview {
+                mode: CloseOverviewMode::PullToCurrent,
+            },
+        )],
     );
     // Ghost app items: Return/Shift+Return/Home/End operate on `filtered_items` /
     // `selected_item` even when `selected` (window-only) is None, while Mod+W/Delete swallow.
@@ -699,6 +716,7 @@ fn overview_mod_return_restores_stashed_window_to_origin_and_swallows_otherwise(
 
     state.dispatch(Action::ToggleStashSelectedInOverview);
     assert!(state.core.is_window_stashed(w2));
+    assert_chord_actions(&state, &[("s", MOD, Action::ToggleStashSelectedInOverview)]);
     assert_actions(
         &state,
         &[
@@ -723,7 +741,6 @@ fn overview_mod_return_restores_stashed_window_to_origin_and_swallows_otherwise(
                     mode: CloseOverviewMode::Confirm,
                 },
             ),
-            ("s", MOD, Action::ToggleStashSelectedInOverview),
         ],
     );
 

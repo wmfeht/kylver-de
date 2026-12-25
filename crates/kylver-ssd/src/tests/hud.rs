@@ -368,6 +368,7 @@ fn overview_target_strip_compiles_distinct_states_and_quantizes_width() {
         revealing: None,
         notice: None,
         stash_restore: None,
+        shortcuts: OverviewTargetShortcuts::default(),
         max_width: 450,
     };
     let idle_c = engine.compile_overview_hud(
@@ -441,6 +442,7 @@ fn overview_target_strip_compiles_selection_notices_with_distinct_keys() {
         revealing: None,
         notice: None,
         stash_restore: None,
+        shortcuts: OverviewTargetShortcuts::default(),
         max_width: 450,
     };
     let closed_notice = OverviewTargetStripSpec {
@@ -473,8 +475,8 @@ fn overview_target_strip_compiles_selection_notices_with_distinct_keys() {
     assert_eq!(keys.len(), 3);
     assert_eq!(
         (
-            target_strip_action_label(&closed_notice),
-            target_strip_action_label(&changed_notice),
+            target_strip_action_label(&closed_notice).as_ref(),
+            target_strip_action_label(&changed_notice).as_ref(),
         ),
         (
             "Window closed · Choose again",

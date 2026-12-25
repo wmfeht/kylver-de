@@ -127,6 +127,24 @@ fn compute_overview_cards_hash(overview_active: bool, cards: &[OverviewCardGeome
     hash
 }
 
+fn hash_opt_str(hash: &mut u64, value: Option<&str>) {
+    match value {
+        Some(s) => {
+            fnv1a_mix_u64(hash, 1);
+            fnv1a_mix_str(hash, s);
+        }
+        None => fnv1a_mix_u64(hash, 0),
+    }
+}
+
+fn hash_overview_shortcuts(state: &KylverState) -> u64 {
+    let shortcuts = state.overview_target_shortcuts();
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    hash_opt_str(&mut hash, shortcuts.stash.as_deref());
+    hash_opt_str(&mut hash, shortcuts.close.as_deref());
+    hash
+}
+
 fn hash_overview_stash_restore(state: &KylverState) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     let Some(win_id) = state
@@ -260,6 +278,11 @@ fn build_decoration_sync_key(
         ),
         overview_stash_restore_hash: if viewport.active {
             hash_overview_stash_restore(state)
+        } else {
+            0
+        },
+        overview_shortcuts_hash: if viewport.active {
+            hash_overview_shortcuts(state)
         } else {
             0
         },

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 
+use std::borrow::Cow;
+
 use kylver_core::{OverviewSelectionNoticeKind, OverviewTargetAction};
 use kylver_kit::KylverLook;
 use kylver_kit::icons::IconName;
@@ -24,6 +26,21 @@ pub struct OverviewStashRestoreInfo {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OverviewTargetShortcuts {
+    pub stash: Option<String>,
+    pub close: Option<String>,
+}
+
+impl Default for OverviewTargetShortcuts {
+    fn default() -> Self {
+        Self {
+            stash: Some("Mod+S".to_owned()),
+            close: Some("Mod+W".to_owned()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OverviewTargetStripSpec {
     pub title: String,
     pub app_id: String,
@@ -32,6 +49,7 @@ pub struct OverviewTargetStripSpec {
     pub revealing: Option<OverviewTargetAction>,
     pub notice: Option<OverviewSelectionNoticeKind>,
     pub stash_restore: Option<OverviewStashRestoreInfo>,
+    pub shortcuts: OverviewTargetShortcuts,
     pub max_width: u32,
 }
 
@@ -45,6 +63,7 @@ impl Default for OverviewTargetStripSpec {
             revealing: None,
             notice: None,
             stash_restore: None,
+            shortcuts: OverviewTargetShortcuts::default(),
             max_width: OVERVIEW_TARGET_STRIP_MAX_WIDTH,
         }
     }
@@ -90,38 +109,74 @@ pub fn target_strip_display_title(spec: &OverviewTargetStripSpec) -> &str {
     "Untitled"
 }
 
-#[must_use]
-pub const fn target_strip_action_label(spec: &OverviewTargetStripSpec) -> &'static str {
-    match (spec.notice, spec.revealing) {
-        (Some(OverviewSelectionNoticeKind::WindowClosed), _) => "Window closed · Choose again",
-        (Some(OverviewSelectionNoticeKind::SelectionChanged), _) => "Match changed · Choose again",
-        (None, Some(OverviewTargetAction::Close)) => "Revealing · Press again to close",
-        (None, Some(OverviewTargetAction::Stash)) if spec.stashed => {
-            "Revealing · Press again to unstash"
-        }
-        (None, Some(OverviewTargetAction::Stash)) => "Revealing · Press again to stash",
-        (None, None) => stash_or_default_action_label(spec),
+fn join_shortcut_parts(first: Option<String>, second: Option<String>) -> String {
+    match (first, second) {
+        (Some(a), Some(b)) => format!("{a} · {b}"),
+        (Some(a), None) => a,
+        (None, Some(b)) => b,
+        (None, None) => String::new(),
     }
 }
 
-const fn stash_or_default_action_label(spec: &OverviewTargetStripSpec) -> &'static str {
+fn normalized_shortcut(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|s| !s.is_empty())
+}
+
+#[must_use]
+pub fn target_strip_action_label(spec: &OverviewTargetStripSpec) -> Cow<'static, str> {
+    let static_label = match (spec.notice, spec.revealing) {
+        (Some(OverviewSelectionNoticeKind::WindowClosed), _) => {
+            Some("Window closed · Choose again")
+        }
+        (Some(OverviewSelectionNoticeKind::SelectionChanged), _) => {
+            Some("Match changed · Choose again")
+        }
+        (None, Some(OverviewTargetAction::Close)) => Some("Revealing · Press again to close"),
+        (None, Some(OverviewTargetAction::Stash)) if spec.stashed => {
+            Some("Revealing · Press again to unstash")
+        }
+        (None, Some(OverviewTargetAction::Stash)) => Some("Revealing · Press again to stash"),
+        (None, None) => None,
+    };
+    if let Some(label) = static_label {
+        return Cow::Borrowed(label);
+    }
+    stash_or_default_action_label(spec)
+}
+
+fn stash_or_default_action_label(spec: &OverviewTargetStripSpec) -> Cow<'static, str> {
+    let stash = normalized_shortcut(spec.shortcuts.stash.as_deref());
+    let close = normalized_shortcut(spec.shortcuts.close.as_deref());
     if let Some(ref info) = spec.stash_restore {
         if info.destination_missing {
-            return "No destination";
+            return Cow::Borrowed("No destination");
         }
         if info.matches_here {
-            return "Enter / Mod+S Restore · Mod+W Close";
+            let restore = stash.map_or_else(
+                || "Enter Restore".to_owned(),
+                |key| format!("Enter / {key} Restore"),
+            );
+            return Cow::Owned(join_shortcut_parts(
+                Some(restore),
+                close.map(|key| format!("{key} Close")),
+            ));
         }
-        if info.fallback_note.is_some() {
-            return "Enter / Mod+S Here · Mod+Return Fallback";
-        }
-        return "Enter / Mod+S Here · Mod+Return Source";
+        let here = stash.map_or_else(
+            || "Enter Here".to_owned(),
+            |key| format!("Enter / {key} Here"),
+        );
+        let origin = if info.fallback_note.is_some() {
+            "Mod+Return Fallback"
+        } else {
+            "Mod+Return Source"
+        };
+        return Cow::Owned(format!("{here} · {origin}"));
     }
-    if spec.stashed {
-        "Mod+S Unstash · Mod+W Close"
-    } else {
-        "Mod+S Stash · Mod+W Close"
-    }
+    let verb = if spec.stashed { "Unstash" } else { "Stash" };
+    Cow::Owned(join_shortcut_parts(
+        stash.map(|key| format!("{key} {verb}")),
+        close.map(|key| format!("{key} Close")),
+    ))
 }
 
 const fn notice_tag(notice: Option<OverviewSelectionNoticeKind>) -> u64 {
@@ -174,6 +229,14 @@ pub fn overview_target_strip_cache_key(spec: &OverviewTargetStripSpec, theme_rev
     hasher.mix_u64(revealing_tag(spec.revealing));
     hasher.mix_u64(notice_tag(spec.notice));
     mix_stash_restore(&mut hasher, spec.stash_restore.as_ref());
+    mix_opt_str(
+        &mut hasher,
+        normalized_shortcut(spec.shortcuts.stash.as_deref()),
+    );
+    mix_opt_str(
+        &mut hasher,
+        normalized_shortcut(spec.shortcuts.close.as_deref()),
+    );
     hasher.mix_u32(width);
     hasher.mix_u32(height);
     hasher.mix_u64(theme_revision);
@@ -202,14 +265,17 @@ fn build_strip_top_row(
     {
         content = content.child(origin_pill(look, badge));
     }
-    content
-        .child(title_label(look, target_strip_display_title(spec)))
-        .child(action_pill(
-            look,
-            target_strip_action_label(spec),
-            is_highlighted,
-            has_warning && !is_highlighted,
-        ))
+    let content = content.child(title_label(look, target_strip_display_title(spec)));
+    let label = target_strip_action_label(spec);
+    if label.is_empty() {
+        return content;
+    }
+    content.child(action_pill(
+        look,
+        label.as_ref(),
+        is_highlighted,
+        has_warning && !is_highlighted,
+    ))
 }
 
 fn destination_style(look: &KylverLook) -> TextStyle {

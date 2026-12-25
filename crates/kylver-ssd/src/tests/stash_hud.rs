@@ -177,7 +177,7 @@ fn overview_target_strip_renders_stash_restore_variants_and_warning_border() {
 
     let labels = specs.each_ref().map(target_strip_action_label);
     assert_eq!(
-        labels,
+        labels.each_ref().map(|label| label.as_ref()),
         [
             "Enter / Mod+S Here · Mod+Return Source",
             "Enter / Mod+S Restore · Mod+W Close",
@@ -192,4 +192,69 @@ fn overview_target_strip_renders_stash_restore_variants_and_warning_border() {
     assert!(has_color(&compiled[2].instances, warn_fg));
     assert!(has_color(&compiled[3].instances, warn_bg));
     assert!(!has_color(&compiled[0].instances, warn_bg));
+}
+
+fn strip_with_shortcuts(
+    base: OverviewTargetStripSpec,
+    stash: Option<&str>,
+    close: Option<&str>,
+) -> OverviewTargetStripSpec {
+    OverviewTargetStripSpec {
+        shortcuts: OverviewTargetShortcuts {
+            stash: stash.map(str::to_owned),
+            close: close.map(str::to_owned),
+        },
+        ..base
+    }
+}
+
+#[test]
+fn overview_target_strip_renders_custom_and_missing_shortcuts() {
+    let tokens = SemanticTokens::dark_default();
+    let mut engine = SsdEngine::new(&tokens, 1);
+    let specs = stash_restore_strip_cases();
+    let custom_normal = strip_with_shortcuts(specs[0].clone(), Some("Mod+Y"), Some("Ctrl+X"));
+    let custom_same = strip_with_shortcuts(specs[1].clone(), Some("Mod+Y"), Some("Ctrl+X"));
+    let custom_fallback = strip_with_shortcuts(specs[2].clone(), Some("Mod+Y"), Some("Ctrl+X"));
+    let custom_only_close =
+        strip_with_shortcuts(OverviewTargetStripSpec::default(), None, Some("Ctrl+X"));
+    let custom_only_stash = strip_with_shortcuts(
+        OverviewTargetStripSpec {
+            stashed: true,
+            ..OverviewTargetStripSpec::default()
+        },
+        Some("Mod+Y"),
+        None,
+    );
+    let custom_missing = strip_with_shortcuts(OverviewTargetStripSpec::default(), None, None);
+    let actual = [
+        &custom_normal,
+        &custom_same,
+        &custom_fallback,
+        &custom_only_close,
+        &custom_only_stash,
+        &custom_missing,
+    ]
+    .map(target_strip_action_label);
+    assert_eq!(
+        actual.each_ref().map(|label| label.as_ref()),
+        [
+            "Enter / Mod+Y Here · Mod+Return Source",
+            "Enter / Mod+Y Restore · Ctrl+X Close",
+            "Enter / Mod+Y Here · Mod+Return Fallback",
+            "Ctrl+X Close",
+            "Mod+Y Unstash",
+            "",
+        ]
+    );
+    assert_ne!(
+        overview_target_strip_cache_key(&specs[0], 1),
+        overview_target_strip_cache_key(&custom_normal, 1)
+    );
+    assert_ne!(
+        overview_target_strip_cache_key(&specs[1], 1),
+        overview_target_strip_cache_key(&custom_same, 1)
+    );
+    let _ = compile_strip(&mut engine, &tokens, &custom_normal);
+    let _ = compile_strip(&mut engine, &tokens, &custom_same);
 }

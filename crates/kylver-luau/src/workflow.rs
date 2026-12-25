@@ -330,6 +330,22 @@ impl WorkflowRegistry {
         filter_actions(actions, &self.overrides.lockscreen, locked, is_repeat)
     }
 
+    /// Returns all unique key chords bound by loaded workflow plugins, ordered from highest to
+    /// lowest dispatch precedence.
+    #[must_use]
+    pub fn bound_chords(&self) -> Vec<KeyChord> {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut chords = Vec::new();
+        for plugin in self.plugins.iter().rev() {
+            for chord in plugin.bound_chords() {
+                if seen.insert(chord.clone()) {
+                    chords.push(chord.clone());
+                }
+            }
+        }
+        chords
+    }
+
     #[must_use]
     pub fn active_bindings(&self, active_layout: &str) -> Vec<ActiveKeybind> {
         let mut resolved: BTreeMap<KeyChord, ActiveKeybind> = BTreeMap::new();
