@@ -9,6 +9,7 @@ use crate::launcher::model::{
     BuiltInMenuRoute, DesktopApp, LauncherActionKind, MenuItem, MenuKind, MenuTree, PowerActionKind,
 };
 use crate::launcher::search::leaf_id_for;
+use crate::launcher::settings_pages::direct_launcher_settings_destinations;
 
 /// Outcome of resolving a launcher route string or JSON payload against a [`MenuTree`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -332,6 +333,23 @@ fn add_system_menus(tree: &mut MenuTree, next_order: &mut impl FnMut() -> usize)
         order: next_order(),
         ..MenuItem::default()
     });
+    for dest in direct_launcher_settings_destinations() {
+        tree.insert(MenuItem {
+            id: format!("settings.{}", dest.slug),
+            parent: "settings".to_owned(),
+            kind: MenuKind::Action,
+            icon: dest.icon.to_owned(),
+            label: dest.title.to_owned(),
+            title: dest.title.to_owned(),
+            description: dest.description.to_owned(),
+            action_kind: LauncherActionKind::OpenSettings {
+                page: Some(dest.slug.to_owned()),
+            },
+            aliases: dest.aliases.iter().map(|s| (*s).to_owned()).collect(),
+            order: next_order(),
+            ..MenuItem::default()
+        });
+    }
 
     // Top-level: Session / Power
     tree.insert(MenuItem {
@@ -872,6 +890,44 @@ mod tests {
         assert_eq!(
             resolve_route(&tree, "utilities"),
             ResolvedRoute::Submenu(vec!["utilities".to_owned()])
+        );
+    }
+
+    #[test]
+    fn resolves_direct_settings_destinations_and_keeps_top_level_submenus() {
+        let tree = build_kylver_menu_tree(&[], kylver_tokens::bundled_preset_names());
+
+        assert_eq!(
+            resolve_route(&tree, "notifications"),
+            ResolvedRoute::Action {
+                item_id: "settings.notifications".to_owned(),
+                parent_path: vec!["settings".to_owned()],
+                action_kind: LauncherActionKind::OpenSettings {
+                    page: Some("notifications".to_owned()),
+                },
+            }
+        );
+        assert_eq!(
+            resolve_route(&tree, "settings.keybinds"),
+            ResolvedRoute::Action {
+                item_id: "settings.keybinds".to_owned(),
+                parent_path: vec!["settings".to_owned()],
+                action_kind: LauncherActionKind::OpenSettings {
+                    page: Some("keybinds".to_owned()),
+                },
+            }
+        );
+        assert_eq!(
+            resolve_route(&tree, "preferences"),
+            ResolvedRoute::Action {
+                item_id: "settings".to_owned(),
+                parent_path: Vec::new(),
+                action_kind: LauncherActionKind::OpenSettings { page: None },
+            }
+        );
+        assert_eq!(
+            resolve_route(&tree, "appearance"),
+            ResolvedRoute::Submenu(vec!["appearance".to_owned()])
         );
     }
 }
