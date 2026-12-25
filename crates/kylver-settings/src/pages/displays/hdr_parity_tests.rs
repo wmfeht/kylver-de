@@ -117,7 +117,13 @@ fn assert_custom_hdr_fields_preserved(cfg: &OutputHdrConfig) {
         ),
         (HdrMetadataMode::Manual, OutputBpc::Bpc12, false)
     );
+    assert!((cfg.global_hdr_luminance_scale - 0.8).abs() < 1e-4);
     assert!((cfg.desktop_sdr_white_nits - 160.0).abs() < 1e-4);
+    assert!(cfg.calibration_enabled);
+    assert_eq!(
+        cfg.calibration_profile.as_deref(),
+        Some("profiles/dp1-hdr.cube")
+    );
     assert_eq!(
         (
             cfg.sdr_defaults.sdr_white_nits,
@@ -358,4 +364,45 @@ fn sdr_white_reset_patch_and_active_search_gates_work() {
     state.apply_display_draft();
     state.keep_display_changes();
     assert!(matches_search(&state, "autohdr") && matches_search(&state, "bt2390"));
+}
+
+#[test]
+fn sdr_white_reset_with_custom_global_default_clears_override_state() {
+    let (host, mut state) = new_host_and_state();
+    state.select_display("DP-1");
+    state.update_hdr_defaults_sdr(SdrToHdrPatch {
+        sdr_white_nits: Some(300.0),
+        ..SdrToHdrPatch::default()
+    });
+    activate_live_hdr(&host, "DP-1");
+    state.refresh_displays();
+    let mut rt = CpuPanelRuntime::new(APP_ID, state, view, (960.0, 720.0), 1.0).expect("runtime");
+    step_frame(&mut rt);
+
+    let reset_key = "hdr-sdr-white-DP-1-reset";
+    let dot_key = "settings-override-dot-hdr-sdr-white-DP-1";
+    let reset_disabled = |rt: &CpuPanelRuntime<SettingsState>| {
+        rt.runtime()
+            .elements()
+            .iter()
+            .find(|el| el.key.as_deref() == Some(reset_key))
+            .expect("reset button")
+            .disabled
+    };
+    assert!(!reset_disabled(&rt));
+    assert!(rt.runtime().find(dot_key).is_some());
+
+    let _ = rt.update_state(|s, _| {
+        s.update_hdr_output(
+            "DP-1",
+            hdr::sdr_white_reset_patch(s.hdr.defaults.sdr.sdr_white_nits),
+        );
+        true
+    });
+    step_frame(&mut rt);
+
+    let cfg = rt.inspect_state(|s| s.hdr_output_config("DP-1"));
+    assert_eq!(cfg.sdr_defaults.sdr_white_nits, Some(203.0));
+    assert!(reset_disabled(&rt));
+    assert!(rt.runtime().find(dot_key).is_none());
 }

@@ -241,9 +241,10 @@ fn sdr_content_brightness_row(
     let current = sdr
         .sdr_white_nits
         .clamp(MIN_SDR_WHITE_NITS, MAX_SDR_WHITE_NITS);
-    let is_default = (current - DEFAULT_SDR_WHITE_NITS).abs() <= 0.5
-        && target.cfg.sdr_defaults.sdr_white_nits.is_none();
     let global_default = state.hdr.defaults.sdr.sdr_white_nits;
+    let global_is_default = (global_default - DEFAULT_SDR_WHITE_NITS).abs() <= 0.5;
+    let is_default = (current - DEFAULT_SDR_WHITE_NITS).abs() <= 0.5
+        && (!global_is_default || target.cfg.sdr_defaults.sdr_white_nits.is_none());
     let key = format!("{}-{}", SDR_WHITE_META.id, target.selected.name);
     let conn_reset = target.selected.name.clone();
     let slider = sdr_white_slider(state, target, &key, current);
