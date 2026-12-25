@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 
+#[path = "atspi_compositor.rs"]
+mod atspi_compositor;
 #[path = "atspi_mock.rs"]
 mod atspi_mock;
 
@@ -20,10 +22,13 @@ use kylver_protocol::automation::{ControlMap, Coverage, Delivery, NameStatus, Ta
 use kylver_protocol::ipc::broker::live::LiveInputEvent;
 use serde_json::Value;
 
+use self::atspi_compositor::spawn_compositor_for_app;
 use self::atspi_mock::{
-    AtSpiHarness, HIDDEN_PATH, PASSWORD_PATH, SAVE_PATH, SEARCH_PATH, ZERO_PATH,
-    spawn_matching_compositor,
+    AtSpiHarness, HIDDEN_PATH, NEW_TAB_PATH, PANEL_PATH, PASSWORD_PATH, ROLE_ID_PASSWORD_PATH,
+    SAVE_PATH, SCRATCH_ITEM_PATH, SEARCH_PATH, TOGGLE_SIDEBAR_PATH, ZERO_PATH,
 };
+
+const DEMO_APP_ID: &str = "org.example.AtSpiDemo";
 
 #[test]
 fn atspi_tree_walk_discovers_controls_filters_and_redacts_password() {
@@ -80,7 +85,7 @@ fn atspi_cycle_marks_window_ambiguous() {
 fn doctor_windows_skips_atspi_probe_without_inspect_or_when_revoked() {
     let harness = AtSpiHarness::start();
     let comp_path = harness.session_bus.dir.path().join("control.broker.live");
-    let comp = spawn_matching_compositor(comp_path.clone(), std::process::id());
+    let comp = spawn_compositor_for_app(comp_path.clone(), std::process::id(), DEMO_APP_ID);
     let (client_sock, _peer) = harness.session_bus.client_socket("client.sock");
     let (mut live, _) = open_test_live_session(&harness, comp_path, &client_sock, &["capture"]);
     let (granted, atspi_snap) = live.doctor_windows();
@@ -91,7 +96,7 @@ fn doctor_windows_skips_atspi_probe_without_inspect_or_when_revoked() {
     comp.join();
 
     let comp_path2 = harness.session_bus.dir.path().join("control.broker.rev");
-    let comp2 = spawn_matching_compositor(comp_path2.clone(), std::process::id());
+    let comp2 = spawn_compositor_for_app(comp_path2.clone(), std::process::id(), DEMO_APP_ID);
     let (client_sock2, _peer2) = harness.session_bus.client_socket("client2.sock");
     let (mut live2, _) = open_test_live_session(&harness, comp_path2, &client_sock2, &["inspect"]);
     live2.revoke();
@@ -107,7 +112,7 @@ fn doctor_windows_skips_atspi_probe_without_inspect_or_when_revoked() {
 fn live_session_exposes_atspi_names_in_inspect_find_and_annotated_screenshot() {
     let harness = AtSpiHarness::start();
     let comp_path = harness.session_bus.dir.path().join("control.broker.live");
-    let comp = spawn_matching_compositor(comp_path.clone(), std::process::id());
+    let comp = spawn_compositor_for_app(comp_path.clone(), std::process::id(), DEMO_APP_ID);
     let (client_sock, _peer) = harness.session_bus.client_socket("client.sock");
     let caps = ["inspect", "capture"];
     let (mut live, images) = open_test_live_session(&harness, comp_path, &client_sock, &caps);
@@ -152,7 +157,7 @@ fn live_session_exposes_atspi_names_in_inspect_find_and_annotated_screenshot() {
 fn cropped_annotated_screenshot_shifts_origin_for_mark_input() {
     let harness = AtSpiHarness::start();
     let comp_path = harness.session_bus.dir.path().join("control.broker.crop");
-    let comp = spawn_matching_compositor(comp_path.clone(), std::process::id());
+    let comp = spawn_compositor_for_app(comp_path.clone(), std::process::id(), DEMO_APP_ID);
     let (client_sock, _peer) = harness.session_bus.client_socket("client.sock");
     let caps = ["inspect", "capture", "foreground_input"];
     let (mut live, images) = open_test_live_session(&harness, comp_path, &client_sock, &caps);
@@ -184,6 +189,115 @@ fn cropped_annotated_screenshot_shifts_origin_for_mark_input() {
     ));
     drop(live);
     comp.join();
+}
+
+#[test]
+fn role_id_only_atspi_binds_reverse_dns_app_id_and_emits_marks() {
+    let harness = AtSpiHarness::start_role_id_only();
+    let snapshot = atspi::probe_atspi_snapshot_at(&harness.session_bus.address);
+    assert!(snapshot.reachable());
+    let win = &snapshot.windows[0];
+    assert_eq!(win.app_id.as_deref(), Some("strata"));
+    assert_eq!(
+        harness.metrics.password_name_reads.load(Ordering::SeqCst),
+        0
+    );
+    let paths: Vec<&str> = win
+        .controls
+        .iter()
+        .map(|c| c.object_path.as_str())
+        .collect();
+    assert!(!paths.contains(&PANEL_PATH));
+    for expected in [
+        NEW_TAB_PATH,
+        TOGGLE_SIDEBAR_PATH,
+        SCRATCH_ITEM_PATH,
+        ROLE_ID_PASSWORD_PATH,
+    ] {
+        assert!(paths.contains(&expected), "missing {expected}");
+    }
+    assert_eq!(find_ctrl(&win.controls, ROLE_ID_PASSWORD_PATH).name, None);
+
+    let comp_path = harness.session_bus.dir.path().join("control.broker.roleid");
+    let comp = spawn_compositor_for_app(
+        comp_path.clone(),
+        std::process::id(),
+        "io.github.lgse.Strata",
+    );
+    let (client_sock, _peer) = harness.session_bus.client_socket("client.sock");
+    let (mut live, images) =
+        open_test_live_session(&harness, comp_path, &client_sock, &["inspect", "capture"]);
+    let mut images = images.expect("export store");
+    let win_ref = focused_window(&mut live);
+
+    let (granted, atspi_snap) = live.doctor_windows();
+    let bindings = binding::classify_windows(&granted, &atspi_snap);
+    assert_eq!(bindings[0].readiness.coverage, Coverage::Complete);
+    verify_role_id_inspect_find_and_shot(&mut live, &mut images, &win_ref);
+    assert_eq!(
+        harness.metrics.password_name_reads.load(Ordering::SeqCst),
+        0
+    );
+    drop(live);
+    comp.join();
+}
+
+fn verify_role_id_inspect_find_and_shot(
+    live: &mut LiveSession,
+    images: &mut ImageStore,
+    win_ref: &str,
+) {
+    let inspected = live
+        .ui_inspect(&Inspect {
+            subject: Subject::Bound {
+                target: win_ref.to_owned(),
+            },
+            max_items: None,
+            depth: None,
+            cursor: None,
+            include_non_actionable: false,
+        })
+        .expect("inspect");
+    let text = inspected.to_string();
+    for expected in ["\"New tab\"", "\"Toggle sidebar\"", "\"scratch\""] {
+        assert!(text.contains(expected), "{text}");
+    }
+    assert!(!text.contains("super-secret-password"));
+
+    let found = live
+        .ui_find(&Find {
+            within: Within::Window {
+                window: win_ref.to_owned(),
+            },
+            selector: Selector::Named {
+                role: "push button".into(),
+                name: "new tab".into(),
+            },
+        })
+        .expect("find");
+    assert_eq!(found["matches"].as_array().expect("matches").len(), 1);
+
+    let shot = live
+        .ui_screenshot(&annotated_screenshot_req(win_ref.to_owned(), None), images)
+        .expect("annotated screenshot");
+    let typed: ControlMap =
+        serde_json::from_value(shot["control_map"].clone()).expect("typed ControlMap");
+    assert_eq!(typed.marks.len(), 4, "{shot}");
+    for expected in ["New tab", "Toggle sidebar", "scratch"] {
+        assert!(
+            typed
+                .marks
+                .iter()
+                .any(|m| m.control.name.as_deref() == Some(expected)),
+            "missing mark {expected}"
+        );
+    }
+    assert!(typed.marks.iter().any(|m| {
+        m.control.role == "password text"
+            && m.control.name.is_none()
+            && m.control.name_status == NameStatus::Redacted
+    }));
+    assert!(!shot.to_string().contains("super-secret-password"));
 }
 
 fn find_ctrl<'a>(controls: &'a [binding::AtSpiControl], path: &str) -> &'a binding::AtSpiControl {

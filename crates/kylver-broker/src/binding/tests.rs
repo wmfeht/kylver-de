@@ -489,6 +489,70 @@ fn mismatched_app_id_reports_no_matching_window() {
 }
 
 #[test]
+fn reverse_dns_and_bare_app_id_match_symmetrically_only() {
+    let bounds = [0.0, 0.0, 400.0, 300.0];
+    let rdns_to_bare = with_app(granted("w-rdns", 1110, bounds), "io.github.lgse.Strata");
+    let bare_to_rdns = with_app(granted("w-bare", 1111, bounds), "strata");
+    let wrong_bare = with_app(granted("w-wrong", 1112, bounds), "io.github.lgse.Strata");
+    let diff_ns = with_app(granted("w-ns", 1113, bounds), "org.foo.Strata");
+    let snapshot = AtSpiSnapshot::available(vec![
+        with_atspi_app(
+            atspi_window(
+                (":1.111", "/win/rdns"),
+                1110,
+                Some(bounds),
+                vec![btn("/win/rdns/btn", [10.0, 10.0, 50.0, 20.0])],
+            ),
+            "strata",
+        ),
+        with_atspi_app(
+            atspi_window(
+                (":1.112", "/win/bare"),
+                1111,
+                Some(bounds),
+                vec![btn("/win/bare/btn", [10.0, 10.0, 50.0, 20.0])],
+            ),
+            "io.github.lgse.Strata",
+        ),
+        with_atspi_app(
+            atspi_window(
+                (":1.113", "/win/wrong"),
+                1112,
+                Some(bounds),
+                vec![btn("/win/wrong/btn", [10.0, 10.0, 50.0, 20.0])],
+            ),
+            "other",
+        ),
+        with_atspi_app(
+            atspi_window(
+                (":1.114", "/win/ns"),
+                1113,
+                Some(bounds),
+                vec![btn("/win/ns/btn", [10.0, 10.0, 50.0, 20.0])],
+            ),
+            "com.bar.Strata",
+        ),
+    ]);
+
+    let results = classify_windows(
+        &[rdns_to_bare, bare_to_rdns, wrong_bare, diff_ns],
+        &snapshot,
+    );
+    assert_complete_at(&results[0], "/win/rdns");
+    assert_complete_at(&results[1], "/win/bare");
+    assert_unmarkable(
+        &results[2],
+        Coverage::Unreachable,
+        BindingReason::NoMatchingWindow,
+    );
+    assert_unmarkable(
+        &results[3],
+        Coverage::Unreachable,
+        BindingReason::NoMatchingWindow,
+    );
+}
+
+#[test]
 fn non_finite_floats_in_frame_offset_and_control_bounds_fail_closed() {
     let bounds = [0.0, 0.0, 400.0, 300.0];
     let nan_frame = granted("w-nan-frame", 1200, [f64::NAN, 0.0, 400.0, 300.0]);

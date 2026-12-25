@@ -22,7 +22,8 @@ use crate::binding::{AtSpiControl, AtSpiSnapshot, AtSpiWindow};
 
 use self::rules::{
     ExtentsPair, MAX_APPS, MAX_CONTROLS_PER_WINDOW, MAX_DEPTH, MAX_VISITED_NODES_PER_WINDOW,
-    MAX_WINDOWS_PER_APP, NodeRole, is_blank, is_visible_showing, trim_and_truncate, valid_extents,
+    MAX_WINDOWS_PER_APP, NodeRole, is_blank, is_visible_showing, role_name_from_id,
+    trim_and_truncate, valid_extents,
 };
 
 const ATSPI_TIMEOUT: Duration = Duration::from_millis(1500);
@@ -316,6 +317,17 @@ impl<'a> Walker<'a> {
         }
     }
 
+    async fn read_role(&self, target: &NodeTarget<'_>) -> Option<String> {
+        if let Some(role_id) = self.call_accessible::<u32>(target, "GetRole").await
+            && let Some(mapped) = role_name_from_id(role_id)
+        {
+            return Some(mapped.to_owned());
+        }
+        self.call_accessible::<String>(target, "GetRoleName")
+            .await
+            .and_then(|raw| trim_and_truncate(&raw))
+    }
+
     async fn inspect_control(
         &self,
         target: &NodeTarget<'_>,
@@ -325,8 +337,11 @@ impl<'a> Walker<'a> {
         if !is_visible_showing(&state) {
             return None;
         }
-        let role: String = self.call_accessible(target, "GetRoleName").await?;
+        let role = self.read_role(target).await?;
         let role_info = NodeRole(&role);
+        if !role_info.is_actionable() {
+            return None;
+        }
         let extents = self.read_extents_pair(target, false).await;
         let bounds = extents.for_child(frame_screen)?;
         let name = if role_info.is_password() {
@@ -337,7 +352,7 @@ impl<'a> Walker<'a> {
         };
         Some(AtSpiControl {
             object_path: target.object_path.to_owned(),
-            actionable: role_info.is_actionable(),
+            actionable: true,
             role,
             name,
             bounds_window_relative: Some(bounds),

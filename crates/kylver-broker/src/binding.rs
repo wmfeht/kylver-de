@@ -374,9 +374,22 @@ fn rect_within(inner: [f64; 4], outer: [f64; 4]) -> bool {
 
 fn compatible_app_id(expected: Option<&str>, candidate: Option<&str>) -> bool {
     match (expected, candidate) {
-        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+        (Some(a), Some(b)) => {
+            a.eq_ignore_ascii_case(b)
+                || matches_reverse_dns_basename(a, b)
+                || matches_reverse_dns_basename(b, a)
+        }
         _ => true,
     }
+}
+
+fn matches_reverse_dns_basename(reverse_dns: &str, bare: &str) -> bool {
+    if bare.is_empty() || bare.contains('.') {
+        return false;
+    }
+    reverse_dns
+        .rsplit_once('.')
+        .is_some_and(|(_, tail)| !tail.is_empty() && tail.eq_ignore_ascii_case(bare))
 }
 
 fn is_frame_role(role: &str) -> bool {

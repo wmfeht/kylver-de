@@ -1,23 +1,11 @@
 // SPDX-License-Identifier: MIT
 
-use std::io::{BufRead, BufReader, Read, Write};
-use std::num::NonZeroU64;
-use std::os::fd::AsFd;
-use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::PathBuf;
+use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::thread;
-use std::time::Duration;
 
-use kylver_broker::capture::RgbaFrame;
 use kylver_broker::live_session::atspi::is_password_role;
-use kylver_protocol::ipc::broker::live::{
-    LIVE_FRAME_BYTES, LIVE_MAX_CAPTURE_BYTES, LiveActionResult, LiveDesktopSnapshot, LiveEvent,
-    LiveOutputInfo, LiveRequest, LiveWindowInfo, create_sealed_memfd, receive_live_frame,
-    send_live_event_with_fd,
-};
 use zbus::{Address, Connection, connection::Builder, zvariant::OwnedObjectPath};
 
 use crate::mock::{AudioState, PrivateBus};
@@ -37,6 +25,19 @@ const VIS_SHOW: u32 = STATE_VISIBLE | STATE_SHOWING;
 type Extents = (i32, i32, i32, i32);
 
 const CYCLE_NODE_PATH: &str = "/org/example/node/cycle";
+pub const PANEL_PATH: &str = "/org/example/panel/main";
+pub const NEW_TAB_PATH: &str = "/org/example/btn/new_tab";
+pub const TOGGLE_SIDEBAR_PATH: &str = "/org/example/btn/toggle_sidebar";
+pub const SCRATCH_ITEM_PATH: &str = "/org/example/item/scratch";
+pub const ROLE_ID_PASSWORD_PATH: &str = "/org/example/entry/pw_id";
+
+const ROLE_FRAME: u32 = 23;
+const ROLE_LIST_ITEM: u32 = 32;
+const ROLE_PANEL: u32 = 39;
+const ROLE_PASSWORD_TEXT: u32 = 40;
+const ROLE_PUSH_BUTTON: u32 = 43;
+const ROLE_TOGGLE_BUTTON: u32 = 62;
+const ROLE_APPLICATION: u32 = 75;
 
 #[derive(Default)]
 pub struct AtSpiMetrics {
@@ -81,6 +82,7 @@ impl MockRegistry {
 #[derive(Clone)]
 struct MockNodeSpec {
     role: &'static str,
+    role_id: Option<u32>,
     name: &'static str,
     state: Vec<u32>,
     extents: (Extents, Extents),
@@ -91,6 +93,23 @@ impl MockNodeSpec {
     fn leaf(role: &'static str, name: &'static str, extents: (Extents, Extents)) -> Self {
         Self {
             role,
+            role_id: None,
+            name,
+            state: vec![VIS_SHOW, 0],
+            extents,
+            children: Vec::new(),
+        }
+    }
+
+    fn leaf_id(role_id: u32, name: &'static str, extents: (Extents, Extents)) -> Self {
+        let role = if role_id == ROLE_PASSWORD_TEXT {
+            "password text"
+        } else {
+            ""
+        };
+        Self {
+            role,
+            role_id: Some(role_id),
             name,
             state: vec![VIS_SHOW, 0],
             extents,
@@ -107,6 +126,25 @@ impl MockNodeSpec {
         self.children = children;
         self
     }
+
+    fn child_refs(&self, bus_name: &str) -> Vec<(String, OwnedObjectPath)> {
+        self.children
+            .iter()
+            .map(|path| {
+                (
+                    bus_name.to_owned(),
+                    OwnedObjectPath::try_from(*path).expect("child path"),
+                )
+            })
+            .collect()
+    }
+
+    fn read_name(&self, metrics: &AtSpiMetrics) -> &str {
+        if is_password_role(self.role) {
+            metrics.password_name_reads.fetch_add(1, Ordering::SeqCst);
+        }
+        self.name
+    }
 }
 
 struct MockAccessible {
@@ -118,16 +156,7 @@ struct MockAccessible {
 #[zbus::interface(name = "org.a11y.atspi.Accessible")]
 impl MockAccessible {
     fn get_children(&self) -> Vec<(String, OwnedObjectPath)> {
-        self.spec
-            .children
-            .iter()
-            .map(|path| {
-                (
-                    self.bus_name.clone(),
-                    OwnedObjectPath::try_from(*path).expect("child path"),
-                )
-            })
-            .collect()
+        self.spec.child_refs(&self.bus_name)
     }
 
     fn get_role_name(&self) -> &str {
@@ -140,12 +169,29 @@ impl MockAccessible {
 
     #[zbus(property)]
     fn name(&self) -> &str {
-        if is_password_role(self.spec.role) {
-            self.metrics
-                .password_name_reads
-                .fetch_add(1, Ordering::SeqCst);
-        }
-        self.spec.name
+        self.spec.read_name(&self.metrics)
+    }
+}
+
+struct MockRoleIdAccessible(MockAccessible);
+
+#[zbus::interface(name = "org.a11y.atspi.Accessible")]
+impl MockRoleIdAccessible {
+    fn get_children(&self) -> Vec<(String, OwnedObjectPath)> {
+        self.0.get_children()
+    }
+
+    fn get_role(&self) -> u32 {
+        self.0.spec.role_id.expect("role id")
+    }
+
+    fn get_state(&self) -> Vec<u32> {
+        self.0.get_state()
+    }
+
+    #[zbus(property)]
+    fn name(&self) -> &str {
+        self.0.name()
     }
 }
 
@@ -189,6 +235,10 @@ impl AtSpiHarness {
 
     pub fn start_cyclic() -> Self {
         Self::start_with_nodes(cyclic_nodes())
+    }
+
+    pub fn start_role_id_only() -> Self {
+        Self::start_with_nodes(role_id_nodes())
     }
 
     fn start_with_nodes(nodes: Vec<(&'static str, MockNodeSpec)>) -> Self {
@@ -374,6 +424,67 @@ fn cyclic_nodes() -> Vec<(&'static str, MockNodeSpec)> {
     ]
 }
 
+fn role_id_nodes() -> Vec<(&'static str, MockNodeSpec)> {
+    vec![
+        (
+            ROOT_PATH,
+            MockNodeSpec::leaf_id(ROLE_APPLICATION, "strata", ((0, 0, 0, 0), (0, 0, 0, 0)))
+                .with_children(vec![FRAME_PATH]),
+        ),
+        (
+            FRAME_PATH,
+            MockNodeSpec::leaf_id(
+                ROLE_FRAME,
+                "Strata Window",
+                ((0, 0, 400, 300), (100, 100, 400, 300)),
+            )
+            .with_children(vec![PANEL_PATH]),
+        ),
+        (
+            PANEL_PATH,
+            MockNodeSpec::leaf_id(ROLE_PANEL, "", ((0, 0, 400, 300), (100, 100, 400, 300)))
+                .with_children(vec![
+                    NEW_TAB_PATH,
+                    TOGGLE_SIDEBAR_PATH,
+                    SCRATCH_ITEM_PATH,
+                    ROLE_ID_PASSWORD_PATH,
+                ]),
+        ),
+        (
+            NEW_TAB_PATH,
+            MockNodeSpec::leaf_id(
+                ROLE_PUSH_BUTTON,
+                "New tab",
+                ((10, 10, 80, 24), (110, 110, 80, 24)),
+            ),
+        ),
+        (
+            TOGGLE_SIDEBAR_PATH,
+            MockNodeSpec::leaf_id(
+                ROLE_TOGGLE_BUTTON,
+                "Toggle sidebar",
+                ((100, 10, 100, 24), (200, 110, 100, 24)),
+            ),
+        ),
+        (
+            SCRATCH_ITEM_PATH,
+            MockNodeSpec::leaf_id(
+                ROLE_LIST_ITEM,
+                "scratch",
+                ((10, 50, 120, 24), (110, 150, 120, 24)),
+            ),
+        ),
+        (
+            ROLE_ID_PASSWORD_PATH,
+            MockNodeSpec::leaf_id(
+                ROLE_PASSWORD_TEXT,
+                "super-secret-password",
+                ((10, 90, 180, 28), (110, 190, 180, 28)),
+            ),
+        ),
+    ]
+}
+
 async fn serve_mock_app(
     a11y_addr: &Address,
     nodes: Vec<(&'static str, MockNodeSpec)>,
@@ -390,198 +501,21 @@ async fn serve_mock_app(
         let comp = MockComponent {
             extents: spec.extents,
         };
+        let is_role_id = spec.role_id.is_some();
         let acc = MockAccessible {
             bus_name: bus_name.clone(),
             spec,
             metrics: metrics.clone(),
         };
-        server.at(path, acc).await.expect("serve accessible");
+        if is_role_id {
+            server
+                .at(path, MockRoleIdAccessible(acc))
+                .await
+                .expect("serve role-id node");
+        } else {
+            server.at(path, acc).await.expect("serve accessible");
+        }
         server.at(path, comp).await.expect("serve component");
     }
     conn
-}
-
-pub struct CompositorHandle {
-    pub last_events: Arc<Mutex<Vec<kylver_protocol::ipc::broker::live::LiveInputEvent>>>,
-    thread: thread::JoinHandle<()>,
-}
-
-impl CompositorHandle {
-    pub fn join(self) {
-        let _ = self.thread.join();
-    }
-}
-
-pub fn spawn_matching_compositor(path: PathBuf, pid: u32) -> CompositorHandle {
-    let listener = UnixListener::bind(&path).expect("bind compositor");
-    let last_events = Arc::new(Mutex::new(Vec::new()));
-    let recorded = last_events.clone();
-    let thread = thread::spawn(move || {
-        let Ok((mut stream, _)) = listener.accept() else {
-            return;
-        };
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-        let Some(LiveRequest::ActivateSession { .. }) = read_live_request(&stream) else {
-            return;
-        };
-        write_event(
-            &mut stream,
-            &LiveEvent::Presented {
-                activity: NonZeroU64::MIN,
-                output_count: 1,
-            },
-        );
-        serve_requests(&mut stream, pid, &recorded);
-    });
-    CompositorHandle {
-        last_events,
-        thread,
-    }
-}
-
-fn serve_requests(
-    stream: &mut UnixStream,
-    pid: u32,
-    recorded: &Mutex<Vec<kylver_protocol::ipc::broker::live::LiveInputEvent>>,
-) {
-    while let Some(req) = read_live_request(stream) {
-        match req {
-            LiveRequest::DesktopSnapshot { .. } => {
-                write_event(stream, &LiveEvent::Snapshot(matching_snapshot(pid)));
-            }
-            LiveRequest::CaptureWindow { region_px, .. } => send_png_capture(stream, region_px),
-            LiveRequest::InputPerform {
-                window_id, events, ..
-            } => {
-                let count = events.len();
-                *recorded.lock().expect("events") = events;
-                write_event(
-                    stream,
-                    &LiveEvent::ActionResult(sample_input_result(window_id, count)),
-                );
-            }
-            LiveRequest::RevokeSession { .. } | LiveRequest::ActivateSession { .. } => return,
-            _ => {}
-        }
-    }
-}
-
-fn sample_input_result(window_id: u64, delivered_events: usize) -> LiveActionResult {
-    LiveActionResult {
-        ok: true,
-        structural_revision: 5,
-        window_id: Some(window_id),
-        workspace: Some(1),
-        output_id: Some(1),
-        floating: Some(false),
-        stashed: Some(false),
-        close_requested: false,
-        layout: Some("dwindle".into()),
-        overview_active: None,
-        overview_filter: None,
-        overview_selected: None,
-        delivered_events,
-    }
-}
-
-fn send_png_capture(stream: &mut UnixStream, region_px: Option<[u32; 4]>) {
-    let (width, height) = region_px.map_or((400, 300), |[_, _, w, h]| (w, h));
-    let png = RgbaFrame::from_pixel(width, height, [40, 80, 120, 255])
-        .expect("frame")
-        .encode_png()
-        .expect("png");
-    let fd = create_sealed_memfd("kylver-atspi-cap", &png, LIVE_MAX_CAPTURE_BYTES).expect("memfd");
-    let event = LiveEvent::CaptureReady {
-        width,
-        height,
-        byte_len: png.len() as u64,
-        frame_seq: 11,
-        structural_revision: 5,
-    };
-    let _ = stream.set_nonblocking(true);
-    send_live_event_with_fd(&*stream, &event, fd.as_fd()).expect("send capture");
-    let _ = stream.set_nonblocking(false);
-}
-
-fn matching_snapshot(pid: u32) -> LiveDesktopSnapshot {
-    LiveDesktopSnapshot {
-        structural_revision: 5,
-        output_epoch: 1,
-        outputs: vec![LiveOutputInfo {
-            id: 1,
-            name: "DP-1".into(),
-            bounds_logical: [0, 0, 1920, 1080],
-            usable_bounds_logical: [0, 0, 1920, 1080],
-            scale_120: 120,
-            transform: 0,
-            active_workspace: 1,
-            layout: "dwindle".into(),
-        }],
-        windows: vec![LiveWindowInfo {
-            id: 77,
-            pid,
-            app_id: "org.example.AtSpiDemo".into(),
-            title: "Demo Window".into(),
-            workspace: 1,
-            output_id: 1,
-            bounds_logical: [100, 100, 400, 300],
-            visual_bounds_logical: [100, 100, 400, 300],
-            floating: false,
-            stashed: false,
-            focused: true,
-            modal_parent: None,
-            xwayland: false,
-        }],
-        focused_window: Some(77),
-        keyboard_owner: Some(77),
-        pointer_target: Some(77),
-        blocking_modal: None,
-        overview_state: None,
-    }
-}
-
-fn try_read_initial_fd(stream: &UnixStream, line: &mut Vec<u8>) -> bool {
-    let _ = stream.set_nonblocking(true);
-    let mut buf = [0u8; 4096];
-    let res = receive_live_frame(stream, &mut buf);
-    let _ = stream.set_nonblocking(false);
-    let Ok((n, fd)) = res else {
-        return true;
-    };
-    drop(fd);
-    if n == 0 {
-        return false;
-    }
-    line.extend_from_slice(&buf[..n]);
-    true
-}
-
-fn read_line_bytes(stream: &UnixStream, line: &mut Vec<u8>) -> Option<()> {
-    let mut reader = stream.try_clone().ok()?;
-    let mut byte = [0u8; 1];
-    while !line.contains(&b'\n') {
-        if matches!(reader.read(&mut byte), Ok(1)) {
-            line.push(byte[0]);
-        } else {
-            return None;
-        }
-    }
-    Some(())
-}
-
-fn read_live_request(stream: &UnixStream) -> Option<LiveRequest> {
-    let mut line = Vec::new();
-    if !try_read_initial_fd(stream, &mut line) {
-        return None;
-    }
-    read_line_bytes(stream, &mut line)?;
-    let end = line.iter().position(|&b| b == b'\n')?;
-    serde_json::from_slice(&line[..end]).ok()
-}
-
-fn write_event(stream: &mut UnixStream, event: &LiveEvent) {
-    let mut frame = Vec::new();
-    kylver_protocol::automation::write_frame(&mut frame, event, LIVE_FRAME_BYTES).expect("frame");
-    let _ = stream.write_all(&frame);
-    let _ = stream.flush();
 }

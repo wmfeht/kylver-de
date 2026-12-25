@@ -4,7 +4,7 @@ pub const MAX_APPS: usize = 24;
 pub const MAX_WINDOWS_PER_APP: usize = 16;
 pub const MAX_CONTROLS_PER_WINDOW: usize = 128;
 pub const MAX_VISITED_NODES_PER_WINDOW: usize = 1024;
-pub const MAX_DEPTH: usize = 16;
+pub const MAX_DEPTH: usize = 32;
 pub const MAX_NAME_BYTES: usize = 256;
 
 const STATE_DEFUNCT_BIT: u32 = 1 << 6;
@@ -72,6 +72,7 @@ impl<'a> NodeRole<'a> {
                 | "split-button"
                 | "push button menu"
                 | "push-button-menu"
+                | "switch"
         )
     }
 
@@ -81,6 +82,145 @@ impl<'a> NodeRole<'a> {
         }
         raw.and_then(trim_and_truncate)
     }
+}
+
+const ROLE_NAMES: [&str; 131] = [
+    "invalid",
+    "accelerator label",
+    "alert",
+    "animation",
+    "arrow",
+    "calendar",
+    "canvas",
+    "check box",
+    "check menu item",
+    "color chooser",
+    "column header",
+    "combo box",
+    "date editor",
+    "desktop icon",
+    "desktop frame",
+    "dial",
+    "dialog",
+    "directory pane",
+    "drawing area",
+    "file chooser",
+    "filler",
+    "focus traversable",
+    "font chooser",
+    "frame",
+    "glass pane",
+    "html container",
+    "icon",
+    "image",
+    "internal frame",
+    "label",
+    "layered pane",
+    "list",
+    "list item",
+    "menu",
+    "menu bar",
+    "menu item",
+    "option pane",
+    "page tab",
+    "page tab list",
+    "panel",
+    "password text",
+    "popup menu",
+    "progress bar",
+    "push button",
+    "radio button",
+    "radio menu item",
+    "root pane",
+    "row header",
+    "scroll bar",
+    "scroll pane",
+    "separator",
+    "slider",
+    "spin button",
+    "split pane",
+    "status bar",
+    "table",
+    "table cell",
+    "table column header",
+    "table row header",
+    "tearoff menu item",
+    "terminal",
+    "text",
+    "toggle button",
+    "tool bar",
+    "tool tip",
+    "tree",
+    "tree table",
+    "unknown",
+    "viewport",
+    "window",
+    "extended",
+    "header",
+    "footer",
+    "paragraph",
+    "ruler",
+    "application",
+    "autocomplete",
+    "editbar",
+    "embedded",
+    "entry",
+    "chart",
+    "caption",
+    "document frame",
+    "heading",
+    "page",
+    "section",
+    "redundant object",
+    "form",
+    "link",
+    "input method window",
+    "table row",
+    "tree item",
+    "document spreadsheet",
+    "document presentation",
+    "document text",
+    "document web",
+    "document email",
+    "comment",
+    "list box",
+    "grouping",
+    "image map",
+    "notification",
+    "info bar",
+    "level bar",
+    "title bar",
+    "block quote",
+    "audio",
+    "video",
+    "definition",
+    "article",
+    "landmark",
+    "log",
+    "marquee",
+    "math",
+    "rating",
+    "timer",
+    "static",
+    "math fraction",
+    "math root",
+    "subscript",
+    "superscript",
+    "description list",
+    "description term",
+    "description value",
+    "footnote",
+    "content deletion",
+    "content insertion",
+    "mark",
+    "suggestion",
+    "push button menu",
+    "switch",
+];
+
+pub fn role_name_from_id(role_id: u32) -> Option<&'static str> {
+    let name = *ROLE_NAMES.get(role_id as usize)?;
+    (!matches!(name, "invalid" | "unknown" | "extended")).then_some(name)
 }
 
 pub fn is_password_role(role: &str) -> bool {
@@ -242,11 +382,40 @@ mod tests {
             "link",
             "menu item",
             "slider",
+            "switch",
         ] {
             assert!(NodeRole(role).is_actionable(), "{role}");
         }
         for role in ["frame", "panel", "filler", "separator", "label"] {
             assert!(!NodeRole(role).is_actionable(), "{role}");
         }
+    }
+
+    #[test]
+    fn role_name_from_id_matches_atspi_enum_indices() {
+        let cases = [
+            (0, None),
+            (7, Some("check box")),
+            (23, Some("frame")),
+            (29, Some("label")),
+            (32, Some("list item")),
+            (39, Some("panel")),
+            (40, Some("password text")),
+            (43, Some("push button")),
+            (62, Some("toggle button")),
+            (67, None),
+            (70, None),
+            (79, Some("entry")),
+            (88, Some("link")),
+            (91, Some("tree item")),
+            (129, Some("push button menu")),
+            (130, Some("switch")),
+            (131, None),
+        ];
+        for (id, expected) in cases {
+            assert_eq!(role_name_from_id(id), expected, "role id {id}");
+        }
+        assert!(is_password_role(role_name_from_id(40).expect("password")));
+        assert!(NodeRole(role_name_from_id(130).expect("switch")).is_actionable());
     }
 }
