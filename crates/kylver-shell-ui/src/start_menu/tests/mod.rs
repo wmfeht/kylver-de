@@ -6,6 +6,7 @@ mod context_menu;
 mod navigation;
 mod panel;
 mod power;
+mod ranking;
 mod rendering;
 mod routes;
 mod search;

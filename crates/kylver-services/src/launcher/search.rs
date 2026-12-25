@@ -305,26 +305,55 @@ pub fn matches_query(entry: &MenuItem, query: &str) -> bool {
     fuzzy_subsequence_score(&needle, &label).is_some()
 }
 
-/// Computes multi-tier search rank for a [`MenuItem`] (lower is better), boosting exact/prefix
-/// matches, apps, containers, and pinned items.
+const TIER_STRIDE: i64 = 1_000;
+const MAX_DEPTH_KEY: i64 = 20;
+const MAX_ORDER_KEY: i64 = 799;
+const MAX_INDEX_KEY: i64 = 999;
+
+const MATCH_TIER_EXACT: i64 = 0;
+const MATCH_TIER_WORD: i64 = 10;
+const MATCH_TIER_PREFIX: i64 = 20;
+const MATCH_TIER_WORD_PREFIX: i64 = 30;
+const MATCH_TIER_SUBSTRING: i64 = 40;
+const MATCH_TIER_EXTRA: i64 = 50;
+const MATCH_TIER_ALL_TERMS: i64 = 60;
+const MATCH_TIER_FUZZY: i64 = 70;
+
+const BIAS_PINNED_APP: i64 = 0;
+const BIAS_PINNED_ITEM: i64 = 1;
+const BIAS_WINDOW_UNFOCUSED: i64 = 2;
+const BIAS_WINDOW_FOCUSED: i64 = 3;
+const BIAS_APP: i64 = 4;
+const BIAS_CONTAINER: i64 = 5;
+const BIAS_ACTION: i64 = 6;
+const BIAS_RECENT: i64 = 7;
+
+/// Computes multi-tier search rank for a [`MenuItem`] (lower is better), ranking match quality
+/// strictly above item kind and pinning, then using pinning and kind as tie-breakers.
 #[must_use]
 pub fn search_score(tree: &MenuTree, entry: &MenuItem, query: &str, pinned: bool) -> i64 {
-    let mut tier = match_tier(entry, query);
-    if entry.is_container() {
-        tier -= 2;
-    }
-    if entry.kind == MenuKind::App {
-        tier -= 5;
-    }
-    if pinned {
-        tier -= 4;
-    }
-
-    let depth = i64::try_from(tree.depth_for(&entry.id)).unwrap_or(32);
-    let order = i64::try_from(entry.order).unwrap_or(i64::MAX / 4);
-    tier.saturating_mul(1_000)
-        .saturating_add(depth.saturating_mul(25))
+    let tier = match_tier(entry, query);
+    let bias = menu_item_bias(entry, pinned);
+    let depth = i64::try_from(tree.depth_for(&entry.id))
+        .unwrap_or(MAX_DEPTH_KEY)
+        .min(MAX_DEPTH_KEY);
+    let order = i64::try_from(entry.order)
+        .unwrap_or(MAX_ORDER_KEY)
+        .min(MAX_ORDER_KEY);
+    tier.saturating_add(bias)
+        .saturating_mul(TIER_STRIDE)
+        .saturating_add(depth.saturating_mul(10))
         .saturating_add(order)
+}
+
+fn menu_item_bias(entry: &MenuItem, pinned: bool) -> i64 {
+    match (pinned, entry.kind, entry.is_container()) {
+        (true, MenuKind::App, _) => BIAS_PINNED_APP,
+        (true, _, _) => BIAS_PINNED_ITEM,
+        (false, MenuKind::App, _) => BIAS_APP,
+        (false, _, true) => BIAS_CONTAINER,
+        (false, _, false) => BIAS_ACTION,
+    }
 }
 
 fn match_tier(entry: &MenuItem, query: &str) -> i64 {
@@ -334,21 +363,23 @@ fn match_tier(entry: &MenuItem, query: &str) -> i64 {
     let description_text = entry.description.to_lowercase();
 
     if label == needle {
-        i64::from(entry.parent == "root") * 2
+        MATCH_TIER_EXACT
     } else if term_in_search_words(&needle, &label) {
-        6
+        MATCH_TIER_WORD
     } else if label.starts_with(&needle) {
-        10
+        MATCH_TIER_PREFIX
     } else if word_prefix_matches(&needle, &label) {
-        18
+        MATCH_TIER_WORD_PREFIX
     } else if label.contains(&needle) {
-        30
+        MATCH_TIER_SUBSTRING
     } else if name_text.contains(&needle) {
-        40
+        MATCH_TIER_EXTRA
     } else if description_text_matches(&needle, &description_text) {
-        55
+        MATCH_TIER_ALL_TERMS
     } else {
-        fuzzy_subsequence_score(&needle, &label).unwrap_or(90)
+        fuzzy_subsequence_score(&needle, &label)
+            .unwrap_or(90)
+            .max(MATCH_TIER_FUZZY)
     }
 }
 
@@ -367,22 +398,24 @@ fn score_text_candidate(
         .all(|term| combined.contains(term));
 
     let tier = if label_lower == needle {
-        2
+        MATCH_TIER_EXACT
+    } else if term_in_search_words(needle, &label_lower) {
+        MATCH_TIER_WORD
     } else if label_lower.starts_with(needle) {
-        12
+        MATCH_TIER_PREFIX
     } else if word_prefix_matches(needle, &label_lower) {
-        20
+        MATCH_TIER_WORD_PREFIX
     } else if label_lower.contains(needle) {
-        32
+        MATCH_TIER_SUBSTRING
     } else if extra_lower.contains(needle) {
-        42
+        MATCH_TIER_EXTRA
     } else if terms_ok {
-        50
+        MATCH_TIER_ALL_TERMS
     } else {
-        fuzzy_subsequence_score(needle, &label_lower)?
+        fuzzy_subsequence_score(needle, &label_lower)?.max(MATCH_TIER_FUZZY)
     };
 
-    Some((tier + base_bias).saturating_mul(1_000))
+    Some(tier.saturating_add(base_bias).saturating_mul(TIER_STRIDE))
 }
 
 fn resolve_active_menu<'a>(tree: &MenuTree, active_menu: &'a str) -> &'a str {
@@ -599,9 +632,16 @@ fn search_open_window_rows(
             win.app_id,
             win.workspace_id
         );
-        let bias = if win.focused { -2 } else { -3 };
+        let bias = if win.focused {
+            BIAS_WINDOW_FOCUSED
+        } else {
+            BIAS_WINDOW_UNFOCUSED
+        };
         if let Some(base_score) = score_text_candidate(&needle, &label, &extra, bias) {
-            let score = base_score.saturating_add(i64::try_from(idx).unwrap_or(0));
+            let idx_key = i64::try_from(idx)
+                .unwrap_or(MAX_INDEX_KEY)
+                .min(MAX_INDEX_KEY);
+            let score = base_score.saturating_add(idx_key);
             results.push(window_to_row(win, score));
         }
     }
@@ -620,8 +660,11 @@ fn search_recent_file_rows(
     let mut results = Vec::new();
     for (idx, file) in recent_files.iter().enumerate() {
         let extra = searchable_token(&file.parent_display);
-        if let Some(base_score) = score_text_candidate(&needle, &file.name, &extra, 4) {
-            let score = base_score.saturating_add(i64::try_from(idx).unwrap_or(0));
+        if let Some(base_score) = score_text_candidate(&needle, &file.name, &extra, BIAS_RECENT) {
+            let idx_key = i64::try_from(idx)
+                .unwrap_or(MAX_INDEX_KEY)
+                .min(MAX_INDEX_KEY);
+            let score = base_score.saturating_add(idx_key);
             results.push(recent_to_row(file, score));
         }
     }
@@ -811,6 +854,106 @@ mod tests {
         assert_eq!(rows[1].item_id, "session.lock");
         assert_eq!(rows[2].section, RowSection::Main);
         assert_eq!(rows[2].item_id, "apps");
+    }
+
+    #[test]
+    fn exact_name_beats_partial_pin_match_and_pin_breaks_ties() {
+        let apps = vec![
+            sample_app("settings", "Kylver Settings", &["settings"]),
+            sample_app("foot", "Foot Terminal", &["shell"]),
+            sample_app("firefox", "Firefox", &["browser"]),
+            sample_app("files", "Files", &["files"]),
+        ];
+        let tree = build_kylver_menu_tree::<&str>(&apps, &[]);
+        let pins = PinStore::from_ids(
+            ["apps.settings", "apps.foot", "apps.firefox", "apps.files"]
+                .into_iter()
+                .map(str::to_owned),
+        );
+        let recent = vec![RecentFile {
+            path: PathBuf::from("/home/kylver/.config/kylver/config.toml"),
+            name: "config.toml".to_owned(),
+            parent_display: "~/.config/kylver".to_owned(),
+            is_dir: false,
+            modified_unix: 100,
+            relative_time: "1 hr ago".to_owned(),
+        }];
+
+        let settings_rows =
+            build_display_rows(&tree, &pins, &[], &recent, "root", "settings", true);
+        assert_eq!(
+            settings_rows[..2]
+                .iter()
+                .map(|r| (r.item_id.as_str(), &r.action_kind))
+                .collect::<Vec<_>>(),
+            vec![
+                ("settings", &LauncherActionKind::OpenSettings { page: None }),
+                (
+                    "apps.settings",
+                    &LauncherActionKind::LaunchApp {
+                        app_id: "settings".to_owned(),
+                        exec: "settings".to_owned(),
+                        terminal: false,
+                    }
+                ),
+            ]
+        );
+
+        let fi_rows = build_display_rows(&tree, &pins, &[], &recent, "root", "fi", true);
+        let labels: Vec<&str> = fi_rows.iter().map(|r| r.label.as_str()).collect();
+        assert_eq!(
+            (
+                labels,
+                fi_rows[2].score < fi_rows[3].score,
+                fi_rows[4].score < fi_rows[5].score
+            ),
+            (
+                vec![
+                    "Firefox",
+                    "Files",
+                    "config.toml",
+                    "Recent",
+                    "Settings",
+                    "Foot Terminal"
+                ],
+                true,
+                true
+            )
+        );
+    }
+
+    #[test]
+    fn pinning_breaks_ties_between_exact_matches() {
+        let exact_app = vec![sample_app("exact-settings", "Settings", &[])];
+        let exact_tree = build_kylver_menu_tree::<&str>(&exact_app, &[]);
+        let exact_pins = PinStore::from_ids(["apps.exact-settings".to_owned()]);
+        let tied = build_display_rows(&exact_tree, &exact_pins, &[], &[], "root", "settings", true);
+        assert_eq!(
+            (tied[0].item_id.as_str(), tied[1].item_id.as_str()),
+            ("apps.exact-settings", "settings")
+        );
+    }
+
+    #[test]
+    fn depth_and_order_never_spill_across_match_tiers() {
+        let mut apps = Vec::with_capacity(1_000);
+        for i in 0..999 {
+            apps.push(sample_app(&format!("filler-{i}"), "Filler App", &[]));
+        }
+        apps.push(sample_app("settings-exact", "Settings", &[]));
+        let tree = build_kylver_menu_tree::<&str>(&apps, &[]);
+        let rows = build_display_rows(
+            &tree,
+            &PinStore::default(),
+            &[],
+            &[],
+            "root",
+            "settings",
+            true,
+        );
+        assert_eq!(rows[0].item_id, "apps.settings-exact");
+        assert_eq!(rows[1].item_id, "settings");
+        assert!(rows[0].score < rows[1].score);
     }
 
     #[test]
