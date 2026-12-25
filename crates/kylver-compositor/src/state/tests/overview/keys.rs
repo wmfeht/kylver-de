@@ -680,3 +680,71 @@ fn enter_after_selected_window_closes_swallows_until_explicit_launch_selection()
     );
     assert_eq!(state.core.overview().selection_notice, None);
 }
+
+#[test]
+fn overview_mod_return_restores_stashed_window_to_origin_and_swallows_otherwise() {
+    let (_display, mut state) = test_state("kylver-overview-origin-key", Size::new(1280, 720));
+    let w1 = add_window(&mut state, "foot", "Terminal");
+    let w2 = add_window(&mut state, "org.example.doc", "Document");
+    state.dispatch(Action::SyncAppCatalog(vec![kylver_core::AppCatalogEntry {
+        desktop_id: "org.gimp.GIMP".to_owned(),
+        name: "GIMP".to_owned(),
+        exec_basename: "gimp".to_owned(),
+        ..kylver_core::AppCatalogEntry::default()
+    }]));
+
+    state.dispatch(Action::OpenOverview);
+    state.dispatch(Action::OverviewSelectWindow(w2));
+    assert_swallowed(&state, &[("Return", MOD), ("KP_Enter", MOD)]);
+
+    state.dispatch(Action::ToggleStashSelectedInOverview);
+    assert!(state.core.is_window_stashed(w2));
+    assert_actions(
+        &state,
+        &[
+            (
+                "Return",
+                MOD,
+                Action::CloseOverview {
+                    mode: CloseOverviewMode::RestoreToOrigin,
+                },
+            ),
+            (
+                "KP_Enter",
+                MOD,
+                Action::CloseOverview {
+                    mode: CloseOverviewMode::RestoreToOrigin,
+                },
+            ),
+            (
+                "Return",
+                PLAIN,
+                Action::CloseOverview {
+                    mode: CloseOverviewMode::Confirm,
+                },
+            ),
+            ("s", MOD, Action::ToggleStashSelectedInOverview),
+        ],
+    );
+
+    state.dispatch(Action::OverviewSetFilter("gimp".to_owned()));
+    assert!(matches!(
+        state.core.overview().selected_item,
+        Some(OverviewItemId::GhostApp(_))
+    ));
+    assert_swallowed(&state, &[("Return", MOD)]);
+
+    state.dispatch(Action::OverviewFilterClear);
+    state.dispatch(Action::OverviewSelectWindow(w2));
+    state.dispatch(Action::OutputRemoved {
+        id: kylver_core::OutputId::DEFAULT,
+    });
+    assert!(
+        state
+            .core
+            .stash_restore_plan(w2)
+            .is_some_and(|p| p.destination_missing())
+    );
+    assert_swallowed(&state, &[("Return", MOD), ("KP_Enter", MOD)]);
+    let _ = w1;
+}

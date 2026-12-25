@@ -41,8 +41,8 @@ use crate::overview_section::{
     overview_section_header_cache_key, quantize_section_header_width,
 };
 use crate::overview_target::{
-    OVERVIEW_TARGET_STRIP_HEIGHT, OverviewTargetStripSpec, build_target_strip_el,
-    overview_target_strip_cache_key, quantize_target_strip_width,
+    OverviewTargetStripSpec, build_target_strip_el, overview_target_strip_cache_key,
+    target_strip_height, target_strip_width,
 };
 
 /// Default logical height of an overview window label pill in pixels.
@@ -316,8 +316,8 @@ impl OverviewView<'_> {
                 cache_key: overview_empty_state_cache_key(spec, theme_revision),
             },
             Self::TargetStrip(spec) => ViewKey {
-                width: quantize_target_strip_width(spec.max_width),
-                height: OVERVIEW_TARGET_STRIP_HEIGHT,
+                width: target_strip_width(spec),
+                height: target_strip_height(spec),
                 cache_key: overview_target_strip_cache_key(spec, theme_revision),
             },
             Self::SectionHeader(spec) => ViewKey {

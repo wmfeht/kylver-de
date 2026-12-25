@@ -95,3 +95,101 @@ fn overview_empty_state_separates_stash_and_workspace_variants() {
     ]);
     assert_eq!(keys.len(), 3);
 }
+
+fn stash_strip_spec(info: OverviewStashRestoreInfo, max_width: u32) -> OverviewTargetStripSpec {
+    OverviewTargetStripSpec {
+        title: "Design Doc".to_owned(),
+        app_id: "org.example.doc".to_owned(),
+        origin_badge: Some("From DP-2 · WS 2".to_owned()),
+        stashed: true,
+        stash_restore: Some(info),
+        max_width,
+        ..OverviewTargetStripSpec::default()
+    }
+}
+
+fn compile_strip(
+    engine: &mut SsdEngine,
+    tokens: &SemanticTokens,
+    spec: &OverviewTargetStripSpec,
+) -> CompiledOverviewHud {
+    let compiled =
+        engine.compile_overview_hud(OverviewHudSpec::TargetStrip(spec), ThemeRef::new(tokens, 1));
+    assert_eq!(compiled.height, OVERVIEW_STASH_TARGET_STRIP_HEIGHT);
+    assert!(compiled.width <= OVERVIEW_STASH_TARGET_STRIP_MAX_WIDTH);
+    assert_clipped(
+        &compiled.instances,
+        (compiled.width, compiled.height),
+        "stash target strip",
+    );
+    compiled
+}
+
+fn stash_restore_strip_cases() -> [OverviewTargetStripSpec; 4] {
+    let normal = stash_strip_spec(
+        OverviewStashRestoreInfo {
+            here_label: Some("Restore here · A · WS 1".to_owned()),
+            origin_label: Some("Original · DP-2 · WS 2".to_owned()),
+            ..OverviewStashRestoreInfo::default()
+        },
+        720,
+    );
+    let same_dest = stash_strip_spec(
+        OverviewStashRestoreInfo {
+            here_label: Some("Restore here · WS 1".to_owned()),
+            origin_label: Some("Original · WS 1".to_owned()),
+            matches_here: true,
+            ..OverviewStashRestoreInfo::default()
+        },
+        720,
+    );
+    let fallback = stash_strip_spec(
+        OverviewStashRestoreInfo {
+            here_label: Some("Restore here · A · WS 1".to_owned()),
+            origin_label: Some("Original · A · WS 2".to_owned()),
+            fallback_note: Some("DP-2 missing · restores to A · WS 2".to_owned()),
+            ..OverviewStashRestoreInfo::default()
+        },
+        720,
+    );
+    let missing_all = stash_strip_spec(
+        OverviewStashRestoreInfo {
+            fallback_note: Some("No active output available".to_owned()),
+            destination_missing: true,
+            ..OverviewStashRestoreInfo::default()
+        },
+        300,
+    );
+    [normal, same_dest, fallback, missing_all]
+}
+
+#[test]
+fn overview_target_strip_renders_stash_restore_variants_and_warning_border() {
+    let tokens = SemanticTokens::dark_default();
+    let look = KylverLook::from_tokens(&tokens);
+    let mut engine = SsdEngine::new(&tokens, 1);
+    let specs = stash_restore_strip_cases();
+    let compiled = specs
+        .each_ref()
+        .map(|spec| compile_strip(&mut engine, &tokens, spec));
+    let keys: std::collections::BTreeSet<u64> = compiled.iter().map(|c| c.cache_key).collect();
+    assert_eq!(keys.len(), 4);
+
+    let labels = specs.each_ref().map(target_strip_action_label);
+    assert_eq!(
+        labels,
+        [
+            "Enter / Mod+S Here · Mod+Return Source",
+            "Enter / Mod+S Restore · Mod+W Close",
+            "Enter / Mod+S Here · Mod+Return Fallback",
+            "No destination",
+        ]
+    );
+
+    let warn_bg = look.kit.c.warning.bg.premul_srgb(1.0);
+    let warn_fg = look.text_warning.premul_srgb(1.0);
+    assert!(has_color(&compiled[2].instances, warn_bg));
+    assert!(has_color(&compiled[2].instances, warn_fg));
+    assert!(has_color(&compiled[3].instances, warn_bg));
+    assert!(!has_color(&compiled[0].instances, warn_bg));
+}

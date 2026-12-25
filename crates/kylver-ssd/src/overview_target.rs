@@ -2,14 +2,26 @@
 
 use kylver_core::{OverviewSelectionNoticeKind, OverviewTargetAction};
 use kylver_kit::KylverLook;
-use rune::{El, TextStyle, row, text};
+use kylver_kit::icons::IconName;
+use rune::{El, TextStyle, col, row, text};
 
 use crate::label::panel_translucent;
 use crate::overview_filter::{Fnv1a, quantize_width_in_range};
 
 pub const OVERVIEW_TARGET_STRIP_HEIGHT: u32 = 34;
+pub const OVERVIEW_STASH_TARGET_STRIP_HEIGHT: u32 = 56;
 pub const OVERVIEW_TARGET_STRIP_MIN_WIDTH: u32 = 300;
 pub const OVERVIEW_TARGET_STRIP_MAX_WIDTH: u32 = 640;
+pub const OVERVIEW_STASH_TARGET_STRIP_MAX_WIDTH: u32 = 720;
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct OverviewStashRestoreInfo {
+    pub here_label: Option<String>,
+    pub origin_label: Option<String>,
+    pub fallback_note: Option<String>,
+    pub matches_here: bool,
+    pub destination_missing: bool,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OverviewTargetStripSpec {
@@ -19,6 +31,7 @@ pub struct OverviewTargetStripSpec {
     pub stashed: bool,
     pub revealing: Option<OverviewTargetAction>,
     pub notice: Option<OverviewSelectionNoticeKind>,
+    pub stash_restore: Option<OverviewStashRestoreInfo>,
     pub max_width: u32,
 }
 
@@ -31,6 +44,7 @@ impl Default for OverviewTargetStripSpec {
             stashed: false,
             revealing: None,
             notice: None,
+            stash_restore: None,
             max_width: OVERVIEW_TARGET_STRIP_MAX_WIDTH,
         }
     }
@@ -42,6 +56,25 @@ pub const fn quantize_target_strip_width(max_width: u32) -> u32 {
         max_width,
         OVERVIEW_TARGET_STRIP_MIN_WIDTH..=OVERVIEW_TARGET_STRIP_MAX_WIDTH,
     )
+}
+
+#[must_use]
+pub const fn target_strip_width(spec: &OverviewTargetStripSpec) -> u32 {
+    let max_bound = if spec.stash_restore.is_some() {
+        OVERVIEW_STASH_TARGET_STRIP_MAX_WIDTH
+    } else {
+        OVERVIEW_TARGET_STRIP_MAX_WIDTH
+    };
+    quantize_width_in_range(spec.max_width, OVERVIEW_TARGET_STRIP_MIN_WIDTH..=max_bound)
+}
+
+#[must_use]
+pub const fn target_strip_height(spec: &OverviewTargetStripSpec) -> u32 {
+    if spec.stash_restore.is_some() {
+        OVERVIEW_STASH_TARGET_STRIP_HEIGHT
+    } else {
+        OVERVIEW_TARGET_STRIP_HEIGHT
+    }
 }
 
 #[must_use]
@@ -59,16 +92,35 @@ pub fn target_strip_display_title(spec: &OverviewTargetStripSpec) -> &str {
 
 #[must_use]
 pub const fn target_strip_action_label(spec: &OverviewTargetStripSpec) -> &'static str {
-    match (spec.notice, spec.revealing, spec.stashed) {
-        (Some(OverviewSelectionNoticeKind::WindowClosed), _, _) => "Window closed · Choose again",
-        (Some(OverviewSelectionNoticeKind::SelectionChanged), _, _) => {
-            "Match changed · Choose again"
+    match (spec.notice, spec.revealing) {
+        (Some(OverviewSelectionNoticeKind::WindowClosed), _) => "Window closed · Choose again",
+        (Some(OverviewSelectionNoticeKind::SelectionChanged), _) => "Match changed · Choose again",
+        (None, Some(OverviewTargetAction::Close)) => "Revealing · Press again to close",
+        (None, Some(OverviewTargetAction::Stash)) if spec.stashed => {
+            "Revealing · Press again to unstash"
         }
-        (None, Some(OverviewTargetAction::Close), _) => "Revealing · Press again to close",
-        (None, Some(OverviewTargetAction::Stash), true) => "Revealing · Press again to unstash",
-        (None, Some(OverviewTargetAction::Stash), false) => "Revealing · Press again to stash",
-        (None, None, true) => "Mod+S Unstash · Mod+W Close",
-        (None, None, false) => "Mod+S Stash · Mod+W Close",
+        (None, Some(OverviewTargetAction::Stash)) => "Revealing · Press again to stash",
+        (None, None) => stash_or_default_action_label(spec),
+    }
+}
+
+const fn stash_or_default_action_label(spec: &OverviewTargetStripSpec) -> &'static str {
+    if let Some(ref info) = spec.stash_restore {
+        if info.destination_missing {
+            return "No destination";
+        }
+        if info.matches_here {
+            return "Enter / Mod+S Restore · Mod+W Close";
+        }
+        if info.fallback_note.is_some() {
+            return "Enter / Mod+S Here · Mod+Return Fallback";
+        }
+        return "Enter / Mod+S Here · Mod+Return Source";
+    }
+    if spec.stashed {
+        "Mod+S Unstash · Mod+W Close"
+    } else {
+        "Mod+S Stash · Mod+W Close"
     }
 }
 
@@ -88,25 +140,170 @@ const fn revealing_tag(action: Option<OverviewTargetAction>) -> u64 {
     }
 }
 
+fn mix_opt_str(hasher: &mut Fnv1a, value: Option<&str>) {
+    match value {
+        Some(s) => {
+            hasher.mix_u64(1);
+            hasher.mix_str(s);
+        }
+        None => hasher.mix_u64(0),
+    }
+}
+
+fn mix_stash_restore(hasher: &mut Fnv1a, info: Option<&OverviewStashRestoreInfo>) {
+    let Some(info) = info else {
+        hasher.mix_u64(0);
+        return;
+    };
+    hasher.mix_u64(1);
+    mix_opt_str(hasher, info.here_label.as_deref());
+    mix_opt_str(hasher, info.origin_label.as_deref());
+    mix_opt_str(hasher, info.fallback_note.as_deref());
+    hasher.mix_u64(u64::from(info.matches_here) | (u64::from(info.destination_missing) << 1));
+}
+
 #[must_use]
 pub fn overview_target_strip_cache_key(spec: &OverviewTargetStripSpec, theme_revision: u64) -> u64 {
-    let width = quantize_target_strip_width(spec.max_width);
-    let mut hasher = Fnv1a::new(b"kylver:overview-target-strip:v1");
+    let width = target_strip_width(spec);
+    let height = target_strip_height(spec);
+    let mut hasher = Fnv1a::new(b"kylver:overview-target-strip:v2");
     hasher.mix_str(&spec.title);
     hasher.mix_str(&spec.app_id);
-    if let Some(ref badge) = spec.origin_badge {
-        hasher.mix_u64(1);
-        hasher.mix_str(badge);
-    } else {
-        hasher.mix_u64(0);
-    }
+    mix_opt_str(&mut hasher, spec.origin_badge.as_deref());
     hasher.mix_u64(u64::from(spec.stashed));
     hasher.mix_u64(revealing_tag(spec.revealing));
     hasher.mix_u64(notice_tag(spec.notice));
+    mix_stash_restore(&mut hasher, spec.stash_restore.as_ref());
     hasher.mix_u32(width);
-    hasher.mix_u32(OVERVIEW_TARGET_STRIP_HEIGHT);
+    hasher.mix_u32(height);
     hasher.mix_u64(theme_revision);
     hasher.finish()
+}
+
+fn strip_border(look: &KylverLook, is_highlighted: bool, has_warning: bool) -> (f32, rune::Color) {
+    if is_highlighted {
+        (1.5, look.border_accent)
+    } else if has_warning {
+        (1.5, look.kit.c.warning.border)
+    } else {
+        (1.0, look.border_subtle)
+    }
+}
+
+fn build_strip_top_row(
+    look: &KylverLook,
+    spec: &OverviewTargetStripSpec,
+    is_highlighted: bool,
+    has_warning: bool,
+) -> El {
+    let mut content = row().w_full().min_w(0.0).gap(8.0).items_center();
+    if let Some(ref badge) = spec.origin_badge
+        && !badge.trim().is_empty()
+    {
+        content = content.child(origin_pill(look, badge));
+    }
+    content
+        .child(title_label(look, target_strip_display_title(spec)))
+        .child(action_pill(
+            look,
+            target_strip_action_label(spec),
+            is_highlighted,
+            has_warning && !is_highlighted,
+        ))
+}
+
+fn destination_style(look: &KylverLook) -> TextStyle {
+    TextStyle {
+        size: 11.0,
+        weight: 500.0,
+        ..look.kit.ty.small_medium
+    }
+    .lh(14.0)
+}
+
+fn trimmed_non_empty(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn push_here_destination(
+    dest_row: El,
+    look: &KylverLook,
+    style: TextStyle,
+    info: &OverviewStashRestoreInfo,
+) -> (El, bool) {
+    let Some(here) = trimmed_non_empty(info.here_label.as_deref()) else {
+        return (dest_row, false);
+    };
+    let color = if info.matches_here {
+        look.text_muted
+    } else {
+        look.text_strong
+    };
+    let next = dest_row.child(
+        text(here.to_owned())
+            .font(style)
+            .color(color)
+            .shrink()
+            .min_w(0.0)
+            .truncate(),
+    );
+    (next, true)
+}
+
+fn maybe_separator(dest_row: El, look: &KylverLook, has_here: bool) -> El {
+    if has_here {
+        dest_row.child(separator_dot(look))
+    } else {
+        dest_row
+    }
+}
+
+fn push_origin_or_fallback(
+    (dest_row, has_here): (El, bool),
+    look: &KylverLook,
+    style: TextStyle,
+    info: &OverviewStashRestoreInfo,
+) -> El {
+    if let Some(note) = trimmed_non_empty(info.fallback_note.as_deref()) {
+        return maybe_separator(dest_row, look, has_here)
+            .child(look.icon_el(IconName::Warning, 11.5, look.text_warning))
+            .child(
+                text(note.to_owned())
+                    .font(style)
+                    .color(look.text_warning)
+                    .shrink()
+                    .min_w(0.0)
+                    .truncate(),
+            );
+    }
+    if info.matches_here {
+        return dest_row;
+    }
+    let Some(origin) = trimmed_non_empty(info.origin_label.as_deref()) else {
+        return dest_row;
+    };
+    maybe_separator(dest_row, look, has_here).child(
+        text(origin.to_owned())
+            .font(style)
+            .color(look.text_muted)
+            .shrink()
+            .min_w(0.0)
+            .truncate(),
+    )
+}
+
+fn build_stash_destination_row(look: &KylverLook, info: &OverviewStashRestoreInfo) -> El {
+    let style = destination_style(look);
+    let dest_row = row().w_full().min_w(0.0).gap(6.0).items_center();
+    let (dest_row, has_here) = push_here_destination(dest_row, look, style, info);
+    push_origin_or_fallback((dest_row, has_here), look, style, info)
+}
+
+fn separator_dot(look: &KylverLook) -> El {
+    text("·")
+        .font(destination_style(look))
+        .color(look.text_muted)
+        .a11y_hidden()
 }
 
 pub(crate) fn build_target_strip_el(
@@ -115,38 +312,41 @@ pub(crate) fn build_target_strip_el(
     height: u32,
 ) -> El {
     let pill_h = height as f32;
-    let pill_radius = look.round(10.0).min(pill_h * 0.5);
-    let bg_fill = look.transparency.panel_fill(look.bg_elevated);
     let is_highlighted = spec.revealing.is_some() || spec.notice.is_some();
-    let border_color = if is_highlighted {
-        look.border_accent
-    } else {
-        look.border_subtle
+    let has_warning = spec
+        .stash_restore
+        .as_ref()
+        .is_some_and(|info| info.fallback_note.is_some());
+    let (border_w, border_color) = strip_border(look, is_highlighted, has_warning);
+    let bg_fill = look.transparency.panel_fill(look.bg_elevated);
+    let top_row = build_strip_top_row(look, spec, is_highlighted, has_warning);
+
+    let Some(ref info) = spec.stash_restore else {
+        let pill_radius = look.round(10.0).min(pill_h * 0.5);
+        return row()
+            .w_full()
+            .h_full()
+            .px(12.0)
+            .items_center()
+            .radius(pill_radius)
+            .fill(bg_fill)
+            .border(border_w, border_color)
+            .child(top_row);
     };
 
-    let mut content = row()
+    let pill_radius = look.round(11.0).min(pill_h * 0.5);
+    col()
         .w_full()
         .h_full()
         .px(12.0)
-        .gap(8.0)
-        .items_center()
+        .py(7.0)
+        .gap(4.0)
+        .justify_center()
         .radius(pill_radius)
         .fill(bg_fill)
-        .border(if is_highlighted { 1.5 } else { 1.0 }, border_color);
-
-    if let Some(ref badge) = spec.origin_badge
-        && !badge.trim().is_empty()
-    {
-        content = content.child(origin_pill(look, badge));
-    }
-
-    content
-        .child(title_label(look, target_strip_display_title(spec)))
-        .child(action_pill(
-            look,
-            target_strip_action_label(spec),
-            is_highlighted,
-        ))
+        .border(border_w, border_color)
+        .child(top_row)
+        .child(build_stash_destination_row(look, info))
 }
 
 fn origin_pill(look: &KylverLook, label: &str) -> El {
@@ -189,7 +389,7 @@ fn title_label(look: &KylverLook, title: &str) -> El {
         .truncate()
 }
 
-fn action_pill(look: &KylverLook, label: &str, accented: bool) -> El {
+fn action_pill(look: &KylverLook, label: &str, accented: bool, warning: bool) -> El {
     let kit = &look.kit;
     let (fill, border, fg) = if accented {
         (
@@ -197,6 +397,8 @@ fn action_pill(look: &KylverLook, label: &str, accented: bool) -> El {
             kit.alpha(look.border_accent, 0.45),
             look.text_accent,
         )
+    } else if warning {
+        (kit.c.warning.bg, kit.c.warning.border, look.text_warning)
     } else {
         (
             panel_translucent(look.bg_raised, 0.85),

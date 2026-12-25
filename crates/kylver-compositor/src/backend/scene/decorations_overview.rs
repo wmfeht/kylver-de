@@ -14,7 +14,8 @@ use kylver_gpu::{
 };
 use kylver_ssd::{
     DEFAULT_LABEL_HEIGHT, OverviewEmptyStateSpec, OverviewFilterBarSpec, OverviewGhostCardSpec,
-    OverviewSectionHeaderSpec, OverviewTargetStripSpec, SsdEngine, ThemeRef, WindowLabelSpec,
+    OverviewSectionHeaderSpec, OverviewStashRestoreInfo, OverviewTargetStripSpec, SsdEngine,
+    ThemeRef, WindowLabelSpec,
 };
 use kylver_tokens::SemanticTokens;
 use tracing::warn;
@@ -77,11 +78,12 @@ fn notice_target_strip_spec(
         stashed: false,
         revealing: None,
         notice: Some(notice.kind),
+        stash_restore: None,
         max_width,
     }
 }
 
-fn offscreen_target_strip_spec(
+fn window_target_strip_spec(
     state: &KylverState,
     win_id: WindowId,
     max_width: u32,
@@ -101,15 +103,29 @@ fn offscreen_target_strip_spec(
         .iter()
         .find(|c| c.item == OverviewItemId::Window(win_id));
     let stashed = card.map_or_else(|| state.core.is_window_stashed(win_id), |c| c.stashed);
-    let origin_badge = card.and_then(|c| c.origin_badge.clone()).or_else(|| {
-        if stashed {
-            Some("STASH".to_owned())
-        } else {
-            state
-                .core
-                .window(win_id)
-                .map(|w| format!("WS {}", w.workspace))
-        }
+    let restore_plan = stashed
+        .then(|| state.core.stash_restore_plan(win_id))
+        .flatten();
+    let origin_badge = restore_plan
+        .as_ref()
+        .map(kylver_core::StashRestorePlan::source_label)
+        .or_else(|| card.and_then(|c| c.origin_badge.clone()))
+        .or_else(|| {
+            if stashed {
+                Some("STASH".to_owned())
+            } else {
+                state
+                    .core
+                    .window(win_id)
+                    .map(|w| format!("WS {}", w.workspace))
+            }
+        });
+    let stash_restore = restore_plan.map(|plan| OverviewStashRestoreInfo {
+        here_label: plan.here_label(),
+        origin_label: plan.origin_label(),
+        fallback_note: plan.fallback_note(),
+        matches_here: plan.matches_here(),
+        destination_missing: plan.destination_missing(),
     });
     OverviewTargetStripSpec {
         title,
@@ -118,6 +134,7 @@ fn offscreen_target_strip_spec(
         stashed,
         revealing: overview.reveal_action,
         notice: None,
+        stash_restore,
         max_width,
     }
 }
@@ -413,10 +430,21 @@ impl StageBSceneHost {
     ) {
         let max_width = ov.viewport.out_w.saturating_sub(48).max(1);
         let scroll = (ov.viewport.scroll_x, ov.viewport.scroll_y);
+        let selected_stashed = state
+            .core
+            .overview()
+            .selected_item
+            .as_ref()
+            .and_then(OverviewItemId::window_id)
+            .filter(|&win_id| state.core.is_window_stashed(win_id));
         let spec = if let Some(ref notice) = state.core.overview().selection_notice {
             notice_target_strip_spec(notice, max_width)
-        } else if let Some(win_id) = state.core.overview_offscreen_selected_window(scroll) {
-            offscreen_target_strip_spec(state, win_id, max_width)
+        } else if let Some(win_id) = state
+            .core
+            .overview_offscreen_selected_window(scroll)
+            .or(selected_stashed)
+        {
+            window_target_strip_spec(state, win_id, max_width)
         } else {
             self.overview_target_strip = None;
             return;
