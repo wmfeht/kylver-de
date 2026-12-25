@@ -920,3 +920,36 @@ fn output_dimmer_slider_fits_and_reaches_both_endpoints_on_360px_viewport() {
             < 0.02
     );
 }
+
+#[test]
+fn reopening_hdr_popover_on_another_monitor_snaps_card_on_first_frame() {
+    let mut p = TestPopover::new();
+    let snap = sdr_snapshot(true);
+    let disp = p.surface.dispatcher.clone();
+
+    for (size, scale) in [
+        ((1920.0, 1080.0), 1.0),
+        ((2560.0, 1440.0), 1.0),
+        ((1280.0, 720.0), 1.5),
+    ] {
+        p.surface.set_viewport(size, scale);
+        p.surface
+            .on_command("open", &["0".to_owned(), "DP-1".to_owned()], &disp)
+            .expect("open hdr popover");
+        p.surface.set_visible(true);
+        p.send_snapshot(&snap);
+        let _ = p.surface.step_frame(1.0 / 60.0, &disp);
+
+        let expected = p.state().card_rect();
+        let actual = p.element_rect("hdr-popover-card-slot");
+        assert!(
+            (actual[0] - expected.x).abs() <= 1.0
+                && (actual[1] - super::state::HDR_POPOVER_TOP_OFFSET_PX).abs() <= 1.0,
+            "viewport {size:?}@{scale}: card slot {actual:?} must open at ({}, {}) on frame 0",
+            expected.x,
+            super::state::HDR_POPOVER_TOP_OFFSET_PX
+        );
+
+        p.surface.set_visible(false);
+    }
+}

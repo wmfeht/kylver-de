@@ -216,6 +216,7 @@ impl LuauModalSurface {
 
         let mut backdrop = el()
             .key("luau-modal-backdrop")
+            .motion(rune::Spring::NONE)
             .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
             .fill(scrim_color);
 

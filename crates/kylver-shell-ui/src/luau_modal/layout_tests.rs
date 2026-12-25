@@ -746,6 +746,73 @@ fn explicit_sized_and_docked_modal_placements_and_resolve_modal_rect() {
     hub.stop();
 }
 
+#[test]
+fn reopening_same_modal_on_another_monitor_snaps_centered_on_first_frame() {
+    let tmp = TempDir::new().expect("tempdir");
+    install_placement_cases(&tmp);
+
+    let mut mgr = ExtensionManager::with_dirs(
+        Arc::new(NoopHostBridge),
+        Some(tmp.path().to_path_buf()),
+        None,
+    );
+    assert!(mgr.discover_and_load().is_empty());
+
+    let exts = Arc::new(Mutex::new(mgr));
+    let active_modal = ActiveModalState::new();
+    let (tx, _rx) = mpsc::channel();
+    let dispatcher = ShellDispatcher::from_mpsc(tx);
+    let surface =
+        LuauModalSurface::new(Arc::clone(&exts), active_modal.clone(), dispatcher.clone());
+
+    let hub = ServiceHub::offline();
+    let snap = Arc::new(hub.snapshot());
+    let initial_ctx = SurfaceContext::new(
+        LUAU_MODAL_SURFACE_ID,
+        Arc::clone(&snap),
+        None,
+        (1920.0, 1080.0),
+        1.0,
+        true,
+    );
+    let mut harness = ModalLayoutHarness::new(surface, initial_ctx, dispatcher);
+
+    for (out_name, size, scale) in [
+        ("DP-1", (1920.0, 1080.0), 1.0),
+        ("DP-2", (2560.0, 1440.0), 1.0),
+        ("eDP-1", (1280.0, 720.0), 1.5),
+    ] {
+        let out = kylver_shell_core::OutputInfo::new(1, out_name, size.0, size.1, scale, 60_000);
+        let ctx = SurfaceContext::new(
+            LUAU_MODAL_SURFACE_ID,
+            Arc::clone(&snap),
+            Some(out),
+            size,
+            scale,
+            true,
+        );
+        harness.set_viewport_and_context(ctx);
+        harness.open_modal(&["test.center-fixed".to_owned()]);
+        harness.step(1.0 / 60.0);
+
+        let pos_rect = harness.element_rect("luau-modal-pos:test.center-fixed");
+        assert_centered_in_viewport(
+            &format!("reopen on {out_name} {size:?}@{scale}"),
+            pos_rect,
+            size,
+            1.0,
+        );
+
+        let _ = harness.runtime.update_state(|host, _tx| {
+            host.component.on_hide();
+            true
+        });
+        active_modal.clear();
+    }
+
+    hub.stop();
+}
+
 mod carousel_dots;
 mod emojis;
 mod wallpaper;

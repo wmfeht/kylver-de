@@ -212,6 +212,7 @@ pub(super) fn position_modal(
 ) -> El {
     let mut pos = el()
         .key(format!("luau-modal-pos:{}", modal.ext_id))
+        .motion(rune::Spring::NONE)
         .child(framed);
 
     let root = match modal.spec.placement {
@@ -240,5 +241,5 @@ pub(super) fn position_modal(
         }
     };
 
-    root.child(backdrop).child(pos)
+    root.motion(rune::Spring::NONE).child(backdrop).child(pos)
 }
