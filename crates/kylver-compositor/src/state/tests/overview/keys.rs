@@ -622,3 +622,61 @@ fn overview_preserves_defined_system_controls_and_blocks_desk_actions() {
     state.handle_key_event(Keycode::new(EV_VOLUP + 8), KeyState::Released, 11);
     assert!(state.active_key_repeat.is_none());
 }
+
+#[test]
+fn enter_after_selected_window_closes_swallows_until_explicit_launch_selection() {
+    let (_display, mut state) = test_state("kylver-overview-closed-launch", Size::new(1280, 720));
+    let w_browser = add_window(&mut state, "org.mozilla.firefox", "Firefox");
+    let w_gimp = add_window(&mut state, "gimp", "GIMP");
+    state.dispatch(Action::SyncAppCatalog(vec![kylver_core::AppCatalogEntry {
+        desktop_id: "org.gimp.GIMP".to_owned(),
+        name: "GIMP".to_owned(),
+        app_id: "gimp".to_owned(),
+        exec_basename: "gimp".to_owned(),
+        ..kylver_core::AppCatalogEntry::default()
+    }]));
+    state.dispatch(Action::OpenOverview);
+    state.dispatch(Action::OverviewSetFilter("gimp".to_owned()));
+    assert_eq!(
+        state.core.overview().selected_item,
+        Some(OverviewItemId::Window(w_gimp))
+    );
+
+    state.dispatch(Action::WindowRemoved { id: w_gimp });
+    assert_eq!(state.core.overview().selected_item, None);
+    assert_eq!(
+        state
+            .core
+            .overview()
+            .selection_notice
+            .as_ref()
+            .map(|n| n.kind),
+        Some(kylver_core::OverviewSelectionNoticeKind::WindowClosed)
+    );
+    assert_swallowed(&state, &[("Return", PLAIN), ("KP_Enter", PLAIN)]);
+    assert!(state.trigger_key_chord(&kylver_core::KeyChord::new(PLAIN, "Return")));
+    assert!(state.core.is_overview_active());
+
+    // Explicitly selecting the ghost app card clears the notice and arms Return.
+    let _ = state.trigger_key_chord(&kylver_core::KeyChord::new(PLAIN, "Down"));
+    assert_eq!(
+        state.core.overview().selected_item,
+        Some(OverviewItemId::GhostApp("org.gimp.GIMP".to_owned()))
+    );
+    assert_eq!(state.core.overview().selection_notice, None);
+    assert_confirm_keys(&state);
+
+    // Unrelated removal retains browser selection.
+    let w_other = add_window(&mut state, "foot", "Terminal");
+    state.dispatch(Action::OverviewSetFilter("firefox".to_owned()));
+    assert_eq!(
+        state.core.overview().selected_item,
+        Some(OverviewItemId::Window(w_browser))
+    );
+    state.dispatch(Action::WindowRemoved { id: w_other });
+    assert_eq!(
+        state.core.overview().selected_item,
+        Some(OverviewItemId::Window(w_browser))
+    );
+    assert_eq!(state.core.overview().selection_notice, None);
+}

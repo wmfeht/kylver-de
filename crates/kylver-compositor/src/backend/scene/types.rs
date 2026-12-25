@@ -506,6 +506,7 @@ pub(super) struct DecorationSyncKey {
     pub(super) overview_selected_hash: u64,
     pub(super) overview_hovered_hash: u64,
     pub(super) overview_reveal_action: u8,
+    pub(super) overview_selection_notice_hash: u64,
     pub(super) overview_workspace: u32,
     pub(super) overview_origin_workspace: u32,
     pub(super) overview_filter_hash: u64,

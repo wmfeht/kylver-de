@@ -360,6 +360,7 @@ fn overview_target_strip_compiles_distinct_states_and_quantizes_width() {
         origin_badge: Some("WS 1".to_owned()),
         stashed: false,
         revealing: None,
+        notice: None,
         max_width: 450,
     };
     let idle_c = engine.compile_overview_hud(
@@ -418,4 +419,58 @@ fn overview_target_strip_compiles_distinct_states_and_quantizes_width() {
         OVERVIEW_TARGET_STRIP_MIN_WIDTH
     );
     assert!(quantize_target_strip_width(1200) <= OVERVIEW_TARGET_STRIP_MAX_WIDTH);
+}
+
+#[test]
+fn overview_target_strip_compiles_selection_notices_with_distinct_keys() {
+    let tokens = SemanticTokens::dark_default();
+    let mut engine = SsdEngine::new(&tokens, 1);
+
+    let idle = OverviewTargetStripSpec {
+        title: "GIMP".to_owned(),
+        app_id: "gimp".to_owned(),
+        origin_badge: Some("WS 1".to_owned()),
+        stashed: false,
+        revealing: None,
+        notice: None,
+        max_width: 450,
+    };
+    let closed_notice = OverviewTargetStripSpec {
+        origin_badge: Some("CLOSED".to_owned()),
+        notice: Some(kylver_core::OverviewSelectionNoticeKind::WindowClosed),
+        ..idle.clone()
+    };
+    let changed_notice = OverviewTargetStripSpec {
+        origin_badge: Some("CHANGED".to_owned()),
+        notice: Some(kylver_core::OverviewSelectionNoticeKind::SelectionChanged),
+        ..idle.clone()
+    };
+    let idle_c = engine.compile_overview_hud(
+        OverviewHudSpec::TargetStrip(&idle),
+        ThemeRef::new(&tokens, 1),
+    );
+    let closed_c = engine.compile_overview_hud(
+        OverviewHudSpec::TargetStrip(&closed_notice),
+        ThemeRef::new(&tokens, 1),
+    );
+    let changed_c = engine.compile_overview_hud(
+        OverviewHudSpec::TargetStrip(&changed_notice),
+        ThemeRef::new(&tokens, 1),
+    );
+    let keys = std::collections::BTreeSet::from([
+        idle_c.cache_key,
+        closed_c.cache_key,
+        changed_c.cache_key,
+    ]);
+    assert_eq!(keys.len(), 3);
+    assert_eq!(
+        (
+            target_strip_action_label(&closed_notice),
+            target_strip_action_label(&changed_notice),
+        ),
+        (
+            "Window closed · Choose again",
+            "Match changed · Choose again",
+        )
+    );
 }

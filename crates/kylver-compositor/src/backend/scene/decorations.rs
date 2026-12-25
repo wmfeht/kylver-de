@@ -28,7 +28,10 @@ use crate::{
 use super::{
     StageBSceneHost,
     decorations_overview::{OverviewKeepSets, OverviewSyncContext, OverviewViewport},
-    ghost_icons::{fnv1a_hash_str, fnv1a_mix_str, fnv1a_mix_u64, hash_overview_item},
+    ghost_icons::{
+        fnv1a_hash_str, fnv1a_mix_str, fnv1a_mix_u64, hash_overview_item,
+        hash_overview_selection_notice,
+    },
     types::{DecorationSyncKey, FROZEN_CAPTURE_VIEW_ID, WindowDecorationPlan},
 };
 
@@ -214,6 +217,9 @@ fn build_decoration_sync_key(
             Some(kylver_core::OverviewTargetAction::Close) => 1,
             Some(kylver_core::OverviewTargetAction::Stash) => 2,
         },
+        overview_selection_notice_hash: hash_overview_selection_notice(
+            overview.selection_notice.as_ref(),
+        ),
         overview_workspace: overview.workspace,
         overview_origin_workspace: overview.origin_workspace.max(1),
         overview_filter_hash: fnv1a_hash_str(&overview.filter_query),

@@ -29,6 +29,7 @@ pub(crate) fn select_overview_item(
     state.overview.manual_pan = false;
     state.overview.manual_scroll = false;
     state.overview.reveal_action = None;
+    state.overview.selection_notice = None;
     state.overview.sync_window_mirrors();
 }
 
@@ -158,6 +159,7 @@ fn finish_filter_mutation(ctx: &mut ReduceCtx<'_, '_>) {
     ctx.state.overview.manual_pan = false;
     ctx.state.overview.manual_scroll = false;
     ctx.state.overview.reveal_action = None;
+    ctx.state.overview.selection_notice = None;
     overview::apply_overview_filter(ctx.state, ctx.layout, true);
     ctx.layout_dirty = true;
 }

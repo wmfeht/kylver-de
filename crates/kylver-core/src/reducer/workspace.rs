@@ -307,6 +307,7 @@ fn sync_overview_after_workspace_preview(
     });
     ctx.state.overview.hovered_item = None;
     ctx.state.overview.reveal_action = None;
+    ctx.state.overview.selection_notice = None;
     ctx.state.overview.manual_pan = false;
     ctx.state.overview.manual_scroll = false;
     ctx.state.overview.preferred_col = None;

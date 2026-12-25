@@ -598,3 +598,38 @@ fn overview_target_strip_syncs_when_filtered_selection_is_panned_out_of_view() {
         ),
     );
 }
+
+#[test]
+fn overview_target_strip_shows_closed_window_notice_until_fresh_selection() {
+    let _gpu = scene_gpu_guard();
+    let Some((panel_host, mut host)) = init_overview_host_pair() else {
+        return;
+    };
+    let (_display, mut state) = strip_test_state("kylver-overview-closed-notice");
+    let gimp = add_titled_window(&mut state, "gimp", "GIMP");
+    state.dispatch(Action::SyncAppCatalog(vec![kylver_core::AppCatalogEntry {
+        desktop_id: "org.gimp.GIMP".to_owned(),
+        name: "GIMP".to_owned(),
+        app_id: "gimp".to_owned(),
+        exec_basename: "gimp".to_owned(),
+        ..kylver_core::AppCatalogEntry::default()
+    }]));
+    state.dispatch(Action::OpenOverview);
+    state.dispatch(Action::OverviewSetFilter("gimp".to_owned()));
+    sync_snapped_decos(&mut host, &panel_host, &mut state);
+    assert!(host.overview_target_strip.is_none());
+
+    state.dispatch(Action::WindowRemoved { id: gimp });
+    sync_snapped_decos(&mut host, &panel_host, &mut state);
+    assert!(matches!(
+        host.overview_target_strip,
+        Some((DecorationSurfaceId::OverviewTargetStrip, ..))
+    ));
+
+    state.dispatch(Action::OverviewMoveSelection(
+        kylver_core::OverviewDirection::Down,
+    ));
+    sync_snapped_decos(&mut host, &panel_host, &mut state);
+    assert!(host.overview_target_strip.is_none());
+    assert_overview_closed_cleanly(&mut host, &panel_host, &mut state);
+}
