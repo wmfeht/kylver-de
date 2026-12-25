@@ -420,6 +420,50 @@ fn relocate_windows_model_a(
     migrated_set.into_iter().collect()
 }
 
+fn reconcile_restored_window_rect(
+    state: &mut CompositorState,
+    id: WindowId,
+    bm: &ReturnHomeBookmark,
+    dst_out: &OutputCoreState,
+) {
+    let output = dst_out.id;
+    let dest_ws = bm.workspace_index.max(1);
+    let dst_logical = dst_out.logical_rect;
+    let dst_usable = dst_out.usable_global_rect();
+    let is_floating_ws = state.is_workspace_key_floating_layout(WorkspaceKey::new(output, dest_ws));
+    let skip_pose = state.overview.active;
+    let Some(old_output) = state.windows.get(&id).map(|w| w.output) else {
+        return;
+    };
+    let src_logical = state.outputs.get(&old_output).map(|o| o.logical_rect);
+    let Some(win) = state.windows.get_mut(&id) else {
+        return;
+    };
+    win.output = output;
+    win.workspace = dest_ws;
+    if let Some(rel) = bm.rel_floating_rect
+        && win.floating
+    {
+        let restored = denormalize_rect_in_output(rel, dst_logical);
+        win.floating_rect = Some(floating::clamp_floating_rect_to_usable(
+            restored, dst_usable,
+        ));
+        return;
+    }
+    if old_output == output {
+        return;
+    }
+    floating::reconcile_window_floating_rects(
+        win,
+        floating::FloatingReconcileOpts {
+            is_floating_ws,
+            translation: src_logical.map(|src| (src, dst_logical)),
+            usable: dst_usable,
+            skip_pose,
+        },
+    );
+}
+
 fn restore_single_bookmarked_window(
     ctx: &mut ReduceCtx<'_, '_>,
     id: WindowId,
@@ -430,47 +474,26 @@ fn restore_single_bookmarked_window(
     ctx.state.limbo_window_monitors.remove(&id);
     let output = dst_out.id;
     let dest_ws = bm.workspace_index.max(1);
-    let dest_key = WorkspaceKey::new(output, dest_ws);
-    let is_floating_ws = ctx.state.is_workspace_key_floating_layout(dest_key);
-    let dst_logical = dst_out.logical_rect;
-    let dst_usable = dst_out.usable_global_rect();
-    let Some(win) = ctx.state.windows.get_mut(&id) else {
+    let Some((old_output, old_ws, stashed)) = ctx
+        .state
+        .windows
+        .get(&id)
+        .map(|w| (w.output, w.workspace, w.stashed))
+    else {
         return;
     };
-    let old_output = win.output;
-    let old_ws = win.workspace;
-    win.output = output;
-    win.workspace = dest_ws;
-    if win.stashed {
-        win.stash_origin_output = Some(output);
-        win.stash_origin_workspace = Some(dest_ws);
-        win.stash_origin_output_name = Some(dst_out.name.clone());
-        win.stash_origin_output_missing = false;
+    if stashed {
+        if let Some(win) = ctx.state.windows.get_mut(&id) {
+            win.output = output;
+            win.workspace = dest_ws;
+            win.stash_origin_output = Some(output);
+            win.stash_origin_workspace = Some(dest_ws);
+            win.stash_origin_output_name = Some(dst_out.name.clone());
+            win.stash_origin_output_missing = false;
+        }
         return;
     }
-    if let Some(rel) = bm.rel_floating_rect
-        && win.floating
-    {
-        let restored = denormalize_rect_in_output(rel, dst_logical);
-        win.floating_rect = Some(floating::clamp_floating_rect_to_usable(
-            restored, dst_usable,
-        ));
-    } else if old_output != output {
-        let src_logical = ctx.state.outputs.get(&old_output).map(|o| o.logical_rect);
-        let translation = src_logical.map(|src| (src, dst_logical));
-        let Some(win) = ctx.state.windows.get_mut(&id) else {
-            return;
-        };
-        floating::reconcile_window_floating_rects(
-            win,
-            floating::FloatingReconcileOpts {
-                is_floating_ws,
-                translation,
-                usable: dst_usable,
-                skip_pose: ctx.state.overview.active,
-            },
-        );
-    }
+    reconcile_restored_window_rect(ctx.state, id, &bm, dst_out);
     if old_output != output || old_ws != dest_ws {
         focus::prune_window_from_all_focus_maps(ctx.state, id);
     }
@@ -502,6 +525,46 @@ fn restore_bookmarked_windows_to_output(ctx: &mut ReduceCtx<'_, '_>, output: Out
     }
 }
 
+fn reattach_single_limbo_window(
+    state: &mut CompositorState,
+    id: WindowId,
+    output: OutputId,
+    dst_key: &MonitorKey,
+) {
+    let recorded_monitor = state.limbo_window_monitors.remove(&id);
+    let has_bookmark = state.return_home_bookmarks.contains_key(&id);
+    let dst_name = state.outputs.get(&output).map(|o| o.name.clone());
+    let Some(win) = state.windows.get_mut(&id) else {
+        return;
+    };
+    let matches_recorded = recorded_monitor
+        .as_ref()
+        .is_some_and(|orig| orig == dst_key);
+    let matched_origin = !has_bookmark && matches_recorded;
+    if let Some(orig_key) = recorded_monitor
+        && &orig_key != dst_key
+    {
+        let ws = win.workspace.max(1);
+        state
+            .return_home_bookmarks
+            .entry(id)
+            .or_insert_with(|| ReturnHomeBookmark {
+                monitor: orig_key,
+                workspace_index: ws,
+                rel_floating_rect: None,
+            });
+    }
+    win.output = output;
+    if !win.stashed {
+        return;
+    }
+    win.stash_origin_output = Some(output);
+    win.stash_origin_output_missing = !matched_origin;
+    if matched_origin {
+        win.stash_origin_output_name = dst_name;
+    }
+}
+
 fn reattach_limbo_windows_to_output(ctx: &mut ReduceCtx<'_, '_>, output: OutputId) {
     let Some(dst_key) = ctx.state.output_monitor_keys.get(&output).cloned() else {
         return;
@@ -520,37 +583,7 @@ fn reattach_limbo_windows_to_output(ctx: &mut ReduceCtx<'_, '_>, output: OutputI
         .collect();
 
     for id in orphans {
-        let recorded_monitor = ctx.state.limbo_window_monitors.remove(&id);
-        let Some(win) = ctx.state.windows.get_mut(&id) else {
-            continue;
-        };
-        let matched_origin = recorded_monitor
-            .as_ref()
-            .is_some_and(|orig| orig == &dst_key);
-        if let Some(orig_key) = recorded_monitor
-            && orig_key != dst_key
-        {
-            let ws = win.workspace.max(1);
-            ctx.state
-                .return_home_bookmarks
-                .entry(id)
-                .or_insert_with(|| ReturnHomeBookmark {
-                    monitor: orig_key,
-                    workspace_index: ws,
-                    rel_floating_rect: None,
-                });
-        }
-        win.output = output;
-        if win.stashed {
-            win.stash_origin_output = Some(output);
-            if matched_origin {
-                win.stash_origin_output_missing = false;
-                win.stash_origin_output_name =
-                    ctx.state.outputs.get(&output).map(|o| o.name.clone());
-            } else {
-                win.stash_origin_output_missing = true;
-            }
-        }
+        reattach_single_limbo_window(ctx.state, id, output, &dst_key);
     }
 }
 

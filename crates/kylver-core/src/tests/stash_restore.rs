@@ -275,3 +275,71 @@ fn stash_restore_refuses_move_when_no_output_exists() {
     let _ = reduce(&mut state, Action::ToggleStashSelectedInOverview);
     assert!(state.is_window_stashed(doc));
 }
+
+#[test]
+fn stash_origin_stays_missing_when_fallback_output_reattaches_from_limbo() {
+    let (mut state, out_dp2, _term, _peer, doc) = two_outputs_for_stash(2);
+    let _ = reduce(&mut state, Action::StashWindow(doc));
+    let _ = reduce(&mut state, Action::OutputRemoved { id: out_dp2 });
+    let _ = reduce(
+        &mut state,
+        Action::OutputRemoved {
+            id: OutputId::DEFAULT,
+        },
+    );
+    let _ = reduce(
+        &mut state,
+        Action::OutputAdded(make_output(3, "A", Rect::new(0.0, 0.0, 1280.0, 720.0), 1)),
+    );
+
+    let bookmark = state
+        .return_home_bookmarks()
+        .get(&doc)
+        .expect("return-home bookmark preserved");
+    assert_eq!(bookmark.monitor, MonitorKey::ConnectorName("DP-2".into()));
+    assert_eq!(bookmark.workspace_index, 2);
+
+    let _ = reduce(&mut state, Action::OpenOverview);
+    let _ = reduce(&mut state, Action::OverviewSelectWindow(doc));
+    assert_plan_labels(
+        &state,
+        doc,
+        (
+            "From DP-2 · WS 2",
+            "Restore here · A · WS 1",
+            Some("DP-2 missing · restores to A · WS 2"),
+        ),
+    );
+    assert_eq!(card_origin_badge(&state, doc), Some("From DP-2 · WS 2"));
+}
+
+#[test]
+fn stash_toggle_in_overview_uses_live_here_target_after_origin_output_removed() {
+    let (mut state, out_dp2, term, _peer, doc) = two_outputs_for_stash(2);
+    let _ = reduce(&mut state, Action::StashWindow(doc));
+    let _ = reduce(&mut state, Action::OpenOverview);
+    let _ = reduce(&mut state, Action::OverviewSelectWindow(doc));
+    let _ = reduce(&mut state, Action::FocusOutput { id: out_dp2 });
+    let _ = reduce(
+        &mut state,
+        Action::OutputRemoved {
+            id: OutputId::DEFAULT,
+        },
+    );
+
+    assert!(state.is_overview_active());
+    assert_plan_labels(&state, doc, ("From WS 2", "Restore here · WS 1", None));
+    assert_eq!(
+        state
+            .stash_restore_plan(doc)
+            .and_then(|p| p.here_target_key),
+        Some(WorkspaceKey::new(out_dp2, 1))
+    );
+    let _ = reduce(&mut state, Action::ToggleStashSelectedInOverview);
+
+    assert!(!state.is_window_stashed(doc));
+    let win = state.window(doc).expect("restored window");
+    assert_eq!(win.output, out_dp2);
+    assert_eq!(win.workspace, 1);
+    assert_eq!(state.workspace_window_order_on(out_dp2, 1), vec![doc, term]);
+}

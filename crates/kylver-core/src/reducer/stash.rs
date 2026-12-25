@@ -53,17 +53,15 @@ pub(crate) fn handle_toggle_stash_selected_in_overview(ctx: &mut ReduceCtx<'_, '
     }
     ctx.state.overview.reveal_action = None;
     if ctx.state.is_window_stashed(id) {
-        if ctx
-            .state
-            .stash_restore_plan(id)
-            .is_some_and(|p| p.destination_missing())
-        {
+        let Some(plan) = ctx.state.stash_restore_plan(id) else {
+            return;
+        };
+        if plan.destination_missing() {
             return;
         }
-        let target_key = WorkspaceKey::new(
-            ctx.state.overview.origin_output,
-            ctx.state.overview.origin_workspace.max(1),
-        );
+        let Some(target_key) = plan.here_target_key else {
+            return;
+        };
         let _ = unstash_group_to_key(ctx, id, target_key, false);
     } else {
         let _ = stash_window_internal(ctx, id);
