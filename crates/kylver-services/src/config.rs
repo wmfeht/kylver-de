@@ -8,8 +8,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub use kylver_core::{
-    DEFAULT_WORKSPACE_COUNT, LidCloseAction, MAX_WORKSPACE_COUNT, MIN_WORKSPACE_COUNT,
-    PowerButtonAction, WorkspaceSwitchingMode, clamp_workspace_count,
+    DEFAULT_WORKSPACE_COUNT, LidCloseAction, LidCloseOutcome, MAX_WORKSPACE_COUNT,
+    MIN_WORKSPACE_COUNT, PowerButtonAction, WorkspaceSwitchingMode, clamp_workspace_count,
+    evaluate_lid_close_policy,
 };
 use kylver_tokens::{ThemeSnapshot, ThemeTone, XdgEnv, kylver_data_file_candidates};
 use serde::{Deserialize, Serialize};
