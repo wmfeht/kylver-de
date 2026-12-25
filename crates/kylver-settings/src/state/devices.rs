@@ -264,13 +264,7 @@ impl SettingsState {
 
     /// Retries the most recently failed Bluetooth discovery action.
     pub fn bluetooth_retry_discovery(&mut self) {
-        if !self.bluetooth.default_adapter().is_some_and(|a| a.powered) {
-            return;
-        }
-        let target = self
-            .bluetooth_discovery_failure()
-            .is_none_or(|f| f.discovering);
-        self.run_bluetooth_discovery_op(target);
+        self.retry_bluetooth_discovery(false);
     }
 
     /// Connects to paired Bluetooth device `address`.
