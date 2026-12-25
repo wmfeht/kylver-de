@@ -841,6 +841,9 @@ impl SettingsState {
     }
 
     pub(crate) fn set_status_banner_for_page(&mut self, msg: String, page: SettingsPage) {
+        if page != self.page && self.visible_status_banner().is_some() {
+            return;
+        }
         self.status_banner = Some(msg);
         self.nav.status_banner_page = Some(page);
     }
