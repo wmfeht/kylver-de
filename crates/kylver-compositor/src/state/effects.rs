@@ -389,6 +389,8 @@ impl KylverState {
     ) -> Result<(), String> {
         let (program, args) = argv;
         if meta.terminal {
+            // Validate before wrapping in the terminal emulator so missing targets fail instead of spawning the terminal.
+            kylver_protocol::exec::validate_executable(program)?;
             let Some(term) = self.resolve_configured_terminal() else {
                 self.notify_missing_terminal();
                 return Err("No terminal emulator found".to_owned());
@@ -469,8 +471,7 @@ impl KylverState {
                     (req.target_workspace, req.target_output),
                     Instant::now(),
                 );
-                self.pending_ghost_shell_requests
-                    .insert(req.request_id, client_id);
+                self.record_ghost_shell_request(req.request_id, client_id);
                 info!(
                     request_id = req.request_id,
                     desktop_id = %req.desktop_id,

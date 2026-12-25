@@ -69,6 +69,24 @@ impl KylverState {
         self.pending_ghost_launches.len() != before
     }
 
+    pub(super) fn record_ghost_shell_request(&mut self, request_id: u64, client_id: ClientId) {
+        let pending_launches = &self.core.overview().pending_launches;
+        self.pending_ghost_shell_requests.retain(|id, _| {
+            pending_launches
+                .iter()
+                .any(|attempt| attempt.request_id == *id)
+        });
+        self.pending_ghost_shell_requests
+            .insert(request_id, client_id);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_ghost_shell_request_ids(&self) -> Vec<u64> {
+        let mut ids: Vec<u64> = self.pending_ghost_shell_requests.keys().copied().collect();
+        ids.sort_unstable();
+        ids
+    }
+
     pub(crate) fn on_shell_launch_desktop_app_result(
         &mut self,
         client_id: &ClientId,

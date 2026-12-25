@@ -105,6 +105,20 @@ fn recovery_catalog() -> Vec<AppCatalogWireEntry> {
             exec_argv: vec!["/bin/true".to_owned()],
             terminal: false,
         },
+        AppCatalogWireEntry {
+            desktop_id: "org.example.MissingTui".to_owned(),
+            name: "Missing TUI".to_owned(),
+            generic_name: "Terminal Tool".to_owned(),
+            app_id: "missing-tui".to_owned(),
+            keywords: vec!["tui".to_owned()],
+            exec_basename: "missing-tui".to_owned(),
+            icon_name: "utilities-terminal".to_owned(),
+            icon_path: None,
+            pinned: false,
+            recent_rank: 0,
+            exec_argv: vec!["/nonexistent/kylver-issue-456-tui".to_owned()],
+            terminal: true,
+        },
     ]
 }
 
@@ -472,4 +486,92 @@ fn keyboard_escape_edits_search_and_return_retries_once() {
             (3, "org.gimp.GIMP".to_owned(), 3),
         ]
     );
+}
+
+#[test]
+fn disconnected_shell_terminal_missing_exec_records_no_affinity_and_offers_recovery() {
+    let (mut display, mut state, conn, mut queue, mut client, manager) = setup_tracked_shell();
+    let mut f = Fixture {
+        display: &mut display,
+        state: &mut state,
+        conn: &conn,
+        queue: &mut queue,
+        client: &mut client,
+    };
+
+    f.state.terminal_cmd = "/bin/true".to_owned();
+    manager.destroy();
+    f.pump();
+    assert!(!f.state.shell.is_connected());
+
+    f.state.dispatch(Action::SwitchWorkspace(3));
+    f.state.dispatch(Action::OpenOverview);
+    f.state
+        .dispatch(Action::OverviewSetFilter("missing-tui".to_owned()));
+    assert_eq!(
+        f.state.core.overview().selected_item,
+        Some(OverviewItemId::GhostApp(
+            "org.example.MissingTui".to_owned()
+        ))
+    );
+    f.state.dispatch(Action::CloseOverview {
+        mode: CloseOverviewMode::Confirm,
+    });
+
+    assert!(
+        f.state.spawned_commands.is_empty(),
+        "terminal emulator must not spawn when target executable is missing"
+    );
+    assert!(f.state.core.is_overview_active());
+    assert_eq!(f.state.state_filter_query(), "missing-tui");
+    assert_eq!(
+        f.state.core.overview().selected_item,
+        Some(OverviewItemId::GhostApp(
+            "org.example.MissingTui".to_owned()
+        ))
+    );
+    let failure = f
+        .state
+        .core
+        .overview()
+        .launch_failure
+        .as_ref()
+        .expect("launch failure");
+    assert!(
+        failure.error.contains("/nonexistent/kylver-issue-456-tui"),
+        "expected missing target error, got: {}",
+        failure.error
+    );
+    assert_eq!(open_window_on_workspace(f.state, 2, "missing-tui"), 2);
+}
+
+#[test]
+fn pending_ghost_shell_requests_are_pruned_when_pending_launches_evict() {
+    let (mut display, mut state, conn, mut queue, mut client, manager) = setup_tracked_shell();
+    let mut f = Fixture {
+        display: &mut display,
+        state: &mut state,
+        conn: &conn,
+        queue: &mut queue,
+        client: &mut client,
+    };
+
+    let cap = kylver_core::overview::MAX_PENDING_OVERVIEW_LAUNCHES;
+    let total = cap + 4;
+    for _ in 0..total {
+        confirm_ghost(f.state, 3, "firefox", "org.mozilla.firefox");
+        f.pump();
+    }
+
+    assert!(f.state.shell.is_connected());
+    let expected: Vec<u64> = ((total - cap + 1) as u64..=total as u64).collect();
+    assert_eq!(f.state.pending_ghost_shell_request_ids(), expected);
+
+    // Late reply for an evicted request must be ignored cleanly.
+    let (lo1, hi1) = kylver_protocol::wayland::pack_u64(1);
+    manager.launch_desktop_app_result(lo1, hi1, 0, "stale evicted reply".to_owned());
+    f.pump();
+    assert!(f.state.shell.is_connected());
+    assert!(!f.state.core.is_overview_active());
+    assert!(f.state.core.overview().launch_failure.is_none());
 }
