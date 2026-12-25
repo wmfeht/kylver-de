@@ -135,12 +135,12 @@ impl SettingsState {
         changed |= self.poll_field(
             tx,
             |s| &mut s.window_inner_gap,
-            appearance::apply_window_inner_gap,
+            pages::windows::apply_window_inner_gap,
         );
         changed |= self.poll_field(
             tx,
             |s| &mut s.window_outer_gap,
-            appearance::apply_window_outer_gap,
+            pages::windows::apply_window_outer_gap,
         );
         changed |= self.poll_field(tx, |s| &mut s.roundness_field, appearance::apply_roundness);
         changed |= self.poll_field(

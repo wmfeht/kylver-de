@@ -71,7 +71,7 @@ pub(super) fn layouts_list_section(
         return group_card(
             look,
             vec![
-                Some(reload_layouts_row(look)),
+                Some(reload_layouts_row(state)),
                 Some(
                     row()
                         .key("layouts-empty-state")
@@ -97,7 +97,7 @@ pub(super) fn layouts_list_section(
     );
     let empty_query = SearchQuery::default();
     let filter = if list_matches { &empty_query } else { query };
-    let mut rows = vec![Some(reload_layouts_row(look))];
+    let mut rows = vec![Some(reload_layouts_row(state))];
     rows.extend(visible.into_iter().map(|layout| {
         let open = expanded == Some(layout.id.as_str());
         Some(layout_plugin_row(state, layout, open, || {
@@ -108,7 +108,9 @@ pub(super) fn layouts_list_section(
     group_card(look, rows)
 }
 
-fn reload_layouts_row(look: &KylverLook) -> El {
+fn reload_layouts_row(state: &SettingsState) -> El {
+    let look = &state.look;
+    let folder_target = EditorTarget::Directory(state.diagnostics.layouts_dir.clone());
     let reload_btn = action_button(
         look,
         "layouts-reload-button".to_owned(),
@@ -118,6 +120,22 @@ fn reload_layouts_row(look: &KylverLook) -> El {
         false,
         |s, _| s.reload_layouts(),
     );
+    let folder_btn = icon_button(
+        look,
+        "layouts-open-folder-button".to_owned(),
+        "Open Layouts Folder",
+        IconName::FolderOpen,
+        false,
+        move |s, _| s.open_in_editor(&folder_target),
+    );
+    let controls = row()
+        .gaps(6.0, 8.0)
+        .flex_wrap()
+        .min_w(0.0)
+        .max_w_full()
+        .items_center()
+        .child(reload_btn)
+        .child(folder_btn);
     option_row(
         look,
         RowSpec::new(
@@ -125,7 +143,7 @@ fn reload_layouts_row(look: &KylverLook) -> El {
             "Reload Layouts",
             "Rescan ~/.config/kylver/layouts/ and reload active plugins with state preserved.",
         ),
-        reload_btn,
+        controls,
     )
 }
 

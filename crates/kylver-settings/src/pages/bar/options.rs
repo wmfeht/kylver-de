@@ -4,10 +4,7 @@ use std::borrow::Cow;
 use std::rc::Rc;
 
 use kylver_kit::KylverLook;
-use kylver_services::{
-    BarBackgroundMode, BarDisplayMode, BarPosition, DEFAULT_WORKSPACE_COUNT, MAX_WORKSPACE_COUNT,
-    MIN_WORKSPACE_COUNT, clamp_workspace_count, primary_output_summary,
-};
+use kylver_services::{BarBackgroundMode, BarDisplayMode, BarPosition, primary_output_summary};
 use kylver_tokens::SurfaceEffectsOverride;
 use rune::El;
 
@@ -85,18 +82,6 @@ const BAR_TARGET_MONITOR_META: SearchMeta = SearchMeta::new(
     "Specific output display connector for the status bar.",
     "bar target monitor specific output display connector screen single primary",
 );
-const WORKSPACE_COUNT_META: SearchMeta = SearchMeta::new(
-    "bar-workspace-count",
-    "Workspaces",
-    "Number of workspace slots shown in the status bar and compositor workspace list (1\u{2013}10). Windows on higher workspaces remain accessible.",
-    "workspaces workspace count slots number bar strip overview",
-);
-const WORKSPACE_SWITCH_META: SearchMeta = SearchMeta::new(
-    "bar-workspace-switching",
-    "Link workspaces across monitors",
-    "When enabled, switching workspaces moves all independent monitors to the same index together.",
-    "workspaces workspace switching linked independent monitor per-monitor sync",
-);
 const SHOW_CLOCK_META: SearchMeta = SearchMeta::new(
     "bar-show-clock",
     "Show center clock",
@@ -134,8 +119,6 @@ const OPTION_METAS: &[SearchMeta] = &[
     BAR_VISIBLE_META,
     BAR_DISPLAY_MODE_META,
     BAR_TARGET_MONITOR_META,
-    WORKSPACE_COUNT_META,
-    WORKSPACE_SWITCH_META,
     SHOW_CLOCK_META,
     SHOW_TITLE_META,
     FULLSCREEN_PASSTHROUGH_META,
@@ -559,12 +542,6 @@ pub(super) fn behavior_section(
     if show_target_monitor {
         rows.push(Some(target_monitor(state, menu_layer)));
     }
-    if WORKSPACE_COUNT_META.matches(query) {
-        rows.push(Some(workspace_count(state)));
-    }
-    if WORKSPACE_SWITCH_META.matches(query) {
-        rows.push(Some(workspace_switching(state)));
-    }
     behavior_toggles(state, query, &mut rows);
     group_card(look, rows)
 }
@@ -615,53 +592,6 @@ fn behavior_toggles(state: &SettingsState, query: &SearchQuery, rows: &mut Vec<O
             },
         )));
     }
-}
-
-fn workspace_count(state: &SettingsState) -> El {
-    let look = &state.look;
-    let count = clamp_workspace_count(state.shell_config.workspace_count);
-    let ctrl = keyed_number_stepper(
-        look,
-        "bar-workspace-count".to_owned(),
-        "Workspaces".to_owned(),
-        f64::from(count),
-        Range::new(
-            f64::from(MIN_WORKSPACE_COUNT),
-            f64::from(MAX_WORKSPACE_COUNT),
-            1.0,
-        ),
-        "",
-        false,
-        |s, v, _| {
-            s.set_workspace_count(v.round().max(1.0) as u32);
-        },
-    );
-    option_row(
-        look,
-        WORKSPACE_COUNT_META
-            .row_spec()
-            .overridden(count != DEFAULT_WORKSPACE_COUNT),
-        ctrl,
-    )
-}
-
-fn workspace_switching(state: &SettingsState) -> El {
-    let look = &state.look;
-    let linked =
-        state.shell_config.workspace_switching == kylver_services::WorkspaceSwitchingMode::Linked;
-    switch_row(
-        look,
-        WORKSPACE_SWITCH_META.row_spec().overridden(linked),
-        linked,
-        |s, on, _| {
-            let mode = if on {
-                kylver_services::WorkspaceSwitchingMode::Linked
-            } else {
-                kylver_services::WorkspaceSwitchingMode::Independent
-            };
-            s.set_workspace_switching(mode);
-        },
-    )
 }
 
 fn target_monitor(state: &SettingsState, menu_layer: &mut Vec<El>) -> El {

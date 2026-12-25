@@ -185,6 +185,7 @@ fn page_search_hits(
         SettingsPage::Bar => pages::bar::search_hits(state, query),
         SettingsPage::Launcher => pages::launcher::search_hits(state, query),
         SettingsPage::Notifications => pages::notifications::search_hits(state, query),
+        SettingsPage::Windows => pages::windows::search_hits(state, query),
         SettingsPage::Extensions => pages::extensions::search_hits(state, query),
         SettingsPage::Displays => pages::displays::search_hits(state, query),
         SettingsPage::Input => pages::input::search_hits(state, query),

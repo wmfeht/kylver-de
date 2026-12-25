@@ -54,6 +54,8 @@ mod shell;
 mod startup;
 #[path = "headless_settings_ui/system.rs"]
 mod system;
+#[path = "headless_settings_ui/windows.rs"]
+mod windows;
 
 type Panel = CpuPanelRuntime<SettingsState>;
 
@@ -125,7 +127,7 @@ fn click_control(rt: &mut Panel, key: &str, context: &str) {
 
 #[test]
 fn renders_all_fifteen_pages_cpu_only_with_instances_and_r8_atlas() {
-    assert_eq!(SettingsPage::ALL.len(), 16);
+    assert_eq!(SettingsPage::ALL.len(), 17);
     assert_eq!(NAV_GROUPS.len(), 4);
 
     let viewports = [
@@ -253,8 +255,9 @@ fn cross_page_search_filtering_and_match_detection() {
 fn pages_five_through_eight_search_keywords_always_render_matching_sections() {
     let (_host, mut state) = page_state(SettingsPage::Keybinds);
 
-    // Every keyword in SEARCH_KEYWORDS for Pages 5-8 must produce non-empty build() output.
+    // Every keyword in SEARCH_KEYWORDS must produce non-empty build() output.
     let cases: &[(SettingsPage, &str)] = &[
+        (SettingsPage::Windows, pages::windows::SEARCH_KEYWORDS),
         (SettingsPage::Keybinds, pages::keybinds::SEARCH_KEYWORDS),
         (SettingsPage::Extensions, pages::extensions::SEARCH_KEYWORDS),
         (SettingsPage::System, pages::system::SEARCH_KEYWORDS),
@@ -271,6 +274,7 @@ fn pages_five_through_eight_search_keywords_always_render_matching_sections() {
             );
             let mut menu_layer = Vec::new();
             let built = match page {
+                SettingsPage::Windows => pages::windows::build(&state, &mut menu_layer),
                 SettingsPage::Keybinds => pages::keybinds::build(&state),
                 SettingsPage::Extensions => pages::extensions::build(&state, &mut menu_layer),
                 SettingsPage::System => pages::system::build(&state),
@@ -355,9 +359,9 @@ fn exact_label_cases() -> Vec<(&'static str, SettingsPage, SettingsPage, &'stati
         ),
         (
             "Link workspaces across monitors",
-            SettingsPage::Bar,
+            SettingsPage::Windows,
             SettingsPage::Appearance,
-            "settings-row-title-bar-workspace-switching",
+            "settings-row-title-windows-workspace-switching",
         ),
         (
             "vertical clearance 120 px",
@@ -423,33 +427,39 @@ fn issue_351_cases(active_layout_name: &str) -> Vec<(&str, SettingsPage, Setting
     cases.extend([
         (
             "tiling",
-            SettingsPage::Extensions,
+            SettingsPage::Windows,
             SettingsPage::Appearance,
-            "settings-row-title-extensions-window-layouts",
+            "settings-row-title-windows-window-layout",
         ),
         (
             "Window layout",
-            SettingsPage::Extensions,
+            SettingsPage::Windows,
             SettingsPage::Appearance,
-            "settings-row-title-extensions-window-layouts",
+            "settings-row-title-windows-window-layout",
         ),
         (
             "layout window",
-            SettingsPage::Extensions,
+            SettingsPage::Windows,
             SettingsPage::Audio,
-            "settings-row-title-extensions-window-layouts",
+            "settings-row-title-windows-window-layout",
         ),
         (
             active_layout_name,
-            SettingsPage::Extensions,
+            SettingsPage::Windows,
             SettingsPage::Appearance,
-            "settings-row-title-extensions-window-layouts",
+            "settings-row-title-windows-window-layout",
+        ),
+        (
+            "Dwindle",
+            SettingsPage::Windows,
+            SettingsPage::Appearance,
+            "settings-row-title-windows-window-layout",
         ),
         (
             "layouts",
-            SettingsPage::Extensions,
+            SettingsPage::Windows,
             SettingsPage::Appearance,
-            "settings-row-title-extensions-window-layouts",
+            "settings-row-title-windows-window-layout",
         ),
     ]);
     cases
@@ -463,6 +473,7 @@ fn build_page_elements(probe: &SettingsState, page: SettingsPage) -> Vec<rune::E
         SettingsPage::Bar => pages::bar::build(probe, &mut menu_layer),
         SettingsPage::Launcher => pages::launcher::build(probe, &mut menu_layer),
         SettingsPage::Notifications => pages::notifications::build(probe, &mut menu_layer),
+        SettingsPage::Windows => pages::windows::build(probe, &mut menu_layer),
         SettingsPage::Keybinds => pages::keybinds::build(probe),
         SettingsPage::Extensions => pages::extensions::build(probe, &mut menu_layer),
         SettingsPage::Displays => pages::displays::build(probe, &mut menu_layer),

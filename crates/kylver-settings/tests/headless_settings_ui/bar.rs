@@ -468,7 +468,7 @@ fn drag_to_left(rt: &mut Panel, widget: &str, context: &str) {
 }
 
 #[test]
-fn bar_workspace_count_stepper_persists_clamps_clears_legacy_min_slots_and_searches_cleanly() {
+fn windows_workspace_count_stepper_persists_clamps_clears_legacy_min_slots_and_searches_cleanly() {
     let host = Arc::new(InMemorySettingsHost::new());
     // Seed a legacy extension-local `min_slots` override so we verify the unified Settings
     // control clears it when updated.
@@ -484,23 +484,23 @@ fn bar_workspace_count_stepper_persists_clamps_clears_legacy_min_slots_and_searc
 
     let state = SettingsState::new(
         Arc::clone(&host) as Arc<dyn KylverSettingsHost>,
-        SettingsPage::Bar,
+        SettingsPage::Windows,
     );
     assert_eq!(state.shell_config.workspace_count, 5);
 
-    // Search keywords ("workspaces", "count", "slots") must match the Bar page.
+    // Search keywords ("workspaces", "count", "slots") must match the Windows & Workspaces page.
     for query in ["workspaces", "count", "slots"] {
         assert!(
-            kylver_settings::pages::bar::matches_search(&state, query),
-            "Bar page search must match `{query}`"
+            kylver_settings::pages::windows::matches_search(&state, query),
+            "Windows & Workspaces page search must match `{query}`"
         );
     }
 
     let mut rt = tall_bar_panel(state);
-    let _ = step_expect_frame(&mut rt, "bar workspace count initial");
+    let _ = step_expect_frame(&mut rt, "windows workspace count initial");
 
     // Clicking `+` increments workspace_count from 5 -> 6 and clears legacy min_slots.
-    click_control(&mut rt, "bar-workspace-count-inc", "ws count inc");
+    click_control(&mut rt, "windows-workspace-count-inc", "ws count inc");
 
     assert_eq!(host.shell_config().workspace_count, 6);
     assert!(
@@ -513,7 +513,7 @@ fn bar_workspace_count_stepper_persists_clamps_clears_legacy_min_slots_and_searc
     );
 
     // Clicking `-` decrements workspace_count from 6 -> 5.
-    click_control(&mut rt, "bar-workspace-count-dec", "ws count dec");
+    click_control(&mut rt, "windows-workspace-count-dec", "ws count dec");
     assert_eq!(host.shell_config().workspace_count, 5);
 
     // Clamping bounds via SettingsState::set_workspace_count (0 -> 1, 99 -> 10).
@@ -533,7 +533,7 @@ fn bar_workspace_count_stepper_persists_clamps_clears_legacy_min_slots_and_searc
 
     assert!(
         rt.runtime().live_only_warnings().is_empty(),
-        "Bar page workspace count stepper must produce zero live_only_warnings: {:?}",
+        "Windows & Workspaces page workspace count stepper must produce zero live_only_warnings: {:?}",
         rt.runtime().live_only_warnings()
     );
 }
