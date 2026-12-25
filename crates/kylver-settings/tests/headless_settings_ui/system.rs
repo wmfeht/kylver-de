@@ -11,9 +11,34 @@ use kylver_settings::{
 fn single_instance_socket_round_trip_in_tempdir() {
     let dir = tempfile::TempDir::new().expect("tempdir");
     let sock = dir.path().join("kylver-settings.sock");
-    let (server, _rx) = SingleInstanceServer::bind_at(sock.clone()).expect("bind");
+    let (server, rx) = SingleInstanceServer::bind_at(sock.clone()).expect("bind");
+    let worker = std::thread::spawn(move || {
+        let mut pages = Vec::new();
+        let mut ev_loop: calloop::EventLoop<Vec<Option<String>>> =
+            calloop::EventLoop::try_new().expect("event loop");
+        ev_loop
+            .handle()
+            .insert_source(rx, |ev, _, out| {
+                if let calloop::channel::Event::Msg(pending) = ev {
+                    out.push(pending.request.page.clone());
+                    pending.acknowledge(Ok(()));
+                }
+            })
+            .expect("insert channel");
+        for _ in 0..20 {
+            let _ = ev_loop.dispatch(std::time::Duration::from_millis(15), &mut pages);
+            if pages.len() >= 2 {
+                break;
+            }
+        }
+        pages
+    });
     assert!(try_focus_existing_at(&sock, Some("appearance")));
     assert!(try_focus_existing_at(&sock, None));
+    assert_eq!(
+        worker.join().expect("ack worker"),
+        vec![Some("appearance".to_owned()), None]
+    );
     drop(server);
     assert!(!try_focus_existing_at(&sock, Some("appearance")));
 }

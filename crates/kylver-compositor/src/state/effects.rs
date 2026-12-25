@@ -855,7 +855,11 @@ impl KylverState {
                 self.should_quit = true;
             }
             Effect::OpenSettings { page } => {
-                let _ = self.open_settings(page);
+                if let crate::state::SettingsLaunchOutcome::Failed { reason } =
+                    self.open_settings(page)
+                {
+                    warn!(error = %reason, "OpenSettings effect failed");
+                }
             }
             Effect::OpenWallpaperPicker => {
                 let _ = self.open_wallpaper_picker();

@@ -238,14 +238,21 @@ impl LiveSettingsHost {
         Ok(())
     }
 
+    fn query_compositor_status_result(&self) -> Result<CompositorSnapshot, String> {
+        match self.send_ipc(&ControlRequest::Status)? {
+            ControlResponse::Ok {
+                data: Some(value), ..
+            } => serde_json::from_value(value)
+                .map_err(|err| format!("Failed to decode compositor status: {err}")),
+            ControlResponse::Ok { data: None, .. } => {
+                Err("Compositor status response did not include window data".to_owned())
+            }
+            ControlResponse::Err { message } => Err(message),
+        }
+    }
+
     fn query_compositor_status(&self) -> Option<CompositorSnapshot> {
-        let Ok(ControlResponse::Ok {
-            data: Some(value), ..
-        }) = self.send_ipc(&ControlRequest::Status)
-        else {
-            return None;
-        };
-        serde_json::from_value(value).ok()
+        self.query_compositor_status_result().ok()
     }
 
     fn config_root(&self) -> PathBuf {

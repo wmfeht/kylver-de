@@ -23,7 +23,7 @@ use super::{
     xdg_surface, xdg_toplevel,
 };
 use crate::host::{KylverSettingsHost, LiveSettingsHost};
-use crate::instance::{FocusRequest, SingleInstanceServer};
+use crate::instance::{PendingFocusRequest, SingleInstanceServer};
 use crate::state::PageTarget;
 use crate::view::view;
 use crate::watcher::{ConfigChange, ConfigWatcher};
@@ -242,7 +242,7 @@ fn create_runtime(
 
 fn start_instance_server() -> (
     Option<SingleInstanceServer>,
-    Option<channel::Channel<FocusRequest>>,
+    Option<channel::Channel<PendingFocusRequest>>,
 ) {
     match SingleInstanceServer::bind_default() {
         Ok((srv, rx)) => (Some(srv), Some(rx)),
@@ -302,7 +302,7 @@ fn create_a11y_channel(
 fn register_sources(
     loop_handle: &LoopHandle<'static, LoopData>,
     wayland_source: WaylandSource<WaylandAppState>,
-    instance_rx: Option<channel::Channel<FocusRequest>>,
+    instance_rx: Option<channel::Channel<PendingFocusRequest>>,
     watcher_rx: Option<channel::Channel<ConfigChange>>,
 ) -> Result<()> {
     loop_handle
