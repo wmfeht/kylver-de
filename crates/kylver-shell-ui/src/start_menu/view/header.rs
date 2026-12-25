@@ -75,11 +75,13 @@ fn clear_button(look: &KylverLook) -> El {
         .key("startmenu-clear-btn")
         .role("button")
         .label("Clear search")
+        .help("Clear search (Esc)")
         .px(6.0)
         .py(3.0)
         .items_center()
         .radius(radius_px(look, 3.0))
         .hover(kit.c.hover)
+        .focus_ring(2.0, -2.0, kit.c.border_focus)
         .cursor(Cursor::Pointer)
         .on_press(|s: &mut StartMenuState, tx: &mut Tx| s.clear_query(Some(tx)))
         .child(look.icon_el(IconName::Close, 13.0, kit.c.icon_muted))
@@ -100,6 +102,7 @@ fn home_button(look: &KylverLook) -> El {
         .fill(muted_pill_fill(look))
         .border(1.0, kit.c.border_muted)
         .hover(kit.c.hover)
+        .focus_ring(2.0, -2.0, kit.c.border_focus)
         .cursor(Cursor::Pointer)
         .on_press(|s: &mut StartMenuState, tx: &mut Tx| s.return_home(Some(tx)))
         .child(look.icon_el(IconName::ChevronLeft, 12.0, kit.c.text_muted))
@@ -210,10 +213,11 @@ fn query_input(
     labels: QueryLabels,
 ) -> El {
     let kit = &look.kit;
-    text_input(&state.query, input_font)
+    let mut field = text_input(&state.query, input_font)
         .single_line()
         .key(QUERY_FIELD_KEY)
         .label(labels.a11y_label)
+        .description(state.query_a11y_description())
         .placeholder(labels.placeholder, kit.c.text_weak)
         .color(kit.c.text_strong)
         .caret(kit.c.text_accent, kit.selection())
@@ -223,7 +227,14 @@ fn query_input(
         .min_w(0.0)
         .on_edit(|s: &mut StartMenuState| &mut s.query)
         .on_input_change(|s: &mut StartMenuState, tx: &mut Tx| s.on_query_changed_with_tx(Some(tx)))
-        .on_input_key(|s: &mut StartMenuState, ev: &KeyEvent, tx: &mut Tx| s.handle_key(ev, tx))
+        .on_input_key(|s: &mut StartMenuState, ev: &KeyEvent, tx: &mut Tx| s.handle_key(ev, tx));
+    if let Some(listbox_key) = state.active_listbox_key() {
+        field = field.controls(listbox_key);
+    }
+    if let Some(active_key) = state.active_option_key() {
+        field = field.active_descendant(active_key);
+    }
+    field
 }
 
 fn query_display(

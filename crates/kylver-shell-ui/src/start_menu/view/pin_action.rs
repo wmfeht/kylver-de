@@ -74,6 +74,7 @@ pub(super) fn inline_pin_button(look: &KylverLook, spec: PinActionButton<'_>) ->
         .press_fill(kit.c.pressed)
         .focus_fill(hover_fill)
         .focus_border(kit.c.border_focus)
+        .focus_ring(2.0, -2.0, kit.c.border_focus)
         .cursor(Cursor::Pointer)
         .child(look.icon_el(icon, 13.0, icon_color))
         .on_press(move |s: &mut StartMenuState, tx: &mut Tx| {

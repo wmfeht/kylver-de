@@ -9,7 +9,7 @@ use rune::{Color, Cursor, El, Tx, col, row, spacer, text};
 use rune_kit::TableStyle;
 
 use super::{
-    PANEL_RADIUS_BASE, badge_pill, control_surface_fill, omacast_footer_fill, radius_px,
+    PANEL_RADIUS_BASE, control_surface_fill, count_status_pill, omacast_footer_fill, radius_px,
     scaled_font,
 };
 use crate::start_menu::state::{
@@ -158,7 +158,7 @@ fn footer_meta_row(state: &StartMenuState, count_text: &str, look: &KylverLook) 
                 .font(scaled_font(look, kit.ty.small_medium))
                 .color(kit.c.text_strong),
         )
-        .child(badge_pill(count_text, look, false));
+        .child(count_status_pill(count_text, look));
     if let Some(description) = footer_description(state) {
         meta_row = meta_row.child(
             text(description)
@@ -236,9 +236,11 @@ fn retry_copy_button(look: &KylverLook, interactive: bool) -> El {
     }
     btn.role("button")
         .label("Retry")
+        .help("Retry copying to clipboard (Ctrl+C)")
         .cursor(Cursor::Pointer)
         .hover_fill(kit.alpha(kit.c.danger.fg, if kit.dark { 0.28 } else { 0.22 }))
         .press_fill(kit.alpha(kit.c.danger.fg, if kit.dark { 0.36 } else { 0.30 }))
+        .focus_ring(2.0, -2.0, kit.c.border_focus)
         .on_press(|s: &mut StartMenuState, tx: &mut Tx| {
             s.retry_clipboard_copy(Some(tx));
         })
@@ -270,6 +272,7 @@ fn undo_unpin_button(look: &KylverLook, label: &str, interactive: bool) -> El {
         .press_fill(kit.alpha(look.accent, 0.34))
         .focus_fill(kit.alpha(look.accent, 0.26))
         .focus_border(kit.c.border_focus)
+        .focus_ring(2.0, -2.0, kit.c.border_focus)
         .on_press(|s: &mut StartMenuState, tx: &mut Tx| {
             s.undo_last_unpin(Some(tx));
         })

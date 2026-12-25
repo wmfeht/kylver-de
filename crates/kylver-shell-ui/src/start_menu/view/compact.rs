@@ -94,11 +94,13 @@ impl PaneTab {
         }
         if mode == RenderMode::Interactive && !self.disabled {
             let target = self.target;
-            tab = tab.hover(kit.c.hover).cursor(Cursor::Pointer).on_press(
-                move |s: &mut StartMenuState, tx: &mut Tx| {
+            tab = tab
+                .hover(kit.c.hover)
+                .focus_ring(2.0, -2.0, kit.c.border_focus)
+                .cursor(Cursor::Pointer)
+                .on_press(move |s: &mut StartMenuState, tx: &mut Tx| {
                     s.switch_home_focus(target, Some(tx));
-                },
-            );
+                });
         }
         tab
     }
