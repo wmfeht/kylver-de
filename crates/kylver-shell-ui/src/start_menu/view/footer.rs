@@ -57,6 +57,22 @@ fn footer_hint_row(
         .child(retry_copy_button(look, interactive))
 }
 
+fn scoped_search_legend(scope: &str, empty: bool) -> String {
+    if empty {
+        format!("No matches in {scope} · ↵ Search everywhere · Esc Clear")
+    } else {
+        format!("Searching {scope} · Ctrl+↵ Search everywhere · Esc Clear")
+    }
+}
+
+fn calculator_legend(action_kind: &LauncherActionKind) -> String {
+    if matches!(action_kind, LauncherActionKind::CopyText { .. }) {
+        "↵ Copy & Close · Ctrl+C Copy · Esc Clear".to_owned()
+    } else {
+        "Edit expression · Esc Clear".to_owned()
+    }
+}
+
 fn footer_legend(state: &StartMenuState) -> String {
     if let Some(hint) = &state.status_hint {
         return hint.clone();
@@ -64,15 +80,14 @@ fn footer_legend(state: &StartMenuState) -> String {
     if state.is_command_mode() {
         return "↵ Run · Shift+↵ Terminal · Tab Complete · Esc Clear".to_owned();
     }
+    if let Some(scope) = state.search_scope_label().filter(|_| state.is_searching()) {
+        return scoped_search_legend(&scope, state.search_rows.is_empty());
+    }
     if let Some(entry) = state
         .selected_search_row()
         .filter(|entry| entry.row.kind == MenuKind::Calculator)
     {
-        return if matches!(entry.row.action_kind, LauncherActionKind::CopyText { .. }) {
-            "↵ Copy & Close · Ctrl+C Copy · Esc Clear".to_owned()
-        } else {
-            "Edit expression · Esc Clear".to_owned()
-        };
+        return calculator_legend(&entry.row.action_kind);
     }
     default_footer_legend(state)
 }

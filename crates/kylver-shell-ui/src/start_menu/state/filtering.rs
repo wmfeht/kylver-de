@@ -11,7 +11,7 @@ use kylver_services::launcher::{
 use rune::{TextEdit, Tx};
 
 use super::selection::Pane;
-use super::{QUERY_FIELD_KEY, SearchRow, SearchSection, StartMenuState, ViewMode};
+use super::{HomeFocus, QUERY_FIELD_KEY, SearchRow, SearchSection, StartMenuState, ViewMode};
 
 impl StartMenuState {
     /// Replaces the search [`ProviderRegistry`] on this state and rebuilds ranked search rows.
@@ -41,6 +41,52 @@ impl StartMenuState {
     #[must_use]
     pub fn is_command_mode(&self) -> bool {
         self.config.enable_command_runner && parse_command_runner_query(&self.query.text).is_some()
+    }
+
+    #[must_use]
+    pub fn search_scope_route(&self) -> Option<&str> {
+        if self.is_command_mode() {
+            return None;
+        }
+        match &self.mode {
+            ViewMode::Browse { route, .. } => Some(route.as_str()),
+            ViewMode::Home => None,
+        }
+    }
+
+    #[must_use]
+    pub fn search_scope_label(&self) -> Option<String> {
+        self.search_scope_route().map(|_| self.header_title())
+    }
+
+    pub(super) fn is_empty_scoped_search(&self) -> bool {
+        self.is_searching() && self.search_scope_route().is_some() && self.search_rows.is_empty()
+    }
+
+    pub fn search_everywhere(&mut self, tx: Option<&mut Tx>) -> bool {
+        if !self.is_searching() || self.search_scope_route().is_none() {
+            return false;
+        }
+        let prev_pane = self.active_pane();
+        let query = self.query.text.trim().to_owned();
+        self.clear_selection_missing(Pane::Search);
+        self.clear_selection_missing(Pane::Browse);
+        self.nav_stack.clear();
+        self.menu_folder = "root".to_owned();
+        self.menu_stack.clear();
+        self.context_menu = None;
+        self.select_root();
+        self.home_focus = HomeFocus::Menu;
+        self.search_selected = 0;
+        self.active_route_key = Some(self.current_route_key());
+        self.rebuild_all();
+        self.sync_announcement_for_pane_switch(prev_pane, self.active_pane());
+        self.set_status_hint(format!("Searching everywhere for \"{query}\""));
+        if let Some(tx) = tx {
+            self.scroll_active_selection(tx);
+            tx.focus(QUERY_FIELD_KEY, true);
+        }
+        true
     }
 
     /// Returns the currently highlighted [`SearchRow`] when search mode is active.
