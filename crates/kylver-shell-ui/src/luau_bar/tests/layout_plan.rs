@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use kylver_services::{BarLayoutConfig, ShellSnapshot};
-use kylver_shell_core::{OutputInfo, PanelDriver, RunePanelComponent};
+use kylver_shell_core::{OutputInfo, PanelDriver, RunePanelComponent, compute_bar_bleed_insets};
 use tempfile::TempDir;
 
 use super::*;
@@ -212,4 +212,97 @@ fn pressured_widgets_render_once_per_frame_without_cache_thrashing() {
     let _ = bar.step_frame(1.0 / 60.0, &disp).expect("frame 1");
     assert_eq!(bar_diag(&mgr, "kylver.capture"), (1, cap_hits + 1));
     assert_eq!(bar_diag(&mgr, "kylver.media"), (1, media_hits + 1));
+}
+
+fn floating_shadow_snapshot(layout: BarLayoutConfig, floating: bool) -> Arc<ShellSnapshot> {
+    let hub = ServiceHub::offline();
+    let mut snap = hub.snapshot();
+    snap.capture.status.recording = true;
+    snap.capture.status.elapsed_ms = 83_000;
+    snap.config.bar.layout = Some(layout);
+    snap.config.bar.floating = floating;
+    snap.config.bar.floating_margin_x = 40.0;
+    snap.config.bar.floating_margin_y = 8.0;
+    snap.config.bar.background = crate::BarBackgroundMode::Opaque;
+    snap.theme.tokens.effects.bar_decoration_effects = false;
+    snap.theme.tokens.effects.shell_inherit_decorations = false;
+    snap.theme.tokens.effects.shadow_enabled = Some(true);
+    snap.theme.tokens.effects.bar_shadow = true;
+    snap.theme.tokens.effects.shadow_blur = 20.0;
+    snap.theme.tokens.effects.shadow_spread = 0.0;
+    snap.theme.tokens.effects.glow_enabled = Some(false);
+    Arc::new(snap)
+}
+
+fn capture_modified_at(
+    composer: &LuauBarExtensions,
+    output: &OutputInfo,
+    snap: Arc<ShellSnapshot>,
+    raw_w: f32,
+) -> bool {
+    let look = crate::look_from_snapshot(&snap);
+    let metrics = BarMetrics::from_look(&look);
+    let ctx = SurfaceContext::new(
+        bar_panel_id(&output.connector_name),
+        snap,
+        Some(output.clone()),
+        (raw_w, 30.0),
+        1.0,
+        true,
+    );
+    let _ = composer.render_all_zones_for::<StatusBarState>(layout_plan::ZoneBatchParams {
+        ctx: &ctx,
+        look: &look,
+        edge: BarEdge::Top,
+        metrics,
+        has_builtin_launcher: false,
+        active_window_width: 0.0,
+    });
+    composer
+        .layout_state
+        .lock()
+        .expect("lock layout state")
+        .is_marked_modified("status-bar-root", &output.connector_name, "kylver.capture")
+}
+
+#[test]
+fn floating_bar_with_shadow_bleed_compacts_at_inner_track_width() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (mgr, mut layout) = load_pressure_extensions(&tmp);
+    layout.right = vec!["kylver.perf".to_owned()];
+    let composer = LuauBarExtensions::new(
+        mgr,
+        Arc::new(BarAnchorRegistry::new()),
+        ShellDispatcher::noop(),
+    );
+
+    let floating_snap = floating_shadow_snapshot(layout.clone(), true);
+    let look = crate::look_from_snapshot(&floating_snap);
+    let metrics = BarMetrics::from_look(&look);
+    let floating_out = OutputInfo::new(1, "DP-1", 1280.0, 720.0, 1.0, 60_000);
+    let side_bleed = compute_bar_bleed_insets(
+        BarEdge::Top,
+        (floating_out.logical_width, floating_out.logical_height),
+        Some((40.0, 8.0)),
+        look.bar_shadow_bleed_px(true, false),
+    )
+    .side;
+    assert!(
+        side_bleed > 1.0,
+        "expected non-zero horizontal shadow bleed, got {side_bleed}"
+    );
+
+    // Total width of workspaces (264) + clock (118) + capture (132) + perf (126) = 640.
+    let raw_w = 640.0 + 2.0 * metrics.edge_margin + 2.0;
+    assert!(
+        capture_modified_at(&composer, &floating_out, floating_snap, raw_w),
+        "floating bar with horizontal shadow bleed must compact capture at inner track width"
+    );
+
+    let docked_snap = floating_shadow_snapshot(layout, false);
+    let docked_out = OutputInfo::new(2, "HDMI-A-1", 1280.0, 720.0, 1.0, 60_000);
+    assert!(
+        !capture_modified_at(&composer, &docked_out, docked_snap, raw_w),
+        "docked bar at the same raw width has zero side bleed and should fit without compaction"
+    );
 }

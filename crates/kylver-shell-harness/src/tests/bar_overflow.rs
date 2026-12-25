@@ -192,15 +192,7 @@ fn bar_luau_full_stress_1280_shortens_media_without_overflow() {
     assert_unclipped_inside_bar(&elements, "luau-bar-anchor:kylver.perf", 1280.0);
 }
 
-fn mount_production_bar(
-    width: f32,
-) -> (
-    RunePanelComponent<StatusBarState>,
-    Arc<BarAnchorRegistry>,
-    BarOverflowRegistry,
-) {
-    mount_production_bar_with_title(width, None)
-}
+const LONG_TITLE: &str = "Very long focused application window title that would otherwise claim the full 240px chip and crowd active recording controls";
 
 fn mount_production_bar_with_title(
     width: f32,
@@ -267,8 +259,7 @@ fn mount_production_bar_with_title(
 #[test]
 fn production_status_bar_stress_1440_hides_long_title_to_preserve_recording() {
     let width = 1440.0_f32;
-    let long_title = "Very long focused application window title that would otherwise claim the full 240px chip and crowd active recording controls";
-    let (bar, anchors, overflow) = mount_production_bar_with_title(width, Some(long_title));
+    let (bar, anchors, overflow) = mount_production_bar_with_title(width, Some(LONG_TITLE));
     let rt = bar.cpu_runtime().runtime();
     let elements = rt.elements();
 
@@ -305,7 +296,7 @@ fn production_status_bar_stress_1440_hides_long_title_to_preserve_recording() {
 #[test]
 fn production_status_bar_stress_reserves_recording_clock_and_overflow_at_1280_1024_and_800() {
     for width in [1280.0_f32, 1024.0, 800.0] {
-        let (bar, anchors, overflow) = mount_production_bar(width);
+        let (bar, anchors, overflow) = mount_production_bar_with_title(width, Some(LONG_TITLE));
         let rt = bar.cpu_runtime().runtime();
         let elements = rt.elements();
         assert_unclipped_inside_bar(&elements, "bar-launcher-btn", width);

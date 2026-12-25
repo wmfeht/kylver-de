@@ -6,7 +6,7 @@ use std::sync::Arc;
 use kylver_kit::look::KylverLook;
 use kylver_luau::{MonitorCtx, ViewNode};
 use kylver_services::BarZone;
-use kylver_shell_core::{BarEdge, ShellAction, SurfaceContext};
+use kylver_shell_core::{BarEdge, ShellAction, SurfaceContext, compute_bar_bleed_insets};
 use rune::El;
 
 use crate::bar::chrome::{
@@ -404,7 +404,7 @@ impl LuauBarExtensions {
             recording: params.ctx.snapshot.capture.status.recording,
         };
         let candidates = self.collect_candidates(base, &scope, query);
-        let plan = self.build_pressure_plan(params, query, &candidates);
+        let plan = build_pressure_plan(params, base, query, &candidates);
         let resolver = FrameResolver {
             composer: self,
             base,
@@ -451,52 +451,6 @@ impl LuauBarExtensions {
             }
         }
         out
-    }
-
-    fn build_pressure_plan(
-        &self,
-        params: &ZoneBatchParams<'_>,
-        query: WidthQuery,
-        candidates: &[PlannedCandidate],
-    ) -> PressurePlan {
-        let raw_w = if params.ctx.logical_size.0.is_finite() && params.ctx.logical_size.0 > 0.0 {
-            params.ctx.logical_size.0
-        } else {
-            params.ctx.output_size().0
-        };
-        let gap = 4.0 * params.metrics.font_scale;
-        let reserved = if params.has_builtin_launcher {
-            params.metrics.icon_slot + gap
-        } else {
-            0.0
-        };
-        let items: Vec<PressureItem> = candidates
-            .iter()
-            .filter(|c| !c.assumed_absent)
-            .map(|c| PressureItem {
-                id: c.ext_id.clone(),
-                zone: c.zone,
-                width: c.width,
-            })
-            .collect();
-        let has_center_begin = items.iter().any(|item| item.zone == BarZone::CenterBegin);
-        let active_window_width = if params.active_window_width > 0.0 {
-            params.active_window_width + if has_center_begin { gap } else { 0.0 }
-        } else {
-            0.0
-        };
-        compute_pressure_plan(
-            &PressureBudget {
-                available: (raw_w - 2.0 * params.metrics.edge_margin).max(0.0),
-                gap,
-                overflow_slot: params.metrics.status_slot,
-                font_scale: query.font_scale,
-                recording_active: query.recording,
-                reserved,
-                active_window_width,
-            },
-            &items,
-        )
     }
 
     fn publish_overflow(&self, monitor: &str, mut overflow_items: Vec<OverflowItem>) -> usize {
@@ -572,6 +526,66 @@ impl LuauBarExtensions {
             dispatcher: self.dispatcher.clone(),
         })
     }
+}
+
+fn build_pressure_plan(
+    params: &ZoneBatchParams<'_>,
+    base: &SectionRender<'_>,
+    query: WidthQuery,
+    candidates: &[PlannedCandidate],
+) -> PressurePlan {
+    let raw_w = if params.ctx.logical_size.0.is_finite() && params.ctx.logical_size.0 > 0.0 {
+        params.ctx.logical_size.0
+    } else {
+        params.ctx.output_size().0
+    };
+    let side_bleed = horizontal_bleed_side(base);
+    let gap = 4.0 * params.metrics.font_scale;
+    let reserved = if params.has_builtin_launcher {
+        params.metrics.icon_slot + gap
+    } else {
+        0.0
+    };
+    let items: Vec<PressureItem> = candidates
+        .iter()
+        .filter(|c| !c.assumed_absent)
+        .map(|c| PressureItem {
+            id: c.ext_id.clone(),
+            zone: c.zone,
+            width: c.width,
+        })
+        .collect();
+    let has_center_begin = items.iter().any(|item| item.zone == BarZone::CenterBegin);
+    let active_window_width = if params.active_window_width > 0.0 {
+        params.active_window_width + if has_center_begin { gap } else { 0.0 }
+    } else {
+        0.0
+    };
+    compute_pressure_plan(
+        &PressureBudget {
+            available: (raw_w - 2.0 * params.metrics.edge_margin - 2.0 * side_bleed).max(0.0),
+            gap,
+            overflow_slot: params.metrics.status_slot,
+            font_scale: query.font_scale,
+            recording_active: query.recording,
+            reserved,
+            active_window_width,
+        },
+        &items,
+    )
+}
+
+fn horizontal_bleed_side(base: &SectionRender<'_>) -> f32 {
+    if base.floating_margins.is_none() {
+        return 0.0;
+    }
+    compute_bar_bleed_insets(
+        base.edge,
+        base.output_size,
+        base.floating_margins,
+        base.bleed_px,
+    )
+    .side
 }
 
 fn is_crushed_capture(ext_id: &str, width: f32, query: WidthQuery) -> bool {
