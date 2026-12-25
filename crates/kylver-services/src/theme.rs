@@ -26,9 +26,12 @@ use crate::ServiceError;
 use crate::thumbnails::{ThumbnailManager, read_image_dimensions};
 
 mod catalog;
+mod outputs;
 mod portal;
 mod removal;
 mod wallpapers;
+
+pub use outputs::{WallpaperOutputTarget, WallpaperOutputsInfo, resolve_wallpaper_outputs};
 
 pub use portal::{
     choose_wallpaper_image_via_portal, decode_file_uri, file_chooser_available, has_session_bus_env,

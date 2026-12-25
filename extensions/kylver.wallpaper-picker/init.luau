@@ -8,6 +8,7 @@ local Card = require("card")
 local Carousel = require("carousel")
 
 type WallpaperEntry = Card.WallpaperEntry
+type WallpaperOutputTarget = Card.WallpaperOutputTarget
 type WallpaperPickerState = Card.WallpaperPickerState
 
 local MODAL_ID = "kylver.wallpaper-picker"
@@ -185,9 +186,13 @@ local function step_selection(state: WallpaperPickerState, delta: number)
 	end
 end
 
+local function is_valid_mode(raw: any): boolean
+	return raw == "same" or raw == "per-monitor" or raw == "span"
+end
+
 local function fetch_wallpaper_mode(): string
 	local ok, result = pcall(shell.theme.wallpaper_mode)
-	if ok and (result == "same" or result == "per-monitor" or result == "span") then
+	if ok and type(result) == "string" and is_valid_mode(result) then
 		return result
 	end
 	return "same"
@@ -244,40 +249,166 @@ local function apply_wallpaper_dirs(state: WallpaperPickerState)
 	state.can_open_folder = info.can_open_folder
 end
 
-local function fetch_output_names(): { string }
-	local out: { string } = {}
-	local ok, result = pcall(shell.monitor.call, "outputs", nil)
-	if not ok or type(result) ~= "table" then
-		return out
-	end
-	for _, item in ipairs(result :: { any }) do
-		if type(item) == "table" then
-			local row: { [string]: any } = item
-			local enabled = row.enabled ~= false
-			local mirror_of = row.mirror_of
-			local is_independent = enabled and (mirror_of == nil or mirror_of == "")
-			local name = if type(row.name) == "string" then row.name else ""
-			if is_independent and name ~= "" then
-				table.insert(out, name)
-			end
-		end
-	end
-	return out
-end
-
-local function resolve_initial_target(outputs: { string }, opened_monitor: string?): string?
-	if type(opened_monitor) == "string" and opened_monitor ~= "" then
-		for _, name in ipairs(outputs) do
-			if name == opened_monitor then
-				return name
-			end
-		end
-		return opened_monitor
-	end
-	if #outputs > 0 then
-		return outputs[1]
+local function optional_non_empty_string(raw: any): string?
+	if type(raw) == "string" and raw ~= "" then
+		return raw
 	end
 	return nil
+end
+
+local function has_output(outputs: { WallpaperOutputTarget }, name: string): boolean
+	for _, out in ipairs(outputs) do
+		if out.name == name then
+			return true
+		end
+	end
+	return false
+end
+
+local function resolve_mirror_source(mirrored: { [string]: string }, name: string): string
+	local current = name
+	local seen: { [string]: boolean } = {}
+	while not seen[current] do
+		seen[current] = true
+		local parent = mirrored[current]
+		if type(parent) == "string" and parent ~= "" then
+			current = parent
+		else
+			break
+		end
+	end
+	return current
+end
+
+local function fetch_wallpaper_outputs(): {
+	available: boolean,
+	mode: string?,
+	outputs: { WallpaperOutputTarget },
+	mirrored: { [string]: string },
+	default_wallpaper: string?,
+	span_wallpaper: string?,
+}
+	local ok, result = pcall(shell.theme.wallpaper_outputs)
+	if not ok or type(result) ~= "table" then
+		return {
+			available = false,
+			mode = nil,
+			outputs = {},
+			mirrored = {},
+			default_wallpaper = nil,
+			span_wallpaper = nil,
+		}
+	end
+	local outputs: { WallpaperOutputTarget } = {}
+	if type(result.outputs) == "table" then
+		for _, item in ipairs(result.outputs :: { any }) do
+			if type(item) == "table" then
+				local row: { [string]: any } = item
+				local name = optional_non_empty_string(row.name)
+				if name ~= nil then
+					table.insert(outputs, {
+						name = name,
+						wallpaper = optional_non_empty_string(row.wallpaper),
+						source = optional_non_empty_string(row.source),
+					})
+				end
+			end
+		end
+	end
+	local mirrored: { [string]: string } = {}
+	if type(result.mirrored) == "table" then
+		for k, v in pairs(result.mirrored :: { [any]: any }) do
+			if type(k) == "string" and k ~= "" and type(v) == "string" and v ~= "" then
+				mirrored[k] = v
+			end
+		end
+	end
+	local mode: string? = if type(result.mode) == "string" and is_valid_mode(result.mode)
+		then result.mode
+		else nil
+	return {
+		available = result.available == true,
+		mode = mode,
+		outputs = outputs,
+		mirrored = mirrored,
+		default_wallpaper = optional_non_empty_string(result.default_wallpaper),
+		span_wallpaper = optional_non_empty_string(result.span_wallpaper),
+	}
+end
+
+local function reconcile_target_output(state: WallpaperPickerState)
+	if not state.outputs_available then
+		if
+			type(state.target_output) == "string"
+			and state.target_output ~= ""
+			and state.target_output ~= "all"
+		then
+			state.fallback_output = state.target_output
+		end
+		return
+	end
+	state.fallback_output = nil
+	if state.target_output == "all" then
+		return
+	end
+	if type(state.target_output) == "string" and state.target_output ~= "" then
+		local resolved = resolve_mirror_source(state.mirrored_outputs, state.target_output)
+		if has_output(state.outputs, resolved) then
+			state.target_output = resolved
+			return
+		end
+	end
+	state.target_output = if #state.outputs > 0 then state.outputs[1].name else nil
+end
+
+local function apply_wallpaper_outputs(state: WallpaperPickerState, sync_mode: boolean?)
+	local info = fetch_wallpaper_outputs()
+	state.outputs = info.outputs
+	state.outputs_available = info.available
+	state.mirrored_outputs = info.mirrored
+	state.default_wallpaper = info.default_wallpaper
+	state.span_wallpaper = info.span_wallpaper
+	if sync_mode and info.mode ~= nil then
+		state.mode = info.mode
+	end
+	reconcile_target_output(state)
+end
+
+local function resolve_initial_target(
+	outputs: { WallpaperOutputTarget },
+	outputs_available: boolean,
+	mirrored: { [string]: string },
+	opened_monitor: string?
+): (string?, string?)
+	if type(opened_monitor) == "string" and opened_monitor ~= "" then
+		local resolved = resolve_mirror_source(mirrored, opened_monitor)
+		if has_output(outputs, resolved) then
+			return resolved, nil
+		end
+		if outputs_available then
+			if #outputs > 0 then
+				return outputs[1].name, nil
+			end
+			return nil, nil
+		end
+		return resolved, resolved
+	end
+	if #outputs > 0 then
+		return outputs[1].name, nil
+	end
+	return nil, nil
+end
+
+local function find_applied_index(state: WallpaperPickerState): number
+	local known, target_path = Card.target_wallpaper(state)
+	if known then
+		local idx = find_index_by_path(state.wallpapers, target_path)
+		if idx ~= nil then
+			return idx
+		end
+		return if #state.wallpapers > 0 then 1 else 0
+	end
+	return find_active_index(state.wallpapers)
 end
 
 local function apply_selected(state: WallpaperPickerState, keep_open: boolean)
@@ -295,7 +426,9 @@ local function apply_selected(state: WallpaperPickerState, keep_open: boolean)
 	else
 		pcall(shell.theme.set_background, entry.path, nil)
 	end
-	if not keep_open then
+	if keep_open then
+		apply_wallpaper_outputs(state)
+	else
 		pcall(shell.ui.close_modal, MODAL_ID, "apply")
 	end
 end
@@ -309,9 +442,11 @@ function M.init(ctx: any): WallpaperPickerState
 
 	local opts: BackgroundsOpts = {}
 	local wallpapers = fetch_wallpapers(opts)
-	local outputs = fetch_output_names()
+	local out_info = fetch_wallpaper_outputs()
 	local dir_info = fetch_wallpaper_dirs()
-	return {
+	local initial_target, fallback_output =
+		resolve_initial_target(out_info.outputs, out_info.available, out_info.mirrored, nil)
+	local state: WallpaperPickerState = {
 		wallpapers = wallpapers,
 		selected = find_active_index(wallpapers),
 		query_opts = opts,
@@ -322,14 +457,21 @@ function M.init(ctx: any): WallpaperPickerState
 		fallback_timer_id = nil,
 		opened = false,
 		mode = fetch_wallpaper_mode(),
-		outputs = outputs,
-		target_output = resolve_initial_target(outputs, nil),
+		outputs = out_info.outputs,
+		outputs_available = out_info.available,
+		mirrored_outputs = out_info.mirrored,
+		default_wallpaper = out_info.default_wallpaper,
+		span_wallpaper = out_info.span_wallpaper,
+		fallback_output = fallback_output,
+		target_output = initial_target,
 		wallpaper_dirs = dir_info.dirs,
 		user_wallpaper_dirs = dir_info.user_dirs,
 		primary_wallpaper_dir = dir_info.primary_dir,
 		can_choose_image = dir_info.can_choose_image,
 		can_open_folder = dir_info.can_open_folder,
 	}
+	state.selected = find_applied_index(state)
+	return state
 end
 
 function M.on_config_changed(state: WallpaperPickerState, new_config: any)
@@ -351,15 +493,18 @@ function M.on_open(state: WallpaperPickerState, args: any, modal_ctx: any): any
 	state.allow_direct_fallback = {}
 	state.query_opts = opts
 	state.wallpapers = fetch_wallpapers(opts)
-	state.selected = find_active_index(state.wallpapers)
 	state.drag_start_index = nil
 	state.mode = fetch_wallpaper_mode()
-	state.outputs = fetch_output_names()
+	apply_wallpaper_outputs(state)
 	apply_wallpaper_dirs(state)
 	local opened_mon = if type(modal_ctx) == "table" and type(modal_ctx.monitor_name) == "string"
 		then modal_ctx.monitor_name
 		else nil
-	state.target_output = resolve_initial_target(state.outputs, opened_mon)
+	local target, fallback =
+		resolve_initial_target(state.outputs, state.outputs_available, state.mirrored_outputs, opened_mon)
+	state.target_output = target
+	state.fallback_output = fallback
+	state.selected = find_applied_index(state)
 
 	prefetch_window(state)
 	return { cancel = false }
@@ -453,13 +598,18 @@ function M.on_action(state: WallpaperPickerState, action_id: string, payload: an
 			return
 		end
 		local next_mode = payload.mode
-		if next_mode == "same" or next_mode == "per-monitor" or next_mode == "span" then
+		if is_valid_mode(next_mode) then
 			state.mode = next_mode
 			pcall(shell.theme.set_wallpaper_mode, next_mode)
+			apply_wallpaper_outputs(state, false)
 		end
 	elseif action_id == "set_target_output" then
 		if type(payload) == "table" and type(payload.output) == "string" and payload.output ~= "" then
-			state.target_output = payload.output
+			if payload.output == "all" then
+				state.target_output = "all"
+			else
+				state.target_output = resolve_mirror_source(state.mirrored_outputs, payload.output)
+			end
 		end
 	elseif action_id == "select_dot" then
 		if type(payload) == "table" and type(payload.index) == "number" then
@@ -534,11 +684,12 @@ function M.on_event(state: WallpaperPickerState, topic: string, payload: any)
 	if topic == "background.changed" or topic == "theme.changed" then
 		local cur = current_entry(state)
 		state.wallpapers = fetch_wallpapers(state.query_opts)
+		apply_wallpaper_outputs(state, true)
 		local kept = find_index_by_path(state.wallpapers, if cur then cur.path else nil)
 		if kept ~= nil then
 			state.selected = kept
 		else
-			state.selected = find_active_index(state.wallpapers)
+			state.selected = find_applied_index(state)
 		end
 		prefetch_window(state)
 	elseif topic == "theme.wallpaper_imported" then
