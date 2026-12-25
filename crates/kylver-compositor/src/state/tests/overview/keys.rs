@@ -843,3 +843,56 @@ fn mixed_results_filter_bar_counts_both_types_and_preserves_browser_on_space() {
         )
     );
 }
+
+fn catalog_entry(
+    desktop_id: &str,
+    name: &str,
+    app_id: &str,
+    exec_basename: &str,
+) -> kylver_core::AppCatalogEntry {
+    kylver_core::AppCatalogEntry {
+        desktop_id: desktop_id.to_owned(),
+        name: name.to_owned(),
+        app_id: app_id.to_owned(),
+        exec_basename: exec_basename.to_owned(),
+        ..kylver_core::AppCatalogEntry::default()
+    }
+}
+
+#[test]
+fn catalog_name_ignores_empty_leaf_and_blank_name_entries() {
+    let (_display, mut state) = test_state("kylver-overview-catalog-edge", Size::new(1280, 720));
+    let w_dot = add_window(&mut state, "org.example.", "GitHub - issue merge pr dot");
+    let w_slash = add_window(&mut state, "org.example/", "GitHub - issue merge pr slash");
+    let w_shadowed = add_window(
+        &mut state,
+        "org.shadow.App",
+        "GitHub - issue merge pr shadow",
+    );
+    state.dispatch(Action::SyncAppCatalog(vec![
+        catalog_entry("org.gimp.GIMP", "GIMP", "gimp", "gimp"),
+        catalog_entry("unrelated.empty-exec", "Unrelated App", "", ""),
+        catalog_entry("shadow.blank-exact", "   ", "org.shadow.App", ""),
+        catalog_entry("shadow.blank-fallback", "", "", "app"),
+        catalog_entry("org.shadow.App", "Shadow Real App", "", "app"),
+    ]));
+    state.dispatch(Action::OpenOverview);
+    state.dispatch(Action::OverviewSetFilter("gimp".to_owned()));
+
+    for (window, expected) in [
+        (w_dot, "Switch to GitHub - issue merge pr dot"),
+        (w_slash, "Switch to GitHub - issue merge pr slash"),
+        (w_shadowed, "Switch to Shadow Real App"),
+    ] {
+        state.dispatch(Action::OverviewSelectWindow(window));
+        assert_filter_bar_labels(&state, "1 app · 3 windows", expected);
+    }
+
+    state.dispatch(Action::SyncAppCatalog(vec![
+        catalog_entry("org.gimp.GIMP", "GIMP", "gimp", "gimp"),
+        catalog_entry("unrelated.empty-exec", "Unrelated App", "", ""),
+        catalog_entry("org.example.", "Dot Desktop App", "", ""),
+    ]));
+    state.dispatch(Action::OverviewSelectWindow(w_dot));
+    assert_filter_bar_labels(&state, "1 app · 3 windows", "Switch to Dot Desktop App");
+}

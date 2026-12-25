@@ -109,25 +109,48 @@ fn non_empty_trimmed(value: &str) -> Option<&str> {
     (!trimmed.is_empty()).then_some(trimmed)
 }
 
-fn catalog_name_for_window(state: &KylverState, app_id: &str) -> Option<String> {
-    let trimmed_app = non_empty_trimmed(app_id)?;
-    let leaf = trimmed_app.rsplit(['.', '/']).next().unwrap_or(trimmed_app);
-    let catalog = state.core.app_catalog();
+fn non_empty_trimmed_matches(value: &str, target: &str) -> bool {
+    non_empty_trimmed(value).is_some_and(|trimmed| trimmed.eq_ignore_ascii_case(target))
+}
+
+fn entry_matches_fallback(
+    entry: &kylver_core::AppCatalogEntry,
+    trimmed_app: &str,
+    leaf: Option<&str>,
+) -> bool {
+    entry.desktop_id.eq_ignore_ascii_case(trimmed_app)
+        || leaf.is_some_and(|leaf| {
+            non_empty_trimmed_matches(&entry.exec_basename, leaf)
+                || non_empty_trimmed_matches(&entry.app_id, leaf)
+        })
+}
+
+fn named_catalog_entry(
+    catalog: &[kylver_core::AppCatalogEntry],
+    predicate: impl Fn(&kylver_core::AppCatalogEntry) -> bool,
+) -> Option<&str> {
     catalog
         .iter()
-        .find(|entry| {
-            non_empty_trimmed(&entry.app_id).is_some_and(|id| id.eq_ignore_ascii_case(trimmed_app))
+        .filter(|entry| predicate(entry))
+        .find_map(|entry| non_empty_trimmed(&entry.name))
+}
+
+fn catalog_name_for_window(state: &KylverState, app_id: &str) -> Option<String> {
+    let trimmed_app = non_empty_trimmed(app_id)?;
+    let leaf = trimmed_app
+        .rsplit(['.', '/'])
+        .next()
+        .and_then(non_empty_trimmed);
+    let catalog = state.core.app_catalog();
+    named_catalog_entry(catalog, |entry| {
+        non_empty_trimmed_matches(&entry.app_id, trimmed_app)
+    })
+    .or_else(|| {
+        named_catalog_entry(catalog, |entry| {
+            entry_matches_fallback(entry, trimmed_app, leaf)
         })
-        .or_else(|| {
-            catalog.iter().find(|entry| {
-                entry.desktop_id.eq_ignore_ascii_case(trimmed_app)
-                    || entry.exec_basename.eq_ignore_ascii_case(leaf)
-                    || non_empty_trimmed(&entry.app_id)
-                        .is_some_and(|id| id.eq_ignore_ascii_case(leaf))
-            })
-        })
-        .and_then(|entry| non_empty_trimmed(&entry.name))
-        .map(str::to_owned)
+    })
+    .map(str::to_owned)
 }
 
 fn resolve_window_action_target(state: &KylverState, win_id: WindowId) -> String {
