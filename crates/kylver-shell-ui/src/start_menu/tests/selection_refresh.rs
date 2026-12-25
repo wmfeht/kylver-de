@@ -692,6 +692,35 @@ fn clearing_search_with_backspace_restores_invalidated_underlying_pane_announcem
     assert!(menu.actions().is_empty());
 }
 
+#[track_caller]
+fn assert_pinned_ready(menu: &mut MenuPanel, idx: usize, item_id: &str) {
+    assert_eq!(menu.state().home_focus, HomeFocus::Pinned);
+    assert!(!menu.state().active_selection_invalidated());
+    assert!(menu.state().status_hint.is_none());
+    assert_eq!(menu.state().pinned_selected, idx);
+    assert_eq!(menu.state().pinned_tiles[idx].item_id, item_id);
+    assert_selected_key_matches_a11y(menu, &pinned_tile_key(item_id));
+}
+
+#[track_caller]
+fn assert_invalidated_hint(menu: &MenuPanel, expected_label: &str) {
+    assert!(menu.state().active_selection_invalidated());
+    assert!(
+        menu.state()
+            .status_hint
+            .as_deref()
+            .is_some_and(|h| h.contains(expected_label) && h.contains("no longer available"))
+    );
+}
+
+#[track_caller]
+fn assert_home_menu_clean(menu: &MenuPanel) {
+    assert!(matches!(menu.state().mode, ViewMode::Home));
+    assert_eq!(menu.state().home_focus, HomeFocus::Menu);
+    assert!(!menu.state().active_selection_invalidated());
+    assert!(menu.state().status_hint.is_none());
+}
+
 #[test]
 fn untouched_pinned_pane_is_not_invalidated_before_first_visit() {
     let mut menu = start_menu_with_launcher(app_launcher_with(Vec::new()));
@@ -708,15 +737,7 @@ fn untouched_pinned_pane_is_not_invalidated_before_first_visit() {
     push_snapshot(&mut menu, without_firefox);
 
     menu.press(Key::Tab);
-    assert_eq!(menu.state().home_focus, HomeFocus::Pinned);
-    assert!(!menu.state().active_selection_invalidated());
-    assert!(menu.state().status_hint.is_none());
-    assert_eq!(menu.state().pinned_selected, 0);
-    assert_eq!(
-        menu.state().pinned_tiles[menu.state().pinned_selected].item_id,
-        "apps.btop"
-    );
-    assert_selected_key_matches_a11y(&mut menu, &pinned_tile_key("apps.btop"));
+    assert_pinned_ready(&mut menu, 0, "apps.btop");
 }
 
 #[test]
@@ -739,9 +760,107 @@ fn returning_from_pinned_to_menu_does_not_leave_stale_invalidation_when_unpinned
     let _ = menu.actions();
 
     menu.press(Key::Tab);
+    assert_pinned_ready(&mut menu, 1, "apps.btop");
+}
+
+#[test]
+fn leaving_invalidated_browse_route_to_home_clears_status_hint() {
+    let mut menu = start_menu_with_launcher(app_launcher_with(Vec::new()));
+    let _ = menu.command("show", "apps");
+    menu.frame(FRAME);
+    menu.press(Key::Down);
+    assert_eq!(
+        menu.state().browse_rows[menu.state().browse_selected].item_id,
+        "apps.firefox"
+    );
+
+    let mut without_firefox = app_launcher_with(Vec::new());
+    without_firefox.apps.retain(|a| a.id != "apps.firefox");
+    without_firefox.menu_tree = build_kylver_menu_tree(
+        &without_firefox.apps,
+        kylver_services::bundled_preset_names(),
+    );
+    push_snapshot(&mut menu, without_firefox);
+    assert_invalidated_hint(&menu, "Firefox");
+
+    menu.press(Key::Backspace);
+    assert_home_menu_clean(&menu);
+    assert_eq!(menu.state().tree_selected, 0);
+
+    let _ = menu.command("show", "windows");
+    menu.frame(FRAME);
+    menu.press(Key::Down);
+    assert_eq!(
+        menu.state().browse_rows[menu.state().browse_selected].item_id,
+        "window.102"
+    );
+    let mut without_report_2 = report_windows();
+    without_report_2.retain(|w| w.window_id != 102);
+    push_snapshot(&mut menu, report_launcher(without_report_2));
+    assert_invalidated_hint(&menu, "Report 2");
+
+    menu.update(|state| state.return_home(None));
+    menu.frame(FRAME);
+    assert_home_menu_clean(&menu);
+}
+
+#[test]
+fn returning_home_or_opening_menu_folder_clears_pinned_hint_without_clearing_pinned_invalidation() {
+    let mut menu = start_menu_with_launcher(app_launcher_with(Vec::new()));
+    menu.press(Key::Tab);
+    menu.press(Key::Down);
+    assert_eq!(
+        menu.state().pinned_tiles[menu.state().pinned_selected].item_id,
+        "apps.firefox"
+    );
+
+    let mut without_firefox = app_launcher_with(Vec::new());
+    without_firefox.pins = PinStore::from_ids(["apps.foot".to_owned(), "apps.btop".to_owned()]);
+    push_snapshot(&mut menu, without_firefox);
+    assert_invalidated_hint(&menu, "Firefox");
+
+    menu.update(|state| state.enter_menu_folder("utilities", "utilities", None));
+    menu.frame(FRAME);
+    assert_home_menu_clean(&menu);
+
+    menu.press(Key::Tab);
     assert_eq!(menu.state().home_focus, HomeFocus::Pinned);
-    assert!(!menu.state().active_selection_invalidated());
-    assert!(menu.state().status_hint.is_none());
-    assert_eq!(menu.state().pinned_selected, 1);
-    assert_selected_key_matches_a11y(&mut menu, &pinned_tile_key("apps.btop"));
+    assert_invalidated_hint(&menu, "Firefox");
+
+    menu.update(|state| state.return_home(None));
+    menu.frame(FRAME);
+    assert_home_menu_clean(&menu);
+
+    menu.press(Key::Tab);
+    assert_eq!(menu.state().home_focus, HomeFocus::Pinned);
+    assert_invalidated_hint(&menu, "Firefox");
+}
+
+#[test]
+fn removing_last_pin_does_not_leave_stale_invalidation_when_pins_reappear() {
+    let mut single_pin = app_launcher_with(Vec::new());
+    single_pin.pins = PinStore::from_ids(["apps.foot".to_owned()]);
+    let mut menu = start_menu_with_launcher(single_pin);
+
+    menu.press(Key::Tab);
+    assert_eq!(menu.state().home_focus, HomeFocus::Pinned);
+    assert_eq!(menu.state().pinned_tiles[0].item_id, "apps.foot");
+
+    let mut empty_pins = app_launcher_with(Vec::new());
+    empty_pins.pins = PinStore::default();
+    push_snapshot(&mut menu, empty_pins);
+    assert_eq!(menu.state().home_focus, HomeFocus::Menu);
+    assert_invalidated_hint(&menu, "Foot");
+    menu.press(Key::Enter);
+    assert!(menu.actions().is_empty());
+
+    menu.press(Key::Down);
+    assert_home_menu_clean(&menu);
+
+    let mut new_pin = app_launcher_with(Vec::new());
+    new_pin.pins = PinStore::from_ids(["apps.firefox".to_owned()]);
+    push_snapshot(&mut menu, new_pin);
+
+    menu.press(Key::Tab);
+    assert_pinned_ready(&mut menu, 0, "apps.firefox");
 }

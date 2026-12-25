@@ -338,12 +338,13 @@ impl StartMenuState {
                 active_disappeared: false,
             };
         }
-        self.selection_missing.set(pane, prev.label.clone());
         // When the last pin disappears, clamp_selections moves focus back to Menu.
-        // SavedSelections only captures Pinned when Pinned had focus before rebuild, so keep
-        // Menu unconfirmed too even if Search was temporarily active on top.
+        // Transfer invalidation to Menu so returning to Pinned after pins reappear
+        // does not re-announce the previously removed pin.
         if pane == Pane::Pinned && self.home_focus == HomeFocus::Menu {
             self.selection_missing.set(Pane::Menu, prev.label.clone());
+        } else {
+            self.selection_missing.set(pane, prev.label.clone());
         }
         if announce_if_missing {
             self.set_status_hint(missing_selection_announcement(&prev.label));

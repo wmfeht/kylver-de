@@ -175,9 +175,12 @@ impl StartMenuState {
 
     /// Returns to [`ViewMode::Home`] at root and clears the search query.
     pub fn return_home(&mut self, tx: Option<&mut Tx>) {
+        let prev_pane = self.active_pane();
         self.query.clear();
         self.clear_selection_missing(Pane::Search);
+        self.clear_selection_missing(Pane::Browse);
         self.clear_selection_missing(Pane::Menu);
+        self.sync_announcement_for_pane_switch(prev_pane, Pane::Menu);
         self.nav_stack.clear();
         self.menu_folder = "root".to_owned();
         self.menu_stack.clear();
@@ -297,9 +300,11 @@ impl StartMenuState {
     }
 
     fn show_menu_folder(&mut self, parent: String) {
+        let prev_pane = self.active_pane();
         self.menu_folder = parent;
         self.home_focus = HomeFocus::Menu;
         self.clear_selection_missing(Pane::Menu);
+        self.sync_announcement_for_pane_switch(prev_pane, Pane::Menu);
         self.context_menu = None;
         self.last_pointer_pos = None;
         self.active_route_key = Some(self.current_route_key());
