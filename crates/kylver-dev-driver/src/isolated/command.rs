@@ -129,15 +129,31 @@ fn is_relocation(cmd: &WindowAction) -> bool {
     )
 }
 
+fn is_parentless_modal(s: &CompositorSnapshot, modal: &kylver_protocol::ipc::SceneTarget) -> bool {
+    let kylver_protocol::ipc::SceneTarget::Window { window_id } = modal else {
+        return false;
+    };
+    s.windows
+        .iter()
+        .any(|w| w.id == *window_id && w.modal_parent.is_none())
+}
+
 fn check_blocking_modal(s: &CompositorSnapshot, id: u64, cmd: &WindowAction) -> Result<(), Code> {
     let Some(modal) = &s.blocking_modal else {
         return Ok(());
     };
     let is_modal = *modal == kylver_protocol::ipc::SceneTarget::Window { window_id: id };
-    if !is_modal || !is_modal_allowed_action(cmd) {
-        return Err(Code::Blocked);
+    if is_modal {
+        return if is_modal_allowed_action(cmd) {
+            Ok(())
+        } else {
+            Err(Code::Blocked)
+        };
     }
-    Ok(())
+    if is_parentless_modal(s, modal) {
+        return Ok(());
+    }
+    Err(Code::Blocked)
 }
 
 fn require_stashed(stashed: bool, expected: bool) -> Result<(), Code> {
@@ -226,7 +242,6 @@ impl Isolated {
         let deadline = Instant::now() + Duration::from_secs(2);
         let dialog = self.check_group(s, deadline)?;
         let id = self.refs.resolve_window(&self.id, target_window_ref(cmd))?;
-        check_blocking_modal(s, id, cmd)?;
         let access = WindowAccess {
             id,
             cmd,
@@ -234,6 +249,7 @@ impl Isolated {
             deadline,
         };
         self.validate_app_window(s, &access)?;
+        check_blocking_modal(s, id, cmd)?;
         let window = s
             .windows
             .iter()
@@ -381,4 +397,76 @@ fn overview_command(s: &CompositorSnapshot, cmd: &DesktopAction) -> Result<Overv
     };
     require_overview_active(s)?;
     Ok(action)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kylver_protocol::ipc::{SceneTarget, WindowSummary};
+
+    fn focus(window: &str) -> WindowAction {
+        WindowAction::Focus {
+            window: window.into(),
+        }
+    }
+
+    fn stash(window: &str) -> WindowAction {
+        WindowAction::Stash {
+            window: window.into(),
+        }
+    }
+
+    #[test]
+    fn parentless_modal_does_not_block_focusing_another_window() {
+        let snapshot = CompositorSnapshot {
+            blocking_modal: Some(SceneTarget::Window { window_id: 1 }),
+            windows: vec![
+                WindowSummary {
+                    id: 1,
+                    modal_parent: None,
+                    ..Default::default()
+                },
+                WindowSummary {
+                    id: 2,
+                    modal_parent: None,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(check_blocking_modal(&snapshot, 2, &focus("w2")), Ok(()));
+        assert_eq!(
+            check_blocking_modal(&snapshot, 1, &stash("w1")),
+            Err(Code::Blocked)
+        );
+    }
+
+    #[test]
+    fn owned_modal_blocks_other_windows_and_non_dismiss_actions() {
+        let snapshot = CompositorSnapshot {
+            blocking_modal: Some(SceneTarget::Window { window_id: 2 }),
+            windows: vec![
+                WindowSummary {
+                    id: 1,
+                    modal_parent: None,
+                    ..Default::default()
+                },
+                WindowSummary {
+                    id: 2,
+                    modal_parent: Some(1),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            check_blocking_modal(&snapshot, 1, &focus("w1")),
+            Err(Code::Blocked)
+        );
+        assert_eq!(check_blocking_modal(&snapshot, 2, &focus("w2")), Ok(()));
+        assert_eq!(
+            check_blocking_modal(&snapshot, 2, &stash("w2")),
+            Err(Code::Blocked)
+        );
+    }
 }

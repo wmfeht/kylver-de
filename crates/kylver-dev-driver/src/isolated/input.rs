@@ -108,29 +108,32 @@ fn unsupported_options(cmd: &Mutation<Input>) -> bool {
     bad_after || cmd.until.is_some() || cmd.observation.is_some() || cmd.timeout_ms.is_some()
 }
 
-fn bound_payload(
-    window: u64,
-    revision: u64,
-    dry_run: bool,
-    input: &Input,
-) -> Result<WireRequest, Code> {
+fn legacy_batch(target: sequence::TargetSpec, input: &Input) -> Result<WireRequest, Code> {
+    if input.route == Some(Route::Compositor) {
+        return Err(Code::Unsupported);
+    }
+    let keys = legacy_taps(&input.events)?;
+    Ok(WireRequest::Batch(Batch {
+        window: target.window,
+        revision: target.revision,
+        dry_run: target.dry_run,
+        payload: Payload::Keys { keys },
+    }))
+}
+
+fn bound_payload(target: sequence::TargetSpec, input: &Input) -> Result<WireRequest, Code> {
     if input.route != Some(Route::Compositor)
         && let Ok(keys) = legacy_taps(&input.events)
     {
         return Ok(WireRequest::Batch(Batch {
-            window,
-            revision,
-            dry_run,
+            window: target.window,
+            revision: target.revision,
+            dry_run: target.dry_run,
             payload: Payload::Keys { keys },
         }));
     }
     Ok(WireRequest::Sequence(sequence::build_request(
-        sequence::TargetSpec {
-            window,
-            revision,
-            dry_run,
-        },
-        input,
+        target, input,
     )?))
 }
 
@@ -273,7 +276,18 @@ impl Isolated {
                 dry_run,
                 payload,
             }),
-            None => bound_payload(window, revision, dry_run, &input)?,
+            None => {
+                let target = sequence::TargetSpec {
+                    window,
+                    revision,
+                    dry_run,
+                };
+                if self.apps.is_empty() {
+                    bound_payload(target, &input)?
+                } else {
+                    legacy_batch(target, &input)?
+                }
+            }
         };
         Ok((target, wire))
     }
@@ -482,6 +496,37 @@ mod tests {
         assert_eq!(
             keys(json!([{"text":"x".repeat(256)},{"key":"Enter"}])),
             Err(Code::InvalidArgument)
+        );
+    }
+
+    #[test]
+    fn legacy_batch_refuses_compositor_route_and_super_chords() {
+        let target = sequence::TargetSpec {
+            window: 7,
+            revision: 1,
+            dry_run: false,
+        };
+        let comp = decode(&json!({
+            "ref": "w1",
+            "request_id": "comp",
+            "route": "compositor",
+            "events": [{"key": "a"}]
+        }))
+        .expect("isolated decode");
+        assert_eq!(
+            legacy_batch(target, &comp.operation).err(),
+            Some(Code::Unsupported)
+        );
+
+        let super_chord = decode(&json!({
+            "ref": "w1",
+            "request_id": "super",
+            "events": [{"key": "Enter", "mods": ["super"]}]
+        }))
+        .expect("isolated decode");
+        assert_eq!(
+            legacy_batch(target, &super_chord.operation).err(),
+            Some(Code::Unsupported)
         );
     }
 

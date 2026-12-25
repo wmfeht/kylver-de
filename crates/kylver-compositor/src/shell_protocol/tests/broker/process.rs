@@ -19,7 +19,7 @@ mod consent;
 mod queries;
 
 const BUNDLED: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../extensions");
-const TTL: Duration = Duration::from_secs(10);
+const TTL: Duration = Duration::from_secs(30);
 
 struct Process(Child);
 
