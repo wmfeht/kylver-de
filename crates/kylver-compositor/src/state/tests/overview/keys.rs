@@ -386,3 +386,239 @@ fn numlock_on_keypad_keys_type_into_overview_filter_instead_of_closing() {
     );
     assert_eq!(state.core.overview().items, vec![w1]);
 }
+
+fn press_xkb(state: &mut KylverState, evdev: u32, t: u32) {
+    state.handle_key_event(Keycode::new(evdev + 8), KeyState::Pressed, t);
+    state.handle_key_event(Keycode::new(evdev + 8), KeyState::Released, t + 1);
+}
+
+fn press_xkb_mod(state: &mut KylverState, modifier: u32, evdev: u32, t: u32) {
+    state.handle_key_event(Keycode::new(modifier + 8), KeyState::Pressed, t);
+    press_xkb(state, evdev, t + 1);
+    state.handle_key_event(Keycode::new(modifier + 8), KeyState::Released, t + 3);
+}
+
+fn lock_scene(filter: &str, rebound: Option<&str>) -> (Display<KylverState>, KylverState) {
+    let (display, mut state) = test_state("kylver-overview-lock-unit", Size::new(1280, 720));
+    add_window(&mut state, "org.example.docs", "Design Doc");
+    add_window(&mut state, "code-oss", "Code");
+    if let Some(binding) = rebound {
+        let mut overrides = kylver_luau::KeybindOverrides::default();
+        overrides
+            .bindings
+            .insert("session_lock".into(), binding.into());
+        state.workflow_registry.set_overrides(overrides);
+    }
+    state.dispatch(Action::OpenOverview);
+    if !filter.is_empty() {
+        state.dispatch(Action::OverviewSetFilter(filter.to_owned()));
+    }
+    assert!(state.core.is_overview_active());
+    (display, state)
+}
+
+#[test]
+fn overview_lock_shortcuts_route_once_in_grid_filtered_and_empty_views() {
+    const EV_ESC: u32 = 1;
+    const EV_F12: u32 = 88;
+    const EV_LEFTMETA: u32 = 125;
+    const EV_SCREENLOCK: u32 = 152;
+
+    let views = [("", 2_usize), ("doc", 1_usize), ("zzznomatch", 0_usize)];
+    for (filter, expected_items) in views {
+        let (_d, state) = lock_scene(filter, None);
+        assert_eq!(state.core.overview().items.len(), expected_items);
+        for (mods, key) in [(MOD, "Escape"), (PLAIN, "XF86ScreenSaver")] {
+            assert!(
+                matches!(
+                    chord_outcome(&state, mods, key),
+                    OverviewKeyOutcome::Actions(ref actions) if actions == &[Action::LockSession]
+                ),
+                "filter={filter:?} chord={mods:?}+{key}"
+            );
+        }
+
+        let (_d, mut default_state) = lock_scene(filter, None);
+        press_xkb_mod(&mut default_state, EV_LEFTMETA, EV_ESC, 10);
+        assert_eq!(
+            default_state.core.session_lock_phase(),
+            kylver_core::SessionLockPhase::Locking
+        );
+        assert!(!default_state.core.is_overview_active());
+        assert!(default_state.active_key_repeat.is_none());
+
+        let (_d, mut hw_state) = lock_scene(filter, None);
+        press_xkb(&mut hw_state, EV_SCREENLOCK, 20);
+        assert_eq!(
+            hw_state.core.session_lock_phase(),
+            kylver_core::SessionLockPhase::Locking
+        );
+        assert!(!hw_state.core.is_overview_active());
+        assert!(hw_state.active_key_repeat.is_none());
+
+        let (_d, mut rebound_state) = lock_scene(filter, Some("F12"));
+        assert!(matches!(
+            chord_outcome(&rebound_state, PLAIN, "F12"),
+            OverviewKeyOutcome::Actions(ref actions) if actions == &[Action::LockSession]
+        ));
+        let expected_old_escape = if filter.is_empty() {
+            Action::CloseOverview {
+                mode: CloseOverviewMode::Cancel,
+            }
+        } else {
+            Action::OverviewFilterClear
+        };
+        assert!(matches!(
+            chord_outcome(&rebound_state, MOD, "Escape"),
+            OverviewKeyOutcome::Actions(ref actions) if actions == &[expected_old_escape]
+        ));
+        press_xkb(&mut rebound_state, EV_F12, 30);
+        assert_eq!(
+            rebound_state.core.session_lock_phase(),
+            kylver_core::SessionLockPhase::Locking
+        );
+        assert!(!rebound_state.core.is_overview_active());
+        assert!(rebound_state.active_key_repeat.is_none());
+
+        let mut core_state = kylver_core::CompositorState::new(Size::new(1280, 720));
+        let fx = kylver_core::reduce(&mut core_state, Action::LockSession);
+        assert_eq!(
+            fx.iter()
+                .filter(|effect| matches!(effect, kylver_core::Effect::LockSession))
+                .count(),
+            1
+        );
+        assert!(kylver_core::reduce(&mut core_state, Action::LockSession).is_empty());
+    }
+}
+
+#[test]
+fn overview_rebound_lock_overrides_local_keys_but_keeps_printable_search_and_plain_escape() {
+    let (_d, mut state) = lock_scene("doc", Some("Mod+O"));
+    assert!(matches!(
+        chord_outcome(&state, MOD, "o"),
+        OverviewKeyOutcome::Actions(ref actions) if actions == &[Action::LockSession]
+    ));
+    assert!(matches!(
+        chord_outcome(&state, PLAIN, "Escape"),
+        OverviewKeyOutcome::Actions(ref actions) if actions == &[Action::OverviewFilterClear]
+    ));
+    assert!(state.trigger_key_chord(&kylver_core::KeyChord::new(PLAIN, "Escape")));
+    assert!(state.core.is_overview_active());
+    assert!(state.core.overview().filter_query.is_empty());
+    assert!(!state.core.is_locked());
+
+    assert!(state.trigger_key_chord(&kylver_core::KeyChord::new(PLAIN, "Escape")));
+    assert!(!state.core.is_overview_active());
+    assert!(!state.core.is_locked());
+
+    let (_d, printable_state) = lock_scene("", Some("x"));
+    assert!(matches!(
+        chord_outcome(&printable_state, PLAIN, "x"),
+        OverviewKeyOutcome::Actions(ref actions) if actions == &[Action::OverviewFilterAppend("x".into())]
+    ));
+}
+
+fn system_control_cases() -> Vec<(KeyModifiers, &'static str, Action)> {
+    use kylver_core::{
+        AudioAction as A, BrightnessAction::Step, BrightnessTarget as T, MediaAction as M,
+    };
+    let disp = |delta_pct| {
+        Action::Brightness(Step {
+            target: T::Display,
+            delta_pct,
+        })
+    };
+    let kbd = |delta_pct| {
+        Action::Brightness(Step {
+            target: T::Keyboard,
+            delta_pct,
+        })
+    };
+    let shot = Action::OpenCaptureOverlay {
+        mode: Some("screenshot".into()),
+    };
+    vec![
+        (
+            PLAIN,
+            "XF86AudioRaiseVolume",
+            Action::Audio(A::VolumeStep { delta_pct: 5 }),
+        ),
+        (
+            PLAIN,
+            "XF86AudioLowerVolume",
+            Action::Audio(A::VolumeStep { delta_pct: -5 }),
+        ),
+        (PLAIN, "XF86AudioMute", Action::Audio(A::ToggleMute)),
+        (PLAIN, "XF86AudioMicMute", Action::Audio(A::ToggleMicMute)),
+        (PLAIN, "XF86AudioPlay", Action::Media(M::PlayPause)),
+        (PLAIN, "XF86AudioPause", Action::Media(M::Pause)),
+        (PLAIN, "XF86AudioNext", Action::Media(M::Next)),
+        (PLAIN, "XF86AudioPrev", Action::Media(M::Previous)),
+        (PLAIN, "XF86AudioStop", Action::Media(M::Stop)),
+        (PLAIN, "XF86MonBrightnessUp", disp(5)),
+        (PLAIN, "XF86MonBrightnessDown", disp(-5)),
+        (PLAIN, "XF86KbdBrightnessUp", kbd(5)),
+        (PLAIN, "XF86KbdBrightnessDown", kbd(-5)),
+        (PLAIN, "Print", shot),
+        (MOD, "Escape", Action::LockSession),
+    ]
+}
+
+#[test]
+fn overview_preserves_defined_system_controls_and_blocks_desk_actions() {
+    let controls = system_control_cases();
+    for filter in ["", "doc", "zzznomatch"] {
+        let (_d, state) = lock_scene(filter, None);
+        for &(mods, key, ref expected) in &controls {
+            assert!(
+                matches!(
+                    chord_outcome(&state, mods, key),
+                    OverviewKeyOutcome::Actions(ref actions) if actions == std::slice::from_ref(expected)
+                ),
+                "filter={filter:?} chord={mods:?}+{key}"
+            );
+        }
+        assert!(matches!(
+            state.overview_workflow_outcome(
+                &kylver_core::KeyChord::new(MOD, "k"),
+                vec![Action::CycleKeyboardLayout { delta: 1 }],
+            ),
+            Some(OverviewKeyOutcome::Actions(ref a)) if a == &[Action::CycleKeyboardLayout { delta: 1 }]
+        ));
+        assert!(
+            state
+                .overview_workflow_outcome(
+                    &kylver_core::KeyChord::new(MOD, "Escape"),
+                    vec![Action::CloseFocused, Action::LockSession],
+                )
+                .is_none()
+        );
+    }
+
+    let (_d, mut state) = lock_scene("doc", None);
+    for (mods, key) in [(MOD, "Space"), (MOD, "h"), (MOD, "Comma")] {
+        assert!(
+            matches!(
+                chord_outcome(&state, mods, key),
+                OverviewKeyOutcome::Swallow
+            ),
+            "desk action {mods:?}+{key} must remain blocked in overview"
+        );
+    }
+    assert!(
+        !matches!(
+            chord_outcome(&state, MOD, "Return"),
+            OverviewKeyOutcome::Actions(ref a) if a.iter().any(|act| matches!(act, Action::Spawn { .. }))
+        ),
+        "Mod+Return must not spawn a terminal in overview"
+    );
+    const EV_VOLUP: u32 = 115;
+    state.handle_key_event(Keycode::new(EV_VOLUP + 8), KeyState::Pressed, 10);
+    assert!(
+        state.active_key_repeat.is_some(),
+        "repeatable volume key in overview must arm compositor key repeat"
+    );
+    state.handle_key_event(Keycode::new(EV_VOLUP + 8), KeyState::Released, 11);
+    assert!(state.active_key_repeat.is_none());
+}
