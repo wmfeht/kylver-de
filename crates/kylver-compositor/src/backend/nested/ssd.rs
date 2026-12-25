@@ -111,7 +111,7 @@ impl Decorations<'_> {
         };
         self.buttons.record_consumed(button_code);
         outcome.ssd_consumed = true;
-        apply_chrome_action(state, window_id, close_window, action);
+        state.apply_ssd_chrome_action(window_id, close_window, action);
         if state.core.active_grab().is_some() && self.hover.clear() {
             outcome.ssd_cursor_icon = Some(SsdCursorIcon::Default);
         }
@@ -134,19 +134,6 @@ impl Decorations<'_> {
         if outcome.needs_redraw {
             self.moved(state, outcome);
         }
-    }
-}
-
-fn apply_chrome_action(
-    state: &mut KylverState,
-    window_id: WindowId,
-    close_window: bool,
-    action: Option<Action>,
-) {
-    if close_window {
-        let _ = state.close_window(window_id);
-    } else if let Some(act) = action {
-        state.dispatch(act);
     }
 }
 

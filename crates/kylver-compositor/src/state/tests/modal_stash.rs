@@ -157,6 +157,37 @@ impl ModalHarness {
         (win, id, role)
     }
 
+    fn make_pre_stashed_modal(
+        &mut self,
+        parent: &ModalWindow,
+        output: Option<OutputId>,
+    ) -> (WindowId, XdgDialogV1) {
+        let (win, id) = self.map_window((360, 240));
+        if let Some(out) = output {
+            self.state.dispatch(Action::MoveWindowToOutput {
+                window: id,
+                output: out,
+            });
+        }
+        self.state.dispatch(Action::StashWindow(id));
+        self.state.dispatch(Action::FocusWindow {
+            id: self.unrelated_id,
+        });
+        self.pump();
+        let qh = self.client.handle();
+        let role = self
+            .client
+            .data
+            .dialog_mgr
+            .as_ref()
+            .expect("dialog mgr")
+            .get_xdg_dialog(&win.top, &qh, ());
+        win.top.set_parent(Some(&parent.top));
+        role.set_modal();
+        self.pump();
+        (id, role)
+    }
+
     fn click(&mut self, pos: (f64, f64), time: u32) {
         self.state.apply_pointer_motion(pos.into(), time);
         self.pump();
@@ -253,7 +284,7 @@ fn native_and_nested_modals_stash_restore_stack_block_clicks_and_cancel() {
     let m1_rect = Rect::new(260.0, 200.0, 620.0, 420.0);
     let m2_rect = Rect::new(400.0, 260.0, 340.0, 260.0);
     let (m1_win, m1_id, m1_role) = h.make_dialog(&parent_win, true, Some(m1_rect));
-    let (_m2_win, m2_id, m2_role) = h.make_dialog(&m1_win, true, Some(m2_rect));
+    let (m2_win, m2_id, m2_role) = h.make_dialog(&m1_win, true, Some(m2_rect));
 
     h.state.dispatch(Action::StashFocused);
     h.pump();
@@ -277,6 +308,8 @@ fn native_and_nested_modals_stash_restore_stack_block_clicks_and_cancel() {
     h.click((280.0, 220.0), 20);
     assert!(!h.pressed(&parent_win));
     assert!(!h.pressed(&m1_win));
+    h.click((m2_rect.x as f64 + 80.0, m2_rect.y as f64 + 80.0), 25);
+    assert!(h.pressed(&m2_win));
     assert_eq!(h.state.core.focused_window(), Some(m2_id));
 
     m2_role.unset_modal();
@@ -296,21 +329,7 @@ fn native_and_nested_modals_stash_restore_stack_block_clicks_and_cancel() {
 fn pre_stashed_dialog_becoming_modal_restores_on_parent_activation() {
     let mut h = ModalHarness::new("kylver-late-modal-stash-e2e");
     let parent_win = h.parent_win.clone();
-    let (late_win, late_id) = h.map_window((360, 240));
-    h.state.dispatch(Action::StashWindow(late_id));
-    h.pump();
-
-    let qh = h.client.handle();
-    let late_role = h
-        .client
-        .data
-        .dialog_mgr
-        .as_ref()
-        .expect("dialog mgr")
-        .get_xdg_dialog(&late_win.top, &qh, ());
-    late_win.top.set_parent(Some(&parent_win.top));
-    late_role.set_modal();
-    h.pump();
+    let (late_id, late_role) = h.make_pre_stashed_modal(&parent_win, None);
     assert!(h.state.core.is_window_stashed(late_id));
     assert_eq!(h.state.topmost_modal_descendant(h.parent_id), Some(late_id));
 
@@ -347,12 +366,128 @@ fn pre_stashed_dialog_becoming_modal_restores_on_parent_activation() {
     late_role.unset_modal();
     h.pump();
     h.state.dispatch(Action::StashWindow(late_id));
+    h.state.dispatch(Action::FocusWindow { id: h.unrelated_id });
     h.pump();
     late_role.set_modal();
     h.pump();
     assert!(h.state.core.is_window_stashed(late_id));
 
     h.state.dispatch(Action::FocusWindow { id: h.parent_id });
+    h.pump();
+    assert!(!h.state.core.is_window_stashed(late_id));
+    assert_eq!(h.state.core.focused_window(), Some(late_id));
+
+    late_role.unset_modal();
+    h.pump();
+    h.state.dispatch(Action::StashWindow(late_id));
+    h.pump();
+    assert_eq!(h.state.core.focused_window(), Some(h.parent_id));
+    late_role.set_modal();
+    h.pump();
+    assert!(!h.state.core.is_window_stashed(late_id));
+    assert_eq!(h.state.core.focused_window(), Some(late_id));
+}
+
+#[test]
+fn multi_output_ssd_modal_restore_keeps_group_on_parent_output() {
+    let mut h = ModalHarness::new("kylver-multi-output-ssd-modal-stash");
+    let out1 = h.state.primary_output().expect("out1").id;
+    let out2 = h.state.add_output(OutputSummary {
+        name: "HDMI-A-1".to_owned(),
+        x: 1600,
+        ..h.state.primary_output_info().expect("summary").clone()
+    });
+    h.state.dispatch(Action::SwitchWorkspaceOnOutput {
+        output: out2,
+        workspace: 2,
+    });
+    h.state.dispatch(Action::MoveWindowToOutput {
+        window: h.parent_id,
+        output: out2,
+    });
+    let parent_rect = Rect::new(1720.0, 100.0, 900.0, 620.0);
+    h.state.dispatch(Action::SetFloatingRect {
+        id: h.parent_id,
+        rect: parent_rect,
+    });
+    let parent_win = h.parent_win.clone();
+    let (late_id, _late_role) = h.make_pre_stashed_modal(&parent_win, Some(out2));
+
+    h.state.dispatch(Action::FocusWindow { id: h.unrelated_id });
+    h.pump();
+    settle(&mut h.state);
+    assert_eq!(h.state.core.focused_output(), out1);
+    assert_eq!(h.state.core.active_workspace_on(out1), 1);
+    assert_eq!(h.state.core.active_workspace_on(out2), 2);
+    assert!(h.state.core.is_window_stashed(late_id));
+
+    let crate::ssd_input::SsdPointerOutcome::HandledAction {
+        window_id,
+        action,
+        close_window,
+        ..
+    } = crate::ssd_input::route_ssd_button_press(
+        &h.state,
+        parent_rect.x + 12.0,
+        parent_rect.y + 12.0,
+        true,
+    )
+    else {
+        panic!("expected SSD modal redirect action on non-focused output");
+    };
+    assert_eq!(window_id, late_id);
+    assert!(!close_window);
+
+    h.state
+        .apply_ssd_chrome_action(window_id, close_window, action);
+    h.pump();
+    assert!(!h.state.core.is_window_stashed(late_id));
+    assert_eq!(h.state.core.focused_output(), out2);
+    assert_eq!(h.state.core.focused_window(), Some(late_id));
+    assert_eq!(
+        h.state.core.window(late_id).expect("late").workspace_key(),
+        kylver_core::WorkspaceKey::new(out2, 2)
+    );
+    assert_eq!(
+        h.state
+            .core
+            .window(h.parent_id)
+            .expect("parent")
+            .workspace_key(),
+        kylver_core::WorkspaceKey::new(out2, 2)
+    );
+    assert_eq!(h.state.core.active_workspace_on(out1), 1);
+    assert_eq!(h.state.core.active_workspace_on(out2), 2);
+}
+
+#[test]
+fn non_focus_window_activation_restores_pre_stashed_modal() {
+    let mut h = ModalHarness::new("kylver-non-focus-modal-stash-e2e");
+    let parent_win = h.parent_win.clone();
+    let (late_id, late_role) = h.make_pre_stashed_modal(&parent_win, None);
+
+    h.state.dispatch(Action::FocusWindow { id: h.unrelated_id });
+    h.pump();
+    assert!(h.state.core.is_window_stashed(late_id));
+    assert_eq!(h.state.core.focused_window(), Some(h.unrelated_id));
+
+    h.state.dispatch(Action::FocusNext);
+    h.pump();
+    assert!(!h.state.core.is_window_stashed(late_id));
+    assert_eq!(h.state.core.focused_window(), Some(late_id));
+
+    late_role.unset_modal();
+    h.pump();
+    h.state.dispatch(Action::StashWindow(late_id));
+    h.state.dispatch(Action::FocusWindow { id: h.unrelated_id });
+    h.pump();
+    late_role.set_modal();
+    h.pump();
+    assert!(h.state.core.is_window_stashed(late_id));
+    assert_eq!(h.state.core.focused_window(), Some(h.unrelated_id));
+
+    h.state
+        .dispatch(Action::WindowRemoved { id: h.unrelated_id });
     h.pump();
     assert!(!h.state.core.is_window_stashed(late_id));
     assert_eq!(h.state.core.focused_window(), Some(late_id));

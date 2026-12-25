@@ -301,6 +301,38 @@ impl KylverState {
         }
     }
 
+    fn modal_redirect_action(&mut self, parent_id: WindowId, modal_id: WindowId) -> Action {
+        if self.should_restore_stashed_modal(parent_id, modal_id) {
+            self.unstash_action_for_modal(modal_id)
+        } else {
+            Action::FocusWindow { id: modal_id }
+        }
+    }
+
+    pub(crate) fn apply_ssd_chrome_action(
+        &mut self,
+        window_id: WindowId,
+        close_window: bool,
+        action: Option<Action>,
+    ) {
+        if close_window {
+            let _ = self.close_window(window_id);
+            return;
+        }
+        let Some(act) = action else {
+            return;
+        };
+        let resolved = match act {
+            Action::UnstashWindow { id, .. }
+                if self.core.is_window_stashed(id) && self.modal_windows.contains(&id) =>
+            {
+                self.unstash_action_for_modal(id)
+            }
+            other => other,
+        };
+        self.dispatch(resolved);
+    }
+
     fn redirect_focus_action_to_modal(&mut self, action: &mut Action) {
         if self.core.is_locked() {
             return;
@@ -311,11 +343,7 @@ impl KylverState {
         let Some(modal_id) = self.topmost_modal_descendant(id) else {
             return;
         };
-        *action = if self.should_restore_stashed_modal(id, modal_id) {
-            self.unstash_action_for_modal(modal_id)
-        } else {
-            Action::FocusWindow { id: modal_id }
-        };
+        *action = self.modal_redirect_action(id, modal_id);
         self.record_visual_bell_pulse(Instant::now());
     }
 
@@ -517,9 +545,11 @@ impl KylverState {
             _ => Some(modal_id),
         };
         if let Some(target_modal) = resolved {
+            let parent_id = self.core.focused_window().unwrap_or(focused);
+            let redirect_action = self.modal_redirect_action(parent_id, target_modal);
             let modal_effects = kylver_core::reduce_with_layout(
                 &mut self.core,
-                Action::FocusWindow { id: target_modal },
+                redirect_action,
                 Some(&mut self.layout_registry),
             );
             self.execute_effects(modal_effects);
