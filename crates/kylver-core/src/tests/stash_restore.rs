@@ -343,3 +343,87 @@ fn stash_toggle_in_overview_uses_live_here_target_after_origin_output_removed() 
     assert_eq!(win.workspace, 1);
     assert_eq!(state.workspace_window_order_on(out_dp2, 1), vec![doc, term]);
 }
+
+fn three_outputs_origin_removed_on_highest_id()
+-> (CompositorState, OutputId, OutputId, WindowId, WindowId) {
+    let (mut state, out_dp2, _term, _peer, doc) = two_outputs_for_stash(2);
+    let out_hdmi = OutputId(3);
+    let _ = reduce(
+        &mut state,
+        Action::OutputAdded(make_output(
+            out_hdmi.0,
+            "HDMI-1",
+            Rect::new(3200.0, 0.0, 1920.0, 1080.0),
+            1,
+        )),
+    );
+    let _ = reduce(&mut state, Action::FocusOutput { id: out_hdmi });
+    let hdmi_term = state.allocate_window_id();
+    let _ = reduce(&mut state, Action::WindowAdded { id: hdmi_term });
+    let _ = reduce(&mut state, Action::SwitchWorkspace(3));
+    let _ = reduce(&mut state, Action::StashWindow(doc));
+    let _ = reduce(
+        &mut state,
+        Action::FocusOutput {
+            id: OutputId::DEFAULT,
+        },
+    );
+    let _ = reduce(&mut state, Action::OpenOverview);
+    let _ = reduce(&mut state, Action::OverviewSelectWindow(doc));
+    let _ = reduce(&mut state, Action::FocusOutput { id: out_hdmi });
+    let _ = reduce(
+        &mut state,
+        Action::OutputRemoved {
+            id: OutputId::DEFAULT,
+        },
+    );
+    (state, out_dp2, out_hdmi, doc, hdmi_term)
+}
+
+#[test]
+fn stash_here_target_matches_across_hud_toggle_and_enter_after_origin_removed() {
+    let (mut toggle_state, out_dp2, out_hdmi, doc, hdmi_term) =
+        three_outputs_origin_removed_on_highest_id();
+    assert!(toggle_state.is_overview_active());
+    assert_eq!(toggle_state.focused_output(), out_hdmi);
+    assert_plan_labels(
+        &toggle_state,
+        doc,
+        ("From DP-2 · WS 2", "Restore here · HDMI-1 · WS 1", None),
+    );
+    assert_eq!(
+        toggle_state
+            .stash_restore_plan(doc)
+            .and_then(|p| p.here_target_key),
+        Some(WorkspaceKey::new(out_hdmi, 1))
+    );
+    let _ = reduce(&mut toggle_state, Action::ToggleStashSelectedInOverview);
+    let toggled = toggle_state.window(doc).expect("restored via toggle");
+    assert!(!toggle_state.is_window_stashed(doc));
+    assert_eq!((toggled.output, toggled.workspace), (out_hdmi, 1));
+    assert_eq!(
+        toggle_state.workspace_window_order_on(out_hdmi, 1),
+        vec![doc, hdmi_term]
+    );
+    assert!(
+        !toggle_state
+            .workspace_window_order_on(out_dp2, 1)
+            .contains(&doc)
+    );
+
+    let (mut enter_state, out_dp2, out_hdmi, doc, hdmi_term) =
+        three_outputs_origin_removed_on_highest_id();
+    let _ = reduce(
+        &mut enter_state,
+        Action::CloseOverview {
+            mode: CloseOverviewMode::Confirm,
+        },
+    );
+    assert!(!enter_state.is_window_stashed(doc));
+    assert_focus_and_order(&enter_state, (out_hdmi, 1), doc, &[doc, hdmi_term]);
+    assert!(
+        !enter_state
+            .workspace_window_order_on(out_dp2, 1)
+            .contains(&doc)
+    );
+}

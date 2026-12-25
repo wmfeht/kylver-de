@@ -337,7 +337,7 @@ fn apply_unstash_focus(
     ctx.state.focused = Some(resolve_unstash_focus_target(ctx.state, id, target_key));
 }
 
-fn unstash_group_to_key(
+pub(crate) fn unstash_group_to_key(
     ctx: &mut ReduceCtx<'_, '_>,
     id: WindowId,
     target_key: WorkspaceKey,
@@ -368,20 +368,6 @@ fn unstash_group_to_key(
     }
     ctx.layout_dirty = true;
     true
-}
-
-pub(crate) fn unstash_window_to_origin_internal(
-    ctx: &mut ReduceCtx<'_, '_>,
-    id: WindowId,
-    focus_window: bool,
-) -> bool {
-    let Some(plan) = ctx.state.stash_restore_plan(id) else {
-        return false;
-    };
-    let Some(target_key) = plan.origin_target_key else {
-        return false;
-    };
-    unstash_group_to_key(ctx, id, target_key, focus_window)
 }
 
 pub(crate) fn unstash_window_internal(

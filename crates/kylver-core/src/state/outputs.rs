@@ -306,6 +306,19 @@ impl CompositorState {
             .unwrap_or_else(|| MonitorKey::ConnectorName(name.trim().to_owned()))
     }
 
+    pub(crate) fn resolve_live_independent_output(&self, preferred: OutputId) -> Option<OutputId> {
+        self.outputs
+            .get(&preferred)
+            .filter(|o| o.is_independent())
+            .or_else(|| {
+                self.outputs
+                    .get(&self.focused_output)
+                    .filter(|o| o.is_independent())
+            })
+            .or_else(|| self.outputs.values().find(|o| o.is_independent()))
+            .map(|o| o.id)
+    }
+
     fn resolve_here_target(&self) -> Option<(WorkspaceKey, Option<String>)> {
         let (out_id, ws) = if self.overview.active {
             (
@@ -315,8 +328,8 @@ impl CompositorState {
         } else {
             (self.focused_output, self.active_workspace.max(1))
         };
-        let out = self.outputs.get(&out_id).filter(|o| o.is_independent());
-        let resolved = out.or_else(|| self.outputs.values().find(|o| o.is_independent()))?;
+        let resolved_id = self.resolve_live_independent_output(out_id)?;
+        let resolved = self.outputs.get(&resolved_id)?;
         Some((
             WorkspaceKey::new(resolved.id, ws),
             Some(resolved.name.clone()),
