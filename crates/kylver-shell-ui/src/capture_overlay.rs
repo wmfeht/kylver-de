@@ -883,6 +883,7 @@ impl PanelDriver for CaptureOverlay {
     }
 
     fn on_pointer_button(&mut self, x: f32, y: f32, button: PointerButton, pressed: bool) {
+        let was_canvas_drag = self.canvas_drag_active;
         let mut route_to_toolbar = false;
         let _ = self.inner.cpu_runtime_mut().update_state(|state, _tx| {
             if !self.canvas_drag_active && state.is_over_toolbar(x, y) {
@@ -905,6 +906,9 @@ impl PanelDriver for CaptureOverlay {
             self.inner
                 .cpu_runtime_mut()
                 .inspect_state(|state| state.drain_actions(&disp));
+            if was_canvas_drag && !self.canvas_drag_active {
+                self.inner.on_pointer_move(x, y);
+            }
         }
     }
 
@@ -1635,14 +1639,18 @@ mod tests {
         assert_eq!(runtime_cursor(&overlay), rune::Cursor::ResizeNwse);
         overlay.on_pointer_button(180.0, 160.0, PointerButton::Primary, false);
         step_overlay(&mut overlay);
+        assert_eq!(runtime_cursor(&overlay), rune::Cursor::ResizeNwse);
 
-        // Active interior move holds the grabbing cursor.
+        // Active interior move holds the grabbing cursor and keeps Move after release
+        // even when the pre-drag coordinate is outside the moved selection.
         overlay.on_pointer_move(240.0, 195.0);
         overlay.on_pointer_button(240.0, 195.0, PointerButton::Primary, true);
-        overlay.on_pointer_move(260.0, 205.0);
+        overlay.on_pointer_move(400.0, 355.0);
         step_overlay(&mut overlay);
         assert_eq!(runtime_cursor(&overlay), rune::Cursor::Grabbing);
-        overlay.on_pointer_button(260.0, 205.0, PointerButton::Primary, false);
+        overlay.on_pointer_button(400.0, 355.0, PointerButton::Primary, false);
+        step_overlay(&mut overlay);
+        assert_eq!(runtime_cursor(&overlay), rune::Cursor::Move);
     }
 
     #[test]
