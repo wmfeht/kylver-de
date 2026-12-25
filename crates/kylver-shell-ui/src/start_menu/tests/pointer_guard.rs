@@ -201,6 +201,16 @@ impl PaneCase {
     }
 }
 
+const POST_SCROLL_DELTA: f32 = -136.0;
+const SCROLL_BACK_DELTA: f32 = 200.0;
+
+fn settle_scroll(menu: &mut MenuPanel, at: (f32, f32), delta_y: f32) {
+    menu.panel.on_pointer_scroll(at.0, at.1, 0.0, delta_y);
+    menu.frame(FRAME);
+    menu.panel.cpu_runtime_mut().runtime_mut().settle_all();
+    menu.frame(FRAME);
+}
+
 fn prepare_jittered_pane(
     pane: PaneCase,
     scale: f32,
@@ -222,16 +232,13 @@ fn prepare_jittered_pane(
         pane.assert_single_selected(menu.state(), 1);
     }
 
-    // Scroll content under the resting pointer, then emit stationary and 1px jitter.
+    // Scroll content well past row 1 under the resting pointer, then emit stationary and 1px jitter.
     assert!(
         pane.scrollbar(menu.state()).overflows(),
         "{pane:?} @ {scale}x must overflow so scroll test is meaningful"
     );
     let scroll_before = pane.scrollbar(menu.state()).pos().offset[1];
-    menu.panel.on_pointer_scroll(row0.0, row0.1, 0.0, -40.0);
-    menu.frame(FRAME);
-    menu.panel.cpu_runtime_mut().runtime_mut().settle_all();
-    menu.frame(FRAME);
+    settle_scroll(&mut menu, row0, POST_SCROLL_DELTA);
     assert!(
         pane.scrollbar(menu.state()).pos().offset[1] > scroll_before,
         "{pane:?} @ {scale}x scroll offset must advance"
@@ -250,9 +257,17 @@ fn verify_pane_at_scale(pane: PaneCase, scale: f32) {
     menu.press(Key::Enter);
     assert_eq!(menu.actions(), second_action, "{pane:?} @ {scale}x Enter");
 
-    let (mut menu, row0, first_action, _) = prepare_jittered_pane(pane, scale);
-    menu.panel.on_pointer_scroll(row0.0, row0.1, 0.0, 40.0);
+    let (mut menu, row0, _, _) = prepare_jittered_pane(pane, scale);
+    // Confirm the scrolled resting coordinate hovers past row 1 so the guard check isn't vacuous.
+    menu.panel.on_pointer_move(row0.0 + 12.0, row0.1);
     menu.frame(FRAME);
+    assert!(
+        pane.selected_index(menu.state()) > 1,
+        "{pane:?} @ {scale}x post-scroll deliberate move must land past row 1"
+    );
+
+    let (mut menu, row0, first_action, _) = prepare_jittered_pane(pane, scale);
+    settle_scroll(&mut menu, row0, SCROLL_BACK_DELTA);
     // Deliberate movement switches back to pointer selection.
     menu.panel.on_pointer_move(row0.0 + 12.0, row0.1);
     menu.frame(FRAME);
@@ -265,8 +280,7 @@ fn verify_pane_at_scale(pane: PaneCase, scale: f32) {
     );
 
     let (mut menu, row0, first_action, _) = prepare_jittered_pane(pane, scale);
-    menu.panel.on_pointer_scroll(row0.0, row0.1, 0.0, 40.0);
-    menu.frame(FRAME);
+    settle_scroll(&mut menu, row0, SCROLL_BACK_DELTA);
     menu.click_at(row0, FRAME);
     assert_eq!(menu.actions(), first_action, "{pane:?} @ {scale}x click");
 }
@@ -512,4 +526,52 @@ fn clicking_browse_subfolder_guards_first_item_from_jitter() {
 
     menu.press(Key::Enter);
     assert_eq!(menu.actions(), action_for_kind(&first_row.action_kind));
+}
+
+#[test]
+fn opening_builtin_browse_route_from_home_guards_resting_pointer() {
+    let mut menu = menu_at_scale(1.5);
+    let home_row0 = menu.center(&tree_row_key(&menu.state().tree_rows[0].item_id));
+    menu.panel.on_pointer_move(home_row0.0, home_row0.1);
+    menu.frame(FRAME);
+
+    // Navigate via `open_route` while visible (same path as `All apps`, Home tree Enter, IPC).
+    menu.update(|state| state.open_route("apps", None));
+    menu.frame(FRAME);
+    assert!(matches!(menu.state().mode, ViewMode::Browse { .. }));
+    let first_action = action_for_kind(&menu.state().browse_rows[0].action_kind);
+
+    for x in [home_row0.0, home_row0.0 + 1.0] {
+        menu.panel.on_pointer_move(x, home_row0.1);
+        menu.frame(FRAME);
+        PaneCase::Browse.assert_single_selected(menu.state(), 0);
+    }
+    menu.press(Key::Enter);
+    assert_eq!(menu.actions(), first_action);
+
+    // Also test a resting pointer coordinate that overlaps a non-zero Browse row.
+    let mut menu = menu_at_scale(1.5);
+    let rest_idx = 3.min(menu.state().tree_rows.len() - 1);
+    let rest_pos = menu.center(&tree_row_key(&menu.state().tree_rows[rest_idx].item_id));
+    menu.panel.on_pointer_move(rest_pos.0, rest_pos.1);
+    menu.frame(FRAME);
+    menu.update(|state| state.open_route("apps", None));
+    menu.frame(FRAME);
+    let first_action = action_for_kind(&menu.state().browse_rows[0].action_kind);
+
+    for x in [rest_pos.0, rest_pos.0 + 1.0] {
+        menu.panel.on_pointer_move(x, rest_pos.1);
+        menu.frame(FRAME);
+        PaneCase::Browse.assert_single_selected(menu.state(), 0);
+    }
+    menu.press(Key::Enter);
+    assert_eq!(menu.actions(), first_action);
+
+    // Confirm a deliberate move at `rest_pos` hits a non-zero row so the guard isn't vacuous.
+    menu.panel.on_pointer_move(rest_pos.0 + 12.0, rest_pos.1);
+    menu.frame(FRAME);
+    assert!(
+        menu.state().browse_selected > 0,
+        "resting coordinate must overlap a non-zero Browse row"
+    );
 }

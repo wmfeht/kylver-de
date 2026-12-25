@@ -111,7 +111,11 @@ impl StartMenuState {
         self.clear_status_hint();
         self.clear_all_selection_missing();
         self.context_menu = None;
-        self.reset_pointer_tracking();
+        if self.visible {
+            self.keyboard_selection = self.last_pointer_pos.is_some();
+        } else {
+            self.reset_pointer_tracking();
+        }
         self.release_scrollbars();
         self.home_focus = HomeFocus::Menu;
         self.tree_selected = 0;
