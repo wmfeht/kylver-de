@@ -86,8 +86,10 @@ impl StartMenuState {
                     self.complete_command_runner(Some(tx));
                 }
             }
-            Pane::Menu if !self.pinned_tiles.is_empty() => self.home_focus = HomeFocus::Pinned,
-            Pane::Menu | Pane::Pinned => self.home_focus = HomeFocus::Menu,
+            Pane::Menu if !self.pinned_tiles.is_empty() => {
+                self.switch_home_focus(HomeFocus::Pinned, Some(tx));
+            }
+            Pane::Menu | Pane::Pinned => self.switch_home_focus(HomeFocus::Menu, Some(tx)),
             Pane::Search | Pane::Browse => self.step_selection(delta, Some(tx)),
         }
     }
@@ -152,7 +154,7 @@ impl StartMenuState {
         if can_enter {
             self.activate_tree_row(self.tree_selected, Some(tx));
         } else if !self.pinned_tiles.is_empty() {
-            self.home_focus = HomeFocus::Pinned;
+            self.switch_home_focus(HomeFocus::Pinned, Some(tx));
         } else {
             return false;
         }
@@ -176,7 +178,7 @@ impl StartMenuState {
             return self.navigate_back(Some(tx));
         }
         if self.pinned_selected.is_multiple_of(self.pinned_cols()) {
-            self.home_focus = HomeFocus::Menu;
+            self.switch_home_focus(HomeFocus::Menu, Some(tx));
         } else {
             self.pinned_selected -= 1;
             self.scroll_pin_selection(tx);

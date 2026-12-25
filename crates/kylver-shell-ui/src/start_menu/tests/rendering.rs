@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 mod appearance;
+mod compact;
 mod footer;
 mod layout;
 mod shortcuts;

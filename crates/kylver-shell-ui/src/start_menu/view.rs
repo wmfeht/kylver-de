@@ -15,9 +15,11 @@ use rune_kit::{TableStyle, TooltipAppearance, TooltipStyle, root};
 
 use crate::luau_renderer::parse_hex_color;
 use crate::start_menu::state::{
-    StartMenuState, ViewMode, monogram_for, panel_size, theme_swatch_key,
+    OMACAST_HEIGHT, StartMenuState, ViewMode, effective_panel_width, is_compact_width,
+    monogram_for, theme_swatch_key,
 };
 
+mod compact;
 mod context;
 mod footer;
 mod header;
@@ -25,6 +27,7 @@ mod lists;
 mod pinned;
 mod tree;
 
+use compact::compact_home_body;
 use context::attach_context_menu;
 #[cfg(test)]
 pub(crate) use footer::{
@@ -103,17 +106,19 @@ pub(crate) fn omacast_footer_fill(look: &KylverLook) -> Color {
 pub fn view(state: &StartMenuState, cx: &mut Cx<StartMenuState>) -> El {
     state.mark_frame_rendered();
     let look = &state.look;
+    let viewport_w = state.viewport_width();
+    let compact = is_compact_width(viewport_w);
     cx.help_look(startmenu_help_look(look));
-    let body = menu_body(state, look, RenderMode::Interactive);
+    let body = menu_body(state, look, RenderMode::Interactive, compact);
 
-    let frame = PanelFrame::new(look);
+    let frame = PanelFrame::new(look, viewport_w);
     let panel = frame
         .panel()
-        .child(header_bar(state, look, RenderMode::Interactive))
+        .child(header_bar(state, look, RenderMode::Interactive, compact))
         .child(hairline(look.border_subtle))
         .child(body)
         .child(hairline(look.border_subtle))
-        .child(footer_bar(state, look));
+        .child(footer_bar(state, look, compact));
 
     let panel = frame
         .finish(panel, look)
@@ -147,10 +152,12 @@ pub fn component_view(
         &state.look
     };
     cx.help_look(startmenu_help_look(look));
-    let frame = PanelFrame::new(look);
-    let header = header_bar(state, look, RenderMode::Component);
-    let body = menu_body(state, look, RenderMode::Component);
-    let footer = component_footer_bar(state, look);
+    let viewport_w = ctx.logical_size.0;
+    let compact = is_compact_width(viewport_w);
+    let frame = PanelFrame::new(look, viewport_w);
+    let header = header_bar(state, look, RenderMode::Component, compact);
+    let body = menu_body(state, look, RenderMode::Component, compact);
+    let footer = component_footer_bar(state, look, compact);
     let panel = frame
         .panel()
         .child(header)
@@ -201,9 +208,10 @@ struct PanelFrame {
 }
 
 impl PanelFrame {
-    fn new(look: &KylverLook) -> Self {
+    fn new(look: &KylverLook, viewport_w: f32) -> Self {
         let kit = &look.kit;
-        let (panel_w, panel_h) = panel_size();
+        let panel_w = effective_panel_width(viewport_w);
+        let panel_h = OMACAST_HEIGHT;
         let panel_radius = look.panel_corner_radius(radius_px(look, PANEL_RADIUS_BASE));
         let card_fill = look.transparency.panel_fill(look.bg_overlay);
         let border_color = look
@@ -227,6 +235,7 @@ impl PanelFrame {
             // The stage reserves the bar inset; let the body absorb any shortfall.
             .h(self.size.1)
             .shrink()
+            .min_w(0.0)
             .min_h(0.0)
             .radius(self.radius)
             .fill(self.fill)
@@ -301,13 +310,14 @@ fn content_viewport(key: &'static str, content: El) -> El {
         .child(content)
 }
 
-fn menu_body(state: &StartMenuState, look: &KylverLook, mode: RenderMode) -> El {
+fn menu_body(state: &StartMenuState, look: &KylverLook, mode: RenderMode, compact: bool) -> El {
     let lists = Lists { state, look, mode };
     if state.is_searching() {
         return lists.search();
     }
     match &state.mode {
         ViewMode::Browse { breadcrumbs, .. } => lists.browse(breadcrumbs),
+        ViewMode::Home if compact => compact_home_body(state, look, mode),
         ViewMode::Home => home_body(state, look, mode),
     }
 }
@@ -318,10 +328,11 @@ fn home_body(state: &StartMenuState, look: &KylverLook, mode: RenderMode) -> El 
         .w_full()
         .grow(1.0)
         .shrink()
+        .min_w(0.0)
         .min_h(0.0)
-        .child(menu_column(state, look, mode))
+        .child(menu_column(state, look, mode, false))
         .child(v_hairline(look.border_subtle))
-        .child(pinned_column(state, look, mode))
+        .child(pinned_column(state, look, mode, false))
 }
 
 // Reserve the same line for both columns, independent of the All apps button's padding.

@@ -18,30 +18,44 @@ use crate::start_menu::state::{
 
 const OMACAST_MENU_COL_WIDTH: f32 = 391.0;
 
-pub(super) fn menu_column(state: &StartMenuState, look: &KylverLook, mode: RenderMode) -> El {
-    let col_header = if mode == RenderMode::Interactive && state.is_in_subfolder() {
-        folder_header(state, look)
-    } else {
-        menu_header(look, mode)
-    };
+pub(super) fn menu_column(
+    state: &StartMenuState,
+    look: &KylverLook,
+    mode: RenderMode,
+    compact: bool,
+) -> El {
     let list_col = menu_rows(state, look, mode);
     let scrolled = match mode {
         RenderMode::Interactive => menu_viewport(state, look, list_col),
         RenderMode::Component => content_viewport(MENU_VIEWPORT_KEY, list_col),
     };
 
-    col()
-        .key("startmenu-menu-col")
+    let column = col().key("startmenu-menu-col").h_full();
+    if compact {
+        return column
+            .w_full()
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .min_h(0.0)
+            .child(scrolled);
+    }
+
+    let col_header = if mode == RenderMode::Interactive && state.is_in_subfolder() {
+        folder_header(state, look)
+    } else {
+        menu_header(look, mode)
+    };
+    column
         .w(OMACAST_MENU_COL_WIDTH)
-        .h_full()
         .child(col_header)
         .child(scrolled)
 }
 
-fn folder_header(state: &StartMenuState, look: &KylverLook) -> El {
+pub(super) fn folder_back_button(state: &StartMenuState, look: &KylverLook) -> El {
     let kit = &look.kit;
     let title = state.menu_folder_title();
-    let back_btn = row()
+    row()
         .key("startmenu-menu-back")
         .role("button")
         .label(format!("Back from {title}"))
@@ -64,7 +78,12 @@ fn folder_header(state: &StartMenuState, look: &KylverLook) -> El {
                 .color(kit.c.text_base)
                 .truncate()
                 .min_w(0.0),
-        );
+        )
+}
+
+fn folder_header(state: &StartMenuState, look: &KylverLook) -> El {
+    let kit = &look.kit;
+    let back_btn = folder_back_button(state, look);
 
     let count = state.tree_rows.len();
     let count_label = if count == 1 {
@@ -86,7 +105,7 @@ fn folder_header(state: &StartMenuState, look: &KylverLook) -> El {
         )
 }
 
-fn menu_header(look: &KylverLook, mode: RenderMode) -> El {
+pub(super) fn all_apps_button(look: &KylverLook, mode: RenderMode) -> El {
     let kit = &look.kit;
     let all_apps_btn = row()
         .key("startmenu-all-apps-btn")
@@ -106,14 +125,17 @@ fn menu_header(look: &KylverLook, mode: RenderMode) -> El {
             .on_press(|s: &mut StartMenuState, tx: &mut Tx| s.open_all_apps(Some(tx))),
         RenderMode::Component => all_apps_btn,
     };
-    let all_apps_btn = all_apps_btn
+    all_apps_btn
         .child(
             text("All apps")
                 .font(scaled_font(look, kit.ty.small_medium))
                 .color(kit.c.text_base),
         )
-        .child(look.icon_el(IconName::ChevronRight, 12.0, kit.c.icon_muted));
+        .child(look.icon_el(IconName::ChevronRight, 12.0, kit.c.icon_muted))
+}
 
+fn menu_header(look: &KylverLook, mode: RenderMode) -> El {
+    let kit = &look.kit;
     super::column_header(look)
         .px(16.0)
         .child(
@@ -123,7 +145,7 @@ fn menu_header(look: &KylverLook, mode: RenderMode) -> El {
                 .color(kit.c.text_weak),
         )
         .child(spacer())
-        .child(all_apps_btn)
+        .child(all_apps_button(look, mode))
 }
 
 fn menu_rows(state: &StartMenuState, look: &KylverLook, mode: RenderMode) -> El {

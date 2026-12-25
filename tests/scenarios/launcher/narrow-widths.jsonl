@@ -1,0 +1,8 @@
+{"version":1,"scenario":"narrow-widths","host":"offline","fixture":"rich","view":{"kind":"launcher"},"variants":[{"id":"640x480","size":[640,480],"launcher_pins":"list"},{"id":"800x600","size":[800,600],"launcher_pins":"list"},{"id":"960x600","size":[960,600],"launcher_pins":"list"},{"id":"1280x720","size":[1280,720],"launcher_pins":"list"}]}
+{"expect":{"focus":{"key":"startmenu-query","window_focused":true,"exclusive":true}},"message":"launcher starts with exclusive query focus"}
+{"key":{"text":"fjord"}}
+{"expect":{"launcher":{"rows":5,"selected_index":0,"selected_window":102,"hit_targets_valid":true}},"message":"search result hit targets stay within usable bounds"}
+{"key":{"key":"Down"}}
+{"expect":{"launcher":{"rows":5,"selected_index":1,"selected_window":103,"selection_preserved":true,"hit_targets_valid":true}},"message":"keyboard navigation keeps selection and hit targets contained"}
+{"key":{"key":"Enter"}}
+{"expect":{"launcher":{"focused_window":103,"focus_emitted_selected":true}},"message":"confirming focuses the navigated window"}

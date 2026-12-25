@@ -57,6 +57,8 @@ pub const START_MENU_SLICES: &[ServiceSlice] = &[
 pub const OMACAST_WIDTH: f32 = 960.0;
 /// Logical height of the centered Omacast launcher panel.
 pub const OMACAST_HEIGHT: f32 = 600.0;
+/// Minimum logical panel width required to show the two-column Home layout.
+pub const COMPACT_WIDTH_THRESHOLD: f32 = OMACAST_WIDTH;
 
 /// Stable Rune element key for the search query input field.
 pub const QUERY_FIELD_KEY: &str = "startmenu-query";
@@ -81,6 +83,20 @@ pub const PAGE_STEP: isize = 6;
 #[must_use]
 pub const fn panel_size() -> (f32, f32) {
     (OMACAST_WIDTH, OMACAST_HEIGHT)
+}
+
+#[must_use]
+pub fn effective_panel_width(viewport_w: f32) -> f32 {
+    if viewport_w.is_finite() && viewport_w > 0.0 {
+        OMACAST_WIDTH.min(viewport_w)
+    } else {
+        OMACAST_WIDTH
+    }
+}
+
+#[must_use]
+pub fn is_compact_width(viewport_w: f32) -> bool {
+    effective_panel_width(viewport_w) < COMPACT_WIDTH_THRESHOLD
 }
 
 /// Active Start Menu body mode when the search query is empty.
@@ -333,6 +349,7 @@ pub struct StartMenuState {
     pub config: LauncherConfig,
     /// Automatically computed top inset derived from a top-docked status bar (`0.0` otherwise).
     pub bar_top_inset: f32,
+    viewport_size: Option<(f32, f32)>,
     /// Whether the Start Menu panel is currently visible.
     pub visible: bool,
 
@@ -422,6 +439,7 @@ impl StartMenuState {
             provider_registry: ProviderRegistry::default_built_in(),
             config: config.normalized(),
             bar_top_inset: 0.0,
+            viewport_size: None,
             visible: false,
             mode: ViewMode::Home,
             home_focus: HomeFocus::Menu,
@@ -458,6 +476,28 @@ impl StartMenuState {
         };
         state.rebuild_all();
         state
+    }
+
+    pub fn set_viewport(&mut self, logical_size: (f32, f32)) -> bool {
+        let valid = |v: f32| v.is_finite() && v >= 1.0;
+        if !valid(logical_size.0) || !valid(logical_size.1) {
+            return false;
+        }
+        if self.viewport_size == Some(logical_size) {
+            return false;
+        }
+        self.viewport_size = Some(logical_size);
+        true
+    }
+
+    #[must_use]
+    pub fn viewport_width(&self) -> f32 {
+        self.viewport_size.map_or(OMACAST_WIDTH, |(w, _)| w)
+    }
+
+    #[must_use]
+    pub fn is_compact(&self) -> bool {
+        is_compact_width(self.viewport_width())
     }
 
     /// Returns the dynamic [`KeyboardMode`] policy: [`KeyboardMode::Exclusive`] while visible and
