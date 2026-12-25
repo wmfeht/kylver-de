@@ -29,32 +29,14 @@ impl StartMenuState {
         std::mem::take(&mut self.pending_actions)
     }
 
-    /// Triggers a session/power action by [`PowerActionKind`], routing destructive actions
-    /// (`Logout`, `Suspend`, `Reboot`, `Shutdown`) through the unified confirmation prompt when
-    /// `self.config.confirm_power_actions` is enabled and executing `Lock` immediately.
     pub fn trigger_power_action(&mut self, action: PowerActionKind, tx: Option<&mut Tx>) {
-        self.trigger_power_action_with_confirm(action, false, tx);
-    }
-
-    /// Triggers a session/power action by [`PowerActionKind`] with explicit confirmation bypass
-    /// control (`skip_confirm = true` for `Lock`, `Shift+Enter`, `Shift`-click, or when
-    /// `self.config.confirm_power_actions == false`).
-    ///
-    /// Dismisses the launcher first and emits [`ShellAction::RequestSessionAction`].
-    pub fn trigger_power_action_with_confirm(
-        &mut self,
-        action: PowerActionKind,
-        skip_confirm: bool,
-        tx: Option<&mut Tx>,
-    ) {
         let session_action = session_power_action_for(action);
-        let effective_skip_confirm = skip_confirm
-            || !self.config.confirm_power_actions
-            || matches!(action, PowerActionKind::Lock);
+        let skip_confirm =
+            !self.confirm_power_actions_enabled() || matches!(action, PowerActionKind::Lock);
         self.dismiss(tx);
         self.queue_action(ShellAction::RequestSessionAction {
             action: session_action,
-            skip_confirm: effective_skip_confirm,
+            skip_confirm,
         });
     }
 
@@ -97,7 +79,7 @@ impl StartMenuState {
                 self.dispatch_and_dismiss(ShellAction::OpenSettings(page), tx);
             }
             LauncherActionKind::PowerAction { action } => {
-                self.trigger_power_action_with_confirm(action, shift_held, tx);
+                self.trigger_power_action(action, tx);
             }
             LauncherActionKind::Submenu { target } => self.open_route(&target, tx),
             LauncherActionKind::BuiltInRoute { route } => self.open_route(route.as_str(), tx),

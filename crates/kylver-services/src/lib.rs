@@ -74,11 +74,12 @@ pub use config::{
     MAX_LAUNCHER_BACKDROP_DIM, MAX_LAUNCHER_TOP_INSET_PX, MAX_POWER_CHARGE_LIMIT_PCT,
     MAX_RECENT_LIMIT, MAX_SCROLLBAR_HOVER_WIDTH, MAX_WORKSPACE_COUNT, MIN_BAR_HEIGHT_SCALE,
     MIN_IDLE_DIM_PERCENT, MIN_POWER_CHARGE_LIMIT_PCT, MIN_SCROLLBAR_HOVER_WIDTH,
-    MIN_WORKSPACE_COUNT, PowerButtonAction, PowerPolicyConfig, PowerTriggerAction,
-    SYSTEM_SHELL_CONFIG_PATH, ScrollbarsConfig, ShellConfig, SystemBellMode,
-    WorkspaceSwitchingMode, clamp_workspace_count, default_shell_config_path,
-    is_bar_widget_mounted, kylver_cache_dir, kylver_config_dir, kylver_state_dir,
-    merge_toml_tables, shell_config_layers_for_env,
+    MIN_WORKSPACE_COUNT, POWER_CONFIRM_EXTENSION_IDS, POWER_CONFIRM_SETTING_KEY, PowerButtonAction,
+    PowerConfirmPolicy, PowerPolicyConfig, PowerTriggerAction, SYSTEM_SHELL_CONFIG_PATH,
+    ScrollbarsConfig, ShellConfig, SystemBellMode, WorkspaceSwitchingMode, clamp_workspace_count,
+    default_shell_config_path, is_bar_widget_mounted, kylver_cache_dir, kylver_config_dir,
+    kylver_state_dir, merge_toml_tables, power_confirm_extension_overrides,
+    shell_config_layers_for_env,
 };
 pub use editor::{
     EditorTarget, OpenEditorOutcome, ResolvedEditor, detect_editor_display_name, open_in_editor,

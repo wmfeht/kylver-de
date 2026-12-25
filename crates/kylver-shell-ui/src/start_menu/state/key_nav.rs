@@ -69,7 +69,7 @@ impl StartMenuState {
             Key::PageUp => self.step_selection(-PAGE_STEP, Some(tx)),
             Key::Enter => {
                 if !tx.key_repeat() {
-                    self.activate_selected_with_confirm(ev.mods.shift, Some(tx));
+                    self.activate_selected_with_shift(ev.mods.shift, Some(tx));
                 }
             }
             _ if self.query.text.is_empty() => return self.handle_empty_query_key(&ev.key, tx),

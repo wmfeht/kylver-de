@@ -216,6 +216,10 @@ impl ShellComponent for StartMenu {
         self.state.on_hide();
     }
 
+    fn on_context(&mut self, ctx: &SurfaceContext) {
+        let _ = self.state.apply_context(ctx);
+    }
+
     fn on_key(
         &mut self,
         ctx: &SurfaceContext,

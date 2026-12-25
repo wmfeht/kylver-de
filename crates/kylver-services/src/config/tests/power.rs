@@ -372,3 +372,62 @@ system_bell_mode = "both"
     );
     assert_eq!(high_clamped.audio.system_bell_mode, SystemBellMode::Both);
 }
+
+#[test]
+fn power_confirm_policy_resolves_conflicts_and_set_clears_extension_overrides() {
+    let mut cfg = ShellConfig::default();
+    let default_policy = cfg.power_confirm_policy();
+    assert!(default_policy.enabled);
+    assert!(default_policy.launcher_enabled);
+    assert!(!default_policy.has_conflict);
+    assert!(default_policy.conflicting_extensions().is_empty());
+
+    assert!(cfg.extensions.set_extension_setting(
+        "kylver.menu-dialog",
+        POWER_CONFIRM_SETTING_KEY,
+        serde_json::json!(false),
+    ));
+    let conflict_ext_off = cfg.power_confirm_policy();
+    assert!(conflict_ext_off.enabled);
+    assert!(conflict_ext_off.has_conflict);
+    assert_eq!(
+        conflict_ext_off.conflicting_extensions(),
+        vec![("kylver.menu-dialog", false)]
+    );
+
+    cfg.launcher.confirm_power_actions = false;
+    assert!(cfg.extensions.set_extension_setting(
+        "kylver.menu-dialog",
+        POWER_CONFIRM_SETTING_KEY,
+        serde_json::json!(false),
+    ));
+    let agreed_off = cfg.power_confirm_policy();
+    assert!(!agreed_off.enabled);
+    assert!(!agreed_off.has_conflict);
+
+    assert!(cfg.extensions.set_extension_setting(
+        "kylver.power",
+        POWER_CONFIRM_SETTING_KEY,
+        serde_json::json!(true),
+    ));
+    let conflict_ext_on = cfg.power_confirm_policy();
+    assert!(conflict_ext_on.enabled);
+    assert!(conflict_ext_on.has_conflict);
+    assert_eq!(
+        conflict_ext_on.conflicting_extensions(),
+        vec![("kylver.power", true)]
+    );
+
+    cfg.set_confirm_power_actions(false);
+    let resolved_off = cfg.power_confirm_policy();
+    assert!(!resolved_off.enabled);
+    assert!(!resolved_off.launcher_enabled);
+    assert!(!resolved_off.has_conflict);
+    assert!(resolved_off.extension_overrides.is_empty());
+
+    cfg.set_confirm_power_actions(true);
+    let resolved_on = cfg.power_confirm_policy();
+    assert!(resolved_on.enabled);
+    assert!(resolved_on.launcher_enabled);
+    assert!(!resolved_on.has_conflict);
+}

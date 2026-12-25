@@ -132,8 +132,8 @@ fn launch_action(launch_id: String, open_label: &'static str) -> KitMenuItem {
         .key("ctx-launch")
         .icon(icons::icon(IconName::ChevronRight))
         .on_select_tx(move |s: &mut StartMenuState, tx: &mut Tx| {
-            let skip_confirm = tx.mods().shift;
+            let shift_held = tx.mods().shift;
             s.close_context_menu();
-            s.activate_item_by_id_with_confirm(&launch_id, skip_confirm, Some(tx));
+            s.activate_item_by_id_with_shift(&launch_id, shift_held, Some(tx));
         })
 }

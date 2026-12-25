@@ -9,39 +9,33 @@ use super::selection::Pane;
 use super::{QUERY_FIELD_KEY, RELOAD_THEME_ITEM_ID, StartMenuState, TreeRow, TreeRowKind};
 
 impl StartMenuState {
-    /// Activates the currently selected item in Search, Home, or Browse mode.
     pub fn activate_selected(&mut self, tx: Option<&mut Tx>) {
-        self.activate_selected_with_confirm(false, tx);
+        self.activate_selected_with_shift(false, tx);
     }
 
-    /// Activates the currently selected item in Search, Home, or Browse mode, forwarding
-    /// `skip_confirm` (`true` for `Shift+Enter`) to any triggered session/power action.
-    pub fn activate_selected_with_confirm(&mut self, skip_confirm: bool, tx: Option<&mut Tx>) {
+    pub fn activate_selected_with_shift(&mut self, shift_held: bool, tx: Option<&mut Tx>) {
         match self.active_pane() {
             Pane::Search => {
-                self.activate_search_index_with_confirm(self.search_selected, skip_confirm, tx)
+                self.activate_search_index_with_shift(self.search_selected, shift_held, tx)
             }
             Pane::Browse => {
-                self.activate_browse_index_with_confirm(self.browse_selected, skip_confirm, tx)
+                self.activate_browse_index_with_shift(self.browse_selected, shift_held, tx)
             }
-            Pane::Menu => self.activate_tree_row_with_confirm(self.tree_selected, skip_confirm, tx),
+            Pane::Menu => self.activate_tree_row_with_shift(self.tree_selected, shift_held, tx),
             Pane::Pinned => {
-                self.activate_pinned_tile_with_confirm(self.pinned_selected, skip_confirm, tx)
+                self.activate_pinned_tile_with_shift(self.pinned_selected, shift_held, tx)
             }
         }
     }
 
-    /// Activates a row in the Home left-column menu tree.
     pub fn activate_tree_row(&mut self, idx: usize, tx: Option<&mut Tx>) {
-        self.activate_tree_row_with_confirm(idx, false, tx);
+        self.activate_tree_row_with_shift(idx, false, tx);
     }
 
-    /// Activates a row in the Home left-column menu tree, forwarding `skip_confirm` to any
-    /// triggered session/power action.
-    pub fn activate_tree_row_with_confirm(
+    pub fn activate_tree_row_with_shift(
         &mut self,
         idx: usize,
-        skip_confirm: bool,
+        shift_held: bool,
         tx: Option<&mut Tx>,
     ) {
         let Some(row) = self.tree_rows.get(idx).cloned() else {
@@ -59,7 +53,7 @@ impl StartMenuState {
             }
             TreeRowKind::Menu if row.item_id == RELOAD_THEME_ITEM_ID => self.trigger_reload_theme(),
             TreeRowKind::Menu if row.is_folder => self.open_tree_folder(&row, tx),
-            TreeRowKind::Menu => self.execute_launcher_action(row.action_kind, skip_confirm, tx),
+            TreeRowKind::Menu => self.execute_launcher_action(row.action_kind, shift_held, tx),
         }
     }
 
@@ -75,36 +69,30 @@ impl StartMenuState {
         }
     }
 
-    /// Activates the pinned quick-launch tile at `idx` (`0..=8` correspond to `Ctrl+1..9`).
     pub fn activate_pinned_tile(&mut self, idx: usize, tx: Option<&mut Tx>) {
-        self.activate_pinned_tile_with_confirm(idx, false, tx);
+        self.activate_pinned_tile_with_shift(idx, false, tx);
     }
 
-    /// Activates the pinned quick-launch tile at `idx`, forwarding `skip_confirm` to any
-    /// triggered session/power action.
-    pub fn activate_pinned_tile_with_confirm(
+    pub fn activate_pinned_tile_with_shift(
         &mut self,
         idx: usize,
-        skip_confirm: bool,
+        shift_held: bool,
         tx: Option<&mut Tx>,
     ) {
         if let Some(tile) = self.pinned_tiles.get(idx) {
             let item_id = tile.item_id.clone();
-            self.activate_item_by_id_with_confirm(&item_id, skip_confirm, tx);
+            self.activate_item_by_id_with_shift(&item_id, shift_held, tx);
         }
     }
 
-    /// Activates any item in [`kylver_services::launcher::MenuTree`] by its `item_id`.
     pub fn activate_item_by_id(&mut self, item_id: &str, tx: Option<&mut Tx>) {
-        self.activate_item_by_id_with_confirm(item_id, false, tx);
+        self.activate_item_by_id_with_shift(item_id, false, tx);
     }
 
-    /// Activates any item in [`kylver_services::launcher::MenuTree`] by its `item_id`, forwarding `skip_confirm` to any
-    /// triggered session/power action.
-    pub fn activate_item_by_id_with_confirm(
+    pub fn activate_item_by_id_with_shift(
         &mut self,
         item_id: &str,
-        skip_confirm: bool,
+        shift_held: bool,
         tx: Option<&mut Tx>,
     ) {
         self.context_menu = None;
@@ -123,48 +111,42 @@ impl StartMenuState {
         if entry.id == RELOAD_THEME_ITEM_ID {
             self.trigger_reload_theme();
         } else {
-            self.execute_launcher_action(entry.action_kind, skip_confirm, tx);
+            self.execute_launcher_action(entry.action_kind, shift_held, tx);
         }
     }
 
-    /// Activates a row in the [`super::ViewMode::Browse`] list.
     pub fn activate_browse_index(&mut self, idx: usize, tx: Option<&mut Tx>) {
-        self.activate_browse_index_with_confirm(idx, false, tx);
+        self.activate_browse_index_with_shift(idx, false, tx);
     }
 
-    /// Activates a row in the [`super::ViewMode::Browse`] list, forwarding `skip_confirm` to any
-    /// triggered session/power action.
-    pub fn activate_browse_index_with_confirm(
+    pub fn activate_browse_index_with_shift(
         &mut self,
         idx: usize,
-        skip_confirm: bool,
+        shift_held: bool,
         tx: Option<&mut Tx>,
     ) {
         let row = self.browse_rows.get(idx).cloned();
-        self.activate_display_row(row, skip_confirm, tx);
+        self.activate_display_row(row, shift_held, tx);
     }
 
-    /// Activates a row in the full-width ranked search list.
     pub fn activate_search_index(&mut self, idx: usize, tx: Option<&mut Tx>) {
-        self.activate_search_index_with_confirm(idx, false, tx);
+        self.activate_search_index_with_shift(idx, false, tx);
     }
 
-    /// Activates a row in the full-width ranked search list, forwarding `skip_confirm` to any
-    /// triggered session/power action.
-    pub fn activate_search_index_with_confirm(
+    pub fn activate_search_index_with_shift(
         &mut self,
         idx: usize,
-        skip_confirm: bool,
+        shift_held: bool,
         tx: Option<&mut Tx>,
     ) {
         let row = self.search_rows.get(idx).map(|entry| entry.row.clone());
-        self.activate_display_row(row, skip_confirm, tx);
+        self.activate_display_row(row, shift_held, tx);
     }
 
     fn activate_display_row(
         &mut self,
         row: Option<DisplayRow>,
-        skip_confirm: bool,
+        shift_held: bool,
         tx: Option<&mut Tx>,
     ) {
         let Some(row) = row else {
@@ -196,6 +178,6 @@ impl StartMenuState {
             }
             return;
         }
-        self.execute_launcher_action(row.action_kind, skip_confirm, tx);
+        self.execute_launcher_action(row.action_kind, shift_held, tx);
     }
 }

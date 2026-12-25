@@ -566,15 +566,15 @@ impl ListRow<'_> {
                 },
             )
             .on_press(move |s: &mut StartMenuState, tx: &mut Tx| {
-                let skip_confirm = tx.mods().shift;
+                let shift_held = tx.mods().shift;
                 match target {
                     ListRowTarget::Search => {
                         s.search_selected = idx;
-                        s.activate_search_index_with_confirm(idx, skip_confirm, Some(tx));
+                        s.activate_search_index_with_shift(idx, shift_held, Some(tx));
                     }
                     ListRowTarget::Browse => {
                         s.browse_selected = idx;
-                        s.activate_browse_index_with_confirm(idx, skip_confirm, Some(tx));
+                        s.activate_browse_index_with_shift(idx, shift_held, Some(tx));
                     }
                 }
             });

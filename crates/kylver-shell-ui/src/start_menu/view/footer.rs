@@ -305,8 +305,7 @@ pub(super) fn footer_bar(state: &StartMenuState, look: &KylverLook, compact: boo
         let kind = action.kind;
         let btn = FooterButton::power(idx, action).render(look).on_press(
             move |s: &mut StartMenuState, tx: &mut Tx| {
-                let skip_confirm = tx.mods().shift;
-                s.trigger_power_action_with_confirm(kind, skip_confirm, Some(tx));
+                s.trigger_power_action(kind, Some(tx));
             },
         );
         actions_row = actions_row.child(btn);
@@ -341,15 +340,16 @@ pub(super) fn component_footer_bar(state: &StartMenuState, look: &KylverLook, co
         .child(el().w(1.0).h(16.0).mx(4.0).fill(look.border_subtle));
 
     for (idx, action) in FOOTER_POWER_ACTIONS.iter().enumerate() {
-        let session_action = session_power_action_for(action.kind);
-        let default_skip =
-            matches!(action.kind, PowerActionKind::Lock) || !state.config.confirm_power_actions;
+        let kind = action.kind;
+        let session_action = session_power_action_for(kind);
         let btn = FooterButton::power(idx, action).render(look).on_press(
-            move |host: &mut ComponentHost, tx: &mut Tx| {
+            move |host: &mut ComponentHost| {
+                let skip_confirm = matches!(kind, PowerActionKind::Lock)
+                    || !host.ctx.snapshot.config.power_confirm_policy().enabled;
                 host.dispatch(ShellAction::HideLauncher);
                 host.dispatch(ShellAction::RequestSessionAction {
                     action: session_action,
-                    skip_confirm: default_skip || tx.mods().shift,
+                    skip_confirm,
                 });
             },
         );
