@@ -351,10 +351,11 @@ impl KylverState {
             && let Some(ManagedWindow::Wayland(toplevel)) = self.windows.get(&id).cloned()
         {
             self.apply_modal_presentation(id, &toplevel, was_focused);
-        } else if self.has_cross_client_parent(id)
-            || self.pending_toplevel_placement.contains_key(&id)
-        {
-            let _ = self.apply_auto_float_placement(id, true);
+        } else {
+            let is_pending = self.pending_toplevel_placement.contains_key(&id);
+            if self.has_cross_client_parent(id) || is_pending {
+                let _ = self.apply_auto_float_placement(id, is_pending);
+            }
         }
         self.reconcile_initial_maximize(id);
     }
@@ -371,6 +372,11 @@ impl KylverState {
             if !win.floating {
                 self.dispatch(Action::ToggleFloating { id });
             }
+            return;
+        }
+        if !self.is_pending_toplevel_placement(id)
+            && self.core.window(id).is_some_and(|w| w.floating)
+        {
             return;
         }
         let usable = self.usable_rect_for_window(id);

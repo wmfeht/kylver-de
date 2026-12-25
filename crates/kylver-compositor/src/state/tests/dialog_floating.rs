@@ -16,6 +16,8 @@ use wayland_protocols::xdg::{
 
 use super::*;
 
+mod snap;
+
 #[derive(Default)]
 struct ExportedHandleData {
     handle: Mutex<Option<String>>,
