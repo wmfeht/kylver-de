@@ -40,6 +40,10 @@ use crate::overview_section::{
     build_section_header_el, overview_empty_workspace_hint_cache_key,
     overview_section_header_cache_key, quantize_section_header_width,
 };
+use crate::overview_target::{
+    OVERVIEW_TARGET_STRIP_HEIGHT, OverviewTargetStripSpec, build_target_strip_el,
+    overview_target_strip_cache_key, quantize_target_strip_width,
+};
 
 /// Default logical height of an overview window label pill in pixels.
 pub const DEFAULT_LABEL_HEIGHT: u32 = 56;
@@ -242,6 +246,10 @@ enum LabelViewKind {
         workspace: u32,
         height: u32,
     },
+    OverviewTargetStrip {
+        spec: OverviewTargetStripSpec,
+        height: u32,
+    },
     OverviewSectionHeader {
         spec: OverviewSectionHeaderSpec,
         height: u32,
@@ -288,6 +296,7 @@ impl Default for LabelViewState {
 enum OverviewView<'a> {
     FilterBar(&'a OverviewFilterBarSpec),
     EmptyState(&'a OverviewEmptyStateSpec),
+    TargetStrip(&'a OverviewTargetStripSpec),
     SectionHeader(&'a OverviewSectionHeaderSpec),
     EmptyWorkspaceHint(u32),
     CardFrame(&'a OverviewCardFrameSpec),
@@ -306,6 +315,11 @@ impl OverviewView<'_> {
                 width: quantize_empty_state_width(spec.max_width),
                 height: OVERVIEW_EMPTY_STATE_HEIGHT,
                 cache_key: overview_empty_state_cache_key(spec, theme_revision),
+            },
+            Self::TargetStrip(spec) => ViewKey {
+                width: quantize_target_strip_width(spec.max_width),
+                height: OVERVIEW_TARGET_STRIP_HEIGHT,
+                cache_key: overview_target_strip_cache_key(spec, theme_revision),
             },
             Self::SectionHeader(spec) => ViewKey {
                 width: quantize_section_header_width(spec.width),
@@ -337,6 +351,10 @@ impl OverviewView<'_> {
             Self::EmptyState(spec) => LabelViewKind::OverviewEmptyState {
                 query: spec.query.clone(),
                 workspace: spec.workspace,
+                height,
+            },
+            Self::TargetStrip(spec) => LabelViewKind::OverviewTargetStrip {
+                spec: spec.clone(),
                 height,
             },
             Self::SectionHeader(spec) => LabelViewKind::OverviewSectionHeader {
@@ -705,6 +723,15 @@ impl LabelCompiler {
         self.compile_overview(OverviewView::EmptyState(spec), look, theme_revision)
     }
 
+    pub(crate) fn compile_overview_target_strip(
+        &mut self,
+        spec: &OverviewTargetStripSpec,
+        look: &KylverLook,
+        theme_revision: u64,
+    ) -> CompiledOverviewHud {
+        self.compile_overview(OverviewView::TargetStrip(spec), look, theme_revision)
+    }
+
     /// Compiles an overview section divider header on the shared Rune runtime and glyph atlas.
     pub(crate) fn compile_overview_section_header(
         &mut self,
@@ -764,6 +791,9 @@ fn render_label_view(state: &LabelViewState, _cx: &mut Cx<LabelViewState>) -> El
             workspace,
             height,
         } => build_empty_state_el(&state.look, query, *workspace, *height),
+        LabelViewKind::OverviewTargetStrip { spec, height } => {
+            build_target_strip_el(&state.look, spec, *height)
+        }
         LabelViewKind::OverviewSectionHeader { spec, height } => {
             build_section_header_el(&state.look, spec, *height)
         }

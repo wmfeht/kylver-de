@@ -5,7 +5,10 @@
 
 use std::{collections::BTreeMap, time::Instant};
 
-use kylver_core::{Action, GesturePhase, OutputId, Size, WindowId, WindowSizeHints, WorkspaceKey};
+use kylver_core::{
+    Action, GesturePhase, OutputId, OverviewItemId, OverviewTargetAction, Size, WindowId,
+    WindowSizeHints, WorkspaceKey,
+};
 
 use crate::xwayland::ManagedWindow;
 
@@ -79,6 +82,7 @@ fn action_skips_tab_badge_refresh(action: &Action) -> bool {
             | Action::SetWindowSizeHints { .. }
             | Action::OverviewHoverItem(_)
             | Action::OverviewHoverWindow(_)
+            | Action::OverviewRevealSelected(_)
             | Action::OverviewPanCamera(_)
             | Action::OverviewScrollY(_)
             | Action::OverviewFilterAppend(_)
@@ -101,6 +105,7 @@ fn action_should_broadcast(action: &Action) -> bool {
             | Action::SetWindowSizeHints { .. }
             | Action::OverviewHoverItem(_)
             | Action::OverviewHoverWindow(_)
+            | Action::OverviewRevealSelected(_)
             | Action::OverviewPanCamera(_)
             | Action::OverviewScrollY(_)
             | Action::LayoutGesture {
@@ -556,9 +561,23 @@ impl KylverState {
         self.needs_redraw = true;
     }
 
+    fn guard_overview_stash_action(&self, action: &mut Action) {
+        if !matches!(action, Action::ToggleStashSelectedInOverview) {
+            return;
+        }
+        let selected_window = matches!(
+            self.core.overview().selected_item,
+            Some(OverviewItemId::Window(_))
+        );
+        if selected_window && !self.is_overview_selected_target_ready() {
+            *action = Action::OverviewRevealSelected(OverviewTargetAction::Stash);
+        }
+    }
+
     /// Dispatches an [`Action`] through [`kylver_core::reduce_with_layout`] using the active Luau
     /// layout plugin and executes emitted `Effect`s.
     pub fn dispatch(&mut self, mut action: Action) {
+        self.guard_overview_stash_action(&mut action);
         self.track_structural_action(&action);
         self.normalize_terminal_spawn(&mut action);
         let ctx = self.prepare_dispatch_context(&mut action);

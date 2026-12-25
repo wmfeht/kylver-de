@@ -15,7 +15,8 @@ use crate::geometry::{
 use crate::output::{OutputCoreState, OutputId, ReturnHomeBookmark, WorkspaceKey};
 use crate::overview::{
     AppCatalogEntry, DEFAULT_OVERVIEW_CELL_SIZE, MAX_GHOST_CARDS_HARD_CAP, MAX_OVERVIEW_CELL_SIZE,
-    MIN_OVERVIEW_CELL_SIZE, OverviewState,
+    MIN_OVERVIEW_CELL_SIZE, OVERVIEW_BOTTOM_MARGIN, OVERVIEW_FILTER_HUD_INSET, OverviewItemId,
+    OverviewState, is_overview_card_in_viewport,
 };
 use crate::session_lock::SessionLockPhase;
 use kylver_tokens::{MonitorIdentity, MonitorKey, WorkspaceSwitchingMode};
@@ -357,6 +358,71 @@ impl CompositorState {
     #[must_use]
     pub const fn is_overview_active(&self) -> bool {
         self.overview.active
+    }
+
+    #[must_use]
+    pub fn overview_target_viewport(&self) -> ((f32, f32), Rect) {
+        let top_hud_inset = if self.overview.is_filtered() {
+            OVERVIEW_FILTER_HUD_INSET
+        } else {
+            0.0
+        };
+        let (origin, out_w, out_h, top_inset) = self.focused_output_state().map_or_else(
+            || {
+                (
+                    (0.0, 0.0),
+                    self.output_size.width.max(1) as f32,
+                    self.output_size.height.max(1) as f32,
+                    self.top_inset.max(0) as f32,
+                )
+            },
+            |out| {
+                (
+                    (out.logical_rect.x, out.logical_rect.y),
+                    out.logical_rect.width.max(1.0),
+                    out.logical_rect.height.max(1.0),
+                    out.insets.top.max(0) as f32,
+                )
+            },
+        );
+        let vp_top = top_inset + top_hud_inset;
+        let vp_bottom = (out_h - OVERVIEW_BOTTOM_MARGIN).max(vp_top + 1.0);
+        (origin, Rect::new(0.0, vp_top, out_w, vp_bottom - vp_top))
+    }
+
+    #[must_use]
+    pub fn is_overview_selected_window_in_viewport(&self, scroll: (f32, f32)) -> bool {
+        if !self.overview.active {
+            return true;
+        }
+        let Some(OverviewItemId::Window(win_id)) = self.overview.selected_item else {
+            return true;
+        };
+        let Some(card) = self
+            .overview
+            .cards
+            .iter()
+            .find(|c| c.item == OverviewItemId::Window(win_id))
+        else {
+            return false;
+        };
+        let (origin, viewport) = self.overview_target_viewport();
+        is_overview_card_in_viewport(card, origin, scroll, viewport)
+    }
+
+    #[must_use]
+    pub fn overview_offscreen_selected_window(&self, scroll: (f32, f32)) -> Option<WindowId> {
+        if !self.overview.active {
+            return None;
+        }
+        let Some(OverviewItemId::Window(win_id)) = self.overview.selected_item else {
+            return None;
+        };
+        (!self.is_overview_selected_window_in_viewport(scroll)).then_some(win_id)
+    }
+
+    pub fn clear_overview_reveal_action(&mut self) {
+        self.overview.reveal_action = None;
     }
 
     /// Returns the preserved pre-overview desktop [`WindowPose`] for `id` while overview mode is

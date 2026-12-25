@@ -6,12 +6,12 @@ use crate::effect::Effect;
 use crate::geometry::WindowId;
 use crate::layout_contract::LayoutEvent;
 use crate::output::WorkspaceKey;
-use crate::overview::OverviewItemId;
+use crate::overview::{OverviewItemId, OverviewTargetAction};
 use crate::state::{CompositorState, StashSuspendState, WindowState};
 
 use super::ctx::ReduceCtx;
 use super::floating::FloatingReconcileOpts;
-use super::{floating, focus, grab, layout_apply, overview, window, workspace};
+use super::{floating, focus, grab, layout_apply, overview, overview_nav, window, workspace};
 
 pub(crate) fn handle_stash_focused(ctx: &mut ReduceCtx<'_, '_>) {
     if let Some(id) = ctx.state.focused {
@@ -44,6 +44,12 @@ pub(crate) fn handle_toggle_stash_selected_in_overview(ctx: &mut ReduceCtx<'_, '
     let Some(OverviewItemId::Window(id)) = ctx.state.overview.selected_item else {
         return;
     };
+    let scroll = (ctx.state.overview.camera_x, ctx.state.overview.camera_y);
+    if !ctx.state.is_overview_selected_window_in_viewport(scroll) {
+        overview_nav::reveal_selected_overview_item(ctx, OverviewTargetAction::Stash);
+        return;
+    }
+    ctx.state.overview.reveal_action = None;
     if ctx.state.is_window_stashed(id) {
         let origin_ws = ctx.state.overview.origin_workspace;
         let _ = unstash_window_internal(ctx, id, origin_ws, false);

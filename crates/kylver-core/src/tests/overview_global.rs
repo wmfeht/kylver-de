@@ -199,3 +199,116 @@ fn toggling_stash_keeps_overview_active_without_configures() {
     assert!(unstash_ov_fx.contains(&Effect::ResumeStashedWindow { id: w2 }));
     assert_no_configure(&unstash_ov_fx);
 }
+
+fn add_named_window(state: &mut CompositorState, ws: u32, app: &str, title: &str) -> WindowId {
+    let id = state.allocate_window_id();
+    let _ = reduce(state, Action::WindowAddedOnWorkspace { id, workspace: ws });
+    let _ = reduce(
+        state,
+        Action::WindowMetadataChanged {
+            id,
+            app_id: app.to_owned(),
+            title: title.to_owned(),
+        },
+    );
+    id
+}
+
+fn assert_reveal_then_stash(state: &mut CompositorState, target: WindowId, hovered: WindowId) {
+    assert_eq!(
+        (state.overview().selected, state.overview().hovered),
+        (Some(target), Some(hovered))
+    );
+    assert_eq!(
+        state.overview_offscreen_selected_window((
+            state.overview().camera_x,
+            state.overview().camera_y
+        )),
+        Some(target)
+    );
+    let guard_fx = reduce(state, Action::ToggleStashSelectedInOverview);
+    assert!(guard_fx.is_empty(), "{guard_fx:?}");
+    assert!(!state.is_window_stashed(target));
+    assert_eq!(
+        state.overview().reveal_action,
+        Some(OverviewTargetAction::Stash)
+    );
+    assert!(state.is_overview_selected_window_in_viewport((
+        state.overview().camera_x,
+        state.overview().camera_y
+    )));
+
+    let stash_fx = reduce(state, Action::ToggleStashSelectedInOverview);
+    assert!(stash_fx.contains(&Effect::EvaluateWindowStashSuspend { id: target }));
+    assert!(state.is_window_stashed(target));
+    assert_eq!(state.overview().reveal_action, None);
+}
+
+#[test]
+fn offscreen_grid_stash_reveals_first_and_keeps_hover_independent() {
+    let mut state = CompositorState::new(Size::new(1280, 720));
+    let browser = add_named_window(&mut state, 1, "firefox", "Browser");
+    let _ws2 = add_named_window(&mut state, 2, "org.example.doc", "Notes");
+    let music = add_named_window(&mut state, 1, "music", "Music queue");
+    let _ = reduce(&mut state, Action::StashWindow(music));
+    let _ = reduce(&mut state, Action::OpenOverview);
+    let _ = reduce(&mut state, Action::OverviewSelectWindow(browser));
+
+    let _ = reduce(&mut state, Action::OverviewScrollY(1200.0));
+    let _ = reduce(&mut state, Action::OverviewHoverWindow(Some(music)));
+    assert_reveal_then_stash(&mut state, browser, music);
+    assert!(state.is_window_stashed(music));
+}
+
+#[test]
+fn offscreen_filtered_stash_reveals_first_and_keeps_hover_independent() {
+    let mut state = CompositorState::new(Size::new(1280, 720));
+    let terms: Vec<WindowId> = (1..=12)
+        .map(|i| add_named_window(&mut state, 1, "foot", &format!("Project {i}")))
+        .collect();
+    let (proj1, proj12) = (terms[0], terms[11]);
+    let _ = reduce(&mut state, Action::OpenOverview);
+    let _ = reduce(&mut state, Action::OverviewSetFilter("foot".to_owned()));
+    let _ = reduce(&mut state, Action::OverviewSelectWindow(proj1));
+    let _ = reduce(&mut state, Action::OverviewPanCamera(4000.0));
+    let _ = reduce(&mut state, Action::OverviewHoverWindow(Some(proj12)));
+    assert_reveal_then_stash(&mut state, proj1, proj12);
+    assert!(!state.is_window_stashed(proj12));
+}
+
+#[test]
+fn viewport_check_falls_back_to_midpoint_when_card_exceeds_small_viewport() {
+    let card = OverviewCardGeometry {
+        item: OverviewItemId::Window(WindowId(1)),
+        cell_rect: Rect::new(10.0, 20.0, 260.0, 260.0),
+        visual_rect: Rect::new(10.0, 20.0, 260.0, 260.0),
+        label_rect: Rect::new(10.0, 292.0, 260.0, 56.0),
+        section_idx: 0,
+        row_in_section: 0,
+        col_in_row: 0,
+        selected: true,
+        hovered: false,
+        stashed: false,
+        suspend_state: StashSuspendState::Active,
+        origin_badge: None,
+    };
+    let tiny_vp = Rect::new(0.0, 36.0, 200.0, 180.0);
+    assert!(is_overview_card_in_viewport(
+        &card,
+        (0.0, 0.0),
+        (40.0, 58.0),
+        tiny_vp
+    ));
+    assert!(!is_overview_card_in_viewport(
+        &card,
+        (0.0, 0.0),
+        (400.0, 58.0),
+        tiny_vp
+    ));
+    assert!(!is_overview_card_in_viewport(
+        &card,
+        (0.0, 0.0),
+        (f32::NAN, 0.0),
+        tiny_vp
+    ));
+}

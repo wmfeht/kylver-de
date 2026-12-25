@@ -165,6 +165,7 @@ pub struct StageBSceneHost {
     overview_card_plans: Vec<OverviewCardRenderPlan>,
     overview_filter_bar: Option<(DecorationSurfaceId, u32, u32, u32, u32)>,
     overview_empty_state: Option<(DecorationSurfaceId, u32, u32, u32, u32)>,
+    overview_target_strip: Option<(DecorationSurfaceId, u32, u32, u32, u32)>,
     deco_view_ids: HashMap<DecorationSurfaceId, (u64, u64)>,
     deco_content_revs: HashMap<u64, u64>,
     next_deco_content_rev: u64,
@@ -239,6 +240,7 @@ impl StageBSceneHost {
             overview_card_plans: Vec::new(),
             overview_filter_bar: None,
             overview_empty_state: None,
+            overview_target_strip: None,
             deco_view_ids: HashMap::new(),
             deco_content_revs: HashMap::new(),
             next_deco_content_rev: 1,
@@ -334,6 +336,7 @@ impl StageBSceneHost {
         self.overview_card_plans.clear();
         self.overview_filter_bar = None;
         self.overview_empty_state = None;
+        self.overview_target_strip = None;
         for &(view_id, _) in self.deco_view_ids.values() {
             let _ = self
                 .compositor

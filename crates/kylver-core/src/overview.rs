@@ -133,6 +133,15 @@ pub enum OverviewSectionKind {
     Stash,
 }
 
+/// Identifies a guarded destructive overview action targeting the selected window card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OverviewTargetAction {
+    /// Request graceful close on the selected window.
+    Close,
+    /// Toggle stash membership on the selected window.
+    Stash,
+}
+
 /// 2D spatial navigation direction inside overview mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum OverviewDirection {
@@ -472,6 +481,8 @@ pub struct OverviewState {
     pub manual_pan: bool,
     /// When `true`, preserves manual vertical scroll rather than auto-centering the active section.
     pub manual_scroll: bool,
+    /// Guarded command currently revealing an off-screen selected window before a fresh press.
+    pub reveal_action: Option<OverviewTargetAction>,
     /// Sticky column index preserved across vertical `Up`/`Down` and section-jump navigation.
     pub preferred_col: Option<usize>,
     /// Preferred uniform square cell side length (clamped to `160..=400`).
@@ -512,6 +523,7 @@ impl Default for OverviewState {
             camera_y: 0.0,
             manual_pan: false,
             manual_scroll: false,
+            reveal_action: None,
             preferred_col: None,
             cell_size: DEFAULT_OVERVIEW_CELL_SIZE,
             max_ghost_cards: DEFAULT_MAX_GHOST_CARDS,
@@ -613,6 +625,75 @@ pub fn hit_test_card_or_label(
     py: f32,
 ) -> Option<WindowId> {
     hit_test_card_or_label_scrolled(cards, 0.0, 0.0, px, py).and_then(|item| item.window_id())
+}
+
+#[derive(Clone, Copy)]
+struct AxisSpan {
+    start: f32,
+    end: f32,
+}
+
+impl AxisSpan {
+    fn in_viewport(self, viewport: Self, eps: f32) -> bool {
+        let span = self.end - self.start;
+        let vp_span = (viewport.end - viewport.start).max(0.0);
+        if span <= vp_span + eps {
+            self.start >= viewport.start - eps && self.end <= viewport.end + eps
+        } else {
+            let mid = (self.start + self.end) * 0.5;
+            mid >= viewport.start - eps && mid <= viewport.end + eps
+        }
+    }
+}
+
+/// Returns `true` when `card` (including its underneath label pill) lies inside `viewport`
+/// after subtracting `origin` and live overview scroll `(scroll_x, scroll_y)`.
+#[must_use]
+pub fn is_overview_card_in_viewport(
+    card: &OverviewCardGeometry,
+    origin: (f32, f32),
+    scroll: (f32, f32),
+    viewport: Rect,
+) -> bool {
+    const EPS: f32 = 1.0;
+    if ![
+        origin.0,
+        origin.1,
+        scroll.0,
+        scroll.1,
+        viewport.x,
+        viewport.y,
+        viewport.width,
+        viewport.height,
+    ]
+    .into_iter()
+    .all(f32::is_finite)
+    {
+        return false;
+    }
+    let left = card.cell_rect.x - origin.0 - scroll.0;
+    let x = AxisSpan {
+        start: left,
+        end: left + card.cell_rect.width,
+    };
+    let top = card.cell_rect.y - origin.1 - scroll.1;
+    let bottom = (card.label_rect.y + card.label_rect.height)
+        .max(card.cell_rect.y + card.cell_rect.height)
+        - origin.1
+        - scroll.1;
+    let y = AxisSpan {
+        start: top,
+        end: bottom,
+    };
+    let vp_x = AxisSpan {
+        start: viewport.x,
+        end: viewport.x + viewport.width,
+    };
+    let vp_y = AxisSpan {
+        start: viewport.y,
+        end: viewport.y + viewport.height,
+    };
+    x.in_viewport(vp_x, EPS) && y.in_viewport(vp_y, EPS)
 }
 
 impl OverviewFilterResult {

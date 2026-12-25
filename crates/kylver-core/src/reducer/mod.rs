@@ -376,6 +376,9 @@ fn try_dispatch_stash_action(ctx: &mut ReduceCtx<'_, '_>, action: Action) -> Res
         Action::ToggleStashSelectedInOverview => {
             stash::handle_toggle_stash_selected_in_overview(ctx);
         }
+        Action::OverviewRevealSelected(action) => {
+            overview_nav::reveal_selected_overview_item(ctx, action);
+        }
         Action::WindowSuspendStateChanged { id, state } => {
             stash::handle_window_suspend_state_changed(ctx, id, state);
         }

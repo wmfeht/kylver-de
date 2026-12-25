@@ -317,9 +317,10 @@ impl KylverState {
             }
             Some(resolved)
         });
-        match workflow_outcome.unwrap_or_else(|| {
+        let raw = workflow_outcome.unwrap_or_else(|| {
             self.resolve_overview_key_press_outcome(input.modifiers, keysym_handle)
-        }) {
+        });
+        match self.guard_overview_target_outcome(raw, input.is_repeat) {
             OverviewKeyOutcome::Actions(actions) => FilterResult::Intercept(actions),
             OverviewKeyOutcome::CloseWindow(win_id) => {
                 outcome.overview_close_window = Some(win_id);
@@ -640,6 +641,7 @@ impl KylverState {
             return;
         }
         if let Some(win_id) = post.outcome.overview_close_window {
+            self.core.clear_overview_reveal_action();
             let _ = self.close_window(win_id);
             return;
         }

@@ -5,7 +5,7 @@
 use crate::geometry::WindowId;
 use crate::overview::{
     MAX_OVERVIEW_FILTER_CHARS, OverviewCardGeometry, OverviewDirection, OverviewItemId,
-    OverviewSectionKind,
+    OverviewSectionKind, OverviewTargetAction,
 };
 use crate::state::CompositorState;
 
@@ -28,6 +28,7 @@ pub(crate) fn select_overview_item(
     state.overview.selected_item = Some(item);
     state.overview.manual_pan = false;
     state.overview.manual_scroll = false;
+    state.overview.reveal_action = None;
     state.overview.sync_window_mirrors();
 }
 
@@ -98,6 +99,25 @@ pub(crate) fn handle_hover_window(ctx: &mut ReduceCtx<'_, '_>, hovered: Option<W
     handle_hover_item(ctx, hovered.map(OverviewItemId::Window));
 }
 
+pub(crate) fn reveal_selected_overview_item(
+    ctx: &mut ReduceCtx<'_, '_>,
+    action: OverviewTargetAction,
+) {
+    if !ctx.state.overview.active {
+        return;
+    }
+    if !matches!(
+        ctx.state.overview.selected_item,
+        Some(OverviewItemId::Window(_))
+    ) {
+        return;
+    }
+    ctx.state.overview.manual_pan = false;
+    ctx.state.overview.manual_scroll = false;
+    ctx.state.overview.reveal_action = Some(action);
+    ctx.layout_dirty = true;
+}
+
 pub(crate) fn handle_pan_camera(ctx: &mut ReduceCtx<'_, '_>, dx: f32) {
     if !ctx.state.overview.active || !ctx.state.overview.is_filtered() {
         return;
@@ -105,6 +125,7 @@ pub(crate) fn handle_pan_camera(ctx: &mut ReduceCtx<'_, '_>, dx: f32) {
     if dx.is_finite() {
         ctx.state.overview.camera_x += dx;
         ctx.state.overview.manual_pan = true;
+        ctx.state.overview.reveal_action = None;
         ctx.layout_dirty = true;
     }
 }
@@ -116,6 +137,7 @@ pub(crate) fn handle_scroll_y(ctx: &mut ReduceCtx<'_, '_>, dy: f32) {
     if dy.is_finite() {
         ctx.state.overview.camera_y += dy;
         ctx.state.overview.manual_scroll = true;
+        ctx.state.overview.reveal_action = None;
         ctx.layout_dirty = true;
     }
 }
@@ -135,6 +157,7 @@ pub(crate) fn handle_switch_workspace_delta(ctx: &mut ReduceCtx<'_, '_>, delta: 
 fn finish_filter_mutation(ctx: &mut ReduceCtx<'_, '_>) {
     ctx.state.overview.manual_pan = false;
     ctx.state.overview.manual_scroll = false;
+    ctx.state.overview.reveal_action = None;
     overview::apply_overview_filter(ctx.state, ctx.layout, true);
     ctx.layout_dirty = true;
 }

@@ -4,7 +4,7 @@
 
 use kylver_core::{
     Action, CloseOverviewMode, KeyChord, KeyModifiers, OverviewDirection, OverviewItemId,
-    OverviewState,
+    OverviewState, OverviewTargetAction,
 };
 use kylver_luau::WorkflowContext;
 use smithay::input::keyboard::xkb;
@@ -261,6 +261,35 @@ fn overview_printable_outcome(
     OverviewKeyOutcome::Actions(vec![Action::OverviewFilterAppend(ch.to_string())])
 }
 
+enum GuardedOverviewOutcome {
+    PassThrough,
+    RevealOnly,
+    Action(OverviewTargetAction),
+}
+
+fn classify_guarded_overview_outcome(outcome: &OverviewKeyOutcome) -> GuardedOverviewOutcome {
+    match outcome {
+        OverviewKeyOutcome::CloseWindow(_) => {
+            GuardedOverviewOutcome::Action(OverviewTargetAction::Close)
+        }
+        OverviewKeyOutcome::Actions(actions)
+            if actions
+                .iter()
+                .any(|a| matches!(a, Action::ToggleStashSelectedInOverview)) =>
+        {
+            GuardedOverviewOutcome::Action(OverviewTargetAction::Stash)
+        }
+        OverviewKeyOutcome::Actions(actions)
+            if actions
+                .iter()
+                .any(|a| matches!(a, Action::OverviewRevealSelected(_))) =>
+        {
+            GuardedOverviewOutcome::RevealOnly
+        }
+        _ => GuardedOverviewOutcome::PassThrough,
+    }
+}
+
 impl KylverState {
     fn dispatch_workflow_chord(&mut self, chord: &KeyChord, locked_media_only: bool) -> bool {
         let ctx = self.workflow_context();
@@ -276,6 +305,53 @@ impl KylverState {
         true
     }
 
+    pub(crate) fn is_overview_selected_target_ready(&self) -> bool {
+        let overview = self.core.overview();
+        if !overview.active {
+            return true;
+        }
+        if !matches!(overview.selected_item, Some(OverviewItemId::Window(_))) {
+            return true;
+        }
+        let scroll = self.reconciler.overview_scroll_offset();
+        if !self.core.is_overview_selected_window_in_viewport(scroll) {
+            return false;
+        }
+        if overview.reveal_action.is_some() {
+            const SETTLE_EPS: f32 = 0.5;
+            return (scroll.0 - overview.camera_x).abs() <= SETTLE_EPS
+                && (scroll.1 - overview.camera_y).abs() <= SETTLE_EPS;
+        }
+        true
+    }
+
+    pub(super) fn guard_overview_target_outcome(
+        &self,
+        outcome: OverviewKeyOutcome,
+        is_repeat: bool,
+    ) -> OverviewKeyOutcome {
+        let target_action = match classify_guarded_overview_outcome(&outcome) {
+            GuardedOverviewOutcome::PassThrough => return outcome,
+            GuardedOverviewOutcome::RevealOnly => {
+                return if is_repeat {
+                    OverviewKeyOutcome::Swallow
+                } else {
+                    outcome
+                };
+            }
+            GuardedOverviewOutcome::Action(action) => action,
+        };
+        if is_repeat {
+            return OverviewKeyOutcome::Swallow;
+        }
+        if !self.is_overview_selected_target_ready() {
+            return OverviewKeyOutcome::Actions(vec![Action::OverviewRevealSelected(
+                target_action,
+            )]);
+        }
+        outcome
+    }
+
     fn apply_overview_key_outcome(&mut self, outcome: OverviewKeyOutcome) {
         match outcome {
             OverviewKeyOutcome::Actions(actions) => {
@@ -284,6 +360,7 @@ impl KylverState {
                 }
             }
             OverviewKeyOutcome::CloseWindow(win_id) => {
+                self.core.clear_overview_reveal_action();
                 let _ = self.close_window(win_id);
             }
             OverviewKeyOutcome::Swallow => {}
@@ -299,7 +376,8 @@ impl KylverState {
                 && self.dispatch_workflow_chord(chord, true);
         }
         if self.core.is_overview_active() {
-            let outcome = self.overview_chord_outcome(chord);
+            let raw = self.overview_chord_outcome(chord);
+            let outcome = self.guard_overview_target_outcome(raw, false);
             self.apply_overview_key_outcome(outcome);
             return true;
         }

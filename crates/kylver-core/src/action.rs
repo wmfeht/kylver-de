@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::geometry::{Rect, Size, WindowId, WindowSizeHints};
 use crate::layout_contract::{Direction, GesturePhase, LayoutValue};
 use crate::output::{OutputCoreState, OutputId, OutputInsets};
-use crate::overview::{AppCatalogEntry, OverviewDirection, OverviewItemId};
+use crate::overview::{AppCatalogEntry, OverviewDirection, OverviewItemId, OverviewTargetAction};
 use crate::session_lock::DpmsMode;
 use crate::{CloseOverviewMode, ResizeEdges, StashSuspendState};
 use kylver_tokens::{MonitorIdentity, WorkspaceSwitchingMode};
@@ -522,6 +522,8 @@ pub enum Action {
     },
     /// Toggle stash membership on the currently selected window card inside `Mod+O` overview.
     ToggleStashSelectedInOverview,
+    /// Reveal an off-screen selected overview window card before executing `action`.
+    OverviewRevealSelected(OverviewTargetAction),
     /// Host feedback mirroring a stashed window's effective [`StashSuspendState`].
     WindowSuspendStateChanged {
         /// Target window ID.

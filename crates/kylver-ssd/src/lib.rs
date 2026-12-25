@@ -29,6 +29,7 @@ pub mod overview_card;
 pub mod overview_filter;
 pub mod overview_ghost;
 pub mod overview_section;
+pub mod overview_target;
 pub mod policy;
 pub mod renderer;
 pub mod resolve;
@@ -86,6 +87,11 @@ pub use overview_section::{
     OVERVIEW_SECTION_MIN_WIDTH, OVERVIEW_SECTION_WIDTH_BUCKET_PX, OverviewSectionHeaderSpec,
     overview_empty_workspace_hint_cache_key, overview_section_header_cache_key,
     quantize_section_header_width,
+};
+pub use overview_target::{
+    OVERVIEW_TARGET_STRIP_HEIGHT, OVERVIEW_TARGET_STRIP_MAX_WIDTH, OVERVIEW_TARGET_STRIP_MIN_WIDTH,
+    OverviewTargetStripSpec, overview_target_strip_cache_key, quantize_target_strip_width,
+    target_strip_action_label, target_strip_display_title,
 };
 pub use resolve::{
     BleedInsets, ResolvedBorderLayer, ResolvedBorderPaint, ResolvedDecoration, ResolvedGlowLayer,
@@ -299,6 +305,20 @@ impl SsdEngine {
             spec,
             (tokens, theme_revision),
             label::LabelCompiler::compile_overview_empty_state,
+        )
+    }
+
+    #[must_use]
+    pub fn compile_overview_target_strip(
+        &mut self,
+        spec: &OverviewTargetStripSpec,
+        tokens: &SemanticTokens,
+        theme_revision: u64,
+    ) -> CompiledOverviewHud {
+        self.compile_themed(
+            spec,
+            (tokens, theme_revision),
+            label::LabelCompiler::compile_overview_target_strip,
         )
     }
 

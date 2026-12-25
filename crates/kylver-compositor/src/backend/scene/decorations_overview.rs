@@ -14,7 +14,7 @@ use kylver_gpu::{
 };
 use kylver_ssd::{
     DEFAULT_LABEL_HEIGHT, OverviewEmptyStateSpec, OverviewFilterBarSpec, OverviewGhostCardSpec,
-    OverviewSectionHeaderSpec, SsdEngine, WindowLabelSpec,
+    OverviewSectionHeaderSpec, OverviewTargetStripSpec, SsdEngine, WindowLabelSpec,
 };
 use kylver_tokens::SemanticTokens;
 use tracing::warn;
@@ -354,6 +354,68 @@ impl StageBSceneHost {
         self.finish_overview_hud_bar(state, ov, (filter_spec, filtered_total == 0, updated));
     }
 
+    fn sync_overview_target_strip(
+        &mut self,
+        state: &mut KylverState,
+        ov: &OverviewSyncContext<'_>,
+        updated: &mut bool,
+    ) {
+        let scroll = (ov.viewport.scroll_x, ov.viewport.scroll_y);
+        let Some(win_id) = state.core.overview_offscreen_selected_window(scroll) else {
+            self.overview_target_strip = None;
+            return;
+        };
+        let (app_id, title) = state.windows.get(&win_id).map_or_else(
+            || {
+                state.core.window(win_id).map_or_else(
+                    || (String::new(), String::new()),
+                    |w| (w.app_id.clone(), w.title.clone()),
+                )
+            },
+            crate::state::managed_window_metadata,
+        );
+        let overview = state.core.overview();
+        let card = overview
+            .cards
+            .iter()
+            .find(|c| c.item == OverviewItemId::Window(win_id));
+        let stashed = card.map_or_else(|| state.core.is_window_stashed(win_id), |c| c.stashed);
+        let origin_badge = card.and_then(|c| c.origin_badge.clone()).or_else(|| {
+            if stashed {
+                Some("STASH".to_owned())
+            } else {
+                state
+                    .core
+                    .window(win_id)
+                    .map(|w| format!("WS {}", w.workspace))
+            }
+        });
+        let spec = OverviewTargetStripSpec {
+            title,
+            app_id,
+            origin_badge,
+            stashed,
+            revealing: overview.reveal_action,
+            max_width: ov.viewport.out_w.saturating_sub(48).max(1),
+        };
+        let compiled =
+            state
+                .ssd_engine
+                .compile_overview_target_strip(&spec, ov.tokens, ov.theme_rev);
+        let res = self.decoration_host.render_overview_target_strip(
+            ov.ctx,
+            kylver_gpu::OverviewTextSurface {
+                cache_key: compiled.cache_key,
+                size: (compiled.width, compiled.height),
+                instances: &compiled.instances,
+                atlas: state.ssd_engine.glyph_atlas(),
+            },
+        );
+        self.overview_target_strip = self
+            .finish_overview_deco_pass(res, "overview target strip", updated)
+            .map(|m| plan_tuple(m, compiled.width, compiled.height));
+    }
+
     fn sync_overview_cards_list(
         &mut self,
         state: &mut KylverState,
@@ -405,6 +467,7 @@ impl StageBSceneHost {
             self.overview_card_plans.clear();
             self.overview_filter_bar = None;
             self.overview_empty_state = None;
+            self.overview_target_strip = None;
             return keep;
         }
 
@@ -431,6 +494,7 @@ impl StageBSceneHost {
         }
 
         self.sync_overview_hud_bars(state, ov, updated);
+        self.sync_overview_target_strip(state, ov, updated);
         keep
     }
 }

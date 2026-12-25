@@ -315,3 +315,65 @@ fn assert_empty_cache(
         empty_ws.cache_key
     );
 }
+
+#[test]
+fn overview_target_strip_compiles_distinct_states_and_quantizes_width() {
+    let tokens = SemanticTokens::dark_default();
+    let mut engine = SsdEngine::new(&tokens, 1);
+
+    let idle = OverviewTargetStripSpec {
+        title: "Firefox".to_owned(),
+        app_id: "org.mozilla.firefox".to_owned(),
+        origin_badge: Some("WS 1".to_owned()),
+        stashed: false,
+        revealing: None,
+        max_width: 450,
+    };
+    let idle_c = engine.compile_overview_target_strip(&idle, &tokens, 1);
+    assert!(!idle_c.instances.is_empty());
+    assert_eq!(idle_c.height, OVERVIEW_TARGET_STRIP_HEIGHT);
+    assert_eq!(idle_c.width, quantize_target_strip_width(450));
+    assert_eq!(target_strip_display_title(&idle), "Firefox");
+    assert_eq!(
+        target_strip_action_label(&idle),
+        "Mod+S Stash · Mod+W Close"
+    );
+
+    let reveal_close = OverviewTargetStripSpec {
+        revealing: Some(kylver_core::OverviewTargetAction::Close),
+        ..idle.clone()
+    };
+    let reveal_stash = OverviewTargetStripSpec {
+        stashed: true,
+        revealing: Some(kylver_core::OverviewTargetAction::Stash),
+        ..idle.clone()
+    };
+    let close_c = engine.compile_overview_target_strip(&reveal_close, &tokens, 1);
+    let stash_c = engine.compile_overview_target_strip(&reveal_stash, &tokens, 1);
+    assert_ne!(idle_c.cache_key, close_c.cache_key);
+    assert_ne!(close_c.cache_key, stash_c.cache_key);
+    assert_eq!(
+        target_strip_action_label(&reveal_close),
+        "Revealing · Press again to close"
+    );
+    assert_eq!(
+        target_strip_action_label(&reveal_stash),
+        "Revealing · Press again to unstash"
+    );
+
+    let untitled = OverviewTargetStripSpec {
+        title: "  ".to_owned(),
+        app_id: "foot".to_owned(),
+        ..OverviewTargetStripSpec::default()
+    };
+    assert_eq!(target_strip_display_title(&untitled), "foot");
+    assert_eq!(
+        target_strip_display_title(&OverviewTargetStripSpec::default()),
+        "Untitled"
+    );
+    assert_eq!(
+        quantize_target_strip_width(100),
+        OVERVIEW_TARGET_STRIP_MIN_WIDTH
+    );
+    assert!(quantize_target_strip_width(1200) <= OVERVIEW_TARGET_STRIP_MAX_WIDTH);
+}
