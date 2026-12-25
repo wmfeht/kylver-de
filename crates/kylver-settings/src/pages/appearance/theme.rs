@@ -7,6 +7,7 @@ use kylver_kit::{IconName, KylverLook, bounded_scroll_with_bar, to_rune_color};
 use kylver_services::EditorTarget;
 use kylver_tokens::{
     SemanticTokens, SurfaceEffectsOverride, WallpaperFit, WallpaperMode, format_wallpaper_label,
+    is_hdr_wallpaper_path,
 };
 use rune::{Align, Color, Cursor, El, ScrollSpec, Tx, col, el, row, text};
 
@@ -355,9 +356,12 @@ fn active_wallpaper_fit(state: &SettingsState, tokens: &SemanticTokens) -> Wallp
     }
 }
 
-fn active_wallpaper_label(state: &SettingsState, tokens: &SemanticTokens) -> String {
+fn active_wallpaper_path<'a>(
+    state: &'a SettingsState,
+    tokens: &'a SemanticTokens,
+) -> Option<&'a str> {
     let wp_cfg = &state.theme_snapshot.wallpaper_config;
-    let resolved_path = match wp_cfg.mode {
+    match wp_cfg.mode {
         WallpaperMode::Span => wp_cfg
             .span_image()
             .map(|(p, _)| p)
@@ -383,50 +387,61 @@ fn active_wallpaper_label(state: &SettingsState, tokens: &SemanticTokens) -> Str
             })
             .or(tokens.wallpaper.as_deref()),
         WallpaperMode::Same => tokens.wallpaper.as_deref(),
-    };
-    resolved_path
+    }
+}
+
+#[cfg(test)]
+fn active_wallpaper_label(state: &SettingsState, tokens: &SemanticTokens) -> String {
+    active_wallpaper_path(state, tokens)
         .map(|p| format_wallpaper_label(std::path::Path::new(p)))
         .unwrap_or_else(|| "Solid theme backdrop".to_owned())
 }
 
 fn wallpaper(state: &SettingsState, look: &KylverLook, tokens: &SemanticTokens) -> El {
     let wp_cfg = &state.theme_snapshot.wallpaper_config;
-    let wp_label = active_wallpaper_label(state, tokens);
+    let wp_path = active_wallpaper_path(state, tokens);
+    let wp_label = wp_path
+        .map(|p| format_wallpaper_label(std::path::Path::new(p)))
+        .unwrap_or_else(|| "Solid theme backdrop".to_owned());
+    let wp_is_hdr = wp_path.is_some_and(|p| is_hdr_wallpaper_path(std::path::Path::new(p)));
     let has_wp = tokens.wallpaper.is_some() || wp_cfg.span.is_some() || !wp_cfg.outputs.is_empty();
     let mode_strip = wallpaper_mode_toggle(look, wp_cfg.mode);
     let fit_strip = wallpaper_fit(look, active_wallpaper_fit(state, tokens));
+    let mut header_row = row()
+        .gap(8.0)
+        .flex_wrap()
+        .min_w(0.0)
+        .max_w_full()
+        .items_center()
+        .child(badge_pill(look, wp_label, BadgeTone::Muted));
+    if wp_is_hdr {
+        header_row = header_row.child(badge_pill(look, "HDR", BadgeTone::Accent));
+    }
+    header_row = header_row
+        .child(action_button(
+            look,
+            "appearance-wallpaper-picker".to_owned(),
+            "Open Picker",
+            Some(IconName::Image),
+            false,
+            false,
+            |s, _| s.open_wallpaper_picker(),
+        ))
+        .child(action_button(
+            look,
+            "appearance-wallpaper-clear".to_owned(),
+            "Clear",
+            Some(IconName::Trash),
+            false,
+            !has_wp,
+            |s, _| s.clear_wallpaper(),
+        ));
     let mut controls = col()
         .gap(8.0)
         .min_w(0.0)
         .max_w_full()
         .items_end()
-        .child(
-            row()
-                .gap(8.0)
-                .flex_wrap()
-                .min_w(0.0)
-                .max_w_full()
-                .items_center()
-                .child(badge_pill(look, wp_label, BadgeTone::Muted))
-                .child(action_button(
-                    look,
-                    "appearance-wallpaper-picker".to_owned(),
-                    "Open Picker",
-                    Some(IconName::Image),
-                    false,
-                    false,
-                    |s, _| s.open_wallpaper_picker(),
-                ))
-                .child(action_button(
-                    look,
-                    "appearance-wallpaper-clear".to_owned(),
-                    "Clear",
-                    Some(IconName::Trash),
-                    false,
-                    !has_wp,
-                    |s, _| s.clear_wallpaper(),
-                )),
-        )
+        .child(header_row)
         .child(mode_strip);
     if let Some(target_strip) = wallpaper_target_selector(state, look) {
         controls = controls.child(target_strip);

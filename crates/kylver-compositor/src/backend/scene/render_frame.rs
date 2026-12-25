@@ -280,7 +280,7 @@ fn build_window_emit_ctx<'a, 's>(
     state_and_panels: (&'s KylverState, &'s MemfdPanelHost),
     prepared: &'a PreparedFrameScene,
     ov_ctx: &OverviewEmitCtx<'_>,
-    wallpaper_blur_layers: &'s [(u64, f32)],
+    wallpaper_blur_layers: &'s [super::wallpaper_blur::BlurredWallpaperLayer],
 ) -> WindowEmitCtx<'a, 's>
 where
     'a: 's,
@@ -405,7 +405,7 @@ impl StageBSceneHost {
             &'a PreparedFrameScene,
             wgpu::TextureFormat,
             StageBRenderOptions,
-            &'a [(u64, f32)],
+            &'a [super::wallpaper_blur::BlurredWallpaperLayer],
         ),
     ) -> (Vec<SceneItem<'a>>, Vec<PlannedPanelBackdrop>) {
         let (prepared, target_format, options, wallpaper_blur_layers) = prepared_and_fmt;
@@ -431,6 +431,7 @@ impl StageBSceneHost {
             &mut pending_items,
             &prepared.wallpaper_draws,
             prepared.viewport.src_logical_size,
+            &prepared.hdr_ctx,
         );
         emit_panel_layer_items(
             &panel_ctx,

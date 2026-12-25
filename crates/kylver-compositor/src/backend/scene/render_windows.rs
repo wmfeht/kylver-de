@@ -79,7 +79,7 @@ pub(super) struct WindowEmitCtx<'a, 's> {
     pub(super) drop_preview_rect: Option<Rect>,
     pub(super) drop_preview_color: [f32; 4],
     pub(super) grabbed_id: Option<WindowId>,
-    pub(super) wallpaper_blur_layers: &'s [(u64, f32)],
+    pub(super) wallpaper_blur_layers: &'s [super::wallpaper_blur::BlurredWallpaperLayer],
     pub(super) clear_color: [f32; 4],
 }
 
@@ -542,7 +542,7 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
         let needs_clear_base = self
             .wallpaper_blur_layers
             .first()
-            .is_none_or(|&(_, alpha)| alpha < 0.999);
+            .is_none_or(|layer| layer.alpha < 0.999);
         if needs_clear_base {
             items.push(SceneItem::SolidRect {
                 pose: child_pose_sharing_pivot(&prep.pose, clipped),
@@ -568,16 +568,20 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
             let uv_h = (clipped.height * inv_h).clamp(0.0, (1.0 - uv_y).max(0.0));
             Rect::new(uv_x, uv_y, uv_w, uv_h)
         };
-        for &(view_id, alpha) in self.wallpaper_blur_layers {
+        for layer in self.wallpaper_blur_layers {
             let mut pose = child_pose_sharing_pivot(&prep.pose, clipped);
-            pose.opacity = (pose.opacity * alpha).clamp(0.0, 1.0);
+            pose.opacity = (pose.opacity * layer.alpha).clamp(0.0, 1.0);
             let mut quad = SceneQuad::new(pose);
             quad.uv_rect = uv_rect;
             quad.clip_rect = clip_rect;
             quad.flags.straight_alpha = true;
             quad.flags.screen_space_uv = use_screen_uv;
+            if layer.is_linear_bt2020 {
+                quad.color_uniforms =
+                    Some(kylver_gpu::QuadColorUniforms::linear_bt2020_passthrough());
+            }
             items.push(SceneItem::TexturedQuad {
-                texture: SceneTextureKey::ExternalView(view_id),
+                texture: SceneTextureKey::ExternalView(layer.view_id),
                 quad,
             });
         }

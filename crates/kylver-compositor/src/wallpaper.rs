@@ -17,24 +17,26 @@ use std::{
     time::{Duration, Instant},
 };
 
-use image::{ImageReader, Limits, RgbaImage, imageops::FilterType};
+use image::{RgbaImage, imageops::FilterType};
 use kylver_core::{compute_span_slice_from_crop, normalized_to_pixel_rect};
 use kylver_tokens::{NormalizedRect, WallpaperFit};
 use tracing::warn;
 
+use crate::color_management::SurfaceColorDescription;
+use crate::wallpaper_hdr::{
+    DecodedSource, HdrFitSpec, HdrSpanFitSpec, decode_sdr_from_path, decode_source_wallpaper,
+    fit_hdr_to_output, fit_span_hdr_to_output,
+};
+
 /// Duration of the ease-out crossfade between wallpaper switches.
 pub const WALLPAPER_CROSSFADE_DURATION: Duration = Duration::from_millis(320);
 
-/// Maximum permitted source image width or height (pixels) during wallpaper decoding.
-const MAX_WALLPAPER_DIM: u32 = 16_384;
-/// Maximum permitted decoder allocation budget (256 MiB).
-const MAX_WALLPAPER_ALLOC_BYTES: u64 = 256 * 1024 * 1024;
 /// Maximum output buffer edge length for decoded wallpaper surfaces.
 const MAX_OUTPUT_EDGE: u32 = 7680;
 
 pub struct WallpaperSpanJob {
     pub spec: WallpaperSpanSpec,
-    pub shared_cell: Option<Arc<OnceLock<Option<Arc<RgbaImage>>>>>,
+    pub shared_cell: Option<Arc<OnceLock<Option<Arc<DecodedSource>>>>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -72,7 +74,7 @@ struct SpanKey {
 struct SharedSpanEntry {
     path: PathBuf,
     generation: u64,
-    decoded: Arc<OnceLock<Option<Arc<RgbaImage>>>>,
+    decoded: Arc<OnceLock<Option<Arc<DecodedSource>>>>,
 }
 
 #[derive(Default)]
@@ -90,7 +92,7 @@ impl SharedSpanImage {
         &self,
         path: &Path,
         span_generation: u64,
-    ) -> Arc<OnceLock<Option<Arc<RgbaImage>>>> {
+    ) -> Arc<OnceLock<Option<Arc<DecodedSource>>>> {
         let mut guard = self
             .entry
             .lock()
@@ -154,10 +156,57 @@ impl Drop for WorkerGuard {
     }
 }
 
+#[derive(Debug, Clone)]
+pub enum WallpaperPixelData {
+    Rgba8(Vec<u8>),
+    Rgba16Float {
+        pixels: Vec<u16>,
+        color_desc: SurfaceColorDescription,
+    },
+}
+
+impl WallpaperPixelData {
+    #[must_use]
+    pub fn byte_len(&self) -> usize {
+        match self {
+            Self::Rgba8(bytes) => bytes.len(),
+            Self::Rgba16Float { pixels, .. } => pixels.len() * size_of::<u16>(),
+        }
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        match self {
+            Self::Rgba8(bytes) => bytes.is_empty(),
+            Self::Rgba16Float { pixels, .. } => pixels.is_empty(),
+        }
+    }
+
+    #[must_use]
+    pub fn as_borrowed(&self) -> WallpaperPixels<'_> {
+        match self {
+            Self::Rgba8(bytes) => WallpaperPixels::Rgba8(bytes.as_slice()),
+            Self::Rgba16Float { pixels, color_desc } => WallpaperPixels::Rgba16Float {
+                pixels: pixels.as_slice(),
+                color_desc: *color_desc,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum WallpaperPixels<'a> {
+    Rgba8(&'a [u8]),
+    Rgba16Float {
+        pixels: &'a [u16],
+        color_desc: SurfaceColorDescription,
+    },
+}
+
 struct DecodedWallpaper {
     width: u32,
     height: u32,
-    rgba: Vec<u8>,
+    pixels: WallpaperPixelData,
 }
 
 struct WallpaperDecodeResult {
@@ -169,22 +218,16 @@ struct WallpaperLayer {
     generation: u64,
     width: u32,
     height: u32,
-    rgba: Vec<u8>,
+    pixels: WallpaperPixelData,
 }
 
-/// Borrowed RGBA8 wallpaper layer ready for Layer 0 compositing in back-to-front order.
+/// Borrowed wallpaper layer ready for Layer 0 compositing in back-to-front order.
 #[derive(Debug, Clone, Copy)]
 pub struct WallpaperLayerDraw<'a> {
-    /// Monotonic decode generation identifying this immutable RGBA8 pixel buffer for GPU texture
-    /// cache reuse.
     pub generation: u64,
-    /// Decoded image width in pixels.
     pub width: u32,
-    /// Decoded image height in pixels.
     pub height: u32,
-    /// Tightly packed straight RGBA8 pixel bytes (`width * height * 4`).
-    pub rgba: &'a [u8],
-    /// Crossfade opacity in `[0.0, 1.0]`.
+    pub pixels: WallpaperPixels<'a>,
     pub alpha: f32,
 }
 
@@ -320,7 +363,7 @@ impl WallpaperRenderer {
                 generation: result.generation,
                 width: decoded.width.max(1),
                 height: decoded.height.max(1),
-                rgba: decoded.rgba,
+                pixels: decoded.pixels,
             };
             // With no old layer, fade in from the theme backdrop.
             self.previous = self.current.replace(new_layer);
@@ -354,17 +397,36 @@ impl WallpaperRenderer {
         self.is_animating() || self.active_workers.load(Ordering::Acquire) > 0
     }
 
-    /// Returns total retained CPU-side RGBA8 pixel buffer bytes across active layers.
     #[must_use]
     pub fn cpu_buffer_bytes(&self) -> usize {
-        self.current.as_ref().map_or(0, |l| l.rgba.len())
-            + self.previous.as_ref().map_or(0, |l| l.rgba.len())
+        self.current.as_ref().map_or(0, |l| l.pixels.byte_len())
+            + self.previous.as_ref().map_or(0, |l| l.pixels.byte_len())
     }
 
-    /// Returns the generation of the current wallpaper layer, if any.
     #[must_use]
     pub fn current_generation(&self) -> Option<u64> {
         self.current.as_ref().map(|layer| layer.generation)
+    }
+
+    #[must_use]
+    pub fn active_hdr_peak_nits(&self) -> Option<f32> {
+        let peak_of = |layer: &WallpaperLayer| match &layer.pixels {
+            WallpaperPixelData::Rgba8(_) => None,
+            WallpaperPixelData::Rgba16Float { color_desc, .. } => {
+                color_desc.max_cll_nits.map(|c| c as f32).or_else(|| {
+                    (color_desc.target_max_lum_nits.is_finite()
+                        && color_desc.target_max_lum_nits > 0.0)
+                        .then_some(color_desc.target_max_lum_nits)
+                })
+            }
+        };
+        let cur = self.current.as_ref().and_then(peak_of);
+        let prev = self.previous.as_ref().and_then(peak_of);
+        match (cur, prev) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        }
     }
 
     /// Returns the generation of the previous layer during an active crossfade, if any.
@@ -402,9 +464,6 @@ impl WallpaperRenderer {
         self.current.as_ref().map(|layer| layer.generation)
     }
 
-    /// Releases the settled current layer's CPU RGBA8 buffer once it has been uploaded to the GPU,
-    /// returning the number of freed bytes. Metadata (`generation`, `width`, `height`) stays intact
-    /// so steady-state sync calls never re-decode from disk.
     pub fn release_cpu_buffers(&mut self) -> usize {
         if self.is_animating() || self.previous.is_some() {
             return 0;
@@ -412,10 +471,12 @@ impl WallpaperRenderer {
         let Some(cur) = self.current.as_mut() else {
             return 0;
         };
-        if cur.rgba.is_empty() {
+        if cur.pixels.is_empty() {
             return 0;
         }
-        std::mem::take(&mut cur.rgba).len()
+        let freed = cur.pixels.byte_len();
+        cur.pixels = WallpaperPixelData::Rgba8(Vec::new());
+        freed
     }
 
     #[cfg(test)]
@@ -428,17 +489,15 @@ impl WallpaperRenderer {
         self.in_flight_generation.is_some()
     }
 
-    /// Clears cached request state when GPU textures are lost so any layer whose CPU RGBA8 buffer
-    /// was already released is re-decoded from disk on the next [`Self::sync`].
     pub fn invalidate_for_gpu_reset(&mut self) {
         let missing_cpu = self
             .current
             .as_ref()
-            .is_some_and(|layer| layer.rgba.is_empty())
+            .is_some_and(|layer| layer.pixels.is_empty())
             || self
                 .previous
                 .as_ref()
-                .is_some_and(|layer| layer.rgba.is_empty());
+                .is_some_and(|layer| layer.pixels.is_empty());
         if missing_cpu {
             self.requested = None;
             self.in_flight_generation = None;
@@ -457,7 +516,7 @@ impl WallpaperRenderer {
         let t = self.crossfade_progress();
 
         if let Some(prev) = &self.previous
-            && !prev.rgba.is_empty()
+            && !prev.pixels.is_empty()
         {
             let prev_alpha = previous_alpha_for(self.current.is_some(), t);
             if prev_alpha > 0.005 {
@@ -465,21 +524,21 @@ impl WallpaperRenderer {
                     generation: prev.generation,
                     width: prev.width,
                     height: prev.height,
-                    rgba: prev.rgba.as_slice(),
+                    pixels: prev.pixels.as_borrowed(),
                     alpha: prev_alpha,
                 });
             }
         }
 
         if let Some(cur) = &self.current
-            && !cur.rgba.is_empty()
+            && !cur.pixels.is_empty()
             && t > 0.005
         {
             out.push(WallpaperLayerDraw {
                 generation: cur.generation,
                 width: cur.width,
                 height: cur.height,
-                rgba: cur.rgba.as_slice(),
+                pixels: cur.pixels.as_borrowed(),
                 alpha: t,
             });
         }
@@ -510,35 +569,24 @@ impl WallpaperRenderer {
                     Some(job) => {
                         let shared_src = match job.shared_cell {
                             Some(cell) => cell
-                                .get_or_init(|| decode_source_rgba(&req.path).ok().map(Arc::new))
+                                .get_or_init(|| {
+                                    decode_source_wallpaper(&req.path).ok().map(Arc::new)
+                                })
                                 .clone(),
-                            None => decode_source_rgba(&req.path).ok().map(Arc::new),
+                            None => decode_source_wallpaper(&req.path).ok().map(Arc::new),
                         };
                         match shared_src {
-                            Some(src) => Ok(fit_span_rgba_to_output(
-                                &src,
-                                job.spec,
-                                req.output.fit,
-                                req.output.width,
-                                req.output.height,
-                                req.output.bg_rgba,
-                            )),
+                            Some(src) => Ok(fit_span_source_to_output(&src, job.spec, req.output)),
                             None => Err(format!("decode {}", req.path.display())),
                         }
                     }
-                    None => decode_and_fit_wallpaper(
-                        &req.path,
-                        req.output.fit,
-                        req.output.width,
-                        req.output.height,
-                        req.output.bg_rgba,
-                    ),
+                    None => decode_and_fit_wallpaper_pixels(&req.path, req.output),
                 };
                 let decoded = match result {
-                    Ok(rgba) => Some(DecodedWallpaper {
+                    Ok(pixels) => Some(DecodedWallpaper {
                         width: req.output.width,
                         height: req.output.height,
-                        rgba,
+                        pixels,
                     }),
                     Err(err) => {
                         warn!(
@@ -569,27 +617,74 @@ impl WallpaperRenderer {
     }
 }
 
-/// Decodes `path` with strict [`image::Limits`] and renders it into an exact `out_w × out_h`
-/// premultiplied-ready RGBA8 buffer matching `fit` and fallback `bg_rgba`.
-///
-/// # Errors
-/// Returns an error description if the image cannot be opened, exceeds safe limits, or fails to
-/// decode.
 pub fn decode_source_rgba(path: &Path) -> Result<RgbaImage, String> {
-    let mut reader = ImageReader::open(path)
-        .map_err(|err| format!("open {}: {err}", path.display()))?
-        .with_guessed_format()
-        .map_err(|err| format!("sniff format {}: {err}", path.display()))?;
-    let mut limits = Limits::default();
-    limits.max_image_width = Some(MAX_WALLPAPER_DIM);
-    limits.max_image_height = Some(MAX_WALLPAPER_DIM);
-    limits.max_alloc = Some(MAX_WALLPAPER_ALLOC_BYTES);
-    reader.limits(limits);
+    decode_sdr_from_path(path)
+}
 
-    let decoded = reader
-        .decode()
-        .map_err(|err| format!("decode {}: {err}", path.display()))?;
-    Ok(decoded.to_rgba8())
+fn decode_and_fit_wallpaper_pixels(
+    path: &Path,
+    output: WallpaperOutput,
+) -> Result<WallpaperPixelData, String> {
+    let clamped = WallpaperOutput {
+        width: output.width.clamp(1, MAX_OUTPUT_EDGE),
+        height: output.height.clamp(1, MAX_OUTPUT_EDGE),
+        ..output
+    };
+    let src = decode_source_wallpaper(path)?;
+    Ok(fit_source_to_output(&src, clamped))
+}
+
+fn fit_source_to_output(src: &DecodedSource, output: WallpaperOutput) -> WallpaperPixelData {
+    match src {
+        DecodedSource::Sdr(img) => WallpaperPixelData::Rgba8(fit_rgba_to_output(
+            img,
+            output.fit,
+            output.width,
+            output.height,
+            output.bg_rgba,
+        )),
+        DecodedSource::Hdr(hdr) => WallpaperPixelData::Rgba16Float {
+            pixels: fit_hdr_to_output(
+                hdr,
+                HdrFitSpec {
+                    fit: output.fit,
+                    out_size: (output.width, output.height),
+                    bg_rgba: output.bg_rgba,
+                },
+            ),
+            color_desc: hdr.color_desc,
+        },
+    }
+}
+
+fn fit_span_source_to_output(
+    src: &DecodedSource,
+    span: WallpaperSpanSpec,
+    output: WallpaperOutput,
+) -> WallpaperPixelData {
+    match src {
+        DecodedSource::Sdr(img) => WallpaperPixelData::Rgba8(fit_span_rgba_to_output(
+            img,
+            span,
+            output.fit,
+            output.width,
+            output.height,
+            output.bg_rgba,
+        )),
+        DecodedSource::Hdr(hdr) => WallpaperPixelData::Rgba16Float {
+            pixels: fit_span_hdr_to_output(
+                hdr,
+                HdrSpanFitSpec {
+                    output_crop: span.output_crop,
+                    bbox_size: span.bbox_size,
+                    fit: output.fit,
+                    out_size: (output.width, output.height),
+                    bg_rgba: output.bg_rgba,
+                },
+            ),
+            color_desc: hdr.color_desc,
+        },
+    }
 }
 
 pub fn decode_and_fit_wallpaper(
@@ -920,6 +1015,7 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
         }
         assert!(renderer.in_flight_generation.is_none());
+        renderer.crossfade_start = Some(Instant::now() - Duration::from_millis(16));
         assert_eq!(renderer.active_layers().len(), 1);
 
         // Steady-state calls with identical parameters (including trimmed whitespace) MUST NOT bump
@@ -1045,13 +1141,13 @@ mod tests {
         let t_a = thread::spawn(move || {
             cell_a.get_or_init(|| {
                 d_a.fetch_add(1, Ordering::AcqRel);
-                decode_source_rgba(&p_a).ok().map(Arc::new)
+                decode_source_wallpaper(&p_a).ok().map(Arc::new)
             });
         });
         let t_b = thread::spawn(move || {
             cell_b.get_or_init(|| {
                 d_b.fetch_add(1, Ordering::AcqRel);
-                decode_source_rgba(&p_b).ok().map(Arc::new)
+                decode_source_wallpaper(&p_b).ok().map(Arc::new)
             });
         });
         t_a.join().expect("join a");

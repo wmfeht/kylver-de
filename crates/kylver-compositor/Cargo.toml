@@ -12,7 +12,9 @@ workspace = true
 
 [dependencies]
 anyhow.workspace = true
+bytemuck.workspace = true
 chrono.workspace = true
+exr.workspace = true
 image.workspace = true
 kylver-core = { workspace = true, features = ["icc"] }
 kylver-gpu.workspace = true
@@ -37,7 +39,6 @@ winit.workspace = true
 zbus.workspace = true
 
 [dev-dependencies]
-bytemuck.workspace = true
 kylver-broker = { version = "0.1.0", path = "../kylver-broker" }
 kylver-protocol = { workspace = true, features = ["client", "server"] }
 kylver-shell-harness = { version = "0.1.0", path = "../kylver-shell-harness" }

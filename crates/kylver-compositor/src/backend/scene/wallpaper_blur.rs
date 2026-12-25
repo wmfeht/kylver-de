@@ -10,6 +10,9 @@ use kylver_gpu::{
 use kylver_tokens::hdr::SdrEotfMode;
 use tracing::warn;
 
+use crate::color_management::SurfaceTransferFunction;
+
+use super::output_wallpapers::WallpaperDrawLayer;
 use super::window_layout::OrderedVisibleWindow;
 
 pub(super) const WALLPAPER_BLUR_VIEW_ID_BASE: u64 = 1_u64 << 62;
@@ -105,16 +108,23 @@ impl CachedOutputWallpaperBlur {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(super) struct BlurredWallpaperLayer {
+    pub(super) view_id: u64,
+    pub(super) alpha: f32,
+    pub(super) is_linear_bt2020: bool,
+}
+
 #[derive(Default)]
 pub(super) struct WallpaperBlurFrameResult {
-    layers: [(u64, f32); MAX_BLUR_LAYERS],
+    layers: [BlurredWallpaperLayer; MAX_BLUR_LAYERS],
     layer_count: usize,
     pub(super) stats: BlurPassStats,
     pub(super) evicted_view_ids: Vec<u64>,
 }
 
 impl WallpaperBlurFrameResult {
-    pub(super) fn layers(&self) -> &[(u64, f32)] {
+    pub(super) fn layers(&self) -> &[BlurredWallpaperLayer] {
         &self.layers[..self.layer_count]
     }
 }
@@ -122,7 +132,7 @@ impl WallpaperBlurFrameResult {
 pub(super) struct WallpaperBlurRequest<'a> {
     pub(super) render_output_id: OutputId,
     pub(super) ordered_windows: &'a [OrderedVisibleWindow],
-    pub(super) wallpaper_draws: &'a [(ClientBufferId, f32)],
+    pub(super) wallpaper_draws: &'a [WallpaperDrawLayer],
     pub(super) wallpaper_slots: &'a [(ClientBufferId, Option<u64>)],
     pub(super) target_format: wgpu::TextureFormat,
     pub(super) output_size: (u32, u32),
@@ -274,16 +284,38 @@ impl OutputWallpaperBlurs {
             });
         }
 
-        let color_key = BlurColorTargetKey::from_target(req.color_target);
         let mut result = WallpaperBlurFrameResult {
             evicted_view_ids,
             ..WallpaperBlurFrameResult::default()
         };
+        let used_slots = self.encode_active_blur_layers(
+            (req, blur_px),
+            (shm_cache, backdrop_blur, ctx, encoder),
+            &mut result,
+        )?;
+        self.evict_unused_slots(req.render_output_id, used_slots, &mut result);
+        Ok(result)
+    }
+
+    fn encode_active_blur_layers(
+        &mut self,
+        (req, blur_px): (&WallpaperBlurRequest<'_>, u32),
+        gpu: (
+            &ShmTextureCache,
+            &mut BackdropBlurPipeline,
+            &VulkanHostContext,
+            &mut wgpu::CommandEncoder,
+        ),
+        result: &mut WallpaperBlurFrameResult,
+    ) -> Result<[bool; MAX_BLUR_LAYERS], GpuError> {
+        let (shm_cache, backdrop_blur, ctx, encoder) = gpu;
+        let color_key = BlurColorTargetKey::from_target(req.color_target);
         let mut used_slots = [false; MAX_BLUR_LAYERS];
 
-        for (source_buffer_id, clamped_alpha) in active_wallpaper_draws(req.wallpaper_draws)
-            .into_iter()
-            .flatten()
+        for (source_buffer_id, clamped_alpha, is_linear_bt2020) in
+            active_wallpaper_draws(req.wallpaper_draws, req.target_format)
+                .into_iter()
+                .flatten()
         {
             let Some(source_tex) = shm_cache.get(source_buffer_id) else {
                 continue;
@@ -308,26 +340,26 @@ impl OutputWallpaperBlurs {
                 used_slots,
                 (source_tex.view(), blur_px),
                 (backdrop_blur, ctx, encoder),
-                &mut result,
+                result,
             ) {
                 Ok(Some(slot_idx)) => slot_idx,
                 Ok(None) => continue,
                 Err(err) => {
-                    self.requeue_evictions(result.evicted_view_ids);
+                    self.requeue_evictions(std::mem::take(&mut result.evicted_view_ids));
                     return Err(err);
                 }
             };
 
             used_slots[slot_idx] = true;
-            result.layers[result.layer_count] = (
-                wallpaper_blur_view_id(req.render_output_id, slot_idx),
-                clamped_alpha,
-            );
+            result.layers[result.layer_count] = BlurredWallpaperLayer {
+                view_id: wallpaper_blur_view_id(req.render_output_id, slot_idx),
+                alpha: clamped_alpha,
+                is_linear_bt2020,
+            };
             result.layer_count += 1;
         }
 
-        self.evict_unused_slots(req.render_output_id, used_slots, &mut result);
-        Ok(result)
+        Ok(used_slots)
     }
 
     fn ensure_layer_slot(
@@ -424,25 +456,42 @@ impl OutputWallpaperBlurs {
     }
 }
 
+fn classify_blur_draw(
+    layer: &WallpaperDrawLayer,
+    is_hdr_target: bool,
+) -> Option<(ClientBufferId, f32, bool)> {
+    if !layer.alpha.is_finite() {
+        return None;
+    }
+    let clamped = layer.alpha.clamp(0.0, 1.0);
+    if clamped <= MIN_VISIBLE_BLUR_ALPHA {
+        return None;
+    }
+    let is_linear_bt2020 = match layer.hdr_color_desc {
+        None => false,
+        Some(desc) if is_hdr_target && desc.transfer == SurfaceTransferFunction::ExtLinear => true,
+        Some(_) => return None,
+    };
+    Some((layer.buffer_id, clamped, is_linear_bt2020))
+}
+
 fn active_wallpaper_draws(
-    wallpaper_draws: &[(ClientBufferId, f32)],
-) -> [Option<(ClientBufferId, f32)>; MAX_BLUR_LAYERS] {
+    wallpaper_draws: &[WallpaperDrawLayer],
+    target_format: wgpu::TextureFormat,
+) -> [Option<(ClientBufferId, f32, bool)>; MAX_BLUR_LAYERS] {
     let mut out = [None; MAX_BLUR_LAYERS];
     let mut count = 0;
-    for &(id, alpha) in wallpaper_draws {
-        if !alpha.is_finite() {
-            continue;
-        }
-        let clamped = alpha.clamp(0.0, 1.0);
-        if clamped <= MIN_VISIBLE_BLUR_ALPHA {
-            continue;
-        }
+    let is_hdr_target = target_format == wgpu::TextureFormat::Rgba16Float;
+    for item in wallpaper_draws
+        .iter()
+        .filter_map(|layer| classify_blur_draw(layer, is_hdr_target))
+    {
         if count < MAX_BLUR_LAYERS {
-            out[count] = Some((id, clamped));
+            out[count] = Some(item);
             count += 1;
         } else {
             out.rotate_left(1);
-            out[MAX_BLUR_LAYERS - 1] = Some((id, clamped));
+            out[MAX_BLUR_LAYERS - 1] = Some(item);
         }
     }
     out
@@ -463,26 +512,32 @@ mod tests {
 
     #[test]
     fn active_wallpaper_draws_skips_near_zero_and_retains_newest_layers() {
+        let sdr = |id, alpha| WallpaperDrawLayer {
+            buffer_id: ClientBufferId(id),
+            alpha,
+            hdr_color_desc: None,
+        };
         let a = ClientBufferId(1);
         let b = ClientBufferId(2);
         let c = ClientBufferId(3);
+        let fmt = wgpu::TextureFormat::Rgba8Unorm;
 
         assert_eq!(
-            active_wallpaper_draws(&[(a, 0.0005), (b, 0.4), (c, 1.2)]),
-            [Some((b, 0.4)), Some((c, 1.0))]
+            active_wallpaper_draws(&[sdr(1, 0.0005), sdr(2, 0.4), sdr(3, 1.2)], fmt),
+            [Some((b, 0.4, false)), Some((c, 1.0, false))]
         );
         assert_eq!(
-            active_wallpaper_draws(&[(a, 0.2), (b, 0.5), (c, 0.9)]),
-            [Some((b, 0.5)), Some((c, 0.9))]
+            active_wallpaper_draws(&[sdr(1, 0.2), sdr(2, 0.5), sdr(3, 0.9)], fmt),
+            [Some((b, 0.5, false)), Some((c, 0.9, false))]
         );
         assert_eq!(
-            active_wallpaper_draws(&[(a, 0.2), (b, 0.5), (c, 0.0)]),
-            [Some((a, 0.2)), Some((b, 0.5))]
+            active_wallpaper_draws(&[sdr(1, 0.2), sdr(2, 0.5), sdr(3, 0.0)], fmt),
+            [Some((a, 0.2, false)), Some((b, 0.5, false))]
         );
-        assert_eq!(active_wallpaper_draws(&[(a, 0.0)]), [None, None]);
+        assert_eq!(active_wallpaper_draws(&[sdr(1, 0.0)], fmt), [None, None]);
         assert_eq!(
-            active_wallpaper_draws(&[(a, f32::NAN), (b, 0.5), (c, f32::NAN)]),
-            [Some((b, 0.5)), None]
+            active_wallpaper_draws(&[sdr(1, f32::NAN), sdr(2, 0.5), sdr(3, f32::NAN)], fmt),
+            [Some((b, 0.5, false)), None]
         );
     }
 
