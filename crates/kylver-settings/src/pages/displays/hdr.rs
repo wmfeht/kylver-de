@@ -168,7 +168,7 @@ pub(super) fn calibration_section(
     }
     if show_active {
         append_active_rows(ctx, target, &mut rows);
-    } else if selected.enabled && peak_luminance_query(ctx.query) {
+    } else if should_show_inactive_open_config(ctx, selected) {
         rows.push(Some(open_config_inactive_row(look, selected, &cfg)));
     }
     ctx.push_if(
@@ -177,6 +177,17 @@ pub(super) fn calibration_section(
         || force_capable_row(look, target),
     );
     group_card(look, rows)
+}
+
+fn should_show_inactive_open_config(ctx: &SectionContext<'_>, selected: &OutputSummary) -> bool {
+    if !selected.enabled {
+        return false;
+    }
+    if peak_luminance_query(ctx.query) {
+        return true;
+    }
+    let row_key = format!("settings-row-{}-{}", OPEN_CONFIG_META.id, selected.name);
+    ctx.query.is_empty() && ctx.state.is_row_revealed(&row_key)
 }
 
 fn append_active_rows(
@@ -437,17 +448,20 @@ fn peak_config_matches(selected: &OutputSummary, show_active: bool, query: &Sear
 }
 
 fn peak_config_hit(
+    state: &SettingsState,
     selected: &OutputSummary,
-    status: HdrRowStatus,
-    show_active: bool,
     query: &SearchQuery,
 ) -> Option<crate::search_results::SearchResult> {
     use crate::search_results::{HitSpec, SearchResult};
     use crate::state::SettingsPage;
 
+    let show_active = is_hdr_controls_visible(selected);
     if !peak_config_matches(selected, show_active, query) {
         return None;
     }
+    let capable = selected.hdr_capable || state.hdr_output_config(&selected.name).force_hdr_capable;
+    let status = output_hdr_status(state, selected, capable);
+    let locked = state.is_calibration_mutation_locked(Some(&selected.name));
     let mut item = SearchResult::from_spec(HitSpec {
         id: format!("hdr-open-config-{}", selected.name),
         page: SettingsPage::Displays,
@@ -458,7 +472,7 @@ fn peak_config_hit(
         focus_key: format!("hdr-open-config-{}-btn", selected.name),
     })
     .with_connector(selected.name.clone());
-    if !show_active {
+    if !show_active && !locked {
         item = item.with_parent(peak_parent_dep(selected, status));
     }
     Some(item)
@@ -527,12 +541,10 @@ pub(super) fn search_hits(
     query: &SearchQuery,
 ) -> Vec<crate::search_results::SearchResult> {
     let cfg = state.hdr_output_config(&selected.name);
-    let capable = selected.hdr_capable || cfg.force_hdr_capable;
-    let status = output_hdr_status(state, selected, capable);
     let show_active = is_hdr_controls_visible(selected);
     let mut hits = Vec::new();
     hits.extend(hdr_toggle_hit(state, selected, query));
-    hits.extend(peak_config_hit(selected, status, show_active, query));
+    hits.extend(peak_config_hit(state, selected, query));
     if show_active {
         hits.extend(sdr_white_hit(state, selected, &cfg, query));
     }
@@ -780,6 +792,28 @@ mod tests {
         let hit = hdr_toggle_hit(&state, &selected, &SearchQuery::parse("hdr"))
             .expect("missing hdr toggle hit");
         assert!(hit.focus_key.is_empty());
+        assert!(hit.parent.is_none());
+    }
+
+    #[test]
+    fn peak_config_hit_omits_parent_when_calibration_locked() {
+        let host = Arc::new(InMemorySettingsHost::new());
+        let mut state = SettingsState::new(host, SettingsPage::Displays);
+        state.select_display("DP-1");
+        state.hdr.calibration_wizard.output = Some("DP-1".to_owned());
+        state.hdr.calibration_wizard.phase = CalibrationPhase::Measuring {
+            selection: CalibrationSelection::default(),
+            progress: SweepProgress::default(),
+        };
+        let selected = state
+            .display_draft_outputs
+            .iter()
+            .find(|o| o.name == "DP-1")
+            .cloned()
+            .expect("missing DP-1");
+        let hit = peak_config_hit(&state, &selected, &SearchQuery::parse("peak"))
+            .expect("missing peak config hit");
+        assert_eq!(hit.focus_key, "hdr-open-config-DP-1-btn");
         assert!(hit.parent.is_none());
     }
 }

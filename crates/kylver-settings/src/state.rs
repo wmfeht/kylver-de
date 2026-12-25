@@ -115,6 +115,7 @@ pub(crate) struct NavState {
     pub(crate) status_banner_page: Option<SettingsPage>,
     pub(crate) pending_focus_target: Option<String>,
     pub(crate) search_return: Option<crate::search_results::SearchReturnState>,
+    pub(crate) revealed_row_key: Option<String>,
 }
 
 impl PageScrollState {
@@ -640,6 +641,7 @@ impl SettingsState {
         self.page = page;
         self.pending_scroll_target = None;
         self.nav.pending_focus_target = None;
+        self.nav.revealed_row_key = None;
         if page_changed {
             self.nav.page_scroll.pending_offset = Some(self.nav.page_scroll.saved_offset(page));
             self.nav.page_scroll.mark_awaiting_sync();

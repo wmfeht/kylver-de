@@ -261,6 +261,11 @@ fn push_other_bar_hits(state: &SettingsState, query: &SearchQuery, hits: &mut Ve
             .display_output
             .clone()
             .unwrap_or_else(|| "Primary".to_owned());
+        let focus_key = if specific && state.displays.outputs.is_empty() {
+            String::new()
+        } else {
+            "settings-choice-settings-bar-display-output-toggle".to_owned()
+        };
         hits.push(
             SearchResult::from_spec(HitSpec {
                 id: BAR_TARGET_MONITOR_META.id.to_owned(),
@@ -269,7 +274,7 @@ fn push_other_bar_hits(state: &SettingsState, query: &SearchQuery, hits: &mut Ve
                 title: BAR_TARGET_MONITOR_META.label.to_owned(),
                 current_value: value,
                 scroll_key: "settings-row-bar-display-output".to_owned(),
-                focus_key: "settings-choice-settings-bar-display-output-toggle".to_owned(),
+                focus_key,
             })
             .with_parent(ParentDependency {
                 label: "Display on monitors",

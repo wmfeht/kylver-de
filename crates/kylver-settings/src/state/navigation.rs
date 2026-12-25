@@ -556,6 +556,10 @@ impl SettingsState {
         self.nav.search_return = None;
     }
 
+    pub(crate) fn is_row_revealed(&self, key: &str) -> bool {
+        self.nav.revealed_row_key.as_deref() == Some(key)
+    }
+
     pub(crate) fn flush_pending_focus(&mut self, tx: &mut Tx) -> bool {
         let Some(focus_key) = self.nav.pending_focus_target.take() else {
             return false;
@@ -594,6 +598,7 @@ impl SettingsState {
         if let Some(layout_id) = target.layout_id.as_deref() {
             self.select_layout_plugin(layout_id);
         }
+        self.nav.revealed_row_key = Some(target.scroll_key.clone());
         self.pending_scroll_target = Some(target.scroll_key);
         self.nav.pending_focus_target = (!target.focus_key.is_empty()).then_some(target.focus_key);
         self.flush_pending_page_scroll(tx);

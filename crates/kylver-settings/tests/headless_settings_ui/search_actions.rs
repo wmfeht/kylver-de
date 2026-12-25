@@ -141,6 +141,25 @@ fn bar_target_monitor_parent_displays_active_mode_label() {
             "expected `{expected}` in bar search results"
         );
     }
+
+    let _ = rt.update_state(|s, _| {
+        s.set_bar_display_mode(kylver_services::BarDisplayMode::Output);
+        s.displays.outputs.clear();
+        s.search_query.replace_text("target monitor");
+        true
+    });
+    let _ = step_expect_frame(&mut rt, "specific mode with no displays");
+    let hits =
+        rt.inspect_state(|s| collect_search_results(s, &SearchQuery::parse("target monitor")));
+    let hit = hits
+        .iter()
+        .find(|r| r.id == "bar-target-monitor")
+        .expect("missing bar-target-monitor hit");
+    assert!(hit.focus_key.is_empty());
+    assert!(
+        !has_key(&rt, "settings-choice-settings-bar-display-output-toggle"),
+        "expected badge pill instead of choice menu when no displays exist"
+    );
 }
 
 #[test]
@@ -201,6 +220,32 @@ fn tiling_query_surfaces_extensions_layout_picker_with_current_value() {
     );
 }
 
+struct PeakOpenCase {
+    connector: &'static str,
+    expected_focus: &'static str,
+}
+
+fn assert_peak_result_opens_and_reveals(rt: &mut Panel, case: PeakOpenCase) {
+    let connector = case.connector;
+    let _ = rt.update_state(|s, tx| {
+        s.select_display(connector);
+        s.search_query.replace_text("peak");
+        tx.scroll_to_y("settings-page-scroll", 0.0);
+        true
+    });
+    let _ = step_expect_frame(rt, &format!("peak query on {connector} before open"));
+    click_key(
+        rt,
+        &format!("settings-search-result-hdr-open-config-{connector}"),
+    );
+    assert!(rt.inspect_state(|s| s.search_query.text.is_empty()));
+    assert!(
+        has_key(rt, &format!("settings-row-hdr-open-config-{connector}"))
+            && has_key(rt, &format!("hdr-open-config-{connector}-btn"))
+    );
+    assert_eq!(focused_key(rt).as_deref(), Some(case.expected_focus));
+}
+
 #[test]
 fn peak_query_with_hdr_off_stays_discoverable_with_prerequisite_and_toml_guidance() {
     let (_host, mut rt) = open_page(SettingsPage::Displays);
@@ -246,6 +291,21 @@ fn peak_query_with_hdr_off_stays_discoverable_with_prerequisite_and_toml_guidanc
     assert_eq!(parent.label, "Allow unverified HDR (EDID override)");
     assert_eq!(parent.scroll_key, "settings-row-hdr-force-capable-eDP-1");
     assert_eq!(parent.focus_key, "hdr-force-capable-eDP-1");
+
+    assert_peak_result_opens_and_reveals(
+        &mut rt,
+        PeakOpenCase {
+            connector: "DP-1",
+            expected_focus: "displays-hdr-toggle-DP-1",
+        },
+    );
+    assert_peak_result_opens_and_reveals(
+        &mut rt,
+        PeakOpenCase {
+            connector: "eDP-1",
+            expected_focus: "hdr-force-capable-eDP-1",
+        },
+    );
 }
 
 #[test]
