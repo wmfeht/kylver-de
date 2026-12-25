@@ -55,8 +55,32 @@ fn assert_badge_labels() {
             Some("Switch to Firefox"),
         ),
         (
-            Some(OverviewSelectedAction::Restore("Notes".to_owned())),
+            Some(OverviewSelectedAction::Restore {
+                target: "Notes".to_owned(),
+                destination: None,
+            }),
             Some("Restore Notes"),
+        ),
+        (
+            Some(OverviewSelectedAction::Restore {
+                target: "Firefox".to_owned(),
+                destination: Some("WS 1".to_owned()),
+            }),
+            Some("Restore Firefox to WS 1"),
+        ),
+        (
+            Some(OverviewSelectedAction::Restore {
+                target: "Firefox".to_owned(),
+                destination: Some("DP-1 · WS 2".to_owned()),
+            }),
+            Some("Restore Firefox to DP-1 · WS 2"),
+        ),
+        (
+            Some(OverviewSelectedAction::Restore {
+                target: "   ".to_owned(),
+                destination: Some("WS 3".to_owned()),
+            }),
+            Some("Restore window to WS 3"),
         ),
         (None, None),
     ];
@@ -89,7 +113,6 @@ fn assert_launch_badges(engine: &mut SsdEngine, tokens: &SemanticTokens, look: &
     ));
     let normal_match_bar = compile(badge_filter_spec(2, 0, None));
     let zero_bar = compile(badge_filter_spec(0, 0, None));
-
     let keys = std::collections::BTreeSet::from([
         ghost_only_bar.cache_key,
         mixed_launch_bar.cache_key,
@@ -98,6 +121,7 @@ fn assert_launch_badges(engine: &mut SsdEngine, tokens: &SemanticTokens, look: &
         zero_bar.cache_key,
     ]);
     assert_eq!(keys.len(), 5);
+    assert_restore_destination_cache_keys();
     assert_eq!(
         (
             ghost_only_bar.height,
@@ -116,6 +140,25 @@ fn assert_launch_badges(engine: &mut SsdEngine, tokens: &SemanticTokens, look: &
         (&normal_match_bar, &zero_bar),
     );
     assert_long_mixed_action_clipped(engine, tokens);
+}
+
+fn assert_restore_destination_cache_keys() {
+    let key = |dest: Option<&str>| {
+        overview_filter_bar_cache_key(
+            &badge_filter_spec(
+                1,
+                1,
+                Some(OverviewSelectedAction::Restore {
+                    target: "Firefox".to_owned(),
+                    destination: dest.map(str::to_owned),
+                }),
+            ),
+            1,
+        )
+    };
+    let keys =
+        std::collections::BTreeSet::from([key(None), key(Some("WS 1")), key(Some("DP-1 · WS 2"))]);
+    assert_eq!(keys.len(), 3);
 }
 
 fn assert_launch_badge_colors(

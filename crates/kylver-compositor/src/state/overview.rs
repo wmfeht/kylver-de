@@ -207,7 +207,14 @@ fn resolve_overview_selected_action(
         OverviewItemId::Window(win_id) => {
             let target = resolve_window_action_target(state, *win_id);
             if state.core.is_window_stashed(*win_id) {
-                Some(OverviewSelectedAction::Restore(target))
+                let plan = state.core.stash_restore_plan(*win_id)?;
+                if plan.destination_missing() {
+                    return None;
+                }
+                Some(OverviewSelectedAction::Restore {
+                    target,
+                    destination: plan.here_destination_label(),
+                })
             } else {
                 Some(OverviewSelectedAction::Switch(target))
             }
