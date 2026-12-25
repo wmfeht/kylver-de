@@ -432,7 +432,8 @@ function Panel.render(state: PowerState, panel_ctx: PanelCtx): ViewNode
 	local panel_width = if type(panel_ctx.width) == "number" and panel_ctx.width > 0 then panel_ctx.width else 330
 	local chart_width = panel_width
 	local stat_gap = 8
-	local half_w = math.max(0, math.floor((panel_width - stat_gap) / 2))
+	local stat_cols = if panel_width >= 260 then 3 else 2
+	local stat_w = math.max(0, math.floor((panel_width - stat_gap * (stat_cols - 1)) / stat_cols))
 
 	local has_profiles = state.profiles_available or #state.profiles > 0
 	local available_profiles = if #state.profiles > 0
@@ -459,7 +460,6 @@ function Panel.render(state: PowerState, panel_ctx: PanelCtx): ViewNode
 		local charging = Panel.is_charging(b.state)
 		local low = (b.state == "discharging" and pct <= 10)
 		local glyph = Panel.battery_glyph(b)
-		local time_label = if charging then "Time to full" else "Time left"
 		local time_secs = if charging then b.time_to_full else b.time_to_empty
 		local time_value = Panel.format_duration(time_secs)
 		local charge_limit_fraction: number? = if state.charge_limit_supported and state.charge_limit_enabled
@@ -501,14 +501,13 @@ function Panel.render(state: PowerState, panel_ctx: PanelCtx): ViewNode
 			ui.grid({
 				key = "power_stats_grid",
 				width = panel_width,
-				columns = 2,
+				columns = stat_cols,
 				col_gap = stat_gap,
 				row_gap = 8,
 			}, {
-				stat_tile("Capacity", string.format("%.1f Wh", b.energy_full or 0), nil, half_w),
-				stat_tile("Health", string.format("%d%%", math.floor(battery_health_pct(b) + 0.5)), nil, half_w),
-				stat_tile(time_label, time_value, nil, half_w),
-				stat_tile("Power Rate", string.format("%.1f W", b.energy_rate or 0), nil, half_w),
+				stat_tile("Capacity", string.format("%.1f Wh", b.energy_full or 0), nil, stat_w),
+				stat_tile("Health", string.format("%d%%", math.floor(battery_health_pct(b) + 0.5)), nil, stat_w),
+				stat_tile("Power Rate", string.format("%.1f W", b.energy_rate or 0), nil, stat_w),
 			})
 		)
 		table.insert(children, ui.section_header({ width = panel_width, title = "Last 24 Hours" }))

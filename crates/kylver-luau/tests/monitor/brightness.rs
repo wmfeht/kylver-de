@@ -72,7 +72,10 @@ fn check_internal_display_and_list(mgr: &mut ExtensionManager) {
         has_key(&panel_edp, "multi_monitor_brightness_section"),
         "expected compact multi-monitor brightness list when >= 2 outputs are available"
     );
-    assert!(has_key(&panel_edp, "multi_brightness_slider:eDP-1"));
+    assert!(
+        !has_key(&panel_edp, "multi_brightness_slider:eDP-1"),
+        "selected monitor must not repeat in the other-displays brightness list"
+    );
     assert!(has_key(&panel_edp, "multi_brightness_slider:DP-1"));
     assert!(
         !has_key(&panel_edp, "multi_brightness_slider:HDMI-A-1"),

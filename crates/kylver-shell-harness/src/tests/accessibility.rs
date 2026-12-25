@@ -62,7 +62,7 @@ fn scenes_name_clickable_buttons_and_expose_slider_actions() {
     }
     assert!(audit.violations.is_empty(), "{:?}", audit.violations);
     assert!(audit.buttons.len() >= 200, "{:?}", audit.buttons);
-    for (panel, minimum) in [("audio", 4), ("monitor", 4), ("media", 1)] {
+    for (panel, minimum) in [("audio", 4), ("monitor", 3), ("media", 1)] {
         let prefix = format!("luau:kylver.{panel}:");
         let count = audit
             .sliders
