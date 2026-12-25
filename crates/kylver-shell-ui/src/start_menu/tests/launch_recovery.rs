@@ -309,3 +309,109 @@ fn missing_recent_file_removal_succeeds_after_confirmation() {
         Some("Removed missing recent entry")
     );
 }
+
+#[test]
+fn successful_recent_file_open_stays_hidden_and_clears_pending_state() {
+    let path = "/home/tester/notes/design-plan.md";
+    let mut menu = MenuPanel::default_visible();
+    open_and_activate_recent(&mut menu, path);
+    assert!(!menu.state().visible);
+    assert_eq!(
+        menu.actions(),
+        vec![
+            ShellAction::OpenFile(path.to_owned()),
+            ShellAction::HideLauncher,
+        ]
+    );
+
+    let ok = send_launch_result(
+        &mut menu,
+        LaunchReply {
+            kind: "file",
+            target: path,
+            terminal: false,
+            outcome: Ok(()),
+        },
+    );
+    assert_eq!(ok["applied"], true);
+    assert!(!menu.state().visible);
+    assert!(matches!(
+        menu.state().launch_state,
+        LaunchRecoveryState::Idle
+    ));
+}
+
+#[test]
+fn existing_recent_file_open_failure_hides_remove_button() {
+    let path = "/home/tester/notes/design-plan.md";
+    let mut menu = MenuPanel::default_visible();
+    open_and_activate_recent(&mut menu, path);
+    let _ = menu.actions();
+
+    let fail_reply = send_launch_result(
+        &mut menu,
+        LaunchReply {
+            kind: "file",
+            target: path,
+            terminal: false,
+            outcome: Err(("permission denied", false)),
+        },
+    );
+    menu.frame(0.0);
+    assert_eq!(fail_reply["applied"], true);
+    assert_eq!(
+        (
+            menu.state().visible,
+            menu.state().recent_expanded,
+            menu.state().can_remove_missing_recent(),
+        ),
+        (true, true, false)
+    );
+    assert_hint_contains(&menu, "permission denied");
+    assert_recovery_buttons(&menu, false);
+}
+
+#[test]
+fn typing_new_query_while_launch_pending_discards_delayed_failure() {
+    let mut menu = MenuPanel::default_visible();
+    menu.panel.on_keyboard_enter();
+    menu.type_text("> missing-tool");
+    menu.press(Key::Enter);
+    let _ = menu.actions();
+    assert!(matches!(
+        menu.state().launch_state,
+        LaunchRecoveryState::Pending(_)
+    ));
+
+    menu.update(StartMenuState::on_show);
+    assert!(matches!(
+        menu.state().launch_state,
+        LaunchRecoveryState::Pending(_)
+    ));
+    menu.type_text("fire");
+    menu.update(|s| s.search_selected = 1);
+    assert!(matches!(
+        menu.state().launch_state,
+        LaunchRecoveryState::Idle
+    ));
+
+    let stale = send_launch_result(
+        &mut menu,
+        LaunchReply {
+            kind: "command",
+            target: "missing-tool",
+            terminal: false,
+            outcome: Err(("delayed failure", false)),
+        },
+    );
+    menu.frame(0.0);
+    assert_eq!(stale["applied"], false);
+    assert_eq!(
+        (
+            menu.state().query.text.as_str(),
+            menu.state().search_selected,
+            menu.state().status_hint.is_none(),
+        ),
+        ("fire", 1, true)
+    );
+}

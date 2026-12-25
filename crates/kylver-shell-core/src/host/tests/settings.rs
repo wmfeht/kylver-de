@@ -181,6 +181,7 @@ fn settings_host(hub: &ServiceHub, ext_mgr: &Arc<Mutex<ExtensionManager>>) -> (T
         settings_bin_override: None,
         launched_desktop_apps: None,
         clipboard_override: None,
+        launch_override: None,
         audio_test_sound_override: None,
     };
 

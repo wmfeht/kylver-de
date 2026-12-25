@@ -151,12 +151,14 @@ pub(super) fn parse_launcher_reload_response(
             let recent_status = data
                 .get("recent_status")
                 .and_then(serde_json::Value::as_str);
-            let recent_empty = recent_status == Some("empty") || recent == 0;
+            let recent_disabled = recent_status == Some("disabled");
+            let recent_empty = !recent_disabled && (recent_status == Some("empty") || recent == 0);
             Ok(LauncherReloadStatus::Completed {
                 apps: count("apps"),
                 windows: count("windows"),
                 recent,
                 recent_empty,
+                recent_disabled,
             })
         }
         ControlResponse::Ok { data: None, .. } => Ok(LauncherReloadStatus::Requested),
@@ -202,7 +204,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_launcher_reload_response_distinguishes_requested_completed_and_failed() {
+    fn parse_launcher_reload_response_distinguishes_requested_empty_and_disabled() {
         assert_eq!(
             parse_launcher_reload_response(ControlResponse::ok("Dispatched launcher refresh"))
                 .expect("ack ok"),
@@ -225,8 +227,33 @@ mod tests {
                 windows: 0,
                 recent: 0,
                 recent_empty: true,
+                recent_disabled: false,
             }
         );
+        assert_eq!(
+            parse_launcher_reload_response(ControlResponse::ok_data(
+                "ok",
+                serde_json::json!({
+                    "completed": true,
+                    "apps": 3,
+                    "windows": 1,
+                    "recent": 0,
+                    "recent_status": "disabled",
+                })
+            ))
+            .expect("disabled completed ok"),
+            LauncherReloadStatus::Completed {
+                apps: 3,
+                windows: 1,
+                recent: 0,
+                recent_empty: false,
+                recent_disabled: true,
+            }
+        );
+    }
+
+    #[test]
+    fn parse_launcher_reload_response_reports_rescan_and_ipc_failures() {
         assert!(
             parse_launcher_reload_response(ControlResponse::ok_data(
                 "ok",

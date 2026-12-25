@@ -259,6 +259,7 @@ fn launcher_reload_distinguishes_requested_empty_completed_and_failed() {
         windows: 0,
         recent: 0,
         recent_empty: true,
+        recent_disabled: false,
     }));
     state.reload_launcher();
     assert_eq!(
@@ -268,10 +269,25 @@ fn launcher_reload_distinguishes_requested_empty_completed_and_failed() {
     assert!(state.save_error.is_none());
 
     host.set_launcher_reload_result(Ok(LauncherReloadStatus::Completed {
+        apps: 5,
+        windows: 1,
+        recent: 0,
+        recent_empty: false,
+        recent_disabled: true,
+    }));
+    state.reload_launcher();
+    assert_eq!(
+        state.status_banner.as_deref(),
+        Some("Reloaded launcher providers (5 apps, 1 windows, recent files disabled)")
+    );
+    assert!(state.save_error.is_none());
+
+    host.set_launcher_reload_result(Ok(LauncherReloadStatus::Completed {
         apps: 12,
         windows: 2,
         recent: 4,
         recent_empty: false,
+        recent_disabled: false,
     }));
     state.reload_launcher();
     assert_eq!(
@@ -289,5 +305,5 @@ fn launcher_reload_distinguishes_requested_empty_completed_and_failed() {
         state.save_error.as_deref(),
         Some("Launcher rescan failed: could not read recently-used.xbel")
     );
-    assert_eq!(host.launcher_reloads(), 4);
+    assert_eq!(host.launcher_reloads(), 5);
 }

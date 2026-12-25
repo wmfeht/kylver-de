@@ -72,68 +72,227 @@ fn parse_recorded_payload(
     serde_json::from_str(&recorded[idx].1[0]).expect("parse payload json")
 }
 
+#[track_caller]
+fn assert_non_empty_error(payload: &serde_json::Value) {
+    assert!(
+        payload["error"]
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty()),
+        "expected non-empty error string in payload: {payload}"
+    );
+}
+
+struct TestLaunchHost {
+    hub: ServiceHub,
+    runtime: HostRuntime<MockHostTransport>,
+    event_loop: EventLoop<'static, HostRuntime<MockHostTransport>>,
+    commands: RecordedCommands,
+}
+
+impl TestLaunchHost {
+    fn new(hub: ServiceHub, stay_awake: PathBuf) -> Self {
+        let (runtime, event_loop, commands) = setup_launch_test_host(hub.clone(), stay_awake);
+        Self {
+            hub,
+            runtime,
+            event_loop,
+            commands,
+        }
+    }
+
+    fn dispatch(&mut self, action: ShellAction, idx: usize) -> serde_json::Value {
+        self.runtime.handle_action(action);
+        drive_until_commands(
+            &mut self.event_loop,
+            &mut self.runtime,
+            &self.commands,
+            idx + 1,
+        );
+        parse_recorded_payload(
+            &self.commands.lock().expect("commands lock"),
+            idx,
+            "launch-result",
+        )
+    }
+}
+
+#[track_caller]
+fn assert_launch_outcome(
+    payload: &serde_json::Value,
+    expected_kind: &str,
+    expected_terminal: bool,
+    expected_missing_file: Option<bool>,
+) {
+    let expect_ok = expected_missing_file.is_none();
+    assert_eq!(
+        (
+            payload["kind"].as_str(),
+            payload["terminal"].as_bool(),
+            payload["ok"].as_bool(),
+        ),
+        (
+            Some(expected_kind),
+            Some(expected_terminal),
+            Some(expect_ok)
+        )
+    );
+    if let Some(missing) = expected_missing_file {
+        assert_eq!(payload["missing_file"].as_bool(), Some(missing));
+        assert_non_empty_error(payload);
+    } else {
+        assert!(payload["error"].is_null(), "unexpected error: {payload}");
+    }
+}
+
 #[test]
 fn host_reports_app_command_and_missing_file_outcomes_without_stale_overwrite() {
     let tmp = tempfile::TempDir::new().expect("tempdir");
-    let paths = kylver_services::ServicePaths::in_dir(tmp.path());
-    let hub = ServiceHub::with_paths(paths);
-    let (mut runtime, mut event_loop, commands) =
-        setup_launch_test_host(hub.clone(), tmp.path().join("stay-awake"));
+    let hub = ServiceHub::with_paths(kylver_services::ServicePaths::in_dir(tmp.path()));
+    let mut host = TestLaunchHost::new(hub, tmp.path().join("stay-awake"));
 
-    runtime.handle_action(ShellAction::LaunchApp {
-        program: "kylver-definitely-missing-binary-435".to_owned(),
-        args: Vec::new(),
-        terminal: false,
-    });
-    drive_until_commands(&mut event_loop, &mut runtime, &commands, 1);
-    let app_fail =
-        parse_recorded_payload(&commands.lock().expect("commands lock"), 0, "launch-result");
-    assert_eq!(app_fail["kind"], "app");
-    assert_eq!(app_fail["ok"], false);
-    assert_eq!(app_fail["missing_file"], false);
+    let app_fail = host.dispatch(
+        ShellAction::LaunchApp {
+            program: "kylver-definitely-missing-binary-435".to_owned(),
+            args: Vec::new(),
+            terminal: false,
+        },
+        0,
+    );
+    assert_launch_outcome(&app_fail, "app", false, Some(false));
 
-    runtime.handle_action(ShellAction::RunCommand {
-        command: "kylver-definitely-missing-cmd-435".to_owned(),
-        terminal: false,
-    });
-    drive_until_commands(&mut event_loop, &mut runtime, &commands, 2);
-    let cmd_fail =
-        parse_recorded_payload(&commands.lock().expect("commands lock"), 1, "launch-result");
-    assert_eq!(cmd_fail["kind"], "command");
-    assert_eq!(cmd_fail["ok"], false);
-    assert!(hub.snapshot().launcher.command_history.is_empty());
+    let app_ok = host.dispatch(
+        ShellAction::LaunchApp {
+            program: "true".to_owned(),
+            args: Vec::new(),
+            terminal: false,
+        },
+        1,
+    );
+    assert_launch_outcome(&app_ok, "app", false, None);
+
+    let cmd_fail = host.dispatch(
+        ShellAction::RunCommand {
+            command: "kylver-definitely-missing-cmd-435".to_owned(),
+            terminal: false,
+        },
+        2,
+    );
+    assert_launch_outcome(&cmd_fail, "command", false, Some(false));
+    assert!(host.hub.snapshot().launcher.command_history.is_empty());
 
     let missing_file = tmp.path().join("deleted.md");
-    runtime.handle_action(ShellAction::OpenFile(
-        missing_file.to_string_lossy().into_owned(),
-    ));
-    drive_until_commands(&mut event_loop, &mut runtime, &commands, 3);
-    let file_fail =
-        parse_recorded_payload(&commands.lock().expect("commands lock"), 2, "launch-result");
-    assert_eq!(file_fail["kind"], "file");
-    assert_eq!(file_fail["ok"], false);
-    assert_eq!(file_fail["missing_file"], true);
+    let file_fail = host.dispatch(
+        ShellAction::OpenFile(missing_file.to_string_lossy().into_owned()),
+        3,
+    );
+    assert_launch_outcome(&file_fail, "file", false, Some(true));
 
-    runtime.handle_action(ShellAction::RunCommand {
-        command: "true".to_owned(),
-        terminal: false,
-    });
-    drive_until_commands(&mut event_loop, &mut runtime, &commands, 4);
-    let cmd_ok =
-        parse_recorded_payload(&commands.lock().expect("commands lock"), 3, "launch-result");
-    assert_eq!(cmd_ok["kind"], "command");
-    assert_eq!(cmd_ok["ok"], true);
-    assert_eq!(hub.snapshot().launcher.command_history.entries.len(), 1);
+    let cmd_ok = host.dispatch(
+        ShellAction::RunCommand {
+            command: "true".to_owned(),
+            terminal: false,
+        },
+        4,
+    );
+    assert_launch_outcome(&cmd_ok, "command", false, None);
+    assert_eq!(
+        host.hub.snapshot().launcher.command_history.entries.len(),
+        1
+    );
 
-    runtime.handle_launch_outcome(LaunchOutcome::Launch(LaunchResult {
-        seq: runtime.launch_seq.wrapping_sub(1),
-        kind: "command",
-        target: "true".to_owned(),
-        terminal: false,
-        error: Some("stale".to_owned()),
-        missing_file: false,
+    host.runtime
+        .handle_launch_outcome(LaunchOutcome::Launch(LaunchResult {
+            seq: host.runtime.launch_seq.wrapping_sub(1),
+            kind: "command",
+            target: "true".to_owned(),
+            terminal: false,
+            error: Some("stale".to_owned()),
+            missing_file: false,
+        }));
+    assert_eq!(host.commands.lock().expect("commands lock").len(), 5);
+}
+
+fn setup_injected_launch_host(
+    tmp: &tempfile::TempDir,
+) -> (TestLaunchHost, Arc<Mutex<Result<(), String>>>) {
+    let hub = ServiceHub::with_paths(kylver_services::ServicePaths::in_dir(tmp.path()));
+    let mut host = TestLaunchHost::new(hub, tmp.path().join("stay-awake-injected"));
+    let next_result: Arc<Mutex<Result<(), String>>> = Arc::new(Mutex::new(Ok(())));
+    let next_result_cb = Arc::clone(&next_result);
+    host.runtime.launch_override = Some(Arc::new(move |_kind, _target, _terminal| {
+        next_result_cb.lock().expect("result lock").clone()
     }));
-    assert_eq!(commands.lock().expect("commands lock").len(), 4);
+    (host, next_result)
+}
+
+#[test]
+fn host_reports_terminal_app_and_command_outcomes_via_injected_spawner() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let (mut host, next_result) = setup_injected_launch_host(&tmp);
+
+    *next_result.lock().expect("result lock") = Err("no terminal emulator".to_owned());
+    let term_app_fail = host.dispatch(
+        ShellAction::LaunchApp {
+            program: "btop".to_owned(),
+            args: Vec::new(),
+            terminal: true,
+        },
+        0,
+    );
+    assert_launch_outcome(&term_app_fail, "app", true, Some(false));
+
+    *next_result.lock().expect("result lock") = Ok(());
+    let term_app_ok = host.dispatch(
+        ShellAction::LaunchApp {
+            program: "btop".to_owned(),
+            args: Vec::new(),
+            terminal: true,
+        },
+        1,
+    );
+    assert_launch_outcome(&term_app_ok, "app", true, None);
+
+    *next_result.lock().expect("result lock") = Err("terminal exited".to_owned());
+    let term_cmd_fail = host.dispatch(
+        ShellAction::RunCommand {
+            command: "htop".to_owned(),
+            terminal: true,
+        },
+        2,
+    );
+    assert_launch_outcome(&term_cmd_fail, "command", true, Some(false));
+    assert!(host.hub.snapshot().launcher.command_history.is_empty());
+
+    *next_result.lock().expect("result lock") = Ok(());
+    let term_cmd_ok = host.dispatch(
+        ShellAction::RunCommand {
+            command: "htop".to_owned(),
+            terminal: true,
+        },
+        3,
+    );
+    assert_launch_outcome(&term_cmd_ok, "command", true, None);
+    assert_eq!(
+        host.hub.snapshot().launcher.command_history.entries.len(),
+        1
+    );
+}
+
+#[test]
+fn host_reports_existing_file_outcomes_via_injected_spawner() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let (mut host, next_result) = setup_injected_launch_host(&tmp);
+    let existing_file = tmp.path().join("present.md");
+    std::fs::write(&existing_file, "# present\n").expect("write existing file");
+    let existing_path = existing_file.to_string_lossy().into_owned();
+
+    *next_result.lock().expect("result lock") = Err("xdg-open failed".to_owned());
+    let file_fail = host.dispatch(ShellAction::OpenFile(existing_path.clone()), 0);
+    assert_launch_outcome(&file_fail, "file", false, Some(false));
+
+    *next_result.lock().expect("result lock") = Ok(());
+    let file_ok = host.dispatch(ShellAction::OpenFile(existing_path), 1);
+    assert_launch_outcome(&file_ok, "file", false, None);
 }
 
 #[test]
@@ -159,6 +318,7 @@ fn host_remove_recent_file_reports_failure_and_success() {
     );
     assert_eq!(fail_payload["ok"], false);
     assert_eq!(fail_payload["removed"], false);
+    assert_non_empty_error(&fail_payload);
 
     let ok_dir = tempfile::TempDir::new().expect("ok tempdir");
     let ok_paths = kylver_services::ServicePaths::in_dir(ok_dir.path());
@@ -203,10 +363,15 @@ fn host_launcher_refresh_distinguishes_empty_success_from_rescan_failure() {
     let (mut runtime, _loop, commands) = setup_launch_test_host(hub, tmp.path().join("stay-awake"));
 
     let empty = runtime.handle_launcher_refresh().expect("empty refresh ok");
-    assert_eq!(empty["completed"], true);
-    assert_eq!(empty["apps"], 0);
-    assert_eq!(empty["recent"], 0);
-    assert_eq!(empty["recent_status"], "empty");
+    assert_eq!(
+        (
+            empty["completed"].as_bool(),
+            empty["apps"].as_u64(),
+            empty["recent"].as_u64(),
+            empty["recent_status"].as_str(),
+        ),
+        (Some(true), Some(0), Some(0), Some("empty"))
+    );
     assert_eq!(commands.lock().expect("commands lock").len(), 1);
 
     std::fs::create_dir_all(&xbel_path).expect("create unreadable xbel dir");
@@ -227,5 +392,21 @@ fn host_launcher_refresh_distinguishes_empty_success_from_rescan_failure() {
     assert!(
         pins_err.contains("pins.toml"),
         "unexpected error: {pins_err}"
+    );
+
+    std::fs::remove_file(&pins_path).expect("remove malformed pins");
+    let bad_app_dir = tmp.path().join("not-a-dir");
+    std::fs::write(&bad_app_dir, "file").expect("write file as app dir");
+    let mut bad_paths = kylver_services::ServicePaths::in_dir(tmp.path());
+    bad_paths.app_dirs = vec![bad_app_dir.clone()];
+    let bad_hub = ServiceHub::with_paths(bad_paths);
+    let (mut bad_rt, _bad_loop, _bad_cmds) =
+        setup_launch_test_host(bad_hub, tmp.path().join("stay-awake-bad-app-dir"));
+    let app_dir_err = bad_rt
+        .handle_launcher_refresh()
+        .expect_err("unreadable app dir must fail");
+    assert!(
+        app_dir_err.contains(&bad_app_dir.display().to_string()),
+        "unexpected error: {app_dir_err}"
     );
 }

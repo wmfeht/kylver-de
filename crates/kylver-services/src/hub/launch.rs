@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use super::{ServiceHub, ServiceHubInner, ServiceSlice};
-use crate::launcher::remove_recent_file;
+use crate::launcher::{LoadFromParams, remove_recent_file};
 use crate::{
     CommandHistoryStore, LauncherRefreshReport, LauncherSnapshot, OpenWindowEntry, PinStore,
     RecentFilesStatus, RemovedPin, ServiceError, ThemePaletteSummary, scan_path_executables_from,
@@ -28,22 +28,22 @@ impl ServiceHubInner {
             .as_deref()
             .map(CommandHistoryStore::load_from_path);
         let path_executables = scan_path_executables_from(&self.paths.path_dirs);
-        let errors = self.collect_launcher_scan_errors();
-        let mut next = LauncherSnapshot::load_from_with_themes(
-            &self.paths.app_dirs,
-            self.paths.pins.as_deref(),
-            self.paths.recent_xbel.as_deref(),
+        let mut errors = self.collect_app_dir_errors();
+        let pins = self.load_pins_checked(&mut errors);
+        let mut next = LauncherSnapshot::load_from_with_loaded_pins(LoadFromParams {
+            app_dirs: &self.paths.app_dirs,
+            pins,
+            recent_xbel_path: self.paths.recent_xbel.as_deref(),
             max_recent,
-            &[],
-            Some(&self.icon_cache),
-            &theme_names,
-        )
+            windows: &[],
+            icon_cache: Some(&self.icon_cache),
+            theme_names: &theme_names,
+        })
         .with_theme_palettes(theme_palettes)
         .with_command_runner_data(
             disk_command_history.clone().unwrap_or_default(),
             path_executables,
         );
-        let mut errors = errors;
         if next.recent_files_status == RecentFilesStatus::Unavailable {
             errors.push("could not read recently-used.xbel".to_owned());
         }
@@ -76,19 +76,29 @@ impl ServiceHubInner {
         }
     }
 
-    fn collect_launcher_scan_errors(&self) -> Vec<String> {
-        let mut errors = Vec::new();
-        for dir in &self.paths.app_dirs {
-            if dir.exists() && std::fs::read_dir(dir).is_err() {
-                errors.push(format!("could not read app directory {}", dir.display()));
+    fn collect_app_dir_errors(&self) -> Vec<String> {
+        self.paths
+            .app_dirs
+            .iter()
+            .filter_map(|dir| {
+                let err = std::fs::read_dir(dir).err()?;
+                (err.kind() != std::io::ErrorKind::NotFound)
+                    .then(|| format!("could not read app directory {}: {err}", dir.display()))
+            })
+            .collect()
+    }
+
+    fn load_pins_checked(&self, errors: &mut Vec<String>) -> PinStore {
+        let Some(pins_path) = self.paths.pins.as_deref() else {
+            return PinStore::default();
+        };
+        match PinStore::load(pins_path) {
+            Ok(store) => store,
+            Err(err) => {
+                errors.push(format!("could not read pins.toml: {err}"));
+                PinStore::default()
             }
         }
-        if let Some(pins_path) = self.paths.pins.as_deref()
-            && let Err(err) = PinStore::load(pins_path)
-        {
-            errors.push(format!("could not read pins.toml: {err}"));
-        }
-        errors
     }
 }
 

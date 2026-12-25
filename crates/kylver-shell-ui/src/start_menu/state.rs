@@ -589,7 +589,7 @@ impl StartMenuState {
         self.query.focused = true;
         self.clear_context_menu_raw();
         if !matches!(self.launch_state, LaunchRecoveryState::Failed { .. }) {
-            self.clear_status_hint();
+            self.clear_status_hint_preserving_pending_launch();
         }
         self.pending_reveal_pin = None;
         self.selection_missing.clear_all();
@@ -609,14 +609,14 @@ impl StartMenuState {
         self.clear_context_menu_raw();
         self.last_pointer_pos = None;
         self.query.clear();
-        self.clear_status_hint();
+        self.clear_status_hint_preserving_pending_launch();
         self.pending_reveal_pin = None;
         self.selection_missing.clear_all();
         self.release_scrollbars();
         self.rebuild_all();
     }
 
-    pub(crate) fn clear_status_hint(&mut self) {
+    fn clear_status_hint_preserving_pending_launch(&mut self) {
         self.status_hint = None;
         self.copy_state = ClipboardCopyState::Idle;
         if !matches!(self.launch_state, LaunchRecoveryState::Pending(_)) {
@@ -625,12 +625,17 @@ impl StartMenuState {
         self.last_removed_pin = None;
     }
 
+    pub(crate) fn clear_status_hint(&mut self) {
+        self.status_hint = None;
+        self.copy_state = ClipboardCopyState::Idle;
+        self.launch_state = LaunchRecoveryState::Idle;
+        self.last_removed_pin = None;
+    }
+
     pub(crate) fn set_status_hint(&mut self, hint: impl Into<String>) {
         self.status_hint = Some(hint.into());
         self.copy_state = ClipboardCopyState::Idle;
-        if !matches!(self.launch_state, LaunchRecoveryState::Pending(_)) {
-            self.launch_state = LaunchRecoveryState::Idle;
-        }
+        self.launch_state = LaunchRecoveryState::Idle;
         self.last_removed_pin = None;
     }
 

@@ -406,8 +406,13 @@ struct HostRuntime<T: HostTransport> {
     #[cfg(test)]
     clipboard_override: Option<Arc<kylver_services::ClipboardHistoryService>>,
     #[cfg(test)]
+    launch_override: Option<LaunchOverrideFn>,
+    #[cfg(test)]
     audio_test_sound_override: Option<audio::AudioTestSoundCandidates>,
 }
+
+#[cfg(test)]
+type LaunchOverrideFn = Arc<dyn Fn(&str, &str, bool) -> Result<(), String> + Send + Sync>;
 
 struct ShowTooltipParams {
     owner: String,

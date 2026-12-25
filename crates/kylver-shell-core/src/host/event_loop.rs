@@ -245,6 +245,8 @@ impl ShellHost {
             #[cfg(test)]
             clipboard_override: None,
             #[cfg(test)]
+            launch_override: None,
+            #[cfg(test)]
             audio_test_sound_override: None,
         }
     }

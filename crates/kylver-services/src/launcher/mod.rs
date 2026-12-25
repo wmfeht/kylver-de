@@ -119,6 +119,16 @@ pub struct LauncherSnapshot {
     pub path_executables: Vec<String>,
 }
 
+pub(crate) struct LoadFromParams<'a, S: AsRef<str>> {
+    pub(crate) app_dirs: &'a [PathBuf],
+    pub(crate) pins: PinStore,
+    pub(crate) recent_xbel_path: Option<&'a Path>,
+    pub(crate) max_recent: usize,
+    pub(crate) windows: &'a [WindowSummary],
+    pub(crate) icon_cache: Option<&'a XdgIconCache>,
+    pub(crate) theme_names: &'a [S],
+}
+
 impl Default for LauncherSnapshot {
     fn default() -> Self {
         Self::offline()
@@ -177,21 +187,36 @@ impl LauncherSnapshot {
         icon_cache: Option<&XdgIconCache>,
         theme_names: &[S],
     ) -> Self {
-        let apps = load_desktop_apps_from(app_dirs, icon_cache);
-        let open_windows: Vec<OpenWindowEntry> = windows
+        let pins = pins_path.map(PinStore::load_or_default).unwrap_or_default();
+        Self::load_from_with_loaded_pins(LoadFromParams {
+            app_dirs,
+            pins,
+            recent_xbel_path,
+            max_recent,
+            windows,
+            icon_cache,
+            theme_names,
+        })
+    }
+
+    pub(crate) fn load_from_with_loaded_pins<S: AsRef<str>>(params: LoadFromParams<'_, S>) -> Self {
+        let apps = load_desktop_apps_from(params.app_dirs, params.icon_cache);
+        let open_windows: Vec<OpenWindowEntry> = params
+            .windows
             .iter()
             .filter(|w| !w.stashed)
             .map(OpenWindowEntry::from)
             .collect();
-        let (recent_files, recent_files_status) = match recent_xbel_path {
-            _ if max_recent == 0 => (Vec::new(), RecentFilesStatus::Disabled),
-            Some(p) => load_recent_files_with_status(p, max_recent),
+        let (recent_files, recent_files_status) = match params.recent_xbel_path {
+            _ if params.max_recent == 0 => (Vec::new(), RecentFilesStatus::Disabled),
+            Some(p) => load_recent_files_with_status(p, params.max_recent),
             None => (Vec::new(), RecentFilesStatus::Empty),
         };
-        let pins = PinStore::load_effective(pins_path, &apps);
-        let menu_tree = build_kylver_menu_tree(&apps, theme_names);
+        let mut pins = params.pins;
+        pins.seed_defaults_from_apps(&apps);
+        let menu_tree = build_kylver_menu_tree(&apps, params.theme_names);
         let mut theme_palettes = BTreeMap::new();
-        for name in theme_names {
+        for name in params.theme_names {
             let slug = name.as_ref();
             if let Some(tokens) = preset_by_name(slug) {
                 theme_palettes.insert(slug.to_owned(), ThemePaletteSummary::from_tokens(&tokens));
