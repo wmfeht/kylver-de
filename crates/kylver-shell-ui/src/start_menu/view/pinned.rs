@@ -15,8 +15,12 @@ use crate::start_menu::state::{
     StartMenuState, format_pin_shortcut, pinned_tile_key,
 };
 
-pub(super) fn pinned_column(state: &StartMenuState, look: &KylverLook, mode: RenderMode) -> El {
-    let col_header = pinned_header(state, look);
+pub(super) fn pinned_column(
+    state: &StartMenuState,
+    look: &KylverLook,
+    mode: RenderMode,
+    compact: bool,
+) -> El {
     let body_area = if state.pinned_tiles.is_empty() {
         empty_pins(look)
     } else if mode == RenderMode::Component {
@@ -24,18 +28,24 @@ pub(super) fn pinned_column(state: &StartMenuState, look: &KylverLook, mode: Ren
     } else {
         pinned_viewport(state, look, pinned_list(state, look, true))
     };
-    col()
+    let column = col()
         .key("startmenu-pinned-col")
+        .w_full()
         .grow(1.0)
         .shrink()
         .min_w(0.0)
-        .h_full()
-        .child(col_header)
+        .min_h(0.0)
+        .h_full();
+    if compact {
+        return column.child(body_area);
+    }
+    column
+        .child(pinned_header(state, look))
         .child(body_area)
         .child(pinned_preview_strip(state, look))
 }
 
-fn pinned_header(state: &StartMenuState, look: &KylverLook) -> El {
+pub(super) fn pinned_meta_label(state: &StartMenuState, look: &KylverLook) -> El {
     let kit = &look.kit;
     let pin_count = state.pinned_tiles.len();
 
@@ -45,6 +55,14 @@ fn pinned_header(state: &StartMenuState, look: &KylverLook) -> El {
         None => pin_count.to_string(),
     };
 
+    text(header_meta)
+        .key("startmenu-pinned-meta")
+        .font(scaled_font(look, kit.ty.small))
+        .color(kit.c.text_weak)
+}
+
+fn pinned_header(state: &StartMenuState, look: &KylverLook) -> El {
+    let kit = &look.kit;
     super::column_header(look)
         .px(16.0)
         .child(
@@ -54,12 +72,7 @@ fn pinned_header(state: &StartMenuState, look: &KylverLook) -> El {
                 .color(kit.c.text_weak),
         )
         .child(spacer())
-        .child(
-            text(header_meta)
-                .key("startmenu-pinned-meta")
-                .font(scaled_font(look, kit.ty.small))
-                .color(kit.c.text_weak),
-        )
+        .child(pinned_meta_label(state, look))
 }
 
 fn empty_pins(look: &KylverLook) -> El {

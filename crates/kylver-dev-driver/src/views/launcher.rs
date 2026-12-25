@@ -203,7 +203,11 @@ impl LauncherView {
             removed_window: None,
         };
         view.step(16)?;
-        let expected_key = "startmenu-pinned-list";
+        let expected_key = if kylver_shell_ui::start_menu::is_compact_width(cfg.size.0) {
+            "startmenu-pane-switch"
+        } else {
+            "startmenu-pinned-list"
+        };
         ensure!(
             view.panel
                 .cpu_runtime()

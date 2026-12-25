@@ -162,7 +162,7 @@ fn breadcrumbs_trail(breadcrumbs: &[String], look: &KylverLook, mode: RenderMode
             .cursor(Cursor::Pointer)
             .on_press(|s: &mut StartMenuState, tx: &mut Tx| s.return_home(Some(tx)));
     }
-    let mut trail = row().gap(4.0).items_center().child(
+    let mut trail = row().shrink().min_w(0.0).gap(4.0).items_center().child(
         home.child(
             text("HOME")
                 .font(scaled_font(look, look.ty.heading))
@@ -220,6 +220,7 @@ fn search_empty_state(command_mode: bool, look: &KylverLook) -> El {
         .key("startmenu-search-empty")
         .w_full()
         .grow(1.0)
+        .px(24.0)
         .center()
         .gap(6.0)
         .child(look.icon_el(icon, 22.0, kit.c.icon_muted))

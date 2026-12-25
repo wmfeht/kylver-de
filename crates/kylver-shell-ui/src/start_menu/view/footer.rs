@@ -255,30 +255,37 @@ impl FooterButton {
     }
 }
 
-fn footer_bar_shell(
-    state: &StartMenuState,
-    look: &KylverLook,
+struct FooterLayout {
     actions_row: El,
     interactive: bool,
-) -> El {
+    compact: bool,
+}
+
+fn footer_bar_shell(state: &StartMenuState, look: &KylverLook, layout: FooterLayout) -> El {
     let footer_h = (OMACAST_FOOTER_HEIGHT * look.font_scale().max(1.0)).round();
     let r = radius_px(look, PANEL_RADIUS_BASE);
+    let (pad_x, gap) = if layout.compact {
+        (12.0, 8.0)
+    } else {
+        (16.0, 12.0)
+    };
 
     row()
         .key("startmenu-footer")
         .w_full()
+        .min_w(0.0)
         .min_h(footer_h)
-        .px(16.0)
-        .gap(12.0)
+        .px(pad_x)
+        .gap(gap)
         .items_center()
         .fill(omacast_footer_fill(look))
         .corners([0.0, 0.0, r, r])
-        .child(footer_left_block(state, look, interactive))
+        .child(footer_left_block(state, look, layout.interactive))
         .child(spacer())
-        .child(actions_row)
+        .child(layout.actions_row)
 }
 
-pub(super) fn footer_bar(state: &StartMenuState, look: &KylverLook) -> El {
+pub(super) fn footer_bar(state: &StartMenuState, look: &KylverLook, compact: bool) -> El {
     let settings_btn =
         FooterButton::settings()
             .render(look)
@@ -305,10 +312,18 @@ pub(super) fn footer_bar(state: &StartMenuState, look: &KylverLook) -> El {
         actions_row = actions_row.child(btn);
     }
 
-    footer_bar_shell(state, look, actions_row, true)
+    footer_bar_shell(
+        state,
+        look,
+        FooterLayout {
+            actions_row,
+            interactive: true,
+            compact,
+        },
+    )
 }
 
-pub(super) fn component_footer_bar(state: &StartMenuState, look: &KylverLook) -> El {
+pub(super) fn component_footer_bar(state: &StartMenuState, look: &KylverLook, compact: bool) -> El {
     let settings_btn =
         FooterButton::settings()
             .render(look)
@@ -341,5 +356,13 @@ pub(super) fn component_footer_bar(state: &StartMenuState, look: &KylverLook) ->
         actions_row = actions_row.child(btn);
     }
 
-    footer_bar_shell(state, look, actions_row, false)
+    footer_bar_shell(
+        state,
+        look,
+        FooterLayout {
+            actions_row,
+            interactive: false,
+            compact,
+        },
+    )
 }

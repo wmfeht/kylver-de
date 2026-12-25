@@ -5,8 +5,8 @@
 use rune::{PointerPress, Tx};
 
 use super::{
-    HomeFocus, LIST_VIEWPORT_KEY, MENU_VIEWPORT_KEY, PINNED_VIEWPORT_KEY, StartMenuState, ViewMode,
-    pinned_tile_key, row_element_key, tree_row_key,
+    HomeFocus, LIST_VIEWPORT_KEY, MENU_VIEWPORT_KEY, PINNED_VIEWPORT_KEY, QUERY_FIELD_KEY,
+    StartMenuState, ViewMode, pinned_tile_key, row_element_key, tree_row_key,
 };
 
 #[derive(Clone, Copy)]
@@ -136,6 +136,22 @@ impl StartMenuState {
                     tx.scroll_into_view_in(LIST_VIEWPORT_KEY, row_element_key(next))
                 }
             }
+        }
+    }
+
+    pub(crate) fn switch_home_focus(&mut self, focus: HomeFocus, tx: Option<&mut Tx>) {
+        let next = if focus == HomeFocus::Pinned && self.pinned_tiles.is_empty() {
+            HomeFocus::Menu
+        } else {
+            focus
+        };
+        self.home_focus = next;
+        if let Some(tx) = tx {
+            match next {
+                HomeFocus::Menu => self.scroll_menu_selection(tx),
+                HomeFocus::Pinned => self.scroll_pin_selection(tx),
+            }
+            tx.focus(QUERY_FIELD_KEY, true);
         }
     }
 
