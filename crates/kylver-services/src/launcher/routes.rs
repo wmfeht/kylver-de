@@ -179,13 +179,17 @@ fn add_navigation(tree: &mut MenuTree, next_order: &mut impl FnMut() -> usize) {
         parent: "root".to_owned(),
         kind: MenuKind::Menu,
         icon: "clock".to_owned(),
-        label: "Recent".to_owned(),
+        label: "Recent Files".to_owned(),
         title: "Recent Files".to_owned(),
         description: "Recently opened files and folders".to_owned(),
         action_kind: LauncherActionKind::BuiltInRoute {
             route: BuiltInMenuRoute::Recent,
         },
-        aliases: vec!["recents".to_owned(), "recent-files".to_owned()],
+        aliases: vec![
+            "recent".to_owned(),
+            "recents".to_owned(),
+            "recent-files".to_owned(),
+        ],
         order: next_order(),
         ..MenuItem::default()
     });
@@ -357,13 +361,14 @@ fn add_system_menus(tree: &mut MenuTree, next_order: &mut impl FnMut() -> usize)
         parent: "root".to_owned(),
         kind: MenuKind::Menu,
         icon: "power".to_owned(),
-        label: "Session".to_owned(),
+        label: "Session & Power".to_owned(),
         title: "Session & Power".to_owned(),
         description: "Lock, suspend, log out, reboot, or shut down".to_owned(),
         action_kind: LauncherActionKind::Submenu {
             target: "session".to_owned(),
         },
         aliases: vec![
+            "session".to_owned(),
             "power".to_owned(),
             "power-menu".to_owned(),
             "system".to_owned(),

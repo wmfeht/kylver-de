@@ -2,15 +2,18 @@
 
 use kylver_kit::icons::IconName;
 use kylver_kit::look::KylverLook;
+use kylver_services::SessionPowerAction;
 use kylver_services::launcher::{LauncherActionKind, MenuKind, PowerActionKind};
 use kylver_shell_core::{ComponentHost, ShellAction};
-use rune::{Color, Cursor, El, Tx, col, el, row, spacer, text};
+use rune::{Color, Cursor, El, Tx, col, row, spacer, text};
 use rune_kit::TableStyle;
 
-use super::{PANEL_RADIUS_BASE, badge_pill, omacast_footer_fill, radius_px, scaled_font};
+use super::{
+    PANEL_RADIUS_BASE, badge_pill, control_surface_fill, omacast_footer_fill, radius_px,
+    scaled_font,
+};
 use crate::start_menu::state::{
-    COPY_RETRY_BUTTON_KEY, ClipboardCopyState, FOOTER_POWER_ACTIONS, FooterPowerAction,
-    SETTINGS_BUTTON_KEY, StartMenuState, session_power_action_for,
+    COPY_RETRY_BUTTON_KEY, ClipboardCopyState, LOCK_BUTTON_KEY, StartMenuState,
 };
 
 const OMACAST_FOOTER_HEIGHT: f32 = 46.0;
@@ -122,6 +125,46 @@ fn footer_legend(state: &StartMenuState) -> String {
     default_footer_legend(state)
 }
 
+fn footer_description(state: &StartMenuState) -> Option<String> {
+    if state.has_valid_context_menu() || state.status_hint.is_some() {
+        return None;
+    }
+    if state.is_command_mode() {
+        return None;
+    }
+    if state.is_searching() && state.search_rows.is_empty() {
+        return None;
+    }
+    state.selected_footer_description()
+}
+
+fn footer_meta_row(state: &StartMenuState, count_text: &str, look: &KylverLook) -> El {
+    let kit = &look.kit;
+    let mut meta_row = row()
+        .gap(6.0)
+        .items_center()
+        .shrink()
+        .min_w(0.0)
+        .child(
+            text("Kylver")
+                .font(scaled_font(look, kit.ty.small_medium))
+                .color(kit.c.text_strong),
+        )
+        .child(badge_pill(count_text, look, false));
+    if let Some(description) = footer_description(state) {
+        meta_row = meta_row.child(
+            text(description)
+                .key("startmenu-footer-description")
+                .font(scaled_font(look, kit.ty.small))
+                .color(kit.c.text_muted)
+                .truncate()
+                .shrink()
+                .min_w(0.0),
+        );
+    }
+    meta_row
+}
+
 fn footer_left_block(state: &StartMenuState, look: &KylverLook, interactive: bool) -> El {
     let kit = &look.kit;
 
@@ -160,17 +203,7 @@ fn footer_left_block(state: &StartMenuState, look: &KylverLook, interactive: boo
                 .gap(1.0)
                 .shrink()
                 .min_w(0.0)
-                .child(
-                    row()
-                        .gap(6.0)
-                        .items_center()
-                        .child(
-                            text("Kylver")
-                                .font(scaled_font(look, kit.ty.small_medium))
-                                .color(kit.c.text_strong),
-                        )
-                        .child(badge_pill(&count_text, look, false)),
-                )
+                .child(footer_meta_row(state, &count_text, look))
                 .child(footer_hint_row(state, legend, look, interactive)),
         )
 }
@@ -203,7 +236,7 @@ fn retry_copy_button(look: &KylverLook, interactive: bool) -> El {
         })
 }
 
-pub(crate) const FOOTER_SETTINGS_ICON: IconName = IconName::Settings;
+pub(crate) const FOOTER_LOCK_ICON: IconName = IconName::Lock;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct FooterButtonStyle {
@@ -238,76 +271,40 @@ pub(crate) fn footer_button_style(look: &KylverLook, danger: bool) -> FooterButt
     }
 }
 
-pub(crate) const fn footer_power_icon(kind: PowerActionKind) -> IconName {
-    match kind {
-        PowerActionKind::Lock => IconName::Lock,
-        PowerActionKind::Suspend => IconName::Moon,
-        PowerActionKind::Logout => IconName::LogOut,
-        PowerActionKind::Reboot => IconName::Refresh,
-        PowerActionKind::Shutdown => IconName::Power,
-    }
-}
-
-struct FooterButton {
-    key: String,
-    label: &'static str,
-    icon: IconName,
-    danger: bool,
-}
-
-impl FooterButton {
-    fn settings() -> Self {
-        Self {
-            key: SETTINGS_BUTTON_KEY.into(),
-            label: "Settings (Ctrl+,)",
-            icon: FOOTER_SETTINGS_ICON,
-            danger: false,
-        }
-    }
-
-    fn power(idx: usize, action: &FooterPowerAction) -> Self {
-        Self {
-            key: format!("startmenu-power-{idx}"),
-            label: action.label,
-            icon: footer_power_icon(action.kind),
-            danger: action.danger,
-        }
-    }
-
-    fn render(self, look: &KylverLook) -> El {
-        let Self {
-            key,
-            label,
-            icon,
-            danger,
-        } = self;
-        let style = footer_button_style(look, danger);
-        let label = label.to_owned();
-        row()
-            .key(key)
-            .role("button")
-            .label(label.clone())
-            .help(label)
-            .w(OMACAST_FOOTER_ACTION_SIZE)
-            .h(OMACAST_FOOTER_ACTION_SIZE)
-            .center()
-            .radius(radius_px(look, 4.0))
-            .fill(Color::TRANSPARENT)
-            .border(1.0, Color::TRANSPARENT)
-            .hover_group()
-            .hover_fill(style.hover_fill)
-            .hover_border(style.hover_border)
-            .press_fill(style.press_fill)
-            .press_border(style.press_border)
-            .press_scale(0.96)
-            .focus_fill(style.hover_fill)
-            .focus_border(style.hover_border)
-            .cursor(Cursor::Pointer)
-            .child(
-                look.icon_el(icon, 15.0, style.rest_icon)
-                    .group_color(style.hover_icon),
-            )
-    }
+fn lock_shortcut_button(look: &KylverLook) -> El {
+    let kit = &look.kit;
+    let style = footer_button_style(look, false);
+    row()
+        .key(LOCK_BUTTON_KEY)
+        .role("button")
+        .label("Lock")
+        .help("Lock the active desktop session")
+        .min_h(OMACAST_FOOTER_ACTION_SIZE)
+        .px(10.0)
+        .py(4.0)
+        .gap(6.0)
+        .center()
+        .radius(radius_px(look, 4.0))
+        .fill(control_surface_fill(look))
+        .border(1.0, kit.c.border_base)
+        .hover_group()
+        .hover_fill(style.hover_fill)
+        .hover_border(style.hover_border)
+        .press_fill(style.press_fill)
+        .press_border(style.press_border)
+        .press_scale(0.96)
+        .focus_fill(style.hover_fill)
+        .focus_border(style.hover_border)
+        .cursor(Cursor::Pointer)
+        .child(
+            look.icon_el(FOOTER_LOCK_ICON, 14.0, style.rest_icon)
+                .group_color(style.hover_icon),
+        )
+        .child(
+            text("Lock")
+                .font(scaled_font(look, kit.ty.small_medium))
+                .color(kit.c.text_base),
+        )
 }
 
 struct FooterLayout {
@@ -340,37 +337,23 @@ fn footer_bar_shell(state: &StartMenuState, look: &KylverLook, layout: FooterLay
         .child(layout.actions_row)
 }
 
-pub(super) fn footer_bar(state: &StartMenuState, look: &KylverLook, compact: bool) -> El {
-    let settings_btn =
-        FooterButton::settings()
-            .render(look)
-            .on_press(|s: &mut StartMenuState, tx: &mut Tx| {
-                s.trigger_open_settings(Some(tx));
-            });
-
-    let mut actions_row = row()
+fn footer_actions_row(lock_btn: El) -> El {
+    row()
         .key("startmenu-footer-actions")
-        .h(OMACAST_FOOTER_ACTION_SIZE)
-        .gap(4.0)
         .items_center()
-        .child(settings_btn)
-        .child(el().w(1.0).h(16.0).mx(4.0).fill(look.border_subtle));
+        .child(lock_btn)
+}
 
-    for (idx, action) in FOOTER_POWER_ACTIONS.iter().enumerate() {
-        let kind = action.kind;
-        let btn = FooterButton::power(idx, action).render(look).on_press(
-            move |s: &mut StartMenuState, tx: &mut Tx| {
-                s.trigger_power_action(kind, Some(tx));
-            },
-        );
-        actions_row = actions_row.child(btn);
-    }
+pub(super) fn footer_bar(state: &StartMenuState, look: &KylverLook, compact: bool) -> El {
+    let lock_btn = lock_shortcut_button(look).on_press(|s: &mut StartMenuState, tx: &mut Tx| {
+        s.trigger_power_action(PowerActionKind::Lock, Some(tx));
+    });
 
     footer_bar_shell(
         state,
         look,
         FooterLayout {
-            actions_row,
+            actions_row: footer_actions_row(lock_btn),
             interactive: true,
             compact,
         },
@@ -378,44 +361,19 @@ pub(super) fn footer_bar(state: &StartMenuState, look: &KylverLook, compact: boo
 }
 
 pub(super) fn component_footer_bar(state: &StartMenuState, look: &KylverLook, compact: bool) -> El {
-    let settings_btn =
-        FooterButton::settings()
-            .render(look)
-            .on_press(|host: &mut ComponentHost| {
-                host.dispatch(ShellAction::OpenSettings(None));
-                host.dispatch(ShellAction::HideLauncher);
-            });
-
-    let mut actions_row = row()
-        .key("startmenu-footer-actions")
-        .h(OMACAST_FOOTER_ACTION_SIZE)
-        .gap(4.0)
-        .items_center()
-        .child(settings_btn)
-        .child(el().w(1.0).h(16.0).mx(4.0).fill(look.border_subtle));
-
-    for (idx, action) in FOOTER_POWER_ACTIONS.iter().enumerate() {
-        let kind = action.kind;
-        let session_action = session_power_action_for(kind);
-        let btn = FooterButton::power(idx, action).render(look).on_press(
-            move |host: &mut ComponentHost| {
-                let skip_confirm = matches!(kind, PowerActionKind::Lock)
-                    || !host.ctx.snapshot.config.power_confirm_policy().enabled;
-                host.dispatch(ShellAction::HideLauncher);
-                host.dispatch(ShellAction::RequestSessionAction {
-                    action: session_action,
-                    skip_confirm,
-                });
-            },
-        );
-        actions_row = actions_row.child(btn);
-    }
+    let lock_btn = lock_shortcut_button(look).on_press(|host: &mut ComponentHost| {
+        host.dispatch(ShellAction::HideLauncher);
+        host.dispatch(ShellAction::RequestSessionAction {
+            action: SessionPowerAction::Lock,
+            skip_confirm: true,
+        });
+    });
 
     footer_bar_shell(
         state,
         look,
         FooterLayout {
-            actions_row,
+            actions_row: footer_actions_row(lock_btn),
             interactive: false,
             compact,
         },

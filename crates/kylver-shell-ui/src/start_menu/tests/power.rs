@@ -19,31 +19,15 @@ fn power_cases() -> [(PowerActionKind, SessionPowerAction, bool); 5] {
     ]
 }
 
-fn destructive_item_cases() -> [(&'static str, &'static str, SessionPowerAction, &'static str); 4] {
+fn destructive_item_cases() -> [(&'static str, &'static str, SessionPowerAction); 4] {
     [
-        (
-            "session.suspend",
-            "suspend",
-            SessionPowerAction::Suspend,
-            "startmenu-power-1",
-        ),
-        (
-            "session.logout",
-            "log out",
-            SessionPowerAction::Logout,
-            "startmenu-power-2",
-        ),
-        (
-            "session.reboot",
-            "reboot",
-            SessionPowerAction::Reboot,
-            "startmenu-power-3",
-        ),
+        ("session.suspend", "suspend", SessionPowerAction::Suspend),
+        ("session.logout", "log out", SessionPowerAction::Logout),
+        ("session.reboot", "reboot", SessionPowerAction::Reboot),
         (
             "session.shutdown",
             "shut down",
             SessionPowerAction::Shutdown,
-            "startmenu-power-4",
         ),
     ]
 }
@@ -152,7 +136,7 @@ fn power_route_shift_enter_and_shift_click_honor_confirmation_policy() {
     menu.panel.on_keyboard_enter();
     let shift = shift_mods();
 
-    for (item_id, query, session_action, footer_key) in destructive_item_cases() {
+    for (item_id, query, session_action) in destructive_item_cases() {
         // Search: Enter and Shift+Enter both require confirmation.
         select_search_item(&mut menu, query, item_id);
         menu.press(Key::Enter);
@@ -167,7 +151,7 @@ fn power_route_shift_enter_and_shift_click_honor_confirmation_policy() {
         key_repeat(&mut menu, Key::Enter, Mods::default());
         assert!(menu.actions().is_empty());
 
-        // Session list: Enter, Shift+Enter, and Shift-click all require confirmation.
+        // Session & Power list: Enter, Shift+Enter, and Shift-click all require confirmation.
         let idx = select_power_item(&mut menu, item_id);
         menu.press(Key::Enter);
         assert_request(&menu, session_action, false);
@@ -181,28 +165,22 @@ fn power_route_shift_enter_and_shift_click_honor_confirmation_policy() {
         menu.panel.on_modifiers(shift, KeyModifierState::default());
         menu.click_at(row_pos, FRAME);
         assert_request(&menu, session_action, false);
-
-        // Footer: Shift-click and plain click both require confirmation.
-        menu.show();
-        let footer_pos = menu.center(footer_key);
-        menu.panel.on_modifiers(shift, KeyModifierState::default());
-        menu.click_at(footer_pos, FRAME);
-        assert_request(&menu, session_action, false);
-
-        menu.show();
-        menu.panel
-            .on_modifiers(Mods::default(), KeyModifierState::default());
-        menu.click_at(footer_pos, FRAME);
-        assert_request(&menu, session_action, false);
     }
 
-    // Lock stays immediate from search, Session list, and footer.
+    // Lock stays immediate from search, Session & Power list, and the footer shortcut.
     select_search_item(&mut menu, "lock", "session.lock");
     menu.key(Key::Enter, shift);
     assert_request(&menu, SessionPowerAction::Lock, true);
 
     menu.show();
-    let lock_pos = menu.center("startmenu-power-0");
+    let lock_pos = menu.center(LOCK_BUTTON_KEY);
+    menu.panel
+        .on_modifiers(Mods::default(), KeyModifierState::default());
+    menu.click_at(lock_pos, FRAME);
+    assert_request(&menu, SessionPowerAction::Lock, true);
+
+    menu.show();
+    menu.panel.on_modifiers(shift, KeyModifierState::default());
     menu.click_at(lock_pos, FRAME);
     assert_request(&menu, SessionPowerAction::Lock, true);
 }
@@ -221,18 +199,13 @@ fn power_actions_skip_confirmation_only_when_policy_disables_it() {
     let mut menu = MenuPanel::visible(state);
     menu.panel.on_keyboard_enter();
 
-    for (item_id, query, session_action, footer_key) in destructive_item_cases() {
+    for (item_id, query, session_action) in destructive_item_cases() {
         select_search_item(&mut menu, query, item_id);
         menu.press(Key::Enter);
         assert_request(&menu, session_action, true);
 
         select_power_item(&mut menu, item_id);
         menu.key(Key::Enter, shift_mods());
-        assert_request(&menu, session_action, true);
-
-        menu.show();
-        let footer_pos = menu.center(footer_key);
-        menu.click_at(footer_pos, FRAME);
         assert_request(&menu, session_action, true);
     }
 }
@@ -286,14 +259,9 @@ fn conflicting_extension_settings_keep_confirmation_enabled_across_search_sessio
         menu.press(Key::Enter);
         assert_request(&menu, SessionPowerAction::Shutdown, false);
 
-        menu.show();
-        let footer_pos = menu.center("startmenu-power-3");
-        menu.click_at(footer_pos, FRAME);
-        assert_request(&menu, SessionPowerAction::Reboot, false);
-
-        assert_component_footer_policy(launcher_enabled, Some((ext_id, ext_enabled)), false);
+        assert_component_footer_lock(launcher_enabled, Some((ext_id, ext_enabled)));
     }
-    assert_component_footer_policy(false, None, true);
+    assert_component_footer_lock(false, None);
 }
 
 fn component_snapshot(
@@ -313,21 +281,20 @@ fn component_snapshot(
     std::sync::Arc::new(comp_snap)
 }
 
-fn click_component_footer_reboot(
+fn click_component_footer_lock(
     comp_rt: &mut kylver_shell_core::CpuPanelRuntime<kylver_shell_core::ComponentHost>,
     rx: &mpsc::Receiver<ShellAction>,
-    expected_skip_confirm: bool,
 ) {
     use kylver_protocol::shm_ring::PanelGlassSpec;
 
-    let (rx_pos, ry_pos) = comp_rt
+    let (lx, ly) = comp_rt
         .runtime()
-        .find("startmenu-power-3")
-        .expect("component footer reboot button");
+        .find(LOCK_BUTTON_KEY)
+        .expect("component footer Lock button");
     comp_rt.set_modifiers(shift_mods(), KeyModifierState::default());
-    comp_rt.pointer_move(rx_pos, ry_pos);
-    comp_rt.pointer_button(rx_pos, ry_pos, PointerButton::Primary, true);
-    comp_rt.pointer_button(rx_pos, ry_pos, PointerButton::Primary, false);
+    comp_rt.pointer_move(lx, ly);
+    comp_rt.pointer_button(lx, ly, PointerButton::Primary, true);
+    comp_rt.pointer_button(lx, ly, PointerButton::Primary, false);
     let _ = comp_rt
         .step_frame(FRAME, PanelGlassSpec::default())
         .expect("component frame after click");
@@ -336,18 +303,14 @@ fn click_component_footer_reboot(
         vec![
             ShellAction::HideLauncher,
             ShellAction::RequestSessionAction {
-                action: SessionPowerAction::Reboot,
-                skip_confirm: expected_skip_confirm,
+                action: SessionPowerAction::Lock,
+                skip_confirm: true,
             },
         ]
     );
 }
 
-fn assert_component_footer_policy(
-    launcher_enabled: bool,
-    ext_override: Option<(&str, bool)>,
-    expected_skip_confirm: bool,
-) {
+fn assert_component_footer_lock(launcher_enabled: bool, ext_override: Option<(&str, bool)>) {
     use kylver_protocol::shm_ring::PanelGlassSpec;
     use kylver_shell_core::{ComponentHost, CpuPanelRuntime};
 
@@ -365,7 +328,7 @@ fn assert_component_footer_policy(
     comp.on_context(&comp_ctx);
     assert_eq!(
         comp.state().confirm_power_actions_enabled(),
-        !expected_skip_confirm
+        launcher_enabled || ext_override.is_some_and(|(_, enabled)| enabled)
     );
     let (size, scale) = (comp_ctx.logical_size, comp_ctx.scale);
     let host = ComponentHost::new(Box::new(comp), comp_ctx, comp_disp);
@@ -380,13 +343,7 @@ fn assert_component_footer_policy(
     let _ = comp_rt
         .step_frame(0.0, PanelGlassSpec::default())
         .expect("initial component frame");
-    click_component_footer_reboot(&mut comp_rt, &comp_rx, expected_skip_confirm);
-
-    // Updating host.ctx without calling on_context must still drive the emitted policy.
-    let flipped = !expected_skip_confirm;
-    let next_snap = component_snapshot(!flipped, None);
-    comp_rt.inspect_state(|host| host.ctx.snapshot = next_snap);
-    click_component_footer_reboot(&mut comp_rt, &comp_rx, flipped);
+    click_component_footer_lock(&mut comp_rt, &comp_rx);
 }
 
 #[test]

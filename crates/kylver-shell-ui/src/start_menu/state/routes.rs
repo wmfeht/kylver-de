@@ -506,9 +506,9 @@ fn route_display_label(tree: &MenuTree, route: &str) -> String {
         "root" => "Home".to_owned(),
         "apps" => "Apps".to_owned(),
         "windows" => "Open Windows".to_owned(),
-        "recent" => "Recent".to_owned(),
+        "recent" => "Recent Files".to_owned(),
         "themes" => "Themes".to_owned(),
-        "power" => "Power".to_owned(),
+        "power" => "Session & Power".to_owned(),
         other => tree
             .get(other)
             .map_or_else(|| other.to_owned(), |e| e.header_title().to_owned()),

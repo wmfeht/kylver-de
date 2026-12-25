@@ -29,13 +29,12 @@ use rune::{Cx, El, KeyEvent, Tx};
 
 pub use state::{
     COMPACT_WIDTH_THRESHOLD, COPY_RETRY_BUTTON_KEY, ClipboardCopyState, ContextMenuOrigin,
-    ContextMenuState, FOOTER_POWER_ACTIONS, FooterPowerAction, HomeFocus, LIST_VIEWPORT_KEY,
-    MENU_VIEWPORT_KEY, OMACAST_HEIGHT, OMACAST_WIDTH, PAGE_STEP, PINNED_VIEWPORT_KEY, PinnedTile,
-    QUERY_FIELD_KEY, RECENT_FOLDER_ID, RELOAD_THEME_ITEM_ID, SETTINGS_BUTTON_KEY, START_MENU_ID,
-    START_MENU_SLICES, SearchRow, SearchSection, StartMenuState, TreeRow, TreeRowKind, ViewMode,
-    digit_to_pin_index, effective_panel_width, is_compact_width, monogram_for, panel_size,
-    physical_digit_to_pin_index, pinned_tile_key, row_element_key, session_power_action_for,
-    tree_row_key,
+    ContextMenuState, HomeFocus, LIST_VIEWPORT_KEY, LOCK_BUTTON_KEY, MENU_VIEWPORT_KEY,
+    OMACAST_HEIGHT, OMACAST_WIDTH, PAGE_STEP, PINNED_VIEWPORT_KEY, PinnedTile, QUERY_FIELD_KEY,
+    RECENT_FOLDER_ID, RELOAD_THEME_ITEM_ID, START_MENU_ID, START_MENU_SLICES, SearchRow,
+    SearchSection, StartMenuState, TreeRow, TreeRowKind, ViewMode, digit_to_pin_index,
+    effective_panel_width, is_compact_width, monogram_for, panel_size, physical_digit_to_pin_index,
+    pinned_tile_key, row_element_key, session_power_action_for, tree_row_key,
 };
 pub use view::{component_view, view};
 

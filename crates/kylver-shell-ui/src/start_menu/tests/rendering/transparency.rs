@@ -145,11 +145,11 @@ fn check_translucent_controls(rt: &CpuPanelRuntime<StartMenuState>, _look: &Kylv
         panel_inst.fill[3]
     );
 
-    let all_apps_inst = filled_rect(rt, "startmenu-all-apps-btn");
+    let lock_inst = filled_rect(rt, LOCK_BUTTON_KEY);
     assert!(
-        all_apps_inst.fill[3] < 0.30,
-        "All apps button must stay translucent, got {}",
-        all_apps_inst.fill[3]
+        lock_inst.fill[3] < 0.30,
+        "Lock shortcut button must stay translucent, got {}",
+        lock_inst.fill[3]
     );
 }
 

@@ -4,7 +4,7 @@ use kylver_kit::look::KylverLook;
 use rune::{Cursor, El, Tx, col, row, spacer, text};
 
 use super::pinned::{pinned_column, pinned_meta_label};
-use super::tree::{all_apps_button, folder_back_button, menu_column};
+use super::tree::{folder_back_button, menu_column};
 use super::{RenderMode, muted_pill_fill, radius_px, scaled_font};
 use crate::start_menu::state::{HomeFocus, StartMenuState};
 
@@ -27,17 +27,20 @@ pub(super) fn compact_home_body(state: &StartMenuState, look: &KylverLook, mode:
 fn compact_pane_header(state: &StartMenuState, look: &KylverLook, mode: RenderMode) -> El {
     let trailing = match state.home_focus {
         HomeFocus::Menu if mode == RenderMode::Interactive && state.is_in_subfolder() => {
-            folder_back_button(state, look)
+            Some(folder_back_button(state, look))
         }
-        HomeFocus::Menu => all_apps_button(look, mode),
-        HomeFocus::Pinned => pinned_meta_label(state, look),
+        HomeFocus::Menu => None,
+        HomeFocus::Pinned => Some(pinned_meta_label(state, look)),
     };
-    super::column_header(look)
+    let mut header = super::column_header(look)
         .px(12.0)
         .gap(8.0)
         .child(pane_switch(state, look, mode))
-        .child(spacer())
-        .child(trailing)
+        .child(spacer());
+    if let Some(trailing) = trailing {
+        header = header.child(trailing);
+    }
+    header
 }
 
 struct PaneTab {

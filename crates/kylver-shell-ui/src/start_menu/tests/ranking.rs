@@ -265,11 +265,7 @@ fn fi_promotes_best_matches_above_weak_pinned_results() {
         ),
         (
             best_three(),
-            vec![
-                "apps.firefox",
-                "apps.files",
-                "recent./home/kylver/.config/kylver/config.toml"
-            ],
+            vec!["apps.firefox", "apps.files", "recent"],
             true,
             SearchSection::Pinned,
             true,
@@ -279,17 +275,15 @@ fn fi_promotes_best_matches_above_weak_pinned_results() {
         (
             enter_actions_for_row("fi", 0),
             enter_actions_for_row("fi", 1),
-            enter_actions_for_row("fi", 2),
         ),
-        (
-            launch_action("firefox"),
-            launch_action("nautilus"),
-            vec![
-                ShellAction::OpenFile("/home/kylver/.config/kylver/config.toml".to_owned()),
-                ShellAction::HideLauncher,
-            ],
-        )
+        (launch_action("firefox"), launch_action("nautilus"))
     );
+    menu.update(|s| s.search_selected = 2);
+    menu.press(Key::Enter);
+    assert!(matches!(
+        &menu.state().mode,
+        ViewMode::Browse { route, .. } if route == "recent"
+    ));
 }
 
 #[test]

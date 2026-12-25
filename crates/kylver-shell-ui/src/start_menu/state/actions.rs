@@ -5,7 +5,9 @@
 use std::path::Path;
 
 use kylver_services::launcher::actions::parse_exec_argv;
-use kylver_services::launcher::{DisplayRow, LauncherActionKind, OpenWindowEntry, PowerActionKind};
+use kylver_services::launcher::{
+    DisplayRow, LauncherActionKind, MenuKind, OpenWindowEntry, PowerActionKind,
+};
 use kylver_shell_core::{ShellAction, ShellDispatcher};
 use rune::Tx;
 
@@ -83,6 +85,32 @@ impl StartMenuState {
             }
         };
         (!label.is_empty()).then_some(label)
+    }
+
+    pub(crate) fn selected_footer_description(&self) -> Option<String> {
+        let description = match self.active_pane() {
+            Pane::Search => {
+                let entry = self.selected_search_row()?;
+                if entry.row.kind == MenuKind::Calculator {
+                    return None;
+                }
+                entry.row.detail.as_str()
+            }
+            Pane::Browse => {
+                let idx = self.pane_selection(Pane::Browse)?;
+                self.browse_rows.get(idx)?.detail.as_str()
+            }
+            Pane::Menu => {
+                let idx = self.pane_selection(Pane::Menu)?;
+                self.tree_rows.get(idx)?.description.as_str()
+            }
+            Pane::Pinned => {
+                let idx = self.pane_selection(Pane::Pinned)?;
+                self.pinned_tiles.get(idx)?.detail.as_str()
+            }
+        };
+        let trimmed = description.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
     }
 
     fn action_verb_for(&self, action: &LauncherActionKind, label: &str) -> String {

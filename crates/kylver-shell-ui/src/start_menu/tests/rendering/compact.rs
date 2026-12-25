@@ -97,17 +97,32 @@ fn assert_shell_bounds<S>(rt: &CpuPanelRuntime<S>, (vw, vh): (f32, f32), label: 
         "{label}: footer hint {hint:?} overlaps actions {actions:?}"
     );
 
-    for key in [
-        SETTINGS_BUTTON_KEY.to_owned(),
-        "startmenu-power-0".to_owned(),
-        "startmenu-power-1".to_owned(),
-        "startmenu-power-2".to_owned(),
-        "startmenu-power-3".to_owned(),
-        "startmenu-power-4".to_owned(),
-    ] {
-        let rect = presented(rt, &key);
-        assert_eq!([rect[2], rect[3]], [28.0, 28.0], "{label} {key} size");
-        assert_inside(rect, [0.0, 30.0, vw, vh - 30.0], &format!("{label} {key}"));
+    if let Some((desc, _)) = rt.runtime().presented("startmenu-footer-description") {
+        assert_inside(desc, footer, &format!("{label} footer description"));
+        assert!(
+            desc[0] + desc[2] <= actions[0] + 1.0,
+            "{label}: footer description {desc:?} overlaps actions {actions:?}"
+        );
+    }
+
+    let lock_rect = presented(rt, LOCK_BUTTON_KEY);
+    assert!(
+        lock_rect[2] >= 28.0 && lock_rect[3] >= 28.0,
+        "{label} {LOCK_BUTTON_KEY} size {lock_rect:?}"
+    );
+    assert_inside(
+        lock_rect,
+        [0.0, 30.0, vw, vh - 30.0],
+        &format!("{label} {LOCK_BUTTON_KEY}"),
+    );
+    assert!(rt.runtime().presented("startmenu-all-apps-btn").is_none());
+    assert!(rt.runtime().presented("startmenu-settings-btn").is_none());
+    for idx in 0..5 {
+        assert!(
+            rt.runtime()
+                .presented(&format!("startmenu-power-{idx}"))
+                .is_none()
+        );
     }
 }
 

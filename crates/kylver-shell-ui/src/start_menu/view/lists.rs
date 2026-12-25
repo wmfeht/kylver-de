@@ -1,16 +1,16 @@
 // SPDX-License-Identifier: MIT
 
-use kylver_kit::icons::{self, IconName};
+use kylver_kit::icons::IconName;
 use kylver_kit::look::KylverLook;
 use kylver_kit::scrollbar::bounded_scroll_with_bar;
 use kylver_services::ThemePaletteSummary;
-use kylver_services::launcher::{AppBadge, DisplayRow, LauncherActionKind, MenuKind};
+use kylver_services::launcher::{DisplayRow, LauncherActionKind, MenuKind};
 use rune::{Cursor, El, Family, PointerEvent, PointerPress, TextStyle, Tx, col, row, spacer, text};
 
 use super::{
-    RenderMode, app_icon_tile, apply_row_selection, badge_pill, content_viewport,
-    control_surface_fill, muted_pill_fill, radius_px, recent_file_icon, scaled_font,
-    short_badge_label, startmenu_bar_look, theme_palette_swatch_el,
+    ItemIconQuery, RenderMode, app_icon_tile, apply_row_selection, badge_pill, content_viewport,
+    control_surface_fill, muted_pill_fill, radius_px, recent_file_icon, resolve_menu_item_icon,
+    scaled_font, short_badge_label, startmenu_bar_look, theme_palette_swatch_el,
 };
 use crate::readable_accent_ink;
 use crate::start_menu::state::{
@@ -705,15 +705,16 @@ impl ListRow<'_> {
             MenuKind::Command => IconName::Terminal,
             MenuKind::RecentFile => recent_file_icon(&item.label, item.icon == "folder"),
             _ => {
-                let icon_spec = icons::resolve_app_icon(
-                    &item.item_id,
-                    &item.app_id,
-                    &item.label,
+                let icon = resolve_menu_item_icon(ItemIconQuery {
+                    kind: item.kind,
+                    icon_id: &item.icon,
+                    item_id: &item.item_id,
+                    app_id: &item.app_id,
+                    label: &item.label,
                     is_container,
-                    item.badge == AppBadge::Tui,
-                    item.badge == AppBadge::WebApp,
-                );
-                return app_icon_tile(look, icon_spec, &item.label, active || active_theme);
+                    badge: item.badge,
+                });
+                return app_icon_tile(look, icon, &item.label, active || active_theme);
             }
         };
         let mut tile = row()
