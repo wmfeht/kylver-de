@@ -216,35 +216,44 @@ impl ModalHarness {
         self.client.data.activated_toplevels.clear();
     }
 
-    fn assert_modal_restored_on_output(
+    fn assert_no_focus_events_for(&self, win: &ModalWindow) {
+        assert!(
+            !self.client.data.keyboard_enters.contains(&win.surface.id()),
+            "unexpected keyboard enter on blocked parent"
+        );
+        assert!(
+            !self.client.data.activated_toplevels.contains(&win.top.id()),
+            "unexpected activation on blocked parent"
+        );
+    }
+
+    fn assert_modal_focused_cleanly(
         &self,
         modal_win: &ModalWindow,
         modal_id: WindowId,
-        output: OutputId,
+        blocked_parents: &[&ModalWindow],
     ) {
         assert!(!self.state.core.is_window_stashed(modal_id));
-        assert_eq!(self.state.core.focused_output(), output);
         assert_eq!(self.state.core.focused_window(), Some(modal_id));
-        assert!(
-            !self
-                .client
-                .data
-                .keyboard_enters
-                .contains(&self.parent_win.surface.id())
-        );
-        assert!(
-            !self
-                .client
-                .data
-                .activated_toplevels
-                .contains(&self.parent_win.top.id())
-        );
+        for parent in blocked_parents {
+            self.assert_no_focus_events_for(parent);
+        }
         assert!(
             self.client
                 .data
                 .keyboard_enters
                 .contains(&modal_win.surface.id())
         );
+    }
+
+    fn assert_modal_restored_on_output(
+        &self,
+        modal_win: &ModalWindow,
+        modal_id: WindowId,
+        output: OutputId,
+    ) {
+        assert_eq!(self.state.core.focused_output(), output);
+        self.assert_modal_focused_cleanly(modal_win, modal_id, &[&self.parent_win]);
     }
 
     fn setup_second_output_modal(&mut self) -> (OutputId, OutputId, Rect, ModalWindow, WindowId) {
@@ -274,10 +283,15 @@ impl ModalHarness {
         });
         self.pump();
         settle(&mut self.state);
-        assert_eq!(self.state.core.focused_output(), out1);
-        assert_eq!(self.state.core.active_workspace_on(out1), 1);
-        assert_eq!(self.state.core.active_workspace_on(out2), 2);
-        assert!(self.state.core.is_window_stashed(late_id));
+        assert_eq!(
+            (
+                self.state.core.focused_output(),
+                self.state.core.active_workspace_on(out1),
+                self.state.core.active_workspace_on(out2),
+                self.state.core.is_window_stashed(late_id),
+            ),
+            (out1, 1, 2, true)
+        );
         (out1, out2, parent_rect, late_win, late_id)
     }
 
@@ -508,20 +522,25 @@ fn multi_output_ssd_modal_restore_keeps_group_on_parent_output() {
         .apply_ssd_chrome_action(window_id, close_window, action);
     h.pump();
     h.assert_modal_restored_on_output(&late_win, late_id, out2);
+    let expected_key = kylver_core::WorkspaceKey::new(out2, 2);
     assert_eq!(
-        h.state.core.window(late_id).expect("late").workspace_key(),
-        kylver_core::WorkspaceKey::new(out2, 2)
+        (
+            h.state.core.window(late_id).expect("late").workspace_key(),
+            h.state
+                .core
+                .window(h.parent_id)
+                .expect("parent")
+                .workspace_key(),
+        ),
+        (expected_key, expected_key)
     );
     assert_eq!(
-        h.state
-            .core
-            .window(h.parent_id)
-            .expect("parent")
-            .workspace_key(),
-        kylver_core::WorkspaceKey::new(out2, 2)
+        (
+            h.state.core.active_workspace_on(out1),
+            h.state.core.active_workspace_on(out2),
+        ),
+        (1, 2)
     );
-    assert_eq!(h.state.core.active_workspace_on(out1), 1);
-    assert_eq!(h.state.core.active_workspace_on(out2), 2);
 }
 
 #[test]
@@ -583,4 +602,48 @@ fn non_focus_window_activation_restores_pre_stashed_modal() {
     h.pump();
     assert!(!h.state.core.is_window_stashed(late_id));
     assert_eq!(h.state.core.focused_window(), Some(late_id));
+}
+
+#[test]
+fn unset_modal_restores_pre_stashed_sibling_modal() {
+    let mut h = ModalHarness::new("kylver-unset-modal-sibling-stash");
+    let parent_win = h.parent_win.clone();
+    let (stashed_win, stashed_id, _stashed_role) = h.make_pre_stashed_modal(&parent_win, None);
+    let (_active_win, active_id, active_role) = h.make_dialog(&parent_win, true, None);
+    assert!(h.state.core.is_window_stashed(stashed_id));
+    assert!(!h.state.core.is_window_stashed(active_id));
+
+    h.state.dispatch(Action::FocusWindow { id: active_id });
+    h.pump();
+    assert_eq!(h.state.core.focused_window(), Some(active_id));
+
+    h.clear_focus_events();
+    active_role.unset_modal();
+    h.pump();
+    h.assert_modal_focused_cleanly(&stashed_win, stashed_id, &[&h.parent_win]);
+}
+
+#[test]
+fn cycle_past_modal_skips_transient_parent_focus() {
+    let mut h = ModalHarness::new("kylver-cycle-modal-no-parent-focus");
+    let parent_win = h.parent_win.clone();
+    let (other_parent_win, _other_parent_id) = h.map_window((500, 400));
+    let (other_modal_win, other_modal_id, _other_modal_role) =
+        h.make_pre_stashed_modal(&other_parent_win, None);
+    let (_m1_win, m1_id, _m1_role) = h.make_dialog(&parent_win, true, None);
+    h.state
+        .dispatch(Action::WindowRemoved { id: h.unrelated_id });
+    h.state.dispatch(Action::FocusWindow { id: m1_id });
+    h.pump();
+    assert!(h.state.core.is_window_stashed(other_modal_id));
+    assert_eq!(h.state.core.focused_window(), Some(m1_id));
+
+    h.clear_focus_events();
+    h.state.dispatch(Action::FocusNext);
+    h.pump();
+    h.assert_modal_focused_cleanly(
+        &other_modal_win,
+        other_modal_id,
+        &[&h.parent_win, &other_parent_win],
+    );
 }

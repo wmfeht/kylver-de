@@ -428,8 +428,11 @@ impl KylverState {
         if let Some(pid) = parent_id
             && self.core.is_window_visible(pid)
         {
-            let target = self.topmost_modal_descendant(pid).unwrap_or(pid);
-            self.dispatch(Action::FocusWindow { id: target });
+            let action = match self.topmost_modal_descendant(pid) {
+                Some(modal_id) => self.modal_redirect_action(pid, modal_id),
+                None => Action::FocusWindow { id: pid },
+            };
+            self.dispatch(action);
         }
     }
 

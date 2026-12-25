@@ -309,7 +309,11 @@ impl KylverState {
         }
     }
 
-    fn modal_redirect_action(&mut self, parent_id: WindowId, modal_id: WindowId) -> Action {
+    pub(super) fn modal_redirect_action(
+        &mut self,
+        parent_id: WindowId,
+        modal_id: WindowId,
+    ) -> Action {
         if self.should_restore_stashed_modal(parent_id, modal_id) {
             self.unstash_action_for_modal(modal_id)
         } else {
@@ -528,6 +532,7 @@ impl KylverState {
                 cycle_action.clone(),
                 Some(&mut self.layout_registry),
             );
+            let step_effects = self.filter_effects_before_modal_redirect(step_effects);
             self.execute_effects(step_effects);
             let cur = self.core.focused_window()?;
             let next_modal = self.topmost_modal_descendant(cur)?;
