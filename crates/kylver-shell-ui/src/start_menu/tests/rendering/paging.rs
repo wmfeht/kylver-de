@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
 
 use super::*;
-use crate::start_menu::state::{PageDirection, PageQuery, visible_page_step};
+use crate::start_menu::state::{
+    ListMetrics, PageDirection, PageQuery, PageRequest, visible_page_step,
+};
 use kylver_protocol::automation::ControlState;
 
 fn snapshot_with_pins(pin_count: usize, total_apps: usize, font_scale: f32) -> ShellSnapshot {
@@ -132,49 +134,49 @@ fn page_query(
 #[test]
 fn visible_page_step_handles_uniform_variable_single_short_and_invalid_inputs() {
     let uniform = [43.0; 18];
-    assert_eq!(
+    let invalid = [
         visible_page_step(page_query(0.0, &uniform, 0, PageDirection::Forward)),
-        None
-    );
-    assert_eq!(
         visible_page_step(page_query(f32::NAN, &uniform, 0, PageDirection::Forward)),
-        None
-    );
-    assert_eq!(
         visible_page_step(page_query(416.0, &[], 0, PageDirection::Forward)),
-        None
-    );
-
-    assert_eq!(
-        visible_page_step(page_query(416.0, &uniform, 0, PageDirection::Forward)),
-        Some(8)
-    );
-    assert_eq!(
-        visible_page_step(page_query(416.0, &uniform, 17, PageDirection::Backward)),
-        Some(8)
-    );
+    ];
+    assert_eq!(invalid, [None, None, None]);
 
     let mixed = [60.0, 60.0, 60.0, 60.0, 40.0, 40.0, 40.0, 40.0];
-    assert_eq!(
+    let directional = [
+        visible_page_step(page_query(416.0, &uniform, 0, PageDirection::Forward)),
+        visible_page_step(page_query(416.0, &uniform, 17, PageDirection::Backward)),
         visible_page_step(page_query(200.0, &mixed, 0, PageDirection::Forward)),
-        Some(2)
-    );
-    assert_eq!(
         visible_page_step(page_query(200.0, &mixed, 7, PageDirection::Backward)),
-        Some(3)
-    );
+    ];
+    assert_eq!(directional, [Some(8), Some(8), Some(2), Some(3)]);
+
+    let edges = [
+        visible_page_step(page_query(40.0, &[60.0; 5], 0, PageDirection::Forward)),
+        visible_page_step(page_query(65.0, &[60.0; 5], 0, PageDirection::Forward)),
+        visible_page_step(page_query(448.0, &[43.0; 6], 0, PageDirection::Forward)),
+    ];
+    assert_eq!(edges, [Some(1), Some(1), Some(5)]);
+}
+
+#[test]
+fn list_metrics_page_step_uses_deterministic_fallback_for_unmeasured_rows() {
+    let metrics = ListMetrics::default();
+    metrics.set_viewport_height(200.0);
+    metrics.set_row_height("a", 40.0);
+    metrics.set_row_height("b", 90.0);
+    let ids = ["a", "b", "c", "d", "e", "f"];
+    let step = |ids: &[&str], current: usize| {
+        metrics.page_step(PageRequest {
+            ids,
+            fallback_h: 50.0,
+            current,
+            direction: PageDirection::Forward,
+        })
+    };
 
     assert_eq!(
-        visible_page_step(page_query(40.0, &[60.0; 5], 0, PageDirection::Forward)),
-        Some(1)
-    );
-    assert_eq!(
-        visible_page_step(page_query(65.0, &[60.0; 5], 0, PageDirection::Forward)),
-        Some(1)
-    );
-    assert_eq!(
-        visible_page_step(page_query(448.0, &[43.0; 6], 0, PageDirection::Forward)),
-        Some(5)
+        [step(&ids, 0), step(&ids, 1), step(&ids, 2), step(&[], 0)],
+        [Some(2), Some(1), Some(2), None]
     );
 }
 
@@ -301,6 +303,66 @@ fn newly_added_pin_is_revealed_on_return_from_search() {
     settle(&mut menu);
     assert_eq!(menu.state().pinned_selected, 18);
     assert_pin_in_viewport(&menu, 18, "revealed in compact Pinned tab");
+}
+
+#[test]
+fn ctrl_w_clearing_single_word_query_reveals_newly_added_pin() {
+    let snap = snapshot_with_pins(18, 20, 1.0);
+    let ctrl = Mods {
+        ctrl: true,
+        ..Mods::default()
+    };
+
+    let mut menu = interactive_menu(&snap, (1280.0, 720.0));
+    menu.type_text("tool-19");
+    settle(&mut menu);
+    menu.click("startmenu-row-pin-action-apps.tool-19", FRAME);
+    settle(&mut menu);
+    menu.shortcut("w", ctrl);
+    settle(&mut menu);
+    assert_eq!(menu.state().mode, ViewMode::Home);
+    assert!(menu.state().query.text.is_empty());
+    assert_pin_in_viewport(&menu, 18, "revealed after Ctrl+W clears single-word query");
+
+    let mut menu = interactive_menu(&snap, (1280.0, 720.0));
+    menu.press(Key::Tab);
+    settle(&mut menu);
+    menu.type_text("tool-19");
+    settle(&mut menu);
+    menu.click("startmenu-row-pin-action-apps.tool-19", FRAME);
+    settle(&mut menu);
+    menu.shortcut("w", ctrl);
+    settle(&mut menu);
+    assert_eq!(menu.state().home_focus, HomeFocus::Pinned);
+    assert_eq!(menu.state().pinned_selected, 18);
+    assert_pin_in_viewport(
+        &menu,
+        18,
+        "selected and revealed after Ctrl+W when Pinned was active",
+    );
+}
+
+#[test]
+fn non_tx_query_clear_preserves_pending_pin_reveal() {
+    let snap = snapshot_with_pins(18, 20, 1.0);
+    let mut menu = interactive_menu(&snap, (1280.0, 720.0));
+    menu.type_text("19");
+    settle(&mut menu);
+    menu.click("startmenu-row-pin-action-apps.tool-19", FRAME);
+    settle(&mut menu);
+    menu.panel.cpu_runtime_mut().update_state(|state, _| {
+        let popped = (state.pop_query_char(), state.pop_query_char());
+        assert_eq!(
+            (popped, &state.mode, state.query.text.is_empty()),
+            ((true, true), &ViewMode::Home, true)
+        );
+        true
+    });
+    menu.press(Key::Tab);
+    settle(&mut menu);
+    assert_eq!(menu.state().home_focus, HomeFocus::Pinned);
+    assert_eq!(menu.state().pinned_selected, 18);
+    assert_pin_in_viewport(&menu, 18, "preserved across non-tx query clear");
 }
 
 #[test]

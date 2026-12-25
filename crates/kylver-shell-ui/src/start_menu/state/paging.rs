@@ -90,11 +90,11 @@ impl ListMetrics {
 
     pub(crate) fn page_step(&self, request: PageRequest<'_>) -> Option<usize> {
         let inner = self.0.borrow();
-        let fallback = inner
-            .row_heights
-            .values()
-            .copied()
-            .find(|&h| is_positive_finite(h))
+        let fallback = request
+            .ids
+            .get(request.current)
+            .and_then(|id| inner.row_heights.get(*id).copied())
+            .filter(|&h| is_positive_finite(h))
             .unwrap_or(request.fallback_h);
         let heights: Vec<f32> = request
             .ids

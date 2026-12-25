@@ -41,7 +41,7 @@ pub(crate) use context_menu::is_pinnable_kind;
 use home::augment_menu_tree;
 pub(crate) use paging::PINNED_LIST_GAP;
 #[cfg(test)]
-pub(crate) use paging::{PageDirection, PageQuery, visible_page_step};
+pub(crate) use paging::{ListMetrics, PageDirection, PageQuery, PageRequest, visible_page_step};
 pub(crate) use shortcuts::{
     PIN_SHORTCUT_MODIFIER, PinShortcutRange, default_launcher_shortcut, format_pin_shortcut,
     pin_shortcut_range, resolve_launcher_shortcut,

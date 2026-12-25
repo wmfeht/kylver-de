@@ -148,7 +148,7 @@ impl StartMenuState {
                 self.append_query_text(ch);
                 true
             }
-            (Chord::PlainOrShift, Key::Backspace) => self.pop_query_char(),
+            (Chord::PlainOrShift, Key::Backspace) => self.pop_query_char_with_tx(Some(tx)),
             _ => false,
         }
     }

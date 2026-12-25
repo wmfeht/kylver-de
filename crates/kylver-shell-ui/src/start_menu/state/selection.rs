@@ -554,6 +554,9 @@ impl StartMenuState {
         if !matches!(self.mode, ViewMode::Home) || self.is_searching() {
             return false;
         }
+        let Some(tx) = tx else {
+            return false;
+        };
         let Some(item_id) = self.pending_reveal_pin.take() else {
             return false;
         };
@@ -567,21 +570,16 @@ impl StartMenuState {
         self.reveal_pin_at(item_id, idx, tx)
     }
 
-    fn reveal_pin_at(&mut self, item_id: String, idx: usize, tx: Option<&mut Tx>) -> bool {
+    fn reveal_pin_at(&mut self, item_id: String, idx: usize, tx: &mut Tx) -> bool {
         if self.home_focus == HomeFocus::Pinned {
             self.pinned_selected = idx;
-            if let Some(tx) = tx {
-                self.scroll_pin_selection(tx);
-            }
+            self.scroll_pin_selection(tx);
             return true;
         }
         if self.is_compact() {
             self.pending_reveal_pin = Some(item_id);
             return false;
         }
-        let Some(tx) = tx else {
-            return false;
-        };
         tx.scroll_into_view_in(PINNED_VIEWPORT_KEY, pinned_tile_key(&item_id));
         true
     }
