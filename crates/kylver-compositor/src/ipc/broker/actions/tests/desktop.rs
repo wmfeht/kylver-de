@@ -98,7 +98,7 @@ fn desktop_manage_executes_overview_and_launcher() {
     }
 
     for (req, expected) in [
-        (DesktopManageRequest::LauncherOpen, "open"),
+        (DesktopManageRequest::LauncherOpen, "show"),
         (DesktopManageRequest::LauncherToggle, "toggle"),
         (DesktopManageRequest::LauncherClose, "close"),
     ] {
@@ -116,7 +116,7 @@ fn desktop_manage_executes_overview_and_launcher() {
         .iter()
         .map(|(a, _)| a.as_str())
         .collect();
-    assert_eq!(actions, vec!["open", "toggle", "close"]);
+    assert_eq!(actions, vec!["show", "toggle", "close"]);
 }
 
 #[test]

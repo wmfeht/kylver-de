@@ -185,7 +185,7 @@ impl IpcServer {
     ) -> bool {
         self.broker
             .as_mut()
-            .is_some_and(|broker| broker.physical_key(state, key, transition, keyboard))
+            .is_some_and(|broker| broker.physical_key(state, (key, transition), keyboard))
     }
 
     pub(crate) fn suspend_broker(&mut self, state: &KylverState) {
@@ -340,11 +340,12 @@ impl IpcServer {
         let now = Instant::now();
         let _ = state.poll_session_lock();
         let was_active = state.broker_activity;
+        let mut broker_changed = false;
         let active = self.broker.as_mut().is_some_and(|broker| {
-            broker.poll(state);
+            broker_changed = broker.poll(state);
             broker.shows_badge()
         });
-        let mut handled_any = active != was_active;
+        let mut handled_any = broker_changed || active != was_active;
         state.set_broker_activity(active);
         handled_any |= self.complete_replies(state, now);
         handled_any |= self.expire_replies(state, now);

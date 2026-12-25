@@ -139,6 +139,7 @@ mod overview_keys;
 mod overview_rescue;
 mod placement;
 mod scene;
+pub(crate) use scene::logical_bounds;
 mod shell_panels;
 mod snapshots;
 mod stash;
