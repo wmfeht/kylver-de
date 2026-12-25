@@ -118,13 +118,21 @@ fn disabled_provider_legend(
     }
 }
 
+fn scoped_legend(state: &StartMenuState, scope: &str) -> String {
+    let empty = state.search_rows.is_empty();
+    if empty && let Some(notice) = state.scoped_source_notice() {
+        return format!("{} · ↵ Search everywhere · Esc Clear", notice.heading);
+    }
+    let verb = state.selected_footer_verb();
+    scoped_search_legend(scope, empty, verb.as_deref())
+}
+
 fn active_search_legend(state: &StartMenuState) -> String {
     if let Some(provider) = state.disabled_provider_notice() {
         return disabled_provider_legend(state, provider);
     }
     if let Some(scope) = state.search_scope_label() {
-        let verb = state.selected_footer_verb();
-        return scoped_search_legend(&scope, state.search_rows.is_empty(), verb.as_deref());
+        return scoped_legend(state, &scope);
     }
     if let Some(entry) = state
         .selected_search_row()

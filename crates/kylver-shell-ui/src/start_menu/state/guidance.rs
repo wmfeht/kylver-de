@@ -110,20 +110,48 @@ fn is_explicit_calculation(trimmed: &str) -> bool {
     trimmed.starts_with('=') || evaluate_query(trimmed).is_some()
 }
 
-fn scoped_placeholder(config: &LauncherConfig, scope: &str) -> &'static str {
+pub(crate) fn scoped_source_notice(
+    route: &str,
+    config: &LauncherConfig,
+    recent_status: RecentFilesStatus,
+) -> Option<NoticeCopy> {
+    match route {
+        "recent"
+            if matches!(
+                recent_status,
+                RecentFilesStatus::Disabled | RecentFilesStatus::Unavailable
+            ) =>
+        {
+            Some(recent_notice_copy(recent_status))
+        }
+        "windows" if !config.show_open_windows => Some(windows_disabled_copy()),
+        _ => None,
+    }
+}
+
+fn scoped_placeholder(
+    config: &LauncherConfig,
+    scope: &str,
+    recent_status: RecentFilesStatus,
+) -> &'static str {
+    if let Some(notice) = scoped_source_notice(scope, config, recent_status) {
+        return notice.heading;
+    }
     match scope {
-        "recent" if config.max_recent == 0 => "Recent Files indexing is off",
         "recent" => "Search recent files...",
-        "windows" if !config.show_open_windows => "Open windows are disabled",
         "windows" => "Search open windows...",
         "apps" => "Search apps...",
         _ => "Search...",
     }
 }
 
-pub(crate) fn search_placeholder(config: &LauncherConfig, scope: Option<&str>) -> String {
+pub(crate) fn search_placeholder(
+    config: &LauncherConfig,
+    scope: Option<&str>,
+    recent_status: RecentFilesStatus,
+) -> String {
     if let Some(route) = scope {
-        return scoped_placeholder(config, route).to_owned();
+        return scoped_placeholder(config, route, recent_status).to_owned();
     }
     let mut parts = vec!["apps"];
     if config.show_open_windows {

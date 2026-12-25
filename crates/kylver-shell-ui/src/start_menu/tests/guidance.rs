@@ -15,6 +15,16 @@ fn all_texts(menu: &MenuPanel) -> Vec<String> {
         .collect()
 }
 
+fn footer_hint(menu: &MenuPanel) -> Option<String> {
+    menu.panel
+        .cpu_runtime()
+        .runtime()
+        .elements()
+        .into_iter()
+        .find(|el| !el.exiting && el.key.as_deref() == Some("startmenu-footer-hint"))
+        .and_then(|el| el.text)
+}
+
 fn empty_launcher(status: RecentFilesStatus) -> LauncherSnapshot {
     let mut launcher = fixture_launcher();
     launcher.recent_files.clear();
@@ -122,6 +132,12 @@ fn scoped_placeholder_reflects_scope_and_disabled_sources() {
     state.config.max_recent = 8;
     state.open_route("recent", None);
     assert_eq!(state.search_placeholder(), "Search recent files...");
+    state.launcher.recent_files.clear();
+    state.launcher.recent_files_status = RecentFilesStatus::Unavailable;
+    assert_eq!(
+        state.search_placeholder(),
+        "Recent Files history is unavailable"
+    );
     state.open_route("windows", None);
     assert_eq!(state.search_placeholder(), "Search open windows...");
 }
@@ -257,6 +273,10 @@ fn scoped_recent_distinguishes_empty_and_unavailable_history() {
             .iter()
             .any(|t| t.contains("not all files on disk"))
     );
+    assert_eq!(
+        footer_hint(&empty).as_deref(),
+        Some("No matches in Recent Files · ↵ Search everywhere · Esc Clear")
+    );
 
     let mut unavailable = menu_with(
         empty_launcher(RecentFilesStatus::Unavailable),
@@ -270,6 +290,10 @@ fn scoped_recent_distinguishes_empty_and_unavailable_history() {
             .iter()
             .any(|t| t == "Recent Files history is unavailable")
     );
+    assert_eq!(
+        footer_hint(&unavailable).as_deref(),
+        Some("Recent Files history is unavailable · ↵ Search everywhere · Esc Clear")
+    );
     assert!(
         unavailable
             .panel
@@ -278,6 +302,64 @@ fn scoped_recent_distinguishes_empty_and_unavailable_history() {
             .find("startmenu-open-settings-btn")
             .is_some()
     );
+}
+
+#[test]
+fn disabled_scoped_search_footer_matches_notice_and_enter_searches_everywhere() {
+    let cases = [
+        (
+            "recent",
+            fixture_launcher(),
+            LauncherConfig {
+                max_recent: 0,
+                ..default_test_config()
+            },
+            "Recent Files indexing is off",
+        ),
+        (
+            "recent",
+            empty_launcher(RecentFilesStatus::Unavailable),
+            default_test_config(),
+            "Recent Files history is unavailable",
+        ),
+        (
+            "windows",
+            fixture_launcher(),
+            LauncherConfig {
+                show_open_windows: false,
+                ..default_test_config()
+            },
+            "Open windows are disabled",
+        ),
+    ];
+
+    for (route, launcher, config, heading) in cases {
+        let mut menu = menu_with(launcher, config);
+        let _ = menu.command("show", route);
+        menu.frame(FRAME);
+        menu.type_text("report");
+
+        let expected = format!("{heading} · ↵ Search everywhere · Esc Clear");
+        assert_eq!(footer_hint(&menu).as_deref(), Some(expected.as_str()));
+
+        let rt = menu.panel.cpu_runtime().runtime();
+        let search_btn = rt
+            .presented("startmenu-search-everywhere-btn")
+            .expect("search everywhere button")
+            .0;
+        let settings_btn = rt
+            .presented("startmenu-open-settings-btn")
+            .expect("open settings button")
+            .0;
+        assert!(
+            search_btn[3] > settings_btn[3],
+            "primary Search everywhere button should be emphasized over secondary settings button in {route}"
+        );
+
+        menu.press(Key::Enter);
+        assert!(menu.state().search_scope_route().is_none());
+        assert!(menu.actions().is_empty());
+    }
 }
 
 fn disabled_providers_config() -> LauncherConfig {

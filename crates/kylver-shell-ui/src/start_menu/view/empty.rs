@@ -285,9 +285,9 @@ pub(super) fn search_empty_state(
             .pt(6.0)
             .gap(8.0)
             .items_center()
-            .child(search_everywhere_button(look, mode, "↵", !opens_settings));
+            .child(search_everywhere_button(look, mode, "↵", true));
         if opens_settings {
-            actions = actions.child(open_settings_button(look, mode, true));
+            actions = actions.child(open_settings_button(look, mode, false));
         }
         empty = empty.child(actions);
     }
