@@ -275,16 +275,48 @@ impl KylverState {
         }
     }
 
+    fn should_restore_stashed_modal(&self, parent_id: WindowId, modal_id: WindowId) -> bool {
+        self.core.is_window_stashed(modal_id)
+            && !self.core.is_overview_active()
+            && self.core.is_window_visible(parent_id)
+    }
+
+    fn unstash_action_for_modal(&mut self, modal_id: WindowId) -> Action {
+        self.bump_structure();
+        let key = self
+            .core
+            .window(modal_id)
+            .map_or_else(|| self.core.focused_workspace_key(), |w| w.workspace_key());
+        if self.core.focused_output() != key.output {
+            let fx = kylver_core::reduce_with_layout(
+                &mut self.core,
+                Action::FocusOutput { id: key.output },
+                Some(&mut self.layout_registry),
+            );
+            self.execute_effects(fx);
+        }
+        Action::UnstashWindow {
+            id: modal_id,
+            target_workspace: key.index,
+        }
+    }
+
     fn redirect_focus_action_to_modal(&mut self, action: &mut Action) {
         if self.core.is_locked() {
             return;
         }
-        if let Action::FocusWindow { id } = *action
-            && let Some(modal_id) = self.topmost_modal_descendant(id)
-        {
-            *action = Action::FocusWindow { id: modal_id };
-            self.record_visual_bell_pulse(Instant::now());
-        }
+        let Action::FocusWindow { id } = *action else {
+            return;
+        };
+        let Some(modal_id) = self.topmost_modal_descendant(id) else {
+            return;
+        };
+        *action = if self.should_restore_stashed_modal(id, modal_id) {
+            self.unstash_action_for_modal(modal_id)
+        } else {
+            Action::FocusWindow { id: modal_id }
+        };
+        self.record_visual_bell_pulse(Instant::now());
     }
 
     fn ending_resize_grab_for_action(

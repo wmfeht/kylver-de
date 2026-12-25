@@ -386,3 +386,159 @@ fn overview_window_at_uses_scrolled_coordinates_across_workspaces_and_stash() {
         );
     }
 }
+
+fn assert_group_stashed(state: &CompositorState, ids: &[WindowId], fx: &[Effect]) {
+    for &id in ids {
+        assert!(state.is_window_stashed(id));
+        assert!(fx.contains(&Effect::EvaluateWindowStashSuspend { id }));
+    }
+}
+
+fn assert_group_restored(state: &CompositorState, ids: &[WindowId], workspace: u32, fx: &[Effect]) {
+    for &id in ids {
+        assert!(!state.is_window_stashed(id));
+        assert_eq!(state.window(id).expect("window").workspace, workspace);
+        assert!(fx.contains(&Effect::ResumeStashedWindow { id }));
+    }
+}
+
+#[test]
+fn stashing_and_unstashing_modal_group_keeps_connected_windows_together() {
+    let (mut state, [unrelated, parent, modal1]) = desktop(Size::new(1280, 720));
+    let modal2 = state.allocate_window_id();
+    let _ = reduce(&mut state, Action::WindowAdded { id: modal2 });
+    let _ = reduce(&mut state, Action::ToggleFloating { id: modal1 });
+    let _ = reduce(&mut state, Action::ToggleFloating { id: modal2 });
+    state.set_modal_parent(modal1, Some(parent));
+    state.set_modal_parent(modal2, Some(modal1));
+    let _ = reduce(&mut state, Action::FocusWindow { id: modal2 });
+
+    let group = [parent, modal1, modal2];
+    let stash_fx = reduce(&mut state, Action::StashFocused);
+    assert_group_stashed(&state, &group, &stash_fx);
+    assert_eq!(state.focused_window(), Some(unrelated));
+    assert!(!state.is_window_stashed(unrelated));
+    assert_eq!(
+        (
+            state.modal_parents.get(&modal1).copied(),
+            state.modal_parents.get(&modal2).copied(),
+        ),
+        (Some(parent), Some(modal1))
+    );
+
+    let unstash_fx = reduce(
+        &mut state,
+        Action::UnstashWindow {
+            id: parent,
+            target_workspace: 2,
+        },
+    );
+    assert_group_restored(&state, &group, 2, &unstash_fx);
+    assert_eq!(state.focused_window(), Some(modal2));
+    assert!(
+        state.window(modal2).expect("m2").desired_pose.z_index
+            > state.window(modal1).expect("m1").desired_pose.z_index
+    );
+
+    let restash_fx = reduce(&mut state, Action::StashWindow(modal1));
+    assert_group_stashed(&state, &group, &restash_fx);
+    let restore_fx = reduce(
+        &mut state,
+        Action::UnstashWindow {
+            id: modal2,
+            target_workspace: 1,
+        },
+    );
+    assert_group_restored(&state, &group, 1, &restore_fx);
+    assert_eq!(state.focused_window(), Some(modal2));
+}
+
+#[test]
+fn stashing_branching_modal_group_and_non_modal_transient() {
+    let (mut state, [parent, modal_a, modal_b]) = desktop(Size::new(1280, 720));
+    let non_modal = state.allocate_window_id();
+    let _ = reduce(&mut state, Action::WindowAdded { id: non_modal });
+    state.set_modal_parent(modal_a, Some(parent));
+    state.set_modal_parent(modal_b, Some(parent));
+    state.set_dialog_parent(non_modal, Some(parent));
+
+    let _ = reduce(&mut state, Action::StashWindow(non_modal));
+    assert!(state.is_window_stashed(non_modal));
+    for id in [parent, modal_a, modal_b] {
+        assert!(!state.is_window_stashed(id));
+    }
+
+    let _ = reduce(
+        &mut state,
+        Action::UnstashWindow {
+            id: non_modal,
+            target_workspace: 1,
+        },
+    );
+    assert!(!state.is_window_stashed(non_modal));
+
+    let _ = reduce(&mut state, Action::StashWindow(modal_a));
+    for id in [parent, modal_a, modal_b] {
+        assert!(state.is_window_stashed(id));
+    }
+    assert!(!state.is_window_stashed(non_modal));
+
+    let _ = reduce(
+        &mut state,
+        Action::UnstashWindow {
+            id: parent,
+            target_workspace: 1,
+        },
+    );
+    for id in [parent, modal_a, modal_b] {
+        assert!(!state.is_window_stashed(id));
+    }
+    assert!(matches!(
+        state.focused_window(),
+        Some(id) if id == modal_a || id == modal_b
+    ));
+}
+
+#[test]
+fn stash_modal_group_ignores_other_workspaces_and_survives_cycles() {
+    let (mut state, [parent, same_ws_modal, other_ws_modal]) = desktop(Size::new(1280, 720));
+    let _ = reduce(
+        &mut state,
+        Action::MoveWindowsToWorkspace {
+            windows: vec![other_ws_modal],
+            workspace: 2,
+        },
+    );
+    state.set_modal_parent(same_ws_modal, Some(parent));
+    state.set_modal_parent(other_ws_modal, Some(parent));
+
+    let _ = reduce(&mut state, Action::StashWindow(same_ws_modal));
+    assert!(state.is_window_stashed(parent));
+    assert!(state.is_window_stashed(same_ws_modal));
+    assert!(!state.is_window_stashed(other_ws_modal));
+
+    let _ = reduce(
+        &mut state,
+        Action::UnstashWindow {
+            id: parent,
+            target_workspace: 1,
+        },
+    );
+    state.set_modal_parent(parent, Some(same_ws_modal));
+    let _ = reduce(&mut state, Action::StashWindow(parent));
+    assert!(state.is_window_stashed(parent));
+    assert!(state.is_window_stashed(same_ws_modal));
+    let _ = reduce(
+        &mut state,
+        Action::UnstashWindow {
+            id: same_ws_modal,
+            target_workspace: 1,
+        },
+    );
+    assert!(!state.is_window_stashed(parent));
+    assert!(!state.is_window_stashed(same_ws_modal));
+    assert!(matches!(
+        state.focused_window(),
+        Some(id) if id == parent || id == same_ws_modal
+    ));
+}

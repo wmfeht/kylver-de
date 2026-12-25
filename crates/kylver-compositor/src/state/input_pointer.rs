@@ -88,6 +88,20 @@ impl KylverState {
         }
     }
 
+    fn hover_focus_target(&self, win_id: WindowId) -> Option<WindowId> {
+        let hoverable = self
+            .core
+            .window(win_id)
+            .is_some_and(|w| w.desired_pose.hover_focusable);
+        if !hoverable || self.popup_surface_under_pointer().is_some() {
+            return None;
+        }
+        let target_id = self.topmost_modal_descendant(win_id).unwrap_or(win_id);
+        let skip =
+            self.core.focused_window() == Some(target_id) || self.core.is_window_stashed(target_id);
+        (!skip).then_some(target_id)
+    }
+
     fn maybe_focus_on_hover(
         &mut self,
         under: Option<&FocusTarget>,
@@ -103,17 +117,9 @@ impl KylverState {
         if !matches!(under, Some(FocusTarget::Wayland(_) | FocusTarget::X11(_))) {
             return;
         }
-        let hoverable = self
-            .core
-            .window(win_id)
-            .is_some_and(|w| w.desired_pose.hover_focusable);
-        if !hoverable || self.popup_surface_under_pointer().is_some() {
+        let Some(target_id) = self.hover_focus_target(win_id) else {
             return;
-        }
-        let target_id = self.topmost_modal_descendant(win_id).unwrap_or(win_id);
-        if self.core.focused_window() == Some(target_id) {
-            return;
-        }
+        };
         self.dispatch(Action::FocusWindow { id: target_id });
         self.sync_keyboard_focus_to_focused_window(serial);
     }
