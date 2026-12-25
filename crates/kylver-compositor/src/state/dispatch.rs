@@ -168,6 +168,11 @@ impl KylverState {
         self.execute_effects(cancel_effects);
     }
 
+    fn clear_pending_initial_routing(&mut self, id: WindowId) {
+        self.pending_toplevel_placement.remove(&id);
+        self.unrouted_new_windows.remove(&id);
+    }
+
     fn update_pending_placement(&mut self, action: &Action) {
         if self.core.is_locked() {
             return;
@@ -181,16 +186,30 @@ impl KylverState {
             }
             Action::MoveFocusedToWorkspace(_) => {
                 if let Some(focused) = self.core.focused_window() {
-                    self.pending_toplevel_placement.remove(&focused);
+                    self.clear_pending_initial_routing(focused);
                 }
             }
             Action::MoveWindowsToWorkspace { windows, .. } => {
                 for id in windows {
-                    self.pending_toplevel_placement.remove(id);
+                    self.clear_pending_initial_routing(*id);
                 }
             }
-            Action::MoveWindowToOutput { window, .. } => {
-                self.pending_toplevel_placement.remove(window);
+            Action::MoveWindowToOutput { window, output } => {
+                if self
+                    .core
+                    .output(*output)
+                    .is_some_and(|o| o.is_independent())
+                {
+                    self.clear_pending_initial_routing(*window);
+                }
+            }
+            Action::StashFocused => {
+                if let Some(focused) = self.core.focused_window() {
+                    self.unrouted_new_windows.remove(&focused);
+                }
+            }
+            Action::StashWindow(id) => {
+                self.unrouted_new_windows.remove(id);
             }
             _ => {}
         }

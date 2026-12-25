@@ -5,7 +5,7 @@
 
 use std::{collections::HashMap, time::Instant};
 
-use kylver_core::{Action, OutputId, WindowId};
+use kylver_core::{Action, OutputId, WindowId, WorkspaceKey};
 use kylver_protocol::ipc::AppCatalogWireEntry;
 use smithay::reexports::wayland_server::backend::ClientId;
 use tracing::{info, warn};
@@ -156,15 +156,27 @@ impl KylverState {
         Some(self.pending_ghost_launches.remove(idx))
     }
 
+    pub(super) fn resolve_ghost_launch_target_key(
+        &self,
+        affinity: &PendingGhostLaunchAffinity,
+    ) -> WorkspaceKey {
+        let target_output = self
+            .core
+            .output(affinity.target_output)
+            .filter(|o| o.is_independent())
+            .map_or_else(|| self.core.focused_output(), |o| o.id);
+        WorkspaceKey::new(target_output, affinity.target_workspace.max(1))
+    }
+
     pub(super) fn try_apply_ghost_launch_affinity(
         &mut self,
         id: WindowId,
         app_id: &str,
         now: Instant,
     ) {
-        let Some(affinity) = self.take_matching_ghost_launch_affinity(app_id, now) else {
+        if self.modal_parent_window(id).is_some() {
             return;
-        };
+        }
         let Some(current_key) = self
             .core
             .window(id)
@@ -173,12 +185,10 @@ impl KylverState {
         else {
             return;
         };
-        let target_output = self
-            .core
-            .output(affinity.target_output)
-            .filter(|o| o.is_independent())
-            .map_or_else(|| self.core.focused_output(), |o| o.id);
-        let target_key = kylver_core::WorkspaceKey::new(target_output, affinity.target_workspace);
+        let Some(affinity) = self.take_matching_ghost_launch_affinity(app_id, now) else {
+            return;
+        };
+        let target_key = self.resolve_ghost_launch_target_key(&affinity);
         if current_key != target_key {
             info!(
                 ?id,

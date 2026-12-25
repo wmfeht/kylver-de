@@ -64,6 +64,7 @@ mod broker_badge;
 mod commits_and_frames;
 mod dialog_floating;
 mod gestures;
+mod ghost_launch_routing;
 mod hdr_input;
 mod keyboard;
 mod layout_and_config;
