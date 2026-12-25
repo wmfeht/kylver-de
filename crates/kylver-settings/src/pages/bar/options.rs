@@ -16,7 +16,7 @@ use crate::controls::{
     group_card, keyed_number_stepper, option_row, segmented_toggles, slider_field_el, switch_row,
 };
 use crate::search::{SearchMeta, SearchQuery};
-use crate::search_results::{HitSpec, ParentDependency, SearchResult, on_off};
+use crate::search_results::{HitSpec, ParentDependency, SearchResult, on_off, stepper_focus_key};
 use crate::state::{SettingsPage, SettingsState};
 
 const BAR_POSITION_META: SearchMeta = SearchMeta::new(
@@ -154,11 +154,14 @@ fn bar_hit(meta: SearchMeta, dest: &'static str, value: String, focus: &str) -> 
     })
 }
 
+const BAR_MARGIN_X_MAX: f64 = 48.0;
+const BAR_MARGIN_Y_MAX: f64 = 32.0;
+
 struct MarginHitSpec {
     meta: SearchMeta,
     px: f32,
     floating: bool,
-    focus: &'static str,
+    focus: String,
     reason: &'static str,
 }
 
@@ -168,7 +171,7 @@ fn margin_hit(spec: MarginHitSpec) -> SearchResult {
     } else {
         format!("{:.0} px (Docked)", spec.px)
     };
-    bar_hit(spec.meta, "Bar \u{00B7} Placement", value, spec.focus).with_parent(ParentDependency {
+    bar_hit(spec.meta, "Bar \u{00B7} Placement", value, &spec.focus).with_parent(ParentDependency {
         label: "Floating bar",
         satisfied: spec.floating,
         state_label: on_off(spec.floating).into(),
@@ -195,7 +198,11 @@ pub(super) fn search_hits(state: &SettingsState, query: &SearchQuery) -> Vec<Sea
             meta: BAR_MARGIN_X_META,
             px: bar.floating_margin_x,
             floating: bar.floating,
-            focus: "bar-floating-margin-x-inc",
+            focus: stepper_focus_key(
+                "bar-floating-margin-x",
+                f64::from(bar.floating_margin_x),
+                BAR_MARGIN_X_MAX,
+            ),
             reason: "Turn on Floating bar to edit horizontal margin.",
         }));
     }
@@ -204,7 +211,11 @@ pub(super) fn search_hits(state: &SettingsState, query: &SearchQuery) -> Vec<Sea
             meta: BAR_MARGIN_Y_META,
             px: bar.floating_margin_y,
             floating: bar.floating,
-            focus: "bar-floating-margin-y-inc",
+            focus: stepper_focus_key(
+                "bar-floating-margin-y",
+                f64::from(bar.floating_margin_y),
+                BAR_MARGIN_Y_MAX,
+            ),
             reason: "Turn on Floating bar to edit vertical margin.",
         }));
     }
@@ -450,7 +461,7 @@ fn margin_rows(state: &SettingsState, query: &SearchQuery, rows: &mut Vec<Option
                 meta: BAR_MARGIN_X_META,
                 key: "bar-floating-margin-x",
                 value: bar.floating_margin_x,
-                max: 48.0,
+                max: BAR_MARGIN_X_MAX,
                 disabled_desc: "Requires Floating bar to be turned on (0\u{2013}48 px).",
                 apply: |s, v, _| s.update_shell_config(|cfg| cfg.bar.floating_margin_x = v as f32),
             },
@@ -463,7 +474,7 @@ fn margin_rows(state: &SettingsState, query: &SearchQuery, rows: &mut Vec<Option
                 meta: BAR_MARGIN_Y_META,
                 key: "bar-floating-margin-y",
                 value: bar.floating_margin_y,
-                max: 32.0,
+                max: BAR_MARGIN_Y_MAX,
                 disabled_desc: "Requires Floating bar to be turned on (0\u{2013}32 px).",
                 apply: |s, v, _| s.update_shell_config(|cfg| cfg.bar.floating_margin_y = v as f32),
             },
@@ -767,5 +778,47 @@ fn output_control(
             },
             menu_layer,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::host::InMemorySettingsHost;
+    use std::sync::Arc;
+
+    #[test]
+    fn margin_hits_target_dec_button_at_max_value() {
+        let host = Arc::new(InMemorySettingsHost::new());
+        let mut state = SettingsState::new(host, SettingsPage::Bar);
+        state.shell_config.bar.floating = true;
+        state.shell_config.bar.floating_margin_x = BAR_MARGIN_X_MAX as f32 - 2.0;
+        state.shell_config.bar.floating_margin_y = BAR_MARGIN_Y_MAX as f32 - 2.0;
+
+        let below_hits = search_hits(&state, &SearchQuery::parse("floating margin"));
+        let below_x = below_hits
+            .iter()
+            .find(|r| r.id == BAR_MARGIN_X_META.id)
+            .expect("missing margin x hit");
+        let below_y = below_hits
+            .iter()
+            .find(|r| r.id == BAR_MARGIN_Y_META.id)
+            .expect("missing margin y hit");
+        assert_eq!(below_x.focus_key, "bar-floating-margin-x-inc");
+        assert_eq!(below_y.focus_key, "bar-floating-margin-y-inc");
+
+        state.shell_config.bar.floating_margin_x = BAR_MARGIN_X_MAX as f32;
+        state.shell_config.bar.floating_margin_y = BAR_MARGIN_Y_MAX as f32;
+        let max_hits = search_hits(&state, &SearchQuery::parse("floating margin"));
+        let max_x = max_hits
+            .iter()
+            .find(|r| r.id == BAR_MARGIN_X_META.id)
+            .expect("missing max margin x hit");
+        let max_y = max_hits
+            .iter()
+            .find(|r| r.id == BAR_MARGIN_Y_META.id)
+            .expect("missing max margin y hit");
+        assert_eq!(max_x.focus_key, "bar-floating-margin-x-dec");
+        assert_eq!(max_y.focus_key, "bar-floating-margin-y-dec");
     }
 }

@@ -118,6 +118,28 @@ fn audio_unavailable_hit(query: &SearchQuery) -> Vec<SearchResult> {
     ]
 }
 
+fn test_sound_hit(state: &SettingsState) -> SearchResult {
+    let has_sinks = !state.audio.sinks.is_empty();
+    let (value, focus_key) = if has_sinks {
+        ("Action", "audio-test-sound-btn".to_owned())
+    } else {
+        ("No Output", String::new())
+    };
+    let mut item = SearchResult::from_spec(HitSpec {
+        id: TEST_SOUND_META.id.to_owned(),
+        page: SettingsPage::Audio,
+        destination: "Audio \u{00B7} Output".into(),
+        title: TEST_SOUND_META.label.to_owned(),
+        current_value: value.to_owned(),
+        scroll_key: format!("settings-row-{}", TEST_SOUND_META.id),
+        focus_key,
+    });
+    if !has_sinks {
+        item = item.with_unavailable("Connect or enable an output device to play a test sound.");
+    }
+    item
+}
+
 #[must_use]
 pub fn search_hits(state: &SettingsState, query: &SearchQuery) -> Vec<SearchResult> {
     if query.is_empty() {
@@ -144,15 +166,7 @@ pub fn search_hits(state: &SettingsState, query: &SearchQuery) -> Vec<SearchResu
         }));
     }
     if TEST_SOUND_META.matches(query) {
-        hits.push(SearchResult::from_spec(HitSpec {
-            id: TEST_SOUND_META.id.to_owned(),
-            page: SettingsPage::Audio,
-            destination: "Audio \u{00B7} Output".into(),
-            title: TEST_SOUND_META.label.to_owned(),
-            current_value: "Action".to_owned(),
-            scroll_key: format!("settings-row-{}", TEST_SOUND_META.id),
-            focus_key: "audio-test-sound-btn".to_owned(),
-        }));
+        hits.push(test_sound_hit(state));
     }
     hits
 }
@@ -1451,5 +1465,29 @@ mod tests {
             "expected PipeWire-unavailable Audio render with >20 instances, got {}",
             unavailable_meta.instance_count
         );
+    }
+
+    #[test]
+    fn test_sound_hit_clears_focus_when_no_output_sinks() {
+        let host: Arc<dyn KylverSettingsHost> = Arc::new(InMemorySettingsHost::new());
+        let mut state = SettingsState::new(host, SettingsPage::Audio);
+        state.audio.available = true;
+        assert!(!state.audio.sinks.is_empty());
+
+        let with_sink = search_hits(&state, &SearchQuery::parse("test sound"))
+            .into_iter()
+            .find(|r| r.id == TEST_SOUND_META.id)
+            .expect("missing test sound hit with sink");
+        assert_eq!(with_sink.focus_key, "audio-test-sound-btn");
+        assert!(with_sink.unavailable.is_none());
+
+        state.audio.sinks.clear();
+        let no_sink = search_hits(&state, &SearchQuery::parse("test sound"))
+            .into_iter()
+            .find(|r| r.id == TEST_SOUND_META.id)
+            .expect("missing test sound hit without sink");
+        assert!(no_sink.focus_key.is_empty());
+        assert_eq!(no_sink.current_value, "No Output");
+        assert!(no_sink.unavailable.is_some());
     }
 }

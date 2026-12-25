@@ -14,7 +14,7 @@ use crate::controls::{
 };
 use crate::host::PinnedItemSummary;
 use crate::search::{SearchMeta, SearchQuery};
-use crate::search_results::{HitSpec, ParentDependency, SearchResult};
+use crate::search_results::{HitSpec, ParentDependency, SearchResult, stepper_focus_key};
 use crate::state::{SettingsPage, SettingsState};
 
 mod drag;
@@ -180,6 +180,8 @@ fn launcher_hit(meta: SearchMeta, dest: &'static str, value: String, focus: &str
     })
 }
 
+const CUSTOM_INSET_MAX_PX: f64 = 120.0;
+
 #[must_use]
 pub fn search_hits(state: &SettingsState, query: &SearchQuery) -> Vec<SearchResult> {
     if query.is_empty() {
@@ -200,7 +202,11 @@ pub fn search_hits(state: &SettingsState, query: &SearchQuery) -> Vec<SearchResu
             RECENT_FILES_META,
             "Launcher \u{00B7} Layout",
             cfg.max_recent.to_string(),
-            "launcher-max-recent-inc",
+            &stepper_focus_key(
+                "launcher-max-recent",
+                cfg.max_recent as f64,
+                MAX_RECENT_LIMIT as f64,
+            ),
         ));
     }
     if AUTO_INSET_META.matches(query) {
@@ -222,7 +228,11 @@ pub fn search_hits(state: &SettingsState, query: &SearchQuery) -> Vec<SearchResu
                 CUSTOM_INSET_META,
                 "Launcher \u{00B7} Layout",
                 value,
-                "launcher-top-inset-px-inc",
+                &stepper_focus_key(
+                    "launcher-top-inset-px",
+                    f64::from(cfg.top_inset_px),
+                    CUSTOM_INSET_MAX_PX,
+                ),
             )
             .with_parent(ParentDependency {
                 label: "Automatic top inset from bar",
@@ -343,13 +353,13 @@ fn custom_inset_row(state: &SettingsState) -> El {
         "launcher-top-inset-px".to_owned(),
         "Custom top inset".to_owned(),
         f64::from(cfg.top_inset_px),
-        Range::new(0.0, 120.0, 1.0),
+        Range::new(0.0, CUSTOM_INSET_MAX_PX, 1.0),
         "px",
         disabled,
         |s, v, _| {
             s.update_shell_config(|shell| {
                 shell.launcher.top_inset_auto = false;
-                shell.launcher.top_inset_px = v.clamp(0.0, 120.0) as f32;
+                shell.launcher.top_inset_px = v.clamp(0.0, CUSTOM_INSET_MAX_PX) as f32;
             });
         },
     );
@@ -949,5 +959,38 @@ mod tests {
             .expect("Launcher page frame commit");
         assert!(commit.instance_count > 10);
         rt.on_frame_done(commit.slot_idx, commit.frame_seq);
+    }
+
+    #[test]
+    fn stepper_hits_target_dec_button_at_max_value() {
+        let host: Arc<dyn KylverSettingsHost> = Arc::new(InMemorySettingsHost::new());
+        let mut state = SettingsState::new(host, SettingsPage::Launcher);
+        state.shell_config.launcher.top_inset_auto = false;
+        state.shell_config.launcher.max_recent = MAX_RECENT_LIMIT - 1;
+        state.shell_config.launcher.top_inset_px = CUSTOM_INSET_MAX_PX as f32 - 1.0;
+
+        let recent_below = search_hits(&state, &SearchQuery::parse("recent"))
+            .into_iter()
+            .find(|r| r.id == RECENT_FILES_META.id)
+            .expect("missing recent hit");
+        let inset_below = search_hits(&state, &SearchQuery::parse("custom"))
+            .into_iter()
+            .find(|r| r.id == CUSTOM_INSET_META.id)
+            .expect("missing custom inset hit");
+        assert_eq!(recent_below.focus_key, "launcher-max-recent-inc");
+        assert_eq!(inset_below.focus_key, "launcher-top-inset-px-inc");
+
+        state.shell_config.launcher.max_recent = MAX_RECENT_LIMIT;
+        state.shell_config.launcher.top_inset_px = CUSTOM_INSET_MAX_PX as f32;
+        let recent_max = search_hits(&state, &SearchQuery::parse("recent"))
+            .into_iter()
+            .find(|r| r.id == RECENT_FILES_META.id)
+            .expect("missing max recent hit");
+        let inset_max = search_hits(&state, &SearchQuery::parse("custom"))
+            .into_iter()
+            .find(|r| r.id == CUSTOM_INSET_META.id)
+            .expect("missing max custom inset hit");
+        assert_eq!(recent_max.focus_key, "launcher-max-recent-dec");
+        assert_eq!(inset_max.focus_key, "launcher-top-inset-px-dec");
     }
 }

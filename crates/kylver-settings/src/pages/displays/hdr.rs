@@ -520,6 +520,12 @@ fn sdr_white_hit(
     if !SDR_WHITE_META.matches_with(query, &[white_desc.as_str()]) {
         return None;
     }
+    let locked = state.is_calibration_mutation_locked(Some(&selected.name));
+    let focus_key = if locked {
+        String::new()
+    } else {
+        format!("hdr-sdr-white-{}-slider", selected.name)
+    };
     let sdr = effective_output_sdr(state, cfg);
     Some(
         SearchResult::from_spec(HitSpec {
@@ -529,7 +535,7 @@ fn sdr_white_hit(
             title: SDR_WHITE_META.label.to_owned(),
             current_value: format!("{:.0} nit", sdr.sdr_white_nits),
             scroll_key: format!("settings-row-hdr-sdr-white-{}", selected.name),
-            focus_key: format!("hdr-sdr-white-{}-slider", selected.name),
+            focus_key,
         })
         .with_connector(selected.name.clone()),
     )
@@ -815,5 +821,31 @@ mod tests {
             .expect("missing peak config hit");
         assert_eq!(hit.focus_key, "hdr-open-config-DP-1-btn");
         assert!(hit.parent.is_none());
+    }
+
+    #[test]
+    fn sdr_white_hit_clears_focus_when_calibration_locked() {
+        let host = Arc::new(InMemorySettingsHost::new());
+        let mut state = SettingsState::new(host, SettingsPage::Displays);
+        state.select_display("DP-1");
+        let selected = state
+            .display_draft_outputs
+            .iter()
+            .find(|o| o.name == "DP-1")
+            .cloned()
+            .expect("missing DP-1");
+        let cfg = state.hdr_output_config(&selected.name);
+        let unlocked_hit = sdr_white_hit(&state, &selected, &cfg, &SearchQuery::parse("sdr"))
+            .expect("missing unlocked sdr white hit");
+        assert_eq!(unlocked_hit.focus_key, "hdr-sdr-white-DP-1-slider");
+
+        state.hdr.calibration_wizard.output = Some("DP-1".to_owned());
+        state.hdr.calibration_wizard.phase = CalibrationPhase::Measuring {
+            selection: CalibrationSelection::default(),
+            progress: SweepProgress::default(),
+        };
+        let locked_hit = sdr_white_hit(&state, &selected, &cfg, &SearchQuery::parse("sdr"))
+            .expect("missing locked sdr white hit");
+        assert!(locked_hit.focus_key.is_empty());
     }
 }

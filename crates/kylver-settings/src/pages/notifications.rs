@@ -23,7 +23,7 @@ use crate::controls::{
     segmented_toggles, small_medium_font, switch_control, switch_row,
 };
 use crate::search::{SearchMeta, SearchQuery};
-use crate::search_results::{HitSpec, ParentDependency, SearchResult, on_off};
+use crate::search_results::{HitSpec, ParentDependency, SearchResult, on_off, stepper_focus_key};
 use crate::state::{SettingsPage, SettingsState};
 
 /// Searchable keywords for global settings search across the Notifications page.
@@ -177,7 +177,11 @@ pub fn search_hits(state: &SettingsState, query: &SearchQuery) -> Vec<SearchResu
                 title: HISTORY_LIMIT_META.label.to_owned(),
                 current_value: cfg.history_limit.to_string(),
                 scroll_key: "settings-row-notifications-history-limit".to_owned(),
-                focus_key: "notifications-history-limit-inc".to_owned(),
+                focus_key: stepper_focus_key(
+                    "notifications-history-limit",
+                    cfg.history_limit as f64,
+                    MAX_NOTIFICATION_HISTORY_LIMIT as f64,
+                ),
             })
             .with_parent(ParentDependency {
                 label: PERSIST_HISTORY_META.label,
@@ -801,4 +805,32 @@ fn unmute_pill(look: &KylverLook, app: &str) -> El {
                 .color(c.text_base),
         )
         .child(look.icon_el(IconName::Close, 12.0, c.text_muted))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::host::InMemorySettingsHost;
+    use std::sync::Arc;
+
+    #[test]
+    fn history_limit_hit_targets_dec_button_at_max_value() {
+        let host = Arc::new(InMemorySettingsHost::new());
+        let mut state = SettingsState::new(host, SettingsPage::Notifications);
+        state.shell_config.notifications.persist_history = true;
+        state.shell_config.notifications.history_limit = MAX_NOTIFICATION_HISTORY_LIMIT - 20;
+
+        let below = search_hits(&state, &SearchQuery::parse("history limit"))
+            .into_iter()
+            .find(|r| r.id == HISTORY_LIMIT_META.id)
+            .expect("missing history limit hit");
+        assert_eq!(below.focus_key, "notifications-history-limit-inc");
+
+        state.shell_config.notifications.history_limit = MAX_NOTIFICATION_HISTORY_LIMIT;
+        let at_max = search_hits(&state, &SearchQuery::parse("history limit"))
+            .into_iter()
+            .find(|r| r.id == HISTORY_LIMIT_META.id)
+            .expect("missing max history limit hit");
+        assert_eq!(at_max.focus_key, "notifications-history-limit-dec");
+    }
 }

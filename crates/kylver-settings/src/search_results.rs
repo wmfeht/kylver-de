@@ -152,6 +152,12 @@ pub fn on_off(enabled: bool) -> &'static str {
 }
 
 #[must_use]
+pub fn stepper_focus_key(key: &str, value: f64, max: f64) -> String {
+    let suffix = if value >= max - 1e-9 { "dec" } else { "inc" };
+    format!("{key}-{suffix}")
+}
+
+#[must_use]
 pub fn collect_search_results(state: &SettingsState, query: &SearchQuery) -> Vec<SearchResult> {
     if query.is_empty() {
         return Vec::new();
