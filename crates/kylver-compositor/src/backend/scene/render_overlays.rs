@@ -22,8 +22,8 @@ use super::{
     output_viewport::OutputSceneViewport,
     quads::{clip_rect_with_uv, push_surface_tree_items_with_hdr, screen_pose},
     types::{
-        OVERVIEW_SCRIM_COLOR, OVERVIEW_TARGET_STRIP_BOTTOM_MARGIN, OverviewCardRenderPlan,
-        OverviewSectionRenderPlan, SyncedSurfaceBuffers, VISUAL_BELL_FLASH_MAX_ALPHA,
+        OVERVIEW_SCRIM_COLOR, OverviewCardRenderPlan, OverviewSectionRenderPlan,
+        SyncedSurfaceBuffers, VISUAL_BELL_FLASH_MAX_ALPHA,
     },
     window_layout::OrderedVisibleWindow,
 };
@@ -333,19 +333,39 @@ fn emit_overview_empty_state_hud(items: &mut Vec<SceneItem<'_>>, ctx: &OverviewE
     push_overview_deco_quad(items, ctx, ctx.empty_state, (empty_rect, 1.0, None));
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct OverviewStripPlacement {
+    pub(crate) viewport_w: f32,
+    pub(crate) viewport_h: f32,
+    pub(crate) avail_top: f32,
+    pub(crate) strip_w: f32,
+    pub(crate) strip_h: f32,
+}
+
+pub(crate) fn overview_target_strip_rect(placement: OverviewStripPlacement) -> Rect {
+    Rect::new(
+        (placement.viewport_w - placement.strip_w) * 0.5,
+        (placement.viewport_h
+            - placement.strip_h
+            - kylver_core::OVERVIEW_TARGET_STRIP_BOTTOM_MARGIN as f32)
+            .max(placement.avail_top),
+        placement.strip_w,
+        placement.strip_h,
+    )
+}
+
 fn emit_overview_target_strip_hud(items: &mut Vec<SceneItem<'_>>, ctx: &OverviewEmitCtx<'_>) {
     let Some((_, strip_w, strip_h, _, _)) = ctx.target_strip else {
         return;
     };
-    let sw = strip_w.max(1) as f32;
-    let sh = strip_h.max(1) as f32;
     let [src_logical_w, src_logical_h] = ctx.viewport.src_logical_size;
-    let strip_rect = Rect::new(
-        (src_logical_w - sw) * 0.5,
-        (src_logical_h - sh - OVERVIEW_TARGET_STRIP_BOTTOM_MARGIN as f32).max(ctx.avail_top),
-        sw,
-        sh,
-    );
+    let strip_rect = overview_target_strip_rect(OverviewStripPlacement {
+        viewport_w: src_logical_w,
+        viewport_h: src_logical_h,
+        avail_top: ctx.avail_top,
+        strip_w: strip_w.max(1) as f32,
+        strip_h: strip_h.max(1) as f32,
+    });
     push_overview_deco_quad(items, ctx, ctx.target_strip, (strip_rect, 1.0, None));
 }
 

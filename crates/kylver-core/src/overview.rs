@@ -41,6 +41,7 @@ pub const DEFAULT_OVERVIEW_LABEL_GAP: f32 = 12.0;
 pub const MAX_OVERVIEW_FILTER_CHARS: usize = 128;
 pub const OVERVIEW_FILTER_BAR_TOP_MARGIN: i32 = 16;
 pub const OVERVIEW_FILTER_HUD_INSET: f32 = 56.0;
+pub const OVERVIEW_TARGET_STRIP_BOTTOM_MARGIN: i32 = 8;
 
 /// Score returned for an exact match against a primary searchable field.
 pub const EXACT_MATCH_SCORE: i32 = 1000;
@@ -63,8 +64,9 @@ pub const OVERVIEW_MAX_CONTAINER_WIDTH: f32 = 1680.0;
 pub const OVERVIEW_SIDE_MARGIN: f32 = 56.0;
 /// Top margin (logical px) below the status bar / filter HUD.
 pub const OVERVIEW_TOP_MARGIN: f32 = 40.0;
-/// Bottom margin (logical px) reserved at the bottom of the overview viewport.
-pub const OVERVIEW_BOTTOM_MARGIN: f32 = 44.0;
+/// Bottom margin (logical px) reserved for the stash target strip (56), its bottom margin (8),
+/// and an 8 px gap above it.
+pub const OVERVIEW_BOTTOM_MARGIN: f32 = 72.0;
 /// Logical height of a labeled section divider header row in unfiltered grid mode.
 pub const SECTION_HEADER_HEIGHT: f32 = 28.0;
 /// Vertical gap (logical px) between a section header and its first row of cards.

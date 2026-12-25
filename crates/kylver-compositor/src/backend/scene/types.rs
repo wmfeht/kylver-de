@@ -75,9 +75,6 @@ pub(super) const MODAL_PARENT_SCRIM_COLOR: [f32; 4] = [0.0, 0.0, 0.0, 0.25];
 /// Peak alpha for the brief compositor visual bell flash overlay.
 pub(super) const VISUAL_BELL_FLASH_MAX_ALPHA: f32 = 0.08;
 
-/// Vertical bottom margin (px) above the output bottom edge for the fixed overview target strip.
-pub(super) const OVERVIEW_TARGET_STRIP_BOTTOM_MARGIN: i32 = 8;
-
 /// Alpha for scroll-drag drop-zone preview highlights.
 pub(super) const DROP_PREVIEW_ALPHA: f32 = 0.22;
 

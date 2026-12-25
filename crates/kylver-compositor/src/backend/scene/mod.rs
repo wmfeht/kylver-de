@@ -54,6 +54,8 @@ mod window_layout;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+pub(crate) use self::decorations_overview::window_target_strip_spec;
+#[cfg(test)]
 pub(crate) use self::hdr_resolve::{
     IccProbeInputs, probe_calibration_frame_state, probe_icc_uniforms_and_hashes,
 };
@@ -61,6 +63,8 @@ pub(crate) use self::hdr_resolve::{
 pub(crate) use self::lock_render::collect_lock_icc_digests;
 #[cfg(test)]
 pub(crate) use self::render_frame_prep::visible_surface_icc_digests;
+#[cfg(test)]
+pub(crate) use self::render_overlays::{OverviewStripPlacement, overview_target_strip_rect};
 #[cfg(test)]
 pub(crate) use self::tests::scene_gpu_guard;
 
