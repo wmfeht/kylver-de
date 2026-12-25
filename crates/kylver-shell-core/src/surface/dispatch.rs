@@ -76,6 +76,7 @@ pub enum ShellAction {
     },
     /// Open a local file or directory path via `xdg-open`.
     OpenFile(String),
+    RemoveRecentFile(String),
     /// Pin a launcher item identifier in `pins.toml`.
     PinItem(String),
     /// Unpin a launcher item identifier in `pins.toml`.

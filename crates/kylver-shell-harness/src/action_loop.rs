@@ -268,6 +268,7 @@ impl HarnessActionLoop {
             SetKeyboardMode { .. }
             | LaunchApp { .. }
             | OpenFile(_)
+            | RemoveRecentFile(_)
             | AnnotateScreenshot(_)
             | OpenCaptureOverlay(_)
             | CloseCaptureOverlay
@@ -360,15 +361,9 @@ fn action_to_json(action: &ShellAction) -> Value {
         CloseWindow(id) => json!({ "kind": "CloseWindow", "id": id }),
         ToggleFloat(id) => json!({ "kind": "ToggleFloat", "id": id }),
         ReloadTheme => json!({ "kind": "ReloadTheme" }),
-        LaunchApp {
-            program,
-            args,
-            terminal,
-        } => {
-            json!({ "kind": "LaunchApp", "program": program, "args": args, "terminal": terminal })
+        launch @ (LaunchApp { .. } | OpenFile(_) | RemoveRecentFile(_) | AnnotateScreenshot(_)) => {
+            file_action_json(launch)
         }
-        OpenFile(path) => json!({ "kind": "OpenFile", "path": path }),
-        AnnotateScreenshot(path) => json!({ "kind": "AnnotateScreenshot", "path": path }),
         pin @ (PinItem(_) | UnpinItem(_) | RestorePin(_)) => pin_action_json(pin),
         ApplyThemePreset(name) => {
             json!({ "kind": "ApplyThemePreset", "name": name })
@@ -597,5 +592,21 @@ fn pin_action_json(action: &ShellAction) -> Value {
             "index": removed.index,
         }),
         _ => unreachable!("only pin actions are routed here"),
+    }
+}
+
+fn file_action_json(action: &ShellAction) -> Value {
+    match action {
+        ShellAction::LaunchApp {
+            program,
+            args,
+            terminal,
+        } => json!({ "kind": "LaunchApp", "program": program, "args": args, "terminal": terminal }),
+        ShellAction::OpenFile(path) => json!({ "kind": "OpenFile", "path": path }),
+        ShellAction::RemoveRecentFile(path) => json!({ "kind": "RemoveRecentFile", "path": path }),
+        ShellAction::AnnotateScreenshot(path) => {
+            json!({ "kind": "AnnotateScreenshot", "path": path })
+        }
+        _ => unreachable!("only file actions are routed here"),
     }
 }

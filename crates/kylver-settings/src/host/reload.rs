@@ -170,3 +170,46 @@ impl ReloadAllReport {
         }
     }
 }
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "kebab-case")]
+pub enum LauncherReloadStatus {
+    Requested,
+    Completed {
+        apps: usize,
+        windows: usize,
+        recent: usize,
+        recent_empty: bool,
+    },
+}
+
+impl LauncherReloadStatus {
+    #[must_use]
+    pub fn banner_message(&self) -> String {
+        match *self {
+            Self::Requested => "Reload requested".to_owned(),
+            Self::Completed {
+                apps: 0,
+                windows: 0,
+                recent: 0,
+                ..
+            } => "Reloaded launcher providers (empty)".to_owned(),
+            Self::Completed {
+                apps,
+                windows,
+                recent: _,
+                recent_empty: true,
+            } => format!(
+                "Reloaded launcher providers ({apps} apps, {windows} windows, no recent files)"
+            ),
+            Self::Completed {
+                apps,
+                windows,
+                recent,
+                recent_empty: false,
+            } => format!(
+                "Reloaded launcher providers ({apps} apps, {windows} windows, {recent} recent)"
+            ),
+        }
+    }
+}

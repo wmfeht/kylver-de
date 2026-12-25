@@ -529,6 +529,8 @@ fn new_test_host_with_hub(
         sync_reply_tx: None,
         clipboard_reply_tx: None,
         clipboard_copy_seq: 0,
+        launch_reply_tx: None,
+        launch_seq: 0,
         bar_factory: Some(Box::new(|out, _disp| {
             let spec = SurfaceSpec::bar(format!("bar:{}", out.connector_name), BarEdge::Top, 30.0);
             Ok(build_mock_panel(spec, &out.connector_name))
@@ -601,4 +603,5 @@ type Records = Arc<Mutex<MockRecords>>;
 mod hardware;
 mod hdr;
 mod history;
+mod launch_recovery;
 mod tooltip_outputs;

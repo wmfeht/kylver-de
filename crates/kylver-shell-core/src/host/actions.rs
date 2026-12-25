@@ -48,7 +48,7 @@ impl<T: HostTransport> HostRuntime<T> {
                 args,
                 terminal,
             } => self.launch_app(program, args, terminal),
-            OpenFile(path) => self.open_file(path),
+            file @ (OpenFile(_) | RemoveRecentFile(_)) => self.file_action(file),
             AnnotateScreenshot(path) => self.annotate_screenshot(path),
             pin @ (PinItem(_) | UnpinItem(_) | RestorePin(_)) => self.pin_action(pin),
             ApplyThemePreset(preset) => self.apply_preset(&preset),
@@ -84,6 +84,14 @@ impl<T: HostTransport> HostRuntime<T> {
             | SetOutputHdrEnabled { .. }
             | ConfirmOutputHdr { .. }
             | SetHdrAbCompare { .. }) => self.hdr_action(hdr),
+        }
+    }
+
+    fn file_action(&mut self, action: ShellAction) {
+        match action {
+            ShellAction::OpenFile(path) => self.open_file(path),
+            ShellAction::RemoveRecentFile(path) => self.remove_recent_file(path),
+            _ => unreachable!("only file actions are routed here"),
         }
     }
 

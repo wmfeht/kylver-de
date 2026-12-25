@@ -13,7 +13,10 @@ use crate::surface::PanelRole;
 use super::launch::{spawn_annotator, spawn_detached_app};
 use super::panels::guard_panel_call;
 use super::transport::HostTransport;
-use super::{ClipboardCopyResult, HostRuntime};
+use super::{
+    ClipboardCopyResult, CommandResult, HostRuntime, LaunchOutcome, LaunchResult,
+    RemoveRecentResult,
+};
 
 impl<T: HostTransport> HostRuntime<T> {
     pub(super) fn handle_launcher_command(&mut self, action: &str, route: Option<&str>) {
@@ -38,7 +41,7 @@ impl<T: HostTransport> HostRuntime<T> {
                 self.send_launcher_command(LauncherCommand::Close, &[]);
             }
             "refresh" => {
-                self.hub.refresh_launcher();
+                let _ = self.hub.refresh_launcher_with_report();
 
                 self.send_launcher_command(LauncherCommand::Refresh, &[]);
             }
@@ -96,28 +99,116 @@ impl<T: HostTransport> HostRuntime<T> {
         }
     }
 
-    pub(super) fn launch_app(&self, program: String, args: Vec<String>, terminal: bool) {
-        let displays = self.displays();
-        self.hub.spawn_blocking(move || {
-            if let Err(err) = spawn_detached_app(&program, &args, terminal, &displays) {
-                tracing::warn!(target: super::LOG_TARGET, program = %program, error = %err, "failed to launch app");
-            }
-        });
+    pub(super) fn handle_launcher_refresh(&mut self) -> CommandResult {
+        let report = self.hub.refresh_launcher_with_report();
+        self.send_launcher_command(LauncherCommand::Refresh, &[]);
+        if !report.errors.is_empty() {
+            return Err(format!(
+                "Launcher rescan failed: {}",
+                report.errors.join("; ")
+            ));
+        }
+        let visible = self
+            .panels
+            .get(&self.launcher_panel_id)
+            .is_some_and(|p| p.driver.is_visible());
+        Ok(serde_json::json!({
+            "panel_id": self.launcher_panel_id,
+            "visible": visible,
+            "completed": report.completed,
+            "apps": report.apps,
+            "windows": report.windows,
+            "recent": report.recent,
+            "recent_status": report.recent_status.as_str(),
+        }))
     }
 
-    pub(super) fn open_file(&self, path: String) {
+    pub(super) fn launch_app(&mut self, program: String, args: Vec<String>, terminal: bool) {
+        self.launch_seq = self.launch_seq.wrapping_add(1);
+        let seq = self.launch_seq;
+        let reply_tx = self.launch_reply_tx.clone();
         let displays = self.displays();
-        self.hub.spawn_blocking(move || {
-            let path_buf = PathBuf::from(&path);
-            if let Err(err) = open_recent_file_with_env(
-                &path_buf,
-                None,
-                displays.wayland_display.as_deref(),
-                displays.xwayland_display.as_deref(),
-            ) {
-                tracing::warn!(target: super::LOG_TARGET, path = %path, error = %err, "failed to open file");
+        drop(self.hub.spawn_blocking(move || {
+            let error = match spawn_detached_app(&program, &args, terminal, &displays) {
+                Ok(()) => None,
+                Err(err) => {
+                    tracing::warn!(target: super::LOG_TARGET, program = %program, error = %err, "failed to launch app");
+                    Some(err)
+                }
+            };
+            if let Some(tx) = reply_tx {
+                let _ = tx.send(LaunchOutcome::Launch(LaunchResult {
+                    seq,
+                    kind: "app",
+                    target: program,
+                    terminal,
+                    error,
+                    missing_file: false,
+                }));
             }
-        });
+        }));
+    }
+
+    pub(super) fn open_file(&mut self, path: String) {
+        self.launch_seq = self.launch_seq.wrapping_add(1);
+        let seq = self.launch_seq;
+        let reply_tx = self.launch_reply_tx.clone();
+        let displays = self.displays();
+        drop(self.hub.spawn_blocking(move || {
+            let path_buf = PathBuf::from(&path);
+            let (error, missing_file) = if !path_buf.exists() {
+                let msg = format!("recent file does not exist: {path}");
+                tracing::warn!(target: super::LOG_TARGET, path = %path, error = %msg, "failed to open file");
+                (Some(msg), true)
+            } else {
+                match open_recent_file_with_env(
+                    &path_buf,
+                    None,
+                    displays.wayland_display.as_deref(),
+                    displays.xwayland_display.as_deref(),
+                ) {
+                    Ok(()) => (None, false),
+                    Err(err) => {
+                        let msg = err.to_string();
+                        tracing::warn!(target: super::LOG_TARGET, path = %path, error = %msg, "failed to open file");
+                        let missing = msg.contains("recent file does not exist:");
+                        (Some(msg), missing)
+                    }
+                }
+            };
+            if let Some(tx) = reply_tx {
+                let _ = tx.send(LaunchOutcome::Launch(LaunchResult {
+                    seq,
+                    kind: "file",
+                    target: path,
+                    terminal: false,
+                    error,
+                    missing_file,
+                }));
+            }
+        }));
+    }
+
+    pub(super) fn remove_recent_file(&self, path: String) {
+        let hub = self.hub.clone();
+        let reply_tx = self.launch_reply_tx.clone();
+        drop(self.hub.spawn_blocking(move || {
+            let (removed, error) = match hub.remove_recent_file(Path::new(&path)) {
+                Ok(removed) => (removed, None),
+                Err(err) => {
+                    let msg = err.to_string();
+                    tracing::warn!(target: super::LOG_TARGET, path = %path, error = %msg, "failed to remove recent file");
+                    (false, Some(msg))
+                }
+            };
+            if let Some(tx) = reply_tx {
+                let _ = tx.send(LaunchOutcome::RemoveRecent(RemoveRecentResult {
+                    path,
+                    removed,
+                    error,
+                }));
+            }
+        }));
     }
 
     pub(super) fn annotate_screenshot(&self, path: String) {
@@ -207,15 +298,18 @@ impl<T: HostTransport> HostRuntime<T> {
         self.send_launcher_command(LauncherCommand::Other("clipboard-result"), &[payload]);
     }
 
-    pub(super) fn run_command(&self, command: &str, terminal: bool) {
+    pub(super) fn run_command(&mut self, command: &str, terminal: bool) {
         let trimmed = command.trim().to_owned();
         if trimmed.is_empty() {
             return;
         }
+        self.launch_seq = self.launch_seq.wrapping_add(1);
+        let seq = self.launch_seq;
+        let reply_tx = self.launch_reply_tx.clone();
         let hub = self.hub.clone();
         let displays = self.displays();
         drop(self.hub.spawn_blocking(move || {
-            match spawn_command_line_with_env(
+            let error = match spawn_command_line_with_env(
                 &trimmed,
                 terminal,
                 None,
@@ -231,17 +325,64 @@ impl<T: HostTransport> HostRuntime<T> {
                             "failed to persist command runner history"
                         );
                     }
+                    None
                 }
                 Err(err) => {
+                    let msg = err.to_string();
                     tracing::warn!(
                         target: super::LOG_TARGET,
                         command = %trimmed,
-                        error = %err,
+                        error = %msg,
                         "failed to run launcher command"
                     );
+                    Some(msg)
                 }
+            };
+            if let Some(tx) = reply_tx {
+                let _ = tx.send(LaunchOutcome::Launch(LaunchResult {
+                    seq,
+                    kind: "command",
+                    target: trimmed,
+                    terminal,
+                    error,
+                    missing_file: false,
+                }));
             }
         }));
+    }
+
+    pub(super) fn handle_launch_outcome(&mut self, outcome: LaunchOutcome) {
+        match outcome {
+            LaunchOutcome::Launch(result) => self.handle_launch_result(result),
+            LaunchOutcome::RemoveRecent(result) => self.handle_remove_recent_result(result),
+        }
+    }
+
+    fn handle_launch_result(&mut self, result: LaunchResult) {
+        if result.seq != self.launch_seq {
+            return;
+        }
+        let payload = serde_json::json!({
+            "kind": result.kind,
+            "target": result.target,
+            "terminal": result.terminal,
+            "ok": result.error.is_none(),
+            "error": result.error,
+            "missing_file": result.missing_file,
+        })
+        .to_string();
+        self.send_launcher_command(LauncherCommand::Other("launch-result"), &[payload]);
+    }
+
+    fn handle_remove_recent_result(&mut self, result: RemoveRecentResult) {
+        let payload = serde_json::json!({
+            "path": result.path,
+            "removed": result.removed,
+            "ok": result.error.is_none(),
+            "error": result.error,
+        })
+        .to_string();
+        self.send_launcher_command(LauncherCommand::Other("remove-recent-result"), &[payload]);
     }
 }
 

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use crate::host::config_health::ConfigFileKind;
-use crate::host::{HostResult, LiveSettingsHost, PinnedItemSummary};
+use crate::host::{HostResult, LauncherReloadStatus, LiveSettingsHost, PinnedItemSummary};
 use kylver_protocol::ipc::{BarAction, ControlRequest, ControlResponse, LauncherAction};
 use kylver_services::{
     CommandHistoryStore, PinStore, ShellConfig, build_kylver_menu_tree, bundled_preset_names,
@@ -102,14 +102,64 @@ fn update_pins(host: &LiveSettingsHost, mutate: impl FnOnce(&mut PinStore) -> bo
     Ok(())
 }
 
-pub(in crate::host) fn reload_launcher(host: &LiveSettingsHost) -> HostResult {
-    match host.send_ipc(&ControlRequest::Launcher {
-        action: LauncherAction::Refresh,
-        route: None,
-        item_id: None,
-    })? {
-        ControlResponse::Ok { .. } => Ok(()),
+pub(in crate::host) fn reload_launcher(
+    host: &LiveSettingsHost,
+) -> HostResult<LauncherReloadStatus> {
+    let response = host.send_ipc(&ControlRequest::ShellDispatch {
+        target: "launcher".to_owned(),
+        action: "refresh".to_owned(),
+        args: Vec::new(),
+    })?;
+    parse_launcher_reload_response(response)
+}
+
+pub(super) fn parse_launcher_reload_response(
+    response: ControlResponse,
+) -> HostResult<LauncherReloadStatus> {
+    match response {
         ControlResponse::Err { message } => Err(message),
+        ControlResponse::Ok {
+            data: Some(data), ..
+        } => {
+            if let Some(errors) = data.get("errors").and_then(serde_json::Value::as_array) {
+                let messages: Vec<&str> = errors
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if !messages.is_empty() {
+                    return Err(format!("Launcher rescan failed: {}", messages.join("; ")));
+                }
+            }
+            if data
+                .get("recent_status")
+                .and_then(serde_json::Value::as_str)
+                == Some("unavailable")
+            {
+                return Err("Launcher rescan failed: could not read recently-used.xbel".to_owned());
+            }
+            if data.get("completed").and_then(serde_json::Value::as_bool) != Some(true) {
+                return Ok(LauncherReloadStatus::Requested);
+            }
+            let count = |key: &str| {
+                data.get(key)
+                    .and_then(serde_json::Value::as_u64)
+                    .and_then(|n| usize::try_from(n).ok())
+                    .unwrap_or(0)
+            };
+            let recent = count("recent");
+            let recent_status = data
+                .get("recent_status")
+                .and_then(serde_json::Value::as_str);
+            let recent_empty = recent_status == Some("empty") || recent == 0;
+            Ok(LauncherReloadStatus::Completed {
+                apps: count("apps"),
+                windows: count("windows"),
+                recent,
+                recent_empty,
+            })
+        }
+        ControlResponse::Ok { data: None, .. } => Ok(LauncherReloadStatus::Requested),
     }
 }
 
@@ -144,5 +194,62 @@ pub(in crate::host) fn clear_command_history(host: &LiveSettingsHost) -> HostRes
                 Err(ipc_err)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_launcher_reload_response_distinguishes_requested_completed_and_failed() {
+        assert_eq!(
+            parse_launcher_reload_response(ControlResponse::ok("Dispatched launcher refresh"))
+                .expect("ack ok"),
+            LauncherReloadStatus::Requested
+        );
+        assert_eq!(
+            parse_launcher_reload_response(ControlResponse::ok_data(
+                "ok",
+                serde_json::json!({
+                    "completed": true,
+                    "apps": 0,
+                    "windows": 0,
+                    "recent": 0,
+                    "recent_status": "empty",
+                })
+            ))
+            .expect("empty completed ok"),
+            LauncherReloadStatus::Completed {
+                apps: 0,
+                windows: 0,
+                recent: 0,
+                recent_empty: true,
+            }
+        );
+        assert!(
+            parse_launcher_reload_response(ControlResponse::ok_data(
+                "ok",
+                serde_json::json!({
+                    "completed": true,
+                    "recent_status": "unavailable",
+                })
+            ))
+            .is_err()
+        );
+        assert!(
+            parse_launcher_reload_response(ControlResponse::ok_data(
+                "ok",
+                serde_json::json!({
+                    "completed": true,
+                    "errors": ["bad pins.toml"],
+                })
+            ))
+            .is_err()
+        );
+        assert!(
+            parse_launcher_reload_response(ControlResponse::err("kylver-shell is not connected"))
+                .is_err()
+        );
     }
 }

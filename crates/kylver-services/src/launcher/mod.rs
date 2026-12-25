@@ -57,7 +57,8 @@ pub use pins::{
 pub use provider::{DEFAULT_PROVIDER_PRIORITY, ProviderRegistry, SearchContext, SearchProvider};
 pub use recent::{
     RecentFilesStatus, default_recent_xbel_path, format_relative_time, load_recent_files,
-    load_recent_files_with_status, parse_iso8601_unix, parse_recent_xbel,
+    load_recent_files_with_status, parse_iso8601_unix, parse_recent_xbel, remove_recent_file,
+    remove_recent_xbel_entry,
 };
 pub use routes::{
     RELOAD_THEME_ITEM_ID, ResolvedRoute, build_kylver_menu_tree, ensure_reload_theme_item,
@@ -83,6 +84,16 @@ fn bundled_theme_palettes() -> BTreeMap<String, ThemePaletteSummary> {
             (tokens.name, palette)
         })
         .collect()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LauncherRefreshReport {
+    pub completed: bool,
+    pub apps: usize,
+    pub windows: usize,
+    pub recent: usize,
+    pub recent_status: RecentFilesStatus,
+    pub errors: Vec<String>,
 }
 
 /// Immutable reactive snapshot of launcher data maintained inside [`crate::ShellSnapshot`].

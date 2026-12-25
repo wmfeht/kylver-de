@@ -1,16 +1,22 @@
 // SPDX-License-Identifier: MIT
 
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::Arc;
 
 use super::{ServiceHub, ServiceHubInner, ServiceSlice};
+use crate::launcher::remove_recent_file;
 use crate::{
-    CommandHistoryStore, LauncherSnapshot, OpenWindowEntry, PinStore, RemovedPin, ServiceError,
-    ThemePaletteSummary, scan_path_executables_from,
+    CommandHistoryStore, LauncherRefreshReport, LauncherSnapshot, OpenWindowEntry, PinStore,
+    RecentFilesStatus, RemovedPin, ServiceError, ThemePaletteSummary, scan_path_executables_from,
 };
 
 impl ServiceHubInner {
     pub(super) fn refresh_launcher(&self) {
+        let _ = self.refresh_launcher_with_report();
+    }
+
+    pub(super) fn refresh_launcher_with_report(&self) -> LauncherRefreshReport {
         let max_recent = self.snapshot().config.launcher.max_recent;
         let theme_entries = self.theme.available_theme_palettes();
         let theme_names: Vec<String> = theme_entries.iter().map(|(slug, _)| slug.clone()).collect();
@@ -22,6 +28,7 @@ impl ServiceHubInner {
             .as_deref()
             .map(CommandHistoryStore::load_from_path);
         let path_executables = scan_path_executables_from(&self.paths.path_dirs);
+        let errors = self.collect_launcher_scan_errors();
         let mut next = LauncherSnapshot::load_from_with_themes(
             &self.paths.app_dirs,
             self.paths.pins.as_deref(),
@@ -36,6 +43,10 @@ impl ServiceHubInner {
             disk_command_history.clone().unwrap_or_default(),
             path_executables,
         );
+        let mut errors = errors;
+        if next.recent_files_status == RecentFilesStatus::Unavailable {
+            errors.push("could not read recently-used.xbel".to_owned());
+        }
         self.mutate_slice(ServiceSlice::Launcher, |snap| {
             // Sync open_windows from the live compositor snapshot under the write lock so
             // concurrent compositor updates during disk scanning are never clobbered.
@@ -51,10 +62,33 @@ impl ServiceHubInner {
             if *snap.launcher == next {
                 false
             } else {
-                snap.launcher = Arc::new(next);
+                snap.launcher = Arc::new(next.clone());
                 true
             }
         });
+        LauncherRefreshReport {
+            completed: true,
+            apps: next.apps.len(),
+            windows: next.open_windows.len(),
+            recent: next.recent_files.len(),
+            recent_status: next.recent_files_status,
+            errors,
+        }
+    }
+
+    fn collect_launcher_scan_errors(&self) -> Vec<String> {
+        let mut errors = Vec::new();
+        for dir in &self.paths.app_dirs {
+            if dir.exists() && std::fs::read_dir(dir).is_err() {
+                errors.push(format!("could not read app directory {}", dir.display()));
+            }
+        }
+        if let Some(pins_path) = self.paths.pins.as_deref()
+            && let Err(err) = PinStore::load(pins_path)
+        {
+            errors.push(format!("could not read pins.toml: {err}"));
+        }
+        errors
     }
 }
 
@@ -63,6 +97,36 @@ impl ServiceHub {
     /// [`ServiceSlice::Launcher`] subscribers if anything changed.
     pub fn refresh_launcher(&self) {
         self.inner.refresh_launcher();
+    }
+
+    pub fn refresh_launcher_with_report(&self) -> LauncherRefreshReport {
+        self.inner.refresh_launcher_with_report()
+    }
+
+    pub fn remove_recent_file(&self, path: &Path) -> Result<bool, ServiceError> {
+        let removed_disk = match self.inner.paths.recent_xbel.as_deref() {
+            Some(xbel_path) => remove_recent_file(xbel_path, path)?,
+            None => false,
+        };
+        let mut removed_mem = false;
+        self.inner.mutate_slice(ServiceSlice::Launcher, |snap| {
+            let before = snap.launcher.recent_files.len();
+            let mut next_files = snap.launcher.recent_files.clone();
+            next_files.retain(|entry| entry.path != path);
+            if next_files.len() == before {
+                return false;
+            }
+            removed_mem = true;
+            let launcher = Arc::make_mut(&mut snap.launcher);
+            launcher.recent_files = next_files;
+            if launcher.recent_files.is_empty()
+                && launcher.recent_files_status == RecentFilesStatus::Loaded
+            {
+                launcher.recent_files_status = RecentFilesStatus::Empty;
+            }
+            true
+        });
+        Ok(removed_disk || removed_mem)
     }
 
     /// Replaces the in-memory [`LauncherSnapshot`] directly (ideal for deterministic offline

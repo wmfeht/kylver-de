@@ -5,6 +5,7 @@
 use kylver_services::launcher::{BuiltInMenuRoute, DisplayRow, LauncherActionKind, MenuKind};
 use rune::Tx;
 
+use super::actions::LaunchContext;
 use super::selection::{Pane, missing_selection_announcement};
 use super::{RELOAD_THEME_ITEM_ID, StartMenuState, TreeRow, TreeRowKind, recent_notice_copy};
 
@@ -81,7 +82,13 @@ impl StartMenuState {
                 }
             }
             TreeRowKind::RecentFile(file) => {
-                self.open_file_path(&file.path, tx);
+                let ctx = LaunchContext {
+                    item_id: Some(&row.item_id),
+                    label: &file.name,
+                    is_recent: true,
+                    shift_held,
+                };
+                self.open_file_path(&file.path, ctx, tx);
             }
             TreeRowKind::RecentNotice(status) => {
                 if recent_notice_copy(status).opens_settings {
@@ -90,7 +97,15 @@ impl StartMenuState {
             }
             TreeRowKind::Menu if row.item_id == RELOAD_THEME_ITEM_ID => self.trigger_reload_theme(),
             TreeRowKind::Menu if row.is_folder => self.open_tree_folder(&row, tx),
-            TreeRowKind::Menu => self.execute_launcher_action(row.action_kind, shift_held, tx),
+            TreeRowKind::Menu => {
+                let ctx = LaunchContext {
+                    item_id: Some(&row.item_id),
+                    label: &row.label,
+                    is_recent: row.kind == MenuKind::RecentFile,
+                    shift_held,
+                };
+                self.execute_launcher_action(row.action_kind, ctx, tx);
+            }
         }
     }
 
@@ -148,7 +163,13 @@ impl StartMenuState {
         if entry.id == RELOAD_THEME_ITEM_ID {
             self.trigger_reload_theme();
         } else {
-            self.execute_launcher_action(entry.action_kind, shift_held, tx);
+            let ctx = LaunchContext {
+                item_id: Some(&entry.id),
+                label: &entry.label,
+                is_recent: entry.kind == MenuKind::RecentFile,
+                shift_held,
+            };
+            self.execute_launcher_action(entry.action_kind, ctx, tx);
         }
     }
 
@@ -215,6 +236,12 @@ impl StartMenuState {
             self.push_browse_from_row(&target, &origin_item_id, tx);
             return;
         }
-        self.execute_launcher_action(row.action_kind, shift_held, tx);
+        let ctx = LaunchContext {
+            item_id: Some(&row.item_id),
+            label: &row.label,
+            is_recent: row.kind == MenuKind::RecentFile,
+            shift_held,
+        };
+        self.execute_launcher_action(row.action_kind, ctx, tx);
     }
 }

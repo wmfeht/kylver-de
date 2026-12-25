@@ -333,6 +333,26 @@ pub(super) struct ClipboardCopyResult {
     error: Option<String>,
 }
 
+pub(super) enum LaunchOutcome {
+    Launch(LaunchResult),
+    RemoveRecent(RemoveRecentResult),
+}
+
+pub(super) struct LaunchResult {
+    seq: u64,
+    kind: &'static str,
+    target: String,
+    terminal: bool,
+    error: Option<String>,
+    missing_file: bool,
+}
+
+pub(super) struct RemoveRecentResult {
+    path: String,
+    removed: bool,
+    error: Option<String>,
+}
+
 struct HostRuntime<T: HostTransport> {
     observation: Option<observation::Observation>,
     panel_consent: Option<panel_consent::PanelConsent>,
@@ -343,6 +363,8 @@ struct HostRuntime<T: HostTransport> {
     sync_reply_tx: Option<Sender<DeferredShellReply>>,
     clipboard_reply_tx: Option<Sender<ClipboardCopyResult>>,
     clipboard_copy_seq: u64,
+    launch_reply_tx: Option<Sender<LaunchOutcome>>,
+    launch_seq: u64,
     bar_factory: Option<BarDriverFactory>,
     cutouts: DisplayCutouts,
     bar_anchors: Arc<BarAnchorRegistry>,

@@ -990,10 +990,16 @@ impl SettingsState {
 
     /// Reloads launcher providers (`.desktop` apps, `pins.toml`, recents).
     pub fn reload_launcher(&mut self) {
-        self.record_host_result(
-            self.host.reload_launcher(),
-            Some("Reloaded launcher providers".to_owned()),
-        );
+        match self.host.reload_launcher() {
+            Ok(status) => {
+                self.save_error = None;
+                self.set_status_banner(status.banner_message());
+            }
+            Err(err) => {
+                self.save_error = Some(err);
+                self.clear_status_banner();
+            }
+        }
         self.refresh_from_host();
     }
 

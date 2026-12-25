@@ -93,12 +93,18 @@ impl<T: HostTransport> HostRuntime<T> {
                 self.hardware_command(route, &args)
             }
             t if t == self.launcher_panel_id => {
-                self.handle_launcher_command(action, args.first().map(String::as_str));
-                let visible = self
-                    .panels
-                    .get(&self.launcher_panel_id)
-                    .is_some_and(|p| p.driver.is_visible());
-                Ok(serde_json::json!({ "panel_id": self.launcher_panel_id, "visible": visible }))
+                if action == "refresh" {
+                    self.handle_launcher_refresh()
+                } else {
+                    self.handle_launcher_command(action, args.first().map(String::as_str));
+                    let visible = self
+                        .panels
+                        .get(&self.launcher_panel_id)
+                        .is_some_and(|p| p.driver.is_visible());
+                    Ok(
+                        serde_json::json!({ "panel_id": self.launcher_panel_id, "visible": visible }),
+                    )
+                }
             }
 
             _ => self.panel_command(route, &args),

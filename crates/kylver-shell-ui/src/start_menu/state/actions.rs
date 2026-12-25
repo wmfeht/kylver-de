@@ -11,8 +11,16 @@ use kylver_services::launcher::{
 use kylver_shell_core::{ShellAction, ShellDispatcher};
 use rune::Tx;
 
+use super::launch_recovery::{LaunchRequest, LaunchTarget};
 use super::selection::Pane;
 use super::{RELOAD_THEME_ITEM_ID, StartMenuState, session_power_action_for};
+
+pub(super) struct LaunchContext<'a> {
+    pub(super) item_id: Option<&'a str>,
+    pub(super) label: &'a str,
+    pub(super) is_recent: bool,
+    pub(super) shift_held: bool,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RowActionVerb {
@@ -278,25 +286,48 @@ impl StartMenuState {
         self.dispatch_and_dismiss(ShellAction::OpenSettings(Some("launcher".to_owned())), tx);
     }
 
-    pub(super) fn open_file_path(&mut self, path: &Path, tx: Option<&mut Tx>) {
-        self.queue_action(ShellAction::OpenFile(path.to_string_lossy().into_owned()));
-        self.dismiss(tx);
+    pub(super) fn open_file_path(
+        &mut self,
+        path: &Path,
+        ctx: LaunchContext<'_>,
+        tx: Option<&mut Tx>,
+    ) {
+        let path_str = path.to_string_lossy().into_owned();
+        let label = if ctx.label.is_empty() {
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&path_str)
+                .to_owned()
+        } else {
+            ctx.label.to_owned()
+        };
+        self.begin_launch_attempt(
+            LaunchRequest {
+                target: LaunchTarget::File {
+                    path: path_str,
+                    is_recent: ctx.is_recent,
+                },
+                label,
+                origin_item_id: ctx.item_id,
+            },
+            tx,
+        );
     }
 
     pub(super) fn execute_launcher_action(
         &mut self,
         action: LauncherActionKind,
-        shift_held: bool,
+        ctx: LaunchContext<'_>,
         tx: Option<&mut Tx>,
     ) {
         match action {
             LauncherActionKind::LaunchApp { exec, terminal, .. } => {
-                self.launch_app(&exec, terminal, tx)
+                self.launch_app((&exec, terminal), &ctx, tx)
             }
             LauncherActionKind::FocusWindow { window_id } => {
                 self.dispatch_and_dismiss(ShellAction::FocusWindow(window_id), tx);
             }
-            LauncherActionKind::OpenFile { path } => self.open_file_path(&path, tx),
+            LauncherActionKind::OpenFile { path } => self.open_file_path(&path, ctx, tx),
             LauncherActionKind::SwitchTheme { preset } => self.switch_theme(preset),
             LauncherActionKind::OpenModal { modal_id } => {
                 self.dispatch_and_dismiss(ShellAction::open_modal(modal_id), tx);
@@ -320,10 +351,16 @@ impl StartMenuState {
                 self.set_status_hint(feedback);
             }
             LauncherActionKind::RunCommand { command, terminal } => {
-                self.dispatch_and_dismiss(
-                    ShellAction::RunCommand {
-                        command,
-                        terminal: terminal || shift_held,
+                let effective_terminal = terminal || ctx.shift_held;
+                let label = command.trim().to_owned();
+                self.begin_launch_attempt(
+                    LaunchRequest {
+                        target: LaunchTarget::Command {
+                            command,
+                            terminal: effective_terminal,
+                        },
+                        label,
+                        origin_item_id: ctx.item_id,
                     },
                     tx,
                 );
@@ -337,14 +374,28 @@ impl StartMenuState {
         self.dismiss(tx);
     }
 
-    fn launch_app(&mut self, exec: &str, terminal: bool, tx: Option<&mut Tx>) {
+    fn launch_app(
+        &mut self,
+        (exec, terminal): (&str, bool),
+        ctx: &LaunchContext<'_>,
+        tx: Option<&mut Tx>,
+    ) {
         let mut argv = parse_exec_argv(exec).into_iter();
         if let Some(program) = argv.next() {
-            self.dispatch_and_dismiss(
-                ShellAction::LaunchApp {
-                    program,
-                    args: argv.collect(),
-                    terminal,
+            let label = if ctx.label.is_empty() {
+                program.clone()
+            } else {
+                ctx.label.to_owned()
+            };
+            self.begin_launch_attempt(
+                LaunchRequest {
+                    target: LaunchTarget::App {
+                        program,
+                        args: argv.collect(),
+                        terminal,
+                    },
+                    label,
+                    origin_item_id: ctx.item_id,
                 },
                 tx,
             );

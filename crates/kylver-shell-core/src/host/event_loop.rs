@@ -26,7 +26,8 @@ use super::activity::initial_activity_service_readiness;
 use super::launch::reap_host_children;
 use super::transport::HostTransport;
 use super::{
-    ClipboardCopyResult, DeferredShellReply, HostRuntime, MountedPanel, ShellHost, ShellHostError,
+    ClipboardCopyResult, DeferredShellReply, HostRuntime, LaunchOutcome, MountedPanel, ShellHost,
+    ShellHostError,
 };
 
 impl ShellHost {
@@ -128,10 +129,12 @@ impl ShellHost {
             .map_err(|err| err.error)?;
 
         register_replies(&loop_handle, reply_channels.sync_rx, connection.clone())?;
-        register_clipboard_replies(&loop_handle, reply_channels.clipboard_rx)?;
-        if let Some(a11y_rx) = a11y_rx {
-            register_a11y_source(&loop_handle, a11y_rx)?;
-        }
+        register_async_sources(
+            &loop_handle,
+            reply_channels.clipboard_rx,
+            reply_channels.launch_rx,
+            a11y_rx,
+        )?;
         register_signal_source(&loop_handle, signal_watcher)?;
 
         run_event_loop(&mut event_loop, &mut runtime, || connection.flush())
@@ -200,6 +203,8 @@ impl ShellHost {
             sync_reply_tx: Some(args.senders.sync_tx),
             clipboard_reply_tx: Some(args.senders.clipboard_tx),
             clipboard_copy_seq: 0,
+            launch_reply_tx: Some(args.senders.launch_tx),
+            launch_seq: 0,
             bar_factory: self.bar_factory.take(),
             cutouts: self.cutouts,
             bar_anchors: self.bar_anchors,
@@ -259,25 +264,30 @@ struct RuntimeBuildArgs {
 struct RuntimeReplySenders {
     sync_tx: calloop::channel::Sender<DeferredShellReply>,
     clipboard_tx: calloop::channel::Sender<ClipboardCopyResult>,
+    launch_tx: calloop::channel::Sender<LaunchOutcome>,
 }
 
 struct RuntimeReplyChannels {
     sync_rx: Channel<DeferredShellReply>,
     clipboard_rx: Channel<ClipboardCopyResult>,
+    launch_rx: Channel<LaunchOutcome>,
 }
 
 impl RuntimeReplyChannels {
     fn new() -> (RuntimeReplySenders, Self) {
         let (sync_tx, sync_rx) = channel::channel();
         let (clipboard_tx, clipboard_rx) = channel::channel();
+        let (launch_tx, launch_rx) = channel::channel();
         (
             RuntimeReplySenders {
                 sync_tx,
                 clipboard_tx,
+                launch_tx,
             },
             Self {
                 sync_rx,
                 clipboard_rx,
+                launch_rx,
             },
         )
     }
@@ -400,33 +410,37 @@ fn install_a11y_channel<T: HostTransport>(runtime: &mut HostRuntime<T>) -> Optio
     Some(rx)
 }
 
-fn register_a11y_source(
+fn register_async_sources(
     loop_handle: &LoopHandle<'_, HostRuntime<WaylandShellState>>,
-    a11y_rx: Channel<()>,
+    clipboard_rx: Channel<ClipboardCopyResult>,
+    launch_rx: Channel<LaunchOutcome>,
+    a11y_rx: Option<Channel<()>>,
 ) -> Result<(), ShellHostError> {
-    loop_handle
-        .insert_source(
-            a11y_rx,
-            |event, _, rt: &mut HostRuntime<WaylandShellState>| {
-                if let ChannelEvent::Msg(()) = event {
-                    rt.flush_a11y();
-                }
-            },
-        )
-        .map_err(|err| err.error)?;
+    register_channel(loop_handle, clipboard_rx, |rt, result| {
+        rt.handle_clipboard_copy_result(result);
+    })?;
+    register_channel(loop_handle, launch_rx, |rt, outcome| {
+        rt.handle_launch_outcome(outcome);
+    })?;
+    if let Some(rx) = a11y_rx {
+        register_channel(loop_handle, rx, |rt, ()| {
+            rt.flush_a11y();
+        })?;
+    }
     Ok(())
 }
 
-fn register_clipboard_replies(
+fn register_channel<M: 'static>(
     loop_handle: &LoopHandle<'_, HostRuntime<WaylandShellState>>,
-    clipboard_reply_rx: Channel<ClipboardCopyResult>,
+    rx: Channel<M>,
+    mut on_msg: impl FnMut(&mut HostRuntime<WaylandShellState>, M) + 'static,
 ) -> Result<(), ShellHostError> {
     loop_handle
         .insert_source(
-            clipboard_reply_rx,
-            |event, _, rt: &mut HostRuntime<WaylandShellState>| {
-                if let ChannelEvent::Msg(result) = event {
-                    rt.handle_clipboard_copy_result(result);
+            rx,
+            move |event, _, rt: &mut HostRuntime<WaylandShellState>| {
+                if let ChannelEvent::Msg(msg) = event {
+                    on_msg(rt, msg);
                 }
             },
         )
