@@ -828,7 +828,7 @@ function M.on_action(state: PolkitState, action_id: string, payload: any)
 		state.details_expanded = not state.details_expanded
 	elseif action_id == "select_identity" then
 		if not state.authenticating and state.mode == "polkit" and type(payload) == "table" then
-			local uname = payload.username
+			local uname = if type(payload.username) == "string" then payload.username else payload.value
 			if type(uname) == "string" and has_identity(state.identities, uname) then
 				state.selected_identity = uname
 				if state.cookie ~= "" then
@@ -1083,43 +1083,33 @@ function M.render_modal(state: PolkitState, modal_ctx: any): any
 				})
 			)
 		else
-			local pills: { any } = {}
-			for i, id in ipairs(state.identities) do
-				local is_active = id.username == state.selected_identity
-				table.insert(
-					pills,
-					ui.button({
-						key = "polkit-identity:" .. tostring(i) .. ":" .. id.username,
-						label = id.username,
-						variant = if is_active then "pill" else "ghost",
-						active = is_active,
-						disabled = state.authenticating,
-						padding = { v = 4, h = 10 },
-						font_size = 12,
-						on_press = ui.action("select_identity", { username = id.username }),
-					})
-				)
+			local options: { ChoiceOption } = {}
+			for _, id in ipairs(state.identities) do
+				table.insert(options, id.username)
 			end
 			table.insert(
 				body_children,
-				ui.row({
+				ui.col({
 					key = "polkit-identity-selector",
 					width = inner_width,
-					align = "center",
-					justify = "space-between",
-					gap = 8,
+					gap = 4,
 				}, {
-					ui.row({
-						key = "polkit-identity-pills",
-						align = "center",
-						gap = 6,
-						flex = 1,
-						min_width = 0,
-					}, pills),
-					ui.text("Tab", {
+					ui.dropdown({
+						key = "polkit-identity-dropdown",
+						width = inner_width,
+						label = "Account",
+						selected = state.selected_identity,
+						options = options,
+						disabled = state.authenticating,
+						on_change = ui.action("select_identity"),
+					}),
+					ui.text("Tab / Shift+Tab switch account", {
 						key = "polkit-identity-tab-hint",
 						color = "text.muted",
 						font_size = 10,
+						width = inner_width,
+						min_width = 0,
+						wrap = true,
 					}),
 				})
 			)
