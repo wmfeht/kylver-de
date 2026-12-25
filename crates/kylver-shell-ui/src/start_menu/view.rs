@@ -513,16 +513,12 @@ fn app_icon_tile(look: &KylverLook, icon: MenuItemIcon, label: &str, selected: b
     tile
 }
 
-fn badge_pill(label: &str, look: &KylverLook, accent: bool) -> El {
+fn pill_container(look: &KylverLook, accent: bool) -> El {
     let kit = &look.kit;
-    let (fill, border, fg) = if accent {
-        (
-            kit.alpha(look.accent, 0.16),
-            kit.alpha(look.accent, 0.36),
-            look.text_accent,
-        )
+    let (fill, border) = if accent {
+        (kit.alpha(look.accent, 0.16), kit.alpha(look.accent, 0.36))
     } else {
-        (muted_pill_fill(look), look.border_subtle, look.text_muted)
+        (muted_pill_fill(look), look.border_subtle)
     };
     row()
         .min_h((18.0 * look.font_scale().max(1.0)).round())
@@ -531,19 +527,40 @@ fn badge_pill(label: &str, look: &KylverLook, accent: bool) -> El {
         .radius(radius_px(look, 3.0))
         .fill(fill)
         .border(1.0, border)
+}
+
+fn pill_text(label: &str, look: &KylverLook, accent: bool) -> El {
+    let kit = &look.kit;
+    let fg = if accent {
+        look.text_accent
+    } else {
+        look.text_muted
+    };
+    text(label.to_owned())
+        .font(scaled_font(
+            look,
+            TextStyle {
+                size: 9.5,
+                weight: 600.0,
+                ..kit.ty.small_medium
+            },
+        ))
+        .color(fg)
+}
+
+fn badge_pill(label: &str, look: &KylverLook, accent: bool) -> El {
+    pill_container(look, accent)
         .a11y_hidden()
-        .child(
-            text(label.to_owned())
-                .font(scaled_font(
-                    look,
-                    TextStyle {
-                        size: 9.5,
-                        weight: 600.0,
-                        ..kit.ty.small_medium
-                    },
-                ))
-                .color(fg),
-        )
+        .child(pill_text(label, look, accent))
+}
+
+fn count_status_pill(label: &str, look: &KylverLook) -> El {
+    pill_container(look, false)
+        .key("startmenu-result-count")
+        .role("status")
+        .live_region(rune::LiveRegion::Polite)
+        .label(label.to_owned())
+        .child(pill_text(label, look, false).a11y_hidden())
 }
 
 fn apply_row_selection(mut row_el: El, selected: bool, look: &KylverLook) -> El {

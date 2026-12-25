@@ -5,7 +5,10 @@ use kylver_kit::look::KylverLook;
 use kylver_kit::scrollbar::bounded_scroll_with_bar;
 use kylver_services::ThemePaletteSummary;
 use kylver_services::launcher::{DisplayRow, LauncherActionKind, MenuKind};
-use rune::{Cursor, El, Family, PointerEvent, PointerPress, TextStyle, Tx, col, row, spacer, text};
+use rune::{
+    Cursor, El, Family, LiveRegion, PointerEvent, PointerPress, TextStyle, Tx, col, row, spacer,
+    text,
+};
 
 use super::{
     ItemIconQuery, PinActionButton, RenderMode, app_icon_tile, apply_row_selection,
@@ -40,7 +43,12 @@ impl Lists<'_> {
     }
 
     fn rows(key: &'static str) -> El {
-        col().key(key).w_full().px(12.0).gap(2.0)
+        col()
+            .key(key)
+            .role("presentation")
+            .w_full()
+            .px(12.0)
+            .gap(2.0)
     }
 
     fn browse_header(&self, breadcrumbs: &[String], trailing: El) -> El {
@@ -71,15 +79,18 @@ impl Lists<'_> {
             return col().w_full().grow(1.0).child(route_header).child(
                 col().w_full().grow(1.0).center().child(
                     text("No items in this view")
+                        .role("status")
+                        .live_region(LiveRegion::Polite)
                         .font(scaled_font(look, kit.ty.ui))
                         .color(kit.c.text_weak),
                 ),
             );
         }
 
+        let total = state.browse_rows.len();
         let mut list_col = Self::rows("startmenu-browse-rows").pb(12.0);
         for (idx, item) in self.visible_rows(&state.browse_rows).iter().enumerate() {
-            list_col = list_col.child(self.display_row(item, idx, ListRowTarget::Browse));
+            list_col = list_col.child(self.display_row(item, (idx, total), ListRowTarget::Browse));
         }
         col()
             .key("startmenu-browse-body")
@@ -106,6 +117,7 @@ impl Lists<'_> {
     }
 
     fn search_rows_list(&self) -> El {
+        let total = self.state.search_rows.len();
         let mut list_col = Self::rows("startmenu-search-rows").py(8.0);
         let mut last_section: Option<SearchSection> = None;
         for (idx, SearchRow { section, row }) in self
@@ -117,7 +129,7 @@ impl Lists<'_> {
                 list_col = list_col.child(section_label(section.title(), self.look));
                 last_section = Some(*section);
             }
-            list_col = list_col.child(self.display_row(row, idx, ListRowTarget::Search));
+            list_col = list_col.child(self.display_row(row, (idx, total), ListRowTarget::Search));
         }
         list_col
     }
@@ -192,7 +204,12 @@ impl Lists<'_> {
         .grow(1.0)
     }
 
-    fn display_row(&self, item: &DisplayRow, idx: usize, target: ListRowTarget) -> El {
+    fn display_row(
+        &self,
+        item: &DisplayRow,
+        (idx, total): (usize, usize),
+        target: ListRowTarget,
+    ) -> El {
         let active = match target {
             ListRowTarget::Search => self.state.is_search_row_selected(idx),
             ListRowTarget::Browse => self.state.is_browse_row_selected(idx),
@@ -202,6 +219,7 @@ impl Lists<'_> {
             item,
             verb: &verb,
             idx,
+            total,
             active,
             look: self.look,
         };
@@ -224,6 +242,7 @@ fn breadcrumbs_trail(breadcrumbs: &[String], look: &KylverLook, mode: RenderMode
     if mode == RenderMode::Interactive {
         home = home
             .hover(kit.c.hover)
+            .focus_ring(2.0, -2.0, kit.c.border_focus)
             .cursor(Cursor::Pointer)
             .on_press(|s: &mut StartMenuState, tx: &mut Tx| s.return_home(Some(tx)));
     }
@@ -258,6 +277,7 @@ fn breadcrumbs_trail(breadcrumbs: &[String], look: &KylverLook, mode: RenderMode
                 .role("button")
                 .label(crumb.clone())
                 .hover(kit.c.hover)
+                .focus_ring(2.0, -2.0, kit.c.border_focus)
                 .cursor(Cursor::Pointer)
                 .on_press(move |s: &mut StartMenuState, tx: &mut Tx| {
                     s.jump_to_breadcrumb(idx, Some(tx));
@@ -311,11 +331,13 @@ fn search_everywhere_button(
         )
         .child(badge_pill(shortcut, look, primary));
     if mode == RenderMode::Interactive {
-        btn = btn.hover(kit.c.hover).cursor(Cursor::Pointer).on_press(
-            |s: &mut StartMenuState, tx: &mut Tx| {
+        btn = btn
+            .hover(kit.c.hover)
+            .focus_ring(2.0, -2.0, kit.c.border_focus)
+            .cursor(Cursor::Pointer)
+            .on_press(|s: &mut StartMenuState, tx: &mut Tx| {
                 s.search_everywhere(Some(tx));
-            },
-        );
+            });
     }
     btn
 }
@@ -359,6 +381,8 @@ fn search_empty_state(
         .child(look.icon_el(icon, 22.0, kit.c.icon_muted))
         .child(
             text(message)
+                .role("status")
+                .live_region(LiveRegion::Polite)
                 .font(scaled_font(look, kit.ty.ui))
                 .color(kit.c.text_weak),
         );
@@ -388,13 +412,13 @@ fn section_label(label: &str, look: &KylverLook) -> El {
 
 fn calculator_result_card_visual(
     item: &DisplayRow,
-    idx: usize,
+    (idx, total): (usize, usize),
     active: bool,
     look: &KylverLook,
 ) -> El {
     let copyable = matches!(item.action_kind, LauncherActionKind::CopyText { .. });
     if !copyable {
-        return calculator_error_card_visual(item, idx, active, look);
+        return calculator_error_card_visual(item, (idx, total), active, look);
     }
 
     let kit = &look.kit;
@@ -434,6 +458,7 @@ fn calculator_result_card_visual(
         .role("option")
         .a11y_selected(active)
         .label(a11y_label)
+        .position_in_set(idx + 1, total)
         .w_full()
         .min_h(72.0)
         .px(16.0)
@@ -450,7 +475,7 @@ fn calculator_result_card_visual(
 
 fn calculator_error_card_visual(
     item: &DisplayRow,
-    idx: usize,
+    (idx, total): (usize, usize),
     active: bool,
     look: &KylverLook,
 ) -> El {
@@ -487,6 +512,7 @@ fn calculator_error_card_visual(
         .role("option")
         .a11y_selected(active)
         .label(a11y_label)
+        .position_in_set(idx + 1, total)
         .w_full()
         .min_h(72.0)
         .px(16.0)
@@ -637,6 +663,7 @@ struct ListRow<'a> {
     item: &'a DisplayRow,
     verb: &'a RowActionVerb,
     idx: usize,
+    total: usize,
     active: bool,
     look: &'a KylverLook,
 }
@@ -647,11 +674,12 @@ impl ListRow<'_> {
             item,
             verb,
             idx,
+            total,
             active,
             look,
         } = *self;
         if item.kind == MenuKind::Calculator {
-            return calculator_result_card_visual(item, idx, active, look);
+            return calculator_result_card_visual(item, (idx, total), active, look);
         }
 
         let has_detail = !verb.row_detail.is_empty();
@@ -666,6 +694,7 @@ impl ListRow<'_> {
             .key(row_element_key(idx))
             .role("option")
             .label(a11y_label.to_owned())
+            .position_in_set(idx + 1, total)
             .w_full()
             .min_h(height)
             .px(10.0)

@@ -25,7 +25,9 @@ pub(super) fn pinned_column(
     let body_area = if state.pinned_tiles.is_empty() {
         empty_pins(look, mode == RenderMode::Interactive)
     } else if mode == RenderMode::Component {
-        content_viewport(PINNED_VIEWPORT_KEY, pinned_list(state, look, false)).role("listbox")
+        content_viewport(PINNED_VIEWPORT_KEY, pinned_list(state, look, false))
+            .role("listbox")
+            .label("Pinned applications and shortcuts")
     } else {
         pinned_viewport(state, look, pinned_list(state, look, true))
     };
@@ -135,14 +137,16 @@ fn empty_pins(look: &KylverLook, interactive: bool) -> El {
 fn pinned_list(state: &StartMenuState, look: &KylverLook, interactive: bool) -> El {
     let mut list_col = col()
         .key("startmenu-pinned-list")
+        .role("presentation")
         .w_full()
         .px(12.0)
         .pb(8.0)
         .gap(PINNED_LIST_GAP);
 
+    let total = state.pinned_tiles.len();
     for (idx, tile) in state.pinned_tiles.iter().enumerate() {
         let selected = state.is_pinned_tile_selected(idx);
-        let row_el = pinned_list_row(tile, (idx, selected), look, interactive);
+        let row_el = pinned_list_row(tile, (idx, total, selected), look, interactive);
         let row_el = if interactive {
             let metrics = state.pinned_metrics.clone();
             let id = tile.item_id.clone();
@@ -200,7 +204,7 @@ fn tile_content(tile: &PinnedTile, is_container: bool) -> (MenuItemIcon, String)
 
 fn pinned_list_row(
     tile: &PinnedTile,
-    (idx, selected): (usize, bool),
+    (idx, total, selected): (usize, usize, bool),
     look: &KylverLook,
     interactive: bool,
 ) -> El {
@@ -215,6 +219,7 @@ fn pinned_list_row(
         .role("option")
         .label(tooltip.clone())
         .help(tooltip)
+        .position_in_set(idx + 1, total)
         .w_full()
         .min_h((40.0 * look.font_scale().max(1.0)).round())
         .px(10.0)

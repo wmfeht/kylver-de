@@ -28,7 +28,9 @@ pub(super) fn menu_column(
     let list_col = menu_rows(state, look, mode);
     let scrolled = match mode {
         RenderMode::Interactive => menu_viewport(state, look, list_col),
-        RenderMode::Component => content_viewport(MENU_VIEWPORT_KEY, list_col),
+        RenderMode::Component => content_viewport(MENU_VIEWPORT_KEY, list_col)
+            .role("listbox")
+            .label("Browse menu"),
     };
 
     let column = col().key("startmenu-menu-col").h_full();
@@ -60,12 +62,14 @@ pub(super) fn folder_back_button(state: &StartMenuState, look: &KylverLook) -> E
         .key("startmenu-menu-back")
         .role("button")
         .label(format!("Back from {title}"))
+        .help(format!("Back from {title} (Backspace)"))
         .px(6.0)
         .py(3.0)
         .gap(4.0)
         .items_center()
         .radius(radius_px(look, 4.0))
         .hover(kit.c.hover)
+        .focus_ring(2.0, -2.0, kit.c.border_focus)
         .cursor(Cursor::Pointer)
         .shrink()
         .min_w(0.0)
@@ -137,6 +141,7 @@ fn menu_rows(state: &StartMenuState, look: &KylverLook, mode: RenderMode) -> El 
     let kit = &look.kit;
     let mut list_col = col()
         .key("startmenu-menu-rows")
+        .role("presentation")
         .w_full()
         .px(8.0)
         .pb(12.0)
@@ -152,6 +157,7 @@ fn menu_rows(state: &StartMenuState, look: &KylverLook, mode: RenderMode) -> El 
         );
     } else {
         let in_root = !state.is_in_subfolder();
+        let total = state.tree_rows.len();
         let mut prev_group = None;
         for (idx, item) in state.tree_rows.iter().enumerate() {
             if in_root {
@@ -165,7 +171,17 @@ fn menu_rows(state: &StartMenuState, look: &KylverLook, mode: RenderMode) -> El 
             }
             let selected = state.is_tree_row_selected(idx);
 
-            let visual = tree_row_visual(item, (selected, state.recent_expanded), look, mode);
+            let visual = tree_row_visual(
+                item,
+                TreeRowMeta {
+                    selected,
+                    recent_expanded: state.recent_expanded,
+                    position: idx + 1,
+                    total,
+                },
+                look,
+                mode,
+            );
             list_col = list_col.child(match mode {
                 RenderMode::Interactive => bind_tree_row(visual, item, idx, look),
                 RenderMode::Component => visual,
@@ -192,12 +208,21 @@ fn menu_viewport(state: &StartMenuState, look: &KylverLook, list_col: El) -> El 
     .grow(1.0)
 }
 
-fn tree_row_visual(
-    item: &TreeRow,
-    (selected, recent_expanded): (bool, bool),
-    look: &KylverLook,
-    mode: RenderMode,
-) -> El {
+#[derive(Clone, Copy)]
+struct TreeRowMeta {
+    selected: bool,
+    recent_expanded: bool,
+    position: usize,
+    total: usize,
+}
+
+fn tree_row_visual(item: &TreeRow, meta: TreeRowMeta, look: &KylverLook, mode: RenderMode) -> El {
+    let TreeRowMeta {
+        selected,
+        recent_expanded,
+        position,
+        total,
+    } = meta;
     let base_row_height = match &item.row_kind {
         TreeRowKind::RecentFile(_) => 42.0,
         TreeRowKind::Menu | TreeRowKind::RecentFolder => 38.0,
@@ -208,6 +233,7 @@ fn tree_row_visual(
         .key(tree_row_key(&item.item_id))
         .role("option")
         .label(item.label.clone())
+        .position_in_set(position, total)
         .w_full()
         .min_h(row_height)
         .px(10.0)
@@ -229,7 +255,11 @@ fn tree_row_visual(
                 kit.c.icon_muted
             };
 
-            recent_folder(row_el, item, look).child(look.icon_el(chevron, 12.0, chevron_color))
+            recent_folder(row_el.expanded(recent_expanded), item, look).child(look.icon_el(
+                chevron,
+                12.0,
+                chevron_color,
+            ))
         }
         TreeRowKind::RecentFile(file) => recent_file(row_el, file, selected, look),
         TreeRowKind::Menu => menu_item(row_el, item, selected, look),

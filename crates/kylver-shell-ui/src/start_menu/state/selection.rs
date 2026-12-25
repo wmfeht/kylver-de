@@ -398,10 +398,57 @@ impl StartMenuState {
         outcome
     }
 
-    /// Returns the number of visible selectable items in the currently active view.
     #[must_use]
     pub fn current_item_count(&self) -> usize {
         self.pane_len(self.active_pane())
+    }
+
+    pub(crate) fn active_listbox_key(&self) -> Option<&'static str> {
+        if self.has_valid_context_menu() {
+            return None;
+        }
+        let pane = self.active_pane();
+        (self.pane_len(pane) > 0).then_some(viewport_key_for_pane(pane))
+    }
+
+    pub(crate) fn active_option_key(&self) -> Option<String> {
+        if self.has_valid_context_menu() {
+            return None;
+        }
+        let pane = self.active_pane();
+        let idx = self.pane_selection(pane)?;
+        match pane {
+            Pane::Search | Pane::Browse => Some(row_element_key(idx)),
+            Pane::Menu => self
+                .tree_rows
+                .get(idx)
+                .map(|row| tree_row_key(&row.item_id)),
+            Pane::Pinned => self
+                .pinned_tiles
+                .get(idx)
+                .map(|tile| pinned_tile_key(&tile.item_id)),
+        }
+    }
+
+    pub(crate) fn query_a11y_description(&self) -> String {
+        if self.is_command_mode() {
+            return "Command mode. Tab completes command name; Shift+Tab steps back".to_owned();
+        }
+        if let Some(scope) = self.search_scope_label().filter(|_| self.is_searching()) {
+            return format!("Search results in {scope}. Tab and Shift+Tab step through results");
+        }
+        match self.active_pane() {
+            Pane::Search => "Search results. Tab and Shift+Tab step through results".to_owned(),
+            Pane::Browse => format!(
+                "{} pane. Tab and Shift+Tab step through items",
+                self.header_title()
+            ),
+            Pane::Menu if !self.pinned_tiles.is_empty() => {
+                "Browse menu pane. Tab switches to Pinned".to_owned()
+            }
+            Pane::Menu => "Browse menu pane. Arrow keys navigate items".to_owned(),
+            Pane::Pinned => "Pinned pane. Tab switches to Browse menu".to_owned(),
+        }
     }
 
     pub(super) fn clamp_selections(&mut self) {

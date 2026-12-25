@@ -178,10 +178,11 @@ impl StartMenuState {
         if !matches!(self.mode, ViewMode::Home) {
             return;
         }
-        self.home_focus = match pane {
-            Pane::Pinned => HomeFocus::Pinned,
-            _ => HomeFocus::Menu,
-        };
+        match pane {
+            Pane::Pinned => self.home_focus = HomeFocus::Pinned,
+            Pane::Menu => self.home_focus = HomeFocus::Menu,
+            Pane::Browse | Pane::Search => {}
+        }
     }
 
     fn restore_origin_selection(
