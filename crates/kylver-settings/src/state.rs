@@ -99,6 +99,36 @@ pub(crate) struct RailState {
     pub(crate) pending_scroll: bool,
 }
 
+#[derive(Debug, Default)]
+pub(crate) struct PageScrollState {
+    offsets: HashMap<SettingsPage, f32>,
+    pub(crate) pending_offset: Option<f32>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct NavState {
+    pub(crate) rail: RailState,
+    pub(crate) page_scroll: PageScrollState,
+}
+
+impl PageScrollState {
+    pub(crate) fn save(&mut self, page: SettingsPage, offset: f32) {
+        if !offset.is_finite() {
+            return;
+        }
+        let clamped = offset.max(0.0);
+        if clamped > 0.0 {
+            self.offsets.insert(page, clamped);
+        } else {
+            self.offsets.remove(&page);
+        }
+    }
+
+    pub(crate) fn saved_offset(&self, page: SettingsPage) -> f32 {
+        self.offsets.get(&page).copied().unwrap_or(0.0)
+    }
+}
+
 /// Complete application state owned by `CpuPanelRuntime<SettingsState>`.
 pub struct SettingsState {
     /// Decoupled host bridge (`LiveSettingsHost` in production, `InMemorySettingsHost` in tests).
@@ -295,7 +325,7 @@ pub struct SettingsState {
     /// Bar height scale (`0.50–2.00×`) slider + field.
     pub bar_height_scale: SliderFieldState,
 
-    pub(crate) rail: RailState,
+    pub(crate) nav: NavState,
     /// Left-rail navigation viewport scrollbar.
     pub rail_bar: ScrollBar,
     /// Main page viewport scrollbar.
@@ -435,7 +465,7 @@ impl SettingsState {
             startup_app_picker: StartupAppPickerState::new(),
             font_picker_sans: FontPickerState::new(FontSlot::Sans),
             font_picker_mono: FontPickerState::new(FontSlot::Mono),
-            rail: RailState::default(),
+            nav: NavState::default(),
             rail_bar: settings_bar(),
             page_bar: settings_bar(),
             theme_bar: settings_bar(),
@@ -471,6 +501,7 @@ impl SettingsState {
         self.config_health = self.host.config_health();
         let _ = self.sync_compositor_hdr_revert_state(&[]);
         self.apply_page_target(target);
+        self.nav.page_scroll.pending_offset = None;
     }
 
     /// Applies a cold- or hot-launch [`PageTarget`], clearing global search whenever `section` is
@@ -481,6 +512,7 @@ impl SettingsState {
             self.search_query.clear();
         }
         self.navigate_to(target.page);
+        self.nav.rail.pending_scroll = true;
         if target.page == SettingsPage::Displays {
             if let Some(conn) = target.connector.as_deref()
                 && self.displays.outputs.iter().any(|o| o.name == conn)
@@ -501,6 +533,9 @@ impl SettingsState {
             .section
             .as_deref()
             .and_then(navigation::scroll_key_for_section);
+        if self.pending_scroll_target.is_some() {
+            self.nav.page_scroll.pending_offset = None;
+        }
     }
 
     /// Computes the live [`PanelGlassSpec`] emitted on `kylver_rune_surface_v1.commit_frame` so
@@ -530,15 +565,15 @@ impl SettingsState {
     }
 
     pub fn set_rail_collapsed(&mut self, collapsed: bool) {
-        if self.rail.collapsed == collapsed {
+        if self.nav.rail.collapsed == collapsed {
             return;
         }
-        self.rail.collapsed = collapsed;
-        self.rail.pending_scroll = true;
+        self.nav.rail.collapsed = collapsed;
+        self.nav.rail.pending_scroll = true;
     }
 
     pub fn toggle_rail(&mut self) {
-        self.set_rail_collapsed(!self.rail.collapsed);
+        self.set_rail_collapsed(!self.nav.rail.collapsed);
     }
 
     /// Starts a bar widget pointer drag session for `widget_id` originating at `(zone, index)`.
@@ -576,8 +611,15 @@ impl SettingsState {
     /// Switches active page and dismisses open popovers, inline forms, and keybind recording.
     pub fn navigate_to(&mut self, page: SettingsPage) {
         let page_changed = self.page != page;
+        if page_changed {
+            self.save_current_page_scroll();
+        }
         self.page = page;
         self.pending_scroll_target = None;
+        if page_changed {
+            self.nav.page_scroll.pending_offset = Some(self.nav.page_scroll.saved_offset(page));
+            self.nav.rail.pending_scroll = true;
+        }
         self.open_choice = None;
         self.recording_keybind = None;
         self.confirm_reset_all = false;
@@ -608,6 +650,7 @@ impl SettingsState {
         self.search_query.clear();
         self.select_extension(ext_id);
         self.navigate_to(SettingsPage::Extensions);
+        self.nav.page_scroll.pending_offset = None;
     }
 
     /// Updates compositor window activation state so the unfocused transparency multiplier applies

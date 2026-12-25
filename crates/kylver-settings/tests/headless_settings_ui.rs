@@ -38,6 +38,8 @@ mod input_audio;
 mod keybinds;
 #[path = "headless_settings_ui/observation.rs"]
 mod observation;
+#[path = "headless_settings_ui/page_scroll.rs"]
+mod page_scroll;
 #[path = "headless_settings_ui/shell.rs"]
 mod shell;
 #[path = "headless_settings_ui/system.rs"]

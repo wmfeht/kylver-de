@@ -280,9 +280,7 @@ fn lockscreen_keys_row(state: &SettingsState) -> El {
                     section: Some("lock-keys".to_owned()),
                     connector: None,
                 });
-                if let Some(scroll_key) = s.pending_scroll_target.take() {
-                    tx.scroll_into_view_in("settings-page-scroll", &scroll_key);
-                }
+                s.flush_pending_page_scroll(tx);
             },
         ));
     option_row(

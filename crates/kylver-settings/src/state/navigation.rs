@@ -2,6 +2,8 @@
 
 use kylver_kit::IconName;
 
+use rune::Tx;
+
 use super::SettingsState;
 use crate::host::ConfigFileKind;
 use crate::pages;
@@ -501,5 +503,39 @@ impl SettingsState {
             .into_iter()
             .filter(|&p| self.page_matches_search(p))
             .collect()
+    }
+
+    pub(super) fn save_current_page_scroll(&mut self) {
+        if self.pending_scroll_target.is_some() || self.nav.page_scroll.pending_offset.is_some() {
+            return;
+        }
+        self.nav
+            .page_scroll
+            .save(self.page, self.page_bar.pos().offset[1]);
+    }
+
+    pub(crate) fn flush_pending_page_scroll(&mut self, tx: &mut Tx) -> bool {
+        if let Some(target_key) = self.pending_scroll_target.take() {
+            self.nav.page_scroll.pending_offset = None;
+            tx.scroll_into_view_in("settings-page-scroll", &target_key);
+            return true;
+        }
+        if let Some(offset) = self.nav.page_scroll.pending_offset.take() {
+            tx.scroll_to_y("settings-page-scroll", offset);
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn flush_pending_rail_scroll(&mut self, tx: &mut Tx) -> bool {
+        if !self.nav.rail.pending_scroll {
+            return false;
+        }
+        self.nav.rail.pending_scroll = false;
+        tx.scroll_into_view_in(
+            "settings-rail-scroll",
+            format!("settings-nav-{}", self.page.key()),
+        );
+        true
     }
 }
