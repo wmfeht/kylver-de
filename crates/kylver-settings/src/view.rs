@@ -555,7 +555,13 @@ fn build_main_column(
     let topbar = page_header(state, look, chrome.compact);
     let mut content = page_content(state, menu_layer);
     prepend_banners(state, look, &mut content);
-    let body_inner = page_body(state, look, content, chrome.compact && chrome.show_rail);
+    let body_inner = page_body(state, look, content, chrome.compact && chrome.show_rail)
+        .on_layout_tx(|s: &mut SettingsState, _rect: [f32; 4], tx: &mut Tx| {
+            if let Some(scroll_key) = s.pending_scroll_target.take() {
+                tx.scroll_into_view_in("settings-page-scroll", &scroll_key);
+            }
+            tx.live_only();
+        });
     let mut viewport = col()
         .key("settings-page-scroll")
         .w_full()

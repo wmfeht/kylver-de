@@ -7,19 +7,20 @@ use std::fmt::Write as _;
 
 use kylver_kit::{IconName, KylverLook};
 use kylver_luau::{
-    DEFAULT_RESIZE_STEP_PX, KeybindCategory, MAX_RESIZE_STEP_PX, MIN_RESIZE_STEP_PX,
+    DEFAULT_RESIZE_STEP_PX, KeybindCategory, LockscreenKeybindPolicy, MAX_RESIZE_STEP_PX,
+    MIN_RESIZE_STEP_PX,
 };
 use kylver_services::EditorTarget;
-use rune::{El, row, text};
+use rune::{El, col, row, text};
 
 use crate::controls::{
     BadgeTone, Range, RowSpec, action_button, badge_pill, group_card, icon_button,
-    keybind_capture_button, keyed_number_stepper, mono_font, option_row, section_heading,
-    switch_row,
+    keybind_capture_button, keyed_number_stepper, mono_font, option_row, row_desc_font,
+    section_heading, switch_row,
 };
 use crate::host::KeybindEntry;
 use crate::search::{SearchMeta, SearchQuery};
-use crate::state::SettingsState;
+use crate::state::{PageTarget, SettingsPage, SettingsState};
 
 /// Searchable keywords for global settings search across the Keybinds page.
 pub const SEARCH_KEYWORDS: &str = "keybinds shortcuts hotkeys chords rebind resize step pixels keybinds.toml keybinds.luau workflow shell apps windows layout workspaces session conflict reset reload hardware media audio volume mute mic brightness keyboard backlight system overlays lock lockscreen clipboard emoji theme power menu bar toggle notifications dnd cheatsheet universal copy paste cut super terminal";
@@ -40,9 +41,9 @@ const NUMBERED_WORKSPACES_META: SearchMeta = SearchMeta::new(
 );
 const LOCKSCREEN_KEYS_META: SearchMeta = SearchMeta::new(
     "keybinds-lockscreen-hardware-keys",
-    "Allow media & brightness keys on lock screen",
-    "Permit volume, mute, media transport, and backlight keys while the session is locked.",
-    "hardware media audio volume mute mic brightness keyboard backlight lock screen lockscreen allow keys keybinds.toml",
+    "Lock-screen key permissions",
+    "Manage Volume & mute, Playback, and Brightness keys while locked in Power & Lock. Reset all keybinds restores all three to allowed.",
+    "hardware media audio volume mute mic brightness keyboard backlight lock screen lockscreen allow keys keybinds.toml power",
 );
 const UNIVERSAL_COPY_PASTE_META: SearchMeta = SearchMeta::new(
     "keybinds-universal-copy-paste",
@@ -59,8 +60,8 @@ const WORKFLOWS_META: SearchMeta = SearchMeta::new(
 const RESET_ALL_META: SearchMeta = SearchMeta::new(
     "keybinds-reset-all",
     "Reset all keybinds",
-    "Restore all keybind defaults in keybinds.toml.",
-    "reset all keybinds defaults restore keybinds.toml",
+    "Restore keybinds, resize step, universal copy/paste, and lock-screen Volume & mute, Playback, and Brightness permissions to defaults (all allowed) in keybinds.toml.",
+    "reset all keybinds defaults restore keybinds.toml lockscreen volume playback brightness",
 );
 
 const STATIC_METAS: &[SearchMeta] = &[
@@ -151,10 +152,20 @@ fn reset_all_row(state: &SettingsState) -> El {
         || state.resize_step_px != DEFAULT_RESIZE_STEP_PX
         || !state.lockscreen_keybind_policy.is_default()
         || !state.universal_copy_paste_policy.is_default();
+    let note = col().grow(1.0).shrink().min_w(220.0).child(
+        text(RESET_ALL_META.description)
+            .key("keybinds-reset-all-description")
+            .font(row_desc_font(look))
+            .color(look.kit.c.text_muted)
+            .wrap(),
+    );
     row()
         .w_full()
         .pt(look.space.md)
-        .justify_end()
+        .flex_wrap()
+        .gaps(10.0, look.space.xl)
+        .items_center()
+        .child(note)
         .child(action_button(
             look,
             "keybinds-reset-all".to_owned(),
@@ -237,21 +248,49 @@ fn numbered_workspaces_row(look: &KylverLook) -> El {
     option_row(look, NUMBERED_WORKSPACES_META.row_spec(), summary)
 }
 
+#[must_use]
+pub fn format_lockscreen_keys_summary(policy: LockscreenKeybindPolicy) -> String {
+    format!("{} of 3 allowed", policy.allowed_count())
+}
+
 fn lockscreen_keys_row(state: &SettingsState) -> El {
     let look = &state.look;
     let policy = state.lockscreen_keybind_policy;
-    let checked =
-        policy.allow_audio_keys || policy.allow_media_keys || policy.allow_brightness_keys;
-    switch_row(
+    let summary = format_lockscreen_keys_summary(policy);
+    let tone = if policy.is_default() {
+        BadgeTone::Muted
+    } else {
+        BadgeTone::Accent
+    };
+    let controls = row()
+        .gap(8.0)
+        .items_center()
+        .child(badge_pill(look, &summary, tone).key("keybinds-lockscreen-keys-summary"))
+        .child(action_button(
+            look,
+            "keybinds-open-power-lock".to_owned(),
+            "Power & Lock",
+            Some(IconName::ArrowRight),
+            false,
+            false,
+            |s, tx| {
+                s.cancel_recording_keybind();
+                s.apply_page_target(&PageTarget {
+                    page: SettingsPage::PowerLock,
+                    section: Some("lock-keys".to_owned()),
+                    connector: None,
+                });
+                if let Some(scroll_key) = s.pending_scroll_target.take() {
+                    tx.scroll_into_view_in("settings-page-scroll", &scroll_key);
+                }
+            },
+        ));
+    option_row(
         look,
         LOCKSCREEN_KEYS_META
             .row_spec()
             .overridden(!policy.is_default()),
-        checked,
-        |s, enabled, _| {
-            s.cancel_recording_keybind();
-            s.set_lockscreen_hardware_keys_allowed(enabled);
-        },
+        controls,
     )
 }
 

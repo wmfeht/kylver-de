@@ -773,3 +773,243 @@ fn multi_alias_and_raw_alias_overrides_exclude_active_chord() {
         Some("Mod+Shift+Tab"),
     );
 }
+
+#[test]
+fn lockscreen_key_permissions_preserve_mixed_policy_via_power_lock_link() {
+    use kylver_luau::LockscreenKeybindPolicy;
+
+    let audio_only = LockscreenKeybindPolicy {
+        allow_audio_keys: true,
+        allow_media_keys: false,
+        allow_brightness_keys: false,
+    };
+    let host = Arc::new(InMemorySettingsHost::new());
+    host.set_lockscreen_keybind_policy(audio_only)
+        .expect("seed audio-only lockscreen policy");
+    let trait_host: Arc<dyn KylverSettingsHost> = Arc::clone(&host) as Arc<dyn KylverSettingsHost>;
+    let state = SettingsState::new(trait_host, SettingsPage::Keybinds);
+    let mut rt = CpuPanelRuntime::new(
+        kylver_settings::APP_ID,
+        state,
+        view,
+        (SETTINGS_WIDTH, SETTINGS_HEIGHT),
+        1.0,
+    )
+    .expect("create default-size headless panel");
+
+    step_expect_frame(&mut rt, "keybinds lockscreen summary initial");
+    assert_eq!(
+        rendered_badge_text(&rt, "keybinds-lockscreen-keys-summary").as_deref(),
+        Some("1 of 3 allowed")
+    );
+    assert_reset_explanation_visible(&rt);
+
+    let _ = rt.update_state(|state, _| {
+        state.search_query.replace_text("lock-screen".to_owned());
+        true
+    });
+    step_expect_frame(&mut rt, "keybinds lockscreen filtered");
+    click_control(
+        &mut rt,
+        "keybinds-open-power-lock",
+        "open Power & Lock from Keybinds",
+    );
+    assert_eq!(rt.inspect_state(|s| s.page), SettingsPage::PowerLock);
+    assert!(rt.inspect_state(|s| s.search_query.text.is_empty()));
+    assert_lock_keys_scrolled_into_view(&mut rt, "deep link");
+
+    click_control(
+        &mut rt,
+        "settings-switch-power-lock-allow-audio-keys",
+        "disable Volume & mute",
+    );
+    assert_eq!(
+        host.lockscreen_keybind_policy(),
+        LockscreenKeybindPolicy {
+            allow_audio_keys: false,
+            allow_media_keys: false,
+            allow_brightness_keys: false,
+        }
+    );
+    click_control(
+        &mut rt,
+        "settings-switch-power-lock-allow-audio-keys",
+        "re-enable Volume & mute",
+    );
+    assert_eq!(host.lockscreen_keybind_policy(), audio_only);
+
+    verify_media_widget_independence(&mut rt, &host, audio_only);
+    verify_reset_restores_all_three(&mut rt, &host, audio_only);
+}
+
+#[test]
+fn cold_launch_power_lock_keys_deep_link_scrolls_and_clears_target() {
+    let host: Arc<dyn KylverSettingsHost> = Arc::new(InMemorySettingsHost::new());
+    let target = kylver_settings::parse_page_target("power-lock#lock-keys")
+        .expect("parse power-lock#lock-keys target");
+    let state = SettingsState::new(host, target);
+    assert_eq!(
+        state.pending_scroll_target.as_deref(),
+        Some("power-lock-keys-section")
+    );
+    let mut rt = CpuPanelRuntime::new(
+        kylver_settings::APP_ID,
+        state,
+        view,
+        (SETTINGS_WIDTH, SETTINGS_HEIGHT),
+        1.0,
+    )
+    .expect("create default-size headless panel");
+
+    step_expect_frame(&mut rt, "cold launch initial frame");
+    assert_lock_keys_scrolled_into_view(&mut rt, "cold launch");
+}
+
+fn assert_lock_keys_scrolled_into_view(rt: &mut Panel, ctx: &str) {
+    rt.runtime_mut().settle_all();
+    rt.mark_dirty();
+    step_expect_frame(rt, &format!("{ctx} settled frame"));
+    assert_eq!(rt.inspect_state(|s| s.pending_scroll_target.clone()), None);
+    assert_visible_in_page_scroll(rt, "power-lock-keys-heading", &format!("{ctx} heading"));
+    assert_visible_in_page_scroll(rt, "power-lock-keys-card", &format!("{ctx} card"));
+    assert!(
+        rt.runtime().live_only_warnings().is_empty(),
+        "{ctx}: unexpected live_only warnings: {:?}",
+        rt.runtime().live_only_warnings()
+    );
+}
+
+fn assert_visible_in_page_scroll(rt: &Panel, key: &str, ctx: &str) {
+    let elements = rt.runtime().elements();
+    let find_rect = |target: &str| {
+        elements
+            .iter()
+            .find(|el| !el.exiting && el.key.as_deref() == Some(target))
+            .map(|el| el.rect)
+            .unwrap_or_else(|| panic!("{ctx}: missing element `{target}`"))
+    };
+    let viewport = find_rect("settings-page-scroll");
+    let item = find_rect(key);
+    let eps = 2.0;
+    assert!(
+        item[1] >= viewport[1] - eps && item[1] + item[3] <= viewport[1] + viewport[3] + eps,
+        "{ctx}: `{key}` rect {item:?} must be fully visible inside viewport {viewport:?}"
+    );
+}
+
+fn verify_media_widget_independence(
+    rt: &mut Panel,
+    host: &InMemorySettingsHost,
+    audio_only: kylver_luau::LockscreenKeybindPolicy,
+) {
+    assert!(host.shell_config().lock.show_media_widget);
+    let _ = rt.update_state(|_, tx| {
+        tx.scroll_into_view_in(
+            "settings-page-scroll",
+            "settings-switch-power-lock-show-media",
+        );
+        true
+    });
+    rt.runtime_mut().settle_all();
+    rt.mark_dirty();
+    step_expect_frame(rt, "scroll to media widget toggle");
+    click_control(
+        rt,
+        "settings-switch-power-lock-show-media",
+        "hide lock-screen media widget",
+    );
+    assert!(!host.shell_config().lock.show_media_widget);
+    assert_eq!(host.lockscreen_keybind_policy(), audio_only);
+
+    let _ = rt.update_state(|_, tx| {
+        tx.scroll_into_view_in("settings-page-scroll", "power-lock-keys-section");
+        true
+    });
+    rt.runtime_mut().settle_all();
+    rt.mark_dirty();
+    step_expect_frame(rt, "scroll back to lock-screen keys");
+
+    click_control(
+        rt,
+        "settings-switch-power-lock-allow-media-keys",
+        "enable Playback keys",
+    );
+    assert_eq!(
+        host.lockscreen_keybind_policy(),
+        kylver_luau::LockscreenKeybindPolicy {
+            allow_audio_keys: true,
+            allow_media_keys: true,
+            allow_brightness_keys: false,
+        }
+    );
+    assert!(!host.shell_config().lock.show_media_widget);
+
+    click_control(
+        rt,
+        "settings-switch-power-lock-allow-brightness-keys",
+        "enable Brightness keys",
+    );
+    assert_eq!(
+        host.lockscreen_keybind_policy(),
+        kylver_luau::LockscreenKeybindPolicy::default()
+    );
+    assert!(!host.shell_config().lock.show_media_widget);
+}
+
+fn verify_reset_restores_all_three(
+    rt: &mut Panel,
+    host: &InMemorySettingsHost,
+    audio_only: kylver_luau::LockscreenKeybindPolicy,
+) {
+    let _ = rt.update_state(|state, _| {
+        state.set_lockscreen_keybind_policy(audio_only);
+        state.navigate_to(SettingsPage::Keybinds);
+        state.search_query.replace_text("reset".to_owned());
+        true
+    });
+    step_expect_frame(rt, "keybinds reset filtered");
+    assert_reset_explanation_visible(rt);
+    click_control(rt, "keybinds-reset-all", "reset all keybinds");
+    assert_eq!(
+        host.lockscreen_keybind_policy(),
+        kylver_luau::LockscreenKeybindPolicy::default()
+    );
+    let _ = rt.update_state(|state, _| {
+        state.search_query.clear();
+        true
+    });
+    step_expect_frame(rt, "keybinds after reset");
+    assert_eq!(
+        rendered_badge_text(rt, "keybinds-lockscreen-keys-summary").as_deref(),
+        Some("3 of 3 allowed")
+    );
+}
+
+fn rendered_badge_text(rt: &Panel, key: &str) -> Option<String> {
+    let elements = rt.runtime().elements();
+    let badge_path = elements
+        .iter()
+        .find(|e| !e.exiting && e.key.as_deref() == Some(key))
+        .map(|e| e.path.clone())?;
+    let prefix = format!("{badge_path}/");
+    elements
+        .iter()
+        .find(|e| !e.exiting && e.path.starts_with(&prefix) && e.text.is_some())
+        .and_then(|e| e.text.clone())
+}
+
+fn assert_reset_explanation_visible(rt: &Panel) {
+    let text = rt
+        .runtime()
+        .elements()
+        .into_iter()
+        .find(|e| !e.exiting && e.key.as_deref() == Some("keybinds-reset-all-description"))
+        .and_then(|e| e.text)
+        .expect("missing keybinds-reset-all-description text");
+    for expected in ["Volume & mute", "Playback", "Brightness", "all allowed"] {
+        assert!(
+            text.contains(expected),
+            "Reset All description must mention `{expected}`, got `{text}`"
+        );
+    }
+}

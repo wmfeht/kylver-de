@@ -215,14 +215,22 @@ impl SettingsState {
         self.refresh_from_host();
     }
 
-    /// Toggles all lock-screen hardware keybind groups (audio, media, and brightness) together in
-    /// `keybinds.toml`.
-    pub fn set_lockscreen_hardware_keys_allowed(&mut self, allowed: bool) {
-        self.set_lockscreen_keybind_policy(LockscreenKeybindPolicy {
-            allow_audio_keys: allowed,
-            allow_media_keys: allowed,
-            allow_brightness_keys: allowed,
-        });
+    pub fn set_lockscreen_audio_keys_allowed(&mut self, allowed: bool) {
+        let mut policy = self.lockscreen_keybind_policy;
+        policy.allow_audio_keys = allowed;
+        self.set_lockscreen_keybind_policy(policy);
+    }
+
+    pub fn set_lockscreen_media_keys_allowed(&mut self, allowed: bool) {
+        let mut policy = self.lockscreen_keybind_policy;
+        policy.allow_media_keys = allowed;
+        self.set_lockscreen_keybind_policy(policy);
+    }
+
+    pub fn set_lockscreen_brightness_keys_allowed(&mut self, allowed: bool) {
+        let mut policy = self.lockscreen_keybind_policy;
+        policy.allow_brightness_keys = allowed;
+        self.set_lockscreen_keybind_policy(policy);
     }
 
     pub fn set_universal_copy_paste_policy(&mut self, policy: UniversalCopyPastePolicy) {

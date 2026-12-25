@@ -216,6 +216,7 @@ pub fn parse_page_target(raw: &str) -> Option<PageTarget> {
 pub(crate) fn scroll_key_for_section(section: &str) -> Option<String> {
     match section.trim().to_ascii_lowercase().as_str() {
         "hdr" => Some("displays-hdr-section".to_owned()),
+        "lock-keys" | "lockscreen-keys" => Some("power-lock-keys-section".to_owned()),
         _ => None,
     }
 }
@@ -250,12 +251,13 @@ impl SettingsPage {
             | Self::Launcher
             | Self::Notifications
             | Self::Extensions
-            | Self::Audio
-            | Self::PowerLock => &[ConfigFileKind::Shell],
+            | Self::Audio => &[ConfigFileKind::Shell],
+            Self::PowerLock | Self::System | Self::About => {
+                &[ConfigFileKind::Shell, ConfigFileKind::Keybinds]
+            }
             Self::Keybinds => &[ConfigFileKind::Keybinds],
             Self::Input => &[ConfigFileKind::Input],
             Self::AppSync => &[ConfigFileKind::Sync],
-            Self::System | Self::About => &[ConfigFileKind::Shell, ConfigFileKind::Keybinds],
             Self::Displays | Self::Network | Self::Bluetooth | Self::Startup => &[],
         }
     }
