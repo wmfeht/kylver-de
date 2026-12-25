@@ -12,6 +12,7 @@ use rune::{Color, Cursor, El, TextEdit, Tx, el};
 mod buttons;
 mod canvas;
 mod choices;
+mod disclosure;
 mod fields;
 mod fonts;
 mod indicators;
@@ -26,6 +27,10 @@ pub use canvas::MonitorCanvasState;
 pub use choices::{
     ChoiceOption, ChoiceSpec, OwnedSegmentChoice, PickHandler, SegmentChoice, choice_menu,
     segmented_toggles, segmented_toggles_owned,
+};
+pub use disclosure::{
+    DisclosureSpec, disclosure_content_key, disclosure_row, disclosure_trigger_key,
+    focus_parent_if_collapsed,
 };
 pub use fields::global_search_field;
 pub use fonts::{

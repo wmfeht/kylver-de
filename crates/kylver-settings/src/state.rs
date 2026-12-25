@@ -119,6 +119,8 @@ pub(crate) struct NavState {
     pub(crate) pending_focus_target: Option<String>,
     pub(crate) search_return: Option<crate::search_results::SearchReturnState>,
     pub(crate) revealed_row_key: Option<String>,
+    pub(crate) expanded_disclosures: BTreeSet<String>,
+    pub(crate) collapsed_search_disclosures: BTreeMap<String, u64>,
 }
 
 impl PageScrollState {

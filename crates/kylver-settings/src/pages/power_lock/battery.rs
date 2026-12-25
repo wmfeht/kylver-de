@@ -5,7 +5,7 @@ use kylver_services::{BatteryState, MAX_CHARGE_LIMIT_PERCENT, MIN_CHARGE_LIMIT_P
 use rune::{El, row, text};
 
 use crate::controls::{
-    BadgeTone, DISABLED_OPACITY, Range, RowSpec, badge_pill, battery_pill, card_surface,
+    BadgeTone, Range, RowSpec, badge_pill, battery_pill, card_surface, focus_parent_if_collapsed,
     group_card, keyed_slider_control, mono_font, option_row, readable_accent_ink,
     small_medium_font, switch_row,
 };
@@ -242,13 +242,24 @@ fn charge_limit_rows(state: &SettingsState, look: &KylverLook, rows: &mut Vec<Op
         look,
         RowSpec::new("power-charge-limit-enabled", "Charge limit", &desc),
         pl.charge_limit_enabled,
-        |s, on, _| {
+        |s, on, tx| {
             let pct = s.power_lock.charge_limit_pct;
             s.power_set_charge_limit(on, pct);
+            if !on {
+                let _ = focus_parent_if_collapsed(
+                    tx,
+                    "settings-switch-power-charge-limit-enabled",
+                    &["power-charge-limit-pct"],
+                );
+            }
         },
     )));
 
-    let mut slider_control = keyed_slider_control(
+    if !pl.charge_limit_enabled {
+        return;
+    }
+
+    let slider_control = keyed_slider_control(
         state,
         look,
         "power-charge-limit-pct".to_owned(),
@@ -262,9 +273,6 @@ fn charge_limit_rows(state: &SettingsState, look: &KylverLook, rows: &mut Vec<Op
             s.power_set_charge_limit(enabled, pct);
         },
     );
-    if !pl.charge_limit_enabled {
-        slider_control = slider_control.layer_opacity(DISABLED_OPACITY);
-    }
     let slider_desc =
         format!("Stop charging at {clamped_pct}% ({min_pct}%–{max_pct}% supported by hardware).");
     rows.push(Some(option_row(
@@ -274,8 +282,7 @@ fn charge_limit_rows(state: &SettingsState, look: &KylverLook, rows: &mut Vec<Op
             "Charge limit threshold",
             &slider_desc,
         )
-        .indented()
-        .disabled(!pl.charge_limit_enabled),
+        .indented(),
         slider_control,
     )));
 }

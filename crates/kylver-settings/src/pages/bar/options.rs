@@ -10,7 +10,8 @@ use rune::El;
 
 use crate::controls::{
     BadgeTone, ChoiceOption, ChoiceSpec, PickHandler, Range, RowSpec, badge_pill, choice_menu,
-    group_card, keyed_number_stepper, option_row, segmented_toggles, slider_field_el, switch_row,
+    focus_parent_if_collapsed, group_card, keyed_number_stepper, option_row, segmented_toggles,
+    slider_field_el, switch_row,
 };
 use crate::pages::linked::{self, LinkTarget, SummaryBadge};
 use crate::search::{SearchMeta, SearchQuery};
@@ -461,8 +462,15 @@ fn size_rows(state: &SettingsState, query: &SearchQuery, rows: &mut Vec<Option<E
             look,
             BAR_FLOATING_META.row_spec(),
             bar.floating,
-            |s, on, _| {
+            |s, on, tx| {
                 s.update_shell_config(|cfg| cfg.bar.floating = on);
+                if !on {
+                    let _ = focus_parent_if_collapsed(
+                        tx,
+                        "settings-switch-bar-floating",
+                        &["bar-floating-margin-x", "bar-floating-margin-y"],
+                    );
+                }
             },
         )));
     }
@@ -502,6 +510,9 @@ fn margin_row(state: &SettingsState, spec: MarginSpec) -> El {
 
 fn margin_rows(state: &SettingsState, query: &SearchQuery, rows: &mut Vec<Option<El>>) {
     let bar = &state.shell_config.bar;
+    if !bar.floating {
+        return;
+    }
     if BAR_MARGIN_X_META.matches(query) {
         rows.push(Some(margin_row(
             state,
@@ -714,21 +725,46 @@ fn bar_theme_effect_rows(state: &SettingsState, query: &SearchQuery, rows: &mut 
     );
 }
 
-fn display_mode_row(look: &KylverLook, mode: BarDisplayMode) -> El {
+fn display_mode_row(state: &SettingsState, mode: BarDisplayMode) -> El {
+    let look = &state.look;
+    let pick = |target: BarDisplayMode| -> PickHandler {
+        Rc::new(move |s: &mut SettingsState, tx: &mut rune::Tx| {
+            s.set_bar_display_mode(target);
+            if target != BarDisplayMode::Output {
+                let _ = focus_parent_if_collapsed(
+                    tx,
+                    bar_display_mode_focus_key(target),
+                    &["settings-choice-settings-bar-display-output-toggle"],
+                );
+            }
+        })
+    };
     let control = segmented_toggles(
         look,
         "settings-bar-display-mode",
-        choices(
-            mode,
-            &[
-                ("All monitors", BarDisplayMode::All),
-                ("Primary", BarDisplayMode::Primary),
-                ("Specific", BarDisplayMode::Output),
-            ],
-            SettingsState::set_bar_display_mode,
-        ),
+        vec![
+            (
+                "All monitors",
+                mode == BarDisplayMode::All,
+                pick(BarDisplayMode::All),
+            ),
+            (
+                "Primary",
+                mode == BarDisplayMode::Primary,
+                pick(BarDisplayMode::Primary),
+            ),
+            (
+                "Specific",
+                mode == BarDisplayMode::Output,
+                pick(BarDisplayMode::Output),
+            ),
+        ],
     );
-    option_row(look, BAR_DISPLAY_MODE_META.row_spec(), control)
+    let mut spec = BAR_DISPLAY_MODE_META.row_spec();
+    if mode == BarDisplayMode::Output && state.displays.outputs.is_empty() {
+        spec.description = "Specific mode selected, but no displays are currently detected.";
+    }
+    option_row(look, spec, control)
 }
 
 fn should_show_target_monitor(state: &SettingsState, query: &SearchQuery) -> bool {
@@ -755,9 +791,9 @@ pub(super) fn behavior_section(
 
     let show_target_monitor = should_show_target_monitor(state, query);
     if BAR_DISPLAY_MODE_META.matches(query) || show_target_monitor {
-        rows.push(Some(display_mode_row(look, bar.display_mode)));
+        rows.push(Some(display_mode_row(state, bar.display_mode)));
     }
-    if show_target_monitor {
+    if bar.display_mode == BarDisplayMode::Output && show_target_monitor {
         rows.push(Some(target_monitor(state, menu_layer)));
     }
     behavior_toggles(state, query, &mut rows);

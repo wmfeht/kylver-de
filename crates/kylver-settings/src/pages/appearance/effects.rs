@@ -5,7 +5,8 @@ use kylver_tokens::{MotionOverride, SurfaceEffectsOverride, TransparencyOverride
 use rune::{El, Tx};
 
 use crate::controls::{
-    RowSpec, SliderFieldState, group_card, option_row, slider_field_el, switch_row,
+    DisclosureSpec, RowSpec, SliderFieldState, disclosure_row, focus_parent_if_collapsed,
+    group_card, option_row, slider_field_el, switch_row,
 };
 use crate::pages::linked::{self, LinkTarget, SummaryBadge};
 use crate::search::{SearchMeta, SearchQuery};
@@ -212,8 +213,9 @@ fn push_dependent_hits(
 pub(super) fn search_hits(state: &SettingsState, query: &SearchQuery) -> Vec<SearchResult> {
     let mut hits = Vec::new();
     push_transparency_hits(state, query, &mut hits);
-    push_glow_hits(state, query, &mut hits);
-    push_shadow_hits(state, query, &mut hits);
+    for kind in [EffectKind::Glow, EffectKind::Shadow] {
+        push_effect_hits(state, query, &mut hits, kind);
+    }
     push_motion_hits(state, query, &mut hits);
     hits
 }
@@ -316,20 +318,98 @@ fn push_backdrop_blur_hit(
     );
 }
 
-fn push_glow_hits(state: &SettingsState, query: &SearchQuery, hits: &mut Vec<SearchResult>) {
-    let tokens = &state.theme_snapshot.tokens;
-    let fx = &state.look.effects;
-    if BAR_GLOW_META.matches(query) {
+const TRANS_TUNING_DISCLOSURE_ID: &str = "appearance-transparency-tuning";
+const GLOW_TUNING_DISCLOSURE_ID: &str = "appearance-glow-tuning";
+const SHADOW_TUNING_DISCLOSURE_ID: &str = "appearance-shadow-tuning";
+
+const TRANS_CHILD_PREFIXES: &[&str] = &[
+    "appearance-bg-transparency",
+    "appearance-raised-transparency",
+    "settings-switch-frosted-glass",
+    "settings-disclosure-appearance-transparency-tuning",
+    "appearance-backdrop-blur",
+    "appearance-unfocused-mult",
+];
+const GLOW_CHILD_PREFIXES: &[&str] = &[
+    "appearance-open-bar-glow",
+    "settings-disclosure-appearance-glow-tuning",
+    "appearance-glow-blur",
+    "appearance-glow-spread",
+];
+const SHADOW_CHILD_PREFIXES: &[&str] = &[
+    "appearance-open-bar-shadow",
+    "settings-disclosure-appearance-shadow-tuning",
+    "appearance-shadow-blur",
+    "appearance-shadow-spread",
+    "appearance-shadow-offset-y",
+];
+
+struct BarEffectHitSpec<'a> {
+    meta: SearchMeta,
+    parent_on: bool,
+    parent_label: &'static str,
+    parent_key: &'static str,
+    bar_on: bool,
+    button_key: &'static str,
+    reason: &'static str,
+    entries: &'a [(SearchMeta, String, &'static str)],
+}
+
+fn push_bar_effect_hits(
+    state: &SettingsState,
+    query: &SearchQuery,
+    hits: &mut Vec<SearchResult>,
+    spec: BarEffectHitSpec<'_>,
+) {
+    if spec.meta.matches(query) {
         let (effective, _) =
-            linked::bar_effect_effective(state, fx.glow_on, "Element glow", fx.bar_glow);
-        hits.push(effect_hit(
-            BAR_GLOW_META,
+            linked::bar_effect_effective(state, spec.parent_on, spec.parent_label, spec.bar_on);
+        let mut hit = effect_hit(
+            spec.meta,
             "Appearance \u{00B7} Effects",
             effective,
-            "appearance-open-bar-glow",
-        ));
+            spec.button_key,
+        );
+        if !spec.parent_on && !linked::bar_decoration_override_active(state) {
+            hit = hit.with_parent(dep(spec.parent_label, false, spec.reason, spec.parent_key));
+        }
+        hits.push(hit);
     }
-    let entries = [
+    let child_reason = match spec.parent_key {
+        "element-glow" => "Turn on Element glow to customize this setting.",
+        _ => "Turn on Drop shadow to customize this setting.",
+    };
+    push_dependent_hits(
+        query,
+        hits,
+        DependentHitGroup {
+            dest: "Appearance \u{00B7} Effects",
+            entries: spec.entries,
+            parent: dep(
+                spec.parent_label,
+                spec.parent_on,
+                child_reason,
+                spec.parent_key,
+            ),
+        },
+    );
+}
+
+#[derive(Clone, Copy)]
+enum EffectKind {
+    Glow,
+    Shadow,
+}
+
+fn push_effect_hits(
+    state: &SettingsState,
+    query: &SearchQuery,
+    hits: &mut Vec<SearchResult>,
+    kind: EffectKind,
+) {
+    let tokens = &state.theme_snapshot.tokens;
+    let fx = &state.look.effects;
+    let glow_entries = [
         (
             GLOW_BLUR_META,
             format!("{:.0} px", tokens.effects.glow_blur),
@@ -341,36 +421,7 @@ fn push_glow_hits(state: &SettingsState, query: &SearchQuery, hits: &mut Vec<Sea
             "appearance-glow-spread",
         ),
     ];
-    push_dependent_hits(
-        query,
-        hits,
-        DependentHitGroup {
-            dest: "Appearance \u{00B7} Effects",
-            entries: &entries,
-            parent: dep(
-                "Element glow",
-                fx.glow_on,
-                "Turn on Element glow to customize this setting.",
-                "element-glow",
-            ),
-        },
-    );
-}
-
-fn push_shadow_hits(state: &SettingsState, query: &SearchQuery, hits: &mut Vec<SearchResult>) {
-    let tokens = &state.theme_snapshot.tokens;
-    let fx = &state.look.effects;
-    if BAR_SHADOW_META.matches(query) {
-        let (effective, _) =
-            linked::bar_effect_effective(state, fx.shadow_on, "Drop shadow", fx.bar_shadow);
-        hits.push(effect_hit(
-            BAR_SHADOW_META,
-            "Appearance \u{00B7} Effects",
-            effective,
-            "appearance-open-bar-shadow",
-        ));
-    }
-    let entries = [
+    let shadow_entries = [
         (
             SHADOW_BLUR_META,
             format!("{:.0} px", tokens.effects.shadow_blur),
@@ -387,20 +438,29 @@ fn push_shadow_hits(state: &SettingsState, query: &SearchQuery, hits: &mut Vec<S
             "appearance-shadow-offset-y",
         ),
     ];
-    push_dependent_hits(
-        query,
-        hits,
-        DependentHitGroup {
-            dest: "Appearance \u{00B7} Effects",
-            entries: &entries,
-            parent: dep(
-                "Drop shadow",
-                fx.shadow_on,
-                "Turn on Drop shadow to customize this setting.",
-                "drop-shadow",
-            ),
+    let spec = match kind {
+        EffectKind::Glow => BarEffectHitSpec {
+            meta: BAR_GLOW_META,
+            parent_on: fx.glow_on,
+            parent_label: "Element glow",
+            parent_key: "element-glow",
+            bar_on: fx.bar_glow,
+            button_key: "appearance-open-bar-glow",
+            reason: "Turn on Element glow to customize bar glow.",
+            entries: &glow_entries,
         },
-    );
+        EffectKind::Shadow => BarEffectHitSpec {
+            meta: BAR_SHADOW_META,
+            parent_on: fx.shadow_on,
+            parent_label: "Drop shadow",
+            parent_key: "drop-shadow",
+            bar_on: fx.bar_shadow,
+            button_key: "appearance-open-bar-shadow",
+            reason: "Turn on Drop shadow to customize bar shadow.",
+            entries: &shadow_entries,
+        },
+    };
+    push_bar_effect_hits(state, query, hits, spec);
 }
 
 fn push_motion_hits(state: &SettingsState, query: &SearchQuery, hits: &mut Vec<SearchResult>) {
@@ -477,17 +537,27 @@ fn opacity_rows(
             look,
             TRANSPARENCY_ENABLED_META.row_spec(),
             enabled,
-            |s, on, _| s.set_transparency_enabled(on),
+            |s, on, tx| {
+                s.set_transparency_enabled(on);
+                if !on {
+                    let _ = focus_parent_if_collapsed(
+                        tx,
+                        "settings-switch-transparency-enabled",
+                        TRANS_CHILD_PREFIXES,
+                    );
+                }
+            },
         )));
+    }
+
+    if !enabled {
+        return;
     }
 
     if BG_TRANSPARENCY_META.matches(query) {
         rows.push(Some(slider_row(
             state,
-            BG_TRANSPARENCY_META
-                .row_spec()
-                .indented()
-                .disabled(!enabled),
+            BG_TRANSPARENCY_META.row_spec().indented(),
             EffectSlider {
                 key: "appearance-bg-transparency",
                 get: |s| &s.bg_transparency,
@@ -501,10 +571,7 @@ fn opacity_rows(
     if RAISED_TRANSPARENCY_META.matches(query) {
         rows.push(Some(slider_row(
             state,
-            RAISED_TRANSPARENCY_META
-                .row_spec()
-                .indented()
-                .disabled(!enabled),
+            RAISED_TRANSPARENCY_META.row_spec().indented(),
             EffectSlider {
                 key: "appearance-raised-transparency",
                 get: |s| &s.raised_transparency,
@@ -522,53 +589,96 @@ fn glass_rows(
     rows: &mut Vec<Option<El>>,
     enabled: bool,
 ) {
-    let look = &state.look;
+    if !enabled {
+        return;
+    }
     let t = &state.theme_snapshot.tokens.transparency;
     if FROSTED_GLASS_META.matches(query) || BACKDROP_BLUR_META.matches(query) {
-        rows.push(Some(switch_row(
-            look,
-            FROSTED_GLASS_META.row_spec().indented().disabled(!enabled),
-            t.frosted_glass,
-            |s, on, _| {
-                s.patch_transparency(TransparencyOverride {
-                    frosted_glass: Some(on),
-                    ..TransparencyOverride::default()
-                });
-            },
-        )));
+        rows.push(Some(frosted_glass_switch(&state.look, t.frosted_glass)));
     }
+    if let Some(tuning) = glass_tuning_disclosure(state, query, t.frosted_glass) {
+        rows.push(Some(tuning));
+    }
+}
 
-    if BACKDROP_BLUR_META.matches(query) {
-        let blur_disabled = !enabled || !t.frosted_glass;
-        rows.push(Some(slider_row(
-            state,
-            BACKDROP_BLUR_META
-                .row_spec()
-                .indented()
-                .disabled(blur_disabled),
-            EffectSlider {
-                key: "appearance-backdrop-blur",
-                get: |s| &s.backdrop_blur,
-                get_mut: |s| &mut s.backdrop_blur,
-                snaps: &[],
-                apply: apply_backdrop_blur,
-            },
-        )));
-    }
+fn frosted_glass_switch(look: &KylverLook, checked: bool) -> El {
+    switch_row(
+        look,
+        FROSTED_GLASS_META.row_spec().indented(),
+        checked,
+        |s, on, tx| {
+            s.patch_transparency(TransparencyOverride {
+                frosted_glass: Some(on),
+                ..TransparencyOverride::default()
+            });
+            if !on {
+                let _ = focus_parent_if_collapsed(
+                    tx,
+                    "settings-switch-frosted-glass",
+                    &["appearance-backdrop-blur"],
+                );
+            }
+        },
+    )
+}
 
-    if UNFOCUSED_MULT_META.matches(query) {
-        rows.push(Some(slider_row(
-            state,
-            UNFOCUSED_MULT_META.row_spec().indented().disabled(!enabled),
-            EffectSlider {
-                key: "appearance-unfocused-mult",
-                get: |s| &s.unfocused_multiplier,
-                get_mut: |s| &mut s.unfocused_multiplier,
-                snaps: UNFOCUSED_SNAPS,
-                apply: apply_unfocused_multiplier,
-            },
-        )));
+fn glass_tuning_disclosure(
+    state: &SettingsState,
+    query: &SearchQuery,
+    frosted_glass: bool,
+) -> Option<El> {
+    let show_blur = frosted_glass && BACKDROP_BLUR_META.matches(query);
+    let show_unfocused = UNFOCUSED_MULT_META.matches(query);
+    if !show_blur && !show_unfocused {
+        return None;
     }
+    let look = &state.look;
+    let expanded = state.is_disclosure_open(TRANS_TUNING_DISCLOSURE_ID, !query.is_empty());
+    let summary = if frosted_glass {
+        "Blur & unfocused"
+    } else {
+        "Unfocused"
+    };
+    let spec = DisclosureSpec::new(
+        TRANS_TUNING_DISCLOSURE_ID,
+        "Transparency tuning",
+        "Adjust backdrop blur radius and unfocused window transparency scaling.",
+        expanded,
+    )
+    .indented()
+    .summary(summary);
+    Some(disclosure_row(look, spec, || {
+        let mut sliders = Vec::new();
+        if show_blur {
+            sliders.push((
+                BACKDROP_BLUR_META,
+                EffectSlider {
+                    key: "appearance-backdrop-blur",
+                    get: |s| &s.backdrop_blur,
+                    get_mut: |s| &mut s.backdrop_blur,
+                    snaps: &[],
+                    apply: apply_backdrop_blur,
+                },
+            ));
+        }
+        if show_unfocused {
+            sliders.push((
+                UNFOCUSED_MULT_META,
+                EffectSlider {
+                    key: "appearance-unfocused-mult",
+                    get: |s| &s.unfocused_multiplier,
+                    get_mut: |s| &mut s.unfocused_multiplier,
+                    snaps: UNFOCUSED_SNAPS,
+                    apply: apply_unfocused_multiplier,
+                },
+            ));
+        }
+        let inner = sliders
+            .into_iter()
+            .map(|(meta, field)| Some(slider_row(state, meta.row_spec().indented(), field)))
+            .collect();
+        group_card(look, inner)
+    }))
 }
 
 pub(super) fn effects_motion_section(
@@ -577,20 +687,29 @@ pub(super) fn effects_motion_section(
     query: &SearchQuery,
 ) -> Option<El> {
     let mut rows = Vec::new();
-    glow_rows(state, query, &mut rows);
-    shadow_rows(state, query, &mut rows);
+    for kind in [EffectKind::Glow, EffectKind::Shadow] {
+        push_effect_group(state, query, kind, &mut rows);
+    }
     motion_rows(state, query, &mut rows);
     group_card(look, rows)
 }
 
-fn effect_switch(
-    look: &KylverLook,
-    spec: RowSpec<'_>,
+struct EffectSwitchSpec<'a> {
+    spec: RowSpec<'a>,
     checked: bool,
+    child_prefixes: &'static [&'static str],
     patch: fn(bool) -> SurfaceEffectsOverride,
-) -> El {
-    switch_row(look, spec, checked, move |s, on, _| {
-        s.patch_effects(patch(on))
+}
+
+fn effect_switch(look: &KylverLook, cfg: EffectSwitchSpec<'_>) -> El {
+    let parent_key = format!("settings-switch-{}", cfg.spec.key);
+    let patch = cfg.patch;
+    let child_prefixes = cfg.child_prefixes;
+    switch_row(look, cfg.spec, cfg.checked, move |s, on, tx| {
+        s.patch_effects(patch(on));
+        if !on {
+            let _ = focus_parent_if_collapsed(tx, &parent_key, child_prefixes);
+        }
     })
 }
 
@@ -603,18 +722,30 @@ impl EffectSwitch {
     fn row(self, look: &KylverLook) -> El {
         let fx = &look.effects;
         match self {
-            Self::Glow => effect_switch(look, GLOW_META.row_spec(), fx.glow_on, |on| {
-                SurfaceEffectsOverride {
-                    glow_enabled: Some(on),
-                    ..SurfaceEffectsOverride::default()
-                }
-            }),
-            Self::Shadow => effect_switch(look, SHADOW_META.row_spec(), fx.shadow_on, |on| {
-                SurfaceEffectsOverride {
-                    shadow_enabled: Some(on),
-                    ..SurfaceEffectsOverride::default()
-                }
-            }),
+            Self::Glow => effect_switch(
+                look,
+                EffectSwitchSpec {
+                    spec: GLOW_META.row_spec(),
+                    checked: fx.glow_on,
+                    child_prefixes: GLOW_CHILD_PREFIXES,
+                    patch: |on| SurfaceEffectsOverride {
+                        glow_enabled: Some(on),
+                        ..SurfaceEffectsOverride::default()
+                    },
+                },
+            ),
+            Self::Shadow => effect_switch(
+                look,
+                EffectSwitchSpec {
+                    spec: SHADOW_META.row_spec(),
+                    checked: fx.shadow_on,
+                    child_prefixes: SHADOW_CHILD_PREFIXES,
+                    patch: |on| SurfaceEffectsOverride {
+                        shadow_enabled: Some(on),
+                        ..SurfaceEffectsOverride::default()
+                    },
+                },
+            ),
         }
     }
 }
@@ -653,16 +784,144 @@ fn bar_effect_link_row(state: &SettingsState, spec: BarEffectLink) -> El {
     )
 }
 
-fn glow_rows(state: &SettingsState, query: &SearchQuery, rows: &mut Vec<Option<El>>) {
+struct EffectGroupSpec<'a> {
+    parent_metas: &'static [SearchMeta],
+    switch: EffectSwitch,
+    parent_on: bool,
+    bar_link: BarEffectLink,
+    disclosure_id: &'static str,
+    disclosure_title: &'static str,
+    disclosure_desc: &'static str,
+    disclosure_summary: &'static str,
+    sliders: &'a [(SearchMeta, EffectSlider)],
+}
+
+const GLOW_SLIDERS: &[(SearchMeta, EffectSlider)] = &[
+    (
+        GLOW_BLUR_META,
+        EffectSlider {
+            key: "appearance-glow-blur",
+            get: |s| &s.glow_blur,
+            get_mut: |s| &mut s.glow_blur,
+            snaps: &[],
+            apply: apply_glow_blur,
+        },
+    ),
+    (
+        GLOW_SPREAD_META,
+        EffectSlider {
+            key: "appearance-glow-spread",
+            get: |s| &s.glow_spread,
+            get_mut: |s| &mut s.glow_spread,
+            snaps: ZERO_SNAP,
+            apply: apply_glow_spread,
+        },
+    ),
+];
+
+const SHADOW_SLIDERS: &[(SearchMeta, EffectSlider)] = &[
+    (
+        SHADOW_BLUR_META,
+        EffectSlider {
+            key: "appearance-shadow-blur",
+            get: |s| &s.shadow_blur,
+            get_mut: |s| &mut s.shadow_blur,
+            snaps: &[],
+            apply: apply_shadow_blur,
+        },
+    ),
+    (
+        SHADOW_SPREAD_META,
+        EffectSlider {
+            key: "appearance-shadow-spread",
+            get: |s| &s.shadow_spread,
+            get_mut: |s| &mut s.shadow_spread,
+            snaps: ZERO_SNAP,
+            apply: apply_shadow_spread,
+        },
+    ),
+    (
+        SHADOW_OFFSET_Y_META,
+        EffectSlider {
+            key: "appearance-shadow-offset-y",
+            get: |s| &s.shadow_offset_y,
+            get_mut: |s| &mut s.shadow_offset_y,
+            snaps: ZERO_SNAP,
+            apply: apply_shadow_offset_y,
+        },
+    ),
+];
+
+fn effect_group_rows(
+    state: &SettingsState,
+    query: &SearchQuery,
+    group: EffectGroupSpec<'_>,
+    rows: &mut Vec<Option<El>>,
+) {
     let look = &state.look;
-    let fx = &look.effects;
-    if any_matches(query, GLOW_PARENT_METAS) {
-        rows.push(Some(EffectSwitch::Glow.row(look)));
+    if any_matches(query, group.parent_metas) {
+        rows.push(Some(group.switch.row(look)));
     }
-    if BAR_GLOW_META.matches(query) {
-        rows.push(Some(bar_effect_link_row(
-            state,
-            BarEffectLink {
+    if !group.parent_on && !linked::bar_decoration_override_active(state) {
+        return;
+    }
+    if group.bar_link.meta.matches(query) {
+        rows.push(Some(bar_effect_link_row(state, group.bar_link)));
+    }
+    if !group.parent_on {
+        return;
+    }
+    let matching: Vec<&(SearchMeta, EffectSlider)> = group
+        .sliders
+        .iter()
+        .filter(|(meta, _)| meta.matches(query))
+        .collect();
+    if matching.is_empty() {
+        return;
+    }
+    let expanded = state.is_disclosure_open(group.disclosure_id, !query.is_empty());
+    let spec = DisclosureSpec::new(
+        group.disclosure_id,
+        group.disclosure_title,
+        group.disclosure_desc,
+        expanded,
+    )
+    .indented()
+    .summary(group.disclosure_summary);
+    rows.push(Some(disclosure_row(look, spec, || {
+        let inner = matching
+            .into_iter()
+            .map(|(meta, field)| {
+                Some(slider_row(
+                    state,
+                    meta.row_spec().indented(),
+                    EffectSlider {
+                        key: field.key,
+                        get: field.get,
+                        get_mut: field.get_mut,
+                        snaps: field.snaps,
+                        apply: field.apply,
+                    },
+                ))
+            })
+            .collect();
+        group_card(look, inner)
+    })));
+}
+
+fn push_effect_group(
+    state: &SettingsState,
+    query: &SearchQuery,
+    kind: EffectKind,
+    rows: &mut Vec<Option<El>>,
+) {
+    let fx = &state.look.effects;
+    let spec = match kind {
+        EffectKind::Glow => EffectGroupSpec {
+            parent_metas: GLOW_PARENT_METAS,
+            switch: EffectSwitch::Glow,
+            parent_on: fx.glow_on,
+            bar_link: BarEffectLink {
                 meta: BAR_GLOW_META,
                 parent_on: fx.glow_on,
                 parent_name: "Element glow",
@@ -671,47 +930,17 @@ fn glow_rows(state: &SettingsState, query: &SearchQuery, rows: &mut Vec<Option<E
                 focus_key: "settings-switch-bar-glow",
                 button_key: "appearance-open-bar-glow",
             },
-        )));
-    }
-    if GLOW_BLUR_META.matches(query) {
-        rows.push(Some(slider_row(
-            state,
-            GLOW_BLUR_META.row_spec().indented().disabled(!fx.glow_on),
-            EffectSlider {
-                key: "appearance-glow-blur",
-                get: |s| &s.glow_blur,
-                get_mut: |s| &mut s.glow_blur,
-                snaps: &[],
-                apply: apply_glow_blur,
-            },
-        )));
-    }
-
-    if GLOW_SPREAD_META.matches(query) {
-        rows.push(Some(slider_row(
-            state,
-            GLOW_SPREAD_META.row_spec().indented().disabled(!fx.glow_on),
-            EffectSlider {
-                key: "appearance-glow-spread",
-                get: |s| &s.glow_spread,
-                get_mut: |s| &mut s.glow_spread,
-                snaps: ZERO_SNAP,
-                apply: apply_glow_spread,
-            },
-        )));
-    }
-}
-
-fn shadow_rows(state: &SettingsState, query: &SearchQuery, rows: &mut Vec<Option<El>>) {
-    let look = &state.look;
-    let fx = &look.effects;
-    if any_matches(query, SHADOW_PARENT_METAS) {
-        rows.push(Some(EffectSwitch::Shadow.row(look)));
-    }
-    if BAR_SHADOW_META.matches(query) {
-        rows.push(Some(bar_effect_link_row(
-            state,
-            BarEffectLink {
+            disclosure_id: GLOW_TUNING_DISCLOSURE_ID,
+            disclosure_title: "Glow tuning",
+            disclosure_desc: "Fine-tune ambient glow blur radius and spread.",
+            disclosure_summary: "Blur & spread",
+            sliders: GLOW_SLIDERS,
+        },
+        EffectKind::Shadow => EffectGroupSpec {
+            parent_metas: SHADOW_PARENT_METAS,
+            switch: EffectSwitch::Shadow,
+            parent_on: fx.shadow_on,
+            bar_link: BarEffectLink {
                 meta: BAR_SHADOW_META,
                 parent_on: fx.shadow_on,
                 parent_name: "Drop shadow",
@@ -720,58 +949,14 @@ fn shadow_rows(state: &SettingsState, query: &SearchQuery, rows: &mut Vec<Option
                 focus_key: "settings-switch-bar-shadow",
                 button_key: "appearance-open-bar-shadow",
             },
-        )));
-    }
-    if SHADOW_BLUR_META.matches(query) {
-        rows.push(Some(slider_row(
-            state,
-            SHADOW_BLUR_META
-                .row_spec()
-                .indented()
-                .disabled(!fx.shadow_on),
-            EffectSlider {
-                key: "appearance-shadow-blur",
-                get: |s| &s.shadow_blur,
-                get_mut: |s| &mut s.shadow_blur,
-                snaps: &[],
-                apply: apply_shadow_blur,
-            },
-        )));
-    }
-
-    if SHADOW_SPREAD_META.matches(query) {
-        rows.push(Some(slider_row(
-            state,
-            SHADOW_SPREAD_META
-                .row_spec()
-                .indented()
-                .disabled(!fx.shadow_on),
-            EffectSlider {
-                key: "appearance-shadow-spread",
-                get: |s| &s.shadow_spread,
-                get_mut: |s| &mut s.shadow_spread,
-                snaps: ZERO_SNAP,
-                apply: apply_shadow_spread,
-            },
-        )));
-    }
-
-    if SHADOW_OFFSET_Y_META.matches(query) {
-        rows.push(Some(slider_row(
-            state,
-            SHADOW_OFFSET_Y_META
-                .row_spec()
-                .indented()
-                .disabled(!fx.shadow_on),
-            EffectSlider {
-                key: "appearance-shadow-offset-y",
-                get: |s| &s.shadow_offset_y,
-                get_mut: |s| &mut s.shadow_offset_y,
-                snaps: ZERO_SNAP,
-                apply: apply_shadow_offset_y,
-            },
-        )));
-    }
+            disclosure_id: SHADOW_TUNING_DISCLOSURE_ID,
+            disclosure_title: "Shadow tuning",
+            disclosure_desc: "Fine-tune drop shadow blur, spread, and vertical offset.",
+            disclosure_summary: "Blur, spread & offset",
+            sliders: SHADOW_SLIDERS,
+        },
+    };
+    effect_group_rows(state, query, spec, rows);
 }
 
 fn motion_rows(state: &SettingsState, query: &SearchQuery, rows: &mut Vec<Option<El>>) {
@@ -782,22 +967,26 @@ fn motion_rows(state: &SettingsState, query: &SearchQuery, rows: &mut Vec<Option
             look,
             ANIMATIONS_META.row_spec(),
             motion.animations_enabled,
-            |s, on, _| {
+            |s, on, tx| {
                 s.patch_motion(MotionOverride {
                     animations_enabled: Some(on),
                     ..MotionOverride::default()
                 });
+                if !on {
+                    let _ = focus_parent_if_collapsed(
+                        tx,
+                        "settings-switch-animations",
+                        &["appearance-workspace-slide-gap"],
+                    );
+                }
             },
         )));
     }
 
-    if SLIDE_GAP_META.matches(query) {
+    if motion.animations_enabled && SLIDE_GAP_META.matches(query) {
         rows.push(Some(slider_row(
             state,
-            SLIDE_GAP_META
-                .row_spec()
-                .indented()
-                .disabled(!motion.animations_enabled),
+            SLIDE_GAP_META.row_spec().indented(),
             EffectSlider {
                 key: "appearance-workspace-slide-gap",
                 get: |s| &s.workspace_slide_gap,

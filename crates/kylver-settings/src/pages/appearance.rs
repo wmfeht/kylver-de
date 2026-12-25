@@ -11,14 +11,15 @@ use kylver_tokens::{MotionOverride, SurfaceEffectsOverride, ThemeOverride, Trans
 use rune::{El, Tx, row};
 
 use crate::controls::{
-    OwnedSegmentChoice, PickHandler, action_button, group_card, number_field_el, option_row,
-    section_heading, segmented_toggles_owned, slider_field_el, switch_row,
+    OwnedSegmentChoice, PickHandler, action_button, focus_parent_if_collapsed, group_card,
+    number_field_el, option_row, section_heading, segmented_toggles_owned, slider_field_el,
+    switch_row,
 };
 use crate::font_picker::{self, FontSlot};
 use crate::host::BASE_FONT_SIZE_STOPS;
 use crate::search::{SearchMeta, SearchQuery};
-use crate::search_results::SearchResult;
-use crate::state::SettingsState;
+use crate::search_results::{HitSpec, ParentDependency, SearchResult, on_off};
+use crate::state::{SettingsPage, SettingsState};
 
 mod effects;
 mod theme;
@@ -105,7 +106,35 @@ pub fn search_hits(state: &SettingsState, query: &SearchQuery) -> Vec<SearchResu
         return Vec::new();
     }
     let mut hits = theme::search_hits(state, query);
+    hits.extend(scrollbars_search_hits(state, query));
     hits.extend(effects::search_hits(state, query));
+    hits
+}
+
+fn scrollbars_search_hits(state: &SettingsState, query: &SearchQuery) -> Vec<SearchResult> {
+    let mut hits = Vec::new();
+    let expand = state.shell_config.scrollbars.expand_on_hover;
+    if SCROLLBARS_WIDTH_META.matches(query) {
+        hits.push(
+            SearchResult::from_spec(HitSpec {
+                id: SCROLLBARS_WIDTH_META.id.to_owned(),
+                page: SettingsPage::Appearance,
+                destination: "Appearance \u{00B7} Scrollbars".into(),
+                title: SCROLLBARS_WIDTH_META.label.to_owned(),
+                current_value: format!("{} px", state.shell_config.scrollbars.hover_width),
+                scroll_key: format!("settings-row-{}", SCROLLBARS_WIDTH_META.id),
+                focus_key: "appearance-scrollbar-width".to_owned(),
+            })
+            .with_parent(ParentDependency {
+                label: SCROLLBARS_EXPAND_META.label,
+                satisfied: expand,
+                state_label: on_off(expand).into(),
+                reason: "Turn on Expand scrollbars on hover to adjust expanded width.".into(),
+                scroll_key: format!("settings-row-{}", SCROLLBARS_EXPAND_META.id),
+                focus_key: format!("settings-switch-{}", SCROLLBARS_EXPAND_META.id),
+            }),
+        );
+    }
     hits
 }
 
@@ -387,18 +416,25 @@ fn scrollbars_section(state: &SettingsState, look: &KylverLook, query: &SearchQu
     let mut rows = Vec::new();
     let expand = state.shell_config.scrollbars.expand_on_hover;
 
-    if SCROLLBARS_EXPAND_META.matches(query) {
+    if SCROLLBARS_EXPAND_META.matches(query) || SCROLLBARS_WIDTH_META.matches(query) {
         rows.push(Some(switch_row(
             look,
             SCROLLBARS_EXPAND_META.row_spec(),
             expand,
-            |s, on, _| {
+            |s, on, tx| {
                 s.update_shell_config(|cfg| cfg.scrollbars.expand_on_hover = on);
+                if !on {
+                    let _ = focus_parent_if_collapsed(
+                        tx,
+                        "settings-switch-scrollbars-expand",
+                        &["appearance-scrollbar-width"],
+                    );
+                }
             },
         )));
     }
 
-    if SCROLLBARS_WIDTH_META.matches(query) {
+    if expand && SCROLLBARS_WIDTH_META.matches(query) {
         let slider = slider_field_el(
             state,
             look,
@@ -407,15 +443,12 @@ fn scrollbars_section(state: &SettingsState, look: &KylverLook, query: &SearchQu
             |s| &s.scrollbar_hover_width,
             |s| &mut s.scrollbar_hover_width,
             &[],
-            !expand,
+            false,
             apply_scrollbar_hover_width,
         );
         rows.push(Some(option_row(
             look,
-            SCROLLBARS_WIDTH_META
-                .row_spec()
-                .indented()
-                .disabled(!expand),
+            SCROLLBARS_WIDTH_META.row_spec().indented(),
             slider,
         )));
     }

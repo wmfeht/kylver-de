@@ -15,8 +15,8 @@ use rune::{El, Tx, col, row, text};
 
 use crate::controls::{
     BadgeTone, ChoiceOption, ChoiceSpec, OwnedSegmentChoice, PickHandler, Range, RowSpec,
-    action_button, badge_pill, body_font, choice_menu, group_card, icon_button,
-    keyed_slider_control, option_row, row_desc_font, row_title_font, section_heading,
+    action_button, badge_pill, body_font, choice_menu, focus_parent_if_collapsed, group_card,
+    icon_button, keyed_slider_control, option_row, row_desc_font, row_title_font, section_heading,
     segmented_toggles, segmented_toggles_owned, switch_row,
 };
 use crate::search::{SearchMeta, SearchQuery};
@@ -557,9 +557,13 @@ const TOUCHPAD_METAS: &[SearchMeta] = &[
 fn touchpad_section(state: &SettingsState, query: &SearchQuery) -> Option<El> {
     let device_match = !query.is_empty() && touchpad_dynamic_matches(state, query);
     let drag_matches = device_match || TOUCHPAD_DRAG_META.matches(query);
+    let tap_enabled = state.input_config.config.touchpad.tap;
     let rows = TOUCHPAD_METAS
         .iter()
         .filter(|meta| {
+            if meta.id == TOUCHPAD_DRAG_META.id && !tap_enabled {
+                return false;
+            }
             device_match || meta.matches(query) || (meta.id == TOUCHPAD_TAP_META.id && drag_matches)
         })
         .map(|meta| Some(build_touchpad_row(state, meta.id)))
@@ -571,11 +575,20 @@ fn build_touchpad_row(state: &SettingsState, id: &str) -> El {
     let look = &state.look;
     let tp = &state.input_config.config.touchpad;
     match id {
-        "input-touchpad-tap" => input_switch(
+        "input-touchpad-tap" => switch_row(
             look,
             TOUCHPAD_TAP_META.row_spec().overridden(!tp.tap),
             tp.tap,
-            |cfg, v| cfg.touchpad.tap = v,
+            |s, on, tx| {
+                s.update_input_config(|cfg| cfg.touchpad.tap = on);
+                if !on {
+                    let _ = focus_parent_if_collapsed(
+                        tx,
+                        "settings-switch-input-touchpad-tap",
+                        &["settings-switch-input-touchpad-tap-and-drag"],
+                    );
+                }
+            },
         ),
         "input-touchpad-drag" => tap_drag(state),
         "input-touchpad-natural-scroll" => input_switch(
