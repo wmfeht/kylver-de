@@ -643,7 +643,7 @@ end
 
 local function confirm_clear(state: ClipboardState, include_pinned: boolean): boolean
 	disarm_clear(state)
-	if not include_pinned and count_pinned(state.entries) >= #state.entries then
+	if state.opened and not include_pinned and count_pinned(state.entries) >= #state.entries then
 		return true
 	end
 	local ok, res = pcall(shell.clipboard.clear, include_pinned)
