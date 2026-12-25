@@ -326,6 +326,39 @@ fn assert_summary_above_share(elements: &[ElementInfo]) {
     );
 }
 
+fn rect_contains(outer: &[f32; 4], inner: &[f32; 4]) -> bool {
+    inner[0] >= outer[0]
+        && inner[1] >= outer[1]
+        && inner[0] + inner[2] <= outer[0] + outer[2]
+        && inner[1] + inner[3] <= outer[1] + outer[3]
+}
+
+fn assert_summary_item_contrast(image: &image::RgbImage, elements: &[ElementInfo], id: &str) {
+    let item = element(elements, &format!("selection-item:{id}"));
+    assert_contrast(image, element(elements, &format!("selection-name:{id}")));
+    let dims_key = key(&format!("selection-dims:{id}"));
+    if let Some(dims) = elements
+        .iter()
+        .find(|el| el.key.as_ref() == Some(&dims_key) && !el.exiting)
+    {
+        assert_contrast(image, dims);
+    }
+    let remove_btn = element(elements, &format!("selection-remove:{id}"));
+    assert_inside(remove_btn, item);
+    assert!(
+        remove_btn.rect[1] >= item.rect[1] + 2.5
+            && remove_btn.rect[1] + remove_btn.rect[3] <= item.rect[1] + item.rect[3] - 2.5,
+        "{id}: remove {:?} lacks padding/border clearance inside item {:?}",
+        remove_btn.rect,
+        item.rect
+    );
+    let remove_label = elements
+        .iter()
+        .find(|el| el.text.as_deref() == Some("×") && rect_contains(&remove_btn.rect, &el.rect))
+        .expect("remove button glyph");
+    assert_contrast(image, remove_label);
+}
+
 fn assert_summary_contrast(h: &HeadlessHarness, ids: &[&str]) {
     let elements = h.elements();
     let image = render(h);
@@ -336,28 +369,7 @@ fn assert_summary_contrast(h: &HeadlessHarness, ids: &[&str]) {
         .expect("Clear button label");
     assert_contrast(&image, clear);
     for id in ids {
-        let item = element(&elements, &format!("selection-item:{id}"));
-        assert_contrast(&image, element(&elements, &format!("selection-name:{id}")));
-        let remove_btn = element(&elements, &format!("selection-remove:{id}"));
-        assert_inside(remove_btn, item);
-        assert!(
-            remove_btn.rect[1] >= item.rect[1] + 2.5
-                && remove_btn.rect[1] + remove_btn.rect[3] <= item.rect[1] + item.rect[3] - 2.5,
-            "{id}: remove {:?} lacks padding/border clearance inside item {:?}",
-            remove_btn.rect,
-            item.rect
-        );
-        let remove_label = elements
-            .iter()
-            .find(|el| {
-                el.text.as_deref() == Some("×")
-                    && el.rect[0] >= remove_btn.rect[0]
-                    && el.rect[1] >= remove_btn.rect[1]
-                    && el.rect[0] + el.rect[2] <= remove_btn.rect[0] + remove_btn.rect[2]
-                    && el.rect[1] + el.rect[3] <= remove_btn.rect[1] + remove_btn.rect[3]
-            })
-            .expect("remove button glyph");
-        assert_contrast(&image, remove_label);
+        assert_summary_item_contrast(&image, &elements, id);
     }
 }
 
@@ -538,7 +550,16 @@ fn narrow_summary_budgets_wrapped_display_names_above_footer() {
         let item = element(&elements, &format!("selection-item:{id}"));
         assert_inside(item, summary);
         assert_inside(element(&elements, &format!("selection-name:{id}")), item);
+        assert_inside(element(&elements, &format!("selection-dims:{id}")), item);
         assert_inside(element(&elements, &format!("selection-remove:{id}")), item);
         assert_visible_text(&elements, title);
+    }
+
+    for theme in ["kylver", "kylver-light"] {
+        h.hub()
+            .preview_theme_preset(Some(theme))
+            .expect("built-in theme");
+        h.advance(SETTLE);
+        assert_summary_contrast(&h, &["mon_a", "mon_b"]);
     }
 }

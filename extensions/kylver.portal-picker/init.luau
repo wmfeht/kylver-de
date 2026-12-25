@@ -712,7 +712,7 @@ local function render_selection_row(
 			row_children,
 			ui.text(tostring(cand.width) .. "×" .. tostring(cand.height), {
 				key = "portal-selection-dims:" .. cand.id,
-				color = "text.muted",
+				color = "text.strong",
 				font_size = 10,
 			})
 		)
