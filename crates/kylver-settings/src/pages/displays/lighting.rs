@@ -197,7 +197,9 @@ pub(super) fn brightness_matches_query(
     if selected_brightness_matches(state, sel, query) {
         return true;
     }
-    if sel.hdr_enabled && query.matches_text(hdr_brightness_hint_message(sel)) {
+    if super::hdr::is_hdr_controls_visible(sel)
+        && query.matches_text(hdr_brightness_hint_message(sel))
+    {
         return true;
     }
     state
@@ -256,7 +258,7 @@ fn append_selected_brightness(
     rows: &mut Vec<Option<El>>,
 ) {
     rows.push(Some(selected_brightness(state, sel)));
-    if sel.hdr_enabled {
+    if super::hdr::is_hdr_controls_visible(sel) {
         rows.push(Some(hdr_brightness_hint_row(look, sel)));
     }
     for other in &state.display_draft_outputs {
@@ -271,9 +273,9 @@ fn append_selected_brightness(
 fn hdr_brightness_hint_message(sel: &OutputSummary) -> &'static str {
     let is_laptop_panel = sel.internal || sel.name.starts_with("eDP-");
     if is_laptop_panel {
-        "HDR active: /sys/class/backlight remains usable, though lowering backlight reduces physical peak HDR headroom. Use SDR White or Output dimmer below to adjust relative brightness."
+        "HDR active: /sys/class/backlight remains usable, though lowering backlight reduces physical peak HDR headroom. Use SDR content brightness below to adjust relative brightness."
     } else {
-        "HDR active: external monitor firmware often locks DDC/CI brightness in HDR mode. Use the software Output dimmer (25–100%) in HDR Output & Calibration below."
+        "HDR active: external monitor firmware often locks DDC/CI brightness in HDR mode. Use SDR content brightness below to adjust relative brightness."
     }
 }
 

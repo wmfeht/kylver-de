@@ -183,12 +183,6 @@ const TEARING_META: SearchMeta = SearchMeta::new(
     "Allow immediate fullscreen Direct Scanout page flips to reduce latency (Off: VSync, Fullscreen: apps requesting tearing, Always: force fullscreen tearing).",
     "displays display monitor tearing screen tearing async page flip vsync low latency gaming fullscreen always",
 );
-const HDR_TOGGLE_META: SearchMeta = SearchMeta::new(
-    "displays-hdr",
-    "High Dynamic Range (HDR)",
-    "Enable binary HDR mode (ST 2084 PQ, BT.2020). Confirmed via a 15-second safety countdown.",
-    "displays display monitor hdr high dynamic range pq st2084 bt2020 10-bit 12-bit edid nits override unverified",
-);
 
 fn row_metas(state: &SettingsState, selected: &OutputSummary) -> Vec<(SearchMeta, &'static str)> {
     let outputs = &state.display_draft_outputs;
@@ -208,7 +202,6 @@ fn row_metas(state: &SettingsState, selected: &OutputSummary) -> Vec<(SearchMeta
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let forced = state.hdr_output_config(&selected.name).force_hdr_capable;
 
     let mut items = vec![
         (HEADER_META, ""),
@@ -226,7 +219,10 @@ fn row_metas(state: &SettingsState, selected: &OutputSummary) -> Vec<(SearchMeta
             constraints.description(&mirror_targets, current_mirror),
         ),
         (TEARING_META, tearing_description(selected, is_mirrored)),
-        (HDR_TOGGLE_META, hdr_toggle_description(selected, forced)),
+        (
+            super::hdr::HDR_TOGGLE_META,
+            super::hdr::hdr_toggle_description(state, selected),
+        ),
     ];
     if !collect_refresh_rates_for_resolution(selected, selected.width, selected.height).is_empty() {
         items.push((REFRESH_META, REFRESH_META.description));
@@ -277,8 +273,8 @@ pub(super) fn selected_display_section(
     );
     ctx.push_if(
         &mut rows,
-        ctx.matches_with(HDR_TOGGLE_META, &[descs.hdr]),
-        || hdr_toggle_row(state, look, selected),
+        ctx.matches_with(super::hdr::HDR_TOGGLE_META, &[descs.hdr]),
+        || super::hdr::hdr_toggle_row(state, look, selected),
     );
     let has_rows = !rows.is_empty();
     ctx.push_if(&mut rows, has_rows, || {
@@ -311,12 +307,11 @@ fn dynamic_descriptions(
         .filter(|o| o.name != selected.name && is_independent_output(o))
         .map(|o| o.name.clone())
         .collect();
-    let forced = state.hdr_output_config(&selected.name).force_hdr_capable;
     DynamicDescriptions {
         enable: enable_description(constraints.is_sole_independent),
         mirror: constraints.description(&mirror_targets, current_mirror),
         tearing: tearing_description(selected, current_mirror.is_some()),
-        hdr: hdr_toggle_description(selected, forced),
+        hdr: super::hdr::hdr_toggle_description(state, selected),
     }
 }
 
@@ -1035,79 +1030,4 @@ fn tearing_description(selected: &OutputSummary, is_mirrored: bool) -> &'static 
     } else {
         "Allow immediate fullscreen Direct Scanout page flips to reduce latency (Off: VSync, Fullscreen: apps requesting tearing, Always: force fullscreen tearing)."
     }
-}
-
-fn hdr_toggle_description(selected: &OutputSummary, forced: bool) -> &'static str {
-    let capable = selected.hdr_capable || forced;
-    if !capable {
-        "No CTA-861 HDR metadata detected. Enable 'Allow unverified HDR' below to override."
-    } else if !selected.enabled {
-        "Enable this display to toggle High Dynamic Range (HDR)."
-    } else if selected.hdr_active {
-        "10-bit ST 2084 PQ BT.2020 HDR output is actively running on this display."
-    } else if selected.hdr_enabled {
-        "HDR staged or pending confirmation via the compositor 15-second safety timer."
-    } else {
-        HDR_TOGGLE_META.description
-    }
-}
-
-fn hdr_toggle_pills(
-    look: &KylverLook,
-    selected: &OutputSummary,
-    capable: bool,
-    forced: bool,
-) -> El {
-    let mut pills = row().gap(6.0).items_center();
-    if !capable {
-        return pills.child(badge_pill(look, "Unsupported", BadgeTone::Muted));
-    }
-    pills = pills.child(badge_pill(look, "BT.2020", BadgeTone::Muted));
-    let bpc = selected.output_bpc.max(10);
-    pills = pills.child(badge_pill(look, format!("{bpc}-bit"), BadgeTone::Muted));
-    if let Some(peak) = selected.edid_max_luminance_nits {
-        pills.child(badge_pill(
-            look,
-            format!("EDID {peak} nit"),
-            BadgeTone::Accent,
-        ))
-    } else if forced {
-        pills.child(badge_pill(look, "EDID Override", BadgeTone::Warning))
-    } else {
-        pills
-    }
-}
-
-fn hdr_toggle_row(state: &SettingsState, look: &KylverLook, selected: &OutputSummary) -> El {
-    let forced = state.hdr_output_config(&selected.name).force_hdr_capable;
-    let capable = selected.hdr_capable || forced;
-    let locked = state.is_calibration_mutation_locked(Some(&selected.name));
-    let disabled = !selected.enabled || !capable || locked;
-    let desc = if locked {
-        "Locked while calibration measurement or verification is active."
-    } else {
-        hdr_toggle_description(selected, forced)
-    };
-    let pills = hdr_toggle_pills(look, selected, capable, forced);
-    let conn = selected.name.clone();
-    let toggle = crate::controls::switch_control(
-        look,
-        format!("displays-hdr-toggle-{}", selected.name),
-        &format!("High Dynamic Range on {}", selected.name),
-        selected.hdr_enabled && capable,
-        disabled,
-        move |s, on, _| {
-            s.update_display_draft(&conn, |out| out.hdr_enabled = on);
-        },
-    );
-
-    option_row(
-        look,
-        RowSpec {
-            description: desc,
-            ..HDR_TOGGLE_META.row_spec()
-        }
-        .disabled(disabled),
-        row().gap(10.0).items_center().child(pills).child(toggle),
-    )
 }
