@@ -104,8 +104,7 @@ impl SettingsState {
             changed = true;
         }
 
-        if let Some(target_key) = self.pending_scroll_target.take() {
-            tx.scroll_into_view_in("settings-page-scroll", &target_key);
+        if self.flush_pending_page_scroll(tx) {
             changed = true;
         }
 

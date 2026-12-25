@@ -409,9 +409,7 @@ impl LoopData {
             if let Some(target) = target.as_ref() {
                 state.apply_page_target(target);
             }
-            if let Some(scroll_key) = state.pending_scroll_target.take() {
-                tx.scroll_into_view_in("settings-page-scroll", &scroll_key);
-            }
+            state.flush_pending_page_scroll(tx);
             if state.pending_font_sync {
                 state.pending_font_sync = false;
                 state.sync_font_families(tx);

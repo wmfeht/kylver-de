@@ -32,7 +32,7 @@ pub fn view(state: &SettingsState, cx: &mut Cx<SettingsState>) -> El {
     let compact = cx.window_width() < COMPACT_WINDOW_BREAKPOINT;
     let chrome = ChromeMode {
         compact,
-        show_rail: !compact || !state.rail.collapsed,
+        show_rail: !compact || !state.nav.rail.collapsed,
     };
     let mut menu_layer = Vec::new();
 
@@ -53,7 +53,7 @@ pub fn view(state: &SettingsState, cx: &mut Cx<SettingsState>) -> El {
         })
         .on_layout_tx(move |s: &mut SettingsState, _rect: [f32; 4], tx: &mut Tx| {
             if !show_rail {
-                s.rail.pending_scroll = true;
+                s.nav.rail.pending_scroll = true;
             }
             tx.live_only();
         });
@@ -136,13 +136,7 @@ fn navigation_items(state: &SettingsState, look: &KylverLook) -> El {
 fn build_rail(state: &SettingsState, look: &KylverLook) -> El {
     let nav_items = navigation_items(state, look).on_layout_tx(
         |s: &mut SettingsState, _rect: [f32; 4], tx: &mut Tx| {
-            if s.rail.pending_scroll {
-                s.rail.pending_scroll = false;
-                tx.scroll_into_view_in(
-                    "settings-rail-scroll",
-                    format!("settings-nav-{}", s.page.key()),
-                );
-            }
+            s.flush_pending_rail_scroll(tx);
             tx.live_only();
         },
     );
@@ -239,8 +233,10 @@ fn nav_button(state: &SettingsState, look: &KylverLook, entry: &NavEntry, search
         .focus_ring(2.0, -2.0, c.border_focus)
         .cursor(Cursor::Pointer)
         .press_on_return()
-        .on_press(move |s: &mut SettingsState| {
+        .on_press(move |s: &mut SettingsState, tx: &mut Tx| {
             s.navigate_to(page);
+            s.flush_pending_page_scroll(tx);
+            s.flush_pending_rail_scroll(tx);
         })
         .child(look.icon_el(entry.icon, 17.0, icon_color))
         .child(nav_labels(look, entry, title_color, sub_color));
@@ -307,7 +303,7 @@ fn page_header(state: &SettingsState, look: &KylverLook, is_compact: bool) -> El
         .border_sides([0.0, 0.0, 1.0, 0.0], panel_border(look));
 
     if is_compact {
-        let (icon, label) = if state.rail.collapsed {
+        let (icon, label) = if state.nav.rail.collapsed {
             (IconName::Menu, "Show sidebar")
         } else {
             (IconName::ChevronLeft, "Hide sidebar")
@@ -316,7 +312,7 @@ fn page_header(state: &SettingsState, look: &KylverLook, is_compact: bool) -> El
             .key("settings-rail-toggle")
             .role("button")
             .label(label)
-            .checked(!state.rail.collapsed)
+            .checked(!state.nav.rail.collapsed)
             .size(28.0, 28.0)
             .center()
             .radius(kit.radius.sm)
@@ -555,13 +551,18 @@ fn build_main_column(
     let topbar = page_header(state, look, chrome.compact);
     let mut content = page_content(state, menu_layer);
     prepend_banners(state, look, &mut content);
-    let body_inner = page_body(state, look, content, chrome.compact && chrome.show_rail)
-        .on_layout_tx(|s: &mut SettingsState, _rect: [f32; 4], tx: &mut Tx| {
-            if let Some(scroll_key) = s.pending_scroll_target.take() {
-                tx.scroll_into_view_in("settings-page-scroll", &scroll_key);
+    let show_rail = chrome.show_rail;
+    let body_inner = page_body(state, look, content, chrome.compact && show_rail).on_layout_tx(
+        move |s: &mut SettingsState, _rect: [f32; 4], tx: &mut Tx| {
+            s.flush_pending_page_scroll(tx);
+            if show_rail {
+                s.flush_pending_rail_scroll(tx);
             }
             tx.live_only();
-        });
+        },
+    );
+    let page_bar_watch = state.page_bar.watch();
+    let awaiting_scroll_sync = state.nav.page_scroll.sync_handle();
     let mut viewport = col()
         .key("settings-page-scroll")
         .w_full()
@@ -571,7 +572,10 @@ fn build_main_column(
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
-        .on_scroll_offset(state.page_bar.watch())
+        .on_scroll_offset(move |pos| {
+            page_bar_watch(pos);
+            awaiting_scroll_sync.set(false);
+        })
         .child(body_inner);
 
     if state.is_drag_auto_scrolling() {

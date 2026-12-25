@@ -2,6 +2,7 @@
 
 mod config_banner;
 mod lockscreen_keys;
+mod page_scroll;
 
 use std::sync::Arc;
 
