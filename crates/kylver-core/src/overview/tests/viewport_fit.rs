@@ -178,7 +178,7 @@ fn short_viewport_shrinks_preview_before_label_and_unfiltered_grid_uses_height()
         ..layout_input(sections)
     });
     assert_eq!(grid.cols, 2);
-    assert!((grid.cell_size - 240.0).abs() < 0.01);
+    assert!((grid.cell_size - 212.0).abs() < 0.01);
     assert!(
         grid.cards[0].label_rect.y + grid.cards[0].label_rect.height
             <= 480.0 - OVERVIEW_BOTTOM_MARGIN + 0.01

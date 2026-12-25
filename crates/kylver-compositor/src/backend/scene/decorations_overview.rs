@@ -83,7 +83,7 @@ fn notice_target_strip_spec(
     }
 }
 
-fn window_target_strip_spec(
+pub(crate) fn window_target_strip_spec(
     state: &KylverState,
     win_id: WindowId,
     max_width: u32,

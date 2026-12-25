@@ -55,6 +55,36 @@ fn configure_output(state: &mut KylverState, (w, h): (i32, i32), scale_120: u32,
     }));
 }
 
+fn assert_stash_strip_clearance(
+    state: &KylverState,
+    selected: &OverviewItemId,
+    (out_w, out_h, top_inset): (i32, i32, i32),
+    label_bottom: f32,
+) {
+    let OverviewItemId::Window(win_id) = *selected else {
+        return;
+    };
+    if !state.core.is_window_stashed(win_id) {
+        return;
+    }
+    let max_w = out_w.saturating_sub(48).max(1) as u32;
+    let strip_spec = crate::backend::scene::window_target_strip_spec(state, win_id, max_w);
+    let strip_rect = crate::backend::scene::overview_target_strip_rect(
+        crate::backend::scene::OverviewStripPlacement {
+            viewport_w: out_w as f32,
+            viewport_h: out_h as f32,
+            avail_top: top_inset as f32 + OVERVIEW_FILTER_HUD_INSET,
+            strip_w: kylver_ssd::target_strip_width(&strip_spec) as f32,
+            strip_h: kylver_ssd::target_strip_height(&strip_spec) as f32,
+        },
+    );
+    assert!(
+        label_bottom <= strip_rect.y + 0.01,
+        "{out_w}x{out_h} inset={top_inset}: label bottom {label_bottom} overlaps stash strip top {}",
+        strip_rect.y
+    );
+}
+
 fn assert_selected_card_fits_output(
     state: &KylverState,
     selected: &OverviewItemId,
@@ -100,6 +130,7 @@ fn assert_selected_card_fits_output(
     );
     assert!((card.label_rect.height - DEFAULT_OVERVIEW_LABEL_HEIGHT).abs() < 0.01);
     assert!(label_bottom <= max_bottom + 0.01);
+    assert_stash_strip_clearance(state, selected, (out_w, out_h, top_inset), label_bottom);
     assert!(state.core.is_overview_selected_window_in_viewport(scroll));
 
     let (lx, ly) = (
