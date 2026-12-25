@@ -309,7 +309,7 @@ impl StartMenuState {
         self.clear_selection_missing(Pane::Menu);
         self.sync_announcement_for_pane_switch(prev_pane, Pane::Menu);
         self.context_menu = None;
-        self.reset_pointer_tracking();
+        self.keyboard_selection = self.last_pointer_pos.is_some();
         self.active_route_key = Some(self.current_route_key());
         self.rebuild_all();
     }

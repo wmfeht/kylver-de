@@ -214,6 +214,7 @@ impl StartMenuState {
             self.clear_selection_missing(Pane::Browse);
             self.enter_browse_route(&target, stack);
             self.browse_selected = 0;
+            self.keyboard_selection = self.last_pointer_pos.is_some();
             self.active_route_key = Some(self.current_route_key());
             self.rebuild_all();
             if let Some(tx) = tx {

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use super::*;
-use kylver_services::launcher::LauncherActionKind;
+use kylver_services::launcher::{LauncherActionKind, MenuItem, MenuKind};
 
 fn extra_apps() -> Vec<DesktopApp> {
     (0..16)
@@ -93,6 +93,9 @@ fn action_for_kind(kind: &LauncherActionKind) -> Vec<ShellAction> {
                 ShellAction::HideLauncher,
             ]
         }
+        LauncherActionKind::OpenModal { modal_id } => {
+            vec![ShellAction::open_modal(modal_id), ShellAction::HideLauncher]
+        }
         other => panic!("unexpected action kind in test fixture: {other:?}"),
     }
 }
@@ -155,6 +158,14 @@ impl PaneCase {
         }
     }
 
+    fn scrollbar(self, state: &StartMenuState) -> &kylver_kit::scrollbar::ScrollBar {
+        match self {
+            Self::HomeMenu => &state.menu_bar,
+            Self::HomePinned => &state.pinned_bar,
+            Self::Browse | Self::Search => &state.list_bar,
+        }
+    }
+
     fn selected_index(self, state: &StartMenuState) -> usize {
         match self {
             Self::HomeMenu => {
@@ -212,8 +223,19 @@ fn prepare_jittered_pane(
     }
 
     // Scroll content under the resting pointer, then emit stationary and 1px jitter.
+    assert!(
+        pane.scrollbar(menu.state()).overflows(),
+        "{pane:?} @ {scale}x must overflow so scroll test is meaningful"
+    );
+    let scroll_before = pane.scrollbar(menu.state()).pos().offset[1];
     menu.panel.on_pointer_scroll(row0.0, row0.1, 0.0, -40.0);
     menu.frame(FRAME);
+    menu.panel.cpu_runtime_mut().runtime_mut().settle_all();
+    menu.frame(FRAME);
+    assert!(
+        pane.scrollbar(menu.state()).pos().offset[1] > scroll_before,
+        "{pane:?} @ {scale}x scroll offset must advance"
+    );
     for x in [row0.0, row0.0 + 1.0] {
         menu.panel.on_pointer_move(x, row0.1);
         menu.frame(FRAME);
@@ -355,4 +377,139 @@ fn non_finite_and_out_of_bounds_hover_preserve_keyboard_selection() {
     // Out-of-bounds hover must not clear keyboard dead-zone protection.
     assert!(!state.hover_search_row(0, PointerPress { x: 41.0, ..origin }));
     assert_eq!(state.search_selected, 1);
+}
+
+#[test]
+fn home_submenu_enter_and_leave_guard_resting_pointer() {
+    let mut menu = menu_at_scale(1.5);
+    let folder_idx = menu
+        .state()
+        .tree_rows
+        .iter()
+        .position(|r| r.item_id == "appearance")
+        .expect("appearance folder row");
+    assert!(folder_idx > 0, "appearance folder must sit below row 0");
+
+    // Rest pointer over row 0, then move keyboard to `appearance` and enter it.
+    let root_row0 = menu.center(&tree_row_key(&menu.state().tree_rows[0].item_id));
+    menu.panel.on_pointer_move(root_row0.0, root_row0.1);
+    menu.frame(FRAME);
+    for _ in 0..folder_idx {
+        menu.press(Key::Down);
+    }
+    assert_eq!(menu.state().tree_selected, folder_idx);
+
+    menu.press(Key::Right);
+    menu.frame(FRAME);
+    assert_eq!(menu.state().menu_folder, "appearance");
+    assert_eq!(menu.state().tree_selected, 0);
+    let first_child_action = action_for_kind(&menu.state().tree_rows[0].action_kind);
+
+    // Stationary and 1px jitter at the resting pointer position must keep row 0 selected.
+    for x in [root_row0.0, root_row0.0 + 1.0] {
+        menu.panel.on_pointer_move(x, root_row0.1);
+        menu.frame(FRAME);
+        PaneCase::HomeMenu.assert_single_selected(menu.state(), 0);
+    }
+    menu.press(Key::Enter);
+    assert_eq!(menu.actions(), first_child_action);
+
+    // Re-enter from a fresh menu to verify leaving restores `appearance` despite resting pointer.
+    let mut menu = menu_at_scale(1.5);
+    let folder_idx = menu
+        .state()
+        .tree_rows
+        .iter()
+        .position(|r| r.item_id == "appearance")
+        .expect("appearance folder row");
+    let root_row0 = menu.center(&tree_row_key(&menu.state().tree_rows[0].item_id));
+    menu.panel.on_pointer_move(root_row0.0, root_row0.1);
+    menu.frame(FRAME);
+    menu.update(|state| state.enter_menu_folder("appearance", "appearance", None));
+    menu.frame(FRAME);
+
+    menu.press(Key::Left);
+    menu.frame(FRAME);
+    assert_eq!(menu.state().menu_folder, "root");
+    PaneCase::HomeMenu.assert_single_selected(menu.state(), folder_idx);
+
+    for x in [root_row0.0, root_row0.0 + 1.0] {
+        menu.panel.on_pointer_move(x, root_row0.1);
+        menu.frame(FRAME);
+        PaneCase::HomeMenu.assert_single_selected(menu.state(), folder_idx);
+    }
+    // Pressing Enter activates the restored `appearance` folder instead of the row under the pointer.
+    menu.press(Key::Enter);
+    menu.frame(FRAME);
+    assert_eq!(menu.state().menu_folder, "appearance");
+    assert_eq!(menu.state().tree_selected, 0);
+}
+
+#[test]
+fn clicking_browse_subfolder_guards_first_item_from_jitter() {
+    let mut launcher = scrollable_launcher();
+    launcher.menu_tree.insert(MenuItem {
+        id: "appearance.nested".to_owned(),
+        parent: "appearance".to_owned(),
+        kind: MenuKind::Menu,
+        icon: "folder".to_owned(),
+        label: "Nested".to_owned(),
+        title: "Nested".to_owned(),
+        action_kind: LauncherActionKind::Submenu {
+            target: "appearance.nested".to_owned(),
+        },
+        order: 9_000,
+        ..MenuItem::default()
+    });
+    for idx in 0..10 {
+        launcher.menu_tree.insert(MenuItem {
+            id: format!("appearance.nested.item-{idx:02}"),
+            parent: "appearance.nested".to_owned(),
+            kind: MenuKind::Action,
+            icon: "terminal".to_owned(),
+            label: format!("Nested App {idx:02}"),
+            title: format!("Nested App {idx:02}"),
+            action_kind: LauncherActionKind::LaunchApp {
+                app_id: format!("apps.nested-{idx:02}"),
+                exec: format!("nested-{idx:02}"),
+                terminal: false,
+            },
+            order: 9_001 + idx,
+            ..MenuItem::default()
+        });
+    }
+    let state = StartMenuState::new(KylverLook::default(), launcher, default_test_config());
+    let mut menu = MenuPanel::new(state);
+    menu.panel.set_viewport((1280.0, 720.0), 1.5);
+    menu.show();
+    menu.panel.on_keyboard_enter();
+    menu.frame(FRAME);
+
+    let _ = menu.command("show", "appearance");
+    menu.frame(FRAME);
+    let subfolder_idx = menu
+        .state()
+        .browse_rows
+        .iter()
+        .position(|r| r.item_id == "appearance.nested")
+        .expect("nested appearance submenu");
+    assert!(subfolder_idx > 0, "nested folder must sit below row 0");
+    let clicked = menu.center(&row_element_key(subfolder_idx));
+    menu.click_at(clicked, FRAME);
+    menu.frame(FRAME);
+    assert!(
+        subfolder_idx < menu.state().browse_rows.len(),
+        "clicked row coordinate must overlap a non-zero child row in the opened folder"
+    );
+    assert_eq!(menu.state().browse_selected, 0);
+    let first_row = menu.state().browse_rows[0].clone();
+
+    for x in [clicked.0, clicked.0 + 1.0] {
+        menu.panel.on_pointer_move(x, clicked.1);
+        menu.frame(FRAME);
+        PaneCase::Browse.assert_single_selected(menu.state(), 0);
+    }
+
+    menu.press(Key::Enter);
+    assert_eq!(menu.actions(), action_for_kind(&first_row.action_kind));
 }
