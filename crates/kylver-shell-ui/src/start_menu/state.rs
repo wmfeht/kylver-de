@@ -28,6 +28,7 @@ mod commands;
 mod context_menu;
 mod context_sync;
 mod filtering;
+mod history;
 mod home;
 mod key_nav;
 mod routes;
@@ -415,6 +416,10 @@ pub struct StartMenuState {
 
     pending_actions: Vec<ShellAction>,
     selection_missing: selection::PaneInvalidation,
+    return_stack: Vec<history::NavOrigin>,
+    menu_scroll_stack: Vec<f32>,
+    recent_origin_scroll_y: Option<f32>,
+    context_menu_origin: Option<history::ContextReturnOrigin>,
     last_pointer_pos: Option<(f32, f32)>,
     keyboard_selection: bool,
     last_slices: Option<SliceRevisions>,
@@ -477,6 +482,10 @@ impl StartMenuState {
             list_bar: ScrollBar::always(),
             pending_actions: Vec::new(),
             selection_missing: selection::PaneInvalidation::default(),
+            return_stack: Vec::new(),
+            menu_scroll_stack: Vec::new(),
+            recent_origin_scroll_y: None,
+            context_menu_origin: None,
             last_pointer_pos: None,
             keyboard_selection: false,
             last_slices: None,
@@ -579,7 +588,7 @@ impl StartMenuState {
         self.visible = true;
         self.has_rendered_since_show.store(false, Ordering::Release);
         self.query.focused = true;
-        self.context_menu = None;
+        self.clear_context_menu_raw();
         self.clear_status_hint();
         self.selection_missing.clear_all();
         self.last_pointer_pos = None;
@@ -595,7 +604,7 @@ impl StartMenuState {
     }
 
     fn reset_hidden_state(&mut self) {
-        self.context_menu = None;
+        self.clear_context_menu_raw();
         self.last_pointer_pos = None;
         self.query.clear();
         self.clear_status_hint();
@@ -621,9 +630,21 @@ impl StartMenuState {
         self.list_bar.release();
     }
 
-    /// Closes any open right-click context menu.
+    /// Closes any open right-click context menu and restores the item that opened it.
     pub fn close_context_menu(&mut self) {
+        self.close_context_menu_with_tx(None);
+    }
+
+    pub fn close_context_menu_with_tx(&mut self, tx: Option<&mut Tx>) {
         self.context_menu = None;
+        if let Some(origin) = self.context_menu_origin.take() {
+            self.restore_context_menu_origin(origin, tx);
+        }
+    }
+
+    pub(super) fn clear_context_menu_raw(&mut self) {
+        self.context_menu = None;
+        self.context_menu_origin = None;
     }
 
     /// Opens the right-click context menu (`Pin to Start` / `Unpin from Start`) for `item_id`.
@@ -635,6 +656,7 @@ impl StartMenuState {
         origin: ContextMenuOrigin,
         point: PointerPress,
     ) {
+        self.context_menu_origin = Some(self.capture_context_menu_origin(&item_id, origin));
         self.context_menu = Some(ContextMenuState {
             item_id,
             label,

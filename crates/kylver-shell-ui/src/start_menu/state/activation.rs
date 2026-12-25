@@ -6,7 +6,7 @@ use kylver_services::launcher::{BuiltInMenuRoute, DisplayRow, LauncherActionKind
 use rune::Tx;
 
 use super::selection::{Pane, missing_selection_announcement};
-use super::{QUERY_FIELD_KEY, RELOAD_THEME_ITEM_ID, StartMenuState, TreeRow, TreeRowKind};
+use super::{RELOAD_THEME_ITEM_ID, StartMenuState, TreeRow, TreeRowKind};
 
 struct ListTarget {
     pane: Pane,
@@ -74,9 +74,11 @@ impl StartMenuState {
         self.context_menu = None;
         match row.row_kind {
             TreeRowKind::RecentFolder => {
-                self.recent_expanded = !self.recent_expanded;
-                self.rebuild_tree_rows();
-                self.clamp_selections();
+                if self.recent_expanded {
+                    self.collapse_recent(tx);
+                } else {
+                    self.expand_recent();
+                }
             }
             TreeRowKind::RecentFile(file) => {
                 self.open_file_path(&file.path, tx);
@@ -94,7 +96,7 @@ impl StartMenuState {
                     route @ (BuiltInMenuRoute::Apps
                     | BuiltInMenuRoute::Windows
                     | BuiltInMenuRoute::Recent),
-            } => self.open_route(route.as_str(), tx),
+            } => self.open_route_from_current(route.as_str(), Some(&row.item_id), tx),
             _ => self.enter_menu_folder(&row.target, &row.item_id, tx),
         }
     }
@@ -135,7 +137,7 @@ impl StartMenuState {
         };
         if entry.is_container() {
             let target = entry.open_target().to_owned();
-            self.open_route(&target, tx);
+            self.open_route_from_current(&target, Some(item_id), tx);
             return;
         }
         if entry.id == RELOAD_THEME_ITEM_ID {
@@ -199,26 +201,13 @@ impl StartMenuState {
             return;
         }
         if matches!(row.kind, MenuKind::Menu | MenuKind::Link) {
+            let origin_item_id = row.item_id;
             let target = if row.target.is_empty() {
-                row.item_id
+                origin_item_id.clone()
             } else {
                 row.target
             };
-            let prev = self.active_menu.clone();
-            let mut stack = std::mem::take(&mut self.nav_stack);
-            if stack.last().map(String::as_str) != Some(prev.as_str()) {
-                stack.push(prev);
-            }
-            self.query.clear();
-            self.clear_selection_missing(Pane::Search);
-            self.clear_selection_missing(Pane::Browse);
-            self.enter_browse_route(&target, stack);
-            self.browse_selected = 0;
-            self.active_route_key = Some(self.current_route_key());
-            self.rebuild_all();
-            if let Some(tx) = tx {
-                tx.focus(QUERY_FIELD_KEY, true);
-            }
+            self.push_browse_from_row(&target, &origin_item_id, tx);
             return;
         }
         self.execute_launcher_action(row.action_kind, shift_held, tx);

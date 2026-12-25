@@ -72,9 +72,12 @@ impl StartMenuState {
         self.clear_selection_missing(Pane::Search);
         self.clear_selection_missing(Pane::Browse);
         self.nav_stack.clear();
+        self.return_stack.clear();
         self.menu_folder = "root".to_owned();
         self.menu_stack.clear();
-        self.context_menu = None;
+        self.menu_scroll_stack.clear();
+        self.recent_origin_scroll_y = None;
+        self.clear_context_menu_raw();
         self.select_root();
         self.home_focus = HomeFocus::Menu;
         self.search_selected = 0;
@@ -115,7 +118,7 @@ impl StartMenuState {
         self.search_selected = 0;
         self.clear_selection_missing(Pane::Search);
         self.clear_status_hint();
-        self.context_menu = None;
+        self.clear_context_menu_raw();
         self.rebuild_all();
         self.sync_announcement_for_pane_switch(Pane::Search, self.active_pane());
         if let Some(tx) = tx {
@@ -166,7 +169,7 @@ impl StartMenuState {
     pub fn on_query_changed(&mut self) {
         self.clear_status_hint();
         self.clear_selection_missing(Pane::Search);
-        self.context_menu = None;
+        self.clear_context_menu_raw();
         self.search_selected = 0;
         self.rebuild_search_rows();
         self.clamp_selections();

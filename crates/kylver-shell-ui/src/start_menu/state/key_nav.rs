@@ -13,6 +13,7 @@ use super::{HomeFocus, PAGE_STEP, QUERY_FIELD_KEY, StartMenuState, TreeRowKind};
 enum Chord {
     PlainOrShift,
     Ctrl,
+    Alt,
     Other,
 }
 
@@ -22,6 +23,7 @@ fn chord(ev: &KeyEvent) -> Chord {
         (false, false, false, false) => Chord::PlainOrShift,
         // On Wayland Rune mirrors Ctrl into cmd.
         (true, false, _, false) => Chord::Ctrl,
+        (false, true, false, false) => Chord::Alt,
         _ => Chord::Other,
     }
 }
@@ -42,8 +44,19 @@ impl StartMenuState {
             Chord::Ctrl => {
                 self.handle_pin_shortcut(&ev.key, tx) || self.handle_ctrl_key(&ev.key, tx)
             }
+            Chord::Alt => self.handle_alt_key(&ev.key, tx),
             Chord::Other => false,
         }
+    }
+
+    fn handle_alt_key(&mut self, key: &Key, tx: &mut Tx) -> bool {
+        if *key == Key::Home && self.is_nested_view() {
+            if !tx.key_repeat() {
+                self.return_home(Some(tx));
+            }
+            return true;
+        }
+        false
     }
 
     fn escape(&mut self, tx: &mut Tx) {
@@ -51,7 +64,7 @@ impl StartMenuState {
             return;
         }
         if self.context_menu.is_some() {
-            self.close_context_menu();
+            self.close_context_menu_with_tx(Some(tx));
             tx.focus(QUERY_FIELD_KEY, true);
         } else if !self.query.text.is_empty() {
             self.clear_query(Some(tx));
