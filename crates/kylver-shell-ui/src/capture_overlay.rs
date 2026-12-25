@@ -302,8 +302,9 @@ impl CaptureOverlayState {
     fn over_fallback_toolbar(&self, (x, y): (f32, f32)) -> bool {
         let (vw, vh) = self.viewport;
         let bar_w = TOOLBAR_FALLBACK_HIT_WIDTH.min((vw - 24.0).max(200.0));
+        let bar_h = toolbar::toolbar_height(vw);
         let left = (vw - bar_w) * 0.5;
-        let top = vh - TOOLBAR_BOTTOM_MARGIN - TOOLBAR_HEIGHT - 8.0;
+        let top = vh - TOOLBAR_BOTTOM_MARGIN - bar_h - 8.0;
         let bottom = vh - TOOLBAR_BOTTOM_MARGIN + 8.0;
         x >= left && x <= left + bar_w && y >= top && y <= bottom
     }
