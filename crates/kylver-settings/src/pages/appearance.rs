@@ -25,7 +25,7 @@ mod theme;
 mod transparency_rules;
 
 /// Searchable keywords for global settings search across the Appearance page.
-pub const SEARCH_KEYWORDS: &str = "appearance theme preset custom library palette colors dark light wallpaper cover contain stretch center picker decoration pack ssd inherit shell surfaces panels popups start menu notifications floating bar decoration shadow glow text interface font monospace mono typeface family typography base size scale shape corner roundness base radius panel border menu border scrollbar scrollbars expand width transparency translucent opacity frosted glass blur unfocused per-application rules native compositor fullscreen exempt effects element glow bar glow spread drop shadow bar shadow offset backdrop dim darken scrim animations motion workspace slide gap reset theme overrides";
+pub const SEARCH_KEYWORDS: &str = "appearance theme preset custom library palette colors dark light wallpaper cover contain stretch center picker decoration pack ssd inherit shell surfaces panels popups start menu notifications floating bar decoration shadow glow text interface font monospace mono typeface family typography base size scale shape corner roundness base radius panel border menu border scrollbar scrollbars expand width transparency translucent opacity frosted glass blur unfocused per-application rules native compositor fullscreen exempt effects element glow bar glow spread drop shadow bar shadow offset animations motion workspace slide gap reset theme overrides";
 
 const INTERFACE_FONT_META: SearchMeta = SearchMeta::new(
     "interface-font",
@@ -104,7 +104,9 @@ pub fn search_hits(state: &SettingsState, query: &SearchQuery) -> Vec<SearchResu
     if query.is_empty() {
         return Vec::new();
     }
-    effects::search_hits(state, query)
+    let mut hits = theme::search_hits(state, query);
+    hits.extend(effects::search_hits(state, query));
+    hits
 }
 
 #[must_use]
@@ -212,12 +214,6 @@ pub fn apply_shadow_offset_y(state: &mut SettingsState, px: f64, _tx: &mut Tx) {
         shadow_offset_y: Some(px.clamp(-24.0, 24.0) as f32),
         ..SurfaceEffectsOverride::default()
     });
-}
-
-/// Applies launcher menu backdrop dimming (`0..=100%`) to `shell.toml`.
-pub fn apply_menu_backdrop_dim(state: &mut SettingsState, percent: f64, _tx: &mut Tx) {
-    let dim = (percent.round().clamp(0.0, 100.0)) as u8;
-    state.update_shell_config(|cfg| cfg.launcher.backdrop_dim = dim);
 }
 
 /// Applies workspace slide gap (`0..=128 px`) to `theme.toml`.

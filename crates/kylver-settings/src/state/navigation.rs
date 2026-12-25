@@ -137,6 +137,13 @@ impl SettingsPage {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SettingRowLink {
+    pub page: SettingsPage,
+    pub scroll_key: &'static str,
+    pub focus_key: &'static str,
+}
+
 /// Parsed cold- or hot-launch deep-link target supporting `page#section[:connector]`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PageTarget {
@@ -606,9 +613,21 @@ impl SettingsState {
         if let Some(layout_id) = target.layout_id.as_deref() {
             self.select_layout_plugin(layout_id);
         }
-        self.nav.revealed_row_key = Some(target.scroll_key.clone());
-        self.pending_scroll_target = Some(target.scroll_key);
-        self.nav.pending_focus_target = (!target.focus_key.is_empty()).then_some(target.focus_key);
+        self.focus_revealed_row(target.scroll_key, target.focus_key, tx);
+    }
+
+    pub fn open_setting_row(&mut self, link: SettingRowLink, tx: &mut Tx) {
+        self.navigate_to(link.page);
+        self.focus_revealed_row(link.scroll_key.to_owned(), link.focus_key.to_owned(), tx);
+    }
+
+    fn focus_revealed_row(&mut self, scroll_key: String, focus_key: String, tx: &mut Tx) {
+        self.nav.rail.pending_scroll = true;
+        self.nav.page_scroll.pending_offset = None;
+        self.nav.page_scroll.mark_awaiting_sync();
+        self.nav.revealed_row_key = Some(scroll_key.clone());
+        self.pending_scroll_target = Some(scroll_key);
+        self.nav.pending_focus_target = (!focus_key.is_empty()).then_some(focus_key);
         self.flush_pending_page_scroll(tx);
         self.flush_pending_rail_scroll(tx);
         self.flush_pending_focus(tx);

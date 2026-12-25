@@ -187,11 +187,15 @@ fn decoration_inheritance_toggles_persist_and_sync_across_appearance_and_bar_pag
     let (host, mut rt) = open_page(SettingsPage::Appearance);
     let _ = step_expect_frame(&mut rt, "initial appearance frame");
 
-    // Defaults are opt-in (`false`) for backwards compatibility.
     assert!(!rt.inspect_state(|s| s.theme_snapshot.tokens.effects.shell_inherit_decorations));
     assert!(!rt.inspect_state(|s| s.theme_snapshot.tokens.effects.bar_decoration_effects));
+    assert!(
+        rt.runtime()
+            .find("settings-switch-appearance-bar-decoration-effects")
+            .is_none(),
+        "duplicate bar decoration switch must not appear on Appearance"
+    );
 
-    // 1. Toggle "Apply decorations to shell surfaces" (#92) on Appearance page.
     click_control(
         &mut rt,
         "settings-switch-shell-inherit-decorations",
@@ -208,34 +212,30 @@ fn decoration_inheritance_toggles_persist_and_sync_across_appearance_and_bar_pag
             .shell_inherit_decorations
     );
 
-    // 2. Toggle "Apply decoration shadow & glow to bar" (#63) on Appearance page.
     click_control(
         &mut rt,
-        "settings-switch-appearance-bar-decoration-effects",
-        "appearance bar deco",
+        "appearance-open-bar-decoration",
+        "jump from Appearance bar decoration summary to Bar",
     );
-    assert!(
-        rt.inspect_state(|s| s.theme_snapshot.tokens.effects.bar_decoration_effects),
-        "toggling appearance-bar-decoration-effects must persist and update state live"
+    assert_eq!(rt.inspect_state(|s| s.page), SettingsPage::Bar);
+    click_control(
+        &mut rt,
+        "settings-switch-bar-decoration-effects",
+        "enable bar decoration effects on Bar",
     );
-    assert!(host.theme_snapshot().tokens.effects.bar_decoration_effects);
-
-    // 3. Switch to Bar page and verify "Inherit decoration shadow & glow" reflects the same state
-    //    and toggles back to false cleanly.
-    click_control(&mut rt, "settings-nav-bar", "bar nav");
     assert!(rt.inspect_state(|s| s.theme_snapshot.tokens.effects.bar_decoration_effects));
+    assert!(host.theme_snapshot().tokens.effects.bar_decoration_effects);
 
     click_control(
         &mut rt,
         "settings-switch-bar-decoration-effects",
-        "bar deco",
+        "disable bar decoration effects on Bar",
     );
     assert!(
         !rt.inspect_state(|s| s.theme_snapshot.tokens.effects.bar_decoration_effects),
         "toggling bar-decoration-effects on Bar page must persist false"
     );
     assert!(!host.theme_snapshot().tokens.effects.bar_decoration_effects);
-    // Shell surface inheritance (#92) remains independently enabled!
     assert!(
         host.theme_snapshot()
             .tokens

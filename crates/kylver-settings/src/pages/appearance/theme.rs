@@ -18,9 +18,11 @@ use crate::controls::{
 };
 
 use crate::host::{ThemeCatalogEntry, format_theme_display_name};
+use crate::pages::linked::{self, LinkTarget, SummaryBadge};
 use crate::pages::tone::tone_selector;
 use crate::search::{SearchMeta, SearchQuery};
-use crate::state::{SettingsState, ThemeFilter};
+use crate::search_results::{HitSpec, SearchResult};
+use crate::state::{SettingRowLink, SettingsPage, SettingsState, ThemeFilter};
 
 const CURRENT_THEME_META: SearchMeta = SearchMeta::new(
     "current-theme",
@@ -55,7 +57,7 @@ const SHELL_INHERIT_META: SearchMeta = SearchMeta::new(
 const BAR_DECORATION_META: SearchMeta = SearchMeta::new(
     "appearance-bar-decoration-effects",
     "Apply decoration shadow & glow to bar",
-    "Inherit drop shadow and glow effects from the active window decoration pack on docked and floating status bars.",
+    "Managed in Bar. Inherit drop shadow and glow effects from the active window decoration pack on docked and floating status bars.",
     "window decoration pack bar drop shadow glow effects top status bar docked floating inherit",
 );
 const CATALOG_META: SearchMeta = SearchMeta::new(
@@ -73,6 +75,23 @@ const THEME_METAS: &[SearchMeta] = &[
     SHELL_INHERIT_META,
     BAR_DECORATION_META,
 ];
+
+pub(super) fn search_hits(state: &SettingsState, query: &SearchQuery) -> Vec<SearchResult> {
+    let mut hits = Vec::new();
+    if BAR_DECORATION_META.matches(query) {
+        let (label, _) = linked::bar_deco_effective(state);
+        hits.push(SearchResult::from_spec(HitSpec {
+            id: BAR_DECORATION_META.id.to_owned(),
+            page: SettingsPage::Appearance,
+            destination: "Appearance \u{00B7} Theme".into(),
+            title: BAR_DECORATION_META.label.to_owned(),
+            current_value: label.to_owned(),
+            scroll_key: format!("settings-row-{}", BAR_DECORATION_META.id),
+            focus_key: "appearance-open-bar-decoration".to_owned(),
+        }));
+    }
+    hits
+}
 
 pub(super) fn matches_query(state: &SettingsState, query: &SearchQuery) -> bool {
     THEME_METAS.iter().any(|meta| meta.matches(query)) || catalog_matches(state, query)
@@ -123,15 +142,27 @@ pub(super) fn theme_card_section(
     }
 
     if BAR_DECORATION_META.matches(query) {
-        rows.push(Some(switch_row(
+        let (label, tone) = linked::bar_deco_effective(state);
+        let (scroll_key, focus_key) = if linked::bar_is_transparent(state) {
+            ("settings-row-bar-background", "settings-bar-background-0")
+        } else {
+            (
+                "settings-row-bar-decoration-effects",
+                "settings-switch-bar-decoration-effects",
+            )
+        };
+        rows.push(Some(linked::summary_row(
             look,
             BAR_DECORATION_META.row_spec().indented(),
-            tokens.effects.bar_decoration_effects,
-            |s, on, _| {
-                s.patch_effects(SurfaceEffectsOverride {
-                    bar_decoration_effects: Some(on),
-                    ..SurfaceEffectsOverride::default()
-                });
+            SummaryBadge::new(label, tone),
+            LinkTarget {
+                row: SettingRowLink {
+                    page: SettingsPage::Bar,
+                    scroll_key,
+                    focus_key,
+                },
+                button_key: "appearance-open-bar-decoration",
+                button_label: "Open in Bar",
             },
         )));
     }
@@ -458,9 +489,31 @@ fn decoration(state: &SettingsState, look: &KylverLook, menu_layer: &mut Vec<El>
                     s.open_in_editor(target);
                 }
             },
-        ));
+        ))
+        .child(manage_decorations_link(look));
 
     option_row(look, DECORATION_META.row_spec(), control)
+}
+
+fn manage_decorations_link(look: &KylverLook) -> El {
+    action_button(
+        look,
+        "appearance-open-extensions".to_owned(),
+        "Manage in Extensions",
+        Some(IconName::ArrowRight),
+        false,
+        false,
+        |s, tx| {
+            s.open_setting_row(
+                SettingRowLink {
+                    page: SettingsPage::Extensions,
+                    scroll_key: "settings-row-extensions-window-decorations",
+                    focus_key: "extensions-edit-active-decoration",
+                },
+                tx,
+            );
+        },
+    )
 }
 
 pub(super) fn theme_library_section(state: &SettingsState, look: &KylverLook) -> El {

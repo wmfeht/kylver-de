@@ -6,8 +6,6 @@
 
 mod layouts;
 
-use std::borrow::Cow;
-
 use kylver_kit::{IconName, KylverLook};
 use kylver_luau::SettingFieldSchema;
 use kylver_services::EditorTarget;
@@ -15,9 +13,8 @@ use rune::{El, col, row, text};
 
 use super::plugin_drawer::{PluginRow, expanded_id};
 use crate::controls::{
-    BadgeTone, ChoiceOption, ChoiceSpec, RowSpec, action_button, badge_pill, choice_menu,
-    group_card, icon_button, mono_font, option_row, row_desc_font, row_title_font, section_heading,
-    switch_control,
+    BadgeTone, RowSpec, action_button, badge_pill, group_card, icon_button, mono_font, option_row,
+    row_desc_font, row_title_font, section_heading, switch_control,
 };
 use crate::host::{ExtensionHealth, ExtensionSettingsDescriptor, format_theme_display_name};
 use crate::schema_form::{
@@ -25,7 +22,7 @@ use crate::schema_form::{
 };
 use crate::search::{SearchMeta, SearchQuery};
 use crate::search_results::{HitSpec, SearchResult};
-use crate::state::{SettingsPage, SettingsState};
+use crate::state::{SettingRowLink, SettingsPage, SettingsState};
 
 /// Searchable keywords for global settings search across the Extensions & Scripts page.
 pub const SEARCH_KEYWORDS: &str = "extensions scripts luau plugins layouts decorations master dwindle scroll floating reload edit schema settings error traceback bundled user override focus policy hover click workspace layouts.toml manifest.toml";
@@ -33,7 +30,7 @@ pub const SEARCH_KEYWORDS: &str = "extensions scripts luau plugins layouts decor
 const WINDOW_DECORATIONS_META: SearchMeta = SearchMeta::new(
     "extensions-window-decorations",
     "Window Decorations",
-    "Switch native Rune SSD decoration packs or edit decoration.luau directly.",
+    "Edit decoration.luau or reload packs. Switch the active decoration pack in Appearance.",
     "programmatic luau scripts window decorations pack chrome ssd reload edit active pack decoration.luau",
 );
 const EXTENSIONS_LIST_META: SearchMeta = SearchMeta::new(
@@ -68,7 +65,7 @@ pub fn search_hits(state: &SettingsState, query: &SearchQuery) -> Vec<SearchResu
             title: WINDOW_DECORATIONS_META.label.to_owned(),
             current_value: deco_label,
             scroll_key: "settings-row-extensions-window-decorations".to_owned(),
-            focus_key: "settings-choice-extensions-active-decoration-toggle".to_owned(),
+            focus_key: "extensions-open-appearance-decoration".to_owned(),
         }));
     }
     for ext in &state.extensions {
@@ -203,11 +200,11 @@ pub fn build(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
 fn scripts_section(
     state: &SettingsState,
     query: &SearchQuery,
-    menu_layer: &mut Vec<El>,
+    _menu_layer: &mut Vec<El>,
 ) -> Option<El> {
     let mut rows = Vec::new();
     if decoration_matches(state, query) {
-        rows.push(Some(decoration_row(state, menu_layer)));
+        rows.push(Some(decoration_row(state)));
     }
     group_card(&state.look, rows)
 }
@@ -238,43 +235,19 @@ pub(crate) fn layout_target(state: &SettingsState) -> EditorTarget {
         )
 }
 
-fn decoration_picker(state: &SettingsState, menu_layer: &mut Vec<El>) -> (El, EditorTarget) {
-    let look = &state.look;
+fn active_decoration_summary(state: &SettingsState) -> (String, EditorTarget) {
     let active_deco = state.diagnostics.active_decoration.clone();
     let active_pack = state.decorations.iter().find(|d| d.id == active_deco);
     let active_label = active_pack.map_or_else(
         || format_layout_label(&active_deco),
-        |pack| pack.name.clone(),
-    );
-
-    let options: Vec<ChoiceOption> = state
-        .decorations
-        .iter()
-        .map(|pack| {
-            let pack_id = pack.id.clone();
-            let selected = pack.id == active_deco;
-            let label = if pack.is_custom {
+        |pack| {
+            if pack.is_custom {
                 format!("{} (Custom)", pack.name)
             } else {
                 pack.name.clone()
-            };
-            ChoiceOption::new(label, selected, move |s, _| s.set_decoration(&pack_id))
-        })
-        .collect();
-
-    let picker = choice_menu(
-        state,
-        look,
-        ChoiceSpec {
-            id: Cow::Borrowed("extensions-active-decoration"),
-            title: Cow::Borrowed("Window decoration pack"),
-            current: active_label,
-            disabled: options.is_empty(),
-            options,
+            }
         },
-        menu_layer,
     );
-
     let deco_target = active_pack.map_or_else(
         || {
             let slug = active_deco.strip_prefix("kylver.").unwrap_or(&active_deco);
@@ -288,23 +261,39 @@ fn decoration_picker(state: &SettingsState, menu_layer: &mut Vec<El>) -> (El, Ed
         },
         |pack| pack.editor_target.clone(),
     );
-
-    (picker, deco_target)
+    (active_label, deco_target)
 }
 
-fn decoration_row(state: &SettingsState, menu_layer: &mut Vec<El>) -> El {
+fn decoration_row(state: &SettingsState) -> El {
     let look = &state.look;
-    let (picker, deco_target) = decoration_picker(state, menu_layer);
+    let (active_label, deco_target) = active_decoration_summary(state);
+    let change_btn = action_button(
+        look,
+        "extensions-open-appearance-decoration".to_owned(),
+        "Appearance",
+        Some(IconName::ArrowRight),
+        false,
+        false,
+        |s, tx| {
+            s.open_setting_row(
+                SettingRowLink {
+                    page: SettingsPage::Appearance,
+                    scroll_key: "settings-row-decoration-pack",
+                    focus_key: "settings-choice-appearance-decoration-pack-toggle",
+                },
+                tx,
+            );
+        },
+    );
     let edit_btn = action_button(
         look,
         "extensions-edit-active-decoration".to_owned(),
-        "Edit Active Pack",
+        "Edit Pack",
         Some(IconName::Code),
         false,
         false,
         move |s, _| s.open_in_editor(&deco_target),
     );
-
     let reload_btn = icon_button(
         look,
         "extensions-reload-decorations".to_owned(),
@@ -320,7 +309,8 @@ fn decoration_row(state: &SettingsState, menu_layer: &mut Vec<El>) -> El {
         .min_w(0.0)
         .max_w_full()
         .items_center()
-        .child(picker)
+        .child(badge_pill(look, active_label, BadgeTone::Muted))
+        .child(change_btn)
         .child(edit_btn)
         .child(reload_btn);
 

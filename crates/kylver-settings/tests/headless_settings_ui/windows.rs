@@ -5,7 +5,7 @@ use kylver_services::WorkspaceSwitchingMode;
 
 #[test]
 fn windows_page_completes_all_four_tiling_tasks_without_editor_or_bar() {
-    let (host, mut rt) = open_page_at_size(SettingsPage::Windows, (SETTINGS_WIDTH, 1400.0));
+    let (host, mut rt) = open_page_at_size(SettingsPage::Windows, (SETTINGS_WIDTH, 1700.0));
     step_expect_frame(&mut rt, "windows initial");
 
     click_control(
@@ -121,7 +121,7 @@ fn windows_layout_example_updates_for_layouts_and_gaps() {
 
 #[test]
 fn windows_advanced_links_and_bar_workspace_widget_link_cross_navigate() {
-    let (host, mut rt) = open_page_at_size(SettingsPage::Windows, (SETTINGS_WIDTH, 1400.0));
+    let (host, mut rt) = open_page_at_size(SettingsPage::Windows, (SETTINGS_WIDTH, 1700.0));
     step_expect_frame(&mut rt, "windows advanced");
 
     click_control(

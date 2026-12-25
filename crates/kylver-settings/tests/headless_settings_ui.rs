@@ -30,6 +30,8 @@ mod bar_reset;
 mod compact_layout;
 #[path = "headless_settings_ui/connectivity.rs"]
 mod connectivity;
+#[path = "headless_settings_ui/consolidation.rs"]
+mod consolidation;
 #[path = "headless_settings_ui/displays.rs"]
 mod displays;
 #[path = "headless_settings_ui/displays_target.rs"]

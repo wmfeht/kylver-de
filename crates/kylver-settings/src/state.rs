@@ -55,8 +55,8 @@ pub use rules::TransparencyRuleDraft;
 
 pub use keyboard::key_event_to_chord;
 pub use navigation::{
-    NAV_ENTRIES, NAV_GROUPS, NavEntry, NavGroup, NavSection, PageTarget, SettingsPage,
-    parse_page_target,
+    NAV_ENTRIES, NAV_GROUPS, NavEntry, NavGroup, NavSection, PageTarget, SettingRowLink,
+    SettingsPage, parse_page_target,
 };
 pub use sync::{
     SyncPauseScope, SyncRevertConflict, SyncWriteConfirm, is_safe_sync_target_id,

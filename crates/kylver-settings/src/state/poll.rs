@@ -199,7 +199,7 @@ impl SettingsState {
         changed |= self.poll_field(
             tx,
             |s| &mut s.menu_backdrop_dim,
-            appearance::apply_menu_backdrop_dim,
+            pages::launcher::apply_menu_backdrop_dim,
         );
         changed |= self.poll_field(
             tx,
