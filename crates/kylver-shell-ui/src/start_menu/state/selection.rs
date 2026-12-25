@@ -123,14 +123,19 @@ pub(super) fn missing_selection_announcement(label: &str) -> String {
 }
 
 impl StartMenuState {
-    pub(super) fn active_pane(&self) -> Pane {
-        if self.is_searching() {
-            return Pane::Search;
-        }
+    fn underlying_pane(&self) -> Pane {
         match (&self.mode, self.home_focus) {
             (ViewMode::Browse { .. }, _) => Pane::Browse,
             (ViewMode::Home, HomeFocus::Menu) => Pane::Menu,
             (ViewMode::Home, HomeFocus::Pinned) => Pane::Pinned,
+        }
+    }
+
+    pub(super) fn active_pane(&self) -> Pane {
+        if self.is_searching() {
+            Pane::Search
+        } else {
+            self.underlying_pane()
         }
     }
 
@@ -293,13 +298,22 @@ impl StartMenuState {
     }
 
     pub(super) fn capture_selections(&self) -> SavedSelections {
-        SavedSelections {
-            menu: self.capture_pane_selection(Pane::Menu),
-            pinned: self.capture_pane_selection(Pane::Pinned),
-            browse: self.capture_pane_selection(Pane::Browse),
-            search: self.capture_pane_selection(Pane::Search),
-            active_pane: Some(self.active_pane()),
+        let underlying = self.underlying_pane();
+        let searching = self.is_searching();
+        let mut saved = SavedSelections {
+            active_pane: Some(if searching { Pane::Search } else { underlying }),
+            ..SavedSelections::default()
+        };
+        match underlying {
+            Pane::Menu => saved.menu = self.capture_pane_selection(Pane::Menu),
+            Pane::Pinned => saved.pinned = self.capture_pane_selection(Pane::Pinned),
+            Pane::Browse => saved.browse = self.capture_pane_selection(Pane::Browse),
+            Pane::Search => {}
         }
+        if searching {
+            saved.search = self.capture_pane_selection(Pane::Search);
+        }
+        saved
     }
 
     pub(super) fn rebuild_and_restore(&mut self, saved: SavedSelections) -> ReconcileOutcome {
@@ -325,13 +339,14 @@ impl StartMenuState {
             };
         }
         self.selection_missing.set(pane, prev.label.clone());
+        // When the last pin disappears, clamp_selections moves focus back to Menu.
+        // SavedSelections only captures Pinned when Pinned had focus before rebuild, so keep
+        // Menu unconfirmed too even if Search was temporarily active on top.
+        if pane == Pane::Pinned && self.home_focus == HomeFocus::Menu {
+            self.selection_missing.set(Pane::Menu, prev.label.clone());
+        }
         if announce_if_missing {
             self.set_status_hint(missing_selection_announcement(&prev.label));
-            // When the last pin disappears, clamp_selections moves focus back to Menu.
-            // Keep Menu unconfirmed too so Enter cannot fire an unintended item.
-            if pane == Pane::Pinned && self.home_focus == HomeFocus::Menu {
-                self.selection_missing.set(Pane::Menu, prev.label.clone());
-            }
         }
         ReconcileOutcome {
             active_survived: false,
@@ -468,7 +483,7 @@ impl StartMenuState {
         }
     }
 
-    fn sync_announcement_for_pane_switch(&mut self, prev: Pane, next: Pane) {
+    pub(super) fn sync_announcement_for_pane_switch(&mut self, prev: Pane, next: Pane) {
         if let Some(label) = self.selection_missing.get(next).map(str::to_owned) {
             self.set_status_hint(missing_selection_announcement(&label));
             return;

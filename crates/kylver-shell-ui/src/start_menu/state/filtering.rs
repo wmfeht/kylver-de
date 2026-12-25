@@ -71,6 +71,7 @@ impl StartMenuState {
         self.clear_status_hint();
         self.context_menu = None;
         self.rebuild_all();
+        self.sync_announcement_for_pane_switch(Pane::Search, self.active_pane());
         if let Some(tx) = tx {
             tx.focus(QUERY_FIELD_KEY, true);
         }
@@ -123,6 +124,9 @@ impl StartMenuState {
         self.search_selected = 0;
         self.rebuild_search_rows();
         self.clamp_selections();
+        if !self.is_searching() {
+            self.sync_announcement_for_pane_switch(Pane::Search, self.active_pane());
+        }
     }
 
     pub(super) fn rebuild_browse_rows(&mut self) {

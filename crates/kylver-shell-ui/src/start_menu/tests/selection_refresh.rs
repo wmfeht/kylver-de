@@ -450,6 +450,25 @@ fn pinned_list_preserves_and_invalidates_selection_across_pin_updates() {
     assert_eq!(menu.state().pinned_selected, 1);
     assert_selected_key_matches_a11y(&mut menu, &pinned_tile_key("apps.firefox"));
 
+    menu.press(Key::Enter);
+    assert_eq!(
+        menu.actions(),
+        vec![
+            ShellAction::LaunchApp {
+                program: "firefox".to_owned(),
+                args: vec!["--new-window".to_owned()],
+                terminal: false,
+            },
+            ShellAction::HideLauncher,
+        ]
+    );
+    menu.show();
+    assert_eq!(menu.state().pinned_selected, 1);
+    assert_eq!(
+        menu.state().pinned_tiles[menu.state().pinned_selected].item_id,
+        "apps.firefox"
+    );
+
     let mut without_firefox = app_launcher_with(Vec::new());
     without_firefox.pins = PinStore::from_ids(["apps.foot".to_owned()]);
     push_snapshot(&mut menu, without_firefox);
@@ -578,4 +597,151 @@ fn browse_apps_and_windows_preserve_selection_and_block_enter_when_removed() {
         menu.actions(),
         vec![ShellAction::FocusWindow(102), ShellAction::HideLauncher]
     );
+}
+
+#[test]
+fn escaping_search_restores_invalidated_underlying_pane_announcement() {
+    let mut menu = start_menu_with_launcher(app_launcher_with(Vec::new()));
+    menu.press(Key::Tab);
+    menu.press(Key::Down);
+    assert_eq!(
+        menu.state().pinned_tiles[menu.state().pinned_selected].item_id,
+        "apps.firefox"
+    );
+
+    menu.type_text("report");
+    let mut without_firefox = app_launcher_with(Vec::new());
+    without_firefox.pins = PinStore::from_ids(["apps.foot".to_owned(), "apps.btop".to_owned()]);
+    push_snapshot(&mut menu, without_firefox);
+    assert!(!menu.state().active_selection_invalidated());
+
+    menu.press(Key::Escape);
+    assert!(!menu.state().is_searching());
+    assert!(menu.state().active_selection_invalidated());
+    assert!(menu.state().previewed_pin().is_none());
+    let hint = menu.state().status_hint.as_deref().expect("pin hint");
+    assert!(hint.contains("Firefox") && hint.contains("no longer available"));
+    assert_no_selected_a11y(&mut menu);
+    menu.press(Key::Enter);
+    assert!(menu.actions().is_empty());
+
+    menu.press(Key::Down);
+    assert!(!menu.state().active_selection_invalidated());
+    assert_eq!(menu.state().pinned_tiles[0].item_id, "apps.foot");
+    menu.type_text("report");
+    let mut empty_pins = app_launcher_with(Vec::new());
+    empty_pins.pins = PinStore::default();
+    push_snapshot(&mut menu, empty_pins);
+    menu.press(Key::Escape);
+    assert!(menu.state().active_selection_invalidated());
+    let hint = menu.state().status_hint.as_deref().expect("empty pin hint");
+    assert!(hint.contains("Foot") && hint.contains("no longer available"));
+    menu.press(Key::Enter);
+    assert!(menu.actions().is_empty());
+
+    let mut browse_menu = start_menu_with_launcher(app_launcher_with(Vec::new()));
+    let _ = browse_menu.command("show", "apps");
+    browse_menu.frame(FRAME);
+    browse_menu.press(Key::Down);
+    assert_eq!(
+        browse_menu.state().browse_rows[browse_menu.state().browse_selected].item_id,
+        "apps.firefox"
+    );
+    browse_menu.type_text("report");
+    let mut without_firefox_app = app_launcher_with(Vec::new());
+    without_firefox_app.apps.retain(|a| a.id != "apps.firefox");
+    without_firefox_app.menu_tree = build_kylver_menu_tree(
+        &without_firefox_app.apps,
+        kylver_services::bundled_preset_names(),
+    );
+    push_snapshot(&mut browse_menu, without_firefox_app);
+    browse_menu.press(Key::Escape);
+    assert!(browse_menu.state().active_selection_invalidated());
+    let hint = browse_menu
+        .state()
+        .status_hint
+        .as_deref()
+        .expect("browse hint");
+    assert!(hint.contains("Firefox") && hint.contains("no longer available"));
+    assert_no_selected_a11y(&mut browse_menu);
+    browse_menu.press(Key::Enter);
+    assert!(browse_menu.actions().is_empty());
+}
+
+#[test]
+fn clearing_search_with_backspace_restores_invalidated_underlying_pane_announcement() {
+    let mut menu = start_menu_with_launcher(app_launcher_with(Vec::new()));
+    menu.press(Key::Tab);
+    menu.press(Key::Down);
+    assert_eq!(
+        menu.state().pinned_tiles[menu.state().pinned_selected].item_id,
+        "apps.firefox"
+    );
+
+    menu.type_text("r");
+    let mut without_firefox = app_launcher_with(Vec::new());
+    without_firefox.pins = PinStore::from_ids(["apps.foot".to_owned(), "apps.btop".to_owned()]);
+    push_snapshot(&mut menu, without_firefox);
+
+    menu.press(Key::Backspace);
+    assert!(!menu.state().is_searching());
+    assert!(menu.state().active_selection_invalidated());
+    let hint = menu.state().status_hint.as_deref().expect("pin hint");
+    assert!(hint.contains("Firefox") && hint.contains("no longer available"));
+    menu.press(Key::Enter);
+    assert!(menu.actions().is_empty());
+}
+
+#[test]
+fn untouched_pinned_pane_is_not_invalidated_before_first_visit() {
+    let mut menu = start_menu_with_launcher(app_launcher_with(Vec::new()));
+    assert_eq!(menu.state().home_focus, HomeFocus::Menu);
+
+    menu.update(|state| {
+        assert!(state.unpin_item("apps.foot"));
+    });
+    menu.frame(FRAME);
+    let _ = menu.actions();
+
+    let mut without_firefox = app_launcher_with(Vec::new());
+    without_firefox.pins = PinStore::from_ids(["apps.btop".to_owned()]);
+    push_snapshot(&mut menu, without_firefox);
+
+    menu.press(Key::Tab);
+    assert_eq!(menu.state().home_focus, HomeFocus::Pinned);
+    assert!(!menu.state().active_selection_invalidated());
+    assert!(menu.state().status_hint.is_none());
+    assert_eq!(menu.state().pinned_selected, 0);
+    assert_eq!(
+        menu.state().pinned_tiles[menu.state().pinned_selected].item_id,
+        "apps.btop"
+    );
+    assert_selected_key_matches_a11y(&mut menu, &pinned_tile_key("apps.btop"));
+}
+
+#[test]
+fn returning_from_pinned_to_menu_does_not_leave_stale_invalidation_when_unpinned() {
+    let mut menu = start_menu_with_launcher(app_launcher_with(Vec::new()));
+    menu.press(Key::Tab);
+    menu.press(Key::Down);
+    assert_eq!(
+        menu.state().pinned_tiles[menu.state().pinned_selected].item_id,
+        "apps.firefox"
+    );
+
+    menu.press(Key::Tab);
+    assert_eq!(menu.state().home_focus, HomeFocus::Menu);
+
+    menu.update(|state| {
+        assert!(state.unpin_item("apps.firefox"));
+    });
+    menu.frame(FRAME);
+    let _ = menu.actions();
+
+    menu.press(Key::Tab);
+    assert_eq!(menu.state().home_focus, HomeFocus::Pinned);
+    assert!(!menu.state().active_selection_invalidated());
+    assert!(menu.state().status_hint.is_none());
+    assert_eq!(menu.state().pinned_selected, 1);
+    assert_selected_key_matches_a11y(&mut menu, &pinned_tile_key("apps.btop"));
 }
