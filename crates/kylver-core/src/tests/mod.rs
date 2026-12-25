@@ -15,6 +15,7 @@ mod fullscreen;
 mod grab_floating;
 mod grab_fullscreen;
 mod grab_tiled;
+mod hotplug_focus;
 mod input_actions;
 mod layout_engine;
 mod maximize;
