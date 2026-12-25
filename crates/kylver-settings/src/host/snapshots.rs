@@ -151,12 +151,75 @@ pub struct NotificationsRuntimeStatus {
     /// Whether Do Not Disturb mode is currently active.
     #[serde(default)]
     pub dnd: bool,
+    /// Whether fullscreen quiet mode is currently active.
+    #[serde(default)]
+    pub fullscreen_quiet_active: bool,
     /// Count of currently visible toast cards.
     #[serde(default)]
     pub active_count: usize,
     /// Count of retained Notification Center history records.
     #[serde(default)]
     pub history_count: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TestNotificationOutcome {
+    Queued {
+        id: Option<u32>,
+    },
+    Suppressed {
+        id: Option<u32>,
+        reason: Option<kylver_services::SuppressionReason>,
+    },
+    SubmittedUnknownVisibility {
+        id: Option<u32>,
+    },
+}
+
+impl TestNotificationOutcome {
+    #[must_use]
+    pub fn status_message(&self) -> String {
+        let id_suffix = |id: Option<u32>| match id {
+            Some(v) if v > 0 => format!(" (ID {v})"),
+            _ => String::new(),
+        };
+        match self {
+            Self::Queued { id } => format!(
+                "Test notification queued for toast display{}; on-screen visibility is not confirmed.",
+                id_suffix(*id)
+            ),
+            Self::Suppressed { id, reason } => suppression_message(*reason, &id_suffix(*id)),
+            Self::SubmittedUnknownVisibility { id } => format!(
+                "Test notification request submitted{}; toast visibility is unknown.",
+                id_suffix(*id)
+            ),
+        }
+    }
+}
+
+fn suppression_message(
+    reason: Option<kylver_services::SuppressionReason>,
+    id_suffix: &str,
+) -> String {
+    use kylver_services::SuppressionReason;
+    match reason {
+        Some(SuppressionReason::DoNotDisturb) => format!(
+            "Test notification silenced by Do Not Disturb{id_suffix}; saved to history, no toast shown."
+        ),
+        Some(SuppressionReason::FullscreenQuiet) => format!(
+            "Test notification silenced by fullscreen quiet mode{id_suffix}; saved to history, no toast shown."
+        ),
+        Some(SuppressionReason::AppMuted) => format!(
+            "Test notification muted because Kylver is in muted apps{id_suffix}; no toast shown."
+        ),
+        Some(SuppressionReason::RuleMuted) => {
+            format!("Test notification muted by a notification rule{id_suffix}; no toast shown.")
+        }
+        Some(SuppressionReason::RuleIgnored) => {
+            format!("Test notification ignored by a notification rule{id_suffix}; no toast shown.")
+        }
+        None => format!("Test notification suppressed{id_suffix}; no toast shown."),
+    }
 }
 
 /// Resolved declarative keybind row combining built-in catalog metadata with `keybinds.toml`.

@@ -191,6 +191,11 @@ fn notifications_anchor_timeout_clamping_dnd_and_muted_app_removal() {
     assert!(state.diagnostics.notifications_status.dnd);
     state.send_test_notification();
     assert_eq!(host.test_notifications_sent(), 1);
+    assert!(
+        state
+            .visible_status_banner()
+            .is_some_and(|msg| msg.contains("Do Not Disturb") && msg.contains("no toast shown"))
+    );
 
     // Remove muted app pill (case-insensitive).
     state.remove_muted_notification_app("discord");

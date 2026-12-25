@@ -288,10 +288,13 @@ fn check_services(host: &mut TestHost, dispatch: &Dispatch<'_>) {
     let (ok, nstat2) = dispatch(host, 9, "notifications-status", &[]);
     assert!(ok);
     assert_eq!(nstat2["dnd"], true);
+    assert_eq!(nstat2["fullscreen_quiet_active"], false);
+    check_test_notification(host, dispatch, 10, (false, Some("do_not_disturb")));
 
-    let (ok, test_notif) = dispatch(host, 10, "send-test-notification", &[]);
+    let (ok, dnd_off) = dispatch(host, 16, "set-dnd", &["false"]);
     assert!(ok);
-    assert!(test_notif["id"].as_u64().is_some_and(|id| id > 0));
+    assert_eq!(dnd_off, serde_json::json!({ "ok": true, "dnd": false }));
+    check_test_notification(host, dispatch, 17, (true, None));
 
     // 8. idle-status + 9. set-stay-awake
     let (ok, istat) = dispatch(host, 11, "idle-status", &[]);
@@ -318,6 +321,25 @@ fn check_services(host: &mut TestHost, dispatch: &Dispatch<'_>) {
     let (ok, bstat2) = dispatch(host, 15, "bar-state", &[]);
     assert!(ok);
     assert_eq!(bstat2, serde_json::json!({ "hidden": true }));
+}
+
+fn check_test_notification(
+    host: &mut TestHost,
+    dispatch: &Dispatch<'_>,
+    id: u32,
+    expected: (bool, Option<&str>),
+) {
+    let (ok, payload) = dispatch(host, id, "send-test-notification", &[]);
+    assert!(ok);
+    assert!(payload["id"].as_u64().is_some_and(|n| n > 0));
+    assert_eq!(
+        (
+            payload["ignored"].as_bool(),
+            payload["shown_toast"].as_bool(),
+            payload["suppression"].as_str(),
+        ),
+        (Some(false), Some(expected.0), expected.1),
+    );
 }
 
 fn focus_settings(host: &mut TestHost, tmp: &tempfile::TempDir) {

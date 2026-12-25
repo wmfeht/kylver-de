@@ -48,6 +48,8 @@ mod input_audio;
 mod keybinds;
 #[path = "headless_settings_ui/keybinds_conflicts.rs"]
 mod keybinds_conflicts;
+#[path = "headless_settings_ui/notifications.rs"]
+mod notifications;
 #[path = "headless_settings_ui/observation.rs"]
 mod observation;
 #[path = "headless_settings_ui/page_scroll.rs"]

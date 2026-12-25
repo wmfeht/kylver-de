@@ -19,7 +19,7 @@ use crate::host::{
     ConfigFileKind, ConfigFileStatus, ConfigHealth, DecorationPackSummary, DisplaysSnapshot,
     ExtensionSettingsDescriptor, HdrSettingsSnapshot, InputConfigSnapshot, LayoutPluginSummary,
     NetworkSettingsSnapshot, NotificationsRuntimeStatus, PinnedItemSummary, PowerLockSnapshot,
-    ReloadAllReport, ResetSelection, ThemeCatalogEntry,
+    ReloadAllReport, ResetSelection, TestNotificationOutcome, ThemeCatalogEntry,
 };
 
 pub(super) mod audio;
@@ -85,6 +85,7 @@ struct InMemoryInner {
     sync_global_tone: ThemeTone,
     sync_targets: Vec<SyncPluginDescriptor>,
     test_notifications_sent: u32,
+    test_notification_override: Option<Result<TestNotificationOutcome, String>>,
     wallpaper_picker_opened: u32,
     launcher_reloads: u32,
     workflow_reloads: u32,
@@ -149,10 +150,24 @@ impl InMemorySettingsHost {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Returns how many times `send_test_notification` was called in tests.
     #[must_use]
     pub fn test_notifications_sent(&self) -> u32 {
         self.lock().test_notifications_sent
+    }
+
+    pub fn set_notifications_fullscreen_quiet(&self, active: bool) {
+        self.lock().notifications_status.fullscreen_quiet_active = active;
+    }
+
+    pub fn set_notifications_status(&self, status: NotificationsRuntimeStatus) {
+        self.lock().notifications_status = status;
+    }
+
+    pub fn set_test_notification_override(
+        &self,
+        result: Option<Result<TestNotificationOutcome, String>>,
+    ) {
+        self.lock().test_notification_override = result;
     }
 
     /// Returns how many times `open_wallpaper_picker` was called in tests.
