@@ -25,6 +25,9 @@ impl SettingsState {
     /// Refreshes [`Self::bluetooth`] from [`Self::host`].
     pub fn refresh_bluetooth(&mut self) {
         self.bluetooth = self.host.load_bluetooth();
+        self.hardware_ops
+            .bluetooth
+            .clear_resolved_discovery_failure(&self.bluetooth);
     }
 
     /// Refreshes [`Self::audio`] from [`Self::host`].
@@ -256,9 +259,18 @@ impl SettingsState {
 
     /// Starts or stops active Bluetooth device discovery scanning.
     pub fn bluetooth_set_discovery(&mut self, discovering: bool) {
-        self.run_bluetooth_adapter_op(BluetoothAdapterPendingOp::Discovery, move |host| {
-            host.bluetooth_set_discovery(discovering)
-        });
+        self.run_bluetooth_discovery_op(discovering);
+    }
+
+    /// Retries the most recently failed Bluetooth discovery action.
+    pub fn bluetooth_retry_discovery(&mut self) {
+        if !self.bluetooth.default_adapter().is_some_and(|a| a.powered) {
+            return;
+        }
+        let target = self
+            .bluetooth_discovery_failure()
+            .is_none_or(|f| f.discovering);
+        self.run_bluetooth_discovery_op(target);
     }
 
     /// Connects to paired Bluetooth device `address`.

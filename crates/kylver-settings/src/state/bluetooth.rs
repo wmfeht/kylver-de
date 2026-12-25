@@ -42,6 +42,12 @@ pub enum BluetoothAdapterPendingOp {
     Discovery,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BluetoothDiscoveryFailure {
+    pub discovering: bool,
+    pub message: String,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct PendingDeviceEntry {
     op: BluetoothDevicePendingOp,
@@ -76,6 +82,8 @@ pub(crate) struct BluetoothOpsState {
     next_generation: u64,
     pending_devices: BTreeMap<String, PendingDeviceEntry>,
     pending_adapters: BTreeSet<BluetoothAdapterPendingOp>,
+    pending_discovery_target: Option<bool>,
+    discovery_failure: Option<BluetoothDiscoveryFailure>,
     tx: Sender<BluetoothOpEvent>,
     rx: Receiver<BluetoothOpEvent>,
     #[cfg(test)]
@@ -89,6 +97,8 @@ impl Default for BluetoothOpsState {
             next_generation: 0,
             pending_devices: BTreeMap::new(),
             pending_adapters: BTreeSet::new(),
+            pending_discovery_target: None,
+            discovery_failure: None,
             tx,
             rx,
             #[cfg(test)]
@@ -101,6 +111,18 @@ impl BluetoothOpsState {
     fn next_gen(&mut self) -> u64 {
         self.next_generation = self.next_generation.wrapping_add(1);
         self.next_generation
+    }
+
+    pub(crate) fn clear_resolved_discovery_failure(&mut self, snapshot: &BluetoothSnapshot) {
+        let Some(failure) = &self.discovery_failure else {
+            return;
+        };
+        let resolved = snapshot
+            .default_adapter()
+            .is_none_or(|adapter| !adapter.powered || adapter.discovering == failure.discovering);
+        if resolved {
+            self.discovery_failure = None;
+        }
     }
 
     #[cfg(test)]
@@ -160,6 +182,22 @@ impl SettingsState {
     }
 
     #[must_use]
+    pub fn bluetooth_discovery_pending_target(&self) -> Option<bool> {
+        self.hardware_ops.bluetooth.pending_discovery_target
+    }
+
+    #[must_use]
+    pub fn bluetooth_discovery_failure(&self) -> Option<&BluetoothDiscoveryFailure> {
+        self.hardware_ops.bluetooth.discovery_failure.as_ref()
+    }
+
+    pub(crate) fn set_bluetooth_pending_focus(&mut self, focus_key: impl Into<String>) {
+        if self.page == SettingsPage::Bluetooth {
+            self.nav.pending_focus_target = Some(focus_key.into());
+        }
+    }
+
+    #[must_use]
     pub fn has_pending_bluetooth_ops(&self) -> bool {
         !self.hardware_ops.bluetooth.pending_devices.is_empty()
             || !self.hardware_ops.bluetooth.pending_adapters.is_empty()
@@ -184,11 +222,8 @@ impl SettingsState {
         op: BluetoothDevicePendingOp,
         work: impl FnOnce(&dyn KylverSettingsHost, &str) -> Result<(), String> + Send + 'static,
     ) {
-        let ok_banner = device_ok_banner(op, address);
         if !self.dispatch_bluetooth_async() {
-            let result = work(self.host.as_ref(), address);
-            self.record_host_result(result, ok_banner);
-            self.refresh_bluetooth();
+            self.run_sync_device_op(address, op, work);
             return;
         }
         let key = normalize_key(address);
@@ -200,6 +235,32 @@ impl SettingsState {
         {
             return;
         }
+        self.spawn_device_op(key, op, work);
+    }
+
+    fn run_sync_device_op(
+        &mut self,
+        address: &str,
+        op: BluetoothDevicePendingOp,
+        work: impl FnOnce(&dyn KylverSettingsHost, &str) -> Result<(), String>,
+    ) {
+        let ok_banner = device_ok_banner(op, address);
+        let result = work(self.host.as_ref(), address);
+        let succeeded = result.is_ok();
+        self.record_host_result(result, ok_banner);
+        self.refresh_bluetooth();
+        if op == BluetoothDevicePendingOp::Pairing && succeeded {
+            self.focus_paired_device(address, false);
+        }
+    }
+
+    fn spawn_device_op(
+        &mut self,
+        key: String,
+        op: BluetoothDevicePendingOp,
+        work: impl FnOnce(&dyn KylverSettingsHost, &str) -> Result<(), String> + Send + 'static,
+    ) {
+        let ok_banner = device_ok_banner(op, &key);
         let generation = self.hardware_ops.bluetooth.next_gen();
         self.hardware_ops.bluetooth.pending_devices.insert(
             key.clone(),
@@ -209,6 +270,9 @@ impl SettingsState {
                 cancel_requested: false,
             },
         );
+        if op == BluetoothDevicePendingOp::Pairing {
+            self.focus_nearby_cancel(&key);
+        }
         let host = Arc::clone(&self.host);
         let tx = self.hardware_ops.bluetooth.tx.clone();
         let addr_owned = key.clone();
@@ -227,11 +291,55 @@ impl SettingsState {
                 }));
             });
         if let Err(err) = spawned {
-            self.hardware_ops.bluetooth.pending_devices.remove(&key);
-            self.record_host_result(
-                Err(format!("failed to start Bluetooth operation: {err}")),
-                None,
-            );
+            self.handle_device_spawn_error(&key, op, &err);
+        }
+    }
+
+    fn handle_device_spawn_error(
+        &mut self,
+        key: &str,
+        op: BluetoothDevicePendingOp,
+        err: &std::io::Error,
+    ) {
+        self.hardware_ops.bluetooth.pending_devices.remove(key);
+        if op == BluetoothDevicePendingOp::Pairing {
+            self.focus_nearby_pair(key, true);
+        }
+        self.record_host_result(
+            Err(format!("failed to start Bluetooth operation: {err}")),
+            None,
+        );
+    }
+
+    pub(crate) fn run_bluetooth_discovery_op(&mut self, discovering: bool) {
+        self.hardware_ops.bluetooth.discovery_failure = None;
+        if !self.dispatch_bluetooth_async() {
+            let result = self.host.bluetooth_set_discovery(discovering);
+            self.record_discovery_result(discovering, &result);
+            self.record_host_result(result, None);
+            self.refresh_bluetooth();
+            return;
+        }
+        if self
+            .hardware_ops
+            .bluetooth
+            .pending_adapters
+            .contains(&BluetoothAdapterPendingOp::Discovery)
+        {
+            return;
+        }
+        self.hardware_ops.bluetooth.pending_discovery_target = Some(discovering);
+        self.run_bluetooth_adapter_op(BluetoothAdapterPendingOp::Discovery, move |host| {
+            host.bluetooth_set_discovery(discovering)
+        });
+    }
+
+    pub(crate) fn bluetooth_retry_discovery_and_focus(&mut self) {
+        self.bluetooth_retry_discovery();
+        if self.bluetooth_discovery_failure().is_none()
+            && !self.bluetooth_adapter_pending(BluetoothAdapterPendingOp::Discovery)
+        {
+            self.set_bluetooth_pending_focus("bluetooth-discovery-toggle");
         }
     }
 
@@ -264,10 +372,20 @@ impl SettingsState {
             });
         if let Err(err) = spawned {
             self.hardware_ops.bluetooth.pending_adapters.remove(&op);
-            self.record_host_result(
-                Err(format!("failed to start Bluetooth operation: {err}")),
-                None,
-            );
+            let msg = format!("failed to start Bluetooth operation: {err}");
+            if op == BluetoothAdapterPendingOp::Discovery {
+                let target = self
+                    .hardware_ops
+                    .bluetooth
+                    .pending_discovery_target
+                    .take()
+                    .unwrap_or(true);
+                self.hardware_ops.bluetooth.discovery_failure = Some(BluetoothDiscoveryFailure {
+                    discovering: target,
+                    message: msg.clone(),
+                });
+            }
+            self.record_host_result(Err(msg), None);
         }
     }
 
@@ -329,16 +447,88 @@ impl SettingsState {
                     op,
                     result,
                     snapshot,
-                } => {
-                    self.hardware_ops.bluetooth.pending_adapters.remove(&op);
-                    if let Some(snap) = snapshot {
-                        self.bluetooth = snap;
-                    }
-                    self.record_host_result_for_page(result, None, SettingsPage::Bluetooth);
-                }
+                } => self.apply_adapter_completion(op, result, snapshot),
             }
         }
         changed
+    }
+
+    fn apply_adapter_completion(
+        &mut self,
+        op: BluetoothAdapterPendingOp,
+        result: Result<(), String>,
+        snapshot: Option<BluetoothSnapshot>,
+    ) {
+        self.hardware_ops.bluetooth.pending_adapters.remove(&op);
+        if op == BluetoothAdapterPendingOp::Discovery {
+            let target = self
+                .hardware_ops
+                .bluetooth
+                .pending_discovery_target
+                .take()
+                .unwrap_or(true);
+            self.record_discovery_result(target, &result);
+        }
+        if let Some(snap) = snapshot {
+            self.bluetooth = snap;
+        }
+        self.hardware_ops
+            .bluetooth
+            .clear_resolved_discovery_failure(&self.bluetooth);
+        self.record_host_result_for_page(result, None, SettingsPage::Bluetooth);
+    }
+
+    fn record_discovery_result(&mut self, discovering: bool, result: &Result<(), String>) {
+        self.hardware_ops.bluetooth.discovery_failure = match result {
+            Ok(()) => None,
+            Err(err) => Some(BluetoothDiscoveryFailure {
+                discovering,
+                message: err.clone(),
+            }),
+        };
+    }
+
+    fn device_key_suffix_for(&self, address: &str) -> Option<String> {
+        self.bluetooth
+            .devices
+            .iter()
+            .find(|dev| dev.address.eq_ignore_ascii_case(address))
+            .map(crate::pages::bluetooth::device_key_suffix)
+    }
+
+    fn focus_nearby_cancel(&mut self, address: &str) {
+        if let Some(suffix) = self.device_key_suffix_for(address) {
+            self.set_bluetooth_pending_focus(format!("bt-pair-cancel-{suffix}"));
+        }
+    }
+
+    fn focus_nearby_pair(&mut self, address: &str, respect_text_input: bool) {
+        if respect_text_input && self.has_focused_text_input() {
+            return;
+        }
+        if let Some(suffix) = self.device_key_suffix_for(address) {
+            self.set_bluetooth_pending_focus(format!("bt-pair-{suffix}"));
+        }
+    }
+
+    fn focus_paired_device(&mut self, address: &str, respect_text_input: bool) {
+        if respect_text_input && self.has_focused_text_input() {
+            return;
+        }
+        let Some(dev) =
+            self.bluetooth.devices.iter().find(|dev| {
+                dev.address.eq_ignore_ascii_case(address) && (dev.paired || dev.trusted)
+            })
+        else {
+            return;
+        };
+        let suffix = crate::pages::bluetooth::device_key_suffix(dev);
+        let focus_key = if dev.connected {
+            format!("bt-disconnect-{suffix}")
+        } else {
+            format!("bt-connect-{suffix}")
+        };
+        self.set_bluetooth_pending_focus(focus_key);
     }
 
     fn apply_device_completion(&mut self, completion: DeviceOpCompletion) {
@@ -366,6 +556,7 @@ impl SettingsState {
         if let Some(snap) = snapshot {
             self.bluetooth = snap;
         }
+        let succeeded = result.is_ok();
         if is_cancelled_pair_failure(op, entry.cancel_requested, &result) {
             self.save_error = None;
             self.set_status_banner_for_page(
@@ -374,6 +565,13 @@ impl SettingsState {
             );
         } else {
             self.record_host_result_for_page(result, ok_banner, SettingsPage::Bluetooth);
+        }
+        if op == BluetoothDevicePendingOp::Pairing {
+            if succeeded {
+                self.focus_paired_device(&address, true);
+            } else {
+                self.focus_nearby_pair(&address, true);
+            }
         }
     }
 
@@ -625,5 +823,146 @@ mod tests {
         });
         state.navigate_to(SettingsPage::Bluetooth);
         assert_eq!(state.visible_status_banner(), None);
+    }
+
+    #[test]
+    fn discovery_failure_tracks_target_retries_and_clears_when_resolved() {
+        let host = Arc::new(InMemorySettingsHost::new());
+        let mut state = SettingsState::new(host.clone(), SettingsPage::Bluetooth);
+        state.set_force_bluetooth_async(true);
+
+        host.set_bluetooth_discovery_error(Some("adapter busy".to_owned()));
+        state.bluetooth_set_discovery(true);
+        assert_eq!(state.bluetooth_discovery_pending_target(), Some(true));
+        wait_for_completion(&mut state);
+        assert_eq!(state.bluetooth_discovery_pending_target(), None);
+        assert_eq!(
+            state.bluetooth_discovery_failure(),
+            Some(&BluetoothDiscoveryFailure {
+                discovering: true,
+                message: "adapter busy".to_owned(),
+            })
+        );
+
+        host.set_bluetooth_discovery_error(None);
+        state.bluetooth_retry_discovery_and_focus();
+        wait_for_completion(&mut state);
+        assert_eq!(state.bluetooth_discovery_failure(), None);
+        assert!(
+            state
+                .bluetooth
+                .default_adapter()
+                .expect("adapter")
+                .discovering
+        );
+
+        host.set_bluetooth_discovery_error(Some("stop failed".to_owned()));
+        state.bluetooth_set_discovery(false);
+        assert_eq!(state.bluetooth_discovery_pending_target(), Some(false));
+        wait_for_completion(&mut state);
+        assert_eq!(
+            state.bluetooth_discovery_failure(),
+            Some(&BluetoothDiscoveryFailure {
+                discovering: false,
+                message: "stop failed".to_owned(),
+            })
+        );
+
+        host.set_bluetooth_discovery_error(None);
+        host.bluetooth_set_discovery(false)
+            .expect("external stop scan");
+        state.refresh_bluetooth();
+        assert_eq!(state.bluetooth_discovery_failure(), None);
+
+        host.set_bluetooth_discovery_error(Some("start failed".to_owned()));
+        state.bluetooth_set_discovery(true);
+        wait_for_completion(&mut state);
+        assert!(state.bluetooth_discovery_failure().is_some());
+        host.set_bluetooth_discovery_error(None);
+        state.bluetooth_set_powered(false);
+        wait_for_completion(&mut state);
+        assert_eq!(state.bluetooth_discovery_failure(), None);
+    }
+
+    #[test]
+    fn pair_preserves_focus_through_pending_success_and_failure() {
+        let host = Arc::new(InMemorySettingsHost::new());
+        let mut state = SettingsState::new(host, SettingsPage::Bluetooth);
+        let addr = "11:22:33:44:55:03";
+        let suffix = "-org-bluez-hci0-dev-11-22-33-44-55-03";
+
+        // Async start focuses Cancel; failure restores Pair.
+        state.set_force_bluetooth_async(true);
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        state.run_bluetooth_device_op(addr, BluetoothDevicePendingOp::Pairing, move |_h, _a| {
+            let _ = release_rx.recv();
+            Err("pair failed".to_owned())
+        });
+        assert_eq!(
+            state.nav.pending_focus_target.as_deref(),
+            Some(format!("bt-pair-cancel-{suffix}").as_str())
+        );
+        release_tx.send(()).expect("release fail");
+        wait_for_completion(&mut state);
+        assert_eq!(
+            state.nav.pending_focus_target.as_deref(),
+            Some(format!("bt-pair-{suffix}").as_str())
+        );
+
+        // Async success moves focus to paired Connect when no text input is focused.
+        let (ok_tx, ok_rx) = mpsc::channel::<()>();
+        state.run_bluetooth_device_op(addr, BluetoothDevicePendingOp::Pairing, move |h, a| {
+            let _ = ok_rx.recv();
+            h.bluetooth_pair(a)
+        });
+        state.search_query.focused = true;
+        state.nav.pending_focus_target = None;
+        ok_tx.send(()).expect("release ok");
+        wait_for_completion(&mut state);
+        assert_eq!(state.nav.pending_focus_target, None);
+
+        state.search_query.focused = false;
+        let mouse_addr = "11:22:33:44:55:02";
+        let mouse_suffix = "-org-bluez-hci0-dev-11-22-33-44-55-02";
+        state.focus_paired_device(mouse_addr, true);
+        assert_eq!(
+            state.nav.pending_focus_target.as_deref(),
+            Some(format!("bt-connect-{mouse_suffix}").as_str())
+        );
+        state.focus_paired_device("11:22:33:44:55:01", true);
+        assert_eq!(
+            state.nav.pending_focus_target.as_deref(),
+            Some("bt-disconnect--org-bluez-hci0-dev-11-22-33-44-55-01")
+        );
+    }
+
+    #[test]
+    fn async_pair_completion_focuses_paired_row_without_stealing_off_page_focus() {
+        let host = Arc::new(InMemorySettingsHost::new());
+        let mut state = SettingsState::new(host, SettingsPage::Bluetooth);
+        state.set_force_bluetooth_async(true);
+        let addr = "11:22:33:44:55:03";
+        let suffix = "-org-bluez-hci0-dev-11-22-33-44-55-03";
+
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        state.run_bluetooth_device_op(addr, BluetoothDevicePendingOp::Pairing, move |h, a| {
+            let _ = release_rx.recv();
+            h.bluetooth_pair(a)
+        });
+        state.navigate_to(SettingsPage::Appearance);
+        state.nav.pending_focus_target = None;
+        release_tx.send(()).expect("release pair");
+        wait_for_completion(&mut state);
+        assert_eq!(state.nav.pending_focus_target, None);
+
+        let host2 = Arc::new(InMemorySettingsHost::new());
+        let mut state2 = SettingsState::new(host2, SettingsPage::Bluetooth);
+        state2.set_force_bluetooth_async(true);
+        state2.bluetooth_pair(addr);
+        wait_for_completion(&mut state2);
+        assert_eq!(
+            state2.nav.pending_focus_target.as_deref(),
+            Some(format!("bt-connect-{suffix}").as_str())
+        );
     }
 }

@@ -109,6 +109,7 @@ pub(super) fn initial_state() -> InMemoryInner {
         async_brightness_errors: Vec::new(),
         held_brightness_targets: BTreeSet::new(),
         bluetooth_cancel_pairing_calls: Vec::new(),
+        fail_bluetooth_discovery: None,
         config_health: ConfigHealth::default(),
         backup_reset_calls: Vec::new(),
     }

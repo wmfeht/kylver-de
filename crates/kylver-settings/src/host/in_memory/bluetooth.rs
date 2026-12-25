@@ -39,6 +39,9 @@ pub(in crate::host) fn bluetooth_set_discovery(
     discovering: bool,
 ) -> HostResult {
     let mut g = host.lock();
+    if let Some(err) = g.fail_bluetooth_discovery.clone() {
+        return Err(err);
+    }
     let adapter = adapter(&mut g.bluetooth)?;
     adapter.discovering = discovering;
     Ok(())

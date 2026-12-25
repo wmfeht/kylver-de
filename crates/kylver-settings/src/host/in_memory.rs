@@ -116,6 +116,7 @@ struct InMemoryInner {
     async_brightness_errors: Vec<(Option<String>, String)>,
     held_brightness_targets: BTreeSet<Option<String>>,
     bluetooth_cancel_pairing_calls: Vec<String>,
+    fail_bluetooth_discovery: Option<String>,
     config_health: ConfigHealth,
     backup_reset_calls: Vec<ConfigFileKind>,
 }
@@ -455,6 +456,10 @@ impl InMemorySettingsHost {
     #[must_use]
     pub fn bluetooth_cancel_pairing_calls(&self) -> Vec<String> {
         self.lock().bluetooth_cancel_pairing_calls.clone()
+    }
+
+    pub fn set_bluetooth_discovery_error(&self, message: Option<String>) {
+        self.lock().fail_bluetooth_discovery = message;
     }
 }
 
