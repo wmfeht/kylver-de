@@ -13,9 +13,9 @@ use kylver_gpu::{
     DecorationDrawOutput, DecorationSurfaceId, GpuError, SceneTextureKey, VulkanHostContext,
 };
 use kylver_ssd::{
-    DEFAULT_LABEL_HEIGHT, OverviewEmptyStateSpec, OverviewFilterBarSpec, OverviewGhostCardSpec,
-    OverviewSectionHeaderSpec, OverviewStashRestoreInfo, OverviewTargetStripSpec, SsdEngine,
-    ThemeRef, WindowLabelSpec,
+    DEFAULT_LABEL_HEIGHT, OverviewEmptyHintKind, OverviewEmptyStateSpec, OverviewFilterBarSpec,
+    OverviewGhostCardSpec, OverviewSectionHeaderSpec, OverviewSectionSpec,
+    OverviewStashRestoreInfo, OverviewTargetStripSpec, SsdEngine, ThemeRef, WindowLabelSpec,
 };
 use kylver_tokens::SemanticTokens;
 use tracing::warn;
@@ -45,6 +45,7 @@ pub(super) struct OverviewSyncContext<'a> {
     pub(super) tokens: &'a SemanticTokens,
     pub(super) theme_rev: u64,
     pub(super) viewport: OverviewViewport,
+    pub(super) can_confirm_empty_preview: bool,
 }
 
 #[derive(Default)]
@@ -61,6 +62,17 @@ fn is_y_span_visible(y: f32, height: f32, viewport: OverviewViewport) -> bool {
 
 fn plan_tuple(meta: DecorationDrawOutput, w: u32, h: u32) -> SurfacePlanTuple {
     (meta.surface_id, w, h, meta.target_width, meta.target_height)
+}
+
+pub(super) const fn overview_empty_hint_kind(
+    is_preview: bool,
+    can_confirm_empty_preview: bool,
+) -> OverviewEmptyHintKind {
+    if is_preview && can_confirm_empty_preview {
+        OverviewEmptyHintKind::Preview
+    } else {
+        OverviewEmptyHintKind::Workspace
+    }
 }
 
 fn notice_target_strip_spec(
@@ -186,8 +198,10 @@ impl StageBSceneHost {
             accent,
             is_empty_placeholder: sec.is_empty_placeholder,
         };
-        let compiled = ssd_engine
-            .compile_overview_section_header(&spec, ThemeRef::new(ov.tokens, ov.theme_rev));
+        let compiled = ssd_engine.compile_overview_section(
+            OverviewSectionSpec::Header(&spec),
+            ThemeRef::new(ov.tokens, ov.theme_rev),
+        );
         keep_section_keys.insert(compiled.cache_key);
         let res = self.decoration_host.render_overview_section_header(
             ov.ctx,
@@ -218,14 +232,12 @@ impl StageBSceneHost {
             return None;
         }
         let width_px = sec.rect.width.round().max(1.0) as u32;
-        let hint_kind = if sec.is_preview {
-            kylver_ssd::OverviewEmptyHintKind::Preview
-        } else {
-            kylver_ssd::OverviewEmptyHintKind::Workspace
-        };
-        let compiled = ssd_engine.compile_overview_empty_hint(
-            width_px,
-            hint_kind,
+        let hint_kind = overview_empty_hint_kind(sec.is_preview, ov.can_confirm_empty_preview);
+        let compiled = ssd_engine.compile_overview_section(
+            OverviewSectionSpec::EmptyHint {
+                width: width_px,
+                kind: hint_kind,
+            },
             ThemeRef::new(ov.tokens, ov.theme_rev),
         );
         keep_section_keys.insert(compiled.cache_key);

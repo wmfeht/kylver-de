@@ -126,6 +126,14 @@ pub enum OverviewHudSpec<'a> {
     TargetStrip(&'a OverviewTargetStripSpec),
 }
 
+pub enum OverviewSectionSpec<'a> {
+    Header(&'a OverviewSectionHeaderSpec),
+    EmptyHint {
+        width: u32,
+        kind: OverviewEmptyHintKind,
+    },
+}
+
 /// Stateful compositor-side SSD engine coordinating token look caching, per-window decoration
 /// interpolation, Rune decoration compilation, overview label pills, and Niri-style tab strip
 /// indicators.
@@ -313,44 +321,20 @@ impl SsdEngine {
         })
     }
 
-    /// Compiles an overview section divider header (`WORKSPACE 1`, `WORKSPACE 2 · DP-2`, `STASH`)
-    /// into Rune GPU instances backed by this engine's shared CPU-rasterized glyph [`Atlas`].
     #[must_use]
-    pub fn compile_overview_section_header(
+    pub fn compile_overview_section(
         &mut self,
-        spec: &OverviewSectionHeaderSpec,
+        spec: OverviewSectionSpec<'_>,
         theme: ThemeRef<'_>,
     ) -> CompiledOverviewSectionHeader {
-        self.compile_themed(
-            spec,
-            theme,
-            label::LabelCompiler::compile_overview_section_header,
-        )
-    }
-
-    /// Compiles the compact inline empty-workspace hint strip rendered beneath an empty active
-    /// workspace section into Rune GPU instances backed by this engine's shared glyph [`Atlas`].
-    #[must_use]
-    pub fn compile_overview_empty_workspace_hint(
-        &mut self,
-        width: u32,
-        theme: ThemeRef<'_>,
-    ) -> CompiledOverviewSectionHeader {
-        self.compile_overview_empty_hint(width, OverviewEmptyHintKind::Workspace, theme)
-    }
-
-    #[must_use]
-    pub fn compile_overview_empty_hint(
-        &mut self,
-        width: u32,
-        kind: OverviewEmptyHintKind,
-        theme: ThemeRef<'_>,
-    ) -> CompiledOverviewSectionHeader {
-        self.compile_themed(
-            (width, kind),
-            theme,
-            label::LabelCompiler::compile_overview_empty_hint,
-        )
+        self.compile_themed(spec, theme, |compiler, section, look, rev| match section {
+            OverviewSectionSpec::Header(s) => {
+                compiler.compile_overview_section_header(s, look, rev)
+            }
+            OverviewSectionSpec::EmptyHint { width, kind } => {
+                compiler.compile_overview_empty_hint((width, kind), look, rev)
+            }
+        })
     }
 
     /// Compiles a uniform square overview card frame variant into Rune GPU instances backed by

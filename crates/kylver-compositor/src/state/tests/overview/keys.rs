@@ -1055,3 +1055,43 @@ fn empty_preview_confirms_with_enter_and_empty_origin_swallows() {
     state.dispatch(Action::OpenOverview);
     assert_swallowed(&state, &[("Return", PLAIN), ("KP_Enter", PLAIN)]);
 }
+
+#[test]
+fn empty_preview_confirmability_rejects_selection_filter_and_notice() {
+    use crate::state::overview_can_confirm_empty_preview;
+
+    let (_display, mut state, w1) = empty_preview_fixture();
+    assert!(overview_can_confirm_empty_preview(state.core.overview()));
+
+    state.dispatch(Action::OverviewSelectWindow(w1));
+    assert!(!overview_can_confirm_empty_preview(state.core.overview()));
+    assert_actions(
+        &state,
+        &[(
+            "Return",
+            PLAIN,
+            Action::CloseOverview {
+                mode: CloseOverviewMode::Confirm,
+            },
+        )],
+    );
+
+    let (_display, mut state, _) = empty_preview_fixture();
+    state.dispatch(Action::OverviewSetFilter("foot".to_owned()));
+    assert!(!overview_can_confirm_empty_preview(state.core.overview()));
+
+    let (_display, mut state, w1) = empty_preview_fixture();
+    state.dispatch(Action::SyncAppCatalog(vec![kylver_core::AppCatalogEntry {
+        desktop_id: "org.example.foot".to_owned(),
+        name: "Foot".to_owned(),
+        app_id: "foot".to_owned(),
+        exec_basename: "foot".to_owned(),
+        ..kylver_core::AppCatalogEntry::default()
+    }]));
+    state.dispatch(Action::OverviewSetFilter("foot".to_owned()));
+    state.dispatch(Action::WindowRemoved { id: w1 });
+    assert_eq!(state.core.overview().selected_item, None);
+    assert!(state.core.overview().selection_notice.is_some());
+    assert!(!overview_can_confirm_empty_preview(state.core.overview()));
+    assert_swallowed(&state, &[("Return", PLAIN)]);
+}
