@@ -234,8 +234,8 @@ fn selector_groups(
 
 struct OtherPill<'a> {
     out: &'a OutputSummary,
-    id: &'a DisplayIdentity,
     label: String,
+    a11y_label: String,
     active: bool,
 }
 
@@ -274,12 +274,13 @@ fn other_output_pills(
         let active = out.name == selected.name;
         let status = format_other_status(out, identities);
         let label = format!("{} \u{00B7} {status}", id.short_label);
+        let a11y_label = format!("{} \u{00B7} {status}", id.full_label);
         group = group.child(other_output_pill(
             look,
             OtherPill {
                 out,
-                id,
                 label,
+                a11y_label,
                 active,
             },
         ));
@@ -290,8 +291,8 @@ fn other_output_pills(
 fn other_output_pill(look: &KylverLook, pill: OtherPill<'_>) -> El {
     let OtherPill {
         out,
-        id,
         label,
+        a11y_label,
         active,
     } = pill;
     let kit = &look.kit;
@@ -309,7 +310,7 @@ fn other_output_pill(look: &KylverLook, pill: OtherPill<'_>) -> El {
     row()
         .key(format!("displays-other-selector-{}", out.name))
         .role("button")
-        .label(id.full_label.clone())
+        .label(a11y_label)
         .checked(active)
         .min_h(26.0)
         .px(10.0)

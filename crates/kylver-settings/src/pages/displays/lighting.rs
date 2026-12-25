@@ -431,7 +431,7 @@ pub(super) fn selected_brightness_rows(
 }
 
 fn should_show_other_brightness(ctx: &SectionContext<'_>, other: &OutputSummary) -> bool {
-    ctx.output_hit || other_brightness_matches(ctx.state, other, ctx.query)
+    other_brightness_matches(ctx.state, other, ctx.query)
 }
 
 fn append_other_brightness_rows(

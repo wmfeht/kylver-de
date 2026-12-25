@@ -17,6 +17,14 @@ fn has_key(rt: &Panel, key: &str) -> bool {
         .any(|el| !el.exiting && el.key.as_deref() == Some(key))
 }
 
+fn element_label(rt: &Panel, key: &str) -> Option<String> {
+    rt.runtime()
+        .elements()
+        .into_iter()
+        .find(|el| !el.exiting && el.key.as_deref() == Some(key))
+        .and_then(|el| el.label)
+}
+
 fn has_text_containing(rt: &Panel, needle: &str) -> bool {
     rt.runtime()
         .elements()
@@ -240,6 +248,10 @@ fn single_disabled_and_mirrored_layouts_hide_map_and_keep_other_outputs_selectab
         true
     });
     assert_secondary_output_layout(&mut rt_dis, "one independent + one disabled");
+    assert_eq!(
+        element_label(&rt_dis, "displays-other-selector-DP-1").as_deref(),
+        Some("2 \u{00B7} LG Electronics 27GN950 \u{00B7} DP-1 \u{00B7} Off")
+    );
     click_key(&mut rt_dis, "displays-other-selector-DP-1");
     assert_selected_connector(&mut rt_dis, "DP-1");
 
@@ -253,6 +265,10 @@ fn single_disabled_and_mirrored_layouts_hide_map_and_keep_other_outputs_selectab
     assert!(
         has_text_containing(&rt_mir, "Mirrors 1 \u{00B7} eDP-1"),
         "mirrored pill must name target display identity with mirror prefix"
+    );
+    assert_eq!(
+        element_label(&rt_mir, "displays-other-selector-DP-1").as_deref(),
+        Some("2 \u{00B7} LG Electronics 27GN950 \u{00B7} DP-1 \u{00B7} Mirrors 1 \u{00B7} eDP-1")
     );
 }
 
@@ -347,4 +363,48 @@ fn compact_viewport_puts_common_controls_first_pins_target_and_toggles_identify(
     });
     let _ = step_expect_frame(&mut rt, "switching display clears identify banner");
     assert!(!has_key(&rt, "displays-identify-banner"));
+}
+
+#[test]
+fn searching_selected_monitor_does_not_leak_other_display_brightness() {
+    let (_host, mut rt) = open_page(SettingsPage::Displays);
+    let _ = rt.update_state(|s, _| {
+        s.displays.backlight.available = true;
+        s.select_display("DP-1");
+        true
+    });
+    let _ = step_expect_frame(&mut rt, "DP-1 selected with empty search");
+    assert!(
+        has_key(&rt, "settings-row-displays-backlight-eDP-1"),
+        "empty search should still show other display brightness row"
+    );
+
+    for query in ["DP-1", "27GN950"] {
+        let _ = rt.update_state(|s, _| {
+            s.search_query.replace_text(query);
+            true
+        });
+        let _ = step_expect_frame(&mut rt, &format!("search {query} with DP-1 selected"));
+        assert!(
+            !has_key(&rt, "settings-row-displays-backlight-eDP-1")
+                && !has_key(&rt, "displays-backlight-eDP-1-slider"),
+            "searching selected display `{query}` leaked eDP-1 brightness control"
+        );
+        assert!(!has_text_containing(&rt, "OTHER DISPLAY BRIGHTNESS"));
+    }
+}
+
+#[test]
+fn hdr_add_profile_scope_uses_shared_display_identity() {
+    let (_host, mut rt) = open_page(SettingsPage::Displays);
+    let _ = rt.update_state(|s, _| {
+        s.select_display("DP-1");
+        s.hdr_add_profile_open = true;
+        true
+    });
+    let _ = step_expect_frame(&mut rt, "HDR add profile open with DP-1 selected");
+    assert!(has_text_containing(
+        &rt,
+        "Scope this rule strictly to 2 \u{00B7} LG Electronics 27GN950 \u{00B7} DP-1."
+    ));
 }
